@@ -17,10 +17,13 @@ package ddl
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"fmt"
+	"math"
 	"math/bits"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -41,6 +44,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/table"
+	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/types"
 	contextutil "github.com/pingcap/tidb/pkg/util/context"
@@ -643,13 +647,49 @@ func (w *worker) modifyTableColumn(
 	return nil
 }
 
+var (
+	// updateColumnMaxBatchRows caps the adaptive per-transaction row batch size
+	// for modify-column row backfill when tidb_ddl_reorg_batch_size is at or above default.
+	updateColumnMaxBatchRows = 4096
+	// updateColumnTargetBatchBytes caps the encoded payload per backfill transaction
+	// so wide rows do not create oversized transactions while narrow rows pack efficiently.
+	updateColumnTargetBatchBytes = 512 * 1024
+	// updateColumnCommitPipeline bounds the number of concurrent in-flight non-overlapping
+	// commits per updateColumnWorker to overlap scanning/patching with TiKV commit RTT.
+	updateColumnCommitPipeline = 4
+)
+
+func effectiveUpdateColumnBatch(configuredBatch int) (maxRows, maxBytes, pipelineDepth int) {
+	if configuredBatch < vardef.DefTiDBDDLReorgBatchSize {
+		if configuredBatch <= 0 {
+			configuredBatch = vardef.DefTiDBDDLReorgBatchSize
+		}
+		return configuredBatch, math.MaxInt, 1
+	}
+	maxRows = min(max(configuredBatch*8, 2048), updateColumnMaxBatchRows)
+	return maxRows, updateColumnTargetBatchBytes, updateColumnCommitPipeline
+}
+
 type updateColumnWorker struct {
 	*backfillCtx
-	oldColInfo *model.ColumnInfo
-	newColInfo *model.ColumnInfo
+	oldColInfo  *model.ColumnInfo
+	newColInfo  *model.ColumnInfo
+	oldTableCol *table.Column
 
-	// The following attributes are used to reduce memory allocation.
-	rowRecords []*rowRecord
+	// Metadata retained for creating an isolated worker on rare retryable commit conflicts.
+	decodeColMap map[int64]decoder.Column
+	reorgInfo    *reorgInfo
+
+	// Fast Row Format V2 single-column patcher (used when V2 enabled and no generated cols).
+	canFastPatch bool
+	oldColCodec  rowcodec.ColInfo
+	rowPatcher   rowcodec.RowPatcher
+	defaultVals  []types.Datum
+
+	// Reusable per-batch buffers to avoid per-row heap allocations.
+	rowRecords []rowRecord
+	rowKeyBuf  []byte
+	rowValBuf  []byte
 	rowDecoder *decoder.RowDecoder
 
 	rowMap map[int64]types.Datum
@@ -671,6 +711,15 @@ func getOldAndNewColumnsForUpdateColumn(t table.Table, currElementID int64) (old
 	return
 }
 
+func hasGeneratedWritableCol(t table.Table) bool {
+	for _, col := range t.WritableCols() {
+		if col.IsGenerated() {
+			return true
+		}
+	}
+	return false
+}
+
 func newUpdateColumnWorker(id int, t table.PhysicalTable, decodeColMap map[int64]decoder.Column, reorgInfo *reorgInfo, jc *ReorgContext) (*updateColumnWorker, error) {
 	bCtx, err := newBackfillCtx(id, reorgInfo, reorgInfo.SchemaName, t, jc, metrics.LblUpdateColRate, true)
 	if err != nil {
@@ -683,16 +732,36 @@ func newUpdateColumnWorker(id int, t table.PhysicalTable, decodeColMap map[int64
 		return nil, nil
 	}
 	oldCol, newCol := getOldAndNewColumnsForUpdateColumn(t, reorgInfo.currElement.ID)
+	var oldTableCol *table.Column
+	if oldCol != nil {
+		oldTableCol = table.FindCol(t.Cols(), oldCol.Name.L)
+	}
 	rowDecoder := decoder.NewRowDecoder(t, t.WritableCols(), decodeColMap)
 	failpoint.Inject("forceRowLevelChecksumOnUpdateColumnBackfill", func() {
 		orig := vardef.EnableRowLevelChecksum.Load()
 		defer vardef.EnableRowLevelChecksum.Store(orig)
 		vardef.EnableRowLevelChecksum.Store(true)
 	})
+	canFastPatch := oldCol != nil && newCol != nil && oldTableCol != nil &&
+		bCtx.tblCtx.GetRowEncodingConfig().RowEncoder.Enable &&
+		!hasGeneratedWritableCol(t)
+	var oldColCodec rowcodec.ColInfo
+	if oldCol != nil {
+		oldColCodec = rowcodec.ColInfo{
+			ID: oldCol.ID,
+			Ft: &oldCol.FieldType,
+		}
+	}
 	return &updateColumnWorker{
 		backfillCtx:    bCtx,
 		oldColInfo:     oldCol,
 		newColInfo:     newCol,
+		oldTableCol:    oldTableCol,
+		decodeColMap:   decodeColMap,
+		reorgInfo:      reorgInfo,
+		canFastPatch:   canFastPatch,
+		oldColCodec:    oldColCodec,
+		defaultVals:    make([]types.Datum, len(t.WritableCols())),
 		rowDecoder:     rowDecoder,
 		rowMap:         make(map[int64]types.Datum, len(decodeColMap)),
 		checksumNeeded: vardef.EnableRowLevelChecksum.Load(),
@@ -728,38 +797,54 @@ func getNextHandleKey(taskRange reorgBackfillTask,
 	return taskRange.endKey.Next()
 }
 
-func (w *updateColumnWorker) fetchRowColVals(txn kv.Transaction, taskRange reorgBackfillTask) ([]*rowRecord, kv.Key, bool, error) {
+func (w *updateColumnWorker) fetchRowColVals(txn kv.Transaction, taskRange reorgBackfillTask, maxRows, maxBytes int) ([]rowRecord, kv.Key, kv.Key, bool, error) {
 	w.rowRecords = w.rowRecords[:0]
+	w.rowKeyBuf = w.rowKeyBuf[:0]
+	w.rowValBuf = w.rowValBuf[:0]
 	startTime := time.Now()
 
 	// taskDone means that the added handle is out of taskRange.endHandle.
 	taskDone := false
 	var lastAccessedHandle kv.Key
+	var skippedKeyBuf []byte
+	batchBytes := 0
+	scanBatchSize := min(maxRows, 2048)
 	oprStartTime := startTime
-	err := iterateSnapshotKeys(w.jobContext, w.ddlCtx.store, taskRange.priority, taskRange.physicalTable.RecordPrefix(),
-		txn.StartTS(), taskRange.startKey, taskRange.endKey, func(handle kv.Handle, recordKey kv.Key, rawRow []byte) (bool, error) {
+	err := iterateSnapshotKeysWithScanBatch(w.jobContext, w.ddlCtx.store, taskRange.priority, taskRange.physicalTable.RecordPrefix(),
+		txn.StartTS(), taskRange.startKey, taskRange.endKey, scanBatchSize, func(handle kv.Handle, recordKey kv.Key, rawRow []byte) (bool, error) {
 			oprEndTime := time.Now()
 			logSlowOperations(oprEndTime.Sub(oprStartTime), "iterateSnapshotKeys in updateColumnWorker fetchRowColVals", 0)
 			oprStartTime = oprEndTime
 
 			taskDone = recordKey.Cmp(taskRange.endKey) >= 0
 
-			if taskDone || len(w.rowRecords) >= w.batchCnt {
+			if taskDone || len(w.rowRecords) >= maxRows || (len(w.rowRecords) > 0 && batchBytes >= maxBytes) {
 				return false, nil
 			}
 
+			prevLen := len(w.rowRecords)
 			if err1 := w.getRowRecord(handle, recordKey, rawRow); err1 != nil {
 				return false, errors.Trace(err1)
 			}
-			lastAccessedHandle = recordKey
+			if len(w.rowRecords) > prevLen {
+				rec := &w.rowRecords[len(w.rowRecords)-1]
+				batchBytes += len(rec.key) + len(rec.vals)
+				lastAccessedHandle = rec.key
+			} else {
+				skippedKeyBuf = append(skippedKeyBuf[:0], recordKey...)
+				lastAccessedHandle = skippedKeyBuf
+			}
 			if recordKey.Cmp(taskRange.endKey) == 0 {
 				taskDone = true
 				return false, nil
 			}
 			return true, nil
 		})
+	if lastAccessedHandle != nil {
+		lastAccessedHandle = lastAccessedHandle.Clone()
+	}
 
-	if len(w.rowRecords) == 0 {
+	if len(w.rowRecords) == 0 && lastAccessedHandle == nil {
 		taskDone = true
 	}
 
@@ -767,7 +852,7 @@ func (w *updateColumnWorker) fetchRowColVals(txn kv.Transaction, taskRange reorg
 		zap.Uint64("txnStartTS", txn.StartTS()),
 		zap.String("taskRange", taskRange.String()),
 		zap.Duration("takeTime", time.Since(startTime)))
-	return w.rowRecords, getNextHandleKey(taskRange, taskDone, lastAccessedHandle), taskDone, errors.Trace(err)
+	return w.rowRecords, lastAccessedHandle, getNextHandleKey(taskRange, taskDone, lastAccessedHandle), taskDone, errors.Trace(err)
 }
 
 var (
@@ -776,6 +861,94 @@ var (
 )
 
 func (w *updateColumnWorker) getRowRecord(handle kv.Handle, recordKey []byte, rawRow []byte) error {
+	if w.canFastPatch && rowcodec.IsNewFormat(rawRow) {
+		return w.getRowRecordFast(handle, recordKey, rawRow)
+	}
+	return w.getRowRecordSlow(handle, recordKey, rawRow)
+}
+
+func (w *updateColumnWorker) getRowRecordFast(handle kv.Handle, recordKey []byte, rawRow []byte) error {
+	if err := w.rowPatcher.Parse(rawRow); err != nil {
+		return errors.Trace(dbterror.ErrCantDecodeRecord.GenWithStackByArgs("column", err))
+	}
+	if w.rowPatcher.HasCol(w.newColInfo.ID) {
+		// The column is already added by update or insert statement, skip it.
+		return nil
+	}
+
+	sysTZ := w.loc
+	val, found, err := w.rowPatcher.DecodeCol(&w.oldColCodec, sysTZ)
+	if err != nil {
+		return errors.Trace(dbterror.ErrCantDecodeRecord.GenWithStackByArgs("column", err))
+	}
+	if !found {
+		val, err = tables.GetColDefaultValue(w.exprCtx, w.oldTableCol, w.defaultVals)
+		if err != nil {
+			return errors.Trace(dbterror.ErrCantDecodeRecord.GenWithStackByArgs("column", err))
+		}
+	}
+
+	var recordWarning *terror.Error
+	oldWarn := w.warnings.GetWarnings()
+	if oldWarn == nil {
+		oldWarn = []contextutil.SQLWarn{}
+	} else {
+		oldWarn = oldWarn[:0]
+	}
+	w.warnings.SetWarnings(oldWarn)
+
+	castInput := val
+	col := w.newColInfo
+	if castInput.Kind() == types.KindNull && col.FieldType.GetType() == mysql.TypeTimestamp && mysql.HasNotNullFlag(col.GetFlag()) {
+		if v, err := expression.GetTimeCurrentTimestamp(w.exprCtx.GetEvalCtx(), col.GetType(), col.GetDecimal()); err == nil {
+			// convert null value to timestamp should be substituted with current timestamp if NOT_NULL flag is set.
+			castInput = v
+		}
+	}
+	newColVal, err := table.CastColumnValue(w.exprCtx, castInput, w.newColInfo, false, false)
+	if err != nil {
+		return w.reformatErrors(err, castInput)
+	}
+	warn := w.warnings.GetWarnings()
+	if len(warn) != 0 {
+		//nolint:forcetypeassert
+		recordWarning = errors.Cause(w.reformatErrors(warn[0].Err, castInput)).(*terror.Error)
+	}
+
+	failpoint.Inject("MockReorgTimeoutInOneRegion", func(val failpoint.Value) {
+		//nolint:forcetypeassert
+		if val.(bool) {
+			if handle.IntValue() == 3000 && atomic.CompareAndSwapInt32(&testCheckReorgTimeout, 0, 1) {
+				failpoint.Return(errors.Trace(dbterror.ErrWaitReorgTimeout))
+			}
+		}
+	})
+
+	var checksum rowcodec.Checksum = rowcodec.NoChecksum{}
+	if w.checksumNeeded {
+		checksum = rowcodec.RawChecksum{Handle: handle}
+	}
+	valStart := len(w.rowValBuf)
+	w.rowValBuf, err = w.rowPatcher.InsertCol(w.newColInfo.ID, &newColVal, sysTZ, checksum, w.rowValBuf)
+	ec := w.exprCtx.GetEvalCtx().ErrCtx()
+	err = ec.HandleError(err)
+	if err != nil {
+		w.rowValBuf = w.rowValBuf[:valStart]
+		return errors.Trace(err)
+	}
+	valEnd := len(w.rowValBuf)
+	newRowVal := w.rowValBuf[valStart:valEnd:valEnd]
+
+	keyStart := len(w.rowKeyBuf)
+	w.rowKeyBuf = append(w.rowKeyBuf, recordKey...)
+	keyEnd := len(w.rowKeyBuf)
+	keyCopy := w.rowKeyBuf[keyStart:keyEnd:keyEnd]
+
+	w.rowRecords = append(w.rowRecords, rowRecord{key: keyCopy, vals: newRowVal, warning: recordWarning})
+	return nil
+}
+
+func (w *updateColumnWorker) getRowRecordSlow(handle kv.Handle, recordKey []byte, rawRow []byte) error {
 	sysTZ := w.loc
 	_, err := w.rowDecoder.DecodeTheExistedColumnMap(w.exprCtx, handle, rawRow, sysTZ, w.rowMap)
 	if err != nil {
@@ -805,14 +978,15 @@ func (w *updateColumnWorker) getRowRecord(handle kv.Handle, recordKey []byte, ra
 			w.rowMap[w.oldColInfo.ID] = v
 		}
 	}
-	newColVal, err := table.CastColumnValue(w.exprCtx, w.rowMap[w.oldColInfo.ID], w.newColInfo, false, false)
+	oldVal := w.rowMap[w.oldColInfo.ID]
+	newColVal, err := table.CastColumnValue(w.exprCtx, oldVal, w.newColInfo, false, false)
 	if err != nil {
-		return w.reformatErrors(err)
+		return w.reformatErrors(err, oldVal)
 	}
 	warn := w.warnings.GetWarnings()
 	if len(warn) != 0 {
 		//nolint:forcetypeassert
-		recordWarning = errors.Cause(w.reformatErrors(warn[0].Err)).(*terror.Error)
+		recordWarning = errors.Cause(w.reformatErrors(warn[0].Err, oldVal)).(*terror.Error)
 	}
 
 	failpoint.Inject("MockReorgTimeoutInOneRegion", func(val failpoint.Value) {
@@ -847,21 +1021,26 @@ func (w *updateColumnWorker) getRowRecord(handle kv.Handle, recordKey []byte, ra
 		return errors.Trace(err)
 	}
 
-	w.rowRecords = append(w.rowRecords, &rowRecord{key: recordKey, vals: newRowVal, warning: recordWarning})
+	keyStart := len(w.rowKeyBuf)
+	w.rowKeyBuf = append(w.rowKeyBuf, recordKey...)
+	keyEnd := len(w.rowKeyBuf)
+	keyCopy := w.rowKeyBuf[keyStart:keyEnd:keyEnd]
+
+	w.rowRecords = append(w.rowRecords, rowRecord{key: keyCopy, vals: newRowVal, warning: recordWarning})
 	w.cleanRowMap()
 	return nil
 }
 
 // reformatErrors casted error because `convertTo` function couldn't package column name and datum value for some errors.
-func (w *updateColumnWorker) reformatErrors(err error) error {
+func (w *updateColumnWorker) reformatErrors(err error, oldVal types.Datum) error {
 	// Since row count is not precious in concurrent reorganization, here we substitute row count with datum value.
 	if types.ErrTruncated.Equal(err) || types.ErrDataTooLong.Equal(err) {
-		dStr := datumToStringNoErr(w.rowMap[w.oldColInfo.ID])
+		dStr := datumToStringNoErr(oldVal)
 		err = types.ErrTruncated.GenWithStack("Data truncated for column '%s', value is '%s'", w.oldColInfo.Name, dStr)
 	}
 
 	if types.ErrWarnDataOutOfRange.Equal(err) {
-		dStr := datumToStringNoErr(w.rowMap[w.oldColInfo.ID])
+		dStr := datumToStringNoErr(oldVal)
 		err = types.ErrWarnDataOutOfRange.GenWithStack("Out of range value for column '%s', the value is '%s'", w.oldColInfo.Name, dStr)
 	}
 	return err
@@ -880,71 +1059,350 @@ func (w *updateColumnWorker) cleanRowMap() {
 	}
 }
 
+func (w *updateColumnWorker) configureUpdateColumnTxn(txn kv.Transaction, handleRange reorgBackfillTask) error {
+	updateTxnEntrySizeLimitIfNeeded(txn)
+
+	// Because TiCDC do not want this kind of change,
+	// so we set the lossy DDL reorg txn source to 1 to
+	// avoid TiCDC to replicate this kind of change.
+	var txnSource uint64
+	if val := txn.GetOption(kv.TxnSource); val != nil {
+		txnSource, _ = val.(uint64)
+	}
+	if err := kv.SetLossyDDLReorgSource(&txnSource, kv.LossyDDLColumnReorgSource); err != nil {
+		return errors.Trace(err)
+	}
+	txn.SetOption(kv.TxnSource, txnSource)
+	txn.SetOption(kv.Priority, handleRange.priority)
+	txn.SetOption(kv.Enable1PC, true)
+	txn.SetOption(kv.EnableAsyncCommit, true)
+	if tagger := w.GetCtx().getResourceGroupTaggerForTopSQL(handleRange.getJobID()); tagger != nil {
+		txn.SetOption(kv.ResourceGroupTagger, tagger)
+	}
+	txn.SetOption(kv.ResourceGroupName, w.jobContext.resourceGroupName)
+	return nil
+}
+
+func (w *updateColumnWorker) stageRowRecords(txn kv.Transaction, rowRecords []rowRecord) (scanCount, addedCount int, warningsMap map[errors.ErrorID]*terror.Error, warningsCountMap map[errors.ErrorID]int64, err error) {
+	warningsMap = make(map[errors.ErrorID]*terror.Error, 2)
+	warningsCountMap = make(map[errors.ErrorID]int64, 2)
+	for i := range rowRecords {
+		rec := &rowRecords[i]
+		scanCount++
+		if err = txn.Set(rec.key, rec.vals); err != nil {
+			return scanCount, addedCount, warningsMap, warningsCountMap, errors.Trace(err)
+		}
+		addedCount++
+		if rec.warning != nil {
+			if _, ok := warningsCountMap[rec.warning.ID()]; ok {
+				warningsCountMap[rec.warning.ID()]++
+			} else {
+				warningsCountMap[rec.warning.ID()] = 1
+				warningsMap[rec.warning.ID()] = rec.warning
+			}
+		}
+	}
+	return scanCount, addedCount, warningsMap, warningsCountMap, nil
+}
+
 // BackfillData will backfill the table record in a transaction. A lock corresponds to a rowKey if the value of rowKey is changed.
 func (w *updateColumnWorker) BackfillData(_ context.Context, handleRange reorgBackfillTask) (taskCtx backfillTaskContext, errInTxn error) {
+	maxRows, maxBytes, _ := effectiveUpdateColumnBatch(w.batchCnt)
+	return w.backfillDataWithLimit(handleRange, maxRows, maxBytes)
+}
+
+func (w *updateColumnWorker) backfillDataWithLimit(handleRange reorgBackfillTask, maxRows, maxBytes int) (taskCtx backfillTaskContext, errInTxn error) {
 	oprStartTime := time.Now()
 	ctx := kv.WithInternalSourceAndTaskType(context.Background(), w.jobContext.ddlJobSourceType(), kvutil.ExplicitTypeDDL)
 	errInTxn = kv.RunInNewTxn(ctx, w.ddlCtx.store, true, func(_ context.Context, txn kv.Transaction) error {
 		taskCtx.addedCount = 0
 		taskCtx.scanCount = 0
-		updateTxnEntrySizeLimitIfNeeded(txn)
-
-		// Because TiCDC do not want this kind of change,
-		// so we set the lossy DDL reorg txn source to 1 to
-		// avoid TiCDC to replicate this kind of change.
-		var txnSource uint64
-		if val := txn.GetOption(kv.TxnSource); val != nil {
-			txnSource, _ = val.(uint64)
-		}
-		err := kv.SetLossyDDLReorgSource(&txnSource, kv.LossyDDLColumnReorgSource)
-		if err != nil {
+		if err := w.configureUpdateColumnTxn(txn, handleRange); err != nil {
 			return errors.Trace(err)
 		}
-		txn.SetOption(kv.TxnSource, txnSource)
 
-		txn.SetOption(kv.Priority, handleRange.priority)
-		if tagger := w.GetCtx().getResourceGroupTaggerForTopSQL(handleRange.getJobID()); tagger != nil {
-			txn.SetOption(kv.ResourceGroupTagger, tagger)
-		}
-		txn.SetOption(kv.ResourceGroupName, w.jobContext.resourceGroupName)
-
-		rowRecords, nextKey, taskDone, err := w.fetchRowColVals(txn, handleRange)
+		rowRecords, _, nextKey, taskDone, err := w.fetchRowColVals(txn, handleRange, maxRows, maxBytes)
 		if err != nil {
 			return errors.Trace(err)
 		}
 		taskCtx.nextKey = nextKey
 		taskCtx.done = taskDone
 
-		// Optimize for few warnings!
-		warningsMap := make(map[errors.ErrorID]*terror.Error, 2)
-		warningsCountMap := make(map[errors.ErrorID]int64, 2)
-		for _, rowRecord := range rowRecords {
-			taskCtx.scanCount++
-
-			err = txn.Set(rowRecord.key, rowRecord.vals)
-			if err != nil {
-				return errors.Trace(err)
-			}
-			taskCtx.addedCount++
-			if rowRecord.warning != nil {
-				if _, ok := warningsCountMap[rowRecord.warning.ID()]; ok {
-					warningsCountMap[rowRecord.warning.ID()]++
-				} else {
-					warningsCountMap[rowRecord.warning.ID()] = 1
-					warningsMap[rowRecord.warning.ID()] = rowRecord.warning
-				}
-			}
+		scanCnt, addedCnt, warningsMap, warningsCountMap, err := w.stageRowRecords(txn, rowRecords)
+		if err != nil {
+			return errors.Trace(err)
 		}
-
-		// Collect the warnings.
+		taskCtx.scanCount = scanCnt
+		taskCtx.addedCount = addedCnt
 		taskCtx.warnings, taskCtx.warningsCount = warningsMap, warningsCountMap
-
 		taskCtx.writtenBytes = txn.Size()
 		return nil
 	})
 	logSlowOperations(time.Since(oprStartTime), "BackfillData", 3000)
 	failpoint.InjectCall("mockUpdateColumnWorkerStuck")
 	return
+}
+
+func (w *updateColumnWorker) retryBatchRange(batchRange reorgBackfillTask) (backfillTaskContext, error) {
+	retryWorker, err := newUpdateColumnWorker(w.id, batchRange.physicalTable, w.decodeColMap, w.reorgInfo, w.jobContext)
+	if err != nil {
+		return backfillTaskContext{}, errors.Trace(err)
+	}
+	if retryWorker == nil {
+		return backfillTaskContext{}, errors.New("failed to initialize retry update column worker")
+	}
+	maxRows, maxBytes, _ := effectiveUpdateColumnBatch(w.batchCnt)
+	var agg backfillTaskContext
+	agg.warnings = make(map[errors.ErrorID]*terror.Error, 2)
+	agg.warningsCount = make(map[errors.ErrorID]int64, 2)
+	curRange := batchRange
+	for {
+		part, err := retryWorker.backfillDataWithLimit(curRange, maxRows, maxBytes)
+		if err != nil {
+			return agg, errors.Trace(err)
+		}
+		agg.addedCount += part.addedCount
+		agg.scanCount += part.scanCount
+		agg.writtenBytes += part.writtenBytes
+		for id, warn := range part.warnings {
+			agg.warnings[id] = warn
+			agg.warningsCount[id] += part.warningsCount[id]
+		}
+		if part.done {
+			agg.done = true
+			agg.nextKey = part.nextKey
+			break
+		}
+		curRange.startKey = part.nextKey
+	}
+	return agg, nil
+}
+
+func (w *updateColumnWorker) backfillTask(ctx context.Context, d *ddlCtx, task *reorgBackfillTask) *backfillResult {
+	maxRows, maxBytes, pipelineDepth := effectiveUpdateColumnBatch(w.batchCnt)
+	handleRange := *task
+	result := &backfillResult{
+		taskID:   task.id,
+		nextKey:  handleRange.startKey,
+	}
+	startTime := time.Now()
+	jobID := task.getJobID()
+	rc := d.getReorgCtx(jobID)
+
+	if pipelineDepth <= 1 {
+		lastLogCount := 0
+		lastLogTime := startTime
+		for {
+			if err := d.isReorgRunnable(d.ctx, false); err != nil {
+				result.err = err
+				return result
+			}
+			taskCtx, err := w.backfillDataWithLimit(handleRange, maxRows, maxBytes)
+			if err != nil {
+				result.err = err
+				return result
+			}
+			w.AddMetricInfo(float64(taskCtx.addedCount))
+			mergeBackfillCtxToResult(&taskCtx, result)
+			rc.increaseRowCount(int64(taskCtx.addedCount))
+			rc.mergeWarnings(taskCtx.warnings, taskCtx.warningsCount)
+			accountBackfillTxnRU(rc, jobID, taskCtx.writtenBytes)
+
+			if num := result.scanCount - lastLogCount; num >= 90000 {
+				lastLogCount = result.scanCount
+				logutil.DDLLogger().Info("backfill worker back fill column", zap.Stringer("worker", w),
+					zap.Int("addedCount", result.addedCount), zap.Int("scanCount", result.scanCount),
+					zap.String("next key", hex.EncodeToString(taskCtx.nextKey)),
+					zap.Float64("speed(rows/s)", float64(num)/time.Since(lastLogTime).Seconds()))
+				lastLogTime = time.Now()
+			}
+			handleRange.startKey = taskCtx.nextKey
+			if taskCtx.done {
+				break
+			}
+		}
+		failpoint.InjectCall("afterHandleBackfillTask", task.jobID)
+		logutil.DDLLogger().Info("backfill worker finish task",
+			zap.Stringer("worker", w), zap.Stringer("task", task),
+			zap.Int("added count", result.addedCount),
+			zap.Int("scan count", result.scanCount),
+			zap.String("next key", hex.EncodeToString(result.nextKey)),
+			zap.Stringer("take time", time.Since(startTime)))
+		if ResultCounterForTest != nil && result.err == nil {
+			ResultCounterForTest.Add(1)
+		}
+		return result
+	}
+
+	pipeCtx, pipeCancel := context.WithCancel(ctx)
+	defer pipeCancel()
+
+	sem := make(chan struct{}, pipelineDepth)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var firstErr error
+	lastLogCount := 0
+	lastLogTime := startTime
+
+	setErr := func(err error) {
+		if err == nil {
+			return
+		}
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = err
+			pipeCancel()
+		}
+		mu.Unlock()
+	}
+	getErr := func() error {
+		mu.Lock()
+		err := firstErr
+		mu.Unlock()
+		return err
+	}
+	recordCommitted := func(addedCnt, scanCnt, writtenBytes int, warnings map[errors.ErrorID]*terror.Error, warningsCount map[errors.ErrorID]int64, nextKey kv.Key) {
+		w.AddMetricInfo(float64(addedCnt))
+		rc.increaseRowCount(int64(addedCnt))
+		rc.mergeWarnings(warnings, warningsCount)
+		accountBackfillTxnRU(rc, jobID, writtenBytes)
+
+		mu.Lock()
+		result.addedCount += addedCnt
+		result.scanCount += scanCnt
+		if num := result.scanCount - lastLogCount; num >= 90000 {
+			lastLogCount = result.scanCount
+			logutil.DDLLogger().Info("backfill worker back fill column", zap.Stringer("worker", w),
+				zap.Int("addedCount", result.addedCount), zap.Int("scanCount", result.scanCount),
+				zap.String("next key", hex.EncodeToString(nextKey)),
+				zap.Float64("speed(rows/s)", float64(num)/time.Since(lastLogTime).Seconds()))
+			lastLogTime = time.Now()
+		}
+		mu.Unlock()
+	}
+
+	kvCtx := kv.WithInternalSourceAndTaskType(context.Background(), w.jobContext.ddlJobSourceType(), kvutil.ExplicitTypeDDL)
+
+	for {
+		if err := d.isReorgRunnable(d.ctx, false); err != nil {
+			setErr(err)
+			break
+		}
+		if getErr() != nil {
+			break
+		}
+
+		var acquired bool
+		select {
+		case sem <- struct{}{}:
+			acquired = true
+		case <-pipeCtx.Done():
+		}
+		if !acquired {
+			break
+		}
+		if getErr() != nil {
+			<-sem
+			break
+		}
+
+		txn, err := w.ddlCtx.store.Begin()
+		if err != nil {
+			<-sem
+			setErr(errors.Trace(err))
+			break
+		}
+		if err := w.configureUpdateColumnTxn(txn, handleRange); err != nil {
+			_ = txn.Rollback()
+			<-sem
+			setErr(err)
+			break
+		}
+
+		rowRecords, lastKey, nextKey, taskDone, err := w.fetchRowColVals(txn, handleRange, maxRows, maxBytes)
+		if err != nil {
+			_ = txn.Rollback()
+			<-sem
+			setErr(err)
+			break
+		}
+
+		if len(rowRecords) == 0 {
+			_ = txn.Rollback()
+			<-sem
+			handleRange.startKey = nextKey
+			result.nextKey = nextKey
+			if taskDone {
+				break
+			}
+			continue
+		}
+
+		scanCnt, addedCnt, warningsMap, warningsCountMap, err := w.stageRowRecords(txn, rowRecords)
+		if err != nil {
+			_ = txn.Rollback()
+			<-sem
+			setErr(err)
+			break
+		}
+		writtenBytes := txn.Size()
+		batchRange := handleRange
+		batchRange.endKey = lastKey
+
+		wg.Add(1)
+		go func(txn kv.Transaction, batchRange reorgBackfillTask, nextKey kv.Key, addedCnt, scanCnt, writtenBytes int,
+			warnings map[errors.ErrorID]*terror.Error, warningsCount map[errors.ErrorID]int64) {
+			defer func() {
+				<-sem
+				wg.Done()
+			}()
+			oprStartTime := time.Now()
+			err := txn.Commit(kvCtx)
+			if err != nil {
+				_ = txn.Rollback()
+				if kv.IsTxnRetryableError(err) {
+					retryRes, retryErr := w.retryBatchRange(batchRange)
+					if retryErr != nil {
+						setErr(retryErr)
+						return
+					}
+					recordCommitted(retryRes.addedCount, retryRes.scanCount, retryRes.writtenBytes, retryRes.warnings, retryRes.warningsCount, nextKey)
+					logSlowOperations(time.Since(oprStartTime), "BackfillData", 3000)
+					failpoint.InjectCall("mockUpdateColumnWorkerStuck")
+					return
+				}
+				setErr(errors.Trace(err))
+				return
+			}
+			recordCommitted(addedCnt, scanCnt, writtenBytes, warnings, warningsCount, nextKey)
+			logSlowOperations(time.Since(oprStartTime), "BackfillData", 3000)
+			failpoint.InjectCall("mockUpdateColumnWorkerStuck")
+		}(txn, batchRange, nextKey, addedCnt, scanCnt, writtenBytes, warningsMap, warningsCountMap)
+
+		handleRange.startKey = nextKey
+		if taskDone {
+			break
+		}
+	}
+
+	wg.Wait()
+	if err := getErr(); err != nil {
+		result.err = err
+		return result
+	}
+	result.nextKey = handleRange.startKey
+
+	failpoint.InjectCall("afterHandleBackfillTask", task.jobID)
+	logutil.DDLLogger().Info("backfill worker finish task",
+		zap.Stringer("worker", w), zap.Stringer("task", task),
+		zap.Int("added count", result.addedCount),
+		zap.Int("scan count", result.scanCount),
+		zap.String("next key", hex.EncodeToString(result.nextKey)),
+		zap.Stringer("take time", time.Since(startTime)))
+	if ResultCounterForTest != nil && result.err == nil {
+		ResultCounterForTest.Add(1)
+	}
+	return result
 }
 
 func validatePosition(tblInfo *model.TableInfo, oldCol *model.ColumnInfo, pos *ast.ColumnPosition) error {

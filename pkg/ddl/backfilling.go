@@ -358,8 +358,15 @@ func closeBackfillWorkers(workers []*backfillWorker) {
 // ResultCounterForTest is used for test.
 var ResultCounterForTest *atomic.Int32
 
+type rangeBackfiller interface {
+	backfillTask(ctx context.Context, d *ddlCtx, task *reorgBackfillTask) *backfillResult
+}
+
 // handleBackfillTask backfills range [task.startHandle, task.endHandle) handle's index to table.
 func (w *backfillWorker) handleBackfillTask(d *ddlCtx, task *reorgBackfillTask, bf backfiller) *backfillResult {
+	if rbf, ok := bf.(rangeBackfiller); ok {
+		return rbf.backfillTask(w.resultCtx, d, task)
+	}
 	handleRange := *task
 	result := &backfillResult{
 		taskID:     task.id,
@@ -629,6 +636,64 @@ func splitRangesByKeys(ranges []kv.KeyRange, splitKeys []kv.Key) []kv.KeyRange {
 	return ret
 }
 
+// extractRegionBucketSplitKeys extracts strictly monotonic interior bucket split keys
+// from TiKV KeyLocations, clamped to each location's [StartKey, EndKey).
+func extractRegionBucketSplitKeys(locs []*tikv.KeyLocation) []kv.Key {
+	var bucketKeys []kv.Key
+	for _, loc := range locs {
+		if loc == nil || loc.Buckets == nil || len(loc.Buckets.Keys) <= 2 {
+			continue
+		}
+		for _, k := range loc.Buckets.Keys[1 : len(loc.Buckets.Keys)-1] {
+			if len(k) == 0 {
+				continue
+			}
+			if len(loc.StartKey) > 0 && bytes.Compare(k, loc.StartKey) <= 0 {
+				continue
+			}
+			if len(loc.EndKey) > 0 && bytes.Compare(k, loc.EndKey) >= 0 {
+				continue
+			}
+			if len(bucketKeys) > 0 && bytes.Compare(k, bucketKeys[len(bucketKeys)-1]) <= 0 {
+				continue
+			}
+			bucketKeys = append(bucketKeys, kv.Key(k))
+		}
+	}
+	return bucketKeys
+}
+
+// splitRangesByRegionBuckets subdivides large region ranges (such as 500MiB+ NextGen/Premium
+// regions) using TiKV Region Bucket boundaries so backfill workers stay saturated even when
+// a table spans only a handful of regions. Falls back to the original ranges on any error.
+func splitRangesByRegionBuckets(ctx context.Context, store kv.Storage, ranges []kv.KeyRange) []kv.KeyRange {
+	if len(ranges) == 0 {
+		return ranges
+	}
+	s, ok := store.(tikv.Storage)
+	if !ok {
+		return ranges
+	}
+	rc := s.GetRegionCache()
+	if rc == nil {
+		return ranges
+	}
+	tikvRanges := make([]tikv.KeyRange, len(ranges))
+	for i, r := range ranges {
+		tikvRanges[i] = tikv.KeyRange{StartKey: r.StartKey, EndKey: r.EndKey}
+	}
+	bo := tikv.NewBackofferWithVars(ctx, 10000, nil)
+	locs, err := rc.BatchLocateKeyRanges(bo, tikvRanges, tikv.WithNeedBuckets())
+	if err != nil || len(locs) == 0 {
+		return ranges
+	}
+	bucketKeys := extractRegionBucketSplitKeys(locs)
+	if len(bucketKeys) == 0 {
+		return ranges
+	}
+	return splitRangesByKeys(ranges, bucketKeys)
+}
+
 func validateAndFillRanges(ranges []kv.KeyRange, startKey, endKey []byte) error {
 	failpoint.Inject("validateAndFillRangesErr", func() {
 		failpoint.Return(dbterror.ErrInvalidSplitRegionRanges.GenWithStackByArgs("mock"))
@@ -715,6 +780,11 @@ func getActualEndKey(
 	if bfTp == typeAddIndexWorker && job.ReorgMeta.ReorgTp == model.ReorgTypeIngest {
 		// Ingest worker uses coprocessor to read table data. It is fast enough,
 		// we don't need to get the actual end key of this range.
+		return rangeEnd
+	}
+	if bfTp == typeUpdateColumnWorker && rangeEnd.Cmp(reorgInfo.EndKey) < 0 {
+		// Interior region boundaries are fixed PD split keys; only the rightmost
+		// range needs GetRangeEndKey to bound concurrent tail appends.
 		return rangeEnd
 	}
 
@@ -1107,6 +1177,9 @@ func (dc *ddlCtx) writePhysicalTableRecord(
 			if len(kvRanges) == 0 {
 				break
 			}
+			if bfWorkerType == typeUpdateColumnWorker {
+				kvRanges = splitRangesByRegionBuckets(egCtx, dc.store, kvRanges)
+			}
 			logutil.DDLLogger().Info("start backfill workers to reorg record",
 				zap.Stringer("type", bfWorkerType),
 				zap.Int("workerCnt", exec.currentWorkerSize()),
@@ -1169,6 +1242,11 @@ type recordIterFunc func(h kv.Handle, rowKey kv.Key, rawRecord []byte) (more boo
 
 func iterateSnapshotKeys(ctx *ReorgContext, store kv.Storage, priority int, keyPrefix kv.Key, version uint64,
 	startKey kv.Key, endKey kv.Key, fn recordIterFunc) error {
+	return iterateSnapshotKeysWithScanBatch(ctx, store, priority, keyPrefix, version, startKey, endKey, 0, fn)
+}
+
+func iterateSnapshotKeysWithScanBatch(ctx *ReorgContext, store kv.Storage, priority int, keyPrefix kv.Key, version uint64,
+	startKey kv.Key, endKey kv.Key, scanBatchSize int, fn recordIterFunc) error {
 	isRecord := tablecodec.IsRecordKey(keyPrefix.Next())
 	var firstKey kv.Key
 	if startKey == nil {
@@ -1187,6 +1265,10 @@ func iterateSnapshotKeys(ctx *ReorgContext, store kv.Storage, priority int, keyP
 	ver := kv.Version{Ver: version}
 	snap := store.GetSnapshot(ver)
 	snap.SetOption(kv.Priority, priority)
+	snap.SetOption(kv.NotFillCache, true)
+	if scanBatchSize > 0 {
+		snap.SetOption(kv.ScanBatchSize, scanBatchSize)
+	}
 	snap.SetOption(kv.RequestSourceInternal, true)
 	snap.SetOption(kv.RequestSourceType, ctx.ddlJobSourceType())
 	snap.SetOption(kv.ExplicitRequestSourceType, kvutil.ExplicitTypeDDL)

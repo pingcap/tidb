@@ -99,6 +99,10 @@ func (decoder *DatumMapDecoder) DecodeToDatumMap(rowData []byte, row map[int64]t
 }
 
 func (decoder *DatumMapDecoder) decodeColDatum(col *ColInfo, colData []byte) (types.Datum, error) {
+	return decodeColDatum(col, colData, decoder.loc)
+}
+
+func decodeColDatum(col *ColInfo, colData []byte, loc *time.Location) (types.Datum, error) {
 	var d types.Datum
 	switch col.Ft.GetType() {
 	case mysql.TypeLonglong, mysql.TypeLong, mysql.TypeInt24, mysql.TypeShort, mysql.TypeTiny:
@@ -140,7 +144,7 @@ func (decoder *DatumMapDecoder) decodeColDatum(col *ColInfo, colData []byte) (ty
 			return d, err
 		}
 		if col.Ft.GetType() == mysql.TypeTimestamp && !t.IsZero() {
-			err = t.ConvertTimeZone(time.UTC, decoder.loc)
+			err = t.ConvertTimeZone(time.UTC, loc)
 			if err != nil {
 				return d, err
 			}

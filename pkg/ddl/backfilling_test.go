@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl/copr"
 	"github.com/pingcap/tidb/pkg/ddl/ingest"
@@ -52,6 +53,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/pingcap/tidb/pkg/util/timeutil"
 	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/tikv"
 	pderr "github.com/tikv/pd/client/errs"
 	"go.uber.org/atomic"
 )
@@ -878,6 +880,37 @@ func TestSplitRangesByKeys(t *testing.T) {
 		result := splitRangesByKeys(tt.ranges, tt.splitKeys)
 		require.EqualValues(t, len(tt.expected), len(result), "keys mismatch", tt.name)
 	}
+}
+
+func TestExtractRegionBucketSplitKeys(t *testing.T) {
+	k := func(b byte) []byte { return []byte{b} }
+	locs := []*tikv.KeyLocation{
+		nil,
+		{StartKey: k(0), EndKey: k(10), Buckets: nil},
+		{StartKey: k(0), EndKey: k(10), Buckets: &metapb.Buckets{Keys: [][]byte{k(0), k(10)}}},
+		{
+			StartKey: k(10),
+			EndKey:   k(40),
+			Buckets:  &metapb.Buckets{Keys: [][]byte{k(10), k(8), k(20), k(20), k(30), k(40), k(45)}},
+		},
+		{
+			StartKey: k(40),
+			EndKey:   k(70),
+			Buckets:  &metapb.Buckets{Keys: [][]byte{k(40), k(50), k(60), k(70)}},
+		},
+	}
+	keys := extractRegionBucketSplitKeys(locs)
+	require.Equal(t, []kv.Key{kv.Key(k(20)), kv.Key(k(30)), kv.Key(k(50)), kv.Key(k(60))}, keys)
+
+	ranges := []kv.KeyRange{{StartKey: k(10), EndKey: k(70)}}
+	split := splitRangesByKeys(ranges, keys)
+	require.Equal(t, []kv.KeyRange{
+		{StartKey: k(10), EndKey: k(20)},
+		{StartKey: k(20), EndKey: k(30)},
+		{StartKey: k(30), EndKey: k(50)},
+		{StartKey: k(50), EndKey: k(60)},
+		{StartKey: k(60), EndKey: k(70)},
+	}, split)
 }
 
 func TestMergeTempIndexResultSinkReportsWrittenBytes(t *testing.T) {
