@@ -1200,6 +1200,33 @@ fn send_rate_capacity(keep_order: bool, request_source: &tidb_kv::RequestSource,
     }
 }
 
+/// A coprocessor worker goroutine's stack: its future lives on the heap;
+/// reserved address space, committed as touched.
+const COP_WORKER_STACK_BYTES: usize = 1024 * 1024;
+
+/// Starts one `copIteratorWorker`. Go's are goroutines: from a goroutine one
+/// starts beside it (`proc::go`), entered into the query runtime as a task
+/// of it would be, so its RPCs take the statement worker's transport and its
+/// hand-offs with the consumer stay on that thread; elsewhere it is a task of
+/// the query runtime.
+fn spawn_cop_worker<F>(runtime: &tokio::runtime::Runtime, worker: F, inherit_labels: bool)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    if tidb_goruntime::proc::is_goroutine() {
+        let handle = runtime.handle().clone();
+        let worker = tidb_cpuprofile::labels::inherit_future(worker);
+        drop(
+            tidb_goruntime::proc::go(COP_WORKER_STACK_BYTES, move || tidb_goruntime::proc::block_on_in(&handle, worker))
+                .expect("start a coprocessor worker goroutine"),
+        );
+    } else if inherit_labels {
+        drop(runtime.spawn(tidb_cpuprofile::labels::inherit_future(worker)));
+    } else {
+        drop(runtime.spawn(worker));
+    }
+}
+
 pub(crate) fn start_concurrent<R: CopWorkerSource + Send + 'static>(
     source: R,
     lite_fallback: bool,
@@ -1293,11 +1320,7 @@ pub(crate) fn start_concurrent<R: CopWorkerSource + Send + 'static>(
             Arc::clone(wake),
             usize::from(index >= normal_workers),
         );
-        if inherited_labels.is_some() {
-            drop(runtime.spawn(tidb_cpuprofile::labels::inherit_future(worker)));
-        } else {
-            drop(runtime.spawn(worker));
-        }
+        spawn_cop_worker(runtime, worker, inherited_labels.is_some());
     }
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/ticase-4171").is_some_and(|val| val.bool()) {
         if let Some(tracker) = &mem_tracker {
@@ -1473,6 +1496,23 @@ mod tests {
         assert!(!action.destroy_token_if_needed());
         action.action(&tracker);
         assert_eq!(fallback.acted.load(Ordering::SeqCst), 2, "a disabled action falls back");
+    }
+
+    /// Go's `copIteratorWorker` goroutines: one a goroutine starts runs on
+    /// that goroutine's thread, not on a query runtime thread.
+    #[test]
+    fn a_goroutines_cop_worker_runs_on_its_thread() {
+        let runtime = Arc::new(tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap());
+        let query = Arc::clone(&runtime);
+        let (caller, worker) = tidb_goruntime::proc::spawn(256 * 1024, move || {
+            let (sent, received) = tidb_goruntime::chan::bounded(1);
+            spawn_cop_worker(&query, async move { sent.send(std::thread::current().id()).unwrap() }, false);
+            (std::thread::current().id(), received.recv().unwrap())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        assert_eq!(caller, worker);
     }
 
     #[test]
