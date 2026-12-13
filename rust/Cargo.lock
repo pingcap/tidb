@@ -18253,6 +18253,7 @@ dependencies = [
  "fail",
  "farmhash",
  "futures",
+ "hyper 1.10.1",
  "iana-time-zone",
  "lazy_static",
  "log",

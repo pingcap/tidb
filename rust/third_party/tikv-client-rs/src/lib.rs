@@ -172,6 +172,7 @@ mod resource_control;
 mod stats;
 mod store;
 pub use store::connection_thread;
+pub use pd::home as pd_home;
 mod timestamp;
 pub mod util;
 

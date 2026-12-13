@@ -171,7 +171,7 @@ pub(crate) struct TsoStream {
     /// Go `evicted`: set before the connection manager cancels the stream
     /// for evicting it, so its pending requests fail with a retryable error.
     evicted: AtomicBool,
-    recv_loop: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    recv_loop: Mutex<Option<crate::pd::home::Task<()>>>,
 }
 
 impl TsoStream {
@@ -215,7 +215,7 @@ impl TsoStream {
             outbound_rx,
             stream.cancel.clone(),
         );
-        let handle = tokio::spawn(recv_loop(Arc::clone(&stream), responses, pending_rx));
+        let handle = crate::pd::home::spawn(recv_loop(Arc::clone(&stream), responses, pending_rx));
         *stream.recv_loop.lock().unwrap() = Some(handle);
         stream
     }

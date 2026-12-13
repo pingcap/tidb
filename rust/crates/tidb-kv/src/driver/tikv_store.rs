@@ -191,6 +191,7 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
                 run: |handle, future| tidb_goruntime::proc::block_on_in(handle, future),
             });
             tikv_client::connection_thread::set_local_reactor(tidb_goruntime::proc::worker_reactor);
+            tikv_client::pd_home::set_home(pd_client_home);
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(crate::rpc::go_max_procs())
                 .thread_name("tikv-store")
@@ -200,6 +201,16 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
                 .map_err(|error| error.to_string())
         })
         .clone()
+}
+
+/// The PD client's home (`tikv_client::pd_home`): a dedicated goroutine
+/// thread. The TSO dispatcher, its streams' receive loops and PD's gRPC
+/// connections then hand a request and its response to each other on one
+/// thread, as Go's scheduler runs a woken goroutine on the waker's P,
+/// instead of waking one store runtime thread per hand-off.
+fn pd_client_home(job: tikv_client::pd_home::Job) {
+    static HOME: OnceLock<tidb_goruntime::proc::Dedicated> = OnceLock::new();
+    HOME.get_or_init(|| tidb_goruntime::proc::Dedicated::start("pd-client").expect("pd-client thread")).spawn(job);
 }
 
 impl TikvStore {
@@ -630,7 +641,8 @@ impl<PdC: PdClient> TikvStore<PdC> {
         let option = tikv_client::oracle::OracleOption {
             txn_scope: tikv_client::oracle::GLOBAL_TXN_SCOPE.to_owned(),
         };
-        // The PD oracle spawns its request on the current runtime.
+        // The request is handed to the TSO dispatcher here; a retry's timer
+        // belongs to the store runtime.
         let _runtime = self.runtime.enter();
         StoreTimestampFuture {
             runtime: Arc::clone(&self.runtime),

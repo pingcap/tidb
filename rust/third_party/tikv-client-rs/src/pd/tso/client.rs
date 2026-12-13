@@ -10,7 +10,6 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use async_trait::async_trait;
 use rand::Rng;
-use tokio::task::JoinHandle;
 
 use super::dispatcher::{TsoDispatcher, TsoServiceProvider};
 use super::request::Request;
@@ -49,7 +48,7 @@ pub(crate) struct CliCore {
     /// Go `updateConCtxsCh`: one pending wake-up.
     update_con_ctxs: tokio::sync::Notify,
     /// Go `checkLeader` goroutines, joined on close.
-    background: Mutex<Vec<JoinHandle<()>>>,
+    background: Mutex<Vec<crate::pd::home::Task<()>>>,
     self_ref: std::sync::Weak<CliCore>,
 }
 
@@ -59,7 +58,7 @@ pub(crate) struct Cli {
     /// Go `dispatcher` (set once, `CompareAndSwap(nil, ...)`).
     dispatcher: OnceLock<Arc<TsoDispatcher>>,
     /// Go `wg`: the dispatcher loop and the connection-contexts updater.
-    workers: Mutex<Vec<JoinHandle<()>>>,
+    workers: Mutex<Vec<crate::pd::home::Task<()>>>,
     #[cfg(test)]
     close_gate: tokio::sync::Mutex<()>,
 }
@@ -109,13 +108,13 @@ impl Cli {
         self.workers
             .lock()
             .unwrap()
-            .push(tokio::spawn(core.connection_ctxs_updater()));
+            .push(crate::pd::home::spawn(core.connection_ctxs_updater()));
         // Go checks the members synchronously here. The owner publishes a
         // client from inside its own membership refresh, so the check runs
         // beside it instead of waiting on that refresh; closing the client
         // abandons it.
         let check_core = Arc::clone(&self.core);
-        self.workers.lock().unwrap().push(tokio::spawn(async move {
+        self.workers.lock().unwrap().push(crate::pd::home::spawn(async move {
             let result = tokio::select! {
                 result = check_core.svc_discovery.check_member_changed() => result,
                 _ = check_core.ctx.cancelled() => return,
@@ -179,7 +178,7 @@ impl Cli {
         self.workers
             .lock()
             .unwrap()
-            .push(tokio::spawn(dispatcher.handle_dispatcher()));
+            .push(crate::pd::home::spawn(dispatcher.handle_dispatcher()));
     }
 
     /// Go `DispatchRequest`: `Err((retryable, error, request))`. The request
@@ -559,7 +558,7 @@ impl CliCore {
                         let core = Arc::clone(self);
                         let check_ctx = ctx.clone();
                         let leader_url = url.clone();
-                        let handle = tokio::spawn(async move {
+                        let handle = crate::pd::home::spawn(async move {
                             core.check_leader(
                                 check_ctx,
                                 cctx,

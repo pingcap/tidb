@@ -70,7 +70,8 @@ pub fn pick_service_url(urls: &[String], tls: bool) -> Option<String> {
 
 /// Go grpcutil creates nonblocking connections and applies caller dial options.
 /// Invoke this inside the discovery cache's factory so all consumers reuse the
-/// resulting configured channel; the caller's runtime owns its driver.
+/// resulting configured channel; its connection runs as a PD client
+/// goroutine ([`super::home`]).
 pub fn lazy_channel(
     endpoint: tonic::transport::Endpoint,
     options: &super::opt::Options,
@@ -79,6 +80,7 @@ pub fn lazy_channel(
         .grpc_dial_options
         .iter()
         .fold(endpoint, |endpoint, configure| configure(endpoint))
+        .executor(super::home::Executor)
         .connect_lazy()
 }
 

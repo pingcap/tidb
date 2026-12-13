@@ -70,6 +70,7 @@ thiserror = "1"
 tikv-client-kvproto = { path = "kvproto" }
 unistore = { path = "unistore" }
 tokio = { version = "1.21", features = ["sync", "rt-multi-thread", "macros", "time", "net", "io-util"] }
+hyper = { version = "1", default-features = false }
 tonic = { version = "0.14", features = ["tls-ring", "gzip"] }
 tonic-prost = "0.14"
 url = "2"

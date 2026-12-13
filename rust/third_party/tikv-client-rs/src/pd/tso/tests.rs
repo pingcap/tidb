@@ -4305,3 +4305,50 @@ async fn router_client_follows_the_enable_router_client_option() {
         |l| l == "INFO [pd] exit router client initializer"
     ));
 }
+
+/// pd-client's goroutines (the TSO dispatcher, its streams' receive loops,
+/// the gRPC connection) belong to the client, not to the caller that set it
+/// up. With a home ([`crate::pd::home`]) they run there: a TSO client and a
+/// PD channel made on a runtime that has since shut down keep serving
+/// timestamps. (Installs the process-wide home: nextest runs it alone.)
+#[test]
+fn tso_client_goroutines_run_on_the_pd_home() {
+    static HOME: std::sync::OnceLock<tokio::runtime::Handle> = std::sync::OnceLock::new();
+    let home = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let _ = HOME.set(home.handle().clone());
+    std::thread::spawn(move || home.block_on(std::future::pending::<()>()));
+    crate::pd::home::set_home(|job| drop(HOME.get().unwrap().spawn(job)));
+    let server_runtime = tokio::runtime::Runtime::new().unwrap();
+    let server = server_runtime.block_on(Server::start(Reply::Timestamp));
+    let options = crate::pd::opt::Options::new();
+    let setup = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let cli = setup.block_on(async {
+        let endpoint = tonic::transport::Endpoint::from_shared(server.service.endpoint.clone()).unwrap();
+        let discovery = Arc::new(FixedDiscovery {
+            url: server.service.endpoint.clone(),
+            channel: crate::pd::service_discovery::lazy_channel(endpoint, &options),
+            schedules: AtomicUsize::new(0),
+        });
+        let cli = Cli::new(
+            &Cancellation::default(),
+            Arc::new(options),
+            Duration::from_secs(5),
+            discovery,
+            StreamBuilderFactory::Pd,
+        );
+        cli.update_tso_leader_url(&server.service.endpoint);
+        cli.setup().await;
+        cli.get_timestamp().await.unwrap();
+        cli
+    });
+    drop(setup);
+    let caller = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    caller.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), cli.get_timestamp())
+            .await
+            .expect("the TSO client outlives the runtime that set it up")
+            .unwrap();
+        cli.close().await;
+    });
+    drop(server);
+}
