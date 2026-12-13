@@ -308,6 +308,24 @@ impl<R: tidb_kv::Response> CopIterator<R> {
     }
 }
 
+/// Go `liteWorkerFallbackHook`.
+static LITE_WORKER_FALLBACK_HOOK: std::sync::RwLock<Option<Arc<dyn Fn() + Send + Sync>>> = std::sync::RwLock::new(None);
+
+/// Go `SetLiteWorkerFallbackHookForTest`: installs a hook invoked when the
+/// lite worker falls back to the concurrent worker (`None` removes it).
+/// Production code should not rely on this hook.
+pub fn set_lite_worker_fallback_hook_for_test(hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+    *LITE_WORKER_FALLBACK_HOOK.write().unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+}
+
+/// Go `triggerLiteWorkerFallbackHook`.
+fn trigger_lite_worker_fallback_hook() {
+    let hook = LITE_WORKER_FALLBACK_HOOK.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 impl<R: tidb_kv::Response> CopIterator<R> {
     fn release_lite(&mut self) {
         if let Some(token) = self.lite.take() {
@@ -365,6 +383,8 @@ impl<R: CopTaskSource> CopIterator<R> {
                     else {
                         unreachable!()
                     };
+                    // Go `liteCopIteratorWorker.runWorkerConcurrently`.
+                    trigger_lite_worker_fallback_hook();
                     self.driver = Driver::Concurrent(start(source, true, self.action_on_exceed.clone()));
                 }
             }

@@ -76,7 +76,8 @@ pub fn pushdown_statement_context(ctx: &crate::StmtContext) -> PushdownStatement
         lookup_table_topn: None,
         tiflash_fine_grained_shuffle_batch_size: tiflash_fine_grained_shuffle_batch_size(ctx),
         deferred_open: false,
-        paging: true,
+        // Go `DistSQLContext.EnablePaging`: the session's `tidb_enable_paging`.
+        paging: tidb_planner::stmt_ctx::PlannerStmtCtx::optimizer_cost_env(ctx).session.enable_paging,
         paging_size_bytes: crate::table_reader::paging_size_bytes(ctx),
         cop_projection_exprs: None,
         need_partition_handle: false,

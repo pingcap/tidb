@@ -21,7 +21,7 @@ mod native_transport;
 mod tikv_rpc_contract;
 
 pub use cop_config::CopRuntimeConfig;
-pub use cop_iterator::CopIterator;
+pub use cop_iterator::{set_lite_worker_fallback_hook_for_test, CopIterator};
 pub use cop_read_task_runtime::{
     BatchedRemain, BatchedRemainCause, BucketsUpdate, CopReadAcceptedResponse,
     CopReadResponseError, CopReadTaskError, CopReadTaskReplacement, CopReadTaskResponse,
@@ -539,6 +539,12 @@ impl CopPagingState {
             0
         };
         Some((event, charge))
+    }
+
+    /// Whether the last page was accepted: no continuation remains.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.complete
     }
 
     /// Returns the current EMA prediction.

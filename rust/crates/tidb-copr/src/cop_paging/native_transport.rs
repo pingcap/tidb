@@ -1377,8 +1377,14 @@ impl<S: NativeCopStore + ?Sized> super::cop_iterator::CopTaskSource for NativeCo
         self.logical_order.len()
     }
 
+    /// Go `len(it.tasks) > 0` after `liteSendReq`: a task whose last page
+    /// was accepted is done, though its queued responses and close event are
+    /// still to be read.
     fn has_remaining_work(&self) -> bool {
-        !self.closed && self.logical_index < self.logical_order.len()
+        !self.closed
+            && self.logical_order[self.logical_index.min(self.logical_order.len())..]
+                .iter()
+                .any(|&logical_task_id| !self.runtime.task_complete(logical_task_id))
     }
 
     fn call(&self) -> tidb_gocontext::Context {

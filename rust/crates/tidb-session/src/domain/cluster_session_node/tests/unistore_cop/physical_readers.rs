@@ -478,3 +478,44 @@ fn skip_scan_reaches_the_coprocessor_request() {
         }
     }
 }
+
+/// Go `TestDMLWithLiteCopWorker`, before its split: a one-region read sends
+/// its single cop task from the lite worker and never falls back to the
+/// concurrent workers. The sysbench-shaped range reads below run with
+/// paging on as well: a drained first page leaves no task either.
+#[test]
+fn test_dml_with_lite_cop_worker_before_split() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 879);
+    exec_all(&mut tk, &[
+        "use test",
+        "create table t1 (id bigint auto_increment key, b int);",
+        "insert into t1 (b) values (1),(2),(3),(4),(5),(6),(7),(8);",
+    ]);
+    for _ in 0..8 {
+        exec_all(&mut tk, &["insert into t1 (b) select b from t1;"]);
+    }
+    assert_eq!(q(&mut tk, "select count(*) from t1"), [["2048"]]);
+    let fallbacks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&fallbacks);
+    tidb_copr::cop_paging::set_lite_worker_fallback_hook_for_test(Some(Arc::new(move || {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    })));
+    struct Unhook;
+    impl Drop for Unhook {
+        fn drop(&mut self) {
+            tidb_copr::cop_paging::set_lite_worker_fallback_hook_for_test(None);
+        }
+    }
+    let _unhook = Unhook;
+    let fallbacks_now = || fallbacks.load(std::sync::atomic::Ordering::SeqCst);
+
+    exec_all(&mut tk, &["set @@tidb_enable_paging = off", "update t1 set b=b+1 where id >= 0;"]);
+    assert_eq!(fallbacks_now(), 0, "unexpected lite worker fallback before split");
+
+    exec_all(&mut tk, &["set @@tidb_enable_paging = on"]);
+    assert_eq!(q(&mut tk, "select count(b) from t1 where id between 1 and 100"), [["100"]]);
+    assert_eq!(q(&mut tk, "select sum(b) from t1 where id between 1 and 2"), [["5"]]);
+    assert_eq!(q(&mut tk, "select distinct b from t1 where id between 1 and 3 order by b"), [["2"], ["3"], ["4"]]);
+    assert_eq!(fallbacks_now(), 0, "a drained first page fell back to the concurrent workers");
+}
