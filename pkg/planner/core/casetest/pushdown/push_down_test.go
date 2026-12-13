@@ -371,6 +371,9 @@ func TestGeneratedColumnIndexForValuePreservingExpr(t *testing.T) {
   txt_lower_nn text generated always as (lower(txt)) virtual not null,
   s varchar(100), s_lower_tiny tinytext generated always as (lower(s)) virtual,
   s10 varchar(10), s10_lower_tiny tinytext generated always as (lower(s10)) virtual,
+  txt_left_tiny tinytext generated always as (left(txt, 100)) virtual,
+  txt_cast_tiny tinytext generated always as (cast(txt as char(100))) virtual,
+  s12k varchar(12000), s12k_lower text generated always as (lower(s12k)) virtual,
   primary key (k, id) clustered,
   key ix_txt (k, typ, txt_lower(10)),
   key ix_v (k, typ, v_lower(10)),
@@ -378,7 +381,10 @@ func TestGeneratedColumnIndexForValuePreservingExpr(t *testing.T) {
   key ix_short (k, txt_lower_short),
   key ix_nn (k, txt_lower_nn(10)),
   key ix_tiny (k, s_lower_tiny(20)),
-  key ix_tiny10 (k, s10_lower_tiny(20)))`)
+  key ix_tiny10 (k, s10_lower_tiny(20)),
+  key ix_left (k, txt_left_tiny(20)),
+  key ix_cast (k, txt_cast_tiny(20)),
+  key ix_12k (k, s12k_lower(20)))`)
 	tk.MustExec("set @@sql_mode = ''")
 	tk.MustExec(`insert into t (k, id, typ, txt, label, v) values ('t1', 1, 'a', 'AcmeCorp', 'Alpha', 'AcmeCorp'), ('t1', 2, 'a', 'Beijing', 'BETA', 'Beijing'),
   ('t1', 3, 'b', 'acmecorp', 'alpha', 'acmecorp'), ('t1', 4, 'a', NULL, 'Gamma', NULL)`)
@@ -388,6 +394,9 @@ func TestGeneratedColumnIndexForValuePreservingExpr(t *testing.T) {
 	// 100 four-byte characters are 400 bytes: s_lower_tiny (TINYTEXT, 255 bytes)
 	// holds a truncated value.
 	tk.MustExec(`insert into t (k, id, typ, txt, label, s, s10) values ('t1', 5, 'c', 'x', 'Delta', repeat(_utf8mb4 0xF09F9880, 100), 'Ab')`)
+	// 100 four-byte characters again, in the TEXT column: LEFT(txt, 100) and
+	// CAST(txt AS CHAR(100)) keep all 400 bytes, the TINYTEXT columns do not.
+	tk.MustExec(`insert into t (k, id, typ, txt, label, s12k) values ('t1', 7, 'd', repeat(_utf8mb4 0xF09F9880, 100), 'Eta', 'AbC')`)
 	tk.MustExec("set @@sql_mode = default")
 	require.Equal(t, "0", tk.MustQuery("select @@tidb_enable_unsafe_substitute").Rows()[0][0])
 
@@ -436,4 +445,20 @@ func TestGeneratedColumnIndexForValuePreservingExpr(t *testing.T) {
 	sql = "select /*+ use_index(t, ix_tiny10) */ id from t where k = 't1' and lower(s10) = 'ab'"
 	require.Contains(t, rangeOf(sql), `index:ix_tiny10(k, s10_lower_tiny) range:["t1" "ab","t1" "ab"]`)
 	tk.MustQuery(sql).Check(testkit.Rows("5"))
+	// LEFT(text, 100) and CAST(text AS CHAR(100)) read only a TEXT column, but
+	// their length is 100 characters, up to 400 bytes: not interchangeable with
+	// a TINYTEXT column.
+	for _, c := range []struct{ index, col, expr string }{
+		{"ix_left", "txt_left_tiny", "left(txt, 100)"},
+		{"ix_cast", "txt_cast_tiny", "cast(txt as char(100))"},
+	} {
+		sql = "select /*+ use_index(t, " + c.index + ") */ id from t where k = 't1' and " + c.expr + " = repeat(_utf8mb4 0xF09F9880, 100)"
+		require.NotContains(t, rangeOf(sql), c.index+"(k, "+c.col+") range:[\"t1\" ", sql)
+		tk.MustQuery(sql).Check(testkit.Rows("7"))
+	}
+	// lower(varchar(12000)) is at most 48000 bytes in utf8mb4, one character
+	// staying one character, so it fits TEXT without a case-mapping allowance.
+	sql = "select /*+ use_index(t, ix_12k) */ id from t where k = 't1' and lower(s12k) = 'abc'"
+	require.Contains(t, rangeOf(sql), `index:ix_12k(k, s12k_lower) range:["t1" "abc","t1" "abc"]`)
+	tk.MustQuery(sql).Check(testkit.Rows("7"))
 }

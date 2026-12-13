@@ -381,26 +381,35 @@ func VirtualExprPreservesValue(ctx expression.EvalContext, col *expression.Colum
 		// character to one character.
 		return exprLen <= colLen
 	}
-	// A TEXT/BLOB column's length is in bytes. A VARCHAR expression's length is
-	// in characters, unless the expression only reads TEXT/BLOB columns, whose
-	// byte lengths it inherits (lower(text) is var_string(65535)).
+	// A TEXT/BLOB column's length is in bytes. The expression's length is in
+	// bytes only if its type is TEXT/BLOB or it is LOWER/UPPER over a TEXT/BLOB
+	// column, which inherits that column's byte length (lower(text) is
+	// var_string(65535)). Any other expression may set a length in characters,
+	// e.g. CAST(text AS CHAR(100)) or LEFT(text, 100), so bound it by the
+	// longest encoding of that many characters.
 	exprBytes := exprLen
-	if !types.IsTypeBlob(exprTp.GetType()) && !readsOnlyBlobStrings(col.VirtualExpr) {
+	byteBounded := types.IsTypeBlob(exprTp.GetType()) || inheritsBlobByteLength(col.VirtualExpr)
+	if !byteBounded {
 		cs, err := charset.GetCharsetInfo(exprTp.GetCharset())
 		if err != nil {
 			return false
 		}
 		exprBytes *= cs.Maxlen
 	}
-	// Case mapping keeps the declared length but can grow a value in bytes: in
-	// UTF-8 by up to half (lower(U+023A) and upper(U+023F) are 2 bytes to 3).
-	// Unless the column has room for that, a value can be truncated where the
-	// expression isn't - for rows that existed when the column was added (ADD
-	// COLUMN doesn't check them) or that were written in non-strict mode.
 	if containsCaseMapping(col.VirtualExpr) {
 		switch exprTp.GetCharset() {
 		case charset.CharsetUTF8, charset.CharsetUTF8MB4:
-			exprBytes += (exprBytes + 1) / 2
+			// Case mapping keeps the declared length but can grow a value in
+			// bytes: in UTF-8 by up to half (lower(U+023A) and upper(U+023F) are
+			// 2 bytes to 3). Unless the column has room for that, a value can be
+			// truncated where the expression isn't - for rows that existed when
+			// the column was added (ADD COLUMN doesn't check them) or that were
+			// written in non-strict mode. A bound computed from a character
+			// length already allows every character its longest encoding, and
+			// case mapping maps one character to one character.
+			if byteBounded {
+				exprBytes += (exprBytes + 1) / 2
+			}
 		default:
 			return false
 		}
@@ -426,15 +435,20 @@ func containsCaseMapping(expr expression.Expression) bool {
 	return false
 }
 
-// readsOnlyBlobStrings reports whether every string column expr reads is a
-// TEXT/BLOB column.
-func readsOnlyBlobStrings(expr expression.Expression) bool {
-	for _, c := range expression.ExtractColumns(expr) {
-		if c.RetType.EvalType() == types.ETString && !types.IsTypeBlob(c.RetType.GetType()) {
-			return false
+// inheritsBlobByteLength reports whether expr is a TEXT/BLOB column, possibly
+// under LOWER/UPPER calls. The length of such an expression is the column's
+// length in bytes.
+func inheritsBlobByteLength(expr expression.Expression) bool {
+	switch e := expr.(type) {
+	case *expression.Column:
+		return types.IsTypeBlob(e.RetType.GetType())
+	case *expression.ScalarFunction:
+		switch e.FuncName.L {
+		case ast.Lower, ast.Lcase, ast.Upper, ast.Ucase:
+			return len(e.GetArgs()) == 1 && inheritsBlobByteLength(e.GetArgs()[0])
 		}
 	}
-	return true
+	return false
 }
 
 // PhysPlanPartInfo indicates partition helper info in physical plan.
