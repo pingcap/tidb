@@ -195,6 +195,8 @@ macro_rules! goroutine_local {
 /// suspends (pending) or returns.
 struct Task {
     coroutine: Coroutine<(), (), (), DefaultStack>,
+    /// The size the stack was asked for, its [`STACK_CACHE`] class.
+    stack_bytes: usize,
     running: Box<Running>,
     /// Where the goroutine was started, for sysmon's reports.
     spawned_at: &'static Location<'static>,
@@ -225,9 +227,56 @@ impl Task {
     }
 }
 
+/// Finished goroutines' stacks a worker keeps for its next ones, at most
+/// this many.
+const STACK_CACHE_MAX: usize = 32;
+
+thread_local! {
+    /// Go's per-P stack cache (`mcache.stackcache`): a finished goroutine's
+    /// stack goes back to its worker, and the next goroutine of the same
+    /// size started there takes it instead of mapping, protecting and later
+    /// unmapping a new one (three system calls and the faults on its pages).
+    static STACK_CACHE: std::cell::RefCell<Vec<(usize, DefaultStack)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Stacks mapped so far (the stack cache's misses).
+static STACKS_MAPPED: AtomicU64 = AtomicU64::new(0);
+
+/// A stack for a goroutine of `stack_bytes`: a cached one, else a new map.
+fn take_stack(stack_bytes: usize) -> std::io::Result<DefaultStack> {
+    let cached = STACK_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let position = cache.iter().rposition(|(size, _)| *size == stack_bytes)?;
+        Some(cache.swap_remove(position).1)
+    });
+    match cached {
+        Some(stack) => Ok(stack),
+        None => {
+            STACKS_MAPPED.fetch_add(1, Ordering::Relaxed);
+            DefaultStack::new(stack_bytes)
+        }
+    }
+}
+
+/// Keeps a finished goroutine's stack for the next one on this worker.
+fn cache_stack(task: Box<Task>) {
+    let Task { coroutine, stack_bytes, running, .. } = *task;
+    if !coroutine.done() {
+        return;
+    }
+    let stack = coroutine.into_stack();
+    drop(running);
+    STACK_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() < STACK_CACHE_MAX {
+            cache.push((stack_bytes, stack));
+        }
+    });
+}
+
 fn task(job: impl FnOnce() + 'static, stack_bytes: usize, spawned_at: &'static Location<'static>) -> std::io::Result<Task> {
     use corosensei::stack::Stack;
-    let stack = DefaultStack::new(stack_bytes)?;
+    let stack = take_stack(stack_bytes)?;
     let bounds = (stack.limit().get(), stack.base().get());
     let running = Box::new(Running {
         cx: Cell::new(std::ptr::null_mut()),
@@ -246,7 +295,7 @@ fn task(job: impl FnOnce() + 'static, stack_bytes: usize, spawned_at: &'static L
         unsafe { (*slot).yielder.set(yielder) };
         job();
     });
-    Ok(Task { coroutine, running, spawned_at })
+    Ok(Task { coroutine, stack_bytes, running, spawned_at })
 }
 
 /// Go `runtime.Gosched`'s blocking half: suspends the running goroutine
@@ -1172,7 +1221,9 @@ fn run_g(sched: &LocalSched, g: Arc<G>, current: &Cell<*const Running>) {
             g.set_state(G_DONE);
             // SAFETY: as above; the goroutine returned, nothing polls it again.
             let (task, waker) = unsafe { ((*g.task.get()).take(), (*g.waker.get()).take()) };
-            drop(task);
+            if let Some(task) = task {
+                cache_stack(task);
+            }
             drop(waker);
         }
         // Go `Gosched`: behind the others, without a wake.
@@ -1597,6 +1648,23 @@ mod tests {
     use super::*;
 
     const STACK: usize = 256 * 1024;
+
+    /// Go's per-P stack cache: goroutines started one after another on a
+    /// worker run on the stacks their predecessors finished with.
+    #[test]
+    fn a_finished_goroutines_stack_serves_the_next_one() {
+        let mapped = spawn(STACK, || {
+            let before = STACKS_MAPPED.load(Ordering::Relaxed);
+            for i in 0..100 {
+                assert_eq!(spawn_local(STACK, move || i).unwrap().join().unwrap(), i);
+            }
+            STACKS_MAPPED.load(Ordering::Relaxed) - before
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        assert!(mapped <= 2, "{mapped} stacks mapped for 100 goroutines run one after another");
+    }
 
     #[test]
     fn a_goroutine_returns_its_value_and_its_panic() {
