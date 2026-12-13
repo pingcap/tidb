@@ -1087,6 +1087,10 @@ pub struct Session {
     /// Go `ProcessInfo.BriefBinaryPlan`, populated from the ordinary physical
     /// tree before executor construction.
     process_plan_info: Arc<tidb_goruntime::sync::Mutex<tidb_stmtctx::ProcessPlanInfo>>,
+    /// The digest cell of the cached DML plan the current statement runs:
+    /// Go `GetPlanFromPlanCache` sets `stmt.PlanDigest` on its statement
+    /// context, so the plan is not normalized again per execution.
+    cached_dml_plan_digest: Option<Arc<std::sync::OnceLock<(String, String)>>>,
     /// Go master `RefreshMaterializedViewExec.stepObserver`: the step
     /// collector of a REFRESH ... WITH PROFILE this session runs.
     pub(crate) mv_refresh_observer: Option<Arc<tidb_goruntime::sync::Mutex<tidb_executor::mview::mv_refresh_observability::MvRefreshObserveCollector>>>,
@@ -1382,6 +1386,7 @@ impl Session {
             external_mpp_query_scope: false,
             mpp_attempt_completed: false,
             process_plan_info: Arc::default(),
+            cached_dml_plan_digest: None,
             mv_refresh_observer: None,
             phase_durations: Default::default(),
             sql_cpu_usages: Arc::default(),

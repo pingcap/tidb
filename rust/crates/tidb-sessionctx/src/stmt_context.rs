@@ -1331,6 +1331,10 @@ pub struct StmtContextSessionState {
     /// latest schema's read-only flag for a sequence's database, unless the
     /// session may write it.
     pub sequence_read_only_check: Option<SequenceReadOnlyCheck>,
+    /// Go `GetPlanFromPlanCache`'s `stmtCtx.SetPlanDigest(stmt.NormalizedPlan,
+    /// stmt.PlanDigest)`: the cached plan's digest cell, when the statement
+    /// runs a cached plan.
+    pub cached_plan_digest: Option<Arc<std::sync::OnceLock<(String, String)>>>,
     /// Go `RequestVerificationWithUser`, which the planner asks for a
     /// `SQL SECURITY DEFINER` view's definer; `None` is a session that
     /// enforces no privileges.
@@ -1408,6 +1412,7 @@ impl Default for StmtContextSessionState {
             dynamic_privilege: None,
             schema_read_only_write: None,
             sequence_read_only_check: None,
+            cached_plan_digest: None,
             view_definer_privilege: None,
             session_privilege: None,
             mdl_related_table: None,
@@ -4879,7 +4884,7 @@ impl StmtContext {
             process_plan_info: None,
             publish_brief_binary_plan: true,
             in_execute: false,
-            cached_plan_digest: None,
+            cached_plan_digest: session.cached_plan_digest,
             statement_phase_observer: None,
             phase_durations: Default::default(),
             sql_cpu_usages: None,

@@ -1894,6 +1894,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             dynamic_privilege: self.dynamic_privilege_check(),
             schema_read_only_write: self.schema_read_only_write_check(),
             sequence_read_only_check: self.sequence_read_only_check(),
+            cached_plan_digest: self.cached_plan_digest(),
             view_definer_privilege: self.view_definer_privilege_check(),
             session_privilege: self.session_privilege_check(),
             mdl_related_table: self.mdl_related_table_recorder(),
@@ -2915,6 +2916,11 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     /// Go `sequenceOperator.checkReadOnly`'s latest-schema check for this
     /// session (bf712cf67f6).
     fn sequence_read_only_check(&self) -> Option<tidb_sessionctx::SequenceReadOnlyCheck> {
+        None
+    }
+    /// The digest cell of the cached plan this statement runs (Go
+    /// `GetPlanFromPlanCache` sets the cached `stmt.PlanDigest`).
+    fn cached_plan_digest(&self) -> Option<std::sync::Arc<std::sync::OnceLock<(String, String)>>> {
         None
     }
     /// Go SessionVars.ConstraintCheckInPlacePessimistic, read live per statement.
