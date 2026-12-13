@@ -21,6 +21,7 @@
 
 use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_driver_error::ExecError;
+use tidb_goruntime::chan as result_chan;
 use crossbeam_channel::{bounded, select_biased, Receiver, Sender};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
@@ -86,12 +87,12 @@ struct ProjectionInput {
 /// end, the fetcher) sends the chunk through `done`, so the one goroutine
 /// using it owns it, and the parent takes it from there.
 struct ProjectionOutput {
-    done: (Sender<Result<Chunk, ExecError>>, Receiver<Result<Chunk, ExecError>>),
+    done: (result_chan::Sender<Result<Chunk, ExecError>>, result_chan::Receiver<Result<Chunk, ExecError>>),
 }
 
 impl ProjectionOutput {
     fn new() -> Arc<Self> {
-        Arc::new(Self { done: bounded(1) })
+        Arc::new(Self { done: result_chan::bounded(1) })
     }
 }
 
@@ -109,7 +110,7 @@ struct ParallelProjection {
     /// Go `finishCh`, closed by dropping the sender.
     finish_ch: Option<Sender<()>>,
     /// Go `e.outputCh` (the fetcher's `globalOutputCh`).
-    output_ch: Receiver<Arc<ProjectionOutput>>,
+    output_ch: result_chan::Receiver<Arc<ProjectionOutput>>,
     /// Go `e.fetcher.inputCh`.
     fetcher_input_ch: (Sender<ProjectionInput>, Receiver<ProjectionInput>),
     /// Go `e.fetcher.outputCh`.
@@ -340,7 +341,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> ProjectionExec<C> {
     fn prepare(&mut self) -> Result<(), ExecError> {
         let num_workers = self.num_workers.max(1);
         let (finish_tx, finish_rx) = bounded::<()>(0);
-        let output_ch = bounded::<Arc<ProjectionOutput>>(num_workers);
+        let output_ch = result_chan::bounded::<Arc<ProjectionOutput>>(num_workers);
         let fetcher_input_ch = bounded::<ProjectionInput>(num_workers);
         let fetcher_output_ch = bounded::<OutputSlot>(num_workers);
         let mut worker_chs = Vec::with_capacity(num_workers);
@@ -430,7 +431,7 @@ struct ProjectionInputFetcher {
     parent_req_rows: Arc<AtomicI64>,
     max_chunk_size: usize,
     global_finish_ch: Receiver<()>,
-    global_output_ch: Sender<Arc<ProjectionOutput>>,
+    global_output_ch: result_chan::Sender<Arc<ProjectionOutput>>,
     input_ch: Receiver<ProjectionInput>,
     output_ch: Receiver<OutputSlot>,
     /// Each worker's Go `inputCh` and `outputCh`, sending ends.
@@ -720,6 +721,7 @@ impl<C: ProjectionContext> Executor for ProjectionExec<C> {
 
 #[cfg(test)]
 mod tests {
+    mod session_wait;
     use super::*;
     use crate::table_dual::TableDualExec;
     use std::sync::Arc;
