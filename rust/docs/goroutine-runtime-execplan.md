@@ -112,9 +112,14 @@ user CPU, not wakes or syscalls (update: user 185 vs 131, sys 82 vs 101).
       inject queue for wakes and spawns from other threads, 256 polls per
       root poll; yield_now is Go's goschedImpl (a flag, no wake); chan waits
       are gopark/goready (the waiter's waker is set before it is queued, no
-      lock). Release, one worker: yield 231 -> 72 ns (Go 35), unbuffered
-      round trip 957 -> 221 ns (Go 140). PENDING: set priorities from the
-      session (resource group PRIORITY; internal sessions Low).
+      lock). Goroutine state is owner-only (a remote wake swaps one flag);
+      Go's runnext; the root yields to tokio by time (100 us), and re-runs
+      through tokio's own waker (re-waking through Parking made tokio park
+      and unpark, ~13 us per turn: most of a yield's cost). Release, one
+      worker: yield 231 -> 21 ns (Go 35), unbuffered round trip 957 ->
+      136 ns (Go 140); bare corosensei switch pair 1.55 ns. PENDING: set
+      priorities from the session (resource group PRIORITY; internal
+      sessions Low).
    f. Executor workers become goroutines (Go's model) instead of exec-pool
       and lane threads, removing the session <-> worker thread hops.
 

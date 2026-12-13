@@ -212,12 +212,12 @@ impl Task {
         let tick = shared.schedtick.load(Ordering::Relaxed);
         shared.preempt.store(false, Ordering::Relaxed);
         shared.running_at.store(std::ptr::from_ref(task.spawned_at).cast_mut(), Ordering::Relaxed);
-        shared.schedtick.store(tick + 1, Ordering::Release);
+        shared.schedtick.store(tick + 1, Ordering::Relaxed);
         let previous = current.replace(&*task.running);
         let resumed = task.coroutine.resume(());
         current.set(previous);
         task.running.cx.set(std::ptr::null_mut());
-        shared.schedtick.store(tick + 2, Ordering::Release);
+        shared.schedtick.store(tick + 2, Ordering::Relaxed);
         match resumed {
             CoroutineResult::Yield(()) => Poll::Pending,
             CoroutineResult::Return(()) => Poll::Ready(()),
@@ -667,20 +667,20 @@ struct WorkerThread {
 /// pipeline first (`isb`, ~30 ns), which scheduler accounting does not need.
 #[cfg(target_arch = "aarch64")]
 pub fn nanotime() -> u64 {
-    static FREQUENCY: OnceLock<u64> = OnceLock::new();
-    let frequency = *FREQUENCY.get_or_init(|| {
+    // Nanoseconds per tick as 32.32 fixed point: a multiply, not a 128-bit
+    // division (a library call) per read.
+    static SCALE: OnceLock<u128> = OnceLock::new();
+    let scale = *SCALE.get_or_init(|| {
         let frequency: u64;
         // SAFETY: CNTFRQ_EL0 is readable at EL0 on every aarch64 OS we run on.
         unsafe { std::arch::asm!("mrs {}, cntfrq_el0", out(reg) frequency, options(nomem, nostack)) };
         assert!(frequency != 0, "the generic timer reports no frequency");
-        frequency
+        (1_000_000_000u128 << 32) / u128::from(frequency)
     });
     let ticks: u64;
     // SAFETY: CNTVCT_EL0 is readable at EL0 (macOS and Linux enable it).
     unsafe { std::arch::asm!("mrs {}, cntvct_el0", out(reg) ticks, options(nomem, nostack)) };
-    // 128-bit so the product never overflows; the division is by a constant
-    // the branch predictor and divider handle in a few cycles.
-    u64::try_from(u128::from(ticks) * 1_000_000_000 / u128::from(frequency)).unwrap_or(u64::MAX)
+    u64::try_from((u128::from(ticks) * scale) >> 32).unwrap_or(u64::MAX)
 }
 
 /// Go `nanotime` ([`std::time::Instant`]-based off aarch64).
@@ -736,6 +736,9 @@ struct Parking {
     pending: AtomicBool,
     /// The runtime's latest waker of the worker's root future.
     root: Mutex<Option<Waker>>,
+    /// The root future gave up its turn with goroutines still runnable: the
+    /// runtime should poll it again without parking.
+    rerun: AtomicBool,
 }
 
 impl Parking {
@@ -801,7 +804,13 @@ impl<F: Future> Future for Parked<F> {
         // `before_park`.
         self.parking.pending.store(false, Ordering::SeqCst);
         let this = &mut *self;
-        this.future.as_mut().poll(&mut Context::from_waker(&this.waker))
+        let polled = this.future.as_mut().poll(&mut Context::from_waker(&this.waker));
+        if polled.is_pending() && this.parking.rerun.swap(false, Ordering::Relaxed) {
+            // The runtime's own waker: it runs its tasks and polls I/O
+            // without parking, then polls the root again.
+            cx.waker().wake_by_ref();
+        }
+        polled
     }
 }
 
@@ -838,9 +847,11 @@ fn run_worker(shared: Arc<Shared>) {
     });
     SCHED.with(|sched| {
         let _ = sched.set(LocalSched {
-            queues: std::cell::RefCell::new(std::array::from_fn(|_| VecDeque::new())),
+            queues: UnsafeCell::new(std::array::from_fn(|_| VecDeque::new())),
+            runnext: UnsafeCell::new(None),
             picks: Cell::new(0),
             in_run: Cell::new(false),
+            polling: Cell::new(false),
             shared,
         });
     });
@@ -878,28 +889,41 @@ pub enum Priority {
 const CLASSES: usize = 3;
 /// Every this many picks, a worker scans the classes from the lowest.
 const STARVATION_PICK: u32 = 16;
-/// Goroutine polls per poll of the worker's root future: then tokio's own
-/// tasks (the TiKV transport) and its I/O driver run (tokio's
-/// `event_interval` plays the same part).
-const RUN_BUDGET: usize = 256;
+/// How long the root future keeps polling goroutines before tokio's own
+/// tasks (the TiKV transport) and its I/O driver get a turn, checked every
+/// [`RUN_CHECK`] polls. A turn costs a driver poll (`kevent`), so it is
+/// paid by time, not per goroutine poll; Go polls the network only when a
+/// P runs dry, or from sysmon.
+const RUN_SLICE_NS: u64 = 100_000;
+const RUN_CHECK: u32 = 32;
 
 /// Go `g`: a goroutine as its worker's scheduler holds it.
+///
+/// Unlike Go's, a goroutine never leaves its worker, so its scheduling state
+/// belongs to that thread alone: a wake on the worker (a channel hand-off, a
+/// yield, a park) moves it with plain loads and stores. Only a wake from
+/// another thread is atomic: one swap of `notified`, and an inject-queue
+/// entry when it was clear.
 struct G {
-    state: AtomicU8,
+    /// Owner-only: one of the `G_*` states.
+    state: UnsafeCell<u8>,
+    /// A wake from another thread is queued on the worker's inject queue
+    /// and not yet seen (coalesces further remote wakes).
+    notified: AtomicBool,
+    /// The scheduling class ([`Priority`]); written on the owning thread.
     priority: AtomicU8,
     shared: Arc<Shared>,
-    /// Touched only on the owning worker thread.
+    /// Owner-only.
     task: UnsafeCell<Option<Box<Task>>>,
     /// The goroutine's waker, built once (it holds an `Arc` of this entry;
-    /// dropped when the goroutine returns, breaking the cycle). Touched only
-    /// on the owning worker thread.
+    /// dropped when the goroutine returns, breaking the cycle). Owner-only.
     waker: UnsafeCell<Option<Waker>>,
     #[cfg(debug_assertions)]
     owner: std::thread::ThreadId,
 }
 
-// SAFETY: `task` and `waker` are reached only on the owning worker thread
-// (debug-checked in `owned`); every other field is atomic or Sync.
+// SAFETY: `state`, `task` and `waker` are reached only on the owning worker
+// thread (debug-checked by `owned`); the other fields are atomic or Sync.
 unsafe impl Send for G {}
 // SAFETY: as above.
 unsafe impl Sync for G {}
@@ -908,7 +932,8 @@ impl G {
     /// A new goroutine entry, queued, for the calling worker.
     fn new(task: Task, priority: u8, shared: &Arc<Shared>) -> Arc<Self> {
         let g = Arc::new(Self {
-            state: AtomicU8::new(G_QUEUED),
+            state: UnsafeCell::new(G_QUEUED),
+            notified: AtomicBool::new(false),
             priority: AtomicU8::new(priority),
             shared: Arc::clone(shared),
             task: UnsafeCell::new(Some(Box::new(task))),
@@ -929,7 +954,33 @@ impl G {
 
     fn owned(&self) {
         #[cfg(debug_assertions)]
-        debug_assert_eq!(self.owner, std::thread::current().id(), "a goroutine polled off its worker");
+        debug_assert_eq!(self.owner, std::thread::current().id(), "a goroutine's state touched off its worker");
+    }
+
+    fn state(&self) -> u8 {
+        self.owned();
+        // SAFETY: owner-only (checked above in debug builds).
+        unsafe { *self.state.get() }
+    }
+
+    fn set_state(&self, state: u8) {
+        self.owned();
+        // SAFETY: as in `state`.
+        unsafe { *self.state.get() = state };
+    }
+
+    /// Go `ready` on the owning worker: an idle goroutine becomes runnable
+    /// (next, when the running goroutine woke it: Go's `runnext`); a running
+    /// one runs again after its poll.
+    fn wake_local(self: &Arc<Self>, sched: &LocalSched) {
+        match self.state() {
+            G_IDLE => {
+                self.set_state(G_QUEUED);
+                sched.ready(Arc::clone(self));
+            }
+            G_RUNNING => self.set_state(G_RUNNING_WOKEN),
+            _ => {}
+        }
     }
 }
 
@@ -939,43 +990,17 @@ impl Wake for G {
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        let mut state = self.state.load(Ordering::Acquire);
-        let next = loop {
-            let next = match state {
-                G_IDLE => G_QUEUED,
-                G_RUNNING => G_RUNNING_WOKEN,
-                _ => return,
-            };
-            match self.state.compare_exchange_weak(state, next, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => break next,
-                Err(actual) => state = actual,
+        let local = SCHED.with(|sched| match sched.get() {
+            Some(local) if Arc::ptr_eq(&local.shared, &self.shared) => {
+                self.wake_local(local);
+                true
             }
-        };
-        if next == G_QUEUED {
-            schedule(Arc::clone(self));
+            _ => false,
+        });
+        if !local && !self.notified.swap(true, Ordering::AcqRel) {
+            self.shared.inject(Inject::Wake(Arc::clone(self)));
         }
     }
-}
-
-/// Go `ready`: puts a woken goroutine on its worker's run queue, its own
-/// local queue when the waker runs on that worker, else the worker's inject
-/// queue, waking the worker by [`Parking`]'s rule.
-fn schedule(g: Arc<G>) {
-    let g = match SCHED.with(|sched| match sched.get() {
-        Some(local) if Arc::ptr_eq(&local.shared, &g.shared) => {
-            local.push(g);
-            if !local.in_run.get() {
-                local.shared.wake_worker();
-            }
-            None
-        }
-        _ => Some(g),
-    }) {
-        Some(g) => g,
-        None => return,
-    };
-    let shared = Arc::clone(&g.shared);
-    shared.inject(Inject::Wake(g));
 }
 
 /// An entry of a worker's inject queue.
@@ -1000,12 +1025,18 @@ impl Shared {
     }
 }
 
-/// A worker's run queues (Go `p.runq`, one per [`Priority`] class).
+/// A worker's run queues (Go `p.runq`, one per [`Priority`] class, and
+/// `p.runnext`). Owner-only.
 struct LocalSched {
-    queues: std::cell::RefCell<[VecDeque<Arc<G>>; CLASSES]>,
+    queues: UnsafeCell<[VecDeque<Arc<G>>; CLASSES]>,
+    /// Go `runnext`: the goroutine the running one woke runs next (a
+    /// channel hand-off stays on a hot cache and skips the queue).
+    runnext: UnsafeCell<Option<Arc<G>>>,
     picks: Cell<u32>,
-    /// Inside [`Run::poll`]: a local wake needs no root wake.
+    /// Inside [`Run::poll`].
     in_run: Cell<bool>,
+    /// A goroutine is being polled.
+    polling: Cell<bool>,
     shared: Arc<Shared>,
 }
 
@@ -1014,21 +1045,54 @@ thread_local! {
 }
 
 impl LocalSched {
-    fn push(&self, g: Arc<G>) {
-        let class = usize::from(g.priority.load(Ordering::Relaxed)).min(CLASSES - 1);
-        self.queues.borrow_mut()[class].push_back(g);
+    #[allow(clippy::mut_from_ref)]
+    fn queues(&self) -> &mut [VecDeque<Arc<G>>; CLASSES] {
+        // SAFETY: owner-only, and no caller holds the reference across a
+        // call that could reach `queues` again (pushes and picks are leaves).
+        unsafe { &mut *self.queues.get() }
     }
 
-    /// Go `runqget`, by class.
+    fn push(&self, g: Arc<G>) {
+        let class = usize::from(g.priority.load(Ordering::Relaxed)).min(CLASSES - 1);
+        self.queues()[class].push_back(g);
+    }
+
+    /// A goroutine became runnable on this worker: next if the running
+    /// goroutine woke it, else queued; the root future is woken when it is
+    /// not running.
+    fn ready(&self, g: Arc<G>) {
+        if self.polling.get() {
+            // SAFETY: owner-only; a leaf access.
+            if let Some(previous) = unsafe { (*self.runnext.get()).replace(g) } {
+                self.push(previous);
+            }
+        } else {
+            self.push(g);
+            if !self.in_run.get() {
+                self.shared.wake_worker();
+            }
+        }
+    }
+
+    /// Go `runqget`: `runnext` unless a higher class waits, else the highest
+    /// class; every [`STARVATION_PICK`]th pick scans from the lowest class
+    /// first and passes over `runnext`, so neither starves the rest.
     fn pick(&self) -> Option<Arc<G>> {
         let picks = self.picks.get().wrapping_add(1);
         self.picks.set(picks);
-        let mut queues = self.queues.borrow_mut();
+        // SAFETY: owner-only; a leaf access.
+        let runnext = unsafe { &mut *self.runnext.get() };
+        let queues = self.queues();
         if picks % STARVATION_PICK == 0 {
-            queues.iter_mut().rev().find_map(VecDeque::pop_front)
-        } else {
-            queues.iter_mut().find_map(VecDeque::pop_front)
+            return queues.iter_mut().rev().find_map(VecDeque::pop_front).or_else(|| runnext.take());
         }
+        if let Some(next) = runnext.as_ref() {
+            let class = usize::from(next.priority.load(Ordering::Relaxed)).min(CLASSES - 1);
+            if queues[..class].iter().all(VecDeque::is_empty) {
+                return runnext.take();
+            }
+        }
+        queues.iter_mut().find_map(VecDeque::pop_front).or_else(|| runnext.take())
     }
 
     /// Moves the inject queue onto the run queues, starting spawned ones.
@@ -1039,7 +1103,14 @@ impl LocalSched {
         let entries = std::mem::take(&mut *self.shared.inject.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         for entry in entries {
             match entry {
-                Inject::Wake(g) => self.push(g),
+                Inject::Wake(g) => {
+                    // Cleared first: a remote wake from here on queues again.
+                    g.notified.store(false, Ordering::Release);
+                    if g.state() == G_IDLE {
+                        g.set_state(G_QUEUED);
+                        self.push(g);
+                    }
+                }
                 Inject::Spawn(job, stack_bytes, spawned_at) => match task(job, stack_bytes, spawned_at) {
                     Ok(task) => self.push(G::new(task, Priority::Normal as u8, &self.shared)),
                     Err(error) => eprintln!("goroutine stack: {error}"),
@@ -1062,19 +1133,23 @@ impl Future for Run {
         SCHED.with(|sched| {
             let sched = sched.get().expect("a worker's scheduler");
             sched.in_run.set(true);
-            let mut ran = 0;
+            let started = nanotime();
+            let mut ran = 0u32;
             let exhausted = loop {
                 sched.drain_inject();
                 let Some(g) = sched.pick() else { break false };
                 run_g(sched, g, current);
-                ran += 1;
-                if ran == RUN_BUDGET {
+                ran = ran.wrapping_add(1);
+                if ran % RUN_CHECK == 0 && nanotime().saturating_sub(started) >= RUN_SLICE_NS {
                     break true;
                 }
             };
             sched.in_run.set(false);
             if exhausted {
-                cx.waker().wake_by_ref();
+                match sched.shared.thread.get() {
+                    Some(thread) => thread.parking.rerun.store(true, Ordering::Relaxed),
+                    None => cx.waker().wake_by_ref(),
+                }
             }
         });
         Poll::Pending
@@ -1083,35 +1158,34 @@ impl Future for Run {
 
 /// Go `execute`: one poll of a goroutine.
 fn run_g(sched: &LocalSched, g: Arc<G>, current: &Cell<*const Running>) {
-    g.owned();
-    g.state.store(G_RUNNING, Ordering::Release);
+    g.set_state(G_RUNNING);
     // SAFETY: on the owning worker thread; the poll does not reach these
     // fields (a wake only moves `state` and the entry's `Arc`).
     let (task, waker) = unsafe { (&mut *g.task.get(), &*g.waker.get()) };
     let (Some(task), Some(waker)) = (task.as_mut(), waker.as_ref()) else { return };
     let mut cx = Context::from_waker(waker);
+    sched.polling.set(true);
     let polled = task.resume(&mut cx, current);
-    // Go `Gosched`: re-queued behind the others without a wake.
-    if polled.is_pending() && task.running.yielded.replace(false) {
-        g.state.store(G_QUEUED, Ordering::Release);
-        sched.push(g);
-        return;
-    }
+    sched.polling.set(false);
     match polled {
         Poll::Ready(()) => {
-            g.state.store(G_DONE, Ordering::Release);
+            g.set_state(G_DONE);
             // SAFETY: as above; the goroutine returned, nothing polls it again.
             let (task, waker) = unsafe { ((*g.task.get()).take(), (*g.waker.get()).take()) };
             drop(task);
             drop(waker);
         }
-        Poll::Pending => {
-            if g.state.compare_exchange(G_RUNNING, G_IDLE, Ordering::AcqRel, Ordering::Acquire).is_err() {
-                // Woken during the poll (a yield, or a hand-off it made).
-                g.state.store(G_QUEUED, Ordering::Release);
-                sched.push(g);
-            }
+        // Go `Gosched`: behind the others, without a wake.
+        Poll::Pending if task.running.yielded.replace(false) => {
+            g.set_state(G_QUEUED);
+            sched.push(g);
         }
+        Poll::Pending if g.state() == G_RUNNING_WOKEN => {
+            // Woken during the poll by itself (a hand-off it made).
+            g.set_state(G_QUEUED);
+            sched.push(g);
+        }
+        Poll::Pending => g.set_state(G_IDLE),
     }
 }
 
@@ -1662,6 +1736,34 @@ mod tests {
         })
         .unwrap();
         assert!(inside.join().unwrap());
+    }
+
+    /// The switch floor: a bare corosensei resume/suspend pair (run with
+    /// `--ignored --nocapture`).
+    #[test]
+    #[ignore = "a profiling load"]
+    fn profile_bare_switch() {
+        let rounds: u32 = 20_000_000;
+        let mut coroutine = Coroutine::with_stack(DefaultStack::new(STACK).unwrap(), |yielder: &Yielder<(), ()>, ()| loop {
+            yielder.suspend(());
+        });
+        let started = Instant::now();
+        for _ in 0..rounds {
+            let _ = coroutine.resume(());
+        }
+        println!("bare resume+suspend: {:.2} ns", started.elapsed().as_nanos() as f64 / f64::from(rounds));
+        let mut ticks = 0u64;
+        let started = Instant::now();
+        for _ in 0..rounds {
+            ticks = ticks.wrapping_add(nanotime());
+        }
+        std::hint::black_box(ticks);
+        println!("nanotime: {:.2} ns", started.elapsed().as_nanos() as f64 / f64::from(rounds));
+        let started = Instant::now();
+        for _ in 0..rounds {
+            std::hint::black_box(running());
+        }
+        println!("running() thread-local read: {:.2} ns", started.elapsed().as_nanos() as f64 / f64::from(rounds));
     }
 
     /// A worker runs its highest runnable class first: a High goroutine
