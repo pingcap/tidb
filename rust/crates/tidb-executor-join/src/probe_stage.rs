@@ -17,7 +17,7 @@
 //! The parent owns child Open/Close and the built table until this stage closes.
 
 use std::collections::VecDeque;
-use std::sync::mpsc::Receiver as CompletionReceiver;
+use tidb_goruntime::chan::Receiver as CompletionReceiver;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -234,7 +234,9 @@ impl ProbeStage {
             .take()
             .ok_or_else(|| ExecError::internal("probe source missing for fetcher"))?;
         let (requests_tx, requests_rx) = bounded(concurrency);
-        let (completion_tx, completion_rx) = std::sync::mpsc::sync_channel(1);
+        // Closing the stage can wait for a child blocked on another session
+        // on this SQL worker. Suspend only the caller until the child returns.
+        let (completion_tx, completion_rx) = tidb_goruntime::chan::bounded(1);
         let closed = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
         let fetcher = ProbeFetcher {
@@ -604,3 +606,6 @@ impl ProbeFetcher {
         }
     }
 }
+
+#[cfg(test)]
+mod fetch_progress;
