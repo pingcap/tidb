@@ -1267,6 +1267,32 @@ func TestOrderPreservingHashJoin(t *testing.T) {
 	}
 }
 
+// TestOrderPreservingHashJoinCachedPlan checks that a cached plan which keeps the probe order
+// still returns ordered rows after the session switches to the legacy hash join, which
+// does not preserve that order.
+func TestOrderPreservingHashJoinCachedPlan(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	orderPreservingHashJoinData(t, tk)
+
+	q := "select /*+ hash_join(probe, build) */ probe.b, build.c from probe join build on probe.a = build.a order by probe.b limit ?"
+	tk.MustExec("set @@tidb_hash_join_version = 'optimized'")
+	tk.MustExec("prepare st from '" + q + "'")
+	tk.MustExec("set @n = 1025")
+	want := tk.MustQuery("execute st using @n").Rows()
+	require.Len(t, want, 1025)
+	requireOrderedBy(t, want, 0)
+	tk.MustQuery("execute st using @n").Check(want)
+	tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
+	require.Contains(t, tk.MustQuery("explain "+strings.Replace(q, "?", "1025", 1)).String(), "keep probe order:true")
+
+	tk.MustExec("set @@tidb_hash_join_version = 'legacy'")
+	for range 10 {
+		tk.MustQuery("execute st using @n").Check(want)
+		tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
+	}
+}
+
 // TestOrderPreservingHashJoinRejected pins the cases the planner must not claim it can
 // order, because the executor that would run them does not preserve the probe order.
 func TestOrderPreservingHashJoinRejected(t *testing.T) {

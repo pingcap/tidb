@@ -2284,7 +2284,10 @@ func (b *executorBuilder) buildHashJoinV2FromChildExecs(leftExec, rightExec exec
 }
 
 func (b *executorBuilder) buildHashJoin(v *physicalop.PhysicalHashJoin) exec.Executor {
-	if b.sctx.GetSessionVars().UseHashJoinV2 && joinversion.IsHashJoinV2Supported() && v.CanUseHashJoinV2() {
+	// A plan that keeps the probe order has no Sort or TopN above the join and only hash
+	// join v2 returns rows in that order, so it must run on v2 even if the session switched
+	// to the legacy version after the plan was built and cached.
+	if (b.sctx.GetSessionVars().UseHashJoinV2 || v.KeepProbeOrder) && joinversion.IsHashJoinV2Supported() && v.CanUseHashJoinV2() {
 		return b.buildHashJoinV2(v)
 	}
 	leftExec := b.build(v.Children()[0])
