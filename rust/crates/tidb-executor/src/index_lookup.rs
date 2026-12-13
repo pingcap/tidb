@@ -22,7 +22,7 @@ mod worker_pool;
 
 use self::worker_pool::LookupWorkerPool;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use tidb_goruntime::chan::{bounded, Receiver, Sender};
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 
@@ -149,7 +149,7 @@ struct LookupTask {
     partition: Option<i64>,
     /// Go `idxRows`: under `checkIndexValue`, the index rows of `handles`.
     idx_rows: Option<Chunk>,
-    done: SyncSender<Result<TaskRows, ExecError>>,
+    done: Sender<Result<TaskRows, ExecError>>,
 }
 
 /// One task on the result channel: Go `lookupTableTask.doneCh`, with the
@@ -193,7 +193,7 @@ fn abort_adaptive_limit_reservation(
 /// The index worker publishes tasks in index order. Only tasks that carry
 /// unresolved handles need to be submitted to the lookup worker pool.
 struct LookupTaskSender {
-    results: SyncSender<TaskDone>,
+    results: Sender<TaskDone>,
     workers: Arc<LookupWorkerPool>,
     shared: Arc<Shared>,
     table_request: Arc<tidb_proto::tipb::DagRequest>,
@@ -220,16 +220,16 @@ impl LookupTaskSender {
         self.workers.submit(job);
     }
 
-    fn dispatch(&self, task: LookupTask, done: TaskDone) -> Result<(), std::sync::mpsc::SendError<TaskDone>> {
+    fn dispatch(&self, task: LookupTask, done: TaskDone) -> Result<(), tidb_goruntime::chan::SendError<TaskDone>> {
         self.submit_table(task);
         self.publish(done)
     }
 
-    fn publish(&self, task: TaskDone) -> Result<(), std::sync::mpsc::SendError<TaskDone>> {
+    fn publish(&self, task: TaskDone) -> Result<(), tidb_goruntime::chan::SendError<TaskDone>> {
         match self.results.try_send(task) {
             Ok(()) => Ok(()),
-            Err(std::sync::mpsc::TrySendError::Disconnected(task)) => Err(std::sync::mpsc::SendError(task)),
-            Err(std::sync::mpsc::TrySendError::Full(task)) => {
+            Err(tidb_goruntime::chan::TrySendError::Disconnected(task)) => Err(tidb_goruntime::chan::SendError(task)),
+            Err(tidb_goruntime::chan::TrySendError::Full(task)) => {
                 // The reader may be waiting on a table job in this worker's
                 // queue. Complete an earlier FIFO job before waiting for room.
                 self.workers.run_one_queued_job();
@@ -882,7 +882,7 @@ impl IndexLookUpExecutor {
         // Go `e.workerCtx, e.cancelFunc = context.WithCancel(ctx)`.
         let (worker_ctx, worker_cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
         self.worker_cancel = Some(worker_cancel);
-        let (result_tx, result_rx) = sync_channel::<TaskDone>(LOOKUP_TABLE_TASK_CHANNEL_SIZE);
+        let (result_tx, result_rx) = bounded::<TaskDone>(LOOKUP_TABLE_TASK_CHANNEL_SIZE);
         self.result_ch = Some(result_rx);
         // Go `tableRequest` (`buildTableReq`), rebuilt on `open` for
         // `corColInTblSide`.
@@ -1121,7 +1121,7 @@ impl IndexWorker {
         let ranges = std::mem::take(&mut self.kv_ranges);
         let fail = |error: ExecError| {
             // Go `syncErr`: a failed task that carries the error.
-            let (done_tx, done_rx) = sync_channel(1);
+            let (done_tx, done_rx) = bounded(1);
             let _ = done_tx.send(Err(error));
             let _ = sender.publish(done_rx.into());
         };
@@ -1265,7 +1265,7 @@ impl IndexWorker {
         partition: Option<i64>,
         chk: &mut Chunk,
         handle_offsets: &[usize],
-        mut dispatch: impl FnMut(LookupTask, TaskDone) -> Result<(), std::sync::mpsc::SendError<TaskDone>>,
+        mut dispatch: impl FnMut(LookupTask, TaskDone) -> Result<(), tidb_goruntime::chan::SendError<TaskDone>>,
     ) -> Result<bool, ExecError> {
         loop {
             if self.reached_pushed_limit() {
@@ -1298,7 +1298,7 @@ impl IndexWorker {
                 return Ok(false);
             }
             let finish_build = std::time::Instant::now();
-            let (done_tx, done_rx) = sync_channel(1);
+            let (done_tx, done_rx) = bounded(1);
             let handle_count = handles.len();
             let task = LookupTask { id: self.next_task_id, handles, handles_cap, partition, idx_rows, done: done_tx };
             self.next_task_id += 1;
@@ -1317,7 +1317,7 @@ impl IndexWorker {
             if self.reached_pushed_limit() {
                 let _ = source.close();
             }
-            if let Err(std::sync::mpsc::SendError(mut done)) = dispatch(task, done) {
+            if let Err(tidb_goruntime::chan::SendError(mut done)) = dispatch(task, done) {
                 abort_adaptive_limit_reservation(
                     self.adaptive_limit_controller.as_deref(),
                     &mut done.adaptive_limit_reservation,
@@ -1377,7 +1377,7 @@ impl IndexWorker {
                     }
                     let mem_tracker = tidb_memory::Tracker::new(self.next_task_id, -1);
                     self.next_task_id += 1;
-                    let (done_tx, done_rx) = sync_channel(1);
+                    let (done_tx, done_rx) = bounded(1);
                     let _ = done_tx.send(Ok(TaskRows {
                         order: (0..rows.len()).map(|row| (0, row)).collect(),
                         chunks: vec![chunk],
@@ -1389,7 +1389,7 @@ impl IndexWorker {
                     }
                 }
                 if !handles.is_empty() {
-                    let (done_tx, done_rx) = sync_channel(1);
+                    let (done_tx, done_rx) = bounded(1);
                     let handles_cap = handles.capacity();
                     let task = LookupTask { id: self.next_task_id, handles, handles_cap, partition, idx_rows: None, done: done_tx };
                     self.next_task_id += 1;

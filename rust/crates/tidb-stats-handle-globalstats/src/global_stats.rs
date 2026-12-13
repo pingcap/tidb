@@ -20,7 +20,7 @@
 use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use tidb_goruntime::chan::{bounded, Receiver, Sender};
 use std::time::Duration;
 
 use chrono::TimeZone;
@@ -419,9 +419,9 @@ impl<'a> GlobalStatsMerger<'a> {
         &mut self,
         sctx: &dyn StatsSessionContext,
         is_index: bool,
-        fmsketch: SyncSender<MergeItem<Option<FmSketch>>>,
-        cmsketch: SyncSender<MergeItem<Option<CmsSketch>>>,
-        histogram_and_topn: SyncSender<MergeItem<StatsWrapper>>,
+        fmsketch: Sender<MergeItem<Option<FmSketch>>>,
+        cmsketch: Sender<MergeItem<Option<CmsSketch>>>,
+        histogram_and_topn: Sender<MergeItem<StatsWrapper>>,
         io_worker_exit_when_err: &AtomicBool,
     ) -> Result<(), GlobalStatsError> {
         let result = catch_unwind(AssertUnwindSafe(|| -> Result<(), GlobalStatsError> {
@@ -447,7 +447,7 @@ impl<'a> GlobalStatsMerger<'a> {
         &mut self,
         sctx: &dyn StatsSessionContext,
         is_index: bool,
-        fmsketch: SyncSender<MergeItem<Option<FmSketch>>>,
+        fmsketch: Sender<MergeItem<Option<FmSketch>>>,
     ) -> Result<(), GlobalStatsError> {
         // Only the limit of a sampled NDV reads NotNullRows. not_null holds
         // the values of one histID, so a merge of full-input sketches keeps
@@ -483,7 +483,7 @@ impl<'a> GlobalStatsMerger<'a> {
         &self,
         sctx: &dyn StatsSessionContext,
         is_index: bool,
-        cmsketch: SyncSender<MergeItem<Option<CmsSketch>>>,
+        cmsketch: Sender<MergeItem<Option<CmsSketch>>>,
     ) -> Result<(), GlobalStatsError> {
         tidb_failpoint::eval("github.com/pingcap/tidb/pkg/statistics/handle/globalstats/PanicInIOWorker");
         for i in 0..self.global_stats.num {
@@ -507,7 +507,7 @@ impl<'a> GlobalStatsMerger<'a> {
         &self,
         sctx: &dyn StatsSessionContext,
         is_index: bool,
-        histogram_and_topn: SyncSender<MergeItem<StatsWrapper>>,
+        histogram_and_topn: Sender<MergeItem<StatsWrapper>>,
     ) -> Result<(), GlobalStatsError> {
         let mut injected = None;
         tidb_failpoint::inject("github.com/pingcap/tidb/pkg/statistics/handle/globalstats/ErrorSameTime", |value| {
@@ -739,9 +739,9 @@ impl<'a> GlobalStatsMerger<'a> {
         is_index: bool,
     ) -> Result<(), GlobalStatsError> {
         // These capacities are Go's channel sizes.
-        let (fm_sender, fm_receiver) = sync_channel(5);
-        let (cms_sender, cms_receiver) = sync_channel(5);
-        let (hist_sender, hist_receiver) = sync_channel(0);
+        let (fm_sender, fm_receiver) = bounded(5);
+        let (cms_sender, cms_receiver) = bounded(5);
+        let (hist_sender, hist_receiver) = bounded(0);
         let io_worker_exit_when_err = AtomicBool::new(false);
         let mut cpu_merger = GlobalStatsMerger {
             global_table_info: self.global_table_info,

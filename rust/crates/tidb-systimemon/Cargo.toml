@@ -19,8 +19,8 @@ enableassert = ["tidb-logutil/enableassert"]
 intest = ["tidb-logutil/intest"]
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-logutil = { path = "../tidb-logutil" }
-crossbeam-channel = "0.5"
 tidb-log = { path = "../tidb-log" }
 
 [dev-dependencies]

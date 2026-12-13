@@ -30,7 +30,7 @@ use super::index_lookup_join::{handle_lookup, IndexLookUpJoinParts};
 use super::*;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use tidb_goruntime::chan::{bounded, Receiver, Sender};
 use tidb_goruntime::goroutine::GoHandle;
 
 use tidb_chunk::iterator::{Iterator4RowPtr, LendingIterator};
@@ -46,14 +46,14 @@ const MAX_ROWS_PER_FETCH: usize = 4096;
 
 /// Go `indexHashJoinResult`: a filled join chunk and the worker's resource
 /// channel it goes back to, or an error.
-type HashJoinResult = Result<(Chunk, crossbeam_channel::Sender<Chunk>), ExecError>;
+type HashJoinResult = Result<(Chunk, tidb_goruntime::chan::Sender<Chunk>), ExecError>;
 
 /// Go `indexHashJoinTask`, as the outer worker hands it on.
 struct IndexHashJoinTask {
     outer: OuterBatch,
     _outer_charge: TrackerCharge,
     /// Go `task.resultCh`, with `KeepOuterOrder` only.
-    result_ch: Option<SyncSender<HashJoinResult>>,
+    result_ch: Option<Sender<HashJoinResult>>,
 }
 
 /// The hash keys of one side: Go `HashCols` and `HashTypes`.
@@ -178,9 +178,9 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexNestedLoopHashJoin<C> {
     /// Go `startWorkers`.
     fn start_workers(&mut self, init_batch_size: usize) -> Result<(), ExecError> {
         let concurrency = self.concurrency;
-        let (inner_tx, inner_rx) = crossbeam_channel::bounded::<IndexHashJoinTask>(concurrency);
-        let (result_tx, result_rx) = sync_channel::<HashJoinResult>(concurrency);
-        let (task_tx, task_rx) = sync_channel::<Receiver<HashJoinResult>>(concurrency);
+        let (inner_tx, inner_rx) = tidb_goruntime::chan::bounded::<IndexHashJoinTask>(concurrency);
+        let (result_tx, result_rx) = bounded::<HashJoinResult>(concurrency);
+        let (task_tx, task_rx) = bounded::<Receiver<HashJoinResult>>(concurrency);
         if self.keep_outer_order {
             self.task_ch = Some(task_rx);
         } else {
@@ -222,7 +222,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexNestedLoopHashJoin<C> {
                 .stmt_tracker()
                 .consume(self.worker_ranges_bytes);
             // Go `joinChkResourceCh[i]`.
-            let (resource_tx, resource_rx) = crossbeam_channel::bounded(held);
+            let (resource_tx, resource_rx) = tidb_goruntime::chan::bounded(held);
             for _ in 0..held {
                 // Go `exec.NewFirstChunk(e)`.
                 let _ = resource_tx.send(self.meta.new_first_chunk());
@@ -294,9 +294,9 @@ impl<C: Columns> HashJoinOuterWorker<C> {
     fn run(
         mut self,
         child: &mut dyn Executor,
-        inner_ch: &crossbeam_channel::Sender<IndexHashJoinTask>,
-        task_ch: &SyncSender<Receiver<HashJoinResult>>,
-        result_ch: Option<&SyncSender<HashJoinResult>>,
+        inner_ch: &tidb_goruntime::chan::Sender<IndexHashJoinTask>,
+        task_ch: &Sender<Receiver<HashJoinResult>>,
+        result_ch: Option<&Sender<HashJoinResult>>,
     ) {
         let outcome = catch_unwind(AssertUnwindSafe(|| self.run_tasks(child, inner_ch, task_ch)));
         let error = match outcome {
@@ -313,7 +313,7 @@ impl<C: Columns> HashJoinOuterWorker<C> {
                 let _ = result_ch.send(Err(error));
             }
             None => {
-                let (tx, rx) = sync_channel(1);
+                let (tx, rx) = bounded(1);
                 let _ = tx.send(Err(error));
                 let _ = task_ch.send(rx);
             }
@@ -323,8 +323,8 @@ impl<C: Columns> HashJoinOuterWorker<C> {
     fn run_tasks(
         &mut self,
         child: &mut dyn Executor,
-        inner_ch: &crossbeam_channel::Sender<IndexHashJoinTask>,
-        task_ch: &SyncSender<Receiver<HashJoinResult>>,
+        inner_ch: &tidb_goruntime::chan::Sender<IndexHashJoinTask>,
+        task_ch: &Sender<Receiver<HashJoinResult>>,
     ) -> Result<(), ExecError> {
         loop {
             if self.finished.load(Ordering::SeqCst) {
@@ -359,7 +359,7 @@ impl<C: Columns> HashJoinOuterWorker<C> {
             // Go `outerWorker`: the task's memory, and the kill its Consume meets.
             let charge = TrackerCharge::new(&self.shared.tracker, outer.bytes)?;
             let (result_tx, result_rx) = if self.keep_outer_order {
-                let (tx, rx) = sync_channel(NUM_RES_CHK_HOLD);
+                let (tx, rx) = bounded(NUM_RES_CHK_HOLD);
                 (Some(tx), Some(rx))
             } else {
                 (None, None)
@@ -397,10 +397,10 @@ struct HashJoinInnerWorker<C: Columns> {
     null_eq: Vec<bool>,
     /// Go `maxFetchSize`.
     max_fetch_rows: Option<usize>,
-    resource_tx: crossbeam_channel::Sender<Chunk>,
-    resource_rx: crossbeam_channel::Receiver<Chunk>,
+    resource_tx: tidb_goruntime::chan::Sender<Chunk>,
+    resource_rx: tidb_goruntime::chan::Receiver<Chunk>,
     /// Go `iw.resultCh`, unordered only.
-    result_ch: Option<SyncSender<HashJoinResult>>,
+    result_ch: Option<Sender<HashJoinResult>>,
 }
 
 /// Go `task.lookupMap`: the outer rows by the hash of their join keys.
@@ -409,7 +409,7 @@ type OuterLookupMap = FastBytesMap<Vec<RowPtr>>;
 impl<C: Columns> HashJoinInnerWorker<C> {
     /// Go `indexHashJoinInnerWorker.run`; the worker's joined-rows counter
     /// is published by the executor's Close once the worker stopped.
-    fn run(mut self, task_ch: &crossbeam_channel::Receiver<IndexHashJoinTask>) -> crate::joiner::JoinRowCounter {
+    fn run(mut self, task_ch: &tidb_goruntime::chan::Receiver<IndexHashJoinTask>) -> crate::joiner::JoinRowCounter {
         self.run_tasks(task_ch);
         std::mem::take(self.joiner.join_row_counter())
     }
@@ -419,13 +419,13 @@ impl<C: Columns> HashJoinInnerWorker<C> {
     /// of its own resource channel, so a plain receive would wait forever for
     /// a chunk an executor closed on an error never hands back.
     fn get_new_join_chunk(&self) -> Option<Chunk> {
-        crossbeam_channel::select! {
+        tidb_goruntime::select! {
             recv(self.resource_rx) -> chk => chk.ok(),
             recv(self.ctx.done()) -> _ => None,
         }
     }
 
-    fn run_tasks(&mut self, task_ch: &crossbeam_channel::Receiver<IndexHashJoinTask>) {
+    fn run_tasks(&mut self, task_ch: &tidb_goruntime::chan::Receiver<IndexHashJoinTask>) {
         let Some(mut join_chk) = self.get_new_join_chunk() else {
             return;
         };
@@ -433,7 +433,7 @@ impl<C: Columns> HashJoinInnerWorker<C> {
         // `taskCh` closes or the context is done.
         let ctx_done = self.ctx.done();
         loop {
-            let task = crossbeam_channel::select! {
+            let task = tidb_goruntime::select! {
                 recv(ctx_done) -> _ => return,
                 recv(task_ch) -> task => match task {
                     Ok(task) => task,
@@ -609,7 +609,7 @@ impl<C: Columns> HashJoinInnerWorker<C> {
     }
 
     /// Hands a full join chunk to the main thread and takes a fresh one.
-    fn send(&self, chk: Chunk, result_ch: &SyncSender<HashJoinResult>) -> Result<Chunk, ExecError> {
+    fn send(&self, chk: Chunk, result_ch: &Sender<HashJoinResult>) -> Result<Chunk, ExecError> {
         result_ch
             .send(Ok((chk, self.resource_tx.clone())))
             .map_err(|_| ExecError::internal("the index hash join stopped"))?;
@@ -694,7 +694,7 @@ impl<C: Columns> HashJoinInnerWorker<C> {
         lookup_map: &OuterLookupMap,
         inner: &PreparedIndexInner,
         mut chk: Chunk,
-        result_ch: &SyncSender<HashJoinResult>,
+        result_ch: &Sender<HashJoinResult>,
     ) -> Result<Chunk, ExecError> {
         let started = std::time::Instant::now();
         let none = FastBytesMap::default();

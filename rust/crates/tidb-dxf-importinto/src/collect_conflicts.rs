@@ -259,7 +259,7 @@ pub(crate) fn get_kv_group_index_info(ti: &TableImporter, kv_group: &str) -> Res
 }
 
 /// The input of [`dispatch_mv_index_kv_pairs`] and the handlers' senders.
-pub(crate) type Dispatch = (PairReceiver, Vec<crossbeam_channel::Sender<KVPair>>);
+pub(crate) type Dispatch = (PairReceiver, Vec<tidb_goruntime::chan::Sender<KVPair>>);
 
 /// Go `createConflictHandlerChannels`: every handler reads `pair_rx`,
 /// except for an MV index with more than one handler. A row can have
@@ -277,7 +277,7 @@ pub(crate) fn create_conflict_handler_channels(
     }
     let (senders, receivers): (Vec<_>, Vec<_>) = (0..concurrency)
         .map(|_| {
-            crossbeam_channel::bounded(BUFFERED_HANDLE_LIMIT.load(Ordering::Relaxed))
+            tidb_goruntime::chan::bounded(BUFFERED_HANDLE_LIMIT.load(Ordering::Relaxed))
         })
         .unzip();
     (receivers, Some((pair_rx, senders)))
@@ -288,7 +288,7 @@ pub(crate) fn create_conflict_handler_channels(
 pub(crate) fn dispatch_mv_index_kv_pairs(
     ctx: &Context,
     pair_rx: &PairReceiver,
-    handler_txs: Vec<crossbeam_channel::Sender<KVPair>>,
+    handler_txs: Vec<tidb_goruntime::chan::Sender<KVPair>>,
     index_columns: usize,
 ) -> Result<(), Error> {
     while let Some(pair) = tidb_dxf_importinto_conflictedkv::recv(pair_rx) {

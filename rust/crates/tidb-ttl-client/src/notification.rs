@@ -22,7 +22,7 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::time::Duration;
 
-use crossbeam_channel::Receiver;
+use tidb_goruntime::chan::Receiver;
 use tidb_log::{Field, Value};
 use tidb_pd_client::{EtcdClient, KEY_OP_DEFAULT_TIMEOUT, KEY_OP_RETRY_INTERVAL};
 
@@ -79,7 +79,7 @@ impl NotificationClient for EtcdCommandClient {
     }
 
     fn watch_notification(&self, ctx: &Context, typ: &str) -> Receiver<()> {
-        let (ch_tx, ch_rx) = crossbeam_channel::unbounded();
+        let (ch_tx, ch_rx) = tidb_goruntime::chan::unbounded();
         let (ctx, cancel) = Context::with_cancel(ctx);
         let done = ctx.done();
         let watcher = self.etcd_cli.watch_key_responses(
@@ -123,7 +123,7 @@ impl NotificationClient for MockClient {
             if let Some(error) = ctx.err() {
                 return Err(error.to_string());
             }
-            if let Err(crossbeam_channel::TrySendError::Full(_)) = ch.try_send(()) {
+            if let Err(tidb_goruntime::chan::TrySendError::Full(_)) = ch.try_send(()) {
                 unsent = watchers[index..].to_vec();
                 break;
             }
@@ -134,7 +134,7 @@ impl NotificationClient for MockClient {
                 .name("ttl-mock-notify".to_owned())
                 .spawn(move || {
                     for ch in unsent {
-                        crossbeam_channel::select! {
+                        tidb_goruntime::select! {
                             recv(ctx.done()) -> _ => return,
                             send(ch, ()) -> _ => {}
                         }
@@ -147,7 +147,7 @@ impl NotificationClient for MockClient {
 
     fn watch_notification(&self, _ctx: &Context, typ: &str) -> Receiver<()> {
         let mut state = self.lock();
-        let (ch_tx, ch_rx) = crossbeam_channel::bounded(8);
+        let (ch_tx, ch_rx) = tidb_goruntime::chan::bounded(8);
         state
             .notification_watchers
             .entry(typ.to_owned())

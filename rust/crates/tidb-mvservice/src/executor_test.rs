@@ -19,7 +19,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
-use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
+use tidb_goruntime::chan::{bounded, unbounded, Receiver, Sender};
 use tidb_timer::go_time::{HOUR, SECOND};
 
 use crate::backpressure::{CpuMemBackpressureController, TaskBackpressureController, DEFAULT_TASK_BACKPRESSURE_DELAY};
@@ -292,7 +292,7 @@ fn test_task_executor_backpressure_check_does_not_block_submit() {
         drop(submit_done_tx);
     });
     assert!(
-        matches!(submit_done.recv_timeout(Duration::from_secs(1)), Err(crossbeam_channel::RecvTimeoutError::Disconnected)),
+        matches!(submit_done.recv_timeout(Duration::from_secs(1)), Err(tidb_goruntime::chan::RecvTimeoutError::Disconnected)),
         "submit should not be blocked by backpressure check"
     );
 
@@ -327,7 +327,7 @@ fn test_task_executor_close_interrupts_backpressure_wait() {
         drop(closed_tx);
     });
     assert!(
-        matches!(closed.recv_timeout(Duration::from_secs(1)), Err(crossbeam_channel::RecvTimeoutError::Disconnected)),
+        matches!(closed.recv_timeout(Duration::from_secs(1)), Err(tidb_goruntime::chan::RecvTimeoutError::Disconnected)),
         "close should interrupt backpressure wait"
     );
     eventually(|| exec.metrics.gauges.backpressure_blocked.load(SeqCst) == 0, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);

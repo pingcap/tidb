@@ -69,7 +69,7 @@ where
             // its context to the next.
             let step_cancelled = reorg_slot.step_ctx();
             std::thread::scope(|scope| {
-                let (stop_checking_job_cancelled, stopped) = std::sync::mpsc::channel::<()>();
+                let (stop_checking_job_cancelled, stopped) = tidb_goruntime::chan::unbounded::<()>();
                 let step_cancelled = &step_cancelled;
                 let checker_pool = sess_pool.as_ref();
                 scope.spawn(move || {
@@ -569,7 +569,7 @@ struct ReorgCtx {
     /// ends.
     step_cancelled: Arc<AtomicBool>,
     /// Go `reorgCtx.doneCh`.
-    done: crossbeam_channel::Receiver<Result<ReorgResult, ClusterDdlError>>,
+    done: tidb_goruntime::chan::Receiver<Result<ReorgResult, ClusterDdlError>>,
     /// Go `reorgCtx.rowCount`.
     row_count: Arc<AtomicI64>,
     /// Go `reorgCtx.mu.warnings`.
@@ -620,7 +620,7 @@ impl ReorgSlot {
         let (done, rows, reorg_warnings) = {
             let mut slot = self.lock();
             let ctx = slot.get_or_insert_with(|| {
-                let (done_tx, done) = crossbeam_channel::bounded(1);
+                let (done_tx, done) = tidb_goruntime::chan::bounded(1);
                 let rows = Arc::new(AtomicI64::new(row_count));
                 let reorg_warnings = Arc::new(Mutex::new(Vec::new()));
                 let (thread_rows, thread_warnings) = (Arc::clone(&rows), Arc::clone(&reorg_warnings));
@@ -651,12 +651,12 @@ impl ReorgSlot {
                     result => result,
                 })
             }
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+            Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) => {
                 tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/onRunReorgJobTimeout", &mut ());
                 take_warnings(warnings);
                 Ok(ReorgResult::Progress(rows.load(Ordering::SeqCst)))
             }
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+            Err(tidb_goruntime::chan::RecvTimeoutError::Disconnected) => {
                 self.lock().take();
                 Err(ClusterDdlError::backfill_message("the reorganization ended without a result".to_owned()))
             }
@@ -681,10 +681,10 @@ fn check_job_cancelled(
     job_id: i64,
     get_job_by_id: impl Fn() -> Result<Option<tidb_model::Job>, ClusterDdlError>,
     interval: Duration,
-    stopped: std::sync::mpsc::Receiver<()>,
+    stopped: tidb_goruntime::chan::Receiver<()>,
     step_cancelled: &AtomicBool,
 ) {
-    while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(interval) {
+    while let Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) = stopped.recv_timeout(interval) {
         match get_job_by_id() {
             Ok(Some(job)) => {
                 // Go injects the step's job before it reads the latest; this
@@ -837,9 +837,9 @@ where
 /// Go `TestReorgGoroutineRunning` (`ddl/column.go`): only used in test to
 /// indicate the reorg goroutine has been started (an unbuffered channel).
 pub static TEST_REORG_GOROUTINE_RUNNING: std::sync::LazyLock<(
-    crossbeam_channel::Sender<()>,
-    crossbeam_channel::Receiver<()>,
-)> = std::sync::LazyLock::new(|| crossbeam_channel::bounded(0));
+    tidb_goruntime::chan::Sender<()>,
+    tidb_goruntime::chan::Receiver<()>,
+)> = std::sync::LazyLock::new(|| tidb_goruntime::chan::bounded(0));
 
 /// Go's local `reorgFn` from `handle` on: every physical table's backfill or
 /// temp-index merge, `total` and `warnings` counting as it goes.
@@ -1339,7 +1339,7 @@ mod tests {
             let polls = std::cell::Cell::new(0);
             let answers = std::cell::RefCell::new(answers.into_iter());
             let step_cancelled = AtomicBool::new(false);
-            let (stop, stopped) = std::sync::mpsc::channel::<()>();
+            let (stop, stopped) = tidb_goruntime::chan::unbounded::<()>();
             check_job_cancelled(
                 7,
                 || {
@@ -1408,7 +1408,7 @@ mod tests {
         let slot = ReorgSlot::default();
         let step_cancelled = slot.step_ctx();
         let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (finish, finished) = crossbeam_channel::bounded::<()>(0);
+        let (finish, finished) = tidb_goruntime::chan::bounded::<()>(0);
         let reorg_fn = {
             let started = Arc::clone(&started);
             move |rows: Arc<AtomicI64>, warnings: Arc<Mutex<Vec<(u16, String, i64)>>>| {

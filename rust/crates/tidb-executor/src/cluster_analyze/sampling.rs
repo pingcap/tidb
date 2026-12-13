@@ -745,7 +745,7 @@ pub(crate) fn adaptive_anlayze_dist_sql_concurrency(
 }
 
 pub(crate) struct SamplingCancellation {
-    done: crossbeam_channel::Sender<()>,
+    done: tidb_goruntime::chan::Sender<()>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -755,11 +755,11 @@ impl SamplingCancellation {
         cancellation: std::sync::Arc<tidb_kv::CancelHandle>,
     ) -> Result<Self, AnalyzeError> {
         let killed = killer.get_kill_event_chan();
-        let (done, finished) = crossbeam_channel::bounded(1);
+        let (done, finished) = tidb_goruntime::chan::bounded(1);
         let worker = std::thread::Builder::new()
             .name("analyze-cancel".to_owned())
             .spawn(tidb_cpuprofile::labels::inherit(move || {
-                crossbeam_channel::select! {
+                tidb_goruntime::select! {
                     recv(killed) -> _ => cancellation.cancel(),
                     recv(finished) -> _ => {},
                 }
@@ -949,7 +949,7 @@ where
         }
     };
     let workers = statement.sampling_stats_concurrency.clamp(1, special_indexes.len());
-    let (task_tx, task_rx) = crossbeam_channel::bounded::<usize>(special_indexes.len());
+    let (task_tx, task_rx) = tidb_goruntime::chan::bounded::<usize>(special_indexes.len());
     for task in 0..special_indexes.len() {
         let _ = task_tx.send(task);
     }
@@ -1173,9 +1173,9 @@ fn build_sampling_collector<R: tidb_distsql::query_runtime::QueryResponse>(
 ) -> Result<tidb_stats::row_sample_collector::RowSampleCollector, AnalyzeError> {
     use tidb_stats::row_sample_collector::RowSampleCollector;
     let concurrency = sampling_stats_concurrency.max(1);
-    let (merge_task_tx, merge_task_rx) = crossbeam_channel::bounded::<Vec<u8>>(1);
+    let (merge_task_tx, merge_task_rx) = tidb_goruntime::chan::bounded::<Vec<u8>>(1);
     let (merge_result_tx, merge_result_rx) =
-        crossbeam_channel::bounded::<Result<RowSampleCollector, AnalyzeError>>(1);
+        tidb_goruntime::chan::bounded::<Result<RowSampleCollector, AnalyzeError>>(1);
     // Go `taskCancel`: a failed merge worker stops the reader.
     let task_canceled = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {
@@ -1235,7 +1235,7 @@ fn build_sampling_collector<R: tidb_distsql::query_runtime::QueryResponse>(
 /// Go `readDataAndSendTask`.
 fn read_data_and_send_task<R: tidb_distsql::query_runtime::QueryResponse>(
     result: &mut tidb_distsql::query_runtime::QuerySelectResult<R>,
-    merge_task_tx: &crossbeam_channel::Sender<Vec<u8>>,
+    merge_task_tx: &tidb_goruntime::chan::Sender<Vec<u8>>,
     task_canceled: &std::sync::atomic::AtomicBool,
     killer: &tidb_sqlkiller::SqlKiller,
     mem_tracker: &std::sync::Arc<tidb_memory::Tracker>,
@@ -1265,7 +1265,7 @@ fn read_data_and_send_task<R: tidb_distsql::query_runtime::QueryResponse>(
 /// collector, consuming each response's data and decoded size while it is
 /// in flight, and the collector's growth.
 fn sub_merge_worker(
-    merge_task_rx: &crossbeam_channel::Receiver<Vec<u8>>,
+    merge_task_rx: &tidb_goruntime::chan::Receiver<Vec<u8>>,
     schema: &SamplingSchema,
     plan: &AnalyzePlan,
     policy: tidb_stats::row_sample_collector::SamplePolicy,

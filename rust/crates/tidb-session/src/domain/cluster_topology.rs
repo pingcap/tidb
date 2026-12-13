@@ -14,7 +14,8 @@
 
 //! Go Domain.closestReplicaReadCheckLoop: immediate check, minute cadence, joined shutdown.
 
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
+use tidb_goruntime::chan as mpsc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 use tidb_domain::cluster_topology::ClusterTopology;
@@ -38,7 +39,7 @@ impl ReplicaReadChecker {
         globals: GlobalSysvars,
         interval: Duration,
     ) -> std::io::Result<Self> {
-        let (stop, stopped) = mpsc::channel();
+        let (stop, stopped) = mpsc::unbounded();
         let worker = std::thread::Builder::new()
             .name("closest-replica-read".into())
             .spawn(move || loop {
@@ -102,7 +103,7 @@ mod tests {
         let mut info = tidb_domain_serverinfo::serverinfo::ServerInfo::default();
         info.dynamic_info.labels.insert("zone".into(), "z1".into());
         let syncer = Arc::new(tidb_domain_serverinfo::serverinfo_syncer::Syncer::new(info, None));
-        let (called, calls) = mpsc::channel();
+        let (called, calls) = mpsc::unbounded();
         let topology = Arc::new(ClusterTopology::new(
             syncer,
             Some(Arc::new(Discovery(called))),

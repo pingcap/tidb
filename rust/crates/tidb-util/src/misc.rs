@@ -876,7 +876,7 @@ pub fn run_with_retry_context<E: std::fmt::Display + From<tidb_gocontext::CtxErr
         tidb_metrics::ddl::RETRYABLE_ERROR_COUNT.with_label_values(&[&err.to_string()]).inc();
         result = Err(err);
         let sleep_time = std::time::Duration::from_millis(backoff * i as u64);
-        crossbeam_channel::select! {
+        tidb_goruntime::select! {
             recv(ctx.done()) -> _ => {
                 return Err(ctx.err().unwrap_or(tidb_gocontext::CtxError::Canceled).into());
             }

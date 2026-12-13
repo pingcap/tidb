@@ -6,7 +6,8 @@
 use std::io::{Read, Seek, SeekFrom};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
+use tidb_goruntime::chan as mpsc;
 use std::time::Duration;
 
 use tidb_gocontext::Context;
@@ -93,7 +94,7 @@ impl ConcurrentFileReader {
             return Ok(vec![len]);
         }
 
-        let (send, receive) = mpsc::channel();
+        let (send, receive) = mpsc::unbounded();
         let mut lens = Vec::with_capacity(self.concurrency);
         for (index, buf) in bufs.iter_mut().take(self.concurrency).enumerate() {
             if self.offset >= self.file_size {

@@ -1013,8 +1013,8 @@ mod tests {
             aggregator.register(&stats);
 
             let collected = Arc::new(Mutex::new(RuIncrementMap::new()));
-            let (enter_tx, enter_rx) = crossbeam_channel::bounded::<()>(1);
-            let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(0);
+            let (enter_tx, enter_rx) = tidb_goruntime::chan::bounded::<()>(1);
+            let (release_tx, release_rx) = tidb_goruntime::chan::bounded::<()>(0);
             let sink = Arc::clone(&collected);
             let collector: Arc<dyn RuCollector> = Arc::new(MockRuCollector::new(move |m| {
                 sink.lock().unwrap().merge(m);

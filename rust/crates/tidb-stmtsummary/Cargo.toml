@@ -20,7 +20,6 @@ tidb-redact = { path = "../tidb-redact" }
 tidb-ppcpuusage = { path = "../tidb-ppcpuusage" }
 chrono.workspace = true
 chrono-tz.workspace = true
-crossbeam-channel = "0.5"
 serde.workspace = true
 serde_json.workspace = true
 tidb-config = { path = "../tidb-config" }

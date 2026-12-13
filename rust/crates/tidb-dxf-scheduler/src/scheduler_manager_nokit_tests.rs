@@ -202,7 +202,7 @@ fn test_scheduler_clean_task() {
     let task_mgr = Arc::new(MockTaskManager::default());
     let (loop_ctx, cancel) = Context::with_cancel(&Context::background());
     let mgr = new_manager(&loop_ctx, Arc::clone(&task_mgr));
-    let (started_tx, started_rx) = crossbeam_channel::bounded::<()>(1);
+    let (started_tx, started_rx) = tidb_goruntime::chan::bounded::<()>(1);
     let answer: Box<dyn FnOnce() -> tidb_dxf_storage::Result<Vec<Task>> + Send> = Box::new(move || {
         started_tx.send(()).unwrap();
         Ok(Vec::new())
@@ -489,7 +489,7 @@ fn test_start_scheduler_cross_keyspace_runtime() {
         let tc = CrossKeyspaceStartCase::new(101, "cross-ks-scheduler");
         tc.expect_get_task();
         let runtime_handle = tc.expect_runtime_acquired_and_released();
-        let (run_tx, run_rx) = crossbeam_channel::bounded::<()>(1);
+        let (run_tx, run_rx) = tidb_goruntime::chan::bounded::<()>(1);
         let created: Arc<Mutex<Vec<Arc<MockScheduler>>>> = Arc::default();
         {
             let (task_id, runtime_handle, created) = (tc.task.base.id, Arc::clone(&runtime_handle), Arc::clone(&created));
@@ -515,7 +515,7 @@ fn test_start_scheduler_cross_keyspace_runtime() {
         tc.manager.start_scheduler(&tc.task.base, false, "");
         assert!(matches!(
             run_rx.recv_timeout(Duration::from_secs(5)),
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+            Err(tidb_goruntime::chan::RecvTimeoutError::Disconnected)
         ));
         wait_schedulers(&tc.manager);
         tc.assert_acquired();
@@ -596,7 +596,7 @@ fn test_fast_respond_no_need_resource_task_when_schedulers_reach_limit() {
     mgr.node_mgr.refresh_nodes(&tidb_gocontext::Context::background(), task_mgr.as_ref(), &mgr.slot_mgr);
     let _schedulers = register_test_scheduler_factory();
     for state in [TASK_STATE_CANCELLING, TASK_STATE_REVERTING, TASK_STATE_MODIFYING, TASK_STATE_PAUSING] {
-        let (ch_tx, ch_rx) = crossbeam_channel::bounded::<()>(0);
+        let (ch_tx, ch_rx) = tidb_goruntime::chan::bounded::<()>(0);
         let before_refresh = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/dxf/framework/scheduler/beforeRefreshTask", move |task| {
             if task.downcast_mut::<Arc<Task>>().unwrap().base.id == 1 {
                 let _ = ch_rx.recv();
@@ -667,8 +667,8 @@ impl Drop for IsolatedDaemons {
 #[test]
 fn test_daemons() {
     let _isolated = isolate_daemons();
-    let (slow_tx, slow_started) = crossbeam_channel::bounded::<()>(1);
-    let (ticks_tx, ticks) = crossbeam_channel::bounded::<()>(4);
+    let (slow_tx, slow_started) = tidb_goruntime::chan::bounded::<()>(1);
+    let (ticks_tx, ticks) = tidb_goruntime::chan::bounded::<()>(4);
     let created = Arc::new(std::sync::atomic::AtomicI32::new(0));
     let counted = Arc::clone(&created);
     crate::register_daemon(
@@ -721,7 +721,7 @@ fn test_orphan_data_daemon() {
     let original_uri = tidb_vardef::CLOUD_STORAGE_URI.read().unwrap().clone();
     *tidb_vardef::CLOUD_STORAGE_URI.write().unwrap() = "s3://bucket".to_owned();
     let task_mgr = Arc::new(MockTaskManager::default());
-    let (started_tx, started) = crossbeam_channel::bounded::<()>(1);
+    let (started_tx, started) = tidb_goruntime::chan::bounded::<()>(1);
     task_mgr.expect(
         "GetActiveTaskCountsByKeyspace",
         Box::new(move || {

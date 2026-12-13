@@ -21,7 +21,7 @@ use tidb_jemalloc as _;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crossbeam_channel::{bounded, Receiver, Sender};
+use tidb_goruntime::chan::{bounded, Receiver, Sender};
 
 use tidb_lightning_metric::{from_context, Metrics};
 

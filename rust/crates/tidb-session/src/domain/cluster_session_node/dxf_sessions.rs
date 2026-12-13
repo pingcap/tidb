@@ -89,7 +89,7 @@ pub(crate) fn run_import_query_on_worker(
     import_sql: &str,
     column_cnt: usize,
     mem_quota: i64,
-    output: &crossbeam_channel::Sender<tidb_executor_importer::chunk_process::QueryChunk>,
+    output: &tidb_goruntime::chan::Sender<tidb_executor_importer::chunk_process::QueryChunk>,
 ) -> std::result::Result<(), tidb_dxf_importinto::Error> {
     let error = |e: String| -> tidb_dxf_importinto::Error { std::sync::Arc::new(tidb_terror::MysqlError::unknown(e)) };
     let any: &dyn std::any::Any = sctx;

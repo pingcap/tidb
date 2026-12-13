@@ -207,13 +207,13 @@ impl Drop for StatsMaintenanceWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
+    use tidb_goruntime::chan as mpsc;
 
     #[test]
     fn stats_maintenance_waits_for_initialization_and_close_interrupts_that_wait() {
         let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let active = Arc::clone(&ready);
-        let (events, received) = mpsc::channel();
+        let (events, received) = mpsc::unbounded();
         let worker = StatsMaintenanceWorker::spawn_after_init(
             [Duration::from_millis(1); 3],
             move || active.load(std::sync::atomic::Ordering::Acquire),
@@ -243,8 +243,8 @@ mod tests {
 
     #[test]
     fn stats_maintenance_drives_all_tickers_and_joins_active_work() {
-        let (events, received) = mpsc::channel();
-        let (release, blocked) = mpsc::channel();
+        let (events, received) = mpsc::unbounded();
+        let (release, blocked) = mpsc::unbounded();
         let mut first = true;
         let worker = StatsMaintenanceWorker::spawn([Duration::from_millis(1); 3], move |tick| {
             events.send(tick).unwrap();
@@ -258,7 +258,7 @@ mod tests {
             received.recv_timeout(Duration::from_secs(2)).unwrap(),
             Tick::Gc
         );
-        let (finished, joined) = mpsc::channel();
+        let (finished, joined) = mpsc::unbounded();
         let closer = std::thread::spawn(move || {
             drop(worker);
             finished.send(()).unwrap();
@@ -272,7 +272,7 @@ mod tests {
             "close suppresses ticks queued behind active GC"
         );
 
-        let (events, received) = mpsc::channel();
+        let (events, received) = mpsc::unbounded();
         let mut worker =
             StatsMaintenanceWorker::spawn([Duration::from_millis(1); 3], move |tick| {
                 events.send(tick).unwrap();
@@ -298,7 +298,7 @@ mod tests {
     /// recovers its own panic, so the worker keeps ticking after one.
     #[test]
     fn stats_maintenance_keeps_ticking_after_a_tick_panics() {
-        let (events, received) = mpsc::channel();
+        let (events, received) = mpsc::unbounded();
         let mut worker = StatsMaintenanceWorker::spawn([Duration::from_millis(5); 3], move |tick| {
             let _ = events.send(tick);
             panic!("tick panics");
@@ -319,7 +319,7 @@ mod tests {
         let before = Instant::now();
         drop(worker);
         assert!(before.elapsed() < Duration::from_secs(1));
-        let (entered, receiver) = mpsc::channel();
+        let (entered, receiver) = mpsc::unbounded();
         let worker = StatsMaintenanceWorker::spawn([Duration::from_millis(1); 3], move |_| {
             entered.send(()).unwrap();
             panic!("injected GC panic");

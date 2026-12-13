@@ -19,7 +19,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender};
+use tidb_goruntime::chan::{Receiver, Sender};
 use tidb_datatype::Datum;
 use tidb_logutil::Logger;
 use tidb_timer::go_time::GoTime;
@@ -356,8 +356,8 @@ pub fn new_task_manager(
         del_workers: Vec::new(),
         info_schema_cache,
         running_tasks: Vec::new(),
-        del_ch: crossbeam_channel::bounded(0),
-        notify_state_ch: crossbeam_channel::bounded(1),
+        del_ch: tidb_goruntime::chan::bounded(0),
+        notify_state_ch: tidb_goruntime::chan::bounded(1),
     }
 }
 

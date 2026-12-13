@@ -96,7 +96,7 @@ impl Context {
 
     /// Go `workerpool.NewContext(ctx)`: the context also ends when the parent
     /// `ctx` does (`parent_done` is its `Done()`).
-    pub fn with_parent(parent_done: crossbeam_channel::Receiver<()>) -> Self {
+    pub fn with_parent(parent_done: tidb_goruntime::chan::Receiver<()>) -> Self {
         Self {
             inner: WorkerContext::with_parent_receiver(parent_done),
         }
@@ -110,7 +110,7 @@ impl Context {
 
     /// Go `ctx.Done()`: this context's and its parent's done channels; the
     /// context has ended once either disconnects.
-    pub fn done(&self) -> [crossbeam_channel::Receiver<()>; 2] {
+    pub fn done(&self) -> [tidb_goruntime::chan::Receiver<()>; 2] {
         [self.inner.cancelled(), self.inner.parent_done()]
     }
 
@@ -129,7 +129,7 @@ impl Context {
         self.inner.cancel();
     }
 
-    pub(crate) fn cancelled(&self) -> crossbeam_channel::Receiver<()> {
+    pub(crate) fn cancelled(&self) -> tidb_goruntime::chan::Receiver<()> {
         self.inner.cancelled()
     }
 }

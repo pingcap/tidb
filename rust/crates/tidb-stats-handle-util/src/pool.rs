@@ -13,7 +13,8 @@
 // limitations under the License.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
+use tidb_goruntime::chan as mpsc;
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
@@ -31,7 +32,7 @@ enum WorkerMessage {
 
 struct IdleWorker {
     id: u64,
-    sender: mpsc::SyncSender<WorkerMessage>,
+    sender: mpsc::Sender<WorkerMessage>,
 }
 
 struct WorkerPoolInner {
@@ -79,7 +80,7 @@ impl StatsWorkerPool {
                 return;
             }
 
-            let (sender, receiver) = mpsc::sync_channel(1);
+            let (sender, receiver) = mpsc::bounded(1);
             {
                 let mut idle = inner
                     .idle
@@ -209,7 +210,7 @@ impl<C: SessionContext + ?Sized + 'static> Pool<C> for StatsPool<C> {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::mpsc;
+    use tidb_goruntime::chan as mpsc;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -253,12 +254,12 @@ mod tests {
     #[test]
     fn worker_pool_runs_accepted_tasks_and_ignores_post_close_tasks() {
         let pool = StatsWorkerPool::default();
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::unbounded();
         pool.go(move || sender.send(1).unwrap());
         assert_eq!(receiver.recv_timeout(Duration::from_secs(1)).unwrap(), 1);
         pool.close();
 
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::unbounded();
         pool.go(move || sender.send(2).unwrap());
         assert!(receiver.recv_timeout(Duration::from_millis(20)).is_err());
     }
@@ -282,7 +283,7 @@ mod tests {
         assert!(std::ptr::eq(pool.spool(), session_pool.as_ref()));
         pool.close();
 
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::unbounded();
         pool.gpool().go(move || sender.send(()).unwrap());
         assert!(receiver.recv_timeout(Duration::from_millis(20)).is_err());
         assert_eq!(concrete.close_count.load(Ordering::SeqCst), 0);

@@ -120,7 +120,7 @@ fn send_meter_on_clean_in_parallel(
         first_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(error);
         cancel.cancel();
     };
-    let (task_tx, task_rx) = crossbeam_channel::bounded::<&Task>(0);
+    let (task_tx, task_rx) = tidb_goruntime::chan::bounded::<&Task>(0);
     let worker_count = CLEAN_METERING_CONCURRENCY.min(tasks.len());
     let cancel_err = std::thread::scope(|scope| {
         // Go `close(taskCh)`: the sender drops when this closure returns,
@@ -161,7 +161,7 @@ fn send_meter_on_clean_in_parallel(
         drop(task_rx);
         let done = eg_ctx.done();
         for task in tasks {
-            crossbeam_channel::select! {
+            tidb_goruntime::select! {
                 recv(done) -> _ => {
                     // Go: `cancelErr := egCtx.Err(); close(taskCh)`.
                     return eg_ctx.err();
@@ -325,13 +325,13 @@ mod tests {
             let tasks = succeeded_tasks(CLEAN_METERING_CONCURRENCY * 2);
             let tasks: Vec<&Task> = tasks.iter().collect();
             let releases: Vec<_> =
-                tasks.iter().map(|_| crossbeam_channel::bounded::<Error>(1)).collect();
+                tasks.iter().map(|_| tidb_goruntime::chan::bounded::<Error>(1)).collect();
 
-            let (started_tx, started_rx) = crossbeam_channel::bounded::<i64>(tasks.len());
+            let (started_tx, started_rx) = tidb_goruntime::chan::bounded::<i64>(tasks.len());
             let send_fn = |ctx: &Context, task: &Task, _: &tidb_logutil::Logger| -> Result<(), Error> {
                 started_tx.send(task.base.id).unwrap();
                 let done = ctx.done();
-                crossbeam_channel::select! {
+                tidb_goruntime::select! {
                     recv(releases[task.base.id as usize - 1].1) -> error => Err(error.unwrap()),
                     recv(done) -> _ => Err(Arc::new(ctx.err().unwrap()) as Error),
                 }

@@ -81,7 +81,7 @@ impl DaemonPdClient for ExpiringPd {
 
     fn set_gc_barrier(&self, ctx: &Context, _: u32, barrier_id: &str, barrier_ts: u64, ttl: Duration) -> Result<(), String> {
         if !self.delay.is_zero() {
-            crossbeam_channel::select! {
+            tidb_goruntime::select! {
                 recv(ctx.done()) -> _ => return Err("context canceled".to_owned()),
                 default(self.delay) => {}
             }
@@ -178,15 +178,15 @@ impl Drop for Timing {
 }
 
 /// Go `startAdvancingGC`: advances GC every `interval` until dropped.
-struct AdvancingGc(Option<crossbeam_channel::Sender<()>>, Option<std::thread::JoinHandle<()>>);
+struct AdvancingGc(Option<tidb_goruntime::chan::Sender<()>>, Option<std::thread::JoinHandle<()>>);
 
 fn start_advancing_gc(pd: &Arc<ExpiringPd>, interval: Duration, target: u64) -> AdvancingGc {
-    let (stop_tx, stop) = crossbeam_channel::bounded::<()>(0);
+    let (stop_tx, stop) = tidb_goruntime::chan::bounded::<()>(0);
     let pd = Arc::clone(pd);
     let handle = std::thread::spawn(move || {
-        let ticker = crossbeam_channel::tick(interval);
+        let ticker = tidb_goruntime::chan::tick(interval);
         loop {
-            crossbeam_channel::select! {
+            tidb_goruntime::select! {
                 recv(stop) -> _ => return,
                 recv(ticker) -> _ => { pd.advance_gc(target); }
             }

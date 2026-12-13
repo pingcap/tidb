@@ -1756,7 +1756,7 @@ fn a_point_lock_inside_execution_shows_the_transaction_lock_waiting() {
         &mut holder,
         "SELECT * FROM test.lockstate WHERE id = 1 FOR UPDATE",
     );
-    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (started_tx, started_rx) = tidb_goruntime::chan::unbounded();
     let state = std::thread::scope(|scope| {
         let waiter = scope.spawn(|| {
             let mut writer = factory
@@ -3045,8 +3045,8 @@ fn a_locking_batch_locks_missing_primary_keys() {
         };
         assert_eq!(displayed(selected), [["1"]], "case {index}");
 
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
-        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+        let (started_tx, started_rx) = tidb_goruntime::chan::unbounded();
+        let (finished_tx, finished_rx) = tidb_goruntime::chan::unbounded();
         let blocked = std::thread::scope(|scope| {
             let contender = scope.spawn(|| {
                 let mut second = factory.open_session(session_context(116)).expect("writer");
@@ -3063,7 +3063,7 @@ fn a_locking_batch_locks_missing_primary_keys() {
             started_rx.recv().expect("writer starts");
             let blocked = matches!(
                 finished_rx.recv_timeout(std::time::Duration::from_millis(200)),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                Err(tidb_goruntime::chan::RecvTimeoutError::Timeout)
             );
             // Release before asserting so failure cannot strand the writer.
             first
@@ -5271,7 +5271,7 @@ fn a_job_waiting_on_metadata_lock_does_not_block_other_tables_ddl_as_go() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    let (created_tx, created_rx) = std::sync::mpsc::channel();
+    let (created_tx, created_rx) = tidb_goruntime::chan::unbounded();
     let create = std::thread::spawn({
         let factory = Arc::clone(&stack.factory);
         move || {

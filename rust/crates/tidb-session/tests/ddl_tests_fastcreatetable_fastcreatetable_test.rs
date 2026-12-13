@@ -108,7 +108,7 @@ fn test_merged_job() {
     tk.must_exec("use test");
     tk.must_exec("set global tidb_enable_fast_create_table=ON");
 
-    let (start_tx, start_rx) = std::sync::mpsc::channel::<()>();
+    let (start_tx, start_rx) = tidb_goruntime::chan::unbounded::<()>();
     let start_rx = Mutex::new(start_rx);
     let _schedule = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeLoadAndDeliverJobs", move |_| {
         // Go `<-startSchedule`: blocks until the channel is closed.

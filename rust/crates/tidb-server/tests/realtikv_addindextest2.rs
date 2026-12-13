@@ -255,7 +255,7 @@ fn test_global_sort_basic() {
     let store = realtikv!();
     let mut tk = store.new_tk();
     // Go's unbuffered `ch`: the cleanup waits until the test receives.
-    let (cleanup_tx, cleanup_rx) = std::sync::mpsc::sync_channel::<()>(0);
+    let (cleanup_tx, cleanup_rx) = tidb_goruntime::chan::bounded::<()>(0);
     let _batch = {
         let tx = Mutex::new(cleanup_tx.clone());
         tidb_failpoint::enable_call_for_test(

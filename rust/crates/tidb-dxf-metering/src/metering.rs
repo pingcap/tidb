@@ -299,7 +299,7 @@ impl Meter {
     fn retry_loop(&self, ctx: &Context) {
         loop {
             if ctx.done().recv_timeout(RETRY_INTERVAL)
-                != Err(crossbeam_channel::RecvTimeoutError::Timeout)
+                != Err(tidb_goruntime::chan::RecvTimeoutError::Timeout)
             {
                 return;
             }
@@ -321,7 +321,7 @@ impl Meter {
         while ctx.err().is_none() {
             if ctx.done().recv_timeout(Duration::from_nanos(
                 next.saturating_sub(current).min(u64::MAX as u128) as u64,
-            )) == Err(crossbeam_channel::RecvTimeoutError::Timeout)
+            )) == Err(tidb_goruntime::chan::RecvTimeoutError::Timeout)
             {
                 self.flush(ctx, (next / 1_000_000_000) as i64);
                 next += interval;

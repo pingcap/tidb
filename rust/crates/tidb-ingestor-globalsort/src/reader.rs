@@ -214,8 +214,8 @@ pub fn read_kv_files_async(
     ctx: &Context,
     store: Arc<dyn Storage>,
     files: Vec<String>,
-) -> (crossbeam_channel::Receiver<KVPair>, std::thread::JoinHandle<Result<()>>) {
-    let (tx, rx) = crossbeam_channel::bounded(0);
+) -> (tidb_goruntime::chan::Receiver<KVPair>, std::thread::JoinHandle<Result<()>>) {
+    let (tx, rx) = tidb_goruntime::chan::bounded(0);
     let ctx = ctx.clone();
     let handle = std::thread::spawn(move || {
         for file in &files {

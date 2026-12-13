@@ -948,8 +948,8 @@ fn test_affinity_truncate_table_partition_growth() {
         s.tk.must_exec("create table p(a int) partition by range(a) (partition p0 values less than (10))");
         s.tk.must_exec("insert into p values (1)");
         let original = s.table_info("p");
-        let (read_table_tx, read_table_rx) = std::sync::mpsc::channel::<()>();
-        let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+        let (read_table_tx, read_table_rx) = tidb_goruntime::chan::unbounded::<()>();
+        let (resume_tx, resume_rx) = tidb_goruntime::chan::unbounded::<()>();
         let resume_rx = Mutex::new(resume_rx);
         let read_table_tx = Mutex::new(read_table_tx);
         let held = AtomicBool::new(false);
@@ -1524,8 +1524,8 @@ fn test_affinity_policy_resolved_when_run() {
     let tk_check = Arc::new(Mutex::new(testkit(&stack, 9323)));
     let policy_job = Arc::new(Mutex::new(Some(affinity_policy_job(&stack, "tp", "fixed", &["p0"]))));
 
-    let (policy_done_tx, policy_done) = std::sync::mpsc::channel();
-    let (queued_tx, queued) = std::sync::mpsc::channel();
+    let (policy_done_tx, policy_done) = tidb_goruntime::chan::unbounded();
+    let (queued_tx, queued) = tidb_goruntime::chan::unbounded();
     let once = Arc::new(AtomicBool::new(false));
     let hook = tidb_failpoint::enable_call_for_test(BEFORE_STEP, move |arg| {
         let job = job_arg(arg);
@@ -1583,7 +1583,7 @@ fn test_affinity_truncate_partition_inherits_policy_when_finishing() {
     alter_affinity_policy(&stack, &mut tk, "tp", "fixed", &["p0"]).unwrap();
 
     let once = Arc::new(AtomicBool::new(false));
-    let (deleted_tx, deleted) = std::sync::mpsc::channel();
+    let (deleted_tx, deleted) = tidb_goruntime::chan::unbounded();
     let hook = tidb_failpoint::enable_call_for_test(BEFORE_STEP, move |arg| {
         let job = job_arg(arg);
         if job.type_ != ActionType::ACTION_TRUNCATE_TABLE_PARTITION

@@ -32,7 +32,7 @@ mod store;
 pub use key::{Key, KeyRef};
 pub use metrics::{LifeExpectancy, Metrics};
 
-use crossbeam_channel::{bounded, Receiver, Sender};
+use tidb_goruntime::chan::{bounded, Receiver, Sender};
 use metrics::Metric;
 use policy::Policy;
 use ring::Ring;
@@ -257,7 +257,7 @@ impl<V: Clone + Send + Sync + 'static> Cache<V> {
         let (stop_reader, reader_stop) = bounded(0);
         let read_core = Arc::clone(&core);
         let reader = thread::Builder::new().name("ristretto-reads".into()).spawn(move || loop {
-            crossbeam_channel::select! {
+            tidb_goruntime::select! {
                 recv(read_receiver) -> keys => if let Ok(keys) = keys { read_core.policy.lock().unwrap().admit.push(&keys); } else { break; },
                 recv(reader_stop) -> _ => break,
             }
@@ -493,14 +493,14 @@ fn spawn_writer<V: Clone + Send + Sync + 'static>(
     bucket_duration: Duration,
 ) -> Result<JoinHandle<()>, String> {
     thread::Builder::new().name("ristretto-writes".into()).spawn(move || {
-        let ticker = crossbeam_channel::tick(bucket_duration / 2);
+        let ticker = tidb_goruntime::chan::tick(bucket_duration / 2);
         let mut admitted = HashMap::<u64, Instant>::new();
         let evict = |item: &Item<V>, admitted: &mut HashMap<u64, Instant>| {
             if let Some(start) = admitted.remove(&item.key) { core.metrics.track_eviction(start.elapsed().as_secs() as i64); }
             core.evict(item);
         };
         loop {
-            crossbeam_channel::select! {
+            tidb_goruntime::select! {
                 recv(stop) -> _ => break,
                 recv(writes) -> write => match write {
                     Ok(Write::Wait(waiter)) => { let _ = waiter.send(()); }

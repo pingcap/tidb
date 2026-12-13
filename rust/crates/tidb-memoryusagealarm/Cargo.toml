@@ -24,7 +24,6 @@ tidb-memory = { path = "../tidb-memory" }
 tidb-sessmgr = { path = "../tidb-sessmgr" }
 tidb-plancodec = { path = "../tidb-plancodec" }
 tidb-goruntime = { path = "../tidb-goruntime" }
-crossbeam-channel = "0.5"
 tidb-log = { path = "../tidb-log" }
 tidb-config = { path = "../tidb-config" }
 tidb-parser = { path = "../tidb-parser" }

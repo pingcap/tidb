@@ -26,7 +26,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::bounded;
+use tidb_goruntime::chan::bounded;
 use tidb_kv::region_map::RegionStore;
 
 use super::{ClusterDdlError, LockSqlError};
@@ -407,7 +407,7 @@ pub(super) fn write_physical_table_record(
         let (stop, generated, batch_cnt, live) = (&stop, &generated, &batch_cnt, &live);
         // Go `backfillWorker.run`; a worker `adjustWorkerSize` closes leaves
         // after its task.
-        let spawn_worker = |id: usize, result_tx: crossbeam_channel::Sender<BackfillResult>| {
+        let spawn_worker = |id: usize, result_tx: tidb_goruntime::chan::Sender<BackfillResult>| {
             let task_rx = task_rx.clone();
             let closed = Arc::new(AtomicBool::new(false));
             let worker_closed = Arc::clone(&closed);
@@ -571,8 +571,8 @@ pub(super) fn write_physical_table_record(
             }
             let result = match result_rx.recv_timeout(UPDATE_DDL_JOB_REORG_CFG_INTERVAL / 4) {
                 Ok(result) => result,
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) => continue,
+                Err(tidb_goruntime::chan::RecvTimeoutError::Disconnected) => break,
             };
             cnt += 1;
             merge_warnings(warnings, result.warnings);

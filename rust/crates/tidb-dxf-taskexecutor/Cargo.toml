@@ -20,7 +20,6 @@ tidb-kv = { path = "../tidb-kv" }
 tidb-model = { path = "../tidb-model" }
 tidb-meta = { path = "../tidb-meta" }
 tidb-owner = { path = "../tidb-owner" }
-crossbeam-channel = "0.5"
 tidb-failpoint = { path = "../tidb-failpoint" }
 serde_json.workspace = true
 tidb-backoff = { path = "../tidb-backoff" }

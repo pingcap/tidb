@@ -39,8 +39,8 @@ fn test_add_index_row_count_update() {
     tk.must_exec("set global tidb_enable_dist_task = 0;");
 
     let job_id = Arc::new(AtomicI64::new(0));
-    let (backfill_done_tx, backfill_done) = std::sync::mpsc::sync_channel::<()>(1);
-    let (row_cnt_updated_tx, row_cnt_updated) = std::sync::mpsc::sync_channel::<()>(1);
+    let (backfill_done_tx, backfill_done) = tidb_goruntime::chan::bounded::<()>(1);
+    let (row_cnt_updated_tx, row_cnt_updated) = tidb_goruntime::chan::bounded::<()>(1);
     let backfill_done_tx = Mutex::new(backfill_done_tx);
     let row_cnt_updated = Mutex::new(row_cnt_updated);
     let _interval = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/updateProgressIntervalInMs", "return(50)");
@@ -74,7 +74,7 @@ fn test_add_index_row_count_update() {
 }
 
 /// Go's `defer func() { rowCntUpdated <- struct{}{} }()`.
-struct OnDrop(Option<std::sync::mpsc::SyncSender<()>>);
+struct OnDrop(Option<tidb_goruntime::chan::Sender<()>>);
 
 impl Drop for OnDrop {
     fn drop(&mut self) {

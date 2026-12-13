@@ -16,7 +16,7 @@
 //! background and stops at the session's break points
 //! (`pkg/util/breakpoint`) until the foreground continues it.
 
-use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
+use tidb_goruntime::chan::{bounded, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
@@ -38,7 +38,7 @@ enum CommandMsg {
 /// The background half of a running command.
 struct RunningCommand {
     /// Go `ch1`: foreground to background (`msgTpCmdContinue`).
-    to_command: SyncSender<()>,
+    to_command: Sender<()>,
     /// Go `ch2`: background to foreground.
     from_command: Receiver<CommandMsg>,
 }
@@ -123,8 +123,8 @@ impl SteppedTestKit {
     ) -> &mut Self {
         self.before_command();
         let mut tk = self.tk.take().expect("no command is running");
-        let (to_command, command_rx) = sync_channel::<()>(0);
-        let (command_tx, from_command) = sync_channel::<CommandMsg>(0);
+        let (to_command, command_rx) = bounded::<()>(0);
+        let (command_tx, from_command) = bounded::<CommandMsg>(0);
         let break_points = self.break_points.clone();
         std::thread::spawn(move || {
             let notify_tx = command_tx.clone();
@@ -211,15 +211,15 @@ trait SendTimeout<T> {
     fn send_timeout_compat(&self, value: T) -> Result<(), String>;
 }
 
-impl<T> SendTimeout<T> for SyncSender<T> {
+impl<T> SendTimeout<T> for Sender<T> {
     fn send_timeout_compat(&self, value: T) -> Result<(), String> {
         let deadline = std::time::Instant::now() + DEFAULT_CHAN_TIMEOUT;
         let mut value = value;
         loop {
             match self.try_send(value) {
                 Ok(()) => return Ok(()),
-                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return Err("channel closed".to_owned()),
-                Err(std::sync::mpsc::TrySendError::Full(back)) => {
+                Err(tidb_goruntime::chan::TrySendError::Disconnected(_)) => return Err("channel closed".to_owned()),
+                Err(tidb_goruntime::chan::TrySendError::Full(back)) => {
                     if std::time::Instant::now() >= deadline {
                         return Err("send msg timeout".to_owned());
                     }

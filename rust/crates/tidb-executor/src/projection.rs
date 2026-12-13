@@ -21,7 +21,8 @@
 
 use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_driver_error::ExecError;
-use crossbeam_channel::{bounded, select_biased, Receiver, Sender};
+use tidb_goruntime::chan::{bounded, Receiver, Sender};
+use tidb_goruntime::select_biased;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use tidb_chunk::chunk::Chunk;
@@ -1267,7 +1268,7 @@ mod tests {
     struct LifetimeSource {
         inner: Box<NumberSource>,
         gate: Arc<EvaluationGate>,
-        retired: std::sync::mpsc::Sender<bool>,
+        retired: tidb_goruntime::chan::Sender<bool>,
         opened: bool,
         fail_fetch: bool,
     }
@@ -1336,7 +1337,7 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let gate = Arc::new(EvaluationGate::default());
-        let (retired, observed) = std::sync::mpsc::channel();
+        let (retired, observed) = tidb_goruntime::chan::unbounded();
         let (inner, _) = NumberSource::new(2, 1);
         let source = LifetimeSource {
             inner,
@@ -1370,7 +1371,7 @@ mod tests {
         // the error cannot be read before the gate opens
         // (`projection_reports_a_child_error_after_the_outputs_fetched_before_it`);
         // the close below must still join the gated worker first.
-        let (started, starting) = std::sync::mpsc::channel();
+        let (started, starting) = tidb_goruntime::chan::unbounded();
         let retirement =
             std::thread::spawn(move || {
                 started.send(()).unwrap();

@@ -18,7 +18,8 @@
 //! dropping `close` interrupts every wait; dropping `scan_ready` releases the
 //! post-probe barrier. Neither the worker nor its queues collect whole results.
 
-use crossbeam_channel::{bounded, select_biased, Receiver, Sender, TryRecvError};
+use tidb_goruntime::chan::{bounded, Receiver, Sender, TryRecvError};
+use tidb_goruntime::select_biased;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::chunk_in_disk::DataInDiskByChunks;
 

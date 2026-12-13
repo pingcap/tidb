@@ -2344,7 +2344,7 @@ fn locking_range_reselects_with_protocol(
     };
     assert_eq!(flatten(query_rows(&mut first)), before);
 
-    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (started_tx, started_rx) = tidb_goruntime::chan::unbounded();
     let result = std::thread::scope(|scope| {
         let contender = scope.spawn(|| {
             let mut second = factory

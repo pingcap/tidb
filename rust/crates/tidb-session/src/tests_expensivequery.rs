@@ -14,7 +14,7 @@
 
 //! Go `pkg/util/expensivequery`'s handle over this package's sessions.
 
-use std::sync::mpsc;
+use tidb_goruntime::chan as mpsc;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -61,7 +61,7 @@ fn served_session() -> (
         7,
         registry.register(7, "root".into(), "%".into(), "test".into(), Some(target)),
     );
-    let (exit, receiver) = mpsc::channel();
+    let (exit, receiver) = mpsc::unbounded();
     let handle = Handle::new(receiver);
     handle.set_session_manager(Arc::new(registry));
     let thread = std::thread::spawn(move || handle.run());

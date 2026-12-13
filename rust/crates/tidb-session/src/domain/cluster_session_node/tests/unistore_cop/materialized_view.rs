@@ -298,8 +298,8 @@ fn base_drop_column_waits_for_and_is_refused_after_the_log_adds_it() {
 ["create table t_drop_race (id int primary key, tracked int, added int)", "OK"]
 ["create materialized view log on t_drop_race (id)", "OK"]"#,
     );
-    let (paused_tx, paused_rx) = std::sync::mpsc::channel::<()>();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (paused_tx, paused_rx) = tidb_goruntime::chan::unbounded::<()>();
+    let (release_tx, release_rx) = tidb_goruntime::chan::unbounded::<()>();
     let release_rx = tidb_goruntime::sync::Mutex::new(Some(release_rx));
     let paused_tx = tidb_goruntime::sync::Mutex::new(paused_tx);
     let _pause = tidb_failpoint::enable_call_for_test(
@@ -318,7 +318,7 @@ fn base_drop_column_waits_for_and_is_refused_after_the_log_adds_it() {
 
     let mut dropper = stack.factory.open_session(session_context(2134)).unwrap();
     assert_eq!(answer(&mut dropper, "use e29"), "OK");
-    let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+    let (dropped_tx, dropped_rx) = tidb_goruntime::chan::unbounded();
     let drop = std::thread::spawn(move || {
         dropped_tx.send(answer(&mut dropper, "alter table t_drop_race drop column added")).unwrap();
     });
@@ -407,8 +407,8 @@ fn drop_log_waits_for_a_base_modify_column() {
 ["create table t (id int primary key, a int)", "OK"]
 ["create materialized view log on t (a)", "OK"]"#,
     );
-    let (paused_tx, paused_rx) = std::sync::mpsc::channel::<()>();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (paused_tx, paused_rx) = tidb_goruntime::chan::unbounded::<()>();
+    let (release_tx, release_rx) = tidb_goruntime::chan::unbounded::<()>();
     let release_rx = tidb_goruntime::sync::Mutex::new(Some(release_rx));
     let paused_tx = tidb_goruntime::sync::Mutex::new(paused_tx);
     let _pause = tidb_failpoint::enable_call_for_test(
@@ -431,7 +431,7 @@ fn drop_log_waits_for_a_base_modify_column() {
 
     let mut dropper = stack.factory.open_session(session_context(2136)).unwrap();
     assert_eq!(answer(&mut dropper, "use e29"), "OK");
-    let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+    let (dropped_tx, dropped_rx) = tidb_goruntime::chan::unbounded();
     let drop = std::thread::spawn(move || {
         dropped_tx.send(answer(&mut dropper, "drop materialized view log on t")).unwrap();
     });
@@ -1090,8 +1090,8 @@ fn paused_purge(table: &str, heartbeat: bool) -> PausedPurge {
 
 /// Go master's `waitMVTaskCancelWatcherRequested`: a receiver that fires
 /// when a monitor named with `prefix` observes the cancel request.
-fn wait_cancel_watcher_requested(prefix: &'static str) -> (std::sync::mpsc::Receiver<()>, tidb_failpoint::Guard) {
-    let (sender, receiver) = std::sync::mpsc::channel();
+fn wait_cancel_watcher_requested(prefix: &'static str) -> (tidb_goruntime::chan::Receiver<()>, tidb_failpoint::Guard) {
+    let (sender, receiver) = tidb_goruntime::chan::unbounded();
     let sender = tidb_goruntime::sync::Mutex::new(Some(sender));
     let guard = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/executor/mvTaskCancelWatcherRequested",
@@ -2997,7 +2997,7 @@ fn test_alter_materialized_view_log_add_column_refresh_conflict() {
 }
 
 fn alter_mlog_add_column_refresh_conflict(mode: &'static str, columns: &'static str) {
-    use std::sync::mpsc;
+    use tidb_goruntime::chan as mpsc;
     let case = format!("{mode}/{columns}");
     let (stack, _users, mut tk) = go_master_mview_stack();
     must_exec_all(&mut tk, &[
@@ -3010,8 +3010,8 @@ fn alter_mlog_add_column_refresh_conflict(mode: &'static str, columns: &'static 
         "create materialized view log on mv_alter_mlog (a)",
         "insert into t_alter_mlog values (2, 20)",
     ]);
-    let (paused_tx, paused_rx) = mpsc::channel::<()>();
-    let (resume_tx, resume_rx) = mpsc::channel::<()>();
+    let (paused_tx, paused_rx) = mpsc::unbounded::<()>();
+    let (resume_tx, resume_rx) = mpsc::unbounded::<()>();
     let paused_tx = tidb_goruntime::sync::Mutex::new(Some(paused_tx));
     let resume_rx = tidb_goruntime::sync::Mutex::new(resume_rx);
     let pause = move || {
@@ -3588,8 +3588,8 @@ fn test_flashback_schema_materialized_views() {
         ]);
         let old_refresh_state = answer(&mut tk, MV_RECOVER_STATE_QUERIES[0]);
         let db_id = stack.factory.catalog.get_latest().schema_by_name("mv_recover").unwrap().read().id;
-        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
-        let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started_rx) = tidb_goruntime::chan::unbounded::<()>();
+        let (resume_tx, resume_rx) = tidb_goruntime::chan::unbounded::<()>();
         let pause = tidb_goruntime::sync::Mutex::new(Some((started_tx, resume_rx)));
         let pause_drop = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeTransitOneJobStep", move |arg| {
             let job_w = arg.downcast_mut::<tidb_model::JobW>().unwrap();
@@ -4699,8 +4699,8 @@ fn test_materialized_view_refresh_complete_out_of_place_concurrent_child_fast() 
     ]);
     let child_id = latest_table(&stack, "mv_child").id;
     let before_child_log = single_value(&mut tk, &format!("select MLOG_ID from mysql.tidb_mview_fast_refresh_source_info where MVIEW_ID = {child_id}"));
-    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (entered_tx, entered_rx) = tidb_goruntime::chan::unbounded::<()>();
+    let (release_tx, release_rx) = tidb_goruntime::chan::unbounded::<()>();
     let paused = Arc::new(AtomicBool::new(false));
     let pause = tidb_goruntime::sync::Mutex::new(Some((entered_tx, release_rx)));
     let _pause = tidb_failpoint::enable_call_for_test(
@@ -4780,8 +4780,8 @@ fn test_alter_materialized_view_log_add_column_refresh_lock_lifetime() {
                     assert!(answer.contains("successful"), "{answer}");
                 })
             });
-            let (paused_tx, paused_rx) = std::sync::mpsc::channel::<()>();
-            let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+            let (paused_tx, paused_rx) = tidb_goruntime::chan::unbounded::<()>();
+            let (resume_tx, resume_rx) = tidb_goruntime::chan::unbounded::<()>();
             let pause = tidb_goruntime::sync::Mutex::new(Some((paused_tx, resume_rx)));
             let _before = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced", move |arg| {
                 let (job, _) = arg.downcast_mut::<(tidb_model::Job, i64)>().unwrap();
@@ -4860,8 +4860,8 @@ fn test_alter_materialized_view_log_add_column_paused_rejects_out_of_place_refre
 
         let job_id = Arc::new(AtomicI64::new(0));
         let pause_requested = Arc::new(AtomicBool::new(false));
-        let (pause_result_tx, pause_result_rx) = std::sync::mpsc::channel::<String>();
-        let (lock_conflict_tx, lock_conflict_rx) = std::sync::mpsc::channel::<tidb_model::Job>();
+        let (pause_result_tx, pause_result_rx) = tidb_goruntime::chan::unbounded::<String>();
+        let (lock_conflict_tx, lock_conflict_rx) = tidb_goruntime::chan::unbounded::<tidb_model::Job>();
         let pauser = tidb_goruntime::sync::Mutex::new(stack.factory.open_session(session_context(2172)).unwrap());
         let _after_sync = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", {
             let (job_id, pause_requested) = (Arc::clone(&job_id), Arc::clone(&pause_requested));
@@ -4903,7 +4903,7 @@ fn test_alter_materialized_view_log_add_column_paused_rejects_out_of_place_refre
                 let _ = pause_result_tx.lock().unwrap().send(paused);
             }
         });
-        let (paused_tx, paused_rx) = std::sync::mpsc::channel::<()>();
+        let (paused_tx, paused_rx) = tidb_goruntime::chan::unbounded::<()>();
         let _after_delivery = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterDeliveryJob", {
             let job_id = Arc::clone(&job_id);
             let paused_tx = tidb_goruntime::sync::Mutex::new(Some(paused_tx));
@@ -4964,8 +4964,8 @@ fn test_alter_materialized_view_log_add_column_paused_rejects_out_of_place_refre
         tk_ctl.domain_services().unwrap().domain.upgrade().unwrap().ddl.reload_schema().unwrap();
 
         must_exec_all(&mut tk_ctl, &["set global tidb_ddl_error_count_limit = 1"]);
-        let (refresh_paused_tx, refresh_paused_rx) = std::sync::mpsc::channel::<()>();
-        let (allow_tx, allow_rx) = std::sync::mpsc::channel::<()>();
+        let (refresh_paused_tx, refresh_paused_rx) = tidb_goruntime::chan::unbounded::<()>();
+        let (allow_tx, allow_rx) = tidb_goruntime::chan::unbounded::<()>();
         let hold = tidb_goruntime::sync::Mutex::new(Some((refresh_paused_tx, allow_rx)));
         let data_changes = tidb_failpoint::enable_call_for_test(
             "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterDataChanges",
@@ -5465,8 +5465,8 @@ fn test_nested_materialized_view_modify_column_dependency_changes_after_precheck
     for name in ["mv3", "$mlog$mv3", "blocker"] {
         assert!(!involving.iter().any(|table| table == name), "{name} in {involving:?}");
     }
-    let (at_boundary_tx, at_boundary_rx) = std::sync::mpsc::channel::<()>();
-    let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+    let (at_boundary_tx, at_boundary_rx) = tidb_goruntime::chan::unbounded::<()>();
+    let (resume_tx, resume_rx) = tidb_goruntime::chan::unbounded::<()>();
     let pause = tidb_goruntime::sync::Mutex::new(Some((at_boundary_tx, resume_rx)));
     let _boundary = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeTransitOneJobStep", move |arg| {
         let job_w = arg.downcast_mut::<tidb_model::JobW>().unwrap();
@@ -5692,7 +5692,7 @@ fn test_materialized_view_refresh_schema_reload_concurrent() {
     assert!(required_version > old_is.schema_meta_version());
     catalog.upsert_replacing(Arc::clone(&old_is), 0);
 
-    let (waiting_tx, waiting_rx) = std::sync::mpsc::channel::<i64>();
+    let (waiting_tx, waiting_rx) = tidb_goruntime::chan::unbounded::<i64>();
     let resume = Latch::default();
     let _before_lock = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewBeforeSchemaReloadLock",

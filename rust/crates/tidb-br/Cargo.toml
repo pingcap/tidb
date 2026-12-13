@@ -31,7 +31,6 @@ tidb-go-semver = { path = "../tidb-go-semver" }
 tonic.workspace = true
 base64.workspace = true
 tokio.workspace = true
-crossbeam-channel = "0.5"
 regex.workspace = true
 memchr = "2"
 serde.workspace = true

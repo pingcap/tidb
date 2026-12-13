@@ -21,7 +21,8 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{bounded, select, Receiver, Sender};
+use tidb_goruntime::chan::{bounded, Receiver, Sender};
+use tidb_goruntime::select;
 use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
 use tidb_proto::backup::File;

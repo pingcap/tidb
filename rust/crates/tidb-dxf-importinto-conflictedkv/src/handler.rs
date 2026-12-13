@@ -53,7 +53,7 @@ impl TrafficRecorder for tidb_dxf_metering::Recorder {
 }
 
 /// Go's `chan *simplesst.KVPair` that several handlers receive from.
-pub type PairReceiver = crossbeam_channel::Receiver<KVPair>;
+pub type PairReceiver = tidb_goruntime::chan::Receiver<KVPair>;
 
 /// The next pair, or `None` once the sender is gone.
 #[must_use]

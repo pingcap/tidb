@@ -2035,7 +2035,7 @@ fn test_modify_task() {
     assert!(modify(id, TASK_STATE_PAUSED).unwrap_err().is(&tidb_dxf_storage::StorageError::TaskChanged));
 
     // task changed in middle of modifying
-    let (tx, rx) = crossbeam_channel::bounded::<()>(0);
+    let (tx, rx) = tidb_goruntime::chan::bounded::<()>(0);
     let counter = Arc::new(AtomicI32::new(0));
     {
         let (counter, rx) = (Arc::clone(&counter), rx.clone());
@@ -2106,7 +2106,7 @@ fn test_modify_task() {
     let mut task = gm.get_task_by_id(&tidb_gocontext::Context::background(), id).unwrap();
     assert_eq!(task.base.state, TASK_STATE_MODIFYING);
     assert_eq!(format!("{:?}", task.modify_param), format!("{param:?}"));
-    let (tx, rx) = crossbeam_channel::bounded::<()>(0);
+    let (tx, rx) = tidb_goruntime::chan::bounded::<()>(0);
     let called = Arc::new(AtomicBool::new(false));
     {
         let called = Arc::clone(&called);

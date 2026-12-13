@@ -125,7 +125,7 @@ impl CampaignStop {
 struct MockCampaign {
     stop: Arc<CampaignStop>,
     /// Go `resignDone`, unbuffered: a resign waits for the loop's next tick.
-    resign: std::sync::mpsc::SyncSender<()>,
+    resign: tidb_goruntime::chan::Sender<()>,
     worker: JoinHandle<()>,
 }
 
@@ -212,7 +212,7 @@ impl Manager for MockManager {
             return Ok(());
         }
         let stop = Arc::new(CampaignStop::default());
-        let (resign, resign_done) = std::sync::mpsc::sync_channel(0);
+        let (resign, resign_done) = tidb_goruntime::chan::bounded(0);
         let worker_stop = Arc::clone(&stop);
         let manager = self.clone();
         let worker = std::thread::Builder::new()

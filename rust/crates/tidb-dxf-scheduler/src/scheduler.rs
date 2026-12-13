@@ -271,10 +271,10 @@ impl BaseScheduler {
 
     /// Go `scheduleTask`: schedules the task step by step.
     fn schedule_task_loop(&self) {
-        let ticker = crossbeam_channel::tick(check_task_finished_interval());
+        let ticker = tidb_goruntime::chan::tick(check_task_finished_interval());
         let done = self.ctx.done();
         loop {
-            crossbeam_channel::select! {
+            tidb_goruntime::select! {
                 recv(done) -> _ => {
                     self.logger.info("schedule task exits", &[]);
                     return;

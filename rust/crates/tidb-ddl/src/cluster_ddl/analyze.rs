@@ -19,7 +19,7 @@
 //! fields of `ddl.go`'s job context.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use tidb_goruntime::chan as mpsc;
 use std::time::{Duration, Instant};
 
 use tidb_ddl_build::session_pool::DdlSessionPool;
@@ -228,7 +228,7 @@ fn analyze_table_inner(
         // A channel the analyze thread can always report an error into
         // even after the caller has timed out and moved on; a thread that
         // reports nothing closes it.
-        let (done_tx, done_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::unbounded();
         let db_table = tidb_sqlescape::must_escape_sql_text(
             "%n.%n",
             &[tidb_sqlescape::SqlArg::from(db_name), tidb_sqlescape::SqlArg::from(tbl_name.as_str())],

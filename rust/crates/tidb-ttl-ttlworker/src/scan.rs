@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crossbeam_channel::Sender;
+use tidb_goruntime::chan::Sender;
 use tidb_datatype::Datum;
 use tidb_logutil::bg_logger;
 use tidb_timer::go_time::{GoTime, MINUTE};
@@ -262,7 +262,7 @@ impl TtlScanTask {
         let (do_scan_finished, set_do_scan_finished) = Context::with_cancel(&Context::background());
         let result = std::thread::scope(|scope| {
             scope.spawn(|| {
-                crossbeam_channel::select! {
+                tidb_goruntime::select! {
                     recv(task_ctx.done()) -> _ => {}
                     recv(ctx.done()) -> _ => {}
                     recv(do_scan_finished.done()) -> _ => return,
@@ -274,11 +274,11 @@ impl TtlScanTask {
                     &fields,
                 );
                 raw_sess.kill_stmt();
-                let ticker = crossbeam_channel::tick(Duration::from_secs(60));
+                let ticker = tidb_goruntime::chan::tick(Duration::from_secs(60));
                 loop {
                     // Have a small probability that the kill signal will be lost when the session is idle.
                     // So wait for a while and send the kill signal again if the scan is still running.
-                    crossbeam_channel::select! {
+                    tidb_goruntime::select! {
                         recv(do_scan_finished.done()) -> _ => return,
                         recv(ticker) -> _ => {
                             bg_logger().warn(
@@ -494,7 +494,7 @@ impl TtlScanTask {
                 statistics: Arc::clone(&self.statistics),
             };
             tracer.enter_phase(PHASE_DISPATCH);
-            crossbeam_channel::select! {
+            tidb_goruntime::select! {
                 recv(scan_ctx.done()) -> _ => {
                     return Err(scan_ctx.err().map(|err| err.to_string()).unwrap_or_default());
                 }
@@ -570,10 +570,10 @@ fn scan_worker_loop(
     let ctx = base.ctx.clone();
     let tracer = new_scan_worker_phase_tracer();
     let tracer = Some(&tracer);
-    let ticker = crossbeam_channel::tick(Duration::from_secs(5));
+    let ticker = tidb_goruntime::chan::tick(Duration::from_secs(5));
     while base.status() == WorkerStatus::Running {
         tracer.enter_phase(PHASE_IDLE);
-        crossbeam_channel::select! {
+        tidb_goruntime::select! {
             recv(ctx.done()) -> _ => break,
             // ticker is used to update metrics on time
             recv(ticker) -> _ => {}

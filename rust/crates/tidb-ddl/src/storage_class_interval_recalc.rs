@@ -255,7 +255,7 @@ impl<S: StoreClient> StorageClassIntervalRecalculator<S> {
         let mut last_round: Option<Instant> = None;
         let mut wait = Duration::ZERO;
         loop {
-            crossbeam_channel::select! {
+            tidb_goruntime::select! {
                 recv(ctx.done()) -> _ => break,
                 default(wait) => {}
             }

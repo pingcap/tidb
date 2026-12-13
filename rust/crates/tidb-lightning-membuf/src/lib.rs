@@ -876,7 +876,7 @@ impl Buffer {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
-    use std::sync::mpsc;
+    use tidb_goruntime::chan as mpsc;
     use std::time::Duration;
 
     #[derive(Default)]
@@ -956,7 +956,7 @@ mod tests {
         let _ = buffer.alloc_bytes(1024 * 1024);
         let _ = buffer.alloc_bytes(1024 * 1024);
 
-        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        let (done_tx, done_rx) = mpsc::bounded(1);
         let thread_pool = Arc::clone(&pool);
         let waiter = std::thread::spawn(move || {
             let mut second = thread_pool.new_buffer([]);
@@ -1126,8 +1126,8 @@ mod tests {
         let limiter = Arc::new(Limiter::new(limit));
         limiter.acquire(18);
 
-        let (started_tx, started_rx) = mpsc::sync_channel(3);
-        let (finished_tx, finished_rx) = mpsc::sync_channel(3);
+        let (started_tx, started_rx) = mpsc::bounded(3);
+        let (finished_tx, finished_rx) = mpsc::bounded(3);
         std::thread::scope(|scope| {
             for _ in 0..3 {
                 let limiter = Arc::clone(&limiter);

@@ -19,7 +19,8 @@ use tidb_worker_stack::SQL_WORKER_STACK_BYTES;
 use std::fmt;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
+use tidb_goruntime::chan as mpsc;
 use tidb_goruntime::sync::Mutex;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -580,7 +581,7 @@ struct ServerMemoryLimitRunner {
 
 impl ServerMemoryLimitRunner {
     fn start(manager: Arc<dyn tidb_sessmgr::processinfo::SessionManager>) -> Self {
-        let (exit, receiver) = mpsc::channel();
+        let (exit, receiver) = mpsc::unbounded();
         let mut handle = tidb_servermemorylimit::new_server_memory_limit_handle(receiver);
         handle.set_session_manager(manager);
         let thread = std::thread::spawn(move || handle.run());
@@ -601,13 +602,13 @@ impl Drop for ServerMemoryLimitRunner {
 }
 
 struct MemoryUsageAlarmRunner {
-    exit: crossbeam_channel::Sender<()>,
+    exit: tidb_goruntime::chan::Sender<()>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl MemoryUsageAlarmRunner {
     fn start(manager: Arc<dyn tidb_sessmgr::processinfo::SessionManager>) -> Self {
-        let (exit, receiver) = crossbeam_channel::unbounded();
+        let (exit, receiver) = tidb_goruntime::chan::unbounded();
         let handle = tidb_memoryusagealarm::Handle::new(
             receiver,
             Arc::new(tidb_memoryusagealarm::TiDBConfigProvider),
@@ -827,7 +828,7 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
         });
         // Go `go s.onConn(clientConn)`: one goroutine per accepted
         // connection, nothing pre-spawned.
-        let (terminal_channel, terminal_workers) = mpsc::channel();
+        let (terminal_channel, terminal_workers) = mpsc::unbounded();
         let terminal_sender = TerminalSender {
             sender: terminal_channel,
             waker: self.shutdown.waker.clone(),
@@ -1038,7 +1039,7 @@ impl Acceptors {
         socket: Option<&SocketListener>,
     ) -> Result<(Self, mpsc::Receiver<Accepted>), SqlNodeError> {
         let stop = Arc::new(AtomicBool::new(false));
-        let (sender, incoming) = mpsc::channel::<Accepted>();
+        let (sender, incoming) = mpsc::unbounded::<Accepted>();
         let mut threads = Vec::new();
         let tcp = listener.try_clone().map_err(SqlNodeError::Listener)?;
         threads.push(Self::spawn(&stop, &sender, move || {
@@ -1651,8 +1652,8 @@ mod tests {
 
     #[test]
     fn worker_panic_surfaces_through_terminal_poll_and_stops_admission() {
-        let (_available_tx, _available_rx) = mpsc::sync_channel::<usize>(1);
-        let (terminal_tx, terminal_rx) = mpsc::channel();
+        let (_available_tx, _available_rx) = mpsc::bounded::<usize>(1);
+        let (terminal_tx, terminal_rx) = mpsc::unbounded();
         let worker = std::thread::spawn(move || {
             let _terminal = WorkerTerminalGuard {
                 index: 3,
@@ -1681,7 +1682,7 @@ mod tests {
         // A connection goroutine whose client simply disconnected reports
         // `Returned`; that is normal goroutine completion and must not stop
         // admission.
-        let (returned_tx, returned_rx) = mpsc::channel();
+        let (returned_tx, returned_rx) = mpsc::unbounded();
         returned_tx
             .send(WorkerTerminal {
                 index: 4,
@@ -1711,7 +1712,7 @@ mod tests {
                 cancellation.clone(),
             );
         let registration = ActiveSocketRegistration::new(connection_key, Arc::clone(&sockets));
-        let (terminal_tx, terminal_rx) = mpsc::channel();
+        let (terminal_tx, terminal_rx) = mpsc::unbounded();
         let worker = tidb_goruntime::proc::spawn(1 << 20, move || {
             let _terminal = WorkerTerminalGuard { index: 2, terminal: terminal_tx.into() };
             let _work = ConnectionWork {
@@ -1880,7 +1881,7 @@ mod tests {
                 cancellation.clone(),
             );
         let registration = ActiveSocketRegistration::new(connection_key, Arc::clone(&sockets));
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::unbounded();
         sender
             .send(ConnectionWork {
                 stream: server.into(),

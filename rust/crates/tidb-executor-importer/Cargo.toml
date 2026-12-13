@@ -64,7 +64,6 @@ tidb-vardef = { path = "../tidb-vardef" }
 tidb-variable = { path = "../tidb-variable" }
 base64 = { workspace = true }
 chrono = { workspace = true }
-crossbeam-channel = "0.5"
 prost = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

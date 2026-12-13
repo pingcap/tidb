@@ -270,7 +270,7 @@
                 },
                 full_load: true,
             };
-            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+            let (sender, receiver) = tidb_goruntime::chan::bounded(1);
             sender
                 .send(tidb_stats_handle_syncload::sync_load::SyncLoadOutcome::TransportError(
                     "sync load took too long to return".to_owned(),
@@ -329,7 +329,7 @@
             full_load: true,
         };
         let context = crate::StmtContext::for_query().with_stats_handle(Arc::clone(&handle)).with_stats_load_policy(100, false, 1000);
-        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let (sender, receiver) = tidb_goruntime::chan::bounded(1);
         sender
             .send(tidb_stats_handle_syncload::sync_load::SyncLoadOutcome::Item {
                 item: requested.table_item_id,
@@ -379,7 +379,7 @@
                 full_load: true,
             };
             let context = crate::StmtContext::for_query().with_stats_handle(Arc::clone(&handle)).with_stats_load_policy(100, false, 1);
-            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+            let (sender, receiver) = tidb_goruntime::chan::bounded(1);
             let sender = if closed {
                 drop(sender);
                 None

@@ -18,7 +18,7 @@
 //! and waits for it; each worker drains every batch queued meanwhile and
 //! applies the group in one pass, so requests never contend for the writer.
 
-use std::sync::mpsc;
+use tidb_goruntime::chan as mpsc;
 use std::sync::{Arc, PoisonError};
 use tidb_goruntime::sync::RwLock;
 
@@ -133,7 +133,7 @@ struct Job<T> {
     /// The batch's `err`, then its `wg.Done()`; the applied entries go back
     /// with it, freed by the requester (in Go the garbage collector frees
     /// them, off the writer goroutine).
-    done: mpsc::SyncSender<(Result<(), String>, Vec<T>)>,
+    done: mpsc::Sender<(Result<(), String>, Vec<T>)>,
 }
 
 /// Go `dbWriter`: the channels to its two workers (Go `Open`), closed when
@@ -155,8 +155,8 @@ impl DbWriter {
     /// Go `NewDBWriter` + `Open`: starts `writeDBWorker` over `engine` and
     /// `writeLockWorker` over `lock_store`.
     pub(crate) fn open(engine: Arc<RwLock<MemEngine>>, lock_store: Arc<MemStore>) -> Self {
-        let (db_ch, db_rx) = mpsc::channel::<Job<DbEntry>>();
-        let (lock_ch, lock_rx) = mpsc::channel::<Job<LockEntry>>();
+        let (db_ch, db_rx) = mpsc::unbounded::<Job<DbEntry>>();
+        let (lock_ch, lock_rx) = mpsc::unbounded::<Job<LockEntry>>();
         let db_worker = std::thread::Builder::new()
             .name("unistore-write-db".to_owned())
             .spawn(move || {
@@ -255,7 +255,7 @@ impl Drop for DbWriter {
 }
 
 fn send_and_wait<T>(ch: Option<&mpsc::Sender<Job<T>>>, entries: Vec<T>) -> Result<(), String> {
-    let (done, wait) = mpsc::sync_channel(1);
+    let (done, wait) = mpsc::bounded(1);
     ch.expect("the writer is open")
         .send(Job { entries, done })
         .expect("the unistore writer is running");

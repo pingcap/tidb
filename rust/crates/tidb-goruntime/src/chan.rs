@@ -425,6 +425,38 @@ impl<T> Sender<T> {
         case.take().map_err(|SendError(value)| SendTimeoutError::Disconnected(value))
     }
 
+    /// Go `select { case <-cancel: case ch <- value: }`, `cancel` polled
+    /// first: a send that gives up when `cancel` delivers or closes.
+    ///
+    /// # Errors
+    ///
+    /// `cancel` fired first, or every receiver is gone; the value comes back.
+    pub fn send_unless<U>(&self, value: T, cancel: &Receiver<U>) -> Result<(), SendError<T>> {
+        let mut cancelled = RecvCase::new(cancel);
+        let mut case = SendCase::new(self, value);
+        if select_cases(&mut [&mut cancelled, &mut case], true, DefaultCase::None) == 0 {
+            return Err(SendError(case.value.get_mut().take().expect("an unsent value")));
+        }
+        case.take()
+    }
+
+    /// Go `select { case <-cancel: case ch <- value: case <-time.After(timeout): }`,
+    /// `cancel` polled first. The value comes back with the reason it was
+    /// not sent, so a caller can retry it (Go's send-with-warning loops).
+    ///
+    /// # Errors
+    ///
+    /// `Cancelled`, `Timeout` or `Disconnected`, each with the value.
+    pub fn send_unless_timeout<U>(&self, value: T, cancel: &Receiver<U>, timeout: Duration) -> Result<(), SendUnlessError<T>> {
+        let mut cancelled = RecvCase::new(cancel);
+        let mut case = SendCase::new(self, value);
+        match select_cases(&mut [&mut cancelled, &mut case], true, DefaultCase::After(timeout)) {
+            0 => Err(SendUnlessError::Cancelled(case.value.get_mut().take().expect("an unsent value"))),
+            DEFAULT => Err(SendUnlessError::Timeout(case.value.get_mut().take().expect("an unsent value"))),
+            _ => case.take().map_err(|SendError(value)| SendUnlessError::Disconnected(value)),
+        }
+    }
+
     /// Go `select { case ch <- value: default: }`.
     ///
     /// # Errors
@@ -437,6 +469,12 @@ impl<T> Sender<T> {
             Ok(Err(value)) => Err(TrySendError::Full(value)),
             Err(SendError(value)) => Err(TrySendError::Disconnected(value)),
         }
+    }
+
+    /// Whether both send to the same channel (Go `ch1 == ch2`).
+    #[must_use]
+    pub fn same_channel(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.chan, &other.chan)
     }
 
     /// Go `len(ch)`.
@@ -463,6 +501,17 @@ impl<T> Sender<T> {
         let cap = self.chan.with_locked(|state, _| state.cap);
         (cap != usize::MAX).then_some(cap)
     }
+}
+
+/// Why [`Sender::send_unless_timeout`] did not send; the value comes back.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SendUnlessError<T> {
+    /// The cancel channel delivered or closed first.
+    Cancelled(T),
+    /// The timeout passed first.
+    Timeout(T),
+    /// Every receiver is gone.
+    Disconnected(T),
 }
 
 // ---------------------------------------------------------------------------
@@ -653,6 +702,16 @@ impl<T> Receiver<T> {
     /// The values buffered now, without waiting.
     pub fn try_iter(&self) -> TryIter<'_, T> {
         TryIter(self)
+    }
+
+    /// Whether both receive from the same channel (Go `ch1 == ch2`).
+    #[must_use]
+    pub fn same_channel(&self, other: &Self) -> bool {
+        match (&self.flavor, &other.flavor) {
+            (Flavor::Chan(a), Flavor::Chan(b)) => Arc::ptr_eq(a, b),
+            (Flavor::Timer(a, _), Flavor::Timer(b, _)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
     }
 
     /// Go `len(ch)`: the values buffered now.
@@ -905,7 +964,7 @@ impl<'a, T> SelectCase<'a> for SendCase<'a, T> {
 }
 
 /// The most cases one select takes ([`select!`](crate::select)'s limit).
-const MAX_CASES: usize = 16;
+const MAX_CASES: usize = 32;
 
 /// The cases' channel locks, held (Go `sellock`).
 enum Locked<'a> {
@@ -1058,7 +1117,9 @@ macro_rules! select {
     ($($tokens:tt)*) => {
         $crate::__chan_select!(@parse false [] []
             [(0 __case0) (1 __case1) (2 __case2) (3 __case3) (4 __case4) (5 __case5) (6 __case6) (7 __case7)
-             (8 __case8) (9 __case9) (10 __case10) (11 __case11) (12 __case12) (13 __case13) (14 __case14) (15 __case15)]
+              (8 __case8) (9 __case9) (10 __case10) (11 __case11) (12 __case12) (13 __case13) (14 __case14) (15 __case15)
+              (16 __case16) (17 __case17) (18 __case18) (19 __case19) (20 __case20) (21 __case21) (22 __case22) (23 __case23)
+              (24 __case24) (25 __case25) (26 __case26) (27 __case27) (28 __case28) (29 __case29) (30 __case30) (31 __case31)]
             $($tokens)*)
     };
 }
@@ -1069,7 +1130,9 @@ macro_rules! select_biased {
     ($($tokens:tt)*) => {
         $crate::__chan_select!(@parse true [] []
             [(0 __case0) (1 __case1) (2 __case2) (3 __case3) (4 __case4) (5 __case5) (6 __case6) (7 __case7)
-             (8 __case8) (9 __case9) (10 __case10) (11 __case11) (12 __case12) (13 __case13) (14 __case14) (15 __case15)]
+              (8 __case8) (9 __case9) (10 __case10) (11 __case11) (12 __case12) (13 __case13) (14 __case14) (15 __case15)
+              (16 __case16) (17 __case17) (18 __case18) (19 __case19) (20 __case20) (21 __case21) (22 __case22) (23 __case23)
+              (24 __case24) (25 __case25) (26 __case26) (27 __case27) (28 __case28) (29 __case29) (30 __case30) (31 __case31)]
             $($tokens)*)
     };
 }

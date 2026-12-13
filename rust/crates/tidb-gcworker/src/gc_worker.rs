@@ -16,7 +16,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use tidb_goruntime::chan::{Receiver, RecvTimeoutError, Sender};
+use tidb_goruntime::chan as mpsc;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::thread::JoinHandle;
@@ -322,7 +323,7 @@ impl GcWorker {
         desc: String,
         keyspace_id: u32,
     ) -> Self {
-        let (done_tx, done_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::unbounded();
         Self {
             job: Arc::new(GcJobContext {
                 uuid,
@@ -349,7 +350,7 @@ impl GcWorker {
     /// on a thread of its own until the handle is closed or dropped.
     pub fn start(mut self) -> GcWorkerHandle {
         let cancelled = Arc::new(AtomicBool::new(false));
-        let (ready_tx, ready_rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::unbounded();
         let thread_cancelled = Arc::clone(&cancelled);
         let thread = std::thread::Builder::new()
             .name("gc-worker".to_owned())

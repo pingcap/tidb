@@ -1472,7 +1472,7 @@ mod tests {
         assert_eq!(await_alloc.size.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(await_alloc.total_dur.load(std::sync::atomic::Ordering::SeqCst) >= 5_000_000);
     }
-    use std::sync::mpsc;
+    use tidb_goruntime::chan as mpsc;
     use std::time::Duration;
 
     use super::super::action::{
@@ -2256,8 +2256,8 @@ mod tests {
     #[test]
     fn unbind_waits_for_the_running_hard_limit_action() {
         let tracker = Tracker::new(1, 1);
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
+        let (entered_tx, entered_rx) = mpsc::unbounded();
+        let (release_tx, release_rx) = mpsc::unbounded();
         let action: ArcAction = Arc::new(BlockingAction {
             base: BaseOomAction::default(),
             entered: Mutex::new(Some(entered_tx)),
@@ -2271,7 +2271,7 @@ mod tests {
 
         let unbinding_tracker = Arc::clone(&tracker);
         let unbinding_action = Arc::clone(&action);
-        let (unbound_tx, unbound_rx) = mpsc::channel();
+        let (unbound_tx, unbound_rx) = mpsc::unbounded();
         let unbind = std::thread::spawn(move || {
             unbinding_tracker.unbind_action_from_hard_limit(&unbinding_action);
             unbound_tx.send(()).unwrap();

@@ -49,7 +49,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use tidb_goruntime::chan as mpsc;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
@@ -400,7 +400,7 @@ impl Session {
         _log_prefix: &str,
     ) -> Result<Self, String> {
         let lease = etcd.lease_grant(SESSION_TTL_SECONDS)?;
-        let (sender, receiver) = mpsc::channel::<()>();
+        let (sender, receiver) = mpsc::unbounded::<()>();
         let keep_alive = Duration::from_secs(SESSION_TTL_SECONDS as u64 / 3);
         const STEP: Duration = Duration::from_millis(20);
         let session_ctx = ctx.clone();
@@ -525,7 +525,7 @@ impl GlobalVerWatcher {
             Ok(stream) => {
                 // A forwarding thread turns the raw stream into Go's watch
                 // channel: plain events for the consumer, ended on error.
-                let (sender, receiver) = mpsc::channel::<WatchEvent>();
+                let (sender, receiver) = mpsc::unbounded::<WatchEvent>();
                 *self
                     .current
                     .lock()
@@ -594,7 +594,7 @@ impl GlobalVerWatcher {
 }
 
 fn never_channel<T>() -> SharedRecv<T> {
-    let (sender, receiver) = mpsc::channel::<T>();
+    let (sender, receiver) = mpsc::unbounded::<T>();
     std::mem::forget(sender);
     SharedRecv::new(receiver)
 }
@@ -820,7 +820,7 @@ impl Syncer for EtcdSyncer {
                 let server_infos = self.get_servers_for_is_sync(check_assumed_server)?;
                 let (updated_map_mdl, sync_summary) = calculate_updated_map(&server_infos);
 
-                let (notify_tx, notify_rx) = mpsc::channel::<()>();
+                let (notify_tx, notify_rx) = mpsc::unbounded::<()>();
                 let unmatched: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
                 let expected = updated_map_mdl.clone();
                 let unmatched_for_fn = Arc::clone(&unmatched);
@@ -1248,7 +1248,7 @@ mod tests {
     use std::sync::atomic::{
         AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering as AtomicOrdering,
     };
-    use std::sync::mpsc;
+    use tidb_goruntime::chan as mpsc;
     use std::sync::Arc;
     use tidb_goruntime::sync::{Condvar, Mutex};
     use std::time::Duration;
@@ -1553,7 +1553,7 @@ mod tests {
             with_prefix: bool,
             _require_leader: bool,
         ) -> Result<WatchStream, String> {
-            let (sender, receiver) = mpsc::channel::<Result<WatchEvent, String>>();
+            let (sender, receiver) = mpsc::unbounded::<Result<WatchEvent, String>>();
             let stop = Arc::new(AtomicBool::new(false));
             let state = Arc::clone(&self.state);
             let key = key.to_owned();
@@ -1762,7 +1762,7 @@ mod tests {
 
         // job 1 is matched. The mirror pass may or may not have run before
         // the predicate installs; both orders converge on a notification.
-        let (notify_tx, notify_rx) = mpsc::channel::<()>();
+        let (notify_tx, notify_rx) = mpsc::unbounded::<()>();
         {
             let notify_tx = notify_tx.clone();
             let item = syncer.job_schema_ver_match_or_set(
@@ -1783,7 +1783,7 @@ mod tests {
 
         // job 2 requires aa and bb
         {
-            let (notify_tx, notify_rx) = mpsc::channel::<()>();
+            let (notify_tx, notify_rx) = mpsc::unbounded::<()>();
             let tx2 = notify_tx.clone();
             let item = syncer.job_schema_ver_match_or_set(
                 2,
@@ -1847,7 +1847,7 @@ mod tests {
                 "github.com/pingcap/tidb/pkg/ddl/schemaver/mockCompaction",
                 "1*return(true)",
             );
-            let (notify_tx, notify_rx) = mpsc::channel::<()>();
+            let (notify_tx, notify_rx) = mpsc::unbounded::<()>();
             let item = syncer.job_schema_ver_match_or_set(
                 3,
                 Box::new(move |versions| {
@@ -2095,7 +2095,7 @@ mod tests {
 
         // for watchCh: OwnerUpdateGlobalVersion must reach GlobalVersionCh.
         let watch_rx = one.global_version_ch();
-        let (tx, rx) = mpsc::channel::<WatchEvent>();
+        let (tx, rx) = mpsc::unbounded::<WatchEvent>();
         std::thread::spawn(move || {
             if let Some(event) = watch_rx_next(&watch_rx, Duration::from_secs(3)) {
                 let _ = tx.send(event);

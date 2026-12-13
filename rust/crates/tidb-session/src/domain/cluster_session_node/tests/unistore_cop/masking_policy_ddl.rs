@@ -37,13 +37,13 @@ fn last_ddl_job_query(tk: &mut crate::testkit::TestKit) -> String {
 /// Pauses the submitter at a failpoint until released (Go's
 /// `close(prepared); <-release`), once.
 struct Pause {
-    prepared: std::sync::mpsc::Receiver<()>,
-    release: std::sync::mpsc::Sender<()>,
+    prepared: tidb_goruntime::chan::Receiver<()>,
+    release: tidb_goruntime::chan::Sender<()>,
 }
 
 fn pause_at(failpoints: &[&str], filter: fn(&mut dyn std::any::Any) -> bool) -> (Pause, Vec<tidb_failpoint::Guard>) {
-    let (prepared_tx, prepared) = std::sync::mpsc::channel::<()>();
-    let (release, release_rx) = std::sync::mpsc::channel::<()>();
+    let (prepared_tx, prepared) = tidb_goruntime::chan::unbounded::<()>();
+    let (release, release_rx) = tidb_goruntime::chan::unbounded::<()>();
     let state = std::sync::Arc::new((Mutex::new(Some(prepared_tx)), Mutex::new(release_rx)));
     let guards = failpoints
         .iter()

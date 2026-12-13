@@ -65,7 +65,7 @@ pub fn update_heartbeat(ctx: &Context, se: &SharedSession, restore_id: u64) -> R
 /// Go `HeartbeatManager`: a heartbeat now, then every interval, until
 /// stopped or the context ends.
 pub struct HeartbeatManager {
-    stop: crossbeam_channel::Sender<()>,
+    stop: tidb_goruntime::chan::Sender<()>,
     done: std::thread::JoinHandle<()>,
 }
 
@@ -82,7 +82,7 @@ impl HeartbeatManager {
         restore_id: u64,
         interval: Duration,
     ) -> Self {
-        let (stop, stop_rx) = crossbeam_channel::bounded::<()>(0);
+        let (stop, stop_rx) = tidb_goruntime::chan::bounded::<()>(0);
         let ctx = ctx.clone();
         let done = std::thread::spawn(move || {
             let warn = |msg: &str, err: &errors::Error| {
@@ -97,9 +97,9 @@ impl HeartbeatManager {
             if let Err(err) = update_heartbeat(&ctx, &se, restore_id) {
                 warn("failed to send initial heartbeat", &err);
             }
-            let tick = crossbeam_channel::tick(interval);
+            let tick = tidb_goruntime::chan::tick(interval);
             loop {
-                crossbeam_channel::select! {
+                tidb_goruntime::select! {
                     recv(tick) -> _ => {
                         if let Err(err) = update_heartbeat(&ctx, &se, restore_id) {
                             warn("failed to update heartbeat", &err);

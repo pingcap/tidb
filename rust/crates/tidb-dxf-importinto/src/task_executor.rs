@@ -343,7 +343,7 @@ impl ImportStepExecutor {
         let (worker_ctx, cancel) = Context::with_cancel(ctx);
         // Go `importQueryOperator`: the query sends its chunks to the
         // encoders, which read them until the query closes the channel.
-        let (selected_tx, selected_rx) = crossbeam_channel::bounded::<tidb_executor_importer::chunk_process::QueryChunk>(1);
+        let (selected_tx, selected_rx) = tidb_goruntime::chan::bounded::<tidb_executor_importer::chunk_process::QueryChunk>(1);
         let mut selected_tx = query.map(|_| selected_tx);
         std::thread::scope(|scope| {
             if let (Some(q), Some(tx)) = (query, selected_tx.take()) {
@@ -471,7 +471,7 @@ impl ImportStepExecutor {
         &self,
         ctx: &Context,
         q: &tidb_executor_importer::query_source::QuerySource,
-        selected: &crossbeam_channel::Sender<tidb_executor_importer::chunk_process::QueryChunk>,
+        selected: &tidb_goruntime::chan::Sender<tidb_executor_importer::chunk_process::QueryChunk>,
     ) -> Result<(), Error> {
         let runtime = self.query_runtime.as_ref().ok_or_else(|| plain("the import query step has no task runtime"))?;
         let session = runtime.sys_session_pool().get().map_err(|e| plain(e.to_string()))?;

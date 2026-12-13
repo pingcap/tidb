@@ -93,7 +93,7 @@ impl Keeper {
 /// duplicate table names and the minimum active checksum timestamp.
 pub struct GcTtlManager {
     inner: Arc<Keeper>,
-    worker: Mutex<Option<(crossbeam_channel::Sender<()>, JoinHandle<()>)>>,
+    worker: Mutex<Option<(tidb_goruntime::chan::Sender<()>, JoinHandle<()>)>>,
 }
 impl GcTtlManager {
     /// Go `newGCTTLManager`, default serviceSafePointTTL=600 seconds.
@@ -137,14 +137,14 @@ impl GcTtlManager {
         if worker.is_some() {
             return;
         }
-        let (close, stop) = crossbeam_channel::bounded(1);
+        let (close, stop) = tidb_goruntime::chan::bounded(1);
         let inner = self.inner.clone();
         let ctx = ctx.clone();
         let _ = inner.update(&ctx, inner.ttl, self.current_ts());
         let handle = std::thread::spawn(move || {
-            let tick = crossbeam_channel::tick(Duration::from_secs_f64(inner.ttl as f64 / 3.0));
+            let tick = tidb_goruntime::chan::tick(Duration::from_secs_f64(inner.ttl as f64 / 3.0));
             loop {
-                crossbeam_channel::select! {
+                tidb_goruntime::select! {
                     recv(ctx.done()) -> _ => return,
                     recv(stop) -> _ => { let _ = inner.update(&ctx,0,inner.last_sp.load(Ordering::SeqCst)); return; }
                     recv(tick) -> _ => {
@@ -877,10 +877,10 @@ impl TiKVChecksumManager {
     ) -> Result<RemoteChecksum> {
         use prost::Message;
         let cancellation = Arc::new(tidb_kv::CancelHandle::default());
-        let (stop, stopped) = crossbeam_channel::bounded::<()>(0);
+        let (stop, stopped) = tidb_goruntime::chan::bounded::<()>(0);
         std::thread::scope(|scope| {
             let cancellation = &cancellation;
-            scope.spawn(|| { crossbeam_channel::select! { recv(ctx.done()) -> _ => cancellation.cancel(),recv(stopped) -> _ => {} } });
+            scope.spawn(|| { tidb_goruntime::select! { recv(ctx.done()) -> _ => cancellation.cancel(),recv(stopped) -> _ => {} } });
             let result = (|| {
                 let mut total = RemoteChecksum::default();
                 let mut variables = tikv_client::Variables::default();

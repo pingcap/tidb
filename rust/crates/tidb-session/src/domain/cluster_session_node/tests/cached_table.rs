@@ -153,8 +153,8 @@ fn the_schema_image_gives_a_cached_table_its_lock_meta_session() {
     let cached = Arc::clone(table.cached_table().expect("Go's cachedTable"));
 
     let lease = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let (exit, exit_rx) = std::sync::mpsc::channel();
-    let (wg, wg_rx) = std::sync::mpsc::channel();
+    let (exit, exit_rx) = tidb_goruntime::chan::unbounded();
+    let (wg, wg_rx) = tidb_goruntime::chan::unbounded();
     let keeper = {
         let lease = Arc::clone(&lease);
         std::thread::spawn(move || cached.write_lock_and_keep_alive(&exit_rx, &lease, &wg))

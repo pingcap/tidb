@@ -279,10 +279,10 @@ pub fn start_service_safe_point_keeper(
     std::thread::Builder::new()
         .name("br-gc-keeper".into())
         .spawn(move || {
-            let update_tick = crossbeam_channel::tick(update_gap);
-            let check_tick = crossbeam_channel::tick(CHECK_GC_SAFE_POINT_GAP_TIME);
+            let update_tick = tidb_goruntime::chan::tick(update_gap);
+            let check_tick = tidb_goruntime::chan::tick(CHECK_GC_SAFE_POINT_GAP_TIME);
             loop {
-                crossbeam_channel::select! {
+                tidb_goruntime::select! {
                     recv(ctx.done()) -> _ => {
                         tidb_log::debug("service safe point keeper exited", &[]);
                         return None;

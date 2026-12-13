@@ -139,27 +139,27 @@ impl LookupWorkerPool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc::sync_channel;
+    use tidb_goruntime::chan::bounded;
     use std::time::Duration;
 
     #[test]
     fn adaptive_admission_runs_each_table_task_while_the_index_worker_waits() {
         let pool = LookupWorkerPool::new(3, true);
-        let (entered, started) = sync_channel(0);
-        let (release_index, index_reservation) = sync_channel(0);
+        let (entered, started) = bounded(0);
+        let (release_index, index_reservation) = bounded(0);
         pool.submit(move || {
             entered.send(()).unwrap();
             let _ = index_reservation.recv();
         });
         started.recv_timeout(Duration::from_secs(5)).unwrap();
-        let (first, first_started) = sync_channel(0);
-        let (release_table, table_read) = sync_channel(0);
+        let (first, first_started) = bounded(0);
+        let (release_table, table_read) = bounded(0);
         pool.submit(move || {
             first.send(()).unwrap();
             let _ = table_read.recv();
         });
         first_started.recv_timeout(Duration::from_secs(5)).unwrap();
-        let (done, rows) = sync_channel(1);
+        let (done, rows) = bounded(1);
         pool.submit(move || done.send(()).unwrap());
         rows.recv_timeout(Duration::from_secs(5)).unwrap();
         release_table.send(()).unwrap();
@@ -170,15 +170,15 @@ mod tests {
     #[test]
     fn lookup_workers_drain_one_task_inline_and_add_a_worker_for_a_backlog() {
         let pool = LookupWorkerPool::new(2, false);
-        let (entered, started) = sync_channel(0);
-        let (finish, finished) = sync_channel(0);
+        let (entered, started) = bounded(0);
+        let (finish, finished) = bounded(0);
         pool.submit(move || {
             entered.send(()).unwrap();
             finished.recv().unwrap();
         });
         started.recv_timeout(Duration::from_secs(5)).unwrap();
 
-        let (rows, results) = sync_channel(2);
+        let (rows, results) = bounded(2);
         let first = rows.clone();
         pool.submit(move || first.send(1).unwrap());
         assert_eq!(pool.starts(), 1);

@@ -31,7 +31,8 @@ use tidb_goruntime::sync::Mutex;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
-use crossbeam_channel::{bounded, select, Receiver, Sender};
+use tidb_goruntime::chan::{bounded, Receiver, Sender};
+use tidb_goruntime::select;
 
 /// A single file operation type (Go `watcher.Op`, a bit flag).
 pub mod op {
@@ -335,7 +336,7 @@ impl Watcher {
         let closed_rx = self.closed_rx.clone();
         let events_tx = self.events_tx.take().expect("events sender present");
         let errors_tx = self.errors_tx.take().expect("errors sender present");
-        let ticker = crossbeam_channel::tick(d);
+        let ticker = tidb_goruntime::chan::tick(d);
         self.handle = Some(std::thread::spawn(move || {
             do_watch(&ticker, &state, &closed_rx, &events_tx, &errors_tx);
         }));

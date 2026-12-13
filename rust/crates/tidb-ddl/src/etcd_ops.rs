@@ -22,7 +22,8 @@
 //! the syncer logs.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
+use tidb_goruntime::chan as mpsc;
 use std::time::Duration;
 
 use tidb_domain_serverinfo::serverinfo::{KEY_OP_DEFAULT_RETRY_CNT, KEY_OP_DEFAULT_TIMEOUT};
@@ -270,7 +271,7 @@ impl EtcdWatchOps for EtcdClientOps {
         // the flag is accepted here but not yet enforceable in transport;
         // the watch still fails over via its ordinary error paths.
         let _ = require_leader;
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::unbounded();
         let stop = Arc::new(AtomicBool::new(false));
         let canceled = Arc::clone(&stop);
         let on_response = move |response: &tidb_pd_client::WatchResponse| {

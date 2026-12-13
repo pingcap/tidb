@@ -19,7 +19,8 @@
 use tidb_jemalloc as _;
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
+use tidb_goruntime::chan as mpsc;
 use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 

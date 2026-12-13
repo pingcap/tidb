@@ -372,7 +372,7 @@ impl TestKit {
 
     /// Go `dom.StatsHandle().DDL().DDLEventCh()`: the channel a test build's
     /// DDL sends each schema change event to.
-    pub fn stats_ddl_event_ch(&self) -> crossbeam_channel::Receiver<tidb_ddl_notifier::SchemaChangeEvent> {
+    pub fn stats_ddl_event_ch(&self) -> tidb_goruntime::chan::Receiver<tidb_ddl_notifier::SchemaChangeEvent> {
         self.session.stats_ddl_event_ch_for_test()
     }
 

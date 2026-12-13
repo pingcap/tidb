@@ -462,7 +462,7 @@ impl tidb_sessmgr::TlsManager for MysqlTlsManager {
 /// Go renews auto-generated material every 30 days. The Rust process owner
 /// interrupts the wait and joins the worker on every shutdown/drop path.
 pub(crate) struct TlsRotation {
-    exit: std::sync::mpsc::Sender<()>,
+    exit: tidb_goruntime::chan::Sender<()>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -474,11 +474,11 @@ impl TlsRotation {
     }
 
     fn with_interval(manager: Arc<MysqlTlsManager>, interval: Duration) -> Self {
-        let (exit, receive) = std::sync::mpsc::channel();
+        let (exit, receive) = tidb_goruntime::chan::unbounded();
         let worker = std::thread::spawn(move || {
             while matches!(
                 receive.recv_timeout(interval),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                Err(tidb_goruntime::chan::RecvTimeoutError::Timeout)
             ) {
                 manager.rotate();
             }
@@ -824,7 +824,7 @@ mod tiflash_cluster_http_tests {
     use super::*;
     use std::io::BufRead;
     use std::net::TcpListener;
-    use std::sync::mpsc;
+    use tidb_goruntime::chan as mpsc;
     use tidb_ddl::tiflash_replica_manager::{TiFlashReplicaControl, TiFlashReplicaManager};
 
     struct Owner;
@@ -874,7 +874,7 @@ mod tiflash_cluster_http_tests {
         .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        let (sent, received) = mpsc::channel();
+        let (sent, received) = mpsc::unbounded();
         let worker = std::thread::spawn(move || {
             let (socket, _) = listener.accept().unwrap();
             socket

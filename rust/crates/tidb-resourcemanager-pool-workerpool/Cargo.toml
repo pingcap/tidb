@@ -19,7 +19,6 @@ tidb-failpoint = { path = "../tidb-failpoint", optional = true }
 tidb-build-tags = { path = "../tidb-build-tags" }
 tidb-resourcemanager-poolmanager = { path = "../tidb-resourcemanager-poolmanager" }
 tidb-resourcemanager-util = { path = "../tidb-resourcemanager-util" }
-crossbeam-channel = "0.5"
 tracing = "0.1"
 
 [dev-dependencies]

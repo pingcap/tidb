@@ -354,15 +354,17 @@ fn run_task(task: Arc<Meta>) {
     let _running = TaskRunning(&task);
     let task_receiver = task_channel.as_ref().map(TaskChannel::receiver);
     let exit_receiver = exit_channel.as_ref().map(ExitChannel::receiver);
+    // Go's nil channel for an absent one.
+    let (no_task, no_exit) = (tidb_goruntime::chan::never(), tidb_goruntime::chan::never());
     loop {
-        crossbeam_channel::select! {
-            recv(task_receiver.as_ref().unwrap_or(&crossbeam_channel::never())) -> function => {
+        tidb_goruntime::select! {
+            recv(task_receiver.as_ref().unwrap_or(&no_task)) -> function => {
                 match function {
                     Ok(function) => function(),
                     Err(_) => return,
                 }
             },
-            recv(exit_receiver.as_ref().unwrap_or(&crossbeam_channel::never())) -> _ => return,
+            recv(exit_receiver.as_ref().unwrap_or(&no_exit)) -> _ => return,
         }
     }
 }
@@ -437,7 +439,7 @@ mod tests {
 
     #[test]
     fn test_pool_tune_scale_up_and_down() {
-        let (release, wait) = crossbeam_channel::bounded::<()>(0);
+        let (release, wait) = tidb_goruntime::chan::bounded::<()>(0);
         let pool = Pool::new(
             "TestPoolTuneScaleUp".to_owned(),
             2,
@@ -614,7 +616,7 @@ mod tests {
         .unwrap();
         let functions = TaskChannel::bounded(10);
         pool.run_with_concurrency(functions.clone(), 2).unwrap();
-        let (ready, ready_receiver) = crossbeam_channel::bounded(1);
+        let (ready, ready_receiver) = tidb_goruntime::chan::bounded(1);
         functions.send(Box::new(move || {
             let _ = ready.send(());
         }));

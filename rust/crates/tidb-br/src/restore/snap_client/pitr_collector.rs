@@ -47,7 +47,7 @@ fn objstore_err(e: tidb_objstore::Error) -> errors::Error {
 type TsoFn = Box<dyn Fn(&Context) -> Result<u64> + Send + Sync>;
 
 /// Go `persistCall`.
-type PersistCall = (Context, crossbeam_channel::Sender<Result<()>>);
+type PersistCall = (Context, tidb_goruntime::chan::Sender<Result<()>>);
 
 /// Go `ingestedSSTsMeta`: the state persisted as the extra backup meta.
 #[derive(Default)]
@@ -77,7 +77,7 @@ struct Inner {
     ingested_sst_meta: Mutex<IngestedSstsMeta>,
     /// Go `migrationPrepared` under `prepareMigLock`.
     migration_prepared: Mutex<bool>,
-    writer: Mutex<Option<crossbeam_channel::Sender<PersistCall>>>,
+    writer: Mutex<Option<tidb_goruntime::chan::Sender<PersistCall>>>,
     conc_control: WorkerPool,
     tso: TsoFn,
     restore_success: Box<dyn Fn() -> bool + Send + Sync>,
@@ -230,7 +230,7 @@ impl Inner {
     /// Go `goPersister`: the only writer of the meta path, folding the
     /// calls queued behind one write into it.
     fn go_persister(self: &Arc<Self>) {
-        let (hnd, rx) = crossbeam_channel::bounded::<PersistCall>(2048);
+        let (hnd, rx) = tidb_goruntime::chan::bounded::<PersistCall>(2048);
         let this = Arc::downgrade(self);
         std::thread::Builder::new()
             .name("pitr-coll-persister".into())
@@ -284,10 +284,10 @@ impl Inner {
     /// recorded before the call is persisted once it returns.
     fn persist_extra_backup_meta(&self, ctx: &Context) -> Result<()> {
         // Buffered, so a fast persister cannot reply before we wait.
-        let (tx, rx) = crossbeam_channel::bounded(1);
+        let (tx, rx) = tidb_goruntime::chan::bounded(1);
         let hnd = self.writer.lock().unwrap().clone().ok_or_else(|| errors::errorf("the persister is closed"))?;
         hnd.send((ctx.clone(), tx)).map_err(|_| errors::errorf("the persister is closed"))?;
-        crossbeam_channel::select! {
+        tidb_goruntime::select! {
             recv(rx) -> r => r.unwrap_or_else(|_| Err(errors::errorf("[unreachable] A channel excepted to be never closed was closed."))),
             recv(ctx.done()) -> _ => Err(Arc::new(ctx.err().unwrap_or(tidb_gocontext::CtxError::Canceled))),
         }

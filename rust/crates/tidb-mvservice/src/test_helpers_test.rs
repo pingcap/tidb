@@ -20,7 +20,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::Receiver;
+use tidb_goruntime::chan::Receiver;
 use tidb_timer::go_time::GoTime;
 
 use crate::executor::TaskExecutor;
@@ -64,7 +64,7 @@ pub(crate) fn wait_for_count(get: impl Fn() -> i64, want: i64) {
 
 /// Go `waitForSignal` (the package clock's timeout).
 pub(crate) fn wait_for_signal(ch: &Receiver<()>, timeout: i64) {
-    crossbeam_channel::select! {
+    tidb_goruntime::select! {
         recv(ch) -> _ => {}
         recv(mvs_after(timeout)) -> _ => panic!("timeout waiting for signal"),
     }
@@ -72,7 +72,7 @@ pub(crate) fn wait_for_signal(ch: &Receiver<()>, timeout: i64) {
 
 /// Go `waitForStart`.
 pub(crate) fn wait_for_start(ch: &Receiver<String>, timeout: i64) -> String {
-    crossbeam_channel::select! {
+    tidb_goruntime::select! {
         recv(ch) -> got => got.unwrap(),
         recv(mvs_after(timeout)) -> _ => panic!("timeout waiting for start"),
     }
@@ -82,7 +82,7 @@ pub(crate) fn wait_for_start(ch: &Receiver<String>, timeout: i64) -> String {
 pub(crate) fn wait_for_named_start(ch: &Receiver<String>, want: &str, timeout: i64) {
     let deadline = mvs_after(timeout);
     loop {
-        crossbeam_channel::select! {
+        tidb_goruntime::select! {
             recv(ch) -> got => if got.unwrap() == want { return; },
             recv(deadline) -> _ => panic!("timeout waiting for {want} to start"),
         }

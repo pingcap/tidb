@@ -23,7 +23,8 @@ use serde::{ser::SerializeMap, Serialize, Serializer};
 use serde_json::value::RawValue;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use tidb_goruntime::chan::{Receiver, RecvTimeoutError, Sender};
+use tidb_goruntime::chan as mpsc;
 use std::sync::Arc;
 use tidb_goruntime::sync::{Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -1054,7 +1055,7 @@ impl AnalysisPriorityQueue {
         Self::build_jobs(&self.calculator, &mut state, &inventory);
         state.last_dml_update_fetch_timestamp = next_check_version;
         state.initialized = true;
-        let (stop, receiver) = mpsc::channel();
+        let (stop, receiver) = mpsc::unbounded();
         let queue = Arc::downgrade(self);
         let join = std::thread::spawn(move || {
             let Some(queue) = queue.upgrade() else {
@@ -2942,7 +2943,7 @@ mod tests {
             "return(true)",
         );
         let queue = initialized_queue();
-        let (done, closed) = mpsc::channel();
+        let (done, closed) = mpsc::unbounded();
         let closer = Arc::clone(&queue);
         std::thread::spawn(move || {
             closer.close();

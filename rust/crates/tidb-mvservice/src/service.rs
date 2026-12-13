@@ -1626,7 +1626,7 @@ impl MVService {
         loop {
             let mut ddl_dirty = false;
             let mut maintenance_tick = false;
-            crossbeam_channel::select! {
+            tidb_goruntime::select! {
                 recv(timer.c()) -> _ => {}
                 recv(maintenance_timer.c()) -> _ => maintenance_tick = true,
                 recv(self.notifier.c) -> _ => {

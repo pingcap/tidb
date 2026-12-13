@@ -143,7 +143,7 @@ pub type ImportQueryRunner = fn(
     import_sql: &str,
     column_cnt: usize,
     mem_quota: i64,
-    output: &crossbeam_channel::Sender<tidb_executor_importer::chunk_process::QueryChunk>,
+    output: &tidb_goruntime::chan::Sender<tidb_executor_importer::chunk_process::QueryChunk>,
 ) -> Result<(), Error>;
 
 static IMPORT_QUERY_RUNNER: RwLock<Option<ImportQueryRunner>> = RwLock::new(None);
@@ -161,7 +161,7 @@ pub(crate) fn run_import_query(
     import_sql: &str,
     column_cnt: usize,
     mem_quota: i64,
-    output: &crossbeam_channel::Sender<tidb_executor_importer::chunk_process::QueryChunk>,
+    output: &tidb_goruntime::chan::Sender<tidb_executor_importer::chunk_process::QueryChunk>,
 ) -> Result<(), Error> {
     let runner = IMPORT_QUERY_RUNNER
         .read()

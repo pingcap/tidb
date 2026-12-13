@@ -87,7 +87,7 @@ impl Drop for GlobalConfigKeeper {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
+    use tidb_goruntime::chan as mpsc;
     use std::time::Duration;
     struct Store(mpsc::Sender<GlobalConfigItem>);
     impl GlobalConfigStore for Store {
@@ -110,7 +110,7 @@ mod tests {
     /// Original Go TestStoreGlobalConfig, including the domain keeper.
     #[test]
     fn global_config_keeper_consumes_sql_and_continues_after_a_failed_store() {
-        let (send, receive) = mpsc::channel();
+        let (send, receive) = mpsc::unbounded();
         let keeper = GlobalConfigKeeper::with_store(Some(Arc::new(Store(send)))).unwrap();
         let syncer = keeper.syncer();
         syncer.notify(GlobalConfigItem {
@@ -152,8 +152,8 @@ mod tests {
                 Ok(())
             }
         }
-        let (started_tx, started_rx) = mpsc::channel();
-        let (finish_tx, finish_rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::unbounded();
+        let (finish_tx, finish_rx) = mpsc::unbounded();
         let keeper = GlobalConfigKeeper::with_store(Some(Arc::new(BlockingStore {
             started: started_tx,
             finish: tidb_goruntime::sync::Mutex::new(finish_rx),
@@ -162,7 +162,7 @@ mod tests {
         let syncer = keeper.syncer();
         assert!(syncer.notify(GlobalConfigItem::default()));
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        let (done_tx, done_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::unbounded();
         let closer = std::thread::spawn(move || {
             drop(keeper);
             done_tx.send(()).unwrap();

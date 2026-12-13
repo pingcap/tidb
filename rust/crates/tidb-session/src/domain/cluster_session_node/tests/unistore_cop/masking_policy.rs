@@ -369,8 +369,8 @@ fn test_masking_policy_created_before_queued_modify_column_runs() {
         tk.must_exec("insert into t_queued_modify values ('secret')");
         let mut other = testkit(&stack, 2151 + n as u64 * 2);
         other.must_exec("use test");
-        let (prepared_tx, prepared) = std::sync::mpsc::channel::<()>();
-        let (release_tx, release) = std::sync::mpsc::channel::<()>();
+        let (prepared_tx, prepared) = tidb_goruntime::chan::unbounded::<()>();
+        let (release_tx, release) = tidb_goruntime::chan::unbounded::<()>();
         let (prepared_tx, release) = (Mutex::new(prepared_tx), Mutex::new(release));
         let _hold = tidb_failpoint::enable_call_for_test(
             "github.com/pingcap/tidb/pkg/ddl/beforeSubmitModifyColumnJob",

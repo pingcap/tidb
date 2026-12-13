@@ -20,7 +20,8 @@ use tidb_goruntime::sync::{Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crossbeam_channel::{bounded, select, Receiver, Sender, TrySendError};
+use tidb_goruntime::chan::{bounded, Receiver, Sender, TrySendError};
+use tidb_goruntime::select;
 use tidb_pd_client::rm_client::RuVersion;
 use tidb_proto::tipb::TopRuRecord;
 use tidb_topsql_collector::{ProcessCpuTimeUpdater, SqlCpuCollector, SqlCpuTimeRecord};

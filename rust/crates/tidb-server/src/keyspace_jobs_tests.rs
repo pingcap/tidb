@@ -4,7 +4,7 @@
 
 use super::*;
 use std::sync::atomic::AtomicI32;
-use std::sync::mpsc;
+use tidb_goruntime::chan as mpsc;
 use std::time::Instant;
 
 fn unavailable(_: &Context, _: &str, _: &str) -> Result<KsRuntime, String> {
@@ -193,7 +193,7 @@ fn test_keyspace_active_jobs_ordered_deduplicated_partial_results() {
 fn test_keyspace_active_jobs_cancellation_stops_unchecked_work() {
     let (ctx, cancel) = Context::with_cancel(&Context::background());
     let calls = AtomicI32::new(0);
-    let (started_tx, started_rx) = mpsc::channel();
+    let (started_tx, started_rx) = mpsc::unbounded();
     let started_tx = Mutex::new(Some(started_tx));
     let acquire = |ctx: &Context, _: &str, _: &str| -> Result<KsRuntime, String> {
         if calls.fetch_add(1, Ordering::AcqRel) == 0 {
@@ -224,9 +224,9 @@ fn test_keyspace_active_jobs_cancellation_stops_unchecked_work() {
 #[test]
 fn test_keyspace_active_jobs_overlapping_requests() {
     for cancel_request in [false, true] {
-        let (started_tx, started_rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::unbounded();
         let started_tx = Mutex::new(Some(started_tx));
-        let (unblock_tx, unblock_rx) = mpsc::channel::<()>();
+        let (unblock_tx, unblock_rx) = mpsc::unbounded::<()>();
         let unblock_rx = Mutex::new(unblock_rx);
         let first = |_: &Context, _: &str, _: &str| -> Result<KsRuntime, String> {
             started_tx.lock().unwrap().take().unwrap().send(()).unwrap();
@@ -282,15 +282,15 @@ fn test_keyspace_active_jobs_concurrency() {
         (r#","concurrency":2"#, 2),
         (r#","concurrency":100"#, 12),
     ] {
-        let (started_tx, started_rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::unbounded();
         let started_tx = Mutex::new(started_tx);
-        let (unblock_tx, unblock_rx) = crossbeam_channel::unbounded::<()>();
+        let (unblock_tx, unblock_rx) = tidb_goruntime::chan::unbounded::<()>();
         let (current, peak) = (AtomicI32::new(0), AtomicI32::new(0));
         let acquire = |ctx: &Context, _: &str, _: &str| -> Result<KsRuntime, String> {
             let n = current.fetch_add(1, Ordering::AcqRel) + 1;
             peak.fetch_max(n, Ordering::AcqRel);
             started_tx.lock().unwrap().send(()).unwrap();
-            let outcome = crossbeam_channel::select! {
+            let outcome = tidb_goruntime::select! {
                 recv(unblock_rx) -> _ => Err("keyspace unavailable".to_owned()),
                 recv(ctx.done()) -> _ => Err(ctx.err().unwrap().to_string()),
             };
@@ -381,9 +381,9 @@ fn test_keyspace_active_jobs_counts() {
 fn test_keyspace_active_jobs_response_and_admission_wait_for_teardown() {
     let (_store, domain) = mock_domain();
     let events = Arc::new(Mutex::new(Vec::new()));
-    let (release_tx, release_rx) = mpsc::channel::<bool>();
+    let (release_tx, release_rx) = mpsc::unbounded::<bool>();
     let release_tx = Mutex::new(release_tx);
-    let (unblock_tx, unblock_rx) = mpsc::channel::<()>();
+    let (unblock_tx, unblock_rx) = mpsc::unbounded::<()>();
     let unblock_rx = Mutex::new(unblock_rx);
     let runtime: KsRuntime = Arc::new(TestRuntime {
         domain,

@@ -26,7 +26,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::{Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{bounded, Receiver, Sender};
+use tidb_goruntime::chan::{bounded, Receiver, Sender};
 use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
 use tidb_proto::backup::{CipherInfo, File, StorageBackend};
@@ -330,7 +330,7 @@ impl SnapFileImporter {
 
     /// Takes a token of `ch`, or `ctx`'s error.
     fn acquire(ctx: &Context, ch: &TokenCh) -> Result<()> {
-        crossbeam_channel::select! {
+        tidb_goruntime::select! {
             recv(ctx.done()) -> _ => Err(Arc::new(ctx.err().unwrap_or(tidb_gocontext::CtxError::Canceled))),
             recv(ch.take) -> _ => Ok(()),
         }

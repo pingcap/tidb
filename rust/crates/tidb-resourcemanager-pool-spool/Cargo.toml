@@ -16,7 +16,6 @@ tidb-resourcemanager-pool = { path = "../tidb-resourcemanager-pool" }
 tidb-resourcemanager-poolmanager = { path = "../tidb-resourcemanager-poolmanager" }
 tidb-resourcemanager-util = { path = "../tidb-resourcemanager-util" }
 tidb-resourcemanager = { path = "../tidb-resourcemanager" }
-crossbeam-channel = "0.5"
 prometheus = { version = "0.14", default-features = false }
 tracing = "0.1"
 

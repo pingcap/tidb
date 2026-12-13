@@ -931,7 +931,7 @@ mod tests {
         assert_eq!(built.registry.granted_roles(&account).len(), 2);
     }
 
-    use std::sync::mpsc;
+    use tidb_goruntime::chan as mpsc;
     use std::time::Instant;
 
     /// Go `json.Marshal(PrivilegeEvent)` and `decodePrivilegeEvent`: the
@@ -1001,7 +1001,7 @@ mod tests {
     fn a_reload_picks_up_a_new_user_a_new_grant_a_revoke_and_a_drop() {
         let registry = registry_from_cluster(&snapshot_with_users(vec![user("stale", "%", "", false, vec!["SELECT"])])).registry;
 
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::unbounded();
         let mut tick = 0u32;
         let mut reloader = PrivilegeReloader::spawn_with_reload(
             Duration::from_millis(5),
@@ -1043,7 +1043,7 @@ mod tests {
     #[test]
     fn a_nudge_runs_a_reload_pass_without_waiting_for_the_tick() {
         let registry = PrivilegeRegistry::bootstrapped_from(Vec::new());
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::unbounded();
         // An interval far longer than this test's patience: only a nudge can
         // make the pass happen in time, so a waker that did nothing would
         // fail here rather than pass slowly.
@@ -1093,7 +1093,7 @@ mod tests {
     #[test]
     fn dropping_the_reloader_stops_its_thread_promptly() {
         let registry = PrivilegeRegistry::bootstrapped_from(Vec::new());
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::unbounded();
         let reloader = PrivilegeReloader::spawn_with_reload(
             Duration::from_millis(5),
             publishing(registry, move || {
@@ -1144,7 +1144,7 @@ mod tests {
             tidb_mysql::SelectPriv
         ));
 
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::unbounded();
         let mut reloader = PrivilegeReloader::spawn_with_reload(
             Duration::from_millis(5),
             publishing(registry.clone(), move || {

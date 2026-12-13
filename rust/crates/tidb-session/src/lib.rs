@@ -3214,7 +3214,7 @@ impl Session {
 
     /// Go `dom.StatsHandle().DDL().DDLEventCh()` on this session's node.
     #[doc(hidden)]
-    pub fn stats_ddl_event_ch_for_test(&self) -> crossbeam_channel::Receiver<tidb_ddl_notifier::SchemaChangeEvent> {
+    pub fn stats_ddl_event_ch_for_test(&self) -> tidb_goruntime::chan::Receiver<tidb_ddl_notifier::SchemaChangeEvent> {
         self.node().stats_ddl_event_ch()
     }
 

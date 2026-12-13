@@ -354,7 +354,7 @@ mod tests {
 
     /// Serves `service` on a local port.
     fn serve_peer<S: tikvpb::tikv_server::Tikv>(service: S) -> (std::net::SocketAddr, ServedPeer) {
-        let (ready, receive) = std::sync::mpsc::channel();
+        let (ready, receive) = tidb_goruntime::chan::unbounded();
         let (stop, done) = tokio::sync::oneshot::channel();
         let worker = std::thread::spawn(move || {
             tokio::runtime::Builder::new_multi_thread()
@@ -2574,7 +2574,7 @@ mod tests {
             }
         }
         let service = Recorder(inner, captured.clone());
-        let (ready, receive) = std::sync::mpsc::channel();
+        let (ready, receive) = tidb_goruntime::chan::unbounded();
         let (stop, done) = tokio::sync::oneshot::channel();
         let worker = std::thread::spawn(move || {
             tokio::runtime::Builder::new_multi_thread()

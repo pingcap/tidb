@@ -644,7 +644,7 @@ fn test_alter_database_basic() {
 /// the statement's error.
 fn exec_with_timeout(tk: &mut TestKit, to: Duration, sql: &str) -> (bool, Option<tidb_terror::MysqlError>) {
     std::thread::scope(|scope| {
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = tidb_goruntime::chan::unbounded();
         scope.spawn(move || {
             let error = tk.exec(sql).err();
             let _ = done_tx.send(error);
@@ -887,7 +887,7 @@ fn test_tiflash_failure_progress_after_available() {
     let mut poll_tiflash_context = TiFlashManagementContext::new().unwrap();
     poll_tiflash_context.updating_progress_tables.push_back(AvailableTableID { id: meta.id, is_partition: false });
     let schemas = tk.info_schema();
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = tidb_goruntime::chan::unbounded();
     let wg = std::thread::spawn(move || {
         poll_available_table_progress(&schemas, &mut poll_tiflash_context);
         let _ = done_tx.send(());

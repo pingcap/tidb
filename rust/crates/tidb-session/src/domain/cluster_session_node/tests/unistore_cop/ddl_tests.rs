@@ -7172,7 +7172,7 @@ fn test_mdl_internal_session_read_only_does_not_block_ddl_and_validates_write() 
         assert_eq!(refused(&mut internal, sql), None, "{sql}");
     }
     for alter in ["alter table mysql.mdl_sys_ro add column b int", "alter table test.t_ro add column b int"] {
-        let (done_tx, done) = std::sync::mpsc::channel();
+        let (done_tx, done) = tidb_goruntime::chan::unbounded();
         let ddl_thread = std::thread::spawn(move || {
             let result = super::table_mode::refusal(&mut ddl, alter);
             let _ = done_tx.send(result);
@@ -7225,7 +7225,7 @@ fn test_mdl_internal_session_ddl_system_table_write_validated_at_commit() {
     }
     // No MDL is taken on DDL framework tables, so this DDL is not blocked by
     // the internal session.
-    let (done_tx, done) = std::sync::mpsc::channel();
+    let (done_tx, done) = tidb_goruntime::chan::unbounded();
     let ddl_thread = std::thread::spawn(move || {
         let _ = done_tx.send(super::table_mode::refusal(&mut ddl, "alter table mysql.tidb_ddl_history add column mdl_commit_col int"));
     });

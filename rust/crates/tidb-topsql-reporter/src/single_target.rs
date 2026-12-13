@@ -443,7 +443,7 @@ mod tests {
         tidb_topsql_state::disable_top_sql();
         let agent = MockAgent::default();
         let received = Arc::clone(&agent.received);
-        let (ready, address) = std::sync::mpsc::channel();
+        let (ready, address) = tidb_goruntime::chan::unbounded();
         std::thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().go_block_on(async move {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -500,7 +500,7 @@ mod tests {
     #[test]
     fn test_single_target_data_sink_recovers_send_panics() {
         let agent = MockAgent::default();
-        let (ready, address) = std::sync::mpsc::channel();
+        let (ready, address) = tidb_goruntime::chan::unbounded();
         std::thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().go_block_on(async move {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

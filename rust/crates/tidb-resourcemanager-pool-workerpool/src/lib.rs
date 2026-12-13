@@ -36,7 +36,7 @@ use tidb_resourcemanager_util::Component;
 /// Shared cancellable pipeline context.
 pub struct Context<E> {
     cancellation: Cancellation,
-    parent: Option<crossbeam_channel::Receiver<()>>,
+    parent: Option<tidb_goruntime::chan::Receiver<()>>,
     first_error: Mutex<Option<E>>,
 }
 
@@ -55,7 +55,7 @@ where
 
     /// Go `NewContext(ctx)` over a non-workerpool parent: the context also
     /// ends when `parent` disconnects (Go's parent `ctx.Done()`).
-    pub fn with_parent_receiver(parent: crossbeam_channel::Receiver<()>) -> Arc<Self> {
+    pub fn with_parent_receiver(parent: tidb_goruntime::chan::Receiver<()>) -> Arc<Self> {
         Arc::new(Self {
             cancellation: Cancellation::new(),
             parent: Some(parent),
@@ -65,14 +65,14 @@ where
 
     /// Go `ctx.Err() != nil`: this context or its parent ended.
     pub fn is_done(&self) -> bool {
-        let ended = |receiver: &crossbeam_channel::Receiver<()>| {
-            matches!(receiver.try_recv(), Err(crossbeam_channel::TryRecvError::Disconnected))
+        let ended = |receiver: &tidb_goruntime::chan::Receiver<()>| {
+            matches!(receiver.try_recv(), Err(tidb_goruntime::chan::TryRecvError::Disconnected))
         };
         ended(&self.cancellation.receiver()) || self.parent.as_ref().is_some_and(ended)
     }
 
     /// Go `ctx.Done()` of the parent context, `never` without one.
-    pub fn parent_done(&self) -> crossbeam_channel::Receiver<()> {
+    pub fn parent_done(&self) -> tidb_goruntime::chan::Receiver<()> {
         self.parent_cancelled()
     }
 
@@ -104,12 +104,12 @@ where
     }
 
     /// Returns a channel that becomes ready when this context is cancelled.
-    pub fn cancelled(&self) -> crossbeam_channel::Receiver<()> {
+    pub fn cancelled(&self) -> tidb_goruntime::chan::Receiver<()> {
         self.cancellation.receiver()
     }
 
-    fn parent_cancelled(&self) -> crossbeam_channel::Receiver<()> {
-        self.parent.clone().unwrap_or_else(crossbeam_channel::never)
+    fn parent_cancelled(&self) -> tidb_goruntime::chan::Receiver<()> {
+        self.parent.clone().unwrap_or_else(tidb_goruntime::chan::never)
     }
 }
 
@@ -338,7 +338,7 @@ where
         let sender = channel
             .sender()
             .unwrap_or_else(|| panic!("send on closed channel"));
-        crossbeam_channel::select! {
+        tidb_goruntime::select! {
             recv(runtime.local.receiver()) -> _ => {},
             recv(runtime.pipeline.cancelled()) -> _ => {},
             recv(runtime.pipeline.parent_cancelled()) -> _ => {},
@@ -390,7 +390,7 @@ where
                     wait: Arc::clone(&tune_wait),
                 };
                 let mut config = Some(config);
-                crossbeam_channel::select! {
+                tidb_goruntime::select! {
                     recv(runtime.local.receiver()) -> _ => {
                         tune_wait.finish();
                         break;
@@ -523,7 +523,7 @@ where
             let parent_cancelled = runtime.pipeline.parent_cancelled();
             let mut tune_wait = None;
             loop {
-                crossbeam_channel::select! {
+                tidb_goruntime::select! {
                     recv(task_receiver) -> task => {
                         let Ok(task) = task else { break };
                         running.fetch_add(1, Ordering::SeqCst);
@@ -535,7 +535,7 @@ where
                                 let sender = channel
                                     .sender()
                                     .unwrap_or_else(|| panic!("send on closed channel"));
-                                crossbeam_channel::select! {
+                                tidb_goruntime::select! {
                                     recv(local_cancelled) -> _ => {},
                                     recv(pipeline_cancelled) -> _ => {},
                                     recv(parent_cancelled) -> _ => {},
@@ -636,13 +636,13 @@ struct Cancellation {
 }
 
 struct CancellationInner {
-    sender: Mutex<Option<crossbeam_channel::Sender<()>>>,
-    receiver: crossbeam_channel::Receiver<()>,
+    sender: Mutex<Option<tidb_goruntime::chan::Sender<()>>>,
+    receiver: tidb_goruntime::chan::Receiver<()>,
 }
 
 impl Cancellation {
     fn new() -> Self {
-        let (sender, receiver) = crossbeam_channel::bounded(0);
+        let (sender, receiver) = tidb_goruntime::chan::bounded(0);
         Self {
             inner: Arc::new(CancellationInner {
                 sender: Mutex::new(Some(sender)),
@@ -659,7 +659,7 @@ impl Cancellation {
             .take();
     }
 
-    fn receiver(&self) -> crossbeam_channel::Receiver<()> {
+    fn receiver(&self) -> tidb_goruntime::chan::Receiver<()> {
         self.inner.receiver.clone()
     }
 }

@@ -4,7 +4,8 @@ use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
+use tidb_goruntime::chan as mpsc;
 use tidb_goruntime::sync::Mutex;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -107,7 +108,7 @@ struct Inner {
     oracle: Arc<dyn TimestampOracle>,
 }
 enum Update {
-    Save(mpsc::SyncSender<()>),
+    Save(mpsc::Sender<()>),
     Stop,
 }
 /// Go `CheckpointManager`. The updater serializes checkpoint writes; writers
@@ -156,7 +157,7 @@ impl CheckpointManager {
             storage,
             oracle,
         });
-        let (updater, rx) = mpsc::channel();
+        let (updater, rx) = mpsc::unbounded();
         let worker = inner.clone();
         let thread = std::thread::Builder::new()
             .name("ingest-checkpoint".into())
@@ -316,7 +317,7 @@ impl CheckpointManager {
                 "failpoint triggered so can't update checkpoint".into(),
             ));
         }
-        let (done, wait) = mpsc::sync_channel(0);
+        let (done, wait) = mpsc::bounded(0);
         self.updater
             .send(Update::Save(done))
             .map_err(|_| Error::Other("context canceled".into()))?;

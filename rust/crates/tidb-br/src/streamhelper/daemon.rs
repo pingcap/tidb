@@ -104,9 +104,9 @@ impl OwnerDaemon {
                     Field::new("daemon-id", Value::Str(self.daemon.name())),
                 ],
             );
-            let tick = crossbeam_channel::tick(self.tick_interval);
+            let tick = tidb_goruntime::chan::tick(self.tick_interval);
             loop {
-                crossbeam_channel::select! {
+                tidb_goruntime::select! {
                     recv(ctx.done()) -> _ => {
                         tidb_log::info(
                             "daemon loop exits",

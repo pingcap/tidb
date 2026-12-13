@@ -354,7 +354,7 @@ impl HashJoinSpill {
                 jobs.push((worker, owned_tables));
             }
 
-            let (result_tx, result_rx) = std::sync::mpsc::sync_channel(tables.len());
+            let (result_tx, result_rx) = tidb_goruntime::chan::bounded(tables.len());
             for (worker, mut owned_tables) in jobs {
                 let lane = Arc::clone(&self.lanes[worker]);
                 let selected = selected.clone();

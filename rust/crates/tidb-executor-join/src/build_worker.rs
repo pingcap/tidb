@@ -19,7 +19,8 @@
 //! A spill request drains admitted chunks before the
 //! coordinator borrows every worker's tables for parallel partition writes.
 
-use crossbeam_channel::{bounded, select_biased};
+use tidb_goruntime::chan::bounded;
+use tidb_goruntime::select_biased;
 use tidb_chunk::{chunk::Chunk, chunk_in_disk::DataInDiskByChunks};
 use tidb_codec::JoinKeyColumns;
 use tidb_datatype::FieldType;

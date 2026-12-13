@@ -20,7 +20,8 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
-use crossbeam_channel::{select, Sender};
+use tidb_goruntime::chan::Sender;
+use tidb_goruntime::select;
 use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
 use tidb_proto::backup::{self, BackupRequest, BackupResponse};
@@ -173,7 +174,7 @@ impl TimeoutRecv {
 /// Go `StartTimeoutRecv`.
 fn start_timeout_recv(ctx: &Context, timeout: Duration, store_id: u64) -> (Context, TimeoutRecv) {
     let (cctx, cancel) = Context::with_cancel_cause(ctx);
-    let (tx, rx) = crossbeam_channel::bounded::<()>(0);
+    let (tx, rx) = tidb_goruntime::chan::bounded::<()>(0);
     let parent = ctx.clone();
     let cancel_w = cancel.clone();
     let worker = std::thread::spawn(move || loop {
@@ -437,7 +438,7 @@ pub fn observe_store_changes_async(
                 )],
             );
         }
-        let tick = crossbeam_channel::tick(interval);
+        let tick = tidb_goruntime::chan::tick(interval);
         let notify = |p: BackupRetryPolicy| {
             select! {
                 recv(ctx.done()) -> _ => {}

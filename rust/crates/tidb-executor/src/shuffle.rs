@@ -29,7 +29,8 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use tidb_goruntime::goroutine::GoHandle;
 
-use crossbeam_channel::{bounded, select_biased, Receiver, Sender};
+use tidb_goruntime::chan::{bounded, Receiver, Sender};
+use tidb_goruntime::select_biased;
 
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::FieldType;
@@ -1434,7 +1435,7 @@ use tidb_charset::Collation;
             finish.clone(),
         );
         receiver.open().unwrap();
-        let (done, result) = std::sync::mpsc::channel();
+        let (done, result) = tidb_goruntime::chan::unbounded();
         let worker = std::thread::spawn(move || {
             let mut chunk = receiver.new_chunk();
             done.send(receiver.next(&mut chunk).map(|()| chunk.num_rows()))

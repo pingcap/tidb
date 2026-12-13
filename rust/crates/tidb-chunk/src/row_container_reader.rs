@@ -156,7 +156,8 @@ impl RowContainerReader {
 mod tests {
     use super::*;
     use crate::row_container::RowContainer;
-    use std::sync::{mpsc, Arc};
+    use std::sync::Arc;
+use tidb_goruntime::chan as mpsc;
     use std::time::Duration;
     use tidb_datatype::{FieldType, FieldTypeCode as C};
 
@@ -310,8 +311,8 @@ mod tests {
     fn a_live_reader_survives_a_concurrent_spill() {
         let (rc, all_rows) = insert_bytes_rows(16, 16);
         let reader_rc = rc.shallow_copy();
-        let (loaded_tx, loaded_rx) = mpsc::channel();
-        let (continue_tx, continue_rx) = mpsc::channel();
+        let (loaded_tx, loaded_rx) = mpsc::unbounded();
+        let (continue_tx, continue_rx) = mpsc::unbounded();
         let reader_thread = std::thread::spawn(move || {
             let mut reader = RowContainerReader::new(&reader_rc);
             let first = reader

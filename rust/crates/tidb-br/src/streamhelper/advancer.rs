@@ -356,9 +356,9 @@ impl CheckpointAdvancer {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             this.refresh_log_backup_flush_interval(&ctx);
-            let ticker = crossbeam_channel::tick(LOG_BACKUP_CONFIG_REFRESH_INTERVAL);
+            let ticker = tidb_goruntime::chan::tick(LOG_BACKUP_CONFIG_REFRESH_INTERVAL);
             loop {
-                crossbeam_channel::select! {
+                tidb_goruntime::select! {
                     recv(ctx.done()) -> _ => return,
                     recv(ticker) -> _ => this.refresh_log_backup_flush_interval(&ctx),
                 }
@@ -530,7 +530,7 @@ impl CheckpointAdvancer {
     }
 
     /// Go `consumeAllTask`: the events already queued.
-    fn consume_all_task(&self, ctx: &Context, ch: &crossbeam_channel::Receiver<TaskEvent>) -> Result<()> {
+    fn consume_all_task(&self, ctx: &Context, ch: &tidb_goruntime::chan::Receiver<TaskEvent>) -> Result<()> {
         loop {
             let Ok(e) = ch.try_recv() else { return Ok(()) };
             tidb_log::info("meet task event", &[Field::new("event", Value::Str(e.to_string()))]);
@@ -546,8 +546,8 @@ impl CheckpointAdvancer {
 
     /// Go `beginListenTaskChange`: the current tasks applied, and the
     /// channel of their changes.
-    fn begin_listen_task_change(&self, ctx: &Context) -> Result<crossbeam_channel::Receiver<TaskEvent>> {
-        let (tx, rx) = crossbeam_channel::bounded(1024);
+    fn begin_listen_task_change(&self, ctx: &Context) -> Result<tidb_goruntime::chan::Receiver<TaskEvent>> {
+        let (tx, rx) = tidb_goruntime::chan::bounded(1024);
         self.env.begin(ctx, tx)?;
         self.consume_all_task(ctx, &rx)?;
         Ok(rx)
@@ -575,7 +575,7 @@ impl CheckpointAdvancer {
         std::thread::spawn(move || {
             let category = || Field::new("category", Value::Str("log backup advancer".into()));
             loop {
-                crossbeam_channel::select! {
+                tidb_goruntime::select! {
                     recv(ctx.done()) -> _ => break,
                     recv(ch) -> e => {
                         let Ok(e) = e else {
@@ -736,7 +736,7 @@ impl CheckpointAdvancer {
         let this = Arc::clone(self);
         let ctx = ctx.clone();
         std::thread::spawn(move || loop {
-            crossbeam_channel::select! {
+            tidb_goruntime::select! {
                 recv(ctx.done()) -> _ => return,
                 recv(es) -> event => {
                     let Ok(event) = event else { return };

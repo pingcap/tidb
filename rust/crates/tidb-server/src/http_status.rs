@@ -450,7 +450,7 @@ fn traceevent_response(body: &str) -> axum::response::Response {
             tidb_log::Value::Str(serde_json::to_string(&config).unwrap_or_default()),
         )],
     );
-    let (events_tx, events_rx) = crossbeam_channel::bounded(256);
+    let (events_tx, events_rx) = tidb_goruntime::chan::bounded(256);
     let recorder = match tidb_traceevent::start_http_flight_recorder(events_tx, config) {
         Ok(recorder) => recorder,
         Err(error) => return http_error(400, &format!("validate config failed: {error}")),
@@ -470,7 +470,7 @@ fn traceevent_response(body: &str) -> axum::response::Response {
                         break;
                     }
                 }
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) if !chunks_tx.is_closed() => {}
+                Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) if !chunks_tx.is_closed() => {}
                 Err(_) => break,
             }
         }

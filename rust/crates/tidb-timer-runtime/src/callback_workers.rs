@@ -16,7 +16,7 @@ use std::sync::PoisonError;
 use tidb_goruntime::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Sender, bounded};
+use tidb_goruntime::chan::{Sender, bounded};
 
 use super::CallbackDone;
 

@@ -492,7 +492,7 @@ impl ActionOnExceed for SortAndSpillDiskAction {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
-    use std::sync::mpsc;
+    use tidb_goruntime::chan as mpsc;
     use tidb_goruntime::sync::Barrier;
     use std::time::{Duration, Instant};
 
@@ -624,7 +624,7 @@ mod tests {
         assert!(!rows.already_spilled());
         assert_eq!(rows.mem_tracker().bytes_consumed(), one_chunk_bytes);
 
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::unbounded();
         std::thread::spawn(move || {
             let result = rows.add(chunk);
             tx.send((rows, result)).unwrap();
@@ -690,7 +690,7 @@ mod tests {
 
         let later_action = Arc::clone(&action);
         let later_statement = Arc::clone(&statement);
-        let (done_tx, done_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::unbounded();
         let later = std::thread::spawn(move || {
             later_action.action(&later_statement);
             done_tx.send(()).unwrap();
@@ -806,7 +806,7 @@ mod tests {
         entered.wait();
 
         let reset_state = Arc::clone(&rows.inner);
-        let (reset_tx, reset_rx) = mpsc::channel();
+        let (reset_tx, reset_rx) = mpsc::unbounded();
         let reset_thread = std::thread::spawn(move || {
             rows.reset();
             reset_tx.send(rows).unwrap();
@@ -904,13 +904,13 @@ mod tests {
         let mut spill_handle = SortedRowContainer {
             inner: Arc::clone(&rows.inner),
         };
-        let (spill_tx, spill_rx) = mpsc::channel();
+        let (spill_tx, spill_rx) = mpsc::unbounded();
         std::thread::spawn(move || {
             spill_handle.spill_to_disk();
             spill_tx.send(()).unwrap();
         });
         started.wait();
-        let (close_tx, close_rx) = mpsc::channel();
+        let (close_tx, close_rx) = mpsc::unbounded();
         std::thread::spawn(move || {
             rows.close();
             close_tx.send(()).unwrap();
@@ -998,7 +998,7 @@ mod tests {
 
         // The following add is erroneous on purpose: it double-counts the
         // chunk's memory usage, which is exactly how the quota is crossed.
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::unbounded();
         std::thread::spawn(move || {
             let result = rc.add(chk);
             tx.send((rc, result)).unwrap();

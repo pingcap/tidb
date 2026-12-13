@@ -41,14 +41,14 @@ fn ctx_error(err: CtxError) -> MysqlError {
 /// closed.
 #[derive(Debug)]
 struct MaskingPolicyLoad {
-    done_tx: Mutex<Option<crossbeam_channel::Sender<()>>>,
-    done: crossbeam_channel::Receiver<()>,
+    done_tx: Mutex<Option<tidb_goruntime::chan::Sender<()>>>,
+    done: tidb_goruntime::chan::Receiver<()>,
     err: Mutex<Option<MysqlError>>,
 }
 
 impl MaskingPolicyLoad {
     fn new() -> Self {
-        let (done_tx, done) = crossbeam_channel::bounded(0);
+        let (done_tx, done) = tidb_goruntime::chan::bounded(0);
         Self {
             done_tx: Mutex::new(Some(done_tx)),
             done,
@@ -202,9 +202,9 @@ impl MaskingPolicyCache {
                 *deadline.get_or_insert_with(|| Instant::now() + MASKING_POLICY_LOAD_TIMEOUT);
             if let Some(load) = state.load.clone() {
                 drop(state);
-                let timer = crossbeam_channel::at(deadline);
+                let timer = tidb_goruntime::chan::at(deadline);
                 let ctx_done = ctx.done();
-                crossbeam_channel::select! {
+                tidb_goruntime::select! {
                     recv(load.done) -> _ => {}
                     recv(ctx_done) -> _ => {
                         return Err(ctx_error(ctx.err().unwrap_or(CtxError::Canceled)));
@@ -710,8 +710,8 @@ mod tests {
         const CALLERS: usize = 8;
         let first_err = MysqlError::unknown("first load failure");
         let second_err = MysqlError::unknown("second load failure");
-        let (started_tx, started) = crossbeam_channel::bounded::<()>(1);
-        let (release_tx, release) = crossbeam_channel::bounded::<()>(0);
+        let (started_tx, started) = tidb_goruntime::chan::bounded::<()>(1);
+        let (release_tx, release) = tidb_goruntime::chan::bounded::<()>(0);
         let calls = Arc::new(AtomicUsize::new(0));
         let cache = Arc::new({
             let calls = Arc::clone(&calls);
@@ -750,8 +750,8 @@ mod tests {
     #[test]
     fn test_masking_policy_loader_cancellation_not_shared_with_waiters() {
         let retry_err = MysqlError::unknown("retry load failure");
-        let (started_tx, started) = crossbeam_channel::bounded::<()>(1);
-        let (release_tx, release) = crossbeam_channel::bounded::<()>(0);
+        let (started_tx, started) = tidb_goruntime::chan::bounded::<()>(1);
+        let (release_tx, release) = tidb_goruntime::chan::bounded::<()>(0);
         let calls = Arc::new(AtomicUsize::new(0));
         let cache = Arc::new({
             let calls = Arc::clone(&calls);
@@ -946,8 +946,8 @@ mod snapshot_tests {
     fn test_masking_policy_concurrent_readers() {
         let calls = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&calls);
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (entered_tx, entered_rx) = tidb_goruntime::chan::unbounded();
+        let (release_tx, release_rx) = tidb_goruntime::chan::unbounded();
         let release_rx = Mutex::new(release_rx);
         let factory: MaskingPolicySessionFactory = Arc::new(move || {
             count.fetch_add(1, Ordering::SeqCst);

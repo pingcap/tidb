@@ -391,7 +391,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV2Executor<C> {
             let build_memory = memory.clone();
             let build_filter = filter.clone();
             let concurrency = plan.concurrency;
-            let (build_result_tx, build_result_rx) = std::sync::mpsc::sync_channel::<(
+            let (build_result_tx, build_result_rx) = tidb_goruntime::chan::bounded::<(
                 BuildState,
                 Box<dyn Executor>,
                 Result<usize, ExecError>,

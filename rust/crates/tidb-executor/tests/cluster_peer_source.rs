@@ -14,7 +14,8 @@
 
 //! Go simple.killRemoteConn and store/copr memory-table requests on the real wire.
 use prost::Message;
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
+use tidb_goruntime::chan as mpsc;
 use tidb_goruntime::sync::Mutex;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode, SessionTimeZone};
 use tidb_domain_serverinfo::serverinfo::ServerInfo;
@@ -96,7 +97,7 @@ impl Tikv for Service {
 fn cluster_peer_batch_kill_and_memory_scan_share_protocol_and_fleet() {
     let service = Service::default();
     let captured = service.0.clone();
-    let (ready, receive) = mpsc::channel();
+    let (ready, receive) = mpsc::unbounded();
     let (stop, done) = tokio::sync::oneshot::channel();
     let worker = std::thread::spawn(move || {
         tokio::runtime::Builder::new_current_thread()

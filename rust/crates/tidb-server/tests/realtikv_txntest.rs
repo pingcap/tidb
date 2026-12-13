@@ -1141,7 +1141,7 @@ fn test_select_lock_for_partition_table() {
     let sql = "select * from t use index(idx) where a = 1 and b = 1 order by a limit 1 for update";
     tk1.must_have_plan(sql, "IndexReader");
     tk1.must_exec(sql);
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let (tx, rx) = tidb_goruntime::chan::bounded(1);
     let worker = std::thread::spawn(move || {
         tk2.must_exec("use test");
         tk2.must_exec("begin");
@@ -1151,7 +1151,7 @@ fn test_select_lock_for_partition_table() {
     });
     assert!(!rx.recv().unwrap());
     std::thread::sleep(std::time::Duration::from_millis(10));
-    assert!(matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+    assert!(matches!(rx.try_recv(), Err(tidb_goruntime::chan::TryRecvError::Empty)));
     tk1.must_exec("commit");
     assert!(rx.recv().unwrap());
     worker.join().unwrap();
@@ -1354,7 +1354,7 @@ fn test_shared_lock_child_table_conflict() {
     tk2.must_exec("begin pessimistic");
     tk3.must_exec("begin pessimistic");
     tk1.must_exec("select * from parent where id in (1, 2) for update");
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = tidb_goruntime::chan::unbounded();
     let workers: Vec<_> = [(tk2, 1), (tk3, 2)].into_iter().map(|(mut tk, parent)| {
         let tx = tx.clone();
         std::thread::spawn(move || {
@@ -1931,7 +1931,7 @@ fn pessimistic_lock_view(store: &super::realtikvtest::RealTiKV, storage_wait_tab
     tk1.must_exec("select * from ordinary_lock_view where id=1 for update");
     tk2.must_exec("begin pessimistic");
     let txn = tk2.session().current_tso().value();
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = tidb_goruntime::chan::unbounded();
     let worker = std::thread::spawn(move || {
         let result = tk2.exec("select * from ordinary_lock_view where id=1 for update")
             .and_then(|_| tk2.exec("commit"));
@@ -1940,7 +1940,7 @@ fn pessimistic_lock_view(store: &super::realtikvtest::RealTiKV, storage_wait_tab
     let observed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            assert!(matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+            assert!(matches!(rx.try_recv(), Err(tidb_goruntime::chan::TryRecvError::Empty)),
                 "SELECT FOR UPDATE finished before the lock wait was observed");
             let rows = test_tk.must_query(&format!("select TRX_ID, SESSION_ID from INFORMATION_SCHEMA.DATA_LOCK_WAITS as l left join INFORMATION_SCHEMA.TIDB_TRX as trx on l.trx_id = trx.id where l.trx_id = {txn} and trx.session_id = {conn2}"));
             if !rows.is_empty() {
@@ -1993,7 +1993,7 @@ fn shared_lock_view(store: &super::realtikvtest::RealTiKV, storage_wait_table: b
             else { "insert into child values (2, 1)" });
         tk2.must_exec("begin pessimistic");
         let txn = tk2.session().current_tso().value();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = tidb_goruntime::chan::unbounded();
         let worker = std::thread::spawn(move || {
             let result = tk2.exec(if shared_waiter { "insert into child values (1, 1)" }
                 else { "select * from parent where id=1 for update" })
@@ -2005,7 +2005,7 @@ fn shared_lock_view(store: &super::realtikvtest::RealTiKV, storage_wait_table: b
             if storage_wait_table {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
                 loop {
-                    assert!(matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)), "insert finished early");
+                    assert!(matches!(rx.try_recv(), Err(tidb_goruntime::chan::TryRecvError::Empty)), "insert finished early");
                     let rows = test_tk.must_query(&format!("select TRX_ID, SESSION_ID from INFORMATION_SCHEMA.DATA_LOCK_WAITS as l left join INFORMATION_SCHEMA.TIDB_TRX as trx on l.trx_id = trx.id where l.trx_id = {txn} and trx.session_id = {conn2}"));
                     if !rows.is_empty() {
                         assert_eq!(rows, vec![vec![txn.to_string(), conn2.clone()]]);
@@ -2015,7 +2015,7 @@ fn shared_lock_view(store: &super::realtikvtest::RealTiKV, storage_wait_table: b
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
             } else {
-                assert!(matches!(rx.recv_timeout(std::time::Duration::from_millis(500)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)), "lock acquisition finished early");
+                assert!(matches!(rx.recv_timeout(std::time::Duration::from_millis(500)), Err(tidb_goruntime::chan::RecvTimeoutError::Timeout)), "lock acquisition finished early");
                 let waits = test_tk.must_query("select `key`, count(*) as `count` from INFORMATION_SCHEMA.DATA_LOCK_WAITS group by `key` order by `count` desc;");
                 if shared_waiter { assert_eq!(waits.len(), 1); assert_eq!(waits[0][1], "1"); }
                 else { assert!(!waits.is_empty()); }
@@ -2565,7 +2565,7 @@ fn test_check_txn_status_on_optimistic_txn_break_consistency() {
     for _ in 0..=1000 {
         prepare1.must_exec("update t set v = 10 where id = 1");
         let pause = tidb_failpoint::enable_for_test("tikvclient/beforePrewrite", "pause");
-        let (send, recv) = std::sync::mpsc::channel();
+        let (send, recv) = tidb_goruntime::chan::unbounded();
         let worker = std::thread::spawn(move || {
             prepare1.must_exec("update t set v = v + 1 where id = 1");
             assert!(send.send(prepare1).is_ok());
@@ -2618,13 +2618,13 @@ fn test_check_txn_status_on_optimistic_txn_break_consistency() {
             Err(tikv_client::Error::GrpcAPI(tonic::Status::unavailable("injected rpc error in onRPCFinishedHook")))
         })
     });
-    let (send, recv) = std::sync::mpsc::channel();
+    let (send, recv) = tidb_goruntime::chan::unbounded();
     let worker = std::thread::spawn(move || { send.send(tk1.exec_with_interceptor(interceptor, "commit")).unwrap(); });
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        assert!(matches!(recv.recv_timeout(Duration::from_millis(50)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+        assert!(matches!(recv.recv_timeout(Duration::from_millis(50)), Err(tidb_goruntime::chan::RecvTimeoutError::Timeout)));
         tk2.must_exec("update t set v = v + 1 where id = 2");
         tk2.must_exec("insert into t2 values (2, 11)");
-        assert!(matches!(recv.recv_timeout(Duration::from_millis(50)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+        assert!(matches!(recv.recv_timeout(Duration::from_millis(50)), Err(tidb_goruntime::chan::RecvTimeoutError::Timeout)));
     }));
     release.store(true, Ordering::SeqCst);
     let outcome = recv.recv_timeout(Duration::from_secs(1)).expect("commit did not resume");

@@ -840,7 +840,7 @@ pub const GLOBAL_REPLICA_SCOPE: &str = "global";
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
+    use tidb_goruntime::chan as mpsc;
     use std::time::Duration;
 
     use super::new_copr_request_limiter;
@@ -851,7 +851,7 @@ mod tests {
         assert!(limiter.try_acquire());
 
         let waiting = std::sync::Arc::clone(&limiter);
-        let (ready, done) = mpsc::channel();
+        let (ready, done) = mpsc::unbounded();
         let thread = std::thread::spawn(move || {
             let cancelled = waiting.acquire_blocking_with_context(|| false);
             ready.send(cancelled).expect("waiting thread is alive");

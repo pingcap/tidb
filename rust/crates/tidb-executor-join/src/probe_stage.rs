@@ -17,12 +17,13 @@
 //! The parent owns child Open/Close and the built table until this stage closes.
 
 use std::collections::VecDeque;
-use std::sync::mpsc::Receiver as CompletionReceiver;
+use tidb_goruntime::chan::Receiver as CompletionReceiver;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use tidb_goruntime::goroutine::GiveBack;
-use crossbeam_channel::{bounded, select_biased, Receiver, Sender, TryRecvError, TrySendError};
+use tidb_goruntime::chan::{bounded, Receiver, Sender, TryRecvError, TrySendError};
+use tidb_goruntime::select_biased;
 use tidb_chunk::chunk::Chunk;
 
 use super::probe_worker::{ProbeWorkerEvent, ProbeWorkerV2};
@@ -234,7 +235,7 @@ impl ProbeStage {
             .take()
             .ok_or_else(|| ExecError::internal("probe source missing for fetcher"))?;
         let (requests_tx, requests_rx) = bounded(concurrency);
-        let (completion_tx, completion_rx) = std::sync::mpsc::sync_channel(1);
+        let (completion_tx, completion_rx) = tidb_goruntime::chan::bounded(1);
         let closed = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
         let fetcher = ProbeFetcher {

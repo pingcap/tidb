@@ -33,7 +33,6 @@ tidb-distsql = { path = "../tidb-distsql" }
 tidb-expr = { path = "../tidb-expr" }
 tidb-proto = { path = "../tidb-proto" }
 tidb-gocontext = { path = "../tidb-gocontext" }
-crossbeam-channel = "0.5"
 
 [dev-dependencies]
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }

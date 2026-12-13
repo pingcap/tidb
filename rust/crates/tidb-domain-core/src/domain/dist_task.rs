@@ -36,7 +36,7 @@ fn str_field(name: &str, value: impl Into<String>) -> Field {
 /// The DXF framework loop Go's `do.wg` runs, with Go's `do.exit` and the
 /// executor manager's cancel (`do.cancelFns`).
 pub struct DistTaskLoop {
-    exit: Option<crossbeam_channel::Sender<()>>,
+    exit: Option<tidb_goruntime::chan::Sender<()>>,
     manager_cancel: CancelFunc,
     handle: Option<JoinHandle<()>>,
     metering: Option<MeteringLoop>,
@@ -200,7 +200,7 @@ impl Domain {
             // just log the error here.
             tidb_logutil::bg_logger().warn("init task executor manager meta failed", &[str_field("error", err.to_string())]);
         }
-        let (exit_tx, exit_rx) = crossbeam_channel::bounded::<()>(0);
+        let (exit_tx, exit_rx) = tidb_goruntime::chan::bounded::<()>(0);
         let domain = Arc::clone(self);
         let handle = tidb_worker_stack::sql_worker_thread("distTaskFrameworkLoop")
             .spawn(move || {
@@ -217,7 +217,7 @@ impl Domain {
     /// Go `distTaskFrameworkLoop`.
     fn dist_task_framework_loop(
         &self,
-        exit: &crossbeam_channel::Receiver<()>,
+        exit: &tidb_goruntime::chan::Receiver<()>,
         task_manager: Arc<TaskManager>,
         executor_manager: &Arc<tidb_dxf_taskexecutor::Manager>,
         server_id: &str,
@@ -263,9 +263,9 @@ impl Domain {
             }
         };
 
-        let ticker = crossbeam_channel::tick(Duration::from_secs(1));
+        let ticker = tidb_goruntime::chan::tick(Duration::from_secs(1));
         loop {
-            crossbeam_channel::select! {
+            tidb_goruntime::select! {
                 recv(exit) -> _ => {
                     stop_scheduler_mgr_if_needed(&scheduler_manager);
                     break;

@@ -7,7 +7,8 @@
 
 use std::sync::OnceLock;
 
-use crossbeam_channel::{Receiver, Sender, bounded, select_biased};
+use tidb_goruntime::chan::{Receiver, Sender, bounded};
+use tidb_goruntime::select_biased;
 use tidb_datatype::Datum;
 use tidb_gocontext::Context;
 use tidb_lightning_backend::EngineWriter;

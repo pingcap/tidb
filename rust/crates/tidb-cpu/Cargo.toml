@@ -23,7 +23,6 @@ intest = ["tidb-mathutil/intest"]
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-cgroup = { path = "../tidb-cgroup" }
 tidb-mathutil = { path = "../tidb-mathutil" }
-crossbeam-channel = "0.5"
 nix.workspace = true
 prometheus = { version = "0.14", default-features = false }
 tracing = "0.1"

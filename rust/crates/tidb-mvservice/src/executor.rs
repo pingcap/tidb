@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicI32, AtomicI64, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::{Condvar, Mutex, RwLock};
 
-use crossbeam_channel::{bounded, Receiver, Sender};
+use tidb_goruntime::chan::{bounded, Receiver, Sender};
 use tidb_log::{Field, Value};
 use tidb_logutil::bg_logger;
 
@@ -335,7 +335,7 @@ impl TaskExecutor {
                     in_backpressure_wait = true;
                 }
                 self.metrics.gauges.backpressure_blocked.fetch_add(1, Ordering::SeqCst);
-                crossbeam_channel::select! {
+                tidb_goruntime::select! {
                     recv(self.close_rx) -> _ => {}
                     recv(mvs_after(delay)) -> _ => {}
                 }
@@ -415,7 +415,7 @@ impl TaskExecutor {
             })
             .expect("spawn an MV service task");
 
-        crossbeam_channel::select! {
+        tidb_goruntime::select! {
             recv(done_rx) -> result => {
                 timer.stop();
                 self.metrics.gauges.running_count.fetch_sub(1, Ordering::SeqCst);

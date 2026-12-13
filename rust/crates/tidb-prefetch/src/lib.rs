@@ -26,7 +26,7 @@ use tidb_jemalloc as _;
 use std::io::{self, Cursor, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use tidb_goruntime::chan::{Receiver, Sender, bounded};
 use std::sync::Arc;
 use tidb_goruntime::sync::{Condvar, Mutex};
 use std::thread;
@@ -166,19 +166,19 @@ struct Job {
 // A live reader gets its own worker. Only idle workers count toward this
 // cache, so an undrained reader cannot delay another reader's startup.
 const MAX_IDLE_WORKERS: usize = 8;
-static IDLE_WORKERS: Mutex<Vec<SyncSender<Job>>> = Mutex::new(Vec::new());
+static IDLE_WORKERS: Mutex<Vec<Sender<Job>>> = Mutex::new(Vec::new());
 
 fn start(job: Job) {
     let idle = IDLE_WORKERS.lock().unwrap().pop();
     if let Some(idle) = idle {
         idle.send(job).expect("idle prefetch worker stopped");
     } else {
-        let (sender, receiver) = sync_channel(1);
+        let (sender, receiver) = bounded(1);
         thread::spawn(move || worker(job, &sender, &receiver));
     }
 }
 
-fn worker(mut job: Job, sender: &SyncSender<Job>, receiver: &Receiver<Job>) {
+fn worker(mut job: Job, sender: &Sender<Job>, receiver: &Receiver<Job>) {
     loop {
         let Job { run, exchange } = job;
         // A panicking source disconnects its reader without losing the
@@ -374,7 +374,8 @@ mod tests {
     use super::{PrefetchReader, new_reader};
     use std::io::{Cursor, ErrorKind, Read};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, mpsc};
+    use std::sync::Arc;
+use tidb_goruntime::chan as mpsc;
     use tidb_goruntime::sync::Mutex;
     use std::time::{Duration, Instant};
 
@@ -567,9 +568,9 @@ mod tests {
             }
         }
 
-        let (entered, entered_rx) = mpsc::channel();
-        let (unblock, unblock_rx) = mpsc::channel();
-        let (finished, finished_rx) = mpsc::channel();
+        let (entered, entered_rx) = mpsc::unbounded();
+        let (unblock, unblock_rx) = mpsc::unbounded();
+        let (finished, finished_rx) = mpsc::unbounded();
         let mut reader = new_reader(
             BlockingSource {
                 entered,
@@ -609,7 +610,7 @@ mod tests {
             }
         }
 
-        let (first_read, reported) = mpsc::channel();
+        let (first_read, reported) = mpsc::unbounded();
         let mut readers: Vec<_> = (0..12)
             .map(|index| {
                 let source = Source {

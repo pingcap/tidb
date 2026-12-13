@@ -690,9 +690,9 @@ impl Exec<'_> {
         let worker_cnt = self.worker_cnt.max(1) as usize;
         let mut stats = MergeRuntimeStats::new(worker_cnt as i64);
         let input_buf_size = (worker_cnt * 2).max(2);
-        let (input_tx, input_rx) = crossbeam_channel::bounded::<Chunk>(input_buf_size);
-        let (free_tx, free_rx) = crossbeam_channel::bounded::<Chunk>(input_buf_size);
-        let (result_tx, result_rx) = crossbeam_channel::bounded::<ChunkResult>(worker_cnt);
+        let (input_tx, input_rx) = tidb_goruntime::chan::bounded::<Chunk>(input_buf_size);
+        let (free_tx, free_rx) = tidb_goruntime::chan::bounded::<Chunk>(input_buf_size);
+        let (result_tx, result_rx) = tidb_goruntime::chan::bounded::<ChunkResult>(worker_cnt);
         for _ in 0..input_buf_size {
             free_tx.send(self.child.new_first_chunk()).expect("the free list has room");
         }

@@ -16,7 +16,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::thread::JoinHandle;
 
-use crossbeam_channel::select;
+use tidb_goruntime::select;
 
 use crate::{
     operator::display_type_name, AsyncOperator, Context, Operator, OperatorError,

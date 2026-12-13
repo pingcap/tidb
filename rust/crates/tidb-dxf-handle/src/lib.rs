@@ -40,8 +40,8 @@ pub static CHECK_TASK_FINISH_INTERVAL: RwLock<Duration> = RwLock::new(Duration::
 
 /// Go `TaskChangedCh`: speeds up task scheduling, such as when a task is
 /// submitted on the node of the scheduler manager.
-pub static TASK_CHANGED_CH: LazyLock<(crossbeam_channel::Sender<()>, crossbeam_channel::Receiver<()>)> =
-    LazyLock::new(|| crossbeam_channel::bounded(1));
+pub static TASK_CHANGED_CH: LazyLock<(tidb_goruntime::chan::Sender<()>, tidb_goruntime::chan::Receiver<()>)> =
+    LazyLock::new(|| tidb_goruntime::chan::bounded(1));
 
 /// Go `DXFLogCategory`: the log category of DXF's sampled logs.
 pub const DXF_LOG_CATEGORY: &str = "dxf";
@@ -243,7 +243,7 @@ pub fn wait_task_done_by_key(ctx: &Context, task_key: &str) -> Result<()> {
 pub fn wait_task(ctx: &Context, id: i64, match_fn: impl Fn(&TaskBase) -> bool) -> Result<TaskBase> {
     let task_manager = get_dxf_svc_task_mgr()?;
     let interval = *CHECK_TASK_FINISH_INTERVAL.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let ticker = crossbeam_channel::tick(interval);
+    let ticker = tidb_goruntime::chan::tick(interval);
     let sample_logger = tidb_logutil::sample_logger_factory(
         SAMPLE_LOG_TICK,
         SAMPLE_LOG_FIRST,
@@ -254,7 +254,7 @@ pub fn wait_task(ctx: &Context, id: i64, match_fn: impl Fn(&TaskBase) -> bool) -
     )();
     let done = ctx.done();
     loop {
-        crossbeam_channel::select! {
+        tidb_goruntime::select! {
             recv(done) -> _ => return Err(HandleError::Context(ctx.err().unwrap_or(CtxError::Canceled))),
             recv(ticker) -> _ => {
                 let task = match task_manager.get_task_base_by_id_with_history(ctx, id) {

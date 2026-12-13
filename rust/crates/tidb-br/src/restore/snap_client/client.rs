@@ -418,7 +418,7 @@ pub fn set_speed_limit_callbacks(
     pool: WorkerPool,
     rate_limit: u64,
 ) -> (ImporterCallback, ImporterCallback) {
-    let (stop_tx, stop_rx) = crossbeam_channel::bounded::<()>(0);
+    let (stop_tx, stop_rx) = tidb_goruntime::chan::bounded::<()>(0);
     let worker: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::default();
     let (ctx1, pd1, pool1, worker1) = (
         ctx.clone(),
@@ -431,9 +431,9 @@ pub fn set_speed_limit_callbacks(
             .map_err(|e| errors::annotate(e, "failed to set download speed limit"))?;
         let refresher = SpeedLimitSetter::of(importer);
         let handle = std::thread::spawn(move || {
-            let ticker = crossbeam_channel::tick(Duration::from_secs(180));
+            let ticker = tidb_goruntime::chan::tick(Duration::from_secs(180));
             loop {
-                crossbeam_channel::select! {
+                tidb_goruntime::select! {
                     recv(ctx1.done()) -> _ => return,
                     recv(stop_rx) -> _ => return,
                     recv(ticker) -> _ => {

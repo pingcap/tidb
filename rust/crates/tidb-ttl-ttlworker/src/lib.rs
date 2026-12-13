@@ -18,9 +18,9 @@
 //!
 //! # Concurrency
 //!
-//! Go's goroutines are threads, its channels `crossbeam_channel` channels
+//! Go's goroutines are threads, its channels `tidb_goruntime::chan` channels
 //! (an unbuffered `chan` is a zero-capacity channel, a closed one a
-//! disconnected one) and its `select` is `crossbeam_channel::select!`.
+//! disconnected one) and its `select` is `tidb_goruntime::select!`.
 //! `context.Context` is [`tidb_ttl_client::context::Context`]; Go threads
 //! the phase tracer through the context, Rust passes it as
 //! `Option<&PhaseTracer>`.

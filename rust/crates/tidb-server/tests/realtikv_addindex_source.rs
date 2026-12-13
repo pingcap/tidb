@@ -219,7 +219,7 @@ fn test_add_index_dist_cancel() {
     drop(update_job);
 
     // test cancel is timely
-    let (enter_tx, enter) = std::sync::mpsc::sync_channel::<()>(1);
+    let (enter_tx, enter) = tidb_goruntime::chan::bounded::<()>(1);
     let _hook = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/beforeExecuteRegionJob",
         move |arg| {
@@ -377,7 +377,7 @@ fn test_add_index_dist_pause_and_resume() {
         assert_eq!(row.len(), 1);
         row[0][0].clone()
     };
-    let (sync_tx, sync_rx) = crossbeam_channel::bounded::<()>(0);
+    let (sync_tx, sync_rx) = tidb_goruntime::chan::bounded::<()>(0);
     let counter = std::sync::atomic::AtomicI32::new(0);
     let finish = {
         let tk1 = std::sync::Arc::clone(&tk1);
@@ -491,7 +491,7 @@ fn test_add_index_schedule_away() {
     };
     // Do not balance subtasks automatically.
     let _no_slots = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/dxf/framework/scheduler/mockNoEnoughSlots", "return");
-    let (after_cancel_tx, after_cancel) = std::sync::mpsc::sync_channel::<()>(1);
+    let (after_cancel_tx, after_cancel) = tidb_goruntime::chan::bounded::<()>(1);
     // Capture the cancel operation from checkBalanceLoop.
     let _after_cancel = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/afterCancelSubtaskExec",
@@ -562,7 +562,7 @@ fn test_add_index_schedule_away() {
 fn test_add_index_dist_clean_up_block() {
     let restore = tidb_dxf::set_max_concurrent_task_for_test(1);
     let _num_cpu = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/util/cpu/mockNumCpu", "return(1)");
-    let (ch_tx, ch) = crossbeam_channel::bounded::<()>(0);
+    let (ch_tx, ch) = tidb_goruntime::chan::bounded::<()>(0);
     let _clean_up = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/dxf/framework/scheduler/doCleanupTask",
         move |_| {

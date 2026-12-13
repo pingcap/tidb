@@ -19,7 +19,7 @@
 //! session context holds them erased; these are their typed reads.
 
 use std::collections::HashMap;
-use std::sync::mpsc::Receiver;
+use tidb_goruntime::chan::Receiver;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 

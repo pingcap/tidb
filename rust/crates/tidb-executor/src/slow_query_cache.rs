@@ -27,7 +27,8 @@ use std::sync::{Arc, LazyLock, PoisonError};
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
-use crossbeam_channel::{bounded, select, Receiver, Sender, TryRecvError};
+use tidb_goruntime::chan::{bounded, Receiver, Sender, TryRecvError};
+use tidb_goruntime::select;
 
 /// Go `slowQueryCacheCapacity`: the number of entries retained by the cache.
 /// The backing array is allocated when the cache is initialized. The slice

@@ -27,9 +27,9 @@ const DEFAULT_REPORT_TICKER_INTERVAL: Duration =
 static REPORT_TICKER_INTERVAL: Mutex<Duration> = Mutex::new(DEFAULT_REPORT_TICKER_INTERVAL);
 
 /// Go `newReportTicker`.
-pub(crate) fn new_report_ticker() -> crossbeam_channel::Receiver<Instant> {
+pub(crate) fn new_report_ticker() -> tidb_goruntime::chan::Receiver<Instant> {
     let interval = *REPORT_TICKER_INTERVAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    crossbeam_channel::tick(interval)
+    tidb_goruntime::chan::tick(interval)
 }
 
 /// Go `SetReportTickerIntervalSecondsForTest` overrides report ticker

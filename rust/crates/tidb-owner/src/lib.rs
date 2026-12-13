@@ -232,7 +232,7 @@ pub trait OwnerWatch: Send {
 }
 
 struct EtcdOwnerWatch {
-    events: std::sync::mpsc::Receiver<bool>,
+    events: tidb_goruntime::chan::Receiver<bool>,
     _watcher: EtcdWatcher,
 }
 
@@ -240,8 +240,8 @@ impl OwnerWatch for EtcdOwnerWatch {
     fn wait_deleted(&mut self, timeout: Duration) -> Result<bool, String> {
         match self.events.recv_timeout(timeout) {
             Ok(deleted) => Ok(deleted),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(false),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) => Ok(false),
+            Err(tidb_goruntime::chan::RecvTimeoutError::Disconnected) => {
                 Err("watcher is closed".to_owned())
             }
         }
@@ -308,7 +308,7 @@ impl OwnerStore for EtcdClient {
     }
 
     fn watch(&self, key: &[u8], start_revision: i64) -> Result<Box<dyn OwnerWatch>, String> {
-        let (sender, events) = std::sync::mpsc::channel();
+        let (sender, events) = tidb_goruntime::chan::unbounded();
         let watcher = self
             .watch_key(key.to_vec(), start_revision, move |event| {
                 if event.deleted {

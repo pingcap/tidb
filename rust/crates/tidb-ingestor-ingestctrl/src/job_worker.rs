@@ -393,8 +393,8 @@ mod tests {
             };
             let tracker = JobTracker::default();
             let generating = tracker.acquire();
-            let (sender, jobs) = crossbeam_channel::bounded(0);
-            let (output, completed) = crossbeam_channel::bounded(0);
+            let (sender, jobs) = tidb_goruntime::chan::bounded(0);
+            let (output, completed) = tidb_goruntime::chan::bounded(0);
             let unused = |_: &Context, _: &mut RegionJob<'_>| -> Result<TiKVWriteResult> {
                 panic!("failpoint must bypass writes")
             };
@@ -416,17 +416,17 @@ mod tests {
                     let worker = &worker;
                     let fail = &fail;
                     scope.spawn(move || loop {
-                        let job = crossbeam_channel::select! { recv(ctx.done()) -> _ => return, recv(jobs) -> result => match result { Ok(job) => job,Err(_) => return } };
-                        if let Err(error) = worker.handle_task(job,&mut |job| { crossbeam_channel::select! { recv(ctx.done()) -> _ => {},send(output,job) -> _ => {} } }) { fail(error);return; }
+                        let job = tidb_goruntime::select! { recv(ctx.done()) -> _ => return, recv(jobs) -> result => match result { Ok(job) => job,Err(_) => return } };
+                        if let Err(error) = worker.handle_task(job,&mut |job| { tidb_goruntime::select! { recv(ctx.done()) -> _ => {},send(output,job) -> _ => {} } }) { fail(error);return; }
                     });
                 }
                 scope.spawn(|| { for index in 0..4 {
                     let mut job = RegionJob::new(region(),None,vec![],vec![],0,0);job.completion = Some(tracker.acquire());
-                    crossbeam_channel::select! { recv(ctx.done()) -> _ => break,send(sender,job) -> _ => {} }
+                    tidb_goruntime::select! { recv(ctx.done()) -> _ => break,send(sender,job) -> _ => {} }
                     if case == 2 && index == 2 { fail(Error::Other("generator error".into()));break; }
                 } drop(generating); });
                 scope.spawn(|| { for index in 0..4 {
-                    crossbeam_channel::select! { recv(ctx.done()) -> _ => return,recv(completed) -> result => drop(result.unwrap()) }
+                    tidb_goruntime::select! { recv(ctx.done()) -> _ => return,recv(completed) -> result => drop(result.unwrap()) }
                     if case == 1 && index == 2 { fail(Error::Other("drainer error".into()));return; }
                 } });
                 tracker.wait(&ctx);

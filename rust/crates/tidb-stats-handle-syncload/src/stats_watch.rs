@@ -1005,7 +1005,7 @@ fn run_one_stats_reload_pass(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
+    use tidb_goruntime::chan as mpsc;
     use std::time::Instant;
 
     use tidb_stats::histogram::Histogram;
@@ -1019,7 +1019,7 @@ mod tests {
         for fail in [false, true] {
             let shared = Arc::new(SharedStats::new(Default::default()).unwrap());
             let observed = Arc::clone(&shared);
-            let (sampled, samples) = mpsc::channel();
+            let (sampled, samples) = mpsc::unbounded();
             let (mut async_loader, init) = AsyncStatsLoader::spawn_waiting_for_init(
                 Duration::from_millis(1),
                 Box::new(move || {
@@ -1027,8 +1027,8 @@ mod tests {
                 }),
             )
             .unwrap();
-            let (entered, entry) = mpsc::channel();
-            let (release, blocked) = mpsc::channel();
+            let (entered, entry) = mpsc::unbounded();
+            let (release, blocked) = mpsc::unbounded();
             let mut reloader = StatsReloader::spawn_with_initial_pass_notify(
                 shared,
                 Duration::from_secs(3600),
@@ -1535,7 +1535,7 @@ mod tests {
 
     #[test]
     fn async_histogram_loading_has_an_independent_ticker_and_shutdown() {
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::unbounded();
         let (mut loader, init) = AsyncStatsLoader::spawn_waiting_for_init(
             Duration::from_millis(5),
             Box::new(move || {
@@ -1556,7 +1556,7 @@ mod tests {
 
     #[test]
     fn async_histogram_ticker_retains_one_tick_while_init_is_running() {
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::unbounded();
         let (mut loader, init) = AsyncStatsLoader::spawn_waiting_for_init(
             Duration::from_millis(5),
             Box::new(move || {
@@ -1580,7 +1580,7 @@ mod tests {
         let previous_quota = tidb_vardef::STATS_CACHE_MEM_QUOTA
             .swap(1024 * 1024, std::sync::atomic::Ordering::SeqCst);
         let shared = Arc::new(shared_stats(StatsSnapshot::new()));
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::unbounded();
         let mut reloader = StatsReloader::spawn_with_initial_pass(
             Arc::clone(&shared),
             Duration::from_secs(60),
@@ -1600,7 +1600,7 @@ mod tests {
     #[test]
     fn the_thread_publishes_only_when_a_version_moves_and_stops_promptly_on_shutdown() {
         let shared = Arc::new(shared_stats(StatsSnapshot::from([loaded_at(1, 1)])));
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::unbounded();
         let mut version = 1u64;
         let mut reloader = StatsReloader::spawn(
             Arc::clone(&shared),
@@ -1691,7 +1691,7 @@ mod tests {
     #[test]
     fn dropping_the_reloader_stops_its_thread() {
         let shared = Arc::new(shared_stats(StatsSnapshot::new()));
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::unbounded();
         let reloader = StatsReloader::spawn(
             Arc::clone(&shared),
             Duration::from_millis(5),

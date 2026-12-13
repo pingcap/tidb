@@ -38,7 +38,8 @@
 //! `util.InternalHTTPClient`.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
+use tidb_goruntime::chan as mpsc;
 use tidb_goruntime::sync::Mutex;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -451,7 +452,7 @@ pub struct TiFlashReplicaPoller {
 
 impl TiFlashReplicaPoller {
     fn start(mut poll: impl FnMut() + Send + 'static) -> Self {
-        let (stop, stopped) = mpsc::channel();
+        let (stop, stopped) = mpsc::unbounded();
         let worker = std::thread::Builder::new()
             .name("tiflash-replica-poll".to_owned())
             .spawn(move || {
@@ -1284,7 +1285,7 @@ mod tests {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap().to_string();
             listener.set_nonblocking(true).unwrap();
-            let (stop, stopped) = mpsc::channel();
+            let (stop, stopped) = mpsc::unbounded();
             let requests = Arc::new(Mutex::new(Vec::new()));
             let recorded = requests.clone();
             let worker = std::thread::spawn(move || loop {
@@ -1817,9 +1818,9 @@ mod tests {
 
     #[test]
     fn shutdown_joins_the_current_pass_before_releasing_its_capabilities() {
-        let (started, running) = mpsc::channel();
-        let (release, blocked) = mpsc::channel();
-        let (finished, done) = mpsc::channel();
+        let (started, running) = mpsc::unbounded();
+        let (release, blocked) = mpsc::unbounded();
+        let (finished, done) = mpsc::unbounded();
         let capability = Arc::new(());
         let retained = Arc::downgrade(&capability);
         set_poll_tiflash_interval(Duration::from_millis(1));

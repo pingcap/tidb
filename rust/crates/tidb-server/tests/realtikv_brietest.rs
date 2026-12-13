@@ -202,7 +202,7 @@ fn test_cancel() {
     let store = realtikv!();
     let mut tk = store.new_tk();
     tk.must_exec("use test;");
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = tidb_goruntime::chan::unbounded();
     let mut background = store.new_tk();
     std::thread::scope(|scope| {
         scope.spawn(move || {

@@ -18,7 +18,8 @@
 
 use tidb_domain_serverinfo::serverinfo_syncer::{EtcdOps, Syncer};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
+use tidb_goruntime::chan as mpsc;
 use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 use tidb_globalconn::{MAX_SERVER_ID32, MAX_SERVER_ID64};
@@ -281,7 +282,7 @@ impl ServerIdKeeper {
                 thread: None,
             });
         }
-        let (send, receive) = mpsc::channel();
+        let (send, receive) = mpsc::unbounded();
         let mut state = LeaseState {
             authority,
             lease: None,
@@ -484,7 +485,7 @@ mod tests {
         owner.set_connection_killer(Some(Arc::new(move || {
             observed.fetch_add(1, Ordering::SeqCst);
         })));
-        let (_send, receive) = mpsc::channel();
+        let (_send, receive) = mpsc::unbounded();
         let mut state = LeaseState {
             authority: owner.clone(),
             lease: None,
@@ -523,7 +524,7 @@ mod tests {
     {
         let etcd = Arc::new(Etcd::default());
         let (owner, syncer) = fixture(&etcd, "transient");
-        let (send, receive) = mpsc::channel();
+        let (send, receive) = mpsc::unbounded();
         let now = Instant::now();
         let mut state = LeaseState {
             authority: owner.clone(),

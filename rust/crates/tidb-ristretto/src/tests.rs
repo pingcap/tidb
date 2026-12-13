@@ -481,7 +481,7 @@ fn close_drains_operations_and_declines_new_lookups() {
     assert!(c.set(&1, 1, 1));
     c.wait();
     let operation = c.core.operation().unwrap();
-    let (closed, done) = std::sync::mpsc::channel();
+    let (closed, done) = tidb_goruntime::chan::unbounded();
     thread::scope(|scope| {
         scope.spawn(|| {
             c.close();

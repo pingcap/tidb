@@ -113,7 +113,7 @@ struct ObserverLifecycle {
 }
 
 struct ObserverThread {
-    stop: crossbeam_channel::Sender<()>,
+    stop: tidb_goruntime::chan::Sender<()>,
     thread: JoinHandle<()>,
 }
 
@@ -146,7 +146,7 @@ impl Observer {
             tracing::error!(%error, "GetCgroupCPU");
             return;
         }
-        let (stop, receiver) = crossbeam_channel::bounded(1);
+        let (stop, receiver) = tidb_goruntime::chan::bounded(1);
         let keepalive = stop.clone();
         let observation = Arc::clone(&self.observation);
         let mut state = self
@@ -190,13 +190,13 @@ impl Observer {
 }
 
 fn observe_loop(
-    stop: crossbeam_channel::Receiver<()>,
-    _keepalive: crossbeam_channel::Sender<()>,
+    stop: tidb_goruntime::chan::Receiver<()>,
+    _keepalive: tidb_goruntime::chan::Sender<()>,
     observation: Arc<Mutex<Observation>>,
 ) {
-    let ticker = crossbeam_channel::tick(OBSERVE_INTERVAL);
+    let ticker = tidb_goruntime::chan::tick(OBSERVE_INTERVAL);
     loop {
-        crossbeam_channel::select! {
+        tidb_goruntime::select! {
             recv(stop) -> _ => return,
             recv(ticker) -> _ => {
                 let mut observer = observation

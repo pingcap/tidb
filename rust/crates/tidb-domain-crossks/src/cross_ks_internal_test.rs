@@ -281,7 +281,7 @@ fn test_runtime_handle_manager_close_closes_all_entries_regardless_of_idle_timeo
 fn test_gc_loop_exits_when_context_cancelled() {
     let manager = Arc::new(TestManager::new("SYSTEM".into()));
     let (ctx, cancel) = Context::with_cancel(&Context::default());
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = tidb_goruntime::chan::unbounded();
     let worker = std::thread::spawn(move || {
         manager.run_system_ks_gc_loop(&ctx);
         tx.send(()).unwrap();
@@ -354,8 +354,8 @@ fn test_eager_runtime_release() {
     let ks = "ks-release-shutdown";
     let (manager, session) = new_runtime_handle_test_manager(ks);
     let handle = manager.acquire(ks, "job-check", unused).unwrap();
-    let (closing_tx, closing_rx) = crossbeam_channel::unbounded::<()>();
-    let (finish_tx, finish_rx) = crossbeam_channel::unbounded::<()>();
+    let (closing_tx, closing_rx) = tidb_goruntime::chan::unbounded::<()>();
+    let (finish_tx, finish_rx) = tidb_goruntime::chan::unbounded::<()>();
     let finish_rx = Mutex::new(finish_rx);
     let weak = Arc::downgrade(&manager);
     let closing_tx = Mutex::new(closing_tx);
@@ -365,7 +365,7 @@ fn test_eager_runtime_release() {
         closing_tx.lock().unwrap().send(()).unwrap();
         let _ = finish_rx.lock().unwrap().recv();
     }));
-    let (waits_tx, waits_rx) = crossbeam_channel::unbounded::<()>();
+    let (waits_tx, waits_rx) = tidb_goruntime::chan::unbounded::<()>();
     let waits_tx = Mutex::new(waits_tx);
     let _wait_hook = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/domain/crossks/beforeRuntimeCloseWait",
@@ -407,9 +407,9 @@ fn test_runtime_shutdown_during_initialization() {
         let ks = "ks-shutdown-initializing";
         let manager = Arc::new(TestManager::new("SYSTEM".into()));
         let runtime = TestSessionManager::new(ks);
-        let (initializing_tx, initializing_rx) = crossbeam_channel::unbounded::<()>();
-        let (finish_tx, finish_rx) = crossbeam_channel::unbounded::<()>();
-        let (waits_tx, waits_rx) = crossbeam_channel::unbounded::<()>();
+        let (initializing_tx, initializing_rx) = tidb_goruntime::chan::unbounded::<()>();
+        let (finish_tx, finish_rx) = tidb_goruntime::chan::unbounded::<()>();
+        let (waits_tx, waits_rx) = tidb_goruntime::chan::unbounded::<()>();
         let waits_tx = Mutex::new(waits_tx);
         let _wait_hook = tidb_failpoint::enable_call_for_test(
             "github.com/pingcap/tidb/pkg/domain/crossks/beforeRuntimeCloseWait",
@@ -464,8 +464,8 @@ fn test_runtime_keyspaces_progress_independently() {
         return;
     }
     let manager = Arc::new(TestManager::new("SYSTEM".into()));
-    let (initializing_tx, initializing_rx) = crossbeam_channel::unbounded::<()>();
-    let (finish_tx, finish_rx) = crossbeam_channel::unbounded::<()>();
+    let (initializing_tx, initializing_rx) = tidb_goruntime::chan::unbounded::<()>();
+    let (finish_tx, finish_rx) = tidb_goruntime::chan::unbounded::<()>();
     std::thread::scope(|scope| {
         // Go `defer unblock()`: a failed assertion unwinds this drop and frees the workers.
         let finish_tx = finish_tx;
@@ -497,9 +497,9 @@ fn test_runtime_initialization_failure_wakes_waiters() {
     }
     let ks = "ks-init-failure";
     let manager = Arc::new(TestManager::new("SYSTEM".into()));
-    let (initializing_tx, initializing_rx) = crossbeam_channel::unbounded::<()>();
-    let (finish_tx, finish_rx) = crossbeam_channel::unbounded::<()>();
-    let (waits_tx, waits_rx) = crossbeam_channel::unbounded::<()>();
+    let (initializing_tx, initializing_rx) = tidb_goruntime::chan::unbounded::<()>();
+    let (finish_tx, finish_rx) = tidb_goruntime::chan::unbounded::<()>();
+    let (waits_tx, waits_rx) = tidb_goruntime::chan::unbounded::<()>();
     let waits_tx = Mutex::new(waits_tx);
     let _wait_hook = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/domain/crossks/beforeRuntimeEntryWait",
@@ -545,8 +545,8 @@ fn test_runtime_retires_before_store_close() {
         let ks = "ks-retiring";
         let (manager, session) = new_runtime_handle_test_manager(ks);
         let handle = manager.acquire(ks, "holder", unused).unwrap();
-        let (closing_tx, closing_rx) = crossbeam_channel::unbounded::<()>();
-        let (finish_tx, finish_rx) = crossbeam_channel::unbounded::<()>();
+        let (closing_tx, closing_rx) = tidb_goruntime::chan::unbounded::<()>();
+        let (finish_tx, finish_rx) = tidb_goruntime::chan::unbounded::<()>();
         let store_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         {
             let store_closed = Arc::clone(&store_closed);
@@ -556,7 +556,7 @@ fn test_runtime_retires_before_store_close() {
                 store_closed.store(true, Ordering::SeqCst);
             }));
         }
-        let (lookup_tx, lookup_rx) = crossbeam_channel::unbounded::<()>();
+        let (lookup_tx, lookup_rx) = tidb_goruntime::chan::unbounded::<()>();
         let _wait_hook = tidb_failpoint::enable_call_for_test(
             "github.com/pingcap/tidb/pkg/domain/crossks/beforeRuntimeEntryWait",
             move |_: &mut dyn std::any::Any| {
@@ -692,9 +692,9 @@ fn test_runtime_initialization_isolation() {
     for creator_canceled in [true, false] {
         let (manager, _session) = new_runtime_handle_test_manager("ready");
         let (creator_ctx, cancel_creator) = Context::with_cancel(&Context::background());
-        let (started_tx, started_rx) = crossbeam_channel::unbounded::<()>();
-        let (finish_tx, finish_rx) = crossbeam_channel::unbounded::<()>();
-        let (waits_tx, waits_rx) = crossbeam_channel::unbounded::<()>();
+        let (started_tx, started_rx) = tidb_goruntime::chan::unbounded::<()>();
+        let (finish_tx, finish_rx) = tidb_goruntime::chan::unbounded::<()>();
+        let (waits_tx, waits_rx) = tidb_goruntime::chan::unbounded::<()>();
         let _wait_hook = tidb_failpoint::enable_call_for_test(
             "github.com/pingcap/tidb/pkg/domain/crossks/beforeRuntimeEntryWait",
             move |_: &mut dyn std::any::Any| {

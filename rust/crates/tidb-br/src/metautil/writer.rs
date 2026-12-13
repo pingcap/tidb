@@ -4,7 +4,8 @@
 use super::Storage;
 use prost::Message;
 use sha2::{Digest, Sha256};
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
+use tidb_goruntime::chan as mpsc;
 use tidb_goruntime::sync::Mutex;
 use std::thread::JoinHandle;
 use tidb_gocontext::Context;
@@ -234,7 +235,7 @@ impl WriterState {
 /// Go `MetaWriter`: one bounded worker per operation phase.
 pub struct MetaWriter {
     state: Arc<Mutex<WriterState>>,
-    sender: Option<mpsc::SyncSender<MetaItem>>,
+    sender: Option<mpsc::Sender<MetaItem>>,
     worker: Option<JoinHandle<()>>,
 }
 impl MetaWriter {
@@ -282,7 +283,7 @@ impl MetaWriter {
             self.worker.is_none(),
             "finish the previous metadata phase first"
         );
-        let (sender, receiver) = mpsc::sync_channel::<MetaItem>(MAX_BATCH_SIZE);
+        let (sender, receiver) = mpsc::bounded::<MetaItem>(MAX_BATCH_SIZE);
         self.sender = Some(sender);
         let state = self.state.clone();
         let ctx = ctx.clone();

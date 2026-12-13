@@ -22,7 +22,6 @@ tidb-intest = { path = "../tidb-intest" }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-tracing = { path = "../tidb-tracing" }
 base64.workspace = true
-crossbeam-channel = "0.5"
 tidb-log = { path = "../tidb-log" }
 tikv-client.workspace = true
 serde.workspace = true

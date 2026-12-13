@@ -21,7 +21,6 @@ tidb-resourcemanager-scheduler = { path = "../tidb-resourcemanager-scheduler" }
 tidb-resourcemanager-util = { path = "../tidb-resourcemanager-util" }
 tidb-cpu = { path = "../tidb-cpu" }
 tidb-intest = { path = "../tidb-intest" }
-crossbeam-channel = "0.5"
 tidb-failpoint = { path = "../tidb-failpoint", optional = true }
 getrandom.workspace = true
 prometheus = { version = "0.14", default-features = false }

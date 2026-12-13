@@ -282,10 +282,10 @@ impl BaseTaskExecutor {
     ///     as down, its run is cancelled.
     pub(crate) fn check_balance_subtask(&self, ctx: &Context, subtask_ctx_cancel: Option<&CancelFunc>) {
         let mut start = Instant::now();
-        let ticker = crossbeam_channel::tick(read(&CHECK_BALANCE_SUBTASK_INTERVAL));
+        let ticker = tidb_goruntime::chan::tick(read(&CHECK_BALANCE_SUBTASK_INTERVAL));
         let done = ctx.done();
         loop {
-            crossbeam_channel::select! {
+            tidb_goruntime::select! {
                 recv(done) -> _ => return,
                 recv(ticker) -> _ => {}
             }
@@ -367,7 +367,7 @@ impl BaseTaskExecutor {
     /// Go `updateSubtaskSummaryLoop`.
     fn update_subtask_summary_loop(&self, check_ctx: &Context, run_step_ctx: &Context, step_exec: &dyn StepExecutor) {
         let task_mgr = self.param.task_table.as_task_manager().expect("hasRealtimeSummary checked the task table");
-        let ticker = crossbeam_channel::tick(tidb_dxf_execute::UPDATE_SUBTASK_SUMMARY_INTERVAL);
+        let ticker = tidb_goruntime::chan::tick(tidb_dxf_execute::UPDATE_SUBTASK_SUMMARY_INTERVAL);
         let done = check_ctx.done();
         let cur_subtask_id = self.curr_subtask_id.load(Ordering::SeqCst);
         // A step executor with a summary hands it out every time
@@ -377,7 +377,7 @@ impl BaseTaskExecutor {
             None => Ok(()),
         };
         loop {
-            crossbeam_channel::select! {
+            tidb_goruntime::select! {
                 recv(done) -> _ => {
                     // Try the best effort to update the summary before exiting.
                     // Total retry time is 0.2s + 0.4s + 0.8s + 1.6s + 3.2s + 5s * 5 = 31.2s
@@ -750,10 +750,10 @@ impl BaseTaskExecutor {
     /// reflects the modifications applied successfully; those that failed
     /// here are retried in the Run loop.
     pub(crate) fn detect_and_handle_param_modify_loop(&self, ctx: &Context) {
-        let ticker = crossbeam_channel::tick(read(&DETECT_PARAM_MODIFY_INTERVAL));
+        let ticker = tidb_goruntime::chan::tick(read(&DETECT_PARAM_MODIFY_INTERVAL));
         let done = ctx.done();
         loop {
-            crossbeam_channel::select! {
+            tidb_goruntime::select! {
                 recv(done) -> _ => return,
                 recv(ticker) -> _ => {}
             }

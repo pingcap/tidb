@@ -163,7 +163,7 @@ pub struct Store {
     pub bootstrap_at: u64,
     /// Go `OnGetRegionCheckpoint`.
     pub on_get_region_checkpoint: Option<CheckpointHook>,
-    subscribers: Vec<crossbeam_channel::Sender<logbackup::SubscribeFlushEventResponse>>,
+    subscribers: Vec<tidb_goruntime::chan::Sender<logbackup::SubscribeFlushEventResponse>>,
 }
 
 /// The state of Go `Cluster`.
@@ -266,7 +266,7 @@ impl State {
         }
         let resp = logbackup::SubscribeFlushEventResponse { events: resp };
         if let Some(store) = self.store_map.get_mut(&store_id) {
-            store.subscribers.retain(|ch| !matches!(ch.try_send(resp.clone()), Err(crossbeam_channel::TrySendError::Disconnected(_))));
+            store.subscribers.retain(|ch| !matches!(ch.try_send(resp.clone()), Err(tidb_goruntime::chan::TrySendError::Disconnected(_))));
         }
     }
 }
@@ -441,13 +441,13 @@ impl std::fmt::Display for Cluster {
 
 /// Go `trivialFlushStream`.
 struct TrivialFlushStream {
-    c: crossbeam_channel::Receiver<logbackup::SubscribeFlushEventResponse>,
+    c: tidb_goruntime::chan::Receiver<logbackup::SubscribeFlushEventResponse>,
     cx: Context,
 }
 
 impl FlushEventStream for TrivialFlushStream {
     fn recv(&mut self) -> Result<logbackup::SubscribeFlushEventResponse> {
-        crossbeam_channel::select! {
+        tidb_goruntime::select! {
             recv(self.c) -> item => item.map_err(|_| errors::errorf("EOF")),
             recv(self.cx.done()) -> _ => match self.c.try_recv() {
                 Ok(item) => Ok(item),
@@ -522,7 +522,7 @@ impl LogBackupClient for StoreClient {
         if !store.supports_sub {
             return Err(errors::grpc(tonic::Status::unimplemented("meow?")));
         }
-        let (tx, rx) = crossbeam_channel::bounded(1024);
+        let (tx, rx) = tidb_goruntime::chan::bounded(1024);
         store.subscribers.push(tx);
         Ok(Box::new(TrivialFlushStream { c: rx, cx: ctx.clone() }))
     }

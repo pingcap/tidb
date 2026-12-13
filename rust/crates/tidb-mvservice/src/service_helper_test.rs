@@ -1932,8 +1932,8 @@ fn test_server_helper_m_log_analyze_stops_queued_tasks() {
     let helper = Arc::new(helper);
     let pool = Arc::new(pool);
     let executor = crate::executor::TaskExecutor::new(1, 0);
-    let (entered_tx, entered) = crossbeam_channel::bounded::<()>(1);
-    let (release_tx, release) = crossbeam_channel::bounded::<()>(1);
+    let (entered_tx, entered) = tidb_goruntime::chan::bounded::<()>(1);
+    let (release_tx, release) = tidb_goruntime::chan::bounded::<()>(1);
     executor.run();
     assert!(executor.submit(
         "running",

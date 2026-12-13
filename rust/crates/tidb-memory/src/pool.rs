@@ -919,7 +919,7 @@ mod tests {
         let reserve = std::thread::spawn(move || reserving_child.explicit_reserve(1));
 
         entered_parent_action.wait();
-        let (grown_tx, grown_rx) = std::sync::mpsc::channel();
+        let (grown_tx, grown_rx) = tidb_goruntime::chan::unbounded();
         let grow = std::thread::spawn(move || {
             let result = concurrent_budget.grow(100);
             grown_tx.send((concurrent_budget, result)).unwrap();

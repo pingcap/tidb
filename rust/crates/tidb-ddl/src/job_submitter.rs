@@ -37,7 +37,7 @@ pub(crate) struct JobSubmitResult {
     pub(crate) merged_table_id: Option<i64>,
 }
 
-type ResultCh = crossbeam_channel::Sender<Result<JobSubmitResult, ClusterDdlError>>;
+type ResultCh = tidb_goruntime::chan::Sender<Result<JobSubmitResult, ClusterDdlError>>;
 
 /// Go `JobWrapper`: one job and the result channels of every submission it
 /// carries (several once merged).
@@ -81,7 +81,7 @@ const BATCH_ADDING_JOBS: usize = 100;
 
 /// Go `JobSubmitter.limitJobCh` as its submit loop reads it: the
 /// `afterGetJobFromLimitCh` callback's argument.
-pub struct LimitJobCh(crossbeam_channel::Receiver<JobWrapper>);
+pub struct LimitJobCh(tidb_goruntime::chan::Receiver<JobWrapper>);
 
 impl LimitJobCh {
     /// Go `len(ch)`: the jobs queued behind the one just taken.
@@ -100,7 +100,7 @@ impl LimitJobCh {
 /// Go `JobSubmitter`: the node's channel into its submit loop.
 #[derive(Clone)]
 pub(crate) struct JobSubmitter {
-    limit_job_ch: crossbeam_channel::Sender<JobWrapper>,
+    limit_job_ch: tidb_goruntime::chan::Sender<JobWrapper>,
 }
 
 impl JobSubmitter {
@@ -115,7 +115,7 @@ impl JobSubmitter {
     where
         S: StoreClient + Send + Sync + 'static,
     {
-        let (limit_job_ch, receiver) = crossbeam_channel::bounded(BATCH_ADDING_JOBS);
+        let (limit_job_ch, receiver) = tidb_goruntime::chan::bounded(BATCH_ADDING_JOBS);
         std::thread::Builder::new()
             .name("ddl-job-submitter".to_owned())
             .spawn(move || {
@@ -134,7 +134,7 @@ impl JobSubmitter {
 
     /// Go `executor.deliveryJob` and the wait on its result channel.
     pub(crate) fn delivery_job(&self, spec: JobSpec) -> Result<JobSubmitResult, ClusterDdlError> {
-        let (result_ch, result) = crossbeam_channel::bounded(1);
+        let (result_ch, result) = tidb_goruntime::chan::bounded(1);
         self.limit_job_ch
             .send(JobWrapper {
                 spec,
@@ -165,16 +165,16 @@ pub(crate) fn submit_job_without_waiting(
         ClusterDdlError::NotCommitted(ctx.err().map_or_else(|| "context canceled".to_owned(), |error| error.to_string()))
     };
     // Buffered, so the submitter never blocks on a caller that left.
-    let (result_ch, result) = crossbeam_channel::bounded(1);
+    let (result_ch, result) = tidb_goruntime::chan::bounded(1);
     let job_w = JobWrapper {
         spec,
         result_ch: vec![result_ch],
     };
-    crossbeam_channel::select! {
+    tidb_goruntime::select! {
         send(submitter.limit_job_ch, job_w) -> sent => sent.map_err(|_| stopped())?,
         recv(ctx.done()) -> _ => return Err(ctx_err(ctx)),
     }
-    crossbeam_channel::select! {
+    tidb_goruntime::select! {
         recv(result) -> answer => {
             let answer = answer.map_err(|_| stopped())??;
             let done = ddl_job_done_ch_map.load(answer.job_id).ok_or_else(|| {
@@ -189,7 +189,7 @@ pub(crate) fn submit_job_without_waiting(
             let ddl_job_done_ch_map = Arc::clone(ddl_job_done_ch_map);
             let executor_ctx = executor_ctx.clone();
             std::thread::spawn(move || {
-                crossbeam_channel::select! {
+                tidb_goruntime::select! {
                     recv(result) -> answer => {
                         if let Ok(Ok(answer)) = answer {
                             ddl_job_done_ch_map.delete(answer.job_id);
@@ -205,7 +205,7 @@ pub(crate) fn submit_job_without_waiting(
 
 /// Go `submitLoop`: a job, and every job queued behind it, are one batch.
 fn submit_loop<S: StoreClient>(
-    receiver: crossbeam_channel::Receiver<JobWrapper>,
+    receiver: tidb_goruntime::chan::Receiver<JobWrapper>,
     opener: &Arc<RealOptimisticTransactionOpener<S>>,
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     timeout: Duration,
@@ -515,7 +515,7 @@ mod tests {
     use super::*;
     use tidb_model::{CreateTableArgs, Job, TableInfo};
 
-    fn create_table(schema: &str, table: &str, query: &str, foreign_key: bool) -> (JobWrapper, crossbeam_channel::Receiver<Result<JobSubmitResult, ClusterDdlError>>) {
+    fn create_table(schema: &str, table: &str, query: &str, foreign_key: bool) -> (JobWrapper, tidb_goruntime::chan::Receiver<Result<JobSubmitResult, ClusterDdlError>>) {
         let mut info = TableInfo {
             name: tidb_ast::CiString::new(table),
             ..TableInfo::default()
@@ -527,7 +527,7 @@ mod tests {
         job.type_ = ActionType::ACTION_CREATE_TABLE;
         job.schema_name = schema.into();
         job.query = query.into();
-        let (result_ch, result) = crossbeam_channel::bounded(1);
+        let (result_ch, result) = tidb_goruntime::chan::bounded(1);
         (
             JobWrapper {
                 spec: JobSpec {
@@ -739,7 +739,7 @@ mod tests {
     /// the job's done signal behind.
     #[test]
     fn submit_job_without_waiting_cleans_up_late_acknowledgement() {
-        let (limit_job_ch, receiver) = crossbeam_channel::bounded(1);
+        let (limit_job_ch, receiver) = tidb_goruntime::chan::bounded(1);
         let submitter = JobSubmitter { limit_job_ch };
         let done_map = Arc::new(DdlJobDoneChMap::default());
         let (executor_ctx, _cancel_executor) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
@@ -773,7 +773,7 @@ mod tests {
     #[test]
     fn storage_class_interval_recalc_jobs_split_from_user_ddl() {
         let (create, _create_result) = create_table("db", "t1", "create table t1(a int)", false);
-        let (recalc_ch, _recalc_result) = crossbeam_channel::bounded(1);
+        let (recalc_ch, _recalc_result) = tidb_goruntime::chan::bounded(1);
         let recalc = JobWrapper { spec: recalc_spec(0), result_ch: vec![recalc_ch] };
         let (recalc_jobs, other_jobs) = split_storage_class_interval_recalc_jobs(vec![recalc, create]);
         assert_eq!(recalc_jobs.len(), 1);

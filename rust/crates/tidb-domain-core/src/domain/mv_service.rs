@@ -25,7 +25,7 @@
 
 use std::sync::{Arc, Weak};
 
-use crossbeam_channel::{bounded, Receiver, Sender};
+use tidb_goruntime::chan::{bounded, Receiver, Sender};
 use tidb_gocontext::{CancelFunc, Context};
 use tidb_log::{Field, Value};
 use tidb_logutil::bg_logger;
@@ -167,7 +167,7 @@ impl Domain {
             let exit = state.service_done();
             let put_etcd = Arc::clone(&etcd);
             loops.push(spawn_mv_service_loop("mvServiceNotify", move || loop {
-                crossbeam_channel::select! {
+                tidb_goruntime::select! {
                     recv(exit) -> _ => return,
                     recv(notify) -> message => {
                         if message.is_err() {

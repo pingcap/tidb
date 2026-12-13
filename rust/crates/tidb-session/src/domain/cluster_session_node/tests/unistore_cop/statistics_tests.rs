@@ -2586,7 +2586,7 @@ fn stats_delta_flush_updates_meta_as_go() {
 /// read's record set is closed.
 #[test]
 fn slow_stats_delta_dump_bumps_the_stats_meta_version() {
-    use std::sync::mpsc;
+    use tidb_goruntime::chan as mpsc;
     use std::time::Duration;
     let (stack, _users) = cop_backed_stack();
     let mut tk = stack.factory.open_session(session_context(209)).unwrap();
@@ -2622,7 +2622,7 @@ fn slow_stats_delta_dump_bumps_the_stats_meta_version() {
         &format!("select * from mysql.stats_meta where table_id = {lock_table_id} for update"),
     );
 
-    let (ready_tx, ready) = mpsc::channel::<()>();
+    let (ready_tx, ready) = mpsc::unbounded::<()>();
     let ready_tx = tidb_goruntime::sync::Mutex::new(Some(ready_tx));
     let _before_dump = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/statistics/handle/usage/beforeDumpStatsDeltaToKV",
@@ -2632,7 +2632,7 @@ fn slow_stats_delta_dump_bumps_the_stats_meta_version() {
             }
         },
     );
-    let (dump_tx, dump_done) = mpsc::channel();
+    let (dump_tx, dump_done) = mpsc::unbounded();
     let dump_thread = {
         let factory = Arc::clone(&stack.factory);
         std::thread::spawn(move || {
@@ -3148,7 +3148,7 @@ fn the_summary_plans_carry_the_statements_runtime_stats_like_go() {
 /// waits for it instead of deadlocking.
 #[test]
 fn insert_col_stats_2_kv_does_not_deadlock_with_analyze_save() {
-    use std::sync::mpsc;
+    use tidb_goruntime::chan as mpsc;
     use std::time::{Duration, Instant};
     let (stack, _users) = cop_backed_stack();
     let mut tk = stack.factory.open_session(session_context(209)).unwrap();
@@ -3172,8 +3172,8 @@ fn insert_col_stats_2_kv_does_not_deadlock_with_analyze_save() {
         ..tidb_model::ColumnInfo::default()
     };
 
-    let (entered_tx, entered) = mpsc::channel::<()>();
-    let (release_tx, release) = mpsc::channel::<()>();
+    let (entered_tx, entered) = mpsc::unbounded::<()>();
+    let (release_tx, release) = mpsc::unbounded::<()>();
     let release = tidb_goruntime::sync::Mutex::new(release);
     let entered_tx = tidb_goruntime::sync::Mutex::new(entered_tx);
     let _pause = tidb_failpoint::enable_call_for_test(
@@ -3185,7 +3185,7 @@ fn insert_col_stats_2_kv_does_not_deadlock_with_analyze_save() {
     );
 
     let pool = stack.factory.advanced_sys_session_pool();
-    let (col_stats_tx, col_stats) = mpsc::channel();
+    let (col_stats_tx, col_stats) = mpsc::unbounded();
     let col_stats_thread = {
         let pool = Arc::clone(&pool);
         std::thread::spawn(move || {
@@ -3208,7 +3208,7 @@ fn insert_col_stats_2_kv_does_not_deadlock_with_analyze_save() {
 
     let mut tk_a = stack.factory.open_session(session_context(210)).unwrap();
     rows(&mut tk_a, "set innodb_lock_wait_timeout = 15");
-    let (analyze_tx, analyze_done) = mpsc::channel();
+    let (analyze_tx, analyze_done) = mpsc::unbounded();
     let analyze_thread = std::thread::spawn(move || {
         // Go `runAnalyzeStatsSave`: SaveAnalyzeResultToStorage's lock order.
         let mut run = || -> Result<(), String> {

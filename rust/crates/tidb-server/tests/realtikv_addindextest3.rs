@@ -114,7 +114,7 @@ fn test_add_index_ingest_limit_one_backend() {
     // TODO(lance6716): dist_task also need this
 
     // test cancel is timely
-    let (enter_tx, enter) = std::sync::mpsc::sync_channel::<()>(1);
+    let (enter_tx, enter) = tidb_goruntime::chan::bounded::<()>(1);
     let block_once = AtomicBool::new(false);
     let _hook = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/beforeExecuteRegionJob",
@@ -901,7 +901,7 @@ fn test_ingest_concurrent_job_cleanup_race() {
     }
 
     // Ensure both jobs enter ingest and overlap at the ingest stage.
-    let (barrier_tx, barrier) = crossbeam_channel::bounded::<()>(0);
+    let (barrier_tx, barrier) = tidb_goruntime::chan::bounded::<()>(0);
     let barrier_tx = Mutex::new(Some(barrier_tx));
     let ingest_calls = Arc::new(AtomicI32::new(0));
     let ingest_timed_out = Arc::new(AtomicBool::new(false));
@@ -912,7 +912,7 @@ fn test_ingest_concurrent_job_cleanup_race() {
                 // close(ingestBarrier)
                 barrier_tx.lock().unwrap().take();
             }
-            if barrier.recv_timeout(std::time::Duration::from_secs(10)) == Err(crossbeam_channel::RecvTimeoutError::Timeout) {
+            if barrier.recv_timeout(std::time::Duration::from_secs(10)) == Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) {
                 ingest_timed_out.store(true, Ordering::SeqCst);
             }
         })
@@ -1026,7 +1026,7 @@ fn test_ingest_cancel_cleanup_order() {
     };
     let cancel_once = Once::new();
     let cancel_issued = Arc::new(AtomicBool::new(false));
-    let (cancel_err_tx, cancel_err) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    let (cancel_err_tx, cancel_err) = tidb_goruntime::chan::bounded::<Result<(), String>>(1);
     let _ingest = {
         let (job_id, backfill_started, cancel_issued) =
             (Arc::clone(&job_id), Arc::clone(&backfill_started), Arc::clone(&cancel_issued));
@@ -1304,9 +1304,9 @@ fn test_merge_temp_index_stuck() {
         format!("INSERT INTO t (id, a) VALUES {} ON DUPLICATE KEY UPDATE `a` = VALUES(`a`);", vals.join(", "))
     };
     // start workload
-    let (ch_pk_tx, ch_pk) = crossbeam_channel::bounded::<i32>(worker_num);
-    let (ch_pk_finish_tx, ch_pk_finish) = crossbeam_channel::bounded::<i32>(worker_num);
-    let (done_tx, done) = crossbeam_channel::bounded::<()>(0);
+    let (ch_pk_tx, ch_pk) = tidb_goruntime::chan::bounded::<i32>(worker_num);
+    let (ch_pk_finish_tx, ch_pk_finish) = tidb_goruntime::chan::bounded::<i32>(worker_num);
+    let (done_tx, done) = tidb_goruntime::chan::bounded::<()>(0);
     let tks: Vec<Tk> = (0..worker_num).map(|_| store.new_tk()).collect();
     std::thread::scope(|wg| {
         for mut tk in tks {
@@ -1314,11 +1314,11 @@ fn test_merge_temp_index_stuck() {
                 (ch_pk.clone(), ch_pk_finish_tx.clone(), done.clone(), &exec_cnt, &get_sql_stmt);
             tk.must_exec("use test");
             wg.spawn(move || loop {
-                crossbeam_channel::select! {
+                tidb_goruntime::select! {
                     recv(ch_pk) -> pk => {
                         let Ok(pk) = pk else { return };
                         tk.must_exec(&get_sql_stmt(pk, batch_num));
-                        crossbeam_channel::select! {
+                        tidb_goruntime::select! {
                             send(ch_pk_finish_tx, pk) -> _ => { exec_cnt.fetch_add(1, Ordering::SeqCst); }
                             recv(done) -> _ => return,
                         }
@@ -1335,10 +1335,10 @@ fn test_merge_temp_index_stuck() {
         {
             let (ch_pk_tx, done) = (ch_pk_tx.clone(), done.clone());
             wg.spawn(move || loop {
-                crossbeam_channel::select! {
+                tidb_goruntime::select! {
                     recv(ch_pk_finish) -> pk => {
                         let Ok(pk) = pk else { return };
-                        crossbeam_channel::select! {
+                        tidb_goruntime::select! {
                             send(ch_pk_tx, pk) -> _ => {}
                             recv(done) -> _ => return,
                         }

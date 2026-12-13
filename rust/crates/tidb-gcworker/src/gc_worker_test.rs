@@ -1678,7 +1678,7 @@ fn test_resolve_locks_near_txn_safe_point() {
     s.job().resolve_locks(txn_safe_point, 1).unwrap();
 
     // Prevent amending lock behavior by making new write to the keys.
-    let (results_tx, results_rx) = std::sync::mpsc::channel();
+    let (results_tx, results_rx) = tidb_goruntime::chan::unbounded();
     for i in 0..3 {
         let store = (**s.tikv.store()).clone();
         let results_tx = results_tx.clone();

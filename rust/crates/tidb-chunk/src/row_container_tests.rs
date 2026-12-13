@@ -15,7 +15,7 @@
 use super::row_container_test_hooks::*;
 use super::*;
 use std::sync::atomic::AtomicUsize;
-use std::sync::mpsc;
+use tidb_goruntime::chan as mpsc;
 use tidb_goruntime::sync::Barrier;
 use tidb_datatype::FieldTypeCode as C;
 use tidb_memory::BaseOomAction;
@@ -306,7 +306,7 @@ fn a_concurrent_second_action_waits_for_the_reentrant_add_spill() {
 
     let later_action = Arc::clone(&action);
     let later_tracker = Arc::clone(&statement_tracker);
-    let (done_tx, done_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::unbounded();
     let later_handle = std::thread::spawn(move || {
         later_action.action(&later_tracker);
         done_tx.send(()).expect("report later action");
@@ -487,7 +487,7 @@ fn fallback_wins_the_race_with_reset() {
     fallback_started.wait();
 
     let mut resetting = rc.shallow_copy();
-    let (reset_tx, reset_rx) = mpsc::channel();
+    let (reset_tx, reset_rx) = mpsc::unbounded();
     let reset_handle = std::thread::spawn(move || {
         resetting.reset();
         reset_tx.send(()).expect("report reset");
@@ -568,7 +568,7 @@ fn an_action_blocks_while_a_spill_is_in_flight() {
     let spill_handle = std::thread::spawn(move || spilling.spill_to_disk());
     started.wait();
 
-    let (done_tx, done_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::unbounded();
     let waiting_action = Arc::clone(&action);
     let action_handle = std::thread::spawn(move || {
         waiting_action.action(&tracker);
@@ -647,7 +647,7 @@ fn reset_and_close_serialize_with_spill() {
     let mut spilling = reset_rc.shallow_copy();
     let spill_handle = std::thread::spawn(move || spilling.spill_to_disk());
     started.wait();
-    let (reset_tx, reset_rx) = mpsc::channel();
+    let (reset_tx, reset_rx) = mpsc::unbounded();
     let mut resetting = reset_rc.shallow_copy();
     let reset_handle = std::thread::spawn(move || {
         resetting.reset();
@@ -668,7 +668,7 @@ fn reset_and_close_serialize_with_spill() {
     let mut spilling = close_rc.shallow_copy();
     let spill_handle = std::thread::spawn(move || spilling.spill_to_disk());
     started.wait();
-    let (close_tx, close_rx) = mpsc::channel();
+    let (close_tx, close_rx) = mpsc::unbounded();
     let mut closing = close_rc.shallow_copy();
     let close_handle = std::thread::spawn(move || {
         closing.close();

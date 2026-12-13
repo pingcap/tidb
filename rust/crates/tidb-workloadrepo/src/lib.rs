@@ -662,7 +662,7 @@ impl Worker {
         store: &dyn RepositoryStore,
         stop: &AtomicBool,
     ) {
-        let (sender, receiver) = std::sync::mpsc::channel::<Vec<u8>>();
+        let (sender, receiver) = tidb_goruntime::chan::unbounded::<Vec<u8>>();
         let callback = Arc::new(move |value| {
             let _ = sender.send(value);
         });

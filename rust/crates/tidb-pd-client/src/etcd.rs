@@ -37,7 +37,8 @@
 use tidb_goruntime::proc::GoBlockOn as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
+use tidb_goruntime::chan as mpsc;
 use tidb_goruntime::sync::Mutex;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -424,7 +425,7 @@ impl EtcdClient {
         if endpoints.is_empty() {
             return Err(EtcdError::NoEndpoint);
         }
-        let (commands, receiver) = mpsc::channel();
+        let (commands, receiver) = mpsc::unbounded();
         let (shutdown, shutdown_rx) = watch::channel(false);
         let worker_endpoints = endpoints.clone();
         let worker_security = Arc::clone(&security);
@@ -568,7 +569,7 @@ impl EtcdClient {
         value: &[u8],
         timeout: Duration,
     ) -> Result<(), EtcdError> {
-        let (reply, response) = mpsc::channel();
+        let (reply, response) = mpsc::unbounded();
         self.shared
             .commands
             .send(EtcdCommand::Put {
@@ -595,7 +596,7 @@ impl EtcdClient {
         lease: i64,
         timeout: Duration,
     ) -> Result<(), EtcdError> {
-        let (reply, response) = mpsc::channel();
+        let (reply, response) = mpsc::unbounded();
         self.shared
             .commands
             .send(EtcdCommand::PutWithLease {
@@ -621,7 +622,7 @@ impl EtcdClient {
         ttl_seconds: i64,
         timeout: Duration,
     ) -> Result<(i64, i64), EtcdError> {
-        let (reply, response) = mpsc::channel();
+        let (reply, response) = mpsc::unbounded();
         self.shared
             .commands
             .send(EtcdCommand::LeaseGrant {
@@ -655,7 +656,7 @@ impl EtcdClient {
     /// Revokes a lease; every key stored under it expires immediately --
     /// the graceful-shutdown half of the serverinfo session.
     pub fn lease_revoke(&self, id: i64) -> Result<(), EtcdError> {
-        let (reply, response) = mpsc::channel();
+        let (reply, response) = mpsc::unbounded();
         self.shared
             .commands
             .send(EtcdCommand::LeaseRevoke { id, reply })
@@ -666,7 +667,7 @@ impl EtcdClient {
     /// One keepalive round for the lease -- Go's `KeepAliveOnce`. Answers
     /// the refreshed TTL in seconds.
     pub fn lease_keep_alive_once(&self, id: i64) -> Result<i64, EtcdError> {
-        let (reply, response) = mpsc::channel();
+        let (reply, response) = mpsc::unbounded();
         self.shared
             .commands
             .send(EtcdCommand::LeaseKeepAliveOnce { id, reply })
@@ -676,7 +677,7 @@ impl EtcdClient {
 
     /// Reads every key under the prefix -- `clientv3.WithPrefix()`.
     pub fn get_prefix(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, EtcdError> {
-        let (reply, response) = mpsc::channel();
+        let (reply, response) = mpsc::unbounded();
         self.shared
             .commands
             .send(EtcdCommand::GetPrefix {
@@ -701,7 +702,7 @@ impl EtcdClient {
         to: &[u8],
         limit: i64,
     ) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, bool), EtcdError> {
-        let (reply, response) = mpsc::channel();
+        let (reply, response) = mpsc::unbounded();
         self.shared
             .commands
             .send(EtcdCommand::Scan {
@@ -732,7 +733,7 @@ impl EtcdClient {
         &self,
         prefix: &[u8],
     ) -> Result<(Vec<EtcdKeyValue>, i64), EtcdError> {
-        let (reply, response) = mpsc::channel();
+        let (reply, response) = mpsc::unbounded();
         self.shared
             .commands
             .send(EtcdCommand::GetPrefixMetadata {
@@ -755,7 +756,7 @@ impl EtcdClient {
         value: &[u8],
         lease: i64,
     ) -> Result<bool, EtcdError> {
-        let (reply, response) = mpsc::channel();
+        let (reply, response) = mpsc::unbounded();
         self.shared
             .commands
             .send(EtcdCommand::CreateWithLease {
@@ -787,7 +788,7 @@ impl EtcdClient {
         lease: i64,
         timeout: Duration,
     ) -> Result<EtcdCreateOrGet, EtcdError> {
-        let (reply, response) = mpsc::channel();
+        let (reply, response) = mpsc::unbounded();
         self.shared
             .commands
             .send(EtcdCommand::CreateOrGetWithLease {
@@ -808,7 +809,7 @@ impl EtcdClient {
 
     /// Creates `key` without a lease iff it does not exist.
     pub fn create(&self, key: &[u8], value: &[u8]) -> Result<bool, EtcdError> {
-        let (reply, response) = mpsc::channel();
+        let (reply, response) = mpsc::unbounded();
         self.shared
             .commands
             .send(EtcdCommand::Create {
@@ -827,7 +828,7 @@ impl EtcdClient {
         expected_value: &[u8],
         value: &[u8],
     ) -> Result<bool, EtcdError> {
-        let (reply, response) = mpsc::channel();
+        let (reply, response) = mpsc::unbounded();
         self.shared
             .commands
             .send(EtcdCommand::CompareValueAndPut {
@@ -849,7 +850,7 @@ impl EtcdClient {
         value: &[u8],
         lease: i64,
     ) -> Result<bool, EtcdError> {
-        let (reply, response) = mpsc::channel();
+        let (reply, response) = mpsc::unbounded();
         self.shared
             .commands
             .send(EtcdCommand::CompareAndPutWithLease {
@@ -871,7 +872,7 @@ impl EtcdClient {
         expected_mod_revision: i64,
         value: &[u8],
     ) -> Result<bool, EtcdError> {
-        let (reply, response) = mpsc::channel();
+        let (reply, response) = mpsc::unbounded();
         self.shared
             .commands
             .send(EtcdCommand::CompareAndPut {
@@ -891,7 +892,7 @@ impl EtcdClient {
         key: &[u8],
         expected_mod_revision: i64,
     ) -> Result<bool, EtcdError> {
-        let (reply, response) = mpsc::channel();
+        let (reply, response) = mpsc::unbounded();
         self.shared
             .commands
             .send(EtcdCommand::DeleteIfModRevision {
@@ -911,7 +912,7 @@ impl EtcdClient {
         value: &[u8],
         lease: i64,
     ) -> Result<(), EtcdError> {
-        let (reply, response) = mpsc::channel();
+        let (reply, response) = mpsc::unbounded();
         self.shared
             .commands
             .send(EtcdCommand::DeleteKeysAndPutWithLease {
@@ -941,7 +942,7 @@ impl EtcdClient {
     }
 
     fn delete_count_with_timeout(&self, key: &[u8], timeout: Duration) -> Result<i64, EtcdError> {
-        let (reply, response) = mpsc::channel();
+        let (reply, response) = mpsc::unbounded();
         self.shared
             .commands
             .send(EtcdCommand::Delete {
@@ -970,7 +971,7 @@ impl EtcdClient {
     /// Deletes every key under the prefix -- Go's
     /// `DeleteKeysWithPrefixFromEtcd`.
     pub fn delete_prefix(&self, prefix: &[u8]) -> Result<(), EtcdError> {
-        let (reply, response) = mpsc::channel();
+        let (reply, response) = mpsc::unbounded();
         self.shared
             .commands
             .send(EtcdCommand::DeletePrefix {
@@ -997,7 +998,7 @@ impl EtcdClient {
         key: &[u8],
         timeout: Duration,
     ) -> Result<Option<Vec<u8>>, EtcdError> {
-        let (reply, response) = mpsc::channel();
+        let (reply, response) = mpsc::unbounded();
         self.shared
             .commands
             .send(EtcdCommand::Get {
@@ -1059,7 +1060,7 @@ impl EtcdClient {
         let mut worker = self.shared.worker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(thread) = worker.take() else {return;};
         let _ = self.shared.shutdown.send(true);
-        let (reply, response) = mpsc::channel();
+        let (reply, response) = mpsc::unbounded();
         if self.shared.commands.send(EtcdCommand::Close { reply }).is_ok() {
             let _ = response.recv();
         }
@@ -2555,7 +2556,7 @@ mod tests {
     fn one_key_operations_honor_the_call_site_timeout() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = listener.local_addr().unwrap().to_string();
-        let (stop_sender, stop_receiver) = mpsc::channel();
+        let (stop_sender, stop_receiver) = mpsc::unbounded();
         let blocker = std::thread::spawn(move || {
             let (_stream, _) = listener.accept().unwrap();
             let _ = stop_receiver.recv_timeout(Duration::from_secs(3));
@@ -2622,7 +2623,7 @@ mod tests {
         };
         let timeout = Duration::from_secs(5);
         let key = "/tidb/ddl/global_schema_version";
-        let (sender, receiver) = std::sync::mpsc::channel();
+        let (sender, receiver) = tidb_goruntime::chan::unbounded();
         let mut watcher = EtcdWatcher::spawn([endpoint.as_str()], timeout, key, move |event| {
             let _ = sender.send(event.clone());
         })

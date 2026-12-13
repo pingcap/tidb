@@ -16,7 +16,7 @@
 //! log tests: a write to a base table holds the metadata lock of its
 //! implicit MLog (7aa6d52f16d).
 
-use std::sync::mpsc;
+use tidb_goruntime::chan as mpsc;
 use std::time::Duration;
 
 use super::*;
@@ -30,7 +30,7 @@ struct BackgroundDdl {
 
 impl BackgroundDdl {
     fn start(mut session: Session, sql: String) -> Self {
-        let (done_tx, done) = mpsc::channel();
+        let (done_tx, done) = mpsc::unbounded();
         let thread = std::thread::spawn(move || {
             let _ = done_tx.send(answer(&mut session, &sql));
             session
@@ -60,7 +60,7 @@ impl BackgroundDdl {
 fn signal_before_wait_schema_synced(
     matches: impl Fn(&tidb_model::Job, i64) -> bool + Send + Sync + 'static,
 ) -> (tidb_failpoint::Guard, mpsc::Receiver<()>) {
-    let (signal_tx, signal) = mpsc::channel();
+    let (signal_tx, signal) = mpsc::unbounded();
     let signal_tx = tidb_goruntime::sync::Mutex::new(Some(signal_tx));
     let guard = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced", move |arg| {
         let (job, schema_version) = arg.downcast_mut::<(tidb_model::Job, i64)>().unwrap();

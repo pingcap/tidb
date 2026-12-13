@@ -14,7 +14,7 @@
 
 //! Go's standard `context` package, as `pkg/ttl` and `pkg/dxf` use it: a cancellation
 //! tree whose `Done()` is a channel a `select` can wait on (here a
-//! `crossbeam_channel::Receiver` that disconnects when the context ends),
+//! `tidb_goruntime::chan::Receiver` that disconnects when the context ends),
 //! `Err()`, `WithCancel`, `WithCancelCause` (with `Cause`) and
 //! `WithTimeout`, and `WithValue` / `Value` (a value chain every derived
 //! context inherits, keyed by a key type as Go keys are by their type).
@@ -30,7 +30,7 @@ use std::sync::{Arc, LazyLock, Weak};
 use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender};
+use tidb_goruntime::chan::{Receiver, Sender};
 
 /// Go's `context.Canceled` and `context.DeadlineExceeded`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,7 +63,7 @@ pub type Cause = Arc<dyn std::error::Error + Send + Sync>;
 
 static CANCELED: LazyLock<Cause> = LazyLock::new(|| Arc::new(CtxError::Canceled));
 static DEADLINE_EXCEEDED: LazyLock<Cause> = LazyLock::new(|| Arc::new(CtxError::DeadlineExceeded));
-static CLOSED: LazyLock<Receiver<()>> = LazyLock::new(|| crossbeam_channel::bounded(0).1);
+static CLOSED: LazyLock<Receiver<()>> = LazyLock::new(|| tidb_goruntime::chan::bounded(0).1);
 
 struct Done {
     tx: Option<Sender<()>>,
@@ -186,7 +186,7 @@ impl Inner {
         if state.err.is_some() {
             return CLOSED.clone();
         }
-        let (tx, rx) = crossbeam_channel::bounded(0);
+        let (tx, rx) = tidb_goruntime::chan::bounded(0);
         state.done = Some(Done {
             tx: Some(tx),
             rx: rx.clone(),
@@ -410,7 +410,7 @@ impl Context {
     pub fn done(&self) -> Receiver<()> {
         match &self.inner {
             Some(inner) => inner.done(),
-            None => crossbeam_channel::never(),
+            None => tidb_goruntime::chan::never(),
         }
     }
 
@@ -477,7 +477,7 @@ impl Context {
     pub fn sleep(&self, d: Duration) -> bool {
         matches!(
             self.done().recv_timeout(d),
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+            Err(tidb_goruntime::chan::RecvTimeoutError::Disconnected)
         )
     }
 }
@@ -601,7 +601,7 @@ mod tests {
         let done = child.done();
         assert_eq!(
             done.recv_timeout(Duration::from_secs(2)),
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+            Err(tidb_goruntime::chan::RecvTimeoutError::Disconnected)
         );
         assert!(done.same_channel(&child.done()));
         assert_eq!(child.err(), Some(CtxError::DeadlineExceeded));

@@ -1293,7 +1293,7 @@ impl TxnManager {
 /// write leases.
 pub(crate) struct CachedTableRenewLease {
     leases: Vec<std::sync::Arc<std::sync::atomic::AtomicU64>>,
-    exits: Vec<std::sync::mpsc::Sender<()>>,
+    exits: Vec<tidb_goruntime::chan::Sender<()>>,
 }
 
 impl CachedTableRenewLease {
@@ -1310,7 +1310,7 @@ impl CachedTableRenewLease {
         if tables.is_empty() {
             return Ok(None);
         }
-        let (wg, done) = std::sync::mpsc::channel();
+        let (wg, done) = tidb_goruntime::chan::unbounded();
         let mut renew = Self {
             leases: Vec::with_capacity(tables.len()),
             exits: Vec::with_capacity(tables.len()),
@@ -1320,7 +1320,7 @@ impl CachedTableRenewLease {
                 .downcast::<tidb_table::tables::cache::CachedTable>()
                 .map_err(|_| SqlQueryError::unknown("a cached table handle is not a cached table"))?;
             let lease = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-            let (exit, exit_rx) = std::sync::mpsc::channel();
+            let (exit, exit_rx) = tidb_goruntime::chan::unbounded();
             let (thread_lease, thread_wg) = (std::sync::Arc::clone(&lease), wg.clone());
             std::thread::spawn(move || {
                 table.write_lock_and_keep_alive(&exit_rx, &thread_lease, &thread_wg);

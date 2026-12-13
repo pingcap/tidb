@@ -1530,7 +1530,7 @@ fn test_gc_old_version_truncate_and_resident() {
     let cur_ver = Arc::new(std::sync::atomic::AtomicI64::new(ver));
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let gc_runs = Arc::new(std::sync::atomic::AtomicI64::new(0));
-    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (started_tx, started_rx) = tidb_goruntime::chan::unbounded();
     let worker = {
         let (data, cur_ver, done, gc_runs) =
             (Arc::clone(&data), Arc::clone(&cur_ver), Arc::clone(&done), Arc::clone(&gc_runs));

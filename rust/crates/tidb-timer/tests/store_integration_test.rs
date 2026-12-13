@@ -30,7 +30,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use crossbeam_channel::RecvTimeoutError;
+use tidb_goruntime::chan::RecvTimeoutError;
 use tidb_timer::go_time::{GoTime, MINUTE};
 use tidb_timer::mem_store::{new_mem_timer_watch_event_notifier, new_memory_timer_store};
 use tidb_timer::store::{
@@ -77,7 +77,7 @@ fn test_mem_notifier_closes_with_pending_sends() {
         notifier.notify(WatchTimerEventType::Update, &i.to_string());
     }
 
-    let (stopped_tx, stopped_rx) = crossbeam_channel::bounded(1);
+    let (stopped_tx, stopped_rx) = tidb_goruntime::chan::bounded(1);
     let closer = std::thread::spawn(move || {
         notifier.close();
         stopped_tx.send(()).unwrap();

@@ -508,7 +508,7 @@ pub trait ImportIntoExec: ImportIntoSession {
             return Err(other("IMPORT INTO ... FROM SELECT has no physical SELECT plan"));
         };
         let mut physical = physical.clone();
-        let (chunk_tx, chunk_rx) = crossbeam_channel::bounded::<tidb_executor_importer::chunk_process::QueryChunk>(1);
+        let (chunk_tx, chunk_rx) = tidb_goruntime::chan::bounded::<tidb_executor_importer::chunk_process::QueryChunk>(1);
         let (import_ctx, cancel) = Context::with_cancel(ctx);
         let stmt_ctx = self.import_statement_context();
         // Go's errgroup: one goroutine imports, one sends the SELECT's
@@ -533,8 +533,8 @@ pub trait ImportIntoExec: ImportIntoSession {
                         }
                         match chunk_tx.send_timeout(chunk, std::time::Duration::from_millis(50)) {
                             Ok(()) => break,
-                            Err(crossbeam_channel::SendTimeoutError::Timeout(back)) => chunk = back,
-                            Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => return Err(other("context canceled")),
+                            Err(tidb_goruntime::chan::SendTimeoutError::Timeout(back)) => chunk = back,
+                            Err(tidb_goruntime::chan::SendTimeoutError::Disconnected(_)) => return Err(other("context canceled")),
                         }
                     }
                     row_id += count;
@@ -603,9 +603,9 @@ pub trait ImportIntoExec: ImportIntoSession {
     fn wait_import_task(&self, job_id: i64, task: &tidb_dxf::TaskBase) -> Result<(), DriverError> {
         let (wait_ctx, cancel) = Context::with_cancel(&Context::background());
         let kill = self.sql_killer().get_kill_event_chan();
-        let (stop, stopped) = crossbeam_channel::bounded::<()>(0);
+        let (stop, stopped) = tidb_goruntime::chan::bounded::<()>(0);
         let watcher = std::thread::spawn(move || {
-            crossbeam_channel::select! {
+            tidb_goruntime::select! {
                 recv(kill) -> _ => cancel.cancel(),
                 recv(stopped) -> _ => {}
             }

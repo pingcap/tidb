@@ -854,7 +854,7 @@ mod tests {
         )
         .expect("reloader");
         let closed = {
-            let (sender, receiver) = std::sync::mpsc::channel();
+            let (sender, receiver) = tidb_goruntime::chan::unbounded();
             drop(sender);
             tidb_schemaver::SharedRecv::new(receiver)
         };

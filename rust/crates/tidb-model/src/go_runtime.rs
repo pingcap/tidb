@@ -586,8 +586,8 @@ mod tests {
             Some(contended.clone()),
         ]);
         let guard = contended.write();
-        let (visiting, started) = std::sync::mpsc::channel();
-        let (updated, changed) = std::sync::mpsc::channel();
+        let (visiting, started) = tidb_goruntime::chan::unbounded();
+        let (updated, changed) = tidb_goruntime::chan::unbounded();
         let timeout = std::time::Duration::from_secs(2);
         std::thread::scope(|scope| {
             let scanner = scope.spawn(|| {

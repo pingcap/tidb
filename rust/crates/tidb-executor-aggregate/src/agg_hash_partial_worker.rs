@@ -22,7 +22,8 @@ use std::sync::Arc;
 use tidb_goruntime::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
-use crossbeam_channel::{select, Receiver, Sender};
+use tidb_goruntime::chan::{Receiver, Sender};
+use tidb_goruntime::select;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::chunk_in_disk::DataInDiskByChunks;
 use tidb_driver_error::ExecError;

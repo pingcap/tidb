@@ -297,7 +297,7 @@ mod tests {
             conn.write_all(prefix).unwrap();
             // Let the server accept the connection and start reading it.
             std::thread::sleep(Duration::from_millis(200));
-            let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+            let (closed_tx, closed_rx) = tidb_goruntime::chan::unbounded();
             std::thread::spawn(move || {
                 drop(server);
                 let _ = closed_tx.send(());

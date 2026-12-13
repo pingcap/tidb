@@ -141,7 +141,7 @@
 //!   [`GcStatusHook`], so that state is unrepresentable.
 
 use std::collections::{BTreeSet, HashSet};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
+use tidb_goruntime::chan::{Receiver, Sender, TrySendError};
 use tidb_goruntime::sync::{Mutex, RwLock};
 use std::time::Duration;
 
@@ -1067,7 +1067,7 @@ impl<E: SqlExecutor, D: PlanReplayerDumper> PlanReplayerTaskDumpWorker<E, D> {
 /// the channel here instead, which is how a Rust `mpsc` fan-out is spelled.
 pub struct PlanReplayerTaskDumpHandle {
     /// Go `taskCH` (sending end).
-    task_ch: Option<SyncSender<PlanReplayerDumpTask>>,
+    task_ch: Option<Sender<PlanReplayerDumpTask>>,
     /// Go `status`.
     pub status: std::sync::Arc<PlanReplayerDumpTaskStatus>,
     /// The receiving end, until a worker takes it.
@@ -1078,7 +1078,7 @@ impl PlanReplayerTaskDumpHandle {
     /// Go `make(chan *PlanReplayerDumpTask, capacity)` plus a fresh status.
     #[must_use]
     pub fn new(capacity: usize) -> Self {
-        let (tx, rx) = std::sync::mpsc::sync_channel(capacity);
+        let (tx, rx) = tidb_goruntime::chan::bounded(capacity);
         Self {
             task_ch: Some(tx),
             status: std::sync::Arc::new(PlanReplayerDumpTaskStatus::new()),
@@ -2188,7 +2188,7 @@ mod tests {
     /// WRITTEN. The worker loop drains until the sender is gone.
     #[test]
     fn the_worker_loop_drains_the_channel_and_exits_on_close() {
-        let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        let (tx, rx) = tidb_goruntime::chan::bounded(2);
         tx.send(PlanReplayerDumpTask {
             key: task_key("a", "a"),
             ..PlanReplayerDumpTask::default()

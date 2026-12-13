@@ -162,7 +162,7 @@ impl Session {
         import_sql: &str,
         column_cnt: usize,
         mem_quota: i64,
-        output: &crossbeam_channel::Sender<QueryChunk>,
+        output: &tidb_goruntime::chan::Sender<QueryChunk>,
     ) -> Result<(), DriverError> {
         let (import_stmt, node) = self.prepare_import_query(q, import_sql)?;
         let result = self.run_prepared_import_query(ctx, &import_stmt, &node, column_cnt, mem_quota, output);
@@ -220,7 +220,7 @@ impl Session {
         node: &tidb_ast::QueryStmt,
         column_cnt: usize,
         mem_quota: i64,
-        output: &crossbeam_channel::Sender<QueryChunk>,
+        output: &tidb_goruntime::chan::Sender<QueryChunk>,
     ) -> Result<(), DriverError> {
         // Reset with the IMPORT INTO statement, so the SELECT is evaluated
         // under the same statement flags as classic IMPORT INTO.
@@ -299,7 +299,7 @@ fn query_source_table(is: &tidb_infoschema::SessionExtendedInfoSchema, id: i64) 
 fn send_query_chunks(
     ctx: &Context,
     source: &mut tidb_executor::ImportSelectSource,
-    output: &crossbeam_channel::Sender<QueryChunk>,
+    output: &tidb_goruntime::chan::Sender<QueryChunk>,
 ) -> Result<(), DriverError> {
     let mut row_id = 0i64;
     while let Some(rows) = source.next_chunk()? {
@@ -314,8 +314,8 @@ fn send_query_chunks(
             }
             match output.send_timeout(chunk, std::time::Duration::from_millis(50)) {
                 Ok(()) => break,
-                Err(crossbeam_channel::SendTimeoutError::Timeout(back)) => chunk = back,
-                Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => return Err(unknown("context canceled")),
+                Err(tidb_goruntime::chan::SendTimeoutError::Timeout(back)) => chunk = back,
+                Err(tidb_goruntime::chan::SendTimeoutError::Disconnected(_)) => return Err(unknown("context canceled")),
             }
         }
         row_id += count;

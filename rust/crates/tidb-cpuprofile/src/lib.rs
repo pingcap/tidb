@@ -30,7 +30,7 @@ mod pprof_api;
 pub use pprof_api::{profile_http_handler, Collector};
 
 use std::collections::HashMap;
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
+use tidb_goruntime::chan::{Receiver, Sender, TrySendError};
 use std::sync::{Arc, LazyLock};
 use tidb_goruntime::sync::{Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -61,7 +61,7 @@ pub struct ProfileData {
 #[derive(Clone)]
 pub struct ProfileConsumer {
     id: u64,
-    sender: SyncSender<Arc<ProfileData>>,
+    sender: Sender<Arc<ProfileData>>,
 }
 
 impl ProfileConsumer {
@@ -70,7 +70,7 @@ impl ProfileConsumer {
     #[must_use]
     pub fn new(capacity: usize) -> (Self, Receiver<Arc<ProfileData>>) {
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let (sender, receiver) = std::sync::mpsc::sync_channel(capacity);
+        let (sender, receiver) = tidb_goruntime::chan::bounded(capacity);
         (
             Self {
                 id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -113,7 +113,7 @@ static GLOBAL_CPU_PROFILER: LazyLock<ParallelCpuProfiler> = LazyLock::new(Parall
 
 #[derive(Default)]
 struct ProfilerState {
-    cs: HashMap<u64, SyncSender<Arc<ProfileData>>>,
+    cs: HashMap<u64, Sender<Arc<ProfileData>>>,
     started: bool,
     notify_register: bool,
 }

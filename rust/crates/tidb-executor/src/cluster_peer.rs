@@ -437,11 +437,11 @@ impl ClusterPeerClient {
         let (call, cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
         let killer = Arc::clone(ctx.statement_memory().sql_killer());
         let killed = killer.get_kill_event_chan();
-        let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(0);
+        let (done_tx, done_rx) = tidb_goruntime::chan::bounded::<()>(0);
         std::thread::scope(|scope| {
             let cancel = &cancel;
             scope.spawn(tidb_cpuprofile::labels::inherit(move || {
-                crossbeam_channel::select! {
+                tidb_goruntime::select! {
                     recv(killed) -> _ => cancel.cancel(),
                     recv(done_rx) -> _ => {},
                 }

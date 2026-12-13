@@ -97,10 +97,10 @@ pub(crate) fn get_daemon_factories() -> BTreeMap<String, DaemonFactory> {
 /// tick until `ctx` is cancelled.
 pub fn run_periodic(ctx: &Context, interval: Duration, mut f: impl FnMut(&Context)) {
     f(ctx);
-    let ticker = crossbeam_channel::tick(interval);
+    let ticker = tidb_goruntime::chan::tick(interval);
     let done = ctx.done();
     loop {
-        crossbeam_channel::select! {
+        tidb_goruntime::select! {
             recv(done) -> _ => return,
             recv(ticker) -> _ => f(ctx),
         }

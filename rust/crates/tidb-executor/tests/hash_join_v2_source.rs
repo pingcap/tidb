@@ -69,8 +69,8 @@ struct BuildSource {
     requested_rows: Vec<usize>,
     lifecycle: Option<SourceLifecycle>,
     first_fetch: Option<(
-        crossbeam_channel::Sender<()>,
-        crossbeam_channel::Receiver<()>,
+        tidb_goruntime::chan::Sender<()>,
+        tidb_goruntime::chan::Receiver<()>,
     )>,
     first_required_rows: Option<usize>,
 }
@@ -925,9 +925,9 @@ fn run_worker_stage(
     output: Chunk,
     scan: bool,
 ) -> Result<Vec<Chunk>, ExecError> {
-    let (events_tx, events) = crossbeam_channel::bounded(2);
-    let (close, close_rx) = crossbeam_channel::bounded(0);
-    let (scan_ready, scan_rx) = crossbeam_channel::bounded(0);
+    let (events_tx, events) = tidb_goruntime::chan::bounded(2);
+    let (close, close_rx) = tidb_goruntime::chan::bounded(0);
+    let (scan_ready, scan_rx) = tidb_goruntime::chan::bounded(0);
     let (worker, ports) = ProbeWorkerV2::new(0, output, events_tx, close_rx, scan_rx);
     let memory = StatementMemory::new(-1, OomAction::Cancel, 1);
     std::thread::scope(|scope| {
@@ -939,7 +939,7 @@ fn run_worker_stage(
             let mut pending_capacity = Vec::new();
             let submit = |chunk: Chunk,
                           pending: &mut Vec<usize>,
-                          sender: &crossbeam_channel::Sender<Chunk>| {
+                          sender: &tidb_goruntime::chan::Sender<Chunk>| {
                 *pending = (0..chunk.num_cols())
                     .map(|i| chunk.column(i).get_data_cap())
                     .collect();
@@ -1709,7 +1709,7 @@ fn right_build_semi_and_anti_probes_emit_each_preserved_row_once() {
 // rows. Premature scanning would emit false NULL-extended right-side rows.
 #[test]
 fn outer_join_worker_scan_waits_for_all_probers_source() {
-    use crossbeam_channel::{bounded, RecvTimeoutError};
+    use tidb_goruntime::chan::{bounded, RecvTimeoutError};
     use std::time::Duration;
     let layout = preserved_int_key_layout();
     let (exec, _) = built_exec(
@@ -1839,7 +1839,7 @@ fn outer_join_worker_scan_waits_for_all_probers_source() {
 // TestHashJoinRandomFail's slow-worker coverage, at deterministic queue phases.
 #[test]
 fn join_worker_close_and_kill_release_queue_waits_source() {
-    use crossbeam_channel::bounded;
+    use tidb_goruntime::chan::bounded;
     use std::time::Duration;
     use tidb_sqlkiller::KillSignal;
     let layout = preserved_int_key_layout();
@@ -2589,8 +2589,8 @@ fn native_hash_join_executor_lifecycle_source() {
                     } else {
                         &[Some(1), Some(2), Some(3), None]
                     };
-                    let (left_entered, left_wait) = crossbeam_channel::bounded(1);
-                    let (right_entered, right_wait) = crossbeam_channel::bounded(1);
+                    let (left_entered, left_wait) = tidb_goruntime::chan::bounded(1);
+                    let (right_entered, right_wait) = tidb_goruntime::chan::bounded(1);
                     let source = |side, is_build: bool, chunks: Vec<Chunk>| {
                         let mut source = BuildSource::new(vec![]);
                         if mode == 12 {
@@ -2880,12 +2880,12 @@ fn native_probe_stage_next_close_and_error_source() {
         for kind in [JoinType::Inner, JoinType::LeftOuter, JoinType::RightOuter] {
             for mode in 0..9 {
                 let memory = StatementMemory::new(-1, OomAction::Cancel, 1);
-                let (stop, stopped) = std::sync::mpsc::channel();
+                let (stop, stopped) = tidb_goruntime::chan::unbounded();
                 let deadline_memory = memory.clone();
                 let watchdog = std::thread::spawn(move || {
                     if matches!(
                         stopped.recv_timeout(Duration::from_secs(10)),
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                        Err(tidb_goruntime::chan::RecvTimeoutError::Timeout)
                     ) {
                         deadline_memory
                             .sql_killer()

@@ -73,7 +73,7 @@ pub struct TestDxfContext {
     id_allocator: AtomicI32,
     /// in real case, when node scale in/out, the node might use the same IP
     /// or host name such as using K8S, so we use this to simulate this case.
-    node_id_pool: (crossbeam_channel::Sender<String>, crossbeam_channel::Receiver<String>),
+    node_id_pool: (tidb_goruntime::chan::Sender<String>, tidb_goruntime::chan::Receiver<String>),
     wg: Mutex<Vec<JoinHandle<()>>>,
     mu: RwLock<Nodes>,
     mock_cpu_num: isize,
@@ -106,7 +106,7 @@ fn new_test_dxf_context0(task_mgr: Arc<TaskManager>) -> Arc<TestDxfContext> {
         mock_ctrl: Controller::new(),
         test_context: Arc::new(TestContext::default()),
         id_allocator: AtomicI32::new(0),
-        node_id_pool: crossbeam_channel::bounded(100),
+        node_id_pool: tidb_goruntime::chan::bounded(100),
         wg: Mutex::default(),
         mu: RwLock::default(),
         mock_cpu_num: 0,

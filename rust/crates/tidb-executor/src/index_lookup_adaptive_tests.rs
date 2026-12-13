@@ -18,7 +18,7 @@
 //! of an adaptive extraction releasing or handing over its reservation.
 
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::sync_channel;
+use tidb_goruntime::chan::bounded;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 
@@ -189,12 +189,12 @@ fn new_extraction_worker(controller: Option<Arc<AdaptiveLimitController>>, batch
 /// Capture the dispatched tasks so the test can inspect their reservations
 /// without opening a table reader or issuing a storage request.
 fn capture_tasks<'a>(
-    result: &'a std::sync::mpsc::SyncSender<TaskDone>,
-    work: &'a std::sync::mpsc::SyncSender<LookupTask>,
-) -> impl FnMut(LookupTask, TaskDone) -> Result<(), std::sync::mpsc::SendError<TaskDone>> + 'a {
+    result: &'a tidb_goruntime::chan::Sender<TaskDone>,
+    work: &'a tidb_goruntime::chan::Sender<LookupTask>,
+) -> impl FnMut(LookupTask, TaskDone) -> Result<(), tidb_goruntime::chan::SendError<TaskDone>> + 'a {
     move |task, done| {
         if work.send(task).is_err() {
-            return Err(std::sync::mpsc::SendError(done));
+            return Err(tidb_goruntime::chan::SendError(done));
         }
         result.send(done)
     }
@@ -274,8 +274,8 @@ fn test_adaptive_limit_pending_handles() {
     let (canceled_ctx, cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
     cancel.cancel();
     canceled_worker.ctx = canceled_ctx;
-    let (result_tx, _result_rx) = sync_channel::<TaskDone>(4);
-    let (work_tx, _work_rx) = sync_channel::<LookupTask>(4);
+    let (result_tx, _result_rx) = bounded::<TaskDone>(4);
+    let (work_tx, _work_rx) = bounded::<LookupTask>(4);
     let mut source = OversizedChunkSelectResult::new(vec![1]);
     let error = canceled_worker
         .fetch_handles(&mut source, None, &mut chk, &[0], capture_tasks(&result_tx, &work_tx))
@@ -292,8 +292,8 @@ fn test_adaptive_limit_reservation_exit_paths() {
     // partial extraction error
     let controller = new_controller(2);
     let mut worker = new_extraction_worker(Some(Arc::clone(&controller)), 2);
-    let (result_tx, _result_rx) = sync_channel::<TaskDone>(4);
-    let (work_tx, _work_rx) = sync_channel::<LookupTask>(4);
+    let (result_tx, _result_rx) = bounded::<TaskDone>(4);
+    let (work_tx, _work_rx) = bounded::<LookupTask>(4);
     let mut source = OversizedChunkSelectResult::new(vec![1]);
     source.error = Some("adaptive limit extraction failed");
     let error = worker
@@ -315,8 +315,8 @@ fn test_adaptive_limit_reservation_exit_paths() {
     // partial extraction dispatch: the task owns the trimmed reservation
     let controller = new_controller(2);
     let mut worker = new_extraction_worker(Some(Arc::clone(&controller)), 2);
-    let (result_tx, result_rx) = sync_channel::<TaskDone>(4);
-    let (work_tx, work_rx) = sync_channel::<LookupTask>(4);
+    let (result_tx, result_rx) = bounded::<TaskDone>(4);
+    let (work_tx, work_rx) = bounded::<LookupTask>(4);
     let mut source = OversizedChunkSelectResult::new(vec![1]);
     assert!(worker.fetch_handles(&mut source, None, &mut chk, &[0], capture_tasks(&result_tx, &work_tx)).unwrap());
     let done = result_rx.try_recv().expect("one dispatched task");
@@ -342,9 +342,9 @@ fn test_adaptive_limit_reservation_exit_paths() {
     // a closed result channel aborts the dispatched reservation
     let controller = new_controller(2);
     let mut worker = new_extraction_worker(Some(Arc::clone(&controller)), 2);
-    let (result_tx, result_rx) = sync_channel::<TaskDone>(4);
+    let (result_tx, result_rx) = bounded::<TaskDone>(4);
     drop(result_rx);
-    let (work_tx, _work_rx) = sync_channel::<LookupTask>(4);
+    let (work_tx, _work_rx) = bounded::<LookupTask>(4);
     let mut source = OversizedChunkSelectResult::new(vec![1, 2]);
     assert!(!worker.fetch_handles(&mut source, None, &mut chk, &[0], capture_tasks(&result_tx, &work_tx)).unwrap());
     assert_eq!(controller.snapshot().lookup_reserved, 0);

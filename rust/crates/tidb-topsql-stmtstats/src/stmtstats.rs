@@ -575,7 +575,7 @@ mod tests {
         assert_in_delta, exec_begin, exec_finish, global_test_guard, ru_key, sql_plan_digest,
     };
     use super::*;
-    use std::sync::mpsc;
+    use tidb_goruntime::chan as mpsc;
     use std::time::Duration;
 
     const SECOND_NS: u64 = 1_000_000_000;
@@ -1379,7 +1379,7 @@ mod tests {
             ru.merge(&RuDetails::new_with(10.0, 0.0, Duration::ZERO));
 
             let start = Arc::new(tidb_goruntime::sync::Barrier::new(2));
-            let (tick_tx, tick_rx) = mpsc::channel();
+            let (tick_tx, tick_rx) = mpsc::unbounded();
 
             let tick_handle = {
                 let (stats, start) = (stats.clone(), start.clone());

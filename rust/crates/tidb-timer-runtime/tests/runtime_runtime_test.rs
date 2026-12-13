@@ -30,7 +30,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, bounded};
+use tidb_goruntime::chan::{Receiver, bounded};
 use tidb_timer::client::TimerClient;
 use tidb_timer::go_time::{GoTime, MINUTE, SECOND};
 use tidb_timer::hook::Hook;

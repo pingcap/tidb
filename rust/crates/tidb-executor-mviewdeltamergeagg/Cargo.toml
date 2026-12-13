@@ -16,7 +16,6 @@ tidb-chunk = { path = "../tidb-chunk" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-driver-error = { path = "../tidb-driver-error" }
 tidb-mysql = { path = "../tidb-mysql" }
-crossbeam-channel = "0.5"
 tidb-execdetails = { path = "../tidb-execdetails" }
 tidb-executor-internal-exec = { path = "../tidb-executor-internal-exec" }
 tidb-executor-internal-util = { path = "../tidb-executor-internal-util" }

@@ -195,7 +195,7 @@ impl<S: StoreClient> DdlClient<S> {
     pub fn wait_ddl_finished(&self, ctx: &Context, id: i64) -> Result<(), String> {
         loop {
             match ctx.done().recv_timeout(Duration::from_millis(100)) {
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) => {}
                 _ => return Err(ctx.err().expect("canceled context").to_string()),
             }
             if let Ok(Some(job)) = self.get_history_job(ctx, id) {

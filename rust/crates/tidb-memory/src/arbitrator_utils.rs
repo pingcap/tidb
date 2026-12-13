@@ -232,15 +232,15 @@ impl<V: Clone> WrapList<V> {
 /// Multiple-producer single-consumer notifier (Go `Notifer`): a
 /// capacity-1 channel plus an atomic awake flag, exactly as in the source.
 pub(crate) struct Notifer {
-    tx: crossbeam_channel::Sender<()>,
-    pub(crate) rx: crossbeam_channel::Receiver<()>,
+    tx: tidb_goruntime::chan::Sender<()>,
+    pub(crate) rx: tidb_goruntime::chan::Receiver<()>,
     awake: AtomicI32,
 }
 
 impl Notifer {
     /// Go `NewNotifer`.
     pub(crate) fn new() -> Notifer {
-        let (tx, rx) = crossbeam_channel::bounded(1);
+        let (tx, rx) = tidb_goruntime::chan::bounded(1);
         Notifer {
             tx,
             rx,

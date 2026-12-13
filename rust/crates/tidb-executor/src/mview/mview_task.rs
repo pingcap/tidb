@@ -196,7 +196,7 @@ pub type MvTaskHeartbeatWriter<S> = Box<dyn Fn(&mut S) -> Result<(), DriverError
 /// Go master `startMVTaskMonitor`'s stop function: stops the monitor and
 /// waits for it.
 pub struct MvTaskMonitor {
-    stop: Option<std::sync::mpsc::Sender<()>>,
+    stop: Option<tidb_goruntime::chan::Sender<()>>,
     done: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -226,7 +226,7 @@ pub fn start_mv_task_monitor<S: MvSession + Send + 'static>(
     poller: MvTaskCancelPoller<S>,
     heartbeat_writer: Option<MvTaskHeartbeatWriter<S>>,
 ) -> Result<MvTaskMonitor, DriverError> {
-    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let (stop, stopped) = tidb_goruntime::chan::unbounded::<()>();
     let mut session = monitor_session;
     let done = std::thread::Builder::new()
         .name(monitor_name.clone())
@@ -240,7 +240,7 @@ pub fn start_mv_task_monitor<S: MvSession + Send + 'static>(
                         let written = writer(&mut session);
                         next_heartbeat_at = Instant::now() + heartbeat_interval;
                         if let Err(error) = written {
-                            if !matches!(stopped.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                            if !matches!(stopped.try_recv(), Err(tidb_goruntime::chan::TryRecvError::Empty)) {
                                 return;
                             }
                             warn("materialized view task heartbeat failed", &monitor_name, &error);
@@ -251,7 +251,7 @@ pub fn start_mv_task_monitor<S: MvSession + Send + 'static>(
                 tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/mvTaskMonitorPolled", &mut monitor_name.clone());
                 match polled {
                     Err(error) => {
-                        if !matches!(stopped.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                        if !matches!(stopped.try_recv(), Err(tidb_goruntime::chan::TryRecvError::Empty)) {
                             return;
                         }
                         warn("materialized view task monitor cancel poll failed", &monitor_name, &error);
@@ -264,7 +264,7 @@ pub fn start_mv_task_monitor<S: MvSession + Send + 'static>(
                     Ok((false, _)) => {}
                 }
                 match stopped.recv_timeout(poll_interval) {
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) => {}
                     _ => return,
                 }
             }

@@ -20,7 +20,7 @@ use tidb_jemalloc as _;
 
 use std::time::{Duration, SystemTime};
 
-use crossbeam_channel::tick;
+use tidb_goruntime::chan::tick;
 use tidb_log::{Field, Value};
 
 const MONITOR_INTERVAL: Duration = Duration::from_millis(100);

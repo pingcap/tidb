@@ -26,7 +26,6 @@ tidb-metering-sdk = { path = "../tidb-metering-sdk" }
 tidb-structure = { path = "../tidb-structure" }
 tidb-ttl-ttlworker = { path = "../tidb-ttl-ttlworker" }
 tidb-dxf-storage = { path = "../tidb-dxf-storage" }
-crossbeam-channel = "0.5"
 tidb-cpu = { path = "../tidb-cpu" }
 tidb-dxf = { path = "../tidb-dxf" }
 tidb-dxf-scheduler = { path = "../tidb-dxf-scheduler" }

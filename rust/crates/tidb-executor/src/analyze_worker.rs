@@ -15,7 +15,7 @@
 //! Go `pkg/executor/analyze_worker.go`: the workers that save ANALYZE
 //! results.
 
-use crossbeam_channel::{Receiver, Sender};
+use tidb_goruntime::chan::{Receiver, Sender};
 use tidb_sqlkiller::SqlKiller;
 
 /// Go `analyzeSaveStatsWorker`.

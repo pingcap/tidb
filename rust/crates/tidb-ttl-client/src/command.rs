@@ -19,7 +19,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender};
+use tidb_goruntime::chan::{Receiver, Sender};
 use serde::{Deserialize, Serialize};
 use tidb_log::{Field, Value};
 use tidb_logutil::bg_logger;
@@ -292,7 +292,7 @@ impl EtcdCommandClient {
         let (ctx, _cancel) =
             Context::with_timeout(ctx, Duration::from_secs(TTL_CMD_KEY_LEASE_SECONDS as u64));
         let key = format!("{TTL_CMD_KEY_RESPONSE_PREFIX}{req_id}");
-        let (watch_tx, watch_rx) = crossbeam_channel::unbounded::<Vec<u8>>();
+        let (watch_tx, watch_rx) = tidb_goruntime::chan::unbounded::<Vec<u8>>();
         // A failed watch leaves only the polling, as Go's closed watcher does.
         let _watcher = self
             .etcd_cli
@@ -302,9 +302,9 @@ impl EtcdCommandClient {
                 }
             })
             .ok();
-        let ticker = crossbeam_channel::tick(Duration::from_secs(1));
+        let ticker = tidb_goruntime::chan::tick(Duration::from_secs(1));
         let resp_data = loop {
-            crossbeam_channel::select! {
+            tidb_goruntime::select! {
                 recv(ctx.done()) -> _ => {
                     return Err(ctx.err().map(|error| error.to_string()).unwrap_or_default());
                 }
@@ -337,7 +337,7 @@ impl CommandClient for EtcdCommandClient {
     }
 
     fn watch_command(&self, ctx: &Context) -> Receiver<CmdRequest> {
-        let (ch_tx, ch_rx) = crossbeam_channel::bounded::<CmdRequest>(0);
+        let (ch_tx, ch_rx) = tidb_goruntime::chan::bounded::<CmdRequest>(0);
         let (ctx, cancel) = Context::with_cancel(ctx);
         let done = ctx.done();
         let watcher = {
@@ -369,7 +369,7 @@ impl CommandClient for EtcdCommandClient {
                                 CmdRequest::default()
                             }
                         };
-                        crossbeam_channel::select! {
+                        tidb_goruntime::select! {
                             send(ch_tx, request) -> _ => {}
                             recv(ctx.done()) -> _ => return,
                         }
@@ -460,7 +460,7 @@ impl MockClient {
         state
             .store
             .insert(format!("{TTL_CMD_KEY_REQUEST_PREFIX}{req_id}"), MockStoreValue::Request(req.clone()));
-        let (resp_tx, resp_rx) = crossbeam_channel::bounded(1);
+        let (resp_tx, resp_rx) = tidb_goruntime::chan::bounded(1);
         state
             .store
             .insert(format!("{TTL_CMD_KEY_RESPONSE_PREFIX}{req_id}"), MockStoreValue::Response(resp_tx));
@@ -470,7 +470,7 @@ impl MockClient {
             }
             // A watcher whose reader is gone still has Go's buffer to fill;
             // only a full buffer blocks.
-            if let Err(crossbeam_channel::TrySendError::Full(_)) = watcher.try_send(req.clone()) {
+            if let Err(tidb_goruntime::chan::TrySendError::Full(_)) = watcher.try_send(req.clone()) {
                 debug_assert!(false, "watcher channel should not be blocked");
                 return (req_id, Err("watcher channel is blocked".to_owned()));
             }
@@ -493,7 +493,7 @@ impl CommandClient for MockClient {
             Ok(resp_rx) => resp_rx,
             Err(error) => return (req_id, Err(error)),
         };
-        crossbeam_channel::select! {
+        tidb_goruntime::select! {
             recv(resp_rx) -> res => match res {
                 Ok(res) => {
                     let result = res.into_result();
@@ -513,7 +513,7 @@ impl CommandClient for MockClient {
 
     fn watch_command(&self, ctx: &Context) -> Receiver<CmdRequest> {
         let mut state = self.lock();
-        let (ch_tx, ch_rx) = crossbeam_channel::bounded(16 + state.store.len());
+        let (ch_tx, ch_rx) = tidb_goruntime::chan::bounded(16 + state.store.len());
         for (key, value) in &state.store {
             if key.starts_with(TTL_CMD_KEY_REQUEST_PREFIX) {
                 if let MockStoreValue::Request(req) = value {

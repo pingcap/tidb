@@ -11,7 +11,6 @@ description = "Go pkg/ingestor/globalsort: merge sort, range splitting and the e
 workspace = true
 
 [dependencies]
-crossbeam-channel = "0.5"
 hex = "0.4"
 serde.workspace = true
 tidb-config-configtypes = { path = "../tidb-config-configtypes" }

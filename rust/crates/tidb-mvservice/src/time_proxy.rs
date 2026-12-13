@@ -24,7 +24,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::{Mutex, RwLock};
 use std::time::Instant;
 
-use crossbeam_channel::{bounded, never, Receiver, Sender};
+use tidb_goruntime::chan::{bounded, never, Receiver, Sender};
 use tidb_timer::go_time::GoTime;
 
 /// Go `MockTimeModule`: a controllable clock for tests, with virtual
@@ -182,7 +182,7 @@ pub fn mvs_now() -> GoTime {
 pub(crate) fn mvs_after(d: i64) -> Receiver<Instant> {
     match current_mock_time_module() {
         Some(m) => m.after(d),
-        None => crossbeam_channel::after(std_duration(d)),
+        None => tidb_goruntime::chan::after(std_duration(d)),
     }
 }
 

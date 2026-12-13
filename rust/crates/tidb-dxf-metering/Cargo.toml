@@ -14,7 +14,6 @@ workspace = true
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-metering-sdk = { path = "../tidb-metering-sdk" }
 getrandom.workspace = true
-crossbeam-channel = "0.5"
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tidb-failpoint = { path = "../tidb-failpoint" }

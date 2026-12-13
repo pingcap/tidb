@@ -22,11 +22,11 @@ use tidb_stats_handle_cache_internal_testutil::new_mock_statistics_table as tabl
 // processor inside the first rejection, then probe a new key before admission.
 #[test]
 fn nonresident_primary_waits_for_admission() {
-    use std::sync::mpsc;
+    use tidb_goruntime::chan as mpsc;
 
     let cache = Lfu::new_for_test(100).unwrap();
-    let (entered_tx, entered_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
+    let (entered_tx, entered_rx) = mpsc::unbounded();
+    let (release_tx, release_rx) = mpsc::unbounded();
     *cache.state.before_trigger.lock().unwrap() = Some(Box::new(move || {
         entered_tx.send(()).unwrap();
         release_rx.recv().unwrap();

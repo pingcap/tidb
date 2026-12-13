@@ -30,7 +30,7 @@ pub use executor::ExecutorStore;
 use tidb_ddl_build::partition_reorg::KvTablePartitionReorg;
 use tidb_ddl_build::table_backfill::KvTableBackfill;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use tidb_goruntime::chan::{unbounded, Receiver, Sender};
 use std::sync::Arc;
 use tidb_goruntime::sync::{Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -765,7 +765,7 @@ fn init_ingest_env(
     if !tidb_ddl_ingest::env::init_global_lightning_env(&ingest_data_dir) {
         return None;
     }
-    let (stop, stopped) = channel::<()>();
+    let (stop, stopped) = unbounded::<()>();
     let session_pool = Arc::clone(session_pool);
     let worker = sql_worker_thread("ddl-clean-up-temp-dir")
         .spawn(move || clean_up_temp_dir_loop(&stopped, session_pool.as_ref(), &ingest_data_dir))
@@ -782,7 +782,7 @@ fn clean_up_temp_dir_loop(
 ) {
     loop {
         match stopped.recv_timeout(CLEAN_UP_TEMP_DIR_INTERVAL) {
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) => {}
             _ => return,
         }
         let se = match session_pool.open_sql_session() {
@@ -843,14 +843,14 @@ fn detect_and_update_classic_compatibility(
     if classic_compatibility_settled() {
         return None;
     }
-    let (stop, stopped) = channel::<()>();
+    let (stop, stopped) = unbounded::<()>();
     let server_info = Arc::clone(server_info);
     let worker = sql_worker_thread("ddl-detect-job-version")
         .spawn(move || loop {
             match stopped.recv_timeout(Duration::from_nanos(
                 DETECT_CLASSIC_COMPATIBILITY_INTERVAL.load(std::sync::atomic::Ordering::SeqCst),
             )) {
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) => {}
                 _ => return,
             }
             if let Err(error) = detect_and_update_classic_compatibility_once(&server_info, store.as_ref()) {
@@ -1052,24 +1052,24 @@ fn wait_ddl_retry_until_stopped(stop: &AtomicBool, delay: Duration) -> Result<()
 
 fn wait_ddl_retry(stopped: &Receiver<()>, delay: Duration) -> Result<(), String> {
     match stopped.recv_timeout(delay) {
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(()),
-        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+        Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) => Ok(()),
+        Ok(()) | Err(tidb_goruntime::chan::RecvTimeoutError::Disconnected) => {
             Err("DDL worker stopped or ownership lost".to_owned())
         }
     }
 }
 
 fn handle_server_state_watch<T>(
-    poll: Result<T, std::sync::mpsc::TryRecvError>,
+    poll: Result<T, tidb_goruntime::chan::TryRecvError>,
     rewatch: impl FnOnce(),
 ) -> bool {
     match poll {
         Ok(_) => true,
-        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+        Err(tidb_goruntime::chan::TryRecvError::Disconnected) => {
             rewatch();
             true
         }
-        Err(std::sync::mpsc::TryRecvError::Empty) => false,
+        Err(tidb_goruntime::chan::TryRecvError::Empty) => false,
     }
 }
 
@@ -1517,7 +1517,7 @@ where
             return;
         }
         let stop = Arc::new(AtomicBool::new(false));
-        let (stop_tx, stopped) = channel();
+        let (stop_tx, stopped) = unbounded();
         let adding_job_watcher = self.notifier.as_ref().and_then(|etcd| {
             let wake = Arc::clone(&self.wake);
             match etcd.watch_key(ADDING_DDL_JOB_NOTIFY_KEY, 0, move |_| {
@@ -1798,7 +1798,7 @@ where
         server_state
             .init(&server_state_context)
             .map_err(|error| error.to_string())?;
-        let (min_job_id_stop, min_job_id_stopped) = channel();
+        let (min_job_id_stop, min_job_id_stopped) = unbounded();
         let min_job_id_worker = sql_worker_thread("ddl-min-job-id-refresher")
             .spawn({
                 let refresher = Arc::clone(&min_job_id_refresher);
@@ -2407,7 +2407,7 @@ mod schema_sync_tests {
 
     #[test]
     fn worker_retry_wait_uses_owner_retirement() {
-        let (stop, stopped) = channel();
+        let (stop, stopped) = unbounded();
         assert!(wait_ddl_retry(&stopped, Duration::ZERO).is_ok());
         // A queued retirement and a disconnected owner both interrupt even
         // an arbitrarily long retry delay; no elapsed-time assertion is needed.
@@ -3733,13 +3733,13 @@ mod schema_sync_tests {
     fn closed_server_state_watch_rewatches_and_reloads() {
         let rewatched = std::sync::atomic::AtomicBool::new(false);
         assert!(handle_server_state_watch::<()>(
-            Err(std::sync::mpsc::TryRecvError::Disconnected),
+            Err(tidb_goruntime::chan::TryRecvError::Disconnected),
             || rewatched.store(true, Ordering::Release),
         ));
         assert!(rewatched.load(Ordering::Acquire));
 
         assert!(!handle_server_state_watch::<()>(
-            Err(std::sync::mpsc::TryRecvError::Empty),
+            Err(tidb_goruntime::chan::TryRecvError::Empty),
             || panic!("an open idle watch must not be replaced"),
         ));
     }

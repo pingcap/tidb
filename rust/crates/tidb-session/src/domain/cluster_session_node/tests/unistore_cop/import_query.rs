@@ -193,7 +193,7 @@ fn capture_import_query(tk: &mut Session, sql: &str) -> QuerySource {
 /// Go `runImportQuery`: runs the captured query in `se`, and returns its
 /// rows.
 fn run_import_query(se: &mut Session, q: &QuerySource, sql: &str, column_cnt: usize) -> Vec<String> {
-    let (tx, rx) = crossbeam_channel::unbounded::<QueryChunk>();
+    let (tx, rx) = tidb_goruntime::chan::unbounded::<QueryChunk>();
     se.run_import_query(&tidb_gocontext::Context::background(), q, sql, column_cnt, IMPORT_QUERY_MEM_QUOTA, &tx).unwrap();
     drop(tx);
     rx.into_iter()
@@ -278,7 +278,7 @@ fn test_import_query_plan_execution() {
                 "import into unused_target from (select {projection} from query_src{})",
                 if empty { " where 1=0" } else { "" }
             );
-            let (tx, rx) = crossbeam_channel::bounded::<QueryChunk>(1);
+            let (tx, rx) = tidb_goruntime::chan::bounded::<QueryChunk>(1);
             let mut worker = stack.factory.open_session(session_context(16)).expect("session opens");
             let error = worker
                 .run_import_query(&tidb_gocontext::Context::background(), &captured, &sql, 2, IMPORT_QUERY_MEM_QUOTA, &tx)
@@ -293,7 +293,7 @@ fn test_import_query_plan_execution() {
     exec_all(&mut tk, &["begin"]);
     let captured = capture_import_query(&mut tk, sql);
     exec_all(&mut tk, &["rollback"]);
-    let (tx, rx) = crossbeam_channel::bounded::<QueryChunk>(1);
+    let (tx, rx) = tidb_goruntime::chan::bounded::<QueryChunk>(1);
     let mut worker = stack.factory.open_session(session_context(17)).expect("session opens");
     worker
         .run_import_query(&tidb_gocontext::Context::background(), &captured, sql, 1, IMPORT_QUERY_MEM_QUOTA, &tx)
@@ -542,7 +542,7 @@ fn test_import_query_step() {
     let _sort = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/dxf/importinto/errorWhenSortChunk", "return(true)");
     let mut subtask = new_query_subtask(fail_store.as_ref(), 6);
     let input_meta = subtask.meta.clone();
-    let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+    let (done_tx, done_rx) = tidb_goruntime::chan::bounded(1);
     let runner = {
         let (step, ctx) = (Arc::clone(&fail_step), ctx.clone());
         std::thread::spawn(move || {

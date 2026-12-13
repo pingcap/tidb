@@ -937,10 +937,10 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
         session: &AnalyzeStatement,
     ) -> Result<std::collections::BTreeMap<(i64, i64), GlobalStatsInfo>, ClusterAnalyzeError> {
         let build_stats_concurrency = session.build_stats_concurrency.clamp(1, self.tasks.len());
-        let (task_tx, task_rx) = crossbeam_channel::bounded::<usize>(build_stats_concurrency);
-        let (results_tx, results_rx) = crossbeam_channel::bounded::<AnalyzeResults>(1);
+        let (task_tx, task_rx) = tidb_goruntime::chan::bounded::<usize>(build_stats_concurrency);
+        let (results_tx, results_rx) = tidb_goruntime::chan::bounded::<AnalyzeResults>(1);
         // Go `errExitCh`: dropping the sender closes it.
-        let (err_exit_tx, err_exit_rx) = crossbeam_channel::bounded::<()>(0);
+        let (err_exit_tx, err_exit_rx) = tidb_goruntime::chan::bounded::<()>(0);
         let err_exit_tx = Mutex::new(Some(err_exit_tx));
         let taken = (0..self.tasks.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect::<Vec<_>>();
         let mut global_stats_map = std::collections::BTreeMap::new();
@@ -971,7 +971,7 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
                 result
             }));
             for task in 0..self.tasks.len() {
-                crossbeam_channel::select! {
+                tidb_goruntime::select! {
                     send(task_tx, task) -> sent => if sent.is_err() { break },
                     recv(err_exit_rx) -> _ => break,
                 }
@@ -1017,9 +1017,9 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
     /// task's results and ends the worker, as Go's recovered goroutine does.
     fn analyze_worker(
         &self,
-        task_rx: &crossbeam_channel::Receiver<usize>,
-        results_tx: &crossbeam_channel::Sender<AnalyzeResults>,
-        err_exit_rx: &crossbeam_channel::Receiver<()>,
+        task_rx: &tidb_goruntime::chan::Receiver<usize>,
+        results_tx: &tidb_goruntime::chan::Sender<AnalyzeResults>,
+        err_exit_rx: &tidb_goruntime::chan::Receiver<()>,
         taken: &[std::sync::atomic::AtomicBool],
     ) {
         while let Ok(task) = task_rx.recv() {
@@ -1029,7 +1029,7 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
                 self.finish(task, Some(&error.to_sql_error().message));
                 return;
             }
-            if matches!(err_exit_rx.try_recv(), Err(crossbeam_channel::TryRecvError::Disconnected)) {
+            if matches!(err_exit_rx.try_recv(), Err(tidb_goruntime::chan::TryRecvError::Disconnected)) {
                 self.finish(task, Some(&interrupted().to_string()));
                 return;
             }
@@ -1068,17 +1068,17 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
     /// take finishes its job here.
     fn try_send_analyze_result(
         &self,
-        results_tx: &crossbeam_channel::Sender<AnalyzeResults>,
-        err_exit_rx: &crossbeam_channel::Receiver<()>,
+        results_tx: &tidb_goruntime::chan::Sender<AnalyzeResults>,
+        err_exit_rx: &tidb_goruntime::chan::Receiver<()>,
         result: AnalyzeResults,
     ) {
-        let dropped = crossbeam_channel::select! {
+        let dropped = tidb_goruntime::select! {
             send(results_tx, result) -> sent => match sent {
                 Ok(()) => {
                     tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/analyzeResultSent", &mut ());
                     None
                 }
-                Err(crossbeam_channel::SendError(result)) => Some(result),
+                Err(tidb_goruntime::chan::SendError(result)) => Some(result),
             },
             recv(err_exit_rx) -> _ => None,
         };
@@ -1094,7 +1094,7 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
         build_stats_concurrency: usize,
         session: &AnalyzeStatement,
         global_stats_map: &mut std::collections::BTreeMap<(i64, i64), GlobalStatsInfo>,
-        results_rx: &crossbeam_channel::Receiver<AnalyzeResults>,
+        results_rx: &tidb_goruntime::chan::Receiver<AnalyzeResults>,
     ) -> Result<(), ClusterAnalyzeError> {
         // The concurrency of saving partition-level stats does not exceed the
         // number of tasks.
@@ -1124,10 +1124,10 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
         save_stats_concurrency: usize,
         session: &AnalyzeStatement,
         global_stats_map: &mut std::collections::BTreeMap<(i64, i64), GlobalStatsInfo>,
-        results_rx: &crossbeam_channel::Receiver<AnalyzeResults>,
+        results_rx: &tidb_goruntime::chan::Receiver<AnalyzeResults>,
     ) -> Result<(), ClusterAnalyzeError> {
-        let (save_tx, save_rx) = crossbeam_channel::bounded::<AnalyzeResults>(save_stats_concurrency);
-        let (err_tx, err_rx) = crossbeam_channel::bounded::<String>(save_stats_concurrency);
+        let (save_tx, save_rx) = tidb_goruntime::chan::bounded::<AnalyzeResults>(save_stats_concurrency);
+        let (err_tx, err_rx) = tidb_goruntime::chan::bounded::<String>(save_stats_concurrency);
         let analyze_snapshot = session.analyze_snapshot;
         let need_global_stats = session.dynamic_partition_prune;
         std::thread::scope(|scope| {
@@ -1162,7 +1162,7 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
                 }
                 handle_global_stats_map(need_global_stats, global_stats_map, &results);
                 tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/analyzeBeforeSendToSaveResults", &mut ());
-                if let Err(crossbeam_channel::SendError(results)) = save_tx.send(results) {
+                if let Err(tidb_goruntime::chan::SendError(results)) = save_tx.send(results) {
                     self.finish(results.task, Some(&interrupted().to_string()));
                 }
             }

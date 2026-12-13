@@ -23,7 +23,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::{Condvar, Mutex};
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender};
+use tidb_goruntime::chan::{Receiver, Sender};
 use tidb_proto::mpp;
 use tidb_proto::tipb;
 
@@ -81,9 +81,9 @@ impl ExchangerTunnel {
     /// `buildMPPExchangeSender`: a ten-chunk data channel, a one-error
     /// channel).
     pub(crate) fn new(source_task: mpp::TaskMeta, target_task: mpp::TaskMeta) -> Self {
-        let (data_tx, data_rx) = crossbeam_channel::bounded(10);
-        let (connected_tx, connected_rx) = crossbeam_channel::bounded(0);
-        let (err_tx, err_rx) = crossbeam_channel::bounded(1);
+        let (data_tx, data_rx) = tidb_goruntime::chan::bounded(10);
+        let (connected_tx, connected_rx) = tidb_goruntime::chan::bounded(0);
+        let (err_tx, err_rx) = tidb_goruntime::chan::bounded(1);
         Self {
             data_tx: Mutex::new(Some(data_tx)),
             data_rx,

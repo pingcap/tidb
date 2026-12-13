@@ -6,7 +6,7 @@ use super::*;
 fn client_with_worker(
     work: impl FnOnce(mpsc::Receiver<EtcdCommand>) + Send + 'static,
 ) -> EtcdClient {
-    let (commands, receiver) = mpsc::channel();
+    let (commands, receiver) = mpsc::unbounded();
     let (shutdown, _) = watch::channel(false);
     EtcdClient {
         namespace: Vec::new(),
@@ -248,13 +248,13 @@ fn test_namespace_operations_real_etcd() {
     assert_eq!(entries[0].key, b"key");
     assert_eq!(entries[0].lease, lease);
 
-    let (events_tx, events_rx) = mpsc::channel();
+    let (events_tx, events_rx) = mpsc::unbounded();
     let mut event_watch = a
         .watch_key(b"key".to_vec(), revision + 1, move |event| {
             events_tx.send(event.clone()).unwrap();
         })
         .unwrap();
-    let (single_tx, single_rx) = mpsc::channel();
+    let (single_tx, single_rx) = mpsc::unbounded();
     let mut single_watch = a
         .watch_key_responses(
             b"key".to_vec(),
@@ -265,7 +265,7 @@ fn test_namespace_operations_real_etcd() {
             },
         )
         .unwrap();
-    let (prefix_tx, prefix_rx) = mpsc::channel();
+    let (prefix_tx, prefix_rx) = mpsc::unbounded();
     let mut prefix_watch = a
         .watch_prefix_responses(
             b"ke".to_vec(),

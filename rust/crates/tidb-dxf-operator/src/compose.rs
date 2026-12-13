@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crossbeam_channel::{Receiver, RecvError, SendError, Sender};
+use tidb_goruntime::chan::{Receiver, RecvError, SendError, Sender};
 use tidb_resourcemanager_poolmanager::Channel;
 
 /// Go `WithSource`.
@@ -73,7 +73,7 @@ impl<T> SimpleDataChannel<T> {
             return false;
         };
         let [own, parent] = context.done();
-        crossbeam_channel::select! {
+        tidb_goruntime::select! {
             send(sender, value) -> sent => sent.is_ok(),
             recv(own) -> _ => false,
             recv(parent) -> _ => false,

@@ -427,14 +427,14 @@ mod tests {
 
     #[test]
     fn public_eviction_operations_cannot_outlive_close() {
-        use std::sync::mpsc;
+        use tidb_goruntime::chan as mpsc;
         use std::time::Duration;
 
         for set_capacity in [false, true] {
             let cache = Arc::new(Lfu::new_for_test(100).unwrap());
             let owner = Arc::downgrade(cache.primary().as_ref().unwrap());
-            let (entered_tx, entered_rx) = mpsc::channel();
-            let (release_tx, release_rx) = mpsc::channel();
+            let (entered_tx, entered_rx) = mpsc::unbounded();
+            let (release_tx, release_rx) = mpsc::unbounded();
             *cache.state.before_trigger.lock().unwrap() = Some(Box::new(move || {
                 entered_tx.send(()).unwrap();
                 release_rx.recv().unwrap();
@@ -450,7 +450,7 @@ mod tests {
                 })
             };
             entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            let (closed_tx, closed_rx) = mpsc::channel();
+            let (closed_tx, closed_rx) = mpsc::unbounded();
             let closer = {
                 let cache = Arc::clone(&cache);
                 std::thread::spawn(move || {
@@ -472,13 +472,13 @@ mod tests {
 
     #[test]
     fn close_waits_for_active_primary_operations_and_other_closers() {
-        use std::sync::mpsc;
+        use tidb_goruntime::chan as mpsc;
         use std::time::Duration;
 
         let cache = Arc::new(Lfu::new_for_test(100).unwrap());
         let primary_operation = cache.primary();
-        let (started_tx, started_rx) = mpsc::channel();
-        let (done_tx, done_rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::unbounded();
+        let (done_tx, done_rx) = mpsc::unbounded();
         let threads: Vec<_> = (0..2)
             .map(|_| {
                 let cache = Arc::clone(&cache);

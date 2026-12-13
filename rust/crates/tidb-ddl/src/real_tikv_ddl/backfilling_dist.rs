@@ -2177,7 +2177,7 @@ pub(super) fn execute_dist_task<S: StoreClient>(
         .ok_or_else(|| ClusterDdlError::backfill_message("the DDL session pool has no sessions".to_owned()))?;
     let sys_tbl_mgr = tidb_ddl_systable::SystemTableManager::new(pool);
     // Go `done`: closed when the task wait returns, which ends the modify loop.
-    let (done_tx, done) = crossbeam_channel::bounded::<()>(0);
+    let (done_tx, done) = tidb_goruntime::chan::bounded::<()>(0);
     std::thread::scope(|scope| {
         scope.spawn(|| {
             crate::index::modify_task_param_loop(

@@ -740,7 +740,7 @@ impl TableImporter {
     pub fn import_selected_rows(
         &self,
         ctx: &Context,
-        chunk_ch: &crossbeam_channel::Receiver<super::chunk_process::QueryChunk>,
+        chunk_ch: &tidb_goruntime::chan::Receiver<super::chunk_process::QueryChunk>,
     ) -> Result<SelectedRowsImported, super::chunk_process::ChunkError> {
         let data_engine = self.open_data_engine(ctx, 1)?;
         let index_engine = match self.open_index_engine(ctx, INDEX_ENGINE_ID) {
