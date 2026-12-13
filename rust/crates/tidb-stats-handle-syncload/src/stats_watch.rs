@@ -186,6 +186,14 @@ impl SharedStats {
         }
     }
 
+    /// Go `StatsCache.WaitForAsyncUpdates`: the cache's buffered admissions
+    /// are applied, so a later `Get` sees them and a later put of a table
+    /// still queued is an update rather than a second admission (which the
+    /// LFU rejects, keeping the first object).
+    pub fn wait_for_async_updates(&self) {
+        self.cache.wait_for_async_updates();
+    }
+
     /// Go `StatsCache.Get`: the canonical cache object, which may be the
     /// `PseudoTable` a cache miss cached (see
     /// [`Self::get_physical_table_stats`]).

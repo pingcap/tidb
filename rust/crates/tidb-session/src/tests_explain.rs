@@ -2116,6 +2116,43 @@ fn determinate_explain_reports_the_pseudo_table_get_stats_table_returns() {
     );
 }
 
+/// A test's published table is the one later lookups return, even when the
+/// cache's admission of an earlier object for the key is still queued (as
+/// ANALYZE's may be): a second admission of a key is rejected by the LFU,
+/// which keeps the first object, so Go tests wait with
+/// `h.Cache().WaitForAsyncUpdates()` before replacing it.
+#[test]
+fn a_published_table_replaces_one_still_being_admitted() {
+    let mut session = Session::new();
+    session.run("CREATE TABLE t(a INT, b INT)").unwrap();
+    session.run("INSERT INTO t VALUES (1,1),(2,2)").unwrap();
+    session.run("ANALYZE TABLE t").unwrap();
+    let shared = session.shared_catalog();
+    let id = match shared.lock().unwrap().table_in("test", "t").unwrap() {
+        tidb_infoschema::TableEntry::Kv(table) => table.table_id(),
+        _ => panic!("t is not a KV table"),
+    };
+    let analyzed = session.stats_table_for_test(id).expect("analyzed");
+    for round in 0..20 {
+        // A key the cache has never held: each publish of it starts as an
+        // admission.
+        let key = id + 1_000 + round;
+        let copy = || {
+            let mut table = analyzed.copy_as(tidb_stats::CopyIntent::AllDataWritable);
+            table.hist_coll.physical_id = key;
+            Arc::new(table)
+        };
+        let (first, second) = (copy(), copy());
+        session.update_stats_cache_with(vec![first]);
+        session.update_stats_cache_with(vec![Arc::clone(&second)]);
+        session.node().domain().stats.wait_for_async_updates();
+        assert!(
+            Arc::ptr_eq(&session.stats_table_for_test(key).expect("published"), &second),
+            "round {round}: the cache kept the first table"
+        );
+    }
+}
+
 /// Port of Go `TestPartialStatsInExplain`'s SQL matrix. The compact in-memory
 /// session has no asynchronous histogram loader, so model its before/after
 /// states by changing the cached item load statuses around the same queries.

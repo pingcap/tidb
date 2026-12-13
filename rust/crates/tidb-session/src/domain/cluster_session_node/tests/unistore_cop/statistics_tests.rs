@@ -480,16 +480,10 @@ fn auto_analyze_priority_queue_uses_shared_stats_ddl_and_ordinary_analyze_path()
         &format!("INSERT INTO queue_locked VALUES {values}"),
     );
     rows(&mut session, "LOCK STATS queue_locked");
-    let reloads = stack._stats_reloader.stats().reloads;
     rows(&mut session, "FLUSH STATS_DELTA *.*");
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while stack._stats_reloader.stats().reloads == reloads {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "statistics update did not run after FLUSH STATS_DELTA"
-        );
-        tidb_goruntime::proc::sleep(Duration::from_millis(10));
-    }
+    // Go `h.Cache().Update`: a reload pass that read before the flush
+    // would leave the cache without the flushed counts.
+    session.update_stats_cache().expect("statsHandle.Update");
 
     let catalog = factory.catalog.get_latest();
     let analyze_id = catalog
@@ -567,16 +561,10 @@ fn auto_analyze_priority_queue_uses_shared_stats_ddl_and_ordinary_analyze_path()
     factory.handle_auto_analyze_tick(false, Duration::ZERO);
     assert!(!queue.is_initialized());
     rows(&mut session, "UNLOCK STATS queue_locked");
-    let reloads = stack._stats_reloader.stats().reloads;
     rows(&mut session, "FLUSH STATS_DELTA *.*");
-    let reload_deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while stack._stats_reloader.stats().reloads == reloads {
-        assert!(
-            std::time::Instant::now() < reload_deadline,
-            "statistics update did not run after unlocking the table"
-        );
-        tidb_goruntime::proc::sleep(Duration::from_millis(10));
-    }
+    // Go `h.Cache().Update`: a reload pass that read before the flush
+    // would leave the cache without the flushed counts.
+    session.update_stats_cache().expect("statsHandle.Update");
     rows(
         &mut session,
         "SET GLOBAL tidb_analyze_column_options = 'ALL'",
@@ -641,13 +629,10 @@ fn auto_analyze_skips_configured_column_types_like_go() {
         &mut session,
         &format!("INSERT INTO queue_skip_types VALUES {values}"),
     );
-    let reloads = stack._stats_reloader.stats().reloads;
     rows(&mut session, "FLUSH STATS_DELTA *.*");
-    let reload_deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while stack._stats_reloader.stats().reloads == reloads {
-        assert!(std::time::Instant::now() < reload_deadline);
-        tidb_goruntime::proc::sleep(Duration::from_millis(10));
-    }
+    // Go `h.Cache().Update`: a reload pass that read before the flush
+    // would leave the cache without the flushed counts.
+    session.update_stats_cache().expect("statsHandle.Update");
     rows(
         &mut session,
         "SET GLOBAL tidb_analyze_skip_column_types = 'json'",

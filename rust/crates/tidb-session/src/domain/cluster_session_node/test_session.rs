@@ -312,6 +312,11 @@ impl super::NodeConn {
     /// Updated: tables})`: the node's statistics cache takes `tables` as
     /// they are, as Go's mock-statistics tests install theirs.
     pub(crate) fn update_stats_cache_with(&self, tables: Vec<Arc<tidb_stats::Table>>) {
+        // Go tests wait (`h.Cache().WaitForAsyncUpdates()`) before replacing
+        // what ANALYZE just published: while its admission is still queued,
+        // this table would be a second admission of the same key, which the
+        // LFU rejects, so `Get` would keep returning ANALYZE's object.
+        self.domain().stats.wait_for_async_updates();
         for table in tables {
             self.domain()
                 .stats
