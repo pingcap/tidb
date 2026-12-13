@@ -17,7 +17,7 @@
 //! The parent owns child Open/Close and the built table until this stage closes.
 
 use std::collections::VecDeque;
-use tidb_goruntime::chan::Receiver as CompletionReceiver;
+use tidb_goruntime::chan::{self, Receiver as CompletionReceiver};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -54,7 +54,7 @@ struct FetcherHandle {
 struct ProbeFetcher {
     requests: Receiver<FetchRequest>,
     inputs: Vec<Sender<Chunk>>,
-    events: Sender<ProbeWorkerEvent>,
+    events: chan::Sender<ProbeWorkerEvent>,
     close: Receiver<()>,
     killed: Receiver<()>,
     memory: StatementMemory,
@@ -71,7 +71,7 @@ enum FetchResult {
 }
 
 pub struct ProbeStage {
-    events: Receiver<ProbeWorkerEvent>,
+    events: Option<chan::Receiver<ProbeWorkerEvent>>,
     close_signal: Option<Sender<()>>,
     scan_ready: Option<Sender<()>>,
     recycles: Vec<Sender<Chunk>>,
@@ -139,11 +139,11 @@ impl ProbeStage {
             .as_ref()
             .ok_or_else(|| ExecError::internal("probe source missing before stage start"))?
             .max_chunk_size();
-        let (events_tx, events) = bounded(concurrency + 1);
+        let (events_tx, events) = chan::bounded(concurrency + 1);
         let (close_signal, close) = bounded(0);
         let (scan_ready, scan) = bounded(0);
         let mut stage = Self {
-            events,
+            events: Some(events),
             close_signal: Some(close_signal),
             scan_ready: Some(scan_ready),
             recycles: Vec::with_capacity(concurrency),
@@ -172,10 +172,10 @@ impl ProbeStage {
         let run = Arc::new(run);
         for id in 0..concurrency {
             // Go `hash_join_base.go` `joinChkResourceCh`: `exec.NewFirstChunk`.
-            let (worker, ports) = ProbeWorkerV2::new(
+            let (worker, ports) = ProbeWorkerV2::new_with_events(
                 id,
                 output.new_first_chunk(),
-                events_tx.clone(),
+                events_tx.clone().into(),
                 close.clone(),
                 scan.clone(),
             );
@@ -198,11 +198,10 @@ impl ProbeStage {
                     }),
                 ));
             }
-            let (run, memory, errors, close) = (
+            let (run, memory, errors) = (
                 Arc::clone(&run),
                 stage.memory.clone(),
                 events_tx.clone(),
-                close.clone(),
             );
             let worker_pool = stage
                 .workers
@@ -216,10 +215,7 @@ impl ProbeStage {
                         Ok(())
                     });
                     if let Err(error) = result {
-                        select_biased! {
-                            recv(close) -> _ => {},
-                            send(errors, ProbeWorkerEvent::Error { worker_id: id, error }) -> _ => {},
-                        }
+                        let _ = errors.send(ProbeWorkerEvent::Error { worker_id: id, error });
                     }
                 })
                 .map_err(|_| ExecError::internal("hash join probe worker pool stopped"))?;
@@ -358,16 +354,21 @@ impl ProbeStage {
                     self.finish_fetch();
                 }
             }
-            let event = match self.events.try_recv() {
+            let events = self.events.as_ref().expect("active stage has a receiver");
+            let event = match events.try_recv() {
                 Ok(event) => event,
                 Err(TryRecvError::Empty) if !self.resources.is_empty() => continue,
-                Err(TryRecvError::Empty) => select_biased! {
-                    recv(killed) -> _ => {
+                Err(TryRecvError::Empty) => {
+                    // Workers publish their kill errors. Suspend only this
+                    // session and keep kill priority over a concurrent result.
+                    let event = events.recv();
+                    self.memory.check()?;
+                    if !matches!(killed.try_recv(), Err(TryRecvError::Empty)) {
                         self.memory.check()?;
                         return Err(ExecError::internal("probe kill event without a kill reason"));
-                    },
-                    recv(self.events) -> event => event.map_err(|_| ExecError::internal("probe workers exited without completion"))?,
-                },
+                    }
+                    event.map_err(|_| ExecError::internal("probe workers exited without completion"))?
+                }
                 Err(TryRecvError::Disconnected) => {
                     return Err(ExecError::internal(
                         "probe workers exited without completion",
@@ -438,6 +439,9 @@ impl ProbeStage {
     /// The parent may release the built table and close children after this.
     pub fn close(&mut self) -> Result<(), ExecError> {
         self.close_signal.take();
+        // A worker or the fetcher can be blocked publishing to a full queue.
+        // Disconnect before joining either, including on early LIMIT.
+        drop(self.events.take());
         self.scan_ready.take();
         self.finish_fetch();
         let mut error = None;
@@ -463,7 +467,6 @@ impl ProbeStage {
             }
         }
         self.recycles.clear();
-        while self.events.try_recv().is_ok() {}
         self.finished = true;
         error.map_or(Ok(()), Err)
     }
@@ -575,17 +578,11 @@ impl ProbeFetcher {
     }
 
     fn report_done(&self) {
-        select_biased! {
-            recv(self.close) -> _ => {},
-            send(self.events, ProbeWorkerEvent::FetcherDone) -> _ => {},
-        }
+        let _ = self.events.send(ProbeWorkerEvent::FetcherDone);
     }
 
     fn report_error(&self, error: ExecError) {
-        select_biased! {
-            recv(self.close) -> _ => {},
-            send(self.events, ProbeWorkerEvent::FetcherError { error }) -> _ => {},
-        }
+        let _ = self.events.send(ProbeWorkerEvent::FetcherError { error });
     }
 
     fn send_input(&self, worker_id: usize, chunk: Chunk) -> Result<bool, ExecError> {
