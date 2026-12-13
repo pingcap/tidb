@@ -39,7 +39,19 @@ struct Signals {
 /// nonblocking retries cannot rendezvous with a peer on a zero-sized channel.
 #[must_use]
 pub fn bounded<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
-    let (sender, receiver) = crossbeam_channel::bounded(capacity);
+    wrap(crossbeam_channel::bounded(capacity))
+}
+
+/// A result queue for work whose admission already limits outstanding
+/// results. Publication never waits for the consumer to resume.
+#[must_use]
+pub fn unbounded<T>() -> (Sender<T>, Receiver<T>) {
+    wrap(crossbeam_channel::unbounded())
+}
+
+fn wrap<T>(
+    (sender, receiver): (crossbeam_channel::Sender<T>, crossbeam_channel::Receiver<T>),
+) -> (Sender<T>, Receiver<T>) {
     let signals = Arc::new(Signals::default());
     (
         Sender { inner: sender, endpoint: Arc::new(Endpoint { signals: Arc::clone(&signals) }) },
