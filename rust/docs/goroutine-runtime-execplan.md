@@ -52,26 +52,47 @@ is `cargo build --release -p tidb-server` copied to `bench/bin/tidb-server-rust`
 
 ## Milestones (remaining)
 
-State (2026-12-13): goroutines are LocalSet tasks of their worker's
-current-thread runtime, placed packed (4 per worker under 70% busy); a
-goroutine's point reads and writes use a per-worker TiKV transport; Go-style
-locks, barrier and channel. sysbench 16 threads vs Go: point select 87 vs
-101 us/query; read_only 164 vs 141; update_non_index 278 vs 239; insert
-402 vs 343.
+State (2026-12-13, after 9855b47ef4): workers wake by Go's wakep rule
+(Parking); the PD client's goroutines run on a Dedicated thread; the PD
+oracle dispatches on the caller. Interleaved A/B, 16 threads, tidb CPU
+us/query: update 265.6 (Go 226.6), insert 401 (Go 315), point select 95.0
+(Go 100.7), read_only 169.7 at 1.8k TPS (Go 133 at 2.5k TPS).
 
-1. Close the write and range-read gaps: profile update/insert/read_only
-   with nothing else running (a gate skews it). Leads: crossbeam channel
-   wakes on the write path, TSO and other PD traffic on the shared store
-   runtime (cross-thread wakes), coprocessor workers on their own runtime.
-2. Remaining thread-blocking waits on the statement path (std/crossbeam
-   channels, JoinHandle::join, thread::sleep): with packed placement a wait
-   whose producer is a worker-mate deadlocks, any other stalls the worker.
-   Convert to tidb_goruntime::chan / proc::sleep as found.
-3. Contended locks: per-statement global locks (Go keeps such state per
-   session); the shelved raw lock (tidb-wt/rawlocks/) hangs oltp_read_only.
-4. Blocking watchdog for debug and test builds.
+Measured with ps user/sys and xctrace (see Findings), the remaining gap is
+user CPU, not wakes or syscalls (update: user 185 vs 131, sys 82 vs 101).
+
+1. Per-statement SQL-layer state (update: Rust SQL layer ~70 us/query of
+   self time vs Go ~21): statement observation begin+finish 19 us
+   (begin_process_plan_info drops the previous ProcessPlanInfo, 8 us, whose
+   plan-source closure captures a whole statement context; summary_stmt
+   3.8; log_slow_query 1.3), get_plan_from_plan_cache 17 us
+   (session_statement_context 11.5, bind 6 of which
+   get_latest_version_from_stats_table 1.7), the remaining 18 us of
+   execute_cached_prepared_dml_for around the update itself. Port each
+   against Go's per-statement work (Go builds far less per statement).
+2. KV client user CPU 30 us/query vs Go's ~14 (client-go + grpc + proto).
+3. Allocation and copying 37 us/query vs Go's ~20 (malloc + GC).
+4. Resource-group tagger: Go snapshots the plan digest into a tag builder
+   when the option is set (stmtctx GetResourceGroupTagger); the port locks
+   the session's plan cell on every RPC. Port Go's value semantics.
+5. read_only throughput (1.8k vs 2.5k TPS): latency, not CPU; profile the
+   range queries.
+6. Batching: Rust sends 1.51 TiKV batches per update query (avg batch
+   1.33) where Go sends 1.05 (avg 1.91): per-worker transports only batch
+   their own worker's goroutines.
+7. Remaining thread-blocking waits on the statement path; blocking
+   watchdog for debug and test builds.
 
 ## Findings
+
+- 2026-12-13: pprof on macOS (Rust's :10180 and Go's alike) attributes
+  samples to threads blocked in kevent/condvar waits: process-wide SIGPROF
+  goes to whichever thread the kernel picks. Go's own profile showed 90% in
+  usleep/pthread_cond_wait/kevent. Wake costs looked like 30% of update
+  CPU; removing most of them (Parking, PD home) gained 3%. Measure with
+  `ps -o utime,time` per query and Instruments (`xcrun xctrace record
+  --template 'Time Profiler' --attach PID`), aggregated by
+  tidb-wt/bench/tools/tp.py and tpcat.py.
 
 - Per-worker TiKV transports (client-rust connection_thread with a
   per-worker reactor hook) made point select worse: 43.7k TPS, 166 us, and
@@ -96,6 +117,16 @@ deadline change, several per command), `ClientStream::write` 23 s. Go spends
 ~29 us in all syscalls.
 
 ## Decision Log
+
+- 2026-12-13: the PD client's goroutines (TSO dispatcher, stream receive
+  loops, gRPC connections) run on one Dedicated thread (client-rust
+  pd::home): as store-runtime tasks every hand-off could wake another
+  thread. Not a goroutine worker: a running goroutine would delay TSO for
+  every session.
+- 2026-12-13: a worker's runtime is unparked only while the worker is
+  parked (Parking, Go's wakep rule), via tokio's before_park/after_unpark
+  hooks; tokio's current-thread scheduler unparks its driver on every
+  remote wake otherwise.
 
 - 2026-12-13: goroutines run as tasks of their worker's runtime (reversing
   "goroutine code outside any runtime context"): tokio wakes a
