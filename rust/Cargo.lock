@@ -10314,6 +10314,7 @@ dependencies = [
  "crossbeam-channel",
  "event-listener",
  "itoa",
+ "libc",
  "parking_lot",
  "serde",
  "serde_json",

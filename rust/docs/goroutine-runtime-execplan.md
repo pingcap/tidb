@@ -99,11 +99,13 @@ user CPU, not wakes or syscalls (update: user 185 vs 131, sys 82 vs 101).
       kind in production code outside tidb-goruntime; the gate's --check
       holds every count at 0. Not covered textually: std JoinHandle::join
       and other OS waits (milestone d's watchdog catches them at runtime).
-   d. Sysmon (Go's): one monitor thread sets a worker's preempt flag when a
-      goroutine has run past its slice (schedtick unchanged), samples
-      worker thread CPU for placement (no clock reads on resume), and in
-      test builds panics with the goroutine's identity when a worker is
-      OS-blocked while it has pending wakes.
+   d. DONE: proc::sysmon (Go's), one thread every 10 ms: a poll still
+      running since its last look sets the worker's preempt flag
+      (preempt_point reads it; the resume path reads no clock, only bumps
+      schedtick); worker load is thread CPU over wall time (thread_info on
+      macOS, pthread_getcpuclockid on Linux); a poll still running, off
+      CPU, with a pending wake for >= 1 s is reported with the goroutine's
+      spawn location, and debug builds abort at 20 s.
    e. Own run queue per worker (replacing tokio LocalSet task scheduling)
       with priority classes: user statements above internal background
       work (DDL, analyze, stats, TTL); resource-group priority within user

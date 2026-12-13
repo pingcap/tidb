@@ -966,7 +966,8 @@ impl<'a, T> SelectCase<'a> for SendCase<'a, T> {
 /// The most cases one select takes ([`select!`](crate::select)'s limit).
 const MAX_CASES: usize = 32;
 
-/// The cases' channel locks, held (Go `sellock`).
+/// The cases' channel locks, held (Go `sellock`) until dropped.
+#[allow(dead_code)]
 enum Locked<'a> {
     /// A plain send or receive: no array to build and drop.
     One(Option<MutexGuard<'a, ()>>),
