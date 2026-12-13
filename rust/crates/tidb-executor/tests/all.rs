@@ -46,3 +46,4 @@ mod txn_summary_source;
 
 // Go's test binary links `planner/core`, whose `init` sets `expression.BuildSimpleExpr`.
 tidb_planner_init::link!();
+mod single_chunk_first_row;

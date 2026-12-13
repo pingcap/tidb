@@ -51,6 +51,10 @@ use crate::agg_spill::{AggSpillDiskAction, ParallelAggSpillDiskAction, ParallelH
 use crate::agg_util::{get_group_key, recover_hash_agg, AfFinalResult, GroupKeys, WaitGroup};
 use crate::stats::HashAggRuntimeStats;
 
+mod single_chunk;
+#[cfg(test)]
+mod single_chunk_tests;
+
 /// The construction a `HashAggExec` needs from Go's executor builder.
 pub struct HashAggExecBuild {
     /// Go `PartialAggFuncs`: every function in the unparallel path, the
@@ -141,6 +145,7 @@ pub struct HashAggExec<C: Columns + Send + Sync + 'static> {
     tmp_chk_for_spill: Chunk,
     spill_action: Option<Arc<AggSpillDiskAction>>,
 
+    lookahead: Option<single_chunk::Lookahead>,
     // The parallel path.
     parallel: Option<ParallelExec<C>>,
     parallel_exec_valid: bool,
@@ -202,6 +207,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             is_child_drained: false,
             tmp_chk_for_spill,
             spill_action: None,
+            lookahead: None,
             parallel: None,
             parallel_exec_valid: false,
             enable_parallel_hashagg_spill: build.enable_parallel_hashagg_spill,
@@ -238,6 +244,11 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         self.mem_tracker.reset();
         if self.track_aggregate_memory_usage {
             self.mem_tracker.attach_to(self.memory.stmt_tracker());
+        }
+        if self.lookahead.is_some() {
+            self.is_unparallel_exec = false;
+            self.cursor_4_group_key = 0;
+            return Ok(());
         }
         if self.is_unparallel_exec {
             self.init_for_unparallel_exec()?;
@@ -455,6 +466,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                 let _ = child_tx.send(child);
             },
         );
+        let mut prefix = self.lookahead.as_mut().map(std::mem::take).unwrap_or_default();
         let fetcher = {
             let mut fetcher_child = fetcher_child;
             let mem_tracker = Arc::clone(&self.mem_tracker);
@@ -510,7 +522,11 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                         },
                     };
                     let m_size = input.chk.memory_usage();
-                    let result = fetcher_child.get_mut().next(&mut input.chk);
+                    let result = match prefix.replay(&mut input.chk, &mem_tracker) {
+                        Ok(true) => Ok(()),
+                        Ok(false) => fetcher_child.get_mut().next(&mut input.chk),
+                        Err(error) => Err(error),
+                    };
                     if let Err(error) = result {
                         let _ = final_output_sender.send(AfFinalResult { chk: None, err: Some(error), give_back_ch: None });
                         let _ = mem_tracker.consume(-m_size);
@@ -833,6 +849,11 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
 
     /// Go `getNextChunk`: the child's next chunk, then each spilled one.
     fn get_next_chunk(&mut self) -> Result<(), ExecError> {
+        if let Some(prefix) = &mut self.lookahead {
+            if prefix.replay(&mut self.child_result, &self.mem_tracker)? {
+                return Ok(());
+            }
+        }
         self.child_result.reset();
         if !self.is_child_drained {
             self.child.as_mut().expect("the serial path owns its child").next(&mut self.child_result)?;
@@ -909,6 +930,7 @@ impl<C: Columns + Send + Sync + 'static> Executor for HashAggExec<C> {
 
     fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
         req.reset();
+        self.choose_first_row_path()?;
         if self.is_unparallel_exec {
             return self.unparallel_exec(req);
         }
@@ -916,6 +938,7 @@ impl<C: Columns + Send + Sync + 'static> Executor for HashAggExec<C> {
     }
 
     fn close(&mut self) -> Result<(), ExecError> {
+        self.clear_lookahead();
         if let (Some((source, plan_id)), Some(stats)) = (&self.runtime_stats, self.stats.take()) {
             source.register_stats(*plan_id, Box::new(stats.snapshot()));
         }

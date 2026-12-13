@@ -1555,6 +1555,8 @@ fn resolved_descriptors(descriptors: &[AggFuncDesc], child_schema: &Schema) -> R
     Ok(Some(resolved_all))
 }
 
+mod single_chunk;
+
 /// Go `buildHashAggFromChildExec`: the HashAgg Go's TiDB tier runs, under
 /// the same conditions as [`build_stream_agg_from_child_exec`]. A parallel
 /// one splits each function into its partial and final halves (an AVG's
@@ -1636,6 +1638,7 @@ fn build_hash_agg_from_child_exec(
         .map_or(tidb_vardef::defaults::DEF_TIDB_ENABLE_PARALLEL_HASHAGG_SPILL, |value| {
             !matches!(value, tidb_datatype::Datum::Int(0) | tidb_datatype::Datum::UInt(0))
         });
+    let single_chunk = !is_unparallel_exec && single_chunk::eligible(plan.children().first(), &resolved, &group_by);
     let plan_id = i64::from(plan.id());
     let memory = ctx.statement_memory();
     let runtime_stats = ctx.executor_runtime_stats_source().filter(|_| register_runtime_stats).cloned();
@@ -1659,6 +1662,9 @@ fn build_hash_agg_from_child_exec(
                 enable_parallel_hashagg_spill,
             },
         );
+        if single_chunk {
+            executor.enable_single_chunk_first_row();
+        }
         executor.set_runtime_stats(runtime_stats, plan_id);
         executor
     })))
