@@ -1,0 +1,450 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The raw locks under [`crate::sync`]: Go's `sync.Mutex` and `RWMutex`
+//! semantics on goroutines that cannot move between threads.
+//!
+//! Go's mutex lets an arriving goroutine take a free lock ahead of a woken
+//! waiter (normal mode), spins before it parks, and hands the lock to a
+//! starving waiter by running that waiter on the unlocker's P, which costs
+//! no thread wake. Here a woken waiter's worker thread must be woken
+//! (~10-30 us): a lock that handed itself to waiters in FIFO order (as
+//! async-lock does once one waited 500 us) passed at most once per thread
+//! wake, so a lock taken by every statement convoyed (a 1.2 ms wait per
+//! statement at 64 connections). These locks therefore never wait for a
+//! woken waiter: unlocking frees the lock and wakes one waiter to compete
+//! for it, and only once per [`HANDOFF_EVERY_NS`] does an unlock with
+//! waiters hand the lock to the oldest of them, so no waiter starves.
+
+use std::panic::Location;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+use event_listener::Event;
+
+use crate::proc::{block_on_at, nanotime};
+
+/// How often an unlock with waiters hands the lock to the oldest waiter
+/// instead of freeing it (parking_lot's eventual fairness; Go's starvation
+/// mode starts after a waiter waited 1 ms).
+const HANDOFF_EVERY_NS: u64 = 1_000_000;
+
+/// How long a waiter spins before it parks (Go `lockSlow`'s spin, longer
+/// because parking here costs a thread wake to undo).
+const SPIN_NS: u64 = 20_000;
+
+/// Retries `try_acquire` while this worker has nothing else to run (Go
+/// `sync_runtime_canSpin`), up to [`SPIN_NS`].
+pub(crate) fn spin_for(mut try_acquire: impl FnMut() -> bool) -> bool {
+    let started = nanotime();
+    let mut backoff = 1u32;
+    loop {
+        if !crate::proc::can_spin() || nanotime().saturating_sub(started) >= SPIN_NS {
+            return false;
+        }
+        for _ in 0..backoff {
+            std::hint::spin_loop();
+        }
+        backoff = (backoff * 2).min(64);
+        if try_acquire() {
+            return true;
+        }
+    }
+}
+
+/// Contended acquisitions, and those of them that parked.
+pub(crate) static SPINS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static PARKS: AtomicU64 = AtomicU64::new(0);
+
+const UNLOCKED: u32 = 0;
+const LOCKED: u32 = 1;
+/// Held for the waiter an unlock handed the lock to.
+const HANDED_OFF: u32 = 2;
+
+/// Go `sync.Mutex`'s state.
+pub struct RawMutex {
+    state: AtomicU32,
+    waiters: AtomicU32,
+    event: Event,
+    last_handoff: AtomicU64,
+}
+
+impl RawMutex {
+    fn try_acquire(&self) -> bool {
+        self.state.compare_exchange(UNLOCKED, LOCKED, Ordering::Acquire, Ordering::Relaxed).is_ok()
+    }
+
+    /// A waiter's attempt: a free lock, or one an unlock handed to the
+    /// waiters (any waiter may claim it, so no hand-off waits on the one
+    /// notification that announced it).
+    fn try_acquire_waiting(&self) -> bool {
+        self.try_acquire()
+            || self.state.compare_exchange(HANDED_OFF, LOCKED, Ordering::Acquire, Ordering::Relaxed).is_ok()
+    }
+
+    /// Go `Mutex.lockSlow`.
+    pub(crate) fn lock_at(&self, site: &'static Location<'static>) {
+        if self.try_acquire() {
+            return;
+        }
+        SPINS.fetch_add(1, Ordering::Relaxed);
+        if spin_for(|| self.try_acquire()) {
+            return;
+        }
+        PARKS.fetch_add(1, Ordering::Relaxed);
+        loop {
+            // Listening before counting: an unlock that sees the count
+            // notifies a listener that already exists.
+            let listener = self.event.listen();
+            self.waiters.fetch_add(1, Ordering::SeqCst);
+            if self.try_acquire_waiting() {
+                self.waiters.fetch_sub(1, Ordering::SeqCst);
+                return;
+            }
+            block_on_at(site, listener);
+            self.waiters.fetch_sub(1, Ordering::SeqCst);
+            if self.try_acquire_waiting() || spin_for(|| self.try_acquire_waiting()) {
+                return;
+            }
+        }
+    }
+
+    fn handoff_due(last: &AtomicU64) -> bool {
+        let now = nanotime();
+        let previous = last.load(Ordering::Relaxed);
+        now.saturating_sub(previous) >= HANDOFF_EVERY_NS
+            && last.compare_exchange(previous, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    }
+}
+
+// SAFETY: the state word grants the lock to exactly one holder: a CAS from
+// UNLOCKED, or from HANDED_OFF by the woken waiter an unlock handed it to.
+unsafe impl lock_api::RawMutex for RawMutex {
+    #[allow(clippy::declare_interior_mutable_const)]
+    const INIT: Self = Self {
+        state: AtomicU32::new(UNLOCKED),
+        waiters: AtomicU32::new(0),
+        event: Event::new(),
+        last_handoff: AtomicU64::new(0),
+    };
+
+    type GuardMarker = lock_api::GuardSend;
+
+    #[track_caller]
+    fn lock(&self) {
+        self.lock_at(Location::caller());
+    }
+
+    fn try_lock(&self) -> bool {
+        self.try_acquire()
+    }
+
+    unsafe fn unlock(&self) {
+        if self.waiters.load(Ordering::SeqCst) != 0 && Self::handoff_due(&self.last_handoff) {
+            // The oldest listener is notified first and takes it.
+            self.state.store(HANDED_OFF, Ordering::Release);
+            self.event.notify_additional(1);
+            return;
+        }
+        self.state.store(UNLOCKED, Ordering::SeqCst);
+        if self.waiters.load(Ordering::SeqCst) != 0 {
+            self.event.notify_additional(1);
+        }
+    }
+
+    fn is_locked(&self) -> bool {
+        self.state.load(Ordering::Relaxed) != UNLOCKED
+    }
+}
+
+/// The writer holds the lock.
+const WRITER: usize = 1 << (usize::BITS - 1);
+/// A writer waits: new readers wait behind it (Go `RWMutex`).
+const WRITER_WAITING: usize = 1 << (usize::BITS - 2);
+/// The lock was handed to a waiting writer.
+const WRITER_HANDED_OFF: usize = 1 << (usize::BITS - 3);
+const READERS: usize = WRITER_HANDED_OFF - 1;
+
+/// Go `sync.RWMutex`'s state.
+pub struct RawRwLock {
+    state: AtomicUsize,
+    waiting_writers: AtomicU32,
+    waiting_readers: AtomicU32,
+    writers: Event,
+    readers: Event,
+    last_handoff: AtomicU64,
+}
+
+impl RawRwLock {
+    fn try_shared(&self) -> bool {
+        let mut state = self.state.load(Ordering::Relaxed);
+        loop {
+            if state & (WRITER | WRITER_WAITING | WRITER_HANDED_OFF) != 0 || state & READERS == READERS {
+                return false;
+            }
+            match self.state.compare_exchange_weak(state, state + 1, Ordering::Acquire, Ordering::Relaxed) {
+                Ok(_) => return true,
+                Err(current) => state = current,
+            }
+        }
+    }
+
+    /// A waiting writer's attempt: a free lock, or one an unlock handed to
+    /// the waiting writers.
+    fn try_exclusive_waiting(&self) -> bool {
+        self.try_exclusive()
+            || self
+                .state
+                .fetch_update(Ordering::Acquire, Ordering::Relaxed, |state| {
+                    (state & WRITER_HANDED_OFF != 0).then_some((state & !WRITER_HANDED_OFF) | WRITER)
+                })
+                .is_ok()
+    }
+
+    fn try_exclusive(&self) -> bool {
+        let mut state = self.state.load(Ordering::Relaxed);
+        loop {
+            if state & (WRITER | WRITER_HANDED_OFF | READERS) != 0 {
+                return false;
+            }
+            match self.state.compare_exchange_weak(state, state | WRITER, Ordering::Acquire, Ordering::Relaxed) {
+                Ok(_) => return true,
+                Err(current) => state = current,
+            }
+        }
+    }
+
+    /// Go `RWMutex.RLock`'s wait.
+    pub(crate) fn lock_shared_at(&self, site: &'static Location<'static>) {
+        if self.try_shared() {
+            return;
+        }
+        SPINS.fetch_add(1, Ordering::Relaxed);
+        if spin_for(|| self.try_shared()) {
+            return;
+        }
+        PARKS.fetch_add(1, Ordering::Relaxed);
+        loop {
+            let listener = self.readers.listen();
+            self.waiting_readers.fetch_add(1, Ordering::SeqCst);
+            if self.try_shared() {
+                self.waiting_readers.fetch_sub(1, Ordering::SeqCst);
+                return;
+            }
+            block_on_at(site, listener);
+            self.waiting_readers.fetch_sub(1, Ordering::SeqCst);
+            if self.try_shared() || spin_for(|| self.try_shared()) {
+                return;
+            }
+        }
+    }
+
+    /// Go `RWMutex.Lock`'s wait: new readers wait behind a waiting writer.
+    pub(crate) fn lock_exclusive_at(&self, site: &'static Location<'static>) {
+        if self.try_exclusive() {
+            return;
+        }
+        SPINS.fetch_add(1, Ordering::Relaxed);
+        if spin_for(|| self.try_exclusive()) {
+            return;
+        }
+        PARKS.fetch_add(1, Ordering::Relaxed);
+        loop {
+            let listener = self.writers.listen();
+            if self.waiting_writers.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.state.fetch_or(WRITER_WAITING, Ordering::SeqCst);
+            }
+            let acquired = self.try_exclusive_waiting();
+            if !acquired {
+                block_on_at(site, listener);
+            }
+            if self.waiting_writers.fetch_sub(1, Ordering::SeqCst) == 1 {
+                self.state.fetch_and(!WRITER_WAITING, Ordering::SeqCst);
+                // Readers held back by this writer may go when it is done;
+                // with none holding the lock now they may go at once.
+                self.notify_readers();
+            }
+            if acquired || self.try_exclusive_waiting() || spin_for(|| self.try_exclusive_waiting()) {
+                return;
+            }
+        }
+    }
+
+    fn notify_readers(&self) {
+        if self.waiting_readers.load(Ordering::SeqCst) != 0 {
+            self.readers.notify(usize::MAX);
+        }
+    }
+
+    fn notify_writer(&self) {
+        if self.waiting_writers.load(Ordering::SeqCst) != 0 {
+            self.writers.notify_additional(1);
+        }
+    }
+}
+
+// SAFETY: a writer is admitted only by a CAS from a state without a writer,
+// a hand-off or readers; a reader only by a CAS from a state without a
+// writer, a waiting writer or a hand-off.
+unsafe impl lock_api::RawRwLock for RawRwLock {
+    #[allow(clippy::declare_interior_mutable_const)]
+    const INIT: Self = Self {
+        state: AtomicUsize::new(0),
+        waiting_writers: AtomicU32::new(0),
+        waiting_readers: AtomicU32::new(0),
+        writers: Event::new(),
+        readers: Event::new(),
+        last_handoff: AtomicU64::new(0),
+    };
+
+    type GuardMarker = lock_api::GuardSend;
+
+    #[track_caller]
+    fn lock_shared(&self) {
+        self.lock_shared_at(Location::caller());
+    }
+
+    fn try_lock_shared(&self) -> bool {
+        self.try_shared()
+    }
+
+    unsafe fn unlock_shared(&self) {
+        let previous = self.state.fetch_sub(1, Ordering::SeqCst);
+        if previous & READERS == 1 {
+            self.notify_writer();
+        }
+    }
+
+    #[track_caller]
+    fn lock_exclusive(&self) {
+        self.lock_exclusive_at(Location::caller());
+    }
+
+    fn try_lock_exclusive(&self) -> bool {
+        self.try_exclusive()
+    }
+
+    unsafe fn unlock_exclusive(&self) {
+        if self.waiting_writers.load(Ordering::SeqCst) != 0 && RawMutex::handoff_due(&self.last_handoff) {
+            let _ = self.state.fetch_update(Ordering::SeqCst, Ordering::Relaxed, |state| {
+                Some((state & !WRITER) | WRITER_HANDED_OFF)
+            });
+            self.writers.notify_additional(1);
+            return;
+        }
+        self.state.fetch_and(!WRITER, Ordering::SeqCst);
+        self.notify_writer();
+        self.notify_readers();
+    }
+
+    fn is_locked(&self) -> bool {
+        self.state.load(Ordering::Relaxed) & (WRITER | WRITER_HANDED_OFF | READERS) != 0
+    }
+
+    fn is_locked_exclusive(&self) -> bool {
+        self.state.load(Ordering::Relaxed) & (WRITER | WRITER_HANDED_OFF) != 0
+    }
+}
+
+/// Locks `mutex`, charging a wait to `site` in the block profile.
+pub(crate) fn lock_mutex_at<'a, T: ?Sized>(
+    mutex: &'a lock_api::Mutex<RawMutex, T>,
+    site: &'static Location<'static>,
+) -> lock_api::MutexGuard<'a, RawMutex, T> {
+    // SAFETY: `lock_at` returns holding the lock, which the guard releases.
+    unsafe {
+        mutex.raw().lock_at(site);
+        mutex.make_guard_unchecked()
+    }
+}
+
+/// Read-locks `lock`, charging a wait to `site`.
+pub(crate) fn read_at<'a, T: ?Sized>(
+    lock: &'a lock_api::RwLock<RawRwLock, T>,
+    site: &'static Location<'static>,
+) -> lock_api::RwLockReadGuard<'a, RawRwLock, T> {
+    // SAFETY: `lock_shared_at` returns holding a read lock, which the guard
+    // releases.
+    unsafe {
+        lock.raw().lock_shared_at(site);
+        lock.make_read_guard_unchecked()
+    }
+}
+
+/// Write-locks `lock`, charging a wait to `site`.
+pub(crate) fn write_at<'a, T: ?Sized>(
+    lock: &'a lock_api::RwLock<RawRwLock, T>,
+    site: &'static Location<'static>,
+) -> lock_api::RwLockWriteGuard<'a, RawRwLock, T> {
+    // SAFETY: `lock_exclusive_at` returns holding the write lock, which the
+    // guard releases.
+    unsafe {
+        lock.raw().lock_exclusive_at(site);
+        lock.make_write_guard_unchecked()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use lock_api::{RawMutex as _, RawRwLock as _};
+
+    use super::*;
+
+    /// Runs `lock` on a thread; fails if it does not return within 5 s.
+    fn returns_soon(lock: impl FnOnce() + Send + 'static) {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            lock();
+            let _ = done.send(());
+        });
+        finished
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a handed-off lock was never claimed");
+    }
+
+    /// An unlock reads the waiter count while its only waiter is between a
+    /// wake and its next wait; that waiter decrements the count, misses the
+    /// hand-off's notification (it is not listening) and waits again. Its
+    /// next attempt must claim the hand-off, or nobody ever will.
+    #[test]
+    fn a_waiter_that_missed_the_handoff_notification_claims_it() {
+        let mutex = Arc::new(<RawMutex as lock_api::RawMutex>::INIT);
+        mutex.lock();
+        mutex.waiters.store(1, Ordering::SeqCst);
+        // SAFETY: held above.
+        unsafe { mutex.unlock() };
+        assert_eq!(mutex.state.load(Ordering::SeqCst), HANDED_OFF);
+        mutex.waiters.store(0, Ordering::SeqCst);
+        let waiter = Arc::clone(&mutex);
+        returns_soon(move || waiter.lock());
+        assert_eq!(mutex.state.load(Ordering::SeqCst), LOCKED);
+    }
+
+    /// The same interleaving for a writer of an `RwLock`.
+    #[test]
+    fn a_writer_that_missed_the_handoff_notification_claims_it() {
+        let lock = Arc::new(<RawRwLock as lock_api::RawRwLock>::INIT);
+        lock.lock_exclusive();
+        lock.waiting_writers.store(1, Ordering::SeqCst);
+        // SAFETY: held above.
+        unsafe { lock.unlock_exclusive() };
+        assert_ne!(lock.state.load(Ordering::SeqCst) & WRITER_HANDED_OFF, 0);
+        lock.waiting_writers.store(0, Ordering::SeqCst);
+        let writer = Arc::clone(&lock);
+        returns_soon(move || writer.lock_exclusive());
+        assert_eq!(lock.state.load(Ordering::SeqCst) & (WRITER | WRITER_HANDED_OFF | WRITER_WAITING), WRITER);
+    }
+}

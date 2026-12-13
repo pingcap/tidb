@@ -10308,13 +10308,13 @@ dependencies = [
 name = "tidb-goruntime"
 version = "0.0.0"
 dependencies = [
- "async-lock",
  "bytes",
  "corosensei",
  "crossbeam-channel",
  "event-listener",
  "itoa",
  "libc",
+ "lock_api",
  "parking_lot",
  "serde",
  "serde_json",

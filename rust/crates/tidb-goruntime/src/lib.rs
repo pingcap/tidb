@@ -32,6 +32,9 @@ pub mod goroutine;
 #[allow(unsafe_code)]
 pub mod proc;
 pub mod sync;
+mod block_profile;
+#[allow(unsafe_code)]
+mod golock;
 #[allow(unsafe_code)]
 pub mod chan;
 pub mod recovered;

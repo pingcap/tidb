@@ -332,18 +332,31 @@ fn suspend_running(running: *const Running) {
 /// Waits for `future`: on a goroutine it is polled in place and the
 /// goroutine suspends while it is pending; on a plain thread the thread
 /// parks.
+#[track_caller]
 pub fn block_on<F: Future>(future: F) -> F::Output {
+    block_on_at(Location::caller(), future)
+}
+
+/// [`block_on`] whose suspended time the block profile charges to `site`.
+pub(crate) fn block_on_at<F: Future>(site: &'static Location<'static>, future: F) -> F::Output {
     let mut future = std::pin::pin!(future);
     let running = running();
     if running.is_null() {
         return park_on(future);
     }
+    let mut suspended_at = None;
     loop {
         // SAFETY: the context is valid while this goroutine is resumed (each
         // poll of its task sets it afresh).
         let cx = unsafe { &mut *(*running).cx.get() };
         if let Poll::Ready(output) = future.as_mut().poll(cx) {
+            if let Some(started) = suspended_at {
+                crate::block_profile::record(site, started);
+            }
             return output;
+        }
+        if suspended_at.is_none() && crate::block_profile::on() {
+            suspended_at = Some(nanotime());
         }
         suspend_running(running);
     }
@@ -460,6 +473,7 @@ pub fn maybe_grow<R>(red_zone: usize, stack_size: usize, callback: impl FnOnce()
 }
 
 /// Go `time.Sleep`.
+#[track_caller]
 pub fn sleep(duration: std::time::Duration) {
     if is_goroutine() {
         let deadline = tokio::time::Instant::now() + duration;
@@ -473,7 +487,9 @@ pub fn sleep(duration: std::time::Duration) {
 /// while it is polled: the tasks and timers it creates belong to that
 /// (shared) runtime, not to the goroutine's worker. The guard never spans a
 /// suspend, so other goroutines on the worker are unaffected.
+#[track_caller]
 pub fn block_on_in<F: Future>(handle: &tokio::runtime::Handle, future: F) -> F::Output {
+    let site = Location::caller();
     let running = running();
     if running.is_null() {
         let mut future = std::pin::pin!(future);
@@ -496,7 +512,7 @@ pub fn block_on_in<F: Future>(handle: &tokio::runtime::Handle, future: F) -> F::
     // SAFETY: a goroutine is running on this thread.
     unsafe { (*running).entered.borrow_mut().push(runtime) };
     let _leave = Leave(running);
-    block_on(future)
+    block_on_at(site, future)
 }
 
 /// `Runtime::block_on` / `Handle::block_on` that a goroutine may call: on a
@@ -1389,6 +1405,24 @@ pub(crate) fn with_current_waker<R>(f: impl FnOnce(&Waker) -> R) -> R {
     THREAD_WAKER.with(f)
 }
 
+/// Go `sync_runtime_canSpin`'s local half: the running goroutine's worker
+/// has nothing else to run (its run queues, `runnext` and unstarted
+/// goroutines are empty), so a waiter may spin instead of parking. Off a
+/// goroutine a thread may always spin.
+pub(crate) fn can_spin() -> bool {
+    if !is_goroutine() {
+        return true;
+    }
+    SCHED.with(|sched| {
+        sched.get().is_none_or(|sched| {
+            // SAFETY: owner-only and a leaf read; the caller is the running
+            // goroutine on this worker.
+            let idle_queues = unsafe { (*sched.queues.get()).iter().all(VecDeque::is_empty) && (*sched.runnext.get()).is_none() };
+            idle_queues && sched.shared.runq_len.load(Ordering::Relaxed) == 0 && !sched.shared.injected.load(Ordering::Relaxed)
+        })
+    })
+}
+
 /// Go `gopark` for a goroutine whose waker is already registered: suspends
 /// it until a wake.
 pub(crate) fn park_current() {
@@ -1659,8 +1693,13 @@ fn sysmon(workers: &[Arc<Shared>]) {
         .iter()
         .map(|_| Seen { tick: 0, cpu: None, at: std::time::Instant::now(), blocked: std::time::Duration::ZERO, reported: false })
         .collect();
+    let mut ticks = 0u64;
     loop {
         std::thread::sleep(SYSMON_PERIOD);
+        ticks += 1;
+        if ticks % 1000 == 0 {
+            crate::block_profile::dump();
+        }
         for (index, (shared, seen)) in workers.iter().zip(&mut seen).enumerate() {
             let Some(thread) = shared.thread.get() else { continue };
             let now = std::time::Instant::now();

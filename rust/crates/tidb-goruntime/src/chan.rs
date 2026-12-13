@@ -428,6 +428,7 @@ impl<T> Sender<T> {
     /// # Errors
     ///
     /// Every receiver is gone; the value comes back.
+    #[track_caller]
     pub fn send(&self, value: T) -> Result<(), SendError<T>> {
         let value = match self.chan.with_locked(|state, woken| send_locked(state, value, woken)) {
             Ok(Ok(())) => return Ok(()),
@@ -670,6 +671,7 @@ impl<T> Receiver<T> {
     /// # Errors
     ///
     /// The channel is closed (every sender gone) and drained.
+    #[track_caller]
     pub fn recv(&self) -> Result<T, RecvError> {
         if let Flavor::Chan(chan) = &self.flavor {
             if let Some(result) = chan.with_locked(recv_locked) {
@@ -687,6 +689,7 @@ impl<T> Receiver<T> {
     ///
     /// `Timeout` when nothing came in time, `Disconnected` when the channel
     /// is closed and drained.
+    #[track_caller]
     pub fn recv_timeout(&self, timeout: Duration) -> Result<T, RecvTimeoutError> {
         let mut case = RecvCase::new(self);
         if select_cases(&mut [&mut case], true, DefaultCase::After(timeout)) == DEFAULT {
@@ -1045,7 +1048,19 @@ fn poll_start(len: usize) -> usize {
 /// Go `selectgo`: runs one ready case (or the default) and returns its
 /// index, or [`select_default`]'s value for the default.
 #[doc(hidden)]
+#[track_caller]
 pub fn select_cases<'a>(cases: &mut [&mut (dyn SelectCase<'a> + '_)], biased: bool, default: DefaultCase) -> usize {
+    if !crate::block_profile::on() {
+        return select_cases_inner(cases, biased, default);
+    }
+    let site = std::panic::Location::caller();
+    let started = crate::proc::nanotime();
+    let index = select_cases_inner(cases, biased, default);
+    crate::block_profile::record(site, started);
+    index
+}
+
+fn select_cases_inner<'a>(cases: &mut [&mut (dyn SelectCase<'a> + '_)], biased: bool, default: DefaultCase) -> usize {
     let len = cases.len();
     let start = if biased || len <= 1 { 0 } else { poll_start(len) };
     let timeout = match default {
