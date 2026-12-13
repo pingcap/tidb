@@ -530,6 +530,34 @@ set @@tidb_opt_partial_ordered_index_for_topn = DEFAULT;
 select @@tidb_opt_partial_ordered_index_for_topn;
 
 # ==========================================
+# Section: LIMIT larger than the max signed int should not drop rows
+# https://github.com/pingcap/tidb/issues/74364
+# ==========================================
+
+drop table if exists t_huge_limit;
+create table t_huge_limit (
+    id int primary key,
+    name varchar(255),
+    index idx_name_prefix (name(10))
+);
+insert into t_huge_limit values (1,'aaaaaaaaaa'),(2,'bbbbbbbbbb'),(3,'cccccccccc'),(4,'dddddddddd'),(5,'eeeeeeeeee'),(6,'ffffffffff');
+
+set @@tidb_opt_partial_ordered_index_for_topn = 'COST';
+explain format='brief' select /*+ use_index(t_huge_limit, idx_name_prefix) */ id, name from t_huge_limit order by name limit 18446744073709551615;
+select /*+ use_index(t_huge_limit, idx_name_prefix) */ id, name from t_huge_limit order by name limit 18446744073709551615;
+select /*+ use_index(t_huge_limit, idx_name_prefix) */ id, name from t_huge_limit order by name limit 18446744073709551615 offset 1;
+select /*+ use_index(t_huge_limit, idx_name_prefix) */ id, name from t_huge_limit order by name limit 9223372036854775808;
+select /*+ use_index(t_huge_limit, idx_name_prefix) */ id, name from t_huge_limit order by name limit 9223372036854775807;
+select /*+ use_index(t_huge_limit, idx_name_prefix) */ id, name from t_huge_limit order by name limit 2 offset 1;
+
+set @@tidb_opt_partial_ordered_index_for_topn = 'DISABLE';
+select /*+ use_index(t_huge_limit, idx_name_prefix) */ id, name from t_huge_limit order by name limit 18446744073709551615;
+select /*+ use_index(t_huge_limit, idx_name_prefix) */ id, name from t_huge_limit order by name limit 18446744073709551615 offset 1;
+
+set @@tidb_opt_partial_ordered_index_for_topn = DEFAULT;
+drop table if exists t_huge_limit;
+
+# ==========================================
 # Cleanup
 # ==========================================
 
