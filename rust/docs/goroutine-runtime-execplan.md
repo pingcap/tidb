@@ -122,6 +122,23 @@ user CPU, not wakes or syscalls (update: user 185 vs 131, sys 82 vs 101).
       internal SQL Low, else its resource group's PRIORITY.
    f. Executor workers become goroutines (Go's model) instead of exec-pool
       and lane threads, removing the session <-> worker thread hops.
+      DONE for lanes (HashAgg fetch/partial/final, IndexLookUp table
+      workers): proc::go queues a goroutine unstarted on the caller's
+      worker, which runs it when idle; an idle worker takes one that waited
+      100 us (Go runqsteal), woken by the busy worker or sysmon. Needed the
+      per-worker stack cache first: a fresh 32 MB stack per goroutine (mmap,
+      mprotect, munmap) cost ~900 us per DISTINCT. read_only 159 -> 126
+      us/query, context switches 5.4 -> 2.7 (Go 136). Open: the concurrent
+      cop workers (multi-task reads) still run on the tikv-query-worker
+      runtime with the shared transport (~20 us/query in read_only), and
+      client-go's goroutines in client-rust (2PC batches, secondary commit,
+      multi-region shards) are tokio tasks on the tikv-store runtime: an
+      insert spends ~190 us/query there (two-region 2PC under load split).
+      They must become goroutines (proc::go), not tasks on a worker's
+      runtime: entering the worker runtime instead hung insert, because a
+      secondary-commit task called Session::publish_kv_context, whose
+      goroutine-aware Mutex parks a non-goroutine thread -- the worker the
+      lock holder runs on.
 
 ## Findings
 
@@ -174,6 +191,14 @@ deadline change, several per command), `ClientStream::write` 23 s. Go spends
   waiter showed at 19% of a hand-off): chan uses parking_lot.
 
 ## Decision Log
+
+- 2026-12-13: helpers start unstarted on the caller's worker and move only
+  when starved (proc::go): pinned to the caller (spawn_local) a short
+  statement's lanes hand off on one thread, but a long aggregate loses its
+  parallelism; spread at spawn (place) every hand-off wakes a thread. An
+  unstarted goroutine is a Send job, so taking it is safe where moving a
+  running one is not; 100 us of waiting lets a short statement's helpers
+  run first.
 
 - 2026-12-13: one blocking design for the port: Go's channels and select
   (runtime/chan.go, select.go) in tidb_goruntime::chan, parking a goroutine
