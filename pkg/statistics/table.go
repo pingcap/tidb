@@ -20,12 +20,16 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/planctx"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/codec"
+	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/ranger"
 	"go.uber.org/atomic"
@@ -899,6 +903,98 @@ func (coll *HistColl) ID2UniqueID(columns []*expression.Column) *HistColl {
 	return newColl
 }
 
+func isStatsColTypeCompatible(histTp, colTp *types.FieldType) bool {
+	if mysql.IsIntegerType(histTp.GetType()) && mysql.IsIntegerType(colTp.GetType()) {
+		return mysql.HasUnsignedFlag(histTp.GetFlag()) == mysql.HasUnsignedFlag(colTp.GetFlag())
+	}
+	if types.IsTypeChar(histTp.GetType()) && types.IsTypeChar(colTp.GetType()) {
+		return collate.CompatibleCollate(histTp.GetCollate(), colTp.GetCollate())
+	}
+	return true
+}
+
+// convertSignedColStatsToUnsigned adapts an in-memory signed integer column's
+// statistics to an unsigned integer type when all cached bucket bounds and TopN
+// entries are non-negative and fit in targetTp. This bridges the brief stats
+// reload window after a no-reorg signed->unsigned MODIFY COLUMN without falling
+// back to pseudo stats.
+func convertSignedColStatsToUnsigned(colHist *Column, targetTp *types.FieldType) (*Column, bool) {
+	if colHist == nil || colHist.Histogram.Tp == nil || targetTp == nil {
+		return nil, false
+	}
+	histTp := colHist.Histogram.Tp
+	if !mysql.IsIntegerType(histTp.GetType()) || !mysql.IsIntegerType(targetTp.GetType()) {
+		return nil, false
+	}
+	if mysql.HasUnsignedFlag(histTp.GetFlag()) || !mysql.HasUnsignedFlag(targetTp.GetFlag()) {
+		return nil, false
+	}
+	if colHist.StatsVer < Version2 && colHist.CMSketch != nil {
+		return nil, false
+	}
+	upperBound := types.IntegerUnsignedUpperBound(targetTp.GetType())
+
+	var newBounds *chunk.Chunk
+	if colHist.Bounds != nil && colHist.Bounds.NumRows() > 0 {
+		numRows := colHist.Bounds.NumRows()
+		newBounds = chunk.NewChunkWithCapacity([]*types.FieldType{targetTp}, numRows)
+		for i := range numRows {
+			v := colHist.Bounds.GetRow(i).GetInt64(0)
+			if v < 0 || uint64(v) > upperBound {
+				return nil, false
+			}
+			newBounds.AppendUint64(0, uint64(v))
+		}
+	}
+
+	var newTopN *TopN
+	if colHist.TopN != nil && len(colHist.TopN.TopN) > 0 {
+		newTopN = NewTopN(len(colHist.TopN.TopN))
+		for _, m := range colHist.TopN.TopN {
+			_, d, err := codec.DecodeOne(m.Encoded)
+			if err != nil {
+				return nil, false
+			}
+			switch d.Kind() {
+			case types.KindInt64:
+				v := d.GetInt64()
+				if v < 0 || uint64(v) > upperBound {
+					return nil, false
+				}
+				enc, err := codec.EncodeKey(time.UTC, nil, types.NewUintDatum(uint64(v)))
+				if err != nil {
+					return nil, false
+				}
+				newTopN.AppendTopN(enc, m.Count)
+			case types.KindUint64:
+				if d.GetUint64() > upperBound {
+					return nil, false
+				}
+				enc := make([]byte, len(m.Encoded))
+				copy(enc, m.Encoded)
+				newTopN.AppendTopN(enc, m.Count)
+			default:
+				return nil, false
+			}
+		}
+		newTopN.Sort()
+	}
+
+	nc := colHist.Copy()
+	nc.Histogram.Tp = targetTp.Clone()
+	if nc.Info != nil {
+		nc.Info.FieldType = *targetTp.Clone()
+	}
+	if newBounds != nil {
+		nc.Bounds = newBounds
+	}
+	if newTopN != nil {
+		nc.TopN = newTopN
+	}
+	nc.Histogram.PreCalculateScalar()
+	return nc, true
+}
+
 // GenerateHistCollFromColumnInfo generates a new HistColl whose ColUniqueID2IdxIDs and Idx2ColUniqueIDs is built from the given parameter.
 func (coll *HistColl) GenerateHistCollFromColumnInfo(tblInfo *model.TableInfo, columns []*expression.Column) *HistColl {
 	newColHistMap := make(map[int64]*Column)
@@ -915,6 +1011,13 @@ func (coll *HistColl) GenerateHistCollFromColumnInfo(tblInfo *model.TableInfo, c
 		uniqueID, ok := colInfoID2UniqueID[id]
 		// Collect the statistics by the given columns.
 		if ok {
+			if col := colInfoID2Col[id]; col != nil && colHist != nil && colHist.Histogram.Tp != nil &&
+				!isStatsColTypeCompatible(colHist.Histogram.Tp, col.RetType) {
+				if converted, ok := convertSignedColStatsToUnsigned(colHist, col.RetType); ok {
+					newColHistMap[uniqueID] = converted
+				}
+				continue
+			}
 			newColHistMap[uniqueID] = colHist
 		}
 	}

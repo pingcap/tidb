@@ -19,7 +19,9 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
@@ -44,15 +46,18 @@ import (
 	parser_types "github.com/pingcap/tidb/pkg/parser/types"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util"
+	"github.com/pingcap/tidb/pkg/util/codec"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/filter"
 	"github.com/pingcap/tidb/pkg/util/generatedexpr"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/sqlescape"
+	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"go.uber.org/zap"
 )
 
@@ -285,7 +290,7 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		return ver, errors.Trace(err)
 	}
 
-	if args.ChangingColumn == nil {
+	if args.ChangingColumn == nil && job.SchemaState != model.StatePublic {
 		if err := checkColumnAlreadyExists(tblInfo, args); err != nil {
 			job.State = model.JobStateCancelled
 			return ver, errors.Trace(err)
@@ -302,6 +307,14 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		); err != nil {
 			job.State = model.JobStateRollingback
 			return ver, errors.Trace(err)
+		}
+	}
+
+	if job.SchemaState == model.StateNone && args.ModifyColumnType != model.ModifyTypeNoReorg {
+		err = reCheckPartitionModifiableColumn(w, tblInfo, oldCol, args.Column)
+		if err != nil {
+			job.State = model.JobStateCancelled
+			return ver, err
 		}
 	}
 
@@ -326,14 +339,6 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 	if mysql.HasPriKeyFlag(oldCol.GetFlag()) {
 		job.State = model.JobStateCancelled
 		return ver, dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("can't modify column in primary key")
-	}
-
-	if job.SchemaState == model.StateNone {
-		err = reCheckPartitionModifiableColumn(w, tblInfo, oldCol, args.Column)
-		if err != nil {
-			job.State = model.JobStateCancelled
-			return ver, err
-		}
 	}
 
 	defer checkTableInfo(tblInfo)
@@ -490,6 +495,27 @@ func (w *worker) finishModifyColumnWithoutReorg(
 	newCol, oldCol *model.ColumnInfo,
 	pos *ast.ColumnPosition,
 ) (ver int64, _ error) {
+	// If a previous step already flipped the column metadata and kicked off
+	// embedded single-column analyze (for collation changes with
+	// tidb_stats_update_during_ddl=ON), wait for analyze to complete and finish.
+	if job.ReorgMeta != nil {
+		switch job.ReorgMeta.AnalyzeState {
+		case model.AnalyzeStateRunning:
+			w.startAnalyzeColumnAndWait(job, tblInfo, oldCol.Name.O)
+			return ver, nil
+		case model.AnalyzeStateDone, model.AnalyzeStateTimeout, model.AnalyzeStateFailed:
+			analyzed := job.ReorgMeta.AnalyzeState == model.AnalyzeStateDone
+			modifyColumnEvent := notifier.NewModifyColumnEvent(tblInfo, []*model.ColumnInfo{oldCol}, analyzed)
+			if err := asyncNotifyEvent(jobCtx, modifyColumnEvent, job, noSubJob, w.sess); err != nil {
+				return ver, errors.Trace(err)
+			}
+			job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, tblInfo)
+			job.FillFinishedArgs(&model.ModifyColumnArgs{})
+			return ver, nil
+		}
+	}
+
+	needSyncStats := hasIncompatibleStatsEncoding(oldCol, newCol)
 	if err := adjustTableInfoAfterModifyColumn(tblInfo, newCol, oldCol, pos); err != nil {
 		job.State = model.JobStateRollingback
 		return ver, errors.Trace(err)
@@ -508,6 +534,25 @@ func (w *worker) finishModifyColumnWithoutReorg(
 		job.State = model.JobStateRollingback
 		return ver, errors.Trace(err)
 	}
+	var hadStats, statsReused bool
+	if needSyncStats {
+		hadStats, statsReused, err = w.syncModifiedColumnStats(jobCtx.stepCtx, tblInfo, oldCol, newCol)
+		if err != nil {
+			return ver, errors.Trace(err)
+		}
+	}
+
+	needEmbeddedAnalyze := needSyncStats && !statsReused && hadStats &&
+		job.ReorgMeta != nil && job.MultiSchemaInfo == nil &&
+		shouldAnalyzeModifiedColumnWithoutReorg(job, tblInfo)
+
+	if needSyncStats && !statsReused && !needEmbeddedAnalyze {
+		modifyColumnEvent := notifier.NewModifyColumnEvent(tblInfo, []*model.ColumnInfo{newCol}, false)
+		if err := asyncNotifyEvent(jobCtx, modifyColumnEvent, job, noSubJob, w.sess); err != nil {
+			return ver, errors.Trace(err)
+		}
+	}
+
 	multiInfos := append(childTableInfos, mvRelatedInfos...)
 	ver, err = updateVersionAndTableInfoWithCheck(jobCtx, job, tblInfo, true, multiInfos...)
 	if err != nil {
@@ -516,10 +561,263 @@ func (w *worker) finishModifyColumnWithoutReorg(
 		return ver, errors.Trace(err)
 	}
 
+	if needEmbeddedAnalyze {
+		job.ReorgMeta.AnalyzeState = model.AnalyzeStateRunning
+		job.SchemaState = model.StatePublic
+		return ver, nil
+	}
+
 	job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, tblInfo)
 	// For those column-type-change type which doesn't need reorg data, we should also mock the job args for delete range.
 	job.FillFinishedArgs(&model.ModifyColumnArgs{})
 	return ver, nil
+}
+
+func shouldAnalyzeModifiedColumnWithoutReorg(job *model.Job, tblInfo *model.TableInfo) bool {
+	if tblInfo.GetPartitionInfo() != nil {
+		return false
+	}
+	analyzeVer := vardef.DefTiDBAnalyzeVersion
+	if val, ok := job.GetSystemVars(vardef.TiDBAnalyzeVersion); ok {
+		analyzeVer = variable.TidbOptInt(val, analyzeVer)
+	}
+	enableDDLAnalyze := vardef.DefTiDBEnableDDLAnalyze
+	if val, ok := job.GetSystemVars(vardef.TiDBEnableDDLAnalyze); ok {
+		enableDDLAnalyze = variable.TiDBOptOn(val)
+	}
+	return enableDDLAnalyze && analyzeVer == 2
+}
+
+// syncModifiedColumnStats keeps persisted column statistics consistent when
+// MODIFY COLUMN reuses oldCol.ID across a stats-encoding change:
+//   - For signed -> unsigned integer changes, it converts mysql.stats_top_n
+//     entries in-place (preserving histogram buckets, NDV, and TopN with zero
+//     pseudo-stats fallback) whenever persisted stats are v2 and all cached
+//     bounds/TopN values fit the unsigned target range.
+//   - For collation changes (or stale/v1 signed stats that cannot be converted),
+//     it deletes the incompatible persisted column stats and bumps
+//     mysql.stats_meta so all TiDB nodes reload cleanly.
+func (w *worker) syncModifiedColumnStats(
+	ctx context.Context,
+	tblInfo *model.TableInfo,
+	oldCol, newCol *model.ColumnInfo,
+) (hadStats, reused bool, err error) {
+	sctx, err := w.sessPool.Get()
+	if err != nil {
+		return false, false, errors.Trace(err)
+	}
+	defer w.sessPool.Put(sctx)
+
+	physicalIDs := make([]int64, 0, 1+len(getPartitionIDs(tblInfo)))
+	physicalIDs = append(physicalIDs, tblInfo.ID)
+	physicalIDs = append(physicalIDs, getPartitionIDs(tblInfo)...)
+
+	tryConvertSignedToUnsigned := isIntegerChange(oldCol, newCol) &&
+		!mysql.HasUnsignedFlag(oldCol.GetFlag()) &&
+		mysql.HasUnsignedFlag(newCol.GetFlag())
+	var unsignedUpper uint64
+	if tryConvertSignedToUnsigned {
+		unsignedUpper = types.IntegerUnsignedUpperBound(newCol.GetType())
+	}
+
+	exec := sctx.GetRestrictedSQLExecutor()
+	opts := []sqlexec.OptionFuncAlias{sqlexec.ExecOptionUseCurSession}
+	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnStats)
+	if _, _, err := exec.ExecRestrictedSQL(ctx, opts, "begin"); err != nil {
+		return false, false, errors.Trace(err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _, _ = exec.ExecRestrictedSQL(ctx, opts, "rollback")
+		}
+	}()
+	txn, err := sctx.Txn(true)
+	if err != nil {
+		return false, false, errors.Trace(err)
+	}
+	ts := txn.StartTS()
+
+	allConverted := tryConvertSignedToUnsigned
+	colID := newCol.ID
+	for _, pid := range physicalIDs {
+		histRows, _, err := exec.ExecRestrictedSQL(ctx, opts,
+			"select stats_ver from mysql.stats_histograms where table_id = %? and hist_id = %? and is_index = 0",
+			pid, colID)
+		if err != nil {
+			return false, false, errors.Trace(err)
+		}
+		if len(histRows) == 0 {
+			continue
+		}
+		hadStats = true
+
+		if tryConvertSignedToUnsigned && histRows[0].GetInt64(0) >= 2 {
+			converted, err := tryConvertSignedColStatsInTxn(ctx, exec, opts, pid, colID, ts, unsignedUpper)
+			if err != nil {
+				return false, false, errors.Trace(err)
+			}
+			if converted {
+				continue
+			}
+		}
+
+		allConverted = false
+		if err := deleteColStatsInTxn(ctx, exec, opts, pid, colID, ts); err != nil {
+			return false, false, errors.Trace(err)
+		}
+	}
+	if _, _, err := exec.ExecRestrictedSQL(ctx, opts, "commit"); err != nil {
+		return false, false, errors.Trace(err)
+	}
+	committed = true
+	return hadStats, allConverted, nil
+}
+
+type convertedTopNRow struct {
+	encoded []byte
+	count   uint64
+}
+
+func tryConvertSignedColStatsInTxn(
+	ctx context.Context,
+	exec sqlexec.RestrictedSQLExecutor,
+	opts []sqlexec.OptionFuncAlias,
+	pid, colID int64,
+	ts, unsignedUpper uint64,
+) (bool, error) {
+	// Verify all persisted bucket bounds are non-negative integers fitting in unsignedUpper.
+	bktRows, _, err := exec.ExecRestrictedSQL(ctx, opts,
+		"select lower_bound, upper_bound from mysql.stats_buckets where table_id = %? and hist_id = %? and is_index = 0",
+		pid, colID)
+	if err != nil {
+		return false, errors.Trace(err)
+	}
+	for _, row := range bktRows {
+		for colIdx := range 2 {
+			if row.IsNull(colIdx) {
+				continue
+			}
+			s := strings.TrimSpace(string(row.GetBytes(colIdx)))
+			v, parseErr := strconv.ParseInt(s, 10, 64)
+			if parseErr != nil {
+				uv, uErr := strconv.ParseUint(s, 10, 64)
+				if uErr != nil || uv > unsignedUpper {
+					return false, nil
+				}
+				continue
+			}
+			if v < 0 || uint64(v) > unsignedUpper {
+				return false, nil
+			}
+		}
+	}
+
+	// Decode and re-encode TopN values from IntFlag -> UintFlag.
+	topNRows, _, err := exec.ExecRestrictedSQL(ctx, opts,
+		"select value, count from mysql.stats_top_n where table_id = %? and hist_id = %? and is_index = 0",
+		pid, colID)
+	if err != nil {
+		return false, errors.Trace(err)
+	}
+	convertedTopN := make([]convertedTopNRow, 0, len(topNRows))
+	needRewriteTopN := false
+	for _, row := range topNRows {
+		raw := row.GetBytes(0)
+		cnt := row.GetUint64(1)
+		_, d, decErr := codec.DecodeOne(raw)
+		if decErr != nil {
+			return false, nil
+		}
+		switch d.Kind() {
+		case types.KindInt64:
+			v := d.GetInt64()
+			if v < 0 || uint64(v) > unsignedUpper {
+				return false, nil
+			}
+			enc, encErr := codec.EncodeKey(time.UTC, nil, types.NewUintDatum(uint64(v)))
+			if encErr != nil {
+				return false, errors.Trace(encErr)
+			}
+			convertedTopN = append(convertedTopN, convertedTopNRow{encoded: enc, count: cnt})
+			needRewriteTopN = true
+		case types.KindUint64:
+			if d.GetUint64() > unsignedUpper {
+				return false, nil
+			}
+			rawCopy := make([]byte, len(raw))
+			copy(rawCopy, raw)
+			convertedTopN = append(convertedTopN, convertedTopNRow{encoded: rawCopy, count: cnt})
+		default:
+			return false, nil
+		}
+	}
+
+	if _, _, err := exec.ExecRestrictedSQL(ctx, opts,
+		"update mysql.stats_meta set version = %?, last_stats_histograms_version = %? where table_id = %?",
+		ts, ts, pid); err != nil {
+		return false, errors.Trace(err)
+	}
+	if _, _, err := exec.ExecRestrictedSQL(ctx, opts,
+		"update mysql.stats_histograms set version = %? where table_id = %? and hist_id = %? and is_index = 0",
+		ts, pid, colID); err != nil {
+		return false, errors.Trace(err)
+	}
+	if needRewriteTopN {
+		if _, _, err := exec.ExecRestrictedSQL(ctx, opts,
+			"delete from mysql.stats_top_n where table_id = %? and hist_id = %? and is_index = 0",
+			pid, colID); err != nil {
+			return false, errors.Trace(err)
+		}
+		for _, item := range convertedTopN {
+			if _, _, err := exec.ExecRestrictedSQL(ctx, opts,
+				"insert into mysql.stats_top_n (table_id, is_index, hist_id, value, count) values (%?, 0, %?, %?, %?)",
+				pid, colID, item.encoded, item.count); err != nil {
+				return false, errors.Trace(err)
+			}
+		}
+	}
+	return true, nil
+}
+
+func deleteColStatsInTxn(
+	ctx context.Context,
+	exec sqlexec.RestrictedSQLExecutor,
+	opts []sqlexec.OptionFuncAlias,
+	pid, colID int64,
+	ts uint64,
+) error {
+	if _, _, err := exec.ExecRestrictedSQL(ctx, opts,
+		"update mysql.stats_meta set version = %?, last_stats_histograms_version = %? where table_id = %?",
+		ts, ts, pid); err != nil {
+		return errors.Trace(err)
+	}
+	if _, _, err := exec.ExecRestrictedSQL(ctx, opts,
+		"delete from mysql.stats_histograms where table_id = %? and hist_id = %? and is_index = 0",
+		pid, colID); err != nil {
+		return errors.Trace(err)
+	}
+	if _, _, err := exec.ExecRestrictedSQL(ctx, opts,
+		"delete from mysql.stats_top_n where table_id = %? and hist_id = %? and is_index = 0",
+		pid, colID); err != nil {
+		return errors.Trace(err)
+	}
+	if _, _, err := exec.ExecRestrictedSQL(ctx, opts,
+		"delete from mysql.stats_buckets where table_id = %? and hist_id = %? and is_index = 0",
+		pid, colID); err != nil {
+		return errors.Trace(err)
+	}
+	if _, _, err := exec.ExecRestrictedSQL(ctx, opts,
+		"delete from mysql.stats_fm_sketch where table_id = %? and hist_id = %? and is_index = 0",
+		pid, colID); err != nil {
+		return errors.Trace(err)
+	}
+	if _, _, err := exec.ExecRestrictedSQL(ctx, opts,
+		"delete from mysql.column_stats_usage where table_id = %? and column_id = %?",
+		pid, colID); err != nil {
+		return errors.Trace(err)
+	}
+	return nil
 }
 
 func buildMaterializedViewRelatedTableInfoForModifyColumn(
@@ -970,6 +1268,10 @@ func (w *worker) doModifyColumnWithCheck(
 	if oldCol.ID != newCol.ID {
 		job.State = model.JobStateRollingback
 		return ver, dbterror.ErrColumnInChange.GenWithStackByArgs(oldCol.Name, newCol.ID)
+	}
+
+	if job.ReorgMeta != nil && job.ReorgMeta.AnalyzeState != model.AnalyzeStateNone {
+		return w.finishModifyColumnWithoutReorg(jobCtx, job, tblInfo, newCol, oldCol, pos)
 	}
 
 	// For the first time we get here, just add the flag
@@ -1547,10 +1849,11 @@ func (w *worker) doModifyColumnIndexReorg(
 		failpoint.InjectCall("modifyColumnTypeWithData", job, args)
 		job.FillArgs(args)
 	case model.StateDeleteOnly:
+		checkValueRange := classifyByRowValue(oldCol, args.Column) != model.ModifyTypeNoReorg
 		checked, err := checkModifyColumnData(
 			jobCtx.stepCtx, w,
 			dbInfo.Name, tblInfo.Name,
-			oldCol, args.Column, true)
+			oldCol, args.Column, checkValueRange)
 		if err != nil {
 			if checked {
 				job.State = model.JobStateRollingback
@@ -1610,9 +1913,15 @@ func (w *worker) doModifyColumnIndexReorg(
 		case model.AnalyzeStateDone, model.AnalyzeStateSkipped, model.AnalyzeStateTimeout, model.AnalyzeStateFailed:
 			failpoint.InjectCall("afterReorgWorkForModifyColumn")
 			reorderChangingIdx(oldIdxInfos, changingIdxInfos)
+			oldColSnapshot := oldCol.Clone()
 			oldTp := oldCol.FieldType
+			if isNonBinaryCharChange(oldCol, args.Column) && args.Column.GetFlen() > oldTp.GetFlen() {
+				// Prevent false truncation when maintaining the WriteOnly old index during a widening string change.
+				oldTp.SetFlen(args.Column.GetFlen())
+			}
 			oldName := oldCol.Name
 			oldID := oldCol.ID
+			needSyncStats := hasIncompatibleStatsEncoding(oldColSnapshot, args.Column)
 			newCol := args.Column.Clone()
 			preserveOriginDefaultValue(newCol, oldCol)
 			tblInfo.Columns[oldCol.Offset] = newCol
@@ -1621,6 +1930,19 @@ func (w *worker) doModifyColumnIndexReorg(
 			tblInfo.Columns[oldCol.Offset].ID = oldID
 			tblInfo.Columns[oldCol.Offset].State = model.StatePublic
 			oldCol = tblInfo.Columns[oldCol.Offset]
+
+			if needSyncStats {
+				_, reused, err := w.syncModifiedColumnStats(jobCtx.stepCtx, tblInfo, oldColSnapshot, oldCol)
+				if err != nil {
+					return ver, errors.Trace(err)
+				}
+				if !reused {
+					modifyColumnEvent := notifier.NewModifyColumnEvent(tblInfo, []*model.ColumnInfo{oldCol}, false)
+					if err := asyncNotifyEvent(jobCtx, modifyColumnEvent, job, noSubJob, w.sess); err != nil {
+						return ver, errors.Trace(err)
+					}
+				}
+			}
 
 			updateObjectState(nil, oldIdxInfos, model.StateWriteOnly)
 			updateObjectState(nil, changingIdxInfos, model.StatePublic)

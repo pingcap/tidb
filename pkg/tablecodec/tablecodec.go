@@ -669,7 +669,12 @@ func Unflatten(datum types.Datum, ft *types.FieldType, loc *time.Location) (type
 		mysql.TypeMediumBlob, mysql.TypeBlob, mysql.TypeLongBlob:
 		datum.SetString(datum.GetString(), ft.GetCollate())
 	case mysql.TypeTiny, mysql.TypeShort, mysql.TypeYear, mysql.TypeInt24,
-		mysql.TypeLong, mysql.TypeLonglong, mysql.TypeDouble:
+		mysql.TypeLong, mysql.TypeLonglong:
+		if mysql.HasUnsignedFlag(ft.GetFlag()) && datum.Kind() == types.KindInt64 {
+			datum.SetUint64(uint64(datum.GetInt64()))
+		}
+		return datum, nil
+	case mysql.TypeDouble:
 		return datum, nil
 	case mysql.TypeDate, mysql.TypeDatetime, mysql.TypeTimestamp:
 		t := types.NewTime(types.ZeroCoreTime, ft.GetType(), ft.GetDecimal())

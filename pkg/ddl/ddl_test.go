@@ -469,7 +469,7 @@ func TestModifyColumn(t *testing.T) {
 		require.Equal(t, model.ModifyTypeIndexReorg, change)
 		resolved, err := resolveModifyColumnType(idxTbl, idxOld, idxNew, model.ModifyTypeNone, mysql.ModeStrictAllTables)
 		require.NoError(t, err)
-		require.Equal(t, model.ModifyTypeReorg, resolved)
+		require.Equal(t, model.ModifyTypeIndexReorg, resolved)
 
 		textOld := colDefStrToColInfo(t, "text collate utf8_bin", ctx)
 		textNew := colDefStrToColInfo(t, "text collate utf8_general_ci", ctx)
@@ -583,7 +583,7 @@ func TestModifyColumn(t *testing.T) {
 				to:          "int",
 				partitioned: true,
 				sqlMode:     mysql.ModeStrictAllTables,
-				wantInitial: model.ModifyTypeReorg,
+				wantInitial: model.ModifyTypeNoReorgWithCheck,
 			},
 			{
 				name:        "intNarrowTiFlash",
@@ -594,9 +594,32 @@ func TestModifyColumn(t *testing.T) {
 				wantInitial: model.ModifyTypeReorg,
 			},
 			{
-				name:        "intSignToggleStatsFallback",
+				name:        "signedToUnsignedNoIndex",
 				origin:      "int",
 				to:          "int unsigned",
+				sqlMode:     mysql.ModeStrictAllTables,
+				wantInitial: model.ModifyTypeNoReorgWithCheck,
+			},
+			{
+				name:        "signedToUnsignedNarrowIndexed",
+				origin:      "bigint",
+				to:          "int unsigned",
+				hasIndex:    true,
+				sqlMode:     mysql.ModeStrictAllTables,
+				wantInitial: model.ModifyTypeIndexReorg,
+			},
+			{
+				name:        "signedToUnsignedSameWidthIndexed",
+				origin:      "int",
+				to:          "int unsigned",
+				hasIndex:    true,
+				sqlMode:     mysql.ModeStrictAllTables,
+				wantInitial: model.ModifyTypeReorg,
+			},
+			{
+				name:        "unsignedToSignedMustReorg",
+				origin:      "tinyint unsigned",
+				to:          "int",
 				sqlMode:     mysql.ModeStrictAllTables,
 				wantInitial: model.ModifyTypeReorg,
 			},

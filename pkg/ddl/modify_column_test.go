@@ -835,13 +835,19 @@ func TestGetModifyColumnType(t *testing.T) {
 		{
 			beforeType: "bigint",
 			afterType:  "bigint unsigned",
-			tp:         model.ModifyTypeReorg,
+			tp:         model.ModifyTypeNoReorgWithCheck,
 		},
 		{
 			beforeType: "bigint",
 			afterType:  "bigint unsigned",
 			index:      true,
 			tp:         model.ModifyTypeReorg,
+		},
+		{
+			beforeType: "bigint",
+			afterType:  "int unsigned",
+			index:      true,
+			tp:         model.ModifyTypeIndexReorg,
 		},
 		{
 			beforeType: "int unsigned",
@@ -954,7 +960,7 @@ func TestGetModifyColumnType(t *testing.T) {
 			beforeType: "char(20) collate utf8_unicode_ci",
 			afterType:  "varchar(10) collate utf8mb4_bin",
 			index:      true,
-			tp:         model.ModifyTypeReorg,
+			tp:         model.ModifyTypeIndexReorg,
 		},
 		{
 			beforeType: "varchar(20) collate utf8mb4_bin",
@@ -966,7 +972,7 @@ func TestGetModifyColumnType(t *testing.T) {
 			beforeType: "varchar(20) collate utf8_unicode_ci",
 			afterType:  "char(10) collate utf8mb4_bin",
 			index:      true,
-			tp:         model.ModifyTypeReorg,
+			tp:         model.ModifyTypeIndexReorg,
 		},
 	}
 
@@ -1289,7 +1295,7 @@ func TestModifyIntegerColumn(t *testing.T) {
 		// 2. signed -> unsigned
 		// bigint -> bigint unsigned, int unsigned, mediumint unsigned, smallint unsigned, tinyint unsigned; int -> int unsigned, mediumint unsigned, smallint unsigned, tinyint unsigned; ...
 		for newColIdx := range unsignedTp {
-			signed2Unsigned(signedTp[oldColIdx], unsignedTp[newColIdx], model.ModifyTypeReorg, oldColIdx, newColIdx)
+			signed2Unsigned(signedTp[oldColIdx], unsignedTp[newColIdx], model.ModifyTypeNoReorgWithCheck, oldColIdx, newColIdx)
 		}
 	}
 	for oldColIdx := range unsignedTp {
@@ -2127,5 +2133,80 @@ func TestModifyColumnCheckQuotedIdentifiers(t *testing.T) {
 		require.Equal(t, model.ModifyTypeNoReorgWithCheck, gotType)
 		tk.MustQuery("select `c``int` from `t``int`").Check(testkit.Rows("42"))
 		tk.MustExec("admin check table `t``int`")
+	})
+}
+
+func TestModifyColumnStatsPlanStability(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set sql_mode='STRICT_ALL_TABLES'")
+
+	t.Run("signedToUnsignedPreservesStatsAndEstimate", func(t *testing.T) {
+		tk.MustExec("drop table if exists t_s2u_stats")
+		tk.MustExec("create table t_s2u_stats (id int primary key, a bigint)")
+		tk.MustExec("set @@tidb_stats_update_during_ddl = off")
+		// Insert skewed data so TopN and Histogram buckets are both populated.
+		for i := range 60 {
+			tk.MustExec("insert into t_s2u_stats values (?, ?)", i+1, 100)
+		}
+		for i := range 60 {
+			tk.MustExec("insert into t_s2u_stats values (?, ?)", 100+i, i*10+1)
+		}
+		tk.MustExec("analyze table t_s2u_stats")
+		require.NoError(t, dom.StatsHandle().Cache().Update(context.Background(), dom.InfoSchema()))
+
+		beforeTopNEst := tk.MustQuery("explain select * from t_s2u_stats where a = 100").Rows()[0][1].(string)
+		beforeRangeEst := tk.MustQuery("explain select * from t_s2u_stats where a > 200").Rows()[0][1].(string)
+
+		tk.MustExec("alter table t_s2u_stats modify column a bigint unsigned")
+
+		// Immediately after DDL (even before stats cache reload), in-memory conversion avoids pseudo fallback.
+		afterTopNEstImmediate := tk.MustQuery("explain select * from t_s2u_stats where a = 100").Rows()[0][1].(string)
+		afterRangeEstImmediate := tk.MustQuery("explain select * from t_s2u_stats where a > 200").Rows()[0][1].(string)
+		require.Equal(t, beforeTopNEst, afterTopNEstImmediate)
+		require.Equal(t, beforeRangeEst, afterRangeEstImmediate)
+
+		// After stats reload from storage, persisted converted TopN + buckets must still yield identical estimates.
+		require.NoError(t, dom.StatsHandle().Cache().Update(context.Background(), dom.InfoSchema()))
+		afterTopNEstReload := tk.MustQuery("explain select * from t_s2u_stats where a = 100").Rows()[0][1].(string)
+		afterRangeEstReload := tk.MustQuery("explain select * from t_s2u_stats where a > 200").Rows()[0][1].(string)
+		require.Equal(t, beforeTopNEst, afterTopNEstReload)
+		require.Equal(t, beforeRangeEst, afterRangeEstReload)
+		tk.MustQuery("select count(*) from t_s2u_stats where a = 100").Check(testkit.Rows("60"))
+	})
+
+	t.Run("signedToUnsignedStaleNegativeStatsSafelyCleared", func(t *testing.T) {
+		tk.MustExec("drop table if exists t_s2u_neg")
+		tk.MustExec("create table t_s2u_neg (id int primary key, a bigint)")
+		tk.MustExec("set @@tidb_stats_update_during_ddl = off")
+		tk.MustExec("insert into t_s2u_neg values (1, -5), (2, 10), (3, 20)")
+		tk.MustExec("analyze table t_s2u_neg")
+		tk.MustExec("delete from t_s2u_neg where id = 1")
+		tk.MustExec("alter table t_s2u_neg modify column a bigint unsigned")
+		require.NoError(t, dom.StatsHandle().Cache().Update(context.Background(), dom.InfoSchema()))
+		tk.MustQuery("select id, a from t_s2u_neg order by id").Check(testkit.Rows("2 10", "3 20"))
+	})
+
+	t.Run("collationChangeEmbeddedAnalyzeAndInvalidation", func(t *testing.T) {
+		tk.MustExec("drop table if exists t_coll_stats")
+		tk.MustExec("create table t_coll_stats (id int primary key, s varchar(32) collate utf8mb4_bin)")
+		tk.MustExec("insert into t_coll_stats values (1, 'aaa'), (2, 'AAA'), (3, 'bbb'), (4, 'ccc')")
+		tk.MustExec("analyze table t_coll_stats")
+
+		tblID := external.GetTableByName(t, tk, "test", "t_coll_stats").Meta().ID
+		colID := external.GetTableByName(t, tk, "test", "t_coll_stats").Meta().Columns[1].ID
+
+		// With tidb_stats_update_during_ddl=ON, single-column analyze refreshes stats before DDL returns.
+		tk.MustExec("set @@tidb_stats_update_during_ddl = on")
+		tk.MustExec("alter table t_coll_stats modify column s varchar(32) collate utf8mb4_general_ci")
+		tk.MustQuery(fmt.Sprintf("select count(*) from mysql.stats_histograms where table_id = %d and hist_id = %d and is_index = 0", tblID, colID)).Check(testkit.Rows("1"))
+		tk.MustQuery("select count(*) from t_coll_stats where s = 'aaa'").Check(testkit.Rows("2"))
+
+		// With tidb_stats_update_during_ddl=OFF, stale incompatible stats are cleared instead of kept.
+		tk.MustExec("set @@tidb_stats_update_during_ddl = off")
+		tk.MustExec("alter table t_coll_stats modify column s varchar(32) collate utf8mb4_bin")
+		tk.MustQuery(fmt.Sprintf("select count(*) from mysql.stats_histograms where table_id = %d and hist_id = %d and is_index = 0", tblID, colID)).Check(testkit.Rows("0"))
+		tk.MustQuery("select count(*) from t_coll_stats where s = 'aaa'").Check(testkit.Rows("1"))
 	})
 }

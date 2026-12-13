@@ -1604,7 +1604,15 @@ func (w *worker) doAnalyzeWithoutReorg(job *model.Job, tblInfo *model.TableInfo)
 }
 
 func (w *worker) startAnalyzeAndWait(job *model.Job, tblInfo *model.TableInfo) {
-	done, timedOut, failed := w.analyzeTableInner(job, tblInfo, job.SchemaName)
+	w.startAnalyzeTargetAndWait(job, tblInfo, "")
+}
+
+func (w *worker) startAnalyzeColumnAndWait(job *model.Job, tblInfo *model.TableInfo, colName string) {
+	w.startAnalyzeTargetAndWait(job, tblInfo, colName)
+}
+
+func (w *worker) startAnalyzeTargetAndWait(job *model.Job, tblInfo *model.TableInfo, colName string) {
+	done, timedOut, failed := w.analyzeTableInner(job, tblInfo, job.SchemaName, colName)
 	failpoint.InjectCall("analyzeTableDone", job)
 	if done || timedOut || failed {
 		if done {
@@ -1619,8 +1627,8 @@ func (w *worker) startAnalyzeAndWait(job *model.Job, tblInfo *model.TableInfo) {
 	}
 }
 
-// analyzeTableInner analyzes the table after creating index/modify column.
-func (w *worker) analyzeTableInner(job *model.Job, tblInfo *model.TableInfo, dbName string) (done, timedOut, failed bool) {
+// analyzeTableInner analyzes the table (or a single column when colName != "") after creating index/modify column.
+func (w *worker) analyzeTableInner(job *model.Job, tblInfo *model.TableInfo, dbName, colName string) (done, timedOut, failed bool) {
 	doneCh := w.ddlCtx.getAnalyzeDoneCh(job.ID)
 	tblName := tblInfo.Name.L
 	cumulativeTimeout, found := w.ddlCtx.getAnalyzeCumulativeTimeout(job.ID)
@@ -1682,8 +1690,12 @@ func (w *worker) analyzeTableInner(job *model.Job, tblInfo *model.TableInfo, dbN
 				return err
 			}
 			defer restoreStatsVars()
+			analyzeSQL := "ANALYZE TABLE " + dbTable + ";"
+			if colName != "" {
+				analyzeSQL = "ANALYZE TABLE " + dbTable + " COLUMNS " + sqlescape.MustEscapeSQL("%n", colName) + ";"
+			}
 			failpoint.InjectCall("beforeAnalyzeTable")
-			_, _, err = exec.ExecRestrictedSQL(w.ctx, []sqlexec.OptionFuncAlias{sqlexec.ExecOptionUseCurSession, sqlexec.ExecOptionEnableDDLAnalyze}, "ANALYZE TABLE "+dbTable+";", "ddl analyze table")
+			_, _, err = exec.ExecRestrictedSQL(w.ctx, []sqlexec.OptionFuncAlias{sqlexec.ExecOptionUseCurSession, sqlexec.ExecOptionEnableDDLAnalyze}, analyzeSQL, "ddl analyze table")
 			failpoint.InjectCall("afterAnalyzeTable", &err)
 			if err != nil {
 				logutil.DDLLogger().Warn("analyze table failed",

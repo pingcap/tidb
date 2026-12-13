@@ -185,13 +185,27 @@ func classifyColumnChange(tbl *model.TableInfo, oldCol, newCol *model.ColumnInfo
 	if needsIndexReorg(oldCol, newCol) {
 		// Index-only reorg only runs validation SQL for integers and non-binary
 		// CHAR/VARCHAR; other indexed string types (e.g. TEXT with a prefix
-		// index) fall back to full row+index reorg.
-		if isIntegerChange(oldCol, newCol) || isNonBinaryCharChange(oldCol, newCol) {
+		// index) fall back to full row+index reorg. Also ensure every value valid
+		// in newCol can still be cast to oldCol while the old index is in WriteOnly.
+		if (isIntegerChange(oldCol, newCol) || isNonBinaryCharChange(oldCol, newCol)) &&
+			canCastNewToOldForIndexReorg(oldCol, newCol) {
 			return model.ModifyTypeIndexReorg
 		}
 		return model.ModifyTypeReorg
 	}
 	return change
+}
+
+func canCastNewToOldForIndexReorg(oldCol, newCol *model.ColumnInfo) bool {
+	if isIntegerChange(oldCol, newCol) {
+		oldUnsigned := mysql.HasUnsignedFlag(oldCol.GetFlag())
+		newUnsigned := mysql.HasUnsignedFlag(newCol.GetFlag())
+		if !oldUnsigned && newUnsigned {
+			return types.IntegerUnsignedUpperBound(newCol.GetType()) <= uint64(types.IntegerSignedUpperBound(oldCol.GetType()))
+		}
+		return true
+	}
+	return isNonBinaryCharChange(oldCol, newCol)
 }
 
 // classifyByRowValue decides whether existing row values can be reused as-is,
@@ -210,6 +224,12 @@ func classifyByRowValue(oldCol, newCol *model.ColumnInfo) model.ModifyColumnType
 		newWidth, _ := mysql.GetDefaultFieldLengthAndDecimal(newCol.GetType())
 		if sameSign && newWidth >= oldWidth {
 			return model.ModifyTypeNoReorg
+		}
+		// Row Format V2 encodes unsigned ints without a sign bit (e.g. 200 -> 0xC8),
+		// which signed decoding would sign-extend to a negative value (-56).
+		// Unsigned -> signed must rewrite rows; non-negative signed -> unsigned is bit-identical.
+		if mysql.HasUnsignedFlag(oldCol.GetFlag()) && !mysql.HasUnsignedFlag(newCol.GetFlag()) {
+			return model.ModifyTypeReorg
 		}
 		return model.ModifyTypeNoReorgWithCheck
 	case sameType && oldCol.GetType() == mysql.TypeNewDecimal:
@@ -357,8 +377,8 @@ func applyExecutionRestrictions(
 		return model.ModifyTypeReorg
 	}
 
-	// FIXME(joechenrh): handle partition and TiFlash replica case.
-	if tbl.Partition != nil || (tbl.TiFlashReplica != nil && tbl.TiFlashReplica.Count > 0) {
+	// FIXME(joechenrh): handle TiFlash replica case (columnar storage may not support in-place narrowing).
+	if tbl.TiFlashReplica != nil && tbl.TiFlashReplica.Count > 0 {
 		return model.ModifyTypeReorg
 	}
 
@@ -367,14 +387,6 @@ func applyExecutionRestrictions(
 			failpoint.Return(model.ModifyTypeReorg)
 		}
 	})
-
-	// FIXME(joechenrh): remove this when stats correctness is resolved.
-	// Since stats may store bytes encoded by codec.EncodeKey, disable the
-	// optimization if the same data produces different encoded bytes for the
-	// old and new types.
-	if hasIncompatibleStatsEncoding(oldCol, newCol) {
-		return model.ModifyTypeReorg
-	}
 
 	if !sqlMode.HasStrictMode() {
 		return model.ModifyTypeReorg
