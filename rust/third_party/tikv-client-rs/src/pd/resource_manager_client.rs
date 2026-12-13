@@ -121,13 +121,14 @@ impl TokenDispatcher {
         cancellation: Cancellation,
     ) -> Self {
         let (token_request_ch, token_requests) = mpsc::channel(1);
-        tokio::spawn(handle_resource_token_dispatcher(
+        // Go `go c.handleResourceTokenDispatcher(...)`: a pd-client goroutine.
+        drop(crate::pd::home::spawn(handle_resource_token_dispatcher(
             token_requests,
             connect,
             current_leader,
             schedule_check_member_changed,
             cancellation,
-        ));
+        )));
         TokenDispatcher { token_request_ch }
     }
 

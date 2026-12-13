@@ -4306,6 +4306,69 @@ async fn router_client_follows_the_enable_router_client_option() {
     ));
 }
 
+/// The router client's goroutines (its connection daemon and dispatcher,
+/// and pd-client's router client initializer) are pd-client goroutines too:
+/// with a home they outlive the runtime that connected the client, and a
+/// region lookup still takes the `QueryRegion` stream. (Installs the
+/// process-wide home: nextest runs it alone.)
+#[test]
+fn router_client_goroutines_run_on_the_pd_home() {
+    static HOME: std::sync::OnceLock<tokio::runtime::Handle> = std::sync::OnceLock::new();
+    let home = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let _ = HOME.set(home.handle().clone());
+    std::thread::spawn(move || home.block_on(std::future::pending::<()>()));
+    crate::pd::home::set_home(|job| drop(HOME.get().unwrap().spawn(job)));
+    let server_runtime = tokio::runtime::Runtime::new().unwrap();
+    let server = server_runtime.block_on(Server::start(Reply::Timestamp));
+    server.service.region_id.store(77, Ordering::SeqCst);
+    let routes = |path: &str| {
+        server
+            .service
+            .wire_routes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(route, _, _)| route == path)
+            .count()
+    };
+    let setup = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let client = setup.block_on(async {
+        let client = Arc::new(
+            RetryClient::connect_with_options(
+                &[server.service.endpoint.clone()],
+                Arc::new(SecurityManager::default()),
+                {
+                    let mut options = crate::pd::opt::Options::new();
+                    options.timeout = Duration::from_secs(3);
+                    options
+                },
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        client.clone().get_region_for_cache(b"k".to_vec(), false, false).await.unwrap();
+        client
+    });
+    assert_eq!(routes("/pdpb.PD/QueryRegion"), 1);
+    drop(setup);
+    let caller = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    caller.block_on(async {
+        let region = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.clone().get_region_for_cache(b"k".to_vec(), false, false),
+        )
+        .await
+        .expect("the router client outlives the runtime that connected it")
+        .unwrap();
+        assert_eq!(region.region.id, 77);
+    });
+    // Answered on the stream the first lookup opened, not by a unary GetRegion.
+    assert_eq!(routes("/pdpb.PD/QueryRegion"), 1);
+    assert_eq!(routes("/pdpb.PD/GetRegion"), 0);
+    drop(server);
+}
+
 /// pd-client's goroutines (the TSO dispatcher, its deadline watcher, its
 /// streams' receive loops, the gRPC connection) belong to the client, not to the caller that set it
 /// up. With a home ([`crate::pd::home`]) they run there: a TSO client and a
