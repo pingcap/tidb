@@ -61,11 +61,14 @@ pub enum ProbeWorkerEvent {
     FetcherDone,
 }
 
+mod events;
+use events::Events;
+
 pub struct ProbeWorkerV2 {
     worker_id: usize,
     input: Receiver<Chunk>,
     resources: Receiver<Chunk>,
-    events: Sender<ProbeWorkerEvent>,
+    events: Events,
     close: Receiver<()>,
     scan_ready: Receiver<()>,
     /// Go `HashJoinCtx.stats` and `startProbeJoinWorkers`' `start`.
@@ -120,6 +123,16 @@ impl ProbeWorkerV2 {
         worker_id: usize,
         output: Chunk,
         events: Sender<ProbeWorkerEvent>,
+        close: Receiver<()>,
+        scan_ready: Receiver<()>,
+    ) -> (Self, ProbeWorkerPorts) {
+        Self::new_with_events(worker_id, output, Events::Direct(events), close, scan_ready)
+    }
+
+    pub(crate) fn new_with_events(
+        worker_id: usize,
+        output: Chunk,
+        events: Events,
         close: Receiver<()>,
         scan_ready: Receiver<()>,
     ) -> (Self, ProbeWorkerPorts) {
@@ -221,12 +234,7 @@ impl ProbeWorkerV2 {
         if let Err(error) = result {
             // A kill must still be delivered as an error. Only executor Close
             // or a dropped consumer can suppress this terminal publication.
-            select_biased! {
-                recv(self.close) -> _ => {},
-                send(self.events, ProbeWorkerEvent::Error {
-                    worker_id: self.worker_id, error,
-                }) -> _ => {},
-            }
+            self.events.error(&self.close, self.worker_id, error);
         }
     }
 
@@ -253,8 +261,7 @@ impl ProbeWorkerV2 {
                     return Err(Stop::Closed);
                 }
                 if !matches!(killed.try_recv(), Err(TryRecvError::Empty)) {
-                    memory.check()?;
-                    return Err(Stop::Closed);
+                    return Err(events::killed(memory));
                 }
                 std::thread::yield_now();
             } else {
@@ -263,10 +270,7 @@ impl ProbeWorkerV2 {
         }
         select_biased! {
             recv(self.close) -> _ => Err(Stop::Closed),
-            recv(killed) -> _ => {
-                memory.check()?;
-                Err(Stop::Closed)
-            },
+            recv(killed) -> _ => Err(events::killed(memory)),
             recv(channel) -> value => Ok(value.ok()),
         }
     }
@@ -277,14 +281,7 @@ impl ProbeWorkerV2 {
         memory: &StatementMemory,
         killed: &Receiver<()>,
     ) -> Result<(), Stop> {
-        select_biased! {
-            recv(self.close) -> _ => Err(Stop::Closed),
-            recv(killed) -> _ => {
-                memory.check()?;
-                Err(Stop::Closed)
-            },
-            send(self.events, event) -> result => result.map_err(|_| Stop::Closed),
-        }
+        self.events.send(event, &self.close, memory, killed)
     }
 
     fn new_result(&self, memory: &StatementMemory, killed: &Receiver<()>) -> Result<Chunk, Stop> {
