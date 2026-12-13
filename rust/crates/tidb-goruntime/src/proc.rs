@@ -679,11 +679,120 @@ impl Future for Measured {
 /// worker's current-thread runtime, so a hand-off between a goroutine and
 /// the tasks it waits on (its TiKV transport, a timer, its socket) is a
 /// local queue push, never a kernel wake.
-fn run_worker(shared: Arc<Shared>, mut jobs: tokio::sync::mpsc::UnboundedReceiver<(Job, usize)>) {
+/// Go `wakep`'s rule for one worker: a goroutine woken from another thread
+/// costs that thread a kernel wake only when it has parked (Go wakes an idle
+/// P, never a running one). tokio's current-thread runtime unparks its
+/// driver on every remote wake of its root future, a kqueue/eventfd syscall
+/// even while the thread is busy running goroutines; the worker's root
+/// future is polled under this waker instead, which records the wake and
+/// passes it to the runtime only while the worker is parked.
+///
+/// The worker publishes `parked` from its `before_park` hook and then
+/// re-checks `pending`; a waker publishes `pending` and then checks
+/// `parked`. Both are sequentially consistent, so at least one side sees
+/// the other: the worker does not sleep through a wake (Go's `spinning`
+/// and `npidle` handshake).
+#[derive(Default)]
+struct Parking {
+    /// From the worker's `before_park` hook until its `after_unpark` hook.
+    parked: AtomicBool,
+    /// A goroutine was woken since the worker last polled them.
+    pending: AtomicBool,
+    /// The runtime's latest waker of the worker's root future.
+    root: Mutex<Option<Waker>>,
+}
+
+impl Parking {
+    /// The `before_park` hook, on the worker: a wake that arrived while the
+    /// worker was running is passed on now, which on the worker's own
+    /// thread only marks the root future woken, so the runtime polls it
+    /// again instead of parking.
+    fn before_park(&self) {
+        self.parked.store(true, Ordering::SeqCst);
+        if self.pending.load(Ordering::SeqCst) {
+            self.wake_root();
+        }
+    }
+
+    fn wake_root(&self) {
+        if let Some(root) = self.root.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
+            root.wake_by_ref();
+        }
+    }
+
+    /// The `after_unpark` hook.
+    fn after_unpark(&self) {
+        self.parked.store(false, Ordering::SeqCst);
+    }
+}
+
+impl Wake for Parking {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        if self.pending.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if self.parked.load(Ordering::SeqCst) {
+            self.wake_root();
+        }
+    }
+}
+
+/// A worker's root future under its [`Parking`] waker.
+struct Parked<F> {
+    future: Pin<Box<F>>,
+    parking: Arc<Parking>,
+    waker: Waker,
+}
+
+impl<F: Future> Future for Parked<F> {
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        {
+            let mut root = self.parking.root.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !root.as_ref().is_some_and(|root| root.will_wake(cx.waker())) {
+                *root = Some(cx.waker().clone());
+            }
+        }
+        // Cleared before polling: a wake from here on is seen by the next
+        // `before_park`.
+        self.parking.pending.store(false, Ordering::SeqCst);
+        let this = &mut *self;
+        this.future.as_mut().poll(&mut Context::from_waker(&this.waker))
+    }
+}
+
+/// A current-thread runtime that wakes by [`Parking`]'s rule.
+fn parked_runtime() -> (tokio::runtime::Runtime, Arc<Parking>) {
+    let parking = Arc::new(Parking::default());
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
+        .on_thread_park({
+            let parking = Arc::clone(&parking);
+            move || parking.before_park()
+        })
+        .on_thread_unpark({
+            let parking = Arc::clone(&parking);
+            move || parking.after_unpark()
+        })
         .build()
         .expect("goroutine worker runtime");
+    (runtime, parking)
+}
+
+/// Runs `future` with its spawned local tasks on `runtime`, under `parking`.
+fn run_parked<F: Future>(runtime: &tokio::runtime::Runtime, parking: Arc<Parking>, future: F) -> F::Output {
+    let local = tokio::task::LocalSet::new();
+    let waker = Waker::from(Arc::clone(&parking));
+    runtime.block_on(Parked { future: Box::pin(local.run_until(future)), parking, waker })
+}
+
+fn run_worker(shared: Arc<Shared>, mut jobs: tokio::sync::mpsc::UnboundedReceiver<(Job, usize)>) {
+    let (runtime, parking) = parked_runtime();
     WORKER.with(|worker| {
         let _ = worker.set(Local {
             handle: runtime.handle().clone(),
@@ -691,8 +800,7 @@ fn run_worker(shared: Arc<Shared>, mut jobs: tokio::sync::mpsc::UnboundedReceive
             busy: Cell::new((std::time::Duration::ZERO, std::time::Instant::now())),
         });
     });
-    let local = tokio::task::LocalSet::new();
-    local.block_on(&runtime, async move {
+    run_parked(&runtime, parking, async move {
         while let Some((job, stack_bytes)) = jobs.recv().await {
             match task(job, stack_bytes) {
                 Ok(task) => drop(tokio::task::spawn_local(Measured(task))),
@@ -700,6 +808,41 @@ fn run_worker(shared: Arc<Shared>, mut jobs: tokio::sync::mpsc::UnboundedReceive
             }
         }
     });
+}
+
+/// A future a [`Dedicated`] thread runs.
+pub type DedicatedJob = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// A thread of its own that runs futures as local tasks of a current-thread
+/// runtime, woken by Go's `wakep` rule as a worker is ([`Parking`]). It
+/// hosts a client's long-lived goroutines that hand work to each other
+/// (a dispatcher and its connections): one thread keeps every hand-off a
+/// local queue push, and keeping them off the goroutine workers means a
+/// running goroutine never delays them.
+pub struct Dedicated {
+    jobs: tokio::sync::mpsc::UnboundedSender<DedicatedJob>,
+}
+
+impl Dedicated {
+    /// Starts the thread, named `name`.
+    pub fn start(name: &str) -> std::io::Result<Self> {
+        let (jobs, mut receiver) = tokio::sync::mpsc::unbounded_channel::<DedicatedJob>();
+        std::thread::Builder::new().name(name.to_owned()).spawn(move || {
+            let (runtime, parking) = parked_runtime();
+            run_parked(&runtime, parking, async move {
+                while let Some(job) = receiver.recv().await {
+                    drop(tokio::task::spawn_local(job));
+                }
+            });
+        })?;
+        Ok(Self { jobs })
+    }
+
+    /// Go `go f()` onto this thread.
+    pub fn spawn(&self, job: DedicatedJob) {
+        // The thread runs as long as the process: a send cannot fail.
+        let _ = self.jobs.send(job);
+    }
 }
 
 /// The workers (Go's Ps), started on first use.
@@ -1096,5 +1239,64 @@ mod tests {
             }
         }
         assert_eq!(spawn(16 << 20, || depth(10_000)).unwrap().join().unwrap(), 10_000);
+    }
+
+    /// Go `wakep`: a wake from another thread reaches the worker's runtime
+    /// (its driver unpark, a syscall) only while the worker is parked; a
+    /// wake that lands while it runs is picked up when it next parks.
+    #[test]
+    fn a_worker_is_woken_through_its_runtime_only_while_parked() {
+        struct Count(AtomicUsize);
+        impl Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let root = Arc::new(Count(AtomicUsize::new(0)));
+        let parking = Arc::new(Parking::default());
+        *parking.root.lock().unwrap() = Some(Waker::from(Arc::clone(&root)));
+        let waker = Waker::from(Arc::clone(&parking));
+        let roots = || root.0.load(Ordering::SeqCst);
+
+        // Running: recorded, not passed on, once however many wakes.
+        waker.wake_by_ref();
+        waker.wake_by_ref();
+        assert_eq!(roots(), 0);
+        // About to park with a wake pending: passed on, so it does not sleep.
+        parking.before_park();
+        assert_eq!(roots(), 1);
+        parking.after_unpark();
+
+        // Polled (pending cleared), then parked: the next wake goes through.
+        parking.pending.store(false, Ordering::SeqCst);
+        parking.before_park();
+        assert_eq!(roots(), 1);
+        waker.wake_by_ref();
+        assert_eq!(roots(), 2);
+        parking.after_unpark();
+    }
+
+    /// No wake is lost between a goroutine and a thread outside the
+    /// runtime, which wakes it while its worker is running, parking or
+    /// parked.
+    #[test]
+    fn cross_thread_wakes_of_a_goroutine_are_never_lost() {
+        const ROUNDS: u64 = 100_000;
+        let (ping, mut pings) = tokio::sync::mpsc::channel::<u64>(1);
+        let (pong, pongs) = std::sync::mpsc::sync_channel::<u64>(1);
+        let echo = spawn(STACK, move || {
+            while let Some(value) = block_on(pings.recv()) {
+                pong.send(value + 1).unwrap();
+            }
+        })
+        .unwrap();
+        let started = Instant::now();
+        for round in 0..ROUNDS {
+            ping.blocking_send(round).unwrap();
+            assert_eq!(pongs.recv_timeout(Duration::from_secs(10)).unwrap(), round + 1);
+        }
+        drop(ping);
+        echo.join().unwrap();
+        eprintln!("{ROUNDS} round trips in {:?}", started.elapsed());
     }
 }
