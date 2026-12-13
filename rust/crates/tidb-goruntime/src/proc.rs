@@ -266,12 +266,15 @@ fn cache_stack(task: Box<Task>) {
     }
     let stack = coroutine.into_stack();
     drop(running);
-    STACK_CACHE.with(|cache| {
+    // Full, the oldest stack goes: the cache follows the sizes in use now
+    // (a burst of one size must not leave the next size mapping afresh).
+    let evicted = STACK_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if cache.len() < STACK_CACHE_MAX {
-            cache.push((stack_bytes, stack));
-        }
+        let evicted = (cache.len() >= STACK_CACHE_MAX).then(|| cache.remove(0));
+        cache.push((stack_bytes, stack));
+        evicted
     });
+    drop(evicted);
 }
 
 fn task(job: impl FnOnce() + 'static, stack_bytes: usize, spawned_at: &'static Location<'static>) -> std::io::Result<Task> {
@@ -1865,6 +1868,35 @@ mod tests {
         .join()
         .unwrap();
         assert!(mapped <= 2, "{mapped} stacks mapped for 100 goroutines run one after another");
+    }
+
+    /// A cache filled with one size's stacks still serves the next size:
+    /// the oldest are evicted.
+    #[test]
+    fn a_stack_cache_full_of_one_size_serves_another() {
+        const OTHER: usize = 2 * STACK;
+        let mapped = spawn(STACK, || {
+            let held: Vec<_> = (0..2 * STACK_CACHE_MAX)
+                .map(|_| {
+                    let (release, wait) = crate::chan::bounded::<()>(1);
+                    (spawn_local(OTHER, move || wait.recv().unwrap()).unwrap(), release)
+                })
+                .collect();
+            yield_now();
+            for (goroutine, release) in held {
+                release.send(()).unwrap();
+                goroutine.join().unwrap();
+            }
+            let before = STACKS_MAPPED.load(Ordering::Relaxed);
+            for i in 0..100 {
+                assert_eq!(spawn_local(STACK, move || i).unwrap().join().unwrap(), i);
+            }
+            STACKS_MAPPED.load(Ordering::Relaxed) - before
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        assert!(mapped <= 2, "{mapped} stacks mapped for 100 goroutines after a burst of another size");
     }
 
     #[test]
