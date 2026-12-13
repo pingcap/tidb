@@ -24,7 +24,7 @@ fn single_chunk_first_row_matches_serial_across_types() {
     tk.must_exec(
         "insert into typed values
         (1,'Alpha','sky','blue',b'1001',12.150),
-        (2,'Alpha','red','white',b'0010',-1.003),
+        (2,'ALPHA','red','white',b'0010',-1.003),
         (3,null,null,null,null,null),
         (4,'Beta','sky','white,blue',b'1001',12.150),
         (5,null,null,null,null,null),
@@ -37,6 +37,13 @@ fn single_chunk_first_row_matches_serial_across_types() {
         assert_eq!(serial.rows().len(), groups, "{col}");
         tk.must_exec("set tidb_hashagg_partial_concurrency=3, tidb_hashagg_final_concurrency=3");
         let plan = tk.must_query(&format!("explain analyze {sql}"));
+        // A coprocessor partial leaves a Final aggregate at the root.
+        // SET stays at the root and exercises Complete instead.
+        let partial = plan
+            .rows()
+            .iter()
+            .any(|row| row[0].contains("HashAgg_") && row[3] == "cop[tikv]");
+        assert_eq!(partial, col != "t", "{col}: {:?}", plan.rows());
         let root = plan
             .rows()
             .iter()
@@ -45,4 +52,15 @@ fn single_chunk_first_row_matches_serial_across_types() {
         assert!(!root[5].contains("partial_worker:"), "{col}: {root:?}");
         assert_eq!(tk.must_query(&sql).rows(), serial.rows(), "{col}");
     }
+
+    // Check the worker timing is observable when the aggregate stays parallel.
+    let mixed =
+        tk.must_query("explain analyze select s, count(*) from typed group by s order by s");
+    assert!(
+        mixed.rows().iter().any(|row| row[0].contains("HashAgg_")
+            && row[3] == "root"
+            && row[5].contains("partial_worker:")),
+        "{:?}",
+        mixed.rows()
+    );
 }
