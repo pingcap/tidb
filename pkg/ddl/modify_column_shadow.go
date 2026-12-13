@@ -51,6 +51,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/metrics"
+	"github.com/pingcap/tidb/pkg/objstore/storeapi"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/sessionctx"
@@ -206,6 +207,10 @@ func (w *worker) doModifyColumnShadowReorg(
 				}
 				return ver, errors.Trace(checkErr)
 			}
+		}
+		// Ensure NextGen cloud storage URI / UseCloudStorage is initialized on ReorgMeta.
+		if job.ReorgMeta != nil {
+			loadCloudStorageURI(w, job)
 		}
 		shadowID, err := jobCtx.metaMut.GenGlobalID()
 		if err != nil {
@@ -645,7 +650,7 @@ func (w *worker) runShadowDistBackfill(
 	sr *model.ShadowReorgInfo,
 ) error {
 	ctx := jobCtx.stepCtx
-	taskManager, err := diststorage.GetTaskManager()
+	taskManager, err := diststorage.GetDXFSvcTaskMgr()
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -672,6 +677,10 @@ func (w *worker) runShadowDistBackfill(
 			w.updateDistTaskRowCount(taskKey, job.ID)
 		}
 		return errors.Trace(err)
+	}
+
+	if job.ReorgMeta != nil && !job.ReorgMeta.UseCloudStorage {
+		loadCloudStorageURI(w, job)
 	}
 
 	targetInfo, err := tables.BuildShadowTargetTableInfo(tbl.Meta())
@@ -1172,15 +1181,20 @@ func (e *shadowModifyColumnStepExecutor) RunSubtask(ctx context.Context, subtask
 	var (
 		idxWriters []*simplesst.Writer
 		idxMetas   []*globalsort.SortedKVMeta
-		objStore   interface{ Close() }
+		extStore   storeapi.Storage
 	)
+	if e.ingestor != nil {
+		e.ingestor.SetCollector(&ingestCollector{
+			meterRec: e.GetMeterRecorder(),
+		})
+	}
 	tikvCodec := e.store.GetCodec()
 	if len(e.shadowIndices) > 0 && len(e.cloudStorageURI) > 0 {
-		accessRec, extStore, err := handle.NewObjStoreWithRecording(ctx, e.cloudStorageURI)
+		accessRec, s, err := handle.NewObjStoreWithRecording(ctx, e.cloudStorageURI)
 		if err != nil {
 			return errors.Trace(err)
 		}
-		objStore = extStore
+		extStore = s
 		defer func() {
 			extStore.Close()
 			e.summary.MergeObjStoreRequests(&accessRec.Requests)
@@ -1204,7 +1218,6 @@ func (e *shadowModifyColumnStepExecutor) RunSubtask(ctx context.Context, subtask
 				Build(extStore, prefix, uuid.New().String())
 		}
 	}
-	_ = objStore
 
 	// Snapshot scan [sm.RowStart, sm.RowEnd) on oldTblID.
 	snap := e.store.GetSnapshot(kv.NewVersion(e.snapTS))
@@ -1341,7 +1354,7 @@ func (e *shadowModifyColumnStepExecutor) RunSubtask(ctx context.Context, subtask
 		return err
 	}
 
-	// Close secondary index S3 writers and record subtask meta for MergeSort/Ingest.
+	// Close secondary index S3 writers and record external subtask meta for MergeSort/Ingest.
 	if len(idxWriters) > 0 {
 		eleIDs := make([]int64, len(e.shadowIndices))
 		for i, w := range idxWriters {
@@ -1350,8 +1363,14 @@ func (e *shadowModifyColumnStepExecutor) RunSubtask(ctx context.Context, subtask
 				return ingest.TryConvertToKeyExistsErr(err, e.shadowIndices[i].Meta(), e.targetTbl.Meta())
 			}
 		}
+		sm.PhysicalTableID = e.targetTbl.Meta().ID
 		sm.EleIDs = eleIDs
 		sm.MetaGroups = idxMetas
+		if extStore != nil {
+			if err := writeExternalBackfillSubTaskMeta(ctx, extStore, &sm, globalsort.SubtaskMetaPath(subtask.TaskID, subtask.ID)); err != nil {
+				return errors.Trace(err)
+			}
+		}
 		rawMeta, err := sm.Marshal()
 		if err != nil {
 			return errors.Trace(err)
