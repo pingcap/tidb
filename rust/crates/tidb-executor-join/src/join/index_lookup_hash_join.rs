@@ -26,11 +26,16 @@
 //! Go builds the outer hash table on its own goroutine while the inner rows
 //! are fetched; here the worker builds it before the fetch.
 
+#[cfg(test)]
+mod worker_progress;
+
 use super::index_lookup_join::{handle_lookup, IndexLookUpJoinParts};
 use super::*;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+// Waiting for the next task or chunk must let a lock holder on the
+// same SQL worker resume and commit. All reader channels have positive capacity.
+use tidb_goruntime::chan::{bounded as sync_channel, Receiver, Sender as SyncSender};
 use tidb_goruntime::goroutine::GoHandle;
 
 use tidb_chunk::iterator::{Iterator4RowPtr, LendingIterator};
