@@ -64,7 +64,7 @@ struct Running {
     /// value's address is stable while the vector grows.
     locals: std::cell::RefCell<Vec<Option<Box<dyn Any>>>>,
     /// When the worker last resumed the goroutine ([`preempt_point`]).
-    resumed_at: Cell<std::time::Instant>,
+    resumed_at: Cell<u64>,
     /// The goroutine stack's lowest and highest usable addresses
     /// ([`maybe_grow`]).
     stack: (usize, usize),
@@ -198,7 +198,7 @@ impl Future for Task {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let task = &mut *self;
         task.running.cx.set(std::ptr::from_mut(cx).cast());
-        task.running.resumed_at.set(std::time::Instant::now());
+        task.running.resumed_at.set(nanotime());
         let previous = RUNNING.with(|running| running.replace(&*task.running));
         let resumed = task.coroutine.resume(());
         RUNNING.with(|running| running.set(previous));
@@ -218,7 +218,7 @@ fn task(job: impl FnOnce() + 'static, stack_bytes: usize) -> std::io::Result<Tas
         cx: Cell::new(std::ptr::null_mut()),
         yielder: Cell::new(std::ptr::null()),
         locals: std::cell::RefCell::new(Vec::new()),
-        resumed_at: Cell::new(std::time::Instant::now()),
+        resumed_at: Cell::new(nanotime()),
         stack: bounds,
         entered: std::cell::RefCell::new(Vec::new()),
     });
@@ -355,13 +355,13 @@ pub fn yield_now() {
 /// resumed yields, so the others on its worker (and the worker's netpoller)
 /// run. Called at operator boundaries; free off a goroutine.
 pub fn preempt_point() {
-    const TIME_SLICE: std::time::Duration = std::time::Duration::from_millis(10);
+    const TIME_SLICE_NS: u64 = 10_000_000;
     let running = running();
     if running.is_null() {
         return;
     }
     // SAFETY: the running goroutine's state outlives this call.
-    if unsafe { (*running).resumed_at.get() }.elapsed() >= TIME_SLICE {
+    if nanotime().saturating_sub(unsafe { (*running).resumed_at.get() }) >= TIME_SLICE_NS {
         yield_now();
     }
 }
@@ -619,6 +619,36 @@ struct Shared {
     measured_at: std::sync::atomic::AtomicU64,
 }
 
+/// Go `nanotime`: a monotonic clock in nanoseconds, cheap enough to read on
+/// every goroutine resume. On aarch64 it reads the generic timer's virtual
+/// counter directly (~1 ns): `Instant::now` on macOS goes through
+/// `clock_gettime_nsec_np` (~22 ns) and `mach_absolute_time` serializes the
+/// pipeline first (`isb`, ~30 ns), which scheduler accounting does not need.
+#[cfg(target_arch = "aarch64")]
+pub fn nanotime() -> u64 {
+    static FREQUENCY: OnceLock<u64> = OnceLock::new();
+    let frequency = *FREQUENCY.get_or_init(|| {
+        let frequency: u64;
+        // SAFETY: CNTFRQ_EL0 is readable at EL0 on every aarch64 OS we run on.
+        unsafe { std::arch::asm!("mrs {}, cntfrq_el0", out(reg) frequency, options(nomem, nostack)) };
+        assert!(frequency != 0, "the generic timer reports no frequency");
+        frequency
+    });
+    let ticks: u64;
+    // SAFETY: CNTVCT_EL0 is readable at EL0 (macOS and Linux enable it).
+    unsafe { std::arch::asm!("mrs {}, cntvct_el0", out(reg) ticks, options(nomem, nostack)) };
+    // 128-bit so the product never overflows; the division is by a constant
+    // the branch predictor and divider handle in a few cycles.
+    u64::try_from(u128::from(ticks) * 1_000_000_000 / u128::from(frequency)).unwrap_or(u64::MAX)
+}
+
+/// Go `nanotime` ([`std::time::Instant`]-based off aarch64).
+#[cfg(not(target_arch = "aarch64"))]
+pub fn nanotime() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    u64::try_from(START.get_or_init(std::time::Instant::now).elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
 /// Milliseconds since the workers started.
 fn clock_ms() -> u64 {
     static START: OnceLock<std::time::Instant> = OnceLock::new();
@@ -630,7 +660,7 @@ struct Local {
     handle: tokio::runtime::Handle,
     shared: Arc<Shared>,
     /// Running time in the current measurement window, and its start.
-    busy: Cell<(std::time::Duration, std::time::Instant)>,
+    busy: Cell<(u64, u64)>,
 }
 
 thread_local! {
@@ -650,23 +680,25 @@ impl Future for Measured {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        /// The load measurement window.
-        const WINDOW: std::time::Duration = std::time::Duration::from_millis(10);
-        let started = std::time::Instant::now();
+        /// The load measurement window, in nanoseconds.
+        const WINDOW_NS: u64 = 10_000_000;
         let polled = Pin::new(&mut self.0).poll(cx);
-        let now = std::time::Instant::now();
+        // The poll stamped its start as the goroutine's resume time: one
+        // clock read for each end of the poll.
+        let started = self.0.running.resumed_at.get();
+        let now = nanotime();
         WORKER.with(|worker| {
             let Some(local) = worker.get() else {
                 return;
             };
             let (busy, from) = local.busy.get();
-            let busy = busy + now.duration_since(started);
-            let window = now.duration_since(from);
-            if window >= WINDOW {
-                let permille = busy.as_micros().saturating_mul(1000) / window.as_micros().max(1);
+            let busy = busy + now.saturating_sub(started);
+            let window = now.saturating_sub(from);
+            if window >= WINDOW_NS {
+                let permille = u128::from(busy) * 1000 / u128::from(window.max(1));
                 local.shared.busy_permille.store(u32::try_from(permille.min(1000)).unwrap_or(1000), Ordering::Relaxed);
                 local.shared.measured_at.store(clock_ms(), Ordering::Relaxed);
-                local.busy.set((std::time::Duration::ZERO, now));
+                local.busy.set((0, now));
             } else {
                 local.busy.set((busy, from));
             }
@@ -800,7 +832,7 @@ fn run_worker(shared: Arc<Shared>, mut jobs: tokio::sync::mpsc::UnboundedReceive
         let _ = worker.set(Local {
             handle: runtime.handle().clone(),
             shared,
-            busy: Cell::new((std::time::Duration::ZERO, std::time::Instant::now())),
+            busy: Cell::new((0, nanotime())),
         });
     });
     run_parked(&runtime, parking, async move {

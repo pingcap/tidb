@@ -302,8 +302,8 @@ struct ParallelProbeShared<C> {
 /// runs its own pipeline on the same pool.
 struct ParallelProbePipeline<C> {
     shared: Arc<ParallelProbeShared<C>>,
-    result_tx: std::sync::mpsc::Sender<(u64, Result<ParallelProbeBatch, ExecError>)>,
-    result_rx: std::sync::mpsc::Receiver<(u64, Result<ParallelProbeBatch, ExecError>)>,
+    result_tx: tidb_goruntime::chan::Sender<(u64, Result<ParallelProbeBatch, ExecError>)>,
+    result_rx: tidb_goruntime::chan::Receiver<(u64, Result<ParallelProbeBatch, ExecError>)>,
     /// Probe chunks dispatched but not yet collected, counted in chunks so
     /// the fetcher's "never wait while nothing is in flight" rule is the same
     /// whatever the run length is.
@@ -3152,7 +3152,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
             residual_conditions: self.residual_conditions.clone(),
             condition_types: self.condition_types.clone(),
         };
-        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let (result_tx, result_rx) = tidb_goruntime::chan::unbounded();
         self.parallel_probe = Some(ParallelProbePipeline {
             shared: Arc::new(shared),
             result_tx,

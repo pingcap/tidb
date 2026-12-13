@@ -12,6 +12,7 @@ async-lock = "3.5"
 bytes.workspace = true
 corosensei = "0.3.4"
 crossbeam-channel = "0.5"
+parking_lot = "0.12"
 event-listener = "5.4"
 itoa = "1"
 serde.workspace = true
@@ -24,7 +25,8 @@ tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 [lints.rust]
 missing_docs = "warn"
 unconditional_recursion = "deny"
-# `proc` switches goroutine stacks (`#[allow(unsafe_code)]` on that module
+# `proc` switches goroutine stacks and `chan` keeps Go's hchan fields under
+# the channel lock (`#[allow(unsafe_code)]` on those two modules
 # only); every other module stays safe, as the workspace's `forbid` asks.
 unsafe_code = "deny"
 

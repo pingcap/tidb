@@ -9469,7 +9469,6 @@ dependencies = [
 name = "tidb-executor-sortexec"
 version = "0.0.0"
 dependencies = [
- "crossbeam-channel",
  "tidb-allocator-stats",
  "tidb-ast",
  "tidb-breakpoint",
@@ -10336,6 +10335,7 @@ dependencies = [
  "crossbeam-channel",
  "event-listener",
  "itoa",
+ "parking_lot",
  "serde",
  "serde_json",
  "simdutf8",

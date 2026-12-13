@@ -80,8 +80,37 @@ user CPU, not wakes or syscalls (update: user 185 vs 131, sys 82 vs 101).
 6. Batching: Rust sends 1.51 TiKV batches per update query (avg batch
    1.33) where Go sends 1.05 (avg 1.91): per-worker transports only batch
    their own worker's goroutines.
-7. Remaining thread-blocking waits on the statement path; blocking
-   watchdog for debug and test builds.
+7. One blocking design (decided 2026-12-13, see Decision Log). Rule: code
+   on a goroutine never blocks its OS thread (a short critical section of a
+   lock nobody holds across a wait excepted). Steps:
+   a. DONE: `tidb_goruntime::chan` is Go's
+      hchan/selectgo (bounded, unbounded, rendezvous, `select!`,
+      `select_biased!`, after/tick/never/at); worker_pool's submit, spawn,
+      spawn_lane, map and TaskGroup wait through it; sort, top-N and the
+      join probe pipeline use it.
+   b. Convert the remaining goroutine-side waits whose producers are pool or
+      lane threads: hash agg (final output, child hand-back), hash join
+      build (`select_biased!`), tidb-memory arbitrator (dynamic Select ->
+      `select!`), tidb-gocontext Done channels (every ctx select).
+   c. Enforce: workspace clippy disallowed-types/methods for
+      std::sync::mpsc, crossbeam_channel, std::sync::Condvar/Barrier,
+      std::thread::sleep/scope, futures::executor::block_on, allowed only in
+      tidb-goruntime and modules marked OS-thread-only; ratchet script
+      counting the allows (like go-failpoint-audit.py). Convert crate by
+      crate (~250 files), executors first.
+   d. Sysmon (Go's): one monitor thread sets a worker's preempt flag when a
+      goroutine has run past its slice (schedtick unchanged), samples
+      worker thread CPU for placement (no clock reads on resume), and in
+      test builds panics with the goroutine's identity when a worker is
+      OS-blocked while it has pending wakes.
+   e. Own run queue per worker (replacing tokio LocalSet task scheduling)
+      with priority classes: user statements above internal background
+      work (DDL, analyze, stats, TTL); resource-group priority within user
+      work; preemption points yield to higher classes. Runtime-internal, no
+      SQL-visible effect (Go has no scheduler priorities; resource-group
+      priority is enforced in TiKV).
+   f. Executor workers become goroutines (Go's model) instead of exec-pool
+      and lane threads, removing the session <-> worker thread hops.
 
 ## Findings
 
@@ -116,7 +145,33 @@ deadline change, several per command), `ClientStream::write` 23 s. Go spends
 ~46 us per query in its scheduler (usleep spinning, condvar, kevent) and
 ~29 us in all syscalls.
 
+- 2026-12-13: read_only sysbench hung (16 conns, 50 min, idle): a parallel
+  sort goroutine waited for its pool jobs in a crossbeam recv, blocking its
+  worker; a goroutine on that worker waiting on the pool's async_lock queue
+  mutex held the starvation hand-off (async-lock 3.5 marks a waiter starved
+  after 500 us; new lockers then queue behind it), so the pool thread never
+  took the queue. Test: worker_pool
+  a_goroutine_waiting_on_the_pool_leaves_its_worker_to_the_others.
+- 2026-12-13 channel costs (release; Go 1.26 same cases): uncontended
+  send+recv chan 6 ns, crossbeam 9, Go 15; thread<->thread unbuffered round
+  chan 0.74 us, crossbeam 3.4 us; goroutine<->thread round chan 6.9 us, Go
+  (peer LockOSThread) 7.0 us; two goroutines on one worker round chan
+  0.62 us, Go (one P) 0.14 us. The last gap is the runtime switch (tokio
+  task wake + LocalSet poll + corosensei switch + periodic driver poll),
+  not the channel: milestone 7e's own run queue is where it goes.
+  std Mutex on macOS is a lazily allocated pthread mutex (init/destroy per
+  waiter showed at 19% of a hand-off): chan uses parking_lot.
+
 ## Decision Log
+
+- 2026-12-13: one blocking design for the port: Go's channels and select
+  (runtime/chan.go, select.go) in tidb_goruntime::chan, parking a goroutine
+  or a thread alike, instead of crossbeam/std mpsc plus per-site goroutine
+  shims. Rejected: migrating goroutines off a blocked thread (Go's handoff):
+  suspended stacks hold !Send state, and unannotated blocking would still
+  escape. chan keeps two crossbeam behaviors callers rely on: dropping the
+  last Sender closes; with every Receiver gone a send fails instead of
+  blocking.
 
 - 2026-12-13: the PD client's goroutines (TSO dispatcher, stream receive
   loops, gRPC connections) run on one Dedicated thread (client-rust
