@@ -96,6 +96,24 @@ impl PartialEq for BriefPlanSource {
     }
 }
 
+/// Go `GenHintsFromFlatPlan` over a statement's retained plan, run when the
+/// statement summary samples the plan (Go `getEncodedPlan` through
+/// `LazyInfo`), not as every statement starts.
+#[derive(Clone)]
+pub struct PlanHintsSource(pub Arc<dyn Fn() -> Vec<tidb_ast::Hint> + Send + Sync>);
+
+impl std::fmt::Debug for PlanHintsSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("PlanHintsSource")
+    }
+}
+
+impl PartialEq for PlanHintsSource {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// The plan facts a statement publishes for its process-list row and its
 /// statement-summary entry.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -123,7 +141,7 @@ pub struct ProcessPlanInfo {
     pub plan_digest: String,
     /// Go `GenHintsFromFlatPlan` over the retained plan: the hints that
     /// reproduce it, for the statement summary's `PLAN_HINT`.
-    pub plan_hints: Vec<tidb_ast::Hint>,
+    pub plan_hints: Option<PlanHintsSource>,
     /// Go executor `IsFastPlan` (one optional projection over PointGet/TableDual).
     pub is_fast_plan: bool,
     /// Go `StmtCtx.TableIDs`.

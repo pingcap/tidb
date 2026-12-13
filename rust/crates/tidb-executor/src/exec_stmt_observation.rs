@@ -174,7 +174,12 @@ struct LazyStatement {
     /// `tidb_generate_binary_plan` as the statement finished.
     binary_plan_enabled: bool,
     plan_digest: String,
-    plan_hint: String,
+    /// Go `getEncodedPlan`'s hints: the plan's, then the statement's own
+    /// hints of the kinds it keeps; rendered when the summary first asks.
+    /// `None`: a routed or internal statement, which records no hints.
+    plan_hints: Option<Option<tidb_stmtctx::PlanHintsSource>>,
+    statement_hints: Vec<tidb_ast::Hint>,
+    rendered_plan_hint: std::sync::OnceLock<String>,
     binding: StatementBinding,
 }
 impl LazyStatement {
@@ -188,7 +193,15 @@ impl StmtExecLazyInfo for LazyStatement {
         self.sql.clone()
     }
     fn encoded_plan(&self) -> Result<(String, String), EncodedPlanError> {
-        Ok((self.rendered().0.clone(), self.plan_hint.clone()))
+        let plan_hint = self.rendered_plan_hint.get_or_init(|| {
+            let Some(plan_hints) = &self.plan_hints else {
+                return String::new();
+            };
+            let mut hints = plan_hints.as_ref().map(|source| (source.0)()).unwrap_or_default();
+            hints.extend(self.statement_hints.iter().cloned());
+            tidb_hint::restore_optimizer_hints(&hints)
+        });
+        Ok((self.rendered().0.clone(), plan_hint.clone()))
     }
     fn binary_plan(&self) -> String {
         if !self.binary_plan_enabled {
@@ -932,34 +945,32 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             },
             plan_cache_unqualified: self.plan_cache_unqualified(),
             lazy_info: Arc::new(LazyStatement {
-                plan_hint: if observation.routed || internal {
-                    String::new()
+                plan_hints: (!observation.routed && !internal).then_some(plan.plan_hints),
+                // Go `getEncodedPlan`: the statement's own hints of these kinds.
+                statement_hints: if observation.routed || internal {
+                    Vec::new()
                 } else {
-                    // Go `getEncodedPlan`: the hints reproducing the plan,
-                    // then the statement's own hints of these kinds.
-                    let mut hints = plan.plan_hints.clone();
-                    hints.extend(
-                        observation
-                            .original_table_hints
-                            .iter()
-                            .filter(|hint| {
-                                matches!(
-                                    hint.lower_name().as_str(),
-                                    "memory_quota"
-                                        | "use_toja"
-                                        | "no_index_merge"
-                                        | "max_execution_time"
-                                        | "ignore_index"
-                                        | "read_from_storage"
-                                        | "merge"
-                                        | "semi_join_rewrite"
-                                        | "no_decorrelate"
-                                )
-                            })
-                            .cloned(),
-                    );
-                    tidb_hint::restore_optimizer_hints(&hints)
+                    observation
+                        .original_table_hints
+                        .iter()
+                        .filter(|hint| {
+                            matches!(
+                                hint.lower_name().as_str(),
+                                "memory_quota"
+                                    | "use_toja"
+                                    | "no_index_merge"
+                                    | "max_execution_time"
+                                    | "ignore_index"
+                                    | "read_from_storage"
+                                    | "merge"
+                                    | "semi_join_rewrite"
+                                    | "no_decorrelate"
+                            )
+                        })
+                        .cloned()
+                        .collect()
                 },
+                rendered_plan_hint: std::sync::OnceLock::new(),
                 binding: observation.binding.clone(),
                 sql: summary_sql,
                 plan_digest: if observation.routed {
