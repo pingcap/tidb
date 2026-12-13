@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::{watch, Mutex as AsyncMutex};
-use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::async_util::Cancellation;
@@ -81,7 +80,7 @@ impl Queue {
 struct Inner {
     cancellation: Cancellation,
     queue: Arc<Queue>,
-    worker: AsyncMutex<Option<JoinHandle<()>>>,
+    worker: AsyncMutex<Option<crate::pd::home::Task<()>>>,
 }
 
 impl Drop for Inner {
@@ -104,7 +103,9 @@ impl Watcher {
         let worker_cancellation = cancellation.clone();
         let worker_queue = queue.clone();
         let source = source.into();
-        let worker = tokio::spawn(async move {
+        // Go `go watcher.Watch()`: a pd-client goroutine, on the PD home with the
+        // dispatcher that hands it each batch's deadline.
+        let worker = crate::pd::home::spawn(async move {
             log::info!(source:% = source; "[pd] start the deadline watcher");
             while let Some(deadline) = worker_queue.receive(&worker_cancellation).await {
                 tokio::select! {
@@ -183,10 +184,8 @@ impl Watcher {
             // Keep the handle until joining finishes, even if this close future
             // is dropped. Concurrent close callers wait for the same completion.
             // An aborted worker is a shutdown; pd-client logs nothing for it.
-            if let Err(error) = handle.await {
-                if error.is_panic() {
-                    std::panic::resume_unwind(error.into_panic());
-                }
+            if handle.await.is_err() {
+                panic!("the deadline watcher panicked");
             }
             worker.take();
         }

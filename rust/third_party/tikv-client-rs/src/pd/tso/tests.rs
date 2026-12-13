@@ -4306,8 +4306,8 @@ async fn router_client_follows_the_enable_router_client_option() {
     ));
 }
 
-/// pd-client's goroutines (the TSO dispatcher, its streams' receive loops,
-/// the gRPC connection) belong to the client, not to the caller that set it
+/// pd-client's goroutines (the TSO dispatcher, its deadline watcher, its
+/// streams' receive loops, the gRPC connection) belong to the client, not to the caller that set it
 /// up. With a home ([`crate::pd::home`]) they run there: a TSO client and a
 /// PD channel made on a runtime that has since shut down keep serving
 /// timestamps. (Installs the process-wide home: nextest runs it alone.)
@@ -4344,10 +4344,14 @@ fn tso_client_goroutines_run_on_the_pd_home() {
     drop(setup);
     let caller = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     caller.block_on(async {
-        tokio::time::timeout(Duration::from_secs(5), cli.get_timestamp())
-            .await
-            .expect("the TSO client outlives the runtime that set it up")
-            .unwrap();
+        // More batches than the deadline watcher's queue holds: each batch
+        // waits for a slot, which only a live watcher frees.
+        for _ in 0..3 * super::dispatcher::TOKEN_CH_CAPACITY {
+            tokio::time::timeout(Duration::from_secs(5), cli.get_timestamp())
+                .await
+                .expect("the TSO client outlives the runtime that set it up")
+                .unwrap();
+        }
         cli.close().await;
     });
     drop(server);

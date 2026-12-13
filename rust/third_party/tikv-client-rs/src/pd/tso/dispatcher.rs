@@ -65,7 +65,7 @@ impl TsoInfo {
 /// Go `dispatcherCheckRPCConcurrencyInterval`.
 pub(crate) const DISPATCHER_CHECK_RPC_CONCURRENCY_INTERVAL: Duration = Duration::from_secs(5);
 /// Go `tokenChCapacity`.
-const TOKEN_CH_CAPACITY: usize = 64;
+pub(super) const TOKEN_CH_CAPACITY: usize = 64;
 
 type BatchController = Controller<Request>;
 
