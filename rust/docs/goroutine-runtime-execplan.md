@@ -117,9 +117,9 @@ user CPU, not wakes or syscalls (update: user 185 vs 131, sys 82 vs 101).
       through tokio's own waker (re-waking through Parking made tokio park
       and unpark, ~13 us per turn: most of a yield's cost). Release, one
       worker: yield 231 -> 21 ns (Go 35), unbuffered round trip 957 ->
-      136 ns (Go 140); bare corosensei switch pair 1.55 ns. PENDING: set
-      priorities from the session (resource group PRIORITY; internal
-      sessions Low).
+      136 ns (Go 140); bare corosensei switch pair 1.55 ns. A statement sets
+      its goroutine's class (Session::statement_goroutine_priority):
+      internal SQL Low, else its resource group's PRIORITY.
    f. Executor workers become goroutines (Go's model) instead of exec-pool
       and lane threads, removing the session <-> worker thread hops.
 
