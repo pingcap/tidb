@@ -2347,8 +2347,13 @@ impl<'s> ClusterServerSession<'s> {
             self.session.reset_context_of_prepared_stmt(&sql, template);
             self.session.set_binary_prepared_execution(false);
             // Go `GetPlanFromPlanCache` step 3, before the lookups below.
+            // The kept names are the retained statement's, not a binding's.
+            let kept = prepared_ast
+                .as_ref()
+                .filter(|prepared| std::ptr::eq(prepared.statement(), template))
+                .map(crate::PreparedAst::table_names);
             self.session
-                .update_prepared_tables_for_plan_cache(template)
+                .update_prepared_tables_for_plan_cache(template, kept)
                 .map_err(map_error)?;
         }
         // A stale read plans afresh, as every other stale read here does

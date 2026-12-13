@@ -49,9 +49,37 @@ pub struct PreparedAst {
     stmt_cacheable: bool,
     /// Go `PlanCacheStmt.SnapshotTSEvaluator`.
     snapshot_ts_evaluator: Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator>,
+    /// Go `PlanCacheStmt.dbName` / `tblName`.
+    table_names: PreparedTableNames,
 }
 
 pub use tidb_planner::plan_cache_utils::PreparedPlanCacheEnvironmentCache;
+
+/// Go `PlanCacheStmt.dbName` / `tblName`: the tables each EXECUTE locks
+/// (`planCachePreprocess` step 3). Go preprocesses the statement again only
+/// when the schema version moved (step 4); the names are kept with the
+/// version they were preprocessed under. Shared by clones of a definition.
+#[derive(Debug, Clone, Default)]
+pub struct PreparedTableNames(Arc<tidb_goruntime::sync::Mutex<Option<(u64, Arc<[(String, String)]>)>>>);
+
+impl PreparedTableNames {
+    /// The names preprocessed under `schema_version`, if any.
+    #[must_use]
+    pub fn get(&self, schema_version: u64) -> Option<Arc<[(String, String)]>> {
+        let names = self.0.lock().ok()?;
+        names
+            .as_ref()
+            .filter(|(version, _)| *version == schema_version)
+            .map(|(_, names)| Arc::clone(names))
+    }
+
+    /// Keeps the names preprocessed under `schema_version`.
+    pub fn set(&self, schema_version: u64, names: Arc<[(String, String)]>) {
+        if let Ok(mut kept) = self.0.lock() {
+            *kept = Some((schema_version, names));
+        }
+    }
+}
 
 impl PreparedAst {
     pub fn from_parsed(
@@ -75,7 +103,14 @@ impl PreparedAst {
             select_plan: select_plan.map(Arc::new),
             stmt_cacheable,
             snapshot_ts_evaluator,
+            table_names: PreparedTableNames::default(),
         }
+    }
+
+    /// Go `PlanCacheStmt.dbName` / `tblName`.
+    #[must_use]
+    pub fn table_names(&self) -> &PreparedTableNames {
+        &self.table_names
     }
 
     /// Go `PlanCacheStmt.SnapshotTSEvaluator`.

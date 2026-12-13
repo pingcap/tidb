@@ -113,6 +113,8 @@ pub struct PreparedStatement {
     pub schema_version: u64,
     /// Go `PlanCacheStmt.SnapshotTSEvaluator`.
     pub snapshot_ts_evaluator: Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator>,
+    /// Go `PlanCacheStmt.dbName` / `tblName`.
+    pub table_names: crate::compiler::prepared_ast::PreparedTableNames,
 }
 
 /// SQL names retain their shared connection-wide prepared statement ID.
@@ -585,6 +587,7 @@ pub trait PrepareExec: super::CompilerSession {
                 dml_plan,
                 schema_version,
                 snapshot_ts_evaluator,
+                table_names: Default::default(),
             },
         );
         Ok(())

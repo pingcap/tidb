@@ -1249,7 +1249,16 @@ impl Session {
     /// `tryLockMDLAndUpdateSchemaIfNecessary` before the cached plan is looked
     /// up, so a table changed since the transaction began is the one the
     /// lookup's `RelateVersion` reads.
-    pub fn update_prepared_tables_for_plan_cache(&mut self, template: &Stmt) -> Result<(), DriverError> {
+    ///
+    /// `kept` holds the names of `template` when it is the prepared
+    /// statement itself (Go `PlanCacheStmt.dbName` / `tblName`): an EXECUTE
+    /// under the schema version they were preprocessed against reuses them,
+    /// as Go preprocesses again only when the version moved.
+    pub fn update_prepared_tables_for_plan_cache(
+        &mut self,
+        template: &Stmt,
+        kept: Option<&tidb_executor::compiler::prepared_ast::PreparedTableNames>,
+    ) -> Result<(), DriverError> {
         if !self.in_transaction() {
             return Ok(());
         }
@@ -1258,13 +1267,21 @@ impl Session {
         if let Ok(mut locked) = self.mdl_statement_tables.lock() {
             locked.clear();
         }
+        let schema_version = self.lock_catalog()?.schema_version();
+        if let Some(names) = kept.and_then(|kept| kept.get(schema_version)) {
+            return self.record_mdl_related_tables(template, &names);
+        }
         let mut stmt = template.clone();
-        let names = tidb_planner::preprocess::preprocess(
+        let names: std::sync::Arc<[(String, String)]> = tidb_planner::preprocess::preprocess(
             &mut stmt,
             &*self,
         )
         .map_err(tidb_executor::driver::planner_error_to_driver)?
-        .table_names;
+        .table_names
+        .into();
+        if let Some(kept) = kept {
+            kept.set(schema_version, std::sync::Arc::clone(&names));
+        }
         self.record_mdl_related_tables(&stmt, &names)
     }
 

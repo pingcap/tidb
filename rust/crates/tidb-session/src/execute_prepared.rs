@@ -137,7 +137,10 @@ impl Session {
         // Go `GetPlanFromPlanCache` step 3, before the cache lookups below:
         // a table changed since the transaction began is swapped in, so the
         // lookup's `RelateVersion` reads it.
-        self.update_prepared_tables_for_plan_cache(&effective_statement)?;
+        self.update_prepared_tables_for_plan_cache(
+            &effective_statement,
+            binding_sql.is_none().then_some(&prepared.table_names),
+        )?;
         self.pending_plan_cache_refusal = prepared
             .cacheable
             .is_ok()
