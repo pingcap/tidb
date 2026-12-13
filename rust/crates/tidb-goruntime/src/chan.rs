@@ -17,6 +17,9 @@
 //! empty channel must not hold its worker: the goroutine that would drain or
 //! fill it may share that worker.
 
+mod endpoint;
+
+use endpoint::Endpoint;
 use std::sync::Arc;
 
 pub use crossbeam_channel::{RecvError, SendError, TryRecvError, TrySendError};
@@ -31,34 +34,28 @@ struct Signals {
 }
 
 /// Go `make(chan T, capacity)`.
+///
+/// Use positive capacity for exchanges involving a goroutine. Its
+/// nonblocking retries cannot rendezvous with a peer on a zero-sized channel.
 #[must_use]
 pub fn bounded<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
     let (sender, receiver) = crossbeam_channel::bounded(capacity);
     let signals = Arc::new(Signals::default());
-    (Sender { inner: sender, signals: Arc::clone(&signals), alive: Arc::new(()) }, Receiver { inner: receiver, signals })
+    (
+        Sender { inner: sender, endpoint: Arc::new(Endpoint { signals: Arc::clone(&signals) }) },
+        Receiver { inner: receiver, endpoint: Arc::new(Endpoint { signals }) },
+    )
 }
 
 /// The sending half (cloneable).
 pub struct Sender<T> {
     inner: crossbeam_channel::Sender<T>,
-    signals: Arc<Signals>,
-    /// Counts the live senders, so the last one wakes waiting receivers.
-    alive: Arc<()>,
+    endpoint: Arc<Endpoint<true>>,
 }
 
 impl<T> Clone for Sender<T> {
     fn clone(&self) -> Self {
-        Self { inner: self.inner.clone(), signals: Arc::clone(&self.signals), alive: Arc::clone(&self.alive) }
-    }
-}
-
-impl<T> Drop for Sender<T> {
-    fn drop(&mut self) {
-        if Arc::strong_count(&self.alive) == 1 {
-            // The channel disconnects with this sender: waiting goroutines
-            // see it (crossbeam wakes waiting threads itself).
-            self.signals.readable.notify_waiters();
-        }
+        Self { inner: self.inner.clone(), endpoint: Arc::clone(&self.endpoint) }
     }
 }
 
@@ -72,7 +69,7 @@ impl<T> Sender<T> {
         let mut value = value;
         if is_goroutine() {
             loop {
-                let notified = self.signals.writable.notified();
+                let notified = self.endpoint.signals.writable.notified();
                 let mut notified = std::pin::pin!(notified);
                 notified.as_mut().enable();
                 match self.inner.try_send(value) {
@@ -85,7 +82,7 @@ impl<T> Sender<T> {
         } else {
             self.inner.send(value)?;
         }
-        self.signals.readable.notify_one();
+        self.endpoint.signals.readable.notify_one();
         Ok(())
     }
 
@@ -96,7 +93,7 @@ impl<T> Sender<T> {
     /// Full or disconnected; the value comes back.
     pub fn try_send(&self, value: T) -> Result<(), TrySendError<T>> {
         self.inner.try_send(value)?;
-        self.signals.readable.notify_one();
+        self.endpoint.signals.readable.notify_one();
         Ok(())
     }
 }
@@ -104,12 +101,12 @@ impl<T> Sender<T> {
 /// The receiving half (cloneable: Go channels have many receivers).
 pub struct Receiver<T> {
     inner: crossbeam_channel::Receiver<T>,
-    signals: Arc<Signals>,
+    endpoint: Arc<Endpoint<false>>,
 }
 
 impl<T> Clone for Receiver<T> {
     fn clone(&self) -> Self {
-        Self { inner: self.inner.clone(), signals: Arc::clone(&self.signals) }
+        Self { inner: self.inner.clone(), endpoint: Arc::clone(&self.endpoint) }
     }
 }
 
@@ -122,7 +119,7 @@ impl<T> Receiver<T> {
     pub fn recv(&self) -> Result<T, RecvError> {
         let value = if is_goroutine() {
             loop {
-                let notified = self.signals.readable.notified();
+                let notified = self.endpoint.signals.readable.notified();
                 let mut notified = std::pin::pin!(notified);
                 notified.as_mut().enable();
                 match self.inner.try_recv() {
@@ -135,7 +132,7 @@ impl<T> Receiver<T> {
         } else {
             self.inner.recv()?
         };
-        self.signals.writable.notify_one();
+        self.endpoint.signals.writable.notify_one();
         Ok(value)
     }
 
@@ -158,7 +155,7 @@ impl<T> Receiver<T> {
     /// Empty or disconnected.
     pub fn try_recv(&self) -> Result<T, TryRecvError> {
         let value = self.inner.try_recv()?;
-        self.signals.writable.notify_one();
+        self.endpoint.signals.writable.notify_one();
         Ok(value)
     }
 }

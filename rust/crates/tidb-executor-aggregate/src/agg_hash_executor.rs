@@ -79,7 +79,7 @@ pub struct HashAggExecBuild {
 struct ParallelExec<C: Columns + Send + Sync + 'static> {
     /// Go `finishCh`; dropping it is Go's `close(e.finishCh)`.
     finish_ch: Option<Sender<()>>,
-    final_output_ch: Receiver<AfFinalResult>,
+    final_output_ch: tidb_goruntime::chan::Receiver<AfFinalResult>,
     /// The workers and the fetcher's ends, started by the first `Next`.
     pending: Option<PendingWorkers<C>>,
     /// The child while the fetcher owns it: Go's `fetchChildData` calls
@@ -92,7 +92,7 @@ struct ParallelExec<C: Columns + Send + Sync + 'static> {
 struct PendingWorkers<C: Columns + Send + Sync + 'static> {
     input_ch: Receiver<HashAggInput>,
     partial_input_chs: Vec<Sender<Option<Chunk>>>,
-    final_output_sender: Sender<AfFinalResult>,
+    final_output_sender: tidb_goruntime::chan::Sender<AfFinalResult>,
     finish_rx: Receiver<()>,
     partial_workers: Vec<HashAggPartialWorker<C>>,
     final_workers: Vec<HashAggFinalWorker<C>>,
@@ -301,7 +301,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             return Err(ExecError::internal("partialConcurrency or finalConcurrency is 0"));
         }
         self.is_child_return_empty = true;
-        let (final_output_sender, final_output_ch) = bounded(final_concurrency + partial_concurrency + 1);
+        let (final_output_sender, final_output_ch) = tidb_goruntime::chan::bounded(final_concurrency + partial_concurrency + 1);
         let (input_sender, input_ch) = bounded::<HashAggInput>(partial_concurrency);
         let (finish_sender, finish_rx) = bounded::<()>(1);
         let partial_input: Vec<(Sender<Option<Chunk>>, Receiver<Option<Chunk>>)> = (0..partial_concurrency).map(|_| bounded(1)).collect();
@@ -1383,6 +1383,8 @@ mod finalization_error_tests {
             },
         )
     }
+
+    include!("aggregate_wait_test.rs");
 
     fn spill_files_in(dir: &std::path::Path) -> usize {
         std::fs::read_dir(dir)
