@@ -1841,20 +1841,7 @@ impl Session {
     pub(crate) fn sequence_read_only_check(&self) -> Option<tidb_sessionctx::SequenceReadOnlyCheck> {
         // The flags are read when the statement context is built: evaluation
         // runs under the session's catalog lock.
-        let read_only: std::collections::BTreeMap<String, String> = {
-            let latest = self.shared_catalog();
-            let latest = latest.lock().ok()?;
-            latest
-                .stored_schemas()
-                .into_iter()
-                .filter_map(|database| {
-                    let database = database.read();
-                    database
-                        .read_only
-                        .then(|| (database.name.lowercase().to_owned(), database.name.original().to_owned()))
-                })
-                .collect()
-        };
+        let read_only = self.shared_catalog().lock().ok()?.read_only_stored_schemas();
         if read_only.is_empty() {
             return None;
         }

@@ -1270,6 +1270,23 @@ impl SessionExtendedInfoSchema {
         schemas
     }
 
+    /// The stored schemas whose `DBInfo.ReadOnly` is set, as
+    /// `(lowercase, original)` names: [`Self::stored_schemas`] filtered,
+    /// without collecting or sorting the others.
+    #[must_use]
+    pub fn read_only_stored_schemas(&self) -> std::collections::BTreeMap<String, String> {
+        self.schema
+            .databases
+            .values()
+            .filter(|database| database.id() & (1 << 62) == 0)
+            .filter_map(|database| {
+                let info = database.info.read();
+                info.read_only
+                    .then(|| (info.name.lowercase().to_owned(), info.name.original().to_owned()))
+            })
+            .collect()
+    }
+
     /// Go `InfoSchema.SchemaByName`: the stored schema's `DBInfo`.
     #[must_use]
     pub fn schema_by_name(&self, schema: &str) -> Option<tidb_model::GoShared<tidb_model::db::DBInfo>> {
