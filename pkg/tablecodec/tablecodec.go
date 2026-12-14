@@ -1738,22 +1738,21 @@ func GenIndexValueForClusteredIndexVersion1(useNewCollate bool, loc *time.Locati
 func genIndexValueVersion0(loc *time.Location, tblInfo *model.TableInfo, idxInfo *model.IndexInfo,
 	idxValNeedRestoredData bool, distinct bool, untouched bool, indexedValues []types.Datum, h kv.Handle,
 	partitionID int64, buf []byte) ([]byte, error) {
-	encoder := NewIndexValueEncoderV0(tblInfo, idxInfo, idxValNeedRestoredData, partitionID)
-	return encoder.Encode(loc, distinct, untouched, indexedValues, h, buf)
+	encoder := NewIndexValueEncoderV0(tblInfo, idxInfo, idxValNeedRestoredData)
+	return encoder.Encode(loc, distinct, untouched, indexedValues, h, partitionID, buf)
 }
 
 // IndexValueEncoderV0 encodes values for one index in the version-zero format.
 // Its scratch space belongs to a single writer.
 type IndexValueEncoderV0 struct {
 	global            bool
-	partitionID       int64
 	restoredColumnIDs []int64
 	rowEncoder        rowcodec.Encoder
 }
 
 // NewIndexValueEncoderV0 prepares the column IDs needed to restore indexed values.
-func NewIndexValueEncoderV0(tbl *model.TableInfo, idx *model.IndexInfo, needRestoredData bool, partitionID int64) IndexValueEncoderV0 {
-	e := IndexValueEncoderV0{global: idx.Global, partitionID: partitionID}
+func NewIndexValueEncoderV0(tbl *model.TableInfo, idx *model.IndexInfo, needRestoredData bool) IndexValueEncoderV0 {
+	e := IndexValueEncoderV0{global: idx.Global}
 	if needRestoredData {
 		e.restoredColumnIDs = make([]int64, len(idx.Columns))
 		for i, c := range idx.Columns {
@@ -1765,7 +1764,7 @@ func NewIndexValueEncoderV0(tbl *model.TableInfo, idx *model.IndexInfo, needRest
 }
 
 // Encode reuses buf for the encoded index value.
-func (e *IndexValueEncoderV0) Encode(loc *time.Location, distinct, untouched bool, indexedValues []types.Datum, h kv.Handle, buf []byte) ([]byte, error) {
+func (e *IndexValueEncoderV0) Encode(loc *time.Location, distinct, untouched bool, indexedValues []types.Datum, h kv.Handle, partitionID int64, buf []byte) ([]byte, error) {
 	var idxVal []byte
 	if buf == nil {
 		idxVal = make([]byte, 0)
@@ -1780,7 +1779,7 @@ func (e *IndexValueEncoderV0) Encode(loc *time.Location, distinct, untouched boo
 		newEncode = true
 	}
 	if e.global {
-		idxVal = encodePartitionID(idxVal, e.partitionID)
+		idxVal = encodePartitionID(idxVal, partitionID)
 		newEncode = true
 	}
 	if e.restoredColumnIDs != nil {

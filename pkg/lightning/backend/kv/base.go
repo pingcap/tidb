@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/table"
+	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/codec"
@@ -131,6 +132,7 @@ type BaseKVEncoder struct {
 
 	logger      *zap.Logger
 	recordCache []types.Datum
+	direct      *directRowEncoder
 }
 
 // NewBaseKVEncoder creates a new BaseKVEncoder.
@@ -172,6 +174,10 @@ func NewBaseKVEncoder(config *encode.EncodingConfig) (*BaseKVEncoder, error) {
 	if err != nil {
 		return nil, errors.Annotate(err, "failed to parse generated column expressions")
 	}
+	var direct *directRowEncoder
+	if canUseDirectRowEncoder(config.Table, cols) {
+		direct = newDirectRowEncoder(config.Table, cols)
+	}
 	return &BaseKVEncoder{
 		GenCols:         genCols,
 		SessionCtx:      se,
@@ -180,6 +186,7 @@ func NewBaseKVEncoder(config *encode.EncodingConfig) (*BaseKVEncoder, error) {
 		AutoRandomColID: autoRandomColID,
 		AutoIDFn:        autoIDFn,
 		logger:          config.Logger.Logger,
+		direct:          direct,
 	}, nil
 }
 
@@ -193,13 +200,58 @@ func (e *BaseKVEncoder) GetOrCreateRecord() []types.Datum {
 
 // Record2KV converts a row into a KV pair.
 func (e *BaseKVEncoder) Record2KV(record, originalRow []types.Datum, rowID int64) (*Pairs, error) {
+	if e.direct != nil {
+		kvPairs, direct, err := e.direct.encode(e.SessionCtx, record, rowID)
+		if direct {
+			if err != nil {
+				e.logKVEncodeFailed(originalRow, record, err)
+				return nil, errors.Trace(err)
+			}
+			return kvPairs, nil
+		}
+	}
+	return e.addRecordToPairs(record, originalRow, rowID)
+}
+
+// Record2KVSink encodes a prepared row and emits its record and index KVs directly to sink.
+func (e *BaseKVEncoder) Record2KVSink(record, originalRow []types.Datum, rowID int64, sink Sink) error {
+	if e.direct != nil {
+		direct, err := e.direct.encodeToSink(e.SessionCtx, record, rowID, sink)
+		if direct {
+			if err != nil {
+				e.logKVEncodeFailed(originalRow, record, err)
+				return errors.Trace(err)
+			}
+			return nil
+		}
+	}
+	pairs, err := e.addRecordToPairs(record, originalRow, rowID)
+	if err != nil {
+		return err
+	}
+	defer pairs.Clear()
+	for _, pair := range pairs.Pairs {
+		if tablecodec.IsRecordKey(pair.Key) {
+			if err := sink.EmitRecord(pair.Key, pair.Val, pair.RowID); err != nil {
+				return errors.Trace(err)
+			}
+		} else {
+			indexID, err := tablecodec.DecodeIndexID(pair.Key)
+			if err != nil {
+				return errors.Trace(err)
+			}
+			if err := sink.EmitIndex(indexID, pair.Key, pair.Val, pair.RowID); err != nil {
+				return errors.Trace(err)
+			}
+		}
+	}
+	return nil
+}
+
+func (e *BaseKVEncoder) addRecordToPairs(record, originalRow []types.Datum, rowID int64) (*Pairs, error) {
 	_, err := e.AddRecord(record)
 	if err != nil {
-		e.logger.Error("kv encode failed",
-			zap.Array("originalRow", RowArrayMarshaller(originalRow)),
-			zap.Array("convertedRow", RowArrayMarshaller(record)),
-			log.ShortError(err),
-		)
+		e.logKVEncodeFailed(originalRow, record, err)
 		return nil, errors.Trace(err)
 	}
 	kvPairs := e.SessionCtx.TakeKvPairs()
@@ -208,6 +260,14 @@ func (e *BaseKVEncoder) Record2KV(record, originalRow []types.Datum, rowID int64
 		kvPairs.Pairs[i].RowID = codec.EncodeComparableVarint(encoded[:0], rowID)
 	}
 	return kvPairs, nil
+}
+
+func (e *BaseKVEncoder) logKVEncodeFailed(originalRow, record []types.Datum, err error) {
+	e.logger.Error("kv encode failed",
+		zap.Array("originalRow", RowArrayMarshaller(originalRow)),
+		zap.Array("convertedRow", RowArrayMarshaller(record)),
+		log.ShortError(err),
+	)
 }
 
 // AddRecord adds a record into encoder

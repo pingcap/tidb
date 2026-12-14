@@ -201,6 +201,12 @@ func (c *KVGroupChecksum) Add(other *KVGroupChecksum) {
 	}
 }
 
+// ChecksumForGroup returns the KVChecksum for groupID (DataKVGroupID or an index ID),
+// creating it if not yet present so callers can update it without repeated map lookups.
+func (c *KVGroupChecksum) ChecksumForGroup(groupID int64) *KVChecksum {
+	return c.getOrCreateOneGroup(groupID)
+}
+
 func (c *KVGroupChecksum) getOrCreateOneGroup(id int64) *KVChecksum {
 	cksum, ok := c.m[id]
 	if ok {

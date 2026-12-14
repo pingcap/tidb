@@ -130,6 +130,22 @@ func (mb *MemBuf) AllocateBuf(size int) {
 	mb.Unlock()
 }
 
+// CopyKV copies k, v, and rowID into the active BytesBuf. If the previous
+// BytesBuf was filled and replaced, it is returned in fullBuf so the caller
+// can recycle it after the batch is consumed.
+func (mb *MemBuf) CopyKV(k, v, rowID []byte) (pair common.KvPair, fullBuf *BytesBuf) {
+	size := len(k) + len(v) + len(rowID)
+	if mb.buf == nil || mb.buf.cap-mb.buf.idx < size {
+		fullBuf = mb.buf
+		mb.AllocateBuf(size)
+	}
+	return common.KvPair{
+		Key:   mb.buf.add(k),
+		Val:   mb.buf.add(v),
+		RowID: mb.buf.add(rowID),
+	}, fullBuf
+}
+
 // Set sets the key-value pair.
 func (mb *MemBuf) Set(k kv.Key, v []byte) error {
 	kvPairs := mb.kvPairs
@@ -345,6 +361,11 @@ func (s *Session) Txn() kv.Transaction {
 // GetTableCtx returns the table MutateContext.
 func (s *Session) GetTableCtx() tblctx.MutateContext {
 	return s.tblCtx
+}
+
+// MemBuf returns the session's underlying MemBuf for direct KV buffering.
+func (s *Session) MemBuf() *MemBuf {
+	return &s.txn.MemBuf
 }
 
 // TakeKvPairs returns the current Pairs and resets the buffer.

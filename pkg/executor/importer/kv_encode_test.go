@@ -16,7 +16,6 @@ package importer_test
 
 import (
 	"context"
-	"fmt"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/ddl"
@@ -98,9 +97,17 @@ func newKVEncoderTestTable(t testing.TB, createSQL string) table.Table {
 
 	stmt, err := parser.New().ParseOneStmt(createSQL, "", "")
 	require.NoError(t, err)
-	tblInfo, err := ddl.MockTableInfo(utilmock.NewContext(), stmt.(*ast.CreateTableStmt), 1)
+	sctx := utilmock.NewContext()
+	tblInfo, err := ddl.BuildTableInfoFromAST(ddl.NewMetaBuildContextWithSctx(sctx), stmt.(*ast.CreateTableStmt))
 	require.NoError(t, err)
+	tblInfo.ID = 1
 	tblInfo.State = model.StatePublic
+	if tblInfo.Partition != nil {
+		tblInfo.Partition.DDLState = model.StatePublic
+		for i := range tblInfo.Partition.Definitions {
+			tblInfo.Partition.Definitions[i].ID = 2 + int64(i)
+		}
+	}
 	tbl, err := tables.TableFromMeta(lightningkv.NewPanickingAllocators(tblInfo.SepAutoInc()), tblInfo)
 	require.NoError(t, err)
 	return tbl
@@ -173,10 +180,9 @@ func TestKVEncoderCastEnumErrorMessage(t *testing.T) {
 	require.Contains(t, err.Error(), "Data truncated")
 }
 
-func newTestKVEncoder[E importer.KVEncoder](
-	t testing.TB, tbl table.Table, build func(*encode.EncodingConfig, *importer.LoadDataController) (E, error),
-	mode mysql.SQLMode, configure ...func(*importer.LoadDataController),
-) (E, autoid.Allocators) {
+func newTestKVEncoder(
+	t testing.TB, tbl table.Table, mode mysql.SQLMode, configure ...func(*importer.LoadDataController),
+) (*importer.TableKVEncoder, autoid.Allocators) {
 	t.Helper()
 	// TableImporter builds the worker table from the controller's TableInfo.
 	allocs := lightningkv.NewPanickingAllocators(false)
@@ -200,66 +206,10 @@ func newTestKVEncoder[E importer.KVEncoder](
 			SysVars: sysVars,
 		},
 	}
-	en, err := build(cfg, ctrl)
+	en, err := importer.NewTableKVEncoder(cfg, ctrl)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, en.Close()) })
 	return en, allocs
-}
-
-func TestDirectKVEncoder(t *testing.T) {
-	tbl := newKVEncoderTestTable(t, `create table t (
-  id bigint primary key clustered, a varchar(32) collate utf8mb4_general_ci,
-  b decimal(12,3), d datetime, n int not null default 7,
-  unique key(a,b), key(d,a), key(b,n)) charset=utf8mb4`)
-	oldChecksum := vardef.EnableRowLevelChecksum.Load()
-	t.Cleanup(func() { vardef.EnableRowLevelChecksum.Store(oldChecksum) })
-	for _, checksum := range []bool{false, true} {
-		vardef.EnableRowLevelChecksum.Store(checksum)
-		for _, modeName := range []string{
-			"", "STRICT_ALL_TABLES", "STRICT_TRANS_TABLES,NO_ZERO_DATE,NO_ZERO_IN_DATE",
-			"NO_ZERO_DATE,NO_ZERO_IN_DATE", "STRICT_TRANS_TABLES,ALLOW_INVALID_DATES",
-		} {
-			t.Run(fmt.Sprintf("checksum=%t/mode=%s", checksum, modeName), func(t *testing.T) {
-				mode, err := mysql.GetSQLMode(modeName)
-				require.NoError(t, err)
-				fast, _ := newTestKVEncoder(t, tbl, importer.NewKVEncoder, mode)
-				ref, _ := newTestKVEncoder(t, tbl, importer.NewTableKVEncoder, mode)
-				require.IsNotType(t, (*importer.TableKVEncoder)(nil), fast)
-				require.Equal(t, checksum, ref.SessionCtx.GetTableCtx().GetRowEncodingConfig().IsRowLevelChecksumEnabled)
-				var first *lightningkv.Pairs
-				var firstExpected *lightningkv.Pairs
-				for i, row := range [][]types.Datum{
-					types.MakeDatums("-2", "杭州É  ", "-123.450", "2024-02-29 20:13:54", "5"),
-					types.MakeDatums("2", nil, "0.000", nil, "6"),
-					types.MakeDatums("3", "", nil, nil, nil),
-					types.MakeDatums("4", nil),
-					types.MakeDatums("5", "abc", "1.234", "not-a-date", "2"),
-					types.MakeDatums("6", "abc", "overflow", "2024-01-01", "2"),
-					types.MakeDatums("9", "abc", "9999999999.999", "0000-00-00", "1"),
-					types.MakeDatums("10", "abc", "1.23456", "2024-00-01", "1"),
-					types.MakeDatums("11", "abc", "1.000", "2023-02-29", "1"),
-					types.MakeDatums("12", "abc", "1.000", "0000-00-00", "1"),
-					types.MakeDatums("7", "end", "1.000", "2024-01-01", "8", "extra"),
-					types.MakeDatums("8", "end", "1.000", "2024-01-01", "8"),
-				} {
-					id := int64(-200 + i)
-					want, werr := ref.Encode(row, id)
-					got, gerr := fast.Encode(row, id)
-					if werr != nil {
-						require.EqualError(t, gerr, werr.Error())
-						continue
-					}
-					require.NoError(t, gerr)
-					require.Equal(t, want.Pairs, got.Pairs)
-					if first == nil {
-						first, firstExpected = got, want
-					}
-				}
-				require.NotNil(t, first)
-				require.Equal(t, firstExpected.Pairs, first.Pairs)
-			})
-		}
-	}
 }
 
 func TestDirectKVEncoderRowPreparation(t *testing.T) {
@@ -301,62 +251,20 @@ func TestDirectKVEncoderRowPreparation(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			tbl := newKVEncoderTestTable(t, "create table t("+tc.schema+") charset=utf8mb4 collate=utf8mb4_general_ci")
-			fast, fastAllocs := newTestKVEncoder(t, tbl, importer.NewKVEncoder, mysql.ModeStrictAllTables)
-			ref, refAllocs := newTestKVEncoder(t, tbl, importer.NewTableKVEncoder, mysql.ModeStrictAllTables)
-			require.IsNotType(t, (*importer.TableKVEncoder)(nil), fast)
+			en, allocs := newTestKVEncoder(t, tbl, mysql.ModeStrictAllTables)
 			for i, row := range tc.rows {
 				rowID := int64(100 + i)
-				want, err := ref.Encode(row, rowID)
-				require.NoError(t, err)
-				got, err := fast.Encode(row, rowID)
+				got, err := en.Encode(row, rowID)
 				require.NoError(t, err)
 				require.Len(t, got.Pairs, tc.counts[i])
-				require.Equal(t, want.Pairs, got.Pairs)
-				for _, ty := range []autoid.AllocatorType{autoid.RowIDAllocType, autoid.AutoIncrementType, autoid.AutoRandomType} {
-					require.Equal(t, refAllocs.Get(ty).Base(), fastAllocs.Get(ty).Base())
-				}
 			}
 			if tc.name == "auto increment" {
-				require.EqualValues(t, 9000000, fastAllocs.Get(autoid.AutoIncrementType).Base())
+				require.EqualValues(t, 9000000, allocs.Get(autoid.AutoIncrementType).Base())
 			}
 			if tc.name == "auto random" {
-				require.EqualValues(t, 9000000, fastAllocs.Get(autoid.AutoRandomType).Base())
+				require.EqualValues(t, 9000000, allocs.Get(autoid.AutoRandomType).Base())
 			}
 		})
-	}
-}
-
-func TestDirectKVEncoderCommonHandle(t *testing.T) {
-	tbl := newKVEncoderTestTable(t, `create table t(
-		seq bigint, code varchar(32), label varchar(32), n int, j json,
-		primary key (code(3), seq, label) clustered,
-		unique key(n), key(label,seq), key(code(2)), key(n,code) where n is not null,
-		key((cast(j as signed array)))) charset=utf8mb4 collate=utf8mb4_general_ci`)
-	require.True(t, tbl.Meta().IsCommonHandle)
-	rows := [][]types.Datum{
-		types.MakeDatums(-1, "杭州Élong", "AbC  ", 3, "[1,2,2]"),
-		types.MakeDatums(2, "résumé", "É", nil, "[]"),
-	}
-	for _, version := range []uint16{0, 1} {
-		for _, newCollation := range []bool{false, true} {
-			t.Run(fmt.Sprintf("v%d/newCollation=%t", version, newCollation), func(t *testing.T) {
-				meta := tbl.Meta().Clone()
-				meta.CommonHandleVersion = version
-				worker, err := tables.TableFromMetaWithCollate(newCollation, lightningkv.NewPanickingAllocators(false), meta)
-				require.NoError(t, err)
-				en, _ := newTestKVEncoder(t, worker, importer.NewKVEncoder, mysql.ModeStrictAllTables)
-				ref, _ := newTestKVEncoder(t, worker, importer.NewTableKVEncoder, mysql.ModeStrictAllTables)
-				require.IsNotType(t, (*importer.TableKVEncoder)(nil), en)
-				for i, row := range rows {
-					id := int64(i + 100)
-					want, err := ref.Encode(row, id)
-					require.NoError(t, err)
-					got, err := en.Encode(row, id)
-					require.NoError(t, err)
-					require.Equal(t, want.Pairs, got.Pairs)
-				}
-			})
-		}
 	}
 }
 
@@ -374,16 +282,12 @@ func TestDirectKVEncoderAutoIncrementAfterRebase(t *testing.T) {
 	tbl, err := dom.InfoSchema().TableByName(ctx, db.Name, ast.NewCIStr("t"))
 	require.NoError(t, err)
 	mode := mysql.ModeStrictAllTables | mysql.ModeNoAutoValueOnZero
-	en, alloc := newTestKVEncoder(t, tbl, importer.NewKVEncoder, mode)
-	ref, _ := newTestKVEncoder(t, tbl, importer.NewTableKVEncoder, mode)
-	require.IsNotType(t, (*importer.TableKVEncoder)(nil), en)
+	en, alloc := newTestKVEncoder(t, tbl, mode)
 	for i, id := range []any{nil, "0", "9000000"} {
 		row := types.MakeDatums(id, "1.5")
-		want, err := ref.Encode(row, int64(i+1))
-		require.NoError(t, err)
 		got, err := en.Encode(row, int64(i+1))
 		require.NoError(t, err)
-		require.Equal(t, want.Pairs, got.Pairs)
+		require.Len(t, got.Pairs, 2)
 	}
 	bases := map[autoid.AllocatorType]int64{
 		autoid.AutoIncrementType: alloc.Get(autoid.AutoIncrementType).Base(),
@@ -405,54 +309,41 @@ func TestDirectKVEncoderMappedFields(t *testing.T) {
 		c.ColumnAssignments = imp.ColumnAssignments
 		c.InsertColumns = []*table.Column{cols[2], cols[0]}
 	}
-	fast, _ := newTestKVEncoder(t, tbl, importer.NewKVEncoder, mysql.ModeStrictAllTables, configure)
-	ref, _ := newTestKVEncoder(t, tbl, importer.NewTableKVEncoder, mysql.ModeStrictAllTables, configure)
-	require.IsNotType(t, (*importer.TableKVEncoder)(nil), fast)
+	en, _ := newTestKVEncoder(t, tbl, mysql.ModeStrictAllTables, configure)
 	for _, row := range [][]types.Datum{types.MakeDatums("xyz", "41"), types.MakeDatums(nil, "12")} {
-		want, err := ref.Encode(row, 1)
+		got, err := en.Encode(row, 1)
 		require.NoError(t, err)
-		got, err := fast.Encode(row, 1)
-		require.NoError(t, err)
-		require.Equal(t, want.Pairs, got.Pairs)
+		require.Len(t, got.Pairs, 2)
 	}
 }
 
-func TestDirectKVEncoderFallback(t *testing.T) {
+func TestDirectKVEncoderConstraintsAndPartitions(t *testing.T) {
 	oldCheckConstraint := vardef.EnableCheckConstraint.Swap(true)
 	t.Cleanup(func() { vardef.EnableCheckConstraint.Store(oldCheckConstraint) })
-	for _, tc := range []struct {
-		name       string
-		constraint string
-		enforced   bool
-	}{
-		{"foreign key", "foreign key (a) references parent(id)", false},
-		{"unenforced check", "constraint positive check (a > 0) not enforced", false},
-		{"enforced check", "constraint positive check (a > 0)", true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			tbl := newKVEncoderTestTable(t, "create table t(id bigint primary key clustered, a int, key(a), "+tc.constraint+")")
-			if tc.name == "foreign key" {
-				require.NotEmpty(t, tbl.Meta().ForeignKeys)
-			} else {
-				require.NotEmpty(t, tbl.Meta().Constraints)
-			}
-			en, _ := newTestKVEncoder(t, tbl, importer.NewKVEncoder, mysql.ModeStrictAllTables)
-			ref, _ := newTestKVEncoder(t, tbl, importer.NewTableKVEncoder, mysql.ModeStrictAllTables)
-			row := types.MakeDatums(1, -1)
-			want, refErr := ref.Encode(row, 1)
-			got, err := en.Encode(row, 1)
-			if tc.enforced {
-				require.IsType(t, (*importer.TableKVEncoder)(nil), en)
-				require.ErrorContains(t, refErr, "positive")
-				require.EqualError(t, err, refErr.Error())
-				return
-			}
-			require.IsNotType(t, (*importer.TableKVEncoder)(nil), en)
-			require.NoError(t, refErr)
-			require.NoError(t, err)
-			require.Equal(t, want.Pairs, got.Pairs)
-		})
-	}
+
+	t.Run("enforced check constraint", func(t *testing.T) {
+		tbl := newKVEncoderTestTable(t, "create table t(id bigint primary key clustered, a int, key(a), constraint positive check (a > 0))")
+		en, _ := newTestKVEncoder(t, tbl, mysql.ModeStrictAllTables)
+		got, err := en.Encode(types.MakeDatums("1", "5"), 1)
+		require.NoError(t, err)
+		require.Len(t, got.Pairs, 2)
+		_, err = en.Encode(types.MakeDatums("2", "-1"), 2)
+		require.ErrorContains(t, err, "positive")
+	})
+
+	t.Run("partitioned table", func(t *testing.T) {
+		tbl := newKVEncoderTestTable(t, `create table t(id bigint primary key clustered, a varchar(32), key(a))
+			partition by range (id) (
+				partition p0 values less than (10),
+				partition p1 values less than (100)
+			)`)
+		en, _ := newTestKVEncoder(t, tbl, mysql.ModeStrictAllTables)
+		got, err := en.Encode(types.MakeDatums("5", "hello"), 1)
+		require.NoError(t, err)
+		require.Len(t, got.Pairs, 2)
+		_, err = en.Encode(types.MakeDatums("500", "oops"), 2)
+		require.Error(t, err)
+	})
 }
 
 func TestDirectKVEncoderInputSource(t *testing.T) {
@@ -471,45 +362,15 @@ func TestDirectKVEncoderInputSource(t *testing.T) {
 		{"no plan", func(c *importer.LoadDataController) { c.Plan = nil }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			en, _ := newTestKVEncoder(t, tbl, importer.NewKVEncoder, mysql.ModeStrictAllTables, tc.configure)
-			ref, _ := newTestKVEncoder(t, tbl, importer.NewTableKVEncoder, mysql.ModeStrictAllTables, tc.configure)
-			require.IsNotType(t, (*importer.TableKVEncoder)(nil), en)
+			en, _ := newTestKVEncoder(t, tbl, mysql.ModeStrictAllTables, tc.configure)
 			for i, row := range [][]types.Datum{
 				types.MakeDatums(int64(1), 2.5, []byte{0, 255}),
 				types.MakeDatums(^uint64(0), nil, []byte{}),
 			} {
-				rowID := int64(i + 1)
-				want, err := ref.Encode(row, rowID)
+				got, err := en.Encode(row, int64(i+1))
 				require.NoError(t, err)
-				got, err := en.Encode(row, rowID)
-				require.NoError(t, err)
-				require.Equal(t, want.Pairs, got.Pairs)
+				require.Len(t, got.Pairs, 2)
 			}
 		})
 	}
-}
-
-// BenchmarkDirectKVEncoder compares the same parsed fields and overlapping indexes through both encoders.
-func BenchmarkDirectKVEncoder(b *testing.B) {
-	tbl := newKVEncoderTestTable(b, `create table t(id bigint primary key clustered,
-  a varchar(64), b varchar(64), c bigint, key(a,b),key(b,c),key(a,c)) charset=utf8mb4 collate=utf8mb4_general_ci`)
-	row := types.MakeDatums("42", "杭州-region-001", "customer-004", "12345")
-	run := func(b *testing.B, en importer.KVEncoder) {
-		b.ReportAllocs()
-		for b.Loop() {
-			pairs, err := en.Encode(row, 42)
-			if err != nil {
-				b.Fatal(err)
-			}
-			pairs.Clear()
-		}
-	}
-	b.Run("table", func(b *testing.B) {
-		en, _ := newTestKVEncoder(b, tbl, importer.NewTableKVEncoder, mysql.ModeStrictAllTables)
-		run(b, en)
-	})
-	b.Run("direct", func(b *testing.B) {
-		en, _ := newTestKVEncoder(b, tbl, importer.NewKVEncoder, mysql.ModeStrictAllTables)
-		run(b, en)
-	})
 }

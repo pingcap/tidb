@@ -31,7 +31,6 @@ import (
 	"github.com/pingcap/tidb/pkg/lightning/metric"
 	"github.com/pingcap/tidb/pkg/lightning/mydump"
 	verify "github.com/pingcap/tidb/pkg/lightning/verification"
-	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
@@ -157,11 +156,22 @@ func queryRowEncodeReader(chunkCh <-chan QueryChunk) encodeReaderFn {
 	}
 }
 
+type indexGroupSlot struct {
+	id       int64
+	pairs    []common.KvPair
+	checksum *verify.KVChecksum
+}
+
 type encodedKVGroupBatch struct {
 	dataKVs  []common.KvPair
 	indexKVs map[int64][]common.KvPair // indexID -> pairs
 
-	bytesBuf *kv.BytesBuf
+	dataChecksum *verify.KVChecksum
+	indexSlots   []indexGroupSlot
+	nextIdxSlot  int
+	kvBytes      int64
+
+	fullBufs []*kv.BytesBuf
 	memBuf   *kv.MemBuf
 
 	groupChecksum *verify.KVGroupChecksum
@@ -171,46 +181,78 @@ func (b *encodedKVGroupBatch) reset() {
 	if b.memBuf == nil {
 		return
 	}
-	// mimic kv.Pairs.Clear
-	b.memBuf.Recycle(b.bytesBuf)
-	b.bytesBuf = nil
+	for _, buf := range b.fullBufs {
+		b.memBuf.Recycle(buf)
+	}
+	b.fullBufs = nil
 	b.memBuf = nil
 }
 
-func newEncodedKVGroupBatch(keyspace []byte, count int) *encodedKVGroupBatch {
+func newEncodedKVGroupBatch(keyspace []byte, count int, memBuf *kv.MemBuf) *encodedKVGroupBatch {
+	groupChecksum := verify.NewKVGroupChecksumWithKeyspace(keyspace)
 	return &encodedKVGroupBatch{
 		dataKVs:       make([]common.KvPair, 0, count),
-		indexKVs:      make(map[int64][]common.KvPair, 8),
-		groupChecksum: verify.NewKVGroupChecksumWithKeyspace(keyspace),
+		dataChecksum:  groupChecksum.ChecksumForGroup(verify.DataKVGroupID),
+		memBuf:        memBuf,
+		groupChecksum: groupChecksum,
 	}
 }
 
-// add must be called with `kvs` from the same session for a encodedKVGroupBatch.
-func (b *encodedKVGroupBatch) add(kvs *kv.Pairs) (kvBytes int64, err error) {
-	for _, pair := range kvs.Pairs {
-		if tablecodec.IsRecordKey(pair.Key) {
-			b.dataKVs = append(b.dataKVs, pair)
-			b.groupChecksum.UpdateOneDataKV(pair)
-		} else {
-			indexID, err := tablecodec.DecodeIndexID(pair.Key)
-			if err != nil {
-				return kvBytes, errors.Trace(err)
-			}
-			if len(b.indexKVs[indexID]) == 0 {
-				b.indexKVs[indexID] = make([]common.KvPair, 0, cap(b.dataKVs))
-			}
-			b.indexKVs[indexID] = append(b.indexKVs[indexID], pair)
-			b.groupChecksum.UpdateOneIndexKV(indexID, pair)
-		}
-		kvBytes += int64(len(pair.Key) + len(pair.Val))
+// EmitRecord implements kv.Sink.
+func (b *encodedKVGroupBatch) EmitRecord(key, val, rowID []byte) error {
+	b.nextIdxSlot = 0
+	pair, fullBuf := b.memBuf.CopyKV(key, val, rowID)
+	if fullBuf != nil {
+		b.fullBufs = append(b.fullBufs, fullBuf)
 	}
+	b.dataKVs = append(b.dataKVs, pair)
+	b.dataChecksum.UpdateOne(pair)
+	b.kvBytes += int64(len(pair.Key) + len(pair.Val))
+	return nil
+}
 
-	// the related buf is shared, so we only need to record any one of them.
-	if b.bytesBuf == nil && kvs.BytesBuf != nil {
-		b.bytesBuf = kvs.BytesBuf
-		b.memBuf = kvs.MemBuf
+// EmitIndex implements kv.Sink.
+func (b *encodedKVGroupBatch) EmitIndex(indexID int64, key, val, rowID []byte) error {
+	pair, fullBuf := b.memBuf.CopyKV(key, val, rowID)
+	if fullBuf != nil {
+		b.fullBufs = append(b.fullBufs, fullBuf)
 	}
-	return kvBytes, nil
+	slotIdx := -1
+	if b.nextIdxSlot < len(b.indexSlots) && b.indexSlots[b.nextIdxSlot].id == indexID {
+		slotIdx = b.nextIdxSlot
+	} else {
+		for i := range b.indexSlots {
+			if b.indexSlots[i].id == indexID {
+				slotIdx = i
+				break
+			}
+		}
+		if slotIdx < 0 {
+			slotIdx = len(b.indexSlots)
+			b.indexSlots = append(b.indexSlots, indexGroupSlot{
+				id:       indexID,
+				pairs:    make([]common.KvPair, 0, cap(b.dataKVs)),
+				checksum: b.groupChecksum.ChecksumForGroup(indexID),
+			})
+		}
+	}
+	b.nextIdxSlot = slotIdx + 1
+	slot := &b.indexSlots[slotIdx]
+	slot.pairs = append(slot.pairs, pair)
+	slot.checksum.UpdateOne(pair)
+	b.kvBytes += int64(len(pair.Key) + len(pair.Val))
+	return nil
+}
+
+func (b *encodedKVGroupBatch) finalize() {
+	if len(b.indexSlots) == 0 {
+		return
+	}
+	b.indexKVs = make(map[int64][]common.KvPair, len(b.indexSlots))
+	for i := range b.indexSlots {
+		b.indexKVs[b.indexSlots[i].id] = b.indexSlots[i].pairs
+	}
+	b.indexSlots = nil
 }
 
 // chunkEncoder encodes data from readFn and sends encoded data to sendFn.
@@ -224,7 +266,7 @@ type chunkEncoder struct {
 	collector execute.Collector
 
 	chunkName        string
-	encoder          KVEncoder
+	encoder          *TableKVEncoder
 	keyspace         []byte
 	minDeliverBytes  uint64
 	minDeliverRowCnt int
@@ -242,7 +284,7 @@ func newChunkEncoder(
 	offset int64,
 	sendFn func(ctx context.Context, batch *encodedKVGroupBatch) error,
 	collector execute.Collector,
-	encoder KVEncoder,
+	encoder *TableKVEncoder,
 	keyspace []byte,
 ) *chunkEncoder {
 	return &chunkEncoder{
@@ -264,10 +306,15 @@ func (p *chunkEncoder) encodeLoop(ctx context.Context) error {
 		encodedBytesCounter, encodedRowsCounter prometheus.Counter
 		readDur, encodeDur                      time.Duration
 		rowCount                                int
-		rowBatch                                = make([]*kv.Pairs, 0, DefaultMinDeliverRowCnt)
-		rowBatchByteSize                        uint64
 		currOffset                              int64
 	)
+	memBuf := p.encoder.SessionCtx.MemBuf()
+	kvGroupBatch := newEncodedKVGroupBatch(p.keyspace, DefaultMinDeliverRowCnt, memBuf)
+	defer func() {
+		if kvGroupBatch != nil {
+			kvGroupBatch.reset()
+		}
+	}()
 	metrics, _ := metric.GetCommonMetric(ctx)
 	if metrics != nil {
 		encodedBytesCounter = metrics.BytesCounter.WithLabelValues(metric.StateRestored)
@@ -276,7 +323,7 @@ func (p *chunkEncoder) encodeLoop(ctx context.Context) error {
 	}
 
 	recordSendReset := func() error {
-		if len(rowBatch) == 0 {
+		if rowCount == 0 {
 			return nil
 		}
 
@@ -303,30 +350,22 @@ func (p *chunkEncoder) encodeLoop(ctx context.Context) error {
 		p.encodeTotalDur += encodeDur
 		p.readTotalDur += readDur
 
-		kvGroupBatch := newEncodedKVGroupBatch(p.keyspace, rowCount)
-		var totalKVBytes int64
-		for _, kvs := range rowBatch {
-			sz, err := kvGroupBatch.add(kvs)
-			if err != nil {
-				return errors.Trace(err)
-			}
-			totalKVBytes += sz
-		}
-
+		kvGroupBatch.finalize()
+		totalKVBytes := kvGroupBatch.kvBytes
 		p.groupChecksum.Add(kvGroupBatch.groupChecksum)
 
 		if err := p.sendFn(ctx, kvGroupBatch); err != nil {
 			return err
 		}
 
+		// the ownership of kvGroupBatch is transferred to the receiver of sendFn, we should
+		// not touch it anymore.
+		kvGroupBatch = newEncodedKVGroupBatch(p.keyspace, DefaultMinDeliverRowCnt, memBuf)
+
 		if p.collector != nil {
 			p.collector.Processed(totalKVBytes, int64(rowCount))
 		}
 
-		// the ownership of rowBatch is transferred to the receiver of sendFn, we should
-		// not touch it anymore.
-		rowBatch = make([]*kv.Pairs, 0, DefaultMinDeliverRowCnt)
-		rowBatchByteSize = 0
 		rowCount = 0
 		readDur = 0
 		encodeDur = 0
@@ -351,7 +390,7 @@ func (p *chunkEncoder) encodeLoop(ctx context.Context) error {
 		readDur += time.Since(readDurStart)
 
 		encodeDurStart := time.Now()
-		kvs, encodeErr := p.encoder.Encode(data.row, data.rowID)
+		encodeErr := p.encoder.EncodeToSink(data.row, data.rowID, kvGroupBatch)
 		currOffset = data.endOffset
 		data.resetFn()
 		if encodeErr != nil {
@@ -361,12 +400,10 @@ func (p *chunkEncoder) encodeLoop(ctx context.Context) error {
 		encodeDur += time.Since(encodeDurStart)
 
 		rowCount++
-		rowBatch = append(rowBatch, kvs)
-		rowBatchByteSize += kvs.Size()
 		// pebble cannot allow > 4.0G kv in one batch.
 		// we will meet pebble panic when import sql file and each kv has the size larger than 4G / maxKvPairsCnt.
 		// so add this check.
-		if rowBatchByteSize >= p.minDeliverBytes || len(rowBatch) >= p.minDeliverRowCnt {
+		if uint64(kvGroupBatch.kvBytes) >= p.minDeliverBytes || rowCount >= p.minDeliverRowCnt {
 			if err := recordSendReset(); err != nil {
 				return err
 			}
@@ -431,7 +468,7 @@ func (p *baseChunkProcessor) Process(ctx context.Context) (err error) {
 // exported for test.
 func NewFileChunkProcessor(
 	parser mydump.Parser,
-	encoder KVEncoder,
+	encoder *TableKVEncoder,
 	keyspace []byte,
 	chunk *Chunk,
 	logger *zap.Logger,
@@ -579,7 +616,7 @@ type QueryChunk struct {
 
 func newQueryChunkProcessor(
 	chunkCh chan QueryChunk,
-	encoder KVEncoder,
+	encoder *TableKVEncoder,
 	keyspace []byte,
 	logger *zap.Logger,
 	diskQuotaLock *syncutil.RWMutex,
