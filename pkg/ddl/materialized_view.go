@@ -526,6 +526,11 @@ func checkMaterializedViewEnabled(ctx sessionctx.Context) error {
 			"Materialized View is disabled, please set `tidb_mview_enable` to `ON` to enable it",
 		)
 	}
+	if !vardef.IsMDLEnabled() {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStack(
+			"Materialized views and materialized view logs require tidb_enable_metadata_lock to be ON",
+		)
+	}
 	return nil
 }
 
@@ -2094,6 +2099,9 @@ func (e *executor) CreateMaterializedViewShadowTable(
 	sessionVars := ctx.GetSessionVars() //nolint:forbidigo
 	refreshTargetName := shadowTableInfo.Name
 	if sourceMView, ok := e.infoCache.GetLatest().TableByID(e.ctx, shadowTableInfo.MaterializedViewShadow.SourceMViewID); ok {
+		if err := checkTableModeIsNormal(sourceMView.Meta()); err != nil {
+			return err
+		}
 		refreshTargetName = sourceMView.Meta().Name
 		involvingSchemas = append(involvingSchemas, model.InvolvingSchemaInfo{Database: schemaName.L, Table: sourceMView.Meta().Name.L, Mode: model.SharedInvolving})
 	}
@@ -2225,6 +2233,9 @@ func buildMViewRefreshOutOfPlaceCutoverInvolvingSchemaInfo(
 		return nil, dbterror.ErrInvalidDDLJob.GenWithStackByArgs(
 			"refresh materialized view complete OUT OF PLACE cutover: old materialized view metadata missing",
 		)
+	}
+	if err := checkTableModeIsNormal(oldMView); err != nil {
+		return nil, err
 	}
 	var inputMLogIDs []int64
 	for _, id := range oldMView.MaterializedView.BaseTableIDs {

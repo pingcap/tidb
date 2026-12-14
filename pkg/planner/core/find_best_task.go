@@ -87,6 +87,17 @@ type enumerateState struct {
 }
 
 func buildPhysPlanPartInfo(ds *logicalop.DataSource) *physicalop.PhysPlanPartInfo {
+	// ColumnNames is only read by partition pruning. Reconstructing it allocates
+	// one FieldName per table column, and this runs for every access path turned
+	// into a task, which is costly for wide tables. Skip it for non-partitioned
+	// tables.
+	if ds.TableInfo.GetPartitionInfo() == nil {
+		return &physicalop.PhysPlanPartInfo{
+			PruningConds:   ds.AllConds,
+			PartitionNames: ds.PartitionNames,
+			Columns:        ds.TblCols,
+		}
+	}
 	columnNames, err := rule.ReconstructTableColNames(ds)
 	if err != nil {
 		// Keep planning resilient. If reconstructing names fails, fall back to output
@@ -2936,6 +2947,16 @@ func convertToIndexMergeScan(ds *logicalop.DataSource, prop *property.PhysicalPr
 	}
 	cop.PhysPlanPartInfo = buildPhysPlanPartInfo(ds)
 
+	partialScanProp := prop
+	if !prop.IsSortItemEmpty() && prop.ExpectedCnt < math.MaxFloat64 &&
+		(prop.TaskTp == property.RootTaskType || len(path.TableFilters) > 0) {
+		// Ordered union consumes all partial scans before its first lookup. Only
+		// a cop task without residual table filters can embed the parent's limit.
+		// Keep prop.ExpectedCnt for the table lookups, which can stop early.
+		partialScanProp = prop.CloneEssentialFields()
+		partialScanProp.ExpectedCnt = math.MaxFloat64
+	}
+
 	advisoryProp := prop
 	if candidate.matchWithAdvisorySortItems {
 		advisoryProp = prop.CloneEssentialFields()
@@ -2949,7 +2970,7 @@ func convertToIndexMergeScan(ds *logicalop.DataSource, prop *property.PhysicalPr
 		if len(candidate.partialPathMatchResults) > 0 {
 			partMatchPropResult = candidate.partialPathMatchResults[i].result
 		}
-		effectiveProp := prop
+		effectiveProp := partialScanProp
 		// If matchWithAdvisorySortItems is true and this partial path can match the property,
 		// it means it actually matches the advisory property.
 		if candidate.matchWithAdvisorySortItems && partMatchPropResult.Matched() {

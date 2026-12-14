@@ -5251,6 +5251,9 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 	if b.isCreateView && tableInfo.TempTableType == model.TempTableLocal {
 		return nil, plannererrors.ErrViewSelectTemporaryTable.GenWithStackByArgs(tn.Name)
 	}
+	if len(b.buildingViewStack) > 0 && !b.isCreateView {
+		b.tableModeCheckTables = append(b.tableModeCheckTables, tableInfo)
+	}
 
 	var authErr error
 	if sessionVars.User != nil {
@@ -6915,10 +6918,14 @@ func (b *PlanBuilder) buildDelete(ctx context.Context, ds *ast.DeleteStmt) (base
 		updatableList := make(map[string]bool)
 		tableNameByKey := make(map[string]*ast.TableName)
 		collectTableName(ds.TableRefs.TableRefs, &updatableList, &tableNameByKey)
+		defaultDB := sessionVars.CurrentDB
+		if stmtDB, ok := ctx.Value(preparedMultiDeleteDBKey{}).(string); ok {
+			defaultDB = stmtDB
+		}
 		for _, tn := range ds.Tables.Tables {
 			tb, canUpdate, foundMatch := resolveMultiDeleteTarget(
 				tn,
-				b.ctx.GetSessionVars().CurrentDB,
+				defaultDB,
 				updatableList,
 				tableNameByKey,
 			)
