@@ -2,7 +2,10 @@ load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "internal",
-    srcs = ["packetio.go"],
+    srcs = [
+        "packetio.go",
+        "reader.go",
+    ],
     importpath = "github.com/pingcap/tidb/pkg/server/internal",
     visibility = ["//pkg/server:__subpackages__"],
     deps = [
@@ -20,15 +23,21 @@ go_library(
 go_test(
     name = "internal_test",
     timeout = "short",
-    srcs = ["packetio_test.go"],
+    srcs = [
+        "packetio_test.go",
+        "reader_test.go",
+        "reader_tls_test.go",
+    ],
     embed = [":internal"],
     flaky = True,
-    shard_count = 8,
+    shard_count = 17,
     deps = [
         "//pkg/parser/mysql",
+        "//pkg/server/err",
         "//pkg/server/internal/testutil",
         "//pkg/server/internal/util",
         "@com_github_klauspost_compress//zstd",
+        "@com_github_pingcap_errors//:errors",
         "@com_github_stretchr_testify//require",
     ],
 )

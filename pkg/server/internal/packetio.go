@@ -57,6 +57,7 @@ const defaultWriterSize = 16 * 1024
 // PacketIO is a helper to read and write data in packet format.
 // MySQL Packets: https://dev.mysql.com/doc/internals/en/mysql-packet.html
 type PacketIO struct {
+	readLoop         *packetReadLoop
 	bufReadConn      *util.BufferedReadConn
 	bufWriter        *bufio.Writer
 	compressedWriter *compressedWriter
@@ -128,6 +129,7 @@ func (p *PacketIO) SetCompressionAlgorithm(ca int) {
 }
 
 // SetBufferedReadConn sets the BufferedReadConn of PacketIO.
+// The connection must be set before StartReadLoop.
 func (p *PacketIO) SetBufferedReadConn(bufReadConn *util.BufferedReadConn) {
 	p.bufReadConn = bufReadConn
 	p.bufWriter = bufio.NewWriterSize(bufReadConn, defaultWriterSize)
@@ -204,8 +206,17 @@ func (p *PacketIO) SetMaxAllowedPacket(maxAllowedPacket uint64) {
 	p.maxAllowedPacket = maxAllowedPacket
 }
 
-// ReadPacket reads a packet from the connection.
+// ReadPacket reads a handshake or continuation payload. After StartReadLoop,
+// the protocol reader decodes it without treating its first byte as a command.
 func (p *PacketIO) ReadPacket() ([]byte, error) {
+	if p.readLoop != nil {
+		result := p.requestRead(readPacketPayload)
+		return result.data, result.err
+	}
+	return p.readPacket()
+}
+
+func (p *PacketIO) readPacket() ([]byte, error) {
 	p.accumulatedLength = 0
 	if p.readTimeout == 0 {
 		if err := p.bufReadConn.SetReadDeadline(time.Time{}); err != nil {
@@ -480,7 +491,12 @@ func (cr *compressedReader) Read(data []byte) (n int, err error) {
 					return n, errors.Trace(err)
 				}
 			case mysql.CompressionZstd:
-				zstdReader, err := zstd.NewReader(cr.r, zstd.WithDecoderConcurrency(1))
+				// Consume the full envelope before decoding; zstd can leave trailing frame bytes unread.
+				compressed := make([]byte, compressedLength)
+				if _, err := io.ReadFull(cr.r, compressed); err != nil {
+					return n, errors.Trace(err)
+				}
+				zstdReader, err := zstd.NewReader(bytes.NewReader(compressed), zstd.WithDecoderConcurrency(1))
 				if err != nil {
 					return n, errors.Trace(err)
 				}

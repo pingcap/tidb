@@ -462,8 +462,8 @@ func TestSocketAndIp(t *testing.T) {
 			cli.CheckRows(t, rows, "root@localhost")
 			rows = dbt.MustQuery("show grants")
 			cli.CheckRows(t, rows, "GRANT ALL PRIVILEGES ON *.* TO 'root'@'%' WITH GRANT OPTION")
-			dbt.MustQuery("CREATE USER user1@'%'")
-			dbt.MustQuery("GRANT SELECT ON test.* TO user1@'%'")
+			dbt.MustExec("CREATE USER user1@'%'")
+			dbt.MustExec("GRANT SELECT ON test.* TO user1@'%'")
 		})
 	// Test with Network interface connection with all hosts
 	cli.RunTests(t, func(config *mysql.Config) {
@@ -505,8 +505,8 @@ func TestSocketAndIp(t *testing.T) {
 			cli.CheckRows(t, rows, "root@127.0.0.1")
 			rows = dbt.MustQuery("show grants")
 			cli.CheckRows(t, rows, "GRANT ALL PRIVILEGES ON *.* TO 'root'@'%' WITH GRANT OPTION")
-			dbt.MustQuery("CREATE USER user1@127.0.0.1")
-			dbt.MustQuery("GRANT SELECT,INSERT ON test.* TO user1@'127.0.0.1'")
+			dbt.MustExec("CREATE USER user1@127.0.0.1")
+			dbt.MustExec("GRANT SELECT,INSERT ON test.* TO user1@'127.0.0.1'")
 		})
 	// Test with Network interface connection with all hosts
 	cli.RunTests(t, func(config *mysql.Config) {
@@ -2812,6 +2812,9 @@ func TestTiDBIdleTransactionTimeout(t *testing.T) {
 		ctx := context.Background()
 		conn, err := dbt.GetDB().Conn(ctx)
 		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, conn.Close())
+		}()
 		_, err = conn.ExecContext(ctx, "set @@autocommit=1")
 		require.NoError(t, err)
 		_, err = conn.ExecContext(ctx, "insert into t5 values (1)")
@@ -2834,7 +2837,7 @@ func TestTiDBIdleTransactionTimeout(t *testing.T) {
 		rows, err := tx.Query("select sleep(1.5)")
 		require.NoError(t, err)
 		ts.CheckRows(t, rows, "0")
-		_, err = tx.Exec("commit")
+		err = tx.Commit()
 		require.NoError(t, err)
 		rows = dbt.MustQuery("select * from t6;")
 		ts.CheckRows(t, rows, "1")
@@ -2847,6 +2850,9 @@ func TestTiDBIdleTransactionTimeout(t *testing.T) {
 		ctx := context.Background()
 		conn, err := dbt.GetDB().Conn(ctx)
 		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, conn.Close())
+		}()
 		_, err = conn.ExecContext(ctx, "begin")
 		require.NoError(t, err)
 		_, err = conn.ExecContext(ctx, "insert into t7 values (1)")
@@ -2881,7 +2887,7 @@ func TestTiDBIdleTransactionTimeout(t *testing.T) {
 		rows, err = tx.Query("select sleep(0.5)")
 		require.NoError(t, err)
 		ts.CheckRows(t, rows, "0")
-		_, err = tx.Exec("commit")
+		err = tx.Commit()
 		require.NoError(t, err)
 		rows = dbt.MustQuery("select * from t8;")
 		ts.CheckRows(t, rows, "1\n2\n3")
@@ -2928,6 +2934,9 @@ func TestTiDBIdleTransactionTimeout(t *testing.T) {
 			defer wg.Done()
 			conn2, err := db2.Conn(ctx)
 			require.NoError(t, err)
+			defer func() {
+				require.NoError(t, conn2.Close())
+			}()
 			_, err = conn2.ExecContext(ctx, "set @@tidb_idle_transaction_timeout = 1")
 			require.NoError(t, err)
 			_, err = conn2.ExecContext(ctx, "begin")
@@ -3774,6 +3783,9 @@ func TestAuditPluginInfoForStarting(t *testing.T) {
 	ts.RunTests(t, nil, func(dbt *testkit.DBTestKit) {
 		conn, err := dbt.GetDB().Conn(context.Background())
 		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, conn.Close())
+		}()
 
 		_, err = conn.ExecContext(context.Background(), "use test")
 		require.NoError(t, err)
@@ -4129,6 +4141,9 @@ func TestLoadDataLocalPessimisticRetryDesync(t *testing.T) {
 
 		conn, err := dbt.GetDB().Conn(ctx)
 		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, conn.Close())
+		}()
 
 		testserverclient.MustExec(ctx, t, conn, "CREATE TABLE t_pessimistic_retry (id INT PRIMARY KEY, v VARCHAR(16))")
 		testserverclient.MustExec(ctx, t, conn, "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")

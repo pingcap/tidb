@@ -67,7 +67,10 @@ func (mc *mockConn) Context() *TiDBContext {
 
 // Dispatch implements MockConn.Dispatch
 func (mc *mockConn) Dispatch(ctx context.Context, data []byte) error {
-	return mc.dispatch(ctx, data)
+	if len(data) == 0 {
+		return tmysql.ErrMalformPacket
+	}
+	return mc.dispatch(ctx, internal.Command{Type: data[0], Data: data[1:]})
 }
 
 // Close implements MockConn.Close
