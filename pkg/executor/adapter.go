@@ -438,6 +438,7 @@ type ExecStmt struct {
 	OutputNames []*types.FieldName
 	PsStmt      *plannercore.PlanCacheStmt
 	Ti          *TelemetryInfo
+	ti          TelemetryInfo
 }
 
 // GetStmtNode returns the stmtNode inside Statement
@@ -2029,22 +2030,33 @@ func (a *ExecStmt) recordLastQueryInfo(err error, statementRUTotal float64) {
 }
 
 func (a *ExecStmt) checkPlanReplayerCapture(txnTS uint64) {
+	se := a.Ctx
+	sessVars := se.GetSessionVars()
+	if sessVars.InRestrictedSQL || !sessVars.IsPlanReplayerCaptureEnabled() {
+		return
+	}
+	if !sessVars.EnablePlanReplayedContinuesCapture {
+		do := domain.GetDomain(se)
+		if do == nil {
+			return
+		}
+		if prh := do.GetPlanReplayerHandle(); prh == nil || !prh.HasTasks() {
+			return
+		}
+	}
 	source := kv.GetInternalSourceType(a.GoCtx)
 	// Analyze and foreground-priority statistics work use these request sources.
 	// Filter both so plan replayer capture skips all internal statistics work.
 	if source == kv.InternalTxnStats || source == kv.InternalTxnStatsForegroundPriority {
 		return
 	}
-	se := a.Ctx
-	if !se.GetSessionVars().InRestrictedSQL && se.GetSessionVars().IsPlanReplayerCaptureEnabled() {
-		stmtNode := a.GetStmtNode()
-		if se.GetSessionVars().EnablePlanReplayedContinuesCapture {
-			if checkPlanReplayerContinuesCaptureValidStmt(stmtNode) {
-				checkPlanReplayerContinuesCapture(se, stmtNode, txnTS)
-			}
-		} else {
-			checkPlanReplayerCaptureTask(se, stmtNode, txnTS)
+	stmtNode := a.GetStmtNode()
+	if sessVars.EnablePlanReplayedContinuesCapture {
+		if checkPlanReplayerContinuesCaptureValidStmt(stmtNode) {
+			checkPlanReplayerContinuesCapture(se, stmtNode, txnTS)
 		}
+	} else {
+		checkPlanReplayerCaptureTask(se, stmtNode, txnTS)
 	}
 }
 

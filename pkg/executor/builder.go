@@ -3345,26 +3345,21 @@ func (b *executorBuilder) buildSplitRegion(v *plannercore.SplitRegion) exec.Exec
 
 func (b *executorBuilder) buildUpdate(v *physicalop.Update) exec.Executor {
 	b.inUpdateStmt = true
-	tblID2table := make(map[int64]table.Table, len(v.TblColPosInfos))
-	multiUpdateOnSameTable := make(map[int64]bool)
-	for _, info := range v.TblColPosInfos {
-		if _, ok := tblID2table[info.TblID]; ok {
-			multiUpdateOnSameTable[info.TblID] = true
-			continue
-		}
-		tbl, _ := b.is.TableByID(context.Background(), info.TblID)
+	var tblID2table map[int64]table.Table
+	var multiUpdateOnSameTable map[int64]bool
+	if len(v.TblColPosInfos) == 1 && len(v.TblID2Table) == 1 {
+		info := v.TblColPosInfos[0]
+		var tbl table.Table
 		if len(v.PartitionedTable) > 0 {
-			// The v.PartitionedTable collects the partitioned table.
-			// Replace the original table with the partitioned table to support partition selection.
-			// e.g. update t partition (p0, p1), the new values are not belong to the given set p0, p1
-			// Using the table in v.PartitionedTable returns a proper error, while using the original table can't.
 			for _, p := range v.PartitionedTable {
 				if info.TblID == p.Meta().ID {
 					tbl = p
 				}
 			}
 		}
-		// Planner already rejects DML on MV/mlog tables; this catches bypass bugs.
+		if tbl == nil {
+			tbl, _ = b.is.TableByID(context.Background(), info.TblID)
+		}
 		intest.AssertFunc(func() bool {
 			sv := b.sctx.GetSessionVars()
 			intest.AssertNoError(plannercore.CheckMViewUpdatable(sv, tbl.Meta(), "", "UPDATE"))
@@ -3374,7 +3369,48 @@ func (b *executorBuilder) buildUpdate(v *physicalop.Update) exec.Executor {
 		if b.err != nil {
 			return nil
 		}
-		tblID2table[info.TblID] = tbl
+		if cached, ok := v.TblID2Table[info.TblID]; ok && cached == tbl {
+			tblID2table = v.TblID2Table
+		} else {
+			tblID2table = map[int64]table.Table{info.TblID: tbl}
+		}
+	} else {
+		tblID2table = make(map[int64]table.Table, len(v.TblColPosInfos))
+		for _, info := range v.TblColPosInfos {
+			if _, ok := tblID2table[info.TblID]; ok {
+				if multiUpdateOnSameTable == nil {
+					multiUpdateOnSameTable = make(map[int64]bool)
+				}
+				multiUpdateOnSameTable[info.TblID] = true
+				continue
+			}
+			var tbl table.Table
+			if len(v.PartitionedTable) > 0 {
+				// The v.PartitionedTable collects the partitioned table.
+				// Replace the original table with the partitioned table to support partition selection.
+				// e.g. update t partition (p0, p1), the new values are not belong to the given set p0, p1
+				// Using the table in v.PartitionedTable returns a proper error, while using the original table can't.
+				for _, p := range v.PartitionedTable {
+					if info.TblID == p.Meta().ID {
+						tbl = p
+					}
+				}
+			}
+			if tbl == nil {
+				tbl, _ = b.is.TableByID(context.Background(), info.TblID)
+			}
+			// Planner already rejects DML on MV/mlog tables; this catches bypass bugs.
+			intest.AssertFunc(func() bool {
+				sv := b.sctx.GetSessionVars()
+				intest.AssertNoError(plannercore.CheckMViewUpdatable(sv, tbl.Meta(), "", "UPDATE"))
+				return true
+			})
+			tbl = b.wrapTableWithMLogIfExists(tbl, tables.MLogSourceUpdate)
+			if b.err != nil {
+				return nil
+			}
+			tblID2table[info.TblID] = tbl
+		}
 	}
 	if b.err = b.updateForUpdateTS(); b.err != nil {
 		return nil
@@ -3386,16 +3422,6 @@ func (b *executorBuilder) buildUpdate(v *physicalop.Update) exec.Executor {
 	}
 	base := exec.NewBaseExecutor(b.sctx, v.Schema(), v.ID(), selExec)
 	base.SetInitCap(chunk.ZeroCapacity)
-	var assignFlag []int
-	assignFlag, b.err = getAssignFlag(b.sctx, v, selExec.Schema().Len())
-	if b.err != nil {
-		return nil
-	}
-	// should use the new tblID2table, since the update's schema may have been changed in Execstmt.
-	b.err = plannercore.CheckUpdateList(assignFlag, v, tblID2table)
-	if b.err != nil {
-		return nil
-	}
 	updateExec := &UpdateExec{
 		BaseExecutor:              base,
 		OrderedList:               v.OrderedList,
@@ -3405,22 +3431,46 @@ func (b *executorBuilder) buildUpdate(v *physicalop.Update) exec.Executor {
 		isMultiTable:              v.IsMultiTable,
 		tblID2table:               tblID2table,
 		tblColPosInfos:            v.TblColPosInfos,
-		assignFlag:                assignFlag,
 		IgnoreError:               v.IgnoreError,
 	}
-	updateExec.fkChecks, b.err = buildTblID2FKCheckExecs(b.sctx, tblID2table, v.FKChecks)
+	schemaLen := selExec.Schema().Len()
+	var assignFlagBuf []int
+	if schemaLen <= len(updateExec.inlineAssignFlag) {
+		assignFlagBuf = updateExec.inlineAssignFlag[:schemaLen]
+	}
+	var assignFlag []int
+	assignFlag, b.err = getAssignFlagInto(b.sctx, v, schemaLen, assignFlagBuf)
 	if b.err != nil {
 		return nil
 	}
-	updateExec.fkCascades, b.err = b.buildTblID2FKCascadeExecs(tblID2table, v.FKCascades)
+	// should use the new tblID2table, since the update's schema may have been changed in Execstmt.
+	b.err = plannercore.CheckUpdateList(assignFlag, v, tblID2table)
 	if b.err != nil {
 		return nil
+	}
+	updateExec.assignFlag = assignFlag
+	if len(v.FKChecks) > 0 {
+		updateExec.fkChecks, b.err = buildTblID2FKCheckExecs(b.sctx, tblID2table, v.FKChecks)
+		if b.err != nil {
+			return nil
+		}
+	}
+	if len(v.FKCascades) > 0 {
+		updateExec.fkCascades, b.err = b.buildTblID2FKCascadeExecs(tblID2table, v.FKCascades)
+		if b.err != nil {
+			return nil
+		}
 	}
 	return updateExec
 }
 
-func getAssignFlag(ctx sessionctx.Context, v *physicalop.Update, schemaLen int) ([]int, error) {
-	assignFlag := make([]int, schemaLen)
+func getAssignFlagInto(ctx sessionctx.Context, v *physicalop.Update, schemaLen int, buf []int) ([]int, error) {
+	var assignFlag []int
+	if len(buf) >= schemaLen {
+		assignFlag = buf[:schemaLen]
+	} else {
+		assignFlag = make([]int, schemaLen)
+	}
 	for i := range assignFlag {
 		assignFlag[i] = -1
 	}
