@@ -1622,6 +1622,8 @@ func TestMultiSchemaChangeColumnDependencies(t *testing.T) {
 		tk.MustExec("admin check table t")
 		tk.MustExec("drop table t")
 	}
+	defer vardef.EnableFastReorg.Store(vardef.EnableFastReorg.Load())
+	defer vardef.EnableDistTask.Store(vardef.EnableDistTask.Load())
 	for _, mode := range []string{"off", "on"} {
 		tk.MustExec("set global tidb_ddl_enable_fast_reorg=" + mode)
 		tk.MustExec("set global tidb_enable_dist_task=" + mode)
