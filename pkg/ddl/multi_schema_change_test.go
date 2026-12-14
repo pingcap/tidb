@@ -1810,21 +1810,36 @@ func TestMultiSchemaChangeDependencyErrors(t *testing.T) {
 func cancelMultiSchemaBackfill(t *testing.T, store kv.Storage, tk *testkit.TestKit, sql string) {
 	t.Helper()
 	other := testkit.NewTestKit(t, store)
-	var cancelled atomic.Bool
+	var cancelOnce sync.Once
+	result := make(chan error, 1)
 	const fp = "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced"
 	testfailpoint.EnableCall(t, fp, func(job *model.Job) {
 		if job.Type != model.ActionMultiSchemaChange {
 			return
 		}
 		for _, sub := range job.MultiSchemaInfo.SubJobs {
-			if sub.Type == model.ActionAddIndex && sub.SchemaState == model.StateWriteReorganization && cancelled.CompareAndSwap(false, true) {
-				assert.True(t, cancelSuccess(other.MustQuery("admin cancel ddl jobs "+strconv.FormatInt(job.ID, 10))))
+			if sub.Type == model.ActionAddIndex && sub.SchemaState == model.StateWriteReorganization {
+				cancelOnce.Do(func() {
+					ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
+					rows, err := sqlexec.ExecSQL(ctx, other.Session().GetSQLExecutor(), "admin cancel ddl jobs %?", job.ID)
+					if err == nil && (len(rows) != 1 || !strings.Contains(rows[0].GetString(1), "success")) {
+						err = errors.New("admin cancel ddl jobs did not report success")
+					}
+					result <- err
+				})
 			}
 		}
 	})
+	defer func() {
+		testfailpoint.Disable(t, fp)
+		select {
+		case err := <-result:
+			assert.NoError(t, err)
+		default:
+			t.Error("backfill cancellation was not attempted")
+		}
+	}()
 	tk.MustGetErrCode(sql, errno.ErrCancelledDDLJob)
-	testfailpoint.Disable(t, fp)
-	require.True(t, cancelled.Load())
 }
 
 func TestMultiSchemaChangeDependencyRollback(t *testing.T) {
@@ -1845,26 +1860,56 @@ func runMultiSchemaWithDML(t *testing.T, store kv.Storage, tk *testkit.TestKit, 
 	t.Helper()
 	other := testkit.NewTestKit(t, store)
 	other.MustExec("use test")
-	var id atomic.Int64
+	runDML := func() error {
+		ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
+		exec := other.Session().GetSQLExecutor()
+		rows, err := sqlexec.ExecSQL(ctx, exec, "show columns from t like 'x'")
+		if err != nil {
+			return err
+		}
+		col := "b"
+		if len(rows) != 0 {
+			col = "x"
+		}
+		if _, err = other.Exec("insert into t(a," + col + ") values(2,3)"); err != nil {
+			return err
+		}
+		if _, err = other.Exec("update t set " + col + "=4 where a=2"); err != nil {
+			return err
+		}
+		rows, err = sqlexec.ExecSQL(ctx, exec, "select a,"+col+" from t where "+col+"=4")
+		if err != nil {
+			return err
+		}
+		if len(rows) != 1 || rows[0].GetInt64(0) != 2 || rows[0].GetInt64(1) != 4 {
+			return errors.New("expected only the updated row (2, 4) during multi-schema change")
+		}
+		_, err = other.Exec("delete from t where a=2")
+		return err
+	}
+	var mu sync.Mutex
+	var id int64
+	var dmlErr error
 	const fp = "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep"
 	testfailpoint.EnableCall(t, fp, func(job *model.Job) {
 		if job.Type != model.ActionMultiSchemaChange {
 			return
 		}
-		id.Store(job.ID)
-		col := "b"
-		if len(other.MustQuery("show columns from t like 'x'").Rows()) != 0 {
-			col = "x"
+		mu.Lock()
+		defer mu.Unlock()
+		if dmlErr == nil {
+			id = job.ID
+			dmlErr = runDML()
 		}
-		other.MustExec("insert into t(a," + col + ") values(2,3)")
-		other.MustExec("update t set " + col + "=4 where a=2")
-		other.MustQuery("select a," + col + " from t where " + col + "=4").Check(testkit.Rows("2 4"))
-		other.MustExec("delete from t where a=2")
 	})
-	tk.MustExec(sql)
+	_, ddlErr := tk.Exec(sql)
 	testfailpoint.Disable(t, fp)
+	mu.Lock()
+	defer mu.Unlock()
+	require.NoError(t, dmlErr)
+	require.NoError(t, ddlErr)
 	tk.MustExec("admin check table t")
-	history, err := ddl.GetHistoryJobByID(tk.Session(), id.Load())
+	history, err := ddl.GetHistoryJobByID(tk.Session(), id)
 	require.NoError(t, err)
 	require.NotNil(t, history)
 	return history
@@ -1890,13 +1935,25 @@ func TestMultiSchemaChangeDependencyMView(t *testing.T) {
 	tk.MustExec("create materialized view mv(a,minb,cnt) refresh fast next now() as select a,min(b),count(1) from t group by a")
 	require.ErrorContains(t, tk.ExecToErr("alter table t add c int,add index ic(c),drop index ia"), "required by materialized view")
 	tk.MustExec("alter table t add c int,add index iac(a,c),drop index ia")
+	require.ErrorContains(t, tk.ExecToErr("alter table t add d int, alter index iac invisible"), "required by materialized view")
 	tk.MustExec("alter table t add d int,add index ib(b)")
 }
 
 func TestMultiSchemaChangeForeignKeyProjection(t *testing.T) {
-	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 	tk.MustExec("create table parent(id int primary key)")
+	for _, name := range []string{"ix", "fk"} {
+		t.Run("supporting index "+name, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table child(pid int)")
+			defer tk.MustExec("drop table child")
+			tk.MustExec("alter table child add index " + name + "(pid), add constraint fk foreign key (pid) references parent(id)")
+			tk.MustQuery("select index_name from information_schema.statistics where table_schema='test' and table_name='child'").Check(testkit.Rows(name))
+		})
+	}
 	tk.MustExec("create table child(pid int)")
 	tk.MustExec("alter table child add constraint fk foreign key (pid) references parent(id)")
 	tk.MustGetErrCode("insert into child values(1)", errno.ErrNoReferencedRow2)

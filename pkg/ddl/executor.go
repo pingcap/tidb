@@ -6358,7 +6358,8 @@ func (e *executor) createForeignKey(bctx *multiSchemaBuildCtx, ctx sessionctx.Co
 		return err
 	}
 	var localPlanner *multiSchemaPlanner
-	if model.FindIndexByColumnsForForeignKey(t.Meta(), t.Meta().Indices, fkInfo.Cols...) == nil {
+	tblInfo := bctx.validationTable(t.Meta())
+	if model.FindIndexByColumnsForForeignKey(tblInfo, tblInfo.Indices, fkInfo.Cols...) == nil {
 		// A standalone foreign key and its supporting index must commit together.
 		if bctx == nil {
 			localPlanner = newMultiSchemaPlanner(t.Meta())
@@ -6535,9 +6536,6 @@ func (e *executor) dropIndex(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, 
 		); err != nil {
 			return errors.Trace(err)
 		}
-	}
-
-	if bctx == nil {
 		err = checkIndexNeededInForeignKey(is, schema.Name.L, t.Meta(), indexInfo, nil)
 		if err != nil {
 			return err

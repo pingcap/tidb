@@ -50,6 +50,7 @@ type nameSlot struct {
 type objEntry struct {
 	origName, finalName ast.CIStr
 	dropped, renamed    bool
+	visibilitySet       bool
 }
 
 type mscNode struct {
@@ -282,6 +283,7 @@ func (p *multiSchemaPlanner) bindReferences() {
 		switch s.Tp {
 		case ast.AlterTableIndexInvisible:
 			if idx := t.FindIndexByName(s.IndexName.L); idx != nil {
+				p.objects[objKey{objIndex, idx.ID}].visibilitySet = true
 				idx.Invisible = s.Visibility == ast.IndexVisibilityInvisible
 			}
 		case ast.AlterTableAddConstraint:
@@ -803,9 +805,6 @@ func (p *multiSchemaPlanner) projectIndex(arg *model.IndexArg, primary bool) {
 	idx := &model.IndexInfo{Name: arg.IndexName, State: model.StatePublic, Unique: arg.Unique, Primary: primary, Global: arg.Global, ConditionExprString: arg.ConditionString}
 	idx.Invisible = arg.IndexOption != nil && arg.IndexOption.Visibility == ast.IndexVisibilityInvisible
 	for _, part := range arg.IndexPartSpecifications {
-		if part.Column == nil || part.Expr != nil {
-			return
-		}
 		name := p.projectedColumnName(part.Column.Name)
 		c := model.FindColumnInfo(t.Columns, name.L)
 		if c == nil {
@@ -824,10 +823,20 @@ func (p *multiSchemaPlanner) validate(info *model.MultiSchemaInfo, is infoschema
 	if err := checkAddColumnTooManyColumns(len(t.Columns)); err != nil {
 		return err
 	}
-	// An index dropped since prepare cannot provide coverage. Indexes added by
-	// this statement have no ID yet and exist only in the projection.
+	// Refresh coverage at submission while preserving this statement's
+	// visibility changes and new indexes, which have no ID yet.
 	t.Indices = slices.DeleteFunc(t.Indices, func(idx *model.IndexInfo) bool {
-		return idx.ID > 0 && baseTable.FindIndexByID(idx.ID) == nil
+		if idx.ID <= 0 {
+			return false
+		}
+		baseIdx := baseTable.FindIndexByID(idx.ID)
+		if baseIdx == nil {
+			return true
+		}
+		if !p.objects[objKey{objIndex, idx.ID}].visibilitySet {
+			idx.Invisible = baseIdx.Invisible
+		}
+		return false
 	})
 	for _, idx := range p.origTable.Indices {
 		if p.objects[objKey{objIndex, idx.ID}].dropped {

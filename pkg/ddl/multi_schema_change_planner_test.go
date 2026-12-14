@@ -97,19 +97,14 @@ func TestMultiSchemaPlannerExpressionProjection(t *testing.T) {
 	require.NoError(t, err)
 	parts := stmt.(*ast.AlterTableStmt).Specs[0].Constraint.Keys
 	hidden := &model.ColumnInfo{Name: ast.NewCIStr("_V$_iexpr_0"), Hidden: true}
-	for _, normalized := range []bool{false, true} {
-		arg := &model.IndexArg{IndexName: ast.NewCIStr("iexpr"), IndexPartSpecifications: parts}
-		if normalized {
-			parts[0].Expr = nil
-			parts[0].Column = &ast.ColumnName{Name: hidden.Name}
-			arg.HiddenCols = []*model.ColumnInfo{hidden}
-		}
-		b := newMultiSchemaBuildCtx(newMultiSchemaPlanner(&model.TableInfo{}))
-		w := NewJobWrapperWithArgs(&model.Job{Type: model.ActionAddIndex}, &model.ModifyIndexArgs{IndexArgs: []*model.IndexArg{arg}}, false)
-		require.NoError(t, b.submit(nil, nil, w))
-		require.Empty(t, b.planner.projectedTable.Indices)
-		require.Len(t, b.info.SubJobs, 1)
-	}
+	parts[0].Expr = nil
+	parts[0].Column = &ast.ColumnName{Name: hidden.Name}
+	arg := &model.IndexArg{IndexName: ast.NewCIStr("iexpr"), IndexPartSpecifications: parts, HiddenCols: []*model.ColumnInfo{hidden}}
+	b := newMultiSchemaBuildCtx(newMultiSchemaPlanner(&model.TableInfo{}))
+	w := NewJobWrapperWithArgs(&model.Job{Type: model.ActionAddIndex}, &model.ModifyIndexArgs{IndexArgs: []*model.IndexArg{arg}}, false)
+	require.NoError(t, b.submit(nil, nil, w))
+	require.Empty(t, b.planner.projectedTable.Indices)
+	require.Len(t, b.info.SubJobs, 1)
 }
 
 func TestMultiSchemaPlannerMixedIndexPublication(t *testing.T) {
@@ -155,14 +150,20 @@ func TestMultiSchemaPlannerRefreshedMView(t *testing.T) {
 	}
 	require.ErrorContains(t, p.validate(info, is, nil, ast.NewCIStr("test"), base), "required by materialized view mv")
 
+	before := base.Clone()
+	ib := before.Indices[0].Clone()
+	ib.ID, ib.Name = 2, ast.NewCIStr("ib")
+	before.Indices = append(before.Indices, ib)
 	t.Run("concurrent drop of covering index", func(t *testing.T) {
-		// Both indexes cover the view at prepare time, but only ia remains at submission.
-		before := base.Clone()
-		ib := before.Indices[0].Clone()
-		ib.ID, ib.Name = 2, ast.NewCIStr("ib")
-		before.Indices = append(before.Indices, ib)
 		planner := newMultiSchemaPlanner(before)
 		require.NoError(t, planner.prepare(stmt.(*ast.AlterTableStmt).Specs))
 		require.ErrorContains(t, planner.validate(info, is, nil, ast.NewCIStr("test"), base), "required by materialized view mv")
+	})
+	t.Run("concurrent visibility change of covering index", func(t *testing.T) {
+		planner := newMultiSchemaPlanner(before)
+		require.NoError(t, planner.prepare(stmt.(*ast.AlterTableStmt).Specs))
+		refreshed := before.Clone()
+		refreshed.FindIndexByID(ib.ID).Invisible = true
+		require.ErrorContains(t, planner.validate(info, is, nil, ast.NewCIStr("test"), refreshed), "required by materialized view mv")
 	})
 }

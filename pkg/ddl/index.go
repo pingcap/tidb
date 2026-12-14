@@ -198,10 +198,6 @@ func CheckPKOnGeneratedColumn(tblInfo *model.TableInfo, indexPartSpecifications 
 
 // An earlier ADD COLUMN sub-job stops at write reorganization until the
 // multi-schema change publishes all of its sub-jobs together.
-func checkPKColumnsWithAddingColumns(tblInfo *model.TableInfo, parts []*ast.IndexPartSpecification) (*model.ColumnInfo, error) {
-	return checkPKColumns(tblInfo, parts, true)
-}
-
 func checkPKColumns(tblInfo *model.TableInfo, parts []*ast.IndexPartSpecification, allowAdding bool) (*model.ColumnInfo, error) {
 	var lastCol *model.ColumnInfo
 	for _, colName := range parts {
@@ -1106,11 +1102,7 @@ func checkAndBuildIndexInfo(
 		return nil, errors.Trace(err)
 	}
 	if isPK {
-		if job.MultiSchemaInfo != nil {
-			_, err = checkPKColumnsWithAddingColumns(tblInfo, args.IndexPartSpecifications)
-		} else {
-			_, err = CheckPKOnGeneratedColumn(tblInfo, args.IndexPartSpecifications)
-		}
+		_, err = checkPKColumns(tblInfo, args.IndexPartSpecifications, job.MultiSchemaInfo != nil)
 		if err != nil {
 			return nil, err
 		}
