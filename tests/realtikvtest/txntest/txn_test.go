@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
+	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/kv"
@@ -43,6 +44,7 @@ import (
 	"github.com/tikv/client-go/v2/tikv"
 	"github.com/tikv/client-go/v2/tikvrpc"
 	"github.com/tikv/client-go/v2/txnkv/txnlock"
+	rmclient "github.com/tikv/pd/client/resource_group/controller"
 )
 
 func TestInTxnPSProtoPointGet(t *testing.T) {
@@ -1136,12 +1138,15 @@ func TestIssue62775(t *testing.T) {
 }
 
 func TestAutocommitWriteRunawayLockCleanup(t *testing.T) {
-	defer config.RestoreFunc()()
+	t.Cleanup(config.RestoreFunc())
 	config.UpdateGlobal(func(conf *config.Config) {
 		conf.PessimisticTxn.PessimisticAutoCommit.Store(true)
 	})
 	store := realtikvtest.CreateMockStoreAndSetup(t)
 	tk := testkit.NewTestKit(t, store)
+	if domain.GetDomain(tk.Session()).GetRUVersion() != rmclient.RUVersionV1 {
+		t.Skip("pre-commit write RU estimation requires RU v1")
+	}
 	tk.MustExec("use test")
 	tk.MustExec("create table runaway_lock (id int primary key, v mediumblob, k int, key(k))")
 	defer tk.MustExec("drop table runaway_lock")

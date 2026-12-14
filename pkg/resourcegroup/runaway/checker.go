@@ -200,6 +200,20 @@ func (r *Checker) checkSwitchGroupName(groupName string) string {
 	return groupName
 }
 
+func (r *Checker) setCopDeadline(req *tikvrpc.Request, now time.Time) {
+	if r.settings == nil || r.settings.Action != rmpb.RunawayAction_Kill || r.deadline.IsZero() {
+		return
+	}
+	remaining := r.deadline.Sub(now)
+	if remaining > 0 && remaining < tikv.ReadTimeoutMedium {
+		// Zero means no deadline to client-go. Keep any tighter request limit.
+		ms := uint64(max(1, remaining.Milliseconds()))
+		if req.MaxExecutionDurationMs == 0 || ms < req.MaxExecutionDurationMs {
+			req.MaxExecutionDurationMs = ms
+		}
+	}
+}
+
 // BeforeCopRequest checks runaway and modifies the request if necessary before sending coprocessor request.
 func (r *Checker) BeforeCopRequest(req *tikvrpc.Request) error {
 	if r == nil {
@@ -217,13 +231,7 @@ func (r *Checker) BeforeCopRequest(req *tikvrpc.Request) error {
 		exceedCause := r.exceedsThresholds(now, nil, 0)
 		// Only set timeout when the query has not been marked as runaway yet.
 		if !r.isMarkedByIdentifyInRunawaySettings() && len(exceedCause) == 0 {
-			if r.settings.Action == rmpb.RunawayAction_Kill {
-				until := r.deadline.Sub(now)
-				// if the execution time is close to the threshold, set a timeout
-				if !r.deadline.IsZero() && until < tikv.ReadTimeoutMedium {
-					req.Context.MaxExecutionDurationMs = uint64(until.Milliseconds())
-				}
-			}
+			r.setCopDeadline(req, now)
 			return nil
 		}
 		// Try to mark the query as runaway, it's safe to call this method concurrently.
@@ -303,12 +311,15 @@ func (r *Checker) markQuarantine(now *time.Time, exceedCause string) {
 }
 
 func (r *Checker) markRunawayByIdentifyInRunawaySettings(now *time.Time, exceedCause string) {
-	swapped := r.markedByIdentifyInRunawaySettings.CompareAndSwap(false, true)
-	if swapped {
-		r.markRunaway("identify", r.settings.Action, r.settings.SwitchGroupName, now, exceedCause)
-		if !r.markedByQueryWatchRule {
-			r.markQuarantine(now, exceedCause)
-		}
+	if r.markedByIdentifyInRunawaySettings.CompareAndSwap(false, true) {
+		r.recordIdentification(now, exceedCause)
+	}
+}
+
+func (r *Checker) recordIdentification(now *time.Time, exceedCause string) {
+	r.markRunaway("identify", r.settings.Action, r.settings.SwitchGroupName, now, exceedCause)
+	if !r.markedByQueryWatchRule {
+		r.markQuarantine(now, exceedCause)
 	}
 }
 
@@ -353,6 +364,10 @@ func (r *Checker) getConvictIdentifiers() []string {
 	return []string{r.originalSQL, r.sqlDigest, r.planDigest}
 }
 
+func isCopDeadlineError(err error) bool {
+	return err != nil && strings.HasPrefix(err.Error(), "Coprocessor task terminated due to exceeding the deadline")
+}
+
 // CheckThresholds checks error after receiving coprocessor response.
 func (r *Checker) CheckThresholds(ruDetail *util.RUDetails, processKeys int64, err error) error {
 	if r == nil {
@@ -378,7 +393,7 @@ func (r *Checker) CheckThresholds(ruDetail *util.RUDetails, processKeys int64, e
 
 	checkTime, now := NullTime, time.Now()
 	// decide whether to check the time.
-	if err != nil && strings.HasPrefix(err.Error(), "Coprocessor task terminated due to exceeding the deadline") {
+	if isCopDeadlineError(err) {
 		checkTime = now
 	}
 	failpoint.InjectCall("mockRunawayCheckTime", r.resourceGroupName, r.deadline, &checkTime)

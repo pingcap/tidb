@@ -97,6 +97,10 @@ func setWatchOption(ctx context.Context,
 				_, digest := parser.NormalizeDigest(sql)
 				record.WatchText = digest.String()
 			case ast.WatchPlan:
+				vars := newSctx.GetSessionVars()
+				previousDB := vars.CurrentDB
+				vars.CurrentDB = sctx.GetSessionVars().CurrentDB
+				defer func() { vars.CurrentDB = previousDB }()
 				sqlExecutor := newSctx.GetSQLExecutor()
 				ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnOthers)
 				rs, err := sqlExecutor.ExecuteInternal(ctx, fmt.Sprintf("explain %s", sql))
@@ -108,7 +112,7 @@ func setWatchOption(ctx context.Context,
 						return err
 					}
 				}
-				_, digest := newSctx.GetSessionVars().StmtCtx.GetPlanDigest()
+				_, digest := vars.StmtCtx.GetPlanDigest()
 				if digest == nil || digest.String() == "" {
 					return errors.Errorf("no plan digest")
 				}
@@ -187,6 +191,7 @@ func (e *AddExecutor) Next(ctx context.Context, req *chunk.Chunk) error {
 	if err != nil {
 		return err
 	}
+	defer e.ReleaseSysSession(kv.WithInternalSourceType(ctx, kv.InternalTxnOthers), newSctx)
 	record, err := fromQueryWatchOptionList(ctx, e.Ctx(), newSctx, e.QueryWatchOptionList)
 	if err != nil {
 		return err

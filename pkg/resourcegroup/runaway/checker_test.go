@@ -16,6 +16,7 @@ package runaway
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,6 +24,7 @@ import (
 	"time"
 
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
+	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/tikvrpc"
@@ -430,6 +432,31 @@ func TestWriteRunawayCommitAdmission(t *testing.T) {
 		}
 		require.Equal(t, 60.0, w.RUDetails.WRU())
 	}
+	t.Run("cop deadline during write execution", func(t *testing.T) {
+		w := makeChecker(rmpb.RunawayAction_Kill)
+		w.deadline = time.Now().Add(5 * time.Second)
+		req := &tikvrpc.Request{}
+		require.NoError(t, w.BeforeCopRequest(req))
+		require.Positive(t, req.MaxExecutionDurationMs)
+		require.LessOrEqual(t, req.MaxExecutionDurationMs, uint64(5000))
+		req.MaxExecutionDurationMs = 100
+		require.NoError(t, w.BeforeCopRequest(req))
+		require.EqualValues(t, 100, req.MaxExecutionDurationMs)
+
+		deadlineErr := errors.New("Coprocessor task terminated due to exceeding the deadline")
+		require.ErrorIs(t, w.CheckThresholds(nil, 0, deadlineErr), deadlineErr)
+		w.deadline = time.Now().Add(-time.Second)
+		require.True(t, exeerrors.ErrResourceGroupQueryRunawayInterrupted.Equal(w.CheckThresholds(nil, 0, deadlineErr)))
+		otherErr := errors.New("storage error")
+		require.ErrorIs(t, w.CheckThresholds(nil, 0, otherErr), otherErr)
+
+		w = makeChecker(rmpb.RunawayAction_Kill)
+		require.NoError(t, w.BeforeCommit(transaction.CommitCost{}))
+		w.deadline = time.Now().Add(5 * time.Second)
+		req = &tikvrpc.Request{}
+		require.NoError(t, w.BeforeCopRequest(req))
+		require.Zero(t, req.MaxExecutionDurationMs)
+	})
 	t.Run("dry run watch with a kill rule", func(t *testing.T) {
 		w := makeChecker(rmpb.RunawayAction_Kill)
 		w.markRunawayByQueryWatchRule(rmpb.RunawayAction_DryRun, "", "")

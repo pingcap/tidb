@@ -127,18 +127,19 @@ func (w *WriteChecker) observe(remaining float64) {
 	}
 	if cause != "" {
 		w.mu.Lock()
-		if w.finished.Load() || w.cause != "" {
+		// Publish the action with the cause before releasing the admission lock.
+		if w.finished.Load() || !w.markedByIdentifyInRunawaySettings.CompareAndSwap(false, true) {
 			w.mu.Unlock()
 			return
 		}
 		w.cause = cause
 		w.mu.Unlock()
-		w.markRunawayByIdentifyInRunawaySettings(&now, cause)
+		w.recordIdentification(&now, cause)
 	}
 }
 
 func (w *WriteChecker) killErrorLocked() error {
-	if (w.cause != "" || w.isMarkedByIdentifyInRunawaySettings()) && w.settings != nil && w.settings.Action == rmpb.RunawayAction_Kill {
+	if w.isMarkedByIdentifyInRunawaySettings() && w.settings.Action == rmpb.RunawayAction_Kill {
 		cause := w.cause
 		if cause == "" {
 			cause = "threshold exceeded on an earlier attempt"
@@ -200,20 +201,30 @@ func (w *WriteChecker) BeforeCopRequest(req *tikvrpc.Request) error {
 	if priority != 0 {
 		req.ResourceControlContext.OverridePriority = priority
 	}
-	return w.executionError()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.protected || w.finished.Load() {
+		return nil
+	}
+	w.setCopDeadline(req, time.Now())
+	return w.killErrorLocked()
 }
 
 // CheckThresholds consumes only Cop's processed-key delta. RUDetails is cumulative.
 func (w *WriteChecker) CheckThresholds(_ *util.RUDetails, keys int64, err error) error {
 	atomic.AddInt64(&w.totalProcessedKeys, keys)
 	w.observe(0)
-	if err != nil {
+	if err != nil && !isCopDeadlineError(err) {
 		return err
 	}
-	return w.executionError()
+	if killErr := w.ExecutionError(); killErr != nil {
+		return killErr
+	}
+	return err
 }
 
-func (w *WriteChecker) executionError() error {
+// ExecutionError returns a runaway kill only while the attempt is cancellable.
+func (w *WriteChecker) ExecutionError() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.protected || w.finished.Load() {

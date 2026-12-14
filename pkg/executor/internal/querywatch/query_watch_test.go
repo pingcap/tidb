@@ -25,9 +25,11 @@ import (
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	mysql "github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/stretchr/testify/require"
 )
 
@@ -222,6 +224,7 @@ func TestQueryWatchIssue56897(t *testing.T) {
 }
 
 func TestAutocommitWriteRunaway(t *testing.T) {
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/resourcegroup/runaway/FastRunawayGC", "return(1)")
 	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
 	tk.MustExec("use test")
 	tk.MustExec("create table watched (id int)")
@@ -267,7 +270,7 @@ func TestAutocommitWriteRunaway(t *testing.T) {
 	tk.MustExec("commit")
 	tk.MustQuery("select id from watched order by id").Check(testkit.Rows("4", "5", "7"))
 	tk.MustExec("set autocommit=1")
-	tk.MustQuery("query watch add action dryrun sql text plan to 'select * from test.watched'")
+	tk.MustQuery("query watch add action dryrun sql text plan to 'select * from watched'")
 	if kerneltype.IsClassic() {
 		tk.MustExec("create resource group runaway_bulk_rg ru_per_sec=10000 query_limit=(ru=10 action=kill)")
 		tk.MustExec("create table bulk_watched (id int primary key, v blob)")
@@ -276,6 +279,14 @@ func TestAutocommitWriteRunaway(t *testing.T) {
 		tk.MustGetErrCode("insert into bulk_watched values (1, repeat('a', 60000))", mysql.ErrResourceGroupQueryRunawayInterrupted)
 		tk.MustExec("insert into bulk_watched values (2, 'a')")
 		tk.MustExec("set tidb_batch_commit=off")
+		tk.MustExec("create resource group runaway_switch_rg ru_per_sec=10000 query_limit=(ru=10 action=switch_group(default))")
+		tk.MustExec("set resource group runaway_switch_rg")
+		sql := "update bulk_watched set v=repeat('private', 8000) where id=2"
+		tk.MustExec(sql)
+		normalized, _ := parser.NormalizeDigest(sql)
+		tk.EventuallyMustQueryAndCheck("select match_type, action, sample_sql from mysql.tidb_runaway_queries where resource_group_name='runaway_switch_rg'", nil,
+			testkit.RowsWithSep("|", "identify|switchgroup(default)|"+normalized), 10*time.Second, 100*time.Millisecond)
+		tk.MustExec("set resource group runaway_bulk_rg")
 		tk.MustExec("set tidb_dml_type='bulk'")
 		tk.MustExec("set tidb_constraint_check_in_place=on")
 		tk.MustGetErrCode("insert into bulk_watched values (3, repeat('a', 60000))", mysql.ErrResourceGroupQueryRunawayInterrupted)

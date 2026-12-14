@@ -68,6 +68,7 @@ go_test(
         "//pkg/planner/core/resolve",
         "//pkg/types",
         "//pkg/util/chunk",
+        "//pkg/util/dbterror/exeerrors",
         "//pkg/util/mock",
         "//pkg/util/sqlexec",
         "@com_github_ngaut_pools//:pools",

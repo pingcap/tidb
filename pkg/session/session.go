@@ -575,6 +575,9 @@ func (s *session) doCommit(ctx context.Context) error {
 				s.RollbackTxn(context.WithoutCancel(ctx))
 			}
 		}()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
 	// check if the cluster is read-only
 	if !s.sessionVars.InRestrictedSQL && (vardef.RestrictedReadOnly.Load() || vardef.VarTiDBSuperReadOnly.Load()) {
@@ -619,7 +622,7 @@ func (s *session) doCommit(ctx context.Context) error {
 		return err
 	}
 
-	err = s.commitTxnWithTemporaryData(tikvutil.SetSessionID(ctx, sessVars.ConnectionID), w)
+	err = s.commitTxnWithTemporaryData(tikvutil.SetSessionID(ctx, sessVars.ConnectionID), &s.txn)
 	if err != nil {
 		err = s.handleAssertionFailure(ctx, err)
 	}
@@ -731,18 +734,7 @@ func (s *session) handleAssertionFailure(ctx context.Context, err error) error {
 	return newErr
 }
 
-func (s *session) commitTxnWithTemporaryData(ctx context.Context, w kv.WriteRunawayPolicy) error {
-	commit := func() error {
-		if err := s.txn.Commit(ctx); err != nil {
-			return err
-		}
-		// With no remote mutations, client-go returns without admission or a commit TS.
-		// Check the local write before publishing any staged temporary-table data.
-		if w != nil && s.txn.lastCommitTS == 0 {
-			return w.BeforeCommit(transaction.CommitCost{})
-		}
-		return nil
-	}
+func (s *session) commitTxnWithTemporaryData(ctx context.Context, txn kv.Transaction) error {
 	sessVars := s.sessionVars
 	txnTempTables := sessVars.TxnCtx.TemporaryTables
 	if len(txnTempTables) == 0 {
@@ -750,7 +742,7 @@ func (s *session) commitTxnWithTemporaryData(ctx context.Context, w kv.WriteRuna
 			ms := v.(int)
 			time.Sleep(time.Millisecond * time.Duration(ms))
 		})
-		return commit()
+		return txn.Commit(ctx)
 	}
 
 	sessionData := sessVars.TemporaryTableData
@@ -821,7 +813,7 @@ func (s *session) commitTxnWithTemporaryData(ctx context.Context, w kv.WriteRuna
 		}
 	}
 
-	err := commit()
+	err := txn.Commit(ctx)
 	if err != nil {
 		return err
 	}

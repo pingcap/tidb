@@ -874,7 +874,9 @@ func NormalizeStmtCancellationError(sessVars *variable.SessionVars, err error) e
 	if err == nil || terror.ErrResultUndetermined.Equal(err) {
 		return err
 	}
-	if sessVars.SQLKiller.GetKillSignal() == sqlkiller.UnspecifiedKillSignal {
+	hasSignal := sessVars.SQLKiller.GetKillSignal() != sqlkiller.UnspecifiedKillSignal
+	w, _ := sessVars.StmtCtx.RunawayChecker.(*runaway.WriteChecker)
+	if !hasSignal && w == nil {
 		return err
 	}
 	cause := errors.Cause(err)
@@ -883,8 +885,17 @@ func NormalizeStmtCancellationError(sessVars *variable.SessionVars, err error) e
 		code != codes.Canceled && code != codes.DeadlineExceeded {
 		return err
 	}
-	if killErr := sessVars.SQLKiller.HandleSignal(); killErr != nil {
-		return killErr
+	if hasSignal {
+		if killErr := sessVars.SQLKiller.HandleSignal(); killErr != nil {
+			return killErr
+		}
+	}
+	// Exec detaches trackers before autocommit, which can clear the session
+	// signal while the write attempt is still canceled.
+	if w != nil {
+		if killErr := w.ExecutionError(); killErr != nil {
+			return killErr
+		}
 	}
 	return err
 }
