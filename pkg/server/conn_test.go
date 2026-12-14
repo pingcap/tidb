@@ -3435,6 +3435,12 @@ func TestAuthShaFastAuthRefusedLogins(t *testing.T) {
 	require.Error(t, login(newConn("sha2locked", nil), "wrong"))
 	require.EqualValues(t, fastAuthFail, reply("sha2locked"))
 
+	// Once PASSWORD_LOCK_TIME has passed the login is not refused any more.
+	expired := time.Now().Add(-49 * time.Hour).Format(time.UnixDate)
+	tk.MustExec(`UPDATE mysql.user SET user_attributes = json_merge_patch(user_attributes, '{"Password_locking": {"auto_locked_last_changed": "` + expired + `"}}') WHERE user = 'sha2locked'`)
+	tk.MustExec("FLUSH PRIVILEGES")
+	require.EqualValues(t, fastAuthOk, reply("sha2locked"))
+
 	// An account at its connection limit.
 	limited := newConn("sha2limit", packetio.NewForTest(bufio.NewWriter(bytes.NewBuffer(nil))))
 	require.NoError(t, login(limited, "secret"))

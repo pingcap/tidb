@@ -373,8 +373,10 @@ func (p *UserPrivileges) VerifyCachingSha2FastAuth(ctx context.Context, authUser
 	// account is locked by FAILED_LOGIN_ATTEMPTS or its TLS requirement is not met.
 	// Answer like a cache miss there, or the reply would tell whether a guessed password
 	// is right for free.
-	if record.AutoAccountLocked {
-		return false
+	if p.IsAccountAutoLockEnabled(authUser, authHost) {
+		if _, err := p.VerifyAccountAutoLockInMemory(authUser, authHost); err != nil {
+			return false
+		}
 	}
 	if globalPriv := mysqlPriv.matchGlobalPriv(authUser, authHost); globalPriv != nil && !p.checkSSL(globalPriv, sessionVars.TLSConnectionState) {
 		return false
