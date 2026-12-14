@@ -20,7 +20,7 @@ use crate::interceptor::RpcInterceptorChain;
 use crate::interceptor::RpcInterceptorHandle;
 use crate::kv::{
     FlagsOp, GetOption, KeyFlags, LockContext, ReplicaReadAdjuster, ReplicaReadConfig,
-    ReturnedValue, ValueEntry, Variables, DEFAULT_VARIABLES, LOCK_ALWAYS_WAIT, LOCK_NO_WAIT,
+    ReturnedValue, ValueEntry, Variables, LOCK_ALWAYS_WAIT, LOCK_NO_WAIT,
 };
 use crate::oracle::ReadTimestampValidator;
 use crate::pd::PdClient;
@@ -786,7 +786,7 @@ struct CommitSettings {
 impl Default for CommitSettings {
     fn default() -> Self {
         Self {
-            variables: DEFAULT_VARIABLES.clone(),
+            variables: crate::kv::default_variables(),
             force_sync_log: false,
             causal_consistency: false,
             scope: crate::oracle::GLOBAL_TXN_SCOPE.to_owned(),
@@ -2348,7 +2348,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     async fn store_timestamp(&self) -> Result<Timestamp> {
         let mut bo = RetryBackoffer::new(crate::async_util::Cancellation::default(), TSO_MAX_BACKOFF);
         self.lock_resolver_context
-            .store_oracle
+            .store_oracle()
             .get_timestamp_with_retry(&self.rpc, &mut bo)
             .await
     }
@@ -6862,7 +6862,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         let start_ts = self.timestamp.clone();
         let region_backoff = self.options.retry_options.region_backoff.clone();
         let rpc = self.rpc.clone();
-        let store_oracle = self.lock_resolver_context.store_oracle.clone();
+        let store_oracle = self.lock_resolver_context.store_oracle().clone();
         let heartbeat_interval = match self.options.heartbeat_option {
             HeartbeatOption::NoHeartbeat => DEFAULT_HEARTBEAT_INTERVAL,
             HeartbeatOption::Managed => Duration::from_millis(managed_lock_ttl() / 2),
@@ -7902,7 +7902,7 @@ impl<PdC: PdClient> Committer<PdC> {
     /// client-go `c.store.GetTimestampWithRetry(bo, c.txn.GetScope())`.
     async fn store_timestamp_with_retry(&self, bo: &mut RetryBackoffer) -> Result<Timestamp> {
         self.lock_resolver_context
-            .store_oracle
+            .store_oracle()
             .get_timestamp_with_retry(&self.rpc, bo)
             .await
     }
@@ -20617,7 +20617,7 @@ mod tests {
         );
         let oracle = Arc::new(crate::oracle::oracles::MockOracle::new());
         oracle.disable();
-        transaction.lock_resolver_context.store_oracle.set(oracle.clone());
+        transaction.lock_resolver_context.store_oracle().set(oracle.clone());
         let recovered = Arc::clone(&oracle);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(200)).await;

@@ -765,7 +765,7 @@ async fn resolve_locks_with_context_body(
 impl<PdC: PdClient> ResolveLocksCall<'_, PdC> {
     /// client-go `oracle.UntilExpired(l.TxnID, ttl, global)`.
     fn until_expired(&self, l: &kvrpcpb::LockInfo, ttl: u64) -> i64 {
-        self.lr.ctx.store_oracle.until_expired(l.lock_version, ttl)
+        self.lr.ctx.shared.store_oracle.until_expired(l.lock_version, ttl)
     }
 
     /// client-go `resolveLocks`' `resolve` closure: the lock's transaction
@@ -785,7 +785,7 @@ impl<PdC: PdClient> ResolveLocksCall<'_, PdC> {
                     self.keyspace_name,
                 )
                 .await?;
-            let ttl_expired = self.lr.ctx.store_oracle.is_expired(l.lock_version, status.ttl);
+            let ttl_expired = self.lr.ctx.shared.store_oracle.is_expired(l.lock_version, status.ttl);
             let expired_async_commit_locks = status
                 .primary_lock
                 .as_ref()
@@ -893,7 +893,7 @@ impl<PdC: PdClient> ResolveLocksCall<'_, PdC> {
         let keyspace = self.keyspace;
         let keyspace_name = self.keyspace_name.map(ToOwned::to_owned);
         let (lock, status, lite) = (l.clone(), Arc::clone(status), self.lite);
-        let pool = self.lr.ctx.async_resolve_pool.clone();
+        let pool = self.lr.ctx.shared.async_resolve_pool.clone();
         pool.try_spawn(
             async move {
                 if let Err(error) = resolve_lock(
@@ -1600,6 +1600,7 @@ async fn check_all_secondaries<PdC: PdClient>(
             let _ = err_tx.send(e);
         };
         if let Err(resolve_fn) = ctx
+            .shared
             .async_resolve_pool
             .try_spawn(resolve_fn, "check_secondaries")
         {
@@ -1655,7 +1656,7 @@ fn try_async_resolve_async_resolve_data<PdC: PdClient>(
 ) -> bool {
     let async_ctx = ctx.for_async_cleanup(false);
     let (keyspace_name, lock) = (keyspace_name.map(ToOwned::to_owned), l.clone());
-    ctx.async_resolve_pool
+    ctx.shared.async_resolve_pool
         .try_spawn(
             async move {
                 if let Err(error) = resolve_async_resolve_data(
@@ -1733,6 +1734,7 @@ async fn resolve_async_resolve_data<PdC: PdClient>(
             let _ = result_tx.send(result);
         };
         if let Err(resolve_fn) = ctx
+            .shared
             .async_resolve_pool
             .try_spawn(resolve_fn, "resolve_async_commit_region")
         {
@@ -1776,7 +1778,7 @@ where
     F: Future<Output = Result<()>> + Send + 'static,
     B: FnOnce(ResolveLocksContext) -> F + Send + 'static,
 {
-    let pool = context.async_resolve_pool.clone();
+    let pool = context.shared.async_resolve_pool.clone();
     let (result_tx, result_rx) = oneshot::channel();
     let deferred = move |admitted| async move {
         let context = if admitted {
@@ -1894,12 +1896,23 @@ async fn resolve_lock_with_retry(
     }
 }
 
+/// client-go `LockResolver`'s store-wide state: one pointer every context a
+/// store hands out shares, so copying a context for a snapshot or a request
+/// touches one reference count, not one per member.
 #[derive(Clone)]
-pub struct ResolveLocksContext {
+struct LockResolverShared {
     // Record the status of each transaction.
     resolved: Arc<Mutex<ResolvedStatusCache>>,
     resolving: Arc<StdMutex<ResolvingLocks>>,
-    pub(crate) clean_regions: Arc<RwLock<HashMap<u64, HashSet<RegionVerId>>>>,
+    clean_regions: Arc<RwLock<HashMap<u64, HashSet<RegionVerId>>>>,
+    async_resolve_pool: AsyncResolveTaskPool,
+    /// client-go `lr.store.GetOracle()`: the store's oracle.
+    store_oracle: crate::oracle::StoreOracle,
+}
+
+#[derive(Clone)]
+pub struct ResolveLocksContext {
+    shared: Arc<LockResolverShared>,
     pub(crate) rpc_interceptor: Option<RpcInterceptorChain>,
     pub(crate) resource_group_name: Option<String>,
     pub(crate) request_source: String,
@@ -1910,17 +1923,18 @@ pub struct ResolveLocksContext {
     pub(crate) force_lite: bool,
     // Per-operation state; the store-owned context is cloned before attaching it.
     pub(crate) retry_owner: Option<Arc<Mutex<crate::retry::RetryBackoffer>>>,
-    async_resolve_pool: AsyncResolveTaskPool,
-    /// client-go `lr.store.GetOracle()`: the store's oracle.
-    pub(crate) store_oracle: crate::oracle::StoreOracle,
 }
 
 impl Default for ResolveLocksContext {
     fn default() -> Self {
         Self {
-            resolved: Arc::new(Mutex::new(ResolvedStatusCache::default())),
-            resolving: Arc::new(StdMutex::new(ResolvingLocks::default())),
-            clean_regions: Arc::new(RwLock::new(HashMap::new())),
+            shared: Arc::new(LockResolverShared {
+                resolved: Arc::new(Mutex::new(ResolvedStatusCache::default())),
+                resolving: Arc::new(StdMutex::new(ResolvingLocks::default())),
+                clean_regions: Arc::new(RwLock::new(HashMap::new())),
+                async_resolve_pool: AsyncResolveTaskPool::new(ASYNC_READ_RESOLVE_LOCKS.clone()),
+                store_oracle: crate::oracle::StoreOracle::default(),
+            }),
             rpc_interceptor: None,
             resource_group_name: None,
             resource_control: None,
@@ -1930,8 +1944,6 @@ impl Default for ResolveLocksContext {
             pessimistic_region_resolve: false,
             force_lite: false,
             retry_owner: None,
-            async_resolve_pool: AsyncResolveTaskPool::new(ASYNC_READ_RESOLVE_LOCKS.clone()),
-            store_oracle: crate::oracle::StoreOracle::default(),
         }
     }
 }
@@ -2007,9 +2019,20 @@ impl Default for ResolveLocksOptions {
 }
 
 impl ResolveLocksContext {
+    /// client-go `lr.store.GetOracle()`: the store's oracle.
+    pub(crate) fn store_oracle(&self) -> &crate::oracle::StoreOracle {
+        &self.shared.store_oracle
+    }
+
+    /// Installs the store's oracle in this context (and the copies made from
+    /// it afterwards).
+    pub(crate) fn set_store_oracle(&mut self, store_oracle: crate::oracle::StoreOracle) {
+        Arc::make_mut(&mut self.shared).store_oracle = store_oracle;
+    }
+
     // The client closes this shared owner before retiring its transport.
     pub(crate) fn background_cancellation(&self) -> Cancellation {
-        self.async_resolve_pool.inner.cancellation.child()
+        self.shared.async_resolve_pool.inner.cancellation.child()
     }
 
     fn for_async_cleanup(&self, preserve_request_source: bool) -> Self {
@@ -2020,7 +2043,7 @@ impl ResolveLocksContext {
                 String::new()
             },
             retry_owner: Some(Arc::new(Mutex::new(crate::retry::RetryBackoffer::new(
-                self.async_resolve_pool.inner.cancellation.clone(),
+                self.shared.async_resolve_pool.inner.cancellation.clone(),
                 40_000,
             )))),
             rpc_interceptor: None,
@@ -2034,7 +2057,8 @@ impl ResolveLocksContext {
     /// Configures cleanup concurrency before sharing this context with transactions.
     /// Zero uses inline cleanup without closing the client-owned lifetime.
     pub fn set_async_resolve_pool_size(&mut self, size: usize) {
-        self.async_resolve_pool = AsyncResolveTaskPool::new(Arc::new(Semaphore::new(size)));
+        Arc::make_mut(&mut self.shared).async_resolve_pool =
+            AsyncResolveTaskPool::new(Arc::new(Semaphore::new(size)));
     }
 
     /// Cancel and join every detached cleanup owned by this resolver.
@@ -2043,11 +2067,11 @@ impl ResolveLocksContext {
     /// which is the Rust ownership counterpart of `KVStore.Close` calling
     /// `LockResolver.Close` in client-go.
     pub async fn close(&self) {
-        self.async_resolve_pool.close().await;
+        self.shared.async_resolve_pool.close().await;
     }
 
     pub async fn get_resolved(&self, txn_id: u64) -> Option<Arc<TxnStatus>> {
-        self.resolved.lock().await.statuses.get(&txn_id).cloned()
+        self.shared.resolved.lock().await.statuses.get(&txn_id).cloned()
     }
 
     /// Record a source transaction beginning a lock-resolution attempt and
@@ -2065,7 +2089,7 @@ impl ResolveLocksContext {
         locks: &[kvrpcpb::LockInfo],
         caller_start_ts: u64,
     ) -> usize {
-        let mut resolving = self.resolving.lock().unwrap();
+        let mut resolving = self.shared.resolving.lock().unwrap();
         let slots = resolving.locks.entry(caller_start_ts).or_default();
         let token = slots.len();
         slots.push(Some(locks.to_vec()));
@@ -2089,7 +2113,7 @@ impl ResolveLocksContext {
         caller_start_ts: u64,
         token: usize,
     ) {
-        let mut resolving = self.resolving.lock().unwrap();
+        let mut resolving = self.shared.resolving.lock().unwrap();
         let slot = resolving
             .locks
             .get_mut(&caller_start_ts)
@@ -2105,7 +2129,7 @@ impl ResolveLocksContext {
     }
 
     pub(crate) fn resolving_locks_done_sync(&self, caller_start_ts: u64, token: usize) {
-        let mut resolving = self.resolving.lock().unwrap();
+        let mut resolving = self.shared.resolving.lock().unwrap();
         let slot = resolving
             .locks
             .get_mut(&caller_start_ts)
@@ -2128,7 +2152,7 @@ impl ResolveLocksContext {
     /// Snapshot every currently active resolving lock in source insertion
     /// order, omitting completed slots.
     pub async fn resolving_locks(&self) -> Vec<ResolvingLock> {
-        let resolving = self.resolving.lock().unwrap();
+        let resolving = self.shared.resolving.lock().unwrap();
         resolving
             .locks
             .iter()
@@ -2151,7 +2175,7 @@ impl ResolveLocksContext {
             txn_status.status_cacheable(),
             "only determined transaction statuses may enter the resolved cache"
         );
-        let mut cache = self.resolved.lock().await;
+        let mut cache = self.shared.resolved.lock().await;
         if let Some(existing) = cache.statuses.get(&txn_id) {
             assert!(
                 existing.has_same_determined_status(&txn_status),
@@ -2171,7 +2195,7 @@ impl ResolveLocksContext {
     }
 
     pub async fn is_region_cleaned(&self, txn_id: u64, region: &RegionVerId) -> bool {
-        self.clean_regions
+        self.shared.clean_regions
             .read()
             .await
             .get(&txn_id)
@@ -2180,7 +2204,7 @@ impl ResolveLocksContext {
     }
 
     pub async fn save_cleaned_region(&mut self, txn_id: u64, region: RegionVerId) {
-        self.clean_regions
+        self.shared.clean_regions
             .write()
             .await
             .entry(txn_id)
@@ -2836,6 +2860,7 @@ impl LockResolver {
             u64::MAX
         } else {
             self.ctx
+                .shared
                 .store_oracle
                 .get_low_resolution_timestamp(&pd_client)
                 .await?
@@ -2877,6 +2902,7 @@ impl LockResolver {
                     }
                     if self
                         .ctx
+                        .shared
                         .store_oracle
                         .until_expired(lock.lock_version, lock.lock_ttl)
                         <= 0
@@ -3062,6 +3088,32 @@ mod tests {
             LockResolver::new(ResolveLocksContext::default()).with_request_context(&context);
         assert_eq!(resolver.ctx.request_source, "internal_others");
         assert_eq!(resolver.ctx.resource_group_name, None);
+    }
+
+    /// client-go hands every reader the store's one `LockResolver`: a copy
+    /// of a context sees what the store's resolver recorded through another
+    /// copy (resolved statuses, cleaned regions), while resizing the cleanup
+    /// pool of one copy leaves the copies made before it alone.
+    #[tokio::test]
+    async fn a_context_copy_shares_the_store_wide_resolver_state() {
+        let store = ResolveLocksContext::default();
+        let mut copy = store.clone();
+        copy.save_resolved(7, Arc::new(TxnStatus { commit_ts: 9, ..Default::default() })).await;
+        assert_eq!(store.get_resolved(7).await.map(|status| status.commit_ts), Some(9));
+        let region = RegionVerId { id: 1, conf_ver: 1, ver: 1 };
+        copy.save_cleaned_region(7, region.clone()).await;
+        assert!(store.is_region_cleaned(7, &region).await);
+        copy.set_async_resolve_pool_size(0);
+        assert!(!Arc::ptr_eq(
+            &store.shared.async_resolve_pool.inner,
+            &copy.shared.async_resolve_pool.inner
+        ));
+        assert!(Arc::ptr_eq(&store.shared.resolved, &copy.shared.resolved));
+        let later = copy.clone();
+        assert!(Arc::ptr_eq(
+            &later.shared.async_resolve_pool.inner,
+            &copy.shared.async_resolve_pool.inner
+        ));
     }
 
     #[tokio::test]
@@ -3432,7 +3484,7 @@ mod tests {
         )));
         pd.set_timestamp_sequence([]);
         let context = ResolveLocksContext::default();
-        context.store_oracle.set(oracle.clone());
+        context.store_oracle().set(oracle.clone());
         let owner = Arc::new(Mutex::new(crate::retry::RetryBackoffer::new(
             Cancellation::default(),
             10,
@@ -4649,7 +4701,7 @@ mod tests {
         assert_eq!(ASYNC_RESOLVE_LOCK_SEMAPHORE_LIMIT, 10_000);
         let default_context = ResolveLocksContext::default();
         assert!(Arc::ptr_eq(
-            &default_context.async_resolve_pool.inner.semaphore,
+            &default_context.shared.async_resolve_pool.inner.semaphore,
             &ASYNC_READ_RESOLVE_LOCKS,
         ));
         const TEST_TASK_KIND: &str = "source_pool_test";
@@ -5696,7 +5748,7 @@ mod ownership_regressions {
             }
             received.await.unwrap();
             tokio::time::timeout(Duration::from_secs(1), async {
-                while context.async_resolve_pool.active() != 0 {
+                while context.shared.async_resolve_pool.active() != 0 {
                     tokio::task::yield_now().await;
                 }
             })
@@ -5816,11 +5868,11 @@ mod ownership_regressions {
         let owner = Arc::new(Mutex::new(budget));
         let pool =
             AsyncResolveTaskPool::new(Arc::new(Semaphore::new(if admitted { 2 } else { 0 })));
-        let context = ResolveLocksContext {
-            async_resolve_pool: pool.clone(),
+        let mut context = ResolveLocksContext {
             retry_owner: Some(owner.clone()),
             ..Default::default()
         };
+        Arc::make_mut(&mut context.shared).async_resolve_pool = pool.clone();
         let lock = kvrpcpb::LockInfo {
             key: vec![1],
             primary_lock: vec![2],

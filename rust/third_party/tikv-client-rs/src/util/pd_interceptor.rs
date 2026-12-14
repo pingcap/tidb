@@ -59,31 +59,29 @@ where
 {
     type KvClient = C::KvClient;
 
-    async fn map_region_to_store(self: Arc<Self>, region: RegionWithLeader) -> Result<RegionStore> {
-        self.inner.clone().map_region_to_store(region).await
+    async fn map_region_to_store(&self, region: RegionWithLeader) -> Result<RegionStore> {
+        self.inner.map_region_to_store(region).await
     }
 
     async fn map_region_to_store_with_replica(
-        self: Arc<Self>,
+        &self,
         region: RegionWithLeader,
         config: ReplicaReadConfig,
         selector_state: ReplicaSelectorState,
         is_read_request: bool,
     ) -> Result<RegionStore> {
         self.inner
-            .clone()
             .map_region_to_store_with_replica(region, config, selector_state, is_read_request)
             .await
     }
 
     async fn map_region_to_tiflash_store(
-        self: Arc<Self>,
+        &self,
         region: RegionWithLeader,
         load_balance: bool,
         labels: &[metapb::StoreLabel],
     ) -> Result<RegionStore> {
         self.inner
-            .clone()
             .map_region_to_tiflash_store(region, load_balance, labels)
             .await
     }

@@ -1534,7 +1534,7 @@ where
     // backoff instead of moving them through every layer.
     #[allow(clippy::too_many_arguments)]
     async fn single_plan_handler(
-        pd_client: Arc<PdC>,
+        pd_client: &Arc<PdC>,
         current_plan: &mut P,
         backoff: &mut R,
         permits: Option<&Arc<Semaphore>>,
@@ -1545,7 +1545,7 @@ where
         snapshot_async_batch_get: bool,
         relocated_from: Option<crate::region::RegionVerId>,
     ) -> Result<<Self as Plan>::Result> {
-        let mut shards = current_plan.take_shards(&pd_client).collect::<Vec<_>>().await;
+        let mut shards = current_plan.take_shards(pd_client).collect::<Vec<_>>().await;
         // client-go `doActionOnGroupMutations` on the request's grouping. A
         // region error's `batch.relocate` retries a batch whose first key
         // stays in the same region in place, and otherwise runs the action on
@@ -1691,7 +1691,7 @@ where
                     crate::trace::inherit_client_spans(async move {
                         let mut backoff = backoff;
                         let result = Self::traced_single_shard_handler(
-                            pd_client,
+                            &pd_client,
                             &mut clone,
                             region,
                             &mut backoff,
@@ -1805,7 +1805,7 @@ where
 
     #[allow(clippy::too_many_arguments)]
     async fn traced_single_shard_handler(
-        pd_client: Arc<PdC>,
+        pd_client: &Arc<PdC>,
         plan: &mut P,
         region: RegionWithLeader,
         backoff: &mut R,
@@ -1826,7 +1826,7 @@ where
         let slot = Self::bo_span_slot(backoff, plan).await;
         let batch_region = region.ver_id();
         let shard = Self::single_shard_handler(
-            pd_client.clone(),
+            pd_client,
             plan,
             region,
             backoff,
@@ -1882,7 +1882,7 @@ where
     /// again, and only this cold path pays for the allocation.
     #[allow(clippy::too_many_arguments)]
     fn resplit<'a>(
-        pd_client: Arc<PdC>,
+        pd_client: &'a Arc<PdC>,
         plan: &'a mut P,
         backoff: &'a mut R,
         region_miss: Option<(RetryConfig, String, Error)>,
@@ -1926,7 +1926,7 @@ where
     /// region's selected replica, retrying on this region while the sender
     /// can, until a response or an outcome for the caller.
     async fn single_shard_handler(
-        pd_client: Arc<PdC>,
+        pd_client: &Arc<PdC>,
         plan: &mut P,
         mut region: RegionWithLeader,
         backoff: &mut R,
@@ -1935,7 +1935,7 @@ where
         loop {
             // Boxed: its state (about 4 KiB) would otherwise be part of, and
             // copied with, every future that awaits this handler.
-            match Box::pin(Self::send_req_once(&pd_client, plan, region, backoff, permits)).await {
+            match Box::pin(Self::send_req_once(pd_client, plan, region, backoff, permits)).await {
                 ControlFlow::Continue(retry_region) => region = retry_region,
                 ControlFlow::Break(outcome) => return outcome,
             }
@@ -1972,7 +1972,6 @@ where
         let replica_selector_state = plan.replica_selector_state();
         let is_read_request = plan.is_read_request();
         let region_store = match pd_client
-            .clone()
             .map_region_to_store_with_replica(
                 region,
                 replica_read_config,
@@ -3022,7 +3021,7 @@ where
             let result = crate::trace::with_bo_span_slot(
                 slot,
                 Self::single_plan_handler(
-                    self.pd_client.clone(),
+                    &self.pd_client,
                     &mut self.inner,
                     &mut self.backoff,
                     None,
@@ -3911,7 +3910,6 @@ impl<P: Plan + Shardable, PdC: PdClient> ResolveLock<P, PdC> {
             let ver_id = region.ver_id();
             let store = match self
                 .pd_client
-                .clone()
                 .map_region_to_store_with_replica(
                     region,
                     self.inner.replica_read_config(),
@@ -6595,10 +6593,10 @@ mod test {
     impl Shardable for TwoShardPlan {
         type Shard = ();
 
-        fn shards(
+        fn shards<'a>(
             &self,
-            _: &Arc<impl crate::pd::PdClient>,
-        ) -> BoxStream<'static, crate::Result<(Self::Shard, RegionWithLeader)>> {
+            _: &'a Arc<impl crate::pd::PdClient>,
+        ) -> BoxStream<'a, crate::Result<(Self::Shard, RegionWithLeader)>> {
             Box::pin(stream::iter(vec![
                 Ok(((), MockPdClient::region1())),
                 Ok(((), MockPdClient::region2())),
@@ -6615,10 +6613,10 @@ mod test {
     impl Shardable for CancellationProbePlan {
         type Shard = bool;
 
-        fn shards(
+        fn shards<'a>(
             &self,
-            _: &Arc<impl crate::pd::PdClient>,
-        ) -> BoxStream<'static, crate::Result<(Self::Shard, RegionWithLeader)>> {
+            _: &'a Arc<impl crate::pd::PdClient>,
+        ) -> BoxStream<'a, crate::Result<(Self::Shard, RegionWithLeader)>> {
             Box::pin(stream::iter(vec![
                 Ok((true, MockPdClient::region1())),
                 Ok((false, MockPdClient::region2())),
@@ -6646,10 +6644,10 @@ mod test {
     impl Shardable for ErrPlan {
         type Shard = ();
 
-        fn shards(
+        fn shards<'a>(
             &self,
-            _: &Arc<impl crate::pd::PdClient>,
-        ) -> BoxStream<'static, crate::Result<(Self::Shard, RegionWithLeader)>> {
+            _: &'a Arc<impl crate::pd::PdClient>,
+        ) -> BoxStream<'a, crate::Result<(Self::Shard, RegionWithLeader)>> {
             Box::pin(stream::iter(1..=3).map(|_| Err(Error::Unimplemented))).boxed()
         }
 
@@ -6677,10 +6675,10 @@ mod test {
     impl Shardable for ConfigurableTimeoutPlan {
         type Shard = ();
 
-        fn shards(
+        fn shards<'a>(
             &self,
-            _: &Arc<impl crate::pd::PdClient>,
-        ) -> BoxStream<'static, crate::Result<(Self::Shard, RegionWithLeader)>> {
+            _: &'a Arc<impl crate::pd::PdClient>,
+        ) -> BoxStream<'a, crate::Result<(Self::Shard, RegionWithLeader)>> {
             Box::pin(stream::empty())
         }
 
@@ -6975,10 +6973,10 @@ mod test {
     impl Shardable for RunOnceCountingPlan {
         type Shard = ();
 
-        fn shards(
+        fn shards<'a>(
             &self,
-            _: &Arc<impl crate::pd::PdClient>,
-        ) -> BoxStream<'static, crate::Result<(Self::Shard, RegionWithLeader)>> {
+            _: &'a Arc<impl crate::pd::PdClient>,
+        ) -> BoxStream<'a, crate::Result<(Self::Shard, RegionWithLeader)>> {
             Box::pin(stream::iter(vec![Ok(((), MockPdClient::region1()))]))
         }
 
@@ -7027,10 +7025,10 @@ mod test {
     impl<const N: usize> Shardable for SizedPlan<N> {
         type Shard = ();
 
-        fn shards(
+        fn shards<'a>(
             &self,
-            _: &Arc<impl crate::pd::PdClient>,
-        ) -> BoxStream<'static, crate::Result<(Self::Shard, RegionWithLeader)>> {
+            _: &'a Arc<impl crate::pd::PdClient>,
+        ) -> BoxStream<'a, crate::Result<(Self::Shard, RegionWithLeader)>> {
             Box::pin(stream::iter(vec![Ok(((), MockPdClient::region1()))]))
         }
 
@@ -7105,10 +7103,10 @@ mod test {
     impl Shardable for CloneCountingPlan {
         type Shard = ();
 
-        fn shards(
+        fn shards<'a>(
             &self,
-            _: &Arc<impl crate::pd::PdClient>,
-        ) -> BoxStream<'static, crate::Result<(Self::Shard, RegionWithLeader)>> {
+            _: &'a Arc<impl crate::pd::PdClient>,
+        ) -> BoxStream<'a, crate::Result<(Self::Shard, RegionWithLeader)>> {
             Box::pin(stream::empty()).boxed()
         }
 

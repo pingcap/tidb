@@ -446,10 +446,10 @@ mod tests {
         type KvClient = crate::mock::MockKvClient;
 
         async fn map_region_to_store(
-            self: Arc<Self>,
+            &self,
             region: RegionWithLeader,
         ) -> Result<crate::store::RegionStore> {
-            self.inner.clone().map_region_to_store(region).await
+            self.inner.map_region_to_store(region).await
         }
 
         async fn region_for_key(&self, key: &crate::Key) -> Result<RegionWithLeader> {

@@ -401,21 +401,21 @@ impl Store {
 /// Maps keys to a stream of stores. `key_data` must be sorted in increasing order
 pub fn region_stream_for_keys<K, KOut, PdC>(
     key_data: impl Iterator<Item = K> + Send + Sync + 'static,
-    pd_client: Arc<PdC>,
-) -> BoxStream<'static, Result<(Vec<KOut>, RegionWithLeader)>>
+    pd_client: &PdC,
+) -> BoxStream<'_, Result<(Vec<KOut>, RegionWithLeader)>>
 where
     PdC: PdClient,
     K: AsRef<Key> + Into<KOut> + Send + Sync + 'static,
     KOut: Send + Sync + 'static,
 {
-    pd_client.clone().group_keys_by_region(key_data)
+    pd_client.group_keys_by_region(key_data)
 }
 
 #[allow(clippy::type_complexity)]
 pub fn region_stream_for_range<PdC: PdClient>(
     range: (Vec<u8>, Vec<u8>),
-    pd_client: Arc<PdC>,
-) -> BoxStream<'static, Result<((Vec<u8>, Vec<u8>), RegionWithLeader)>> {
+    pd_client: &PdC,
+) -> BoxStream<'_, Result<((Vec<u8>, Vec<u8>), RegionWithLeader)>> {
     let bnd_range = if range.1.is_empty() {
         BoundRange::range_from(range.0.clone().into())
     } else {
@@ -449,9 +449,9 @@ fn range_intersection(region_range: (Key, Key), range: (Key, Key)) -> (Key, Key)
 
 pub fn region_stream_for_ranges<PdC: PdClient>(
     ranges: Vec<kvrpcpb::KeyRange>,
-    pd_client: Arc<PdC>,
-) -> BoxStream<'static, Result<(Vec<kvrpcpb::KeyRange>, RegionWithLeader)>> {
-    pd_client.clone().group_ranges_by_region(ranges)
+    pd_client: &PdC,
+) -> BoxStream<'_, Result<(Vec<kvrpcpb::KeyRange>, RegionWithLeader)>> {
+    pd_client.group_ranges_by_region(ranges)
 }
 
 #[cfg(test)]

@@ -105,7 +105,8 @@ pub struct MockPdClient {
     #[new(default)]
     loaded_keyspaces: Arc<Mutex<Vec<String>>>,
     #[new(default)]
-    regions: Arc<Mutex<Option<Vec<RegionWithLeader>>>>,
+    /// Read-locked per lookup, as the client's region cache is.
+    regions: Arc<std::sync::RwLock<Option<Vec<RegionWithLeader>>>>,
     #[new(default)]
     split_region_keys: Arc<Mutex<Vec<Vec<Vec<u8>>>>>,
     #[new(default)]
@@ -175,7 +176,7 @@ impl MockPdClient {
 
     pub(crate) fn with_regions(regions: Vec<RegionWithLeader>) -> MockPdClient {
         let client = Self::default();
-        *client.regions.lock().unwrap() = Some(regions);
+        *client.regions.write().unwrap() = Some(regions);
         client
     }
 
@@ -184,13 +185,13 @@ impl MockPdClient {
         regions: Vec<RegionWithLeader>,
     ) -> MockPdClient {
         let client = Self::new(kv_client);
-        *client.regions.lock().unwrap() = Some(regions);
+        *client.regions.write().unwrap() = Some(regions);
         client
     }
 
     #[cfg(test)]
     pub(crate) fn replace_regions(&self, regions: Vec<RegionWithLeader>) {
-        *self.regions.lock().unwrap() = Some(regions);
+        *self.regions.write().unwrap() = Some(regions);
     }
 
     pub fn region1() -> RegionWithLeader {
@@ -301,12 +302,12 @@ impl MockPdClient {
 impl PdClient for MockPdClient {
     type KvClient = MockKvClient;
 
-    async fn map_region_to_store(self: Arc<Self>, region: RegionWithLeader) -> Result<RegionStore> {
+    async fn map_region_to_store(&self, region: RegionWithLeader) -> Result<RegionStore> {
         Ok(RegionStore::new(region, Arc::new(self.client.clone())))
     }
 
     async fn map_region_to_store_with_replica(
-        self: Arc<Self>,
+        &self,
         region: RegionWithLeader,
         config: crate::ReplicaReadConfig,
         _selector_state: crate::locate::ReplicaSelectorState,
@@ -337,7 +338,7 @@ impl PdClient for MockPdClient {
 
     async fn region_for_key(&self, key: &Key) -> Result<RegionWithLeader> {
         let bytes: &[_] = key.into();
-        if let Some(regions) = self.regions.lock().unwrap().as_ref() {
+        if let Some(regions) = self.regions.read().unwrap().as_ref() {
             return regions
                 .iter()
                 .find(|region| {
@@ -361,7 +362,7 @@ impl PdClient for MockPdClient {
 
     async fn region_for_end_key(&self, key: &Key) -> Result<RegionWithLeader> {
         let bytes: &[_] = key.into();
-        if let Some(regions) = self.regions.lock().unwrap().as_ref() {
+        if let Some(regions) = self.regions.read().unwrap().as_ref() {
             return regions
                 .iter()
                 .find(|region| {
@@ -383,7 +384,7 @@ impl PdClient for MockPdClient {
     }
 
     async fn region_for_id(&self, id: RegionId) -> Result<RegionWithLeader> {
-        if let Some(regions) = self.regions.lock().unwrap().as_ref() {
+        if let Some(regions) = self.regions.read().unwrap().as_ref() {
             return regions
                 .iter()
                 .find(|region| region.id() == id)

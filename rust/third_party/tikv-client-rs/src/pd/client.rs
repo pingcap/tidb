@@ -1,7 +1,7 @@
 // Copyright 2018 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -69,13 +69,13 @@ pub trait PdClient: Send + Sync + 'static {
     type KvClient: KvClient + Send + Sync + 'static;
 
     /// In transactional API, `region` is decoded (keys in raw format).
-    async fn map_region_to_store(self: Arc<Self>, region: RegionWithLeader) -> Result<RegionStore>;
+    async fn map_region_to_store(&self, region: RegionWithLeader) -> Result<RegionStore>;
 
     /// Resolves a region using the source replica-read policy. Custom clients
     /// retain ordinary leader routing until they implement cache-backed
     /// selection themselves.
     async fn map_region_to_store_with_replica(
-        self: Arc<Self>,
+        &self,
         region: RegionWithLeader,
         _config: ReplicaReadConfig,
         _selector_state: ReplicaSelectorState,
@@ -88,7 +88,7 @@ pub trait PdClient: Send + Sync + 'static {
     /// clients retain an explicit unsupported error until they provide their
     /// own cache/transport mapping.
     async fn map_region_to_tiflash_store(
-        self: Arc<Self>,
+        &self,
         _region: RegionWithLeader,
         _load_balance: bool,
         _labels: &[metapb::StoreLabel],
@@ -478,7 +478,7 @@ pub trait PdClient: Send + Sync + 'static {
         loop {
             let region = self.region_for_key(key).await?;
             let ver_id = region.ver_id();
-            match self.clone().map_region_to_store(region).await {
+            match self.map_region_to_store(region).await {
                 Err(crate::Error::EntryNotFoundInRegionCache)
                     if attempts < ROUTE_CACHE_MISS_RETRIES =>
                 {
@@ -495,7 +495,7 @@ pub trait PdClient: Send + Sync + 'static {
         loop {
             let region = self.region_for_id(id).await?;
             let ver_id = region.ver_id();
-            match self.clone().map_region_to_store(region).await {
+            match self.map_region_to_store(region).await {
                 Err(crate::Error::EntryNotFoundInRegionCache)
                     if attempts < ROUTE_CACHE_MISS_RETRIES =>
                 {
@@ -529,16 +529,16 @@ pub trait PdClient: Send + Sync + 'static {
     }
 
     fn group_keys_by_region<K, K2>(
-        self: Arc<Self>,
+        &self,
         keys: impl Iterator<Item = K> + Send + Sync + 'static,
-    ) -> BoxStream<'static, Result<(Vec<K2>, RegionWithLeader)>>
+    ) -> BoxStream<'_, Result<(Vec<K2>, RegionWithLeader)>>
     where
         K: AsRef<Key> + Into<K2> + Send + Sync + 'static,
         K2: Send + Sync + 'static,
     {
         let keys = keys.peekable();
         stream_fn(keys, move |mut keys| {
-            let this = self.clone();
+            let this = self;
             async move {
                 if let Some(key) = keys.next() {
                     let region = this.region_for_key(key.as_ref()).await?;
@@ -559,14 +559,11 @@ pub trait PdClient: Send + Sync + 'static {
     }
 
     /// Returns a Stream which iterates over the contexts for each region covered by range.
-    fn regions_for_range(
-        self: Arc<Self>,
-        range: BoundRange,
-    ) -> BoxStream<'static, Result<RegionWithLeader>> {
+    fn regions_for_range(&self, range: BoundRange) -> BoxStream<'_, Result<RegionWithLeader>> {
         let (start_key, end_key) = range.into_keys();
         stream_fn(Some(start_key), move |start_key| {
             let end_key = end_key.clone();
-            let this = self.clone();
+            let this = self;
             async move {
                 let start_key = match start_key {
                     None => return Ok(None),
@@ -590,12 +587,12 @@ pub trait PdClient: Send + Sync + 'static {
 
     /// Returns a Stream which iterates over the contexts for ranges in the same region.
     fn group_ranges_by_region(
-        self: Arc<Self>,
+        &self,
         mut ranges: Vec<kvrpcpb::KeyRange>,
-    ) -> BoxStream<'static, Result<(Vec<kvrpcpb::KeyRange>, RegionWithLeader)>> {
+    ) -> BoxStream<'_, Result<(Vec<kvrpcpb::KeyRange>, RegionWithLeader)>> {
         ranges.reverse();
         stream_fn(Some(ranges), move |ranges| {
-            let this = self.clone();
+            let this = self;
             async move {
                 let mut ranges = match ranges {
                     None => return Ok(None),
@@ -711,7 +708,7 @@ struct CachedKvClient<C> {
 
 struct StoreHealthFeedbackRequester<KvC: KvConnect + Clone + Send + Sync + 'static> {
     kv_connect: KvC,
-    kv_client_cache: Arc<std::sync::RwLock<HashMap<String, CachedKvClient<KvC::KvClient>>>>,
+    kv_client_cache: Arc<crossbeam_utils::sync::ShardedLock<HashMap<String, CachedKvClient<KvC::KvClient>>>>,
     kv_client_versions: Arc<std::sync::RwLock<HashMap<String, u64>>>,
     kv_client_lifecycle: Arc<Mutex<()>>,
     kv_client_closed: Arc<AtomicBool>,
@@ -721,7 +718,7 @@ struct StoreHealthFeedbackRequester<KvC: KvConnect + Clone + Send + Sync + 'stat
 /// client-go `RPCClient.recycleIdleConnArray` for one address: removes the
 /// cached pool when its batch loop retired it as idle, and closes it.
 fn recycle_idle_kv_client<C: KvClient>(
-    cache: &std::sync::RwLock<HashMap<String, CachedKvClient<C>>>,
+    cache: &crossbeam_utils::sync::ShardedLock<HashMap<String, CachedKvClient<C>>>,
     address: &str,
 ) {
     let retired = {
@@ -826,6 +823,16 @@ pub trait ReplicaRouting: PdClient {
     async fn get_store_by_id(&self, id: StoreId) -> Result<()>;
     fn store_liveness(&self, id: StoreId) -> Option<StoreLiveness>;
     fn store_epoch_is_stale(&self, region: &RegionVerId, id: StoreId) -> bool;
+    /// The leader store as the replica selector reads it: loaded if
+    /// unresolved, then `(liveness, epoch_stale)`.
+    async fn leader_store_state(
+        &self,
+        region: &RegionVerId,
+        id: StoreId,
+    ) -> Result<(Option<StoreLiveness>, bool)> {
+        self.get_store_by_id(id).await?;
+        Ok((self.store_liveness(id), self.store_epoch_is_stale(region, id)))
+    }
     fn estimated_store_wait(&self, id: StoreId) -> Option<Duration>;
     async fn select_mixed_replica(
         &self,
@@ -864,7 +871,7 @@ pub trait ReplicaRouting: PdClient {
         state: &ReplicaSelectorState,
     ) -> Result<Option<metapb::Peer>>;
     async fn map_region_to_route(
-        self: Arc<Self>,
+        &self,
         region: RegionWithLeader,
         target: metapb::Peer,
         proxy: Option<metapb::Peer>,
@@ -872,7 +879,7 @@ pub trait ReplicaRouting: PdClient {
     fn record_store_replica_flow(&self, id: StoreId, destination: ReplicaFlowsType);
 
     async fn route_leader_resolved(
-        self: Arc<Self>,
+        &self,
         region: RegionWithLeader,
         leader: metapb::Peer,
         leader_liveness: Option<StoreLiveness>,
@@ -899,7 +906,7 @@ pub trait ReplicaRouting: PdClient {
     }
 
     async fn route_leader(
-        self: Arc<Self>,
+        &self,
         region: RegionWithLeader,
         selector_state: &ReplicaSelectorState,
     ) -> Result<RegionStore> {
@@ -909,14 +916,15 @@ pub trait ReplicaRouting: PdClient {
             .ok_or_else(|| crate::Error::LeaderNotFound {
                 region: region.ver_id(),
             })?;
-        self.get_store_by_id(leader.store_id).await?;
-        let leader_liveness = self.store_liveness(leader.store_id);
+        let (leader_liveness, _) = self
+            .leader_store_state(&region.ver_id(), leader.store_id)
+            .await?;
         self.route_leader_resolved(region, leader, leader_liveness, selector_state)
             .await
     }
 
     async fn route_replica(
-        self: Arc<Self>,
+        &self,
         region: RegionWithLeader,
         config: ReplicaReadConfig,
         selector_state: ReplicaSelectorState,
@@ -928,15 +936,14 @@ pub trait ReplicaRouting: PdClient {
         } else {
             config.busy_threshold_ms
         };
-        let leader_liveness = if let Some(leader) = region.leader.as_ref() {
-            self.get_store_by_id(leader.store_id).await?;
-            self.store_liveness(leader.store_id)
-        } else {
-            None
-        };
-        let leader_epoch_stale = match region.leader.as_ref() {
-            Some(leader) => self.store_epoch_is_stale(&region.ver_id(), leader.store_id),
-            None => false,
+        let (leader_liveness, leader_epoch_stale) = match region.leader.as_ref() {
+            Some(leader) => {
+                let (liveness, epoch_stale) = self
+                    .leader_store_state(&region.ver_id(), leader.store_id)
+                    .await?;
+                (liveness, epoch_stale)
+            }
+            None => (None, false),
         };
         if let Some(leader) = region.leader.clone() {
             if !leader_epoch_stale
@@ -1199,6 +1206,13 @@ where
     fn store_epoch_is_stale(&self, region: &RegionVerId, id: StoreId) -> bool {
         self.region_cache.store_epoch_is_stale(region, id)
     }
+    async fn leader_store_state(
+        &self,
+        region: &RegionVerId,
+        id: StoreId,
+    ) -> Result<(Option<StoreLiveness>, bool)> {
+        self.region_cache.leader_store_state(region, id).await
+    }
     fn estimated_store_wait(&self, id: StoreId) -> Option<Duration> {
         self.region_cache.estimated_store_wait(id)
     }
@@ -1224,7 +1238,7 @@ where
             .await
     }
     async fn map_region_to_route(
-        self: Arc<Self>,
+        &self,
         region: RegionWithLeader,
         target: metapb::Peer,
         proxy: Option<metapb::Peer>,
@@ -1244,12 +1258,11 @@ pub struct PdRpcClient<
 > {
     pd: Arc<P>,
     kv_connect: KvC,
-    kv_client_cache: Arc<std::sync::RwLock<HashMap<String, CachedKvClient<KvC::KvClient>>>>,
+    kv_client_cache: Arc<crossbeam_utils::sync::ShardedLock<HashMap<String, CachedKvClient<KvC::KvClient>>>>,
     kv_client_versions: Arc<std::sync::RwLock<HashMap<String, u64>>>,
     kv_client_lifecycle: Arc<Mutex<()>>,
     kv_client_closed: Arc<AtomicBool>,
     close_complete: tokio::sync::OnceCell<()>,
-    store_token_counts: Arc<std::sync::RwLock<HashMap<StoreId, Arc<AtomicI64>>>>,
     keyspace_meta: Option<keyspacepb::KeyspaceMeta>,
     enable_forwarding: bool,
     zone_label: String,
@@ -1423,23 +1436,6 @@ where
         self.region_cache.clone()
     }
 
-    fn store_token_count(&self, store_id: StoreId) -> Arc<AtomicI64> {
-        if let Some(counter) = self
-            .store_token_counts
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&store_id)
-        {
-            return Arc::clone(counter);
-        }
-        self.store_token_counts
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(store_id)
-            .or_insert_with(|| Arc::new(AtomicI64::new(0)))
-            .clone()
-    }
-
     /// Returns the cached shared trait-object client for `address`.
     /// Every cached `PdRpcClient` connection attaches the region-cache event
     /// listener once on dial (mirroring client-go `NewKVStore`).
@@ -1472,24 +1468,55 @@ where
     /// logical target address in forwarding metadata, exactly as client-go's
     /// `RPCContext` does.
     pub(crate) async fn map_region_to_route(
-        self: Arc<Self>,
+        &self,
         region: RegionWithLeader,
         target_peer: metapb::Peer,
         proxy_peer: Option<metapb::Peer>,
     ) -> Result<RegionStore> {
-        let target_store = self
-            .region_cache
-            .shared_store_by_id(target_peer.store_id)
-            .await?;
-        self.map_region_to_route_with_target_store(region, target_peer, target_store, proxy_peer)
-            .await
+        let (target_store, health_status, store_token_count, access_index) =
+            self.region_cache.route_target(&region, &target_peer).await?;
+        self.map_region_to_route_with_target_parts(
+            region,
+            target_peer,
+            target_store,
+            (health_status, store_token_count, access_index),
+            proxy_peer,
+        )
+        .await
     }
 
     async fn map_region_to_route_with_target_store(
-        self: Arc<Self>,
+        &self,
         region: RegionWithLeader,
         target_peer: metapb::Peer,
         target_store: Arc<metapb::Store>,
+        proxy_peer: Option<metapb::Peer>,
+    ) -> Result<RegionStore> {
+        let target_state = self.region_cache.route_target_state(
+            &region,
+            &target_peer,
+            crate::store::EndpointType::from_store(&target_store),
+        );
+        self.map_region_to_route_with_target_parts(
+            region,
+            target_peer,
+            target_store,
+            target_state,
+            proxy_peer,
+        )
+        .await
+    }
+
+    async fn map_region_to_route_with_target_parts(
+        &self,
+        region: RegionWithLeader,
+        target_peer: metapb::Peer,
+        target_store: Arc<metapb::Store>,
+        (health_status, store_token_count, access_index): (
+            Option<Arc<crate::locate::StoreHealthStatus>>,
+            Arc<std::sync::atomic::AtomicI64>,
+            usize,
+        ),
         proxy_peer: Option<metapb::Peer>,
     ) -> Result<RegionStore> {
         let forwarded = proxy_peer.is_some();
@@ -1505,14 +1532,8 @@ where
             .shared_kv_client_with_listener(&physical_store.address)
             .await?;
 
-        let health_status = self.region_cache.store_health_status(target_peer.store_id);
-        let store_token_count = self.store_token_count(target_peer.store_id);
         let physical_store_id = physical_store.id;
         let physical_endpoint_type = crate::store::EndpointType::from_store(&physical_store);
-        let logical_endpoint_type = crate::store::EndpointType::from_store(&target_store);
-        let access_index =
-            self.region_cache
-                .access_index(&region, &target_peer, logical_endpoint_type);
         let mut route = RegionStore::new(region, kv_client)
             .with_target(physical_store.address.clone())
             .with_physical_store(physical_store_id, physical_endpoint_type)
@@ -1642,7 +1663,7 @@ where
             .regions_id)
     }
 
-    async fn map_region_to_store(self: Arc<Self>, region: RegionWithLeader) -> Result<RegionStore> {
+    async fn map_region_to_store(&self, region: RegionWithLeader) -> Result<RegionStore> {
         self.route_leader(region, &ReplicaSelectorState::default())
             .await
     }
@@ -1705,7 +1726,7 @@ where
     }
 
     async fn map_region_to_tiflash_store(
-        self: Arc<Self>,
+        &self,
         region: RegionWithLeader,
         load_balance: bool,
         labels: &[metapb::StoreLabel],
@@ -1727,7 +1748,7 @@ where
     }
 
     async fn map_region_to_store_with_replica(
-        self: Arc<Self>,
+        &self,
         region: RegionWithLeader,
         config: ReplicaReadConfig,
         selector_state: ReplicaSelectorState,
@@ -2708,7 +2729,6 @@ impl<KvC: KvConnect + Send + Sync + 'static, P> PdRpcClient<KvC, P> {
         let kv_client_versions = Default::default();
         let kv_client_lifecycle = Default::default();
         let kv_client_closed = Default::default();
-        let store_token_counts = Default::default();
         crate::kv::STORE_LIMIT.store(config.tikv_client.store_limit, Ordering::Relaxed);
         let codec_pd = Arc::new(CodecPdClient::new(pd.clone(), region_codec));
         let region_cache = Arc::new(RegionCache::new(codec_pd).with_keyspace(
@@ -2723,7 +2743,6 @@ impl<KvC: KvConnect + Send + Sync + 'static, P> PdRpcClient<KvC, P> {
             kv_client_lifecycle,
             kv_client_closed,
             close_complete: tokio::sync::OnceCell::new(),
-            store_token_counts,
             kv_connect: kv_connect(security_mgr.clone()),
             keyspace_meta,
             enable_forwarding: config.enable_forwarding,
@@ -3970,7 +3989,8 @@ pub mod test {
             vec![11, 4].into(),
         ];
 
-        let stream = Arc::new(client).group_keys_by_region(tasks.into_iter());
+        let client = Arc::new(client);
+        let stream = client.group_keys_by_region(tasks.into_iter());
         let mut stream = executor::block_on_stream(stream);
 
         let result: Vec<Key> = stream.next().unwrap().unwrap().0;
@@ -3997,7 +4017,7 @@ pub mod test {
         let k2: Key = vec![5, 2].into();
         let k3: Key = vec![11, 4].into();
         let range1 = (k1, k2.clone()).into();
-        let mut stream = executor::block_on_stream(client.clone().regions_for_range(range1));
+        let mut stream = executor::block_on_stream(client.regions_for_range(range1));
         assert_eq!(stream.next().unwrap().unwrap().id(), 1);
         assert!(stream.next().is_none());
 
@@ -4023,7 +4043,7 @@ pub mod test {
         let range3 = make_key_range(k2.clone(), k4.clone());
         let ranges = vec![range1, range2, range3];
 
-        let mut stream = executor::block_on_stream(client.clone().group_ranges_by_region(ranges));
+        let mut stream = executor::block_on_stream(client.group_ranges_by_region(ranges));
         let ranges1 = stream.next().unwrap().unwrap();
         let ranges2 = stream.next().unwrap().unwrap();
         let ranges3 = stream.next().unwrap().unwrap();

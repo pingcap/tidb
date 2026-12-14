@@ -187,7 +187,7 @@ async fn store_oracle_parts<PdC: PdClient>(
         safe_point: RwLock::new(None),
     });
     let mut lock_resolver_context = ResolveLocksContext::default();
-    lock_resolver_context.store_oracle = store_oracle;
+    lock_resolver_context.set_store_oracle(store_oracle);
     Ok((read_timestamp_validator, lock_resolver_context))
 }
 
@@ -466,7 +466,7 @@ impl<PdC: PdClient> Client<PdC> {
             super::transaction::TSO_MAX_BACKOFF,
         );
         self.lock_resolver_context
-            .store_oracle
+            .store_oracle()
             .get_timestamp_with_retry(&self.pd, &mut bo)
             .await
     }
@@ -475,14 +475,14 @@ impl<PdC: PdClient> Client<PdC> {
     /// resolution and read validation take timestamps from `oracle` from now
     /// on, those already begun included.
     pub fn set_oracle(&self, oracle: Arc<dyn crate::oracle::Oracle>) {
-        self.lock_resolver_context.store_oracle.set(oracle);
+        self.lock_resolver_context.store_oracle().set(oracle);
     }
 
     /// client-go `KVStore.GetOracle`: the installed oracle, or the store's PD
     /// oracle.
     pub fn get_oracle(&self) -> Arc<dyn crate::oracle::Oracle> {
         self.lock_resolver_context
-            .store_oracle
+            .store_oracle()
             .installed()
             .unwrap_or_else(|| self.read_timestamp_validator.oracle.clone())
     }
@@ -943,7 +943,7 @@ impl<PdC: PdClient> RangeTaskHandler for DeleteRangeHandler<PdC> {
         range: (Vec<u8>, Vec<u8>),
     ) -> (TaskStat, Result<()>) {
         let mut stat = TaskStat::default();
-        let regions = region_stream_for_range(range, self.client.pd.clone());
+        let regions = region_stream_for_range(range, self.client.pd.as_ref());
         futures::pin_mut!(regions);
 
         while let Some(region) = regions.next().await {

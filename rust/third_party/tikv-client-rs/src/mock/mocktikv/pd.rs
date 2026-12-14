@@ -295,7 +295,7 @@ impl PdClient for MockPdClient {
         Ok(self.rpc.clone())
     }
 
-    async fn map_region_to_store(self: Arc<Self>, region: RegionWithLeader) -> Result<RegionStore> {
+    async fn map_region_to_store(&self, region: RegionWithLeader) -> Result<RegionStore> {
         let store_id = region
             .leader
             .as_ref()

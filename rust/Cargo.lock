@@ -18201,6 +18201,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "crc32fast",
+ "crossbeam-utils",
  "derive-new",
  "either",
  "fail",

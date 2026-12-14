@@ -187,13 +187,13 @@ impl KvRequest for kvrpcpb::RawBatchGetRequest {
 impl Shardable for kvrpcpb::RawBatchGetRequest {
     type Shard = Vec<Vec<u8>>;
 
-    fn shards(
+    fn shards<'a>(
         &self,
-        pd_client: &Arc<impl PdClient>,
-    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+        pd_client: &'a Arc<impl PdClient>,
+    ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
         let mut keys = self.keys.clone();
         keys.sort();
-        region_stream_for_keys(keys.into_iter(), pd_client.clone())
+        region_stream_for_keys(keys.into_iter(), pd_client.as_ref())
             .flat_map(|result| match result {
                 Ok((keys, region)) => {
                     stream::iter(key_batches(keys, RAW_KV_REQUEST_KEY_BATCH_LIMIT))
@@ -350,10 +350,10 @@ impl Batchable for kvrpcpb::RawBatchPutRequest {
 impl Shardable for kvrpcpb::RawBatchPutRequest {
     type Shard = Vec<(kvrpcpb::KvPair, u64)>;
 
-    fn shards(
+    fn shards<'a>(
         &self,
-        pd_client: &Arc<impl PdClient>,
-    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+        pd_client: &'a Arc<impl PdClient>,
+    ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
         let kvs = self.pairs.clone();
         let ttls = self.ttls.clone();
         let mut kv_ttl: Vec<KvPairTTL> = kvs
@@ -362,7 +362,7 @@ impl Shardable for kvrpcpb::RawBatchPutRequest {
             .map(|(kv, ttl)| KvPairTTL(kv, ttl))
             .collect();
         kv_ttl.sort_by(|a, b| a.0.key.cmp(&b.0.key));
-        region_stream_for_keys(kv_ttl.into_iter(), pd_client.clone())
+        region_stream_for_keys(kv_ttl.into_iter(), pd_client.as_ref())
             .flat_map(|result| match result {
                 Ok((keys, region)) => stream::iter(kvrpcpb::RawBatchPutRequest::batches(
                     keys,
@@ -464,13 +464,13 @@ impl_raw_v2_response!(
 impl Shardable for kvrpcpb::RawBatchDeleteRequest {
     type Shard = Vec<Vec<u8>>;
 
-    fn shards(
+    fn shards<'a>(
         &self,
-        pd_client: &Arc<impl PdClient>,
-    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+        pd_client: &'a Arc<impl PdClient>,
+    ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
         let mut keys = self.keys.clone();
         keys.sort();
-        region_stream_for_keys(keys.into_iter(), pd_client.clone())
+        region_stream_for_keys(keys.into_iter(), pd_client.as_ref())
             .flat_map(|result| match result {
                 Ok((keys, region)) => {
                     stream::iter(key_batches(keys, RAW_KV_REQUEST_KEY_BATCH_LIMIT))
@@ -558,17 +558,17 @@ impl_raw_v2_response!(
 impl Shardable for kvrpcpb::RawChecksumRequest {
     type Shard = (Vec<u8>, Vec<u8>);
 
-    fn shards(
+    fn shards<'a>(
         &self,
-        pd_client: &Arc<impl PdClient>,
-    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+        pd_client: &'a Arc<impl PdClient>,
+    ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
         let range = self
             .ranges
             .first()
             .expect("RawChecksumRequest must contain one range");
         region_stream_for_range(
             (range.start_key.clone(), range.end_key.clone()),
-            pd_client.clone(),
+            pd_client.as_ref(),
         )
     }
 
@@ -681,11 +681,11 @@ impl_raw_v2_response!(
 impl Shardable for kvrpcpb::RawBatchScanRequest {
     type Shard = Vec<kvrpcpb::KeyRange>;
 
-    fn shards(
+    fn shards<'a>(
         &self,
-        pd_client: &Arc<impl PdClient>,
-    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
-        region_stream_for_ranges(self.ranges.clone(), pd_client.clone())
+        pd_client: &'a Arc<impl PdClient>,
+    ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
+        region_stream_for_ranges(self.ranges.clone(), pd_client.as_ref())
     }
 
     fn apply_shard(&mut self, shard: Self::Shard) {
@@ -873,11 +873,11 @@ impl KvRequest for RawCoprocessorRequest {
 impl Shardable for RawCoprocessorRequest {
     type Shard = Vec<kvrpcpb::KeyRange>;
 
-    fn shards(
+    fn shards<'a>(
         &self,
-        pd_client: &Arc<impl PdClient>,
-    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
-        region_stream_for_ranges(self.inner.ranges.clone(), pd_client.clone())
+        pd_client: &'a Arc<impl PdClient>,
+    ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
+        region_stream_for_ranges(self.inner.ranges.clone(), pd_client.as_ref())
     }
 
     fn apply_shard(&mut self, shard: Self::Shard) {

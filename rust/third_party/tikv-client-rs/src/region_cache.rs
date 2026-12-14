@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
+use crossbeam_utils::sync::ShardedLock;
 use std::sync::atomic::{
     AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
 };
@@ -675,6 +676,9 @@ struct CachedStore {
     unreachable_since: StdMutex<Option<Instant>>,
     load_stats: StdMutex<StoreLoadStats>,
     replica_flows: [AtomicU64; 2],
+    /// client-go `Store.tokenCount`: the store's in-flight requests under
+    /// the store limit.
+    token_count: Arc<AtomicI64>,
 }
 
 /// Source `resolveState`. A failed store remains routable with its last known
@@ -908,6 +912,34 @@ async fn recover_panic(message: &'static str, round: impl std::future::Future<Ou
     }
 }
 
+
+/// Source `regionStore.accessIndex[mode]`'s index of `selected_peer`.
+fn access_index_in(
+    stores: &HashMap<StoreId, CachedStore>,
+    region: &RegionWithLeader,
+    selected_peer: &metapb::Peer,
+    endpoint_type: EndpointType,
+) -> usize {
+    let selected_is_tiflash = endpoint_type.is_tiflash_related();
+    let mut access_index = 0;
+    for peer in &region.region.peers {
+        if is_unroutable_peer(region, peer) {
+            continue;
+        }
+        let peer_is_tiflash = stores
+            .get(&peer.store_id)
+            .is_some_and(|store| EndpointType::from_store(&store.meta).is_tiflash_related());
+        if peer_is_tiflash != selected_is_tiflash {
+            continue;
+        }
+        if peer.id == selected_peer.id {
+            return access_index;
+        }
+        access_index += 1;
+    }
+    0
+}
+
 impl CachedStore {
     fn new(meta: Store) -> Self {
         let resolve_state = if is_tombstone_store(&meta) {
@@ -925,6 +957,7 @@ impl CachedStore {
             unreachable_since: StdMutex::new(None),
             load_stats: StdMutex::new(StoreLoadStats::default()),
             replica_flows: std::array::from_fn(|_| AtomicU64::new(0)),
+            token_count: Arc::new(AtomicI64::new(0)),
         }
     }
 
@@ -1057,8 +1090,10 @@ impl RegionCacheMap {
 
 pub struct RegionCache<Client = RetryClient<Cluster>> {
     // Go RegionCache.mu. Only in-memory index operations hold this lock.
-    region_cache: StdRwLock<RegionCacheMap>,
-    store_cache: StdRwLock<HashMap<StoreId, CachedStore>>,
+    // Read on every request by every thread: a reader locks only its
+    // thread's shard, so readers do not write a cache line they share.
+    region_cache: ShardedLock<RegionCacheMap>,
+    store_cache: ShardedLock<HashMap<StoreId, CachedStore>>,
     store_resolve_locks: AsyncMutex<HashMap<StoreId, Arc<AsyncMutex<()>>>>,
     tiflash_compute_store_cache: TiFlashComputeStoreCache,
     store_check_notify: Notify,
@@ -1081,13 +1116,13 @@ pub struct RegionCache<Client = RetryClient<Cluster>> {
 }
 
 impl<Client> RegionCache<Client> {
-    fn read_regions(&self) -> std::sync::RwLockReadGuard<'_, RegionCacheMap> {
+    fn read_regions(&self) -> crossbeam_utils::sync::ShardedLockReadGuard<'_, RegionCacheMap> {
         self.region_cache
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn write_regions(&self) -> std::sync::RwLockWriteGuard<'_, RegionCacheMap> {
+    fn write_regions(&self) -> crossbeam_utils::sync::ShardedLockWriteGuard<'_, RegionCacheMap> {
         self.region_cache
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1095,8 +1130,8 @@ impl<Client> RegionCache<Client> {
 
     pub fn new(inner_client: Arc<Client>) -> RegionCache<Client> {
         RegionCache {
-            region_cache: StdRwLock::new(RegionCacheMap::new()),
-            store_cache: StdRwLock::new(HashMap::new()),
+            region_cache: ShardedLock::new(RegionCacheMap::new()),
+            store_cache: ShardedLock::new(HashMap::new()),
             store_resolve_locks: AsyncMutex::new(HashMap::new()),
             tiflash_compute_store_cache: TiFlashComputeStoreCache::default(),
             store_check_notify: Notify::new(),
@@ -3504,25 +3539,93 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         selected_peer: &metapb::Peer,
         endpoint_type: EndpointType,
     ) -> usize {
-        let stores = self.store_cache.read().unwrap();
-        let selected_is_tiflash = endpoint_type.is_tiflash_related();
-        let mut access_index = 0;
-        for peer in &region.region.peers {
-            if is_unroutable_peer(region, peer) {
-                continue;
+        access_index_in(&self.store_cache.read().unwrap(), region, selected_peer, endpoint_type)
+    }
+
+    /// The leader store's state client-go's replica selector reads for a
+    /// route (`replica.store`: resolved, its liveness, its failure epoch
+    /// against the one the region captured), under one store-cache read:
+    /// `(liveness, epoch_stale)`. An unresolved store is loaded first.
+    pub(crate) async fn leader_store_state(
+        &self,
+        ver_id: &RegionVerId,
+        store_id: StoreId,
+    ) -> Result<(Option<StoreLiveness>, bool)> {
+        let expected = self
+            .read_regions()
+            .ver_id_to_region
+            .get(ver_id)
+            .and_then(|region| region.store_epochs.get(&store_id).copied());
+        if let Some(state) = self.store_cache.read().unwrap().get(&store_id).and_then(|store| {
+            match store.resolve_state() {
+                StoreResolveState::Resolved | StoreResolveState::NeedCheck => Some(Ok((
+                    Some(StoreLiveness::from_encoded(store.liveness.load(Ordering::Acquire))),
+                    expected.is_some_and(|expected| expected != store.epoch.load(Ordering::Acquire)),
+                ))),
+                StoreResolveState::Tombstone => Some(Err(store_tombstone_error(store_id))),
+                StoreResolveState::Unresolved => None,
             }
-            let peer_is_tiflash = stores
-                .get(&peer.store_id)
-                .is_some_and(|store| EndpointType::from_store(&store.meta).is_tiflash_related());
-            if peer_is_tiflash != selected_is_tiflash {
-                continue;
-            }
-            if peer.id == selected_peer.id {
-                return access_index;
-            }
-            access_index += 1;
+        }) {
+            return state;
         }
-        0
+        self.shared_store_by_id(store_id).await?;
+        Ok((
+            self.store_liveness(store_id),
+            self.store_epoch_is_stale(ver_id, store_id),
+        ))
+    }
+
+    /// The target store and what a route to `target_peer` records about it
+    /// ([`Self::route_target_state`]) under one store-cache read; an
+    /// unresolved store is loaded first.
+    #[allow(clippy::type_complexity)]
+    pub(crate) async fn route_target(
+        &self,
+        region: &RegionWithLeader,
+        target_peer: &metapb::Peer,
+    ) -> Result<(Arc<Store>, Option<Arc<StoreHealthStatus>>, Arc<AtomicI64>, usize)> {
+        {
+            let stores = self.store_cache.read().unwrap();
+            if let Some(store) = stores.get(&target_peer.store_id) {
+                match store.resolve_state() {
+                    StoreResolveState::Resolved | StoreResolveState::NeedCheck => {
+                        let endpoint_type = EndpointType::from_store(&store.meta);
+                        return Ok((
+                            Arc::clone(&store.meta),
+                            Some(store.health_status.clone()),
+                            store.token_count.clone(),
+                            access_index_in(&stores, region, target_peer, endpoint_type),
+                        ));
+                    }
+                    StoreResolveState::Tombstone => {
+                        return Err(store_tombstone_error(target_peer.store_id))
+                    }
+                    StoreResolveState::Unresolved => {}
+                }
+            }
+        }
+        let store = self.shared_store_by_id(target_peer.store_id).await?;
+        let (health, token_count, access_index) =
+            self.route_target_state(region, target_peer, EndpointType::from_store(&store));
+        Ok((store, health, token_count, access_index))
+    }
+
+    /// What a route to `target_peer` records about its store (client-go
+    /// `RPCContext` from `replica.store`: its health, its token count, the
+    /// peer's access index), under one store-cache read.
+    pub(crate) fn route_target_state(
+        &self,
+        region: &RegionWithLeader,
+        target_peer: &metapb::Peer,
+        endpoint_type: EndpointType,
+    ) -> (Option<Arc<StoreHealthStatus>>, Arc<AtomicI64>, usize) {
+        let stores = self.store_cache.read().unwrap();
+        let target = stores.get(&target_peer.store_id);
+        (
+            target.map(|store| store.health_status.clone()),
+            target.map_or_else(|| Arc::new(AtomicI64::new(0)), |store| store.token_count.clone()),
+            access_index_in(&stores, region, target_peer, endpoint_type),
+        )
     }
 
     pub(crate) fn set_store_liveness(&self, store_id: StoreId, liveness: StoreLiveness) -> bool {
@@ -5097,6 +5200,112 @@ mod test {
         assert_eq!(client.clone().region_for_key(&key).await?.id(), 1);
         assert_eq!(pd.get_region_count.load(SeqCst), 1);
         Ok(())
+    }
+
+    /// client-go `Store.tokenCount`: every route to a store counts its
+    /// in-flight requests under the store limit in that store's one counter.
+    #[tokio::test]
+    async fn routes_to_one_store_share_its_token_count() -> Result<()> {
+        let pd = Arc::new(MockRetryClient::default());
+        let mut cached = region(1, vec![], vec![]);
+        cached.leader = cached.region.peers.first().cloned();
+        pd.regions.lock().await.insert(1, cached);
+        let client =
+            crate::pd::PdRpcClient::new_with_pd_client(crate::Config::default(), crate::mock::MockKvConnect, pd, false)
+                .await?;
+        use crate::pd::PdClient as _;
+        let region = client.region_for_key(&vec![1].into()).await?;
+        let leader = region.leader.clone().unwrap();
+        let first = client.map_region_to_route(region.clone(), leader.clone(), None).await?;
+        let second = client.map_region_to_route(region, leader, None).await?;
+        assert!(Arc::ptr_eq(&first.store_token_count, &second.store_token_count));
+        first.store_token_count.fetch_add(1, SeqCst);
+        assert_eq!(second.store_token_count.load(SeqCst), 1);
+        Ok(())
+    }
+
+    /// One autocommit point Get (fresh snapshot at MaxTS) through the real
+    /// `PdRpcClient` (its region and store caches, connection cache, routing)
+    /// over an injected PD and in-process stores, on `BENCH_THREADS` threads
+    /// (default 12) sharing the client as a server's connections do: the ns
+    /// one Get takes on each thread.
+    /// `cargo test --release --lib bench_pd_rpc_client_get_parallel -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_pd_rpc_client_get_parallel() {
+        #[derive(Clone)]
+        struct GetAnswering;
+
+        #[async_trait]
+        impl crate::store::KvConnect for GetAnswering {
+            type KvClient = crate::mock::MockKvClient;
+
+            async fn connect(&self, _address: &str) -> Result<Self::KvClient> {
+                Ok(crate::mock::MockKvClient::with_dispatch_hook(|_request| {
+                    Ok(Box::new(crate::proto::kvrpcpb::GetResponse {
+                        value: b"value".to_vec(),
+                        ..Default::default()
+                    }) as Box<dyn std::any::Any>)
+                }))
+            }
+        }
+
+        let setup = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let client = setup.block_on(async {
+            let pd = Arc::new(MockRetryClient::default());
+            let mut cached = region(1, vec![], vec![]);
+            cached.leader = cached.region.peers.first().cloned();
+            pd.regions.lock().await.insert(1, cached);
+            Arc::new(
+                crate::pd::PdRpcClient::new_with_pd_client(crate::Config::default(), GetAnswering, pd, false)
+                    .await
+                    .unwrap(),
+            )
+        });
+        let lock_resolver_context = crate::transaction::ResolveLocksContext::default();
+        let threads: usize = std::env::var("BENCH_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(12);
+        let run = |n: usize| {
+            let start = Arc::new(std::sync::Barrier::new(threads));
+            let handles = (0..threads)
+                .map(|_| {
+                    let client = Arc::clone(&client);
+                    let start = Arc::clone(&start);
+                    let lock_resolver_context = lock_resolver_context.clone();
+                    std::thread::spawn(move || {
+                        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                        start.wait();
+                        let started = std::time::Instant::now();
+                        for _ in 0..n {
+                            let snapshot = crate::transaction::KvSnapshot::new(
+                                <crate::Timestamp as crate::timestamp::TimestampExt>::from_version(u64::MAX),
+                                Arc::clone(&client),
+                                crate::request::Keyspace::Disable,
+                                None,
+                                lock_resolver_context.clone(),
+                                None,
+                                None,
+                            );
+                            snapshot.set_ru_details(Arc::new(crate::RuDetails::new()));
+                            snapshot.set_exec_details(Arc::new(crate::util::ExecDetails::default()));
+                            let value = runtime.block_on(snapshot.get(b"key".to_vec())).unwrap();
+                            assert!(value.is_some());
+                        }
+                        started.elapsed().as_nanos() as f64 / n as f64
+                    })
+                })
+                .collect::<Vec<_>>();
+            let per_thread = handles.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>();
+            per_thread.iter().sum::<f64>() / per_thread.len() as f64
+        };
+        run(10_000);
+        let rounds: usize = std::env::var("BENCH_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+        let mut samples: Vec<f64> = (0..rounds).map(|_| run(30_000)).collect();
+        samples.sort_by(f64::total_cmp);
+        eprintln!(
+            "bench_pd_rpc_client_get_parallel ({threads} threads): median {:.0} ns, min {:.0} ns",
+            samples[samples.len() / 2],
+            samples[0]
+        );
     }
 
     #[tokio::test]
@@ -7432,6 +7641,59 @@ mod test {
             super::TiFlashRpcContextUnavailableReason::NeedReloadOnAccess
         );
     }
+
+    #[tokio::test]
+    async fn the_leader_store_state_is_read_as_the_selector_reads_it() {
+        let cache = RegionCache::new(Arc::new(MockRetryClient::default()));
+        cache.store_cache.write().unwrap().insert(
+            1,
+            CachedStore::new(metapb::Store {
+                id: 1,
+                ..Default::default()
+            }),
+        );
+        let peer = metapb::Peer {
+            id: 11,
+            store_id: 1,
+            ..Default::default()
+        };
+        let mut region = region(1, vec![], vec![]);
+        region.region.peers = vec![peer.clone()];
+        region.leader = Some(peer);
+        assert!(cache.add_region(region.clone()).await);
+        let ver_id = region.ver_id();
+
+        assert_eq!(
+            cache.leader_store_state(&ver_id, 1).await.unwrap(),
+            (Some(StoreLiveness::Reachable), false)
+        );
+        // client-go `replica.isEpochStale`: the store's failure epoch moved
+        // past the one the region captured.
+        assert!(cache.invalidate_store_epoch_for_region(&ver_id, 1).await);
+        assert_eq!(
+            cache.leader_store_state(&ver_id, 1).await.unwrap(),
+            (Some(StoreLiveness::Reachable), true)
+        );
+        assert!(cache.set_store_liveness(1, StoreLiveness::Unreachable));
+        assert_eq!(
+            cache.leader_store_state(&ver_id, 1).await.unwrap(),
+            (Some(StoreLiveness::Unreachable), true)
+        );
+        cache
+            .store_cache
+            .read()
+            .unwrap()
+            .get(&1)
+            .unwrap()
+            .set_resolve_state(StoreResolveState::Tombstone);
+        assert!(cache.leader_store_state(&ver_id, 1).await.is_err());
+        // An unknown store is loaded from PD first.
+        assert_eq!(
+            cache.leader_store_state(&ver_id, 2).await.unwrap(),
+            (Some(StoreLiveness::Reachable), false)
+        );
+    }
+
 
     async fn source_store_failure_epoch_invalidates_only_its_cached_snapshot() {
         let cache = RegionCache::new(Arc::new(MockRetryClient::default()));
