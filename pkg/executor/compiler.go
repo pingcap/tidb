@@ -69,20 +69,51 @@ func (c *Compiler) Compile(ctx context.Context, stmtNode ast.StmtNode) (_ *ExecS
 		logutil.Logger(ctx).Error("compile SQL panic", zap.String("SQL", parser.Normalize(stmtNode.Text(), c.Ctx.GetSessionVars().EnableRedactLog)), zap.Stack("stack"), zap.Any("recover", r))
 	}()
 
-	c.Ctx.GetSessionVars().StmtCtx.IsReadOnly = plannercore.IsReadOnly(stmtNode, c.Ctx.GetSessionVars())
+	sessVars := c.Ctx.GetSessionVars()
+	stmtCtx := sessVars.StmtCtx
 
-	// Do preprocess and validate.
-	ret := &plannercore.PreprocessorReturn{}
-	nodeW := resolve.NewNodeW(stmtNode)
-	err = plannercore.Preprocess(
-		ctx,
-		c.Ctx,
-		nodeW,
-		plannercore.WithPreprocessorReturn(ret),
-		plannercore.InitTxnContextProvider,
-	)
-	if err != nil {
-		return nil, err
+	// Handle ExecuteStmt lookup once and skip full Preprocess / resolve.Context
+	// allocation on the hot non-stale in-transaction prepared-execute path.
+	var preparedObj *plannercore.PlanCacheStmt
+	var nodeW *resolve.NodeW
+	var ret plannercore.PreprocessorReturn
+	fastExecPreprocess := false
+	if execStmt, ok := stmtNode.(*ast.ExecuteStmt); ok {
+		if preparedObj, err = plannercore.GetPreparedStmt(execStmt, sessVars); err == nil && preparedObj != nil {
+			stmtCtx.IsReadOnly = preparedObj.IsReadOnlyCached()
+			if len(execStmt.UsingVars) == 0 && preparedObj.SnapshotTSEvaluator == nil &&
+				sessVars.InTxn() && !sessVars.TxnCtx.IsStaleness && sessVars.ReadStaleness == 0 {
+				fastExecPreprocess = true
+			}
+		} else {
+			stmtCtx.IsReadOnly = plannercore.IsReadOnly(stmtNode, sessVars)
+		}
+	} else {
+		stmtCtx.IsReadOnly = plannercore.IsReadOnly(stmtNode, sessVars)
+	}
+
+	if fastExecPreprocess {
+		nodeW = resolve.NewNodeWWithCtx(stmtNode, preparedObj.ResolveCtx)
+		c.Ctx.GetPlanCtx().SetReadonlyUserVarMap(nil)
+		ret.InfoSchema = sessiontxn.GetTxnManager(c.Ctx).GetTxnInfoSchema()
+	} else {
+		// Do preprocess and validate.
+		nodeW = resolve.NewNodeW(stmtNode)
+		err = plannercore.Preprocess(
+			ctx,
+			c.Ctx,
+			nodeW,
+			plannercore.WithPreprocessorReturn(&ret),
+			plannercore.InitTxnContextProvider,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if execStmt, ok := stmtNode.(*ast.ExecuteStmt); ok && preparedObj == nil {
+			if preparedObj, err = plannercore.GetPreparedStmt(execStmt, sessVars); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	failpoint.Inject("assertTxnManagerInCompile", func() {
@@ -94,16 +125,9 @@ func (c *Compiler) Compile(ctx context.Context, stmtNode ast.StmtNode) (_ *ExecS
 		}
 	})
 
-	is := sessiontxn.GetTxnManager(c.Ctx).GetTxnInfoSchema()
-	sessVars := c.Ctx.GetSessionVars()
-	stmtCtx := sessVars.StmtCtx
-	// handle the execute statement
-	var preparedObj *plannercore.PlanCacheStmt
-
-	if execStmt, ok := stmtNode.(*ast.ExecuteStmt); ok {
-		if preparedObj, err = plannercore.GetPreparedStmt(execStmt, sessVars); err != nil {
-			return nil, err
-		}
+	is := ret.InfoSchema
+	if is == nil {
+		is = sessiontxn.GetTxnManager(c.Ctx).GetTxnInfoSchema()
 	}
 	// CREATE MATERIALIZED VIEW plans its SELECT during DDL build; avoid strict-mode TiFlash removal for that step.
 	if _, ok := stmtNode.(*ast.CreateMaterializedViewStmt); ok {

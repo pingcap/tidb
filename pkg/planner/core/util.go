@@ -117,6 +117,9 @@ func IsReadOnlyInternal(node ast.Node, vars *variable.SessionVars, checkGlobalVa
 			logutil.BgLogger().Warn("GetPreparedStmt failed", zap.Error(err))
 			return false
 		}
+		if checkGlobalVars {
+			return prepareStmt.IsReadOnlyCached()
+		}
 		return ast.IsReadOnly(prepareStmt.PreparedAst.Stmt, checkGlobalVars)
 	}
 	return ast.IsReadOnly(node, checkGlobalVars)

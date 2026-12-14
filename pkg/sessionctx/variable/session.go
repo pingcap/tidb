@@ -1186,6 +1186,9 @@ type SessionVars struct {
 	// See https://dev.mysql.com/doc/refman/5.7/en/time-zone-support.html
 	TimeZone *time.Location
 
+	// Reusable scratch buffer for plan cache key construction.
+	PlanCacheKeyBuf []byte
+
 	SQLMode mysql.SQLMode
 
 	// AutoIncrementIncrement and AutoIncrementOffset indicates the autoID's start value and increment.

@@ -118,6 +118,19 @@ func NewUserPrivileges(handle *Handle, extension *extension.Extensions) *UserPri
 	}
 }
 
+// PrivSnapshotEpoch returns a non-zero monotonically increasing epoch representing
+// the current privilege cache snapshot when standard privilege checks alone govern
+// access, or 0 if dynamic hooks/plugins require per-execution evaluation.
+func (p *UserPrivileges) PrivSnapshotEpoch() uint64 {
+	if SkipWithGrant || len(p.extensionAccessCheckFuncs) > 0 || p.authPluginRequestVerification != nil || p.authPluginRequestDynamicVerification != nil {
+		return 0
+	}
+	if p.Handle == nil {
+		return 0
+	}
+	return p.Handle.Epoch()
+}
+
 // RequestDynamicVerificationWithUser implements the Manager interface.
 func (p *UserPrivileges) RequestDynamicVerificationWithUser(ctx context.Context, privName string, grantable bool, user *auth.UserIdentity) bool {
 	if SkipWithGrant {

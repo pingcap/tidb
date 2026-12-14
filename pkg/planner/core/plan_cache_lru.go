@@ -15,6 +15,8 @@ package core
 
 import (
 	"container/list"
+	"strings"
+	"sync/atomic"
 
 	"github.com/pingcap/errors"
 	core_metrics "github.com/pingcap/tidb/pkg/planner/core/metrics"
@@ -45,7 +47,7 @@ type LRUPlanCache struct {
 	capacity uint
 	size     uint
 	// buckets replace the map in general LRU
-	buckets map[string]map[*list.Element]struct{}
+	buckets map[string][]*list.Element
 	lruList *list.List
 	// lock make cache thread safe
 	lock syncutil.RWMutex
@@ -58,6 +60,13 @@ type LRUPlanCache struct {
 
 	memoryUsageTotal int64
 	sctx             sessionctx.Context
+	mutationEpoch    atomic.Uint64
+}
+
+// MutationEpoch returns a monotonically increasing counter bumped whenever
+// entries are added, replaced, deleted, or evicted from the cache.
+func (l *LRUPlanCache) MutationEpoch() uint64 {
+	return l.mutationEpoch.Load()
 }
 
 // NewLRUPlanCache creates a PCLRUCache object, whose capacity is "capacity".
@@ -70,7 +79,7 @@ func NewLRUPlanCache(capacity uint, guard float64, quota uint64, sctx sessionctx
 	return &LRUPlanCache{
 		capacity: capacity,
 		size:     0,
-		buckets:  make(map[string]map[*list.Element]struct{}, 1), //Generally one query has one plan
+		buckets:  make(map[string][]*list.Element, 1), //Generally one query has one plan
 		lruList:  list.New(),
 		quota:    quota,
 		guard:    guard,
@@ -80,6 +89,17 @@ func NewLRUPlanCache(capacity uint, guard float64, quota uint64, sctx sessionctx
 
 // Get tries to find the corresponding value according to the given key.
 func (l *LRUPlanCache) Get(key string, paramTypes any) (value any, ok bool) {
+	entry, ok := l.GetEntry(key, paramTypes)
+	if !ok {
+		return nil, false
+	}
+	return entry.PlanValue, true
+}
+
+// GetEntry returns the backing planCacheEntry for (key, paramTypes) so callers
+// holding a fast-hit reference stop retaining the PlanCacheValue immediately
+// when the entry is evicted, deleted, or flushed.
+func (l *LRUPlanCache) GetEntry(key string, paramTypes any) (*planCacheEntry, bool) {
 	l.lock.RLock()
 	defer l.lock.RUnlock()
 
@@ -87,7 +107,7 @@ func (l *LRUPlanCache) Get(key string, paramTypes any) (value any, ok bool) {
 	if bucketExist {
 		if element, exist := l.pickFromBucket(bucket, paramTypes); exist {
 			l.lruList.MoveToFront(element)
-			return element.Value.(*planCacheEntry).PlanValue, true
+			return element.Value.(*planCacheEntry), true
 		}
 	}
 	return nil, false
@@ -97,25 +117,30 @@ func (l *LRUPlanCache) Get(key string, paramTypes any) (value any, ok bool) {
 func (l *LRUPlanCache) Put(key string, value, paramTypes any) {
 	l.lock.Lock()
 	defer l.lock.Unlock()
+	l.mutationEpoch.Add(1)
 
 	bucket, bucketExist := l.buckets[key]
 	if bucketExist {
 		if element, exist := l.pickFromBucket(bucket, paramTypes); exist {
-			l.updateInstanceMetric(&planCacheEntry{PlanKey: key, PlanValue: value}, element.Value.(*planCacheEntry))
-			element.Value.(*planCacheEntry).PlanValue = value
+			entry := element.Value.(*planCacheEntry)
+			l.updateInstanceMetric(&planCacheEntry{PlanKey: entry.PlanKey, PlanValue: value}, entry)
+			entry.PlanValue = value
 			l.lruList.MoveToFront(element)
 			return
 		}
-	} else {
-		l.buckets[key] = make(map[*list.Element]struct{}, 1)
 	}
 
+	ownedKey := strings.Clone(key)
 	newCacheEntry := &planCacheEntry{
-		PlanKey:   key,
+		PlanKey:   ownedKey,
 		PlanValue: value,
 	}
 	element := l.lruList.PushFront(newCacheEntry)
-	l.buckets[key][element] = struct{}{}
+	if bucketExist {
+		l.buckets[ownedKey] = append(bucket, element)
+	} else {
+		l.buckets[ownedKey] = []*list.Element{element}
+	}
 	l.size++
 	l.updateInstanceMetric(newCacheEntry, nil)
 	if l.size > l.capacity {
@@ -128,11 +153,14 @@ func (l *LRUPlanCache) Put(key string, value, paramTypes any) {
 func (l *LRUPlanCache) Delete(key string) {
 	l.lock.Lock()
 	defer l.lock.Unlock()
+	l.mutationEpoch.Add(1)
 
 	bucket, bucketExist := l.buckets[key]
 	if bucketExist {
-		for element := range bucket {
-			l.updateInstanceMetric(nil, element.Value.(*planCacheEntry))
+		for _, element := range bucket {
+			entry := element.Value.(*planCacheEntry)
+			l.updateInstanceMetric(nil, entry)
+			entry.PlanValue = nil
 			l.lruList.Remove(element)
 			l.size--
 		}
@@ -154,9 +182,14 @@ func (l *LRUPlanCache) DeleteAll() {
 	}
 	core_metrics.GetPlanCacheInstanceNumCounter(false).Sub(float64(l.size))
 
-	// reset all fields
+	// reset all fields and detach PlanValue references immediately so idle
+	// statements holding entry handles do not pin evicted plans.
+	l.mutationEpoch.Add(1)
+	for e := l.lruList.Front(); e != nil; e = e.Next() {
+		e.Value.(*planCacheEntry).PlanValue = nil
+	}
 	l.size = 0
-	l.buckets = make(map[string]map[*list.Element]struct{}, 1)
+	l.buckets = make(map[string][]*list.Element, 1)
 	l.lruList = list.New()
 	l.memoryUsageTotal = 0
 }
@@ -178,6 +211,9 @@ func (l *LRUPlanCache) SetCapacity(capacity uint) error {
 		return errors.New("capacity of LRU cache should be at least 1")
 	}
 	l.capacity = capacity
+	if l.size > l.capacity {
+		l.mutationEpoch.Add(1)
+	}
 	for l.size > l.capacity {
 		l.removeOldest()
 	}
@@ -205,11 +241,13 @@ func (l *LRUPlanCache) removeOldest() {
 	if lru == nil {
 		return
 	}
+	entry := lru.Value.(*planCacheEntry)
 	if l.onEvict != nil {
-		l.onEvict(lru.Value.(*planCacheEntry).PlanKey, lru.Value.(*planCacheEntry).PlanValue)
+		l.onEvict(entry.PlanKey, entry.PlanValue)
 	}
 
-	l.updateInstanceMetric(nil, lru.Value.(*planCacheEntry))
+	l.updateInstanceMetric(nil, entry)
+	entry.PlanValue = nil
 	l.lruList.Remove(lru)
 	l.removeFromBucket(lru)
 	l.size--
@@ -219,9 +257,19 @@ func (l *LRUPlanCache) removeOldest() {
 func (l *LRUPlanCache) removeFromBucket(element *list.Element) {
 	hash := element.Value.(*planCacheEntry).PlanKey
 	bucket := l.buckets[hash]
-	delete(bucket, element)
+	for i, el := range bucket {
+		if el == element {
+			last := len(bucket) - 1
+			bucket[i] = bucket[last]
+			bucket[last] = nil
+			bucket = bucket[:last]
+			break
+		}
+	}
 	if len(bucket) == 0 {
 		delete(l.buckets, hash)
+	} else {
+		l.buckets[hash] = bucket
 	}
 }
 
@@ -239,8 +287,8 @@ func (l *LRUPlanCache) memoryControl() {
 }
 
 // PickPlanFromBucket pick one plan from bucket
-func (*LRUPlanCache) pickFromBucket(bucket map[*list.Element]struct{}, paramTypes any) (*list.Element, bool) {
-	for k := range bucket {
+func (*LRUPlanCache) pickFromBucket(bucket []*list.Element, paramTypes any) (*list.Element, bool) {
+	for _, k := range bucket {
 		if k.Value.(*planCacheEntry).PlanValue.(*PlanCacheValue).matchesParamTypes(paramTypes) {
 			return k, true
 		}
