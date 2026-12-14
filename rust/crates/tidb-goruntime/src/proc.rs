@@ -75,28 +75,69 @@ struct Running {
     /// ([`maybe_grow`]).
     stack: (usize, usize),
     /// The runtimes the goroutine has entered ([`block_on_in`]), innermost
-    /// last. Their guards live only while the goroutine runs: [`suspend`]
-    /// exits them before switching away and enters them again on resume, so
-    /// no guard spans a switch to another goroutine on the thread.
+    /// last. The thread is in exactly these whenever the goroutine runs
+    /// ([`reconcile_entered`] before each resume), and stays in them after
+    /// it suspends: the next goroutine in the same runtimes (most of a
+    /// worker's: statements wait in the store runtime) resumes with no exit
+    /// and re-entry, and one in other runtimes adjusts the thread first.
     entered: std::cell::RefCell<Vec<Entered>>,
 }
 
-/// One runtime a goroutine entered, with its guard while it runs.
+/// One runtime a goroutine entered.
 struct Entered {
-    // Borrows `handle` (boxed, so it never moves); declared first, so it is
-    // dropped first.
-    guard: Option<tokio::runtime::EnterGuard<'static>>,
-    handle: Box<tokio::runtime::Handle>,
+    handle: tokio::runtime::Handle,
     id: tokio::runtime::Id,
 }
 
-impl Entered {
-    fn enter(&mut self) {
-        let handle: *const tokio::runtime::Handle = &*self.handle;
-        // SAFETY: the guard borrows the boxed handle, which outlives it: the
-        // guard is always dropped (exit, or `Drop` order) before the box.
-        self.guard = Some(unsafe { (*handle).enter() });
+/// One runtime the thread is in on a goroutine's behalf.
+struct ThreadEntered {
+    // Borrows `handle` (boxed, so it never moves); declared first, so it is
+    // dropped first.
+    _guard: tokio::runtime::EnterGuard<'static>,
+    _handle: Box<tokio::runtime::Handle>,
+    id: tokio::runtime::Id,
+}
+
+/// The runtimes a worker thread is in for its goroutines, innermost last.
+/// Tokio's guards nest, so they leave innermost first, at thread exit too.
+#[derive(Default)]
+struct ThreadEnteredStack(Vec<ThreadEntered>);
+
+impl Drop for ThreadEnteredStack {
+    fn drop(&mut self) {
+        while self.0.pop().is_some() {}
     }
+}
+
+/// Runtime entries made for goroutines (tests count the re-entries saved).
+#[cfg(test)]
+static RUNTIME_ENTERS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static THREAD_ENTERED: std::cell::RefCell<ThreadEnteredStack> = std::cell::RefCell::new(ThreadEnteredStack::default());
+}
+
+/// Puts the thread in exactly the runtimes `wanted` names, outermost first:
+/// it leaves those past their common prefix, innermost first, and enters the
+/// rest.
+fn reconcile_entered(wanted: &[Entered]) {
+    THREAD_ENTERED.with(|thread| {
+        let thread = &mut thread.borrow_mut().0;
+        let common = thread.iter().zip(wanted).take_while(|(entered, wanted)| entered.id == wanted.id).count();
+        while thread.len() > common {
+            thread.pop();
+        }
+        for runtime in &wanted[common..] {
+            let handle = Box::new(runtime.handle.clone());
+            let borrowed: *const tokio::runtime::Handle = &*handle;
+            // SAFETY: the guard borrows the boxed handle, which outlives it:
+            // the guard is declared first, so it is dropped first.
+            let guard = unsafe { (*borrowed).enter() };
+            #[cfg(test)]
+            RUNTIME_ENTERS.fetch_add(1, Ordering::Relaxed);
+            thread.push(ThreadEntered { _guard: guard, _handle: handle, id: runtime.id });
+        }
+    });
 }
 
 thread_local! {
@@ -217,6 +258,7 @@ impl Task {
         shared.running_at.store(std::ptr::from_ref(task.spawned_at).cast_mut(), Ordering::Relaxed);
         shared.schedtick.store(tick + 1, Ordering::Relaxed);
         let previous = current.replace(&*task.running);
+        reconcile_entered(&task.running.entered.borrow());
         let resumed = task.coroutine.resume(());
         current.set(previous);
         task.running.cx.set(std::ptr::null_mut());
@@ -314,20 +356,9 @@ fn suspend() {
 /// call per read on macOS).
 fn suspend_running(running: *const Running) {
     debug_assert!(!running.is_null());
-    // SAFETY: a goroutine is running on this thread, so its state is live.
-    let entered = unsafe { &(*running).entered };
-    // Exit the runtimes this goroutine entered, innermost first, so the
-    // goroutine that runs next starts from the thread's own context.
-    for runtime in entered.borrow_mut().iter_mut().rev() {
-        runtime.guard = None;
-    }
+    // The runtimes it entered stay entered (see `Running::entered`).
     // SAFETY: a goroutine is running on this thread, so its yielder is live.
     unsafe { (*(*running).yielder.get()).suspend(()) };
-    // Resumed (on the same thread): enter them again, outermost first.
-    // SAFETY: as above.
-    for runtime in unsafe { &(*running).entered }.borrow_mut().iter_mut() {
-        runtime.enter();
-    }
 }
 
 /// Waits for `future`: on a goroutine it is polled in place and the
@@ -504,8 +535,9 @@ pub fn block_on_in<F: Future>(handle: &tokio::runtime::Handle, future: F) -> F::
     impl Drop for Leave {
         fn drop(&mut self) {
             // SAFETY: the goroutine that entered is the one running.
-            let entered = unsafe { (*self.0).entered.borrow_mut().pop() };
-            drop(entered);
+            let entered = unsafe { &(*self.0).entered };
+            drop(entered.borrow_mut().pop());
+            reconcile_entered(&entered.borrow());
         }
     }
     // Already inside this runtime (the innermost one this goroutine entered,
@@ -518,10 +550,10 @@ pub fn block_on_in<F: Future>(handle: &tokio::runtime::Handle, future: F) -> F::
     if innermost == Some(id) && tokio::runtime::Handle::try_current().is_ok_and(|current| current.id() == id) {
         return block_on_at(site, future);
     }
-    let mut runtime = Entered { guard: None, handle: Box::new(handle.clone()), id };
-    runtime.enter();
     // SAFETY: a goroutine is running on this thread.
-    unsafe { (*running).entered.borrow_mut().push(runtime) };
+    let entered = unsafe { &(*running).entered };
+    entered.borrow_mut().push(Entered { handle: handle.clone(), id });
+    reconcile_entered(&entered.borrow());
     let _leave = Leave(running);
     block_on_at(site, future)
 }
@@ -2253,9 +2285,43 @@ mod tests {
         assert_eq!(workers.len(), 2, "{workers:?}");
     }
 
+    /// Goroutines in the same runtime switch on one worker without leaving
+    /// and re-entering it, waits that park the worker included (each resume
+    /// used to exit and enter again).
+    #[test]
+    fn goroutines_in_one_runtime_switch_without_leaving_it() {
+        let store = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let store = store.handle().clone();
+        let entries = spawn(STACK, move || {
+            let before = RUNTIME_ENTERS.load(Ordering::Relaxed);
+            let other = {
+                let store = store.clone();
+                spawn_local(STACK, move || {
+                    block_on_in(&store, async {
+                        for _ in 0..100 {
+                            tokio::task::yield_now().await;
+                        }
+                    });
+                })
+                .unwrap()
+            };
+            block_on_in(&store, async {
+                for _ in 0..100 {
+                    tokio::time::sleep(Duration::from_micros(10)).await;
+                }
+            });
+            other.join().unwrap();
+            RUNTIME_ENTERS.load(Ordering::Relaxed) - before
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        assert!(entries <= 4, "{entries} runtime entries");
+    }
+
     /// A goroutine that suspends inside a runtime it entered (a contended
-    /// lock in a polled future) leaves that runtime while others run: guards
-    /// never interleave across goroutines on one thread.
+    /// lock in a polled future) is out of that runtime while others not in
+    /// it run: guards never interleave across goroutines on one thread.
     #[test]
     fn entered_runtimes_follow_their_goroutine_across_suspends() {
         let store = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
