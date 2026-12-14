@@ -25,11 +25,12 @@ pub trait StatisticsSource: Send + Sync {
 
     /// Go `Handle.GetPhysicalTableStats(physicalID, tblInfo)`: [`Self::table`],
     /// where a cache miss also caches Go's `PseudoTable` for `table` when Go
-    /// would. `None` still stands for that `PseudoTable`.
+    /// would. `table` is asked only on a miss (a hit needs no table info).
+    /// `None` still stands for that `PseudoTable`.
     fn get_physical_table_stats(
         &self,
         physical_id: i64,
-        table: &PseudoStatsTable,
+        table: &mut dyn FnMut() -> Option<Arc<PseudoStatsTable>>,
     ) -> Option<Arc<tidb_stats::Table>> {
         let _ = table;
         self.table(physical_id)
@@ -60,7 +61,7 @@ impl StatisticsView {
     pub fn table(
         &self,
         physical_id: i64,
-        schema: &PseudoStatsTable,
+        schema: &mut dyn FnMut() -> Option<Arc<PseudoStatsTable>>,
     ) -> Option<Arc<tidb_stats::Table>> {
         self.source
             .get_physical_table_stats(physical_id, schema)

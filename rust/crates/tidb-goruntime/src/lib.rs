@@ -39,6 +39,7 @@ mod golock;
 pub mod chan;
 pub mod recovered;
 pub mod thread;
+pub mod time;
 pub mod go_runtime;
 pub mod go_strconv;
 mod go_string;

@@ -38,7 +38,7 @@ pub struct StatementObservation {
     pub secure_text: Option<String>,
     pub normalized: String,
     pub digest: tidb_parser::Digest,
-    pub started: std::time::Instant,
+    pub started: tidb_goruntime::time::Instant,
     pub start_time: chrono::DateTime<chrono::Utc>,
     pub label: String,
     pub prepared: bool,
@@ -81,7 +81,7 @@ pub struct StatementObservation {
 pub struct StatementPhases {
     pub parse: Duration,
     pub parse_before_start: Duration,
-    pub compile_started: Option<std::time::Instant>,
+    pub compile_started: Option<tidb_goruntime::time::Instant>,
     pub compile: Duration,
     pub compile_finished: bool,
     pub compile_measured: bool,
@@ -93,7 +93,7 @@ pub struct StatementPhases {
     /// Go `ExecStmt.retryCount`: the statement's pessimistic re-executions.
     pub exec_retry_count: u64,
     /// Go `ExecStmt.retryStartTime`: when the last re-execution began.
-    pub retry_start: Option<std::time::Instant>,
+    pub retry_start: Option<tidb_goruntime::time::Instant>,
     /// Go `StmtCtx.IsSQLRegistered`: `ExecuteStmt` registered the SQL text
     /// with Top SQL.
     pub sql_registered: bool,

@@ -2151,7 +2151,7 @@ impl KvRpcClient {
                 Err(_) => {
                     submission.cancellation.cancel();
                     let error = crate::Error::GrpcAPI(tonic::Status::deadline_exceeded(
-                        submission.timeout_reason(timeout, Instant::now()),
+                        submission.timeout_reason(timeout, crate::util::monotonic::Instant::now()),
                     ));
                     submission.complete_with_error(&error);
                     Err(error)

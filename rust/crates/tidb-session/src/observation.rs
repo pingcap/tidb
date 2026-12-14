@@ -150,7 +150,7 @@ impl Session {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             phases.exec_retry_count += 1;
-            phases.retry_start = Some(std::time::Instant::now());
+            phases.retry_start = Some(tidb_goruntime::time::Instant::now());
         }
     }
 
@@ -163,7 +163,7 @@ impl Session {
             // Named EXECUTE re-enters compilation; retain the outer start.
             phases
                 .compile_started
-                .get_or_insert_with(std::time::Instant::now);
+                .get_or_insert_with(tidb_goruntime::time::Instant::now);
         }
     }
 
@@ -214,11 +214,8 @@ impl Session {
     pub(crate) fn statement_cop_response_sink(
         &self,
     ) -> Option<Arc<dyn tidb_distsql::select_response::CopResponseSink>> {
-        let collect = self
-            .vars
-            .get_system(tidb_vardef::tidb_vars::TIDB_ENABLE_COLLECT_EXECUTION_INFO)
-            .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("ON"));
-        if !collect {
+        // The instance switch the sysvar reads (`get_tidb_enable_collect_execution_info`).
+        if !self.vars.enable_collect_execution_info() {
             return None;
         }
         let stats = Arc::clone(&self.statement_observation.as_ref()?.cop_stats);
@@ -409,7 +406,7 @@ impl Session {
             secure_text: None,
             normalized,
             digest,
-            started: std::time::Instant::now(),
+            started: tidb_goruntime::time::Instant::now(),
             start_time: chrono::Utc::now(),
             label: String::new(),
             prepared: false,
@@ -1336,7 +1333,7 @@ mod tests {
             Duration::ZERO
         );
         phases.exec_retry_count = 2;
-        phases.retry_start = Some(std::time::Instant::now());
+        phases.retry_start = Some(tidb_goruntime::time::Instant::now());
         let retry = phases.exec_retry_time(Duration::from_millis(100));
         // The last attempt began just now, so nearly all of the 97ms left
         // after parsing and compiling belongs to the failed attempts.

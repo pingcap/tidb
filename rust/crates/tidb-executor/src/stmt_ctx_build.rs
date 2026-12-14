@@ -38,6 +38,25 @@ use crate::StmtOutput;
 
 use tidb_hack::GoToLower;
 
+/// A statement's privilege checks ([`StmtCtxSession::statement_privilege_checks`]).
+/// `None` is a session that enforces no privileges (Go's nil manager).
+pub struct StatementPrivilegeChecks {
+    /// Go `privilege.HasExplicitReplicaWriterAdmin` /
+    /// `CanWriteReadOnlySchema` for this session (bf712cf67f6).
+    pub schema_read_only_write: Option<tidb_sessionctx::SchemaReadOnlyWriteCheck>,
+    /// Go `PrivilegeChecker.RequestDynamicVerification` for checks Go makes
+    /// while building and evaluating an extension function.
+    pub dynamic: Option<tidb_sessionctx::DynamicPrivilegeCheck>,
+    /// Go `privilege.Manager.RequestVerificationWithUser` for the planner's
+    /// view expansion: whether an account -- matched against the stored ones
+    /// by host pattern, with its default roles -- holds a privilege.
+    pub view_definer: Option<tidb_sessionctx::ViewDefinerPrivilegeCheck>,
+    /// Go `privilege.Manager.RequestVerification(activeRoles, ...)` for the
+    /// planner: whether this session's account, with its active roles, holds
+    /// a privilege.
+    pub session: Option<crate::SessionPrivilegeCheck>,
+}
+
 /// The statement context's SESSION-VARIABLE half: what Go's
 /// `ResetContextOfStmt` and the planner read off `SessionVars`' typed fields
 /// (`AllowWriteRowID`, `CTEMaxRecursionDepth`, `SQLMode`...), each maintained
@@ -1858,6 +1877,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         };
         self.statement_result_authority_ref()
             .replace(Some(result_authority));
+        let privilege_checks = self.statement_privilege_checks();
         let session_state = crate::StmtContextSessionState {
             mpp_query_info: Arc::clone(&self.mpp_query_info_ref()),
             mpp_server_id: (self.server_id_getter_ref())(),
@@ -1891,11 +1911,11 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             connection_charset,
             connection_collation,
             default_collation_for_utf8mb4,
-            dynamic_privilege: self.dynamic_privilege_check(),
-            schema_read_only_write: self.schema_read_only_write_check(),
+            dynamic_privilege: privilege_checks.dynamic,
+            schema_read_only_write: privilege_checks.schema_read_only_write,
             sequence_read_only_check: self.sequence_read_only_check(),
-            view_definer_privilege: self.view_definer_privilege_check(),
-            session_privilege: self.session_privilege_check(),
+            view_definer_privilege: privilege_checks.view_definer,
+            session_privilege: privilege_checks.session,
             mdl_related_table: self.mdl_related_table_recorder(),
             related_table_ids: self.related_table_ids_recorder(),
             sql_executor: self.sql_executor(),
@@ -2873,11 +2893,6 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     /// transaction's historical schema (Go `TxnCtx.InfoSchema`), otherwise the
     /// session's catalog.
     fn with_txn_catalog<T>(&self, body: impl FnOnce(&crate::SessionExtendedInfoSchema) -> T, ) -> Result<T, DriverError>;
-    /// Go `privilege.Manager.RequestVerificationWithUser` for the planner's
-    /// view expansion: whether an account -- matched against the stored ones by
-    /// host pattern, with its default roles -- holds a privilege. `None` is a
-    /// session that enforces no privileges (Go's nil manager).
-    fn view_definer_privilege_check(&self) -> Option<crate::ViewDefinerPrivilegeCheck>;
     /// Go `sysvar.go`'s `GetSession` hook on `warning_count`, which returns
     /// `s.SysWarningCount`.
     fn sys_warning_count(&self) -> usize;
@@ -2899,24 +2914,14 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     /// Go `kv.Storage.GetMinSafeTS` of the session's store, which the
     /// statement's `GetStmtMinSafeTime` reads; `None` without a store.
     fn min_safe_ts_provider(&self) -> Option<tidb_sessionctx::MinSafeTsProvider>;
-    /// Go `privilege.Manager.RequestVerification(activeRoles, ...)` for the
-    /// planner: whether this session's account, with its active roles, holds
-    /// a privilege. `None` is a session that enforces no privileges.
-    fn session_privilege_check(&self) -> Option<crate::SessionPrivilegeCheck>;
-    /// Go `PrivilegeChecker.RequestDynamicVerification` for checks Go makes
-    /// while building and evaluating an extension function. `None` is an
-    /// unrestricted session.
-    fn dynamic_privilege_check(&self) -> Option<tidb_sessionctx::DynamicPrivilegeCheck>;
-    /// Go `privilege.HasExplicitReplicaWriterAdmin` /
-    /// `CanWriteReadOnlySchema` for this session (bf712cf67f6).
-    fn schema_read_only_write_check(&self) -> Option<tidb_sessionctx::SchemaReadOnlyWriteCheck> {
-        None
-    }
     /// Go `sequenceOperator.checkReadOnly`'s latest-schema check for this
     /// session (bf712cf67f6).
     fn sequence_read_only_check(&self) -> Option<tidb_sessionctx::SequenceReadOnlyCheck> {
         None
     }
+    /// The statement's privilege checks, built over one reading of the
+    /// session's account ([`StatementPrivilegeChecks`]).
+    fn statement_privilege_checks(&self) -> StatementPrivilegeChecks;
     /// Go SessionVars.ConstraintCheckInPlacePessimistic, read live per statement.
     fn pessimistic_constraint_check_in_place(&self) -> bool;
     /// The node's followed cluster schema version, or 0 for a tier with no

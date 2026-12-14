@@ -506,7 +506,7 @@ impl BatchPendingResponses {
     /// stream (client-go's `c.batched`); unpublished entries are not counted.
     pub(crate) fn inspect(
         &self,
-        now: std::time::Instant,
+        now: crate::util::monotonic::Instant,
     ) -> std::collections::BTreeMap<usize, PendingBatchRequestStats> {
         const SLOW_THRESHOLD: std::time::Duration = std::time::Duration::from_secs(30);
         const HANG_THRESHOLD: std::time::Duration = std::time::Duration::from_secs(90);
@@ -577,7 +577,7 @@ impl BatchPendingResponses {
             id,
             forwarded_host,
             sender,
-            Arc::new(BatchRequestTelemetry::new(0, std::time::Instant::now())),
+            Arc::new(BatchRequestTelemetry::new(0, crate::util::monotonic::Instant::now())),
             None,
         );
         receiver
@@ -707,7 +707,7 @@ impl BatchPendingResponses {
 
     /// Marks every group entry sent after the outbound stream accepts its
     /// protobuf envelope.
-    pub(crate) fn mark_sent(&self, ids: &[u64], now: std::time::Instant) {
+    pub(crate) fn mark_sent(&self, ids: &[u64], now: crate::util::monotonic::Instant) {
         for shard in self.shards.iter() {
             if shard.count.load(Ordering::Acquire) == 0 {
                 continue;
@@ -812,7 +812,7 @@ impl BatchPendingResponses {
     pub(crate) fn deliver_entry(
         entry: Option<BatchPendingResponse>,
         response: Result<BatchCommandResponse>,
-        received_at: std::time::Instant,
+        received_at: crate::util::monotonic::Instant,
         observe: impl FnOnce(&BatchRequestTelemetry),
         cancelled: impl FnOnce(&BatchRequestTelemetry, Option<BatchResponsePayload>),
     ) -> BatchResponseDisposition {
@@ -894,7 +894,7 @@ impl BatchPendingResponses {
         cancelled: impl FnOnce(&BatchRequestTelemetry, Option<BatchResponsePayload>),
     ) -> BatchResponseDisposition {
         let entry = self.take_any(id);
-        Self::deliver_entry(entry, response, std::time::Instant::now(), observe, cancelled)
+        Self::deliver_entry(entry, response, crate::util::monotonic::Instant::now(), observe, cancelled)
     }
 
     fn retire_failed_entries<F>(retired: Vec<BatchPendingResponse>, mut error: F) -> usize
@@ -1846,7 +1846,7 @@ mod tests {
         let (tx2, _rx2) = oneshot::channel();
         let (tx3, _rx3) = oneshot::channel();
         let (tx4, _rx4) = oneshot::channel();
-        let now = std::time::Instant::now();
+        let now = crate::util::monotonic::Instant::now();
 
         pending.register_batch_for_connection(
             0,
@@ -1905,7 +1905,7 @@ mod tests {
         let pending = BatchPendingResponses::with_connections(4);
         let labels0 = Arc::new(BatchStreamMetricLabels::new("127.0.0.1:20160".to_owned(), 0, false));
         let labels1 = Arc::new(BatchStreamMetricLabels::new("127.0.0.1:20160".to_owned(), 1, false));
-        let now = std::time::Instant::now();
+        let now = crate::util::monotonic::Instant::now();
         let (tx0, mut rx0) = oneshot::channel();
         let (tx1, mut rx1) = oneshot::channel();
         pending.register_batch_for_connection(

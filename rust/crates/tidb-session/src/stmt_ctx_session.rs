@@ -503,10 +503,6 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         Session::with_txn_catalog(self, body)
     }
 
-    fn view_definer_privilege_check(&self) -> Option<tidb_sessionctx::ViewDefinerPrivilegeCheck> {
-        Session::request_verification_with_user(self)
-    }
-
     fn sys_warning_count(&self) -> usize {
         Session::sys_warning_count(self)
     }
@@ -538,20 +534,12 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         self.min_safe_ts_provider.clone()
     }
 
-    fn session_privilege_check(&self) -> Option<tidb_sessionctx::SessionPrivilegeCheck> {
-        Session::session_privilege_check(self)
-    }
-
-    fn schema_read_only_write_check(&self) -> Option<tidb_sessionctx::SchemaReadOnlyWriteCheck> {
-        Session::schema_read_only_write_check(self)
-    }
-
     fn sequence_read_only_check(&self) -> Option<tidb_sessionctx::SequenceReadOnlyCheck> {
         Session::sequence_read_only_check(self)
     }
 
-    fn dynamic_privilege_check(&self) -> Option<tidb_sessionctx::DynamicPrivilegeCheck> {
-        Session::dynamic_privilege_check(self)
+    fn statement_privilege_checks(&self) -> tidb_executor::stmt_ctx_build::StatementPrivilegeChecks {
+        Session::statement_privilege_checks(self)
     }
 
     fn pessimistic_constraint_check_in_place(&self) -> bool {

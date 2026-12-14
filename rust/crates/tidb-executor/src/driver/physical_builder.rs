@@ -24,7 +24,8 @@ use crate::mem_table_retrieval::StmtMemTableRetrieval as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tidb_goruntime::time::Instant;
 
 use crate::access_path::{HandleOutputColumn, LookupProbePart};
 use crate::batch_point_get::BatchPointGetExec;
@@ -634,7 +635,8 @@ impl Executor for SqlKillerCheckExec {
     }
 
     fn close(&mut self) -> Result<(), crate::ExecError> {
-        let close_started = Instant::now();
+        // std's: the trace span below converts it to wall time.
+        let close_started = std::time::Instant::now();
         let start = self.runtime_stats.as_ref().map(|_| close_started);
         let result = tidb_driver_error::panic_recovery::recover_executor_panic(|| self.child.close());
         if let (Some(stats), Some(start)) = (&self.runtime_stats, start) {

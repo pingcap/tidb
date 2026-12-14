@@ -977,11 +977,33 @@ pub fn set_sys_var(name: &str, value: &str) {
 /// indexed by registry position so a read needs no second string probe.
 #[must_use]
 pub fn sys_var_index_lookup(name: &str) -> Option<usize> {
+    // A statement reads a few dozen variables by name, almost all through
+    // the same literals: a per-thread cache keyed by the name's address
+    // skips the case scan and the hash. An entry counts only when the
+    // registry's name at that index equals `name`, so a reused address can
+    // never answer for another name.
+    thread_local! {
+        static RECENT: [std::cell::Cell<(usize, usize)>; 64] =
+            const { [const { std::cell::Cell::new((0, usize::MAX)) }; 64] };
+    }
+    let address = name.as_ptr() as usize;
+    let slot = ((address >> 3) ^ name.len()) & 63;
+    if let Ok(Some(index)) = RECENT.try_with(|recent| {
+        let (cached, index) = recent[slot].get();
+        (cached == address && SYS_VARS.get(index).is_some_and(|definition| definition.name == name))
+            .then_some(index)
+    }) {
+        return Some(index);
+    }
     let lowered = lowered_if_needed(name);
-    sys_var_index()
-        .get(lowered.as_ref())
-        .copied()
-        .or_else(|| dynamic_sys_vars().names.get(lowered.as_ref()).copied())
+    let index = sys_var_index().get(lowered.as_ref()).copied();
+    if let Some(index) = index {
+        if SYS_VARS[index].name == name {
+            let _ = RECENT.try_with(|recent| recent[slot].set((address, index)));
+        }
+        return Some(index);
+    }
+    dynamic_sys_vars().names.get(lowered.as_ref()).copied()
 }
 
 /// The registry index of one `&'static` variable name, resolved on first use.
@@ -1940,6 +1962,23 @@ mod variable_core_tests {
 
 #[cfg(test)]
 mod tests {
+    /// The lookup cache is keyed by the name's address but answers only for
+    /// the name the registry holds there: a buffer reused for another name
+    /// at the same address resolves to that name.
+    #[test]
+    fn a_reused_name_buffer_resolves_to_its_new_name() {
+        let mut name = String::from("sql_mode");
+        let sql_mode = sys_var_index_lookup(&name).expect("sql_mode is registered");
+        assert_eq!(sys_var_index_lookup(&name), Some(sql_mode));
+        let address = name.as_ptr();
+        name.replace_range(.., "hostname");
+        assert_eq!(name.as_ptr(), address, "the test needs the same address");
+        let hostname = sys_var_index_lookup(&name).expect("hostname is registered");
+        assert_ne!(hostname, sql_mode);
+        assert_eq!(SYS_VARS[hostname].name, "hostname");
+        assert_eq!(sys_var_index_lookup("SQL_MODE"), Some(sql_mode));
+    }
+
     use super::*;
 
     /// Binary lookup requires sorted, unique, lower-case registry names.

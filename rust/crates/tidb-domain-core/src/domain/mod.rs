@@ -119,8 +119,13 @@ impl tidb_stats_handle::StatisticsSource for ClusterStatisticsSource {
     fn get_physical_table_stats(
         &self,
         physical_id: i64,
-        table: &tidb_stats::PseudoStatsTable,
+        table: &mut dyn FnMut() -> Option<Arc<tidb_stats::PseudoStatsTable>>,
     ) -> Option<Arc<tidb_stats::Table>> {
+        // Go reads the cache first; the table info only shapes a miss.
+        if let Some(statistics) = self.table(physical_id) {
+            return Some(statistics);
+        }
+        let table = table()?;
         self.0
             .get_physical_table_stats(physical_id, table.partitioned, table.cacheable, || {
                 tidb_stats::pseudo_table(&table.info.read(), false, true)

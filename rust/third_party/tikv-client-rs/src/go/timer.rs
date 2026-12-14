@@ -12,7 +12,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
-use std::time::Instant;
+use crate::util::monotonic::Instant;
 
 /// One armed timer: its waker until it fires or its sleep is dropped.
 struct Slot {

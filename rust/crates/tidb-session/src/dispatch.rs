@@ -923,7 +923,7 @@ impl Session {
         execution: &tidb_executor::PlanCacheExecution,
         prepared: &crate::PreparedAst,
     ) -> Result<Option<PendingExecution>, DriverError> {
-        let started = std::time::Instant::now();
+        let started = tidb_goruntime::time::Instant::now();
         let cache_hit = execution.cache_hit();
         let schema_version = execution.schema_version();
         let table_names = execution.plan().table_names().to_vec();
@@ -1638,7 +1638,7 @@ impl Session {
         // compile succeeds (`session.go:2624`); a failed compile returns
         // before the observation. This door is where preprocess, privilege,
         // and planning happen, so it is the compile boundary.
-        let started = std::time::Instant::now();
+        let started = tidb_goruntime::time::Instant::now();
         self.start_observation_compile();
         // Go `executor.Compile`; the executor hands over to `session.runStmt`
         // where planning ends and execution begins, and a statement that

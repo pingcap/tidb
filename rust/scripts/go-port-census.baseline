@@ -12,5 +12,5 @@
  "6.statement_var_snapshot_fields": 104,
  "6.stmt_context_fields": 303,
  "6.stmt_context_with_setters": 219,
- "6.stmt_ctx_session_methods": 135
+ "6.stmt_ctx_session_methods": 132
 }

@@ -1370,7 +1370,7 @@ fn oracle_opener(
     last_commit_ts: std::sync::Arc<std::sync::atomic::AtomicU64>,
 ) -> TransactionOpener {
     Box::new(move |_options| {
-        let begin = std::time::Instant::now();
+        let begin = tidb_goruntime::time::Instant::now();
         let transaction = pending.and_then(|pending| pending.wait());
         // Go `txnFuture.wait`.
         tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/txnFutureWait");
@@ -1406,10 +1406,10 @@ pub(crate) struct TxnEvents {
     events: Vec<TxnEvent>,
     deferred_sql_bytes: usize,
     /// Go `lastInstant`; `None` is Go's zero time.
-    last_instant: Option<std::time::Instant>,
+    last_instant: Option<tidb_goruntime::time::Instant>,
     /// Go `enterTxnInstant`; `None` is Go's zero time, also standing for
     /// Go's nil `events`.
-    enter_txn_instant: Option<std::time::Instant>,
+    enter_txn_instant: Option<tidb_goruntime::time::Instant>,
     /// Whether this statement's `OnStmtStart` event is recorded: Go starts
     /// a statement once in `ExecuteStmt`, where a query here starts its
     /// provider again when it opens.
@@ -1427,7 +1427,7 @@ pub(crate) struct TxnEvent {
 }
 
 /// Go `time.Since` of a zero `time.Time`: `maxDuration`.
-fn since(instant: Option<std::time::Instant>) -> std::time::Duration {
+fn since(instant: Option<tidb_goruntime::time::Instant>) -> std::time::Duration {
     instant.map_or(std::time::Duration::from_nanos(i64::MAX as u64), |instant| instant.elapsed())
 }
 
@@ -1494,7 +1494,7 @@ impl TxnEvents {
             self.reset_events();
         }
         self.events.push(TxnEvent { event: name, duration: since(self.last_instant), redact_mode: String::new() });
-        self.last_instant = Some(std::time::Instant::now());
+        self.last_instant = Some(tidb_goruntime::time::Instant::now());
         self.events.last_mut().expect("just pushed")
     }
 
@@ -1502,7 +1502,7 @@ impl TxnEvents {
     fn reset_events(&mut self) {
         self.events.clear();
         self.deferred_sql_bytes = 0;
-        self.enter_txn_instant = Some(std::time::Instant::now());
+        self.enter_txn_instant = Some(tidb_goruntime::time::Instant::now());
     }
 
     /// Go `EnterNewTxn`'s events.
@@ -1583,6 +1583,6 @@ impl TxnEvents {
         // Go `clear(m.events)`: the raw SQL kept for lazy redaction goes.
         self.events.clear();
         self.deferred_sql_bytes = 0;
-        self.last_instant = Some(std::time::Instant::now());
+        self.last_instant = Some(tidb_goruntime::time::Instant::now());
     }
 }

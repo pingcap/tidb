@@ -11,7 +11,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{OnceLock, Arc, Mutex};
 use std::time::Duration;
-use std::time::Instant;
+use crate::util::monotonic::Instant;
 use std::time::SystemTime;
 
 use crate::proto::tikvpb;
@@ -2260,8 +2260,9 @@ impl BatchCommandsDispatcher {
                         let metrics = dispatcher.conn_metrics();
                         let head_received_at =
                             collector.last_head_received_at.unwrap_or(send_loop_started);
-                        idle_deadline =
-                            tokio::time::Instant::from_std(head_received_at) + idle_timeout;
+                        // `head_received_at + idle_timeout` on Tokio's clock.
+                        idle_deadline = tokio::time::Instant::now()
+                            + idle_timeout.saturating_sub(head_received_at.elapsed());
                         metrics.observe_pending_requests(receiver.len() + collected.len());
                         metrics.observe_best_batch_size(policy.average_batch_wait_size);
                         metrics.observe_head_arrival_interval(

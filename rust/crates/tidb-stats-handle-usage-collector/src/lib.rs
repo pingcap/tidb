@@ -19,7 +19,8 @@
 use tidb_jemalloc as _;
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tidb_goruntime::time::Instant;
 
 use tidb_goruntime::proc;
 use tidb_goruntime::sync::Mutex;

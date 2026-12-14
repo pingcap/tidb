@@ -21,7 +21,7 @@ use crate::client_socket::ClientSocket;
 use crate::packet_read_loop::PacketIo;
 use tidb_session::domain::peer_address::PeerAddress;
 use std::sync::Arc;
-use std::time::Instant;
+use tidb_goruntime::time::Instant;
 
 use tidb_format_textrow::result_encoder::ResultEncoder;
 use crate::command::decode_command;
@@ -2387,7 +2387,7 @@ fn run_connection_commands<S: QuerySession>(
     let mut last_metrics_sql_type = "general";
     // Go `clientConn.lastActive`: the moment the previous command finished;
     // `dispatch` observes the idle gap before every command (`conn.go:1446`).
-    let mut last_active = std::time::Instant::now();
+    let mut last_active = tidb_goruntime::time::Instant::now();
     // Go's `SetReadDeadline` before every packet is a netpoll bookkeeping
     // update, never a syscall. `set_read_timeout` is `setsockopt`, so the
     // socket is only rebound when `@@wait_timeout` actually changed; the
@@ -2600,7 +2600,7 @@ fn run_connection_commands<S: QuerySession>(
                 &error,
             );
         }
-        last_active = std::time::Instant::now();
+        last_active = tidb_goruntime::time::Instant::now();
         // Go `clientConn.dispatch`'s deferred `OnConnActive`.
         if let Some(controller) = crate::standby_node::server_standby_controller() {
             controller.on_conn_active();
@@ -2659,7 +2659,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
         let command_metrics = &mut *self.command_metrics;
         let pending_extension = &mut *self.pending_extension;
 
-                    let query_started = std::time::Instant::now();
+                    let query_started = tidb_goruntime::time::Instant::now();
                     commands.text_query_commands += 1;
                     // `decode_command` has already trimmed exactly one terminal
                     // NUL for issue 1989. Embedded and repeated NUL bytes remain
@@ -3132,7 +3132,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
         let command_metrics = &mut *self.command_metrics;
         let pending_extension = &mut *self.pending_extension;
 
-                    let execute_started = std::time::Instant::now();
+                    let execute_started = tidb_goruntime::time::Instant::now();
                     commands.stmt_execute_commands += 1;
                     let statement_id = match prepared_statement_id(&bytes) {
                         Ok(statement_id) => statement_id,

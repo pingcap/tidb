@@ -7,6 +7,7 @@ mod execdetails;
 mod failpoint;
 pub mod iter;
 mod misc;
+pub mod monotonic;
 mod pd_interceptor;
 mod rate_limit;
 mod request_source;

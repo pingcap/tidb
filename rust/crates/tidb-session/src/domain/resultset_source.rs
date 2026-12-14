@@ -133,7 +133,7 @@ impl<'a, S: ResultSetSource + ?Sized> PullTimedResultSetSource<'a, S> {
     }
 
     fn timed<T>(&mut self, pull: impl FnOnce(&mut S) -> T) -> T {
-        let started = std::time::Instant::now();
+        let started = tidb_goruntime::time::Instant::now();
         let result = pull(self.inner);
         self.pulled += started.elapsed();
         result

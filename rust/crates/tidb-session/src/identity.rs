@@ -178,36 +178,65 @@ impl Session {
             || self.schema_read_only_bypass.iter().any(|target| target == database)
     }
 
+    /// What this statement's privilege checks read of the session, built
+    /// once and shared by every check (each used to clone the registry, the
+    /// account and the roles for itself). `None` without an identity or a
+    /// registry.
+    fn statement_account(&self) -> Option<Arc<StatementAccount>> {
+        let (user, host) = self.current_identity()?;
+        let registry = self.privileges.as_ref()?;
+        Some(Arc::new(StatementAccount {
+            registry: registry.clone(),
+            user: user.to_owned(),
+            host: host.to_owned(),
+            roles: self.active_roles().to_vec(),
+            access_checks: self.extension_access_check_funcs.clone(),
+            auth_plugin: self.auth_plugin_verification.clone(),
+        }))
+    }
+
+    /// The statement context's privilege checks, over one
+    /// [`StatementAccount`]. A bypassed session enforces none of them but the
+    /// read-only-schema check, which reports it as an admin.
+    pub(crate) fn statement_privilege_checks(&self) -> tidb_executor::stmt_ctx_build::StatementPrivilegeChecks {
+        let account = self.statement_account();
+        let enforced = account.as_ref().filter(|_| !self.privilege_bypassed);
+        tidb_executor::stmt_ctx_build::StatementPrivilegeChecks {
+            schema_read_only_write: self.schema_read_only_write_check_over(account.clone()),
+            dynamic: enforced.map(dynamic_privilege_check_over),
+            view_definer: enforced.map(view_definer_privilege_check_over),
+            session: enforced.map(session_privilege_check_over),
+        }
+    }
+
     /// An owned [`Self::has_explicit_replica_writer_admin`] (asked with
     /// `None`) and [`Self::can_write_read_only_schema`] (`Some(database)`)
     /// for the statement context.
     #[must_use]
     pub(crate) fn schema_read_only_write_check(&self) -> Option<tidb_sessionctx::SchemaReadOnlyWriteCheck> {
+        self.schema_read_only_write_check_over(self.statement_account())
+    }
+
+    fn schema_read_only_write_check_over(
+        &self,
+        account: Option<Arc<StatementAccount>>,
+    ) -> Option<tidb_sessionctx::SchemaReadOnlyWriteCheck> {
         let bypass = self.schema_read_only_bypass.clone();
-        let account = match (self.current_identity(), self.privileges.as_ref()) {
-            (Some((user, host)), Some(registry)) => Some((
-                registry.clone(),
-                user.to_owned(),
-                host.to_owned(),
-                self.active_roles().to_vec(),
-                self.privilege_bypassed,
-            )),
-            _ => None,
-        };
         if account.is_none() && bypass.is_empty() {
             return None;
         }
+        let bypassed = self.privilege_bypassed;
         Some(Arc::new(move |database: Option<&str>| {
-            let admin = account.as_ref().is_some_and(|(registry, user, host, roles, bypassed)| {
-                *bypassed
+            let admin = account.as_ref().is_some_and(|account| {
+                bypassed
                     || tidb_privilege::UserPrivileges {
-                        user,
-                        host,
-                        handle: registry,
+                        user: &account.user,
+                        host: &account.host,
+                        handle: &account.registry,
                         extension_access_check_funcs: &[],
                         auth_plugin: None,
                     }
-                    .has_explicitly_granted_dynamic_privilege(roles, REPLICA_WRITER_ADMIN_PRIV, false)
+                    .has_explicitly_granted_dynamic_privilege(&account.roles, REPLICA_WRITER_ADMIN_PRIV, false)
             });
             admin || database.is_some_and(|database| bypass.iter().any(|target| target == database))
         }))
@@ -218,56 +247,16 @@ impl Session {
     /// unrestricted session.
     #[must_use]
     pub(crate) fn dynamic_privilege_check(&self) -> Option<tidb_sessionctx::DynamicPrivilegeCheck> {
-        let (registry, user, host) = self.privilege_context()?;
-        let registry = registry.clone();
-        let (user, host) = (user.to_owned(), host.to_owned());
-        let roles = self.active_roles().to_vec();
-        let auth_plugin = self.auth_plugin_verification.clone();
-        Some(Arc::new(move |name: &str, grantable: bool| {
-            dynamic_privilege(
-                &registry,
-                &user,
-                &host,
-                &roles,
-                auth_plugin.as_ref(),
-                name,
-                grantable,
-            )
-        }))
+        self.privilege_context()?;
+        self.statement_account().as_ref().map(dynamic_privilege_check_over)
     }
 
     /// Go `privilege.Manager.RequestVerification(activeRoles, ...)` for the
     /// planner: whether this session's account, with its active roles, holds
     /// a privilege. `None` is a session that enforces no privileges.
     pub(crate) fn session_privilege_check(&self) -> Option<tidb_sessionctx::SessionPrivilegeCheck> {
-        let (registry, user, host) = self.privilege_context()?;
-        let registry = registry.clone();
-        let (user, host) = (user.to_owned(), host.to_owned());
-        let roles = self.active_roles().to_vec();
-        let access_checks = self.extension_access_check_funcs.clone();
-        let auth_plugin = self.auth_plugin_verification.clone();
-        Some(Arc::new(
-            move |database: &str,
-                  table: &str,
-                  _column: &str,
-                  privilege: tidb_mysql::PrivilegeType| {
-                tidb_executor::table_privilege::global_privileges_of(privilege)
-                    .into_iter()
-                    .any(|global| {
-                        scoped_privilege(
-                            &registry,
-                            &user,
-                            &host,
-                            &access_checks,
-                            auth_plugin.as_ref(),
-                            &roles,
-                            database,
-                            table,
-                            global,
-                        )
-                    })
-            },
-        ))
+        self.privilege_context()?;
+        self.statement_account().as_ref().map(session_privilege_check_over)
     }
 
     /// [`Self::has_scoped_privilege`] at table scope, the name the executor
@@ -919,39 +908,8 @@ impl Session {
     pub(crate) fn request_verification_with_user(
         &self,
     ) -> Option<tidb_sessionctx::ViewDefinerPrivilegeCheck> {
-        let (registry, _, _) = self.privilege_context()?;
-        let registry = registry.clone();
-        Some(Arc::new(
-            move |user: &str,
-                  host: &str,
-                  database: &str,
-                  table: &str,
-                  _column: &str,
-                  privilege: tidb_mysql::PrivilegeType| {
-                registry.log_ensure_active_user(user);
-                let account = registry
-                    .matching_account(user, host)
-                    .unwrap_or_else(|| (user.to_owned(), host.to_owned()));
-                let roles = registry.default_roles(&account);
-                tidb_executor::table_privilege::global_privileges_of(privilege)
-                    .into_iter()
-                    .any(|global| {
-                        // Go `RequestVerificationWithUser` asks the handle
-                        // alone: no extension's access check.
-                        scoped_privilege(
-                            &registry,
-                            &account.0,
-                            &account.1,
-                            &[],
-                            None,
-                            &roles,
-                            database,
-                            table,
-                            global,
-                        )
-                    })
-            },
-        ))
+        self.privilege_context()?;
+        self.statement_account().as_ref().map(view_definer_privilege_check_over)
     }
 
     /// Go `Preprocess`'s walk alone, for a caller that records nothing on
@@ -1999,4 +1957,81 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
             _ => None,
         }
     }
+}
+
+/// What a statement's privilege checks read of its session
+/// ([`Session::statement_privilege_checks`]).
+pub(crate) struct StatementAccount {
+    registry: tidb_privilege::PrivilegeRegistry,
+    user: String,
+    host: String,
+    roles: Vec<tidb_privilege::Account>,
+    access_checks: Vec<tidb_extension::AccessCheckFunc>,
+    auth_plugin: Option<tidb_privilege::AuthPluginVerification>,
+}
+
+fn dynamic_privilege_check_over(account: &Arc<StatementAccount>) -> tidb_sessionctx::DynamicPrivilegeCheck {
+    let account = Arc::clone(account);
+    Arc::new(move |name: &str, grantable: bool| {
+        dynamic_privilege(
+            &account.registry,
+            &account.user,
+            &account.host,
+            &account.roles,
+            account.auth_plugin.as_ref(),
+            name,
+            grantable,
+        )
+    })
+}
+
+fn session_privilege_check_over(account: &Arc<StatementAccount>) -> tidb_sessionctx::SessionPrivilegeCheck {
+    let account = Arc::clone(account);
+    Arc::new(
+        move |database: &str, table: &str, _column: &str, privilege: tidb_mysql::PrivilegeType| {
+            tidb_executor::table_privilege::global_privileges_of(privilege)
+                .into_iter()
+                .any(|global| {
+                    scoped_privilege(
+                        &account.registry,
+                        &account.user,
+                        &account.host,
+                        &account.access_checks,
+                        account.auth_plugin.as_ref(),
+                        &account.roles,
+                        database,
+                        table,
+                        global,
+                    )
+                })
+        },
+    )
+}
+
+/// Go `RequestVerificationWithUser`: the view definer's grants, read from
+/// the registry alone.
+fn view_definer_privilege_check_over(account: &Arc<StatementAccount>) -> tidb_sessionctx::ViewDefinerPrivilegeCheck {
+    let account = Arc::clone(account);
+    Arc::new(
+        move |user: &str,
+              host: &str,
+              database: &str,
+              table: &str,
+              _column: &str,
+              privilege: tidb_mysql::PrivilegeType| {
+            let registry = &account.registry;
+            registry.log_ensure_active_user(user);
+            let definer = registry
+                .matching_account(user, host)
+                .unwrap_or_else(|| (user.to_owned(), host.to_owned()));
+            let roles = registry.default_roles(&definer);
+            tidb_executor::table_privilege::global_privileges_of(privilege)
+                .into_iter()
+                .any(|global| {
+                    // Go `RequestVerificationWithUser` asks the handle
+                    // alone: no extension's access check.
+                    scoped_privilege(registry, &definer.0, &definer.1, &[], None, &roles, database, table, global)
+                })
+        },
+    )
 }
