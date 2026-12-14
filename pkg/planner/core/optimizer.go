@@ -299,7 +299,7 @@ func CheckTableLock(ctx tablelock.TableLockReadContext, is infoschema.InfoSchema
 }
 
 // CheckTableMode checks if the table is accessible by table mode, only TableModeNormal can be accessed.
-func CheckTableMode(node *resolve.NodeW) error {
+func CheckTableMode(node *resolve.NodeW, extraTables ...*model.TableInfo) error {
 	// First make exceptions for stmt that only visit table meta;
 	// For example, `describe <table_name>` and `show create table <table_name>`;
 	switch node.Node.(type) {
@@ -314,6 +314,14 @@ func CheckTableMode(node *resolve.NodeW) error {
 		}
 		for _, tblNameW := range node.GetResolveContext().GetTableNames() {
 			if err := dbutil.CheckTableModeIsNormal(tblNameW.Name, tblNameW.TableInfo.Mode); err != nil {
+				return err
+			}
+		}
+		for _, tblInfo := range extraTables {
+			if tblInfo == nil {
+				continue
+			}
+			if err := dbutil.CheckTableModeIsNormal(tblInfo.Name, tblInfo.Mode); err != nil {
 				return err
 			}
 		}
@@ -343,6 +351,9 @@ func CascadesOptimize(ctx context.Context, sctx base.PlanContext, flag uint64, l
 	flag = adjustOptimizationFlags(flag, logic)
 	logic, err := normalizeOptimize(ctx, flag, logic)
 	if err != nil {
+		return nil, nil, 0, err
+	}
+	if err := recordMaskingPolicyReads(ctx, sctx, logic); err != nil {
 		return nil, nil, 0, err
 	}
 	if !AllowCartesianProduct.Load() && existsCartesianProduct(logic) {
@@ -378,6 +389,9 @@ func VolcanoOptimize(ctx context.Context, sctx base.PlanContext, flag uint64, lo
 	if err != nil {
 		return nil, nil, 0, err
 	}
+	if err := recordMaskingPolicyReads(ctx, sctx, logic); err != nil {
+		return nil, nil, 0, err
+	}
 	if !AllowCartesianProduct.Load() && existsCartesianProduct(logic) {
 		return nil, nil, 0, errors.Trace(plannererrors.ErrCartesianProductUnsupported)
 	}
@@ -404,7 +418,7 @@ func adjustOptimizationFlags(flag uint64, logic base.LogicalPlan) uint64 {
 		flag |= rule.FlagFullTextIndexResolveProjection
 		flag |= rule.FlagFullTextIndexResolveReject
 	}
-	// InternalSQLScanUserTable is for ttl scan.
+	// InternalSQLScanUserTable is for internal SQL that scans user tables, for example TTL scan and MV MLOG scans.
 	if !logic.SCtx().GetSessionVars().InRestrictedSQL || logic.SCtx().GetSessionVars().InternalSQLScanUserTable {
 		flag |= rule.FlagCollectPredicateColumnsPoint
 		flag |= rule.FlagSyncWaitStatsLoadPoint

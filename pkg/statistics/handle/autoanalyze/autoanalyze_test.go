@@ -30,8 +30,6 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/sessionctx"
-	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
-	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/statistics"
 	"github.com/pingcap/tidb/pkg/statistics/handle/autoanalyze"
 	statstestutil "github.com/pingcap/tidb/pkg/statistics/handle/ddl/testutil"
@@ -45,7 +43,6 @@ import (
 	mockexec "github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/pingcap/tidb/pkg/util/sqlexec/mock"
 	"github.com/stretchr/testify/require"
-	"github.com/tikv/client-go/v2/oracle"
 	"go.uber.org/mock/gomock"
 )
 
@@ -62,20 +59,21 @@ func TestEnableAutoAnalyzePriorityQueue(t *testing.T) {
 	tk.MustExec("use test")
 	tk.MustExec("create table t (a int)")
 	tk.MustExec("insert into t values (1)")
-	// Enable auto analyze priority queue.
-	tk.MustExec("SET GLOBAL tidb_enable_auto_analyze_priority_queue=ON")
-	require.True(t, vardef.EnableAutoAnalyzePriorityQueue.Load())
+	// An older version could save OFF. It must have no effect after an upgrade.
+	tk.MustExec("replace into mysql.global_variables (variable_name, variable_value) values ('tidb_enable_auto_analyze_priority_queue', 'OFF')")
+	dom.NotifyUpdateSysVarCache(true)
+	tk.MustQuery("select @@global.tidb_enable_auto_analyze_priority_queue").Check(testkit.Rows("1"))
 	h := dom.StatsHandle()
 	err := statstestutil.HandleNextDDLEventWithTxn(h)
 	require.NoError(t, err)
 	tk.MustExec("flush stats_delta *.*")
 	is := dom.InfoSchema()
-	require.NoError(t, h.Update(context.Background(), is))
+	require.NoError(t, h.Cache().Update(context.Background(), is))
 	statistics.AutoAnalyzeMinCnt = 0
 	defer func() {
 		statistics.AutoAnalyzeMinCnt = 1000
 	}()
-	require.True(t, dom.StatsHandle().HandleAutoAnalyze())
+	require.True(t, dom.StatsHandle().AutoAnalyze().HandleAutoAnalyze())
 	// Try to set tidb_enable_auto_analyze_priority_queue to OFF, it should return error.
 	_, err = tk.Exec("SET GLOBAL tidb_enable_auto_analyze_priority_queue=OFF")
 	require.Error(t, err)
@@ -95,20 +93,20 @@ func TestAutoAnalyzeLockedTable(t *testing.T) {
 	// Lock the table.
 	tk.MustExec("lock stats t")
 	is := dom.InfoSchema()
-	require.NoError(t, h.Update(context.Background(), is))
+	require.NoError(t, h.Cache().Update(context.Background(), is))
 	statistics.AutoAnalyzeMinCnt = 0
 	defer func() {
 		statistics.AutoAnalyzeMinCnt = 1000
 	}()
 	// Try to analyze the locked table, it should not analyze the table.
-	require.False(t, dom.StatsHandle().HandleAutoAnalyze())
+	require.False(t, dom.StatsHandle().AutoAnalyze().HandleAutoAnalyze())
 
 	// Unlock the table.
 	tk.MustExec("unlock stats t")
 	tk.MustExec("flush stats_delta *.*")
-	require.NoError(t, h.Update(context.Background(), is))
+	require.NoError(t, h.Cache().Update(context.Background(), is))
 	// Try again, it should analyze the table.
-	require.True(t, dom.StatsHandle().HandleAutoAnalyze())
+	require.True(t, dom.StatsHandle().AutoAnalyze().HandleAutoAnalyze())
 }
 
 func TestAutoAnalyzeWithPredicateColumns(t *testing.T) {
@@ -122,10 +120,10 @@ func TestAutoAnalyzeWithPredicateColumns(t *testing.T) {
 	h := dom.StatsHandle()
 	err := statstestutil.HandleNextDDLEventWithTxn(h)
 	require.NoError(t, err)
-	require.NoError(t, h.DumpColStatsUsageToKV())
+	require.NoError(t, h.Usage().DumpColStatsUsageToKV())
 	tk.MustExec("flush stats_delta *.*")
 	is := dom.InfoSchema()
-	require.NoError(t, h.Update(context.Background(), is))
+	require.NoError(t, h.Cache().Update(context.Background(), is))
 	statistics.AutoAnalyzeMinCnt = 0
 	defer func() {
 		statistics.AutoAnalyzeMinCnt = 1000
@@ -142,7 +140,7 @@ func TestAutoAnalyzeWithPredicateColumns(t *testing.T) {
 	tk.MustExec("set global tidb_analyze_column_options='PREDICATE'")
 
 	// Trigger auto analyze.
-	require.True(t, dom.StatsHandle().HandleAutoAnalyze())
+	require.True(t, dom.StatsHandle().AutoAnalyze().HandleAutoAnalyze())
 
 	// Check analyze jobs.
 	tk.MustQuery("select table_name, job_info from mysql.analyze_jobs order by id desc limit 1").Check(
@@ -173,7 +171,7 @@ func disableAutoAnalyzeCase(t *testing.T, tk *testkit.TestKit, dom *domain.Domai
 	require.NoError(t, err)
 	tk.MustExec("flush stats_delta *.*")
 	is := dom.InfoSchema()
-	require.NoError(t, h.Update(context.Background(), is))
+	require.NoError(t, h.Cache().Update(context.Background(), is))
 
 	tk.MustExec("set @@global.tidb_enable_auto_analyze = 0")
 	statistics.AutoAnalyzeMinCnt = 0
@@ -181,17 +179,17 @@ func disableAutoAnalyzeCase(t *testing.T, tk *testkit.TestKit, dom *domain.Domai
 		statistics.AutoAnalyzeMinCnt = 1000
 	}()
 	// Even auto analyze ratio is set to 0, we still need to analyze the unanalyzed tables.
-	require.True(t, dom.StatsHandle().HandleAutoAnalyze())
-	require.NoError(t, h.Update(context.Background(), is))
+	require.True(t, dom.StatsHandle().AutoAnalyze().HandleAutoAnalyze())
+	require.NoError(t, h.Cache().Update(context.Background(), is))
 
 	// Try again, it should not analyze the table because it's already analyzed and auto analyze ratio is 0.
-	require.False(t, dom.StatsHandle().HandleAutoAnalyze())
+	require.False(t, dom.StatsHandle().AutoAnalyze().HandleAutoAnalyze())
 
 	// Index analyze doesn't depend on auto analyze ratio. Only control by tidb_enable_auto_analyze.
 	// Even auto analyze ratio is set to 0, we still need to analyze the newly created index.
 	tk.MustExec("alter table t add index ia(a)")
 	require.Eventually(t, func() bool {
-		return dom.StatsHandle().HandleAutoAnalyze()
+		return dom.StatsHandle().AutoAnalyze().HandleAutoAnalyze()
 	}, 10*time.Second, 100*time.Millisecond)
 }
 
@@ -208,77 +206,25 @@ func TestTableAnalyzed(t *testing.T) {
 	tableInfo := tbl.Meta()
 	h := dom.StatsHandle()
 
-	require.NoError(t, h.Update(context.Background(), is))
+	require.NoError(t, h.Cache().Update(context.Background(), is))
 	statsTbl := h.GetPhysicalTableStats(tableInfo.ID, tableInfo)
 	require.False(t, statsTbl.LastAnalyzeVersion > 0)
 
 	testKit.MustExec("analyze table t")
-	require.NoError(t, h.Update(context.Background(), is))
+	require.NoError(t, h.Cache().Update(context.Background(), is))
 	statsTbl = h.GetPhysicalTableStats(tableInfo.ID, tableInfo)
 	require.True(t, statsTbl.LastAnalyzeVersion > 0)
 
-	h.Clear()
+	h.ClearForTest()
 	oriLease := h.Lease()
 	// set it to non-zero so we will use load by need strategy
-	h.SetLease(1)
+	h.SetLeaseForTest(1)
 	defer func() {
-		h.SetLease(oriLease)
+		h.SetLeaseForTest(oriLease)
 	}()
-	require.NoError(t, h.Update(context.Background(), is))
+	require.NoError(t, h.Cache().Update(context.Background(), is))
 	statsTbl = h.GetPhysicalTableStats(tableInfo.ID, tableInfo)
 	require.True(t, statsTbl.LastAnalyzeVersion > 0)
-}
-
-func TestNeedAnalyzeTable(t *testing.T) {
-	columns := map[int64]*statistics.Column{}
-	columns[1] = &statistics.Column{StatsVer: statistics.Version2}
-	tests := []struct {
-		tbl    *statistics.Table
-		ratio  float64
-		result bool
-		reason string
-	}{
-		// table was never analyzed and has reach the limit
-		{
-			tbl:    &statistics.Table{Version: oracle.GoTimeToTS(time.Now())},
-			ratio:  0,
-			result: true,
-			reason: "table unanalyzed",
-		},
-		// table was never analyzed but has not reached the limit
-		{
-			tbl:    &statistics.Table{Version: oracle.GoTimeToTS(time.Now())},
-			ratio:  0,
-			result: true,
-			reason: "table unanalyzed",
-		},
-		// table was already analyzed but auto analyze is disabled
-		{
-			tbl:    &statistics.Table{HistColl: *statistics.NewHistCollWithColsAndIdxs(0, 1, 1, columns, nil), LastAnalyzeVersion: 1},
-			ratio:  0,
-			result: false,
-			reason: "",
-		},
-		// table was already analyzed but modify count is small
-		{
-			tbl:    &statistics.Table{HistColl: *statistics.NewHistCollWithColsAndIdxs(0, 1, 0, columns, nil), LastAnalyzeVersion: 1},
-			ratio:  0.3,
-			result: false,
-			reason: "",
-		},
-		// table was already analyzed
-		{
-			tbl:    &statistics.Table{HistColl: *statistics.NewHistCollWithColsAndIdxs(0, 1, 1, columns, nil), LastAnalyzeVersion: 1},
-			ratio:  0.3,
-			result: true,
-			reason: "too many modifications",
-		},
-	}
-	for _, test := range tests {
-		needAnalyze, reason := autoanalyze.NeedAnalyzeTable(test.tbl, test.ratio)
-		require.Equal(t, test.result, needAnalyze)
-		require.True(t, strings.HasPrefix(reason, test.reason))
-	}
 }
 
 func TestAutoAnalyzeSkipColumnTypes(t *testing.T) {
@@ -291,8 +237,8 @@ func TestAutoAnalyzeSkipColumnTypes(t *testing.T) {
 	tk.MustExec("select * from t where a = 1 and b = 1 and c = '1'")
 	h := dom.StatsHandle()
 	tk.MustExec("flush stats_delta *.*")
-	require.NoError(t, h.Update(context.Background(), dom.InfoSchema()))
-	require.NoError(t, h.DumpColStatsUsageToKV())
+	require.NoError(t, h.Cache().Update(context.Background(), dom.InfoSchema()))
+	require.NoError(t, h.Usage().DumpColStatsUsageToKV())
 	tk.MustExec("set @@global.tidb_analyze_skip_column_types = 'json,blob,mediumblob,text,mediumtext'")
 
 	originalVal := statistics.AutoAnalyzeMinCnt
@@ -300,7 +246,7 @@ func TestAutoAnalyzeSkipColumnTypes(t *testing.T) {
 	defer func() {
 		statistics.AutoAnalyzeMinCnt = originalVal
 	}()
-	require.True(t, h.HandleAutoAnalyze())
+	require.True(t, h.AutoAnalyze().HandleAutoAnalyze())
 	tk.MustQuery("select job_info from mysql.analyze_jobs where job_info like '%auto analyze table%'").Check(testkit.Rows("auto analyze table all indexes, columns a, b, d with 256 buckets, 100 topn, 1 samplerate"))
 }
 
@@ -320,7 +266,7 @@ func TestAutoAnalyzeOnEmptyTable(t *testing.T) {
 	start, end := fmt.Sprintf("%02d:%02d +0000", h, m), fmt.Sprintf("%02d:%02d +0000", h, m)
 	tk.MustExec(fmt.Sprintf("set global tidb_auto_analyze_start_time='%v'", start))
 	tk.MustExec(fmt.Sprintf("set global tidb_auto_analyze_end_time='%v'", end))
-	dom.StatsHandle().HandleAutoAnalyze()
+	dom.StatsHandle().AutoAnalyze().HandleAutoAnalyze()
 
 	tk.MustExec("use test")
 	tk.MustExec("create table t (a int, index idx(a))")
@@ -329,14 +275,14 @@ func TestAutoAnalyzeOnEmptyTable(t *testing.T) {
 	// to pass the AutoAnalyzeMinCnt check in autoAnalyzeTable
 	tk.MustExec("insert into t values (1)" + strings.Repeat(", (1)", int(statistics.AutoAnalyzeMinCnt)))
 	tk.MustExec("flush stats_delta *.*")
-	require.NoError(t, dom.StatsHandle().Update(context.Background(), dom.InfoSchema()))
+	require.NoError(t, dom.StatsHandle().Cache().Update(context.Background(), dom.InfoSchema()))
 
 	// test if it will be limited by the time range
-	require.False(t, dom.StatsHandle().HandleAutoAnalyze())
+	require.False(t, dom.StatsHandle().AutoAnalyze().HandleAutoAnalyze())
 
 	tk.MustExec("set global tidb_auto_analyze_start_time='00:00 +0000'")
 	tk.MustExec("set global tidb_auto_analyze_end_time='23:59 +0000'")
-	require.True(t, dom.StatsHandle().HandleAutoAnalyze())
+	require.True(t, dom.StatsHandle().AutoAnalyze().HandleAutoAnalyze())
 }
 
 func TestAutoAnalyzeOutOfSpecifiedTime(t *testing.T) {
@@ -355,7 +301,7 @@ func TestAutoAnalyzeOutOfSpecifiedTime(t *testing.T) {
 	start, end := fmt.Sprintf("%02d:%02d +0000", h, m), fmt.Sprintf("%02d:%02d +0000", h, m)
 	tk.MustExec(fmt.Sprintf("set global tidb_auto_analyze_start_time='%v'", start))
 	tk.MustExec(fmt.Sprintf("set global tidb_auto_analyze_end_time='%v'", end))
-	dom.StatsHandle().HandleAutoAnalyze()
+	dom.StatsHandle().AutoAnalyze().HandleAutoAnalyze()
 
 	tk.MustExec("use test")
 	tk.MustExec("create table t (a int)")
@@ -365,17 +311,17 @@ func TestAutoAnalyzeOutOfSpecifiedTime(t *testing.T) {
 	// to pass the AutoAnalyzeMinCnt check in autoAnalyzeTable
 	tk.MustExec("insert into t values (1)" + strings.Repeat(", (1)", int(statistics.AutoAnalyzeMinCnt)))
 	tk.MustExec("flush stats_delta *.*")
-	require.NoError(t, dom.StatsHandle().Update(context.Background(), dom.InfoSchema()))
+	require.NoError(t, dom.StatsHandle().Cache().Update(context.Background(), dom.InfoSchema()))
 
-	require.False(t, dom.StatsHandle().HandleAutoAnalyze())
+	require.False(t, dom.StatsHandle().AutoAnalyze().HandleAutoAnalyze())
 	tk.MustExec("analyze table t")
 
 	tk.MustExec("alter table t add index ia(a)")
-	require.False(t, dom.StatsHandle().HandleAutoAnalyze())
+	require.False(t, dom.StatsHandle().AutoAnalyze().HandleAutoAnalyze())
 
 	tk.MustExec("set global tidb_auto_analyze_start_time='00:00 +0000'")
 	tk.MustExec("set global tidb_auto_analyze_end_time='23:59 +0000'")
-	require.True(t, dom.StatsHandle().HandleAutoAnalyze())
+	require.True(t, dom.StatsHandle().AutoAnalyze().HandleAutoAnalyze())
 }
 
 func makeFailpointRes(t *testing.T, v any) string {
@@ -543,34 +489,6 @@ func TestCleanupCorruptedAnalyzeJobsOnDeadInstances(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestSkipAutoAnalyzeOutsideTheAvailableTime(t *testing.T) {
-	store, dom := testkit.CreateMockStoreAndDomain(t)
-	tk := testkit.NewTestKit(t, store)
-	ttStart := time.Now().Add(-2 * time.Hour)
-	ttEnd := time.Now().Add(-1 * time.Hour)
-	for i := range 2 {
-		dbName := fmt.Sprintf("db%d", i)
-		tk.MustExec(fmt.Sprintf("create database %s", dbName))
-		for j := range 2 {
-			tableName := fmt.Sprintf("table%d", j)
-			tk.MustExec(fmt.Sprintf("create table %s.%s (a int)", dbName, tableName))
-		}
-	}
-	se, err := dom.SysSessionPool().Get()
-	require.NoError(t, err)
-	require.False(t,
-		autoanalyze.RandomPickOneTableAndTryAutoAnalyze(
-			se.(sessionctx.Context),
-			dom.StatsHandle(),
-			dom.SysProcTracker(),
-			0.6,
-			variable.Dynamic,
-			ttStart,
-			ttEnd,
-		),
-	)
-}
-
 const tiflashReplicaLease = 600 * time.Millisecond
 
 func TestAutoAnalyzeWithVectorIndex(t *testing.T) {
@@ -603,13 +521,13 @@ func TestAutoAnalyzeWithVectorIndex(t *testing.T) {
 	tableInfo := tbl.Meta()
 	statsTbl := h.GetPhysicalTableStats(tableInfo.ID, tableInfo)
 	require.True(t, statsTbl.LastAnalyzeVersion > 0)
-	require.NoError(t, h.Update(context.Background(), dom.InfoSchema()))
+	require.NoError(t, h.Cache().Update(context.Background(), dom.InfoSchema()))
 	tk.MustExec("alter table t add index idx(a)")
 	// Normal Index can trigger auto analyze.
-	require.True(t, h.HandleAutoAnalyze())
+	require.True(t, h.AutoAnalyze().HandleAutoAnalyze())
 	tk.MustExec("alter table t set tiflash replica 1")
 	testkit.SetTiFlashReplica(t, dom, "test", "t")
 	tk.MustExec("alter table t add vector index vecIdx1((vec_cosine_distance(d))) USING HNSW;")
 	// Vector Index can not trigger auto analyze.
-	require.False(t, h.HandleAutoAnalyze())
+	require.False(t, h.AutoAnalyze().HandleAutoAnalyze())
 }

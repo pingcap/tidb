@@ -79,6 +79,8 @@ func TestFuncCallExprRestore(t *testing.T) {
 		{"lastval(test.seq)", "LASTVAL(`test`.`seq`)"},
 		{"setval(seq, 100)", "SETVAL(`seq`, 100)"},
 		{"setval(test.seq, 100)", "SETVAL(`test`.`seq`, 100)"},
+		{"`setval`('test.seq', n)", "`setval`(_UTF8MB4'test.seq', `n`)"},
+		{"`setval`('test.seq', 100)", "`setval`(_UTF8MB4'test.seq', 100)"},
 		{"next value for seq", "NEXTVAL(`seq`)"},
 		{"next value for test.seq", "NEXTVAL(`test`.`seq`)"},
 		{"next value for sequence", "NEXTVAL(`sequence`)"},

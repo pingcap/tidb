@@ -378,6 +378,216 @@ const (
 	FTSMatchWord         = "fts_match_word"
 	FTSMysqlMatchAgainst = "match_against"
 
+	// geospatial functions, as MySQL names them: constructors
+	GeomPoint              = "point"
+	GeomLineString         = "linestring"
+	GeomPolygon            = "polygon"
+	GeomMultiPoint         = "multipoint"
+	GeomMultiLineString    = "multilinestring"
+	GeomMultiPolygon       = "multipolygon"
+	GeomGeometryCollection = "geometrycollection"
+	GeomGeomCollection     = "geomcollection"
+	// geospatial readers and writers
+	StGeomFromText               = "st_geomfromtext"
+	StGeometryFromText           = "st_geometryfromtext"
+	StPointFromText              = "st_pointfromtext"
+	StLineFromText               = "st_linefromtext"
+	StLineStringFromText         = "st_linestringfromtext"
+	StPolyFromText               = "st_polyfromtext"
+	StPolygonFromText            = "st_polygonfromtext"
+	StMPointFromText             = "st_mpointfromtext"
+	StMultiPointFromText         = "st_multipointfromtext"
+	StMLineFromText              = "st_mlinefromtext"
+	StMultiLineStringFromText    = "st_multilinestringfromtext"
+	StMPolyFromText              = "st_mpolyfromtext"
+	StMultiPolygonFromText       = "st_multipolygonfromtext"
+	StGeomCollFromText           = "st_geomcollfromtext"
+	StGeomCollFromTxt            = "st_geomcollfromtxt"
+	StGeometryCollectionFromText = "st_geometrycollectionfromtext"
+	StGeomFromWKB                = "st_geomfromwkb"
+	StGeometryFromWKB            = "st_geometryfromwkb"
+	StPointFromWKB               = "st_pointfromwkb"
+	StLineFromWKB                = "st_linefromwkb"
+	StLineStringFromWKB          = "st_linestringfromwkb"
+	StPolyFromWKB                = "st_polyfromwkb"
+	StPolygonFromWKB             = "st_polygonfromwkb"
+	StMPointFromWKB              = "st_mpointfromwkb"
+	StMultiPointFromWKB          = "st_multipointfromwkb"
+	StMLineFromWKB               = "st_mlinefromwkb"
+	StMultiLineStringFromWKB     = "st_multilinestringfromwkb"
+	StMPolyFromWKB               = "st_mpolyfromwkb"
+	StMultiPolygonFromWKB        = "st_multipolygonfromwkb"
+	StGeomCollFromWKB            = "st_geomcollfromwkb"
+	StGeometryCollectionFromWKB  = "st_geometrycollectionfromwkb"
+	StGeomFromGeoJSON            = "st_geomfromgeojson"
+	StAsText                     = "st_astext"
+	StAsWKT                      = "st_aswkt"
+	StAsBinary                   = "st_asbinary"
+	StAsWKB                      = "st_aswkb"
+	StAsGeoJSON                  = "st_asgeojson"
+	// geospatial accessors
+	StSRID             = "st_srid"
+	StX                = "st_x"
+	StY                = "st_y"
+	StLatitude         = "st_latitude"
+	StLongitude        = "st_longitude"
+	StGeometryType     = "st_geometrytype"
+	StDimension        = "st_dimension"
+	StEnvelope         = "st_envelope"
+	StIsEmpty          = "st_isempty"
+	StIsValid          = "st_isvalid"
+	StIsSimple         = "st_issimple"
+	StIsClosed         = "st_isclosed"
+	StStartPoint       = "st_startpoint"
+	StEndPoint         = "st_endpoint"
+	StPointN           = "st_pointn"
+	StNumPoints        = "st_numpoints"
+	StExteriorRing     = "st_exteriorring"
+	StInteriorRingN    = "st_interiorringn"
+	StNumInteriorRings = "st_numinteriorrings"
+	StNumInteriorRing  = "st_numinteriorring"
+	StGeometryN        = "st_geometryn"
+	StNumGeometries    = "st_numgeometries"
+	StCentroid         = "st_centroid"
+	// geospatial measurement
+	StArea              = "st_area"
+	StLength            = "st_length"
+	StDistance          = "st_distance"
+	StDistanceSphere    = "st_distance_sphere"
+	StFrechetDistance   = "st_frechetdistance"
+	StHausdorffDistance = "st_hausdorffdistance"
+	// geospatial predicates
+	StContains    = "st_contains"
+	StCrosses     = "st_crosses"
+	StDisjoint    = "st_disjoint"
+	StEquals      = "st_equals"
+	StIntersects  = "st_intersects"
+	StOverlaps    = "st_overlaps"
+	StTouches     = "st_touches"
+	StWithin      = "st_within"
+	MBRContains   = "mbrcontains"
+	MBRCoveredBy  = "mbrcoveredby"
+	MBRCovers     = "mbrcovers"
+	MBRDisjoint   = "mbrdisjoint"
+	MBREquals     = "mbrequals"
+	MBRIntersects = "mbrintersects"
+	MBROverlaps   = "mbroverlaps"
+	MBRTouches    = "mbrtouches"
+	MBRWithin     = "mbrwithin"
+	// geospatial processing
+	StBuffer                = "st_buffer"
+	StBufferStrategy        = "st_buffer_strategy"
+	StCollect               = "st_collect"
+	StConvexHull            = "st_convexhull"
+	StDifference            = "st_difference"
+	StIntersection          = "st_intersection"
+	StLineInterpolatePoint  = "st_lineinterpolatepoint"
+	StLineInterpolatePoints = "st_lineinterpolatepoints"
+	StMakeEnvelope          = "st_makeenvelope"
+	StPointAtDistance       = "st_pointatdistance"
+	StSimplify              = "st_simplify"
+	StSwapXY                = "st_swapxy"
+	StSymDifference         = "st_symdifference"
+	StTransform             = "st_transform"
+	StUnion                 = "st_union"
+	StValidate              = "st_validate"
+	// geospatial geohash
+	StGeoHash          = "st_geohash"
+	StLatFromGeoHash   = "st_latfromgeohash"
+	StLongFromGeoHash  = "st_longfromgeohash"
+	StPointFromGeoHash = "st_pointfromgeohash"
+
+	// geospatial functions beyond MySQL's, as SQL/MM Part 3 (ISO/IEC 13249-3) names them:
+	// constructors
+	StPoint           = "st_point"
+	StLineString      = "st_linestring"
+	StPolygon         = "st_polygon"
+	StMultiPoint      = "st_multipoint"
+	StMultiLineString = "st_multilinestring"
+	StMultiPolygon    = "st_multipolygon"
+	StGeomCollection  = "st_geomcollection"
+	// SQL/MM readers
+	StWKTToSQL        = "st_wkttosql"
+	StWKBToSQL        = "st_wkbtosql"
+	StBdPolyFromText  = "st_bdpolyfromtext"
+	StBdPolyFromWKB   = "st_bdpolyfromwkb"
+	StBdMPolyFromText = "st_bdmpolyfromtext"
+	StBdMPolyFromWKB  = "st_bdmpolyfromwkb"
+	// SQL/MM accessors
+	StZ              = "st_z"
+	StM              = "st_m"
+	StCoordDim       = "st_coorddim"
+	StIs3D           = "st_is3d"
+	StIsMeasured     = "st_ismeasured"
+	StMinX           = "st_minx"
+	StMaxX           = "st_maxx"
+	StMinY           = "st_miny"
+	StMaxY           = "st_maxy"
+	StMinZ           = "st_minz"
+	StMaxZ           = "st_maxz"
+	StMinM           = "st_minm"
+	StMaxM           = "st_maxm"
+	StBoundary       = "st_boundary"
+	StIsRing         = "st_isring"
+	StPointOnSurface = "st_pointonsurface"
+	// SQL/MM measurement
+	StPerimeter = "st_perimeter"
+	// SQL/MM predicates
+	StRelate = "st_relate"
+	// SQL/MM linear referencing
+	StLocateAlong     = "st_locatealong"
+	StLocateBetween   = "st_locatebetween"
+	StDistanceToPoint = "st_distancetopoint"
+	StPerpPoints      = "st_perppoints"
+	// SQL/MM spatial reference systems
+	StSpatialRefSys  = "st_spatialrefsys"
+	StAsWKTSRS       = "st_aswktsrs"
+	StWKTSRSToSQL    = "st_wktsrstosql"
+	StOrderingEquals = "st_orderingequals"
+
+	// geospatial functions (TiDB extension): EWKB and EWKT in and out
+	StAsEWKB       = "st_asewkb"
+	StGeomFromEWKB = "st_geomfromewkb"
+	StAsEWKT       = "st_asewkt"
+	StGeomFromEWKT = "st_geomfromewkt"
+
+	// geospatial functions (TiDB extension): Z and M coordinates, linear referencing and
+	// trajectories, as PostGIS names them
+	StHasZ                   = "st_hasz"
+	StHasM                   = "st_hasm"
+	StForce2D                = "st_force2d"
+	StInterpolatePoint       = "st_interpolatepoint"
+	StAddMeasure             = "st_addmeasure"
+	StIsValidTrajectory      = "st_isvalidtrajectory"
+	StClosestPointOfApproach = "st_closestpointofapproach"
+	StDistanceCPA            = "st_distancecpa"
+	StCPAWithin              = "st_cpawithin"
+
+	// geospatial functions (TiDB extension): relations a geospatial index can serve, as
+	// PostGIS names them
+	StCovers    = "st_covers"
+	StCoveredBy = "st_coveredby"
+	StDWithin   = "st_dwithin"
+
+	// geospatial functions (TiDB extension): PostGIS spellings TiDB Cloud Lake also has
+	StMakePoint = "st_makepoint"
+	StSetSRID   = "st_setsrid"
+	StXMin      = "st_xmin"
+	StXMax      = "st_xmax"
+	StYMin      = "st_ymin"
+	StYMax      = "st_ymax"
+
+	// geospatial functions (TiDB extension): measurement and processing beyond MySQL's, as
+	// PostGIS names them
+	StClosestPoint             = "st_closestpoint"
+	StAzimuth                  = "st_azimuth"
+	StSimplifyPreserveTopology = "st_simplifypreservetopology"
+
+	// geospatial index functions (TiDB internal), behind the hidden columns of a geospatial index
+	TiDBSpatialKey  = "tidb_spatial_key"
+	TiDBSpatialKeys = "tidb_spatial_keys"
+	TiDBSpatialBBox = "tidb_spatial_bbox"
+
 	// TiDB internal function.
 	TiDBDecodeKey       = "tidb_decode_key"
 	TiDBMVCCInfo        = "tidb_mvcc_info"
@@ -420,7 +630,14 @@ func (n *FuncCallExpr) Restore(ctx *format.RestoreCtx) error {
 		ctx.WriteName(n.Schema.O)
 		ctx.WritePlain(".")
 	}
-	if n.Tp == FuncCallExprTypeGeneric {
+	isGeneric := n.Tp == FuncCallExprTypeGeneric
+	if n.FnName.L == SetVal && len(n.Args) > 0 {
+		// The keyword syntax requires a table name and a numeric literal.
+		// Generic calls must stay quoted when restoring view definitions.
+		_, isSequenceName := n.Args[0].(*TableNameExpr)
+		isGeneric = isGeneric || !isSequenceName
+	}
+	if isGeneric {
 		ctx.WriteName(n.FnName.O)
 	} else {
 		ctx.WriteKeyWord(n.FnName.O)
