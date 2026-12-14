@@ -1050,4 +1050,11 @@ func TestMatchDataSourceGlob(t *testing.T) {
 	require.True(t, matchDataSourceGlob("data/*.csv", "data/a.csv"))
 	require.False(t, matchDataSourceGlob("data/*.csv", "data/sub/a.csv"))
 	require.True(t, matchDataSourceGlob("*.csv", "a.csv"))
+	// a '/' inside a class is not a path separator.
+	require.True(t, matchDataSourceGlob("data/[a/b]x.csv", "data/ax.csv"))
+	require.False(t, matchDataSourceGlob("data/[a/b]x.csv", "data//x.csv"))
+	require.False(t, matchDataSourceGlob("data/[a/b]x.csv", "data/a/x.csv"))
+	require.False(t, matchDataSourceGlob("data/[^a]x.csv", "data/p/x.csv"))
+	require.True(t, matchDataSourceGlob(`data/[\]/]x.csv`, "data/]x.csv"))
+	require.True(t, matchDataSourceGlob("data/sub/*.csv", "data/sub/a.csv"))
 }
