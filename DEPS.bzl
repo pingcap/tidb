@@ -2902,13 +2902,6 @@ def go_deps():
         version = "v1.2.1",
     )
     go_repository(
-        name = "com_github_jfcg_sixb",
-        build_file_proto_mode = "disable_global",
-        importpath = "github.com/jfcg/sixb",
-        sum = "h1:BKPp/mIFCkKnnqhbgasI4wO/BYas6NHNcUCowUfTzSI=",
-        version = "v1.3.8",
-    )
-    go_repository(
         name = "com_github_jfcg_sixb_v3",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/jfcg/sixb/v3",
