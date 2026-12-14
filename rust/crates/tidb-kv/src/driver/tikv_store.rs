@@ -223,6 +223,7 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
                         panic!("start a client goroutine: {error}");
                     }
                 },
+                gosched: tidb_goruntime::proc::yield_now,
             });
             tikv_client::pd_home::set_home(pd_client_home);
             tokio::runtime::Builder::new_multi_thread()

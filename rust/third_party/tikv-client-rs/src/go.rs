@@ -35,6 +35,9 @@ pub struct Spawner {
     /// Starts `job` as a goroutine kept on the caller's thread, inside that
     /// thread's own runtime: a loop that drives a transport living there.
     pub spawn_local: fn(Job),
+    /// Go `runtime.Gosched` for the calling goroutine: it goes behind the
+    /// goroutines runnable on its thread and resumes after them.
+    pub gosched: fn(),
 }
 
 static SPAWNER: OnceLock<Spawner> = OnceLock::new();
@@ -77,6 +80,18 @@ where
         done.store(true, std::sync::atomic::Ordering::Release);
     }));
     Ok(LocalGoroutine { abort, finished })
+}
+
+/// Go `runtime.Gosched`: the embedder's goroutine yield for a caller on one
+/// of its goroutines, else tokio's. Tokio's `yield_now` on a goroutine
+/// defers the wake until the embedder's thread has run everything else and
+/// polled its I/O (36 us on a batch pool's home worker, against Go's ~1 us),
+/// so a loop yielding to let more requests arrive took in more than Go's.
+pub(crate) async fn gosched() {
+    match spawner() {
+        Some(spawner) => (spawner.gosched)(),
+        None => tokio::task::yield_now().await,
+    }
 }
 
 /// A goroutine started by [`go_local`].
@@ -197,7 +212,21 @@ mod tests {
                 drop(tokio::spawn(job));
             },
             spawn_local: |job| drop(tokio::spawn(job)),
+            gosched: || {
+                GOSCHED.fetch_add(1, Ordering::SeqCst);
+            },
         });
+    }
+
+    static GOSCHED: AtomicUsize = AtomicUsize::new(0);
+
+    /// On the embedder's goroutines, Go's `Gosched` is the embedder's yield.
+    #[tokio::test]
+    async fn gosched_on_a_goroutine_is_the_embedders_yield() {
+        install();
+        let before = GOSCHED.load(Ordering::SeqCst);
+        gosched().await;
+        assert_eq!(GOSCHED.load(Ordering::SeqCst) - before, 1);
     }
 
     /// With a spawner, a fan-out's goroutines start through it and their

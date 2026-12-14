@@ -150,7 +150,14 @@ them at high load.
   store's batch pool gets no placed goroutines (`reserve_worker_for_netpoll`):
   its send and receive loops no longer wait behind a connection's
   statement. point_select 47.0k -> 48.1k TPS, Get RPC 251 -> 241 us (Go
-  51.1k, 225). Open: `batch_wait` 46 us against Go's 29. Measure stages as
+  51.1k, 225). Then the batch loop's Go form: the turbo trigger's arrival
+  interval runs from the newest collected request (Go
+  `batchCommandsBuilder.push`), and its yield is Go's `Gosched` (a goroutine
+  yield, 0.1 us; tokio's `yield_now` on a goroutine waited 36 us for the
+  worker's other loops and I/O, so each batch overshot its wait size and the
+  size fed the next wait): 49.5k TPS, Get 233 us. Open: arrivals reach the
+  pinned send loop ~13 us late and its 100 us timer fires ~21 us late (Go
+  ~1 us and ~20 us), so batches average 5.5 requests (Go 3.3). Measure stages as
   deltas over the run (`bench/netlat2.sh`); the batch send-loop step means
   include the store's mostly idle shared-pool loop, whose rare iterations
   last seconds.

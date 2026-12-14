@@ -939,7 +939,6 @@ pub(crate) struct BatchCommandEntry {
 /// `fetchMorePendingRequests`. It owns no streams: callers decide whether a
 /// turbo/overload wait is appropriate, then pass that wait into `collect`.
 struct BatchRequestCollector {
-    latest_arrival: Option<Instant>,
     last_head_received_at: Option<Instant>,
     last_head_arrival_interval: Option<Duration>,
     last_extra_fetched: Option<usize>,
@@ -949,7 +948,6 @@ struct BatchRequestCollector {
 impl BatchRequestCollector {
     fn new() -> Self {
         Self {
-            latest_arrival: None,
             last_head_received_at: None,
             last_head_arrival_interval: None,
             last_extra_fetched: None,
@@ -984,12 +982,11 @@ impl BatchRequestCollector {
         builder: &mut BatchCommandsBuilder,
     ) -> Option<Duration> {
         self.last_head_received_at = Some(Instant::now());
-        let interval = self
-            .latest_arrival
+        let interval = builder
+            .latest_req_arrive_time
             .filter(|previous| head.arrived_at > *previous)
             .map(|previous| head.arrived_at.duration_since(previous));
-        self.latest_arrival = Some(head.arrived_at);
-        builder.entries.push(head);
+        builder.push_entry(head);
         interval
     }
 
@@ -1011,7 +1008,7 @@ impl BatchRequestCollector {
             tokio::select! {
                 biased;
                 entry = receiver.recv() => match entry {
-                    Some(entry) => builder.entries.push(entry),
+                    Some(entry) => builder.push_entry(entry),
                     None => return,
                 },
                 () = &mut timer => return,
@@ -1019,7 +1016,7 @@ impl BatchRequestCollector {
         }
 
         // client-go yields once before its final non-blocking drain.
-        tokio::task::yield_now().await;
+        crate::go::gosched().await;
         Self::drain_ready(receiver, builder, max_batch_size);
     }
 
@@ -1077,7 +1074,7 @@ impl BatchRequestCollector {
     ) {
         while builder.len() < max_batch_size {
             match receiver.try_recv() {
-                Ok(entry) => builder.entries.push(entry),
+                Ok(entry) => builder.push_entry(entry),
                 Err(mpsc::error::TryRecvError::Empty | mpsc::error::TryRecvError::Disconnected) => {
                     return;
                 }
@@ -2740,6 +2737,11 @@ impl BatchCommandsDispatcher {
 pub(crate) struct BatchCommandsBuilder {
     id_allocator: BatchRequestIdAllocator,
     entries: PriorityQueue<Box<BatchCommandEntry>>,
+    /// client-go `batchCommandsBuilder.latestReqArriveTime`: the newest
+    /// arrival among every entry collected so far ([`Self::push_entry`]);
+    /// `reset` keeps it, so the next head's arrival interval runs from the
+    /// previous batch's newest request.
+    latest_req_arrive_time: Option<Instant>,
 }
 
 impl BatchCommandsBuilder {
@@ -2747,11 +2749,20 @@ impl BatchCommandsBuilder {
         Self {
             id_allocator: BatchRequestIdAllocator::default(),
             entries: PriorityQueue::new(),
+            latest_req_arrive_time: None,
         }
     }
 
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// client-go `batchCommandsBuilder.push` for a collected entry.
+    fn push_entry(&mut self, entry: Box<BatchCommandEntry>) {
+        if self.latest_req_arrive_time.is_none_or(|latest| entry.arrived_at > latest) {
+            self.latest_req_arrive_time = Some(entry.arrived_at);
+        }
+        self.entries.push(entry);
     }
 
     /// Queues one candidate and returns the token that can cancel it before
@@ -3226,6 +3237,33 @@ mod tests {
         .await;
         assert_eq!(collected.len(), 2, "gave up after {:?}", started.elapsed());
         sent.join().unwrap();
+    }
+
+    /// client-go measures a head's arrival interval from the newest request
+    /// collected before it (`batchCommandsBuilder.push` updates
+    /// `latestReqArriveTime` for every entry), not from the previous head.
+    #[tokio::test]
+    async fn the_head_arrival_interval_runs_from_the_newest_collected_request() {
+        let (sender, mut receiver) = mpsc::channel(4);
+        let mut source = BatchCommandsBuilder::new();
+        let first = queued_entry(&mut source, 1);
+        std::thread::sleep(Duration::from_millis(2));
+        let second = queued_entry(&mut source, 2);
+        let newest = second.arrived_at;
+        sender.send(first).await.unwrap();
+        sender.send(second).await.unwrap();
+        let mut collector = BatchRequestCollector::new();
+        let mut collected = BatchCommandsBuilder::new();
+        collector.collect(&mut receiver, &mut collected, 4, 4, None).await.unwrap();
+        assert_eq!(collected.len(), 2);
+        drop(collected.entries.take(collected.len()));
+
+        std::thread::sleep(Duration::from_millis(1));
+        let head = queued_entry(&mut source, 3);
+        let expected = head.arrived_at.duration_since(newest);
+        sender.send(head).await.unwrap();
+        let interval = collector.collect(&mut receiver, &mut collected, 4, 4, None).await.unwrap();
+        assert_eq!(interval, Some(expected));
     }
 
     #[tokio::test]
