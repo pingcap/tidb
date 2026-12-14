@@ -3323,8 +3323,9 @@ func TestAuthShaFastAuthAtConnectionLimit(t *testing.T) {
 		cc.SetCtx(&TiDBContext{Session: se, stmts: make(map[int]*TiDBStatement)})
 		return cc
 	}
-	// reply returns the answer of authSha to the scramble of the right password.
-	reply := func() byte {
+	// reply returns the answer of authSha to the scramble of the right password, and the
+	// result of the login that follows on the same connection.
+	reply := func() (byte, error) {
 		var input, output bytes.Buffer
 		input.Write([]byte{7, 0, 0, 1, 's', 'e', 'c', 'r', 'e', 't', 0})
 		brc := serverutil.NewBufferedReadConn(&testutil.BytesConn{Buffer: input})
@@ -3332,25 +3333,34 @@ func TestAuthShaFastAuthAtConnectionLimit(t *testing.T) {
 		pkt.SetBufWriter(bufio.NewWriter(&output))
 		cc := newConn(pkt)
 		cc.bufReadConn = brc
-		_, err := cc.authSha(context.Background(), handshake.Response41{
+		authData, err := cc.authSha(context.Background(), handshake.Response41{
 			Capability: mysql.ClientProtocol41 | mysql.ClientPluginAuth,
 			AuthPlugin: mysql.AuthCachingSha2Password,
 			Auth:       auth.CachingSha2Scramble("secret", salt),
 		})
 		require.NoError(t, err)
 		require.Len(t, output.Bytes(), 6)
-		return output.Bytes()[5]
+		return output.Bytes()[5], cc.openSessionAndDoAuth(authData, mysql.AuthCachingSha2Password, 0)
 	}
 	const fastAuthOk, fastAuthFail = 3, 4
 
 	limited := newConn(packetio.NewForTest(bufio.NewWriter(bytes.NewBuffer(nil))))
 	require.NoError(t, limited.ctx.Auth(&auth.UserIdentity{Username: "sha2limit", Hostname: "localhost"}, []byte("secret"), salt, nil))
-	require.EqualValues(t, fastAuthOk, reply())
+	answer, err := reply()
+	require.NoError(t, err)
+	require.EqualValues(t, fastAuthOk, answer)
+
 	release, err := limited.increaseUserConnectionsCount()
 	require.NoError(t, err)
-	require.EqualValues(t, fastAuthFail, reply())
+	// The login is refused although the password sent after fastAuthFail is right.
+	answer, err = reply()
+	require.True(t, errors.ErrorEqual(err, servererr.ErrTooManyUserConnections), "%v", err)
+	require.EqualValues(t, fastAuthFail, answer)
+
 	release()
-	require.EqualValues(t, fastAuthOk, reply())
+	answer, err = reply()
+	require.NoError(t, err)
+	require.EqualValues(t, fastAuthOk, answer)
 }
 
 // TestAuthShaFailedLoginTracking checks that authSha always asks an account with
