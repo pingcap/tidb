@@ -27,8 +27,7 @@ import (
 // ShadowTablePrefix identifies candidate tables for abandoned refresh-shadow cleanup.
 const ShadowTablePrefix = "__mv_shadow_"
 
-// RefreshAdvisoryLockName identifies the lock shared by MV refresh and DDL that
-// must exclude an in-flight refresh of the same MV.
+// RefreshAdvisoryLockName identifies the lock serializing refreshes of the same MV.
 func RefreshAdvisoryLockName(schemaID, mviewID int64) string {
 	return fmt.Sprintf("mv_refresh_%d_%d", schemaID, mviewID)
 }

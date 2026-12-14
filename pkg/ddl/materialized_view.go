@@ -64,6 +64,7 @@ const (
 	alterMaterializedScheduleInfoUpdateLockWaitTimeoutSec = int64(10)
 	mviewCutoverPurgeLockWaitTimeoutSec                   = int64(5)
 	mviewCutoverPurgeLockTimeout                          = time.Minute
+	mviewCutoverRefreshLockWaitTimeoutSec                 = int64(1)
 	mviewShadowTableRetention                             = 7 * 24 * time.Hour
 )
 
@@ -2076,6 +2077,25 @@ func (*mvDefinitionHintDBNameNormalizer) Leave(ast.Node) bool {
 	return true
 }
 
+func (w *worker) acquireMVRefreshAdvisoryLockForCutover(job *model.Job) error {
+	failpoint.InjectCall("mViewOutOfPlaceBeforeAcquireRefreshLock", job)
+	lockName := mviewutil.RefreshAdvisoryLockName(job.SchemaID, job.TableID)
+	if err := w.sess.GetAdvisoryLock(lockName, mviewCutoverRefreshLockWaitTimeoutSec); err != nil {
+		if storeerr.ErrLockWaitTimeout.Equal(err) {
+			job.State = model.JobStateCancelled
+			return exeerrors.ErrMVAdvisoryLockConflict.FastGenByArgs(fmt.Sprintf(
+				"another refresh is running for materialized view %s.%s, please retry later",
+				job.SchemaName, job.TableName,
+			))
+		}
+		return errors.Trace(err)
+	}
+	// The worker retains this lock across retries and schema synchronization;
+	// deliveryJob releases it when the job finishes or relinquishes its worker.
+	failpoint.InjectCall("mViewOutOfPlaceAfterAcquireRefreshLock", job)
+	return nil
+}
+
 // CreateMaterializedViewShadowTable creates the protected physical table used
 // as the build target for a complete out-of-place refresh.
 func (e *executor) CreateMaterializedViewShadowTable(
@@ -2163,6 +2183,7 @@ func (e *executor) RefreshMaterializedViewCompleteOutOfPlaceCutover(
 	expectedLastSuccessReadTSONull bool,
 	nextRefreshUnixSeconds *int64,
 	shouldUpdateNextRefreshUnixSeconds bool,
+	acquireRefreshLock bool,
 ) error {
 	is := e.infoCache.GetLatest()
 	involvingSchemas, err := buildMViewRefreshOutOfPlaceCutoverInvolvingSchemaInfo(context.Background(), is, schemaName, oldMViewID, shadowTableID)
@@ -2187,6 +2208,7 @@ func (e *executor) RefreshMaterializedViewCompleteOutOfPlaceCutover(
 		ExpectedOldMViewRevision: expectedOldMViewRevision, ExpectedLastSuccessReadTSO: expectedLastSuccessReadTSO,
 		ExpectedLastSuccessReadTSONull: expectedLastSuccessReadTSONull, NextRefreshUnixSeconds: nextRefreshUnixSeconds,
 		ShouldUpdateNextRefreshUnixSeconds: shouldUpdateNextRefreshUnixSeconds,
+		AcquireRefreshLock:                 acquireRefreshLock,
 	}
 	return errors.Trace(e.doDDLJob2(ctx, job, args))
 }

@@ -144,6 +144,7 @@ type Executor interface {
 		expectedLastSuccessReadTSONull bool,
 		nextRefreshUnixSeconds *int64,
 		shouldUpdateNextRefreshUnixSeconds bool,
+		acquireRefreshLock bool,
 	) error
 	RecoverTable(ctx sessionctx.Context, recoverTableInfo *model.RecoverTableInfo) (err error)
 	RecoverSchema(ctx sessionctx.Context, recoverSchemaInfo *model.RecoverSchemaInfo) error

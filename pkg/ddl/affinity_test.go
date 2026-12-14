@@ -381,7 +381,7 @@ func TestAffinityMViewOutOfPlaceCutoverCleanup(t *testing.T) {
 			s.cli.deleteCalls.Store(0)
 			require.NoError(t, s.dom.DDLExecutor().RefreshMaterializedViewCompleteOutOfPlaceCutover(
 				s.tk.Session(), s.schemaID, ast.NewCIStr("test"), oldMV.Name, oldMV.ID, shadow.ID,
-				123456789, sources, nil, 0, true, nil, false,
+				123456789, sources, nil, 0, true, nil, false, false,
 			))
 			require.Equal(t, shadow.ID, s.tableInfo(t, "mv").ID, "cutover must promote shadow table")
 			require.Zero(t, s.cli.deleteCalls.Load(), "cutover must defer affinity group deletion to delete-range GC")
@@ -2704,7 +2704,7 @@ func TestAffinityMixedVersionClusterFallback(t *testing.T) {
 	require.NoError(t, s.dom.DDLExecutor().RefreshMaterializedViewCompleteOutOfPlaceCutover(
 		s.tk.Session(), s.schemaID, ast.NewCIStr("test"), oldMV.Name, oldMV.ID, shadow.ID,
 		123456789, []model.MViewRefreshSource{{TableID: mvSrc.ID, MLogID: mvSrc.MaterializedViewBase.MLogID}},
-		nil, 0, true, nil, false,
+		nil, 0, true, nil, false, false,
 	))
 	oldMVGroup := ddl.GetTableAffinityGroupID(codec, oldMV.ID)
 	groups, err = affinity.GetGroups(ctx, []string{oldMVGroup})

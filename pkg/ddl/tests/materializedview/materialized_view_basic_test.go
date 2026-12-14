@@ -598,10 +598,15 @@ func TestMaterializedViewOutOfPlaceCutoverUpdatesMLogDependencies(t *testing.T) 
 	oldMViewRevision := oldMView.Meta().Revision
 	const buildReadTSO uint64 = 123456789
 	setRefreshCutoverQueryString(t, tk, "mv_cutover_dependency")
+	// A pre-handoff submitter holds the refresh lock until the cutover returns.
+	lockName := mviewutil.RefreshAdvisoryLockName(dbInfo.ID, oldMViewID)
+	require.NoError(t, tk.Session().GetAdvisoryLock(lockName, 1))
+	defer tk.Session().ReleaseAllAdvisoryLocks()
 	require.NoError(t, dom.DDLExecutor().RefreshMaterializedViewCompleteOutOfPlaceCutover(
 		tk.Session(), dbInfo.ID, dbInfo.Name, oldMView.Meta().Name, oldMViewID, shadowTableID,
-		buildReadTSO, buildSources, &oldMViewRevision, lastSuccessReadTSO, lastSuccessReadTSONull, nil, false,
+		buildReadTSO, buildSources, &oldMViewRevision, lastSuccessReadTSO, lastSuccessReadTSONull, nil, false, false,
 	))
+	require.True(t, tk.Session().ReleaseAdvisoryLock(lockName), "legacy submitter retains its lock through cutover")
 
 	newMView := mustGetMaterializedView(t, dom, "mv_cutover_dependency")
 	require.Equal(t, shadowTableID, newMView.Meta().ID)
@@ -648,7 +653,7 @@ func TestMaterializedViewOutOfPlaceCutoverFailureRollsBackMLogDependencies(t *te
 	require.NoError(t, failpoint.Enable(cutoverFailpoint, "return"))
 	err = dom.DDLExecutor().RefreshMaterializedViewCompleteOutOfPlaceCutover(
 		tk.Session(), dbInfo.ID, dbInfo.Name, oldMView.Meta().Name, oldMViewID, shadowTableID,
-		123456789, buildSources, &oldMViewRevision, lastSuccessReadTSO, lastSuccessReadTSONull, nil, false,
+		123456789, buildSources, &oldMViewRevision, lastSuccessReadTSO, lastSuccessReadTSONull, nil, false, false,
 	)
 	require.NoError(t, failpoint.Disable(cutoverFailpoint))
 	require.ErrorContains(t, err, "error after migrating refresh info")
@@ -700,7 +705,7 @@ func TestMaterializedViewOutOfPlaceCutoverPublishEventErrorKeepsRefreshMetadataA
 	setRefreshCutoverQueryString(t, tk, "mv_cutover_publish_error")
 	err = dom.DDLExecutor().RefreshMaterializedViewCompleteOutOfPlaceCutover(
 		tk.Session(), dbInfo.ID, dbInfo.Name, oldMView.Meta().Name, oldMViewID, shadowTableID,
-		123456789, buildSources, &oldMViewRevision, lastSuccessReadTSO, lastSuccessReadTSONull, nil, false,
+		123456789, buildSources, &oldMViewRevision, lastSuccessReadTSO, lastSuccessReadTSONull, nil, false, false,
 	)
 	require.NoError(t, failpoint.Disable(publishEventErrorFailpoint))
 	require.ErrorContains(t, err, "mock publish event error")
@@ -717,7 +722,7 @@ func TestMaterializedViewOutOfPlaceCutoverPublishEventErrorKeepsRefreshMetadataA
 	setRefreshCutoverQueryString(t, tk, "mv_cutover_publish_error")
 	require.NoError(t, dom.DDLExecutor().RefreshMaterializedViewCompleteOutOfPlaceCutover(
 		tk.Session(), dbInfo.ID, dbInfo.Name, oldMView.Meta().Name, oldMViewID, shadowTableID,
-		123456790, buildSources, &oldMViewRevision, lastSuccessReadTSO, lastSuccessReadTSONull, nil, false,
+		123456790, buildSources, &oldMViewRevision, lastSuccessReadTSO, lastSuccessReadTSONull, nil, false, false,
 	))
 	newMView := mustGetMaterializedView(t, dom, "mv_cutover_publish_error")
 	require.Equal(t, shadowTableID, newMView.Meta().ID)
@@ -776,7 +781,7 @@ func TestMaterializedViewOutOfPlaceCutoverFailureKeepsOldAffinityGroup(t *testin
 	setRefreshCutoverQueryString(t, tk, "mv_cutover_affinity")
 	err = dom.DDLExecutor().RefreshMaterializedViewCompleteOutOfPlaceCutover(
 		tk.Session(), dbInfo.ID, dbInfo.Name, oldMView.Meta().Name, oldMViewID, shadowTableID,
-		123456789, buildSources, nil, lastSuccessReadTSO, lastSuccessReadTSONull, nil, false,
+		123456789, buildSources, nil, lastSuccessReadTSO, lastSuccessReadTSONull, nil, false, false,
 	)
 	require.NoError(t, failpoint.Disable(cutoverFailpoint))
 	require.ErrorContains(t, err, "error before commit")
@@ -790,7 +795,7 @@ func TestMaterializedViewOutOfPlaceCutoverFailureKeepsOldAffinityGroup(t *testin
 	setRefreshCutoverQueryString(t, tk, "mv_cutover_affinity")
 	require.NoError(t, dom.DDLExecutor().RefreshMaterializedViewCompleteOutOfPlaceCutover(
 		tk.Session(), dbInfo.ID, dbInfo.Name, oldMView.Meta().Name, oldMViewID, shadowTableID,
-		123456790, buildSources, nil, lastSuccessReadTSO, lastSuccessReadTSONull, nil, false,
+		123456790, buildSources, nil, lastSuccessReadTSO, lastSuccessReadTSONull, nil, false, false,
 	))
 	newMView := mustGetMaterializedView(t, dom, "mv_cutover_affinity")
 	require.Equal(t, shadowTableID, newMView.Meta().ID)

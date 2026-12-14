@@ -382,6 +382,7 @@ func (d *Checker) RefreshMaterializedViewCompleteOutOfPlaceCutover(
 	expectedLastSuccessReadTSONull bool,
 	nextRefreshUnixSeconds *int64,
 	shouldUpdateNextRefreshUnixSeconds bool,
+	acquireRefreshLock bool,
 ) error {
 	return d.realExecutor.RefreshMaterializedViewCompleteOutOfPlaceCutover(
 		ctx,
@@ -397,6 +398,7 @@ func (d *Checker) RefreshMaterializedViewCompleteOutOfPlaceCutover(
 		expectedLastSuccessReadTSONull,
 		nextRefreshUnixSeconds,
 		shouldUpdateNextRefreshUnixSeconds,
+		acquireRefreshLock,
 	)
 }
 
