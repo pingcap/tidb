@@ -3306,7 +3306,7 @@ func TestAuthShaScrambleInPlaceOfPassword(t *testing.T) {
 	tk := testkit.NewTestKit(t, store)
 	// 32 bytes, the length of a scramble.
 	password := "0123456789abcdef0123456789abcdef"
-	tk.MustExec("CREATE USER sha2slot IDENTIFIED WITH caching_sha2_password BY '" + password + "' FAILED_LOGIN_ATTEMPTS 1 PASSWORD_LOCK_TIME 1")
+	tk.MustExec("CREATE USER sha2slot IDENTIFIED WITH caching_sha2_password BY '" + password + "' FAILED_LOGIN_ATTEMPTS 2 PASSWORD_LOCK_TIME 1")
 	salt := []byte("12345678901234567890")
 
 	cfg := serverutil.NewTestConfig()
@@ -3363,9 +3363,12 @@ func TestAuthShaScrambleInPlaceOfPassword(t *testing.T) {
 	require.Equal(t, []byte(password), authData)
 	require.NoError(t, login())
 
-	// The scramble of the right password is refused and counted as a failed login.
+	// The scramble of the right password is refused and counted as a failed login, with
+	// the errors a wrong password gets.
 	_, err = authSha(auth.CachingSha2Scramble(password, salt))
 	require.ErrorContains(t, err, "Access denied")
+	_, err = authSha(auth.CachingSha2Scramble(password, salt))
+	require.ErrorContains(t, err, "Account is blocked")
 	require.ErrorContains(t, login(), "Account is blocked")
 }
 

@@ -765,8 +765,8 @@ func (p *UserPrivileges) ConnectionVerification(user *auth.UserIdentity, authUse
 		// NOTE: If the checking of the clear-text password fails, please set `info.FailedDueToWrongPassword = true`.
 		case mysql.AuthNativePassword, mysql.AuthCachingSha2Password, mysql.AuthTiDBSM3Password:
 			// Fast authentication. authentication is accepted as a scramble when it is valid for
-			// this connection's salt and a cached digest of a current password. The protocol
-			// layer passes a scramble on only after it answered fastAuthOk for it.
+			// this connection's salt and a cached digest of a current password. authSha refuses
+			// one that a client sends after fastAuthFail, so it normally follows fastAuthOk.
 			if record.AuthPlugin == mysql.AuthCachingSha2Password {
 				if matched := p.Handle.cachingSha2FastAuth.verify(authUser, authHost, record, salt, authentication); matched != "" {
 					secondaryAccepted = matched != pwd

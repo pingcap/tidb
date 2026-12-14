@@ -822,7 +822,7 @@ func (cc *clientConn) authSha(ctx context.Context, resp handshake.Response41) ([
 		// Like MySQL, count an authentication the client abandons here as a failed login.
 		// Otherwise fastAuthOk and fastAuthFail would tell a client whether a guessed
 		// password is right without FAILED_LOGIN_ATTEMPTS ever seeing the guess.
-		cc.trackFailedLogin(ctx, "the client abandoned the full authentication")
+		_ = cc.trackFailedLogin(ctx, "the client abandoned the full authentication")
 		return nil, err
 	}
 	password := bytes.Trim(data, "\x00")
@@ -830,22 +830,27 @@ func (cc *clientConn) authSha(ctx context.Context, resp handshake.Response41) ([
 	// password is refused like a wrong password, so that fastAuthFail is always followed
 	// by a check of the password itself.
 	if len(password) == sha256.Size && cc.cachingSha2FastAuth(ctx, password) {
-		cc.trackFailedLogin(ctx, "a scramble was sent in place of the password")
+		if err := cc.trackFailedLogin(ctx, "a scramble was sent in place of the password"); err != nil {
+			return nil, err
+		}
 		return nil, servererr.ErrAccessDenied.FastGenByArgs(cc.user, cc.peerHost, "YES")
 	}
 	return password, nil
 }
 
-// trackFailedLogin counts a failed login for the user that is being authenticated.
-func (cc *clientConn) trackFailedLogin(ctx context.Context, reason string) {
+// trackFailedLogin counts a failed login for the user that is being authenticated. It
+// returns the error Session.Auth returns after counting one, such as the account being
+// locked now.
+func (cc *clientConn) trackFailedLogin(ctx context.Context, reason string) error {
 	tctx, identity := cc.authIdentity()
 	if tctx == nil {
-		return
+		return nil
 	}
 	err := tctx.TrackFailedLogin(ctx, identity)
 	logutil.Logger(ctx).Info("caching_sha2_password authentication failed",
 		zap.String("reason", reason), zap.String("user", identity.Username), zap.String("host", identity.Hostname),
 		zap.NamedError("failedLoginTracking", err))
+	return err
 }
 
 // authIdentity returns the session and the identity of the user that is being authenticated.
