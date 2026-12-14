@@ -3417,10 +3417,11 @@ func TestAuthShaFailedLoginTracking(t *testing.T) {
 	require.NoError(t, login([]byte("secret")))
 
 	// A scramble is never accepted, so one sent in place of the password is checked as a
-	// password and counted as a failed login.
+	// password and counted as a failed login. The exchange itself is not counted, so the
+	// account is locked by the second failed login, not by the first.
 	require.Equal(t, scramble, exchange(scramble))
-	require.ErrorContains(t, login(scramble), "Access denied")
-	require.Error(t, login(scramble))
+	require.ErrorContains(t, login(scramble), "(using password: YES)")
+	require.ErrorContains(t, login(scramble), "Account is blocked")
 	require.ErrorContains(t, login([]byte("secret")), "Account is blocked")
 }
 
