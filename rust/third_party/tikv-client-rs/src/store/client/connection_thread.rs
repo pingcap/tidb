@@ -1,12 +1,16 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-//! client-go's one batch connection per store address (`batchConn`) for an
-//! embedder that runs its callers on threads with a reactor each: the pool
-//! is homed on the thread of the caller that dialed it. That thread's
-//! reactor drives its connections and receive loops, and its batch send
-//! loop is a goroutine there ([`crate::go::go_local`]), so callers on every
-//! thread share one queue and their requests batch together, while a
-//! request crosses threads only as goroutine wakes.
+//! client-go's batch connection per store address (`batchConn`) for an
+//! embedder that runs its callers on threads with a reactor each: a pool is
+//! homed on the thread of the caller that dialed it. That thread's reactor
+//! drives its connections and receive loops, and its batch send loop is a
+//! goroutine there ([`crate::go::go_local`]), so the callers that share a
+//! pool batch together, while a request crosses threads only as goroutine
+//! wakes. A store's connections are split over [`set_homes`] pools on as
+//! many threads: client-go's receive loops run on any P, and one home
+//! thread, waking every caller its responses complete, queued requests and
+//! responses behind it (Get 226 us against 212 with two homes at 16
+//! connections).
 
 use std::any::Any;
 use std::future::{poll_fn, Future};
@@ -44,6 +48,30 @@ pub fn set_on_homed(on_homed: fn()) {
     let _ = ON_HOMED.set(on_homed);
 }
 
+/// How many pools ([`homes`]) share each store's connections.
+static HOMES: OnceLock<usize> = OnceLock::new();
+
+/// Sets how many threads home each store's pools (the embedder knows its
+/// thread count); the first setting wins, the default is one.
+pub fn set_homes(homes: usize) {
+    let _ = HOMES.set(homes.max(1));
+}
+
+fn homes() -> usize {
+    HOMES.get().copied().unwrap_or(1)
+}
+
+/// The pool the calling thread uses: threads take the homes in turn, so the
+/// callers split evenly.
+fn home_of_current_thread() -> usize {
+    use std::sync::atomic::AtomicUsize;
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static HOME: usize = NEXT.fetch_add(1, Ordering::Relaxed);
+    }
+    HOME.with(|home| *home % homes())
+}
+
 /// The embedder's reactor for the current thread ([`set_local_reactor`]).
 pub(crate) fn local_reactor() -> Option<Handle> {
     LOCAL_REACTOR.get().and_then(|reactor| reactor())
@@ -60,9 +88,9 @@ async fn on_runtime<F: Future>(handle: &Handle, future: F) -> F::Output {
     .await
 }
 
-/// The homed pools, one per store address (the identity of the shared
-/// pool they serve).
-type Homed = Vec<(Arc<ConnectionInfo>, Arc<KvRpcClient>)>;
+/// The homed pools: per store address (the identity of the shared pool they
+/// serve), one per home.
+type Homed = Vec<(Arc<ConnectionInfo>, usize, Arc<KvRpcClient>)>;
 
 fn homed() -> &'static arc_swap::ArcSwap<Homed> {
     static HOMED: OnceLock<arc_swap::ArcSwap<Homed>> = OnceLock::new();
@@ -71,12 +99,12 @@ fn homed() -> &'static arc_swap::ArcSwap<Homed> {
 
 /// client-go `connArray` lookup: the live pool of `identity`'s address; a
 /// pool its batch loop retired as idle is recycled by the next dial.
-fn homed_client(identity: &Arc<ConnectionInfo>) -> Option<Arc<KvRpcClient>> {
+fn homed_client(identity: &Arc<ConnectionInfo>, home: usize) -> Option<Arc<KvRpcClient>> {
     homed()
         .load()
         .iter()
-        .find(|(owner, client)| Arc::ptr_eq(owner, identity) && !client.is_idle())
-        .map(|(_, client)| Arc::clone(client))
+        .find(|(owner, k, client)| Arc::ptr_eq(owner, identity) && *k == home && !client.is_idle())
+        .map(|(_, _, client)| Arc::clone(client))
 }
 
 // Keep the dial and batch futures off the ordinary dispatch future. Other
@@ -106,7 +134,8 @@ pub(super) fn dispatch_connection_read<'a>(
     let timeout = timeout.unwrap_or(shared.timeout);
     // `dispatch_uncollapsed()` runs outside `on_runtime(&reactor, ...)`: its
     // per-RPC `timeout_at` timer stays on the caller's runtime wheel.
-    if let Some(client) = homed_client(&identity) {
+    let home = home_of_current_thread();
+    if let Some(client) = homed_client(&identity, home) {
         return Some(Box::pin(async move {
             client
                 .dispatch_uncollapsed(request, Some(timeout), forwarded_host)
@@ -115,7 +144,7 @@ pub(super) fn dispatch_connection_read<'a>(
     }
     Some(Box::pin(async move {
         let started = Instant::now();
-        let client = on_runtime(&reactor, dial(shared, connector, &identity, timeout)).await?;
+        let client = on_runtime(&reactor, dial(shared, connector, &identity, home, timeout)).await?;
         client
             .dispatch_uncollapsed(
                 request,
@@ -126,18 +155,20 @@ pub(super) fn dispatch_connection_read<'a>(
     }))
 }
 
-/// Dials `identity`'s pool on the caller's reactor and publishes it; a
-/// caller that lost a concurrent dial takes the winner's pool and drops its
-/// own.
+/// Dials `identity`'s pool for `home` on the caller's reactor, with its
+/// share of the store's connections, and publishes it; a caller that lost a
+/// concurrent dial takes the winner's pool and drops its own.
 async fn dial(
     shared: &KvRpcClient,
     connector: &TikvConnect,
     identity: &Arc<ConnectionInfo>,
+    home: usize,
     timeout: Duration,
 ) -> Result<Arc<KvRpcClient>> {
+    let connections = (connector.grpc_connection_count / homes()).max(1);
     let mut client = tokio::time::timeout(
         timeout,
-        connector.connect_channels_with_count(&identity.address, connector.grpc_connection_count),
+        connector.connect_channels_with_count(&identity.address, connections),
     )
     .await
     .map_err(|_| {
@@ -161,19 +192,19 @@ async fn dial(
     homed().rcu(|current| {
         winner = current
             .iter()
-            .find(|(owner, existing)| Arc::ptr_eq(owner, identity) && !existing.is_idle())
-            .map(|(_, existing)| Arc::clone(existing));
+            .find(|(owner, k, existing)| Arc::ptr_eq(owner, identity) && *k == home && !existing.is_idle())
+            .map(|(_, _, existing)| Arc::clone(existing));
         if winner.is_some() {
             return Arc::clone(current);
         }
         let mut next: Homed = current
             .iter()
-            .filter(|(owner, existing)| {
+            .filter(|(owner, _, existing)| {
                 !owner.closed.load(Ordering::Acquire) && !existing.is_idle()
             })
             .cloned()
             .collect();
-        next.push((Arc::clone(identity), Arc::clone(&client)));
+        next.push((Arc::clone(identity), home, Arc::clone(&client)));
         Arc::new(next)
     });
     match winner {
@@ -221,12 +252,8 @@ mod tests {
         });
     }
 
-    /// One pool serves a store's reads from every thread: the first caller
-    /// dials it on its own reactor, whose thread then receives every batch
-    /// response, a caller's on another thread included; no second pool is
-    /// dialed (client-go's one `batchConn` per address).
-    #[test]
-    fn callers_on_every_thread_share_the_pool_homed_on_the_dialing_thread() {
+    fn two_callers(homes: usize) -> CallerRun {
+        set_homes(homes);
         use crate::proto::{kvrpcpb, tikvpb};
         use crate::store::{ClientEventListener, KvConnect};
         use std::sync::Mutex;
@@ -311,6 +338,7 @@ mod tests {
         let store = shared.handle();
         let home = thread::current().id();
         let (served, serve) = tokio::sync::oneshot::channel::<()>();
+        let caller_id = std::cell::OnceCell::new();
         thread::scope(|scope| {
             with_reactor(|runtime| {
                 runtime.block_on(async {
@@ -326,18 +354,55 @@ mod tests {
                         let _ = served.send(());
                         thread::current().id()
                     });
-                    // The home thread keeps driving its reactor while the
-                    // other caller's requests ride its pool.
+                    // The first thread keeps driving its reactor while the
+                    // other caller's requests ride its pool (one home).
                     serve.await.unwrap();
-                    assert_ne!(caller.join().unwrap(), home);
+                    let caller = caller.join().unwrap();
+                    assert_ne!(caller, home);
+                    caller_id.set(caller).unwrap();
                 });
             });
         });
-        assert_eq!(homed().load().len(), 1);
-        assert_eq!(*threads.0.lock().unwrap(), [home; 4]);
-        // The embedder hears of the one homing, on the home thread.
-        assert_eq!(*HOMED_ON.lock().unwrap(), [home]);
+        let run = CallerRun {
+            pools: homed().load().len(),
+            receivers: threads.0.lock().unwrap().clone(),
+            homed_on: HOMED_ON.lock().unwrap().clone(),
+            first: home,
+            second: caller_id.into_inner().unwrap(),
+        };
         client.close();
         shared.block_on(server.stop()).unwrap();
+        run
+    }
+
+    struct CallerRun {
+        pools: usize,
+        receivers: Vec<thread::ThreadId>,
+        homed_on: Vec<thread::ThreadId>,
+        first: thread::ThreadId,
+        second: thread::ThreadId,
+    }
+
+    /// One home: a pool serves a store's reads from every thread. The first
+    /// caller dials it on its own reactor, whose thread then receives every
+    /// batch response, the other caller's included; no second pool is
+    /// dialed (client-go's one `batchConn` per address).
+    #[test]
+    fn callers_on_every_thread_share_the_pool_homed_on_the_dialing_thread() {
+        let run = two_callers(1);
+        assert_eq!(run.pools, 1);
+        assert_eq!(run.receivers, [run.first; 4]);
+        // The embedder hears of the one homing, on the home thread.
+        assert_eq!(run.homed_on, [run.first]);
+    }
+
+    /// Two homes: the callers' threads take a pool each, so each thread
+    /// receives its own responses and is told it homes a pool.
+    #[test]
+    fn with_two_homes_each_callers_thread_homes_a_pool() {
+        let run = two_callers(2);
+        assert_eq!(run.pools, 2);
+        assert_eq!(run.receivers, [run.first, run.first, run.second, run.second]);
+        assert_eq!(run.homed_on, [run.first, run.second]);
     }
 }

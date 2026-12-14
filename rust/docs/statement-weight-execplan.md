@@ -185,8 +185,11 @@ them at high load.
   101 -> 174 us/q, tidb 90 -> 117, TPS flat. Batching is worth more than
   the hop; reverted.
 - 2026-12-15: two batch homes per store (each 2 of the 4 connections,
-  callers split by worker) halve the network thread's wake load: Get RPC
-  226 -> 214 us, batch_wait 45 -> 33, but batches 5.4 -> 2.3 requests and
-  tidb CPU 90.7 -> 105 us/q for +0.7% TPS (alternated twice, one binary,
-  temporary switch, gone). Kept one home: point_select 50.5k against Go's
-  50.8-51.1k at 10% less CPU per query.
+  caller threads split in turn; `connection_thread::set_homes`, one per 8
+  workers) halve the network thread's wake load: Get RPC 226 -> 214 us,
+  batch_wait 45 -> 33, point_select 50.4k -> 51.0-51.2k (Go 51.07k). Cost,
+  profiled: +5.4 us/q kernel parks (a second network thread parks and
+  wakes; context switches 3.25 -> 3.85 per query) and smaller batches (5.3
+  -> 2.4 requests: tidb +4 us/q, TiKV 99 -> 116 us/q; Go 3.3 and 120).
+  Kept (user: the direction is right, fix its cost). Next: one queue per
+  store, as client-go's batchConn, so batches stay Go's size.

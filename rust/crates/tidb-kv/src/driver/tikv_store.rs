@@ -196,6 +196,10 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
             });
             tikv_client::connection_thread::set_local_reactor(tidb_goruntime::proc::worker_reactor);
             tikv_client::connection_thread::set_on_homed(tidb_goruntime::proc::reserve_worker_for_netpoll);
+            // One store home per eight goroutine workers: client-go's
+            // receive loops run on any P; a single home thread waking every
+            // caller queued requests and responses behind it.
+            tikv_client::connection_thread::set_homes(tidb_goruntime::proc::gomaxprocs() / 8);
             // client-go's goroutines on a request's path (2PC batch fan-out,
             // the asynchronous secondary commit) start as goroutines beside
             // their caller (`proc::go`), entered into the store runtime as
