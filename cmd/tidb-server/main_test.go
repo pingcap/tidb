@@ -17,6 +17,7 @@ package main
 import (
 	"context"
 	"os"
+	"runtime"
 	"syscall"
 	"testing"
 	"time"
@@ -168,6 +169,33 @@ func TestSetGlobalVars(t *testing.T) {
 	if hostname, err := os.Hostname(); err == nil {
 		require.Equal(t, variable.GetSysVar(vardef.Hostname).Value, hostname)
 	}
+}
+
+func TestSetGlobalVarsGOMAXPROCS(t *testing.T) {
+	defer config.RestoreFunc()()
+	originalMaxProcs := runtime.GOMAXPROCS(0)
+	defer runtime.GOMAXPROCS(originalMaxProcs)
+
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.Performance.MaxProcs = 0
+	})
+	runtime.SetDefaultGOMAXPROCS()
+	defaultMaxProcs := runtime.GOMAXPROCS(0)
+	setGlobalVars()
+	require.Equal(t, defaultMaxProcs, runtime.GOMAXPROCS(0))
+
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.Performance.MaxProcs = 1
+	})
+	setGlobalVars()
+	require.Equal(t, 1, runtime.GOMAXPROCS(0))
+
+	// A zero configuration must preserve an existing runtime setting.
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.Performance.MaxProcs = 0
+	})
+	setGlobalVars()
+	require.Equal(t, 1, runtime.GOMAXPROCS(0))
 }
 
 func TestInitDeployMode(t *testing.T) {

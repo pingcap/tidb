@@ -35,8 +35,6 @@ import (
 	"sync"
 	"time"
 
-	// Set the correct value when it runs inside docker.
-	_ "go.uber.org/automaxprocs"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/tools/cover"
 )

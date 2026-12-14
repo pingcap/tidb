@@ -4201,13 +4201,6 @@ def go_deps():
         version = "v0.0.0-20240221224432-82ca36839d55",
     )
     go_repository(
-        name = "com_github_prashantv_gostub",
-        build_file_proto_mode = "disable_global",
-        importpath = "github.com/prashantv/gostub",
-        sum = "h1:BTyx3RfQjRHnUWaGF9oQos79AlQ5k8WNktv7VGvVH4g=",
-        version = "v1.1.0",
-    )
-    go_repository(
         name = "com_github_prometheus_alertmanager",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/prometheus/alertmanager",
