@@ -42,6 +42,13 @@ func writeDatum(restoreCtx *format.RestoreCtx, d types.Datum, ft *types.FieldTyp
 		restoreCtx.WriteKeyWord("NULL")
 		return nil
 	}
+	// An ENUM index is ordered by ordinal, but comparing with a string
+	// literal compares names, which breaks `>` pagination cursors. A number
+	// is compared with the ordinal.
+	if ft.GetType() == mysql.TypeEnum && d.Kind() == types.KindMysqlEnum {
+		_, err := fmt.Fprintf(restoreCtx.In, "%d", d.GetMysqlEnum().Value)
+		return err
+	}
 	switch ft.GetType() {
 	case mysql.TypeBit, mysql.TypeBlob, mysql.TypeLongBlob, mysql.TypeTinyBlob:
 		return writeHex(restoreCtx.In, d)
