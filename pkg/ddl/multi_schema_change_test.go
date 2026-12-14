@@ -1123,6 +1123,13 @@ func TestMultiSchemaChangeColumnDependencies(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
+	for _, extra := range []string{"modify column unrelated bigint", "add index iexpr((a + 1))"} {
+		tk.MustExec("create table t(a int, unrelated int)")
+		tk.MustExec("insert into t values(1,2)")
+		tk.MustExec("alter table t add column c int default 1, add index ic(c), " + extra)
+		tk.MustExec("admin check table t")
+		tk.MustExec("drop table t")
+	}
 	for _, mode := range []string{"off", "on"} {
 		tk.MustExec("set global tidb_ddl_enable_fast_reorg=" + mode)
 		tk.MustExec("set global tidb_enable_dist_task=" + mode)
@@ -1149,8 +1156,8 @@ func TestMultiSchemaChangeDependencyErrors(t *testing.T) {
 	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
 	tk.MustExec("use test")
 	tk.MustExec("create table t(a int,b int)")
-	for _, extra := range []string{"modify column b bigint", "change b y bigint", "add d int as (a+1)", "add d int check(d>0)", "add index ie((a+1))", "add index ip(a) where a>0", "add index ig(a) global", "add primary key(a)", "add index ih(a) using hypo"} {
-		tk.MustGetErrCode("alter table t add c int,add index ic(c),"+extra, errno.ErrUnsupportedDDLOperation)
+	for _, extra := range []string{"add d int as (c+1)", "add index ie((c+1))", "add index ip(c) where a>0", "add index ig(c) global", "add primary key(c)", "add index ih(c) using hypo"} {
+		tk.MustGetErrCode("alter table t add c int,"+extra, errno.ErrUnsupportedDDLOperation)
 	}
 	tk.MustGetErrCode("alter table t add d int after c,add c int", errno.ErrBadField)
 	tk.MustGetErrCode("alter table t drop b,add c int after b,add index ic(c)", errno.ErrBadField)

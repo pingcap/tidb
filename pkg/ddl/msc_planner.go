@@ -387,19 +387,6 @@ func (p *mscPlanner) buildGraph() error {
 // Only dispatch clauses whose builders collect every job through mscBuildCtx.
 // An unsupported clause must never submit a standalone job during compilation.
 func (p *mscPlanner) checkCapabilities() error {
-	for _, edge := range p.edges {
-		if edge.kind == edgeNameRelease {
-			slot := p.nodes[edge.to].nameClaims[0]
-			if slot.kind == objIndex {
-				return dbterror.ErrDupKeyName.GenWithStackByArgs(slot.name)
-			}
-			return mscConflict(slot)
-		}
-	}
-	if len(p.edges) > 0 {
-		return p.checkColumnDependencies()
-	}
-
 	for _, n := range p.nodes {
 		s := n.spec
 		switch s.Tp {
@@ -429,45 +416,69 @@ func (p *mscPlanner) checkCapabilities() error {
 			return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("alter table")
 		}
 	}
+	for _, edge := range p.edges {
+		from, to := p.nodes[edge.from].spec, p.nodes[edge.to].spec
+		switch edge.kind {
+		case edgeNameRelease:
+			slot := p.nodes[edge.to].nameClaims[0]
+			if slot.kind == objIndex {
+				return dbterror.ErrDupKeyName.GenWithStackByArgs(slot.name)
+			}
+			return mscConflict(slot)
+		case edgeData:
+			if err := checkDependentColumn(from); err != nil {
+				return err
+			}
+			if err := checkColumnConsumer(to); err != nil {
+				return err
+			}
+		case edgePrePublishName:
+			// Only a pure rename preserves the column used for backfill.
+			if to.Tp != ast.AlterTableRenameColumn {
+				return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("column dependency")
+			}
+			if col := model.FindColumnInfo(p.origTable.Columns, to.OldColumnName.Name.L); col != nil && col.IsGenerated() {
+				return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("rename generated column")
+			}
+			if err := checkColumnConsumer(from); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
-// The owner can backfill against added columns and the original names of
-// renamed columns. Other transformations may require another publication.
-func (p *mscPlanner) checkColumnDependencies() error {
-	for _, n := range p.nodes {
-		s := n.spec
-		switch s.Tp {
-		case ast.AlterTableAddColumns:
-			for _, opt := range s.NewColumns[0].Options {
-				switch opt.Tp {
-				case ast.ColumnOptionGenerated, ast.ColumnOptionCheck, ast.ColumnOptionPrimaryKey, ast.ColumnOptionUniqKey, ast.ColumnOptionReference:
-					return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("dependent column option")
-				}
-			}
-		case ast.AlterTableAddConstraint:
-			c := s.Constraint
-			switch c.Tp {
-			case ast.ConstraintKey, ast.ConstraintIndex, ast.ConstraintUniqKey, ast.ConstraintUniq, ast.ConstraintUniqIndex:
-			default:
-				return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("dependent constraint")
-			}
-			if o := c.Option; o != nil && (o.Global || o.Condition != nil || o.Tp == ast.IndexTypeHypo) {
-				return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("dependent index option")
-			}
-			for _, part := range c.Keys {
-				if part.Expr != nil {
-					return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("dependent expression index")
-				}
-			}
-		case ast.AlterTableRenameColumn:
-			if col := model.FindColumnInfo(p.origTable.Columns, s.OldColumnName.Name.L); col != nil && col.IsGenerated() {
-				return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("rename generated column")
-			}
-		case ast.AlterTableDropColumn, ast.AlterTableDropIndex, ast.AlterTableRenameIndex, ast.AlterTableIndexInvisible:
-		default:
-			return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("column dependency")
+func checkDependentColumn(s *ast.AlterTableSpec) error {
+	for _, opt := range s.NewColumns[0].Options {
+		switch opt.Tp {
+		case ast.ColumnOptionGenerated, ast.ColumnOptionCheck, ast.ColumnOptionPrimaryKey, ast.ColumnOptionUniqKey, ast.ColumnOptionReference:
+			return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("dependent column option")
 		}
+	}
+	return nil
+}
+
+func checkColumnConsumer(s *ast.AlterTableSpec) error {
+	switch s.Tp {
+	case ast.AlterTableAddColumns:
+		return checkDependentColumn(s)
+	case ast.AlterTableAddConstraint:
+		c := s.Constraint
+		switch c.Tp {
+		case ast.ConstraintKey, ast.ConstraintIndex, ast.ConstraintUniqKey, ast.ConstraintUniq, ast.ConstraintUniqIndex:
+		default:
+			return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("dependent constraint")
+		}
+		if o := c.Option; o != nil && (o.Global || o.Condition != nil || o.Tp == ast.IndexTypeHypo) {
+			return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("dependent index option")
+		}
+		for _, part := range c.Keys {
+			if part.Expr != nil {
+				return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("dependent expression index")
+			}
+		}
+	default:
+		return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("column dependency")
 	}
 	return nil
 }
@@ -595,6 +606,10 @@ func (b *mscBuildCtx) ownerIndexParts(parts []*ast.IndexPartSpecification) []*as
 	}
 	out := make([]*ast.IndexPartSpecification, len(parts))
 	for i, part := range parts {
+		if part.Column == nil {
+			out[i] = part
+			continue
+		}
 		cp := *part
 		cp.Column = b.ownerColumn(part.Column)
 		out[i] = &cp
