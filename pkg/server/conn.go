@@ -821,14 +821,22 @@ func (cc *clientConn) authSha(ctx context.Context, resp handshake.Response41) ([
 		// Like MySQL, count an authentication the client abandons here as a failed login.
 		// Otherwise fastAuthOk and fastAuthFail would tell a client whether a guessed
 		// password is right without FAILED_LOGIN_ATTEMPTS ever seeing the guess.
-		if tctx, identity := cc.authIdentity(); tctx != nil {
-			if trackErr := tctx.TrackFailedLogin(ctx, identity); trackErr != nil {
-				logutil.Logger(ctx).Info("abandoned authentication counted as a failed login", zap.Error(trackErr))
-			}
-		}
+		cc.trackFailedLogin(ctx, "the client abandoned the full authentication")
 		return nil, err
 	}
 	return bytes.Trim(data, "\x00"), nil
+}
+
+// trackFailedLogin counts a failed login for the user that is being authenticated.
+func (cc *clientConn) trackFailedLogin(ctx context.Context, reason string) {
+	tctx, identity := cc.authIdentity()
+	if tctx == nil {
+		return
+	}
+	err := tctx.TrackFailedLogin(ctx, identity)
+	logutil.Logger(ctx).Info("caching_sha2_password authentication failed",
+		zap.String("reason", reason), zap.String("user", identity.Username), zap.String("host", identity.Hostname),
+		zap.NamedError("failedLoginTracking", err))
 }
 
 // authIdentity returns the session and the identity of the user that is being authenticated.
