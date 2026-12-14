@@ -354,6 +354,8 @@ func (ds *DataSource) BuildKeyInfo(selfSchema *expression.Schema, _ []*expressio
 			}
 		}
 	}
+	// After predicate push down the conditions live here, not in a Selection.
+	ruleutil.AppendKeysWithoutConstCols(selfSchema, ds.AllConds)
 }
 
 // PushDownTopN inherits BaseLogicalPlan.LogicalPlan.<5th> interface.

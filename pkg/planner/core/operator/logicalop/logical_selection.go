@@ -159,6 +159,11 @@ func (p *LogicalSelection) BuildKeyInfo(selfSchema *expression.Schema, childSche
 		}
 	}
 	p.SetMaxOneRow(ruleutil.CheckMaxOneRowCond(eqCols, childSchema[0]))
+	if !p.MaxOneRow() {
+		// The Selection shares its child's schema, and the child has no other
+		// parent, so nothing reads these keys without the conditions applied.
+		ruleutil.AppendKeysWithoutConstCols(selfSchema, p.Conditions)
+	}
 }
 
 // PushDownTopN inherits BaseLogicalPlan.<5th> implementation.
