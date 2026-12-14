@@ -1402,14 +1402,29 @@ func (cc *clientConn) addQueryMetrics(cmd byte, startTime time.Time, err error) 
 		result = "Error"
 	}
 	querySQLType := server_metrics.QuerySQLType(cc.querySQLType)
-	var counter prometheus.Counter
+	var counter, sqlTypeCounter prometheus.Counter
 	if len(resourceGroupName) == 0 || resourceGroupName == resourcegroup.DefaultResourceGroupName {
-		counter = server_metrics.CachedQueryTotalCount(cmd, result, querySQLType)
+		if err != nil && int(cmd) < len(server_metrics.QueryTotalCountErr) {
+			counter = server_metrics.QueryTotalCountErr[cmd]
+		} else if err == nil && int(cmd) < len(server_metrics.QueryTotalCountOk) {
+			counter = server_metrics.QueryTotalCountOk[cmd]
+		}
+		if counter != nil {
+			resourceGroupName = resourcegroup.DefaultResourceGroupName
+			sqlTypeCounter = server_metrics.CachedQueryTotalCountBySQLType(cmd, result, querySQLType)
+		}
 	}
-	if counter == nil {
-		counter = metrics.QueryTotalCounter.WithLabelValues(server_metrics.CmdToString(cmd), result, resourceGroupName, querySQLType)
+	if counter == nil || sqlTypeCounter == nil {
+		command := server_metrics.CmdToString(cmd)
+		if counter == nil {
+			counter = metrics.QueryTotalCounter.WithLabelValues(command, result, resourceGroupName)
+		}
+		if sqlTypeCounter == nil {
+			sqlTypeCounter = metrics.QueryBySQLTypeTotalCounter.WithLabelValues(command, result, resourceGroupName, querySQLType)
+		}
 	}
 	counter.Inc()
+	sqlTypeCounter.Inc()
 
 	cost := time.Since(startTime)
 	sessionVar := cc.ctx.GetSessionVars()
@@ -1898,7 +1913,7 @@ func (cc *clientConn) handleQuery(ctx context.Context, sql string) (err error) {
 			prepared, _ := sessVars.GetPreparedStmtByName(execute.Name)
 			cc.querySQLType = preparedQuerySQLType(prepared)
 		} else {
-			cc.querySQLType = ast.GetStmtLabel(stmts[0])
+			cc.querySQLType = queryMetricSQLType(stmts[0], ast.GetStmtLabel(stmts[0]))
 		}
 	}
 

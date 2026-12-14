@@ -56,13 +56,15 @@ API handlers. Each endpoint determines which methods and parameters it accepts.
 
     In Starter deployment mode, every exported metric includes a `keyspace_id` label, including Go runtime and process metrics. Starter obtains the ID from the initialized storage codec; metric registration does not query PD for the ID. Its value is an empty string until storage initialization provides an ID, or when no keyspace is configured. Existing per-metric keyspace IDs are preserved. Starter metrics sent to Pushgateway include the same label, although pushes before storage initialization use an empty value. Classic, Premium, and Premium Reserved retain their existing metric labels. Standalone BR is outside this Starter-specific change: it retains its existing constant labels, and its Go/process and other collectors are not automatically given `keyspace_id`.
 
-    The `tidb_server_query_total` counter has a `sql_type` label with the values `Select`, `Insert`, `Update`, `Delete`, `Replace`, and `Other`.
+    The `tidb_server_query_total` counter tracks command outcomes by command type, result, and resource group.
+    The `tidb_server_query_by_sql_type_total` counter tracks the same outcomes and adds the `sql_type` label. Its values are `Select`, `Insert`, `Update`, `Delete`, `Replace`, and `Other`.
+    `UNION`, `INTERSECT`, and `EXCEPT` queries use `Select`.
     SQL `EXECUTE` and binary `COM_STMT_EXECUTE` use the underlying statement type when known. Prepare commands, multi-statement commands, and commands without a supported SQL type use `Other`.
 
     For example, this sample shows one successful binary execution of a prepared `INSERT` in the `default` resource group.
 
     ```text
-    tidb_server_query_total{resource_group="default",result="OK",sql_type="Insert",type="StmtExecute"} 1
+    tidb_server_query_by_sql_type_total{resource_group="default",result="OK",sql_type="Insert",type="StmtExecute"} 1
     ```
 
 3. Get the metadata of all regions

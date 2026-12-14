@@ -131,13 +131,21 @@ func (cc *clientConn) HandleStmtPrepare(ctx context.Context, sql string) error {
 	return cc.flush(ctx)
 }
 
-// preparedQuerySQLType returns the stored SQL type, or an empty string if the metadata is unavailable.
+// queryMetricSQLType returns statement's SQL type for metrics purposes.
+func queryMetricSQLType(stmt ast.StmtNode, stmtLabel string) string {
+	if _, ok := stmt.(*ast.SetOprStmt); ok {
+		return "Select"
+	}
+	return stmtLabel
+}
+
+// preparedQuerySQLType returns the SQL type of the prepared statement.
 func preparedQuerySQLType(stmt any) string {
 	prepared, ok := stmt.(*plannercore.PlanCacheStmt)
 	if !ok || prepared.PreparedAst == nil {
 		return ""
 	}
-	return prepared.PreparedAst.StmtType
+	return queryMetricSQLType(prepared.PreparedAst.Stmt, prepared.PreparedAst.StmtType)
 }
 
 func (cc *clientConn) handleStmtExecute(ctx context.Context, data []byte) (err error) {

@@ -38,6 +38,7 @@ var (
 	IARemoteReadSegmentSize         *prometheus.CounterVec
 	IARemoteReadSegmentWaitDuration *prometheus.HistogramVec
 	QueryTotalCounter               *prometheus.CounterVec
+	QueryBySQLTypeTotalCounter      *prometheus.CounterVec
 	ConnGauge                       *prometheus.GaugeVec
 	DisconnectionCounter            *prometheus.CounterVec
 	PreparedStmtGauge               prometheus.Gauge
@@ -173,6 +174,14 @@ func InitServerMetrics() {
 			Subsystem: "server",
 			Name:      "query_total",
 			Help:      "Counter of queries.",
+		}, []string{LblType, LblResult, LblResourceGroup})
+
+	QueryBySQLTypeTotalCounter = metricscommon.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "tidb",
+			Subsystem: "server",
+			Name:      "query_by_sql_type_total",
+			Help:      "Counter of queries by SQL type.",
 		}, []string{LblType, LblResult, LblResourceGroup, LblSQLType})
 
 	ConnGauge = metricscommon.NewGaugeVec(
