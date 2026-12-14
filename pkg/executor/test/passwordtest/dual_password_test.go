@@ -50,6 +50,7 @@ import (
 //	SHOW CREATE USER redaction       TestDualPasswordShowCreateUserHidesSecondary
 //	secondary login / empty primary  TestDualPasswordSecondaryLoginWithEmptyPrimary
 //	caching_sha2 storage format      TestDualPasswordCachingSha2PasswordStorage
+//	malformed secondary hash         TestLoginWithMalformedHashingPasswordHash (password_management_test.go)
 //	legacy empty-plugin resolution   TestDualPasswordLegacyEmptyPlugin{AcceptsNative,HonorsDefaultPlugin,RejectsLDAPDefault}
 //	DISCARD edge cases               TestDualPasswordDiscardNoopOnIncapablePlugin, TestDualPasswordDiscardCollapsesEmptyAttributesToNull
 

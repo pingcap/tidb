@@ -208,6 +208,11 @@ func CheckHashingPassword(pwhash []byte, password string, hash string) (bool, er
 		return false, errors.New("failed to decode iterations")
 	}
 	iterations = iterations * ITERATION_MULTIPLIER
+	// A stored hash can be malformed (for example written by direct DML on
+	// mysql.user), so do not slice the salt out of a field that is too short.
+	if len(pwhashParts[3]) < SALT_LENGTH {
+		return false, errors.New("failed to decode salt")
+	}
 	salt := pwhashParts[3][:SALT_LENGTH]
 
 	var newHash string
