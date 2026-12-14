@@ -1714,6 +1714,27 @@ func (t *partitionedTable) GetPartitionIdxByRow(ctx expression.EvalContext, r []
 	return t.locatePartitionIdx(ctx, r)
 }
 
+// SingleHashPartitionColumn returns (colOffset, numParts, true) when the table uses
+// single-column HASH(col) partitioning with no active partition reorganization DDL.
+func (t *partitionedTable) SingleHashPartitionColumn() (int, uint64, bool) {
+	pi := t.Meta().GetPartitionInfo()
+	if pi == nil || pi.Type != ast.PartitionTypeHash || len(pi.Columns) != 0 || pi.Num == 0 {
+		return 0, 0, false
+	}
+	if pi.DDLState != model.StateNone || pi.DDLAction != model.ActionNone ||
+		len(pi.DroppingDefinitions) > 0 || len(pi.AddingDefinitions) > 0 {
+		return 0, 0, false
+	}
+	if t.partitionExpr == nil {
+		return 0, 0, false
+	}
+	col, ok := t.partitionExpr.Expr.(*expression.Column)
+	if !ok {
+		return 0, 0, false
+	}
+	return col.Index, pi.Num, true
+}
+
 // GetPartitionByRow returns a Table, which is actually a Partition.
 func (t *partitionTableWithGivenSets) GetPartitionByRow(ctx expression.EvalContext, r []types.Datum) (table.PhysicalTable, error) {
 	pid, err := t.locatePartition(ctx, r)
