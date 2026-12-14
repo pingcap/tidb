@@ -76,6 +76,7 @@ go_test(
         "//pkg/parser/terror",
         "//pkg/privilege",
         "//pkg/session",
+        "//pkg/session/sessionapi",
         "//pkg/sessionctx",
         "//pkg/sessionctx/sessionstates",
         "//pkg/sessionctx/vardef",
