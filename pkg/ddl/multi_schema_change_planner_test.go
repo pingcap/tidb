@@ -43,7 +43,7 @@ func TestMultiSchemaPlannerGraph(t *testing.T) {
 	} {
 		p := bind(sql)
 		require.NoError(t, p.buildGraph(), sql)
-		require.Equal(t, []mscEdge{{0, 1, edgeData}}, p.edges, sql)
+		require.Equal(t, []mscEdge{{0, 1, mscEdgeData}}, p.edges, sql)
 		require.NoError(t, p.checkCapabilities(), sql)
 	}
 	for _, sql := range []string{
@@ -80,13 +80,13 @@ func TestMultiSchemaPlannerGraph(t *testing.T) {
 	p := bind("rename column b to x, add index ix(x,f), add column f int after x")
 	require.NoError(t, p.buildGraph())
 	require.NoError(t, p.checkCapabilities())
-	require.ElementsMatch(t, []mscEdge{{1, 0, edgePrePublishName}, {2, 1, edgeData}, {2, 0, edgePrePublishName}}, p.edges)
+	require.ElementsMatch(t, []mscEdge{{1, 0, mscEdgePrePublishName}, {2, 1, mscEdgeData}, {2, 0, mscEdgePrePublishName}}, p.edges)
 	order, err := p.topoSort()
 	require.NoError(t, err)
 	require.Equal(t, []int{2, 1, 0}, []int{order[0].id, order[1].id, order[2].id})
 	require.Equal(t, "b", orig.Columns[0].Name.L)
 	require.Equal(t, "x", p.projectedTable.Columns[0].Name.L)
-	p.edges = append(p.edges, mscEdge{0, 2, edgeData})
+	p.edges = append(p.edges, mscEdge{0, 2, mscEdgeData})
 	_, err = p.topoSort()
 	require.Error(t, err)
 	require.True(t, dbterror.ErrOperateSameColumn.Equal(bind("drop column b, rename column b to x").buildGraph()))

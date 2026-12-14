@@ -28,45 +28,45 @@ import (
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 )
 
-type objKind uint8
+type mscObjKind uint8
 
 const (
-	objColumn objKind = iota + 1
-	objIndex
+	mscObjColumn mscObjKind = iota + 1
+	mscObjIndex
 )
 
 // Renames change name slots, never identity. Negative IDs are local to the
 // projection and must not be assigned to owner job arguments.
-type objKey struct {
-	kind objKind
+type mscObjKey struct {
+	kind mscObjKind
 	id   int64
 }
 
-type nameSlot struct {
-	kind objKind
+type mscNameSlot struct {
+	kind mscObjKind
 	name string
 }
 
-type objEntry struct {
-	origName, finalName ast.CIStr
-	dropped, renamed    bool
-	visibilitySet       bool
+type mscObjEntry struct {
+	origName, finalName      ast.CIStr
+	dropped, renamed         bool
+	visibilitySet, invisible bool
 }
 
 type mscNode struct {
 	id                       int
 	spec                     *ast.AlterTableSpec
-	reads, writes            []objKey
-	nameClaims, nameReleases []nameSlot
+	reads, writes            []mscObjKey
+	nameClaims, nameReleases []mscNameSlot
 	stale                    []ast.CIStr
 }
 
 type mscEdgeKind uint8
 
 const (
-	edgeData mscEdgeKind = iota + 1
-	edgePrePublishName
-	edgeNameRelease
+	mscEdgeData mscEdgeKind = iota + 1
+	mscEdgePrePublishName
+	mscEdgeNameRelease
 )
 
 type mscEdge struct {
@@ -76,8 +76,8 @@ type mscEdge struct {
 
 type multiSchemaPlanner struct {
 	origTable, projectedTable *model.TableInfo
-	objects                   map[objKey]*objEntry
-	original, names           map[nameSlot]objKey
+	objects                   map[mscObjKey]*mscObjEntry
+	origNames, finalNames     map[mscNameSlot]mscObjKey
 	nodes                     []*mscNode
 	edges                     []mscEdge
 	nextNewID                 int64
@@ -87,42 +87,42 @@ func newMultiSchemaPlanner(t *model.TableInfo) *multiSchemaPlanner {
 	p := &multiSchemaPlanner{
 		origTable:      t,
 		projectedTable: t.Clone(),
-		objects:        make(map[objKey]*objEntry),
-		original:       make(map[nameSlot]objKey),
-		names:          make(map[nameSlot]objKey),
+		objects:        make(map[mscObjKey]*mscObjEntry),
+		origNames:      make(map[mscNameSlot]mscObjKey),
+		finalNames:     make(map[mscNameSlot]mscObjKey),
 	}
-	seed := func(kind objKind, id int64, name ast.CIStr) {
-		key := objKey{kind, id}
-		slot := nameSlot{kind, name.L}
-		p.original[slot] = key
-		p.names[slot] = key
-		p.objects[key] = &objEntry{origName: name, finalName: name}
+	seed := func(kind mscObjKind, id int64, name ast.CIStr) {
+		key := mscObjKey{kind, id}
+		slot := mscNameSlot{kind, name.L}
+		p.origNames[slot] = key
+		p.finalNames[slot] = key
+		p.objects[key] = &mscObjEntry{origName: name, finalName: name}
 	}
 	for _, col := range t.Columns {
-		seed(objColumn, col.ID, col.Name)
+		seed(mscObjColumn, col.ID, col.Name)
 	}
 	for _, idx := range t.Indices {
-		seed(objIndex, idx.ID, idx.Name)
+		seed(mscObjIndex, idx.ID, idx.Name)
 	}
 	return p
 }
 
-func (p *multiSchemaPlanner) add(n *mscNode, kind objKind, name ast.CIStr) objKey {
+func (p *multiSchemaPlanner) add(n *mscNode, kind mscObjKind, name ast.CIStr) mscObjKey {
 	p.nextNewID--
-	key := objKey{kind, p.nextNewID}
-	p.objects[key] = &objEntry{finalName: name}
+	key := mscObjKey{kind, p.nextNewID}
+	p.objects[key] = &mscObjEntry{finalName: name}
 	n.writes = append(n.writes, key)
 	if name.L != "" {
-		slot := nameSlot{kind, name.L}
+		slot := mscNameSlot{kind, name.L}
 		n.nameClaims = append(n.nameClaims, slot)
-		p.names[slot] = key
+		p.finalNames[slot] = key
 	}
 	return key
 }
 
-func (p *multiSchemaPlanner) mutate(n *mscNode, kind objKind, from, to ast.CIStr) {
-	slot := nameSlot{kind, from.L}
-	key, ok := p.original[slot]
+func (p *multiSchemaPlanner) mutate(n *mscNode, kind mscObjKind, from, to ast.CIStr) {
+	slot := mscNameSlot{kind, from.L}
+	key, ok := p.origNames[slot]
 	if !ok {
 		return
 	} // The builder handles IF EXISTS and missing targets.
@@ -132,16 +132,16 @@ func (p *multiSchemaPlanner) mutate(n *mscNode, kind objKind, from, to ast.CIStr
 		return
 	}
 	n.nameReleases = append(n.nameReleases, slot)
-	delete(p.names, slot)
+	delete(p.finalNames, slot)
 	entry.finalName = to
 	if to.L == "" {
 		entry.dropped = true
 		return
 	}
 	entry.renamed = true
-	target := nameSlot{kind, to.L}
+	target := mscNameSlot{kind, to.L}
 	n.nameClaims = append(n.nameClaims, target)
-	p.names[target] = key
+	p.finalNames[target] = key
 }
 
 func (p *multiSchemaPlanner) prepare(specs []*ast.AlterTableSpec) error {
@@ -169,39 +169,47 @@ func (p *multiSchemaPlanner) bindMutations(specs []*ast.AlterTableSpec) {
 		p.nodes = append(p.nodes, n)
 		switch s.Tp {
 		case ast.AlterTableDropColumn:
-			p.mutate(n, objColumn, s.OldColumnName.Name, ast.CIStr{})
+			p.mutate(n, mscObjColumn, s.OldColumnName.Name, ast.CIStr{})
 		case ast.AlterTableRenameColumn:
 			// renameColumn skips same-name and case-only renames.
 			if s.OldColumnName.Name.L != s.NewColumnName.Name.L {
-				p.mutate(n, objColumn, s.OldColumnName.Name, s.NewColumnName.Name)
+				p.mutate(n, mscObjColumn, s.OldColumnName.Name, s.NewColumnName.Name)
 			}
 		case ast.AlterTableChangeColumn:
-			p.mutate(n, objColumn, s.OldColumnName.Name, s.NewColumns[0].Name.Name)
+			p.mutate(n, mscObjColumn, s.OldColumnName.Name, s.NewColumns[0].Name.Name)
 		case ast.AlterTableModifyColumn, ast.AlterTableAlterColumn:
 			name := s.NewColumns[0].Name.Name
-			p.mutate(n, objColumn, name, name)
+			p.mutate(n, mscObjColumn, name, name)
 		case ast.AlterTableDropIndex:
-			p.mutate(n, objIndex, ast.NewCIStr(s.Name), ast.CIStr{})
+			p.mutate(n, mscObjIndex, ast.NewCIStr(s.Name), ast.CIStr{})
 		case ast.AlterTableDropPrimaryKey:
-			p.mutate(n, objIndex, ast.NewCIStr(mysql.PrimaryKeyName), ast.CIStr{})
+			p.mutate(n, mscObjIndex, ast.NewCIStr(mysql.PrimaryKeyName), ast.CIStr{})
 		case ast.AlterTableRenameIndex:
 			// ValidateRenameIndex skips exact matches but keeps case-only renames.
 			if s.FromKey.O != s.ToKey.O {
-				p.mutate(n, objIndex, s.FromKey, s.ToKey)
+				p.mutate(n, mscObjIndex, s.FromKey, s.ToKey)
 			}
 		case ast.AlterTableIndexInvisible:
-			p.mutate(n, objIndex, s.IndexName, s.IndexName)
+			if key, ok := p.origNames[mscNameSlot{mscObjIndex, s.IndexName.L}]; ok {
+				n.writes = append(n.writes, key)
+				entry := p.objects[key]
+				entry.visibilitySet = true
+				entry.invisible = s.Visibility == ast.IndexVisibilityInvisible
+			}
 		}
 	}
 	t := p.projectedTable
 	t.Columns = slices.DeleteFunc(t.Columns, func(c *model.ColumnInfo) bool {
-		entry := p.objects[objKey{objColumn, c.ID}]
+		entry := p.objects[mscObjKey{mscObjColumn, c.ID}]
 		c.Name = entry.finalName
 		return entry.dropped
 	})
 	t.Indices = slices.DeleteFunc(t.Indices, func(idx *model.IndexInfo) bool {
-		entry := p.objects[objKey{objIndex, idx.ID}]
+		entry := p.objects[mscObjKey{mscObjIndex, idx.ID}]
 		idx.Name = entry.finalName
+		if entry.visibilitySet {
+			idx.Invisible = entry.invisible
+		}
 		return entry.dropped
 	})
 	for _, fk := range t.ForeignKeys {
@@ -225,7 +233,7 @@ func (p *multiSchemaPlanner) projectForeignKeyColumns(cols []ast.CIStr) {
 }
 
 func (p *multiSchemaPlanner) projectedColumnName(name ast.CIStr) ast.CIStr {
-	if key, ok := p.original[nameSlot{objColumn, name.L}]; ok && p.objects[key].renamed {
+	if key, ok := p.origNames[mscNameSlot{mscObjColumn, name.L}]; ok && p.objects[key].renamed {
 		return p.objects[key].finalName
 	}
 	return name
@@ -240,7 +248,7 @@ func (p *multiSchemaPlanner) bindAddColumns() error {
 			continue
 		}
 		name := s.NewColumns[0].Name.Name
-		if _, exists := p.original[nameSlot{objColumn, name.L}]; exists {
+		if _, exists := p.origNames[mscNameSlot{mscObjColumn, name.L}]; exists {
 			continue
 		}
 		at := len(t.Columns)
@@ -250,21 +258,21 @@ func (p *multiSchemaPlanner) bindAddColumns() error {
 				at = 0
 			case ast.ColumnPositionAfter:
 				after := pos.RelativeColumn.Name
-				slot := nameSlot{objColumn, after.L}
-				if key, ok := p.names[slot]; ok {
+				slot := mscNameSlot{mscObjColumn, after.L}
+				if key, ok := p.finalNames[slot]; ok {
 					// AFTER can use an existing column even if its type changes.
 					if key.id < 0 || p.objects[key].renamed {
 						n.reads = append(n.reads, key)
 					}
 					at = slices.IndexFunc(t.Columns, func(c *model.ColumnInfo) bool { return c.ID == key.id }) + 1
-				} else if _, ok := p.original[slot]; !ok {
+				} else if _, ok := p.origNames[slot]; !ok {
 					return infoschema.ErrColumnNotExists.GenWithStackByArgs(after, t.Name)
 				} else {
 					n.stale = append(n.stale, after)
 				}
 			}
 		}
-		key := p.add(n, objColumn, name)
+		key := p.add(n, mscObjColumn, name)
 		t.Columns = slices.Insert(t.Columns, at, &model.ColumnInfo{ID: key.id, Name: name, State: model.StatePublic})
 	}
 	for i, c := range t.Columns {
@@ -277,15 +285,9 @@ func (p *multiSchemaPlanner) bindAddColumns() error {
 }
 
 func (p *multiSchemaPlanner) bindReferences() {
-	t := p.projectedTable
 	for _, n := range p.nodes {
 		s := n.spec
 		switch s.Tp {
-		case ast.AlterTableIndexInvisible:
-			if idx := t.FindIndexByName(s.IndexName.L); idx != nil {
-				p.objects[objKey{objIndex, idx.ID}].visibilitySet = true
-				idx.Invisible = s.Visibility == ast.IndexVisibilityInvisible
-			}
 		case ast.AlterTableAddConstraint:
 			c := s.Constraint
 			switch c.Tp {
@@ -293,9 +295,9 @@ func (p *multiSchemaPlanner) bindReferences() {
 				if c.IfNotExists && p.origTable.FindIndexByName(ast.NewCIStr(c.Name).L) != nil {
 					continue
 				}
-				p.add(n, objIndex, ast.NewCIStr(c.Name))
+				p.add(n, mscObjIndex, ast.NewCIStr(c.Name))
 			case ast.ConstraintPrimaryKey:
-				p.add(n, objIndex, ast.NewCIStr(mysql.PrimaryKeyName))
+				p.add(n, mscObjIndex, ast.NewCIStr(mysql.PrimaryKeyName))
 			}
 			for _, part := range c.Keys {
 				if part.Expr != nil {
@@ -318,7 +320,7 @@ func (p *multiSchemaPlanner) bindReferences() {
 			}
 			if s.Tp != ast.AlterTableAddColumns && s.Position != nil && s.Position.Tp == ast.ColumnPositionAfter {
 				name := s.Position.RelativeColumn.Name
-				if key := p.names[nameSlot{objColumn, name.L}]; key.id <= 0 || p.objects[key].renamed {
+				if key := p.finalNames[mscNameSlot{mscObjColumn, name.L}]; key.id <= 0 || p.objects[key].renamed {
 					p.readColumn(n, name)
 				}
 			}
@@ -327,10 +329,10 @@ func (p *multiSchemaPlanner) bindReferences() {
 }
 
 func (p *multiSchemaPlanner) readColumn(n *mscNode, name ast.CIStr) {
-	slot := nameSlot{objColumn, name.L}
-	if key, ok := p.names[slot]; ok {
+	slot := mscNameSlot{mscObjColumn, name.L}
+	if key, ok := p.finalNames[slot]; ok {
 		n.reads = append(n.reads, key)
-	} else if _, ok := p.original[slot]; ok {
+	} else if _, ok := p.origNames[slot]; ok {
 		n.stale = append(n.stale, name)
 	}
 }
@@ -341,21 +343,21 @@ func (p *multiSchemaPlanner) readExpr(n *mscNode, expr ast.ExprNode) {
 	}
 }
 
-func mscConflict(slot nameSlot) error {
-	if slot.kind == objIndex {
+func mscConflict(slot mscNameSlot) error {
+	if slot.kind == mscObjIndex {
 		return dbterror.ErrOperateSameIndex.GenWithStackByArgs(slot.name)
 	}
 	return dbterror.ErrOperateSameColumn.GenWithStackByArgs(slot.name)
 }
 
 func (p *multiSchemaPlanner) buildGraph() error {
-	writers := make(map[objKey]*mscNode)
-	claims := make(map[nameSlot]*mscNode)
-	releases := make(map[nameSlot]*mscNode)
+	writers := make(map[mscObjKey]*mscNode)
+	claims := make(map[mscNameSlot]*mscNode)
+	releases := make(map[mscNameSlot]*mscNode)
 	for _, n := range p.nodes {
 		for _, key := range n.writes {
 			if writers[key] != nil {
-				return mscConflict(nameSlot{key.kind, p.objects[key].origName.L})
+				return mscConflict(mscNameSlot{key.kind, p.objects[key].origName.L})
 			}
 			writers[key] = n
 		}
@@ -378,16 +380,16 @@ func (p *multiSchemaPlanner) buildGraph() error {
 			entry := p.objects[key]
 			switch {
 			case key.id < 0:
-				p.edges = append(p.edges, mscEdge{w.id, n.id, edgeData})
+				p.edges = append(p.edges, mscEdge{w.id, n.id, mscEdgeData})
 			case entry.renamed:
-				p.edges = append(p.edges, mscEdge{n.id, w.id, edgePrePublishName})
+				p.edges = append(p.edges, mscEdge{n.id, w.id, mscEdgePrePublishName})
 			default:
-				return mscConflict(nameSlot{key.kind, entry.origName.L})
+				return mscConflict(mscNameSlot{key.kind, entry.origName.L})
 			}
 		}
 		for _, slot := range n.nameClaims {
 			if r := releases[slot]; r != nil {
-				p.edges = append(p.edges, mscEdge{r.id, n.id, edgeNameRelease})
+				p.edges = append(p.edges, mscEdge{r.id, n.id, mscEdgeNameRelease})
 			}
 		}
 	}
@@ -397,7 +399,7 @@ func (p *multiSchemaPlanner) buildGraph() error {
 			continue
 		}
 		name := n.stale[0]
-		mutation := releases[nameSlot{objColumn, name.L}]
+		mutation := releases[mscNameSlot{mscObjColumn, name.L}]
 		if !slices.ContainsFunc(p.edges, func(edge mscEdge) bool {
 			return edge.from == n.id || edge.to == n.id || edge.to == mutation.id
 		}) {
@@ -536,21 +538,21 @@ func (p *multiSchemaPlanner) checkCapabilities() error {
 	for _, edge := range p.edges {
 		from, to := p.nodes[edge.from].spec, p.nodes[edge.to].spec
 		switch edge.kind {
-		case edgeNameRelease:
+		case mscEdgeNameRelease:
 			slot := p.nodes[edge.to].nameClaims[0]
-			if slot.kind == objIndex {
+			if slot.kind == mscObjIndex {
 				return dbterror.ErrDupKeyName.GenWithStackByArgs(slot.name)
 			}
 			// CHANGE and RENAME validate the target against the original table.
 			return infoschema.ErrColumnExists.GenWithStackByArgs(slot.name)
-		case edgeData:
-			if err := checkDependentColumn(from, true); err != nil {
+		case mscEdgeData:
+			if err := checkDependentColumn(from, mscColumnProducer); err != nil {
 				return err
 			}
 			if err := p.checkColumnConsumer(to, edge.kind); err != nil {
 				return err
 			}
-		case edgePrePublishName:
+		case mscEdgePrePublishName:
 			// Only a pure rename preserves the column used for backfill.
 			if to.Tp != ast.AlterTableRenameColumn {
 				return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("column dependency")
@@ -566,13 +568,20 @@ func (p *multiSchemaPlanner) checkCapabilities() error {
 	return nil
 }
 
-func checkDependentColumn(s *ast.AlterTableSpec, producer bool) error {
+type mscColumnRole uint8
+
+const (
+	mscColumnProducer mscColumnRole = iota
+	mscColumnConsumer
+)
+
+func checkDependentColumn(s *ast.AlterTableSpec, role mscColumnRole) error {
 	for _, opt := range s.NewColumns[0].Options {
 		switch opt.Tp {
 		case ast.ColumnOptionGenerated:
 			// A generated column that also consumes a new or renamed column
 			// is rejected when we check that dependency.
-			if !producer || opt.Stored {
+			if role != mscColumnProducer || opt.Stored {
 				return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("dependent generated column")
 			}
 		case ast.ColumnOptionCheck, ast.ColumnOptionPrimaryKey, ast.ColumnOptionUniqKey, ast.ColumnOptionReference:
@@ -585,20 +594,20 @@ func checkDependentColumn(s *ast.AlterTableSpec, producer bool) error {
 func (p *multiSchemaPlanner) checkColumnConsumer(s *ast.AlterTableSpec, kind mscEdgeKind) error {
 	switch s.Tp {
 	case ast.AlterTableAddColumns:
-		return checkDependentColumn(s, false)
+		return checkDependentColumn(s, mscColumnConsumer)
 	case ast.AlterTableAddConstraint:
 		c := s.Constraint
 		switch c.Tp {
 		case ast.ConstraintKey, ast.ConstraintIndex, ast.ConstraintUniqKey, ast.ConstraintUniq, ast.ConstraintUniqIndex:
 		case ast.ConstraintPrimaryKey:
-			if kind != edgeData || p.origTable.PKIsHandle || p.origTable.IsCommonHandle ||
+			if kind != mscEdgeData || p.origTable.PKIsHandle || p.origTable.IsCommonHandle ||
 				(c.Option != nil && c.Option.PrimaryKeyTp == ast.PrimaryKeyTypeClustered) {
 				return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("dependent primary key")
 			}
 		default:
 			return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("dependent constraint")
 		}
-		if o := c.Option; o != nil && (o.Condition != nil || (o.Global && kind != edgeData)) {
+		if o := c.Option; o != nil && (o.Condition != nil || (o.Global && kind != mscEdgeData)) {
 			return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("dependent index option")
 		}
 		for _, part := range c.Keys {
@@ -606,11 +615,11 @@ func (p *multiSchemaPlanner) checkColumnConsumer(s *ast.AlterTableSpec, kind msc
 				continue
 			}
 			// Hidden columns are built against the original schema.
-			if kind != edgeData || c.Tp == ast.ConstraintPrimaryKey {
+			if kind != mscEdgeData || c.Tp == ast.ConstraintPrimaryKey {
 				return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("dependent expression index")
 			}
 			for _, col := range FindColumnNamesInExpr(part.Expr) {
-				key, ok := p.names[nameSlot{objColumn, col.Name.L}]
+				key, ok := p.finalNames[mscNameSlot{mscObjColumn, col.Name.L}]
 				if !ok || key.id < 0 || p.objects[key].renamed {
 					return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("dependent expression index")
 				}
@@ -722,7 +731,7 @@ func (b *multiSchemaBuildCtx) validationTable(orig *model.TableInfo) *model.Tabl
 // Backfill runs before the rename becomes public. Copy AST nodes so the
 // original statement and the projected schema keep their SQL names.
 func (b *multiSchemaBuildCtx) ownerColumn(c *ast.ColumnName) *ast.ColumnName {
-	key := b.planner.names[nameSlot{objColumn, c.Name.L}]
+	key := b.planner.finalNames[mscNameSlot{mscObjColumn, c.Name.L}]
 	if entry := b.planner.objects[key]; entry != nil && entry.renamed {
 		copyCol := *c
 		copyCol.Name = entry.origName
@@ -833,13 +842,13 @@ func (p *multiSchemaPlanner) validate(info *model.MultiSchemaInfo, is infoschema
 		if baseIdx == nil {
 			return true
 		}
-		if !p.objects[objKey{objIndex, idx.ID}].visibilitySet {
+		if !p.objects[mscObjKey{mscObjIndex, idx.ID}].visibilitySet {
 			idx.Invisible = baseIdx.Invisible
 		}
 		return false
 	})
 	for _, idx := range p.origTable.Indices {
-		if p.objects[objKey{objIndex, idx.ID}].dropped {
+		if p.objects[mscObjKey{mscObjIndex, idx.ID}].dropped {
 			drop := idx.Clone()
 			p.projectIndexColumns(drop)
 			if err := checkIndexNeededInForeignKey(is, schema.L, t, drop, p); err != nil {
