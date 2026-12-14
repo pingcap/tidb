@@ -10853,6 +10853,7 @@ dependencies = [
 name = "tidb-jemalloc"
 version = "0.0.0"
 dependencies = [
+ "libc",
  "tidb-dev-unify",
  "tikv-jemallocator",
 ]
