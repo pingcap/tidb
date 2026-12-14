@@ -1,0 +1,627 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package ddl
+
+import (
+	"container/heap"
+	"context"
+	"slices"
+
+	"github.com/pingcap/tidb/pkg/infoschema"
+	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/sessionctx"
+	"github.com/pingcap/tidb/pkg/util/dbterror"
+)
+
+type objKind uint8
+
+const (
+	objColumn objKind = iota + 1
+	objIndex
+)
+
+// Renames change name slots, never identity. Negative IDs are local to the
+// projection and must not be assigned to owner job arguments.
+type objKey struct {
+	kind objKind
+	id   int64
+}
+
+type nameSlot struct {
+	kind objKind
+	name string
+}
+
+type objEntry struct {
+	origName, finalName ast.CIStr
+	dropped, renamed    bool
+}
+
+type mscNode struct {
+	id                       int
+	spec                     *ast.AlterTableSpec
+	reads, writes            []objKey
+	nameClaims, nameReleases []nameSlot
+	stale                    []ast.CIStr
+}
+
+type mscEdgeKind uint8
+
+const (
+	edgeData mscEdgeKind = iota + 1
+	edgePrePublishName
+	edgeNameRelease
+)
+
+type mscEdge struct {
+	from, to int
+	kind     mscEdgeKind
+}
+
+type mscPlanner struct {
+	origTable, projectedTable *model.TableInfo
+	objects                   map[objKey]*objEntry
+	original, names           map[nameSlot]objKey
+	nodes                     []*mscNode
+	edges                     []mscEdge
+	nextNewID                 int64
+}
+
+func newMSCPlanner(t *model.TableInfo) *mscPlanner {
+	p := &mscPlanner{
+		origTable:      t,
+		projectedTable: t.Clone(),
+		objects:        make(map[objKey]*objEntry),
+		original:       make(map[nameSlot]objKey),
+		names:          make(map[nameSlot]objKey),
+	}
+	seed := func(kind objKind, id int64, name ast.CIStr) {
+		key := objKey{kind, id}
+		slot := nameSlot{kind, name.L}
+		p.original[slot] = key
+		p.names[slot] = key
+		p.objects[key] = &objEntry{origName: name, finalName: name}
+	}
+	for _, col := range t.Columns {
+		seed(objColumn, col.ID, col.Name)
+	}
+	for _, idx := range t.Indices {
+		seed(objIndex, idx.ID, idx.Name)
+	}
+	return p
+}
+
+func (p *mscPlanner) add(n *mscNode, kind objKind, name ast.CIStr) objKey {
+	p.nextNewID--
+	key := objKey{kind, p.nextNewID}
+	p.objects[key] = &objEntry{finalName: name}
+	n.writes = append(n.writes, key)
+	if name.L != "" {
+		slot := nameSlot{kind, name.L}
+		n.nameClaims = append(n.nameClaims, slot)
+		p.names[slot] = key
+	}
+	return key
+}
+
+func (p *mscPlanner) mutate(n *mscNode, kind objKind, from, to ast.CIStr) {
+	slot := nameSlot{kind, from.L}
+	key, ok := p.original[slot]
+	if !ok {
+		return
+	} // The builder handles IF EXISTS and missing targets.
+	n.writes = append(n.writes, key)
+	entry := p.objects[key]
+	if from.L == to.L {
+		return
+	}
+	n.nameReleases = append(n.nameReleases, slot)
+	delete(p.names, slot)
+	entry.finalName = to
+	if to.L == "" {
+		entry.dropped = true
+		return
+	}
+	entry.renamed = true
+	target := nameSlot{kind, to.L}
+	n.nameClaims = append(n.nameClaims, target)
+	p.names[target] = key
+}
+
+func (p *mscPlanner) bindSpecs(specs []*ast.AlterTableSpec) error {
+	p.bindMutations(specs)
+	if err := p.bindAddColumns(); err != nil {
+		return err
+	}
+	p.bindReferences()
+	return nil
+}
+
+func (p *mscPlanner) bindMutations(specs []*ast.AlterTableSpec) {
+	for i, s := range specs {
+		n := &mscNode{id: i, spec: s}
+		p.nodes = append(p.nodes, n)
+		switch s.Tp {
+		case ast.AlterTableDropColumn:
+			p.mutate(n, objColumn, s.OldColumnName.Name, ast.CIStr{})
+		case ast.AlterTableRenameColumn:
+			p.mutate(n, objColumn, s.OldColumnName.Name, s.NewColumnName.Name)
+		case ast.AlterTableChangeColumn:
+			p.mutate(n, objColumn, s.OldColumnName.Name, s.NewColumns[0].Name.Name)
+		case ast.AlterTableModifyColumn, ast.AlterTableAlterColumn:
+			name := s.NewColumns[0].Name.Name
+			p.mutate(n, objColumn, name, name)
+		case ast.AlterTableDropIndex:
+			p.mutate(n, objIndex, ast.NewCIStr(s.Name), ast.CIStr{})
+		case ast.AlterTableDropPrimaryKey:
+			p.mutate(n, objIndex, ast.NewCIStr(mysql.PrimaryKeyName), ast.CIStr{})
+		case ast.AlterTableRenameIndex:
+			p.mutate(n, objIndex, s.FromKey, s.ToKey)
+		case ast.AlterTableIndexInvisible:
+			p.mutate(n, objIndex, s.IndexName, s.IndexName)
+		}
+	}
+	t := p.projectedTable
+	t.Columns = slices.DeleteFunc(t.Columns, func(c *model.ColumnInfo) bool {
+		entry := p.objects[objKey{objColumn, c.ID}]
+		c.Name = entry.finalName
+		return entry.dropped
+	})
+	t.Indices = slices.DeleteFunc(t.Indices, func(idx *model.IndexInfo) bool {
+		entry := p.objects[objKey{objIndex, idx.ID}]
+		idx.Name = entry.finalName
+		for _, part := range idx.Columns {
+			if key, ok := p.original[nameSlot{objColumn, part.Name.L}]; ok {
+				part.Name = p.objects[key].finalName
+			}
+		}
+		return entry.dropped
+	})
+
+}
+
+// AFTER sees earlier additions only. Index keys see every addition.
+func (p *mscPlanner) bindAddColumns() error {
+	t := p.projectedTable
+	for _, n := range p.nodes {
+		s := n.spec
+		if s.Tp != ast.AlterTableAddColumns {
+			continue
+		}
+		name := s.NewColumns[0].Name.Name
+		if _, exists := p.original[nameSlot{objColumn, name.L}]; exists {
+			continue
+		}
+		at := len(t.Columns)
+		if pos := s.Position; pos != nil {
+			switch pos.Tp {
+			case ast.ColumnPositionFirst:
+				at = 0
+			case ast.ColumnPositionAfter:
+				after := pos.RelativeColumn.Name
+				slot := nameSlot{objColumn, after.L}
+				if key, ok := p.names[slot]; ok {
+					// AFTER can use an existing column even if its type changes.
+					if key.id < 0 || p.objects[key].renamed {
+						n.reads = append(n.reads, key)
+					}
+					at = slices.IndexFunc(t.Columns, func(c *model.ColumnInfo) bool { return c.ID == key.id }) + 1
+				} else if _, ok := p.original[slot]; !ok {
+					return infoschema.ErrColumnNotExists.GenWithStackByArgs(after, t.Name)
+				} else {
+					n.stale = append(n.stale, after)
+				}
+			}
+		}
+		key := p.add(n, objColumn, name)
+		t.Columns = slices.Insert(t.Columns, at, &model.ColumnInfo{ID: key.id, Name: name, State: model.StatePublic})
+	}
+	for i, c := range t.Columns {
+		c.Offset = i
+	}
+	for _, idx := range t.Indices {
+		for _, part := range idx.Columns {
+			if col := model.FindColumnInfo(t.Columns, part.Name.L); col != nil {
+				part.Offset = col.Offset
+			}
+		}
+	}
+	return nil
+}
+
+func (p *mscPlanner) bindReferences() {
+	t := p.projectedTable
+	for _, n := range p.nodes {
+		s := n.spec
+		switch s.Tp {
+		case ast.AlterTableIndexInvisible:
+			if idx := t.FindIndexByName(s.IndexName.L); idx != nil {
+				idx.Invisible = s.Visibility == ast.IndexVisibilityInvisible
+			}
+		case ast.AlterTableAddConstraint:
+			c := s.Constraint
+			switch c.Tp {
+			case ast.ConstraintKey, ast.ConstraintIndex, ast.ConstraintUniq, ast.ConstraintUniqKey, ast.ConstraintUniqIndex:
+				if c.IfNotExists && p.origTable.FindIndexByName(ast.NewCIStr(c.Name).L) != nil {
+					continue
+				}
+				p.add(n, objIndex, ast.NewCIStr(c.Name))
+			case ast.ConstraintPrimaryKey:
+				p.add(n, objIndex, ast.NewCIStr(mysql.PrimaryKeyName))
+			}
+			for _, part := range c.Keys {
+				if part.Expr != nil {
+					p.readExpr(n, part.Expr)
+				} else if part.Column != nil {
+					p.readColumn(n, part.Column.Name)
+				}
+			}
+			if c.Option != nil && c.Option.Condition != nil {
+				p.readExpr(n, c.Option.Condition)
+			}
+		case ast.AlterTableAddColumns, ast.AlterTableChangeColumn, ast.AlterTableModifyColumn:
+			if len(n.writes) == 0 {
+				continue
+			}
+			for _, opt := range s.NewColumns[0].Options {
+				if opt.Tp == ast.ColumnOptionGenerated {
+					p.readExpr(n, opt.Expr)
+				}
+			}
+			if s.Tp != ast.AlterTableAddColumns && s.Position != nil && s.Position.Tp == ast.ColumnPositionAfter {
+				name := s.Position.RelativeColumn.Name
+				if key := p.names[nameSlot{objColumn, name.L}]; key.id <= 0 || p.objects[key].renamed {
+					p.readColumn(n, name)
+				}
+			}
+		}
+	}
+}
+
+func (p *mscPlanner) readColumn(n *mscNode, name ast.CIStr) {
+	slot := nameSlot{objColumn, name.L}
+	if key, ok := p.names[slot]; ok {
+		n.reads = append(n.reads, key)
+	} else if _, ok := p.original[slot]; ok {
+		n.stale = append(n.stale, name)
+	}
+}
+
+func (p *mscPlanner) readExpr(n *mscNode, expr ast.ExprNode) {
+	for _, col := range FindColumnNamesInExpr(expr) {
+		p.readColumn(n, col.Name)
+	}
+}
+
+func mscConflict(slot nameSlot) error {
+	if slot.kind == objIndex {
+		return dbterror.ErrOperateSameIndex.GenWithStackByArgs(slot.name)
+	}
+	return dbterror.ErrOperateSameColumn.GenWithStackByArgs(slot.name)
+}
+
+func (p *mscPlanner) buildGraph() error {
+	writers := make(map[objKey]*mscNode)
+	claims := make(map[nameSlot]*mscNode)
+	releases := make(map[nameSlot]*mscNode)
+	for _, n := range p.nodes {
+		for _, key := range n.writes {
+			if writers[key] != nil {
+				return mscConflict(nameSlot{key.kind, p.objects[key].origName.L})
+			}
+			writers[key] = n
+		}
+		for _, slot := range n.nameClaims {
+			if claims[slot] != nil {
+				return mscConflict(slot)
+			}
+			claims[slot] = n
+		}
+		for _, slot := range n.nameReleases {
+			releases[slot] = n
+		}
+	}
+	for _, n := range p.nodes {
+		for _, key := range n.reads {
+			w := writers[key]
+			if w == nil {
+				continue
+			}
+			entry := p.objects[key]
+			switch {
+			case key.id < 0:
+				p.edges = append(p.edges, mscEdge{w.id, n.id, edgeData})
+			case entry.renamed:
+				p.edges = append(p.edges, mscEdge{n.id, w.id, edgePrePublishName})
+			default:
+				return mscConflict(nameSlot{key.kind, entry.origName.L})
+			}
+		}
+		for _, slot := range n.nameClaims {
+			if r := releases[slot]; r != nil {
+				p.edges = append(p.edges, mscEdge{r.id, n.id, edgeNameRelease})
+			}
+		}
+	}
+	// Preserve legacy conflict errors unless a dependency requires final-name binding.
+	for _, n := range p.nodes {
+		if len(n.stale) == 0 {
+			continue
+		}
+		name := n.stale[0]
+		if len(p.edges) == 0 {
+			return dbterror.ErrOperateSameColumn.GenWithStackByArgs(name.L)
+		}
+		if n.spec.Tp == ast.AlterTableAddColumns {
+			return infoschema.ErrColumnNotExists.GenWithStackByArgs(name, p.origTable.Name)
+		}
+		return dbterror.ErrKeyColumnDoesNotExits.GenWithStackByArgs(name)
+	}
+	return nil
+}
+
+// Only dispatch clauses whose builders collect every job through mscBuildCtx.
+// An unsupported clause must never submit a standalone job during compilation.
+func (p *mscPlanner) checkCapabilities() error {
+	for _, edge := range p.edges {
+		if edge.kind == edgeNameRelease {
+			slot := p.nodes[edge.to].nameClaims[0]
+			if slot.kind == objIndex {
+				return dbterror.ErrDupKeyName.GenWithStackByArgs(slot.name)
+			}
+			return mscConflict(slot)
+		}
+	}
+	if len(p.edges) > 0 {
+		return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("column dependency")
+	}
+
+	for _, n := range p.nodes {
+		s := n.spec
+		switch s.Tp {
+		case ast.AlterTableAddColumns, ast.AlterTableDropColumn, ast.AlterTableModifyColumn, ast.AlterTableChangeColumn, ast.AlterTableAlterColumn, ast.AlterTableRenameColumn,
+			ast.AlterTableRenameIndex, ast.AlterTableDropIndex, ast.AlterTableDropPrimaryKey, ast.AlterTableIndexInvisible, ast.AlterTableDropForeignKey,
+			ast.AlterTableEnableKeys, ast.AlterTableDisableKeys, ast.AlterTableWithValidation, ast.AlterTableWithoutValidation:
+		case ast.AlterTableAddConstraint:
+			switch s.Constraint.Tp {
+			case ast.ConstraintIndex, ast.ConstraintKey, ast.ConstraintUniq, ast.ConstraintUniqKey, ast.ConstraintUniqIndex, ast.ConstraintPrimaryKey, ast.ConstraintForeignKey:
+			default:
+				return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("constraint")
+			}
+		case ast.AlterTableOption:
+			for _, opt := range s.Options {
+				switch opt.Tp {
+				case ast.TableOptionAutoIdCache:
+					return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs(model.ActionModifyTableAutoIDCache.String())
+				case ast.TableOptionAutoIncrement, ast.TableOptionComment, ast.TableOptionCharset, ast.TableOptionCollate, ast.TableOptionEngineAttribute, ast.TableOptionStorageClass, ast.TableOptionEngine, ast.TableOptionRowFormat, ast.TableOptionCompression:
+				default:
+					return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("table option")
+				}
+			}
+		default:
+			return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("alter table")
+		}
+	}
+	return nil
+}
+
+// Finish column additions before backfill. Within each phase, use the
+// statement position as a stable tie breaker among ready nodes.
+type mscReady []*mscNode
+
+func (r mscReady) Len() int { return len(r) }
+
+func (r mscReady) Less(i, j int) bool {
+	if r[i].spec.Tp != r[j].spec.Tp {
+		if r[i].spec.Tp == ast.AlterTableAddColumns {
+			return true
+		}
+		if r[j].spec.Tp == ast.AlterTableAddColumns {
+			return false
+		}
+	}
+	return r[i].id < r[j].id
+}
+
+func (r mscReady) Swap(i, j int) { r[i], r[j] = r[j], r[i] }
+
+func (r *mscReady) Push(x any) { *r = append(*r, x.(*mscNode)) }
+
+func (r *mscReady) Pop() any {
+	last := len(*r) - 1
+	n := (*r)[last]
+	*r = (*r)[:last]
+	return n
+}
+
+func (p *mscPlanner) topoSort() ([]*mscNode, error) {
+	if len(p.edges) == 0 {
+		return p.nodes, nil
+	}
+	incoming := make([]int, len(p.nodes))
+	next := make([][]int, len(p.nodes))
+	for _, e := range p.edges {
+		incoming[e.to]++
+		next[e.from] = append(next[e.from], e.to)
+	}
+	var ready mscReady
+	for i, n := range p.nodes {
+		if incoming[i] == 0 {
+			heap.Push(&ready, n)
+		}
+	}
+	order := make([]*mscNode, 0, len(p.nodes))
+	for ready.Len() > 0 {
+		n := heap.Pop(&ready).(*mscNode)
+		order = append(order, n)
+		for _, i := range next[n.id] {
+			incoming[i]--
+			if incoming[i] == 0 {
+				heap.Push(&ready, p.nodes[i])
+			}
+		}
+	}
+	if len(order) != len(p.nodes) {
+		return nil, dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("cyclic dependency")
+	}
+	return order, nil
+}
+
+type mscBuildCtx struct {
+	planner *mscPlanner
+	info    *model.MultiSchemaInfo
+}
+
+func (p *mscPlanner) compile(ctx context.Context, e *executor, sctx sessionctx.Context, ident ast.Ident) error {
+	order, err := p.topoSort()
+	if err != nil {
+		return err
+	}
+	b := &mscBuildCtx{planner: p, info: model.NewMultiSchemaInfo()}
+	specs := make([]*ast.AlterTableSpec, len(order))
+	for i, n := range order {
+		specs[i] = n.spec
+	}
+	if err := e.alterTableSpecs(ctx, sctx, ident, specs, b); err != nil {
+		return err
+	}
+	return e.submitMultiSchemaChange(sctx, ident, b.info, p)
+}
+
+func (b *mscBuildCtx) validationTable(orig *model.TableInfo) *model.TableInfo {
+	if b == nil {
+		return orig
+	}
+	return b.planner.projectedTable
+}
+
+// Backfill runs before the rename becomes public. Copy AST nodes so the
+// original statement and the projected schema keep their SQL names.
+func (b *mscBuildCtx) ownerColumn(c *ast.ColumnName) *ast.ColumnName {
+	key := b.planner.names[nameSlot{objColumn, c.Name.L}]
+	if entry := b.planner.objects[key]; entry != nil && entry.renamed {
+		copyCol := *c
+		copyCol.Name = entry.origName
+		return &copyCol
+	}
+	return c
+}
+
+func (b *mscBuildCtx) ownerPosition(pos *ast.ColumnPosition) *ast.ColumnPosition {
+	if b == nil || pos == nil || pos.Tp != ast.ColumnPositionAfter {
+		return pos
+	}
+	cp := *pos
+	cp.RelativeColumn = b.ownerColumn(pos.RelativeColumn)
+	return &cp
+}
+
+func (b *mscBuildCtx) ownerIndexParts(parts []*ast.IndexPartSpecification) []*ast.IndexPartSpecification {
+	if b == nil || len(b.planner.edges) == 0 {
+		return parts
+	}
+	out := make([]*ast.IndexPartSpecification, len(parts))
+	for i, part := range parts {
+		cp := *part
+		cp.Column = b.ownerColumn(part.Column)
+		out[i] = &cp
+	}
+	return out
+}
+
+func (b *mscBuildCtx) submit(e *executor, ctx sessionctx.Context, w *JobWrapper) error {
+	if b == nil {
+		return e.DoDDLJobWrapper(ctx, w)
+	}
+	p := b.planner
+	t := p.projectedTable
+	switch w.Type {
+	case model.ActionAddColumn:
+		col := w.JobArgs.(*model.TableColumnArgs).Col
+		dst := model.FindColumnInfo(t.Columns, col.Name.L)
+		if dst == nil || dst.ID >= 0 {
+			return infoschema.ErrColumnExists.GenWithStackByArgs(col.Name)
+		}
+		cp := col.Clone()
+		cp.ID, cp.Offset, cp.State = dst.ID, dst.Offset, model.StatePublic
+		t.Columns[dst.Offset] = cp
+	case model.ActionAddForeignKey:
+		t.ForeignKeys = append(t.ForeignKeys, w.JobArgs.(*model.AddForeignKeyArgs).FkInfo)
+	case model.ActionDropForeignKey:
+		name := w.JobArgs.(*model.DropForeignKeyArgs).FkName
+		t.ForeignKeys = slices.DeleteFunc(t.ForeignKeys, func(f *model.FKInfo) bool { return f.Name.L == name.L })
+	case model.ActionAddIndex, model.ActionAddPrimaryKey:
+		arg := w.JobArgs.(*model.ModifyIndexArgs).IndexArgs[0]
+		if t.FindIndexByName(arg.IndexName.L) != nil {
+			return dbterror.ErrOperateSameIndex.GenWithStackByArgs(arg.IndexName.L)
+		}
+		p.projectIndex(arg, w.Type == model.ActionAddPrimaryKey)
+	}
+	collectSubJob(b.info, w)
+	return nil
+}
+
+// Expression parts are rewritten to hidden columns during index building.
+// Those columns are absent from the projection, so a partial key must not
+// count as a supporting index for foreign keys or materialized views.
+func (p *mscPlanner) projectIndex(arg *model.IndexArg, primary bool) {
+	if len(arg.HiddenCols) != 0 {
+		return
+	}
+	t := p.projectedTable
+	idx := &model.IndexInfo{Name: arg.IndexName, State: model.StatePublic, Unique: arg.Unique, Primary: primary, Global: arg.Global, ConditionExprString: arg.ConditionString}
+	idx.Invisible = arg.IndexOption != nil && arg.IndexOption.Visibility == ast.IndexVisibilityInvisible
+	for _, part := range arg.IndexPartSpecifications {
+		if part.Column == nil || part.Expr != nil {
+			return
+		}
+		name := part.Column.Name
+		if key, ok := p.original[nameSlot{objColumn, name.L}]; ok {
+			name = p.objects[key].finalName
+		}
+		c := model.FindColumnInfo(t.Columns, name.L)
+		if c == nil {
+			return
+		}
+		idx.Columns = append(idx.Columns, &model.IndexColumn{Name: name, Length: part.Length, Offset: c.Offset})
+	}
+	t.Indices = append(t.Indices, idx)
+}
+
+func (p *mscPlanner) validate(info *model.MultiSchemaInfo, is infoschema.InfoSchema, sctx sessionctx.Context, schema ast.CIStr) error {
+	t := p.projectedTable
+	if err := checkVisibleColumnCnt(t, 0, 0); err != nil {
+		return err
+	}
+	if err := checkAddColumnTooManyColumns(len(t.Columns)); err != nil {
+		return err
+	}
+	for _, idx := range p.origTable.Indices {
+		if p.objects[objKey{objIndex, idx.ID}].dropped {
+			drop := idx.Clone()
+			for _, part := range drop.Columns {
+				if c := model.FindColumnInfo(t.Columns, part.Name.L); c != nil {
+					part.Offset = c.Offset
+				}
+			}
+			if err := checkIndexNeededInForeignKey(is, schema.L, t, drop); err != nil {
+				return err
+			}
+		}
+	}
+	return checkOperateBaseTableDependentMViewMinMaxIndexConstraints(is, sctx, schema, p.origTable, t, info)
+}

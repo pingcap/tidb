@@ -326,6 +326,11 @@ func appendToSubJobs(m *model.MultiSchemaInfo, jobW *JobWrapper) error {
 	if err != nil {
 		return err
 	}
+	collectSubJob(m, jobW)
+	return nil
+}
+
+func collectSubJob(m *model.MultiSchemaInfo, jobW *JobWrapper) {
 	m.InvolvingSchemaInfo = appendInvolvingSchemaInfo(m.InvolvingSchemaInfo, jobW.Job.InvolvingSchemaInfo...)
 	var reorgTp model.ReorgType
 	if jobW.ReorgMeta != nil {
@@ -342,7 +347,6 @@ func appendToSubJobs(m *model.MultiSchemaInfo, jobW *JobWrapper) error {
 		ReorgTp:             reorgTp,
 		InvolvingSchemaInfo: jobW.Job.InvolvingSchemaInfo,
 	})
-	return nil
 }
 
 func appendInvolvingSchemaInfo(dst []model.InvolvingSchemaInfo, src ...model.InvolvingSchemaInfo) []model.InvolvingSchemaInfo {
@@ -590,71 +594,13 @@ func checkOperateDropIndexUseByForeignKey(info *model.MultiSchemaInfo, t table.T
 	return nil
 }
 
-func buildEffectiveBaseTableInfoForMViewMinMaxIndexConstraints(baseTableInfo *model.TableInfo, info *model.MultiSchemaInfo) *model.TableInfo {
-	effectiveBaseTableInfo := baseTableInfo.Clone()
-	for _, subJob := range info.SubJobs {
-		switch subJob.Type {
-		case model.ActionAddIndex, model.ActionAddPrimaryKey:
-			args := subJob.JobArgs.(*model.ModifyIndexArgs)
-			for _, idxArg := range args.IndexArgs {
-				idxInfo := &model.IndexInfo{Name: idxArg.IndexName, State: model.StatePublic}
-				if idxArg.IndexOption != nil && idxArg.IndexOption.Visibility == ast.IndexVisibilityInvisible {
-					idxInfo.Invisible = true
-				}
-				for _, spec := range idxArg.IndexPartSpecifications {
-					if spec == nil || spec.Column == nil || spec.Expr != nil {
-						idxInfo = nil
-						break
-					}
-					colInfo := model.FindColumnInfo(effectiveBaseTableInfo.Columns, spec.Column.Name.L)
-					if colInfo == nil {
-						idxInfo = nil
-						break
-					}
-					idxInfo.Columns = append(idxInfo.Columns, &model.IndexColumn{Name: spec.Column.Name, Offset: colInfo.Offset, Length: spec.Length})
-				}
-				if idxInfo != nil {
-					effectiveBaseTableInfo.Indices = append(effectiveBaseTableInfo.Indices, idxInfo)
-				}
-			}
-		case model.ActionDropIndex, model.ActionDropPrimaryKey:
-			args := subJob.JobArgs.(*model.ModifyIndexArgs)
-			for _, idxArg := range args.IndexArgs {
-				filtered := effectiveBaseTableInfo.Indices[:0]
-				for _, idx := range effectiveBaseTableInfo.Indices {
-					if idx.Name.L != idxArg.IndexName.L {
-						filtered = append(filtered, idx)
-					}
-				}
-				effectiveBaseTableInfo.Indices = filtered
-			}
-			if subJob.Type == model.ActionDropPrimaryKey {
-				effectiveBaseTableInfo.PKIsHandle = false
-			}
-		case model.ActionRenameIndex:
-			args := subJob.JobArgs.(*model.ModifyIndexArgs)
-			from, to := args.GetRenameIndexes()
-			if idxInfo := effectiveBaseTableInfo.FindIndexByName(from.L); idxInfo != nil {
-				idxInfo.Name = to
-			}
-		case model.ActionAlterIndexVisibility:
-			args := subJob.JobArgs.(*model.AlterIndexVisibilityArgs)
-			if idxInfo := effectiveBaseTableInfo.FindIndexByName(args.IndexName.L); idxInfo != nil {
-				idxInfo.Invisible = args.Invisible
-			}
-		}
-	}
-	return effectiveBaseTableInfo
-}
-
 func checkOperateBaseTableDependentMViewMinMaxIndexConstraints(
 	is infoschema.InfoSchema,
 	sctx sessionctx.Context,
 	schemaName ast.CIStr,
-	t table.Table,
+	baseTableInfo, effectiveBaseTableInfo *model.TableInfo,
 	info *model.MultiSchemaInfo,
 ) error {
-	baseTableInfo := t.Meta()
 	if baseTableInfo.MaterializedViewBase == nil || len(baseTableInfo.MaterializedViewBase.MViewIDs) == 0 {
 		return nil
 	}
@@ -677,7 +623,6 @@ func checkOperateBaseTableDependentMViewMinMaxIndexConstraints(
 		return nil
 	}
 
-	effectiveBaseTableInfo := buildEffectiveBaseTableInfoForMViewMinMaxIndexConstraints(baseTableInfo, info)
 	for _, subJob := range info.SubJobs {
 		switch subJob.Type {
 		case model.ActionDropIndex, model.ActionDropPrimaryKey:
@@ -718,7 +663,7 @@ func checkMultiSchemaInfo(
 		return err
 	}
 
-	err = checkVisibleColumnCnt(t, len(info.AddColumns), len(info.DropColumns))
+	err = checkVisibleColumnCnt(t.Meta(), len(info.AddColumns), len(info.DropColumns))
 	if err != nil {
 		return err
 	}
@@ -728,7 +673,7 @@ func checkMultiSchemaInfo(
 		return err
 	}
 
-	if err := checkOperateBaseTableDependentMViewMinMaxIndexConstraints(is, sctx, schemaName, t, info); err != nil {
+	if err := checkOperateBaseTableDependentMViewMinMaxIndexConstraints(is, sctx, schemaName, t.Meta(), t.Meta(), info); err != nil {
 		return err
 	}
 

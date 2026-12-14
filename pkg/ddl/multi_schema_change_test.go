@@ -733,6 +733,13 @@ func TestMultiSchemaChangeWithExpressionIndex(t *testing.T) {
 	tk.MustExec("insert into t values (1, 2), (2, 1);")
 	tk.MustExec("alter table t add column c int default 10, add index idx1((a + b)), add unique index idx2((a*10 + b));")
 	tk.MustQuery("select * from t use index(idx1, idx2);").Check(testkit.Rows("1 2 10", "2 1 10"))
+
+	tk.MustExec("drop table t")
+	tk.MustExec("create table t (a int)")
+	tk.MustExec("insert into t values (1), (2)")
+	tk.MustExec("alter table t add column c int, add index iexpr((a + 1))")
+	tk.MustQuery("select a, c from t force index(iexpr) where a + 1 = 2").Check(testkit.Rows("1 <nil>"))
+	tk.MustExec("admin check table t")
 }
 
 func TestMultiSchemaChangeNoSubJobs(t *testing.T) {

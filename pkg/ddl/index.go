@@ -707,7 +707,7 @@ func onRenameIndex(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
 	return ver, nil
 }
 
-func validateAlterIndexVisibility(ctx sessionctx.Context, indexName ast.CIStr, invisible bool, tbl *model.TableInfo) (bool, error) {
+func validateAlterIndexVisibility(multi bool, indexName ast.CIStr, invisible bool, tbl *model.TableInfo) (bool, error) {
 	if invisible {
 		if err := checkMaterializedViewGroupKeyIndexConstraints(tbl, indexName, "ALTER INDEX INVISIBLE"); err != nil {
 			return false, errors.Trace(err)
@@ -717,7 +717,7 @@ func validateAlterIndexVisibility(ctx sessionctx.Context, indexName ast.CIStr, i
 	if idx = tbl.FindIndexByName(indexName.L); idx == nil || idx.State != model.StatePublic {
 		return false, errors.Trace(infoschema.ErrKeyNotExists.GenWithStackByArgs(indexName.O, tbl.Name))
 	}
-	if ctx == nil || ctx.GetSessionVars() == nil || ctx.GetSessionVars().StmtCtx.MultiSchemaInfo == nil {
+	if !multi {
 		// Early return.
 		if idx.Invisible == invisible {
 			return true, nil
@@ -2516,7 +2516,7 @@ func checkAlterIndexVisibility(sctx sessionctx.Context, infoCache *infoschema.In
 	}
 	indexName, invisible = args.IndexName, args.Invisible
 
-	skip, err := validateAlterIndexVisibility(nil, indexName, invisible, tblInfo)
+	skip, err := validateAlterIndexVisibility(false, indexName, invisible, tblInfo)
 	if err != nil {
 		job.State = model.JobStateCancelled
 		return nil, indexName, invisible, errors.Trace(err)

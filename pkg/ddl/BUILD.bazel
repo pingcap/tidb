@@ -55,6 +55,7 @@ go_library(
         "metabuild.go",
         "mock.go",
         "modify_column.go",
+        "msc_planner.go",
         "multi_schema_change.go",
         "mview_refresh_source.go",
         "mview_schedule_expr.go",
