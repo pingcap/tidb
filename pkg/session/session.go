@@ -3811,7 +3811,13 @@ func resourceGroupAllowsPagingSizeBytes(dom *domain.Domain, resourceGroupName st
 			return state.HasLimitedBurst
 		}
 	}
-	rg, ok := dom.InfoSchema().ResourceGroupByName(ast.NewCIStr(resourceGroupName))
+	// The info schema is not loaded yet while the domain is initializing, for example when the
+	// masking policy loader runs internal SQL. Do not enable paging by bytes in that case.
+	is := dom.InfoSchema()
+	if is == nil {
+		return false
+	}
+	rg, ok := is.ResourceGroupByName(ast.NewCIStr(resourceGroupName))
 	return ok && rg.GetBurstLimitAdjusted() >= 0
 }
 
