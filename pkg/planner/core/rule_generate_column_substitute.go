@@ -101,6 +101,8 @@ func collectGenerateColumn(lp base.LogicalPlan, exprToColumn, prefixLikeColumns 
 					}
 					addGenerateColumn(ectx, exprToColumn, col)
 				} else if prefixLikeColumns != nil && p.Index.Tp == model.IndexTypeBtree && isTextLowerColumn(ectx, col) {
+					// LOWER can have nullable return metadata even for NOT NULL input.
+					// isTextLowerColumn checks the input directly.
 					addGenerateColumn(ectx, prefixLikeColumns, col)
 				}
 			}
