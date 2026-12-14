@@ -823,7 +823,9 @@ func (cc *clientConn) authSha(ctx context.Context, resp handshake.Response41) ([
 	}
 	password := bytes.Trim(data, "\x00")
 	// A scramble is only expected as the handshake response, so one sent in place of the
-	// password is refused like a wrong password.
+	// password is refused like a wrong password. This is best effort: if the digest is
+	// cached only after this check, ConnectionVerification accepts the scramble, which
+	// takes the same secret as a fast authentication.
 	if len(password) == sha256.Size && cc.cachingSha2FastAuth(ctx, password) {
 		return nil, servererr.ErrAccessDenied.FastGenByArgs(cc.user, cc.peerHost, "YES")
 	}
