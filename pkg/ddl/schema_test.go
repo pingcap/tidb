@@ -803,9 +803,11 @@ func TestAlterDBReadOnlyBlockByTxn(t *testing.T) {
 			scanned := make(chan struct{})
 			observed := make(chan struct{})
 			var scanOnce, observeOnce sync.Once
+			var polls atomic.Int32
 			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/checkUncommittedTxns", func(ids map[int64]struct{}) {
 				if _, ok := ids[txnID]; len(ids) == 1 && ok {
-					if observe {
+					// Keep the transaction open until a later poll still sees it.
+					if polls.Add(1) >= 2 && observe {
 						observeOnce.Do(func() { close(observed) })
 					}
 					scanOnce.Do(func() { close(scanned) })
@@ -818,7 +820,7 @@ func TestAlterDBReadOnlyBlockByTxn(t *testing.T) {
 			defer func() {
 				tk1.Session().RollbackTxn(context.Background())
 				cancel()
-				wg.Wait()
+				waitSchemaReadOnlyWorkers(t, &wg, store)
 			}()
 			wg.Add(1)
 			go func() {
@@ -843,9 +845,18 @@ func TestAlterDBReadOnlyBlockByTxn(t *testing.T) {
 			select {
 			case <-observed:
 				observationSucceeded = true
+			case err := <-alterDone:
+				t.Fatalf("ALTER completed before COMMIT: %v", err)
 			case <-timer.C:
 			case <-ctx.Done():
 				t.Fatal("transaction observation exceeded the deadline")
+			}
+			if observe {
+				select {
+				case err := <-alterDone:
+					t.Fatalf("ALTER completed before COMMIT: %v", err)
+				default:
+				}
 			}
 			tk1.MustExec("commit")
 			select {

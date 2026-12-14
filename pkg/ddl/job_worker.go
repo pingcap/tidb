@@ -108,10 +108,6 @@ type jobContext struct {
 	stepCtxCancel        context.CancelCauseFunc
 	reorgTimeoutOccurred bool
 	inInnerRunOneJobStep bool // Only used for multi-schema change DDL job.
-	// mustRollbackTxnOnError requires an errored or cancelled step to discard its
-	// entire transaction before persisting the updated job. Internal SQL can flush
-	// statement buffers, and multi-schema batches can update multiple tables.
-	mustRollbackTxnOnError bool
 	// multiSchemaDiff accumulates related-table updates while sub-jobs cross
 	// the non-revertible boundary in the same transaction.
 	multiSchemaDiff *model.SchemaDiff
@@ -221,9 +217,6 @@ type worker struct {
 	sess            *sess.Session // sess is used and only used in running DDL job.
 	delRangeManager delRangeManager
 	seqAllocator    *atomic.Uint64
-	// Policy SQL can flush earlier metadata writes into the transaction.
-	// A failed step must roll back the transaction rather than only its last statement.
-	maskingPolicyTxn bool
 
 	*ddlCtx
 }
@@ -422,57 +415,16 @@ func (w *worker) registerMDLInfo(job *model.Job, ver int64) error {
 // NOTICE: BR also uses jobNeedGC to determine whether delete-ranges need to be generated for the provided job.
 // Therefore, please make sure any modification is compatible with BR.
 func JobNeedGC(job *model.Job) bool {
-	if !job.IsCancelled() {
-		if job.Warning != nil && dbterror.ErrCantDropFieldOrKey.Equal(job.Warning) {
-			// For the field/key not exists warnings, there is no need to
-			// delete the ranges.
-			return false
-		}
-		switch job.Type {
-		case model.ActionDropSchema, model.ActionDropTable,
-			model.ActionDropMaterializedView, model.ActionDropMaterializedViewLog,
-			model.ActionDropMaterializedViewShadow,
-			model.ActionTruncateTable,
-			model.ActionDropPrimaryKey,
-			model.ActionDropTablePartition, model.ActionTruncateTablePartition,
-			model.ActionDropColumn, model.ActionModifyColumn,
-			model.ActionAddIndex, model.ActionAddPrimaryKey,
-			model.ActionReorganizePartition, model.ActionRemovePartitioning,
-			model.ActionAlterTablePartitioning, model.ActionMViewRefreshOutOfPlaceCutover:
-			return true
-		case model.ActionCreateMaterializedView:
-			// CREATE MATERIALIZED VIEW may create a physical table before the initial
-			// build fails; only rollback cleanup needs delete-range GC.
-			return job.IsRollbackDone() && job.TableID != 0
-		case model.ActionDropIndex:
-			args, err := model.GetFinishedModifyIndexArgs(job)
-			if err != nil {
-				return false
-			}
-			// If it's a columnar index, it needn't to store key ranges to gc_delete_range.
-			// We don't support drop columnar index in multi-schema, so we only check the first one.
-			if args.IndexArgs[0].IsColumnar {
-				return false
-			}
-			return true
-		case model.ActionMultiSchemaChange:
-			for i, sub := range job.MultiSchemaInfo.SubJobs {
-				proxyJob := sub.ToProxyJob(job, i)
-				needGC := JobNeedGC(&proxyJob)
-				if needGC {
-					return true
-				}
-			}
-			return false
-		}
-	} else if job.Type == model.ActionMViewRefreshOutOfPlaceCutover {
-		// Placement and TiFlash PD rules can survive rollback of the replacement log's metadata.
-		// Return true to queue a delete-range record for NewMLogID: processing that
-		// record also removes those rules, even if the log contains no data.
-		args, err := model.GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(job)
-		return err == nil && args.NewMLogID != 0
+	spec, ok := lookupActionSpec(job.Type)
+	if !ok {
+		return false
 	}
-	return false
+	if !job.IsCancelled() && job.Warning != nil && dbterror.ErrCantDropFieldOrKey.Equal(job.Warning) {
+		// For the field/key not exists warnings, there is no need to
+		// delete the ranges.
+		return false
+	}
+	return spec.needGC(job)
 }
 
 // finishDDLJob deletes the finished DDL job from the DDL queue and puts it in the history queue.
@@ -705,56 +657,6 @@ func (w *worker) accountJobRU(job *model.Job) error {
 	return nil
 }
 
-// snapshotJobStepState saves metadata progress that must match the transaction.
-// restoreKV leaves sub-job cancellation decisions intact. restoreAll also
-// restores completion and sub-job progress so the step can be retried.
-func snapshotJobStepState(job *model.Job) (restoreAll func(error), restoreKV func()) {
-	state := job.State
-	schemaState := job.SchemaState
-	binlogInfo := job.BinlogInfo
-	if binlogInfo != nil {
-		saved := *binlogInfo
-		binlogInfo = &saved
-	}
-	resumeReason := job.ResumeReason
-	var subJobs []*model.SubJob
-	if job.MultiSchemaInfo != nil {
-		subJobs = make([]*model.SubJob, len(job.MultiSchemaInfo.SubJobs))
-		for i, sub := range job.MultiSchemaInfo.SubJobs {
-			subJobs[i] = sub.Clone()
-		}
-	}
-	restoreKV = func() {
-		// ALTER SCHEMA READ ONLY records the attempted change in its schema
-		// state so cancellation can run the rollback even after a failed step.
-		if job.Type != model.ActionModifySchemaReadOnly {
-			job.SchemaState = schemaState
-		}
-		job.BinlogInfo = binlogInfo
-		job.ResumeReason = resumeReason
-		job.LastSchemaVersion = 0
-	}
-	restoreAll = func(runJobErr error) {
-		restoreKV()
-		if state == model.JobStateRunning && job.IsDone() {
-			job.State = state
-		}
-		if job.MultiSchemaInfo != nil {
-			if meta.ErrDDLReorgElementNotExist.Equal(runJobErr) {
-				// Keep the recovery reset from getReorgInfo so the next step
-				// recreates the missing handle.
-				for i, sub := range job.MultiSchemaInfo.SubJobs {
-					if subJobs[i].SnapshotVer != 0 && sub.SnapshotVer == 0 {
-						subJobs[i].SnapshotVer = 0
-					}
-				}
-			}
-			job.MultiSchemaInfo.SubJobs = subJobs
-		}
-	}
-	return restoreAll, restoreKV
-}
-
 // transitOneJobStep runs one step of the DDL job and persist the new job
 // information.
 //
@@ -764,12 +666,6 @@ func (w *worker) transitOneJobStep(
 	jobCtx *jobContext,
 	jobW *model.JobW,
 ) (int64, error) {
-	jobCtx.mustRollbackTxnOnError = false
-	w.maskingPolicyTxn = false
-	jobCtx.stepOutcome = nil
-	defer func() {
-		jobCtx.stepOutcome = nil
-	}()
 	failpoint.InjectCall("beforeTransitOneJobStep", jobW)
 	r := tracing.StartRegion(jobCtx.ctx, "ddlWorker.transitOneJobStep")
 	defer r.End()
@@ -839,76 +735,12 @@ func (w *worker) transitOneJobStep(
 	defer func() {
 		jobCtx.pendingReorgRU = 0
 	}()
-	restoreAll, restoreKV := snapshotJobStepState(job)
-	wasRollingback := job.IsRollingback()
 	res := w.runOneJobStep(jobCtx, job)
-	schemaVer, updateRawArgs, runJobErr := res.ver, res.updateRawArgs, res.err
 
 	failpoint.InjectCall("afterRunOneJobStep", job)
 
-	if outcome, ok := resolveStepOutcome(job, jobCtx, res); ok {
-		return w.applyStepOutcome(jobCtx, jobW, sp, outcome)
-	}
-
-	if err = w.checkBeforeCommit(); err != nil {
-		return 0, err
-	}
-
-	policyStepFailed := w.maskingPolicyTxn && (runJobErr != nil || job.IsCancelled() || job.IsCancelling() || job.IsRollingback() && !wasRollingback)
-	if policyStepFailed {
-		jobCtx.mustRollbackTxnOnError = true
-	}
-	// countForError consumes errors for cancelled jobs, so cancellation must
-	// also trigger a full rollback when internal SQL has flushed step writes.
-	if runJobErr != nil || job.IsCancelled() || policyStepFailed {
-		if jobCtx.mustRollbackTxnOnError {
-			// Discard all mutations from this job step, including related-table
-			// updates and ones made while the job is already rolling back.
-			w.sess.Rollback()
-			schemaVer = 0
-			if job.IsCancelled() || job.IsRollingback() || job.IsRollbackDone() {
-				// Preserve the sub-job states selected for cancellation or rollback.
-				restoreKV()
-			} else {
-				restoreAll(runJobErr)
-				updateRawArgs = false
-			}
-			failpoint.InjectCall("afterRollbackTxnForMustRollbackTxnOnError", job)
-			txn, txnErr := w.prepareTxn(job)
-			if txnErr != nil {
-				return 0, txnErr
-			}
-			// Rollback ends the transaction checked above. Recheck in the new
-			// transaction so it does not overwrite a concurrent job update.
-			if txnErr = w.checkJobMetaUnchanged(jobCtx, jobW); txnErr != nil {
-				w.sess.Rollback()
-				return 0, txnErr
-			}
-			jobCtx.metaMut = meta.NewMutator(txn)
-		} else if !job.IsRollingback() && !job.IsRollbackDone() {
-			// If the running job meets an error and the job state is rolling back,
-			// the rollback path may have intentionally updated table info and the
-			// schema version. Keep those mutations unless the error explicitly
-			// requires the whole transaction to be rolled back.
-			w.sess.Reset()
-			if !job.IsCancelled() {
-				restoreAll(runJobErr)
-				updateRawArgs = false
-			}
-			// If error happens after updateSchemaVersion(), then the schemaVer is updated.
-			// Result in the retry duration is up to 2 * lease.
-			schemaVer = 0
-		}
-	}
-
-	if job.IsCancelled() {
-		// Delete PD groups before the cancellation commits. If the commit fails,
-		// the job runs again and repeats this idempotent cleanup.
-		deleteAffinityGroupsOfCancelledJob(jobCtx, job)
-		return 0, w.handleJobDone(jobCtx, job, true)
-	}
-
-	return w.commitActiveJobStep(jobCtx, jobW, schemaVer, updateRawArgs, runJobErr)
+	outcome := resolveStepOutcome(job, res)
+	return w.applyStepOutcome(jobCtx, jobW, sp, outcome)
 }
 
 func (w *worker) commitActiveJobStep(
@@ -1022,7 +854,7 @@ func chooseLeaseTime(t, maxv time.Duration) time.Duration {
 // countForPanic records the error count for DDL job.
 func (w *worker) countForPanic(jobCtx *jobContext, job *model.Job) {
 	// If run DDL job panic, just cancel the DDL jobs.
-	if job.State == model.JobStateRollingback {
+	if job.State == model.JobStateRollingback && !needsSchemaReadOnlyRollback(job) {
 		job.State = model.JobStateCancelled
 	} else {
 		job.State = model.JobStateCancelling
@@ -1036,7 +868,7 @@ func (w *worker) countForPanic(jobCtx *jobContext, job *model.Job) {
 	}
 	errorCount := vardef.GetDDLErrorCountLimit()
 
-	if job.ErrorCount > errorCount {
+	if job.ErrorCount > errorCount && !needsSchemaReadOnlyRollback(job) {
 		msg := fmt.Sprintf("panic in handling DDL logic and error count beyond the limitation %d, cancelled", errorCount)
 		logger.Warn(msg)
 		job.Error = toTError(errors.New(msg))
@@ -1114,6 +946,12 @@ func (w *worker) runOneJobStep(
 	jobCtx *jobContext,
 	job *model.Job,
 ) (res runStepResult) {
+	prevStepOutcome := jobCtx.stepOutcome
+	jobCtx.stepOutcome = nil
+	defer func() {
+		res.outcome = jobCtx.stepOutcome
+		jobCtx.stepOutcome = prevStepOutcome
+	}()
 	defer tidbutil.Recover(metrics.LabelDDLWorker, fmt.Sprintf("%s runOneJobStep", w),
 		func() {
 			res.panicked = true
@@ -1250,174 +1088,13 @@ func (w *worker) runOneJobStep(
 	if traceevent.IsEnabled(tracing.DDLJob) {
 		traceevent.TraceEvent(jobCtx.ctx, tracing.DDLJob, "runDDLJob callback", zap.String("ActionType", job.Type.String()))
 	}
-	// For every type, `schema/table` modification and `job` modification are conducted
-	// in the one kv transaction. The `schema/table` modification can be always discarded
-	// by kv reset when meets an unhandled error, but the `job` modification can't.
-	// So make sure job state and args change is after all other checks or make sure these
-	// change has no effect when retrying it.
-	switch job.Type {
-	case model.ActionCreateSchema:
-		ver, err = onCreateSchema(jobCtx, job)
-	case model.ActionModifySchemaCharsetAndCollate:
-		ver, err = onModifySchemaCharsetAndCollate(jobCtx, job)
-	case model.ActionDropSchema:
-		ver, err = w.onDropSchema(jobCtx, job)
-	case model.ActionRecoverSchema:
-		ver, err = w.onRecoverSchema(jobCtx, job)
-	case model.ActionModifySchemaDefaultPlacement:
-		ver, err = onModifySchemaDefaultPlacement(jobCtx, job)
-	case model.ActionCreateTable:
-		ver, err = w.onCreateTable(jobCtx, job)
-	case model.ActionCreateMaterializedViewShadow:
-		ver, err = w.onCreateMaterializedViewShadow(jobCtx, job)
-	case model.ActionCreateMaterializedViewLog:
-		ver, err = w.onCreateMaterializedViewLog(jobCtx, job)
-	case model.ActionCreateMaterializedView:
-		ver, err = w.onCreateMaterializedView(jobCtx, job)
-	case model.ActionCreateTables:
-		ver, err = w.onCreateTables(jobCtx, job)
-	case model.ActionRepairTable:
-		ver, err = onRepairTable(jobCtx, job)
-	case model.ActionCreateView:
-		ver, err = onCreateView(jobCtx, job)
-	case model.ActionDropTable, model.ActionDropView, model.ActionDropSequence,
-		model.ActionDropMaterializedView, model.ActionDropMaterializedViewLog,
-		model.ActionDropMaterializedViewShadow:
-		ver, err = w.onDropTableOrView(jobCtx, job)
-	case model.ActionDropTablePartition:
-		ver, err = w.onDropTablePartition(jobCtx, job)
-	case model.ActionTruncateTablePartition:
-		ver, err = w.onTruncateTablePartition(jobCtx, job)
-	case model.ActionExchangeTablePartition:
-		ver, err = w.onExchangeTablePartition(jobCtx, job)
-	case model.ActionAddColumn:
-		ver, err = w.onAddColumn(jobCtx, job)
-	case model.ActionDropColumn:
-		ver, err = w.onDropColumn(jobCtx, job)
-	case model.ActionModifyColumn:
-		ver, err = w.onModifyColumn(jobCtx, job)
-	case model.ActionSetDefaultValue:
-		ver, err = onSetDefaultValue(jobCtx, job)
-	case model.ActionAddIndex:
-		ver, err = w.onCreateIndex(jobCtx, job, false)
-	case model.ActionAddPrimaryKey:
-		ver, err = w.onCreateIndex(jobCtx, job, true)
-	case model.ActionAddColumnarIndex:
-		ver, err = w.onCreateColumnarIndex(jobCtx, job)
-	case model.ActionDropIndex, model.ActionDropPrimaryKey:
-		ver, err = onDropIndex(w.sess.Session(), jobCtx, job)
-	case model.ActionRenameIndex:
-		ver, err = onRenameIndex(jobCtx, job)
-	case model.ActionAddForeignKey:
-		ver, err = w.onCreateForeignKey(jobCtx, job)
-	case model.ActionDropForeignKey:
-		ver, err = onDropForeignKey(jobCtx, job)
-	case model.ActionTruncateTable:
-		ver, err = w.onTruncateTable(jobCtx, job)
-	case model.ActionRebaseAutoID:
-		ver, err = onRebaseAutoIncrementIDType(jobCtx, job)
-	case model.ActionRebaseAutoRandomBase:
-		ver, err = onRebaseAutoRandomType(jobCtx, job)
-	case model.ActionRenameTable:
-		ver, err = w.onRenameTable(jobCtx, job)
-	case model.ActionShardRowID:
-		ver, err = w.onShardRowID(jobCtx, job)
-	case model.ActionModifyTableComment:
-		ver, err = onModifyTableComment(jobCtx, job)
-	case model.ActionAlterMaterializedViewRefresh:
-		ver, err = onAlterMaterializedViewRefresh(jobCtx, job, w.sess)
-	case model.ActionAlterMaterializedViewAttributes:
-		ver, err = onAlterMaterializedViewAttributes(jobCtx, job, w.sess)
-	case model.ActionAlterMaterializedViewLogPurge:
-		ver, err = onAlterMaterializedViewLogPurge(jobCtx, job, w.sess)
-	case model.ActionMViewRefreshOutOfPlaceCutover:
-		ver, err = w.onRefreshMaterializedViewCompleteOutOfPlaceCutover(jobCtx, job)
-	case model.ActionModifyTableAutoIDCache:
-		ver, err = onModifyTableAutoIDCache(jobCtx, job)
-	case model.ActionAddTablePartition:
-		ver, err = w.onAddTablePartition(jobCtx, job)
-	case model.ActionModifyTableCharsetAndCollate:
-		ver, err = onModifyTableCharsetAndCollate(jobCtx, job)
-	case model.ActionRecoverTable:
-		ver, err = w.onRecoverTable(jobCtx, job)
-	case model.ActionLockTable:
-		ver, err = onLockTables(jobCtx, job)
-	case model.ActionUnlockTable:
-		ver, err = onUnlockTables(jobCtx, job)
-	case model.ActionAlterTableMode:
-		ver, err = onAlterTableMode(jobCtx, job)
-	case model.ActionSetTiFlashReplica:
-		ver, err = w.onSetTableFlashReplica(jobCtx, job)
-	case model.ActionUpdateTiFlashReplicaStatus:
-		ver, err = onUpdateTiFlashReplicaStatus(jobCtx, job)
-	case model.ActionCreateSequence:
-		ver, err = onCreateSequence(jobCtx, job)
-	case model.ActionAlterIndexVisibility:
-		ver, err = onAlterIndexVisibility(w.sess.Session(), jobCtx, job)
-	case model.ActionAlterSequence:
-		ver, err = onAlterSequence(jobCtx, job)
-	case model.ActionRenameTables:
-		ver, err = w.onRenameTables(jobCtx, job)
-	case model.ActionAlterTableAttributes:
-		ver, err = onAlterTableAttributes(jobCtx, job)
-	case model.ActionAlterTablePartitionAttributes:
-		ver, err = onAlterTablePartitionAttributes(jobCtx, job)
-	case model.ActionCreateMaskingPolicy:
-		ver, err = w.onCreateMaskingPolicy(jobCtx, job)
-	case model.ActionAlterMaskingPolicy:
-		ver, err = w.onAlterMaskingPolicy(jobCtx, job)
-	case model.ActionDropMaskingPolicy:
-		ver, err = w.onDropMaskingPolicy(jobCtx, job)
-	case model.ActionCreatePlacementPolicy:
-		ver, err = onCreatePlacementPolicy(jobCtx, job)
-	case model.ActionDropPlacementPolicy:
-		ver, err = onDropPlacementPolicy(jobCtx, job)
-	case model.ActionAlterPlacementPolicy:
-		ver, err = onAlterPlacementPolicy(jobCtx, job)
-	case model.ActionAlterTablePartitionPlacement:
-		ver, err = onAlterTablePartitionPlacement(jobCtx, job)
-	case model.ActionAlterTablePlacement:
-		ver, err = onAlterTablePlacement(jobCtx, job)
-	case model.ActionCreateResourceGroup:
-		ver, err = onCreateResourceGroup(jobCtx, job)
-	case model.ActionAlterResourceGroup:
-		ver, err = onAlterResourceGroup(jobCtx, job)
-	case model.ActionDropResourceGroup:
-		ver, err = onDropResourceGroup(jobCtx, job)
-	case model.ActionAlterCacheTable:
-		ver, err = onAlterCacheTable(jobCtx, job)
-	case model.ActionAlterNoCacheTable:
-		ver, err = onAlterNoCacheTable(jobCtx, job)
-	case model.ActionFlashbackCluster:
-		ver, err = w.onFlashbackCluster(jobCtx, job)
-	case model.ActionMultiSchemaChange:
-		ver, err = onMultiSchemaChange(w, jobCtx, job)
-	case model.ActionReorganizePartition, model.ActionRemovePartitioning,
-		model.ActionAlterTablePartitioning:
-		ver, err = w.onReorganizePartition(jobCtx, job)
-	case model.ActionAlterTTLInfo:
-		ver, err = onTTLInfoChange(jobCtx, job)
-	case model.ActionAlterTTLRemove:
-		ver, err = onTTLInfoRemove(jobCtx, job)
-	case model.ActionAddCheckConstraint:
-		ver, err = w.onAddCheckConstraint(jobCtx, job)
-	case model.ActionDropCheckConstraint:
-		ver, err = onDropCheckConstraint(jobCtx, job)
-	case model.ActionAlterCheckConstraint:
-		ver, err = w.onAlterCheckConstraint(jobCtx, job)
-	case model.ActionModifyEngineAttribute, model.ActionRecalculateStorageClassInterval:
-		ver, err = w.onModifyTableEngineAttribute(jobCtx, job)
-	case model.ActionRefreshMeta:
-		ver, err = onRefreshMeta(jobCtx, job)
-	case model.ActionAlterTableAffinity:
-		ver, err = onAlterTableAffinity(jobCtx, job)
-	case model.ActionAlterTableAffinityPolicy:
-		ver, err = onAlterTableAffinityPolicy(jobCtx, job)
-	case model.ActionAlterTableSetRegionSplitPolicy:
-		ver, err = w.onAlterTableSetRegionSplitPolicy(jobCtx, job)
-	case model.ActionModifySchemaReadOnly:
-		ver, err = w.onModifySchemaReadOnly(jobCtx, job)
-	default:
+	// For every type, `schema/table` modification and `job` modification run in the
+	// same KV transaction under the outer `stepSavepoint` in `transitOneJobStep`:
+	// unhandled errors, cancellations, and panics discard both KV writes and in-memory
+	// job mutations unless a rollback converter explicitly calls `keepRollbackTransition`.
+	if spec, ok := lookupActionSpec(job.Type); ok {
+		ver, err = spec.runStep(w, jobCtx, job)
+	} else {
 		// Invalid job, cancel it.
 		job.State = model.JobStateCancelled
 		err = dbterror.ErrInvalidDDLJob.GenWithStack("invalid ddl job type: %v", job.Type)

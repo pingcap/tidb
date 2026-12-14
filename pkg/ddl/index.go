@@ -981,18 +981,18 @@ func getNullColInfos(tblInfo *model.TableInfo, cols []*model.IndexColumn) []*mod
 }
 
 func checkPrimaryKeyNotNull(jobCtx *jobContext, w *worker, job *model.Job,
-	tblInfo *model.TableInfo, indexInfo *model.IndexInfo) (warnings []string, err error) {
+	tblInfo *model.TableInfo, indexInfo *model.IndexInfo) (ver int64, err error) {
 	if !indexInfo.Primary {
-		return nil, nil
+		return 0, nil
 	}
 
 	dbInfo, err := checkSchemaExistAndCancelNotExistJob(jobCtx.metaMut, job)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	nullCols := getNullColInfos(tblInfo, indexInfo.Columns)
 	if len(nullCols) == 0 {
-		return nil, nil
+		return 0, nil
 	}
 
 	err = modifyColsFromNull2NotNull(
@@ -1005,12 +1005,9 @@ func checkPrimaryKeyNotNull(jobCtx *jobContext, w *worker, job *model.Job,
 		false,
 	)
 	if err == nil {
-		return nil, nil
+		return 0, nil
 	}
-	_, err = convertAddIdxJob2RollbackJob(jobCtx, job, tblInfo, []*model.IndexInfo{indexInfo}, err)
-	// TODO: Support non-strict mode.
-	// warnings = append(warnings, ErrWarnDataTruncated.GenWithStackByArgs(oldCol.Name.L, 0).Error())
-	return nil, err
+	return convertAddIdxJob2RollbackJob(jobCtx, job, tblInfo, []*model.IndexInfo{indexInfo}, err)
 }
 
 // moveAndUpdateHiddenColumnsToPublic updates the hidden columns to public, and
@@ -1487,7 +1484,7 @@ SwitchIndexState:
 		// delete only -> write only
 		for _, indexInfo := range allIndexInfos {
 			indexInfo.State = model.StateWriteOnly
-			_, err = checkPrimaryKeyNotNull(jobCtx, w, job, tblInfo, indexInfo)
+			ver, err = checkPrimaryKeyNotNull(jobCtx, w, job, tblInfo, indexInfo)
 			if err != nil {
 				break SwitchIndexState
 			}
@@ -1502,7 +1499,7 @@ SwitchIndexState:
 		// write only -> reorganization
 		for _, indexInfo := range allIndexInfos {
 			indexInfo.State = model.StateWriteReorganization
-			_, err = checkPrimaryKeyNotNull(jobCtx, w, job, tblInfo, indexInfo)
+			ver, err = checkPrimaryKeyNotNull(jobCtx, w, job, tblInfo, indexInfo)
 			if err != nil {
 				break SwitchIndexState
 			}
@@ -1944,7 +1941,6 @@ func (w *worker) analyzeTableInner(job *model.Job, tblInfo *model.TableInfo, dbN
 
 func checkIfTableReorgWorkCanSkip(
 	store kv.Storage,
-	sessCtx sessionctx.Context,
 	tbl table.Table,
 	job *model.Job,
 ) bool {
@@ -1952,21 +1948,29 @@ func checkIfTableReorgWorkCanSkip(
 		// Reorg work has begun.
 		return false
 	}
-	txn, err := sessCtx.Txn(false)
-	validTxn := err == nil && txn != nil && txn.Valid()
-	intest.Assert(validTxn)
-	if !validTxn {
-		logutil.DDLLogger().Warn("check if table is empty failed", zap.Error(err))
-		return false
-	}
-	startTS := txn.StartTS()
 	ctx := NewReorgContext()
 	ctx.resourceGroupName = job.ReorgMeta.ResourceGroupName
 	ctx.attachTopProfilingInfo(job.Query)
-	if isEmpty, err := checkIfTableIsEmpty(ctx, store, tbl, startTS); err != nil || !isEmpty {
+	probeEmpty := func() bool {
+		ver, err := getValidCurrentVersion(store)
+		if err != nil {
+			logutil.DDLLogger().Warn("check if table is empty failed", zap.Error(err))
+			return false
+		}
+		isEmpty, err := checkIfTableIsEmpty(ctx, store, tbl, ver.Ver)
+		return err == nil && isEmpty
+	}
+	if !probeEmpty() {
 		return false
 	}
-	return true
+	if vardef.IsMDLEnabled() {
+		return true
+	}
+	// Without MDL, an in-flight async-commit/1PC write-only transaction may commit
+	// after schema sync; re-probe after the safe window before skipping reorg.
+	failpoint.InjectCall("beforeDelayForAsyncCommitInSkipCheck")
+	delayForAsyncCommit()
+	return probeEmpty()
 }
 
 // CheckImportIntoTableIsEmpty check import into table is empty or not.
@@ -2173,7 +2177,7 @@ func doReorgWorkForCreateIndex(
 		return false, ver, err
 	}
 	if !reorgTp.NeedMergeProcess() {
-		skipReorg := checkIfTableReorgWorkCanSkip(w.store, w.sess.Session(), tbl, job)
+		skipReorg := checkIfTableReorgWorkCanSkip(w.store, tbl, job)
 		if skipReorg {
 			logutil.DDLLogger().Info("table is empty, skipping reorg work",
 				zap.Int64("jobID", job.ID),
@@ -2191,7 +2195,7 @@ func doReorgWorkForCreateIndex(
 	}
 	switch allIndexInfos[0].BackfillState {
 	case model.BackfillStateRunning:
-		skipReorg := checkIfTableReorgWorkCanSkip(w.store, w.sess.Session(), tbl, job)
+		skipReorg := checkIfTableReorgWorkCanSkip(w.store, tbl, job)
 		if !skipReorg {
 			logutil.DDLLogger().Info("index backfill state running",
 				zap.Int64("job ID", job.ID), zap.String("table", tbl.Meta().Name.O),

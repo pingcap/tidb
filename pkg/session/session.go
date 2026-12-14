@@ -152,7 +152,6 @@ import (
 	"github.com/tikv/client-go/v2/trace"
 	"github.com/tikv/client-go/v2/txnkv/transaction"
 	tikvutil "github.com/tikv/client-go/v2/util"
-	gouberatomic "go.uber.org/atomic"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
@@ -3745,10 +3744,8 @@ func (s *session) GetDistSQLCtx() *distsqlctx.DistSQLContext {
 			ConnectionID:                vars.ConnectionID,
 			SessionAlias:                vars.SessionAlias,
 
-			ExecDetails: &sc.SyncExecDetails,
-		}
-		if ret.MaxKeysRead > 0 {
-			ret.MaxKeysReadCounter = new(gouberatomic.Uint64)
+			ExecDetails:        &sc.SyncExecDetails,
+			MaxKeysReadCounter: &sc.KeysRead,
 		}
 		return ret
 	})
@@ -6080,6 +6077,13 @@ func (s *session) DecodeStates(ctx context.Context,
 		if err := s.sessionVars.SetSystemVar(name, val); err != nil {
 			logutil.Logger(ctx).Warn("set session variable during decoding session states error",
 				zap.String("name", name), zap.String("value", val), zap.Error(err))
+		}
+	}
+
+	// SetSystemVar restores SnapshotTS without loading the corresponding schema.
+	if _, ok := sessionStates.SystemVars[vardef.TiDBSnapshot]; ok {
+		if err := executor.LoadSnapshotInfoSchemaIfNeeded(s, s.sessionVars.SnapshotTS); err != nil {
+			return err
 		}
 	}
 

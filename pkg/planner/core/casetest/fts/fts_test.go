@@ -427,7 +427,7 @@ func TestTiFlashFTSPredicateContracts(t *testing.T) {
 		require.NoError(t, err)
 		logical, _, err := (&core.PPDSolver{}).Optimize(ctx, plan.(base.LogicalPlan))
 		require.NoError(t, err)
-		columns, _, _, _ := rule.CollectColumnStatsUsage(logical)
+		columns, _, _, _, _ := rule.CollectColumnStatsUsage(logical)
 		// Both body and tag remain predicate columns even though FTS evaluates them.
 		require.Len(t, columns, 2)
 		for column, fullLoad := range columns {

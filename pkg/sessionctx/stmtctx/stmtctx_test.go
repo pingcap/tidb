@@ -322,6 +322,27 @@ func TestQBHintHandlerBuildState(t *testing.T) {
 		1: {{HintName: ast.NewCIStr("use_index"), QBName: ast.NewCIStr("qb_1")}},
 	}, state.QBOffsetToHints)
 	require.Equal(t, map[string]struct{}{"view_qb": {}}, state.ViewQBNameUsed)
+
+	t.Run("Skip Scan shares the query block hint map", func(t *testing.T) {
+		target := ast.NewCIStr("sel_2")
+		tableQB := ast.NewCIStr("sel_1")
+		skip := &ast.TableOptimizerHint{HintName: ast.NewCIStr(hint.HintSkipScan), QBName: target, Tables: []ast.HintTable{
+			{TableName: ast.NewCIStr("t"), QBName: tableQB},
+		}, Indexes: []ast.CIStr{ast.NewCIStr("idx")}}
+		noSkip := &ast.TableOptimizerHint{HintName: ast.NewCIStr(hint.HintNoSkipScan), QBName: target, Tables: []ast.HintTable{
+			{TableName: ast.NewCIStr("t"), QBName: tableQB},
+		}}
+		useIndex := &ast.TableOptimizerHint{HintName: ast.NewCIStr(hint.HintUseIndex), QBName: target}
+		source := &ast.SelectStmt{TableHints: []*ast.TableOptimizerHint{useIndex, skip, noSkip}}
+		handler := hint.NewQBHintHandler(nil)
+		ast.Walk(source, handler)
+		ast.Walk(&ast.SelectStmt{}, handler)
+		state := handler.NewBuildState()
+		require.Empty(t, state.QBOffsetToHints)
+
+		require.Empty(t, handler.GetCurrentStmtHints(source.TableHints, 1, state))
+		require.Equal(t, source.TableHints, handler.GetCurrentStmtHints(nil, 2, state))
+	})
 }
 
 func TestApproxRuntimeInfo(t *testing.T) {
