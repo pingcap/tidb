@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Generate TiFlash's Local MATCH character table from the Go standard library.
-// Local MATCH requires Unicode 15.0.0; a different toolchain classification
-// must fail rather than regenerate a silently changed Unicode 15.0.0 table.
+// Generate TiFlash's Local MATCH character table from TiDB's table frozen at
+// Unicode 15.0.0. The result does not depend on the Go toolchain's Unicode
+// version; a changed classification must fail rather than regenerate silently.
 package main
 
 import (
@@ -23,6 +23,8 @@ import (
 	"fmt"
 	"os"
 	"unicode"
+
+	"github.com/pingcap/tidb/pkg/expression/matchagainst"
 )
 
 func main() {
@@ -58,30 +60,15 @@ func writeHeader(path string, check bool) error {
 }
 
 func generateHeader() ([]byte, error) {
-	if unicode.Version != "15.0.0" {
-		return nil, fmt.Errorf("Local MATCH requires Unicode 15.0.0, got %s; deploy a new TiFlash semantic version before changing TiDB classification", unicode.Version)
-	}
-	var ranges [][2]rune
-	start := rune(-1)
+	// The ranges come from TiDB's table frozen at Unicode 15.0.0, not from the
+	// standard library, whose Unicode version follows the Go toolchain.
+	ranges := matchagainst.TokenCharRanges()
 	fingerprint := uint64(14695981039346656037)
-	for r := rune(0); r <= unicode.MaxRune+1; r++ {
-		word := r <= unicode.MaxRune && (unicode.IsLetter(r) || unicode.IsNumber(r) || r == '_')
-		if r <= unicode.MaxRune {
-			if word {
-				fingerprint ^= 1
-			}
-			fingerprint *= 1099511628211
+	for r := rune(0); r <= unicode.MaxRune; r++ {
+		if matchagainst.IsTokenChar(r) {
+			fingerprint ^= 1
 		}
-		if r < 128 {
-			continue
-		}
-		if word && start < 0 {
-			start = r
-		}
-		if !word && start >= 0 {
-			ranges = append(ranges, [2]rune{start, r - 1})
-			start = -1
-		}
+		fingerprint *= 1099511628211
 	}
 	// Do not update this checksum just to make regeneration succeed: the
 	// corresponding TiDB tests and TiFlash gtest freeze Unicode 15.0.0 semantics.

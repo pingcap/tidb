@@ -14,8 +14,6 @@
 
 package matchagainst
 
-import "unicode"
-
 type ngramTokType uint8
 
 const (
@@ -72,7 +70,7 @@ func isNgramWordChar(ch rune) bool {
 	// unlike its ngram DOCUMENT scanner, which retains all multibyte characters.
 	// Supplementary characters therefore delimit query words even when they
 	// are Unicode letters/numbers. Do not reuse this rule for document scanning.
-	return ch <= 0xFFFF && (unicode.IsLetter(ch) || unicode.IsNumber(ch) || ch == '_')
+	return ch <= 0xFFFF && IsTokenChar(ch)
 }
 
 func isNgramUnsupportedOp(ch rune) bool {
