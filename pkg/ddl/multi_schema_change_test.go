@@ -1613,6 +1613,21 @@ func assertMultiSchema(t *testing.T, job *model.Job, subJobLen int) {
 	assert.Len(t, job.MultiSchemaInfo.SubJobs, subJobLen, job)
 }
 
+func forEachMultiSchemaReorgMode(tk *testkit.TestKit, run func()) {
+	if kerneltype.IsNextGen() {
+		// Both variables are read-only in NextGen.
+		run()
+		return
+	}
+	defer vardef.EnableFastReorg.Store(vardef.EnableFastReorg.Load())
+	defer vardef.EnableDistTask.Store(vardef.EnableDistTask.Load())
+	for _, mode := range []string{"off", "on"} {
+		tk.MustExec("set global tidb_ddl_enable_fast_reorg=" + mode)
+		tk.MustExec("set global tidb_enable_dist_task=" + mode)
+		run()
+	}
+}
+
 func TestMultiSchemaChangeColumnDependencies(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
@@ -1622,6 +1637,16 @@ func TestMultiSchemaChangeColumnDependencies(t *testing.T) {
 	tk.MustExec("alter table t rename column a to A, add index ia2(a)")
 	tk.MustExec("drop table t")
 
+	for _, tc := range []struct{ index, key string }{
+		{"unique index", "UNI"},
+		{"index", "MUL"},
+	} {
+		tk.MustExec("create table t(a int, b int)")
+		tk.MustExec("alter table t rename column b to x, add " + tc.index + " ix(x)")
+		assert.Equal(t, tc.key, tk.MustQuery("show columns from t like 'x'").Rows()[0][3])
+		tk.MustExec("drop table t")
+	}
+
 	for _, extra := range []string{"modify column unrelated bigint", "add index iexpr((a + 1))"} {
 		tk.MustExec("create table t(a int, unrelated int)")
 		tk.MustExec("insert into t values(1,2)")
@@ -1629,11 +1654,7 @@ func TestMultiSchemaChangeColumnDependencies(t *testing.T) {
 		tk.MustExec("admin check table t")
 		tk.MustExec("drop table t")
 	}
-	defer vardef.EnableFastReorg.Store(vardef.EnableFastReorg.Load())
-	defer vardef.EnableDistTask.Store(vardef.EnableDistTask.Load())
-	for _, mode := range []string{"off", "on"} {
-		tk.MustExec("set global tidb_ddl_enable_fast_reorg=" + mode)
-		tk.MustExec("set global tidb_enable_dist_task=" + mode)
+	forEachMultiSchemaReorgMode(tk, func() {
 		tk.MustExec("create table t(a int,b int)")
 		tk.MustExec("insert into t values(1,2)")
 		tk.MustExec("alter table t add column c int not null default 3, add index ic(c)")
@@ -1651,7 +1672,7 @@ func TestMultiSchemaChangeColumnDependencies(t *testing.T) {
 		tk.MustExec("alter table t add index ig(g), drop column a, add column g int default 7")
 		tk.MustExec("admin check table t")
 		tk.MustExec("drop table t")
-	}
+	})
 }
 
 func TestMultiSchemaChangePrimaryKeyDependency(t *testing.T) {
@@ -1669,11 +1690,7 @@ func TestMultiSchemaChangePrimaryKeyDependency(t *testing.T) {
 		tk.MustGetErrCode("insert into t(a,b) values(1,3)", errno.ErrDupEntry)
 		tk.MustExec("drop table t")
 	}
-	defer vardef.EnableFastReorg.Store(vardef.EnableFastReorg.Load())
-	defer vardef.EnableDistTask.Store(vardef.EnableDistTask.Load())
-	for _, mode := range []string{"off", "on"} {
-		tk.MustExec("set global tidb_ddl_enable_fast_reorg=" + mode)
-		tk.MustExec("set global tidb_enable_dist_task=" + mode)
+	forEachMultiSchemaReorgMode(tk, func() {
 		tk.MustExec("create table t(a int,b int)")
 		tk.MustExec("insert into t values(1,2)")
 		tk.MustExec("alter table t add column c int not null default 1, add index ic(c), add primary key(a,c) nonclustered")
@@ -1681,7 +1698,7 @@ func TestMultiSchemaChangePrimaryKeyDependency(t *testing.T) {
 		tk.MustGetErrCode("insert into t(a,b) values(1,3)", errno.ErrDupEntry)
 		tk.MustExec("admin check table t")
 		tk.MustExec("drop table t")
-	}
+	})
 	tk.MustExec("create table t(a int,b int)")
 	tk.MustExec("insert into t values(1,2),(1,3)")
 	tk.MustGetErrCode("alter table t add column c int default 1, add primary key(a,c)", errno.ErrPrimaryCantHaveNull)
@@ -1750,6 +1767,10 @@ func TestMultiSchemaChangeCheckConstraint(t *testing.T) {
 func TestMultiSchemaChangeDependencyErrors(t *testing.T) {
 	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
 	tk.MustExec("use test")
+	tk.MustExec("create table t1(i int, j int)")
+	tk.MustGetErrCode("alter table t1 drop column j, add column j int", errno.ErrDupFieldName)
+	tk.MustGetErrCode("alter table t1 drop column j, rename column i to j", errno.ErrDupFieldName)
+	tk.MustGetErrMsg("alter table t1 change column i j int, change column j i int", "[schema:1060]Duplicate column name 'j'")
 	tk.MustExec("create table t(a int,b int)")
 	tk.MustExec("insert into t values (1,2),(2,3)")
 	for _, sql := range []string{
@@ -1901,4 +1922,9 @@ func TestMultiSchemaChangeMergeBeforeRename(t *testing.T) {
 	require.Equal(t, model.ActionModifyColumn, subs[1].Type)
 	tk.MustQuery("select x from t force index(ia) where a=1").Check(testkit.Rows("2"))
 	tk.MustQuery("select a from t force index(ix) where x=2").Check(testkit.Rows("1"))
+
+	tk.MustExec("create table tt(a int, b int)")
+	tk.MustExec("alter table tt add index ta(a), add column c int, add unique index tb(b), add column d int")
+	tk.MustQuery("select job_type from information_schema.ddl_jobs limit 4").Check(testkit.Rows(
+		"alter table multi-schema change", "add column /* subjob */", "add column /* subjob */", "add index /* subjob */"))
 }

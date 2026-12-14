@@ -542,7 +542,8 @@ func (p *multiSchemaPlanner) checkCapabilities() error {
 			if slot.kind == objIndex {
 				return dbterror.ErrDupKeyName.GenWithStackByArgs(slot.name)
 			}
-			return mscConflict(slot)
+			// CHANGE and RENAME validate the target against the original table.
+			return infoschema.ErrColumnExists.GenWithStackByArgs(slot.name)
 		case edgeData:
 			if err := checkDependentColumn(from, true); err != nil {
 				return err
@@ -626,8 +627,8 @@ type mscReady []*mscNode
 
 func (r mscReady) Len() int { return len(r) }
 
-// Merging moves all index builds to the last ADD INDEX slot. Even a rename
-// whose own consumers are ready must wait for the other index builds.
+// A rename must wait for all index builds because its consumers may be
+// merged with other indexes that are still waiting for new columns.
 func (n *mscNode) phase() int {
 	switch n.spec.Tp {
 	case ast.AlterTableAddColumns:

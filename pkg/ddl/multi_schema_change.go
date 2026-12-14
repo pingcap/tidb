@@ -499,18 +499,22 @@ func mergeAddIndex(info *model.MultiSchemaInfo) {
 
 	newSubJobs := make([]*model.SubJob, 0, len(info.SubJobs)-mergeCnt+1)
 	args := &model.ModifyIndexArgs{OpType: model.OpAddIndex}
+	mergedSubJob.JobArgs = args
 	for _, subJob := range info.SubJobs {
-		if subJob.Type != model.ActionAddIndex {
-			newSubJobs = append(newSubJobs, subJob)
+		if subJob.Type == model.ActionAddIndex {
+			args.IndexArgs = append(args.IndexArgs, subJob.JobArgs.(*model.ModifyIndexArgs).IndexArgs...)
+			mergeCnt--
 			continue
 		}
-		args.IndexArgs = append(args.IndexArgs, subJob.JobArgs.(*model.ModifyIndexArgs).IndexArgs...)
-		// The last index slot follows every producer and precedes dependent renames.
-		mergeCnt--
-		if mergeCnt == 0 {
-			mergedSubJob.JobArgs = args
+		// Keep the merged index last unless a dependent rename must follow it.
+		if mergeCnt == 0 && subJob.Type == model.ActionModifyColumn && mergedSubJob != nil {
 			newSubJobs = append(newSubJobs, mergedSubJob)
+			mergedSubJob = nil
 		}
+		newSubJobs = append(newSubJobs, subJob)
+	}
+	if mergedSubJob != nil {
+		newSubJobs = append(newSubJobs, mergedSubJob)
 	}
 	info.SubJobs = newSubJobs
 }
