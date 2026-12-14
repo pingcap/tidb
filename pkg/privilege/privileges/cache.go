@@ -2158,9 +2158,10 @@ type Handle struct {
 	priv atomic.Pointer[MySQLPrivilege]
 	// Only load the active user's data to save memory
 	// username => struct{}
-	activeUsers         sync.Map
-	fullData            atomic.Bool
-	globalVars          variable.GlobalVarAccessor
+	activeUsers sync.Map
+	fullData    atomic.Bool
+	globalVars  variable.GlobalVarAccessor
+
 	cachingSha2FastAuth *cachingSha2FastAuthCache
 }
 
