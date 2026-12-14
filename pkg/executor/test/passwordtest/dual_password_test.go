@@ -310,6 +310,16 @@ func TestDualPasswordRejectsEmptyPrimary(t *testing.T) {
 	err := tk.ExecToErr("ALTER USER dpemptyprim IDENTIFIED BY 'new' RETAIN CURRENT PASSWORD")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "Empty password can not be retained as second password")
+
+	// When the new password is empty too, MySQL still reports 3878 and not
+	// ER_CURRENT_PASSWORD_CANNOT_BE_RETAINED (3895): it tests the current
+	// password first. SET PASSWORD takes a separate executor path.
+	for _, sql := range []string{
+		"ALTER USER dpemptyprim IDENTIFIED BY '' RETAIN CURRENT PASSWORD",
+		"SET PASSWORD FOR dpemptyprim = '' RETAIN CURRENT PASSWORD",
+	} {
+		require.ErrorContains(t, tk.ExecToErr(sql), "Empty password can not be retained as second password", sql)
+	}
 }
 
 func TestDualPasswordShowCreateUserHidesSecondary(t *testing.T) {
