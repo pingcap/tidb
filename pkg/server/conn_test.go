@@ -3299,6 +3299,76 @@ func TestAuthShaAbandonedCountsAsFailedLogin(t *testing.T) {
 	require.ErrorContains(t, login("secret"), "Account is blocked")
 }
 
+// TestAuthShaScrambleInPlaceOfPassword checks that after fastAuthFail a valid scramble is
+// not accepted in the packet that carries the password, while a password is.
+func TestAuthShaScrambleInPlaceOfPassword(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	// 32 bytes, the length of a scramble.
+	password := "0123456789abcdef0123456789abcdef"
+	tk.MustExec("CREATE USER sha2slot IDENTIFIED WITH caching_sha2_password BY '" + password + "' FAILED_LOGIN_ATTEMPTS 1 PASSWORD_LOCK_TIME 1")
+	salt := []byte("12345678901234567890")
+
+	cfg := serverutil.NewTestConfig()
+	cfg.Port, cfg.Status.StatusPort = 0, 0
+	cfg.Status.ReportStatus = false
+	srv, err := NewServer(cfg, NewTiDBDriver(store))
+	require.NoError(t, err)
+	defer srv.Close()
+
+	login := func() error {
+		se, err := session.CreateSession4Test(store)
+		require.NoError(t, err)
+		defer se.Close()
+		return se.Auth(&auth.UserIdentity{Username: "sha2slot", Hostname: "localhost"}, []byte(password), salt, nil)
+	}
+	// authSha sends a wrong scramble as the handshake response and then continuation.
+	authSha := func(continuation []byte) ([]byte, error) {
+		var input, output bytes.Buffer
+		input.Write(append([]byte{byte(len(continuation)), 0, 0, 1}, continuation...))
+		brc := serverutil.NewBufferedReadConn(&testutil.BytesConn{Buffer: input})
+		pkt := packetio.New(brc)
+		pkt.SetBufWriter(bufio.NewWriter(&output))
+		cc := &clientConn{
+			connectionID: 1,
+			salt:         salt,
+			server:       srv,
+			pkt:          pkt,
+			bufReadConn:  brc,
+			collation:    mysql.DefaultCollationID,
+			peerHost:     "localhost",
+			alloc:        arena.NewAllocator(512),
+			chunkAlloc:   chunk.NewAllocator(),
+			capability:   mysql.ClientProtocol41,
+			user:         "sha2slot",
+		}
+		se, err := session.CreateSession4Test(store)
+		require.NoError(t, err)
+		defer se.Close()
+		cc.SetCtx(&TiDBContext{Session: se, stmts: make(map[int]*TiDBStatement)})
+		authData, err := cc.authSha(context.Background(), handshake.Response41{
+			Capability: mysql.ClientProtocol41 | mysql.ClientPluginAuth,
+			AuthPlugin: mysql.AuthCachingSha2Password,
+			Auth:       auth.CachingSha2Scramble("guess", salt),
+		})
+		require.Equal(t, []byte{2, 0, 0, 0, 1, 4}, output.Bytes())
+		return authData, err
+	}
+
+	require.NoError(t, login())
+
+	// The password itself is passed on, although it is as long as a scramble.
+	authData, err := authSha(append([]byte(password), 0))
+	require.NoError(t, err)
+	require.Equal(t, []byte(password), authData)
+	require.NoError(t, login())
+
+	// The scramble of the right password is refused and counted as a failed login.
+	_, err = authSha(auth.CachingSha2Scramble(password, salt))
+	require.ErrorContains(t, err, "Access denied")
+	require.ErrorContains(t, login(), "Account is blocked")
+}
+
 // TestAuthShaFastAuthRefusedLogins checks that authSha answers fastAuthFail for a valid
 // scramble while the login would be refused before the password is checked, so that the
 // reply does not tell whether a guess is right in a state where guesses are not counted.

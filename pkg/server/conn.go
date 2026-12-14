@@ -38,6 +38,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
@@ -824,7 +825,15 @@ func (cc *clientConn) authSha(ctx context.Context, resp handshake.Response41) ([
 		cc.trackFailedLogin(ctx, "the client abandoned the full authentication")
 		return nil, err
 	}
-	return bytes.Trim(data, "\x00"), nil
+	password := bytes.Trim(data, "\x00")
+	// A scramble is only accepted as the handshake response. One sent in place of the
+	// password is refused like a wrong password, so that fastAuthFail is always followed
+	// by a check of the password itself.
+	if len(password) == sha256.Size && cc.cachingSha2FastAuth(ctx, password) {
+		cc.trackFailedLogin(ctx, "a scramble was sent in place of the password")
+		return nil, servererr.ErrAccessDenied.FastGenByArgs(cc.user, cc.peerHost, "YES")
+	}
+	return password, nil
 }
 
 // trackFailedLogin counts a failed login for the user that is being authenticated.
