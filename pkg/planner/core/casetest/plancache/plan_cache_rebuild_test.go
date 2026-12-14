@@ -480,7 +480,6 @@ func TestFastPointGetClone(t *testing.T) {
 		"PlanCostInit": {},
 		"PlanCost":     {},
 		"PlanCostVer2": {},
-		"accessCols":   {},
 	}
 
 	fieldSetBySetter := map[string]string{
@@ -488,6 +487,7 @@ func TestFastPointGetClone(t *testing.T) {
 		"schema":      "SetSchema(",
 		"outputNames": "SetOutputNames(",
 		"ctx":         "SetCtx(",
+		"accessCols":  "SetAccessCols(",
 	}
 
 	pointPlan := reflect.TypeOf(physicalop.PointGetPlan{})

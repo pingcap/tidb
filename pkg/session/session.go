@@ -2745,6 +2745,11 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 			s.currentPlan = nil
 		}
 	}
+	if s.currentPlan != nil && stmt.PsStmt != nil && stmt.PsStmt.PointGet.FastPlan == s.currentPlan {
+		// Detach the reusable FastPlan slot before publishing currentPlan to ProcessInfo,
+		// so subsequent executions will not mutate a plan read concurrently by EXPLAIN FOR CONNECTION.
+		stmt.PsStmt.PointGet.FastPlan = nil
+	}
 
 	// Execute the physical plan.
 	defer logStmt(stmt, s) // defer until txnStartTS is set

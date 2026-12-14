@@ -24,7 +24,6 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
-	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/tidb/pkg/distsql"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/expression"
@@ -204,38 +203,39 @@ func matchPartitionNames(pid int64, partitionNames []ast.CIStr, pi *model.Partit
 }
 
 // Recreated based on Init, change baseExecutor fields also
-func (e *PointGetExecutor) Recreated(p *physicalop.PointGetPlan, ctx sessionctx.Context) {
+func (e *PointGetExecutor) Recreated(p *physicalop.PointGetPlan, ctx sessionctx.Context) error {
 	// It's necessary to at least reset the `runtimeStats` of the `BaseExecutor`.
 	// As the `StmtCtx` may have changed, a new index usage reporter should also be created.
 	sessVars := ctx.GetSessionVars()
 	sessVars.StmtCtx.IsTiKV.Store(true)
 	txnManager := sessiontxn.GetTxnManager(ctx)
 	e.BaseExecutor = exec.NewBaseExecutor(ctx, p.Schema(), p.ID())
+	e.SetInitCap(1)
+	e.SetMaxChunkSize(1)
 	e.indexUsageReporter = buildIndexUsageReporter(ctx, p, false)
 	e.txnScope = txnManager.GetTxnScope()
 	e.readReplicaScope = txnManager.GetReadReplicaScope()
 	e.isStaleness = staleread.IsStmtStaleness(ctx)
 	e.partitionNames = p.PartitionNames
 
-	e.Init(p)
 	if e.snapshot != nil {
-		InitSnapshotWithSessCtx(e.snapshot, ctx, &e.readReplicaScope)
+		// Obtain a fresh MaxUint64 snapshot on reuse so resolvedLocks/committedLocks hints,
+		// runtime stats, and RPC/temp-table interceptors from prior statements never leak.
+		snap, err := txnManager.GetSnapshotWithStmtReadTS()
+		if err != nil {
+			return err
+		}
 		replicaRead := sessVars.GetReplicaRead()
-		if replicaRead != e.snapReplicaRead {
-			e.snapshot.SetOption(kv.ReplicaRead, replicaRead)
-			e.snapReplicaRead = replicaRead
-		}
-		if sessVars.LoadBasedReplicaReadThreshold != e.snapLoadBasedThreshold {
-			e.snapshot.SetOption(kv.LoadBasedReplicaReadThreshold, sessVars.LoadBasedReplicaReadThreshold)
-			e.snapLoadBasedThreshold = sessVars.LoadBasedReplicaReadThreshold
-		}
-		if replicaRead.IsClosestRead() && e.readReplicaScope != kv.GlobalTxnScope {
-			e.hasMatchStoreLabels = true
-		} else if e.hasMatchStoreLabels {
-			e.snapshot.SetOption(kv.MatchStoreLabels, ([]*metapb.StoreLabel)(nil))
-			e.hasMatchStoreLabels = false
-		}
+		e.snapshot = snap
+		e.snapReplicaRead = replicaRead
+		e.snapLoadBasedThreshold = sessVars.LoadBasedReplicaReadThreshold
+		e.hasMatchStoreLabels = replicaRead.IsClosestRead() && e.readReplicaScope != kv.GlobalTxnScope
+		e.hasReplicaReadAdjuster = false
+		InitSnapshotWithSessCtx(e.snapshot, ctx, &e.readReplicaScope)
 	}
+
+	e.Init(p)
+	return nil
 }
 
 // Init set fields needed for PointGetExecutor reuse, this does NOT change baseExecutor field
@@ -303,8 +303,13 @@ func (e *PointGetExecutor) Init(p *physicalop.PointGetPlan) {
 		e.stats = &runtimeStatsWithSnapshot{
 			SnapshotRuntimeStats: snapshotStats,
 		}
-		e.snapshot.SetOption(kv.CollectRuntimeStats, snapshotStats)
+		if e.snapshot != nil {
+			e.snapshot.SetOption(kv.CollectRuntimeStats, snapshotStats)
+		}
 	} else {
+		if e.stats != nil && e.snapshot != nil {
+			e.snapshot.SetOption(kv.CollectRuntimeStats, nil)
+		}
 		e.stats = nil
 	}
 

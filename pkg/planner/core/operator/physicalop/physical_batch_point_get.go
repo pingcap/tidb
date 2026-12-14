@@ -255,28 +255,31 @@ func (p *PointGetPlan) ExplainNormalizedInfo() string {
 
 // OperatorInfo implements DataAccesser interface.
 func (p *PointGetPlan) OperatorInfo(normalized bool) string {
-	if p.Handle == nil && !p.Lock {
+	handle := p.Handle
+	lock := p.Lock
+	if handle == nil && !lock {
 		return ""
 	}
 	var buffer strings.Builder
-	if p.Handle != nil {
+	if handle != nil {
 		if normalized {
 			buffer.WriteString("handle:?")
 		} else {
-			redactMode := p.SCtx().GetSessionVars().PlanRedactLog()
+			sctx := p.SCtx()
+			redactMode := sctx.GetSessionVars().PlanRedactLog()
 			redactOn := redactMode == errors.RedactLogEnable
 			buffer.WriteString("handle:")
 			if redactOn {
 				buffer.WriteString("?")
 			} else if p.UnsignedHandle {
-				redact.WriteRedact(&buffer, strconv.FormatUint(uint64(p.Handle.IntValue()), 10), redactMode)
+				redact.WriteRedact(&buffer, strconv.FormatUint(uint64(handle.IntValue()), 10), redactMode)
 			} else {
-				redact.WriteRedact(&buffer, p.Handle.String(), redactMode)
+				redact.WriteRedact(&buffer, handle.String(), redactMode)
 			}
 		}
 	}
-	if p.Lock {
-		if p.Handle != nil {
+	if lock {
+		if handle != nil {
 			buffer.WriteString(", lock")
 		} else {
 			buffer.WriteString("lock")

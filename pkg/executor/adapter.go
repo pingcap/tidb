@@ -507,7 +507,10 @@ func (a *ExecStmt) PointGet(ctx context.Context) (*recordSet, error) {
 				}
 			}
 			if reuseOK {
-				pgExec.Recreated(pointGetPlan, a.Ctx)
+				if err := pgExec.Recreated(pointGetPlan, a.Ctx); err != nil {
+					a.PsStmt.PointGet.Executor = nil
+					return nil, err
+				}
 				a.PsStmt.PointGet.Executor = pgExec
 				executor = pgExec
 				// If reuses the executor, the executor build phase is skipped, and the txn will not be activated that
