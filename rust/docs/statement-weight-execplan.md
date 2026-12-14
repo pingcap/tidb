@@ -191,5 +191,9 @@ them at high load.
   profiled: +5.4 us/q kernel parks (a second network thread parks and
   wakes; context switches 3.25 -> 3.85 per query) and smaller batches (5.3
   -> 2.4 requests: tidb +4 us/q, TiKV 99 -> 116 us/q; Go 3.3 and 120).
-  Kept (user: the direction is right, fix its cost). Next: one queue per
-  store, as client-go's batchConn, so batches stay Go's size.
+  Kept (user: the direction is right, fix its cost). Then one queue per
+  store (client-go's one batchCommandsCh), homes' loops collecting in turn:
+  batches 2.4 -> 3.05 (Go 3.3), tidb CPU 104.6 -> 100.2 us/q (Go 101), Get
+  212 -> 222 us (Go 225; bigger batches take longer in TiKV: send-to-recv
+  129 -> 134, Go 155), TPS 50.2k (Go 51.07k). The gap left is outside the
+  RPC: the statement path (~95 us of the query against Go's ~85).

@@ -77,6 +77,7 @@ tonic-prost = "0.14"
 url = "2"
 
 [dev-dependencies]
+libc = "0.2"
 tikv-jemallocator = "0.7"
 clap = "2"
 env_logger = "0.10"

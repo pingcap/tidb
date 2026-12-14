@@ -1237,6 +1237,34 @@ pub(crate) struct BatchCommandsWorker {
     dispatcher: Arc<BatchCommandsDispatcher>,
 }
 
+/// client-go's `batchConn.batchCommandsCh`: the queue a store's send loops
+/// take their requests from. A store whose connections are split over home
+/// threads gives every home's send loop the same queue; one loop collects a
+/// batch at a time (the receiver's lock), so batches are as large as one
+/// loop's, and each loop sends its batches on, and takes their responses
+/// from, its own connections.
+#[derive(Clone)]
+pub(crate) struct BatchQueue {
+    sender: mpsc::Sender<Box<BatchCommandEntry>>,
+    receiver: Arc<AsyncMutex<mpsc::Receiver<Box<BatchCommandEntry>>>>,
+    /// Send loops taking from the queue: the last one to exit fails what is
+    /// left in it.
+    loops: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl BatchQueue {
+    pub(crate) fn new(config: &crate::config::TiKvClient) -> Self {
+        let capacity =
+            usize::try_from(config.max_batch_size).expect("enabled batch size fits usize");
+        let (sender, receiver) = mpsc::channel(capacity);
+        Self {
+            sender,
+            receiver: Arc::new(AsyncMutex::new(receiver)),
+            loops: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+}
+
 /// The batch send loop: a tokio task, or a goroutine kept on the thread
 /// whose runtime drives its connections ([`crate::go::go_local`]).
 enum SendLoopTask {
@@ -2174,7 +2202,7 @@ impl BatchCommandsDispatcher {
         self: Arc<Self>,
         config: &crate::config::TiKvClient,
     ) -> BatchCommandsWorker {
-        self.spawn_worker_with_idle_timeout(config, BATCH_IDLE_TIMEOUT, false)
+        self.spawn_worker_with_idle_timeout(config, BATCH_IDLE_TIMEOUT, false, None)
     }
 
     /// [`Self::spawn_worker`] whose send loop is a goroutine on the caller's
@@ -2183,8 +2211,9 @@ impl BatchCommandsDispatcher {
     pub(crate) fn spawn_local_worker(
         self: Arc<Self>,
         config: &crate::config::TiKvClient,
+        queue: Option<BatchQueue>,
     ) -> BatchCommandsWorker {
-        self.spawn_worker_with_idle_timeout(config, BATCH_IDLE_TIMEOUT, true)
+        self.spawn_worker_with_idle_timeout(config, BATCH_IDLE_TIMEOUT, true, queue)
     }
 
     fn spawn_worker_with_idle_timeout(
@@ -2192,10 +2221,11 @@ impl BatchCommandsDispatcher {
         config: &crate::config::TiKvClient,
         idle_timeout: Duration,
         local: bool,
+        queue: Option<BatchQueue>,
     ) -> BatchCommandsWorker {
-        let capacity =
-            usize::try_from(config.max_batch_size).expect("enabled batch size fits usize");
-        let (sender, mut receiver) = mpsc::channel::<Box<BatchCommandEntry>>(capacity);
+        let queue = queue.unwrap_or_else(|| BatchQueue::new(config));
+        queue.loops.fetch_add(1, Ordering::AcqRel);
+        let sender = queue.sender.clone();
         let config = config.clone();
         let transport_layer_load = self.transport_layer_load.clone();
         let dispatcher = self.clone();
@@ -2235,6 +2265,25 @@ impl BatchCommandsDispatcher {
                         collected.reset();
                         let send_loop_started = Instant::now();
                         let mut idle = false;
+                        // One loop collects at a time; a closed pool's loop
+                        // stops waiting for its turn.
+                        let receiver = tokio::select! {
+                            biased;
+                            _ = dispatcher.cancellation.cancelled() => None,
+                            receiver = queue.receiver.lock() => Some(receiver),
+                        };
+                        let Some(mut receiver) = receiver else {
+                            dispatcher.inspect_pending_requests(Instant::now());
+                            collected
+                                .cancel(|| Error::StringError("batch client closed".to_owned()));
+                            if queue.loops.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                let mut receiver = queue.receiver.lock().await;
+                                while let Ok(entry) = receiver.try_recv() {
+                                    entry.fail(|| Error::StringError("batch client closed".to_owned()));
+                                }
+                            }
+                            return;
+                        };
                         let head = if dispatcher.cancellation.is_cancelled() {
                             None
                         } else if let Ok(head) = receiver.try_recv() {
@@ -2272,14 +2321,18 @@ impl BatchCommandsDispatcher {
                             }
                             collected
                                 .cancel(|| Error::StringError("batch client closed".to_owned()));
-                            while let Ok(entry) = receiver.try_recv() {
-                                entry.fail(|| Error::StringError("batch client closed".to_owned()));
+                            // The last loop fails what is left; another
+                            // home's loop still serves the queue.
+                            if queue.loops.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                while let Ok(entry) = receiver.try_recv() {
+                                    entry.fail(|| Error::StringError("batch client closed".to_owned()));
+                                }
                             }
                             return;
                         };
                         collector
                             .collect_head_with_policy(
-                                &mut receiver,
+                                &mut *receiver,
                                 &mut collected,
                                 &mut policy,
                                 transport_layer_load.load(Ordering::Acquire),
@@ -2297,6 +2350,8 @@ impl BatchCommandsDispatcher {
                         idle_deadline = tokio::time::Instant::now()
                             + idle_timeout.saturating_sub(head_received_at.elapsed());
                         metrics.observe_pending_requests(receiver.len() + collected.len());
+                        // The next loop collects while this one sends.
+                        drop(receiver);
                         metrics.observe_best_batch_size(policy.average_batch_wait_size);
                         metrics.observe_head_arrival_interval(
                             collector.last_head_arrival_interval.unwrap_or_default(),
@@ -4299,7 +4354,7 @@ mod tests {
         config.max_batch_size = 2;
         let worker = dispatcher
             .clone()
-            .spawn_worker_with_idle_timeout(&config, Duration::from_millis(5), false);
+            .spawn_worker_with_idle_timeout(&config, Duration::from_millis(5), false, None);
 
         tokio::time::sleep(Duration::from_millis(20)).await;
         let mut after_idle = worker.submit(empty(1), 0, "").await;
@@ -4309,6 +4364,60 @@ mod tests {
         ));
         // client-go marks the pool idle, so the next lookup recycles it.
         assert!(KvClient::is_idle(&cached));
+    }
+
+    /// Two homes' send loops share a store's queue (client-go's one
+    /// `batchCommandsCh`): one home's pool closing leaves the queue to the
+    /// other loop, and only the last loop to leave fails what is queued.
+    #[tokio::test]
+    async fn the_homes_of_a_store_serve_one_queue() {
+        let pool = || {
+            KvRpcClient::new(
+                vec![TikvClient::new(Channel::from_static("http://127.0.0.1:1").connect_lazy())],
+                Duration::from_secs(1),
+            )
+            .with_connection_info("127.0.0.1:1".to_owned(), 1)
+        };
+        let mut config = crate::config::TiKvClient::default();
+        config.max_batch_size = 2;
+        let queue = BatchQueue::new(&config);
+        let first = Arc::new(BatchCommandsDispatcher::new(pool(), 2));
+        let second = Arc::new(BatchCommandsDispatcher::new(pool(), 2));
+        let first_worker = first.clone().spawn_worker_with_idle_timeout(
+            &config,
+            Duration::from_secs(60),
+            false,
+            Some(queue.clone()),
+        );
+        let second_worker = second.clone().spawn_worker_with_idle_timeout(
+            &config,
+            Duration::from_secs(60),
+            false,
+            Some(queue.clone()),
+        );
+        assert_eq!(queue.loops.load(Ordering::Acquire), 2);
+
+        first.close_now();
+        while !first_worker.task.is_finished() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(queue.loops.load(Ordering::Acquire), 1, "the closed home's loop left");
+
+        // The other home's loop still takes from the queue: its request is
+        // sent (on an unreachable connection), not failed as closed, as the
+        // last loop to leave would fail it.
+        let mut served = second_worker.submit(empty(1), 0, "").await;
+        let answer = tokio::time::timeout(Duration::from_secs(10), served.recv()).await.unwrap();
+        assert!(
+            !matches!(&answer, Ok(Err(Error::StringError(message))) if message == "batch client closed"),
+            "{answer:?}"
+        );
+
+        second.close_now();
+        while !second_worker.task.is_finished() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(queue.loops.load(Ordering::Acquire), 0);
     }
 
     #[tokio::test]
@@ -4330,7 +4439,7 @@ mod tests {
         config.overload_threshold = 0;
         let worker = dispatcher
             .clone()
-            .spawn_worker_with_idle_timeout(&config, Duration::from_millis(5), false);
+            .spawn_worker_with_idle_timeout(&config, Duration::from_millis(5), false, None);
 
         let _submitted = worker.submit(empty(1), 0, "").await;
         tokio::time::sleep(Duration::from_millis(10)).await;

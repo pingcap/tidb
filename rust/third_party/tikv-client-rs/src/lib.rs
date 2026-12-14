@@ -130,6 +130,80 @@
 #[global_allocator]
 static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+/// A nextest test process closes the pipe descriptors it inherited before
+/// `main` (TiDB's `tidb-jemalloc` does the same for its test binaries).
+/// nextest spawns tests from several threads, and on macOS std makes a
+/// child's stdout/stderr pipe with `pipe()` and sets `FD_CLOEXEC` afterwards,
+/// so a test spawned in between inherits another test's pipe ends and holds
+/// them: nextest then sees no EOF on that test's output and reports LEAK.
+#[cfg(all(test, unix))]
+mod close_inherited_pipes {
+    extern "C" fn close_inherited_pipes() {
+        if std::env::var_os("NEXTEST_RUN_ID").is_none() {
+            return;
+        }
+        // SAFETY: no preconditions.
+        let limit = unsafe { libc::getdtablesize() }.clamp(3, 4096);
+        for fd in 3..limit {
+            // SAFETY: a zeroed stat is a valid output buffer; an unused
+            // descriptor fails with EBADF.
+            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(fd, &mut stat) } == 0
+                && (stat.st_mode & libc::S_IFMT) == libc::S_IFIFO
+            {
+                // SAFETY: nothing has used the descriptor: `main` has not
+                // started.
+                unsafe { libc::close(fd) };
+            }
+        }
+    }
+
+    #[used]
+    #[cfg_attr(target_os = "macos", link_section = "__DATA,__mod_init_func")]
+    #[cfg_attr(not(target_os = "macos"), link_section = ".init_array")]
+    static CLOSE_INHERITED_PIPES: extern "C" fn() = close_inherited_pipes;
+
+    const PROBE: &str = "TIKV_CLIENT_INHERITED_FD";
+
+    /// The child half: the inherited descriptor is gone when a test runs.
+    #[test]
+    fn inherited_descriptor_is_closed_in_the_child() {
+        let Some(fd) = std::env::var(PROBE).ok().and_then(|fd| fd.parse::<i32>().ok()) else {
+            return;
+        };
+        // SAFETY: F_GETFD only reads the descriptor's flags.
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, -1, "fd {fd} survived");
+    }
+
+    /// A test process spawned with another process's pipe end (no
+    /// `FD_CLOEXEC`) closes it at start.
+    #[test]
+    fn a_test_process_closes_a_pipe_it_inherited() {
+        if std::env::var_os(PROBE).is_some() {
+            return;
+        }
+        let mut fds = [0; 2];
+        // SAFETY: a two-slot buffer for the pipe's ends.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "close_inherited_pipes::inherited_descriptor_is_closed_in_the_child",
+                "--nocapture",
+            ])
+            .env(PROBE, fds[1].to_string())
+            .env("NEXTEST_RUN_ID", "inherited-pipe-probe")
+            .status()
+            .unwrap();
+        // SAFETY: this process owns both ends.
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+        assert!(status.success(), "the child kept the inherited pipe: {status}");
+    }
+}
+
 pub mod async_util;
 pub mod backoff;
 pub mod error;

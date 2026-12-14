@@ -1737,11 +1737,16 @@ impl KvRpcClient {
     }
 
     /// [`Self::with_batch_worker`] whose send loop is a goroutine on the
-    /// caller's thread ([`BatchCommandsDispatcher::spawn_local_worker`]).
-    pub(crate) fn with_local_batch_worker(mut self, config: &crate::config::TiKvClient) -> Self {
+    /// caller's thread ([`BatchCommandsDispatcher::spawn_local_worker`]),
+    /// taking from `queue` (a store's queue its homes share) or its own.
+    pub(crate) fn with_local_batch_worker(
+        mut self,
+        config: &crate::config::TiKvClient,
+        queue: Option<crate::store::batch::BatchQueue>,
+    ) -> Self {
         if let Some(dispatcher) = BatchCommandsDispatcher::from_config(self.clone(), config) {
             let dispatcher = Arc::new(dispatcher);
-            self.batch_worker = Some(Arc::new(dispatcher.spawn_local_worker(config)));
+            self.batch_worker = Some(Arc::new(dispatcher.spawn_local_worker(config, queue)));
         }
         self
     }

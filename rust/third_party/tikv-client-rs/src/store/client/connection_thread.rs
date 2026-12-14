@@ -155,6 +155,21 @@ pub(super) fn dispatch_connection_read<'a>(
     }))
 }
 
+/// client-go's one `batchCommandsCh` per store: the queue every home's
+/// send loop of `identity` takes requests from (made by the first dial).
+fn queue_of(identity: &Arc<ConnectionInfo>, connector: &TikvConnect) -> crate::store::batch::BatchQueue {
+    type Queues = Vec<(Arc<ConnectionInfo>, crate::store::batch::BatchQueue)>;
+    static QUEUES: std::sync::Mutex<Queues> = std::sync::Mutex::new(Vec::new());
+    let mut queues = QUEUES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    queues.retain(|(owner, _)| !owner.closed.load(Ordering::Acquire));
+    if let Some((_, queue)) = queues.iter().find(|(owner, _)| Arc::ptr_eq(owner, identity)) {
+        return queue.clone();
+    }
+    let queue = crate::store::batch::BatchQueue::new(&connector.batch_config);
+    queues.push((Arc::clone(identity), queue.clone()));
+    queue
+}
+
 /// Dials `identity`'s pool for `home` on the caller's reactor, with its
 /// share of the store's connections, and publishes it; a caller that lost a
 /// concurrent dial takes the winner's pool and drops its own.
@@ -187,7 +202,9 @@ async fn dial(
         closed: Arc::clone(&identity.closed),
         idle: AtomicBool::new(false),
     })));
-    let client = Arc::new(client.with_local_batch_worker(&connector.batch_config));
+    let client = Arc::new(
+        client.with_local_batch_worker(&connector.batch_config, Some(queue_of(identity, connector))),
+    );
     let mut winner = None;
     homed().rcu(|current| {
         winner = current
@@ -396,13 +413,16 @@ mod tests {
         assert_eq!(run.homed_on, [run.first]);
     }
 
-    /// Two homes: the callers' threads take a pool each, so each thread
-    /// receives its own responses and is told it homes a pool.
+    /// Two homes: the callers' threads take a pool each and are told they
+    /// home one; the pools share the store's queue, so either home's send
+    /// loop may carry a caller's request (its responses arrive on that
+    /// home's thread).
     #[test]
     fn with_two_homes_each_callers_thread_homes_a_pool() {
         let run = two_callers(2);
         assert_eq!(run.pools, 2);
-        assert_eq!(run.receivers, [run.first, run.first, run.second, run.second]);
         assert_eq!(run.homed_on, [run.first, run.second]);
+        assert_eq!(run.receivers.len(), 4);
+        assert!(run.receivers.iter().all(|thread| *thread == run.first || *thread == run.second));
     }
 }
