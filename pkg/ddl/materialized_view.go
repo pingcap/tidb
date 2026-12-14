@@ -526,6 +526,11 @@ func checkMaterializedViewEnabled(ctx sessionctx.Context) error {
 			"Materialized View is disabled, please set `tidb_mview_enable` to `ON` to enable it",
 		)
 	}
+	if !vardef.IsMDLEnabled() {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStack(
+			"Materialized views and materialized view logs require tidb_enable_metadata_lock to be ON",
+		)
+	}
 	return nil
 }
 
