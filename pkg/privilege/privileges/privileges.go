@@ -368,7 +368,7 @@ func (p *UserPrivileges) VerifyCachingSha2FastAuth(ctx context.Context, authUser
 	if record == nil || record.AuthPlugin != mysql.AuthCachingSha2Password {
 		return false
 	}
-	return p.Handle.cachingSha2FastAuth.verify(authUser, authHost, record, salt, scramble)
+	return p.Handle.cachingSha2FastAuth.verify(authUser, authHost, record, salt, scramble) != ""
 }
 
 // GetAuthPluginForConnection gets the authentication plugin used in connection establishment.
@@ -752,9 +752,10 @@ func (p *UserPrivileges) ConnectionVerification(user *auth.UserIdentity, authUse
 		// NOTE: If the checking of the clear-text password fails, please set `info.FailedDueToWrongPassword = true`.
 		case mysql.AuthNativePassword, mysql.AuthCachingSha2Password, mysql.AuthTiDBSM3Password:
 			// Fast authentication: the client sent the handshake scramble instead of the password.
-			if record.AuthPlugin == mysql.AuthCachingSha2Password &&
-				p.Handle.cachingSha2FastAuth.verify(authUser, authHost, record, salt, authentication) {
-				break
+			if record.AuthPlugin == mysql.AuthCachingSha2Password {
+				if matched := p.Handle.cachingSha2FastAuth.verify(authUser, authHost, record, salt, authentication); matched != "" {
+					break
+				}
 			}
 			primaryOK, perr := checkPasswordForPlugin(record.AuthPlugin, pwd, salt, authentication)
 			if perr != nil {

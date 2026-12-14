@@ -17,27 +17,15 @@ package privileges_test
 import (
 	"testing"
 
+	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/stretchr/testify/require"
 )
 
-// The tests in this file mirror the fast authentication coverage of MySQL 8.0:
-// unittest/gunit/sha2_password-t.cc (Caching_sha2_password_authenticate_fast_authenticate,
-// Caching_sha2_password_authenticate_sanity) and
-// mysql-test/suite/auth_sec/include/plugin_auth_caching_sha2_password_tests{,_qa}.inc and
-// multiple_passwords.inc. Scenario map:
-//
-//	full auth primes the cache, fast auth, wrong password     TestCachingSha2FastAuth
-//	SET PASSWORD / ALTER USER password change                 TestCachingSha2FastAuth
-//	RENAME USER, DROP USER                                    TestCachingSha2FastAuth
-//	PASSWORD EXPIRE                                           TestCachingSha2FastAuth
-//	non-credential ALTER USER / GRANT / failed DDL keep cache TestCachingSha2FastAuthCacheKept
-//	users of other plugins are never checked against cache   TestCachingSha2FastAuthOtherPlugins
-//	RETAIN CURRENT PASSWORD / DISCARD OLD PASSWORD            TestCachingSha2FastAuthDualPassword
-//
-// Not applicable to TiDB: RSA key exchange, caching_sha2_password_* system variables,
-// FLUSH PRIVILEGES clearing the cache (entries are bound to the stored hash instead).
+// The scenarios follow MySQL 8.0's unittest/gunit/sha2_password-t.cc and
+// mysql-test/suite/auth_sec/include/plugin_auth_caching_sha2_password_tests{,_qa}.inc
+// and multiple_passwords.inc.
 
 var fastAuthNonce = []byte("fastauth-nonce-12345")
 
@@ -110,13 +98,14 @@ func TestCachingSha2FastAuth(t *testing.T) {
 	require.NoError(t, fullAuthAs(t, tk, "sha2fast", "%", "set"))
 	require.True(t, canFastAuth(t, tk, "sha2fast", "%", "set"))
 
-	// The cache is keyed by user@host, so a renamed account starts empty.
+	// A renamed account starts empty, also when it is renamed back.
 	tk.MustExec("RENAME USER sha2fast TO sha2renamed")
 	require.False(t, canFastAuth(t, tk, "sha2renamed", "%", "set"))
 	require.NoError(t, fullAuthAs(t, tk, "sha2renamed", "%", "set"))
 	require.True(t, canFastAuth(t, tk, "sha2renamed", "%", "set"))
-	// Renaming back revives the old entry: same user@host, same stored hash.
 	tk.MustExec("RENAME USER sha2renamed TO sha2fast")
+	require.False(t, canFastAuth(t, tk, "sha2fast", "%", "set"))
+	require.NoError(t, fullAuthAs(t, tk, "sha2fast", "%", "set"))
 	require.True(t, canFastAuth(t, tk, "sha2fast", "%", "set"))
 
 	// Password expiry is still checked on the fast path.
@@ -193,6 +182,8 @@ func TestCachingSha2FastAuthCacheKept(t *testing.T) {
 	tk.MustExec("ALTER USER kept WITH MAX_USER_CONNECTIONS 10")
 	tk.MustExec("GRANT SELECT ON *.* TO kept")
 	tk.MustExec("ALTER USER kept COMMENT 'still cached'")
+	require.True(t, canFastAuth(t, tk, "kept", "%", "secret"))
+	// Unlike MySQL, FLUSH PRIVILEGES does not empty the cache.
 	tk.MustExec("FLUSH PRIVILEGES")
 	require.True(t, canFastAuth(t, tk, "kept", "%", "secret"))
 
@@ -219,4 +210,64 @@ func TestCachingSha2FastAuthOtherPlugins(t *testing.T) {
 	require.False(t, canFastAuth(t, tk, "nosuchuser", "%", "secret"))
 	tk.MustExec("CREATE USER nopwd IDENTIFIED WITH caching_sha2_password")
 	require.False(t, canFastAuth(t, tk, "nopwd", "%", ""))
+}
+
+// TestCachingSha2FastAuthPrune checks that privilege reloads drop the digests that can
+// no longer be used, and only those.
+func TestCachingSha2FastAuthPrune(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "%"}, nil, nil, nil))
+	handle := domain.GetDomain(tk.Session()).PrivilegeHandle()
+	requireCached := func(user string, wantEntries, wantAccounts int) {
+		t.Helper()
+		entries, accounts := handle.CachingSha2FastAuthEntryCount(user, "%")
+		require.Equal(t, wantEntries, entries, "digests of %s", user)
+		require.Equal(t, wantAccounts, accounts, "accounts")
+	}
+
+	tk.MustExec("CREATE USER prune1 IDENTIFIED WITH caching_sha2_password BY 'p1'")
+	tk.MustExec("CREATE USER prune2 IDENTIFIED WITH caching_sha2_password BY 'p2'")
+	require.NoError(t, fullAuthAs(t, tk, "prune1", "%", "p1"))
+	require.NoError(t, fullAuthAs(t, tk, "prune2", "%", "p2"))
+	requireCached("prune1", 1, 2)
+	requireCached("prune2", 1, 2)
+
+	// A replaced password leaves nothing behind and other accounts are untouched.
+	tk.MustExec("ALTER USER prune1 IDENTIFIED BY 'p1a'")
+	requireCached("prune1", 0, 1)
+	requireCached("prune2", 1, 1)
+
+	// DISCARD OLD PASSWORD drops only the secondary digest.
+	require.NoError(t, fullAuthAs(t, tk, "prune1", "%", "p1a"))
+	tk.MustExec("ALTER USER prune1 IDENTIFIED BY 'p1b' RETAIN CURRENT PASSWORD")
+	require.NoError(t, fullAuthAs(t, tk, "prune1", "%", "p1b"))
+	requireCached("prune1", 2, 2)
+	tk.MustExec("ALTER USER prune1 DISCARD OLD PASSWORD")
+	requireCached("prune1", 1, 2)
+	require.True(t, canFastAuth(t, tk, "prune1", "%", "p1b"))
+
+	// Reloads that leave the credentials alone keep the digests.
+	tk.MustExec("GRANT SELECT ON *.* TO prune1")
+	tk.MustExec("FLUSH PRIVILEGES")
+	require.NoError(t, handle.UpdateAll())
+	requireCached("prune1", 1, 2)
+	requireCached("prune2", 1, 2)
+
+	tk.MustExec("ALTER USER prune1 IDENTIFIED WITH mysql_native_password BY 'p1c'")
+	requireCached("prune1", 0, 1)
+
+	tk.MustExec("RENAME USER prune2 TO prune3")
+	requireCached("prune2", 0, 0)
+	require.NoError(t, fullAuthAs(t, tk, "prune3", "%", "p2"))
+	tk.MustExec("DROP USER prune3")
+	requireCached("prune3", 0, 0)
+
+	// A full reload also notices an account that was removed without a notification.
+	tk.MustExec("CREATE USER prune4 IDENTIFIED WITH caching_sha2_password BY 'p4'")
+	require.NoError(t, fullAuthAs(t, tk, "prune4", "%", "p4"))
+	tk.MustExec("DELETE FROM mysql.user WHERE user = 'prune4'")
+	requireCached("prune4", 1, 1)
+	require.NoError(t, handle.UpdateAll())
+	requireCached("prune4", 0, 0)
 }

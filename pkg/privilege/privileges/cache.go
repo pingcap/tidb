@@ -2204,6 +2204,7 @@ func (h *Handle) merge(data *MySQLPrivilege, userList map[string]struct{}) {
 	for user := range userList {
 		h.activeUsers.Store(user, struct{}{})
 	}
+	h.cachingSha2FastAuth.prune(h.Get(), userList)
 }
 
 // Get the MySQLPrivilege for read.
@@ -2234,6 +2235,7 @@ func (h *Handle) UpdateAll() error {
 	}
 	h.priv.Store(priv)
 	h.fullData.Store(true)
+	h.cachingSha2FastAuth.prune(priv, nil)
 	return nil
 }
 
