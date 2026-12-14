@@ -87,6 +87,7 @@ struct Entered {
     // dropped first.
     guard: Option<tokio::runtime::EnterGuard<'static>>,
     handle: Box<tokio::runtime::Handle>,
+    id: tokio::runtime::Id,
 }
 
 impl Entered {
@@ -507,7 +508,17 @@ pub fn block_on_in<F: Future>(handle: &tokio::runtime::Handle, future: F) -> F::
             drop(entered);
         }
     }
-    let mut runtime = Entered { guard: None, handle: Box::new(handle.clone()) };
+    // Already inside this runtime (the innermost one this goroutine entered,
+    // and the thread's current one): a nested wait, such as a client's
+    // blocking bridge under a caller that entered the store runtime, needs
+    // no second entry, which every resume would enter again.
+    let id = handle.id();
+    // SAFETY: a goroutine is running on this thread.
+    let innermost = unsafe { (*running).entered.borrow().last().map(|runtime| runtime.id) };
+    if innermost == Some(id) && tokio::runtime::Handle::try_current().is_ok_and(|current| current.id() == id) {
+        return block_on_at(site, future);
+    }
+    let mut runtime = Entered { guard: None, handle: Box::new(handle.clone()), id };
     runtime.enter();
     // SAFETY: a goroutine is running on this thread.
     unsafe { (*running).entered.borrow_mut().push(runtime) };
@@ -2274,6 +2285,42 @@ mod tests {
         .join()
         .unwrap();
         assert_eq!(seen, (true, true, true));
+    }
+
+    /// A wait nested in a runtime the goroutine already entered (a client's
+    /// blocking bridge under a caller that entered the store runtime) adds
+    /// no entry, and still runs in that runtime across a suspend; another
+    /// runtime, or this one under a raw guard of another, is entered.
+    #[test]
+    fn a_nested_wait_in_the_entered_runtime_adds_no_entry() {
+        let store = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let other = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let (store, other) = (store.handle().clone(), other.handle().clone());
+        fn entries() -> usize {
+            // SAFETY: called on a running goroutine.
+            unsafe { (*running()).entered.borrow().len() }
+        }
+        let store_id = store.id();
+        let seen = spawn(STACK, move || {
+            block_on_in(&store, async {
+                let outer = entries();
+                let nested = block_on_in(&store, async {
+                    let depth = entries();
+                    // Suspend inside the nested wait.
+                    sleep(std::time::Duration::from_millis(1));
+                    (depth, tokio::runtime::Handle::current().id())
+                });
+                let foreign = block_on_in(&other, async { entries() });
+                let guard = other.enter();
+                let under_guard = block_on_in(&store, async { (entries(), tokio::runtime::Handle::current().id()) });
+                drop(guard);
+                (outer, nested, foreign, under_guard, tokio::runtime::Handle::current().id())
+            })
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        assert_eq!(seen, (1, (1, store_id), 2, (2, store_id), store_id));
     }
 
     /// A goroutine's stack is its own: deep recursion within the reserved
