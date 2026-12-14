@@ -251,6 +251,9 @@ const (
 	// TiDBLowResolutionTSO is used for reading data with low resolution TSO which is updated once every two seconds
 	TiDBLowResolutionTSO = "tidb_low_resolution_tso"
 
+	// TiDBEnablePointGetMaxTS allows eligible autocommit point reads to skip TSO allocation.
+	TiDBEnablePointGetMaxTS = "tidb_enable_point_get_max_ts"
+
 	// TiDBReplicaRead is used for reading data from replicas, followers for example.
 	TiDBReplicaRead = "tidb_replica_read"
 
@@ -1670,6 +1673,7 @@ const (
 	DefTiDBOptIndexPruneThreshold           = 20
 	DefTiDBOptimizerEnableNewOFGB           = false
 	DefTiDBEnableOuterJoinReorder           = true
+	DefTiDBEnablePointGetMaxTS              = true
 	DefTiDBEnableNAAJ                       = true
 	DefTiDBAllowBatchCop                    = 1
 	DefShardRowIDBits                       = 0
