@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/docker/go-units"
+	"github.com/jfcg/sorty/v2"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/ingestor/engineapi"
@@ -335,9 +336,15 @@ func (e *Engine) loadRangeBatchData(
 	readDurHist.Observe(readSecond)
 
 	sortStart := time.Now()
-	parallelSort(e.memKVsAndBuffers.kvs, func(a, b *simplesst.KVPair) int {
+	sorty.SortMG(len(e.memKVsAndBuffers.kvs), func(i, k, r, s int) bool {
 		failpoint.InjectCall("duringSortKVs", e)
-		return bytes.Compare(a.Key, b.Key)
+		if bytes.Compare(e.memKVsAndBuffers.kvs[i].Key, e.memKVsAndBuffers.kvs[k].Key) < 0 {
+			if r != s {
+				e.memKVsAndBuffers.kvs[r], e.memKVsAndBuffers.kvs[s] = e.memKVsAndBuffers.kvs[s], e.memKVsAndBuffers.kvs[r]
+			}
+			return true
+		}
+		return false
 	}, int(e.workerConcurrency.Load())*2)
 	dupIdx := -1
 	for i := 1; i < len(e.memKVsAndBuffers.kvs); i++ {

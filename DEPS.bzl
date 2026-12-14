@@ -2898,8 +2898,8 @@ def go_deps():
         name = "com_github_jfcg_rng",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/jfcg/rng",
-        sum = "h1:wCAgNN4UaNAL7pMHNkXjHzPuNkNmvVa0vzk5ntYl9gY=",
-        version = "v1.0.4",
+        sum = "h1:Ii8j26J7OB257wwkV5Lnv0nPIzlSXHKmW6ON3TESPPM=",
+        version = "v1.2.1",
     )
     go_repository(
         name = "com_github_jfcg_sixb",
@@ -2909,11 +2909,19 @@ def go_deps():
         version = "v1.3.8",
     )
     go_repository(
+        name = "com_github_jfcg_sixb_v3",
+        build_file_proto_mode = "disable_global",
+        importpath = "github.com/jfcg/sixb/v3",
+        sum = "h1:XNrHKvLE8vFEV7XTzchItp1ynOu/NOEorE8kpJ4zFls=",
+        version = "v3.0.0",
+    )
+    go_repository(
         name = "com_github_jfcg_sorty_v2",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/jfcg/sorty/v2",
-        sum = "h1:EjrVSL3cDRxBt/ehiYCIv10F7YHYbTzEmdv7WbkkN1k=",
-        version = "v2.1.0",
+        replace = "github.com/D3Hunter/sorty/v2",
+        sum = "h1:mOTYJgqPmXX2MwWzxikiP2gMiqoDv54WP4txBpdEhbQ=",
+        version = "v2.1.4-0.20261214052534-fd8350814444",
     )
     go_repository(
         name = "com_github_jgautheron_goconst",
