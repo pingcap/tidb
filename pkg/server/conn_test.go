@@ -3220,6 +3220,85 @@ func TestAuthSha(t *testing.T) {
 	require.Equal(t, []byte{2, 0, 0, 0, 1, 4}, outBuffer.Bytes())
 }
 
+// TestAuthShaAbandonedCountsAsFailedLogin checks that a client cannot probe passwords
+// with scrambles and hang up on fastAuthFail without being counted by FAILED_LOGIN_ATTEMPTS.
+func TestAuthShaAbandonedCountsAsFailedLogin(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("CREATE USER sha2lock IDENTIFIED WITH caching_sha2_password BY 'secret' FAILED_LOGIN_ATTEMPTS 2 PASSWORD_LOCK_TIME 1")
+	salt := []byte("12345678901234567890")
+
+	cfg := serverutil.NewTestConfig()
+	cfg.Port, cfg.Status.StatusPort = 0, 0
+	cfg.Status.ReportStatus = false
+	srv, err := NewServer(cfg, NewTiDBDriver(store))
+	require.NoError(t, err)
+	defer srv.Close()
+
+	login := func(password string) error {
+		se, err := session.CreateSession4Test(store)
+		require.NoError(t, err)
+		defer se.Close()
+		return se.Auth(&auth.UserIdentity{Username: "sha2lock", Hostname: "localhost"}, []byte(password), salt, nil)
+	}
+	// authSha runs the exchange for a wrong guess. The client sends continuation, or hangs up if it is nil.
+	authSha := func(continuation []byte) ([]byte, error) {
+		var input, output bytes.Buffer
+		if continuation != nil {
+			input.Write(append([]byte{byte(len(continuation)), 0, 0, 1}, continuation...))
+		}
+		brc := serverutil.NewBufferedReadConn(&testutil.BytesConn{Buffer: input})
+		pkt := packetio.New(brc)
+		pkt.SetBufWriter(bufio.NewWriter(&output))
+		cc := &clientConn{
+			connectionID: 1,
+			salt:         salt,
+			server:       srv,
+			pkt:          pkt,
+			bufReadConn:  brc,
+			collation:    mysql.DefaultCollationID,
+			peerHost:     "localhost",
+			alloc:        arena.NewAllocator(512),
+			chunkAlloc:   chunk.NewAllocator(),
+			capability:   mysql.ClientProtocol41,
+			user:         "sha2lock",
+		}
+		se, err := session.CreateSession4Test(store)
+		require.NoError(t, err)
+		defer se.Close()
+		cc.SetCtx(&TiDBContext{Session: se})
+		authData, err := cc.authSha(context.Background(), handshake.Response41{
+			Capability: mysql.ClientProtocol41 | mysql.ClientPluginAuth,
+			AuthPlugin: mysql.AuthCachingSha2Password,
+			Auth:       auth.CachingSha2Scramble("guess", salt),
+		})
+		require.Equal(t, []byte{2, 0, 0, 0, 1, 4}, output.Bytes())
+		return authData, err
+	}
+	abandon := func() {
+		_, err := authSha(nil)
+		require.ErrorIs(t, err, io.EOF)
+	}
+
+	// The digest is cached, so fastAuthFail tells that the guess is wrong.
+	require.NoError(t, login("secret"))
+
+	// One abandoned guess is below the limit, and a successful login clears the count.
+	abandon()
+	require.NoError(t, login("secret"))
+
+	// authSha does not count an exchange the client continues: Auth does that.
+	abandon()
+	authData, err := authSha([]byte("secret\x00"))
+	require.NoError(t, err)
+	require.Equal(t, []byte("secret"), authData)
+	require.NoError(t, login("secret"))
+
+	abandon()
+	abandon()
+	require.ErrorContains(t, login("secret"), "Account is blocked")
+}
+
 func TestProcessInfoForExecuteCommand(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)

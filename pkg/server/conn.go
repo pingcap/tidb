@@ -818,22 +818,39 @@ func (cc *clientConn) authSha(ctx context.Context, resp handshake.Response41) ([
 	data, err := cc.readPacket()
 	if err != nil {
 		logutil.Logger(ctx).Warn("authSha packet read failed", zap.Error(err))
+		// Like MySQL, count an authentication the client abandons here as a failed login.
+		// Otherwise fastAuthOk and fastAuthFail would tell a client whether a guessed
+		// password is right without FAILED_LOGIN_ATTEMPTS ever seeing the guess.
+		if tctx, identity := cc.authIdentity(); tctx != nil {
+			if trackErr := tctx.TrackFailedLogin(ctx, identity); trackErr != nil {
+				logutil.Logger(ctx).Info("abandoned authentication counted as a failed login", zap.Error(trackErr))
+			}
+		}
 		return nil, err
 	}
 	return bytes.Trim(data, "\x00"), nil
 }
 
-// cachingSha2FastAuth reports whether the scramble can be accepted without a full authentication.
-func (cc *clientConn) cachingSha2FastAuth(ctx context.Context, scramble []byte) bool {
+// authIdentity returns the session and the identity of the user that is being authenticated.
+func (cc *clientConn) authIdentity() (*TiDBContext, *auth.UserIdentity) {
 	tctx := cc.getCtx()
 	if tctx == nil {
-		return false
+		return nil, nil
 	}
 	host, _, err := cc.PeerHost("YES", false)
 	if err != nil {
+		return nil, nil
+	}
+	return tctx, &auth.UserIdentity{Username: cc.user, Hostname: host}
+}
+
+// cachingSha2FastAuth reports whether the scramble can be accepted without a full authentication.
+func (cc *clientConn) cachingSha2FastAuth(ctx context.Context, scramble []byte) bool {
+	tctx, identity := cc.authIdentity()
+	if tctx == nil {
 		return false
 	}
-	return tctx.VerifyCachingSha2FastAuth(ctx, &auth.UserIdentity{Username: cc.user, Hostname: host}, cc.salt, scramble)
+	return tctx.VerifyCachingSha2FastAuth(ctx, identity, cc.salt, scramble)
 }
 
 // authSM3 implements the tidb_sm3_password specific part of the protocol.
