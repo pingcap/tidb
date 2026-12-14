@@ -87,6 +87,7 @@ func (do *Domain) setPDClientDynamicOption(name, sVal string) error {
 		if err != nil {
 			return err
 		}
+<<<<<<< HEAD
 		variable.EnablePDFollowerHandleRegion.Store(val)
 	case variable.TiDBTSOClientRPCMode:
 		var concurrency int
@@ -99,6 +100,12 @@ func (do *Domain) setPDClientDynamicOption(name, sVal string) error {
 		case variable.TSOClientRPCModeParallelFast:
 			concurrency = 4
 		default:
+=======
+		vardef.EnablePDFollowerHandleRegion.Store(val)
+	case vardef.TiDBTSOClientRPCMode:
+		concurrency := vardef.TSOClientRPCModeToConcurrency(sVal)
+		if concurrency == 0 {
+>>>>>>> 28be764dba4 (store: initialize PD client options from TiDB defaults (#72439))
 			return variable.ErrWrongValueForVar.GenWithStackByArgs(name, sVal)
 		}
 

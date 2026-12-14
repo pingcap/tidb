@@ -8,6 +8,11 @@ go_library(
     deps = [
         "//pkg/kv",
         "//pkg/metrics",
+<<<<<<< HEAD
+=======
+        "//pkg/metrics/common",
+        "//pkg/sessionctx/vardef",
+>>>>>>> 28be764dba4 (store: initialize PD client options from TiDB defaults (#72439))
         "//pkg/sessionctx/variable",
         "//pkg/store/copr",
         "//pkg/store/driver/error",
@@ -53,7 +58,11 @@ go_test(
         "//pkg/kv",
         "//pkg/meta/model",
         "//pkg/session",
+<<<<<<< HEAD
         "//pkg/store/copr",
+=======
+        "//pkg/sessionctx/vardef",
+>>>>>>> 28be764dba4 (store: initialize PD client options from TiDB defaults (#72439))
         "//pkg/store/mockstore",
         "//pkg/store/mockstore/unistore",
         "//pkg/testkit/testsetup",
