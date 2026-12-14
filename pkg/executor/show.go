@@ -1538,7 +1538,12 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 
 	// Displayed if the compression typed is set.
 	if len(tableInfo.Compression) != 0 {
-		fmt.Fprintf(buf, " COMPRESSION='%s'", format.OutputFormat(tableInfo.Compression))
+		// Escape the value for the session SQL mode so that the output can be replayed.
+		compression := format.OutputFormat(tableInfo.Compression)
+		if sqlMode.HasNoBackslashEscapesMode() {
+			compression = strings.ReplaceAll(tableInfo.Compression, "'", "''")
+		}
+		fmt.Fprintf(buf, " COMPRESSION='%s'", compression)
 	}
 
 	incrementAllocator := allocators.Get(autoid.AutoIncrementType)
