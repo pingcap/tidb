@@ -220,6 +220,9 @@ type digestBiMap interface {
 
 	// SQLDigest2NoDBDigest converts sqlDigest to noDBDigest.
 	SQLDigest2NoDBDigest(sqlDigest string) string
+
+	// Len returns the approximate number of sqlDigests tracked in the map (O(1) atomic read).
+	Len() int
 }
 
 type digestBiMapImpl struct {
@@ -229,6 +232,7 @@ type digestBiMapImpl struct {
 	// the slice to avoid changing elements visible to earlier snapshots.
 	noDBDigest2SQLDigest map[string][]string // noDBDigest --> sqlDigests
 	sqlDigest2noDBDigest map[string]string   // sqlDigest --> noDBDigest
+	size                 atomic.Int64
 }
 
 func newDigestBiMap() digestBiMap {
@@ -249,6 +253,7 @@ func (b *digestBiMapImpl) Add(noDBDigest, sqlDigest string) {
 	}
 	b.noDBDigest2SQLDigest[noDBDigest] = append(b.noDBDigest2SQLDigest[noDBDigest], sqlDigest)
 	b.sqlDigest2noDBDigest[sqlDigest] = noDBDigest
+	b.size.Store(int64(len(b.sqlDigest2noDBDigest)))
 }
 
 // Del deletes the specified sqlDigests, copying each affected bucket at most once.
@@ -281,6 +286,11 @@ func (b *digestBiMapImpl) Del(sqlDigests ...string) {
 		}
 		b.noDBDigest2SQLDigest[noDBDigest] = remaining
 	}
+	b.size.Store(int64(len(b.sqlDigest2noDBDigest)))
+}
+
+func (b *digestBiMapImpl) Len() int {
+	return int(b.size.Load())
 }
 
 // All returns all the sqlDigests.
@@ -379,7 +389,7 @@ func newBindingCache(ctx context.Context, maxCost int64) BindingCache {
 }
 
 func (c *bindingCache) MatchingBinding(sctx sessionctx.Context, noDBDigest string, tableNames []*ast.TableName) (matchedBinding *Binding, isMatched bool) {
-	if c.Size() == 0 {
+	if c.digestBiMap.Len() == 0 || c.Size() == 0 {
 		return
 	}
 	possibleBindings := make([]*Binding, 0, 2)
@@ -444,10 +454,10 @@ func (c *bindingCache) SetBinding(sqlDigest string, binding *Binding) (err error
 // RemoveBinding removes the bindings for the specified sqlDigests.
 // The function is thread-safe.
 func (c *bindingCache) RemoveBinding(sqlDigests ...string) {
-	c.digestBiMap.Del(sqlDigests...)
 	for _, sqlDigest := range sqlDigests {
 		c.cache.Del(sqlDigest)
 	}
+	c.digestBiMap.Del(sqlDigests...)
 }
 
 // SetMemCapacity sets the memory capacity for the cache.
@@ -469,6 +479,9 @@ func (c *bindingCache) GetMemCapacity() int64 {
 }
 
 func (c *bindingCache) Size() int {
+	if c.digestBiMap.Len() == 0 {
+		return 0
+	}
 	return int(c.cache.Metrics.KeysAdded() - c.cache.Metrics.KeysEvicted())
 }
 
