@@ -3900,16 +3900,65 @@ func (s *session) Auth(user *auth.UserIdentity, authentication, salt []byte, aut
 	// If enabled, determine whether to unlock the account and notify TiDB to update the cache.
 	enableAutoLock := pm.IsAccountAutoLockEnabled(authUser.Username, authUser.Hostname)
 	if enableAutoLock {
-		if err = s.checkAccountAutoLock(authUser.Username, authUser.Hostname); err != nil {
+		err = failedLoginTrackingBegin(s)
+		if err != nil {
 			return err
+		}
+		lockStatusChanged, err := verifyAccountAutoLock(s, authUser.Username, authUser.Hostname)
+		if err != nil {
+			rollbackErr := failedLoginTrackingRollback(s)
+			if rollbackErr != nil {
+				return rollbackErr
+			}
+			return err
+		}
+		err = failedLoginTrackingCommit(s)
+		if err != nil {
+			rollbackErr := failedLoginTrackingRollback(s)
+			if rollbackErr != nil {
+				return rollbackErr
+			}
+			return err
+		}
+		if lockStatusChanged {
+			// Notification auto unlock.
+			err = domain.GetDomain(s).NotifyUpdatePrivilege([]string{authUser.Username})
+			if err != nil {
+				return err
+			}
 		}
 	}
 
 	info, err := pm.ConnectionVerification(user, authUser.Username, authUser.Hostname, authentication, salt, s.sessionVars, authConn)
 	if err != nil {
-		if info.FailedDueToWrongPassword && enableAutoLock {
-			if trackingErr := s.trackFailedLogin(authUser.Username, authUser.Hostname); trackingErr != nil {
-				return trackingErr
+		if info.FailedDueToWrongPassword {
+			// when user enables the account locking function for consecutive login failures,
+			// the system updates the login failure count and determines whether to lock the account when authentication fails.
+			if enableAutoLock {
+				err := failedLoginTrackingBegin(s)
+				if err != nil {
+					return err
+				}
+				lockStatusChanged, passwordLocking, trackingErr := authFailedTracking(s, authUser.Username, authUser.Hostname)
+				if trackingErr != nil {
+					if rollBackErr := failedLoginTrackingRollback(s); rollBackErr != nil {
+						return rollBackErr
+					}
+					return trackingErr
+				}
+				if err := failedLoginTrackingCommit(s); err != nil {
+					if rollBackErr := failedLoginTrackingRollback(s); rollBackErr != nil {
+						return rollBackErr
+					}
+					return err
+				}
+				if lockStatusChanged {
+					// Notification auto lock.
+					err := autolockAction(s, passwordLocking, authUser.Username, authUser.Hostname)
+					if err != nil {
+						return err
+					}
+				}
 			}
 		}
 		return err
@@ -3949,79 +3998,6 @@ func (s *session) Auth(user *auth.UserIdentity, authentication, salt []byte, aut
 	user.AuthHostname = authUser.Hostname
 	s.sessionVars.User = user
 	s.sessionVars.ActiveRoles = pm.GetDefaultRoles(context.Background(), user.AuthUsername, user.AuthHostname)
-	return nil
-}
-
-// TrackFailedLogin implements the Session interface.
-func (s *session) TrackFailedLogin(ctx context.Context, user *auth.UserIdentity) error {
-	authUser, err := s.MatchIdentity(ctx, user.Username, user.Hostname)
-	if err != nil {
-		return nil
-	}
-	pm := privilege.GetPrivilegeManager(s)
-	if !pm.IsAccountAutoLockEnabled(authUser.Username, authUser.Hostname) {
-		return nil
-	}
-	if err = s.checkAccountAutoLock(authUser.Username, authUser.Hostname); err != nil {
-		return err
-	}
-	return s.trackFailedLogin(authUser.Username, authUser.Hostname)
-}
-
-// checkAccountAutoLock rejects the login while the account is locked by FAILED_LOGIN_ATTEMPTS
-// and unlocks the account once PASSWORD_LOCK_TIME has passed.
-func (s *session) checkAccountAutoLock(user, host string) error {
-	err := failedLoginTrackingBegin(s)
-	if err != nil {
-		return err
-	}
-	lockStatusChanged, err := verifyAccountAutoLock(s, user, host)
-	if err != nil {
-		rollbackErr := failedLoginTrackingRollback(s)
-		if rollbackErr != nil {
-			return rollbackErr
-		}
-		return err
-	}
-	err = failedLoginTrackingCommit(s)
-	if err != nil {
-		rollbackErr := failedLoginTrackingRollback(s)
-		if rollbackErr != nil {
-			return rollbackErr
-		}
-		return err
-	}
-	if lockStatusChanged {
-		// Notification auto unlock.
-		return domain.GetDomain(s).NotifyUpdatePrivilege([]string{user})
-	}
-	return nil
-}
-
-// trackFailedLogin updates the login failure count of an account with FAILED_LOGIN_ATTEMPTS
-// and locks the account when the limit is reached.
-func (s *session) trackFailedLogin(user, host string) error {
-	err := failedLoginTrackingBegin(s)
-	if err != nil {
-		return err
-	}
-	lockStatusChanged, passwordLocking, trackingErr := authFailedTracking(s, user, host)
-	if trackingErr != nil {
-		if rollBackErr := failedLoginTrackingRollback(s); rollBackErr != nil {
-			return rollBackErr
-		}
-		return trackingErr
-	}
-	if err := failedLoginTrackingCommit(s); err != nil {
-		if rollBackErr := failedLoginTrackingRollback(s); rollBackErr != nil {
-			return rollBackErr
-		}
-		return err
-	}
-	if lockStatusChanged {
-		// Notification auto lock.
-		return autolockAction(s, passwordLocking, user, host)
-	}
 	return nil
 }
 

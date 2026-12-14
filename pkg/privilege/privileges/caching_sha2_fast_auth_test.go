@@ -276,6 +276,44 @@ func TestCachingSha2FastAuthRequireSSL(t *testing.T) {
 	require.ErrorContains(t, login([]byte("secret"), false), "Access denied")
 }
 
+// TestCachingSha2FastAuthFailedLoginTracking checks that an account with failed-login
+// tracking always uses the full authentication and that no digest is kept for it.
+func TestCachingSha2FastAuthFailedLoginTracking(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "%"}, nil, nil, nil))
+	handle := domain.GetDomain(tk.Session()).PrivilegeHandle()
+	requireCached := func(want int) {
+		t.Helper()
+		entries, _ := handle.CachingSha2FastAuthEntryCount("tracked", "%")
+		require.Equal(t, want, entries)
+	}
+
+	tk.MustExec("CREATE USER tracked IDENTIFIED WITH caching_sha2_password BY 'secret' FAILED_LOGIN_ATTEMPTS 2 PASSWORD_LOCK_TIME 1")
+	require.NoError(t, fullAuthAs(t, tk, "tracked", "%", "secret"))
+	requireCached(0)
+	require.False(t, canFastAuth(t, tk, "tracked", "%", "secret"))
+	// The scramble is checked as a password, so it fails and is counted.
+	require.Error(t, fastAuthAs(t, tk, "tracked", "%", "secret", fastAuthNonce))
+	require.Error(t, fastAuthAs(t, tk, "tracked", "%", "secret", fastAuthNonce))
+	require.ErrorContains(t, fullAuthAs(t, tk, "tracked", "%", "secret"), "Account is blocked")
+	tk.MustExec("ALTER USER tracked ACCOUNT UNLOCK")
+
+	// Without tracking the account uses fast authentication after a full one.
+	tk.MustExec("ALTER USER tracked FAILED_LOGIN_ATTEMPTS 0")
+	require.False(t, canFastAuth(t, tk, "tracked", "%", "secret"))
+	require.NoError(t, fullAuthAs(t, tk, "tracked", "%", "secret"))
+	requireCached(1)
+	require.True(t, canFastAuth(t, tk, "tracked", "%", "secret"))
+	require.NoError(t, fastAuthAs(t, tk, "tracked", "%", "secret", fastAuthNonce))
+
+	// Turning tracking on drops the digest.
+	tk.MustExec("ALTER USER tracked FAILED_LOGIN_ATTEMPTS 2")
+	requireCached(0)
+	require.False(t, canFastAuth(t, tk, "tracked", "%", "secret"))
+	require.Error(t, fastAuthAs(t, tk, "tracked", "%", "secret", fastAuthNonce))
+}
+
 // TestCachingSha2FastAuthPrune checks that privilege reloads drop the digests that can
 // no longer be used, and only those.
 func TestCachingSha2FastAuthPrune(t *testing.T) {

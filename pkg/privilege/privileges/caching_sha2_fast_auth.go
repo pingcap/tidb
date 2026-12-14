@@ -56,6 +56,16 @@ func newCachingSha2FastAuthCache() *cachingSha2FastAuthCache {
 	return &cachingSha2FastAuthCache{entries: make(map[cachingSha2FastAuthKey][]cachingSha2FastAuthEntry)}
 }
 
+// cachingSha2FastAuthEnabled reports whether fast authentication is used for the account.
+// It is not used with failed-login tracking. The reply to the scramble tells a client
+// whether its password is right before a failed login is counted, and a client that
+// keeps the connection open after fastAuthFail is not counted at all, so any number of
+// passwords could be tried against an account with FAILED_LOGIN_ATTEMPTS.
+func cachingSha2FastAuthEnabled(record *UserRecord) bool {
+	return record.AuthPlugin == mysql.AuthCachingSha2Password &&
+		(record.FailedLoginAttempts == 0 || record.PasswordLockTimeDays == 0)
+}
+
 // cachingSha2CurrentHashes returns the primary hash followed by the secondary one.
 func cachingSha2CurrentHashes(record *UserRecord) []string {
 	hashes := make([]string, 0, maxCachingSha2FastAuthEntries)
@@ -114,7 +124,7 @@ func (c *cachingSha2FastAuthCache) prune(priv *MySQLPrivilege, users map[string]
 			}
 		}
 		record := priv.connectionVerification(key.user, key.host)
-		if record == nil || record.AuthPlugin != mysql.AuthCachingSha2Password {
+		if record == nil || !cachingSha2FastAuthEnabled(record) {
 			delete(c.entries, key)
 			continue
 		}

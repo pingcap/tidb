@@ -366,18 +366,12 @@ func (p *UserPrivileges) VerifyCachingSha2FastAuth(ctx context.Context, authUser
 	terror.Log(p.Handle.ensureActiveUser(ctx, authUser))
 	mysqlPriv := p.Handle.Get()
 	record := mysqlPriv.connectionVerification(authUser, authHost)
-	if record == nil || record.AuthPlugin != mysql.AuthCachingSha2Password {
+	if record == nil || !cachingSha2FastAuthEnabled(record) {
 		return false
 	}
-	// A login from this connection is refused without counting a failed login while the
-	// account is locked by FAILED_LOGIN_ATTEMPTS or its TLS requirement is not met.
-	// Answer like a cache miss there, or the reply would tell whether a guessed password
-	// is right for free.
-	if p.IsAccountAutoLockEnabled(authUser, authHost) {
-		if _, err := p.VerifyAccountAutoLockInMemory(authUser, authHost); err != nil {
-			return false
-		}
-	}
+	// A login from this connection is refused before the password is checked while the
+	// TLS requirement of the account is not met. Answer like a cache miss there, or the
+	// reply would tell whether a guessed password is right.
 	if globalPriv := mysqlPriv.matchGlobalPriv(authUser, authHost); globalPriv != nil && !p.checkSSL(globalPriv, sessionVars.TLSConnectionState) {
 		return false
 	}
@@ -767,7 +761,7 @@ func (p *UserPrivileges) ConnectionVerification(user *auth.UserIdentity, authUse
 			// Fast authentication. authentication is accepted as a scramble when it is valid for
 			// this connection's salt and a cached digest of a current password. authSha refuses
 			// one that a client sends after fastAuthFail, so it normally follows fastAuthOk.
-			if record.AuthPlugin == mysql.AuthCachingSha2Password {
+			if cachingSha2FastAuthEnabled(record) {
 				if matched := p.Handle.cachingSha2FastAuth.verify(authUser, authHost, record, salt, authentication); matched != "" {
 					secondaryAccepted = matched != pwd
 					break
@@ -797,7 +791,7 @@ func (p *UserPrivileges) ConnectionVerification(user *auth.UserIdentity, authUse
 				secondaryAccepted = true
 				acceptedHash = record.AdditionalAuthString
 			}
-			if record.AuthPlugin == mysql.AuthCachingSha2Password {
+			if cachingSha2FastAuthEnabled(record) {
 				p.Handle.cachingSha2FastAuth.store(authUser, authHost, acceptedHash, string(authentication))
 			}
 		default:

@@ -3220,85 +3220,6 @@ func TestAuthSha(t *testing.T) {
 	require.Equal(t, []byte{2, 0, 0, 0, 1, 4}, outBuffer.Bytes())
 }
 
-// TestAuthShaAbandonedCountsAsFailedLogin checks that a client cannot probe passwords
-// with scrambles and hang up on fastAuthFail without being counted by FAILED_LOGIN_ATTEMPTS.
-func TestAuthShaAbandonedCountsAsFailedLogin(t *testing.T) {
-	store := testkit.CreateMockStore(t)
-	tk := testkit.NewTestKit(t, store)
-	tk.MustExec("CREATE USER sha2lock IDENTIFIED WITH caching_sha2_password BY 'secret' FAILED_LOGIN_ATTEMPTS 2 PASSWORD_LOCK_TIME 1")
-	salt := []byte("12345678901234567890")
-
-	cfg := serverutil.NewTestConfig()
-	cfg.Port, cfg.Status.StatusPort = 0, 0
-	cfg.Status.ReportStatus = false
-	srv, err := NewServer(cfg, NewTiDBDriver(store))
-	require.NoError(t, err)
-	defer srv.Close()
-
-	login := func(password string) error {
-		se, err := session.CreateSession4Test(store)
-		require.NoError(t, err)
-		defer se.Close()
-		return se.Auth(&auth.UserIdentity{Username: "sha2lock", Hostname: "localhost"}, []byte(password), salt, nil)
-	}
-	// authSha runs the exchange for a wrong guess. The client sends continuation, or hangs up if it is nil.
-	authSha := func(continuation []byte) ([]byte, error) {
-		var input, output bytes.Buffer
-		if continuation != nil {
-			input.Write(append([]byte{byte(len(continuation)), 0, 0, 1}, continuation...))
-		}
-		brc := serverutil.NewBufferedReadConn(&testutil.BytesConn{Buffer: input})
-		pkt := packetio.New(brc)
-		pkt.SetBufWriter(bufio.NewWriter(&output))
-		cc := &clientConn{
-			connectionID: 1,
-			salt:         salt,
-			server:       srv,
-			pkt:          pkt,
-			bufReadConn:  brc,
-			collation:    mysql.DefaultCollationID,
-			peerHost:     "localhost",
-			alloc:        arena.NewAllocator(512),
-			chunkAlloc:   chunk.NewAllocator(),
-			capability:   mysql.ClientProtocol41,
-			user:         "sha2lock",
-		}
-		se, err := session.CreateSession4Test(store)
-		require.NoError(t, err)
-		defer se.Close()
-		cc.SetCtx(&TiDBContext{Session: se})
-		authData, err := cc.authSha(context.Background(), handshake.Response41{
-			Capability: mysql.ClientProtocol41 | mysql.ClientPluginAuth,
-			AuthPlugin: mysql.AuthCachingSha2Password,
-			Auth:       auth.CachingSha2Scramble("guess", salt),
-		})
-		require.Equal(t, []byte{2, 0, 0, 0, 1, 4}, output.Bytes())
-		return authData, err
-	}
-	abandon := func() {
-		_, err := authSha(nil)
-		require.ErrorIs(t, err, io.EOF)
-	}
-
-	// The digest is cached, so fastAuthFail tells that the guess is wrong.
-	require.NoError(t, login("secret"))
-
-	// One abandoned guess is below the limit, and a successful login clears the count.
-	abandon()
-	require.NoError(t, login("secret"))
-
-	// authSha does not count an exchange the client continues: Auth does that.
-	abandon()
-	authData, err := authSha([]byte("secret\x00"))
-	require.NoError(t, err)
-	require.Equal(t, []byte("secret"), authData)
-	require.NoError(t, login("secret"))
-
-	abandon()
-	abandon()
-	require.ErrorContains(t, login("secret"), "Account is blocked")
-}
-
 // TestAuthShaScrambleInPlaceOfPassword checks that after fastAuthFail a valid scramble is
 // not accepted in the packet that carries the password, while a password is.
 func TestAuthShaScrambleInPlaceOfPassword(t *testing.T) {
@@ -3306,7 +3227,7 @@ func TestAuthShaScrambleInPlaceOfPassword(t *testing.T) {
 	tk := testkit.NewTestKit(t, store)
 	// 32 bytes, the length of a scramble.
 	password := "0123456789abcdef0123456789abcdef"
-	tk.MustExec("CREATE USER sha2slot IDENTIFIED WITH caching_sha2_password BY '" + password + "' FAILED_LOGIN_ATTEMPTS 2 PASSWORD_LOCK_TIME 1")
+	tk.MustExec("CREATE USER sha2slot IDENTIFIED WITH caching_sha2_password BY '" + password + "'")
 	salt := []byte("12345678901234567890")
 
 	cfg := serverutil.NewTestConfig()
@@ -3361,25 +3282,19 @@ func TestAuthShaScrambleInPlaceOfPassword(t *testing.T) {
 	authData, err := authSha(append([]byte(password), 0))
 	require.NoError(t, err)
 	require.Equal(t, []byte(password), authData)
-	require.NoError(t, login())
 
-	// The scramble of the right password is refused and counted as a failed login, with
-	// the errors a wrong password gets.
+	// The scramble of the right password is refused with the error a wrong password gets.
 	_, err = authSha(auth.CachingSha2Scramble(password, salt))
 	require.ErrorContains(t, err, "Access denied")
-	_, err = authSha(auth.CachingSha2Scramble(password, salt))
-	require.ErrorContains(t, err, "Account is blocked")
-	require.ErrorContains(t, login(), "Account is blocked")
 }
 
-// TestAuthShaFastAuthRefusedLogins checks that authSha answers fastAuthFail for a valid
-// scramble while the login would be refused before the password is checked, so that the
-// reply does not tell whether a guess is right in a state where guesses are not counted.
-func TestAuthShaFastAuthRefusedLogins(t *testing.T) {
+// TestAuthShaFastAuthAtConnectionLimit checks that authSha answers fastAuthFail for a
+// valid scramble while the user is at its connection limit, where the login is refused
+// before the password is checked.
+func TestAuthShaFastAuthAtConnectionLimit(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
-	tk.MustExec("CREATE USER sha2locked IDENTIFIED WITH caching_sha2_password BY 'secret' FAILED_LOGIN_ATTEMPTS 1 PASSWORD_LOCK_TIME 1")
-	tk.MustExec("CREATE USER sha2limit IDENTIFIED WITH caching_sha2_password BY 'secret' WITH MAX_USER_CONNECTIONS 1 FAILED_LOGIN_ATTEMPTS 1 PASSWORD_LOCK_TIME 1")
+	tk.MustExec("CREATE USER sha2limit IDENTIFIED WITH caching_sha2_password BY 'secret' WITH MAX_USER_CONNECTIONS 1")
 	salt := []byte("12345678901234567890")
 
 	cfg := serverutil.NewTestConfig()
@@ -3389,7 +3304,7 @@ func TestAuthShaFastAuthRefusedLogins(t *testing.T) {
 	require.NoError(t, err)
 	defer srv.Close()
 
-	newConn := func(user string, pkt *packetio.PacketIO) *clientConn {
+	newConn := func(pkt *packetio.PacketIO) *clientConn {
 		cc := &clientConn{
 			connectionID: 1,
 			salt:         salt,
@@ -3400,7 +3315,7 @@ func TestAuthShaFastAuthRefusedLogins(t *testing.T) {
 			alloc:        arena.NewAllocator(512),
 			chunkAlloc:   chunk.NewAllocator(),
 			capability:   mysql.ClientProtocol41,
-			user:         user,
+			user:         "sha2limit",
 		}
 		se, err := session.CreateSession4Test(store)
 		require.NoError(t, err)
@@ -3408,62 +3323,105 @@ func TestAuthShaFastAuthRefusedLogins(t *testing.T) {
 		cc.SetCtx(&TiDBContext{Session: se, stmts: make(map[int]*TiDBStatement)})
 		return cc
 	}
-	login := func(cc *clientConn, password string) error {
-		return cc.ctx.Auth(&auth.UserIdentity{Username: cc.user, Hostname: "localhost"}, []byte(password), salt, nil)
-	}
-	// exchange returns the answer of authSha to the scramble of the right password. After
-	// fastAuthFail the client sends the password, or hangs up if abandon is set.
-	exchange := func(user string, abandon bool) byte {
+	// reply returns the answer of authSha to the scramble of the right password.
+	reply := func() byte {
 		var input, output bytes.Buffer
-		if !abandon {
-			input.Write([]byte{7, 0, 0, 1, 's', 'e', 'c', 'r', 'e', 't', 0})
-		}
+		input.Write([]byte{7, 0, 0, 1, 's', 'e', 'c', 'r', 'e', 't', 0})
 		brc := serverutil.NewBufferedReadConn(&testutil.BytesConn{Buffer: input})
 		pkt := packetio.New(brc)
 		pkt.SetBufWriter(bufio.NewWriter(&output))
-		cc := newConn(user, pkt)
+		cc := newConn(pkt)
 		cc.bufReadConn = brc
 		_, err := cc.authSha(context.Background(), handshake.Response41{
 			Capability: mysql.ClientProtocol41 | mysql.ClientPluginAuth,
 			AuthPlugin: mysql.AuthCachingSha2Password,
 			Auth:       auth.CachingSha2Scramble("secret", salt),
 		})
-		if abandon {
-			require.ErrorIs(t, err, io.EOF)
-		} else {
-			require.NoError(t, err)
-		}
+		require.NoError(t, err)
 		require.Len(t, output.Bytes(), 6)
 		return output.Bytes()[5]
 	}
-	reply := func(user string) byte { return exchange(user, false) }
 	const fastAuthOk, fastAuthFail = 3, 4
 
-	// An account locked by FAILED_LOGIN_ATTEMPTS.
-	locked := newConn("sha2locked", packetio.NewForTest(bufio.NewWriter(bytes.NewBuffer(nil))))
-	require.NoError(t, login(locked, "secret"))
-	require.EqualValues(t, fastAuthOk, reply("sha2locked"))
-	require.Error(t, login(newConn("sha2locked", nil), "wrong"))
-	require.EqualValues(t, fastAuthFail, reply("sha2locked"))
-
-	// Once PASSWORD_LOCK_TIME has passed the login is not refused any more.
-	expired := time.Now().Add(-49 * time.Hour).Format(time.UnixDate)
-	tk.MustExec(`UPDATE mysql.user SET user_attributes = json_merge_patch(user_attributes, '{"Password_locking": {"auto_locked_last_changed": "` + expired + `"}}') WHERE user = 'sha2locked'`)
-	tk.MustExec("FLUSH PRIVILEGES")
-	require.EqualValues(t, fastAuthOk, reply("sha2locked"))
-
-	// An account at its connection limit. An exchange abandoned there is not counted as a
-	// failed login either, like a wrong password would not be.
-	limited := newConn("sha2limit", packetio.NewForTest(bufio.NewWriter(bytes.NewBuffer(nil))))
-	require.NoError(t, login(limited, "secret"))
-	require.EqualValues(t, fastAuthOk, reply("sha2limit"))
+	limited := newConn(packetio.NewForTest(bufio.NewWriter(bytes.NewBuffer(nil))))
+	require.NoError(t, limited.ctx.Auth(&auth.UserIdentity{Username: "sha2limit", Hostname: "localhost"}, []byte("secret"), salt, nil))
+	require.EqualValues(t, fastAuthOk, reply())
 	release, err := limited.increaseUserConnectionsCount()
 	require.NoError(t, err)
-	require.EqualValues(t, fastAuthFail, reply("sha2limit"))
-	require.EqualValues(t, fastAuthFail, exchange("sha2limit", true))
+	require.EqualValues(t, fastAuthFail, reply())
 	release()
-	require.EqualValues(t, fastAuthOk, reply("sha2limit"))
-	require.NoError(t, login(newConn("sha2limit", nil), "secret"))
+	require.EqualValues(t, fastAuthOk, reply())
+}
+
+// TestAuthShaFailedLoginTracking checks that authSha always asks an account with
+// FAILED_LOGIN_ATTEMPTS for the full authentication. Its reply to the scramble would
+// otherwise tell whether a guessed password is right before the guess is counted.
+func TestAuthShaFailedLoginTracking(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("CREATE USER sha2track IDENTIFIED WITH caching_sha2_password BY 'secret' FAILED_LOGIN_ATTEMPTS 2 PASSWORD_LOCK_TIME 1")
+	salt := []byte("12345678901234567890")
+
+	cfg := serverutil.NewTestConfig()
+	cfg.Port, cfg.Status.StatusPort = 0, 0
+	cfg.Status.ReportStatus = false
+	srv, err := NewServer(cfg, NewTiDBDriver(store))
+	require.NoError(t, err)
+	defer srv.Close()
+
+	login := func(authData []byte) error {
+		se, err := session.CreateSession4Test(store)
+		require.NoError(t, err)
+		defer se.Close()
+		return se.Auth(&auth.UserIdentity{Username: "sha2track", Hostname: "localhost"}, authData, salt, nil)
+	}
+	scramble := auth.CachingSha2Scramble("secret", salt)
+	// exchange sends the scramble of the right password as the handshake response and
+	// continuation after fastAuthFail. It returns what authSha passes on to Auth.
+	exchange := func(continuation []byte) []byte {
+		var input, output bytes.Buffer
+		input.Write(append([]byte{byte(len(continuation)), 0, 0, 1}, continuation...))
+		brc := serverutil.NewBufferedReadConn(&testutil.BytesConn{Buffer: input})
+		pkt := packetio.New(brc)
+		pkt.SetBufWriter(bufio.NewWriter(&output))
+		cc := &clientConn{
+			connectionID: 1,
+			salt:         salt,
+			server:       srv,
+			pkt:          pkt,
+			bufReadConn:  brc,
+			collation:    mysql.DefaultCollationID,
+			peerHost:     "localhost",
+			alloc:        arena.NewAllocator(512),
+			chunkAlloc:   chunk.NewAllocator(),
+			capability:   mysql.ClientProtocol41,
+			user:         "sha2track",
+		}
+		se, err := session.CreateSession4Test(store)
+		require.NoError(t, err)
+		defer se.Close()
+		cc.SetCtx(&TiDBContext{Session: se, stmts: make(map[int]*TiDBStatement)})
+		authData, err := cc.authSha(context.Background(), handshake.Response41{
+			Capability: mysql.ClientProtocol41 | mysql.ClientPluginAuth,
+			AuthPlugin: mysql.AuthCachingSha2Password,
+			Auth:       scramble,
+		})
+		require.NoError(t, err)
+		require.Equal(t, []byte{2, 0, 0, 0, 1, 4}, output.Bytes())
+		return authData
+	}
+
+	// A full authentication does not make the next one fast.
+	require.NoError(t, login([]byte("secret")))
+	require.Equal(t, []byte("secret"), exchange([]byte("secret\x00")))
+	require.NoError(t, login([]byte("secret")))
+
+	// A scramble is never accepted, so one sent in place of the password is checked as a
+	// password and counted as a failed login.
+	require.Equal(t, scramble, exchange(scramble))
+	require.ErrorContains(t, login(scramble), "Access denied")
+	require.Error(t, login(scramble))
+	require.ErrorContains(t, login([]byte("secret")), "Account is blocked")
 }
 
 func TestProcessInfoForExecuteCommand(t *testing.T) {

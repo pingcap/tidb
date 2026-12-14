@@ -819,65 +819,33 @@ func (cc *clientConn) authSha(ctx context.Context, resp handshake.Response41) ([
 	data, err := cc.readPacket()
 	if err != nil {
 		logutil.Logger(ctx).Warn("authSha packet read failed", zap.Error(err))
-		// Like MySQL, count an authentication the client abandons here as a failed login.
-		// Otherwise fastAuthOk and fastAuthFail would tell a client whether a guessed
-		// password is right without FAILED_LOGIN_ATTEMPTS ever seeing the guess.
-		_ = cc.trackFailedLogin(ctx, "the client abandoned the full authentication")
 		return nil, err
 	}
 	password := bytes.Trim(data, "\x00")
-	// A scramble is only accepted as the handshake response. One sent in place of the
-	// password is refused like a wrong password, so that fastAuthFail is always followed
-	// by a check of the password itself.
+	// A scramble is only expected as the handshake response, so one sent in place of the
+	// password is refused like a wrong password.
 	if len(password) == sha256.Size && cc.cachingSha2FastAuth(ctx, password) {
-		if err := cc.trackFailedLogin(ctx, "a scramble was sent in place of the password"); err != nil {
-			return nil, err
-		}
 		return nil, servererr.ErrAccessDenied.FastGenByArgs(cc.user, cc.peerHost, "YES")
 	}
 	return password, nil
 }
 
-// trackFailedLogin counts a failed login for the user that is being authenticated. It
-// returns the error Session.Auth returns after counting one, such as the account being
-// locked now. At the connection limit nothing is counted, as for a wrong password there.
-func (cc *clientConn) trackFailedLogin(ctx context.Context, reason string) error {
-	tctx, identity := cc.authIdentity()
-	if tctx == nil || cc.checkUserConnectionCount(identity.Hostname) != nil {
-		return nil
-	}
-	err := tctx.TrackFailedLogin(ctx, identity)
-	logutil.Logger(ctx).Info("caching_sha2_password authentication failed",
-		zap.String("reason", reason), zap.String("user", identity.Username), zap.String("host", identity.Hostname),
-		zap.NamedError("failedLoginTracking", err))
-	return err
-}
-
-// authIdentity returns the session and the identity of the user that is being authenticated.
-func (cc *clientConn) authIdentity() (*TiDBContext, *auth.UserIdentity) {
+// cachingSha2FastAuth reports whether the scramble can be accepted without a full authentication.
+func (cc *clientConn) cachingSha2FastAuth(ctx context.Context, scramble []byte) bool {
 	tctx := cc.getCtx()
 	if tctx == nil {
-		return nil, nil
+		return false
 	}
 	host, _, err := cc.PeerHost("YES", false)
 	if err != nil {
-		return nil, nil
-	}
-	return tctx, &auth.UserIdentity{Username: cc.user, Hostname: host}
-}
-
-// cachingSha2FastAuth reports whether the scramble can be accepted without a full authentication.
-func (cc *clientConn) cachingSha2FastAuth(ctx context.Context, scramble []byte) bool {
-	tctx, identity := cc.authIdentity()
-	if tctx == nil {
 		return false
 	}
 	// At the connection limit the login is refused before the password is checked, so
-	// answer like a cache miss, as VerifyCachingSha2FastAuth does for a locked account.
-	if cc.checkUserConnectionCount(identity.Hostname) != nil {
+	// answer like a cache miss, as VerifyCachingSha2FastAuth does for an unmet TLS requirement.
+	if cc.checkUserConnectionCount(host) != nil {
 		return false
 	}
-	return tctx.VerifyCachingSha2FastAuth(ctx, identity, cc.salt, scramble)
+	return tctx.VerifyCachingSha2FastAuth(ctx, &auth.UserIdentity{Username: cc.user, Hostname: host}, cc.salt, scramble)
 }
 
 // authSM3 implements the tidb_sm3_password specific part of the protocol.

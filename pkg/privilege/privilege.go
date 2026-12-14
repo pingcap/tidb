@@ -123,7 +123,8 @@ type Manager interface {
 
 	// VerifyCachingSha2FastAuth checks the caching_sha2_password scramble against the digest
 	// cached by an earlier full authentication of authUser@authHost. It reports false where
-	// ConnectionVerification would refuse the login before it looks at the password.
+	// ConnectionVerification would refuse the login before it looks at the password, and
+	// for accounts with failed-login tracking, which always use the full authentication.
 	// Requires exact match on user name and host name.
 	VerifyCachingSha2FastAuth(ctx context.Context, authUser, authHost string, salt, scramble []byte, sessionVars *variable.SessionVars) bool
 
