@@ -40,6 +40,7 @@ use tidb_hack::GoToLower;
 
 /// A statement's privilege checks ([`StmtCtxSession::statement_privilege_checks`]).
 /// `None` is a session that enforces no privileges (Go's nil manager).
+#[derive(Clone)]
 pub struct StatementPrivilegeChecks {
     /// Go `privilege.HasExplicitReplicaWriterAdmin` /
     /// `CanWriteReadOnlySchema` for this session (bf712cf67f6).
@@ -1844,8 +1845,11 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         // The session collector may outlive a toggle, so its presence alone
         // must not decide whether this statement reports index usage.
         let collect_execution_info = self.session_vars().enable_collect_execution_info();
-        let runtime_stats_coll = collect_execution_info
-            .then(|| Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None)));
+        let runtime_stats_coll = collect_execution_info.then(|| {
+            self.session_vars()
+                .get_or_init_cached_stmt_ctx(tidb_sessionctx::CachedStmtCtx::new)
+                .runtime_stats_coll()
+        });
         let runtime_stats_source: Option<
             Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>,
         > = runtime_stats_coll.clone().map(|coll| {

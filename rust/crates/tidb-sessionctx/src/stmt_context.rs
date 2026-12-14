@@ -604,6 +604,9 @@ impl Default for CachedStmtCtxSlots {
 struct CachedStmtCtxPool {
     ref_count: ReferenceCount,
     slots: Mutex<CachedStmtCtxSlots>,
+    /// Go `StatementContext.cache.RuntimeStatsColl`: the collection the last
+    /// statement took, reused once nothing else holds it.
+    runtime_stats: Mutex<Option<Arc<tidb_execdetails::runtime_stats::RuntimeStatsColl>>>,
 }
 
 impl CachedStmtCtxPool {
@@ -640,6 +643,24 @@ impl CachedStmtCtx {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Go `execdetails.NewRuntimeStatsColl(sc.RuntimeStatsColl)` in
+    /// `ResetContextOfStmt`: the previous statement's collection, cleared,
+    /// when no one holds it any more (a process-list row or `EXPLAIN FOR
+    /// CONNECTION` keeps the one it shows), else a new one.
+    #[must_use]
+    pub fn runtime_stats_coll(&self) -> Arc<tidb_execdetails::runtime_stats::RuntimeStatsColl> {
+        let mut kept = self.pool.runtime_stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let coll = match kept.take() {
+            Some(previous) if Arc::strong_count(&previous) == 1 && Arc::weak_count(&previous) == 0 => {
+                previous.reset();
+                previous
+            }
+            _ => Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None)),
+        };
+        *kept = Some(Arc::clone(&coll));
+        coll
     }
 
     /// Go `SessionVars.RefCountOfStmtCtx`, allowing observers to block reuse
@@ -9368,6 +9389,26 @@ fn sequence_error(error: tidb_terror::TerrorError) -> tidb_exprctx::EvalError {
 
 #[cfg(test)]
 mod tests {
+    /// Go `NewRuntimeStatsColl(sc.RuntimeStatsColl)`: the next statement
+    /// takes the previous collection back, cleared, once nothing else holds
+    /// it; one still held (a process-list row shows it) is left alone.
+    #[test]
+    fn the_runtime_stats_collection_is_reused_once_released() {
+        let cache = CachedStmtCtx::new();
+        let first = cache.runtime_stats_coll();
+        drop(first.get_basic_runtime_stats(7, true));
+        assert!(first.exists_root_stats(7));
+        let first_ptr = Arc::as_ptr(&first);
+        drop(first);
+        let second = cache.runtime_stats_coll();
+        assert_eq!(Arc::as_ptr(&second), first_ptr, "a released collection is reused");
+        assert!(!second.exists_root_stats(7), "and cleared");
+        let held = Arc::clone(&second);
+        drop(second);
+        let third = cache.runtime_stats_coll();
+        assert_ne!(Arc::as_ptr(&third), Arc::as_ptr(&held), "a held collection is not reset");
+    }
+
     /// Go `ExecStmt.Exec`: `DeriveChecker` over the statement's group and
     /// plan digest, then `BeforeExecutor`; a switch group becomes the
     /// statement's `ResourceGroupName`, a quarantine fails the statement.

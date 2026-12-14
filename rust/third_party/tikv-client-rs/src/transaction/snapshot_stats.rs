@@ -826,9 +826,9 @@ impl RpcInterceptor for SnapshotRuntimeStatsInterceptor {
         let command = snapshot_rpc_command(request);
         let stats = Arc::clone(&self.stats);
         Box::pin(async move {
-            let started = Instant::now();
+            let started = command.map(|_| crate::util::monotonic::Instant::now());
             let result = next().await;
-            if let Some(command) = command {
+            if let (Some(command), Some(started)) = (command, started) {
                 stats.record_rpc(command, started.elapsed());
             }
             if let Ok(response) = &result {

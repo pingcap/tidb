@@ -1010,21 +1010,17 @@ pub struct Session {
     /// which is why every check through it falls back to the pre-existing
     /// bit above rather than treating an absent registry as "no privilege".
     privileges: Option<tidb_privilege::PrivilegeRegistry>,
-    /// Go `UserPrivileges.extensionAccessCheckFuncs`, bound with the
-    /// privilege manager ([`Session::attach_privileges`]).
-    extension_access_check_funcs: Vec<tidb_extension::AccessCheckFunc>,
+    /// Go `UserPrivileges`' extension access checks and auth-plugin
+    /// verification, the read-only bypass, and the statement privilege
+    /// checks built over them ([`identity::PrivilegeExtras`]).
+    privilege_extras: identity::PrivilegeExtras,
     session_extensions: tidb_extension::SessionExtensions,
     extension_statement: Option<extension::StatementFacts>,
-    auth_plugin_verification: Option<tidb_privilege::AuthPluginVerification>,
     /// Go's process-wide `privileges.SkipWithGrant` admission copied onto
     /// this connection by the front end. The registry remains attached for
     /// account/role storage, while authorization readers treat the session
     /// as unrestricted.
     privilege_bypassed: bool,
-    /// Go `ctx.Value(schemaReadOnlyBypassKey{})` (bf712cf67f6): the
-    /// databases a trusted internal operation may write while read-only
-    /// (`WithInternalSchemaReadOnlyBypass`).
-    pub(crate) schema_read_only_bypass: Vec<String>,
     /// Go `InfoSyncer().GetSessionManager()` for a session with no process
     /// entry of its own (internal work): the node's process registry, which
     /// `TIDB_TRX` reads in its place.
@@ -1356,12 +1352,10 @@ impl Session {
             process: None,
             has_process_priv: false,
             privileges: None,
-            extension_access_check_funcs: Vec::new(),
+            privilege_extras: identity::PrivilegeExtras::default(),
             session_extensions: tidb_extension::SessionExtensions::default(),
             extension_statement: None,
-            auth_plugin_verification: None,
             privilege_bypassed: false,
-            schema_read_only_bypass: Vec::new(),
             domain_process_registry: None,
             prepared_statements: prepared_statements::PreparedStore::default(),
             protocol_session_states: Default::default(),
@@ -3685,7 +3679,7 @@ impl Session {
         Option<crate::txn_manager::CachedTableRenewLease>,
         tidb_store_driver_error::sql_query_error::SqlQueryError,
     > {
-        let now = std::time::Instant::now();
+        let now = tidb_goruntime::time::Instant::now();
         let renew = crate::txn_manager::CachedTableRenewLease::start(&self.txn_cached_tables)?;
         if renew.is_some() {
             self.wait_lock_lease_time += now.elapsed();

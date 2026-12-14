@@ -1,10 +1,14 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-//! Go's runtime timers for the client's microsecond waits. Tokio's timer
-//! wheel ticks once per millisecond, so a 100µs `tokio::time::sleep` (the
-//! `BatchPolicyStandard` wait of `fetchMorePendingRequests`) sleeps a whole
-//! tick. Go's timers fire at their deadline; one thread holding a deadline
-//! heap stands in for them.
+//! Go's runtime timers for the client's microsecond waits and per-request
+//! deadlines. Tokio's timer wheel ticks once per millisecond, so a 100µs
+//! `tokio::time::sleep` (the `BatchPolicyStandard` wait of
+//! `fetchMorePendingRequests`) sleeps a whole tick, and a timer armed as the
+//! wheel's earliest wakes the runtime's driver (a kernel call) even while it
+//! runs, which a per-request timeout armed between idle periods always is.
+//! Go's timers fire at their deadline and arming one is a heap push; one
+//! thread holding a deadline heap stands in for them: arming wakes it only
+//! when it sleeps past the new deadline.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -17,6 +21,8 @@ use crate::util::monotonic::Instant;
 /// One armed timer: its waker until it fires or its sleep is dropped.
 struct Slot {
     waker: Mutex<Option<Waker>>,
+    /// Stopped before it fired (Go `Timer.Stop`): its heap entry is dead.
+    stopped: std::sync::atomic::AtomicBool,
 }
 
 struct Armed {
@@ -53,7 +59,13 @@ struct Heap {
 struct Timers {
     heap: Mutex<Heap>,
     wake: Condvar,
+    /// Heap entries of stopped timers (Go `p.deletedTimers`).
+    stopped: std::sync::atomic::AtomicUsize,
 }
+
+/// Go `adjusttimers`' threshold: dead entries are swept once they are a
+/// quarter of the heap (and not merely a few).
+const SWEEP_MIN: usize = 1024;
 
 fn timers() -> &'static Timers {
     static TIMERS: OnceLock<&'static Timers> = OnceLock::new();
@@ -61,6 +73,7 @@ fn timers() -> &'static Timers {
         let timers: &'static Timers = Box::leak(Box::new(Timers {
             heap: Mutex::new(Heap::default()),
             wake: Condvar::new(),
+            stopped: std::sync::atomic::AtomicUsize::new(0),
         }));
         std::thread::Builder::new()
             .name("go-timers".to_owned())
@@ -77,6 +90,10 @@ impl Timers {
             let now = Instant::now();
             while heap.armed.peek().is_some_and(|top| top.0.deadline <= now) {
                 let Reverse(fired) = heap.armed.pop().expect("peeked");
+                if fired.slot.stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                    self.forget_stopped(1);
+                    continue;
+                }
                 let waker = fired.slot.waker.lock().unwrap_or_else(|e| e.into_inner()).take();
                 if let Some(waker) = waker {
                     waker.wake();
@@ -101,12 +118,50 @@ impl Timers {
         heap.seq += 1;
         let seq = heap.seq;
         heap.armed.push(Reverse(Armed { deadline, seq, slot }));
+        let stopped = self.stopped.load(std::sync::atomic::Ordering::Relaxed);
+        if stopped >= SWEEP_MIN && stopped * 4 >= heap.armed.len() {
+            let before = heap.armed.len();
+            heap.armed
+                .retain(|armed| !armed.0.slot.stopped.load(std::sync::atomic::Ordering::Relaxed));
+            self.forget_stopped(before - heap.armed.len());
+        }
         // The thread needs waking only to sleep less.
         if heap.sleeping_until.is_none_or(|until| deadline < until) {
             heap.sleeping_until = Some(deadline);
             self.wake.notify_one();
         }
     }
+}
+
+impl Timers {
+    fn forget_stopped(&self, count: usize) {
+        let _ = self.stopped.fetch_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |stopped| Some(stopped.saturating_sub(count)),
+        );
+    }
+}
+
+/// The number of entries in the timer heap, live and dead.
+#[cfg(test)]
+fn armed_len() -> usize {
+    timers().heap.lock().unwrap_or_else(|e| e.into_inner()).armed.len()
+}
+
+/// Go's `select` on a result and `time.NewTimer(deadline).C`: `future`'s
+/// output, or `None` once `deadline` passes first. The timer is stopped as
+/// the result arrives.
+pub async fn timeout_at<F: Future>(deadline: Instant, future: F) -> Option<F::Output> {
+    let mut future = std::pin::pin!(future);
+    let mut sleep = std::pin::pin!(sleep_until(deadline));
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(output) = future.as_mut().poll(cx) {
+            return Poll::Ready(Some(output));
+        }
+        sleep.as_mut().poll(cx).map(|()| None)
+    })
+    .await
 }
 
 /// Go `time.NewTimer(d).C` received once: ready at `deadline`.
@@ -140,6 +195,7 @@ impl Future for Sleep {
             None => {
                 let slot = Arc::new(Slot {
                     waker: Mutex::new(Some(cx.waker().clone())),
+                    stopped: std::sync::atomic::AtomicBool::new(false),
                 });
                 timers().arm(self.deadline, Arc::clone(&slot));
                 self.slot = Some(slot);
@@ -150,11 +206,14 @@ impl Future for Sleep {
 }
 
 impl Drop for Sleep {
-    // Go `Timer.Stop`: a stopped timer wakes nobody; its heap entry expires
-    // unseen.
+    // Go `Timer.Stop`: a stopped timer wakes nobody; its heap entry is
+    // dead, swept once dead entries are a quarter of the heap.
     fn drop(&mut self) {
         if let Some(slot) = &self.slot {
-            slot.waker.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if slot.waker.lock().unwrap_or_else(|e| e.into_inner()).take().is_some() {
+                slot.stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+                timers().stopped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
 }
@@ -196,5 +255,31 @@ mod tests {
             late.await;
             assert!(start.elapsed() >= Duration::from_millis(20));
         });
+    }
+
+    /// Stopped timers do not pile up: a stream of per-request timeouts that
+    /// all complete leaves a heap bounded by the sweep threshold, not one
+    /// entry per request (Go's timers are deleted on Stop).
+    #[test]
+    fn stopped_timers_are_swept_from_the_heap() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        runtime.block_on(async {
+            for _ in 0..20_000 {
+                let deadline = Instant::now() + Duration::from_secs(600);
+                assert_eq!(timeout_at(deadline, futures::future::ready(7)).await, Some(7));
+                let mut pending = Box::pin(timeout_at(deadline, futures::future::pending::<()>()));
+                assert!(futures::poll!(pending.as_mut()).is_pending());
+            }
+        });
+        assert!(armed_len() < 4 * SWEEP_MIN, "{} entries", armed_len());
+    }
+
+    #[test]
+    fn timeout_at_ends_at_the_deadline() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let started = Instant::now();
+        let output = runtime.block_on(timeout_at(started + Duration::from_millis(5), futures::future::pending::<()>()));
+        assert_eq!(output, None);
+        assert!(started.elapsed() >= Duration::from_millis(5));
     }
 }

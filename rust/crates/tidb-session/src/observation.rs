@@ -674,9 +674,9 @@ impl Session {
     }
 
     /// Go `vars.User.String()` for Top RU: `user@host`, empty with no user.
+    /// The session keeps the identity as that text already.
     fn top_ru_user(&self) -> String {
-        self.current_identity()
-            .map_or_else(String::new, |(user, host)| format!("{user}@{host}"))
+        self.vars.current_user.as_deref().filter(|identity| identity.contains('@')).map(str::to_owned).unwrap_or_default()
     }
 
     /// The session's statement ctx values, shared with the transactions and

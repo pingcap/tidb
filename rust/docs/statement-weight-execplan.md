@@ -128,6 +128,22 @@ them at high load.
   per-worker private pools. 64 threads: tidb CPU 99.8 -> 93.2 us/q
   (point_select), 133.4 -> 127.9 (read_only); read_only TPS +4.3%.
 
+- [x] M6 (2026-12-14): thread wakes on the statement path. Placement spreads
+  connections over workers (packed four per worker, 16 connections ran on
+  4 workers). A goroutine fed from every worker once per statement (the
+  usage collector's merge loop) defers remote wakes to its next turn or
+  sysmon. A descriptor keeps its deadline timer armed between waits; the
+  client's per-RPC timeouts are Go timers (`go::timer`, now with Stop), so
+  tokio's wheel never wakes its own driver for them. 16 threads: kevent
+  20.6 -> 16.1 us/q.
+- [ ] M7 StmtContext lifecycle (~15 us/q of the connection's 61 at 16
+  threads): reused `RuntimeStatsColl` (Go `NewRuntimeStatsColl(reuse)`) and
+  privilege checks kept while their inputs are unchanged (done); next:
+  in-place reset in `CachedStmtCtx::acquire` (Go `StmtCtx.Reset`), shared
+  statement strings (`Arc<str>`) from the prepared statement through the
+  observation, summary and process info, the per-statement observer
+  closures, the process-list plan copy.
+
 ## Decision Log
 
 - 2026-12-14: M5 homes the shared pool on a goroutine worker instead of the

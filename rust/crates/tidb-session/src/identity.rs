@@ -37,13 +37,14 @@ impl Session {
     /// Go `authenticateWithPlugin`: retain authorization callbacks only after a successful login.
     pub fn set_auth_plugin(&mut self, name: &str) {
         self.vars.auth_plugin = name.to_owned();
-        self.auth_plugin_verification = tidb_extension::get_extensions()
+        let auth_plugin = tidb_extension::get_extensions()
             .expect("extensions setup before authentication")
             .and_then(|es| es.get_auth_plugins().remove(name))
             .map(|plugin| tidb_privilege::AuthPluginVerification {
                 plugin,
                 conn_state: self.vars.tls_connection_state.clone(),
             });
+        self.privilege_extras.set_auth_plugin(auth_plugin);
     }
 
     /// Checks one already-resolved table name without rebuilding an AST path.
@@ -133,8 +134,8 @@ impl Session {
             registry,
             user,
             host,
-            &self.extension_access_check_funcs,
-            self.auth_plugin_verification.as_ref(),
+            &self.privilege_extras.access_checks,
+            self.privilege_extras.auth_plugin.as_ref(),
             self.active_roles(),
             database,
             table,
@@ -175,7 +176,7 @@ impl Session {
     #[must_use]
     pub fn can_write_read_only_schema(&self, database: &str) -> bool {
         self.has_explicit_replica_writer_admin()
-            || self.schema_read_only_bypass.iter().any(|target| target == database)
+            || self.privilege_extras.schema_read_only_bypass.iter().any(|target| target == database)
     }
 
     /// What this statement's privilege checks read of the session, built
@@ -190,23 +191,53 @@ impl Session {
             user: user.to_owned(),
             host: host.to_owned(),
             roles: self.active_roles().to_vec(),
-            access_checks: self.extension_access_check_funcs.clone(),
-            auth_plugin: self.auth_plugin_verification.clone(),
+            access_checks: self.privilege_extras.access_checks.clone(),
+            auth_plugin: self.privilege_extras.auth_plugin.clone(),
         }))
     }
 
     /// The statement context's privilege checks, over one
     /// [`StatementAccount`]. A bypassed session enforces none of them but the
     /// read-only-schema check, which reports it as an admin.
+    ///
+    /// Go's `StmtCtx` reaches the session's privilege manager; here the
+    /// checks are closures over a snapshot of its inputs, so the session
+    /// keeps the last statement's and hands them out again while every input
+    /// they captured is unchanged: the identity, the registry handle (whose
+    /// tables they read live), the active roles and the bypass flag, plus the
+    /// [`PrivilegeExtras`] fields, whose setters drop them.
     pub(crate) fn statement_privilege_checks(&self) -> tidb_executor::stmt_ctx_build::StatementPrivilegeChecks {
+        let identity = self.vars.current_user.as_deref();
+        let roles = self.active_roles();
+        let mut cached = self.privilege_extras.checks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = cached.as_ref().filter(|cached| {
+            cached.identity.as_deref() == identity
+                && cached.bypassed == self.privilege_bypassed
+                && cached.roles == roles
+                && match (&cached.registry, &self.privileges) {
+                    (Some(kept), Some(current)) => kept.same_tables(current),
+                    (None, None) => true,
+                    _ => false,
+                }
+        }) {
+            return cached.checks.clone();
+        }
         let account = self.statement_account();
         let enforced = account.as_ref().filter(|_| !self.privilege_bypassed);
-        tidb_executor::stmt_ctx_build::StatementPrivilegeChecks {
+        let checks = tidb_executor::stmt_ctx_build::StatementPrivilegeChecks {
             schema_read_only_write: self.schema_read_only_write_check_over(account.clone()),
             dynamic: enforced.map(dynamic_privilege_check_over),
             view_definer: enforced.map(view_definer_privilege_check_over),
             session: enforced.map(session_privilege_check_over),
-        }
+        };
+        *cached = Some(CachedPrivilegeChecks {
+            identity: identity.map(str::to_owned),
+            registry: self.privileges.clone(),
+            roles: roles.to_vec(),
+            bypassed: self.privilege_bypassed,
+            checks: checks.clone(),
+        });
+        checks
     }
 
     /// An owned [`Self::has_explicit_replica_writer_admin`] (asked with
@@ -221,7 +252,7 @@ impl Session {
         &self,
         account: Option<Arc<StatementAccount>>,
     ) -> Option<tidb_sessionctx::SchemaReadOnlyWriteCheck> {
-        let bypass = self.schema_read_only_bypass.clone();
+        let bypass = self.privilege_extras.schema_read_only_bypass.clone();
         if account.is_none() && bypass.is_empty() {
             return None;
         }
@@ -286,8 +317,8 @@ impl Session {
             registry,
             user,
             host,
-            &self.extension_access_check_funcs,
-            self.auth_plugin_verification.as_ref(),
+            &self.privilege_extras.access_checks,
+            self.privilege_extras.auth_plugin.as_ref(),
             self.active_roles(),
             database,
             table,
@@ -386,7 +417,7 @@ impl Session {
             user,
             host,
             self.active_roles(),
-            self.auth_plugin_verification.as_ref(),
+            self.privilege_extras.auth_plugin.as_ref(),
             name,
             with_grant,
         )
@@ -1015,8 +1046,8 @@ impl Session {
                 self.active_roles().to_vec(),
             )
         });
-        let access_checks = self.extension_access_check_funcs.clone();
-        let auth_plugin = self.auth_plugin_verification.clone();
+        let access_checks = self.privilege_extras.access_checks.clone();
+        let auth_plugin = self.privilege_extras.auth_plugin.clone();
         let phases = self
             .statement_observation
             .as_ref()
@@ -1381,10 +1412,12 @@ impl Session {
     pub fn attach_privileges(&mut self, registry: tidb_privilege::PrivilegeRegistry) {
         // Go `CreateSession`: `privileges.NewUserPrivileges(handle,
         // extension.GetExtensions())` keeps the extensions' access checks.
-        self.extension_access_check_funcs = tidb_extension::get_extensions()
-            .expect("the extensions are set up before a session binds its privilege manager")
-            .map(|extensions| extensions.get_access_check_funcs())
-            .unwrap_or_default();
+        self.privilege_extras.set_access_checks(
+            tidb_extension::get_extensions()
+                .expect("the extensions are set up before a session binds its privilege manager")
+                .map(|extensions| extensions.get_access_check_funcs())
+                .unwrap_or_default(),
+        );
         // A session on the store reads its domain's privilege cache, as a Go
         // session does; a private registry would hide every account
         // statement the node persists from this session.
@@ -1961,6 +1994,45 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
 
 /// What a statement's privilege checks read of its session
 /// ([`Session::statement_privilege_checks`]).
+/// Go `UserPrivileges`' inputs beyond the registry and the identity, and
+/// the statement privilege checks last built over them
+/// ([`Session::statement_privilege_checks`]).
+#[derive(Default)]
+pub(crate) struct PrivilegeExtras {
+    /// Go `UserPrivileges.extensionAccessCheckFuncs`, bound with the
+    /// privilege manager ([`Session::attach_privileges`]).
+    pub(crate) access_checks: Vec<tidb_extension::AccessCheckFunc>,
+    /// Go `authPluginRequestVerification`'s plugin, kept after a successful
+    /// plugin login.
+    pub(crate) auth_plugin: Option<tidb_privilege::AuthPluginVerification>,
+    /// Go `ctx.Value(schemaReadOnlyBypassKey{})` (bf712cf67f6): the
+    /// databases a trusted internal operation may write while read-only
+    /// (`WithInternalSchemaReadOnlyBypass`).
+    pub(crate) schema_read_only_bypass: Vec<String>,
+    checks: tidb_goruntime::sync::Mutex<Option<CachedPrivilegeChecks>>,
+}
+
+impl PrivilegeExtras {
+    pub(crate) fn set_access_checks(&mut self, checks: Vec<tidb_extension::AccessCheckFunc>) {
+        self.access_checks = checks;
+        *self.checks.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    pub(crate) fn set_auth_plugin(&mut self, plugin: Option<tidb_privilege::AuthPluginVerification>) {
+        self.auth_plugin = plugin;
+        *self.checks.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
+/// The statement privilege checks and the session inputs they captured.
+struct CachedPrivilegeChecks {
+    identity: Option<String>,
+    registry: Option<tidb_privilege::PrivilegeRegistry>,
+    roles: Vec<tidb_privilege::Account>,
+    bypassed: bool,
+    checks: tidb_executor::stmt_ctx_build::StatementPrivilegeChecks,
+}
+
 pub(crate) struct StatementAccount {
     registry: tidb_privilege::PrivilegeRegistry,
     user: String,

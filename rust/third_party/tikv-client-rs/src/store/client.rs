@@ -2142,11 +2142,14 @@ impl KvRpcClient {
         });
         if let Some((worker, submit_result)) = batch_submit {
             let timeout = timeout.unwrap_or(self.timeout);
-            let deadline = tokio::time::Instant::now() + timeout;
+            // client-go `sendBatchRequest`'s `time.NewTimer(timeout)`: a Go
+            // timer, not the runtime's wheel (see `go::timer`).
+            let deadline = started_at + timeout;
             let mut submission = match submit_result {
                 Ok(submission) => submission,
                 Err((entry, submission)) => {
-                    match Box::pin(worker.submit_entry_until(entry, submission, deadline)).await {
+                    let wait_until = tokio::time::Instant::now() + deadline.saturating_duration_since(crate::util::monotonic::Instant::now());
+                    match Box::pin(worker.submit_entry_until(entry, submission, wait_until)).await {
                         Ok(submission) => submission,
                         Err(error) => {
                             store_metrics
@@ -2157,8 +2160,8 @@ impl KvRpcClient {
                     }
                 }
             };
-            let response = match tokio::time::timeout_at(deadline, submission.recv()).await {
-                Err(_) => {
+            let response = match crate::go::timer::timeout_at(deadline, submission.recv()).await {
+                None => {
                     submission.cancellation.cancel();
                     let error = crate::Error::GrpcAPI(tonic::Status::deadline_exceeded(
                         submission.timeout_reason(timeout, crate::util::monotonic::Instant::now()),
@@ -2166,7 +2169,7 @@ impl KvRpcClient {
                     submission.complete_with_error(&error);
                     Err(error)
                 }
-                Ok(Err(_)) => {
+                Some(Err(_)) => {
                     submission.cancellation.cancel();
                     let error = crate::Error::StringError(
                         "BatchCommands worker stopped before responding".to_owned(),
@@ -2174,7 +2177,7 @@ impl KvRpcClient {
                     submission.complete_with_error(&error);
                     Err(error)
                 }
-                Ok(Ok(result)) => result,
+                Some(Ok(result)) => result,
             }
             .map_err(|error| self.wrap_connection_error(error));
             return match response {

@@ -279,6 +279,12 @@ impl Default for PrivilegeRegistry {
 }
 
 impl PrivilegeRegistry {
+    /// Whether `other` is a handle on the same tables (a clone of this one).
+    #[must_use]
+    pub fn same_tables(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// Whether `other` is a handle to this same table (both clones of one
     /// registry), not merely an equal one.
     #[must_use]

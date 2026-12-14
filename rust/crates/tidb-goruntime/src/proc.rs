@@ -611,13 +611,19 @@ pub fn worker_reactor() -> Option<tokio::runtime::Handle> {
 pub struct Fd {
     raw: std::os::fd::RawFd,
     registration: OnceLock<tokio::io::unix::AsyncFd<std::os::fd::RawFd>>,
+    /// The read and write deadline timers (Go `pollDesc.rt`/`wt`), kept
+    /// armed between waits and reset for the next: a timer armed afresh on
+    /// an empty wheel makes tokio wake its own driver (a `kevent` while the
+    /// worker runs, and a spurious wake at its next park), where moving an
+    /// armed one to a later deadline touches nothing.
+    deadline_timers: [Mutex<Option<Pin<Box<tokio::time::Sleep>>>>; 2],
 }
 
 impl Fd {
     /// An entry for `raw`, registered on first wait.
     #[must_use]
     pub fn new(raw: std::os::fd::RawFd) -> Self {
-        Self { raw, registration: OnceLock::new() }
+        Self { raw, registration: OnceLock::new(), deadline_timers: [Mutex::new(None), Mutex::new(None)] }
     }
 
     fn registration(&self) -> std::io::Result<&tokio::io::unix::AsyncFd<std::os::fd::RawFd>> {
@@ -658,6 +664,7 @@ impl Fd {
             let _entered = handle.enter();
             self.registration()?
         };
+        let timer_slot = &self.deadline_timers[usize::from(matches!(interest, Interest::Write))];
         let interest = match interest {
             Interest::Read => tokio::io::Interest::READABLE,
             Interest::Write => tokio::io::Interest::WRITABLE,
@@ -672,9 +679,18 @@ impl Fd {
                     }
                 }
             };
+            let mut timer = deadline.map(|deadline| {
+                match timer_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+                    Some(mut timer) => {
+                        timer.as_mut().reset(deadline.into());
+                        timer
+                    }
+                    None => Box::pin(tokio::time::sleep_until(deadline.into())),
+                }
+            });
             let expired = async {
-                match deadline {
-                    Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                match timer.as_mut() {
+                    Some(timer) => timer.as_mut().await,
                     None => std::future::pending().await,
                 }
             };
@@ -684,12 +700,16 @@ impl Fd {
                     None => std::future::pending().await,
                 }
             };
-            tokio::select! {
+            let result = tokio::select! {
                 biased;
                 result = ready => result,
                 () = interrupted => Err(std::io::ErrorKind::Interrupted.into()),
                 () = expired => Err(std::io::ErrorKind::TimedOut.into()),
+            };
+            if let Some(timer) = timer {
+                *timer_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(timer);
             }
+            result
         })
     }
 }
@@ -1062,6 +1082,9 @@ struct G {
     notified: AtomicBool,
     /// The scheduling class ([`Priority`]); written on the owning thread.
     priority: AtomicU8,
+    /// A wake from another thread does not wake the parked worker
+    /// ([`defer_remote_wakes`]).
+    deferred: AtomicBool,
     shared: Arc<Shared>,
     /// Owner-only.
     task: UnsafeCell<Option<Box<Task>>>,
@@ -1085,6 +1108,7 @@ impl G {
             state: UnsafeCell::new(G_QUEUED),
             notified: AtomicBool::new(false),
             priority: AtomicU8::new(priority),
+            deferred: AtomicBool::new(false),
             shared: Arc::clone(shared),
             task: UnsafeCell::new(Some(Box::new(task))),
             waker: UnsafeCell::new(None),
@@ -1148,7 +1172,11 @@ impl Wake for G {
             _ => false,
         });
         if !local && !self.notified.swap(true, Ordering::AcqRel) {
-            self.shared.inject(Inject::Wake(Arc::clone(self)));
+            if self.deferred.load(Ordering::Relaxed) {
+                self.shared.inject_deferred(Inject::Wake(Arc::clone(self)));
+            } else {
+                self.shared.inject(Inject::Wake(Arc::clone(self)));
+            }
         }
     }
 }
@@ -1164,6 +1192,14 @@ impl Shared {
         self.inject.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_back(entry);
         self.injected.store(true, Ordering::Release);
         self.wake_worker();
+    }
+
+    /// [`Self::inject`] without waking the worker: it runs the entry at its
+    /// next turn, and sysmon wakes a worker that parked with entries
+    /// waiting.
+    fn inject_deferred(&self, entry: Inject) {
+        self.inject.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_back(entry);
+        self.injected.store(true, Ordering::Release);
     }
 
     /// Takes the oldest unstarted goroutine (the owner), or one that waited
@@ -1492,6 +1528,38 @@ pub fn priority() -> Priority {
     }
 }
 
+/// Tests hold sysmon's wake of deferred entries to see that nothing else
+/// wakes the worker.
+#[cfg(test)]
+static HOLD_DEFERRED_WAKES: AtomicBool = AtomicBool::new(false);
+
+fn deferred_wakes_held() -> bool {
+    #[cfg(test)]
+    return HOLD_DEFERRED_WAKES.load(Ordering::Relaxed);
+    #[cfg(not(test))]
+    false
+}
+
+/// Marks the running goroutine's wakes from other threads as deferred: they
+/// queue it on its worker without waking the worker if it is parked; the
+/// worker runs it at its next turn, and sysmon wakes a parked worker within
+/// its period. For a background loop fed once per statement from every
+/// worker (a usage collector's merge loop): Go readies such a goroutine on
+/// the sender's P at no cost, while here it stays on its worker and every
+/// send would wake that thread through the kernel. A no-op off a goroutine.
+pub fn defer_remote_wakes() {
+    let running = running();
+    if running.is_null() {
+        return;
+    }
+    // SAFETY: the running goroutine's state and entry outlive this call.
+    let g = unsafe { (*running).g.get() };
+    if !g.is_null() {
+        // SAFETY: as above.
+        unsafe { &*g }.deferred.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Sets the running goroutine's class (from its next wake on); goroutines
 /// it starts with [`spawn_local`] inherit it. A no-op off a goroutine.
 pub fn set_priority(priority: Priority) {
@@ -1757,6 +1825,10 @@ fn sysmon(workers: &[Arc<Shared>]) {
             // A worker held by one long poll cannot wake a thief for the
             // goroutines queued behind it.
             shared.wake_thief(nanotime());
+            // A deferred wake (`defer_remote_wakes`) waits at most a period.
+            if shared.injected.load(Ordering::Acquire) && !deferred_wakes_held() {
+                shared.wake_worker();
+            }
             let off_cpu = used.is_some_and(|used| u128::from(used) * 10 < wall.as_nanos());
             if same_poll && off_cpu && thread.parking.pending.load(Ordering::SeqCst) {
                 seen.blocked += wall;
@@ -2273,6 +2345,64 @@ mod tests {
         let workers: std::collections::BTreeSet<_> =
             goroutines.into_iter().map(|goroutine| goroutine.join().unwrap()).collect();
         assert_eq!(workers.len(), gomaxprocs().min(8), "{workers:?}");
+    }
+
+    /// A goroutine that defers its remote wakes is not run by a wake from
+    /// another thread while its worker is parked: sysmon runs it within a
+    /// period instead (the wake costs the sender no kernel call).
+    #[test]
+    fn a_deferred_remote_wake_leaves_the_parked_worker_to_sysmon() {
+        let (sent, received) = tokio::sync::oneshot::channel::<()>();
+        let ran = Arc::new(AtomicBool::new(false));
+        let goroutine = {
+            let ran = Arc::clone(&ran);
+            spawn(STACK, move || {
+                defer_remote_wakes();
+                block_on(received).unwrap();
+                ran.store(true, Ordering::SeqCst);
+            })
+            .unwrap()
+        };
+        HOLD_DEFERRED_WAKES.store(true, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(30));
+        sent.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!ran.load(Ordering::SeqCst), "a deferred wake woke the parked worker");
+        HOLD_DEFERRED_WAKES.store(false, Ordering::Relaxed);
+        goroutine.join().unwrap();
+        assert!(ran.load(Ordering::SeqCst));
+    }
+
+    /// A descriptor's deadline timer stays armed between waits (moved to the
+    /// next wait's deadline instead of armed afresh), and a kept timer moved
+    /// earlier still ends its wait.
+    #[test]
+    fn an_fds_deadline_timer_stays_armed_between_waits() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        spawn(STACK, move || {
+            let fd = Fd::new(reader.as_raw_fd());
+            let feeder = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                (&writer).write_all(b"x").unwrap();
+                writer
+            });
+            let mut byte = [0u8; 1];
+            let far = std::time::Instant::now() + Duration::from_secs(3600);
+            let read = fd.wait_io(Interest::Read, Some(far), None, || (&reader).read(&mut byte)).unwrap();
+            assert_eq!(read, 1);
+            assert!(fd.deadline_timers[0].lock().unwrap().is_some(), "the read timer was dropped");
+            let near = std::time::Instant::now() + Duration::from_millis(20);
+            let error = fd.wait_io(Interest::Read, Some(near), None, || (&reader).read(&mut byte)).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+            drop(fd);
+            drop(feeder.join().unwrap());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
     }
 
     /// Goroutines in the same runtime switch on one worker without leaving

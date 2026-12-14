@@ -635,8 +635,7 @@ impl Executor for SqlKillerCheckExec {
     }
 
     fn close(&mut self) -> Result<(), crate::ExecError> {
-        // std's: the trace span below converts it to wall time.
-        let close_started = std::time::Instant::now();
+        let close_started = Instant::now();
         let start = self.runtime_stats.as_ref().map(|_| close_started);
         let result = tidb_driver_error::panic_recovery::recover_executor_panic(|| self.child.close());
         if let (Some(stats), Some(start)) = (&self.runtime_stats, start) {
@@ -649,13 +648,15 @@ impl Executor for SqlKillerCheckExec {
             .as_ref()
             .and_then(|trace| trace.open_span.as_ref())
         {
-            if close_started.elapsed() > Duration::from_millis(1) {
+            let closing = close_started.elapsed();
+            if closing > Duration::from_millis(1) {
                 let tracer = parent.tracer();
+                // The span takes wall time from std's clock.
                 tracer
                     .start_span_child_of_at(
                         "limitExec.Close",
                         parent.context(),
-                        tracer.system_time_of(close_started),
+                        tracer.system_time_of(std::time::Instant::now() - closing),
                     )
                     .finish();
             }
