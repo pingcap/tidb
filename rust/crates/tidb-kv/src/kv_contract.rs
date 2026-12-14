@@ -788,6 +788,21 @@ where
     }
 }
 
+/// Go `resourcegroup.RunawayManager.DeriveChecker`: the checker of one
+/// statement, `None` when its group watches nothing.
+pub trait RunawayCheckerDeriver: Send + Sync {
+    /// Go `DeriveChecker(resourceGroupName, originalSQL, sqlDigest,
+    /// planDigest, startTime)`.
+    fn derive_checker(
+        self: Arc<Self>,
+        resource_group_name: &str,
+        original_sql: &str,
+        sql_digest: &str,
+        plan_digest: &str,
+        start_time: std::time::SystemTime,
+    ) -> Option<Arc<dyn RunawayChecker>>;
+}
+
 /// Go `resourcegroup.RunawayChecker`: checks runaway queries.
 pub trait RunawayChecker: Send + Sync {
     /// Go `BeforeExecutor`: whether the query is in the watch list before

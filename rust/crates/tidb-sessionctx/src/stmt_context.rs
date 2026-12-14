@@ -1103,10 +1103,16 @@ impl std::ops::DerefMut for StmtContext {
 }
 
 /// Go `rm.DeriveChecker(resourceGroupName, originalSQL, sqlDigest,
-/// planDigest, startTime)` with everything but the group and the plan digest
-/// bound by the session when the statement starts.
-pub type RunawayDeriver =
-    Arc<dyn Fn(&str, &str) -> Option<Arc<dyn tidb_kv::RunawayChecker>> + Send + Sync>;
+/// planDigest, startTime)`'s manager and the inputs the session binds when
+/// the statement starts; the group and the plan digest come once it is
+/// planned.
+pub struct RunawayDeriver {
+    pub manager: Arc<dyn tidb_kv::RunawayCheckerDeriver>,
+    /// Go `ExecStmt.OriginText()`.
+    pub original_sql: String,
+    /// Go `SessionVars.StartTime`.
+    pub start_time: std::time::SystemTime,
+}
 
 /// One statement's Go `StmtCtx.RunawayChecker` and the digests it is derived
 /// from, shared by every context of the statement and by its process-list
@@ -7644,7 +7650,15 @@ impl StmtContext {
         let checker = self
             .runaway
             .checker
-            .get_or_init(|| deriver(&self.resource_group_name, plan_digest))
+            .get_or_init(|| {
+                Arc::clone(&deriver.manager).derive_checker(
+                    &self.resource_group_name,
+                    &deriver.original_sql,
+                    &self.runaway.sql_digest,
+                    plan_digest,
+                    deriver.start_time,
+                )
+            })
             .clone();
         let Some(checker) = checker else {
             return Ok(());
@@ -9382,10 +9396,29 @@ mod tests {
         let context = |answer: Result<String, tidb_terror::TerrorError>| {
             let derived = Arc::clone(&derived);
             let answer = tidb_goruntime::sync::Mutex::new(Some(answer));
-            let deriver: RunawayDeriver = Arc::new(move |group: &str, plan_digest: &str| {
-                derived.lock().unwrap().push((group.to_owned(), plan_digest.to_owned()));
-                answer.lock().unwrap().take().map(|answer| Arc::new(Switching(answer)) as Arc<dyn tidb_kv::RunawayChecker>)
-            });
+            struct Deriving {
+                derived: Arc<tidb_goruntime::sync::Mutex<Vec<(String, String)>>>,
+                answer: tidb_goruntime::sync::Mutex<Option<Result<String, tidb_terror::TerrorError>>>,
+            }
+            impl tidb_kv::RunawayCheckerDeriver for Deriving {
+                fn derive_checker(
+                    self: Arc<Self>,
+                    group: &str,
+                    _: &str,
+                    sql_digest: &str,
+                    plan_digest: &str,
+                    _: std::time::SystemTime,
+                ) -> Option<Arc<dyn tidb_kv::RunawayChecker>> {
+                    assert_eq!(sql_digest, "sd");
+                    self.derived.lock().unwrap().push((group.to_owned(), plan_digest.to_owned()));
+                    self.answer.lock().unwrap().take().map(|answer| Arc::new(Switching(answer)) as Arc<dyn tidb_kv::RunawayChecker>)
+                }
+            }
+            let deriver = RunawayDeriver {
+                manager: Arc::new(Deriving { derived, answer }),
+                original_sql: String::new(),
+                start_time: std::time::SystemTime::UNIX_EPOCH,
+            };
             StmtContext::for_query_with_session(
                 StatementMemory::default(),
                 StmtContextSessionState {

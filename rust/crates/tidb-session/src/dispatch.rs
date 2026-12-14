@@ -1204,8 +1204,12 @@ impl Session {
         // Go's `IsAutoCommitTxn && StmtCtx.IsReadOnly` exemption does not
         // apply to locking reads. `SELECT ... FOR UPDATE/FOR SHARE` enters
         // the transaction's related-table map even when autocommit is on.
-        let read_only = matches!(stmt, Stmt::Query(_)) && !query_has_lock(stmt);
-        self.mdl_statement_locks = if read_only && !self.in_transaction() && self.is_autocommit() {
+        // The lock walk (a tree copy) runs only when its answer matters.
+        self.mdl_statement_locks = if !self.in_transaction()
+            && self.is_autocommit()
+            && matches!(stmt, Stmt::Query(_))
+            && !query_has_lock(stmt)
+        {
             crate::MdlStatementLocks::Off
         } else {
             // Go `StmtCtx.IsReadOnly` (`plannercore.IsReadOnly`).

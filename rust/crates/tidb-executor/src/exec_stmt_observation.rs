@@ -341,12 +341,9 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
     }
 
     /// Go `vardef.QueryLogMaxLen`, the GLOBAL `tidb_query_log_max_len`.
+    /// Go `vardef.QueryLogMaxLen.Load()`.
     fn query_log_max_len(&self) -> i32 {
-        self.session_vars()
-            .get_global(tidb_vardef::tidb_vars::TIDB_QUERY_LOG_MAX_LEN)
-            .ok()
-            .and_then(|value| value.parse::<i64>().ok())
-            .map_or(4096, |value| i32::try_from(value).unwrap_or(i32::MAX))
+        tidb_vardef::QUERY_LOG_MAX_LEN.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Go `ExecStmt.LogSlowQuery`: writes the statement's entry through the

@@ -37,14 +37,15 @@ pub use record::{null_time, QuarantineRecord, Record};
 
 /// Go `*rmclient.ResourceGroupsController`'s `GetResourceGroup`.
 pub trait ResourceGroupsController: Send + Sync {
-    /// The group's meta, `None` when it does not exist.
+    /// The group's meta (Go's `*rmpb.ResourceGroup`, shared with the
+    /// controller's cache), `None` when it does not exist.
     ///
     /// # Errors
     /// Whatever the resource manager reports.
     fn get_resource_group(
         &self,
         name: &str,
-    ) -> Result<Option<tidb_proto::resource_manager::ResourceGroup>, String>;
+    ) -> Result<Option<std::sync::Arc<tidb_proto::resource_manager::ResourceGroup>>, String>;
 
     /// Fast check whether the named resource group has runaway settings configured,
     /// avoiding cloning the full `ResourceGroup` protobuf on every statement.

@@ -35,7 +35,7 @@ use tidb_jemalloc as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
-use std::time::Instant;
+use tidb_goruntime::time::Instant;
 
 use chrono::{DateTime, Utc};
 use tidb_memory::Tracker;
@@ -179,6 +179,11 @@ pub struct TransactionRow {
     pub all_sql_digests: Vec<String>,
     /// Physical table IDs touched by this transaction.
     pub related_table_ids: Vec<i64>,
+}
+
+/// `at` on std's clock, for the process list's readers.
+fn std_instant(at: Instant) -> std::time::Instant {
+    std::time::Instant::now() - at.elapsed()
 }
 
 /// Derives a UTC wall-clock timestamp from an already-sampled `Instant` using
@@ -1132,7 +1137,7 @@ impl ProcessRegistry {
             let (since, started_at) = plan_info
                 .execution_started
                 .filter(|_| running)
-                .unwrap_or((entry.since, entry.started_at));
+                .unwrap_or_else(|| (std_instant(entry.since), entry.started_at));
             Arc::new(ProcessInfo {
                 id,
                 user: entry.user.clone(),
@@ -1162,7 +1167,7 @@ impl ProcessRegistry {
                     0
                 },
                 state: entry.state.clone(),
-                cur_txn_create_time: entry.transaction.as_ref().map(|txn| txn.created),
+                cur_txn_create_time: entry.transaction.as_ref().map(|txn| std_instant(txn.created)),
                 in_restricted_sql: entry.restricted,
                 cursor_tracker: entry.cursor_tracker.clone(),
                 runaway_rule_kill_action: plan_info

@@ -203,14 +203,14 @@ fn validate_watch_record(
         )
     })?;
     if record.action == rmpb::RunawayAction::NoneAction {
-        let Some(settings) = rg.runaway_settings else {
+        let Some(settings) = &rg.runaway_settings else {
             return Err(unknown(format!(
                 "must set runaway config for resource group `{}`",
                 record.resource_group_name
             )));
         };
         record.action = rmpb::RunawayAction::try_from(settings.action).unwrap_or(rmpb::RunawayAction::NoneAction);
-        record.switch_group_name = settings.switch_group_name;
+        record.switch_group_name = settings.switch_group_name.clone();
     }
     if record.watch == rmpb::RunawayWatchType::NoneWatch {
         return Err(unknown("must specify watch type"));

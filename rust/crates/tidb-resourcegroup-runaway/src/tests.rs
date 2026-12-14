@@ -37,8 +37,8 @@ impl FakeGroups {
 }
 
 impl ResourceGroupsController for FakeGroups {
-    fn get_resource_group(&self, name: &str) -> Result<Option<rmpb::ResourceGroup>, String> {
-        Ok(self.0.lock().unwrap().get(name).cloned())
+    fn get_resource_group(&self, name: &str) -> Result<Option<Arc<rmpb::ResourceGroup>>, String> {
+        Ok(self.0.lock().unwrap().get(name).cloned().map(Arc::new))
     }
 
     fn get_config(&self) -> Arc<tikv_client::pd_resource_group::controller::RUConfig> {

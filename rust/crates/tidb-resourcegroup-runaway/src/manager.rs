@@ -607,6 +607,19 @@ impl Manager {
         plan_digest: &str,
         start_time: DateTime<Local>,
     ) -> Option<Arc<Checker>> {
+        self.derive_checker_at(resource_group_name, original_sql, sql_digest, plan_digest, || start_time)
+    }
+
+    /// [`Self::derive_checker`] whose start time is read only for a checker
+    /// it creates.
+    fn derive_checker_at(
+        self: &Arc<Self>,
+        resource_group_name: &str,
+        original_sql: &str,
+        sql_digest: &str,
+        plan_digest: &str,
+        start_time: impl FnOnce() -> DateTime<Local>,
+    ) -> Option<Arc<Checker>> {
         let group = match self.resource_group_ctl.get_resource_group(resource_group_name) {
             Ok(Some(group)) => group,
             Ok(None) => {
@@ -632,12 +645,28 @@ impl Manager {
         Some(Arc::new(Checker::new(
             Arc::clone(self),
             resource_group_name,
-            group.runaway_settings,
+            group.runaway_settings.clone(),
             original_sql,
             sql_digest,
             plan_digest,
-            start_time,
+            start_time(),
         )))
+    }
+}
+
+impl tidb_kv::RunawayCheckerDeriver for Manager {
+    fn derive_checker(
+        self: Arc<Self>,
+        resource_group_name: &str,
+        original_sql: &str,
+        sql_digest: &str,
+        plan_digest: &str,
+        start_time: std::time::SystemTime,
+    ) -> Option<Arc<dyn tidb_kv::RunawayChecker>> {
+        self.derive_checker_at(resource_group_name, original_sql, sql_digest, plan_digest, || {
+            DateTime::<Local>::from(start_time)
+        })
+        .map(|checker| checker as Arc<dyn tidb_kv::RunawayChecker>)
     }
 }
 
