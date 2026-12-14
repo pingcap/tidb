@@ -40,3 +40,34 @@ func (b *onDuplicateExprKeyBuilder) build(node ast.Node) (string, bool) {
 	}
 	return b.buf.String(), true
 }
+
+// isOnDuplicateFuncCallSafeToRestore checks the argument shapes assumed by
+// FuncCallExpr.Restore. Quoted function names can bypass syntax-specific parser
+// rules, and memo keys are built before builtin argument validation.
+func isOnDuplicateFuncCallSafeToRestore(call *ast.FuncCallExpr) bool {
+	switch call.FnName.L {
+	case ast.Convert, ast.Extract, ast.Position:
+		return len(call.Args) == 2
+	case ast.AddDate, ast.SubDate, ast.DateAdd, ast.DateSub:
+		return len(call.Args) == 3
+	case ast.DateLiteral, ast.TimeLiteral, ast.TimestampLiteral:
+		return len(call.Args) == 1
+	case ast.Trim:
+		return len(call.Args) >= 1 && len(call.Args) <= 3
+	case ast.WeightString:
+		if len(call.Args) == 1 {
+			return true
+		}
+		if len(call.Args) != 3 {
+			return false
+		}
+		arg, ok := call.Args[1].(ast.ValueExpr)
+		if !ok {
+			return false
+		}
+		padding, ok := arg.GetValue().(string)
+		return ok && (padding == "CHAR" || padding == "BINARY")
+	default:
+		return true
+	}
+}

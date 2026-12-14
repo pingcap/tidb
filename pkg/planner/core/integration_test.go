@@ -347,23 +347,60 @@ func TestInsertOnDuplicateUpdateExpressionReusePreservesFoldScope(t *testing.T) 
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 	tk.MustExec("create table t_fold(id int primary key, a double, b int, c int)")
-	for _, reuse := range []string{"off", "on"} {
-		for _, reverse := range []bool{false, true} {
-			t.Run(fmt.Sprintf("reuse_%s/reverse_%t", reuse, reverse), func(t *testing.T) {
-				tk := testkit.NewTestKit(t, store)
-				tk.MustExec("use test")
-				tk.MustExec("set sql_mode = 'ERROR_FOR_DIVISION_BY_ZERO'")
-				tk.MustExec("set tidb_enable_on_duplicate_expression_reuse = " + reuse)
-				tk.MustExec("delete from t_fold")
-				tk.MustExec("insert into t_fold values (1, 0, 0, 0)")
-				assignments := []string{"a = 1 / 0", "b = benchmark(2, 1 / 0)"}
-				if reverse {
-					assignments[0], assignments[1] = assignments[1], assignments[0]
-				}
-				tk.MustExec("insert into t_fold values (1, 0, 0, 0) on duplicate key update " + strings.Join(assignments, ", ") + ", c = abs(abs(abs(abs(abs(0)))))")
-				tk.MustQuery("show warnings").Check(testkit.Rows("Warning 1365 Division by 0", "Warning 1365 Division by 0", "Warning 1365 Division by 0"))
-			})
+	for _, tc := range []struct {
+		name, first, second string
+		warnings            int
+	}{
+		{"disabled folding", "a = 1 / 0", "b = benchmark(2, 1 / 0)", 5},
+		{"repeated constants", "a = 1 / 0", "b = 1 / 0", 2},
+		{"nonconstant parents", "a = c + (1 / 0)", "b = c + (1 / 0)", 2},
+		{"runtime warnings", "a = 1 / c", "b = 1 / c", 4},
+		{"try folding", "a = 1 / 0", "b = if(c = 0, 1 / 0, 0)", 3},
+	} {
+		for _, reuse := range []string{"off", "on"} {
+			for _, reverse := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/reuse_%s/reverse_%t", tc.name, reuse, reverse), func(t *testing.T) {
+					tk := testkit.NewTestKit(t, store)
+					tk.MustExec("use test")
+					tk.MustExec("set sql_mode = 'ERROR_FOR_DIVISION_BY_ZERO'")
+					tk.MustExec("set tidb_enable_on_duplicate_expression_reuse = " + reuse)
+					tk.MustExec("delete from t_fold")
+					tk.MustExec("insert into t_fold values (1, 0, 0, 0)")
+					assignments := []string{tc.first, tc.second}
+					if reverse {
+						assignments[0], assignments[1] = assignments[1], assignments[0]
+					}
+					// Two rows distinguish warnings emitted once during folding from runtime warnings.
+					tk.MustExec("insert into t_fold values (1, 0, 0, 0), (1, 0, 0, 0) on duplicate key update " + strings.Join(assignments, ", ") + ", c = abs(abs(abs(abs(abs(abs(abs(abs(c))))))))")
+					warnings := make([]string, tc.warnings)
+					for i := range warnings {
+						warnings[i] = "Warning 1365 Division by 0"
+					}
+					tk.MustQuery("show warnings").Check(testkit.Rows(warnings...))
+				})
+			}
 		}
+	}
+}
+
+func TestInsertOnDuplicateUpdateExpressionReuseInvalidArguments(t *testing.T) {
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk.MustExec("use test")
+	tk.MustExec("create table t_args(id int primary key, a double, c int)")
+	tk.MustExec("insert into t_args values (1, 0, 0)")
+	for _, expr := range []string{
+		"`convert`(1)", "abs(`convert`(1))", "`date_add`(c, 1)",
+		"`extract`(1)", "`position`(1)", "`weight_string`()", "`weight_string`(c, c, 1)",
+	} {
+		t.Run(expr, func(t *testing.T) {
+			sql := "insert into t_args values (1, 0, 0) on duplicate key update a = " + expr +
+				", c = abs(abs(abs(abs(abs(abs(abs(abs(c))))))))"
+			tk.MustExec("set tidb_enable_on_duplicate_expression_reuse = off")
+			baseline := tk.ExecToErr(sql)
+			require.Error(t, baseline)
+			tk.MustExec("set tidb_enable_on_duplicate_expression_reuse = on")
+			require.EqualError(t, tk.ExecToErr(sql), baseline.Error())
+		})
 	}
 }
 

@@ -434,7 +434,7 @@ type expressionRewriter struct {
 // onDuplicateExprMemo caches rewritten expression subtrees across ON DUPLICATE KEY UPDATE assignments.
 type onDuplicateExprMemo struct {
 	// cache maps an AST subtree key to the expression produced by the expression rewriter.
-	cache map[string]expression.Expression
+	cache map[onDuplicateMemoKey]expression.Expression
 	// shared includes cached nodes and their children, including implicit casts.
 	shared expression.SharedExpressions
 	// frames mirrors the AST visitor stack and carries memo state from Enter to Leave.
@@ -449,11 +449,19 @@ type onDuplicateExprMemo struct {
 
 const maxOnDuplicateExprReuseKeyDepth = 16
 
+type onDuplicateMemoKey struct {
+	expr string
+	// Ordinary folding can retain warnings that try-folding suppresses.
+	tryFold bool
+}
+
 type onDuplicateMemoFrame struct {
 	// key is the memo key for the current node if valid is true.
-	key string
+	key onDuplicateMemoKey
 	// stackLen records ctxStack length before entering the node, so Leave can validate the rewrite result.
 	stackLen int
+	// warnCount is recorded before rewriting children, so warnings also prevent caching ancestors.
+	warnCount int
 	// hit means the current node has already been rewritten and pushed from cache in Enter.
 	hit bool
 	// valid means the current node has a usable memo key and can populate cache after Leave.
@@ -471,7 +479,7 @@ type onDuplicateExprDepthFrame struct {
 
 func newOnDuplicateExprMemo() *onDuplicateExprMemo {
 	return &onDuplicateExprMemo{
-		cache:        make(map[string]expression.Expression),
+		cache:        make(map[onDuplicateMemoKey]expression.Expression),
 		shared:       make(expression.SharedExpressions),
 		keyableNodes: make(map[ast.Node]struct{}),
 	}
@@ -504,7 +512,8 @@ func (p *onDuplicateExprReusePreparer) Enter(in ast.Node) (ast.Node, bool) {
 func (p *onDuplicateExprReusePreparer) Leave(in ast.Node) (ast.Node, bool) {
 	frame := p.memo.depthFrames[len(p.memo.depthFrames)-1]
 	p.memo.depthFrames = p.memo.depthFrames[:len(p.memo.depthFrames)-1]
-	if call, ok := in.(*ast.FuncCallExpr); ok && (call.Schema.L != "" || !expression.IsFunctionSafeToReuse(call.FnName.L)) {
+	if call, ok := in.(*ast.FuncCallExpr); ok && (call.Schema.L != "" ||
+		!expression.IsFunctionSafeToReuse(call.FnName.L) || !isOnDuplicateFuncCallSafeToRestore(call)) {
 		frame.hasUnreusableFunction = true
 	}
 
@@ -784,13 +793,14 @@ func (er *expressionRewriter) Enter(inNode ast.Node) bool {
 				return er.enterWithoutOnDuplicateMemo(inNode)
 			}
 			frame.valid = true
-			frame.key = key
-			if expr, ok := er.onDuplicateMemo.cache[key]; ok {
+			frame.key = onDuplicateMemoKey{expr: key, tryFold: er.tryFoldCounter > 0}
+			if expr, ok := er.onDuplicateMemo.cache[frame.key]; ok {
 				frame.hit = true
 				er.ctxStackAppend(expr, types.EmptyName)
 				er.onDuplicateMemo.pushFrame(frame)
 				return true
 			}
+			frame.warnCount = er.sctx.GetEvalCtx().WarningCount()
 		}
 		er.onDuplicateMemo.pushFrame(frame)
 	}
@@ -2275,7 +2285,8 @@ func (er *expressionRewriter) Leave(originInNode ast.Node) bool {
 	if er.err != nil {
 		return false
 	}
-	if hasOnDupFrame && onDupFrame.valid && er.ctxStackLen() == onDupFrame.stackLen+1 {
+	if hasOnDupFrame && onDupFrame.valid && er.ctxStackLen() == onDupFrame.stackLen+1 &&
+		er.sctx.GetEvalCtx().WarningCount() == onDupFrame.warnCount {
 		expr := er.ctxStack[len(er.ctxStack)-1]
 		if !expression.IsMutableEffectsExpr(expr) {
 			er.onDuplicateMemo.shared.Mark(expr)

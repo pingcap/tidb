@@ -594,6 +594,12 @@ func TestOnDuplicateExprMemoBuildKeyUsesNormalizedText(t *testing.T) {
 		{"abs(1.)", "ABS(1.)"},
 		{"abs(1.0)", "ABS(1.0)"},
 		{"abs(1e0)", "ABS(1e+00)"},
+		{"convert(c1 using utf8mb4)", "CONVERT(`c1` USING 'utf8mb4')"},
+		{"date_add(c1, interval 1 day)", "DATE_ADD(`c1`, INTERVAL 1 DAY)"},
+		{"extract(day from c1)", "EXTRACT(DAY FROM `c1`)"},
+		{"position('a' in c1)", "POSITION('a' IN `c1`)"},
+		{"trim(c1)", "TRIM(`c1`)"},
+		{"weight_string(c1 as char(5))", "WEIGHT_STRING(`c1` AS CHAR(5))"},
 		{"length(b'1')", "LENGTH(b'00000001')"},
 		{"hex(_utf8mb4 x'78')", "HEX(_UTF8MB4 x'78')"},
 		{"hex(_utf8mb4 b'1')", "HEX(_UTF8MB4 b'00000001')"},
@@ -708,6 +714,15 @@ func TestOnDuplicateExprMemoBuildKeyRejectsUnsupportedNodes(t *testing.T) {
 	for _, exprSQL := range []string{
 		"abs(?)", "abs(@a)", "abs((select 1))", "abs(sum(c1))", "abs(row_number() over ())",
 		"default(c1)", "default(c1) + 0 + 0", "ifnull(default(c1), 0)",
+		"`convert`()", "`convert`(1)", "`convert`(1, 'utf8mb4', 0)", "abs(`convert`(1))",
+		"`date_add`(c1, 1)", "`date_sub`(c1)", "`adddate`(c1, 1)", "`subdate`(c1)",
+		"`extract`(1)", "`position`(1)", "`trim`()", "`trim`(c1, 1, 2, 3)",
+		"`weight_string`()", "`weight_string`(c1, 1)", "`weight_string`(c1, 1, 1)", "`weight_string`(c1, c1, 1)",
+		"`weight_string`(c1, 'char', 1)",
+		"abs(`weight_string`(c1, c1, 1))",
+		fmt.Sprintf("`%s`()", strings.ReplaceAll(ast.DateLiteral, "`", "``")),
+		fmt.Sprintf("`%s`()", strings.ReplaceAll(ast.TimeLiteral, "`", "``")),
+		fmt.Sprintf("`%s`()", strings.ReplaceAll(ast.TimestampLiteral, "`", "``")),
 	} {
 		t.Run(exprSQL, func(t *testing.T) {
 			stmt, err := parser.New().ParseOneStmt("select "+exprSQL, "", "")
@@ -715,8 +730,10 @@ func TestOnDuplicateExprMemoBuildKeyRejectsUnsupportedNodes(t *testing.T) {
 			expr := stmt.(*ast.SelectStmt).Fields.Fields[0].Expr
 			memo.resetPerAssignmentState()
 			memo.prepareAssignment(expr)
-			_, ok := memo.buildKey(expr)
-			require.False(t, ok)
+			require.NotPanics(t, func() {
+				_, ok := memo.buildKey(expr)
+				require.False(t, ok)
+			})
 		})
 	}
 
