@@ -435,4 +435,22 @@ func TestScalarFunctionCloneWithArgs(t *testing.T) {
 	differentArg := b.Clone()
 	different := sf.CloneWithArgs([]Expression{differentArg, b.Clone()}).(*ScalarFunction)
 	require.NotEqual(t, sf.HashCode(), different.HashCode())
+
+	t.Run("IN list metadata", func(t *testing.T) {
+		ctx := createContext(t)
+		for _, tp := range []byte{mysql.TypeLonglong, mysql.TypeDouble, mysql.TypeNewDecimal,
+			mysql.TypeVarchar, mysql.TypeDatetime, mysql.TypeDuration} {
+			col := &Column{UniqueID: 1, RetType: types.NewFieldType(tp)}
+			if tp == mysql.TypeVarchar {
+				col.RetType.SetCharset("utf8mb4")
+				col.RetType.SetCollate("utf8mb4_bin")
+			}
+			in, err := NewFunctionBase(ctx, ast.In, types.NewFieldType(mysql.TypeLonglong), col, col.Clone())
+			require.NoError(t, err)
+			original := in.(*ScalarFunction)
+			require.True(t, original.HasLeafOnlyInList(), "type %d", tp)
+			cloned := original.CloneWithArgs(original.GetArgs()).(*ScalarFunction)
+			require.True(t, cloned.HasLeafOnlyInList(), "type %d", tp)
+		}
+	})
 }

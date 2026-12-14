@@ -594,6 +594,7 @@ func (sf *ScalarFunction) CloneWithArgs(args []Expression) Expression {
 		FuncName: sf.FuncName,
 		RetType:  sf.RetType,
 		Function: sf.Function.CloneWithArgs(args),
+		source:   sf.source,
 	}
 	// An implicit assumption: ScalarFunc.RetType == ScalarFunc.builtinFunc.RetType
 	c.SetCharsetAndCollation(sf.CharsetAndCollation())

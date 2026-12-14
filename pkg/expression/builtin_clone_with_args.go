@@ -2316,6 +2316,7 @@ func (b *builtinInIntSig) CloneWithArgs(args []Expression) builtinFunc {
 	copy(newSig.nonConstArgsIdx, b.nonConstArgsIdx)
 	newSig.hashSet = b.hashSet
 	newSig.hasNull = b.hasNull
+	newSig.leafOnlyAtBuild = b.leafOnlyAtBuild
 	return newSig
 }
 
@@ -2326,6 +2327,7 @@ func (b *builtinInStringSig) CloneWithArgs(args []Expression) builtinFunc {
 	copy(newSig.nonConstArgsIdx, b.nonConstArgsIdx)
 	newSig.hashSet = b.hashSet
 	newSig.hasNull = b.hasNull
+	newSig.leafOnlyAtBuild = b.leafOnlyAtBuild
 	return newSig
 }
 
@@ -2336,6 +2338,7 @@ func (b *builtinInRealSig) CloneWithArgs(args []Expression) builtinFunc {
 	copy(newSig.nonConstArgsIdx, b.nonConstArgsIdx)
 	newSig.hashSet = b.hashSet
 	newSig.hasNull = b.hasNull
+	newSig.leafOnlyAtBuild = b.leafOnlyAtBuild
 	return newSig
 }
 
@@ -2346,6 +2349,7 @@ func (b *builtinInDecimalSig) CloneWithArgs(args []Expression) builtinFunc {
 	copy(newSig.nonConstArgsIdx, b.nonConstArgsIdx)
 	newSig.hashSet = b.hashSet
 	newSig.hasNull = b.hasNull
+	newSig.leafOnlyAtBuild = b.leafOnlyAtBuild
 	return newSig
 }
 
@@ -2356,6 +2360,7 @@ func (b *builtinInTimeSig) CloneWithArgs(args []Expression) builtinFunc {
 	copy(newSig.nonConstArgsIdx, b.nonConstArgsIdx)
 	newSig.hashSet = b.hashSet
 	newSig.hasNull = b.hasNull
+	newSig.leafOnlyAtBuild = b.leafOnlyAtBuild
 	return newSig
 }
 
@@ -2366,6 +2371,7 @@ func (b *builtinInDurationSig) CloneWithArgs(args []Expression) builtinFunc {
 	copy(newSig.nonConstArgsIdx, b.nonConstArgsIdx)
 	newSig.hashSet = b.hashSet
 	newSig.hasNull = b.hasNull
+	newSig.leafOnlyAtBuild = b.leafOnlyAtBuild
 	return newSig
 }
 
@@ -3709,6 +3715,102 @@ func (b *builtinUUIDTimestampSig) CloneWithArgs(args []Expression) builtinFunc {
 
 func (b *builtinSoundexSig) CloneWithArgs(args []Expression) builtinFunc {
 	newSig := &builtinSoundexSig{mode: b.mode}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinMaskFullStringSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinMaskFullStringSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinMaskFullBinarySig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinMaskFullBinarySig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinMaskFullTimeSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinMaskFullTimeSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinMaskFullDurationSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinMaskFullDurationSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinMaskFullIntSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinMaskFullIntSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinMaskFullRealSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinMaskFullRealSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinMaskFullDecimalSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinMaskFullDecimalSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinMaskNullStringSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinMaskNullStringSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinMaskNullTimeSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinMaskNullTimeSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinMaskNullDurationSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinMaskNullDurationSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinMaskNullIntSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinMaskNullIntSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinMaskNullRealSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinMaskNullRealSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinMaskNullDecimalSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinMaskNullDecimalSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinMaskPartialSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinMaskPartialSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinMaskPartialUTF8Sig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinMaskPartialUTF8Sig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinMaskDateSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinMaskDateSig{}
 	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
 	return newSig
 }
