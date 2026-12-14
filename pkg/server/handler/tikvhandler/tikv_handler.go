@@ -265,7 +265,7 @@ const (
 	OpMvccGetByTxn = "txn"
 )
 
-// ServeHTTP handles request of list a database or table's schemas.
+// ServeHTTP decodes a column value from the Base64-encoded row in the rowBin query parameter.
 func (ValueHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	// parse params
 	params := mux.Vars(req)
