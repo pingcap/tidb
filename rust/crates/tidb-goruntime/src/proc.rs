@@ -1599,13 +1599,13 @@ fn workers() -> &'static Workers {
     })
 }
 
-/// Where [`spawn`] places a goroutine. Go keeps idle Ps parked and wakes
-/// another only when the running ones have more work than they can take
-/// (`wakep`); a goroutine here stays on its worker, so placement does the
-/// same: the first worker with room ([`PACKED_GOROUTINES`] placed, under
-/// [`BUSY_PERMILLE`] busy), else the least busy one. Goroutines that share a
-/// busy worker hand off as queue pushes; spread one per worker, every
-/// hand-off would wake a parked thread.
+/// Where [`spawn`] places a goroutine: the worker with the fewest placed
+/// goroutines, the less busy one among those. Go never leaves a runnable
+/// goroutine waiting while a P is idle: `wakep` wakes an idle P that steals
+/// it. A goroutine here cannot move once it runs, so placement spreads
+/// instead: two connections packed on one worker take turns on it while
+/// another worker idles (16 sysbench connections packed four per worker ran
+/// on four of sixteen workers, each ~70% busy, and queued behind each other).
 fn place(workers: &Workers) -> &Arc<Shared> {
     let now = clock_ms();
     let load = |shared: &Shared| {
@@ -1619,14 +1619,8 @@ fn place(workers: &Workers) -> &Arc<Shared> {
     workers
         .shared
         .iter()
-        .find(|shared| shared.placed.load(Ordering::Relaxed) < PACKED_GOROUTINES && load(shared) < BUSY_PERMILLE)
-        .unwrap_or_else(|| {
-            workers
-                .shared
-                .iter()
-                .min_by_key(|shared| (load(shared), shared.placed.load(Ordering::Relaxed)))
-                .expect("at least one worker")
-        })
+        .min_by_key(|shared| (shared.placed.load(Ordering::Relaxed), load(shared)))
+        .expect("at least one worker")
 }
 
 /// A thread's CPU clock, read from another thread (sysmon).
@@ -1800,11 +1794,6 @@ fn report_blocked(index: usize, shared: &Shared, blocked: std::time::Duration) {
          `sample` the process for the stack)"
     );
 }
-
-/// Placed goroutines a worker takes before the next one is used.
-const PACKED_GOROUTINES: usize = 4;
-/// A worker this busy (thousandths) takes no more placed goroutines.
-const BUSY_PERMILLE: u32 = 700;
 
 /// Go `go f()` for a goroutine that runs for a while (a connection): it is
 /// placed on a worker ([`place`]) and stays there, on a stack of
@@ -2259,10 +2248,11 @@ mod tests {
         assert!(in_place && sp_ok);
     }
 
-    /// Placement packs: eight goroutines waiting at once fill two workers of
-    /// four, instead of waking eight.
+    /// Placement spreads: eight goroutines waiting at once run on eight
+    /// workers (as many as there are), not packed onto two where they would
+    /// take turns while the others idle.
     #[test]
-    fn placement_packs_goroutines_onto_few_workers() {
+    fn placement_spreads_goroutines_over_workers() {
         if gomaxprocs() < 2 {
             return;
         }
@@ -2282,7 +2272,7 @@ mod tests {
         release.send(true).unwrap();
         let workers: std::collections::BTreeSet<_> =
             goroutines.into_iter().map(|goroutine| goroutine.join().unwrap()).collect();
-        assert_eq!(workers.len(), 2, "{workers:?}");
+        assert_eq!(workers.len(), gomaxprocs().min(8), "{workers:?}");
     }
 
     /// Goroutines in the same runtime switch on one worker without leaving
