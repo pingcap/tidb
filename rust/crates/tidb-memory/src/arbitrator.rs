@@ -1574,7 +1574,6 @@ impl MemArbitrator {
             return ArbitrateResult::Fail;
         }
         if entry.ctx.canceled.load(SeqCst) {
-            self.exec_metrics.task_fail.fetch_add(1, SeqCst);
             return ArbitrateResult::Fail;
         }
         self.prepare_alloc(entry, requested_bytes);

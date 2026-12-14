@@ -1275,3 +1275,36 @@ impl Drop for MockClock {
 
 // Serialize the two clock-mocking tests.
 static CLOCK_TEST_GUARD: Mutex<()> = Mutex::new(());
+
+/// Go `blockingAllocate`: an entry whose context was already canceled fails
+/// at once without counting a task (`execMetrics.Task.Fail` counts only the
+/// waits `waitAlloc` ends; a canceled pool that charges again is not one).
+#[test]
+fn a_canceled_entry_fails_its_allocation_without_counting_a_task() {
+    let m = MemArbitrator::new(
+        4 * BYTE_SIZE_GB,
+        DEF_POOL_STATUS_SHARDS,
+        DEF_POOL_QUOTA_SHARDS,
+        64 * BYTE_SIZE_KB,
+        Box::new(RecorderForTest {
+            load_fn: Arc::new(Mutex::new(Box::new(|| Ok(None)))),
+            store_fn: Arc::new(Mutex::new(Box::new(|_| Ok(())))),
+        }),
+    );
+    let root = m.emplace_root_pool(1).unwrap();
+    let (h, ch) = HelperForTest::new_with_channel();
+    h.set_heap_used_cb(|| 0);
+    let ctx = ArbitrationContext::new(
+        Some(ch),
+        Some(Arc::clone(&h) as Arc<dyn ArbitrateHelper>),
+        ArbitrationPriority::Medium,
+        false,
+        true,
+    );
+    assert!(m.restart_entry_by_context(root.clone(), Some(ctx)));
+    let entry = Arc::clone(root.entry.as_ref().unwrap());
+    entry.ctx.canceled.store(true, SeqCst);
+    let before = m.exec_metrics.task_fail.load(SeqCst);
+    assert_eq!(m.blocking_allocate(&entry, BYTE_SIZE_KB, &mut |_| {}), ArbitrateResult::Fail);
+    assert_eq!(m.exec_metrics.task_fail.load(SeqCst), before);
+}
