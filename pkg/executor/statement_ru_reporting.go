@@ -40,6 +40,7 @@ var statementRUEngineNames = [...]string{"tidb", "tikv", "tiflash"}
 // Operator work follows its execution engine. A TiDB Reader additionally owns
 // remote scan evidence, which is attributed to the corresponding storage engine.
 type statementRUComputeUnits struct {
+	ruv2.ExprUnits
 	cpuWork         float64
 	hashStateRows   float64
 	operatorNum     float64
@@ -198,17 +199,20 @@ func (calculator statementRUCalculator) engineUnits() StatementUnits {
 	units := calculator.units
 	return StatementUnits{
 		TiDB: ruv2.StmtUnits{
-			CPUWork: tidb.cpuWork, HashStateRows: tidb.hashStateRows, OperatorNum: tidb.operatorNum,
+			ExprUnits: tidb.ExprUnits,
+			CPUWork:   tidb.cpuWork, HashStateRows: tidb.hashStateRows, OperatorNum: tidb.operatorNum,
 			JoinOutputRows:       units.JoinOutputRows - tiflash.joinOutputRows,
 			FrontendCompileBytes: units.FrontendCompileBytes, WriteStatement: units.WriteStatement,
 		},
 		TiKV: ruv2.StmtUnits{
-			CPUWork: tikv.cpuWork, HashStateRows: tikv.hashStateRows, OperatorNum: tikv.operatorNum,
+			ExprUnits: tikv.ExprUnits,
+			CPUWork:   tikv.cpuWork, HashStateRows: tikv.hashStateRows, OperatorNum: tikv.operatorNum,
 			ScanBytes: units.ScanBytes - tiflash.scanBytes, NetBytes: units.NetBytes - tiflash.netBytes,
 			WriteKeys: units.WriteKeys, WriteBytes: units.WriteBytes,
 		},
 		TiFlash: ruv2.StmtUnits{
-			CPUWork: tiflash.cpuWork, HashStateRows: tiflash.hashStateRows, OperatorNum: tiflash.operatorNum,
+			ExprUnits: tiflash.ExprUnits,
+			CPUWork:   tiflash.cpuWork, HashStateRows: tiflash.hashStateRows, OperatorNum: tiflash.operatorNum,
 			JoinOutputRows: tiflash.joinOutputRows, ScanBytes: tiflash.scanBytes,
 			NetBytes: tiflash.netBytes, CrossAZNetBytes: tiflash.crossAZNetBytes,
 		},
@@ -262,7 +266,7 @@ type statementRUUnitCounters struct {
 
 var currentStatementRUUnitCounters atomic.Pointer[statementRUUnitCounters]
 
-const statementRUUnitCount = 11
+const statementRUUnitCount = 15
 
 type statementRUUnitValue struct {
 	name  string
@@ -272,6 +276,10 @@ type statementRUUnitValue struct {
 func statementRUUnitValues(units *ruv2.StmtUnits) [statementRUUnitCount]statementRUUnitValue {
 	return [...]statementRUUnitValue{
 		{metrics.LblRUV2UnitCPUWork, units.CPUWork},
+		{metrics.LblRUV2UnitExprHash, units.ExprHash},
+		{metrics.LblRUV2UnitExprRegexp, units.ExprRegexp},
+		{metrics.LblRUV2UnitExprJSON, units.ExprJSON},
+		{metrics.LblRUV2UnitExprLike, units.ExprLike},
 		{metrics.LblRUV2UnitScanBytes, units.ScanBytes},
 		{metrics.LblRUV2UnitNetBytes, units.NetBytes},
 		{metrics.LblRUV2UnitCrossAZNetBytes, units.CrossAZNetBytes},
