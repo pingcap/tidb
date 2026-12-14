@@ -1615,6 +1615,11 @@ func TestMultiSchemaChangeColumnDependencies(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
+	tk.MustExec("create table t(a int)")
+	tk.MustExec("alter table t rename column a to a, add index ia(a)")
+	tk.MustExec("alter table t rename column a to A, add index ia2(a)")
+	tk.MustExec("drop table t")
+
 	for _, extra := range []string{"modify column unrelated bigint", "add index iexpr((a + 1))"} {
 		tk.MustExec("create table t(a int, unrelated int)")
 		tk.MustExec("insert into t values(1,2)")
@@ -1840,6 +1845,13 @@ func TestMultiSchemaChangeForeignKeyProjection(t *testing.T) {
 	tk.MustGetErrCode("alter table child drop index fk, drop index other", errno.ErrDropIndexNeededInForeignKey)
 	tk.MustExec("alter table child drop index other, add column d int")
 	tk.MustExec("admin check table child")
+
+	tk.MustExec("drop table child")
+	tk.MustExec("create table child(b int, index ib(b), constraint fk foreign key (b) references parent(id))")
+	tk.MustGetErrCode("alter table child rename column b to x, drop index ib", errno.ErrDropIndexNeededInForeignKey)
+	tk.MustExec("alter table child add index ib2(b)")
+	tk.MustExec("alter table child rename column b to x, drop index ib")
+	tk.MustGetErrCode("insert into child(x) values(1)", errno.ErrNoReferencedRow2)
 }
 
 func TestMultiSchemaChangeMergeBeforeRename(t *testing.T) {

@@ -169,7 +169,10 @@ func (p *multiSchemaPlanner) bindMutations(specs []*ast.AlterTableSpec) {
 		case ast.AlterTableDropColumn:
 			p.mutate(n, objColumn, s.OldColumnName.Name, ast.CIStr{})
 		case ast.AlterTableRenameColumn:
-			p.mutate(n, objColumn, s.OldColumnName.Name, s.NewColumnName.Name)
+			// renameColumn skips same-name and case-only renames.
+			if s.OldColumnName.Name.L != s.NewColumnName.Name.L {
+				p.mutate(n, objColumn, s.OldColumnName.Name, s.NewColumnName.Name)
+			}
 		case ast.AlterTableChangeColumn:
 			p.mutate(n, objColumn, s.OldColumnName.Name, s.NewColumns[0].Name.Name)
 		case ast.AlterTableModifyColumn, ast.AlterTableAlterColumn:
@@ -195,13 +198,24 @@ func (p *multiSchemaPlanner) bindMutations(specs []*ast.AlterTableSpec) {
 		entry := p.objects[objKey{objIndex, idx.ID}]
 		idx.Name = entry.finalName
 		for _, part := range idx.Columns {
-			if key, ok := p.original[nameSlot{objColumn, part.Name.L}]; ok {
-				part.Name = p.objects[key].finalName
-			}
+			part.Name = p.projectedColumnName(part.Name)
 		}
 		return entry.dropped
 	})
+	for _, fk := range t.ForeignKeys {
+		for i, name := range fk.Cols {
+			if key, ok := p.original[nameSlot{objColumn, name.L}]; ok && p.objects[key].renamed {
+				fk.Cols[i] = p.objects[key].finalName
+			}
+		}
+	}
+}
 
+func (p *multiSchemaPlanner) projectedColumnName(name ast.CIStr) ast.CIStr {
+	if key, ok := p.original[nameSlot{objColumn, name.L}]; ok {
+		return p.objects[key].finalName
+	}
+	return name
 }
 
 // AFTER sees earlier additions only. Index keys see every addition.
@@ -689,10 +703,7 @@ func (p *multiSchemaPlanner) projectIndex(arg *model.IndexArg, primary bool) {
 		if part.Column == nil || part.Expr != nil {
 			return
 		}
-		name := part.Column.Name
-		if key, ok := p.original[nameSlot{objColumn, name.L}]; ok {
-			name = p.objects[key].finalName
-		}
+		name := p.projectedColumnName(part.Column.Name)
 		c := model.FindColumnInfo(t.Columns, name.L)
 		if c == nil {
 			return
@@ -714,6 +725,7 @@ func (p *multiSchemaPlanner) validate(info *model.MultiSchemaInfo, is infoschema
 		if p.objects[objKey{objIndex, idx.ID}].dropped {
 			drop := idx.Clone()
 			for _, part := range drop.Columns {
+				part.Name = p.projectedColumnName(part.Name)
 				if c := model.FindColumnInfo(t.Columns, part.Name.L); c != nil {
 					part.Offset = c.Offset
 				}
