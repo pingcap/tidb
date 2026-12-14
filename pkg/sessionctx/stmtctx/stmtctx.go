@@ -291,7 +291,6 @@ type StatementContext struct {
 	contextutil.RangeFallbackHandler
 
 	IgnoreExplainIDSuffix bool
-	MultiSchemaInfo       *model.MultiSchemaInfo
 	// If the select statement was like 'select * from t as of timestamp ...' or in a stale read transaction
 	// or is affected by the tidb_read_staleness session variable, then the statement will be makred as isStaleness
 	// in stmtCtx

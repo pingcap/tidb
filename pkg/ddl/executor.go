@@ -2165,13 +2165,7 @@ func (e *executor) alterTable(ctx context.Context, sctx sessionctx.Context, stmt
 	var planner *mscPlanner
 	if len(validSpecs) > 1 {
 		planner = newMSCPlanner(tb.Meta())
-		if err := planner.bindSpecs(validSpecs); err != nil {
-			return err
-		}
-		if err := planner.buildGraph(); err != nil {
-			return err
-		}
-		if err := planner.checkCapabilities(); err != nil {
+		if err := planner.prepare(validSpecs); err != nil {
 			return err
 		}
 	}
@@ -2499,10 +2493,6 @@ func (e *executor) alterTableSpecs(ctx context.Context, sctx sessionctx.Context,
 	return nil
 }
 
-func (e *executor) multiSchemaChange(ctx sessionctx.Context, ti ast.Ident, info *model.MultiSchemaInfo) error {
-	return e.submitMultiSchemaChange(ctx, ti, info, nil)
-}
-
 func (e *executor) submitMultiSchemaChange(ctx sessionctx.Context, ti ast.Ident, info *model.MultiSchemaInfo, planner *mscPlanner) error {
 	subJobs := info.SubJobs
 	if len(subJobs) == 0 {
@@ -2513,19 +2503,12 @@ func (e *executor) submitMultiSchemaChange(ctx sessionctx.Context, ti ast.Ident,
 		return errors.Trace(err)
 	}
 
-	involvingSchemaInfo := appendInvolvingSchemaInfo(nil, info.InvolvingSchemaInfo...)
+	var involvingSchemaInfo []model.InvolvingSchemaInfo
+	for _, subJob := range subJobs {
+		involvingSchemaInfo = appendInvolvingSchemaInfo(involvingSchemaInfo, subJob.InvolvingSchemaInfo...)
+	}
 	if mlogInvolving := buildMaterializedViewLogBaseInvolvingSchemaInfo(e.ctx, e.infoCache.GetLatest(), schema.Name.L, t.Meta()); len(mlogInvolving) > 0 {
 		involvingSchemaInfo = appendInvolvingSchemaInfo(involvingSchemaInfo, mlogInvolving...)
-	}
-	for _, j := range subJobs {
-		if j.Type == model.ActionAddForeignKey {
-			ref := j.JobArgs.(*model.AddForeignKeyArgs).FkInfo
-			involvingSchemaInfo = appendInvolvingSchemaInfo(involvingSchemaInfo, model.InvolvingSchemaInfo{
-				Database: ref.RefSchema.L,
-				Table:    ref.RefTable.L,
-				Mode:     model.SharedInvolving,
-			})
-		}
 	}
 
 	if len(involvingSchemaInfo) > 0 {
@@ -2555,11 +2538,7 @@ func (e *executor) submitMultiSchemaChange(ctx sessionctx.Context, ti ast.Ident,
 	}
 	job.AddSystemVars(vardef.TiDBEnableDDLAnalyze, getEnableDDLAnalyze(ctx))
 	job.AddSystemVars(vardef.TiDBAnalyzeVersion, getAnalyzeVersion(ctx))
-	if planner == nil {
-		err = checkMultiSchemaInfo(info, t, e.infoCache.GetLatest(), ctx, schema.Name)
-	} else {
-		err = planner.validate(info, e.infoCache.GetLatest(), ctx, schema.Name)
-	}
+	err = planner.validate(info, e.infoCache.GetLatest(), ctx, schema.Name)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -6271,13 +6250,12 @@ func (e *executor) createForeignKey(bctx *mscBuildCtx, ctx sessionctx.Context, t
 	if err != nil {
 		return err
 	}
-	var autoIndex *model.MultiSchemaInfo
+	var localPlanner *mscPlanner
 	if model.FindIndexByColumnsForForeignKey(t.Meta(), t.Meta().Indices, fkInfo.Cols...) == nil {
-		// Need to auto create index for fk cols
-		if bctx == nil && ctx.GetSessionVars().StmtCtx.MultiSchemaInfo == nil {
-			autoIndex = model.NewMultiSchemaInfo()
-			ctx.GetSessionVars().StmtCtx.MultiSchemaInfo = autoIndex
-			defer func() { ctx.GetSessionVars().StmtCtx.MultiSchemaInfo = nil }()
+		// A standalone foreign key and its supporting index must commit together.
+		if bctx == nil {
+			localPlanner = newMSCPlanner(t.Meta())
+			bctx = &mscBuildCtx{planner: localPlanner, info: model.NewMultiSchemaInfo()}
 		}
 		indexPartSpecifications := make([]*ast.IndexPartSpecification, 0, len(fkInfo.Cols))
 		for _, col := range fkInfo.Cols {
@@ -6321,9 +6299,8 @@ func (e *executor) createForeignKey(bctx *mscBuildCtx, ctx sessionctx.Context, t
 		FkCheck: fkCheck,
 	}
 	err = bctx.submit(e, ctx, NewJobWrapperWithArgs(job, args, false))
-	if err == nil && autoIndex != nil {
-		ctx.GetSessionVars().StmtCtx.MultiSchemaInfo = nil
-		return e.multiSchemaChange(ctx, ti, autoIndex)
+	if err == nil && localPlanner != nil {
+		return e.submitMultiSchemaChange(ctx, ti, bctx.info, localPlanner)
 	}
 	return errors.Trace(err)
 }
@@ -8157,11 +8134,6 @@ func (e *executor) DoDDLJobWrapper(ctx sessionctx.Context, jobW *JobWrapper) (re
 		ConnectionID: ctx.GetSessionVars().ConnectionID,
 		SessionAlias: ctx.GetSessionVars().SessionAlias,
 		TraceID:      traceevent.TraceIDFromContext(ctx.GetTraceCtx()),
-	}
-	if mci := ctx.GetSessionVars().StmtCtx.MultiSchemaInfo; mci != nil {
-		// In multiple schema change, we don't run the job.
-		// Instead, we merge all the jobs into one pending job.
-		return appendToSubJobs(mci, jobW)
 	}
 	if err := job.CheckInvolvingSchemaInfo(); err != nil {
 		return err

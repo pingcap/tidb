@@ -142,6 +142,16 @@ func (p *mscPlanner) mutate(n *mscNode, kind objKind, from, to ast.CIStr) {
 	p.names[target] = key
 }
 
+func (p *mscPlanner) prepare(specs []*ast.AlterTableSpec) error {
+	if err := p.bindSpecs(specs); err != nil {
+		return err
+	}
+	if err := p.buildGraph(); err != nil {
+		return err
+	}
+	return p.checkCapabilities()
+}
+
 func (p *mscPlanner) bindSpecs(specs []*ast.AlterTableSpec) error {
 	p.bindMutations(specs)
 	if err := p.bindAddColumns(); err != nil {
