@@ -240,8 +240,17 @@ func (s *statsUsageImpl) DumpStatsDeltaToKV(forceDump bool, tableIDs ...int64) e
 }
 
 // updateStatsMetaVerForSlowDump updates the version of the dumped tables to a newer TS.
+<<<<<<< HEAD
 func (s *statsUsageImpl) updateStatsMetaVerForSlowDump(tableIDs []int64) (statsVersion uint64, err error) {
 	err = utilstats.CallWithSCtx(s.statsHandle.SPool(), func(sctx sessionctx.Context) error {
+=======
+func (s *Tracker) updateStatsMetaVerForSlowDump(tableIDs []int64) (statsVersion uint64, err error) {
+	err = utilstats.CallWithSCtx(s.pool.SPool(), func(sctx sessionctx.Context) error {
+		// It locks the same stats_meta rows as a dump, so it takes the buckets first too.
+		if err := storage.LockStatsMetaBuckets(utilstats.StatsCtx, sctx, tableIDs...); err != nil {
+			return err
+		}
+>>>>>>> 63d5c7553ac (statistics: lock table ID buckets before rows in stats delta dumps (#74211))
 		statsVersion, err = storage.UpdateStatsMetaVer(utilstats.StatsCtx, sctx, tableIDs...)
 		return err
 	}, utilstats.FlagWrapTxn)
@@ -369,6 +378,16 @@ func (s *statsUsageImpl) dumpStatsDeltaToKV(
 		slices.SortFunc(updates, func(i, j *storage.DeltaUpdate) int {
 			return cmp.Compare(i.TableID, j.TableID)
 		})
+	}
+
+	// Lock the table ID buckets before UpdateStatsMeta locks any row, so dumps of the same tables wait
+	// for each other with no row lock held and cannot deadlock on rows. See LockStatsMetaBuckets.
+	tableIDs := make([]int64, 0, len(updates))
+	for _, update := range updates {
+		tableIDs = append(tableIDs, update.TableID)
+	}
+	if err = storage.LockStatsMetaBuckets(utilstats.StatsCtx, sctx, tableIDs...); err != nil {
+		return nil, errors.Trace(err)
 	}
 
 	// Batch update stats meta.
