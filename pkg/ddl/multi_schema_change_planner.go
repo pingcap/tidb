@@ -79,7 +79,6 @@ type multiSchemaPlanner struct {
 	original, names           map[nameSlot]objKey
 	nodes                     []*mscNode
 	edges                     []mscEdge
-	addedIndexes              map[string]struct{}
 	nextNewID                 int64
 }
 
@@ -90,7 +89,6 @@ func newMultiSchemaPlanner(t *model.TableInfo) *multiSchemaPlanner {
 		objects:        make(map[objKey]*objEntry),
 		original:       make(map[nameSlot]objKey),
 		names:          make(map[nameSlot]objKey),
-		addedIndexes:   make(map[string]struct{}),
 	}
 	seed := func(kind objKind, id int64, name ast.CIStr) {
 		key := objKey{kind, id}
@@ -203,9 +201,6 @@ func (p *multiSchemaPlanner) bindMutations(specs []*ast.AlterTableSpec) {
 	t.Indices = slices.DeleteFunc(t.Indices, func(idx *model.IndexInfo) bool {
 		entry := p.objects[objKey{objIndex, idx.ID}]
 		idx.Name = entry.finalName
-		for _, part := range idx.Columns {
-			part.Name = p.projectedColumnName(part.Name)
-		}
 		return entry.dropped
 	})
 	for _, fk := range t.ForeignKeys {
@@ -213,16 +208,23 @@ func (p *multiSchemaPlanner) bindMutations(specs []*ast.AlterTableSpec) {
 	}
 }
 
-func (p *multiSchemaPlanner) projectForeignKeyColumns(cols []ast.CIStr) {
-	for i, name := range cols {
-		if key, ok := p.original[nameSlot{objColumn, name.L}]; ok && p.objects[key].renamed {
-			cols[i] = p.objects[key].finalName
+func (p *multiSchemaPlanner) projectIndexColumns(idx *model.IndexInfo) {
+	for _, part := range idx.Columns {
+		part.Name = p.projectedColumnName(part.Name)
+		if c := model.FindColumnInfo(p.projectedTable.Columns, part.Name.L); c != nil {
+			part.Offset = c.Offset
 		}
 	}
 }
 
+func (p *multiSchemaPlanner) projectForeignKeyColumns(cols []ast.CIStr) {
+	for i, name := range cols {
+		cols[i] = p.projectedColumnName(name)
+	}
+}
+
 func (p *multiSchemaPlanner) projectedColumnName(name ast.CIStr) ast.CIStr {
-	if key, ok := p.original[nameSlot{objColumn, name.L}]; ok {
+	if key, ok := p.original[nameSlot{objColumn, name.L}]; ok && p.objects[key].renamed {
 		return p.objects[key].finalName
 	}
 	return name
@@ -268,11 +270,7 @@ func (p *multiSchemaPlanner) bindAddColumns() error {
 		c.Offset = i
 	}
 	for _, idx := range t.Indices {
-		for _, part := range idx.Columns {
-			if col := model.FindColumnInfo(t.Columns, part.Name.L); col != nil {
-				part.Offset = col.Offset
-			}
-		}
+		p.projectIndexColumns(idx)
 	}
 	return nil
 }
@@ -411,11 +409,44 @@ func (p *multiSchemaPlanner) buildGraph() error {
 	return nil
 }
 
+var unsupportedMultiSchemaSpecActions = map[ast.AlterTableType]model.ActionType{
+	ast.AlterTableRemovePartitioning:  model.ActionRemovePartitioning,
+	ast.AlterTableDropPartition:       model.ActionDropTablePartition,
+	ast.AlterTableDropFirstPartition:  model.ActionDropTablePartition,
+	ast.AlterTableTruncatePartition:   model.ActionTruncateTablePartition,
+	ast.AlterTableExchangePartition:   model.ActionExchangeTablePartition,
+	ast.AlterTableCoalescePartitions:  model.ActionReorganizePartition,
+	ast.AlterTableReorganizePartition: model.ActionReorganizePartition,
+	ast.AlterTablePartition:           model.ActionAlterTablePartitioning,
+	ast.AlterTableRenameTable:         model.ActionRenameTable,
+	ast.AlterTableSetTiFlashReplica:   model.ActionSetTiFlashReplica,
+	ast.AlterTableDropCheck:           model.ActionDropCheckConstraint,
+	ast.AlterTableAttributes:          model.ActionAlterTableAttributes,
+	ast.AlterTablePartitionAttributes: model.ActionAlterTablePartitionAttributes,
+	ast.AlterTableCache:               model.ActionAlterCacheTable,
+	ast.AlterTableNoCache:             model.ActionAlterNoCacheTable,
+	ast.AlterTableRemoveTTL:           model.ActionAlterTTLRemove,
+	ast.AlterTableSplitIndex:          model.ActionAlterTableSetRegionSplitPolicy,
+}
+
+var unsupportedMultiSchemaOptionActions = map[ast.TableOptionType]model.ActionType{
+	ast.TableOptionAutoIdCache:    model.ActionModifyTableAutoIDCache,
+	ast.TableOptionAutoRandomBase: model.ActionRebaseAutoRandomBase,
+	ast.TableOptionShardRowID:     model.ActionShardRowID,
+	ast.TableOptionTTL:            model.ActionAlterTTLInfo,
+	ast.TableOptionTTLEnable:      model.ActionAlterTTLInfo,
+	ast.TableOptionTTLJobInterval: model.ActionAlterTTLInfo,
+	ast.TableOptionAffinity:       model.ActionAlterTableAffinity,
+}
+
 // Only dispatch clauses whose builders collect every job through multiSchemaBuildCtx.
 // An unsupported clause must never submit a standalone job during compilation.
 func (p *multiSchemaPlanner) checkSpecCapability(s *ast.AlterTableSpec) error {
 	unsupported := func(action model.ActionType) error {
 		return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs(action.String())
+	}
+	if action, ok := unsupportedMultiSchemaSpecActions[s.Tp]; ok {
+		return unsupported(action)
 	}
 	switch s.Tp {
 	case ast.AlterTableAddColumns, ast.AlterTableDropColumn, ast.AlterTableModifyColumn, ast.AlterTableChangeColumn, ast.AlterTableAlterColumn, ast.AlterTableRenameColumn,
@@ -446,19 +477,12 @@ func (p *multiSchemaPlanner) checkSpecCapability(s *ast.AlterTableSpec) error {
 		// The executor applies placement after all other table options.
 		var placement bool
 		for _, opt := range s.Options {
+			if action, ok := unsupportedMultiSchemaOptionActions[opt.Tp]; ok {
+				return unsupported(action)
+			}
 			switch opt.Tp {
-			case ast.TableOptionAutoIdCache:
-				return unsupported(model.ActionModifyTableAutoIDCache)
-			case ast.TableOptionAutoRandomBase:
-				return unsupported(model.ActionRebaseAutoRandomBase)
-			case ast.TableOptionShardRowID:
-				return unsupported(model.ActionShardRowID)
 			case ast.TableOptionPlacementPolicy:
 				placement = true
-			case ast.TableOptionTTL, ast.TableOptionTTLEnable, ast.TableOptionTTLJobInterval:
-				return unsupported(model.ActionAlterTTLInfo)
-			case ast.TableOptionAffinity:
-				return unsupported(model.ActionAlterTableAffinity)
 			case ast.TableOptionAutoIncrement, ast.TableOptionComment, ast.TableOptionCharset, ast.TableOptionCollate, ast.TableOptionEngineAttribute, ast.TableOptionStorageClass, ast.TableOptionEngine, ast.TableOptionRowFormat, ast.TableOptionCompression:
 			default:
 				return dbterror.ErrUnsupportedAlterTableOption
@@ -472,8 +496,6 @@ func (p *multiSchemaPlanner) checkSpecCapability(s *ast.AlterTableSpec) error {
 		return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("masking policy")
 	case ast.AlterTableAffinityPolicy, ast.AlterTablePartitionAffinityPolicy:
 		return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("AFFINITY_POLICY")
-	case ast.AlterTableRemovePartitioning:
-		return unsupported(model.ActionRemovePartitioning)
 	case ast.AlterTableAddPartitions, ast.AlterTableAddLastPartition:
 		if pi := p.origTable.GetPartitionInfo(); pi != nil && (pi.Type == ast.PartitionTypeHash || pi.Type == ast.PartitionTypeKey) {
 			if s.Tp == ast.AlterTableAddLastPartition {
@@ -482,44 +504,16 @@ func (p *multiSchemaPlanner) checkSpecCapability(s *ast.AlterTableSpec) error {
 			return unsupported(model.ActionReorganizePartition)
 		}
 		return unsupported(model.ActionAddTablePartition)
-	case ast.AlterTableDropPartition, ast.AlterTableDropFirstPartition:
-		return unsupported(model.ActionDropTablePartition)
-	case ast.AlterTableTruncatePartition:
-		return unsupported(model.ActionTruncateTablePartition)
-	case ast.AlterTableExchangePartition:
-		return unsupported(model.ActionExchangeTablePartition)
-	case ast.AlterTableCoalescePartitions, ast.AlterTableReorganizePartition:
-		return unsupported(model.ActionReorganizePartition)
-	case ast.AlterTablePartition:
-		return unsupported(model.ActionAlterTablePartitioning)
 	case ast.AlterTablePartitionOptions:
 		for _, opt := range s.Options {
 			if opt.Tp == ast.TableOptionPlacementPolicy {
 				return unsupported(model.ActionAlterTablePartitionPlacement)
 			}
 		}
-	case ast.AlterTableRenameTable:
-		return unsupported(model.ActionRenameTable)
-	case ast.AlterTableSetTiFlashReplica:
-		return unsupported(model.ActionSetTiFlashReplica)
 	case ast.AlterTableAlterCheck:
 		if vardef.EnableCheckConstraint.Load() {
 			return unsupported(model.ActionAlterCheckConstraint)
 		}
-	case ast.AlterTableDropCheck:
-		return unsupported(model.ActionDropCheckConstraint)
-	case ast.AlterTableAttributes:
-		return unsupported(model.ActionAlterTableAttributes)
-	case ast.AlterTablePartitionAttributes:
-		return unsupported(model.ActionAlterTablePartitionAttributes)
-	case ast.AlterTableCache:
-		return unsupported(model.ActionAlterCacheTable)
-	case ast.AlterTableNoCache:
-		return unsupported(model.ActionAlterNoCacheTable)
-	case ast.AlterTableRemoveTTL:
-		return unsupported(model.ActionAlterTTLRemove)
-	case ast.AlterTableSplitIndex:
-		return unsupported(model.ActionAlterTableSetRegionSplitPolicy)
 	case ast.AlterTableWriteable:
 		if s.Writeable {
 			return unsupported(model.ActionUnlockTable)
@@ -691,8 +685,13 @@ func (p *multiSchemaPlanner) topoSort() ([]*mscNode, error) {
 }
 
 type multiSchemaBuildCtx struct {
-	planner *multiSchemaPlanner
-	info    *model.MultiSchemaInfo
+	planner      *multiSchemaPlanner
+	info         *model.MultiSchemaInfo
+	addedIndexes map[string]struct{}
+}
+
+func newMultiSchemaBuildCtx(p *multiSchemaPlanner) *multiSchemaBuildCtx {
+	return &multiSchemaBuildCtx{planner: p, info: model.NewMultiSchemaInfo(), addedIndexes: make(map[string]struct{})}
 }
 
 func (p *multiSchemaPlanner) compile(ctx context.Context, e *executor, sctx sessionctx.Context, ident ast.Ident) error {
@@ -700,7 +699,7 @@ func (p *multiSchemaPlanner) compile(ctx context.Context, e *executor, sctx sess
 	if err != nil {
 		return err
 	}
-	b := &multiSchemaBuildCtx{planner: p, info: model.NewMultiSchemaInfo()}
+	b := newMultiSchemaBuildCtx(p)
 	specs := make([]*ast.AlterTableSpec, len(order))
 	for i, n := range order {
 		specs[i] = n.spec
@@ -731,11 +730,15 @@ func (b *multiSchemaBuildCtx) ownerColumn(c *ast.ColumnName) *ast.ColumnName {
 }
 
 func (b *multiSchemaBuildCtx) ownerPosition(pos *ast.ColumnPosition) *ast.ColumnPosition {
-	if b == nil || pos == nil || pos.Tp != ast.ColumnPositionAfter {
+	if b == nil || len(b.planner.edges) == 0 || pos == nil || pos.Tp != ast.ColumnPositionAfter {
+		return pos
+	}
+	col := b.ownerColumn(pos.RelativeColumn)
+	if col == pos.RelativeColumn {
 		return pos
 	}
 	cp := *pos
-	cp.RelativeColumn = b.ownerColumn(pos.RelativeColumn)
+	cp.RelativeColumn = col
 	return &cp
 }
 
@@ -779,10 +782,10 @@ func (b *multiSchemaBuildCtx) submit(e *executor, ctx sessionctx.Context, w *Job
 		t.ForeignKeys = slices.DeleteFunc(t.ForeignKeys, func(f *model.FKInfo) bool { return f.Name.L == name.L })
 	case model.ActionAddIndex, model.ActionAddPrimaryKey:
 		arg := w.JobArgs.(*model.ModifyIndexArgs).IndexArgs[0]
-		if _, added := p.addedIndexes[arg.IndexName.L]; added || t.FindIndexByName(arg.IndexName.L) != nil {
+		if _, added := b.addedIndexes[arg.IndexName.L]; added || t.FindIndexByName(arg.IndexName.L) != nil {
 			return dbterror.ErrOperateSameIndex.GenWithStackByArgs(arg.IndexName.L)
 		}
-		p.addedIndexes[arg.IndexName.L] = struct{}{}
+		b.addedIndexes[arg.IndexName.L] = struct{}{}
 		p.projectIndex(arg, w.Type == model.ActionAddPrimaryKey)
 	}
 	collectSubJob(b.info, w)
@@ -813,7 +816,7 @@ func (p *multiSchemaPlanner) projectIndex(arg *model.IndexArg, primary bool) {
 	t.Indices = append(t.Indices, idx)
 }
 
-func (p *multiSchemaPlanner) validate(info *model.MultiSchemaInfo, is infoschema.InfoSchema, sctx sessionctx.Context, schema ast.CIStr) error {
+func (p *multiSchemaPlanner) validate(info *model.MultiSchemaInfo, is infoschema.InfoSchema, sctx sessionctx.Context, schema ast.CIStr, baseTable *model.TableInfo) error {
 	t := p.projectedTable
 	if err := checkVisibleColumnCnt(t, 0, 0); err != nil {
 		return err
@@ -824,16 +827,11 @@ func (p *multiSchemaPlanner) validate(info *model.MultiSchemaInfo, is infoschema
 	for _, idx := range p.origTable.Indices {
 		if p.objects[objKey{objIndex, idx.ID}].dropped {
 			drop := idx.Clone()
-			for _, part := range drop.Columns {
-				part.Name = p.projectedColumnName(part.Name)
-				if c := model.FindColumnInfo(t.Columns, part.Name.L); c != nil {
-					part.Offset = c.Offset
-				}
-			}
+			p.projectIndexColumns(drop)
 			if err := checkIndexNeededInForeignKey(is, schema.L, t, drop, p); err != nil {
 				return err
 			}
 		}
 	}
-	return checkOperateBaseTableDependentMViewMinMaxIndexConstraints(is, sctx, schema, p.origTable, t, info)
+	return checkOperateBaseTableDependentMViewMinMaxIndexConstraints(is, sctx, schema, baseTable, t, info)
 }

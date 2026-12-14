@@ -2598,7 +2598,7 @@ func (e *executor) submitMultiSchemaChange(ctx sessionctx.Context, ti ast.Ident,
 	}
 	job.AddSystemVars(vardef.TiDBEnableDDLAnalyze, getEnableDDLAnalyze(ctx))
 	job.AddSystemVars(vardef.TiDBAnalyzeVersion, getAnalyzeVersion(ctx))
-	err = planner.validate(info, e.infoCache.GetLatest(), ctx, schema.Name)
+	err = planner.validate(info, e.infoCache.GetLatest(), ctx, schema.Name, t.Meta())
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -6362,7 +6362,7 @@ func (e *executor) createForeignKey(bctx *multiSchemaBuildCtx, ctx sessionctx.Co
 		// A standalone foreign key and its supporting index must commit together.
 		if bctx == nil {
 			localPlanner = newMultiSchemaPlanner(t.Meta())
-			bctx = &multiSchemaBuildCtx{planner: localPlanner, info: model.NewMultiSchemaInfo()}
+			bctx = newMultiSchemaBuildCtx(localPlanner)
 		}
 		indexPartSpecifications := make([]*ast.IndexPartSpecification, 0, len(fkInfo.Cols))
 		for _, col := range fkInfo.Cols {

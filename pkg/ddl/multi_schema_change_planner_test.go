@@ -17,6 +17,7 @@ package ddl
 import (
 	"testing"
 
+	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -103,7 +104,7 @@ func TestMultiSchemaPlannerExpressionProjection(t *testing.T) {
 			parts[0].Column = &ast.ColumnName{Name: hidden.Name}
 			arg.HiddenCols = []*model.ColumnInfo{hidden}
 		}
-		b := &multiSchemaBuildCtx{planner: newMultiSchemaPlanner(&model.TableInfo{}), info: model.NewMultiSchemaInfo()}
+		b := newMultiSchemaBuildCtx(newMultiSchemaPlanner(&model.TableInfo{}))
 		w := NewJobWrapperWithArgs(&model.Job{Type: model.ActionAddIndex}, &model.ModifyIndexArgs{IndexArgs: []*model.IndexArg{arg}}, false)
 		require.NoError(t, b.submit(nil, nil, w))
 		require.Empty(t, b.planner.projectedTable.Indices)
@@ -121,4 +122,36 @@ func TestMultiSchemaPlannerMixedIndexPublication(t *testing.T) {
 	require.Equal(t, model.StatePublic, hidden.State)
 	require.Same(t, hidden, tbl.Columns[0])
 	require.Same(t, added, tbl.Columns[idx.Columns[1].Offset])
+}
+
+func TestMultiSchemaPlannerRefreshedMView(t *testing.T) {
+	a, b, ia := ast.NewCIStr("a"), ast.NewCIStr("b"), ast.NewCIStr("ia")
+	orig := &model.TableInfo{
+		ID: 1, Name: ast.NewCIStr("t"), State: model.StatePublic,
+		Columns: []*model.ColumnInfo{{ID: 1, Name: a, State: model.StatePublic}, {ID: 2, Name: b, Offset: 1, State: model.StatePublic}},
+		Indices: []*model.IndexInfo{{ID: 1, Name: ia, State: model.StatePublic, Columns: []*model.IndexColumn{{Name: a, Length: -1}}}},
+	}
+	p := newMultiSchemaPlanner(orig)
+	stmt, err := parser.New().ParseOneStmt("alter table t add c int, drop index ia", "", "")
+	require.NoError(t, err)
+	require.NoError(t, p.bindSpecs(stmt.(*ast.AlterTableStmt).Specs))
+
+	// A view created after planning now depends on the index being dropped.
+	base := orig.Clone()
+	base.MaterializedViewBase = &model.MaterializedViewBaseInfo{MLogID: 2, MViewIDs: []int64{3}}
+	is := infoschema.MockInfoSchema([]*model.TableInfo{
+		base,
+		{ID: 2, Name: ast.NewCIStr("mlog"), State: model.StatePublic,
+			MaterializedViewLog: &model.MaterializedViewLogInfo{BaseTableID: 1, Columns: []ast.CIStr{a, b}},
+		},
+		{ID: 3, Name: ast.NewCIStr("mv"), State: model.StatePublic,
+			MaterializedView: &model.MaterializedViewInfo{BaseTableIDs: []int64{1}, SQLContent: "select a,min(b),count(1) from t group by a"},
+		},
+	})
+	info := model.NewMultiSchemaInfo()
+	info.SubJobs = []*model.SubJob{
+		{Type: model.ActionAddColumn},
+		{Type: model.ActionDropIndex, JobArgs: &model.ModifyIndexArgs{IndexArgs: []*model.IndexArg{{IndexName: ia}}}},
+	}
+	require.ErrorContains(t, p.validate(info, is, nil, ast.NewCIStr("test"), base), "required by materialized view mv")
 }
