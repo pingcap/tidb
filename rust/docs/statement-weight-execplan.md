@@ -184,3 +184,9 @@ them at high load.
   removed 92% of remote wakes but lost cross-worker batching: TiKV CPU
   101 -> 174 us/q, tidb 90 -> 117, TPS flat. Batching is worth more than
   the hop; reverted.
+- 2026-12-15: two batch homes per store (each 2 of the 4 connections,
+  callers split by worker) halve the network thread's wake load: Get RPC
+  226 -> 214 us, batch_wait 45 -> 33, but batches 5.4 -> 2.3 requests and
+  tidb CPU 90.7 -> 105 us/q for +0.7% TPS (alternated twice, one binary,
+  temporary switch, gone). Kept one home: point_select 50.5k against Go's
+  50.8-51.1k at 10% less CPU per query.
