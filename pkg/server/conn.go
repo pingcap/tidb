@@ -825,14 +825,15 @@ func (cc *clientConn) authSha(ctx context.Context, resp handshake.Response41) ([
 
 // cachingSha2FastAuth reports whether the scramble can be accepted without a full authentication.
 func (cc *clientConn) cachingSha2FastAuth(ctx context.Context, scramble []byte) bool {
-	if cc.getCtx() == nil {
+	tctx := cc.getCtx()
+	if tctx == nil {
 		return false
 	}
 	host, _, err := cc.PeerHost("YES", false)
 	if err != nil {
 		return false
 	}
-	return cc.ctx.VerifyCachingSha2FastAuth(ctx, &auth.UserIdentity{Username: cc.user, Hostname: host}, cc.salt, scramble)
+	return tctx.VerifyCachingSha2FastAuth(ctx, &auth.UserIdentity{Username: cc.user, Hostname: host}, cc.salt, scramble)
 }
 
 // authSM3 implements the tidb_sm3_password specific part of the protocol.
