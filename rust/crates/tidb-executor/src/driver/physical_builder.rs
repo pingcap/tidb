@@ -8076,15 +8076,17 @@ pub(super) fn planned_result_columns(
 /// roots are already physical plans before executor construction begins.
 pub(super) fn open_query(
     query: &tidb_ast::QueryStmt,
-    physical: &mut PhysicalPlan,
+    shared: &mut std::sync::Arc<PhysicalPlan>,
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> Result<super::RecordSet, DriverError> {
+    // Mutated (copied first only if still shared) until published; the
+    // process list then keeps a reference, as Go keeps the plan pointer.
     // Go `runStmt` -> `ExecStmt.Exec`: build the executor and open it --
     // or, for a prepared point get in autocommit (`stmt.PsStmt`, set when
     // `IsSafeToReusePointGetExecutor` holds and the plan is a
     // `PointGetPlan`), `ExecStmt.PointGet`.
-    if matches!(physical, PhysicalPlan::PointGet(_))
+    if matches!(&**shared, PhysicalPlan::PointGet(_))
         && ctx.is_prepared_execution()
         && !ctx.pessimistic_transaction()
         && !ctx.optimistic_transaction()
@@ -8095,9 +8097,10 @@ pub(super) fn open_query(
     } else {
         super::begin_run_stmt_region();
     }
-    prepare_execution_plan(physical, catalog, ctx)?;
-    crate::isolation_advise::advise_optimize_with_plan(ctx, physical, false);
-    crate::explain::publish_physical_process_info(ctx, physical, catalog)?;
+    prepare_execution_plan(PhysicalPlan::make_unique(shared), catalog, ctx)?;
+    crate::isolation_advise::advise_optimize_with_plan(ctx, shared, false);
+    crate::explain::publish_shared_physical_process_info(ctx, shared, catalog)?;
+    let physical: &PhysicalPlan = shared;
     let root = build(physical, catalog, ctx)?;
     let columns = match query {
         tidb_ast::QueryStmt::Select(select) => {

@@ -319,6 +319,29 @@ mod tests {
     use tidb_planner_property::{MppPartitionColumn, MppPartitionType};
     use tidb_planner_property::stats_info::StatsInfo;
 
+    /// `make_unique` mutates a plan nothing else holds in place, and copies
+    /// a shared one first: the other holder keeps the tree it had.
+    #[test]
+    fn make_unique_copies_only_a_shared_plan() {
+        let allocator = PlanIdAllocator::default();
+        let dual = |rows| {
+            PhysicalPlan::TableDual(PhysicalTableDual { base: BasePhysicalPlan::new(&allocator, "Dual", 0), row_count: rows })
+        };
+        let mut plan = std::sync::Arc::new(dual(1));
+        let before = std::sync::Arc::as_ptr(&plan);
+        if let PhysicalPlan::TableDual(dual) = PhysicalPlan::make_unique(&mut plan) {
+            dual.row_count = 2;
+        }
+        assert_eq!(std::sync::Arc::as_ptr(&plan), before, "a unique plan is changed in place");
+        let held = std::sync::Arc::clone(&plan);
+        if let PhysicalPlan::TableDual(dual) = PhysicalPlan::make_unique(&mut plan) {
+            dual.row_count = 3;
+        }
+        assert_ne!(std::sync::Arc::as_ptr(&plan), std::sync::Arc::as_ptr(&held));
+        assert!(matches!(&*held, PhysicalPlan::TableDual(dual) if dual.row_count == 2), "the holder's tree is untouched");
+        assert!(matches!(&*plan, PhysicalPlan::TableDual(dual) if dual.row_count == 3));
+    }
+
     fn mpp_task(allocator: &PlanIdAllocator) -> MppTask {
         let mut base = BasePhysicalPlan::new(allocator, "Dual", 0);
         base.base.set_stats(Some(StatsInfo::new(8.0, [])));

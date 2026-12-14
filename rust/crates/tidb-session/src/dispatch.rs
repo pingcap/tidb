@@ -197,7 +197,7 @@ pub(crate) fn query_has_lock(stmt: &Stmt) -> bool {
 /// `used` records whether the schema still matched while the catalog was
 /// locked; a moved schema falls through to ordinary physical planning.
 struct RetainedSelectPlan<'a> {
-    physical: &'a mut tidb_planner_core_operator_physicalop::PhysicalPlan,
+    physical: &'a mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
     schema_version: u64,
     used: &'a mut bool,
 }
@@ -269,7 +269,7 @@ pub(crate) struct CompiledDml {
 pub(crate) struct CompiledQuery {
     stmt: Stmt,
     current_db: String,
-    physical: tidb_planner_core_operator_physicalop::PhysicalPlan,
+    physical: std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
     stmt_hints: tidb_hint::StmtHints,
     warnings_start: usize,
 }
@@ -1143,7 +1143,7 @@ impl Session {
                     sql,
                     statement.clone(),
                     Some(privilege_requests),
-                    physical,
+                    tidb_planner_core_operator_physicalop::PhysicalPlan::make_unique(physical),
                 )?;
                 if let (StmtOutput::Affected(count), tidb_ast::Stmt::Dml(dml)) =
                     (&output, statement)
@@ -2040,7 +2040,7 @@ impl Session {
             CompiledQuery {
                 stmt,
                 current_db,
-                physical,
+                physical: std::sync::Arc::new(physical),
                 stmt_hints,
                 warnings_start,
             },
@@ -2168,7 +2168,7 @@ impl Session {
         self.with_catalog_retrieving(ctx, |catalog| {
             compiled = match select_plan {
                 Some(retained) if retained.schema_version == catalog.schema_version() => None,
-                _ => Some(tidb_executor::driver::compile_query_plan(query, catalog, current_db, ctx)?),
+                _ => Some(std::sync::Arc::new(tidb_executor::driver::compile_query_plan(query, catalog, current_db, ctx)?)),
             };
             Ok(())
         })?;

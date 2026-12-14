@@ -471,7 +471,10 @@ mod tests {
 #[derive(Debug)]
 pub struct CachedPlan {
     statement: tidb_ast::Stmt,
-    physical: PhysicalPlan,
+    /// Shared with the process list of the execution that ran it; the next
+    /// execution rebuilds it in place, copying it only if that execution's
+    /// tree is still read ([`PhysicalPlan::make_unique`]).
+    physical: std::sync::Arc<PhysicalPlan>,
     generation: u64,
     /// Go `PlanCacheStmt.NormalizedPlan` / `PlanDigest`, shared by every
     /// execution of this entry.
@@ -484,7 +487,7 @@ impl CachedPlan {
     pub fn new(statement: tidb_ast::Stmt, physical: PhysicalPlan) -> Self {
         Self {
             statement,
-            physical,
+            physical: std::sync::Arc::new(physical),
             generation: 0,
             digest: std::sync::Arc::default(),
         }
@@ -492,14 +495,14 @@ impl CachedPlan {
 
     /// The cached plan itself.
     pub fn physical_mut(&mut self) -> &mut PhysicalPlan {
-        &mut self.physical
+        PhysicalPlan::make_unique(&mut self.physical)
     }
 
     /// A copy an execution owns, sharing the entry's digest.
     pub fn clone_for_execution(&self) -> Self {
         Self {
             statement: self.statement.clone(),
-            physical: self.physical.deep_clone(),
+            physical: std::sync::Arc::new(self.physical.deep_clone()),
             generation: self.generation,
             digest: std::sync::Arc::clone(&self.digest),
         }
@@ -536,7 +539,7 @@ impl CachedPlan {
                 &needs_statement,
             )
         };
-        let rebuilt = self.physical.rebuild_plan_for_cache_in_place(
+        let rebuilt = PhysicalPlan::make_unique(&mut self.physical).rebuild_plan_for_cache_in_place(
             &crate::plan_cache_rebuild::CachedPlanRebuildContext::new(values)
                 .with_deferred_evaluator(&evaluator),
         );
@@ -557,7 +560,7 @@ impl CachedPlan {
     pub fn execution_mut(
         &mut self,
         generation: u64,
-    ) -> Option<(&tidb_ast::Stmt, &mut PhysicalPlan)> {
+    ) -> Option<(&tidb_ast::Stmt, &mut std::sync::Arc<PhysicalPlan>)> {
         (self.generation == generation).then_some((&self.statement, &mut self.physical))
     }
 }
@@ -581,7 +584,7 @@ pub fn cached_query_plan(
     Ok(Some((
         CachedPlan {
             statement: tidb_ast::Stmt::Query(tidb_ast::NodeBox::new(query.clone())),
-            physical,
+            physical: std::sync::Arc::new(physical),
             generation: 0,
             digest: std::sync::Arc::default(),
         },
@@ -2058,7 +2061,7 @@ impl PlanCacheExecution {
     /// session statement funnel; this type does not own another executor.
     pub fn with_plan<R>(
         &self,
-        callback: impl FnOnce(&Stmt, &mut tidb_planner_core_operator_physicalop::PhysicalPlan) -> R,
+        callback: impl FnOnce(&Stmt, &mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>) -> R,
     ) -> Option<R> {
         let mut cached = self.cached_plan.lock().ok()?;
         let (statement, physical) = cached.execution_mut(self.generation)?;

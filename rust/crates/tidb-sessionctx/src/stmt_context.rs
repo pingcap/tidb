@@ -9131,7 +9131,7 @@ impl Columns for StmtContext {
     fn time_zone(&self) -> tidb_datatype::SessionTimeZone {
         self.time_zone
             .clone()
-            .unwrap_or(tidb_datatype::SessionTimeZone::Fixed {
+            .unwrap_or_else(|| tidb_datatype::SessionTimeZone::Fixed {
                 name: "UTC".to_owned(),
                 offset_secs: 0,
             })

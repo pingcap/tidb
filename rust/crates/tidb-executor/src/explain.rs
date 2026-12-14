@@ -222,12 +222,33 @@ pub fn publish_physical_process_info(
     physical: &tidb_planner_core_operator_physicalop::PhysicalPlan,
     catalog: &tidb_infoschema::SessionExtendedInfoSchema,
 ) -> Result<(), tidb_driver_error::DriverError> {
+    publish_process_info_over(ctx, || std::sync::Arc::new(physical.deep_clone()), catalog)
+}
+
+/// [`publish_physical_process_info`] for a plan the caller shares: the
+/// process list keeps a reference to it (Go's plan pointer), not a copy.
+///
+/// # Errors
+/// The quarantine error of a KILL runaway watch.
+pub fn publish_shared_physical_process_info(
+    ctx: &crate::StmtContext,
+    physical: &std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
+    catalog: &tidb_infoschema::SessionExtendedInfoSchema,
+) -> Result<(), tidb_driver_error::DriverError> {
+    publish_process_info_over(ctx, || std::sync::Arc::clone(physical), catalog)
+}
+
+fn publish_process_info_over(
+    ctx: &crate::StmtContext,
+    stored: impl FnOnce() -> std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
+    catalog: &tidb_infoschema::SessionExtendedInfoSchema,
+) -> Result<(), tidb_driver_error::DriverError> {
     let Some(execution_started) = ctx.begin_physical_process_info() else {
         return Ok(());
     };
-    let plan = process_plan_info_with_brief(
+    let plan = process_plan_info_over(
         ctx,
-        physical,
+        stored(),
         catalog,
         ctx.publishes_brief_binary_plan(),
     );
@@ -246,7 +267,22 @@ pub fn process_plan_info_with_brief(
     catalog: &SessionExtendedInfoSchema,
     with_brief: bool,
 ) -> crate::ProcessPlanInfo {
-    let stored = std::sync::Arc::new(physical.deep_clone());
+    process_plan_info_over(
+        statement_context,
+        std::sync::Arc::new(physical.deep_clone()),
+        catalog,
+        with_brief,
+    )
+}
+
+/// [`process_plan_info_with_brief`] over the tree the process info keeps.
+fn process_plan_info_over(
+    statement_context: &crate::StmtContext,
+    stored: std::sync::Arc<PhysicalPlan>,
+    catalog: &SessionExtendedInfoSchema,
+    with_brief: bool,
+) -> crate::ProcessPlanInfo {
+    let physical: &PhysicalPlan = &stored;
     // The summary and the slow log render the encodings when they sample or
     // write the plan (Go `LazyInfo`), after the statement ran.
     let plan_source = {
@@ -306,7 +342,7 @@ pub fn process_plan_info_with_brief(
         // Go `runStmt`: a binary-protocol EXECUTE's `currentPlan` is nil, so
         // its process info publishes no plan.
         stmt_plan: Some(crate::StoredPlan::new(std::sync::Arc::clone(&stored))),
-        plan: with_brief.then(|| crate::StoredPlan::new(stored)),
+        plan: with_brief.then(|| crate::StoredPlan::new(std::sync::Arc::clone(&stored))),
         // Go `SetProcessInfo`'s `RuntimeStatsColl: sc.RuntimeStatsColl`.
         runtime_stats_coll: statement_context
             .executor_runtime_stats_source()
