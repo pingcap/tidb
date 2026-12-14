@@ -1458,11 +1458,32 @@ func addHistoricalData(ctx context.Context, sqlExecutor sqlexec.SQLExecutor, use
 	return nil
 }
 
+// isNativePasswordHash reports whether pwd has the stored format of a
+// mysql_native_password hash: '*' followed by 40 hex digits. A
+// caching_sha2_password / tidb_sm3_password hash never has it: those are 70
+// bytes long and start with '$'.
+func isNativePasswordHash(pwd string) bool {
+	return len(pwd) == mysql.PWDHashLen+1 && pwd[0] == '*'
+}
+
 // checkPasswordsMatch used to compare whether the password encrypted with mysql.AuthCachingSha2Password or mysql.AuthTiDBSM3Password is repeated.
 func checkPasswordsMatch(rows []chunk.Row, oldPwd, authPlugin string) (bool, error) {
 	for _, row := range rows {
 		if !row.IsNull(0) {
 			pwd := row.GetString(0)
+			// The history of an account can hold mysql_native_password hashes
+			// although authPlugin is a hashing plugin: a legacy mysql.user row
+			// with an empty plugin column is resolved through
+			// default_authentication_plugin, so entries recorded while that
+			// default was mysql_native_password stay behind when it changes.
+			// Compare such an entry in its own format instead of failing to
+			// decode it as an authPlugin hash, which would abort the statement.
+			if isNativePasswordHash(pwd) {
+				if pwd == auth.EncodePassword(oldPwd) {
+					return false, nil
+				}
+				continue
+			}
 			authok, err := auth.CheckHashingPassword([]byte(pwd), oldPwd, authPlugin)
 			if err != nil {
 				logutil.BgLogger().Error("Failed to check caching_sha2_password", zap.Error(err))
