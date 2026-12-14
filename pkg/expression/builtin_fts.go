@@ -91,6 +91,15 @@ func (c *ftsMatchWordFunctionClass) getFunction(ctx BuildContext, args []Express
 	if argAgainstConstant.Value.Kind() != types.KindString {
 		return nil, ErrNotSupportedYet.GenWithStackByArgs("match against a non-constant string")
 	}
+	// Legacy callers omit the parser selector. Normalize them to the same
+	// expression as a SQL call without WITH PARSER.
+	if len(args) == 2 {
+		parserArg, err := NewFTSParserArg(nil)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, parserArg)
+	}
 	argsMatch := args[1 : len(args)-1]
 	if _, ok := ftsParserNames(args[len(args)-1], len(argsMatch)); !ok {
 		return nil, errors.New("invalid FTS_MATCH_WORD parser argument")

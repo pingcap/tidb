@@ -195,6 +195,18 @@ func TestFTSMatchWordParserArgument(t *testing.T) {
 		return fn.(*ScalarFunction)
 	}
 
+	t.Run("legacy two-argument call uses the default parser", func(t *testing.T) {
+		legacy, err := NewFunction(ctx, ast.FTSMatchWord, types.NewFieldType(mysql.TypeDouble), NewStrConst("hello"), column)
+		require.NoError(t, err)
+		parserArg, err := NewFTSParserArg([]string{""})
+		require.NoError(t, err)
+		withDefault, err := NewFunction(ctx, ast.FTSMatchWord, types.NewFieldType(mysql.TypeDouble), NewStrConst("hello"), column, parserArg)
+		require.NoError(t, err)
+		require.True(t, withDefault.Equals(legacy))
+		require.NoError(t, VerifyArgsWrapper(ast.FTSMatchWord, 2))
+		require.Error(t, VerifyArgsWrapper(ast.FTSMatchWord, 1))
+	})
+
 	standard := newMatchWord(column, "STANDARD")
 	ngram := newMatchWord(column, "NGRAM")
 	require.False(t, standard.Equal(ctx, ngram))
