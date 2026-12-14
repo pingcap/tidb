@@ -370,26 +370,29 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             // Go also forces the entry while runtime tracing is on; this node
             // has no runtime tracer.
             force = tidb_logutil::get_level() <= tidb_log::Level::Debug;
-            if !self.instance_switch_on(tidb_vardef::tidb_vars::TIDB_ENABLE_SLOW_LOG) && !force {
+            // Go `cfg := config.GetGlobalConfig()`: `cfg.Instance.EnableSlowLog.Load()`.
+            let cfg = tidb_config::config_tree::config::get_global_config();
+            if !cfg.instance.enable_slow_log.load() && !force {
                 return;
             }
-            let effective = tidb_variable::slow_log_rules::EffectiveSlowLogRules::new(
-                &self
-                    .session_vars()
-                    .slow_log_rules().to_owned(),
-                &tidb_variable::slow_log_rules::global_slow_log_rules(),
-                conn_id,
-            );
+            // No rules anywhere is the common case: nothing to parse.
+            let session_rules = self.session_vars().slow_log_rules();
+            let effective = if session_rules.is_empty()
+                && !tidb_variable::slow_log_rules::has_global_slow_log_rules()
+            {
+                tidb_variable::slow_log_rules::EffectiveSlowLogRules::new("", "", conn_id)
+            } else {
+                tidb_variable::slow_log_rules::EffectiveSlowLogRules::new(
+                    &session_rules.to_owned(),
+                    &tidb_variable::slow_log_rules::global_slow_log_rules(),
+                    conn_id,
+                )
+            };
             if effective.is_empty() {
-                // Go stores the threshold as `uint64(TidbOptInt64(..))`, so a
-                // negative one never selects a statement.
-                let threshold = self
-                    .session_vars()
-                    .get_system(tidb_vardef::tidb_vars::TIDB_SLOW_LOG_THRESHOLD)
-                    .ok()
-                    .and_then(|value| value.parse::<i64>().ok())
-                    .unwrap_or(tidb_logutil::DEFAULT_SLOW_THRESHOLD as i64);
-                match_rules = elapsed >= Duration::from_millis(threshold as u64);
+                // Go `cfg.Instance.SlowThreshold`, stored as
+                // `uint64(TidbOptInt64(..))`: a negative one never selects a
+                // statement.
+                match_rules = elapsed >= Duration::from_millis(cfg.instance.slow_threshold);
                 if !match_rules && !force {
                     return;
                 }

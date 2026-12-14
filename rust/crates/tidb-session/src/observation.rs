@@ -1149,7 +1149,8 @@ impl Session {
 
     /// Go `logGeneralQuery`: one `GENERAL_LOG` entry per user statement.
     fn log_general_query(&self, observation: &StatementObservation, schema_version: i64) {
-        if !self.instance_switch_on(tidb_vardef::tidb_vars::TIDB_GENERAL_LOG) || self.vars.restricted_sql
+        // Go `vardef.ProcessGeneralLog.Load()`.
+        if !tidb_vardef::PROCESS_GENERAL_LOG.load(std::sync::atomic::Ordering::SeqCst) || self.vars.restricted_sql
         {
             return;
         }
