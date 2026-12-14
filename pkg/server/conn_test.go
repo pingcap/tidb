@@ -2519,6 +2519,77 @@ func TestChangeUserCachingSha2FastAuth(t *testing.T) {
 	}
 }
 
+// TestHandshakeCachingSha2FastAuthAfterSwitch checks that the scramble a client sends in
+// reply to an auth switch request is accepted through fast authentication, without TLS.
+func TestHandshakeCachingSha2FastAuthAfterSwitch(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("CREATE USER sha2switch IDENTIFIED WITH caching_sha2_password BY 'password'")
+	salt := []byte("12345678901234567890")
+	scramble := auth.CachingSha2Scramble("password", salt)
+
+	primer, err := session.CreateSession4Test(store)
+	require.NoError(t, err)
+	require.NoError(t, primer.Auth(&auth.UserIdentity{Username: "sha2switch", Hostname: "localhost"}, []byte("password"), salt, nil))
+	primer.Close()
+
+	cfg := serverutil.NewTestConfig()
+	cfg.Port, cfg.Status.StatusPort = 0, 0
+	srv, err := NewServer(cfg, NewTiDBDriver(store))
+	require.NoError(t, err)
+	defer srv.Close()
+
+	var input, output bytes.Buffer
+	// The reply to the switch request. No full authentication follows.
+	input.Write(append([]byte{byte(len(scramble)), 0, 0, 1}, scramble...))
+	brc := serverutil.NewBufferedReadConn(&testutil.BytesConn{Buffer: input})
+	pkt := packetio.New(brc)
+	pkt.SetBufWriter(bufio.NewWriter(&output))
+	cc := &clientConn{
+		connectionID: 1,
+		alloc:        arena.NewAllocator(1024),
+		chunkAlloc:   chunk.NewAllocator(),
+		peerHost:     "localhost",
+		collation:    mysql.DefaultCollationID,
+		capability:   mysql.ClientProtocol41 | mysql.ClientPluginAuth,
+		pkt:          pkt,
+		bufReadConn:  brc,
+		server:       srv,
+		user:         "sha2switch",
+		authPlugin:   mysql.AuthNativePassword,
+		salt:         salt,
+	}
+	resp := handshake.Response41{
+		Capability: mysql.ClientProtocol41 | mysql.ClientPluginAuth,
+		AuthPlugin: mysql.AuthNativePassword,
+		Auth:       []byte("a native scramble..."),
+	}
+	require.NoError(t, cc.handleAuthPlugin(context.Background(), &resp))
+	defer func() { require.NoError(t, cc.getCtx().Close()) }()
+	require.Equal(t, mysql.AuthCachingSha2Password, resp.AuthPlugin)
+	require.Equal(t, scramble, resp.Auth)
+
+	authData, err := cc.authSha(context.Background(), resp)
+	require.NoError(t, err)
+	require.NoError(t, cc.openSessionAndDoAuth(authData, resp.AuthPlugin, 0))
+	require.Equal(t, "sha2switch", cc.ctx.GetSessionVars().User.Username)
+	require.Nil(t, cc.ctx.GetSessionVars().TLSConnectionState)
+
+	packets := packetio.New(serverutil.NewBufferedReadConn(&testutil.BytesConn{Buffer: output}))
+	response, err := packets.ReadPacket()
+	require.NoError(t, err)
+	expected := append([]byte{mysql.AuthSwitchRequest}, mysql.AuthCachingSha2Password...)
+	expected = append(expected, 0)
+	expected = append(expected, salt...)
+	require.Equal(t, append(expected, 0), response)
+	packets.SetSequence(2)
+	response, err = packets.ReadPacket()
+	require.NoError(t, err)
+	require.Equal(t, []byte{1, 3}, response)
+	_, err = packets.ReadPacket()
+	require.ErrorIs(t, err, io.EOF)
+}
+
 func TestChangeUserAuthSocket(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
