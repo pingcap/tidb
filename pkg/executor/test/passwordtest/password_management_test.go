@@ -315,6 +315,20 @@ func TestPasswordHistoryNativeEntriesWithHashingDefaultPlugin(t *testing.T) {
 		tk.MustQuery("SELECT COUNT(*) FROM mysql.password_history WHERE User = 'dphist' AND Password LIKE '$A$005$%'").Check(testkit.Rows("2"))
 		tk.MustGetErrCode("ALTER USER dphist IDENTIFIED BY 'p3'", errno.ErrExistsInHistoryPassword)
 		tk.MustGetErrCode("SET PASSWORD FOR dphist = 'p1'", errno.ErrExistsInHistoryPassword)
+
+		// A native hash given with IDENTIFIED WITH ... AS is stored as
+		// written, so the history can hold it in lowercase hex. It is still
+		// the same password.
+		tk.MustExec("SET GLOBAL default_authentication_plugin = 'mysql_native_password'")
+		tk.MustExec("DROP USER dphist")
+		lowercaseHash := strings.ToLower(auth.EncodePassword("p1"))
+		tk.MustExec(fmt.Sprintf("CREATE USER dphist IDENTIFIED WITH mysql_native_password AS '%s' PASSWORD HISTORY 5", lowercaseHash))
+		tk.MustQuery("SELECT Password FROM mysql.password_history WHERE User = 'dphist'").Check(testkit.Rows(lowercaseHash))
+		tk.MustExec("UPDATE mysql.user SET plugin = '' WHERE User = 'dphist'")
+		tk.MustExec("FLUSH PRIVILEGES")
+		tk.MustExec(fmt.Sprintf("SET GLOBAL default_authentication_plugin = '%s'", plugin))
+		tk.MustGetErrCode("ALTER USER dphist IDENTIFIED BY 'p1'", errno.ErrExistsInHistoryPassword)
+		tk.MustGetErrCode("SET PASSWORD FOR dphist = 'p1'", errno.ErrExistsInHistoryPassword)
 	}
 }
 

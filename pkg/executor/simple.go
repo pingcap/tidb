@@ -1480,8 +1480,11 @@ func checkPasswordsMatch(rows []chunk.Row, oldPwd, authPlugin string) (bool, err
 			// default was mysql_native_password stay behind when it changes.
 			// Compare such an entry in its own format instead of failing to
 			// decode it as an authPlugin hash, which would abort the statement.
+			// The hex digits are compared without regard to case: a hash set
+			// with IDENTIFIED WITH ... AS is stored as written, while
+			// EncodePassword emits uppercase.
 			if isNativePasswordHash(pwd) {
-				if pwd == auth.EncodePassword(oldPwd) {
+				if strings.EqualFold(pwd, auth.EncodePassword(oldPwd)) {
 					return false, nil
 				}
 				continue
