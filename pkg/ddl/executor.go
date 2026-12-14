@@ -3808,7 +3808,6 @@ func (e *executor) dropColumn(bctx *multiSchemaBuildCtx, ctx sessionctx.Context,
 		if err != nil {
 			return err
 		}
-
 	}
 	job := &model.Job{
 		Version:        model.GetJobVerInUse(),
@@ -6542,7 +6541,6 @@ func (e *executor) dropIndex(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, 
 		if err != nil {
 			return err
 		}
-
 	}
 	jobTp := model.ActionDropIndex
 	if isPK {
