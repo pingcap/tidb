@@ -133,9 +133,17 @@ func TestShowDistributionJobs(t *testing.T) {
 		"rule":    "leader-scatter",
 		"status":  "pending",
 		"timeout": 30 * time.Minute,
+	}, {
+		"job-id":  float64(3),
+		"alias":   "test.partition(x).partition(p0)",
+		"engine":  "tikv",
+		"rule":    "leader-scatter",
+		"status":  "pending",
+		"timeout": 30 * time.Minute,
 	}}
 	tk.MustQuery("show distribution jobs").Check(testkit.Rows(
-		"2 test t2 partition(p.dot,p1) tikv leader-scatter pending 30m0s <nil> <nil> <nil>"))
+		"2 test t2 partition(p.dot,p1) tikv leader-scatter pending 30m0s <nil> <nil> <nil>",
+		"3 test partition(x) partition(p0) tikv leader-scatter pending 30m0s <nil> <nil> <nil>"))
 }
 
 func TestDistributeTable(t *testing.T) {

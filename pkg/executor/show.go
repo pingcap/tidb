@@ -3029,17 +3029,18 @@ func (e *ShowExec) fetchShowDistributionJobs(ctx context.Context) error {
 // splitDistributionAlias splits {db_name}.{table_name}.{partition_name} into its
 // three parts. The partition part is either empty or "partition(...)", and the
 // partition names inside the parentheses may contain '.', so only the first two
-// '.' separate the parts when the alias carries a partition list.
+// '.' separate the parts.
 func splitDistributionAlias(jobAlias string) ([]string, bool) {
-	if idx := strings.Index(jobAlias, ".partition("); idx >= 0 && strings.HasSuffix(jobAlias, ")") {
-		dbAndTable := strings.Split(jobAlias[:idx], ".")
-		if len(dbAndTable) != 2 {
-			return nil, false
-		}
-		return append(dbAndTable, jobAlias[idx+1:]), true
+	alias := strings.SplitN(jobAlias, ".", 3)
+	if len(alias) != 3 {
+		return nil, false
 	}
-	alias := strings.Split(jobAlias, ".")
-	return alias, len(alias) == 3
+	partition := alias[2]
+	if strings.Contains(partition, ".") &&
+		!(strings.HasPrefix(partition, "partition(") && strings.HasSuffix(partition, ")")) {
+		return nil, false
+	}
+	return alias, true
 }
 
 // fillDistributionJobToChunk fills the distribution job to the chunk.
