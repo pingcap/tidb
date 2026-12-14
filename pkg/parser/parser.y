@@ -2149,14 +2149,14 @@ DirectResourceGroupRunawayOption:
 			RuleOption: &ast.ResourceGroupRunawayRuleOption{Tp: ast.RunawayRuleExecElapsed, ExecElapsed: $3},
 		}
 	}
-|	"PROCESSED_KEYS" EqOpt intLit
+|	"PROCESSED_KEYS" EqOpt Int64Num
 	{
 		$$ = &ast.ResourceGroupRunawayOption{
 			Tp:         ast.RunawayRule,
 			RuleOption: &ast.ResourceGroupRunawayRuleOption{Tp: ast.RunawayRuleProcessedKeys, ProcessedKeys: $3.(int64)},
 		}
 	}
-|	"RU" EqOpt intLit
+|	"RU" EqOpt Int64Num
 	{
 		$$ = &ast.ResourceGroupRunawayOption{
 			Tp:         ast.RunawayRule,
