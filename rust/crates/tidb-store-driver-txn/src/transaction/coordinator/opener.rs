@@ -275,12 +275,9 @@ where
         call: &tidb_gocontext::Context,
         options: &tidb_kv::SnapshotReadOptions,
     ) -> Result<(Option<Vec<u8>>, u64), tidb_kv::Error> {
-        let snapshot = self.max_ts_snapshot(options)?;
-        let result = snapshot
-            .snapshot_get(key, call)
-            .map(|result| (result.value, result.rpc_count));
-        snapshot.rollback()?;
-        result
+        self.max_ts_snapshot(options)
+            .get(key, call)
+            .map(|result| (result.value, result.rpc_count))
     }
 
     /// Reads a bounded range at `u64::MAX` without activating a transaction.
@@ -295,23 +292,12 @@ where
         call: &tidb_gocontext::Context,
         options: &tidb_kv::SnapshotReadOptions,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
-        let snapshot = self.max_ts_snapshot(options)?;
-        let result = snapshot.snapshot_scan(start_key, end_key, limit, call);
-        snapshot.rollback()?;
-        result
+        self.max_ts_snapshot(options).scan(start_key, end_key, limit, call)
     }
 
-    fn max_ts_snapshot(
-        &self,
-        options: &tidb_kv::SnapshotReadOptions,
-    ) -> Result<TikvTxn<S>, tidb_kv::Error> {
-        let mut snapshot =
-            TikvTxn::new_opened(&self.store, u64::MAX, true, self.authority_id())?;
-        snapshot.set_snapshot_read_options(options);
-        if let Some(name) = self.resource_group_name.as_deref() {
-            tidb_kv::new_txn::TxnResourceGroup::set_resource_group_name(&mut snapshot, name);
-        }
-        Ok(snapshot)
+    /// Go `store.GetSnapshot(kv.MaxVersion)`: no transaction is opened.
+    fn max_ts_snapshot(&self, options: &tidb_kv::SnapshotReadOptions) -> crate::transaction::snapshot::TikvSnapshot<S> {
+        TikvTxn::max_ts_snapshot(&self.store, options, self.resource_group_name.as_deref())
     }
 
     fn open(&self, read_only: bool) -> Result<TikvTxn<S>, tidb_kv::Error> {

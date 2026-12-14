@@ -38,7 +38,7 @@ use crate::{Key, Result, Value, ValueEntry};
 /// [`crate::Transaction`]'s, and its [`Self::get`] sends the same request.
 pub struct KvSnapshot<PdC: PdClient = PdRpcClient> {
     rpc: Arc<PdC>,
-    keyspace: Keyspace,
+    pub(crate) keyspace: Keyspace,
     keyspace_name: Option<String>,
     /// client-go `KVSnapshot.mu`: the settings its setters change and the
     /// read cache. A read copies what it needs under the read lock and runs

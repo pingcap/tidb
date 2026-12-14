@@ -296,6 +296,17 @@ impl<PdC: PdClient> SyncUnionStore<PdC> {
         }
     }
 
+    /// client-go `KVStore.GetSnapshot` read through a union store: `snapshot`
+    /// under an empty MemDB, for a reader that buffers no writes (a MaxTS
+    /// point read needs no transaction).
+    pub fn over_snapshot(snapshot: Arc<crate::transaction::KvSnapshot<PdC>>, runtime: Arc<tokio::runtime::Runtime>) -> Self {
+        let keyspace = snapshot.keyspace;
+        Self {
+            store: crate::UnionStore::new(Arc::new(crate::transaction::unionstore::MemDb::new()), snapshot, keyspace),
+            runtime,
+        }
+    }
+
     /// Runs one read of the store to completion on this wrapper's runtime,
     /// for a caller that wraps the future (a trace span, a ctx).
     #[inline(always)]
