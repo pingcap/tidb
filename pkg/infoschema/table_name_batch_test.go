@@ -317,6 +317,7 @@ func TestTableInfosByNamesSessionOverrides(t *testing.T) {
 	db, ok := base.SchemaByName(schema)
 	require.True(t, ok)
 	mdl := global.Clone()
+	mdl.ID = 3
 	mdl.Comment = "mdl"
 	local := global.Clone()
 	local.ID = 2
@@ -328,10 +329,25 @@ func TestTableInfosByNamesSessionOverrides(t *testing.T) {
 	got, err := TableInfosByNames(ctx, extended, schema, names)
 	require.NoError(t, err)
 	require.Equal(t, []*model.TableInfo{local}, got)
+	// Scans include persistent MDL overrides, but not local temporary tables.
+	got, err = extended.SchemaTableInfos(ctx, schema)
+	require.NoError(t, err)
+	require.Equal(t, []*model.TableInfo{mdl}, got)
+	baseTables, err := base.SchemaTableInfos(ctx, schema)
+	require.NoError(t, err)
+	require.Equal(t, []*model.TableInfo{global}, baseTables)
 	extended.LocalTemporaryTables = nil
 	got, err = TableInfosByNames(ctx, extended, schema, names)
 	require.NoError(t, err)
 	require.Equal(t, []*model.TableInfo{mdl}, got)
+	newTable := &model.TableInfo{ID: 4, DBID: db.ID, Name: ast.NewCIStr("new_table"), State: model.StatePublic}
+	require.NoError(t, extended.MdlTables.AddTable(db, table.MockTableFromMeta(newTable)))
+	got, err = extended.SchemaTableInfos(ctx, schema)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []*model.TableInfo{mdl, newTable}, got)
+	got, err = extended.SchemaTableInfos(ctx, ast.NewCIStr("missing"))
+	require.NoError(t, err)
+	require.Empty(t, got)
 	extended.MdlTables = nil
 	got, err = TableInfosByNames(ctx, extended, schema, names)
 	require.NoError(t, err)

@@ -26,9 +26,12 @@ import (
 	"github.com/pingcap/tidb/pkg/ddl"
 	ingesttestutil "github.com/pingcap/tidb/pkg/ddl/ingest/testutil"
 	mysql "github.com/pingcap/tidb/pkg/errno"
+	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/server"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/stretchr/testify/require"
@@ -1650,6 +1653,114 @@ func TestMDLRenameTable(t *testing.T) {
 	tk.MustGetErrCode("select * from t1;", mysql.ErrNoSuchTable)
 	tk.MustGetErrCode("select * from test2.t1;", mysql.ErrNoSuchTable)
 	tk.MustExec("commit")
+}
+
+func TestMDLRenameTableSwap(t *testing.T) {
+	for _, cacheSize := range []uint64{0, 512 * 1024 * 1024} {
+		t.Run(fmt.Sprintf("schema-cache-%d", cacheSize), func(t *testing.T) {
+			oldCacheSize := vardef.SchemaCacheSize.Load()
+			t.Cleanup(func() { vardef.SchemaCacheSize.Store(oldCacheSize) })
+			store, dom := testkit.CreateMockStoreAndDomain(t)
+			tkDDL := testkit.NewTestKit(t, store)
+			tkDDL.MustExec(fmt.Sprintf("set global tidb_schema_cache_size = %d", cacheSize))
+			for _, isolation := range []string{"REPEATABLE-READ", "READ-COMMITTED"} {
+				for _, prepared := range []bool{false, true} {
+					for _, operation := range []string{"join", "update", "metadata"} {
+						t.Run(fmt.Sprintf("%s/prepared-%t/%s", isolation, prepared, operation), func(t *testing.T) {
+							tk := testkit.NewTestKit(t, store)
+							tkDDL := testkit.NewTestKit(t, store)
+							tkDDL.MustExec("drop database if exists rename_swap")
+							tkDDL.MustExec("create database rename_swap")
+							tkDDL.MustExec("use rename_swap")
+							tkDDL.MustExec("create table anchor (id int)")
+							tkDDL.MustExec("create table w1 (id int primary key, v varchar(32), x_col int)")
+							tkDDL.MustExec("create table w2 (id int primary key, v varchar(32), y_col int)")
+							tkDDL.MustExec("insert into w1 values (1, 'W1', 10)")
+							tkDDL.MustExec("insert into w2 values (1, 'W2', 20)")
+							isV2, _ := infoschema.IsV2(dom.InfoSchema())
+							require.Equal(t, cacheSize > 0, isV2)
+							tk.MustExec("use rename_swap")
+							tk.MustExec(fmt.Sprintf("set transaction_isolation = '%s'", isolation))
+							if prepared {
+								tk.MustExec("prepare read_w1 from 'select v from w1'")
+								tk.MustExec("prepare join_tables from 'select w1.v, w2.v from w1 join w2 using (id)'")
+								tk.MustExec("prepare update_w2 from 'update w2 set v = ? where id = 1'")
+								tk.MustExec("set @new_value = 'updated W2'")
+							}
+							tk.MustExec("begin")
+							defer tk.MustExec("rollback")
+							tk.MustQuery("select * from anchor").Check(testkit.Rows())
+							tkDDL.MustExec("rename table w1 to w_tmp, w2 to w1, w_tmp to w2")
+							if prepared {
+								tk.MustQuery("execute read_w1").Check(testkit.Rows("W2"))
+							} else {
+								tk.MustQuery("select v from w1").Check(testkit.Rows("W2"))
+							}
+							switch operation {
+							case "join":
+								locks := tk.Session().GetSessionVars().GetRelatedTableForMDL()
+								versions := make(map[int64]int64)
+								locks.Range(func(id, version any) bool {
+									if version.(int64) > 0 {
+										versions[id.(int64)] = version.(int64)
+									}
+									return true
+								})
+								tkDDL.MustExec("create table unrelated (id int)")
+								query := "select w1.v, w2.v from w1 join w2 using (id)"
+								if prepared {
+									query = "execute join_tables"
+								}
+								tk.MustQuery(query).Check(testkit.Rows("W2 W1"))
+								// Refreshing w2 must retain the physical locks already held for w1.
+								for id, version := range versions {
+									got, ok := locks.Load(id)
+									require.True(t, ok)
+									require.Equal(t, version, got)
+								}
+								locks.Range(func(_, version any) bool {
+									require.Positive(t, version.(int64))
+									return true
+								})
+							case "update":
+								query := "update w2 set v = 'updated W2' where id = 1"
+								if prepared {
+									query = "execute update_w2 using @new_value"
+								}
+								tk.MustExec(query)
+								tk.MustExec("commit")
+								tkDDL.MustQuery("select v from w1").Check(testkit.Rows("W2"))
+								tkDDL.MustQuery("select v from w2").Check(testkit.Rows("updated W2"))
+							case "metadata":
+								for _, nameFilter := range []string{"table_name = 'w1'", "concat(table_name, '') = 'w1'"} {
+									tk.MustQuery("select column_name from information_schema.columns where table_schema = 'rename_swap' and " + nameFilter + " order by ordinal_position").Check(testkit.Rows("id", "v", "y_col"))
+								}
+								// TABLE_STORAGE_STATS uses these same lookup and enumeration
+								// accessors before requesting statistics for the physical IDs.
+								is := tk.Session().GetInfoSchema().(infoschema.InfoSchema)
+								schema, name := ast.NewCIStr("rename_swap"), ast.NewCIStr("w1")
+								bound, err := is.TableByName(context.Background(), schema, name)
+								require.NoError(t, err)
+								latest, err := dom.InfoSchema().TableByName(context.Background(), schema, name)
+								require.NoError(t, err)
+								require.Equal(t, latest.Meta().ID, bound.Meta().ID)
+								tables, err := is.SchemaTableInfos(context.Background(), schema)
+								require.NoError(t, err)
+								matches := 0
+								for _, tableInfo := range tables {
+									if tableInfo.Name.L == name.L {
+										require.Equal(t, bound.Meta().ID, tableInfo.ID)
+										matches++
+									}
+								}
+								require.Equal(t, 1, matches)
+							}
+						})
+					}
+				}
+			}
+		})
+	}
 }
 
 func TestMDLPrepareFail(t *testing.T) {
