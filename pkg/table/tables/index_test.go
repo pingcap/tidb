@@ -638,6 +638,87 @@ func TestUniqueIndexMergeDeleteMarkerSameHandle(t *testing.T) {
 		require.NoError(t, txn.Rollback())
 	})
 
+	for _, mode := range []table.DupKeyCheckMode{table.DupKeyCheckInPlace, table.DupKeyCheckSkip} {
+		for _, states := range [][2]model.BackfillState{
+			{model.BackfillStateRunning, model.BackfillStateRunning},
+			{model.BackfillStateRunning, model.BackfillStateMerging},
+			{model.BackfillStateMerging, model.BackfillStateMerging},
+		} {
+			t.Run(fmt.Sprintf("moved owner with another handle deleted/%d/%s/%s", mode, states[0], states[1]), func(t *testing.T) {
+				store := testkit.CreateMockStore(t)
+				txn, err := store.Begin()
+				require.NoError(t, err)
+				defer func() { require.NoError(t, txn.Rollback()) }()
+				_, err = inapplicableIdx.Create(ctx, txn, value, h1, nil)
+				require.NoError(t, err)
+				// The row still exists after moving to another indexed value.
+				rowKey := tablecodec.EncodeRecordKey(tablecodec.GenTableRecordPrefix(tblInfo.ID), h1)
+				require.NoError(t, txn.GetMemBuffer().Set(rowKey, []byte{1}))
+				require.NoError(t, runningIdx.Delete(ctx, txn, value, h1))
+				_, err = runningIdx.Create(ctx, txn, otherValue, h1, nil)
+				require.NoError(t, err)
+				_, err = newIndex(states[0]).Create(ctx, txn, value, h2, nil, mode)
+				require.NoError(t, err)
+				require.NoError(t, newIndex(states[1]).Delete(ctx, txn, value, h2))
+
+				indexKey, _, err := mergingIdx.GenIndexKey(mockCtx.ErrCtx(), time.UTC, value, h1, nil)
+				require.NoError(t, err)
+				_, tempKey, _ := tables.GenTempIdxKeyByState(mergingIdx.Meta(), indexKey)
+				dupHandle, oldValue, err := tables.FetchDuplicatedHandleForTempIndexKey(context.Background(), tempKey, txn, tablecodec.TempIndexKeyTypeMerge)
+				require.NoError(t, err)
+				require.Nil(t, dupHandle)
+				history, err := tablecodec.DecodeTempIndexValue(oldValue)
+				require.NoError(t, err)
+				require.Len(t, history, 3)
+				require.True(t, history[0].Delete)
+				require.Equal(t, h1, history[0].Handle)
+			})
+		}
+	}
+
+	for _, tc := range []struct {
+		name         string
+		ownerVer     byte
+		ownerDeleted bool
+		readerVer    byte
+		duplicated   kv.Handle
+	}{
+		{"latest owner insert supersedes old delete", tablecodec.TempIndexKeyTypeBackfill, false, tablecodec.TempIndexKeyTypeMerge, h1},
+		{"owner pre-reorg delete is covered by backfill", tablecodec.TempIndexKeyTypeDelete, true, tablecodec.TempIndexKeyTypeMerge, h1},
+		{"owner merging delete precedes normal reinsert", tablecodec.TempIndexKeyTypeMerge, true, tablecodec.TempIndexKeyTypeMerge, h1},
+		{"owner rollback delete hides running normal key", tablecodec.TempIndexKeyTypeDelete, true, tablecodec.TempIndexKeyTypeBackfill, nil},
+		{"live normal owner has no temporary history", tablecodec.TempIndexKeyTypeNone, false, tablecodec.TempIndexKeyTypeMerge, h1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := testkit.CreateMockStore(t)
+			txn, err := store.Begin()
+			require.NoError(t, err)
+			defer func() { require.NoError(t, txn.Rollback()) }()
+			_, err = inapplicableIdx.Create(ctx, txn, value, h1, nil)
+			require.NoError(t, err)
+			rowKey := tablecodec.EncodeRecordKey(tablecodec.GenTableRecordPrefix(tblInfo.ID), h1)
+			require.NoError(t, txn.GetMemBuffer().Set(rowKey, []byte{1}))
+			indexKey, _, err := mergingIdx.GenIndexKey(mockCtx.ErrCtx(), time.UTC, value, h1, nil)
+			require.NoError(t, err)
+			_, tempKey, _ := tables.GenTempIdxKeyByState(mergingIdx.Meta(), indexKey)
+			indexValue, err := mergingIdx.GenIndexValue(mockCtx.ErrCtx(), time.UTC, true, false, value, h1, nil, nil)
+			require.NoError(t, err)
+			var history []byte
+			if tc.ownerVer != tablecodec.TempIndexKeyTypeNone {
+				older := tablecodec.TempIndexValueElem{Handle: h1, KeyVer: tablecodec.TempIndexKeyTypeBackfill, Delete: true, Distinct: true}
+				latest := tablecodec.TempIndexValueElem{Handle: h1, Value: indexValue, KeyVer: tc.ownerVer, Delete: tc.ownerDeleted, Distinct: true}
+				history = latest.Encode(older.Encode(nil))
+			}
+			other := tablecodec.TempIndexValueElem{Handle: h2, KeyVer: tablecodec.TempIndexKeyTypeMerge, Delete: true, Distinct: true}
+			history = other.Encode(history)
+			require.NoError(t, txn.GetMemBuffer().Set(tempKey, history))
+			dupHandle, oldValue, err := tables.FetchDuplicatedHandleForTempIndexKey(context.Background(), tempKey, txn, tc.readerVer)
+			require.NoError(t, err)
+			require.Equal(t, tc.duplicated, dupHandle)
+			require.Equal(t, history, oldValue)
+		})
+	}
+
 	t.Run("rollback delete-only marker frees the old value for a running reader", func(t *testing.T) {
 		store := testkit.CreateMockStore(t)
 		txn, err := store.Begin()

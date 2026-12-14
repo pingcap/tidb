@@ -389,9 +389,21 @@ func (c *index) create(sctx table.MutateContext, txn kv.Transaction, indexedValu
 				// It is unnecessary to write the untouched temp index key-values.
 				continue
 			}
+			var oldTempVal []byte
+			if distinct && hasTempKey {
+				// Skipping the duplicate check must not erase another handle's pending delete.
+				oldTempKey := key
+				if len(tempKey) > 0 {
+					oldTempKey = tempKey
+				}
+				oldTempVal, err = getKeyInTxn(ctx, txn, oldTempKey)
+				if err != nil {
+					return nil, err
+				}
+			}
 			if keyIsTempIdxKey {
 				tempVal := tablecodec.TempIndexValueElem{Value: idxVal, KeyVer: keyVer, Distinct: distinct}
-				val = tempVal.Encode(nil)
+				val = tempVal.Encode(oldTempVal)
 				// during some step of add-index, such as in write-reorg state, this
 				// key is THE temp index key.
 				err = txn.GetMemBuffer().Set(key, val)
@@ -411,7 +423,7 @@ func (c *index) create(sctx table.MutateContext, txn kv.Transaction, indexedValu
 			}
 			if len(tempKey) > 0 {
 				tempVal := tablecodec.TempIndexValueElem{Value: idxVal, KeyVer: keyVer, Distinct: distinct}
-				val = tempVal.Encode(nil)
+				val = tempVal.Encode(oldTempVal)
 				err = txn.GetMemBuffer().Set(tempKey, val)
 				if err != nil {
 					return nil, err
@@ -813,8 +825,27 @@ func FetchDuplicatedHandleForTempIndexKey(ctx context.Context, tempKey kv.Key,
 			// Running deletes, including rollback d markers, can leave a stale normal key.
 			return nil, tempRawVal, nil
 		}
-		// Even a merge-state delete preserves a normal key for a different handle.
-		// That key may be stale from backfill, so check whether its row still exists.
+		// A newer delete for another handle does not supersede this owner's history.
+		// Its row may still exist after moving to a different indexed value.
+		for i := len(tempVal) - 2; i >= 0; i-- {
+			elem := tempVal[i]
+			handle := elem.Handle
+			if !elem.Delete {
+				handle, err = tablecodec.DecodeHandleInIndexValue(elem.Value)
+				if err != nil {
+					return nil, tempRawVal, err
+				}
+			}
+			if !originHandle.Equal(handle) {
+				continue
+			}
+			if elem.Delete && elem.KeyVer != tablecodec.TempIndexKeyTypeMerge &&
+				(elem.KeyVer != tablecodec.TempIndexKeyTypeDelete || readerTempKeyVer != tablecodec.TempIndexKeyTypeMerge) {
+				return nil, tempRawVal, nil
+			}
+			break
+		}
+		// A different-handle delete can also leave a stale normal key for a missing row.
 		tableID := tablecodec.DecodeTableID(tempKey)
 		recPrefix := tablecodec.GenTableRecordPrefix(tableID)
 		rowKey := tablecodec.EncodeRecordKey(recPrefix, originHandle)

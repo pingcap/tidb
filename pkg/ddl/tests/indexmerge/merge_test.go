@@ -615,6 +615,85 @@ func TestAddIndexMergeReplaceOnMerging(t *testing.T) {
 	require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/pkg/ddl/mockDMLExecution"))
 }
 
+func TestAddIndexMergeDeletedIntermediateOwner(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	originalLitInitialized := ingest.LitInitialized
+	ingest.LitInitialized = false
+	t.Cleanup(func() { ingest.LitInitialized = originalLitInitialized })
+	for _, insert := range []string{"insert", "insert ignore"} {
+		for _, deleteState := range []model.BackfillState{model.BackfillStateRunning, model.BackfillStateReadyToMerge} {
+			t.Run(insert+"/"+deleteState.String(), func(t *testing.T) {
+				tk := testkit.NewTestKit(t, store)
+				tk.MustExec("use test")
+				tk.MustExec("drop table if exists t")
+				tk.MustExec("create table t(id int primary key clustered, b int, c int)")
+				tk.MustExec("insert into t values (1, 10, 0)")
+				tkDML := testkit.NewTestKit(t, store)
+				tkDML.MustExec("use test")
+				execDML := func(sql string) error {
+					rs, err := tkDML.Exec(sql)
+					if rs != nil {
+						if closeErr := rs.Close(); err == nil {
+							err = closeErr
+						}
+					}
+					return err
+				}
+
+				var callbackErr error
+				var ranDML, reachedReady, checked bool
+				originalMockDML := ddl.MockDMLExecution
+				t.Cleanup(func() { ddl.MockDMLExecution = originalMockDML })
+				ddl.MockDMLExecution = func() {
+					ranDML = true
+					idx := testutil.FindIdxInfo(dom, "test", "t", "idx")
+					if idx == nil || idx.BackfillState != model.BackfillStateRunning {
+						callbackErr = errors.New("expected Running DML after backfill")
+						return
+					}
+					// Backfill has committed b=10 -> handle 1. Keep that row alive at b=20,
+					// then let handle 2 temporarily own b=10 before deleting it.
+					sqls := []string{"update t set b = 20 where id = 1", insert + " into t values (2, 10, 0)"}
+					if deleteState == model.BackfillStateRunning {
+						sqls = append(sqls, "delete from t where id = 2")
+					}
+					for _, sql := range sqls {
+						if callbackErr = execDML(sql); callbackErr != nil {
+							return
+						}
+					}
+				}
+				testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockDMLExecution", "1*return(true)->return(false)")
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeBackfillMerge", func() {
+					if reachedReady || callbackErr != nil {
+						return
+					}
+					reachedReady = true
+					if deleteState == model.BackfillStateReadyToMerge {
+						callbackErr = execDML("delete from t where id = 2")
+					}
+				})
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunReorgJobAndHandleErr", func(indexes []*model.IndexInfo) {
+					if indexes[0].BackfillState != model.BackfillStateMerging || checked || callbackErr != nil {
+						return
+					}
+					checked = true
+					// The surviving handle 1 no longer owns b=10. The latest delete for
+					// handle 2 must not hide the earlier delete for handle 1.
+					callbackErr = execDML("insert into t values (3, 10, 9) on duplicate key update c = c + 1")
+				})
+				tk.MustExec("alter table t add unique index idx(b)")
+				require.NoError(t, callbackErr)
+				require.True(t, ranDML)
+				require.True(t, reachedReady)
+				require.True(t, checked)
+				tk.MustQuery("select * from t order by id").Check(testkit.Rows("1 20 0", "3 10 9"))
+				tk.MustExec("admin check table t")
+			})
+		}
+	}
+}
+
 func TestAddIndexMergeInsertToDeletedTempIndex(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 
