@@ -8173,15 +8173,7 @@ func (b *PlanBuilder) buildRecursiveCTE(ctx context.Context, cte ast.ResultSetNo
 			var err error
 			originalLen := b.handleHelper.stackTail
 
-			var afterOpr *ast.SetOprType
-			switch y := x.SelectList.Selects[i].(type) {
-			case *ast.SelectStmt:
-				p, err = b.buildSelect(ctx, y)
-				afterOpr = y.AfterSetOperator
-			case *ast.SetOprSelectList:
-				p, err = b.buildSetOpr(ctx, &ast.SetOprStmt{SelectList: y, With: y.With})
-				afterOpr = y.AfterSetOperator
-			}
+			p, afterOpr, err := b.buildSetOprBranch(ctx, x.SelectList.Selects[i], x.LockInfo)
 
 			// This is for maintain b.handleHelper instead of normal error handling. Since one error is expected if
 			// expectSeed && cInfo.useRecursive, error handling is in the "if expectSeed" block below.

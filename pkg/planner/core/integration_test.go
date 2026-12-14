@@ -3050,4 +3050,12 @@ func TestUnionForUpdateLocksAllBranches(t *testing.T) {
 	err = tk2.ExecToErr("update w2 set v = 99 where id = 1")
 	require.Error(t, err)
 	tk1.MustExec("commit")
+
+	// Explicit OF in one branch must not filter out inherited locks on sibling branches.
+	tk1.MustExec("begin pessimistic")
+	tk1.MustQuery("(select w1.id, w1.v from w1, w3 where w1.id = w3.id for update of w1) union all select id, v from w2 union all select id, v from w3 for update").Sort().Check(testkit.Rows("1 10", "1 11", "1 12", "2 20", "2 21", "2 22"))
+	require.Error(t, tk2.ExecToErr("update w1 set v = 99 where id = 1"))
+	require.Error(t, tk2.ExecToErr("update w2 set v = 99 where id = 1"))
+	require.Error(t, tk2.ExecToErr("update w3 set v = 99 where id = 1"))
+	tk1.MustExec("commit")
 }

@@ -253,6 +253,7 @@ type preprocessor struct {
 	// the LockInfo TableName nodes that should skip normal preprocess resolution and the FROM-clause
 	// table references collected during traversal for later lock-target binding.
 	lockSelectCtxStack []lockSelectCtx
+	setOprLockStack    []*ast.SelectLockInfo
 
 	staleReadProcessor staleread.Processor
 
@@ -443,6 +444,8 @@ func mayHaveSchemaReadOnlyTarget(in ast.Node) bool {
 		return node.LockInfo != nil
 	case *ast.SetOprStmt:
 		return node.LockInfo != nil
+	case *ast.SetOprSelectList:
+		return node.LockInfo != nil
 	case *ast.CreateTableStmt, *ast.CreateViewStmt, *ast.CreateMaterializedViewStmt,
 		*ast.CreateMaterializedViewLogStmt, *ast.DropMaterializedViewStmt, *ast.DropMaterializedViewLogStmt,
 		*ast.AlterMaterializedViewLogStmt, *ast.AlterMaterializedViewStmt, *ast.RefreshMaterializedViewStmt,
@@ -594,17 +597,22 @@ func (p *preprocessor) extractSchema(in ast.Node) []ast.CIStr {
 			}
 		}
 	case *ast.SetOprStmt:
-		if node.LockInfo != nil {
-			if logicalop.IsSelectForUpdateLockType(node.LockInfo.LockType) ||
-				(logicalop.IsSelectForShareLockType(node.LockInfo.LockType) && p.sctx.GetSessionVars().SharedLockPromotion) {
-				dbNames = append(dbNames, p.extractSetOprLockSchemas(node.SelectList)...)
-			}
-		}
+		dbNames = append(dbNames, p.extractSetOprLockSchemas(node.SelectList, node.LockInfo)...)
+	case *ast.SetOprSelectList:
+		dbNames = append(dbNames, p.extractSetOprLockSchemas(node, node.LockInfo)...)
 	}
 	return dbNames
 }
 
-func (p *preprocessor) extractSetOprLockSchemas(list *ast.SetOprSelectList) []ast.CIStr {
+func (p *preprocessor) isWriteLock(lockInfo *ast.SelectLockInfo) bool {
+	if lockInfo == nil {
+		return false
+	}
+	return logicalop.IsSelectForUpdateLockType(lockInfo.LockType) ||
+		(logicalop.IsSelectForShareLockType(lockInfo.LockType) && p.sctx.GetSessionVars().SharedLockPromotion)
+}
+
+func (p *preprocessor) extractSetOprLockSchemas(list *ast.SetOprSelectList, inheritedLock *ast.SelectLockInfo) []ast.CIStr {
 	if list == nil {
 		return nil
 	}
@@ -613,11 +621,24 @@ func (p *preprocessor) extractSetOprLockSchemas(list *ast.SetOprSelectList) []as
 	for _, branch := range list.Selects {
 		switch b := branch.(type) {
 		case *ast.SelectStmt:
-			if b.From != nil {
+			effectiveLock := b.LockInfo
+			if effectiveLock == nil || effectiveLock.LockType == ast.SelectLockNone {
+				effectiveLock = inheritedLock
+			}
+			if !p.isWriteLock(effectiveLock) {
+				continue
+			}
+			if len(effectiveLock.Tables) > 0 {
+				dbNames = append(dbNames, p.schemasForMatchingTables(effectiveLock.Tables, allTables)...)
+			} else if b.From != nil {
 				dbNames = append(dbNames, p.schemasForMatchingTables(p.resolveUpdatableTables(b.From), allTables)...)
 			}
 		case *ast.SetOprSelectList:
-			dbNames = append(dbNames, p.extractSetOprLockSchemas(b)...)
+			childLock := b.LockInfo
+			if childLock == nil || childLock.LockType == ast.SelectLockNone {
+				childLock = inheritedLock
+			}
+			dbNames = append(dbNames, p.extractSetOprLockSchemas(b, childLock)...)
 		}
 	}
 	return dbNames
@@ -686,6 +707,7 @@ func (p *preprocessor) Enter(in ast.Node) bool {
 		if p.err == nil {
 			p.checkSelectLockNoopFuncs(node.LockInfo)
 		}
+		p.pushSetOprLock(node.LockInfo)
 	case *ast.UpdateStmt:
 		p.stmtTp = TypeUpdate
 		p.err = checkCommitTSWrite(nil, node.List)
@@ -790,6 +812,7 @@ func (p *preprocessor) Enter(in ast.Node) bool {
 		if p.err == nil {
 			p.checkSelectLockNoopFuncs(node.LockInfo)
 		}
+		p.pushSetOprLock(node.LockInfo)
 		p.checkSetOprSelectList(node)
 	case *ast.DeleteTableList:
 		p.stmtTp = TypeDelete
@@ -884,6 +907,7 @@ func (p *preprocessor) Enter(in ast.Node) bool {
 	case *ast.GroupByClause:
 		p.checkGroupBy(node)
 	case *ast.CommonTableExpression, *ast.SubqueryExpr:
+		p.setOprLockStack = append(p.setOprLockStack, nil)
 		with := p.preprocessWith
 		beforeOffset := len(with.cteCanUsed)
 		with.cteBeforeOffset = append(with.cteBeforeOffset, beforeOffset)
@@ -1200,6 +1224,7 @@ func (p *preprocessor) Leave(in ast.Node) bool {
 			p.flag &= ^inCreateOrDropTable
 		}
 	case *ast.CommonTableExpression, *ast.SubqueryExpr:
+		p.popSetOprLock()
 		with := p.preprocessWith
 		lenWithCteBeforeOffset := len(with.cteBeforeOffset)
 		if lenWithCteBeforeOffset < 1 {
@@ -1221,10 +1246,12 @@ func (p *preprocessor) Leave(in ast.Node) bool {
 			p.popLockSelectCtx()
 		}
 	case *ast.SetOprStmt:
+		p.popSetOprLock()
 		if x.With != nil {
 			p.preprocessWith.cteStack = p.preprocessWith.cteStack[0 : len(p.preprocessWith.cteStack)-1]
 		}
 	case *ast.SetOprSelectList:
+		p.popSetOprLock()
 		if x.With != nil {
 			p.preprocessWith.cteStack = p.preprocessWith.cteStack[0 : len(p.preprocessWith.cteStack)-1]
 		}
@@ -2426,6 +2453,27 @@ func (p *preprocessor) getLockSelectCtxStackTop() *lockSelectCtx {
 	return &p.lockSelectCtxStack[len(p.lockSelectCtxStack)-1]
 }
 
+func (p *preprocessor) pushSetOprLock(lockInfo *ast.SelectLockInfo) {
+	if lockInfo == nil || lockInfo.LockType == ast.SelectLockNone {
+		lockInfo = p.currentSetOprLock()
+	}
+	p.setOprLockStack = append(p.setOprLockStack, lockInfo)
+}
+
+func (p *preprocessor) popSetOprLock() {
+	if len(p.setOprLockStack) == 0 {
+		return
+	}
+	p.setOprLockStack = p.setOprLockStack[:len(p.setOprLockStack)-1]
+}
+
+func (p *preprocessor) currentSetOprLock() *ast.SelectLockInfo {
+	if len(p.setOprLockStack) == 0 {
+		return nil
+	}
+	return p.setOprLockStack[len(p.setOprLockStack)-1]
+}
+
 func (p *preprocessor) popLockSelectCtx() {
 	if len(p.lockSelectCtxStack) == 0 {
 		return
@@ -2438,7 +2486,11 @@ func (p *preprocessor) popLockSelectCtx() {
 // base-table names even when aliases exist, with a warning to guide users to explicit aliases.
 // It rejects MV-related lock targets within the current SELECT.
 func (p *preprocessor) checkLockClauseTables(stmt *ast.SelectStmt, lockCtx *lockSelectCtx) {
-	if stmt.LockInfo == nil || stmt.LockInfo.LockType == ast.SelectLockNone {
+	lockInfo := stmt.LockInfo
+	if lockInfo == nil || lockInfo.LockType == ast.SelectLockNone {
+		lockInfo = p.currentSetOprLock()
+	}
+	if lockInfo == nil || lockInfo.LockType == ast.SelectLockNone {
 		return
 	}
 	if lockCtx == nil {
@@ -2453,7 +2505,7 @@ func (p *preprocessor) checkLockClauseTables(stmt *ast.SelectStmt, lockCtx *lock
 		}
 		return CheckMViewUpdatable(p.sctx.GetSessionVars(), tNameW.TableInfo, target.Name.O, "SELECT")
 	}
-	if len(stmt.LockInfo.Tables) == 0 {
+	if len(lockInfo.Tables) == 0 {
 		// Derived queries and CTE bodies have their own SELECT contexts, so their
 		// underlying tables must not become lock targets of this SELECT.
 		for _, ref := range lockCtx.orderedRefs {
@@ -2467,7 +2519,7 @@ func (p *preprocessor) checkLockClauseTables(stmt *ast.SelectStmt, lockCtx *lock
 	warnedCompatRefs := make(map[string]struct{})
 	hasResolvedLockTarget := false
 
-	for _, ref := range stmt.LockInfo.Tables {
+	for _, ref := range lockInfo.Tables {
 		name := ref.Name.L
 		var matched lockRef
 		var matchedByAlias bool
@@ -2546,7 +2598,7 @@ func (p *preprocessor) checkLockClauseTables(stmt *ast.SelectStmt, lockCtx *lock
 		return
 	}
 
-	for _, target := range stmt.LockInfo.Tables {
+	for _, target := range lockInfo.Tables {
 		if err := checkMViewLockTarget(target); err != nil {
 			p.err = err
 			return
