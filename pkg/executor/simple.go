@@ -2004,6 +2004,11 @@ func (e *SimpleExec) executeAlterUser(ctx context.Context, s *ast.AlterUserStmt)
 			if spec.AuthOpt.AuthPlugin != "" && effectiveAuthPlugin(spec.AuthOpt.AuthPlugin, defaultAuthPlugin) != effectiveAuthPlugin(currentAuthPlugin, defaultAuthPlugin) {
 				return exeerrors.ErrPasswordCannotBeRetainedOnPluginChange.GenWithStackByArgs(spec.User.Username, spec.User.Hostname)
 			}
+			// MySQL tests the empty current password before the empty new one,
+			// so when both are empty it reports ER_SECOND_PASSWORD_CANNOT_BE_EMPTY.
+			if currentAuthString == "" {
+				return exeerrors.ErrSecondPasswordCannotBeEmpty.GenWithStackByArgs(spec.User.Username, spec.User.Hostname)
+			}
 			if (spec.AuthOpt.ByAuthString && spec.AuthOpt.AuthString == "") ||
 				(spec.AuthOpt.ByHashString && spec.AuthOpt.HashString == "") {
 				return exeerrors.ErrCurrentPasswordCannotBeRetained.GenWithStackByArgs(spec.User.Username, spec.User.Hostname)
@@ -2968,6 +2973,11 @@ func (e *SimpleExec) executeSetPwd(ctx context.Context, s *ast.SetPwdStmt) error
 	if s.RetainCurrentPassword {
 		if !isDualPasswordCapablePlugin(resolvedAuthPlugin) {
 			return errors.Errorf("Dual password is not supported for users authenticating with plugin '%s'", resolvedAuthPlugin)
+		}
+		// Same order as MySQL and executeAlterUser: an empty current password
+		// is reported before an empty new one.
+		if currentAuthString == "" {
+			return exeerrors.ErrSecondPasswordCannotBeEmpty.GenWithStackByArgs(u, h)
 		}
 		if s.Password == "" {
 			return exeerrors.ErrCurrentPasswordCannotBeRetained.GenWithStackByArgs(u, h)
