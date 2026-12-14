@@ -694,7 +694,7 @@ func newMultiSchemaBuildCtx(p *multiSchemaPlanner) *multiSchemaBuildCtx {
 	return &multiSchemaBuildCtx{planner: p, info: model.NewMultiSchemaInfo(), addedIndexes: make(map[string]struct{})}
 }
 
-func (p *multiSchemaPlanner) compile(ctx context.Context, e *executor, sctx sessionctx.Context, ident ast.Ident) error {
+func (p *multiSchemaPlanner) execute(ctx context.Context, e *executor, sctx sessionctx.Context, ident ast.Ident) error {
 	order, err := p.topoSort()
 	if err != nil {
 		return err
@@ -824,6 +824,11 @@ func (p *multiSchemaPlanner) validate(info *model.MultiSchemaInfo, is infoschema
 	if err := checkAddColumnTooManyColumns(len(t.Columns)); err != nil {
 		return err
 	}
+	// An index dropped since prepare cannot provide coverage. Indexes added by
+	// this statement have no ID yet and exist only in the projection.
+	t.Indices = slices.DeleteFunc(t.Indices, func(idx *model.IndexInfo) bool {
+		return idx.ID > 0 && baseTable.FindIndexByID(idx.ID) == nil
+	})
 	for _, idx := range p.origTable.Indices {
 		if p.objects[objKey{objIndex, idx.ID}].dropped {
 			drop := idx.Clone()

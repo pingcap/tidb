@@ -2278,7 +2278,7 @@ func (e *executor) alterTable(ctx context.Context, sctx sessionctx.Context, stmt
 	}
 
 	if planner != nil {
-		return planner.compile(ctx, e, sctx, ident)
+		return planner.execute(ctx, e, sctx, ident)
 	}
 	return e.alterTableSpecs(ctx, sctx, ident, validSpecs, nil)
 }

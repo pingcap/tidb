@@ -215,7 +215,7 @@ ALTER TABLE t ADD INDEX ic(c), ADD COLUMN c INT;
 ALTER TABLE t RENAME COLUMN b TO x, ADD INDEX ix(x), ADD COLUMN f INT AFTER x;
 ```
 
-The planner derives a directed graph of ordering constraints. A new column precedes its consumers. Consumers of a renamed column precede the rename because the owner still sees the old name during backfill. The last example adds f after b, builds ix on b, then publishes the rename. The compiler translates names in job arguments without changing the SQL statement. It emits ordinary sub-jobs in topological order, so rollback can use the reverse order. Planning state stays in the submitting server.
+The planner derives a directed graph of ordering constraints. A new column precedes its consumers. Consumers of a renamed column precede the rename because the owner still sees the old name during backfill. In the last example, TiDB builds `ix` on `b`, adds `f` after `b`, then publishes the rename from `b` to `x`. The planner translates names in job arguments without changing the SQL statement. It emits ordinary sub-jobs in topological order, so rollback can use the reverse order. Planning state stays in the submitting server.
 
 The planner checks every clause against the general multi-schema allow-list. Additional restrictions apply to the endpoints of each dependency. For example, an unrelated `MODIFY COLUMN` or expression index can accompany `ADD COLUMN c INT, ADD INDEX ic(c)`.
 
@@ -224,7 +224,9 @@ The planner checks every clause against the general multi-schema allow-list. Add
 - A nonclustered primary key can use newly added columns declared `NOT NULL`. For example, `ADD PRIMARY KEY (a, c), ADD COLUMN c INT NOT NULL DEFAULT 1` works in either clause order. A nullable new key column returns error 1171 because the owner cannot convert it to `NOT NULL` before publication.
 - A rename can supply an `AFTER` target or a plain local secondary index key. Dependent primary keys, global indexes and expressions cannot consume a rename. Dependent partial and hypothetical indexes and reuse of released names remain unsupported.
 
-For dependent statements, ready column additions run first and renames run last. The compiler merges secondary index builds at the position of the last build, after all required additions and before any dependent rename. Statements that add foreign keys keep their original index jobs.
+Without dependency edges, the planner keeps statement order. Otherwise, a node becomes ready once all its predecessors have been scheduled. Among ready nodes, the planner gives non-rename clauses (phase 0) priority over `RENAME COLUMN` clauses (phase 1) and preserves statement order within each phase.
+
+If the statement has multiple `ActionAddIndex` sub-jobs and no `ActionAddForeignKey`, `mergeAddIndex` combines all the `ActionAddIndex` sub-jobs into one. It places the merged sub-job immediately before the first `ActionModifyColumn` that follows the last original `ActionAddIndex`. If no such `ActionModifyColumn` follows, it appends the merged sub-job at the end.
 
 ## Future Work
 

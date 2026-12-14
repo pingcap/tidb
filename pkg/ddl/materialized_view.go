@@ -1178,7 +1178,7 @@ func (e *executor) addMaterializedViewLogColumns(ctx sessionctx.Context, schemaN
 	if err := planner.prepare(specs); err != nil {
 		return err
 	}
-	return planner.compile(e.ctx, e, ctx, ident)
+	return planner.execute(e.ctx, e, ctx, ident)
 }
 
 func materializedViewLogColumnSpec(baseCol *model.ColumnInfo, afterCol ast.CIStr) *ast.AlterTableSpec {

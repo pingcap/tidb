@@ -154,4 +154,15 @@ func TestMultiSchemaPlannerRefreshedMView(t *testing.T) {
 		{Type: model.ActionDropIndex, JobArgs: &model.ModifyIndexArgs{IndexArgs: []*model.IndexArg{{IndexName: ia}}}},
 	}
 	require.ErrorContains(t, p.validate(info, is, nil, ast.NewCIStr("test"), base), "required by materialized view mv")
+
+	t.Run("concurrent drop of covering index", func(t *testing.T) {
+		// Both indexes cover the view at prepare time, but only ia remains at submission.
+		before := base.Clone()
+		ib := before.Indices[0].Clone()
+		ib.ID, ib.Name = 2, ast.NewCIStr("ib")
+		before.Indices = append(before.Indices, ib)
+		planner := newMultiSchemaPlanner(before)
+		require.NoError(t, planner.prepare(stmt.(*ast.AlterTableStmt).Specs))
+		require.ErrorContains(t, planner.validate(info, is, nil, ast.NewCIStr("test"), base), "required by materialized view mv")
+	})
 }
