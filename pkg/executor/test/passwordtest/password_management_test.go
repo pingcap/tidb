@@ -247,6 +247,41 @@ func TestPasswordManagement(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// TestLoginWithMalformedHashingPasswordHash guards the login path against a
+// stored caching_sha2_password / tidb_sm3_password hash whose salt field is too
+// short. The hash check must reject it, so the login is denied instead of
+// panicking in the connection goroutine.
+func TestLoginWithMalformedHashingPasswordHash(t *testing.T) {
+	tk := rootTK(t)
+	// Hashing plugins authenticate with the plaintext password here.
+	authPlain := func(password string) error {
+		sub := testkit.NewTestKit(t, tk.Session().GetStore())
+		return sub.Session().Auth(&auth.UserIdentity{Username: "dpbadhash", Hostname: "%"}, []byte(password), nil, nil)
+	}
+	// As long as a valid hash, which is all that IDENTIFIED WITH ... AS and
+	// the login path check, but its salt field has only 5 bytes.
+	malformedPrimary := strings.Repeat("x", 58) + "$A$005$short"
+	require.Len(t, malformedPrimary, mysql.SHAPWDHashLen)
+	require.Len(t, malformedPrimary, mysql.SM3PWDHashLen)
+
+	for _, plugin := range []string{mysql.AuthCachingSha2Password, mysql.AuthTiDBSM3Password} {
+		// Primary password, set with an ordinary statement.
+		tk.MustExec("DROP USER IF EXISTS dpbadhash")
+		tk.MustExec(fmt.Sprintf("CREATE USER dpbadhash IDENTIFIED WITH %s AS '%s'", plugin, malformedPrimary))
+		require.ErrorContains(t, authPlain("p1"), "Access denied", plugin)
+
+		// Retained secondary password, which is not length-checked at login
+		// (for example written by direct DML on mysql.user). A wrong primary
+		// password falls back to it.
+		tk.MustExec("DROP USER dpbadhash")
+		tk.MustExec(fmt.Sprintf("CREATE USER dpbadhash IDENTIFIED WITH %s BY 'p1'", plugin))
+		tk.MustExec(`UPDATE mysql.user SET user_attributes = '{"additional_password": "$A$005$short"}' WHERE User = 'dpbadhash'`)
+		tk.MustExec("FLUSH PRIVILEGES")
+		require.ErrorContains(t, authPlain("wrong"), "Access denied", plugin)
+		require.NoError(t, authPlain("p1"), plugin)
+	}
+}
+
 // Test basic CREATE/ALTER USER with failed-login track.
 func TestFailedLoginTrackingBasic(t *testing.T) {
 	store := testkit.CreateMockStore(t)
