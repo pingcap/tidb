@@ -2,8 +2,8 @@
   "date": "2026-11-23",
   "scope": "Where the Rust rewrite's structure still differs from the Go owner it ports, from the 2026-11-23 symbol-level re-audit (method in structural-audit-2026-11-23.md).",
   "counts": {
-    "unresolved": 2,
-    "open": 2,
+    "unresolved": 3,
+    "open": 3,
     "partial": 0
   },
   "findings": [
@@ -20,9 +20,16 @@
       "area": "Executor, DML and expressions",
       "gap": "`tests_explain::a_parallel_projection_swaps_in_its_last_output_like_go` answered `Projection_13` 4.25 KB (Go probe: 3.92 KB) once in the R5-44 gate (9097 tests); 0 of 64 stressed repeats under 8 CPU burners. The test documents the charge as deterministic with one projection worker; the interleaving that adds ~340 bytes is not yet identified.",
       "go_owner": "`executor.(*ProjectionExec).parallelExecute`, `executor.(*UnionExec)`"
+    },
+    {
+      "id": "T37",
+      "status": "open",
+      "area": "Domain and process services",
+      "gap": "client-rust's turbo batch trigger measures a head's arrival interval from the previous head (`BatchRequestCollector.latest_arrival`), where client-go's `batchCommandsBuilder.push` updates `latestReqArriveTime` for every collected entry. The Go form (tested and mutation-checked, then reverted) cut 16-thread point_select from 48.1k to 44.7k TPS: `batch_wait` 46 -> 77 us, batches 3.9 -> 6.9 requests (Go 3.3). Cause: the send loop is a pinned goroutine on the pool's home worker, so each arriving request is a cross-thread wake (~20 us to a parked worker) where Go readies the loop on the sender's P; late-seen arrivals overshoot the wait size, which feeds the next wait size. The Go form lands once the send loop sees arrivals without a thread wake.",
+      "go_owner": "`client.(*batchCommandsBuilder).push`, `client.(*batchConn).fetchAllPendingRequests`, `client.(*turboBatchTrigger).needFetchMore`"
     }
   ],
-  "unresolved": 2,
-  "open": 2,
+  "unresolved": 3,
+  "open": 3,
   "partial": 0
 }
