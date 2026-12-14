@@ -840,10 +840,10 @@ func (cc *clientConn) authSha(ctx context.Context, resp handshake.Response41) ([
 
 // trackFailedLogin counts a failed login for the user that is being authenticated. It
 // returns the error Session.Auth returns after counting one, such as the account being
-// locked now.
+// locked now. At the connection limit nothing is counted, as for a wrong password there.
 func (cc *clientConn) trackFailedLogin(ctx context.Context, reason string) error {
 	tctx, identity := cc.authIdentity()
-	if tctx == nil {
+	if tctx == nil || cc.checkUserConnectionCount(identity.Hostname) != nil {
 		return nil
 	}
 	err := tctx.TrackFailedLogin(ctx, identity)
