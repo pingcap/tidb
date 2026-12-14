@@ -754,6 +754,7 @@ func (p *UserPrivileges) ConnectionVerification(user *auth.UserIdentity, authUse
 			// Fast authentication: the client sent the handshake scramble instead of the password.
 			if record.AuthPlugin == mysql.AuthCachingSha2Password {
 				if matched := p.Handle.cachingSha2FastAuth.verify(authUser, authHost, record, salt, authentication); matched != "" {
+					secondaryAccepted = matched != pwd
 					break
 				}
 			}

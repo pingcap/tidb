@@ -14,6 +14,16 @@
 
 package privileges
 
+import "go.uber.org/zap"
+
+// SetDualPasswordFallbackLoggerForTest replaces the sampled logger of
+// retained-password logins and returns a function that restores it.
+func SetDualPasswordFallbackLoggerForTest(logger *zap.Logger) func() {
+	old := dualPasswordFallbackLogger
+	dualPasswordFallbackLogger = func() *zap.Logger { return logger }
+	return func() { dualPasswordFallbackLogger = old }
+}
+
 // CachingSha2FastAuthEntryCount returns the number of digests cached for user@host
 // and the number of accounts that have a cached digest.
 func (h *Handle) CachingSha2FastAuthEntryCount(user, host string) (entries, accounts int) {

@@ -19,8 +19,11 @@ import (
 
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/parser/auth"
+	"github.com/pingcap/tidb/pkg/privilege/privileges"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // The scenarios follow MySQL 8.0's unittest/gunit/sha2_password-t.cc and
@@ -270,4 +273,27 @@ func TestCachingSha2FastAuthPrune(t *testing.T) {
 	requireCached("prune4", 1, 1)
 	require.NoError(t, handle.UpdateAll())
 	requireCached("prune4", 0, 0)
+}
+
+// TestCachingSha2FastAuthSecondaryLog checks that a fast authentication with the retained
+// password is reported like a full one.
+func TestCachingSha2FastAuthSecondaryLog(t *testing.T) {
+	core, logs := observer.New(zap.InfoLevel)
+	defer privileges.SetDualPasswordFallbackLoggerForTest(zap.New(core))()
+	const msg = "authenticated using retained (secondary) password"
+
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "%"}, nil, nil, nil))
+	tk.MustExec("CREATE USER dplog IDENTIFIED WITH caching_sha2_password BY 'old'")
+	tk.MustExec("ALTER USER dplog IDENTIFIED BY 'new' RETAIN CURRENT PASSWORD")
+
+	require.NoError(t, fullAuthAs(t, tk, "dplog", "%", "old"))
+	require.Equal(t, 1, logs.FilterMessage(msg).Len())
+	require.NoError(t, fastAuthAs(t, tk, "dplog", "%", "old", fastAuthNonce))
+	require.Equal(t, 2, logs.FilterMessage(msg).Len())
+
+	require.NoError(t, fullAuthAs(t, tk, "dplog", "%", "new"))
+	require.NoError(t, fastAuthAs(t, tk, "dplog", "%", "new", fastAuthNonce))
+	require.Equal(t, 2, logs.FilterMessage(msg).Len())
 }
