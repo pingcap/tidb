@@ -115,10 +115,8 @@ func (c *cachingSha2FastAuthCache) store(authUser, authHost string, record *User
 }
 
 // prune drops the entries that are no longer valid in priv, so that dropped or renamed
-// accounts and replaced passwords do not accumulate. users limits the check to the
-// accounts of these user names, which must be the ones priv was just reloaded for:
-// an account of a user that is not loaded is indistinguishable from a dropped one.
-// A nil users checks every entry and requires priv to hold all users.
+// accounts and replaced passwords do not accumulate. users limits the scan to the
+// accounts of the user names priv was just reloaded for; nil scans every entry.
 func (c *cachingSha2FastAuthCache) prune(priv *MySQLPrivilege, users map[string]struct{}) {
 	if c == nil {
 		return

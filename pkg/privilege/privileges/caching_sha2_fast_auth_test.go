@@ -15,6 +15,7 @@
 package privileges_test
 
 import (
+	"crypto/tls"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/domain"
@@ -213,6 +214,58 @@ func TestCachingSha2FastAuthOtherPlugins(t *testing.T) {
 	require.False(t, canFastAuth(t, tk, "nosuchuser", "%", "secret"))
 	tk.MustExec("CREATE USER nopwd IDENTIFIED WITH caching_sha2_password")
 	require.False(t, canFastAuth(t, tk, "nopwd", "%", ""))
+}
+
+// TestCachingSha2FastAuthPerAccount checks that accounts sharing a user name do not
+// share digests, even when they have the same password.
+func TestCachingSha2FastAuthPerAccount(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "%"}, nil, nil, nil))
+	tk.MustExec("CREATE USER multihost@'localhost' IDENTIFIED WITH caching_sha2_password BY 'secret'")
+	tk.MustExec("CREATE USER multihost@'%' IDENTIFIED WITH caching_sha2_password BY 'secret'")
+	handle := domain.GetDomain(tk.Session()).PrivilegeHandle()
+
+	require.NoError(t, fullAuthAs(t, tk, "multihost", "localhost", "secret"))
+	require.True(t, canFastAuth(t, tk, "multihost", "localhost", "secret"))
+	require.False(t, canFastAuth(t, tk, "multihost", "10.0.0.1", "secret"))
+	require.Error(t, fastAuthAs(t, tk, "multihost", "10.0.0.1", "secret", fastAuthNonce))
+
+	require.NoError(t, fullAuthAs(t, tk, "multihost", "10.0.0.1", "secret"))
+	require.True(t, canFastAuth(t, tk, "multihost", "10.0.0.1", "secret"))
+
+	// Changing or dropping one account leaves the other one cached.
+	tk.MustExec("ALTER USER multihost@'%' IDENTIFIED BY 'rotated'")
+	require.False(t, canFastAuth(t, tk, "multihost", "10.0.0.1", "secret"))
+	require.True(t, canFastAuth(t, tk, "multihost", "localhost", "secret"))
+	tk.MustExec("DROP USER multihost@'%'")
+	entries, accounts := handle.CachingSha2FastAuthEntryCount("multihost", "localhost")
+	require.Equal(t, 1, entries)
+	require.Equal(t, 1, accounts)
+	require.NoError(t, fastAuthAs(t, tk, "multihost", "localhost", "secret", fastAuthNonce))
+}
+
+// TestCachingSha2FastAuthRequireSSL checks that a cached digest does not let an account
+// with REQUIRE SSL in over an unencrypted connection.
+func TestCachingSha2FastAuthRequireSSL(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "%"}, nil, nil, nil))
+	tk.MustExec("CREATE USER sslonly IDENTIFIED WITH caching_sha2_password BY 'secret' REQUIRE SSL")
+	login := func(authentication []byte, useTLS bool) error {
+		sub := testkit.NewTestKit(t, store)
+		if useTLS {
+			sub.Session().GetSessionVars().TLSConnectionState = &tls.ConnectionState{HandshakeComplete: true}
+		}
+		return sub.Session().Auth(&auth.UserIdentity{Username: "sslonly", Hostname: "%"}, authentication, fastAuthNonce, nil)
+	}
+	scramble := auth.CachingSha2Scramble("secret", fastAuthNonce)
+
+	require.NoError(t, login([]byte("secret"), true))
+	require.True(t, canFastAuth(t, tk, "sslonly", "%", "secret"))
+	require.NoError(t, login(scramble, true))
+	require.ErrorContains(t, login(scramble, false), "Access denied")
+	require.ErrorContains(t, login([]byte("secret"), false), "Access denied")
 }
 
 // TestCachingSha2FastAuthPrune checks that privilege reloads drop the digests that can
