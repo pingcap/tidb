@@ -5,7 +5,9 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+use crate::util::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;

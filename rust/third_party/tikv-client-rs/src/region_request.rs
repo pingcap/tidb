@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
+use crate::util::sync::Mutex;
 use std::time::Duration;
 
 use crate::async_util::Cancellation;

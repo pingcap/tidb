@@ -49,6 +49,7 @@ futures = { version = "0.3" }
 lazy_static = "1"
 log = { version = "0.4", features = ["kv_std", "kv_serde"] }
 openssl = "0.10"
+parking_lot = "0.12"
 pin-project = "1"
 prometheus = { version = "0.13", default-features = false }
 prost = "0.14"
