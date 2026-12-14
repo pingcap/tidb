@@ -394,7 +394,12 @@ func (p *mscPlanner) checkCapabilities() error {
 			ast.AlterTableRenameIndex, ast.AlterTableDropIndex, ast.AlterTableDropPrimaryKey, ast.AlterTableIndexInvisible, ast.AlterTableDropForeignKey,
 			ast.AlterTableEnableKeys, ast.AlterTableDisableKeys, ast.AlterTableWithValidation, ast.AlterTableWithoutValidation:
 		case ast.AlterTableAddConstraint:
-			switch s.Constraint.Tp {
+			c := s.Constraint
+			// Hypothetical indexes mutate session state immediately and cannot be rolled back with the job.
+			if c.Option != nil && c.Option.Tp == ast.IndexTypeHypo {
+				return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("hypothetical index")
+			}
+			switch c.Tp {
 			case ast.ConstraintIndex, ast.ConstraintKey, ast.ConstraintUniq, ast.ConstraintUniqKey, ast.ConstraintUniqIndex, ast.ConstraintPrimaryKey, ast.ConstraintForeignKey:
 			default:
 				return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("constraint")
@@ -480,7 +485,7 @@ func (p *mscPlanner) checkColumnConsumer(s *ast.AlterTableSpec, kind mscEdgeKind
 		default:
 			return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("dependent constraint")
 		}
-		if o := c.Option; o != nil && (o.Condition != nil || o.Tp == ast.IndexTypeHypo || (o.Global && kind != edgeData)) {
+		if o := c.Option; o != nil && (o.Condition != nil || (o.Global && kind != edgeData)) {
 			return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("dependent index option")
 		}
 		for _, part := range c.Keys {

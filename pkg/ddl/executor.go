@@ -4308,7 +4308,7 @@ func (e *executor) alterTableCharsetAndCollate(bctx *mscBuildCtx, ctx sessionctx
 		return nil
 	}
 	// Combined ALTER reaches its actual column states in the owner's batch.
-	if needsOverwriteCols && ctx.GetSessionVars().StmtCtx.MultiSchemaInfo == nil {
+	if needsOverwriteCols && bctx == nil {
 		for _, col := range tb.Meta().Columns {
 			if !isColumnAffectedByCharsetConversion(col, toCharset, toCollate) {
 				continue
@@ -4575,9 +4575,6 @@ var errTableAffinityPolicyNotBalanced = errors.NewNoStackError(
 // AlterTableAffinityPolicy sets the balance policy of the affinity groups of a
 // table, or of the group of a partition, which PD stores.
 func (e *executor) AlterTableAffinityPolicy(ctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
-	if ctx.GetSessionVars().StmtCtx.MultiSchemaInfo != nil {
-		return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("AFFINITY_POLICY")
-	}
 	policy, ok := ast.NormalizeTableAffinityPolicy(spec.AffinityPolicy)
 	if !ok {
 		return dbterror.ErrInvalidAffinityPolicy.GenWithStackByArgs(fmt.Sprintf("'%s'", spec.AffinityPolicy))
