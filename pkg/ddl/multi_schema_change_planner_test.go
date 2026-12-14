@@ -24,13 +24,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestMscPlannerGraph(t *testing.T) {
+func TestMultiSchemaPlannerGraph(t *testing.T) {
 	orig := &model.TableInfo{Name: ast.NewCIStr("t"), Columns: []*model.ColumnInfo{{ID: 1, Name: ast.NewCIStr("b"), State: model.StatePublic}}}
-	bind := func(sql string) *mscPlanner {
+	bind := func(sql string) *multiSchemaPlanner {
 		t.Helper()
 		stmt, err := parser.New().ParseOneStmt("alter table t "+sql, "", "")
 		require.NoError(t, err)
-		p := newMSCPlanner(orig)
+		p := newMultiSchemaPlanner(orig)
 		require.NoError(t, p.bindSpecs(stmt.(*ast.AlterTableStmt).Specs))
 		return p
 	}
@@ -72,7 +72,7 @@ func TestMscPlannerGraph(t *testing.T) {
 	require.True(t, dbterror.ErrOperateSameColumn.Equal(bind("drop column b, rename column b to x").buildGraph()))
 }
 
-func TestMscPlannerExpressionProjection(t *testing.T) {
+func TestMultiSchemaPlannerExpressionProjection(t *testing.T) {
 	stmt, err := parser.New().ParseOneStmt("alter table t add index iexpr((a + 1))", "", "")
 	require.NoError(t, err)
 	parts := stmt.(*ast.AlterTableStmt).Specs[0].Constraint.Keys
@@ -84,7 +84,7 @@ func TestMscPlannerExpressionProjection(t *testing.T) {
 			parts[0].Column = &ast.ColumnName{Name: hidden.Name}
 			arg.HiddenCols = []*model.ColumnInfo{hidden}
 		}
-		b := &mscBuildCtx{planner: newMSCPlanner(&model.TableInfo{}), info: model.NewMultiSchemaInfo()}
+		b := &multiSchemaBuildCtx{planner: newMultiSchemaPlanner(&model.TableInfo{}), info: model.NewMultiSchemaInfo()}
 		w := NewJobWrapperWithArgs(&model.Job{Type: model.ActionAddIndex}, &model.ModifyIndexArgs{IndexArgs: []*model.IndexArg{arg}}, false)
 		require.NoError(t, b.submit(nil, nil, w))
 		require.Empty(t, b.planner.projectedTable.Indices)
@@ -92,7 +92,7 @@ func TestMscPlannerExpressionProjection(t *testing.T) {
 	}
 }
 
-func TestMscPlannerMixedIndexPublication(t *testing.T) {
+func TestMultiSchemaPlannerMixedIndexPublication(t *testing.T) {
 	added := &model.ColumnInfo{Offset: 0, State: model.StateWriteReorganization}
 	hidden := &model.ColumnInfo{Offset: 1, Hidden: true, State: model.StateNone}
 	idx := &model.IndexInfo{Columns: []*model.IndexColumn{{Offset: 1}, {Offset: 0}}}

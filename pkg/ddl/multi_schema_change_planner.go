@@ -72,7 +72,7 @@ type mscEdge struct {
 	kind     mscEdgeKind
 }
 
-type mscPlanner struct {
+type multiSchemaPlanner struct {
 	origTable, projectedTable *model.TableInfo
 	objects                   map[objKey]*objEntry
 	original, names           map[nameSlot]objKey
@@ -81,8 +81,8 @@ type mscPlanner struct {
 	nextNewID                 int64
 }
 
-func newMSCPlanner(t *model.TableInfo) *mscPlanner {
-	p := &mscPlanner{
+func newMultiSchemaPlanner(t *model.TableInfo) *multiSchemaPlanner {
+	p := &multiSchemaPlanner{
 		origTable:      t,
 		projectedTable: t.Clone(),
 		objects:        make(map[objKey]*objEntry),
@@ -105,7 +105,7 @@ func newMSCPlanner(t *model.TableInfo) *mscPlanner {
 	return p
 }
 
-func (p *mscPlanner) add(n *mscNode, kind objKind, name ast.CIStr) objKey {
+func (p *multiSchemaPlanner) add(n *mscNode, kind objKind, name ast.CIStr) objKey {
 	p.nextNewID--
 	key := objKey{kind, p.nextNewID}
 	p.objects[key] = &objEntry{finalName: name}
@@ -118,7 +118,7 @@ func (p *mscPlanner) add(n *mscNode, kind objKind, name ast.CIStr) objKey {
 	return key
 }
 
-func (p *mscPlanner) mutate(n *mscNode, kind objKind, from, to ast.CIStr) {
+func (p *multiSchemaPlanner) mutate(n *mscNode, kind objKind, from, to ast.CIStr) {
 	slot := nameSlot{kind, from.L}
 	key, ok := p.original[slot]
 	if !ok {
@@ -142,7 +142,7 @@ func (p *mscPlanner) mutate(n *mscNode, kind objKind, from, to ast.CIStr) {
 	p.names[target] = key
 }
 
-func (p *mscPlanner) prepare(specs []*ast.AlterTableSpec) error {
+func (p *multiSchemaPlanner) prepare(specs []*ast.AlterTableSpec) error {
 	if err := p.bindSpecs(specs); err != nil {
 		return err
 	}
@@ -152,7 +152,7 @@ func (p *mscPlanner) prepare(specs []*ast.AlterTableSpec) error {
 	return p.checkCapabilities()
 }
 
-func (p *mscPlanner) bindSpecs(specs []*ast.AlterTableSpec) error {
+func (p *multiSchemaPlanner) bindSpecs(specs []*ast.AlterTableSpec) error {
 	p.bindMutations(specs)
 	if err := p.bindAddColumns(); err != nil {
 		return err
@@ -161,7 +161,7 @@ func (p *mscPlanner) bindSpecs(specs []*ast.AlterTableSpec) error {
 	return nil
 }
 
-func (p *mscPlanner) bindMutations(specs []*ast.AlterTableSpec) {
+func (p *multiSchemaPlanner) bindMutations(specs []*ast.AlterTableSpec) {
 	for i, s := range specs {
 		n := &mscNode{id: i, spec: s}
 		p.nodes = append(p.nodes, n)
@@ -205,7 +205,7 @@ func (p *mscPlanner) bindMutations(specs []*ast.AlterTableSpec) {
 }
 
 // AFTER sees earlier additions only. Index keys see every addition.
-func (p *mscPlanner) bindAddColumns() error {
+func (p *multiSchemaPlanner) bindAddColumns() error {
 	t := p.projectedTable
 	for _, n := range p.nodes {
 		s := n.spec
@@ -253,7 +253,7 @@ func (p *mscPlanner) bindAddColumns() error {
 	return nil
 }
 
-func (p *mscPlanner) bindReferences() {
+func (p *multiSchemaPlanner) bindReferences() {
 	t := p.projectedTable
 	for _, n := range p.nodes {
 		s := n.spec
@@ -302,7 +302,7 @@ func (p *mscPlanner) bindReferences() {
 	}
 }
 
-func (p *mscPlanner) readColumn(n *mscNode, name ast.CIStr) {
+func (p *multiSchemaPlanner) readColumn(n *mscNode, name ast.CIStr) {
 	slot := nameSlot{objColumn, name.L}
 	if key, ok := p.names[slot]; ok {
 		n.reads = append(n.reads, key)
@@ -311,7 +311,7 @@ func (p *mscPlanner) readColumn(n *mscNode, name ast.CIStr) {
 	}
 }
 
-func (p *mscPlanner) readExpr(n *mscNode, expr ast.ExprNode) {
+func (p *multiSchemaPlanner) readExpr(n *mscNode, expr ast.ExprNode) {
 	for _, col := range FindColumnNamesInExpr(expr) {
 		p.readColumn(n, col.Name)
 	}
@@ -324,7 +324,7 @@ func mscConflict(slot nameSlot) error {
 	return dbterror.ErrOperateSameColumn.GenWithStackByArgs(slot.name)
 }
 
-func (p *mscPlanner) buildGraph() error {
+func (p *multiSchemaPlanner) buildGraph() error {
 	writers := make(map[objKey]*mscNode)
 	claims := make(map[nameSlot]*mscNode)
 	releases := make(map[nameSlot]*mscNode)
@@ -384,9 +384,9 @@ func (p *mscPlanner) buildGraph() error {
 	return nil
 }
 
-// Only dispatch clauses whose builders collect every job through mscBuildCtx.
+// Only dispatch clauses whose builders collect every job through multiSchemaBuildCtx.
 // An unsupported clause must never submit a standalone job during compilation.
-func (p *mscPlanner) checkCapabilities() error {
+func (p *multiSchemaPlanner) checkCapabilities() error {
 	for _, n := range p.nodes {
 		s := n.spec
 		switch s.Tp {
@@ -469,7 +469,7 @@ func checkDependentColumn(s *ast.AlterTableSpec, producer bool) error {
 	return nil
 }
 
-func (p *mscPlanner) checkColumnConsumer(s *ast.AlterTableSpec, kind mscEdgeKind) error {
+func (p *multiSchemaPlanner) checkColumnConsumer(s *ast.AlterTableSpec, kind mscEdgeKind) error {
 	switch s.Tp {
 	case ast.AlterTableAddColumns:
 		return checkDependentColumn(s, false)
@@ -544,7 +544,7 @@ func (r *mscReady) Pop() any {
 	return n
 }
 
-func (p *mscPlanner) topoSort() ([]*mscNode, error) {
+func (p *multiSchemaPlanner) topoSort() ([]*mscNode, error) {
 	if len(p.edges) == 0 {
 		return p.nodes, nil
 	}
@@ -577,17 +577,17 @@ func (p *mscPlanner) topoSort() ([]*mscNode, error) {
 	return order, nil
 }
 
-type mscBuildCtx struct {
-	planner *mscPlanner
+type multiSchemaBuildCtx struct {
+	planner *multiSchemaPlanner
 	info    *model.MultiSchemaInfo
 }
 
-func (p *mscPlanner) compile(ctx context.Context, e *executor, sctx sessionctx.Context, ident ast.Ident) error {
+func (p *multiSchemaPlanner) compile(ctx context.Context, e *executor, sctx sessionctx.Context, ident ast.Ident) error {
 	order, err := p.topoSort()
 	if err != nil {
 		return err
 	}
-	b := &mscBuildCtx{planner: p, info: model.NewMultiSchemaInfo()}
+	b := &multiSchemaBuildCtx{planner: p, info: model.NewMultiSchemaInfo()}
 	specs := make([]*ast.AlterTableSpec, len(order))
 	for i, n := range order {
 		specs[i] = n.spec
@@ -598,7 +598,7 @@ func (p *mscPlanner) compile(ctx context.Context, e *executor, sctx sessionctx.C
 	return e.submitMultiSchemaChange(sctx, ident, b.info, p)
 }
 
-func (b *mscBuildCtx) validationTable(orig *model.TableInfo) *model.TableInfo {
+func (b *multiSchemaBuildCtx) validationTable(orig *model.TableInfo) *model.TableInfo {
 	if b == nil {
 		return orig
 	}
@@ -607,7 +607,7 @@ func (b *mscBuildCtx) validationTable(orig *model.TableInfo) *model.TableInfo {
 
 // Backfill runs before the rename becomes public. Copy AST nodes so the
 // original statement and the projected schema keep their SQL names.
-func (b *mscBuildCtx) ownerColumn(c *ast.ColumnName) *ast.ColumnName {
+func (b *multiSchemaBuildCtx) ownerColumn(c *ast.ColumnName) *ast.ColumnName {
 	key := b.planner.names[nameSlot{objColumn, c.Name.L}]
 	if entry := b.planner.objects[key]; entry != nil && entry.renamed {
 		copyCol := *c
@@ -617,7 +617,7 @@ func (b *mscBuildCtx) ownerColumn(c *ast.ColumnName) *ast.ColumnName {
 	return c
 }
 
-func (b *mscBuildCtx) ownerPosition(pos *ast.ColumnPosition) *ast.ColumnPosition {
+func (b *multiSchemaBuildCtx) ownerPosition(pos *ast.ColumnPosition) *ast.ColumnPosition {
 	if b == nil || pos == nil || pos.Tp != ast.ColumnPositionAfter {
 		return pos
 	}
@@ -626,7 +626,7 @@ func (b *mscBuildCtx) ownerPosition(pos *ast.ColumnPosition) *ast.ColumnPosition
 	return &cp
 }
 
-func (b *mscBuildCtx) ownerIndexParts(parts []*ast.IndexPartSpecification) []*ast.IndexPartSpecification {
+func (b *multiSchemaBuildCtx) ownerIndexParts(parts []*ast.IndexPartSpecification) []*ast.IndexPartSpecification {
 	if b == nil || len(b.planner.edges) == 0 {
 		return parts
 	}
@@ -643,7 +643,7 @@ func (b *mscBuildCtx) ownerIndexParts(parts []*ast.IndexPartSpecification) []*as
 	return out
 }
 
-func (b *mscBuildCtx) submit(e *executor, ctx sessionctx.Context, w *JobWrapper) error {
+func (b *multiSchemaBuildCtx) submit(e *executor, ctx sessionctx.Context, w *JobWrapper) error {
 	if b == nil {
 		return e.DoDDLJobWrapper(ctx, w)
 	}
@@ -678,7 +678,7 @@ func (b *mscBuildCtx) submit(e *executor, ctx sessionctx.Context, w *JobWrapper)
 // Expression parts are rewritten to hidden columns during index building.
 // Those columns are absent from the projection, so a partial key must not
 // count as a supporting index for foreign keys or materialized views.
-func (p *mscPlanner) projectIndex(arg *model.IndexArg, primary bool) {
+func (p *multiSchemaPlanner) projectIndex(arg *model.IndexArg, primary bool) {
 	if len(arg.HiddenCols) != 0 {
 		return
 	}
@@ -702,7 +702,7 @@ func (p *mscPlanner) projectIndex(arg *model.IndexArg, primary bool) {
 	t.Indices = append(t.Indices, idx)
 }
 
-func (p *mscPlanner) validate(info *model.MultiSchemaInfo, is infoschema.InfoSchema, sctx sessionctx.Context, schema ast.CIStr) error {
+func (p *multiSchemaPlanner) validate(info *model.MultiSchemaInfo, is infoschema.InfoSchema, sctx sessionctx.Context, schema ast.CIStr) error {
 	t := p.projectedTable
 	if err := checkVisibleColumnCnt(t, 0, 0); err != nil {
 		return err

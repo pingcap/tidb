@@ -318,7 +318,7 @@ func onAlterTableStorageClassSettings(storageClass json.RawMessage, tblInfo *mod
 	return nil
 }
 
-func (e *executor) alterTableEngineAttribute(bctx *mscBuildCtx, ctx sessionctx.Context, ident ast.Ident, engineAttribute string) error {
+func (e *executor) alterTableEngineAttribute(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, ident ast.Ident, engineAttribute string) error {
 	is := e.infoCache.GetLatest()
 	schema, ok := is.SchemaByName(ident.Schema)
 	if !ok {

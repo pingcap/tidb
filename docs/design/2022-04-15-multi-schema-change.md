@@ -205,7 +205,7 @@ ERROR 1060 (42S21): Duplicate column name 'b'
 
 ### Planning column dependencies
 
-For a multi-clause `ALTER TABLE`, the DDL executor builds an internal `mscPlanner`. A column keeps its identity across a rename. New objects have negative IDs local to the statement. The planner applies drops and renames to a copy of the table, binds column additions in statement order, then resolves index keys. The projected table supplies the column count, foreign key coverage and materialized view MIN/MAX index checks.
+For a multi-clause `ALTER TABLE`, the DDL executor builds an internal `multiSchemaPlanner`. A column keeps its identity across a rename. New objects have negative IDs local to the statement. The planner applies drops and renames to a copy of the table, binds column additions in statement order, then resolves index keys. The projected table supplies the column count, foreign key coverage and materialized view MIN/MAX index checks.
 
 An `AFTER` target must already exist at that point. An index can refer to a column added anywhere in the statement. Both can use the final name of a renamed column.
 

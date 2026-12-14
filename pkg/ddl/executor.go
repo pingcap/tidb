@@ -2247,9 +2247,9 @@ func (e *executor) alterTable(ctx context.Context, sctx sessionctx.Context, stmt
 			return errors.Trace(err)
 		}
 	}
-	var planner *mscPlanner
+	var planner *multiSchemaPlanner
 	if len(validSpecs) > 1 {
-		planner = newMSCPlanner(tb.Meta())
+		planner = newMultiSchemaPlanner(tb.Meta())
 		if err := planner.prepare(validSpecs); err != nil {
 			return err
 		}
@@ -2283,7 +2283,7 @@ func (e *executor) alterTable(ctx context.Context, sctx sessionctx.Context, stmt
 	return e.alterTableSpecs(ctx, sctx, ident, validSpecs, nil)
 }
 
-func (e *executor) alterTableSpecs(ctx context.Context, sctx sessionctx.Context, ident ast.Ident, validSpecs []*ast.AlterTableSpec, bctx *mscBuildCtx) error {
+func (e *executor) alterTableSpecs(ctx context.Context, sctx sessionctx.Context, ident ast.Ident, validSpecs []*ast.AlterTableSpec, bctx *multiSchemaBuildCtx) error {
 	for _, spec := range validSpecs {
 		var err error
 		var handledCharsetOrCollate bool
@@ -2552,7 +2552,7 @@ func (e *executor) alterTableSpecs(ctx context.Context, sctx sessionctx.Context,
 	return nil
 }
 
-func (e *executor) submitMultiSchemaChange(ctx sessionctx.Context, ti ast.Ident, info *model.MultiSchemaInfo, planner *mscPlanner) error {
+func (e *executor) submitMultiSchemaChange(ctx sessionctx.Context, ti ast.Ident, info *model.MultiSchemaInfo, planner *multiSchemaPlanner) error {
 	subJobs := info.SubJobs
 	if len(subJobs) == 0 {
 		return nil
@@ -2605,7 +2605,7 @@ func (e *executor) submitMultiSchemaChange(ctx sessionctx.Context, ti ast.Ident,
 	return e.DoDDLJob(ctx, job)
 }
 
-func (e *executor) rebaseAutoID(bctx *mscBuildCtx, ctx sessionctx.Context, ident ast.Ident, newBase int64, tp autoid.AllocatorType, force bool) error {
+func (e *executor) rebaseAutoID(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, ident ast.Ident, newBase int64, tp autoid.AllocatorType, force bool) error {
 	schema, t, err := e.getSchemaAndTableByIdent(ident)
 	if err != nil {
 		return errors.Trace(err)
@@ -2731,7 +2731,7 @@ func (e *executor) getSchemaAndTableByIdent(tableIdent ast.Ident) (dbInfo *model
 	return schema, t, nil
 }
 
-func (e *executor) addColumn(bctx *mscBuildCtx, ctx sessionctx.Context, ti ast.Ident, spec *ast.AlterTableSpec) error {
+func (e *executor) addColumn(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, ti ast.Ident, spec *ast.AlterTableSpec) error {
 	specNewColumn := spec.NewColumns[0]
 	schema, t, err := e.getSchemaAndTableByIdent(ti)
 	if err != nil {
@@ -3788,7 +3788,7 @@ func (e *executor) ExchangeTablePartition(ctx sessionctx.Context, ident ast.Iden
 	return nil
 }
 
-func (e *executor) dropColumn(bctx *mscBuildCtx, ctx sessionctx.Context, ti ast.Ident, spec *ast.AlterTableSpec) error {
+func (e *executor) dropColumn(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, ti ast.Ident, spec *ast.AlterTableSpec) error {
 	schema, t, err := e.getSchemaAndTableByIdent(ti)
 	if err != nil {
 		return errors.Trace(err)
@@ -3963,7 +3963,7 @@ func (e *executor) getModifiableColumnJob(
 	return GetModifiableColumnJob(ctx, sctx, is, ident, originalColName, schema, t, spec)
 }
 
-func (e *executor) changeColumn(ctx context.Context, bctx *mscBuildCtx, sctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
+func (e *executor) changeColumn(ctx context.Context, bctx *multiSchemaBuildCtx, sctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
 	specNewColumn := spec.NewColumns[0]
 	if len(specNewColumn.Name.Schema.O) != 0 && ident.Schema.L != specNewColumn.Name.Schema.L {
 		return dbterror.ErrWrongDBName.GenWithStackByArgs(specNewColumn.Name.Schema.O)
@@ -4040,7 +4040,7 @@ func checkMaskingPolicyOnModifyColumn(
 	return checkMaskingPolicyColumn(newCol)
 }
 
-func (e *executor) renameColumn(bctx *mscBuildCtx, ctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
+func (e *executor) renameColumn(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
 	oldColName := spec.OldColumnName.Name
 	newColName := spec.NewColumnName.Name
 
@@ -4109,7 +4109,7 @@ func (e *executor) renameColumn(bctx *mscBuildCtx, ctx sessionctx.Context, ident
 	return errors.Trace(err)
 }
 
-func (e *executor) modifyColumn(ctx context.Context, bctx *mscBuildCtx, sctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
+func (e *executor) modifyColumn(ctx context.Context, bctx *multiSchemaBuildCtx, sctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
 	specNewColumn := spec.NewColumns[0]
 	if len(specNewColumn.Name.Schema.O) != 0 && ident.Schema.L != specNewColumn.Name.Schema.L {
 		return dbterror.ErrWrongDBName.GenWithStackByArgs(specNewColumn.Name.Schema.O)
@@ -4146,7 +4146,7 @@ func (e *executor) modifyColumn(ctx context.Context, bctx *mscBuildCtx, sctx ses
 	return errors.Trace(err)
 }
 
-func (e *executor) alterColumn(bctx *mscBuildCtx, ctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
+func (e *executor) alterColumn(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
 	specNewColumn := spec.NewColumns[0]
 	is := e.infoCache.GetLatest()
 	schema, ok := is.SchemaByName(ident.Schema)
@@ -4207,7 +4207,7 @@ func (e *executor) alterColumn(bctx *mscBuildCtx, ctx sessionctx.Context, ident 
 	return errors.Trace(err)
 }
 
-func (e *executor) alterTableComment(bctx *mscBuildCtx, ctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
+func (e *executor) alterTableComment(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
 	is := e.infoCache.GetLatest()
 	schema, ok := is.SchemaByName(ident.Schema)
 	if !ok {
@@ -4271,7 +4271,7 @@ func (e *executor) AlterTableAutoIDCache(ctx sessionctx.Context, ident ast.Ident
 	return errors.Trace(err)
 }
 
-func (e *executor) alterTableCharsetAndCollate(bctx *mscBuildCtx, ctx sessionctx.Context, ident ast.Ident, toCharset, toCollate string, needsOverwriteCols bool) error {
+func (e *executor) alterTableCharsetAndCollate(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, ident ast.Ident, toCharset, toCollate string, needsOverwriteCols bool) error {
 	// use the last one.
 	if toCharset == "" && toCollate == "" {
 		return dbterror.ErrUnknownCharacterSet.GenWithStackByArgs(toCharset)
@@ -4875,7 +4875,7 @@ func checkIndexLengthWithNewCharset(tblInfo *model.TableInfo, toCharset, toColla
 }
 
 // Index lookup is case-insensitive, but an index can be renamed from 'a' to 'A'.
-func (e *executor) renameIndex(bctx *mscBuildCtx, ctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
+func (e *executor) renameIndex(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
 	is := e.infoCache.GetLatest()
 	schema, ok := is.SchemaByName(ident.Schema)
 	if !ok {
@@ -5668,7 +5668,7 @@ func checkCreateGlobalIndex(ec errctx.Context, tblInfo *model.TableInfo, indexNa
 	return nil
 }
 
-func (e *executor) createPrimaryKey(bctx *mscBuildCtx, ctx sessionctx.Context, ti ast.Ident, indexName ast.CIStr,
+func (e *executor) createPrimaryKey(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, ti ast.Ident, indexName ast.CIStr,
 	indexPartSpecifications []*ast.IndexPartSpecification, indexOption *ast.IndexOption) error {
 	if indexOption != nil && indexOption.Condition != nil {
 		return dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs("create an primary key with partial index is not supported")
@@ -6016,7 +6016,7 @@ func (*executor) addHypoIndexIntoCtx(ctx sessionctx.Context, schemaName, tableNa
 	return nil
 }
 
-func (e *executor) createIndex(bctx *mscBuildCtx, ctx sessionctx.Context, ti ast.Ident, keyType ast.IndexKeyType, indexName ast.CIStr,
+func (e *executor) createIndex(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, ti ast.Ident, keyType ast.IndexKeyType, indexName ast.CIStr,
 	indexPartSpecifications []*ast.IndexPartSpecification,
 	fullTextIndexPartSpecifications []*ast.FullTextIndexPartSpecification,
 	indexOption *ast.IndexOption, ifNotExists bool) error {
@@ -6326,7 +6326,7 @@ func buildFKInfo(fkName ast.CIStr, keys []*ast.IndexPartSpecification, refer *as
 	return fkInfo, nil
 }
 
-func (e *executor) createForeignKey(bctx *mscBuildCtx, ctx sessionctx.Context, ti ast.Ident, fkName ast.CIStr, keys []*ast.IndexPartSpecification, refer *ast.ReferenceDef) error {
+func (e *executor) createForeignKey(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, ti ast.Ident, fkName ast.CIStr, keys []*ast.IndexPartSpecification, refer *ast.ReferenceDef) error {
 	is := e.infoCache.GetLatest()
 	schema, ok := is.SchemaByName(ti.Schema)
 	if !ok {
@@ -6357,12 +6357,12 @@ func (e *executor) createForeignKey(bctx *mscBuildCtx, ctx sessionctx.Context, t
 	if err != nil {
 		return err
 	}
-	var localPlanner *mscPlanner
+	var localPlanner *multiSchemaPlanner
 	if model.FindIndexByColumnsForForeignKey(t.Meta(), t.Meta().Indices, fkInfo.Cols...) == nil {
 		// A standalone foreign key and its supporting index must commit together.
 		if bctx == nil {
-			localPlanner = newMSCPlanner(t.Meta())
-			bctx = &mscBuildCtx{planner: localPlanner, info: model.NewMultiSchemaInfo()}
+			localPlanner = newMultiSchemaPlanner(t.Meta())
+			bctx = &multiSchemaBuildCtx{planner: localPlanner, info: model.NewMultiSchemaInfo()}
 		}
 		indexPartSpecifications := make([]*ast.IndexPartSpecification, 0, len(fkInfo.Cols))
 		for _, col := range fkInfo.Cols {
@@ -6412,7 +6412,7 @@ func (e *executor) createForeignKey(bctx *mscBuildCtx, ctx sessionctx.Context, t
 	return errors.Trace(err)
 }
 
-func (e *executor) dropForeignKey(bctx *mscBuildCtx, ctx sessionctx.Context, ti ast.Ident, fkName ast.CIStr) error {
+func (e *executor) dropForeignKey(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, ti ast.Ident, fkName ast.CIStr) error {
 	is := e.infoCache.GetLatest()
 	schema, ok := is.SchemaByName(ti.Schema)
 	if !ok {
@@ -6480,7 +6480,7 @@ func (*executor) dropHypoIndexFromCtx(ctx sessionctx.Context, schema, table, ind
 
 // dropIndex drops the specified index.
 // isHypo is used to indicate whether this operation is for a hypo-index.
-func (e *executor) dropIndex(bctx *mscBuildCtx, ctx sessionctx.Context, ti ast.Ident, indexName ast.CIStr, ifExist, isHypo bool) error {
+func (e *executor) dropIndex(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, ti ast.Ident, indexName ast.CIStr, ifExist, isHypo bool) error {
 	is := e.infoCache.GetLatest()
 	schema, ok := is.SchemaByName(ti.Schema)
 	if !ok {
@@ -7171,7 +7171,7 @@ func (e *executor) DropSequence(ctx sessionctx.Context, stmt *ast.DropSequenceSt
 	return e.dropTableObject(ctx, stmt.Sequences, stmt.IfExists, sequenceObject, false)
 }
 
-func (e *executor) alterIndexVisibility(bctx *mscBuildCtx, ctx sessionctx.Context, ident ast.Ident, indexName ast.CIStr, visibility ast.IndexVisibility) error {
+func (e *executor) alterIndexVisibility(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, ident ast.Ident, indexName ast.CIStr, visibility ast.IndexVisibility) error {
 	schema, tb, err := e.getSchemaAndTableByIdent(ident)
 	if err != nil {
 		return err
