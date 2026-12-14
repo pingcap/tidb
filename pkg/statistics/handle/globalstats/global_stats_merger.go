@@ -65,15 +65,6 @@ func newStatsWrapper(hg []*statistics.Histogram, topN []*statistics.TopN) *stats
 	}
 }
 
-// toSQLIndex is used to convert bool to int64.
-func toSQLIndex(isIndex bool) int {
-	var index = int(0)
-	if isIndex {
-		index = 1
-	}
-	return index
-}
-
 // globalStatsMerger is used to merge partition stats to global stats.
 // it divides the merge task into two parts.
 // - IOWorker: load stats from storage. it will load fmsketch, histogram and topn. and send them to cpuWorker.
@@ -145,7 +136,7 @@ func newGlobalStatsMerger(
 	}
 }
 
-func (a *globalStatsMerger) prepare(sctx sessionctx.Context, isIndex bool) (err error) {
+func (a *globalStatsMerger) prepare(sctx sessionctx.Context, killer *sqlkiller.SQLKiller, isIndex bool) (err error) {
 	if len(a.histIDs) == 0 {
 		for _, col := range a.globalTableInfo.Columns {
 			// The virtual generated column stats can not be merged to the global stats.
@@ -177,6 +168,11 @@ func (a *globalStatsMerger) prepare(sctx sessionctx.Context, isIndex bool) (err 
 		tableInfo := partitionTable.Meta()
 		a.tableInfo[partitionID] = tableInfo
 	}
+	if killer != nil {
+		if err := killer.HandleSignal(); err != nil {
+			return err
+		}
+	}
 	totalCount, totalModifyCount, err := storage.StatsMetaCountAndModifyCountBatch(
 		util.StatsCtx,
 		sctx,
@@ -188,11 +184,16 @@ func (a *globalStatsMerger) prepare(sctx sessionctx.Context, isIndex bool) (err 
 	a.globalStats.Count = totalCount
 	a.globalStats.ModifyCount = totalModifyCount
 
+	if killer != nil {
+		if err := killer.HandleSignal(); err != nil {
+			return err
+		}
+	}
 	presence, err := storage.PartitionHistPresenceBatch(
 		util.StatsCtx,
 		sctx,
 		a.partitionIDs,
-		toSQLIndex(isIndex),
+		isIndex,
 	)
 	if err != nil {
 		return err
@@ -200,15 +201,12 @@ func (a *globalStatsMerger) prepare(sctx sessionctx.Context, isIndex bool) (err 
 
 	for _, partitionID := range a.partitionIDs {
 		if _, ok := presence.HasAny[partitionID]; !ok {
-			// no idx so idx = 0
-			if err := a.dealWithSkipPartition(partitionID, isIndex, 0, types.ErrPartitionStatsMissing); err != nil {
-				return err
-			}
+			a.dealErrPartitionStatsMissing(partitionID)
 			continue
 		}
 		for idx, hist := range a.histIDs {
 			if _, ok := presence.Existing[[2]int64{partitionID, hist}]; !ok {
-				if err := a.dealWithSkipPartition(partitionID, isIndex, idx, types.ErrPartitionColumnStatsMissing); err != nil {
+				if err := a.dealErrPartitionColumnStatsMissing(isIndex, partitionID, idx); err != nil {
 					return err
 				}
 			}
@@ -226,18 +224,7 @@ func (a *globalStatsMerger) prepare(sctx sessionctx.Context, isIndex bool) (err 
 	return nil
 }
 
-func (a *globalStatsMerger) dealWithSkipPartition(partitionID int64, isIndex bool, idx int, err error) error {
-	switch {
-	case types.ErrPartitionStatsMissing.Equal(err):
-		return a.dealErrPartitionStatsMissing(partitionID)
-	case types.ErrPartitionColumnStatsMissing.Equal(err):
-		return a.dealErrPartitionColumnStatsMissing(isIndex, partitionID, idx)
-	default:
-		return err
-	}
-}
-
-func (a *globalStatsMerger) dealErrPartitionStatsMissing(partitionID int64) error {
+func (a *globalStatsMerger) dealErrPartitionStatsMissing(partitionID int64) {
 	missingPart := fmt.Sprintf("partition `%s`", a.PartitionDefinition[partitionID].Name.L)
 	a.globalStats.MissingPartitionStats = append(a.globalStats.MissingPartitionStats, missingPart)
 	for _, histID := range a.histIDs {
@@ -246,7 +233,6 @@ func (a *globalStatsMerger) dealErrPartitionStatsMissing(partitionID int64) erro
 			partitionID: partitionID,
 		}] = struct{}{}
 	}
-	return nil
 }
 
 func (a *globalStatsMerger) dealErrPartitionColumnStatsMissing(isIndex bool, partitionID int64, idx int) error {
@@ -267,7 +253,7 @@ func (a *globalStatsMerger) dealErrPartitionColumnStatsMissing(isIndex bool, par
 	return nil
 }
 
-func (a *globalStatsMerger) ioWorker(sctx sessionctx.Context, isIndex bool) (err error) {
+func (a *globalStatsMerger) ioWorker(ioCtx context.Context, sctx sessionctx.Context, killer *sqlkiller.SQLKiller, isIndex bool) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			statslogutil.StatsLogger().Warn("ioWorker panic", zap.Stack("stack"), zap.Any("error", r))
@@ -275,7 +261,7 @@ func (a *globalStatsMerger) ioWorker(sctx sessionctx.Context, isIndex bool) (err
 			err = errors.New(fmt.Sprint(r))
 		}
 	}()
-	err = a.loadFmsketch(sctx, isIndex)
+	err = a.loadFmsketch(ioCtx, sctx, killer, isIndex)
 	if err != nil {
 		close(a.ioWorkerExitWhenErrChan)
 		return err
@@ -287,7 +273,7 @@ func (a *globalStatsMerger) ioWorker(sctx sessionctx.Context, isIndex bool) (err
 			panic("test for PanicSameTime")
 		}
 	})
-	err = a.loadHistogramAndTopN(sctx, a.globalTableInfo, isIndex)
+	err = a.loadHistogramAndTopN(ioCtx, sctx, killer, a.globalTableInfo, isIndex)
 	if err != nil {
 		close(a.ioWorkerExitWhenErrChan)
 		return err
@@ -296,13 +282,14 @@ func (a *globalStatsMerger) ioWorker(sctx sessionctx.Context, isIndex bool) (err
 	return nil
 }
 
-func (a *globalStatsMerger) cpuWorker(stmtCtx *stmtctx.StatementContext, killer *sqlkiller.SQLKiller, opts map[ast.AnalyzeOptionType]uint64, isIndex bool) (err error) {
+func (a *globalStatsMerger) cpuWorker(stmtCtx *stmtctx.StatementContext, killer *sqlkiller.SQLKiller, opts map[ast.AnalyzeOptionType]uint64, isIndex bool, cancelIO context.CancelFunc) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			statslogutil.StatsLogger().Warn("cpuWorker panic", zap.Stack("stack"), zap.Any("error", r))
 			err = errors.New(fmt.Sprint(r))
 		}
 		close(a.cpuWorkerExitChan)
+		cancelIO()
 	}()
 	a.dealFMSketch()
 	select {
@@ -344,18 +331,20 @@ func (a *globalStatsMerger) MergePartitionStats2GlobalStats(
 	killer := &sctx.GetSessionVars().SQLKiller
 	return util.CallWithSCtx(a.pool.SPool(),
 		func(sctx sessionctx.Context) error {
-			err := a.prepare(sctx, isIndex)
+			err := a.prepare(sctx, killer, isIndex)
 			if err != nil {
 				return err
 			}
+			ioCtx, cancelIO := context.WithCancel(util.StatsCtx)
+			defer cancelIO()
 			ctx := context.Background()
 			metawg, _ := errgroup.WithContext(ctx)
 			mergeWg, _ := errgroup.WithContext(ctx)
 			metawg.Go(func() error {
-				return a.ioWorker(sctx, isIndex)
+				return a.ioWorker(ioCtx, sctx, killer, isIndex)
 			})
 			mergeWg.Go(func() error {
-				return a.cpuWorker(stmtCtx, killer, opts, isIndex)
+				return a.cpuWorker(stmtCtx, killer, opts, isIndex, cancelIO)
 			})
 			err = metawg.Wait()
 			if err != nil {
@@ -371,7 +360,17 @@ func (a *globalStatsMerger) MergePartitionStats2GlobalStats(
 
 var errCPUWorkerExited = stderrors.New("cpuWorker exited")
 
-func (a *globalStatsMerger) loadFmsketch(sctx sessionctx.Context, isIndex bool) error {
+func (a *globalStatsMerger) cpuWorkerExited() bool {
+	select {
+	case <-a.cpuWorkerExitChan:
+		statslogutil.StatsLogger().Warn("ioWorker detects CPUWorker has exited")
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *globalStatsMerger) loadFmsketch(ioCtx context.Context, sctx sessionctx.Context, killer *sqlkiller.SQLKiller, isIndex bool) error {
 	statslogutil.StatsLogger().Info("global stats load: fmsketch",
 		zap.String("table", a.globalTableInfo.Name.L),
 		zap.Int64("tableID", a.globalTableInfo.ID),
@@ -400,17 +399,20 @@ func (a *globalStatsMerger) loadFmsketch(sctx sessionctx.Context, isIndex bool) 
 		if len(activePartIDs) == 0 {
 			continue
 		}
-		select {
-		case <-a.cpuWorkerExitChan:
-			statslogutil.StatsLogger().Warn("ioWorker detects CPUWorker has exited")
+		if a.cpuWorkerExited() {
 			return nil
-		default:
+		}
+		if killer != nil {
+			if err := killer.HandleSignal(); err != nil {
+				return err
+			}
 		}
 		// Stream fmsketch from TiKV in bounded chunks to cap peak memory.
-		err := storage.FMSketchBatchFromStorage(sctx, activePartIDs, int64(toSQLIndex(isIndex)), histID,
+		err := storage.FMSketchBatchFromStorage(ioCtx, sctx, activePartIDs, isIndex, histID,
 			func(chunkPartIDs []int64, fmByPart map[int64]*statistics.FMSketch) error {
 				for _, partitionID := range chunkPartIDs {
 					fmsketch := fmByPart[partitionID]
+					delete(fmByPart, partitionID)
 					notNull[partitionID] = fmsketch.NotNullRows()
 					sampled = sampled || fmsketch.Sampled()
 					select {
@@ -424,10 +426,10 @@ func (a *globalStatsMerger) loadFmsketch(sctx sessionctx.Context, isIndex bool) 
 				}
 				return nil
 			})
-		if stderrors.Is(err, errCPUWorkerExited) {
-			return nil
-		}
 		if err != nil {
+			if stderrors.Is(err, errCPUWorkerExited) || a.cpuWorkerExited() {
+				return nil
+			}
 			return err
 		}
 		if sampled {
@@ -439,7 +441,7 @@ func (a *globalStatsMerger) loadFmsketch(sctx sessionctx.Context, isIndex bool) 
 	return nil
 }
 
-func (a *globalStatsMerger) loadHistogramAndTopN(sctx sessionctx.Context, tableInfo *model.TableInfo, isIndex bool) error {
+func (a *globalStatsMerger) loadHistogramAndTopN(ioCtx context.Context, sctx sessionctx.Context, killer *sqlkiller.SQLKiller, tableInfo *model.TableInfo, isIndex bool) error {
 	failpoint.Inject("PanicInIOWorker", nil)
 	failpoint.Inject("ErrorSameTime", func(val failpoint.Value) {
 		if val, _ := val.(bool); val {
@@ -455,7 +457,6 @@ func (a *globalStatsMerger) loadHistogramAndTopN(sctx sessionctx.Context, tableI
 		zap.Int("partitions", len(a.partitionIDs)),
 		zap.String("reads", "mysql.stats_histograms, mysql.stats_buckets, mysql.stats_top_n"))
 	activePartIDs := make([]int64, 0, len(a.partitionIDs))
-	sqlIsIndex := toSQLIndex(isIndex)
 	for i := range a.globalStats.Num {
 		histID := a.histIDs[i]
 		activePartIDs = activePartIDs[:0]
@@ -473,24 +474,44 @@ func (a *globalStatsMerger) loadHistogramAndTopN(sctx sessionctx.Context, tableI
 		if len(activePartIDs) == 0 {
 			continue
 		}
-		select {
-		case <-a.cpuWorkerExitChan:
-			statslogutil.StatsLogger().Warn("ioWorker detects CPUWorker has exited")
+		if a.cpuWorkerExited() {
 			return nil
-		default:
 		}
-		histsByPart, err := storage.LoadHistogramsBatch(sctx, activePartIDs, sqlIsIndex, histID, tableInfo)
+		if killer != nil {
+			if err := killer.HandleSignal(); err != nil {
+				return err
+			}
+		}
+		// Read histogram metadata, buckets, and TopN across all partition chunks
+		// at a single MVCC snapshot so concurrent partition ANALYZE commits cannot
+		// tear a partition's distribution between buckets and TopN.
+		snapshot, err := storage.CurrentStatsSnapshot(ioCtx, sctx)
 		if err != nil {
+			if a.cpuWorkerExited() {
+				return nil
+			}
 			return err
 		}
-		select {
-		case <-a.cpuWorkerExitChan:
-			statslogutil.StatsLogger().Warn("ioWorker detects CPUWorker has exited")
-			return nil
-		default:
-		}
-		topNByPart, err := storage.TopNBatchFromStorage(sctx, activePartIDs, sqlIsIndex, histID)
+		histsByPart, err := storage.LoadHistogramsBatch(ioCtx, sctx, activePartIDs, isIndex, histID, tableInfo, snapshot)
 		if err != nil {
+			if a.cpuWorkerExited() {
+				return nil
+			}
+			return err
+		}
+		if a.cpuWorkerExited() {
+			return nil
+		}
+		if killer != nil {
+			if err := killer.HandleSignal(); err != nil {
+				return err
+			}
+		}
+		topNByPart, err := storage.TopNBatchFromStorage(ioCtx, sctx, activePartIDs, isIndex, histID, snapshot)
+		if err != nil {
+			if a.cpuWorkerExited() {
+				return nil
+			}
 			return err
 		}
 		hists := make([]*statistics.Histogram, 0, len(activePartIDs))
