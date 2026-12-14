@@ -1538,7 +1538,7 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 
 	// Displayed if the compression typed is set.
 	if len(tableInfo.Compression) != 0 {
-		fmt.Fprintf(buf, " COMPRESSION='%s'", tableInfo.Compression)
+		fmt.Fprintf(buf, " COMPRESSION='%s'", format.OutputFormat(tableInfo.Compression))
 	}
 
 	incrementAllocator := allocators.Get(autoid.AutoIncrementType)
