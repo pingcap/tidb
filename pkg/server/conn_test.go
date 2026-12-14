@@ -2280,9 +2280,12 @@ func TestChangeUserAuthSwitch(t *testing.T) {
 		{name: "sm3_empty", plugin: mysql.AuthTiDBSM3Password},
 		{name: "sm3_read_error", plugin: mysql.AuthTiDBSM3Password, password: "password", omitContinuation: true},
 	} {
-		tk.MustExec(fmt.Sprintf("CREATE USER '%s' IDENTIFIED WITH %s BY '%s'", testCase.name, testCase.plugin, testCase.password))
 		for _, emptyPlugin := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/empty_plugin=%t", testCase.name, emptyPlugin), func(t *testing.T) {
+				// A full authentication caches the caching_sha2_password digest, so a
+				// reused account would take the fast path in the second subtest.
+				userName := fmt.Sprintf("%s_%t", testCase.name, emptyPlugin)
+				tk.MustExec(fmt.Sprintf("CREATE USER '%s' IDENTIFIED WITH %s BY '%s'", userName, testCase.plugin, testCase.password))
 				var input, output bytes.Buffer
 				needFullAuth := testCase.plugin != mysql.AuthNativePassword && testCase.password != ""
 				if !testCase.noSwitch {
@@ -2331,7 +2334,7 @@ func TestChangeUserAuthSwitch(t *testing.T) {
 				defer func() { require.NoError(t, cc.getCtx().Close()) }()
 
 				initialAuth := scramble(mysql.AuthNativePassword, "password")
-				data := append([]byte(testCase.name), 0, byte(len(initialAuth)))
+				data := append([]byte(userName), 0, byte(len(initialAuth)))
 				data = append(data, initialAuth...)
 				data = append(data, 0, 0, 0) // empty database and two-byte character set
 				if testCase.noSwitch {
@@ -2354,7 +2357,7 @@ func TestChangeUserAuthSwitch(t *testing.T) {
 					testkit.NewTestKitWithSession(t, store, se).MustQuery("SELECT CURRENT_USER()").Check(testkit.Rows("low_priv@%"))
 				} else {
 					require.NoError(t, err)
-					require.Equal(t, testCase.name, cc.ctx.GetSessionVars().User.Username)
+					require.Equal(t, userName, cc.ctx.GetSessionVars().User.Username)
 				}
 				require.NoError(t, cc.flush(context.Background()))
 				packets := packetio.New(serverutil.NewBufferedReadConn(&testutil.BytesConn{Buffer: output}))
@@ -2384,7 +2387,7 @@ func TestChangeUserAuthSwitch(t *testing.T) {
 
 				// The next change uses the negotiated plugin and must authenticate
 				// without another plugin switch.
-				nextUser := testCase.name + "_next"
+				nextUser := userName + "_next"
 				tk.MustExec(fmt.Sprintf("CREATE USER IF NOT EXISTS '%s' IDENTIFIED WITH %s BY '%s'", nextUser, testCase.plugin, testCase.password))
 				require.Equal(t, testCase.plugin, cc.authPlugin)
 				var continuation bytes.Buffer
@@ -2427,6 +2430,92 @@ func TestChangeUserAuthSwitch(t *testing.T) {
 				require.Equal(t, mysql.OKHeader, response[0])
 			})
 		}
+	}
+}
+
+// TestChangeUserCachingSha2FastAuth checks that COM_CHANGE_USER to a cached
+// caching_sha2_password account is answered with fastAuthOk, with and without a plugin switch.
+func TestChangeUserCachingSha2FastAuth(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("CREATE USER low_priv")
+	tk.MustExec("CREATE USER sha2fast IDENTIFIED WITH caching_sha2_password BY 'password'")
+	salt := []byte("12345678901234567890")
+	scramble := auth.CachingSha2Scramble("password", salt)
+
+	primer, err := session.CreateSession4Test(store)
+	require.NoError(t, err)
+	require.NoError(t, primer.Auth(&auth.UserIdentity{Username: "sha2fast", Hostname: "localhost"}, []byte("password"), salt, nil))
+	primer.Close()
+
+	cfg := serverutil.NewTestConfig()
+	cfg.Port, cfg.Status.StatusPort = 0, 0
+	srv, err := NewServer(cfg, NewTiDBDriver(store))
+	require.NoError(t, err)
+	defer srv.Close()
+
+	for _, authSwitch := range []bool{false, true} {
+		t.Run(fmt.Sprintf("auth_switch=%t", authSwitch), func(t *testing.T) {
+			connPlugin := mysql.AuthCachingSha2Password
+			var input, output bytes.Buffer
+			if authSwitch {
+				connPlugin = mysql.AuthNativePassword
+				// The reply to the switch request. No full authentication follows.
+				input.Write(append([]byte{byte(len(scramble)), 0, 0, 1}, scramble...))
+			}
+			brc := serverutil.NewBufferedReadConn(&testutil.BytesConn{Buffer: input})
+			pkt := packetio.New(brc)
+			pkt.SetBufWriter(bufio.NewWriter(&output))
+			cc := &clientConn{
+				connectionID: 1,
+				alloc:        arena.NewAllocator(1024),
+				chunkAlloc:   chunk.NewAllocator(),
+				peerHost:     "localhost",
+				collation:    mysql.DefaultCollationID,
+				capability:   mysql.ClientProtocol41 | mysql.ClientPluginAuth,
+				pkt:          pkt,
+				bufReadConn:  brc,
+				server:       srv,
+				user:         "low_priv",
+				authPlugin:   connPlugin,
+				salt:         salt,
+				tlsConnState: &tls.ConnectionState{HandshakeComplete: true},
+			}
+			se, err := session.CreateSession4Test(store)
+			require.NoError(t, err)
+			require.NoError(t, se.Auth(&auth.UserIdentity{Username: "low_priv", Hostname: "localhost"}, nil, nil, nil))
+			cc.SetCtx(&TiDBContext{Session: se, stmts: make(map[int]*TiDBStatement)})
+			defer func() { require.NoError(t, cc.getCtx().Close()) }()
+
+			data := append([]byte("sha2fast"), 0, byte(len(scramble)))
+			data = append(data, scramble...)
+			data = append(data, 0, 0, 0) // empty database and two-byte character set
+			data = append(data, connPlugin...)
+			data = append(data, 0)
+			require.NoError(t, cc.handleChangeUser(context.Background(), data))
+			require.Equal(t, "sha2fast", cc.ctx.GetSessionVars().User.Username)
+			require.Equal(t, mysql.AuthCachingSha2Password, cc.authPlugin)
+			require.NoError(t, cc.flush(context.Background()))
+
+			packets := packetio.New(serverutil.NewBufferedReadConn(&testutil.BytesConn{Buffer: output}))
+			if authSwitch {
+				response, err := packets.ReadPacket()
+				require.NoError(t, err)
+				expected := append([]byte{mysql.AuthSwitchRequest}, mysql.AuthCachingSha2Password...)
+				expected = append(expected, 0)
+				expected = append(expected, salt...)
+				require.Equal(t, append(expected, 0), response)
+				packets.SetSequence(2)
+			}
+			response, err := packets.ReadPacket()
+			require.NoError(t, err)
+			require.Equal(t, []byte{1, 3}, response)
+			response, err = packets.ReadPacket()
+			require.NoError(t, err)
+			require.Equal(t, mysql.OKHeader, response[0])
+			_, err = packets.ReadPacket()
+			require.ErrorIs(t, err, io.EOF)
+		})
 	}
 }
 
@@ -3026,7 +3115,7 @@ func TestAuthSha(t *testing.T) {
 	fullAuthReply := append([]byte("secret"), 0)
 	inBuffer := bytes.NewBuffer(append([]byte{byte(len(fullAuthReply)), 0, 0, 1}, fullAuthReply...))
 	brc := serverutil.NewBufferedReadConn(&testutil.BytesConn{Buffer: *inBuffer})
-	cc.pkt = internal.NewPacketIO(brc)
+	cc.pkt = packetio.New(brc)
 	cc.pkt.SetBufWriter(bufio.NewWriter(&outBuffer))
 	cc.bufReadConn = brc
 
@@ -3038,7 +3127,7 @@ func TestAuthSha(t *testing.T) {
 
 	// After a full authentication a valid scramble is accepted (0x03) without reading another packet.
 	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "sha2user", Hostname: "localhost"}, []byte("secret"), cc.salt, nil))
-	cc.pkt = internal.NewPacketIOForTest(bufio.NewWriter(&outBuffer))
+	cc.pkt = packetio.NewForTest(bufio.NewWriter(&outBuffer))
 
 	authData, err = cc.authSha(context.Background(), resp)
 	require.NoError(t, err)
@@ -3050,7 +3139,7 @@ func TestAuthSha(t *testing.T) {
 	resp.Auth = auth.CachingSha2Scramble("wrong", cc.salt)
 	inBuffer = bytes.NewBuffer(append([]byte{byte(len(fullAuthReply)), 0, 0, 1}, fullAuthReply...))
 	brc = serverutil.NewBufferedReadConn(&testutil.BytesConn{Buffer: *inBuffer})
-	cc.pkt = internal.NewPacketIO(brc)
+	cc.pkt = packetio.New(brc)
 	cc.pkt.SetBufWriter(bufio.NewWriter(&outBuffer))
 	cc.bufReadConn = brc
 
