@@ -39,6 +39,7 @@ go_library(
         "//pkg/util/mathutil",
         "//pkg/util/ranger",
         "//pkg/util/set",
+        "//pkg/util/stringutil",
         "@com_github_pingcap_errors//:errors",
         "@com_github_pingcap_failpoint//:failpoint",
         "@org_uber_go_zap//:zap",
@@ -56,7 +57,7 @@ go_test(
     data = glob(["testdata/**"]),
     embed = [":cardinality"],
     flaky = True,
-    shard_count = 40,
+    shard_count = 42,
     deps = [
         "//pkg/config",
         "//pkg/domain",

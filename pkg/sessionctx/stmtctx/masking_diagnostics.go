@@ -60,14 +60,14 @@ var maskingExtraRedactArgPos = map[uint16][]int{
 
 // maskingNoDataArgCodes lists the errors whose arguments only name objects,
 // users and rows, so they are kept when they are not known to be data values.
+// Missing-table and table-access errors are excluded: sequence functions can
+// compute their object names from data values.
 var maskingNoDataArgCodes = map[uint16]struct{}{
 	errno.ErrDBaccessDenied:             {},
-	errno.ErrTableaccessDenied:          {},
 	errno.ErrColumnaccessDenied:         {},
 	errno.ErrSpecificAccessDenied:       {},
 	errno.ErrAccessDeniedToMaskedColumn: {},
 	errno.ErrBadDB:                      {},
-	errno.ErrNoSuchTable:                {},
 	errno.ErrBadField:                   {},
 	errno.ErrBadNull:                    {},
 	errno.ErrDataTooLong:                {},
