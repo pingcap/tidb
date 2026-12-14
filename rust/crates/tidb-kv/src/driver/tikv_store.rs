@@ -224,6 +224,7 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
                     }
                 },
                 gosched: tidb_goruntime::proc::yield_now,
+                sleep: tidb_goruntime::proc::sleep_on_worker,
             });
             tikv_client::pd_home::set_home(pd_client_home);
             tokio::runtime::Builder::new_multi_thread()

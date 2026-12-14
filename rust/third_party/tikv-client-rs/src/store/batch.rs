@@ -1002,8 +1002,9 @@ impl BatchRequestCollector {
         }
         let target = batch_wait_size.min(max_batch_size);
         // client-go `time.NewTimer(maxWaitTime)`: Go's timers fire at their
-        // deadline, Tokio's wheel only on its next millisecond tick.
-        let mut timer = std::pin::pin!(crate::go::timer::sleep_until(Instant::now() + wait));
+        // deadline, Tokio's wheel only on its next millisecond tick; on a
+        // goroutine the timer is its thread's, as Go's is its P's.
+        let mut timer = crate::go::sleep(wait);
         while builder.len() < target {
             tokio::select! {
                 biased;
@@ -1011,7 +1012,7 @@ impl BatchRequestCollector {
                     Some(entry) => builder.push_entry(entry),
                     None => return,
                 },
-                () = &mut timer => return,
+                () = timer.as_mut() => return,
             }
         }
 

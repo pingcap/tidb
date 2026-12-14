@@ -39,7 +39,7 @@
 #![allow(clippy::disallowed_types)]
 
 use std::any::Any;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::pin::Pin;
@@ -452,6 +452,77 @@ pub fn block_on_until<F: Future>(future: F, deadline: std::time::Instant) -> Opt
             std::thread::park_timeout(deadline - now);
         }
     })
+}
+
+/// Go's `time.NewTimer(wait).C` for a short wait (sub-millisecond, such as
+/// client-go's batch wait): the timer lives on the goroutine's worker, as
+/// Go's lives on its P (`p.timers`), and the worker checks it on every turn
+/// and polls its I/O without parking until it fires, where tokio's wheel
+/// would round the wait up to a millisecond and a timer thread would fire
+/// it through a thread wake (~20 us late). Off a worker it is a tokio sleep.
+pub fn sleep_on_worker(wait: std::time::Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    let on_worker = SCHED.with(|sched| sched.get().is_some()) && is_goroutine();
+    if !on_worker {
+        return Box::pin(tokio::time::sleep(wait));
+    }
+    Box::pin(WorkerSleep { deadline: nanotime().saturating_add(u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX)), id: None })
+}
+
+/// [`sleep_on_worker`]'s timer.
+struct WorkerSleep {
+    deadline: u64,
+    /// The registration in the worker's timers, once polled.
+    id: Option<u64>,
+}
+
+impl Future for WorkerSleep {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if nanotime() >= self.deadline {
+            self.as_mut().deregister();
+            return Poll::Ready(());
+        }
+        let deadline = self.deadline;
+        let id = SCHED.with(|sched| {
+            let sched = sched.get().expect("a goroutine's worker");
+            let mut timers = sched.timers.borrow_mut();
+            match self.id.and_then(|id| timers.iter_mut().find(|timer| timer.0 == id)) {
+                Some(timer) => {
+                    if !timer.2.will_wake(cx.waker()) {
+                        timer.2 = cx.waker().clone();
+                    }
+                    timer.0
+                }
+                None => {
+                    static NEXT_TIMER: AtomicU64 = AtomicU64::new(0);
+                    let id = NEXT_TIMER.fetch_add(1, Ordering::Relaxed);
+                    timers.push((id, deadline, cx.waker().clone()));
+                    id
+                }
+            }
+        });
+        self.id = Some(id);
+        Poll::Pending
+    }
+}
+
+impl WorkerSleep {
+    fn deregister(self: Pin<&mut Self>) {
+        if let Some(id) = self.get_mut().id.take() {
+            SCHED.with(|sched| {
+                if let Some(sched) = sched.get() {
+                    sched.timers.borrow_mut().retain(|timer| timer.0 != id);
+                }
+            });
+        }
+    }
+}
+
+impl Drop for WorkerSleep {
+    fn drop(&mut self) {
+        Pin::new(self).deregister();
+    }
 }
 
 /// Go `runtime.Gosched`: lets the worker run other goroutines.
@@ -1025,6 +1096,7 @@ fn run_worker(shared: Arc<Shared>) {
             picks: Cell::new(0),
             in_run: Cell::new(false),
             polling: Cell::new(false),
+            timers: RefCell::new(Vec::new()),
             shared,
         });
     });
@@ -1295,6 +1367,9 @@ struct LocalSched {
     in_run: Cell<bool>,
     /// A goroutine is being polled.
     polling: Cell<bool>,
+    /// Go `p.timers` for short waits ([`sleep_on_worker`]): id, deadline
+    /// ([`nanotime`]) and the waiting goroutine's waker. Owner-only.
+    timers: RefCell<Vec<(u64, u64, Waker)>>,
     shared: Arc<Shared>,
 }
 
@@ -1313,6 +1388,32 @@ impl LocalSched {
     fn push(&self, g: Arc<G>) {
         let class = usize::from(g.priority.load(Ordering::Relaxed)).min(CLASSES - 1);
         self.queues()[class].push_back(g);
+    }
+
+    /// Go `checkTimers`: wakes the goroutines whose [`sleep_on_worker`]
+    /// deadline passed; whether the worker needs another turn (it woke one,
+    /// or a timer is still pending).
+    fn check_timers(&self) -> bool {
+        let mut timers = self.timers.borrow_mut();
+        if timers.is_empty() {
+            return false;
+        }
+        let now = nanotime();
+        let mut due = Vec::new();
+        timers.retain(|(_, deadline, waker)| {
+            if *deadline <= now {
+                due.push(waker.clone());
+                false
+            } else {
+                true
+            }
+        });
+        let again = !timers.is_empty() || !due.is_empty();
+        drop(timers);
+        for waker in due {
+            waker.wake();
+        }
+        again
     }
 
     /// A goroutine became runnable on this worker: next if the running
@@ -1418,6 +1519,7 @@ impl Future for Run {
             let mut ran = 0u32;
             let exhausted = loop {
                 sched.drain_inject();
+                sched.check_timers();
                 let g = match sched.pick() {
                     Some(g) => g,
                     None if sched.start_unstarted() => continue,
@@ -1432,7 +1534,15 @@ impl Future for Run {
                     break true;
                 }
             };
-            if !exhausted {
+            if !exhausted && sched.check_timers() {
+                // A short timer is due soon: poll I/O without parking and
+                // come back (tokio's wheel would round it to a millisecond,
+                // and a parked worker wakes ~20 us late).
+                match sched.shared.thread.get() {
+                    Some(thread) => thread.parking.rerun.store(true, Ordering::Relaxed),
+                    None => cx.waker().wake_by_ref(),
+                }
+            } else if !exhausted {
                 sched.shared.idle.store(true, Ordering::Release);
                 // A goroutine queued on another worker may have aged while
                 // this one checked: Go's `findRunnable` re-checks after
@@ -2403,6 +2513,50 @@ mod tests {
         let workers: std::collections::BTreeSet<_> =
             goroutines.into_iter().map(|goroutine| goroutine.join().unwrap()).collect();
         assert_eq!(workers.len(), gomaxprocs().min(8), "{workers:?}");
+    }
+
+    /// A goroutine's short wait ends near its deadline: the worker does not
+    /// park past a pending timer of its own.
+    #[test]
+    fn a_worker_timer_fires_near_its_deadline() {
+        let waited = spawn(STACK, || {
+            let started = std::time::Instant::now();
+            for _ in 0..200 {
+                block_on(sleep_on_worker(Duration::from_micros(100)));
+            }
+            started.elapsed() / 200
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        assert!(waited >= Duration::from_micros(100), "{waited:?}");
+        assert!(waited < Duration::from_micros(500), "{waited:?}");
+    }
+
+    /// A timer dropped before it fires leaves the worker's timers (a
+    /// response that arrives first ends the batch wait).
+    #[test]
+    fn a_dropped_worker_timer_leaves_the_worker() {
+        let left = spawn(STACK, || {
+            let mut sleep = sleep_on_worker(Duration::from_secs(5));
+            let waker = futures_noop_waker();
+            assert!(sleep.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+            let registered = SCHED.with(|sched| sched.get().unwrap().timers.borrow().len());
+            drop(sleep);
+            (registered, SCHED.with(|sched| sched.get().unwrap().timers.borrow().len()))
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        assert_eq!(left, (1, 0));
+    }
+
+    fn futures_noop_waker() -> Waker {
+        struct Noop;
+        impl Wake for Noop {
+            fn wake(self: Arc<Self>) {}
+        }
+        Waker::from(Arc::new(Noop))
     }
 
     /// A worker kept for network loops gets no placed goroutine while

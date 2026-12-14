@@ -155,9 +155,13 @@ them at high load.
   `batchCommandsBuilder.push`), and its yield is Go's `Gosched` (a goroutine
   yield, 0.1 us; tokio's `yield_now` on a goroutine waited 36 us for the
   worker's other loops and I/O, so each batch overshot its wait size and the
-  size fed the next wait): 49.5k TPS, Get 233 us. Open: arrivals reach the
-  pinned send loop ~13 us late and its 100 us timer fires ~21 us late (Go
-  ~1 us and ~20 us), so batches average 5.5 requests (Go 3.3). Measure stages as
+  size fed the next wait): 49.5k TPS, Get 233 us. The batch wait's timer
+  is its worker's (`proc::sleep_on_worker`, Go's per-P timers): it fires
+  ~11 us late (was ~21; Go ~12). Probed side by side with Go: arrivals
+  reach the send loop 14 us after they are made (Go 4), because the
+  store's home worker is ~50% busy, 17 points of it in one `kevent`
+  trigger per response (the caller's parked worker; Go readies the caller
+  on the receive loop's P). Open: that wake. Measure stages as
   deltas over the run (`bench/netlat2.sh`); the batch send-loop step means
   include the store's mostly idle shared-pool loop, whose rare iterations
   last seconds.

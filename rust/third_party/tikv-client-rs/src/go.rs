@@ -38,6 +38,9 @@ pub struct Spawner {
     /// Go `runtime.Gosched` for the calling goroutine: it goes behind the
     /// goroutines runnable on its thread and resumes after them.
     pub gosched: fn(),
+    /// Go's `time.NewTimer(wait).C` for a short wait, on the calling
+    /// goroutine's thread (Go keeps a goroutine's timers on its P).
+    pub sleep: fn(std::time::Duration) -> Job,
 }
 
 static SPAWNER: OnceLock<Spawner> = OnceLock::new();
@@ -91,6 +94,17 @@ pub(crate) async fn gosched() {
     match spawner() {
         Some(spawner) => (spawner.gosched)(),
         None => tokio::task::yield_now().await,
+    }
+}
+
+/// Go's `time.NewTimer(wait).C` for a short wait: the embedder's timer on
+/// the caller's goroutine thread, else a [`timer::sleep_until`] on the Go
+/// timer thread (which fires through a thread wake, ~20 us late on a loaded
+/// host).
+pub(crate) fn sleep(wait: std::time::Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    match spawner() {
+        Some(spawner) => (spawner.sleep)(wait),
+        None => Box::pin(timer::sleep_until(crate::util::monotonic::Instant::now() + wait)),
     }
 }
 
@@ -215,7 +229,22 @@ mod tests {
             gosched: || {
                 GOSCHED.fetch_add(1, Ordering::SeqCst);
             },
+            sleep: |wait| {
+                SLEPT.fetch_add(1, Ordering::SeqCst);
+                Box::pin(tokio::time::sleep(wait))
+            },
         });
+    }
+
+    static SLEPT: AtomicUsize = AtomicUsize::new(0);
+
+    /// On the embedder's goroutines, a short Go timer is the embedder's.
+    #[tokio::test]
+    async fn sleep_on_a_goroutine_is_the_embedders_timer() {
+        install();
+        let before = SLEPT.load(Ordering::SeqCst);
+        sleep(Duration::from_micros(100)).await;
+        assert_eq!(SLEPT.load(Ordering::SeqCst) - before, 1);
     }
 
     static GOSCHED: AtomicUsize = AtomicUsize::new(0);
