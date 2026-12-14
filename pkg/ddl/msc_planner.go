@@ -422,6 +422,9 @@ func (p *mscPlanner) checkCapabilities() error {
 					return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("table option")
 				}
 			}
+		case ast.AlterTableAddMaskingPolicy, ast.AlterTableEnableMaskingPolicy, ast.AlterTableDisableMaskingPolicy,
+			ast.AlterTableDropMaskingPolicy, ast.AlterTableModifyMaskingPolicyExpression, ast.AlterTableModifyMaskingPolicyRestrictOn:
+			return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("masking policy")
 		default:
 			return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("alter table")
 		}

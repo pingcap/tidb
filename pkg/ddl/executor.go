@@ -2293,40 +2293,16 @@ func (e *executor) alterTableSpecs(ctx context.Context, sctx sessionctx.Context,
 			// NOTE: we do not check `if not exists` and `if exists` for ForeignKey now.
 			err = e.dropForeignKey(bctx, sctx, ident, ast.NewCIStr(spec.Name))
 		case ast.AlterTableAddMaskingPolicy:
-			if bctx != nil {
-				err = dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("masking policy")
-				break
-			}
 			err = e.AddMaskingPolicy(sctx, ident, spec)
 		case ast.AlterTableEnableMaskingPolicy:
-			if bctx != nil {
-				err = dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("masking policy")
-				break
-			}
 			err = e.AlterTableMaskingPolicyState(sctx, ident, spec, true)
 		case ast.AlterTableDisableMaskingPolicy:
-			if bctx != nil {
-				err = dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("masking policy")
-				break
-			}
 			err = e.AlterTableMaskingPolicyState(sctx, ident, spec, false)
 		case ast.AlterTableDropMaskingPolicy:
-			if bctx != nil {
-				err = dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("masking policy")
-				break
-			}
 			err = e.DropMaskingPolicy(sctx, ident, spec)
 		case ast.AlterTableModifyMaskingPolicyExpression:
-			if bctx != nil {
-				err = dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("masking policy")
-				break
-			}
 			err = e.ModifyMaskingPolicyExpression(sctx, ident, spec)
 		case ast.AlterTableModifyMaskingPolicyRestrictOn:
-			if bctx != nil {
-				err = dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("masking policy")
-				break
-			}
 			err = e.ModifyMaskingPolicyRestrictOn(sctx, ident, spec)
 		case ast.AlterTableModifyColumn:
 			err = e.modifyColumn(ctx, bctx, sctx, ident, spec)
