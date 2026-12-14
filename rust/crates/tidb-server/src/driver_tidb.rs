@@ -210,6 +210,10 @@ impl QuerySession for Session {
         Session::wait_timeout(self)
     }
 
+    fn release_deferred_drops(&mut self) {
+        Session::release_deferred_drops(self);
+    }
+
     /// This session's own `@@max_allowed_packet`; see the trait's own doc for
     /// why Go rebinds the packet reader from it on every packet.
     fn max_allowed_packet(&self) -> Option<usize> {

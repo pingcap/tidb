@@ -7254,7 +7254,7 @@ fn statement_context_answers_executor_session_vars() {
     use tidb_exprctx::Columns as _;
     let (stack, _users) = cop_backed_stack();
     let mut tk = stack.factory.open_session(session_context(90)).expect("session opens");
-    let read = |tk: &Session, name: &str| tk.statement_context_of(false, false, true).sysvar(None, name);
+    let read = |tk: &Session, name: &str| tk.statement_context_of(false, false, true, true).sysvar(None, name);
     assert_eq!(read(&tk, "tiflash_fine_grained_shuffle_batch_size"), Some(Datum::UInt(8192)));
     assert_eq!(read(&tk, "tidb_enable_parallel_hashagg_spill"), Some(Datum::Int(1)));
     assert_eq!(read(&tk, "tidb_track_aggregate_memory_usage"), Some(Datum::Int(1)));
@@ -7268,7 +7268,7 @@ fn statement_context_answers_executor_session_vars() {
     assert_eq!(read(&tk, "tidb_slow_query_file"), Some(Datum::Bytes(b"other-slow.log".to_vec())));
     assert_eq!(
         read(&tk, "tidb_slow_query_file"),
-        tk.statement_context_of(true, false, false).sysvar(None, "tidb_slow_query_file")
+        tk.statement_context_of(true, false, false, true).sysvar(None, "tidb_slow_query_file")
     );
 }
 

@@ -957,6 +957,25 @@ impl Session {
         result_rows: i64,
         error: Option<String>,
     ) {
+        self.publish_statement_observation_inner(succeeded, affected_rows, result_rows, error);
+        // Go `LazyInfo` renders the plan's encodings only while the
+        // statement finishes (the summary and the slow log, just
+        // published): the process row's source, which holds the statement's
+        // context, goes with them, rather than keeping that context (and its
+        // cached slot) for two more statements.
+        self.process_plan_info
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .plan_source = None;
+    }
+
+    fn publish_statement_observation_inner(
+        &mut self,
+        succeeded: bool,
+        affected_rows: u64,
+        result_rows: i64,
+        error: Option<String>,
+    ) {
         let detached = std::mem::take(&mut self.statement_detached);
         let Some(observation) = self.statement_observation.take() else {
             return;

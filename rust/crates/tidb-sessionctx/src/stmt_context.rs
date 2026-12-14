@@ -604,9 +604,12 @@ impl Default for CachedStmtCtxSlots {
 struct CachedStmtCtxPool {
     ref_count: ReferenceCount,
     slots: Mutex<CachedStmtCtxSlots>,
-    /// Go `StatementContext.cache.RuntimeStatsColl`: the collection the last
-    /// statement took, reused once nothing else holds it.
+    /// Go `StmtCtx.RuntimeStatsColl`: the collection the current (or last)
+    /// statement took.
     runtime_stats: Mutex<Option<Arc<tidb_execdetails::runtime_stats::RuntimeStatsColl>>>,
+    /// A statement boundary opened ([`CachedStmtCtx::begin_statement`]) and
+    /// the statement has not taken its collection yet.
+    new_statement: std::sync::atomic::AtomicBool,
 }
 
 impl CachedStmtCtxPool {
@@ -645,15 +648,31 @@ impl CachedStmtCtx {
         Self::default()
     }
 
-    /// Go `execdetails.NewRuntimeStatsColl(sc.RuntimeStatsColl)` in
-    /// `ResetContextOfStmt`: the previous statement's collection, cleared,
-    /// when no one holds it any more (a process-list row or `EXPLAIN FOR
-    /// CONNECTION` keeps the one it shows), else a new one.
+    /// Go `ResetContextOfStmt`'s boundary: the statement's first
+    /// [`Self::runtime_stats_coll`] starts its collection.
+    pub fn begin_statement(&self) {
+        self.pool.new_statement.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The statement's `StmtCtx.RuntimeStatsColl`. Its first request after a
+    /// boundary is Go's `execdetails.NewRuntimeStatsColl(reuseObj)`: the
+    /// previous statement's collection, cleared (Go clears it even while the
+    /// process-list row still shows it), or a new one when `reuse` is off
+    /// (`EXPLAIN FOR CONNECTION`, which shows the last statement's). The
+    /// statement's later contexts share it, as Go's one `StmtCtx` does. A
+    /// caller that opens no boundary gets the previous collection, cleared,
+    /// once nothing else holds it, else a new one.
     #[must_use]
-    pub fn runtime_stats_coll(&self) -> Arc<tidb_execdetails::runtime_stats::RuntimeStatsColl> {
+    pub fn runtime_stats_coll(&self, reuse: bool) -> Arc<tidb_execdetails::runtime_stats::RuntimeStatsColl> {
         let mut kept = self.pool.runtime_stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let new_statement = self.pool.new_statement.swap(false, std::sync::atomic::Ordering::Relaxed);
         let coll = match kept.take() {
-            Some(previous) if Arc::strong_count(&previous) == 1 && Arc::weak_count(&previous) == 0 => {
+            Some(previous) if new_statement && reuse => {
+                previous.reset();
+                previous
+            }
+            Some(current) if !new_statement && Arc::strong_count(&current) > 1 => current,
+            Some(previous) if !new_statement && Arc::weak_count(&previous) == 0 => {
                 previous.reset();
                 previous
             }
@@ -9389,24 +9408,52 @@ fn sequence_error(error: tidb_terror::TerrorError) -> tidb_exprctx::EvalError {
 
 #[cfg(test)]
 mod tests {
-    /// Go `NewRuntimeStatsColl(sc.RuntimeStatsColl)`: the next statement
-    /// takes the previous collection back, cleared, once nothing else holds
-    /// it; one still held (a process-list row shows it) is left alone.
+    /// Go `ResetContextOfStmt`'s `NewRuntimeStatsColl(sc.RuntimeStatsColl)`:
+    /// a statement takes the previous collection back, cleared, even while
+    /// a process-list row still holds it; the statement's later contexts
+    /// share it; `EXPLAIN FOR CONNECTION` gets a new one.
     #[test]
-    fn the_runtime_stats_collection_is_reused_once_released() {
+    fn a_statement_reuses_the_previous_runtime_stats_collection() {
         let cache = CachedStmtCtx::new();
-        let first = cache.runtime_stats_coll();
+        cache.begin_statement();
+        let first = cache.runtime_stats_coll(true);
         drop(first.get_basic_runtime_stats(7, true));
-        assert!(first.exists_root_stats(7));
-        let first_ptr = Arc::as_ptr(&first);
-        drop(first);
-        let second = cache.runtime_stats_coll();
-        assert_eq!(Arc::as_ptr(&second), first_ptr, "a released collection is reused");
+        let process_row = Arc::clone(&first);
+        // A second context of the same statement shares it, stats intact.
+        let inner = cache.runtime_stats_coll(true);
+        assert_eq!(Arc::as_ptr(&inner), Arc::as_ptr(&first));
+        assert!(inner.exists_root_stats(7));
+        drop((first, inner));
+
+        cache.begin_statement();
+        let second = cache.runtime_stats_coll(true);
+        assert_eq!(Arc::as_ptr(&second), Arc::as_ptr(&process_row), "reused while the row holds it");
         assert!(!second.exists_root_stats(7), "and cleared");
-        let held = Arc::clone(&second);
+        drop(second.get_basic_runtime_stats(8, true));
         drop(second);
-        let third = cache.runtime_stats_coll();
-        assert_ne!(Arc::as_ptr(&third), Arc::as_ptr(&held), "a held collection is not reset");
+
+        cache.begin_statement();
+        let explain_for = cache.runtime_stats_coll(false);
+        assert_ne!(Arc::as_ptr(&explain_for), Arc::as_ptr(&process_row));
+        assert!(process_row.exists_root_stats(8), "EXPLAIN FOR leaves the last statement's");
+    }
+
+    /// Without a boundary (a caller that builds contexts on its own), a
+    /// collection is reused only once nothing else holds it.
+    #[test]
+    fn without_a_boundary_a_held_collection_is_shared_and_a_free_one_reused() {
+        let cache = CachedStmtCtx::new();
+        let first = cache.runtime_stats_coll(true);
+        let first_ptr = Arc::as_ptr(&first);
+        drop(first.get_basic_runtime_stats(7, true));
+        drop(first);
+        let second = cache.runtime_stats_coll(true);
+        assert_eq!(Arc::as_ptr(&second), first_ptr);
+        assert!(!second.exists_root_stats(7), "a free collection is cleared");
+        drop(second.get_basic_runtime_stats(9, true));
+        let third = cache.runtime_stats_coll(true);
+        assert_eq!(Arc::as_ptr(&third), first_ptr, "a held one is shared");
+        assert!(third.exists_root_stats(9), "and kept");
     }
 
     /// Go `ExecStmt.Exec`: `DeriveChecker` over the statement's group and

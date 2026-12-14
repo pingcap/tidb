@@ -1090,8 +1090,12 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         stmt: &tidb_ast::Stmt,
         is_dml: bool,
     ) -> crate::StmtContext {
+        // Go `ResetContextOfStmt`: `EXPLAIN FOR CONNECTION` shows the last
+        // statement's runtime stats, so it does not reuse their collection.
+        let reuse_runtime_stats =
+            !matches!(stmt, tidb_ast::Stmt::Admin(admin) if matches!(**admin, tidb_ast::AdminStmt::ExplainFor(_)));
         let mut ctx = self
-            .statement_context_of(is_dml, false, stmt.is_read_only(true))
+            .statement_context_of(is_dml, false, stmt.is_read_only(true), reuse_runtime_stats)
             .with_statement_priority(statement_priority(stmt))
             .with_not_fill_cache(crate::sessionctx::statement_not_fill_cache(stmt))
             .with_client_warning_counts(self.sys_error_count(), self.sys_warning_count());
@@ -1564,7 +1568,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         is_dml: bool,
         ignore_err: bool,
     ) -> crate::StmtContext {
-        self.statement_context_of(is_dml, ignore_err, !is_dml)
+        self.statement_context_of(is_dml, ignore_err, !is_dml, true)
     }
 
     /// Go `ResetContextOfStmt`'s `*ast.InsertStmt` arm: `IgnoreErr` is the
@@ -1617,12 +1621,13 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         is_dml: bool,
         ignore_err: bool,
         read_only: bool,
+        reuse_runtime_stats: bool,
     ) -> crate::StmtContext {
         // A transaction's reads that skip its own writes (`TABLESAMPLE`, Go
         // `GetSnapshot(TxnCtx.StartTS)`) go to the store snapshot under the
         // session's tables (`ClusterTableStorage::snapshot_first`).
         let mut ctx = self
-            .session_statement_context(is_dml, ignore_err, read_only)
+            .session_statement_context(is_dml, ignore_err, read_only, reuse_runtime_stats)
             .with_hypo_state(
                 self.hypo_indexes(),
                 Arc::clone(&self.hypo_tiflash_replicas_ref()),
@@ -1681,6 +1686,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         is_dml: bool,
         ignore_err: bool,
         read_only: bool,
+        reuse_runtime_stats: bool,
     ) -> crate::StmtContext {
         crate::expression_codec_fn::init();
         // Go hands the same `SessionVars` to every expression, which is where
@@ -1849,7 +1855,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         let runtime_stats_coll = collect_execution_info.then(|| {
             self.session_vars()
                 .get_or_init_cached_stmt_ctx(tidb_sessionctx::CachedStmtCtx::new)
-                .runtime_stats_coll()
+                .runtime_stats_coll(reuse_runtime_stats)
         });
         let runtime_stats_source: Option<
             Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>,

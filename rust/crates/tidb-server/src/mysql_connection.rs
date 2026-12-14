@@ -2409,6 +2409,9 @@ fn run_connection_commands<S: QuerySession>(
         // and its response share an envelope sequence, but the next command
         // starts a new exchange, not a continuation of the previous response.
         reader.set_compressed_sequence(0);
+        // The previous response is flushed: what its statement evicted is
+        // released while the client reads it.
+        engine.release_deferred_drops();
         let wait_timeout = engine.wait_timeout();
         let read_timeout = (!wait_timeout.is_zero()).then_some(wait_timeout);
         if applied_read_timeout != Some(read_timeout) {

@@ -748,3 +748,49 @@ fn the_mem_db_tracker_holds_the_art_arena_capacity_like_go() {
     session.run("insert into t values (1000, 'auto')").unwrap();
     assert_eq!(mem_db(&session), Some(4096));
 }
+
+/// The process row's plan and runtime stats from two statements back leave
+/// it as a statement starts but are freed only once the connection has
+/// flushed the response ([`Session::release_deferred_drops`]), as Go's
+/// collector frees them off the request path; a session nothing releases
+/// frees them as its next statement starts.
+#[test]
+fn evicted_process_plan_info_is_freed_after_the_response() {
+    let mut session = Session::new();
+    let old = std::sync::Arc::new(7u64);
+    let watch = std::sync::Arc::downgrade(&old);
+    {
+        let mut cell = session.process_plan_info.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        cell.plan = Some(tidb_stmtctx::process_plan::StoredPlan::new(std::sync::Arc::new(1u8)));
+        cell.previous_runtime_stats_coll = Some(tidb_stmtctx::process_plan::StoredPlan::new(old));
+    }
+    session.begin_process_plan_info();
+    assert!(watch.upgrade().is_some(), "freed on the request path");
+    session.release_deferred_drops();
+    assert!(watch.upgrade().is_none(), "not freed after the response");
+
+    let old = std::sync::Arc::new(8u64);
+    let watch = std::sync::Arc::downgrade(&old);
+    {
+        let mut cell = session.process_plan_info.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        cell.plan = Some(tidb_stmtctx::process_plan::StoredPlan::new(std::sync::Arc::new(1u8)));
+        cell.previous_runtime_stats_coll = Some(tidb_stmtctx::process_plan::StoredPlan::new(old));
+    }
+    session.begin_process_plan_info();
+    session.begin_process_plan_info();
+    assert!(watch.upgrade().is_none(), "an unreleased session keeps evictions past its next statement");
+}
+
+/// Go `LazyInfo` renders a statement's plan encodings only while it
+/// finishes: once its summary and slow log are published, its process row
+/// keeps no plan source, which would keep the statement's context alive.
+#[test]
+fn a_finished_statement_leaves_no_plan_source_on_its_process_row() {
+    let mut session = Session::new();
+    session.run("CREATE TABLE t (a INT PRIMARY KEY, b INT)").unwrap();
+    session.run("INSERT INTO t VALUES (1, 10)").unwrap();
+    session.run("SELECT b FROM t WHERE a = 1").unwrap();
+    let cell = session.process_plan_info.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert!(cell.stmt_plan.is_some(), "the statement published its plan");
+    assert!(cell.plan_source.is_none(), "but no longer holds a source rendering it");
+}
