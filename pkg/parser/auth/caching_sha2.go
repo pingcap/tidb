@@ -35,6 +35,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"strconv"
@@ -187,6 +188,47 @@ func hashCrypt(plaintext string, salt []byte, iterations int, hash func([]byte) 
 	b64From24bit([]byte{0, sumC[31], sumC[30]}, 3, buf)
 
 	return buf.String()
+}
+
+// CachingSha2FastAuthDigest returns SHA256(SHA256(password)), the digest the server
+// caches after a full authentication for caching_sha2_password fast authentication.
+func CachingSha2FastAuthDigest(password string) [sha256.Size]byte {
+	stage1 := sha256.Sum256([]byte(password))
+	return sha256.Sum256(stage1[:])
+}
+
+// CachingSha2Scramble returns the scramble a caching_sha2_password client sends in the handshake response:
+// XOR(SHA256(password), SHA256(SHA256(SHA256(password)) || nonce))
+// See https://dev.mysql.com/doc/dev/mysql-server/latest/page_caching_sha2_authentication_exchanges.html
+func CachingSha2Scramble(password string, nonce []byte) []byte {
+	stage1 := sha256.Sum256([]byte(password))
+	stage2 := sha256.Sum256(stage1[:])
+	h := sha256.New()
+	h.Write(stage2[:])
+	h.Write(nonce)
+	stage3 := h.Sum(nil)
+	for i := range stage1 {
+		stage1[i] ^= stage3[i]
+	}
+	return stage1[:]
+}
+
+// CheckCachingSha2FastAuth checks a fast authentication scramble against a digest from
+// CachingSha2FastAuthDigest and the nonce sent to the client in the handshake.
+func CheckCachingSha2FastAuth(cachedDigest [sha256.Size]byte, nonce, scramble []byte) bool {
+	if len(scramble) != sha256.Size {
+		return false
+	}
+	h := sha256.New()
+	h.Write(cachedDigest[:])
+	h.Write(nonce)
+	stage3 := h.Sum(nil)
+	var stage1 [sha256.Size]byte
+	for i := range stage1 {
+		stage1[i] = scramble[i] ^ stage3[i]
+	}
+	candidate := sha256.Sum256(stage1[:])
+	return subtle.ConstantTimeCompare(candidate[:], cachedDigest[:]) == 1
 }
 
 // CheckHashingPassword checks if a caching_sha2_password or tidb_sm3_password authentication string matches a password

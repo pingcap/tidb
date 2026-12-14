@@ -2158,9 +2158,10 @@ type Handle struct {
 	priv atomic.Pointer[MySQLPrivilege]
 	// Only load the active user's data to save memory
 	// username => struct{}
-	activeUsers sync.Map
-	fullData    atomic.Bool
-	globalVars  variable.GlobalVarAccessor
+	activeUsers         sync.Map
+	fullData            atomic.Bool
+	globalVars          variable.GlobalVarAccessor
+	cachingSha2FastAuth *cachingSha2FastAuthCache
 }
 
 // NewHandle returns a Handle.
@@ -2170,6 +2171,7 @@ func NewHandle(sctx util.SessionPool, globalVars variable.GlobalVarAccessor) *Ha
 	ret.sctx = sctx
 	ret.globalVars = globalVars
 	ret.priv.Store(priv)
+	ret.cachingSha2FastAuth = newCachingSha2FastAuthCache()
 	return ret
 }
 

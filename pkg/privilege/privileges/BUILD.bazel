@@ -4,6 +4,7 @@ go_library(
     name = "privileges",
     srcs = [
         "cache.go",
+        "caching_sha2_fast_auth.go",
         "errors.go",
         "privileges.go",
         "tidb_auth_token.go",
@@ -55,6 +56,7 @@ go_test(
     timeout = "short",
     srcs = [
         "cache_test.go",
+        "caching_sha2_fast_auth_test.go",
         "main_test.go",
         "privileges_test.go",
         "tidb_auth_token_test.go",

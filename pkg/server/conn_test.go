@@ -2598,6 +2598,48 @@ func TestAuthSha(t *testing.T) {
 	// which differs from when a password is specified as that should trigger
 	// fastAuthFail and the rest of the auth process.
 	require.Equal(t, authData, []byte{})
+	require.Empty(t, outBuffer.Bytes())
+
+	// Without a cache entry the server asks for the full authentication (0x04) and reads the password.
+	tk.MustExec("CREATE USER sha2user IDENTIFIED WITH caching_sha2_password BY 'secret'")
+	cc.user = "sha2user"
+	resp.Auth = auth.CachingSha2Scramble("secret", cc.salt)
+
+	fullAuthReply := append([]byte("secret"), 0)
+	inBuffer := bytes.NewBuffer(append([]byte{byte(len(fullAuthReply)), 0, 0, 1}, fullAuthReply...))
+	brc := serverutil.NewBufferedReadConn(&testutil.BytesConn{Buffer: *inBuffer})
+	cc.pkt = internal.NewPacketIO(brc)
+	cc.pkt.SetBufWriter(bufio.NewWriter(&outBuffer))
+	cc.bufReadConn = brc
+
+	authData, err = cc.authSha(context.Background(), resp)
+	require.NoError(t, err)
+	require.Equal(t, []byte("secret"), authData)
+	require.Equal(t, []byte{2, 0, 0, 0, 1, 4}, outBuffer.Bytes())
+	outBuffer.Reset()
+
+	// After a full authentication a valid scramble is accepted (0x03) without reading another packet.
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "sha2user", Hostname: "localhost"}, []byte("secret"), cc.salt, nil))
+	cc.pkt = internal.NewPacketIOForTest(bufio.NewWriter(&outBuffer))
+
+	authData, err = cc.authSha(context.Background(), resp)
+	require.NoError(t, err)
+	require.Equal(t, resp.Auth, authData)
+	require.Equal(t, []byte{2, 0, 0, 0, 1, 3}, outBuffer.Bytes())
+	outBuffer.Reset()
+
+	// A scramble for the wrong password still triggers the full authentication.
+	resp.Auth = auth.CachingSha2Scramble("wrong", cc.salt)
+	inBuffer = bytes.NewBuffer(append([]byte{byte(len(fullAuthReply)), 0, 0, 1}, fullAuthReply...))
+	brc = serverutil.NewBufferedReadConn(&testutil.BytesConn{Buffer: *inBuffer})
+	cc.pkt = internal.NewPacketIO(brc)
+	cc.pkt.SetBufWriter(bufio.NewWriter(&outBuffer))
+	cc.bufReadConn = brc
+
+	authData, err = cc.authSha(context.Background(), resp)
+	require.NoError(t, err)
+	require.Equal(t, []byte("secret"), authData)
+	require.Equal(t, []byte{2, 0, 0, 0, 1, 4}, outBuffer.Bytes())
 }
 
 func TestProcessInfoForExecuteCommand(t *testing.T) {

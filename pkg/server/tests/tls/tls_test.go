@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -40,6 +41,7 @@ import (
 	util2 "github.com/pingcap/tidb/pkg/server/internal/util"
 	"github.com/pingcap/tidb/pkg/server/tests/servertestkit"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
+	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/util"
 	tidbtls "github.com/pingcap/tidb/pkg/util/tls"
 	"github.com/stretchr/testify/require"
@@ -437,6 +439,108 @@ func TestTLSBasic(t *testing.T) {
 	require.True(t, hasKey)
 	require.Equal(t, serverCert.NotAfter.Format("Jan _2 15:04:05 2006 MST"), stats["Ssl_server_not_after"])
 	require.Equal(t, serverCert.NotBefore.Format("Jan _2 15:04:05 2006 MST"), stats["Ssl_server_not_before"])
+}
+
+// TestCachingSha2FastAuth checks that after a full authentication over TLS the same
+// account can log in over an insecure connection through fast authentication.
+func TestCachingSha2FastAuth(t *testing.T) {
+	ts := servertestkit.CreateTidbTestSuite(t)
+
+	dir := t.TempDir()
+	fileName := func(file string) string {
+		return filepath.Join(dir, file)
+	}
+	caCert, caKey, err := generateCert(0, "TiDB CA", nil, nil, fileName("ca-key.pem"), fileName("ca-cert.pem"))
+	require.NoError(t, err)
+	_, _, err = generateCert(1, "tidb-server", caCert, caKey, fileName("server-key.pem"), fileName("server-cert.pem"))
+	require.NoError(t, err)
+
+	cli := testserverclient.NewTestServerClient()
+	cfg := util2.NewTestConfig()
+	cfg.Port = cli.Port
+	cfg.Status.ReportStatus = false
+	cfg.Security = config.Security{
+		SSLCert: fileName("server-cert.pem"),
+		SSLKey:  fileName("server-key.pem"),
+	}
+	tidbserver.RunInGoTestChan = make(chan struct{})
+	server, err := tidbserver.NewServer(cfg, ts.Tidbdrv)
+	require.NoError(t, err)
+	server.SetDomain(ts.Domain)
+	runErrCh := make(chan error, 1)
+	go func() {
+		runErrCh <- server.Run(nil)
+	}()
+	defer func() {
+		server.Close()
+		require.NoError(t, <-runErrCh)
+	}()
+	<-tidbserver.RunInGoTestChan
+	cli.Port = testutil.GetPortFromTCPAddr(server.ListenAddr())
+
+	// Avoid an auth switch: older go-sql-driver versions, including the one used here,
+	// keep the trailing NUL of the nonce from an auth switch request when computing the
+	// scramble, so they always fall back to the full authentication after a switch.
+	cli.RunTests(t, nil, func(dbt *testkit.DBTestKit) {
+		dbt.MustExec("SET GLOBAL default_authentication_plugin = 'caching_sha2_password'")
+		dbt.MustExec("CREATE USER sha2fast IDENTIFIED WITH caching_sha2_password BY 'secret'")
+	})
+	defer cli.RunTests(t, nil, func(dbt *testkit.DBTestKit) {
+		dbt.MustExec("SET GLOBAL default_authentication_plugin = 'mysql_native_password'")
+	})
+
+	connect := func(password string, useTLS bool) error {
+		dsn := cli.GetDSN(func(config *mysql.Config) {
+			config.User = "sha2fast"
+			config.Passwd = password
+			config.DBName = ""
+			if useTLS {
+				config.TLSConfig = "skip-verify"
+			}
+		})
+		db, err := sql.Open("mysql", dsn)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			require.NoError(t, db.Close())
+		}()
+		var user string
+		if err := db.QueryRow("SELECT CURRENT_USER()").Scan(&user); err != nil {
+			return errors.Annotate(err, "dsn:"+dsn)
+		}
+		require.Equal(t, "sha2fast@%", user)
+		return nil
+	}
+
+	// Without TLS the driver asks for the RSA public key, which TiDB does not support,
+	// and reports the unexpected reply instead of the "Access denied" error.
+	requireDenied := func(err error) {
+		t.Helper()
+		require.Error(t, err)
+		require.True(t, strings.Contains(err.Error(), "Access denied") ||
+			strings.Contains(err.Error(), "perform full authentication"), err.Error())
+	}
+
+	// Nothing is cached yet, so the insecure connection cannot log in.
+	requireDenied(connect("secret", false))
+
+	// The full authentication over TLS primes the cache for the insecure connection.
+	require.NoError(t, connect("secret", true))
+	require.NoError(t, connect("secret", false))
+	require.NoError(t, connect("secret", true))
+
+	requireDenied(connect("wrong", false))
+	require.ErrorContains(t, connect("wrong", true), "Access denied")
+
+	// Changing the password invalidates the cached digest.
+	cli.RunTests(t, nil, func(dbt *testkit.DBTestKit) {
+		dbt.MustExec("ALTER USER sha2fast IDENTIFIED BY 'rotated'")
+	})
+	requireDenied(connect("secret", false))
+	requireDenied(connect("rotated", false))
+	require.NoError(t, connect("rotated", true))
+	require.NoError(t, connect("rotated", false))
 }
 
 func TestErrorNoRollback(t *testing.T) {

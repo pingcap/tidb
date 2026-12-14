@@ -355,6 +355,19 @@ func (p *UserPrivileges) GetUserResources(user, host string) (int64, error) {
 	return 0, errors.New("Failed to get max user connections")
 }
 
+// VerifyCachingSha2FastAuth implements the Manager interface.
+func (p *UserPrivileges) VerifyCachingSha2FastAuth(ctx context.Context, authUser, authHost string, salt, scramble []byte) bool {
+	if SkipWithGrant {
+		return false
+	}
+	terror.Log(p.Handle.ensureActiveUser(ctx, authUser))
+	record := p.Handle.Get().connectionVerification(authUser, authHost)
+	if record == nil || record.AuthPlugin != mysql.AuthCachingSha2Password {
+		return false
+	}
+	return p.Handle.cachingSha2FastAuth.verify(authUser, authHost, record, salt, scramble)
+}
+
 // GetAuthPluginForConnection gets the authentication plugin used in connection establishment.
 func (p *UserPrivileges) GetAuthPluginForConnection(ctx context.Context, user, host string) (string, error) {
 	if SkipWithGrant {
@@ -722,6 +735,11 @@ func (p *UserPrivileges) ConnectionVerification(user *auth.UserIdentity, authUse
 		switch record.AuthPlugin {
 		// NOTE: If the checking of the clear-text password fails, please set `info.FailedDueToWrongPassword = true`.
 		case mysql.AuthNativePassword, mysql.AuthCachingSha2Password, mysql.AuthTiDBSM3Password:
+			// Fast authentication: the client sent the handshake scramble instead of the password.
+			if record.AuthPlugin == mysql.AuthCachingSha2Password &&
+				p.Handle.cachingSha2FastAuth.verify(authUser, authHost, record, salt, authentication) {
+				break
+			}
 			primaryOK, perr := checkPasswordForPlugin(record.AuthPlugin, pwd, salt, authentication)
 			if perr != nil {
 				// A malformed stored primary hash: keep the historical,
@@ -734,6 +752,7 @@ func (p *UserPrivileges) ConnectionVerification(user *auth.UserIdentity, authUse
 				}
 				logutil.BgLogger().Error("Failed to check caching_sha2_password", zap.Error(perr))
 			}
+			acceptedHash := pwd
 			if !primaryOK {
 				// MySQL-compatible dual-password fallback: try the retained
 				// secondary hash with the same per-plugin routine.
@@ -743,6 +762,10 @@ func (p *UserPrivileges) ConnectionVerification(user *auth.UserIdentity, authUse
 					return info, ErrAccessDenied.FastGenByArgs(user.Username, user.Hostname, hasPassword)
 				}
 				secondaryAccepted = true
+				acceptedHash = record.AdditionalAuthString
+			}
+			if record.AuthPlugin == mysql.AuthCachingSha2Password {
+				p.Handle.cachingSha2FastAuth.store(authUser, authHost, record, acceptedHash, string(authentication))
 			}
 		default:
 			logutil.BgLogger().Warn("unknown authentication plugin", zap.String("authUser", authUser), zap.String("plugin", record.AuthPlugin))

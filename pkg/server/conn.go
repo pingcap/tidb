@@ -759,6 +759,10 @@ func (cc *clientConn) handleAuthPlugin(ctx context.Context, resp *handshake.Resp
 }
 
 // authSha implements the caching_sha2_password specific part of the protocol.
+// If a digest is cached from an earlier full authentication, the scramble in the handshake
+// response is accepted as is (fast authentication). Otherwise the client is asked for the
+// full authentication, i.e. the plaintext password over a secure channel.
+// See https://dev.mysql.com/doc/dev/mysql-server/latest/page_caching_sha2_authentication_exchanges.html
 func (cc *clientConn) authSha(ctx context.Context, resp handshake.Response41) ([]byte, error) {
 	const (
 		shaCommand       = 1
@@ -774,8 +778,21 @@ func (cc *clientConn) authSha(ctx context.Context, resp handshake.Response41) ([
 		return []byte{}, nil
 	}
 
-	// Currently we always send a "FastAuthFail" as the cached part of the protocol isn't implemented yet.
-	// This triggers the client to send the full response.
+	if cc.cachingSha2FastAuth(ctx, resp.Auth) {
+		err := cc.writePacket([]byte{0, 0, 0, 0, shaCommand, fastAuthOk})
+		if err != nil {
+			logutil.Logger(ctx).Warn("authSha packet write failed", zap.Error(err))
+			return nil, err
+		}
+		err = cc.flush(ctx)
+		if err != nil {
+			logutil.Logger(ctx).Warn("authSha packet flush failed", zap.Error(err))
+			return nil, err
+		}
+		return resp.Auth, nil
+	}
+
+	// Send a "FastAuthFail" to trigger the client to send the full response.
 	err := cc.writePacket([]byte{0, 0, 0, 0, shaCommand, fastAuthFail})
 	if err != nil {
 		logutil.Logger(ctx).Warn("authSha packet write failed", zap.Error(err))
@@ -793,6 +810,18 @@ func (cc *clientConn) authSha(ctx context.Context, resp handshake.Response41) ([
 		return nil, err
 	}
 	return bytes.Trim(data, "\x00"), nil
+}
+
+// cachingSha2FastAuth reports whether the scramble can be accepted without a full authentication.
+func (cc *clientConn) cachingSha2FastAuth(ctx context.Context, scramble []byte) bool {
+	if cc.getCtx() == nil {
+		return false
+	}
+	host, _, err := cc.PeerHost("YES", false)
+	if err != nil {
+		return false
+	}
+	return cc.ctx.VerifyCachingSha2FastAuth(ctx, &auth.UserIdentity{Username: cc.user, Hostname: host}, cc.salt, scramble)
 }
 
 // authSM3 implements the tidb_sm3_password specific part of the protocol.
