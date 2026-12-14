@@ -21,6 +21,7 @@ import (
 	"github.com/pingcap/tidb/pkg/errctx"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/lightning/common"
+	"github.com/pingcap/tidb/pkg/lightning/verification"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/table/tables"
@@ -36,20 +37,104 @@ const (
 	maxRetainedIteratorBytes   = 64 << 10
 )
 
-// Sink receives encoded record and index KV pairs for a row.
-// Pair slices are backed by the session's MemBuf; when a BytesBuf fills up and
-// is replaced, OnFullBuf is called so the sink can recycle it once consumed.
-type Sink interface {
-	EmitRecord(pair common.KvPair) error
-	EmitIndex(indexID int64, pair common.KvPair) error
-	OnFullBuf(memBuf *MemBuf, fullBuf *BytesBuf)
+type indexGroupSlot struct {
+	id    int64
+	pairs []common.KvPair
+}
+
+// GroupedBatch accumulates encoded record and index KV pairs grouped by index ID,
+// together with their checksums and off-heap BytesBuf ownership.
+type GroupedBatch struct {
+	Data     []common.KvPair
+	Indexes  map[int64][]common.KvPair
+	Checksum *verification.KVGroupChecksum
+
+	indexSlots  []indexGroupSlot
+	nextIdxSlot int
+	kvBytes     int64
+	memBuf      *MemBuf
+	fullBufs    []*BytesBuf
+}
+
+// NewGroupedBatch creates a GroupedBatch sized for approximately count rows.
+func NewGroupedBatch(keyspace []byte, count int) *GroupedBatch {
+	return &GroupedBatch{
+		Data:     make([]common.KvPair, 0, count),
+		Checksum: verification.NewKVGroupChecksumWithKeyspace(keyspace),
+	}
+}
+
+// KVBytes returns the total key and value bytes accumulated in this batch.
+func (b *GroupedBatch) KVBytes() int64 {
+	return b.kvBytes
+}
+
+// Finalize materializes Indexes from accumulated per-index slices before delivery.
+func (b *GroupedBatch) Finalize() {
+	if len(b.indexSlots) == 0 {
+		return
+	}
+	b.Indexes = make(map[int64][]common.KvPair, len(b.indexSlots))
+	for i := range b.indexSlots {
+		b.Indexes[b.indexSlots[i].id] = b.indexSlots[i].pairs
+	}
+	b.indexSlots = nil
+}
+
+// Clear recycles any filled BytesBufs owned by this batch.
+func (b *GroupedBatch) Clear() {
+	if b.memBuf == nil {
+		return
+	}
+	for _, buf := range b.fullBufs {
+		b.memBuf.Recycle(buf)
+	}
+	b.fullBufs = nil
+	b.memBuf = nil
+}
+
+func (b *GroupedBatch) addFullBuf(memBuf *MemBuf, fullBuf *BytesBuf) {
+	b.memBuf = memBuf
+	b.fullBufs = append(b.fullBufs, fullBuf)
+}
+
+func (b *GroupedBatch) addRecord(pair common.KvPair) {
+	b.nextIdxSlot = 0
+	b.Data = append(b.Data, pair)
+	b.Checksum.UpdateOneDataKV(pair)
+	b.kvBytes += int64(len(pair.Key) + len(pair.Val))
+}
+
+func (b *GroupedBatch) addIndex(indexID int64, pair common.KvPair) {
+	slotIdx := -1
+	if b.nextIdxSlot < len(b.indexSlots) && b.indexSlots[b.nextIdxSlot].id == indexID {
+		slotIdx = b.nextIdxSlot
+	} else {
+		for i := range b.indexSlots {
+			if b.indexSlots[i].id == indexID {
+				slotIdx = i
+				break
+			}
+		}
+		if slotIdx < 0 {
+			slotIdx = len(b.indexSlots)
+			b.indexSlots = append(b.indexSlots, indexGroupSlot{
+				id:    indexID,
+				pairs: make([]common.KvPair, 0, cap(b.Data)),
+			})
+		}
+	}
+	b.nextIdxSlot = slotIdx + 1
+	b.indexSlots[slotIdx].pairs = append(b.indexSlots[slotIdx].pairs, pair)
+	b.Checksum.UpdateOneIndexKV(indexID, pair)
+	b.kvBytes += int64(len(pair.Key) + len(pair.Val))
 }
 
 // directRowEncoder encodes a prepared row's record and index KVs directly into
-// a Sink instead of going through Table.AddRecord. It owns one worker's
-// scratch space and pre-encodes each column's comparable key fragment once for
-// reuse across full-length common-handle primary keys and ordinary secondary
-// indexes.
+// either the session membuffer or a GroupedBatch instead of going through
+// Table.AddRecord. It owns one worker's scratch space and pre-encodes each
+// column's comparable key fragment once for reuse across full-length
+// common-handle primary keys and ordinary secondary indexes.
 type directRowEncoder struct {
 	table          table.Table
 	partitioned    table.PartitionedTable
@@ -234,7 +319,7 @@ func (e *directRowEncoder) getPartitionTarget(physTbl table.PhysicalTable, pid i
 // encode writes the row directly into se's membuffer and returns the resulting Pairs.
 // When direct is false, the membuffer is untouched and the caller should fall back to Table.AddRecord.
 func (e *directRowEncoder) encode(se *Session, row []types.Datum, rowID int64) (pairs *Pairs, direct bool, err error) {
-	direct, err = e.encodeToSink(se, row, rowID, nil)
+	direct, err = e.encodeToBatch(se, row, rowID, nil)
 	if !direct || err != nil {
 		return nil, direct, err
 	}
@@ -248,9 +333,9 @@ func (e *directRowEncoder) encode(se *Session, row []types.Datum, rowID int64) (
 	return pairs, true, nil
 }
 
-// encodeToSink encodes the row directly into sink without touching the session membuffer.
-// When direct is false, sink has not been called and the caller should fall back to Table.AddRecord.
-func (e *directRowEncoder) encodeToSink(se *Session, row []types.Datum, rowID int64, sink Sink) (direct bool, err error) {
+// encodeToBatch encodes the row directly into batch (or se's membuffer when batch is nil).
+// When direct is false, nothing was emitted and the caller should fall back to Table.AddRecord.
+func (e *directRowEncoder) encodeToBatch(se *Session, row []types.Datum, rowID int64, batch *GroupedBatch) (direct bool, err error) {
 	evalCtx := se.GetExprCtx().GetEvalCtx()
 	partitionID := e.tableID
 	recordPrefix := e.recordPrefix
@@ -271,14 +356,14 @@ func (e *directRowEncoder) encodeToSink(se *Session, row []types.Datum, rowID in
 	}
 
 	ec, loc := evalCtx.ErrCtx(), evalCtx.Location()
-	// Encode handle and all index entries into scratch buffers before emitting
-	// to sink. Any error falls back to Table.AddRecord with the already-prepared
-	// row so SET expressions, defaults, and generated IDs are not re-evaluated.
+	// Encode handle and all index entries into scratch buffers before emitting.
+	// Any error falls back to Table.AddRecord with the already-prepared row so
+	// SET expressions, defaults, and generated IDs are not re-evaluated.
 	handle, err := e.encodeHandleAndIndexes(ec, loc, row, partitionID, target)
 	if err != nil {
 		return false, nil
 	}
-	return true, e.emitToSink(se, ec, loc, row, recordPrefix, handle, rowID, sink)
+	return true, e.emitRow(se, ec, loc, row, recordPrefix, handle, rowID, batch)
 }
 
 func (e *directRowEncoder) encodeHandleAndIndexes(
@@ -324,8 +409,8 @@ func (e *directRowEncoder) encodeHandleAndIndexes(
 	return handle, nil
 }
 
-func (e *directRowEncoder) emitToSink(
-	se *Session, ec errctx.Context, loc *time.Location, row []types.Datum, recordPrefix kv.Key, handle kv.Handle, rowID int64, sink Sink,
+func (e *directRowEncoder) emitRow(
+	se *Session, ec errctx.Context, loc *time.Location, row []types.Datum, recordPrefix kv.Key, handle kv.Handle, rowID int64, batch *GroupedBatch,
 ) error {
 	tableCtx := se.GetTableCtx()
 	record := tableCtx.GetMutateBuffers().GetEncodeRowBufferWithCap(len(e.columns))
@@ -341,7 +426,7 @@ func (e *directRowEncoder) emitToSink(
 		return err
 	}
 	key := tablecodec.EncodeRecordKey(recordPrefix, handle)
-	if sink == nil {
+	if batch == nil {
 		buf := se.Txn().GetMemBuffer()
 		if err := buf.Set(key, val); err != nil {
 			e.releaseOversizedIteratorScratch()
@@ -366,23 +451,17 @@ func (e *directRowEncoder) emitToSink(
 	encodedRowID := codec.EncodeComparableVarint(e.rowIDBuf[:0], rowID)
 	pair, fullBuf := mb.copyKV(key, val, encodedRowID)
 	if fullBuf != nil {
-		sink.OnFullBuf(mb, fullBuf)
+		batch.addFullBuf(mb, fullBuf)
 	}
-	if err := sink.EmitRecord(pair); err != nil {
-		e.releaseOversizedIteratorScratch()
-		return err
-	}
+	batch.addRecord(pair)
 	for i := range e.indexes {
 		idx := &e.indexes[i]
 		for _, entry := range idx.entries {
 			pair, fullBuf = mb.copyKV(entry.Key, entry.Value, encodedRowID)
 			if fullBuf != nil {
-				sink.OnFullBuf(mb, fullBuf)
+				batch.addFullBuf(mb, fullBuf)
 			}
-			if err := sink.EmitIndex(idx.id, pair); err != nil {
-				e.releaseOversizedIteratorScratch()
-				return err
-			}
+			batch.addIndex(idx.id, pair)
 		}
 		if idx.useIndexIterator {
 			idx.releaseOversizedIteratorScratch()

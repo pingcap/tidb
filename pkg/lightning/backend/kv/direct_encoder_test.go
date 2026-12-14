@@ -15,7 +15,6 @@
 package kv_test
 
 import (
-	"errors"
 	"fmt"
 	"slices"
 	"testing"
@@ -273,40 +272,7 @@ func TestDirectRowEncoderPartitioned(t *testing.T) {
 	})
 }
 
-type recordingSink struct {
-	records []common.KvPair
-	indexes map[int64][]common.KvPair
-	failAt  int
-	calls   int
-}
-
-func newRecordingSink() *recordingSink {
-	return &recordingSink{indexes: make(map[int64][]common.KvPair)}
-}
-
-func (s *recordingSink) OnFullBuf(memBuf *lkv.MemBuf, fullBuf *lkv.BytesBuf) {
-	memBuf.Recycle(fullBuf)
-}
-
-func (s *recordingSink) EmitRecord(pair common.KvPair) error {
-	s.calls++
-	if s.failAt > 0 && s.calls == s.failAt {
-		return errors.New("sink record error")
-	}
-	s.records = append(s.records, common.KvPair{Key: slices.Clone(pair.Key), Val: slices.Clone(pair.Val), RowID: slices.Clone(pair.RowID)})
-	return nil
-}
-
-func (s *recordingSink) EmitIndex(indexID int64, pair common.KvPair) error {
-	s.calls++
-	if s.failAt > 0 && s.calls == s.failAt {
-		return errors.New("sink index error")
-	}
-	s.indexes[indexID] = append(s.indexes[indexID], common.KvPair{Key: slices.Clone(pair.Key), Val: slices.Clone(pair.Val), RowID: slices.Clone(pair.RowID)})
-	return nil
-}
-
-func TestDirectRowEncoderSinkParity(t *testing.T) {
+func TestDirectRowEncoderGroupedBatchParity(t *testing.T) {
 	tbl := buildTestTable(t, `create table t(
 		id bigint primary key clustered, a varchar(32), b int,
 		unique key idx_u(a) global, key idx_g(b, a) global, key idx_l(a)
@@ -331,7 +297,10 @@ func TestDirectRowEncoderSinkParity(t *testing.T) {
 		types.MakeDatums(int64(1), "alpha", int64(10)),
 		types.MakeDatums(int64(2), nil, int64(20)),
 	}
-	directSink, fallbackSink := newRecordingSink(), newRecordingSink()
+	directBatch := lkv.NewGroupedBatch(nil, len(rows))
+	fallbackBatch := lkv.NewGroupedBatch(nil, len(rows))
+	defer directBatch.Clear()
+	defer fallbackBatch.Clear()
 	var wantRecords []common.KvPair
 	wantIndexes := make(map[int64][]common.KvPair)
 
@@ -339,8 +308,8 @@ func TestDirectRowEncoderSinkParity(t *testing.T) {
 		rowID := int64(10 + i)
 		wantPairs, err := refEnc.Record2KV(row, row, rowID)
 		require.NoError(t, err)
-		require.NoError(t, directEnc.Record2KVSink(row, row, rowID, directSink))
-		require.NoError(t, refEnc.Record2KVSink(row, row, rowID, fallbackSink))
+		require.NoError(t, directEnc.Record2GroupedBatch(row, row, rowID, directBatch))
+		require.NoError(t, refEnc.Record2GroupedBatch(row, row, rowID, fallbackBatch))
 		for _, p := range wantPairs.Pairs {
 			cp := common.KvPair{Key: slices.Clone(p.Key), Val: slices.Clone(p.Val), RowID: slices.Clone(p.RowID)}
 			if tablecodec.IsRecordKey(p.Key) {
@@ -353,16 +322,14 @@ func TestDirectRowEncoderSinkParity(t *testing.T) {
 		}
 		wantPairs.Clear()
 	}
-	require.Equal(t, wantRecords, directSink.records)
-	require.Equal(t, wantIndexes, directSink.indexes)
-	require.Equal(t, wantRecords, fallbackSink.records)
-	require.Equal(t, wantIndexes, fallbackSink.indexes)
-
-	for failAt, msg := range map[int]string{1: "sink record error", 2: "sink index error"} {
-		errSink := newRecordingSink()
-		errSink.failAt = failAt
-		require.ErrorContains(t, directEnc.Record2KVSink(rows[0], rows[0], 1, errSink), msg)
-	}
+	directBatch.Finalize()
+	fallbackBatch.Finalize()
+	require.Equal(t, wantRecords, directBatch.Data)
+	require.Equal(t, wantIndexes, directBatch.Indexes)
+	require.Equal(t, wantRecords, fallbackBatch.Data)
+	require.Equal(t, wantIndexes, fallbackBatch.Indexes)
+	require.Equal(t, fallbackBatch.KVBytes(), directBatch.KVBytes())
+	require.Equal(t, fallbackBatch.Checksum.MergedChecksum(), directBatch.Checksum.MergedChecksum())
 }
 
 func BenchmarkDirectRowEncoder(b *testing.B) {

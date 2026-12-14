@@ -213,10 +213,10 @@ func (e *BaseKVEncoder) Record2KV(record, originalRow []types.Datum, rowID int64
 	return e.addRecordToPairs(record, originalRow, rowID)
 }
 
-// Record2KVSink encodes a prepared row and emits its record and index KVs directly to sink.
-func (e *BaseKVEncoder) Record2KVSink(record, originalRow []types.Datum, rowID int64, sink Sink) error {
+// Record2GroupedBatch encodes a prepared row and appends its record and index KVs directly to batch.
+func (e *BaseKVEncoder) Record2GroupedBatch(record, originalRow []types.Datum, rowID int64, batch *GroupedBatch) error {
 	if e.direct != nil {
-		direct, err := e.direct.encodeToSink(e.SessionCtx, record, rowID, sink)
+		direct, err := e.direct.encodeToBatch(e.SessionCtx, record, rowID, batch)
 		if direct {
 			if err != nil {
 				e.logKVEncodeFailed(originalRow, record, err)
@@ -230,21 +230,17 @@ func (e *BaseKVEncoder) Record2KVSink(record, originalRow []types.Datum, rowID i
 		return err
 	}
 	if pairs.BytesBuf != nil {
-		sink.OnFullBuf(pairs.MemBuf, pairs.BytesBuf)
+		batch.addFullBuf(pairs.MemBuf, pairs.BytesBuf)
 	}
 	for _, pair := range pairs.Pairs {
 		if tablecodec.IsRecordKey(pair.Key) {
-			if err := sink.EmitRecord(pair); err != nil {
-				return errors.Trace(err)
-			}
+			batch.addRecord(pair)
 		} else {
 			indexID, err := tablecodec.DecodeIndexID(pair.Key)
 			if err != nil {
 				return errors.Trace(err)
 			}
-			if err := sink.EmitIndex(indexID, pair); err != nil {
-				return errors.Trace(err)
-			}
+			batch.addIndex(indexID, pair)
 		}
 	}
 	return nil

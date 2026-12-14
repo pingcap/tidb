@@ -105,14 +105,14 @@ func (en *TableKVEncoder) Encode(row []types.Datum, rowID int64) (*kv.Pairs, err
 	return en.Record2KV(record, row, rowID)
 }
 
-// EncodeToSink encodes a table row and emits its record and index KVs directly to sink.
-func (en *TableKVEncoder) EncodeToSink(row []types.Datum, rowID int64, sink kv.Sink) error {
+// EncodeToBatch encodes a table row and appends its record and index KVs directly to batch.
+func (en *TableKVEncoder) EncodeToBatch(row []types.Datum, rowID int64, batch *kv.GroupedBatch) error {
 	defer en.TruncateWarns()
 	record, err := en.parserData2TableData(row, rowID)
 	if err != nil {
 		return err
 	}
-	return en.Record2KVSink(record, row, rowID, sink)
+	return en.Record2GroupedBatch(record, row, rowID, batch)
 }
 
 // todo merge with code in load_data.go
