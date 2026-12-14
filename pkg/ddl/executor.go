@@ -2359,7 +2359,8 @@ func (e *executor) alterTableSpecs(ctx context.Context, sctx sessionctx.Context,
 			case ast.ConstraintPrimaryKey:
 				err = e.createPrimaryKey(bctx, sctx, ident, ast.NewCIStr(constr.Name), spec.Constraint.Keys, constr.Option)
 			case ast.ConstraintCheck:
-				if !vardef.EnableCheckConstraint.Load() {
+				// The planner admits CHECK only when disabled. A flag change must not start a standalone CHECK job.
+				if bctx != nil || !vardef.EnableCheckConstraint.Load() {
 					sctx.GetSessionVars().StmtCtx.AppendWarning(errCheckConstraintIsOff)
 				} else {
 					err = e.CreateCheckConstraint(sctx, ident, ast.NewCIStr(constr.Name), spec.Constraint)
@@ -2506,7 +2507,7 @@ func (e *executor) alterTableSpecs(ctx context.Context, sctx sessionctx.Context,
 		case ast.AlterTableIndexInvisible:
 			err = e.alterIndexVisibility(bctx, sctx, ident, spec.IndexName, spec.Visibility)
 		case ast.AlterTableAlterCheck:
-			if !vardef.EnableCheckConstraint.Load() {
+			if bctx != nil || !vardef.EnableCheckConstraint.Load() {
 				sctx.GetSessionVars().StmtCtx.AppendWarning(errCheckConstraintIsOff)
 			} else {
 				err = e.AlterCheckConstraint(sctx, ident, ast.NewCIStr(spec.Constraint.Name), spec.Constraint.Enforced)
@@ -6537,7 +6538,7 @@ func (e *executor) dropIndex(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, 
 	}
 
 	if bctx == nil {
-		err = checkIndexNeededInForeignKey(is, schema.Name.L, t.Meta(), indexInfo)
+		err = checkIndexNeededInForeignKey(is, schema.Name.L, t.Meta(), indexInfo, nil)
 		if err != nil {
 			return err
 		}

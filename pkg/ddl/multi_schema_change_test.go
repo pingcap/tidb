@@ -1230,6 +1230,8 @@ func TestMultiSchemaChangeWithExpressionIndex(t *testing.T) {
 	tk.MustExec("drop table t")
 	tk.MustExec("create table t (a int)")
 	tk.MustExec("insert into t values (1), (2)")
+	require.ErrorContains(t, tk.ExecToErr("alter table t add index ((a + 1)), add index ((a + 2))"), "operate same index 'expression_index'")
+	tk.MustExec("alter table t add index e1((a + 1)), add index e2((a + 2))")
 	tk.MustExec("alter table t add column c int, add index iexpr((a + 1))")
 	tk.MustQuery("select a, c from t force index(iexpr) where a + 1 = 2").Check(testkit.Rows("1 <nil>"))
 	tk.MustExec("admin check table t")
@@ -1726,6 +1728,25 @@ func TestMultiSchemaChangeIndexDependencies(t *testing.T) {
 	tk.MustExec("admin check table t")
 }
 
+func TestMultiSchemaChangeCheckConstraint(t *testing.T) {
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk.MustExec("use test")
+	tk.MustExec("create table t(b int)")
+	tk.MustExec("insert into t values (1)")
+	defer vardef.EnableCheckConstraint.Store(vardef.EnableCheckConstraint.Load())
+	for _, tc := range []struct{ sql, action string }{
+		{"alter table t add c int default 2, add constraint chk check (b > 0)", "add check constraint"},
+		{"alter table t add d int default 3, alter check chk enforced", "alter check constraint"},
+	} {
+		vardef.EnableCheckConstraint.Store(true)
+		require.EqualError(t, tk.ExecToErr(tc.sql), "[ddl:8200]Unsupported multi schema change for "+tc.action)
+		vardef.EnableCheckConstraint.Store(false)
+		tk.MustExec(tc.sql)
+		tk.MustQuery("show warnings").Check(testkit.Rows("Warning 1105 tidb_enable_check_constraint is off"))
+	}
+	tk.MustQuery("select c, d from t").Check(testkit.Rows("2 3"))
+}
+
 func TestMultiSchemaChangeDependencyErrors(t *testing.T) {
 	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
 	tk.MustExec("use test")
@@ -1745,6 +1766,9 @@ func TestMultiSchemaChangeDependencyErrors(t *testing.T) {
 	tk.MustGetErrCode("alter table t drop b,add c int after b,add index ic(c)", errno.ErrBadField)
 	tk.MustGetErrCode("alter table t rename column b to x,add index ix(x),add index ib(b)", errno.ErrKeyColumnDoesNotExits)
 	require.ErrorContains(t, tk.ExecToErr("alter table t drop column b,add column c int after b"), "operate same column")
+	for _, suffix := range []string{"", ", add column c int, add index ic(c)"} {
+		require.ErrorContains(t, tk.ExecToErr("alter table t drop column b, add index ib(b)"+suffix), "operate same column 'b'")
+	}
 	tk.MustExec("alter table t add column if not exists a int,add index ia2(a),modify column b bigint")
 }
 
@@ -1852,6 +1876,16 @@ func TestMultiSchemaChangeForeignKeyProjection(t *testing.T) {
 	tk.MustExec("alter table child add index ib2(b)")
 	tk.MustExec("alter table child rename column b to x, drop index ib")
 	tk.MustGetErrCode("insert into child(x) values(1)", errno.ErrNoReferencedRow2)
+
+	tk.MustExec("create table p(a int, index ia(a))")
+	tk.MustExec("create table c(a int, foreign key (a) references p(a))")
+	const fp = "github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted"
+	testfailpoint.EnableCall(t, fp, func() { t.Error("unexpected DDL job submission") })
+	tk.MustGetErrCode("alter table p rename column a to x, drop index ia", errno.ErrDropIndexNeededInForeignKey)
+	testfailpoint.Disable(t, fp)
+	tk.MustExec("alter table p add index ia2(a)")
+	tk.MustExec("alter table p rename column a to x, drop index ia")
+	tk.MustGetErrCode("insert into c values(1)", errno.ErrNoReferencedRow2)
 }
 
 func TestMultiSchemaChangeMergeBeforeRename(t *testing.T) {

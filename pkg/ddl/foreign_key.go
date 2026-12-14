@@ -17,6 +17,7 @@ package ddl
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/pingcap/errors"
@@ -500,7 +501,7 @@ func checkTableHasForeignKeyReferredInOwner(infoCache *infoschema.InfoCache, sch
 	return referredFK, nil
 }
 
-func checkIndexNeededInForeignKey(is infoschema.InfoSchema, dbName string, tbInfo *model.TableInfo, idxInfo *model.IndexInfo) error {
+func checkIndexNeededInForeignKey(is infoschema.InfoSchema, dbName string, tbInfo *model.TableInfo, idxInfo *model.IndexInfo, planner *multiSchemaPlanner) error {
 	referredFKs := is.GetTableReferredForeignKeys(dbName, tbInfo.Name.L)
 	if len(tbInfo.ForeignKeys) == 0 && len(referredFKs) == 0 {
 		return nil
@@ -539,7 +540,12 @@ func checkIndexNeededInForeignKey(is infoschema.InfoSchema, dbName string, tbInf
 		}
 	}
 	for _, referredFK := range referredFKs {
-		err := checkFn(referredFK.Cols)
+		cols := referredFK.Cols
+		if planner != nil {
+			cols = slices.Clone(cols)
+			planner.projectForeignKeyColumns(cols)
+		}
+		err := checkFn(cols)
 		if err != nil {
 			return err
 		}
@@ -552,7 +558,7 @@ func checkIndexNeededInForeignKeyInOwner(infoCache *infoschema.InfoCache, job *m
 		return nil
 	}
 	is := infoCache.GetLatest()
-	err := checkIndexNeededInForeignKey(is, dbName, tbInfo, idxInfo)
+	err := checkIndexNeededInForeignKey(is, dbName, tbInfo, idxInfo, nil)
 	if err != nil {
 		job.State = model.JobStateCancelled
 		return err

@@ -57,6 +57,25 @@ func TestMultiSchemaPlannerGraph(t *testing.T) {
 		require.NoError(t, p.buildGraph(), sql)
 		require.True(t, dbterror.ErrRunMultiSchemaChanges.Equal(p.checkCapabilities()), sql)
 	}
+	for _, tc := range []struct{ sql, action string }{
+		{"add c int remove partitioning", "alter table remove partitioning"},
+		{"add c int, set tiflash replica 1", "set tiflash replica"},
+		{"add c int, ttl = b + interval 1 day", "alter table ttl"},
+		{"add c int, placement policy pp", "alter table placement"},
+		{"add c int, add columnar index idx(b) using inverted", "add columnar index"},
+		{"add c int partition p0 placement policy pp", "alter table partition placement"},
+		{"add c int, auto_random_base = 100", "rebase auto_random ID"},
+		{"add c int, shard_row_id_bits = 1", "shard row ID"},
+		{"add c int, add partition partitions 2", "add partition"},
+		{"add c int, coalesce partition 1", "alter table reorganize partition"},
+	} {
+		p := bind(tc.sql)
+		require.NoError(t, p.buildGraph(), tc.sql)
+		require.EqualError(t, p.checkCapabilities(), "[ddl:8200]Unsupported multi schema change for "+tc.action, tc.sql)
+	}
+	hash := bind("add c int, add partition partitions 2")
+	hash.origTable = &model.TableInfo{Partition: &model.PartitionInfo{Enable: true, Type: ast.PartitionTypeHash}}
+	require.EqualError(t, hash.checkCapabilities(), "[ddl:8200]Unsupported multi schema change for alter table reorganize partition")
 	p := bind("rename column b to x, add index ix(x,f), add column f int after x")
 	require.NoError(t, p.buildGraph())
 	require.NoError(t, p.checkCapabilities())

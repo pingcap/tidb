@@ -24,6 +24,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 )
 
@@ -78,6 +79,7 @@ type multiSchemaPlanner struct {
 	original, names           map[nameSlot]objKey
 	nodes                     []*mscNode
 	edges                     []mscEdge
+	addedIndexes              map[string]struct{}
 	nextNewID                 int64
 }
 
@@ -88,6 +90,7 @@ func newMultiSchemaPlanner(t *model.TableInfo) *multiSchemaPlanner {
 		objects:        make(map[objKey]*objEntry),
 		original:       make(map[nameSlot]objKey),
 		names:          make(map[nameSlot]objKey),
+		addedIndexes:   make(map[string]struct{}),
 	}
 	seed := func(kind objKind, id int64, name ast.CIStr) {
 		key := objKey{kind, id}
@@ -203,10 +206,14 @@ func (p *multiSchemaPlanner) bindMutations(specs []*ast.AlterTableSpec) {
 		return entry.dropped
 	})
 	for _, fk := range t.ForeignKeys {
-		for i, name := range fk.Cols {
-			if key, ok := p.original[nameSlot{objColumn, name.L}]; ok && p.objects[key].renamed {
-				fk.Cols[i] = p.objects[key].finalName
-			}
+		p.projectForeignKeyColumns(fk.Cols)
+	}
+}
+
+func (p *multiSchemaPlanner) projectForeignKeyColumns(cols []ast.CIStr) {
+	for i, name := range cols {
+		if key, ok := p.original[nameSlot{objColumn, name.L}]; ok && p.objects[key].renamed {
+			cols[i] = p.objects[key].finalName
 		}
 	}
 }
@@ -387,7 +394,10 @@ func (p *multiSchemaPlanner) buildGraph() error {
 			continue
 		}
 		name := n.stale[0]
-		if len(p.edges) == 0 {
+		mutation := releases[nameSlot{objColumn, name.L}]
+		if !slices.ContainsFunc(p.edges, func(edge mscEdge) bool {
+			return edge.from == n.id || edge.to == n.id || edge.to == mutation.id
+		}) {
 			return dbterror.ErrOperateSameColumn.GenWithStackByArgs(name.L)
 		}
 		if n.spec.Tp == ast.AlterTableAddColumns {
@@ -400,39 +410,128 @@ func (p *multiSchemaPlanner) buildGraph() error {
 
 // Only dispatch clauses whose builders collect every job through multiSchemaBuildCtx.
 // An unsupported clause must never submit a standalone job during compilation.
+func (p *multiSchemaPlanner) checkSpecCapability(s *ast.AlterTableSpec) error {
+	unsupported := func(action model.ActionType) error {
+		return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs(action.String())
+	}
+	switch s.Tp {
+	case ast.AlterTableAddColumns, ast.AlterTableDropColumn, ast.AlterTableModifyColumn, ast.AlterTableChangeColumn, ast.AlterTableAlterColumn, ast.AlterTableRenameColumn,
+		ast.AlterTableRenameIndex, ast.AlterTableDropIndex, ast.AlterTableDropPrimaryKey, ast.AlterTableIndexInvisible, ast.AlterTableDropForeignKey,
+		ast.AlterTableEnableKeys, ast.AlterTableDisableKeys, ast.AlterTableWithValidation, ast.AlterTableWithoutValidation, ast.AlterTableOrderByColumns:
+	case ast.AlterTableReorganizeFirstPartition, ast.AlterTableReorganizeLastPartition, ast.AlterTableCheckPartitions,
+		ast.AlterTableRebuildPartition, ast.AlterTableOptimizePartition, ast.AlterTableRepairPartition,
+		ast.AlterTableAddStatistics, ast.AlterTableDropStatistics:
+		// These clauses return their own errors without building a job.
+	case ast.AlterTableAddConstraint:
+		c := s.Constraint
+		// Hypothetical indexes mutate session state immediately and cannot be rolled back with the job.
+		if c.Option != nil && c.Option.Tp == ast.IndexTypeHypo {
+			return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("hypothetical index")
+		}
+		switch c.Tp {
+		case ast.ConstraintIndex, ast.ConstraintKey, ast.ConstraintUniq, ast.ConstraintUniqKey, ast.ConstraintUniqIndex, ast.ConstraintPrimaryKey, ast.ConstraintForeignKey:
+		case ast.ConstraintColumnar:
+			return unsupported(model.ActionAddColumnarIndex)
+		case ast.ConstraintCheck:
+			if vardef.EnableCheckConstraint.Load() {
+				return unsupported(model.ActionAddCheckConstraint)
+			}
+		default:
+			return dbterror.ErrUnsupportedAlterTableSpec
+		}
+	case ast.AlterTableOption:
+		// The executor applies placement after all other table options.
+		var placement bool
+		for _, opt := range s.Options {
+			switch opt.Tp {
+			case ast.TableOptionAutoIdCache:
+				return unsupported(model.ActionModifyTableAutoIDCache)
+			case ast.TableOptionAutoRandomBase:
+				return unsupported(model.ActionRebaseAutoRandomBase)
+			case ast.TableOptionShardRowID:
+				return unsupported(model.ActionShardRowID)
+			case ast.TableOptionPlacementPolicy:
+				placement = true
+			case ast.TableOptionTTL, ast.TableOptionTTLEnable, ast.TableOptionTTLJobInterval:
+				return unsupported(model.ActionAlterTTLInfo)
+			case ast.TableOptionAffinity:
+				return unsupported(model.ActionAlterTableAffinity)
+			case ast.TableOptionAutoIncrement, ast.TableOptionComment, ast.TableOptionCharset, ast.TableOptionCollate, ast.TableOptionEngineAttribute, ast.TableOptionStorageClass, ast.TableOptionEngine, ast.TableOptionRowFormat, ast.TableOptionCompression:
+			default:
+				return dbterror.ErrUnsupportedAlterTableOption
+			}
+		}
+		if placement {
+			return unsupported(model.ActionAlterTablePlacement)
+		}
+	case ast.AlterTableAddMaskingPolicy, ast.AlterTableEnableMaskingPolicy, ast.AlterTableDisableMaskingPolicy,
+		ast.AlterTableDropMaskingPolicy, ast.AlterTableModifyMaskingPolicyExpression, ast.AlterTableModifyMaskingPolicyRestrictOn:
+		return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("masking policy")
+	case ast.AlterTableAffinityPolicy, ast.AlterTablePartitionAffinityPolicy:
+		return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("AFFINITY_POLICY")
+	case ast.AlterTableRemovePartitioning:
+		return unsupported(model.ActionRemovePartitioning)
+	case ast.AlterTableAddPartitions, ast.AlterTableAddLastPartition:
+		if pi := p.origTable.GetPartitionInfo(); pi != nil && (pi.Type == ast.PartitionTypeHash || pi.Type == ast.PartitionTypeKey) {
+			if s.Tp == ast.AlterTableAddLastPartition {
+				return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("LAST PARTITION of HASH/KEY partitioned table")
+			}
+			return unsupported(model.ActionReorganizePartition)
+		}
+		return unsupported(model.ActionAddTablePartition)
+	case ast.AlterTableDropPartition, ast.AlterTableDropFirstPartition:
+		return unsupported(model.ActionDropTablePartition)
+	case ast.AlterTableTruncatePartition:
+		return unsupported(model.ActionTruncateTablePartition)
+	case ast.AlterTableExchangePartition:
+		return unsupported(model.ActionExchangeTablePartition)
+	case ast.AlterTableCoalescePartitions, ast.AlterTableReorganizePartition:
+		return unsupported(model.ActionReorganizePartition)
+	case ast.AlterTablePartition:
+		return unsupported(model.ActionAlterTablePartitioning)
+	case ast.AlterTablePartitionOptions:
+		for _, opt := range s.Options {
+			if opt.Tp == ast.TableOptionPlacementPolicy {
+				return unsupported(model.ActionAlterTablePartitionPlacement)
+			}
+		}
+	case ast.AlterTableRenameTable:
+		return unsupported(model.ActionRenameTable)
+	case ast.AlterTableSetTiFlashReplica:
+		return unsupported(model.ActionSetTiFlashReplica)
+	case ast.AlterTableAlterCheck:
+		if vardef.EnableCheckConstraint.Load() {
+			return unsupported(model.ActionAlterCheckConstraint)
+		}
+	case ast.AlterTableDropCheck:
+		return unsupported(model.ActionDropCheckConstraint)
+	case ast.AlterTableAttributes:
+		return unsupported(model.ActionAlterTableAttributes)
+	case ast.AlterTablePartitionAttributes:
+		return unsupported(model.ActionAlterTablePartitionAttributes)
+	case ast.AlterTableCache:
+		return unsupported(model.ActionAlterCacheTable)
+	case ast.AlterTableNoCache:
+		return unsupported(model.ActionAlterNoCacheTable)
+	case ast.AlterTableRemoveTTL:
+		return unsupported(model.ActionAlterTTLRemove)
+	case ast.AlterTableSplitIndex:
+		return unsupported(model.ActionAlterTableSetRegionSplitPolicy)
+	case ast.AlterTableWriteable:
+		if s.Writeable {
+			return unsupported(model.ActionUnlockTable)
+		}
+		return unsupported(model.ActionLockTable)
+	default:
+		return dbterror.ErrUnsupportedAlterTableSpec
+	}
+	return nil
+}
+
 func (p *multiSchemaPlanner) checkCapabilities() error {
 	for _, n := range p.nodes {
-		s := n.spec
-		switch s.Tp {
-		case ast.AlterTableAddColumns, ast.AlterTableDropColumn, ast.AlterTableModifyColumn, ast.AlterTableChangeColumn, ast.AlterTableAlterColumn, ast.AlterTableRenameColumn,
-			ast.AlterTableRenameIndex, ast.AlterTableDropIndex, ast.AlterTableDropPrimaryKey, ast.AlterTableIndexInvisible, ast.AlterTableDropForeignKey,
-			ast.AlterTableEnableKeys, ast.AlterTableDisableKeys, ast.AlterTableWithValidation, ast.AlterTableWithoutValidation:
-		case ast.AlterTableAddConstraint:
-			c := s.Constraint
-			// Hypothetical indexes mutate session state immediately and cannot be rolled back with the job.
-			if c.Option != nil && c.Option.Tp == ast.IndexTypeHypo {
-				return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("hypothetical index")
-			}
-			switch c.Tp {
-			case ast.ConstraintIndex, ast.ConstraintKey, ast.ConstraintUniq, ast.ConstraintUniqKey, ast.ConstraintUniqIndex, ast.ConstraintPrimaryKey, ast.ConstraintForeignKey:
-			default:
-				return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("constraint")
-			}
-		case ast.AlterTableOption:
-			for _, opt := range s.Options {
-				switch opt.Tp {
-				case ast.TableOptionAutoIdCache:
-					return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs(model.ActionModifyTableAutoIDCache.String())
-				case ast.TableOptionAutoIncrement, ast.TableOptionComment, ast.TableOptionCharset, ast.TableOptionCollate, ast.TableOptionEngineAttribute, ast.TableOptionStorageClass, ast.TableOptionEngine, ast.TableOptionRowFormat, ast.TableOptionCompression:
-				default:
-					return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("table option")
-				}
-			}
-		case ast.AlterTableAddMaskingPolicy, ast.AlterTableEnableMaskingPolicy, ast.AlterTableDisableMaskingPolicy,
-			ast.AlterTableDropMaskingPolicy, ast.AlterTableModifyMaskingPolicyExpression, ast.AlterTableModifyMaskingPolicyRestrictOn:
-			return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("masking policy")
-		default:
-			return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("alter table")
+		if err := p.checkSpecCapability(n.spec); err != nil {
+			return err
 		}
 	}
 	for _, edge := range p.edges {
@@ -680,9 +779,10 @@ func (b *multiSchemaBuildCtx) submit(e *executor, ctx sessionctx.Context, w *Job
 		t.ForeignKeys = slices.DeleteFunc(t.ForeignKeys, func(f *model.FKInfo) bool { return f.Name.L == name.L })
 	case model.ActionAddIndex, model.ActionAddPrimaryKey:
 		arg := w.JobArgs.(*model.ModifyIndexArgs).IndexArgs[0]
-		if t.FindIndexByName(arg.IndexName.L) != nil {
+		if _, added := p.addedIndexes[arg.IndexName.L]; added || t.FindIndexByName(arg.IndexName.L) != nil {
 			return dbterror.ErrOperateSameIndex.GenWithStackByArgs(arg.IndexName.L)
 		}
+		p.addedIndexes[arg.IndexName.L] = struct{}{}
 		p.projectIndex(arg, w.Type == model.ActionAddPrimaryKey)
 	}
 	collectSubJob(b.info, w)
@@ -730,7 +830,7 @@ func (p *multiSchemaPlanner) validate(info *model.MultiSchemaInfo, is infoschema
 					part.Offset = c.Offset
 				}
 			}
-			if err := checkIndexNeededInForeignKey(is, schema.L, t, drop); err != nil {
+			if err := checkIndexNeededInForeignKey(is, schema.L, t, drop, p); err != nil {
 				return err
 			}
 		}
