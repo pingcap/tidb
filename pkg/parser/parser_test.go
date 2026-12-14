@@ -6358,6 +6358,74 @@ func TestUnionOrderBy(t *testing.T) {
 	}
 }
 
+func TestUnionLockInfo(t *testing.T) {
+	p := parser.New()
+
+	tests := []struct {
+		src         string
+		expectedSQL string
+		unionHas    bool
+		branchHas   []bool
+	}{
+		{
+			src:         "select * from w1 union all select * from w2 for update",
+			expectedSQL: "SELECT * FROM `w1` UNION ALL SELECT * FROM `w2` FOR UPDATE",
+			unionHas:    true,
+			branchHas:   []bool{false, false},
+		},
+		{
+			src:         "select * from w1 union select * from w2 order by a limit 1 for update nowait",
+			expectedSQL: "SELECT * FROM `w1` UNION SELECT * FROM `w2` ORDER BY `a` LIMIT 1 FOR UPDATE NOWAIT",
+			unionHas:    true,
+			branchHas:   []bool{false, false},
+		},
+		{
+			src:         "select * from w1 union (select * from w2 for update)",
+			expectedSQL: "SELECT * FROM `w1` UNION (SELECT * FROM `w2` FOR UPDATE)",
+			unionHas:    false,
+			branchHas:   []bool{false, true},
+		},
+		{
+			src:         "(select * from w1) union (select * from w2 union select * from w3 for update)",
+			expectedSQL: "(SELECT * FROM `w1`) UNION (SELECT * FROM `w2` UNION SELECT * FROM `w3` FOR UPDATE)",
+			unionHas:    false,
+			branchHas:   []bool{false, true},
+		},
+		{
+			src:         "select * from w1 union select * from w2 for update of w2",
+			expectedSQL: "SELECT * FROM `w1` UNION SELECT * FROM `w2` FOR UPDATE OF `w2`",
+			unionHas:    false,
+			branchHas:   []bool{false, true},
+		},
+	}
+
+	for _, tbl := range tests {
+		stmt, _, err := p.Parse(tbl.src, "", "")
+		require.NoError(t, err, tbl.src)
+		us, ok := stmt[0].(*ast.SetOprStmt)
+		require.True(t, ok, tbl.src)
+		require.Equal(t, tbl.unionHas, us.LockInfo != nil, tbl.src)
+		require.Len(t, us.SelectList.Selects, len(tbl.branchHas), tbl.src)
+		for i, s := range us.SelectList.Selects {
+			switch x := s.(type) {
+			case *ast.SelectStmt:
+				require.Equal(t, tbl.branchHas[i], x.LockInfo != nil, tbl.src)
+			case *ast.SetOprSelectList:
+				hasLock := x.LockInfo != nil
+				if !hasLock && len(x.Selects) == 1 {
+					if inner, ok := x.Selects[0].(*ast.SelectStmt); ok {
+						hasLock = inner.LockInfo != nil
+					}
+				}
+				require.Equal(t, tbl.branchHas[i], hasLock, tbl.src)
+			}
+		}
+		var sb strings.Builder
+		require.NoError(t, us.Restore(NewRestoreCtx(DefaultRestoreFlags, &sb)), tbl.src)
+		require.Equal(t, tbl.expectedSQL, sb.String(), tbl.src)
+	}
+}
+
 func TestLikeEscape(t *testing.T) {
 	table := []testCase{
 		// for like escape

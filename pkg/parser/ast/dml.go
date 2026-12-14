@@ -1491,51 +1491,8 @@ func (n *SelectStmt) Restore(ctx *format.RestoreCtx) error {
 	}
 
 	if n.LockInfo != nil {
-		ctx.WritePlain(" ")
-		switch n.LockInfo.LockType {
-		case SelectLockNone:
-		case SelectLockForUpdateNoWait:
-			ctx.WriteKeyWord("for update")
-			if len(n.LockInfo.Tables) != 0 {
-				ctx.WriteKeyWord(" OF ")
-				restoreTables(ctx, n.LockInfo.Tables)
-			}
-			ctx.WriteKeyWord(" nowait")
-		case SelectLockForUpdateWaitN:
-			ctx.WriteKeyWord("for update")
-			if len(n.LockInfo.Tables) != 0 {
-				ctx.WriteKeyWord(" OF ")
-				restoreTables(ctx, n.LockInfo.Tables)
-			}
-			ctx.WriteKeyWord(" wait")
-			ctx.WritePlainf(" %d", n.LockInfo.WaitSec)
-		case SelectLockForShareNoWait:
-			ctx.WriteKeyWord("for share")
-			if len(n.LockInfo.Tables) != 0 {
-				ctx.WriteKeyWord(" OF ")
-				restoreTables(ctx, n.LockInfo.Tables)
-			}
-			ctx.WriteKeyWord(" nowait")
-		case SelectLockForUpdateSkipLocked:
-			ctx.WriteKeyWord("for update")
-			if len(n.LockInfo.Tables) != 0 {
-				ctx.WriteKeyWord(" OF ")
-				restoreTables(ctx, n.LockInfo.Tables)
-			}
-			ctx.WriteKeyWord(" skip locked")
-		case SelectLockForShareSkipLocked:
-			ctx.WriteKeyWord("for share")
-			if len(n.LockInfo.Tables) != 0 {
-				ctx.WriteKeyWord(" OF ")
-				restoreTables(ctx, n.LockInfo.Tables)
-			}
-			ctx.WriteKeyWord(" skip locked")
-		default:
-			ctx.WriteKeyWord(n.LockInfo.LockType.String())
-			if len(n.LockInfo.Tables) != 0 {
-				ctx.WriteKeyWord(" OF ")
-				restoreTables(ctx, n.LockInfo.Tables)
-			}
+		if err := restoreSelectLockInfo(ctx, n.LockInfo); err != nil {
+			return err
 		}
 	}
 
@@ -1543,6 +1500,71 @@ func (n *SelectStmt) Restore(ctx *format.RestoreCtx) error {
 		ctx.WritePlain(" ")
 		if err := n.SelectIntoOpt.Restore(ctx); err != nil {
 			return errors.Annotate(err, "An error occurred while restore SelectStmt.SelectIntoOpt")
+		}
+	}
+	return nil
+}
+
+func restoreSelectLockInfo(ctx *format.RestoreCtx, lockInfo *SelectLockInfo) error {
+	if lockInfo.LockType == SelectLockNone {
+		return nil
+	}
+	ctx.WritePlain(" ")
+	switch lockInfo.LockType {
+	case SelectLockNone:
+	case SelectLockForUpdateNoWait:
+		ctx.WriteKeyWord("for update")
+		if len(lockInfo.Tables) != 0 {
+			ctx.WriteKeyWord(" OF ")
+			if err := restoreTables(ctx, lockInfo.Tables); err != nil {
+				return err
+			}
+		}
+		ctx.WriteKeyWord(" nowait")
+	case SelectLockForUpdateWaitN:
+		ctx.WriteKeyWord("for update")
+		if len(lockInfo.Tables) != 0 {
+			ctx.WriteKeyWord(" OF ")
+			if err := restoreTables(ctx, lockInfo.Tables); err != nil {
+				return err
+			}
+		}
+		ctx.WriteKeyWord(" wait")
+		ctx.WritePlainf(" %d", lockInfo.WaitSec)
+	case SelectLockForShareNoWait:
+		ctx.WriteKeyWord("for share")
+		if len(lockInfo.Tables) != 0 {
+			ctx.WriteKeyWord(" OF ")
+			if err := restoreTables(ctx, lockInfo.Tables); err != nil {
+				return err
+			}
+		}
+		ctx.WriteKeyWord(" nowait")
+	case SelectLockForUpdateSkipLocked:
+		ctx.WriteKeyWord("for update")
+		if len(lockInfo.Tables) != 0 {
+			ctx.WriteKeyWord(" OF ")
+			if err := restoreTables(ctx, lockInfo.Tables); err != nil {
+				return err
+			}
+		}
+		ctx.WriteKeyWord(" skip locked")
+	case SelectLockForShareSkipLocked:
+		ctx.WriteKeyWord("for share")
+		if len(lockInfo.Tables) != 0 {
+			ctx.WriteKeyWord(" OF ")
+			if err := restoreTables(ctx, lockInfo.Tables); err != nil {
+				return err
+			}
+		}
+		ctx.WriteKeyWord(" skip locked")
+	default:
+		ctx.WriteKeyWord(lockInfo.LockType.String())
+		if len(lockInfo.Tables) != 0 {
+			ctx.WriteKeyWord(" OF ")
+			if err := restoreTables(ctx, lockInfo.Tables); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -1683,6 +1705,7 @@ type SetOprSelectList struct {
 	Selects          []Node
 	Limit            *Limit
 	OrderBy          *OrderByClause
+	LockInfo         *SelectLockInfo
 }
 
 // Restore implements Node interface.
@@ -1729,6 +1752,12 @@ func (n *SetOprSelectList) Restore(ctx *format.RestoreCtx) error {
 			return errors.Annotate(err, "An error occurred while restore SetOprSelectList.Limit")
 		}
 	}
+
+	if n.LockInfo != nil {
+		if err := restoreSelectLockInfo(ctx, n.LockInfo); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -1766,6 +1795,15 @@ func (n *SetOprSelectList) Accept(v Visitor) (Node, bool) {
 			return n, false
 		}
 		n.Limit = node.(*Limit)
+	}
+	if n.LockInfo != nil {
+		for i, t := range n.LockInfo.Tables {
+			node, ok := t.Accept(v)
+			if !ok {
+				return n, false
+			}
+			n.LockInfo.Tables[i] = node.(*TableName)
+		}
 	}
 	return v.Leave(n)
 }
@@ -1811,6 +1849,7 @@ type SetOprStmt struct {
 	OrderBy    *OrderByClause
 	Limit      *Limit
 	With       *WithClause
+	LockInfo   *SelectLockInfo
 }
 
 func (*SetOprStmt) resultSet() {}
@@ -1845,6 +1884,12 @@ func (n *SetOprStmt) Restore(ctx *format.RestoreCtx) error {
 		ctx.WritePlain(" ")
 		if err := n.Limit.Restore(ctx); err != nil {
 			return errors.Annotate(err, "An error occurred while restore SetOprStmt.Limit")
+		}
+	}
+
+	if n.LockInfo != nil {
+		if err := restoreSelectLockInfo(ctx, n.LockInfo); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -1883,6 +1928,15 @@ func (n *SetOprStmt) Accept(v Visitor) (Node, bool) {
 			return n, false
 		}
 		n.Limit = node.(*Limit)
+	}
+	if n.LockInfo != nil {
+		for i, t := range n.LockInfo.Tables {
+			node, ok := t.Accept(v)
+			if !ok {
+				return n, false
+			}
+			n.LockInfo.Tables[i] = node.(*TableName)
+		}
 	}
 	return v.Leave(n)
 }

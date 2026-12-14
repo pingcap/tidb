@@ -441,6 +441,8 @@ func mayHaveSchemaReadOnlyTarget(in ast.Node) bool {
 	case *ast.SelectStmt:
 		// Whether a lock clause writes depends on its type and on the session.
 		return node.LockInfo != nil
+	case *ast.SetOprStmt:
+		return node.LockInfo != nil
 	case *ast.CreateTableStmt, *ast.CreateViewStmt, *ast.CreateMaterializedViewStmt,
 		*ast.CreateMaterializedViewLogStmt, *ast.DropMaterializedViewStmt, *ast.DropMaterializedViewLogStmt,
 		*ast.AlterMaterializedViewLogStmt, *ast.AlterMaterializedViewStmt, *ast.RefreshMaterializedViewStmt,
@@ -591,6 +593,32 @@ func (p *preprocessor) extractSchema(in ast.Node) []ast.CIStr {
 				}
 			}
 		}
+	case *ast.SetOprStmt:
+		if node.LockInfo != nil {
+			if logicalop.IsSelectForUpdateLockType(node.LockInfo.LockType) ||
+				(logicalop.IsSelectForShareLockType(node.LockInfo.LockType) && p.sctx.GetSessionVars().SharedLockPromotion) {
+				dbNames = append(dbNames, p.extractSetOprLockSchemas(node.SelectList)...)
+			}
+		}
+	}
+	return dbNames
+}
+
+func (p *preprocessor) extractSetOprLockSchemas(list *ast.SetOprSelectList) []ast.CIStr {
+	if list == nil {
+		return nil
+	}
+	allTables := func(*ast.TableName, *resolve.TableNameW) bool { return true }
+	var dbNames []ast.CIStr
+	for _, branch := range list.Selects {
+		switch b := branch.(type) {
+		case *ast.SelectStmt:
+			if b.From != nil {
+				dbNames = append(dbNames, p.schemasForMatchingTables(p.resolveUpdatableTables(b.From), allTables)...)
+			}
+		case *ast.SetOprSelectList:
+			dbNames = append(dbNames, p.extractSetOprLockSchemas(b)...)
+		}
 	}
 	return dbNames
 }
@@ -654,6 +682,9 @@ func (p *preprocessor) Enter(in ast.Node) bool {
 	case *ast.SetOprStmt:
 		if node.With != nil {
 			p.preprocessWith.cteStack = append(p.preprocessWith.cteStack, node.With.CTEs)
+		}
+		if p.err == nil {
+			p.checkSelectLockNoopFuncs(node.LockInfo)
 		}
 	case *ast.UpdateStmt:
 		p.stmtTp = TypeUpdate
@@ -755,6 +786,9 @@ func (p *preprocessor) Enter(in ast.Node) bool {
 	case *ast.SetOprSelectList:
 		if node.With != nil {
 			p.preprocessWith.cteStack = append(p.preprocessWith.cteStack, node.With.CTEs)
+		}
+		if p.err == nil {
+			p.checkSelectLockNoopFuncs(node.LockInfo)
 		}
 		p.checkSetOprSelectList(node)
 	case *ast.DeleteTableList:
@@ -1514,6 +1548,9 @@ func (p *preprocessor) checkCreateViewWithSelect(stmt ast.Node) {
 			return
 		}
 	case *ast.SetOprSelectList:
+		if s.LockInfo != nil && s.LockInfo.LockType != ast.SelectLockNone {
+			s.LockInfo.LockType = ast.SelectLockNone
+		}
 		for _, sel := range s.Selects {
 			p.checkCreateViewWithSelect(sel)
 		}
@@ -1525,6 +1562,9 @@ func (p *preprocessor) checkCreateViewWithSelectGrammar(stmt *ast.CreateViewStmt
 	case *ast.SelectStmt:
 		p.checkCreateViewWithSelect(stmt)
 	case *ast.SetOprStmt:
+		if stmt.LockInfo != nil && stmt.LockInfo.LockType != ast.SelectLockNone {
+			stmt.LockInfo.LockType = ast.SelectLockNone
+		}
 		for _, selectStmt := range stmt.SelectList.Selects {
 			p.checkCreateViewWithSelect(selectStmt)
 			if p.err != nil {
@@ -1820,13 +1860,17 @@ func (p *preprocessor) checkConstraintGrammar(stmt *ast.Constraint) {
 }
 
 func (p *preprocessor) checkSelectNoopFuncs(stmt *ast.SelectStmt) {
+	p.checkSelectLockNoopFuncs(stmt.LockInfo)
+}
+
+func (p *preprocessor) checkSelectLockNoopFuncs(lockInfo *ast.SelectLockInfo) {
 	noopFuncsMode := p.sctx.GetSessionVars().NoopFuncsMode
 	if noopFuncsMode == variable.OnInt {
 		// Set `ForShareLockEnabledByNoop` properly before returning.
 		// When `tidb_enable_shared_lock_promotion` is enabled, the `for share` statements would be
 		// executed as `for update` statements despite setting of noop functions.
-		if stmt.LockInfo != nil && (stmt.LockInfo.LockType == ast.SelectLockForShare ||
-			stmt.LockInfo.LockType == ast.SelectLockForShareNoWait) &&
+		if lockInfo != nil && (lockInfo.LockType == ast.SelectLockForShare ||
+			lockInfo.LockType == ast.SelectLockForShareNoWait) &&
 			!p.sctx.GetSessionVars().SharedLockPromotion {
 			p.sctx.GetSessionVars().StmtCtx.ForShareLockEnabledByNoop = true
 		}
@@ -1834,8 +1878,8 @@ func (p *preprocessor) checkSelectNoopFuncs(stmt *ast.SelectStmt) {
 	}
 	// When `tidb_enable_shared_lock_promotion` is enabled, the `for share` statements would be
 	// executed as `for update` statements.
-	if stmt.LockInfo != nil && (stmt.LockInfo.LockType == ast.SelectLockForShare ||
-		stmt.LockInfo.LockType == ast.SelectLockForShareNoWait) &&
+	if lockInfo != nil && (lockInfo.LockType == ast.SelectLockForShare ||
+		lockInfo.LockType == ast.SelectLockForShareNoWait) &&
 		!p.sctx.GetSessionVars().SharedLockPromotion {
 		err := expression.ErrFunctionsNoopImpl.GenWithStackByArgs("LOCK IN SHARE MODE")
 		if noopFuncsMode == variable.OffInt {
