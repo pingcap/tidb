@@ -121,10 +121,20 @@ them at high load.
   switch is typed. Open: in-place rebuild (Go does it too).
 - [x] M4 (2026-12-14, partly): Get path futures (see client commits). Open:
   cop task-local wrappers (~0.1 us each).
-- [ ] M5 Batching on goroutine workers.
+- [x] M5 (2026-12-14): one batch pool per store, homed on the goroutine
+  worker that dialed it; its send loop is a goroutine there
+  (`go::go_local`), so callers on every worker share one queue (client-go
+  `batchConn`) and cross threads only as goroutine wakes. Replaces the
+  per-worker private pools. 64 threads: tidb CPU 99.8 -> 93.2 us/q
+  (point_select), 133.4 -> 127.9 (read_only); read_only TPS +4.3%.
 
 ## Decision Log
 
+- 2026-12-14: M5 homes the shared pool on a goroutine worker instead of the
+  tokio multi-thread runtime (where a cross-thread wake unparked an idle
+  worker: +8 us/q) or one private pool per worker (1.46 requests per batch
+  against Go's 6). Measured once at 64 threads (one binary, a temporary
+  switch); the switch is gone.
 - 2026-12-14: the five milestones land as one batch: each change is verified by
   its own tests (and the client benchmark when instant), then one release build,
   one alternating server measurement and one gate for the whole batch.

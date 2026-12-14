@@ -32,6 +32,9 @@ pub struct Spawner {
     pub applies: fn() -> bool,
     /// Starts `job` as a goroutine beside the caller.
     pub spawn: fn(Job),
+    /// Starts `job` as a goroutine kept on the caller's thread, inside that
+    /// thread's own runtime: a loop that drives a transport living there.
+    pub spawn_local: fn(Job),
 }
 
 static SPAWNER: OnceLock<Spawner> = OnceLock::new();
@@ -53,6 +56,42 @@ where
     match spawner() {
         Some(spawner) => (spawner.spawn)(Box::pin(future)),
         None => drop(tokio::spawn(future)),
+    }
+}
+
+/// Go `go f()` kept on the caller's thread ([`Spawner::spawn_local`]): the
+/// returned handle aborts it and reports whether it ended. Without an
+/// embedder's goroutines the future comes back, for a tokio task instead.
+pub(crate) fn go_local<F>(future: F) -> std::result::Result<LocalGoroutine, F>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let Some(spawner) = spawner() else {
+        return Err(future);
+    };
+    let (abort, registration) = AbortHandle::new_pair();
+    let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done = std::sync::Arc::clone(&finished);
+    (spawner.spawn_local)(Box::pin(async move {
+        let _ = Abortable::new(future, registration).await;
+        done.store(true, std::sync::atomic::Ordering::Release);
+    }));
+    Ok(LocalGoroutine { abort, finished })
+}
+
+/// A goroutine started by [`go_local`].
+pub(crate) struct LocalGoroutine {
+    abort: AbortHandle,
+    finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl LocalGoroutine {
+    pub(crate) fn abort(&self) {
+        self.abort.abort();
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        self.finished.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
@@ -157,6 +196,7 @@ mod tests {
                 SPAWNED.fetch_add(1, Ordering::SeqCst);
                 drop(tokio::spawn(job));
             },
+            spawn_local: |job| drop(tokio::spawn(job)),
         });
     }
 

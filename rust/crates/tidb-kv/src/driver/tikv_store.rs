@@ -211,6 +211,17 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
                         panic!("start a client goroutine: {error}");
                     }
                 },
+                // A loop beside the transport its worker's runtime drives
+                // (the batch send loop of a pool dialed on that worker).
+                spawn_local: |job| {
+                    if let Err(error) =
+                        tidb_goruntime::proc::spawn_local(CLIENT_GOROUTINE_STACK_BYTES, move || {
+                            tidb_goruntime::proc::block_on(job);
+                        })
+                    {
+                        panic!("start a client goroutine: {error}");
+                    }
+                },
             });
             tikv_client::pd_home::set_home(pd_client_home);
             tokio::runtime::Builder::new_multi_thread()

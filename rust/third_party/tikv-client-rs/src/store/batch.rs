@@ -1235,8 +1235,32 @@ impl BatchCommandGroup {
 /// scheduling should use this worker so collection owns timing.
 pub(crate) struct BatchCommandsWorker {
     sender: mpsc::Sender<Box<BatchCommandEntry>>,
-    task: JoinHandle<()>,
+    task: SendLoopTask,
     dispatcher: Arc<BatchCommandsDispatcher>,
+}
+
+/// The batch send loop: a tokio task, or a goroutine kept on the thread
+/// whose runtime drives its connections ([`crate::go::go_local`]).
+enum SendLoopTask {
+    Tokio(JoinHandle<()>),
+    Go(crate::go::LocalGoroutine),
+}
+
+impl SendLoopTask {
+    fn abort(&self) {
+        match self {
+            SendLoopTask::Tokio(task) => task.abort(),
+            SendLoopTask::Go(task) => task.abort(),
+        }
+    }
+
+    #[cfg(test)]
+    fn is_finished(&self) -> bool {
+        match self {
+            SendLoopTask::Tokio(task) => task.is_finished(),
+            SendLoopTask::Go(task) => task.is_finished(),
+        }
+    }
 }
 
 const BATCH_IDLE_TIMEOUT: Duration = Duration::from_secs(3 * 60);
@@ -2152,13 +2176,24 @@ impl BatchCommandsDispatcher {
         self: Arc<Self>,
         config: &crate::config::TiKvClient,
     ) -> BatchCommandsWorker {
-        self.spawn_worker_with_idle_timeout(config, BATCH_IDLE_TIMEOUT)
+        self.spawn_worker_with_idle_timeout(config, BATCH_IDLE_TIMEOUT, false)
+    }
+
+    /// [`Self::spawn_worker`] whose send loop is a goroutine on the caller's
+    /// thread, beside the connections that thread's runtime drives: callers
+    /// on other threads wake it as a goroutine is woken.
+    pub(crate) fn spawn_local_worker(
+        self: Arc<Self>,
+        config: &crate::config::TiKvClient,
+    ) -> BatchCommandsWorker {
+        self.spawn_worker_with_idle_timeout(config, BATCH_IDLE_TIMEOUT, true)
     }
 
     fn spawn_worker_with_idle_timeout(
         self: Arc<Self>,
         config: &crate::config::TiKvClient,
         idle_timeout: Duration,
+        local: bool,
     ) -> BatchCommandsWorker {
         let capacity =
             usize::try_from(config.max_batch_size).expect("enabled batch size fits usize");
@@ -2166,7 +2201,7 @@ impl BatchCommandsDispatcher {
         let config = config.clone();
         let transport_layer_load = self.transport_layer_load.clone();
         let dispatcher = self.clone();
-        let task = tokio::spawn(async move {
+        let send_loop = async move {
             // These are connection-owned in client-go. Keeping them outside
             // the caught generation preserves already-collected entries and
             // the latest-arrival boundary if the send loop panics.
@@ -2302,7 +2337,15 @@ impl BatchCommandsDispatcher {
                 }
                 crate::stats::increment_batch_send_loop_panic();
             }
-        });
+        };
+        let task = if local {
+            match crate::go::go_local(send_loop) {
+                Ok(task) => SendLoopTask::Go(task),
+                Err(send_loop) => SendLoopTask::Tokio(tokio::spawn(send_loop)),
+            }
+        } else {
+            SendLoopTask::Tokio(tokio::spawn(send_loop))
+        };
         BatchCommandsWorker {
             sender,
             task,
@@ -3537,7 +3580,7 @@ mod tests {
         sender.send(occupied).await.unwrap();
         let worker = BatchCommandsWorker {
             sender,
-            task: tokio::spawn(futures::future::pending()),
+            task: SendLoopTask::Tokio(tokio::spawn(futures::future::pending())),
             dispatcher,
         };
 
@@ -3579,7 +3622,7 @@ mod tests {
         sender.send(occupied).await.unwrap();
         let worker = BatchCommandsWorker {
             sender,
-            task: tokio::spawn(futures::future::pending()),
+            task: SendLoopTask::Tokio(tokio::spawn(futures::future::pending())),
             dispatcher,
         };
 
@@ -4217,7 +4260,7 @@ mod tests {
         config.max_batch_size = 2;
         let worker = dispatcher
             .clone()
-            .spawn_worker_with_idle_timeout(&config, Duration::from_millis(5));
+            .spawn_worker_with_idle_timeout(&config, Duration::from_millis(5), false);
 
         tokio::time::sleep(Duration::from_millis(20)).await;
         let mut after_idle = worker.submit(empty(1), 0, "").await;
@@ -4248,7 +4291,7 @@ mod tests {
         config.overload_threshold = 0;
         let worker = dispatcher
             .clone()
-            .spawn_worker_with_idle_timeout(&config, Duration::from_millis(5));
+            .spawn_worker_with_idle_timeout(&config, Duration::from_millis(5), false);
 
         let _submitted = worker.submit(empty(1), 0, "").await;
         tokio::time::sleep(Duration::from_millis(10)).await;

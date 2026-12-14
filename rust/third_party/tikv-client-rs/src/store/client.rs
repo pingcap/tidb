@@ -1736,6 +1736,16 @@ impl KvRpcClient {
         self
     }
 
+    /// [`Self::with_batch_worker`] whose send loop is a goroutine on the
+    /// caller's thread ([`BatchCommandsDispatcher::spawn_local_worker`]).
+    pub(crate) fn with_local_batch_worker(mut self, config: &crate::config::TiKvClient) -> Self {
+        if let Some(dispatcher) = BatchCommandsDispatcher::from_config(self.clone(), config) {
+            let dispatcher = Arc::new(dispatcher);
+            self.batch_worker = Some(Arc::new(dispatcher.spawn_local_worker(config)));
+        }
+        self
+    }
+
     fn with_open_tracing(mut self, enabled: bool) -> Self {
         self.open_tracing_enable = enabled;
         self
