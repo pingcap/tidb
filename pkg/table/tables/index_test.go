@@ -638,6 +638,62 @@ func TestUniqueIndexMergeDeleteMarkerSameHandle(t *testing.T) {
 		require.NoError(t, txn.Rollback())
 	})
 
+	t.Run("rollback delete-only marker frees the old value for a running reader", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		txn, err := store.Begin()
+		require.NoError(t, err)
+		defer func() { require.NoError(t, txn.Rollback()) }()
+		_, err = inapplicableIdx.Create(ctx, txn, value, h1, nil)
+		require.NoError(t, err)
+		// A rollback writer writes only a temporary delete marker for the old value.
+		// The normal key can still point to the updated row.
+		require.NoError(t, deleteOnlyIdx.Delete(ctx, txn, value, h1))
+		dupHandle, err := runningIdx.Create(ctx, txn, value, h2, nil)
+		require.NoError(t, err)
+		require.Nil(t, dupHandle)
+	})
+
+	t.Run("pre-reorg delete and reinsert before merge", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		txn, err := store.Begin()
+		require.NoError(t, err)
+		defer func() { require.NoError(t, txn.Rollback()) }()
+		require.NoError(t, deleteOnlyIdx.Delete(ctx, txn, value, h1))
+		// A DeleteOnly reinsert leaves the marker intact; backfill indexes the row.
+		_, err = inapplicableIdx.Create(ctx, txn, value, h1, nil)
+		require.NoError(t, err)
+		readyToMergeIdx := newIndex(model.BackfillStateReadyToMerge)
+		dupHandle, err := readyToMergeIdx.Create(ctx, txn, value, h2, nil)
+		require.ErrorIs(t, err, kv.ErrKeyExists)
+		require.Equal(t, h1, dupHandle)
+	})
+
+	t.Run("merging delete leaves a stale normal key for another handle", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		txn, err := store.Begin()
+		require.NoError(t, err)
+		defer func() { require.NoError(t, txn.Rollback()) }()
+		_, err = inapplicableIdx.Create(ctx, txn, value, h2, nil)
+		require.NoError(t, err)
+		// Running deletes h2 and inserts h1 without updating the normal key.
+		require.NoError(t, runningIdx.Delete(ctx, txn, value, h2))
+		_, err = runningIdx.Create(ctx, txn, value, h1, nil)
+		require.NoError(t, err)
+		// The merge-state delete preserves the normal key because it points to h2.
+		require.NoError(t, mergingIdx.Delete(ctx, txn, value, h1))
+		indexKey, _, err := mergingIdx.GenIndexKey(mockCtx.ErrCtx(), time.UTC, value, h1, nil)
+		require.NoError(t, err)
+		originValue, err := kv.GetValue(context.Background(), txn, indexKey)
+		require.NoError(t, err)
+		originHandle, err := tablecodec.DecodeHandleInIndexValue(originValue)
+		require.NoError(t, err)
+		require.Equal(t, h2, originHandle)
+		// Neither row exists, so the stale normal key must not reject value reuse.
+		dupHandle, err := mergingIdx.Create(ctx, txn, value, h1, nil)
+		require.NoError(t, err)
+		require.Nil(t, dupHandle)
+	})
+
 	t.Run("delete-only marker followed by inapplicable reinsert", func(t *testing.T) {
 		store := testkit.CreateMockStore(t)
 		txn, err := store.Begin()

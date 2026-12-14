@@ -72,12 +72,6 @@ func convertAddIdxJob2RollbackJob(
 	}
 
 	originalState := allIndexInfos[0].State
-	rollbackState := model.StateDeleteOnly
-	if originalState == model.StateWriteReorganization && allIndexInfos[0].BackfillState == model.BackfillStateRunning {
-		// Keep backfill delete markers (b) because backfill may leave stale normal index keys.
-		// Schema synchronization still precedes index removal.
-		rollbackState = model.StateDeleteReorganization
-	}
 	for _, indexInfo := range allIndexInfos {
 		if indexInfo.Primary {
 			nullCols := getNullColInfos(tblInfo, indexInfo.Columns)
@@ -86,7 +80,7 @@ func convertAddIdxJob2RollbackJob(
 				col.DelFlag(mysql.PreventNullInsertFlag)
 			}
 		}
-		indexInfo.State = rollbackState
+		indexInfo.State = model.StateDeleteOnly
 		dropArgs.IndexArgs = append(dropArgs.IndexArgs, &model.IndexArg{
 			IndexName: indexInfo.Name,
 			IfExist:   false,
@@ -96,8 +90,8 @@ func convertAddIdxJob2RollbackJob(
 	// Convert to ModifyIndexArgs
 	job.FillFinishedArgs(dropArgs)
 
-	job.SchemaState = rollbackState
-	ver, err1 := updateVersionAndTableInfo(jobCtx, job, tblInfo, originalState != rollbackState)
+	job.SchemaState = model.StateDeleteOnly
+	ver, err1 := updateVersionAndTableInfo(jobCtx, job, tblInfo, originalState != model.StateDeleteOnly)
 	if err1 != nil {
 		return ver, errors.Trace(err1)
 	}

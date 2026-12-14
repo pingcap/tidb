@@ -657,7 +657,7 @@ func TestResolveStepOutcomeContracts(t *testing.T) {
 		job := &model.Job{
 			Type:        model.ActionAddIndex,
 			State:       model.JobStateRollingback,
-			SchemaState: model.StateDeleteReorganization,
+			SchemaState: model.StateDeleteOnly,
 		}
 		before := job.Clone()
 		jobCtx := &jobContext{}

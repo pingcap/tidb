@@ -784,17 +784,8 @@ func FetchDuplicatedHandleForTempIndexKey(ctx context.Context, tempKey kv.Key,
 		return nil, tempRawVal, err
 	}
 	if tempRawVal == nil {
-		originKey := tempKey.Clone()
-		tablecodec.TempIndexKey2IndexKey(originKey)
-		originVal, err := getKeyInTxn(ctx, txn, originKey)
-		if err != nil || originVal == nil {
-			return nil, nil, err
-		}
-		originHandle, err := tablecodec.DecodeHandleInIndexValue(originVal)
-		if err != nil {
-			return nil, nil, err
-		}
-		return originHandle, nil, err
+		dupHandle, err = fetchOriginDuplicatedHandle(ctx, tempKey, txn)
+		return dupHandle, nil, err
 	}
 	tempVal, err := tablecodec.DecodeTempIndexValue(tempRawVal)
 	if err != nil {
@@ -804,14 +795,8 @@ func FetchDuplicatedHandleForTempIndexKey(ctx context.Context, tempKey kv.Key,
 	normalKeyIsCurrent := curElem.KeyVer == tablecodec.TempIndexKeyTypeMerge ||
 		(curElem.KeyVer == tablecodec.TempIndexKeyTypeDelete && readerTempKeyVer == tablecodec.TempIndexKeyTypeMerge)
 	if curElem.Delete || normalKeyIsCurrent {
-		originKey := tempKey.Clone()
-		tablecodec.TempIndexKey2IndexKey(originKey)
-		originVal, err := getKeyInTxn(ctx, txn, originKey)
-		if err != nil || originVal == nil {
-			return nil, tempRawVal, err
-		}
-		originHandle, err := tablecodec.DecodeHandleInIndexValue(originVal)
-		if err != nil {
+		originHandle, err := fetchOriginDuplicatedHandle(ctx, tempKey, txn)
+		if err != nil || originHandle == nil {
 			return nil, tempRawVal, err
 		}
 		if !curElem.Delete {
@@ -825,11 +810,11 @@ func FetchDuplicatedHandleForTempIndexKey(ctx context.Context, tempKey kv.Key,
 				// Running never advances to ReadyToMerge or Merging.
 				return originHandle, tempRawVal, nil
 			}
-			// Running deletes, including legacy rollback d markers, can leave a stale normal key.
+			// Running deletes, including rollback d markers, can leave a stale normal key.
 			return nil, tempRawVal, nil
 		}
-		// The inequality means multiple modifications happened in the same key.
-		// We use the handle in origin index value to check if the row exists.
+		// Even a merge-state delete preserves a normal key for a different handle.
+		// That key may be stale from backfill, so check whether its row still exists.
 		tableID := tablecodec.DecodeTableID(tempKey)
 		recPrefix := tablecodec.GenTableRecordPrefix(tableID)
 		rowKey := tablecodec.EncodeRecordKey(recPrefix, originHandle)
@@ -843,6 +828,16 @@ func FetchDuplicatedHandleForTempIndexKey(ctx context.Context, tempKey kv.Key,
 	// The value in temp index is not the delete marker.
 	h, err := tablecodec.DecodeHandleInIndexValue(curElem.Value)
 	return h, tempRawVal, err
+}
+
+func fetchOriginDuplicatedHandle(ctx context.Context, tempKey kv.Key, txn kv.Transaction) (kv.Handle, error) {
+	originKey := tempKey.Clone()
+	tablecodec.TempIndexKey2IndexKey(originKey)
+	originVal, err := getKeyInTxn(ctx, txn, originKey)
+	if err != nil || originVal == nil {
+		return nil, err
+	}
+	return tablecodec.DecodeHandleInIndexValue(originVal)
 }
 
 // getKeyInTxn gets the value of the key in the transaction, and ignore the ErrNotExist error.
