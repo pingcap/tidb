@@ -322,7 +322,7 @@ func resolveFTSQueryClause(index *model.IndexInfo, info *expression.FTSInfo) (*e
 			return nil, errors.Errorf("full-text search index does not cover column %s", column.OrigName)
 		}
 
-		parserType := ast.FullTextParserTypeInvalid
+		var parserType ast.FullTextParserType
 		requestedParser := info.Clause.Fields[i].IndexField
 		if requestedParser != "" {
 			parserType = ast.GetFullTextParserTypeByName(requestedParser)
