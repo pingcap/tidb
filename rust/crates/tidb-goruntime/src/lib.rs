@@ -33,6 +33,7 @@ pub mod goroutine;
 pub mod proc;
 pub mod sync;
 mod block_profile;
+mod sched_latency;
 #[allow(unsafe_code)]
 mod golock;
 #[allow(unsafe_code)]

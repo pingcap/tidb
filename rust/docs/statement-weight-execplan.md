@@ -143,6 +143,17 @@ them at high load.
   statement strings (`Arc<str>`) from the prepared statement through the
   observation, summary and process info, the per-statement observer
   closures, the process-list plan copy.
+- [x] M8 (2026-12-14): 16-thread latency. Go's `/sched/latencies` ported
+  as `TIDB_GOROUTINE_SCHED_LATENCY` (sysmon prints runnable-to-running by
+  wake kind): remote wakes to a parked worker waited ~23 us (Go's metric
+  starts after netpoll, so it hides the thread wake). The worker homing a
+  store's batch pool gets no placed goroutines (`reserve_worker_for_netpoll`):
+  its send and receive loops no longer wait behind a connection's
+  statement. point_select 47.0k -> 48.1k TPS, Get RPC 251 -> 241 us (Go
+  51.1k, 225). Open: `batch_wait` 46 us against Go's 29. Measure stages as
+  deltas over the run (`bench/netlat2.sh`); the batch send-loop step means
+  include the store's mostly idle shared-pool loop, whose rare iterations
+  last seconds.
 
 ## Decision Log
 
@@ -158,3 +169,7 @@ them at high load.
   us/q from tokio park/unpark); it waits for M5.
 - 2026-12-14: spinning before parking a worker gave no latency gain at one
   thread; the single-thread gap is statement-path work, not wake latency.
+- 2026-12-14: one batch pool per worker (no cross-thread hop on an RPC)
+  removed 92% of remote wakes but lost cross-worker batching: TiKV CPU
+  101 -> 174 us/q, tidb 90 -> 117, TPS flat. Batching is worth more than
+  the hop; reverted.

@@ -795,6 +795,9 @@ struct Shared {
     idle: AtomicBool,
     /// When this worker last woke an idle one to steal from it.
     thief_woken_at: AtomicU64,
+    /// The worker runs network loops ([`reserve_worker_for_netpoll`]):
+    /// [`place`] puts goroutines elsewhere.
+    netpoll: AtomicBool,
 }
 
 /// A goroutine [`go`] started that has not run yet: its job, so any worker
@@ -1085,6 +1088,11 @@ struct G {
     /// A wake from another thread does not wake the parked worker
     /// ([`defer_remote_wakes`]).
     deferred: AtomicBool,
+    /// [`nanotime`] when the goroutine last became runnable, and how
+    /// ([`crate::sched_latency::Kind`]); zero unless sched latencies are
+    /// recorded.
+    woken_at: AtomicU64,
+    woken_kind: AtomicU8,
     shared: Arc<Shared>,
     /// Owner-only.
     task: UnsafeCell<Option<Box<Task>>>,
@@ -1109,6 +1117,8 @@ impl G {
             notified: AtomicBool::new(false),
             priority: AtomicU8::new(priority),
             deferred: AtomicBool::new(false),
+            woken_at: AtomicU64::new(0),
+            woken_kind: AtomicU8::new(0),
             shared: Arc::clone(shared),
             task: UnsafeCell::new(Some(Box::new(task))),
             waker: UnsafeCell::new(None),
@@ -1124,6 +1134,15 @@ impl G {
             }
         }
         g
+    }
+
+    /// Records when and how the goroutine became runnable, for
+    /// [`crate::sched_latency`].
+    fn stamp_woken(&self, kind: crate::sched_latency::Kind) {
+        if crate::sched_latency::on() {
+            self.woken_kind.store(kind as u8, Ordering::Relaxed);
+            self.woken_at.store(nanotime(), Ordering::Release);
+        }
     }
 
     fn owned(&self) {
@@ -1150,6 +1169,7 @@ impl G {
         match self.state() {
             G_IDLE => {
                 self.set_state(G_QUEUED);
+                self.stamp_woken(crate::sched_latency::Kind::Local);
                 sched.ready(Arc::clone(self));
             }
             G_RUNNING => self.set_state(G_RUNNING_WOKEN),
@@ -1172,6 +1192,14 @@ impl Wake for G {
             _ => false,
         });
         if !local && !self.notified.swap(true, Ordering::AcqRel) {
+            if crate::sched_latency::on() {
+                let parked = self.shared.thread.get().is_some_and(|thread| thread.parking.parked.load(Ordering::SeqCst));
+                self.stamp_woken(if parked {
+                    crate::sched_latency::Kind::RemoteParked
+                } else {
+                    crate::sched_latency::Kind::RemoteRunning
+                });
+            }
             if self.deferred.load(Ordering::Relaxed) {
                 self.shared.inject_deferred(Inject::Wake(Arc::clone(self)));
             } else {
@@ -1432,6 +1460,17 @@ impl Future for Run {
 /// Go `execute`: one poll of a goroutine.
 fn run_g(sched: &LocalSched, g: Arc<G>, current: &Cell<*const Running>) {
     g.set_state(G_RUNNING);
+    if crate::sched_latency::on() {
+        let woken_at = g.woken_at.swap(0, Ordering::Acquire);
+        if woken_at != 0 {
+            let kind = match g.woken_kind.load(Ordering::Relaxed) {
+                0 => crate::sched_latency::Kind::Local,
+                1 => crate::sched_latency::Kind::RemoteRunning,
+                _ => crate::sched_latency::Kind::RemoteParked,
+            };
+            crate::sched_latency::record(kind, woken_at);
+        }
+    }
     // SAFETY: on the owning worker thread; the poll does not reach these
     // fields (a wake only moves `state` and the entry's `Arc`).
     let (task, waker) = unsafe { (&mut *g.task.get(), &*g.waker.get()) };
@@ -1649,6 +1688,7 @@ fn workers() -> &'static Workers {
                     runq_len: AtomicUsize::new(0),
                     idle: AtomicBool::new(false),
                     thief_woken_at: AtomicU64::new(0),
+                    netpoll: AtomicBool::new(false),
                 });
                 let worker = Arc::clone(&shared);
                 std::thread::Builder::new()
@@ -1687,8 +1727,25 @@ fn place(workers: &Workers) -> &Arc<Shared> {
     workers
         .shared
         .iter()
-        .min_by_key(|shared| (shared.placed.load(Ordering::Relaxed), load(shared)))
+        .min_by_key(|shared| {
+            (shared.netpoll.load(Ordering::Relaxed), shared.placed.load(Ordering::Relaxed), load(shared))
+        })
         .expect("at least one worker")
+}
+
+/// Keeps the calling goroutine's worker for network loops: [`spawn`] places
+/// goroutines on other workers while any is left. Go's netpoller readies the
+/// goroutine a response wakes on any idle P; a pinned port's network loops
+/// (a store's batch send and receive loops) run only on the worker they
+/// were started on, so a connection placed there would make every woken
+/// loop wait until the connection's statement yields (171 us between the
+/// batch send loop's turns, against Go's 28). No-op off a worker.
+pub fn reserve_worker_for_netpoll() {
+    SCHED.with(|sched| {
+        if let Some(local) = sched.get() {
+            local.shared.netpoll.store(true, Ordering::Relaxed);
+        }
+    });
 }
 
 /// A thread's CPU clock, read from another thread (sysmon).
@@ -1804,6 +1861,7 @@ fn sysmon(workers: &[Arc<Shared>]) {
         ticks += 1;
         if ticks % 1000 == 0 {
             crate::block_profile::dump();
+            crate::sched_latency::dump();
         }
         for (index, (shared, seen)) in workers.iter().zip(&mut seen).enumerate() {
             let Some(thread) = shared.thread.get() else { continue };
@@ -2345,6 +2403,38 @@ mod tests {
         let workers: std::collections::BTreeSet<_> =
             goroutines.into_iter().map(|goroutine| goroutine.join().unwrap()).collect();
         assert_eq!(workers.len(), gomaxprocs().min(8), "{workers:?}");
+    }
+
+    /// A worker kept for network loops gets no placed goroutine while
+    /// another worker is left.
+    #[test]
+    fn placement_skips_a_worker_reserved_for_netpoll() {
+        if gomaxprocs() < 2 {
+            return;
+        }
+        let reserved = spawn(STACK, || {
+            reserve_worker_for_netpoll();
+            std::thread::current().name().map(str::to_owned)
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        let (release, released) = tokio::sync::watch::channel(false);
+        let goroutines: Vec<_> = (0..2 * gomaxprocs())
+            .map(|_| {
+                let mut released = released.clone();
+                spawn(STACK, move || {
+                    let worker = std::thread::current().name().map(str::to_owned);
+                    block_on(released.wait_for(|go| *go)).unwrap();
+                    worker
+                })
+                .unwrap()
+            })
+            .collect();
+        release.send(true).unwrap();
+        for goroutine in goroutines {
+            assert_ne!(goroutine.join().unwrap(), reserved);
+        }
     }
 
     /// A goroutine that defers its remote wakes is not run by a wake from

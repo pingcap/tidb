@@ -195,6 +195,7 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
                 run: |handle, future| tidb_goruntime::proc::block_on_in(handle, future),
             });
             tikv_client::connection_thread::set_local_reactor(tidb_goruntime::proc::worker_reactor);
+            tikv_client::connection_thread::set_on_homed(tidb_goruntime::proc::reserve_worker_for_netpoll);
             // client-go's goroutines on a request's path (2PC batch fan-out,
             // the asynchronous secondary commit) start as goroutines beside
             // their caller (`proc::go`), entered into the store runtime as

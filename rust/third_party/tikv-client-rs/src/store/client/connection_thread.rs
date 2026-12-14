@@ -33,6 +33,17 @@ pub fn set_local_reactor(reactor: fn() -> Option<Handle>) {
     let _ = LOCAL_REACTOR.set(reactor);
 }
 
+/// Called on the thread a pool was just homed on: an embedder that places
+/// long-running coroutines on its threads keeps this one for the pool's
+/// send and receive loops.
+static ON_HOMED: OnceLock<fn()> = OnceLock::new();
+
+/// Installs the process's homing hook ([`ON_HOMED`]); the first
+/// installation wins.
+pub fn set_on_homed(on_homed: fn()) {
+    let _ = ON_HOMED.set(on_homed);
+}
+
 /// The embedder's reactor for the current thread ([`set_local_reactor`]).
 pub(crate) fn local_reactor() -> Option<Handle> {
     LOCAL_REACTOR.get().and_then(|reactor| reactor())
@@ -165,7 +176,15 @@ async fn dial(
         next.push((Arc::clone(identity), Arc::clone(&client)));
         Arc::new(next)
     });
-    Ok(winner.unwrap_or(client))
+    match winner {
+        Some(winner) => Ok(winner),
+        None => {
+            if let Some(on_homed) = ON_HOMED.get() {
+                on_homed();
+            }
+            Ok(client)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -267,6 +286,8 @@ mod tests {
             .with_connection_info(addr, 1);
         let threads = Arc::new(ReceiverThreads::default());
         client.set_event_listener(threads.clone());
+        static HOMED_ON: Mutex<Vec<thread::ThreadId>> = Mutex::new(Vec::new());
+        set_on_homed(|| HOMED_ON.lock().unwrap().push(thread::current().id()));
         let get = || async {
             let response = client
                 .dispatch(&kvrpcpb::GetRequest::default())
@@ -314,6 +335,8 @@ mod tests {
         });
         assert_eq!(homed().load().len(), 1);
         assert_eq!(*threads.0.lock().unwrap(), [home; 4]);
+        // The embedder hears of the one homing, on the home thread.
+        assert_eq!(*HOMED_ON.lock().unwrap(), [home]);
         client.close();
         shared.block_on(server.stop()).unwrap();
     }
