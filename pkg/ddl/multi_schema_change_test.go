@@ -1242,6 +1242,7 @@ func TestMultiSchemaChangeDependencyMView(t *testing.T) {
 	tk.MustExec("create materialized view mv(a,minb,cnt) refresh fast next now() as select a,min(b),count(1) from t group by a")
 	require.ErrorContains(t, tk.ExecToErr("alter table t add c int,add index ic(c),drop index ia"), "required by materialized view")
 	tk.MustExec("alter table t add c int,add index iac(a,c),drop index ia")
+	tk.MustExec("alter table t add d int,add index ib(b)")
 }
 
 func TestMultiSchemaChangeForeignKeyProjection(t *testing.T) {
