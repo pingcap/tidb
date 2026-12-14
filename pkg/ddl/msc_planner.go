@@ -387,7 +387,7 @@ func (p *mscPlanner) checkCapabilities() error {
 		}
 	}
 	if len(p.edges) > 0 {
-		return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("column dependency")
+		return p.checkColumnDependencies()
 	}
 
 	for _, n := range p.nodes {
@@ -419,20 +419,66 @@ func (p *mscPlanner) checkCapabilities() error {
 	return nil
 }
 
-// Finish column additions before backfill. Within each phase, use the
-// statement position as a stable tie breaker among ready nodes.
+// The owner can backfill against added columns and the original names of
+// renamed columns. Other transformations may require another publication.
+func (p *mscPlanner) checkColumnDependencies() error {
+	for _, n := range p.nodes {
+		s := n.spec
+		switch s.Tp {
+		case ast.AlterTableAddColumns:
+			for _, opt := range s.NewColumns[0].Options {
+				switch opt.Tp {
+				case ast.ColumnOptionGenerated, ast.ColumnOptionCheck, ast.ColumnOptionPrimaryKey, ast.ColumnOptionUniqKey, ast.ColumnOptionReference:
+					return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("dependent column option")
+				}
+			}
+		case ast.AlterTableAddConstraint:
+			c := s.Constraint
+			switch c.Tp {
+			case ast.ConstraintKey, ast.ConstraintIndex, ast.ConstraintUniqKey, ast.ConstraintUniq, ast.ConstraintUniqIndex:
+			default:
+				return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("dependent constraint")
+			}
+			if o := c.Option; o != nil && (o.Global || o.Condition != nil || o.Tp == ast.IndexTypeHypo) {
+				return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("dependent index option")
+			}
+			for _, part := range c.Keys {
+				if part.Expr != nil {
+					return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("dependent expression index")
+				}
+			}
+		case ast.AlterTableRenameColumn:
+			if col := model.FindColumnInfo(p.origTable.Columns, s.OldColumnName.Name.L); col != nil && col.IsGenerated() {
+				return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("rename generated column")
+			}
+		case ast.AlterTableDropColumn, ast.AlterTableDropIndex, ast.AlterTableRenameIndex, ast.AlterTableIndexInvisible:
+		default:
+			return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("column dependency")
+		}
+	}
+	return nil
+}
+
 type mscReady []*mscNode
 
 func (r mscReady) Len() int { return len(r) }
 
+// Merging moves all index builds to the last ADD INDEX slot. Even a rename
+// whose own consumers are ready must wait for the other index builds.
+func (n *mscNode) phase() int {
+	switch n.spec.Tp {
+	case ast.AlterTableAddColumns:
+		return 0
+	case ast.AlterTableRenameColumn:
+		return 2
+	default:
+		return 1
+	}
+}
+
 func (r mscReady) Less(i, j int) bool {
-	if r[i].spec.Tp != r[j].spec.Tp {
-		if r[i].spec.Tp == ast.AlterTableAddColumns {
-			return true
-		}
-		if r[j].spec.Tp == ast.AlterTableAddColumns {
-			return false
-		}
+	if a, b := r[i].phase(), r[j].phase(); a != b {
+		return a < b
 	}
 	return r[i].id < r[j].id
 }

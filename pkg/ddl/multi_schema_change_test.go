@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/pingcap/failpoint"
@@ -1116,4 +1117,157 @@ func putTheSameDDLJobTwice(t *testing.T, fn func()) {
 func assertMultiSchema(t *testing.T, job *model.Job, subJobLen int) {
 	assert.NotNil(t, job.MultiSchemaInfo, job)
 	assert.Len(t, job.MultiSchemaInfo.SubJobs, subJobLen, job)
+}
+
+func TestMultiSchemaChangeColumnDependencies(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	for _, mode := range []string{"off", "on"} {
+		tk.MustExec("set global tidb_ddl_enable_fast_reorg=" + mode)
+		tk.MustExec("set global tidb_enable_dist_task=" + mode)
+		tk.MustExec("create table t(a int,b int)")
+		tk.MustExec("insert into t values(1,2)")
+		tk.MustExec("alter table t add column c int default 3, add index ic(c)")
+		tk.MustExec("alter table t add column d int default 4 first, add column e int default 5 after d, add index ide(d,e)")
+		tk.MustExec("alter table t add index ih(h), add column h int default 8")
+		tk.MustQuery("select * from t").Check(testkit.Rows("4 5 1 2 3 8"))
+		history := runMultiSchemaWithDML(t, store, tk, "alter table t rename column b to x, add index ix(x), add column f int default 6 after x")
+		subs := history.MultiSchemaInfo.SubJobs
+		require.Len(t, subs, 3)
+		require.Equal(t, model.ActionAddColumn, subs[0].Type)
+		require.Equal(t, model.ActionAddIndex, subs[1].Type)
+		require.Equal(t, model.ActionModifyColumn, subs[2].Type)
+		tk.MustQuery("select * from t use index(ix) where x=2").Check(testkit.Rows("4 5 1 2 6 3 8"))
+		tk.MustExec("alter table t add index ig(g), drop column a, add column g int default 7")
+		tk.MustExec("admin check table t")
+		tk.MustExec("drop table t")
+	}
+}
+
+func TestMultiSchemaChangeDependencyErrors(t *testing.T) {
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk.MustExec("use test")
+	tk.MustExec("create table t(a int,b int)")
+	for _, extra := range []string{"modify column b bigint", "change b y bigint", "add d int as (a+1)", "add d int check(d>0)", "add index ie((a+1))", "add index ip(a) where a>0", "add index ig(a) global", "add primary key(a)", "add index ih(a) using hypo"} {
+		tk.MustGetErrCode("alter table t add c int,add index ic(c),"+extra, errno.ErrUnsupportedDDLOperation)
+	}
+	tk.MustGetErrCode("alter table t add d int after c,add c int", errno.ErrBadField)
+	tk.MustGetErrCode("alter table t drop b,add c int after b,add index ic(c)", errno.ErrBadField)
+	tk.MustGetErrCode("alter table t rename column b to x,add index ix(x),add index ib(b)", errno.ErrKeyColumnDoesNotExits)
+	require.ErrorContains(t, tk.ExecToErr("alter table t drop column b,add column c int after b"), "operate same column")
+	tk.MustExec("alter table t add column if not exists a int,add index ia2(a),modify column b bigint")
+}
+
+func cancelMultiSchemaBackfill(t *testing.T, store kv.Storage, tk *testkit.TestKit, sql string) {
+	t.Helper()
+	other := testkit.NewTestKit(t, store)
+	var cancelled atomic.Bool
+	const fp = "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced"
+	testfailpoint.EnableCall(t, fp, func(job *model.Job) {
+		if job.Type != model.ActionMultiSchemaChange {
+			return
+		}
+		for _, sub := range job.MultiSchemaInfo.SubJobs {
+			if sub.Type == model.ActionAddIndex && sub.SchemaState == model.StateWriteReorganization && cancelled.CompareAndSwap(false, true) {
+				assert.True(t, cancelSuccess(other.MustQuery("admin cancel ddl jobs "+strconv.FormatInt(job.ID, 10))))
+			}
+		}
+	})
+	tk.MustGetErrCode(sql, errno.ErrCancelledDDLJob)
+	testfailpoint.Disable(t, fp)
+	require.True(t, cancelled.Load())
+}
+
+func TestMultiSchemaChangeDependencyRollback(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t(a int,b int)")
+	tk.MustExec("insert into t values(1,2),(2,2)")
+	tk.MustGetErrCode("alter table t add c int default 1,add unique index ic(c)", errno.ErrDupEntry)
+	tk.MustGetErrCode("alter table t rename column b to x,add unique index ix(x)", errno.ErrDupEntry)
+	cancelMultiSchemaBackfill(t, store, tk, "alter table t add c int,add index ic(c)")
+	tk.MustQuery("select * from t order by a").Check(testkit.Rows("1 2", "2 2"))
+	tk.MustQuery("show index from t").Check(testkit.Rows())
+	tk.MustExec("admin check table t")
+}
+
+func runMultiSchemaWithDML(t *testing.T, store kv.Storage, tk *testkit.TestKit, sql string) *model.Job {
+	t.Helper()
+	other := testkit.NewTestKit(t, store)
+	other.MustExec("use test")
+	var id atomic.Int64
+	const fp = "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep"
+	testfailpoint.EnableCall(t, fp, func(job *model.Job) {
+		if job.Type != model.ActionMultiSchemaChange {
+			return
+		}
+		id.Store(job.ID)
+		col := "b"
+		if len(other.MustQuery("show columns from t like 'x'").Rows()) != 0 {
+			col = "x"
+		}
+		other.MustExec("insert into t(a," + col + ") values(2,3)")
+		other.MustExec("update t set " + col + "=4 where a=2")
+		other.MustQuery("select a," + col + " from t where " + col + "=4").Check(testkit.Rows("2 4"))
+		other.MustExec("delete from t where a=2")
+	})
+	tk.MustExec(sql)
+	testfailpoint.Disable(t, fp)
+	tk.MustExec("admin check table t")
+	history, err := ddl.GetHistoryJobByID(tk.Session(), id.Load())
+	require.NoError(t, err)
+	require.NotNil(t, history)
+	return history
+}
+
+func TestMultiSchemaChangeDependencyDML(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t(a int,b int)")
+	tk.MustExec("insert into t values(1,2)")
+	tk.MustExec("set tidb_stats_update_during_ddl=1")
+	history := runMultiSchemaWithDML(t, store, tk, "alter table t add c int default 3,add index ic(c,b)")
+	require.EqualValues(t, model.AnalyzeStateDone, history.ReorgMeta.AnalyzeState)
+}
+
+func TestMultiSchemaChangeDependencyMView(t *testing.T) {
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk.MustExec("use test")
+	tk.MustExec("set tidb_mview_enable=on")
+	tk.MustExec("create table t(a int not null,b int not null,index ia(a))")
+	tk.MustExec("create materialized view log on t(a,b)")
+	tk.MustExec("create materialized view mv(a,minb,cnt) refresh fast next now() as select a,min(b),count(1) from t group by a")
+	require.ErrorContains(t, tk.ExecToErr("alter table t add c int,add index ic(c),drop index ia"), "required by materialized view")
+	tk.MustExec("alter table t add c int,add index iac(a,c),drop index ia")
+}
+
+func TestMultiSchemaChangeForeignKeyProjection(t *testing.T) {
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk.MustExec("use test")
+	tk.MustExec("create table parent(id int primary key)")
+	tk.MustExec("create table child(pid int)")
+	tk.MustExec("alter table child add constraint fk foreign key (pid) references parent(id)")
+	tk.MustGetErrCode("insert into child values(1)", errno.ErrNoReferencedRow2)
+	tk.MustExec("alter table child add index other(pid), add column c int")
+	tk.MustGetErrCode("alter table child drop index fk, drop index other", errno.ErrDropIndexNeededInForeignKey)
+	tk.MustExec("alter table child drop index other, add column d int")
+	tk.MustExec("admin check table child")
+}
+
+func TestMultiSchemaChangeMergeBeforeRename(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int, b int)")
+	tk.MustExec("insert into t values (1, 2)")
+	history := runMultiSchemaWithDML(t, store, tk, "alter table t rename column b to x, add index ix(x), add index ia(a)")
+	subs := history.MultiSchemaInfo.SubJobs
+	require.Len(t, subs, 2)
+	require.Equal(t, model.ActionAddIndex, subs[0].Type)
+	require.Equal(t, model.ActionModifyColumn, subs[1].Type)
+	tk.MustQuery("select x from t force index(ia) where a=1").Check(testkit.Rows("2"))
+	tk.MustQuery("select a from t force index(ix) where x=2").Check(testkit.Rows("1"))
 }

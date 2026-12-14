@@ -1794,11 +1794,14 @@ func isAlterTableOnlyExchangePartition(specs []*ast.AlterTableSpec) bool {
 	return len(specs) == 1 && specs[0].Tp == ast.AlterTableExchangePartition
 }
 
-func isAlterTableOnlyAddColumnsAtEnd(specs []*ast.AlterTableSpec) bool {
+func isAlterTableOnlyAddColumnsAtEnd(specs []*ast.AlterTableSpec, allowIndexes bool) bool {
 	if len(specs) == 0 {
 		return false
 	}
 	for _, spec := range specs {
+		if allowIndexes && isAlterTableOnlyIndexOperations([]*ast.AlterTableSpec{spec}) {
+			continue
+		}
 		if spec.Tp != ast.AlterTableAddColumns {
 			return false
 		}
@@ -1952,6 +1955,7 @@ func checkAlterTableMaterializedViewConstraints(
 	is infoschema.InfoSchema,
 	tblInfo *model.TableInfo,
 	specs []*ast.AlterTableSpec,
+	dependent bool,
 	op string,
 ) error {
 	if isAlterTableOnlyExchangePartition(specs) {
@@ -1976,7 +1980,7 @@ func checkAlterTableMaterializedViewConstraints(
 		return err
 	}
 	if tblInfo.MaterializedViewBase != nil && len(tblInfo.MaterializedViewBase.MViewIDs) > 0 {
-		if isAlterTiFlashReplica(specs) || isAlterTableOnlyIndexOperations(specs) || isAlterTableOnlyAddColumnsAtEnd(specs) {
+		if isAlterTiFlashReplica(specs) || isAlterTableOnlyIndexOperations(specs) || isAlterTableOnlyAddColumnsAtEnd(specs, dependent) {
 			return nil
 		}
 		if err := checkAlterTableOnlyNonRenamingModifyOrChangeColumns(specs, op); err != nil {
@@ -2158,8 +2162,21 @@ func (e *executor) alterTable(ctx context.Context, sctx sessionctx.Context, stmt
 	if tb.Meta().IsView() || tb.Meta().IsSequence() {
 		return dbterror.ErrWrongObject.GenWithStackByArgs(ident.Schema, ident.Name, "BASE TABLE")
 	}
+	var planner *mscPlanner
+	if len(validSpecs) > 1 {
+		planner = newMSCPlanner(tb.Meta())
+		if err := planner.bindSpecs(validSpecs); err != nil {
+			return err
+		}
+		if err := planner.buildGraph(); err != nil {
+			return err
+		}
+		if err := planner.checkCapabilities(); err != nil {
+			return err
+		}
+	}
 	if !allowMaterializedViewRelated {
-		if err := checkAlterTableMaterializedViewConstraints(ctx, sctx.GetSessionVars(), is, tb.Meta(), validSpecs, "ALTER TABLE"); err != nil {
+		if err := checkAlterTableMaterializedViewConstraints(ctx, sctx.GetSessionVars(), is, tb.Meta(), validSpecs, planner != nil && len(planner.edges) > 0, "ALTER TABLE"); err != nil {
 			return errors.Trace(err)
 		}
 	}
@@ -2186,17 +2203,7 @@ func (e *executor) alterTable(ctx context.Context, sctx sessionctx.Context, stmt
 		}
 	}
 
-	if len(validSpecs) > 1 {
-		planner := newMSCPlanner(tb.Meta())
-		if err := planner.bindSpecs(validSpecs); err != nil {
-			return err
-		}
-		if err := planner.buildGraph(); err != nil {
-			return err
-		}
-		if err := planner.checkCapabilities(); err != nil {
-			return err
-		}
+	if planner != nil {
 		return planner.compile(ctx, e, sctx, ident)
 	}
 	return e.alterTableSpecs(ctx, sctx, ident, validSpecs, nil)
@@ -2556,9 +2563,7 @@ func (e *executor) submitMultiSchemaChange(ctx sessionctx.Context, ti ast.Ident,
 	if err != nil {
 		return errors.Trace(err)
 	}
-	if planner == nil || len(planner.edges) == 0 {
-		mergeAddIndex(info)
-	}
+	mergeAddIndex(info)
 	return e.DoDDLJob(ctx, job)
 }
 

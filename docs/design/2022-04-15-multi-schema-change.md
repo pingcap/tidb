@@ -203,7 +203,21 @@ ALTER TABLE t DROP COLUMN b, RENAME COLUMN a TO b, ADD INDEX i(b), DROP INDEX i;
 ERROR 1060 (42S21): Duplicate column name 'b'
 ```
 
-TiDB validates the schema changes against a snapshot schema structure retrieved before the execution, regardless of the previous changes in the same DDL statement. This may affect some common use cases. For example, `ALTER TABLE t ADD COLUMN a, ADD INDEX i1(a);` is not supported. However, it is not difficult to support such statements: removing the specific validation is enough. 
+### Planning column dependencies
+
+For a multi-clause `ALTER TABLE`, the DDL executor builds an internal `mscPlanner`. A column keeps its identity across a rename. New objects have negative IDs local to the statement. The planner applies drops and renames to a copy of the table, binds column additions in statement order, then resolves index keys. The projected table supplies the column count, foreign key coverage and materialized view MIN/MAX index checks.
+
+An `AFTER` target must already exist at that point. An index can refer to a column added anywhere in the statement. Both can use the final name of a renamed column.
+
+```sql
+CREATE TABLE t (a INT, b INT);
+ALTER TABLE t ADD INDEX ic(c), ADD COLUMN c INT;
+ALTER TABLE t RENAME COLUMN b TO x, ADD INDEX ix(x), ADD COLUMN f INT AFTER x;
+```
+
+The planner derives a directed graph of ordering constraints. A new column precedes its consumers. Consumers of a renamed column precede the rename because the owner still sees the old name during backfill. The last example adds f after b, builds ix on b, then publishes the rename. The compiler translates names in job arguments without changing the SQL statement. It emits ordinary sub-jobs in topological order, so rollback can use the reverse order. Planning state stays in the submitting server.
+
+Dependent statements support plain columns and secondary indexes, including unique indexes. The capability check rejects dependent plans involving generated columns, checks, MODIFY or CHANGE COLUMN, primary keys, expression indexes, partial indexes, global indexes, hypothetical indexes or columnar indexes. Reusing a released index name remains unsupported. For dependent statements, ready column additions run first and renames run last. The compiler merges secondary index builds at the position of the last build, after all required additions and before any dependent rename. Statements that add foreign keys keep their original index jobs.
 
 ## Future Work
 
