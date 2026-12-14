@@ -214,10 +214,13 @@ pub struct Dispatch<Req: KvRequest> {
     pub(crate) snapshot_replica_read_adjuster: Option<ReplicaReadAdjuster>,
     /// Region route retained so a stale read that meets a lock can rebuild a
     /// direct leader request before its next physical send.
-    pub(crate) region_with_leader: Option<RegionWithLeader>,
+    /// Boxed, as is the selector state: filled only once the request is
+    /// routed, they would otherwise be moved through every builder step
+    /// and into the boxed execution future.
+    pub(crate) region_with_leader: Option<Box<RegionWithLeader>>,
     /// Per-request source selector state. This remains internal so public
     /// replica-read configuration stays stable across independent requests.
-    pub(crate) replica_selector_state: ReplicaSelectorState,
+    pub(crate) replica_selector_state: Box<ReplicaSelectorState>,
     pub(crate) store_health: Option<Arc<crate::locate::StoreHealthStatus>>,
     pub(crate) record_client_side_slow_score: bool,
     /// Physical endpoint classification used by transport-side accounting.
@@ -317,7 +320,7 @@ impl<Req: KvRequest> Dispatch<Req> {
         self.replica_read_config = config;
         // client-go creates a new RegionRequestSender for every reconstructed
         // BatchGet request, including a locked-key-only retry.
-        self.replica_selector_state = ReplicaSelectorState::default();
+        *self.replica_selector_state = ReplicaSelectorState::default();
     }
 }
 
@@ -675,9 +678,12 @@ impl<Req: KvRequest> Dispatch<Req> {
             }
             Err(error) => Err(error),
         };
+        // client-go `sendReqToRegion`'s `rpcDuration := time.Since(start)`,
+        // read once for every account of this send.
+        let rpc_duration = started_at.elapsed();
         if let Some(runtime_stats) = &self.region_request_runtime_stats {
             if let Some(command) = CommandType::from_request_label(self.request.label()) {
-                runtime_stats.record_rpc(command, started_at.elapsed());
+                runtime_stats.record_rpc(command, rpc_duration);
             }
             if let Err(error) = &result {
                 let error = request_error_message(Some(error));
@@ -701,9 +707,9 @@ impl<Req: KvRequest> Dispatch<Req> {
         // its traffic, whether or not the send succeeded.
         let exec_details = self.exec_details();
         if let Some(exec_details) = &exec_details {
-            exec_details.add_wait_kv_response(started_at.elapsed());
+            exec_details.add_wait_kv_response(rpc_duration);
         }
-        self.charge_transaction_details(started_at.elapsed(), &result);
+        self.charge_transaction_details(rpc_duration, &result);
         let network_collector = crate::traffic::NetworkCollector {
             stale_read: self.network_stale_read || self.replica_read_config.stale_read,
             access_location: self.resource_control_access_location,
@@ -764,7 +770,7 @@ impl<Req: KvRequest> Dispatch<Req> {
         if crate::trace::is_category_enabled(crate::trace::Category::KvRequest) {
             let mut fields = vec![
                 crate::trace::TraceField::new("cmd", request_command_name(request.label())),
-                crate::trace::TraceField::new("latency", started_at.elapsed()),
+                crate::trace::TraceField::new("latency", rpc_duration),
                 crate::trace::TraceField::new("success", result.is_ok()),
             ];
             if let Err(error) = &result {
@@ -812,7 +818,7 @@ impl<Req: KvRequest> Dispatch<Req> {
         }
         if self.record_client_side_slow_score {
             if let Some(health_status) = &self.store_health {
-                health_status.record_client_side_latency(started_at.elapsed());
+                health_status.record_client_side_latency(rpc_duration);
             }
         }
         let result = stats.done(result);
@@ -856,7 +862,7 @@ fn request_command_name(label: &str) -> String {
 fn request_route_trace_fields<Req: KvRequest>(
     dispatch: &Dispatch<Req>,
 ) -> Vec<crate::trace::TraceField> {
-    let region = dispatch.region_with_leader.as_ref();
+    let region = dispatch.region_with_leader.as_deref();
     let region_id = region.map(RegionWithLeader::ver_id).unwrap_or_default();
     let store_addr = if dispatch.forwarded_host.is_empty() {
         dispatch.target.clone()
@@ -1925,7 +1931,9 @@ where
         permits: Option<&Semaphore>,
     ) -> SendReqOutcome<<Self as Plan>::Result> {
         loop {
-            match Self::send_req_once(&pd_client, plan, region, backoff, permits).await {
+            // Boxed: its state (about 4 KiB) would otherwise be part of, and
+            // copied with, every future that awaits this handler.
+            match Box::pin(Self::send_req_once(&pd_client, plan, region, backoff, permits)).await {
                 ControlFlow::Continue(retry_region) => region = retry_region,
                 ControlFlow::Break(outcome) => return outcome,
             }

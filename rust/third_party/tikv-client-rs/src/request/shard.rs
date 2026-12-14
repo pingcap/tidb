@@ -610,7 +610,7 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
     }
 
     fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
-        self.region_with_leader = Some(store.region_with_leader.clone());
+        self.region_with_leader = Some(Box::new(store.region_with_leader.clone()));
         self.kv_client = Some(store.client.clone());
         self.target = store.target.clone();
         self.forwarded_host = store.forwarded_host.clone();
@@ -682,11 +682,11 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
     }
 
     fn replica_selector_state(&self) -> ReplicaSelectorState {
-        self.replica_selector_state.clone()
+        (*self.replica_selector_state).clone()
     }
 
     fn reset_replica_selector_state(&mut self) {
-        self.replica_selector_state = ReplicaSelectorState::default();
+        *self.replica_selector_state = ReplicaSelectorState::default();
     }
 
     fn region_request_runtime_stats(&self) -> Option<Arc<crate::RegionRequestRuntimeStats>> {
@@ -825,7 +825,7 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
     }
 
     fn lock_retry_region(&self) -> Option<RegionWithLeader> {
-        self.region_with_leader.clone()
+        self.region_with_leader.as_deref().cloned()
     }
 
     fn retry_only_lock_keys(&mut self, locks: &[crate::proto::kvrpcpb::LockInfo]) -> bool {
@@ -1366,7 +1366,7 @@ mod test {
             snapshot_replica_read_base_config: None,
             snapshot_replica_read_adjuster: None,
             region_with_leader: None,
-            replica_selector_state: ReplicaSelectorState::default(),
+            replica_selector_state: Box::default(),
             store_health: None,
             record_client_side_slow_score: false,
             physical_endpoint_type: crate::store::EndpointType::TiKv,
@@ -1428,7 +1428,7 @@ mod test {
             snapshot_replica_read_base_config: None,
             snapshot_replica_read_adjuster: None,
             region_with_leader: None,
-            replica_selector_state: ReplicaSelectorState::default(),
+            replica_selector_state: Box::default(),
             store_health: None,
             record_client_side_slow_score: false,
             physical_endpoint_type: crate::store::EndpointType::TiKv,
@@ -1503,7 +1503,7 @@ mod test {
             snapshot_replica_read_base_config: None,
             snapshot_replica_read_adjuster: None,
             region_with_leader: None,
-            replica_selector_state: ReplicaSelectorState::default(),
+            replica_selector_state: Box::default(),
             store_health: None,
             record_client_side_slow_score: false,
             physical_endpoint_type: crate::store::EndpointType::TiKv,
@@ -1575,7 +1575,7 @@ mod test {
             snapshot_replica_read_base_config: None,
             snapshot_replica_read_adjuster: None,
             region_with_leader: None,
-            replica_selector_state: ReplicaSelectorState::default(),
+            replica_selector_state: Box::default(),
             store_health: None,
             record_client_side_slow_score: false,
             physical_endpoint_type: crate::store::EndpointType::TiKv,

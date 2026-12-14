@@ -1195,6 +1195,45 @@ mod tests {
         assert_eq!(requests[0], requests[1]);
     }
 
+    /// The client's own cost of one autocommit point Get (a fresh snapshot
+    /// at MaxTS with its RU details) against an in-process store, in ns.
+    /// `cargo test --release --lib bench_snapshot_get -- --ignored --nocapture`
+    /// (`BENCH_ROUNDS` rounds of 50k).
+    #[test]
+    #[ignore]
+    fn bench_snapshot_get() {
+        let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |_request: &dyn Any| {
+                Ok(Box::new(kvrpcpb::GetResponse { value: b"value".to_vec(), ..Default::default() }) as Box<dyn Any>)
+            },
+        )));
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let run = |n: usize| {
+            let started = std::time::Instant::now();
+            for _ in 0..n {
+                let snapshot = KvSnapshot::new(
+                    Timestamp::from_version(u64::MAX),
+                    Arc::clone(&pd_client),
+                    Keyspace::Disable,
+                    None,
+                    ResolveLocksContext::default(),
+                    None,
+                    None,
+                );
+                snapshot.set_ru_details(Arc::new(crate::RuDetails::new()));
+                snapshot.set_exec_details(Arc::new(crate::util::ExecDetails::default()));
+                let value = runtime.block_on(snapshot.get(b"key".to_vec())).unwrap();
+                assert!(value.is_some());
+            }
+            started.elapsed().as_nanos() as f64 / n as f64
+        };
+        run(20_000);
+        let rounds: usize = std::env::var("BENCH_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(7);
+        let mut samples: Vec<f64> = (0..rounds).map(|_| run(50_000)).collect();
+        samples.sort_by(f64::total_cmp);
+        eprintln!("bench_snapshot_get: median {:.0} ns, min {:.0} ns", samples[samples.len() / 2], samples[0]);
+    }
+
     /// client-go's `KVTxn.Get` reads through its `KVSnapshot`: a snapshot
     /// read sends the request a transaction's read at the same version and
     /// settings sends.

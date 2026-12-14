@@ -1359,7 +1359,8 @@ impl<PdC: PdClient> PointGet<PdC> {
         } else {
             String::new()
         };
-        let plan = plan_with_keyspace_name(
+        // Configured in place: each by-value builder step moves the plan.
+        let mut plan = plan_with_keyspace_name(
             rpc,
             keyspace,
             keyspace_name,
@@ -1369,21 +1370,21 @@ impl<PdC: PdClient> PointGet<PdC> {
             ru_details.cloned(),
             replica_read_config,
             request,
-        )
-        .request_source(request_source.to_owned())
-        .priority(priority)
-        .not_fill_cache(not_fill_cache)
-        .isolation_level(isolation_level)
-        .task_id(task_id)
-        .resource_group_tag(resource_group_tag)
-        .snapshot_read_timeout(read_timeout, SNAPSHOT_READ_TIMEOUT_SHORT)
-        .validate_read_timestamp(
+        );
+        plan.set_request_source(request_source.to_owned());
+        plan.set_priority(priority);
+        plan.set_not_fill_cache(not_fill_cache);
+        plan.set_isolation_level(isolation_level);
+        plan.set_task_id(task_id);
+        plan.set_resource_group_tag(resource_group_tag);
+        plan.set_snapshot_read_timeout(read_timeout, SNAPSHOT_READ_TIMEOUT_SHORT);
+        plan.set_validate_read_timestamp(
             read_timestamp_validator.cloned(),
             snapshot_version,
             stale_read,
             txn_scope,
-        )
-        .resolve_lock_for_read(
+        );
+        let mut plan = plan.resolve_lock_for_read(
             timestamp.clone(),
             lock_backoff.clone(),
             keyspace,
@@ -1391,15 +1392,16 @@ impl<PdC: PdClient> PointGet<PdC> {
             lock_resolver_context.clone(),
             runtime_stats.cloned(),
             variables.clone(),
-        )
-        .force_lite_lock_resolution()
-        .max_timestamp_point_get(snapshot_version == u64::MAX)
-        .retry_multi_region_with_snapshot_stats(
-            DEFAULT_REGION_BACKOFF,
-            runtime_stats.cloned(),
-            variables.clone(),
-        )
-        .plan();
+        );
+        plan.set_force_lite_lock_resolution();
+        plan.set_max_timestamp_point_get(snapshot_version == u64::MAX);
+        let plan = plan
+            .retry_multi_region_with_snapshot_stats(
+                DEFAULT_REGION_BACKOFF,
+                runtime_stats.cloned(),
+                variables.clone(),
+            )
+            .plan();
         let send_fut: std::pin::Pin<
             Box<dyn Future<Output = Result<Vec<Result<kvrpcpb::GetResponse>>>> + Send>,
         > = Box::pin(plan.execute_once());
@@ -1432,7 +1434,8 @@ impl<PdC: PdClient> PointGet<PdC> {
             SnapshotRequestType::Get,
         );
         let stale_read = self.replica_read_config.stale_read;
-        let plan = plan_with_keyspace_name(
+        // Configured in place: each by-value builder step moves the plan.
+        let mut plan = plan_with_keyspace_name(
             self.rpc,
             self.keyspace,
             self.keyspace_name.as_deref(),
@@ -1442,21 +1445,21 @@ impl<PdC: PdClient> PointGet<PdC> {
             self.ru_details,
             self.replica_read_config,
             request,
-        )
-        .request_source(self.request_source)
-        .priority(self.priority)
-        .not_fill_cache(self.not_fill_cache)
-        .isolation_level(self.isolation_level)
-        .task_id(self.task_id)
-        .resource_group_tag(resource_group_tag)
-        .snapshot_read_timeout(self.read_timeout, SNAPSHOT_READ_TIMEOUT_SHORT)
-        .validate_read_timestamp(
+        );
+        plan.set_request_source(self.request_source);
+        plan.set_priority(self.priority);
+        plan.set_not_fill_cache(self.not_fill_cache);
+        plan.set_isolation_level(self.isolation_level);
+        plan.set_task_id(self.task_id);
+        plan.set_resource_group_tag(resource_group_tag);
+        plan.set_snapshot_read_timeout(self.read_timeout, SNAPSHOT_READ_TIMEOUT_SHORT);
+        plan.set_validate_read_timestamp(
             self.read_timestamp_validator,
             snapshot_version,
             stale_read,
             self.read_replica_scope,
-        )
-        .resolve_lock_for_read(
+        );
+        let mut plan = plan.resolve_lock_for_read(
             self.timestamp,
             self.lock_backoff,
             self.keyspace,
@@ -1464,15 +1467,16 @@ impl<PdC: PdClient> PointGet<PdC> {
             self.lock_resolver_context,
             self.runtime_stats.clone(),
             self.variables.clone(),
-        )
-        .force_lite_lock_resolution()
-        .max_timestamp_point_get(snapshot_version == u64::MAX)
-        .retry_multi_region_with_snapshot_stats(
-            DEFAULT_REGION_BACKOFF,
-            self.runtime_stats,
-            self.variables,
-        )
-        .plan();
+        );
+        plan.set_force_lite_lock_resolution();
+        plan.set_max_timestamp_point_get(snapshot_version == u64::MAX);
+        let plan = plan
+            .retry_multi_region_with_snapshot_stats(
+                DEFAULT_REGION_BACKOFF,
+                self.runtime_stats,
+                self.variables,
+            )
+            .plan();
         Box::pin(plan.execute_once())
     }
 }
@@ -6978,13 +6982,14 @@ fn plan_with_keyspace_name<PdC: PdClient, Req: KvRequest>(
     replica_read_config: ReplicaReadConfig,
     request: Req,
 ) -> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
-    PlanBuilder::new(rpc, keyspace, request)
-        .keyspace_name_option(keyspace_name)
-        .rpc_interceptor_option(rpc_interceptor)
-        .resource_group_option(resource_group_name)
-        .resource_control_option(resource_control)
-        .ru_details_option(ru_details)
-        .replica_read(replica_read_config)
+    let mut builder = PlanBuilder::new(rpc, keyspace, request);
+    builder.set_keyspace_name_option(keyspace_name);
+    builder.set_rpc_interceptor_option(rpc_interceptor);
+    builder.set_resource_group_option(resource_group_name);
+    builder.set_resource_control_option(resource_control);
+    builder.set_ru_details_option(ru_details);
+    builder.set_replica_read(replica_read_config);
+    builder
 }
 
 impl<PdC: PdClient> std::fmt::Display for Transaction<PdC> {

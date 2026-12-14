@@ -91,7 +91,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
                 snapshot_replica_read_base_config: None,
                 snapshot_replica_read_adjuster: None,
                 region_with_leader: None,
-                replica_selector_state: crate::locate::ReplicaSelectorState::default(),
+                replica_selector_state: Box::default(),
                 store_health: None,
                 record_client_side_slow_score: false,
                 physical_endpoint_type: crate::store::EndpointType::TiKv,
@@ -130,8 +130,14 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
 
     /// Set the TiKV command priority carried by every shard and retry of this request.
     pub fn priority(mut self, priority: Priority) -> Self {
-        self.plan.request.set_priority_value(priority.to_pb());
+        self.set_priority(priority);
         self
+    }
+
+    /// In place [`Self::priority`]: a builder configured in place is not
+    /// moved (its plan is about a kilobyte) at every step.
+    pub(crate) fn set_priority(&mut self, priority: Priority) {
+        self.plan.request.set_priority_value(priority.to_pb());
     }
 
     /// Recompute request fields whose source semantics are tied to the exact
@@ -160,49 +166,82 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
     /// Set TiKV's cache-fill behavior carried by every shard and retry of
     /// this request.
     pub fn not_fill_cache(mut self, not_fill_cache: bool) -> Self {
-        self.plan.request.set_not_fill_cache(not_fill_cache);
+        self.set_not_fill_cache(not_fill_cache);
         self
+    }
+
+    /// In place [`Self::not_fill_cache`]: a builder configured in place is not
+    /// moved (its plan is about a kilobyte) at every step.
+    pub(crate) fn set_not_fill_cache(&mut self, not_fill_cache: bool) {
+        self.plan.request.set_not_fill_cache(not_fill_cache);
     }
 
     /// Set TiKV's isolation level carried by every shard and retry of this
     /// request.
-    pub fn isolation_level(
-        mut self,
-        isolation_level: crate::proto::kvrpcpb::IsolationLevel,
-    ) -> Self {
-        self.plan.request.set_isolation_level(isolation_level);
+    pub fn isolation_level(mut self, isolation_level: crate::proto::kvrpcpb::IsolationLevel) -> Self {
+        self.set_isolation_level(isolation_level);
         self
+    }
+
+    /// In place [`Self::isolation_level`]: a builder configured in place is not
+    /// moved (its plan is about a kilobyte) at every step.
+    pub(crate) fn set_isolation_level(&mut self, isolation_level: crate::proto::kvrpcpb::IsolationLevel) {
+        self.plan.request.set_isolation_level(isolation_level);
     }
 
     /// Set TiKV's scheduling task ID carried by every shard and retry of this
     /// request.
     pub fn task_id(mut self, task_id: u64) -> Self {
-        self.plan.request.set_task_id(task_id);
+        self.set_task_id(task_id);
         self
+    }
+
+    /// In place [`Self::task_id`]: a builder configured in place is not
+    /// moved (its plan is about a kilobyte) at every step.
+    pub(crate) fn set_task_id(&mut self, task_id: u64) {
+        self.plan.request.set_task_id(task_id);
     }
 
     /// Set the source resource-group tag carried by every shard and retry.
     /// `None` deliberately leaves the protobuf default untouched.
     pub fn resource_group_tag(mut self, resource_group_tag: Option<Vec<u8>>) -> Self {
+        self.set_resource_group_tag(resource_group_tag);
+        self
+    }
+
+    /// In place [`Self::resource_group_tag`]: a builder configured in place is not
+    /// moved (its plan is about a kilobyte) at every step.
+    pub(crate) fn set_resource_group_tag(&mut self, resource_group_tag: Option<Vec<u8>>) {
         if let Some(resource_group_tag) = resource_group_tag {
             self.plan.request.set_resource_group_tag(resource_group_tag);
         }
-        self
     }
 
     /// Set client-go's request-source attribution on every shard and retry.
     pub fn request_source(mut self, request_source: impl Into<String>) -> Self {
-        self.plan.request.set_request_source(request_source.into());
+        self.set_request_source(request_source);
         self
+    }
+
+    /// In place [`Self::request_source`]: a builder configured in place is not
+    /// moved (its plan is about a kilobyte) at every step.
+    pub(crate) fn set_request_source(&mut self, request_source: impl Into<String>) {
+        self.plan.request.set_request_source(request_source.into());
     }
 
     /// Select replicas for this read using client-go's region selector. The
     /// setting is retained through shard and retry clones; leader is default.
     pub fn replica_read(mut self, config: ReplicaReadConfig) -> Self {
+        self.set_replica_read(config);
+        self
+    }
+
+    /// In place [`Self::replica_read`]: a builder configured in place is not
+    /// moved (its plan is about a kilobyte) at every step.
+    pub(crate) fn set_replica_read(&mut self, config: ReplicaReadConfig) {
         let config = config.for_source_build();
         self.plan.network_stale_read = config.stale_read;
         self.plan.replica_read_config = config;
-        self
     }
 
     /// Apply client-go's snapshot BatchGet replica adjustment after each
@@ -245,28 +284,39 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
     /// Configure a source snapshot's initial and retry deadlines. The source
     /// uses an optional `SetKVReadTimeout` override only for the initial Get
     /// or BatchGet send; every resend returns to `retry_timeout`.
-    pub(crate) fn snapshot_read_timeout(
-        mut self,
-        timeout: Option<Duration>,
-        retry_timeout: Duration,
-    ) -> Self {
+    pub(crate) fn snapshot_read_timeout(mut self, timeout: Option<Duration>,
+        retry_timeout: Duration) -> Self {
+        self.set_snapshot_read_timeout(timeout, retry_timeout);
+        self
+    }
+
+    /// In place [`Self::snapshot_read_timeout`]: a builder configured in place is not
+    /// moved (its plan is about a kilobyte) at every step.
+    pub(crate) fn set_snapshot_read_timeout(&mut self, timeout: Option<Duration>,
+        retry_timeout: Duration) {
         let timeout = timeout.unwrap_or(retry_timeout);
         let duration_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
         self.plan.request.set_max_execution_duration_ms(duration_ms);
         self.plan.request_timeout = Some(timeout);
         self.plan.retry_request_timeout = Some(retry_timeout);
-        self
     }
 
     /// Validate every physical snapshot read timestamp before dispatch.
     /// `None` preserves the behavior of manually constructed plans.
-    pub(crate) fn validate_read_timestamp(
-        mut self,
-        validator: Option<Arc<dyn crate::oracle::ReadTimestampValidator>>,
+    pub(crate) fn validate_read_timestamp(mut self, validator: Option<Arc<dyn crate::oracle::ReadTimestampValidator>>,
         read_timestamp: u64,
         stale_read: bool,
-        txn_scope: String,
-    ) -> Self {
+        txn_scope: String) -> Self {
+        self.set_validate_read_timestamp(validator, read_timestamp, stale_read, txn_scope);
+        self
+    }
+
+    /// In place [`Self::validate_read_timestamp`]: a builder configured in place is not
+    /// moved (its plan is about a kilobyte) at every step.
+    pub(crate) fn set_validate_read_timestamp(&mut self, validator: Option<Arc<dyn crate::oracle::ReadTimestampValidator>>,
+        read_timestamp: u64,
+        stale_read: bool,
+        txn_scope: String) {
         self.plan.read_timestamp_validation =
             validator.map(|validator| crate::request::plan::ReadTimestampValidation {
                 validator,
@@ -274,7 +324,6 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
                 stale_read,
                 option: crate::oracle::OracleOption { txn_scope },
             });
-        self
     }
 
     /// Check source snapshot visibility after a successful physical response.
@@ -306,11 +355,24 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
 
     /// Set the API V2 keyspace name carried by every clone and shard of this request.
     pub fn keyspace_name(mut self, keyspace_name: impl AsRef<str>) -> Self {
+        self.set_keyspace_name(keyspace_name);
+        self
+    }
+
+    /// In place [`Self::keyspace_name`]: a builder configured in place is not
+    /// moved (its plan is about a kilobyte) at every step.
+    /// In place [`Self::keyspace_name_option`].
+    pub(crate) fn set_keyspace_name_option(&mut self, keyspace_name: Option<&str>) {
+        if let Some(value) = keyspace_name {
+            self.set_keyspace_name(value);
+        }
+    }
+
+    pub(crate) fn set_keyspace_name(&mut self, keyspace_name: impl AsRef<str>) {
         self.plan
             .request
             .set_keyspace_name(Some(keyspace_name.as_ref()));
         self.keyspace_name = Some(keyspace_name.as_ref().to_owned());
-        self
     }
 
     /// Set an API V2 keyspace name when the client was constructed for a
@@ -326,20 +388,46 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
     /// Attach a transaction RPC interceptor to every physical dispatch produced
     /// by this request, including shards and retry clones.
     pub fn rpc_interceptor(mut self, interceptor: RpcInterceptorChain) -> Self {
+        self.set_rpc_interceptor(interceptor);
+        self
+    }
+
+    /// In place [`Self::rpc_interceptor`]: a builder configured in place is not
+    /// moved (its plan is about a kilobyte) at every step.
+    /// In place [`Self::rpc_interceptor_option`].
+    pub(crate) fn set_rpc_interceptor_option(&mut self, interceptor: Option<RpcInterceptorChain>) {
+        if let Some(value) = interceptor {
+            self.set_rpc_interceptor(value);
+        }
+    }
+
+    pub(crate) fn set_rpc_interceptor(&mut self, interceptor: RpcInterceptorChain) {
         self.plan.interceptor = Some(interceptor.clone());
         self.rpc_interceptor = Some(interceptor);
-        self
     }
 
     /// Assign this request and all of its physical shard/retry clones to a
     /// resource group. Admission only becomes active when a controller is
     /// attached with [`Self::resource_control`].
     pub fn resource_group(mut self, resource_group_name: impl AsRef<str>) -> Self {
+        self.set_resource_group(resource_group_name);
+        self
+    }
+
+    /// In place [`Self::resource_group`]: a builder configured in place is not
+    /// moved (its plan is about a kilobyte) at every step.
+    /// In place [`Self::resource_group_option`].
+    pub(crate) fn set_resource_group_option(&mut self, resource_group_name: Option<&str>) {
+        if let Some(value) = resource_group_name {
+            self.set_resource_group(value);
+        }
+    }
+
+    pub(crate) fn set_resource_group(&mut self, resource_group_name: impl AsRef<str>) {
         self.plan
             .request
             .set_resource_group_name(resource_group_name.as_ref());
         self.resource_group_name = Some(resource_group_name.as_ref().to_owned());
-        self
     }
 
     /// Attach a PD resource-group controller to every physical TiKV RPC.
@@ -347,9 +435,22 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
     /// The controller runs before normal RPC interceptors, fills TiKV's
     /// penalty and fallback priority, and settles only non-error responses.
     pub fn resource_control(mut self, controller: ResourceGroupControllerHandle) -> Self {
+        self.set_resource_control(controller);
+        self
+    }
+
+    /// In place [`Self::resource_control`]: a builder configured in place is not
+    /// moved (its plan is about a kilobyte) at every step.
+    /// In place [`Self::resource_control_option`].
+    pub(crate) fn set_resource_control_option(&mut self, controller: Option<ResourceGroupControllerHandle>) {
+        if let Some(value) = controller {
+            self.set_resource_control(value);
+        }
+    }
+
+    pub(crate) fn set_resource_control(&mut self, controller: ResourceGroupControllerHandle) {
         self.plan.resource_control = Some(controller.clone());
         self.resource_control = Some(controller);
-        self
     }
 
     /// Attach the optional source `tikvrpc.Request.PredictedReadBytes` hint.
@@ -362,9 +463,22 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
     /// Attach source-compatible resource-unit accounting to every physical
     /// dispatch produced by this plan.
     pub fn ru_details(mut self, ru_details: Arc<crate::RuDetails>) -> Self {
+        self.set_ru_details(ru_details);
+        self
+    }
+
+    /// In place [`Self::ru_details`]: a builder configured in place is not
+    /// moved (its plan is about a kilobyte) at every step.
+    /// In place [`Self::ru_details_option`].
+    pub(crate) fn set_ru_details_option(&mut self, ru_details: Option<Arc<crate::RuDetails>>) {
+        if let Some(value) = ru_details {
+            self.set_ru_details(value);
+        }
+    }
+
+    pub(crate) fn set_ru_details(&mut self, ru_details: Arc<crate::RuDetails>) {
         self.plan.ru_details = Some(ru_details.clone());
         self.ru_details = Some(ru_details);
-        self
     }
 
     pub(crate) fn rpc_interceptor_option(self, interceptor: Option<RpcInterceptorChain>) -> Self {
@@ -791,15 +905,27 @@ where
 
     /// Apply client-go's latest-version autocommit point-get lock rule.
     pub(crate) fn max_timestamp_point_get(mut self, enabled: bool) -> Self {
-        self.plan.max_timestamp_point_get = enabled;
+        self.set_max_timestamp_point_get(enabled);
         self
+    }
+
+    /// In place [`Self::max_timestamp_point_get`]: a builder configured in place is not
+    /// moved (its plan is about a kilobyte) at every step.
+    pub(crate) fn set_max_timestamp_point_get(&mut self, enabled: bool) {
+        self.plan.max_timestamp_point_get = enabled;
     }
 
     /// Point Get uses client-go's explicit `resolveLite=true` behavior even
     /// when the lock advertises a transaction size above the global threshold.
     pub(crate) fn force_lite_lock_resolution(mut self) -> Self {
-        self.plan.resolve_locks_context.force_lite = true;
+        self.set_force_lite_lock_resolution();
         self
+    }
+
+    /// In place [`Self::force_lite_lock_resolution`]: a builder configured in place is not
+    /// moved (its plan is about a kilobyte) at every step.
+    pub(crate) fn set_force_lite_lock_resolution(&mut self) {
+        self.plan.resolve_locks_context.force_lite = true;
     }
 
     /// Apply client-go's prewrite-only lock policy before generic resolution.
