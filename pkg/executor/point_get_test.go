@@ -18,15 +18,23 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/ddl/placement"
 	"github.com/pingcap/tidb/pkg/domain"
+	"github.com/pingcap/tidb/pkg/errno"
+	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/expression"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/terror"
+	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	storeerr "github.com/pingcap/tidb/pkg/store/driver/error"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/testkit"
@@ -403,6 +411,308 @@ func TestPointGetPartitionedReuseAndTableDualPlanCacheOff(t *testing.T) {
 	tk.MustQuery("execute s using @a").Check(testkit.Rows("5 50"))
 }
 
+func TestPointGetPartitionedReuseStateRefresh(t *testing.T) {
+	oldConf := *config.GetGlobalConfig()
+	defer config.StoreGlobalConfig(&oldConf)
+	oldLocalTxn := vardef.EnableLocalTxn.Load()
+	defer vardef.EnableLocalTxn.Store(oldLocalTxn)
+	defer variable.SetEnableAdaptiveReplicaRead(false)
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec(`create placement policy p_bj leader_constraints="[+zone=bj]"`)
+	tk.MustExec(`create table t_pg_refresh (id int primary key, v int) partition by range (id) (
+		partition p0 values less than (10) placement policy=p_bj,
+		partition p1 values less than (20)
+	)`)
+	tk.MustExec("insert into t_pg_refresh values (5, 50), (15, 150)")
+
+	stmtID, _, _, err := tk.Session().PrepareStmt("select id, v from t_pg_refresh where id = ?")
+	require.NoError(t, err)
+	psStmt := tk.Session().GetSessionVars().PreparedStmts[stmtID].(*plannercore.PlanCacheStmt)
+
+	execPrepared := func(id int) [][]any {
+		ctx := context.Background()
+		rs, execErr := tk.Session().ExecutePreparedStmt(ctx, stmtID, expression.Args2Expressions4Test(id))
+		require.NoError(t, execErr)
+		rows, readErr := session.ResultSetToStringSlice(ctx, tk.Session(), rs)
+		require.NoError(t, rs.Close())
+		require.NoError(t, readErr)
+		out := make([][]any, len(rows))
+		for i := range rows {
+			out[i] = make([]any, len(rows[i]))
+			for j := range rows[i] {
+				out[i][j] = rows[i][j]
+			}
+		}
+		return out
+	}
+
+	// 1. Initial execution populates PsStmt.PointGet.Executor and marks StmtCtx.IsTiKV.
+	rows := execPrepared(15)
+	require.Len(t, rows, 1)
+	require.True(t, tk.Session().GetSessionVars().StmtCtx.IsTiKV.Load())
+	firstExec, ok := psStmt.PointGet.Executor.(*executor.PointGetExecutor)
+	require.True(t, ok)
+	require.NotNil(t, firstExec)
+	st := executor.InspectPointGetExecutorForTest(firstExec)
+	require.Equal(t, kv.GlobalTxnScope, st.TxnScope)
+	require.Equal(t, kv.GlobalTxnScope, st.ReadReplicaScope)
+	require.Equal(t, kv.ReplicaReadLeader, st.SnapReplicaRead)
+	require.Equal(t, time.Second, st.SnapLoadBasedThreshold)
+	require.False(t, st.HasMatchStoreLabels)
+	require.False(t, st.HasReplicaReadAdjuster)
+
+	// 2. Reused execution on another partition (both hit and miss) keeps IsTiKV=true and reuses the same executor.
+	rows = execPrepared(5)
+	require.Len(t, rows, 1)
+	require.True(t, tk.Session().GetSessionVars().StmtCtx.IsTiKV.Load())
+	require.Same(t, firstExec, psStmt.PointGet.Executor)
+
+	rows = execPrepared(6)
+	require.Empty(t, rows)
+	require.True(t, tk.Session().GetSessionVars().StmtCtx.IsTiKV.Load())
+	require.Same(t, firstExec, psStmt.PointGet.Executor)
+
+	// 3. Out-of-range partition pruning returns TableDual without touching TiKV (IsTiKV=false) while preserving cached executor.
+	rows = execPrepared(999)
+	require.Empty(t, rows)
+	require.False(t, tk.Session().GetSessionVars().StmtCtx.IsTiKV.Load())
+	require.Same(t, firstExec, psStmt.PointGet.Executor)
+
+	// 4. Follower read + load-based threshold refresh on reuse.
+	tk.MustExec("set @@tidb_replica_read = 'follower'")
+	tk.MustExec("set @@tidb_load_based_replica_read_threshold = '50ms'")
+	rows = execPrepared(15)
+	require.Len(t, rows, 1)
+	require.True(t, tk.Session().GetSessionVars().StmtCtx.IsTiKV.Load())
+	require.Same(t, firstExec, psStmt.PointGet.Executor)
+	st = executor.InspectPointGetExecutorForTest(firstExec)
+	require.Equal(t, kv.ReplicaReadFollower, st.SnapReplicaRead)
+	require.Equal(t, 50*time.Millisecond, st.SnapLoadBasedThreshold)
+	require.False(t, st.HasMatchStoreLabels)
+	require.False(t, st.HasReplicaReadAdjuster)
+
+	// 5. Configure DC label "sh" -> "bj" -> "sh" and switch to closest-replicas & closest-adaptive; verify scope and adjuster refresh.
+	shConf := *config.GetGlobalConfig()
+	shConf.Labels = map[string]string{placement.DCLabelKey: "sh"}
+	config.StoreGlobalConfig(&shConf)
+	variable.SetEnableAdaptiveReplicaRead(true)
+	tk.MustExec("set @@tidb_replica_read = 'closest-replicas'")
+	rows = execPrepared(15)
+	require.Len(t, rows, 1)
+	st = executor.InspectPointGetExecutorForTest(firstExec)
+	require.Equal(t, "sh", st.ReadReplicaScope)
+	require.Equal(t, kv.ReplicaReadClosest, st.SnapReplicaRead)
+	require.True(t, st.HasMatchStoreLabels)
+	require.False(t, st.HasReplicaReadAdjuster)
+
+	bjConf := *config.GetGlobalConfig()
+	bjConf.Labels = map[string]string{placement.DCLabelKey: "bj"}
+	config.StoreGlobalConfig(&bjConf)
+	rows = execPrepared(15)
+	require.Len(t, rows, 1)
+	st = executor.InspectPointGetExecutorForTest(firstExec)
+	require.Equal(t, "bj", st.ReadReplicaScope)
+	require.Equal(t, kv.ReplicaReadClosest, st.SnapReplicaRead)
+	require.True(t, st.HasMatchStoreLabels)
+	config.StoreGlobalConfig(&shConf)
+
+	tk.MustExec("set @@tidb_replica_read = 'closest-adaptive'")
+	rows = execPrepared(15)
+	require.Len(t, rows, 1)
+	st = executor.InspectPointGetExecutorForTest(firstExec)
+	require.Equal(t, kv.GlobalReplicaScope, st.ReadReplicaScope)
+	require.Equal(t, kv.ReplicaReadClosestAdaptive, st.SnapReplicaRead)
+	require.False(t, st.HasMatchStoreLabels)
+	require.True(t, st.HasReplicaReadAdjuster)
+
+	// 6. Placement policy txn_scope validation on reused PointGetExecutor.
+	vardef.EnableLocalTxn.Store(true)
+	tk.Session().GetSessionVars().TxnScope = kv.NewLocalTxnScopeVar("sh")
+	// Partition p1 has no conflicting leader DC constraint, so local ("sh") txn_scope succeeds.
+	rows = execPrepared(15)
+	require.Len(t, rows, 1)
+	st = executor.InspectPointGetExecutorForTest(firstExec)
+	require.Equal(t, "sh", st.TxnScope)
+	// Partition p0 requires primary_region="bj", so reused PointGetExecutor must reject local ("sh") txn_scope.
+	_, err = tk.Session().ExecutePreparedStmt(context.Background(), stmtID, expression.Args2Expressions4Test(5))
+	require.Error(t, err)
+	terr, ok := errors.Cause(err).(*terror.Error)
+	require.True(t, ok)
+	require.Equal(t, errors.ErrCode(errno.ErrPlacementPolicyCheck), terr.Code())
+	require.ErrorContains(t, err, "can not be read by sh txn_scope")
+
+	// 7. Reset back to leader, 0s threshold, and global scope; verify typed-nil cleanup does not panic and clears flags.
+	config.StoreGlobalConfig(&oldConf)
+	vardef.EnableLocalTxn.Store(oldLocalTxn)
+	tk.Session().GetSessionVars().TxnScope = kv.NewGlobalTxnScopeVar()
+	tk.MustExec("set @@tidb_replica_read = 'leader'")
+	tk.MustExec("set @@tidb_load_based_replica_read_threshold = '0s'")
+	rows = execPrepared(5)
+	require.Len(t, rows, 1)
+	require.Same(t, firstExec, psStmt.PointGet.Executor)
+	st = executor.InspectPointGetExecutorForTest(firstExec)
+	require.Equal(t, kv.GlobalTxnScope, st.TxnScope)
+	require.Equal(t, kv.ReplicaReadLeader, st.SnapReplicaRead)
+	require.Zero(t, st.SnapLoadBasedThreshold)
+	require.False(t, st.HasMatchStoreLabels)
+	require.False(t, st.HasReplicaReadAdjuster)
+}
+
+func TestKeyPartitionDecimalAndNegativeZeroUpdatePointGet(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+
+	// Case 1: Table.UpdateRecord with untouched DECIMAL differing only in scale (1.0 vs 1.00).
+	// Datum.Compare(1.0, 1.00) == 0 (touched[0] == false), while KEY(d) CRC32("1.0")%16 != CRC32("1.00")%16.
+	tk.MustExec("create table t_key_dec (d decimal(10, 2) not null, v int, unique key uk(d)) partition by key(d) partitions 16")
+	tbl := external.GetTableByName(t, tk, "test", "t_key_dec")
+	tk.MustExec("begin")
+	txn, err := tk.Session().Txn(true)
+	require.NoError(t, err)
+	dec1 := types.NewDecFromStringForTest("1.0")
+	dec2 := types.NewDecFromStringForTest("1.00")
+	oldDecDatum := types.NewDecimalDatum(dec1)
+	oldDecDatum.SetLength(10)
+	oldDecDatum.SetFrac(1)
+	newDecDatum := types.NewDecimalDatum(dec2)
+	newDecDatum.SetLength(10)
+	newDecDatum.SetFrac(2)
+	oldRow := []types.Datum{oldDecDatum, types.NewIntDatum(10)}
+	h, err := tbl.AddRecord(tk.Session().GetTableCtx(), txn, oldRow)
+	require.NoError(t, err)
+	newRow := []types.Datum{newDecDatum, types.NewIntDatum(20)}
+	require.NoError(t, tbl.UpdateRecord(tk.Session().GetTableCtx(), txn, h, oldRow, newRow, []bool{false, true}))
+	tk.MustExec("commit")
+	tk.MustExec("admin check table t_key_dec")
+
+	tk.MustExec("prepare s_dec from 'select v from t_key_dec where d = ?'")
+	tk.MustExec("set @d = 1.00")
+	tk.MustQuery("execute s_dec using @d").Check(testkit.Rows("20"))
+	tk.MustExec("set @d = 1.0")
+	tk.MustQuery("execute s_dec using @d").Check(testkit.Rows("20"))
+
+	// Case 2: SQL UPDATE of DOUBLE +0.0 to -0.0 on KEY(f) partition table.
+	// write.go marks modified[1] == false because Datum.Compare(+0.0, -0.0) == 0, while CRC32("0")%4 != CRC32("-0")%4.
+	tk.MustExec("create table t_key_dbl (id int, f double not null, v int, unique key uk(f)) partition by key(f) partitions 4")
+	tk.MustExec("insert into t_key_dbl values (1, 0, 10)")
+	tk.MustExec("update t_key_dbl set f = -0e0, v = 20 where f = 0")
+	tk.MustExec("admin check table t_key_dbl")
+	tk.MustQuery("select id, v from t_key_dbl").Check(testkit.Rows("1 20"))
+}
+
+func TestFastKeyPartitionPointGetEdgeCasesAndConcurrentPlanCache(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+
+	// 1. Non-binary collation (utf8mb4_general_ci) + virtual generated column + nullable unique key on KEY(col).
+	tk.MustExec(`create table t_key_ci (
+		id int,
+		k varchar(32) collate utf8mb4_general_ci,
+		v int,
+		vg int as (v + 100) virtual,
+		unique key uk(k)
+	) partition by key(k) partitions 8`)
+	tk.MustExec("insert into t_key_ci (id, k, v) values (1, 'AbC ', 10), (2, 'xyz', 20), (3, null, 30)")
+	tk.MustExec("prepare s_ci from 'select id, v, vg from t_key_ci where k = ?'")
+	tk.MustExec("set @k = 'abc'")
+	tk.MustQuery("execute s_ci using @k").Check(testkit.Rows("1 10 110"))
+	tk.MustExec("set @k = 'XYZ   '")
+	tk.MustQuery("execute s_ci using @k").Check(testkit.Rows("2 20 120"))
+	tk.MustExec("set @k = 'missing'")
+	tk.MustQuery("execute s_ci using @k").Check(testkit.Rows())
+	tk.MustExec("set @k = null")
+	tk.MustQuery("execute s_ci using @k").Check(testkit.Rows())
+
+	// 2. Unsigned BIGINT and negative signed BIGINT PKIsHandle KEY(col).
+	tk.MustExec("create table t_key_u64 (id bigint unsigned primary key, v int) partition by key(id) partitions 8")
+	tk.MustExec("insert into t_key_u64 values (0, 1), (18446744073709551615, 2)")
+	tk.MustExec("prepare s_u64 from 'select v from t_key_u64 where id = ?'")
+	tk.MustExec("set @u = 18446744073709551615")
+	tk.MustQuery("execute s_u64 using @u").Check(testkit.Rows("2"))
+	tk.MustExec("set @u = 0")
+	tk.MustQuery("execute s_u64 using @u").Check(testkit.Rows("1"))
+
+	tk.MustExec("create table t_key_i64 (id bigint primary key, v int) partition by key(id) partitions 8")
+	tk.MustExec("insert into t_key_i64 values (-9223372036854775808, 11), (-1, 12), (42, 13)")
+	tk.MustExec("prepare s_i64 from 'select v from t_key_i64 where id = ?'")
+	for _, tc := range []struct {
+		id  int64
+		exp string
+	}{
+		{-9223372036854775808, "11"},
+		{-1, "12"},
+		{42, "13"},
+	} {
+		tk.MustExec(fmt.Sprintf("set @i = %d", tc.id))
+		tk.MustQuery("execute s_i64 using @i").Check(testkit.Rows(tc.exp))
+	}
+
+	// 3. Concurrent sessions sharing Instance Plan Cache on KEY(col) partitioned table with virtual column.
+	tk.MustExec(`create table t_key_conc (
+		k varchar(64) not null primary key clustered,
+		v int not null,
+		vg int as (v * 2) virtual
+	) character set ascii collate ascii_bin partition by key(k) partitions 16`)
+	const numRows = 32
+	for i := range numRows {
+		tk.MustExec("insert into t_key_conc (k, v) values (?, ?)", fmt.Sprintf("key_%04d", i), i)
+	}
+	tk.MustExec("set global tidb_enable_instance_plan_cache = ON")
+	defer tk.MustExec("set global tidb_enable_instance_plan_cache = DEFAULT")
+
+	const workers = 4
+	const iters = 40
+	tks := make([]*testkit.TestKit, workers)
+	for w := range workers {
+		tks[w] = testkit.NewTestKit(t, store)
+		tks[w].MustExec("use test")
+		tks[w].MustExec("prepare s_conc from 'select v, vg from t_key_conc where k = ?'")
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	for w := range workers {
+		wg.Add(1)
+		go func(workerID int, wtk *testkit.TestKit) {
+			defer wg.Done()
+			ctx := context.Background()
+			stmtID := wtk.Session().GetSessionVars().PreparedStmtNameToID["s_conc"]
+			for i := range iters {
+				idx := (workerID*7 + i) % numRows
+				key := fmt.Sprintf("key_%04d", idx)
+				rs, err := wtk.Session().ExecutePreparedStmt(ctx, stmtID, expression.Args2Expressions4Test(key))
+				if err != nil {
+					errCh <- err
+					return
+				}
+				rows, readErr := session.ResultSetToStringSlice(ctx, wtk.Session(), rs)
+				closeErr := rs.Close()
+				if readErr != nil {
+					errCh <- readErr
+					return
+				}
+				if closeErr != nil {
+					errCh <- closeErr
+					return
+				}
+				if len(rows) != 1 || rows[0][0] != fmt.Sprintf("%d", idx) || rows[0][1] != fmt.Sprintf("%d", idx*2) {
+					errCh <- fmt.Errorf("unexpected rows for %s: %v", key, rows)
+					return
+				}
+			}
+		}(w, tks[w])
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		require.NoError(t, err)
+	}
+}
+
 func BenchmarkPartitionedKeyPointGetExecute(b *testing.B) {
 	store := testkit.CreateMockStore(b)
 	tk := testkit.NewTestKit(b, store)
@@ -445,6 +755,9 @@ func BenchmarkPartitionedKeyPointGetExecute(b *testing.B) {
 		chk.Reset()
 		if err := rs.Next(ctx, chk); err != nil {
 			b.Fatal(err)
+		}
+		if chk.NumRows() != 1 {
+			b.Fatalf("expected 1 row, got %d", chk.NumRows())
 		}
 		if err := rs.Close(); err != nil {
 			b.Fatal(err)

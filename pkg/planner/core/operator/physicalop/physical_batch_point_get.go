@@ -54,6 +54,7 @@ import (
 )
 
 var (
+	keyPartitionNullByte  = [1]byte{0}
 	staticNegPartitionIdx = -1
 	staticPartitionIdxs   = func() [1024]int {
 		var a [1024]int
@@ -78,7 +79,7 @@ func partitionIdxPtr(idx int) *int {
 // PointGetVirtualColMeta holds cached virtual column indices and types for a
 // PointGetPlan so PointGetExecutor.Init avoids rescanning all columns per query.
 type PointGetVirtualColMeta struct {
-	SchemaPtr     unsafe.Pointer
+	Schema        *expression.Schema
 	ColsLen       int
 	Index         []int
 	RetFieldTypes []*types.FieldType
@@ -393,6 +394,15 @@ func (p *PointGetPlan) MemoryUsage() (sum int64) {
 		sum += col.MemoryUsage()
 	}
 	sum += maskingExprsMemoryUsage(p.MaskingExprs)
+	if p.CachedMeta != nil {
+		sum += int64(unsafe.Sizeof(*p.CachedMeta))
+		if vmeta := p.CachedMeta.VirtualColMeta.Load(); vmeta != nil {
+			sum += int64(unsafe.Sizeof(*vmeta)) + int64(cap(vmeta.Index))*size.SizeOfInt + int64(cap(vmeta.RetFieldTypes))*size.SizeOfPointer
+		}
+		if pc := p.CachedMeta.PartitionCache.Load(); pc != nil {
+			sum += int64(unsafe.Sizeof(*pc))
+		}
+	}
 	return
 }
 
@@ -489,7 +499,7 @@ func (p *PointGetPlan) PrunePartitions(sctx sessionctx.Context) (bool, error) {
 			return false, errors.Errorf("table %d is not partitioned", p.TblInfo.ID)
 		}
 		if fastKeyPt, ok := pt.(interface {
-			SingleKeyPartitionColumn() (int, uint64, bool, bool)
+			SingleKeyPartitionColumn() (colOffset int, numParts uint64, useNewCollate bool, ok bool)
 		}); ok {
 			keyColOffset, keyNumParts, keyUseNewCollate, hasFastKey = fastKeyPt.SingleKeyPartitionColumn()
 		}
@@ -519,7 +529,9 @@ func (p *PointGetPlan) PrunePartitions(sctx sessionctx.Context) (bool, error) {
 			evalCtx := sctx.GetExprCtx().GetEvalCtx()
 			for i := range p.IndexInfo.Columns {
 				if p.IndexInfo.Columns[i].Offset == keyColOffset {
-					if i >= len(p.IndexValues) || (i < len(p.IdxCols) && !collate.IsBinCollation(p.IdxCols[i].GetType(evalCtx).GetCollate())) {
+					if i >= len(p.IndexValues) ||
+						p.IndexInfo.Columns[i].Length != types.UnspecifiedLength ||
+						(len(p.IdxCols) > 0 && (i >= len(p.IdxCols) || !collate.IsBinCollation(p.IdxCols[i].GetType(evalCtx).GetCollate()))) {
 						break
 					}
 					keyVal = p.IndexValues[i]
@@ -539,7 +551,7 @@ func (p *PointGetPlan) PrunePartitions(sctx sessionctx.Context) (bool, error) {
 			var data []byte
 			switch keyVal.Kind() {
 			case types.KindNull:
-				data = []byte{0}
+				data = keyPartitionNullByte[:]
 			case types.KindString, types.KindBytes:
 				kb := keyVal.GetBytes()
 				data = collate.GetCollatorWithCollate(keyUseNewCollate, keyVal.Collation()).ImmutableKey(unsafe.String(unsafe.SliceData(kb), len(kb)))

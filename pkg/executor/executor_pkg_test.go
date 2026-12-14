@@ -1192,3 +1192,27 @@ func TestBuildMViewCompleteDeltaWritableInputColIDsColumnOffsets(t *testing.T) {
 		})
 	}
 }
+
+// PointGetExecutorStateForTest exposes internal PointGetExecutor state for executor_test assertions.
+type PointGetExecutorStateForTest struct {
+	TxnScope               string
+	ReadReplicaScope       string
+	IsStaleness            bool
+	SnapReplicaRead        kv.ReplicaReadType
+	SnapLoadBasedThreshold time.Duration
+	HasMatchStoreLabels    bool
+	HasReplicaReadAdjuster bool
+}
+
+// InspectPointGetExecutorForTest snapshots internal PointGetExecutor fields for unit tests.
+func InspectPointGetExecutorForTest(e *PointGetExecutor) PointGetExecutorStateForTest {
+	return PointGetExecutorStateForTest{
+		TxnScope:               e.txnScope,
+		ReadReplicaScope:       e.readReplicaScope,
+		IsStaleness:            e.isStaleness,
+		SnapReplicaRead:        e.snapReplicaRead,
+		SnapLoadBasedThreshold: e.snapLoadBasedThreshold,
+		HasMatchStoreLabels:    e.hasMatchStoreLabels,
+		HasReplicaReadAdjuster: e.hasReplicaReadAdjuster,
+	}
+}

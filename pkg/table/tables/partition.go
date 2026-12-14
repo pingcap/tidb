@@ -26,6 +26,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/google/btree"
 	"github.com/pingcap/errors"
@@ -393,7 +394,8 @@ func (kp *ForKeyPruning) LocateKeyPartition(numParts uint64, r []types.Datum) (i
 func (kp *ForKeyPruning) datumToImmutableHashKey(d *types.Datum) ([]byte, error) {
 	switch d.Kind() {
 	case types.KindString, types.KindBytes:
-		return collate.GetCollatorWithCollate(kp.useNewCollate, d.Collation()).ImmutableKey(d.GetString()), nil
+		kb := d.GetBytes()
+		return collate.GetCollatorWithCollate(kp.useNewCollate, d.Collation()).ImmutableKey(unsafe.String(unsafe.SliceData(kb), len(kb))), nil
 	default:
 		str, err := d.ToString()
 		if err != nil {
@@ -1730,7 +1732,7 @@ func (t *partitionedTable) GetPartitionIdxByRow(ctx expression.EvalContext, r []
 // SingleKeyPartitionColumn returns (colOffset, numParts, useNewCollate, true)
 // when the table uses single-column KEY(col) partitioning with no active
 // partition reorganization DDL.
-func (t *partitionedTable) SingleKeyPartitionColumn() (int, uint64, bool, bool) {
+func (t *partitionedTable) SingleKeyPartitionColumn() (colOffset int, numParts uint64, useNewCollate bool, ok bool) {
 	pi := t.Meta().GetPartitionInfo()
 	if pi == nil || pi.Type != ast.PartitionTypeKey || pi.Num == 0 {
 		return 0, 0, false, false
@@ -1966,17 +1968,9 @@ func partitionedTableUpdateRecord(ctx table.MutateContext, txn kv.Transaction, t
 	if err != nil {
 		return errors.Trace(err)
 	}
-	var to int64
-	samePart := false
-	if colIdx, _, _, ok := t.SingleKeyPartitionColumn(); ok && colIdx < len(touched) && !touched[colIdx] {
-		to = from
-		samePart = true
-	}
-	if !samePart {
-		to, err = t.locatePartition(ectx.GetEvalCtx(), newData)
-		if err != nil {
-			return errors.Trace(err)
-		}
+	to, err := t.locatePartition(ectx.GetEvalCtx(), newData)
+	if err != nil {
+		return errors.Trace(err)
 	}
 	if partitionSelection != nil {
 		if _, ok := partitionSelection[to]; !ok {

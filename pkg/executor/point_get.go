@@ -21,10 +21,10 @@ import (
 	"sort"
 	"strconv"
 	"time"
-	"unsafe"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/tidb/pkg/distsql"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/expression"
@@ -35,6 +35,8 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+	"github.com/pingcap/tidb/pkg/sessiontxn"
+	"github.com/pingcap/tidb/pkg/sessiontxn/staleread"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/tablecodec"
@@ -47,6 +49,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/logutil/consistency"
 	"github.com/pingcap/tidb/pkg/util/rowcodec"
 	"github.com/tikv/client-go/v2/tikvrpc"
+	"github.com/tikv/client-go/v2/txnkv"
 	"github.com/tikv/client-go/v2/txnkv/txnsnapshot"
 )
 
@@ -77,15 +80,20 @@ func (b *executorBuilder) buildPointGet(p *physicalop.PointGetPlan) exec.Executo
 		}()
 	}
 
-	b.sctx.GetSessionVars().StmtCtx.IsTiKV.Store(true)
+	sessVars := b.sctx.GetSessionVars()
+	sessVars.StmtCtx.IsTiKV.Store(true)
+	replicaRead := sessVars.GetReplicaRead()
 
 	e := &PointGetExecutor{
-		BaseExecutor:       exec.NewBaseExecutor(b.sctx, p.Schema(), p.ID()),
-		indexUsageReporter: b.buildIndexUsageReporter(p, false),
-		txnScope:           b.txnScope,
-		readReplicaScope:   b.readReplicaScope,
-		isStaleness:        b.isStaleness,
-		partitionNames:     p.PartitionNames,
+		BaseExecutor:           exec.NewBaseExecutor(b.sctx, p.Schema(), p.ID()),
+		indexUsageReporter:     b.buildIndexUsageReporter(p, false),
+		txnScope:               b.txnScope,
+		readReplicaScope:       b.readReplicaScope,
+		isStaleness:            b.isStaleness,
+		partitionNames:         p.PartitionNames,
+		snapReplicaRead:        replicaRead,
+		snapLoadBasedThreshold: sessVars.LoadBasedReplicaReadThreshold,
+		hasMatchStoreLabels:    replicaRead.IsClosestRead() && b.readReplicaScope != kv.GlobalTxnScope,
 	}
 
 	e.snapshot, err = b.getSnapshot()
@@ -154,6 +162,11 @@ type PointGetExecutor struct {
 	MaskingExprs []expression.Expression
 
 	stats *runtimeStatsWithSnapshot
+
+	snapReplicaRead        kv.ReplicaReadType
+	snapLoadBasedThreshold time.Duration
+	hasMatchStoreLabels    bool
+	hasReplicaReadAdjuster bool
 }
 
 // GetPhysID returns the physical id used, either the table's id or a partition's ID
@@ -194,11 +207,35 @@ func matchPartitionNames(pid int64, partitionNames []ast.CIStr, pi *model.Partit
 func (e *PointGetExecutor) Recreated(p *physicalop.PointGetPlan, ctx sessionctx.Context) {
 	// It's necessary to at least reset the `runtimeStats` of the `BaseExecutor`.
 	// As the `StmtCtx` may have changed, a new index usage reporter should also be created.
+	sessVars := ctx.GetSessionVars()
+	sessVars.StmtCtx.IsTiKV.Store(true)
+	txnManager := sessiontxn.GetTxnManager(ctx)
 	e.BaseExecutor = exec.NewBaseExecutor(ctx, p.Schema(), p.ID())
 	e.indexUsageReporter = buildIndexUsageReporter(ctx, p, false)
+	e.txnScope = txnManager.GetTxnScope()
+	e.readReplicaScope = txnManager.GetReadReplicaScope()
+	e.isStaleness = staleread.IsStmtStaleness(ctx)
+	e.partitionNames = p.PartitionNames
 
 	e.Init(p)
-	InitSnapshotWithSessCtx(e.snapshot, ctx, nil)
+	if e.snapshot != nil {
+		InitSnapshotWithSessCtx(e.snapshot, ctx, &e.readReplicaScope)
+		replicaRead := sessVars.GetReplicaRead()
+		if replicaRead != e.snapReplicaRead {
+			e.snapshot.SetOption(kv.ReplicaRead, replicaRead)
+			e.snapReplicaRead = replicaRead
+		}
+		if sessVars.LoadBasedReplicaReadThreshold != e.snapLoadBasedThreshold {
+			e.snapshot.SetOption(kv.LoadBasedReplicaReadThreshold, sessVars.LoadBasedReplicaReadThreshold)
+			e.snapLoadBasedThreshold = sessVars.LoadBasedReplicaReadThreshold
+		}
+		if replicaRead.IsClosestRead() && e.readReplicaScope != kv.GlobalTxnScope {
+			e.hasMatchStoreLabels = true
+		} else if e.hasMatchStoreLabels {
+			e.snapshot.SetOption(kv.MatchStoreLabels, ([]*metapb.StoreLabel)(nil))
+			e.hasMatchStoreLabels = false
+		}
+	}
 }
 
 // Init set fields needed for PointGetExecutor reuse, this does NOT change baseExecutor field
@@ -210,6 +247,8 @@ func (e *PointGetExecutor) Init(p *physicalop.PointGetPlan) {
 	e.handle = p.Handle
 	e.idxInfo = p.IndexInfo
 	e.idxVals = p.IndexValues
+	e.idxKey = nil
+	e.handleVal = nil
 	e.done = false
 	if e.tblInfo.TempTableType == model.TempTableNone {
 		e.lock = p.Lock
@@ -227,14 +266,14 @@ func (e *PointGetExecutor) Init(p *physicalop.PointGetPlan) {
 	if p.CachedMeta != nil {
 		vmeta = p.CachedMeta.VirtualColMeta.Load()
 	}
-	if vmeta != nil && vmeta.SchemaPtr == unsafe.Pointer(e.Schema()) && vmeta.ColsLen == len(e.columns) {
+	if vmeta != nil && vmeta.Schema == e.Schema() && vmeta.ColsLen == len(e.columns) {
 		e.virtualColumnIndex = vmeta.Index
 		e.virtualColumnRetFieldTypes = vmeta.RetFieldTypes
 	} else {
 		e.buildVirtualColumnInfo()
 		if p.CachedMeta != nil {
 			p.CachedMeta.VirtualColMeta.Store(&physicalop.PointGetVirtualColMeta{
-				SchemaPtr:     unsafe.Pointer(e.Schema()),
+				Schema:        e.Schema(),
 				ColsLen:       len(e.columns),
 				Index:         e.virtualColumnIndex,
 				RetFieldTypes: e.virtualColumnRetFieldTypes,
@@ -244,7 +283,13 @@ func (e *PointGetExecutor) Init(p *physicalop.PointGetPlan) {
 
 	sessVars := e.Ctx().GetSessionVars()
 	if sessVars.IsReplicaReadClosestAdaptive() {
-		e.snapshot.SetOption(kv.ReplicaReadAdjuster, newReplicaReadAdjuster(e.Ctx(), p.GetAvgRowSize()))
+		if e.snapshot != nil {
+			e.snapshot.SetOption(kv.ReplicaReadAdjuster, newReplicaReadAdjuster(e.Ctx(), p.GetAvgRowSize()))
+			e.hasReplicaReadAdjuster = true
+		}
+	} else if e.hasReplicaReadAdjuster && e.snapshot != nil {
+		e.snapshot.SetOption(kv.ReplicaReadAdjuster, (txnkv.ReplicaReadAdjuster)(nil))
+		e.hasReplicaReadAdjuster = false
 	}
 	failpoint.Inject("assertPointReplicaOption", func(val failpoint.Value) {
 		assertScope := val.(string)
@@ -277,6 +322,8 @@ func (e *PointGetExecutor) buildVirtualColumnInfo() {
 		for i, idx := range e.virtualColumnIndex {
 			e.virtualColumnRetFieldTypes[i] = e.Schema().Columns[idx].RetType
 		}
+	} else {
+		e.virtualColumnRetFieldTypes = nil
 	}
 }
 
