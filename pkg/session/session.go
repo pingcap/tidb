@@ -3880,7 +3880,7 @@ func (s *session) VerifyCachingSha2FastAuth(ctx context.Context, user *auth.User
 		return false
 	}
 	pm := privilege.GetPrivilegeManager(s)
-	return pm.VerifyCachingSha2FastAuth(ctx, authUser.Username, authUser.Hostname, salt, scramble)
+	return pm.VerifyCachingSha2FastAuth(ctx, authUser.Username, authUser.Hostname, salt, scramble, s.sessionVars)
 }
 
 // Auth validates a user using an authentication string and salt.

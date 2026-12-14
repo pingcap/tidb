@@ -858,6 +858,11 @@ func (cc *clientConn) cachingSha2FastAuth(ctx context.Context, scramble []byte) 
 	if tctx == nil {
 		return false
 	}
+	// At the connection limit the login is refused before the password is checked, so
+	// answer like a cache miss, as VerifyCachingSha2FastAuth does for a locked account.
+	if cc.checkUserConnectionCount(identity.Hostname) != nil {
+		return false
+	}
 	return tctx.VerifyCachingSha2FastAuth(ctx, identity, cc.salt, scramble)
 }
 

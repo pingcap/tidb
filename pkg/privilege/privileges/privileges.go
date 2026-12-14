@@ -359,13 +359,24 @@ func (p *UserPrivileges) GetUserResources(user, host string) (int64, error) {
 }
 
 // VerifyCachingSha2FastAuth implements the Manager interface.
-func (p *UserPrivileges) VerifyCachingSha2FastAuth(ctx context.Context, authUser, authHost string, salt, scramble []byte) bool {
+func (p *UserPrivileges) VerifyCachingSha2FastAuth(ctx context.Context, authUser, authHost string, salt, scramble []byte, sessionVars *variable.SessionVars) bool {
 	if SkipWithGrant {
 		return false
 	}
 	terror.Log(p.Handle.ensureActiveUser(ctx, authUser))
-	record := p.Handle.Get().connectionVerification(authUser, authHost)
+	mysqlPriv := p.Handle.Get()
+	record := mysqlPriv.connectionVerification(authUser, authHost)
 	if record == nil || record.AuthPlugin != mysql.AuthCachingSha2Password {
+		return false
+	}
+	// A login from this connection is refused without counting a failed login while the
+	// account is locked by FAILED_LOGIN_ATTEMPTS or its TLS requirement is not met.
+	// Answer like a cache miss there, or the reply would tell whether a guessed password
+	// is right for free.
+	if record.AutoAccountLocked {
+		return false
+	}
+	if globalPriv := mysqlPriv.matchGlobalPriv(authUser, authHost); globalPriv != nil && !p.checkSSL(globalPriv, sessionVars.TLSConnectionState) {
 		return false
 	}
 	return p.Handle.cachingSha2FastAuth.verify(authUser, authHost, record, salt, scramble) != ""

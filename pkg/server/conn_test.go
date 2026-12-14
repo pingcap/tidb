@@ -3299,6 +3299,83 @@ func TestAuthShaAbandonedCountsAsFailedLogin(t *testing.T) {
 	require.ErrorContains(t, login("secret"), "Account is blocked")
 }
 
+// TestAuthShaFastAuthRefusedLogins checks that authSha answers fastAuthFail for a valid
+// scramble while the login would be refused before the password is checked, so that the
+// reply does not tell whether a guess is right in a state where guesses are not counted.
+func TestAuthShaFastAuthRefusedLogins(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("CREATE USER sha2locked IDENTIFIED WITH caching_sha2_password BY 'secret' FAILED_LOGIN_ATTEMPTS 1 PASSWORD_LOCK_TIME 1")
+	tk.MustExec("CREATE USER sha2limit IDENTIFIED WITH caching_sha2_password BY 'secret' WITH MAX_USER_CONNECTIONS 1")
+	salt := []byte("12345678901234567890")
+
+	cfg := serverutil.NewTestConfig()
+	cfg.Port, cfg.Status.StatusPort = 0, 0
+	cfg.Status.ReportStatus = false
+	srv, err := NewServer(cfg, NewTiDBDriver(store))
+	require.NoError(t, err)
+	defer srv.Close()
+
+	newConn := func(user string, pkt *packetio.PacketIO) *clientConn {
+		cc := &clientConn{
+			connectionID: 1,
+			salt:         salt,
+			server:       srv,
+			pkt:          pkt,
+			collation:    mysql.DefaultCollationID,
+			peerHost:     "localhost",
+			alloc:        arena.NewAllocator(512),
+			chunkAlloc:   chunk.NewAllocator(),
+			capability:   mysql.ClientProtocol41,
+			user:         user,
+		}
+		se, err := session.CreateSession4Test(store)
+		require.NoError(t, err)
+		t.Cleanup(se.Close)
+		cc.SetCtx(&TiDBContext{Session: se, stmts: make(map[int]*TiDBStatement)})
+		return cc
+	}
+	login := func(cc *clientConn, password string) error {
+		return cc.ctx.Auth(&auth.UserIdentity{Username: cc.user, Hostname: "localhost"}, []byte(password), salt, nil)
+	}
+	// reply returns the answer of authSha to the scramble of the right password.
+	reply := func(user string) byte {
+		var input, output bytes.Buffer
+		input.Write([]byte{7, 0, 0, 1, 's', 'e', 'c', 'r', 'e', 't', 0})
+		brc := serverutil.NewBufferedReadConn(&testutil.BytesConn{Buffer: input})
+		pkt := packetio.New(brc)
+		pkt.SetBufWriter(bufio.NewWriter(&output))
+		cc := newConn(user, pkt)
+		cc.bufReadConn = brc
+		_, err := cc.authSha(context.Background(), handshake.Response41{
+			Capability: mysql.ClientProtocol41 | mysql.ClientPluginAuth,
+			AuthPlugin: mysql.AuthCachingSha2Password,
+			Auth:       auth.CachingSha2Scramble("secret", salt),
+		})
+		require.NoError(t, err)
+		require.Len(t, output.Bytes(), 6)
+		return output.Bytes()[5]
+	}
+	const fastAuthOk, fastAuthFail = 3, 4
+
+	// An account locked by FAILED_LOGIN_ATTEMPTS.
+	locked := newConn("sha2locked", packetio.NewForTest(bufio.NewWriter(bytes.NewBuffer(nil))))
+	require.NoError(t, login(locked, "secret"))
+	require.EqualValues(t, fastAuthOk, reply("sha2locked"))
+	require.Error(t, login(newConn("sha2locked", nil), "wrong"))
+	require.EqualValues(t, fastAuthFail, reply("sha2locked"))
+
+	// An account at its connection limit.
+	limited := newConn("sha2limit", packetio.NewForTest(bufio.NewWriter(bytes.NewBuffer(nil))))
+	require.NoError(t, login(limited, "secret"))
+	require.EqualValues(t, fastAuthOk, reply("sha2limit"))
+	release, err := limited.increaseUserConnectionsCount()
+	require.NoError(t, err)
+	require.EqualValues(t, fastAuthFail, reply("sha2limit"))
+	release()
+	require.EqualValues(t, fastAuthOk, reply("sha2limit"))
+}
+
 func TestProcessInfoForExecuteCommand(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)

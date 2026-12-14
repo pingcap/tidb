@@ -21,6 +21,7 @@ import (
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/privilege/privileges"
+	"github.com/pingcap/tidb/pkg/session/sessionapi"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -252,17 +253,24 @@ func TestCachingSha2FastAuthRequireSSL(t *testing.T) {
 	tk := testkit.NewTestKit(t, store)
 	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "%"}, nil, nil, nil))
 	tk.MustExec("CREATE USER sslonly IDENTIFIED WITH caching_sha2_password BY 'secret' REQUIRE SSL")
-	login := func(authentication []byte, useTLS bool) error {
+	identity := &auth.UserIdentity{Username: "sslonly", Hostname: "%"}
+	newSession := func(useTLS bool) sessionapi.Session {
 		sub := testkit.NewTestKit(t, store)
 		if useTLS {
 			sub.Session().GetSessionVars().TLSConnectionState = &tls.ConnectionState{HandshakeComplete: true}
 		}
-		return sub.Session().Auth(&auth.UserIdentity{Username: "sslonly", Hostname: "%"}, authentication, fastAuthNonce, nil)
+		return sub.Session()
+	}
+	login := func(authentication []byte, useTLS bool) error {
+		return newSession(useTLS).Auth(identity, authentication, fastAuthNonce, nil)
 	}
 	scramble := auth.CachingSha2Scramble("secret", fastAuthNonce)
 
 	require.NoError(t, login([]byte("secret"), true))
-	require.True(t, canFastAuth(t, tk, "sslonly", "%", "secret"))
+	// Without TLS the protocol layer is told to ask for the full authentication, so that
+	// its reply does not reveal whether the password is right.
+	require.True(t, newSession(true).VerifyCachingSha2FastAuth(t.Context(), identity, fastAuthNonce, scramble))
+	require.False(t, newSession(false).VerifyCachingSha2FastAuth(t.Context(), identity, fastAuthNonce, scramble))
 	require.NoError(t, login(scramble, true))
 	require.ErrorContains(t, login(scramble, false), "Access denied")
 	require.ErrorContains(t, login([]byte("secret"), false), "Access denied")
