@@ -282,6 +282,42 @@ func TestLoginWithMalformedHashingPasswordHash(t *testing.T) {
 	}
 }
 
+// TestPasswordHistoryNativeEntriesWithHashingDefaultPlugin covers a legacy
+// mysql.user row with an empty plugin column, which is resolved through
+// default_authentication_plugin. Its password history holds
+// mysql_native_password hashes recorded while that default was native. After
+// the default changes to a hashing plugin, a password change must not abort
+// on those entries, and it must still recognize them as reused passwords.
+func TestPasswordHistoryNativeEntriesWithHashingDefaultPlugin(t *testing.T) {
+	tk := rootTK(t)
+	prevDefault := tk.MustQuery("SELECT @@global.default_authentication_plugin").Rows()[0][0]
+	defer tk.MustExec(fmt.Sprintf("SET GLOBAL default_authentication_plugin = '%s'", prevDefault))
+
+	for _, plugin := range []string{mysql.AuthCachingSha2Password, mysql.AuthTiDBSM3Password} {
+		tk.MustExec("SET GLOBAL default_authentication_plugin = 'mysql_native_password'")
+		tk.MustExec("DROP USER IF EXISTS dphist")
+		tk.MustExec("CREATE USER dphist IDENTIFIED BY 'p1' PASSWORD HISTORY 5")
+		tk.MustExec("ALTER USER dphist IDENTIFIED BY 'p2'")
+		tk.MustQuery("SELECT COUNT(*) FROM mysql.password_history WHERE User = 'dphist' AND Password IN (?, ?)",
+			auth.EncodePassword("p1"), auth.EncodePassword("p2")).Check(testkit.Rows("2"))
+		// Simulate a legacy row by clearing the plugin column.
+		tk.MustExec("UPDATE mysql.user SET plugin = '' WHERE User = 'dphist'")
+		tk.MustExec("FLUSH PRIVILEGES")
+		tk.MustExec(fmt.Sprintf("SET GLOBAL default_authentication_plugin = '%s'", plugin))
+
+		// ALTER USER and SET PASSWORD take separate executor paths.
+		tk.MustGetErrCode("ALTER USER dphist IDENTIFIED BY 'p1'", errno.ErrExistsInHistoryPassword)
+		tk.MustGetErrCode("SET PASSWORD FOR dphist = 'p2'", errno.ErrExistsInHistoryPassword)
+		tk.MustExec("ALTER USER dphist IDENTIFIED BY 'p3'")
+		tk.MustExec("SET PASSWORD FOR dphist = 'p4'")
+		// The entries added now are in the hashing plugin's format; both
+		// formats are checked from here on.
+		tk.MustQuery("SELECT COUNT(*) FROM mysql.password_history WHERE User = 'dphist' AND Password LIKE '$A$005$%'").Check(testkit.Rows("2"))
+		tk.MustGetErrCode("ALTER USER dphist IDENTIFIED BY 'p3'", errno.ErrExistsInHistoryPassword)
+		tk.MustGetErrCode("SET PASSWORD FOR dphist = 'p1'", errno.ErrExistsInHistoryPassword)
+	}
+}
+
 // Test basic CREATE/ALTER USER with failed-login track.
 func TestFailedLoginTrackingBasic(t *testing.T) {
 	store := testkit.CreateMockStore(t)
