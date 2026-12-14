@@ -305,11 +305,13 @@ func (e *BaseTaskExecutor) Run() {
 		}
 		if !skipBackoff {
 			failpoint.InjectCall("beforeRunBackoff")
+			readyCh := handle.SubscribeSubtasksReady()
 			select {
 			case <-e.ctx.Done():
 				return
 			case <-e.drainCh:
 				return
+			case <-readyCh:
 			case <-time.After(checkInterval):
 			}
 		}
@@ -549,6 +551,7 @@ func (e *BaseTaskExecutor) runSubtask(subtask *proto.Subtask) (resErr error) {
 	}
 
 	err := e.finishSubtask(e.stepCtx, subtask)
+	handle.NotifySubtaskDone()
 	failpoint.InjectCall("syncAfterSubtaskFinish")
 	return err
 }

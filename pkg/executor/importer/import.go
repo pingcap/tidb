@@ -1679,13 +1679,33 @@ func (e *LoadDataController) CalResourceParams(ctx context.Context, ksCodec []by
 	numOfIndexGenKV := GetNumOfIndexGenKV(e.TableInfo)
 	var indexSizeRatio float64
 	if numOfIndexGenKV > 0 {
-		indexSizeRatio, err = e.sampleIndexSizeRatio(ctx, ksCodec)
-		if err != nil {
-			e.logger.Warn("meet error when sampling index size ratio", zap.Error(err))
+		if totalSize > 0 && totalSize <= 10*units.MiB {
+			// Skip remote object-storage sampling for tiny micro-batches (<= 10 MiB):
+			// even with high index amplification they stay single-node and single-slot.
+			indexSizeRatio = float64(numOfIndexGenKV)
+		} else {
+			indexSizeRatio, err = e.sampleIndexSizeRatio(ctx, ksCodec)
+			if err != nil {
+				e.logger.Warn("meet error when sampling index size ratio", zap.Error(err))
+			}
 		}
 	}
 	cal := scheduler.NewRCCalc(totalSize, targetNodeCPUCnt, indexSizeRatio, factors)
-	e.ThreadCnt = cal.CalcRequiredSlots()
+	baseSlots := cal.CalcRequiredSlots()
+	// Scale multi-file / medium imports (>= 64 MiB amplified) across available cores on the
+	// worker node instead of pinning everything < 37.5 GiB to 1 core, while keeping small
+	// micro-batches at 1 slot to preserve high multi-task concurrency.
+	amplifiedSize := int64(factors.AmplifyFactor * (1 + indexSizeRatio) * float64(totalSize))
+	parallelUnits := len(e.dataFiles)
+	if e.SplitFile && totalSize > 0 {
+		parallelUnits = max(parallelUnits, int((totalSize+32*units.MiB-1)/(32*units.MiB)))
+	}
+	if amplifiedSize >= 64*units.MiB && parallelUnits > 1 && targetNodeCPUCnt > 1 {
+		sizeSlots := int(min(int64(targetNodeCPUCnt), max(int64(1), (amplifiedSize+48*units.MiB-1)/(48*units.MiB))))
+		e.ThreadCnt = max(baseSlots, min(sizeSlots, parallelUnits))
+	} else {
+		e.ThreadCnt = baseSlots
+	}
 	e.MaxNodeCnt = cal.CalcMaxNodeCountForImportInto()
 	e.DistSQLScanConcurrency = scheduler.CalcDistSQLConcurrency(e.ThreadCnt, e.MaxNodeCnt, targetNodeCPUCnt)
 	e.logger.Info("auto calculate resource related params",
@@ -1761,6 +1781,12 @@ func (e *LoadDataController) GetLoadDataReaderInfos() []LoadDataReaderInfo {
 				fileReader, err2 := mydump.OpenReader(ctx, f, e.dataStore, compressedio.DecompressConfig{})
 				if err2 != nil {
 					return nil, exeerrors.ErrLoadDataCantRead.GenWithStackByArgs(errors.GetErrStackMsg(err2), "Please check the INFILE path is correct")
+				}
+				// Overlap cloud-storage HTTP downloads with CSV parsing and KV encoding
+				// for uncompressed remote files >= 2 MiB.
+				if e.InImportInto && f.Compression == mydump.CompressionNone && f.FileSize >= 2*units.MiB &&
+					e.dataStore != nil && !strings.HasPrefix(e.dataStore.URI(), "file://") {
+					return newPrefetchReadSeekCloser(fileReader), nil
 				}
 				return fileReader, nil
 			},

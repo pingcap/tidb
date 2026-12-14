@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"path"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/docker/go-units"
@@ -46,6 +48,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/sem/compat"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/tikv/client-go/v2/util"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
 )
 
@@ -56,7 +59,114 @@ var (
 	// in the same node as the scheduler manager.
 	// put it here to avoid cyclic import.
 	TaskChangedCh = make(chan struct{}, 1)
+
+	subtaskNotifyMu   sync.Mutex
+	subtaskDoneCh     = make(chan struct{})
+	subtasksReadyCh   = make(chan struct{})
+	taskNotifyEtcdCli atomic.Pointer[clientv3.Client]
 )
+
+const dxfTaskNotifyKey = "/tidb/dxf/task_notify"
+
+// SetTaskNotifyEtcdClient registers the etcd client used for cross-node DXF task wakeup notifications.
+func SetTaskNotifyEtcdClient(cli *clientv3.Client) {
+	taskNotifyEtcdCli.Store(cli)
+}
+
+// ClearTaskNotifyEtcdClient clears the registered etcd client if it matches cli.
+func ClearTaskNotifyEtcdClient(cli *clientv3.Client) {
+	if cli != nil {
+		taskNotifyEtcdCli.CompareAndSwap(cli, nil)
+	}
+}
+
+// WatchTaskNotify watches the shared DXF task notification key in etcd and invokes
+// onNotify whenever another node submits a new DXF task. It is a no-op when no etcd
+// client is configured (e.g., in mockstore/unistore tests).
+func WatchTaskNotify(ctx context.Context, onNotify func()) {
+	cli := taskNotifyEtcdCli.Load()
+	if cli == nil {
+		return
+	}
+	backoffDur := 100 * time.Millisecond
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		watchCh := cli.Watch(ctx, dxfTaskNotifyKey)
+		retrying := false
+		for !retrying {
+			select {
+			case <-ctx.Done():
+				return
+			case resp, ok := <-watchCh:
+				if !ok || resp.Canceled {
+					retrying = true
+					break
+				}
+				backoffDur = 100 * time.Millisecond
+				if len(resp.Events) > 0 {
+					onNotify()
+				}
+			}
+		}
+		timer := time.NewTimer(backoffDur)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		backoffDur = min(backoffDur*2, 5*time.Second)
+	}
+}
+
+// NotifyTaskChangeRemote notifies both the local scheduler manager and any remote
+// scheduler manager watching the shared etcd notification key.
+func NotifyTaskChangeRemote(ctx context.Context) {
+	NotifyTaskChange()
+	cli := taskNotifyEtcdCli.Load()
+	if cli == nil || ctx.Err() != nil {
+		return
+	}
+	putCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	_, _ = cli.Put(putCtx, dxfTaskNotifyKey, "")
+}
+
+// SubscribeSubtaskDone returns a channel that is closed when any subtask finishes
+// on this node, allowing co-located schedulers to wake up immediately.
+func SubscribeSubtaskDone() <-chan struct{} {
+	subtaskNotifyMu.Lock()
+	ch := subtaskDoneCh
+	subtaskNotifyMu.Unlock()
+	return ch
+}
+
+// NotifySubtaskDone wakes all co-located schedulers waiting for subtask completion.
+func NotifySubtaskDone() {
+	subtaskNotifyMu.Lock()
+	close(subtaskDoneCh)
+	subtaskDoneCh = make(chan struct{})
+	subtaskNotifyMu.Unlock()
+}
+
+// SubscribeSubtasksReady returns a channel that is closed when a scheduler
+// dispatches new subtasks on this node, allowing co-located executors to wake up immediately.
+func SubscribeSubtasksReady() <-chan struct{} {
+	subtaskNotifyMu.Lock()
+	ch := subtasksReadyCh
+	subtaskNotifyMu.Unlock()
+	return ch
+}
+
+// NotifySubtasksReady wakes all co-located task executors waiting for new subtasks.
+func NotifySubtasksReady() {
+	subtaskNotifyMu.Lock()
+	close(subtasksReadyCh)
+	subtasksReadyCh = make(chan struct{})
+	subtaskNotifyMu.Unlock()
+}
 
 const (
 	// DXFLogCategory is the shared log category used by DXF sampled logs.
@@ -144,7 +254,7 @@ func SubmitTaskWithExtraParams(
 
 	failpoint.InjectCall("afterDXFTaskSubmitted")
 
-	NotifyTaskChange()
+	NotifyTaskChangeRemote(ctx)
 	return task, nil
 }
 

@@ -447,7 +447,14 @@ func (e *LoadDataController) getKVEncoder(logger *zap.Logger, chunk *Chunk, encT
 		Table:  encTable,
 		Logger: log.Logger{Logger: logger.With(zap.String("path", chunk.Path))},
 	}
-	return NewTableKVEncoder(cfg, e)
+	enc, err := NewTableKVEncoder(cfg, e)
+	if err != nil {
+		return nil, err
+	}
+	if e.IsGlobalSort() {
+		enc.SkipRowIDEncode = true
+	}
+	return enc, nil
 }
 
 // GetKVEncoderForDupResolve get the KV encoder for duplicate resolution.

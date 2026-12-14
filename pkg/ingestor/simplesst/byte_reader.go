@@ -53,6 +53,7 @@ type byteReader struct {
 	curBufIdx    int // invariant: 0 <= curBufIdx < len(curBuf) when curBuf contains unread data
 	curBufOffset int // invariant: 0 <= curBufOffset < len(curBuf[curBufIdx]) if curBufIdx < len(curBuf)
 	smallBuf     []byte
+	nextScratch  [4][]byte
 
 	concurrentReader struct {
 		largeBufferPool *membuf.Buffer
@@ -255,8 +256,12 @@ func (r *byteReader) readNBytes(n int) ([]byte, error) {
 
 func (r *byteReader) next(n int) (int, [][]byte) {
 	retCnt := 0
-	// TODO(lance6716): heap escape performance?
-	ret := make([][]byte, 0, len(r.curBuf)-r.curBufIdx+1)
+	var ret [][]byte
+	if need := len(r.curBuf) - r.curBufIdx + 1; need <= len(r.nextScratch) {
+		ret = r.nextScratch[:0]
+	} else {
+		ret = make([][]byte, 0, need)
+	}
 	for r.curBufIdx < len(r.curBuf) && n > 0 {
 		cur := r.curBuf[r.curBufIdx]
 		if r.curBufOffset+n <= len(cur) {

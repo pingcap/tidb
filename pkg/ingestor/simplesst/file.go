@@ -30,6 +30,7 @@ const (
 // KeyValueStore stores key-value pairs and maintains the range properties.
 type KeyValueStore struct {
 	dataWriter objectio.Writer
+	blockWr    *s2BlockWriter
 
 	rc     *RangePropertiesCollector
 	ctx    context.Context
@@ -52,12 +53,32 @@ func NewKeyValueStore(
 	return kvStore
 }
 
+// newCompressedKeyValueStore creates a KeyValueStore that writes S2-compressed
+// blocks aligned with RangePropertiesCollector boundaries.
+func newCompressedKeyValueStore(
+	ctx context.Context,
+	dataWriter objectio.Writer,
+	rangePropertiesCollector *RangePropertiesCollector,
+) *KeyValueStore {
+	return &KeyValueStore{
+		dataWriter: dataWriter,
+		blockWr:    newS2BlockWriter(dataWriter, rangePropertiesCollector),
+		rc:         rangePropertiesCollector,
+		ctx:        ctx,
+	}
+}
+
 // addEncodedData saves encoded key-value pairs to the KeyValueStore.
 // data layout: keyLen + valueLen + key + value. If the accumulated
 // size or key count exceeds the given distance, a new range property will be
 // appended to the RangePropertiesCollector with current status.
 // `key` must be in strictly ascending order for invocations of a KeyValueStore.
 func (s *KeyValueStore) addEncodedData(data []byte) error {
+	if s.blockWr != nil {
+		err := s.blockWr.writeEncodedKV(s.ctx, data)
+		s.offset = s.blockWr.offset
+		return err
+	}
 	_, err := s.dataWriter.Write(s.ctx, data)
 	if err != nil {
 		return err
@@ -82,6 +103,19 @@ func (s *KeyValueStore) AddRawKV(key, val []byte) error {
 	buf := make([]byte, length)
 	encodeToBuf(buf, key, val)
 	return s.addEncodedData(buf[:length])
+}
+
+// FinishFlush flushes any buffered compressed block and appends the final range property.
+func (s *KeyValueStore) FinishFlush() error {
+	if s.blockWr != nil {
+		err := s.blockWr.finish(s.ctx)
+		s.offset = s.blockWr.offset
+		return err
+	}
+	if s.rc != nil {
+		s.rc.onFileEnd()
+	}
+	return nil
 }
 
 // Finish closes the KeyValueStore and append the last range property.

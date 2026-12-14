@@ -151,12 +151,15 @@ func (m *Manager) Stop() {
 func (m *Manager) handleTasksLoop() {
 	defer tidbutil.Recover(metrics.LabelDomain, "handleTasksLoop", m.handleTasksLoop, false)
 	ticker := time.NewTicker(TaskCheckInterval)
+	defer ticker.Stop()
 	for {
+		subtasksReady := handle.SubscribeSubtasksReady()
 		select {
 		case <-m.ctx.Done():
 			m.logger.Info("handle tasks loop done")
 			return
 		case <-ticker.C:
+		case <-subtasksReady:
 		}
 
 		m.handleTasks()

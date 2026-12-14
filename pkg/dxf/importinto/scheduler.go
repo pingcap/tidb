@@ -378,9 +378,18 @@ func (sch *importScheduler) OnPrepare(ctx context.Context, _ storage.TaskHandle,
 	if err != nil {
 		return err
 	}
-	chunkMapPath, err := sch.writePreparedChunkMap(ctx, task.ID, controller.Plan.CloudStorageURI, chunkMap)
-	if err != nil {
-		return err
+	totalChunks := 0
+	for _, chunks := range chunkMap {
+		totalChunks += len(chunks)
+	}
+	var chunkMapPath string
+	if totalChunks <= 32 {
+		taskMeta.ChunkMap = chunkMap
+	} else {
+		chunkMapPath, err = sch.writePreparedChunkMap(ctx, task.ID, controller.Plan.CloudStorageURI, chunkMap)
+		if err != nil {
+			return err
+		}
 	}
 
 	taskMeta.Plan = *controller.Plan

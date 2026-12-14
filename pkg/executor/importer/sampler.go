@@ -305,16 +305,45 @@ func (s *kvSizeSampler) sample(
 		files[i] = s.dataFiles[perm[i]]
 	}
 	rowsPerFile := totalSampleRowCount / len(files)
+	if len(files) == 1 {
+		sourceSize, dataKVSize, indexKVSize, err := s.sampleOneFile(ctx, files[0], ksCodec, rowsPerFile)
+		return &SampledKVSizeResult{
+			SourceSize:  sourceSize,
+			DataKVSize:  dataKVSize,
+			IndexKVSize: indexKVSize,
+		}, err
+	}
+	type fileSampleRes struct {
+		sourceSize  int64
+		dataKVSize  uint64
+		indexKVSize uint64
+		err         error
+	}
+	results := make([]fileSampleRes, len(files))
+	var wg sync.WaitGroup
+	for i, file := range files {
+		wg.Add(1)
+		go func(idx int, f *mydump.SourceFileMeta) {
+			defer wg.Done()
+			ss, dk, ik, err := s.sampleOneFile(ctx, f, ksCodec, rowsPerFile)
+			results[idx] = fileSampleRes{
+				sourceSize:  ss,
+				dataKVSize:  dk,
+				indexKVSize: ik,
+				err:         err,
+			}
+		}(i, file)
+	}
+	wg.Wait()
 	result := &SampledKVSizeResult{}
 	var firstErr error
-	for _, file := range files {
-		sourceSize, dataKVSize, indexKVSize, err := s.sampleOneFile(ctx, file, ksCodec, rowsPerFile)
-		if firstErr == nil {
-			firstErr = err
+	for _, r := range results {
+		if firstErr == nil && r.err != nil {
+			firstErr = r.err
 		}
-		result.SourceSize += sourceSize
-		result.DataKVSize += dataKVSize
-		result.IndexKVSize += indexKVSize
+		result.SourceSize += r.sourceSize
+		result.DataKVSize += r.dataKVSize
+		result.IndexKVSize += r.indexKVSize
 	}
 	return result, firstErr
 }

@@ -21,6 +21,7 @@ import (
 	"io"
 
 	"github.com/docker/go-units"
+	"github.com/klauspost/compress/s2"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/lightning/membuf"
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
@@ -41,6 +42,8 @@ var (
 //   - <key-len> and <value-len> are uint64 in big-endian
 type KVReader struct {
 	byteReader *byteReader
+	decompBuf  []byte
+	decompPos  int
 }
 
 func (r *KVReader) getFileSize() (int64, error) {
@@ -74,11 +77,45 @@ func NewKVReader(
 // the returned key and value will be reused in later calls, so if the caller want
 // to save the KV for later use, it should copy the key and value.
 func (r *KVReader) NextKV() (key, val []byte, err error) {
+	if r.decompPos < len(r.decompBuf) {
+		return r.nextFromDecompBuf()
+	}
 	lenBytes, err := r.byteReader.readNBytes(8)
 	if err != nil {
 		return nil, nil, err
 	}
-	keyLen := int(binary.BigEndian.Uint64(lenBytes))
+	firstWord := binary.BigEndian.Uint64(lenBytes)
+	if firstWord == s2BlockMagic {
+		hdr, err := r.byteReader.readNBytes(8)
+		if err != nil {
+			return nil, nil, noEOF(err)
+		}
+		compLen := int(binary.BigEndian.Uint32(hdr[0:4]))
+		rawLen := int(binary.BigEndian.Uint32(hdr[4:8]))
+		if compLen <= 0 || compLen > s2MaxBlockSize || rawLen <= 0 || rawLen > s2MaxBlockSize {
+			return nil, nil, errors.Errorf("invalid compressed block header: compLen=%d rawLen=%d", compLen, rawLen)
+		}
+		compBytes, err := r.byteReader.readNBytes(compLen)
+		if err != nil {
+			return nil, nil, noEOF(err)
+		}
+		if cap(r.decompBuf) < rawLen {
+			r.decompBuf = make([]byte, rawLen)
+		} else {
+			r.decompBuf = r.decompBuf[:rawLen]
+		}
+		decoded, err := s2.Decode(r.decompBuf, compBytes)
+		if err != nil {
+			return nil, nil, errors.Annotate(err, "s2 decode simplesst block failed")
+		}
+		if len(decoded) != rawLen {
+			return nil, nil, errors.Errorf("s2 decoded length mismatch: got %d, want %d", len(decoded), rawLen)
+		}
+		r.decompBuf = decoded
+		r.decompPos = 0
+		return r.nextFromDecompBuf()
+	}
+	keyLen := int(firstWord)
 	lenBytes, err = r.byteReader.readNBytes(8)
 	if err != nil {
 		return nil, nil, noEOF(err)
@@ -89,6 +126,23 @@ func (r *KVReader) NextKV() (key, val []byte, err error) {
 		return nil, nil, noEOF(err)
 	}
 	return keyAndValue[:keyLen], keyAndValue[keyLen:], nil
+}
+
+func (r *KVReader) nextFromDecompBuf() (key, val []byte, err error) {
+	pos := r.decompPos
+	buf := r.decompBuf
+	if pos+2*LengthBytes > len(buf) {
+		return nil, nil, io.ErrUnexpectedEOF
+	}
+	keyLen := int(binary.BigEndian.Uint64(buf[pos : pos+LengthBytes]))
+	valLen := int(binary.BigEndian.Uint64(buf[pos+LengthBytes : pos+2*LengthBytes]))
+	end := pos + 2*LengthBytes + keyLen + valLen
+	if end > len(buf) {
+		return nil, nil, io.ErrUnexpectedEOF
+	}
+	r.decompPos = end
+	keyStart := pos + 2*LengthBytes
+	return buf[keyStart : keyStart+keyLen], buf[keyStart+keyLen : end], nil
 }
 
 // EnableConcurrentRead enable concurrent read for the reader.

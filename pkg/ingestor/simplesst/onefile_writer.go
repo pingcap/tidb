@@ -132,7 +132,7 @@ func (w *OneFileWriter) lazyInitWriter(ctx context.Context) (err error) {
 
 	w.dataFile, w.dataWriter = dataFile, dataWriter
 	w.statFile, w.statWriter = statFile, statWriter
-	w.kvStore = NewKeyValueStore(ctx, w.dataWriter, w.rc)
+	w.kvStore = newCompressedKeyValueStore(ctx, w.dataWriter, w.rc)
 	return nil
 }
 
@@ -254,14 +254,10 @@ func (w *OneFileWriter) doWriteRow(ctx context.Context, idxKey, idxVal []byte) e
 	length := len(idxKey) + len(idxVal) + LengthBytes*2
 	buf, _ := w.kvBuffer.AllocBytesWithSliceLocation(length)
 	if buf == nil {
-		w.kvBuffer.Reset()
-		buf, _ = w.kvBuffer.AllocBytesWithSliceLocation(length)
-		// we now don't support KV larger than blockSize
-		if buf == nil {
-			return errors.Errorf("failed to allocate kv buffer: %d", length)
+		// 2. flush buffered compressed block and write statistics before resetting kvBuffer.
+		if err := w.kvStore.FinishFlush(); err != nil {
+			return err
 		}
-		// 2. write statistics if one kvBuffer is used.
-		w.kvStore.Finish()
 		encodedStat := w.rc.Encode()
 		_, err := w.statWriter.Write(ctx, encodedStat)
 		if err != nil {
@@ -270,6 +266,12 @@ func (w *OneFileWriter) doWriteRow(ctx context.Context, idxKey, idxVal []byte) e
 		w.rc.Reset()
 		// the new prop should have the same offset with kvStore.
 		w.rc.currProp.Offset = w.kvStore.offset
+		w.kvBuffer.Reset()
+		buf, _ = w.kvBuffer.AllocBytesWithSliceLocation(length)
+		// we now don't support KV larger than blockSize
+		if buf == nil {
+			return errors.Errorf("failed to allocate kv buffer: %d", length)
+		}
 	}
 	encodeToBuf(buf, idxKey, idxVal)
 	w.maxKey = buf[LengthBytes*2 : LengthBytes*2+keyLen]
@@ -340,8 +342,10 @@ func (w *OneFileWriter) closeImpl(ctx context.Context) (err error) {
 		return
 	}
 	if w.dataWriter != nil {
-		// 1. write remaining statistic.
-		w.kvStore.Finish()
+		// 1. flush buffered compressed block and write remaining statistic.
+		if err = w.kvStore.FinishFlush(); err != nil {
+			return err
+		}
 		encodedStat := w.rc.Encode()
 		_, err = w.statWriter.Write(ctx, encodedStat)
 		if err != nil {

@@ -27,6 +27,7 @@ import (
 	"github.com/pingcap/failpoint"
 	brlogutil "github.com/pingcap/tidb/br/pkg/logutil"
 	tidbconfig "github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/domain/sqlsvrapi"
 	"github.com/pingcap/tidb/pkg/dxf/framework/handle"
 	"github.com/pingcap/tidb/pkg/dxf/framework/metering"
@@ -169,7 +170,13 @@ func (s *importStepExecutor) Init(ctx context.Context) (err error) {
 	}
 	// when creating the table importer, it's using plan.ThreadCnt, not the resource
 	// CPU, we should refactor it later, that requires refactors the local backend.
-	tableImporter.Ingestor().SetWorkerConcurrency(int(s.GetResource().CPU.Capacity()))
+	workerConc := int(s.GetResource().CPU.Capacity())
+	if kerneltype.IsNextGen() {
+		// NextGen streams SSTs over HTTP to tikv-worker; allow 2x CPU (8..16) concurrent
+		// I/O streams so SST builds and S3 uploads overlap cleanly without overloading tikv-worker.
+		workerConc = min(max(workerConc*2, 8), 16)
+	}
+	tableImporter.Ingestor().SetWorkerConcurrency(workerConc)
 	s.tableImporter = tableImporter
 	defer func() {
 		if err == nil {
@@ -367,7 +374,7 @@ func (s *importStepExecutor) RunSubtask(ctx context.Context, subtask *proto.Subt
 	}
 
 	sourceOp := operator.NewSimpleDataSource(wctx, tasks)
-	op := newEncodeAndSortOperator(wctx, s, sharedVars, s, subtask.ID, s.concurrency)
+	op := newEncodeAndSortOperator(wctx, s, sharedVars, s, subtask.ID, s.concurrency, subtaskMeta.SingleSubtask)
 	operator.Compose(sourceOp, op)
 
 	ops := []operator.Operator{sourceOp, op}
@@ -765,7 +772,11 @@ func (e *writeAndIngestStepExecutor) Init(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	tableImporter.Ingestor().SetWorkerConcurrency(int(e.GetResource().CPU.Capacity()))
+	workerConc := int(e.GetResource().CPU.Capacity())
+	if kerneltype.IsNextGen() {
+		workerConc = min(max(workerConc*2, 8), 16)
+	}
+	tableImporter.Ingestor().SetWorkerConcurrency(workerConc)
 	e.tableImporter = tableImporter
 	return nil
 }

@@ -24,6 +24,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gogo/protobuf/proto"
@@ -75,6 +76,101 @@ func (m *nextGenSSTMeta) String() string {
 
 var _ WriteClient = &writeClient{}
 
+// bufPipe is a bounded asynchronous pipe between WriteClient.Write and http.Client.Do
+// that recycles staging buffers to avoid per-batch allocations while overlapping
+// KV serialization with chunked HTTP/TCP writes to tikv-worker.
+type bufPipe struct {
+	dataCh         chan []byte
+	freeCh         chan []byte
+	doneCh         chan struct{}
+	closeWriteOnce sync.Once
+	closeReadOnce  sync.Once
+	cur            []byte
+	curOrig        []byte
+}
+
+func newBufPipe() *bufPipe {
+	return &bufPipe{
+		dataCh: make(chan []byte, 4),
+		freeCh: make(chan []byte, 5),
+		doneCh: make(chan struct{}),
+	}
+}
+
+func (p *bufPipe) acquireBuf(need int) []byte {
+	select {
+	case b := <-p.freeCh:
+		if cap(b) >= need {
+			return b[:0]
+		}
+	default:
+	}
+	return make([]byte, 0, need)
+}
+
+func (p *bufPipe) sendBuf(b []byte) error {
+	if len(b) == 0 {
+		return nil
+	}
+	select {
+	case <-p.doneCh:
+		return io.ErrClosedPipe
+	default:
+	}
+	select {
+	case p.dataCh <- b:
+		return nil
+	case <-p.doneCh:
+		return io.ErrClosedPipe
+	}
+}
+
+func (p *bufPipe) Read(dst []byte) (int, error) {
+	for len(p.cur) == 0 {
+		if p.curOrig != nil {
+			select {
+			case p.freeCh <- p.curOrig[:0]:
+			default:
+			}
+			p.curOrig = nil
+		}
+		select {
+		case b, ok := <-p.dataCh:
+			if !ok {
+				return 0, io.EOF
+			}
+			p.curOrig = b
+			p.cur = b
+		case <-p.doneCh:
+			return 0, io.ErrClosedPipe
+		}
+	}
+	n := copy(dst, p.cur)
+	p.cur = p.cur[n:]
+	if len(p.cur) == 0 && p.curOrig != nil {
+		select {
+		case p.freeCh <- p.curOrig[:0]:
+		default:
+		}
+		p.curOrig = nil
+	}
+	return n, nil
+}
+
+func (p *bufPipe) Close() error {
+	p.closeReadOnce.Do(func() {
+		close(p.doneCh)
+	})
+	return nil
+}
+
+func (p *bufPipe) CloseWrite() error {
+	p.closeWriteOnce.Do(func() {
+		close(p.dataCh)
+	})
+	return nil
+}
+
 type writeClient struct {
 	tikvWorkerURL string
 	clusterID     uint64
@@ -84,8 +180,7 @@ type writeClient struct {
 
 	wg         util.WaitGroupWrapper
 	sendReqErr atomic.Error
-	writer     *io.PipeWriter
-	reader     *io.PipeReader
+	pipe       *bufPipe
 	sstMeta    *nextGenSSTMeta
 }
 
@@ -105,18 +200,17 @@ func newWriteClient(
 }
 
 func (w *writeClient) init(ctx context.Context) error {
-	pr, pw := io.Pipe()
+	pipe := newBufPipe()
 	url := fmt.Sprintf("%s/write_sst?cluster_id=%d&commit_ts=%d",
 		w.tikvWorkerURL, w.clusterID, w.commitTS)
-	req, err := http.NewRequestWithContext(ctx, "PUT", url, pr)
+	req, err := http.NewRequestWithContext(ctx, "PUT", url, pipe)
 	if err != nil {
 		return errors.Trace(err)
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
 	w.initTime = time.Now()
+	w.pipe = pipe
 	w.startChunkedHTTPRequest(req)
-	w.reader = pr // PipeReader will be closed by the httpClient.Do automatically
-	w.writer = pw
 	return nil
 }
 
@@ -176,31 +270,28 @@ func (w *writeClient) cause(err error) error {
 }
 
 func (w *writeClient) Write(req *WriteRequest) (err error) {
-	var buf bytes.Buffer
+	need := 0
 	for _, pair := range req.Pairs {
-		keyLen := uint16(len(pair.Key))
-		if err := binary.Write(&buf, binary.LittleEndian, keyLen); err != nil {
-			return errors.Trace(err)
-		}
-		if _, err := buf.Write(pair.Key); err != nil {
-			return errors.Trace(err)
-		}
-		valLen := uint32(len(pair.Value))
-		if err := binary.Write(&buf, binary.LittleEndian, valLen); err != nil {
-			return errors.Trace(err)
-		}
-		if _, err := buf.Write(pair.Value); err != nil {
-			return errors.Trace(err)
-		}
+		need += 6 + len(pair.Key) + len(pair.Value)
 	}
-	if _, err := w.writer.Write(buf.Bytes()); err != nil {
+	if need == 0 {
+		return nil
+	}
+	buf := w.pipe.acquireBuf(need)
+	for _, pair := range req.Pairs {
+		buf = binary.LittleEndian.AppendUint16(buf, uint16(len(pair.Key)))
+		buf = append(buf, pair.Key...)
+		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(pair.Value)))
+		buf = append(buf, pair.Value...)
+	}
+	if err := w.pipe.sendBuf(buf); err != nil {
 		return w.cause(err)
 	}
 	return nil
 }
 
 func (w *writeClient) Recv() (*WriteResponse, error) {
-	if err := w.writer.Close(); err != nil {
+	if err := w.pipe.CloseWrite(); err != nil {
 		return nil, errors.Trace(err)
 	}
 	w.wg.Wait()
@@ -209,7 +300,7 @@ func (w *writeClient) Recv() (*WriteResponse, error) {
 
 func (w *writeClient) Close() {
 	//nolint: errcheck
-	_ = w.writer.Close()
+	_ = w.pipe.CloseWrite()
 	w.wg.Wait()
 }
 
