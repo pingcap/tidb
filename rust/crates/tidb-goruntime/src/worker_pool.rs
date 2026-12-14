@@ -549,10 +549,15 @@ where
 
     // All input is ready. Each worker claims a whole batch, then computes
     // outside the lock; no worker waits for a producer or result consumer.
+    // Go's executor workers are goroutines: from a goroutine they are ones
+    // (`proc::go`), run on the caller's worker while it waits unless an idle
+    // worker takes them, so a short statement's fan-out never crosses
+    // threads and a long one's spreads out.
+    let on_goroutine = crate::proc::is_goroutine();
     for _ in 0..concurrency.min(total) {
         let tasks = Arc::clone(&tasks);
         let result_tx = result_tx.clone();
-        enqueue(Box::new(move || loop {
+        let worker = move || loop {
             let next = tasks
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -560,7 +565,12 @@ where
             let Some((index, task)) = next else { break };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
             let _ = result_tx.send((index, result));
-        }));
+        };
+        if on_goroutine {
+            drop(crate::proc::go(LANE_STACK_BYTES, worker).expect("start a mapped task goroutine"));
+        } else {
+            enqueue(Box::new(worker));
+        }
     }
     drop(result_tx);
 
@@ -586,6 +596,19 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// From a goroutine, `map`'s workers are goroutines (Go's executor
+    /// workers), not pool threads; off one they run on the pool.
+    #[test]
+    fn a_goroutines_map_runs_its_tasks_as_goroutines() {
+        let on_goroutine = || (0..4).map(|_| crate::proc::is_goroutine).collect::<Vec<_>>();
+        let from_goroutine = crate::proc::spawn(256 * 1024, move || map(on_goroutine(), 4))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(from_goroutine, [true; 4]);
+        assert_eq!(map(on_goroutine(), 4), [false; 4]);
+    }
 
     /// Go's `<-done` for a pool task parks the goroutine, not its worker. A
     /// goroutine on the same worker that is handed a mutex's wake must still
