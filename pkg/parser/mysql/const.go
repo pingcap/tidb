@@ -27,7 +27,7 @@ func newInvalidModeErr(s string) error {
 }
 
 const (
-	mysqlCompatibilityVersion = "8.0.11"
+	mysqlCompatibilityVersion = "8.0.17"
 	// VersionSeparator NOTE: DON'T MODIFY THIS VALUE.
 	// We don't store TiDB server version directly inside PD, but stores a concatenated
 	// one with MySQL compatibility version, with this fixed then we can parse TiDB
@@ -95,7 +95,7 @@ func BuildTiDBXReleaseVersion(releaseVersion string) (string, error) {
 }
 
 // BuildTiDBXServerVersion converts mysql.TiDBReleaseVersion into MySQL server version
-// format `8.0.11-TiDB-CLOUD.<4-digit-year-2-digit-month>.<fix-version>`.
+// format `8.0.17-TiDB-CLOUD.<4-digit-year-2-digit-month>.<fix-version>`.
 func BuildTiDBXServerVersion(releaseVersion string) (string, error) {
 	tidbXReleaseVersion, err := BuildTiDBXReleaseVersion(releaseVersion)
 	if err != nil {
