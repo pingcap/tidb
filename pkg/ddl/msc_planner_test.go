@@ -34,6 +34,29 @@ func TestMscPlannerGraph(t *testing.T) {
 		require.NoError(t, p.bindSpecs(stmt.(*ast.AlterTableStmt).Specs))
 		return p
 	}
+	for _, sql := range []string{
+		"add c int not null, add primary key(b,c) nonclustered",
+		"add c int, add unique index u(c) global",
+		"add g int as (b+1) virtual, add index ig(g)",
+		"add c int, add index imix((b+1),c)",
+	} {
+		p := bind(sql)
+		require.NoError(t, p.buildGraph(), sql)
+		require.Equal(t, []mscEdge{{0, 1, edgeData}}, p.edges, sql)
+		require.NoError(t, p.checkCapabilities(), sql)
+	}
+	for _, sql := range []string{
+		"add c int not null, add primary key(c) clustered",
+		"rename column b to x, add primary key(x)",
+		"rename column b to x, add index ix(x) global",
+		"rename column b to x, add g int as (x+1), add index ig(g)",
+		"add c int, add index imix((c+1),c)",
+		"rename column b to x, add c int, add index imix((x+1),c)",
+	} {
+		p := bind(sql)
+		require.NoError(t, p.buildGraph(), sql)
+		require.True(t, dbterror.ErrRunMultiSchemaChanges.Equal(p.checkCapabilities()), sql)
+	}
 	p := bind("rename column b to x, add index ix(x,f), add column f int after x")
 	require.NoError(t, p.buildGraph())
 	require.NoError(t, p.checkCapabilities())
@@ -67,4 +90,16 @@ func TestMscPlannerExpressionProjection(t *testing.T) {
 		require.Empty(t, b.planner.projectedTable.Indices)
 		require.Len(t, b.info.SubJobs, 1)
 	}
+}
+
+func TestMscPlannerMixedIndexPublication(t *testing.T) {
+	added := &model.ColumnInfo{Offset: 0, State: model.StateWriteReorganization}
+	hidden := &model.ColumnInfo{Offset: 1, Hidden: true, State: model.StateNone}
+	idx := &model.IndexInfo{Columns: []*model.IndexColumn{{Offset: 1}, {Offset: 0}}}
+	tbl := &model.TableInfo{Columns: []*model.ColumnInfo{added, hidden}, Indices: []*model.IndexInfo{idx}}
+	moveAndUpdateHiddenColumnsToPublic(tbl, idx)
+	require.Equal(t, model.StateWriteReorganization, added.State)
+	require.Equal(t, model.StatePublic, hidden.State)
+	require.Same(t, hidden, tbl.Columns[0])
+	require.Same(t, added, tbl.Columns[idx.Columns[1].Offset])
 }

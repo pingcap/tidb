@@ -426,10 +426,10 @@ func (p *mscPlanner) checkCapabilities() error {
 			}
 			return mscConflict(slot)
 		case edgeData:
-			if err := checkDependentColumn(from); err != nil {
+			if err := checkDependentColumn(from, true); err != nil {
 				return err
 			}
-			if err := checkColumnConsumer(to); err != nil {
+			if err := p.checkColumnConsumer(to, edge.kind); err != nil {
 				return err
 			}
 		case edgePrePublishName:
@@ -440,7 +440,7 @@ func (p *mscPlanner) checkCapabilities() error {
 			if col := model.FindColumnInfo(p.origTable.Columns, to.OldColumnName.Name.L); col != nil && col.IsGenerated() {
 				return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("rename generated column")
 			}
-			if err := checkColumnConsumer(from); err != nil {
+			if err := p.checkColumnConsumer(from, edge.kind); err != nil {
 				return err
 			}
 		}
@@ -448,33 +448,54 @@ func (p *mscPlanner) checkCapabilities() error {
 	return nil
 }
 
-func checkDependentColumn(s *ast.AlterTableSpec) error {
+func checkDependentColumn(s *ast.AlterTableSpec, producer bool) error {
 	for _, opt := range s.NewColumns[0].Options {
 		switch opt.Tp {
-		case ast.ColumnOptionGenerated, ast.ColumnOptionCheck, ast.ColumnOptionPrimaryKey, ast.ColumnOptionUniqKey, ast.ColumnOptionReference:
+		case ast.ColumnOptionGenerated:
+			// A generated column that also consumes a new or renamed column
+			// is rejected when we check that dependency.
+			if !producer || opt.Stored {
+				return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("dependent generated column")
+			}
+		case ast.ColumnOptionCheck, ast.ColumnOptionPrimaryKey, ast.ColumnOptionUniqKey, ast.ColumnOptionReference:
 			return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("dependent column option")
 		}
 	}
 	return nil
 }
 
-func checkColumnConsumer(s *ast.AlterTableSpec) error {
+func (p *mscPlanner) checkColumnConsumer(s *ast.AlterTableSpec, kind mscEdgeKind) error {
 	switch s.Tp {
 	case ast.AlterTableAddColumns:
-		return checkDependentColumn(s)
+		return checkDependentColumn(s, false)
 	case ast.AlterTableAddConstraint:
 		c := s.Constraint
 		switch c.Tp {
 		case ast.ConstraintKey, ast.ConstraintIndex, ast.ConstraintUniqKey, ast.ConstraintUniq, ast.ConstraintUniqIndex:
+		case ast.ConstraintPrimaryKey:
+			if kind != edgeData || p.origTable.PKIsHandle || p.origTable.IsCommonHandle ||
+				(c.Option != nil && c.Option.PrimaryKeyTp == ast.PrimaryKeyTypeClustered) {
+				return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("dependent primary key")
+			}
 		default:
 			return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("dependent constraint")
 		}
-		if o := c.Option; o != nil && (o.Global || o.Condition != nil || o.Tp == ast.IndexTypeHypo) {
+		if o := c.Option; o != nil && (o.Condition != nil || o.Tp == ast.IndexTypeHypo || (o.Global && kind != edgeData)) {
 			return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("dependent index option")
 		}
 		for _, part := range c.Keys {
-			if part.Expr != nil {
+			if part.Expr == nil {
+				continue
+			}
+			// Hidden columns are built against the original schema.
+			if kind != edgeData || c.Tp == ast.ConstraintPrimaryKey {
 				return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("dependent expression index")
+			}
+			for _, col := range FindColumnNamesInExpr(part.Expr) {
+				key, ok := p.names[nameSlot{objColumn, col.Name.L}]
+				if !ok || key.id < 0 || p.objects[key].renamed {
+					return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("dependent expression index")
+				}
 			}
 		}
 	default:

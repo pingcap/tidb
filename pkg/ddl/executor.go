@@ -5554,7 +5554,7 @@ func (e *executor) createPrimaryKey(bctx *mscBuildCtx, ctx sessionctx.Context, t
 		}
 	}
 
-	tblInfo := t.Meta()
+	tblInfo := bctx.validationTable(t.Meta())
 	// Check before the job is put to the queue.
 	// This check is redundant, but useful. If DDL check fail before the job is put
 	// to job queue, the fail path logic is particularly fast.
@@ -5567,6 +5567,14 @@ func (e *executor) createPrimaryKey(bctx *mscBuildCtx, ctx sessionctx.Context, t
 	}
 	if _, err = CheckPKOnGeneratedColumn(tblInfo, indexPartSpecifications); err != nil {
 		return err
+	}
+
+	// The owner's NULL-to-NOT-NULL conversion requires a public column.
+	for _, part := range indexColumns {
+		col := tblInfo.Columns[part.Offset]
+		if col.ID < 0 && !mysql.HasNotNullFlag(col.GetFlag()) {
+			return dbterror.ErrPrimaryCantHaveNull
+		}
 	}
 
 	if err = checkCreateGlobalIndex(ctx.GetSessionVars().StmtCtx.ErrCtx(), tblInfo, "PRIMARY", indexColumns, true, indexOption != nil && indexOption.Global); err != nil {

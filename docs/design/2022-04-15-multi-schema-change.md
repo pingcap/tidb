@@ -217,7 +217,14 @@ ALTER TABLE t RENAME COLUMN b TO x, ADD INDEX ix(x), ADD COLUMN f INT AFTER x;
 
 The planner derives a directed graph of ordering constraints. A new column precedes its consumers. Consumers of a renamed column precede the rename because the owner still sees the old name during backfill. The last example adds f after b, builds ix on b, then publishes the rename. The compiler translates names in job arguments without changing the SQL statement. It emits ordinary sub-jobs in topological order, so rollback can use the reverse order. Planning state stays in the submitting server.
 
-Dependent statements support plain columns and secondary indexes, including unique indexes. The capability check rejects dependent plans involving generated columns, checks, MODIFY or CHANGE COLUMN, primary keys, expression indexes, partial indexes, global indexes, hypothetical indexes or columnar indexes. Reusing a released index name remains unsupported. For dependent statements, ready column additions run first and renames run last. The compiler merges secondary index builds at the position of the last build, after all required additions and before any dependent rename. Statements that add foreign keys keep their original index jobs.
+The planner checks every clause against the general multi-schema allow-list. Additional restrictions apply to the endpoints of each dependency. For example, an unrelated `MODIFY COLUMN` or expression index can accompany `ADD COLUMN c INT, ADD INDEX ic(c)`.
+
+- A secondary index, including a unique or global index, can use a newly added column. A new virtual generated column can supply an index key if it depends only on existing, unchanged columns. Stored generated columns and chains of new generated columns are unsupported.
+- A mixed index such as `ADD INDEX imix((a + 1), c)` can use a new column as a plain key part. The expression must use existing, unchanged columns. The index job publishes only its hidden expression columns. The added column stays in write reorganization until the column job publishes it.
+- A nonclustered primary key can use newly added columns declared `NOT NULL`. For example, `ADD PRIMARY KEY (a, c), ADD COLUMN c INT NOT NULL DEFAULT 1` works in either clause order. A nullable new key column returns error 1171 because the owner cannot convert it to `NOT NULL` before publication.
+- A rename can supply an `AFTER` target or a plain local secondary index key. Dependent primary keys, global indexes and expressions cannot consume a rename. Dependent partial and hypothetical indexes and reuse of released names remain unsupported.
+
+For dependent statements, ready column additions run first and renames run last. The compiler merges secondary index builds at the position of the last build, after all required additions and before any dependent rename. Statements that add foreign keys keep their original index jobs.
 
 ## Future Work
 

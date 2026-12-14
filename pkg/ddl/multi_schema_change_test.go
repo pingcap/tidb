@@ -1135,7 +1135,8 @@ func TestMultiSchemaChangeColumnDependencies(t *testing.T) {
 		tk.MustExec("set global tidb_enable_dist_task=" + mode)
 		tk.MustExec("create table t(a int,b int)")
 		tk.MustExec("insert into t values(1,2)")
-		tk.MustExec("alter table t add column c int default 3, add index ic(c)")
+		tk.MustExec("alter table t add column c int not null default 3, add index ic(c)")
+		tk.MustQuery("select c from t force index(ic) where c=3").Check(testkit.Rows("3"))
 		tk.MustExec("alter table t add column d int default 4 first, add column e int default 5 after d, add index ide(d,e)")
 		tk.MustExec("alter table t add index ih(h), add column h int default 8")
 		tk.MustQuery("select * from t").Check(testkit.Rows("4 5 1 2 3 8"))
@@ -1152,11 +1153,57 @@ func TestMultiSchemaChangeColumnDependencies(t *testing.T) {
 	}
 }
 
+func TestMultiSchemaChangePrimaryKeyDependency(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	for _, sql := range []string{
+		"alter table t add column c int not null default 1, add primary key(a,c)",
+		"alter table t add primary key(a,c) nonclustered, add column c int not null default 1",
+	} {
+		tk.MustExec("create table t(a int,b int)")
+		tk.MustExec("insert into t values(1,2)")
+		runMultiSchemaWithDML(t, store, tk, sql)
+		tk.MustQuery("select a,c from t force index(`primary`) where a=1").Check(testkit.Rows("1 1"))
+		tk.MustGetErrCode("insert into t(a,b) values(1,3)", errno.ErrDupEntry)
+		tk.MustExec("drop table t")
+	}
+	tk.MustExec("create table t(a int,b int)")
+	tk.MustExec("insert into t values(1,2),(1,3)")
+	tk.MustGetErrCode("alter table t add column c int default 1, add primary key(a,c)", errno.ErrPrimaryCantHaveNull)
+	tk.MustGetErrCode("alter table t add column c int not null default 1, add primary key(a,c)", errno.ErrDupEntry)
+	tk.MustQuery("select * from t order by b").Check(testkit.Rows("1 2", "1 3"))
+	tk.MustQuery("show index from t").Check(testkit.Rows())
+	tk.MustExec("admin check table t")
+}
+
+func TestMultiSchemaChangeIndexDependencies(t *testing.T) {
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk.MustExec("use test")
+	tk.MustExec("create table t(a int) partition by hash(a) partitions 2")
+	tk.MustExec("insert into t values(1)")
+	tk.MustExec("alter table t add column c int default 1, add unique index u(c) global")
+	tk.MustGetErrCode("insert into t(a) values(2)", errno.ErrDupEntry)
+	tk.MustExec("admin check table t")
+	tk.MustExec("drop table t")
+
+	tk.MustExec("create table t(a int)")
+	tk.MustExec("insert into t values(1),(2)")
+	tk.MustGetErrCode("alter table t add g int as (a+1) stored, add index ig(g)", errno.ErrUnsupportedDDLOperation)
+	tk.MustGetErrCode("alter table t add c int, add g int as (c+1), add index ig(g)", errno.ErrUnsupportedDDLOperation)
+	tk.MustExec("alter table t add column g int as (a+1) virtual, add index ig(g)")
+	tk.MustQuery("select a from t force index(ig) where g=3").Check(testkit.Rows("2"))
+	tk.MustExec("admin check table t")
+	tk.MustExec("alter table t add column c int default 1, add index imix((a+1),c)")
+	tk.MustQuery("select a from t force index(imix) where a+1=2 and c=1").Check(testkit.Rows("1"))
+	tk.MustExec("admin check table t")
+}
+
 func TestMultiSchemaChangeDependencyErrors(t *testing.T) {
 	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
 	tk.MustExec("use test")
 	tk.MustExec("create table t(a int,b int)")
-	for _, extra := range []string{"add d int as (c+1)", "add index ie((c+1))", "add index ip(c) where a>0", "add index ig(c) global", "add primary key(c)", "add index ih(c) using hypo"} {
+	for _, extra := range []string{"add d int as (c+1)", "add index ie((c+1))", "add index ip(c) where a>0", "add index ih(c) using hypo"} {
 		tk.MustGetErrCode("alter table t add c int,"+extra, errno.ErrUnsupportedDDLOperation)
 	}
 	tk.MustGetErrCode("alter table t add d int after c,add c int", errno.ErrBadField)

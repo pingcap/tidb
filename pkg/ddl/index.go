@@ -192,9 +192,24 @@ func buildIndexColumns(ctx *metabuild.Context, columns []*model.ColumnInfo, inde
 
 // CheckPKOnGeneratedColumn checks the specification of PK is valid.
 func CheckPKOnGeneratedColumn(tblInfo *model.TableInfo, indexPartSpecifications []*ast.IndexPartSpecification) (*model.ColumnInfo, error) {
+	return checkPKColumns(tblInfo, indexPartSpecifications, false)
+}
+
+// An earlier ADD COLUMN sub-job stops at write reorganization until the
+// multi-schema change publishes all of its sub-jobs together.
+func checkPKColumnsWithAddingColumns(tblInfo *model.TableInfo, parts []*ast.IndexPartSpecification) (*model.ColumnInfo, error) {
+	return checkPKColumns(tblInfo, parts, true)
+}
+
+func checkPKColumns(tblInfo *model.TableInfo, parts []*ast.IndexPartSpecification, allowAdding bool) (*model.ColumnInfo, error) {
 	var lastCol *model.ColumnInfo
-	for _, colName := range indexPartSpecifications {
-		lastCol = tblInfo.FindPublicColumnByName(colName.Column.Name.L)
+	for _, colName := range parts {
+		lastCol = model.FindColumnInfo(tblInfo.Columns, colName.Column.Name.L)
+		if lastCol != nil && lastCol.State != model.StatePublic {
+			if !allowAdding || lastCol.State != model.StateWriteReorganization || lastCol.ChangeStateInfo != nil || lastCol.Hidden {
+				lastCol = nil
+			}
+		}
 		if lastCol == nil {
 			return nil, dbterror.ErrKeyColumnDoesNotExits.GenWithStackByArgs(colName.Column.Name)
 		}
@@ -808,28 +823,19 @@ func checkPrimaryKeyNotNull(jobCtx *jobContext, w *worker, job *model.Job,
 // moves the hidden columns to proper offsets, so that Table.Columns' states meet the assumption of
 // [public, public, ..., public, non-public, non-public, ..., non-public].
 func moveAndUpdateHiddenColumnsToPublic(tblInfo *model.TableInfo, idxInfo *model.IndexInfo) {
-	hiddenColOffset := make(map[int]struct{}, 0)
+	firstNonPublicPos := 0
 	for _, col := range idxInfo.Columns {
-		if tblInfo.Columns[col.Offset].Hidden {
-			hiddenColOffset[col.Offset] = struct{}{}
+		colInfo := tblInfo.Columns[col.Offset]
+		if !colInfo.Hidden {
+			continue
 		}
-	}
-	if len(hiddenColOffset) == 0 {
-		return
-	}
-	// Find the first non-public column.
-	firstNonPublicPos := len(tblInfo.Columns) - 1
-	for i, c := range tblInfo.Columns {
-		if c.State != model.StatePublic {
-			firstNonPublicPos = i
-			break
+		// Moving a hidden column also changes offsets of later key parts.
+		for firstNonPublicPos < col.Offset && tblInfo.Columns[firstNonPublicPos].State == model.StatePublic {
+			firstNonPublicPos++
 		}
-	}
-	for _, col := range idxInfo.Columns {
-		tblInfo.Columns[col.Offset].State = model.StatePublic
-		if _, needMove := hiddenColOffset[col.Offset]; needMove {
-			tblInfo.MoveColumnInfo(col.Offset, firstNonPublicPos)
-		}
+		colInfo.State = model.StatePublic
+		tblInfo.MoveColumnInfo(col.Offset, firstNonPublicPos)
+		firstNonPublicPos++
 	}
 }
 
@@ -882,7 +888,12 @@ func checkAndBuildIndexInfo(
 		return nil, errors.Trace(err)
 	}
 	if isPK {
-		if _, err = CheckPKOnGeneratedColumn(tblInfo, args.IndexPartSpecifications); err != nil {
+		if job.MultiSchemaInfo != nil {
+			_, err = checkPKColumnsWithAddingColumns(tblInfo, args.IndexPartSpecifications)
+		} else {
+			_, err = CheckPKOnGeneratedColumn(tblInfo, args.IndexPartSpecifications)
+		}
+		if err != nil {
 			return nil, err
 		}
 	}
