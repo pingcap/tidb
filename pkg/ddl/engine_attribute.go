@@ -339,11 +339,6 @@ func onAlterTableStorageClassSettings(storageClass json.RawMessage, tblInfo *mod
 	return nil
 }
 
-// AlterTableEngineAttribute updates the table engine attribute.
-func (e *executor) AlterTableEngineAttribute(ctx sessionctx.Context, ident ast.Ident, engineAttribute string) error {
-	return e.alterTableEngineAttribute(nil, ctx, ident, engineAttribute)
-}
-
 func (e *executor) alterTableEngineAttribute(bctx *mscBuildCtx, ctx sessionctx.Context, ident ast.Ident, engineAttribute string) error {
 	is := e.infoCache.GetLatest()
 	schema, ok := is.SchemaByName(ident.Schema)

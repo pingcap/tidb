@@ -2546,10 +2546,6 @@ func (e *executor) submitMultiSchemaChange(ctx sessionctx.Context, ti ast.Ident,
 	return e.DoDDLJob(ctx, job)
 }
 
-func (e *executor) RebaseAutoID(ctx sessionctx.Context, ident ast.Ident, newBase int64, tp autoid.AllocatorType, force bool) error {
-	return e.rebaseAutoID(nil, ctx, ident, newBase, tp, force)
-}
-
 func (e *executor) rebaseAutoID(bctx *mscBuildCtx, ctx sessionctx.Context, ident ast.Ident, newBase int64, tp autoid.AllocatorType, force bool) error {
 	schema, t, err := e.getSchemaAndTableByIdent(ident)
 	if err != nil {
@@ -2674,11 +2670,6 @@ func (e *executor) getSchemaAndTableByIdent(tableIdent ast.Ident) (dbInfo *model
 		return nil, nil, infoschema.ErrTableNotExists.GenWithStackByArgs(tableIdent.Schema, tableIdent.Name)
 	}
 	return schema, t, nil
-}
-
-// AddColumn will add a new column to the table.
-func (e *executor) AddColumn(ctx sessionctx.Context, ti ast.Ident, spec *ast.AlterTableSpec) error {
-	return e.addColumn(nil, ctx, ti, spec)
 }
 
 func (e *executor) addColumn(bctx *mscBuildCtx, ctx sessionctx.Context, ti ast.Ident, spec *ast.AlterTableSpec) error {
@@ -3735,11 +3726,6 @@ func (e *executor) ExchangeTablePartition(ctx sessionctx.Context, ident ast.Iden
 	return nil
 }
 
-// DropColumn will drop a column from the table, now we don't support drop the column with index covered.
-func (e *executor) DropColumn(ctx sessionctx.Context, ti ast.Ident, spec *ast.AlterTableSpec) error {
-	return e.dropColumn(nil, ctx, ti, spec)
-}
-
 func (e *executor) dropColumn(bctx *mscBuildCtx, ctx sessionctx.Context, ti ast.Ident, spec *ast.AlterTableSpec) error {
 	schema, t, err := e.getSchemaAndTableByIdent(ti)
 	if err != nil {
@@ -3911,13 +3897,6 @@ func (e *executor) getModifiableColumnJob(
 	return GetModifiableColumnJob(ctx, sctx, is, ident, originalColName, schema, t, spec)
 }
 
-// ChangeColumn renames an existing column and modifies the column's definition,
-// currently we only support limited kind of changes
-// that do not need to change or check data on the table.
-func (e *executor) ChangeColumn(ctx context.Context, sctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
-	return e.changeColumn(ctx, nil, sctx, ident, spec)
-}
-
 func (e *executor) changeColumn(ctx context.Context, bctx *mscBuildCtx, sctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
 	specNewColumn := spec.NewColumns[0]
 	if len(specNewColumn.Name.Schema.O) != 0 && ident.Schema.L != specNewColumn.Name.Schema.L {
@@ -3991,11 +3970,6 @@ func checkMaskingPolicyOnModifyColumn(
 	return checkMaskingPolicyColumn(newCol)
 }
 
-// RenameColumn renames an existing column.
-func (e *executor) RenameColumn(ctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
-	return e.renameColumn(nil, ctx, ident, spec)
-}
-
 func (e *executor) renameColumn(bctx *mscBuildCtx, ctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
 	oldColName := spec.OldColumnName.Name
 	newColName := spec.NewColumnName.Name
@@ -4065,12 +4039,6 @@ func (e *executor) renameColumn(bctx *mscBuildCtx, ctx sessionctx.Context, ident
 	return errors.Trace(err)
 }
 
-// ModifyColumn does modification on an existing column, currently we only support limited kind of changes
-// that do not need to change or check data on the table.
-func (e *executor) ModifyColumn(ctx context.Context, sctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
-	return e.modifyColumn(ctx, nil, sctx, ident, spec)
-}
-
 func (e *executor) modifyColumn(ctx context.Context, bctx *mscBuildCtx, sctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
 	specNewColumn := spec.NewColumns[0]
 	if len(specNewColumn.Name.Schema.O) != 0 && ident.Schema.L != specNewColumn.Name.Schema.L {
@@ -4105,10 +4073,6 @@ func (e *executor) modifyColumn(ctx context.Context, bctx *mscBuildCtx, sctx ses
 		return nil
 	}
 	return errors.Trace(err)
-}
-
-func (e *executor) AlterColumn(ctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
-	return e.alterColumn(nil, ctx, ident, spec)
 }
 
 func (e *executor) alterColumn(bctx *mscBuildCtx, ctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
@@ -4170,11 +4134,6 @@ func (e *executor) alterColumn(bctx *mscBuildCtx, ctx sessionctx.Context, ident 
 	}
 	err = bctx.submit(e, ctx, NewJobWrapperWithArgs(job, args, false))
 	return errors.Trace(err)
-}
-
-// AlterTableComment updates the table comment information.
-func (e *executor) AlterTableComment(ctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
-	return e.alterTableComment(nil, ctx, ident, spec)
 }
 
 func (e *executor) alterTableComment(bctx *mscBuildCtx, ctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
@@ -4239,11 +4198,6 @@ func (e *executor) AlterTableAutoIDCache(ctx sessionctx.Context, ident ast.Ident
 	}
 	err = e.doDDLJob2(ctx, job, args)
 	return errors.Trace(err)
-}
-
-// AlterTableCharsetAndCollate changes the table charset and collate.
-func (e *executor) AlterTableCharsetAndCollate(ctx sessionctx.Context, ident ast.Ident, toCharset, toCollate string, needsOverwriteCols bool) error {
-	return e.alterTableCharsetAndCollate(nil, ctx, ident, toCharset, toCollate, needsOverwriteCols)
 }
 
 func (e *executor) alterTableCharsetAndCollate(bctx *mscBuildCtx, ctx sessionctx.Context, ident ast.Ident, toCharset, toCollate string, needsOverwriteCols bool) error {
@@ -4790,13 +4744,7 @@ func checkIndexLengthWithNewCharset(tblInfo *model.TableInfo, toCharset, toColla
 	return nil
 }
 
-// RenameIndex renames an index.
-// In TiDB, indexes are case-insensitive (so index 'a' and 'A" are considered the same index),
-// but index names are case-sensitive (we can rename index 'a' to 'A')
-func (e *executor) RenameIndex(ctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
-	return e.renameIndex(nil, ctx, ident, spec)
-}
-
+// Index lookup is case-insensitive, but an index can be renamed from 'a' to 'A'.
 func (e *executor) renameIndex(bctx *mscBuildCtx, ctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
 	is := e.infoCache.GetLatest()
 	schema, ok := is.SchemaByName(ident.Schema)
@@ -5590,11 +5538,6 @@ func checkCreateGlobalIndex(ec errctx.Context, tblInfo *model.TableInfo, indexNa
 	return nil
 }
 
-func (e *executor) CreatePrimaryKey(ctx sessionctx.Context, ti ast.Ident, indexName ast.CIStr,
-	indexPartSpecifications []*ast.IndexPartSpecification, indexOption *ast.IndexOption) error {
-	return e.createPrimaryKey(nil, ctx, ti, indexName, indexPartSpecifications, indexOption)
-}
-
 func (e *executor) createPrimaryKey(bctx *mscBuildCtx, ctx sessionctx.Context, ti ast.Ident, indexName ast.CIStr,
 	indexPartSpecifications []*ast.IndexPartSpecification, indexOption *ast.IndexOption) error {
 	if indexOption != nil && indexOption.Condition != nil {
@@ -6215,10 +6158,6 @@ func buildFKInfo(fkName ast.CIStr, keys []*ast.IndexPartSpecification, refer *as
 	return fkInfo, nil
 }
 
-func (e *executor) CreateForeignKey(ctx sessionctx.Context, ti ast.Ident, fkName ast.CIStr, keys []*ast.IndexPartSpecification, refer *ast.ReferenceDef) error {
-	return e.createForeignKey(nil, ctx, ti, fkName, keys, refer)
-}
-
 func (e *executor) createForeignKey(bctx *mscBuildCtx, ctx sessionctx.Context, ti ast.Ident, fkName ast.CIStr, keys []*ast.IndexPartSpecification, refer *ast.ReferenceDef) error {
 	is := e.infoCache.GetLatest()
 	schema, ok := is.SchemaByName(ti.Schema)
@@ -6303,10 +6242,6 @@ func (e *executor) createForeignKey(bctx *mscBuildCtx, ctx sessionctx.Context, t
 		return e.submitMultiSchemaChange(ctx, ti, bctx.info, localPlanner)
 	}
 	return errors.Trace(err)
-}
-
-func (e *executor) DropForeignKey(ctx sessionctx.Context, ti ast.Ident, fkName ast.CIStr) error {
-	return e.dropForeignKey(nil, ctx, ti, fkName)
 }
 
 func (e *executor) dropForeignKey(bctx *mscBuildCtx, ctx sessionctx.Context, ti ast.Ident, fkName ast.CIStr) error {
@@ -7039,10 +6974,6 @@ func (e *executor) AlterSequence(ctx sessionctx.Context, stmt *ast.AlterSequence
 
 func (e *executor) DropSequence(ctx sessionctx.Context, stmt *ast.DropSequenceStmt) (err error) {
 	return e.dropTableObject(ctx, stmt.Sequences, stmt.IfExists, sequenceObject, false)
-}
-
-func (e *executor) AlterIndexVisibility(ctx sessionctx.Context, ident ast.Ident, indexName ast.CIStr, visibility ast.IndexVisibility) error {
-	return e.alterIndexVisibility(nil, ctx, ident, indexName, visibility)
 }
 
 func (e *executor) alterIndexVisibility(bctx *mscBuildCtx, ctx sessionctx.Context, ident ast.Ident, indexName ast.CIStr, visibility ast.IndexVisibility) error {

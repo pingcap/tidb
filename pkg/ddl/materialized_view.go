@@ -1146,7 +1146,7 @@ func (e *executor) addMaterializedViewLogColumns(ctx sessionctx.Context, schemaN
 		specs = append(specs, materializedViewLogColumnSpec(baseCols[i], afterCol))
 	}
 	if len(specs) == 1 {
-		return e.AddColumn(ctx, ident, specs[0])
+		return e.addColumn(nil, ctx, ident, specs[0])
 	}
 	_, t, err := e.getSchemaAndTableByIdent(ident)
 	if err != nil {
