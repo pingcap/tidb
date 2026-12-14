@@ -117,21 +117,23 @@ func (e *ChecksumTableExec) Next(_ context.Context, req *chunk.Chunk) error {
 }
 
 func (e *ChecksumTableExec) buildTasks(ctx context.Context) ([]*checksumTask, error) {
+	// Any affinity table needs the PD-derived budget, even when the session
+	// already carries an extended @@tikv_client_read_timeout. The lookup runs
+	// once per statement. Each table then resolves its own timeout once, so
+	// partitions and indexes do not read the global config again.
 	var affinityDeadlineMs uint64
-	if explicitChecksumReadTimeout(e.Ctx().GetSessionVars()) == 0 {
-		for _, t := range e.tables {
-			// Only an affinity table without an extended @@tikv_client_read_timeout
-			// needs the derived deadline, so the PD lookup is skipped otherwise.
-			if t.tableInfo.Affinity != nil {
-				affinityDeadlineMs = AffinityChecksumReadTimeoutMs(ctx)
-				break
-			}
+	for _, t := range e.tables {
+		if t.tableInfo.Affinity != nil {
+			affinityDeadlineMs = AffinityChecksumReadTimeoutMs(ctx)
+			break
 		}
 	}
 	allTasks := make([][]*checksumTask, 0, len(e.tables))
 	taskCnt := 0
+	sessVars := e.Ctx().GetSessionVars()
 	for _, t := range e.tables {
-		tasks, err := t.buildTasks(e.Ctx(), affinityDeadlineMs)
+		readTimeoutMs := checksumTiKVClientReadTimeout(sessVars, t.tableInfo, affinityDeadlineMs)
+		tasks, err := t.buildTasks(e.Ctx(), readTimeoutMs)
 		if err != nil {
 			return nil, err
 		}
@@ -235,19 +237,19 @@ func newChecksumContext(db *model.DBInfo, table *model.TableInfo, startTs uint64
 	}
 }
 
-func (c *checksumContext) buildTasks(ctx sessionctx.Context, affinityDeadlineMs uint64) ([]*checksumTask, error) {
+func (c *checksumContext) buildTasks(ctx sessionctx.Context, readTimeoutMs uint64) ([]*checksumTask, error) {
 	var partDefs []model.PartitionDefinition
 	if part := c.tableInfo.Partition; part != nil {
 		partDefs = part.Definitions
 	}
 
 	reqs := make([]*checksumTask, 0, (len(c.tableInfo.Indices)+1)*(len(partDefs)+1))
-	if err := c.appendRequest4PhysicalTable(ctx, c.tableInfo.ID, c.tableInfo.ID, &reqs, affinityDeadlineMs); err != nil {
+	if err := c.appendRequest4PhysicalTable(ctx, c.tableInfo.ID, c.tableInfo.ID, &reqs, readTimeoutMs); err != nil {
 		return nil, err
 	}
 
 	for _, partDef := range partDefs {
-		if err := c.appendRequest4PhysicalTable(ctx, c.tableInfo.ID, partDef.ID, &reqs, affinityDeadlineMs); err != nil {
+		if err := c.appendRequest4PhysicalTable(ctx, c.tableInfo.ID, partDef.ID, &reqs, readTimeoutMs); err != nil {
 			return nil, err
 		}
 	}
@@ -260,9 +262,9 @@ func (c *checksumContext) appendRequest4PhysicalTable(
 	tableID int64,
 	physicalTableID int64,
 	reqs *[]*checksumTask,
-	affinityDeadlineMs uint64,
+	readTimeoutMs uint64,
 ) error {
-	req, err := c.buildTableRequest(ctx, physicalTableID, affinityDeadlineMs)
+	req, err := c.buildTableRequest(ctx, physicalTableID, readTimeoutMs)
 	if err != nil {
 		return err
 	}
@@ -277,7 +279,7 @@ func (c *checksumContext) appendRequest4PhysicalTable(
 		if indexInfo.State != model.StatePublic {
 			continue
 		}
-		req, err = c.buildIndexRequest(ctx, physicalTableID, indexInfo, affinityDeadlineMs)
+		req, err = c.buildIndexRequest(ctx, physicalTableID, indexInfo, readTimeoutMs)
 		if err != nil {
 			return err
 		}
@@ -292,7 +294,7 @@ func (c *checksumContext) appendRequest4PhysicalTable(
 	return nil
 }
 
-func (c *checksumContext) buildTableRequest(ctx sessionctx.Context, physicalTableID int64, affinityDeadlineMs uint64) (*kv.Request, error) {
+func (c *checksumContext) buildTableRequest(ctx sessionctx.Context, physicalTableID int64, readTimeoutMs uint64) (*kv.Request, error) {
 	checksum := &tipb.ChecksumRequest{
 		ScanOn:    tipb.ChecksumScanOn_Table,
 		Algorithm: tipb.ChecksumAlgorithm_Crc64_Xor,
@@ -306,7 +308,7 @@ func (c *checksumContext) buildTableRequest(ctx sessionctx.Context, physicalTabl
 	}
 
 	var builder distsql.RequestBuilder
-	builder.Request.TiKVClientReadTimeout = checksumTiKVClientReadTimeout(ctx.GetSessionVars(), c.tableInfo, affinityDeadlineMs)
+	builder.Request.TiKVClientReadTimeout = readTimeoutMs
 	builder.SetResourceGroupTagger(ctx.GetSessionVars().StmtCtx.GetResourceGroupTagger())
 	return builder.SetHandleRanges(ctx.GetDistSQLCtx(), physicalTableID, c.tableInfo.IsCommonHandle, ranges).
 		SetChecksumRequest(checksum).
@@ -317,7 +319,7 @@ func (c *checksumContext) buildTableRequest(ctx sessionctx.Context, physicalTabl
 		Build()
 }
 
-func (c *checksumContext) buildIndexRequest(ctx sessionctx.Context, physicalTableID int64, indexInfo *model.IndexInfo, affinityDeadlineMs uint64) (*kv.Request, error) {
+func (c *checksumContext) buildIndexRequest(ctx sessionctx.Context, physicalTableID int64, indexInfo *model.IndexInfo, readTimeoutMs uint64) (*kv.Request, error) {
 	checksum := &tipb.ChecksumRequest{
 		ScanOn:    tipb.ChecksumScanOn_Index,
 		Algorithm: tipb.ChecksumAlgorithm_Crc64_Xor,
@@ -326,7 +328,7 @@ func (c *checksumContext) buildIndexRequest(ctx sessionctx.Context, physicalTabl
 	ranges := ranger.FullRange()
 
 	var builder distsql.RequestBuilder
-	builder.Request.TiKVClientReadTimeout = checksumTiKVClientReadTimeout(ctx.GetSessionVars(), c.tableInfo, affinityDeadlineMs)
+	builder.Request.TiKVClientReadTimeout = readTimeoutMs
 	builder.SetResourceGroupTagger(ctx.GetSessionVars().StmtCtx.GetResourceGroupTagger())
 	return builder.SetIndexRanges(ctx.GetDistSQLCtx(), physicalTableID, indexInfo.ID, ranges).
 		SetChecksumRequest(checksum).
@@ -359,10 +361,9 @@ func updateChecksumResponse(resp, update *tipb.ChecksumResponse) {
 
 // explicitChecksumReadTimeout returns @@tikv_client_read_timeout only when it
 // extends the per-request budget beyond the global copr-req-timeout. Short OLTP
-// hedging timeouts (<= copr-req-timeout, often configured at GLOBAL scope) are
-// ignored: checksum cannot page, and copr drops timeouts <= copr-req-timeout
-// back to copr-req-timeout on rebuild, which would re-arm the 60s livelock on
-// large affinity regions and add wasted failing attempts on plain tables.
+// hedging timeouts (<= copr-req-timeout, often configured at GLOBAL scope and
+// inherited by new client sessions) are ignored. Checksum cannot page, and copr
+// drops those short values back to copr-req-timeout on rebuild.
 func explicitChecksumReadTimeout(sessVars *variable.SessionVars) uint64 {
 	t := sessVars.GetTiKVClientReadTimeout()
 	if t == 0 {
@@ -376,18 +377,25 @@ func explicitChecksumReadTimeout(sessVars *variable.SessionVars) uint64 {
 }
 
 // checksumTiKVClientReadTimeout returns the value for
-// kv.Request.TiKVClientReadTimeout (ms) of a checksum request. An extended
-// @@tikv_client_read_timeout (> copr-req-timeout) wins. Otherwise, only tables
-// with affinity enabled need a derived longer deadline; everything else keeps
-// 0, i.e. the global copr-req-timeout default.
+// kv.Request.TiKVClientReadTimeout (ms) of a checksum request.
+//
+// Plain tables use explicitChecksumReadTimeout only. That is the session value
+// when it is greater than copr-req-timeout, and 0 when the value is unset or is
+// a short hedge (<= copr-req-timeout).
+//
+// Affinity tables take the larger of that explicit extension and the PD-derived
+// budget. The choice only relaxes the deadline; a shorter explicit value never
+// tightens the derived budget.
+//
+// IMPORT INTO ... FROM SELECT copies the caller's already-widened session
+// timeout onto its internal checksum session, so this selection sees the same
+// explicit value there.
 func checksumTiKVClientReadTimeout(sessVars *variable.SessionVars, tableInfo *model.TableInfo, affinityDeadlineMs uint64) uint64 {
-	if t := explicitChecksumReadTimeout(sessVars); t > 0 {
-		return t
-	}
+	explicit := explicitChecksumReadTimeout(sessVars)
 	if tableInfo.Affinity == nil {
-		return 0
+		return explicit
 	}
-	return affinityDeadlineMs
+	return max(explicit, affinityDeadlineMs)
 }
 
 const (
@@ -443,13 +451,17 @@ func maxAffinityMergeRegionSizeFromAny(raw any) (uint64, bool) {
 
 // AffinityChecksumReadTimeoutMs derives a per-request coprocessor read
 // deadline (ms) for checksum requests on affinity tables, as a budget
-// estimate. Checksum requests cannot page, so one region is one RPC: the
-// budget must cover scanning the largest region affinity keeps — the PD
-// split gate is (max-affinity-merge-region-size + 10) * 4 MiB — at a
-// conservative scan rate, or the request is cancelled and rebuilt forever.
-// It never goes below the global copr-req-timeout. Both the ADMIN CHECKSUM
-// executor and the NextGen IMPORT INTO checksum manager use it.
+// estimate. When no usable bucket is available, or a retry falls back to
+// skipBuckets, one non-pageable RPC may have to scan an entire affinity region.
+// The budget covers the largest region affinity keeps — the PD split gate
+// is (max-affinity-merge-region-size + 10) * 4 MiB — at a conservative scan
+// rate, or the request is cancelled and rebuilt forever. It never goes
+// below the global copr-req-timeout. ADMIN CHECKSUM compares it with an
+// explicit session timeout and keeps the larger one, so the lookup still
+// runs when that session timeout is already set. NextGen IMPORT INTO applies
+// this derived value directly.
 func AffinityChecksumReadTimeoutMs(ctx context.Context) uint64 {
+	failpoint.InjectCall("affinityChecksumReadTimeoutMs")
 	fetchCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	cfg, err := infosync.GetPDScheduleConfig(fetchCtx)
 	cancel()

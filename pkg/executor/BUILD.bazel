@@ -515,6 +515,7 @@ go_test(
         "//pkg/keyspace",
         "//pkg/kv",
         "//pkg/lightning/log",
+        "//pkg/lightning/verification",
         "//pkg/meta",
         "//pkg/meta/autoid",
         "//pkg/meta/metadef",

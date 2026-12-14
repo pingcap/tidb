@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -141,7 +142,14 @@ func TestPostProcessStepExecutor(t *testing.T) {
 			tk.MustExec("create table t_affinity (a int primary key, b int, index idx_b(b)) affinity = 'table'")
 			tk.MustExec("insert into t_affinity values (1, 2), (3, 4)")
 
-			runWithRecordedTimeouts := func(tblName string, checksumMode config.PostOpLevel) []uint64 {
+			// Count PD lookups inside VerifyChecksum's callback. OpLevelOff and
+			// plain tables must not call it; an affinity checksum calls it once.
+			var pdLookups atomic.Int32
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/affinityChecksumReadTimeoutMs", func() {
+				pdLookups.Add(1)
+			})
+
+			runWithRecordedTimeouts := func(tblName string, checksumMode config.PostOpLevel) (timeouts []uint64, lookups int32) {
 				checksumRows := tk.MustQuery("admin checksum table " + tblName).Rows()
 				meta := &importinto.PostProcessStepMeta{
 					Checksum: map[int64]importinto.Checksum{
@@ -172,17 +180,26 @@ func TestPostProcessStepExecutor(t *testing.T) {
 					StorageWithPD: store.(kv.StorageWithPD),
 					cli:           recCli,
 				}
+				// The admin checksum above may already have queried PD. Count
+				// only the lookup performed by this post-process step.
+				pdLookups.Store(0)
 				stepExec := importinto.NewPostProcessStepExecutor(1, recStore, taskMgr, tm, taskKS, zap.NewNop())
 				require.NoError(t, stepExec.RunSubtask(ctx, &proto.Subtask{Meta: metaBytes}))
-				return recCli.timeouts
+				return recCli.timeouts, pdLookups.Load()
 			}
 
 			// Affinity table carries the PD-derived deadline on both table and index requests.
-			require.Equal(t, []uint64{1034000, 1034000}, runWithRecordedTimeouts("t_affinity", config.OpLevelRequired))
-			// Plain table keeps 0 (global copr-req-timeout default).
-			require.Equal(t, []uint64{0}, runWithRecordedTimeouts("t", config.OpLevelRequired))
-			// Turned-off checksum sends no checksum RPCs.
-			require.Empty(t, runWithRecordedTimeouts("t_affinity", config.OpLevelOff))
+			timeouts, lookups := runWithRecordedTimeouts("t_affinity", config.OpLevelRequired)
+			require.Equal(t, []uint64{1034000, 1034000}, timeouts)
+			require.Equal(t, int32(1), lookups)
+			// Plain table keeps 0 (global copr-req-timeout default) and does not query PD.
+			timeouts, lookups = runWithRecordedTimeouts("t", config.OpLevelRequired)
+			require.Equal(t, []uint64{0}, timeouts)
+			require.Equal(t, int32(0), lookups)
+			// Turned-off checksum sends no checksum RPCs and does not query PD.
+			timeouts, lookups = runWithRecordedTimeouts("t_affinity", config.OpLevelOff)
+			require.Empty(t, timeouts)
+			require.Equal(t, int32(0), lookups)
 		})
 	}
 }

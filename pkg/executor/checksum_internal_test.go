@@ -18,12 +18,15 @@ import (
 	"context"
 	"errors"
 	"math"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
+	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
@@ -118,20 +121,38 @@ func TestChecksumTiKVClientReadTimeout(t *testing.T) {
 	}
 	plainTable := &model.TableInfo{ID: 20}
 
-	// An extended @@tikv_client_read_timeout (> copr-req-timeout) wins over
-	// everything, including the affinity-derived deadline and plain tables.
+	// An explicit extension larger than the derived budget widens both tables.
 	sessVars.TiKVClientReadTimeout = 300000
 	require.Equal(t, uint64(300000), checksumTiKVClientReadTimeout(sessVars, affinityTable, 999))
 	require.Equal(t, uint64(300000), checksumTiKVClientReadTimeout(sessVars, plainTable, 999))
+
+	// Explicit 180000 is below the derived 1034000 budget: plain tables use
+	// 180000, affinity tables keep 1034000.
+	sessVars.TiKVClientReadTimeout = 180000
+	require.Equal(t, uint64(180000), checksumTiKVClientReadTimeout(sessVars, plainTable, 1034000))
+	require.Equal(t, uint64(1034000), checksumTiKVClientReadTimeout(sessVars, affinityTable, 1034000))
+
+	// Explicit 1200000 is above the derived budget, so both tables use it.
+	sessVars.TiKVClientReadTimeout = 1200000
+	require.Equal(t, uint64(1200000), checksumTiKVClientReadTimeout(sessVars, plainTable, 1034000))
+	require.Equal(t, uint64(1200000), checksumTiKVClientReadTimeout(sessVars, affinityTable, 1034000))
+
+	// 61000 is what a new connection inherits from
+	// SET GLOBAL tikv_client_read_timeout = 61000. It is above copr-req-timeout,
+	// so plain tables use it, but it must not tighten the affinity budget.
+	sessVars.TiKVClientReadTimeout = 61000
+	require.Equal(t, uint64(61000), checksumTiKVClientReadTimeout(sessVars, plainTable, 1034000))
+	require.Equal(t, uint64(1034000), checksumTiKVClientReadTimeout(sessVars, affinityTable, 1034000))
 
 	// Short OLTP hedging timeouts (<= copr-req-timeout, often configured at
 	// GLOBAL scope) are ignored: affinity tables keep the derived deadline
 	// instead of falling back to 60s on rebuild, and plain tables keep 0.
 	coprReqTimeoutMs := uint64(config.GetGlobalConfig().TiKVClient.CoprReqTimeout / time.Millisecond)
+	require.Less(t, coprReqTimeoutMs, uint64(61000))
 	for _, shortTimeout := range []uint64{500, coprReqTimeoutMs} {
 		sessVars.TiKVClientReadTimeout = shortTimeout
-		require.Equal(t, uint64(0), checksumTiKVClientReadTimeout(sessVars, plainTable, 266000))
-		require.Equal(t, uint64(266000), checksumTiKVClientReadTimeout(sessVars, affinityTable, 266000))
+		require.Equal(t, uint64(0), checksumTiKVClientReadTimeout(sessVars, plainTable, 1034000))
+		require.Equal(t, uint64(1034000), checksumTiKVClientReadTimeout(sessVars, affinityTable, 1034000))
 	}
 
 	// With the variable unset, non-affinity tables keep the global default (0),
@@ -140,13 +161,21 @@ func TestChecksumTiKVClientReadTimeout(t *testing.T) {
 	require.Equal(t, uint64(0), checksumTiKVClientReadTimeout(sessVars, plainTable, 999))
 	require.Equal(t, uint64(999), checksumTiKVClientReadTimeout(sessVars, affinityTable, 999))
 
-	// Verify ChecksumTableExec.buildTasks wires the deadline onto both table
-	// and public index requests for affinity tables while leaving plain tables
-	// at 0, ignores short hedging timeouts (<= copr-req-timeout), and honors an
-	// extended session timeout (> copr-req-timeout) across all tasks.
+	// buildTasks resolves one timeout per table. A mock infosyncer lets the PD
+	// lookup see 1024 MiB, which derives 1034000. Without it the lookup falls
+	// back to 256 MiB and cannot lock that path.
 	ctx := context.Background()
-	_ = infosync.SetPDScheduleConfig(ctx, map[string]any{
-		"max-affinity-merge-region-size": nil,
+	pdCfg := map[string]any{"max-affinity-merge-region-size": float64(1024)}
+	if err := infosync.SetPDScheduleConfig(ctx, pdCfg); err != nil {
+		_, err = infosync.GlobalInfoSyncerInit(ctx, "checksum-timeout", func() uint64 { return 1 }, nil, nil, nil, nil, keyspace.CodecV1, true, nil)
+		require.NoError(t, err)
+		require.NoError(t, infosync.SetPDScheduleConfig(ctx, pdCfg))
+	}
+	require.Equal(t, uint64(1034000), AffinityChecksumReadTimeoutMs(ctx))
+	t.Cleanup(func() {
+		_ = infosync.SetPDScheduleConfig(ctx, map[string]any{
+			"max-affinity-merge-region-size": nil,
+		})
 	})
 	mctx := mock.NewContext()
 	e := &ChecksumTableExec{
@@ -156,34 +185,39 @@ func TestChecksumTiKVClientReadTimeout(t *testing.T) {
 			plainTable.ID:    newChecksumContext(&model.DBInfo{}, plainTable, 1),
 		},
 	}
-	for _, unsetOrShort := range []uint64{0, 500, coprReqTimeoutMs} {
-		mctx.GetSessionVars().TiKVClientReadTimeout = unsetOrShort
+	assertTaskTimeouts := func(plainMs, affinityMs uint64) {
+		t.Helper()
 		tasks, err := e.buildTasks(ctx)
 		require.NoError(t, err)
 		require.Len(t, tasks, 3) // affinity (table + 1 public idx) + plain (table)
 		for _, task := range tasks {
 			if task.tableID == affinityTable.ID {
-				require.Equal(t, uint64(266000), task.request.TiKVClientReadTimeout)
+				require.Equal(t, affinityMs, task.request.TiKVClientReadTimeout)
 			} else {
-				require.Equal(t, uint64(0), task.request.TiKVClientReadTimeout)
+				require.Equal(t, plainMs, task.request.TiKVClientReadTimeout)
 			}
 		}
 	}
-
-	mctx.GetSessionVars().TiKVClientReadTimeout = 180000
-	tasks, err := e.buildTasks(ctx)
-	require.NoError(t, err)
-	for _, task := range tasks {
-		require.Equal(t, uint64(180000), task.request.TiKVClientReadTimeout)
+	for _, unsetOrShort := range []uint64{0, 500, coprReqTimeoutMs} {
+		mctx.GetSessionVars().TiKVClientReadTimeout = unsetOrShort
+		assertTaskTimeouts(0, 1034000)
 	}
+	mctx.GetSessionVars().TiKVClientReadTimeout = 61000
+	assertTaskTimeouts(61000, 1034000)
+	mctx.GetSessionVars().TiKVClientReadTimeout = 180000
+	assertTaskTimeouts(180000, 1034000)
+	mctx.GetSessionVars().TiKVClientReadTimeout = 1200000
+	assertTaskTimeouts(1200000, 1200000)
 
-	// Non-positive global copr-req-timeout lets any positive session value win.
+	// Non-positive global copr-req-timeout lets any positive session value
+	// through on plain tables. Affinity tables still keep the larger derived
+	// budget.
 	defer config.RestoreFunc()()
 	config.UpdateGlobal(func(conf *config.Config) {
 		conf.TiKVClient.CoprReqTimeout = 0
 	})
 	sessVars.TiKVClientReadTimeout = 500
-	require.Equal(t, uint64(500), checksumTiKVClientReadTimeout(sessVars, affinityTable, 266000))
+	require.Equal(t, uint64(266000), checksumTiKVClientReadTimeout(sessVars, affinityTable, 266000))
 	require.Equal(t, uint64(500), checksumTiKVClientReadTimeout(sessVars, plainTable, 266000))
 }
 
@@ -191,10 +225,11 @@ func TestChecksumTiKVClientReadTimeout(t *testing.T) {
 // matching how an in-flight checksum stream blocks inside res.NextRaw(ctx).
 type blockingChecksumResponse struct {
 	entered chan struct{}
+	once    sync.Once
 }
 
 func (r *blockingChecksumResponse) Next(ctx context.Context) (kv.ResultSubset, error) {
-	close(r.entered)
+	r.once.Do(func() { close(r.entered) })
 	<-ctx.Done()
 	return nil, ctx.Err()
 }
@@ -203,12 +238,14 @@ func (*blockingChecksumResponse) Close() error { return nil }
 
 type blockingChecksumClient struct {
 	kv.Client
-	resp *blockingChecksumResponse
+	resp  *blockingChecksumResponse
+	sends atomic.Int32
 }
 
 func (c *blockingChecksumClient) Send(
 	context.Context, *kv.Request, any, *kv.ClientSendOption,
 ) kv.Response {
+	c.sends.Add(1)
 	return c.resp
 }
 
@@ -224,8 +261,16 @@ func TestChecksumRequestCancellable(t *testing.T) {
 	mctx := &checksumMockCtx{Context: mock.NewContext()}
 	require.NoError(t, mctx.GetSessionVars().SetSystemVar("tidb_checksum_table_concurrency", "1"))
 	resp := &blockingChecksumResponse{entered: make(chan struct{})}
-	mctx.cli = &blockingChecksumClient{resp: resp}
-	tbl := &model.TableInfo{ID: 1}
+	cli := &blockingChecksumClient{resp: resp}
+	mctx.cli = cli
+	// One public index makes two tasks. concurrency is 1, so the second task
+	// stays queued until the in-flight request observes cancellation.
+	tbl := &model.TableInfo{
+		ID: 1,
+		Indices: []*model.IndexInfo{
+			{ID: 1, State: model.StatePublic},
+		},
+	}
 	e := &ChecksumTableExec{
 		BaseExecutor: exec.NewBaseExecutor(mctx, nil, 0),
 		tables: map[int64]*checksumContext{
@@ -253,4 +298,7 @@ func TestChecksumRequestCancellable(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("ChecksumTableExec.Open did not exit after cancellation")
 	}
+	// ctx.Err() must skip the queued task before Send. Two Sends would mean
+	// the cancelled task was still dispatched.
+	require.Equal(t, int32(1), cli.sends.Load())
 }
