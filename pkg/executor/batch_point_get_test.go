@@ -237,6 +237,8 @@ func TestBatchPointGetUnderPartitionUnionInUpdate(t *testing.T) {
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 	tk.MustExec("set tidb_partition_prune_mode = static")
+	// A pessimistic UPDATE reads each partition with a TableReader instead.
+	tk.MustExec("set tidb_txn_mode = 'optimistic'")
 	// With fewer workers than children, UnionExec opens later children while
 	// the UPDATE is already writing the rows returned by earlier ones.
 	tk.MustExec("set tidb_executor_concurrency = 1")
