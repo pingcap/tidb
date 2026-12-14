@@ -508,6 +508,182 @@ func TestAffinityReconcileProtectsPendingGCDeleteRange(t *testing.T) {
 	require.False(t, cli.hasGroup(doneTblGroup))
 }
 
+func TestAffinityReconcileIndexGCDeleteRangeDoesNotProtectTable(t *testing.T) {
+	ddlutil.EmulatorGCDisable()
+	t.Cleanup(ddlutil.EmulatorGCEnable)
+
+	store, dom, tk, cli := setupReconcileTest(t)
+	codec := store.GetCodec()
+
+	indexTblID := int64(940001)
+	tableTblID := int64(940002)
+	partialTblID := int64(940003)
+
+	indexStart := tablecodec.EncodeTableIndexPrefix(indexTblID, 1)
+	indexEnd := tablecodec.EncodeTableIndexPrefix(indexTblID, 2)
+	tableStart := tablecodec.EncodeTablePrefix(tableTblID)
+	tableEnd := tablecodec.EncodeTablePrefix(tableTblID + 1)
+	// GC advances start_key into an index key and leaves end_key at the next table prefix.
+	partialStart := tablecodec.EncodeTableIndexPrefix(partialTblID, 1)
+	partialEnd := tablecodec.EncodeTablePrefix(partialTblID + 1)
+
+	tk.MustExec("insert into mysql.gc_delete_range (job_id, element_id, start_key, end_key, ts) values (?, ?, ?, ?, ?)",
+		99101, 1, hex.EncodeToString(indexStart), hex.EncodeToString(indexEnd), uint64(100))
+	tk.MustExec("insert into mysql.gc_delete_range (job_id, element_id, start_key, end_key, ts) values (?, ?, ?, ?, ?)",
+		99102, 1, hex.EncodeToString(tableStart), hex.EncodeToString(tableEnd), uint64(100))
+	tk.MustExec("insert into mysql.gc_delete_range (job_id, element_id, start_key, end_key, ts) values (?, ?, ?, ?, ?)",
+		99103, 1, hex.EncodeToString(partialStart), hex.EncodeToString(partialEnd), uint64(100))
+	t.Cleanup(func() {
+		tk.MustExec("delete from mysql.gc_delete_range where job_id in (99101, 99102, 99103)")
+	})
+
+	indexGroup := ddl.GetTableAffinityGroupID(codec, indexTblID)
+	tableGroup := ddl.GetTableAffinityGroupID(codec, tableTblID)
+	partialGroup := ddl.GetTableAffinityGroupID(codec, partialTblID)
+	cli.seedGroup(indexGroup, tableGroup, partialGroup)
+
+	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+	require.False(t, cli.hasGroup(indexGroup), "index-only gc_delete_range row must not protect the table group")
+	require.True(t, cli.hasGroup(tableGroup), "table prefix gc_delete_range row must protect the table group")
+	require.True(t, cli.hasGroup(partialGroup), "index start with next-table end must still protect the table group")
+}
+
+func TestAffinityReconcileRechecksSchemaBeforeDelete(t *testing.T) {
+	store, dom, tk, cli := setupReconcileTest(t)
+	codec := store.GetCodec()
+
+	tk.MustExec("create table t_recheck(a int) affinity='table'")
+	tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_recheck"))
+	require.NoError(t, err)
+	groupID := ddl.GetTableAffinityGroupID(codec, tbl.Meta().ID)
+	require.True(t, cli.hasGroup(groupID))
+
+	cli.mu.Lock()
+	cli.deleteErr = fmt.Errorf("request pd http api failed with status: '503 Service Unavailable', body: 'temporary error'")
+	cli.mu.Unlock()
+	tk.MustExec("alter table t_recheck affinity=''")
+	require.True(t, cli.hasGroup(groupID), "failed PD delete leaves the group after affinity is removed")
+	cli.mu.Lock()
+	cli.deleteErr = nil
+	cli.mu.Unlock()
+	cli.resetCalls()
+
+	tk2 := testkit.NewTestKit(t, store)
+	tk2.MustExec("use test")
+	var once atomic.Bool
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeAffinityReconcileDelete", func() {
+		if once.CompareAndSwap(false, true) {
+			tk2.MustExec("alter table t_recheck affinity='table'")
+			tk2.MustExec("alter table t_recheck affinity_policy='fixed'")
+		}
+	})
+	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+	require.True(t, once.Load())
+	_, _, deleteBatches := cli.snapshotCalls()
+	require.Empty(t, deleteBatches)
+	require.True(t, cli.hasGroup(groupID))
+	require.Equal(t, "fixed", cli.groupPolicy(groupID))
+}
+
+func TestAffinityReconcilePDReadBeforeSnapshot(t *testing.T) {
+	store, dom, tk, cli := setupReconcileTest(t)
+	ctx := context.Background()
+	// One unrelated orphan keeps the round off the empty fast path.
+	// The call count below shows PD was read before this snapshot transaction.
+	// The table created in the hook is after S; the latest InfoSchema recheck can also keep its group.
+	cli.seedGroup(ddl.GetTableAffinityGroupID(store.GetCodec(), 995001))
+	tk2 := testkit.NewTestKit(t, store)
+	tk2.MustExec("use test")
+	var once atomic.Bool
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterAffinityReconcileBeginTxn", func() {
+		if once.CompareAndSwap(false, true) {
+			calls, _, _ := cli.snapshotCalls()
+			require.Equal(t, 1, calls, "PD read must precede snapshot")
+			tk2.MustExec("create table t_after_s(a int) affinity='table'")
+		}
+	})
+	require.NoError(t, ddl.ReconcileAffinityOnceForTest(ctx, dom.DDL(), tk.Session()))
+	require.True(t, once.Load())
+	tbl, err := dom.InfoSchema().TableByName(ctx, ast.NewCIStr("test"), ast.NewCIStr("t_after_s"))
+	require.NoError(t, err)
+	require.True(t, cli.hasGroup(ddl.GetTableAffinityGroupID(store.GetCodec(), tbl.Meta().ID)),
+		"group created after snapshot S must not be deleted")
+}
+
+// deadlineCtx reports context.DeadlineExceeded after done is closed.
+type deadlineCtx struct {
+	context.Context
+	done chan struct{}
+}
+
+func (d deadlineCtx) Err() error {
+	select {
+	case <-d.done:
+		return context.DeadlineExceeded
+	default:
+		return d.Context.Err()
+	}
+}
+
+func (d deadlineCtx) Done() <-chan struct{} {
+	select {
+	case <-d.done:
+		return d.done
+	default:
+		return d.Context.Done()
+	}
+}
+
+func TestAffinityReconcileRepairBisectPreservesContextError(t *testing.T) {
+	store, dom, tk, cli := setupReconcileTest(t)
+	codec := store.GetCodec()
+	tk.MustExec("create table t_bisect_left(a int) affinity='table'")
+	tk.MustExec("create table t_bisect_right(a int) affinity='table'")
+	leftTbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_bisect_left"))
+	require.NoError(t, err)
+	rightTbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_bisect_right"))
+	require.NoError(t, err)
+	leftID := ddl.GetTableAffinityGroupID(codec, leftTbl.Meta().ID)
+	rightID := ddl.GetTableAffinityGroupID(codec, rightTbl.Meta().ID)
+	cli.deleteGroupDirect(leftID, rightID)
+	cli.resetCalls()
+
+	expired := make(chan struct{})
+	roundCtx := deadlineCtx{Context: context.Background(), done: expired}
+	cli.mu.Lock()
+	cli.createErr = fmt.Errorf("request pd http api failed with status: '400 Bad Request', body: 'overlap'")
+	cli.onBeforeCreate = func(ids []string) {
+		if len(ids) != 1 {
+			return
+		}
+		cli.mu.Lock()
+		cli.createErr = nil
+		cli.mu.Unlock()
+	}
+	cli.onAfterCreate = func([]string) {
+		close(expired)
+	}
+	cli.mu.Unlock()
+	t.Cleanup(func() {
+		cli.mu.Lock()
+		cli.onBeforeCreate = nil
+		cli.onAfterCreate = nil
+		cli.createErr = nil
+		cli.mu.Unlock()
+	})
+
+	err = ddl.ReconcileAffinityOnceForTest(roundCtx, dom.DDL(), tk.Session())
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	ids := []string{leftID, rightID}
+	slices.Sort(ids)
+	require.True(t, cli.hasGroup(ids[0]), "left half of a bisect must be created before the context ends")
+	require.False(t, cli.hasGroup(ids[1]), "right half must not run after the context ends")
+	_, createCalls, _ := cli.snapshotCalls()
+	require.Len(t, createCalls, 2)
+	require.Equal(t, ids, createCalls[0])
+	require.Equal(t, []string{ids[0]}, createCalls[1])
+}
+
 func TestAffinityReconcileProtectsInFlightDDL(t *testing.T) {
 	store, dom, tk, cli := setupReconcileTest(t)
 	codec := store.GetCodec()
@@ -975,6 +1151,19 @@ func TestAffinityReconcileFailClosedAlterFallbackAndOwnerLoss(t *testing.T) {
 	require.NotEmpty(t, createCalls503)
 	for _, call := range createCalls503 {
 		require.Len(t, call, 3, "transient 5xx must not bisect multi-group create batch")
+	}
+	cli.mu.Lock()
+	cli.createErr = fmt.Errorf("request pd http api failed with status: '429 Too Many Requests', body: 'slow down'")
+	cli.mu.Unlock()
+	cli.resetCalls()
+	require.Error(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+	cli.mu.Lock()
+	cli.createErr = nil
+	cli.mu.Unlock()
+	_, createCalls429, _ := cli.snapshotCalls()
+	require.NotEmpty(t, createCalls429)
+	for _, call := range createCalls429 {
+		require.Len(t, call, 3, "429 must not bisect multi-group create batch")
 	}
 	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
 	require.True(t, cli.hasGroup(badOverlapID))

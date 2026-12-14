@@ -107,6 +107,7 @@ Affinity groups follow two rules:
   topology, or a timed-out fallback cleanup), any unused retired groups left
   behind in PD (as well as active groups missing in PD) are later reconciled by
   the DDL owner's background affinity reconciler (`pkg/ddl/affinity_reconcile.go`).
+  Groups that this reconciler creates use the default balance policy.
 - When a CREATE TABLE, materialized view shadow creation, batch create,
   TRUNCATE TABLE, TRUNCATE PARTITION, or ALTER TABLE ... AFFINITY job ends
   cancelled, `deleteAffinityGroupsOfCancelledJob` runs before cancellation commits. It

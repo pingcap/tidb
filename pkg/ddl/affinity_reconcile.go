@@ -19,6 +19,7 @@ import (
 	"encoding/hex"
 	stderrors "errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -50,7 +51,7 @@ const (
 	affinityReconcileTimeout    = 30 * time.Second
 	affinityReconcileBatchSize  = 100
 	maxEmptySchemaDiffScanSteps = 128
-	loadAllGCDeleteRangeQuery   = "SELECT HIGH_PRIORITY start_key FROM mysql.gc_delete_range"
+	loadAllGCDeleteRangeQuery   = "SELECT HIGH_PRIORITY start_key, end_key FROM mysql.gc_delete_range"
 )
 
 type parsedPDGroup struct {
@@ -266,9 +267,10 @@ func (r *affinityReconciler) runOneTick(ctx context.Context, sessPool *sess.Pool
 // (CREATE -> ACTIVE -> DROP -> GC) nor backward (RECOVER / FLASHBACK)
 // transitions can tear across sources. Orphan deletion runs before repair so
 // stale key ranges (e.g. after PITR) are released before PD overlap checks on
-// group creation. By design, rare sub-second races between S and PD writes
-// (such as concurrent ALTER TABLE ... AFFINITY reusing an existing orphan)
-// self-heal on the next round with the default balance policy.
+// group creation. Each delete batch is filtered again with the latest
+// InfoSchema, so a group that an affinity table references again is kept.
+// A group written after that filter and before the delete RPC returns can
+// still be removed; the next round recreates it with the default balance policy.
 func (r *affinityReconciler) reconcileOnce(ctx context.Context, sctx sessionctx.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -571,19 +573,26 @@ func (r *affinityReconciler) repairMissingChunk(
 		batch[id] = missing[id]
 	}
 	logutil.DDLLogger().Info("reconcile creating missing affinity groups in PD",
-		zap.Int("count", len(batch)))
+		zap.Int("count", len(batch)),
+		zap.Strings("groupIDs", chunkIDs))
 	err := affinity.CreateGroupsIfNotExists(ctx, batch)
 	if err == nil {
 		return nil
 	}
-	// A non-retryable 4xx error (such as an overlapping key range with an existing
-	// PD group) rejects the entire batch atomically. Bisect so one conflicting
-	// group cannot permanently starve the remaining healthy groups in the chunk.
+	// HTTP 400 (such as an overlapping key range with an existing PD group)
+	// rejects the entire batch atomically. Bisect so one conflicting group
+	// cannot permanently starve the remaining healthy groups in the chunk.
+	// CreateGroupsIfNotExists sets skip_exist_check, so an existing group is
+	// not a 409. 408, 429, and other 4xx statuses stay with this batch and are
+	// retried on the next round.
 	if len(chunkIDs) > 1 && ctx.Err() == nil && r.checkIsOwner() && isNonRetryablePDCreateError(err) {
 		mid := len(chunkIDs) / 2
 		leftErr := r.repairMissingChunk(ctx, chunkIDs[:mid], missing)
-		if !r.checkIsOwner() || ctx.Err() != nil {
+		if !r.checkIsOwner() {
 			return leftErr
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return stderrors.Join(leftErr, ctxErr)
 		}
 		rightErr := r.repairMissingChunk(ctx, chunkIDs[mid:], missing)
 		return stderrors.Join(leftErr, rightErr)
@@ -594,21 +603,7 @@ func (r *affinityReconciler) repairMissingChunk(
 }
 
 func isNonRetryablePDCreateError(err error) bool {
-	if err == nil {
-		return false
-	}
-	var statusErr interface{ HTTPStatusCode() int }
-	if stderrors.As(err, &statusErr) {
-		code := statusErr.HTTPStatusCode()
-		return code >= 400 && code < 500
-	}
-	const statusPrefix = "request pd http api failed with status: '"
-	status, ok := strings.CutPrefix(errors.Cause(err).Error(), statusPrefix)
-	if !ok || len(status) < 3 {
-		return false
-	}
-	code, convErr := strconv.Atoi(status[:3])
-	return convErr == nil && code >= 400 && code < 500
+	return affinity.IsPDHTTPStatusError(err, http.StatusBadRequest)
 }
 
 func (r *affinityReconciler) deleteOrphanGroups(ctx context.Context, orphans []string) error {
@@ -626,7 +621,10 @@ func (r *affinityReconciler) deleteOrphanGroups(ctx context.Context, orphans []s
 			return stderrors.Join(errs...)
 		}
 		end := min(i+affinityReconcileBatchSize, len(orphans))
-		chunk := orphans[i:end]
+		chunk := r.withoutLiveAffinityGroups(orphans[i:end])
+		if len(chunk) == 0 {
+			continue
+		}
 		logutil.DDLLogger().Info("reconcile deleting orphan affinity groups from PD",
 			zap.Strings("groupIDs", chunk))
 		if err := affinity.DeleteGroups(ctx, chunk); err != nil {
@@ -733,15 +731,93 @@ func loadPendingGCPhysicalIDs(ctx context.Context, se *sess.Session) (map[int64]
 
 	pendingIDs := make(map[int64]struct{}, len(rows))
 	for _, row := range rows {
-		startKey, err := hex.DecodeString(row.GetString(0))
+		startHex := row.GetString(0)
+		endHex := row.GetString(1)
+		startKey, err := hex.DecodeString(startHex)
 		if err != nil {
 			return nil, errors.Trace(err)
 		}
-		physicalID := tablecodec.DecodeTableID(startKey)
-		if physicalID <= 0 {
-			return nil, errors.Errorf("failed to decode physical table ID from gc_delete_range start_key %q", row.GetString(0))
+		endKey, err := hex.DecodeString(endHex)
+		if err != nil {
+			return nil, errors.Trace(err)
 		}
-		pendingIDs[physicalID] = struct{}{}
+		startID := tablecodec.DecodeTableID(startKey)
+		if startID <= 0 {
+			return nil, errors.Errorf("failed to decode physical table ID from gc_delete_range start_key %q", startHex)
+		}
+		endID := tablecodec.DecodeTableID(endKey)
+		if endID <= 0 {
+			return nil, errors.Errorf("failed to decode physical table ID from gc_delete_range end_key %q", endHex)
+		}
+		// A pure index range is EncodeTableIndexPrefix(id, indexID) through
+		// EncodeTableIndexPrefix(id, indexID+1). It does not protect the table.
+		// A table range is EncodeTablePrefix(id) through EncodeTablePrefix(id+1)
+		// and does. GC can advance the start key into an index key while the end
+		// key is still the next table prefix; that end decodes to a different
+		// table, so the row still protects startID.
+		if startID == endID && tablecodec.IsIndexKey(startKey) && tablecodec.IsIndexKey(endKey) {
+			continue
+		}
+		pendingIDs[startID] = struct{}{}
 	}
 	return pendingIDs, nil
+}
+
+// withoutLiveAffinityGroups drops group IDs that the latest InfoSchema assigns
+// to an affinity table. Snapshot S can be stale by the time a delete batch runs.
+func (r *affinityReconciler) withoutLiveAffinityGroups(orphans []string) []string {
+	if r.store == nil {
+		return orphans
+	}
+	var is infoschema.InfoSchema
+	if r.infoCache != nil {
+		is = r.infoCache.GetLatest()
+	}
+	codec := r.store.GetCodec()
+	liveIDs, protectedTables := affinityGroupIDsFromInfoSchema(codec, is)
+	if len(liveIDs) == 0 && len(protectedTables) == 0 {
+		return orphans
+	}
+	kept := make([]string, 0, len(orphans))
+	for _, id := range orphans {
+		if _, ok := liveIDs[id]; ok {
+			continue
+		}
+		if tableID, _, _, ok := ParseAffinityGroupID(codec, id); ok {
+			if _, protected := protectedTables[tableID]; protected {
+				continue
+			}
+		}
+		kept = append(kept, id)
+	}
+	return kept
+}
+
+// affinityGroupIDsFromInfoSchema maps an InfoSchema to affinity group IDs with
+// the same rules as the snapshot pass. protectedTables holds table IDs whose
+// group definitions could not be built; those tables stay protected.
+func affinityGroupIDsFromInfoSchema(codec tikv.Codec, is infoschema.InfoSchema) (map[string]struct{}, map[int64]struct{}) {
+	liveIDs := make(map[string]struct{})
+	protectedTables := make(map[int64]struct{})
+	if is == nil {
+		return liveIDs, protectedTables
+	}
+	for _, res := range is.ListTablesWithSpecialAttribute(infoschemacontext.AffinityAttribute) {
+		for _, tblInfo := range res.TableInfos {
+			if tblInfo == nil || tblInfo.Affinity == nil {
+				continue
+			}
+			groups, err := buildAffinityGroupDefinitions(codec, tblInfo, nil)
+			if err != nil {
+				logutil.DDLLogger().Warn("failed to build expected affinity groups during reconcile; protecting table ID",
+					zap.Error(err), zap.Int64("tableID", tblInfo.ID))
+				protectedTables[tblInfo.ID] = struct{}{}
+				continue
+			}
+			for groupID := range groups {
+				liveIDs[groupID] = struct{}{}
+			}
+		}
+	}
+	return liveIDs, protectedTables
 }
