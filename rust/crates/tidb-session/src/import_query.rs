@@ -80,7 +80,7 @@ impl Session {
         // Like the plan cache, take the tables that the planner resolved for
         // the statement, including those in the views it expands.
         let ids: Vec<i64> = self
-            .stmt_related_table_ids
+            .statement_handles.stmt_related_table_ids
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
@@ -130,7 +130,7 @@ impl Session {
         // Preprocess the IMPORT INTO statement as it is, then plan its SELECT.
         tidb_planner::preprocess::check_param_marker(&import_stmt).map_err(DriverError::from)?;
         // Each statement starts with no related tables.
-        self.stmt_related_table_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        self.statement_handles.stmt_related_table_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         let stmt = tidb_ast::Stmt::Dml(tidb_ast::NodeBox::new(tidb_ast::DmlStmt::ImportInto(Box::new(import_stmt))));
         // Go's preprocessor (`staleReadProcessor.OnSelectTable`) marks a
         // statement whose SELECT reads a table AS OF a time stale.

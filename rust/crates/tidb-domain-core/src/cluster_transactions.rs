@@ -387,6 +387,13 @@ pub trait OpenClusterTransaction: Send {
         Some(self.start_ts())
     }
 
+    /// Go `KVTxn.IsReadOnly` for a transaction that cannot hold a write or
+    /// a lock (one opened only to read at MaxTS): its commit does nothing
+    /// (Go `doCommit` returns before committing).
+    fn is_read_only(&self) -> bool {
+        false
+    }
+
     /// Go `SetOptionsOnTxnActive`: the session values a pending transaction
     /// opens with are the ones in force when it activates, so the session
     /// refreshes them at every statement until then.
@@ -668,6 +675,10 @@ impl OpenClusterTransaction for MaxTsReadTransaction {
     }
 
     // Go commits a read-only transaction without reaching the store.
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
     fn commit(self: Box<Self>, _buffer: &MutationBuffer) -> Result<u64, SqlQueryError> {
         Ok(0)
     }

@@ -1718,7 +1718,7 @@ impl Session {
             locked.clear();
         }
         // Go `ResetContextOfStmt`'s new `StmtCtx`: no related tables yet.
-        self.stmt_related_table_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        self.statement_handles.stmt_related_table_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         // Go `ResetContextOfStmt`'s `PreserveFoundRows`, by the statement it
         // compiles (an EXECUTE's prepared statement).
         self.stmt_ctx_shared

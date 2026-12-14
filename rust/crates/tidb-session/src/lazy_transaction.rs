@@ -379,6 +379,16 @@ impl OpenClusterTransaction for LazyClusterTransaction {
             .map(|transaction| transaction.start_ts())
     }
 
+    /// Never activated (Go's invalid `LazyTxn`), or activated as a
+    /// transaction that cannot write.
+    fn is_read_only(&self) -> bool {
+        self.shared
+            .state()
+            .open
+            .as_ref()
+            .is_none_or(|transaction| transaction.is_read_only())
+    }
+
     fn activate(&self) -> Result<(), String> {
         self.shared.with_open(|_| Ok(()))
     }

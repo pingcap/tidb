@@ -518,8 +518,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
     /// A session with no owner manager runs its node's DDL itself, as Go's
     /// mock store's one node is the owner.
     fn ddl_owner_info(&self) -> Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>> {
-        let owner = self.ddl_owner_manager.clone();
-        Some(std::sync::Arc::new(move || owner.as_ref().is_none_or(|owner| owner.is_owner())))
+        Some(self.statement_handles.ddl_owner_info())
     }
 
     fn session_txn_future(&self) -> Option<std::sync::Arc<dyn tidb_sessionctx::SessionTxnFuture>> {
@@ -551,10 +550,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
     }
 
     fn related_table_ids_recorder(&self) -> Option<tidb_variable::MdlRelatedTableRecorder> {
-        let ids = std::sync::Arc::clone(&self.stmt_related_table_ids);
-        Some(std::sync::Arc::new(move |id| {
-            ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id);
-        }))
+        Some(self.statement_handles.related_table_ids_recorder())
     }
 
     fn locked_tables(&self) -> Option<tidb_sessionctx::LockedTables> {

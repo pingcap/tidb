@@ -853,9 +853,10 @@ pub struct Session {
     /// Where `ADMIN SHOW DDL JOBS` and `information_schema.DDL_JOBS` read
     /// the cluster's DDL jobs; the catalog's own history without one.
     ddl_job_history_store: Option<std::sync::Arc<dyn DdlJobHistoryStore>>,
-    /// Go `dom.DDL().OwnerManager()`, which `ADMIN SHOW DDL` and a reader
-    /// sent to the DDL owner ask for the owner (`getDDLOwner`).
-    ddl_owner_manager: Option<std::sync::Arc<dyn tidb_owner::Manager>>,
+    /// The DDL owner manager and the related-table set every statement's
+    /// context reaches, with the context's callbacks over them built once
+    /// ([`StatementHandles`]).
+    statement_handles: StatementHandles,
     /// Go's session-local `SessionStatsItem`, swept into the statistics
     /// handle independently of statement execution.
     stats_collector: Option<std::sync::Arc<tidb_stats_handle_usage::SessionStatsItem>>,
@@ -885,9 +886,6 @@ pub struct Session {
     /// The tables the running statement has already locked: Go's
     /// `GetRelatedTableForMDL().Load(id)` check, so each is recorded once.
     mdl_statement_tables: std::sync::Arc<tidb_goruntime::sync::Mutex<std::collections::HashSet<i64>>>,
-    /// Go `StmtCtx.RelatedTableIDs`: the tables, views and sequences the
-    /// statement's planner resolved; a statement starts with none.
-    pub(crate) stmt_related_table_ids: std::sync::Arc<tidb_goruntime::sync::Mutex<std::collections::BTreeSet<i64>>>,
     /// Go `ExecuteStmt(ctx, ...)`'s `ctx`: the running statement's context,
     /// which a materialized view task's context derives from (Go
     /// `newMVTaskCancelController(kctx)`); a connection's statements run
@@ -1310,7 +1308,7 @@ impl Session {
             global_ids: None,
             regions: std::sync::Arc::new(tidb_kv::region_map::LocalRegionStore::default()),
             ddl_job_history_store: None,
-            ddl_owner_manager: None,
+            statement_handles: StatementHandles::default(),
             stats_collector: None,
             transaction_table_delta: std::sync::Arc::new(
                 tidb_variable::table_delta::TableDeltaMap::new(),
@@ -1318,7 +1316,6 @@ impl Session {
             mdl_related_tables: None,
             mdl_statement_locks: MdlStatementLocks::Off,
             mdl_statement_tables: std::sync::Arc::default(),
-            stmt_related_table_ids: std::sync::Arc::default(),
             exec_ctx: tidb_gocontext::Context::background(),
             refresh_plan_input: None,
             statement_var_cache: std::cell::RefCell::new(None),
@@ -2161,7 +2158,7 @@ impl Session {
 
     /// Installs the node's DDL owner manager.
     pub fn set_ddl_owner_manager(&mut self, owner: std::sync::Arc<dyn tidb_owner::Manager>) {
-        self.ddl_owner_manager = Some(owner);
+        self.statement_handles.set_ddl_owner_manager(owner);
     }
 
     /// Whether the BDR role lives in an installed store.
@@ -4469,5 +4466,62 @@ impl PipelinedDmlDecision {
             autocommit: this.is_autocommit(),
             phases: this.statement_observation.as_ref().map(|observation| Arc::clone(&observation.phases)),
         }
+    }
+}
+
+/// Session-lifetime values every statement context takes, and the context's
+/// callbacks over them, built once rather than per statement (Go's
+/// `StmtCtx` reaches them through the session).
+pub(crate) struct StatementHandles {
+    /// Go `dom.DDL().OwnerManager()`, which `ADMIN SHOW DDL` and a reader
+    /// sent to the DDL owner ask for the owner (`getDDLOwner`).
+    ddl_owner_manager: Option<std::sync::Arc<dyn tidb_owner::Manager>>,
+    /// Go `IsDDLOwner` over [`Self::ddl_owner_manager`]: a session with no
+    /// owner manager runs its node's DDL itself, as Go's mock store's one
+    /// node is the owner.
+    ddl_owner_info: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Go `StmtCtx.RelatedTableIDs`: the tables, views and sequences the
+    /// statement's planner resolved; a statement starts with none.
+    pub(crate) stmt_related_table_ids: std::sync::Arc<tidb_goruntime::sync::Mutex<std::collections::BTreeSet<i64>>>,
+    /// The recorder into [`Self::stmt_related_table_ids`].
+    related_table_ids_recorder: tidb_variable::MdlRelatedTableRecorder,
+}
+
+impl Default for StatementHandles {
+    fn default() -> Self {
+        let stmt_related_table_ids: std::sync::Arc<tidb_goruntime::sync::Mutex<std::collections::BTreeSet<i64>>> =
+            std::sync::Arc::default();
+        let ids = std::sync::Arc::clone(&stmt_related_table_ids);
+        Self {
+            ddl_owner_manager: None,
+            ddl_owner_info: Self::owner_info(None),
+            stmt_related_table_ids,
+            related_table_ids_recorder: std::sync::Arc::new(move |id| {
+                ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id);
+            }),
+        }
+    }
+}
+
+impl StatementHandles {
+    fn owner_info(owner: Option<std::sync::Arc<dyn tidb_owner::Manager>>) -> std::sync::Arc<dyn Fn() -> bool + Send + Sync> {
+        std::sync::Arc::new(move || owner.as_ref().is_none_or(|owner| owner.is_owner()))
+    }
+
+    fn set_ddl_owner_manager(&mut self, owner: std::sync::Arc<dyn tidb_owner::Manager>) {
+        self.ddl_owner_info = Self::owner_info(Some(std::sync::Arc::clone(&owner)));
+        self.ddl_owner_manager = Some(owner);
+    }
+
+    pub(crate) fn ddl_owner_manager(&self) -> Option<&std::sync::Arc<dyn tidb_owner::Manager>> {
+        self.ddl_owner_manager.as_ref()
+    }
+
+    pub(crate) fn ddl_owner_info(&self) -> std::sync::Arc<dyn Fn() -> bool + Send + Sync> {
+        std::sync::Arc::clone(&self.ddl_owner_info)
+    }
+
+    pub(crate) fn related_table_ids_recorder(&self) -> tidb_variable::MdlRelatedTableRecorder {
+        std::sync::Arc::clone(&self.related_table_ids_recorder)
     }
 }

@@ -5873,3 +5873,18 @@ fn a_pessimistic_deadlock_rolls_the_victim_transaction_back() {
         vec![vec!["1", "1"], vec!["2", "1"]]
     );
 }
+
+/// Go `doCommit` returns for `txn.IsReadOnly()` before `LazyTxn.Commit`: an
+/// autocommit point read (its transaction opened at MaxTS) commits nothing,
+/// so a commit failpoint there never fires for it, while a write still
+/// commits through it.
+#[test]
+fn an_autocommit_point_read_commits_nothing_as_go_does() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(1013)).unwrap();
+    rows(&mut session, "CREATE TABLE test.pk_read (id INT PRIMARY KEY, v INT)");
+    session.node_conn().execute_write("INSERT INTO test.pk_read VALUES (1, 10)").unwrap();
+    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/session/mockCommitError8942", "return(true)");
+    assert_eq!(displayed(rows(&mut session, "SELECT v FROM test.pk_read WHERE id = 1")), [["10"]]);
+    assert!(session.node_conn().execute_write("INSERT INTO test.pk_read VALUES (2, 20)").is_err(), "a write commits through the failpoint");
+}

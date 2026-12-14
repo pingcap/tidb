@@ -1012,7 +1012,14 @@ impl TxnManager {
 
     /// Go `CommitTxn` of an autocommit statement's transaction.
     fn commit_autocommit_txn(&mut self, session: &mut Session, hooks: &dyn CommitHooks) -> Result<(), SqlQueryError> {
-        let transaction = self.take_implicit();
+        // Go `doCommitWithRetry` returns for `!txn.Valid()` and `doCommit`
+        // for `txn.IsReadOnly()`: a lazy transaction no statement activated,
+        // or one that cannot write (a point read at MaxTS), commits nothing,
+        // so it takes the path of no transaction at all rather than the
+        // commit's checks, lease renewal and delta publication.
+        let transaction = self
+            .take_implicit()
+            .filter(|transaction| !transaction.is_read_only() || !self.buffer.is_empty());
         // Go's autocommit `CommitTxn`, which a failed commit has run too.
         session.set_txn_isolation_level_one_shot_state_for_next_txn();
         let write_details = self.buffer_write_details();
