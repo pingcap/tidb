@@ -114,15 +114,46 @@ func (e *BatchPointGetExec) Open(context.Context) error {
 	if txn.Valid() {
 		lock := e.tblInfo.Lock
 		if e.lock {
-			batchGetter = driver.NewBufferBatchGetter(txn.GetMemBuffer(), &PessimisticLockCacheGetter{txnCtx: txnCtx}, e.snapshot)
+			batchGetter = driver.NewBufferBatchGetter(readLockedMemBuffer{txn.GetMemBuffer()}, &PessimisticLockCacheGetter{txnCtx: txnCtx}, e.snapshot)
 		} else if lock != nil && (lock.Tp == ast.TableLockRead || lock.Tp == ast.TableLockReadOnly) && e.Ctx().GetSessionVars().EnablePointGetCache {
 			batchGetter = newCacheBatchGetter(e.Ctx(), e.tblInfo.ID, e.snapshot)
 		} else {
-			batchGetter = driver.NewBufferBatchGetter(txn.GetMemBuffer(), nil, e.snapshot)
+			batchGetter = driver.NewBufferBatchGetter(readLockedMemBuffer{txn.GetMemBuffer()}, nil, e.snapshot)
 		}
 	}
 	e.batchGetter = batchGetter
 	return nil
+}
+
+// readLockedMemBuffer reads the transaction's MemBuffer under its read lock.
+// A BatchPointGetExec below a UnionExec runs in a worker goroutine, so in a
+// write statement it can read the MemBuffer while the session goroutine is
+// writing the rows that an earlier child returned. The MemBuffer only allows
+// that when the reader holds the read lock. The lock is held for the in-memory
+// lookup only, never across the snapshot read.
+type readLockedMemBuffer struct {
+	kv.MemBuffer
+}
+
+// Len implements the driver.BatchBufferGetter interface.
+func (b readLockedMemBuffer) Len() int {
+	b.MemBuffer.RLock()
+	defer b.MemBuffer.RUnlock()
+	return b.MemBuffer.Len()
+}
+
+// Get implements the driver.BatchBufferGetter interface.
+func (b readLockedMemBuffer) Get(ctx context.Context, k kv.Key, options ...kv.GetOption) (kv.ValueEntry, error) {
+	b.MemBuffer.RLock()
+	defer b.MemBuffer.RUnlock()
+	return b.MemBuffer.Get(ctx, k, options...)
+}
+
+// BatchGet implements the driver.BatchBufferGetter interface.
+func (b readLockedMemBuffer) BatchGet(ctx context.Context, keys [][]byte, options ...kv.BatchGetOption) (map[string]kv.ValueEntry, error) {
+	b.MemBuffer.RLock()
+	defer b.MemBuffer.RUnlock()
+	return b.MemBuffer.BatchGet(ctx, keys, options...)
 }
 
 // CacheTable always use memBuffer in session as snapshot.
