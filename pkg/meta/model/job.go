@@ -125,6 +125,24 @@ const (
 	ActionAlterMaskingPolicy                    ActionType = 82
 	ActionDropMaskingPolicy                     ActionType = 83
 	ActionAlterTableSetRegionSplitPolicy        ActionType = 84
+<<<<<<< HEAD
+=======
+	ActionCreateMaterializedViewLog             ActionType = 85
+	ActionCreateMaterializedView                ActionType = 86
+	ActionDropMaterializedViewLog               ActionType = 87
+	ActionDropMaterializedView                  ActionType = 88
+	ActionAlterMaterializedViewRefresh          ActionType = 89
+	ActionAlterMaterializedViewLogPurge         ActionType = 90
+	ActionAlterMaterializedViewAttributes       ActionType = 91
+	ActionMViewRefreshOutOfPlaceCutover         ActionType = 92
+	ActionCreateMaterializedViewShadow          ActionType = 93
+	ActionDropMaterializedViewShadow            ActionType = 94
+	// ActionAlterTableAffinityPolicy sets the balance policy of the affinity
+	// groups of a table in PD. It does not change the table metadata.
+	ActionAlterTableAffinityPolicy ActionType = 95
+	// ActionRecalculateStorageClassInterval is reserved for storage class interval recalculation.
+	ActionRecalculateStorageClassInterval ActionType = 96
+>>>>>>> 4c09a9cb69e (ddl: reserve 96 ActionType for storage class interval recalculation (#73971))
 
 	// range [200, 256) is reserved for a downstream fork
 )
@@ -210,6 +228,21 @@ var ActionMap = map[ActionType]string{
 	ActionAlterMaskingPolicy:                    "alter masking policy",
 	ActionDropMaskingPolicy:                     "drop masking policy",
 	ActionAlterTableSetRegionSplitPolicy:        "alter table set region split policy",
+<<<<<<< HEAD
+=======
+	ActionCreateMaterializedViewLog:             "create materialized view log",
+	ActionCreateMaterializedView:                "create materialized view",
+	ActionDropMaterializedViewLog:               "drop materialized view log",
+	ActionDropMaterializedView:                  "drop materialized view",
+	ActionAlterMaterializedViewRefresh:          "alter materialized view refresh",
+	ActionAlterMaterializedViewLogPurge:         "alter materialized view log purge",
+	ActionAlterMaterializedViewAttributes:       "alter materialized view attributes",
+	ActionMViewRefreshOutOfPlaceCutover:         "refresh materialized view complete out-of-place cutover",
+	ActionCreateMaterializedViewShadow:          "create materialized view shadow table",
+	ActionDropMaterializedViewShadow:            "drop materialized view shadow table",
+	ActionAlterTableAffinityPolicy:              "alter table affinity policy",
+	ActionRecalculateStorageClassInterval:       "recalculate storage class interval",
+>>>>>>> 4c09a9cb69e (ddl: reserve 96 ActionType for storage class interval recalculation (#73971))
 
 	// `ActionAlterTableAlterPartition` is removed and will never be used.
 	// Just left a tombstone here for compatibility.

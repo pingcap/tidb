@@ -104,6 +104,7 @@ var BDRActionMap = map[DDLBDRType][]ActionType{
 		ActionRemovePartitioning,
 		ActionAddColumnarIndex,
 		ActionModifyEngineAttribute,
+		ActionRecalculateStorageClassInterval,
 		ActionAlterTableMode,
 		ActionRefreshMeta,
 		ActionModifySchemaReadOnly,
