@@ -201,6 +201,7 @@ func CachingSha2FastAuthDigest(password string) [sha256.Size]byte {
 
 // CachingSha2Scramble returns the scramble a caching_sha2_password client sends in the handshake response:
 // XOR(SHA256(password), SHA256(SHA256(SHA256(password)) || nonce))
+// The server only verifies scrambles, see CheckCachingSha2FastAuth; this client side is used by tests.
 // See https://dev.mysql.com/doc/dev/mysql-server/latest/page_caching_sha2_authentication_exchanges.html
 func CachingSha2Scramble(password string, nonce []byte) []byte {
 	stage1 := sha256.Sum256([]byte(password))

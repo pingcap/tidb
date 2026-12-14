@@ -71,10 +71,6 @@ func cachingSha2CurrentHashes(record *UserRecord) []string {
 // verify returns the stored hash whose cached digest matches scramble, or "" if no digest
 // that is still valid for record matches. The primary password is checked first.
 func (c *cachingSha2FastAuthCache) verify(authUser, authHost string, record *UserRecord, nonce, scramble []byte) string {
-	if c == nil || record == nil || len(scramble) != sha256.Size {
-		return ""
-	}
-
 	c.mu.RLock()
 	entries := c.entries[cachingSha2FastAuthKey{user: authUser, host: authHost}]
 	c.mu.RUnlock()
@@ -109,9 +105,6 @@ func (c *cachingSha2FastAuthCache) store(authUser, authHost, storedHash, passwor
 // accounts and replaced passwords do not accumulate. users limits the scan to the
 // accounts of the user names priv was just reloaded for; nil scans every entry.
 func (c *cachingSha2FastAuthCache) prune(priv *MySQLPrivilege, users map[string]struct{}) {
-	if c == nil {
-		return
-	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for key, entries := range c.entries {
