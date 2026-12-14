@@ -51,7 +51,11 @@ import (
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/lightning/backend"
+<<<<<<< HEAD
 	"github.com/pingcap/tidb/pkg/lightning/backend/local"
+=======
+	"github.com/pingcap/tidb/pkg/lightning/common"
+>>>>>>> d3b9f7c29b2 (ddl: retry ingest leader-change errors (#71081))
 	litconfig "github.com/pingcap/tidb/pkg/lightning/config"
 	lightningmetric "github.com/pingcap/tidb/pkg/lightning/metric"
 	"github.com/pingcap/tidb/pkg/meta"
@@ -1854,6 +1858,9 @@ func isRetryableError(err error, retryUnknown bool) bool {
 		if strings.Contains(errMsg, m) {
 			return true
 		}
+	}
+	if common.IsRetryableError(err) {
+		return true
 	}
 	originErr := errors.Cause(err)
 	if pderr.ErrClientCreateTSOStream.Equal(originErr) || pderr.ErrClientTSOStreamClosed.Equal(originErr) {
