@@ -456,16 +456,175 @@ pub fn block_on_until<F: Future>(future: F, deadline: std::time::Instant) -> Opt
 
 /// Go's `time.NewTimer(wait).C` for a short wait (sub-millisecond, such as
 /// client-go's batch wait): the timer lives on the goroutine's worker, as
-/// Go's lives on its P (`p.timers`), and the worker checks it on every turn
-/// and polls its I/O without parking until it fires, where tokio's wheel
-/// would round the wait up to a millisecond and a timer thread would fire
-/// it through a thread wake (~20 us late). Off a worker it is a tokio sleep.
+/// Go's lives on its P (`p.timers`): the worker checks it on every turn and
+/// an idle worker parks until it fires (a kernel timer ends the park, as
+/// Go's `netpoll(delay)` does), where tokio's wheel would round the wait up
+/// to a millisecond and a timer thread would fire it through a thread wake
+/// (~20 us late). Off a worker it is a tokio sleep.
 pub fn sleep_on_worker(wait: std::time::Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
     let on_worker = SCHED.with(|sched| sched.get().is_some()) && is_goroutine();
     if !on_worker {
         return Box::pin(tokio::time::sleep(wait));
     }
     Box::pin(WorkerSleep { deadline: nanotime().saturating_add(u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX)), id: None })
+}
+
+/// The worker's kernel timer (Go `netpoll`'s timeout): an `EVFILT_TIMER`
+/// kqueue on macOS, a `timerfd` on Linux, registered with the worker's
+/// reactor so its park ends at the earliest short timer.
+mod worker_timer {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::task::{Context, Poll};
+
+    pub(super) struct TimerFd {
+        fd: tokio::io::unix::AsyncFd<OwnedFd>,
+        /// The deadline the kernel timer is armed for (0: disarmed).
+        armed: std::cell::Cell<u64>,
+    }
+
+    impl TimerFd {
+        /// `None` off macOS and Linux, or when the descriptor cannot be made.
+        pub(super) fn new() -> Option<Self> {
+            let raw = create()?;
+            // SAFETY: `create` returned a fresh descriptor this owns.
+            let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+            let fd = tokio::io::unix::AsyncFd::with_interest(owned, tokio::io::Interest::READABLE).ok()?;
+            Some(Self { fd, armed: std::cell::Cell::new(0) })
+        }
+
+        pub(super) fn arm(&self, deadline: u64, now: u64) {
+            if self.armed.get() == deadline {
+                return;
+            }
+            if set(self.fd.get_ref().as_raw_fd(), deadline.saturating_sub(now).max(1)) {
+                self.armed.set(deadline);
+            }
+        }
+
+        pub(super) fn disarm(&self) {
+            if self.armed.replace(0) != 0 {
+                clear(self.fd.get_ref().as_raw_fd());
+            }
+        }
+
+        /// Whether the armed timer fired; else the readiness wakes `cx`.
+        pub(super) fn poll_fired(&self, cx: &mut Context<'_>) -> bool {
+            loop {
+                let mut guard = match self.fd.poll_read_ready(cx) {
+                    Poll::Ready(Ok(guard)) => guard,
+                    Poll::Ready(Err(_)) => return true,
+                    Poll::Pending => return false,
+                };
+                if drain(self.fd.get_ref().as_raw_fd()) {
+                    self.armed.set(0);
+                    return true;
+                }
+                guard.clear_ready();
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn create() -> Option<RawFd> {
+        // SAFETY: no preconditions.
+        let kq = unsafe { libc::kqueue() };
+        if kq < 0 {
+            return None;
+        }
+        // SAFETY: `kq` is a descriptor this call made.
+        unsafe { libc::fcntl(kq, libc::F_SETFD, libc::FD_CLOEXEC) };
+        Some(kq)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn change(kq: RawFd, flags: u16, nanos: u64) -> bool {
+        let event = libc::kevent {
+            ident: 1,
+            filter: libc::EVFILT_TIMER,
+            flags,
+            // NOTE_CRITICAL: no coalescing, or a 100 us wait takes ~170 us
+            // (Go's timer here takes ~120 us; this one ~120 us).
+            fflags: libc::NOTE_NSECONDS | libc::NOTE_CRITICAL,
+            data: isize::try_from(nanos).unwrap_or(isize::MAX),
+            udata: std::ptr::null_mut(),
+        };
+        // SAFETY: one valid change, no event list.
+        unsafe { libc::kevent(kq, &event, 1, std::ptr::null_mut(), 0, std::ptr::null()) == 0 }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn set(kq: RawFd, nanos: u64) -> bool {
+        change(kq, libc::EV_ADD | libc::EV_ONESHOT, nanos)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn clear(kq: RawFd) {
+        change(kq, libc::EV_DELETE, 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn drain(kq: RawFd) -> bool {
+        // SAFETY: a zeroed kevent is a valid output slot.
+        let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+        let zero = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: one output slot, a zero timeout.
+        unsafe { libc::kevent(kq, std::ptr::null(), 0, &mut event, 1, &zero) > 0 }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn create() -> Option<RawFd> {
+        // SAFETY: no preconditions.
+        let fd = unsafe { libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_NONBLOCK | libc::TFD_CLOEXEC) };
+        (fd >= 0).then_some(fd)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn settime(fd: RawFd, nanos: u64) -> bool {
+        let value = libc::itimerspec {
+            it_interval: libc::timespec { tv_sec: 0, tv_nsec: 0 },
+            it_value: libc::timespec {
+                tv_sec: libc::time_t::try_from(nanos / 1_000_000_000).unwrap_or(libc::time_t::MAX),
+                tv_nsec: libc::c_long::try_from(nanos % 1_000_000_000).unwrap_or(0),
+            },
+        };
+        // SAFETY: a valid timer descriptor and spec.
+        unsafe { libc::timerfd_settime(fd, 0, &value, std::ptr::null_mut()) == 0 }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set(fd: RawFd, nanos: u64) -> bool {
+        settime(fd, nanos)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn clear(fd: RawFd) {
+        settime(fd, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn drain(fd: RawFd) -> bool {
+        let mut expirations = 0u64;
+        // SAFETY: an 8-byte buffer, as timerfd reads.
+        unsafe { libc::read(fd, std::ptr::from_mut(&mut expirations).cast(), 8) == 8 }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    fn create() -> Option<RawFd> {
+        None
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    fn set(_: RawFd, _: u64) -> bool {
+        false
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    fn clear(_: RawFd) {}
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    fn drain(_: RawFd) -> bool {
+        false
+    }
 }
 
 /// [`sleep_on_worker`]'s timer.
@@ -1097,6 +1256,7 @@ fn run_worker(shared: Arc<Shared>) {
             in_run: Cell::new(false),
             polling: Cell::new(false),
             timers: RefCell::new(Vec::new()),
+            timer_fd: std::cell::OnceCell::new(),
             shared,
         });
     });
@@ -1370,6 +1530,10 @@ struct LocalSched {
     /// Go `p.timers` for short waits ([`sleep_on_worker`]): id, deadline
     /// ([`nanotime`]) and the waiting goroutine's waker. Owner-only.
     timers: RefCell<Vec<(u64, u64, Waker)>>,
+    /// The kernel timer that ends the worker's park at its earliest short
+    /// timer (Go `netpoll(delay)`), made on first use; `None` where the
+    /// platform has none (the worker then polls without parking).
+    timer_fd: std::cell::OnceCell<Option<worker_timer::TimerFd>>,
     shared: Arc<Shared>,
 }
 
@@ -1408,12 +1572,34 @@ impl LocalSched {
                 true
             }
         });
-        let again = !timers.is_empty() || !due.is_empty();
+        let woke = !due.is_empty();
         drop(timers);
         for waker in due {
             waker.wake();
         }
-        again
+        woke
+    }
+
+    /// Go `netpoll(delay)` for an idle worker: arms the kernel timer at the
+    /// earliest short timer, so the park ends there; whether the worker
+    /// must turn again without parking (the timer is already due, or the
+    /// platform has no kernel timer).
+    fn arm_timer_fd(&self, cx: &mut Context<'_>) -> bool {
+        let earliest = self.timers.borrow().iter().map(|timer| timer.1).min();
+        let Some(timer_fd) = self.timer_fd.get_or_init(worker_timer::TimerFd::new) else {
+            return earliest.is_some();
+        };
+        let Some(deadline) = earliest else {
+            timer_fd.disarm();
+            return false;
+        };
+        let now = nanotime();
+        if deadline <= now {
+            return true;
+        }
+        timer_fd.arm(deadline, now);
+        // The park ends when the timer fires: the readiness wakes the root.
+        timer_fd.poll_fired(cx)
     }
 
     /// A goroutine became runnable on this worker: next if the running
@@ -1534,10 +1720,9 @@ impl Future for Run {
                     break true;
                 }
             };
-            if !exhausted && sched.check_timers() {
-                // A short timer is due soon: poll I/O without parking and
-                // come back (tokio's wheel would round it to a millisecond,
-                // and a parked worker wakes ~20 us late).
+            if !exhausted && (sched.check_timers() || sched.arm_timer_fd(cx)) {
+                // A timer fired (its goroutine is queued) or is due: turn
+                // again without parking.
                 match sched.shared.thread.get() {
                     Some(thread) => thread.parking.rerun.store(true, Ordering::Relaxed),
                     None => cx.waker().wake_by_ref(),
@@ -2531,6 +2716,24 @@ mod tests {
         .unwrap();
         assert!(waited >= Duration::from_micros(100), "{waited:?}");
         assert!(waited < Duration::from_micros(500), "{waited:?}");
+    }
+
+    /// A worker waiting on a short timer parks until it fires (Go's
+    /// `netpoll(delay)`), not polling its I/O in a loop: its thread uses
+    /// little CPU over the wait.
+    #[test]
+    fn a_worker_parks_until_its_timer_fires() {
+        let (waited, cpu) = spawn(STACK, || {
+            let clock = ThreadCpu::current();
+            let (started, cpu_before) = (std::time::Instant::now(), clock.nanos().unwrap_or(0));
+            block_on(sleep_on_worker(Duration::from_millis(50)));
+            (started.elapsed(), Duration::from_nanos(clock.nanos().unwrap_or(0) - cpu_before))
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        assert!(waited >= Duration::from_millis(50), "{waited:?}");
+        assert!(cpu < Duration::from_millis(10), "the worker spun for {cpu:?} of a {waited:?} wait");
     }
 
     /// A timer dropped before it fires leaves the worker's timers (a
