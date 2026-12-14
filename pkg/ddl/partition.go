@@ -61,6 +61,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/hack"
+	"github.com/pingcap/tidb/pkg/util/redact"
 	decoder "github.com/pingcap/tidb/pkg/util/rowDecoder"
 	"github.com/pingcap/tidb/pkg/util/slice"
 	"github.com/pingcap/tidb/pkg/util/stringutil"
@@ -4434,8 +4435,8 @@ func (w *worker) reorgPartitionDataAndIndex(
 			zap.ByteString("elementType", reorgInfo.currElement.TypeKey),
 			zap.Int64("elementID", reorgInfo.currElement.ID),
 			zap.Int64("partitionTableId", physTbl.GetPhysicalID()),
-			zap.String("startHandle", hex.EncodeToString(reorgInfo.StartKey)),
-			zap.String("endHandle", hex.EncodeToString(reorgInfo.EndKey)))
+			zap.String("startHandle", redact.Key(reorgInfo.StartKey)),
+			zap.String("endHandle", redact.Key(reorgInfo.EndKey)))
 		if err != nil {
 			return errors.Trace(err)
 		}
@@ -4508,8 +4509,8 @@ func (w *worker) reorgPartitionDataAndIndex(
 			zap.Int64("jobID", reorgInfo.Job.ID),
 			zap.ByteString("elementType", reorgInfo.currElement.TypeKey),
 			zap.Int64("elementID", reorgInfo.currElement.ID),
-			zap.String("startHandle", hex.EncodeToString(reorgInfo.StartKey)),
-			zap.String("endHandle", hex.EncodeToString(reorgInfo.EndKey)))
+			zap.String("startHandle", redact.Key(reorgInfo.StartKey)),
+			zap.String("endHandle", redact.Key(reorgInfo.EndKey)))
 		if err != nil {
 			return errors.Trace(err)
 		}

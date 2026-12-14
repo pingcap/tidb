@@ -52,6 +52,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/generic"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	tidblogutil "github.com/pingcap/tidb/pkg/util/logutil"
+	"github.com/pingcap/tidb/pkg/util/redact"
 	"github.com/pingcap/tidb/pkg/util/traceevent"
 	"github.com/pingcap/tidb/pkg/util/tracing"
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -811,7 +812,7 @@ func getImportedKeyFromCheckpoint(se *sess.Session, job *model.Job) (imported kv
 		if cp := reorgMeta.Checkpoint; cp != nil {
 			logutil.DDLIngestLogger().Info("resume physical table ID from checkpoint",
 				zap.Int64("jobID", job.ID),
-				zap.String("global sync key", hex.EncodeToString(cp.GlobalSyncKey)),
+				zap.String("global sync key", redact.Key(cp.GlobalSyncKey)),
 				zap.Int64("checkpoint physical ID", cp.PhysicalID))
 			return cp.GlobalSyncKey, cp.PhysicalID, nil
 		}

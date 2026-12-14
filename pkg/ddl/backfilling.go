@@ -50,6 +50,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util"
 	contextutil "github.com/pingcap/tidb/pkg/util/context"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
+	"github.com/pingcap/tidb/pkg/util/redact"
 	decoder "github.com/pingcap/tidb/pkg/util/rowDecoder"
 	"github.com/pingcap/tidb/pkg/util/topsql"
 	"github.com/prometheus/client_golang/prometheus"
@@ -414,7 +415,7 @@ func (w *backfillWorker) handleBackfillTask(d *ddlCtx, task *reorgBackfillTask, 
 			lastLogCount = result.scanCount
 			logutil.DDLLogger().Info("backfill worker back fill index", zap.Stringer("worker", w),
 				zap.Int("addedCount", result.addedCount), zap.Int("scanCount", result.scanCount),
-				zap.String("next key", hex.EncodeToString(taskCtx.nextKey)),
+				zap.String("next key", redact.Key(taskCtx.nextKey)),
 				zap.Float64("speed(rows/s)", float64(num)/time.Since(lastLogTime).Seconds()))
 			lastLogTime = time.Now()
 		}
@@ -430,7 +431,7 @@ func (w *backfillWorker) handleBackfillTask(d *ddlCtx, task *reorgBackfillTask, 
 		zap.Stringer("worker", w), zap.Stringer("task", task),
 		zap.Int("added count", result.addedCount),
 		zap.Int("scan count", result.scanCount),
-		zap.String("next key", hex.EncodeToString(result.nextKey)),
+		zap.String("next key", redact.Key(result.nextKey)),
 		zap.Stringer("take time", time.Since(startTime)))
 	if ResultCounterForTest != nil && result.err == nil {
 		ResultCounterForTest.Add(1)
@@ -558,8 +559,8 @@ func loadTableRanges(
 	err := util.RunWithRetry(maxRetryTimes, util.RetryInterval, func() (bool, error) {
 		logutil.DDLLogger().Info("load table ranges from PD",
 			zap.Int64("physicalTableID", pid),
-			zap.String("start key", hex.EncodeToString(startKey)),
-			zap.String("end key", hex.EncodeToString(endKey)))
+			zap.String("start key", redact.Key(startKey)),
+			zap.String("end key", redact.Key(endKey)))
 		failpoint.Inject("loadTableRangesFromPDErr", func(val failpoint.Value) {
 			if msg, ok := val.(string); ok && msg != "" {
 				failpoint.Return(false, errors.New(msg))
@@ -591,8 +592,8 @@ func loadTableRanges(
 	ranges = splitRangesByKeys(ranges, splitKeys)
 	logutil.DDLLogger().Info("load table ranges from PD done",
 		zap.Int64("physicalTableID", pid),
-		zap.String("range start", hex.EncodeToString(ranges[0].StartKey)),
-		zap.String("range end", hex.EncodeToString(ranges[len(ranges)-1].EndKey)),
+		zap.String("range start", redact.Key(ranges[0].StartKey)),
+		zap.String("range end", redact.Key(ranges[len(ranges)-1].EndKey)),
 		zap.Int("range count", len(ranges)))
 	failpoint.InjectCall("afterLoadTableRanges", len(ranges))
 	return ranges, nil
@@ -730,8 +731,8 @@ func getActualEndKey(
 	logutil.DDLLogger().Info("get backfill range task, change end key",
 		zap.Int("id", taskID),
 		zap.Int64("pTbl", phyTbl.GetPhysicalID()),
-		zap.String("end key", hex.EncodeToString(rangeEnd)),
-		zap.String("current end key", hex.EncodeToString(actualEndKey)))
+		zap.String("end key", redact.Key(rangeEnd)),
+		zap.String("current end key", redact.Key(actualEndKey)))
 	return actualEndKey
 }
 
@@ -1057,7 +1058,7 @@ func (dc *ddlCtx) writePhysicalTableRecord(
 					logutil.DDLLogger().Info("backfill workers successfully processed",
 						zap.Stringer("element", reorgInfo.currElement),
 						zap.Int64("total added count", totalAddedCount),
-						zap.String("start key", hex.EncodeToString(startKey)))
+						zap.String("start key", redact.Key(startKey)))
 					return nil
 				}
 				cnt++
@@ -1066,8 +1067,8 @@ func (dc *ddlCtx) writePhysicalTableRecord(
 					logutil.DDLLogger().Warn("backfill worker failed",
 						zap.Int64("job ID", reorgInfo.ID),
 						zap.Int64("total added count", totalAddedCount),
-						zap.String("start key", hex.EncodeToString(startKey)),
-						zap.String("result next key", hex.EncodeToString(result.nextKey)),
+						zap.String("start key", redact.Key(startKey)),
+						zap.String("result next key", redact.Key(result.nextKey)),
 						zap.Error(result.err))
 					return result.err
 				}
@@ -1111,8 +1112,8 @@ func (dc *ddlCtx) writePhysicalTableRecord(
 				zap.Stringer("type", bfWorkerType),
 				zap.Int("workerCnt", exec.currentWorkerSize()),
 				zap.Int("regionCnt", len(kvRanges)),
-				zap.String("startKey", hex.EncodeToString(start)),
-				zap.String("endKey", hex.EncodeToString(end)))
+				zap.String("startKey", redact.Key(start)),
+				zap.String("endKey", redact.Key(end)))
 
 			err2 = sendTasks(exec, t, kvRanges, reorgInfo, taskIDAlloc, bfWorkerType)
 			if err2 != nil {

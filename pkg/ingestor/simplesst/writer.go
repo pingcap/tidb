@@ -19,7 +19,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/binary"
-	"encoding/hex"
 	"fmt"
 	"hash/fnv"
 	"math"
@@ -43,6 +42,7 @@ import (
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	"github.com/pingcap/tidb/pkg/util/redact"
 	"github.com/pingcap/tidb/pkg/util/size"
 	"github.com/tikv/client-go/v2/tikv"
 	"go.uber.org/zap"
@@ -610,8 +610,8 @@ func (w *Writer) Close(ctx context.Context) error {
 	logutil.Logger(ctx).Info("close writer",
 		zap.String("writerID", w.writerID),
 		zap.Int("kv-cnt-cap", cap(w.kvLocations)),
-		zap.String("minKey", hex.EncodeToString(w.minKey)),
-		zap.String("maxKey", hex.EncodeToString(w.maxKey)),
+		zap.String("minKey", redact.Key(w.minKey)),
+		zap.String("maxKey", redact.Key(w.maxKey)),
 		zap.Int("kv-file-count", w.kvFileCount),
 		zap.Int("dup-file-count", len(w.conflictInfo.Files)),
 		zap.String("total-size", units.BytesSize(float64(w.totalSize))),

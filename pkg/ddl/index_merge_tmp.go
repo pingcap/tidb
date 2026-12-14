@@ -17,7 +17,6 @@ package ddl
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"time"
 
 	"github.com/pingcap/errors"
@@ -31,6 +30,7 @@ import (
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/tablecodec"
+	"github.com/pingcap/tidb/pkg/util/redact"
 	kvutil "github.com/tikv/client-go/v2/util"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -440,8 +440,8 @@ func fetchTempIndexVals(
 	if logutil.DDLLogger().Level() == zapcore.DebugLevel {
 		logutil.DDLLogger().Debug("merge temp index txn fetches handle info",
 			zap.Uint64("txnStartTS", txn.StartTS()),
-			zap.String("start", hex.EncodeToString(start)),
-			zap.String("end", hex.EncodeToString(end)),
+			zap.String("start", redact.Key(start)),
+			zap.String("end", redact.Key(end)),
 			zap.Duration("takeTime", time.Since(startTime)))
 	}
 	return tempIdxResult{
