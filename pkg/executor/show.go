@@ -1931,7 +1931,7 @@ func ConstructResultOfShowCreatePlacementPolicy(policyInfo *model.PolicyInfo) st
 
 // constructResultOfShowCreateResourceGroup constructs the result for show create resource group.
 func constructResultOfShowCreateResourceGroup(resourceGroup *model.ResourceGroupInfo) string {
-	return fmt.Sprintf("CREATE RESOURCE GROUP `%s` %s", resourceGroup.Name.O, resourceGroup.ResourceGroupSettings.String())
+	return fmt.Sprintf("CREATE RESOURCE GROUP `%s` %s", escapeName(resourceGroup.Name.O), resourceGroup.ResourceGroupSettings.String())
 }
 
 // fetchShowCreateDatabase composes show create database result.
