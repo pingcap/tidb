@@ -1253,6 +1253,20 @@ func checkDataSourceGlob(fileNameKey string) error {
 	return nil
 }
 
+// matchDataSourceGlob reports whether path matches the glob pattern. The pattern
+// has '?' already escaped. Cloud storage lists every object under the common
+// prefix, including those in subdirectories, and a character range such as
+// [.-0] can match '/', so also require the same number of path separators.
+func matchDataSourceGlob(pattern, path string) bool {
+	if strings.Count(pattern, "/") != strings.Count(path, "/") {
+		return false
+	}
+	// the pattern is checked in checkDataSourceGlob, ignore the error here.
+	//nolint: errcheck
+	match, _ := filepath.Match(pattern, path)
+	return match
+}
+
 // CheckDataSourceAccess checks whether the data source can be accessed without
 // discovering all matching files. It is used before submitting a task whose
 // full file discovery runs asynchronously.
@@ -1599,9 +1613,7 @@ func (e *LoadDataController) InitDataFiles(ctx context.Context) error {
 		if processedFiles, err = mydump.ParallelProcess(ctx, allFiles, e.ThreadCnt*2,
 			func(ctx context.Context, f mydump.RawFile) (*mydump.SourceFileMeta, error) {
 				// we have checked in LoadDataExec.Next
-				//nolint: errcheck
-				match, _ := filepath.Match(escapedPath, f.Path)
-				if !match {
+				if !matchDataSourceGlob(escapedPath, f.Path) {
 					return nil, nil
 				}
 				path, size := f.Path, f.Size

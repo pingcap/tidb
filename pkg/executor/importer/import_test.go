@@ -1041,3 +1041,13 @@ func TestPlanMetadataCompatibility(t *testing.T) {
 	}
 	require.NotContains(t, actual, "LineFieldsInfo")
 }
+
+func TestMatchDataSourceGlob(t *testing.T) {
+	// [.-0] covers '/', so it must not select objects in subdirectories.
+	require.True(t, matchDataSourceGlob("data/p[.-0]x.csv", "data/p0x.csv"))
+	require.False(t, matchDataSourceGlob("data/p[.-0]x.csv", "data/p/x.csv"))
+	require.True(t, matchDataSourceGlob("data/p[0-9]x.csv", "data/p0x.csv"))
+	require.True(t, matchDataSourceGlob("data/*.csv", "data/a.csv"))
+	require.False(t, matchDataSourceGlob("data/*.csv", "data/sub/a.csv"))
+	require.True(t, matchDataSourceGlob("*.csv", "a.csv"))
+}
