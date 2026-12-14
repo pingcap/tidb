@@ -431,6 +431,39 @@ func generatePlanForPhysicalTable(
 		}
 
 		attemptMetas := make([][]byte, 0, 4)
+		// For shadow MODIFY COLUMN on NextGen/Premium 500MiB+ large regions,
+		// subdivide regions by TiKV Region Buckets so subtasks saturate worker cores.
+		if tbl.Meta().ShadowReorg != nil {
+			rawRanges := make([]kv.KeyRange, len(recordRegionMetas))
+			for idx, m := range recordRegionMetas {
+				rawRanges[idx] = kv.KeyRange{StartKey: m.StartKey(), EndKey: m.EndKey()}
+			}
+			rawRanges[0].StartKey = startKey
+			rawRanges[len(rawRanges)-1].EndKey = endKey
+			bucketRanges := splitRangesByRegionBuckets(ctx, store, rawRanges)
+			if len(bucketRanges) > len(recordRegionMetas) {
+				for _, br := range bucketRanges {
+					importTS, err := allocNewTS(ctx, store.(kv.StorageWithPD))
+					if err != nil {
+						return true, err
+					}
+					subTaskMeta := &BackfillSubTaskMeta{
+						PhysicalTableID: tbl.GetPhysicalID(),
+						RowStart:        br.StartKey,
+						RowEnd:          br.EndKey,
+						TS:              importTS,
+					}
+					metaBytes, err := subTaskMeta.Marshal()
+					if err != nil {
+						return false, err
+					}
+					attemptMetas = append(attemptMetas, metaBytes)
+				}
+				subTaskMetas = attemptMetas
+				return false, nil
+			}
+		}
+
 		regionBatch := CalculateRegionBatch(len(recordRegionMetas), nodeCnt, !useCloud)
 		logger.Info("calculate region batch",
 			zap.Int("totalRegionCnt", len(recordRegionMetas)),

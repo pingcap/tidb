@@ -662,7 +662,9 @@ func (w *worker) runShadowDistBackfill(
 
 	if task != nil {
 		if task.State == proto.TaskStateSucceed {
-			w.updateDistTaskRowCount(taskKey, job.ID)
+			if rc, err := taskManager.GetSubtaskRowCount(w.workCtx, task.ID, proto.BackfillStepReadIndex); err == nil {
+				job.SetRowCount(rc)
+			}
 			return nil
 		}
 		backoffer := backoff.NewExponential(scheduler.RetrySQLInterval, 2, scheduler.RetrySQLMaxInterval)
@@ -674,7 +676,9 @@ func (w *worker) runShadowDistBackfill(
 		}
 		err = handle.WaitTaskDoneOrPaused(ctx, task.ID)
 		if err == nil {
-			w.updateDistTaskRowCount(taskKey, job.ID)
+			if rc, rcErr := taskManager.GetSubtaskRowCount(w.workCtx, task.ID, proto.BackfillStepReadIndex); rcErr == nil {
+				job.SetRowCount(rc)
+			}
 		}
 		return errors.Trace(err)
 	}
@@ -734,7 +738,9 @@ func (w *worker) runShadowDistBackfill(
 	}
 	err = handle.WaitTaskDoneOrPaused(ctx, submitted.ID)
 	if err == nil {
-		w.updateDistTaskRowCount(taskKey, job.ID)
+		if rc, rcErr := taskManager.GetSubtaskRowCount(w.workCtx, submitted.ID, proto.BackfillStepReadIndex); rcErr == nil {
+			job.SetRowCount(rc)
+		}
 	}
 	return errors.Trace(err)
 }
