@@ -93,6 +93,69 @@ func (h subscriber) handle(
 		}
 	case model.ActionModifyColumn:
 		newTableInfo, modifiedColumnInfo, analyzed := change.GetModifyColumnInfo()
+		// If shadow-table MODIFY COLUMN swapped TableInfo.ID, migrate untouched
+		// column & index statistics from oldTblID -> newTableInfo.ID first, then
+		// drop only the modified column's (and its dependent indexes') stale stats
+		// so untouched columns never fall back to pseudo stats.
+		if oldTblID := change.GetModifyColumnOldTableID(); oldTblID != 0 && oldTblID != newTableInfo.ID {
+			if err := storage.ChangeGlobalStatsID(ctx, sctx, oldTblID, newTableInfo.ID); err != nil {
+				return errors.Trace(err)
+			}
+			if _, err := util.ExecWithCtx(
+				ctx, sctx,
+				"update mysql.stats_table_locked set table_id = %? where table_id = %?",
+				newTableInfo.ID, oldTblID,
+			); err != nil {
+				return errors.Trace(err)
+			}
+			modColIDs := make(map[int64]struct{}, len(modifiedColumnInfo))
+			for _, col := range modifiedColumnInfo {
+				modColIDs[col.ID] = struct{}{}
+				for _, q := range []string{
+					"delete from mysql.stats_histograms where table_id = %? and hist_id = %? and is_index = 0",
+					"delete from mysql.stats_buckets where table_id = %? and hist_id = %? and is_index = 0",
+					"delete from mysql.stats_top_n where table_id = %? and hist_id = %? and is_index = 0",
+					"delete from mysql.stats_fm_sketch where table_id = %? and hist_id = %? and is_index = 0",
+					"delete from mysql.column_stats_usage where table_id = %? and column_id = %?",
+				} {
+					if _, err := util.ExecWithCtx(ctx, sctx, q, newTableInfo.ID, col.ID); err != nil {
+						return errors.Trace(err)
+					}
+				}
+			}
+			for _, idx := range newTableInfo.Indices {
+				touchesModCol := false
+				for _, ic := range idx.Columns {
+					if ic.Offset >= 0 && ic.Offset < len(newTableInfo.Columns) {
+						if _, ok := modColIDs[newTableInfo.Columns[ic.Offset].ID]; ok {
+							touchesModCol = true
+							break
+						}
+					}
+				}
+				if !touchesModCol {
+					continue
+				}
+				for _, q := range []string{
+					"delete from mysql.stats_histograms where table_id = %? and hist_id = %? and is_index = 1",
+					"delete from mysql.stats_buckets where table_id = %? and hist_id = %? and is_index = 1",
+					"delete from mysql.stats_top_n where table_id = %? and hist_id = %? and is_index = 1",
+					"delete from mysql.stats_fm_sketch where table_id = %? and hist_id = %? and is_index = 1",
+				} {
+					if _, err := util.ExecWithCtx(ctx, sctx, q, newTableInfo.ID, idx.ID); err != nil {
+						return errors.Trace(err)
+					}
+				}
+			}
+			if _, err := storage.UpdateStatsMetaVerAndLastHistUpdateVer(ctx, sctx, newTableInfo.ID); err != nil {
+				return errors.Trace(err)
+			}
+			// Do not fall through to insertStats4Col: unlike ADD COLUMN, modified
+			// column values are converted from existing rows rather than filled with
+			// the column default, so inserting a single-bucket default histogram would
+			// corrupt cardinality estimates until the next ANALYZE.
+			return nil
+		}
 		// since tidb_stats_update_during_ddl will do analyze in ddl, skip col init here.
 		if analyzed {
 			return nil

@@ -16,8 +16,11 @@ package ddl_test
 
 import (
 	"testing"
+	"time"
 
 	"github.com/pingcap/tidb/pkg/ddl"
+	"github.com/pingcap/tidb/pkg/ddl/notifier"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/testkit"
@@ -180,4 +183,121 @@ func TestModifyColumnShadowReorgRollbackOnCastError(t *testing.T) {
 	// Table remains fully writable after rollback.
 	tk.MustExec("insert into t_rb values (3, 'ok')")
 	tk.MustExec("admin check table t_rb")
+}
+
+func TestModifyColumnShadowReorgStatsMigration(t *testing.T) {
+	ddl.ForceShadowModifyColumnForTest.Store(true)
+	t.Cleanup(func() { ddl.ForceShadowModifyColumnForTest.Store(false) })
+
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec(`create table t_stats_shd (
+		id int primary key,
+		c_mod bigint not null,
+		c_keep int not null,
+		key idx_mod (c_mod),
+		key idx_keep (c_keep)
+	)`)
+	for i := 1; i <= 50; i++ {
+		tk.MustExec("insert into t_stats_shd values (?, ?, ?)", i, i*10, i%5)
+	}
+	tk.MustExec("analyze table t_stats_shd")
+
+	origTbl, err := dom.InfoSchema().TableByName(t.Context(), ast.NewCIStr("test"), ast.NewCIStr("t_stats_shd"))
+	require.NoError(t, err)
+	origID := origTbl.Meta().ID
+
+	// Shadow MODIFY COLUMN swaps TableID.
+	tk.MustExec("alter table t_stats_shd modify column c_mod varchar(32) not null")
+
+	newTbl, err := dom.InfoSchema().TableByName(t.Context(), ast.NewCIStr("test"), ast.NewCIStr("t_stats_shd"))
+	require.NoError(t, err)
+	newID := newTbl.Meta().ID
+	require.NotEqual(t, origID, newID)
+
+	// Dequeue the ActionModifyColumn SchemaChangeEvent emitted by shadow cutover
+	// and apply it through the real stats DDL subscriber (stats lease is disabled in mockstore).
+	var modColEvent *notifier.SchemaChangeEvent
+	deadline := time.After(5 * time.Second)
+	for modColEvent == nil {
+		select {
+		case ev := <-dom.StatsHandle().DDL().DDLEventCh():
+			if ev.GetType() == model.ActionModifyColumn {
+				modColEvent = ev
+			}
+		case <-deadline:
+			require.FailNow(t, "timed out waiting for ActionModifyColumn DDL event")
+		}
+	}
+	require.Equal(t, origID, modColEvent.GetModifyColumnOldTableID())
+	tk.MustExec("begin")
+	err = dom.StatsHandle().DDL().HandleDDLEvent(kv.WithInternalSourceType(t.Context(), kv.InternalDDLNotifier), tk.Session(), modColEvent)
+	require.NoError(t, err)
+	tk.MustExec("commit")
+	require.NoError(t, dom.StatsHandle().Cache().Update(t.Context(), dom.InfoSchema()))
+
+	// Untouched column c_keep and untouched index idx_keep MUST have migrated stats under newID!
+	metaRows := tk.MustQuery("select count(*) from mysql.stats_meta where table_id = ?", newID).Rows()
+	require.Equal(t, "1", metaRows[0][0])
+	keepCol := model.FindColumnInfo(newTbl.Meta().Columns, "c_keep")
+	modCol := model.FindColumnInfo(newTbl.Meta().Columns, "c_mod")
+	require.NotNil(t, keepCol)
+	require.NotNil(t, modCol)
+	keepHist := tk.MustQuery("select count(*) from mysql.stats_histograms where table_id = ? and is_index = 0 and hist_id = ? and stats_ver > 0", newID, keepCol.ID).Rows()
+	require.Equal(t, "1", keepHist[0][0], "untouched column histogram must migrate to ShadowTableID")
+	modHist := tk.MustQuery("select count(*) from mysql.stats_histograms where table_id = ? and is_index = 0 and hist_id = ?", newID, modCol.ID).Rows()
+	require.Equal(t, "0", modHist[0][0], "modified column stale histogram must be cleared without bogus default placeholder")
+	modHistBuckets := tk.MustQuery("select count(*) from mysql.stats_buckets where table_id = ? and is_index = 0 and hist_id = ?", newID, modCol.ID).Rows()
+	require.Equal(t, "0", modHistBuckets[0][0], "modified column stale buckets must be cleared")
+
+	keepIdx := newTbl.Meta().FindIndexByName("idx_keep")
+	modIdx := newTbl.Meta().FindIndexByName("idx_mod")
+	require.NotNil(t, keepIdx)
+	require.NotNil(t, modIdx)
+	keepIdxHist := tk.MustQuery("select count(*) from mysql.stats_histograms where table_id = ? and is_index = 1 and hist_id = ? and stats_ver > 0", newID, keepIdx.ID).Rows()
+	require.Equal(t, "1", keepIdxHist[0][0], "untouched index histogram must migrate to ShadowTableID")
+	modIdxHist := tk.MustQuery("select count(*) from mysql.stats_histograms where table_id = ? and is_index = 1 and hist_id = ?", newID, modIdx.ID).Rows()
+	require.Equal(t, "0", modIdxHist[0][0], "modified column dependent index stale stats must be cleared")
+
+	// EXPLAIN on untouched column must NOT fall back to stats:pseudo!
+	plan := tk.MustQuery("explain select * from t_stats_shd where c_keep = 1").Rows()
+	for _, r := range plan {
+		for _, cell := range r {
+			require.NotContains(t, cell.(string), "stats:pseudo", "untouched column must not degrade to stats:pseudo after shadow cutover")
+		}
+	}
+}
+
+func TestModifyColumnShadowReorgFallbackGuards(t *testing.T) {
+	ddl.ForceShadowModifyColumnForTest.Store(true)
+	t.Cleanup(func() { ddl.ForceShadowModifyColumnForTest.Store(false) })
+
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+
+	// 1. Table with AUTO_ID_CACHE = 1 (SepAutoInc) must fall back to Track A and preserve TableID.
+	tk.MustExec("create table t_sep_auto (id bigint primary key auto_increment, c bigint not null) auto_id_cache = 1")
+	tk.MustExec("insert into t_sep_auto (c) values (10), (20)")
+	tbl1Before, err := dom.InfoSchema().TableByName(t.Context(), ast.NewCIStr("test"), ast.NewCIStr("t_sep_auto"))
+	require.NoError(t, err)
+	tk.MustExec("alter table t_sep_auto modify column c varchar(32) not null")
+	tbl1After, err := dom.InfoSchema().TableByName(t.Context(), ast.NewCIStr("test"), ast.NewCIStr("t_sep_auto"))
+	require.NoError(t, err)
+	require.Equal(t, tbl1Before.Meta().ID, tbl1After.Meta().ID, "AUTO_ID_CACHE=1 table must fall back to Track A")
+	tk.MustExec("admin check table t_sep_auto")
+
+	// 2. Parent table referenced by a child foreign key must fall back to Track A and preserve TableID.
+	tk.MustExec("create table t_fk_parent (id int primary key, c bigint not null)")
+	tk.MustExec("create table t_fk_child (id int primary key, pid int, foreign key (pid) references t_fk_parent(id))")
+	tk.MustExec("insert into t_fk_parent values (1, 100)")
+	tk.MustExec("insert into t_fk_child values (1, 1)")
+	tbl2Before, err := dom.InfoSchema().TableByName(t.Context(), ast.NewCIStr("test"), ast.NewCIStr("t_fk_parent"))
+	require.NoError(t, err)
+	tk.MustExec("alter table t_fk_parent modify column c varchar(32) not null")
+	tbl2After, err := dom.InfoSchema().TableByName(t.Context(), ast.NewCIStr("test"), ast.NewCIStr("t_fk_parent"))
+	require.NoError(t, err)
+	require.Equal(t, tbl2Before.Meta().ID, tbl2After.Meta().ID, "parent FK table must fall back to Track A")
+	tk.MustExec("admin check table t_fk_parent")
 }

@@ -663,6 +663,11 @@ func (b *Builder) updateBundleForTableUpdate(diff *model.SchemaDiff, newTableID,
 			b.deleteBundle(b.infoSchema, oldTableID)
 		}
 		b.markTableBundleShouldUpdate(newTableID)
+	case model.ActionModifyColumn:
+		if tableIDIsValid(oldTableID) && oldTableID != newTableID {
+			b.deleteBundle(b.infoSchema, oldTableID)
+			b.markTableBundleShouldUpdate(newTableID)
+		}
 	case model.ActionDropTable, model.ActionDropMaterializedView, model.ActionDropMaterializedViewLog,
 		model.ActionDropMaterializedViewShadow:
 		b.deleteBundle(b.infoSchema, oldTableID)

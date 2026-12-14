@@ -626,8 +626,9 @@ func getServerInfo(id string, serverIDGetter func() uint64, assumedKS string, di
 			AssumedKeyspace:  assumedKS,
 			ServerIDGetter:   serverIDGetter,
 			DisableRPC:       disableRPC,
-			SchemaReadOnly:   true,
-			GCAffinityGroups: true,
+			SchemaReadOnly:     true,
+			GCAffinityGroups:   true,
+			ShadowModifyColumn: true,
 		},
 		DynamicInfo: DynamicInfo{
 			Labels: maps.Clone(cfg.Labels),

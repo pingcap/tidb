@@ -354,7 +354,7 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 			jobCtx, job, dbInfo, tblInfo, oldCol, args)
 	}
 
-	if canUseShadowFastReorg(job, tblInfo, oldCol) {
+	if canUseShadowFastReorg(w, jobCtx, job, tblInfo, oldCol, args) {
 		changingCol, err := getShadowChangingCol(args, tblInfo, oldCol)
 		if err != nil {
 			job.State = model.JobStateCancelled

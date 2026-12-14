@@ -262,6 +262,27 @@ func NewModifyColumnEvent(
 	}
 }
 
+// NewShadowModifyColumnEvent creates an ActionModifyColumn SchemaChangeEvent
+// that also records oldTableID when shadow-table reorg replaced the table ID,
+// allowing stats subscribers to migrate untouched column/index stats from
+// oldTableID to tableInfo.ID.
+func NewShadowModifyColumnEvent(
+	oldTableID int64,
+	tableInfo *model.TableInfo,
+	modifiedColumns []*model.ColumnInfo,
+	analyzed bool,
+) *SchemaChangeEvent {
+	return &SchemaChangeEvent{
+		inner: &jsonSchemaChangeEvent{
+			Tp:                model.ActionModifyColumn,
+			TableInfo:         tableInfo,
+			Columns:           modifiedColumns,
+			Analyzed:          analyzed,
+			OldTableID4Shadow: oldTableID,
+		},
+	}
+}
+
 // GetModifyColumnInfo returns the table info and modified column info the
 // SchemaChangeEvent whose type is ActionModifyColumn.
 func (s *SchemaChangeEvent) GetModifyColumnInfo() (
@@ -271,6 +292,13 @@ func (s *SchemaChangeEvent) GetModifyColumnInfo() (
 ) {
 	intest.Assert(s.inner.Tp == model.ActionModifyColumn)
 	return s.inner.TableInfo, s.inner.Columns, s.inner.Analyzed
+}
+
+// GetModifyColumnOldTableID returns the replaced physical TableID for a shadow
+// MODIFY COLUMN event, or 0 for in-place column modifications.
+func (s *SchemaChangeEvent) GetModifyColumnOldTableID() int64 {
+	intest.Assert(s.inner.Tp == model.ActionModifyColumn)
+	return s.inner.OldTableID4Shadow
 }
 
 // NewAddPartitionEvent creates a SchemaChangeEvent whose type is
@@ -589,6 +617,8 @@ type jsonSchemaChangeEvent struct {
 	// OldTableID4Partition is used to store the table ID when a table transitions from being partitioned to non-partitioned,
 	// or vice versa.
 	OldTableID4Partition int64 `json:"old_table_id_for_partition,omitempty"`
+	// OldTableID4Shadow stores the replaced physical TableID for shadow-table MODIFY COLUMN cutover.
+	OldTableID4Shadow int64 `json:"old_table_id_for_shadow,omitempty"`
 
 	Tp model.ActionType `json:"type,omitempty"`
 }

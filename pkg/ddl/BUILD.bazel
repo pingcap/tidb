@@ -89,6 +89,7 @@ go_library(
         ":ddl_friend",
     ],
     deps = [
+        "//br/pkg/streamhelper",
         "//pkg/config",
         "//pkg/config/deploymode",
         "//pkg/config/diagnosticmode",
@@ -185,6 +186,7 @@ go_library(
         "//pkg/types/parser_driver",
         "//pkg/util",
         "//pkg/util/backoff",
+        "//pkg/util/cdcutil",
         "//pkg/util/chunk",
         "//pkg/util/codec",
         "//pkg/util/collate",

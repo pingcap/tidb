@@ -88,6 +88,11 @@ type StaticInfo struct {
 	// delete retired groups post-commit while topology shows any serving TiDB
 	// node without support.
 	GCAffinityGroups bool `json:"gc_affinity_groups,omitempty"`
+	// ShadowModifyColumn advertises that this node understands TableInfo.ShadowReorg
+	// for delta/double-write during shadow-table MODIFY COLUMN. Older nodes omit it
+	// and force DDL to fall back to in-place transactional reorg during mixed-version
+	// rolling upgrades.
+	ShadowModifyColumn bool `json:"shadow_modify_column,omitempty"`
 }
 
 // IsAssumed checks if the StaticInfo is assumed to be in a keyspace other than its own.

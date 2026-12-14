@@ -63,6 +63,8 @@ func (pq *AnalysisPriorityQueue) HandleDDLEvent(_ context.Context, sctx sessionc
 	switch event.GetType() {
 	case model.ActionAddIndex:
 		err = pq.handleAddIndexEvent(sctx, event)
+	case model.ActionModifyColumn:
+		err = pq.handleModifyColumnEvent(sctx, event)
 	case model.ActionTruncateTable:
 		err = pq.handleTruncateTableEvent(sctx, event)
 	case model.ActionDropTable:
@@ -452,6 +454,18 @@ func (pq *AnalysisPriorityQueue) handleRemovePartitioningEvent(sctx sessionctx.C
 	// Currently, the stats meta for the new single table is not updated.
 	// This might be improved in the future.
 	return pq.recreateAndPushJobForTable(sctx, newSingleTableInfo)
+}
+
+func (pq *AnalysisPriorityQueue) handleModifyColumnEvent(sctx sessionctx.Context, event *notifier.SchemaChangeEvent) error {
+	newTableInfo, _, _ := event.GetModifyColumnInfo()
+	oldTblID := event.GetModifyColumnOldTableID()
+	if oldTblID == 0 || oldTblID == newTableInfo.ID {
+		return nil
+	}
+	if err := pq.getAndDeleteJob(oldTblID); err != nil {
+		return err
+	}
+	return pq.recreateAndPushJobForTable(sctx, newTableInfo)
 }
 
 func (pq *AnalysisPriorityQueue) handleDropSchemaEvent(_ sessionctx.Context, event *notifier.SchemaChangeEvent) error {

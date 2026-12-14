@@ -28,11 +28,13 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/br/pkg/streamhelper"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl/ingest"
 	"github.com/pingcap/tidb/pkg/ddl/logutil"
 	"github.com/pingcap/tidb/pkg/ddl/notifier"
 	sess "github.com/pingcap/tidb/pkg/ddl/session"
+	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/dxf/framework/handle"
 	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
 	"github.com/pingcap/tidb/pkg/dxf/framework/scheduler"
@@ -60,9 +62,11 @@ import (
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/backoff"
+	"github.com/pingcap/tidb/pkg/util/cdcutil"
 	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/rowcodec"
+	"go.uber.org/zap"
 )
 
 const (
@@ -79,14 +83,20 @@ const (
 var ForceShadowModifyColumnForTest atomic.Bool
 
 // canUseShadowFastReorg reports whether a mandatory row-rewrite MODIFY COLUMN
-// job can use the Shadow PhysicalTableID + Fast Ingest path.
+// job can safely use the Shadow PhysicalTableID + Fast Ingest path.
+// Any incompatible table feature, rolling upgrade state, or active downstream
+// consumer (TiCDC / PITR log backup) fails closed and falls back seamlessly to
+// transactional Track A reorg.
 func canUseShadowFastReorg(
+	w *worker,
+	jobCtx *jobContext,
 	job *model.Job,
 	tblInfo *model.TableInfo,
 	oldCol *model.ColumnInfo,
+	args *model.ModifyColumnArgs,
 ) bool {
-	if tblInfo.ShadowReorg != nil {
-		// Already executing on the shadow fast-reorg path; continue on it.
+	if tblInfo.ShadowReorg != nil || (args != nil && args.ShadowTableID != 0) {
+		// Already executing (or rolling back) on the shadow fast-reorg path; continue on it.
 		return true
 	}
 	if !ForceShadowModifyColumnForTest.Load() {
@@ -97,12 +107,20 @@ func canUseShadowFastReorg(
 			return false
 		}
 	}
-	if job.MultiSchemaInfo != nil {
+	// Never run shadow reorg during a rolling upgrade: N-1 peer TiDB nodes do
+	// not understand TableInfo.ShadowReorg and would skip delta/double-write.
+	if w != nil && w.serverStateSyncer != nil && w.serverStateSyncer.IsUpgradingState() {
+		logutil.DDLLogger().Info("skip shadow modify column during cluster upgrade",
+			zap.Int64("jobID", job.ID))
+		return false
+	}
+	if job.MultiSchemaInfo != nil || job.BDRRole != "" {
 		return false
 	}
 	if tblInfo.Partition != nil ||
 		(tblInfo.TiFlashReplica != nil && tblInfo.TiFlashReplica.Count > 0) ||
 		len(tblInfo.ForeignKeys) > 0 ||
+		tblInfo.SepAutoInc() ||
 		tblInfo.TTLInfo != nil ||
 		tblInfo.PlacementPolicyRef != nil ||
 		tblInfo.TempTableType != model.TempTableNone ||
@@ -112,6 +130,14 @@ func canUseShadowFastReorg(
 		tblInfo.MaterializedView != nil ||
 		tblInfo.MaterializedViewBase != nil {
 		return false
+	}
+	// Guard against parent tables referenced by child foreign keys.
+	if jobCtx != nil && jobCtx.infoCache != nil {
+		if is := jobCtx.infoCache.GetLatest(); is != nil {
+			if len(is.GetTableReferredForeignKeys(job.SchemaName, tblInfo.Name.L)) > 0 {
+				return false
+			}
+		}
 	}
 	if mysql.HasPriKeyFlag(oldCol.GetFlag()) {
 		return false
@@ -132,7 +158,63 @@ func canUseShadowFastReorg(
 			}
 		}
 	}
+	// Fail-closed cluster topology & downstream ecosystem checks:
+	// 1. Every active serving TiDB peer must advertise ShadowModifyColumn support
+	//    so mixed-version rolling upgrades (even without explicit ADMIN upgrade
+	//    mode) never skip delta/double-write on N-1 nodes.
+	// 2. Fast Ingest SSTs bypass TiKV backup-stream and current TiCDC assumes
+	//    ActionModifyColumn preserves physical TableID. Fall back to Track A if
+	//    either consumer is active or cannot be queried safely.
+	if w != nil && !ForceShadowModifyColumnForTest.Load() {
+		checkCtx, cancel := context.WithTimeout(jobCtx.stepCtx, 5*time.Second)
+		defer cancel()
+		if !allServingPeersSupportShadowModifyColumn(checkCtx, job.ID) {
+			return false
+		}
+		if w.etcdCli != nil {
+			pitrCli := streamhelper.NewMetaDataClient(w.etcdCli)
+			tasks, err := pitrCli.GetAllTasks(checkCtx)
+			if err != nil || len(tasks) > 0 {
+				logutil.DDLLogger().Info("skip shadow modify column due to active PiTR log backup or check error",
+					zap.Int64("jobID", job.ID), zap.Int("pitrTaskCnt", len(tasks)), zap.Error(err))
+				return false
+			}
+			nameSet, err := cdcutil.GetRunningChangefeeds(checkCtx, w.etcdCli)
+			if err != nil || !nameSet.Empty() {
+				logutil.DDLLogger().Info("skip shadow modify column due to active TiCDC changefeed or check error",
+					zap.Int64("jobID", job.ID), zap.Error(err))
+				return false
+			}
+		}
+	}
 	return true
+}
+
+func allServingPeersSupportShadowModifyColumn(ctx context.Context, jobID int64) bool {
+	servers, err := infosync.GetAllServerInfo(ctx)
+	if err != nil || len(servers) == 0 {
+		logutil.DDLLogger().Info("skip shadow modify column due to server topology check failure",
+			zap.Int64("jobID", jobID), zap.Int("serverCnt", len(servers)), zap.Error(err))
+		return false
+	}
+	hasEligible := false
+	for _, server := range servers {
+		if server == nil {
+			logutil.DDLLogger().Info("skip shadow modify column due to nil peer server info",
+				zap.Int64("jobID", jobID))
+			return false
+		}
+		if server.IsAssumed() || server.IsDisableRPC() {
+			continue
+		}
+		hasEligible = true
+		if !server.ShadowModifyColumn {
+			logutil.DDLLogger().Info("skip shadow modify column due to peer lacking ShadowModifyColumn support",
+				zap.Int64("jobID", jobID), zap.String("peerID", server.ID), zap.String("peerVersion", server.Version))
+			return false
+		}
+	}
+	return hasEligible
 }
 
 func getShadowChangingCol(
@@ -368,6 +450,12 @@ func (w *worker) cutoverShadowModifyColumn(
 	if err = jobCtx.metaMut.CreateTableOrView(job.SchemaID, targetTblInfo); err != nil {
 		return ver, errors.Trace(err)
 	}
+	if err = w.updateMaskingPolicyTableID(jobCtx, oldTblID, targetTblInfo.ID); err != nil {
+		return ver, errors.Trace(err)
+	}
+	if err = w.syncMaskingPolicyForModifiedColumn(jobCtx, targetTblInfo, oldCol, targetCol); err != nil {
+		return ver, errors.Trace(err)
+	}
 
 	// Ensure SchemaDiff records OldTableID = oldTblID, TableID = ShadowTableID.
 	args.ShadowTableID = targetTblInfo.ID
@@ -378,8 +466,9 @@ func (w *worker) cutoverShadowModifyColumn(
 		return ver, errors.Trace(err)
 	}
 
-	// Notify stats about the column modification on the new table ID.
-	modifyColumnEvent := notifier.NewModifyColumnEvent(targetTblInfo, []*model.ColumnInfo{targetCol}, false)
+	// Notify stats to migrate untouched column/index histograms from oldTblID
+	// to targetTblInfo.ID and invalidate only the modified column's stale stats.
+	modifyColumnEvent := notifier.NewShadowModifyColumnEvent(oldTblID, targetTblInfo, []*model.ColumnInfo{targetCol}, false)
 	if err = asyncNotifyEvent(jobCtx, modifyColumnEvent, job, noSubJob, w.sess); err != nil {
 		return ver, errors.Trace(err)
 	}
@@ -399,6 +488,16 @@ func (w *worker) rollbackShadowModifyColumn(
 	oldCol, changingCol *model.ColumnInfo,
 	args *model.ModifyColumnArgs,
 ) (ver int64, err error) {
+	// Cancel any in-flight DXF shadow backfill task so tidb-worker stops promptly.
+	if job.ReorgMeta != nil && job.ReorgMeta.IsDistReorg && !ForceShadowModifyColumnForTest.Load() {
+		cancelCtx, cancel := context.WithTimeout(context.WithoutCancel(jobCtx.stepCtx), 10*time.Second)
+		taskKey := fmt.Sprintf("ddl/shadow_modcol/%d", job.ID)
+		if cancelErr := handle.CancelTask(cancelCtx, taskKey); cancelErr != nil && !errors.ErrorEqual(cancelErr, diststorage.ErrTaskNotFound) {
+			logutil.DDLLogger().Warn("cancel shadow modify column DXF task during rollback failed",
+				zap.Int64("jobID", job.ID), zap.String("taskKey", taskKey), zap.Error(cancelErr))
+		}
+		cancel()
+	}
 	sr := tblInfo.ShadowReorg
 	var cleanupIDs []int64
 	if sr != nil {
@@ -1280,6 +1379,18 @@ func (e *shadowModifyColumnStepExecutor) RunSubtask(ctx context.Context, subtask
 		}
 	}()
 
+	// Use deterministic subtask TS (allocated once by the scheduler) so subtask
+	// retries on any tidb-worker overwrite identical (key, ts) idempotently.
+	rowIngestTS := e.ingestTS
+	if sm.TS > 0 {
+		rowIngestTS = sm.TS
+	}
+	// Bound flush memory dynamically to stay safe on small 2C8G/4C16G tidb-worker pods.
+	flushThreshold := int64(shadowRowFlushBytes)
+	if memCap := e.GetResource().Mem.Capacity(); memCap > 0 {
+		flushThreshold = max(min(memCap/8, int64(shadowRowFlushBytes)), 8*1024*1024)
+	}
+
 	flushRows := func() error {
 		if len(chunkEntries) == 0 {
 			return nil
@@ -1287,7 +1398,7 @@ func (e *shadowModifyColumnStepExecutor) RunSubtask(ctx context.Context, subtask
 		eng := &sortedSliceEngine{
 			id:        fmt.Sprintf("shadow-row-%d-%d-%d", e.job.ID, subtask.ID, e.flushSeq.Add(1)),
 			entries:   chunkEntries,
-			ts:        e.ingestTS,
+			ts:        rowIngestTS,
 			totalSize: chunkBytes,
 		}
 		select {
@@ -1343,7 +1454,7 @@ func (e *shadowModifyColumnStepExecutor) RunSubtask(ctx context.Context, subtask
 			}
 		}
 
-		if chunkBytes >= shadowRowFlushBytes {
+		if chunkBytes >= flushThreshold {
 			if err := flushRows(); err != nil {
 				return err
 			}
