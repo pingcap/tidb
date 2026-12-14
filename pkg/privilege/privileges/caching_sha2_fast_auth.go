@@ -89,29 +89,20 @@ func (c *cachingSha2FastAuthCache) verify(authUser, authHost string, record *Use
 	return ""
 }
 
-// store caches the digest of password, which has been verified against storedHash,
-// and drops entries that are no longer valid for record.
-func (c *cachingSha2FastAuthCache) store(authUser, authHost string, record *UserRecord, storedHash, password string) {
-	if c == nil || record == nil || storedHash == "" {
-		return
-	}
-	current := cachingSha2CurrentHashes(record)
-	if !slices.Contains(current, storedHash) {
-		return
-	}
+// store caches the digest of password, which has been verified against storedHash.
+// Entries of other hashes are left to prune: the caller's record can be older than the
+// one another login stored its digest for.
+func (c *cachingSha2FastAuthCache) store(authUser, authHost, storedHash, password string) {
 	key := cachingSha2FastAuthKey{user: authUser, host: authHost}
-	digest := auth.CachingSha2FastAuthDigest(password)
+	entry := cachingSha2FastAuthEntry{storedHash: storedHash, digest: auth.CachingSha2FastAuthDigest(password)}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	kept := make([]cachingSha2FastAuthEntry, 0, maxCachingSha2FastAuthEntries)
-	for _, entry := range c.entries[key] {
-		if entry.storedHash != storedHash && slices.Contains(current, entry.storedHash) {
-			kept = append(kept, entry)
-		}
-	}
-	kept = append(kept, cachingSha2FastAuthEntry{storedHash: storedHash, digest: digest})
-	c.entries[key] = kept
+	// verify reads the slice without the lock, so build a new one instead of updating in place.
+	entries := slices.DeleteFunc(slices.Clone(c.entries[key]), func(e cachingSha2FastAuthEntry) bool {
+		return e.storedHash == storedHash
+	})
+	c.entries[key] = append(entries, entry)
 }
 
 // prune drops the entries that are no longer valid in priv, so that dropped or renamed

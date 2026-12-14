@@ -786,7 +786,7 @@ func (p *UserPrivileges) ConnectionVerification(user *auth.UserIdentity, authUse
 				acceptedHash = record.AdditionalAuthString
 			}
 			if record.AuthPlugin == mysql.AuthCachingSha2Password {
-				p.Handle.cachingSha2FastAuth.store(authUser, authHost, record, acceptedHash, string(authentication))
+				p.Handle.cachingSha2FastAuth.store(authUser, authHost, acceptedHash, string(authentication))
 			}
 		default:
 			logutil.BgLogger().Warn("unknown authentication plugin", zap.String("authUser", authUser), zap.String("plugin", record.AuthPlugin))
