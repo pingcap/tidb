@@ -186,7 +186,10 @@ func (p *multiSchemaPlanner) bindMutations(specs []*ast.AlterTableSpec) {
 		case ast.AlterTableDropPrimaryKey:
 			p.mutate(n, objIndex, ast.NewCIStr(mysql.PrimaryKeyName), ast.CIStr{})
 		case ast.AlterTableRenameIndex:
-			p.mutate(n, objIndex, s.FromKey, s.ToKey)
+			// ValidateRenameIndex skips exact matches but keeps case-only renames.
+			if s.FromKey.O != s.ToKey.O {
+				p.mutate(n, objIndex, s.FromKey, s.ToKey)
+			}
 		case ast.AlterTableIndexInvisible:
 			p.mutate(n, objIndex, s.IndexName, s.IndexName)
 		}
@@ -630,14 +633,10 @@ func (r mscReady) Len() int { return len(r) }
 // A rename must wait for all index builds because its consumers may be
 // merged with other indexes that are still waiting for new columns.
 func (n *mscNode) phase() int {
-	switch n.spec.Tp {
-	case ast.AlterTableAddColumns:
-		return 0
-	case ast.AlterTableRenameColumn:
-		return 2
-	default:
+	if n.spec.Tp == ast.AlterTableRenameColumn {
 		return 1
 	}
+	return 0
 }
 
 func (r mscReady) Less(i, j int) bool {

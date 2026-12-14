@@ -1632,6 +1632,14 @@ func TestMultiSchemaChangeColumnDependencies(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
+	for _, suffix := range []string{"", ", add index id(d)"} {
+		tk.MustExec("create table t(a int, b int, c int)")
+		tk.MustExec("alter table t modify column c int first, add column d int first" + suffix)
+		tk.MustQuery("select column_name from information_schema.columns where table_schema='test' and table_name='t' order by ordinal_position").
+			Check(testkit.Rows("d", "c", "a", "b"))
+		tk.MustExec("drop table t")
+	}
+
 	tk.MustExec("create table t(a int)")
 	tk.MustExec("alter table t rename column a to a, add index ia(a)")
 	tk.MustExec("alter table t rename column a to A, add index ia2(a)")
@@ -1665,8 +1673,8 @@ func TestMultiSchemaChangeColumnDependencies(t *testing.T) {
 		history := runMultiSchemaWithDML(t, store, tk, "alter table t rename column b to x, add index ix(x), add column f int default 6 after x")
 		subs := history.MultiSchemaInfo.SubJobs
 		require.Len(t, subs, 3)
-		require.Equal(t, model.ActionAddColumn, subs[0].Type)
-		require.Equal(t, model.ActionAddIndex, subs[1].Type)
+		require.Equal(t, model.ActionAddIndex, subs[0].Type)
+		require.Equal(t, model.ActionAddColumn, subs[1].Type)
 		require.Equal(t, model.ActionModifyColumn, subs[2].Type)
 		tk.MustQuery("select * from t use index(ix) where x=2").Check(testkit.Rows("4 5 1 2 6 3 8"))
 		tk.MustExec("alter table t add index ig(g), drop column a, add column g int default 7")
@@ -1711,6 +1719,12 @@ func TestMultiSchemaChangePrimaryKeyDependency(t *testing.T) {
 func TestMultiSchemaChangeIndexDependencies(t *testing.T) {
 	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
 	tk.MustExec("use test")
+	tk.MustExec("create table t(a int, index ia(a))")
+	require.ErrorContains(t, tk.ExecToErr("alter table t rename index ia to IA, drop index ia"), "operate same index 'ia'")
+	tk.MustExec("alter table t rename index ia to ia, drop index ia")
+	tk.MustQuery("show index from t").Check(testkit.Rows())
+	tk.MustExec("drop table t")
+
 	for _, tc := range []struct{ clause, row string }{
 		{"add column c int default 1 first, add unique index u(c) global", "1 3 4"},
 		{"add column c int default 1 after a, add unique index u(c) global", "3 1 4"},
