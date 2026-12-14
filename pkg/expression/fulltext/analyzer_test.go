@@ -39,7 +39,6 @@ func TestPreserveUnderscoreTokenize(t *testing.T) {
 }
 
 func TestPreserveUnderscoreTokenizeUnicodeProtocol(t *testing.T) {
-	require.Equal(t, "15.0.0", unicode.Version, "Local MATCH requires Unicode 15.0.0")
 	tokens := PreserveUnderscoreTokenize("foo🙃bar foo👁bar foo𞤀bar foo𝟙bar foo\U0002EBF0bar foo\xffbar")
 	want := []string{"foo", "bar", "foo", "bar", "foo", "bar", "foo", "bar", "foo", "bar", "foo", "bar"}
 	require.Len(t, tokens, len(want))
@@ -67,12 +66,16 @@ func TestNgramDocumentScanner(t *testing.T) {
 }
 
 func TestLocalMatchTokenClassification(t *testing.T) {
-	require.Equal(t, "15.0.0", unicode.Version, "Local MATCH requires Unicode 15.0.0")
 	fingerprint := uint64(14695981039346656037)
 	for r := rune(0); r <= unicode.MaxRune; r++ {
 		got := isTokenChar(r)
-		if want := unicode.IsLetter(r) || unicode.IsNumber(r) || r == '_'; got != want {
-			t.Fatalf("classification mismatch at U+%04X: got %v want %v", r, got, want)
+		// The classification is frozen at Unicode 15.0.0 and must not follow the
+		// toolchain. Compare with the standard library only when it has that version;
+		// the fingerprint below checks every code point on any toolchain.
+		if unicode.Version == "15.0.0" {
+			if want := unicode.IsLetter(r) || unicode.IsNumber(r) || r == '_'; got != want {
+				t.Fatalf("classification mismatch at U+%04X: got %v want %v", r, got, want)
+			}
 		}
 		if got {
 			fingerprint ^= 1

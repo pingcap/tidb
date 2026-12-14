@@ -19,9 +19,9 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
+	"github.com/pingcap/tidb/pkg/expression/matchagainst"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
@@ -403,10 +403,10 @@ func runeAtByte(text string, offset int) (rune, int) {
 }
 
 func isTokenChar(ch rune) bool {
-	// Local MATCH protocol version 2 requires Go Unicode 15.0.0; the full-character regression
-	// test fails on a different version or a changed classification. TiFlash
-	// uses a table generated from this same standard-library rule.
-	return unicode.IsLetter(ch) || unicode.IsNumber(ch) || ch == '_'
+	// Local MATCH protocol version 2 fixes the classification to Unicode 15.0.0.
+	// It uses a frozen table, not the standard library, whose Unicode version
+	// follows the Go toolchain. TiFlash uses a table generated from the same data.
+	return matchagainst.IsTokenChar(ch)
 }
 
 func isStandardTokenChar(ch rune) bool {
