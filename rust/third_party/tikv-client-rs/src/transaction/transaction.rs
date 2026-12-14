@@ -1138,6 +1138,8 @@ pub(super) fn snapshot_runtime_interceptor(
 ) -> Option<RpcInterceptorChain> {
     match interceptor {
         Some(mut interceptor) if !interceptor.is_empty() => {
+            // The statement's chain is cloned at its length: make room once.
+            interceptor.reserve(2);
             interceptor.link(snapshot_read_sli_interceptor());
             if let Some(stats) = stats {
                 interceptor.link(stats.interceptor());
@@ -1146,6 +1148,7 @@ pub(super) fn snapshot_runtime_interceptor(
         }
         _ => {
             let mut interceptor = RpcInterceptorChain::new();
+            interceptor.reserve(2);
             interceptor.link(snapshot_read_sli_interceptor());
             if let Some(stats) = stats {
                 interceptor.link(stats.interceptor());

@@ -1925,15 +1925,12 @@ impl Session {
     /// a transaction that activated but did not commit -- read-only, rolled
     /// back, stale -- records the same struct with only scope and start set,
     /// zeros included, because Go marshals the whole thing.
+    ///
+    /// Kept as its start timestamp and rendered when read: Go marshals the
+    /// JSON at every statement that ends a transaction, though only a read of
+    /// `@@tidb_last_txn_info` sees it.
     pub(crate) fn set_last_txn_info_started(&mut self, start_ts: u64) {
-        self.vars.last_txn_info.set(
-            tikv_client::transaction::TxnInfo {
-                txn_scope: "global".to_owned(),
-                start_ts,
-                ..Default::default()
-            }
-            .marshal(),
-        );
+        self.vars.last_txn_info.set_started(start_ts);
     }
 
     pub(crate) fn last_txn_info_value(&self) -> String {

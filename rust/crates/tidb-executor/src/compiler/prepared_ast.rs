@@ -35,7 +35,8 @@ use crate::{
 pub struct PreparedAst {
     /// Go `PlanCacheStmt.SchemaVersion`, shared by clones of this prepared definition.
     schema_version: Arc<std::sync::atomic::AtomicU64>,
-    sql: String,
+    /// Shared by clones (an EXECUTE takes a clone of its definition).
+    sql: Arc<str>,
     statement: Arc<Stmt>,
     parameter_count: usize,
     /// Go `PlanCacheStmt.VisitInfos`: the table privileges this statement
@@ -51,6 +52,9 @@ pub struct PreparedAst {
     snapshot_ts_evaluator: Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator>,
     /// Go `PlanCacheStmt.dbName` / `tblName`.
     table_names: PreparedTableNames,
+    /// The statement's parameter markers in binding order, once asked
+    /// ([`Self::marker_orders`]); shared by clones.
+    marker_orders: Arc<std::sync::OnceLock<Vec<usize>>>,
 }
 
 pub use tidb_planner::plan_cache_utils::PreparedPlanCacheEnvironmentCache;
@@ -95,7 +99,7 @@ impl PreparedAst {
     ) -> Self {
         Self {
             schema_version: Arc::new(std::sync::atomic::AtomicU64::new(schema_version)),
-            sql,
+            sql: sql.into(),
             statement: Arc::new(statement),
             parameter_count,
             privilege_requests: privilege_requests.into(),
@@ -104,7 +108,19 @@ impl PreparedAst {
             stmt_cacheable,
             snapshot_ts_evaluator,
             table_names: PreparedTableNames::default(),
+            marker_orders: Arc::default(),
         }
+    }
+
+    /// The order in which binding visits this statement's parameter markers
+    /// ([`tidb_planner::plan_cache::statement_marker_orders`]): an EXECUTE
+    /// that serves a cached plan checks its values against it
+    /// ([`tidb_planner::plan_cache::check_bind`]) instead of binding a copy
+    /// of the statement.
+    #[must_use]
+    pub fn marker_orders(&self) -> &[usize] {
+        self.marker_orders
+            .get_or_init(|| tidb_planner::plan_cache::statement_marker_orders(&self.statement))
     }
 
     /// Go `PlanCacheStmt.dbName` / `tblName`.

@@ -641,7 +641,7 @@ impl StmtSummary {
         // clear is atomic w.r.t. Add; otherwise a post-clear insert could land
         // under the wrong grouping mode.
         let user_for_key = if self.opt_group_by_user.load(Ordering::SeqCst) {
-            info.user.as_str()
+            info.user.as_ref()
         } else {
             ""
         };
@@ -1875,9 +1875,9 @@ mod tests {
     }
 
     /// Go `stmtExecInfoWithUser`.
-    fn stmt_exec_info_with_user(digest: &str, user: &str) -> StmtExecInfo {
+    fn stmt_exec_info_with_user(digest: &str, user: &str) -> StmtExecInfo<'static> {
         let mut info = generate_stmt_exec_info_4_test(digest);
-        info.user = user.to_owned();
+        info.user = user.to_owned().into();
         info
     }
 

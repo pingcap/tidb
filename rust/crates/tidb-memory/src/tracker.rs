@@ -523,8 +523,33 @@ impl TrackerArbitration {
 
 /// Go's `mu.children` map, keyed by label. A fixed hasher: the map is
 /// created with every tracker, and std's random one reads thread-local keys
-/// each time (Go's map is nil until the first child attaches).
-type Children = HashMap<i64, Vec<Arc<Tracker>>, std::hash::BuildHasherDefault<std::collections::hash_map::DefaultHasher>>;
+/// each time (Go's map is nil until the first child attaches). Labels are
+/// small integers: one multiply mixes them (SipHash is for untrusted keys).
+type Children = HashMap<i64, Vec<Arc<Tracker>>, std::hash::BuildHasherDefault<LabelHasher>>;
+
+/// FxHash's mix for one integer key.
+#[derive(Default)]
+struct LabelHasher(u64);
+
+impl std::hash::Hasher for LabelHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(u64::from(byte));
+        }
+    }
+
+    fn write_i64(&mut self, value: i64) {
+        self.write_u64(value as u64);
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
 
 /// The hierarchical memory tracker (Go `Tracker`). Always used behind an
 /// [`Arc`], mirroring Go's `*Tracker`.
@@ -974,10 +999,11 @@ impl Tracker {
             let mut children = self.children.lock();
             if let Some(list) = children.get_mut(&label) {
                 if let Some(i) = list.iter().position(|c| Arc::ptr_eq(c, old_child)) {
+                    // Go deletes the emptied label; the list is kept here (every
+                    // reader walks the lists, so an empty one reads as none): a
+                    // statement's tracker attaches and detaches under the same
+                    // label every statement, and would reallocate it each time.
                     list.remove(i);
-                    if list.is_empty() {
-                        children.remove(&label);
-                    }
                     found = true;
                 }
             }

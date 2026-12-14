@@ -95,7 +95,7 @@ fn start_time(hour: u32, minute: u32, second: u32) -> DateTime<Utc> {
 }
 
 /// Go `generateAnyExecInfo`.
-pub(crate) fn generate_any_exec_info() -> StmtExecInfo {
+pub(crate) fn generate_any_exec_info() -> StmtExecInfo<'static> {
     let sc = StmtSummaryStmtCtx {
         stmt_type: "Select".to_owned(),
         tables: vec![
@@ -116,17 +116,17 @@ pub(crate) fn generate_any_exec_info() -> StmtExecInfo {
     sc.add_affected_rows(10000);
 
     StmtExecInfo {
-        schema_name: "schema_name".to_owned(),
-        charset: String::new(),
-        collation: String::new(),
-        normalized_sql: "normalized_sql".to_owned(),
+        schema_name: "schema_name".to_owned().into(),
+        charset: String::new().into(),
+        collation: String::new().into(),
+        normalized_sql: "normalized_sql".to_owned().into(),
         sensitive_stmt: None,
         sample_params: None,
-        digest: "digest".to_owned(),
-        prev_sql: String::new(),
-        prev_sql_digest: String::new(),
-        plan_digest: "plan_digest".to_owned(),
-        user: "user".to_owned(),
+        digest: "digest".to_owned().into(),
+        prev_sql: String::new().into(),
+        prev_sql_digest: String::new().into(),
+        plan_digest: "plan_digest".to_owned().into(),
+        user: "user".to_owned().into(),
         total_latency: Duration::from_nanos(10000),
         parse_latency: Duration::from_nanos(100),
         compile_latency: Duration::from_nanos(1000),
@@ -206,9 +206,9 @@ pub(crate) fn generate_any_exec_info() -> StmtExecInfo {
             ..ExecDetailsSnapshot::default()
         }),
         prepared: false,
-        keyspace_name: String::new(),
+        keyspace_name: String::new().into(),
         keyspace_id: 0,
-        resource_group_name: "rg1".to_owned(),
+        resource_group_name: "rg1".to_owned().into(),
         ru_detail: Some(Arc::new(RuDetails::new_with(
             1.1,
             2.5,
@@ -218,7 +218,7 @@ pub(crate) fn generate_any_exec_info() -> StmtExecInfo {
             tidb_cpu_time: 20,
             tikv_cpu_time: 100,
         },
-        plan_cache_unqualified: String::new(),
+        plan_cache_unqualified: String::new().into(),
         lazy_info: mock_lazy_info("original_sql1", "binding_sql1", "binding_digest1"),
     }
 }
@@ -454,7 +454,7 @@ fn test_add_statement() {
                 sum_ru_wait_duration: ru1.ru_wait_duration(),
                 max_ru_wait_duration: ru1.ru_wait_duration(),
             },
-            resource_group_name: info1.resource_group_name.clone(),
+            resource_group_name: String::from(info1.resource_group_name.clone()),
             network: StmtNetworkTrafficSummary {
                 unpacked_bytes_sent_tikv_total: tikv1.traffic.sent_kv_total,
                 unpacked_bytes_received_tikv_total: tikv1.traffic.received_kv_total,
@@ -477,11 +477,11 @@ fn test_add_statement() {
         let mut history = VecDeque::new();
         history.push_back(Arc::new(Mutex::new(element.clone())));
         StmtSummaryByDigest {
-            schema_name: info.schema_name.clone(),
+            schema_name: String::from(info.schema_name.clone()),
             stmt_type: info.stmt_ctx.stmt_type.clone(),
-            digest: info.digest.clone(),
-            normalized_sql: info.normalized_sql.clone(),
-            plan_digest: info.plan_digest.clone(),
+            digest: String::from(info.digest.clone()),
+            normalized_sql: String::from(info.normalized_sql.clone()),
+            plan_digest: String::from(info.plan_digest.clone()),
             table_names: "db1.tb1,db2.tb2".to_owned(),
             history,
             ..StmtSummaryByDigest::default()
@@ -499,13 +499,13 @@ fn test_add_statement() {
     // Second statement is similar with the first statement, and its values
     // are greater than that of the first statement.
     let info2 = StmtExecInfo {
-        schema_name: "schema_name".to_owned(),
-        normalized_sql: "normalized_sql".to_owned(),
+        schema_name: "schema_name".to_owned().into(),
+        normalized_sql: "normalized_sql".to_owned().into(),
         sensitive_stmt: None,
         sample_params: None,
-        digest: "digest".to_owned(),
-        plan_digest: "plan_digest".to_owned(),
-        user: "user2".to_owned(),
+        digest: "digest".to_owned().into(),
+        plan_digest: "plan_digest".to_owned().into(),
+        user: "user2".to_owned().into(),
         total_latency: Duration::from_nanos(20000),
         parse_latency: Duration::from_nanos(200),
         compile_latency: Duration::from_nanos(2000),
@@ -579,13 +579,13 @@ fn test_add_statement() {
             },
             ..ExecDetailsSnapshot::default()
         }),
-        resource_group_name: "rg1".to_owned(),
+        resource_group_name: "rg1".to_owned().into(),
         lazy_info: mock_lazy_info("original_sql2", "binding_sql2", "binding_digest2"),
         mem_arbitration: 30000.0,
-        charset: String::new(),
-        collation: String::new(),
-        prev_sql: String::new(),
-        prev_sql_digest: String::new(),
+        charset: String::new().into(),
+        collation: String::new().into(),
+        prev_sql: String::new().into(),
+        prev_sql_digest: String::new().into(),
         is_internal: false,
         plan_in_cache: false,
         plan_in_binding: false,
@@ -594,10 +594,10 @@ fn test_add_statement() {
         write_sql_resp_duration: Duration::ZERO,
         result_rows: 0,
         prepared: false,
-        keyspace_name: String::new(),
+        keyspace_name: String::new().into(),
         keyspace_id: 0,
         cpu_usages: CpuUsages::default(),
-        plan_cache_unqualified: String::new(),
+        plan_cache_unqualified: String::new().into(),
     };
     info2.stmt_ctx.add_affected_rows(200);
     let commit2 = info2.exec_detail.commit_detail.clone().unwrap();
@@ -689,7 +689,7 @@ fn test_add_statement() {
     // Third statement is similar with the first statement, and its values
     // are less than that of the first statement.
     let info3 = StmtExecInfo {
-        user: String::from("user3"),
+        user: String::from("user3").into(),
         total_latency: Duration::from_nanos(1000),
         parse_latency: Duration::from_nanos(50),
         compile_latency: Duration::from_nanos(500),
@@ -829,7 +829,7 @@ fn test_add_statement() {
 
     // Fourth statement is in a different schema. Go aliases the pointer, so
     // the mutations land on `info1` itself.
-    info1.schema_name = "schema2".to_owned();
+    info1.schema_name = "schema2".to_owned().into();
     info1.exec_detail.commit_detail = None;
     let mut key = StmtDigestKey::new();
     key.init(
@@ -845,7 +845,7 @@ fn test_add_statement() {
     assert!(ss_map.summary_map_get(&key).is_some());
 
     // Fifth statement has a different digest.
-    info1.digest = "digest2".to_owned();
+    info1.digest = "digest2".to_owned().into();
     key.init(
         &info1.schema_name,
         &info1.digest,
@@ -859,7 +859,7 @@ fn test_add_statement() {
     assert!(ss_map.summary_map_get(&key).is_some());
 
     // Sixth statement has a different plan digest.
-    info1.plan_digest = "plan_digest2".to_owned();
+    info1.plan_digest = "plan_digest2".to_owned().into();
     key.init(
         &info1.schema_name,
         &info1.digest,
@@ -873,7 +873,7 @@ fn test_add_statement() {
     assert!(ss_map.summary_map_get(&key).is_some());
 
     // Test for plan too large
-    info1.plan_digest = "plan_digest7".to_owned();
+    info1.plan_digest = "plan_digest7".to_owned().into();
     let buf = "a".repeat(MAX_ENCODED_PLAN_SIZE_IN_BYTES.load(Ordering::SeqCst) + 1);
     let original_sql = info1.lazy_info.original_sql();
     info1.lazy_info = Arc::new(MockLazyInfo {
@@ -929,7 +929,7 @@ fn test_add_statement_parallel() {
 
                 // Add 32 times with different digest.
                 for i in 0..loops {
-                    info.digest = format!("digest{i}");
+                    info.digest = format!("digest{i}").into();
                     ss_map.add_statement(&info);
                 }
 
@@ -1010,20 +1010,20 @@ fn test_internal_summary_initialization_and_clear() {
     ss_map.set_begin_time_for_cur_interval(unix_now() + 60);
 
     let mut internal_only = generate_any_exec_info();
-    internal_only.digest = "internal_only".to_owned();
+    internal_only.digest = "internal_only".to_owned().into();
     internal_only.is_internal = true;
     ss_map.add_statement(&internal_only);
 
     let mut normal_old = generate_any_exec_info();
-    normal_old.digest = "normal_old".to_owned();
+    normal_old.digest = "normal_old".to_owned().into();
     ss_map.add_statement(&normal_old);
 
     let mut normal_new = generate_any_exec_info();
-    normal_new.digest = "normal_new".to_owned();
+    normal_new.digest = "normal_new".to_owned().into();
     ss_map.add_statement(&normal_new);
 
     let mut mixed_internal = generate_any_exec_info();
-    mixed_internal.digest = "mixed".to_owned();
+    mixed_internal.digest = "mixed".to_owned().into();
     mixed_internal.is_internal = true;
     ss_map.add_statement(&mixed_internal);
     let mut mixed_external = generate_any_exec_info();
@@ -1086,7 +1086,7 @@ fn test_max_stmt_count() {
     let mut info = generate_any_exec_info();
     let loops = 100;
     for i in 0..loops {
-        info.digest = format!("digest{i}");
+        info.digest = format!("digest{i}").into();
         ss_map.add_statement(&info);
     }
 
@@ -1110,7 +1110,7 @@ fn test_max_stmt_count() {
     // Change to a bigger value.
     ss_map.set_max_stmt_count(50).unwrap();
     for i in 0..loops {
-        info.digest = format!("digest{i}");
+        info.digest = format!("digest{i}").into();
         ss_map.add_statement(&info);
     }
     assert_eq!(ss_map.summary_map_size(), 50);
@@ -1118,7 +1118,7 @@ fn test_max_stmt_count() {
     // Change to a smaller value.
     ss_map.set_max_stmt_count(10).unwrap();
     for i in 0..loops {
-        info.digest = format!("digest{i}");
+        info.digest = format!("digest{i}").into();
         ss_map.add_statement(&info);
     }
     assert_eq!(ss_map.summary_map_size(), 10);
@@ -1147,7 +1147,7 @@ fn test_max_sql_length() {
         original_sql: str.clone(),
         ..MockLazyInfo::default()
     });
-    info.normalized_sql.clone_from(&str);
+    info.normalized_sql = str.to_string().into();
     ss_map.add_statement(&info);
 
     let mut key = StmtDigestKey::new();
@@ -1206,7 +1206,7 @@ fn test_set_max_stmt_count_parallel() {
 
         // Add 20 times with different digest.
         for i in 0..LOOPS {
-            info.digest = format!("digest{i}");
+            info.digest = format!("digest{i}").into();
             ss_map.add_statement(&info);
         }
     }
@@ -1268,18 +1268,18 @@ fn test_stmt_summary_metrics() {
     ss_map.set_begin_time_for_cur_interval(unix_now() + 60);
     let mut info = generate_any_exec_info();
 
-    info.digest = "digest1".to_owned();
+    info.digest = "digest1".to_owned().into();
     ss_map.add_statement(&info);
-    info.digest = "digest2".to_owned();
+    info.digest = "digest2".to_owned().into();
     ss_map.add_statement(&info);
     assert_eq!(*metrics.0.lock().unwrap(), (2.0, 0.0));
 
-    info.digest = "digest3".to_owned();
+    info.digest = "digest3".to_owned().into();
     ss_map.add_statement(&info);
     assert_eq!(*metrics.0.lock().unwrap(), (2.0, 1.0));
 
     ss_map.set_begin_time_for_cur_interval(unix_now() - ss_map.refresh_interval() - 1);
-    info.digest = "digest3".to_owned();
+    info.digest = "digest3".to_owned().into();
     ss_map.add_statement(&info);
     assert_eq!(*metrics.0.lock().unwrap(), (2.0, 0.0));
 
@@ -1296,11 +1296,11 @@ fn test_stmt_summary_metrics_after_capacity_change() {
     ss_map.set_begin_time_for_cur_interval(unix_now() + 60);
     let mut info = generate_any_exec_info();
 
-    info.digest = "digest1".to_owned();
+    info.digest = "digest1".to_owned().into();
     ss_map.add_statement(&info);
-    info.digest = "digest2".to_owned();
+    info.digest = "digest2".to_owned().into();
     ss_map.add_statement(&info);
-    info.digest = "digest3".to_owned();
+    info.digest = "digest3".to_owned().into();
     ss_map.add_statement(&info);
     assert_eq!(*metrics.0.lock().unwrap(), (3.0, 0.0));
 
@@ -1332,8 +1332,8 @@ fn test_disable_stmt_summary() {
     ss_map.set_begin_time_for_cur_interval(now + 60);
 
     info1.lazy_info = mock_lazy_info("original_sql2", "binding_sql1", "binding_digest1");
-    info1.normalized_sql = "normalized_sql2".to_owned();
-    info1.digest = "digest2".to_owned();
+    info1.normalized_sql = "normalized_sql2".to_owned().into();
+    info1.digest = "digest2".to_owned().into();
     ss_map.add_statement(&info1);
     let datums = reader.get_stmt_summary_current_rows();
     assert_eq!(datums.len(), 2);
@@ -1542,7 +1542,7 @@ fn test_summary_history() {
         assert_eq!(ss_map.evicted().unwrap().lock().unwrap().history().len(), 0);
     }
     // insert another digest to evict it
-    info1.digest = "bandit digest".to_owned();
+    info1.digest = ("bandit digest".to_owned()).into();
     ss_map.add_statement(&info1);
     assert_eq!(ss_map.summary_map_size(), 1);
     // length of `other` should not longer than historySize.
@@ -1566,8 +1566,8 @@ fn test_prev_sql() {
     ss_map.set_begin_time_for_cur_interval(now + 60);
 
     let mut info1 = generate_any_exec_info();
-    info1.prev_sql = "prevSQL".to_owned();
-    info1.prev_sql_digest = "prevSQLDigest".to_owned();
+    info1.prev_sql = "prevSQL".to_owned().into();
+    info1.prev_sql_digest = "prevSQLDigest".to_owned().into();
     ss_map.add_statement(&info1);
     let mut key = StmtDigestKey::new();
     key.init(
@@ -1586,8 +1586,8 @@ fn test_prev_sql() {
     assert_eq!(ss_map.summary_map_size(), 1);
 
     // different prevSQL
-    info1.prev_sql = "prevSQL1".to_owned();
-    info1.prev_sql_digest = "prevSQLDigest1".to_owned();
+    info1.prev_sql = "prevSQL1".to_owned().into();
+    info1.prev_sql_digest = "prevSQLDigest1".to_owned().into();
     ss_map.add_statement(&info1);
     assert_eq!(ss_map.summary_map_size(), 2);
     key.init(
@@ -1666,7 +1666,7 @@ fn test_point_get() {
     ss_map.set_begin_time_for_cur_interval(now - 100);
 
     let mut info1 = generate_any_exec_info();
-    info1.plan_digest = String::new();
+    info1.plan_digest = String::new().into();
     info1.lazy_info = Arc::new(MockLazyInfo {
         original_sql: "original_sql1".to_owned(),
         plan: fake_plan_digest_generator(),
@@ -1705,9 +1705,9 @@ fn test_add_statement_group_by_user() {
     let ss_map = StmtSummaryByDigestMap::new();
 
     let mut info1 = generate_any_exec_info();
-    info1.user = "alice".to_owned();
+    info1.user = "alice".to_owned().into();
     let mut info2 = generate_any_exec_info();
-    info2.user = "bob".to_owned();
+    info2.user = "bob".to_owned().into();
 
     // Flag off: both statements collapse into one record.
     ss_map.add_statement(&info1);

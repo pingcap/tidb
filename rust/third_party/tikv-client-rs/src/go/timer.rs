@@ -14,13 +14,15 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
+
+use parking_lot::{Condvar, Mutex};
 use std::task::{Context, Poll, Waker};
 use crate::util::monotonic::Instant;
 
 /// One armed timer: its waker until it fires or its sleep is dropped.
 struct Slot {
-    waker: Mutex<Option<Waker>>,
+    waker: crate::util::sync::Mutex<Option<Waker>>,
     /// Stopped before it fired (Go `Timer.Stop`): its heap entry is dead.
     stopped: std::sync::atomic::AtomicBool,
 }
@@ -85,7 +87,7 @@ fn timers() -> &'static Timers {
 
 impl Timers {
     fn run(&self) {
-        let mut heap = self.heap.lock().unwrap_or_else(|e| e.into_inner());
+        let mut heap = self.heap.lock();
         loop {
             let now = Instant::now();
             while heap.armed.peek().is_some_and(|top| top.0.deadline <= now) {
@@ -94,27 +96,24 @@ impl Timers {
                     self.forget_stopped(1);
                     continue;
                 }
-                let waker = fired.slot.waker.lock().unwrap_or_else(|e| e.into_inner()).take();
+                let waker = fired.slot.waker.lock().unwrap_or_else(|never| match never {}).take();
                 if let Some(waker) = waker {
                     waker.wake();
                 }
             }
             let next = heap.armed.peek().map(|top| top.0.deadline);
             heap.sleeping_until = next;
-            heap = match next {
+            match next {
                 Some(deadline) => {
-                    self.wake
-                        .wait_timeout(heap, deadline.saturating_duration_since(now))
-                        .unwrap_or_else(|e| e.into_inner())
-                        .0
+                    self.wake.wait_for(&mut heap, deadline.saturating_duration_since(now));
                 }
-                None => self.wake.wait(heap).unwrap_or_else(|e| e.into_inner()),
-            };
+                None => self.wake.wait(&mut heap),
+            }
         }
     }
 
     fn arm(&self, deadline: Instant, slot: Arc<Slot>) {
-        let mut heap = self.heap.lock().unwrap_or_else(|e| e.into_inner());
+        let mut heap = self.heap.lock();
         heap.seq += 1;
         let seq = heap.seq;
         heap.armed.push(Reverse(Armed { deadline, seq, slot }));
@@ -146,7 +145,7 @@ impl Timers {
 /// The number of entries in the timer heap, live and dead.
 #[cfg(test)]
 fn armed_len() -> usize {
-    timers().heap.lock().unwrap_or_else(|e| e.into_inner()).armed.len()
+    timers().heap.lock().armed.len()
 }
 
 /// Go's `select` on a result and `time.NewTimer(deadline).C`: `future`'s
@@ -184,7 +183,7 @@ impl Future for Sleep {
         }
         match &self.slot {
             Some(slot) => {
-                let mut waker = slot.waker.lock().unwrap_or_else(|e| e.into_inner());
+                let mut waker = slot.waker.lock().unwrap_or_else(|never| match never {});
                 match waker.as_mut() {
                     Some(waker) => waker.clone_from(cx.waker()),
                     // Fired: the deadline passed between the check above
@@ -194,7 +193,7 @@ impl Future for Sleep {
             }
             None => {
                 let slot = Arc::new(Slot {
-                    waker: Mutex::new(Some(cx.waker().clone())),
+                    waker: crate::util::sync::Mutex::new(Some(cx.waker().clone())),
                     stopped: std::sync::atomic::AtomicBool::new(false),
                 });
                 timers().arm(self.deadline, Arc::clone(&slot));
@@ -210,7 +209,7 @@ impl Drop for Sleep {
     // dead, swept once dead entries are a quarter of the heap.
     fn drop(&mut self) {
         if let Some(slot) = &self.slot {
-            if slot.waker.lock().unwrap_or_else(|e| e.into_inner()).take().is_some() {
+            if slot.waker.lock().unwrap_or_else(|never| match never {}).take().is_some() {
                 slot.stopped.store(true, std::sync::atomic::Ordering::Relaxed);
                 timers().stopped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }

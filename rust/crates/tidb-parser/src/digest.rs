@@ -35,34 +35,46 @@ pub enum RedactMode {
 }
 
 /// A fixed-length statement digest and its cached lowercase hexadecimal text.
+/// Immutable and shared: a clone is a reference (Go's `*parser.Digest`),
+/// as one statement's digest travels to its observation, summary, Top SQL
+/// and runaway records.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Digest {
+pub struct Digest(std::sync::Arc<DigestText>);
+
+#[derive(Debug, PartialEq, Eq)]
+struct DigestText {
     bytes: Vec<u8>,
-    hex: String,
+    hex: std::sync::Arc<str>,
 }
 
 impl Digest {
     /// Creates a digest from caller-supplied bytes.
     pub fn new(bytes: impl Into<Vec<u8>>) -> Self {
         let bytes = bytes.into();
-        let hex = tidb_goruntime::go_hex::encode_to_string(&bytes);
-        Self { bytes, hex }
+        let hex = tidb_goruntime::go_hex::encode_to_string(&bytes).into();
+        Self(std::sync::Arc::new(DigestText { bytes, hex }))
     }
 
     /// Returns the lowercase hexadecimal representation.
     pub fn as_str(&self) -> &str {
-        &self.hex
+        &self.0.hex
+    }
+
+    /// The hexadecimal text, shared (a record that keeps it takes a
+    /// reference, not a copy).
+    pub fn shared_str(&self) -> std::sync::Arc<str> {
+        std::sync::Arc::clone(&self.0.hex)
     }
 
     /// Returns the digest bytes.
     pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes
+        &self.0.bytes
     }
 }
 
 impl std::fmt::Display for Digest {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.hex)
+        formatter.write_str(&self.0.hex)
     }
 }
 

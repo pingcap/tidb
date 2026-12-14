@@ -236,6 +236,11 @@ impl RpcInterceptorChain {
     }
 
     /// Link an interceptor, replacing a prior interceptor with the same name.
+    /// Room for `additional` more interceptors without reallocating.
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        self.interceptors.reserve(additional);
+    }
+
     pub fn link(&mut self, interceptor: RpcInterceptorHandle) -> &mut Self {
         if let Some(chain) = interceptor.as_any().downcast_ref::<RpcInterceptorChain>() {
             for interceptor in chain.interceptors.iter().cloned() {

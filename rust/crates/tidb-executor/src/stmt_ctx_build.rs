@@ -72,9 +72,9 @@ pub struct StatementPrivilegeChecks {
 pub struct StatementVarSnapshot {
     generation: u64,
     time_zone: crate::SessionTimeZone,
-    connection_charset: String,
-    connection_collation: String,
-    default_collation_for_utf8mb4: String,
+    connection_charset: std::sync::Arc<str>,
+    connection_collation: std::sync::Arc<str>,
+    default_collation_for_utf8mb4: std::sync::Arc<str>,
     allow_write_row_id: bool,
     /// `tidb_enable_ordered_result_mode` (Go `EnableStableResultMode`).
     stable_result_mode: bool,
@@ -154,7 +154,7 @@ pub struct StatementVarSnapshot {
     remove_orderby_in_subquery: bool,
     replica_read: crate::ReplicaReadType,
     coprocessor_read_policy: tidb_distsql::remote_scan::CoprocessorReadPolicy,
-    isolation_read_engines: String,
+    isolation_read_engines: std::sync::Arc<str>,
     init_chunk_size: usize,
     max_chunk_size: usize,
     max_allowed_packet: u64,
@@ -194,7 +194,7 @@ pub struct StatementVarSnapshot {
 
 struct StatementExtraVars {
     executor_session_vars: (u64, bool, bool, String),
-    tiflash_compute_dispatch_policy: String,
+    tiflash_compute_dispatch_policy: std::sync::Arc<str>,
     allow_tiflash_fallback: bool,
     enable_vectorized_expression: bool,
     tiflash_fast_scan: bool,
@@ -1169,15 +1169,15 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 .with_skip_ascii_check(self.session_vars().skip_ascii_check())
                 .with_skip_utf8_check(self.session_vars().skip_utf8_check()),
             time_zone: self.session_vars().session_time_zone(),
-            connection_charset: self
+            connection_charset: (self
                 .session_vars()
                 .get_system("character_set_connection")
-                .unwrap_or_else(|_| "utf8mb4".to_owned()),
-            connection_collation: self
+                .unwrap_or_else(|_| "utf8mb4".to_owned())).into(),
+            connection_collation: (self
                 .session_vars()
                 .get_system("collation_connection")
-                .unwrap_or_else(|_| "utf8mb4_bin".to_owned()),
-            default_collation_for_utf8mb4: self.session_vars().default_collation_for_utf8mb4().to_owned(),
+                .unwrap_or_else(|_| "utf8mb4_bin".to_owned())).into(),
+            default_collation_for_utf8mb4: self.session_vars().default_collation_for_utf8mb4().to_owned().into(),
             allow_write_row_id: self.session_vars().allow_write_row_id(),
             stable_result_mode: self.session_vars().enable_stable_result_mode(),
             // Go `vardef.IgnoreInlistPlanDigest`: a GLOBAL-only switch.
@@ -1296,7 +1296,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 busy_threshold_ns: self.session_vars().load_based_replica_read_threshold(),
                 read_timeout_ms: self.session_vars().tikv_client_read_timeout(),
             },
-            isolation_read_engines: self.session_vars().isolation_read_engines().to_owned(),
+            isolation_read_engines: self.session_vars().isolation_read_engines().to_owned().into(),
             init_chunk_size: self.session_vars().init_chunk_size(),
             max_chunk_size: self.session_vars().max_chunk_size(),
             max_allowed_packet: self.session_vars().max_allowed_packet(),
@@ -1352,10 +1352,10 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             tiflash_compute_dispatch_policy: {
                 static IDX: tidb_variable::sysvar::StaticSysVarIndex =
                     tidb_variable::sysvar::StaticSysVarIndex::new("tiflash_compute_dispatch_policy");
-                self.session_vars()
+                (self.session_vars()
                     .system_value_at(IDX.get())
                     .map(std::borrow::Cow::into_owned)
-                    .unwrap_or_else(|_| "consistent_hash".into())
+                    .unwrap_or_else(|_| "consistent_hash".into())).into()
             },
             allow_tiflash_fallback: {
                 static IDX: tidb_variable::sysvar::StaticSysVarIndex =
@@ -1808,15 +1808,16 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         };
         // Go's TiFlash fallback re-runs a statement with TiFlash deleted from
         // `IsolationReadEngines`.
-        let isolation_read_engines = if self.tiflash_fallback() {
+        let isolation_read_engines: Arc<str> = if self.tiflash_fallback() {
             snapshot
                 .isolation_read_engines
                 .split(',')
                 .filter(|engine| !engine.trim().eq_ignore_ascii_case("tiflash"))
                 .collect::<Vec<_>>()
                 .join(",")
+                .into()
         } else {
-            snapshot.isolation_read_engines.clone()
+            Arc::clone(&snapshot.isolation_read_engines)
         };
         let max_allowed_packet = snapshot.max_allowed_packet;
         let group_concat_max_len = snapshot.group_concat_max_len;
@@ -1909,7 +1910,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             telemetry_info: Arc::clone(self.telemetry_info_ref()),
             sequences: Some(self.sequence_snapshot()),
             sequence_state: Arc::clone(self.sequence_last_values_ref()),
-            resource_group_name: self.active_resource_group().to_owned(),
+            resource_group_name: self.active_resource_group().to_owned().into(),
             isolation_read_engines,
             select_limit: snapshot.select_limit,
             connection_charset,

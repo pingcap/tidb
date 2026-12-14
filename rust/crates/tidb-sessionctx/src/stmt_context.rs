@@ -1141,9 +1141,9 @@ pub struct RunawayDeriver {
 #[derive(Default)]
 pub struct StatementRunaway {
     /// Go `StatementContext.SQLDigest`'s digest.
-    sql_digest: String,
+    sql_digest: Arc<str>,
     /// Go `StatementContext.SQLDigest`'s normalized SQL.
-    normalized_sql: String,
+    normalized_sql: Arc<str>,
     /// Go `StmtCtx.planDigest` as `ExecStmt.Exec` sets it: `GetPlanDigest`
     /// runs there only for the checker.
     plan_digest: std::sync::OnceLock<String>,
@@ -1158,7 +1158,7 @@ impl StatementRunaway {
     /// The statement of `normalized_sql` and its `sql_digest` (Go
     /// `StatementContext.SQLDigest`), whose checker `deriver` derives.
     #[must_use]
-    pub fn new(normalized_sql: String, sql_digest: String, deriver: Option<RunawayDeriver>) -> Self {
+    pub fn new(normalized_sql: Arc<str>, sql_digest: Arc<str>, deriver: Option<RunawayDeriver>) -> Self {
         Self { sql_digest, normalized_sql, deriver, ..Self::default() }
     }
 
@@ -1314,7 +1314,7 @@ pub struct StmtContextSessionState {
     /// Current domain/server-info identity used when building MPP executors.
     pub mpp_server_id: u64,
     /// Go session TiFlashComputeDispatchPolicy, snapshotted per statement.
-    pub tiflash_compute_dispatch_policy: String,
+    pub tiflash_compute_dispatch_policy: Arc<str>,
     /// Whether TiFlash errors may fall back to TiKV, disabling MPP recovery.
     pub allow_tiflash_fallback: bool,
     /// Session advisory-lock ownership.
@@ -1356,9 +1356,9 @@ pub struct StmtContextSessionState {
     /// Go `SessionVars.SequenceState`: the session's per-sequence `LASTVAL`.
     pub sequence_state: SequenceState,
     /// Resolved statement resource group.
-    pub resource_group_name: String,
+    pub resource_group_name: Arc<str>,
     /// Captured storage-engine policy.
-    pub isolation_read_engines: String,
+    pub isolation_read_engines: Arc<str>,
     /// Go `SessionVars.SelectLimit`, used to suppress the fast point-plan path.
     pub select_limit: u64,
     /// Go `sctx.Value(plannercore.PointPlanKey)`: the point plan a
@@ -1366,11 +1366,11 @@ pub struct StmtContextSessionState {
     /// planner's `TryFastPlan` step takes instead of trying again.
     pub point_plan_val: Option<Arc<dyn std::any::Any + Send + Sync>>,
     /// Captured connection character set.
-    pub connection_charset: String,
+    pub connection_charset: Arc<str>,
     /// Captured connection collation.
-    pub connection_collation: String,
+    pub connection_collation: Arc<str>,
     /// Captured `@@default_collation_for_utf8mb4`.
-    pub default_collation_for_utf8mb4: String,
+    pub default_collation_for_utf8mb4: Arc<str>,
     /// The session's dynamic-privilege answer (Go's `PrivilegeChecker`
     /// property); `None` is an unrestricted session.
     pub dynamic_privilege: Option<DynamicPrivilegeCheck>,
@@ -1449,13 +1449,13 @@ impl Default for StmtContextSessionState {
             telemetry_info: Arc::default(),
             sequences: None,
             sequence_state: Arc::default(),
-            resource_group_name: "default".to_owned(),
-            isolation_read_engines: "tikv,tiflash,tidb".to_owned(),
+            resource_group_name: "default".to_owned().into(),
+            isolation_read_engines: "tikv,tiflash,tidb".to_owned().into(),
             select_limit: u64::MAX,
             point_plan_val: None,
-            connection_charset: "utf8mb4".to_owned(),
-            connection_collation: "utf8mb4_bin".to_owned(),
-            default_collation_for_utf8mb4: "utf8mb4_bin".to_owned(),
+            connection_charset: "utf8mb4".to_owned().into(),
+            connection_collation: "utf8mb4_bin".to_owned().into(),
+            default_collation_for_utf8mb4: "utf8mb4_bin".to_owned().into(),
             dynamic_privilege: None,
             schema_read_only_write: None,
             sequence_read_only_check: None,
@@ -1547,7 +1547,7 @@ struct StmtSessionVars {
     prev_affected_rows: i64,
     prev_last_insert_id: u64,
     last_insert_id: Arc<Mutex<Option<u64>>>,
-    resource_group_name: String,
+    resource_group_name: Arc<str>,
     user_vars: Option<tidb_variable::user_vars::UserVars>,
     sql_killer: Arc<tidb_sqlkiller::SqlKiller>,
     stmt_mem_tracker: Arc<tidb_memory::Tracker>,
@@ -1622,7 +1622,7 @@ impl tidb_expropt::SessionVars for StmtSessionVars {
     }
 
     fn hint_resource_group_name(&self) -> String {
-        self.resource_group_name.clone()
+        self.resource_group_name.to_string()
     }
 
     fn set_user_var_val(&self, name: &str, value: Datum) {
@@ -1978,7 +1978,7 @@ pub struct StmtContextData {
     min_safe_ts_provider: Option<MinSafeTsProvider>,
     mpp_query_info: Arc<tidb_kv::mpp_query::MppQueryInfo>,
     mpp_server_id: u64,
-    tiflash_compute_dispatch_policy: String,
+    tiflash_compute_dispatch_policy: Arc<str>,
     allow_tiflash_fallback: bool,
     /// Go `StatementContext.CtxID`, unique for each newly created statement.
     context_id: u64,
@@ -2107,7 +2107,7 @@ pub struct StmtContextData {
     time_zone: Option<tidb_datatype::SessionTimeZone>,
     /// Go `StmtCtx.ResourceGroupName`: the statement hint's group when one
     /// is present, otherwise the connection's selected resource group.
-    resource_group_name: String,
+    resource_group_name: Arc<str>,
     /// Go `StatementContext.distSQLCtxCache`, for the part of the cached
     /// DistSQL context this port derives per statement: `PagingSizeBytes`,
     /// captured once per statement.
@@ -2145,7 +2145,7 @@ pub struct StmtContextData {
     tiflash_replica_read: tidb_tiflash::ReplicaRead,
     /// Go `SessionVars.IsolationReadEngines`, in the session variable's
     /// canonical comma-separated spelling.
-    isolation_read_engines: String,
+    isolation_read_engines: Arc<str>,
     /// Go `StmtCtx.TiFlashEngineRemovedDueToStrictSQLMode`.
     tiflash_engine_removed_due_to_strict_sql_mode: bool,
     /// Go `SessionVars.SelectLimit`; `u64::MAX` is the unlimited sentinel.
@@ -2154,11 +2154,11 @@ pub struct StmtContextData {
     point_plan_val: Option<Arc<dyn std::any::Any + Send + Sync>>,
     /// Go `BuildContext.GetCharsetInfo`: the statement snapshot of
     /// `@@character_set_connection` and `@@collation_connection`.
-    connection_charset: String,
-    connection_collation: String,
+    connection_charset: Arc<str>,
+    connection_collation: Arc<str>,
     /// Go `SessionVars.DefaultCollationForUTF8MB4`: the collation a
     /// `_utf8mb4'...'` literal takes (`adjustUTF8MB4Collation`).
-    default_collation_for_utf8mb4: String,
+    default_collation_for_utf8mb4: Arc<str>,
     /// See [`StmtContextSessionState::dynamic_privilege`].
     dynamic_privilege: Option<DynamicPrivilegeCheck>,
     /// See [`StmtContextSessionState::schema_read_only_write`].
@@ -7397,7 +7397,7 @@ impl StmtContext {
     /// Attaches Go `SessionVars.IsolationReadEngines` to physical planning.
     #[must_use]
     pub fn with_isolation_read_engines(mut self, engines: String) -> Self {
-        self.isolation_read_engines = engines;
+        self.isolation_read_engines = (engines).into();
         self
     }
 
@@ -7526,7 +7526,7 @@ impl StmtContext {
     /// statement creates.
     #[must_use]
     pub fn with_resource_group_name(mut self, name: impl Into<String>) -> Self {
-        self.resource_group_name = name.into();
+        self.resource_group_name = name.into().into();
         self
     }
 
@@ -7844,8 +7844,8 @@ impl StmtContext {
         charset: impl Into<String>,
         collation: impl Into<String>,
     ) -> Self {
-        self.connection_charset = charset.into();
-        self.connection_collation = collation.into();
+        self.connection_charset = charset.into().into();
+        self.connection_collation = collation.into().into();
         self
     }
 
@@ -9231,7 +9231,7 @@ impl Columns for StmtContext {
         }
         if name.eq_ignore_ascii_case("default_collation_for_utf8mb4") {
             return Some(Datum::Bytes(
-                self.default_collation_for_utf8mb4.clone().into_bytes(),
+                self.default_collation_for_utf8mb4.as_bytes().to_vec(),
             ));
         }
         if name.eq_ignore_ascii_case("error_count") {
@@ -9463,8 +9463,8 @@ mod tests {
             StmtContext::for_query_with_session(
                 StatementMemory::default(),
                 StmtContextSessionState {
-                    resource_group_name: "rg1".to_owned(),
-                    runaway: Arc::new(StatementRunaway::new(String::new(), "sd".to_owned(), Some(deriver))),
+                    resource_group_name: "rg1".to_owned().into(),
+                    runaway: Arc::new(StatementRunaway::new("".into(), "sd".into(), Some(deriver))),
                     ..StmtContextSessionState::default()
                 },
             )
@@ -9488,7 +9488,7 @@ mod tests {
             StmtContext::for_query_with_session(
                 StatementMemory::default(),
                 StmtContextSessionState {
-                    runaway: Arc::new(StatementRunaway::new(String::new(), "sd".to_owned(), None)),
+                    runaway: Arc::new(StatementRunaway::new("".into(), "sd".into(), None)),
                     ..StmtContextSessionState::default()
                 },
             )

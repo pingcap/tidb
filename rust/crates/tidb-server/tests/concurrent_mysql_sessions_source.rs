@@ -764,7 +764,7 @@ impl QuerySession for MetricsSession {
         statement: &tidb_server::PreparedGeneral,
         _values: &[tidb_param::PreparedValue],
     ) -> Result<tidb_server::GeneralExecuteOutcome<'a>, SqlQueryError> {
-        if statement.sql() != "BEGIN" {
+        if &**statement.sql() != "BEGIN" {
             return Err(SqlQueryError::unknown("only a prepared BEGIN is part of this fixture"));
         }
         Ok(tidb_server::GeneralExecuteOutcome::Write(tidb_executor::ddl_exec::WriteOutcome::default()))

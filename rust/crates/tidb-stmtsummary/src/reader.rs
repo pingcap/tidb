@@ -1730,7 +1730,7 @@ pub(crate) mod tests {
         // Go's `stmtExecInfo2 := stmtExecInfo1` copies the pointer, so the
         // digest it overwrites is the one `stmtExecInfo1` carries too; every
         // other expected value was already read out above.
-        stmt_exec_info1.digest = "bandit sei".to_owned();
+        stmt_exec_info1.digest = ("bandit sei".to_owned()).into();
         let stmt_exec_info2 = &stmt_exec_info1;
         ss_map.add_statement(stmt_exec_info2);
         assert_eq!(ss_map.summary_map_size(), 1);
@@ -1864,7 +1864,7 @@ pub(crate) mod tests {
 
     /// The two statements both IA tests add: Go's `stmtExecInfo1` has IA
     /// counters and `stmtExecInfo2` is a standard execution without them.
-    fn ia_exec_infos() -> (StmtExecInfo, StmtExecInfo) {
+    fn ia_exec_infos() -> (StmtExecInfo<'static>, StmtExecInfo<'static>) {
         let mut stmt_exec_info1 = generate_any_exec_info();
         {
             let scan_detail = stmt_exec_info1
@@ -1899,7 +1899,7 @@ pub(crate) mod tests {
 
         let mut previous_stmt = generate_any_exec_info();
         for i in 0..11 {
-            previous_stmt.digest = format!("previous_digest_{i}");
+            previous_stmt.digest = format!("previous_digest_{i}").into();
             ss_map.add_statement(&previous_stmt);
         }
         assert_eq!(10, ss_map.summary_map_size());
@@ -1908,7 +1908,7 @@ pub(crate) mod tests {
         let current_begin = previous_begin + interval;
         ss_map.set_begin_time_for_cur_interval(current_begin);
         let mut current_stmt = generate_any_exec_info();
-        current_stmt.digest = "current_digest".to_owned();
+        current_stmt.digest = "current_digest".to_owned().into();
         ss_map.add_statement(&current_stmt);
         assert_eq!(10, ss_map.summary_map_size());
 
@@ -2013,7 +2013,7 @@ pub(crate) mod tests {
         let mut stmt_exec_info1 = generate_any_exec_info();
 
         for i in 0..loops {
-            stmt_exec_info1.digest = format!("digest{i}");
+            stmt_exec_info1.digest = format!("digest{i}").into();
             ss_map.add_statement(&stmt_exec_info1);
         }
 
@@ -2056,10 +2056,10 @@ pub(crate) mod tests {
         // the rows generated for the new user.
         ss_map.set_begin_time_for_cur_interval(Utc::now().timestamp());
         let mut stmt_exec_info2 = generate_any_exec_info();
-        stmt_exec_info2.user = "new_user".to_owned();
+        stmt_exec_info2.user = "new_user".to_owned().into();
 
         for i in 0..loops {
-            stmt_exec_info2.digest = format!("digest{i}");
+            stmt_exec_info2.digest = format!("digest{i}").into();
             ss_map.add_statement(&stmt_exec_info2);
         }
 

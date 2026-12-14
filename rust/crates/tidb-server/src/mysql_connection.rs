@@ -352,7 +352,7 @@ impl PreparedStatementRegistry {
                     id,
                     PreparedStmtInfo {
                         name: String::new(),
-                        stmt_text: sql.to_owned(),
+                        stmt_text: sql.to_string(),
                         stmt_db: prepared.database.clone(),
                         param_types: types,
                     },
@@ -2151,9 +2151,9 @@ fn pprof_label<S: QuerySession>(engine: &mut S, payload: &[u8], prepared: &Prepa
         tidb_mysql::consts::ComStmtExecute | tidb_mysql::consts::ComStmtFetch => {
             let id = data.get(..4).map_or(0, |id| u32::from_le_bytes([id[0], id[1], id[2], id[3]]));
             // Go `preparedStmt2StringNoArgs`.
-            let text = match prepared.statements.get(&id) {
-                Some(statement) => statement.statement.sql().to_owned(),
-                None => format!("prepared statement not found, ID: {id}"),
+            let text: std::borrow::Cow<'_, str> = match prepared.statements.get(&id) {
+                Some(statement) => std::borrow::Cow::Borrowed(statement.statement.sql()),
+                None => format!("prepared statement not found, ID: {id}").into(),
             };
             session.pprof_label_sql(&text, true)
         }
@@ -2214,9 +2214,9 @@ fn log_dispatch_failure<S: QuerySession>(
         }
         tidb_mysql::consts::ComStmtExecute | tidb_mysql::consts::ComStmtFetch => {
             let id = statement_id();
-            let text = match prepared.statements.get(&id) {
-                Some(statement) => statement.statement.sql().to_owned(),
-                None => format!("prepared statement not found, ID: {id}"),
+            let text: std::borrow::Cow<'_, str> = match prepared.statements.get(&id) {
+                Some(statement) => std::borrow::Cow::Borrowed(statement.statement.sql()),
+                None => format!("prepared statement not found, ID: {id}").into(),
             };
             statement_text(&text, true)
         }
@@ -3253,7 +3253,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                     let general = prepared_statement.as_ref();
                     if events.extensions.has_stmt_event_listeners() {
                         *pending_extension = Some((
-                            general.sql().to_owned(),
+                            general.sql().to_string(),
                             general.template().cloned(),
                             Some((general.clone(), values.clone())),
                         ));

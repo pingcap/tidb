@@ -28,15 +28,15 @@ use tidb_stmtsummary::statement_summary::{
 };
 
 pub struct StatementObservation {
-    pub sql: String,
+    pub sql: Arc<str>,
     /// Go `stmtNode.Text()` of `sql` ([`Session::statement_text`]), which Go
     /// keeps as `StmtCtx.OriginalSQL`: the summary's sample text, and the
     /// source of `normalized`.
-    pub text: String,
+    pub text: Arc<str>,
     /// Go `SensitiveStmtNode.SecureText`, which every consumer of a
     /// password-bearing statement's text reads instead of the text.
     pub secure_text: Option<String>,
-    pub normalized: String,
+    pub normalized: Arc<str>,
     pub digest: tidb_parser::Digest,
     pub started: tidb_goruntime::time::Instant,
     pub start_time: chrono::DateTime<chrono::Utc>,
@@ -327,7 +327,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             if keep_hint {
                 tidb_parser::normalize_keep_hint(&observation.text)
             } else {
-                observation.normalized.clone()
+                observation.normalized.to_string()
             }
         } else if let Some(secure_text) = &observation.secure_text {
             secure_text.clone()
@@ -629,7 +629,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
                     crate::slow_query_cache::slow_query_time_key(items.time_total),
                     &items.digest,
                 ),
-                observation.text.clone(),
+                observation.text.to_string(),
             );
         }
         let entry = tidb_variable::slow_log::slow_log_format(&vars, &items);
@@ -867,7 +867,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let mut ctx = StmtSummaryStmtCtx::default();
-        ctx.original_sql = observation.text.clone();
+        ctx.original_sql = std::sync::Arc::clone(&observation.text);
         ctx.stmt_type = observation.label.clone();
         ctx.tables = phases.tables.clone();
         ctx.index_names = if observation.routed {
@@ -878,27 +878,31 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         ctx.add_affected_rows(affected_rows);
         ctx.set_warning_count(u32::try_from(self.statement_warning_count()).unwrap_or(u32::MAX));
         tidb_stmtsummary::v2::stmtsummary::add(&StmtExecInfo {
-            schema_name: self.session_vars().current_db.go_to_lower(),
+            // The record borrows the statement's text; a summary entry
+            // copies what it keeps only when its digest is first seen.
+            schema_name: self.session_vars().current_db.go_to_lower().into(),
             charset: self
                 .session_vars()
                 .get_system("character_set_connection")
-                .unwrap_or_default(),
+                .unwrap_or_default()
+                .into(),
             collation: self
                 .session_vars()
                 .get_system("collation_connection")
-                .unwrap_or_default(),
-            normalized_sql: observation.normalized.clone(),
-            sensitive_stmt: observation.secure_text.clone(),
+                .unwrap_or_default()
+                .into(),
+            normalized_sql: (&*observation.normalized).into(),
+            sensitive_stmt: observation.secure_text.as_deref().map(Into::into),
             sample_params,
-            digest: observation.digest.to_string(),
-            prev_sql,
-            prev_sql_digest,
+            digest: observation.digest.as_str().into(),
+            prev_sql: prev_sql.into(),
+            prev_sql_digest: prev_sql_digest.into(),
             plan_digest: if observation.routed {
-                String::new()
+                "".into()
             } else {
-                plan.plan_digest.clone()
+                plan.plan_digest.as_str().into()
             },
-            user,
+            user: user.into(),
             total_latency: elapsed,
             parse_latency: phases.parse,
             compile_latency: phases.compile,
@@ -923,9 +927,10 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             prepared: observation.prepared,
             keyspace_name: tidb_config::config_tree::config::get_global_config()
                 .keyspace_name
-                .clone(),
+                .clone()
+                .into(),
             keyspace_id: self.observed_keyspace_id(),
-            resource_group_name: self.observed_resource_group(),
+            resource_group_name: self.observed_resource_group().into(),
             ru_detail: Some(ru_details_for_statement_log(&observation.ru_details, &observation.label, statement_ru_total)),
             // Go `SQLCPUUsages.GetCPUUsages()`, whose TiKV time this node
             // keeps as the coprocessor responses' plus the point readers'.
@@ -943,7 +948,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
                 .wrapping_add(self.sql_tikv_cpu_time()),
                 tidb_cpu_time: self.sql_tidb_cpu_time(),
             },
-            plan_cache_unqualified: self.plan_cache_unqualified(),
+            plan_cache_unqualified: self.plan_cache_unqualified().into(),
             lazy_info: Arc::new(LazyStatement {
                 plan_hints: (!observation.routed && !internal).then_some(plan.plan_hints),
                 // Go `getEncodedPlan`: the statement's own hints of these kinds.
@@ -976,7 +981,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
                 plan_digest: if observation.routed {
                     String::new()
                 } else {
-                    plan.plan_digest
+                    plan.plan_digest.clone()
                 },
                 binary_plan_enabled: !observation.routed && tidb_variable::sysvar::generate_binary_plan(),
                 plan_source: (!observation.routed).then_some(plan.plan_source).flatten(),
@@ -1122,7 +1127,7 @@ pub trait PlanReplayerCapture: crate::sessionctx::SessionContext + crate::plan_r
             session_vars: self.plan_replayer_session_vars(),
             // Go `[]ast.StmtNode{stmtNode}`, an EXECUTE's being the prepared
             // statement: the statement's original text either way.
-            exec_stmts: vec![observation.text.clone()],
+            exec_stmts: vec![observation.text.to_string()],
             // Go `getEncodedPlan(stmtCtx, false)`.
             encoded_plan: plan.plan_source.as_ref().map(tidb_stmtctx::PlanSource::render).unwrap_or_default().0,
             analyze: false,

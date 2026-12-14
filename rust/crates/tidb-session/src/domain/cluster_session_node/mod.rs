@@ -2267,7 +2267,7 @@ impl<'s> ClusterServerSession<'s> {
         // Bind and classify against the catalog and transaction that this
         // execution will use, not the state preceding the statement refresh.
         let params = crate::domain::pipeline_session::prepared_parameters(values);
-        let sql = statement.sql().to_owned();
+        let sql = Arc::clone(statement.sql());
         let prepared_ast = statement.prepared_ast().cloned();
         let snapshot_ts_evaluator = prepared_ast.as_ref().and_then(crate::PreparedAst::snapshot_ts_evaluator);
         self.session.set_executing_snapshot_ts_evaluator(snapshot_ts_evaluator);
@@ -2389,7 +2389,24 @@ impl<'s> ClusterServerSession<'s> {
         let dml_candidate = cache_allowed.then(|| statement.dml_plan()).flatten();
         let direct_dml = dml_candidate.is_some();
         let direct = fast_select || direct_dml;
-        let bound_template = if direct && !fast_select {
+        // A retained SELECT a cached plan may serve only needs its values
+        // checked as a bind would (the same error, `generateNewPlan`'s); the
+        // read shape is the statement's structure, so no bound copy is made.
+        // A binding's rewritten statement is bound as before.
+        let checked_unbound = fast_select
+            && matches!(effective_template, Some(std::borrow::Cow::Borrowed(_)))
+            && prepared_ast.is_some();
+        if checked_unbound {
+            if let Some(prepared) = &prepared_ast {
+                if let Err(error) = tidb_executor::check_bind(prepared.marker_orders(), &params) {
+                    generate_new_plan_error = Some(tidb_executor::compiler::GenerateNewPlanError {
+                        error,
+                        warnings: Vec::new(),
+                    });
+                }
+            }
+        }
+        let bound_template = if (direct && !fast_select) || checked_unbound {
             None
         } else {
             // A statement whose values do not bind fails inside the
@@ -2409,11 +2426,12 @@ impl<'s> ClusterServerSession<'s> {
         let shape = if fast_select {
             // A retained physical SELECT still needs the locking statement's
             // fresh for-update snapshot and lock-value cache on every replay.
-            bound_template
-                .as_ref()
-                .map_or(StatementReadShape::Unknown, |bound| {
-                    self.session.statement_read_shape_bound(bound)
-                })
+            // The shape is structural: the unbound template has the bound
+            // statement's.
+            bound_template.as_ref().or(effective.filter(|_| checked_unbound)).map_or(
+                StatementReadShape::Unknown,
+                |bound| self.session.statement_read_shape_bound(bound),
+            )
         } else if direct_dml {
             StatementReadShape::AutocommitWrite
         } else {

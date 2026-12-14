@@ -78,6 +78,55 @@ pub fn bind_statement(mut stmt: Stmt, values: &[Datum]) -> Result<Stmt, DriverEr
     Ok(stmt)
 }
 
+/// The order in which [`bind_statement`] visits `stmt`'s parameter markers,
+/// as their marker numbers: what [`check_bind`] needs to report the error a
+/// bind would, without binding (a prepared statement computes it once).
+#[must_use]
+pub fn statement_marker_orders(stmt: &Stmt) -> Vec<usize> {
+    let mut stmt = stmt.clone();
+    let mut orders = Vec::new();
+    walk_markers(&mut stmt, &mut |expr| {
+        if let tidb_ast::Expr::ParamMarker { order, .. } = expr {
+            orders.push(*order);
+        }
+    });
+    orders
+}
+
+/// [`bind_statement`]'s outcome for a statement whose markers `orders`
+/// lists ([`statement_marker_orders`]), without cloning and binding it: the
+/// same error (the last marker that fails, then a count mismatch) or none.
+///
+/// # Errors
+///
+/// What [`bind_statement`] would return.
+pub fn check_bind(orders: &[usize], values: &[Datum]) -> Result<(), DriverError> {
+    let mut failure = None;
+    let mut bound = 0usize;
+    for &order in orders {
+        match values.get(order) {
+            Some(value) => match datum_to_literal(value) {
+                Ok(_) => bound += 1,
+                Err(error) => failure = Some(error),
+            },
+            None => {
+                failure = Some(DriverError::from(
+                    tidb_plannererrors::ERR_WRONG_PARAM_COUNT.gen_with_stack_by_args(&[]),
+                ));
+            }
+        }
+    }
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    if bound != values.len() {
+        return Err(DriverError::from(
+            tidb_plannererrors::ERR_WRONG_PARAM_COUNT.gen_with_stack_by_args(&[]),
+        ));
+    }
+    Ok(())
+}
+
 /// Binds execute-time values into a clone of the AST retained by PREPARE.
 ///
 /// Go stores `PlanCacheStmt.PreparedAst` and assigns values to its parameter
@@ -279,6 +328,29 @@ fn count_statement_markers(stmt: &mut Stmt, counted: &mut usize) {
 mod tests {
     use super::{bind_parameters, parameter_count};
     use tidb_datatype::Datum;
+
+    /// `check_bind` over a statement's marker orders reports what binding a
+    /// copy of it would: success, the wrong-count error for too few or too
+    /// many values, and an unconvertible value's error (the last failing
+    /// marker's).
+    #[test]
+    fn check_bind_reports_what_bind_statement_returns() {
+        let stmt = tidb_parser::parse("SELECT c FROM t WHERE id = ? AND k IN (?, ?) OR v > ?").unwrap();
+        let orders = super::statement_marker_orders(&stmt);
+        assert_eq!(orders.len(), 4);
+        let cases: Vec<Vec<Datum>> = vec![
+            vec![Datum::Int(1), Datum::Int(2), Datum::Int(3), Datum::Int(4)],
+            vec![Datum::Int(1), Datum::Int(2)],
+            vec![Datum::Int(1), Datum::Int(2), Datum::Int(3), Datum::Int(4), Datum::Int(5)],
+            vec![Datum::Int(1), Datum::MaxValue, Datum::Int(3), Datum::MinNotNull],
+            vec![Datum::MaxValue, Datum::Int(2)],
+        ];
+        for values in cases {
+            let checked = super::check_bind(&orders, &values).map_err(|error| format!("{error:?}"));
+            let bound = super::bind_statement(stmt.clone(), &values).map(|_| ()).map_err(|error| format!("{error:?}"));
+            assert_eq!(checked, bound, "{values:?}");
+        }
+    }
 
     #[test]
     fn markers_in_derived_tables_and_join_conditions_are_counted_and_bound() {

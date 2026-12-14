@@ -40,8 +40,8 @@ impl StatementFacts {
         affected_rows: u64,
     ) -> Self {
         Self {
-            original_text: observation.text.clone(),
-            normalized: observation.normalized.clone(),
+            original_text: observation.text.to_string(),
+            normalized: observation.normalized.to_string(),
             digest: observation.digest.clone(),
             tables: observation
                 .phases
@@ -226,7 +226,7 @@ impl Session {
             facts
                 .as_ref()
                 .map(|f| f.original_text.clone())
-                .or_else(|| binary.map(|(p, _)| p.sql().to_owned()))
+                .or_else(|| binary.map(|(p, _)| p.sql().to_string()))
                 .or_else(|| text_prepared.map(|p| p.original_sql.clone()))
                 .unwrap_or_else(|| sql.to_owned())
         };

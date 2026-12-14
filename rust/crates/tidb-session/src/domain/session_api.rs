@@ -304,9 +304,10 @@ enum PreparedDefinition {
 /// current values per EXECUTE. Transaction control reuses its parsed node.
 #[derive(Clone, Debug)]
 pub struct PreparedGeneral {
-    sql: String,
+    /// Shared with every execute's observation (Go keeps one string).
+    sql: std::sync::Arc<str>,
     /// Go `PlanCacheStmt.NormalizedSQL`, computed once at PREPARE.
-    normalized_sql: String,
+    normalized_sql: std::sync::Arc<str>,
     /// Go `PlanCacheStmt.SQLDigest`, computed once at PREPARE.
     sql_digest: tidb_parser::Digest,
     /// Hex digest string cached alongside [`Self::sql_digest`].
@@ -323,8 +324,8 @@ impl PreparedGeneral {
         let (normalized_sql, sql_digest) = tidb_parser::normalize_digest(&sql);
         let digest = sql_digest.to_string();
         Self {
-            sql,
-            normalized_sql,
+            sql: sql.into(),
+            normalized_sql: normalized_sql.into(),
             sql_digest,
             digest,
             parameter_count,
@@ -357,8 +358,8 @@ impl PreparedGeneral {
         let (normalized_sql, sql_digest) = tidb_parser::normalize_digest(prepared_ast.sql());
         let digest = sql_digest.to_string();
         Self {
-            sql: prepared_ast.sql().to_owned(),
-            normalized_sql,
+            sql: prepared_ast.sql().into(),
+            normalized_sql: normalized_sql.into(),
             sql_digest,
             digest,
             parameter_count: prepared_ast.parameter_count(),
@@ -377,7 +378,7 @@ impl PreparedGeneral {
 
     /// The statement text, whose markers an execute binds.
     #[must_use]
-    pub fn sql(&self) -> &str {
+    pub fn sql(&self) -> &std::sync::Arc<str> {
         &self.sql
     }
 
@@ -389,7 +390,7 @@ impl PreparedGeneral {
 
     /// Go `PlanCacheStmt.NormalizedSQL`, fixed at PREPARE.
     #[must_use]
-    pub fn normalized_sql(&self) -> &str {
+    pub fn normalized_sql(&self) -> &std::sync::Arc<str> {
         &self.normalized_sql
     }
 
