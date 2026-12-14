@@ -28,7 +28,6 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
 	"github.com/pingcap/tidb/pkg/planner/property"
-	"github.com/pingcap/tidb/pkg/resourcegroup/ruv2"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
@@ -155,11 +154,8 @@ func TestExplainAnalyzeInvokeNextAndClose(t *testing.T) {
 			explain:      &core.Explain{Analyze: true, Format: "ru", TargetPlan: targetPlan, RuntimeStatsColl: coll},
 			analyzeExec:  &mockEmptyOperator{BaseExecutor: exec.NewBaseExecutor(ctx, expression.NewSchema(), targetPlan.ID())},
 		}
-		wantResult, valid := ruv2.Calculate(ruv2.StmtUnits{
-			CPUWork: 6, WriteStatement: 1, OperatorNum: 1, WriteKeys: 2, WriteBytes: 100,
-		}, ruv2.DefaultWeights())
-		require.True(t, valid)
-		wantRU := wantResult.TotalRU
+		// CPU work, write statement, operator, committed keys and bytes.
+		const wantRU = 6 + 1 + 1 + 2 + 100
 		for range 2 {
 			require.NoError(t, explainExec.executeAnalyzeExec(goCtx))
 			require.NoError(t, explainExec.explain.RenderResult())

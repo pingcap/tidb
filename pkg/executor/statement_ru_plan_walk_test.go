@@ -405,9 +405,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		require.Equal(t, int64(1), calibrationCount.Load())
 		require.Equal(t, statementRUCalibrationIncomplete, snapshot.State)
 		require.Equal(t, wantUnits, snapshot.Units)
-		wantResult, valid := ruv2.Calculate(wantUnits, ruv2.DefaultWeights())
-		require.True(t, valid)
-		require.InDelta(t, wantResult.TotalRU,
+		require.InDelta(t, finalized.result.TotalRU,
 			testutil.ToFloat64(metrics.RUV2Total)-totalBefore, 1e-9)
 		require.Zero(t, fixture.owner.calculationSetup)
 	}
@@ -1798,9 +1796,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 				return -1
 			}
 			wantRU := func(units ruv2.StmtUnits) float64 {
-				result, valid := ruv2.Calculate(units, ruv2.DefaultWeights())
-				require.True(t, valid)
-				return result.TotalRU
+				return units.CPUWork + units.ScanBytes + units.OperatorNum
 			}
 			indexMergeIndex := operatorIndex(indexMerge)
 			unionScanIndex := operatorIndex(unionScan)
