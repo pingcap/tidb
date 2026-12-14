@@ -427,8 +427,8 @@ func newPlanCacheKeyWithMatchedBinding(
 	}
 	// latestSchemaVersion + sqlMode + enableNoBackslashEscapesInLike + timeZoneOffset + isolationReadEngines + selectLimit
 	hashLen += 8 + 8 + 1 + 8 + 4 /*len(kv.TiDB.Name())*/ + 4 /*len(kv.TiKV.Name())*/ + 7 /*len(kv.TiFlash.Name())*/ + 8
-	// binding + connCharset + connCollation + inRestrictedSQL + readOnly + superReadOnly + exprPushdownBlacklistReloadTimeStamp + hasSubquery + foreignKeyChecks
-	hashLen += len(binding) + len(connCharset) + len(connCollation) + 3 + 8 + 2
+	// binding + connCharset + connCollation + inRestrictedSQL + readOnly + superReadOnly + exprPushdownBlacklistReloadTimeStamp + hasSubquery + foreignKeyChecks + enableAlternativeLogicalPlans + maxKeysRead
+	hashLen += len(binding) + len(connCharset) + len(connCollation) + 3 + 8 + 4
 	if len(stmt.limits) > 0 {
 		// '|' + each limit count/offset takes 8 bytes + '|'
 		hashLen += 2 + len(stmt.limits)*2*8
@@ -442,6 +442,8 @@ func newPlanCacheKeyWithMatchedBinding(
 	hashLen += 8 * len(vars.StmtCtx.TblInfo2UnionScan)
 	// txn status
 	hashLen += 6
+	// Skip Scan enablement.
+	hashLen++
 
 	hash := make([]byte, 0, hashLen)
 	// hashInitCap is not used, just for test purposes
@@ -494,6 +496,11 @@ func newPlanCacheKeyWithMatchedBinding(
 
 	// this variable might affect the plan
 	hash = append(hash, bool2Byte(vars.ForeignKeyChecks))
+	// alternative logical plan rounds can replace the plan
+	hash = append(hash, bool2Byte(vars.EnableAlternativeLogicalPlans))
+
+	// tidb_max_keys_read disables index lookup push-down when the plan is built.
+	hash = append(hash, bool2Byte(vars.MaxKeysRead > 0))
 
 	// "limit ?" can affect the cached plan: "limit 1" and "limit 10000" should use different plans.
 	if len(stmt.limits) > 0 {
@@ -557,6 +564,7 @@ func newPlanCacheKeyWithMatchedBinding(
 	hash = append(hash, bool2Byte(config.GetGlobalConfig().PessimisticTxn.PessimisticAutoCommit.Load()))
 	hash = append(hash, bool2Byte(vars.StmtCtx.ForShareLockEnabledByNoop))
 	hash = append(hash, bool2Byte(vars.SharedLockPromotion))
+	hash = append(hash, bool2Byte(vars.GetEnableSkipScan()))
 
 	if intest.InTest {
 		if cap(hash) != hashInitCap {
@@ -576,6 +584,7 @@ func bool2Byte(flag bool) byte {
 
 // PlanCacheValue stores the cached Statement and StmtNode.
 type PlanCacheValue struct {
+	maskingPolicyChecks []stmtctx.MaskingPolicyCheck
 	// Meta Info, all are READ-ONLY once initialized.
 	SQLDigest        string
 	SQLText          string
@@ -666,6 +675,7 @@ func (v *PlanCacheValue) MemoryUsage() (sum int64) {
 		}
 	}
 
+	sum += size.SizeOfSlice + int64(cap(v.maskingPolicyChecks))*(size.SizeOfInt64*4)
 	for _, name := range v.OutputColumns {
 		sum += name.MemoryUsage()
 	}
@@ -742,6 +752,7 @@ func NewPlanCacheValue(
 		ParamTypes:               userParamTypes,
 		StmtHints:                stmtHints.Clone(),
 		exactDecimalParamOffsets: slices.Clone(stmt.exactDecimalParamOffsets),
+		maskingPolicyChecks:      slices.Clone(sctx.GetSessionVars().StmtCtx.MaskingPolicyChecks),
 	}
 	if lockTableIDs := sctx.GetSessionVars().StmtCtx.LockTableIDs; len(lockTableIDs) > 0 {
 		pcv.lockTableIDs = maps.Clone(lockTableIDs)
@@ -793,6 +804,16 @@ type PointGetExecutorCache struct {
 	FastPlan *physicalop.PointGetPlan
 }
 
+// schemaReadOnlyTargetState tells whether a statement may need a database
+// read-only check on each execution.
+type schemaReadOnlyTargetState uint8
+
+const (
+	schemaReadOnlyTargetUnknown schemaReadOnlyTargetState = iota
+	schemaReadOnlyTargetAbsent
+	schemaReadOnlyTargetPresent
+)
+
 // PlanCacheStmt store prepared ast from PrepareExec and other related fields
 type PlanCacheStmt struct {
 	PreparedAst *ast.Prepared
@@ -824,7 +845,10 @@ type PlanCacheStmt struct {
 
 	limits      []*ast.Limit
 	hasSubquery bool
-	tables      []table.Table // to capture table stats changes
+	// schemaReadOnlyTarget caches whether the statement has a node that may
+	// need a database read-only check. It depends only on the statement.
+	schemaReadOnlyTarget schemaReadOnlyTargetState
+	tables               []table.Table // to capture table stats changes
 
 	NormalizedSQL       string
 	NormalizedPlan      string

@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "bootstrap.go",
         "handle.go",
+        "table_stats.go",
     ],
     importpath = "github.com/pingcap/tidb/pkg/statistics/handle",
     visibility = ["//visibility:public"],
@@ -21,6 +22,7 @@ go_library(
         "//pkg/sessionctx/sysproctrack",
         "//pkg/sessionctx/vardef",
         "//pkg/statistics",
+        "//pkg/statistics/handle/analyze",
         "//pkg/statistics/handle/autoanalyze",
         "//pkg/statistics/handle/cache",
         "//pkg/statistics/handle/ddl",

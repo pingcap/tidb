@@ -294,6 +294,11 @@ func (e *IndexReaderExecutor) Close() (err error) {
 	}
 	e.result = nil
 	e.kvRanges = e.kvRanges[:0]
+	if e.corColInAccess {
+		// Rebuilt range bounds can alias the correlated outer row.
+		e.ranges = nil
+		e.groupedRanges = nil
+	}
 	if e.dummy {
 		return nil
 	}
@@ -1230,6 +1235,14 @@ func (e *IndexLookUpExecutor) buildTableReader(ctx context.Context, task *lookup
 
 // Close implements Exec Close interface.
 func (e *IndexLookUpExecutor) Close() error {
+	defer func() {
+		if e.corColInAccess {
+			// Rebuilt bounds can alias the outer row. Release them only after
+			// both workers exit, including when no workers were started.
+			e.ranges = nil
+			e.groupedRanges = nil
+		}
+	}()
 	if e.stats != nil {
 		defer func() {
 			if e.reportAdaptiveLimitStats && e.adaptiveLimitController != nil {
@@ -1697,7 +1710,8 @@ func (w *indexWorker) extractLookupTaskData(
 	if w.adaptiveLimitController != nil {
 		// Reserve before extracting handles so a large DistSQL chunk cannot be
 		// admitted directly into table lookup tasks beyond the physical window.
-		reserved, ok, err := w.adaptiveLimitController.ReserveLookup(ctx, w.batchSize)
+		// The controller applies its current batch limit after waking up.
+		reserved, ok, err := w.adaptiveLimitController.ReserveLookup(ctx, w.maxBatchSize)
 		if err != nil {
 			return data, err
 		}

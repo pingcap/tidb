@@ -22,6 +22,7 @@ import (
 
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/ddl"
+	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/tests/realtikvtest"
@@ -32,6 +33,40 @@ func init() {
 	config.UpdateGlobal(func(conf *config.Config) {
 		conf.Path = "127.0.0.1:2379"
 	})
+}
+
+func TestCreateMaterializedViewReadOnlyImport(t *testing.T) {
+	// Use the local transaction view for the embedded TiDB domain's read-only transition.
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL", "return")
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/mockModifySchemaReadOnlyDDL", "return")
+	store := realtikvtest.CreateMockStoreAndSetup(t)
+	// CREATE MATERIALIZED VIEW selects IMPORT INTO only for the TiKV store.
+	require.Equal(t, "TiKV", store.Name())
+	admin := testkit.NewTestKit(t, store)
+	writer := testkit.NewTestKit(t, store)
+	admin.MustExec("set tidb_mview_enable = on")
+	admin.MustExec("create database mview_read_only")
+	admin.MustExec("create table mview_read_only.t(a int not null)")
+	admin.MustExec("insert into mview_read_only.t values (1), (1), (2)")
+	admin.MustExec("create materialized view log on mview_read_only.t(a)")
+	admin.MustExec("create user 'mview_writer'@'%'")
+	t.Cleanup(func() {
+		admin.MustExec("alter database mview_read_only read only = 0")
+		admin.MustExec("drop database mview_read_only")
+		admin.MustExec("drop user 'mview_writer'@'%'")
+	})
+	admin.MustExec("grant select, create view on mview_read_only.* to 'mview_writer'@'%'")
+	require.NoError(t, writer.Session().Auth(&auth.UserIdentity{Username: "mview_writer", Hostname: "%"}, nil, nil, nil))
+	writer.MustExec("set tidb_mview_enable = on")
+	admin.MustExec("alter database mview_read_only read only = 1")
+	sql := "create materialized view mview_read_only.mv(a, cnt) as select a, count(1) from mview_read_only.t group by a"
+	writer.MustGetErrCode(sql, 3989)
+	admin.MustExec("grant RESTRICTED_REPLICA_WRITER_ADMIN on *.* to 'mview_writer'@'%'")
+	writer.MustExec(sql)
+	writer.MustQuery("select * from mview_read_only.mv order by a").Check(testkit.Rows("1 2", "2 1"))
+	admin.MustQuery("show create database mview_read_only").Check(testkit.Rows("mview_read_only CREATE DATABASE `mview_read_only` /*!40100 DEFAULT CHARACTER SET utf8mb4 */ /* READ ONLY = 1 */"))
+	admin.MustExec("revoke RESTRICTED_REPLICA_WRITER_ADMIN on *.* from 'mview_writer'@'%'")
+	writer.MustGetErrCode("create materialized view mview_read_only.mv_denied(a, cnt) as select a, count(1) from mview_read_only.t group by a", 3989)
 }
 
 // TestTiDBScatterRegion tests all combinations of tidb_scatter_region=table/global

@@ -312,9 +312,8 @@ func SetSchemaDiffForRecoverSchema(diff *model.SchemaDiff, job *model.Job) error
 // SetSchemaDiffForFlashbackCluster set SchemaDiff for ActionFlashbackCluster.
 func SetSchemaDiffForFlashbackCluster(diff *model.SchemaDiff, job *model.Job) {
 	diff.TableID = -1
-	if job.SchemaState == model.StatePublic {
-		diff.RegenerateSchemaMap = true
-	}
+	// The final flashback step writes its diff before moving to StatePublic.
+	diff.RegenerateSchemaMap = job.SchemaState == model.StateWriteReorganization
 }
 
 // SetSchemaDiffForMultiInfos set SchemaDiff for multiInfos.
@@ -441,6 +440,11 @@ func waitVersionSynced(
 func shouldCheckAssumedServer(job *model.Job) bool {
 	if kerneltype.IsClassic() {
 		return false
+	}
+	if !metadef.IsReservedID(job.SchemaID) {
+		// Legacy NextGen uses ordinary schema IDs for mysql.
+		// The owner's InfoSchema may not have loaded a newly created built-in yet.
+		return metadef.IsBuiltinSystemTable(job.SchemaName, job.TableName)
 	}
 
 	// check the table ID is enough, as we forbid doing DDL which involve multiple

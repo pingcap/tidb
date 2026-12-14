@@ -47,6 +47,20 @@ func (b *PlanBuilder) buildRefreshMaterializedView(_ context.Context, stmt *ast.
 	if dbName == "" {
 		return nil, plannererrors.ErrNoDB
 	}
+	if stmt.Type == ast.RefreshMaterializedViewTypeComplete &&
+		stmt.CompleteType == ast.RefreshMaterializedViewCompleteTypeOutOfPlace {
+		schemaCIStr := ast.NewCIStr(dbName)
+		if b.is != nil {
+			if tblInfo, err := b.is.TableInfoByName(schemaCIStr, stmt.ViewName.Name); err == nil && tblInfo != nil {
+				b.tableModeCheckTables = append(b.tableModeCheckTables, tblInfo)
+			}
+		}
+		if latestIS := b.ctx.GetLatestISWithoutSessExt(); latestIS != nil && latestIS.SchemaMetaVersion() > 0 {
+			if tblInfo, err := latestIS.TableInfoByName(schemaCIStr, stmt.ViewName.Name); err == nil && tblInfo != nil {
+				b.tableModeCheckTables = append(b.tableModeCheckTables, tblInfo)
+			}
+		}
+	}
 	var authErr error
 	if user := b.ctx.GetSessionVars().User; user != nil {
 		authErr = plannererrors.ErrTableaccessDenied.GenWithStackByArgs(

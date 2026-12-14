@@ -96,7 +96,7 @@ func TestCallSCtxFailed(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 
 	var sctxWithFailure sessionctx.Context
-	err := util.CallWithSCtx(dom.StatsHandle().SPool(), func(sctx sessionctx.Context) error {
+	err := util.CallWithSCtx(dom.StatsHandle().Pool().SPool(), func(sctx sessionctx.Context) error {
 		sctxWithFailure = sctx
 		return errors.New("simulated error")
 	})
@@ -106,7 +106,7 @@ func TestCallSCtxFailed(t *testing.T) {
 	require.False(t, notReleased)
 
 	// A panic in the function is recovered and returned as an error.
-	err = util.CallWithSCtx(dom.StatsHandle().SPool(), func(sessionctx.Context) error {
+	err = util.CallWithSCtx(dom.StatsHandle().Pool().SPool(), func(sessionctx.Context) error {
 		panic("simulated panic")
 	})
 	require.ErrorContains(t, err, "panic in CallWithSCtx")
@@ -114,7 +114,7 @@ func TestCallSCtxFailed(t *testing.T) {
 	// A panic in the function of WrapTxn rolls back the writes made before the panic.
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("create table test.t (a int)")
-	err = util.CallWithSCtx(dom.StatsHandle().SPool(), func(sctx sessionctx.Context) error {
+	err = util.CallWithSCtx(dom.StatsHandle().Pool().SPool(), func(sctx sessionctx.Context) error {
 		_, _, err := util.ExecRows(sctx, "insert into test.t values (1)")
 		require.NoError(t, err)
 		panic("simulated panic")
@@ -130,7 +130,6 @@ func newStatsSessionContextForRestoreTest(t *testing.T) *mock.Context {
 	accessor := variable.NewMockGlobalAccessor4Tests()
 	vars.GlobalVarsAccessor = accessor
 	for _, setting := range []struct{ name, global, session string }{
-		{vardef.TiDBEnableAsyncMergeGlobalStats, "ON", "OFF"},
 		{vardef.TiDBAnalyzePartitionConcurrency, "3", "1"},
 		{vardef.TiDBAnalyzeVersion, "2", "2"},
 		{vardef.TiDBAnalyzeStoreBatchSize, "6", "7"},
@@ -146,7 +145,6 @@ func newStatsSessionContextForRestoreTest(t *testing.T) *mock.Context {
 			require.NoError(t, vars.SetSystemVar(setting.name, setting.session))
 		}
 	}
-	vars.EnableAsyncMergeGlobalStats = false
 	vars.AnalyzeVersion = 1
 	vars.StmtCtx.SetTimeZone(time.UTC)
 	return sctx
@@ -155,7 +153,6 @@ func newStatsSessionContextForRestoreTest(t *testing.T) *mock.Context {
 func checkRestoredStatsSessionVars(t *testing.T, sctx sessionctx.Context) {
 	t.Helper()
 	vars := sctx.GetSessionVars()
-	require.False(t, vars.EnableAsyncMergeGlobalStats)
 	require.Equal(t, 1, vars.AnalyzePartitionConcurrency)
 	require.Equal(t, 1, vars.AnalyzeVersion)
 	require.Equal(t, 7, vars.AnalyzeStoreBatchSize)
@@ -244,7 +241,7 @@ func TestCallWithSCtxRestoresStatsSessionVars(t *testing.T) {
 func TestCallWithSCtxSyncsStmtCtxTimeZone(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := testkit.NewTestKit(t, store)
-	pool := dom.StatsHandle().SPool()
+	pool := dom.StatsHandle().Pool().SPool()
 	originTZ := fmt.Sprint(tk.MustQuery("select @@global.time_zone").Rows()[0][0])
 	defer tk.MustExec("set @@global.time_zone='" + originTZ + "'")
 
@@ -266,8 +263,8 @@ func TestCallWithSCtxSyncsStmtCtxTimeZone(t *testing.T) {
 	var stmtTZ string
 	err = util.CallWithSCtx(pool, func(sctx sessionctx.Context) error {
 		// No SQL execution here; some stats paths read StmtCtx directly without SQL.
-		// Example: AsyncMergePartitionStats2GlobalStats.MergePartitionStats2GlobalStats
-		// reads sctx.GetSessionVars().StmtCtx.TimeZone() (global_stats_async.go:315)
+		// Example: globalStatsMerger.MergePartitionStats2GlobalStats (global_stats_merger.go)
+		// passes sctx.GetSessionVars().StmtCtx to the merge, which reads its TimeZone()
 		// before any SQL is executed.
 		varsTZ = sctx.GetSessionVars().Location().String()
 		stmtTZ = sctx.GetSessionVars().StmtCtx.TimeZone().String()
@@ -346,7 +343,6 @@ func (a failingStatsGlobalAccessor) GetGlobalSysVar(name string) (string, error)
 func TestUpdateSCtxVarsForStatsRestore(t *testing.T) {
 	for _, failOn := range []string{
 		"",
-		vardef.TiDBEnableAsyncMergeGlobalStats,
 		vardef.TiDBAnalyzePartitionConcurrency,
 		vardef.TiDBAnalyzeVersion,
 		vardef.TiDBAnalyzeStoreBatchSize,
@@ -377,7 +373,6 @@ func TestUpdateSCtxVarsForStatsRestore(t *testing.T) {
 				require.Nil(t, restore)
 			} else {
 				require.NoError(t, err)
-				require.True(t, vars.EnableAsyncMergeGlobalStats)
 				require.Equal(t, 3, vars.AnalyzePartitionConcurrency)
 				require.Equal(t, 2, vars.AnalyzeVersion)
 				require.Equal(t, 6, vars.AnalyzeStoreBatchSize)

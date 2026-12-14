@@ -313,6 +313,58 @@ func TestAlterMaterializedViewRefreshExprTypeValidation(t *testing.T) {
 	tk.MustExec("alter materialized view mv refresh start with now() next date_add(now(), interval 1 hour)")
 }
 
+func TestCreateMaterializedViewRejectsTimeDependentWhere(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := newMViewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set time_zone = '+00:00'")
+	tk.MustExec("create table t_mv_time_where (g int not null, deadline datetime(6) not null)")
+	tk.MustExec("create materialized view log on t_mv_time_where (g, deadline)")
+	tk.MustExec("insert into t_mv_time_where values (1, '2020-01-01 00:00:00')")
+
+	for i, predicate := range []string{
+		"deadline > now()",
+		"deadline > now(6)",
+		"deadline > current_timestamp",
+		"deadline > current_timestamp(6)",
+		"deadline > localtime",
+		"deadline > localtimestamp(6)",
+		"deadline > current_date",
+		"deadline > curdate()",
+		"deadline > utc_date()",
+		"deadline > current_time(6)",
+		"deadline > curtime()",
+		"deadline > utc_time(6)",
+		"deadline > utc_timestamp(6)",
+		"deadline > sysdate(6)",
+		"unix_timestamp() > 0",
+		"tidb_current_tso() > 0",
+		"deadline > tidb_parse_tso(tidb_current_tso())",
+		"deadline > date_add(now(6), interval 1 day)",
+		"deadline > coalesce(now(6), deadline)",
+		"unix_timestamp(deadline) > unix_timestamp(now(6))",
+		"if(1, 1, deadline > now(6)) = 1",
+		"if(1, 1, deadline > tidb_parse_tso(tidb_current_tso())) = 1",
+	} {
+		t.Run(predicate, func(t *testing.T) {
+			err := tk.ExecToErr(fmt.Sprintf("create materialized view mv_time_where_%d (g, cnt) refresh fast as select g, count(*) from t_mv_time_where where %s group by g", i, predicate))
+			require.ErrorContains(t, err, "WHERE clause must be deterministic")
+		})
+	}
+
+	for _, predicate := range []string{
+		"deadline > '2000-01-01'",
+		"date_add(deadline, interval 1 day) > '2000-01-01'",
+		"unix_timestamp(deadline) > unix_timestamp('2000-01-01')",
+		"deadline > tidb_parse_tso(404411537129996288)",
+	} {
+		// Current-time functions remain valid in the refresh schedule.
+		tk.MustExec(fmt.Sprintf("create materialized view mv_time_where_ok (g, cnt) refresh fast next date_add(now(), interval 1 hour) as select g, count(*) from t_mv_time_where where %s group by g", predicate))
+		tk.MustQuery("select * from mv_time_where_ok").Check(testkit.Rows("1 1"))
+		tk.MustExec("drop materialized view mv_time_where_ok")
+	}
+}
+
 func TestCreateMaterializedViewRejectsUnsupportedSelectClauses(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := newMViewTestKit(t, store)
@@ -744,7 +796,7 @@ func TestMaterializedViewOutOfPlaceCutoverFailureKeepsOldAffinityGroup(t *testin
 	require.Equal(t, shadowTableID, newMView.Meta().ID)
 	groups, err = affinity.GetGroups(context.Background(), []string{oldAffinityGroupID})
 	require.NoError(t, err)
-	require.NotContains(t, groups, oldAffinityGroupID)
+	require.Contains(t, groups, oldAffinityGroupID, "old materialized view affinity group stays until delete-range GC")
 }
 
 func TestMaterializedViewShadowManualDrop(t *testing.T) {
