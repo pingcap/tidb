@@ -32,6 +32,11 @@ func RUV2MetricsFromContext(ctx context.Context) *RUV2Metrics {
 	if ctx == nil {
 		return nil
 	}
+	if c, ok := ctx.(*execDetailsCtx); ok {
+		if metrics := c.bundle.stmtDetails.getRUV2Metrics(); metrics != nil {
+			return metrics
+		}
+	}
 	if stmtDetails, _ := ctx.Value(StmtExecDetailKey).(*StmtExecDetails); stmtDetails != nil {
 		if metrics := stmtDetails.getRUV2Metrics(); metrics != nil {
 			return metrics
