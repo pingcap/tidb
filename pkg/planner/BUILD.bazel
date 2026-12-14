@@ -53,8 +53,9 @@ go_test(
     ],
     embed = [":planner"],
     flaky = True,
-    shard_count = 8,
+    shard_count = 11,
     deps = [
+        "//pkg/domain",
         "//pkg/kv",
         "//pkg/parser",
         "//pkg/planner/core",

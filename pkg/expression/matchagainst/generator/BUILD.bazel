@@ -5,6 +5,7 @@ go_library(
     srcs = ["main.go"],
     importpath = "github.com/pingcap/tidb/pkg/expression/matchagainst/generator",
     visibility = ["//visibility:private"],
+    deps = ["//pkg/expression/matchagainst"],
 )
 
 go_binary(
