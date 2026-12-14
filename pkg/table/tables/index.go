@@ -432,7 +432,6 @@ func (c *index) create(sctx table.MutateContext, txn kv.Transaction, indexedValu
 		}
 
 		var value []byte
-		var tempIdxVal tablecodec.TempIndexValue
 		if allowOverwriteOfOldGlobalIndex {
 			// In DeleteReorganization, overwrite Global Index keys pointing to
 			// old dropped/truncated partitions.
@@ -489,12 +488,6 @@ func (c *index) create(sctx table.MutateContext, txn kv.Transaction, indexedValu
 			if dupHandle != nil {
 				return dupHandle, kv.ErrKeyExists
 			}
-			if len(value) > 0 {
-				tempIdxVal, err = tablecodec.DecodeTempIndexValue(value)
-				if err != nil {
-					return nil, err
-				}
-			}
 		} else if opt.DupKeyCheck() == table.DupKeyCheckLazy {
 			value, err = txn.GetMemBuffer().GetLocal(ctx, key)
 		} else {
@@ -504,8 +497,8 @@ func (c *index) create(sctx table.MutateContext, txn kv.Transaction, indexedValu
 			return nil, err
 		}
 
-		// The index key value is not found or deleted.
-		if err != nil || len(value) == 0 || (!tempIdxVal.IsEmpty() && tempIdxVal.Current().Delete) {
+		// The key is absent, or the temp-key check found no current owner. Keep any old temp history.
+		if err != nil || len(value) == 0 || hasTempKey {
 			val := idxVal
 			lazyCheck := opt.DupKeyCheck() == table.DupKeyCheckLazy && err != nil
 			if hasTempKey {
@@ -808,7 +801,9 @@ func FetchDuplicatedHandleForTempIndexKey(ctx context.Context, tempKey kv.Key,
 		return nil, tempRawVal, err
 	}
 	curElem := tempVal.Current()
-	if curElem.Delete {
+	normalKeyIsCurrent := curElem.KeyVer == tablecodec.TempIndexKeyTypeMerge ||
+		(curElem.KeyVer == tablecodec.TempIndexKeyTypeDelete && readerTempKeyVer == tablecodec.TempIndexKeyTypeMerge)
+	if curElem.Delete || normalKeyIsCurrent {
 		originKey := tempKey.Clone()
 		tablecodec.TempIndexKey2IndexKey(originKey)
 		originVal, err := getKeyInTxn(ctx, txn, originKey)
@@ -819,9 +814,12 @@ func FetchDuplicatedHandleForTempIndexKey(ctx context.Context, tempKey kv.Key,
 		if err != nil {
 			return nil, tempRawVal, err
 		}
+		if !curElem.Delete {
+			// Temporary INSERTs can survive merge, while Inapplicable writers change only the normal key.
+			return originHandle, tempRawVal, nil
+		}
 		if originHandle.Equal(curElem.Handle) {
-			if curElem.KeyVer == tablecodec.TempIndexKeyTypeMerge ||
-				(curElem.KeyVer == tablecodec.TempIndexKeyTypeDelete && readerTempKeyVer == tablecodec.TempIndexKeyTypeMerge) {
+			if normalKeyIsCurrent {
 				// Merge-state deletes remove the normal key. A double-writing
 				// reader can also trust pre-reorg deletes because a rollback from
 				// Running never advances to ReadyToMerge or Merging.

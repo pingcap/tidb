@@ -693,6 +693,67 @@ func TestUniqueIndexMergeDeleteMarkerSameHandle(t *testing.T) {
 		require.Nil(t, dupHandle)
 		require.NoError(t, txn.Rollback())
 	})
+
+	for _, tc := range []struct {
+		name       string
+		writerVer  byte
+		readerVer  byte
+		origin     kv.Handle
+		duplicated kv.Handle
+	}{
+		{"pre-reorg insert before backfill", tablecodec.TempIndexKeyTypeDelete, tablecodec.TempIndexKeyTypeDelete, nil, h1},
+		{"pre-reorg insert during backfill", tablecodec.TempIndexKeyTypeDelete, tablecodec.TempIndexKeyTypeBackfill, nil, h1},
+		{"running insert before merge", tablecodec.TempIndexKeyTypeBackfill, tablecodec.TempIndexKeyTypeMerge, nil, h1},
+		{"pre-reorg insert after normal deletion", tablecodec.TempIndexKeyTypeDelete, tablecodec.TempIndexKeyTypeMerge, nil, nil},
+		{"pre-reorg insert after owner change", tablecodec.TempIndexKeyTypeDelete, tablecodec.TempIndexKeyTypeMerge, h2, h2},
+		{"merging insert after normal deletion", tablecodec.TempIndexKeyTypeMerge, tablecodec.TempIndexKeyTypeMerge, nil, nil},
+		{"merging insert after owner change", tablecodec.TempIndexKeyTypeMerge, tablecodec.TempIndexKeyTypeMerge, h2, h2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := testkit.CreateMockStore(t)
+			txn, err := store.Begin()
+			require.NoError(t, err)
+			defer func() { require.NoError(t, txn.Rollback()) }()
+			indexKey, distinct, err := mergingIdx.GenIndexKey(mockCtx.ErrCtx(), time.UTC, value, h1, nil)
+			require.NoError(t, err)
+			require.True(t, distinct)
+			_, tempKey, _ := tables.GenTempIdxKeyByState(mergingIdx.Meta(), indexKey)
+			indexValue, err := mergingIdx.GenIndexValue(mockCtx.ErrCtx(), time.UTC, true, false, value, h1, nil, nil)
+			require.NoError(t, err)
+			elem := tablecodec.TempIndexValueElem{Value: indexValue, KeyVer: tc.writerVer, Distinct: true}
+			tempValue := elem.Encode(nil)
+			require.NoError(t, txn.GetMemBuffer().Set(tempKey, tempValue))
+			if tc.origin != nil {
+				_, err = inapplicableIdx.Create(ctx, txn, value, tc.origin, nil)
+				require.NoError(t, err)
+			}
+
+			dupHandle, oldValue, err := tables.FetchDuplicatedHandleForTempIndexKey(context.Background(), tempKey, txn, tc.readerVer)
+			require.NoError(t, err)
+			require.Equal(t, tc.duplicated, dupHandle)
+			require.Equal(t, tempValue, oldValue)
+			if tc.duplicated == nil {
+				// Reusing a freed key must retain the old history and append the new owner.
+				dupHandle, err = mergingIdx.Create(ctx, txn, value, h2, nil)
+				require.NoError(t, err)
+				require.Nil(t, dupHandle)
+				raw, err := kv.GetValue(context.Background(), txn, tempKey)
+				require.NoError(t, err)
+				require.Equal(t, tempValue, raw[:len(tempValue)])
+				history, err := tablecodec.DecodeTempIndexValue(raw)
+				require.NoError(t, err)
+				require.Len(t, history, 2)
+				require.False(t, history[1].Delete)
+				require.Equal(t, tablecodec.TempIndexKeyTypeMerge, history[1].KeyVer)
+				appendedHandle, err := tablecodec.DecodeHandleInIndexValue(history[1].Value)
+				require.NoError(t, err)
+				require.Equal(t, h2, appendedHandle)
+				dupHandle, err = tables.FetchDuplicatedHandle(context.Background(), tempKey, txn, tc.readerVer)
+				require.NoError(t, err)
+				require.Equal(t, h2, dupHandle)
+			}
+		})
+	}
 }
 
 func TestMeetPartialCondition(t *testing.T) {
