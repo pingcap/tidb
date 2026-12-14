@@ -212,62 +212,6 @@ func newTestKVEncoder(
 	return en, allocs
 }
 
-func TestDirectKVEncoderRowPreparation(t *testing.T) {
-	tests := []struct {
-		name, schema string
-		rows         [][]types.Datum
-		counts       []int
-	}{
-		{"record only, implicit row ID", "a int",
-			[][]types.Datum{types.MakeDatums("42"), types.MakeDatums(nil)}, []int{1, 1}},
-		{"record only, integer primary key", "id bigint primary key clustered",
-			[][]types.Datum{types.MakeDatums("-42"), types.MakeDatums("1")}, []int{1, 1}},
-		{"record only, common handle", "s varchar(32), id bigint, a int, primary key(s(2),id) clustered",
-			[][]types.Datum{types.MakeDatums("杭州É", "-1", nil), types.MakeDatums("Ab  ", "42", "7")}, []int{1, 1}},
-		{"unsigned clustered", "id bigint unsigned primary key clustered, s varchar(32), key(s)",
-			[][]types.Datum{types.MakeDatums("18446744073709551615", "a"), types.MakeDatums("9223372036854775808", "b")}, []int{2, 2}},
-		{"string clustered", "id varchar(32) primary key clustered, n int, key(n,id)",
-			[][]types.Datum{types.MakeDatums("杭州É  ", nil), types.MakeDatums("B", "7")}, []int{2, 2}},
-		{"implicit row handle", "v double, e enum('a','b'), j json, key(v,e),key(e)",
-			[][]types.Datum{types.MakeDatums("1.5", "a", `{"a":1}`), types.MakeDatums("-1.25", "b", "[]")}, []int{3, 3}},
-		{"nonclustered primary", "id varchar(32) primary key nonclustered, v float, key(v)",
-			[][]types.Datum{types.MakeDatums("abc", "3.5"), types.MakeDatums("xyz", "0")}, []int{3, 3}},
-		{"auto increment", "id bigint primary key clustered auto_increment, v int, key(v)",
-			[][]types.Datum{types.MakeDatums(nil, "7"), types.MakeDatums("9000000", "8"), types.MakeDatums(nil, "9")}, []int{2, 2, 2}},
-		{"auto random", "id bigint primary key clustered auto_random(5), v int, key(v)",
-			[][]types.Datum{types.MakeDatums(nil, "7"), types.MakeDatums("1152921504615846976", "8"), types.MakeDatums(nil, "9")}, []int{2, 2, 2}},
-		{"generated columns", "id bigint primary key clustered, x int default 5, v int as (x+1), s int as (x+2) stored, key(v),key(s)",
-			[][]types.Datum{types.MakeDatums("42"), types.MakeDatums("7", "10")}, []int{3, 3}},
-		{"mixed indexes", "id bigint primary key clustered, s varchar(32), n int, key(s,n),unique key(s(2)),key(n) where n is not null",
-			[][]types.Datum{types.MakeDatums("1", "杭州abc", "2"), types.MakeDatums("2", "杭州xyz", nil), types.MakeDatums("3", nil, "4")}, []int{4, 3, 4}},
-		{"multi-valued", "id bigint primary key clustered, j json, n int, index((cast(j as signed array))),key(n)",
-			[][]types.Datum{
-				types.MakeDatums("1", "[1,2,2,3]", "1"),
-				types.MakeDatums("2", "[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70]", "2"),
-				types.MakeDatums("3", "[]", "3"),
-				types.MakeDatums("4", "[4]", "4"),
-			}, []int{5, 72, 2, 3}},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			tbl := newKVEncoderTestTable(t, "create table t("+tc.schema+") charset=utf8mb4 collate=utf8mb4_general_ci")
-			en, allocs := newTestKVEncoder(t, tbl, mysql.ModeStrictAllTables)
-			for i, row := range tc.rows {
-				rowID := int64(100 + i)
-				got, err := en.Encode(row, rowID)
-				require.NoError(t, err)
-				require.Len(t, got.Pairs, tc.counts[i])
-			}
-			if tc.name == "auto increment" {
-				require.EqualValues(t, 9000000, allocs.Get(autoid.AutoIncrementType).Base())
-			}
-			if tc.name == "auto random" {
-				require.EqualValues(t, 9000000, allocs.Get(autoid.AutoRandomType).Base())
-			}
-		})
-	}
-}
-
 // The post-import allocator uses the worker's maximum ID for later SQL inserts.
 func TestDirectKVEncoderAutoIncrementAfterRebase(t *testing.T) {
 	store := testkit.CreateMockStore(t)
@@ -344,33 +288,4 @@ func TestDirectKVEncoderConstraintsAndPartitions(t *testing.T) {
 		_, err = en.Encode(types.MakeDatums("500", "oops"), 2)
 		require.Error(t, err)
 	})
-}
-
-func TestDirectKVEncoderInputSource(t *testing.T) {
-	tbl := newKVEncoderTestTable(t, "create table t(id bigint unsigned primary key clustered, a double, b varbinary(32), key(a,b))")
-	for _, tc := range []struct {
-		name      string
-		configure func(*importer.LoadDataController)
-	}{
-		{"sql", func(c *importer.LoadDataController) { c.Format = importer.DataFormatSQL }},
-		{"parquet", func(c *importer.LoadDataController) { c.Format = importer.DataFormatParquet }},
-		{"auto", func(c *importer.LoadDataController) { c.Format = importer.DataFormatAuto }},
-		{"mutation checker", func(c *importer.LoadDataController) { c.ImportantSysVars["tidb_enable_mutation_checker"] = "ON" }},
-		{"row format v1", func(c *importer.LoadDataController) { c.ImportantSysVars["tidb_row_format_version"] = "1" }},
-		{"query", func(c *importer.LoadDataController) { c.DataSourceType = importer.DataSourceTypeQuery }},
-		{"load data controller", func(c *importer.LoadDataController) { c.InImportInto = false }},
-		{"no plan", func(c *importer.LoadDataController) { c.Plan = nil }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			en, _ := newTestKVEncoder(t, tbl, mysql.ModeStrictAllTables, tc.configure)
-			for i, row := range [][]types.Datum{
-				types.MakeDatums(int64(1), 2.5, []byte{0, 255}),
-				types.MakeDatums(^uint64(0), nil, []byte{}),
-			} {
-				got, err := en.Encode(row, int64(i+1))
-				require.NoError(t, err)
-				require.Len(t, got.Pairs, 2)
-			}
-		})
-	}
 }

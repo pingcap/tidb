@@ -20,6 +20,7 @@ import (
 
 	"github.com/pingcap/tidb/pkg/errctx"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/lightning/common"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/table/tables"
@@ -36,23 +37,12 @@ const (
 )
 
 // Sink receives encoded record and index KV pairs for a row.
-// Slices passed to EmitRecord and EmitIndex may be backed by reusable encoder
-// scratch buffers; implementations that retain them beyond the call must copy.
+// Pair slices are backed by the session's MemBuf; when a BytesBuf fills up and
+// is replaced, OnFullBuf is called so the sink can recycle it once consumed.
 type Sink interface {
-	EmitRecord(key, val, rowID []byte) error
-	EmitIndex(indexID int64, key, val, rowID []byte) error
-}
-
-type memBufSink struct {
-	buf kv.MemBuffer
-}
-
-func (s memBufSink) EmitRecord(key, val, _ []byte) error {
-	return s.buf.Set(key, val)
-}
-
-func (s memBufSink) EmitIndex(_ int64, key, val, _ []byte) error {
-	return s.buf.Set(key, val)
+	EmitRecord(pair common.KvPair) error
+	EmitIndex(indexID int64, pair common.KvPair) error
+	OnFullBuf(memBuf *MemBuf, fullBuf *BytesBuf)
 }
 
 // directRowEncoder encodes a prepared row's record and index KVs directly into
@@ -244,7 +234,7 @@ func (e *directRowEncoder) getPartitionTarget(physTbl table.PhysicalTable, pid i
 // encode writes the row directly into se's membuffer and returns the resulting Pairs.
 // When direct is false, the membuffer is untouched and the caller should fall back to Table.AddRecord.
 func (e *directRowEncoder) encode(se *Session, row []types.Datum, rowID int64) (pairs *Pairs, direct bool, err error) {
-	direct, err = e.encodeToSink(se, row, rowID, memBufSink{buf: se.Txn().GetMemBuffer()})
+	direct, err = e.encodeToSink(se, row, rowID, nil)
 	if !direct || err != nil {
 		return nil, direct, err
 	}
@@ -350,16 +340,46 @@ func (e *directRowEncoder) emitToSink(
 		e.releaseOversizedIteratorScratch()
 		return err
 	}
-	encodedRowID := codec.EncodeComparableVarint(e.rowIDBuf[:0], rowID)
 	key := tablecodec.EncodeRecordKey(recordPrefix, handle)
-	if err := sink.EmitRecord(key, val, encodedRowID); err != nil {
+	if sink == nil {
+		buf := se.Txn().GetMemBuffer()
+		if err := buf.Set(key, val); err != nil {
+			e.releaseOversizedIteratorScratch()
+			return err
+		}
+		for i := range e.indexes {
+			idx := &e.indexes[i]
+			for _, entry := range idx.entries {
+				if err := buf.Set(entry.Key, entry.Value); err != nil {
+					e.releaseOversizedIteratorScratch()
+					return err
+				}
+			}
+			if idx.useIndexIterator {
+				idx.releaseOversizedIteratorScratch()
+			}
+		}
+		return nil
+	}
+
+	mb := &se.txn.MemBuf
+	encodedRowID := codec.EncodeComparableVarint(e.rowIDBuf[:0], rowID)
+	pair, fullBuf := mb.copyKV(key, val, encodedRowID)
+	if fullBuf != nil {
+		sink.OnFullBuf(mb, fullBuf)
+	}
+	if err := sink.EmitRecord(pair); err != nil {
 		e.releaseOversizedIteratorScratch()
 		return err
 	}
 	for i := range e.indexes {
 		idx := &e.indexes[i]
 		for _, entry := range idx.entries {
-			if err := sink.EmitIndex(idx.id, entry.Key, entry.Value, encodedRowID); err != nil {
+			pair, fullBuf = mb.copyKV(entry.Key, entry.Value, encodedRowID)
+			if fullBuf != nil {
+				sink.OnFullBuf(mb, fullBuf)
+			}
+			if err := sink.EmitIndex(idx.id, pair); err != nil {
 				e.releaseOversizedIteratorScratch()
 				return err
 			}

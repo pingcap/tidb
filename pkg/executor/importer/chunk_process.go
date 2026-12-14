@@ -157,19 +157,17 @@ func queryRowEncodeReader(chunkCh <-chan QueryChunk) encodeReaderFn {
 }
 
 type indexGroupSlot struct {
-	id       int64
-	pairs    []common.KvPair
-	checksum *verify.KVChecksum
+	id    int64
+	pairs []common.KvPair
 }
 
 type encodedKVGroupBatch struct {
 	dataKVs  []common.KvPair
 	indexKVs map[int64][]common.KvPair // indexID -> pairs
 
-	dataChecksum *verify.KVChecksum
-	indexSlots   []indexGroupSlot
-	nextIdxSlot  int
-	kvBytes      int64
+	indexSlots  []indexGroupSlot
+	nextIdxSlot int
+	kvBytes     int64
 
 	fullBufs []*kv.BytesBuf
 	memBuf   *kv.MemBuf
@@ -188,35 +186,30 @@ func (b *encodedKVGroupBatch) reset() {
 	b.memBuf = nil
 }
 
-func newEncodedKVGroupBatch(keyspace []byte, count int, memBuf *kv.MemBuf) *encodedKVGroupBatch {
-	groupChecksum := verify.NewKVGroupChecksumWithKeyspace(keyspace)
+func newEncodedKVGroupBatch(keyspace []byte, count int) *encodedKVGroupBatch {
 	return &encodedKVGroupBatch{
 		dataKVs:       make([]common.KvPair, 0, count),
-		dataChecksum:  groupChecksum.ChecksumForGroup(verify.DataKVGroupID),
-		memBuf:        memBuf,
-		groupChecksum: groupChecksum,
+		groupChecksum: verify.NewKVGroupChecksumWithKeyspace(keyspace),
 	}
 }
 
+// OnFullBuf implements kv.Sink.
+func (b *encodedKVGroupBatch) OnFullBuf(memBuf *kv.MemBuf, fullBuf *kv.BytesBuf) {
+	b.memBuf = memBuf
+	b.fullBufs = append(b.fullBufs, fullBuf)
+}
+
 // EmitRecord implements kv.Sink.
-func (b *encodedKVGroupBatch) EmitRecord(key, val, rowID []byte) error {
+func (b *encodedKVGroupBatch) EmitRecord(pair common.KvPair) error {
 	b.nextIdxSlot = 0
-	pair, fullBuf := b.memBuf.CopyKV(key, val, rowID)
-	if fullBuf != nil {
-		b.fullBufs = append(b.fullBufs, fullBuf)
-	}
 	b.dataKVs = append(b.dataKVs, pair)
-	b.dataChecksum.UpdateOne(pair)
+	b.groupChecksum.UpdateOneDataKV(pair)
 	b.kvBytes += int64(len(pair.Key) + len(pair.Val))
 	return nil
 }
 
 // EmitIndex implements kv.Sink.
-func (b *encodedKVGroupBatch) EmitIndex(indexID int64, key, val, rowID []byte) error {
-	pair, fullBuf := b.memBuf.CopyKV(key, val, rowID)
-	if fullBuf != nil {
-		b.fullBufs = append(b.fullBufs, fullBuf)
-	}
+func (b *encodedKVGroupBatch) EmitIndex(indexID int64, pair common.KvPair) error {
 	slotIdx := -1
 	if b.nextIdxSlot < len(b.indexSlots) && b.indexSlots[b.nextIdxSlot].id == indexID {
 		slotIdx = b.nextIdxSlot
@@ -230,16 +223,14 @@ func (b *encodedKVGroupBatch) EmitIndex(indexID int64, key, val, rowID []byte) e
 		if slotIdx < 0 {
 			slotIdx = len(b.indexSlots)
 			b.indexSlots = append(b.indexSlots, indexGroupSlot{
-				id:       indexID,
-				pairs:    make([]common.KvPair, 0, cap(b.dataKVs)),
-				checksum: b.groupChecksum.ChecksumForGroup(indexID),
+				id:    indexID,
+				pairs: make([]common.KvPair, 0, cap(b.dataKVs)),
 			})
 		}
 	}
 	b.nextIdxSlot = slotIdx + 1
-	slot := &b.indexSlots[slotIdx]
-	slot.pairs = append(slot.pairs, pair)
-	slot.checksum.UpdateOne(pair)
+	b.indexSlots[slotIdx].pairs = append(b.indexSlots[slotIdx].pairs, pair)
+	b.groupChecksum.UpdateOneIndexKV(indexID, pair)
 	b.kvBytes += int64(len(pair.Key) + len(pair.Val))
 	return nil
 }
@@ -308,8 +299,7 @@ func (p *chunkEncoder) encodeLoop(ctx context.Context) error {
 		rowCount                                int
 		currOffset                              int64
 	)
-	memBuf := p.encoder.SessionCtx.MemBuf()
-	kvGroupBatch := newEncodedKVGroupBatch(p.keyspace, DefaultMinDeliverRowCnt, memBuf)
+	kvGroupBatch := newEncodedKVGroupBatch(p.keyspace, DefaultMinDeliverRowCnt)
 	defer func() {
 		if kvGroupBatch != nil {
 			kvGroupBatch.reset()
@@ -360,7 +350,7 @@ func (p *chunkEncoder) encodeLoop(ctx context.Context) error {
 
 		// the ownership of kvGroupBatch is transferred to the receiver of sendFn, we should
 		// not touch it anymore.
-		kvGroupBatch = newEncodedKVGroupBatch(p.keyspace, DefaultMinDeliverRowCnt, memBuf)
+		kvGroupBatch = newEncodedKVGroupBatch(p.keyspace, DefaultMinDeliverRowCnt)
 
 		if p.collector != nil {
 			p.collector.Processed(totalKVBytes, int64(rowCount))

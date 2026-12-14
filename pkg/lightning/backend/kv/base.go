@@ -229,10 +229,12 @@ func (e *BaseKVEncoder) Record2KVSink(record, originalRow []types.Datum, rowID i
 	if err != nil {
 		return err
 	}
-	defer pairs.Clear()
+	if pairs.BytesBuf != nil {
+		sink.OnFullBuf(pairs.MemBuf, pairs.BytesBuf)
+	}
 	for _, pair := range pairs.Pairs {
 		if tablecodec.IsRecordKey(pair.Key) {
-			if err := sink.EmitRecord(pair.Key, pair.Val, pair.RowID); err != nil {
+			if err := sink.EmitRecord(pair); err != nil {
 				return errors.Trace(err)
 			}
 		} else {
@@ -240,7 +242,7 @@ func (e *BaseKVEncoder) Record2KVSink(record, originalRow []types.Datum, rowID i
 			if err != nil {
 				return errors.Trace(err)
 			}
-			if err := sink.EmitIndex(indexID, pair.Key, pair.Val, pair.RowID); err != nil {
+			if err := sink.EmitIndex(indexID, pair); err != nil {
 				return errors.Trace(err)
 			}
 		}

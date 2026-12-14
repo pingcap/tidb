@@ -360,7 +360,7 @@ func (s *kvSizeSampler) sampleOneFile(
 
 	var (
 		count   int
-		kvBatch = newEncodedKVGroupBatch(ksCodec, maxRowCount, encoder.SessionCtx.MemBuf())
+		kvBatch = newEncodedKVGroupBatch(ksCodec, maxRowCount)
 	)
 	defer kvBatch.reset()
 	for count < maxRowCount {
