@@ -4,7 +4,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::Stream;
@@ -2009,7 +2009,7 @@ impl KvRpcClient {
         request: &crate::proto::debugpb::GetRegionPropertiesRequest,
         timeout: Option<Duration>,
         store_metrics: Arc<StoreMetrics>,
-        started_at: Instant,
+        started_at: crate::util::monotonic::Instant,
     ) -> Result<Box<dyn Any>> {
         let index = self.next_client_index();
         self.observe_transient_failure_before_send(index, request);
@@ -2063,7 +2063,7 @@ impl KvRpcClient {
         timeout: Option<Duration>,
         forwarded_host: &str,
         store_metrics: Arc<StoreMetrics>,
-        started_at: Instant,
+        started_at: crate::util::monotonic::Instant,
     ) -> Result<Box<dyn Any>> {
         let index = self.next_client_index();
         let timeout = timeout.unwrap_or(self.timeout);
@@ -2112,7 +2112,7 @@ impl KvRpcClient {
             }
         }
         let store_metrics = self.store_metrics(request);
-        let started_at = Instant::now();
+        let started_at = crate::util::monotonic::Instant::now();
         if let Some(debug_req) = request
             .as_any()
             .downcast_ref::<crate::proto::debugpb::GetRegionPropertiesRequest>()
