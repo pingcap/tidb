@@ -1137,10 +1137,32 @@ pub trait PlanReplayerCapture: crate::sessionctx::SessionContext + crate::plan_r
 /// plan by (an odd or non-hex tail is dropped).
 #[must_use]
 pub fn decode_hex_digest(hex: &str) -> Vec<u8> {
+    // Go `fromHexChar`.
+    const fn nibble(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
     hex.as_bytes()
         .chunks_exact(2)
-        .map_while(|pair| std::str::from_utf8(pair).ok().and_then(|pair| u8::from_str_radix(pair, 16).ok()))
+        .map_while(|pair| Some(nibble(pair[0])? << 4 | nibble(pair[1])?))
         .collect()
+}
+
+#[cfg(test)]
+mod decode_hex_digest_tests {
+    /// Go `hex.DecodeString` keeps the bytes before its first invalid pair:
+    /// `+f` is not hex (`strconv`'s radix parse would read it as 15).
+    #[test]
+    fn decodes_like_go_hex_decode_string() {
+        assert_eq!(super::decode_hex_digest("0aFf10"), [0x0a, 0xff, 0x10]);
+        assert_eq!(super::decode_hex_digest("0a+f10"), [0x0a]);
+        assert_eq!(super::decode_hex_digest("0ab"), [0x0a]);
+        assert_eq!(super::decode_hex_digest(""), Vec::<u8>::new());
+    }
 }
 
 /// Go `ExecStmt.FinishExecuteStmt` over its session.
