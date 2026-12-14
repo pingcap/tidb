@@ -56,6 +56,7 @@ go_test(
     timeout = "short",
     srcs = [
         "cache_test.go",
+        "caching_sha2_fast_auth_internal_test.go",
         "caching_sha2_fast_auth_test.go",
         "export_test.go",
         "main_test.go",

@@ -111,12 +111,15 @@ func (c *cachingSha2FastAuthCache) store(authUser, authHost, storedHash, passwor
 	c.entries[key] = append(entries, entry)
 }
 
-// prune drops the entries that are no longer valid in priv, so that dropped or renamed
-// accounts and replaced passwords do not accumulate. users limits the scan to the
-// accounts of the user names priv was just reloaded for; nil scans every entry.
-func (c *cachingSha2FastAuthCache) prune(priv *MySQLPrivilege, users map[string]struct{}) {
+// prune drops the entries that are no longer valid in the privilege data, so that dropped
+// or renamed accounts and replaced passwords do not accumulate. users limits the scan to
+// the accounts of the user names that were just reloaded; nil scans every entry.
+// getPriv is called with the cache locked. Privilege data read before that could be older
+// than the data a login that stored its digest in between was checked against.
+func (c *cachingSha2FastAuthCache) prune(getPriv func() *MySQLPrivilege, users map[string]struct{}) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	priv := getPriv()
 	for key, entries := range c.entries {
 		if users != nil {
 			if _, ok := users[key.user]; !ok {
