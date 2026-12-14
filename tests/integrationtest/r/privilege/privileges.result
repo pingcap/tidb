@@ -413,7 +413,7 @@ GRANT Select(a),Update(a,b),Insert(c) ON privilege__privileges.column_table TO  
 SHOW GRANTS;
 Grants for User
 GRANT USAGE ON *.* TO `column`@`%`
-GRANT SELECT(a), INSERT(c), UPDATE(a, b) ON `privilege__privileges`.`column_table` TO `column`@`%`
+GRANT SELECT(`a`), INSERT(`c`), UPDATE(`a`, `b`) ON `privilege__privileges`.`column_table` TO `column`@`%`
 CREATE USER 'tableaccess'@'localhost';
 CREATE TABLE fieldlistt1 (a int);
 desc privilege__privileges.fieldlistt1;

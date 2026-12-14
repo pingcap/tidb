@@ -2458,7 +2458,7 @@ func testShowGrantsSQLMode(t *testing.T, tk *testkit.TestKit, expected []string)
 	pc.MatchIdentity(context.Background(), "show_sql_mode", "localhost", false)
 	gs, err := pc.ShowGrants(context.Background(), tk.Session(), &auth.UserIdentity{Username: "show_sql_mode", Hostname: "localhost"}, nil)
 	require.NoError(t, err)
-	require.Len(t, gs, 2)
+	require.Len(t, gs, len(expected))
 	require.True(t, testutil.CompareUnorderedStringSlice(gs, expected), fmt.Sprintf("gs: %v, expected: %v", gs, expected))
 }
 
@@ -2469,16 +2469,21 @@ func TestShowGrantsSQLMode(t *testing.T) {
 	ctx, _ := tk.Session().(sessionctx.Context)
 	tk.MustExec(`CREATE USER 'show_sql_mode'@'localhost' identified by '123';`)
 	tk.MustExec(`GRANT Select ON test.* TO 'show_sql_mode'@'localhost';`)
+	// Column names must be quoted like the other identifiers. See #74635.
+	tk.MustExec("CREATE TABLE test.show_sql_mode_t (`c``x` int);")
+	tk.MustExec("GRANT Select(`c``x`) ON test.show_sql_mode_t TO 'show_sql_mode'@'localhost';")
 
 	testShowGrantsSQLMode(t, tk, []string{
 		"GRANT USAGE ON *.* TO `show_sql_mode`@`localhost`",
 		"GRANT SELECT ON `test`.* TO `show_sql_mode`@`localhost`",
+		"GRANT SELECT(`c``x`) ON `test`.`show_sql_mode_t` TO `show_sql_mode`@`localhost`",
 	})
 
 	ctx.GetSessionVars().SQLMode = mysql.SetSQLMode(ctx.GetSessionVars().SQLMode, mysql.ModeANSIQuotes)
 	testShowGrantsSQLMode(t, tk, []string{
 		"GRANT USAGE ON *.* TO \"show_sql_mode\"@\"localhost\"",
 		"GRANT SELECT ON \"test\".* TO \"show_sql_mode\"@\"localhost\"",
+		"GRANT SELECT(\"c`x\") ON \"test\".\"show_sql_mode_t\" TO \"show_sql_mode\"@\"localhost\"",
 	})
 }
 
