@@ -124,6 +124,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/backoff"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/coldpath"
 	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
@@ -2701,7 +2702,9 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 	if sessVars.StmtCtx.ResourceGroupName != sessVars.ResourceGroupName {
 		// if target resource group doesn't exist, fallback to the origin resource group.
 		if _, ok := s.infoCache.GetLatest().ResourceGroupByName(ast.NewCIStr(sessVars.StmtCtx.ResourceGroupName)); !ok {
-			logutil.Logger(ctx).Warn("Unknown resource group from hint", zap.String("name", sessVars.StmtCtx.ResourceGroupName))
+			coldpath.Run(func() {
+				logutil.Logger(ctx).Warn("Unknown resource group from hint", zap.String("name", sessVars.StmtCtx.ResourceGroupName))
+			})
 			sessVars.StmtCtx.ResourceGroupName = sessVars.ResourceGroupName
 			if txn, err := s.Txn(false); err == nil && txn != nil && txn.Valid() {
 				kv.SetTxnResourceGroup(txn, sessVars.ResourceGroupName)
@@ -2716,15 +2719,17 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 		// Mute the warning for internal SQLs.
 		if !s.sessionVars.InRestrictedSQL {
 			if !variable.ErrUnknownSystemVar.Equal(err) {
-				sql := stmtNode.Text()
-				sql = parser.Normalize(sql, s.sessionVars.EnableRedactLog)
-				if sql == `select $$` {
-					logutil.Logger(ctx).Debug("compile SQL failed, expected for this query", zap.Error(err),
-						zap.String("SQL", sql))
-				} else {
-					logutil.Logger(ctx).Warn("compile SQL failed", zap.Error(err),
-						zap.String("SQL", sql))
-				}
+				coldpath.Run(func() {
+					sql := stmtNode.Text()
+					sql = parser.Normalize(sql, s.sessionVars.EnableRedactLog)
+					if sql == `select $$` {
+						logutil.Logger(ctx).Debug("compile SQL failed, expected for this query", zap.Error(err),
+							zap.String("SQL", sql))
+					} else {
+						logutil.Logger(ctx).Warn("compile SQL failed", zap.Error(err),
+							zap.String("SQL", sql))
+					}
+				})
 			}
 		}
 		// Compiling evaluates the subqueries and constants of the statement.
@@ -2802,26 +2807,30 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 
 		// Emit stmt.start trace event (simplified for point-get fast path)
 		if traceevent.IsEnabled(traceevent.StmtLifecycle) {
-			fields := []zap.Field{
-				zap.Uint64("conn_id", s.sessionVars.ConnectionID),
-			}
-			// Include previous trace ID to create statement chain
-			if len(prevTraceID) > 0 {
-				fields = append(fields, zap.String("prev_trace_id", redact.Key(prevTraceID)))
-			}
-			traceevent.TraceEvent(ctx, traceevent.StmtLifecycle, "stmt.start", fields...)
+			coldpath.Run(func() {
+				fields := []zap.Field{
+					zap.Uint64("conn_id", s.sessionVars.ConnectionID),
+				}
+				// Include previous trace ID to create statement chain
+				if len(prevTraceID) > 0 {
+					fields = append(fields, zap.String("prev_trace_id", redact.Key(prevTraceID)))
+				}
+				traceevent.TraceEvent(ctx, traceevent.StmtLifecycle, "stmt.start", fields...)
+			})
 		}
 
 		// Defer stmt.finish trace event (simplified for point-get fast path)
 		defer func() {
 			if traceevent.IsEnabled(traceevent.StmtLifecycle) {
-				fields := []zap.Field{
-					zap.Uint64("conn_id", s.sessionVars.ConnectionID),
-				}
-				if err != nil {
-					fields = append(fields, zap.Error(err))
-				}
-				traceevent.TraceEvent(ctx, traceevent.StmtLifecycle, "stmt.finish", fields...)
+				coldpath.Run(func() {
+					fields := []zap.Field{
+						zap.Uint64("conn_id", s.sessionVars.ConnectionID),
+					}
+					if err != nil {
+						fields = append(fields, zap.Error(err))
+					}
+					traceevent.TraceEvent(ctx, traceevent.StmtLifecycle, "stmt.finish", fields...)
+				})
 			}
 		}()
 
@@ -2854,10 +2863,12 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 
 	if err != nil {
 		if !errIsNoisy(err) {
-			logutil.Logger(ctx).Warn("run statement failed",
-				zap.Int64("schemaVersion", s.GetInfoSchema().SchemaMetaVersion()),
-				zap.Error(err),
-				zap.String("session", s.String()))
+			coldpath.Run(func() {
+				logutil.Logger(ctx).Warn("run statement failed",
+					zap.Int64("schemaVersion", s.GetInfoSchema().SchemaMetaVersion()),
+					zap.Error(err),
+					zap.String("session", s.String()))
+			})
 		}
 		return nil, sessVars.StmtCtx.RedactExecError(err)
 	}

@@ -130,7 +130,7 @@ require (
 	github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/common v1.3.142
 	github.com/tiancaiamao/appdash v0.0.0-20181126055449-889f96f722a2
 	github.com/tiancaiamao/gp v0.0.0-20221230034425-4025bc8a4d4a
-	github.com/tikv/client-go/v2 v2.0.8-0.20261209112022-04ee9c45a7b9
+	github.com/tikv/client-go/v2 v2.0.8-0.20261210061849-fd38ce5d11a7
 	github.com/tikv/pd/client v0.0.0-20261208034717-d5c1ba0823cb
 	github.com/timakin/bodyclose v0.0.0-20260723120731-857993a2939c
 	github.com/twmb/murmur3 v1.1.6
