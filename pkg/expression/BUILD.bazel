@@ -160,6 +160,7 @@ go_test(
     timeout = "moderate",
     srcs = [
         "bench_test.go",
+        "binary_param_buf_test.go",
         "builtin_arithmetic_test.go",
         "builtin_arithmetic_vec_test.go",
         "builtin_cast_bench_test.go",
@@ -237,6 +238,7 @@ go_test(
         "//pkg/inference",
         "//pkg/kv",
         "//pkg/meta/model",
+        "//pkg/param",
         "//pkg/parser",
         "//pkg/parser/ast",
         "//pkg/parser/auth",
