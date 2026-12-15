@@ -15,7 +15,6 @@
 package ingestctrl
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"database/sql"
@@ -94,11 +93,6 @@ const (
 	gRPCKeepAliveTime    = 10 * time.Minute
 	gRPCKeepAliveTimeout = 5 * time.Minute
 	gRPCBackOffMaxDelay  = 10 * time.Minute
-
-	propRangeIndex = "tikv.range_index"
-
-	defaultPropSizeIndexDistance = 4 * units.MiB
-	defaultPropKeysIndexDistance = 40 * 1024
 
 	// the lower threshold of max open files for pebble db.
 	openFilesLowerThreshold = 128
@@ -1111,41 +1105,6 @@ func (local *Ingestor) forceTableSplitRange(ctx context.Context,
 		)
 	}
 	return resetter
-}
-
-func splitRangeBySizeProps(fullRange engineapi.Range, sizeProps *sizeProperties, sizeLimit int64, keysLimit int64) []engineapi.Range {
-	ranges := make([]engineapi.Range, 0, sizeProps.totalSize/uint64(sizeLimit))
-	curSize := uint64(0)
-	curKeys := uint64(0)
-	curKey := fullRange.Start
-
-	sizeProps.iter(func(p *rangeProperty) bool {
-		if bytes.Compare(p.Key, curKey) <= 0 {
-			return true
-		}
-		if bytes.Compare(p.Key, fullRange.End) > 0 {
-			return false
-		}
-		curSize += p.Size
-		curKeys += p.Keys
-		if int64(curSize) >= sizeLimit || int64(curKeys) >= keysLimit {
-			ranges = append(ranges, engineapi.Range{Start: curKey, End: p.Key})
-			curKey = p.Key
-			curSize = 0
-			curKeys = 0
-		}
-		return true
-	})
-
-	if bytes.Compare(curKey, fullRange.End) < 0 {
-		// If the remaining range is too small, append it to last range.
-		if len(ranges) > 0 && curKeys == 0 {
-			ranges[len(ranges)-1].End = fullRange.End
-		} else {
-			ranges = append(ranges, engineapi.Range{Start: curKey, End: fullRange.End})
-		}
-	}
-	return ranges
 }
 
 func getRegionSplitKeys(
