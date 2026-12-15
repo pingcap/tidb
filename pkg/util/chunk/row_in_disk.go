@@ -19,6 +19,7 @@ import (
 	"io"
 	"os"
 	"strconv"
+	"sync"
 
 	errors2 "github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/parser/terror"
@@ -155,20 +156,45 @@ func (l *DataInDiskByRows) GetRow(ptr RowPtr) (row Row, err error) {
 	return row, err
 }
 
+// rowBufPool holds the scratch buffers used to read one spilled row at a time.
+// GetRowAndAppendToChunk may run in several goroutines at once, because probe
+// workers share one DataInDiskByRows through RowContainer.ShallowCopyWithNewMutex
+// while holding separate locks, so the buffer cannot live on DataInDiskByRows.
+var rowBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 0, 512)
+		return &buf
+	},
+}
+
 // GetRowAndAppendToChunk gets a Row from the DataInDiskByRows by RowPtr. Return the Row and the Ref Chunk.
 func (l *DataInDiskByRows) GetRowAndAppendToChunk(ptr RowPtr, chk *Chunk) (row Row, _ *Chunk, err error) {
-	off, err := l.getOffset(ptr.ChkIdx, ptr.RowIdx)
+	off, rowLen, err := l.getOffsetAndRowLen(ptr.ChkIdx, ptr.RowIdx)
 	if err != nil {
 		return
 	}
-	r := l.dataFile.getSectionReader(off)
+
+	bufPtr := rowBufPool.Get().(*[]byte)
+	defer rowBufPool.Put(bufPtr)
+	if int64(cap(*bufPtr)) < rowLen {
+		*bufPtr = make([]byte, rowLen)
+	}
+	buf := (*bufPtr)[:rowLen]
+
+	// Knowing the row length lets the whole row be fetched with a single read.
+	// Reading it column by column would make the checksum layer re-read and
+	// re-verify (and, when encryption is on, re-decrypt) the same block once per
+	// column, because its ReadAt keeps no state between calls.
+	if _, err = io.ReadFull(l.dataFile.getSectionReader(off), buf); err != nil {
+		return row, nil, err
+	}
+
 	format := rowInDisk{numCol: len(l.fieldTypes)}
-	_, err = format.ReadFrom(r)
-	if err != nil {
+	if err = format.fromBytes(buf); err != nil {
 		return row, nil, err
 	}
 	row, chk = format.toRow(l.fieldTypes, chk)
-	return row, chk, err
+	return row, chk, nil
 }
 
 func (l *DataInDiskByRows) getOffset(chkIdx uint32, rowIdx uint32) (int64, error) {
@@ -183,6 +209,43 @@ func (l *DataInDiskByRows) getOffset(chkIdx uint32, rowIdx uint32) (int64, error
 		return 0, errors2.New("The file spilled is broken, can not get data offset from the disk")
 	}
 	return bytesToI64Slice(b)[0], nil
+}
+
+// getOffsetAndRowLen returns where the row starts in the data file and how long
+// it is. Rows are appended to the data file back to back and the offset file is
+// one flat array across all chunks, so the next entry is where this row ends;
+// for the very last row that boundary is the current write offset. Reading the
+// two adjacent entries costs no extra block read because they are 16 adjacent
+// bytes.
+func (l *DataInDiskByRows) getOffsetAndRowLen(chkIdx uint32, rowIdx uint32) (off, rowLen int64, err error) {
+	offsetInOffsetFile := l.rowNumOfEachChunkFirstRow[chkIdx] + int(rowIdx)
+	isLastRow := offsetInOffsetFile+1 >= l.totalNumRows
+
+	size := 16
+	if isLastRow {
+		size = 8
+	}
+	b := make([]byte, size)
+	reader := l.offsetFile.getSectionReader(int64(offsetInOffsetFile) * 8)
+	n, err := io.ReadFull(reader, b)
+	if err != nil {
+		return 0, 0, err
+	}
+	if n != size {
+		return 0, 0, errors2.New("The file spilled is broken, can not get data offset from the disk")
+	}
+
+	offsets := bytesToI64Slice(b)
+	off = offsets[0]
+	if isLastRow {
+		rowLen = l.dataFile.offWrite - off
+	} else {
+		rowLen = offsets[1] - off
+	}
+	if rowLen < 0 {
+		return 0, 0, errors2.New("The file spilled is broken, got a negative row length from the disk")
+	}
+	return off, rowLen, nil
 }
 
 // NumRowsOfChunk returns the number of rows of a chunk in the DataInDiskByRows.
@@ -311,6 +374,30 @@ func (row *rowInDisk) ReadFrom(r io.Reader) (n int64, err error) {
 		}
 	}
 	return
+}
+
+// fromBytes deserializes one serialized row that is already fully in memory.
+// cells point into buf instead of being copied, which is safe because toRow
+// deep copies them into the Chunk.
+func (row *rowInDisk) fromBytes(buf []byte) error {
+	sizesLen := 8 * row.numCol
+	if len(buf) < sizesLen {
+		return errors2.New("The file spilled is broken, a row is shorter than its column size list")
+	}
+	row.sizesOfColumns = bytesToI64Slice(buf[:sizesLen])
+	row.cells = make([][]byte, 0, row.numCol)
+	pos := sizesLen
+	for _, size := range row.sizesOfColumns {
+		if size == -1 {
+			continue
+		}
+		if size < 0 || int64(len(buf)-pos) < size {
+			return errors2.New("The file spilled is broken, a column size exceeds the row length")
+		}
+		row.cells = append(row.cells, buf[pos:pos+int(size)])
+		pos += int(size)
+	}
+	return nil
 }
 
 // diskFormatRow represents a row in a chunk in disk format. The disk format
