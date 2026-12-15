@@ -350,8 +350,8 @@ impl Session {
         tidb_executor::account_state::AccountState {
             privileges: self.privileges.clone(),
             privilege_bypassed: self.privilege_bypassed,
-            login_user: self.vars.login_user.clone(),
-            current_user: self.vars.current_user.clone(),
+            login_user: self.vars.login_user.as_deref().map(str::to_owned),
+            current_user: self.vars.current_user.as_deref().map(str::to_owned),
             active_roles: self.vars.active_roles.to_vec(),
             restricted_sql: self.restricted_sql_executor(),
         }
@@ -1304,8 +1304,8 @@ impl Session {
     /// front end that has no user leaves it unset and the builtins answer
     /// NULL, which is what Go does for a session without one.
     pub fn set_user(&mut self, current_user: String, login_user: String) {
-        self.vars.current_user = Some(current_user);
-        self.vars.login_user = Some(login_user);
+        self.vars.current_user = Some(current_user.into());
+        self.vars.login_user = Some(login_user.into());
     }
 
     /// Grants or revokes this session's `PROCESS` privilege.

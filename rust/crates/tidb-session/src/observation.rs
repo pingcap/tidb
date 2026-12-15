@@ -304,7 +304,7 @@ impl Session {
                 phases.sql_registered,
                 &plan,
                 &ru_details,
-                &user,
+                user.as_deref().unwrap_or_default(),
             );
         }))
     }
@@ -459,7 +459,7 @@ impl Session {
         let digest = observation.digest.clone();
         let restricted = self.vars.restricted_sql;
         let plan = Arc::downgrade(&self.process_plan_info);
-        let registered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let registered = std::sync::atomic::AtomicBool::new(false);
         Some(Arc::new(move || {
             if !tidb_topsql_state::top_profiling_enabled()
                 || registered.swap(true, std::sync::atomic::Ordering::SeqCst)
@@ -551,8 +551,18 @@ impl Session {
         };
         let lock_plan_digest = plan_digest.clone();
         let lock_sql_digest = sql_digest.clone();
-        self.statement_kv_context
-            .publish(tidb_kv::StatementKvContext {
+        // Go `setRequestSource` sets the open transaction's type for a user
+        // session only; an internal one's reaches its own transactions at
+        // activation. The previous statement's buffer is reused.
+        let source_type = &self.vars.request_source_type;
+        let user_source = !self.vars.restricted_sql && !source_type.is_empty();
+        self.statement_kv_context.update(|context| {
+            let request_source_type = user_source.then(|| {
+                let mut buffer = context.request_source_type.take().unwrap_or_default();
+                source_type.clone_into(&mut buffer);
+                buffer
+            });
+            *context = tidb_kv::StatementKvContext {
                 caller_context: Some(tikv_client::trace::current_trace_context()),
                 session_id: self.vars.connection_id,
                 killed: Some(Arc::clone(&self.sql_killer().signal)),
@@ -585,11 +595,7 @@ impl Session {
                     tagger.encode_tag_with_key(key)
                 })),
                 commit_details: Some(Arc::clone(&self.statement_commit_details)),
-                // Go `setRequestSource` sets the open transaction's type for
-                // a user session only; an internal one's reaches its own
-                // transactions at activation.
-                request_source_type: Some(self.vars.request_source_type.clone())
-                    .filter(|source_type| !self.vars.restricted_sql && !source_type.is_empty()),
+                request_source_type,
                 // The session sets its transaction's group per statement
                 // itself (`SessionTransaction::set_resource_group_name`).
                 resource_group_name: None,
@@ -597,7 +603,8 @@ impl Session {
                     .vars
                     .system_value(tidb_vardef::tidb_vars::TIDB_ENABLE_SHARED_LOCK_UPGRADE)
                     .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value)),
-            });
+            };
+        });
     }
 
     /// Go `kv.WithInternalSourceType(ctx, source)` around an internal
@@ -694,8 +701,8 @@ impl Session {
 
     /// Go `vars.User.String()` for Top RU: `user@host`, empty with no user.
     /// The session keeps the identity as that text already.
-    fn top_ru_user(&self) -> String {
-        self.vars.current_user.as_deref().filter(|identity| identity.contains('@')).map(str::to_owned).unwrap_or_default()
+    fn top_ru_user(&self) -> Option<Arc<str>> {
+        self.vars.current_user.clone().filter(|identity| identity.contains('@'))
     }
 
     /// The session's statement ctx values, shared with the transactions and
@@ -800,7 +807,7 @@ impl Session {
                         plan_digest: String::new(),
                     },
                     &observation.ru_details,
-                    &user,
+                    user.as_deref().unwrap_or_default(),
                 );
                 phases.execution_started = true;
             }
@@ -1180,7 +1187,6 @@ impl Session {
     /// as `CRUCIAL OPERATION`; any other goes to the general log
     /// (`logGeneralQuery`) while `tidb_general_log` is on.
     fn log_stmt(&self, observation: &StatementObservation) {
-        let user = self.vars.current_user.clone().unwrap_or_default();
         let schema_version = self.cluster_schema_version_now();
         if observation.crucial {
             let mut fields = vec![
@@ -1203,7 +1209,7 @@ impl Session {
                     tidb_log::Value::Str(observation.text.to_string()),
                 ));
             }
-            fields.push(tidb_log::Field::new("user", tidb_log::Value::Str(user)));
+            fields.push(tidb_log::Field::new("user", tidb_log::Value::Str(self.vars.current_user.as_deref().unwrap_or_default().to_owned())));
             tidb_logutil::bg_logger().info("CRUCIAL OPERATION", &fields);
             return;
         }
@@ -1242,7 +1248,7 @@ impl Session {
             ),
             tidb_log::Field::new(
                 "user",
-                tidb_log::Value::Str(self.vars.login_user.clone().unwrap_or_default()),
+                tidb_log::Value::Str(self.vars.login_user.as_deref().unwrap_or_default().to_owned()),
             ),
             tidb_log::Field::new("schemaVersion", tidb_log::Value::I64(schema_version)),
             tidb_log::Field::new("txnStartTS", tidb_log::Value::U64(start_ts)),
@@ -1565,7 +1571,7 @@ impl tidb_executor::exec_stmt_observation::FinishExecuteStmt for Session {
     }
 
     fn top_ru_user(&self) -> String {
-        Session::top_ru_user(self)
+        Session::top_ru_user(self).as_deref().unwrap_or_default().to_owned()
     }
 
     fn statement_ru_session_facts(&self) -> tidb_executor::exec_stmt_observation::StatementRuSessionFacts {

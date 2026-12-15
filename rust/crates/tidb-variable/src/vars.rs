@@ -693,13 +693,13 @@ pub struct SessionVars {
     /// identity `CURRENT_USER()` reports and the login identity `USER()`
     /// reports. Empty until a front end authenticates one.
     /// (Go `SessionVars.User (rendered)`.)
-    pub current_user: Option<String>,
+    pub current_user: Option<std::sync::Arc<str>>,
     /// Go `SessionVars.User.AuthPlugin`.
     pub auth_plugin: String,
     /// Go `SessionVars.ConnectionInfo`.
     pub connection_info: Option<std::sync::Arc<crate::connection_info::ConnectionInfo>>,
     /// Go `SessionVars.User.AuthUsername@AuthHostname (rendered)`.
-    pub login_user: Option<String>,
+    pub login_user: Option<std::sync::Arc<str>>,
     /// Go `SessionVars.ActiveRoles`: the `(user, host)` of each role `SET
     /// ROLE` activated for this session.
     pub active_roles: std::sync::Arc<Vec<(String, String)>>,

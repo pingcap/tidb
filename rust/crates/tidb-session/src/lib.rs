@@ -1761,6 +1761,7 @@ impl Session {
             tidb_domain::cluster_topology::ClusterTopology::new(Arc::clone(&syncer), None),
         ));
         self.server_info_syncer = Some(syncer);
+        self.statement_handles.tiflash_cluster = std::sync::OnceLock::new();
     }
 
     /// Go `SessionVars.GetReplicaRead`: replica read only serves a read-only
@@ -1819,6 +1820,7 @@ impl Session {
         client: Arc<tidb_executor::cluster_diagnostics::ClusterDiagnosticsClient>,
     ) {
         self.cluster_diagnostics = Some(client);
+        self.statement_handles.tiflash_cluster = std::sync::OnceLock::new();
     }
 
     /// Installs the shared outgoing TiDB coprocessor capability.
@@ -2028,6 +2030,7 @@ impl Session {
         collector: std::sync::Arc<tidb_stats_handle_usage::SessionStatsItem>,
     ) {
         self.stats_collector = Some(collector);
+        self.statement_handles.column_stats_usage = std::sync::OnceLock::new();
     }
 
     /// Publishes Go's committed `TxnCtx.TableDeltaMap` to the session collector.
@@ -4466,21 +4469,14 @@ impl Session {
 impl PipelinedDmlDecision {
     fn from_session(session: &Session) -> Self {
         let this = session;
-        let on = |name: &str| this.vars.system_value(name).is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value));
-        let dml_batch_size = this
-            .vars
-            .system_value(tidb_vardef::tidb_vars::TIDB_DML_BATCH_SIZE)
-            .ok()
-            .and_then(|value| value.parse::<i64>().ok())
-            .unwrap_or(0);
+        let (batch_commit, batch_delete, dml_batch_size) =
+            tidb_executor::stmt_ctx_build::ResetContextOfStmt::statement_var_snapshot(this).batch_dml_vars();
         PipelinedDmlDecision {
             bulk_dml_enabled: this.vars.bulk_dml_enabled(),
             config: this.vars.pipelined_dml_config(),
             read_only: this.statement_read_only,
             in_dml_stmt: this.statement_kind == StatementKind::Dml,
-            batch_dml: (on(tidb_vardef::tidb_vars::TIDB_BATCH_COMMIT)
-                || this.vars.batch_insert()
-                || on(tidb_vardef::tidb_vars::TIDB_BATCH_DELETE))
+            batch_dml: (batch_commit || this.vars.batch_insert() || batch_delete)
                 && dml_batch_size > 0
                 && tidb_vardef::ENABLE_BATCH_DML.load(std::sync::atomic::Ordering::SeqCst),
             internal: this.vars.restricted_sql,
@@ -4513,6 +4509,15 @@ pub(crate) struct StatementHandles {
     /// collector frees them off the request path, and freeing them here as
     /// the next statement starts cost ~3 us of its latency.
     deferred_drops: Vec<tidb_stmtctx::process_plan::ProcessPlanInfo>,
+    /// The statement contexts' callbacks over session-lifetime cells, built
+    /// on a statement's first use and dropped when the session replaces an
+    /// input: Go's statement reaches the same cells through the session, so
+    /// one callback serves every statement.
+    pub(crate) builtin_function_usage_inc: std::sync::OnceLock<std::sync::Arc<dyn Fn(&str) + Send + Sync>>,
+    pub(crate) column_stats_usage: std::sync::OnceLock<Option<tidb_sessionctx::ColStatsUsageUpdater>>,
+    pub(crate) tiflash_cluster: std::sync::OnceLock<Option<std::sync::Arc<dyn tidb_sessionctx::TiFlashClusterInfo>>>,
+    /// The current database's name as the statement contexts share it.
+    pub(crate) current_db: std::cell::RefCell<Option<std::sync::Arc<str>>>,
 }
 
 impl Default for StatementHandles {
@@ -4528,6 +4533,10 @@ impl Default for StatementHandles {
                 ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id);
             }),
             deferred_drops: Vec::new(),
+            builtin_function_usage_inc: std::sync::OnceLock::new(),
+            column_stats_usage: std::sync::OnceLock::new(),
+            tiflash_cluster: std::sync::OnceLock::new(),
+            current_db: std::cell::RefCell::new(None),
         }
     }
 }

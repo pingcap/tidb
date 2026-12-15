@@ -211,13 +211,15 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
     }
 
     fn builtin_function_usage_inc_fn(&self) -> Arc<dyn Fn(&str) + Send + Sync> {
-        let usage = self.builtin_function_usage_cell();
-        Arc::new(move |scalar_func_sig_name| {
-            usage
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .inc(scalar_func_sig_name);
-        })
+        Arc::clone(self.statement_handles.builtin_function_usage_inc.get_or_init(|| {
+            let usage = self.builtin_function_usage_cell();
+            Arc::new(move |scalar_func_sig_name| {
+                usage
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .inc(scalar_func_sig_name);
+            })
+        }))
     }
 
     fn rand_mut(&mut self) -> &mut Arc<MysqlRng> {
@@ -370,12 +372,27 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &mut self.statement_var_cache
     }
 
-    fn stats_collector_ref(&self) -> &Option<std::sync::Arc<tidb_stats_handle_usage::SessionStatsItem>> {
-        &self.stats_collector
+    fn current_db_shared(&self) -> Option<std::sync::Arc<str>> {
+        let db = &self.vars.current_db;
+        if db.is_empty() {
+            return None;
+        }
+        let mut cached = self.statement_handles.current_db.borrow_mut();
+        match &*cached {
+            Some(shared) if **shared == **db => Some(std::sync::Arc::clone(shared)),
+            _ => {
+                let shared: std::sync::Arc<str> = std::sync::Arc::from(db.as_str());
+                *cached = Some(std::sync::Arc::clone(&shared));
+                Some(shared)
+            }
+        }
     }
 
-    fn stats_collector_mut(&mut self) -> &mut Option<std::sync::Arc<tidb_stats_handle_usage::SessionStatsItem>> {
-        &mut self.stats_collector
+    fn column_stats_usage_updater(&self) -> Option<tidb_sessionctx::ColStatsUsageUpdater> {
+        self.statement_handles
+            .column_stats_usage
+            .get_or_init(|| tidb_executor::stmt_ctx_build::col_stats_usage_updater(&self.stats_collector))
+            .clone()
     }
 
     fn stmt_hints_ref(&self) -> &tidb_hint::StmtHints {
@@ -425,12 +442,17 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
     }
 
     fn tiflash_cluster_info(&self) -> Option<std::sync::Arc<dyn tidb_sessionctx::TiFlashClusterInfo>> {
-        self.cluster_topology.as_ref().map(|topology| {
-            std::sync::Arc::new(crate::tiflash_cluster::SessionTiFlashCluster {
-                topology: std::sync::Arc::clone(topology),
-                diagnostics: self.cluster_diagnostics.clone(),
-            }) as std::sync::Arc<dyn tidb_sessionctx::TiFlashClusterInfo>
-        })
+        self.statement_handles
+            .tiflash_cluster
+            .get_or_init(|| {
+                self.cluster_topology.as_ref().map(|topology| {
+                    std::sync::Arc::new(crate::tiflash_cluster::SessionTiFlashCluster {
+                        topology: std::sync::Arc::clone(topology),
+                        diagnostics: self.cluster_diagnostics.clone(),
+                    }) as std::sync::Arc<dyn tidb_sessionctx::TiFlashClusterInfo>
+                })
+            })
+            .clone()
     }
 
     fn stmt_weak_consistency(&self) -> bool {

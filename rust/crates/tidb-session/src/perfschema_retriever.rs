@@ -41,7 +41,7 @@ impl PerfSchemaRetriever {
             variables: session.variables_state(),
             registry: session.process.as_ref().map(|guard| guard.registry().clone()),
             connection_id: session.vars.connection_id.unwrap_or(0),
-            login_user: session.vars.login_user.clone(),
+            login_user: session.vars.login_user.as_deref().map(str::to_owned),
             topology: session.cluster_topology.clone(),
         }
     }

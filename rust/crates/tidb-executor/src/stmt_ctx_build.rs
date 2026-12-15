@@ -192,6 +192,15 @@ pub struct StatementVarSnapshot {
     pub lock_wait_timeout_secs: u64,
 }
 
+impl StatementVarSnapshot {
+    /// Go `SessionVars.BatchCommit`, `BatchDelete` and `DMLBatchSize`, as
+    /// parsed for this variable-table generation.
+    #[must_use]
+    pub fn batch_dml_vars(&self) -> (bool, bool, i64) {
+        (self.extra.batch_commit, self.extra.batch_delete, self.extra.dml_batch_size)
+    }
+}
+
 struct StatementExtraVars {
     executor_session_vars: (u64, bool, bool, std::sync::Arc<str>),
     tiflash_compute_dispatch_policy: std::sync::Arc<str>,
@@ -1691,11 +1700,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         crate::expression_codec_fn::init();
         // Go hands the same `SessionVars` to every expression, which is where
         // `DATABASE()` and `VERSION()` read from.
-        let current_db = if self.session_vars().current_db.is_empty() {
-            None
-        } else {
-            Some(self.session_vars().current_db.clone())
-        };
+        let current_db = self.current_db_shared();
         // The session-variable half, parsed once per variable-table
         // generation; see [`StatementVarSnapshot`].
         let snapshot = self.statement_var_snapshot();
@@ -2086,7 +2091,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                         max_execution_time_ms,
                     )
                     .with_plan_replayer_capture(plan_replayer_capture_enabled)
-                    .with_column_stats_usage(col_stats_usage_updater(self.stats_collector_ref()))
+                    .with_column_stats_usage(self.column_stats_usage_updater())
                     .with_index_usage_collector(index_usage_collector)
                     .with_executor_runtime_stats_source(runtime_stats_source.clone())
                     .with_ruv2_metrics(self.statement_ruv2_metrics())
@@ -2228,10 +2233,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 .with_pessimistic_transaction(self.statement_is_pessimistic())
                 .with_in_transaction(!self.is_autocommit() || self.in_transaction())
                 .with_txn_is_explicit(self.server_status_in_trans())
-                .with_enable_redact_log(
-                    self.session_vars()
-                        .enable_redact_log().to_owned(),
-                )
+                .with_enable_redact_log(self.session_vars().enable_redact_log())
                 .with_optimistic_transaction(
                     (!self.is_autocommit() || self.in_transaction())
                         && !self.statement_txn_mode().is_pessimistic(),
@@ -2283,7 +2285,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     max_execution_time_ms,
                 )
                 .with_plan_replayer_capture(plan_replayer_capture_enabled)
-                .with_column_stats_usage(col_stats_usage_updater(self.stats_collector_ref()))
+                .with_column_stats_usage(self.column_stats_usage_updater())
                 .with_index_usage_collector(index_usage_collector)
                 .with_executor_runtime_stats_source(runtime_stats_source.clone())
                     .with_ruv2_metrics(self.statement_ruv2_metrics())
@@ -2807,10 +2809,12 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn statement_var_cache_ref(&self) -> &std::cell::RefCell<Option<std::sync::Arc<StatementVarSnapshot>>>;
     /// Go `SessionVars` / `StmtCtx` state `statement_var_cache`, mutably.
     fn statement_var_cache_mut(&mut self) -> &mut std::cell::RefCell<Option<std::sync::Arc<StatementVarSnapshot>>>;
-    /// Go `SessionVars` / `StmtCtx` state `stats_collector`, read.
-    fn stats_collector_ref(&self) -> &Option<std::sync::Arc<tidb_stats_handle_usage::SessionStatsItem>>;
-    /// Go `SessionVars` / `StmtCtx` state `stats_collector`, mutably.
-    fn stats_collector_mut(&mut self) -> &mut Option<std::sync::Arc<tidb_stats_handle_usage::SessionStatsItem>>;
+    /// Go `SessionVars.CurrentDB`, `None` while no database is selected,
+    /// shared by every statement until a `USE` changes it.
+    fn current_db_shared(&self) -> Option<Arc<str>>;
+    /// Go `StmtCtx.ColStatsUsage`'s sink: the session statistics
+    /// collector's `UpdateColStatsUsage` ([`col_stats_usage_updater`]).
+    fn column_stats_usage_updater(&self) -> Option<tidb_sessionctx::ColStatsUsageUpdater>;
     /// Go `SessionVars` / `StmtCtx` state `stmt_hints`, read.
     fn stmt_hints_ref(&self) -> &tidb_hint::StmtHints;
     /// Go `SessionVars` / `StmtCtx` state `stmt_hints`, mutably.
@@ -2982,7 +2986,7 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
 
 /// An adapter over `update_col_stats_usage`: Go `session.UpdateColStatsUsage` over the session's collector: every
 /// item of one planning pass gets the same timestamp.
-pub(crate) fn col_stats_usage_updater(
+pub fn col_stats_usage_updater(
     usage: &Option<Arc<tidb_stats_handle_usage::SessionStatsItem>>,
 ) -> Option<tidb_sessionctx::ColStatsUsageUpdater> {
     let usage = Arc::clone(usage.as_ref()?);

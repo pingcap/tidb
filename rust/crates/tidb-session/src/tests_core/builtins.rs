@@ -996,6 +996,19 @@ fn like_between_case_and_builtins() {
 /// Go `builtinTiDBIsDDLOwnerSig` reads `DDLOwnerPropReader`, which Go's
 /// session installs (`dom.DDL().OwnerManager().IsOwner()`): a node that runs
 /// its own DDL answers 1 (Go's oracle on its one mock-store node: 1).
+/// The statement context shares the session's database name until a `USE`
+/// changes it; every statement after the `USE` reports the new one.
+#[test]
+fn database_follows_use_from_one_statement_to_the_next() {
+    let mut session = Session::new();
+    session.run("CREATE DATABASE other_db").unwrap();
+    assert_eq!(row_text(session.run("SELECT DATABASE()")), [["test"]]);
+    session.run("USE other_db").unwrap();
+    assert_eq!(row_text(session.run("SELECT DATABASE()")), [["other_db"]]);
+    session.run("USE test").unwrap();
+    assert_eq!(row_text(session.run("SELECT DATABASE()")), [["test"]]);
+}
+
 #[test]
 fn tidb_is_ddl_owner_reads_the_nodes_ddl_owner() {
     let mut session = Session::new();

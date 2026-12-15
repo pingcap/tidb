@@ -2099,11 +2099,11 @@ pub struct StmtContextData {
     string_type_flags: tidb_datatype::ConversionFlags,
     /// DDL workers use reorganization flags independently of statement class.
     reorg: bool,
-    current_db: Option<String>,
-    current_user: Option<String>,
+    current_db: Option<Arc<str>>,
+    current_user: Option<Arc<str>>,
     auth_plugin: std::borrow::Cow<'static, str>,
     connection_info: Option<Arc<tidb_variable::connection_info::ConnectionInfo>>,
-    login_user: Option<String>,
+    login_user: Option<Arc<str>>,
     /// Go `tablelock.TableLockContext` of the session running the statement.
     table_lock_context: Option<SessionTableLocks>,
     /// Go `SessionVars.GlobalVarsAccessor`, consulted by the expression
@@ -4370,7 +4370,7 @@ context_configuration! {
 
     /// Attaches Go `SessionVars.CurrentDB`, which `DATABASE()` reports.
     #[must_use]
-    pub fn with_current_db(mut self, current_db: Option<String>) -> Self {
+    pub fn with_current_db(mut self, current_db: Option<Arc<str>>) -> Self {
         self.current_db = current_db;
         self
     }
@@ -4393,7 +4393,7 @@ context_configuration! {
     }
 
     /// Go `SessionVars.User`.
-    pub fn with_user(mut self, current_user: Option<String>, login_user: Option<String>) -> Self {
+    pub fn with_user(mut self, current_user: Option<Arc<str>>, login_user: Option<Arc<str>>) -> Self {
         self.current_user = current_user;
         self.login_user = login_user;
         self
@@ -9247,7 +9247,7 @@ impl Columns for StmtContext {
     }
 
     fn current_database(&self) -> Option<String> {
-        self.current_db.clone()
+        self.current_db.as_deref().map(str::to_owned)
     }
 
     fn max_allowed_packet(&self) -> u64 {

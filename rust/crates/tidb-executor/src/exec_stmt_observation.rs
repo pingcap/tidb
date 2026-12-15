@@ -662,7 +662,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             conn_id,
             sess_alias: session_alias,
             txn_ts,
-            user: self.session_vars().current_user.clone().unwrap_or_default(),
+            user: self.session_vars().current_user.as_deref().unwrap_or_default().to_owned(),
             db: self.session_vars().current_db.clone(),
             table_ids,
             index_names: items.index_names,
