@@ -487,6 +487,91 @@ func TestStorageClassIntervalRecalc(t *testing.T) {
 	require.Equal(t, verAfterDrop.Load(), dom.InfoSchema().SchemaMetaVersion())
 }
 
+// A recalculation job that fails while staging the TiKV transition must leave
+// durable metadata unchanged, so its retry still sees the Standard→IA change.
+func TestStorageClassIntervalRecalcStagingErrorRetry(t *testing.T) {
+	defer config.RestoreFunc()()
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.EnableStorageClass = true
+	})
+	if !kerneltype.IsNextGen() {
+		t.Skip("storage class transition history is NextGen-only")
+	}
+	h := enableStorageClassIntervalRecalcHooks(t)
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("USE test")
+	// Moving the table to IA and then applying the interval rule leaves a
+	// RUNNING TO_STANDARD operation on p202311. The recalculation supersedes it
+	// before inserting its own history, and that UPDATE releases the TableInfo
+	// write from the statement buffer, so Reset alone cannot discard the step.
+	tk.MustExec(`CREATE TABLE t (id INT, dt DATE) PARTITION BY RANGE COLUMNS (dt) (
+		PARTITION p202310 VALUES LESS THAN ('2023-10-01'),
+		PARTITION p202311 VALUES LESS THAN ('2023-11-01'),
+		PARTITION p202312 VALUES LESS THAN ('2023-12-01'),
+		PARTITION pmax VALUES LESS THAN (MAXVALUE))`)
+	tk.MustExec("ALTER TABLE t STORAGE_CLASS IA")
+	tk.MustExec(`ALTER TABLE t ENGINE_ATTRIBUTE = '{"storage_class": {"tier": "IA", "less_than": "INTERVAL 3 YEAR"}}'`)
+	h.waitFreshRounds(t, 2)
+	waitStorageClassJobsDone(t, tk)
+	require.Equal(t, "STANDARD", storageClassPartitionTiers(t, tk, "t")["p202311"])
+	tk.MustQuery(`SELECT direction FROM mysql.tidb_storage_class_transition_history
+		WHERE table_name = 't' AND state = 'RUNNING' ORDER BY direction`).Check(testkit.Rows("TO_IA", "TO_STANDARD"))
+
+	// Read durable metadata before the failed step is retried.
+	checkTK := testkit.NewTestKit(t, store)
+	var retryTier atomic.Pointer[string]
+	var retryErr atomic.Pointer[error]
+	var retrySchemaVersion int64
+	var retryHistory [][]any
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+		if job.Type != model.ActionRecalculateStorageClassInterval || job.ErrorCount != 1 || retryTier.Load() != nil {
+			return
+		}
+		txn, err := store.Begin()
+		if err != nil {
+			retryErr.Store(&err)
+			return
+		}
+		defer func() { _ = txn.Rollback() }()
+		tbl, err := meta.NewMutator(txn).GetTable(job.SchemaID, job.TableID)
+		if err != nil {
+			retryErr.Store(&err)
+			return
+		}
+		retrySchemaVersion = job.LastSchemaVersion
+		retryHistory = checkTK.MustQuery(`SELECT direction FROM mysql.tidb_storage_class_transition_history
+			WHERE table_name = 't' AND state = 'RUNNING' ORDER BY direction`).Rows()
+		for _, def := range tbl.Partition.Definitions {
+			if def.Name.L == "p202311" {
+				tier := def.StorageClassTier
+				retryTier.Store(&tier)
+			}
+		}
+	})
+	transitionsBefore := storageClassTransitionCount(t, tk)
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockInsertStorageClassTransitionError", "1*return(true)")
+	setMockStorageClassIntervalNow(h.now, "2026-11-01 00:00:00")
+	require.Eventually(t, func() bool {
+		return storageClassPartitionTiers(t, tk, "t")["p202311"] == "IA"
+	}, 10*time.Second, 10*time.Millisecond)
+	waitStorageClassJobsDone(t, tk)
+
+	if err := retryErr.Load(); err != nil {
+		require.NoError(t, *err)
+	}
+	require.NotNil(t, retryTier.Load(), "the recalculation job must be retried after the staging error")
+	require.Equal(t, "STANDARD", *retryTier.Load())
+	require.Zero(t, retrySchemaVersion)
+	require.Equal(t, testkit.Rows("TO_IA", "TO_STANDARD"), retryHistory)
+	// The retry supersedes the TO_STANDARD operation and restarts its other
+	// partitions, so it stages one operation for each direction.
+	require.Equal(t, transitionsBefore+2, storageClassTransitionCount(t, tk), "the retry must stage the TiKV transition")
+	tk.MustQuery(`SELECT direction, state, COUNT(*) FROM mysql.tidb_storage_class_transition_history
+		WHERE table_name = 't' GROUP BY direction, state ORDER BY direction, state`).Check(testkit.Rows(
+		"TO_IA RUNNING 2", "TO_IA SUPERSEDED 1", "TO_STANDARD RUNNING 1", "TO_STANDARD SUPERSEDED 1"))
+}
+
 func TestStorageClassIntervalRecalcDisabled(t *testing.T) {
 	defer config.RestoreFunc()()
 	config.UpdateGlobal(func(conf *config.Config) {
