@@ -207,6 +207,12 @@ impl Default for AdvisoryLockSession {
 }
 
 impl AdvisoryLockSession {
+    /// The address of the shared state: equal for two handles on one state.
+    #[must_use]
+    pub fn identity(&self) -> usize {
+        std::sync::Arc::as_ptr(&self.0) as *const () as usize
+    }
+
     /// Whether this session owns any advisory lock, including recursive holds.
     #[must_use]
     pub fn has_locks(&self) -> bool {

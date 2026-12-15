@@ -127,6 +127,13 @@ impl Session {
         self.restricted_sql_executor = Some(executor);
     }
 
+    /// The address of the installed executor, 0 when none is.
+    pub(crate) fn restricted_sql_executor_identity(&self) -> usize {
+        self.restricted_sql_executor
+            .as_ref()
+            .map_or(0, |executor| Arc::as_ptr(executor) as *const () as usize)
+    }
+
     /// The installed executor, which retriever snapshots carry.
     pub(crate) fn restricted_sql_executor(&self) -> RestrictedSql {
         self.restricted_sql_issuer();

@@ -88,6 +88,12 @@ struct State {
 pub struct SessionPhaseDurations(Arc<Mutex<State>>);
 
 impl SessionPhaseDurations {
+    /// The address of the shared state: equal for two handles on one state.
+    #[must_use]
+    pub fn identity(&self) -> usize {
+        std::sync::Arc::as_ptr(&self.0) as *const () as usize
+    }
+
     fn state(&self) -> tidb_goruntime::sync::MutexGuard<'_, State> {
         self.0
             .lock()

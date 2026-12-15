@@ -372,6 +372,47 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &mut self.statement_var_cache
     }
 
+    fn statement_session_handles(&self) -> std::sync::Arc<tidb_sessionctx::StmtSessionHandles> {
+        fn addr<T: ?Sized>(handle: &std::sync::Arc<T>) -> usize {
+            std::sync::Arc::as_ptr(handle) as *const () as usize
+        }
+        // Go's restricted executor reads the session's current values of the
+        // variables it inherits: refreshed at every statement.
+        let _ = self.restricted_sql_issuer();
+        let key = [
+            self.restricted_sql_executor_identity(),
+            addr(&self.statement_handles.ddl_owner_info),
+            self.min_safe_ts_provider.as_ref().map_or(0, addr),
+            addr(&self.executor_first_run_breakpoint),
+            addr(&self.telemetry_info),
+            self.vars.global_sysvars_identity(),
+            self.advisory_locks.identity(),
+            addr(&self.statement_handles.related_table_ids_recorder),
+            addr(&self.vars.rng),
+            addr(&self.builtin_function_usage),
+            addr(&self.published_last_insert_id),
+            addr(&self.retry_auto_ids),
+            addr(&self.row_id_shards),
+            addr(&self.planned_apply),
+            self.phase_durations.identity(),
+            addr(&self.sql_cpu_usages),
+            addr(&self.statement_plan_cache_unqualified),
+            self.statement_kv_context.identity(),
+            addr(&self.stats_handle),
+            addr(&self.sequence_last_values),
+            addr(&self.regions),
+        ];
+        let mut cached = self.statement_handles.session_handles.borrow_mut();
+        if let Some((built_from, handles)) = &*cached {
+            if *built_from == key {
+                return std::sync::Arc::clone(handles);
+            }
+        }
+        let handles = std::sync::Arc::new(tidb_executor::stmt_ctx_build::build_statement_session_handles(self));
+        *cached = Some((key, std::sync::Arc::clone(&handles)));
+        handles
+    }
+
     fn current_db_shared(&self) -> Option<std::sync::Arc<str>> {
         let db = &self.vars.current_db;
         if db.is_empty() {

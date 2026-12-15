@@ -402,6 +402,12 @@ impl StatementKvContext {
 pub struct StatementKvContextCell(std::sync::Arc<tidb_goruntime::sync::Mutex<StatementKvContext>>);
 
 impl StatementKvContextCell {
+    /// The address of the shared state: equal for two handles on one state.
+    #[must_use]
+    pub fn identity(&self) -> usize {
+        std::sync::Arc::as_ptr(&self.0) as *const () as usize
+    }
+
     /// Installs the values of the statement that now runs.
     pub fn publish(&self, context: StatementKvContext) {
         *self

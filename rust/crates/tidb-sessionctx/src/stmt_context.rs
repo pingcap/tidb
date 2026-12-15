@@ -1328,6 +1328,9 @@ impl StmtCtxShared {
 /// such as MPP identity is shared across contexts for the same statement;
 /// effects not supplied here are initialized by the context constructor.
 pub struct StmtContextSessionState {
+    /// The session-lifetime cells and callbacks every statement context of
+    /// the session shares ([`StmtSessionHandles`]).
+    pub handles: Arc<StmtSessionHandles>,
     /// The current statement's MPP owner, also retained across execution retries.
     pub mpp_query_info: Arc<tidb_kv::mpp_query::MppQueryInfo>,
     /// Current domain/server-info identity used when building MPP executors.
@@ -1336,16 +1339,10 @@ pub struct StmtContextSessionState {
     pub tiflash_compute_dispatch_policy: Arc<str>,
     /// Whether TiFlash errors may fall back to TiKV, disabling MPP recovery.
     pub allow_tiflash_fallback: bool,
-    /// Session advisory-lock ownership.
-    pub advisory_locks: crate::advisory_lock_state::AdvisoryLockSession,
-    /// Statement-attempt executor-first-run latch.
-    pub before_executor_first_run: Arc<AtomicBool>,
     /// Go `StmtCtx.RunawayChecker`, derived once the statement is planned.
     pub runaway: Arc<StatementRunaway>,
     /// Session's executor breakpoint callback.
     pub breakpoint_notify_func: Option<Arc<dyn Fn(String) + Send + Sync + 'static>>,
-    /// Statement publication cell retained by the session.
-    pub last_insert_id: Arc<Mutex<Option<u64>>>,
     /// Live transaction timestamp authority.
     pub current_tso: CurrentTso,
     /// The current transaction's (or, in autocommit, current statement's)
@@ -1360,20 +1357,10 @@ pub struct StmtContextSessionState {
     /// Go `sctx.Txn()`: the store every table of the session reads and
     /// writes through. `None` for a statement no session runs.
     pub txn_store: Option<Box<dyn tidb_kv::storage::TableStorage>>,
-    /// Retry ID history retained across attempts.
-    pub retry_auto_ids: Arc<Mutex<RetryAutoIds>>,
-    /// Session row-ID shard generator.
-    pub row_id_shards: Arc<Mutex<RowIdShardGenerator>>,
-    /// Session's statement-plan Apply publication cell.
-    pub planned_apply: Arc<AtomicBool>,
     /// The statement's [`StmtCtxShared`].
     pub shared: Arc<StmtCtxShared>,
-    /// The session's cell for Go `ExecStmt.Ti`.
-    pub telemetry_info: Arc<Mutex<crate::telemetry_info::TelemetryInfo>>,
     /// Current catalog sequence snapshot; `None` reaches no sequence.
     pub sequences: Option<Arc<dyn SequenceSchema>>,
-    /// Go `SessionVars.SequenceState`: the session's per-sequence `LASTVAL`.
-    pub sequence_state: SequenceState,
     /// Resolved statement resource group.
     pub resource_group_name: Arc<str>,
     /// Captured storage-engine policy.
@@ -1414,60 +1401,35 @@ pub struct StmtContextSessionState {
     /// statement locks nothing (no metadata-lock gate, or Go's autocommit
     /// read-only exemption).
     pub mdl_related_table: Option<MdlRelatedTableRecorder>,
-    /// Go `StmtCtx.RelatedTableIDs` as the planner fills it: every table,
-    /// view and sequence it resolves (`tryLockMDLAndUpdateSchemaIfNecessary`'s
-    /// deferred record); `None` records nothing.
-    pub related_table_ids: Option<MdlRelatedTableRecorder>,
-    /// Go `sessionexpr`'s SQL-executor property (`SQLExecutorPropProvider`):
-    /// the session's restricted SQL executor, which `TIDB_DECODE_SQL_DIGESTS`
-    /// runs its summary queries through; `None` is a context with no session
-    /// to run them.
-    pub sql_executor: Option<Arc<dyn tidb_expropt::SqlExecutor>>,
-    /// Go `sessionexpr`'s DDL-owner property (`DDLOwnerInfoProvider`):
-    /// whether this node is the DDL owner; `None` is a context with no node.
-    pub ddl_owner_info: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// Go `session.PrepareTSFuture`'s session half; `None` is a context with
     /// no session transaction.
     pub session_txn_future: Option<Arc<dyn SessionTxnFuture>>,
-    /// Go `kv.Storage.GetMinSafeTS`, which `GetStmtMinSafeTime` asks of the
-    /// session's store; `None` is a context with no store.
-    pub min_safe_ts_provider: Option<MinSafeTsProvider>,
     /// Go `TableLockReadContext`: the table locks this session holds, which
     /// a foreign-key cascade's `CheckTableLock` reads; `None` with table
     /// locks disabled (`enable-table-lock`).
     pub locked_tables: Option<LockedTables>,
     /// Complete typed SQL mode used by DDL.
     pub ddl_sql_mode: i64,
-    /// The session's store's regions (Go `sctx.GetStore()` as
-    /// `kv.SplittableStore` and `helper.Storage`'s region cache).
-    pub regions: Arc<dyn tidb_kv::region_map::RegionStore>,
 }
 
 impl Default for StmtContextSessionState {
     fn default() -> Self {
         Self {
+            handles: Arc::default(),
             mpp_query_info: Arc::default(),
             mpp_server_id: 0,
             tiflash_compute_dispatch_policy: "consistent_hash".into(),
             allow_tiflash_fallback: false,
-            advisory_locks: Default::default(),
-            before_executor_first_run: Arc::default(),
             runaway: Arc::default(),
             breakpoint_notify_func: None,
-            last_insert_id: Arc::default(),
             current_tso: CurrentTso::default(),
             staged_writes: Arc::default(),
             txn_temporary_tables: Arc::default(),
             txn_cached_tables: Arc::default(),
             temporary_table_data: None,
             txn_store: None,
-            retry_auto_ids: Arc::default(),
-            row_id_shards: Arc::default(),
-            planned_apply: Arc::default(),
             shared: Arc::default(),
-            telemetry_info: Arc::default(),
             sequences: None,
-            sequence_state: Arc::default(),
             resource_group_name: "default".to_owned().into(),
             isolation_read_engines: "tikv,tiflash,tidb".to_owned().into(),
             select_limit: u64::MAX,
@@ -1481,16 +1443,128 @@ impl Default for StmtContextSessionState {
             view_definer_privilege: None,
             session_privilege: None,
             mdl_related_table: None,
-            related_table_ids: None,
-            sql_executor: None,
-            ddl_owner_info: None,
             session_txn_future: None,
-            min_safe_ts_provider: None,
             locked_tables: None,
             ddl_sql_mode: tidb_mysql::get_sql_mode(tidb_mysql::DefaultSQLMode)
                 .map_or(0, |mode| mode.0),
-            // A context with no store behind it: one in-process region map.
-            regions: Arc::new(tidb_kv::region_map::LocalRegionStore::default()),
+        }
+    }
+}
+
+/// The session-lifetime cells and callbacks a statement context reaches:
+/// Go's `StmtCtx` reaches them through its session, so the session builds
+/// this once and every statement context shares it -- one reference per
+/// statement instead of one per handle. The session rebuilds it when it
+/// replaces one of the handles; it never changes one in place.
+#[derive(Clone)]
+pub struct StmtSessionHandles {
+    /// Go `sessionexpr`'s SQL-executor property (`SQLExecutorPropProvider`):
+    /// the session's restricted SQL executor, which `TIDB_DECODE_SQL_DIGESTS`
+    /// runs its summary queries through; `None` is a context with no session
+    /// to run them.
+    pub sql_executor: Option<Arc<dyn tidb_expropt::SqlExecutor>>,
+    /// Go `sessionexpr`'s DDL-owner property (`DDLOwnerInfoProvider`):
+    /// whether this node is the DDL owner; `None` is a context with no node.
+    pub ddl_owner_info: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// Go `kv.Storage.GetMinSafeTS`, which `GetStmtMinSafeTime` asks of the
+    /// session's store; `None` is a context with no store.
+    pub min_safe_ts_provider: Option<MinSafeTsProvider>,
+    /// Shared by every rebuilt executor of one statement attempt. Go emits
+    /// `beforeExecutorFirstRun` only for the initial executor; pessimistic
+    /// lock retries use their separate after-retry breakpoint.
+    pub before_executor_first_run: Arc<AtomicBool>,
+    /// Go `ExecStmt.Ti`, which the executor builder writes.
+    pub telemetry_info: Arc<Mutex<crate::telemetry_info::TelemetryInfo>>,
+    /// Go `SessionVars.GlobalVarsAccessor`, consulted by the expression
+    /// builtins that need live GLOBAL state.
+    pub global_sysvars: Option<Arc<dyn GlobalSysvarAccessor>>,
+    /// Go session advisory-lock map and its shared physical lock authority.
+    pub advisory_locks: crate::advisory_lock_state::AdvisoryLockSession,
+    /// Go `StmtCtx.RelatedTableIDs` as the planner fills it: every table,
+    /// view and sequence it resolves (`tryLockMDLAndUpdateSchemaIfNecessary`'s
+    /// deferred record); `None` records nothing.
+    pub related_table_ids: Option<MdlRelatedTableRecorder>,
+    /// Go `SessionVars.Rng`: the SESSION-scoped generator unseeded `RAND()`
+    /// advances, shared across every statement of one session. `None` is a
+    /// context with no session behind it (a test, a DEFAULT expression
+    /// folded at DDL time), where `RAND()` is unsupported rather than wrong.
+    pub rand_session: Option<Arc<MysqlRng>>,
+    /// Go `session.BuiltinFunctionUsageInc`, lent by the session that owns
+    /// the counts. `None` is a context with no session behind it.
+    pub builtin_function_usage_inc: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    /// Go `StatementContext.LastInsertID`/`LastInsertIDSet`: the id this
+    /// statement publishes as `LAST_INSERT_ID()`.
+    ///
+    /// It rides the context rather than the statement's return value because
+    /// Go publishes it the moment a row is ACCEPTED for insertion -- long
+    /// before a deferred unique-key check can fail the statement -- so a
+    /// statement that ends in an error still publishes. Returning it would
+    /// make the failing case unreachable and force a second, error-shaped
+    /// channel for exactly that case.
+    pub last_insert_id: Arc<Mutex<Option<u64>>>,
+    /// The ids a previous attempt at this same statement already assigned; see
+    /// [`RetryAutoIds`]. It is a session-lived handle rather than statement
+    /// state because the retry loop that rewinds it sits ABOVE the statement:
+    /// each attempt builds its own context, and the ids are the one thing that
+    /// must cross between them. Timestamps must not -- a replay re-reads at a
+    /// new one, which is what keeps the lost update closed.
+    pub retry_auto_ids: Arc<Mutex<RetryAutoIds>>,
+    pub row_id_shards: Arc<Mutex<RowIdShardGenerator>>,
+    /// Whether planning this statement built an Apply -- Go
+    /// `isPhysicalPlanCacheable`'s `*physicalop.PhysicalApply` arm, which
+    /// refuses to cache any plan containing one. A channel because the
+    /// prepared-statement layer that reads it is outside the driver that
+    /// knows.
+    pub planned_apply: Arc<AtomicBool>,
+    /// Go `SessionVars.RewritePhaseInfo` / `DurationOptimizer`: the
+    /// session's planning-phase clocks, which this statement's planner sets.
+    pub phase_durations: tidb_variable::phase_durations::SessionPhaseDurations,
+    /// Go `SessionVars.SQLCPUUsages`, which point readers charge their TiKV
+    /// process time to.
+    pub sql_cpu_usages: Option<Arc<tidb_ppcpuusage::SqlCpuUsages>>,
+    /// Go `PlanCacheTracker.planCacheUnqualified` as the statement's summary
+    /// reads it (`StmtCtx.PlanCacheUnqualified()`): the reason the first
+    /// plan-cache refusal of the statement recorded, shared by every context
+    /// the statement plans with.
+    pub plan_cache_unqualified: Option<Arc<Mutex<String>>>,
+    /// Go's statement ctx `RUDetails` and `StmtCtx.GetResourceGroupTagger`,
+    /// as the session publishes them for the statement that runs.
+    pub statement_kv_context: Option<tidb_kv::StatementKvContextCell>,
+    /// Go `domain.GetDomain(sctx).StatsHandle()`: the domain's statistics
+    /// handle this statement plans from, held as Go holds the domain on the
+    /// session (an `any` value); the executor's `StatsStmtCtx` reads it.
+    pub stats_handle: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    /// Go `SessionVars.SequenceState`: the session's per-sequence `LASTVAL`.
+    pub sequence_state: SequenceState,
+    /// The session's store's regions (Go `sctx.GetStore()` as
+    /// `kv.SplittableStore` and `helper.Storage`'s region cache).
+    pub regions: tidb_kv::region_map::StoreRegions,
+}
+
+impl Default for StmtSessionHandles {
+    fn default() -> Self {
+        Self {
+            sql_executor: None,
+            ddl_owner_info: None,
+            min_safe_ts_provider: None,
+            before_executor_first_run: Arc::default(),
+            telemetry_info: Arc::default(),
+            global_sysvars: None,
+            advisory_locks: Default::default(),
+            related_table_ids: None,
+            rand_session: None,
+            builtin_function_usage_inc: None,
+            last_insert_id: Arc::default(),
+            retry_auto_ids: Arc::default(),
+            row_id_shards: Arc::default(),
+            planned_apply: Arc::default(),
+            phase_durations: Default::default(),
+            sql_cpu_usages: None,
+            plan_cache_unqualified: None,
+            statement_kv_context: None,
+            stats_handle: None,
+            sequence_state: Arc::default(),
+            regions: tidb_kv::region_map::StoreRegions(Arc::new(tidb_kv::region_map::LocalRegionStore::default())),
         }
     }
 }
@@ -1770,11 +1844,11 @@ impl tidb_sessionexpr::PropSessionContext for StmtContext {
     }
 
     fn get_store(&self) -> Arc<dyn tidb_expropt::KvStorage> {
-        Arc::new(SessionKvStorage(Arc::clone(&self.regions.0), self.min_safe_ts_provider.clone()))
+        Arc::new(SessionKvStorage(Arc::clone(&self.handles.regions.0), self.handles.min_safe_ts_provider.clone()))
     }
 
     fn is_ddl_owner(&self) -> bool {
-        self.ddl_owner_info.as_ref().is_some_and(|is_owner| is_owner())
+        self.handles.ddl_owner_info.as_ref().is_some_and(|is_owner| is_owner())
     }
 
     fn get_info_schema(&self) -> Arc<dyn tidb_infoschema_context::MetaOnlyInfoSchema + Send + Sync> {
@@ -1786,11 +1860,11 @@ impl tidb_sessionexpr::PropSessionContext for StmtContext {
     }
 
     fn get_restricted_sql_executor(&self) -> Arc<dyn tidb_expropt::SqlExecutor> {
-        Arc::clone(self.sql_executor.as_ref().expect("has_optional_prop checked the SQL executor"))
+        Arc::clone(self.handles.sql_executor.as_ref().expect("has_optional_prop checked the SQL executor"))
     }
 
     fn get_advisory_lock_context(&self) -> Arc<dyn tidb_expropt::AdvisoryLockContext> {
-        Arc::new(StmtAdvisoryLocks(self.advisory_locks.clone()))
+        Arc::new(StmtAdvisoryLocks(self.handles.advisory_locks.clone()))
     }
 
     fn get_privilege_manager(&self) -> Option<Arc<dyn tidb_sessionexpr::PrivilegeManager>> {
@@ -1822,8 +1896,8 @@ impl tidb_sessionexpr::PropSessionContext for StmtContext {
     fn has_optional_prop(&self, key: tidb_exprctx::OptionalEvalPropKey) -> bool {
         match key {
             tidb_exprctx::OptionalEvalPropKey::InfoSchema => self.latest_info_schema.is_some(),
-            tidb_exprctx::OptionalEvalPropKey::SqlExecutor => self.sql_executor.is_some(),
-            tidb_exprctx::OptionalEvalPropKey::DdlOwnerInfo => self.ddl_owner_info.is_some(),
+            tidb_exprctx::OptionalEvalPropKey::SqlExecutor => self.handles.sql_executor.is_some(),
+            tidb_exprctx::OptionalEvalPropKey::DdlOwnerInfo => self.handles.ddl_owner_info.is_some(),
             _ => true,
         }
     }
@@ -1985,16 +2059,12 @@ impl SessionTableLocks {
 #[doc(hidden)]
 #[derive(Clone, Default)]
 pub struct StmtContextData {
-    /// See [`StmtContextSessionState::sql_executor`]: Go
-    /// `GetRestrictedSQLExecutor`, which `sessionexpr`'s property reads.
-    sql_executor: Option<Arc<dyn tidb_expropt::SqlExecutor>>,
-    /// See [`StmtContextSessionState::ddl_owner_info`]: Go `IsDDLOwner`.
-    ddl_owner_info: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
-    /// See [`StmtContextSessionState::session_txn_future`].
+    /// The session-lifetime cells and callbacks, shared with the session
+    /// ([`StmtSessionHandles`]).
+    handles: Arc<StmtSessionHandles>,
+    /// Go `session.PrepareTSFuture`'s session half; `None` is a context with
+    /// no session transaction.
     session_txn_future: Option<Arc<dyn SessionTxnFuture>>,
-    /// See [`StmtContextSessionState::min_safe_ts_provider`]: the store's Go
-    /// `GetMinSafeTS`.
-    min_safe_ts_provider: Option<MinSafeTsProvider>,
     mpp_query_info: Arc<tidb_kv::mpp_query::MppQueryInfo>,
     mpp_server_id: u64,
     tiflash_compute_dispatch_policy: Arc<str>,
@@ -2052,10 +2122,6 @@ pub struct StmtContextData {
     cop_eval_depth: Arc<AtomicU32>,
     /// Go `StatementContext.UsedStatsInfo`, keyed by physical table ID.
     used_stats_info: Arc<Mutex<BTreeMap<i64, tidb_stmtctx::used_stats::SharedUsedStatsInfo>>>,
-    /// Shared by every rebuilt executor of one statement attempt. Go emits
-    /// `beforeExecutorFirstRun` only for the initial executor; pessimistic
-    /// lock retries use their separate after-retry breakpoint.
-    before_executor_first_run: Arc<AtomicBool>,
     /// Go `StmtCtx.RunawayChecker` and the group its `BeforeExecutor`
     /// switched the statement to.
     runaway: Arc<StatementRunaway>,
@@ -2066,8 +2132,6 @@ pub struct StmtContextData {
     index_force: Arc<AtomicBool>,
     /// Go `StatementContext`'s mutable per-statement part.
     shared: Arc<StmtCtxShared>,
-    /// Go `ExecStmt.Ti`, which the executor builder writes.
-    telemetry_info: Arc<Mutex<crate::telemetry_info::TelemetryInfo>>,
     /// The exact Go `func(string)` value copied from the session context.
     breakpoint_notify_func: Option<Arc<dyn Fn(String) + Send + Sync + 'static>>,
     division_by_zero: ErrorLevel,
@@ -2106,15 +2170,10 @@ pub struct StmtContextData {
     login_user: Option<Arc<str>>,
     /// Go `tablelock.TableLockContext` of the session running the statement.
     table_lock_context: Option<SessionTableLocks>,
-    /// Go `SessionVars.GlobalVarsAccessor`, consulted by the expression
-    /// builtins that need live GLOBAL state.
-    global_sysvars: Option<Arc<dyn GlobalSysvarAccessor>>,
     /// Go `SessionVars.ActiveRoles`; `CURRENT_ROLE()` renders this only when
     /// the builtin is evaluated.
     active_roles: Option<Arc<Vec<(String, String)>>>,
     connection_id: Option<u64>,
-    /// Go session advisory-lock map and its shared physical lock authority.
-    advisory_locks: crate::advisory_lock_state::AdvisoryLockSession,
     selected_lock_keys: Option<crate::select_lock::SelectedLockKeys>,
     /// Go `StmtCtx.StmtNowTsCacheKey`: absent when there is no session clock,
     /// otherwise initialized once when an expression first reads `NOW()`.
@@ -2169,7 +2228,9 @@ pub struct StmtContextData {
     tiflash_engine_removed_due_to_strict_sql_mode: bool,
     /// Go `SessionVars.SelectLimit`; `u64::MAX` is the unlimited sentinel.
     select_limit: u64,
-    /// See [`StmtContextSessionState::point_plan_val`].
+    /// Go `sctx.Value(plannercore.PointPlanKey)`: the point plan a
+    /// multi-statement query's prefetch built for this statement, which the
+    /// planner's `TryFastPlan` step takes instead of trying again.
     point_plan_val: Option<Arc<dyn std::any::Any + Send + Sync>>,
     /// Go `BuildContext.GetCharsetInfo`: the statement snapshot of
     /// `@@character_set_connection` and `@@collation_connection`.
@@ -2178,15 +2239,24 @@ pub struct StmtContextData {
     /// Go `SessionVars.DefaultCollationForUTF8MB4`: the collation a
     /// `_utf8mb4'...'` literal takes (`adjustUTF8MB4Collation`).
     default_collation_for_utf8mb4: Arc<str>,
-    /// See [`StmtContextSessionState::dynamic_privilege`].
+    /// The session's dynamic-privilege answer (Go's `PrivilegeChecker`
+    /// property); `None` is an unrestricted session.
     dynamic_privilege: Option<DynamicPrivilegeCheck>,
-    /// See [`StmtContextSessionState::schema_read_only_write`].
+    /// Go `privilege.HasExplicitReplicaWriterAdmin` (`None` asked) and
+    /// `privilege.CanWriteReadOnlySchema` (`Some(database)`) for this
+    /// session (bf712cf67f6); `None` answers false to both.
     schema_read_only_write: Option<SchemaReadOnlyWriteCheck>,
-    /// See [`StmtContextSessionState::sequence_read_only_check`].
+    /// Go `sequenceOperator.checkReadOnly`'s refusal (bf712cf67f6): the
+    /// latest schema's read-only flag for a sequence's database, unless the
+    /// session may write it.
     sequence_read_only_check: Option<SequenceReadOnlyCheck>,
-    /// See [`StmtContextSessionState::view_definer_privilege`].
+    /// Go `RequestVerificationWithUser`, which the planner asks for a
+    /// `SQL SECURITY DEFINER` view's definer; `None` is a session that
+    /// enforces no privileges.
     view_definer_privilege: Option<ViewDefinerPrivilegeCheck>,
-    /// See [`StmtContextSessionState::session_privilege`].
+    /// Go `RequestVerification(activeRoles, ...)`, which the planner asks for
+    /// the session's own account while it expands a view under EXPLAIN;
+    /// `None` is a session that enforces no privileges.
     session_privilege: Option<SessionPrivilegeCheck>,
     /// Go `privilege.GetPrivilegeManager(sctx)` as `planner.optimize`'s
     /// `CheckPrivilege` reaches it after `PlanBuilder.Build`: the executor's
@@ -2196,14 +2266,17 @@ pub struct StmtContextData {
     /// is a statement whose plan checks nothing (internal SQL, a cached
     /// plan's statement, which checks what PREPARE kept).
     plan_privilege_check: Option<Arc<dyn std::any::Any + Send + Sync>>,
-    /// See [`StmtContextSessionState::mdl_related_table`].
+    /// Go `SessionVars.GetRelatedTableForMDL()` as the planner fills it for
+    /// this statement (`tryLockMDLAndUpdateSchemaIfNecessary`); `None` when the
+    /// statement locks nothing (no metadata-lock gate, or Go's autocommit
+    /// read-only exemption).
     mdl_related_table: Option<MdlRelatedTableRecorder>,
-    /// See [`StmtContextSessionState::related_table_ids`].
-    related_table_ids: Option<MdlRelatedTableRecorder>,
     /// Go `StatementContext.GetOrStoreStmtCache(StmtSafeTSCacheKey, ...)`: the min
     /// SafeTS the statement's first `GetStmtMinSafeTime` read.
     stmt_safe_ts: Arc<std::sync::OnceLock<u64>>,
-    /// See [`StmtContextSessionState::locked_tables`].
+    /// Go `TableLockReadContext`: the table locks this session holds, which
+    /// a foreign-key cascade's `CheckTableLock` reads; `None` with table
+    /// locks disabled (`enable-table-lock`).
     locked_tables: Option<LockedTables>,
     /// What Go's `core.CheckTableMode` finds for the statement this context
     /// plans: the first table its resolve context names that is not in
@@ -2214,14 +2287,6 @@ pub struct StmtContextData {
     protected_table_mode: Option<(String, tidb_model::TableMode)>,
     /// Go expression BuildContext.NewCollationEnabled, captured for this task.
     new_collation_enabled: bool,
-    /// Go `SessionVars.Rng`: the SESSION-scoped generator unseeded `RAND()`
-    /// advances, shared across every statement of one session. `None` is a
-    /// context with no session behind it (a test, a DEFAULT expression
-    /// folded at DDL time), where `RAND()` is unsupported rather than wrong.
-    rand_session: Option<Arc<MysqlRng>>,
-    /// Go `session.BuiltinFunctionUsageInc`, lent by the session that owns
-    /// the counts. `None` is a context with no session behind it.
-    builtin_function_usage_inc: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     /// Go `SessionVars.userVars`: the session's user variables, keyed
     /// lowercased. The SESSION owns the map and lends it here, because `@x :=
     /// expr` writes it MID-STATEMENT, once per row, and a later select-list
@@ -2250,16 +2315,6 @@ pub struct StmtContextData {
     /// builds a new `builtinFunc` per plan) and advanced once per row by the
     /// evaluator, keyed by the call site's stable identity.
     rand_seeded: Arc<Mutex<HashMap<usize, MysqlRng>>>,
-    /// Go `StatementContext.LastInsertID`/`LastInsertIDSet`: the id this
-    /// statement publishes as `LAST_INSERT_ID()`.
-    ///
-    /// It rides the context rather than the statement's return value because
-    /// Go publishes it the moment a row is ACCEPTED for insertion -- long
-    /// before a deferred unique-key check can fail the statement -- so a
-    /// statement that ends in an error still publishes. Returning it would
-    /// make the failing case unreachable and force a second, error-shaped
-    /// channel for exactly that case.
-    last_insert_id: Arc<Mutex<Option<u64>>>,
     /// Go `StmtCtx.PrevLastInsertID`: what the PRECEDING statement published,
     /// which is the value `LAST_INSERT_ID()` and `@@last_insert_id` report.
     /// It is a plain copy rather than a handle because a statement cannot
@@ -2302,14 +2357,6 @@ pub struct StmtContextData {
     /// Go `StmtCtx.InsertID`: the explicit value a row gave the
     /// `AUTO_INCREMENT` column, which the OK packet falls back to.
     given_insert_id: Arc<AtomicU64>,
-    /// The ids a previous attempt at this same statement already assigned; see
-    /// [`RetryAutoIds`]. It is a session-lived handle rather than statement
-    /// state because the retry loop that rewinds it sits ABOVE the statement:
-    /// each attempt builds its own context, and the ids are the one thing that
-    /// must cross between them. Timestamps must not -- a replay re-reads at a
-    /// new one, which is what keeps the lost update closed.
-    retry_auto_ids: Arc<Mutex<RetryAutoIds>>,
-    row_id_shards: Arc<Mutex<RowIdShardGenerator>>,
     /// Go `StmtCtx.ReservedRowIDAlloc`: this statement's reserved row ids.
     reserved_row_id_alloc: Arc<Mutex<tidb_stmtctx::ReservedRowIdAlloc>>,
     /// Go `table.getIncrementAndOffset`'s inputs: `@@auto_increment_increment`
@@ -2581,12 +2628,6 @@ pub struct StmtContextData {
     /// Go `StmtCtx.NoIndexMergeHint`: `NO_INDEX_MERGE()` forbids IndexMerge
     /// paths even when a `USE_INDEX_MERGE` hint names them.
     no_index_merge_hint: bool,
-    /// Whether planning this statement built an Apply -- Go
-    /// `isPhysicalPlanCacheable`'s `*physicalop.PhysicalApply` arm, which
-    /// refuses to cache any plan containing one. A channel because the
-    /// prepared-statement layer that reads it is outside the driver that
-    /// knows.
-    planned_apply: Arc<AtomicBool>,
     /// Whether the published process info renders `BriefBinaryPlan`. Go
     /// drops the plan detail for a binary-protocol EXECUTE (`executeStmtImpl`,
     /// `pkg/session/session.go`: "for exec-stmt on bin-protocol, ignore the
@@ -2599,17 +2640,6 @@ pub struct StmtContextData {
     /// copied onto each hit (`stmtCtx.SetPlanDigest`).
     cached_plan_digest: Option<Arc<std::sync::OnceLock<(String, String)>>>,
     statement_phase_observer: Option<Arc<dyn Fn(StatementPhase) + Send + Sync>>,
-    /// Go `SessionVars.RewritePhaseInfo` / `DurationOptimizer`: the
-    /// session's planning-phase clocks, which this statement's planner sets.
-    phase_durations: tidb_variable::phase_durations::SessionPhaseDurations,
-    /// Go `SessionVars.SQLCPUUsages`, which point readers charge their TiKV
-    /// process time to.
-    sql_cpu_usages: Option<Arc<tidb_ppcpuusage::SqlCpuUsages>>,
-    /// Go `PlanCacheTracker.planCacheUnqualified` as the statement's summary
-    /// reads it (`StmtCtx.PlanCacheUnqualified()`): the reason the first
-    /// plan-cache refusal of the statement recorded, shared by every context
-    /// the statement plans with.
-    plan_cache_unqualified: Option<Arc<Mutex<String>>>,
     /// Go `executorStats.RegisterSQLAndPlanInExecForTopProfiling` for this
     /// statement: registers its SQL and plan with Top SQL once, when Top
     /// profiling is on as an executor runs.
@@ -2624,9 +2654,6 @@ pub struct StmtContextData {
     /// Go `KvExecCounter.RPCInterceptor()`, built once per statement so every
     /// request the statement configures runs the same interceptor.
     rpc_interceptor: tidb_kv::RpcInterceptorOption,
-    /// Go's statement ctx `RUDetails` and `StmtCtx.GetResourceGroupTagger`,
-    /// as the session publishes them for the statement that runs.
-    statement_kv_context: Option<tidb_kv::StatementKvContextCell>,
     keys_read: KeysReadBudget,
     /// Go `StmtCtx.ExecDetails`/`RuntimeStatsColl` as the consumer of every
     /// coprocessor response this statement reads; `None` unless the
@@ -2641,10 +2668,6 @@ pub struct StmtContextData {
     /// consults it short-circuits on empty, so the ordinary path pays
     /// nothing.
     expr_pushdown_blacklist: std::sync::Arc<std::collections::HashMap<String, u32>>,
-    /// Go `domain.GetDomain(sctx).StatsHandle()`: the domain's statistics
-    /// handle this statement plans from, held as Go holds the domain on the
-    /// session (an `any` value); the executor's `StatsStmtCtx` reads it.
-    stats_handle: Option<Arc<dyn std::any::Any + Send + Sync>>,
     /// Go `plannercore.DefaultDisabledLogicalRulesList`, published by `ADMIN
     /// RELOAD OPT_RULE_BLACKLIST` and read by `isLogicalRuleDisabled`.
     disabled_logical_rules: std::sync::Arc<std::collections::HashSet<String>>,
@@ -2670,8 +2693,6 @@ pub struct StmtContextData {
     /// catalog holds. That is what keeps a `NEXTVAL` from being undone by a
     /// rollback or by a staged catalog swap.
     sequences: Option<Arc<dyn SequenceSchema>>,
-    /// See [`StmtContextSessionState::sequence_state`].
-    sequence_state: SequenceState,
     /// Go `SessionVars.MemTracker` + `StmtCtx.MemTracker`: this statement's
     /// memory budget, which `tidb_mem_quota_query` is the limit of.
     ///
@@ -2689,8 +2710,6 @@ pub struct StmtContextData {
     /// client's character set. The default (utf8mb4) is right for text this
     /// tier wrote itself, which Go parses without the client's settings.
     parser_config: tidb_parser::ParserConfig,
-    /// See [`StmtContextSessionState::regions`].
-    regions: tidb_kv::region_map::StoreRegions,
     /// Go `SessionVars.SQLMode`, the one source of every mode bit this
     /// statement reads: the zero-date and invalid-date modes, strictness,
     /// `ONLY_FULL_GROUP_BY`, `NO_UNSIGNED_SUBTRACTION`,
@@ -3042,14 +3061,10 @@ impl StmtContextData {
         self.shared = empty_stmt_ctx_shared();
         self.runaway = empty_statement_runaway();
         self.mpp_query_info = empty_mpp_query_info();
-        self.sql_executor = None;
-        self.ddl_owner_info = None;
         self.session_txn_future = None;
-        self.min_safe_ts_provider = None;
         self.breakpoint_notify_func = None;
         self.connection_info = None;
         self.table_lock_context = None;
-        self.global_sysvars = None;
         self.active_roles = None;
         self.selected_lock_keys = None;
         self.statement_clock = None;
@@ -3061,11 +3076,8 @@ impl StmtContextData {
         self.session_privilege = None;
         self.plan_privilege_check = None;
         self.mdl_related_table = None;
-        self.related_table_ids = None;
         self.locked_tables = None;
         self.protected_table_mode = None;
-        self.rand_session = None;
-        self.builtin_function_usage_inc = None;
         self.user_vars = None;
         self.prepared_params = None;
         self.temporary_table_data = None;
@@ -3080,12 +3092,8 @@ impl StmtContextData {
         self.optimizer_cost_env = None;
         self.cached_plan_digest = None;
         self.statement_phase_observer = None;
-        self.sql_cpu_usages = None;
-        self.plan_cache_unqualified = None;
         self.top_profiling_registration = None;
-        self.statement_kv_context = None;
         self.cop_response_sink = None;
-        self.stats_handle = None;
         self.sequences = None;
         self.column_stats_usage = None;
         self.index_usage_collector = None;
@@ -3971,7 +3979,7 @@ context_configuration! {
         mut self,
         context: Option<tidb_kv::StatementKvContextCell>,
     ) -> Self {
-        self.statement_kv_context = context;
+        Arc::make_mut(&mut self.handles).statement_kv_context = context;
         self
     }
 
@@ -4032,7 +4040,7 @@ context_configuration! {
         mut self,
         durations: tidb_variable::phase_durations::SessionPhaseDurations,
     ) -> Self {
-        self.phase_durations = durations;
+        Arc::make_mut(&mut self.handles).phase_durations = durations;
         self
     }
 
@@ -4055,7 +4063,7 @@ context_configuration! {
     /// Shares the statement's plan-cache-unqualified reason cell.
     #[must_use]
     pub fn with_plan_cache_unqualified(mut self, cell: Option<Arc<Mutex<String>>>) -> Self {
-        self.plan_cache_unqualified = cell;
+        Arc::make_mut(&mut self.handles).plan_cache_unqualified = cell;
         self
     }
 
@@ -4065,7 +4073,7 @@ context_configuration! {
         mut self,
         usages: Option<Arc<tidb_ppcpuusage::SqlCpuUsages>>,
     ) -> Self {
-        self.sql_cpu_usages = usages;
+        Arc::make_mut(&mut self.handles).sql_cpu_usages = usages;
         self
     }
 
@@ -4073,7 +4081,7 @@ context_configuration! {
     /// `StatsStmtCtx::with_stats_handle`).
     #[must_use]
     pub fn with_stats_handle_any(mut self, handle: Arc<dyn std::any::Any + Send + Sync>) -> Self {
-        self.stats_handle = Some(handle);
+        Arc::make_mut(&mut self.handles).stats_handle = Some(handle);
         self
     }
 
@@ -4403,7 +4411,7 @@ context_configuration! {
     /// Attaches the live GLOBAL-variable reader used by expression builtins.
     #[must_use]
     pub fn with_global_sysvar_accessor(mut self, accessor: Arc<dyn GlobalSysvarAccessor>) -> Self {
-        self.global_sysvars = Some(accessor);
+        Arc::make_mut(&mut self.handles).global_sysvars = Some(accessor);
         self
     }
 
@@ -4429,7 +4437,7 @@ context_configuration! {
     /// per-statement generators).
     #[must_use]
     pub fn with_rand_session(mut self, rand_session: Arc<MysqlRng>) -> Self {
-        self.rand_session = Some(rand_session);
+        Arc::make_mut(&mut self.handles).rand_session = Some(rand_session);
         self
     }
 
@@ -4439,7 +4447,7 @@ context_configuration! {
         mut self,
         builtin_function_usage_inc: Arc<dyn Fn(&str) + Send + Sync>,
     ) -> Self {
-        self.builtin_function_usage_inc = Some(builtin_function_usage_inc);
+        Arc::make_mut(&mut self.handles).builtin_function_usage_inc = Some(builtin_function_usage_inc);
         self
     }
 
@@ -4725,10 +4733,8 @@ impl StmtContext {
         session: StmtContextSessionState,
     ) -> StmtContextData {
         StmtContextData {
-            sql_executor: session.sql_executor,
-            ddl_owner_info: session.ddl_owner_info,
+            handles: session.handles,
             session_txn_future: session.session_txn_future,
-            min_safe_ts_provider: session.min_safe_ts_provider,
             mpp_query_info: session.mpp_query_info,
             mpp_server_id: session.mpp_server_id,
             tiflash_compute_dispatch_policy: session.tiflash_compute_dispatch_policy,
@@ -4749,11 +4755,9 @@ impl StmtContext {
             cop_batch_warnings: cells.cop_batch_warnings,
             cop_eval_depth: cells.cop_eval_depth,
             used_stats_info: cells.used_stats_info,
-            before_executor_first_run: session.before_executor_first_run,
             runaway: session.runaway,
             index_force: cells.index_force,
             shared: session.shared,
-            telemetry_info: Arc::clone(&session.telemetry_info),
             breakpoint_notify_func: session.breakpoint_notify_func,
             division_by_zero,
             bad_null: if strict {
@@ -4774,9 +4778,7 @@ impl StmtContext {
             active_roles: None,
             login_user: None,
             table_lock_context: None,
-            global_sysvars: None,
             connection_id: None,
-            advisory_locks: session.advisory_locks,
             selected_lock_keys: None,
             statement_clock: None,
             statement_timestamp: None,
@@ -4811,20 +4813,16 @@ impl StmtContext {
             session_privilege: session.session_privilege,
             plan_privilege_check: None,
             mdl_related_table: session.mdl_related_table,
-            related_table_ids: session.related_table_ids,
             stmt_safe_ts: cells.stmt_safe_ts,
             locked_tables: session.locked_tables,
             protected_table_mode: None,
             new_collation_enabled: tidb_datatype::new_collation_enabled(),
-            rand_session: None,
-            builtin_function_usage_inc: None,
             user_vars: None,
             prepared_params: None,
             prepared_execution: false,
             readonly_user_vars: empty_string_set(),
             current_insert_values: cells.current_insert_values,
             rand_seeded: cells.rand_seeded,
-            last_insert_id: session.last_insert_id,
             prev_last_insert_id: 0,
             prev_row_count: 0,
             last_found_rows: None,
@@ -4837,8 +4835,6 @@ impl StmtContext {
             txn_store: session.txn_store,
             for_update_store: None,
             given_insert_id: cells.given_insert_id,
-            retry_auto_ids: session.retry_auto_ids,
-            row_id_shards: session.row_id_shards,
             reserved_row_id_alloc: cells.reserved_row_id_alloc,
             auto_increment_step: (1, 1),
             allow_auto_random_explicit_insert: false,
@@ -4940,25 +4936,19 @@ impl StmtContext {
             // Go `vardef.DefTiDBEnableIndexMerge = true`.
             index_merge: true,
             no_index_merge_hint: false,
-            planned_apply: session.planned_apply,
             publish_brief_binary_plan: true,
             in_execute: false,
             cached_plan_digest: None,
             statement_phase_observer: None,
-            phase_durations: Default::default(),
-            sql_cpu_usages: None,
-            plan_cache_unqualified: None,
             top_profiling_registration: None,
             is_tiflash: cells.is_tiflash,
             fts_function_is_used: cells.fts_function_is_used,
             kv_exec_counter: Default::default(),
             rpc_interceptor: Default::default(),
-            statement_kv_context: None,
             keys_read: KeysReadBudget::default(),
             cop_response_sink: None,
             allow_write_row_id: false,
             expr_pushdown_blacklist: empty_pushdown_blacklist(),
-            stats_handle: None,
             disabled_logical_rules: empty_string_set(),
             // Go's shipped `tidb_partition_prune_mode` is `dynamic`.
             static_partition_prune: false,
@@ -4967,13 +4957,11 @@ impl StmtContext {
                 tidb_vardef::defaults::DEF_TIDB_SKIP_MISSING_PARTITION_STATS,
             noop_funcs_mode: tidb_variable::set_hooks::NoopFuncsMode::Off,
             sequences: session.sequences,
-            sequence_state: session.sequence_state,
             memory: StatementMemorySlot(Some(memory)),
             executor_chunk_sizes: ExecutorChunkSizes::default(),
             enable_vectorized_expression: true,
             parser_config: tidb_parser::ParserConfig::default(),
             ddl_sql_mode: session.ddl_sql_mode,
-            regions: tidb_kv::region_map::StoreRegions(session.regions),
             ddl_query: String::new(),
             ddl_query_rewrite: cells.ddl_query_rewrite,
             hypo_tiflash_replica_writes: cells.hypo_tiflash_replica_writes,
@@ -5449,7 +5437,7 @@ impl StmtContext {
         mut self,
         locks: crate::advisory_lock_state::AdvisoryLockSession,
     ) -> Self {
-        self.advisory_locks = locks;
+        Arc::make_mut(&mut self.handles).advisory_locks = locks;
         self
     }
 
@@ -5658,7 +5646,7 @@ impl StmtContext {
     /// `TABLESAMPLE` read and cut them.
     #[must_use]
     pub fn region_store(&self) -> &Arc<dyn tidb_kv::region_map::RegionStore> {
-        &self.regions.0
+        &self.handles.regions.0
     }
 
     /// The complete numeric SQL mode captured for a persisted DDL job.
@@ -5897,13 +5885,13 @@ impl StmtContext {
     /// `RewritePhaseInfo` and `DurationOptimizer`).
     #[must_use]
     pub fn phase_durations(&self) -> &tidb_variable::phase_durations::SessionPhaseDurations {
-        &self.phase_durations
+        &self.handles.phase_durations
     }
 
     /// The session's SQL CPU usages (Go `SessionVars.SQLCPUUsages`).
     #[must_use]
     pub fn sql_cpu_usages(&self) -> Option<&Arc<tidb_ppcpuusage::SqlCpuUsages>> {
-        self.sql_cpu_usages.as_ref()
+        self.handles.sql_cpu_usages.as_ref()
     }
 
     /// Go `buildDataSource`: `StmtCtx.IsTiFlash.Store(true)`.
@@ -6189,7 +6177,7 @@ impl StmtContext {
                 state.tracker.set_skip_plan_cache(&reason);
                 // Go `warnSkipPlanCache` records the tracker's reason.
                 let unqualified = state.tracker.plan_cache_unqualified();
-                if let (Some(cell), false) = (&self.plan_cache_unqualified, unqualified.is_empty()) {
+                if let (Some(cell), false) = (&self.handles.plan_cache_unqualified, unqualified.is_empty()) {
                     let mut cell = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     if cell.is_empty() {
                         *cell = unqualified;
@@ -6264,7 +6252,7 @@ impl StmtContext {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone(),
-            plan_cache_unqualified: self.plan_cache_unqualified.as_ref().map(|cell| {
+            plan_cache_unqualified: self.handles.plan_cache_unqualified.as_ref().map(|cell| {
                 cell.lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone()
@@ -6292,7 +6280,7 @@ impl StmtContext {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = saved.skip_plan_cache_reason.clone();
         if let (Some(cell), Some(unqualified)) =
-            (&self.plan_cache_unqualified, &saved.plan_cache_unqualified)
+            (&self.handles.plan_cache_unqualified, &saved.plan_cache_unqualified)
         {
             cell.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -6317,7 +6305,9 @@ impl StmtContext {
     /// Go's sequence builtins ask `RequestVerification` after resolving the
     /// sequence (`builtin_info.go:1551/1624/1691`): INSERT for `NEXTVAL` and
     /// `SETVAL`, SELECT for `LASTVAL`.
-    /// See [`StmtContextSessionState::locked_tables`].
+    /// Go `TableLockReadContext`: the table locks this session holds, which
+    /// a foreign-key cascade's `CheckTableLock` reads; `None` with table
+    /// locks disabled (`enable-table-lock`).
     pub fn locked_tables(&self) -> Option<&LockedTables> {
         self.locked_tables.as_ref()
     }
@@ -6412,7 +6402,7 @@ impl StmtContext {
 
     /// Where the planner records the statement's `RelatedTableIDs`.
     pub fn related_table_ids(&self) -> Option<&MdlRelatedTableRecorder> {
-        self.related_table_ids.as_ref()
+        self.handles.related_table_ids.as_ref()
     }
 
     /// The connection charset/collation used while building expressions.
@@ -6816,14 +6806,14 @@ impl StmtContext {
     /// Installs the channel [`Self::report_planned_apply`] writes.
     #[must_use]
     pub fn with_planned_apply_channel(mut self, channel: Arc<AtomicBool>) -> Self {
-        self.planned_apply = channel;
+        Arc::make_mut(&mut self.handles).planned_apply = channel;
         self
     }
 
     /// Records that this statement's plan contains an Apply (Go
     /// `PhysicalApply`), which `isPhysicalPlanCacheable` refuses to cache.
     pub fn report_planned_apply(&self) {
-        self.planned_apply
+        self.handles.planned_apply
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -6836,7 +6826,7 @@ impl StmtContext {
         latch: Arc<AtomicBool>,
         notify: Option<Arc<dyn Fn(String) + Send + Sync + 'static>>,
     ) -> Self {
-        self.before_executor_first_run = latch;
+        Arc::make_mut(&mut self.handles).before_executor_first_run = latch;
         self.breakpoint_notify_func = notify;
         self
     }
@@ -6896,7 +6886,7 @@ impl StmtContext {
     /// its executor build writes.
     pub fn telemetry_info(&self) -> tidb_goruntime::sync::MutexGuard<'_, crate::telemetry_info::TelemetryInfo> {
         self.0
-            .telemetry_info
+            .handles.telemetry_info
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -6918,7 +6908,7 @@ impl StmtContext {
         if let Some(observer) = &self.statement_phase_observer {
             observer(StatementPhase::ExecutorReady);
         }
-        !self.before_executor_first_run.swap(true, Ordering::AcqRel)
+        !self.handles.before_executor_first_run.swap(true, Ordering::AcqRel)
     }
 
     /// The session's breakpoint hook (Go's `sctx.Value(breakpoint.NotifyBreakPointFuncKey)`).
@@ -6983,7 +6973,7 @@ impl StmtContext {
         &self,
     ) -> Option<(std::time::Instant, chrono::DateTime<chrono::Utc>)> {
         // Go `optimize` returns its plan here: `DurationOptimizer.Total`.
-        self.phase_durations.finish_optimize();
+        self.handles.phase_durations.finish_optimize();
         if self.2.is_none() {
             return None;
         }
@@ -7095,7 +7085,7 @@ impl StmtContext {
     /// The statistics handle this statement plans from.
     #[must_use]
     pub fn stats_handle_any(&self) -> Option<&Arc<dyn std::any::Any + Send + Sync>> {
-        self.stats_handle.as_ref()
+        self.handles.stats_handle.as_ref()
     }
 
     /// The published `mysql.expr_pushdown_blacklist`.
@@ -7814,14 +7804,14 @@ impl StmtContext {
     /// execution.
     #[must_use]
     pub fn statement_kv_context(&self) -> Option<tidb_kv::StatementKvContextCell> {
-        self.statement_kv_context.clone()
+        self.handles.statement_kv_context.clone()
     }
 
     /// Go `ctx.Value(util.RUDetailsCtxKey)`: the running statement's
     /// `RUDetails`.
     #[must_use]
     pub fn ru_details(&self) -> Option<Arc<tikv_client::RuDetails>> {
-        self.statement_kv_context
+        self.handles.statement_kv_context
             .as_ref()
             .and_then(|context| context.with(|context| context.ru_details.clone()))
     }
@@ -7860,7 +7850,7 @@ impl StmtContext {
                     tidb_config::config_tree::config::get_txn_scope_from_config(),
                 )
             }),
-            kv_context: self.statement_kv_context.clone(),
+            kv_context: self.handles.statement_kv_context.clone(),
             runtime_stats: None,
         }
     }
@@ -8257,7 +8247,7 @@ impl StmtContext {
             last_found_rows: self.last_found_rows.unwrap_or(0),
             prev_affected_rows: self.prev_row_count,
             prev_last_insert_id: self.prev_last_insert_id,
-            last_insert_id: Arc::clone(&self.last_insert_id),
+            last_insert_id: Arc::clone(&self.handles.last_insert_id),
             resource_group_name: self.resource_group_name.clone(),
             user_vars: self.user_vars.clone(),
             sql_killer: Arc::clone(self.memory.get().sql_killer()),
@@ -8271,11 +8261,11 @@ impl StmtContext {
             ),
             current_tso: self.current_tso.clone(),
             current_insert_values: Arc::clone(&self.current_insert_values),
-            sequence_state: Arc::clone(&self.sequence_state),
+            sequence_state: Arc::clone(&self.handles.sequence_state),
             stmt_safe_ts: Arc::clone(&self.stmt_safe_ts),
             fts_function_is_used: Arc::clone(&self.fts_function_is_used),
             connection_info: self.connection_info.clone(),
-            global_sysvars: self.global_sysvars.clone(),
+            global_sysvars: self.handles.global_sysvars.clone(),
         }
     }
 
@@ -8284,7 +8274,7 @@ impl StmtContext {
     /// wins, as Go's statement-scoped `e.lastInsertID` does.
     pub fn publish_last_insert_id(&self, id: u64) {
         let mut published = self
-            .last_insert_id
+            .handles.last_insert_id
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if published.is_none() {
@@ -8296,7 +8286,7 @@ impl StmtContext {
     #[must_use]
     pub fn published_last_insert_id(&self) -> Option<u64> {
         *self
-            .last_insert_id
+            .handles.last_insert_id
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -8307,7 +8297,7 @@ impl StmtContext {
     /// and only the branches that bother to read theirs back would publish.
     #[must_use]
     pub fn with_last_insert_id_channel(mut self, channel: Arc<Mutex<Option<u64>>>) -> Self {
-        self.last_insert_id = channel;
+        Arc::make_mut(&mut self.handles).last_insert_id = channel;
         self
     }
 
@@ -8317,7 +8307,7 @@ impl StmtContext {
     /// right behaviour for every caller that cannot retry at all.
     #[must_use]
     pub fn with_retry_auto_ids(mut self, channel: Arc<Mutex<RetryAutoIds>>) -> Self {
-        self.retry_auto_ids = channel;
+        Arc::make_mut(&mut self.handles).retry_auto_ids = channel;
         self
     }
 
@@ -8326,14 +8316,14 @@ impl StmtContext {
     /// did not reach this row. See [`RetryAutoIds::reuse`].
     /// See [`RetryAutoIds::pending`].
     pub fn auto_increment_retry_pending(&self) -> bool {
-        self.retry_auto_ids
+        self.handles.retry_auto_ids
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pending()
     }
 
     pub fn reuse_auto_increment_id(&self) -> Option<u64> {
-        self.retry_auto_ids
+        self.handles.retry_auto_ids
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .reuse()
@@ -8342,7 +8332,7 @@ impl StmtContext {
     /// Records the id a row was given, reused or freshly allocated, so a
     /// replay of this statement writes the same one.
     pub fn record_auto_increment_id(&self, id: u64) {
-        self.retry_auto_ids
+        self.handles.retry_auto_ids
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .record(id);
@@ -8352,14 +8342,14 @@ impl StmtContext {
     /// shared by every statement in the connection, as in Go SessionVars.
     #[must_use]
     pub fn with_row_id_shards(mut self, shards: Arc<Mutex<RowIdShardGenerator>>) -> Self {
-        self.row_id_shards = shards;
+        Arc::make_mut(&mut self.handles).row_id_shards = shards;
         self
     }
 
     /// The complete AUTO_RANDOM id assigned to this row by the previous
     /// retry attempt, if that attempt reached the row.
     pub fn reuse_auto_random_id(&self) -> Option<u64> {
-        self.retry_auto_ids
+        self.handles.retry_auto_ids
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_curr_auto_random_id()
@@ -8367,7 +8357,7 @@ impl StmtContext {
 
     /// Records one complete AUTO_RANDOM id for a possible statement replay.
     pub fn record_auto_random_id(&self, id: u64) {
-        self.retry_auto_ids
+        self.handles.retry_auto_ids
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .add_auto_random_id(id);
@@ -8383,7 +8373,7 @@ impl StmtContext {
     }
 
     pub fn next_row_id_shard(&self, count: u64) -> u64 {
-        self.row_id_shards
+        self.handles.row_id_shards
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .next(self.shard_allocate_step, count)
@@ -9215,7 +9205,7 @@ impl Columns for StmtContext {
     }
 
     fn builtin_function_usage_inc(&self, scalar_func_sig_name: &str) {
-        if let Some(inc) = &self.builtin_function_usage_inc {
+        if let Some(inc) = &self.handles.builtin_function_usage_inc {
             inc(scalar_func_sig_name);
         }
     }
@@ -9232,7 +9222,7 @@ impl Columns for StmtContext {
     }
 
     fn rand_next(&self) -> Option<f64> {
-        self.rand_session.as_ref().map(|rng| rng.gen())
+        self.handles.rand_session.as_ref().map(|rng| rng.gen())
     }
 
     fn rand_seeded_next(&self, key: usize, seed: i64) -> Option<f64> {
@@ -9294,7 +9284,7 @@ impl Columns for StmtContext {
         }
         if matches!(scope, Some(tidb_ast::SysVarScope::Global)) {
             return self
-                .global_sysvars
+                .handles.global_sysvars
                 .as_ref()
                 .and_then(|accessor| accessor.get_global_sysvar(name))
                 .map(|value| Datum::Bytes(value.as_bytes().to_vec()));

@@ -4518,6 +4518,10 @@ pub(crate) struct StatementHandles {
     pub(crate) tiflash_cluster: std::sync::OnceLock<Option<std::sync::Arc<dyn tidb_sessionctx::TiFlashClusterInfo>>>,
     /// The current database's name as the statement contexts share it.
     pub(crate) current_db: std::cell::RefCell<Option<std::sync::Arc<str>>>,
+    /// The statement contexts' shared session handles, with the identities
+    /// of the session handles they were built from.
+    pub(crate) session_handles:
+        std::cell::RefCell<Option<([usize; 21], std::sync::Arc<tidb_sessionctx::StmtSessionHandles>)>>,
 }
 
 impl Default for StatementHandles {
@@ -4537,6 +4541,7 @@ impl Default for StatementHandles {
             column_stats_usage: std::sync::OnceLock::new(),
             tiflash_cluster: std::sync::OnceLock::new(),
             current_db: std::cell::RefCell::new(None),
+            session_handles: std::cell::RefCell::new(None),
         }
     }
 }

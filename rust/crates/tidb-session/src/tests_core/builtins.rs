@@ -1009,6 +1009,21 @@ fn database_follows_use_from_one_statement_to_the_next() {
     assert_eq!(row_text(session.run("SELECT DATABASE()")), [["test"]]);
 }
 
+/// Statement contexts share the session's handles until the session
+/// replaces one; the next statement's context then reaches the new one.
+#[test]
+fn a_replaced_session_handle_reaches_the_next_statement_context() {
+    let mut session = Session::new();
+    let before = tidb_executor::stmt_ctx_build::ResetContextOfStmt::statement_context(&session, false);
+    let regions: std::sync::Arc<dyn tidb_kv::region_map::RegionStore> =
+        std::sync::Arc::new(tidb_kv::region_map::LocalRegionStore::default());
+    assert!(!std::sync::Arc::ptr_eq(before.region_store(), &regions));
+    drop(before);
+    session.set_region_store(std::sync::Arc::clone(&regions));
+    let after = tidb_executor::stmt_ctx_build::ResetContextOfStmt::statement_context(&session, false);
+    assert!(std::sync::Arc::ptr_eq(after.region_store(), &regions));
+}
+
 #[test]
 fn tidb_is_ddl_owner_reads_the_nodes_ddl_owner() {
     let mut session = Session::new();

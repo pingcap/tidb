@@ -1842,7 +1842,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         let hashagg_partial_concurrency = snapshot.hashagg_partial_concurrency;
         let hashagg_final_concurrency = snapshot.hashagg_final_concurrency;
         let block_encryption_mode = snapshot.block_encryption_mode;
-        let global_sysvar_accessor = self.session_vars().global_sysvar_accessor();
         let (oom_action, tmp_storage_on_oom) = self.session_vars().statement_memory_policy();
         let optimizer_cost_env = self.optimizer_cost_env(mem_quota, tmp_storage_on_oom);
         let result_authority = self.build_statement_result_authority(
@@ -1899,11 +1898,9 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             mpp_server_id: (self.server_id_getter_ref())(),
             tiflash_compute_dispatch_policy: snapshot.extra.tiflash_compute_dispatch_policy.clone(),
             allow_tiflash_fallback: snapshot.extra.allow_tiflash_fallback,
-            advisory_locks: self.advisory_locks_ref().clone(),
-            before_executor_first_run: Arc::clone(&self.executor_first_run_breakpoint_ref()),
+            handles: self.statement_session_handles(),
             runaway: Arc::clone(self.statement_runaway_ref()),
             breakpoint_notify_func: self.breakpoint_notify_func(),
-            last_insert_id: Arc::clone(&self.published_last_insert_id_ref()),
             current_tso: self.current_tso(),
             staged_writes: if self.has_statement_snapshot() {
                 std::sync::Arc::default()
@@ -1914,13 +1911,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             txn_cached_tables: Arc::clone(self.txn_cached_tables_ref()),
             temporary_table_data: self.temporary_table_data_ref().cloned(),
             txn_store: self.txn_store(),
-            retry_auto_ids: Arc::clone(&self.retry_auto_ids_ref()),
-            row_id_shards: Arc::clone(&self.row_id_shards_ref()),
-            planned_apply: Arc::clone(&self.planned_apply_ref()),
             shared: Arc::clone(self.stmt_ctx_shared()),
-            telemetry_info: Arc::clone(self.telemetry_info_ref()),
             sequences: Some(self.sequence_snapshot()),
-            sequence_state: Arc::clone(self.sequence_last_values_ref()),
             resource_group_name: match self.active_resource_group() {
                 "default" => tidb_sessionctx::default_resource_group_name(),
                 name => name.into(),
@@ -1936,15 +1928,10 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             view_definer_privilege: privilege_checks.view_definer,
             session_privilege: privilege_checks.session,
             mdl_related_table: self.mdl_related_table_recorder(),
-            related_table_ids: self.related_table_ids_recorder(),
-            sql_executor: self.sql_executor(),
-            ddl_owner_info: self.ddl_owner_info(),
             session_txn_future: self.session_txn_future(),
-            min_safe_ts_provider: self.min_safe_ts_provider(),
             locked_tables: self.locked_tables(),
             point_plan_val: self.point_plan_val(),
             ddl_sql_mode: sql_mode.0,
-            regions: self.region_store(),
         };
         if !is_dml {
             let cache = self
@@ -1998,15 +1985,10 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_index_merge(index_merge)
                     .with_no_index_merge_hint(self.stmt_hints_ref().no_index_merge_hint)
                     .with_pushdown_blacklists(self.pushdown_blacklists().snapshot())
-                    .with_stats_handle(self.stats_handle())
                     .with_statement_phase_observer(self.statement_phase_observer())
-                    .with_phase_durations(self.phase_durations_ref().clone())
-                    .with_sql_cpu_usages(Some(Arc::clone(&self.sql_cpu_usages_ref())))
-                    .with_plan_cache_unqualified(Some(Arc::clone(self.plan_cache_unqualified_ref())))
                     .with_request_source(session_request_source(self.session_vars()))
                     .with_top_profiling_registration(self.top_profiling_registration())
                     .with_kv_exec_counter(self.statement_kv_exec_counter())
-                    .with_statement_kv_context(Some(self.statement_kv_context_cell()))
                     .with_cop_response_sink(cop_response_sink.clone())
                     .with_keys_read(crate::KeysReadBudget::new(
                         Arc::clone(&self.statement_keys_read_ref()),
@@ -2031,7 +2013,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_current_db(current_db)
                     .with_user(self.session_vars().current_user.clone(), self.session_vars().login_user.clone())
                     .with_connection_info(self.session_vars().connection_info.clone(), self.session_vars().auth_plugin.clone())
-                    .with_global_sysvar_accessor(Arc::clone(&global_sysvar_accessor))
                     .with_active_roles(
                         self.session_vars().current_user
                             .as_ref()
@@ -2047,10 +2028,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                         (!self.is_autocommit() || self.in_transaction())
                             && !self.statement_txn_mode().is_pessimistic(),
                     )
-                    .with_rand_session(Arc::clone(self.rand_ref()))
                     .with_auto_random_policy(allow_auto_random_explicit_insert, shard_allocate_step)
                     .with_user_vars(self.user_vars().clone())
-                .with_builtin_function_usage_inc(self.builtin_function_usage_inc_fn())
                     .with_readonly_user_vars(Arc::clone(self.readonly_user_vars_ref()))
                     .with_previous_statement(self.session_vars().last_insert_id, self.session_vars().prev_row_count)
                     .with_last_found_rows(self.session_vars().last_found_rows)
@@ -2175,7 +2154,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             let _ = ctx
                 .with_executor_chunk_sizes(snapshot.init_chunk_size, snapshot.max_chunk_size)
                 .with_string_type_flags(string_type_flags)
-                .with_stats_handle(self.stats_handle())
                 // Go's optimizer checks the rule blacklist and
                 // `AllowDeriveTopN`, and `SetFromSessionVars` sets the scan
                 // concurrency, store batch size, rate-limit action and TiFlash
@@ -2188,13 +2166,9 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 .with_store_batch_size(snapshot.extra.store_batch_size)
                 .with_tiflash_replica_read(self.session_vars().tiflash_replica_read())
                 .with_statement_phase_observer(self.statement_phase_observer())
-                .with_phase_durations(self.phase_durations_ref().clone())
-                .with_sql_cpu_usages(Some(Arc::clone(&self.sql_cpu_usages_ref())))
-                .with_plan_cache_unqualified(Some(Arc::clone(self.plan_cache_unqualified_ref())))
                 .with_request_source(session_request_source(self.session_vars()))
                 .with_top_profiling_registration(self.top_profiling_registration())
                 .with_kv_exec_counter(self.statement_kv_exec_counter())
-                .with_statement_kv_context(Some(self.statement_kv_context_cell()))
                 .with_cop_response_sink(cop_response_sink.clone())
                 .with_keys_read(crate::KeysReadBudget::new(
                     Arc::clone(&self.statement_keys_read_ref()),
@@ -2222,7 +2196,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     self.session_vars().connection_info.clone(),
                     self.session_vars().auth_plugin.clone(),
                 )
-                .with_global_sysvar_accessor(global_sysvar_accessor)
                 .with_active_roles(
                     self.session_vars().current_user
                         .as_ref()
@@ -2238,10 +2211,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     (!self.is_autocommit() || self.in_transaction())
                         && !self.statement_txn_mode().is_pessimistic(),
                 )
-                .with_rand_session(Arc::clone(self.rand_ref()))
                 .with_auto_random_policy(allow_auto_random_explicit_insert, shard_allocate_step)
                 .with_user_vars(self.user_vars().clone())
-                .with_builtin_function_usage_inc(self.builtin_function_usage_inc_fn())
                     .with_readonly_user_vars(Arc::clone(self.readonly_user_vars_ref()))
                 .with_previous_statement(self.session_vars().last_insert_id, self.session_vars().prev_row_count)
                 .with_last_found_rows(self.session_vars().last_found_rows)
@@ -2616,6 +2587,10 @@ pub type StatementChunkPool = (
 /// builders read: Go's `sctx` and the `SessionVars` fields this tier still
 /// keeps on the session.
 pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
+    /// The session-lifetime handles every statement context shares
+    /// ([`tidb_sessionctx::StmtSessionHandles`]), rebuilt by
+    /// [`build_statement_session_handles`] only when one of them changed.
+    fn statement_session_handles(&self) -> Arc<tidb_sessionctx::StmtSessionHandles>;
     /// The session facts Go's preprocessor reads through `sctx`.
     fn preprocess_context(&self) -> &dyn tidb_planner::preprocess::PreprocessContext;
 
@@ -3002,5 +2977,34 @@ fn session_request_source(vars: &tidb_variable::SessionVars) -> tidb_kv::Request
         internal: vars.restricted_sql,
         source_type: vars.request_source_type.clone(),
         explicit_source_type: vars.explicit_request_source_type().to_owned(),
+    }
+}
+
+
+/// The session-lifetime handles a statement context reaches, read off the
+/// session: what [`StmtCtxSession::statement_session_handles`] shares.
+pub fn build_statement_session_handles<S: StmtCtxSession>(session: &S) -> tidb_sessionctx::StmtSessionHandles {
+    tidb_sessionctx::StmtSessionHandles {
+        sql_executor: session.sql_executor().map(|executor| executor as Arc<dyn tidb_expropt::SqlExecutor>),
+        ddl_owner_info: session.ddl_owner_info(),
+        min_safe_ts_provider: session.min_safe_ts_provider(),
+        before_executor_first_run: Arc::clone(session.executor_first_run_breakpoint_ref()),
+        telemetry_info: Arc::clone(session.telemetry_info_ref()),
+        global_sysvars: Some(session.session_vars().global_sysvar_accessor()),
+        advisory_locks: session.advisory_locks_ref().clone(),
+        related_table_ids: session.related_table_ids_recorder(),
+        rand_session: Some(Arc::clone(session.rand_ref())),
+        builtin_function_usage_inc: Some(session.builtin_function_usage_inc_fn()),
+        last_insert_id: Arc::clone(session.published_last_insert_id_ref()),
+        retry_auto_ids: Arc::clone(session.retry_auto_ids_ref()),
+        row_id_shards: Arc::clone(session.row_id_shards_ref()),
+        planned_apply: Arc::clone(session.planned_apply_ref()),
+        phase_durations: session.phase_durations_ref().clone(),
+        sql_cpu_usages: Some(Arc::clone(session.sql_cpu_usages_ref())),
+        plan_cache_unqualified: Some(Arc::clone(session.plan_cache_unqualified_ref())),
+        statement_kv_context: Some(session.statement_kv_context_cell()),
+        stats_handle: Some(tidb_stats_handle::stmt_ctx::erase_stats_handle(session.stats_handle())),
+        sequence_state: Arc::clone(session.sequence_last_values_ref()),
+        regions: tidb_kv::region_map::StoreRegions(session.region_store()),
     }
 }

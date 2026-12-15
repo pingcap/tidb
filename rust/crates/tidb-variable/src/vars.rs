@@ -2367,6 +2367,12 @@ impl SessionVars {
 
     /// Shares the currently selected global accessor, not its values. Account
     /// writes may temporarily swap this owner for a scratch validation table.
+    /// The address of the installed GLOBAL-variable accessor, 0 when none is.
+    #[must_use]
+    pub fn global_sysvars_identity(&self) -> usize {
+        self.globals.as_ref().map_or(0, |globals| Arc::as_ptr(globals) as *const () as usize)
+    }
+
     pub fn global_sysvars(&self) -> Arc<dyn crate::GlobalVarAccessor> {
         Arc::clone(
             self.globals
