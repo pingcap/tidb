@@ -1023,7 +1023,15 @@ impl Session {
         {
             observation.cop_stats.merge_commit_details(&commit_details);
         }
-        tidb_executor::exec_stmt_observation::ExecStmtObservation::register_commit_runtime_stats(self, &observation.cop_stats.exec_details());
+        observation.cop_stats.with_exec_details(|details| match details {
+            Some(details) => {
+                tidb_executor::exec_stmt_observation::ExecStmtObservation::register_commit_runtime_stats(self, details)
+            }
+            None => tidb_executor::exec_stmt_observation::ExecStmtObservation::register_commit_runtime_stats(
+                self,
+                &tidb_execdetails::exec_details::ExecDetails::default(),
+            ),
+        });
         // Go observes compiled statements, not a parser failure without an AST.
         if observation.label.is_empty() {
             return;

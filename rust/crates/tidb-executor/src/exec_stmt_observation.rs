@@ -877,6 +877,10 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         };
         ctx.add_affected_rows(affected_rows);
         ctx.set_warning_count(u32::try_from(self.statement_warning_count()).unwrap_or(u32::MAX));
+        // One copy of the statement's details, for the summary that keeps it;
+        // the TiKV time below reads it.
+        let exec_detail = observation.cop_stats.exec_details();
+        let cop_process_time = exec_detail.cop_exec_details.time_detail.process_time;
         tidb_stmtsummary::v2::stmtsummary::add(&StmtExecInfo {
             // The record borrows the statement's text; a summary entry
             // copies what it keeps only when its digest is first seen.
@@ -908,7 +912,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             compile_latency: phases.compile,
             stmt_ctx: Arc::new(ctx),
             cop_tasks: observation.cop_stats.cop_tasks_summary(),
-            exec_detail: observation.cop_stats.exec_details(),
+            exec_detail,
             mem_max: self.statement_mem_max(),
             mem_arbitration: self.statement_mem_arbitration(),
             disk_max: self.statement_disk_max(),
@@ -935,15 +939,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             // Go `SQLCPUUsages.GetCPUUsages()`, whose TiKV time this node
             // keeps as the coprocessor responses' plus the point readers'.
             cpu_usages: tidb_ppcpuusage::CpuUsages {
-                tikv_cpu_time: i64::try_from(
-                    observation
-                        .cop_stats
-                        .exec_details()
-                        .cop_exec_details
-                        .time_detail
-                        .process_time
-                        .as_nanos(),
-                )
+                tikv_cpu_time: i64::try_from(cop_process_time.as_nanos())
                 .unwrap_or(i64::MAX)
                 .wrapping_add(self.sql_tikv_cpu_time()),
                 tidb_cpu_time: self.sql_tidb_cpu_time(),
@@ -1344,9 +1340,11 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
                     .and_then(crate::StoredPlan::get::<Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>),
             )
         };
-        let writes = crate::statement_ru_plan_walk::snapshot_statement_ru_writes(
-            observation.cop_stats.exec_details().commit_detail.as_ref(),
-        );
+        let writes = observation.cop_stats.with_exec_details(|details| {
+            crate::statement_ru_plan_walk::snapshot_statement_ru_writes(
+                details.and_then(|details| details.commit_detail.as_ref()),
+            )
+        });
         let is_commit = observation.label == "Commit";
         crate::statement_ru_plan_walk::finish_statement_ru(&crate::statement_ru_plan_walk::StatementRuFinish {
             plan: plan.as_deref(),
@@ -1436,22 +1434,26 @@ pub fn observe_stmt_begin_for_top_profiling(
         return;
     }
     // Go `GetPlanDigest`: empty until the plan is published.
-    let plan_digest_bytes = decode_hex_digest(&plan.plan_digest);
-    let sql_digest = (!normalized.is_empty()).then_some(digest);
-    let plan_digest =
-        (!plan.plan_digest.is_empty()).then(|| tidb_parser::Digest::new(plan_digest_bytes.clone()));
+    let mut plan_digest_buf = [0u8; 64];
+    let plan_digest_len = decode_hex_digest_into(&plan.plan_digest, &mut plan_digest_buf);
+    let plan_digest_bytes: std::borrow::Cow<'_, [u8]> = if plan_digest_len < plan_digest_buf.len() {
+        std::borrow::Cow::Borrowed(&plan_digest_buf[..plan_digest_len])
+    } else {
+        std::borrow::Cow::Owned(decode_hex_digest(&plan.plan_digest))
+    };
     let info = top_profiling_begin_info(ru_details, user);
     stats.on_execution_begin(digest.as_bytes(), &plan_digest_bytes, Some(&info));
     if !top_profiling {
-        // Always attach the SQL and plan info uses to catch the running SQL
-        // when Top Profiling is enabled in execution.
-        tidb_topsql::attach_sql_and_plan_info(
-            tidb_cpuprofile::labels::goroutine_labels(),
-            sql_digest,
-            plan_digest.as_ref(),
-        );
+        // Go returns `topsql.AttachSQLAndPlanInfo(ctx, ...)` here so a ctx
+        // carries the labels if Top SQL turns on mid-statement. This port has
+        // no such ctx to return the labels in, and with Top SQL off they are
+        // never installed on the thread, so building them would be thrown
+        // away (a label-map copy and four strings per statement).
         return;
     }
+    let sql_digest = (!normalized.is_empty()).then_some(digest);
+    let plan_digest =
+        (!plan.plan_digest.is_empty()).then(|| tidb_parser::Digest::new(plan_digest_bytes.to_vec()));
     if tidb_topsql_state::top_sql_enabled() {
         // This is a special logic prepared for TiKV's SQLExecCount.
         kv_exec_counter.initialize(stats, digest.as_bytes(), &plan_digest_bytes);
