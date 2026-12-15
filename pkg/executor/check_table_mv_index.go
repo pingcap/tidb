@@ -282,6 +282,9 @@ type mvHashPushdown struct {
 	fieldType  *types.FieldType
 }
 
+// canPushMVHash requires IndexScan and TableScan to hash the same handle values.
+// Prefix keys and version 0 common handles for non-binary strings under new collations
+// require local hashing because IndexScan has only truncated bytes or collation weights.
 func canPushMVHash(tbl *model.TableInfo, idx *model.IndexInfo) bool {
 	// Global handles also need the partition ID, a special trailing IndexScan column.
 	if idx.Global {
@@ -692,7 +695,7 @@ func (s *mvScan) processChunks(
 		mu   sync.Mutex
 		done bool
 	)
-	nextChunk := func(chk *chunk.Chunk) (bool, error) {
+	nextChunk := func(chk *chunk.Chunk, tracked *int64) (bool, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		if done || ctx.Err() != nil {
@@ -701,6 +704,12 @@ func (s *mvScan) processChunks(
 		if err := result.Next(ctx, chk); err != nil || chk.NumRows() == 0 {
 			done = true
 			return false, err
+		}
+		if s.memTracker != nil {
+			prev := *tracked
+			// Consume can panic on quota after applying the delta.
+			*tracked = chk.MemoryUsage()
+			s.memTracker.Consume(*tracked - prev)
 		}
 		return true, nil
 	}
@@ -725,14 +734,8 @@ func (s *mvScan) processChunks(
 				}
 			}()
 			for {
-				if ok, err := nextChunk(chk); !ok {
+				if ok, err := nextChunk(chk, &tracked); !ok {
 					return err
-				}
-				if s.memTracker != nil {
-					prev := tracked
-					// Consume can panic on quota after applying the delta.
-					tracked = chk.MemoryUsage()
-					s.memTracker.Consume(tracked - prev)
 				}
 				if err := process(chk); err != nil {
 					return err
@@ -842,6 +845,7 @@ func (w *checkIndexWorker) scanMVTableSide(
 				ectx:          ectx,
 				cols:          cols,
 				cond:          cond,
+				memTracker:    target.memTracker,
 				rowSeenKeys:   make(map[string]struct{}),
 			}
 			return worker.processChunk
@@ -891,6 +895,7 @@ type mvTableChunkWorker struct {
 	ectx        *exprstatic.ExprContext
 	cols        []*expression.Column
 	cond        expression.Expression
+	memTracker  *memory.Tracker
 	rowSeenKeys map[string]struct{}
 }
 
@@ -930,25 +935,48 @@ func (w *mvTableChunkWorker) processChunk(chk *chunk.Chunk) error {
 			val.Copy(&w.idxVals[i])
 		}
 
-		// Distinct JSON values can encode to the same storage key within a row.
-		clear(w.rowSeenKeys)
-		kvIter := w.idx.GenIndexKVIter(w.sc.ErrCtx(), w.sc.TimeZone(), w.idxVals, handle, nil)
-		for kvIter.Valid() {
-			var entryVals []types.Datum
-			if w.out.collectEntries {
-				entryVals = kvIter.PeekIndexedValues()
-			}
-			key, _, _, err := kvIter.Next(w.keyBuf[:0], nil)
-			if err != nil {
-				return err
-			}
-			w.keyBuf = key
-			if _, dup := w.rowSeenKeys[string(key)]; dup {
-				continue
-			}
-			w.rowSeenKeys[string(key)] = struct{}{}
-			w.out.add(bucket, handle, key, entryVals, w.phyID, w.global)
+		if err := w.processRowKeys(handle, bucket); err != nil {
+			return err
 		}
+	}
+	return nil
+}
+
+func (w *mvTableChunkWorker) processRowKeys(handle kv.Handle, bucket uint64) error {
+	// Distinct JSON values can encode to the same storage key within a row.
+	var seenBytes int64
+	defer func() {
+		// Avoid retaining oversized map buckets in every worker after a large array.
+		if len(w.rowSeenKeys) > 1024 {
+			w.rowSeenKeys = make(map[string]struct{})
+		} else {
+			clear(w.rowSeenKeys)
+		}
+		if seenBytes != 0 {
+			w.memTracker.Consume(-seenBytes)
+		}
+	}()
+	kvIter := w.idx.GenIndexKVIter(w.sc.ErrCtx(), w.sc.TimeZone(), w.idxVals, handle, nil)
+	for kvIter.Valid() {
+		var entryVals []types.Datum
+		if w.out.collectEntries {
+			entryVals = kvIter.PeekIndexedValues()
+		}
+		key, _, _, err := kvIter.Next(w.keyBuf[:0], nil)
+		if err != nil {
+			return err
+		}
+		w.keyBuf = key
+		if _, dup := w.rowSeenKeys[string(key)]; dup {
+			continue
+		}
+		w.rowSeenKeys[string(key)] = struct{}{}
+		if w.memTracker != nil {
+			size := int64(len(key))
+			seenBytes += size
+			w.memTracker.Consume(size)
+		}
+		w.out.add(bucket, handle, key, entryVals, w.phyID, w.global)
 	}
 	return nil
 }

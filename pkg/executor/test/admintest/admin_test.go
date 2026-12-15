@@ -3007,9 +3007,15 @@ func TestFastAdminCheckMVHashPushdown(t *testing.T) {
 	require.NoError(t, op.Delete(mock.NewContext().GetTableCtx(), txn, types.MakeDatums(int64(5)), kv.IntHandle(5)))
 	require.NoError(t, txn.Commit(context.Background()))
 
-	for _, push := range []bool{true, false} {
-		if !push {
-			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/expression/PushDownTestSwitcher", `return("")`)
+	const switcher = "github.com/pingcap/tidb/pkg/expression/PushDownTestSwitcher"
+	var localScans int32
+	for _, mode := range []string{"push", "local", "fallback"} {
+		switch mode {
+		case "local":
+			testfailpoint.Enable(t, switcher, `return("")`)
+		case "fallback":
+			// Allow handle hashing but avoid caching a JSON projection across passes.
+			testfailpoint.Enable(t, switcher, `return("eq,mod,crc32,md5,concat_ws,cast")`)
 		}
 		var scans, filtered [2]atomic.Int32
 		ctx := context.WithValue(context.Background(), "CheckSelectRequestHook", func(req *kv.Request) {
@@ -3023,12 +3029,12 @@ func TestFastAdminCheckMVHashPushdown(t *testing.T) {
 			}
 			round := scans[side].Add(1)
 			proj := dag.Executors[len(dag.Executors)-1].Projection.GetExprs()
-			if !push {
+			if mode == "local" || (mode == "fallback" && round > 3) {
 				assert.Empty(t, proj)
 				assert.Len(t, dag.Executors, 1)
 				return
 			}
-			if side == 0 {
+			if mode == "push" && side == 0 {
 				assert.True(t, slices.ContainsFunc(proj, func(e *tipb.Expr) bool { return e.Sig == tipb.ScalarFuncSig_JsonExtractSig }))
 			}
 			if round == 1 {
@@ -3050,6 +3056,10 @@ func TestFastAdminCheckMVHashPushdown(t *testing.T) {
 						assert.Equal(t, uint64(1)<<(round-2), divisor)
 					}
 					filtered[side].Add(1)
+					if mode == "fallback" && side == 0 && round == 3 {
+						// Both sides of this pass are already built. Force the next pass to restart locally.
+						testfailpoint.Enable(t, switcher, `return("")`)
+					}
 				}
 			}
 		})
@@ -3057,11 +3067,19 @@ func TestFastAdminCheckMVHashPushdown(t *testing.T) {
 		require.True(t, consistency.ErrAdminCheckInconsistent.Equal(err), err)
 		require.Contains(t, err.Error(), "handle: 5")
 		require.Equal(t, scans[0].Load(), scans[1].Load())
-		if push {
+		if mode == "push" {
 			require.GreaterOrEqual(t, filtered[0].Load(), int32(2))
 			require.Equal(t, filtered[0].Load(), filtered[1].Load())
 		} else {
-			testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/expression/PushDownTestSwitcher")
+			testfailpoint.Disable(t, switcher)
+			if mode == "local" {
+				localScans = scans[0].Load()
+			} else {
+				require.Equal(t, int32(1), filtered[0].Load())
+				require.Equal(t, int32(1), filtered[1].Load())
+				// Both runs share the initial checksum scan. Fallback adds two pushed bucket passes.
+				require.Equal(t, localScans+2, scans[0].Load())
+			}
 		}
 	}
 

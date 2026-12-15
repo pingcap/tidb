@@ -113,6 +113,28 @@ func TestMVScanParallelChunkMemory(t *testing.T) {
 	tracker.SetActionOnExceed(&memory.PanicOnExceed{Killer: &se.GetSessionVars().SQLKiller})
 	require.Error(t, run())
 	require.Zero(t, tracker.BytesConsumed())
+
+	tbl := &model.TableInfo{Columns: []*model.ColumnInfo{{FieldType: *fields[0]}}}
+	idx, err := tables.NewIndex(1, tbl,
+		&model.IndexInfo{Columns: []*model.IndexColumn{{Offset: 0, Length: types.UnspecifiedLength}}})
+	require.NoError(t, err)
+	worker := mvTableChunkWorker{
+		mvChunkWorker: mvChunkWorker{
+			sc: se.GetSessionVars().StmtCtx, idx: idx,
+			idxVals: types.MakeDatums(int64(1)), out: newMVBucketResult(1),
+		},
+		memTracker: tracker, rowSeenKeys: make(map[string]struct{}),
+	}
+	tracker.SetBytesLimit(-1)
+	require.NoError(t, worker.processRowKeys(kv.IntHandle(1), 0))
+	require.Zero(t, tracker.BytesConsumed())
+	require.Empty(t, worker.rowSeenKeys)
+
+	tracker.SetBytesLimit(1)
+	tracker.SetActionOnExceed(&memory.PanicOnExceed{Killer: &se.GetSessionVars().SQLKiller})
+	require.Panics(t, func() { _ = worker.processRowKeys(kv.IntHandle(1), 0) })
+	require.Zero(t, tracker.BytesConsumed())
+	require.Empty(t, worker.rowSeenKeys)
 }
 
 // CancelAndWaitImportJobForTest exposes cancelAndWaitImportJob to external package tests.
