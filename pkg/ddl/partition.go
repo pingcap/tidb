@@ -4575,7 +4575,7 @@ func checkExchangePartitionRecordValidation(
 	pschemaName, nschemaName, partitionName string,
 ) error {
 	verifyFunc := func(sql string, params ...any) error {
-		failpoint.InjectCall("beforeExchangePartitionValidationQuery")
+		failpoint.InjectCall("beforeExchangePartitionValidationQuery", sql, params)
 		sctx, err := w.sessPool.Get()
 		if err != nil {
 			return errors.Trace(err)
@@ -4629,13 +4629,36 @@ func checkExchangePartitionRecordValidation(
 	pi := pt.Partition
 	switch pi.Type {
 	case ast.PartitionTypeHash:
+		hashTable, ok := ptbl.(interface {
+			PartitionExpr() *tables.PartitionExpr
+		})
+		if !ok {
+			return errors.New("missing HASH partition expression during exchange validation")
+		}
+		col, ok := hashTable.PartitionExpr().Expr.(*expression.Column)
+		bareBit := ok && col.RetType.GetType() == mysql.TypeBit
+		var narrowBitBytes int
+		if bareBit {
+			// Routing sees BIT values materialized to their declared byte width,
+			// while pushed-down validation can see the full legacy payload.
+			width := col.RetType.GetFlen()
+			if width <= 56 && width == nt.Columns[col.Index].GetFlen() {
+				narrowBitBytes = (width + 7) / 8
+			}
+		}
 		if pi.Num == 1 {
 			checkNt = false
 		} else {
 			// HASH routing interprets the expression as int64, even for unsigned
 			// values, and takes the absolute value after computing the remainder.
 			buf.WriteString("abs(mod(cast(")
-			buf.WriteString(pi.Expr)
+			if narrowBitBytes > 0 {
+				buf.WriteString("(%n & %?)")
+				mask := uint64(1)<<(8*narrowBitBytes) - 1
+				paramList = append(paramList, pt.Columns[col.Index].Name.L, mask)
+			} else {
+				buf.WriteString(pi.Expr)
+			}
 			buf.WriteString(" as signed), %?)) != %?")
 			paramList = append(paramList, pi.Num, index)
 			if index != 0 {
@@ -4646,23 +4669,8 @@ func checkExchangePartitionRecordValidation(
 				buf.WriteString(") is null")
 			}
 		}
-		hashTable, ok := ptbl.(interface {
-			PartitionExpr() *tables.PartitionExpr
-		})
-		if !ok {
-			return errors.New("missing HASH partition expression during exchange validation")
-		}
-		col, ok := hashTable.PartitionExpr().Expr.(*expression.Column)
-		if !ok || col.RetType.GetType() != mysql.TypeBit {
-			break
-		}
-		// Routing sees BIT values materialized to their declared byte width. Matching
-		// widths of at most 56 bits preserve the same seven bytes or fewer on both
-		// sides, even for legacy payloads with the sign bit set. Widths 57–64 use all
-		// eight bytes and can expose that bit to the signed routing conversion.
-		width := col.RetType.GetFlen()
-		if !checkNt && len(pt.Constraints) == 0 && len(nt.Constraints) == 0 &&
-			width <= 56 && width == nt.Columns[col.Index].GetFlen() {
+		// Matching widths of seven bytes or fewer discard the sign bit on both sides.
+		if !bareBit || narrowBitBytes > 0 {
 			break
 		}
 		// Bare-column routing converts BIT to a signed datum with an overflow
