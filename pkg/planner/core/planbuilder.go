@@ -3929,7 +3929,7 @@ func (b *PlanBuilder) buildShow(ctx context.Context, show *ast.ShowStmt) (base.P
 	// If we have ShowPredicateExtractor, we do not buildSelection with Pattern
 	if show.Pattern != nil && buildPattern {
 		patternColumn := p.OutputNames()[0].ColName
-		if show.Tp == ast.ShowStorageClassTransitions {
+		if show.Tp == ast.ShowStorageClassTransitions || show.Tp == ast.ShowAffinity {
 			patternColumn = ast.NewCIStr("TABLE_NAME")
 		}
 		show.Pattern.Expr = &ast.ColumnNameExpr{
