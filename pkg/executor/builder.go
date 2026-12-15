@@ -4187,6 +4187,41 @@ func (b *executorBuilder) buildIndexLookUpJoin(v *physicalop.PhysicalIndexJoin) 
 
 	e.JoinResult = exec.TryNewCacheChunk(e)
 	executor_metrics.ExecutorCounterIndexLookUpJoin.Inc()
+	if v.HelperPlan != nil && v.CompareFilters == nil && !hasPrefixCol {
+		// PROTOTYPE: the helper result replaces the inner rows, so its layout must be the
+		// inner plan's layout.
+		sameLayout := v.HelperPlan.Schema().Len() == innerPlan.Schema().Len()
+		for i := 0; sameLayout && i < innerPlan.Schema().Len(); i++ {
+			sameLayout = v.HelperPlan.Schema().Columns[i].UniqueID == innerPlan.Schema().Columns[i].UniqueID
+		}
+		if sameLayout {
+			e.HelperExec = b.build(v.HelperPlan)
+			e.HelperLazy, e.HelperInnerRows = v.HelperLazy, v.HelperInnerRows
+			if b.err != nil {
+				return nil
+			}
+		}
+		// The fallback output replaces this join's output, so it needs the same layout.
+		if sameLayout && v.FallbackPlan != nil && v.FallbackPlan.Schema().Len() == v.Schema().Len() {
+			sortCols := make([]int, 0, len(v.HelperSortCols))
+			for i, col := range v.Schema().Columns {
+				sameLayout = sameLayout && v.FallbackPlan.Schema().Columns[i].UniqueID == col.UniqueID
+			}
+			for _, col := range v.HelperSortCols {
+				idx := v.Schema().ColumnIndex(col)
+				sameLayout = sameLayout && idx >= 0
+				sortCols = append(sortCols, idx)
+			}
+			if sameLayout {
+				e.FallbackExec = b.build(v.FallbackPlan)
+				if b.err != nil {
+					return nil
+				}
+				e.FallbackSortCols, e.FallbackSortDesc = sortCols, v.HelperSortDesc
+				e.FallbackExpectedCnt, e.FallbackOuterRows = v.HelperExpectedCnt, v.HelperOuterRows
+			}
+		}
+	}
 	return e
 }
 
