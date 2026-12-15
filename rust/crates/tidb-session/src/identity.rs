@@ -1182,7 +1182,6 @@ fn check_privilege_requests(
     is_local_temporary: impl Fn(&str, &str) -> bool,
 ) -> Result<(), DriverError> {
     {
-        let (user, host) = (user.to_owned(), host.to_owned());
         for request in requests {
             // Go answers a virtual schema from fixed rules before it reads a
             // single grant, so `SELECT ... FROM information_schema.*` needs

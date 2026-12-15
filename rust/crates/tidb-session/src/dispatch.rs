@@ -925,7 +925,6 @@ impl Session {
         let started = tidb_goruntime::time::Instant::now();
         let cache_hit = execution.cache_hit();
         let schema_version = execution.schema_version();
-        let table_names = execution.plan().table_names().to_vec();
         let parameters = execution.parameters();
         let plan_digest = execution.plan_digest_cell();
         self.set_statement_arbitration_key(prepared.sql());
@@ -954,7 +953,7 @@ impl Session {
             self.statement_kind = StatementKind::Select;
             // Go `GetPlanFromPlanCache` step 3: a table changed since the
             // transaction began makes the cached plan stale, which replans.
-            if self.in_transaction() && self.record_mdl_related_table_names(&table_names, statement.is_read_only(true))? {
+            if self.in_transaction() && self.record_mdl_related_table_names(execution.plan().table_names(), statement.is_read_only(true))? {
                 return Ok(None);
             }
             let current_db = self.vars.current_db.clone();

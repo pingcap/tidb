@@ -287,19 +287,19 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
     }
 
     /// Go `SessionVars.EnableRedactLog`, one of `OFF`, `ON` and `MARKER`.
-    fn redact_log_mode(&self) -> String {
-        let mode = self
-            .session_vars()
-            .enable_redact_log()
-            .to_ascii_uppercase();
-        match mode.as_str() {
-            "ON" | "MARKER" => mode,
-            _ => "OFF".to_owned(),
+    fn redact_log_mode(&self) -> &'static str {
+        let mode = self.session_vars().enable_redact_log();
+        if mode.eq_ignore_ascii_case("ON") {
+            "ON"
+        } else if mode.eq_ignore_ascii_case("MARKER") {
+            "MARKER"
+        } else {
+            "OFF"
         }
     }
 
     fn redact_mode(&self) -> tidb_parser::RedactMode {
-        match self.redact_log_mode().as_str() {
+        match self.redact_log_mode() {
             "ON" => tidb_parser::RedactMode::Enabled,
             "MARKER" => tidb_parser::RedactMode::Marker,
             _ => tidb_parser::RedactMode::Disabled,
