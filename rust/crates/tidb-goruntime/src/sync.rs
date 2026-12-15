@@ -580,21 +580,31 @@ mod tests {
     fn a_briefly_held_lock_is_taken_by_spinning_not_parking() {
         let mutex = std::sync::Arc::new(Mutex::new(0u64));
         let (spins, parks) = (crate::golock::SPINS.load(std::sync::atomic::Ordering::Relaxed), crate::golock::PARKS.load(std::sync::atomic::Ordering::Relaxed));
-        let threads: Vec<_> = (0..4)
-            .map(|_| {
-                let mutex = std::sync::Arc::clone(&mutex);
-                std::thread::spawn(move || {
-                    for _ in 0..20_000 {
-                        *mutex.lock().unwrap() += 1;
-                    }
+        let contended = || crate::golock::SPINS.load(std::sync::atomic::Ordering::Relaxed) - spins;
+        // The threads start together, and rounds repeat until they have
+        // contended: on a loaded machine one thread's whole loop can run
+        // before the next is scheduled, which contends nothing.
+        let mut rounds = 0;
+        while rounds < 50 && (rounds == 0 || contended() < 100) {
+            let start = std::sync::Arc::new(std::sync::Barrier::new(4));
+            let threads: Vec<_> = (0..4)
+                .map(|_| {
+                    let (mutex, start) = (std::sync::Arc::clone(&mutex), std::sync::Arc::clone(&start));
+                    std::thread::spawn(move || {
+                        start.wait();
+                        for _ in 0..20_000 {
+                            *mutex.lock().unwrap() += 1;
+                        }
+                    })
                 })
-            })
-            .collect();
-        for thread in threads {
-            thread.join().unwrap();
+                .collect();
+            for thread in threads {
+                thread.join().unwrap();
+            }
+            rounds += 1;
         }
-        assert_eq!(*mutex.lock().unwrap(), 80_000);
-        let contended = crate::golock::SPINS.load(std::sync::atomic::Ordering::Relaxed) - spins;
+        assert_eq!(*mutex.lock().unwrap(), 80_000 * rounds);
+        let contended = contended();
         let parked = crate::golock::PARKS.load(std::sync::atomic::Ordering::Relaxed) - parks;
         assert!(contended > 0, "the lock was never contended");
         assert!(parked * 2 < contended, "{parked} of {contended} contended acquisitions parked");
