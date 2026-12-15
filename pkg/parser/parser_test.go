@@ -6123,6 +6123,20 @@ func TestParserErrMsg(t *testing.T) {
 	RunErrMsgTest(t, funcCallMsgCases)
 }
 
+func TestRunawayLimitOutOfRange(t *testing.T) {
+	p := parser.New()
+	for _, sql := range []string{
+		"create resource group x ru_per_sec=1000 QUERY_LIMIT = (PROCESSED_KEYS=9223372036854775808 ACTION=KILL)",
+		"create resource group x ru_per_sec=1000 QUERY_LIMIT = (RU=18446744073709551615 ACTION=KILL)",
+		"alter resource group x QUERY_LIMIT = (PROCESSED_KEYS=18446744073709551615)",
+	} {
+		_, _, err := p.Parse(sql, "", "")
+		require.True(t, parser.ErrWrongValue.Equal(err), "%s: %v", sql, err)
+	}
+	_, _, err := p.Parse("create resource group x ru_per_sec=1000 QUERY_LIMIT = (PROCESSED_KEYS=9223372036854775808)", "", "")
+	require.EqualError(t, err, "[parser:1525]Incorrect PROCESSED_KEYS value: '9223372036854775808'")
+}
+
 type subqueryChecker struct {
 	text string
 	t    *testing.T
