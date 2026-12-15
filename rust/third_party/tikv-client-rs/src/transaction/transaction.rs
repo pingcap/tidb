@@ -69,7 +69,6 @@ use crate::transaction::requests::{
     new_resolve_lock_request, CollectPessimisticLock, CollectScannerRegionBatch,
     PessimisticLockOutput, PreserveScannerPairErrors,
 };
-use crate::transaction::snapshot_stats::snapshot_read_sli_interceptor;
 use crate::transaction::txn_file::{
     build_txn_chunks, request_source_allows_txn_file, txn_file_max_chunks_in_parallel,
     txn_file_pre_split_keys, ChunkBatch, TxnChunkSlice,
@@ -1136,26 +1135,9 @@ pub(super) fn snapshot_runtime_interceptor(
     interceptor: Option<RpcInterceptorChain>,
     stats: Option<Arc<SnapshotRuntimeStats>>,
 ) -> Option<RpcInterceptorChain> {
-    match interceptor {
-        Some(mut interceptor) if !interceptor.is_empty() => {
-            // The statement's chain is cloned at its length: make room once.
-            interceptor.reserve(2);
-            interceptor.link(snapshot_read_sli_interceptor());
-            if let Some(stats) = stats {
-                interceptor.link(stats.interceptor());
-            }
-            Some(interceptor)
-        }
-        _ => {
-            let mut interceptor = RpcInterceptorChain::new();
-            interceptor.reserve(2);
-            interceptor.link(snapshot_read_sli_interceptor());
-            if let Some(stats) = stats {
-                interceptor.link(stats.interceptor());
-            }
-            Some(interceptor)
-        }
-    }
+    let mut chain = interceptor.unwrap_or_default();
+    chain.set_snapshot_read(crate::transaction::SnapshotReadHook::new(stats));
+    Some(chain)
 }
 
 /// The snapshot read operation for which a resource-group tag is being built.

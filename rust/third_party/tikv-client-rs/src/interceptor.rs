@@ -212,6 +212,11 @@ pub fn get_rpc_interceptor_from_ctx(
 #[derive(Clone, Default)]
 pub struct RpcInterceptorChain {
     interceptors: Vec<RpcInterceptorHandle>,
+    /// A snapshot read's per-RPC accounting, run by the sender around the
+    /// transport call (inside every linked interceptor); not an interceptor,
+    /// so it neither counts in [`Self::len`] nor stops the chain being a
+    /// pass-through, and linking this chain into another does not carry it.
+    snapshot_read: Option<crate::transaction::SnapshotReadHook>,
 }
 
 impl RpcInterceptorChain {
@@ -233,6 +238,14 @@ impl RpcInterceptorChain {
     /// Whether every linked interceptor is currently a pass-through no-op.
     pub fn is_passthrough(&self) -> bool {
         self.interceptors.iter().all(|interceptor| interceptor.is_passthrough())
+    }
+
+    pub(crate) fn set_snapshot_read(&mut self, hook: crate::transaction::SnapshotReadHook) {
+        self.snapshot_read = Some(hook);
+    }
+
+    pub(crate) fn snapshot_read(&self) -> Option<&crate::transaction::SnapshotReadHook> {
+        self.snapshot_read.as_ref()
     }
 
     /// Link an interceptor, replacing a prior interceptor with the same name.

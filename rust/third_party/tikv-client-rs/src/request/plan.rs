@@ -626,11 +626,15 @@ impl<Req: KvRequest> Dispatch<Req> {
                 .interceptor
                 .as_ref()
                 .is_some_and(|chain| !chain.is_passthrough());
+        // A snapshot read's accounting, around the transport call (client-go
+        // `KVSnapshot.get` inline).
+        let snapshot_read = self.interceptor.as_ref().and_then(RpcInterceptorChain::snapshot_read);
         let result = match admission_result {
             Ok(()) if !has_active_interceptor => {
                 if let Some(slot) = dispatched_target.as_deref_mut() {
                     *slot = Some(self.target.clone());
                 }
+                let started = snapshot_read.and_then(|hook| hook.start(request.as_ref()));
                 let dispatch = crate::trace::with_rpc_send_async(
                     async_first_send,
                     client.dispatch_with_timeout_and_forwarded_host(
@@ -639,10 +643,14 @@ impl<Req: KvRequest> Dispatch<Req> {
                         &self.forwarded_host,
                     ),
                 );
-                match execution_details_trace_handler {
+                let result = match execution_details_trace_handler {
                     Some(handler) => crate::trace::with_trace_exec_details(handler, dispatch).await,
                     None => dispatch.await,
+                };
+                if let Some(hook) = snapshot_read {
+                    hook.finish(request.as_ref(), started, &result);
                 }
+                result
             }
             Ok(()) => {
                 let interceptor = match (ctx_interceptor, &self.interceptor) {
@@ -659,6 +667,7 @@ impl<Req: KvRequest> Dispatch<Req> {
                 let next = Arc::new(|| {
                     reached_transport.store(true, std::sync::atomic::Ordering::Relaxed);
                     Box::pin(async {
+                        let started = snapshot_read.and_then(|hook| hook.start(request.as_ref()));
                         let dispatch = crate::trace::with_rpc_send_async(
                             async_first_send,
                             client.dispatch_with_timeout_and_forwarded_host(
@@ -667,12 +676,16 @@ impl<Req: KvRequest> Dispatch<Req> {
                                 &self.forwarded_host,
                             ),
                         );
-                        match execution_details_trace_handler.clone() {
+                        let result = match execution_details_trace_handler.clone() {
                             Some(handler) => {
                                 crate::trace::with_trace_exec_details(handler, dispatch).await
                             }
                             None => dispatch.await,
+                        };
+                        if let Some(hook) = snapshot_read {
+                            hook.finish(request.as_ref(), started, &result);
                         }
+                        result
                     }) as futures::future::BoxFuture<'_, crate::interceptor::RpcDispatchResult>
                 });
                 let result = interceptor.dispatch(&self.target, request.as_ref(), next).await;

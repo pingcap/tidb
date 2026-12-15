@@ -10,9 +10,8 @@ use std::sync::Arc;
 use crate::util::sync::Mutex;
 use std::time::Duration;
 
-use futures::future::BoxFuture;
 
-use crate::interceptor::{RpcDispatchResult, RpcInterceptor, RpcNext};
+use crate::interceptor::RpcDispatchResult;
 use crate::proto::kvrpcpb;
 use crate::request::{ApiV2Codec, KeyMode};
 use crate::store::Request;
@@ -525,12 +524,6 @@ impl SnapshotRuntimeStats {
         Arc::clone(&self.region_request_stats)
     }
 
-    pub(crate) fn interceptor(self: &Arc<Self>) -> Arc<dyn RpcInterceptor> {
-        Arc::new(SnapshotRuntimeStatsInterceptor {
-            stats: Arc::clone(self),
-        })
-    }
-
     fn record_rpc(&self, command: SnapshotRpcCommand, duration: Duration) {
         let mut inner = self.inner.lock().expect("snapshot stats lock poisoned");
         let stat = inner.rpc.entry(command);
@@ -591,34 +584,51 @@ impl SnapshotRuntimeStats {
     }
 }
 
-pub(crate) fn snapshot_read_sli_interceptor() -> Arc<dyn RpcInterceptor> {
-    Arc::new(SnapshotReadSliInterceptor)
+/// What a snapshot read records around each RPC it sends: client-go's
+/// `KVSnapshot` does it inline (`metrics.ObserveReadSLI`,
+/// `mergeGetResponse`, the sender's `RegionRequestRuntimeStats`), so the
+/// port carries it as a typed hook on the read's interceptor chain
+/// ([`crate::RpcInterceptorChain`]) that the sender runs around the transport
+/// call, not as interceptors that box and wrap every RPC.
+#[derive(Clone, Default)]
+pub(crate) struct SnapshotReadHook {
+    stats: Option<Arc<SnapshotRuntimeStats>>,
 }
 
-struct SnapshotReadSliInterceptor;
-
-impl RpcInterceptor for SnapshotReadSliInterceptor {
-    fn name(&self) -> &str {
-        "snapshot-read-sli"
+impl SnapshotReadHook {
+    pub(crate) fn new(stats: Option<Arc<SnapshotRuntimeStats>>) -> Self {
+        Self { stats }
     }
 
-    fn as_any(&self) -> &dyn Any {
-        self
+    /// Before the transport call: the command whose duration is recorded
+    /// and its start.
+    pub(crate) fn start(
+        &self,
+        request: &dyn Request,
+    ) -> Option<(SnapshotRpcCommand, crate::util::monotonic::Instant)> {
+        self.stats.as_ref()?;
+        snapshot_rpc_command(request).map(|command| (command, crate::util::monotonic::Instant::now()))
     }
 
-    fn wrap<'a>(
-        &'a self,
-        _: &'a str,
-        _: &'a dyn Request,
-        next: RpcNext<'a>,
-    ) -> BoxFuture<'a, RpcDispatchResult> {
-        Box::pin(async move {
-            let result = next().await;
-            if let Ok(response) = &result {
-                observe_snapshot_read_sli(response.as_ref());
+    /// After the transport call.
+    pub(crate) fn finish(
+        &self,
+        request: &dyn Request,
+        started: Option<(SnapshotRpcCommand, crate::util::monotonic::Instant)>,
+        result: &RpcDispatchResult,
+    ) {
+        if let (Some(stats), Some((command, started))) = (&self.stats, started) {
+            stats.record_rpc(command, started.elapsed());
+        }
+        let Ok(response) = result else {
+            return;
+        };
+        observe_snapshot_read_sli(response.as_ref());
+        if let Some(stats) = &self.stats {
+            if let Some((detail, payload_bytes)) = snapshot_point_response(request, response.as_ref()) {
+                stats.record_point_response(detail, payload_bytes);
             }
-            result
-        })
+        }
     }
 }
 
@@ -830,45 +840,6 @@ fn format_bytes(bytes: u64) -> String {
         format!("{whole}.{fraction} {suffix}")
     } else {
         format!("{whole}.{fraction:02} {suffix}")
-    }
-}
-
-struct SnapshotRuntimeStatsInterceptor {
-    stats: Arc<SnapshotRuntimeStats>,
-}
-
-impl RpcInterceptor for SnapshotRuntimeStatsInterceptor {
-    fn name(&self) -> &str {
-        "snapshot-runtime-stats"
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn wrap<'a>(
-        &'a self,
-        _: &'a str,
-        request: &'a dyn Request,
-        next: RpcNext<'a>,
-    ) -> BoxFuture<'a, RpcDispatchResult> {
-        let command = snapshot_rpc_command(request);
-        let stats = Arc::clone(&self.stats);
-        Box::pin(async move {
-            let started = command.map(|_| crate::util::monotonic::Instant::now());
-            let result = next().await;
-            if let (Some(command), Some(started)) = (command, started) {
-                stats.record_rpc(command, started.elapsed());
-            }
-            if let Ok(response) = &result {
-                if let Some((detail, payload_bytes)) =
-                    snapshot_point_response(request, response.as_ref())
-                {
-                    stats.record_point_response(detail, payload_bytes);
-                }
-            }
-            result
-        })
     }
 }
 
