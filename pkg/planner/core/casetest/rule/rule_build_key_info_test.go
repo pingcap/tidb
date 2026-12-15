@@ -77,6 +77,23 @@ func TestUniqueKeyWithoutConstantColumns(t *testing.T) {
 		require.Equal(t, c.agg, hasAgg(c.sql), c.sql)
 		tk.MustQuery(c.sql).Sort().Check(testkit.Rows(c.result...))
 	}
+	// A unique index with a prefix column allows values that are equal under
+	// the collation but differ in the indexed prefix: 'ß' and 'ss' here. Its
+	// key is not reduced, whichever column the condition fixes.
+	tk.MustExec("create table p (id int not null, s varchar(10) collate utf8mb4_unicode_ci not null, unique key u (id, s(1)))")
+	tk.MustExec("insert into p values (1, 'ß'), (1, 'ss'), (2, 'x')")
+	for _, sql := range []string{
+		"select distinct s from p ignore index (u) where id = 1",
+		"select distinct id from p ignore index (u) where s = 'ss'",
+	} {
+		require.True(t, hasAgg(sql), sql)
+		require.Len(t, tk.MustQuery(sql).Rows(), 1, sql)
+	}
+	// A TIMESTAMP column is compared in the session time zone, where two stored
+	// instants can show the same local time, so it is not treated as fixed.
+	tk.MustExec("create table ts (t timestamp not null, d datetime not null, v int not null, primary key (t, v), unique key (d, v))")
+	require.True(t, hasAgg("select v from ts ignore index (d) where t = '2025-11-02 01:30:00' group by v"))
+	require.False(t, hasAgg("select v from ts where d = '2025-11-02 01:30:00' group by v"))
 	// All key columns fixed still means at most one row.
 	tk.MustQuery("explain format = 'brief' select * from t where a = 1 and b = 'x' and c = 5").CheckContain("Point_Get")
 }

@@ -159,10 +159,11 @@ func (p *LogicalSelection) BuildKeyInfo(selfSchema *expression.Schema, childSche
 		}
 	}
 	p.SetMaxOneRow(ruleutil.CheckMaxOneRowCond(eqCols, childSchema[0]))
-	if !p.MaxOneRow() {
-		// The Selection shares its child's schema, and the child has no other
-		// parent, so nothing reads these keys without the conditions applied.
-		ruleutil.AppendKeysWithoutConstCols(selfSchema, p.Conditions)
+	if ds, ok := p.Children()[0].(*DataSource); ok && !p.MaxOneRow() {
+		// Before predicate push down the conditions on a table are still in
+		// this Selection. It shares the schema of the DataSource, which has no
+		// other parent, so nothing reads these keys without the conditions.
+		ds.AppendKeysWithoutConstCols(selfSchema, p.Conditions)
 	}
 }
 

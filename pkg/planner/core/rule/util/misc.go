@@ -165,16 +165,21 @@ func CheckMaxOneRowCond(eqColIDs map[int64]struct{}, childSchema *expression.Sch
 	return false
 }
 
-// AppendKeysWithoutConstCols adds, for each key of schema, the key without the
-// columns that conds fix to a constant. Among the rows that pass conds such a
-// column has a single value, so the remaining columns of the key are unique on
-// their own. For example, with the primary key (a, b, c) and the conditions
-// a = 1 and b = 2, c alone is a key.
+// AppendKeysWithoutConstCols returns keys extended with each key of reducible
+// without the columns that conds fix to a constant. Among the rows that pass
+// conds such a column has a single value, so the remaining columns of the key
+// are unique on their own. For example, with the primary key (a, b, c) and the
+// conditions a = 1 and b = 2, c alone is a key.
 // A key whose columns are all fixed is left alone: it means at most one row,
 // which CheckMaxOneRowCond reports.
-func AppendKeysWithoutConstCols(schema *expression.Schema, conds []expression.Expression) {
-	if len(schema.PKOrUK) == 0 && len(schema.NullableUK) == 0 {
-		return
+//
+// reducible must only hold keys of indexes without prefix columns. An index
+// such as (a, s(1)) allows two rows whose s values are equal under the
+// collation but differ in the indexed prefix, so neither `a = 1` makes s
+// unique nor `s = 'x'` makes a unique.
+func AppendKeysWithoutConstCols(keys, reducible []expression.KeyInfo, conds []expression.Expression) []expression.KeyInfo {
+	if len(reducible) == 0 {
+		return keys
 	}
 	var constCols map[int64]struct{}
 	for _, cond := range conds {
@@ -186,14 +191,9 @@ func AppendKeysWithoutConstCols(schema *expression.Schema, conds []expression.Ex
 		}
 	}
 	if len(constCols) == 0 {
-		return
+		return keys
 	}
-	schema.PKOrUK = appendKeysWithoutCols(schema.PKOrUK, constCols)
-	schema.NullableUK = appendKeysWithoutCols(schema.NullableUK, constCols)
-}
-
-func appendKeysWithoutCols(keys []expression.KeyInfo, constCols map[int64]struct{}) []expression.KeyInfo {
-	for _, key := range keys[:len(keys):len(keys)] {
+	for _, key := range reducible {
 		var reduced expression.KeyInfo
 		for i, col := range key {
 			if _, ok := constCols[col.UniqueID]; !ok {
@@ -247,6 +247,11 @@ func columnFixedToConst(cond expression.Expression) *expression.Column {
 			return nil
 		}
 	}
+	// A deferred constant, such as a non-deterministic function kept for the
+	// plan cache, is evaluated again for each row and fixes nothing.
+	if con.DeferredExpr != nil {
+		return nil
+	}
 	colType, conType := col.RetType, con.RetType
 	if colType == nil || conType == nil {
 		return nil
@@ -260,7 +265,10 @@ func columnFixedToConst(cond expression.Expression) *expression.Column {
 		if et := conType.EvalType(); et != types.ETInt && et != types.ETDecimal {
 			return nil
 		}
-	case mysql.TypeDate, mysql.TypeDatetime, mysql.TypeTimestamp:
+	// A TIMESTAMP column is left out: it is compared in the session time zone,
+	// where two stored instants can show the same local time (the repeated hour
+	// at the end of daylight saving time) and so both equal one constant.
+	case mysql.TypeDate, mysql.TypeDatetime:
 		if conType.EvalType() != types.ETDatetime {
 			return nil
 		}
