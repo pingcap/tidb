@@ -17,6 +17,7 @@ package session
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/pingcap/errors"
@@ -59,18 +60,27 @@ type txnManager struct {
 	reservedOptimisticProviders [2]isolation.OptimisticTxnContextProvider
 
 	// used for slow transaction logs
-	events          []event
-	lastInstant     time.Time
-	enterTxnInstant time.Time
+	events           []event
+	deferredSQLBytes int
+	lastInstant      time.Time
+	enterTxnInstant  time.Time
 }
 
+// maxDeferredSQLBytes limits the raw SQL retained for deferred redaction per transaction.
+const maxDeferredSQLBytes = 64 * 1024
+
 type event struct {
-	event    string
-	duration time.Duration
+	event      string
+	duration   time.Duration
+	redactMode string
 }
 
 func (s event) MarshalLogObject(enc zapcore.ObjectEncoder) error {
-	enc.AddString("event", s.event)
+	eventText := s.event
+	if s.redactMode != "" {
+		eventText = parser.Normalize(eventText, s.redactMode)
+	}
+	enc.AddString("event", eventText)
 	enc.AddDuration("gap", s.duration)
 	return nil
 }
@@ -189,6 +199,10 @@ func (m *txnManager) OnTxnEnd() {
 			zap.Objects("events", m.events),
 		)
 	}
+	// Release raw SQL retained for lazy redaction, including in the slice's backing array.
+	clear(m.events)
+	m.events = m.events[:0]
+	m.deferredSQLBytes = 0
 
 	m.lastInstant = time.Now()
 }
@@ -208,9 +222,23 @@ func (m *txnManager) OnStmtStart(ctx context.Context, node ast.StmtNode) error {
 	var sql string
 	if node != nil {
 		sql = node.OriginalText()
-		sql = parser.Normalize(sql, m.sctx.GetSessionVars().EnableRedactLog)
 	}
-	m.recordEvent(sql)
+	stmtEvent := m.recordEvent(sql)
+	if node != nil {
+		mode := m.sctx.GetSessionVars().EnableRedactLog
+		if mode != "" && mode != errors.RedactLogDisable {
+			if len(sql) > maxDeferredSQLBytes-m.deferredSQLBytes {
+				// Normalize eagerly once the budget cannot fit this statement. Leave
+				// redactMode empty so MARKER output is not normalized again at logging.
+				stmtEvent.event = parser.Normalize(sql, mode)
+			} else {
+				// AST text can share storage with a much larger multi-statement input.
+				stmtEvent.event = strings.Clone(sql)
+				stmtEvent.redactMode = mode
+				m.deferredSQLBytes += len(sql)
+			}
+		}
+	}
 	return m.ctxProvider.OnStmtStart(ctx, m.stmtNode)
 }
 
@@ -270,20 +298,23 @@ func (m *txnManager) OnStmtCommit(ctx context.Context) error {
 	return m.ctxProvider.OnStmtCommit(ctx)
 }
 
-func (m *txnManager) recordEvent(eventName string) {
+func (m *txnManager) recordEvent(eventName string) *event {
 	if m.events == nil {
 		m.resetEvents()
 	}
 	m.events = append(m.events, event{event: eventName, duration: time.Since(m.lastInstant)})
 	m.lastInstant = time.Now()
+	return &m.events[len(m.events)-1]
 }
 
 func (m *txnManager) resetEvents() {
 	if m.events == nil {
 		m.events = make([]event, 0, 10)
 	} else {
+		clear(m.events)
 		m.events = m.events[:0]
 	}
+	m.deferredSQLBytes = 0
 	m.enterTxnInstant = time.Now()
 }
 

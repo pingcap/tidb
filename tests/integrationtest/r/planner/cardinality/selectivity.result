@@ -1389,13 +1389,13 @@ TableReader	8000.00	root		data:Selection
   └─TableFullScan	10000.00	cop[tikv]	table:t	keep order:false, stats:pseudo
 explain format = 'brief' select * from t where b like '%test%';
 id	estRows	task	access object	operator info
-TableReader	1000.00	root		data:Selection
-└─Selection	1000.00	cop[tikv]		like(planner__cardinality__selectivity.t.b, "%test%", 92)
+TableReader	216.00	root		data:Selection
+└─Selection	216.00	cop[tikv]		like(planner__cardinality__selectivity.t.b, "%test%", 92)
   └─TableFullScan	10000.00	cop[tikv]	table:t	keep order:false, stats:pseudo
 explain format = 'brief' select * from t where b not like '%test%';
 id	estRows	task	access object	operator info
-TableReader	9000.00	root		data:Selection
-└─Selection	9000.00	cop[tikv]		not(like(planner__cardinality__selectivity.t.b, "%test%", 92))
+TableReader	9784.00	root		data:Selection
+└─Selection	9784.00	cop[tikv]		not(like(planner__cardinality__selectivity.t.b, "%test%", 92))
   └─TableFullScan	10000.00	cop[tikv]	table:t	keep order:false, stats:pseudo
 explain format = 'brief' select * from t where b regexp '.*test.*';
 id	estRows	task	access object	operator info
@@ -1409,8 +1409,8 @@ TableReader	9000.00	root		data:Selection
   └─TableFullScan	10000.00	cop[tikv]	table:t	keep order:false, stats:pseudo
 explain format = 'brief' select * from t where b like '%test%' and a + 10 > 100;
 id	estRows	task	access object	operator info
-TableReader	1000.00	root		data:Selection
-└─Selection	1000.00	cop[tikv]		gt(plus(planner__cardinality__selectivity.t.a, 10), 100), like(planner__cardinality__selectivity.t.b, "%test%", 92)
+TableReader	216.00	root		data:Selection
+└─Selection	216.00	cop[tikv]		gt(plus(planner__cardinality__selectivity.t.a, 10), 100), like(planner__cardinality__selectivity.t.b, "%test%", 92)
   └─TableFullScan	10000.00	cop[tikv]	table:t	keep order:false, stats:pseudo
 explain format = 'brief' select * from t where b not like '%test%' and a + 10 > 100;
 id	estRows	task	access object	operator info
@@ -1419,6 +1419,6 @@ TableReader	8000.00	root		data:Selection
   └─TableFullScan	10000.00	cop[tikv]	table:t	keep order:false, stats:pseudo
 explain format = 'brief' select * from t where b like '%test%' or a + 10 > 100;
 id	estRows	task	access object	operator info
-TableReader	8200.00	root		data:Selection
-└─Selection	8200.00	cop[tikv]		or(like(planner__cardinality__selectivity.t.b, "%test%", 92), gt(plus(planner__cardinality__selectivity.t.a, 10), 100))
+TableReader	8043.20	root		data:Selection
+└─Selection	8043.20	cop[tikv]		or(like(planner__cardinality__selectivity.t.b, "%test%", 92), gt(plus(planner__cardinality__selectivity.t.a, 10), 100))
   └─TableFullScan	10000.00	cop[tikv]	table:t	keep order:false, stats:pseudo
