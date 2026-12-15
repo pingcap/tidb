@@ -276,6 +276,9 @@ type RestoreTablesContext struct {
 	CompactProtectEndKey   []byte
 	// tool client
 	Glue glue.Glue
+
+	// InvalidateSplitRegions receives the planned split keys after successful ingestion.
+	InvalidateSplitRegions func(context.Context, [][]byte)
 }
 
 func (rc *SnapClient) RestoreTables(ctx context.Context, rtCtx RestoreTablesContext) error {
@@ -320,6 +323,10 @@ func (rc *SnapClient) RestoreTables(ctx context.Context, rtCtx RestoreTablesCont
 		return errors.Trace(err)
 	}
 
+	// Release the split keys before ingestion when no callback will use them.
+	if rtCtx.InvalidateSplitRegions == nil {
+		sortedSplitKeys = nil
+	}
 	if err := glue.WithProgress(ctx, rtCtx.Glue, "Download&Ingest SST", int64(len(tableIDWithFilesGroup)), !rtCtx.LogProgress, func(updateCh glue.Progress) error {
 		if err := rc.RestoreSSTFiles(ctx, tableIDWithFilesGroup, updateCh.IncBy); err != nil {
 			return errors.Trace(err)
@@ -337,6 +344,9 @@ func (rc *SnapClient) RestoreTables(ctx context.Context, rtCtx RestoreTablesCont
 		return errors.Trace(err)
 	}
 
+	if rtCtx.InvalidateSplitRegions != nil {
+		rtCtx.InvalidateSplitRegions(ctx, sortedSplitKeys)
+	}
 	return nil
 }
 

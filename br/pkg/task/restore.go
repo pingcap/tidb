@@ -2069,7 +2069,10 @@ func runSnapshotRestore(c context.Context, mgr *conn.Mgr, g glue.Glue, cmdName s
 		}
 	}
 
-	compactProtectStartKey, compactProtectEndKey := encodeCompactAndCheckKey(mgr.GetStorage().GetCodec(), preAllocRange)
+	// Incremental snapshots lack the metadata needed to validate checksums.
+	checksumEnabled := cfg.Checksum && !client.IsIncremental()
+	store := mgr.GetStorage()
+	compactProtectStartKey, compactProtectEndKey := encodeCompactAndCheckKey(store.GetCodec(), preAllocRange)
 	rtCtx := snapclient.RestoreTablesContext{
 		LogProgress:    cfg.LogProgress,
 		SplitSizeBytes: kvConfigs.MergeRegionSize.Value,
@@ -2089,14 +2092,15 @@ func runSnapshotRestore(c context.Context, mgr *conn.Mgr, g glue.Glue, cmdName s
 
 		Glue: g,
 	}
+	if checksumEnabled {
+		rtCtx.InvalidateSplitRegions = newSplitRegionInvalidator(store)
+	}
 	if err := client.RestoreTables(ctx, rtCtx); err != nil {
 		return errors.Trace(err)
 	}
 
 	plCtx := snapclient.PipelineContext{
-		// pipeline checksum only when enabled and is not incremental snapshot repair mode cuz incremental doesn't have
-		// enough information in backup meta to validate checksum
-		Checksum:             cfg.Checksum && !client.IsIncremental(),
+		Checksum:             checksumEnabled,
 		LoadStats:            cfg.LoadStats,
 		LoadStatsPhysical:    loadStatsPhysical,
 		LoadSysTablePhysical: loadSysTablePhysical,
@@ -2107,7 +2111,7 @@ func runSnapshotRestore(c context.Context, mgr *conn.Mgr, g glue.Glue, cmdName s
 		StatsConcurrency:    cfg.StatsConcurrency,
 		RestoreTS:           restoreTS,
 
-		KvClient:   mgr.GetStorage().GetClient(),
+		KvClient:   store.GetClient(),
 		ExtStorage: s,
 		Glue:       g,
 	}
