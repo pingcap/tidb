@@ -162,9 +162,8 @@ pub struct ExecutionDetailTiming {
 /// the physical RPC start instant; the tree supplies source-exact offsets.
 pub type ExecutionDetailsTraceHandler = Arc<dyn Fn(Instant, &ExecutionDetailSpan) + Send + Sync>;
 
-tokio::task_local! {
-    static EXECUTION_DETAILS_TRACE_HANDLER: ExecutionDetailsTraceHandler;
-}
+pub mod scopes;
+use scopes::EXECUTION_DETAILS_TRACE_HANDLER;
 
 /// Enable TiKV execution-detail tracing for one asynchronous operation.
 ///
@@ -356,12 +355,7 @@ impl ClientSpanScope {
     }
 }
 
-tokio::task_local! {
-    static CLIENT_SPAN_SCOPE: ClientSpanScope;
-    static SEND_REQ_SPAN: SendReqSpan;
-    static ASYNC_FIRST_SEND: Arc<AtomicBool>;
-    static RPC_SEND_ASYNC: bool;
-}
+use scopes::{ASYNC_FIRST_SEND, CLIENT_SPAN_SCOPE, RPC_SEND_ASYNC, SEND_REQ_SPAN};
 
 /// Span ids are unique per process; zero is never allocated.
 static NEXT_CLIENT_SPAN_ID: AtomicU64 = AtomicU64::new(1);
@@ -662,7 +656,7 @@ struct Traced<F, S, T: 'static, G> {
     // Dropped first, as the awaited future of the wrapper's `async fn` was.
     #[pin]
     future: Option<F>,
-    key: &'static tokio::task::LocalKey<T>,
+    key: &'static scopes::Key<T>,
     setup: Option<S>,
     scope: Option<T>,
     guard: Option<G>,
@@ -675,7 +669,7 @@ where
     T: Clone + 'static,
     G: TracedGuard,
 {
-    fn new(key: &'static tokio::task::LocalKey<T>, setup: S, future: F) -> Self {
+    fn new(key: &'static scopes::Key<T>, setup: S, future: F) -> Self {
         Self {
             future: Some(future),
             key,
@@ -1186,10 +1180,7 @@ lazy_static! {
         RwLock::new(Arc::new(no_op_grpc_trace_injector));
 }
 
-tokio::task_local! {
-    static GRPC_OPEN_TRACING_ENABLED: bool;
-    static ACTIVE_TRACE_CONTEXT: TraceContext;
-}
+use scopes::{ACTIVE_TRACE_CONTEXT, GRPC_OPEN_TRACING_ENABLED};
 
 /// Run an asynchronous client operation with an active trace context.
 ///
@@ -1224,7 +1215,7 @@ where
 #[pin_project::pin_project(project = InheritedShardProj)]
 pub(crate) enum InheritedShardFuture<F: Future> {
     Direct(#[pin] F),
-    TraceOnly(#[pin] tokio::task::futures::TaskLocalFuture<TraceContext, F>),
+    TraceOnly(#[pin] scopes::Scoped<TraceContext, F>),
     Full(#[pin] std::pin::Pin<Box<dyn Future<Output = F::Output> + Send>>),
 }
 

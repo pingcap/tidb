@@ -134,9 +134,7 @@ impl ExecDetails {
     }
 }
 
-tokio::task_local! {
-    static CURRENT_EXEC_DETAILS: Arc<ExecDetails>;
-}
+use crate::trace::scopes::CURRENT_EXEC_DETAILS;
 
 pub async fn with_exec_details<F>(details: Arc<ExecDetails>, future: F) -> F::Output
 where
