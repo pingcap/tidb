@@ -106,6 +106,20 @@ pub trait GlobalVarAccessor: crate::GlobalSysvarAccessor + std::fmt::Debug {
             .is_ok_and(|value| value == "ON" || value == "1")
     }
 
+    /// Go's typed `tidb_enable_prepared_plan_cache_memory_monitor` global.
+    fn prepared_plan_cache_memory_monitor(&self) -> bool {
+        self.get("tidb_enable_prepared_plan_cache_memory_monitor")
+            .map_or(true, |value| value.eq_ignore_ascii_case("ON") || value == "1")
+    }
+
+    /// Go's `vardef.PreparedPlanCacheMemoryGuardRatio`.
+    fn prepared_plan_cache_memory_guard_ratio(&self) -> f64 {
+        self.get("tidb_prepared_plan_cache_memory_guard_ratio")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(tidb_vardef::defaults::DEF_TIDB_PREP_PLAN_CACHE_MEMORY_GUARD_RATIO)
+    }
+
     /// Go's typed `tidb_enable_slow_log` instance switch.
     fn enable_slow_log(&self) -> bool {
         self.get(tidb_vardef::tidb_vars::TIDB_ENABLE_SLOW_LOG)

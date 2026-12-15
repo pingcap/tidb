@@ -2134,6 +2134,18 @@ impl SessionVars {
         self.globals().enable_instance_plan_cache()
     }
 
+    /// Go's typed `tidb_enable_prepared_plan_cache_memory_monitor` global.
+    #[must_use]
+    pub fn prepared_plan_cache_memory_monitor(&self) -> bool {
+        self.globals().prepared_plan_cache_memory_monitor()
+    }
+
+    /// Go's `vardef.PreparedPlanCacheMemoryGuardRatio`.
+    #[must_use]
+    pub fn prepared_plan_cache_memory_guard_ratio(&self) -> f64 {
+        self.globals().prepared_plan_cache_memory_guard_ratio()
+    }
+
     /// Go's typed `tidb_enable_slow_log` instance switch.
     #[must_use]
     pub fn enable_slow_log(&self) -> bool {

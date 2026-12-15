@@ -939,6 +939,9 @@ pub struct Session {
     /// Go's separate non-prepared statement metadata LRU.
     non_prepared_plan_cache: non_prepared_plan_cache::NonPreparedPlanCache,
     plan_cache_rebuild: tidb_executor::SessionPlanCache,
+    /// `tidb_session_plan_cache_size` parsed at a variable-table generation
+    /// (Go's typed `SessionVars.SessionPlanCacheSize`).
+    session_plan_cache_size: std::cell::Cell<Option<(u64, usize)>>,
     plan_cache_invalidation: Arc<tidb_executor::PlanCacheInvalidation>,
     /// Go `sessionctx.Context.GetStatsHandle()`.
     stats_handle: Arc<tidb_stats_handle::StatsHandle>,
@@ -1334,6 +1337,7 @@ impl Session {
             row_id_shards: Arc::default(),
             non_prepared_plan_cache: non_prepared_plan_cache::NonPreparedPlanCache::default(),
             plan_cache_rebuild: tidb_executor::SessionPlanCache::default(),
+            session_plan_cache_size: std::cell::Cell::new(None),
             plan_cache_invalidation,
             stats_handle,
             parse_warnings: None,

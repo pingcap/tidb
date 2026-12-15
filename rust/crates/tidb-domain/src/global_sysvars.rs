@@ -131,6 +131,9 @@ struct AtomicGlobalSettings {
     resource_control_enabled: std::sync::atomic::AtomicBool,
     resource_control_strict_mode: std::sync::atomic::AtomicBool,
     enable_instance_plan_cache: std::sync::atomic::AtomicBool,
+    prepared_plan_cache_memory_monitor: std::sync::atomic::AtomicBool,
+    /// `f64::to_bits` of the guard ratio.
+    prepared_plan_cache_memory_guard_ratio: std::sync::atomic::AtomicU64,
     enable_noop_variables: std::sync::atomic::AtomicBool,
     query_log_max_len: std::sync::atomic::AtomicI32,
 }
@@ -151,6 +154,10 @@ impl Default for AtomicGlobalSettings {
                 tidb_vardef::defaults::DEF_TIDB_RESOURCE_CONTROL_STRICT_MODE,
             ),
             enable_instance_plan_cache: std::sync::atomic::AtomicBool::new(false),
+            prepared_plan_cache_memory_monitor: std::sync::atomic::AtomicBool::new(true),
+            prepared_plan_cache_memory_guard_ratio: std::sync::atomic::AtomicU64::new(
+                tidb_vardef::defaults::DEF_TIDB_PREP_PLAN_CACHE_MEMORY_GUARD_RATIO.to_bits(),
+            ),
             enable_noop_variables: std::sync::atomic::AtomicBool::new(
                 tidb_vardef::defaults::DEF_TIDB_ENABLE_NOOP_VARIABLES,
             ),
@@ -378,6 +385,20 @@ impl tidb_variable::GlobalVarAccessor for GlobalSysvars {
         self.atomic_settings
             .enable_instance_plan_cache
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn prepared_plan_cache_memory_monitor(&self) -> bool {
+        self.atomic_settings
+            .prepared_plan_cache_memory_monitor
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn prepared_plan_cache_memory_guard_ratio(&self) -> f64 {
+        f64::from_bits(
+            self.atomic_settings
+                .prepared_plan_cache_memory_guard_ratio
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
     }
 
     fn enable_slow_log(&self) -> bool {
@@ -847,6 +868,11 @@ impl GlobalSysvars {
         let inst_pc = effective("tidb_enable_instance_plan_cache");
         let enable_instance_plan_cache =
             inst_pc.eq_ignore_ascii_case("on") || inst_pc == "1";
+        let monitor = effective("tidb_enable_prepared_plan_cache_memory_monitor");
+        let prepared_plan_cache_memory_monitor = monitor.eq_ignore_ascii_case("on") || monitor == "1";
+        let prepared_plan_cache_memory_guard_ratio = effective("tidb_prepared_plan_cache_memory_guard_ratio")
+            .parse::<f64>()
+            .unwrap_or(tidb_vardef::defaults::DEF_TIDB_PREP_PLAN_CACHE_MEMORY_GUARD_RATIO);
         let noop_vars = effective(tidb_vardef::tidb_vars::TIDB_ENABLE_NOOP_VARIABLES);
         let enable_noop_variables =
             noop_vars.eq_ignore_ascii_case("on") || noop_vars == "1";
@@ -875,6 +901,12 @@ impl GlobalSysvars {
         self.atomic_settings
             .enable_instance_plan_cache
             .store(enable_instance_plan_cache, ord);
+        self.atomic_settings
+            .prepared_plan_cache_memory_monitor
+            .store(prepared_plan_cache_memory_monitor, ord);
+        self.atomic_settings
+            .prepared_plan_cache_memory_guard_ratio
+            .store(prepared_plan_cache_memory_guard_ratio.to_bits(), ord);
         self.atomic_settings
             .enable_noop_variables
             .store(enable_noop_variables, ord);
