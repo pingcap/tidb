@@ -166,7 +166,7 @@ func TestParquetWriterFlushesRowGroupByMemoryLimit(t *testing.T) {
 		require.Equal(t, len(groups), reader.NumRowGroups())
 		for groupIndex, rows := range groups {
 			rowGroup := reader.RowGroup(groupIndex)
-			for columnIndex := 0; columnIndex < 2; columnIndex++ {
+			for columnIndex := range 2 {
 				expected := make([]string, 0)
 				levels := make([]int16, len(rows))
 				for rowIndex, row := range rows {
