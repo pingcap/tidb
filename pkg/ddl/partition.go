@@ -4642,8 +4642,36 @@ func checkExchangePartitionRecordValidation(
 			// Routing sees BIT values materialized to their declared byte width,
 			// while pushed-down validation can see the full legacy payload.
 			width := col.RetType.GetFlen()
-			if width <= 56 && width == nt.Columns[col.Index].GetFlen() {
+			if width <= 56 {
 				narrowBitBytes = (width + 7) / 8
+			}
+		} else if pi.Num > 1 {
+			// For HASH expressions, normalize BIT operands before evaluating the
+			// expression. TiKV can otherwise evaluate the old, untruncated payload.
+			var source strings.Builder
+			var sourceParams []any
+			var needsDecodedSource bool
+			for i, column := range pt.Columns {
+				if i > 0 {
+					source.WriteString(", ")
+				}
+				if column.GetType() == mysql.TypeBit && column.GetFlen() <= 56 {
+					byteSize := (column.GetFlen() + 7) / 8
+					mask := uint64(1)<<(8*byteSize) - 1
+					source.WriteString("(%n & %?) as %n")
+					sourceParams = append(sourceParams, column.Name.L, mask, column.Name.L)
+					needsDecodedSource = true
+				} else {
+					source.WriteString("%n")
+					sourceParams = append(sourceParams, column.Name.L)
+				}
+			}
+			if needsDecodedSource {
+				buf.Reset()
+				buf.WriteString("select 1 from (select ")
+				buf.WriteString(source.String())
+				buf.WriteString(" from %n.%n) as decoded where ")
+				paramList = append(sourceParams, nschemaName, nt.Name.L)
 			}
 		}
 		if pi.Num == 1 {
@@ -4669,7 +4697,7 @@ func checkExchangePartitionRecordValidation(
 				buf.WriteString(") is null")
 			}
 		}
-		// Matching widths of seven bytes or fewer discard the sign bit on both sides.
+		// A target BIT value decoded to at most seven bytes cannot overflow int64.
 		if !bareBit || narrowBitBytes > 0 {
 			break
 		}

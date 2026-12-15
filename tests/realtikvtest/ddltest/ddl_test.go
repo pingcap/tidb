@@ -15,19 +15,80 @@
 package ddltest_test
 
 import (
+	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/ddl"
+	"github.com/pingcap/tidb/pkg/errno"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/tests/realtikvtest"
 	"github.com/stretchr/testify/require"
 )
+
+func TestExchangeHashPartitionValidationOnTiKV(t *testing.T) {
+	store := realtikvtest.CreateMockStoreAndSetup(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set @@tidb_enable_exchange_partition = 1")
+
+	seedLegacyBit := func(t *testing.T, value string) {
+		t.Helper()
+		tk.MustExec("create table staging (a bit(55)) partition by hash (a) partitions 1")
+		tk.MustExec("create table wide (a bit(64))")
+		tk.MustExec("insert into wide values (" + value + ")")
+		tk.MustExec("alter table staging exchange partition p0 with table wide without validation")
+		tk.MustExec("alter table staging exchange partition p0 with table nt without validation")
+	}
+	t.Run("different_bit_widths_in_hash_expression", func(t *testing.T) {
+		tk.MustExec("drop table if exists pt, nt, staging, wide")
+		tk.MustExec("create table pt (a bit(8)) partition by hash (-a) partitions 3")
+		tk.MustExec("create table nt (a bit(9))")
+		tk.MustExec("insert into nt values (256)")
+		tk.MustGetErrCode("alter table pt exchange partition p1 with table nt", errno.ErrRowDoesNotMatchPartition)
+		tk.MustExec("alter table pt exchange partition p0 with table nt")
+		tk.MustQuery("select hex(a) from pt partition (p0)").Check(testkit.Rows("0"))
+	})
+
+	t.Run("pushed_down_hash_filter", func(t *testing.T) {
+		tk.MustExec("drop table if exists pt, nt, staging, wide")
+		tk.MustExec("create table pt (a bit(55)) partition by hash (a) partitions 3")
+		tk.MustExec("create table nt (a bit(55))")
+		seedLegacyBit(t, "0x8080000000000001")
+
+		type validationQuery struct {
+			sql    string
+			params []any
+		}
+		var captured atomic.Pointer[validationQuery]
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeExchangePartitionValidationQuery", func(sql string, params []any) {
+			captured.Store(&validationQuery{sql, append([]any(nil), params...)})
+		})
+		tk.MustGetErrCode("alter table pt exchange partition p1 with table nt", errno.ErrRowDoesNotMatchPartition)
+		query := captured.Load()
+		require.NotNil(t, query)
+		ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
+		rows, _, err := tk.Session().GetRestrictedSQLExecutor().ExecRestrictedSQL(ctx, nil, "explain "+query.sql, query.params...)
+		require.NoError(t, err)
+		pushedDown := false
+		for _, row := range rows {
+			if strings.Contains(row.GetString(0), "Selection") && row.GetString(2) == "cop[tikv]" {
+				pushedDown = true
+			}
+		}
+		require.True(t, pushedDown, "exchange validation filter should run in TiKV")
+		tk.MustGetErrCode("alter table pt exchange partition p2 with table nt", errno.ErrRowDoesNotMatchPartition)
+		tk.MustExec("alter table pt exchange partition p0 with table nt")
+		tk.MustQuery("select hex(a) from pt partition (p0)").Check(testkit.Rows("80000000000001"))
+	})
+}
 
 func init() {
 	config.UpdateGlobal(func(conf *config.Config) {

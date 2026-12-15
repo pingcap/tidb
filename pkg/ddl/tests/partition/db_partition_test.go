@@ -3648,6 +3648,38 @@ interval (10) first partition less than (10) last partition less than (50) null 
 
 func TestExchangeHashPartitionValidation(t *testing.T) {
 	store := testkit.CreateMockStore(t)
+	t.Run("different_bit_widths_in_hash_expression", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("set @@tidb_enable_exchange_partition = 1")
+		tk.MustExec("drop table if exists pt, nt")
+		tk.MustExec("create table pt (a bit(8)) partition by hash (-a) partitions 3")
+		tk.MustExec("create table nt (a bit(9))")
+		tk.MustExec("insert into nt values (256)")
+		tk.MustGetErrCode("alter table pt exchange partition p1 with table nt", errno.ErrRowDoesNotMatchPartition)
+		tk.MustExec("alter table pt exchange partition p0 with table nt")
+		tk.MustQuery("select hex(a) from pt partition (p0)").Check(testkit.Rows("0"))
+	})
+	t.Run("same_bit_byte_width_skips_validation", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("set @@tidb_enable_exchange_partition = 1")
+		tk.MustExec("drop table if exists pt, nt, staging, wide")
+		tk.MustExec("create table pt (a bit(56)) partition by hash (a) partitions 1")
+		tk.MustExec("create table nt (a bit(55))")
+		tk.MustExec("create table staging (a bit(55)) partition by hash (a) partitions 1")
+		tk.MustExec("create table wide (a bit(64))")
+		tk.MustExec("insert into wide values (0x8000000000000001)")
+		tk.MustExec("alter table staging exchange partition p0 with table wide without validation")
+		tk.MustExec("alter table staging exchange partition p0 with table nt without validation")
+		var queried atomic.Bool
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeExchangePartitionValidationQuery", func(string, []any) {
+			queried.Store(true)
+		})
+		tk.MustExec("alter table pt exchange partition p0 with table nt")
+		require.False(t, queried.Load())
+		tk.MustQuery("select hex(a) from pt partition (p0)").Check(testkit.Rows("1"))
+	})
 	tests := []struct {
 		columnType string
 		value      string
