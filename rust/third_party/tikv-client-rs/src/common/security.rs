@@ -189,6 +189,7 @@ impl SecurityManager {
         if let Some(connect_timeout) = connect_timeout {
             channel = channel.connect_timeout(connect_timeout);
         }
+        let channel = channel.executor(crate::go::LocalExecutor);
         Ok(factory(channel.connect().await?))
     }
 

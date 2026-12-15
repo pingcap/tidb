@@ -108,6 +108,25 @@ pub(crate) fn sleep(wait: std::time::Duration) -> Pin<Box<dyn Future<Output = ()
     }
 }
 
+/// The executor of a store channel's gRPC tasks (its HTTP/2 connection,
+/// its request buffer and request-body pipes): goroutines kept on the
+/// dialing thread ([`go_local`]). client-go's transport goroutines run on
+/// the P that readied them, so a response readies its caller there (Go's
+/// `runnext`); a tokio task waking a goroutine waits until the thread has
+/// run its other tasks and turned its I/O driver (16 us from a batch
+/// response to its caller on one thread). Without an embedder's
+/// goroutines, tokio tasks (tonic's own executor).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LocalExecutor;
+
+impl hyper::rt::Executor<Pin<Box<dyn Future<Output = ()> + Send>>> for LocalExecutor {
+    fn execute(&self, future: Pin<Box<dyn Future<Output = ()> + Send>>) {
+        if let Err(future) = go_local(future) {
+            drop(tokio::spawn(future));
+        }
+    }
+}
+
 /// A goroutine started by [`go_local`].
 pub(crate) struct LocalGoroutine {
     abort: AbortHandle,
@@ -225,7 +244,10 @@ mod tests {
                 SPAWNED.fetch_add(1, Ordering::SeqCst);
                 drop(tokio::spawn(job));
             },
-            spawn_local: |job| drop(tokio::spawn(job)),
+            spawn_local: |job| {
+                LOCAL.fetch_add(1, Ordering::SeqCst);
+                drop(tokio::spawn(job));
+            },
             gosched: || {
                 GOSCHED.fetch_add(1, Ordering::SeqCst);
             },
@@ -234,6 +256,26 @@ mod tests {
                 Box::pin(tokio::time::sleep(wait))
             },
         });
+    }
+
+    static LOCAL: AtomicUsize = AtomicUsize::new(0);
+
+    /// On the embedder's goroutines, a store channel's tasks (its HTTP/2
+    /// connection, buffer and body pipes) start as goroutines on the
+    /// dialing thread.
+    #[tokio::test]
+    async fn a_store_channel_task_is_a_local_goroutine() {
+        install();
+        let before = LOCAL.load(Ordering::SeqCst);
+        let (done, ran) = oneshot::channel();
+        hyper::rt::Executor::execute(
+            &LocalExecutor,
+            Box::pin(async move {
+                let _ = done.send(());
+            }) as Pin<Box<dyn Future<Output = ()> + Send>>,
+        );
+        ran.await.unwrap();
+        assert_eq!(LOCAL.load(Ordering::SeqCst) - before, 1);
     }
 
     static SLEPT: AtomicUsize = AtomicUsize::new(0);
