@@ -195,9 +195,10 @@ func GeneratePlanCacheStmtWithAST(ctx context.Context, sctx sessionctx.Context, 
 		}
 	}
 
-	var p base.Plan
 	destBuilder, _ := NewPlanBuilder().Init(sctx.GetPlanCtx(), ret.InfoSchema, hint.NewQBHintHandler(nil))
-	p, err = destBuilder.Build(ctx, nodeW)
+	// TODO(tidb#74342): Revisit this PREPARE-only flag once FTS score projections handle empty plans.
+	destBuilder.hasUnboundParams = isPrepStmt && paramCount > 0
+	p, err := destBuilder.Build(ctx, nodeW)
 	if err != nil {
 		return nil, nil, 0, err
 	}
