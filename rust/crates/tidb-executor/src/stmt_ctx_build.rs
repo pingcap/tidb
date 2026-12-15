@@ -193,7 +193,7 @@ pub struct StatementVarSnapshot {
 }
 
 struct StatementExtraVars {
-    executor_session_vars: (u64, bool, bool, String),
+    executor_session_vars: (u64, bool, bool, std::sync::Arc<str>),
     tiflash_compute_dispatch_policy: std::sync::Arc<str>,
     allow_tiflash_fallback: bool,
     enable_vectorized_expression: bool,
@@ -1350,7 +1350,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                             tidb_vardef::tidb_vars::TIDB_TRACK_AGGREGATE_MEMORY_USAGE,
                             tidb_vardef::defaults::DEF_TIDB_TRACK_AGGREGATE_MEMORY_USAGE,
                         ),
-                        system(tidb_vardef::tidb_vars::TIDB_SLOW_QUERY_FILE).map(std::borrow::Cow::into_owned).unwrap_or_default(),
+                        std::sync::Arc::from(system(tidb_vardef::tidb_vars::TIDB_SLOW_QUERY_FILE).unwrap_or_default().as_ref()),
                     )
                 },
             tiflash_compute_dispatch_policy: {
@@ -1738,7 +1738,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         let allow_agg_push_down = snapshot.allow_agg_push_down;
         let enable_3_stage_distinct_agg = snapshot.enable_3_stage_distinct_agg;
         let enable_3_stage_multi_distinct_agg = snapshot.enable_3_stage_multi_distinct_agg;
-        let tiflash_pre_agg_mode = snapshot.tiflash_pre_agg_mode.clone();
+        let tiflash_pre_agg_mode = snapshot.tiflash_pre_agg_mode.as_str();
         let partial_ordered_index_for_topn = snapshot.partial_ordered_index_for_topn;
         let enable_unsafe_substitute = snapshot.enable_unsafe_substitute;
         let enable_force_inline_cte = snapshot.enable_force_inline_cte;
@@ -1916,7 +1916,10 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             telemetry_info: Arc::clone(self.telemetry_info_ref()),
             sequences: Some(self.sequence_snapshot()),
             sequence_state: Arc::clone(self.sequence_last_values_ref()),
-            resource_group_name: self.active_resource_group().to_owned().into(),
+            resource_group_name: match self.active_resource_group() {
+                "default" => tidb_sessionctx::default_resource_group_name(),
+                name => name.into(),
+            },
             isolation_read_engines,
             select_limit: snapshot.select_limit,
             connection_charset,
@@ -1962,7 +1965,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_allow_agg_push_down(allow_agg_push_down)
                     .with_enable_3_stage_distinct_agg(enable_3_stage_distinct_agg)
                     .with_enable_3_stage_multi_distinct_agg(enable_3_stage_multi_distinct_agg)
-                    .with_tiflash_pre_agg_mode(tiflash_pre_agg_mode.clone())
+                    .with_tiflash_pre_agg_mode(tiflash_pre_agg_mode)
                     .with_partial_ordered_index_for_topn(partial_ordered_index_for_topn)
                     .with_ordering_index_selectivity_ratio(ordering_index_selectivity_ratio)
                     .with_index_join_max_scan_rows_ratio(index_join_max_scan_rows_ratio)
@@ -2348,7 +2351,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 .with_allow_agg_push_down(allow_agg_push_down)
                 .with_enable_3_stage_distinct_agg(enable_3_stage_distinct_agg)
                 .with_enable_3_stage_multi_distinct_agg(enable_3_stage_multi_distinct_agg)
-                .with_tiflash_pre_agg_mode(tiflash_pre_agg_mode.clone())
+                .with_tiflash_pre_agg_mode(tiflash_pre_agg_mode)
                 .with_partial_ordered_index_for_topn(partial_ordered_index_for_topn)
                 .with_ordering_index_selectivity_ratio(ordering_index_selectivity_ratio)
                 .with_index_join_max_scan_rows_ratio(index_join_max_scan_rows_ratio)

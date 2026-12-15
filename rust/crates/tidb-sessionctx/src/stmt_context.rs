@@ -2101,7 +2101,7 @@ pub struct StmtContextData {
     reorg: bool,
     current_db: Option<String>,
     current_user: Option<String>,
-    auth_plugin: String,
+    auth_plugin: std::borrow::Cow<'static, str>,
     connection_info: Option<Arc<tidb_variable::connection_info::ConnectionInfo>>,
     login_user: Option<String>,
     /// Go `tablelock.TableLockContext` of the session running the statement.
@@ -2869,7 +2869,7 @@ pub struct StmtContextData {
     /// Go `SessionVars.TrackAggregateMemoryUsage`.
     track_aggregate_memory_usage: bool,
     /// Go `SessionVars.SlowQueryFile` (`tidb_slow_query_file`).
-    slow_query_file: String,
+    slow_query_file: Arc<str>,
     /// Which `ResetContextOfStmt` arm built this context; see
     /// [`StatementClass`]. It is an INPUT to [`StmtContext::push_down_flags`],
     /// which is why it rides the context rather than being re-derived at the
@@ -3611,7 +3611,7 @@ context_configuration! {
         tiflash_fine_grained_shuffle_batch_size: u64,
         enable_parallel_hashagg_spill: bool,
         track_aggregate_memory_usage: bool,
-        slow_query_file: String,
+        slow_query_file: Arc<str>,
     ) -> Self {
         self.tiflash_fine_grained_shuffle_batch_size = tiflash_fine_grained_shuffle_batch_size;
         self.enable_parallel_hashagg_spill = enable_parallel_hashagg_spill;
@@ -4379,7 +4379,10 @@ context_configuration! {
     #[must_use]
     pub fn with_connection_info(mut self, info: Option<Arc<tidb_variable::connection_info::ConnectionInfo>>, plugin: String) -> Self {
         self.connection_info = info;
-        self.auth_plugin = plugin;
+        self.auth_plugin = static_or_owned(
+            &plugin,
+            &["mysql_native_password", "caching_sha2_password", "tidb_sm3_password", "auth_socket", "tidb_auth_token", "authentication_ldap_sasl", "authentication_ldap_simple", ""],
+        );
         self
     }
 
@@ -4766,7 +4769,7 @@ impl StmtContext {
             reorg: false,
             current_db: None,
             current_user: None,
-            auth_plugin: String::new(),
+            auth_plugin: std::borrow::Cow::Borrowed(""),
             connection_info: None,
             active_roles: None,
             login_user: None,
@@ -5043,7 +5046,7 @@ impl StmtContext {
             tiflash_fine_grained_shuffle_batch_size: tidb_vardef::defaults::DEF_TIFLASH_FINE_GRAINED_SHUFFLE_BATCH_SIZE as u64,
             enable_parallel_hashagg_spill: tidb_vardef::defaults::DEF_TIDB_ENABLE_PARALLEL_HASHAGG_SPILL,
             track_aggregate_memory_usage: tidb_vardef::defaults::DEF_TIDB_TRACK_AGGREGATE_MEMORY_USAGE,
-            slow_query_file: String::new(),
+            slow_query_file: empty_arc_str(),
             statement_class: StatementClass::Other,
             enable_stable_result_mode: false,
             ignore_inlist_plan_digest: tidb_vardef::defaults::DEF_TIDB_IGNORE_INLIST_PLAN_DIGEST,
@@ -9287,7 +9290,7 @@ impl Columns for StmtContext {
             return Some(Datum::Int(i64::from(self.track_aggregate_memory_usage)));
         }
         if name.eq_ignore_ascii_case(tidb_vardef::tidb_vars::TIDB_SLOW_QUERY_FILE) {
-            return Some(Datum::Bytes(self.slow_query_file.clone().into_bytes()));
+            return Some(Datum::Bytes(self.slow_query_file.as_bytes().to_vec()));
         }
         if matches!(scope, Some(tidb_ast::SysVarScope::Global)) {
             return self
@@ -10215,4 +10218,18 @@ fn static_or_owned(value: &str, statics: &[&'static str]) -> std::borrow::Cow<'s
         .iter()
         .find(|known| **known == value)
         .map_or_else(|| std::borrow::Cow::Owned(value.to_owned()), |known| std::borrow::Cow::Borrowed(*known))
+}
+
+/// The empty shared string, reused rather than allocated per statement.
+fn empty_arc_str() -> Arc<str> {
+    static EMPTY: std::sync::LazyLock<Arc<str>> = std::sync::LazyLock::new(|| Arc::from(""));
+    Arc::clone(&EMPTY)
+}
+
+/// The `default` resource group's name, shared rather than allocated per
+/// statement.
+#[must_use]
+pub fn default_resource_group_name() -> Arc<str> {
+    static DEFAULT: std::sync::LazyLock<Arc<str>> = std::sync::LazyLock::new(|| Arc::from("default"));
+    Arc::clone(&DEFAULT)
 }
