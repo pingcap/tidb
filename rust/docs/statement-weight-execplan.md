@@ -166,6 +166,36 @@ them at high load.
   include the store's mostly idle shared-pool loop, whose rare iterations
   last seconds.
 
+- [x] M9 (2026-12-15): transport and connections colocated. Transport
+  futures (HTTP/2 connection, buffer, body pipes, batch receive loop) are
+  goroutines on the dialing thread (0348231fa2: a goroutine a tokio task
+  woke waited 16 us for tokio's other tasks and an I/O turn); connections
+  pack onto gomaxprocs/4 workers, each with its own store pool and queue
+  (c0d40ba957). 16 thr point 58.9k vs Go 49.4k; 1 thr 80.0 vs 86.6 us.
+  Measured and explained (not levers): co-located connections never batch
+  (no other goroutine runnable at 78% of sends: they wait on TiKV); TiKV
+  reports transport_layer_load 0, so client-go's overload wait never fires.
+  Polling the reactor instead of parking right after activity
+  (`rerun` while active within 50/100 us) raised latency (1 thr 85-86 vs
+  83 us, 16 thr 230 vs 219): each poll is a user-event trigger plus a
+  zero-timeout kevent through tokio's park, so readiness is seen no
+  sooner than a blocking kevent wakes.
+- [ ] M10 point Get in client-go's shape (~5 us/q). The Get runs through
+  Dispatch -> ResolveLockForRead -> RetryableMultiRegion -> shard handler ->
+  send_req_once (7.5 us of layers on the connection goroutine; Go's
+  KVSnapshot.get layers ~2.2). Port `KVSnapshot.get`'s loop directly
+  (LocateKey, SendReqCtx, region error, key error -> resolve), reusing the
+  leaf functions the plan handlers use, and build the request once per
+  snapshot read instead of a plan per call.
+- [ ] M11 cached point plan open (~4 us/q): Go's point-plan short path
+  (`ExecStmt.PointGet`, `IsSafeToReusePointGetExecutor`) and the
+  statement-context acquire (1.75 us) in place.
+- [ ] M12 plan-cache hit and statement setup (~4 us/q): bind 1.7, reset 1.1,
+  implicit transaction 0.7.
+- [ ] M13 gRPC transport (~3 us/q): tonic + h2 8.6 us/q vs Go's grpc ~5.
+- [ ] M14 allocation and copies (~10 us/q spread): count allocations per
+  query and remove them path by path.
+
 ## Decision Log
 
 - 2026-12-14: M5 homes the shared pool on a goroutine worker instead of the
