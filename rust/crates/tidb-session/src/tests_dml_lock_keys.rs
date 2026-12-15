@@ -418,7 +418,7 @@ fn tidb_lock_unchanged_keys_default_and_assignment() {
 }
 
 /// Go's DML writes rows through the shared `table.Table`; the `InfoSchema`
-/// does not move when rows do. An UPDATE or DELETE of a row therefore leaves
+/// does not move when rows do. An INSERT, UPDATE or DELETE of a row leaves
 /// the session's catalog image as it was (the port used to copy the image and
 /// bump its mutation counter for every row it wrote).
 #[test]
@@ -430,6 +430,9 @@ fn a_row_write_leaves_the_catalog_image_alone() {
     let before = catalog_version(&session);
     session.run("UPDATE t SET v = v + 10 WHERE id <= 2").unwrap();
     session.run("DELETE FROM t WHERE id = 3").unwrap();
+    session.run("INSERT INTO t VALUES (4, 4)").unwrap();
+    session.run("REPLACE INTO t VALUES (4, 5)").unwrap();
+    session.run("DELETE FROM t WHERE id = 4").unwrap();
     assert_eq!(catalog_version(&session), before);
     assert_eq!(
         session.run("SELECT id, v FROM t ORDER BY id").unwrap(),

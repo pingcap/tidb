@@ -3790,6 +3790,41 @@ pub struct PhysicalDmlRoot {
     /// foreign-key cascade's plan, built while the statement runs, continues
     /// the statement's plan ids.
     pub plan_id: i32,
+    /// What the executor derives from this plan and its target table, kept
+    /// for the plan's next execution (Go's executors read `t.Cols()` in
+    /// place; the port's derive owned metadata, which this keeps).
+    pub exec_memo: ExecMemo,
+}
+
+/// A slot where an executor keeps what it derived from a (cached) plan.
+/// Copies of the plan start empty; the executor validates what it finds.
+#[derive(Default)]
+pub struct ExecMemo(std::sync::Mutex<Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>>);
+
+impl ExecMemo {
+    /// The value kept, when it is a `T`.
+    #[must_use]
+    pub fn get<T: std::any::Any + Send + Sync>(&self) -> Option<std::sync::Arc<T>> {
+        let kept = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()?;
+        kept.downcast::<T>().ok()
+    }
+
+    /// Keeps `value`, replacing what was kept.
+    pub fn set<T: std::any::Any + Send + Sync>(&self, value: std::sync::Arc<T>) {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(value);
+    }
+}
+
+impl Clone for ExecMemo {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for ExecMemo {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ExecMemo")
+    }
 }
 
 /// The operation selected by Go's BuildOn{Insert,Update,Delete}FKTriggers.
@@ -6381,6 +6416,7 @@ impl PhysicalPlan {
                 insert_select: op.insert_select.clone(),
                 insert_expressions: op.insert_expressions.clone(),
                 plan_id: op.plan_id,
+                exec_memo: ExecMemo::default(),
             }),
             Self::TopN(op) => Self::TopN(PhysicalTopN {
                 base: base_of(&op.base),

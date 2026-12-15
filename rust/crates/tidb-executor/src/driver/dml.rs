@@ -395,6 +395,7 @@ pub(crate) fn run_fk_cascade(
                 root.fk_triggers.as_slice(),
                 (root.update_tables.as_slice(), root.update_assigns.as_slice()),
                 &dml,
+                Some(&root.exec_memo),
             )?;
             set_update_message(ctx, written.matched);
             Ok(written.fk)
@@ -849,7 +850,7 @@ fn run_insert_rows(
     let exchange_check =
         exchange_partition::exchange_partition_check(catalog, &database, &table_name)?;
     let TableEntry::Kv(kv) = catalog
-        .get_rows_mut_in(&database, &table_name)
+        .get_in(&database, &table_name)
         .ok_or(DriverError::unsupported("table not found in catalog"))?
     else {
         unreachable!("the INSERT target was validated before reading its source")
@@ -1105,7 +1106,7 @@ fn run_insert_rows(
             }
         }
         let TableEntry::Kv(kv) = catalog
-            .get_rows_mut_in(&database, &table_name)
+            .get_in(&database, &table_name)
             .ok_or(DriverError::unsupported("table not found in catalog"))?
         else {
             unreachable!("the INSERT target was validated before reading its source")
@@ -1389,7 +1390,7 @@ fn run_insert_rows(
         let mem_usage_of_rows = estimated(&new_rows) + estimated(&source_extras);
         mem_tracker.consume_checked(mem_usage_of_rows).map_err(DriverError::from)?;
         {
-            let kv = std::sync::Arc::make_mut(kv);
+            let kv: &tidb_table::tables::TableCommon = kv;
             if let Some(auto_offset) = auto_random_offset {
                 for (index, supplied) in &auto_random_rows {
                     if *supplied
@@ -1623,9 +1624,11 @@ fn run_insert_rows(
             catalog: &'a mut SessionExtendedInfoSchema,
             database: &str,
             table_name: &str,
-        ) -> &'a mut tidb_table::tables::TableCommon {
-            match catalog.get_rows_mut_in(database, table_name) {
-                Some(TableEntry::Kv(kv)) => std::sync::Arc::make_mut(kv),
+        ) -> std::sync::Arc<tidb_table::tables::TableCommon> {
+            // The shared table, as Go's `table.Table`: a row write does not
+            // copy the catalog entry.
+            match catalog.get_in(database, table_name) {
+                Some(TableEntry::Kv(kv)) => std::sync::Arc::clone(kv),
                 _ => unreachable!("INSERT through a view is refused above"),
             }
         }
@@ -1654,7 +1657,7 @@ fn run_insert_rows(
         // has additional duplicate semantics that must stay on the row path.
         let skip_primary_duplicate_check =
             if !resolves_conflicts && !lazy_dup_check && extra_handle_offset.is_none() {
-                match crate::with_statement_store(ctx, target(catalog, &database, &table_name), |table, store| {
+                match crate::with_statement_store_ref(ctx, &target(catalog, &database, &table_name), |table, store| {
                         table.all_clustered_insert_keys_absent(store, &new_rows, ctx)
                     })
                     .map_err(kv_write_error)?
@@ -1742,7 +1745,7 @@ fn run_insert_rows(
                             if !table.is_temporary() {
                                 let _prefetch =
                                     tidb_tracing::start_thread_region("prefetchDataCache");
-                                crate::with_statement_store(ctx, table, |table, store| {
+                                crate::with_statement_store_ref(ctx, &table, |table, store| {
                                         let values = table.prefetch_unique_indices(store, &rows, ctx)?;
                                         table.prefetch_conflicted_old_rows(store, &rows, &values, ctx)
                                     })
@@ -1763,7 +1766,7 @@ fn run_insert_rows(
                                 "InsertValues.batchCheckAndInsert",
                             ));
                             if !table.is_temporary() {
-                                crate::with_statement_store(ctx, table, |table, store| {
+                                crate::with_statement_store_ref(ctx, &table, |table, store| {
                                         table.prefetch_unique_indices(store, &rows, ctx)
                                     })
                                     .map_err(kv_write_error)?;
@@ -1801,7 +1804,7 @@ fn run_insert_rows(
             let conflicts = if lazy_dup_check || !resolves_conflicts {
                 Vec::new()
             } else {
-                match target(catalog, &database, &table_name).with_statement_store(ctx, |table, store| table.row_conflicts_with_row_id(store, row,
+                match crate::with_statement_store_ref(ctx, &target(catalog, &database, &table_name), |table, store| table.row_conflicts_with_row_id(store, row,
                     written_row_id,
                     ctx,
                 )) {
@@ -1841,7 +1844,7 @@ fn run_insert_rows(
                                     key_set |= update_record::LOCK_UNIQUE_KEYS;
                                 }
                                 update_record::add_unchanged_keys_for_lock_by_row(
-                                    table, handle, row, key_set, ctx,
+                                    &table, handle, row, key_set, ctx,
                                 )?;
                                 // Go `batchCheckAndInsert`: an identical row behind the
                                 // record key counts as copied, one behind a unique key
@@ -1871,8 +1874,7 @@ fn run_insert_rows(
                                 ctx.add_affected_rows(1);
                             }
                         }
-                        conflicts = target(catalog, &database, &table_name)
-                            .with_statement_store(ctx, |table, store| {
+                        conflicts = crate::with_statement_store_ref(ctx, &target(catalog, &database, &table_name), |table, store| {
                                 table.row_conflicts_with_row_id(store, row, written_row_id, ctx)
                             })
                             .map_err(kv_write_error)?;
@@ -1961,15 +1963,14 @@ fn run_insert_rows(
             // the base add, so a failed add cannot leak it to a later row.
             let had_removed_conflict = mlog.is_some_and(|mlog| mlog.borrow_mut().take_removed_conflict());
             let insert_result = if skip_primary_duplicate_check {
-                target(catalog, &database, &table_name)
-                    .with_statement_store(ctx, |table, store| table.insert_row_with_row_id_checked_without_primary_duplicate_check(store, row,
+                crate::with_statement_store_ref(ctx, &target(catalog, &database, &table_name), |table, store| table.insert_row_with_row_id_checked_without_primary_duplicate_check(store, row,
                         written_row_id,
                         reserve_auto_id,
                         ctx,
                         lazy_dup_check,
                     ))
             } else {
-                target(catalog, &database, &table_name).with_statement_store(ctx, |table, store| table.insert_row_with_row_id_checked(store, row,
+                crate::with_statement_store_ref(ctx, &target(catalog, &database, &table_name), |table, store| table.insert_row_with_row_id_checked(store, row,
                     written_row_id,
                     reserve_auto_id,
                     ctx,
@@ -2549,12 +2550,12 @@ fn apply_on_duplicate(
     updates: &mut UpdateRecords<'_>,
     ctx: &crate::StmtContext,
 ) -> Result<OnDuplicateApplied, DriverError> {
-    let Some(TableEntry::Kv(table)) = catalog.get_rows_mut_in(database, target_table_name) else {
+    let Some(TableEntry::Kv(table)) = catalog.get_in(database, target_table_name) else {
         unreachable!("ODKU targets a byte-backed table")
     };
     let auto_increment_offset = table.auto_increment_column_offset();
     let mut store = crate::statement_store(ctx);
-    let Some(existing) = std::sync::Arc::make_mut(table)
+    let Some(existing) = table
         .get_row_by_handle(&mut *store, handle, &ctx.session_zone())
         .map_err(|e| kv_read_error("row read failed", e))?
     else {
@@ -2882,6 +2883,7 @@ fn run_prepared_update(
         root.fk_triggers.as_slice(),
         (root.update_tables.as_slice(), root.update_assigns.as_slice()),
         &dml,
+        Some(&root.exec_memo),
     )?;
     Ok((written, execution))
 }
@@ -3040,6 +3042,7 @@ fn run_update_with_physical(
         &[tidb_planner_core_operator_physicalop::UpdateAssign],
     ),
     dml: &super::physical_builder::DmlExec,
+    memo: Option<&tidb_planner_core_operator_physicalop::ExecMemo>,
 ) -> Result<UpdateWritten, DriverError> {
     // A `RETURNING` clause is parsed and silently ignored, matching Go: the
     // planner and executor never read `UpdateStmt.Returning`. `StmtContext`
@@ -3093,27 +3096,10 @@ fn run_update_with_physical(
         }
         _ => {}
     }
-    let mut column_list = table.column_list();
-    let column_meta = column_metadata(table);
-    // Go exposes the heap handle to expressions and assignment admission,
-    // independently of whether the WHERE or a value expression names it.
-    // It remains outside the table's writable row.
-    let extra_handle_slot = crate::driver::from::extra_handle_column(table).map(|column| {
-        column_list.push(column);
-        column_list.len() - 1
-    });
-    let column_list = column_list;
-    // The rows are stored rows and the planner's assignment offsets address
-    // them (`TableInfo.Columns`, hidden columns included), with the extra
-    // handle one past the last column; the statement's expressions read the
-    // visible columns.
-    let stored_meta = stored_column_metadata(table);
-    let stored_handle_slot = extra_handle_slot.map(|_| stored_meta.len());
-    let visible_offsets: Vec<usize> = match table {
-        TableEntry::Kv(kv) => kv.visible_offsets().to_vec(),
-        _ => (0..column_meta.len()).collect(),
-    };
-    let handle_type = extra_handle_slot.map(|slot| column_list[slot].1.clone());
+    let table_meta = UpdateTableMeta::of(table, memo);
+    let UpdateTableMeta { stored_meta, visible_offsets, field_types, stored_handle_slot, handle_type, .. } =
+        &*table_meta;
+    let (stored_handle_slot, handle_type) = (*stored_handle_slot, handle_type.clone());
     let assignment_type = |offset: usize| -> FieldType {
         match stored_meta.get(offset) {
             Some(meta) => meta.field_type.clone(),
@@ -3141,7 +3127,6 @@ fn run_update_with_physical(
     let on_update_now =
         PreparedOnUpdateNow::new(&stored_meta, set_exprs.iter().map(|(offset, _)| *offset))?;
 
-    let field_types: Vec<FieldType> = column_list.iter().map(|(_, ft)| ft.clone()).collect();
     // Finish the physical read before evaluating the predicate. The Apply's
     // inner query needs an immutable view of the complete statement snapshot,
     // including the target table itself, and no write is applied until every
@@ -3375,6 +3360,80 @@ pub(crate) fn kv_handle(id: &TableHandle) -> Result<tidb_kv::Handle, DriverError
                 .map_err(|error| DriverError::unsupported(format!("bad common handle: {error:?}")))?,
         ),
     })
+}
+
+/// What an UPDATE reads off its target table, the same for every execution
+/// of a plan over the same table: kept in the plan's [`ExecMemo`] and used
+/// again while the catalog still holds that table (row writes no longer
+/// replace it, a schema change does).
+///
+/// [`ExecMemo`]: tidb_planner_core_operator_physicalop::ExecMemo
+static UPDATE_TABLE_META_BUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many times an UPDATE built its target's [`UpdateTableMeta`] in this
+/// process (a cached plan over an unchanged table builds it once).
+#[must_use]
+pub fn update_table_meta_builds() -> u64 {
+    UPDATE_TABLE_META_BUILDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+struct UpdateTableMeta {
+    table: Option<std::sync::Arc<tidb_table::tables::TableCommon>>,
+    /// Every column of the stored row, which assignment offsets address.
+    stored_meta: Vec<ColumnDefaultMeta>,
+    /// The stored offsets of the visible columns, in order.
+    visible_offsets: Vec<usize>,
+    /// The statement's columns' types, then the extra handle's.
+    field_types: Vec<FieldType>,
+    stored_handle_slot: Option<usize>,
+    handle_type: Option<FieldType>,
+}
+
+impl UpdateTableMeta {
+    fn of(
+        table: &TableEntry,
+        memo: Option<&tidb_planner_core_operator_physicalop::ExecMemo>,
+    ) -> std::sync::Arc<Self> {
+        let kv = match table {
+            TableEntry::Kv(kv) => Some(kv),
+            _ => None,
+        };
+        if let (Some(kv), Some(kept)) = (kv, memo.and_then(|memo| memo.get::<Self>())) {
+            if kept.table.as_ref().is_some_and(|table| std::sync::Arc::ptr_eq(table, kv)) {
+                return kept;
+            }
+        }
+        let built = std::sync::Arc::new(Self::build(table, kv.cloned()));
+        if let (Some(memo), Some(_)) = (memo, kv) {
+            memo.set(std::sync::Arc::clone(&built));
+        }
+        built
+    }
+
+    fn build(table: &TableEntry, kv: Option<std::sync::Arc<tidb_table::tables::TableCommon>>) -> Self {
+        UPDATE_TABLE_META_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut column_list = table.column_list();
+        // Go exposes the heap handle to expressions and assignment admission,
+        // independently of whether the WHERE or a value expression names it.
+        // It remains outside the table's writable row.
+        let extra_handle_slot = crate::driver::from::extra_handle_column(table).map(|column| {
+            column_list.push(column);
+            column_list.len() - 1
+        });
+        // The rows are stored rows and the planner's assignment offsets address
+        // them (`TableInfo.Columns`, hidden columns included), with the extra
+        // handle one past the last column; the statement's expressions read the
+        // visible columns.
+        let stored_meta = stored_column_metadata(table);
+        let stored_handle_slot = extra_handle_slot.map(|_| stored_meta.len());
+        let visible_offsets: Vec<usize> = match table {
+            TableEntry::Kv(kv) => kv.visible_offsets().to_vec(),
+            _ => (0..column_metadata(table).len()).collect(),
+        };
+        let handle_type = extra_handle_slot.map(|slot| column_list[slot].1.clone());
+        let field_types = column_list.into_iter().map(|(_, field_type)| field_type).collect();
+        Self { table: kv, stored_meta, visible_offsets, field_types, stored_handle_slot, handle_type }
+    }
 }
 
 struct UpdateRowEvaluator<'a> {

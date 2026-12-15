@@ -3395,7 +3395,7 @@ impl TableCommon {
     /// of its handle (a clustered handle, or an explicitly supplied heap ID)
     /// and the key of every distinct unique-index entry it would file.
     fn insert_check_keys(
-        &mut self,
+        &self,
         row: &[Datum],
         row_id: Option<i64>,
         ctx: &dyn tidb_exprctx::Columns,
@@ -3440,7 +3440,7 @@ impl TableCommon {
     /// unique keys, filling the snapshot cache the rows' own duplicate
     /// checks then read. Returns the entries found.
     pub fn prefetch_unique_indices(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         rows: &[(&[Datum], Option<i64>)],
         ctx: &dyn tidb_exprctx::Columns,
@@ -3466,7 +3466,7 @@ impl TableCommon {
     /// unique keys point at, which an ON DUPLICATE KEY UPDATE or a REPLACE
     /// reads next.
     pub fn prefetch_conflicted_old_rows(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         rows: &[(&[Datum], Option<i64>)],
         values: &std::collections::HashMap<Key, Vec<u8>>,
@@ -3521,7 +3521,7 @@ impl TableCommon {
     /// staged key from an earlier statement is included by `batch_get`, so an
     /// explicit transaction falls back rather than hiding a duplicate.
     pub fn all_clustered_insert_keys_absent(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         rows: &[Vec<Datum>],
         ctx: &dyn tidb_exprctx::Columns,
@@ -4065,7 +4065,7 @@ impl TableCommon {
     /// mark; distinct secondary entries use the same policy. Each deferred
     /// key retains its own absence check and duplicate diagnostic.
     pub fn insert_row_with_row_id_checked(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         row: &[Datum],
         row_id: Option<i64>,
@@ -4154,7 +4154,7 @@ impl TableCommon {
     /// The batch proof helper refuses secondary-index tables; their ordinary
     /// insert path chooses record and index duplicate checking together.
     pub fn insert_row_with_row_id_checked_without_primary_duplicate_check(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         row: &[Datum],
         row_id: Option<i64>,

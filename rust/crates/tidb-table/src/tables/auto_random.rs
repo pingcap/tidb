@@ -124,7 +124,7 @@ impl TableCommon {
     /// Applies Go's explicit-value, rebase, retry, allocation, and composition
     /// rules to the auto-random column in `row`.
     pub fn apply_auto_random(
-        &mut self,
+        &self,
         row: &mut [Datum],
         step: (u64, u64),
         explicit_allowed: bool,

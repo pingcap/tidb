@@ -55,6 +55,7 @@ mod catalog_statistics_tests;
 mod table_resolver;
 pub(crate) use table_resolver::TableResolver;
 mod dml;
+pub use dml::update_table_meta_builds;
 pub(crate) use tidb_planner::from_scope as from;
 mod multi_dml;
 pub mod mview_delta_apply;

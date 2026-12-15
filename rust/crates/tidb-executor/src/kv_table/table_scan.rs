@@ -50,7 +50,7 @@ pub trait KvTableReader {
     /// Legacy zone-only point read retained for unmigrated DML/FK callers.
     /// Origin defaults use the exact former `DEFAULT_STATEMENT_FLAGS` behavior.
     fn get_row_by_handle(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         handle: &TableHandle,
         zone: &SessionTimeZone,
@@ -328,7 +328,7 @@ pub trait KvTableReader {
 
 impl KvTableReader for TableCommon {
     fn get_row_by_handle(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         handle: &TableHandle,
         zone: &SessionTimeZone,
