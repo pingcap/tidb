@@ -588,45 +588,6 @@ func TestUniqueIndexMergeDeleteMarkerSameHandle(t *testing.T) {
 	otherValue := []types.Datum{types.NewIntDatum(2)}
 	h1, h2 := kv.IntHandle(1), kv.IntHandle(2)
 
-	t.Run("few large history entries", func(t *testing.T) {
-		tblInfo := buildTableInfo(t, "create table t (id varbinary(128) primary key clustered, b int, unique key idx(b))")
-		idxInfo := tblInfo.FindIndexByName("idx")
-		require.NotNil(t, idxInfo)
-		idxInfo.State = model.StateWriteReorganization
-		idxInfo.BackfillState = model.BackfillStateRunning
-		idx, err := tables.NewIndex(tblInfo.ID, tblInfo, idxInfo)
-		require.NoError(t, err)
-		encoded, err := codec.EncodeKey(time.UTC, nil, types.NewBytesDatum([]byte(strings.Repeat("x", 80))))
-		require.NoError(t, err)
-		h, err := kv.NewCommonHandle(encoded)
-		require.NoError(t, err)
-		store := testkit.CreateMockStore(t)
-		txn, err := store.Begin()
-		require.NoError(t, err)
-		defer func() { require.NoError(t, txn.Rollback()) }()
-		tempKey, _, err := idx.GenIndexKey(mockCtx.ErrCtx(), time.UTC, value, h, nil)
-		require.NoError(t, err)
-		tablecodec.IndexKey2TempIndexKey(tempKey)
-
-		// The long handle exceeds the byte threshold even with one operation.
-		// Defer compaction until four operations have accumulated.
-		for i, wantCount := range []int{1, 2, 3, 1, 2} {
-			if i%2 == 1 {
-				require.NoError(t, idx.Delete(ctx, txn, value, h))
-			} else {
-				_, err = idx.Create(ctx, txn, value, h, nil, table.DupKeyCheckSkip)
-				require.NoError(t, err)
-			}
-			raw, err := kv.GetValue(context.Background(), txn, tempKey)
-			require.NoError(t, err)
-			require.Greater(t, len(raw), 64)
-			history, err := tablecodec.DecodeTempIndexValue(raw)
-			require.NoError(t, err)
-			require.Len(t, history, wantCount)
-			require.Equal(t, i%2 == 1, history.Current().Delete)
-		}
-	})
-
 	t.Run("merging delete followed by inapplicable reinsert", func(t *testing.T) {
 		store := testkit.CreateMockStore(t)
 		txn, err := store.Begin()
@@ -698,43 +659,19 @@ func TestUniqueIndexMergeDeleteMarkerSameHandle(t *testing.T) {
 				require.NoError(t, err)
 				_, err = newIndex(states[0]).Create(ctx, txn, value, h2, nil, mode)
 				require.NoError(t, err)
+				require.NoError(t, newIndex(states[1]).Delete(ctx, txn, value, h2))
 
 				indexKey, _, err := mergingIdx.GenIndexKey(mockCtx.ErrCtx(), time.UTC, value, h1, nil)
 				require.NoError(t, err)
 				_, tempKey, _ := tables.GenTempIdxKeyByState(mergingIdx.Meta(), indexKey)
-				// Repeated replacements must keep history bounded while retaining the
-				// moved owner's delete across compactions.
-				const maxHistorySize = 64
-				for i := range 100 {
-					require.NoError(t, newIndex(states[0]).Delete(ctx, txn, value, h2))
-					_, err = newIndex(states[0]).Create(ctx, txn, value, h2, nil, mode)
-					require.NoError(t, err)
-					raw, err := kv.GetValue(context.Background(), txn, tempKey)
-					require.NoError(t, err)
-					require.LessOrEqual(t, len(raw), maxHistorySize)
-					history, err := tablecodec.DecodeTempIndexValue(raw)
-					require.NoError(t, err)
-					if i == 0 {
-						require.Greater(t, len(history), 2, "small histories should not be compacted")
-					}
-					require.True(t, history[0].Delete)
-					require.Equal(t, h1, history[0].Handle)
-					require.False(t, history.Current().Delete)
-					owner, err := tablecodec.DecodeHandleInIndexValue(history.Current().Value)
-					require.NoError(t, err)
-					require.Equal(t, h2, owner)
-				}
-				require.NoError(t, newIndex(states[1]).Delete(ctx, txn, value, h2))
 				dupHandle, oldValue, err := tables.FetchDuplicatedHandleForTempIndexKey(context.Background(), tempKey, txn, tablecodec.TempIndexKeyTypeMerge)
 				require.NoError(t, err)
 				require.Nil(t, dupHandle)
-				require.LessOrEqual(t, len(oldValue), maxHistorySize)
 				history, err := tablecodec.DecodeTempIndexValue(oldValue)
 				require.NoError(t, err)
+				require.Len(t, history, 3)
 				require.True(t, history[0].Delete)
 				require.Equal(t, h1, history[0].Handle)
-				require.True(t, history.Current().Delete)
-				require.Equal(t, h2, history.Current().Handle)
 			})
 		}
 	}

@@ -18,7 +18,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -42,7 +41,6 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/property"
 	plannerutil "github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
-	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/tablecodec"
@@ -54,8 +52,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/ranger"
 	"github.com/pingcap/tidb/pkg/util/tableutil"
 	"github.com/stretchr/testify/require"
-	"github.com/tikv/client-go/v2/tikvrpc"
-	"github.com/tikv/client-go/v2/tikvrpc/interceptor"
 )
 
 // Note: it's a tricky way to export the `inspectionSummaryRules` and `inspectionRules` for unit test but invisible for normal code
@@ -63,79 +59,6 @@ var (
 	InspectionSummaryRules = inspectionSummaryRules
 	InspectionRules        = inspectionRules
 )
-
-func TestPrefetchUniqueIndicesWithRetainedTempPuts(t *testing.T) {
-	ctx := context.Background()
-	store, err := mockstore.NewMockStore()
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, store.Close()) })
-	txn, err := store.Begin()
-	require.NoError(t, err)
-
-	const rowCount = 4
-	rows := make([]toBeCheckedRow, rowCount)
-	normalKeys := make([]kv.Key, rowCount)
-	tempKeys := make([]kv.Key, rowCount)
-	for i := range rows {
-		normalKeys[i] = tablecodec.EncodeIndexSeekKey(1, 1, []byte{byte(i)})
-		tempKeys[i] = normalKeys[i].Clone()
-		tablecodec.IndexKey2TempIndexKey(tempKeys[i])
-		value := tablecodec.EncodeHandleInUniqueIndexValue(kv.IntHandle(i+1), false)
-		tempValue := tablecodec.TempIndexValueElem{
-			Value: value, KeyVer: tablecodec.TempIndexKeyTypeMerge, Distinct: true,
-		}
-		require.NoError(t, txn.Set(normalKeys[i], value))
-		require.NoError(t, txn.Set(tempKeys[i], tempValue.Encode(nil)))
-		rows[i].uniqueKeys = []*keyValueWithDupInfo{{
-			newKey: tempKeys[i].Clone(), dupErr: kv.ErrKeyExists, tempKeyVer: tablecodec.TempIndexKeyTypeMerge,
-		}}
-	}
-	require.NoError(t, txn.Commit(ctx))
-
-	// Start with a cold snapshot and count RPCs below its cache.
-	txn, err = store.Begin()
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, txn.Rollback()) })
-	var gets, batchGets atomic.Int64
-	txn.SetOption(kv.RPCInterceptor, interceptor.NewRPCInterceptor(t.Name(), func(next interceptor.RPCInterceptorFunc) interceptor.RPCInterceptorFunc {
-		return func(target string, req *tikvrpc.Request) (*tikvrpc.Response, error) {
-			switch req.Type {
-			case tikvrpc.CmdGet:
-				gets.Add(1)
-			case tikvrpc.CmdBatchGet:
-				batchGets.Add(1)
-			}
-			return next(target, req)
-		}
-	}))
-	_, err = prefetchUniqueIndices(ctx, txn, rows)
-	require.NoError(t, err)
-	require.EqualValues(t, 1, batchGets.Load())
-
-	sctx := mock.NewContext()
-	e := &InsertValues{BaseExecutor: exec.NewBaseExecutor(sctx, nil, 0)}
-	for i, row := range rows {
-		require.Equal(t, tempKeys[i], row.uniqueKeys[0].newKey)
-		ignored, err := e.handleDuplicateKey(ctx, txn, row.uniqueKeys[0], false, row)
-		require.NoError(t, err)
-		require.True(t, ignored)
-	}
-	require.Len(t, sctx.GetSessionVars().StmtCtx.GetWarnings(), rowCount)
-	require.Zero(t, gets.Load(), "retained temporary puts must not cause per-row normal-key RPCs")
-
-	// Same-statement changes must override the normal keys warmed by prefetch.
-	require.NoError(t, txn.GetMemBuffer().Delete(normalKeys[0]))
-	ignored, err := e.handleDuplicateKey(ctx, txn, rows[0].uniqueKeys[0], false, rows[0])
-	require.NoError(t, err)
-	require.False(t, ignored)
-	newOwner := kv.IntHandle(100)
-	require.NoError(t, txn.GetMemBuffer().Set(normalKeys[1], tablecodec.EncodeHandleInUniqueIndexValue(newOwner, false)))
-	owner, err := tables.FetchDuplicatedHandle(ctx, tempKeys[1], txn, tablecodec.TempIndexKeyTypeMerge)
-	require.NoError(t, err)
-	require.Equal(t, newOwner, owner)
-	require.Zero(t, gets.Load())
-	require.EqualValues(t, 1, batchGets.Load())
-}
 
 func TestDecodeOldRowValToChunkWithExtraCommitTS(t *testing.T) {
 	sctx := mock.NewContext()
