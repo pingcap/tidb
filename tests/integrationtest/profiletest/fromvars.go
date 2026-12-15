@@ -151,5 +151,24 @@ func quoteTOML(v string) string {
 	if _, err := strconv.ParseInt(v, 10, 64); err == nil {
 		return v
 	}
-	return strconv.Quote(v)
+	// A TOML basic string, which does not accept every Go escape (\a, \x..).
+	var sb strings.Builder
+	sb.WriteByte('"')
+	for _, r := range v {
+		switch {
+		case r == '"' || r == '\\':
+			sb.WriteByte('\\')
+			sb.WriteRune(r)
+		case r == '\n':
+			sb.WriteString(`\n`)
+		case r == '\t':
+			sb.WriteString(`\t`)
+		case r < 0x20 || r == 0x7f:
+			fmt.Fprintf(&sb, `\u%04X`, r)
+		default:
+			sb.WriteRune(r)
+		}
+	}
+	sb.WriteByte('"')
+	return sb.String()
 }

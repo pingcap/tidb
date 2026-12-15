@@ -122,12 +122,12 @@ func diffSuite(p *profile, testDir, baseDir, actualDir, testerLog string, tests 
 			}
 			rep.files = append(rep.files, fr)
 		}
-		if !found {
-			reason := aborted[test]
-			if reason == "" {
-				reason = "no result was recorded under the profile"
-			}
+		// A test can run more than once (one run per new-collation setting), so
+		// a recorded result does not prove that every run finished.
+		if reason := aborted[test]; reason != "" {
 			rep.files = append(rep.files, fileResult{test: test, problem: "aborted: " + reason})
+		} else if !found {
+			rep.files = append(rep.files, fileResult{test: test, problem: "aborted: no result was recorded under the profile"})
 		}
 	}
 	return rep, nil
@@ -138,17 +138,31 @@ func diffFile(p *profile, fr *fileResult, stmts []stmt, baseline, actual string)
 		fr.counts[catSame] = len(stmts)
 		return
 	}
-	baseOut, ok1 := segment(baseline, stmts)
-	actOut, ok2 := segment(actual, stmts)
+	if len(stmts) == 0 {
+		fr.problem = "results differ, and the test echoes no statement to compare them by"
+		return
+	}
+	base, ok1 := segment(baseline, stmts)
+	act, ok2 := segment(actual, stmts)
 	if !ok1 || !ok2 {
 		fr.problem = "results differ, but the result file could not be split into statements"
 		return
 	}
+	if base.prefix != act.prefix {
+		fr.counts[catRows]++
+		fr.findings = append(fr.findings, finding{
+			stmt: stmt{echo: "(output before the first echoed statement)\n", line: 1},
+			cat:  catRows, baseline: base.prefix, actual: act.prefix,
+		})
+	}
 	for i, s := range stmts {
-		c := classify(p, s, baseOut[i], actOut[i])
+		// With an uncertain boundary, or output of unechoed queries mixed in,
+		// the text may not belong to this statement, so no exemption applies.
+		strict := s.hasUnechoed || base.ambiguous[i] || act.ambiguous[i]
+		c := classify(p, s, base.outputs[i], act.outputs[i], strict)
 		fr.counts[c]++
 		if c.isFailure() || c.needsReview() {
-			fr.findings = append(fr.findings, finding{stmt: s, cat: c, baseline: baseOut[i], actual: actOut[i]})
+			fr.findings = append(fr.findings, finding{stmt: s, cat: c, baseline: base.outputs[i], actual: act.outputs[i]})
 		}
 	}
 }
@@ -166,24 +180,29 @@ var (
 
 const warningsHeader = "Level\tCode\tMessage\n"
 
-func classify(p *profile, s stmt, baseline, actual string) category {
+// classify names the difference between a statement's output under the
+// defaults and under the profile. With strict set, the output may include
+// text of other statements, so nothing is exempted as expected.
+func classify(p *profile, s stmt, baseline, actual string, strict bool) category {
 	if baseline == actual {
 		return catSame
 	}
-	if s.isEcho {
+	if s.isEcho || strict {
 		// An --echo has no output; text here belongs to an unechoed statement.
 		return catRows
 	}
 	query := leadingCommentRe.ReplaceAllString(s.echo, "")
-	if planStmtRe.MatchString(query) {
-		return catPlan
-	}
-	if readsProfiledVar(p, query) {
-		return catReadsVar
-	}
+	// Errors come first: an accepted error code with a changed message must
+	// not hide behind the plan and variable exemptions below.
 	if errorRe.MatchString(baseline) != errorRe.MatchString(actual) ||
 		(errorRe.MatchString(baseline) && errorLine(baseline) != errorLine(actual)) {
 		return catError
+	}
+	if planStmtRe.MatchString(query) {
+		return catPlan
+	}
+	if onlyProfiledValuesDiffer(p, query, baseline, actual) {
+		return catReadsVar
 	}
 	baseRows, baseWarn := splitWarnings(baseline)
 	actRows, actWarn := splitWarnings(actual)
@@ -205,20 +224,87 @@ func classify(p *profile, s stmt, baseline, actual string) category {
 	return catRows
 }
 
-func readsProfiledVar(p *profile, query string) bool {
-	if showVarsRe.MatchString(query) {
+// varSelectRe matches a SELECT of system variables only, such as
+// "select @@a, @@session.b as x;", and varRefRe one variable in its list.
+var (
+	varSelectRe = regexp.MustCompile("(?is)^select\\s+(@@[\\w.`]+(\\s+as\\s+\\w+)?(\\s*,\\s*@@[\\w.`]+(\\s+as\\s+\\w+)?)*)\\s*;?\\s*$")
+	varRefRe    = regexp.MustCompile("@@[\\w.`]+")
+)
+
+// expectedToChange reports whether the value of a system variable is expected
+// to differ under the profile: the profile sets it, or it reports something
+// the profile controls.
+func expectedToChange(p *profile, name string) bool {
+	if _, ok := p.vars[name]; ok {
 		return true
 	}
-	lower := strings.ToLower(query)
-	if !strings.Contains(lower, "@@") && !strings.Contains(lower, "variables") {
-		return false
-	}
-	for name := range p.vars {
-		if strings.Contains(lower, name) {
-			return true
+	if name == "last_plan_from_cache" {
+		// Whether a plan came from the plan cache depends on the plan cache settings.
+		for v := range p.vars {
+			if strings.Contains(v, "plan_cache") {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+// onlyProfiledValuesDiffer reports whether the two outputs of a statement
+// that reads system variables differ only in values the profile is expected
+// to change. Everything else the statement returns must still match.
+func onlyProfiledValuesDiffer(p *profile, query, baseline, actual string) bool {
+	if m := varSelectRe.FindStringSubmatch(query); m != nil {
+		refs := varRefRe.FindAllString(m[1], -1)
+		baseLines := strings.Split(baseline, "\n")
+		actLines := strings.Split(actual, "\n")
+		if len(baseLines) != len(actLines) {
+			return false
+		}
+		for i := range baseLines {
+			if baseLines[i] == actLines[i] {
+				continue
+			}
+			baseCells := strings.Split(baseLines[i], "\t")
+			actCells := strings.Split(actLines[i], "\t")
+			if len(baseCells) != len(refs) || len(actCells) != len(refs) {
+				return false
+			}
+			for c, ref := range refs {
+				name := strings.ToLower(strings.ReplaceAll(ref[strings.LastIndexAny(ref, "@.")+1:], "`", ""))
+				if baseCells[c] != actCells[c] && !expectedToChange(p, name) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	lower := strings.ToLower(query)
+	if !showVarsRe.MatchString(query) && !strings.Contains(lower, "variables") {
+		return false
+	}
+	// SHOW VARIABLES, or a query on a table of variables: rows that name a
+	// profiled variable may differ, the other rows may not.
+	return dropProfiledRows(p, baseline) == dropProfiledRows(p, actual)
+}
+
+// dropProfiledRows removes the rows in which some column is the name of a
+// variable that is expected to change.
+func dropProfiledRows(p *profile, output string) string {
+	lines := strings.Split(output, "\n")
+	kept := lines[:0:0]
+	for _, line := range lines {
+		named := false
+		for _, cell := range strings.Split(line, "\t") {
+			if expectedToChange(p, strings.ToLower(cell)) {
+				named = true
+				break
+			}
+		}
+		if !named {
+			kept = append(kept, line)
+		}
+	}
+	return strings.Join(kept, "\n")
 }
 
 func errorLine(output string) string {

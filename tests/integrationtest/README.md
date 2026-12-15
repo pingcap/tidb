@@ -94,7 +94,8 @@ It then compares each statement's output with the default result in `r/`:
 | Difference | Outcome |
 |---|---|
 | `EXPLAIN`, `TRACE` and other plan output | Expected; counted only |
-| Statement reads a variable that the profile sets | Expected; counted only |
+| Value of a variable that the profile sets, in `SELECT @@var` or `SHOW VARIABLES` output | Expected; counted only |
+| `@@last_plan_from_cache`, when the profile sets a plan cache variable | Expected; counted only |
 | Same rows in a different order, no `ORDER BY` | Expected; counted only |
 | Same rows in a different order, with `ORDER BY` | Listed for review |
 | Different rows from `LIMIT` without `ORDER BY` | Listed for review |
@@ -106,6 +107,11 @@ The summary is printed, and `profile-out/<profile-name>/report.md` lists every
 failure and review item with the statement, its line in the `.test` file, and
 both outputs. The run exits non-zero if there is any failure, or if the
 race detector reports a data race in tidb-server (saved to `data_race.log`).
+
+The expected outcomes apply only to the part of the output they describe: an
+error that differs is a failure for any statement, and so is any difference in
+output that cannot be attributed to one statement (queries run with the query
+log disabled, or a result row identical to a statement's text).
 
 This comparison is only valid for variables that should not change query
 results, such as optimizer switches, concurrency and cost factors. For

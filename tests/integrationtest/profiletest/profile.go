@@ -181,6 +181,14 @@ func sameValue(a, b string) bool {
 		case "OFF", "FALSE":
 			return "0"
 		}
+		// Integers are compared exactly: float64 cannot tell apart large
+		// values, such as one that the server clamped to the maximum.
+		if _, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return s
+		}
+		if _, err := strconv.ParseUint(s, 10, 64); err == nil {
+			return s
+		}
 		if f, err := strconv.ParseFloat(s, 64); err == nil {
 			return strconv.FormatFloat(f, 'g', -1, 64)
 		}

@@ -31,6 +31,10 @@ type stmt struct {
 	isEcho bool
 	// sorted is set when --sorted_result precedes the query.
 	sorted bool
+	// hasUnechoed is set when queries that are not echoed (query log disabled,
+	// or inside a concurrent block) follow this statement. Their output cannot
+	// be told apart from this statement's own.
+	hasUnechoed bool
 }
 
 // testerCommands are the mysql-tester command names. A statement whose first
@@ -81,6 +85,8 @@ func loadStmts(path string) ([]stmt, error) {
 		case !testerCommands[cmd]:
 			if queryLog && !concurrent {
 				stmts = append(stmts, stmt{echo: text + "\n", line: line, sorted: sorted})
+			} else if len(stmts) > 0 {
+				stmts[len(stmts)-1].hasUnechoed = true
 			}
 			sorted = false
 		case cmd == "echo":
@@ -156,28 +162,52 @@ func splitCommand(s, delimiter string) (cmd, arg string) {
 	return strings.ToLower(s[:i]), s[i:]
 }
 
+// segments is a result file split by statement.
+type segments struct {
+	// prefix is the output before the first echoed statement. Queries that run
+	// with the query log disabled at the top of a test write here.
+	prefix string
+	// outputs holds the output of each statement.
+	outputs []string
+	// ambiguous marks statements whose boundary is uncertain: the statement's
+	// text appears again, at the start of a line, inside its own output. A
+	// result row that equals the statement's text was then taken for its echo,
+	// or the reverse.
+	ambiguous []bool
+}
+
 // segment splits a result file into the output of each statement. ok is false
 // if a statement's echo cannot be found in order.
-func segment(result string, stmts []stmt) (outputs []string, ok bool) {
-	outputs = make([]string, len(stmts))
+func segment(result string, stmts []stmt) (seg segments, ok bool) {
+	seg.outputs = make([]string, len(stmts))
+	seg.ambiguous = make([]bool, len(stmts))
 	starts := make([]int, len(stmts))
 	pos := 0
 	for i, s := range stmts {
 		at := findAtLineStart(result, s.echo, pos)
 		if at < 0 {
-			return nil, false
+			return segments{}, false
 		}
 		starts[i] = at
 		pos = at + len(s.echo)
 	}
+	if len(stmts) == 0 {
+		seg.prefix = result
+		return seg, true
+	}
+	seg.prefix = result[:starts[0]]
 	for i, s := range stmts {
 		end := len(result)
 		if i+1 < len(stmts) {
 			end = starts[i+1]
 		}
-		outputs[i] = result[starts[i]+len(s.echo) : end]
+		begin := starts[i] + len(s.echo)
+		seg.outputs[i] = result[begin:end]
+		// Search from the end of the echo's last line so that a match right
+		// after the echo counts as being at a line start.
+		seg.ambiguous[i] = findAtLineStart(result[:end], s.echo, begin) >= 0
 	}
-	return outputs, true
+	return seg, true
 }
 
 func findAtLineStart(text, needle string, from int) int {

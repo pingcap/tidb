@@ -232,7 +232,14 @@ if [[ -n "$profile" ]]; then
         exit 1
     fi
     profile_name=$(basename "$profile")
-    profile_out="profile-out/${profile_name%.*}"
+    profile_name="${profile_name%.*}"
+    # The output directory is removed before each run, so its name must not
+    # resolve to profile-out itself or to its parent.
+    if [[ -z "$profile_name" || "$profile_name" = "." || "$profile_name" = ".." ]]; then
+        echo "Error: cannot derive an output directory name from profile file: $profile" >&2
+        exit 1
+    fi
+    profile_out="profile-out/$profile_name"
     # One pass is enough to compare against the default results.
     if [[ $collation_opt_set = 0 ]]; then
         collation_opt=1
