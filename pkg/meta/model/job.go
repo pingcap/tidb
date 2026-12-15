@@ -125,6 +125,8 @@ const (
 	ActionAlterMaskingPolicy                    ActionType = 82
 	ActionDropMaskingPolicy                     ActionType = 83
 	ActionAlterTableSetRegionSplitPolicy        ActionType = 84
+	// ActionRecalculateStorageClassInterval is reserved for storage class interval recalculation.
+	ActionRecalculateStorageClassInterval ActionType = 96
 
 	// range [200, 256) is reserved for a downstream fork
 )
@@ -210,6 +212,7 @@ var ActionMap = map[ActionType]string{
 	ActionAlterMaskingPolicy:                    "alter masking policy",
 	ActionDropMaskingPolicy:                     "drop masking policy",
 	ActionAlterTableSetRegionSplitPolicy:        "alter table set region split policy",
+	ActionRecalculateStorageClassInterval:       "recalculate storage class interval",
 
 	// `ActionAlterTableAlterPartition` is removed and will never be used.
 	// Just left a tombstone here for compatibility.
