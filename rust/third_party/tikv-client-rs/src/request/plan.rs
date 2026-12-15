@@ -3023,22 +3023,51 @@ where
             // Region location and every send below run with client-go's
             // `bo.GetCtx()`.
             let slot = Self::bo_span_slot(&self.backoff, &self.inner).await;
-            let result = crate::trace::with_bo_span_slot(
-                slot,
-                Self::single_plan_handler(
-                    &self.pd_client,
-                    &mut self.inner,
-                    &mut self.backoff,
-                    None,
-                    concurrency,
-                    self.preserve_region_results,
-                    self.one_region,
-                    self.snapshot_region_scope,
-                    self.snapshot_async_batch_get,
-                    None,
-                ),
-            )
-            .await;
+            let result = match self.inner.point_key().map(|key| crate::Key::from(key.to_vec())) {
+                // client-go `KVSnapshot.get`: `LocateKey`, then `SendReqCtx`
+                // on that region; a region miss backs off and locates the key
+                // again (`traced_single_shard_handler`'s re-split).
+                Some(key) => {
+                    crate::trace::with_bo_span_slot(slot, async {
+                        let region = self.pd_client.region_for_key(&key).await?;
+                        self.inner.set_async_batch_get_metrics(false);
+                        if let Some(owner) = self.backoff.snapshot_retry_owner() {
+                            self.inner.set_snapshot_retry_owner(owner);
+                        }
+                        Self::traced_single_shard_handler(
+                            &self.pd_client,
+                            &mut self.inner,
+                            region,
+                            &mut self.backoff,
+                            None,
+                            concurrency,
+                            self.preserve_region_results,
+                            self.one_region,
+                            false,
+                        )
+                        .await
+                    })
+                    .await
+                }
+                None => {
+                    crate::trace::with_bo_span_slot(
+                        slot,
+                        Self::single_plan_handler(
+                            &self.pd_client,
+                            &mut self.inner,
+                            &mut self.backoff,
+                            None,
+                            concurrency,
+                            self.preserve_region_results,
+                            self.one_region,
+                            self.snapshot_region_scope,
+                            self.snapshot_async_batch_get,
+                            None,
+                        ),
+                    )
+                    .await
+                }
+            };
             self.backoff.record_stats().await;
             let target = self.inner.take_last_dispatched_target();
             result.map(|responses| (responses, target))

@@ -33,6 +33,10 @@ pub struct RecordSet {
     max_chunk_size: usize,
     /// Go `e.FoundRows()` of the root executor, read at the successful EOF.
     found_rows: Option<u64>,
+    /// The executor tree once closed, freed with the record set: Go's
+    /// closed executors are freed by its collector after the response, not
+    /// before the statement's EOF is written.
+    closed: Option<Box<dyn Executor>>,
 }
 
 impl RecordSet {
@@ -56,6 +60,7 @@ impl RecordSet {
             current_db: String::new(),
             memory,
             found_rows: None,
+            closed: None,
         })
     }
 
@@ -169,7 +174,9 @@ impl RecordSet {
     /// Releases the executor once, including when its Close reports an error.
     pub fn finish(&mut self) -> Result<(), DriverError> {
         if let Some(mut executor) = self.executor.take() {
-            executor.close()?;
+            let closed = executor.close();
+            self.closed = Some(executor);
+            closed?;
         }
         Ok(())
     }
@@ -227,6 +234,38 @@ mod tests {
         rs.finish().unwrap();
         assert_eq!(rs.new_chunk().num_cols(), 1);
         assert_eq!(rs.columns().len(), 1);
+    }
+
+    /// The closed executor tree is freed with the record set, after the
+    /// response is written, not inside `finish` before the EOF.
+    #[test]
+    fn a_finished_executor_is_freed_with_the_record_set() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        struct DropFlag(Box<dyn Executor>, Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.1.store(true, Ordering::SeqCst);
+            }
+        }
+        impl Executor for DropFlag {
+            fn open(&mut self) -> Result<(), crate::ExecError> { self.0.open() }
+            fn next(&mut self, req: &mut Chunk) -> Result<(), crate::ExecError> { self.0.next(req) }
+            fn close(&mut self) -> Result<(), crate::ExecError> { self.0.close() }
+            fn schema(&self) -> &tidb_expr::schema::Schema { self.0.schema() }
+            fn ret_field_types(&self) -> &[FieldType] { self.0.ret_field_types() }
+            fn init_cap(&self) -> usize { self.0.init_cap() }
+            fn max_chunk_size(&self) -> usize { self.0.max_chunk_size() }
+            fn new_chunk(&self) -> Chunk { self.0.new_chunk() }
+        }
+        let mut rs = opened_record_set();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let inner = rs.executor.take().unwrap();
+        rs.executor = Some(Box::new(DropFlag(inner, Arc::clone(&dropped))));
+        rs.finish().unwrap();
+        assert!(!dropped.load(Ordering::SeqCst), "freed before the response");
+        drop(rs);
+        assert!(dropped.load(Ordering::SeqCst));
     }
 
     // Go pkg/executor/adapter_internal_test.go::TestRecordSetNextAfterFinish.

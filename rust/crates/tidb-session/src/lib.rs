@@ -2397,6 +2397,7 @@ impl Session {
     /// for the next command.
     pub fn release_deferred_drops(&mut self) {
         self.statement_handles.deferred_drops.clear();
+        tidb_goruntime::deferred_drop::drain();
     }
 
     pub(crate) fn mark_planless_statement(&self, succeeded: bool) {

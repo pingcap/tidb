@@ -275,9 +275,14 @@ where
         call: &tidb_gocontext::Context,
         options: &tidb_kv::SnapshotReadOptions,
     ) -> Result<(Option<Vec<u8>>, u64), tidb_kv::Error> {
-        self.max_ts_snapshot(options)
+        let snapshot = self.max_ts_snapshot(options);
+        let result = snapshot
             .get(key, call)
-            .map(|result| (result.value, result.rpc_count))
+            .map(|result| (result.value, result.rpc_count));
+        // A MaxTS snapshot belongs to this one read (no transaction): it is
+        // freed after the response, as Go's collector frees it.
+        tidb_goruntime::deferred_drop::defer_drop(snapshot);
+        result
     }
 
     /// Reads a bounded range at `u64::MAX` without activating a transaction.

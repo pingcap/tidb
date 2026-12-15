@@ -63,6 +63,10 @@ macro_rules! impl_inner_shardable {
             self.inner.apply_store(store)
         }
 
+        fn point_key(&self) -> Option<&[u8]> {
+            self.inner.point_key()
+        }
+
         fn replica_read_config(&self) -> ReplicaReadConfig {
             self.inner.replica_read_config()
         }
@@ -393,6 +397,13 @@ pub trait Shardable {
     /// Enable client-go async BatchGet outcome accounting for the first
     /// response of this initial concurrent shard.
     fn set_async_batch_get_metrics(&mut self, _enabled: bool) {}
+
+    /// The one key a point request reads (client-go `KVSnapshot.get`'s `k`),
+    /// which the retry loop locates directly instead of grouping keys by
+    /// region.
+    fn point_key(&self) -> Option<&[u8]> {
+        None
+    }
 }
 
 impl<P, Pr> Shardable for ProcessResponse<P, Pr>
@@ -675,6 +686,12 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
                 is_primary: request.keys.iter().any(|key| key == &request.primary_key),
                 key_count: request.keys.len(),
             })
+    }
+
+    fn point_key(&self) -> Option<&[u8]> {
+        (&self.request as &dyn std::any::Any)
+            .downcast_ref::<crate::proto::kvrpcpb::GetRequest>()
+            .map(|request| request.key.as_slice())
     }
 
     fn replica_read_config(&self) -> ReplicaReadConfig {
