@@ -147,6 +147,8 @@ type AccessPath struct {
 	Forced           bool
 	ForceKeepOrder   bool
 	ForceNoKeepOrder bool
+	// ForceSkipScan marks the path named by a bound SKIP_SCAN hint.
+	ForceSkipScan bool
 	// ForcePartialOrder means whether to force using "current path + partial order optimize".
 	// Only when "Index is Force", "Partial Order is enable" and "Index can match partial order property"
 	// this flag will be set to true.
@@ -209,6 +211,7 @@ func (path *AccessPath) Clone() *AccessPath {
 		Forced:                       path.Forced,
 		ForceKeepOrder:               path.ForceKeepOrder,
 		ForceNoKeepOrder:             path.ForceNoKeepOrder,
+		ForceSkipScan:                path.ForceSkipScan,
 		ForcePartialOrder:            path.ForcePartialOrder,
 		IsSingleScan:                 path.IsSingleScan,
 		IsUkShardIndexPath:           path.IsUkShardIndexPath,

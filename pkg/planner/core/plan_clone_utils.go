@@ -300,6 +300,7 @@ func freshAccessPath(src *util.AccessPath) *util.AccessPath {
 		Forced:                src.Forced,
 		ForceKeepOrder:        src.ForceKeepOrder,
 		ForceNoKeepOrder:      src.ForceNoKeepOrder,
+		ForceSkipScan:         src.ForceSkipScan,
 		ForcePartialOrder:     src.ForcePartialOrder,
 		IsUkShardIndexPath:    src.IsUkShardIndexPath,
 		IndexLookUpPushDownBy: src.IndexLookUpPushDownBy,

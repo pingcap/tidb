@@ -24,6 +24,7 @@ go_test(
         "//pkg/parser/mysql",
         "//pkg/session",
         "//pkg/sessionctx",
+        "//pkg/sessionctx/vardef",
         "//pkg/sessiontxn",
         "//pkg/store/mockstore",
         "//pkg/table/tables",

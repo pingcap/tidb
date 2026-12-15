@@ -71,6 +71,10 @@ type DataSource struct {
 	TableAsName *ast.CIStr `hash64-equals:"true"`
 	// IndexMergeHints are the hint for indexmerge.
 	IndexMergeHints []h.HintedIndex
+	// Skip Scan hints constrain only ordered Skip Scan requests.
+	SkipScanHint      string      // Lowercase index name, or empty if no SKIP_SCAN hint is bound.
+	NoSkipScan        bool        // NO_SKIP_SCAN(t) disables Skip Scan for all access paths of this data source.
+	NoSkipScanIndexes []ast.CIStr // NO_SKIP_SCAN(t, idx, ...) disables Skip Scan on the named indexes.
 	// PushedDownConds are filters handled by the access path. Physical planning
 	// keeps filters unsupported by the selected store in the root task.
 	PushedDownConds []expression.Expression `hash64-equals:"true"`
@@ -407,6 +411,30 @@ func (ds *DataSource) PreparePossibleProperties(_ *expression.Schema, _ ...*base
 		Orders:     result,
 		HasTiFlash: ds.hasTiFlash,
 	}
+}
+
+// MarkSkipScanHintPath marks the named TiKV path and reports whether it was found.
+func (ds *DataSource) MarkSkipScanHintPath(paths []*util.AccessPath) bool {
+	if ds.SkipScanHint != "" && !ds.NoSkipScan {
+		for _, path := range paths {
+			if path.StoreType == kv.TiKV && path.Index != nil && path.Index.Name.L == ds.SkipScanHint {
+				path.ForceSkipScan = true
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// WarnUnavailableSkipScanHint reports and clears an unavailable SKIP_SCAN target.
+func (ds *DataSource) WarnUnavailableSkipScanHint() {
+	tableName := ds.TableInfo.Name
+	if ds.TableAsName != nil && ds.TableAsName.L != "" {
+		tableName = *ds.TableAsName
+	}
+	ds.SCtx().GetSessionVars().StmtCtx.SetHintWarning(fmt.Sprintf(
+		"skip_scan(%s.%s, %s) is inapplicable because the named index is unavailable", ds.DBName, tableName, ds.SkipScanHint))
+	ds.SkipScanHint = ""
 }
 
 // ExhaustPhysicalPlans inherits BaseLogicalPlan.LogicalPlan.<14th> implementation.
