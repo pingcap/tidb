@@ -2871,6 +2871,9 @@ func tryLockMDLAndUpdateSchemaIfNecessary(ctx context.Context, sctx base.PlanCon
 
 			infoIndices := make(map[string]int64, len(tableInfo.Indices))
 			for _, idx := range tableInfo.Indices {
+				if idx.State != model.StatePublic {
+					continue
+				}
 				infoIndices[idx.Name.L] = idx.ID
 			}
 

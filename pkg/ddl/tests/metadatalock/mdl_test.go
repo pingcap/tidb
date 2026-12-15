@@ -344,6 +344,31 @@ func TestMDLRRUpdateSchema(t *testing.T) {
 	tk.MustQuery("select * from t").Check(testkit.Rows("1 <nil>"))
 	tk.MustExec("commit")
 	tk.MustQuery("select * from t").Check(testkit.Rows("1 <nil>"))
+
+	// Start the transaction after the reorg schema is visible but before backfill writes any index entries.
+	tk.MustExec("create table t_backfill (id int primary key, k int not null, v int not null)")
+	tk.MustExec("insert into t_backfill values (1, 1, 100)")
+	var beginOnce sync.Once
+	txnStarted := make(chan error, 1)
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
+		if job.Type == model.ActionAddIndex && job.TableName == "t_backfill" && job.SchemaState == model.StateWriteReorganization {
+			beginOnce.Do(func() {
+				txnStarted <- tk.ExecToErr("begin pessimistic")
+			})
+		}
+	})
+	tkDDL.MustExec("alter table test.t_backfill add index idx_k(k)")
+	select {
+	case err := <-txnStarted:
+		require.NoError(t, err)
+	default:
+		t.Fatal("transaction did not start during index backfill")
+	}
+
+	tk.MustQuery("select v from t_backfill where k = 1").Check(testkit.Rows("100"))
+	tk.MustGetErrCode("select v from t_backfill use index(idx_k) where k = 1", mysql.ErrKeyDoesNotExist)
+	tk.MustExec("commit")
+	tk.MustQuery("select v from t_backfill use index(idx_k) where k = 1").Check(testkit.Rows("100"))
 }
 
 func TestMDLRCUpdateSchema(t *testing.T) {
