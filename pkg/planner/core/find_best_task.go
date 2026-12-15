@@ -3570,9 +3570,26 @@ func buildIndexLookUpHelper(ds *logicalop.DataSource, prop *property.PhysicalPro
 		return nil
 	}
 	var helperPath *util.AccessPath
-	for _, p := range ds.PossibleAccessPaths {
+	for _, p := range ds.HintPrunedPaths {
+		// Not filled by DeriveStats. Fill it with the same conditions as the other paths.
+		if p.Ranges != nil {
+			continue
+		}
+		if err := fillIndexPath(ds, p, ds.PushedDownConds); err != nil {
+			return nil
+		}
+	}
+	for _, p := range slices.Concat(ds.PossibleAccessPaths, ds.HintPrunedPaths) {
 		if p.IsTablePath() || p.Index == nil || p.Index.ID == path.Index.ID || p.Index.MVIndex || p.Index.Global ||
 			p.StoreType != kv.TiKV || len(p.PartialIndexPaths) > 0 || len(p.AccessConds) == 0 || len(p.Ranges) == 0 {
+			continue
+		}
+		// Its handles must remove rows the ordered scan does not: some access condition has to be
+		// one of the conditions the ordered path leaves to the table side.
+		ectx := ds.SCtx().GetExprCtx().GetEvalCtx()
+		if !slices.ContainsFunc(p.AccessConds, func(cond expression.Expression) bool {
+			return expression.Contains(ectx, path.TableFilters, cond)
+		}) {
 			continue
 		}
 		if helperPath == nil || p.CountAfterAccess < helperPath.CountAfterAccess {

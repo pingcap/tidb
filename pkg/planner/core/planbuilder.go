@@ -1437,6 +1437,13 @@ func checkAutoForceIndexLookUpPushDown(ctx base.PlanContext, tblInfo *model.Tabl
 }
 
 func getPossibleAccessPaths(ctx base.PlanContext, tableHints *hint.PlanHints, indexHints []*ast.IndexHint, tbl table.Table, dbName, tblName ast.CIStr, check bool, hasFlagPartitionProcessor bool) ([]*util.AccessPath, error) {
+	available, _, err := getPossibleAndHintPrunedAccessPaths(ctx, tableHints, indexHints, tbl, dbName, tblName, check, hasFlagPartitionProcessor)
+	return available, err
+}
+
+// getPossibleAndHintPrunedAccessPaths is getPossibleAccessPaths that also returns the ordinary TiKV
+// index paths a USE/FORCE INDEX hint removed.
+func getPossibleAndHintPrunedAccessPaths(ctx base.PlanContext, tableHints *hint.PlanHints, indexHints []*ast.IndexHint, tbl table.Table, dbName, tblName ast.CIStr, check bool, hasFlagPartitionProcessor bool) (available, hintPruned []*util.AccessPath, err error) {
 	tblInfo := tbl.Meta()
 	publicPaths := make([]*util.AccessPath, 0, len(tblInfo.Indices)+2)
 	tp := kv.TiKV
@@ -1470,7 +1477,6 @@ func getPossibleAccessPaths(ctx base.PlanContext, tableHints *hint.PlanHints, in
 	check = check || ctx.GetSessionVars().IsIsolation(ast.ReadCommitted)
 	check = check && ctx.GetSessionVars().ConnectionID > 0
 	var latestIndexes map[int64]*model.IndexInfo
-	var err error
 	// Inverted Index can not be used as access path index.
 	invertedIndexes := make(map[string]struct{})
 
@@ -1503,7 +1509,7 @@ func getPossibleAccessPaths(ctx base.PlanContext, tableHints *hint.PlanHints, in
 			if check && latestIndexes == nil {
 				latestIndexes, check, err = domainmisc.GetLatestIndexInfo(ctx, tblInfo.ID, 0)
 				if err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 			}
 			if check {
@@ -1556,7 +1562,7 @@ func getPossibleAccessPaths(ctx base.PlanContext, tableHints *hint.PlanHints, in
 	}
 
 	hasScanHint, hasUseOrForce := false, false
-	available := make([]*util.AccessPath, 0, len(publicPaths))
+	available = make([]*util.AccessPath, 0, len(publicPaths))
 	ignored := make([]*util.AccessPath, 0, len(publicPaths))
 
 	// Extract comment-style index hint like /*+ INDEX(t, idx1, idx2) */.
@@ -1608,7 +1614,7 @@ func getPossibleAccessPaths(ctx base.PlanContext, tableHints *hint.PlanHints, in
 				err := plannererrors.ErrKeyDoesNotExist.FastGenByArgs(idxName, tblInfo.Name)
 				// if hint is from comment-style sql hints, we should throw a warning instead of error.
 				if i < indexHintsLen {
-					return nil, err
+					return nil, nil, err
 				}
 				ctx.GetSessionVars().StmtCtx.AppendWarning(err)
 				continue
@@ -1622,7 +1628,7 @@ func getPossibleAccessPaths(ctx base.PlanContext, tableHints *hint.PlanHints, in
 				engineVals, _ := ctx.GetSessionVars().GetSystemVar(vardef.TiDBIsolationReadEngines)
 				err := fmt.Errorf("TiDB doesn't support index '%v' in the isolation read engines(value: '%v')", idxName, engineVals)
 				if i < indexHintsLen {
-					return nil, err
+					return nil, nil, err
 				}
 				ctx.GetSessionVars().StmtCtx.AppendWarning(err)
 				continue
@@ -1660,6 +1666,18 @@ func getPossibleAccessPaths(ctx base.PlanContext, tableHints *hint.PlanHints, in
 
 	if !hasScanHint || !hasUseOrForce {
 		available = publicPaths
+	} else {
+		// Ordinary TiKV indexes that a USE/FORCE INDEX hint left out. The hint decides which
+		// index the plan is built on; an adaptive plan may still read one of these as a helper.
+		// Indexes named by IGNORE INDEX are never kept.
+		for _, path := range publicPaths {
+			if path.IsTablePath() || path.Index == nil || path.StoreType != kv.TiKV || path.IsUndetermined() ||
+				path.Index.Global || !slices.Contains(tblInfo.Indices, path.Index) ||
+				slices.Contains(available, path) || slices.Contains(ignored, path) {
+				continue
+			}
+			hintPruned = append(hintPruned, path)
+		}
 	}
 
 	available = removeIgnoredPaths(available, ignored)
@@ -1690,7 +1708,7 @@ func getPossibleAccessPaths(ctx base.PlanContext, tableHints *hint.PlanHints, in
 		available = append(available, tablePath)
 	}
 
-	return available, nil
+	return available, hintPruned, nil
 }
 
 func removeIgnoredPaths(paths, ignoredPaths []*util.AccessPath) []*util.AccessPath {
