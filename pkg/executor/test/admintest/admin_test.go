@@ -3045,6 +3045,10 @@ func TestFastAdminCheckMVHashPushdown(t *testing.T) {
 					assert.Equal(t, tipb.ScalarFuncSig_EQInt, eq.Sig)
 					assert.Equal(t, tipb.ScalarFuncSig_ModIntUnsignedUnsigned, eq.Children[0].Sig)
 					assert.Equal(t, tipb.ScalarFuncSig_CRC32, eq.Children[0].Children[0].Sig)
+					_, divisor, err := codec.DecodeUint(eq.Children[0].Children[1].Val)
+					if assert.NoError(t, err) {
+						assert.Equal(t, uint64(1)<<(round-2), divisor)
+					}
 					filtered[side].Add(1)
 				}
 			}

@@ -466,7 +466,8 @@ func (w *checkIndexWorker) refineMVBuckets(
 ) (mvScanPass, bool, error) {
 	const lookupCheckThreshold, maxTimes = 100, 10
 	var entries int64
-	for round := 0; (round == 0 || entries > lookupCheckThreshold) && pass.mod <= math.MaxUint64/bucketSize; round++ {
+	for round := 0; (round == 0 || entries > lookupCheckThreshold) &&
+		pass.mod <= math.MaxUint64/bucketSize && (!pass.hashPushed || pass.mod <= math.MaxUint32); round++ {
 		tableResult, indexResult := newMVBucketResult(int(bucketSize)), newMVBucketResult(int(bucketSize))
 		if err := w.scanMVBothSides(ctx, s, pass, tableResult, indexResult); err != nil {
 			return pass, false, err
@@ -676,6 +677,7 @@ func (s *mvScan) processChunks(
 		}
 	}
 
+	parentCtx := ctx
 	group, ctx := util.NewErrorGroupWithRecoverWithCtx(ctx)
 	var (
 		mu   sync.Mutex
@@ -716,6 +718,9 @@ func (s *mvScan) processChunks(
 		})
 	}
 	if err := group.Wait(); err != nil {
+		return err
+	}
+	if err := parentCtx.Err(); err != nil {
 		return err
 	}
 	for i, local := range locals {
