@@ -21,12 +21,12 @@ import (
 	"go.uber.org/atomic"
 )
 
-func TestSSTCompletionTracker(t *testing.T) {
+func TestSSTIngestProgress(t *testing.T) {
 	assertSignaled := func(t *testing.T, ch chan struct{}) {
 		t.Helper()
 		select {
 		case _, open := <-ch:
-			require.True(t, open, "flush completion sends a notification without closing the channel")
+			require.True(t, open, "flush sends a notification without closing the channel")
 		default:
 			t.Fatal("flush was not signaled")
 		}
@@ -35,7 +35,7 @@ func TestSSTCompletionTracker(t *testing.T) {
 
 	t.Run("out of order batches and multiple barriers", func(t *testing.T) {
 		var finishedMetaSeq atomic.Int32
-		tracker := newSSTCompletionTracker(&finishedMetaSeq)
+		tracker := newSSTIngestProgress(&finishedMetaSeq)
 		first := tracker.allocateBatch()
 		require.EqualValues(t, 1, first)
 		firstFlush := make(chan struct{}, 1)
@@ -76,9 +76,9 @@ func TestSSTCompletionTracker(t *testing.T) {
 		require.Empty(t, firstFlush)
 	})
 
-	t.Run("barriers before and after completion", func(t *testing.T) {
+	t.Run("barriers before and after batches finish", func(t *testing.T) {
 		var finishedMetaSeq atomic.Int32
-		tracker := newSSTCompletionTracker(&finishedMetaSeq)
+		tracker := newSSTIngestProgress(&finishedMetaSeq)
 		emptyFlush := make(chan struct{}, 1)
 		tracker.registerFlush(emptyFlush)
 		assertSignaled(t, emptyFlush)
@@ -100,7 +100,7 @@ func TestSSTCompletionTracker(t *testing.T) {
 
 	t.Run("abort wakes waiters without completing failed batches", func(t *testing.T) {
 		var finishedMetaSeq atomic.Int32
-		tracker := newSSTCompletionTracker(&finishedMetaSeq)
+		tracker := newSSTIngestProgress(&finishedMetaSeq)
 		first := tracker.allocateBatch()
 		firstFlush := make(chan struct{}, 1)
 		tracker.registerFlush(firstFlush)

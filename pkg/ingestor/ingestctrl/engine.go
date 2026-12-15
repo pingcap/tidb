@@ -118,7 +118,7 @@ type Engine struct {
 	// seq number for incoming sst meta
 	nextSeq int32
 	// Highest raw SST sequence in the contiguous prefix of ingested batches.
-	// Published only by sstCompletionTracker while holding its mutex.
+	// Published only by sstIngestProgress while holding its mutex.
 	finishedMetaSeq atomic.Int32
 
 	config    backend.LocalEngineConfig
@@ -394,11 +394,11 @@ type metaOrFlush struct {
 
 func (e *Engine) ingestSSTLoop() {
 	defer e.wg.Done()
-	completion := newSSTCompletionTracker(&e.finishedMetaSeq)
+	progress := newSSTIngestProgress(&e.finishedMetaSeq)
 
-	type metaAndSeq struct {
-		metas []*sstMeta
-		seq   int32
+	type sstIngestBatch struct {
+		metas    []*sstMeta
+		batchSeq int32
 	}
 
 	concurrency := e.config.CompactConcurrency
@@ -406,13 +406,13 @@ func (e *Engine) ingestSSTLoop() {
 	if !e.config.Compact {
 		concurrency = 1
 	}
-	metaChan := make(chan metaAndSeq, concurrency)
+	metaChan := make(chan sstIngestBatch, concurrency)
 	for range concurrency {
 		e.wg.Add(1)
 		go func() {
 			defer func() {
 				if e.ingestErr.Get() != nil {
-					completion.abort()
+					progress.abort()
 				}
 				e.wg.Done()
 			}()
@@ -420,13 +420,13 @@ func (e *Engine) ingestSSTLoop() {
 				select {
 				case <-e.ctx.Done():
 					return
-				case metas, ok := <-metaChan:
+				case batch, ok := <-metaChan:
 					if !ok {
 						return
 					}
-					ingestMetas := metas.metas
+					ingestMetas := batch.metas
 					if e.config.Compact {
-						newMeta, err := e.sstIngester.mergeSSTs(metas.metas, e.sstDir, e.config.BlockSize)
+						newMeta, err := e.sstIngester.mergeSSTs(batch.metas, e.sstDir, e.config.BlockSize)
 						if err != nil {
 							e.setError(err)
 							return
@@ -434,13 +434,13 @@ func (e *Engine) ingestSSTLoop() {
 						ingestMetas = []*sstMeta{newMeta}
 					}
 					// batchIngestSSTs will change ingestMetas' order, so we record the max seq here
-					metasMaxSeq := ingestMetas[len(ingestMetas)-1].seq
+					maxMetaSeq := ingestMetas[len(ingestMetas)-1].seq
 
 					if err := e.batchIngestSSTs(ingestMetas); err != nil {
 						e.setError(err)
 						return
 					}
-					completion.completeBatch(metas.seq, metasMaxSeq)
+					progress.completeBatch(batch.batchSeq, maxMetaSeq)
 				}
 			}
 		}()
@@ -448,10 +448,10 @@ func (e *Engine) ingestSSTLoop() {
 
 	compactAndIngestSSTs := func(metas []*sstMeta) {
 		if len(metas) > 0 {
-			batchSeq := completion.allocateBatch()
+			batchSeq := progress.allocateBatch()
 			select {
 			case <-e.ctx.Done():
-			case metaChan <- metaAndSeq{metas: metas, seq: batchSeq}:
+			case metaChan <- sstIngestBatch{metas: metas, batchSeq: batchSeq}:
 			}
 		}
 	}
@@ -501,10 +501,10 @@ readMetaLoop:
 					addMetas()
 				}
 				if len(pendingMetas) > 0 {
-					batchSeq := completion.allocateBatch()
-					completion.registerFlush(m.flushCh)
+					batchSeq := progress.allocateBatch()
+					progress.registerFlush(m.flushCh)
 					select {
-					case metaChan <- metaAndSeq{metas: pendingMetas, seq: batchSeq}:
+					case metaChan <- sstIngestBatch{metas: pendingMetas, batchSeq: batchSeq}:
 					case <-e.ctx.Done():
 						close(metaChan)
 						return
@@ -513,7 +513,7 @@ readMetaLoop:
 					pendingMetas = make([]*sstMeta, 0, len(pendingMetas))
 					totalSize = 0
 				} else {
-					completion.registerFlush(m.flushCh)
+					progress.registerFlush(m.flushCh)
 				}
 				continue readMetaLoop
 			}

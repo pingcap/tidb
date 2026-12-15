@@ -21,68 +21,68 @@ import (
 	"go.uber.org/atomic"
 )
 
-type sstBatchCompletion struct {
+type completedBatch struct {
 	batchSeq int32
 	// Highest raw SST sequence in the batch, which may contain multiple SSTs.
-	metaSeq int32
+	maxMetaSeq int32
 }
 
-type sstBatchCompletionHeap struct {
-	arr []sstBatchCompletion
+type completedBatchHeap struct {
+	batches []completedBatch
 }
 
 // Len implements heap.Interface.
-func (h *sstBatchCompletionHeap) Len() int {
-	return len(h.arr)
+func (h *completedBatchHeap) Len() int {
+	return len(h.batches)
 }
 
 // Less implements heap.Interface.
-func (h *sstBatchCompletionHeap) Less(i, j int) bool {
-	return h.arr[i].batchSeq < h.arr[j].batchSeq
+func (h *completedBatchHeap) Less(i, j int) bool {
+	return h.batches[i].batchSeq < h.batches[j].batchSeq
 }
 
 // Swap implements heap.Interface.
-func (h *sstBatchCompletionHeap) Swap(i, j int) {
-	h.arr[i], h.arr[j] = h.arr[j], h.arr[i]
+func (h *completedBatchHeap) Swap(i, j int) {
+	h.batches[i], h.batches[j] = h.batches[j], h.batches[i]
 }
 
 // Push implements heap.Interface.
-func (h *sstBatchCompletionHeap) Push(x any) {
-	h.arr = append(h.arr, x.(sstBatchCompletion))
+func (h *completedBatchHeap) Push(x any) {
+	h.batches = append(h.batches, x.(completedBatch))
 }
 
 // Pop implements heap.Interface.
-func (h *sstBatchCompletionHeap) Pop() any {
-	item := h.arr[len(h.arr)-1]
-	h.arr = h.arr[:len(h.arr)-1]
+func (h *completedBatchHeap) Pop() any {
+	item := h.batches[len(h.batches)-1]
+	h.batches = h.batches[:len(h.batches)-1]
 	return item
 }
 
 type sstFlushBarrier struct {
-	batchSeq int32
-	ch       chan struct{}
+	lastRequiredBatchSeq int32
+	ch                   chan struct{}
 }
 
-// sstCompletionTracker publishes only the contiguous prefix of successful
+// sstIngestProgress publishes only the contiguous prefix of successful
 // batches. The ingest loop alone allocates batches and registers flushes, while
 // workers complete each successful batch exactly once, in any order. Raw SST
 // sequences increase across batches but are distinct from batch sequences.
-type sstCompletionTracker struct {
+type sstIngestProgress struct {
 	mu                sync.Mutex
 	allocatedBatchSeq int32
 	finishedBatchSeq  int32
-	outOfOrder        sstBatchCompletionHeap
-	flushQueue        []sstFlushBarrier
+	completedAhead    completedBatchHeap
+	waitingFlushes    []sstFlushBarrier
 	aborted           bool
 	// Borrowed from Engine so writers can read the watermark without this mutex.
 	finishedMetaSeq *atomic.Int32
 }
 
-func newSSTCompletionTracker(finishedMetaSeq *atomic.Int32) *sstCompletionTracker {
-	return &sstCompletionTracker{finishedMetaSeq: finishedMetaSeq}
+func newSSTIngestProgress(finishedMetaSeq *atomic.Int32) *sstIngestProgress {
+	return &sstIngestProgress{finishedMetaSeq: finishedMetaSeq}
 }
 
-func (t *sstCompletionTracker) allocateBatch() int32 {
+func (t *sstIngestProgress) allocateBatch() int32 {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.allocatedBatchSeq++
@@ -91,39 +91,39 @@ func (t *sstCompletionTracker) allocateBatch() int32 {
 
 // registerFlush waits for all batches allocated so far. The caller supplies an
 // empty buffered channel used for one notification, then checks the ingest error.
-func (t *sstCompletionTracker) registerFlush(ch chan struct{}) {
+func (t *sstIngestProgress) registerFlush(ch chan struct{}) {
 	t.mu.Lock()
 	if t.aborted || t.finishedBatchSeq == t.allocatedBatchSeq {
 		t.mu.Unlock()
 		ch <- struct{}{}
 		return
 	}
-	t.flushQueue = append(t.flushQueue, sstFlushBarrier{batchSeq: t.allocatedBatchSeq, ch: ch})
+	t.waitingFlushes = append(t.waitingFlushes, sstFlushBarrier{lastRequiredBatchSeq: t.allocatedBatchSeq, ch: ch})
 	t.mu.Unlock()
 }
 
-func (t *sstCompletionTracker) completeBatch(batchSeq, maxMetaSeq int32) {
+func (t *sstIngestProgress) completeBatch(batchSeq, maxMetaSeq int32) {
 	t.mu.Lock()
 	if batchSeq != t.finishedBatchSeq+1 {
-		heap.Push(&t.outOfOrder, sstBatchCompletion{batchSeq: batchSeq, metaSeq: maxMetaSeq})
+		heap.Push(&t.completedAhead, completedBatch{batchSeq: batchSeq, maxMetaSeq: maxMetaSeq})
 		t.mu.Unlock()
 		return
 	}
 	t.finishedBatchSeq = batchSeq
-	for t.outOfOrder.Len() > 0 && t.outOfOrder.arr[0].batchSeq == t.finishedBatchSeq+1 {
-		completed := heap.Pop(&t.outOfOrder).(sstBatchCompletion)
+	for t.completedAhead.Len() > 0 && t.completedAhead.batches[0].batchSeq == t.finishedBatchSeq+1 {
+		completed := heap.Pop(&t.completedAhead).(completedBatch)
 		t.finishedBatchSeq = completed.batchSeq
-		maxMetaSeq = completed.metaSeq
+		maxMetaSeq = completed.maxMetaSeq
 	}
 	// Publish while holding the mutex: another worker must not publish a newer
 	// watermark before this store. Flush notifications must follow publication.
 	t.finishedMetaSeq.Store(maxMetaSeq)
 	ready := 0
-	for ready < len(t.flushQueue) && t.flushQueue[ready].batchSeq <= t.finishedBatchSeq {
+	for ready < len(t.waitingFlushes) && t.waitingFlushes[ready].lastRequiredBatchSeq <= t.finishedBatchSeq {
 		ready++
 	}
-	flushes := t.flushQueue[:ready]
-	t.flushQueue = t.flushQueue[ready:]
+	flushes := t.waitingFlushes[:ready]
+	t.waitingFlushes = t.waitingFlushes[ready:]
 	t.mu.Unlock()
 	for _, flush := range flushes {
 		flush.ch <- struct{}{}
@@ -132,11 +132,11 @@ func (t *sstCompletionTracker) completeBatch(batchSeq, maxMetaSeq int32) {
 
 // abort wakes flush waiters without claiming any unfinished batch succeeded.
 // Successful in-flight batches may still advance the prefix up to a failed batch.
-func (t *sstCompletionTracker) abort() {
+func (t *sstIngestProgress) abort() {
 	t.mu.Lock()
 	t.aborted = true
-	flushes := t.flushQueue
-	t.flushQueue = nil
+	flushes := t.waitingFlushes
+	t.waitingFlushes = nil
 	t.mu.Unlock()
 	for _, flush := range flushes {
 		flush.ch <- struct{}{}
