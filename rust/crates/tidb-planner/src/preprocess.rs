@@ -757,8 +757,11 @@ impl Preprocessor<'_> {
     /// Go `extractSchema` (bf712cf67f6): the databases `node` writes.
     fn extract_schema(&mut self, node: &dyn Any) -> Vec<String> {
         use tidb_ast::DdlStmt;
-        let current_db = self.ctx.current_db().to_owned();
-        let schema = |path: &[String]| path_schema(path, &current_db);
+        // Borrowed through the context reference, not copied per node: the
+        // walk leaves every node of the statement through here.
+        let ctx = self.ctx;
+        let current_db = ctx.current_db();
+        let schema = |path: &[String]| path_schema(path, current_db);
         if let Some(ddl) = node.downcast_ref::<DdlStmt>() {
             return match ddl {
                 DdlStmt::CreateTable(create) => vec![schema(&create.name)],
@@ -778,7 +781,7 @@ impl Preprocessor<'_> {
                     .flat_map(|(old, new)| [schema(old), schema(new)])
                     .collect(),
                 DdlStmt::AlterDatabase { name, options } => {
-                    let db = name.clone().unwrap_or_else(|| current_db.clone());
+                    let db = name.clone().unwrap_or_else(|| current_db.to_owned());
                     // Changing READ ONLY itself stays allowed, so a
                     // read-only database can be switched back.
                     options
@@ -842,13 +845,12 @@ impl Preprocessor<'_> {
         if let Some(delete) = node.downcast_ref::<tidb_ast::DeleteStmt>() {
             return match &delete.kind {
                 tidb_ast::DeleteKind::Multi { targets, from, .. } => {
-                    let (targets, from) = (targets.clone(), (**from).clone());
                     let ctes: Vec<String> = delete
                         .with
                         .as_ref()
                         .map(|with| with.ctes.iter().map(|cte| go_to_lower(cte.name.clone())).collect())
                         .unwrap_or_default();
-                    self.extract_multi_delete_schemas(&targets, &from, &ctes)
+                    self.extract_multi_delete_schemas(targets, from, &ctes)
                 }
                 tidb_ast::DeleteKind::Single(table) => {
                     let path = table.name.clone();
@@ -858,8 +860,7 @@ impl Preprocessor<'_> {
             };
         }
         if let Some(update) = node.downcast_ref::<tidb_ast::UpdateStmt>() {
-            let update = update.clone();
-            return self.extract_update_schemas(&update);
+            return self.extract_update_schemas(update);
         }
         if let Some(select) = node.downcast_ref::<tidb_ast::SelectStmt>() {
             let Some(lock) = select.lock.as_ref() else {
