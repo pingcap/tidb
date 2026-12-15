@@ -910,7 +910,7 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
             let registration =
                 ActiveSocketRegistration::new(connection_key, Arc::clone(&active_sockets));
             // Go `go s.onConn(clientConn)`: every connection on its own
-            // goroutine.
+            // goroutine, on a connection worker.
             {
                 let index = next_worker_index;
                 next_worker_index += 1;
@@ -926,7 +926,7 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
                     connection_config.clone(),
                     terminal_sender.clone(),
                 );
-                match tidb_goruntime::proc::spawn(SQL_WORKER_STACK_BYTES, job) {
+                match tidb_goruntime::proc::spawn_connection(SQL_WORKER_STACK_BYTES, job) {
                     Ok(join) => dedicated_workers.push(WorkerHandle { index, join: WorkerJoin::Goroutine(join) }),
                     Err(error) => break Err(SqlNodeError::WorkerSpawn(error)),
                 }

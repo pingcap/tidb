@@ -1025,8 +1025,9 @@ struct Shared {
     idle: AtomicBool,
     /// When this worker last woke an idle one to steal from it.
     thief_woken_at: AtomicU64,
-    /// The worker runs network loops ([`reserve_worker_for_netpoll`]):
-    /// [`place`] puts goroutines elsewhere.
+    /// The worker hosts client connections ([`spawn_connection`]) or runs
+    /// network loops ([`reserve_worker_for_netpoll`]): [`place`] puts other
+    /// goroutines elsewhere.
     netpoll: AtomicBool,
 }
 
@@ -1983,7 +1984,7 @@ fn workers() -> &'static Workers {
                     runq_len: AtomicUsize::new(0),
                     idle: AtomicBool::new(false),
                     thief_woken_at: AtomicU64::new(0),
-                    netpoll: AtomicBool::new(false),
+                    netpoll: AtomicBool::new(index < connection_workers()),
                 });
                 let worker = Arc::clone(&shared);
                 std::thread::Builder::new()
@@ -2003,12 +2004,10 @@ fn workers() -> &'static Workers {
 }
 
 /// Where [`spawn`] places a goroutine: the worker with the fewest placed
-/// goroutines, the less busy one among those. Go never leaves a runnable
-/// goroutine waiting while a P is idle: `wakep` wakes an idle P that steals
-/// it. A goroutine here cannot move once it runs, so placement spreads
-/// instead: two connections packed on one worker take turns on it while
-/// another worker idles (16 sysbench connections packed four per worker ran
-/// on four of sixteen workers, each ~70% busy, and queued behind each other).
+/// goroutines, the less busy one among those, off the connection workers
+/// while another is left. Go never leaves a runnable goroutine waiting while
+/// a P is idle: `wakep` wakes an idle P that steals it. A goroutine here
+/// cannot move once it runs, so placement spreads instead.
 fn place(workers: &Workers) -> &Arc<Shared> {
     let now = clock_ms();
     let load = |shared: &Shared| {
@@ -2234,7 +2233,15 @@ where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    let shared = Arc::clone(place(workers()));
+    spawn_on(Arc::clone(place(workers())), stack_bytes, f)
+}
+
+#[track_caller]
+fn spawn_on<F, T>(shared: Arc<Shared>, stack_bytes: usize, f: F) -> std::io::Result<JoinHandle<T>>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
     let (job, handle) = with_result(f);
     shared.placed.fetch_add(1, Ordering::Relaxed);
     let home = Arc::clone(&shared);
@@ -2244,6 +2251,56 @@ where
     };
     shared.inject(Inject::Spawn(Box::new(job), stack_bytes, Location::caller()));
     Ok(handle)
+}
+
+/// How many workers host client connections ([`spawn_connection`]): one per
+/// four workers.
+fn connection_workers() -> usize {
+    (gomaxprocs() / 4).max(1)
+}
+
+/// A connection worker this busy (per mille) takes no new connection while
+/// another worker is less busy.
+const CONNECTION_WORKER_BUSY_PERMILLE: u32 = 900;
+
+/// Go `go s.onConn(conn)`: a client connection's goroutine, placed on one of
+/// the [`connection_workers`] (the fewest placed connections, the less busy
+/// one among those) and kept there. A connection's KV requests go out
+/// through the store pool homed on its own worker, whose send loop,
+/// HTTP/2 connection and receive loop are goroutines there too: a request
+/// and its response pass between them as Go's scheduler passes a goroutine
+/// it readied to the same P (`runnext`), with no thread wake, and the
+/// connections sharing a worker batch their requests. Go's goroutines run
+/// wherever a P is free; spreading one connection per worker instead put a
+/// thread wake on each hand-off (16 sysbench point-select connections:
+/// 50.6k QPS at 98 us of CPU a query spread, 59.4k at 62 us packed four per
+/// worker). Once every connection worker is busy, a new connection is
+/// placed as [`spawn`] places goroutines.
+///
+/// # Errors
+///
+/// None today (see [`spawn`]).
+#[track_caller]
+pub fn spawn_connection<F, T>(stack_bytes: usize, f: F) -> std::io::Result<JoinHandle<T>>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let workers = workers();
+    let now = clock_ms();
+    let load = |shared: &Shared| {
+        if now.saturating_sub(shared.measured_at.load(Ordering::Relaxed)) > 20 {
+            0
+        } else {
+            shared.busy_permille.load(Ordering::Relaxed)
+        }
+    };
+    let shared = workers.shared[..connection_workers().min(workers.shared.len())]
+        .iter()
+        .filter(|shared| load(shared) < CONNECTION_WORKER_BUSY_PERMILLE)
+        .min_by_key(|shared| (shared.placed.load(Ordering::Relaxed), load(shared)))
+        .unwrap_or_else(|| place(workers));
+    spawn_on(Arc::clone(shared), stack_bytes, f)
 }
 
 /// Go `go f()` for a goroutine's helper that may run anywhere (an executor's
@@ -2760,6 +2817,47 @@ mod tests {
             fn wake(self: Arc<Self>) {}
         }
         Waker::from(Arc::new(Noop))
+    }
+
+    /// Connections go to the connection workers (spread over them), and
+    /// other placed goroutines go elsewhere while another worker is left.
+    #[test]
+    fn connections_are_packed_on_the_connection_workers() {
+        if gomaxprocs() < 2 {
+            return;
+        }
+        let connection_names: Vec<String> =
+            (0..connection_workers()).map(|index| format!("goroutine-worker-{index}")).collect();
+        let (release, released) = tokio::sync::watch::channel(false);
+        let park = |released: tokio::sync::watch::Receiver<bool>| {
+            move || {
+                let mut released = released;
+                block_on(async move {
+                    while !*released.borrow() {
+                        if released.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                std::thread::current().name().map(str::to_owned).unwrap()
+            }
+        };
+        let connections: Vec<_> = (0..2 * connection_workers())
+            .map(|_| spawn_connection(STACK, park(released.clone())).unwrap())
+            .collect();
+        let others: Vec<_> = (0..gomaxprocs() - connection_workers())
+            .map(|_| spawn(STACK, park(released.clone())).unwrap())
+            .collect();
+        release.send(true).unwrap();
+        let mut per_worker = std::collections::HashMap::<String, usize>::new();
+        for name in connections.into_iter().map(|c| c.join().unwrap()) {
+            assert!(connection_names.contains(&name), "a connection on {name}");
+            *per_worker.entry(name).or_default() += 1;
+        }
+        assert!(per_worker.values().all(|count| *count == 2), "spread: {per_worker:?}");
+        for name in others.into_iter().map(|g| g.join().unwrap()) {
+            assert!(!connection_names.contains(&name), "a goroutine on connection worker {name}");
+        }
     }
 
     /// A worker kept for network loops gets no placed goroutine while

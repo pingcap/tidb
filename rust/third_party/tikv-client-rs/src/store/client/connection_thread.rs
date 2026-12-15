@@ -3,14 +3,15 @@
 //! client-go's batch connection per store address (`batchConn`) for an
 //! embedder that runs its callers on threads with a reactor each: a pool is
 //! homed on the thread of the caller that dialed it. That thread's reactor
-//! drives its connections and receive loops, and its batch send loop is a
-//! goroutine there ([`crate::go::go_local`]), so the callers that share a
-//! pool batch together, while a request crosses threads only as goroutine
-//! wakes. A store's connections are split over [`set_homes`] pools on as
-//! many threads: client-go's receive loops run on any P, and one home
-//! thread, waking every caller its responses complete, queued requests and
-//! responses behind it (Get 226 us against 212 with two homes at 16
-//! connections).
+//! drives its connections, and its batch send loop, HTTP/2 connections and
+//! receive loops are goroutines there ([`crate::go::go_local`],
+//! [`crate::go::LocalExecutor`]), so the callers that share a pool batch
+//! together, while a request crosses threads only as goroutine wakes. Each
+//! pool has its own request queue. A store's connections are split over
+//! [`set_homes`] pools that threads take in turn, or, with
+//! [`set_pool_per_thread`], every calling thread has its own: a request and
+//! its response then never leave the caller's thread, as Go's scheduler
+//! runs the goroutine a response readies on the P that readied it.
 
 use std::any::Any;
 use std::future::{poll_fn, Future};
@@ -61,15 +62,31 @@ fn homes() -> usize {
     HOMES.get().copied().unwrap_or(1)
 }
 
-/// The pool the calling thread uses: threads take the homes in turn, so the
-/// callers split evenly.
+/// The connections each thread's own pool dials ([`set_pool_per_thread`]).
+static POOL_PER_THREAD: OnceLock<usize> = OnceLock::new();
+
+/// Gives every calling thread its own pool of `connections` connections per
+/// store, homed on it (the embedder places the callers that should batch
+/// together on one thread); the first setting wins and overrides
+/// [`set_homes`].
+pub fn set_pool_per_thread(connections: usize) {
+    let _ = POOL_PER_THREAD.set(connections.max(1));
+}
+
+/// The pool the calling thread uses: its own with [`set_pool_per_thread`],
+/// else threads take the homes in turn, so the callers split evenly.
 fn home_of_current_thread() -> usize {
     use std::sync::atomic::AtomicUsize;
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     thread_local! {
         static HOME: usize = NEXT.fetch_add(1, Ordering::Relaxed);
     }
-    HOME.with(|home| *home % homes())
+    HOME.with(|home| if POOL_PER_THREAD.get().is_some() { *home } else { *home % homes() })
+}
+
+/// The connections a pool dials of `count` per store.
+fn pool_connections(count: usize) -> usize {
+    POOL_PER_THREAD.get().copied().unwrap_or_else(|| (count / homes()).max(1))
 }
 
 /// The embedder's reactor for the current thread ([`set_local_reactor`]).
@@ -155,21 +172,6 @@ pub(super) fn dispatch_connection_read<'a>(
     }))
 }
 
-/// client-go's one `batchCommandsCh` per store: the queue every home's
-/// send loop of `identity` takes requests from (made by the first dial).
-fn queue_of(identity: &Arc<ConnectionInfo>, connector: &TikvConnect) -> crate::store::batch::BatchQueue {
-    type Queues = Vec<(Arc<ConnectionInfo>, crate::store::batch::BatchQueue)>;
-    static QUEUES: std::sync::Mutex<Queues> = std::sync::Mutex::new(Vec::new());
-    let mut queues = QUEUES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    queues.retain(|(owner, _)| !owner.closed.load(Ordering::Acquire));
-    if let Some((_, queue)) = queues.iter().find(|(owner, _)| Arc::ptr_eq(owner, identity)) {
-        return queue.clone();
-    }
-    let queue = crate::store::batch::BatchQueue::new(&connector.batch_config);
-    queues.push((Arc::clone(identity), queue.clone()));
-    queue
-}
-
 /// Dials `identity`'s pool for `home` on the caller's reactor, with its
 /// share of the store's connections, and publishes it; a caller that lost a
 /// concurrent dial takes the winner's pool and drops its own.
@@ -180,7 +182,7 @@ async fn dial(
     home: usize,
     timeout: Duration,
 ) -> Result<Arc<KvRpcClient>> {
-    let connections = (connector.grpc_connection_count / homes()).max(1);
+    let connections = pool_connections(connector.grpc_connection_count);
     let mut client = tokio::time::timeout(
         timeout,
         connector.connect_channels_with_count(&identity.address, connections),
@@ -203,7 +205,7 @@ async fn dial(
         idle: AtomicBool::new(false),
     })));
     let client = Arc::new(
-        client.with_local_batch_worker(&connector.batch_config, Some(queue_of(identity, connector))),
+        client.with_local_batch_worker(&connector.batch_config, None),
     );
     let mut winner = None;
     homed().rcu(|current| {
@@ -269,8 +271,13 @@ mod tests {
         });
     }
 
+    /// `homes` pools, or a pool per thread when zero.
     fn two_callers(homes: usize) -> CallerRun {
-        set_homes(homes);
+        if homes == 0 {
+            set_pool_per_thread(1);
+        } else {
+            set_homes(homes);
+        }
         use crate::proto::{kvrpcpb, tikvpb};
         use crate::store::{ClientEventListener, KvConnect};
         use std::sync::Mutex;
@@ -414,15 +421,23 @@ mod tests {
     }
 
     /// Two homes: the callers' threads take a pool each and are told they
-    /// home one; the pools share the store's queue, so either home's send
-    /// loop may carry a caller's request (its responses arrive on that
-    /// home's thread).
+    /// home one; each pool has its own queue, so a caller's requests go out
+    /// on its own pool and their responses arrive on its own thread.
     #[test]
     fn with_two_homes_each_callers_thread_homes_a_pool() {
         let run = two_callers(2);
         assert_eq!(run.pools, 2);
         assert_eq!(run.homed_on, [run.first, run.second]);
-        assert_eq!(run.receivers.len(), 4);
-        assert!(run.receivers.iter().all(|thread| *thread == run.first || *thread == run.second));
+        assert_eq!(run.receivers, [run.first, run.first, run.second, run.second]);
+    }
+
+    /// A pool per thread: each caller's thread homes its own pool, and its
+    /// responses arrive there.
+    #[test]
+    fn with_a_pool_per_thread_each_caller_is_served_on_its_own_thread() {
+        let run = two_callers(0);
+        assert_eq!(run.pools, 2);
+        assert_eq!(run.homed_on, [run.first, run.second]);
+        assert_eq!(run.receivers, [run.first, run.first, run.second, run.second]);
     }
 }
