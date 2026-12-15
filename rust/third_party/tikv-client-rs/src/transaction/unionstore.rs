@@ -630,6 +630,11 @@ impl MemDb {
         self.art.stages()
     }
 
+    /// `len(Stages())`, without copying the stages.
+    pub fn stage_count(&self) -> usize {
+        self.art.stage_count()
+    }
+
     pub fn cleanup(&self, handle: usize) {
         self.art.cleanup(handle);
         self.notify_managed_memory_change();

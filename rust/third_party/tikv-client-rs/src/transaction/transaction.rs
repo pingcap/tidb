@@ -2043,7 +2043,7 @@ struct PipelinedTransactionState {
 /// # });
 /// ```
 pub struct Transaction<PdC: PdClient = PdRpcClient> {
-    status: Arc<AtomicU8>,
+    status: StatusRef,
     /// Immutable transaction identity used by locks, prewrite, commit, and
     /// rollback. client-go keeps this as `KVTxn.startTS`.
     timestamp: Timestamp,
@@ -2101,7 +2101,7 @@ pub struct Transaction<PdC: PdClient = PdRpcClient> {
     read_lock_context: ReadLockContext,
     /// Shared client-side final-status and resolving-lock observer state.
     lock_resolver_context: ResolveLocksContext,
-    is_heartbeat_started: Arc<atomic::AtomicBool>,
+    is_heartbeat_started: FlagRef,
     heartbeat_control: Arc<HeartbeatControl>,
     committer_initialized: bool,
     /// client-go `ctx.Value(util.SessionID)` of the current call.
@@ -2124,8 +2124,8 @@ pub struct Transaction<PdC: PdClient = PdRpcClient> {
     /// Cancels background pipelined flush retries when the transaction is
     /// committed, rolled back, or dropped.
     pipelined_cancellation: crate::async_util::Cancellation,
-    pipelined_heartbeat_started: Arc<atomic::AtomicBool>,
-    pipelined_heartbeat_failed: Arc<atomic::AtomicBool>,
+    pipelined_heartbeat_started: FlagRef,
+    pipelined_heartbeat_failed: FlagRef,
     pipelined_state: PipelinedTransactionState,
     start_instant: Instant,
     latches: Option<Arc<LatchesScheduler>>,
@@ -2241,8 +2241,14 @@ impl<PdC: PdClient> Transaction<PdC> {
             visibility_validator,
             enable_async_batch_get,
         ));
+        // One allocation for the transaction's status and heartbeat flags,
+        // which its background work shares.
+        let flags = Arc::new(TxnFlags {
+            status: AtomicU8::new(status as u8),
+            ..TxnFlags::default()
+        });
         let mut transaction = Transaction {
-            status: Arc::new(AtomicU8::new(status as u8)),
+            status: StatusRef(Arc::clone(&flags)),
             timestamp: timestamp.clone(),
             buffer: Buffer::new_with_keyspace(options.is_pessimistic(), keyspace),
             rpc,
@@ -2260,7 +2266,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             snapshot_pipelined: false,
             read_lock_context,
             lock_resolver_context,
-            is_heartbeat_started: Arc::new(atomic::AtomicBool::new(false)),
+            is_heartbeat_started: FlagRef(Arc::clone(&flags), |flags| &flags.heartbeat_started),
             heartbeat_control: Arc::new(HeartbeatControl::default()),
             committer_initialized: pipelined,
             context_session_id: 0,
@@ -2271,8 +2277,8 @@ impl<PdC: PdClient> Transaction<PdC> {
             aggressive_locking_dirty: false,
             for_update_ts_constraints: BTreeMap::new(),
             pipelined_cancellation: crate::async_util::Cancellation::default(),
-            pipelined_heartbeat_started: Arc::new(atomic::AtomicBool::new(false)),
-            pipelined_heartbeat_failed: Arc::new(atomic::AtomicBool::new(false)),
+            pipelined_heartbeat_started: FlagRef(Arc::clone(&flags), |flags| &flags.pipelined_heartbeat_started),
+            pipelined_heartbeat_failed: FlagRef(flags, |flags| &flags.pipelined_heartbeat_failed),
             pipelined_state: PipelinedTransactionState::default(),
             start_instant: std::time::Instant::now(),
             latches,
@@ -6655,9 +6661,9 @@ impl<PdC: PdClient> Transaction<PdC> {
 
     #[allow(clippy::too_many_arguments)]
     fn spawn_auto_heartbeat_task(
-        started: Arc<atomic::AtomicBool>,
+        started: FlagRef,
         heartbeat_control: Arc<HeartbeatControl>,
-        status: Arc<atomic::AtomicU8>,
+        status: StatusRef,
         start_ts: Timestamp,
         primary_key: Key,
         region_backoff: Backoff,
@@ -6691,7 +6697,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         }
         let generation = heartbeat_control.next_generation();
         let control_for_task = Arc::clone(&heartbeat_control);
-        let status_for_task = Arc::clone(&status);
+        let status_for_task = status.clone();
         let start_ts_for_log = start_ts.version();
         let join_handle = tokio::spawn(crate::async_util::with_background_rpc_context(
             crate::async_util::Cancellation::default(),
@@ -7107,9 +7113,9 @@ fn may_need_auto_heartbeat(write_size: u64, config: &crate::config::Config) -> b
 }
 
 struct PreparedAutoHeartbeat<PdC: PdClient> {
-    started: Arc<atomic::AtomicBool>,
+    started: FlagRef,
     heartbeat_control: Arc<HeartbeatControl>,
-    status: Arc<atomic::AtomicU8>,
+    status: StatusRef,
     start_ts: Timestamp,
     primary_key: Key,
     region_backoff: Backoff,
@@ -8543,8 +8549,8 @@ impl<PdC: PdClient> Committer<PdC> {
     fn start_pipelined_heartbeat(
         &self,
         cancellation: crate::async_util::Cancellation,
-        started: Arc<atomic::AtomicBool>,
-        failed: Arc<atomic::AtomicBool>,
+        started: FlagRef,
+        failed: FlagRef,
     ) {
         if started
             .compare_exchange(
@@ -11419,14 +11425,14 @@ enum TransactionStatus {
 /// including error returns. If the operation did not reach its successful
 /// terminal state, mark it dropped and stop transaction-owned background work.
 struct TransactionAttemptGuard {
-    status: Arc<AtomicU8>,
+    status: StatusRef,
     heartbeat_control: Arc<HeartbeatControl>,
     in_progress: TransactionStatus,
 }
 
 impl TransactionAttemptGuard {
     fn new(
-        status: Arc<AtomicU8>,
+        status: StatusRef,
         heartbeat_control: Arc<HeartbeatControl>,
         in_progress: TransactionStatus,
     ) -> Self {
@@ -25536,5 +25542,40 @@ mod ownership_regressions {
         tokio::time::timeout(Duration::from_millis(500), post_called.notified())
             .await
             .expect("failed commit must immediately abort 30s sleeping heartbeat task and fire post hook");
+    }
+}
+
+
+/// A transaction's status and heartbeat flags, shared with its committer
+/// and background heartbeats in one allocation.
+#[derive(Default)]
+struct TxnFlags {
+    status: AtomicU8,
+    heartbeat_started: atomic::AtomicBool,
+    pipelined_heartbeat_started: atomic::AtomicBool,
+    pipelined_heartbeat_failed: atomic::AtomicBool,
+}
+
+/// A handle on [`TxnFlags::status`].
+#[derive(Clone)]
+struct StatusRef(Arc<TxnFlags>);
+
+impl std::ops::Deref for StatusRef {
+    type Target = AtomicU8;
+
+    fn deref(&self) -> &AtomicU8 {
+        &self.0.status
+    }
+}
+
+/// A handle on one of [`TxnFlags`]' flags.
+#[derive(Clone)]
+struct FlagRef(Arc<TxnFlags>, fn(&TxnFlags) -> &atomic::AtomicBool);
+
+impl std::ops::Deref for FlagRef {
+    type Target = atomic::AtomicBool;
+
+    fn deref(&self) -> &atomic::AtomicBool {
+        (self.1)(&self.0)
     }
 }

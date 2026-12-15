@@ -187,6 +187,9 @@ impl NativeMemBuffer {
     fn stages(&self) -> Vec<tikv_client::transaction::arena::MemdbCheckpoint> {
         self.try_read(|b| b.stages()).unwrap_or_default()
     }
+    fn stage_count(&self) -> usize {
+        self.try_read(|b| b.stage_count()).unwrap_or(0)
+    }
     /// Whether the bound native transaction already finished: its MemDB,
     /// and every write staged in it, went away with it.
     fn finished(&self) -> bool {
@@ -284,10 +287,10 @@ pub fn init_stmt_buf(
     if native.is_managed_pipelined() {
         return;
     }
-    let stages = local.stages().len();
+    let stages = local.stage_count();
     if stages > 0 {
         assert!(
-            native.stages().is_empty(),
+            native.stage_count() == 0,
             "a statement staged before activation meets the transaction's own stages"
         );
         for _ in 0..stages {
@@ -802,8 +805,8 @@ impl MutationBuffer {
         if self.detach_finished(&state) {
             return;
         }
-        while checkpoint.native != 0 && state.memdb.stages().len() >= checkpoint.native {
-            let handle = state.memdb.stages().len();
+        while checkpoint.native != 0 && state.memdb.stage_count() >= checkpoint.native {
+            let handle = state.memdb.stage_count();
             state.memdb.release(handle);
         }
     }
@@ -941,8 +944,8 @@ impl MutationBuffer {
         if checkpoint.native == 0 {
             state.memdb.reset();
         } else {
-            while state.memdb.stages().len() >= checkpoint.native {
-                let handle = state.memdb.stages().len();
+            while state.memdb.stage_count() >= checkpoint.native {
+                let handle = state.memdb.stage_count();
                 state.memdb.cleanup(handle);
             }
             state.memdb.staging();
