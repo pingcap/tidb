@@ -221,6 +221,18 @@ them at high load.
   and per-statement fields (txn_store, prepared_params, point_plan_val,
   latest_info_schema...) stay. Measure at 16 threads, where the connection
   workers run ~94% busy (each us of their CPU is ~1.5% TPS).
+  2026-12-16 progress: the scalar setters inline under thin LTO, so the
+  copies left are the per-statement allocations and the Arc handles. Done:
+  user/login/database names and the request-source label are shared, not
+  copied; the session-lifetime closures (built-in usage, column-stats usage,
+  TiFlash cluster view) are built once in `StatementHandles`; the
+  pipelined-DML decision reads the variable snapshot; the KV context
+  publishes in place; the client's heartbeat control shares `TxnFlags`.
+  Not done: one bundle for the ~20 session-lifetime handles. The pooled
+  context clears them because the session resets several in place
+  (`Arc::get_mut`/`make_mut` on `shared`, `runaway`, `mpp_query_info`); a
+  bundle the pool keeps would turn those resets into copies. It needs each
+  handle's reset audited first.
 - [x] M19 (2026-12-15): allocation sweep by exact call-site counts (bench-only
   counting allocator on the statement threads). 1-thread point select 436 ->
   389 allocs/query, cached point UPDATE 942 -> 779; UPDATE `execute_general`
