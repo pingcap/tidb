@@ -25,14 +25,17 @@ import (
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
+	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
 	"github.com/pingcap/tidb/pkg/planner/core/resolve"
 	"github.com/pingcap/tidb/pkg/planner/core/rule"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testdata"
+	"github.com/pingcap/tipb/go-tipb"
 	"github.com/stretchr/testify/require"
 )
 
@@ -85,6 +88,37 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 	tk.MustExec("insert into t1 values (1, 'this is title', 'this is body')")
 	dom := domain.GetDomain(tk.Session())
 	testkit.SetTiFlashReplica(t, dom, "test", "t1")
+	t.Run("score request matches the pruned scan schema", func(t *testing.T) {
+		const match = "fts_match_word('starter', title)"
+		for _, tc := range []struct {
+			sql  string
+			want tipb.FTSQueryType
+		}{
+			{"select count(*) from t1 where " + match, tipb.FTSQueryType_FTSQueryTypeNoScore},
+			{"select * from t1 where " + match, tipb.FTSQueryType_FTSQueryTypeNoScore},
+			{"select " + match + " from t1 where " + match, tipb.FTSQueryType_FTSQueryTypeWithScore},
+			{"select id from t1 where " + match + " order by " + match + " desc limit 1", tipb.FTSQueryType_FTSQueryTypeWithScore},
+		} {
+			tk.MustQuery("explain " + tc.sql)
+			explain, ok := tk.Session().GetSessionVars().StmtCtx.GetPlan().(*core.Explain)
+			require.True(t, ok)
+			var scan *physicalop.PhysicalTableScan
+			for _, op := range core.FlattenPhysicalPlan(explain.TargetPlan, false).Main {
+				if ts, ok := op.Origin.(*physicalop.PhysicalTableScan); ok {
+					scan = ts
+					break
+				}
+			}
+			require.NotNil(t, scan, tc.sql)
+			require.Len(t, scan.UsedColumnarIndexes, 1)
+			query := scan.UsedColumnarIndexes[0].QueryInfo.GetFtsQueryInfo()
+			require.NotNil(t, query)
+			require.Equal(t, tc.want, query.QueryType, tc.sql)
+			require.NotEmpty(t, scan.Columns)
+			hasScore := scan.Columns[len(scan.Columns)-1].ID == model.VirtualColFTSScoreID
+			require.Equal(t, tc.want == tipb.FTSQueryType_FTSQueryTypeWithScore, hasScore, tc.sql)
+		}
+	})
 	tk.MustExec(`create table t_multi(
 		id int primary key, a text, b text collate utf8mb4_bin, c text, d text,
 		fulltext key ft_multi(

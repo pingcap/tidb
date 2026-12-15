@@ -31,7 +31,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestGeneratePlanCacheStmtDefersParameterizedExplainOptimization(t *testing.T) {
+func runParameterizedExplainOptimization(t *testing.T) {
 	const sql = "explain select ?"
 	stmt, err := parser.New().ParseOneStmt(sql, "", "")
 	require.NoError(t, err)

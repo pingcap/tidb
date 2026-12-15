@@ -394,7 +394,7 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		require.Empty(t, ds.PossibleAccessPaths[0].TableFilters)
 		require.NotNil(t, ds.FTSQueryInfo())
 		require.Equal(t, ds.FTSQueryInfo().IndexId, ftsPath.Index.ID)
-		require.Equal(t, tipb.FTSQueryType_FTSQueryTypeWithScore, ds.FTSQueryInfo().QueryType)
+		require.Equal(t, tipb.FTSQueryType_FTSQueryTypeNoScore, ds.FTSQueryInfo().QueryType)
 		require.Equal(t, expression.QueryClause{
 			Version:   expression.FTSQueryClauseVersion,
 			ScoreMode: expression.FtsScoreModeInherit,
@@ -555,7 +555,7 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		require.Empty(t, ds.FTSQueryInfo().QueryTokenizer)
 		require.Empty(t, ds.FTSQueryInfo().Columns)
 		require.Empty(t, ds.FTSQueryInfo().ColumnNames)
-		require.Equal(t, tipb.FTSQueryType_FTSQueryTypeWithScore, ds.FTSQueryInfo().QueryType)
+		require.Equal(t, tipb.FTSQueryType_FTSQueryTypeNoScore, ds.FTSQueryInfo().QueryType)
 		require.Len(t, ds.PossibleAccessPaths, 1)
 		require.Same(t, ftsPath, ds.PossibleAccessPaths[0])
 		require.Same(t, indexInfo, ftsPath.Index)

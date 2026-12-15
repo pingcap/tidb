@@ -350,6 +350,7 @@ func TestNonPreparedPlanCacheInternalSQL(t *testing.T) {
 }
 
 func TestPreparedPlanCachePlanSelectionRegressions(t *testing.T) {
+	t.Run("defer optimization until EXPLAIN parameters are bound", runParameterizedExplainOptimization)
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")

@@ -164,7 +164,9 @@ func (ds *DataSource) resolveFTSWherePredicate() error {
 	}
 	maxTopK := ^uint32(0)
 	queryInfo := &tipb.FTSQueryInfo{
-		QueryType: tipb.FTSQueryType_FTSQueryTypeWithScore,
+		// Only projection and TopN bind the score column. Otherwise pruning
+		// removes it and the storage reader requires an unscored request.
+		QueryType: tipb.FTSQueryType_FTSQueryTypeNoScore,
 		IndexId:   selected.index.ID,
 		TopK:      &maxTopK,
 		QueryFunc: ftsQueryFunc(rebuiltExpr),
@@ -256,10 +258,8 @@ func (bindings ftsIndexBindings) collectFTSIndexCoveredConditions(
 	index *model.IndexInfo,
 	requiredIndexes intset.FastIntSet,
 	requiredRebuilt map[int]expression.Expression,
-) (intset.FastIntSet, intset.FastIntSet, []expression.Expression) {
-	removableIndexes := intset.NewFastIntSet()
-	coveredIndexes := intset.NewFastIntSet()
-	rebuiltConds := make([]expression.Expression, 0, len(ds.PushedDownConds))
+) (removableIndexes, coveredIndexes intset.FastIntSet, rebuiltConds []expression.Expression) {
+	rebuiltConds = make([]expression.Expression, 0, len(ds.PushedDownConds))
 	pushDownCtx := util.GetPushDownCtx(ds.SCtx())
 	for i, condition := range ds.PushedDownConds {
 		if requiredIndexes.Has(i) {
