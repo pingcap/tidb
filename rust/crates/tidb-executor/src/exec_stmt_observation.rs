@@ -1402,8 +1402,9 @@ fn ru_details_for_statement_log(
 }
 
 /// The statement's plan as Go `observeStmtBeginForTopProfiling` reads it off
-/// the statement context: whether it is a fast plan, its normalized text and
-/// its digest's hex text (empty until the plan is published).
+/// the statement context: whether it is a fast plan, its normalized text
+/// (read only with Top Profiling on, so empty otherwise) and its digest's
+/// hex text (empty until the plan is published).
 pub struct TopProfilingPlan {
     pub is_fast_plan: bool,
     pub normalized_plan: String,
@@ -1418,6 +1419,7 @@ pub struct TopProfilingPlan {
 /// still observes the begin.
 #[allow(clippy::too_many_arguments)]
 pub fn observe_stmt_begin_for_top_profiling(
+    top_profiling: bool,
     stats: &Arc<tidb_topsql_stmtstats::StatementStats>,
     kv_exec_counter: &tidb_topsql_stmtstats::KvExecCounterHandle,
     normalized: &str,
@@ -1429,7 +1431,6 @@ pub fn observe_stmt_begin_for_top_profiling(
     user: &str,
 ) {
     use tidb_topsql_stmtstats::StatementObserver as _;
-    let top_profiling = tidb_topsql_state::top_profiling_enabled();
     if plan.is_fast_plan && !top_profiling {
         return;
     }

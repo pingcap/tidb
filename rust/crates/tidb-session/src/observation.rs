@@ -287,15 +287,22 @@ impl Session {
             let Some(plan) = plan.upgrade() else {
                 return;
             };
+            // Read once: the plan text is copied only when Top Profiling
+            // reads it, and a fast plan reads nothing with it off.
+            let top_profiling = tidb_topsql_state::top_profiling_enabled();
             let plan = {
                 let plan = plan.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if plan.is_fast_plan && !top_profiling {
+                    return;
+                }
                 tidb_executor::exec_stmt_observation::TopProfilingPlan {
                     is_fast_plan: plan.is_fast_plan,
-                    normalized_plan: plan.normalized_plan.clone(),
+                    normalized_plan: if top_profiling { plan.normalized_plan.clone() } else { String::new() },
                     plan_digest: plan.plan_digest.clone(),
                 }
             };
             tidb_executor::exec_stmt_observation::observe_stmt_begin_for_top_profiling(
+                top_profiling,
                 &stats,
                 &kv_exec_counter,
                 &normalized,
@@ -788,6 +795,7 @@ impl Session {
                 // Go `observeStmtBeginForTopProfiling` over a plan with no
                 // digest or normalized text.
                 tidb_executor::exec_stmt_observation::observe_stmt_begin_for_top_profiling(
+                    tidb_topsql_state::top_profiling_enabled(),
                     &self.statement_stats,
                     &observation.kv_exec_counter,
                     &observation.normalized,
