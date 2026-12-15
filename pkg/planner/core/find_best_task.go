@@ -88,6 +88,17 @@ type enumerateState struct {
 }
 
 func buildPhysPlanPartInfo(ds *logicalop.DataSource) *physicalop.PhysPlanPartInfo {
+	// ColumnNames is only read by partition pruning. Reconstructing it allocates
+	// one FieldName per table column, and this runs for every access path turned
+	// into a task, which is costly for wide tables. Skip it for non-partitioned
+	// tables.
+	if ds.TableInfo.GetPartitionInfo() == nil {
+		return &physicalop.PhysPlanPartInfo{
+			PruningConds:   ds.AllConds,
+			PartitionNames: ds.PartitionNames,
+			Columns:        ds.TblCols,
+		}
+	}
 	columnNames, err := rule.ReconstructTableColNames(ds)
 	if err != nil {
 		// Keep planning resilient. If reconstructing names fails, fall back to output
@@ -1162,6 +1173,9 @@ func matchProperty(ds *logicalop.DataSource, path *util.AccessPath, prop *proper
 	path.GroupByColIdxs = nil
 	path.NullsHighColIdxs = nil
 
+	if path.FTSQueryInfo != nil {
+		return property.PropNotMatched, nil
+	}
 	if ds.Table.Type().IsClusterTable() && !prop.IsSortItemEmpty() {
 		// TableScan with cluster table can't keep order.
 		return property.PropNotMatched, nil
@@ -1954,8 +1968,10 @@ func getIndexCandidate(ds *logicalop.DataSource, path *util.AccessPath, prop *pr
 }
 
 // buildPrunedRangeAccessPath creates a new AccessPath that uses only the first `cutoff` index columns
-// for range construction. This reduces the number of ranges when IN-list columns are dropped.
-func buildPrunedRangeAccessPath(ds *logicalop.DataSource, originalPath *util.AccessPath, cutoff int) (*util.AccessPath, error) {
+// for range construction, reducing the number of ranges when IN-list columns are dropped.
+// uniquePointLookup indicates originalPath probes single unique keys whose CountAfterAccess reflects
+// probe count (at most one row per key, including misses) rather than matching rows.
+func buildPrunedRangeAccessPath(ds *logicalop.DataSource, originalPath *util.AccessPath, cutoff int, uniquePointLookup bool) (*util.AccessPath, error) {
 	if cutoff >= len(originalPath.IdxCols) || cutoff < 1 {
 		return nil, nil
 	}
@@ -2034,12 +2050,24 @@ func buildPrunedRangeAccessPath(ds *logicalop.DataSource, originalPath *util.Acc
 	if needPruneEstimateRange {
 		count = cardinality.AdjustRowCountForAppendedHandleColumns(sctx, ds.TableStats.HistColl, prunedPath.Ranges, prunedPath.IdxCols, len(indexCols), count)
 	}
-	// The pruned ranges are a superset of the original ranges, so they cannot return fewer rows.
-	// Bound the estimate by the original path's CountAfterAccess, which has already been through
-	// adjustCountAfterAccess. Calling adjustCountAfterAccess here instead would charge the
-	// SelectionFactor penalty a second time whenever the original multi-range estimate exceeds
-	// the coarser prefix estimate, which is common because per-range estimates are summed.
-	prunedPath.CountAfterAccess = max(count.Est, originalPath.CountAfterAccess)
+	filteredLowerBound := ds.StatsInfo().RowCount
+	if uniquePointLookup {
+		// For a unique point lookup, originalPath.CountAfterAccess counts probes
+		// (including missing keys) rather than actual matches. A sparse prefix can
+		// scan fewer rows than probes (where max would inflate scan cost), while a
+		// dense prefix can scan many more (where min would undercount it). Use the
+		// prefix estimate directly and cap the post-filter floor so CountAfterIndex
+		// cannot exceed CountAfterAccess.
+		prunedPath.CountAfterAccess = count.Est
+		filteredLowerBound = min(filteredLowerBound, count.Est)
+	} else {
+		// Prefix ranges are a superset of the original ranges, so they cannot return
+		// fewer rows. Floor by originalPath.CountAfterAccess, which already passed
+		// through adjustCountAfterAccess; calling adjustCountAfterAccess here would
+		// charge the SelectionFactor penalty twice whenever summed per-range estimates
+		// exceed the coarser prefix estimate.
+		prunedPath.CountAfterAccess = max(count.Est, originalPath.CountAfterAccess)
+	}
 	prunedPath.MinCountAfterAccess = count.MinEst
 	prunedPath.MaxCountAfterAccess = max(count.MaxEst, prunedPath.CountAfterAccess)
 	if prunedPath.IndexFilters != nil {
@@ -2047,7 +2075,7 @@ func buildPrunedRangeAccessPath(ds *logicalop.DataSource, originalPath *util.Acc
 		if sErr != nil {
 			selectivity = cost.SelectionFactor
 		}
-		prunedPath.CountAfterIndex = max(prunedPath.CountAfterAccess*selectivity, ds.StatsInfo().RowCount)
+		prunedPath.CountAfterIndex = max(prunedPath.CountAfterAccess*selectivity, filteredLowerBound)
 	} else {
 		prunedPath.CountAfterIndex = prunedPath.CountAfterAccess
 	}
@@ -2090,15 +2118,19 @@ func appendPrunedRangeCandidates(ds *logicalop.DataSource, prop *property.Physic
 		if (path.EqCondCount <= 1 && inListCount < 2) || !indexHasAnalyzedStats(ds, path) {
 			continue
 		}
-		// Full-key ranges on a unique index read at most one row each and can become a
-		// [Batch]PointGet; shortening them saves no meaningful work.
-		if path.Index.Unique && rangesCoverAllIndexColumns(path) {
+		// Full-key ranges on a unique index match at most one row each and can become a
+		// [Batch]PointGet, so shortening them normally adds scan work for no benefit.
+		// Above a positive RangeMaxCount, still consider shorter prefixes in case
+		// probing many missing keys costs more than scanning a prefix.
+		threshold := ds.SCtx().GetSessionVars().RangeMaxCount
+		if path.Index.Unique && rangesCoverAllIndexColumns(path) && (threshold == 0 || int64(len(path.Ranges)) <= threshold) {
 			continue
 		}
+		uniquePointLookup := isPointGetPath(ds, path)
 		for cutoff := max(1, path.EqCondCount); cutoff < path.EqOrInCondCount; cutoff++ {
 			// The pruned path is only an optional alternative: if building it fails, log it and
 			// skip it, keeping the original path.
-			prunedPath, err := buildPrunedRangeAccessPath(ds, path, cutoff)
+			prunedPath, err := buildPrunedRangeAccessPath(ds, path, cutoff, uniquePointLookup)
 			if err != nil {
 				logSkippedPrunedRangePath(path, cutoff, err)
 				continue
@@ -3125,7 +3157,10 @@ func convertToIndexMergeScan(ds *logicalop.DataSource, prop *property.PhysicalPr
 			}
 		}
 		if partPath.IsTablePath() {
-			scan = convertToPartialTableScan(ds, effectiveProp, partPath, partMatchPropResult, byItems)
+			scan, err = convertToPartialTableScan(ds, effectiveProp, partPath, partMatchPropResult, byItems)
+			if err != nil {
+				return base.InvalidTask, err
+			}
 		} else {
 			var remainingFilters []expression.Expression
 			scan, remainingFilters, err = physicalop.ConvertToPartialIndexScan(ds, cop.PhysPlanPartInfo, effectiveProp, partPath, partMatchPropResult, byItems)
@@ -3233,8 +3268,11 @@ func checkColinSchema(cols []*expression.Column, schema *expression.Schema) bool
 	return true
 }
 
-func convertToPartialTableScan(ds *logicalop.DataSource, prop *property.PhysicalProperty, path *util.AccessPath, matchProp property.PhysicalPropMatchResult, byItems []*util.ByItems) (tablePlan base.PhysicalPlan) {
-	ts, rowCount := physicalop.GetOriginalPhysicalTableScan(ds, prop, path, matchProp.Matched())
+func convertToPartialTableScan(ds *logicalop.DataSource, prop *property.PhysicalProperty, path *util.AccessPath, matchProp property.PhysicalPropMatchResult, byItems []*util.ByItems) (tablePlan base.PhysicalPlan, err error) {
+	ts, rowCount, err := physicalop.GetOriginalPhysicalTableScan(ds, prop, path, matchProp.Matched())
+	if err != nil {
+		return nil, err
+	}
 	overwritePartialTableScanSchema(ds, ts)
 	// remove ineffetive filter condition after overwriting physicalscan schema
 	newFilterConds := make([]expression.Expression, 0, len(path.TableFilters))
@@ -3265,10 +3303,10 @@ func convertToPartialTableScan(ds *logicalop.DataSource, prop *property.Physical
 		}
 		tablePlan = physicalop.PhysicalSelection{Conditions: ts.FilterCondition}.Init(ts.SCtx(), ts.StatsInfo().ScaleByExpectCnt(ds.SCtx().GetSessionVars(), selectivity*rowCount), ds.QueryBlockOffset())
 		tablePlan.SetChildren(ts)
-		return tablePlan
+		return tablePlan, nil
 	}
 	tablePlan = ts
-	return tablePlan
+	return tablePlan, nil
 }
 
 // overwritePartialTableScanSchema change the schema of partial table scan to handle columns.
@@ -3603,7 +3641,10 @@ func convertToTableScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 	hasTiFlash := ds.HasTiFlash()
 	mppAllowed := ds.SCtx().GetSessionVars().IsMPPAllowed()
 	hasTiFlashForMPP := hasTiFlash && mppAllowed
-	ts, _ := physicalop.GetOriginalPhysicalTableScan(ds, prop, candidate.path, candidate.matchPropResult.Matched())
+	ts, _, err := physicalop.GetOriginalPhysicalTableScan(ds, prop, candidate.path, candidate.matchPropResult.Matched())
+	if err != nil {
+		return base.InvalidTask, err
+	}
 	// In disaggregated tiflash mode, only MPP is allowed, cop and batchCop is deprecated.
 	// So if prop.TaskTp is RootTaskType, have to use mppTask then convert to rootTask.
 	isTiFlashPath := hasTiFlash && ts.StoreType == kv.TiFlash
