@@ -40,6 +40,7 @@ go_library(
         "grant.go",
         "import_into.go",
         "import_into_query.go",
+        "index_lookup_helper.go",
         "index_merge_reader.go",
         "infoschema_reader.go",
         "insert.go",
