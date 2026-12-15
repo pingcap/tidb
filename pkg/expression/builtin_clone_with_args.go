@@ -2311,49 +2311,67 @@ func (b *builtinTimeIsNullSig) CloneWithArgs(args []Expression) builtinFunc {
 
 func (b *builtinInIntSig) CloneWithArgs(args []Expression) builtinFunc {
 	newSig := &builtinInIntSig{}
-	if newSig.cloneWithInArgs(&b.baseInSig, args) {
-		newSig.hashSet = b.hashSet
-	}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	newSig.nonConstArgsIdx = make([]int, len(b.nonConstArgsIdx))
+	copy(newSig.nonConstArgsIdx, b.nonConstArgsIdx)
+	newSig.hashSet = b.hashSet
+	newSig.hasNull = b.hasNull
+	newSig.leafOnlyAtBuild = b.leafOnlyAtBuild
 	return newSig
 }
 
 func (b *builtinInStringSig) CloneWithArgs(args []Expression) builtinFunc {
 	newSig := &builtinInStringSig{}
-	if newSig.cloneWithInArgs(&b.baseInSig, args) {
-		newSig.hashSet = b.hashSet
-	}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	newSig.nonConstArgsIdx = make([]int, len(b.nonConstArgsIdx))
+	copy(newSig.nonConstArgsIdx, b.nonConstArgsIdx)
+	newSig.hashSet = b.hashSet
+	newSig.hasNull = b.hasNull
+	newSig.leafOnlyAtBuild = b.leafOnlyAtBuild
 	return newSig
 }
 
 func (b *builtinInRealSig) CloneWithArgs(args []Expression) builtinFunc {
 	newSig := &builtinInRealSig{}
-	if newSig.cloneWithInArgs(&b.baseInSig, args) {
-		newSig.hashSet = b.hashSet
-	}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	newSig.nonConstArgsIdx = make([]int, len(b.nonConstArgsIdx))
+	copy(newSig.nonConstArgsIdx, b.nonConstArgsIdx)
+	newSig.hashSet = b.hashSet
+	newSig.hasNull = b.hasNull
+	newSig.leafOnlyAtBuild = b.leafOnlyAtBuild
 	return newSig
 }
 
 func (b *builtinInDecimalSig) CloneWithArgs(args []Expression) builtinFunc {
 	newSig := &builtinInDecimalSig{}
-	if newSig.cloneWithInArgs(&b.baseInSig, args) {
-		newSig.hashSet = b.hashSet
-	}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	newSig.nonConstArgsIdx = make([]int, len(b.nonConstArgsIdx))
+	copy(newSig.nonConstArgsIdx, b.nonConstArgsIdx)
+	newSig.hashSet = b.hashSet
+	newSig.hasNull = b.hasNull
+	newSig.leafOnlyAtBuild = b.leafOnlyAtBuild
 	return newSig
 }
 
 func (b *builtinInTimeSig) CloneWithArgs(args []Expression) builtinFunc {
 	newSig := &builtinInTimeSig{}
-	if newSig.cloneWithInArgs(&b.baseInSig, args) {
-		newSig.hashSet = b.hashSet
-	}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	newSig.nonConstArgsIdx = make([]int, len(b.nonConstArgsIdx))
+	copy(newSig.nonConstArgsIdx, b.nonConstArgsIdx)
+	newSig.hashSet = b.hashSet
+	newSig.hasNull = b.hasNull
+	newSig.leafOnlyAtBuild = b.leafOnlyAtBuild
 	return newSig
 }
 
 func (b *builtinInDurationSig) CloneWithArgs(args []Expression) builtinFunc {
 	newSig := &builtinInDurationSig{}
-	if newSig.cloneWithInArgs(&b.baseInSig, args) {
-		newSig.hashSet = b.hashSet
-	}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	newSig.nonConstArgsIdx = make([]int, len(b.nonConstArgsIdx))
+	copy(newSig.nonConstArgsIdx, b.nonConstArgsIdx)
+	newSig.hashSet = b.hashSet
+	newSig.hasNull = b.hasNull
+	newSig.leafOnlyAtBuild = b.leafOnlyAtBuild
 	return newSig
 }
 
