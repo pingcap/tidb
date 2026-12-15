@@ -1103,6 +1103,12 @@ How the global statics are kept per keyspace (`tidb_vardef::snapshot`):
   (`tidb_goruntime::goroutine_local!`, the thread's own off a goroutine), as
   any later "current keyspace" value must be; a plain `thread_local!` that
   is read after a wait reads another tenant's value.
+  The TiKV client's active request scopes follow the same rule. A synchronous
+  wait can park inside a future's poll, before a Tokio task local would reset.
+  Each goroutine starts with empty slots for tracing, execution details,
+  network accounting and cancellation. Shards receive only the values their
+  caller explicitly propagates. Outside a goroutine these scopes last for
+  one poll or synchronous call.
 - *Per keyspace: not yet* marks a global static that other code still
   writes directly; only the cloud storage URI remains, which is a process
   variable (§6.10, phase 3f). The DDL error limit, the analyze default

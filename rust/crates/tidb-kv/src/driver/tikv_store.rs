@@ -30,6 +30,8 @@ use tikv_client::{IoRuntime, PdClient, PdRpcClient};
 
 use crate::gc_state::StoreVisibility;
 
+mod scopes;
+
 /// Go PD client `pbToGCState` without the barriers: a scope's keyspace ID
 /// (`GetKeyspaceId`, 0 for another scope kind), `NullKeyspaceID` without one.
 pub fn pb_to_gc_state(pb: &tikv_client::proto::pdpb::GcState) -> GcState {
@@ -212,6 +214,7 @@ fn pd_client_home(job: tikv_client::pd_home::Job) {
 /// Synchronous waits suspend the calling goroutine. Keep multi-keyspace
 /// clients on their store runtimes, including the per-reactor TSO path.
 fn install_goroutine_waits() {
+    scopes::install();
     tikv_client::set_blocking_bridge(tikv_client::BlockingBridge {
         applies: tidb_goruntime::proc::is_goroutine,
         run: |handle, future| tidb_goruntime::proc::block_on_in(handle, future),
