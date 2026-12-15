@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/util"
@@ -145,6 +146,11 @@ func (e *IndexLookUpExecutor) loadHelperHandles() *kv.HandleMap {
 func (e *IndexLookUpExecutor) runHelper(ctx context.Context) {
 	h := e.helper
 	defer h.wg.Done()
+	failpoint.Inject("indexLookUpHelperNever", func() {
+		// The helper never finishes: the walk must complete on its own.
+		<-ctx.Done()
+		failpoint.Return()
+	})
 	start := time.Now()
 	if err := exec.Open(ctx, h.reader); err != nil {
 		_ = exec.Close(h.reader)
