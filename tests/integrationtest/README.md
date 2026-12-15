@@ -129,6 +129,22 @@ Limits:
 - `-p` cannot be combined with `-r` or `-P`, and by default runs only with the
   new collation enabled.
 
+### Tests Outside This Directory
+
+`-T <dir>` runs tests that are kept somewhere else, for example in another
+repository. `<dir>` must contain a `t/` directory of `.test` files, laid out
+like the one here; results are read from and recorded to `<dir>/r/`.
+
+```sh
+./run-tests.sh -T <dir> -r all                          # record the default results
+./run-tests.sh -T <dir> -t <test-name>                  # run one test
+./run-tests.sh -T <dir> -p profiles/example.toml        # run under a profile
+```
+
+The server, `init.sql` and the statistics files in `s/` still come from this
+directory, and with `-p` the output still goes to `profile-out/<profile-name>/`
+here. The diagnostic-mode test is not run with `-T`.
+
 ---
 
 ## Script Options
@@ -168,6 +184,10 @@ Usage: ./run-tests.sh [options]
     -p <profile>: Run the tests under a system variable profile and compare the results
         with the default results. See "System Variable Profiles" above.
         Example: ./run-tests.sh -p profiles/example.toml
+
+    -T <dir>: Use the tests in <dir>/t and the results in <dir>/r instead of the ones here.
+        Works with -t, -r and -p. See "Tests Outside This Directory" above.
+        Example: ./run-tests.sh -T <dir> -p profiles/example.toml
 ```
 
 ### `run-tests-next-gen.sh` Notes
