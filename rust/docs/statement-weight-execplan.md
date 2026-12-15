@@ -196,6 +196,17 @@ them at high load.
 - [ ] M14 allocation and copies (~10 us/q spread): count allocations per
   query and remove them path by path.
 
+- [x] M15 (2026-12-15): a cached UPDATE shares its prepared plan with the
+  process list (e64520204d): DML source writers read the plan, the root is
+  prepared once; zero plan copies per execution (`deep_clone_count`).
+- [x] M16 (2026-12-15): TSO wait on writes 50.4 -> 32.1 us (Go 34.7): the
+  per-thread TSO stream's receive loop and connection run as goroutines on
+  their thread (71acacf6f7). Undetermined-prewrite tracking is a typed chain
+  hook (c6e363bd61). A prepared write defers its binding text (289ac9a543).
+  1 thr update 3113 QPS vs Go 3121. Open: commit plumbing 12.3 us vs Go's
+  KVTxn.Commit 6.7 (the send itself 4.8 vs 4.0; the rest spread: future
+  memmoves 0.9, shard apply, drops).
+
 ## Decision Log
 
 - 2026-12-14: M5 homes the shared pool on a goroutine worker instead of the
