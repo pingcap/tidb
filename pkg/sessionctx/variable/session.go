@@ -1518,6 +1518,9 @@ type SessionVars struct {
 	// EnableAdaptiveLimitScan enables statement-local adaptive admission for early-stop LIMIT scans.
 	EnableAdaptiveLimitScan bool
 
+	// EnableAdaptivePlan enables helper scans and run-time plan switches, see vardef.TiDBEnableAdaptivePlan.
+	EnableAdaptivePlan bool
+
 	// EnableAsyncCommit indicates whether to enable the async commit feature.
 	EnableAsyncCommit bool
 
@@ -2511,6 +2514,7 @@ func NewSessionVars(hctx HookContext) *SessionVars {
 		TxnScope:                         kv.NewDefaultTxnScopeVar(),
 		EnabledRateLimitAction:           vardef.DefTiDBEnableRateLimitAction,
 		EnableAdaptiveLimitScan:          vardef.DefTiDBEnableAdaptiveLimitScan,
+		EnableAdaptivePlan:               vardef.DefTiDBEnableAdaptivePlan,
 		EnableAsyncCommit:                vardef.DefTiDBEnableAsyncCommit,
 		Enable1PC:                        vardef.DefTiDBEnable1PC,
 		GuaranteeLinearizability:         vardef.DefTiDBGuaranteeLinearizability,

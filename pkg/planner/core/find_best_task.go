@@ -47,6 +47,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/planner/util/costusage"
 	"github.com/pingcap/tidb/pkg/planner/util/fixcontrol"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/statistics"
 	"github.com/pingcap/tidb/pkg/types"
 	tidbutil "github.com/pingcap/tidb/pkg/util"
@@ -3284,6 +3285,7 @@ func convertToIndexScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 		}
 		cop.TablePlan = ts
 		cop.IndexLookUpPushDownBy = candidate.path.IndexLookUpPushDownBy
+		cop.IndexLookUpHelper = buildIndexLookUpHelper(ds, prop, candidate)
 	}
 	task = cop
 	if cop.TablePlan != nil && ds.TableInfo.IsCommonHandle {
@@ -3370,6 +3372,65 @@ func convertToIndexScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 		return base.InvalidTask, nil
 	}
 	return task, nil
+}
+
+// buildIndexLookUpHelper (PROTOTYPE) picks a helper index for an ordered double read under an
+// early-stopping parent: the index, other than the ordered one, whose access conditions keep
+// the fewest rows. Those conditions are conjuncts of the DataSource's filters, so a row
+// whose handle is not in the helper range cannot pass the table filters. The helper is only
+// attached when tidb_enable_adaptive_plan is on.
+func buildIndexLookUpHelper(ds *logicalop.DataSource, prop *property.PhysicalProperty, candidate *candidatePath) *physicalop.IndexLookUpHelper {
+	path := candidate.path
+	ds.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBEnableAdaptivePlan)
+	if !ds.SCtx().GetSessionVars().EnableAdaptivePlan {
+		return nil
+	}
+	if prop.IsSortItemEmpty() || prop.ExpectedCnt >= math.MaxFloat64/2 || len(path.TableFilters) == 0 ||
+		candidate.matchPropResult != property.PropMatched || ds.TableInfo.GetPartitionInfo() != nil ||
+		path.Index.Global || path.IndexLookUpPushDownBy != util.IndexLookUpPushDownNone {
+		return nil
+	}
+	var helperPath *util.AccessPath
+	for _, p := range ds.PossibleAccessPaths {
+		if p.IsTablePath() || p.Index == nil || p.Index.ID == path.Index.ID || p.Index.MVIndex || p.Index.Global ||
+			p.StoreType != kv.TiKV || len(p.PartialIndexPaths) > 0 || len(p.AccessConds) == 0 || len(p.Ranges) == 0 {
+			continue
+		}
+		if helperPath == nil || p.CountAfterAccess < helperPath.CountAfterAccess {
+			helperPath = p
+		}
+	}
+	if helperPath == nil {
+		return nil
+	}
+	helperProp := property.NewPhysicalProperty(property.RootTaskType, nil, false, math.MaxFloat64, false)
+	// Built as the index side of a double read so that its schema always carries the handle.
+	is := physicalop.GetOriginalPhysicalIndexScan(ds, helperProp, helperPath, false, false)
+	var handleCols []*expression.Column
+	if ds.TableInfo.IsCommonHandle {
+		handleCols = ds.CommonHandleCols
+	} else {
+		handleCols = is.Schema().Columns[is.Schema().Len()-1:]
+	}
+	if len(handleCols) == 0 {
+		return nil
+	}
+	is.DataSourceSchema = expression.NewSchema(handleCols...)
+	reader := physicalop.PhysicalIndexReader{IndexPlan: is}.Init(ds.SCtx(), ds.QueryBlockOffset())
+	reader.SetStats(is.StatsInfo())
+	helper := &physicalop.IndexLookUpHelper{
+		Plan:        reader,
+		IndexName:   helperPath.Index.Name.O,
+		ExpectedCnt: prop.ExpectedCnt,
+		IndexRows:   path.CountAfterAccess,
+	}
+	for _, item := range prop.SortItems {
+		helper.SortCols = append(helper.SortCols, item.Col)
+		helper.SortDesc = append(helper.SortDesc, item.Desc)
+	}
+	// The plan carries state the plan cache does not clone.
+	ds.SCtx().GetSessionVars().StmtCtx.SetSkipPlanCache("index lookup helper scan prototype")
+	return helper
 }
 
 // addPushedDownSelection is to add pushdown selection
