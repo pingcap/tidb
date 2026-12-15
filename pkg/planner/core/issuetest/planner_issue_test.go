@@ -1257,4 +1257,16 @@ func TestExpressionIndexMergeSort(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("batch-point-get-repeated-column", func(t *testing.T) {
+		tk := prepareSharedTestKit(t)
+		tk.MustExec("create table t(id int primary key clustered, a int not null, b int not null, unique key uk(a, b))")
+		tk.MustExec("insert into t values (1, 1, 10), (2, 1, 20), (3, 3, 30)")
+		// (a, a) in ((1, 1), (3, 3)) is equivalent to a in (1, 3). The
+		// repeated column must not be mapped onto uk(a, b) as if the
+		// second position were b, which used to drop every row.
+		tk.MustQuery("select id from t where (a, a) in ((1, 1), (3, 3)) order by id").Check(testkit.Rows("1", "2", "3"))
+		tk.MustQuery("select id from t where (a, a) in ((1, 2))").Check(testkit.Rows())
+		tk.MustQuery("select id from t where (a, b) in ((1, 10), (3, 30)) order by id").Check(testkit.Rows("1", "3"))
+	})
 }
