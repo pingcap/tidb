@@ -4645,6 +4645,24 @@ func checkExchangePartitionRecordValidation(
 				buf.WriteString(") is null")
 			}
 		}
+		hashTable, ok := ptbl.(interface {
+			PartitionExpr() *tables.PartitionExpr
+		})
+		if !ok {
+			return errors.New("missing HASH partition expression during exchange validation")
+		}
+		col, ok := hashTable.PartitionExpr().Expr.(*expression.Column)
+		if ok && col.RetType.GetType() == mysql.TypeBit {
+			// Bare-column routing converts BIT to a signed datum with an overflow
+			// check. A negative SQL cast result indicates that the high bit is set.
+			// Exchange allows different BIT widths, so check the stored value.
+			if checkNt {
+				buf.WriteString(" or ")
+			}
+			buf.WriteString("cast(%n as signed) < 0")
+			paramList = append(paramList, pt.Columns[col.Index].Name.L)
+			checkNt = true
+		}
 	case ast.PartitionTypeRange:
 		// Table has only one partition and has the maximum value
 		if len(pi.Definitions) == 1 && strings.EqualFold(pi.Definitions[index].LessThan[0], partitionMaxValue) {

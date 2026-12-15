@@ -3699,6 +3699,36 @@ func TestExchangeHashPartitionValidation(t *testing.T) {
 			}
 		}
 	}
+
+	for _, tt := range []struct {
+		width         int
+		numPartitions int
+		insertErr     int
+	}{
+		{64, 1, errno.ErrDataOutOfRange},
+		{64, 4, errno.ErrDataOutOfRange},
+		{63, 4, errno.ErrDataTooLong},
+	} {
+		t.Run(fmt.Sprintf("bit/%d/%d", tt.width, tt.numPartitions), func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("set @@tidb_enable_exchange_partition = 1")
+			tk.MustExec("drop table if exists pt, nt")
+			tk.MustExec(fmt.Sprintf("create table pt (a bit(%d)) partition by hash (a) partitions %d", tt.width, tt.numPartitions))
+			tk.MustExec("create table nt (a bit(64))")
+			tk.MustGetErrCode("insert into pt values (0x8000000000000001)", tt.insertErr)
+			tk.MustExec("insert into nt values (0x8000000000000001)")
+			exchange := fmt.Sprintf("alter table pt exchange partition p%d with table nt", tt.numPartitions-1)
+			tk.MustGetErrCode(exchange, errno.ErrRowDoesNotMatchPartition)
+			tk.MustQuery("select hex(a) from nt").Check(testkit.Rows("8000000000000001"))
+			tk.MustQuery("select a from pt").Check(testkit.Rows())
+
+			tk.MustExec("delete from nt")
+			tk.MustExec("insert into nt values (0x7fffffffffffffff)")
+			tk.MustExec(exchange)
+			tk.MustQuery("select hex(a) from pt").Check(testkit.Rows("7FFFFFFFFFFFFFFF"))
+		})
+	}
 }
 
 // TODO: check EXCHANGE how it handles null (for all types of partitioning!!!)
