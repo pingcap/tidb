@@ -111,4 +111,5 @@ var (
 	ErrLoadDataPreCheckFailed         = dbterror.ClassExecutor.NewStd(mysql.ErrLoadDataPreCheckFailed)
 
 	ErrMaxKeysReadExceeded = dbterror.ClassExecutor.NewStd(mysql.ErrMaxKeysReadExceeded)
+	ErrMaintenanceMode     = dbterror.ClassExecutor.NewStd(mysql.ErrMaintenanceMode)
 )
