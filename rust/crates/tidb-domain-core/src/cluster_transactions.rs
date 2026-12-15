@@ -1079,7 +1079,6 @@ where
     ) -> Result<Box<dyn PendingClusterSnapshot>, String> {
         StatementSnapshot::prepare(
             self.opener_for_resource_group(resource_group),
-            self.timeout,
             low_resolution,
         )
             .map(|snapshot| {
@@ -1104,14 +1103,13 @@ where
         StatementSnapshot::open_at(
             self.opener_for_resource_group(resource_group),
             read_ts,
-            self.timeout,
         )
         .map(|snapshot| Box::new(snapshot) as Box<dyn ClusterSnapshot>)
         .map_err(|error| error.to_string())
     }
 
     fn open_snapshot(&self, resource_group: &str) -> Result<Box<dyn ClusterSnapshot>, String> {
-        StatementSnapshot::open(self.opener_for_resource_group(resource_group), self.timeout)
+        StatementSnapshot::open(self.opener_for_resource_group(resource_group))
             .map(|snapshot| Box::new(snapshot) as Box<dyn ClusterSnapshot>)
             .map_err(|error| error.to_string())
     }
@@ -1122,7 +1120,6 @@ where
     ) -> Result<Box<dyn ClusterSnapshot>, String> {
         Ok(Box::new(MaxTsSnapshot::new(
             self.opener_for_resource_group(resource_group),
-            self.timeout,
         )))
     }
 
