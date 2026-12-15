@@ -85,7 +85,11 @@ go_test(
     ],
     embed = [":kv"],
     flaky = True,
+<<<<<<< HEAD
     shard_count = 32,
+=======
+    shard_count = 34,
+>>>>>>> 558c4179778 (*: support multiple column fts index (#72898))
     deps = [
         "//pkg/config/kerneltype",
         "//pkg/keyspace",

@@ -34,7 +34,6 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/tidb/pkg/config"
-	"github.com/pingcap/tidb/pkg/config/deploymode"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl/copr"
 	"github.com/pingcap/tidb/pkg/ddl/ingest"
@@ -561,6 +560,7 @@ func buildInvertedInfoWithCheck(indexPartSpecifications []*ast.IndexPartSpecific
 	return model.FieldTypeToInvertedIndexInfo(colInfo.FieldType, colInfo.ID), nil
 }
 
+<<<<<<< HEAD
 func checkFullTextSupportedInStarter() error {
 	if !deploymode.IsStarter() {
 		return dbterror.ErrUnsupportedAddColumnarIndex.FastGen("FULLTEXT index is only supported in starter deployment mode")
@@ -593,6 +593,29 @@ func buildFullTextInfoWithCheck(indexPartSpecifications []*ast.IndexPartSpecific
 		if parser == model.FullTextParserTypeInvalid {
 			// Actually indexOption must be valid. It is already checked in preprocessor.
 			return nil, dbterror.ErrUnsupportedAddColumnarIndex.FastGen("fulltext index must specify a valid parser")
+=======
+func buildFullTextInfoWithCheck(
+	fullTextIndexPartSpecifications []*ast.FullTextIndexPartSpecification,
+	indexPartSpecifications []*ast.IndexPartSpecification,
+	indexOption *ast.IndexOption,
+	tblInfo *model.TableInfo,
+) (*ast.FullTextIndexInfo, error) {
+	indexOption.NormalizeLegacyFullTextParserName()
+	if len(fullTextIndexPartSpecifications) == 0 {
+		// Accept callers that only provide the generic, column-only projection.
+		fullTextIndexPartSpecifications = make([]*ast.FullTextIndexPartSpecification, 0, len(indexPartSpecifications))
+		for _, part := range indexPartSpecifications {
+			if part.Column == nil {
+				return nil, dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs("fulltext index must specify column names")
+			}
+			if part.Length != types.UnspecifiedLength {
+				return nil, dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs("fulltext index does not support prefix length")
+			}
+			if part.Desc {
+				return nil, dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs("fulltext index does not support DESC order")
+			}
+			fullTextIndexPartSpecifications = append(fullTextIndexPartSpecifications, &ast.FullTextIndexPartSpecification{Column: part.Column})
+>>>>>>> 558c4179778 (*: support multiple column fts index (#72898))
 		}
 	}
 	colInfo := findColumnByName(idxPart.Column.Name.L, tblInfo)
