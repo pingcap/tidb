@@ -324,6 +324,14 @@ func TestResourceGroupBasic(t *testing.T) {
 	tk.MustQuery("select * from information_schema.resource_groups where name = 'default'").Check(testkit.Rows("default 1000 MEDIUM UNLIMITED <nil> UTILIZATION_LIMIT=30"))
 	tk.MustExec("alter resource group `default` BACKGROUND=(task_types='br,ddl',utilization_limit=30)")
 	tk.MustQuery("select * from information_schema.resource_groups where name = 'default'").Check(testkit.Rows("default 1000 MEDIUM UNLIMITED <nil> TASK_TYPES='br,ddl', UTILIZATION_LIMIT=30"))
+
+	// The group name must be escaped so that the output can be replayed. See #74634.
+	tk.MustExec("create resource group `rg``1` ru_per_sec=1000")
+	createRG := "CREATE RESOURCE GROUP `rg``1` RU_PER_SEC=1000, PRIORITY=MEDIUM"
+	tk.MustQuery("show create resource group `rg``1`").Check(testkit.RowsWithSep("|", "rg`1|"+createRG))
+	tk.MustExec("drop resource group `rg``1`")
+	tk.MustExec(createRG)
+	tk.MustQuery("show create resource group `rg``1`").Check(testkit.RowsWithSep("|", "rg`1|"+createRG))
 }
 
 func testResourceGroupNameFromIS(t *testing.T, ctx sessionctx.Context, name string) *model.ResourceGroupInfo {
