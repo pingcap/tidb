@@ -3060,11 +3060,15 @@ func (b *PlanBuilder) genV2AnalyzeOptions(
 // getSavedAnalyzeOpts gets the analyze options which are saved in mysql.analyze_options.
 func (b *PlanBuilder) getSavedAnalyzeOpts(physicalID int64, tblInfo *model.TableInfo) (map[ast.AnalyzeOptionType]uint64, ast.ColumnChoice, []*model.ColumnInfo, error) {
 	analyzeOptions := map[ast.AnalyzeOptionType]uint64{}
-	exec := b.ctx.GetRestrictedSQLExecutor()
 	// Deliberately not the analyze source: reading saved options is lightweight
 	// metadata work, not the heavy scan that background throttling targets.
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnStatsForegroundPriority)
-	rows, _, err := exec.ExecRestrictedSQL(ctx, nil, "select sample_num,sample_rate,buckets,topn,column_choice,column_ids,ndv_rate from mysql.analyze_options where table_id = %?", physicalID)
+	var rows []chunk.Row
+	err := handleutil.CallWithSCtx(domain.GetAnalyzeStatsHandle(b.ctx).SPool(), func(sctx sessionctx.Context) error {
+		var err error
+		rows, _, err = handleutil.ExecRowsWithCtx(ctx, sctx, "select sample_num,sample_rate,buckets,topn,column_choice,column_ids,ndv_rate from mysql.analyze_options where table_id = %?", physicalID)
+		return err
+	})
 	if err != nil {
 		return nil, ast.DefaultChoice, nil, err
 	}

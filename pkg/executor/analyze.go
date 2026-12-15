@@ -51,7 +51,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/sqlescape"
-	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/pingcap/tidb/pkg/util/sqlkiller"
 	"github.com/pingcap/tipb/go-tipb"
 	"github.com/tiancaiamao/gp"
@@ -417,7 +416,7 @@ TASKLOOP:
 	}
 
 	// Update analyze options to mysql.analyze_options for auto analyze.
-	err = e.saveAnalyzeOptions()
+	err = e.saveAnalyzeOptions(statsHandle)
 	if err != nil {
 		sessionVars.StmtCtx.AppendWarning(err)
 	}
@@ -606,7 +605,7 @@ func writeSavedAnalyzeOption(sql *strings.Builder, rawOpts map[ast.AnalyzeOption
 	sqlescape.MustFormatSQL(sql, "%?", val)
 }
 
-func (e *AnalyzeExec) saveAnalyzeOptions() error {
+func (e *AnalyzeExec) saveAnalyzeOptions(pool handleutil.SessionPool) error {
 	if len(e.OptionsMap) == 0 {
 		return nil
 	}
@@ -654,24 +653,22 @@ func (e *AnalyzeExec) saveAnalyzeOptions() error {
 		idx++
 	}
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
-	exec := e.Ctx().GetRestrictedSQLExecutor()
-	_, _, err := exec.ExecRestrictedSQL(ctx, nil, sql.String())
-	if err != nil {
-		return err
-	}
-	if dynamicPrune && len(resetOpts) > 0 && len(partitionIDs) > 0 {
-		if err := resetAnalyzeOptionsForPartitions(ctx, exec, resetOpts, partitionIDs); err != nil {
+	return handleutil.CallWithSCtx(pool.SPool(), func(sctx sessionctx.Context) error {
+		if _, _, err := handleutil.ExecRowsWithCtx(ctx, sctx, sql.String()); err != nil {
 			return err
 		}
-	}
-	return nil
+		if dynamicPrune && len(resetOpts) > 0 && len(partitionIDs) > 0 {
+			return resetAnalyzeOptionsForPartitions(ctx, sctx, resetOpts, partitionIDs)
+		}
+		return nil
+	})
 }
 
 // resetAnalyzeOptionsForPartitions clears only the options explicitly reset by
 // a whole-table ANALYZE in dynamic prune mode. Dynamic mode normally saves only
 // the table row, but old partition rows must not retain overrides that would
 // become effective again after switching back to static pruning.
-func resetAnalyzeOptionsForPartitions(ctx context.Context, exec sqlexec.RestrictedSQLExecutor, resetOpts map[ast.AnalyzeOptionType]struct{}, partitionIDs []int64) error {
+func resetAnalyzeOptionsForPartitions(ctx context.Context, sctx sessionctx.Context, resetOpts map[ast.AnalyzeOptionType]struct{}, partitionIDs []int64) error {
 	columns := []struct {
 		optType ast.AnalyzeOptionType
 		name    string
@@ -707,7 +704,7 @@ func resetAnalyzeOptionsForPartitions(ctx context.Context, exec sqlexec.Restrict
 		sqlescape.MustFormatSQL(sql, "%?", partitionID)
 	}
 	sql.WriteString(")")
-	_, _, err := exec.ExecRestrictedSQL(ctx, nil, sql.String())
+	_, _, err := handleutil.ExecRowsWithCtx(ctx, sctx, sql.String())
 	return err
 }
 

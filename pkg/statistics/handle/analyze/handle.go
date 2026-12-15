@@ -24,6 +24,7 @@ import (
 // stats components, so a session can use another set, for example one without a stats cache.
 type Handle struct {
 	util.GoroutinePool
+	util.SessionPool
 	types.PhysicalTableStatsGetter
 	types.AnalyzeVersionChecker
 	types.StatsCacheLoader

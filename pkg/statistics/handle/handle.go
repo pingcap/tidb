@@ -211,6 +211,7 @@ func NewHandle(
 		ddlHandler:    ddl.NewHandler(),
 		analyzeHandle: &analyze.Handle{
 			GoroutinePool:            statsPool,
+			SessionPool:              statsPool,
 			PhysicalTableStatsGetter: tableStats,
 			AnalyzeVersionChecker:    analyze.NewTableStatsVersionChecker(tableStats),
 			StatsCacheLoader:         statsCache,
