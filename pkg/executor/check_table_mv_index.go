@@ -48,6 +48,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/logutil/consistency"
+	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/pingcap/tidb/pkg/util/ranger"
 	"github.com/pingcap/tidb/pkg/util/timeutil"
 	"github.com/pingcap/tipb/go-tipb"
@@ -380,6 +381,7 @@ func applyMVScanPushdown(dag *tipb.DAGRequest, fields []*types.FieldType, basePr
 
 type mvScan struct {
 	mvCheckTarget
+	memTracker      *memory.Tracker
 	se              sessionctx.Context
 	idxInfo         *model.IndexInfo
 	startTS         uint64
@@ -427,7 +429,14 @@ func (w *checkIndexWorker) checkMVIndexTarget(
 	if err != nil {
 		return err
 	}
-	s := &mvScan{mvCheckTarget: target, cop: cop, se: se, idxInfo: idxInfo, startTS: startTS}
+	s := &mvScan{
+		mvCheckTarget: target,
+		cop:           cop,
+		se:            se,
+		idxInfo:       idxInfo,
+		startTS:       startTS,
+		memTracker:    w.sctx.GetSessionVars().StmtCtx.MemTracker,
+	}
 	s.idxCols, s.idxHandles, s.physTblIDOffset = buildMVIndexScanCols(tbl, idxInfo)
 	for _, col := range s.idxCols {
 		s.idxFields = append(s.idxFields, col.FieldType.ArrayType())
@@ -707,9 +716,23 @@ func (s *mvScan) processChunks(
 		process := newProcessor(sc, locals[i])
 		group.Go(func() error {
 			chk := newChunk()
+			// A worker can retain columns from a DistSQL response after another
+			// worker advances the result and releases the response's charge.
+			var tracked int64
+			defer func() {
+				if s.memTracker != nil && tracked != 0 {
+					s.memTracker.Consume(-tracked)
+				}
+			}()
 			for {
 				if ok, err := nextChunk(chk); !ok {
 					return err
+				}
+				if s.memTracker != nil {
+					prev := tracked
+					// Consume can panic on quota after applying the delta.
+					tracked = chk.MemoryUsage()
+					s.memTracker.Consume(tracked - prev)
 				}
 				if err := process(chk); err != nil {
 					return err
@@ -780,7 +803,7 @@ func (w *checkIndexWorker) scanMVTableSide(
 			SetHandleRanges(se.GetDistSQLCtx(), phyID, tblMeta.IsCommonHandle, ranges).
 			SetDAGRequest(dagReq).
 			SetStartTS(target.startTS).
-			SetMemTracker(w.sctx.GetSessionVars().StmtCtx.MemTracker).
+			SetMemTracker(target.memTracker).
 			SetKeepOrder(false).
 			SetConcurrency(se.GetSessionVars().DistSQLScanConcurrency()).
 			SetFromSessionVars(se.GetDistSQLCtx()).
@@ -949,7 +972,7 @@ func (w *checkIndexWorker) scanMVIndexSide(
 		SetIndexRanges(se.GetDistSQLCtx(), target.indexPhyID, idxInfo.ID, ranger.FullRange()).
 		SetDAGRequest(dagReq).
 		SetStartTS(target.startTS).
-		SetMemTracker(w.sctx.GetSessionVars().StmtCtx.MemTracker).
+		SetMemTracker(target.memTracker).
 		SetKeepOrder(false).
 		SetConcurrency(se.GetSessionVars().DistSQLScanConcurrency()).
 		SetFromSessionVars(se.GetDistSQLCtx()).

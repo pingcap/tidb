@@ -87,6 +87,34 @@ func (*oversizedChunkSelectResult) IntoIter([][]*types.FieldType) (distsql.Selec
 	return nil, nil
 }
 
+func TestMVScanParallelChunkMemory(t *testing.T) {
+	se := mock.NewContext()
+	se.GetSessionVars().ExecutorConcurrency = 2
+	tracker := memory.NewTracker(-1, -1)
+	scan := &mvScan{se: se, idxInfo: &model.IndexInfo{}, memTracker: tracker}
+	fields := []*types.FieldType{types.NewFieldType(mysql.TypeLonglong)}
+	var charged, usage int64
+	run := func() error {
+		result := &oversizedChunkSelectResult{rows: []int64{1}}
+		return scan.processChunks(t.Context(), result, fields, mvScanPass{}, newMVBucketResult(1), func(mvChunkWorker) func(*chunk.Chunk) error {
+			return func(chk *chunk.Chunk) error {
+				charged = tracker.BytesConsumed()
+				usage = chk.MemoryUsage()
+				return nil
+			}
+		})
+	}
+	require.NoError(t, run())
+	require.Positive(t, usage)
+	require.Equal(t, usage, charged)
+	require.Zero(t, tracker.BytesConsumed())
+
+	tracker.SetBytesLimit(1)
+	tracker.SetActionOnExceed(&memory.PanicOnExceed{Killer: &se.GetSessionVars().SQLKiller})
+	require.Error(t, run())
+	require.Zero(t, tracker.BytesConsumed())
+}
+
 // CancelAndWaitImportJobForTest exposes cancelAndWaitImportJob to external package tests.
 func CancelAndWaitImportJobForTest(ctx context.Context, jobID int64) error {
 	return cancelAndWaitImportJob(ctx, jobID)
