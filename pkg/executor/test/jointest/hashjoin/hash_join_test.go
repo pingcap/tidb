@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1264,6 +1265,75 @@ func TestOrderPreservingHashJoin(t *testing.T) {
 		for range 5 {
 			require.Equal(t, want, tk.MustQuery(q).Rows(), "limit %d", limit)
 		}
+	}
+}
+
+// TestOrderPreservingHashJoinFanOut covers duplicate build keys: every matching probe row
+// joins 60 build rows, so one probe chunk fills several result chunks and the worker sends
+// full chunks while it is still inside that probe chunk. The Limit stops at every position
+// of that fan-out: inside a probe row's matches, at their end, and across result chunks.
+func TestOrderPreservingHashJoinFanOut(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	orderPreservingHashJoinData(t, tk)
+	const fanOut = 60
+	tk.MustExec("create table dup(a int, c int)")
+	dupRows := make([]string, 0, 40*fanOut)
+	for a := range 40 {
+		for j := range fanOut {
+			dupRows = append(dupRows, fmt.Sprintf("(%d,%d)", a, a*1000+j))
+		}
+	}
+	tk.MustExec("insert into dup values " + strings.Join(dupRows, ","))
+	tk.MustExec("analyze table dup")
+
+	// The matching probe rows in order: probe.b = i has probe.a = i % 50, and dup holds
+	// the keys below 40.
+	matching := make([]int, 0, 16000)
+	for b := range 20000 {
+		if b%50 < 40 {
+			matching = append(matching, b)
+		}
+	}
+	check := func(limit int) {
+		q := fmt.Sprintf("select /*+ hash_join(probe, dup) */ probe.b, probe.a, dup.c from probe join dup on probe.a = dup.a order by probe.b limit %d", limit)
+		plan := tk.MustQuery("explain " + q).String()
+		require.Containsf(t, plan, "keep probe order:true", "limit %d:\n%s", limit, plan)
+		require.NotContainsf(t, plan, "TopN", "limit %d:\n%s", limit, plan)
+		for range 3 {
+			rows := tk.MustQuery(q).Rows()
+			require.Len(t, rows, limit)
+			requireOrderedBy(t, rows, 0)
+			// Group by probe row: the groups are the matching probe rows in order, every
+			// group but the last is complete, and no build row repeats inside a group.
+			group, seen := -1, map[string]struct{}{}
+			for i, row := range rows {
+				b, err := strconv.Atoi(row[0].(string))
+				require.NoError(t, err)
+				if i%fanOut == 0 {
+					group++
+					seen = map[string]struct{}{}
+				}
+				require.Equalf(t, matching[group], b, "limit %d, row %d", limit, i)
+				a, c := row[1].(string), row[2].(string)
+				require.Equal(t, strconv.Itoa(b%50), a)
+				cv, err := strconv.Atoi(c)
+				require.NoError(t, err)
+				require.Equalf(t, b%50, cv/1000, "limit %d, row %d", limit, i)
+				require.Less(t, cv%1000, fanOut)
+				require.NotContainsf(t, seen, c, "limit %d, row %d: build row returned twice", limit, i)
+				seen[c] = struct{}{}
+			}
+		}
+	}
+	limits := []int{1, fanOut - 1, fanOut, fanOut + 1, 1023, 1024, 1025, 1500, 5000, 32 * fanOut, 32*fanOut + 7, 100000}
+	for _, limit := range limits {
+		check(limit)
+	}
+	// Small chunks: many more result chunks per probe chunk.
+	tk.MustExec("set @@tidb_max_chunk_size = 32")
+	for _, limit := range limits {
+		check(limit)
 	}
 }
 
