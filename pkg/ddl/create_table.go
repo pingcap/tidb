@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"unicode/utf8"
@@ -1243,6 +1244,8 @@ func BuildTableInfoWithLike(ident ast.Ident, referTblInfo *model.TableInfo, s *a
 		}
 	}
 	tblInfo.Columns = newColumns
+	// LIKE keeps the public column IDs but the new table owns its configuration.
+	tblInfo.TiFlashNgramBloom = slices.Clone(referTblInfo.TiFlashNgramBloom)
 	tblInfo.Indices = newIndices
 	tblInfo.Name = ident.Name
 	tblInfo.AutoIncID = 0
@@ -1251,6 +1254,7 @@ func BuildTableInfoWithLike(ident ast.Ident, referTblInfo *model.TableInfo, s *a
 	// Ignore TiFlash replicas for temporary tables.
 	if s.TemporaryKeyword != ast.TemporaryNone {
 		tblInfo.TiFlashReplica = nil
+		tblInfo.TiFlashNgramBloom = nil
 	} else if tblInfo.TiFlashReplica != nil {
 		replica := *tblInfo.TiFlashReplica
 		// Keep the tiflash replica setting, remove the replica available status.

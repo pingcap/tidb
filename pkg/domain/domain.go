@@ -715,7 +715,7 @@ func (do *Domain) fullLoadInfoSchema(m meta.Reader, neededSchemaVersion int64, s
 
 func canSkipSchemaCheckerDDL(tp model.ActionType) bool {
 	switch tp {
-	case model.ActionUpdateTiFlashReplicaStatus, model.ActionSetTiFlashReplica:
+	case model.ActionUpdateTiFlashReplicaStatus, model.ActionSetTiFlashReplica, model.ActionModifyTiFlashNgramBloom:
 		return true
 	}
 	return false

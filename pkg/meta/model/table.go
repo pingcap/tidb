@@ -17,6 +17,7 @@ package model
 import (
 	"bytes"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -180,6 +181,9 @@ type TableInfo struct {
 	// TiFlashReplica means the TiFlash replica info.
 	TiFlashReplica *TiFlashReplicaInfo `json:"tiflash_replica"`
 
+	// TiFlashNgramBloom is sorted by column ID and independent of the replica count.
+	TiFlashNgramBloom []TiFlashNgramBloomColumn `json:"tiflash_ngram_bloom,omitempty"`
+
 	// IsColumnar means the table is column-oriented.
 	// It's true when the engine of the table is TiFlash only.
 	IsColumnar bool `json:"is_columnar"`
@@ -233,6 +237,7 @@ func (t *TableInfo) GetUpdateTime() time.Time {
 // Clone clones TableInfo.
 func (t *TableInfo) Clone() *TableInfo {
 	nt := *t
+	nt.TiFlashNgramBloom = slices.Clone(t.TiFlashNgramBloom)
 	nt.Columns = make([]*ColumnInfo, len(t.Columns))
 	nt.Indices = make([]*IndexInfo, len(t.Indices))
 	nt.ForeignKeys = nil
@@ -735,6 +740,12 @@ func (t TableMode) String() string {
 	default:
 		return ""
 	}
+}
+
+// TiFlashNgramBloomColumn configures TiFlash pack pruning for one physical column.
+type TiFlashNgramBloomColumn struct {
+	ColumnID int64  `json:"column_id"`
+	GramSize uint64 `json:"gram_size"`
 }
 
 // TiFlashReplicaInfo means the flash replica info.
