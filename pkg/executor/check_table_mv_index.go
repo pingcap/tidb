@@ -530,10 +530,14 @@ func (w *checkIndexWorker) scanMVTableSide(
 	idxOffsets := copCtx.IndexColumnOutputOffsets(idxInfo.ID)
 	handleCols := buildMVHandleColsFromCopBase(tblMeta, base)
 
-	var condExpr expression.Expression
+	var pushDownCondExpr, localCondExpr expression.Expression
 	if idxInfo.HasCondition() {
+		pushDownCondExpr, err = copCtx.GetCondition()
+		if err != nil {
+			return err
+		}
 		schema, names := base.GetSchemaAndNames()
-		condExpr, err = expression.ParseSimpleExpr(
+		localCondExpr, err = expression.ParseSimpleExpr(
 			base.ExprCtx, idxInfo.ConditionExprString,
 			expression.WithInputSchemaAndNames(schema, names, tblMeta),
 		)
@@ -557,12 +561,21 @@ func (w *checkIndexWorker) scanMVTableSide(
 
 	for _, phyTbl := range target.phyTables {
 		phyID := phyTbl.GetPhysicalID()
-		dagReq, err := buildMVTableScanDAGPB(se, tblMeta, phyID, base.ColumnInfos)
+		dagReq, err := buildMVTableScanDAGPB(se, tblMeta, phyID, base)
 		if err != nil {
 			return err
 		}
 
-		conditionPushed := ddl.TryPushDownSelection(ctx, base, se.GetDistSQLCtx(), dagReq, condExpr)
+		conditionPushed := ddl.TryPushDownSelection(ctx, base, se.GetDistSQLCtx(), dagReq, pushDownCondExpr)
+		if len(base.ProjectionPBExprs) > 0 {
+			dagReq.Executors = append(dagReq.Executors, &tipb.Executor{
+				Tp: tipb.ExecType_TypeProjection,
+				Projection: &tipb.Projection{
+					Exprs: base.ProjectionPBExprs,
+					Child: dagReq.Executors[len(dagReq.Executors)-1],
+				},
+			})
+		}
 
 		var builder distsql.RequestBuilder
 		kvReq, err := builder.
@@ -602,8 +615,8 @@ func (w *checkIndexWorker) scanMVTableSide(
 				}
 				iter := chunk.NewIterator4Chunk(chk)
 				for row := iter.Begin(); row != iter.End(); row = iter.Next() {
-					if condExpr != nil && !conditionPushed {
-						v, isNull, err := condExpr.EvalInt(evalCtx, row)
+					if localCondExpr != nil && !conditionPushed {
+						v, isNull, err := localCondExpr.EvalInt(evalCtx, row)
 						if err != nil {
 							return err
 						}
@@ -835,19 +848,19 @@ func buildMVTableScanDAGPB(
 	se sessionctx.Context,
 	tblInfo *model.TableInfo,
 	phyID int64,
-	cols []*model.ColumnInfo,
+	base *copr.CopContextBase,
 ) (*tipb.DAGRequest, error) {
 	dagReq := &tipb.DAGRequest{}
 	dagReq.TimeZoneName, dagReq.TimeZoneOffset = timeutil.Zone(se.GetSessionVars().Location())
 	dagReq.Flags = se.GetSessionVars().StmtCtx.PushDownFlags()
-	dagReq.OutputOffsets = make([]uint32, len(cols))
-	for i := range cols {
+	dagReq.OutputOffsets = make([]uint32, len(base.FieldTypes))
+	for i := range base.FieldTypes {
 		dagReq.OutputOffsets[i] = uint32(i)
 	}
 
-	tblScan := tables.BuildTableScanFromInfos(tblInfo, cols, false)
+	tblScan := tables.BuildTableScanFromInfos(tblInfo, base.ScanColumnInfos, false)
 	tblScan.TableId = phyID
-	if err := tables.SetPBColumnsDefaultValue(se.GetExprCtx(), tblScan.Columns, cols); err != nil {
+	if err := tables.SetPBColumnsDefaultValue(se.GetExprCtx(), tblScan.Columns, base.ScanColumnInfos); err != nil {
 		return nil, err
 	}
 	dagReq.Executors = []*tipb.Executor{{Tp: tipb.ExecType_TypeTableScan, TblScan: tblScan}}

@@ -78,7 +78,7 @@ func buildTableScan(ctx context.Context, c *copr.CopContextBase, distSQLCtx *dis
 		SetKeepOrder(true).
 		SetFromSessionVars(distSQLCtx).
 		SetConcurrency(1)
-	if selectExpr != nil {
+	if selectExpr != nil || len(c.ProjectionPBExprs) > 0 {
 		// DDL will not push down to TiFlash currently, so we can just specify `kv.TiKV` here to make it clearer.
 		builder.SetStoreType(kv.TiKV)
 	}
@@ -106,7 +106,7 @@ func buildTableScan(ctx context.Context, c *copr.CopContextBase, distSQLCtx *dis
 	// Executor2: tableScanCopID + 2
 	// ...
 	// ExecutorN: tableScanCopID + N
-	copPlanIDs := make([]int, 0, 2)
+	copPlanIDs := make([]int, 0, len(dagPB.Executors))
 	copPlanIDs = append(copPlanIDs, tableScanCopID)
 	rootPlanID := tableScanCopID
 	for i := range dagPB.Executors {
@@ -177,16 +177,25 @@ func buildDAGPB(ctx context.Context, base *copr.CopContextBase, distSQLCtx *dist
 	dagReq := &tipb.DAGRequest{}
 	dagReq.TimeZoneName, dagReq.TimeZoneOffset = timeutil.Zone(base.ExprCtx.GetEvalCtx().Location())
 	dagReq.Flags = base.PushDownFlags
-	for i := range base.ColumnInfos {
+	for i := range base.FieldTypes {
 		dagReq.OutputOffsets = append(dagReq.OutputOffsets, uint32(i))
 	}
-	tblScanPB, err := constructTableScanPB(base.ExprCtx, base.TableInfo, base.ColumnInfos)
+	tblScanPB, err := constructTableScanPB(base.ExprCtx, base.TableInfo, base.ScanColumnInfos)
 	if err != nil {
 		return nil, false, err
 	}
 
 	dagReq.Executors = append(dagReq.Executors, tblScanPB)
 	conditionPushed := TryPushDownSelection(ctx, base, distSQLCtx, dagReq, selectExpr)
+	if len(base.ProjectionPBExprs) > 0 {
+		dagReq.Executors = append(dagReq.Executors, &tipb.Executor{
+			Tp: tipb.ExecType_TypeProjection,
+			Projection: &tipb.Projection{
+				Exprs: base.ProjectionPBExprs,
+				Child: dagReq.Executors[len(dagReq.Executors)-1],
+			},
+		})
+	}
 	distsql.SetEncodeType(distSQLCtx, dagReq)
 	collExec := true
 	dagReq.CollectExecutionSummaries = &collExec

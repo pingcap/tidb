@@ -16,6 +16,7 @@ package scheduler
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"time"
 
@@ -99,6 +100,21 @@ func (b *balancer) balance(ctx context.Context, sm *Manager) {
 	}
 }
 
+func (b *balancer) liveRunningNodes(subtasks []*proto.SubtaskBase, eligibleNodes []string) map[string]bool {
+	var nodes map[string]bool
+	for _, st := range subtasks {
+		if _, alive := b.currUsedSlots[st.ExecID]; alive &&
+			st.State == proto.SubtaskStateRunning &&
+			slices.Contains(eligibleNodes, st.ExecID) {
+			if nodes == nil {
+				nodes = make(map[string]bool)
+			}
+			nodes[st.ExecID] = true
+		}
+	}
+	return nodes
+}
+
 func (b *balancer) balanceSubtasks(ctx context.Context, sch Scheduler, managedNodes []string) error {
 	task := sch.GetTask()
 	eligibleNodes, err := getEligibleNodes(ctx, sch, managedNodes)
@@ -112,15 +128,30 @@ func (b *balancer) balanceSubtasks(ctx context.Context, sch Scheduler, managedNo
 }
 
 // orderAndFilterNodes sorts nodes in place and limits their number to MaxNodeCount.
-// If nodes must be excluded, prefer those with more subtasks of this task,
-// then those that need no preemption. Otherwise, prefer nodes that need no preemption.
-// Ties keep their original order. Sorting alone does not move existing subtasks.
+// pinnedNodes holds live nodes running non-preemptible subtasks of this task;
+// those outside nodes still count towards MaxNodeCount, and those inside nodes
+// are kept first when excluding nodes, followed by nodes with more subtasks of
+// this task, then those that need no preemption. Otherwise, prefer nodes that
+// need no preemption. Ties keep their original order. Sorting alone does not
+// move existing subtasks.
 func (b *balancer) orderAndFilterNodes(
 	task *proto.Task, nodes []string,
 	subtasks []*proto.SubtaskBase,
 	taskNodes map[string]struct{},
+	pinnedNodes map[string]bool,
 ) []string {
-	limitNodeCnt := task.MaxNodeCount > 0 && len(nodes) > task.MaxNodeCount
+	limit := task.MaxNodeCount
+	if limit > 0 && len(pinnedNodes) > 0 {
+		runningOutside := len(pinnedNodes)
+		for _, node := range nodes {
+			if pinnedNodes[node] {
+				runningOutside--
+			}
+		}
+		// Running nodes outside the candidate set still count towards MaxNodeCount.
+		limit = max(0, limit-runningOutside)
+	}
+	limitNodeCnt := task.MaxNodeCount > 0 && len(nodes) > limit
 	var subtaskCnts map[string]int
 	if limitNodeCnt {
 		subtaskCnts = make(map[string]int, len(nodes))
@@ -129,6 +160,9 @@ func (b *balancer) orderAndFilterNodes(
 		}
 	}
 	sort.SliceStable(nodes, func(i, j int) bool {
+		if limitNodeCnt && pinnedNodes[nodes[i]] != pinnedNodes[nodes[j]] {
+			return pinnedNodes[nodes[i]]
+		}
 		if limitNodeCnt && subtaskCnts[nodes[i]] != subtaskCnts[nodes[j]] {
 			return subtaskCnts[nodes[i]] > subtaskCnts[nodes[j]]
 		}
@@ -136,7 +170,7 @@ func (b *balancer) orderAndFilterNodes(
 			!b.canRunWithoutPreempt(task, taskNodes, nodes[j])
 	})
 	if limitNodeCnt {
-		return nodes[:task.MaxNodeCount]
+		return nodes[:limit]
 	}
 	return nodes
 }
@@ -175,6 +209,15 @@ func (b *balancer) doBalanceSubtasks(ctx context.Context, task *proto.Task, elig
 	if len(subtasks) == 0 {
 		return nil
 	}
+	var runningNodes map[string]bool
+	if task.ExtraParams.NonPreemptible {
+		runningNodes = b.liveRunningNodes(subtasks, eligibleNodes)
+	}
+	addRunningUsedSlots := func() {
+		for node := range runningNodes {
+			b.currUsedSlots[node] += task.RequiredSlots
+		}
+	}
 
 	// balance subtasks only to nodes with enough slots, from the view of all
 	// managed nodes, subtasks of task might not be balanced.
@@ -184,8 +227,9 @@ func (b *balancer) doBalanceSubtasks(ctx context.Context, task *proto.Task, elig
 		adjustedNodes = []string{}
 	})
 	if len(adjustedNodes) == 0 {
-		// no node has enough slots to run the subtasks, skip balance and skip
-		// update used slots.
+		// no node has enough slots to run the subtasks, skip balance and charge
+		// only protected running subtasks that keep running on live nodes.
+		addRunningUsedSlots()
 		return nil
 	}
 	if b.actualUsedSlots == nil {
@@ -194,7 +238,13 @@ func (b *balancer) doBalanceSubtasks(ctx context.Context, task *proto.Task, elig
 		}
 	}
 	oldTaskNodes := getNodesOfSubtasks(subtasks)
-	adjustedNodes = b.orderAndFilterNodes(task, adjustedNodes, subtasks, oldTaskNodes)
+	adjustedNodes = b.orderAndFilterNodes(task, adjustedNodes, subtasks, oldTaskNodes, runningNodes)
+	if len(adjustedNodes) == 0 {
+		// All MaxNodeCount slots are occupied by running subtasks on eligible live
+		// nodes lacking free slots. Leave assignments alone and charge those nodes.
+		addRunningUsedSlots()
+		return nil
+	}
 	adjustedNodeMap := make(map[string]struct{}, len(adjustedNodes))
 	for _, n := range adjustedNodes {
 		adjustedNodeMap[n] = struct{}{}
@@ -206,14 +256,19 @@ func (b *balancer) doBalanceSubtasks(ctx context.Context, task *proto.Task, elig
 		}
 	}()
 
-	averageSubtaskCnt := len(subtasks) / len(adjustedNodes)
-	averageSubtaskRemainder := len(subtasks) - averageSubtaskCnt*len(adjustedNodes)
 	executorSubtasks := make(map[string][]*proto.SubtaskBase, len(adjustedNodes))
 	executorPendingCnts := make(map[string]int, len(adjustedNodes))
 	for _, node := range adjustedNodes {
-		executorSubtasks[node] = make([]*proto.SubtaskBase, 0, averageSubtaskCnt+1)
+		executorSubtasks[node] = make([]*proto.SubtaskBase, 0, len(subtasks)/len(adjustedNodes)+1)
 	}
+	balanceableCnt := len(subtasks)
 	for _, subtask := range subtasks {
+		if _, ok := adjustedNodeMap[subtask.ExecID]; !ok && runningNodes[subtask.ExecID] &&
+			subtask.State == proto.SubtaskStateRunning {
+			// Running subtasks can finish on an eligible live node even if it lacks free slots.
+			balanceableCnt--
+			continue
+		}
 		// put running subtask in the front of slice.
 		// if subtask fail-over, it's possible that there are multiple running
 		// subtasks for one task executor.
@@ -225,8 +280,12 @@ func (b *balancer) doBalanceSubtasks(ctx context.Context, task *proto.Task, elig
 		}
 	}
 
+	if balanceableCnt == 0 {
+		return nil
+	}
+	averageSubtaskCnt := balanceableCnt / len(adjustedNodes)
+	remainder := balanceableCnt - averageSubtaskCnt*len(adjustedNodes)
 	subtasksNeedSchedule := make([]*proto.SubtaskBase, 0)
-	remainder := averageSubtaskRemainder
 	executorWithOneMoreSubtask := make(map[string]struct{}, remainder)
 	for node, sts := range executorSubtasks {
 		if _, ok := adjustedNodeMap[node]; !ok {

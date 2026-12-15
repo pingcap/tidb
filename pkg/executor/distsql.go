@@ -57,6 +57,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/codec"
 	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
+	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/logutil/consistency"
@@ -294,6 +295,11 @@ func (e *IndexReaderExecutor) Close() (err error) {
 	}
 	e.result = nil
 	e.kvRanges = e.kvRanges[:0]
+	if e.corColInAccess {
+		// Rebuilt range bounds can alias the correlated outer row.
+		e.ranges = nil
+		e.groupedRanges = nil
+	}
 	if e.dummy {
 		return nil
 	}
@@ -900,7 +906,7 @@ func (e *IndexLookUpExecutor) startIndexWorker(ctx context.Context, initBatchSiz
 	e.idxWorkerWg.Add(1)
 	e.pool.submit(func() {
 		defer trace.StartRegion(ctx, "IndexLookUpIndexTask").End()
-		growWorkerStack16K()
+		hack.GrowStack16K()
 		defer func() {
 			close(e.resultCh)
 			e.idxWorkerWg.Done()
@@ -1230,6 +1236,14 @@ func (e *IndexLookUpExecutor) buildTableReader(ctx context.Context, task *lookup
 
 // Close implements Exec Close interface.
 func (e *IndexLookUpExecutor) Close() error {
+	defer func() {
+		if e.corColInAccess {
+			// Rebuilt bounds can alias the outer row. Release them only after
+			// both workers exit, including when no workers were started.
+			e.ranges = nil
+			e.groupedRanges = nil
+		}
+	}()
 	if e.stats != nil {
 		defer func() {
 			if e.reportAdaptiveLimitStats && e.adaptiveLimitController != nil {
@@ -1781,7 +1795,7 @@ func (w *indexWorker) buildAndDispatchLookupTasks(ctx context.Context, curResult
 				case <-e.finished:
 					return
 				default:
-					growWorkerStack16K()
+					hack.GrowStack16K()
 					execTableTask(e, tableLookUpTask)
 				}
 			})

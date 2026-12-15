@@ -80,6 +80,13 @@ type PhysicalIndexScan struct {
 	IsPartition bool
 	Desc        bool
 	KeepOrder   bool
+	// SkipScan asks TiKV to skip repeated leading index-key prefixes.
+	SkipScan bool
+	// SkipScanPrefixColumnCount is the number of leading index columns that
+	// form the prefix used by SkipScan.
+	SkipScanPrefixColumnCount int
+	// SkipScanHinted marks the selected index of an explicit Skip Scan request.
+	SkipScanHinted bool
 	// ByItems only for partition table with orderBy + pushedLimit
 	ByItems []*util.ByItems
 
@@ -297,6 +304,10 @@ func (p *PhysicalIndexScan) OperatorInfo(normalized bool) string {
 	buffer.WriteString(strconv.FormatBool(p.KeepOrder))
 	if p.Desc {
 		buffer.WriteString(", desc")
+	}
+	if p.SkipScan {
+		buffer.WriteString(", skip scan:true, prefix column count:")
+		buffer.WriteString(strconv.Itoa(p.SkipScanPrefixColumnCount))
 	}
 	if !normalized {
 		if p.UsedStatsInfo != nil {
@@ -575,6 +586,9 @@ func (p *PhysicalIndexScan) ToPB(_ *base.BuildPBContext, _ kv.StoreType) (*tipb.
 		Columns:          pkgutil.ColumnsToProto(columns, p.Table.PKIsHandle, true, false /* Doesn't support IndexScan on TiFlash for now */),
 		Desc:             p.Desc,
 		PrimaryColumnIds: pkColIDs,
+	}
+	if p.SkipScan {
+		idxExec.SkipScan = &tipb.SkipScan{PrefixColumnCount: uint32(p.SkipScanPrefixColumnCount)}
 	}
 	if p.IsPartition {
 		idxExec.TableId = p.PhysicalTableID

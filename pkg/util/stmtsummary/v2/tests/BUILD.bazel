@@ -13,6 +13,7 @@ go_test(
         "//pkg/config",
         "//pkg/config/kerneltype",
         "//pkg/domain/infosync",
+        "//pkg/executor",
         "//pkg/kv",
         "//pkg/parser/auth",
         "//pkg/planner/core",

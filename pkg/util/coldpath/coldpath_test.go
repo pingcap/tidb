@@ -12,17 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !linux && !darwin && !freebsd
+package coldpath
 
-package util
+import (
+	"testing"
 
-import "syscall"
+	"github.com/stretchr/testify/require"
+)
 
-// probeConnAlive is a fallback for platforms without a supported raw-socket
-// peek implementation (for example Windows). It reports "unknown" so callers
-// treat the connection as alive and never kill a running statement based on an
-// unavailable check. The probe still never touches the shared bufio.Reader, so
-// it cannot corrupt the connection read loop on these platforms either.
-func probeConnAlive(_ syscall.Conn) int {
-	return -1
+func TestRun(t *testing.T) {
+	called := 0
+	Run(func() {
+		called++
+	})
+	require.Equal(t, 1, called)
 }

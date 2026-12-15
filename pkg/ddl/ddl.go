@@ -716,9 +716,6 @@ func asyncNotifyEvent(jobCtx *jobContext, e *notifier.SchemaChangeEvent, job *mo
 	if subJobID == noSubJob && job.MultiSchemaInfo != nil {
 		subJobID = int64(job.MultiSchemaInfo.Seq)
 	}
-	if sctx != nil {
-		jobCtx.mustRollbackTxnOnError = true
-	}
 	err := notifier.PubSchemeChangeToStore(
 		jobCtx.stepCtx,
 		sctx,
@@ -1310,6 +1307,20 @@ func (d *ddl) SwitchMDL(enable bool) error {
 	}
 	if len(rows) != 0 {
 		return errors.New("please wait for all jobs done")
+	}
+	if !enable {
+		for _, query := range []string{
+			"SELECT 1 FROM mysql.tidb_mview_refresh_info LIMIT 1",
+			"SELECT 1 FROM mysql.tidb_mlog_purge_info LIMIT 1",
+		} {
+			rows, err := se.Execute(ctx, query, "check materialized view metadata lock")
+			if err != nil {
+				return err
+			}
+			if len(rows) != 0 {
+				return errors.New("cannot disable tidb_enable_metadata_lock while materialized views or materialized view logs exist")
+			}
+		}
 	}
 
 	vardef.SetEnableMDL(enable)

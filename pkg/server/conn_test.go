@@ -317,7 +317,7 @@ func TestIssue33699(t *testing.T) {
 			out: []byte{0x7, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x2, 0x0, 0x0, 0x0},
 		}
 		inBytes := append([]byte{changeUserReq.com}, changeUserReq.in...)
-		err = cc.dispatch(context.Background(), inBytes)
+		err = cc.dispatch(context.Background(), packetio.Command{Type: inBytes[0], Data: inBytes[1:]})
 		require.Equal(t, changeUserReq.err, err)
 		if err == nil {
 			err = cc.flush(context.TODO())
@@ -427,7 +427,7 @@ func TestChangeUserAndResetSessionResourceGroupCounter(t *testing.T) {
 		data := append([]byte(user), 0x0, 0x0)
 		data = append(data, []byte(db)...)
 		data = append(data, 0x0)
-		return cc.dispatch(context.Background(), append([]byte{mysql.ComChangeUser}, data...))
+		return cc.dispatch(context.Background(), packetio.Command{Type: mysql.ComChangeUser, Data: data})
 	}
 
 	require.NoError(t, changeUser("root", "test"))
@@ -436,7 +436,7 @@ func TestChangeUserAndResetSessionResourceGroupCounter(t *testing.T) {
 	_, err = cc.ctx.Session.Execute(context.Background(), "set resource group rg_test")
 	require.NoError(t, err)
 	requireCounter(1, 0)
-	err = cc.dispatch(context.Background(), []byte{mysql.ComResetConnection})
+	err = cc.dispatch(context.Background(), packetio.Command{Type: mysql.ComResetConnection, Data: []byte{}})
 	require.NoError(t, err)
 	requireCounter(0, 1)
 
@@ -1021,7 +1021,7 @@ func testDispatch(t *testing.T, inputs []dispatchInput, capability uint32) {
 	})
 	for _, cs := range inputs {
 		inBytes := append([]byte{cs.com}, cs.in...)
-		err := cc.dispatch(context.Background(), inBytes)
+		err := cc.dispatch(context.Background(), packetio.Command{Type: inBytes[0], Data: inBytes[1:]})
 		require.Equal(t, cs.err, err)
 		if err == nil {
 			err = cc.flush(context.TODO())
@@ -1149,6 +1149,39 @@ func TestConnExecutionTimeout(t *testing.T) {
 
 	err = cc.handleQuery(context.Background(), "alter table testTable2 add index idx(age);")
 	require.NoError(t, err)
+}
+
+func TestKillConnectionReadCannotBeReset(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	srv := CreateMockServer(t, store)
+	defer srv.Close()
+
+	conn, ok := CreateMockConn(t, srv).(*mockConn)
+	require.True(t, ok)
+	client, server := net.Pipe()
+	defer client.Close()
+	bufReadConn := serverutil.NewBufferedReadConn(server)
+	pkt := packetio.New(bufReadConn)
+	pkt.StartReadLoop()
+	conn.bufReadConn = bufReadConn
+	conn.pkt = pkt
+	defer conn.Close()
+
+	// KILL can arrive after Run has entered the reading state but before
+	// PacketIO sets its next per-packet deadline.
+	srv.Kill(conn.ID(), false, false, false)
+	conn.pkt.SetReadTimeout(time.Hour)
+	readErr := make(chan error, 1)
+	go func() {
+		_, err := conn.pkt.ReadPacket()
+		readErr <- err
+	}()
+	select {
+	case err := <-readErr:
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	case <-time.After(3 * time.Second):
+		t.Fatal("killed connection blocked after PacketIO reset the read deadline")
+	}
 }
 
 func TestConnCopRPCExecutionTimeout(t *testing.T) {
@@ -2270,6 +2303,11 @@ func TestChangeUserAuthSwitch(t *testing.T) {
 				brc := serverutil.NewBufferedReadConn(&testutil.BytesConn{Buffer: input})
 				pkt := packetio.New(brc)
 				pkt.SetBufWriter(bufio.NewWriter(&output))
+				// Cover both synchronous authentication and the post-handshake reader.
+				if emptyPlugin {
+					pkt.StartReadLoop()
+					t.Cleanup(func() { require.NoError(t, brc.Close()) })
+				}
 				cc := &clientConn{
 					connectionID: 1,
 					alloc:        arena.NewAllocator(1024),
@@ -2354,10 +2392,20 @@ func TestChangeUserAuthSwitch(t *testing.T) {
 					response := append([]byte(testCase.password), 0)
 					continuation.Write(append([]byte{byte(len(response)), 0, 0, 1}, response...))
 				}
+				if emptyPlugin {
+					// Stop the old reader before replacing its transport for the next exchange.
+					require.NoError(t, brc.Close())
+					cc.pkt = nil
+				}
 				cc.setConn(&testutil.BytesConn{Buffer: continuation})
 				cc.pkt.SetBufWriter(bufio.NewWriter(&output))
 				cc.pkt.SetSequence(0)
 				output.Reset()
+				if emptyPlugin {
+					cc.pkt.StartReadLoop()
+					nextConn := cc.bufReadConn
+					t.Cleanup(func() { require.NoError(t, nextConn.Close()) })
+				}
 				initialAuth = scramble(testCase.plugin, testCase.password)
 				data = append([]byte(nextUser), 0, byte(len(initialAuth)))
 				data = append(data, initialAuth...)
@@ -2856,7 +2904,7 @@ func TestExtensionChangeUser(t *testing.T) {
 	// change user.
 	doDispatch := func(req dispatchInput) {
 		inBytes := append([]byte{req.com}, req.in...)
-		err = cc.dispatch(context.Background(), inBytes)
+		err = cc.dispatch(context.Background(), packetio.Command{Type: inBytes[0], Data: inBytes[1:]})
 		require.Equal(t, req.err, err)
 		if err == nil {
 			err = cc.flush(context.TODO())

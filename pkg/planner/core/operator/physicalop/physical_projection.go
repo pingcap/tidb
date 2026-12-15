@@ -64,7 +64,7 @@ func ExhaustPhysicalPlans4LogicalProjection(super base.LogicalPlan, prop *proper
 	pushDownCtx := util.GetPushDownCtx(ctx)
 	sessionVars := ctx.GetSessionVars()
 	// lift the recursive check of canPushToCop(tiFlash)
-	if util.ShouldCheckTiFlashPushDown(ctx, logicalop.GetHasTiFlash(p)) &&
+	if newProp.SkipScanInfo == nil && util.ShouldCheckTiFlashPushDown(ctx, logicalop.GetHasTiFlash(p)) &&
 		newProp.TaskTp != property.MppTaskType && sessionVars.IsMPPAllowed() &&
 		expression.CanExprsPushDown(pushDownCtx, p.Exprs, kv.TiFlash) {
 		mppProp := newProp.CloneEssentialFields()
@@ -77,6 +77,7 @@ func ExhaustPhysicalPlans4LogicalProjection(super base.LogicalPlan, prop *proper
 		expression.ProjectionBenefitsFromPushedDown(p.Exprs, childSchema.Len()) {
 		copProp := newProp.CloneEssentialFields()
 		copProp.TaskTp = property.CopSingleReadTaskType
+		copProp.SkipScanInfo = newProp.SkipScanInfo
 		newProps = append(newProps, copProp)
 	}
 
@@ -196,4 +197,31 @@ func (p *PhysicalProjection) ToPB(ctx *base.BuildPBContext, storeType kv.StoreTy
 // Attach2Task implements PhysicalPlan interface.
 func (p *PhysicalProjection) Attach2Task(tasks ...base.Task) base.Task {
 	return utilfuncp.Attach2Task4PhysicalProjection(p, tasks...)
+}
+
+// Attach2MPPTask preserves a hash distribution only if every key survives unchanged.
+func (p *PhysicalProjection) Attach2MPPTask(t *MppTask) base.Task {
+	p.SetChildren(t.Plan())
+	t.SetPlan(p)
+	if t.partTp == property.HashType {
+		for _, key := range t.HashCols {
+			if key.IsProjectedUnchanged(p.Schema(), p.Exprs) {
+				continue
+			}
+			// The child may have satisfied its requirement with an equivalent key
+			// that is now gone. Enforce the requirement above the projection.
+			if len(p.childrenReqProps) > 0 && p.childrenReqProps[0] != nil &&
+				p.childrenReqProps[0].MPPPartitionTp == property.HashType {
+				return base.InvalidTask
+			}
+			t.partTp, t.HashCols = property.AnyType, nil
+			break
+		}
+	}
+	return t
+}
+
+// RequiresSkipScan reports whether the projection was planned over a Skip Scan subtree.
+func (p *PhysicalProjection) RequiresSkipScan() bool {
+	return len(p.childrenReqProps) > 0 && p.childrenReqProps[0] != nil && p.childrenReqProps[0].SkipScanInfo != nil
 }

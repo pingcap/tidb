@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/autoid"
+	"github.com/pingcap/tidb/pkg/meta/masking"
 	"github.com/pingcap/tidb/pkg/meta/metadef"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
@@ -263,6 +264,10 @@ type preprocessor struct {
 	err error
 
 	resolveCtx *resolve.Context
+
+	// Skip sequence name resolution in unsupported masking expressions. DDL
+	// validation rejects them after the implicit commit.
+	skipMaskingPolicyExpr ast.ExprNode
 
 	// useInfoSchemaAsIs keeps table resolution on the infoschema selected by the
 	// caller, instead of upgrading table metadata to the latest domain schema.
@@ -627,6 +632,9 @@ func (p *preprocessor) checkSchemaReadOnly(dbName ast.CIStr) {
 }
 
 func (p *preprocessor) Enter(in ast.Node) bool {
+	if in == p.skipMaskingPolicyExpr {
+		return true
+	}
 	switch node := in.(type) {
 	case *ast.AdminStmt:
 		p.checkAdminCheckTableGrammar(node)
@@ -666,6 +674,10 @@ func (p *preprocessor) Enter(in ast.Node) bool {
 		p.flag |= inCreateOrDropTable
 		p.resolveCreateTableStmt(node)
 		p.checkCreateTableGrammar(node)
+	case *ast.CreateMaskingPolicyStmt:
+		if masking.CheckExpressionSyntax(node.Expr) != nil {
+			p.skipMaskingPolicyExpr = node.Expr
+		}
 	case *ast.CreateViewStmt:
 		p.stmtTp = TypeCreate
 		p.flag |= inCreateOrDropTable
@@ -703,6 +715,10 @@ func (p *preprocessor) Enter(in ast.Node) bool {
 		}
 		p.resolveAlterTableStmt(node)
 		p.checkAlterTableGrammar(node)
+	case *ast.AlterTableSpec:
+		if node.MaskingPolicyExpr != nil && masking.CheckExpressionSyntax(node.MaskingPolicyExpr) != nil {
+			p.skipMaskingPolicyExpr = node.MaskingPolicyExpr
+		}
 	case *ast.AlterMaterializedViewStmt:
 		p.stmtTp = TypeAlter
 		// ALTER MATERIALIZED VIEW validates its target during DDL handling; do not
@@ -1058,6 +1074,10 @@ func (p *preprocessor) checkBindGrammar(originNode, hintedNode ast.StmtNode, def
 }
 
 func (p *preprocessor) Leave(in ast.Node) bool {
+	if in == p.skipMaskingPolicyExpr {
+		p.skipMaskingPolicyExpr = nil
+		return p.err == nil
+	}
 	switch x := in.(type) {
 	case *ast.CreateTableStmt:
 		p.flag &= ^inCreateOrDropTable
@@ -1648,8 +1668,11 @@ func checkIndexOptions(isColumnar bool, indexOptions *ast.IndexOption) error {
 		case ast.IndexTypeVector, ast.IndexTypeInverted:
 			// Accepted
 		case ast.IndexTypeFulltext:
-			if indexOptions.ParserName.L != "" && model.GetFullTextParserTypeBySQLName(indexOptions.ParserName.L) == model.FullTextParserTypeInvalid {
-				return dbterror.ErrUnsupportedIndexType.FastGen("Unsupported parser '%s'", indexOptions.ParserName.O)
+			if indexOptions.FullTextParser != nil && indexOptions.FullTextParser.ParserType == ast.FullTextParserTypeInvalid {
+				if indexOptions.FullTextParser.ParserName.O != "" {
+					return dbterror.ErrUnsupportedIndexType.FastGen("Unsupported parser '%s'", indexOptions.FullTextParser.ParserName.O)
+				}
+				return dbterror.ErrUnsupportedIndexType.FastGen("Unsupported FULLTEXT parser")
 			}
 		case ast.IndexTypeInvalid:
 			return dbterror.ErrUnsupportedIndexType.FastGen("COLUMNAR INDEX must specify 'USING <index_type>'")
@@ -1687,8 +1710,27 @@ func checkIndexSpecs(indexOptions *ast.IndexOption, partSpecs []*ast.IndexPartSp
 			return dbterror.ErrUnsupportedAddColumnarIndex.FastGen("COLUMNAR INDEX of INVERTED type must specify one column name")
 		}
 	case ast.IndexTypeFulltext:
-		if len(partSpecs) != 1 || partSpecs[0].Column == nil {
-			return dbterror.ErrUnsupportedAddColumnarIndex.FastGen("FULLTEXT index must specify one column name")
+		if len(partSpecs) == 0 {
+			return dbterror.ErrUnsupportedAddColumnarIndex.FastGen("FULLTEXT index must specify at least one column name")
+		}
+		for _, partSpec := range partSpecs {
+			if partSpec.Column == nil {
+				return dbterror.ErrUnsupportedAddColumnarIndex.FastGen("FULLTEXT index must specify column names")
+			}
+		}
+	}
+	return nil
+}
+
+func checkFullTextColumnParserNames(parts []*ast.FullTextIndexPartSpecification) error {
+	for _, part := range parts {
+		for _, spec := range part.ParserSpecs {
+			if spec != nil && spec.ParserType == ast.FullTextParserTypeInvalid {
+				if spec.ParserName.O != "" {
+					return dbterror.ErrUnsupportedIndexType.FastGen("Unsupported parser '%s'", spec.ParserName.O)
+				}
+				return dbterror.ErrUnsupportedIndexType.FastGen("Unsupported FULLTEXT parser")
+			}
 		}
 	}
 	return nil
@@ -1703,6 +1745,13 @@ func (p *preprocessor) checkCreateIndexGrammar(stmt *ast.CreateIndexStmt) {
 	if stmt.IndexName == "" {
 		p.err = dbterror.ErrWrongNameForIndex.GenWithStackByArgs(stmt.IndexName)
 		return
+	}
+	if stmt.KeyType == ast.IndexKeyTypeFulltext {
+		stmt.IndexPartSpecifications = ast.FullTextIndexPartsToIndexParts(stmt.FullTextIndexPartSpecifications)
+		if err := checkFullTextColumnParserNames(stmt.FullTextIndexPartSpecifications); err != nil {
+			p.err = err
+			return
+		}
 	}
 	p.err = checkIndexInfo(stmt.IndexName, stmt.IndexPartSpecifications)
 	if p.err != nil {
@@ -1750,6 +1799,11 @@ func (p *preprocessor) checkConstraintGrammar(stmt *ast.Constraint) {
 		stmt.Option.Tp = ast.IndexTypeVector
 	}
 	if stmt.Tp == ast.ConstraintFulltext {
+		stmt.Keys = ast.FullTextIndexPartsToIndexParts(stmt.FullTextIndexPartSpecifications)
+		if err := checkFullTextColumnParserNames(stmt.FullTextIndexPartSpecifications); err != nil {
+			p.err = err
+			return
+		}
 		if stmt.Option.Tp != ast.IndexTypeInvalid {
 			p.err = dbterror.ErrUnsupportedIndexType.FastGen("'USING %s' is not supported for FULLTEXT INDEX", stmt.Option.Tp)
 			return
@@ -2804,8 +2858,8 @@ func tryLockMDLAndUpdateSchemaIfNecessary(ctx context.Context, sctx base.PlanCon
 			return nil, err
 		}
 		dbInfoLatest, _ := latestIS.SchemaByName(dbName)
-		if dbInfo.ReadOnly != dbInfoLatest.ReadOnly {
-			return nil, domain.ErrInfoSchemaChanged.GenWithStack("public schema %s read only state has changed", dbInfo.Name.L)
+		if dbInfo == nil || dbInfoLatest == nil || dbInfo.ReadOnly != dbInfoLatest.ReadOnly {
+			return nil, domain.ErrInfoSchemaChanged.GenWithStack("public schema %s read only state has changed", dbName.L)
 		}
 		if !skipLock {
 			sctx.GetSessionVars().GetRelatedTableForMDL().Store(tbl.Meta().ID, domainSchemaVer)
