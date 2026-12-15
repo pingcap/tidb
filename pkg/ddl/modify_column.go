@@ -87,6 +87,7 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		return rollbackModifyColumnJobWithData(jobCtx, tblInfo, job, oldCol, args)
 	}
 
+<<<<<<< HEAD
 	failpoint.Inject("uninitializedOffsetAndState", func(val failpoint.Value) {
 		//nolint:forcetypeassert
 		if val.(bool) {
@@ -96,6 +97,18 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		}
 	})
 
+=======
+	// Reject invalid positions before migrating the allocator used by the
+	// unchanged AUTO_INCREMENT table.
+	if args.NewShardBits != 0 {
+		if err = validatePosition(tblInfo, oldCol, args.Position); err != nil {
+			job.State = model.JobStateCancelled
+			return ver, errors.Trace(err)
+		}
+	}
+
+	// Do some checks for all modify column types.
+>>>>>>> ba7cf6093f5 (ddl: validate column position before auto-random allocator migration (#74075))
 	err = checkAndApplyAutoRandomBits(jobCtx, dbInfo, tblInfo, oldCol, args.Column, args.NewShardBits)
 	if err != nil {
 		job.State = model.JobStateCancelled
