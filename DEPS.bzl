@@ -803,6 +803,20 @@ def go_deps():
         version = "v1.14.3",
     )
     go_repository(
+        name = "com_github_roaringbitmap_roaring",
+        build_file_proto_mode = "disable_global",
+        importpath = "github.com/RoaringBitmap/roaring",
+        sum = "h1:yhEIoH4YezLYT04s1nHehNO64EKFTop/wBhxv2QzDdQ=",
+        version = "v1.9.4",
+    )
+    go_repository(
+        name = "com_github_mschoch_smat",
+        build_file_proto_mode = "disable_global",
+        importpath = "github.com/mschoch/smat",
+        sum = "h1:8imxQsjDm8yFEAVBe7azKmKSgzSkZXDuKkSq9374khM=",
+        version = "v0.2.0",
+    )
+    go_repository(
         name = "com_github_bkielbasa_cyclop",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/bkielbasa/cyclop",
