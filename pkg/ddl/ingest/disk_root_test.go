@@ -15,13 +15,133 @@
 package ingest
 
 import (
+	"context"
+	"math"
+	"path/filepath"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/br/pkg/mock/mocklocal"
+	"github.com/pingcap/tidb/pkg/ingestor/ingestctrl"
+	"github.com/pingcap/tidb/pkg/keyspace"
+	"github.com/pingcap/tidb/pkg/lightning/backend"
+	"github.com/pingcap/tidb/pkg/lightning/backend/kv"
+	"github.com/pingcap/tidb/pkg/lightning/common"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/size"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 )
+
+func TestDiskRootBufferedUsage(t *testing.T) {
+	ctx := context.Background()
+	storeHelper := mocklocal.NewMockStoreHelper(gomock.NewController(t))
+	storeHelper.EXPECT().GetTiKVCodec().Return(keyspace.CodecV1).AnyTimes()
+	cfg := ingestctrl.BackendConfig{
+		LocalStoreDir:           filepath.Join(t.TempDir(), "sorted-kv"),
+		MemTableSize:            1 << 20,
+		LocalWriterMemCacheSize: 1 << 20,
+	}
+	b, err := ingestctrl.NewBackendForTest(ctx, cfg, storeHelper)
+	require.NoError(t, err)
+	t.Cleanup(b.Close)
+	engineID := uuid.New()
+	require.NoError(t, b.OpenEngine(ctx, &backend.EngineConfig{TS: 1}, engineID))
+	t.Cleanup(func() {
+		require.NoError(t, b.CloseEngine(ctx, &backend.EngineConfig{}, engineID))
+	})
+	w, err := b.LocalWriter(ctx, &backend.LocalWriterConfig{}, engineID)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, err := w.Close(ctx)
+		require.NoError(t, err)
+	})
+	for _, key := range []string{"k2", "k1"} {
+		require.NoError(t, w.AppendRows(ctx, nil, kv.MakeRowsFromKvPairs([]common.KvPair{
+			{Key: []byte(key), Val: []byte("value")},
+		})))
+	}
+	_, _, diskSize, memSize := ingestctrl.CheckDiskQuota(b, math.MaxInt64)
+	require.Positive(t, memSize)
+	require.Less(t, memSize, int64(899))
+
+	quota := vardef.DDLDiskQuota.Load()
+	t.Cleanup(func() { vardef.DDLDiskQuota.Store(quota) })
+	vardef.DDLDiskQuota.Store(math.MaxUint64)
+	d := NewDiskRootImpl(cfg.LocalStoreDir).(*diskRootImpl)
+	d.Add(1, &litBackendCtx{backend: b})
+	t.Cleanup(func() { d.Remove(1) })
+	d.UpdateUsage()
+
+	t.Run("filesystem reserves buffered output", func(t *testing.T) {
+		d.capacity, d.used = 1000, 899-uint64(memSize)
+		require.False(t, d.ShouldImport())
+		d.used++
+		require.True(t, d.ShouldImport())
+	})
+	t.Run("quota includes buffered output without filesystem stats", func(t *testing.T) {
+		d.capacity, d.used = 0, 0
+		vardef.DDLDiskQuota.Store(uint64(diskSize + memSize))
+		require.False(t, d.ShouldImport())
+		vardef.DDLDiskQuota.Store(uint64(diskSize + memSize - 1))
+		require.True(t, d.ShouldImport())
+		vardef.DDLDiskQuota.Store(math.MaxUint64)
+		require.False(t, d.ShouldImport())
+	})
+
+	vardef.DDLDiskQuota.Store(math.MaxUint64)
+	require.NoError(t, b.FlushEngine(ctx, engineID))
+	_, _, diskSize, memSize = ingestctrl.CheckDiskQuota(b, math.MaxInt64)
+	require.Greater(t, diskSize, int64(1))
+	require.Zero(t, memSize)
+	for range 2 {
+		d.UpdateUsage()
+		d.capacity, d.used = 1000, 899
+		// Flushed output is already included in filesystem usage.
+		require.False(t, d.ShouldImport())
+	}
+}
+
+type diskUsageTracker struct {
+	diskSize uint64
+	memSize  uint64
+}
+
+func (r diskUsageTracker) GetDiskUsage() (diskSize, memSize uint64) {
+	return r.diskSize, r.memSize
+}
+
+func TestDiskRootAggregatesBufferedUsage(t *testing.T) {
+	quota := vardef.DDLDiskQuota.Load()
+	t.Cleanup(func() { vardef.DDLDiskQuota.Store(quota) })
+	d := NewDiskRootImpl(t.TempDir()).(*diskRootImpl)
+	d.Add(1, diskUsageTracker{diskSize: 100, memSize: 10})
+	t.Cleanup(func() { d.Remove(1) })
+
+	t.Run("two backends", func(t *testing.T) {
+		d.Add(2, diskUsageTracker{diskSize: 200, memSize: 30})
+		t.Cleanup(func() { d.Remove(2) })
+		d.UpdateUsage()
+		d.capacity, d.used = 1000, 859
+		vardef.DDLDiskQuota.Store(340)
+		require.False(t, d.ShouldImport())
+		require.Equal(t, "disk usage: 859/1000, backend usage: 300, estimated buffered output: 40", d.UsageInfo())
+		d.used++
+		require.True(t, d.ShouldImport())
+		d.used--
+		vardef.DDLDiskQuota.Store(339)
+		require.True(t, d.ShouldImport())
+	})
+
+	d.UpdateUsage()
+	d.capacity, d.used = 1000, 860
+	vardef.DDLDiskQuota.Store(110)
+	require.False(t, d.ShouldImport())
+	vardef.DDLDiskQuota.Store(109)
+	require.True(t, d.ShouldImport())
+}
 
 func TestRiskOfDiskFull(t *testing.T) {
 	require.Equal(t, uint64(10), minFreeDiskBytes(100))
