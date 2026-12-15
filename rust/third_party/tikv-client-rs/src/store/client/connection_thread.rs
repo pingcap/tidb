@@ -129,6 +129,7 @@ fn homed_client(identity: &Arc<ConnectionInfo>, home: usize) -> Option<Arc<KvRpc
 pub(super) fn dispatch_connection_read<'a>(
     shared: &'a KvRpcClient,
     request: &'a dyn Request,
+    patch: Option<&'a super::ResourceControlPatch>,
     timeout: Option<Duration>,
     forwarded_host: &'a str,
 ) -> Option<BoxFuture<'a, Result<Box<dyn Any>>>> {
@@ -155,7 +156,7 @@ pub(super) fn dispatch_connection_read<'a>(
     if let Some(client) = homed_client(&identity, home) {
         return Some(Box::pin(async move {
             client
-                .dispatch_uncollapsed(request, Some(timeout), forwarded_host)
+                .dispatch_uncollapsed(request, patch, Some(timeout), forwarded_host)
                 .await
         }));
     }
@@ -165,6 +166,7 @@ pub(super) fn dispatch_connection_read<'a>(
         client
             .dispatch_uncollapsed(
                 request,
+                patch,
                 Some(timeout.saturating_sub(started.elapsed())),
                 forwarded_host,
             )

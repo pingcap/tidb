@@ -548,7 +548,7 @@ impl<Req: KvRequest> Dispatch<Req> {
 
     async fn send_physical(
         &self,
-        mut request: Cow<'_, Req>,
+        request: Cow<'_, Req>,
         mut dispatched_target: Option<&mut Option<String>>,
     ) -> Result<Req::Response> {
         let resource_control = self
@@ -592,6 +592,10 @@ impl<Req: KvRequest> Dispatch<Req> {
         }
         let started_at = Instant::now();
         let stats = tikv_stats(self.request.label());
+        // client-go's resource-control interceptor writes the penalty and
+        // priority into the request it sends; the transport applies them to
+        // the one copy it makes, so the plan's request is not copied here.
+        let mut patch = None;
         let admission_result = match &selected_resource_control {
             Some(selected) => selected
                 .controller
@@ -601,12 +605,14 @@ impl<Req: KvRequest> Dispatch<Req> {
                     if let Some(ru_details) = self.ru_details() {
                         ru_details.update(&result.consumption, result.wait_duration);
                     }
-                    let request = request.to_mut();
-                    request.set_resource_control_penalty(result.penalty);
-                    request.set_resource_control_priority_if_unset(result.priority);
+                    patch = Some(crate::store::ResourceControlPatch {
+                        penalty: result.penalty,
+                        priority: result.priority,
+                    });
                 }),
             None => Ok(()),
         };
+        let patch = patch.as_ref();
         let client = self
             .kv_client
             .as_ref()
@@ -637,8 +643,9 @@ impl<Req: KvRequest> Dispatch<Req> {
                 let started = snapshot_read.and_then(|hook| hook.start(request.as_ref()));
                 let dispatch = crate::trace::with_rpc_send_async(
                     async_first_send,
-                    client.dispatch_with_timeout_and_forwarded_host(
+                    client.dispatch_patched(
                         request.as_ref(),
+                        patch,
                         self.request_timeout,
                         &self.forwarded_host,
                     ),
@@ -670,8 +677,9 @@ impl<Req: KvRequest> Dispatch<Req> {
                         let started = snapshot_read.and_then(|hook| hook.start(request.as_ref()));
                         let dispatch = crate::trace::with_rpc_send_async(
                             async_first_send,
-                            client.dispatch_with_timeout_and_forwarded_host(
+                            client.dispatch_patched(
                                 request.as_ref(),
+                                patch,
                                 self.request_timeout,
                                 &self.forwarded_host,
                             ),
@@ -743,7 +751,12 @@ impl<Req: KvRequest> Dispatch<Req> {
                 .clone()
                 .or_else(crate::traffic::current_network_traffic_details),
         };
-        let request_size = network_collector.on_request(request.as_ref());
+        // The size of what was sent: the request with its patch applied.
+        let request_size = match patch {
+            Some(patch) => network_collector
+                .on_request_with_size(request.as_ref(), Some(request.network_request_size_with_patch(patch))),
+            None => network_collector.on_request(request.as_ref()),
+        };
         if let Ok(response) = &result {
             network_collector.on_response(request.as_ref(), response.as_ref(), request_size);
         }

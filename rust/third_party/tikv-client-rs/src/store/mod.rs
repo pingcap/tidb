@@ -40,7 +40,7 @@ pub(crate) use self::request::{exec_details_v2, exec_details_v2_mut, region_erro
 pub use self::request::{
     get_default_request_origin, set_default_request_origin, BatchCoprocessorStreamRequest,
     BatchCoprocessorStreamResponse, CoprocessorStreamRequest, CoprocessorStreamResponse,
-    MppStreamRequest, MppStreamResponse, ResourceGroupTagger, ResponseExt,
+    MppStreamRequest, MppStreamResponse, ResourceControlPatch, ResourceGroupTagger, ResponseExt,
 };
 use crate::kv::AccessLocationType;
 use crate::locate::StoreHealthStatus;

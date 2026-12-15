@@ -498,11 +498,39 @@ pub trait Request: Any + Sync + Send + 'static {
         0
     }
 
-    /// Source `tikvrpc.Request.GetSize` intentionally covers only this
-    /// historical command subset; other protobuf requests report zero even
-    /// though their wire encoding has a size.
-    fn network_request_size(&self) -> u64 {
-        if matches!(
+    /// [`Self::encoded_request_size`] as the request would encode with
+    /// `patch` applied ([`Self::apply_resource_control_patch`]), computed
+    /// without building that copy.
+    fn encoded_request_size_with_patch(&self, _patch: &ResourceControlPatch) -> u64 {
+        self.encoded_request_size()
+    }
+
+    /// A copy of this request, for a transport that must own one; `None` for
+    /// a request whose resource-control setters do nothing.
+    fn clone_request(&self) -> Option<Box<dyn Request>> {
+        None
+    }
+
+    /// client-go's resource-control interceptor's writes into
+    /// `req.ResourceControlContext`: the penalty, and the priority unless the
+    /// caller set one.
+    fn apply_resource_control_patch(&mut self, patch: &ResourceControlPatch) {
+        self.set_resource_control_penalty(patch.penalty.clone());
+        self.set_resource_control_priority_if_unset(patch.priority);
+    }
+
+    /// [`Self::network_request_size`] with `patch` applied.
+    fn network_request_size_with_patch(&self, patch: &ResourceControlPatch) -> u64 {
+        if self.counts_network_size() {
+            self.encoded_request_size_with_patch(patch)
+        } else {
+            0
+        }
+    }
+
+    /// Whether [`Self::network_request_size`] counts this command.
+    fn counts_network_size(&self) -> bool {
+        matches!(
             self.label(),
             "kv_get"
                 | "kv_batch_get"
@@ -519,7 +547,14 @@ pub trait Request: Any + Sync + Send + 'static {
                 | "kv_flush"
                 | "kv_check_txn_status"
                 | "dispatch_mpp_task"
-        ) {
+        )
+    }
+
+    /// Source `tikvrpc.Request.GetSize` intentionally covers only this
+    /// historical command subset; other protobuf requests report zero even
+    /// though their wire encoding has a size.
+    fn network_request_size(&self) -> u64 {
+        if self.counts_network_size() {
             self.encoded_request_size()
         } else {
             0
@@ -1073,8 +1108,60 @@ macro_rules! impl_request {
             fn encoded_request_size(&self) -> u64 {
                 self.encoded_len() as u64
             }
+
+            fn encoded_request_size_with_patch(&self, patch: &ResourceControlPatch) -> u64 {
+                patched_request_size(self.encoded_len(), self.context.as_ref(), patch)
+            }
+
+            fn clone_request(&self) -> Option<Box<dyn Request>> {
+                Some(Box::new(self.clone()))
+            }
         }
     };
+}
+
+/// client-go's resource-control interceptor's writes into one request:
+/// `ResourceControlContext.Penalty`, and `OverridePriority` unless set.
+#[derive(Clone, Debug, Default)]
+pub struct ResourceControlPatch {
+    pub penalty: Option<crate::proto::resource_manager::Consumption>,
+    pub priority: u64,
+}
+
+/// The encoded size of a request whose `context` (tag 1) is `context`, after
+/// [`Request::apply_resource_control_patch`]: the context and its
+/// `resource_control_context` (tag 28) re-measured with the patched penalty
+/// (tag 2) and priority (tag 3), the rest unchanged.
+fn patched_request_size(
+    encoded_len: usize,
+    context: Option<&kvrpcpb::Context>,
+    patch: &ResourceControlPatch,
+) -> u64 {
+    use prost::encoding::{encoded_len_varint, key_len};
+    use prost::Message;
+    let field = |tag: u32, len: usize| key_len(tag) + encoded_len_varint(len as u64) + len;
+    let context_len = context.map_or(0, Message::encoded_len);
+    let context_field = context.map_or(0, |_| field(1, context_len));
+    let control = context.and_then(|context| context.resource_control_context.as_ref());
+    let control_field = control.map_or(0, |control| field(28, control.encoded_len()));
+    let name_len = control.map_or(0, |control| {
+        if control.resource_group_name.is_empty() {
+            0
+        } else {
+            prost::encoding::string::encoded_len(1, &control.resource_group_name)
+        }
+    });
+    let priority = match control {
+        Some(control) if control.override_priority != 0 => control.override_priority,
+        _ => patch.priority,
+    };
+    let priority_len = if priority == 0 { 0 } else { prost::encoding::uint64::encoded_len(3, &priority) };
+    let penalty_len = patch
+        .penalty
+        .as_ref()
+        .map_or(0, |penalty| prost::encoding::message::encoded_len(2, penalty));
+    let patched_context_len = context_len - control_field + field(28, name_len + penalty_len + priority_len);
+    (encoded_len - context_field + field(1, patched_context_len)) as u64
 }
 
 /// Implements a store-level unary RPC whose protobuf has no `Context`.
@@ -2077,6 +2164,85 @@ impl Request for mpp::DispatchTaskRequest {
 }
 
 #[cfg(test)]
+mod resource_control_patch_tests {
+    use super::{Request, ResourceControlPatch};
+    use crate::proto::{kvrpcpb, resource_manager};
+
+    fn patches() -> Vec<ResourceControlPatch> {
+        vec![
+            ResourceControlPatch::default(),
+            ResourceControlPatch { penalty: None, priority: 8 },
+            ResourceControlPatch {
+                penalty: Some(resource_manager::Consumption { r_r_u: 1.5, write_bytes: 300.0, ..Default::default() }),
+                priority: 16,
+            },
+        ]
+    }
+
+    fn contexts() -> Vec<Option<kvrpcpb::Context>> {
+        vec![
+            None,
+            Some(kvrpcpb::Context { region_id: 7, ..Default::default() }),
+            Some(kvrpcpb::Context {
+                region_id: 7,
+                resource_control_context: Some(kvrpcpb::ResourceControlContext {
+                    resource_group_name: "rg1".to_owned(),
+                    override_priority: 4,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        ]
+    }
+
+    /// The size the network collector charges for a patched send is the
+    /// size of the patched copy the transport sends, without building it.
+    #[test]
+    fn the_patched_size_is_the_patched_copys_size() {
+        for patch in patches() {
+            for context in contexts() {
+                let get = kvrpcpb::GetRequest { context: context.clone(), key: b"key".to_vec(), version: 9, ..Default::default() };
+                let prewrite = kvrpcpb::PrewriteRequest {
+                    context: context.clone(),
+                    mutations: vec![kvrpcpb::Mutation { key: b"k".to_vec(), value: vec![1; 300], ..Default::default() }],
+                    primary_lock: b"k".to_vec(),
+                    ..Default::default()
+                };
+                let commit = kvrpcpb::CommitRequest { context, keys: vec![b"k".to_vec()], ..Default::default() };
+                let requests: [&dyn Request; 3] = [&get, &prewrite, &commit];
+                for request in requests {
+                    let mut patched = request.clone_request().expect("a context-bearing request copies");
+                    patched.apply_resource_control_patch(&patch);
+                    assert_eq!(
+                        request.network_request_size_with_patch(&patch),
+                        patched.network_request_size(),
+                        "{} with {patch:?}",
+                        request.label()
+                    );
+                }
+            }
+        }
+    }
+
+    /// The batch transport's copy carries the patch; the plan's request is
+    /// left as it was.
+    #[test]
+    fn the_batch_copy_carries_the_patch() {
+        let get = kvrpcpb::GetRequest { key: b"key".to_vec(), ..Default::default() };
+        let patch = &patches()[2];
+        let Some(crate::store::BatchCommandRequest::Get(sent)) =
+            crate::store::BatchCommandRequest::from_store_request(&get, Some(patch))
+        else {
+            panic!("a get batches");
+        };
+        let control = sent.context.and_then(|context| context.resource_control_context).expect("patched");
+        assert_eq!(control.override_priority, 16);
+        assert_eq!(control.penalty.map(|penalty| penalty.r_r_u), Some(1.5));
+        assert!(get.context.is_none());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2463,7 +2629,7 @@ mod tests {
         }
 
         let get = kvrpcpb::GetRequest::default();
-        let batch = crate::store::BatchCommandRequest::from_store_request(&get)
+        let batch = crate::store::BatchCommandRequest::from_store_request(&get, None)
             .expect("Get is source-batchable")
             .into_proto();
         assert!(matches!(
@@ -2543,7 +2709,7 @@ mod tests {
                 }),
                 ..Default::default()
             }));
-            let Some(batch) = crate::store::BatchCommandRequest::from_store_request(&*request)
+            let Some(batch) = crate::store::BatchCommandRequest::from_store_request(&*request, None)
             else {
                 continue;
             };
