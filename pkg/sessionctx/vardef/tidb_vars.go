@@ -1981,7 +1981,7 @@ const (
 	DefTiFlashPreAggMode                              = ForcePreAggStr
 	DefTiDBEnableLazyCursorFetch                      = false
 	DefOptEnableProjectionPushDown                    = true
-	DefTiDBEnableSharedLockPromotion                  = false
+	DefTiDBEnableSharedLockPromotion                  = true
 	DefTiDBEnableSharedLockUpgrade                    = false
 	DefTiDBTSOClientRPCMode                           = TSOClientRPCModeDefault
 	DefTiDBCircuitBreakerPDMetaErrorRateRatio         = 0.0
