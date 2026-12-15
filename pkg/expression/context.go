@@ -125,7 +125,6 @@ func cloneIfShared(ctx EvalContext, expr Expression) Expression {
 		cloned := sf.CloneWithArgs(sf.GetArgs()).(*ScalarFunction)
 		cloned.RetType = sf.RetType.Clone()
 		cloned.Function.setRetTp(cloned.RetType)
-		cloned.SetExplicitCharset(sf.IsExplicitCharset())
 		return cloned
 	}
 	cloned := expr.Clone()

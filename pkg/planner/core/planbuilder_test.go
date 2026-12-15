@@ -691,6 +691,8 @@ func TestOnDuplicateExprMemoBuildKeyKeepsSemantics(t *testing.T) {
 		{"truth negation", "c1 is true", "c1 is not true"},
 		{"in negation", "c1 in (1, 2)", "c1 not in (1, 2)"},
 		{"like negation", "c1 like 'a%'", "c1 not like 'a%'"},
+		{"explicit backslash", `c1 like 'a%' escape '\\'`, `c1 like 'a%'`},
+		{"nested explicit backslash", `if(c1 ilike 'a%' escape '\\', 1, 0)`, `if(c1 ilike 'a%', 1, 0)`},
 		{"like kind", "c1 like 'a%'", "c1 ilike 'a%'"},
 		{"like escape", "c1 like 'a%' escape '!'", "c1 like 'a%' escape '~'"},
 		{"regexp negation", "c1 regexp 'a'", "c1 not regexp 'a'"},
@@ -736,6 +738,30 @@ func TestOnDuplicateExprMemoBuildKeyRejectsUnsupportedNodes(t *testing.T) {
 			})
 		})
 	}
+
+	t.Run("oversized keys", func(t *testing.T) {
+		build := func(sql string) (string, bool) {
+			stmt, err := parser.New().ParseOneStmt("select "+sql, "", "")
+			require.NoError(t, err)
+			expr := stmt.(*ast.SelectStmt).Fields.Fields[0].Expr
+			memo.resetPerAssignmentState()
+			memo.prepareAssignment(expr)
+			return memo.buildKey(expr)
+		}
+		// Reject large literals and their ancestors before restoring any text.
+		_, ok := build("abs(length('" + strings.Repeat("x", maxOnDuplicateExprKeyBytes+1) + "'))")
+		require.False(t, ok)
+		require.Empty(t, memo.keyableNodes)
+
+		// A wide expression can exceed the limit even when all literals are small.
+		key, ok := build("concat(" + strings.Repeat("'abc',", maxOnDuplicateExprKeyBytes/4) + "'xyz')")
+		require.False(t, ok)
+		require.Empty(t, key)
+		require.LessOrEqual(t, memo.keyBuilder.buf.Len(), maxOnDuplicateExprKeyBytes)
+		key, ok = build("abs(c1)")
+		require.True(t, ok)
+		require.Equal(t, "ABS(`c1`)", key)
+	})
 
 	// A literal that cannot be restored must also prevent caching its parent.
 	stmt, err := parser.New().ParseOneStmt("select c1 + 1", "", "")

@@ -239,6 +239,31 @@ func (b *baseInSig) cloneFrom(from *baseInSig) {
 	b.leafOnlyAtBuild = from.leafOnlyAtBuild
 }
 
+// cloneWithInArgs reports whether the clone can share the precomputed IN set.
+// Resolving column indices may replace dynamic arguments, which are evaluated
+// by position. If a precomputed argument changed, leave the lookup metadata
+// empty so both scalar and vectorized evaluation scan the new list.
+func (b *baseInSig) cloneWithInArgs(from *baseInSig, args []Expression) bool {
+	b.baseBuiltinFunc.cloneFromWithArgs(&from.baseBuiltinFunc, args)
+	if len(args) != len(from.args) {
+		return false
+	}
+	dynamic := from.nonConstArgsIdx
+	for i := 1; i < len(args); i++ {
+		if len(dynamic) > 0 && dynamic[0] == i {
+			dynamic = dynamic[1:]
+			continue
+		}
+		if args[i] != from.args[i] {
+			return false
+		}
+	}
+	b.nonConstArgsIdx = slices.Clone(from.nonConstArgsIdx)
+	b.hasNull = from.hasNull
+	b.leafOnlyAtBuild = from.leafOnlyAtBuild
+	return true
+}
+
 // builtinInIntSig see https://dev.mysql.com/doc/refman/5.7/en/comparison-operators.html#function_in
 type builtinInIntSig struct {
 	baseInSig

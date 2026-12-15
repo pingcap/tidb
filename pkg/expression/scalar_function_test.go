@@ -436,6 +436,51 @@ func TestScalarFunctionCloneWithArgs(t *testing.T) {
 	different := sf.CloneWithArgs([]Expression{differentArg, b.Clone()}).(*ScalarFunction)
 	require.NotEqual(t, sf.HashCode(), different.HashCode())
 
+	t.Run("explicit charset", func(t *testing.T) {
+		ctx := createContext(t)
+		tp := types.NewFieldType(mysql.TypeVarString)
+		tp.SetCharset("utf8mb4")
+		tp.SetCollate("utf8mb4_bin")
+		cast, err := BuildCastFunctionWithCheck(ctx, a, tp, false, true)
+		require.NoError(t, err)
+		original := cast.(*ScalarFunction)
+		require.True(t, original.IsExplicitCharset())
+		require.True(t, original.CloneWithArgs(original.GetArgs()).IsExplicitCharset())
+	})
+
+	t.Run("IN replacement", func(t *testing.T) {
+		ctx := createContext(t)
+		in, err := NewFunctionBase(ctx, ast.In, types.NewFieldType(mysql.TypeLonglong), NewOne(), NewOne(), NewNull())
+		require.NoError(t, err)
+		original := in.(*ScalarFunction)
+		cloned := original.CloneWithArgs([]Expression{NewOne(), NewZero(), NewZero()})
+		value, isNull, err := cloned.EvalInt(ctx.GetEvalCtx(), chunk.Row{})
+		require.NoError(t, err)
+		require.False(t, isNull)
+		require.Zero(t, value)
+
+		input := chunk.NewChunkWithCapacity(nil, 1)
+		input.SetNumVirtualRows(1)
+		result := chunk.NewColumn(types.NewFieldType(mysql.TypeLonglong), 1)
+		require.True(t, cloned.Vectorized())
+		require.NoError(t, cloned.VecEvalInt(ctx.GetEvalCtx(), input, result))
+		require.False(t, result.IsNull(0))
+		require.Zero(t, result.GetInt64(0))
+
+		// Resolving a column index leaves the precomputed list intact.
+		col := &Column{UniqueID: 1, RetType: types.NewFieldType(mysql.TypeLonglong)}
+		in, err = NewFunctionBase(ctx, ast.In, types.NewFieldType(mysql.TypeLonglong), NewOne(), col, NewOne())
+		require.NoError(t, err)
+		original = in.(*ScalarFunction)
+		resolved := col.Clone().(*Column)
+		resolved.Index = 1
+		args := original.GetArgs()
+		cloned = original.CloneWithArgs([]Expression{args[0], resolved, args[2]})
+		sig := cloned.(*ScalarFunction).Function.(*builtinInIntSig)
+		require.NotEmpty(t, sig.hashSet)
+		require.Equal(t, []int{1}, sig.nonConstArgsIdx)
+	})
+
 	t.Run("IN list metadata", func(t *testing.T) {
 		ctx := createContext(t)
 		for _, tp := range []byte{mysql.TypeLonglong, mysql.TypeDouble, mysql.TypeNewDecimal,

@@ -473,8 +473,8 @@ type onDuplicateMemoFrame struct {
 type onDuplicateExprDepthFrame struct {
 	// maxChildDepth tracks the largest child expression depth while walking bottom-up.
 	maxChildDepth int
-	// hasUnreusableFunction tracks functions that must not be reused even if folding removes them.
-	hasUnreusableFunction bool
+	// An ineligible child also prevents restoring a key for any ancestor.
+	unreusable bool
 }
 
 func newOnDuplicateExprMemo() *onDuplicateExprMemo {
@@ -514,7 +514,12 @@ func (p *onDuplicateExprReusePreparer) Leave(in ast.Node) (ast.Node, bool) {
 	p.memo.depthFrames = p.memo.depthFrames[:len(p.memo.depthFrames)-1]
 	if call, ok := in.(*ast.FuncCallExpr); ok && (call.Schema.L != "" ||
 		!expression.IsFunctionSafeToReuse(call.FnName.L) || !isOnDuplicateFuncCallSafeToRestore(call)) {
-		frame.hasUnreusableFunction = true
+		frame.unreusable = true
+	}
+
+	// Reject large literals before Restore allocates an escaped copy at each level.
+	if value, ok := in.(*driver.ValueExpr); ok && len(value.GetBytes()) > maxOnDuplicateExprKeyBytes {
+		frame.unreusable = true
 	}
 
 	depth := frame.maxChildDepth
@@ -524,7 +529,7 @@ func (p *onDuplicateExprReusePreparer) Leave(in ast.Node) (ast.Node, bool) {
 	if depth > maxOnDuplicateExprReuseKeyDepth+1 {
 		depth = maxOnDuplicateExprReuseKeyDepth + 1
 	}
-	if !frame.hasUnreusableFunction && depth <= maxOnDuplicateExprReuseKeyDepth && isOnDuplicateFunctionLikeExprNode(in) {
+	if !frame.unreusable && depth <= maxOnDuplicateExprReuseKeyDepth && isOnDuplicateFunctionLikeExprNode(in) {
 		p.memo.keyableNodes[in] = struct{}{}
 	}
 	if len(p.memo.depthFrames) > 0 {
@@ -532,7 +537,7 @@ func (p *onDuplicateExprReusePreparer) Leave(in ast.Node) (ast.Node, bool) {
 		if depth > parentFrame.maxChildDepth {
 			parentFrame.maxChildDepth = depth
 		}
-		parentFrame.hasUnreusableFunction = parentFrame.hasUnreusableFunction || frame.hasUnreusableFunction
+		parentFrame.unreusable = parentFrame.unreusable || frame.unreusable
 	}
 	return in, true
 }

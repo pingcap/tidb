@@ -179,6 +179,22 @@ func TestInsertSelectOnDuplicateUpdateExpressionReuseKeepsSchemaName(t *testing.
 }
 
 func TestInsertOnDuplicateUpdateExpressionReuse(t *testing.T) {
+	t.Run("ExplicitEscape", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+		tk.MustExec("use test")
+		tk.MustExec("set sql_mode = 'NO_BACKSLASH_ESCAPES'")
+		tk.MustExec("set tidb_enable_no_backslash_escapes_in_like = on")
+		tk.MustExec("create table t_escape(id int primary key, c varchar(5), a int, b int, d int, e int, f int, g int)")
+		for _, reuse := range []string{"off", "on"} {
+			tk.MustExec("set tidb_enable_on_duplicate_expression_reuse = " + reuse)
+			tk.MustExec("replace into t_escape(id,c) values (1,'x%')")
+			tk.MustExec(`insert into t_escape(id) values (1) on duplicate key update
+				a = c like 'x\%', b = c like 'x\%' escape '\',
+				d = if(c like 'x\%', 1, 0), e = if(c like 'x\%' escape '\', 1, 0),
+				f = c ilike 'x\%', g = c ilike 'x\%' escape '\'`)
+			tk.MustQuery("select a,b,d,e,f,g from t_escape").Check(testkit.Rows("0 1 0 1 0 1"))
+		}
+	})
 	t.Run("PreservesSharedExpressions", testInsertOnDuplicateUpdateExpressionReusePreservesSharedExpressions)
 	t.Run("LiteralTypes", testInsertOnDuplicateUpdateExpressionReuseLiteralTypes)
 	t.Run("PreservesCastTypes", testInsertOnDuplicateUpdateExpressionReusePreservesCastTypes)

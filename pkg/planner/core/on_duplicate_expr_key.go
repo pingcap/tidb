@@ -16,29 +16,53 @@ package core
 
 import (
 	"bytes"
+	"io"
 
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/format"
 )
+
+// Each keyable ancestor stores its own restored text. Skip large keys to
+// bound the cost of retaining repeated literals during planning.
+const maxOnDuplicateExprKeyBytes = 4 << 10
 
 // onDuplicateExprKeyBuilder builds normalized expression text without erasing
 // literal syntax differences. Its keys are valid within one statement, where
 // session charset and collation are fixed.
 type onDuplicateExprKeyBuilder struct {
 	buf        bytes.Buffer
+	overflow   bool
 	restoreCtx format.RestoreCtx
 }
 
 func (b *onDuplicateExprKeyBuilder) build(node ast.Node) (string, bool) {
 	b.buf.Reset()
+	b.overflow = false
 	b.restoreCtx = format.RestoreCtx{
 		Flags: format.DefaultRestoreFlags | format.RestoreSpacesAroundBinaryOperation | format.RestoreForExpressionKey,
-		In:    &b.buf,
+		In:    b,
 	}
-	if err := node.Restore(&b.restoreCtx); err != nil {
+	if err := node.Restore(&b.restoreCtx); err != nil || b.overflow {
 		return "", false
 	}
 	return b.buf.String(), true
+}
+
+// RestoreCtx ignores write errors, so remember overflow and never use a truncated key.
+func (b *onDuplicateExprKeyBuilder) Write(p []byte) (int, error) {
+	if b.overflow || len(p) > maxOnDuplicateExprKeyBytes-b.buf.Len() {
+		b.overflow = true
+		return 0, io.ErrShortWrite
+	}
+	return b.buf.Write(p)
+}
+
+func (b *onDuplicateExprKeyBuilder) WriteString(s string) (int, error) {
+	if b.overflow || len(s) > maxOnDuplicateExprKeyBytes-b.buf.Len() {
+		b.overflow = true
+		return 0, io.ErrShortWrite
+	}
+	return b.buf.WriteString(s)
 }
 
 // isOnDuplicateFuncCallSafeToRestore checks the argument shapes assumed by
