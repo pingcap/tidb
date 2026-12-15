@@ -8247,14 +8247,16 @@ pub(crate) fn execute_dml_source(
 /// `visit` receives the catalog the write mutates. The source executor owns
 /// what it read from the catalog while it was built, so the catalog is free
 /// again for the rows' writes.
+/// The caller prepared the write statement's DML root, which prepares this
+/// source with it (Go's one `buildExecutor` per statement); the source is
+/// only read here.
 pub(crate) fn execute_dml_source_writing(
-    physical: &mut PhysicalPlan,
+    physical: &PhysicalPlan,
     catalog: &mut SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
     dml: &DmlExec,
     visit: impl FnMut(&mut SessionExtendedInfoSchema, Vec<tidb_datatype::Datum>) -> Result<(), DriverError>,
 ) -> Result<(), DriverError> {
-    prepare_execution_plan(physical, catalog, ctx)?;
     let mut state = BuildState::default();
     let root = build_with_state(physical, catalog, ctx, &mut state)?;
     crate::notify_before_executor_first_run(ctx)?;

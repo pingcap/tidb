@@ -389,7 +389,7 @@ pub(crate) fn run_fk_cascade(
                 catalog,
                 &current_db,
                 ctx,
-                root.select_plan.as_deref_mut(),
+                root.select_plan.as_deref(),
                 Some(root.update_expressions.as_slice()),
                 root.fast_update_list,
                 root.fk_triggers.as_slice(),
@@ -2784,19 +2784,78 @@ pub fn run_update_stmt_with_physical(
         Some(_) => None,
         None => Some(compile_update_plan(update, catalog, current_db, ctx)?),
     };
-    let mut physical_plan = physical_plan.or(fresh.as_mut());
-    if let Some(plan) = physical_plan.as_deref_mut() {
-        mark_dml_point_source_lock(plan, ctx.pessimistic_transaction());
-        super::physical_builder::prepare_execution_plan(plan, catalog, ctx)?;
-        crate::isolation_advise::advise_optimize_with_plan(ctx, plan, false);
-        crate::explain::publish_physical_process_info(ctx, plan, catalog)?;
-    }
-    crate::isolation_advise::update_for_update_ts(ctx, catalog)?;
-    // Go `runStmt` -> `handleNoDelayExecutor` -> the DML executor's `Next`.
-    let _execution = super::begin_dml_execution("*executor.UpdateExec.Next");
-    let Some(plan) = physical_plan else {
+    let Some(plan) = physical_plan.or(fresh.as_mut()) else {
         return Err(DriverError::unsupported("UPDATE execution has no physical plan"));
     };
+    prepare_update_plan(plan, catalog, ctx)?;
+    crate::explain::publish_physical_process_info(ctx, plan, catalog)?;
+    let (written, _execution) = run_prepared_update(update, catalog, current_db, ctx, plan)?;
+    let tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(root) = plan else {
+        unreachable!("run_prepared_update checked the DML root");
+    };
+    finish_update(written, &mut root.fk_triggers, root.plan_id, catalog, ctx)
+}
+
+/// [`run_update_stmt_with_physical`] over the plan cache's shared plan: the
+/// process list keeps a reference to the prepared plan (Go's plan pointer),
+/// as a cached SELECT's does, instead of a copy per statement. The plan is
+/// made unique once to prepare it, then only read; a foreign-key cascade,
+/// which records its built cascades on the plan, makes it unique again.
+///
+/// # Errors
+///
+/// As [`run_update_stmt_with_physical`].
+pub fn run_update_stmt_with_shared_physical(
+    update: &tidb_ast::UpdateStmt,
+    catalog: &mut SessionExtendedInfoSchema,
+    current_db: &str,
+    ctx: &crate::StmtContext,
+    plan: &mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
+) -> Result<u64, DriverError> {
+    prepare_update_plan(
+        tidb_planner_core_operator_physicalop::PhysicalPlan::make_unique(plan),
+        catalog,
+        ctx,
+    )?;
+    crate::explain::publish_shared_physical_process_info(ctx, plan, catalog)?;
+    let (written, _execution) = run_prepared_update(update, catalog, current_db, ctx, plan)?;
+    if !written.fk.has_work() {
+        set_update_message(ctx, written.matched);
+        return Ok(ctx.affected_rows());
+    }
+    let tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(root) =
+        tidb_planner_core_operator_physicalop::PhysicalPlan::make_unique(plan)
+    else {
+        unreachable!("run_prepared_update checked the DML root");
+    };
+    finish_update(written, &mut root.fk_triggers, root.plan_id, catalog, ctx)
+}
+
+/// Go `ExecStmt.buildExecutor`'s preparation of an UPDATE plan.
+fn prepare_update_plan(
+    plan: &mut tidb_planner_core_operator_physicalop::PhysicalPlan,
+    catalog: &SessionExtendedInfoSchema,
+    ctx: &crate::StmtContext,
+) -> Result<(), DriverError> {
+    mark_dml_point_source_lock(plan, ctx.pessimistic_transaction());
+    super::physical_builder::prepare_execution_plan(plan, catalog, ctx)?;
+    crate::isolation_advise::advise_optimize_with_plan(ctx, plan, false);
+    Ok(())
+}
+
+/// Go `handleNoDelayExecutor` over a prepared UPDATE plan, which it only
+/// reads; returns the rows written and the execution's regions, which stay
+/// open through the foreign-key cascades.
+fn run_prepared_update(
+    update: &tidb_ast::UpdateStmt,
+    catalog: &mut SessionExtendedInfoSchema,
+    current_db: &str,
+    ctx: &crate::StmtContext,
+    plan: &tidb_planner_core_operator_physicalop::PhysicalPlan,
+) -> Result<(UpdateWritten, super::DmlExecutionRegions), DriverError> {
+    crate::isolation_advise::update_for_update_ts(ctx, catalog)?;
+    // Go `runStmt` -> `handleNoDelayExecutor` -> the DML executor's `Next`.
+    let execution = super::begin_dml_execution("*executor.UpdateExec.Next");
     let dml = super::physical_builder::DmlExec::new_update(plan, ctx);
     let tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(root) = plan else {
         return Err(DriverError::unsupported(
@@ -2814,26 +2873,31 @@ pub fn run_update_stmt_with_physical(
         catalog,
         current_db,
         ctx,
-        root.select_plan.as_deref_mut(),
+        root.select_plan.as_deref(),
         Some(root.update_expressions.as_slice()),
         root.fast_update_list,
         root.fk_triggers.as_slice(),
         (root.update_tables.as_slice(), root.update_assigns.as_slice()),
         &dml,
     )?;
-    crate::foreign_key::handle_stmt_foreign_key_trigger(
-        written.fk,
-        &mut root.fk_triggers,
-        root.plan_id,
-        catalog,
-        ctx,
-    )?;
+    Ok((written, execution))
+}
+
+/// The UPDATE's foreign-key cascades and its message (Go
+/// `handleForeignKeyTrigger`, then `UpdateExec.setMessage` from `Close`).
+fn finish_update(
+    written: UpdateWritten,
+    fk_triggers: &mut [FkTriggerNode],
+    plan_id: i32,
+    catalog: &mut SessionExtendedInfoSchema,
+    ctx: &crate::StmtContext,
+) -> Result<u64, DriverError> {
+    crate::foreign_key::handle_stmt_foreign_key_trigger(written.fk, fk_triggers, plan_id, catalog, ctx)?;
     set_update_message(ctx, written.matched);
     // Go reads `StmtCtx.AffectedRows` once the statement, its foreign-key
     // cascades included, has run.
     Ok(ctx.affected_rows())
 }
-
 
 pub use tidb_planner::point_get_plan::{handed_point_plan, PointPlanKind, PointPlanVal};
 
@@ -2964,7 +3028,7 @@ fn run_update_with_physical(
     catalog: &mut SessionExtendedInfoSchema,
     current_db: &str,
     ctx: &crate::StmtContext,
-    mut physical_source: Option<&mut tidb_planner_core_operator_physicalop::PhysicalPlan>,
+    physical_source: Option<&tidb_planner_core_operator_physicalop::PhysicalPlan>,
     planned_update_expressions: Option<&[Option<Expression>]>,
     fast_update_list: bool,
     fk_triggers: &[FkTriggerNode],
@@ -3131,7 +3195,6 @@ fn run_update_with_physical(
         _ => None,
     };
     let physical = physical_source
-        .as_deref_mut()
         .ok_or_else(|| DriverError::unsupported("UPDATE has no retained physical child"))?;
     let mut matched = 0u64;
     let mut rewrites = Vec::new();
@@ -3829,7 +3892,7 @@ impl PhysicalWriteShape {
 /// Only an assignment that reads the catalog needs this; every other write
 /// applies each row as the source delivers it ([`stream_physical_write_rows`]).
 fn execute_physical_write_rows(
-    physical: &mut tidb_planner_core_operator_physicalop::PhysicalPlan,
+    physical: &tidb_planner_core_operator_physicalop::PhysicalPlan,
     catalog: &mut SessionExtendedInfoSchema,
     database: &str,
     name: &str,
@@ -3874,7 +3937,7 @@ pub(crate) fn record_write_cpu_work_in(
 }
 
 fn stream_physical_write_rows(
-    physical: &mut tidb_planner_core_operator_physicalop::PhysicalPlan,
+    physical: &tidb_planner_core_operator_physicalop::PhysicalPlan,
     catalog: &mut SessionExtendedInfoSchema,
     database: &str,
     name: &str,

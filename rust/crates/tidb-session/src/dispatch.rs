@@ -297,13 +297,13 @@ fn compiles_to_dml_plan(stmt: &Stmt) -> bool {
 }
 
 fn cached_dml_plan<'a>(
-    plan: Option<&'a mut tidb_planner_core_operator_physicalop::PhysicalPlan>,
+    plan: Option<&'a mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
     operator: &str,
-) -> Result<Option<&'a mut tidb_planner_core_operator_physicalop::PhysicalPlan>, DriverError> {
+) -> Result<Option<&'a mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>, DriverError> {
     let Some(plan) = plan else {
         return Ok(None);
     };
-    let tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(dml) = &*plan else {
+    let tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(dml) = &**plan else {
         return Err(DriverError::unsupported(
             "prepared DML execution received a non-DML physical root",
         ));
@@ -1143,7 +1143,7 @@ impl Session {
                     sql,
                     statement.clone(),
                     Some(privilege_requests),
-                    tidb_planner_core_operator_physicalop::PhysicalPlan::make_unique(physical),
+                    physical,
                 )?;
                 if let (StmtOutput::Affected(count), tidb_ast::Stmt::Dml(dml)) =
                     (&output, statement)
@@ -1583,7 +1583,7 @@ impl Session {
         sql: &str,
         stmt: Stmt,
         prepared: Option<&[tidb_executor::table_privilege::TablePrivilegeRequest]>,
-        physical: &mut tidb_planner_core_operator_physicalop::PhysicalPlan,
+        physical: &mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
     ) -> Result<StmtOutput, DriverError> {
         self.execute_parsed_statement_with_optional_physical_plan(
             sql,
@@ -1600,7 +1600,7 @@ impl Session {
         stmt: Stmt,
         prepared: Option<&[tidb_executor::table_privilege::TablePrivilegeRequest]>,
         select_plan: Option<RetainedSelectPlan<'_>>,
-        dml_plan: Option<&mut tidb_planner_core_operator_physicalop::PhysicalPlan>,
+        dml_plan: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
     ) -> Result<StmtOutput, DriverError> {
         self.prepare_parsed_statement_with_optional_physical_plan(
             sql,
@@ -1636,7 +1636,7 @@ impl Session {
         stmt: Stmt,
         prepared: Option<&[tidb_executor::table_privilege::TablePrivilegeRequest]>,
         select_plan: Option<RetainedSelectPlan<'_>>,
-        dml_plan: Option<&mut tidb_planner_core_operator_physicalop::PhysicalPlan>,
+        dml_plan: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
     ) -> Result<PendingExecution, DriverError> {
         // Go charges `SessionExecuteCompileDuration` for every statement whose
         // compile succeeds (`session.go:2624`); a failed compile returns
@@ -1709,7 +1709,7 @@ impl Session {
         mut stmt: Stmt,
         prepared: Option<&[tidb_executor::table_privilege::TablePrivilegeRequest]>,
         select_plan: Option<RetainedSelectPlan<'_>>,
-        dml_plan: Option<&mut tidb_planner_core_operator_physicalop::PhysicalPlan>,
+        dml_plan: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
     ) -> Result<PendingExecution, DriverError> {
         // A statement locks nothing until its preprocessing decides it does
         // (`record_mdl_related_tables`).
@@ -2226,7 +2226,7 @@ impl Session {
         stmt: Stmt,
         prepared: Option<&[tidb_executor::table_privilege::TablePrivilegeRequest]>,
         select_plan: Option<RetainedSelectPlan<'_>>,
-        dml_plan: Option<&mut tidb_planner_core_operator_physicalop::PhysicalPlan>,
+        dml_plan: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
     ) -> Result<PendingExecution, DriverError> {
         // The paths are recorded as the statement starts; their schema checks
         // run once the statement set up its transaction context (a stale
@@ -2302,7 +2302,7 @@ impl Session {
         mut stmt: Stmt,
         prepared: Option<&[tidb_executor::table_privilege::TablePrivilegeRequest]>,
         mut select_plan: Option<RetainedSelectPlan<'_>>,
-        dml_plan: Option<&mut tidb_planner_core_operator_physicalop::PhysicalPlan>,
+        dml_plan: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
     ) -> Result<PendingExecution, DriverError> {
         // Where the statement's warnings begin: what a pessimistic retry
         // truncates back to (Go `StatementContext.ResetForRetry`), the parser's
@@ -2645,7 +2645,8 @@ impl Session {
                 }
                 match &**dml {
                     DmlStmt::Insert(insert) => {
-                        let mut physical_plan = cached_dml_plan(dml_plan, "Insert")?;
+                        let mut physical_plan = cached_dml_plan(dml_plan, "Insert")?
+                            .map(tidb_planner_core_operator_physicalop::PhysicalPlan::make_unique);
                         let current_db = self.vars.current_db.clone();
                         let ctx = self.reset_insert_stmt_ctx(insert, &stmt);
                         let ctx = self.with_plan_privilege_check(ctx, &stmt)?;
@@ -2710,30 +2711,44 @@ impl Session {
                                         // Bound AST, not SQL text: the text still
                                         // carries the markers the binary protocol
                                         // already replaced. See the INSERT arm.
-                                        Ok(StmtOutput::Affected(
-                                            tidb_executor::run_update_stmt_with_physical(
+                                        Ok(StmtOutput::Affected(match physical_plan.as_deref_mut() {
+                                            Some(plan) => tidb_executor::run_update_stmt_with_shared_physical(
                                                 update,
                                                 catalog,
                                                 &current_db,
                                                 &ctx,
-                                                physical_plan.as_deref_mut(),
+                                                plan,
                                             )?,
-                                        ))
+                                            None => tidb_executor::run_update_stmt_with_physical(
+                                                update,
+                                                catalog,
+                                                &current_db,
+                                                &ctx,
+                                                None,
+                                            )?,
+                                        }))
                                     })
                                 })
                             }
                             tidb_ast::UpdateKind::Multi { .. } => {
                                 self.retrieving_memory_tables(&ctx, |session| {
                                     session.with_staged_catalog(|catalog| {
-                                        Ok(StmtOutput::Affected(
-                                            tidb_executor::run_update_stmt_with_physical(
+                                        Ok(StmtOutput::Affected(match physical_plan.as_deref_mut() {
+                                            Some(plan) => tidb_executor::run_update_stmt_with_shared_physical(
                                                 update,
                                                 catalog,
                                                 &current_db,
                                                 &ctx,
-                                                physical_plan.as_deref_mut(),
+                                                plan,
                                             )?,
-                                        ))
+                                            None => tidb_executor::run_update_stmt_with_physical(
+                                                update,
+                                                catalog,
+                                                &current_db,
+                                                &ctx,
+                                                None,
+                                            )?,
+                                        }))
                                     })
                                 })
                             }
@@ -2743,7 +2758,8 @@ impl Session {
                         output
                     }
                     DmlStmt::Delete(delete) => {
-                        let physical_plan = cached_dml_plan(dml_plan, "Delete")?;
+                        let physical_plan = cached_dml_plan(dml_plan, "Delete")?
+                            .map(tidb_planner_core_operator_physicalop::PhysicalPlan::make_unique);
                         let current_db = self.vars.current_db.clone();
                         let ctx = self.reset_delete_stmt_ctx(delete, &stmt);
                         let ctx = self.with_plan_privilege_check(ctx, &stmt)?;

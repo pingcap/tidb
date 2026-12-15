@@ -141,6 +141,12 @@ impl WithForeignKeyTrigger {
                 .any(|cascade| targets(&cascade.plan, database, table))
     }
 
+    /// Whether the statement left checks or cascades to run
+    /// ([`handle_stmt_foreign_key_trigger`] does nothing otherwise).
+    pub(crate) fn has_work(&self) -> bool {
+        !self.fk_checks.is_empty() || !self.fk_cascades.is_empty()
+    }
+
     /// Go `WithForeignKeyTrigger.HasFKCascades`.
     pub(crate) fn has_fk_cascades(&self) -> bool {
         !self.fk_cascades.is_empty()

@@ -6429,6 +6429,13 @@ impl PhysicalPlan {
     /// A cached plan is rebuilt in place for each execution while the process
     /// list keeps the previous execution's tree only if someone still reads
     /// it (Go shares the plan pointer).
+    /// How many plan trees [`Self::deep_clone`] has copied in this process
+    /// (a statement path that shares its plan copies none).
+    #[must_use]
+    pub fn deep_clone_count() -> u64 {
+        DEEP_CLONES.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn make_unique(plan: &mut std::sync::Arc<Self>) -> &mut Self {
         if std::sync::Arc::get_mut(plan).is_none() {
             *plan = std::sync::Arc::new(plan.deep_clone());
@@ -6442,6 +6449,7 @@ impl PhysicalPlan {
     /// depth is not known to be small.
     #[must_use]
     pub fn deep_clone(&self) -> Self {
+        DEEP_CLONES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         enum Step<'a> {
             Enter(&'a PhysicalPlan),
             Exit(&'a PhysicalPlan),
@@ -6842,3 +6850,5 @@ pub fn rebind_apply_worker_expressions(
         });
     }
 }
+
+static DEEP_CLONES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
