@@ -4575,6 +4575,7 @@ func checkExchangePartitionRecordValidation(
 	pschemaName, nschemaName, partitionName string,
 ) error {
 	verifyFunc := func(sql string, params ...any) error {
+		failpoint.InjectCall("beforeExchangePartitionValidationQuery")
 		sctx, err := w.sessPool.Get()
 		if err != nil {
 			return errors.Trace(err)
@@ -4614,7 +4615,7 @@ func checkExchangePartitionRecordValidation(
 		WritableConstraint() []*table.Constraint
 	}
 
-	pt := ptbl.Meta()
+	pt, nt := ptbl.Meta(), ntbl.Meta()
 	index, _, err := getPartitionDef(pt, partitionName)
 	if err != nil {
 		return errors.Trace(err)
@@ -4622,7 +4623,7 @@ func checkExchangePartitionRecordValidation(
 
 	var buf strings.Builder
 	buf.WriteString("select 1 from %n.%n where ")
-	paramList := []any{nschemaName, ntbl.Meta().Name.L}
+	paramList := []any{nschemaName, nt.Name.L}
 	checkNt := true
 
 	pi := pt.Partition
@@ -4652,17 +4653,26 @@ func checkExchangePartitionRecordValidation(
 			return errors.New("missing HASH partition expression during exchange validation")
 		}
 		col, ok := hashTable.PartitionExpr().Expr.(*expression.Column)
-		if ok && col.RetType.GetType() == mysql.TypeBit {
-			// Bare-column routing converts BIT to a signed datum with an overflow
-			// check. A negative SQL cast result indicates that the high bit is set.
-			// Exchange allows different BIT widths, so check the stored value.
-			if checkNt {
-				buf.WriteString(" or ")
-			}
-			buf.WriteString("cast(%n as signed) < 0")
-			paramList = append(paramList, pt.Columns[col.Index].Name.L)
-			checkNt = true
+		if !ok || col.RetType.GetType() != mysql.TypeBit {
+			break
 		}
+		// Routing sees BIT values materialized to their declared byte width. Matching
+		// widths of at most 56 bits preserve the same seven bytes or fewer on both
+		// sides, even for legacy payloads with the sign bit set. Widths 57–64 use all
+		// eight bytes and can expose that bit to the signed routing conversion.
+		width := col.RetType.GetFlen()
+		if !checkNt && len(pt.Constraints) == 0 && len(nt.Constraints) == 0 &&
+			width <= 56 && width == nt.Columns[col.Index].GetFlen() {
+			break
+		}
+		// Bare-column routing converts BIT to a signed datum with an overflow
+		// check. A negative SQL cast result indicates that the high bit is set.
+		if checkNt {
+			buf.WriteString(" or ")
+		}
+		buf.WriteString("cast(%n as signed) < 0")
+		paramList = append(paramList, pt.Columns[col.Index].Name.L)
+		checkNt = true
 	case ast.PartitionTypeRange:
 		// Table has only one partition and has the maximum value
 		if len(pi.Definitions) == 1 && strings.EqualFold(pi.Definitions[index].LessThan[0], partitionMaxValue) {

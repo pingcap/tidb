@@ -3729,6 +3729,52 @@ func TestExchangeHashPartitionValidation(t *testing.T) {
 			tk.MustQuery("select hex(a) from pt").Check(testkit.Rows("7FFFFFFFFFFFFFFF"))
 		})
 	}
+
+	for _, tt := range []struct {
+		width  int
+		legacy bool
+	}{
+		{1, false},
+		{56, true},
+		{57, true},
+	} {
+		t.Run(fmt.Sprintf("bit/%d/matching_width", tt.width), func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("set @@tidb_enable_exchange_partition = 1")
+			tk.MustExec("drop table if exists pt, nt, staging, wide")
+			tk.MustExec(fmt.Sprintf("create table pt (a bit(%d)) partition by hash (a) partitions 1", tt.width))
+			tk.MustExec(fmt.Sprintf("create table nt (a bit(%d))", tt.width))
+			if tt.legacy {
+				// Put the original eight-byte payload under narrow metadata without rewriting it.
+				tk.MustExec(fmt.Sprintf("create table staging (a bit(%d)) partition by hash (a) partitions 1", tt.width))
+				tk.MustExec("create table wide (a bit(64))")
+				tk.MustExec("insert into wide values (0x8000000000000001)")
+				tk.MustExec("alter table staging exchange partition p0 with table wide without validation")
+				tk.MustExec("alter table staging exchange partition p0 with table nt without validation")
+			} else {
+				tk.MustExec("insert into nt values (1)")
+			}
+
+			const exchange = "alter table pt exchange partition p0 with table nt"
+			if tt.width == 57 {
+				tk.MustGetErrCode(exchange, errno.ErrRowDoesNotMatchPartition)
+				tk.MustQuery("select hex(a) from nt").Check(testkit.Rows("8000000000000001"))
+				tk.MustQuery("select a from pt").Check(testkit.Rows())
+				return
+			}
+
+			var queried atomic.Bool
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeExchangePartitionValidationQuery", func() {
+				queried.Store(true)
+			})
+			tk.MustExec(exchange)
+			require.False(t, queried.Load(), "matching BIT widths should not need a validation scan")
+			tk.MustQuery("select hex(a) from pt").Check(testkit.Rows("1"))
+			tk.MustExec("delete from pt")
+			tk.MustQuery("select a from pt").Check(testkit.Rows())
+		})
+	}
 }
 
 // TODO: check EXCHANGE how it handles null (for all types of partitioning!!!)
