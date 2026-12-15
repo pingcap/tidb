@@ -2074,7 +2074,11 @@ func TestStatementRUReportModesSQL(t *testing.T) {
 			var observed atomic.Int64
 			var frontendBytes float64
 			testfailpoint.EnableCall(t, statementRUCalibrationUnitsFailpoint, func(_ uint64, _ string,
+<<<<<<< HEAD
 				_, _, _, frontendCompileBytes, _, _, _, _, _, _, _ float64) {
+=======
+				_, _, _, _, _, _, _, _, _, _, _ float64) {
+>>>>>>> 304f32814d4 (executor, distsql: account for TiFlash MPP in statement RU (#71069))
 				observed.Add(1)
 				frontendBytes = frontendCompileBytes
 			})

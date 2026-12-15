@@ -1,5 +1,17 @@
 load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
 
+<<<<<<< HEAD
+=======
+go_test(
+    name = "ruv2_test",
+    timeout = "short",
+    srcs = ["model_test.go"],
+    embed = [":ruv2"],
+    flaky = True,
+    shard_count = 7,
+)
+
+>>>>>>> 304f32814d4 (executor, distsql: account for TiFlash MPP in statement RU (#71069))
 go_library(
     name = "ruv2",
     srcs = ["model.go"],

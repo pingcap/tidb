@@ -79,6 +79,7 @@ func TestStatementRUMPPUnits(t *testing.T) {
 	}
 	require.Equal(t, finalized.units, reportUnits)
 	weights := ruv2.DefaultWeights()
+<<<<<<< HEAD
 	// Compare raw-unit results without the TiFlash RU multiplier.
 	unscaledResult, valid := ruv2.Calculate(finalized.units, weights)
 	require.True(t, valid)
@@ -86,11 +87,21 @@ func TestStatementRUMPPUnits(t *testing.T) {
 	result, valid := ruv2.Calculate(finalized.units, weights)
 	require.True(t, valid)
 	require.InDelta(t, unscaledResult.TotalRU+120, result.TotalRU, 1e-9)
+=======
+	weights.CrossAZNetByte = 2
+	result, valid := ruv2.Calculate(finalized.units, weights)
+	require.True(t, valid)
+	require.InDelta(t, finalized.result.TotalRU+120, result.TotalRU, 1e-9)
+>>>>>>> 304f32814d4 (executor, distsql: account for TiFlash MPP in statement RU (#71069))
 
 	// Missing stats still produce a best-effort value.
 	partial, ok := calculateStatementRU(flat, nil, nil, statementRUWriteSnapshot{}, statementRUCalculationSetup{}, true)
 	require.True(t, ok)
+<<<<<<< HEAD
 	require.Equal(t, float64(31), partial.result.TotalRU) // 1 TiDB operator + 3 TiFlash operators * 10
+=======
+	require.Equal(t, float64(4), partial.result.TotalRU)
+>>>>>>> 304f32814d4 (executor, distsql: account for TiFlash MPP in statement RU (#71069))
 	require.Equal(t, statementRUCalibrationIncomplete, partial.calibrationState)
 	_, ok = calculateStatementRU(flat, stats, nil, statementRUWriteSnapshot{}, statementRUCalculationSetup{}, false)
 	require.False(t, ok)
@@ -171,13 +182,20 @@ func TestStatementRUMPPPublication(t *testing.T) {
 		rows := []uint64{5, 7, 7, 14, 9, 9}[i]
 		read := []uint64{100, 200, 0, 0, 0, 0}[i]
 		cross := []uint64{0, 0, 10, 10, 0, 20}[i]
+<<<<<<< HEAD
 		same, hash, joined := uint64(0), uint64(8), uint64(20)
+=======
+		same, hash := uint64(0), uint64(8)
+>>>>>>> 304f32814d4 (executor, distsql: account for TiFlash MPP in statement RU (#71069))
 		id := fmt.Sprintf("%s_%d", plan.TP(), plan.ID())
 		summary := &tipb.ExecutorExecutionSummary{ExecutorId: &id, NumProducedRows: &rows,
 			DetailInfo:            &tipb.ExecutorExecutionSummary_TiflashScanContext{TiflashScanContext: &tipb.TiFlashScanContext{UserReadBytes: &read}},
 			TiflashNetworkSummary: &tipb.TiFlashNetWorkSummary{InnerZoneSendBytes: &same, InterZoneSendBytes: &cross}}
 		if plan == join {
+<<<<<<< HEAD
 			summary.TiflashJoinStats = &tipb.TiFlashJoinStats{JoinedRows: &joined}
+=======
+>>>>>>> 304f32814d4 (executor, distsql: account for TiFlash MPP in statement RU (#71069))
 			summary.TiflashHashTableStats = &tipb.TiFlashHashTableStats{Size_: &hash, SizeKind: tipb.TiFlashHashTableSizeKind_TIFLASH_HASH_TABLE_SIZE_KIND_BUILD_ROW_COUNT.Enum()}
 		}
 		sc.RuntimeStatsColl.RecordTiFlashExecutionSummaries(ids, []*tipb.ExecutorExecutionSummary{summary})
@@ -185,6 +203,7 @@ func TestStatementRUMPPPublication(t *testing.T) {
 	finalized, operators, ok := calculateStatementRUWithOperators(flat, sc.RuntimeStatsColl, ctx.GetSessionVars().RUV2Metrics, statementRUWriteSnapshot{}, fixture.owner.calculationSetup, true)
 	require.True(t, ok)
 	require.Equal(t, float64(19), finalized.units.CPUWork)
+<<<<<<< HEAD
 	// Residual work uses candidate pairs before filtering, not input or output rows.
 	join.OtherConditions = make(expression.CNFExprs, 2)
 	withResidual, ok := calculateStatementRU(flat, sc.RuntimeStatsColl, ctx.GetSessionVars().RUV2Metrics, statementRUWriteSnapshot{}, fixture.owner.calculationSetup, true)
@@ -199,6 +218,15 @@ func TestStatementRUMPPPublication(t *testing.T) {
 	require.Equal(t, float64(8), finalized.units.HashStateRows)
 	require.Equal(t, float64(40), finalized.engineRU.TiKV)
 	require.Equal(t, float64(4130), finalized.engineRU.TiFlash) // (19+300+60+20+8+6)*10
+=======
+	require.Equal(t, float64(300), finalized.units.ScanBytes)
+	require.Equal(t, float64(50), finalized.units.NetBytes)
+	require.Equal(t, float64(30), finalized.units.CrossAZNetBytes)
+	require.Equal(t, float64(9), finalized.units.JoinOutputRows)
+	require.Equal(t, float64(8), finalized.units.HashStateRows)
+	require.Equal(t, float64(40), finalized.engineRU.TiKV)
+	require.Equal(t, float64(402), finalized.engineRU.TiFlash) // 19+300+60+9+8+6
+>>>>>>> 304f32814d4 (executor, distsql: account for TiFlash MPP in statement RU (#71069))
 	requireStatementRUReportConservation(t, finalized)
 	require.InDelta(t, finalized.result.TotalRU, operators.TotalRU, 1e-9)
 	require.InDelta(t, finalized.result.TotalRU, operators.Main[0].CumRU, 1e-9)
@@ -228,6 +256,7 @@ func TestStatementRUMPPPublication(t *testing.T) {
 		require.InDelta(t, want, testutil.ToFloat64(metrics.RUV2ByEngine.WithLabelValues(statementRUEngineNames[i]))-before[i], 1e-9)
 	}
 }
+<<<<<<< HEAD
 
 func TestStatementRUMPPJoinRows(t *testing.T) {
 	zero, pairs := uint64(0), uint64(20)
@@ -278,3 +307,5 @@ func TestStatementRUMPPJoinRows(t *testing.T) {
 		}
 	}
 }
+=======
+>>>>>>> 304f32814d4 (executor, distsql: account for TiFlash MPP in statement RU (#71069))

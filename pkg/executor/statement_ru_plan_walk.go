@@ -1059,11 +1059,17 @@ func calculateStatementRUPlanChildFirst(
 //	HashStateRows = constructed HashJoin lookup-state rows
 //
 // statementRUJoinContractForPlan defines the expression count for each Join
+<<<<<<< HEAD
 // subtype. Root joins use worker counters; MPP joins use TiFlash's joined_rows,
 // summed across received summaries. Both exclude null-extension rows and pairs
 // skipped by semi-join short circuit. Missing evidence contributes zero without
 // discarding other reported work. MPP input rows include ExchangeReceiver rows;
 // hash state comes from TiFlash hash-table stats, independently of joined_rows.
+=======
+// subtype. MPP uses both children's merged rows, including ExchangeReceiver rows,
+// and the Join's own reported output for JoinOutputRows. Its hash state comes from
+// TiFlash hash-table stats, not the build child's output or the join result size.
+>>>>>>> 304f32814d4 (executor, distsql: account for TiFlash MPP in statement RU (#71069))
 // TiKV Cop and FullOuter joins remain unsupported.
 func collectStatementRUJoinUnits(
 	operator *plannercore.FlatOperator,
@@ -1121,7 +1127,11 @@ type statementRUJoinContract struct {
 }
 
 // statementRUJoinContractForPlan is the single support matrix for root Join and MPP HashJoin
+<<<<<<< HEAD
 // accounting. Its input expression count formulas exclude OtherConditions:
+=======
+// accounting. Its expression count formulas are:
+>>>>>>> 304f32814d4 (executor, distsql: account for TiFlash MPP in statement RU (#71069))
 //
 //	HashJoin       = EqualConditions + NAEqualConditions + LeftConditions + RightConditions
 //	MergeJoin      = CompareFuncs + LeftConditions + RightConditions
