@@ -2331,6 +2331,7 @@ impl<'s> ClusterServerSession<'s> {
                     .begin_prepared_routed_statement_observation_with_digest(
                         &sql,
                         template,
+                        prepared_ast.as_ref().map(crate::PreparedAst::shared_statement),
                         statement.normalized_sql(),
                         statement.sql_digest(),
                     );

@@ -923,6 +923,28 @@ fn unknown_execute_keeps_the_previous_statements_warnings() {
 /// of a point UPDATE whose assignment casts its parameter (`c = ?` on a CHAR
 /// column) is a plan-cache hit: counted on the hit counter, not the miss
 /// counter, and writing each execute's own values.
+/// A repeated prepared UPDATE defers its binding text to the summary (Go
+/// `LazyInfo`), as a prepared SELECT does: the statement is not normalized
+/// again on every execution.
+#[test]
+fn a_prepared_update_defers_its_binding_text() {
+    use tidb_param::PreparedValue::SignedLongLong;
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("create table t (id int primary key, k int)");
+    tk.must_exec("insert into t values (1, 1)");
+    let (id, _, _, err) = tk.prepare_stmt("update t set k=k+1 where id=?");
+    assert!(err.is_none());
+    for _ in 0..2 {
+        let (_, err) = tk.execute_prepared_stmt(id, &[SignedLongLong(1)]);
+        assert!(err.is_none());
+    }
+    let normalized = tidb_bindinfo::binding::normalized_for_binding_count();
+    let (_, err) = tk.execute_prepared_stmt(id, &[SignedLongLong(1)]);
+    assert!(err.is_none());
+    assert_eq!(tidb_bindinfo::binding::normalized_for_binding_count() - normalized, 0);
+    tk.must_query("select k from t").check(["4"]);
+}
+
 /// A cached UPDATE shares its prepared plan with the process list (as a
 /// cached SELECT does): a repeated execution copies no plan tree. Go keeps a
 /// plan pointer; the port copied the whole plan on every update.

@@ -871,8 +871,15 @@ impl Session {
 
     /// Starts observation when durable completion belongs outside Session.
     pub fn begin_routed_statement_observation(&mut self, sql: &str, stmt: &Stmt) {
+        self.begin_routed_statement_observation_retained(sql, stmt, None);
+    }
+
+    /// [`Self::begin_routed_statement_observation`]; `retained` is the
+    /// statement PREPARE kept when `stmt` is it (see
+    /// [`Self::observe_statement_node_retained`]).
+    fn begin_routed_statement_observation_retained(&mut self, sql: &str, stmt: &Stmt, retained: Option<&Arc<Stmt>>) {
         self.begin_statement_observation(sql);
-        self.observe_statement_node(stmt, self.binary_prepared_execution);
+        self.observe_statement_node_retained(stmt, self.binary_prepared_execution, retained);
         // The outer routed execution owns one LazyTxn.onStmtStart, including
         // transaction control and SET. Its inner executor only republishes.
         if self.routed_statement_observation_depth == 0 {
@@ -898,7 +905,16 @@ impl Session {
 
     /// Starts the outer durable scope for a binary prepared write.
     pub fn begin_prepared_routed_statement_observation(&mut self, sql: &str, stmt: &Stmt) {
-        self.begin_routed_statement_observation(sql, stmt);
+        self.begin_prepared_routed_statement_observation_retained(sql, stmt, None);
+    }
+
+    fn begin_prepared_routed_statement_observation_retained(
+        &mut self,
+        sql: &str,
+        stmt: &Stmt,
+        retained: Option<&Arc<Stmt>>,
+    ) {
+        self.begin_routed_statement_observation_retained(sql, stmt, retained);
         if let Some(observation) = &mut self.statement_observation {
             observation.prepared = true;
         }
@@ -910,11 +926,12 @@ impl Session {
         &mut self,
         sql: &Arc<str>,
         stmt: &Stmt,
+        retained: Option<&Arc<Stmt>>,
         normalized: &Arc<str>,
         digest: &tidb_parser::Digest,
     ) {
         self.context_with_initialized_exec_details_with_digest(sql, normalized, digest);
-        self.begin_prepared_routed_statement_observation(sql, stmt);
+        self.begin_prepared_routed_statement_observation_retained(sql, stmt, retained);
     }
 
     /// Publishes one routed completion through the same summary/counter owner.
