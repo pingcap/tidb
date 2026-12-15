@@ -402,6 +402,7 @@ func TestCheckCertBasedAuth(t *testing.T) {
 		se := testkit.NewTestKit(t, store).Session()
 		user := &auth.UserIdentity{Username: "tls_host_pattern", Hostname: "192.0.2.10"}
 		require.Error(t, se.Auth(user, nil, nil, nil))
+
 		se.GetSessionVars().TLSConnectionState = &tls.ConnectionState{}
 		require.NoError(t, se.Auth(user, nil, nil, nil))
 		require.Equal(t, "192.0.2.%", user.AuthHostname)
