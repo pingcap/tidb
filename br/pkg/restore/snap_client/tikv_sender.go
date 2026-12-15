@@ -277,8 +277,7 @@ type RestoreTablesContext struct {
 	// tool client
 	Glue glue.Glue
 
-	// InvalidateSplitRegions runs after successful ingestion because reads during
-	// ingestion can repopulate stale routes before checksum planning.
+	// InvalidateSplitRegions invalidates cached routes spanning the planned split keys.
 	InvalidateSplitRegions func(context.Context, [][]byte)
 }
 
@@ -311,6 +310,10 @@ func (rc *SnapClient) RestoreTables(ctx context.Context, rtCtx RestoreTablesCont
 		if err := rc.SplitPoints(ctx, sortedSplitKeys, updateCh.IncBy, false); err != nil {
 			return errors.Trace(err)
 		}
+		// Splitting through the split client bypasses the SQL store's Region cache.
+		if rtCtx.InvalidateSplitRegions != nil {
+			rtCtx.InvalidateSplitRegions(ctx, sortedSplitKeys)
+		}
 		if bytes.Compare(rtCtx.CompactProtectStartKey, rtCtx.CompactProtectEndKey) >= 0 {
 			log.Warn("start key must be smaller than end key, so skip sending add partition range request", logutil.Key("start key", rtCtx.CompactProtectStartKey), logutil.Key("end key", rtCtx.CompactProtectEndKey))
 			return nil
@@ -324,10 +327,6 @@ func (rc *SnapClient) RestoreTables(ctx context.Context, rtCtx RestoreTablesCont
 		return errors.Trace(err)
 	}
 
-	// Release the split keys before ingestion when no callback will use them.
-	if rtCtx.InvalidateSplitRegions == nil {
-		sortedSplitKeys = nil
-	}
 	if err := glue.WithProgress(ctx, rtCtx.Glue, "Download&Ingest SST", int64(len(tableIDWithFilesGroup)), !rtCtx.LogProgress, func(updateCh glue.Progress) error {
 		if err := rc.RestoreSSTFiles(ctx, tableIDWithFilesGroup, updateCh.IncBy); err != nil {
 			return errors.Trace(err)
@@ -345,9 +344,6 @@ func (rc *SnapClient) RestoreTables(ctx context.Context, rtCtx RestoreTablesCont
 		return errors.Trace(err)
 	}
 
-	if rtCtx.InvalidateSplitRegions != nil {
-		rtCtx.InvalidateSplitRegions(ctx, sortedSplitKeys)
-	}
 	return nil
 }
 

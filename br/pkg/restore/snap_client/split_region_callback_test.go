@@ -51,12 +51,13 @@ func (splitCallbackTestProgress) Inc()   {}
 
 type splitCallbackTestRestorer struct {
 	restore.SstRestorer
-	finished bool
-	err      error
-	files    []*backuppb.File
+	started bool
+	err     error
+	files   []*backuppb.File
 }
 
 func (r *splitCallbackTestRestorer) GoRestore(_ func(int64), batches ...restore.BatchBackupFileSet) error {
+	r.started = true
 	for _, batch := range batches {
 		for _, files := range batch {
 			r.files = append(r.files, files.SSTFiles...)
@@ -66,7 +67,6 @@ func (r *splitCallbackTestRestorer) GoRestore(_ func(int64), batches ...restore.
 }
 
 func (r *splitCallbackTestRestorer) WaitUntilFinish() error {
-	r.finished = true
 	return r.err
 }
 
@@ -142,18 +142,17 @@ func TestRestoreTablesSplitRegionCallback(t *testing.T) {
 				}},
 				CheckpointSetWithTableID: map[int64]map[string]struct{}{newTable.ID: test.completed},
 				InvalidateSplitRegions: func(_ context.Context, keys [][]byte) {
-					require.True(t, restorer.finished)
+					require.False(t, restorer.started, "invalidate before starting ingestion")
 					require.Equal(t, wantKeys, keys)
 					calls++
 				},
 			})
 			require.Equal(t, test.wantFiles, restorer.files)
+			require.Equal(t, 1, calls)
 			if test.wantIngestErr == nil {
 				require.NoError(t, err)
-				require.Equal(t, 1, calls)
 			} else {
 				require.ErrorIs(t, err, test.wantIngestErr)
-				require.Zero(t, calls)
 			}
 		})
 	}

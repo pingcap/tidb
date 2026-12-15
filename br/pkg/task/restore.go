@@ -2069,8 +2069,6 @@ func runSnapshotRestore(c context.Context, mgr *conn.Mgr, g glue.Glue, cmdName s
 		}
 	}
 
-	// Incremental snapshots lack the metadata needed to validate checksums.
-	checksumEnabled := cfg.Checksum && !client.IsIncremental()
 	store := mgr.GetStorage()
 	codec := store.GetCodec()
 	compactProtectStartKey, compactProtectEndKey := encodeCompactAndCheckKey(codec, preAllocRange)
@@ -2091,17 +2089,16 @@ func runSnapshotRestore(c context.Context, mgr *conn.Mgr, g glue.Glue, cmdName s
 		CompactProtectStartKey: compactProtectStartKey,
 		CompactProtectEndKey:   compactProtectEndKey,
 
-		Glue: g,
-	}
-	if checksumEnabled {
-		rtCtx.InvalidateSplitRegions = newSplitRegionInvalidator(mgr.GetStore().GetRegionCache(), codec)
+		InvalidateSplitRegions: newSplitRegionInvalidator(mgr.GetStore().GetRegionCache(), codec),
+		Glue:                   g,
 	}
 	if err := client.RestoreTables(ctx, rtCtx); err != nil {
 		return errors.Trace(err)
 	}
 
 	plCtx := snapclient.PipelineContext{
-		Checksum:             checksumEnabled,
+		// Incremental snapshots lack the metadata needed to validate checksums.
+		Checksum:             cfg.Checksum && !client.IsIncremental(),
 		LoadStats:            cfg.LoadStats,
 		LoadStatsPhysical:    loadStatsPhysical,
 		LoadSysTablePhysical: loadSysTablePhysical,
