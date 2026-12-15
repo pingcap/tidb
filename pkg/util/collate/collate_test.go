@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/parser/charset"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/stretchr/testify/require"
 )
 
@@ -150,6 +151,40 @@ func TestSetNewCollateEnabled(t *testing.T) {
 
 	SetNewCollationEnabledForTest(true)
 	require.True(t, NewCollationEnabled())
+}
+
+func TestCollationAlias(t *testing.T) {
+	defer SetNewCollationEnabledForTest(true)
+	for _, enabled := range []bool{true, false} {
+		SetNewCollationEnabledForTest(enabled)
+		for alias, target := range map[string]string{
+			"utf8mb4_unicode_520_ci": "utf8mb4_0900_ai_ci",
+			"utf8_unicode_520_ci":    "utf8_unicode_ci",
+			"utf8mb3_unicode_520_ci": "utf8_unicode_ci",
+		} {
+			coll, err := GetCollationByName(alias)
+			require.NoError(t, err, alias)
+			require.Equal(t, target, coll.Name)
+			require.Equal(t, CollationName2ID(target), CollationName2ID(alias))
+			require.Equal(t, target, SubstituteMissingCollationToDefault(alias))
+			// e.g. the collation ID sent by the client in the handshake.
+			if id, ok := mysql.CollationNames[alias]; ok {
+				require.Equal(t, target, SubstituteMissingCollationToDefault(CollationID2Name(int32(id))))
+			}
+			if enabled {
+				require.Equal(t, GetCollator(target), GetCollator(coll.Name))
+			}
+		}
+		for _, coll := range GetSupportedCollations() {
+			_, ok := charset.ResolveCollationAlias(coll.Name)
+			require.False(t, ok, coll.Name)
+		}
+	}
+	SetNewCollationEnabledForTest(true)
+	// Unsupported collations which are not aliases still fall back to the default one.
+	require.Equal(t, "utf8mb4_bin", SubstituteMissingCollationToDefault("utf8mb4_unicode_520_ci_x"))
+	require.Equal(t, "utf8mb4_bin", SubstituteMissingCollationToDefault("utf16_unicode_520_ci"))
+	require.Equal(t, "utf8mb4_unicode_ci", SubstituteMissingCollationToDefault("utf8mb4_unicode_ci"))
 }
 
 func TestRewriteAndRestoreCollationID(t *testing.T) {

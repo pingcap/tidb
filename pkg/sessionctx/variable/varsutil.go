@@ -54,11 +54,23 @@ func int32ToBoolStr(i int32) string {
 	return vardef.Off
 }
 
+// appendCollationAliasWarning warns that the collation name is an alias and
+// that the target collation is used instead, see charset.ResolveCollationAlias.
+func appendCollationAliasWarning(vars *SessionVars, name string, target string) {
+	if vars == nil || vars.StmtCtx == nil {
+		return
+	}
+	if _, ok := charset.ResolveCollationAlias(name); ok {
+		vars.StmtCtx.AppendWarning(charset.WarnCollationAlias.FastGenByArgs(name, target))
+	}
+}
+
 func checkCollation(vars *SessionVars, normalizedValue string, originalValue string, scope vardef.ScopeFlag) (string, error) {
 	coll, err := collate.GetCollationByName(normalizedValue)
 	if err != nil {
 		return normalizedValue, errors.Trace(err)
 	}
+	appendCollationAliasWarning(vars, normalizedValue, coll.Name)
 	return coll.Name, nil
 }
 
@@ -67,6 +79,7 @@ func checkDefaultCollationForUTF8MB4(vars *SessionVars, normalizedValue string, 
 	if err != nil {
 		return normalizedValue, errors.Trace(err)
 	}
+	appendCollationAliasWarning(vars, normalizedValue, coll.Name)
 	if !collate.IsDefaultCollationForUTF8MB4(coll.Name) {
 		return "", ErrInvalidDefaultUTF8MB4Collation.GenWithStackByArgs(coll.Name)
 	}
