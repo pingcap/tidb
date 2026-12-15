@@ -650,6 +650,18 @@ func TestModifyColumnWithSkipReorg(t *testing.T) {
 	require.Nil(t, newMeta.Columns[1].ChangingFieldType)
 	tk.MustExec("admin check table t")
 
+	tk.MustExec("create table t_varchar (c varchar(4))")
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterDoModifyColumnSkipReorgCheck", func() {
+		tk2 := testkit.NewTestKit(t, store)
+		tk2.MustExec("insert into test.t_varchar values ('')")
+		if err := tk2.ExecToErr("insert into test.t_varchar values (' ')"); err == nil {
+			t.Error("expected VARCHAR(0) to reject a space after the length check")
+		}
+	})
+	tk.MustExec("alter table t_varchar modify c varchar(0)")
+	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/afterDoModifyColumnSkipReorgCheck")
+	tk.MustQuery("select length(c) from t_varchar").Check(testkit.Rows("0"))
+
 	// insert should succeed before adding flag, and this will make modify column fail.
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeDoModifyColumnSkipReorgCheck", func() {
 		tk2 := testkit.NewTestKit(t, store)
