@@ -513,7 +513,6 @@ func TestTiFlashFTSPredicateContracts(t *testing.T) {
 		}
 		checkAccessCounts(logical)
 		require.True(t, checked)
-
 	})
 	tk.MustExec("create table t_outer(id bigint primary key)")
 	t.Run("non-null FD permits anti semi join", func(t *testing.T) {

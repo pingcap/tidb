@@ -1880,7 +1880,6 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 		}
 		collectQueries(root)
 		require.Equal(t, []any{"abcd", "wxyz"}, queries)
-
 	})
 
 	t.Run("word ngram prefilter joins every qualifying word", func(t *testing.T) {
