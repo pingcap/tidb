@@ -29,6 +29,7 @@ import (
 	"unsafe"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/distsql"
 	distsqlctx "github.com/pingcap/tidb/pkg/distsql/context"
 	"github.com/pingcap/tidb/pkg/executor/internal/builder"
@@ -814,13 +815,27 @@ func (e *IndexLookUpExecutor) startWorkers(ctx context.Context, initBatchSize in
 		// must be cancellable on its own, also while it waits for adaptive-limit admission.
 		idxCtx = e.workerCtx
 	}
+	if e.helper != nil {
+		// Before the index worker, which reads the state that startHelper resets.
+		e.startHelper(e.workerCtx)
+		failpoint.Inject("indexLookUpHelperFirst", func() {
+			// Finish the helper before the walk starts, so that tests can rely on the
+			// walk seeing its result from the first entry.
+			select {
+			case <-e.helper.ready:
+			case <-e.workerCtx.Done():
+			}
+		})
+	}
 	if err := e.startIndexWorker(idxCtx, initBatchSize); err != nil {
+		if e.helper != nil {
+			// Close does not reach the helper when the workers did not start.
+			e.cancelFunc()
+			e.helper.wg.Wait()
+		}
 		return err
 	}
 	e.workerStarted = true
-	if e.helper != nil {
-		e.startHelper(e.workerCtx)
-	}
 	return nil
 }
 
