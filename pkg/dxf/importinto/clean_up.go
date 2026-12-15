@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/domain"
+	"github.com/pingcap/tidb/pkg/dxf/framework/dxfutil"
 	"github.com/pingcap/tidb/pkg/dxf/framework/handle"
 	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
 	"github.com/pingcap/tidb/pkg/dxf/framework/scheduler"
@@ -101,7 +102,7 @@ func (*ImportCleaner) BatchClean(ctx context.Context, tasks []*proto.Task) error
 		isGlobalSort := taskMeta.Plan.IsGlobalSort()
 		redactSensitiveInfo(task, taskMeta)
 
-		if err = cleanTableMode(ctx, taskMeta); err != nil {
+		if err = cleanTableMode(ctx, task, taskMeta); err != nil {
 			return err
 		}
 		failpoint.InjectCall("mockCleanupError", &err)
@@ -173,13 +174,23 @@ func sendMeterOnCleanInParallel(ctx context.Context, tasks []*proto.Task, sendFn
 	return eg.Wait()
 }
 
-func cleanTableMode(ctx context.Context, taskMeta *taskinfo.TaskMeta) error {
-	if !kerneltype.IsClassic() {
+func cleanTableMode(ctx context.Context, task *proto.Task, taskMeta *taskinfo.TaskMeta) error {
+	// A scheduler initialization failure can bypass OnDone. Other terminal
+	// states already completed the restore before DXF finalized the task.
+	if kerneltype.IsNextGen() && (task.State != proto.TaskStateFailed || !managesImportReplica(taskMeta)) {
 		return nil
 	}
 	taskManager, err := storage.GetTaskManager()
 	if err != nil {
 		return err
+	}
+	if kerneltype.IsNextGen() {
+		runtime, release, err := dxfutil.AcquireTaskRuntime(taskManager, task.Keyspace, dxfutil.GenHolderID("import-cleanup", task.ID))
+		if err != nil {
+			return err
+		}
+		defer release()
+		return restoreImportReplica(ctx, runtime, taskMeta)
 	}
 	if err = taskManager.WithNewTxn(ctx, func(se sessionctx.Context) error {
 		return ddl.AlterTableMode(domain.GetDomain(se).DDLExecutor(), se, model.TableModeNormal, taskMeta.Plan.DBID, taskMeta.Plan.TableInfo.ID)

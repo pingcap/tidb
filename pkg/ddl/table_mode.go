@@ -18,6 +18,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 )
 
@@ -37,15 +38,14 @@ func onAlterTableMode(jobCtx *jobContext, job *model.Job) (ver int64, err error)
 
 	switch tbInfo.Mode {
 	case model.TableModeNormal, model.TableModeImport, model.TableModeRestore:
-		if tbInfo.Mode == args.TableMode {
-			job.State = model.JobStateDone
-			return ver, err
-		}
-		// directly change table mode to target mode
-		err = alterTableMode(tbInfo, args)
+		changed, err := alterTableMode(tbInfo, args)
 		if err != nil {
 			job.State = model.JobStateCancelled
 			return ver, err
+		}
+		if !changed {
+			job.State = model.JobStateDone
+			return ver, nil
 		}
 		// update table info and schema version
 		ver, err = updateVersionAndTableInfo(jobCtx, job, tbInfo, true)
@@ -61,18 +61,52 @@ func onAlterTableMode(jobCtx *jobContext, job *model.Job) (ver int64, err error)
 	return ver, err
 }
 
-// alterTableMode first checks if the change is valid and changes table mode to target mode
-// Currently we can assume args.TableMode will NEVER be model.TableModeRestore.
-// Because BR will NOT use this function to set a table into ModeRestore,
-// instead BR will use (batch)CreateTableWithInfo.
-func alterTableMode(tbInfo *model.TableInfo, args *model.AlterTableModeArgs) error {
-	ok := tbInfo.Mode.CanTransitionTo(args.TableMode)
-	if !ok {
-		return infoschema.ErrInvalidTableModeSet.GenWithStackByArgs(tbInfo.Mode, args.TableMode, tbInfo.Name.O)
+// alterTableMode reports whether a schema version needs to be published.
+func alterTableMode(tbl *model.TableInfo, args *model.AlterTableModeArgs) (bool, error) {
+	if !tbl.Mode.CanTransitionTo(args.TableMode) {
+		return false, infoschema.ErrInvalidTableModeSet.GenWithStackByArgs(tbl.Mode, args.TableMode, tbl.Name.O)
 	}
+	if args.ImportJobID != 0 {
+		changed, err := switchImportReplica(tbl, args)
+		if err != nil || !changed {
+			return false, err
+		}
+	} else if tbl.SuspendedTiFlashReplica != nil {
+		return false, checkTableModeIsNormal(tbl)
+	} else if tbl.Mode == args.TableMode {
+		return false, nil
+	}
+	tbl.Mode = args.TableMode
+	return true, nil
+}
 
-	tbInfo.Mode = args.TableMode
-	return nil
+// switchImportReplica runs in the same DDL transaction as the mode change.
+// A repeated restore, including cleanup from an earlier job, is a no-op.
+func switchImportReplica(tbl *model.TableInfo, args *model.AlterTableModeArgs) (bool, error) {
+	saved := tbl.SuspendedTiFlashReplica
+	switch args.TableMode {
+	case model.TableModeImport:
+		if saved != nil && saved.JobID == args.ImportJobID {
+			return false, nil
+		}
+		if tbl.Mode != model.TableModeNormal || saved != nil || tbl.TiFlashReplica == nil {
+			return false, errors.Errorf("cannot suspend TiFlash replica for import job %d on table %d", args.ImportJobID, tbl.ID)
+		}
+		tbl.SuspendedTiFlashReplica = &model.SuspendedTiFlashReplica{
+			JobID:          args.ImportJobID,
+			Count:          tbl.TiFlashReplica.Count,
+			LocationLabels: tbl.TiFlashReplica.LocationLabels,
+		}
+		return true, setTiFlashReplica(tbl, ast.TiFlashReplicaSpec{}, false)
+	case model.TableModeNormal:
+		if saved == nil || saved.JobID != args.ImportJobID {
+			return false, nil
+		}
+		tbl.SuspendedTiFlashReplica = nil
+		return true, setTiFlashReplica(tbl, ast.TiFlashReplicaSpec{Count: saved.Count, Labels: saved.LocationLabels}, true)
+	default:
+		return false, infoschema.ErrInvalidTableModeSet.GenWithStackByArgs(tbl.Mode, args.TableMode, tbl.Name.O)
+	}
 }
 
 // AlterTableMode creates a DDL job for alter table mode.

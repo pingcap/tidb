@@ -265,6 +265,9 @@ type Plan struct {
 	QuerySource *QuerySource `json:",omitempty"`
 	DBName      string
 	DBID        int64
+	// ColumnarStoreType records the submitting keyspace's CSE configuration.
+	// The DXF scheduler can run in a different keyspace.
+	ColumnarStoreType string `json:",omitempty"`
 	// SchemaReadOnlyBypass carries the submitting SQL session's authorization to
 	// the internal table-mode job. It is not inherited by background task metadata.
 	SchemaReadOnlyBypass bool `json:"-"`
@@ -521,6 +524,9 @@ func NewImportPlanFromInput(ctx context.Context, userSctx sessionctx.Context, in
 		DataSourceType:         input.DataSourceType,
 		User:                   userSctx.GetSessionVars().User.String(),
 		Keyspace:               userSctx.GetStore().GetKeyspace(),
+	}
+	if kerneltype.IsNextGen() && input.TableInfo.TiFlashReplica != nil {
+		p.ColumnarStoreType = tidb.GetGlobalConfig().CSE.ColumnarStoreType
 	}
 	p.setUseNewCollate(collate.NewCollationEnabled())
 	if err := p.initOptions(ctx, userSctx, input.Options); err != nil {

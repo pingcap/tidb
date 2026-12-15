@@ -18,12 +18,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/fsouza/fake-gcs-server/fakestorage"
 	"github.com/ngaut/pools"
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/domain"
@@ -47,8 +51,10 @@ import (
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	tidbutil "github.com/pingcap/tidb/pkg/util"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/util"
+	pdhttp "github.com/tikv/pd/client/http"
 	"go.uber.org/mock/gomock"
 )
 
@@ -788,4 +794,142 @@ func testSchedulerExtGlobalSort(t *testing.T, sourceStep proto.Step) {
 	require.Len(t, subtaskMetas, 0)
 	task.Step = ext.GetNextStep(&task.TaskBase)
 	require.Equal(t, proto.StepDone, task.Step)
+}
+
+type columnarTestStore struct {
+	kv.Storage
+	kv.StorageWithPD
+	columnarTestPD *columnarTestPD
+}
+
+type columnarTestPD struct {
+	pdhttp.Client
+	addr string
+}
+
+func (s *columnarTestStore) GetPDHTTPClient() pdhttp.Client { return s.columnarTestPD }
+
+func (s *columnarTestPD) GetStores(context.Context) (*pdhttp.StoresInfo, error) {
+	return &pdhttp.StoresInfo{Stores: []pdhttp.StoreInfo{{Store: pdhttp.MetaStore{StatusAddress: s.addr}}}}, nil
+}
+
+func TestImportSuspendsTiFlashBeforeIngest(t *testing.T) {
+	if kerneltype.IsClassic() {
+		t.Skip("CSE columnar storage is NextGen only")
+	}
+	for _, outcome := range []string{"finished", "failed", "cancelled"} {
+		t.Run(outcome, func(t *testing.T) { testImportReplicaLifecycle(t, outcome) })
+	}
+}
+
+func testImportReplicaLifecycle(t *testing.T, outcome string) {
+	t.Cleanup(config.RestoreFunc())
+	config.UpdateGlobal(func(c *config.Config) { c.CSE.ColumnarStoreType = "columnar" })
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t(a int) partition by hash(a) partitions 2")
+	tk.MustExec("alter table t set tiflash replica 2 location labels 'zone', 'rack'")
+	ctx := util.WithInternalSourceType(context.Background(), "taskManager")
+	db, ok := dom.InfoSchema().SchemaByName(ast.NewCIStr("test"))
+	require.True(t, ok)
+	tableInfo := func() *model.TableInfo {
+		tbl, err := dom.InfoSchema().TableByName(ctx, db.Name, ast.NewCIStr("t"))
+		require.NoError(t, err)
+		return tbl.Meta()
+	}
+	parts := tableInfo().Partition.Definitions
+	for _, part := range parts {
+		require.NoError(t, dom.DDLExecutor().UpdateTableReplicaInfo(tk.Session(), part.ID, true))
+	}
+	original := tableInfo()
+	require.True(t, original.TiFlashReplica.Available)
+	conn := tk.Session().GetSQLExecutor()
+	jobID, err := importer.CreateJob(ctx, conn, "test", "t", original.ID, "root", "", &importer.ImportParameters{}, 123)
+	require.NoError(t, err)
+	require.NoError(t, importer.StartJob(ctx, conn, jobID, importer.JobStepGlobalSorting))
+	meta, err := json.Marshal(&taskinfo.TaskMeta{JobID: jobID, Plan: importer.Plan{
+		DBID:                  db.ID,
+		DBName:                "test",
+		TableInfo:             original,
+		CloudStorageURI:       "file://" + t.TempDir(),
+		DisableTiKVImportMode: true,
+		ColumnarStoreType:     "columnar",
+	}})
+	require.NoError(t, err)
+	task := &proto.Task{
+		TaskBase: proto.TaskBase{
+			ID:            1,
+			Type:          proto.ImportInto,
+			Step:          proto.ImportStepMergeSort,
+			State:         proto.TaskStateRunning,
+			RequiredSlots: 1,
+			MaxNodeCount:  1,
+		},
+		Meta: meta,
+	}
+	var status atomic.Value
+	var observed atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		assert.Equal(t, fmt.Sprint(store.GetCodec().GetKeyspaceID()), query.Get("keyspace_id"))
+		assert.Contains(t, []string{fmt.Sprint(parts[0].ID), fmt.Sprint(parts[1].ID)}, query.Get("table_id"))
+		observed.Add(1)
+		fmt.Fprint(w, status.Load())
+	}))
+	defer server.Close()
+	pool := pools.NewResourcePool(func() (pools.Resource, error) { return tk.Session(), nil }, 1, 1, time.Second)
+	defer pool.Close()
+	testStore := &columnarTestStore{Storage: store, columnarTestPD: &columnarTestPD{addr: server.Listener.Addr().String()}}
+	runtime := newImportTestRuntime(gomock.NewController(t), testStore, pool)
+	runtime.EXPECT().AlterTableMode(gomock.Any(), gomock.Any()).DoAndReturn(dom.AlterTableMode).Times(2)
+	mgr := storage.NewTaskManager(pool)
+	param := scheduler.NewParamForTest(mgr, runtime)
+	ext := importinto.NewImportSchedulerForTest(proto.ImportStepEncodeAndSort, task, param)
+	checkPending := func(response string) {
+		status.Store(response)
+		_, err := ext.OnNextSubtasksBatch(ctx, nil, task, 1, proto.ImportStepWriteAndIngest)
+		require.ErrorContains(t, err, "waiting for columnar replica synchronization")
+		require.True(t, ext.IsRetryableErr(err))
+	}
+	// An initial build is still running. Wait before removing the replica.
+	checkPending(`{"ready":1,"total":2}`)
+	require.NotNil(t, tableInfo().TiFlashReplica)
+	// The DDL is visible in TiDB but CSE still serves the old replica.
+	checkPending(`{"ready":2,"total":2}`)
+	checkPending(`{"ready":0,"total":0}`)
+	require.Nil(t, tableInfo().TiFlashReplica)
+	require.Equal(t, model.TableModeImport, tableInfo().Mode)
+
+	// A new scheduler must resume the wait without recording the empty replica.
+	observed.Store(0)
+	status.Store(`{"ready":0,"total":2}`)
+	ext = importinto.NewImportSchedulerForTest(proto.ImportStepEncodeAndSort, task, param)
+	if outcome == "failed" {
+		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/dxf/importinto/failWhenDispatchWriteIngestSubtask", "return(true)")
+		_, err = ext.OnNextSubtasksBatch(ctx, nil, task, 1, proto.ImportStepWriteAndIngest)
+		require.ErrorContains(t, err, "injected error")
+		task.State = proto.TaskStateReverting
+		task.Error = err
+	} else {
+		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/dxf/importinto/mockWriteIngestSpecs", "return(true)")
+		handle := scheduler.NewManager(ctx, store, mgr, "host:port", proto.NodeResourceForTest).MockScheduler(task)
+		subtasks, err := ext.OnNextSubtasksBatch(ctx, handle, task, 1, proto.ImportStepWriteAndIngest)
+		require.NoError(t, err)
+		require.Len(t, subtasks, 2)
+		require.Nil(t, tableInfo().TiFlashReplica)
+		task.Step = proto.ImportStepPostProcess
+		if outcome == "cancelled" {
+			task.State = proto.TaskStateReverting
+			task.Error = errors.New(storage.TaskCancelMessage)
+		}
+	}
+	require.EqualValues(t, 2, observed.Load())
+	require.NoError(t, ext.OnDone(ctx, nil, task))
+	job, err := importer.GetJob(ctx, conn, jobID, "root", true)
+	require.NoError(t, err)
+	require.Equal(t, outcome, job.Status)
+	require.Nil(t, tableInfo().SuspendedTiFlashReplica)
+	require.Equal(t, model.TableModeNormal, tableInfo().Mode)
+	require.Equal(t, &model.TiFlashReplicaInfo{Count: 2, LocationLabels: []string{"zone", "rack"}}, tableInfo().TiFlashReplica)
 }

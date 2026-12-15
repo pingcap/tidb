@@ -148,14 +148,8 @@ func (c *ddlClient) resolveAlterTableModeTarget(
 			req.TableName.O, tblInfo.Name.O)
 	}
 
-	return model.AlterTableModeTarget{
-		SchemaID:    req.SchemaID,
-		SchemaName:  req.SchemaName,
-		TableID:     req.TableID,
-		TableName:   req.TableName,
-		CurrentMode: tblInfo.Mode,
-		TargetMode:  req.TargetMode,
-	}, nil
+	req.CurrentMode = tblInfo.Mode
+	return req, nil
 }
 
 // waitDDLFinished intentionally keeps only the terminal-state handling from

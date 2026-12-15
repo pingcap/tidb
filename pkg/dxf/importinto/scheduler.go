@@ -150,7 +150,9 @@ type importScheduler struct {
 
 	GlobalSort bool
 	sourceStep proto.Step
-	mu         sync.RWMutex
+	// Only the scheduler loop accesses this deadline. A new owner starts a fresh wait.
+	columnarSyncDeadline time.Time
+	mu                   sync.RWMutex
 	// NOTE: there's no need to sync for below 2 fields actually, since we add a restriction that only one
 	// task can be running at a time. but we might support task queuing in the future, leave it for now.
 	// the last time we switch TiKV into IMPORT mode, this is a global operation, do it for one task makes
@@ -465,6 +467,9 @@ func (sch *importScheduler) OnNextSubtasksBatch(
 		}
 		previousSubtaskMetas[sch.sourceStep] = sortAndEncodeMeta
 	case proto.ImportStepWriteAndIngest:
+		if err := sch.suspendImportReplica(ctx, taskMeta); err != nil {
+			return nil, err
+		}
 		failpoint.Inject("failWhenDispatchWriteIngestSubtask", func() {
 			failpoint.Return(nil, errors.New("injected error"))
 		})
@@ -573,6 +578,10 @@ func (sch *importScheduler) OnDone(ctx context.Context, _ storage.TaskHandle, ta
 	if err != nil {
 		return errors.Trace(err)
 	}
+	// DXF drains all running subtasks before OnDone, including on cancellation.
+	if err := restoreImportReplica(ctx, sch.TaskRuntime, taskMeta); err != nil {
+		return err
+	}
 	// Reset table mode earlier than scheduler cleanup. The cleaner remains a fallback.
 	sch.switchTableMode2NormalMode(ctx, taskMeta, logger)
 	if task.State == proto.TaskStateReverting {
@@ -625,7 +634,7 @@ func (*importScheduler) GetEligibleInstances(_ context.Context, task *proto.Task
 
 // IsRetryableErr implements scheduler.Extension interface.
 func (*importScheduler) IsRetryableErr(err error) bool {
-	if goerrors.Is(err, errGetCrossKSSessionPool) {
+	if goerrors.Is(err, errGetCrossKSSessionPool) || goerrors.Is(err, errColumnarSyncPending) {
 		return true
 	}
 	return common.IsRetryableError(err)

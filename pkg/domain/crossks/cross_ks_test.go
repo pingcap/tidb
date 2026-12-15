@@ -721,6 +721,35 @@ func TestDomainAlterTableModeInKeyspaceSubmitOnly(t *testing.T) {
 	require.NoError(t, alterTableModeInKeyspaceForTest(ctx, sysKSDom, "test/domain-alter-table-mode", targetKS, req))
 	require.Equal(t, model.TableModeNormal, getTargetTableMode(t, targetStore, dbInfo.ID, tbl.Meta().ID))
 
+	t.Run("import replica ownership", func(t *testing.T) {
+		t.Cleanup(config.RestoreFunc())
+		config.UpdateGlobal(func(c *config.Config) { c.CSE.ColumnarStoreType = "columnar" })
+		targetTK.MustExec("alter table t_mode set tiflash replica 1")
+		change := func(id int64, mode model.TableMode) error {
+			target := req
+			target.ImportJobID = id
+			target.TargetMode = mode
+			return alterTableModeInKeyspaceForTest(ctx, sysKSDom, "test/import-replica", targetKS, target)
+		}
+		current := func() *model.TableInfo {
+			_, table := getAlterTableModeTarget(t, targetDom.InfoSchema())
+			return table.Meta()
+		}
+		original := current().TiFlashReplica
+		require.NoError(t, change(10, model.TableModeImport))
+		require.NoError(t, change(10, model.TableModeImport))
+		require.Nil(t, current().TiFlashReplica)
+		require.Equal(t, int64(10), current().SuspendedTiFlashReplica.JobID)
+		require.Error(t, change(11, model.TableModeImport))
+		require.NoError(t, change(9, model.TableModeNormal))
+		require.Equal(t, model.TableModeImport, current().Mode)
+		require.NoError(t, change(10, model.TableModeNormal))
+		require.Equal(t, original, current().TiFlashReplica)
+		targetTK.MustExec("alter table t_mode set tiflash replica 0")
+		require.NoError(t, change(10, model.TableModeNormal))
+		require.Nil(t, current().TiFlashReplica)
+	})
+
 	_, upgradeTbl := getAlterTableModeTargetByName(t, targetDom.InfoSchema(), "t_mode_upgrade")
 	crossKSMgr := sysKSDom.GetCrossKSMgr()
 	sessMgr, ok := crossKSMgr.Get(targetKS)

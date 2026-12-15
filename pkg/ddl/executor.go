@@ -6924,6 +6924,7 @@ func (e *executor) AlterTableMode(sctx sessionctx.Context, args *model.AlterTabl
 		TableName:   table.Meta().Name,
 		CurrentMode: table.Meta().Mode,
 		TargetMode:  args.TableMode,
+		ImportJobID: args.ImportJobID,
 	})
 	if err != nil {
 		return errors.Trace(err)

@@ -241,6 +241,9 @@ type TableInfo struct {
 	StorageClassTransitions []StorageClassTransitRule `json:"storage_class_transitions,omitempty"`
 
 	Mode TableMode `json:"mode,omitempty"`
+	// SuspendedTiFlashReplica is set atomically with import mode so a new
+	// scheduler can recover the original settings after a failover.
+	SuspendedTiFlashReplica *SuspendedTiFlashReplica `json:"suspended_tiflash_replica,omitempty"`
 }
 
 // Hash64 implement HashEquals interface.
@@ -786,6 +789,14 @@ func (t TableLockState) String() string {
 	default:
 		return "none"
 	}
+}
+
+// SuspendedTiFlashReplica stores the settings owned by an active IMPORT INTO.
+// Availability is recomputed after the columnar data is rebuilt.
+type SuspendedTiFlashReplica struct {
+	JobID          int64
+	Count          uint64
+	LocationLabels []string
 }
 
 // TiFlashReplicaInfo means the flash replica info.
