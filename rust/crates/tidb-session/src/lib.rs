@@ -2338,7 +2338,7 @@ impl Session {
         if let Some(guard) = &self.process {
             guard
                 .registry()
-                .statement_finished(guard.id(), &self.vars.current_db, &self.server_status_2_str());
+                .statement_finished(guard.id(), &self.vars.current_db, self.server_status_2_str_static());
         }
         Ok(())
     }
@@ -3536,7 +3536,7 @@ impl Session {
                 self.routed_statement_observation_depth == 0,
                 &text,
                 digest.as_deref(),
-                &self.server_status_2_str(),
+                self.server_status_2_str_static(),
                 u64::try_from(self.current_tso().value()).unwrap_or_default(),
                 &self.active_resource_group,
                 &snapshot.ddl_session_alias,

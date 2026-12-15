@@ -40,7 +40,7 @@ pub struct StatementObservation {
     pub digest: tidb_parser::Digest,
     pub started: tidb_goruntime::time::Instant,
     pub start_time: chrono::DateTime<chrono::Utc>,
-    pub label: String,
+    pub label: std::borrow::Cow<'static, str>,
     pub prepared: bool,
     /// Go `checkPlanReplayerContinuesCaptureValidStmt`: a SELECT, DELETE,
     /// UPDATE, INSERT or EXECUTE.
@@ -799,7 +799,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             *self.previous_summary_statement() = None;
             return;
         }
-        let stmt_kind = match observation.label.as_str() {
+        let stmt_kind = match &*observation.label {
             "Prepare" => SummaryStmtKind::Prepare,
             "Commit" => SummaryStmtKind::Commit,
             _ => SummaryStmtKind::Other,
@@ -1258,7 +1258,7 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
                 let sql_type = if observation.label.is_empty() {
                     "general"
                 } else {
-                    observation.label.as_str()
+                    &*observation.label
                 };
                 let record_db_label =
                     tidb_config::config_tree::config::get_global_config().status.record_db_label;

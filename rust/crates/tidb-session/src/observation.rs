@@ -418,7 +418,7 @@ impl Session {
             digest,
             started: tidb_goruntime::time::Instant::now(),
             start_time,
-            label: String::new(),
+            label: std::borrow::Cow::Borrowed(""),
             prepared: false,
             plan_replayer_continues_capture_valid: false,
             routed: false,
@@ -732,7 +732,7 @@ impl Session {
             observation.text = text.into();
             observation.normalized = normalized.into();
             observation.digest = digest;
-            observation.label.clear();
+            observation.label = std::borrow::Cow::Borrowed("");
             observation.prepared = true;
             if let Some(guard) = &self.process {
                 guard.registry().retarget_statement_digest(guard.id(), observation.digest.as_str());
@@ -798,7 +798,7 @@ impl Session {
                 );
                 phases.execution_started = true;
             }
-            observation.label = stmt.label().to_owned();
+            observation.label = std::borrow::Cow::Borrowed(stmt.label());
             if tidb_stmtsummary::v2::stmtsummary::enabled() {
                 // Go reads these off the statement node when it records the
                 // summary, after the node has been consumed.
@@ -895,7 +895,7 @@ impl Session {
                 guard.record_statement_started_with_digest(
                     &self.statement_text(sql),
                     digest.as_deref(),
-                    &self.server_status_2_str(),
+                    self.server_status_2_str_static(),
                 );
             }
         }
