@@ -4545,6 +4545,9 @@ pub(crate) struct StatementHandles {
     pub(crate) tiflash_cluster: std::sync::OnceLock<Option<std::sync::Arc<dyn tidb_sessionctx::TiFlashClusterInfo>>>,
     /// The current database's name as the statement contexts share it.
     pub(crate) current_db: std::cell::RefCell<Option<std::sync::Arc<str>>>,
+    /// The variable-table generation and inspection cache the restricted SQL
+    /// issuer last copied ([`Session::restricted_sql_issuer`]).
+    pub(crate) restricted_sql_issuer_refreshed: std::cell::Cell<Option<(u64, usize)>>,
     /// The metadata-lock recorder of the last statement that locks, with its
     /// mode and the identities of what it records into.
     pub(crate) mdl_recorder:
@@ -4574,6 +4577,7 @@ impl Default for StatementHandles {
             current_db: std::cell::RefCell::new(None),
             session_handles: std::cell::RefCell::new(None),
             mdl_recorder: std::cell::RefCell::new(None),
+            restricted_sql_issuer_refreshed: std::cell::Cell::new(None),
         }
     }
 }
