@@ -2622,3 +2622,53 @@ func TestFastAdminCheckPropagateSessionVarsToSysSession(t *testing.T) {
 	tk.MustExec("admin check table t")
 	require.True(t, called.Load(), "failpoint callback not triggered")
 }
+
+func TestAdminRecoverAndCheckPartialIndexTimezone(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set tidb_enable_fast_table_check = 1")
+	defer tk.MustExec("set time_zone = default")
+
+	tk.MustExec("set time_zone = '+08:00'")
+	tk.MustExec("create table t_rec_tz (id int primary key, k int, ts timestamp, key idx(k) where ts >= '2025-01-01 00:00:00')")
+	tk.MustExec("set time_zone = '+00:00'")
+	// Row 1 is below boundary (15:59:59 UTC), rows 2 and 3 match (>= 16:00:00 UTC).
+	tk.MustExec("insert into t_rec_tz values (1, 10, '2024-12-31 15:59:59'), (2, 20, '2024-12-31 16:00:00'), (3, 30, '2025-01-01 00:00:00')")
+
+	// Corrupt index by deleting row 2's index entry.
+	sctx := mock.NewContext()
+	sctx.Store = store
+	tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_rec_tz"))
+	require.NoError(t, err)
+	tblInfo := tbl.Meta()
+	idxInfo := tblInfo.FindIndexByName("idx")
+	indexOpr, err := tables.NewIndex(tblInfo.ID, tblInfo, idxInfo)
+	require.NoError(t, err)
+	txn, err := store.Begin()
+	require.NoError(t, err)
+	require.NoError(t, indexOpr.Delete(sctx.GetTableCtx(), txn, types.MakeDatums(20), kv.IntHandle(2)))
+	require.NoError(t, txn.Commit(context.Background()))
+
+	// Verify detection and recovery in a completely different session timezone (-05:00).
+	tk.MustExec("set time_zone = '-05:00'")
+	err = tk.ExecToErr("admin check table t_rec_tz")
+	require.Error(t, err)
+	require.True(t, consistency.ErrAdminCheckInconsistent.Equal(err))
+
+	tk.MustQuery("admin recover index t_rec_tz idx").Check(testkit.Rows("1 3"))
+	for _, tz := range []string{"+00:00", "+08:00", "-05:00", "America/New_York"} {
+		tk.MustExec("set time_zone = '" + tz + "'")
+		tk.MustExec("admin check table t_rec_tz")
+	}
+
+	// Verify sysVars.TimeZone propagates the caller's session timezone to the sys session.
+	var recordedTZ []*time.Location
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/fastCheckTableAfterInitSessCtx", func(sysVars *variable.SessionVars, _ *error) {
+		recordedTZ = append(recordedTZ, sysVars.TimeZone)
+	})
+	tk.MustExec("set time_zone = '+08:00'")
+	tk.MustExec("admin check table t_rec_tz")
+	require.Len(t, recordedTZ, 1)
+	require.Equal(t, tk.Session().GetSessionVars().Location().String(), recordedTZ[0].String())
+}

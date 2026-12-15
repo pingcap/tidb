@@ -83,6 +83,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/backoff"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	contextutil "github.com/pingcap/tidb/pkg/util/context"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/engine"
 	"github.com/pingcap/tidb/pkg/util/generatedexpr"
@@ -516,7 +517,11 @@ func BuildIndexInfo(
 		idxInfo.Global = indexOption.Global
 		setGlobalIndexVersion(tblInfo, idxInfo)
 
-		conditionString, err := CheckAndBuildIndexConditionString(tblInfo, indexOption.Condition)
+		var loc *time.Location
+		if ctx != nil {
+			loc = ctx.GetExprCtx().GetEvalCtx().Location()
+		}
+		conditionString, err := CheckAndBuildIndexConditionString(loc, tblInfo, indexOption.Condition)
 		if err != nil {
 			return nil, errors.Trace(err)
 		}
@@ -1619,6 +1624,9 @@ func checkPartialIndexOnTxnMerge(tblInfo *model.TableInfo, idxInfos []*model.Ind
 		if !idxInfo.HasCondition() {
 			continue
 		}
+		if _, ok := table.UTCTimestampPartialConditionColOffset(tblInfo, idxInfo.ConditionExprString); ok {
+			continue
+		}
 		for _, col := range idxInfo.AffectColumn {
 			if tblInfo.Columns[col.Offset].GetType() != mysql.TypeTimestamp {
 				continue
@@ -1628,8 +1636,8 @@ func checkPartialIndexOnTxnMerge(tblInfo *model.TableInfo, idxInfos []*model.Ind
 				return errors.Trace(err)
 			}
 			if _, ok := condition.(*ast.IsNullExpr); !ok {
-				// TIMESTAMP comparisons can disagree between backfill and DML sessions
-				// in different time zones. NULL predicates are independent of time zones.
+				// Legacy offset-less TIMESTAMP comparisons can disagree between backfill and DML sessions
+				// in different time zones. NULL predicates and UTC-normalized predicates are timezone-safe.
 				return dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs(
 					"TIMESTAMP comparisons with transactional backfill are not supported")
 			}
@@ -3001,7 +3009,7 @@ func (w *baseIndexWorker) fetchRowColVals(txn kv.Transaction, taskRange reorgBac
 					actualHandle = kv.NewPartitionHandle(taskRange.physicalTable.GetPhysicalID(), handle)
 				}
 				if idxInfo.HasCondition() {
-					matches, err := index.MeetPartialConditionWithChunk(w.rowDecoder.CurrentRowWithDefaultVal())
+					matches, err := index.MeetPartialConditionWithChunk(w.loc, w.rowDecoder.CurrentRowWithDefaultVal())
 					if err != nil {
 						return false, err
 					}
@@ -4596,10 +4604,14 @@ func renameHiddenColumns(tblInfo *model.TableInfo, from, to ast.CIStr) {
 }
 
 // CheckAndBuildIndexConditionString validates whether the given expression is compatible with
-// the table schema and returns a string representation of the expression.
-func CheckAndBuildIndexConditionString(tblInfo *model.TableInfo, indexConditionExpr ast.ExprNode) (string, error) {
+// the table schema, normalizes temporal literals using loc, and returns a string representation
+// of the expression.
+func CheckAndBuildIndexConditionString(loc *time.Location, tblInfo *model.TableInfo, indexConditionExpr ast.ExprNode) (string, error) {
 	if indexConditionExpr == nil {
 		return "", nil
+	}
+	if loc == nil {
+		loc = time.UTC
 	}
 
 	// Be careful, in `CREATE TABLE` statement, the `tblInfo.Partition` is always nil here. We have to
@@ -4609,8 +4621,8 @@ func CheckAndBuildIndexConditionString(tblInfo *model.TableInfo, indexConditionE
 			"partial index on partitioned table is not supported")
 	}
 
-	// check partial index condition expression
-	err := checkIndexCondition(tblInfo, indexConditionExpr)
+	// check and normalize partial index condition expression
+	normalizedExpr, err := checkIndexCondition(loc, tblInfo, indexConditionExpr)
 	if err != nil {
 		return "", errors.Trace(err)
 	}
@@ -4620,7 +4632,7 @@ func CheckAndBuildIndexConditionString(tblInfo *model.TableInfo, indexConditionE
 		format.RestoreSpacesAroundBinaryOperation | format.RestoreWithoutSchemaName | format.RestoreWithoutTableName
 	restoreCtx := format.NewRestoreCtx(restoreFlags, &sb)
 	sb.Reset()
-	err = indexConditionExpr.Restore(restoreCtx)
+	err = normalizedExpr.Restore(restoreCtx)
 	if err != nil {
 		return "", errors.Trace(err)
 	}
@@ -4628,7 +4640,64 @@ func CheckAndBuildIndexConditionString(tblInfo *model.TableInfo, indexConditionE
 	return sb.String(), nil
 }
 
-func checkIndexCondition(tblInfo *model.TableInfo, indexCondition ast.ExprNode) error {
+func formatMinimalFrac(microsec int) string {
+	if microsec == 0 {
+		return ""
+	}
+	return "." + strings.TrimRight(fmt.Sprintf("%06d", microsec), "0")
+}
+
+func normalizeTemporalPartialIndexLiteral(loc *time.Location, colInfo *model.ColumnInfo, rawStr string) (string, error) {
+	warnHandler := contextutil.NewStaticWarnHandler(0)
+	tc := types.NewContext(types.StrictFlags, loc, warnHandler)
+	invalidErr := func() error {
+		return dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs(
+			fmt.Sprintf("invalid %s literal %q for column `%s` in partial index condition",
+				colInfo.FieldType.String(), rawStr, colInfo.Name.O))
+	}
+
+	switch colInfo.GetType() {
+	case mysql.TypeTimestamp:
+		t, err := types.ParseTimestampToUTC(tc, rawStr, types.MaxFsp)
+		if err != nil || warnHandler.WarningCount() > 0 || t.IsZero() || t.InvalidZero() {
+			return "", invalidErr()
+		}
+		return fmt.Sprintf("%04d-%02d-%02d %02d:%02d:%02d%s+00:00",
+			t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), formatMinimalFrac(t.Microsecond())), nil
+	case mysql.TypeDatetime, mysql.TypeDate, mysql.TypeNewDate:
+		t, err := types.ParseTime(tc, rawStr, mysql.TypeDatetime, types.MaxFsp)
+		if err != nil || warnHandler.WarningCount() > 0 || t.IsZero() || t.InvalidZero() {
+			return "", invalidErr()
+		}
+		if !types.HasExplicitTimeZone(rawStr) {
+			return rawStr, nil
+		}
+		if colInfo.GetType() != mysql.TypeDatetime && t.Hour() == 0 && t.Minute() == 0 && t.Second() == 0 && t.Microsecond() == 0 {
+			return fmt.Sprintf("%04d-%02d-%02d", t.Year(), t.Month(), t.Day()), nil
+		}
+		return fmt.Sprintf("%04d-%02d-%02d %02d:%02d:%02d%s",
+			t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), formatMinimalFrac(t.Microsecond())), nil
+	case mysql.TypeDuration:
+		d, isNull, err := types.ParseDuration(tc, rawStr, types.MaxFsp)
+		if err != nil || isNull || warnHandler.WarningCount() > 0 {
+			return "", invalidErr()
+		}
+		if !types.HasExplicitTimeZone(rawStr) {
+			return rawStr, nil
+		}
+		micro := int((d.Duration.Abs() % time.Second) / time.Microsecond)
+		if micro == 0 {
+			d.Fsp = 0
+		} else {
+			d.Fsp = len(strings.TrimRight(fmt.Sprintf("%06d", micro), "0"))
+		}
+		return d.String(), nil
+	default:
+		return "", invalidErr()
+	}
+}
+
+func checkIndexCondition(loc *time.Location, tblInfo *model.TableInfo, indexCondition ast.ExprNode) (ast.ExprNode, error) {
 	// Only the following expressions are supported:
 	// 1. column IS NULL
 	// 2. column IS NOT NULL
@@ -4639,7 +4708,7 @@ func checkIndexCondition(tblInfo *model.TableInfo, indexCondition ast.ExprNode) 
 	//
 	// TODO: support more expressions in the future.
 	if indexCondition == nil {
-		return nil
+		return nil, nil
 	}
 
 	switch cond := indexCondition.(type) {
@@ -4647,25 +4716,25 @@ func checkIndexCondition(tblInfo *model.TableInfo, indexCondition ast.ExprNode) 
 		// `IS NULL` and `IS NOT NULL` are both in this branch.
 		columnName, ok := cond.Expr.(*ast.ColumnNameExpr)
 		if !ok {
-			return dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs(
+			return nil, dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs(
 				"partial index condition must include a column name in the IS NULL expression")
 		}
 		columnInfo := model.FindColumnInfo(tblInfo.Columns, columnName.Name.Name.L)
 		if columnInfo == nil {
-			return dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs(
+			return nil, dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs(
 				fmt.Sprintf("column name %s referenced in partial index condition is not found in table",
 					columnName.Name.Name.L))
 		}
 		if columnInfo.IsGenerated() {
-			return dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs(
+			return nil, dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs(
 				fmt.Sprintf("generated column %s cannot be used in partial index condition", columnName.Name.Name.L))
 		}
 
-		return nil
+		return indexCondition, nil
 	case *ast.BinaryOperationExpr:
 		if cond.Op != opcode.EQ && cond.Op != opcode.NE && cond.Op != opcode.GT &&
 			cond.Op != opcode.LT && cond.Op != opcode.GE && cond.Op != opcode.LE {
-			return dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs(
+			return nil, dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs(
 				fmt.Sprintf("binary operation %s is not supported", cond.Op.String()))
 		}
 
@@ -4676,7 +4745,7 @@ func checkIndexCondition(tblInfo *model.TableInfo, indexCondition ast.ExprNode) 
 			// maybe the right side is a column name
 			columnName, ok = cond.R.(*ast.ColumnNameExpr)
 			if !ok {
-				return dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs(
+				return nil, dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs(
 					"partial index condition must include a column name in the binary operation")
 			}
 
@@ -4686,19 +4755,19 @@ func checkIndexCondition(tblInfo *model.TableInfo, indexCondition ast.ExprNode) 
 		}
 		columnInfo := model.FindColumnInfo(tblInfo.Columns, columnName.Name.Name.L)
 		if columnInfo == nil {
-			return dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs(
+			return nil, dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs(
 				fmt.Sprintf("column name `%s` referenced in partial index condition is not found in table",
 					columnName.Name.Name.L))
 		}
 		if columnInfo.IsGenerated() {
-			return dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs(
+			return nil, dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs(
 				fmt.Sprintf("generated column %s cannot be used in partial index condition", columnName.Name.Name.L))
 		}
 
 		// The another side must be a literal value, and it must have the same type as the column.
 		constantExpr, ok := anotherSide.(ast.ValueExpr)
 		if !ok {
-			return dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs(
+			return nil, dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs(
 				"partial index condition must include a literal value on the other side of the binary operation")
 		}
 		// Reference `types.DefaultTypeForValue`, they are all possible types for literal values.
@@ -4722,33 +4791,33 @@ func checkIndexCondition(tblInfo *model.TableInfo, indexCondition ast.ExprNode) 
 				columnInfo.GetType() != mysql.TypeYear &&
 				columnInfo.GetType() != mysql.TypeEnum &&
 				columnInfo.GetType() != mysql.TypeSet {
-				return dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs(
+				return nil, dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs(
 					fmt.Sprintf("the type %s of the column `%s` in partial index condition is not compatible with the literal value type %s",
 						columnInfo.FieldType.String(), columnName.Name.Name.L, constantExpr.GetType().String()))
 			}
-			return nil
+			return indexCondition, nil
 		case mysql.TypeFloat, mysql.TypeDouble, mysql.TypeNewDecimal:
 			// the target column must be either a float or double type
 			// TODO: consider whether need to support decimal type in this branch
 			if columnInfo.GetType() != mysql.TypeFloat &&
 				columnInfo.GetType() != mysql.TypeDouble &&
 				columnInfo.GetType() != mysql.TypeNewDecimal {
-				return dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs(
+				return nil, dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs(
 					fmt.Sprintf("the type %s of the column `%s` in partial index condition is not compatible with the literal value type %s",
 						columnInfo.FieldType.String(), columnName.Name.Name.L, constantExpr.GetType().String()))
 			}
-			return nil
+			return indexCondition, nil
 		case mysql.TypeVarchar, mysql.TypeVarString, mysql.TypeString,
 			mysql.TypeTinyBlob, mysql.TypeMediumBlob, mysql.TypeLongBlob, mysql.TypeBlob:
 			if types.IsString(columnInfo.GetType()) {
 				// check the collation of the column and the literal value
 				if columnInfo.FieldType.GetCharset() != constantExpr.GetType().GetCharset() {
-					return dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs(
+					return nil, dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs(
 						fmt.Sprintf("the charset %s of the column `%s` in partial index condition is not compatible with the literal value charset %s",
 							columnInfo.FieldType.GetCharset(), columnName.Name.Name.L, constantExpr.GetType().GetCharset()))
 				}
 
-				return nil
+				return indexCondition, nil
 			}
 
 			// Allow to compare a datetime type column with a string literal, because we don't have a datetime literal.
@@ -4758,35 +4827,50 @@ func checkIndexCondition(tblInfo *model.TableInfo, indexCondition ast.ExprNode) 
 				columnInfo.GetType() == mysql.TypeDuration ||
 				columnInfo.GetType() == mysql.TypeNewDate ||
 				columnInfo.GetType() == mysql.TypeDatetime {
-				return nil
+				rawStr := constantExpr.GetDatumString()
+				normalizedStr, err := normalizeTemporalPartialIndexLiteral(loc, columnInfo, rawStr)
+				if err != nil {
+					return nil, err
+				}
+				if normalizedStr == rawStr {
+					return indexCondition, nil
+				}
+				cloned := *cond
+				normalizedExpr := ast.NewValueExpr(normalizedStr, constantExpr.GetType().GetCharset(), constantExpr.GetType().GetCollate())
+				if cond.L == anotherSide {
+					cloned.L = normalizedExpr
+				} else {
+					cloned.R = normalizedExpr
+				}
+				return &cloned, nil
 			}
 
 			// ENUM and SET are also allowed for string literal.
 			if columnInfo.GetType() == mysql.TypeEnum || columnInfo.GetType() == mysql.TypeSet {
-				return nil
+				return indexCondition, nil
 			}
 
-			return dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs(
+			return nil, dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs(
 				fmt.Sprintf("the type %s of the column `%s` in partial index condition is not compatible with the literal value type %s",
 					columnInfo.FieldType.String(), columnName.Name.Name.L, constantExpr.GetType().String()))
 		case mysql.TypeNull:
-			return dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs(
+			return nil, dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs(
 				"= NULL is not supported in partial index condition because it is always false")
 		case mysql.TypeTimestamp, mysql.TypeDate, mysql.TypeDuration, mysql.TypeNewDate,
 			mysql.TypeDatetime, mysql.TypeJSON, mysql.TypeEnum, mysql.TypeSet:
 			// The `DATE '2025-07-28'` is actually a `cast` function, so they are also not supported yet.
 			intest.Assert(false, "should never generate literal values of these types")
 
-			return dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs(
+			return nil, dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs(
 				fmt.Sprintf("the type %s of the literal value in partial index condition is not supported",
 					constantExpr.GetType().String()))
 		default:
-			return dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs(
+			return nil, dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs(
 				fmt.Sprintf("the type %s of the literal value in partial index condition is not supported",
 					constantExpr.GetType().String()))
 		}
 	default:
-		return dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs(
+		return nil, dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs(
 			"the kind of partial index condition is not supported")
 	}
 }

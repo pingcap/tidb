@@ -41,6 +41,7 @@ import (
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/codec"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/pingcap/tidb/pkg/util/rowcodec"
@@ -618,12 +619,76 @@ func TestMeetPartialCondition(t *testing.T) {
 
 		rowData := types.MakeDatums(tc.row...)
 
-		meet, err := idx.MeetPartialCondition(rowData)
+		meet, err := idx.MeetPartialCondition(time.UTC, rowData)
 		require.NoError(t, err)
 		require.Equal(t, tc.meet, meet)
 
 		tk.MustExec("drop table t")
 	}
+
+	t.Run("utc normalized vs legacy timestamp partial index", func(t *testing.T) {
+		shLoc := time.FixedZone("UTC+8", 8*3600)
+		nyFixed := time.FixedZone("UTC-5", -5*3600)
+
+		tk.MustExec("set time_zone = '+08:00'")
+		tk.MustExec("create table t_ts_norm (id int primary key, ts timestamp null, key idx_utc(id) where ts >= '2025-01-01 00:00:00')")
+		tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_ts_norm"))
+		require.NoError(t, err)
+		idxUTC := tbl.Indices()[0]
+		// Condition was normalized to +00:00 (2024-12-31 16:00:00+00:00).
+		require.Contains(t, idxUTC.Meta().ConditionExprString, "2024-12-31 16:00:00+00:00")
+
+		// Row written in +08:00 at 2025-01-01 00:00:00 (= 2024-12-31 16:00:00 UTC) matches.
+		tmSH, err := types.ParseTime(types.StrictContext.WithLocation(shLoc), "2025-01-01 00:00:00", mysql.TypeTimestamp, 0)
+		require.NoError(t, err)
+		rowSH := []types.Datum{types.NewIntDatum(1), types.NewTimeDatum(tmSH)}
+		origTM := rowSH[1].GetMysqlTime().String()
+		meet, err := idxUTC.MeetPartialCondition(shLoc, rowSH)
+		require.NoError(t, err)
+		require.True(t, meet)
+		// Caller's datum slice must never be mutated in place.
+		require.Equal(t, origTM, rowSH[1].GetMysqlTime().String())
+
+		// Row written in UTC-5 at 2024-12-31 11:00:00 (= 2024-12-31 16:00:00 UTC) also matches;
+		// 10:59:59 UTC-5 (= 15:59:59 UTC) does not match.
+		tmNYMatch, err := types.ParseTime(types.StrictContext.WithLocation(nyFixed), "2024-12-31 11:00:00", mysql.TypeTimestamp, 0)
+		require.NoError(t, err)
+		meet, err = idxUTC.MeetPartialCondition(nyFixed, []types.Datum{types.NewIntDatum(2), types.NewTimeDatum(tmNYMatch)})
+		require.NoError(t, err)
+		require.True(t, meet)
+
+		tmNYMiss, err := types.ParseTime(types.StrictContext.WithLocation(nyFixed), "2024-12-31 10:59:59", mysql.TypeTimestamp, 0)
+		require.NoError(t, err)
+		meet, err = idxUTC.MeetPartialCondition(nyFixed, []types.Datum{types.NewIntDatum(3), types.NewTimeDatum(tmNYMiss)})
+		require.NoError(t, err)
+		require.False(t, meet)
+
+		// Chunk evaluation path with NULL and non-NULL across timezone.
+		mr := chunk.MutRowFromTypes([]*types.FieldType{&tbl.Meta().Columns[0].FieldType, &tbl.Meta().Columns[1].FieldType})
+		mr.SetDatums(types.NewIntDatum(4), types.NewTimeDatum(tmSH))
+		meet, err = idxUTC.MeetPartialConditionWithChunk(shLoc, mr.ToRow())
+		require.NoError(t, err)
+		require.True(t, meet)
+
+		mr.SetDatums(types.NewIntDatum(5), types.NewDatum(nil))
+		meet, err = idxUTC.MeetPartialConditionWithChunk(shLoc, mr.ToRow())
+		require.NoError(t, err)
+		require.False(t, meet)
+
+		// Legacy offsetless ConditionExprString preserves original wall-clock behavior.
+		legacyTblInfo := tbl.Meta().Clone()
+		legacyIdxInfo := legacyTblInfo.Indices[0].Clone()
+		legacyIdxInfo.ConditionExprString = "`ts` >= '2025-01-01 00:00:00'"
+		idxLegacy, err := tables.NewIndex(legacyTblInfo.ID, legacyTblInfo, legacyIdxInfo)
+		require.NoError(t, err)
+		meet, err = idxLegacy.MeetPartialCondition(shLoc, rowSH)
+		require.NoError(t, err)
+		require.True(t, meet)
+		meet, err = idxLegacy.MeetPartialCondition(shLoc, []types.Datum{types.NewIntDatum(6), types.NewTimeDatum(tmNYMatch)})
+		require.NoError(t, err)
+		require.False(t, meet)
+		tk.MustExec("drop table t_ts_norm")
+	})
 }
 
 func TestPartialIndexDML(t *testing.T) {

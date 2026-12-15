@@ -484,7 +484,7 @@ func TestTableFromMetaWithCollateUsesFixedMode(t *testing.T) {
 		tbl, err := tables.TableFromMetaWithCollate(useNewCollate, autoid.NewAllocators(false), tblInfo)
 		require.NoError(t, err)
 		require.Equal(t, useNewCollate, tbl.UseNewCollate())
-		meet, err := tbl.Indices()[0].MeetPartialCondition(types.MakeDatums("a"))
+		meet, err := tbl.Indices()[0].MeetPartialCondition(time.UTC, types.MakeDatums("a"))
 		require.NoError(t, err)
 		require.Equal(t, useNewCollate, meet)
 	}

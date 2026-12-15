@@ -29,7 +29,10 @@ import (
 	"github.com/pingcap/tidb/pkg/dxf/framework/storage"
 	"github.com/pingcap/tidb/pkg/ingestor/errdef"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -247,6 +250,38 @@ func TestShouldAutoPauseExistingKVDiskFullTask(t *testing.T) {
 	require.True(t, job.IsPausingOrPausedBySystemForKVDiskFull())
 	require.Contains(t, job.PauseReason.Message, "TiFlash disk full")
 	require.Nil(t, job.ResumeReason)
+}
+
+func TestCheckPartialIndexOnTxnMerge(t *testing.T) {
+	tblInfo := &model.TableInfo{
+		Columns: []*model.ColumnInfo{
+			{ID: 1, Name: ast.NewCIStr("k"), Offset: 0, FieldType: *types.NewFieldType(mysql.TypeLong)},
+			{ID: 2, Name: ast.NewCIStr("ts"), Offset: 1, FieldType: *types.NewFieldType(mysql.TypeTimestamp)},
+		},
+	}
+	makeIdx := func(cond string) *model.IndexInfo {
+		return &model.IndexInfo{
+			Name:                ast.NewCIStr("idx"),
+			ConditionExprString: cond,
+			AffectColumn:        []*model.IndexColumn{{Name: ast.NewCIStr("ts"), Offset: 1}},
+		}
+	}
+
+	// UTC-normalized TIMESTAMP comparisons and NULL checks are allowed on txn-merge.
+	for _, allowed := range []string{
+		"`ts` >= '2025-01-01 00:00:00+00:00'",
+		"'2025-01-01 00:00:00+00:00' <= `ts`",
+		"`ts` is not null",
+		"`ts` is null",
+	} {
+		idx := makeIdx(allowed)
+		require.NoError(t, checkPartialIndexOnTxnMerge(tblInfo, []*model.IndexInfo{idx}), allowed)
+	}
+
+	// Legacy offsetless TIMESTAMP comparisons stay rejected on txn-merge.
+	legacyIdx := makeIdx("`ts` >= '2025-01-01 00:00:00'")
+	err := checkPartialIndexOnTxnMerge(tblInfo, []*model.IndexInfo{legacyIdx})
+	require.True(t, dbterror.ErrUnsupportedAddPartialIndex.Equal(err), "unexpected error: %v", err)
 }
 
 func TestModifyTaskParamLoop(t *testing.T) {

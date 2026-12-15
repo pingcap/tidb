@@ -198,7 +198,7 @@ func getKeysNeedCheckOneRow(ctx sessionctx.Context, t table.Table, row []types.D
 		if t.Meta().IsCommonHandle && v.Meta().Primary {
 			continue
 		}
-		ok, err1 := v.MeetPartialCondition(row)
+		ok, err1 := v.MeetPartialCondition(ctx.GetSessionVars().StmtCtx.TimeZone(), row)
 		if err1 != nil {
 			return nil, err1
 		}

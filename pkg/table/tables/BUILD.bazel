@@ -118,6 +118,7 @@ go_test(
         "//pkg/types",
         "//pkg/util",
         "//pkg/util/benchdaily",
+        "//pkg/util/chunk",
         "//pkg/util/codec",
         "//pkg/util/collate",
         "//pkg/util/context",
