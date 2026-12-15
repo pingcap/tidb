@@ -17,6 +17,7 @@ package jointest
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -990,4 +991,120 @@ func TestSingleTaskIncrementalIndexHashJoin(t *testing.T) {
 
 	tk.MustQuery("select /*+ inl_hash_join(t2,t1) */ * from t1 where t1.a not in (select t2.b from t2 where t2.b = t1.a)")
 	tk.MustQuery("select /*+ inl_hash_join(t2,t1) */ count(*) from t1 where t1.a not in (select t2.b from t2 where t2.b = t1.a)").Check(testkit.Rows("1"))
+}
+
+// TestIndexJoinHelperScan covers the prototype helper scan of an ordered index join under
+// LIMIT: whichever way the join finishes (lookups only, lookups answered from the helper
+// result, or the fallback join plus sort), the result must be the one the plain join returns.
+func TestIndexJoinHelperScan(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table h (id int primary key, grp int, created int, key idx_created (grp, created, id))")
+	tk.MustExec("create table c (row_id int, col int, v int, primary key (row_id, col), key idx_v (col, v, row_id))")
+	tk.MustExec("set @@cte_max_recursion_depth = 5000")
+	// 4000 outer rows; created is a permutation of id, so the required order is not the key order.
+	tk.MustExec("insert into h with recursive r(n) as (select 1 union all select n + 1 from r where n < 4000) select n, 1, (n * 7919) % 4001 from r")
+	// One inner row per outer row for col = 1; v < x matches x/1000 of them.
+	tk.MustExec("insert into c select id, 1, id % 1000 from h")
+	tk.MustExec("insert into c select id, 2, id % 1000 from h where id % 3 = 0")
+	tk.MustExec("analyze table h, c")
+
+	const (
+		fpFirst = "github.com/pingcap/tidb/pkg/executor/join/indexJoinHelperFirst"
+		fpNever = "github.com/pingcap/tidb/pkg/executor/join/indexJoinHelperNever"
+	)
+	joinQuery := func(x, limit int, desc bool) string {
+		order := "h.created, h.id"
+		if desc {
+			order = "h.created desc, h.id desc"
+		}
+		return fmt.Sprintf("select /*+ INL_JOIN(c) */ h.id, h.created from h join c on c.row_id = h.id "+
+			"where h.grp = 1 and c.col = 1 and c.v < %d order by %s limit %d", x, order, limit)
+	}
+	subQuery := func(x, limit int) string {
+		return fmt.Sprintf("select h.id, h.created from h where h.grp = 1 and h.id in "+
+			"(select /*+ QB_NAME(sq) */ c.row_id from c where c.col = 1 and c.v < %d) order by h.created, h.id limit %d", x, limit)
+	}
+	planText := func(sql string) string {
+		var sb strings.Builder
+		for _, row := range tk.MustQuery(sql).Rows() {
+			sb.WriteString(fmt.Sprint(row...))
+			sb.WriteString("\n")
+		}
+		return sb.String()
+	}
+
+	// With tidb_enable_adaptive_plan, an ordered join under a limit gets the helper and the
+	// fallback; any other index join gets a helper that is started lazily and no fallback.
+	tk.MustExec("set tidb_enable_adaptive_plan = 1")
+	plan := planText("explain " + joinQuery(10, 10, false))
+	require.Contains(t, plan, "IndexJoin", plan)
+	require.Contains(t, plan, "helper:", plan)
+	require.Contains(t, plan, "fallback:", plan)
+	tk.MustQuery("show warnings").Check(testkit.Rows())
+	noLimit := "select /*+ INL_JOIN(c) */ h.id from h join c on c.row_id = h.id where h.grp = 1 and c.col = 1 and c.v < 10"
+	lazyPlan := planText("explain " + noLimit)
+	require.Contains(t, lazyPlan, "(lazy)", lazyPlan)
+	require.NotContains(t, lazyPlan, "fallback:", lazyPlan)
+	lazyRows := tk.MustQuery(noLimit).Sort().Rows()
+	tk.MustExec("set tidb_enable_adaptive_plan = 0")
+	require.NotContains(t, planText("explain "+noLimit), "helper:")
+	tk.MustQuery(noLimit).Sort().Check(lazyRows)
+	require.NotContains(t, planText("explain "+joinQuery(10, 10, false)), "helper:")
+
+	// Expected results, from the plain join.
+	type testCase struct {
+		sql      string
+		expected [][]any
+	}
+	var cases []testCase
+	for _, x := range []int{0, 1, 10, 500, 1000} {
+		for _, limit := range []int{1, 10, 100, 3000} {
+			for _, sql := range []string{joinQuery(x, limit, false), joinQuery(x, limit, true), subQuery(x, limit)} {
+				cases = append(cases, testCase{sql: sql, expected: tk.MustQuery(sql).Rows()})
+			}
+		}
+	}
+	checkAll := func(mode string) {
+		for _, c := range cases {
+			tk.MustQuery(c.sql).Check(c.expected)
+		}
+		_ = mode
+	}
+	indexJoinInfo := func(sql string) string {
+		for _, row := range tk.MustQuery("explain analyze " + sql).Rows() {
+			if strings.Contains(row[0].(string), "IndexJoin") {
+				return row[5].(string)
+			}
+		}
+		require.Fail(t, "no IndexJoin in the plan", sql)
+		return ""
+	}
+	usedHelper := regexp.MustCompile(`helper:\{build:[^,]+, rows:\d+, tasks:[1-9]`)
+
+	tk.MustExec("set tidb_enable_adaptive_plan = 1")
+	// 1. The helper races the lookups: any of the three ways may finish the join.
+	for range 3 {
+		checkAll("race")
+	}
+
+	// 2. The helper finishes before the first lookup.
+	require.NoError(t, failpoint.Enable(fpFirst, "return"))
+	checkAll("helper first")
+	// Few inner rows (4 of 4000): the join falls back to the opposite direction and sorts.
+	info := indexJoinInfo(joinQuery(1, 10, false))
+	require.Contains(t, info, "fallback:{", info)
+	// Half of the outer rows match and only 10 are needed: lookups are answered from the helper.
+	info = indexJoinInfo(joinQuery(500, 10, false))
+	require.Regexp(t, usedHelper, info)
+	require.NotContains(t, info, "fallback:{", info)
+	require.NoError(t, failpoint.Disable(fpFirst))
+
+	// 3. The helper never finishes: lookups alone complete the join and the helper is cancelled.
+	require.NoError(t, failpoint.Enable(fpNever, "return"))
+	checkAll("helper never")
+	info = indexJoinInfo(joinQuery(1, 10, false))
+	require.NotContains(t, info, "helper:{", info)
+	require.NoError(t, failpoint.Disable(fpNever))
 }
