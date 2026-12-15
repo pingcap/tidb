@@ -403,7 +403,10 @@ func (c *index) create(sctx table.MutateContext, txn kv.Transaction, indexedValu
 			}
 			if keyIsTempIdxKey {
 				tempVal := tablecodec.TempIndexValueElem{Value: idxVal, KeyVer: keyVer, Distinct: distinct}
-				val = tempVal.Encode(oldTempVal)
+				val, err = appendTempIndexValue(oldTempVal, &tempVal)
+				if err != nil {
+					return nil, err
+				}
 				// during some step of add-index, such as in write-reorg state, this
 				// key is THE temp index key.
 				err = txn.GetMemBuffer().Set(key, val)
@@ -423,7 +426,10 @@ func (c *index) create(sctx table.MutateContext, txn kv.Transaction, indexedValu
 			}
 			if len(tempKey) > 0 {
 				tempVal := tablecodec.TempIndexValueElem{Value: idxVal, KeyVer: keyVer, Distinct: distinct}
-				val = tempVal.Encode(oldTempVal)
+				val, err = appendTempIndexValue(oldTempVal, &tempVal)
+				if err != nil {
+					return nil, err
+				}
 				err = txn.GetMemBuffer().Set(tempKey, val)
 				if err != nil {
 					return nil, err
@@ -516,7 +522,10 @@ func (c *index) create(sctx table.MutateContext, txn kv.Transaction, indexedValu
 			if hasTempKey {
 				if keyIsTempIdxKey {
 					tempVal := tablecodec.TempIndexValueElem{Value: idxVal, KeyVer: keyVer, Distinct: true}
-					val = tempVal.Encode(value)
+					val, err = appendTempIndexValue(value, &tempVal)
+					if err != nil {
+						return nil, err
+					}
 				}
 				err = txn.GetMemBuffer().Set(key, val)
 				if err != nil {
@@ -527,7 +536,10 @@ func (c *index) create(sctx table.MutateContext, txn kv.Transaction, indexedValu
 				}
 				if len(tempKey) > 0 {
 					tempVal := tablecodec.TempIndexValueElem{Value: idxVal, KeyVer: keyVer, Distinct: true}
-					val = tempVal.Encode(value)
+					val, err = appendTempIndexValue(value, &tempVal)
+					if err != nil {
+						return nil, err
+					}
 					err = txn.GetMemBuffer().Set(tempKey, val)
 					if err != nil {
 						return nil, err
@@ -631,8 +643,10 @@ func (c *index) Delete(ctx table.MutateContext, txn kv.Transaction, indexedValue
 				}
 			}
 			if len(tempKey) > 0 {
-				// Append to the end of the origin value for distinct value.
-				tempVal := tempValElem.Encode(originTempVal)
+				tempVal, err := appendTempIndexValue(originTempVal, &tempValElem)
+				if err != nil {
+					return err
+				}
 				err = txn.GetMemBuffer().Set(tempKey, tempVal)
 				if err != nil {
 					return err
@@ -859,6 +873,40 @@ func FetchDuplicatedHandleForTempIndexKey(ctx context.Context, tempKey kv.Key,
 	// The value in temp index is not the delete marker.
 	h, err := tablecodec.DecodeHandleInIndexValue(curElem.Value)
 	return h, tempRawVal, err
+}
+
+// appendTempIndexValue compacts histories that meet the thresholds for both size
+// and entry count, keeping the latest operation per handle in survivor order.
+func appendTempIndexValue(oldValue []byte, elem *tablecodec.TempIndexValueElem) ([]byte, error) {
+	const compactThreshold = 64
+	if !elem.Distinct || len(oldValue) == 0 {
+		return elem.Encode(nil), nil
+	}
+	value := elem.Encode(oldValue)
+	if len(value) <= compactThreshold {
+		return value, nil
+	}
+	history, err := tablecodec.DecodeTempIndexValue(value)
+	if err != nil {
+		return nil, err
+	}
+	// Large handles can exceed the byte threshold with very little history.
+	if len(history) < 4 {
+		return value, nil
+	}
+	for _, item := range history {
+		if !item.Delete {
+			item.Handle, err = tablecodec.DecodeHandleInIndexValue(item.Value)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	value = nil
+	for _, item := range history.FilterOverwritten() {
+		value = item.Encode(value)
+	}
+	return value, nil
 }
 
 func fetchOriginDuplicatedHandle(ctx context.Context, tempKey kv.Key, txn kv.Transaction) (kv.Handle, error) {
