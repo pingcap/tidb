@@ -19,29 +19,92 @@ package roaringbytes
 
 import (
 	"bytes"
+	"encoding/binary"
+	"fmt"
 
 	"github.com/RoaringBitmap/roaring"
 	"github.com/RoaringBitmap/roaring/roaring64"
 )
 
+// maxValidatableCardinality is the upper bound on element count for which we
+// run iterator-based strict-ordering validation after deserialization. Array
+// containers (the only container type that can carry duplicate or misordered
+// values) hold at most 4096 elements by spec; this threshold covers bitmaps
+// that consist entirely of array containers. For larger bitmaps the library
+// uses bitset or run-length containers, which are structurally ordered by
+// construction, so full iteration is unnecessary.
+const maxValidatableCardinality = 65536
+
 // ReadPortable32 deserializes a 32-bit Roaring bitmap from its portable wire format.
-// Returns an error if data is malformed; never panics.
+// Returns an error if data is malformed or contains duplicate/unordered values in
+// small (array-container) bitmaps; never panics.
 func ReadPortable32(data []byte) (*roaring.Bitmap, error) {
+	if len(data) < 8 {
+		return nil, fmt.Errorf("roaring: data too short: %d bytes", len(data))
+	}
 	bm := roaring.New()
 	_, err := bm.ReadFrom(bytes.NewReader(data))
 	if err != nil {
 		return nil, err
 	}
+	// Validate sorted uniqueness for bitmaps small enough to use array containers.
+	// ReadFrom does not enforce this invariant; a crafted payload with [1,1,3]
+	// would be accepted and return a wrong cardinality of 3.
+	if bm.GetCardinality() <= maxValidatableCardinality {
+		it := bm.Iterator()
+		if it.HasNext() {
+			prev := it.Next()
+			for it.HasNext() {
+				v := it.Next()
+				if v <= prev {
+					return nil, fmt.Errorf("roaring: bitmap values not strictly increasing (%d >= %d)", prev, v)
+				}
+				prev = v
+			}
+		}
+	}
 	return bm, nil
 }
 
 // ReadPortable64 deserializes a 64-bit Roaring bitmap from its portable wire format.
-// Returns an error if data is malformed; never panics.
+// Returns an error if data is malformed or contains duplicate/unordered values in
+// small (array-container) bitmaps; never panics.
+//
+// The 64-bit portable format begins with a uint64 LE container count. Each container
+// occupies at least 4 bytes for its high-32-bit key plus 8 bytes for the smallest
+// valid serialized 32-bit bitmap (empty container). We validate this bound before
+// calling ReadFrom to prevent crafted payloads from triggering multi-GiB allocations
+// or slice-bounds panics inside the library (e.g. 0x0000004000000000 declares 2^30
+// containers; 0xffffffffffffffff wraps and panics).
 func ReadPortable64(data []byte) (*roaring64.Bitmap, error) {
+	if len(data) < 8 {
+		return nil, fmt.Errorf("roaring64: data too short: %d bytes", len(data))
+	}
+	// First 8 bytes: number of 32-bit containers (uint64 LE).
+	// minBytesPerContainer: 4-byte key + 8-byte minimal 32-bit bitmap = 12.
+	count := binary.LittleEndian.Uint64(data[:8])
+	const minBytesPerContainer = 12
+	if count > uint64(len(data)-8)/minBytesPerContainer {
+		return nil, fmt.Errorf("roaring64: declared container count %d exceeds payload capacity", count)
+	}
 	bm := roaring64.New()
 	_, err := bm.ReadFrom(bytes.NewReader(data))
 	if err != nil {
 		return nil, err
+	}
+	// Same iterator-based ordering check as ReadPortable32.
+	if bm.GetCardinality() <= maxValidatableCardinality {
+		it := bm.Iterator()
+		if it.HasNext() {
+			prev := it.Next()
+			for it.HasNext() {
+				v := it.Next()
+				if v <= prev {
+					return nil, fmt.Errorf("roaring64: bitmap values not strictly increasing (%d >= %d)", prev, v)
+				}
+				prev = v
+			}
+		}
 	}
 	return bm, nil
 }

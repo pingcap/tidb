@@ -118,6 +118,53 @@ func TestCorruptBytes(t *testing.T) {
 	require.Error(t, err)
 }
 
+// TestOOMProtection verifies that crafted payloads with absurdly large declared container
+// counts are rejected before ReadFrom is called, preventing multi-GiB allocations or panics.
+func TestOOMProtection(t *testing.T) {
+	// 2^30 containers declared, only 8 bytes of payload: would allocate ~13 GiB without guard.
+	// count=0x40000000 in LE = bytes [0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00]
+	crafted := []byte{0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00}
+	_, err := roaringbytes.ReadPortable64(crafted)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "exceeds payload capacity")
+
+	// All-ones container count would overflow and panic without the guard.
+	_, err = roaringbytes.ReadPortable64([]byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF})
+	require.Error(t, err)
+
+	// Valid empty 64-bit bitmap: 8 bytes declaring 0 containers — must succeed.
+	bm, err := roaringbytes.ReadPortable64([]byte{0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00})
+	require.NoError(t, err)
+	require.Equal(t, uint64(0), bm.GetCardinality())
+}
+
+// TestStructuralValidation verifies that array containers with duplicate values are rejected
+// and that valid sorted-unique arrays are accepted.
+func TestStructuralValidation(t *testing.T) {
+	// Valid [1,2,3] must be accepted.
+	data := buildPortable32(1, 2, 3)
+	bm, err := roaringbytes.ReadPortable32(data)
+	require.NoError(t, err)
+	require.Equal(t, uint64(3), bm.GetCardinality())
+
+	// Manually crafted 32-bit bitmap with duplicate array values [1, 1, 3].
+	// Format observed from WriteTo: cookie(4) | D(4) | (key,card-1)(4×D) | offset(4×D) | values...
+	// cookie=12346 (SERIAL_COOKIE_NO_RUNCONTAINER), D=1, key=0, card-1=2, offset=16, values=[1,1,3]
+	crafted32 := []byte{
+		0x3A, 0x30, 0x00, 0x00, // cookie = 12346
+		0x01, 0x00, 0x00, 0x00, // D = 1 container
+		0x00, 0x00,             // key[0] = 0
+		0x02, 0x00,             // cardinality[0]-1 = 2 (3 values)
+		0x10, 0x00, 0x00, 0x00, // offset[0] = 16 (data starts at byte 16)
+		0x01, 0x00, // value 1
+		0x01, 0x00, // value 1 (duplicate → not strictly increasing)
+		0x03, 0x00, // value 3
+	}
+	_, err = roaringbytes.ReadPortable32(crafted32)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "not strictly increasing")
+}
+
 func TestReadPortable32(t *testing.T) {
 	data := buildPortable32(5, 10, 15)
 	bm, err := roaringbytes.ReadPortable32(data)

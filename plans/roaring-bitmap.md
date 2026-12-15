@@ -107,7 +107,7 @@ Build and test:
 
 Regenerate threadsafe file (already done; re-run if any builtin*Sig struct changes):
 
-    cd pkg/expression && go generate .
+    (cd pkg/expression && go generate .)
 
 Bazel (requires Bazel/Bazelisk):
 

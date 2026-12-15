@@ -22,23 +22,24 @@ import (
 	"github.com/pingcap/tidb/pkg/util/roaringbytes"
 )
 
-// roaring64_contains vectorized eval.
-// When arg[0] (the bitmap blob) is a constant within the query, it is deserialized
-// once per batch rather than once per row — avoids copying a ~2 MB bitmap 1024 times.
-
 func (b *builtinRoaring64ContainsSig) vectorized() bool { return true }
 
+// vecEvalInt evaluates roaring64_contains over a batch of rows.
+//
+// When the bitmap argument is constant within the query (ConstLevel >= ConstOnlyInContext,
+// which is the common case — scalar subquery results are folded to constants), the blob
+// is evaluated once via EvalString and decoded at most once per batch, skipping VecEvalString
+// entirely. VecEvalString on a Constant copies the full blob once per row (N × blob_size
+// allocated before the first decode); for a ~2 MiB bitmap and a 1024-row batch that is
+// ~2 GiB of unnecessary copies.
+//
+// The decode is deferred until the first non-null row so that corrupt bytes in a fully-NULL
+// batch return NULL rather than an error.
 func (b *builtinRoaring64ContainsSig) vecEvalInt(ctx EvalContext, input *chunk.Chunk, result *chunk.Column) error {
 	n := input.NumRows()
 
-	bitmapBuf, err := b.bufAllocator.get()
-	if err != nil {
-		return err
-	}
-	defer b.bufAllocator.put(bitmapBuf)
-	if err := b.args[0].VecEvalString(ctx, input, bitmapBuf); err != nil {
-		return err
-	}
+	result.ResizeInt64(n, false)
+	i64s := result.Int64s()
 
 	idBuf, err := b.bufAllocator.get()
 	if err != nil {
@@ -49,36 +50,53 @@ func (b *builtinRoaring64ContainsSig) vecEvalInt(ctx EvalContext, input *chunk.C
 		return err
 	}
 
-	result.ResizeInt64(n, false)
-	result.MergeNulls(bitmapBuf, idBuf)
-	i64s := result.Int64s()
-
-	// Constant-bitmap fast path: decode once per batch.
-	isConstBitmap := b.args[0].ConstLevel() >= ConstOnlyInContext
-	var constBm *roaring64.Bitmap
-	if isConstBitmap && n > 0 && !bitmapBuf.IsNull(0) {
-		constBm, err = roaringbytes.ReadPortable64(bitmapBuf.GetBytes(0))
+	if b.args[0].ConstLevel() >= ConstOnlyInContext {
+		bitmapStr, isNull, err := b.args[0].EvalString(ctx, chunk.Row{})
 		if err != nil {
-			return errWrongValueForType.GenWithStackByArgs("bytes", "(bitmap)", ast.Roaring64Contains)
+			return err
 		}
+		if isNull {
+			result.ResizeInt64(n, true)
+			return nil
+		}
+		result.MergeNulls(idBuf)
+		bitmapBytes := []byte(bitmapStr)
+		var constBm *roaring64.Bitmap
+		for i := range n {
+			if result.IsNull(i) {
+				continue
+			}
+			if constBm == nil {
+				constBm, err = roaringbytes.ReadPortable64(bitmapBytes)
+				if err != nil {
+					return errWrongValueForType.GenWithStackByArgs("bytes", "(bitmap)", ast.Roaring64Contains)
+				}
+			}
+			if constBm.Contains(uint64(idBuf.GetInt64(i))) {
+				i64s[i] = 1
+			} else {
+				i64s[i] = 0
+			}
+		}
+		return nil
 	}
 
+	bitmapBuf, err := b.bufAllocator.get()
+	if err != nil {
+		return err
+	}
+	defer b.bufAllocator.put(bitmapBuf)
+	if err := b.args[0].VecEvalString(ctx, input, bitmapBuf); err != nil {
+		return err
+	}
+	result.MergeNulls(bitmapBuf, idBuf)
 	for i := range n {
 		if result.IsNull(i) {
 			continue
 		}
-		var bm *roaring64.Bitmap
-		if isConstBitmap {
-			if constBm == nil {
-				result.SetNull(i, true)
-				continue
-			}
-			bm = constBm
-		} else {
-			bm, err = roaringbytes.ReadPortable64(bitmapBuf.GetBytes(i))
-			if err != nil {
-				return errWrongValueForType.GenWithStackByArgs("bytes", "(bitmap)", ast.Roaring64Contains)
-			}
+		bm, err := roaringbytes.ReadPortable64(bitmapBuf.GetBytes(i))
+		if err != nil {
+			return errWrongValueForType.GenWithStackByArgs("bytes", "(bitmap)", ast.Roaring64Contains)
 		}
 		if bm.Contains(uint64(idBuf.GetInt64(i))) {
 			i64s[i] = 1
@@ -88,8 +106,6 @@ func (b *builtinRoaring64ContainsSig) vecEvalInt(ctx EvalContext, input *chunk.C
 	}
 	return nil
 }
-
-// roaring64_cardinality vectorized eval.
 
 func (b *builtinRoaring64CardinalitySig) vectorized() bool { return true }
 
@@ -122,22 +138,17 @@ func (b *builtinRoaring64CardinalitySig) vecEvalInt(ctx EvalContext, input *chun
 	return nil
 }
 
-// roaring_contains vectorized eval.
-// Same constant-bitmap optimization as roaring64_contains.
-
 func (b *builtinRoaringContainsSig) vectorized() bool { return true }
 
+// vecEvalInt evaluates roaring_contains over a batch of rows.
+// Same constant-bitmap optimization as builtinRoaring64ContainsSig.vecEvalInt.
+// The bitmap decode is additionally deferred until after the out-of-range check
+// so that IDs outside [0, 2^32) never trigger a decode.
 func (b *builtinRoaringContainsSig) vecEvalInt(ctx EvalContext, input *chunk.Chunk, result *chunk.Column) error {
 	n := input.NumRows()
 
-	bitmapBuf, err := b.bufAllocator.get()
-	if err != nil {
-		return err
-	}
-	defer b.bufAllocator.put(bitmapBuf)
-	if err := b.args[0].VecEvalString(ctx, input, bitmapBuf); err != nil {
-		return err
-	}
+	result.ResizeInt64(n, false)
+	i64s := result.Int64s()
 
 	idBuf, err := b.bufAllocator.get()
 	if err != nil {
@@ -148,41 +159,64 @@ func (b *builtinRoaringContainsSig) vecEvalInt(ctx EvalContext, input *chunk.Chu
 		return err
 	}
 
-	result.ResizeInt64(n, false)
-	result.MergeNulls(bitmapBuf, idBuf)
-	i64s := result.Int64s()
-
-	isConstBitmap := b.args[0].ConstLevel() >= ConstOnlyInContext
-	var constBm *roaring.Bitmap
-	if isConstBitmap && n > 0 && !bitmapBuf.IsNull(0) {
-		constBm, err = roaringbytes.ReadPortable32(bitmapBuf.GetBytes(0))
+	if b.args[0].ConstLevel() >= ConstOnlyInContext {
+		bitmapStr, isNull, err := b.args[0].EvalString(ctx, chunk.Row{})
 		if err != nil {
-			return errWrongValueForType.GenWithStackByArgs("bytes", "(bitmap)", ast.RoaringContains)
+			return err
 		}
+		if isNull {
+			result.ResizeInt64(n, true)
+			return nil
+		}
+		result.MergeNulls(idBuf)
+		bitmapBytes := []byte(bitmapStr)
+		var constBm *roaring.Bitmap
+		for i := range n {
+			if result.IsNull(i) {
+				continue
+			}
+			id := idBuf.GetInt64(i)
+			// IDs outside uint32 range are never in a 32-bit bitmap.
+			if id < 0 || id > 0xFFFFFFFF {
+				i64s[i] = 0
+				continue
+			}
+			if constBm == nil {
+				constBm, err = roaringbytes.ReadPortable32(bitmapBytes)
+				if err != nil {
+					return errWrongValueForType.GenWithStackByArgs("bytes", "(bitmap)", ast.RoaringContains)
+				}
+			}
+			if constBm.Contains(uint32(id)) {
+				i64s[i] = 1
+			} else {
+				i64s[i] = 0
+			}
+		}
+		return nil
 	}
 
+	bitmapBuf, err := b.bufAllocator.get()
+	if err != nil {
+		return err
+	}
+	defer b.bufAllocator.put(bitmapBuf)
+	if err := b.args[0].VecEvalString(ctx, input, bitmapBuf); err != nil {
+		return err
+	}
+	result.MergeNulls(bitmapBuf, idBuf)
 	for i := range n {
 		if result.IsNull(i) {
 			continue
 		}
 		id := idBuf.GetInt64(i)
-		// IDs outside uint32 range are never in a 32-bit bitmap.
 		if id < 0 || id > 0xFFFFFFFF {
 			i64s[i] = 0
 			continue
 		}
-		var bm *roaring.Bitmap
-		if isConstBitmap {
-			if constBm == nil {
-				result.SetNull(i, true)
-				continue
-			}
-			bm = constBm
-		} else {
-			bm, err = roaringbytes.ReadPortable32(bitmapBuf.GetBytes(i))
-			if err != nil {
-				return errWrongValueForType.GenWithStackByArgs("bytes", "(bitmap)", ast.RoaringContains)
-			}
+		bm, err := roaringbytes.ReadPortable32(bitmapBuf.GetBytes(i))
+		if err != nil {
+			return errWrongValueForType.GenWithStackByArgs("bytes", "(bitmap)", ast.RoaringContains)
 		}
 		if bm.Contains(uint32(id)) {
 			i64s[i] = 1
@@ -192,8 +226,6 @@ func (b *builtinRoaringContainsSig) vecEvalInt(ctx EvalContext, input *chunk.Chu
 	}
 	return nil
 }
-
-// roaring_cardinality vectorized eval.
 
 func (b *builtinRoaringCardinalitySig) vectorized() bool { return true }
 
