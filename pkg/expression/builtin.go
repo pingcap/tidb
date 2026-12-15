@@ -846,6 +846,9 @@ var funcs = map[string]functionClass{
 	ast.SessionUser:  &userFunctionClass{baseFunctionClass{ast.SessionUser, 0, 0}},
 	ast.SystemUser:   &userFunctionClass{baseFunctionClass{ast.SystemUser, 0, 0}},
 
+	// See https://dev.mysql.com/doc/refman/8.4/en/information-functions.html#function_version-with-update
+	ast.VersionWithUpdate: &versionWithUpdateFunctionClass{baseFunctionClass{ast.VersionWithUpdate, 0, 0}},
+
 	// See https://dev.mysql.com/doc/refman/8.0/en/performance-schema-functions.html
 	ast.FormatBytes:    &formatBytesFunctionClass{baseFunctionClass{ast.FormatBytes, 1, 1}},
 	ast.FormatNanoTime: &formatNanoTimeFunctionClass{baseFunctionClass{ast.FormatNanoTime, 1, 1}},

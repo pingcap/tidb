@@ -30,6 +30,7 @@ var UnCacheableFunctions = map[string]struct{}{
 	ast.LastInsertId:         {},
 	ast.RowCount:             {},
 	ast.Version:              {},
+	ast.VersionWithUpdate:    {},
 	ast.Like:                 {},
 	// SETVAR called by name is a user variable assignment, which is not cached
 	// either. Its masking policy check depends on the session planning it, and
@@ -156,6 +157,7 @@ var IllegalFunctions4GeneratedColumns = map[string]struct{}{
 	ast.UUIDShort:            {},
 	ast.Values:               {},
 	ast.Version:              {},
+	ast.VersionWithUpdate:    {},
 }
 
 // IsDeferredFunctions checks whether the function is in DeferredFunctions.
