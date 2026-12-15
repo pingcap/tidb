@@ -65,6 +65,22 @@ fn binary_prepared_execution_reuses_select_plan() {
     );
 }
 
+/// An execution without a matched binding keys the cache by the session's
+/// memoized environment itself, not a copy of it.
+#[test]
+fn an_unbound_execution_key_is_the_shared_environment() {
+    let mut session = Session::new();
+    session.run("SELECT 1").unwrap();
+    let shared = session.prepared_plan_cache_environment().unwrap();
+    let unbound = session.prepared_plan_cache_environment_for_binding(None).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&shared, &unbound));
+    let empty = session.prepared_plan_cache_environment_for_binding(Some("")).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&shared, &empty));
+    let bound = session.prepared_plan_cache_environment_for_binding(Some("SELECT 1")).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&shared, &bound));
+    assert!(*bound != *shared);
+}
+
 #[test]
 fn unchanged_session_reuses_the_prepared_plan_cache_environment() {
     let mut session = Session::new();
@@ -2865,7 +2881,7 @@ fn result_output_names_carry_each_column_origin() {
     let (names, current_db) = session.last_result_output_names();
     assert_eq!(current_db, "test");
     assert_eq!(
-        spelled(names),
+        spelled(&names.to_vec()),
         [
             row(["test", "x", "origin_t", "d", "d"]),
             row(["", "", "", "e", ""])
@@ -2885,7 +2901,7 @@ fn result_output_names_carry_each_column_origin() {
         session.run("EXECUTE s USING @id").unwrap();
         let (names, current_db) = session.last_result_output_names();
         assert_eq!(current_db, "test");
-        assert_eq!(spelled(names), [row(["test", "x", "origin_t", "d", "d"])]);
+        assert_eq!(spelled(&names.to_vec()), [row(["test", "x", "origin_t", "d", "d"])]);
     }
     // The second EXECUTE served the cached plan.
     assert_eq!(cache_flag(&mut session), "1");

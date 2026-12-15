@@ -403,14 +403,14 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         }
         let number = |name: &str, default: f64| {
             self.session_vars()
-                .get_system(name)
+                .system_value(name)
                 .ok()
                 .and_then(|value| value.parse::<f64>().ok())
                 .unwrap_or(default)
         };
         let enabled = |name: &str, default: bool| {
             self.session_vars()
-                .get_system(name)
+                .system_value(name)
                 .ok()
                 .map(|value| value.eq_ignore_ascii_case("on") || value == "1")
                 .unwrap_or(default)
@@ -443,7 +443,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 ),
                 allow_use_modify_count: self
                     .session_vars()
-                    .get_system(tidb_vardef::tidb_vars::TIDB_OPT_OBJECTIVE)
+                    .system_value(tidb_vardef::tidb_vars::TIDB_OPT_OBJECTIVE)
                     .ok()
                     .is_none_or(|value| {
                         !value
@@ -452,7 +452,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 selectivity_factor: self.session_vars().selectivity_factor(),
                 default_str_match_selectivity: self
                     .session_vars()
-                    .get_system(tidb_vardef::tidb_vars::TIDB_DEFAULT_STR_MATCH_SELECTIVITY)
+                    .system_value(tidb_vardef::tidb_vars::TIDB_DEFAULT_STR_MATCH_SELECTIVITY)
                     .ok()
                     .and_then(|value| value.parse::<f64>().ok())
                     .unwrap_or(
@@ -464,7 +464,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 ) as i64,
                 opt_prefix_index_single_scan: self
                     .session_vars()
-                    .get_system(tidb_vardef::tidb_vars::TIDB_OPT_PREFIX_INDEX_SINGLE_SCAN)
+                    .system_value(tidb_vardef::tidb_vars::TIDB_OPT_PREFIX_INDEX_SINGLE_SCAN)
                     .ok()
                     .map_or(
                         tidb_vardef::defaults::DEF_TIDB_OPT_PREFIX_INDEX_SINGLE_SCAN,
@@ -472,7 +472,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     ),
                 regard_null_as_point: self
                     .session_vars()
-                    .get_system(tidb_vardef::tidb_vars::TIDB_REGARD_NULL_AS_POINT)
+                    .system_value(tidb_vardef::tidb_vars::TIDB_REGARD_NULL_AS_POINT)
                     .ok()
                     .map_or(
                         tidb_vardef::defaults::DEF_TIDB_REGARD_NULL_AS_POINT,
@@ -499,7 +499,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 ),
                 exponent: self
                     .session_vars()
-                    .get_system(tidb_vardef::tidb_vars::TIDB_OPT_CORRELATION_EXP_FACTOR)
+                    .system_value(tidb_vardef::tidb_vars::TIDB_OPT_CORRELATION_EXP_FACTOR)
                     .ok()
                     .and_then(|value| value.parse::<i64>().ok())
                     .unwrap_or(tidb_vardef::defaults::DEF_OPT_CORRELATION_EXP_FACTOR),
@@ -557,7 +557,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         env.session.enable_paging = enabled("tidb_enable_paging", true);
         env.session.use_hash_join_v2 = self
             .session_vars()
-            .get_system(tidb_vardef::tidb_vars::TIDB_HASH_JOIN_VERSION)
+            .system_value(tidb_vardef::tidb_vars::TIDB_HASH_JOIN_VERSION)
             .ok()
             .is_none_or(|value| tidb_executor_join_joinversion::is_optimized_version(&value))
             && tidb_executor_join_joinversion::is_hash_join_v2_supported();
@@ -870,7 +870,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         // (`TidbOptUint64`, so an unreadable value is the default 0).
         let uint_var = |name: &str| {
             self.session_vars()
-                .get_system(name)
+                .system_value(name)
                 .ok()
                 .and_then(|value| value.parse::<u64>().ok())
                 .unwrap_or(0)
@@ -900,13 +900,13 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         let defaults = crate::DdlReorgVars::default();
         let int_var = |name: &str, default: i64| {
             self.session_vars()
-                .get_system(name)
+                .system_value(name)
                 .ok()
                 .and_then(|value| value.parse::<i64>().ok())
                 .unwrap_or(default)
         };
         let bool_var = |name: &str, default: bool| {
-            self.session_vars().get_system(name).map_or(default, |value| {
+            self.session_vars().system_value(name).map_or(default, |value| {
                 tidb_vardef::option_values::tidb_opt_on(&value)
             })
         };
@@ -1041,7 +1041,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     ) -> Result<(), DriverError> {
         let read_staleness = self
             .session_vars()
-            .get_system("tidb_read_staleness")
+            .system_value("tidb_read_staleness")
             .unwrap_or_default()
             .parse::<i64>()
             .unwrap_or(0);
@@ -1065,7 +1065,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     /// (`job.CDCWriteSource`): a DDL replicated by TiCDC skips BDR admission.
     fn ddl_cdc_write_source(&self) -> u64 {
         self.session_vars()
-            .get_system(tidb_vardef::tidb_vars::TIDB_CDC_WRITE_SOURCE)
+            .system_value(tidb_vardef::tidb_vars::TIDB_CDC_WRITE_SOURCE)
             .ok()
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(0)
@@ -1158,7 +1158,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             tidb_sessionctx::IndexLookupPushDownSession {
                 repeatable_read: self
                     .session_vars()
-                    .get_system("transaction_isolation")
+                    .system_value("transaction_isolation")
                     .is_ok_and(|value| value.eq_ignore_ascii_case("REPEATABLE-READ")),
                 // The statement's `GetReplicaRead` replaces this per statement.
                 leader_read: self.session_vars().replica_read() == crate::ReplicaReadType::Leader,
@@ -1187,11 +1187,11 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             // Go `vardef.IgnoreInlistPlanDigest`: a GLOBAL-only switch.
             ignore_inlist_plan_digest: self
                 .session_vars()
-                .get_system(tidb_vardef::tidb_vars::TIDB_IGNORE_INLIST_PLAN_DIGEST)
+                .system_value(tidb_vardef::tidb_vars::TIDB_IGNORE_INLIST_PLAN_DIGEST)
                 .is_ok_and(|value| value.eq_ignore_ascii_case("on") || value == "1"),
             enable_tikv_short_circuit_expression: self
                 .session_vars()
-                .get_system(tidb_vardef::tidb_vars::TIDB_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION)
+                .system_value(tidb_vardef::tidb_vars::TIDB_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION)
                 .is_ok_and(|value| value.eq_ignore_ascii_case("on") || value == "1"),
             sysdate_is_now: self.session_vars().sysdate_is_now(),
             // Only an explicit override: this snapshot outlives the statement,
@@ -1208,7 +1208,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             },
             week_format: self
                 .session_vars()
-                .get_system("default_week_format")
+                .system_value("default_week_format")
                 .ok()
                 .and_then(|value| value.parse::<i64>().ok())
                 .unwrap_or(0),
@@ -1223,7 +1223,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             stats_load_sync_wait_ms: self.session_vars().stats_load_sync_wait(),
             stats_load_pseudo_timeout: self
                 .session_vars()
-                .get_system(tidb_vardef::tidb_vars::TIDB_STATS_LOAD_PSEUDO_TIMEOUT)
+                .system_value(tidb_vardef::tidb_vars::TIDB_STATS_LOAD_PSEUDO_TIMEOUT)
                 .map_or(true, |value| {
                     !value.eq_ignore_ascii_case("OFF") && value != "0"
                 }),
@@ -1312,7 +1312,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             enable_parallel_apply: self.session_vars().enable_parallel_apply(),
             enable_chunk_rpc: self
                 .session_vars()
-                .get_system(tidb_vardef::tidb_vars::TIDB_ENABLE_CHUNK_RPC)
+                .system_value(tidb_vardef::tidb_vars::TIDB_ENABLE_CHUNK_RPC)
                 .ok()
                 .is_none_or(|value| value.eq_ignore_ascii_case("on") || value == "1"),
             allow_derive_topn: self.session_vars().allow_derive_topn(),
@@ -1321,7 +1321,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             hashagg_final_concurrency: resolved_concurrency(self.session_vars().hash_agg_final_concurrency()),
             block_encryption_mode: self
                 .session_vars()
-                .get_system("block_encryption_mode")
+                .system_value("block_encryption_mode")
                 .ok()
                 .and_then(|value| crate::BlockEncryptionMode::parse(&value))
                 .unwrap_or_default(),
@@ -1334,7 +1334,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             arbitrator_reserved: self.session_vars().mem_arbitrator_query_reserved(),
             extra: StatementExtraVars {
                 executor_session_vars: {
-                    let system = |name: &str| self.session_vars().get_system(name).ok();
+                    let system = |name: &str| self.session_vars().system_value(name).ok();
                     let enabled = |name: &str, default: bool| {
                         system(name).map_or(default, |value| value.eq_ignore_ascii_case("on") || value == "1")
                     };
@@ -1350,7 +1350,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                             tidb_vardef::tidb_vars::TIDB_TRACK_AGGREGATE_MEMORY_USAGE,
                             tidb_vardef::defaults::DEF_TIDB_TRACK_AGGREGATE_MEMORY_USAGE,
                         ),
-                        system(tidb_vardef::tidb_vars::TIDB_SLOW_QUERY_FILE).unwrap_or_default(),
+                        system(tidb_vardef::tidb_vars::TIDB_SLOW_QUERY_FILE).map(std::borrow::Cow::into_owned).unwrap_or_default(),
                     )
                 },
             tiflash_compute_dispatch_policy: {
@@ -2034,10 +2034,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_pessimistic_transaction(self.statement_is_pessimistic())
                     .with_in_transaction(!self.is_autocommit() || self.in_transaction())
                     .with_txn_is_explicit(self.server_status_in_trans())
-                    .with_enable_redact_log(
-                        self.session_vars()
-                            .enable_redact_log().to_owned(),
-                    )
+                    .with_enable_redact_log(self.session_vars().enable_redact_log())
                     .with_optimistic_transaction(
                         (!self.is_autocommit() || self.in_transaction())
                             && !self.statement_txn_mode().is_pessimistic(),

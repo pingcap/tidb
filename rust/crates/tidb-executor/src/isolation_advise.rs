@@ -53,7 +53,7 @@ pub(crate) fn update_for_update_ts(
     if let (Some(advisor), Some(session)) = (ctx.txn_plan_advisor(), ctx.session_txn_future()) {
         advisor.prepare_txn_pipelined(&mut || session.use_pipelined_dml_or_warn(ctx, is));
     }
-    if let Some(store) = ctx.txn_store() {
+    if let Some(store) = ctx.txn_store_ref() {
         store.stmt_for_update_ts()?;
     }
     Ok(())

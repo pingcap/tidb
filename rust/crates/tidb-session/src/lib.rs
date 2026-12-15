@@ -956,7 +956,7 @@ pub struct Session {
     /// result, one per column; empty for any other result. With
     /// `last_result_current_db` they give Go `recordSet.Fields()`, which the
     /// wire's column definitions and text rows read.
-    pub(crate) last_result_output_names: Vec<tidb_datatype::FieldNameMetadata>,
+    pub(crate) last_result_output_names: tidb_datatype::OutputNames,
     /// Go `SessionVars.CurrentDB` when that result's statement opened.
     pub(crate) last_result_current_db: String,
     /// Go `SessionVars.userVars`: this session's user variables, keyed
@@ -1339,7 +1339,7 @@ impl Session {
             parse_warnings: None,
             statement_parse_warnings: Vec::new(),
             tiflash_fallback: false,
-            last_result_output_names: Vec::new(),
+            last_result_output_names: tidb_datatype::OutputNames::default(),
             last_result_current_db: String::new(),
             user_vars: tidb_variable::user_vars::UserVars::new(),
             readonly_user_vars: Arc::default(),
@@ -1942,7 +1942,7 @@ impl Session {
     pub fn chunk_sizes(&self) -> (u64, u64) {
         let size = |name: &str, default: u64| {
             self.vars
-                .get_system(name)
+                .system_value(name)
                 .ok()
                 .and_then(|value| value.parse::<u64>().ok())
                 .unwrap_or(default)
@@ -2785,7 +2785,7 @@ impl Session {
         })?;
         Ok(crate::domain::pipeline_session::result_set_fields(
             &columns,
-            (&names, &current_db),
+            (&tidb_datatype::OutputNames::from_metadata(names), &current_db),
         ))
     }
 
@@ -2949,7 +2949,7 @@ impl Session {
     /// inputs of `colNames2ResultFields`. The names are empty when the
     /// statement produced no query result or its plan had none.
     #[must_use]
-    pub fn last_result_output_names(&self) -> (&[tidb_datatype::FieldNameMetadata], &str) {
+    pub fn last_result_output_names(&self) -> (&tidb_datatype::OutputNames, &str) {
         (&self.last_result_output_names, &self.last_result_current_db)
     }
 
@@ -3361,7 +3361,7 @@ impl Session {
         if !valid.load(std::sync::atomic::Ordering::Relaxed) {
             return None;
         }
-        let var = |name: &str| self.vars.get_system(name).ok();
+        let var = |name: &str| self.vars.system_value(name).ok();
         let size = |name: &str, default: i64| {
             var(name).and_then(|value| value.parse::<usize>().ok()).unwrap_or(default as usize)
         };
@@ -3379,7 +3379,7 @@ impl Session {
         // Go `conn.handleQuery`'s `SetAlloc(cc.chunkAlloc)` for this statement.
         self.chunk_pool_valid.store(
             self.vars
-                .get_system(tidb_vardef::tidb_vars::TIDB_ENABLE_REUSECHUNK)
+                .system_value(tidb_vardef::tidb_vars::TIDB_ENABLE_REUSECHUNK)
                 .is_ok_and(|value| value.eq_ignore_ascii_case("ON") || value == "1"),
             std::sync::atomic::Ordering::Relaxed,
         );
@@ -3480,7 +3480,7 @@ impl Session {
     fn reset_for_retry(&mut self) {
         self.mpp_attempt_completed = false;
         self.in_execute = false;
-        self.last_result_output_names.clear();
+        self.last_result_output_names = tidb_datatype::OutputNames::default();
         if !self.external_executor_breakpoint_scope {
             self.executor_first_run_breakpoint
                 .store(false, std::sync::atomic::Ordering::Release);
@@ -4149,7 +4149,7 @@ impl tidb_planner::plan_builder::stmt_build::SessionPlanContext for Session {
     fn analyze_plan_vars(&self) -> tidb_planner::plan_builder::analyze::AnalyzePlanVars {
         use tidb_vardef::tidb_vars;
         let vars = &self.vars;
-        let system = |name: &str| vars.get_system(name).ok();
+        let system = |name: &str| vars.system_value(name).ok();
         tidb_planner::plan_builder::analyze::AnalyzePlanVars {
             analyze_version: system(tidb_vars::TIDB_ANALYZE_VERSION)
                 .and_then(|value| value.parse().ok())
@@ -4466,10 +4466,10 @@ impl Session {
 impl PipelinedDmlDecision {
     fn from_session(session: &Session) -> Self {
         let this = session;
-        let on = |name: &str| this.vars.get_system(name).is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value));
+        let on = |name: &str| this.vars.system_value(name).is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value));
         let dml_batch_size = this
             .vars
-            .get_system(tidb_vardef::tidb_vars::TIDB_DML_BATCH_SIZE)
+            .system_value(tidb_vardef::tidb_vars::TIDB_DML_BATCH_SIZE)
             .ok()
             .and_then(|value| value.parse::<i64>().ok())
             .unwrap_or(0);

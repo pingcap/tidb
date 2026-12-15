@@ -489,12 +489,11 @@ impl Session {
             }
             _ => 0,
         };
-        let mut kv_context = self.statement_kv_context.get();
-        kv_context.max_execution_deadline = (max_ms > 0).then(|| {
+        let max_execution_deadline = (max_ms > 0).then(|| {
             let elapsed = self.statement_observation.as_ref().map_or(std::time::Duration::ZERO, |obs| obs.started.elapsed());
             std::time::SystemTime::now() - elapsed + std::time::Duration::from_millis(max_ms)
         });
-        self.statement_kv_context.publish(kv_context);
+        self.statement_kv_context.update(|kv_context| kv_context.max_execution_deadline = max_execution_deadline);
         tidb_executor::adapter::check_no_delay_snapshot_writes(self, stmt)?;
         if matches!(stmt, Stmt::Ddl(_)) && !self.ddl_preserves_transaction(stmt) {
             // Go commits the open transaction before ordinary DDL
@@ -698,7 +697,7 @@ impl Session {
     /// reader's worker count.
     pub(crate) fn dist_sql_scan_concurrency(&self) -> usize {
         self.vars
-            .get_system(tidb_vardef::tidb_vars::TIDB_DIST_SQL_SCAN_CONCURRENCY)
+            .system_value(tidb_vardef::tidb_vars::TIDB_DIST_SQL_SCAN_CONCURRENCY)
             .expect("registered DistSQL scan concurrency")
             .parse::<usize>()
             .expect("validated positive scan concurrency")
@@ -1344,7 +1343,7 @@ impl Session {
                     // Go `tryLockMDLAndUpdateSchemaIfNecessary`'s
                     // internal-session skips (fd418040e3b).
                     if mode.skips_lock(
-                        crate::is_ddl_system_table(&tidb_hack::go_to_lower(db), &tidb_hack::go_to_lower(table)),
+                        crate::is_ddl_system_table(&tidb_hack::go_to_lower_cow(db), &tidb_hack::go_to_lower_cow(table)),
                         sink.related_table(table_id).is_some(),
                         |read_only| sink.record_skipped(table_id, read_only),
                     ) {
@@ -3024,7 +3023,7 @@ impl Session {
         self.vars.connection_id.is_some_and(|id| id > 0)
             && self
                 .vars
-                .get_system(tidb_vardef::tidb_vars::TIDB_RC_READ_CHECK_TS)
+                .system_value(tidb_vardef::tidb_vars::TIDB_RC_READ_CHECK_TS)
                 .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value))
             && self.in_transaction()
             && !self.retrying
@@ -3055,7 +3054,7 @@ impl Session {
         self.vars.connection_id.is_some_and(|id| id > 0)
             && self
                 .vars
-                .get_system(tidb_vardef::tidb_vars::TIDB_READ_CONSISTENCY)
+                .system_value(tidb_vardef::tidb_vars::TIDB_READ_CONSISTENCY)
                 .is_ok_and(|value| value.eq_ignore_ascii_case("weak"))
             && self.is_autocommit()
             && !self.in_transaction()
@@ -3105,7 +3104,7 @@ impl Session {
     /// Go `SessionVars.RcWriteCheckTS`, set by `tidb_rc_write_check_ts`.
     pub(crate) fn rc_write_check_ts(&self) -> bool {
         self.vars
-            .get_system(tidb_vardef::tidb_vars::TIDB_RC_WRITE_CHECK_TS)
+            .system_value(tidb_vardef::tidb_vars::TIDB_RC_WRITE_CHECK_TS)
             .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value))
     }
 
@@ -3145,7 +3144,7 @@ impl Session {
         !self.vars.restricted_sql
             && self
                 .vars
-                .get_system("tidb_enable_external_ts_read")
+                .system_value("tidb_enable_external_ts_read")
                 .is_ok_and(|v| v == "ON")
     }
 
@@ -3298,7 +3297,7 @@ impl Session {
     /// `tidb_read_staleness`, in seconds.
     fn read_staleness_seconds(&self) -> i64 {
         self.vars
-            .get_system("tidb_read_staleness")
+            .system_value("tidb_read_staleness")
             .unwrap_or_default()
             .parse::<i64>()
             .unwrap_or(0)

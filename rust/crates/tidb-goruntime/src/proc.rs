@@ -94,18 +94,37 @@ struct ThreadEntered {
     // Borrows `handle` (boxed, so it never moves); declared first, so it is
     // dropped first.
     _guard: tokio::runtime::EnterGuard<'static>,
-    _handle: Box<tokio::runtime::Handle>,
+    handle: Box<Option<tokio::runtime::Handle>>,
     id: tokio::runtime::Id,
 }
 
 /// The runtimes a worker thread is in for its goroutines, innermost last.
 /// Tokio's guards nest, so they leave innermost first, at thread exit too.
+///
+/// A goroutine switch leaves and re-enters runtimes, so the box a left
+/// entry's handle lived in is kept, emptied, for the next entry.
 #[derive(Default)]
-struct ThreadEnteredStack(Vec<ThreadEntered>);
+struct ThreadEnteredStack {
+    entered: Vec<ThreadEntered>,
+    spare: Option<Box<Option<tokio::runtime::Handle>>>,
+}
+
+impl ThreadEnteredStack {
+    fn leave_innermost(&mut self) {
+        let Some(ThreadEntered { _guard, mut handle, .. }) = self.entered.pop() else {
+            return;
+        };
+        drop(_guard);
+        *handle = None;
+        self.spare = Some(handle);
+    }
+}
 
 impl Drop for ThreadEnteredStack {
     fn drop(&mut self) {
-        while self.0.pop().is_some() {}
+        while !self.entered.is_empty() {
+            self.leave_innermost();
+        }
     }
 }
 
@@ -122,20 +141,22 @@ thread_local! {
 /// rest.
 fn reconcile_entered(wanted: &[Entered]) {
     THREAD_ENTERED.with(|thread| {
-        let thread = &mut thread.borrow_mut().0;
-        let common = thread.iter().zip(wanted).take_while(|(entered, wanted)| entered.id == wanted.id).count();
-        while thread.len() > common {
-            thread.pop();
+        let thread = &mut *thread.borrow_mut();
+        let common =
+            thread.entered.iter().zip(wanted).take_while(|(entered, wanted)| entered.id == wanted.id).count();
+        while thread.entered.len() > common {
+            thread.leave_innermost();
         }
         for runtime in &wanted[common..] {
-            let handle = Box::new(runtime.handle.clone());
-            let borrowed: *const tokio::runtime::Handle = &*handle;
+            let mut handle = thread.spare.take().unwrap_or_default();
+            let borrowed: *const tokio::runtime::Handle = handle.insert(runtime.handle.clone());
             // SAFETY: the guard borrows the boxed handle, which outlives it:
-            // the guard is declared first, so it is dropped first.
+            // the guard is declared first, so it is dropped first, and
+            // `leave_innermost` drops it before emptying the box.
             let guard = unsafe { (*borrowed).enter() };
             #[cfg(test)]
             RUNTIME_ENTERS.fetch_add(1, Ordering::Relaxed);
-            thread.push(ThreadEntered { _guard: guard, _handle: handle, id: runtime.id });
+            thread.entered.push(ThreadEntered { _guard: guard, handle, id: runtime.id });
         }
     });
 }

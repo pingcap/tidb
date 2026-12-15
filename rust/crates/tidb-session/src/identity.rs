@@ -1592,7 +1592,7 @@ impl Session {
         }
         let quota = self
             .vars
-            .get_system(tidb_vardef::tidb_vars::TIDB_MEM_QUOTA_QUERY)
+            .system_value(tidb_vardef::tidb_vars::TIDB_MEM_QUOTA_QUERY)
             .ok()
             .and_then(|value| value.parse::<i64>().ok())
             .unwrap_or(tidb_memory::DEF_MEM_QUOTA_QUERY);
@@ -1838,10 +1838,10 @@ impl Session {
         }
         let can_write = self.schema_read_only_write_check();
         Some(std::sync::Arc::new(move |db: &str| {
-            let Some(name) = read_only.get(&tidb_hack::go_to_lower(db.to_owned())) else {
+            let Some(name) = read_only.get(&tidb_hack::go_to_lower(&db)) else {
                 return Ok(());
             };
-            if can_write.as_ref().is_some_and(|check| check(Some(&tidb_hack::go_to_lower(name.clone())))) {
+            if can_write.as_ref().is_some_and(|check| check(Some(&tidb_hack::go_to_lower(&name)))) {
                 return Ok(());
             }
             Err(tidb_dbterror::ERR_SCHEMA_IN_READ_ONLY_MODE.gen_with_stack_by_args(&[name.clone().into()]))

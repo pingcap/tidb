@@ -100,7 +100,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                             PlanError::from(
                                 tidb_plannererrors::ERR_UNKNOWN_COLUMN
                                     .gen_with_stack_by_args(&[
-                                        tidb_hack::go_to_lower(column.column.original.clone())
+                                        tidb_hack::go_to_lower(&column.column.original)
                                             .into(),
                                         "field list".into(),
                                     ]),

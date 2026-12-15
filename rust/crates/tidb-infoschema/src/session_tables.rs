@@ -17,7 +17,6 @@
 //! table names (`schemaMap[schema.L].tables[table.L]`). A table keeps the
 //! name it was created with (`tbl.Meta().Name.O`).
 
-use tidb_hack::go_to_lower;
 use tidb_table::tables::TableCommon;
 
 /// The session's LOCAL temporary tables: `(schema.L, table.L, table)`.
@@ -26,10 +25,13 @@ pub type SessionTables = Vec<(String, String, TableCommon)>;
 /// Where `schema.name` is in `tables`; the lookup lowercases both names.
 #[must_use]
 pub fn position(tables: &[(String, String, TableCommon)], schema: &str, name: &str) -> Option<usize> {
-    let (schema, name) = (go_to_lower(schema), go_to_lower(name));
+    if tables.is_empty() {
+        return None;
+    }
+    let (schema, name) = (tidb_hack::go_to_lower_cow(schema), tidb_hack::go_to_lower_cow(name));
     tables
         .iter()
-        .position(|(db, table, _)| *db == schema && *table == name)
+        .position(|(db, table, _)| **db == *schema && **table == *name)
 }
 
 /// Go `SessionTables.TableByName`.

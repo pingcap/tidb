@@ -518,7 +518,7 @@ pub trait DdlExec {
             (0_usize, 0_usize, 0_usize, 0_i64);
         let threshold = self
             .session_vars()
-            .get_system(tidb_vardef::tidb_vars::TIDB_BATCH_PENDING_TIFLASH_COUNT)
+            .system_value(tidb_vardef::tidb_vars::TIDB_BATCH_PENDING_TIFLASH_COUNT)
             .ok()
             .and_then(|value| value.parse::<u32>().ok())
             .unwrap_or(4000);

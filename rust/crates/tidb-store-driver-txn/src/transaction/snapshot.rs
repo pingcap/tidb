@@ -191,16 +191,14 @@ impl<S: PdClient> TikvSnapshot<S> {
     /// and interceptor, its `RUDetails`, `ExecDetails` and tagger, which
     /// `SetOption` installs on the `KVSnapshot`).
     fn prepare_read(&self, call: &tidb_gocontext::Context) {
-        let (interceptor, context) = {
+        let (interceptor, cell) = {
             let state = self.read_state();
-            (
-                state.rpc_interceptor.clone().unwrap_or_default(),
-                state.kv_context.as_ref().map(|cell| cell.get()),
-            )
+            (state.rpc_interceptor.clone().unwrap_or_default(), state.kv_context.clone())
         };
         self.calls.set(&tidb_kv::rpc::with_rpc_interceptor(call, interceptor));
         let snapshot = self.union.inner().get_snapshot();
-        if let Some(context) = context {
+        if let Some(cell) = cell {
+            cell.with(|context| {
             if let Some(caller) = &context.caller_context {
                 snapshot.set_caller_context(caller.clone());
             }
@@ -224,6 +222,7 @@ impl<S: PdClient> TikvSnapshot<S> {
             if let Some(name) = &context.resource_group_name {
                 snapshot.set_resource_group_name(name.clone());
             }
+            });
         }
         snapshot.set_enable_async_batch_get(
             tidb_config::config_tree::config::get_global_config()

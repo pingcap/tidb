@@ -1921,7 +1921,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             .sum();
         let quota = self
             .session_vars()
-            .get_system("tidb_mem_quota_binding_cache")
+            .system_value("tidb_mem_quota_binding_cache")
             .ok()
             .and_then(|value| value.parse::<i64>().ok())
             .unwrap_or(64 << 20);

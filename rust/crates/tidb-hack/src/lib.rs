@@ -224,6 +224,13 @@ pub fn go_to_lower(input: impl AsRef<str>) -> String {
     tidb_mysql::to_lowercase(input.as_ref())
 }
 
+/// [`go_to_lower`] borrowing the input when it is already lowercase, as Go's
+/// `strings.ToLower` returns its argument unchanged then.
+#[inline]
+pub fn go_to_lower_cow(input: &str) -> std::borrow::Cow<'_, str> {
+    tidb_mysql::to_lowercase_cow(input)
+}
+
 /// Go `strings.ToUpper`: the per-rune SIMPLE uppercase mapping
 /// (`unicode.ToUpper`). Rust's full uppercase expands 102 code points
 /// to multiple characters (`ß` -> `SS`, the Latin and Armenian
@@ -292,6 +299,16 @@ pub fn go_to_upper(input: impl AsRef<str>) -> String {
 #[cfg(test)]
 mod case_tests {
     use super::{go_to_lower, go_to_upper};
+
+    /// Go `strings.ToLower` returns lowercase input unchanged; a name lookup
+    /// borrows it then, and folds anything else exactly as `go_to_lower`.
+    #[test]
+    fn go_to_lower_cow_borrows_lowercase_text() {
+        assert!(matches!(super::go_to_lower_cow("sbtest1"), std::borrow::Cow::Borrowed("sbtest1")));
+        let folded = super::go_to_lower_cow("SbTest\u{0130}");
+        assert!(matches!(folded, std::borrow::Cow::Owned(_)));
+        assert_eq!(folded, go_to_lower("SbTest\u{0130}"));
+    }
 
     #[test]
     fn go_to_upper_matches_go_simple_mapping() {

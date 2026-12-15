@@ -263,7 +263,7 @@ pub fn statement_store(ctx: &StmtContext) -> Box<dyn tidb_kv::storage::TableStor
 ///
 /// The flush's failure.
 pub(crate) fn txn_may_flush(ctx: &StmtContext) -> Result<(), DriverError> {
-    match ctx.txn_store() {
+    match ctx.txn_store_ref() {
         Some(store) => store.may_flush().map_err(DriverError::from),
         None => Ok(()),
     }

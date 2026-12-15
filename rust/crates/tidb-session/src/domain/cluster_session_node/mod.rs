@@ -892,7 +892,7 @@ impl<'s> ClusterServerSession<'s> {
             let vars = self.session.vars();
             if vars.snapshot_ts() != 0
                 || vars
-                    .get_system("tidb_read_staleness")
+                    .system_value("tidb_read_staleness")
                     .is_ok_and(|v| v.parse::<i64>().is_ok_and(|v| v != 0))
             {
                 return Ok(());
@@ -2920,7 +2920,7 @@ impl<'s> ClusterServerSession<'s> {
         // No plan the previous statement compiled outlives it.
         self.session.clear_precompiled_statement();
         // A statement without a query result leaves no result field names.
-        self.session.last_result_output_names.clear();
+        self.session.last_result_output_names = tidb_datatype::OutputNames::default();
         // Go resolves and plans against the current infoschema before it
         // chooses a statement snapshot. Keep schema refresh ahead of routing,
         // access-shape classification, and the statement lifecycle.

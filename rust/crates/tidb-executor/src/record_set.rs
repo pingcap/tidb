@@ -97,7 +97,7 @@ impl PendingQuery {
     /// finishes it. The caller publishes the statement's completion.
     fn collect<S: RecordSetSession>(self, session: &mut S) -> Result<StmtOutput, DriverError> {
         session.set_last_result_names(
-            self.record_set.output_names().to_vec(),
+            self.record_set.output_names().clone(),
             self.record_set.current_db(),
         );
         let columns = self.record_set.columns().to_vec();
@@ -159,7 +159,7 @@ impl StatementRecordSet {
 
     /// Go `ExecStmt.OutputNames`, one per column, and the `CurrentDB` the
     /// statement opened under: the inputs of `colNames2ResultFields`.
-    pub fn output_names(&self) -> (&[tidb_datatype::FieldNameMetadata], &str) {
+    pub fn output_names(&self) -> (&tidb_datatype::OutputNames, &str) {
         let record_set = &self.query.record_set;
         (record_set.output_names(), record_set.current_db())
     }
@@ -338,7 +338,7 @@ impl<S: RecordSetSession> SessionRecordSet<'_, S> {
         self.state.columns()
     }
     /// See [`StatementRecordSet::output_names`].
-    pub fn output_names(&self) -> (&[tidb_datatype::FieldNameMetadata], &str) {
+    pub fn output_names(&self) -> (&tidb_datatype::OutputNames, &str) {
         self.state.output_names()
     }
     /// Allocates a chunk with this statement's schema and sizing.
@@ -384,7 +384,7 @@ pub trait RecordSetSession: crate::stmt_ctx_build::ResetContextOfStmt {
     fn drain_eval_warnings(&mut self, ctx: &StmtContext);
     /// The result's column names and current database, which the next
     /// statement's `SHOW FIELDS`-style readers report.
-    fn set_last_result_names(&mut self, names: Vec<tidb_datatype::FieldNameMetadata>, current_db: &str);
+    fn set_last_result_names(&mut self, names: tidb_datatype::OutputNames, current_db: &str);
     /// Go `ExecStmt.FinishExecuteStmt`: the statement's completion state.
     fn finish_statement_state(&mut self, result: &Result<StatementCompletion, DriverError>);
     /// Go `recordSet.Next` at EOF: `StmtCtx.SetFoundRows(rows)`, and

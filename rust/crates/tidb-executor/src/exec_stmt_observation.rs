@@ -282,7 +282,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
     /// switch read through the session's variable table.
     fn instance_switch_on(&self, name: &str) -> bool {
         self.session_vars()
-            .get_system(name)
+            .system_value(name)
             .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("ON"))
     }
 
@@ -883,12 +883,12 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             schema_name: self.session_vars().current_db.go_to_lower().into(),
             charset: self
                 .session_vars()
-                .get_system("character_set_connection")
+                .system_value("character_set_connection")
                 .unwrap_or_default()
                 .into(),
             collation: self
                 .session_vars()
-                .get_system("collation_connection")
+                .system_value("collation_connection")
                 .unwrap_or_default()
                 .into(),
             normalized_sql: (&*observation.normalized).into(),

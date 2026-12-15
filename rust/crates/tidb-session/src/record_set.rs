@@ -66,7 +66,7 @@ impl tidb_executor::record_set::RecordSetSession for Session {
 
     fn set_last_result_names(
         &mut self,
-        names: Vec<tidb_datatype::FieldNameMetadata>,
+        names: tidb_datatype::OutputNames,
         current_db: &str,
     ) {
         self.last_result_output_names = names;

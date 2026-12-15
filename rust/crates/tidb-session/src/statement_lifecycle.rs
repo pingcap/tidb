@@ -434,7 +434,7 @@ impl StatementLifecycle<'_> {
         let limit = self
             .session
             .vars()
-            .get_system(tidb_vardef::tidb_vars::TIDB_RETRY_LIMIT)
+            .system_value(tidb_vardef::tidb_vars::TIDB_RETRY_LIMIT)
             .ok()
             .and_then(|value| value.parse::<i64>().ok())
             .unwrap_or(tidb_vardef::defaults::DEF_TIDB_RETRY_LIMIT);
@@ -871,7 +871,7 @@ pub fn autocommit_dml_is_pessimistic(session: &Session, retrying: bool) -> bool 
     let vars = session.vars();
     crate::txn_mode::decide_txn_mode(
         crate::txn_mode::StatementTxnModeInputs {
-            txn_mode_var: &vars.get_system("tidb_txn_mode").unwrap_or_default(),
+            txn_mode_var: &vars.system_value("tidb_txn_mode").unwrap_or_default(),
             retrying,
             autocommit: true,
             pessimistic_auto_commit: tidb_config::config_tree::config::get_global_config()

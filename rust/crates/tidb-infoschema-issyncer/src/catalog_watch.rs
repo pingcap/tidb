@@ -375,6 +375,13 @@ impl InfoCache {
         self.capacity.load(Ordering::Relaxed)
     }
 
+    /// Go `InfoCache.GetLatest().SchemaMetaVersion()`, read without taking
+    /// a copy of a v2 schema.
+    #[must_use]
+    pub fn latest_schema_meta_version(&self) -> i64 {
+        self.published.load().schema_meta_version()
+    }
+
     /// Go `InfoCache.GetLatest`: the `InfoSchema` in force now.
     #[must_use]
     pub fn get_latest(&self) -> Arc<SessionExtendedInfoSchema> {
@@ -1080,6 +1087,15 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+
+    /// The per-statement staleness check reads the latest version without
+    /// taking a copy of the schema.
+    #[test]
+    fn the_latest_version_is_the_latest_schemas() {
+        let cache = InfoCache::new(catalog_at(7));
+        assert_eq!(cache.latest_schema_meta_version(), 7);
+        assert_eq!(cache.latest_schema_meta_version(), cache.get_latest().schema_meta_version());
+    }
 
     /// Go Loader cache hits CloneAndUpdateTS and InfoCache's reporting atomic
     /// are shared with V2 readers, including an older reader held by a statement.

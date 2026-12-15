@@ -176,12 +176,12 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         let ctx = self.statement_context(false);
         let wait_finish = self
             .session_vars()
-            .get_system(tidb_vardef::tidb_vars::TIDB_WAIT_SPLIT_REGION_FINISH)
+            .system_value(tidb_vardef::tidb_vars::TIDB_WAIT_SPLIT_REGION_FINISH)
             .is_ok_and(|value| value.eq_ignore_ascii_case("ON") || value == "1");
         // Go `GetSplitRegionTimeout`: `tidb_wait_split_region_timeout` seconds.
         let timeout = std::time::Duration::from_secs(
             self.session_vars()
-                .get_system(tidb_vardef::tidb_vars::TIDB_WAIT_SPLIT_REGION_TIMEOUT)
+                .system_value(tidb_vardef::tidb_vars::TIDB_WAIT_SPLIT_REGION_TIMEOUT)
                 .ok()
                 .and_then(|value| value.parse::<u64>().ok())
                 .unwrap_or(300),
@@ -262,7 +262,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         // Go `getChecksumTableConcurrency`.
         let concurrency = self
             .session_vars()
-            .get_system(tidb_vardef::tidb_vars::TIDB_CHECKSUM_TABLE_CONCURRENCY)
+            .system_value(tidb_vardef::tidb_vars::TIDB_CHECKSUM_TABLE_CONCURRENCY)
             .ok()
             .and_then(|value| value.parse::<i64>().ok())
             .unwrap_or(4);

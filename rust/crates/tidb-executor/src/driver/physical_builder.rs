@@ -5071,7 +5071,7 @@ fn configure_point_snapshot_read(
     snapshot_stats: Option<Arc<tikv_client::SnapshotRuntimeStats>>,
 ) -> Option<tidb_executor_internal_exec::index_usage_reporter::PointSnapshotStats> {
     let options = ctx.snapshot_read_options(avg_row_bytes);
-    let store = crate::statement_store(ctx);
+    let store = ctx.txn_store_ref().expect("a statement runs over its session's transaction store");
     let Some(stats) = snapshot_stats else {
         store.set_snapshot_read_options(options);
         return None;
@@ -6452,7 +6452,7 @@ fn register_snapshot_stats_on_close(
 /// executors are built and never read. A timestamp that fails to arrive is
 /// the build's error, as Go's `getSnapshotTS` returns it.
 fn get_snapshot_ts(ctx: &crate::StmtContext) -> Result<(), DriverError> {
-    if let Some(store) = ctx.txn_store() {
+    if let Some(store) = ctx.txn_store_ref() {
         store.stmt_read_ts()?;
     }
     Ok(())
@@ -8019,6 +8019,23 @@ fn forwarded_output_names(plan: &PhysicalPlan) -> &[tidb_datatype::FieldName] {
     }
 }
 
+/// [`forwarded_output_names`], shared with the plan rather than copied.
+fn forwarded_output_names_shared(plan: &PhysicalPlan) -> tidb_datatype::OutputNames {
+    let mut node = plan;
+    loop {
+        let base = &node.base().base;
+        match node.children().first() {
+            Some(child) if base.output_names().is_empty() => node = child,
+            _ => {
+                return base
+                    .output_names_shared()
+                    .map(|names| tidb_datatype::OutputNames::shared(names.clone()))
+                    .unwrap_or_default()
+            }
+        }
+    }
+}
+
 fn physical_result_columns(plan: &PhysicalPlan, schema: &Schema) -> Vec<(String, FieldType)> {
     let names = forwarded_output_names(plan);
     schema
@@ -8109,10 +8126,7 @@ pub(super) fn open_query(
         tidb_ast::QueryStmt::SetOpr(_) => physical_result_columns(physical, root.schema()),
     };
     // Go `recordSet.Fields()` reads the names captured before optimization.
-    let output_names = forwarded_output_names(physical)
-        .iter()
-        .map(|name| name.names.clone())
-        .collect();
+    let output_names = forwarded_output_names_shared(physical);
     let current_db = ctx.current_database_name().unwrap_or_default();
     crate::notify_before_executor_first_run(ctx)?;
     super::RecordSet::open(root, columns, ctx.statement_memory())
@@ -8130,10 +8144,7 @@ pub(super) fn open_show(
     prepare_execution_plan(physical, catalog, ctx)?;
     let root = build(physical, catalog, ctx)?;
     let columns = physical_result_columns(physical, root.schema());
-    let output_names = forwarded_output_names(physical)
-        .iter()
-        .map(|name| name.names.clone())
-        .collect();
+    let output_names = forwarded_output_names_shared(physical);
     let current_db = ctx.current_database_name().unwrap_or_default();
     crate::notify_before_executor_first_run(ctx)?;
     super::RecordSet::open(root, columns, ctx.statement_memory())

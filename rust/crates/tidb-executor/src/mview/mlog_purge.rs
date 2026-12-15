@@ -1510,7 +1510,7 @@ pub trait MlogPurgeExec: MvSession {
         controller: &std::sync::Arc<MvTaskCancelController>,
         progress: &mut PurgeProgress,
     ) -> Result<StmtOutput, DriverError> {
-        let user_var = |name: &str| self.vars().get_system(name).unwrap_or_default();
+        let user_var = |name: &str| self.vars().system_value(name).unwrap_or_default();
         let mem_quota = user_var(tidb_vardef::tidb_vars::TIDB_MVIEW_MAINTAIN_MEM_QUOTA);
         let engines = user_var(tidb_vardef::tidb_vars::TIDB_MVIEW_MAINTAIN_ISOLATION_READ_ENGINES);
         let batch_size = user_var(tidb_vardef::tidb_vars::TIDB_MLOG_PURGE_BATCH_SIZE)

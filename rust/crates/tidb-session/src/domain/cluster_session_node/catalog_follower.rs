@@ -73,12 +73,12 @@ impl CatalogFollower {
     /// (`domain.GetSnapshotInfoSchema(startTS)`) -- a table committed before
     /// `BEGIN` is visible to every statement of the new transaction.
     pub(super) fn rebuild(&mut self, session: &mut Session) {
-        let loaded = self.catalog.get_latest();
         // Go pins InfoSchema independently of Domain.StatsHandle. Statistics
         // reads already see current publications, including inside a transaction.
-        if loaded.schema_meta_version() == self.schema_version {
+        if self.catalog.latest_schema_meta_version() == self.schema_version {
             return;
         }
+        let loaded = self.catalog.get_latest();
         let shared = session.shared_catalog();
         let mut catalog = shared.lock().unwrap_or_else(|poison| poison.into_inner());
         *catalog = (*loaded).clone();

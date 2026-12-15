@@ -25,7 +25,7 @@ pub struct RecordSet {
     columns: Vec<(String, FieldType)>,
     /// Go `ExecStmt.OutputNames`, one per column; empty when the plan has
     /// none.
-    output_names: Vec<tidb_datatype::FieldNameMetadata>,
+    output_names: tidb_datatype::OutputNames,
     /// Go `SessionVars.CurrentDB` when the statement opened.
     current_db: String,
     memory: StatementMemory,
@@ -56,7 +56,7 @@ impl RecordSet {
             max_chunk_size: executor.max_chunk_size(),
             executor: Some(executor),
             columns,
-            output_names: Vec::new(),
+            output_names: tidb_datatype::OutputNames::default(),
             current_db: String::new(),
             memory,
             found_rows: None,
@@ -88,7 +88,7 @@ impl RecordSet {
     #[must_use]
     pub(super) fn with_output_names(
         mut self,
-        output_names: Vec<tidb_datatype::FieldNameMetadata>,
+        output_names: tidb_datatype::OutputNames,
         current_db: &str,
     ) -> Self {
         if output_names.len() == self.columns.len() {
@@ -105,7 +105,7 @@ impl RecordSet {
 
     /// Go `ExecStmt.OutputNames`, one per column; empty when the plan has
     /// none.
-    pub fn output_names(&self) -> &[tidb_datatype::FieldNameMetadata] {
+    pub fn output_names(&self) -> &tidb_datatype::OutputNames {
         &self.output_names
     }
 

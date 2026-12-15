@@ -589,7 +589,7 @@ impl Session {
                 resource_group_name: None,
                 allow_shared_lock_upgrade: self
                     .vars
-                    .get_system(tidb_vardef::tidb_vars::TIDB_ENABLE_SHARED_LOCK_UPGRADE)
+                    .system_value(tidb_vardef::tidb_vars::TIDB_ENABLE_SHARED_LOCK_UPGRADE)
                     .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value)),
             });
     }
@@ -609,9 +609,11 @@ impl Session {
             return;
         }
         stmt.label().clone_into(&mut self.vars.request_source_type);
-        let mut context = self.statement_kv_context.get();
-        context.request_source_type = Some(self.vars.request_source_type.clone());
-        self.statement_kv_context.publish(context);
+        let source = &self.vars.request_source_type;
+        self.statement_kv_context.update(|context| match &mut context.request_source_type {
+            Some(current) => source.clone_into(current),
+            None => context.request_source_type = Some(source.clone()),
+        });
     }
 
     /// Go `execdetails.ContextWithInitializedExecDetails` at the server's
@@ -1212,7 +1214,7 @@ impl Session {
         let (start_ts, for_update_ts) = self.txn_start_and_for_update_ts();
         let txn_mode = self
             .vars
-            .get_system(tidb_vardef::tidb_vars::TIDB_TXN_MODE)
+            .system_value(tidb_vardef::tidb_vars::TIDB_TXN_MODE)
             .unwrap_or_default()
             .to_ascii_uppercase();
         let fields = [

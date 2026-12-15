@@ -2384,8 +2384,11 @@ impl MLogTables {
 
     /// The MV log of the written table `database`.`name`.
     pub(crate) fn get(&self, database: &str, name: &str) -> Option<&std::cell::RefCell<tidb_table::tables::mview_log::MLogTable>> {
-        let (database, name) = (tidb_hack::go_to_lower(database), tidb_hack::go_to_lower(name));
-        self.0.iter().find(|(d, n, _)| *d == database && *n == name).map(|(_, _, mlog)| mlog)
+        if self.0.is_empty() {
+            return None;
+        }
+        let (database, name) = (tidb_hack::go_to_lower_cow(database), tidb_hack::go_to_lower_cow(name));
+        self.0.iter().find(|(d, n, _)| **d == *database && **n == *name).map(|(_, _, mlog)| mlog)
     }
 }
 

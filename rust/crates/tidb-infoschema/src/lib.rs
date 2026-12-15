@@ -1320,7 +1320,7 @@ impl SessionExtendedInfoSchema {
     pub fn schema_by_name(&self, schema: &str) -> Option<tidb_model::GoShared<tidb_model::db::DBInfo>> {
         self.schema
             .databases
-            .get(&schema.go_to_lower())
+            .get(&*tidb_hack::go_to_lower_cow(schema))
             .map(|database| database.info.clone())
     }
 
@@ -1361,7 +1361,7 @@ impl SessionExtendedInfoSchema {
     /// Go `infoschema.ResourceGroupByName`, folded.
     #[must_use]
     pub fn resource_group(&self, name: &str) -> Option<&tidb_model::ResourceGroupInfo> {
-        self.schema.resource_groups.get(&name.go_to_lower())
+        self.schema.resource_groups.get(&*tidb_hack::go_to_lower_cow(name))
     }
 
     /// Every resource group, for `information_schema.RESOURCE_GROUPS`.

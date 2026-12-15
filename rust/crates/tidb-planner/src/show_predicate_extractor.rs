@@ -88,7 +88,7 @@ impl ShowBaseExtractor {
         }
         match show.column.as_ref().and_then(|path| path.last()) {
             Some(column) if !column.is_empty() => {
-                extractor.field = go_to_lower(column.clone());
+                extractor.field = go_to_lower(&column);
                 Some(extractor)
             }
             _ => None,

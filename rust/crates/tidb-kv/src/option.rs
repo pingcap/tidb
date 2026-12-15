@@ -410,6 +410,16 @@ impl StatementKvContextCell {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = context;
     }
 
+    /// Changes the values in force in place.
+    pub fn update(&self, f: impl FnOnce(&mut StatementKvContext)) {
+        f(&mut self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    }
+
+    /// Reads the values in force without copying them.
+    pub fn with<R>(&self, f: impl FnOnce(&StatementKvContext) -> R) -> R {
+        f(&self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
     /// The values of the statement in force.
     #[must_use]
     pub fn get(&self) -> StatementKvContext {
@@ -527,4 +537,21 @@ pub fn with_internal_source_type(ctx: &tidb_gocontext::Context, source: &str) ->
         ctx,
         tikv_client::util::with_internal_source_type(&trace, source),
     )
+}
+
+#[cfg(test)]
+mod statement_kv_context_cell_tests {
+    use super::{StatementKvContext, StatementKvContextCell};
+
+    /// A statement's change to one value keeps the others it published.
+    #[test]
+    fn update_changes_one_value_in_place() {
+        let cell = StatementKvContextCell::default();
+        cell.publish(StatementKvContext { session_id: Some(7), ..StatementKvContext::default() });
+        cell.update(|context| context.request_source_type = Some("update".to_owned()));
+        assert_eq!(
+            cell.with(|context| (context.session_id, context.request_source_type.clone())),
+            (Some(7), Some("update".to_owned()))
+        );
+    }
 }

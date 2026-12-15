@@ -2411,7 +2411,7 @@ pub struct StmtContextData {
     /// Go `SessionVars.TxnCtx.IsExplicit`.
     txn_is_explicit: bool,
     /// Go `SessionVars.EnableRedactLog`.
-    enable_redact_log: String,
+    enable_redact_log: std::borrow::Cow<'static, str>,
     /// Go `StmtCtx.ForeignKeyTriggerCtx.HasFKCascades`: the statement's root
     /// executor cascades foreign keys.
     fk_cascades: Arc<std::sync::atomic::AtomicBool>,
@@ -2479,7 +2479,7 @@ pub struct StmtContextData {
     /// Go `SessionVars.Enable3StageMultiDistinctAgg`.
     enable_3_stage_multi_distinct_agg: bool,
     /// Go `SessionVars.TiFlashPreAggMode`.
-    tiflash_pre_agg_mode: String,
+    tiflash_pre_agg_mode: std::borrow::Cow<'static, str>,
     /// Go `SessionVars.IsPartialOrderedIndexForTopNEnabled`, resolved from
     /// `tidb_opt_partial_ordered_index_for_topn = COST` at statement start.
     partial_ordered_index_for_topn: bool,
@@ -2727,7 +2727,8 @@ pub struct StmtContextData {
     ddl_session_alias: String,
     /// Go `TraceInfo.TraceID`, captured when the DDL job is submitted.
     ddl_trace_id: Vec<u8>,
-    ddl_reorg_vars: DdlReorgVars,
+    /// `None` reads as the defaults: only a DDL statement captures them.
+    ddl_reorg_vars: Option<Box<DdlReorgVars>>,
     /// The implicit escape byte `LIKE` receives when the syntax omitted an
     /// `ESCAPE` clause. Go derives this from both `sql_mode` and
     /// `tidb_enable_no_backslash_escapes_in_like` while building expressions.
@@ -3875,8 +3876,10 @@ context_configuration! {
 
     /// Sets Go `SessionVars.TiFlashPreAggMode` for this statement.
     #[must_use]
-    pub fn with_tiflash_pre_agg_mode(mut self, mode: impl Into<String>) -> Self {
-        self.tiflash_pre_agg_mode = mode.into();
+    pub fn with_tiflash_pre_agg_mode(mut self, mode: impl AsRef<str>) -> Self {
+        use tidb_vardef::tidb_vars::{AUTO_STR, FORCE_PRE_AGG_STR, FORCE_STREAMING_STR};
+        self.tiflash_pre_agg_mode =
+            static_or_owned(mode.as_ref(), &[FORCE_PRE_AGG_STR, FORCE_STREAMING_STR, AUTO_STR]);
         self
     }
 
@@ -4299,8 +4302,8 @@ context_configuration! {
     }
     /// Records Go `SessionVars.EnableRedactLog` for the statement.
     #[must_use]
-    pub fn with_enable_redact_log(mut self, enable_redact_log: String) -> Self {
-        self.enable_redact_log = enable_redact_log;
+    pub fn with_enable_redact_log(mut self, enable_redact_log: impl AsRef<str>) -> Self {
+        self.enable_redact_log = static_or_owned(enable_redact_log.as_ref(), &["ON", "OFF", "MARKER"]);
         self
     }
 
@@ -4867,7 +4870,7 @@ impl StmtContext {
             in_transaction: false,
             txn_is_explicit: false,
             // Go `vardef.DefTiDBRedactLog`.
-            enable_redact_log: tidb_vardef::defaults::DEF_TIDB_REDACT_LOG.to_owned(),
+            enable_redact_log: std::borrow::Cow::Borrowed(tidb_vardef::defaults::DEF_TIDB_REDACT_LOG),
             fk_cascades: cells.fk_cascades,
             in_handle_foreign_key_trigger: cells.in_handle_foreign_key_trigger,
             updated_rows: cells.updated_rows,
@@ -4894,7 +4897,7 @@ impl StmtContext {
             enable_3_stage_distinct_agg: tidb_vardef::defaults::DEF_TIDB3_STAGE_DISTINCT_AGG,
             enable_3_stage_multi_distinct_agg:
                 tidb_vardef::defaults::DEF_TIDB3_STAGE_MULTI_DISTINCT_AGG,
-            tiflash_pre_agg_mode: tidb_vardef::defaults::DEF_TIFLASH_PRE_AGG_MODE.to_owned(),
+            tiflash_pre_agg_mode: std::borrow::Cow::Borrowed(tidb_vardef::defaults::DEF_TIFLASH_PRE_AGG_MODE),
             partial_ordered_index_for_topn: false,
             advanced_join_reorder: tidb_vardef::defaults::DEF_TIDB_OPT_ENABLE_ADVANCED_JOIN_REORDER,
             cartesian_join_order_threshold:
@@ -4979,7 +4982,7 @@ impl StmtContext {
             ddl_reorg_priority: 1,
             ddl_session_alias: String::new(),
             ddl_trace_id: Vec::new(),
-            ddl_reorg_vars: DdlReorgVars::default(),
+            ddl_reorg_vars: None,
             like_default_escape: b'\\',
             default_string_match_selectivity: 0.0,
             selectivity_factor: tidb_vardef::defaults::DEF_OPT_SELECTIVITY_FACTOR,
@@ -5715,13 +5718,14 @@ impl StmtContext {
     /// reorganizing job's `ReorgMeta`.
     #[must_use]
     pub fn ddl_reorg_vars(&self) -> &DdlReorgVars {
-        &self.ddl_reorg_vars
+        static DEFAULT: std::sync::LazyLock<DdlReorgVars> = std::sync::LazyLock::new(DdlReorgVars::default);
+        self.ddl_reorg_vars.as_deref().unwrap_or(&DEFAULT)
     }
 
     /// Captures [`Self::ddl_reorg_vars`].
     #[must_use]
     pub fn with_ddl_reorg_vars(mut self, vars: DdlReorgVars) -> Self {
-        self.ddl_reorg_vars = vars;
+        self.ddl_reorg_vars = Some(Box::new(vars));
         self
     }
 
@@ -8428,6 +8432,12 @@ impl StmtContext {
         self.txn_store.clone()
     }
 
+    /// [`Self::txn_store`] borrowed, for a caller that only reads through it.
+    #[must_use]
+    pub fn txn_store_ref(&self) -> Option<&dyn tidb_kv::storage::TableStorage> {
+        self.txn_store.as_deref()
+    }
+
     /// Go `executorBuilder.getSnapshot` outside `inSelectLockStmt` (and the
     /// insert / update / delete flags): this statement with its readers on the
     /// read-timestamp view of its store, when the statement reads at two
@@ -9087,7 +9097,7 @@ impl Columns for StmtContext {
     }
 
     fn tidb_redact_log(&self) -> String {
-        self.enable_redact_log.clone()
+        self.enable_redact_log.to_string()
     }
 
     fn tidb_redact_log_ref(&self) -> std::borrow::Cow<'_, str> {
@@ -9408,6 +9418,22 @@ fn sequence_error(error: tidb_terror::TerrorError) -> tidb_exprctx::EvalError {
 
 #[cfg(test)]
 mod tests {
+    /// A statement that captures no DDL settings reads Go's defaults; one
+    /// that captures them reads its own. The session strings the statement
+    /// keeps read back as set.
+    #[test]
+    fn statement_settings_read_back_as_captured() {
+        let context = super::StmtContext::default();
+        assert!(*context.ddl_reorg_vars() == tidb_variable::session_vars::DdlReorgVars::default());
+        let vars = tidb_variable::session_vars::DdlReorgVars { worker_count: 9, ..Default::default() };
+        let context = context.with_ddl_reorg_vars(vars).with_enable_redact_log("MARKER").with_tiflash_pre_agg_mode("auto");
+        assert_eq!(context.ddl_reorg_vars().worker_count, 9);
+        assert_eq!(context.enable_redact_log(), "MARKER");
+        assert_eq!(context.tiflash_pre_agg_mode(), "auto");
+        let context = context.with_enable_redact_log(String::from("unknown")).with_tiflash_pre_agg_mode("x");
+        assert_eq!((context.enable_redact_log(), context.tiflash_pre_agg_mode()), ("unknown", "x"));
+    }
+
     /// Go `ResetContextOfStmt`'s `NewRuntimeStatsColl(sc.RuntimeStatsColl)`:
     /// a statement takes the previous collection back, cleared, even while
     /// a process-list row still holds it; the statement's later contexts
@@ -10172,4 +10198,13 @@ const fn priority_code(priority: tidb_ast::StatementPriority) -> u8 {
         tidb_ast::StatementPriority::High => 2,
         tidb_ast::StatementPriority::Delayed => 3,
     }
+}
+
+/// A session string the statement keeps: one of the variable's own spellings
+/// is borrowed, anything else copied.
+fn static_or_owned(value: &str, statics: &[&'static str]) -> std::borrow::Cow<'static, str> {
+    statics
+        .iter()
+        .find(|known| **known == value)
+        .map_or_else(|| std::borrow::Cow::Owned(value.to_owned()), |known| std::borrow::Cow::Borrowed(*known))
 }

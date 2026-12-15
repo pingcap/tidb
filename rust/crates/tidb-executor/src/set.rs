@@ -186,7 +186,7 @@ fn set_sys_variable(
 /// `tidb_enable_legacy_instance_scope`.
 fn enable_legacy_instance_scope(ctx: &dyn SessionContext) -> bool {
     ctx.session_vars()
-        .get_system(tidb_vardef::tidb_vars::TIDB_ENABLE_LEGACY_INSTANCE_SCOPE)
+        .system_value(tidb_vardef::tidb_vars::TIDB_ENABLE_LEGACY_INSTANCE_SCOPE)
         .is_ok_and(|value| value.eq_ignore_ascii_case("ON"))
 }
 
