@@ -1023,9 +1023,10 @@ func preserveOriginDefaultValue(newCol, oldCol *model.ColumnInfo) error {
 	}
 	ctx := exprctx.CtxWithHandleTruncateErrLevel(newReorgExprCtx(), errctx.LevelError)
 	if isStringStorageType(oldCol.GetType()) && isStringStorageType(newCol.GetType()) {
-		// Missing columns must convert from the value an old row would read,
-		// including CHAR trimming and BINARY padding.
-		value, err := table.GetColOriginDefaultValue(ctx, oldCol)
+		// Older versions could leave an oversized origin default after narrowing.
+		// Decode it as SELECT would, then enforce the target length strictly.
+		readCtx := exprctx.CtxWithHandleTruncateErrLevel(ctx, errctx.LevelWarn)
+		value, err := table.GetColOriginDefaultValue(readCtx, oldCol)
 		if err != nil {
 			return errors.Trace(err)
 		}

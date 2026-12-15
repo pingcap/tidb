@@ -883,6 +883,7 @@ func TestGetModifyColumnType(t *testing.T) {
 		{
 			beforeType: "float(5,2)",
 			afterType:  "float(6,4)",
+			index:      true,
 			tp:         model.ModifyTypeReorg,
 		},
 		{
@@ -1069,6 +1070,8 @@ func TestGetModifyColumnType(t *testing.T) {
 	}
 
 	tk.MustExec("set sql_mode=''")
+	tk.MustExec("alter table d modify v double(5,4)")
+	tk.MustQuery("select v from d").Check(testkit.Rows("9.9999"))
 	for _, tc := range tcsNonStrict {
 		runSingle(t, tc)
 	}
@@ -1812,13 +1815,15 @@ func TestModifyColumnPreserveOriginDefault(t *testing.T) {
 		tk.MustExec("admin check table t")
 	})
 
+	const charSource = "char(10) collate utf8mb4_bin"
 	for _, tc := range []struct {
-		target   string
-		indexed  bool
-		wantType model.ModifyColumnType
+		source, target, wantHex string
+		indexed                 bool
+		wantType                model.ModifyColumnType
 	}{
-		{"varchar(20) collate utf8mb4_bin default 'future'", true, model.ModifyTypeIndexReorg},
-		{"tinytext collate utf8mb4_bin", false, model.ModifyTypeNoReorg},
+		{charSource, "varchar(20) collate utf8mb4_bin default 'future'", "7361766564", true, model.ModifyTypeIndexReorg},
+		{charSource, "tinytext collate utf8mb4_bin", "7361766564", false, model.ModifyTypeNoReorg},
+		{"binary(8)", "varbinary(10) default 'future'", "7361766564200000", true, model.ModifyTypeNoReorg},
 	} {
 		t.Run(tc.target, func(t *testing.T) {
 			tk := testkit.NewTestKit(t, store)
@@ -1826,7 +1831,7 @@ func TestModifyColumnPreserveOriginDefault(t *testing.T) {
 			tk.MustExec("drop table if exists t")
 			tk.MustExec("create table t (id int primary key)")
 			tk.MustExec("insert into t values (1)")
-			tk.MustExec("alter table t add column c char(10) collate utf8mb4_bin default 'saved '")
+			tk.MustExec("alter table t add column c " + tc.source + " default 'saved '")
 			tk.MustExec("insert into t values (2, 'saved ')")
 			if tc.indexed {
 				tk.MustExec("alter table t add index idx(c)")
@@ -1837,7 +1842,7 @@ func TestModifyColumnPreserveOriginDefault(t *testing.T) {
 			})
 			tk.MustExec("alter table t modify column c " + tc.target)
 			require.Equal(t, tc.wantType, gotType)
-			want := testkit.Rows("1 7361766564", "2 7361766564")
+			want := testkit.Rows("1 "+tc.wantHex, "2 "+tc.wantHex)
 			if tc.indexed {
 				tk.MustQuery("select id, hex(c) from t force index(idx) order by id").Check(want)
 				tk.MustQuery("select id, hex(c) from t ignore index(idx) order by id").Check(want)
@@ -1881,6 +1886,27 @@ func TestModifyColumnPreserveOriginDefault(t *testing.T) {
 		tk.MustExec("insert into t values (2, ''), (3, null)")
 		tk.MustExec("alter table t modify c varchar(0)")
 		tk.MustQuery("select id, length(c) from t order by id").Check(testkit.Rows("1 0", "2 0", "3 <nil>"))
+	})
+
+	t.Run("widenLegacyZeroLengthColumn", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("drop table if exists t")
+		tk.MustExec("create table t (id int primary key)")
+		tk.MustExec("insert into t values (1)")
+		tk.MustExec("alter table t add c varchar(0)")
+		// Older versions could narrow to VARCHAR(0) without updating the origin default.
+		info := external.GetTableByName(t, tk, "test", "t").Meta().Clone()
+		require.NoError(t, info.Columns[1].SetOriginDefaultValue("a"))
+		ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
+		require.NoError(t, kv.RunInNewTxn(ctx, store, true, func(_ context.Context, txn kv.Transaction) error {
+			return meta.NewMutator(txn).UpdateTable(info.DBID, info)
+		}))
+		tk.MustExec("alter table t comment = 'reload'")
+		require.Equal(t, "a", external.GetTableByName(t, tk, "test", "t").Meta().Columns[1].GetOriginDefaultValue())
+		tk.MustQuery("select length(c) from t where id=1").Check(testkit.Rows("0"))
+		tk.MustExec("alter table t modify c varchar(10)")
+		tk.MustQuery("select length(c) from t where id=1").Check(testkit.Rows("0"))
 	})
 
 	t.Run("emptyTableClearsOutOfRangeOriginDefault", func(t *testing.T) {
