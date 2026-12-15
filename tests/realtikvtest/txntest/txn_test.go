@@ -1272,7 +1272,9 @@ func TestExpectedRowVersionCommit(t *testing.T) {
 			require.NotNil(t, expected)
 			want := "1 21"
 			if mode == "retry-stale" || mode == "missing" {
-				require.Error(t, err)
+				require.True(t, kv.ErrWriteConflict.Equal(err), "%v", err)
+				require.True(t, kv.IsTxnRetryableError(err))
+				require.ErrorContains(t, err, "ExpectedCommitTsMismatch")
 				require.True(t, prewriteConflict)
 				require.Equal(t, oldTS, expected.CommitTs)
 				want = "1 20"
@@ -1287,6 +1289,40 @@ func TestExpectedRowVersionCommit(t *testing.T) {
 			}
 			tk.MustQuery("select id,v from rv_commit force index(by_v) where v>=0").Check(testkit.Rows(want))
 			tk.MustExec("admin check table rv_commit")
+		})
+	}
+	t.Run("local conflict", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("delete from rv_commit")
+		tk.MustExec("insert into rv_commit values (1,10)")
+		id := external.GetTableByName(t, tk, "test", "rv_commit").Meta().ID
+		key := tablecodec.EncodeRowKeyWithHandle(id, kv.IntHandle(1))
+		tk.MustExec("begin optimistic")
+		txn, err := tk.Session().Txn(true)
+		require.NoError(t, err)
+		// Simulate a previous observation of a missing row. The point get
+		// sees the actual row, so the conflict occurs before prewrite.
+		versions := txn.GetOption(kv.ExpectedRowVersions).(kv.RowVersionObserver)
+		require.NoError(t, versions.Observe(key, 0))
+		err = tk.ExecToErr("update rv_commit set v=v+1 where id=1")
+		require.True(t, kv.ErrWriteConflict.Equal(err), "%T %v", err, err)
+		require.True(t, kv.IsTxnRetryableError(err))
+		require.ErrorContains(t, err, "ExpectedCommitTsMismatch")
+		tk.MustExec("rollback")
+	})
+	for _, end := range []string{"commit", "rollback"} {
+		t.Run("cleanup after "+end, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("delete from rv_commit")
+			tk.MustExec("insert into rv_commit values (1,10)")
+			tk.MustExec("begin pessimistic")
+			tk.MustExec("update rv_commit set v=v+1 where id=1")
+			tc := tk.Session().GetSessionVars().TxnCtx
+			require.NotEmpty(t, tc.RowVersions.Savepoint())
+			tk.MustExec(end)
+			require.Nil(t, tc.RowVersions)
 		})
 	}
 	t.Run("DML inputs", func(t *testing.T) { testRowVersionSQLInputs(t, store) })

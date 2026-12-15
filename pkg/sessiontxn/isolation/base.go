@@ -127,6 +127,9 @@ func (p *baseTxnContextProvider) OnInitialize(ctx context.Context, tp sessiontxn
 			TxnScope:   sessVars.CheckAndGetTxnScope(),
 		},
 	}
+	if kv.EnableExpectedRowVersion {
+		txnCtx.RowVersions = new(drivertxn.RowVersions)
+	}
 	txnCtx.SetRequestSource(sessVars.InRestrictedSQL, sessVars.RequestSourceType)
 	if p.onInitializeTxnCtx != nil {
 		p.onInitializeTxnCtx(txnCtx)
@@ -229,8 +232,8 @@ func (p *baseTxnContextProvider) OnPessimisticStmtEnd(_ context.Context, _ bool)
 
 // OnStmtRetry is the hook that should be called when a statement is retried internally.
 func (p *baseTxnContextProvider) OnStmtRetry(ctx context.Context) error {
-	if kv.EnableExpectedRowVersion {
-		p.sctx.GetSessionVars().TxnCtx.RowVersions.FinishStatement(false, nil)
+	if versions := p.sctx.GetSessionVars().TxnCtx.RowVersions; versions != nil {
+		versions.FinishStatement(false, nil)
 	}
 	p.ctx = ctx
 	p.sctx.GetSessionVars().TxnCtx.CurrentStmtPessimisticLockCache = nil
@@ -239,7 +242,7 @@ func (p *baseTxnContextProvider) OnStmtRetry(ctx context.Context) error {
 
 // OnStmtCommit is the hook that should be called when a statement is executed successfully.
 func (p *baseTxnContextProvider) OnStmtCommit(_ context.Context) error {
-	if kv.EnableExpectedRowVersion {
+	if versions := p.sctx.GetSessionVars().TxnCtx.RowVersions; versions != nil {
 		var participates func([]byte) bool
 		// A duplicate-key probe may read the proposed handle but update a
 		// different row. Only carry inputs for keys actually buffered or locked.
@@ -248,15 +251,15 @@ func (p *baseTxnContextProvider) OnStmtCommit(_ context.Context) error {
 			buf := p.txn.GetMemBuffer()
 			participates = func(key []byte) bool { _, err := buf.GetFlags(key); return !kv.IsErrNotFound(err) }
 		}
-		p.sctx.GetSessionVars().TxnCtx.RowVersions.FinishStatement(true, participates)
+		versions.FinishStatement(true, participates)
 	}
 	return nil
 }
 
 // OnStmtRollback is the hook that should be called when a statement fails to execute.
 func (p *baseTxnContextProvider) OnStmtRollback(_ context.Context, _ bool) error {
-	if kv.EnableExpectedRowVersion {
-		p.sctx.GetSessionVars().TxnCtx.RowVersions.FinishStatement(false, nil)
+	if versions := p.sctx.GetSessionVars().TxnCtx.RowVersions; versions != nil {
+		versions.FinishStatement(false, nil)
 	}
 	return nil
 }
@@ -530,8 +533,8 @@ func (p *baseTxnContextProvider) SetOptionsOnTxnActive(txn kv.Transaction) {
 		txn.SetOption(kv.IsolationLevel, kv.RC)
 	}
 
-	if kv.EnableExpectedRowVersion {
-		txn.SetOption(kv.ExpectedRowVersions, &sessVars.TxnCtx.RowVersions)
+	if versions := sessVars.TxnCtx.RowVersions; versions != nil {
+		txn.SetOption(kv.ExpectedRowVersions, versions)
 	}
 	internal.SetTxnAssertionLevel(txn, sessVars.AssertionLevel)
 

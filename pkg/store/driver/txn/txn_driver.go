@@ -44,11 +44,22 @@ import (
 	"go.uber.org/zap"
 )
 
+// RowVersions reports conflicts detected during SQL execution in the same
+// format as conflicts returned by TiKV during locking or prewrite.
+type RowVersions struct {
+	transaction.RowVersions
+}
+
+// Observe records the committed version of a row consumed by SQL.
+func (v *RowVersions) Observe(key []byte, commitTS uint64) error {
+	return extractKeyErr(v.RowVersions.Observe(key, commitTS))
+}
+
 type tikvTxn struct {
 	*tikv.KVTxn
 	idxNameCache        map[int64]*model.TableInfo
 	snapshotInterceptor kv.SnapshotInterceptor
-	rowVersions         *transaction.RowVersions
+	rowVersions         *RowVersions
 	// columnMapsCache is a cache used for the mutation checker
 	columnMapsCache    any
 	isCommitterWorking atomic.Bool
@@ -229,8 +240,8 @@ func (txn *tikvTxn) SetOption(opt int, val any) {
 	}
 	switch opt {
 	case kv.ExpectedRowVersions:
-		txn.rowVersions = val.(*transaction.RowVersions)
-		txn.SetRowVersions(txn.rowVersions)
+		txn.rowVersions = val.(*RowVersions)
+		txn.SetRowVersions(&txn.rowVersions.RowVersions)
 	case kv.SchemaChecker:
 		txn.SetSchemaLeaseChecker(val.(tikv.SchemaLeaseChecker))
 	case kv.IsolationLevel:

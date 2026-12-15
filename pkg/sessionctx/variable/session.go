@@ -74,7 +74,6 @@ import (
 	tikvstore "github.com/tikv/client-go/v2/kv"
 	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/tikv"
-	"github.com/tikv/client-go/v2/txnkv/transaction"
 	"github.com/twmb/murmur3"
 	atomic2 "go.uber.org/atomic"
 	"go.uber.org/zap"
@@ -203,9 +202,17 @@ type TxnCtxNeedToRestore struct {
 	InsertTTLRowsCount int
 }
 
+// RowVersions tracks the committed inputs of SQL statements in one transaction.
+type RowVersions interface {
+	kv.RowVersionObserver
+	FinishStatement(commit bool, participates func([]byte) bool)
+	Savepoint() map[string]uint64
+	Restore(saved map[string]uint64)
+}
+
 // TxnCtxNoNeedToRestore stores transaction variables which do not need to restored when rolling back to a savepoint.
 type TxnCtxNoNeedToRestore struct {
-	RowVersions transaction.RowVersions
+	RowVersions RowVersions
 	forUpdateTS uint64
 	Binlog      any
 	InfoSchema  any
@@ -461,6 +468,9 @@ func (tc *TransactionContext) Cleanup() {
 	tc.pessimisticLockCache = nil
 	tc.CurrentStmtPessimisticLockCache = nil
 	tc.IsStaleness = false
+	// Background work in client-go may still use the transaction's versions.
+	// Release the session's reference without mutating the shared state.
+	tc.RowVersions = nil
 	tc.Savepoints = nil
 	tc.EnableMDL = false
 }
@@ -503,8 +513,12 @@ func (tc *TransactionContext) GetCurrentSavepoint() TxnCtxNeedToRestore {
 	for k, v := range tc.TableDeltaMap {
 		tableDeltaMap[k] = v.Clone()
 	}
+	var versions map[string]uint64
+	if tc.RowVersions != nil {
+		versions = tc.RowVersions.Savepoint()
+	}
 	return TxnCtxNeedToRestore{
-		savedRowVersions:     tc.RowVersions.Savepoint(),
+		savedRowVersions:     versions,
 		TableDeltaMap:        tableDeltaMap,
 		pessimisticLockCache: maps.Clone(tc.pessimisticLockCache),
 		CachedTables:         maps.Clone(tc.CachedTables),
@@ -514,7 +528,9 @@ func (tc *TransactionContext) GetCurrentSavepoint() TxnCtxNeedToRestore {
 
 // RestoreBySavepoint restores TransactionContext to the specify savepoint.
 func (tc *TransactionContext) RestoreBySavepoint(savepoint TxnCtxNeedToRestore) {
-	tc.RowVersions.Restore(savepoint.savedRowVersions)
+	if tc.RowVersions != nil {
+		tc.RowVersions.Restore(savepoint.savedRowVersions)
+	}
 	tc.TableDeltaMap = savepoint.TableDeltaMap
 	tc.pessimisticLockCache = maps.Clone(savepoint.pessimisticLockCache)
 	tc.CachedTables = savepoint.CachedTables
