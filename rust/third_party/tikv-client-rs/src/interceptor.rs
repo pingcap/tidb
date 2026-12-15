@@ -217,6 +217,10 @@ pub struct RpcInterceptorChain {
     /// so it neither counts in [`Self::len`] nor stops the chain being a
     /// pass-through, and linking this chain into another does not carry it.
     snapshot_read: Option<crate::transaction::SnapshotReadHook>,
+    /// A commit's undetermined-prewrite tracking, run by the sender around
+    /// the whole send (outside every linked interceptor); like
+    /// `snapshot_read`, not an interceptor.
+    prewrite_ambiguity: Option<crate::transaction::PrewriteAmbiguityHook>,
 }
 
 impl RpcInterceptorChain {
@@ -246,6 +250,14 @@ impl RpcInterceptorChain {
 
     pub(crate) fn snapshot_read(&self) -> Option<&crate::transaction::SnapshotReadHook> {
         self.snapshot_read.as_ref()
+    }
+
+    pub(crate) fn set_prewrite_ambiguity(&mut self, hook: crate::transaction::PrewriteAmbiguityHook) {
+        self.prewrite_ambiguity = Some(hook);
+    }
+
+    pub(crate) fn prewrite_ambiguity(&self) -> Option<&crate::transaction::PrewriteAmbiguityHook> {
+        self.prewrite_ambiguity.as_ref()
     }
 
     /// Link an interceptor, replacing a prior interceptor with the same name.

@@ -698,6 +698,9 @@ impl<Req: KvRequest> Dispatch<Req> {
             }
             Err(error) => Err(error),
         };
+        if let Some(hook) = self.interceptor.as_ref().and_then(RpcInterceptorChain::prewrite_ambiguity) {
+            hook.observe_response(request.as_ref(), &result);
+        }
         // client-go `sendReqToRegion`'s `rpcDuration := time.Since(start)`,
         // read once for every account of this send.
         let rpc_duration = started_at.elapsed();

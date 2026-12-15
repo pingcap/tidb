@@ -7638,15 +7638,20 @@ impl crate::interceptor::RpcInterceptor for LargeTxnHeartbeatInterceptor {
     }
 }
 
-struct PrewriteAmbiguityInterceptor {
+/// The keys of async-commit and 1PC prewrites whose outcome is unknown
+/// (client-go records the undetermined error inline as each prewrite
+/// answers): a typed hook on the commit's interceptor chain
+/// ([`RpcInterceptorChain`]), which the sender runs around the send, not an
+/// interceptor that would make every other interceptor wrap it too.
+#[derive(Clone)]
+pub(crate) struct PrewriteAmbiguityHook {
     tracked_state: Arc<(atomic::AtomicBool, Mutex<BTreeSet<Vec<u8>>>)>,
 }
 
-impl PrewriteAmbiguityInterceptor {
-    fn observe_response(
+impl PrewriteAmbiguityHook {
+    pub(crate) fn observe_response(
         &self,
         request: &dyn crate::store::Request,
-        _elapsed: Duration,
         result: &crate::interceptor::RpcDispatchResult,
     ) {
         let Some(prewrite_req) = request
@@ -7700,25 +7705,6 @@ impl PrewriteAmbiguityInterceptor {
         }
     }
 
-}
-
-impl crate::interceptor::RpcInterceptor for PrewriteAmbiguityInterceptor {
-    fn name(&self) -> &str {
-        "tikv-client-transaction-prewrite-ambiguity"
-    }
-
-    fn wrap<'a>(
-        &'a self,
-        _target: &'a str,
-        request: &'a dyn crate::store::Request,
-        next: crate::interceptor::RpcNext<'a>,
-    ) -> futures::future::BoxFuture<'a, crate::interceptor::RpcDispatchResult> {
-        Box::pin(async move {
-            let result = next().await;
-            self.observe_response(request, Duration::ZERO, &result);
-            result
-        })
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10478,7 +10464,7 @@ impl<PdC: PdClient> Committer<PdC> {
                     Mutex::new(BTreeSet::<Vec<u8>>::new()),
                 ))
             });
-        let rpc_interceptor = if tracks_ambiguity || needs_large_txn_heartbeat {
+        let rpc_interceptor = if needs_large_txn_heartbeat {
             let mut chain = RpcInterceptorChain::new();
             if needs_large_txn_heartbeat {
                 if let Some(start_heartbeat) = self.auto_heartbeat_starter.clone() {
@@ -10491,15 +10477,20 @@ impl<PdC: PdClient> Committer<PdC> {
                     }));
                 }
             }
-            if let Some(tracked_state) = ambiguous_prewrite_keys.as_ref().map(Arc::clone) {
-                chain.link(Arc::new(PrewriteAmbiguityInterceptor { tracked_state }));
-            }
             if let Some(existing) = self.rpc_interceptor.clone() {
                 chain.link(Arc::new(existing));
             }
             Some(chain)
         } else {
             self.rpc_interceptor.clone()
+        };
+        let rpc_interceptor = match ambiguous_prewrite_keys.as_ref().map(Arc::clone) {
+            Some(tracked_state) => {
+                let mut chain = rpc_interceptor.unwrap_or_default();
+                chain.set_prewrite_ambiguity(PrewriteAmbiguityHook { tracked_state });
+                Some(chain)
+            }
+            None => rpc_interceptor,
         };
         let has_static_resource_group_tag = self.settings.resource_group_tag.is_some();
         let resource_group_tagger = self.settings.resource_group_tagger.clone();
