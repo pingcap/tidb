@@ -61,6 +61,68 @@ setting only on first bootstrap. A reused TiKV store bootstrapped with this
 store was bootstrapped without it, or redaction has since been enabled, run the
 same statement against the test server before running golden cases.
 
+### 5. System Variable Profiles
+
+A profile is a TOML file of global system variables. `-p` runs the tests with
+those settings instead of the defaults:
+
+```sh
+./run-tests.sh -p profiles/example.toml             # all tests
+./run-tests.sh -p profiles/example.toml -t select   # one test
+```
+
+```toml
+[sysvars]
+tidb_opt_prefer_range_scan = "OFF"
+tidb_executor_concurrency = 2
+```
+
+To build a profile from a running cluster, save its `SHOW GLOBAL VARIABLES`
+output and convert it. Only values that differ from this build's defaults are
+kept; deployment settings and result-changing variables are written as comments:
+
+```sh
+mysql -h <host> -P <port> -u root -B -e "SHOW GLOBAL VARIABLES" > <vars-file>
+go run ./profiletest from-vars -in <vars-file> -out profiles/<profile-name>.toml
+```
+
+The runner applies the profile with `SET GLOBAL` through
+`-initialize-sql-file`, checks that the server took every value, and records
+the results into `profile-out/<profile-name>/r/`. It does not change `r/`.
+It then compares each statement's output with the default result in `r/`:
+
+| Difference | Outcome |
+|---|---|
+| `EXPLAIN`, `TRACE` and other plan output | Expected; counted only |
+| Statement reads a variable that the profile sets | Expected; counted only |
+| Same rows in a different order, no `ORDER BY` | Expected; counted only |
+| Same rows in a different order, with `ORDER BY` | Listed for review |
+| Different rows from `LIMIT` without `ORDER BY` | Listed for review |
+| Same rows, different warnings | Listed for review |
+| Different rows or errors | Failure |
+| Test file stopped on an unexpected error | Failure |
+
+The summary is printed, and `profile-out/<profile-name>/report.md` lists every
+failure and review item with the statement, its line in the `.test` file, and
+both outputs. The run exits non-zero if there is any failure, or if the
+race detector reports a data race in tidb-server (saved to `data_race.log`).
+
+This comparison is only valid for variables that should not change query
+results, such as optimizer switches, concurrency and cost factors. For
+variables that change results by design (`sql_mode`, `time_zone`, ...) the
+runner prints a warning and the differences are expected.
+
+Limits:
+
+- A test that sets a variable itself overrides the profile for that session.
+- mysql-tester sets `tidb_init_chunk_size`, `tidb_max_chunk_size`,
+  `tidb_multi_statement_mode` and `tidb_hash_join_concurrency` on every
+  session, so a profile cannot change them.
+- A statement that fails unexpectedly stops its test file; the rest of that
+  file is not compared.
+- `-p` cannot be combined with `-r` or `-P`, and by default runs only with the
+  new collation enabled.
+
 ---
 
 ## Script Options
@@ -97,7 +159,9 @@ Usage: ./run-tests.sh [options]
 
     -v <vendor-path>: Add <vendor-path> to $GOPATH.
 
-    -p <portgenerator-path>: Use the specified port generator for port allocation.
+    -p <profile>: Run the tests under a system variable profile and compare the results
+        with the default results. See "System Variable Profiles" above.
+        Example: ./run-tests.sh -p profiles/example.toml
 ```
 
 ### `run-tests-next-gen.sh` Notes
