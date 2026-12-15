@@ -196,13 +196,14 @@ impl ClientSocket {
     /// Go's `pollDesc.waitRead` for a goroutine reader that wants to be
     /// interrupted: runs the non-blocking `io` whenever the socket is
     /// readable, until `deadline` (`TimedOut`) or `interrupt` (`Interrupted`).
-    pub(crate) fn wait_readable<R>(
+    pub(crate) fn wait_readable(
         &self,
         deadline: Option<std::time::Instant>,
         interrupt: &tokio::sync::Notify,
-        io: impl FnMut() -> io::Result<R>,
-    ) -> io::Result<R> {
-        self.poll.wait_io(tidb_goruntime::proc::Interest::Read, deadline, Some(interrupt), io)
+        len: usize,
+        io: impl FnMut() -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        self.poll.wait_read(deadline, Some(interrupt), len, io)
     }
 
     /// A blocking socket call made on a goroutine: the non-blocking `io`

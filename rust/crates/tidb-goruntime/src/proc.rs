@@ -886,7 +886,42 @@ impl Fd {
         interest: Interest,
         deadline: Option<std::time::Instant>,
         interrupt: Option<&tokio::sync::Notify>,
+        io: impl FnMut() -> std::io::Result<R>,
+    ) -> std::io::Result<R> {
+        self.wait_io_drained(interest, deadline, interrupt, io, |_| false)
+    }
+
+    /// [`Self::wait_io`] for a read into `len` bytes. A read that returned
+    /// some bytes but fewer than `len` drained the socket, so its readiness
+    /// is cleared then (tokio's `PollEvented::poll_read` does the same; the
+    /// kqueue/epoll registration is edge-triggered, so bytes arriving later
+    /// raise a new event): the next wait parks on the netpoller at once
+    /// instead of first paying a read that would block.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::wait_io`].
+    ///
+    /// # Panics
+    ///
+    /// Called off a goroutine.
+    pub fn wait_read(
+        &self,
+        deadline: Option<std::time::Instant>,
+        interrupt: Option<&tokio::sync::Notify>,
+        len: usize,
+        io: impl FnMut() -> std::io::Result<usize>,
+    ) -> std::io::Result<usize> {
+        self.wait_io_drained(Interest::Read, deadline, interrupt, io, |read| (1..len).contains(read))
+    }
+
+    fn wait_io_drained<R>(
+        &self,
+        interest: Interest,
+        deadline: Option<std::time::Instant>,
+        interrupt: Option<&tokio::sync::Notify>,
         mut io: impl FnMut() -> std::io::Result<R>,
+        drained: impl Fn(&R) -> bool,
     ) -> std::io::Result<R> {
         assert!(is_goroutine(), "Fd::wait_io outside a goroutine");
         let handle = worker_handle();
@@ -905,6 +940,9 @@ impl Fd {
                     let mut guard = registration.ready(interest).await?;
                     // `try_io` clears the readiness when `io` would block.
                     if let Ok(result) = guard.try_io(|_| io()) {
+                        if result.as_ref().is_ok_and(&drained) {
+                            guard.clear_ready();
+                        }
                         return result;
                     }
                 }
@@ -2550,6 +2588,44 @@ mod tests {
         });
         assert_eq!(block_on(receiver).unwrap(), 3);
         thread.join().unwrap();
+    }
+
+    /// A short read drains the socket: the next read waits on the reactor
+    /// first and reads once, with no read that would block.
+    #[test]
+    fn a_short_read_clears_the_readiness() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        let (mut client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        server.set_nonblocking(true).unwrap();
+        client.write_all(b"one").unwrap();
+        let (sent, ready) = std::sync::mpsc::channel::<()>();
+        let reader = spawn(STACK, move || {
+            let fd = Fd::new(server.as_raw_fd());
+            let mut buffer = [0_u8; 16];
+            let mut calls = 0;
+            let first = fd
+                .wait_read(None, None, buffer.len(), || {
+                    calls += 1;
+                    (&server).read(&mut buffer)
+                })
+                .unwrap();
+            let first_calls = std::mem::replace(&mut calls, 0);
+            sent.send(()).unwrap();
+            let second = fd
+                .wait_read(None, None, buffer.len(), || {
+                    calls += 1;
+                    (&server).read(&mut buffer)
+                })
+                .unwrap();
+            drop(fd);
+            (first, first_calls, second, calls)
+        })
+        .unwrap();
+        ready.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        client.write_all(b"two!").unwrap();
+        assert_eq!(reader.join().unwrap(), (3, 1, 4, 1));
     }
 
     /// A goroutine waits on a socket through its worker's reactor: data
