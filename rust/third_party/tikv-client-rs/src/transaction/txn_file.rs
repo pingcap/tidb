@@ -248,7 +248,7 @@ impl TxnChunkSlice {
                         "txn file: located region does not advance".to_owned(),
                     ));
                 }
-                next = region.region.end_key;
+                next = region.region.end_key.clone();
             }
         }
         let mut batches: Vec<_> = grouped.into_values().collect();

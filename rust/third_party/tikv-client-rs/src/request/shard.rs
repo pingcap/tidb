@@ -610,7 +610,7 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
     }
 
     fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
-        self.region_with_leader = Some(Box::new(store.region_with_leader.clone()));
+        self.region_with_leader = Some(store.region_with_leader.clone());
         self.kv_client = Some(store.client.clone());
         self.target = store.target.clone();
         self.forwarded_host = store.forwarded_host.clone();
@@ -825,7 +825,7 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
     }
 
     fn lock_retry_region(&self) -> Option<RegionWithLeader> {
-        self.region_with_leader.as_deref().cloned()
+        self.region_with_leader.clone()
     }
 
     fn retry_only_lock_keys(&mut self, locks: &[crate::proto::kvrpcpb::LockInfo]) -> bool {

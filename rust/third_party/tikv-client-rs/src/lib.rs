@@ -378,7 +378,7 @@ pub use crate::raw::ColumnFamily;
 pub use crate::raw::RawChecksum;
 pub use crate::raw::MAX_RAW_KV_SCAN_LIMIT;
 #[doc(inline)]
-pub use crate::region::{RegionId, RegionVerId, RegionWithLeader, StoreId};
+pub use crate::region::{RegionId, RegionVerId, RegionWithLeader, RegionWithLeaderData, StoreId};
 #[doc(inline)]
 pub use crate::region_request::{
     load_shutting_down, store_shutting_down, RegionRequestRuntimeStats, ReplicaAccessInfo,

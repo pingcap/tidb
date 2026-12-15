@@ -5002,7 +5002,7 @@ mod test {
         let cache = RegionCache::new(retry_client.clone());
         retry_client.regions.lock().await.insert(
             7,
-            RegionWithLeader {
+            RegionWithLeader::from(crate::region::RegionWithLeaderData {
                 region: metapb::Region {
                     id: 7,
                     region_epoch: Some(RegionEpoch {
@@ -5022,7 +5022,7 @@ mod test {
                     ..Default::default()
                 }),
                 ..Default::default()
-            },
+            }),
         );
         let (handler, recorded) = crate::trace::client_span_testing::recorder();
         crate::trace::with_client_spans(handler, async {
@@ -5044,7 +5044,7 @@ mod test {
         let cache = RegionCache::new(retry_client.clone());
         retry_client.regions.lock().await.insert(
             1,
-            RegionWithLeader {
+            RegionWithLeader::from(crate::region::RegionWithLeaderData {
                 region: metapb::Region {
                     id: 1,
                     start_key: vec![],
@@ -5068,11 +5068,11 @@ mod test {
                 buckets: None,
                 pending_peers: vec![],
                 down_peers: vec![],
-            },
+            }),
         );
         retry_client.regions.lock().await.insert(
             2,
-            RegionWithLeader {
+            RegionWithLeader::from(crate::region::RegionWithLeaderData {
                 region: metapb::Region {
                     id: 2,
                     start_key: vec![101],
@@ -5103,7 +5103,7 @@ mod test {
                 buckets: None,
                 pending_peers: vec![],
                 down_peers: vec![],
-            },
+            }),
         );
 
         assert_eq!(retry_client.get_region_count.load(SeqCst), 0);
@@ -5702,7 +5702,7 @@ mod test {
         let current = cache.get_region_by_id(1).await.unwrap();
         assert_eq!(current.buckets_version(), 2);
         assert_eq!(
-            current.buckets.unwrap().keys,
+            current.buckets.clone().unwrap().keys,
             vec![vec![], vec![5], vec![10]]
         );
 
@@ -5713,6 +5713,7 @@ mod test {
                 .await
                 .unwrap()
                 .buckets
+                .clone()
                 .unwrap()
                 .keys,
             vec![vec![], vec![5], vec![10]]
@@ -5723,7 +5724,7 @@ mod test {
             .await;
         let current = cache.get_region_by_id(1).await.unwrap();
         assert_eq!(current.buckets_version(), 3);
-        assert_eq!(current.buckets.unwrap().region_id, 1);
+        assert_eq!(current.buckets.clone().unwrap().region_id, 1);
     }
 
     #[tokio::test]
@@ -8210,7 +8211,7 @@ mod test {
             let actual = merger
                 .build()
                 .into_iter()
-                .flat_map(|region| [region.region.start_key, region.region.end_key])
+                .flat_map(|region| [region.region.start_key.clone(), region.region.end_key.clone()])
                 .map(|key| String::from_utf8(key).unwrap())
                 .collect::<Vec<_>>();
             assert_eq!(actual, expected);
@@ -8289,10 +8290,10 @@ mod test {
         for stale in [
             Vec::new(),
             vec![region_with_leader(1, b"b", b"z")],
-            vec![RegionWithLeader {
+            vec![RegionWithLeader::from(crate::region::RegionWithLeaderData {
                 leader: None,
-                ..region_with_leader(1, b"a", b"z")
-            }],
+                ..region_with_leader(1, b"a", b"z").into_data()
+            })],
         ] {
             let client = Arc::new(MockRetryClient::default());
             let valid = region_with_leader(1, b"a", b"z");

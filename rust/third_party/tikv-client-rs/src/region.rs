@@ -55,8 +55,19 @@ impl fmt::Display for RegionVerId {
 /// Information about a TiKV region and its leader.
 ///
 /// In TiKV all data is partitioned by range. Each partition is called a region.
+///
+/// A request holds the region the cache handed it as client-go holds a
+/// `*Region`: one shared value, copied only when it is changed (the cache
+/// replaces a region's state copy-on-write, as client-go swaps `regionStore`).
+/// Copying a route through the request layers moves a pointer, and a cache
+/// lookup copies no keys or peers.
+#[derive(Clone, Default, PartialEq)]
+pub struct RegionWithLeader(std::sync::Arc<RegionWithLeaderData>);
+
+/// The fields of a [`RegionWithLeader`], read through it (`Deref`) and
+/// changed through it (`DerefMut`, which copies a shared value first).
 #[derive(new, Clone, Default, Debug, PartialEq)]
-pub struct RegionWithLeader {
+pub struct RegionWithLeaderData {
     pub region: metapb::Region,
     pub leader: Option<metapb::Peer>,
     /// PD bucket metadata associated with this region, when bucket-aware
@@ -75,7 +86,54 @@ pub struct RegionWithLeader {
 
 impl Eq for RegionWithLeader {}
 
+impl From<RegionWithLeaderData> for RegionWithLeader {
+    fn from(data: RegionWithLeaderData) -> Self {
+        Self(std::sync::Arc::new(data))
+    }
+}
+
+impl std::ops::Deref for RegionWithLeader {
+    type Target = RegionWithLeaderData;
+
+    fn deref(&self) -> &RegionWithLeaderData {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for RegionWithLeader {
+    fn deref_mut(&mut self) -> &mut RegionWithLeaderData {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+
+impl fmt::Debug for RegionWithLeader {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RegionWithLeader")
+            .field("region", &self.region)
+            .field("leader", &self.leader)
+            .field("buckets", &self.buckets)
+            .field("pending_peers", &self.pending_peers)
+            .field("down_peers", &self.down_peers)
+            .finish()
+    }
+}
+
 impl RegionWithLeader {
+    pub fn new(region: metapb::Region, leader: Option<metapb::Peer>) -> Self {
+        RegionWithLeaderData::new(region, leader).into()
+    }
+
+    /// The fields, copied out unless this is the only holder.
+    pub fn into_data(self) -> RegionWithLeaderData {
+        std::sync::Arc::unwrap_or_clone(self.0)
+    }
+
+    /// Whether `self` and `other` are the same shared value.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub fn contains(&self, key: &Key) -> bool {
         let key: &[u8] = key.into();
         let start_key = &self.region.start_key;
@@ -210,16 +268,51 @@ impl RegionWithLeader {
 mod test {
     use super::*;
 
+    /// A region handed out by the cache is one shared value: copies share
+    /// it until one is changed, and a change is the changer's alone (the
+    /// cache's own entry keeps its leader when a request's copy moves on).
+    #[test]
+    fn a_region_copy_is_shared_until_it_is_changed() {
+        let cached = RegionWithLeader::new(
+            metapb::Region {
+                id: 7,
+                peers: vec![
+                    metapb::Peer { id: 1, store_id: 10, ..Default::default() },
+                    metapb::Peer { id: 2, store_id: 20, ..Default::default() },
+                ],
+                ..Default::default()
+            },
+            Some(metapb::Peer { id: 1, store_id: 10, ..Default::default() }),
+        );
+        let mut request = cached.clone();
+        assert!(request.ptr_eq(&cached));
+        assert_eq!(request.region.id, 7);
+        request.leader = Some(metapb::Peer { id: 2, store_id: 20, ..Default::default() });
+        assert!(!request.ptr_eq(&cached));
+        assert_eq!(cached.leader.as_ref().map(|peer| peer.id), Some(1));
+        assert_eq!(request.leader.as_ref().map(|peer| peer.id), Some(2));
+        assert_eq!(request.region, cached.region);
+        assert_ne!(request, cached);
+        // The only holder changes in place.
+        let only = request.clone();
+        drop(request);
+        let mut only = only;
+        let before = std::sync::Arc::as_ptr(&only.0);
+        only.region.id = 8;
+        assert_eq!(std::sync::Arc::as_ptr(&only.0), before);
+        assert_eq!(only.into_data().region.id, 8);
+    }
+
     #[test]
     fn source_missing_region_epoch_uses_protobuf_zero_values() {
-        let region = RegionWithLeader {
+        let region = RegionWithLeader::from(RegionWithLeaderData {
             region: metapb::Region {
                 id: 42,
                 region_epoch: None,
                 ..Default::default()
             },
             ..Default::default()
-        };
+        });
         assert_eq!(
             region.ver_id(),
             RegionVerId {
@@ -235,7 +328,7 @@ mod test {
         end_key: &[u8],
         bucket_keys: &[&[u8]],
     ) -> RegionWithLeader {
-        RegionWithLeader {
+        RegionWithLeader::from(RegionWithLeaderData {
             region: metapb::Region {
                 start_key: start_key.to_vec(),
                 end_key: end_key.to_vec(),
@@ -246,7 +339,7 @@ mod test {
                 ..Default::default()
             }),
             ..Default::default()
-        }
+        })
     }
 
     #[test]

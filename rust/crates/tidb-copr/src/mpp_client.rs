@@ -2015,7 +2015,7 @@ mod mpp_read_batch_tests {
     }
 
     fn region(id: u64, start: &[u8], end: &[u8]) -> tikv_client::RegionWithLeader {
-        tikv_client::RegionWithLeader {
+        tikv_client::RegionWithLeader::from(tikv_client::RegionWithLeaderData {
             region: tidb_proto::metapb::Region {
                 id,
                 start_key: start.to_vec(),
@@ -2027,7 +2027,7 @@ mod mpp_read_batch_tests {
                 ..Default::default()
             },
             ..Default::default()
-        }
+        })
     }
     fn native_range(start: &'static [u8], end: &'static [u8]) -> tidb_proto::CoprocessorKeyRange {
         tidb_proto::CoprocessorKeyRange { start: start.into(), end: end.into() }

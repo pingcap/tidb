@@ -334,7 +334,8 @@ impl<S: tikv_client::PdClient> ImportClient for RemoteImportClient<S> {
         let region = self
             .store
             .block_on(async move { pd.region_for_key(&key).await })
-            .map_err(|e| Error::Source(std::sync::Arc::new(e)))?;
+            .map_err(|e| Error::Source(std::sync::Arc::new(e)))?
+            .into_data();
         let metadata = region.region;
         Ok(RegionInfo {
             region: metadata,

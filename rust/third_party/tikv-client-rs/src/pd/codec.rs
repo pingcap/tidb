@@ -434,7 +434,7 @@ mod tests {
     fn physical_region(codec: PdRegionCodec) -> RegionWithLeader {
         let (start_key, end_key) = codec.encode_region_range(b"a", b"z");
         let (_, keyspace_end) = codec.encode_region_range(b"", b"");
-        RegionWithLeader {
+        RegionWithLeader::from(crate::region::RegionWithLeaderData {
             region: metapb::Region {
                 id: 9,
                 start_key,
@@ -448,7 +448,7 @@ mod tests {
                 ..Default::default()
             }),
             ..Default::default()
-        }
+        })
     }
 
     fn assert_decoded_region(region: &RegionWithLeader) {
@@ -606,7 +606,7 @@ mod tests {
         let physical_key = api.encode_key(b"foo");
         let physical_start = api.encode_key(b"a");
         let physical_end = api.encode_key(b"z");
-        let inner = Arc::new(RecordingPdClient::new(RegionWithLeader {
+        let inner = Arc::new(RecordingPdClient::new(RegionWithLeader::from(crate::region::RegionWithLeaderData {
             region: metapb::Region {
                 id: 16,
                 start_key: wire.encode_region_key(&physical_start),
@@ -614,7 +614,7 @@ mod tests {
                 ..Default::default()
             },
             ..Default::default()
-        }));
+        })));
         let client = Arc::new(CodecPdClient::new(inner.clone(), codec));
 
         let region = client

@@ -263,7 +263,7 @@ impl MockPdClient {
         buckets: Option<metapb::Buckets>,
         down: Vec<metapb::Peer>,
     ) -> Result<RegionWithLeader> {
-        Ok(RegionWithLeader {
+        Ok(RegionWithLeader::from(crate::region::RegionWithLeaderData {
             region: self.logical_region(region)?,
             leader,
             buckets: buckets.map(|mut buckets| {
@@ -282,7 +282,7 @@ impl MockPdClient {
                     ..Default::default()
                 })
                 .collect(),
-        })
+        }))
     }
 }
 

@@ -1970,13 +1970,13 @@ fn regions_from_scan_response(resp: pdpb::ScanRegionsResponse) -> Result<Vec<Reg
                 let region = entry.region.take().ok_or_else(|| {
                     Error::StringError("PD ScanRegions response has no region metadata".to_owned())
                 })?;
-                Ok(RegionWithLeader {
+                Ok(RegionWithLeader::from(crate::region::RegionWithLeaderData {
                     region,
                     leader: entry.leader.take(),
                     buckets: entry.buckets.take(),
                     pending_peers: std::mem::take(&mut entry.pending_peers),
                     down_peers: std::mem::take(&mut entry.down_peers),
-                })
+                }))
             })
             .collect();
     }
@@ -1998,13 +1998,13 @@ fn regions_from_batch_scan_response(
             let region = entry.region.take().ok_or_else(|| {
                 Error::StringError("PD BatchScanRegions response has no region metadata".to_owned())
             })?;
-            Ok(RegionWithLeader {
+            Ok(RegionWithLeader::from(crate::region::RegionWithLeaderData {
                 region,
                 leader: entry.leader.take(),
                 buckets: entry.buckets.take(),
                 pending_peers: std::mem::take(&mut entry.pending_peers),
                 down_peers: std::mem::take(&mut entry.down_peers),
-            })
+            }))
         })
         .collect()
 }

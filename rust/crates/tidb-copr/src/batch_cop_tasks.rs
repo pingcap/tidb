@@ -1140,7 +1140,7 @@ mod tests {
 
     fn region(id: u64, all_stores: Vec<u64>) -> RegionInfo {
         RegionInfo {
-            region: tikv_client::RegionWithLeader {
+            region: tikv_client::RegionWithLeader::from(tikv_client::RegionWithLeaderData {
                 region: tidb_proto::metapb::Region {
                     id,
                     region_epoch: Some(tidb_proto::metapb::RegionEpoch {
@@ -1150,7 +1150,7 @@ mod tests {
                     ..Default::default()
                 },
                 ..Default::default()
-            },
+            }),
             info: crate::mpp_client::RegionRangePlan::Native(tidb_proto::coprocessor::RegionInfo {
                 region_id: id,
                 ..Default::default()

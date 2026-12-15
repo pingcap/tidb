@@ -215,12 +215,12 @@ pub struct Dispatch<Req: KvRequest> {
     pub(crate) snapshot_replica_read_base_config: Option<ReplicaReadConfig>,
     pub(crate) snapshot_replica_read_adjuster: Option<ReplicaReadAdjuster>,
     /// Region route retained so a stale read that meets a lock can rebuild a
-    /// direct leader request before its next physical send.
-    /// Boxed, as is the selector state: filled only once the request is
-    /// routed, they would otherwise be moved through every builder step
-    /// and into the boxed execution future.
-    pub(crate) region_with_leader: Option<Box<RegionWithLeader>>,
-    /// Per-request source selector state. This remains internal so public
+    /// direct leader request before its next physical send (a shared
+    /// region, one pointer).
+    pub(crate) region_with_leader: Option<RegionWithLeader>,
+    /// Per-request source selector state, boxed: filled only once the
+    /// request is routed, it would otherwise be moved through every builder
+    /// step and into the boxed execution future. This remains internal so public
     /// replica-read configuration stays stable across independent requests.
     pub(crate) replica_selector_state: Box<ReplicaSelectorState>,
     pub(crate) store_health: Option<Arc<crate::locate::StoreHealthStatus>>,
@@ -869,7 +869,7 @@ fn request_command_name(label: &str) -> String {
 fn request_route_trace_fields<Req: KvRequest>(
     dispatch: &Dispatch<Req>,
 ) -> Vec<crate::trace::TraceField> {
-    let region = dispatch.region_with_leader.as_deref();
+    let region = dispatch.region_with_leader.as_ref();
     let region_id = region.map(RegionWithLeader::ver_id).unwrap_or_default();
     let store_addr = if dispatch.forwarded_host.is_empty() {
         dispatch.target.clone()
@@ -6180,7 +6180,7 @@ mod test {
 
     async fn source_epoch_not_match_installs_replacements_from_responding_store() {
         let pd_client = Arc::new(MockPdClient::default());
-        let mut replacement = MockPdClient::region2().region;
+        let mut replacement = MockPdClient::region2().region.clone();
         replacement.id = 9;
         replacement.region_epoch = Some(crate::proto::metapb::RegionEpoch {
             conf_ver: 4,
@@ -6239,7 +6239,7 @@ mod test {
     #[allow(non_snake_case)]
     async fn source_go_txnkv_txnsnapshot_split_test_TestStaleEpoch() {
         let pd_client = Arc::new(MockPdClient::default());
-        let mut replacement = MockPdClient::region2().region;
+        let mut replacement = MockPdClient::region2().region.clone();
         replacement.id = 9;
         replacement.region_epoch = Some(crate::proto::metapb::RegionEpoch {
             conf_ver: 4,
@@ -6298,7 +6298,7 @@ mod test {
             role: crate::proto::metapb::PeerRole::Voter as i32,
             ..Default::default()
         };
-        let mut replacement = MockPdClient::region2().region;
+        let mut replacement = MockPdClient::region2().region.clone();
         replacement.peers = vec![tiflash.clone(), voter.clone()];
         let store = region_store()
             .with_target_peer(tiflash)
@@ -6329,7 +6329,7 @@ mod test {
     #[tokio::test]
     async fn source_epoch_not_match_keeps_an_exact_cached_version() {
         let pd_client = Arc::new(MockPdClient::default());
-        let mut replacement = MockPdClient::region1().region;
+        let mut replacement = MockPdClient::region1().region.clone();
         replacement.peers = vec![crate::proto::metapb::Peer {
             id: 7,
             store_id: 41,

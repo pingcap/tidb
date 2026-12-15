@@ -846,11 +846,11 @@ mod tests {
         );
 
         let route = RegionStore::new(
-            RegionWithLeader {
+            RegionWithLeader::from(crate::region::RegionWithLeaderData {
                 region: context.meta.clone().unwrap(),
                 leader: context.peer.clone(),
                 ..Default::default()
-            },
+            }),
             Arc::new(crate::mock::MockKvClient::default()),
         )
         .with_target("tikv-1")
