@@ -1124,7 +1124,6 @@ impl Session {
     ) -> Result<StmtOutput, DriverError> {
         // go's stats meta bumps the target table's row count on every INSERT
         // (`stats_meta.count`), which `I_S.TABLES`' TABLE_ROWS reads back.
-        let current_db = self.vars.current_db.clone();
         let mut stats_update: Option<(String, String, i64)> = None;
         // Taken before `with_plan`, which holds the entry's plan lock.
         let plan_digest = execution.plan_digest_cell();
@@ -1153,7 +1152,7 @@ impl Session {
                             .len()
                             .ge(&2)
                             .then(|| insert.table[0].clone())
-                            .unwrap_or_else(|| current_db.clone());
+                            .unwrap_or_else(|| self.vars.current_db.clone());
                         if let Some(name) = name {
                             stats_update = Some((database, name, *count as i64));
                         }
