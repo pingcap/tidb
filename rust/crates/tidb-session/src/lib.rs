@@ -1865,10 +1865,37 @@ impl Session {
     /// view's body included -- joins the transaction's map at the node's
     /// schema version then. `None` when this statement locks nothing.
     pub(crate) fn mdl_related_table_recorder(&self) -> Option<tidb_variable::MdlRelatedTableRecorder> {
+        fn addr<T: ?Sized>(handle: &std::sync::Arc<T>) -> usize {
+            std::sync::Arc::as_ptr(handle) as *const () as usize
+        }
         let mode = self.mdl_statement_locks;
         if mode == MdlStatementLocks::Off {
             return None;
         }
+        // The recorder depends on these alone: statements share it until one
+        // changes.
+        let key = [
+            addr(self.mdl_related_tables.as_ref()?),
+            addr(&self.mdl_statement_tables),
+            self.cluster_schema_version.as_ref().map_or(0, addr),
+            self.process.as_ref().map_or(0, |process| std::ptr::from_ref(process.registry()) as usize),
+            self.process.as_ref().map_or(0, |process| process.id() as usize),
+        ];
+        let mut cached = self.statement_handles.mdl_recorder.borrow_mut();
+        if let Some((cached_mode, built_from, recorder)) = &*cached {
+            if *cached_mode == mode && *built_from == key {
+                return Some(std::sync::Arc::clone(recorder));
+            }
+        }
+        let recorder = self.build_mdl_related_table_recorder(mode)?;
+        *cached = Some((mode, key, std::sync::Arc::clone(&recorder)));
+        Some(recorder)
+    }
+
+    fn build_mdl_related_table_recorder(
+        &self,
+        mode: MdlStatementLocks,
+    ) -> Option<tidb_variable::MdlRelatedTableRecorder> {
         let sink = self.mdl_related_tables.clone()?;
         let locked = self.mdl_statement_tables.clone();
         let version = self.cluster_schema_version.clone();
@@ -4518,6 +4545,10 @@ pub(crate) struct StatementHandles {
     pub(crate) tiflash_cluster: std::sync::OnceLock<Option<std::sync::Arc<dyn tidb_sessionctx::TiFlashClusterInfo>>>,
     /// The current database's name as the statement contexts share it.
     pub(crate) current_db: std::cell::RefCell<Option<std::sync::Arc<str>>>,
+    /// The metadata-lock recorder of the last statement that locks, with its
+    /// mode and the identities of what it records into.
+    pub(crate) mdl_recorder:
+        std::cell::RefCell<Option<(MdlStatementLocks, [usize; 5], tidb_variable::MdlRelatedTableRecorder)>>,
     /// The statement contexts' shared session handles, with the identities
     /// of the session handles they were built from.
     pub(crate) session_handles:
@@ -4542,6 +4573,7 @@ impl Default for StatementHandles {
             tiflash_cluster: std::sync::OnceLock::new(),
             current_db: std::cell::RefCell::new(None),
             session_handles: std::cell::RefCell::new(None),
+            mdl_recorder: std::cell::RefCell::new(None),
         }
     }
 }
