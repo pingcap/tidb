@@ -178,7 +178,18 @@ func TestInsertSelectOnDuplicateUpdateExpressionReuseKeepsSchemaName(t *testing.
 	}
 }
 
-func TestInsertOnDuplicateUpdateExpressionReusePreservesSharedExpressions(t *testing.T) {
+func TestInsertOnDuplicateUpdateExpressionReuse(t *testing.T) {
+	t.Run("PreservesSharedExpressions", testInsertOnDuplicateUpdateExpressionReusePreservesSharedExpressions)
+	t.Run("LiteralTypes", testInsertOnDuplicateUpdateExpressionReuseLiteralTypes)
+	t.Run("PreservesCastTypes", testInsertOnDuplicateUpdateExpressionReusePreservesCastTypes)
+	t.Run("PreservesDefaultExpressions", testInsertOnDuplicateUpdateExpressionReusePreservesDefaultExpressions)
+	t.Run("PreservesFoldScope", testInsertOnDuplicateUpdateExpressionReusePreservesFoldScope)
+	t.Run("InvalidArguments", testInsertOnDuplicateUpdateExpressionReuseInvalidArguments)
+	t.Run("PreservesLastInsertID", testInsertOnDuplicateUpdateExpressionReusePreservesLastInsertID)
+	t.Run("PreservesAdvisoryLock", testInsertOnDuplicateUpdateExpressionReusePreservesAdvisoryLock)
+}
+
+func testInsertOnDuplicateUpdateExpressionReusePreservesSharedExpressions(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -248,7 +259,7 @@ func TestInsertOnDuplicateUpdateExpressionReusePreservesSharedExpressions(t *tes
 	}
 }
 
-func TestInsertOnDuplicateUpdateExpressionReuseLiteralTypes(t *testing.T) {
+func testInsertOnDuplicateUpdateExpressionReuseLiteralTypes(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -285,7 +296,7 @@ func TestInsertOnDuplicateUpdateExpressionReuseLiteralTypes(t *testing.T) {
 	}
 }
 
-func TestInsertOnDuplicateUpdateExpressionReusePreservesCastTypes(t *testing.T) {
+func testInsertOnDuplicateUpdateExpressionReusePreservesCastTypes(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -323,7 +334,7 @@ func TestInsertOnDuplicateUpdateExpressionReusePreservesCastTypes(t *testing.T) 
 	}
 }
 
-func TestInsertOnDuplicateUpdateExpressionReusePreservesDefaultExpressions(t *testing.T) {
+func testInsertOnDuplicateUpdateExpressionReusePreservesDefaultExpressions(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	for _, reuse := range []string{"off", "on"} {
 		t.Run("reuse_"+reuse, func(t *testing.T) {
@@ -342,7 +353,7 @@ func TestInsertOnDuplicateUpdateExpressionReusePreservesDefaultExpressions(t *te
 	}
 }
 
-func TestInsertOnDuplicateUpdateExpressionReusePreservesFoldScope(t *testing.T) {
+func testInsertOnDuplicateUpdateExpressionReusePreservesFoldScope(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -383,7 +394,7 @@ func TestInsertOnDuplicateUpdateExpressionReusePreservesFoldScope(t *testing.T) 
 	}
 }
 
-func TestInsertOnDuplicateUpdateExpressionReuseInvalidArguments(t *testing.T) {
+func testInsertOnDuplicateUpdateExpressionReuseInvalidArguments(t *testing.T) {
 	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
 	tk.MustExec("use test")
 	tk.MustExec("create table t_args(id int primary key, a double, c int)")
@@ -404,7 +415,7 @@ func TestInsertOnDuplicateUpdateExpressionReuseInvalidArguments(t *testing.T) {
 	}
 }
 
-func TestInsertOnDuplicateUpdateExpressionReusePreservesLastInsertID(t *testing.T) {
+func testInsertOnDuplicateUpdateExpressionReusePreservesLastInsertID(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -424,7 +435,7 @@ func TestInsertOnDuplicateUpdateExpressionReusePreservesLastInsertID(t *testing.
 	}
 }
 
-func TestInsertOnDuplicateUpdateExpressionReusePreservesAdvisoryLock(t *testing.T) {
+func testInsertOnDuplicateUpdateExpressionReusePreservesAdvisoryLock(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
