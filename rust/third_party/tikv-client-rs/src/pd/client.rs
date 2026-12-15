@@ -1044,8 +1044,8 @@ pub trait ReplicaRouting: PdClient {
                 return Err(selector_exhausted_error());
             }
             if is_read_request && busy_threshold_ms != 0 {
+                // The leader's store was resolved by `leader_store_state` above.
                 if let Some(leader) = region.leader.as_ref() {
-                    self.get_store_by_id(leader.store_id).await?;
                     let busy_threshold = Duration::from_millis(u64::from(busy_threshold_ms));
                     if selector_state.is_server_busy(leader.id)
                         || self.estimated_store_wait(leader.store_id) > Some(busy_threshold)

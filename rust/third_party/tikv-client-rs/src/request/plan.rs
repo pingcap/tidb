@@ -371,6 +371,10 @@ impl<Req: KvRequest> Dispatch<Req> {
         // `actionCommit.handleSingleBatch` merge the request into the
         // committer's detail: every prewrite whose keys all succeeded, and the
         // primary commit of a non-async-commit transaction.
+        let request_any = &self.request as &dyn std::any::Any;
+        if !request_any.is::<kvrpcpb::PrewriteRequest>() && !request_any.is::<kvrpcpb::CommitRequest>() {
+            return;
+        }
         if let Some(committer) = crate::util::committer_detail_from_context(&self.trace_context)
             .cloned()
             .or_else(|| crate::util::committer_detail_from_context(&crate::trace::current_trace_context()).cloned())
@@ -561,6 +565,7 @@ impl<Req: KvRequest> Dispatch<Req> {
             )
         });
         let async_first_send = crate::trace::take_async_first_send();
+        let trace_kv_request = crate::trace::is_category_enabled(crate::trace::Category::KvRequest);
         if let (Some(region), false) = (self.region_with_leader.as_ref(), async_first_send) {
             // client-go `sendReqState.next`, once per attempt on a region.
             crate::trace::client_span_event(|| {
@@ -577,7 +582,7 @@ impl<Req: KvRequest> Dispatch<Req> {
                 )
             });
         }
-        if crate::trace::is_category_enabled(crate::trace::Category::KvRequest) {
+        if trace_kv_request {
             crate::trace::trace_event(
                 &self.trace_context,
                 crate::trace::Category::KvRequest,
@@ -769,7 +774,7 @@ impl<Req: KvRequest> Dispatch<Req> {
             },
             Err(error) => Err(error),
         };
-        if crate::trace::is_category_enabled(crate::trace::Category::KvRequest) {
+        if trace_kv_request {
             let mut fields = vec![
                 crate::trace::TraceField::new("cmd", request_command_name(request.label())),
                 crate::trace::TraceField::new("latency", rpc_duration),
@@ -793,7 +798,7 @@ impl<Req: KvRequest> Dispatch<Req> {
                 &fields,
             );
         }
-        if crate::trace::is_category_enabled(crate::trace::Category::KvRequest) {
+        if trace_kv_request {
             if let Ok(response) = &result {
                 if let Some(response) = response
                     .as_ref()
