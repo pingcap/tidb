@@ -117,7 +117,8 @@ type Engine struct {
 	seqLock sync.Mutex
 	// seq number for incoming sst meta
 	nextSeq int32
-	// max seq of sst metas ingested into pebble
+	// Highest raw SST sequence in the contiguous prefix of ingested batches.
+	// Published only by sstCompletionTracker while holding its mutex.
 	finishedMetaSeq atomic.Int32
 
 	config    backend.LocalEngineConfig
@@ -391,62 +392,9 @@ type metaOrFlush struct {
 	flushCh chan struct{}
 }
 
-type metaSeq struct {
-	// the sequence for this flush message, a flush call can return only if
-	// all the other flush will lower `flushSeq` are done
-	flushSeq int32
-	// the max sstMeta sequence number in this flush, after the flush is done (all SSTs are ingested),
-	// we can save chunks will a lower meta sequence number safely.
-	metaSeq int32
-}
-
-type metaSeqHeap struct {
-	arr []metaSeq
-}
-
-// Len returns the number of items in the priority queue.
-func (h *metaSeqHeap) Len() int {
-	return len(h.arr)
-}
-
-// Less reports whether the item in the priority queue with
-func (h *metaSeqHeap) Less(i, j int) bool {
-	return h.arr[i].flushSeq < h.arr[j].flushSeq
-}
-
-// Swap swaps the items at the passed indices.
-func (h *metaSeqHeap) Swap(i, j int) {
-	h.arr[i], h.arr[j] = h.arr[j], h.arr[i]
-}
-
-// Push pushes the item onto the priority queue.
-func (h *metaSeqHeap) Push(x any) {
-	h.arr = append(h.arr, x.(metaSeq))
-}
-
-// Pop removes the minimum item (according to Less) from the priority queue
-func (h *metaSeqHeap) Pop() any {
-	item := h.arr[len(h.arr)-1]
-	h.arr = h.arr[:len(h.arr)-1]
-	return item
-}
-
 func (e *Engine) ingestSSTLoop() {
 	defer e.wg.Done()
-
-	type flushSeq struct {
-		seq int32
-		ch  chan struct{}
-	}
-
-	seq := atomic.NewInt32(0)
-	finishedSeq := atomic.NewInt32(0)
-	var seqLock sync.Mutex
-	// a flush is finished iff all the compaction&ingest tasks with a lower seq number are finished.
-	flushQueue := make([]flushSeq, 0)
-	// inSyncSeqs is a heap that stores all the finished compaction tasks whose seq is bigger than `finishedSeq + 1`
-	// this mean there are still at lease one compaction task with a lower seq unfinished.
-	inSyncSeqs := &metaSeqHeap{arr: make([]metaSeq, 0)}
+	completion := newSSTCompletionTracker(&e.finishedMetaSeq)
 
 	type metaAndSeq struct {
 		metas []*sstMeta
@@ -464,12 +412,7 @@ func (e *Engine) ingestSSTLoop() {
 		go func() {
 			defer func() {
 				if e.ingestErr.Get() != nil {
-					seqLock.Lock()
-					for _, f := range flushQueue {
-						f.ch <- struct{}{}
-					}
-					flushQueue = flushQueue[:0]
-					seqLock.Unlock()
+					completion.abort()
 				}
 				e.wg.Done()
 			}()
@@ -497,38 +440,7 @@ func (e *Engine) ingestSSTLoop() {
 						e.setError(err)
 						return
 					}
-					seqLock.Lock()
-					finSeq := finishedSeq.Load()
-					if metas.seq == finSeq+1 {
-						finSeq = metas.seq
-						finMetaSeq := metasMaxSeq
-						for len(inSyncSeqs.arr) > 0 {
-							if inSyncSeqs.arr[0].flushSeq != finSeq+1 {
-								break
-							}
-							finSeq++
-							finMetaSeq = inSyncSeqs.arr[0].metaSeq
-							heap.Remove(inSyncSeqs, 0)
-						}
-
-						var flushChans []chan struct{}
-						for _, seq := range flushQueue {
-							if seq.seq > finSeq {
-								break
-							}
-							flushChans = append(flushChans, seq.ch)
-						}
-						flushQueue = flushQueue[len(flushChans):]
-						finishedSeq.Store(finSeq)
-						e.finishedMetaSeq.Store(finMetaSeq)
-						seqLock.Unlock()
-						for _, c := range flushChans {
-							c <- struct{}{}
-						}
-					} else {
-						heap.Push(inSyncSeqs, metaSeq{flushSeq: metas.seq, metaSeq: metasMaxSeq})
-						seqLock.Unlock()
-					}
+					completion.completeBatch(metas.seq, metasMaxSeq)
 				}
 			}
 		}()
@@ -536,12 +448,10 @@ func (e *Engine) ingestSSTLoop() {
 
 	compactAndIngestSSTs := func(metas []*sstMeta) {
 		if len(metas) > 0 {
-			seqLock.Lock()
-			metaSeq := seq.Add(1)
-			seqLock.Unlock()
+			batchSeq := completion.allocateBatch()
 			select {
 			case <-e.ctx.Done():
-			case metaChan <- metaAndSeq{metas: metas, seq: metaSeq}:
+			case metaChan <- metaAndSeq{metas: metas, seq: batchSeq}:
 			}
 		}
 	}
@@ -591,12 +501,10 @@ readMetaLoop:
 					addMetas()
 				}
 				if len(pendingMetas) > 0 {
-					seqLock.Lock()
-					metaSeq := seq.Add(1)
-					flushQueue = append(flushQueue, flushSeq{ch: m.flushCh, seq: metaSeq})
-					seqLock.Unlock()
+					batchSeq := completion.allocateBatch()
+					completion.registerFlush(m.flushCh)
 					select {
-					case metaChan <- metaAndSeq{metas: pendingMetas, seq: metaSeq}:
+					case metaChan <- metaAndSeq{metas: pendingMetas, seq: batchSeq}:
 					case <-e.ctx.Done():
 						close(metaChan)
 						return
@@ -605,19 +513,7 @@ readMetaLoop:
 					pendingMetas = make([]*sstMeta, 0, len(pendingMetas))
 					totalSize = 0
 				} else {
-					// none remaining metas needed to be ingested
-					seqLock.Lock()
-					curSeq := seq.Load()
-					finSeq := finishedSeq.Load()
-					// if all pending SST files are written, directly do a db.Flush
-					if curSeq == finSeq {
-						seqLock.Unlock()
-						m.flushCh <- struct{}{}
-					} else {
-						// waiting for pending compaction tasks
-						flushQueue = append(flushQueue, flushSeq{ch: m.flushCh, seq: curSeq})
-						seqLock.Unlock()
-					}
+					completion.registerFlush(m.flushCh)
 				}
 				continue readMetaLoop
 			}
