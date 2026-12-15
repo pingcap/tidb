@@ -154,6 +154,7 @@ fn single_chunk_selects_per_open_and_replays_short_batches() {
         vec![vec![Some(2), None, Some(2)]],
         vec![vec![Some(2)], vec![Some(1), None], vec![Some(2), Some(3)]],
         vec![vec![Some(1), Some(2), Some(3), Some(4)], vec![None]],
+        vec![],
         vec![vec![Some(5)]],
     ];
     let (mut exec, reads) = grouped(rounds.clone(), None);
@@ -164,6 +165,7 @@ fn single_chunk_selects_per_open_and_replays_short_batches() {
         expected.sort();
         expected.dedup();
         assert_eq!(drain(&mut exec), expected);
+        assert_eq!(exec.agg_tree_input_empty(), batches.is_empty());
         assert_eq!(reads.load(Ordering::SeqCst), batches.len() + 1);
         assert_eq!(exec.is_unparallel_exec, batches.len() <= 1);
         assert_eq!(exec.parallel.is_some(), batches.len() > 1);

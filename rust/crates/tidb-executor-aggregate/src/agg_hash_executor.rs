@@ -187,7 +187,8 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             final_agg_funcs: Arc::new(build.final_agg_funcs),
             group_by_items: Arc::new(build.group_by_items),
             default_val: build.default_val,
-            is_child_return_empty: true,
+            // As in Go, only parallel initialization assumes an empty child.
+            is_child_return_empty: false,
             is_unparallel_exec: build.is_unparallel_exec,
             has_distinct: build.has_distinct,
             partial_concurrency: build.partial_concurrency,
