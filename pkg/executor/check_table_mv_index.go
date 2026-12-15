@@ -20,6 +20,7 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"sync"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
@@ -643,16 +644,24 @@ func firstSortedKey(m map[string][]types.Datum) string {
 	return first
 }
 
-type mvChunkProcessor func(*chunk.Chunk) error
-
-func processMVChunks(
-	ctx context.Context, se sessionctx.Context, result distsql.SelectResult, fields []*types.FieldType,
-	out *mvScanResult, newProcessor func(*stmtctx.StatementContext, *mvScanResult) mvChunkProcessor,
+func (s *mvScan) processChunks(
+	ctx context.Context, result distsql.SelectResult, fields []*types.FieldType,
+	pass mvScanPass, out *mvScanResult, newWorker func(mvChunkWorker) func(*chunk.Chunk) error,
 ) error {
 	defer terror.Call(result.Close)
-	vars := se.GetSessionVars()
+	vars := s.se.GetSessionVars()
 	// Fast checks already run up to three indexes concurrently.
 	n := min(max(vars.ExecutorConcurrency, 1), 16)
+	newProcessor := func(sc *stmtctx.StatementContext, local *mvScanResult) func(*chunk.Chunk) error {
+		return newWorker(mvChunkWorker{
+			sc:      sc,
+			pass:    pass,
+			out:     local,
+			idx:     s.idx,
+			global:  s.idxInfo.Global,
+			idxVals: make([]types.Datum, len(s.idxInfo.Columns)),
+		})
+	}
 	newChunk := func() *chunk.Chunk { return chunk.New(fields, vars.InitChunkSize, vars.MaxChunkSize) }
 	if n == 1 {
 		process := newProcessor(vars.StmtCtx, out)
@@ -667,56 +676,45 @@ func processMVChunks(
 		}
 	}
 
-	free := make(chan *chunk.Chunk, n+1)
-	jobs := make(chan *chunk.Chunk, n)
 	group, ctx := util.NewErrorGroupWithRecoverWithCtx(ctx)
+	var (
+		mu   sync.Mutex
+		done bool
+	)
+	nextChunk := func(chk *chunk.Chunk) (bool, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if done || ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		if err := result.Next(ctx, chk); err != nil || chk.NumRows() == 0 {
+			done = true
+			return false, err
+		}
+		return true, nil
+	}
+
 	locals := make([]*mvScanResult, n)
 	contexts := make([]*stmtctx.StatementContext, n)
-	processors := make([]mvChunkProcessor, n)
-	free <- newChunk()
 	for i := range n {
-		free <- newChunk()
 		sc := stmtctx.NewStmtCtxWithTimeZone(vars.StmtCtx.TimeZone())
 		sc.SetTypeFlags(vars.StmtCtx.TypeFlags())
 		sc.SetErrLevels(vars.StmtCtx.ErrLevels())
 		contexts[i] = sc
 		locals[i] = out.newLocal()
-		processors[i] = newProcessor(sc, locals[i])
-	}
-	for _, process := range processors {
+		process := newProcessor(sc, locals[i])
 		group.Go(func() error {
-			for chk := range jobs {
-				if err := ctx.Err(); err != nil {
+			chk := newChunk()
+			for {
+				if ok, err := nextChunk(chk); !ok {
 					return err
 				}
 				if err := process(chk); err != nil {
 					return err
 				}
-				chk.Reset()
-				// Every outstanding chunk owns a vacant slot in free.
-				free <- chk
 			}
-			return nil
 		})
 	}
-	group.Go(func() error {
-		defer close(jobs)
-		for {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case chk := <-free:
-				if err := result.Next(ctx, chk); err != nil || chk.NumRows() == 0 {
-					return err
-				}
-				select {
-				case jobs <- chk:
-				case <-ctx.Done():
-					return ctx.Err()
-				}
-			}
-		}
-	})
 	if err := group.Wait(); err != nil {
 		return err
 	}
@@ -793,9 +791,10 @@ func (w *checkIndexWorker) scanMVTableSide(
 			return err
 		}
 
-		scanErr := processMVChunks(ctx, se, result, fields, out, func(sc *stmtctx.StatementContext, local *mvScanResult) mvChunkProcessor {
+		scanErr := target.processChunks(ctx, result, fields, pass, out, func(common mvChunkWorker) func(*chunk.Chunk) error {
+			common.handleCols = buildMVHandleColsFromCopBase(tblMeta, base)
 			ectx := sessionexpr.NewExprContext(se).IntoStatic()
-			evalCtx := ectx.GetStaticEvalCtx().Apply(exprstatic.WithWarnHandler(sc.WarnHandler))
+			evalCtx := ectx.GetStaticEvalCtx().Apply(exprstatic.WithWarnHandler(common.sc.WarnHandler))
 			ectx = ectx.Apply(exprstatic.WithEvalCtx(evalCtx))
 			cols := make([]*expression.Column, len(base.ExprColumnInfos))
 			for _, off := range base.VirtualColumnsOutputOffsets {
@@ -808,7 +807,7 @@ func (w *checkIndexWorker) scanMVTableSide(
 				cond = localCondExpr.Clone()
 			}
 			worker := &mvTableChunkWorker{
-				mvChunkWorker: target.newChunkWorker(sc, pass, local, buildMVHandleColsFromCopBase(tblMeta, base)),
+				mvChunkWorker: common,
 				base:          base,
 				phyID:         phyID,
 				idxOffsets:    idxOffsets,
@@ -835,18 +834,6 @@ type mvChunkWorker struct {
 	handleCols plannerutil.HandleCols
 	idxVals    []types.Datum
 	keyBuf     []byte
-}
-
-func (s *mvScan) newChunkWorker(sc *stmtctx.StatementContext, pass mvScanPass, out *mvScanResult, handles plannerutil.HandleCols) mvChunkWorker {
-	return mvChunkWorker{
-		sc:         sc,
-		pass:       pass,
-		out:        out,
-		idx:        s.idx,
-		global:     s.idxInfo.Global,
-		handleCols: handles,
-		idxVals:    make([]types.Datum, len(s.idxInfo.Columns)),
-	}
 }
 
 func (w *mvChunkWorker) bucket(row chunk.Row, handle kv.Handle, phyID int64) (uint64, bool) {
@@ -972,9 +959,10 @@ func (w *checkIndexWorker) scanMVIndexSide(
 	if err != nil {
 		return err
 	}
-	return processMVChunks(ctx, se, result, colFieldTypes, out, func(sc *stmtctx.StatementContext, local *mvScanResult) mvChunkProcessor {
+	return target.processChunks(ctx, result, colFieldTypes, pass, out, func(common mvChunkWorker) func(*chunk.Chunk) error {
+		common.handleCols = target.idxHandles.Clone()
 		worker := &mvIndexChunkWorker{
-			mvChunkWorker:   target.newChunkWorker(sc, pass, local, target.idxHandles.Clone()),
+			mvChunkWorker:   common,
 			indexPhyID:      target.indexPhyID,
 			physTblIDOffset: target.physTblIDOffset,
 			partition:       tblMeta.Partition,
