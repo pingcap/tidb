@@ -274,6 +274,29 @@ func TestIndexLookUpHelperScan(t *testing.T) {
 	// Without table filters, or without a limit, there is nothing for a helper to do.
 	require.NotContains(t, planText("explain select id from t use index (idx_created) where grp = 1 order by created, id limit 10"), "helper:")
 	require.NotContains(t, planText("explain select /*+ use_index(t, idx_created) */ id, v from t where grp = 1 and v < 10"), "helper:")
+	// An index hint decides which index the plan walks; the helper may still read an index the
+	// hint left out, but never one that IGNORE INDEX names.
+	tk.MustExec("set tidb_opt_topn_cost_factor = default")
+	for _, tbl := range []string{"t", "tc"} {
+		for _, hintedSQL := range []string{
+			"select /*+ use_index(%[1]s, idx_created), order_index(%[1]s, idx_created) */ id, created, v from %[1]s where grp = 1 and v < 10 order by created, id limit 100",
+			"select id, created, v from %[1]s force index (idx_created) where grp = 1 and v < 10 order by created, id limit 100",
+		} {
+			sql := fmt.Sprintf(hintedSQL, tbl)
+			plan := planText("explain " + sql)
+			require.Contains(t, plan, "idx_created", plan)
+			require.Contains(t, plan, "helper:idx_v", plan)
+			tk.MustQuery(sql).Check(tk.MustQuery(query(tbl, 10, "created, id", "100")).Rows())
+		}
+		plan := planText(fmt.Sprintf("explain select id, created, v from %[1]s use index (idx_created) ignore index (idx_v) where grp = 1 and v < 10 order by created, id limit 100", tbl))
+		require.Contains(t, plan, "idx_created", plan)
+		require.NotContains(t, plan, "helper:", plan)
+	}
+	tk.MustExec("set tidb_opt_topn_cost_factor = 1000000")
+	// idx_v can only apply grp = 1 here, which the ordered scan applies too, so it is no helper.
+	plan := planText("explain select id, created, v from t where grp = 1 and v % 2 = 0 order by created, id limit 100")
+	require.Contains(t, plan, "idx_created", plan)
+	require.NotContains(t, plan, "helper:", plan)
 	// The hint enables it for one statement.
 	tk.MustExec("set tidb_enable_adaptive_plan = 0")
 	hinted := "select /*+ set_var(tidb_enable_adaptive_plan=1) */ id, created, v from t where grp = 1 and v < 10 order by created, id limit 100"

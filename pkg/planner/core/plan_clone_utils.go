@@ -154,6 +154,10 @@ func cloneDataSource(ds *logicalop.DataSource) *logicalop.DataSource {
 			clone.PossibleAccessPaths[i] = ap.Clone()
 		}
 	}
+	clone.HintPrunedPaths = make([]*util.AccessPath, len(ds.HintPrunedPaths))
+	for i, ap := range ds.HintPrunedPaths {
+		clone.HintPrunedPaths[i] = ap.Clone()
+	}
 	// Preserve original stats so DeriveStats returns early for DataSources
 	// that don't receive correlated conditions. Without this, DeriveStats
 	// re-runs fillIndexPath on all DataSources, which fails when conditions
