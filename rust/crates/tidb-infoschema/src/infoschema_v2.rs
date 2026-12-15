@@ -65,6 +65,60 @@ struct VersionRecord<V> {
     value: Option<V>,
     tomb: bool,
 }
+/// A `by_name` index key, `((schema, table), version)`, as the borrowed
+/// form a lookup builds without copying the names.
+trait NameVersionKey {
+    fn parts(&self) -> (&str, &str, i64);
+}
+impl NameVersionKey for ((String, String), i64) {
+    fn parts(&self) -> (&str, &str, i64) {
+        (&self.0 .0, &self.0 .1, self.1)
+    }
+}
+struct NameVersionRef<'a>(&'a str, &'a str, i64);
+impl NameVersionKey for NameVersionRef<'_> {
+    fn parts(&self) -> (&str, &str, i64) {
+        (self.0, self.1, self.2)
+    }
+}
+impl<'a> std::borrow::Borrow<dyn NameVersionKey + 'a> for ((String, String), i64) {
+    fn borrow(&self) -> &(dyn NameVersionKey + 'a) {
+        self
+    }
+}
+// The owned key's order: the tuple's, field by field.
+impl PartialEq for dyn NameVersionKey + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+impl Eq for dyn NameVersionKey + '_ {}
+impl PartialOrd for dyn NameVersionKey + '_ {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for dyn NameVersionKey + '_ {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.parts().cmp(&other.parts())
+    }
+}
+impl<V: Clone> Versions<(String, String), V> {
+    /// [`Self::get`] by borrowed, already-lowercased names.
+    fn get_by_name(&self, schema: &str, table: &str, version: i64) -> Option<V> {
+        let bound = NameVersionRef(schema, table, version);
+        let ((found, _), value) = self
+            .0
+            .range::<dyn NameVersionKey, _>((
+                std::ops::Bound::Unbounded,
+                std::ops::Bound::Included(&bound as &dyn NameVersionKey),
+            ))
+            .next_back()?;
+        (found.0 == schema && found.1 == table && !value.tomb)
+            .then(|| value.value.clone())
+            .flatten()
+    }
+}
 impl<K: Ord + Clone, V: Clone> Default for Versions<K, V> {
     fn default() -> Self {
         Self(BTreeMap::new())
@@ -583,8 +637,9 @@ impl InfoSchemaV2 {
     }
     /// Go `infoschemaV2.TableByName`'s resident identity lookup.
     pub fn table_item_by_name(&self, schema: &str, table: &str) -> Option<TableItem> {
-        self.data.indexes.read().unwrap().by_name.get(
-            &(schema.go_to_lower(), table.go_to_lower()),
+        self.data.indexes.read().unwrap().by_name.get_by_name(
+            &tidb_hack::go_to_lower_cow(schema),
+            &tidb_hack::go_to_lower_cow(table),
             self.schema_meta_version,
         )
     }
@@ -624,7 +679,7 @@ impl InfoSchemaV2 {
         table: &str,
         refill: Option<bool>,
     ) -> Result<Arc<CachedTable>, ClusterCatalogError> {
-        let key = (schema.go_to_lower(), table.go_to_lower());
+        let key = (tidb_hack::go_to_lower_cow(schema), tidb_hack::go_to_lower_cow(table));
         if is_special_db(&key.0) {
             return self
                 .data
@@ -632,8 +687,8 @@ impl InfoSchemaV2 {
                 .read()
                 .unwrap()
                 .specials
-                .get(&key.0)
-                .and_then(|(_, tables)| tables.get(&key.1))
+                .get(&*key.0)
+                .and_then(|(_, tables)| tables.get(&*key.1))
                 .cloned()
                 .ok_or_else(|| not_exists(schema, table));
         }
@@ -644,7 +699,7 @@ impl InfoSchemaV2 {
             .read()
             .unwrap()
             .by_name
-            .get(&key, self.schema_meta_version)
+            .get_by_name(&key.0, &key.1, self.schema_meta_version)
             .ok_or_else(|| not_exists(schema, table))?;
         self.table_for_item(&item, refill.unwrap_or(true))
     }

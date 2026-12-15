@@ -1338,9 +1338,10 @@ impl SessionExtendedInfoSchema {
         tidb_model::GoShared<tidb_model::db::DBInfo>,
         tidb_model::GoShared<tidb_model::TableInfo>,
     )> {
-        if let Some(v2) = self.v2().filter(|_| !infoschema_v2::is_special_db(&schema.go_to_lower())) { v2.keep_alive(); }
+        let special = infoschema_v2::is_special_db(&tidb_hack::go_to_lower_cow(schema));
+        if let Some(v2) = self.v2().filter(|_| !special) { v2.keep_alive(); }
         let info = self.schema_by_name(schema)?;
-        if let Some(v2) = self.v2().filter(|_| !infoschema_v2::is_special_db(&schema.go_to_lower())) {
+        if let Some(v2) = self.v2().filter(|_| !special) {
             return v2.table_by_name(schema, table, None).ok().map(|table| (info, table.info.clone()));
         }
         let found = info
@@ -1989,6 +1990,13 @@ impl SessionExtendedInfoSchema {
     #[inline]
     pub fn get_by_key(&self, key: &CatalogTableKey) -> Option<&TableEntry> {
         self.table_handle_ref(key).map(|entry| &**entry)
+    }
+
+    /// [`Self::table_handle_by_key`] by names, lowercased without a copy
+    /// when they already are.
+    pub fn table_handle_by_name(&self, database: &str, table: &str) -> Option<Arc<TableEntry>> {
+        self.table_handle_ref_by_strs(&Self::lower_cow(database), &Self::lower_cow(table))
+            .cloned()
     }
 
     /// Retains immutable statement metadata without cloning the table or its store.

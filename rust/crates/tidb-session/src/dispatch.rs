@@ -332,8 +332,7 @@ fn update_schema_if_necessary(
 ) -> Result<(i64, i64, bool), DriverError> {
     let latest_is = latest.latest();
     let domain_schema_ver = latest_is.schema_meta_version();
-    let key = tidb_infoschema::CatalogTableKey::new(db, table);
-    let Some(entry) = latest_is.table_handle_by_key(&key) else {
+    let Some(entry) = latest_is.table_handle_by_name(db, table) else {
         return Err(DriverError::Mysql(tidb_terror::MysqlError::from_terror(
             &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
                 .fast_gen_by_args(&[tidb_hack::GoToLower::go_to_lower(&db).into(), table.into()]),
