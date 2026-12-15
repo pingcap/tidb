@@ -397,7 +397,7 @@ impl<S: PdClient> TikvTxn<S> {
             if self.applied_kv_context.request_source_type.as_ref() != Some(source_type) {
                 self.kv_txn
                     .inner_mut()
-                    .set_request_source_type(source_type.clone());
+                    .set_request_source_type(source_type.to_string());
             }
         }
         if let Some(name) = &context.resource_group_name {
@@ -411,7 +411,7 @@ impl<S: PdClient> TikvTxn<S> {
     /// `SetExplicitRequestSourceType`.
     pub fn set_request_source(&mut self, source: &tidb_kv::RequestSource) {
         self.set_request_source_internal(source.internal);
-        self.set_request_source_type(source.source_type.clone());
+        self.set_request_source_type(source.source_type.to_string());
         self.set_explicit_request_source_type(source.explicit_source_type.clone());
     }
     /// Go `KVTxn.SetRequestSourceInternal`.

@@ -509,7 +509,7 @@ fn complete_metadata_setters_and_read_consistency_reach_transport_snapshot() {
         .set_resource_group_name("rg")
         .set_request_source(RequestSource {
             internal: true,
-            source_type: "internal".to_owned(),
+            source_type: std::borrow::Cow::Borrowed("internal"),
             explicit_source_type: "old".to_owned(),
         })
         .set_explicit_request_source_type("explicit")
@@ -757,7 +757,7 @@ fn go_partition_table_scan_keeps_partition_ids_next_to_ranges() {
         .bind_with_request_source(
             TransportBinding::new(),
             RequestSource {
-                source_type: "stats".to_owned(),
+                source_type: std::borrow::Cow::Borrowed("stats"),
                 ..RequestSource::default()
             },
         )

@@ -73,7 +73,7 @@ fn metadata() -> KvRequestMetadata {
     metadata.tikv_client_read_timeout_ms = 777;
     metadata.request_source = RequestSource {
         internal: true,
-        source_type: "stats".to_owned(),
+        source_type: std::borrow::Cow::Borrowed("stats"),
         explicit_source_type: "analyze".to_owned(),
     };
     metadata

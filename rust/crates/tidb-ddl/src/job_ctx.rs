@@ -164,7 +164,7 @@ pub(crate) fn set_ddl_source_for_diagnosis(job_id: i64, job_type: ActionType) ->
 pub(crate) fn internal_ddl_source() -> tidb_kv::RequestSource {
     tidb_kv::RequestSource {
         internal: true,
-        source_type: tidb_kv::INTERNAL_TXN_DDL.to_owned(),
+        source_type: std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_TXN_DDL),
         explicit_source_type: String::new(),
     }
 }
@@ -181,7 +181,8 @@ pub(crate) fn backfill_request_source(job_id: i64) -> tidb_kv::RequestSource {
             .unwrap_or_else(PoisonError::into_inner)
             .get(&job_id)
             .map(|ctx| ctx.tp.clone())
-            .unwrap_or_default(),
+            .unwrap_or_default()
+            .into(),
         explicit_source_type: tikv_client::util::EXPLICIT_TYPE_DDL.to_owned(),
     }
 }
@@ -244,7 +245,7 @@ mod tests {
             backfill_request_source(9_100),
             tidb_kv::RequestSource {
                 internal: true,
-                source_type: "ddl_add_index".to_owned(),
+                source_type: std::borrow::Cow::Borrowed("ddl_add_index"),
                 explicit_source_type: "ddl".to_owned(),
             }
         );

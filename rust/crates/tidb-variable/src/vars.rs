@@ -792,7 +792,7 @@ pub struct SessionVars {
     pub in_mview_maintenance: bool,
     /// Go `SessionVars.RequestSourceType`: the source the session's requests
     /// carry, the running statement's label (`session.setRequestSource`).
-    pub request_source_type: String,
+    pub request_source_type: std::borrow::Cow<'static, str>,
     /// Go `SessionVars.TLSConnectionState`: the connection's negotiated TLS
     /// state, `None` for a connection without TLS.
     pub tls_connection_state: Option<TlsConnectionState>,
@@ -1110,7 +1110,7 @@ impl Default for SessionVars {
             resource_group: "default".to_owned(),
             restricted_sql: false,
             in_mview_maintenance: false,
-            request_source_type: String::new(),
+            request_source_type: std::borrow::Cow::Borrowed(""),
             tls_connection_state: None,
             compression_algorithm: tidb_mysql::consts::CompressionNone,
             compression_level: 0,

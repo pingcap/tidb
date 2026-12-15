@@ -1715,7 +1715,7 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
         // kv.InternalTxnDDL)` (`ddl.Start`).
         .with_request_source(tidb_kv::RequestSource {
             internal: true,
-            source_type: tidb_kv::INTERNAL_TXN_DDL.to_owned(),
+            source_type: std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_TXN_DDL),
             explicit_source_type: String::new(),
         }),
     )?;

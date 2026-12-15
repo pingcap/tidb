@@ -3198,7 +3198,7 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
         let source_type = crate::job_ctx::set_ddl_source_for_diagnosis(active.job.id, active.job.type_);
         step_kv_context.publish(tidb_kv::StatementKvContext {
             resource_group_tagger: crate::job_ctx::get_resource_group_tagger_for_top_sql(active.job.id),
-            request_source_type: Some(source_type),
+            request_source_type: Some(source_type.into()),
             resource_group_name: Some(crate::job_ctx::job_resource_group_name(
                 active.job.id,
                 active

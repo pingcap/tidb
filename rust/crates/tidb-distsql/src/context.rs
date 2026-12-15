@@ -107,7 +107,7 @@ pub struct DistSQLContext {
     /// Paging controls.
     pub paging: PagingConfig,
     /// Internal request source type.
-    pub request_source_type: String,
+    pub request_source_type: std::borrow::Cow<'static, str>,
     /// Explicit request source type, if supplied by the client.
     pub explicit_request_source_type: String,
     /// Batch size for store requests.
@@ -150,7 +150,7 @@ impl Default for DistSQLContext {
             dist_sql_concurrency: DEFAULT_DIST_SQL_CONCURRENCY,
             priority: Priority::default(),
             paging: PagingConfig::source_defaults(),
-            request_source_type: String::new(),
+            request_source_type: std::borrow::Cow::Borrowed(""),
             explicit_request_source_type: String::new(),
             store_batch_size: 0,
             allow_batch_task_data_merge: false,

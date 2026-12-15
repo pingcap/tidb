@@ -212,7 +212,7 @@ pub fn request_source(source: &RequestSource) -> String {
     let source_type = if source.source_type.is_empty() {
         "unknown"
     } else {
-        source.source_type.as_str()
+        &*source.source_type
     };
     let mut result = format!("{origin}_{source_type}");
     if !source.explicit_source_type.is_empty() && source.explicit_source_type != source.source_type

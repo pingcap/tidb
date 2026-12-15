@@ -1190,7 +1190,7 @@ fn the_statement_label_is_the_transactions_request_source() {
         source(&session),
         tidb_kv::RequestSource {
             internal: false,
-            source_type: "Set".to_owned(),
+            source_type: std::borrow::Cow::Borrowed("Set"),
             explicit_source_type: "lightning".to_owned(),
         }
     );
@@ -1201,7 +1201,7 @@ fn the_statement_label_is_the_transactions_request_source() {
         session.statement_context(false).request_source(),
         &tidb_kv::RequestSource {
             internal: false,
-            source_type: "Select".to_owned(),
+            source_type: std::borrow::Cow::Borrowed("Select"),
             explicit_source_type: "lightning".to_owned(),
         }
     );
@@ -1211,7 +1211,7 @@ fn the_statement_label_is_the_transactions_request_source() {
     );
 
     session.set_restricted_sql(true);
-    session.vars.request_source_type = "stats".to_owned();
+    session.vars.request_source_type = "stats".into();
     session.run("SELECT 2").unwrap();
     let internal = source(&session);
     assert!(internal.internal);

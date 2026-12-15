@@ -217,7 +217,7 @@ impl<S: PdClient> TikvSnapshot<S> {
                 )));
             }
             if let Some(source_type) = &context.request_source_type {
-                snapshot.set_request_source_type(source_type.clone());
+                snapshot.set_request_source_type(source_type.to_string());
             }
             if let Some(name) = &context.resource_group_name {
                 snapshot.set_resource_group_name(name.clone());

@@ -1202,14 +1202,14 @@ fn store_facade_requests_carry_the_transactions_request_source() {
         SessionTransactionOptions::from(bootstrap_commit_protocol())
             .with_request_source(tidb_kv::RequestSource {
                 internal: true,
-                source_type: tidb_kv::INTERNAL_TXN_DDL.to_owned(),
+                source_type: std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_TXN_DDL),
                 explicit_source_type: String::new(),
             })
             .with_statement_kv_context(kv_context.clone())
             .apply(&mut writer);
         if let Some(statement_type) = statement_type {
             kv_context.publish(tidb_kv::StatementKvContext {
-                request_source_type: Some(statement_type.to_owned()),
+                request_source_type: Some(statement_type.to_owned().into()),
                 ..tidb_kv::StatementKvContext::default()
             });
         }

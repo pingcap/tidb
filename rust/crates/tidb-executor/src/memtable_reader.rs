@@ -1110,7 +1110,7 @@ mod restricted_sql_tests {
                 .expect("the caller's context carries a request source");
             Ok((
                 vec![vec![
-                    Datum::new_string_datum(source.source_type.as_str()),
+                    Datum::new_string_datum(&*source.source_type),
                     Datum::Int(i64::from(source.internal)),
                     Datum::new_string_datum(tidb_sqlescape::escape_sql_text(sql, arguments)?),
                 ]],

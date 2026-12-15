@@ -300,7 +300,7 @@ fn ddl_txn_context() -> tidb_kv::RunInNewTxnContext {
     tidb_kv::RunInNewTxnContext {
         request_source: Some(tidb_kv::RequestSource {
             internal: true,
-            source_type: tidb_kv::INTERNAL_TXN_DDL.to_owned(),
+            source_type: std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_TXN_DDL),
             explicit_source_type: String::new(),
         }),
     }

@@ -191,7 +191,7 @@ where
         let context = RunInNewTxnContext {
             request_source: Some(RequestSource {
                 internal: true,
-                source_type: INTERNAL_TXN_OTHERS.to_owned(),
+                source_type: std::borrow::Cow::Borrowed(INTERNAL_TXN_OTHERS),
                 explicit_source_type: String::new(),
             }),
         };

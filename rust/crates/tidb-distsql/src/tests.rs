@@ -195,7 +195,7 @@ fn test_request_builder_maps_session_settings_without_transport() {
         max_size: 50_000,
         size_bytes: 4 * 1024 * 1024,
     };
-    context.request.request_source_type = "internal".to_owned();
+    context.request.request_source_type = "internal".into();
     context.request.explicit_request_source_type = "client".to_owned();
     context.request.store_batch_size = 32;
     context.request.resource_group_name = "olap".to_owned();

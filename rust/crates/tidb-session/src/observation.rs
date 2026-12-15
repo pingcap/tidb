@@ -553,15 +553,11 @@ impl Session {
         let lock_sql_digest = sql_digest.clone();
         // Go `setRequestSource` sets the open transaction's type for a user
         // session only; an internal one's reaches its own transactions at
-        // activation. The previous statement's buffer is reused.
+        // activation.
         let source_type = &self.vars.request_source_type;
         let user_source = !self.vars.restricted_sql && !source_type.is_empty();
         self.statement_kv_context.update(|context| {
-            let request_source_type = user_source.then(|| {
-                let mut buffer = context.request_source_type.take().unwrap_or_default();
-                source_type.clone_into(&mut buffer);
-                buffer
-            });
+            let request_source_type = user_source.then(|| source_type.clone());
             *context = tidb_kv::StatementKvContext {
                 caller_context: Some(tikv_client::trace::current_trace_context()),
                 session_id: self.vars.connection_id,
@@ -610,7 +606,7 @@ impl Session {
     /// Go `kv.WithInternalSourceType(ctx, source)` around an internal
     /// session's work: the source `setRequestSource` gives its statements.
     pub fn set_internal_request_source(&mut self, source: &str) {
-        source.clone_into(&mut self.vars.request_source_type);
+        self.vars.request_source_type = std::borrow::Cow::Owned(source.to_owned());
     }
 
     /// Go `session.setRequestSource`: a user statement's requests carry its
@@ -621,12 +617,9 @@ impl Session {
         if self.vars.restricted_sql {
             return;
         }
-        stmt.label().clone_into(&mut self.vars.request_source_type);
+        self.vars.request_source_type = std::borrow::Cow::Borrowed(stmt.label());
         let source = &self.vars.request_source_type;
-        self.statement_kv_context.update(|context| match &mut context.request_source_type {
-            Some(current) => source.clone_into(current),
-            None => context.request_source_type = Some(source.clone()),
-        });
+        self.statement_kv_context.update(|context| context.request_source_type = Some(source.clone()));
     }
 
     /// Go `execdetails.ContextWithInitializedExecDetails` at the server's

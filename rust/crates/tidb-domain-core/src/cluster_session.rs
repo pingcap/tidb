@@ -1257,7 +1257,7 @@ impl tidb_infoschema::infoschema_v2::TableLoader for InfoSchemaV2TableLoader {
         // Go `meta.NewReader`: `RequestSourceInternal` / `InternalTxnMeta`.
         snapshot.set_request_source(&tidb_kv::RequestSource {
             internal: true,
-            source_type: tidb_kv::INTERNAL_TXN_META.to_owned(),
+            source_type: std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_TXN_META),
             ..tidb_kv::RequestSource::default()
         });
         let mut snapshot =
@@ -1328,7 +1328,7 @@ impl tidb_infoschema::infoschema_v2::TableLoader for InfoSchemaV2TableLoader {
         // Go `meta.NewReader`: `RequestSourceInternal` / `InternalTxnMeta`.
         snapshot.set_request_source(&tidb_kv::RequestSource {
             internal: true,
-            source_type: tidb_kv::INTERNAL_TXN_META.to_owned(),
+            source_type: std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_TXN_META),
             ..tidb_kv::RequestSource::default()
         });
         let mut snapshot =

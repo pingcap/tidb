@@ -326,7 +326,7 @@ pub struct StatementKvContext {
     pub commit_details: Option<tikv_client::util::SharedCommitDetails>,
     /// Go `txn.SetOption(kv.RequestSourceType, ...)` for the statement that
     /// runs (`session.setRequestSource`, the DDL worker's `prepareTxn`).
-    pub request_source_type: Option<String>,
+    pub request_source_type: Option<std::borrow::Cow<'static, str>>,
     /// Go `txn.SetOption(kv.ResourceGroupName, ...)` for the statement that
     /// runs (the DDL worker's `prepareTxn`).
     pub resource_group_name: Option<String>,
@@ -451,8 +451,9 @@ impl std::fmt::Debug for StatementKvContextCell {
 pub struct RequestSource {
     /// Whether the request is internal to TiDB.
     pub internal: bool,
-    /// Internal request category.
-    pub source_type: String,
+    /// Internal request category: a statement label or an internal
+    /// source constant, shared rather than copied per request.
+    pub source_type: std::borrow::Cow<'static, str>,
     /// Explicit user/client category.
     pub explicit_source_type: String,
 }
@@ -460,7 +461,7 @@ pub struct RequestSource {
 /// Returns the internal source type carried by a typed request context.
 #[must_use]
 pub fn get_internal_source_type(source: Option<&RequestSource>) -> &str {
-    source.map_or("", |source| source.source_type.as_str())
+    source.map_or("", |source| &*source.source_type)
 }
 
 /// Low-cardinality internal transaction categories.
@@ -548,10 +549,10 @@ mod statement_kv_context_cell_tests {
     fn update_changes_one_value_in_place() {
         let cell = StatementKvContextCell::default();
         cell.publish(StatementKvContext { session_id: Some(7), ..StatementKvContext::default() });
-        cell.update(|context| context.request_source_type = Some("update".to_owned()));
+        cell.update(|context| context.request_source_type = Some("update".into()));
         assert_eq!(
             cell.with(|context| (context.session_id, context.request_source_type.clone())),
-            (Some(7), Some("update".to_owned()))
+            (Some(7), Some("update".into()))
         );
     }
 }
