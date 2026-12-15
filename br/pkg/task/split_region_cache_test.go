@@ -194,6 +194,8 @@ func TestRestoreSplitRefill(t *testing.T) {
 			}
 
 			store, err := mockstore.NewMockStore(mockstore.WithStoreType(mockstore.MockTiKV),
+				// MockTiKV and the raw split keys in this fixture use API V1 in both kernels.
+				mockstore.WithCurrentKeyspaceMeta(nil),
 				mockstore.WithPDClientHijacker(func(client pd.Client) pd.Client {
 					if timing != delayedPDResponse {
 						return client
