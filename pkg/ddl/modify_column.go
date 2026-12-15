@@ -263,6 +263,7 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		}
 	}
 
+<<<<<<< HEAD
 	// For first time running this job, or the job from older version,
 	// we need to fill the ModifyColumnType.
 	if args.ModifyColumnType == model.ModifyTypeNone ||
@@ -279,6 +280,23 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 			job.State = model.JobStateCancelled
 			return ver, errors.Trace(err)
 		}
+=======
+	// A masking policy may have been created on the column after this job was
+	// submitted, so the submission-time check alone cannot protect its shape.
+	// Jobs on the same table run serially: checking once before the first step
+	// is enough.
+	if job.SchemaState == model.StateNone && !job.IsRollingback() &&
+		isMaskedColumnTypeOrCharsetChanged(oldCol, args.Column) {
+		policy, err := w.getMaskingPolicyByTableColumnFromSysTable(jobCtx.stepCtx, tblInfo.ID, oldCol.ID)
+		if err != nil {
+			return ver, errors.Trace(err)
+		}
+		if policy != nil {
+			job.State = model.JobStateCancelled
+			return ver, errors.Trace(dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("masked column type/length/precision/charset/collation change is forbidden"))
+		}
+	}
+>>>>>>> 59d225836e2 (ddl: forbid charset and collation changes on masked columns (#74355))
 
 		args.ModifyColumnType = getModifyColumnType(args, tblInfo, oldCol, job.SQLMode)
 		logutil.DDLLogger().Info("get type for modify column",
@@ -1923,6 +1941,18 @@ func GetModifiableColumnJob(
 	if err = ProcessModifyColumnOptions(sctx, newCol, specNewColumn.Options); err != nil {
 		return nil, errors.Trace(err)
 	}
+<<<<<<< HEAD
+=======
+	if is != nil {
+		_, masked, err := is.MaskingPolicyByTableColumn(context.Background(), t.Meta().ID, col.ID)
+		if err != nil {
+			return nil, err
+		}
+		if masked && isMaskedColumnTypeOrCharsetChanged(col.ColumnInfo, newCol.ColumnInfo) {
+			return nil, errors.Trace(dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("masked column type/length/precision/charset/collation change is forbidden"))
+		}
+	}
+>>>>>>> 59d225836e2 (ddl: forbid charset and collation changes on masked columns (#74355))
 
 	if err = checkModifyTypes(col.ColumnInfo, newCol.ColumnInfo, isColumnWithIndex(col.Name.L, t.Meta().Indices)); err != nil {
 		return nil, errors.Trace(err)
@@ -2255,6 +2285,7 @@ func checkIndexInModifiableColumns(columns []*model.ColumnInfo, idxInfo *model.I
 	return nil
 }
 
+<<<<<<< HEAD
 // checkModifyTypes checks if the 'origin' type can be modified to 'to' type no matter directly change
 // or change by reorg. It returns error if the two types are incompatible and correlated change are not
 // supported. However, even the two types can be change, if the "origin" type contains primary key, error will be returned.
@@ -2270,6 +2301,11 @@ func checkModifyTypes(from, to *model.ColumnInfo, needRewriteCollationData bool)
 			msg := "this column has primary key flag"
 			return dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs(msg)
 		}
+=======
+func isMaskedColumnTypeOrCharsetChanged(oldCol, newCol *model.ColumnInfo) bool {
+	if oldCol == nil || newCol == nil {
+		return false
+>>>>>>> 59d225836e2 (ddl: forbid charset and collation changes on masked columns (#74355))
 	}
 
 	err = checkModifyCharsetAndCollation(toFt.GetCharset(), toFt.GetCollate(), fromFt.GetCharset(), fromFt.GetCollate(), needRewriteCollationData)
@@ -2288,7 +2324,17 @@ func checkModifyTypes(from, to *model.ColumnInfo, needRewriteCollationData bool)
 			return nil
 		}
 	}
+<<<<<<< HEAD
 	return errors.Trace(err)
+=======
+	if oldCol.GetFlen() != newCol.GetFlen() {
+		return true
+	}
+	// The owner may read mixed-case names from stored metadata.
+	return oldCol.GetDecimal() != newCol.GetDecimal() ||
+		!strings.EqualFold(oldCol.GetCharset(), newCol.GetCharset()) ||
+		!strings.EqualFold(oldCol.GetCollate(), newCol.GetCollate())
+>>>>>>> 59d225836e2 (ddl: forbid charset and collation changes on masked columns (#74355))
 }
 
 // ProcessModifyColumnOptions process column options.
