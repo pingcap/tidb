@@ -207,6 +207,35 @@ them at high load.
   KVTxn.Commit 6.7 (the send itself 4.8 vs 4.0; the rest spread: future
   memmoves 0.9, shard apply, drops).
 
+- [x] M17 (2026-12-15): TSO stream monotonicity checked in answer order
+  (cf09e74884: goroutine wake order exposed a resumption-order check that
+  re-dialed PD per request; 16 thr update 11.9k -> 18.6k). Span slot read
+  without the owner lock; point reader close moves its options. Probed again
+  on the current code: 4 connection workers stay best (5 even, 6 worse).
+- [ ] M18 statement-context handles (~1-1.3 us/q of the 2.0): StmtContextData
+  carries ~70 session-derived Arc/Option fields, each cleared at statement
+  end (StmtContext::drop 0.75 us) and cloned again at acquire (0.56) plus
+  ~100 sysvar copies (0.7). Move the session-constant ones into one
+  session-owned Arc bundle (rebuilt when an input changes, like the
+  StatementVarSnapshot generation), so a statement clones one Arc. Per-txn
+  and per-statement fields (txn_store, prepared_params, point_plan_val,
+  latest_info_schema...) stay. Measure at 16 threads, where the connection
+  workers run ~94% busy (each us of their CPU is ~1.5% TPS).
+- [x] M19 (2026-12-15): allocation sweep by exact call-site counts (bench-only
+  counting allocator on the statement threads). 1-thread point select 436 ->
+  389 allocs/query, cached point UPDATE 942 -> 779; UPDATE `execute_general`
+  61.6 -> 54.6 us/q (fc7607ca33). End-to-end 1-thread TPS and tidb CPU/q vary
+  +-10% run to run on the same binary, so per-thread profile time and alloc
+  counts are the measure.
+- [ ] M20 remaining UPDATE copies: catalog copy-on-write on every row write
+  (`get_rows_mut_in` -> `schema_mut`/`database_mut` + `make_mut(KvTable)`,
+  ~21 allocs; Go writes through a shared `table.Table`, Rust's table writes
+  take `&mut TableCommon`); the cached DML `Stmt` cloned per execution (13;
+  preprocess mutates it); `stored_column_metadata` rebuilt per statement (12;
+  Go reads `t.WritableCols()`); each RPC request copied twice (resource
+  control `to_mut` + `from_store_request`, ~12); privilege `(String, String)`
+  map keys (7-10).
+
 ## Decision Log
 
 - 2026-12-14: M5 homes the shared pool on a goroutine worker instead of the
