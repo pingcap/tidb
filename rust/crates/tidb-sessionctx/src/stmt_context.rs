@@ -7773,13 +7773,19 @@ impl StmtContext {
     /// Transaction-provider scope, also used by coprocessor readers.
     #[must_use]
     pub fn read_replica_scope(&self) -> String {
-        self.read_replica_scope.clone().unwrap_or_else(|| {
-            if self.replica_read.is_closest_read() {
-                tidb_config::config_tree::config::get_txn_scope_from_config()
-            } else {
-                "global".into()
+        self.read_replica_scope_cow().into_owned()
+    }
+
+    /// [`Self::read_replica_scope`], borrowing the `global` scope.
+    #[must_use]
+    pub fn read_replica_scope_cow(&self) -> std::borrow::Cow<'static, str> {
+        match &self.read_replica_scope {
+            Some(scope) => std::borrow::Cow::Owned(scope.clone()),
+            None if self.replica_read.is_closest_read() => {
+                std::borrow::Cow::Owned(tidb_config::config_tree::config::get_txn_scope_from_config())
             }
-        })
+            None => std::borrow::Cow::Borrowed("global"),
+        }
     }
 
     /// Go StmtCtx.IsStaleness, distinct from a historical snapshot timestamp.
@@ -7814,7 +7820,7 @@ impl StmtContext {
     pub fn ru_details(&self) -> Option<Arc<tikv_client::RuDetails>> {
         self.statement_kv_context
             .as_ref()
-            .and_then(|context| context.get().ru_details)
+            .and_then(|context| context.with(|context| context.ru_details.clone()))
     }
 
     /// The statement's processed-keys budget; see [`KeysReadBudget`].
@@ -7831,22 +7837,24 @@ impl StmtContext {
 
     /// Go executor InitSnapshotWithSessCtx/newReplicaReadAdjuster for point readers.
     pub fn snapshot_read_options(&self, avg_row_bytes: f64) -> tidb_kv::SnapshotReadOptions {
-        let zone = tidb_config::config_tree::config::get_txn_scope_from_config();
         tidb_kv::SnapshotReadOptions {
             rpc_interceptor: self.rpc_interceptor(),
             is_staleness: self.is_staleness,
             rc_check_ts: self.rc_check_ts,
             weak_consistency: self.weak_consistency,
             replica_read: self.replica_read,
-            read_replica_scope: self.read_replica_scope(),
+            read_replica_scope: self.read_replica_scope_cow(),
             read_timeout_ms: self.coprocessor_read_policy.read_timeout_ms,
-            resource_group_name: Some(self.resource_group_name().to_owned()),
+            resource_group_name: Some(match self.resource_group_name() {
+                "default" => std::borrow::Cow::Borrowed("default"),
+                name => std::borrow::Cow::Owned(name.to_owned()),
+            }),
             busy_threshold_ns: self.coprocessor_read_policy.busy_threshold_ns,
             adaptive: (self.replica_read == ReplicaReadType::ClosestAdaptive).then(|| {
                 (
                     avg_row_bytes,
                     self.coprocessor_read_policy.closest_read_threshold,
-                    zone,
+                    tidb_config::config_tree::config::get_txn_scope_from_config(),
                 )
             }),
             kv_context: self.statement_kv_context.clone(),

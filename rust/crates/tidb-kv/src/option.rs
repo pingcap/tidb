@@ -238,11 +238,11 @@ pub struct SnapshotReadOptions {
     /// Go SessionVars.GetReplicaRead, before client-go's mode mapping.
     pub replica_read: ReplicaReadType,
     /// Scope used for snapshot visibility and closest-replica matching.
-    pub read_replica_scope: String,
+    pub read_replica_scope: std::borrow::Cow<'static, str>,
     /// Per-RPC read timeout; zero restores the native default.
     pub read_timeout_ms: u64,
     /// Statement resource group, overriding the activation-time group when supplied.
-    pub resource_group_name: Option<String>,
+    pub resource_group_name: Option<std::borrow::Cow<'static, str>>,
     /// Load-based replica threshold, preserving duration precision until encoding.
     pub busy_threshold_ns: i64,
     /// Adaptive point-read estimate, threshold and configured zone.
