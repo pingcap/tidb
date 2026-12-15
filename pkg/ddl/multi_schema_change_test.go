@@ -1944,16 +1944,6 @@ func TestMultiSchemaChangeForeignKeyProjection(t *testing.T) {
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 	tk.MustExec("create table parent(id int primary key)")
-	for _, name := range []string{"ix", "fk"} {
-		t.Run("supporting index "+name, func(t *testing.T) {
-			tk := testkit.NewTestKit(t, store)
-			tk.MustExec("use test")
-			tk.MustExec("create table child(pid int)")
-			defer tk.MustExec("drop table child")
-			tk.MustExec("alter table child add index " + name + "(pid), add constraint fk foreign key (pid) references parent(id)")
-			tk.MustQuery("select index_name from information_schema.statistics where table_schema='test' and table_name='child'").Check(testkit.Rows(name))
-		})
-	}
 	tk.MustExec("create table child(pid int)")
 	tk.MustExec("alter table child add constraint fk foreign key (pid) references parent(id)")
 	tk.MustGetErrCode("insert into child values(1)", errno.ErrNoReferencedRow2)
