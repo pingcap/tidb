@@ -140,10 +140,8 @@ impl Session {
         // Go's typed `SessionVars.SessionPlanCacheSize`: parsed once per
         // variable-table generation (a SET moves the generation).
         let generation = self.vars.generation();
-        if let Some((cached, capacity)) = self.session_plan_cache_size.get() {
-            if cached == generation {
-                return capacity;
-            }
+        if let Some(capacity) = self.plan_cache_rebuild.capacity_at(generation) {
+            return capacity;
         }
         let capacity = self
             .vars
@@ -151,7 +149,7 @@ impl Session {
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
             .unwrap_or(100);
-        self.session_plan_cache_size.set(Some((generation, capacity)));
+        self.plan_cache_rebuild.remember_capacity(generation, capacity);
         capacity
     }
 
