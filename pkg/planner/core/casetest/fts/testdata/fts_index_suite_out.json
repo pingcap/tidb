@@ -343,7 +343,7 @@
         "Plan": [
           "TableReader 1.00 root  MppVersion: 3, data:ExchangeSender",
           "└─ExchangeSender 1.00 mpp[tiflash]  ExchangeType: PassThrough",
-          "  └─TableFullScan 1.00 mpp[tiflash] table:t_multi, index:ft_multi(a, b, c, d) keep order:false, stats:pseudo, ftsIndex:((foo IN test.t_multi.a OR bar IN test.t_multi.b) AND (/path/to/ IN test.t_multi.c AND (first IN test.t_multi.d OR second IN test.t_multi.d)))"
+          "  └─TableFullScan 1.00 mpp[tiflash] table:t_multi, index:ft_multi(a, b, c, d) keep order:false, stats:pseudo, ftsIndex:((foo IN test.t_multi.a OR bar IN test.t_multi.b) AND (filter(/path/to/ IN test.t_multi.c) AND (filter(first IN test.t_multi.d) OR filter(second IN test.t_multi.d))))"
         ],
         "Warn": null
       },
@@ -353,7 +353,7 @@
           "TableReader 250.00 root  MppVersion: 3, data:ExchangeSender",
           "└─ExchangeSender 250.00 mpp[tiflash]  ExchangeType: PassThrough",
           "  └─Selection 250.00 mpp[tiflash]  like(test.t_multi.b, \"abcd%wxyz\", 92)",
-          "    └─TableFullScan 10000.00 mpp[tiflash] table:t_multi, index:ft_multi(a, b, c, d) keep order:false, stats:pseudo, ftsIndex:(foo IN test.t_multi.a AND abcd wxyz IN test.t_multi.b)"
+          "    └─TableFullScan 10000.00 mpp[tiflash] table:t_multi, index:ft_multi(a, b, c, d) keep order:false, stats:pseudo, ftsIndex:(foo IN test.t_multi.a AND filter(abcd wxyz IN test.t_multi.b))"
         ],
         "Warn": null
       },
@@ -396,7 +396,7 @@
           "TableReader 250.00 root  MppVersion: 3, data:ExchangeSender",
           "└─ExchangeSender 250.00 mpp[tiflash]  ExchangeType: PassThrough",
           "  └─Selection 250.00 mpp[tiflash]  like(test.t.char_ngram, \"abcd%wxyz\", 92)",
-          "    └─TableFullScan 10000.00 mpp[tiflash] table:t, index:ft(anchor, char_ngram, word_ci, path) keep order:false, stats:pseudo, ftsIndex:(foo IN test.t.anchor AND (abcd IN test.t.char_ngram AND wxyz IN test.t.char_ngram))"
+          "    └─TableFullScan 10000.00 mpp[tiflash] table:t, index:ft(anchor, char_ngram, word_ci, path) keep order:false, stats:pseudo, ftsIndex:(foo IN test.t.anchor AND (filter(abcd IN test.t.char_ngram) AND filter(wxyz IN test.t.char_ngram)))"
         ],
         "Warn": null
       },
@@ -406,7 +406,7 @@
           "TableReader 1.00 root  MppVersion: 3, data:ExchangeSender",
           "└─ExchangeSender 1.00 mpp[tiflash]  ExchangeType: PassThrough",
           "  └─Selection 1.00 mpp[tiflash]  ilike(test.t.word_ci, \"Alpha-Beta%Gamma\", 92)",
-          "    └─TableFullScan 10000.00 mpp[tiflash] table:t, index:ft(anchor, char_ngram, word_ci, path) keep order:false, stats:pseudo, ftsIndex:(foo IN test.t.anchor AND alpha beta gamma IN test.t.word_ci)"
+          "    └─TableFullScan 10000.00 mpp[tiflash] table:t, index:ft(anchor, char_ngram, word_ci, path) keep order:false, stats:pseudo, ftsIndex:(foo IN test.t.anchor AND filter(alpha beta gamma IN test.t.word_ci))"
         ],
         "Warn": null
       },
@@ -416,7 +416,7 @@
           "TableReader 250.00 root  MppVersion: 3, data:ExchangeSender",
           "└─ExchangeSender 250.00 mpp[tiflash]  ExchangeType: PassThrough",
           "  └─Selection 250.00 mpp[tiflash]  like(test.t.path, \"/path/to/prefix%\", 92)",
-          "    └─TableFullScan 10000.00 mpp[tiflash] table:t, index:ft(anchor, char_ngram, word_ci, path) keep order:false, stats:pseudo, ftsIndex:(foo IN test.t.anchor AND /path/to/ IN test.t.path)"
+          "    └─TableFullScan 10000.00 mpp[tiflash] table:t, index:ft(anchor, char_ngram, word_ci, path) keep order:false, stats:pseudo, ftsIndex:(foo IN test.t.anchor AND filter(/path/to/ IN test.t.path))"
         ],
         "Warn": null
       },
@@ -426,7 +426,7 @@
           "TableReader 493.75 root  MppVersion: 3, data:ExchangeSender",
           "└─ExchangeSender 493.75 mpp[tiflash]  ExchangeType: PassThrough",
           "  └─Selection 493.75 mpp[tiflash]  or(like(test.t.char_ngram, \"abcd%\", 92), like(test.t.path, \"/path/to/prefix%\", 92))",
-          "    └─TableFullScan 10000.00 mpp[tiflash] table:t, index:ft(anchor, char_ngram, word_ci, path) keep order:false, stats:pseudo, ftsIndex:(foo IN test.t.anchor AND (abcd IN test.t.char_ngram OR /path/to/ IN test.t.path))"
+          "    └─TableFullScan 10000.00 mpp[tiflash] table:t, index:ft(anchor, char_ngram, word_ci, path) keep order:false, stats:pseudo, ftsIndex:(foo IN test.t.anchor AND (filter(abcd IN test.t.char_ngram) OR filter(/path/to/ IN test.t.path)))"
         ],
         "Warn": null
       },

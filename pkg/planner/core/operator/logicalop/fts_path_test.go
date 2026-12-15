@@ -214,6 +214,7 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 			State:     model.StatePublic,
 			FieldType: *types.NewFieldType(mysql.TypeVarchar),
 		}
+		bodyInfo.FieldType.SetCollate(charset.CollationUTF8MB40900Bin)
 		pathInfo := &model.ColumnInfo{
 			ID:        13,
 			Name:      ast.NewCIStr("path"),
@@ -663,7 +664,7 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, expression.QueryClause{
 			Version:   expression.FTSQueryClauseVersion,
-			ScoreMode: expression.FtsScoreModeInherit,
+			ScoreMode: expression.FtsScoreModeFilter,
 			Query:     "document-id",
 			Fields: []expression.QueryField{{
 				ColID:      bodyInfo.ID,
@@ -730,9 +731,9 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		require.Equal(t, string(ast.FullTextParserTypeStandardV1), clauses["foo"].Fields[0].IndexField)
 		require.Equal(t, expression.FtsScoreModeInherit, clauses["bar"].ScoreMode)
 		require.Equal(t, string(ast.FullTextParserTypeNgramV1), clauses["bar"].Fields[0].IndexField)
-		require.Equal(t, expression.FtsScoreModeInherit, clauses["document-id"].ScoreMode)
+		require.Equal(t, expression.FtsScoreModeFilter, clauses["document-id"].ScoreMode)
 		require.Equal(t, string(ast.FullTextParserTypeExactV1), clauses["document-id"].Fields[0].IndexField)
-		require.Equal(t, expression.FtsScoreModeInherit, clauses["/path/to/"].ScoreMode)
+		require.Equal(t, expression.FtsScoreModeFilter, clauses["/path/to/"].ScoreMode)
 		require.Equal(t, string(ast.FullTextParserTypePathHierarchyV1), clauses["/path/to/"].Fields[0].IndexField)
 		require.Equal(t, titleInfo.ID, clauses["foo"].Fields[0].ColID)
 		require.Equal(t, bodyInfo.ID, clauses["document-id"].Fields[0].ColID)
@@ -758,7 +759,7 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		require.False(t, expression.FTSQueryPBMatchesScoringExpr(&ds.FTSQueryInfo().MatchExpr[0], mismatchPB))
 	})
 
-	t.Run("keeps compound absorbed predicates in inherited score mode", func(t *testing.T) {
+	t.Run("marks the leaves of absorbed predicates as filters", func(t *testing.T) {
 		ds, _, _, _ := newMultiColumnFTSDataSource("", "NGRAM")
 		anchor := expression.NewFunctionInternal(
 			ds.SCtx().GetExprCtx(), ast.FTSMatchWord, types.NewFieldType(mysql.TypeDouble),
@@ -789,7 +790,7 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		for _, child := range absorbedRoot.Children {
 			clause, err := expression.DecodeFTSQueryClause(*child)
 			require.NoError(t, err)
-			require.Equal(t, expression.FtsScoreModeInherit, clause.ScoreMode)
+			require.Equal(t, expression.FtsScoreModeFilter, clause.ScoreMode)
 		}
 	})
 
@@ -890,22 +891,15 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 			clause, err := expression.DecodeFTSQueryClause(*prefilter.Children[i])
 			require.NoError(t, err)
 			require.Equal(t, query, clause.Query)
+			require.Equal(t, expression.FtsScoreModeFilter, clause.ScoreMode)
 		}
 
-		// CNF can preserve nested AND subtrees, so matching descends through
-		// AND nodes and marks the non-scoring siblings at every level.
-		nestedCandidate := *prefilter.Children[0]
-		require.True(t, expression.FTSQueryPBMatchesScoringExpr(&root, nestedCandidate))
+		anchorPB, ok := ds.BindFTSScoringExpression(anchor, ds.TableInfo.Indices[0])
+		require.True(t, ok)
+		require.True(t, expression.FTSQueryPBMatchesScoringExpr(&root, anchorPB))
 		anchorClause, err := expression.DecodeFTSQueryClause(*root.Children[0])
 		require.NoError(t, err)
-		require.Equal(t, expression.FtsScoreModeFilter, anchorClause.ScoreMode)
-		require.Empty(t, prefilter.Val)
-		nestedClause, err := expression.DecodeFTSQueryClause(*prefilter.Children[0])
-		require.NoError(t, err)
-		require.Equal(t, expression.FtsScoreModeInherit, nestedClause.ScoreMode)
-		nestedSiblingClause, err := expression.DecodeFTSQueryClause(*prefilter.Children[1])
-		require.NoError(t, err)
-		require.Equal(t, expression.FtsScoreModeFilter, nestedSiblingClause.ScoreMode)
+		require.Equal(t, expression.FtsScoreModeInherit, anchorClause.ScoreMode)
 	})
 
 	t.Run("rejects a lossy rewrite inside an explicit FTS tree", func(t *testing.T) {
@@ -984,6 +978,7 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 			State:     model.StatePublic,
 			FieldType: *types.NewFieldType(mysql.TypeVarchar),
 		}
+		bodyInfo.FieldType.SetCollate(charset.CollationUTF8MB40900Bin)
 		bodyColumn := &expression.Column{
 			UniqueID: 42,
 			ID:       bodyInfo.ID,
@@ -1236,6 +1231,7 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 	}
 
 	exactInfo := &model.ColumnInfo{ID: 11, Name: ast.NewCIStr("exact_col"), State: model.StatePublic, FieldType: *stringType.Clone()}
+	exactInfo.FieldType.SetCollate(charset.CollationUTF8MB40900Bin)
 	textInfo := &model.ColumnInfo{ID: 12, Name: ast.NewCIStr("text_col"), State: model.StatePublic, FieldType: *stringType.Clone()}
 	pathInfo := &model.ColumnInfo{ID: 13, Name: ast.NewCIStr("path_col"), State: model.StatePublic, FieldType: *stringType.Clone()}
 	numberInfo := &model.ColumnInfo{ID: 14, Name: ast.NewCIStr("number_col"), State: model.StatePublic, FieldType: *intType.Clone()}
@@ -2003,7 +1999,9 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 	})
 
 	t.Run("expressions containing FTS require a wholly lossless rewrite", func(t *testing.T) {
-		match := newFTSMatchWord(nil, expression.NewStrConst("hello"), exactColumn)
+		match := newFTSMatchWord(nil, expression.NewStrConst("hello"), textColumn)
+		_, valid := bindings.rebuildCoveredPredicate(ctx, match, table, index)
+		require.True(t, valid)
 		ngram := newScalar(ast.Like, textColumn, expression.NewStrConst("abcd"), expression.NewInt64Const('\\'))
 		input := newScalar(ast.LogicOr, match, ngram)
 
@@ -2211,6 +2209,8 @@ func TestFTSExactQueryValueCanonicalization(t *testing.T) {
 
 	unsignedType := types.NewFieldType(mysql.TypeLonglong)
 	unsignedType.AddFlag(mysql.UnsignedFlag)
+	textColumn := column(mysql.TypeVarchar, 0)
+	textColumn.RetType.SetCollate(charset.CollationUTF8MB40900Bin)
 	testCases := []struct {
 		name     string
 		column   *expression.Column
@@ -2229,7 +2229,7 @@ func TestFTSExactQueryValueCanonicalization(t *testing.T) {
 		{name: "timestamp string uses UTC storage encoding", column: fractionalColumn(mysql.TypeTimestamp), constant: expression.NewStrConst("2026-08-13 12:34:56.123456"), expected: timestampPacked},
 		{name: "duration string", column: fractionalColumn(mysql.TypeDuration), constant: expression.NewStrConst("-12:34:56.123456"), expected: int64(duration.Duration)},
 		{name: "enum normalized constant", column: numericEnumColumn, constant: constant(types.NewMysqlEnumDatum(types.Enum{Name: "large", Value: 3}), enumColumn.RetType.Clone()), expected: uint64(3)},
-		{name: "character string", column: column(mysql.TypeVarchar, 0), constant: expression.NewStrConst("TiDB"), expected: "TiDB"},
+		{name: "character string", column: textColumn, constant: expression.NewStrConst("TiDB"), expected: "TiDB"},
 	}
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {

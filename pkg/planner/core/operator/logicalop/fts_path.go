@@ -916,9 +916,15 @@ func ftsExactQueryValue(
 		return ftsEnumExactQueryValue(targetType, constant, comparisonCollation)
 	}
 
-	if types.IsString(targetTp) &&
-		(!types.IsNonBinaryStr(targetType) || !types.IsStringKind(constant.Value.Kind())) {
-		return nil, false
+	if types.IsString(targetTp) {
+		if !types.IsNonBinaryStr(targetType) || !types.IsStringKind(constant.Value.Kind()) {
+			return nil, false
+		}
+		// EXACT indexes raw text. Even a prefilter could lose rows if SQL
+		// equality ignores case, accents, or trailing spaces.
+		if collate.NewCollationEnabled() && (!collate.IsBinCollation(comparisonCollation) || collate.IsPadSpaceCollation(comparisonCollation)) {
+			return nil, false
+		}
 	}
 	if targetTp == mysql.TypeBit {
 		// SQL comparison coerces BIT/string operands numerically, whereas direct
@@ -1095,9 +1101,11 @@ func (bindings ftsIndexBindings) rebuildFTSIndexMatch(
 	if !ok {
 		return nil, false
 	}
+	// A generated predicate can have the same field and text as an explicit
+	// FTS_MATCH_WORD. Only the explicit match can supply a score.
 	bindings[scalar] = &expression.QueryClause{
 		Version:   expression.FTSQueryClauseVersion,
-		ScoreMode: expression.FtsScoreModeInherit,
+		ScoreMode: expression.FtsScoreModeFilter,
 		Fields:    []expression.QueryField{{ColID: column.ID, IndexField: string(field.IndexFieldOption.AnalyzerType)}},
 		Query:     queryValue,
 	}

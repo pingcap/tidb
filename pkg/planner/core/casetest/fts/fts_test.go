@@ -120,7 +120,7 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 		}
 	})
 	tk.MustExec(`create table t_multi(
-		id int primary key, a text, b text collate utf8mb4_bin, c text, d text,
+		id int primary key, a text, b text collate utf8mb4_bin, c text, d text collate utf8mb4_0900_bin,
 		fulltext key ft_multi(
 			a with (standard),
 			b with (ngram(min_gram=3)),
@@ -129,6 +129,19 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 		)
 	)`)
 	testkit.SetTiFlashReplica(t, dom, "test", "t_multi")
+	// An explicit COLLATE can override the column's bytewise equality.
+	for _, predicate := range []string{
+		"d = 'ABC' collate utf8mb4_general_ci",
+		"d in ('ABC' collate utf8mb4_general_ci, 'DEF')",
+		"d = 'ABC' collate utf8mb4_bin",
+	} {
+		rows := tk.MustQuery("explain format='brief' select id from t_multi where fts_match_word('foo', a) and " +
+			predicate + " order by fts_match_word('foo', a) desc limit 10")
+		plan := strings.Join(testdata.ConvertRowsToStrings(rows.Rows()), "\n")
+		require.Contains(t, plan, "Selection", predicate)
+		require.NotContains(t, plan, " IN test.t_multi.d", predicate)
+		require.NotContains(t, plan, "ftsIndex:top10", predicate)
+	}
 	tk.MustExec("create table t2(id int primary key, title text, fulltext key (title))")
 	testkit.SetTiFlashReplica(t, dom, "test", "t2")
 	tk.MustExec("create table t_common(a int, b int, title text, primary key(a,b) clustered, fulltext key (title))")
@@ -299,6 +312,19 @@ func TestTiFlashFTSLikePrefilterExplain(t *testing.T) {
 	testkit.SetTiFlashReplica(t, domain.GetDomain(tk.Session()), "test", "t")
 
 	runFTSExplainCases(t, tk, "TestTiFlashFTSLikePrefilterExplain")
+
+	// The score belongs to the explicit match even when LIKE generates an identical lookup.
+	const match = "fts_match_word('abcd', char_ngram with parser ngram)"
+	for _, literal := range []string{"abcd", "wxyz"} {
+		rows := tk.MustQuery("explain format='brief' select " + match + " from t where " + match + " and char_ngram like '%" + literal + "%'")
+		plan := strings.Join(testdata.ConvertRowsToStrings(rows.Rows()), "\n")
+		require.Contains(t, plan, "abcd IN test.t.char_ngram AND filter("+literal+" IN test.t.char_ngram)")
+	}
+
+	const query = "explain select id from t where fts_match_word('foo', anchor) and "
+	const mismatch = "'FTS_MATCH_WORD()' in ORDER BY must match the one in WHERE"
+	tk.MustContainErrMsg(query+"char_ngram like '%abcd%' order by fts_match_word('abcd', char_ngram) desc limit 10", mismatch)
+	tk.MustContainErrMsg(query+"path like '/path/to/prefix%' order by fts_match_word('/path/to/', path) desc limit 10", mismatch)
 }
 
 func TestTiFlashFTSOrderByWithMultipleCoveredConditions(t *testing.T) {
@@ -322,9 +348,9 @@ func TestTiFlashFTSOrderByWithMultipleCoveredConditions(t *testing.T) {
 	tk.MustExec(`create table t(
 		id int primary key,
 		anchor text,
-		filter_a text,
-		filter_b text,
-		filter_c text,
+		filter_a text collate utf8mb4_0900_bin,
+		filter_b text collate utf8mb4_0900_bin,
+		filter_c text collate utf8mb4_0900_bin,
 		fulltext key ft(
 			anchor with (standard),
 			filter_a with (exact),
