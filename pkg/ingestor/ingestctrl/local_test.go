@@ -582,6 +582,7 @@ func TestLocalIngestLoop(t *testing.T) {
 }
 
 func testMergeSSTs(t *testing.T, kvs [][]common.KvPair, meta *sstMeta) {
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/lightning/common/GetStorageSize", "return(1073741824)")
 	opt := &pebble.Options{
 		MemTableSize:             1024 * 1024,
 		MaxConcurrentCompactions: func() int { return 16 },
@@ -630,7 +631,8 @@ func testMergeSSTs(t *testing.T, kvs [][]common.KvPair, meta *sstMeta) {
 		err = w.writeKVs(kv)
 		require.NoError(t, err)
 
-		require.NoError(t, w.writer.Close())
+		_, err = w.close()
+		require.NoError(t, err)
 		metas = append(metas, w.sstMeta)
 	}
 

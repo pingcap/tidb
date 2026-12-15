@@ -425,18 +425,22 @@ func (e *Engine) ingestSSTLoop() {
 						return
 					}
 					ingestMetas := batch.metas
+					merged := false
 					if e.config.Compact {
 						newMeta, err := e.sstIngester.mergeSSTs(batch.metas, e.sstDir, e.config.BlockSize)
 						if err != nil {
 							e.setError(err)
 							return
 						}
-						ingestMetas = []*sstMeta{newMeta}
+						if newMeta != nil {
+							ingestMetas = []*sstMeta{newMeta}
+							merged = len(batch.metas) > 1
+						}
 					}
 					// batchIngestSSTs will change ingestMetas' order, so we record the max seq here
 					maxMetaSeq := ingestMetas[len(ingestMetas)-1].seq
 
-					if err := e.batchIngestSSTs(ingestMetas); err != nil {
+					if err := e.batchIngestSSTs(ingestMetas, merged); err != nil {
 						e.setError(err)
 						return
 					}
@@ -551,7 +555,7 @@ func (e *Engine) addSST(ctx context.Context, m *sstMeta) (int32, error) {
 	return seq, e.ingestErr.Get()
 }
 
-func (e *Engine) batchIngestSSTs(metas []*sstMeta) error {
+func (e *Engine) batchIngestSSTs(metas []*sstMeta, merged bool) error {
 	if len(metas) == 0 {
 		return nil
 	}
@@ -579,6 +583,12 @@ func (e *Engine) batchIngestSSTs(metas []*sstMeta) error {
 	for _, l := range metaLevels {
 		if err := e.ingestSSTs(l); err != nil {
 			return err
+		}
+		// For a merge, the cleanup of the source files accounts for their size.
+		if !merged {
+			for _, meta := range l {
+				e.pendingFileSize.Sub(meta.fileSize)
+			}
 		}
 	}
 	return nil
@@ -1292,12 +1302,43 @@ func (h *sstIterHeap) Next() (key, val []byte, err error) {
 // sstIngester is a interface used to merge and ingest SST files.
 // it's a interface mainly used for test convenience
 type sstIngester interface {
+	// A nil meta and nil error indicate that the original files should be ingested directly.
 	mergeSSTs(metas []*sstMeta, dir string, blockSize int) (*sstMeta, error)
 	ingest([]*sstMeta) error
 }
 
 type dbSSTIngester struct {
 	e *Engine
+}
+
+// Merge workers share this process-wide reservation to account for the space
+// their outputs need while the source SSTs are still on disk.
+var sstMergeDiskReservation struct {
+	sync.Mutex
+	bytes uint64
+}
+
+func reserveSSTMergeDiskSpace(dir string, outputBytes uint64) (func(), error) {
+	sstMergeDiskReservation.Lock()
+	defer sstMergeDiskReservation.Unlock()
+
+	sz, err := common.GetStorageSize(dir)
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	minFree := sz.Capacity - uint64(float64(sz.Capacity)*0.9)
+	requiredFree := minFree + sstMergeDiskReservation.bytes + outputBytes
+	if sz.Available <= requiredFree {
+		return nil, errors.Errorf(
+			"insufficient disk space for SST merge: available %d, output estimate %d, other merges reserved %d, minimum free %d",
+			sz.Available, outputBytes, sstMergeDiskReservation.bytes, minFree)
+	}
+	sstMergeDiskReservation.bytes += outputBytes
+	return func() {
+		sstMergeDiskReservation.Lock()
+		sstMergeDiskReservation.bytes -= outputBytes
+		sstMergeDiskReservation.Unlock()
+	}, nil
 }
 
 func (i dbSSTIngester) mergeSSTs(metas []*sstMeta, dir string, blockSize int) (*sstMeta, error) {
@@ -1313,6 +1354,20 @@ func (i dbSSTIngester) mergeSSTs(metas []*sstMeta, dir string, blockSize int) (*
 	} else if len(metas) == 1 {
 		return metas[0], nil
 	}
+	// The merged SST temporarily coexists with its inputs. Use their on-disk
+	// size to estimate the extra space needed before starting the writer.
+	var outputBytes uint64
+	for _, m := range metas {
+		if m.fileSize > 0 {
+			outputBytes += uint64(m.fileSize)
+		}
+	}
+	release, err := reserveSSTMergeDiskSpace(dir, outputBytes)
+	if err != nil {
+		i.e.logger.Warn("ingest SSTs without merging because disk headroom could not be reserved", zap.Error(err))
+		return nil, nil
+	}
+	defer release()
 
 	start := time.Now()
 	newMeta := &sstMeta{
