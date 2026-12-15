@@ -5125,12 +5125,6 @@ func (e *executor) createColumnarIndex(ctx sessionctx.Context, ti ast.Ident, ind
 	default:
 		return dbterror.ErrUnsupportedIndexType.GenWithStackByArgs(indexOption.Tp)
 	}
-	if columnarIndexType == model.ColumnarIndexTypeFulltext {
-		if err := checkFullTextSupportedInStarter(); err != nil {
-			return errors.Trace(err)
-		}
-	}
-
 	if err := checkTableTypeForColumnarIndex(tblInfo); err != nil {
 		return errors.Trace(err)
 	}
