@@ -35,8 +35,12 @@ struct LocalStream {
     leader_url: String,
     stream: Arc<TsoStream>,
     ctx: Cancellation,
-    /// The last timestamp this stream returned, `(physical, logical)`.
-    last: (i64, i64),
+    /// The last timestamp this stream answered, `(physical, logical)`,
+    /// updated by the stream's answer callback, which runs in the order PD
+    /// answers. Callers sharing the stream resume in any order (a goroutine
+    /// readied later may run first), so comparing at resumption would call
+    /// an earlier answer non-monotonic and drop a healthy stream.
+    last: Arc<std::sync::Mutex<(i64, i64)>>,
 }
 
 impl Drop for LocalStream {
@@ -73,7 +77,7 @@ pub(crate) async fn get_timestamp(client: &Arc<Cli>) -> Option<Timestamp> {
         let mut local = local.borrow_mut();
         match local.as_ref() {
             Some(stream) if stream.leader_url == leader_url && stream.stream.get_recv_error().is_none() => {
-                Some(Arc::clone(&stream.stream))
+                Some((Arc::clone(&stream.stream), Arc::clone(&stream.last)))
             }
             _ => {
                 local.take();
@@ -81,8 +85,8 @@ pub(crate) async fn get_timestamp(client: &Arc<Cli>) -> Option<Timestamp> {
             }
         }
     });
-    let stream = match current {
-        Some(stream) => stream,
+    let (stream, last) = match current {
+        Some(current) => current,
         None => {
             // The channel's connection and the stream's receive loop are
             // PD client goroutines homed on this thread's reactor.
@@ -91,13 +95,19 @@ pub(crate) async fn get_timestamp(client: &Arc<Cli>) -> Option<Timestamp> {
             let stream = crate::pd::home::with_local_home(&reactor, || {
                 StreamBuilderFactory::Pd.make_builder(channel, &leader_url).build_without_check(&ctx)
             });
+            let last = Arc::new(std::sync::Mutex::new((0, 0)));
             LOCAL.with(|local| {
-                *local.borrow_mut() = Some(LocalStream { leader_url: leader_url.clone(), stream: Arc::clone(&stream), ctx, last: (0, 0) });
+                *local.borrow_mut() = Some(LocalStream {
+                    leader_url: leader_url.clone(),
+                    stream: Arc::clone(&stream),
+                    ctx,
+                    last: Arc::clone(&last),
+                });
             });
-            stream
+            (stream, last)
         }
     };
-    let (answered, answer) = oneshot::channel::<(TsoRequestResult, Option<crate::Error>)>();
+    let (answered, answer) = oneshot::channel::<(TsoRequestResult, Option<crate::Error>, bool)>();
     let sent = stream.process_requests(
         discovery.get_cluster_id(),
         discovery.get_keyspace_id(),
@@ -105,7 +115,14 @@ pub(crate) async fn get_timestamp(client: &Arc<Cli>) -> Option<Timestamp> {
         1,
         None,
         Box::new(move |result, _, error| {
-            let _ = answered.send((result, error));
+            // In PD's answer order: each answer must exceed the one before.
+            let monotonic = error.is_some() || {
+                let mut last = last.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let ok = (result.physical, result.logical) > *last;
+                *last = (result.physical, result.logical);
+                ok
+            };
+            let _ = answered.send((result, error, monotonic));
         }),
     );
     let fail = || {
@@ -115,22 +132,10 @@ pub(crate) async fn get_timestamp(client: &Arc<Cli>) -> Option<Timestamp> {
     if sent.is_err() {
         return fail();
     }
-    let Ok(Ok((result, None))) = tokio::time::timeout(timeout, answer).await else {
+    let Ok(Ok((result, None, monotonic))) = tokio::time::timeout(timeout, answer).await else {
         return fail();
     };
-    if super::dispatcher::check_batch(&result).is_err() {
-        return fail();
-    }
-    let monotonic = LOCAL.with(|local| {
-        let mut local = local.borrow_mut();
-        let Some(local) = local.as_mut().filter(|local| Arc::ptr_eq(&local.stream, &stream)) else {
-            return true;
-        };
-        let ok = (result.physical, result.logical) > local.last;
-        local.last = (result.physical, result.logical);
-        ok
-    });
-    if !monotonic {
+    if super::dispatcher::check_batch(&result).is_err() || !monotonic {
         return fail();
     }
     Some(Timestamp { physical: result.physical, logical: result.logical, suffix_bits: result.suffix_bits })
