@@ -731,6 +731,33 @@ func checkTempTableSize(tmpTable tblctx.TemporaryTableHandler, sizeLimit int64) 
 	return nil
 }
 
+// GetInputRow records the snapshot version used by a duplicate-key check.
+// Only a snapshot miss means version zero. A buffered deletion must preserve
+// the version observed before the transaction deleted the row.
+func GetInputRow(ctx context.Context, txn kv.Transaction, t table.Table, key kv.Key) (kv.ValueEntry, error) {
+	if !kv.EnableExpectedRowVersion || t.Meta().TempTableType != model.TempTableNone {
+		return txn.Get(ctx, key)
+	}
+	versions := txn.GetOption(kv.ExpectedRowVersions)
+	if versions == nil {
+		return txn.Get(ctx, key)
+	}
+	entry, err := txn.GetMemBuffer().Get(ctx, key)
+	if !kv.IsErrNotFound(err) {
+		if err == nil && entry.IsValueEmpty() {
+			return kv.ValueEntry{}, kv.ErrNotExist
+		}
+		return entry, err
+	}
+	entry, err = txn.GetSnapshot().Get(ctx, key, kv.WithReturnCommitTS())
+	if (err == nil && entry.CommitTS != 0) || kv.IsErrNotFound(err) {
+		if recordErr := versions.(kv.RowVersionObserver).Observe(key, entry.CommitTS); recordErr != nil {
+			return kv.ValueEntry{}, recordErr
+		}
+	}
+	return entry, err
+}
+
 // AddRecord implements table.Table AddRecord interface.
 func (t *TableCommon) AddRecord(sctx table.MutateContext, txn kv.Transaction, r []types.Datum, opts ...table.AddRecordOption) (recordID kv.Handle, err error) {
 	// TODO: optimize the allocation (and calculation) of opt.
@@ -901,7 +928,7 @@ func (t *TableCommon) addRecord(sctx table.MutateContext, txn kv.Transaction, r 
 				err = kv.ErrNotExist
 			}
 		} else {
-			_, err = txn.Get(ctx, key)
+			_, err = GetInputRow(ctx, txn, t, key)
 		}
 		if err == nil {
 			// If Global Index and reorganization truncate/drop partition, old partition,

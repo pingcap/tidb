@@ -123,8 +123,14 @@ const (
 	BackgroundGoroutineLifecycleHooks
 	// PrewriteEncounterLockPolicy is the policy to handle lock conflict during prewrite
 	PrewriteEncounterLockPolicy
+	// ExpectedRowVersions binds the SQL row version observer to the transaction.
 	ExpectedRowVersions
 )
+
+// RowVersionObserver records the committed input of a table mutation.
+type RowVersionObserver interface {
+	Observe(key []byte, commitTS uint64) error
+}
 
 // TxnSizeLimits is the argument type for `SizeLimits` option
 type TxnSizeLimits struct {

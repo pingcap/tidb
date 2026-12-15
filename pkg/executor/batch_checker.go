@@ -306,34 +306,12 @@ func observeDMLRow(sctx sessionctx.Context, t table.Table, h kv.Handle, oldRow [
 	return sctx.GetSessionVars().TxnCtx.RowVersions.Observe(tablecodec.EncodeRowKeyWithHandle(id, h), ts)
 }
 
-// getInputRow preserves the distinction between a buffered deletion and a
-// missing snapshot row. Both are returned to SQL as ErrNotExist.
-func getInputRow(ctx context.Context, sctx sessionctx.Context, txn kv.Transaction, t table.Table, key kv.Key) (kv.ValueEntry, error) {
-	if !kv.EnableExpectedRowVersion || t.Meta().TempTableType != model.TempTableNone {
-		return txn.Get(ctx, key)
-	}
-	entry, err := txn.GetMemBuffer().Get(ctx, key)
-	if !kv.IsErrNotFound(err) {
-		if err == nil && entry.IsValueEmpty() {
-			return kv.ValueEntry{}, kv.ErrNotExist
-		}
-		return entry, err
-	}
-	entry, err = txn.GetSnapshot().Get(ctx, key, kv.WithReturnCommitTS())
-	if (err == nil && entry.CommitTS != 0) || kv.IsErrNotFound(err) {
-		if recordErr := sctx.GetSessionVars().TxnCtx.RowVersions.Observe(key, entry.CommitTS); recordErr != nil {
-			return kv.ValueEntry{}, recordErr
-		}
-	}
-	return entry, err
-}
-
 // getOldRow gets the table record row from storage for batch check.
 // t could be a normal table or a partition, but it must not be a PartitionedTable.
 func getOldRow(ctx context.Context, sctx sessionctx.Context, txn kv.Transaction, t table.Table, handle kv.Handle,
 	genExprs []expression.Expression) ([]types.Datum, error) {
 	key := tablecodec.EncodeRecordKey(t.RecordPrefix(), handle)
-	entry, err := getInputRow(ctx, sctx, txn, t, key)
+	entry, err := tables.GetInputRow(ctx, txn, t, key)
 	if err != nil {
 		return nil, err
 	}

@@ -1290,6 +1290,67 @@ func TestExpectedRowVersionCommit(t *testing.T) {
 		})
 	}
 	t.Run("DML inputs", func(t *testing.T) { testRowVersionSQLInputs(t, store) })
+	for _, op := range []string{"insert", "replace"} {
+		t.Run(op+" missing row", func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("set tidb_constraint_check_in_place=1, tidb_txn_assertion_level='OFF'")
+			tk.MustExec("delete from rv_commit")
+			tk.MustExec("insert into rv_commit values (1,20)")
+			id := external.GetTableByName(t, tk, "test", "rv_commit").Meta().ID
+			key := tablecodec.EncodeRowKeyWithHandle(id, kv.IntHandle(1))
+			sql := op + " into rv_commit values (1,11)"
+			tk.MustExec("begin optimistic")
+			txn, err := tk.Session().Txn(true)
+			require.NoError(t, err)
+			var sawAbsence atomic.Bool
+			// Simulate a snapshot missing the existing row. REPLACE prefetches it
+			// with BatchGet, while INSERT checks the key with Get.
+			txn.SetOption(kv.RPCInterceptor, interceptor.NewRPCInterceptor("missing-row", func(next interceptor.RPCInterceptorFunc) interceptor.RPCInterceptorFunc {
+				return func(target string, req *tikvrpc.Request) (*tikvrpc.Response, error) {
+					resp, err := next(target, req)
+					if err != nil {
+						return resp, err
+					}
+					switch r := req.Req.(type) {
+					case *kvrpcpb.GetRequest:
+						if bytes.Equal(r.Key, key) {
+							body := resp.Resp.(*kvrpcpb.GetResponse)
+							body.NotFound, body.Value, body.CommitTs = true, nil, 0
+						}
+					case *kvrpcpb.BatchGetRequest:
+						body := resp.Resp.(*kvrpcpb.BatchGetResponse)
+						for i, pair := range body.Pairs {
+							if bytes.Equal(pair.Key, key) {
+								body.Pairs = append(body.Pairs[:i], body.Pairs[i+1:]...)
+								break
+							}
+						}
+					case *kvrpcpb.PrewriteRequest:
+						for _, m := range r.Mutations {
+							if bytes.Equal(m.Key, key) {
+								sawAbsence.Store(m.ExpectedRowVersion != nil && m.ExpectedRowVersion.CommitTs == 0)
+							}
+						}
+					}
+					return resp, nil
+				}
+			}))
+			tk.MustExec(sql)
+			tk.MustContainErrMsg("commit", "ExpectedCommitTsMismatch")
+			require.True(t, sawAbsence.Load())
+			tk.MustQuery("select id,v from rv_commit").Check(testkit.Rows("1 20"))
+			tk.MustExec("admin check table rv_commit")
+
+			// A buffered deletion must retain the version read by DELETE.
+			tk.MustExec("begin optimistic")
+			tk.MustExec("delete from rv_commit where id=1")
+			tk.MustExec(sql)
+			tk.MustExec("commit")
+			tk.MustQuery("select id,v from rv_commit").Check(testkit.Rows("1 11"))
+			tk.MustExec("admin check table rv_commit")
+		})
+	}
 }
 
 func testRowVersionSQLInputs(t *testing.T, store kv.Storage) {

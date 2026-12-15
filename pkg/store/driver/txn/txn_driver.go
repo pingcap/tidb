@@ -48,6 +48,7 @@ type tikvTxn struct {
 	*tikv.KVTxn
 	idxNameCache        map[int64]*model.TableInfo
 	snapshotInterceptor kv.SnapshotInterceptor
+	rowVersions         *transaction.RowVersions
 	// columnMapsCache is a cache used for the mutation checker
 	columnMapsCache    any
 	isCommitterWorking atomic.Bool
@@ -64,9 +65,9 @@ func NewTiKVTxn(txn *tikv.KVTxn) kv.Transaction {
 	txn.GetUnionStore().SetEntrySizeLimit(entryLimit, totalLimit)
 
 	return &tikvTxn{
-		txn, make(map[int64]*model.TableInfo), nil, nil,
-		atomic.Bool{},
-		newMemBuffer(txn.GetMemBuffer(), txn.IsPipelined()),
+		KVTxn:        txn,
+		idxNameCache: make(map[int64]*model.TableInfo),
+		memBuffer:    newMemBuffer(txn.GetMemBuffer(), txn.IsPipelined()),
 	}
 }
 
@@ -228,7 +229,8 @@ func (txn *tikvTxn) SetOption(opt int, val any) {
 	}
 	switch opt {
 	case kv.ExpectedRowVersions:
-		txn.SetRowVersions(val.(*transaction.RowVersions))
+		txn.rowVersions = val.(*transaction.RowVersions)
+		txn.SetRowVersions(txn.rowVersions)
 	case kv.SchemaChecker:
 		txn.SetSchemaLeaseChecker(val.(tikv.SchemaLeaseChecker))
 	case kv.IsolationLevel:
@@ -322,6 +324,11 @@ func (txn *tikvTxn) SetOption(opt int, val any) {
 
 func (txn *tikvTxn) GetOption(opt int) any {
 	switch opt {
+	case kv.ExpectedRowVersions:
+		if txn.rowVersions == nil {
+			return nil
+		}
+		return txn.rowVersions
 	case kv.GuaranteeLinearizability:
 		return !txn.KVTxn.IsCasualConsistency()
 	case kv.TxnScope:
