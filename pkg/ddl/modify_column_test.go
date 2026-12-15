@@ -879,6 +879,22 @@ func TestGetModifyColumnType(t *testing.T) {
 			index:      true,
 			tp:         model.ModifyTypeReorg,
 		},
+		// floating point
+		{
+			beforeType: "float(5,2)",
+			afterType:  "float(6,4)",
+			tp:         model.ModifyTypeReorg,
+		},
+		{
+			beforeType: "double(5,2)",
+			afterType:  "double(7,4)",
+			tp:         model.ModifyTypeNoReorg,
+		},
+		{
+			beforeType: "double",
+			afterType:  "double(25,2)",
+			tp:         model.ModifyTypeReorg,
+		},
 		// string
 		{
 			beforeType: "char(10)",
@@ -1015,6 +1031,11 @@ func TestGetModifyColumnType(t *testing.T) {
 	}
 
 	tk.MustExec("set sql_mode='STRICT_ALL_TABLES'")
+	tk.MustExec("create table d (v double(5,2))")
+	tk.MustExec("insert into d values (123.45)")
+	tk.MustGetErrCode("alter table d modify v double(5,4)", mysql.ErrDataOutOfRange)
+	tk.MustQuery("select v from d").Check(testkit.Rows("123.45"))
+
 	for _, tc := range tcs {
 		runSingle(t, tc)
 	}

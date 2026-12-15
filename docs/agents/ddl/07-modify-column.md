@@ -49,6 +49,9 @@ analysis is structured into three layers:
    in `classifyByRowValue` / `classifyByStringRowValue` (integer ranges ignore
    display width; DECIMAL requires identical precision/scale/sign; ENUM/SET
    preserve member ordinals; vector dimensions must match unless target is unconstrained).
+   For a FLOAT(M,D) or DOUBLE(M,D) target, reusing rows requires the same
+   floating-point type and signedness, an explicit source scale, and no
+   decrease in either integer digits (M-D) or fractional digits (D).
    A BINARY(N) target requires a same-width BINARY source to reuse row bytes.
    TEXT to CHAR requires row conversion to trim trailing spaces. Nonbinary
    CHAR/VARCHAR to TEXT/BLOB can skip data validation if the maximum source byte

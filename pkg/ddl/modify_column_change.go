@@ -212,6 +212,13 @@ func classifyByRowValue(oldCol, newCol *model.ColumnInfo) model.ModifyColumnType
 			return model.ModifyTypeNoReorg
 		}
 		return model.ModifyTypeNoReorgWithCheck
+	case sameType && oldCol.FieldType.EvalType() == types.ETReal && newCol.GetDecimal() != types.UnspecifiedLength:
+		// FLOAT(M,D) and DOUBLE(M,D) reserve M-D integer digits. Without D, the source is unrestricted.
+		oldScale, newScale := oldCol.GetDecimal(), newCol.GetDecimal()
+		if sameSign && oldScale != types.UnspecifiedLength && newScale >= oldScale &&
+			newCol.GetFlen()-newScale >= oldCol.GetFlen()-oldScale {
+			return model.ModifyTypeNoReorg
+		}
 	case sameType && oldCol.GetType() == mysql.TypeNewDecimal:
 		// DECIMAL stores precision and scale alongside its value, even on widening.
 		if sameSign && oldCol.GetFlen() == newCol.GetFlen() && oldCol.GetDecimal() == newCol.GetDecimal() {
