@@ -624,3 +624,36 @@ fn cached_point_get_plans_recheck_privileges() {
         run(&mut tk, "set global tidb_enable_instance_plan_cache=0");
     }
 }
+
+/// The statement privilege checks are kept across statements while their
+/// inputs are unchanged, read the registry live (a later GRANT is seen
+/// through kept checks), and are rebuilt when an input changes (SET ROLE).
+#[test]
+fn statement_privilege_checks_are_reused_until_an_input_changes() {
+    let (registry, mut root) = setup();
+    for sql in [
+        "create table t (a int)",
+        "create user u1",
+        "create role r1",
+        "grant select on test.t to r1",
+        "grant r1 to u1",
+    ] {
+        root.run(sql).unwrap();
+    }
+    let mut u1 = session_as(&registry, root.shared_catalog(), "u1", "%");
+    let select = |checks: &tidb_executor::stmt_ctx_build::StatementPrivilegeChecks| {
+        (checks.session.as_ref().expect("an enforcing session"))("test", "t", "", tidb_mysql::SelectPriv)
+    };
+    let first = u1.statement_privilege_checks();
+    let again = u1.statement_privilege_checks();
+    assert!(std::sync::Arc::ptr_eq(first.session.as_ref().unwrap(), again.session.as_ref().unwrap()));
+    assert!(!select(&again), "r1 is not active");
+    root.run("grant insert on test.t to u1").unwrap();
+    assert!((again.session.as_ref().unwrap())("test", "t", "", tidb_mysql::InsertPriv), "kept checks read grants live");
+    u1.run("set role all").unwrap();
+    let with_role = u1.statement_privilege_checks();
+    assert!(!std::sync::Arc::ptr_eq(first.session.as_ref().unwrap(), with_role.session.as_ref().unwrap()));
+    assert!(select(&with_role), "the active role grants SELECT");
+    u1.run("set role none").unwrap();
+    assert!(!select(&u1.statement_privilege_checks()));
+}

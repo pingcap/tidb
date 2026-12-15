@@ -25,7 +25,8 @@
 
 use tidb_domain_serverinfo::serverinfo_syncer::{EtcdOps, Syncer};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
+use tidb_goruntime::chan as mpsc;
 use tidb_goruntime::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tidb_globalconn::{MAX_SERVER_ID32, MAX_SERVER_ID64};
@@ -559,7 +560,7 @@ impl ServerIdKeeper {
                 thread: None,
             });
         }
-        let (send, receive) = mpsc::channel();
+        let (send, receive) = mpsc::unbounded();
         let mut state = LeaseState {
             authority,
             lease: None,
@@ -590,7 +591,7 @@ impl ServerIdKeeper {
         if authority.process.is_none() || authority.etcd.is_none() {
             return Err("a tenant reservation needs its process reservation and etcd".into());
         }
-        let (send, receive) = mpsc::channel();
+        let (send, receive) = mpsc::unbounded();
         let state = LeaseState::reserved(authority, &syncer, policy, &receive)?;
         Self::run(state, syncer, send, receive)
     }
@@ -810,7 +811,7 @@ mod tests {
         owner.set_connection_killer(Some(Arc::new(move || {
             observed.fetch_add(1, Ordering::SeqCst);
         })));
-        let (_send, receive) = mpsc::channel();
+        let (_send, receive) = mpsc::unbounded();
         let mut state = LeaseState {
             authority: owner.clone(),
             lease: None,
@@ -850,7 +851,7 @@ mod tests {
     {
         let etcd = Arc::new(Etcd::default());
         let (owner, syncer) = fixture(&etcd, "transient");
-        let (send, receive) = mpsc::channel();
+        let (send, receive) = mpsc::unbounded();
         let now = Instant::now();
         let mut state = LeaseState {
             authority: owner.clone(),
@@ -900,7 +901,7 @@ mod tests {
             policy: policy(),
             unpublished: false,
         };
-        let (_send, receive) = mpsc::channel();
+        let (_send, receive) = mpsc::unbounded();
         state.acquire(&syncer, &receive).unwrap();
         process.lost.store(false, Ordering::Release);
         (process, state, syncer)
@@ -1022,7 +1023,7 @@ mod tests {
         process.set_connection_killer(Some(Arc::new(move || {
             observed.fetch_add(1, Ordering::SeqCst);
         })));
-        let (_send, receive) = mpsc::channel();
+        let (_send, receive) = mpsc::unbounded();
         let tenant = |name: &str| {
             let etcd = Arc::new(Etcd::default());
             let authority = ServerIdAuthority::new_tenant_reservation(etcd.clone(), process.clone());
@@ -1129,7 +1130,7 @@ mod tests {
     fn a_tenant_reservation_survives_a_transient_refresh_error() {
         let system = Arc::new(Etcd::default());
         let (process, _process_state, _) = process_reservation(&system);
-        let (_send, receive) = mpsc::channel();
+        let (_send, receive) = mpsc::unbounded();
         let (etcd, tenant, syncer, mut state) = reserved_tenant(&process, "multi", &receive);
         let id = tenant.id();
         let lease = state.lease.unwrap();
@@ -1177,7 +1178,7 @@ mod tests {
         let mut clock = Clock::default();
         let system = Arc::new(Etcd::default());
         let (process, _process_state, _) = process_reservation(&system);
-        let (_send, receive) = mpsc::channel();
+        let (_send, receive) = mpsc::unbounded();
         let (etcd, tenant, syncer, mut state) = reserved_tenant(&process, "multi", &receive);
         let id = tenant.id();
         // The tenant's leases expire: its claim and its server info go.
@@ -1218,7 +1219,7 @@ mod tests {
         let mut clock = Clock::default();
         let system = Arc::new(Etcd::default());
         let (process, _process_state, _) = process_reservation(&system);
-        let (_send, receive) = mpsc::channel();
+        let (_send, receive) = mpsc::unbounded();
         let (etcd, tenant, syncer, mut state) = reserved_tenant(&process, "multi", &receive);
         let registered = registry(&tenant);
         let id = tenant.id();
@@ -1261,7 +1262,7 @@ mod tests {
         let mut clock = Clock::default();
         let system = Arc::new(Etcd::default());
         let (process, mut process_state, process_syncer) = process_reservation(&system);
-        let (_send, receive) = mpsc::channel();
+        let (_send, receive) = mpsc::unbounded();
         let (_etcd, tenant, syncer, mut state) = reserved_tenant(&process, "multi", &receive);
         let greeted = process.id();
         let greeting = process.greeting().unwrap();
@@ -1288,7 +1289,7 @@ mod tests {
         let mut clock = Clock::default();
         let system = Arc::new(Etcd::default());
         let (process, mut process_state, process_syncer) = process_reservation(&system);
-        let (_send, receive) = mpsc::channel();
+        let (_send, receive) = mpsc::unbounded();
         let (_etcd, tenant, _syncer, _state) = reserved_tenant(&process, "multi", &receive);
         let registered = registry(&tenant);
         let id = process.id();
@@ -1323,7 +1324,7 @@ mod tests {
     fn a_system_loss_waits_for_a_running_registration() {
         let system = Arc::new(Etcd::default());
         let (process, _process_state, _) = process_reservation(&system);
-        let (_send, receive) = mpsc::channel();
+        let (_send, receive) = mpsc::unbounded();
         let (_etcd, tenant, _syncer, _state) = reserved_tenant(&process, "multi", &receive);
         let id = process.id();
         let ticket = tenant.admission_ticket(id, process.greeting().unwrap()).unwrap();

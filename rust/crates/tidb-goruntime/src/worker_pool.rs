@@ -163,8 +163,8 @@ struct Task {
 pub struct TaskGroup {
     pool: Arc<Shared>,
     cancelled: Arc<AtomicBool>,
-    completion: Option<std::sync::mpsc::Sender<()>>,
-    done: std::sync::mpsc::Receiver<()>,
+    completion: Option<crate::chan::Sender<()>>,
+    done: crate::chan::Receiver<()>,
 }
 
 impl TaskGroup {
@@ -174,7 +174,7 @@ impl TaskGroup {
     }
 
     fn on_pool(pool: Arc<Shared>) -> Self {
-        let (completion, done) = std::sync::mpsc::channel();
+        let (completion, done) = crate::chan::unbounded();
         Self {
             pool,
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -303,7 +303,15 @@ pub fn enqueue_public(task: Box<dyn FnOnce() + Send>) {
     enqueue(task);
 }
 
+/// Go's executor workers are goroutines: from a goroutine a task is one
+/// (`proc::go`), run on the caller's worker while it waits unless an idle
+/// worker takes it, so a short statement's fan-out never crosses threads and
+/// a long one's spreads out. Off a goroutine it runs on the pool.
 fn enqueue(task: Box<dyn FnOnce() + Send>) {
+    if crate::proc::is_goroutine() {
+        drop(crate::proc::go(LANE_STACK_BYTES, task).expect("start a pool task goroutine"));
+        return;
+    }
     enqueue_on(
         shared(),
         Task {
@@ -331,7 +339,7 @@ where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
-    let (result_tx, result_rx) = std::sync::mpsc::sync_channel::<R>(1);
+    let (result_tx, result_rx) = crate::chan::bounded::<R>(1);
     enqueue(Box::new(move || {
         // The receiver is only gone if the submitting thread died; either way
         // the value has nowhere to go.
@@ -352,12 +360,12 @@ where
 ///
 /// A lane that panics drops its result sender, so the receiver reports
 /// disconnection, as a joined panicked thread reports an error.
-pub fn spawn_lane<F, R>(name: &'static str, task: F) -> std::sync::mpsc::Receiver<R>
+pub fn spawn_lane<F, R>(name: &'static str, task: F) -> crate::chan::Receiver<R>
 where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
-    let (result_tx, result_rx) = std::sync::mpsc::sync_channel::<R>(1);
+    let (result_tx, result_rx) = crate::chan::bounded::<R>(1);
     spawn_lane_detached(name, move || {
         // A disconnected receiver means the caller dropped it before joining;
         // the value has nowhere to go either way.
@@ -383,6 +391,9 @@ where
 {
     try_spawn_lane_detached_with_keep_alive(name, IDLE_LANE_KEEP_ALIVE, Box::new(task))
 }
+
+/// A lane's stack, on a goroutine or a lane thread.
+const LANE_STACK_BYTES: usize = 32 * 1024 * 1024;
 
 /// How long a lane thread with no lane to run waits for one before it exits.
 /// Go multiplexes goroutines onto threads it keeps; creating and tearing down
@@ -417,6 +428,17 @@ fn try_spawn_lane_detached_with_keep_alive(
     keep_alive: std::time::Duration,
     mut task: LaneTask,
 ) -> std::io::Result<()> {
+    // Go's executor workers are goroutines: a lane a goroutine starts is one
+    // (`proc::go`), on its worker unless an idle worker takes it, so a short
+    // statement's lanes hand off on one thread and a long one's spread out.
+    if crate::proc::is_goroutine() {
+        drop(crate::proc::go(LANE_STACK_BYTES, move || {
+            // A panicking lane is Go's crashed goroutine to its caller, as
+            // on a lane thread below.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+        })?);
+        return Ok(());
+    }
     loop {
         // The most recently idle thread is the warmest one; older ones are
         // left to retire.
@@ -440,7 +462,7 @@ fn try_spawn_lane_detached_with_keep_alive(
     // (`newosproc`); a lane that cannot start has no other home either.
     std::thread::Builder::new()
         .name(name.to_owned())
-        .stack_size(32 * 1024 * 1024)
+        .stack_size(LANE_STACK_BYTES)
         .spawn(move || run_lane_thread(name, id, keep_alive, task))?;
     Ok(())
 }
@@ -493,12 +515,12 @@ fn run_lane_thread(name: &'static str, id: u64, keep_alive: std::time::Duration,
 
 /// Submits `task` without blocking and returns a receiver for its result.
 /// Unlike [`submit`], the caller may keep working while the task runs.
-pub fn spawn<F, R>(task: F) -> std::sync::mpsc::Receiver<R>
+pub fn spawn<F, R>(task: F) -> crate::chan::Receiver<R>
 where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
-    let (result_tx, result_rx) = std::sync::mpsc::sync_channel::<R>(1);
+    let (result_tx, result_rx) = crate::chan::bounded::<R>(1);
     enqueue(Box::new(move || {
         // A disconnected receiver means the caller dropped it before joining;
         // the value has nowhere to go either way.
@@ -529,7 +551,7 @@ where
     }
     let total = all.len();
     let tasks = Arc::new(Mutex::new(all.into_iter().enumerate()));
-    let (result_tx, result_rx) = std::sync::mpsc::channel();
+    let (result_tx, result_rx) = crate::chan::unbounded();
     let mut results: Vec<Option<R>> = Vec::with_capacity(total);
     results.resize_with(total, || None);
 
@@ -538,7 +560,7 @@ where
     for _ in 0..concurrency.min(total) {
         let tasks = Arc::clone(&tasks);
         let result_tx = result_tx.clone();
-        enqueue(Box::new(move || loop {
+        let worker = move || loop {
             let next = tasks
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -546,14 +568,15 @@ where
             let Some((index, task)) = next else { break };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
             let _ = result_tx.send((index, result));
-        }));
+        };
+        enqueue(Box::new(worker));
     }
     drop(result_tx);
 
     // Channel EOF joins every admitted worker, including on task panic.
     // Propagate the first panic only after all owned input has been released.
     let mut panic = None;
-    for (index, result) in result_rx {
+    while let Ok((index, result)) = result_rx.recv() {
         match result {
             Ok(value) => results[index] = Some(value),
             Err(error) if panic.is_none() => panic = Some(error),
@@ -572,6 +595,72 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// From a goroutine, pool tasks (here `map`'s workers) are goroutines
+    /// (Go's executor workers), not pool threads; off one they run on the
+    /// pool.
+    #[test]
+    fn a_goroutines_map_runs_its_tasks_as_goroutines() {
+        let on_goroutine = || (0..4).map(|_| crate::proc::is_goroutine).collect::<Vec<_>>();
+        let from_goroutine = crate::proc::spawn(256 * 1024, move || map(on_goroutine(), 4))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(from_goroutine, [true; 4]);
+        assert_eq!(map(on_goroutine(), 4), [false; 4]);
+    }
+
+    /// Go's `<-done` for a pool task parks the goroutine, not its worker. A
+    /// goroutine on the same worker that is handed a mutex's wake must still
+    /// run, or the pool task queued behind it on that mutex never gets it and
+    /// the waiting goroutine never wakes (the read_only sysbench hang: a
+    /// parallel sort waiting on its workers).
+    #[test]
+    fn a_goroutine_waiting_on_the_pool_leaves_its_worker_to_the_others() {
+        const STACK: usize = 256 * 1024;
+        let lock = Arc::new(Mutex::new(()));
+        let held = lock.lock().unwrap();
+        let queued = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        {
+            let lock = Arc::clone(&lock);
+            let queued = Arc::clone(&queued);
+            drop(crate::proc::spawn(STACK, move || {
+                let started = Arc::new(AtomicBool::new(false));
+                let waiter = {
+                    let lock = Arc::clone(&lock);
+                    let started = Arc::clone(&started);
+                    crate::proc::spawn_local(STACK, move || {
+                        started.store(true, Ordering::Release);
+                        // First in line for the mutex: its unlock wakes this.
+                        drop(lock.lock().unwrap());
+                    })
+                    .unwrap()
+                };
+                while !started.load(Ordering::Acquire) {
+                    crate::proc::yield_now();
+                }
+                // The waiter is suspended on the mutex now.
+                let pooled = Arc::clone(&lock);
+                submit(move || {
+                    queued.store(true, Ordering::Release);
+                    drop(pooled.lock().unwrap());
+                });
+                waiter.join().unwrap();
+                let _ = done_tx.send(());
+            }));
+        }
+        while !queued.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        // Let the pool task queue on the mutex behind the waiter.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(held);
+        assert!(
+            done_rx.recv_timeout(std::time::Duration::from_secs(10)).is_ok(),
+            "the pool task and the goroutines on the submitter's worker deadlocked"
+        );
+    }
 
     struct QueuedCapture {
         pool: Arc<Shared>,

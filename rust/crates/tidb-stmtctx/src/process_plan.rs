@@ -96,6 +96,24 @@ impl PartialEq for BriefPlanSource {
     }
 }
 
+/// Go `GenHintsFromFlatPlan` over a statement's retained plan, run when the
+/// statement summary samples the plan (Go `getEncodedPlan` through
+/// `LazyInfo`), not as every statement starts.
+#[derive(Clone)]
+pub struct PlanHintsSource(pub Arc<dyn Fn() -> Vec<tidb_ast::Hint> + Send + Sync>);
+
+impl std::fmt::Debug for PlanHintsSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("PlanHintsSource")
+    }
+}
+
+impl PartialEq for PlanHintsSource {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// The plan facts a statement publishes for its process-list row and its
 /// statement-summary entry.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -104,19 +122,8 @@ pub struct ProcessPlanInfo {
     pub brief_binary_plan: String,
     /// Re-encodes [`Self::brief_binary_plan`] when the statement ends.
     pub brief_plan_source: Option<BriefPlanSource>,
-    /// The statement ended and [`Self::brief_binary_plan`] is still to be
-    /// re-encoded by this source, which a reader runs first
-    /// ([`Self::resolve_brief_binary_plan`]). Nothing the source reads changes
-    /// once the statement ended, so the encoding is the one Go's
-    /// `SetProcessInfo(..., mysql.ComSleep, ...)` takes; most statements are
-    /// never read and never pay for it.
-    pub finished_brief_plan_source: Option<BriefPlanSource>,
     /// [`Self::brief_binary_plan`] of the previous statement.
     pub previous_brief_binary_plan: String,
-    /// [`Self::finished_brief_plan_source`] of the previous statement, still
-    /// to render [`Self::previous_brief_binary_plan`]
-    /// ([`Self::resolve_previous_brief_binary_plan`]).
-    pub previous_brief_plan_source: Option<BriefPlanSource>,
     /// Go's `ProcessInfo.Plan` is an `Execute` plan: the statement is a text
     /// `EXECUTE`.
     pub in_execute: bool,
@@ -134,7 +141,7 @@ pub struct ProcessPlanInfo {
     pub plan_digest: String,
     /// Go `GenHintsFromFlatPlan` over the retained plan: the hints that
     /// reproduce it, for the statement summary's `PLAN_HINT`.
-    pub plan_hints: Vec<tidb_ast::Hint>,
+    pub plan_hints: Option<PlanHintsSource>,
     /// Go executor `IsFastPlan` (one optional projection over PointGet/TableDual).
     pub is_fast_plan: bool,
     /// Go `StmtCtx.TableIDs`.
@@ -197,25 +204,6 @@ pub struct ProcessPlanInfo {
     /// Go `ProcessInfo.RunawayChecker`'s `CheckRuleKillAction`, set once the
     /// statement's checker is derived.
     pub runaway_rule_kill_action: Option<RunawayRuleKillAction>,
-}
-
-impl ProcessPlanInfo {
-    /// Renders [`Self::brief_binary_plan`] if its statement ended with the
-    /// end-of-statement encoding still pending. Readers of the field call
-    /// this first.
-    pub fn resolve_brief_binary_plan(&mut self) {
-        if let Some(source) = self.finished_brief_plan_source.take() {
-            self.brief_binary_plan = (source.0)();
-        }
-    }
-
-    /// [`Self::resolve_brief_binary_plan`] for
-    /// [`Self::previous_brief_binary_plan`].
-    pub fn resolve_previous_brief_binary_plan(&mut self) {
-        if let Some(source) = self.previous_brief_plan_source.take() {
-            self.previous_brief_binary_plan = (source.0)();
-        }
-    }
 }
 
 /// Go `RunawayChecker.CheckRuleKillAction` as the process list calls it: the

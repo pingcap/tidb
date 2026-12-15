@@ -58,7 +58,7 @@
 //!   same "no more `Add` can enqueue, drain and exit" contract Go gets from
 //!   cancelling the context under `windowLock`.
 //! - Go's `chan *StmtRecord` with a non-blocking `select`/`default` send narrows
-//!   to `std::sync::mpsc::SyncSender::try_send`; the sender lives in the
+//!   to `tidb_goruntime::chan::Sender::try_send`; the sender lives in the
 //!   private `EvictShared` cell so the LRU eviction closure can reach the state
 //!   Go's `s.onEvict` method reads, without the window→summary→window reference
 //!   cycle a captured `&StmtSummary` would create.
@@ -89,7 +89,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError};
+use tidb_goruntime::chan::{bounded, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use tidb_goruntime::sync::{Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::JoinHandle;
@@ -303,7 +303,7 @@ struct EvictShared {
     opt_persist_evicted: AtomicBool,
     /// Go `evictedCh`. `None` is Go's nil channel; [`StmtSummary::close`] sets
     /// it so the log thread's receiver disconnects.
-    evicted_tx: Mutex<Option<SyncSender<StmtRecord>>>,
+    evicted_tx: Mutex<Option<Sender<StmtRecord>>>,
     /// Go `evictedDropped`.
     evicted_dropped: AtomicU64,
     metrics: Arc<dyn EvictedLogMetricsSink>,
@@ -414,7 +414,7 @@ impl StmtSummary {
         metrics: Arc<dyn WindowMetricsSink>,
         evicted_metrics: Arc<dyn EvictedLogMetricsSink>,
     ) -> (Arc<Self>, Receiver<StmtRecord>) {
-        let (tx, rx) = sync_channel(EVICTED_LOG_CHAN_CAP);
+        let (tx, rx) = bounded(EVICTED_LOG_CHAN_CAP);
         let evict = Arc::new(EvictShared {
             opt_persist_evicted: AtomicBool::new(false),
             evicted_tx: Mutex::new(Some(tx)),
@@ -641,7 +641,7 @@ impl StmtSummary {
         // clear is atomic w.r.t. Add; otherwise a post-clear insert could land
         // under the wrong grouping mode.
         let user_for_key = if self.opt_group_by_user.load(Ordering::SeqCst) {
-            info.user.as_str()
+            info.user.as_ref()
         } else {
             ""
         };
@@ -865,7 +865,7 @@ impl StmtSummary {
                         }
                     }
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) => {
                     let now = Instant::now();
                     if flush_deadline.is_some_and(|deadline| now >= deadline) {
                         self.flush_batch(&mut batch, &mut flush_deadline);
@@ -875,7 +875,7 @@ impl StmtSummary {
                         report_deadline = now + EVICTED_DROP_REPORT_INTERVAL;
                     }
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err(tidb_goruntime::chan::RecvTimeoutError::Disconnected) => {
                     // Close sets `closed` while holding windowLock before
                     // dropping the sender, and Add rechecks `closed` under the
                     // same lock. At this point no Add can enqueue more evicted
@@ -1688,7 +1688,7 @@ mod tests {
             if Instant::now() >= deadline {
                 return false;
             }
-            std::thread::sleep(Duration::from_millis(10));
+            tidb_goruntime::proc::sleep(Duration::from_millis(10));
         }
     }
 
@@ -1699,7 +1699,7 @@ mod tests {
             if condition() {
                 return false;
             }
-            std::thread::sleep(Duration::from_millis(10));
+            tidb_goruntime::proc::sleep(Duration::from_millis(10));
         }
         true
     }
@@ -1875,9 +1875,9 @@ mod tests {
     }
 
     /// Go `stmtExecInfoWithUser`.
-    fn stmt_exec_info_with_user(digest: &str, user: &str) -> StmtExecInfo {
+    fn stmt_exec_info_with_user(digest: &str, user: &str) -> StmtExecInfo<'static> {
         let mut info = generate_stmt_exec_info_4_test(digest);
-        info.user = user.to_owned();
+        info.user = user.to_owned().into();
         info
     }
 
@@ -2021,7 +2021,7 @@ mod tests {
             // Backup names carry millisecond timestamps (lumberjack would
             // overwrite same-millisecond backups); pace the writes so each
             // rotation lands in its own millisecond.
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(2));
         }
 
         let backups = backup_paths(&path);
@@ -2054,7 +2054,7 @@ mod tests {
         let writer = RotatingFileLogWriter::for_test(&path, 64, 0, 0);
         for i in 0..20 {
             writer.write_line(&format!("line-{i}-0123456789abcdef"));
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(2));
         }
 
         let backups = backup_paths(&path);

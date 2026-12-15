@@ -29,7 +29,8 @@ use tidb_goruntime::sync::Mutex;
 use std::time::Instant;
 
 use tidb_goruntime::goroutine::GiveBack;
-use crossbeam_channel::{bounded, select, Receiver, Sender};
+use tidb_goruntime::chan::{bounded, Receiver, Sender};
+use tidb_goruntime::select;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::chunk_in_disk::DataInDiskByChunks;
 use tidb_datatype::FieldType;

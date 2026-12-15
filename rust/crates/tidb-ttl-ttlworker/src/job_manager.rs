@@ -20,7 +20,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
-use crossbeam_channel::Sender;
+use tidb_goruntime::chan::Sender;
 use serde::{Deserialize, Serialize};
 use tidb_datatype::{Datum, SessionTimeZone, Time};
 use tidb_logutil::{bg_logger, Logger};
@@ -488,7 +488,7 @@ impl JobManagerState {
     /// Go `jobLoopWithSession`.
     fn job_loop_with_session(&mut self, se: &Session) -> Result<()> {
         let timer_store = (self.new_timer_store)();
-        let (job_request_tx, job_request_rx) = crossbeam_channel::bounded::<SubmitTtlManagerJobRequest>(0);
+        let (job_request_tx, job_request_rx) = tidb_goruntime::chan::bounded::<SubmitTtlManagerJobRequest>(0);
         let adapter: Arc<dyn TtlJobAdapter> = Arc::new(ManagerJobAdapter {
             store: self.store.clone(),
             sess_pool: Arc::clone(&self.sess_pool),
@@ -521,9 +521,9 @@ impl JobManagerState {
         timer_store: &TimerStore,
         timer_rt: &TtlTimerRuntime,
         timer_syncer: &mut TtlTimersSyncer,
-        job_request_rx: &crossbeam_channel::Receiver<SubmitTtlManagerJobRequest>,
+        job_request_rx: &tidb_goruntime::chan::Receiver<SubmitTtlManagerJobRequest>,
     ) -> Result<()> {
-        let tick = crossbeam_channel::tick;
+        let tick = tidb_goruntime::chan::tick;
         let info_schema_cache_update_ticker = tick(self.cache().get_interval());
         let table_status_cache_update_ticker = tick(self.table_status_cache.get_interval());
         let resize_workers_ticker = tick(get_resize_workers_interval());
@@ -561,7 +561,7 @@ impl JobManagerState {
 
             let mut rewatch_cmd = false;
             let mut rewatch_notification = false;
-            crossbeam_channel::select! {
+            tidb_goruntime::select! {
                 // misc
                 recv(done) -> _ => return Ok(()),
                 recv(timer_ticker) -> _ => self.on_timer_tick(se, timer_rt, timer_syncer, &now),
@@ -838,9 +838,9 @@ impl JobManagerState {
         std::thread::Builder::new()
             .name("ttl-trigger-job".to_owned())
             .spawn(move || {
-                let ticker = crossbeam_channel::tick(get_check_job_triggered_interval());
+                let ticker = tidb_goruntime::chan::tick(get_check_job_triggered_interval());
                 'outer: loop {
-                    crossbeam_channel::select! {
+                    tidb_goruntime::select! {
                         recv(ctx.done()) -> _ => break 'outer,
                         recv(ticker) -> _ => {}
                     }
@@ -1821,7 +1821,7 @@ impl TtlJobAdapter for ManagerJobAdapter {
         request_id: &str,
         _watermark: &GoTime,
     ) -> Result<TtlJobTrace> {
-        let (resp_tx, resp_rx) = crossbeam_channel::bounded(1);
+        let (resp_tx, resp_rx) = tidb_goruntime::chan::bounded(1);
         let req = SubmitTtlManagerJobRequest {
             table_id,
             physical_id,
@@ -1829,7 +1829,7 @@ impl TtlJobAdapter for ManagerJobAdapter {
             resp_ch: resp_tx,
         };
         let ctx_err = || ctx.err().map(|err| err.to_string()).unwrap_or_default();
-        crossbeam_channel::select! {
+        tidb_goruntime::select! {
             recv(ctx.done()) -> _ => Err(ctx_err()),
             send(self.request_ch, req) -> sent => {
                 if sent.is_err() {
@@ -1838,7 +1838,7 @@ impl TtlJobAdapter for ManagerJobAdapter {
                     let _ = ctx.done().recv();
                     return Err(ctx_err());
                 }
-                crossbeam_channel::select! {
+                tidb_goruntime::select! {
                     recv(ctx.done()) -> _ => Err(ctx_err()),
                     recv(resp_rx) -> err => match err {
                         Ok(Err(err)) => Err(err),

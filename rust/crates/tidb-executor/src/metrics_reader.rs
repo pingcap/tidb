@@ -158,7 +158,7 @@ impl MetricRetriever<'_> {
             if matches!(prometheus_addr, Ok(_) | Err(PrometheusAddrError::NotSet)) {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            tidb_goruntime::proc::sleep(Duration::from_millis(100));
         }
         let prometheus_addr = prometheus_addr.map_err(|error| QueryError::Other(error.to_string()))?;
         let deadline = Instant::now() + PROM_READ_TIMEOUT;
@@ -181,7 +181,7 @@ impl MetricRetriever<'_> {
             if result.is_ok() {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            tidb_goruntime::proc::sleep(Duration::from_millis(100));
         }
         result
     }

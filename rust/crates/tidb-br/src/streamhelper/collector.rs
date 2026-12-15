@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use tidb_goruntime::sync::Mutex;
 
-use crossbeam_channel::{Receiver, Sender};
+use tidb_goruntime::chan::{Receiver, Sender};
 use tidb_gocontext::{CancelFunc, Context};
 use tidb_log::{Field, Value};
 use tidb_proto::logbackup;
@@ -87,7 +87,7 @@ impl StoreCollector {
     /// Go `recvLoop`.
     fn recv_loop(&mut self, ctx: &Context, input: &Receiver<RegionWithLeader>) -> Result<()> {
         loop {
-            crossbeam_channel::select! {
+            tidb_goruntime::select! {
                 recv(ctx.done()) -> _ => {
                     return Err(Arc::new(ctx.err().unwrap_or(tidb_gocontext::CtxError::Canceled)));
                 }
@@ -162,7 +162,7 @@ impl RunningStoreCollector {
     /// Go `spawn`'s wait function.
     fn wait(&mut self, ctx: &Context) -> Result<StoreCheckpoints> {
         self.input = None;
-        crossbeam_channel::select! {
+        tidb_goruntime::select! {
             recv(ctx.done()) -> _ => return Err(Arc::new(ctx.err().unwrap_or(tidb_gocontext::CtxError::Canceled))),
             recv(self.done) -> _ => {}
         }
@@ -204,8 +204,8 @@ impl ClusterCollector {
     }
 
     fn spawn(&self, leader: u64) -> RunningStoreCollector {
-        let (input, rx) = crossbeam_channel::bounded(DEFAULT_BATCH_SIZE);
-        let (done_tx, done) = crossbeam_channel::bounded::<()>(0);
+        let (input, rx) = tidb_goruntime::chan::bounded(DEFAULT_BATCH_SIZE);
+        let (done_tx, done) = tidb_goruntime::chan::bounded::<()>(0);
         let result = Arc::new(OnceLock::new());
         let mut coll = StoreCollector {
             store_id: leader,
@@ -255,7 +255,7 @@ impl ClusterCollector {
         let leader = r.leader.store_id;
         let sc = &*inner.collectors.entry(leader).or_insert_with(|| self.spawn(leader));
         let input = sc.input.as_ref().expect("collector input is open while collecting");
-        crossbeam_channel::select! {
+        tidb_goruntime::select! {
             send(input, r) -> _ => Ok(()),
             recv(sc.done) -> _ => {
                 let err = sc.result.get().and_then(|r| r.as_ref().err().cloned());

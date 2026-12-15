@@ -726,7 +726,7 @@ mod tests {
         assert_eq!((c.memory_usage(), d.memory_usage(), e.memory_usage()), (137, 1032, 120));
     }
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::mpsc;
+    use tidb_goruntime::chan as mpsc;
     use std::time::Duration;
     use tidb_datatype::{EvalType, FieldTypeCode};
 
@@ -1134,10 +1134,10 @@ mod tests {
 
     #[test]
     fn reuse_hook_blocks_concurrent_alloc_until_hook_returns() {
-        let (hook_entered_tx, hook_entered_rx) = mpsc::channel();
+        let (hook_entered_tx, hook_entered_rx) = mpsc::unbounded();
         let release_hook = Arc::new(tidb_goruntime::sync::Barrier::new(2));
         let hook_release = Arc::clone(&release_hook);
-        let (allocated_tx, allocated_rx) = mpsc::channel();
+        let (allocated_tx, allocated_rx) = mpsc::unbounded();
         let allocator = Arc::new(new_reuse_hook_allocator(
             ProbeAllocator {
                 allocated: allocated_tx,
@@ -1152,7 +1152,7 @@ mod tests {
         let first_thread = std::thread::spawn(move || drop(first.alloc(&fields(), 1, 1)));
         hook_entered_rx.recv().expect("hook entered");
 
-        let (second_started_tx, second_started_rx) = mpsc::channel();
+        let (second_started_tx, second_started_rx) = mpsc::unbounded();
         let second = Arc::clone(&allocator);
         let second_thread = std::thread::spawn(move || {
             second_started_tx.send(()).expect("second started");

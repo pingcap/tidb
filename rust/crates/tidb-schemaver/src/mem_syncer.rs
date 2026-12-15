@@ -34,8 +34,8 @@ const CHECK_VERSIONS_INTERVAL: Duration = Duration::from_millis(2);
 pub struct MemSyncer {
     self_schema_version: AtomicI64,
     mdl_schema_versions: Mutex<HashMap<i64, i64>>,
-    global_ver: Mutex<Option<(std::sync::mpsc::SyncSender<WatchEvent>, GlobalVerRx)>>,
-    mock_session: Mutex<Option<(std::sync::mpsc::SyncSender<()>, DoneCh)>>,
+    global_ver: Mutex<Option<(tidb_goruntime::chan::Sender<WatchEvent>, GlobalVerRx)>>,
+    mock_session: Mutex<Option<(tidb_goruntime::chan::Sender<()>, DoneCh)>>,
 }
 
 impl Default for MemSyncer {
@@ -67,18 +67,18 @@ impl MemSyncer {
     }
 }
 
-fn fresh_channel<T>() -> (std::sync::mpsc::SyncSender<T>, SharedRecv<T>) {
-    let (sender, receiver) = std::sync::mpsc::sync_channel::<T>(1);
+fn fresh_channel<T>() -> (tidb_goruntime::chan::Sender<T>, SharedRecv<T>) {
+    let (sender, receiver) = tidb_goruntime::chan::bounded::<T>(1);
     (sender, SharedRecv::new(receiver))
 }
 
-fn fresh_global_channel() -> (std::sync::mpsc::SyncSender<WatchEvent>, GlobalVerRx) {
-    let (sender, receiver) = std::sync::mpsc::sync_channel::<WatchEvent>(1);
+fn fresh_global_channel() -> (tidb_goruntime::chan::Sender<WatchEvent>, GlobalVerRx) {
+    let (sender, receiver) = tidb_goruntime::chan::bounded::<WatchEvent>(1);
     (sender, SharedRecv::new(receiver))
 }
 
 fn never_channel<T>() -> SharedRecv<T> {
-    let (sender, receiver) = std::sync::mpsc::channel::<T>();
+    let (sender, receiver) = tidb_goruntime::chan::unbounded::<T>();
     // Go's nil receive channel blocks forever. Keeping this sender alive for
     // the process lifetime is the native equivalent.
     std::mem::forget(sender);
@@ -178,7 +178,7 @@ impl Syncer for MemSyncer {
     ) -> Result<SyncSummary, String> {
         tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/schemaver/mockOwnerCheckAllVersionSlow", |val| {
             if val.as_int() == Some(job_id) {
-                std::thread::sleep(std::time::Duration::from_secs(2));
+                tidb_goruntime::proc::sleep(std::time::Duration::from_secs(2));
             }
         });
 

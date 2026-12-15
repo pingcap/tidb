@@ -2462,9 +2462,9 @@ mod mpp_read_batch_tests {
             let thread = std::thread::spawn(move || {
                 let deadline = std::time::Instant::now() + Duration::from_secs(1);
                 while attempts.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(1));
+                    tidb_goruntime::proc::sleep(Duration::from_millis(1));
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                tidb_goruntime::proc::sleep(Duration::from_millis(10));
                 // Go: the coordinator's `cancelFunc` after a kill.
                 cancel.cancel();
             });
@@ -2584,7 +2584,7 @@ mod mpp_read_batch_tests {
         let fixture = Fixture::with_transport(false, false, true);
         let (ctx, cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
         let thread = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(25));
+            tidb_goruntime::proc::sleep(Duration::from_millis(25));
             cancel.cancel();
         });
         let result = fixture.open_with_ctx(&ctx);
@@ -2645,7 +2645,7 @@ mod mpp_read_batch_tests {
         let mut response = fixture.open_with_ctx(&ctx).unwrap();
         response.next().unwrap().unwrap();
         let thread = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(25));
+            tidb_goruntime::proc::sleep(Duration::from_millis(25));
             cancel.cancel();
         });
         let started = std::time::Instant::now();

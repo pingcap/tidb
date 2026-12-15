@@ -136,12 +136,12 @@ pub(crate) struct CommandMetrics {
     group: Rc<GroupMetrics>,
     duration_group: Rc<GroupMetrics>,
     code: u8,
-    started: std::time::Instant,
+    started: tidb_goruntime::time::Instant,
 }
 
 impl CommandMetrics {
     pub(crate) fn start(code: u8, resource_group: &str) -> Self {
-        let started = std::time::Instant::now();
+        let started = tidb_goruntime::time::Instant::now();
         COMMAND_FAILED.set(false);
         let group = group_metrics(resource_group);
         let build_pair = || {

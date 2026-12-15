@@ -253,6 +253,10 @@ pub trait QuerySession {
         should_install_connection_alive(stmt, |_| None)
     }
 
+    /// Releases what the session's statements evicted, once their responses
+    /// are flushed (Go's collector frees them off the request path).
+    fn release_deferred_drops(&mut self) {}
+
     /// Maximum idle time while waiting for the next command packet.
     ///
     /// Go refreshes `PacketIO` from this session's `@@wait_timeout` before

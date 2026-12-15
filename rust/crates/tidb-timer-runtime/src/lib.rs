@@ -64,7 +64,8 @@ use std::sync::{Arc, PoisonError};
 use tidb_goruntime::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender, never, select};
+use tidb_goruntime::chan::{Receiver, Sender, never};
+use tidb_goruntime::select;
 use tidb_log::{Field, Value};
 use tidb_logutil::bg_logger;
 

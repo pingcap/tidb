@@ -73,7 +73,7 @@ pub struct TaskRegister {
     second_ttl: i64,
     key: String,
     cur_lease_id: i64,
-    keepalive: Option<(crossbeam_channel::Sender<()>, std::thread::JoinHandle<i64>)>,
+    keepalive: Option<(tidb_goruntime::chan::Sender<()>, std::thread::JoinHandle<i64>)>,
 }
 
 impl TaskRegister {
@@ -109,7 +109,7 @@ impl TaskRegister {
             .map_err(|e| format!("failed grant a lease: {e}"))?;
         self.cur_lease_id = lease;
         self.client.put_with_lease(&self.key, b"", lease)?;
-        let (stop_tx, stop_rx) = crossbeam_channel::bounded::<()>(0);
+        let (stop_tx, stop_rx) = tidb_goruntime::chan::bounded::<()>(0);
         let (client, key, second_ttl) =
             (Arc::clone(&self.client), self.key.clone(), self.second_ttl);
         let ttl = Duration::from_secs(u64::try_from(second_ttl).unwrap_or(0));
@@ -183,8 +183,8 @@ impl TaskRegister {
 pub const REGISTER_RETRY_INTERNAL: Duration = Duration::from_secs(10);
 
 /// Whether `stop` has fired (Go `ctx.Done()` in a `select` with `default`).
-fn stopped(stop: &crossbeam_channel::Receiver<()>) -> bool {
-    !matches!(stop.try_recv(), Err(crossbeam_channel::TryRecvError::Empty))
+fn stopped(stop: &tidb_goruntime::chan::Receiver<()>) -> bool {
+    !matches!(stop.try_recv(), Err(tidb_goruntime::chan::TryRecvError::Empty))
 }
 
 /// Go `keepaliveLoop`: consumes the lease's keepalive responses (one every
@@ -199,7 +199,7 @@ fn keepalive_loop(
     mut lease: i64,
     ttl: Duration,
     interval: Duration,
-    stop: &crossbeam_channel::Receiver<()>,
+    stop: &tidb_goruntime::chan::Receiver<()>,
 ) -> i64 {
     let mut time_left_threshold = (ttl / 4).max(MIN_TIME_LEFT_THRESHOLD);
     let mut last_update = std::time::Instant::now();
@@ -218,7 +218,7 @@ fn keepalive_loop(
                 }
             });
             match stop.recv_timeout(interval) {
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) => {}
                 _ => return lease,
             }
             if client.lease_keep_alive_once(lease).is_err() {
@@ -290,7 +290,7 @@ fn sleep_retry_interval() {
             interval = Duration::from_millis(v as u64);
         }
     });
-    std::thread::sleep(interval);
+    tidb_goruntime::proc::sleep(interval);
 }
 
 #[cfg(test)]
@@ -391,7 +391,7 @@ mod tests {
             "restore-u",
         );
         r.register_task().unwrap();
-        std::thread::sleep(Duration::from_millis(3500));
+        tidb_goruntime::proc::sleep(Duration::from_millis(3500));
         r.close().unwrap();
         let calls = etcd.0.calls.lock().unwrap().clone();
         assert_eq!(
@@ -453,7 +453,7 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !cond() {
             assert!(std::time::Instant::now() < deadline, "condition never held");
-            std::thread::sleep(Duration::from_millis(50));
+            tidb_goruntime::proc::sleep(Duration::from_millis(50));
         }
     }
 
@@ -475,7 +475,7 @@ mod tests {
         // Past one keepalive interval (1s), so the failing grant or put is
         // retrying every 200ms when the failpoints go: the key must be back
         // well before a 10s `RegisterRetryInternal` would allow.
-        std::thread::sleep(Duration::from_millis(1500));
+        tidb_goruntime::proc::sleep(Duration::from_millis(1500));
 
         drop(stop);
         drop(failed);

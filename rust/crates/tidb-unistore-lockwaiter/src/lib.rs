@@ -42,7 +42,7 @@
 //!   visible trace is [`Manager::wake_up`]'s `_txn` parameter, which Go passes
 //!   solely to a debug line and which is kept for signature fidelity.
 //! - `boundary: channels and timers`. Go's `chan WaitResult` with capacity 32
-//!   is [`std::sync::mpsc::sync_channel`] with the same bound: Go's
+//!   is [`tidb_goruntime::chan::bounded`] with the same bound: Go's
 //!   `select { case ch <- r: default: }` is `try_send` (dropped when the buffer
 //!   is full), and Go's blocking send in
 //!   [`Manager::wake_up_for_deadlock`] is `send`. Go's
@@ -66,7 +66,7 @@ use tidb_jemalloc as _;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
+use tidb_goruntime::chan::{bounded, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use tidb_goruntime::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -168,7 +168,7 @@ pub struct Waiter {
     /// Go `deadlineTime`: when the original `timeout` expires. A wake-up delay
     /// may pull the effective timer earlier but never past this.
     deadline_time: Instant,
-    ch_tx: SyncSender<WaitResult>,
+    ch_tx: Sender<WaitResult>,
     ch_rx: Mutex<Receiver<WaitResult>>,
     wake_up_delay_duration: i64,
     start_ts: u64,
@@ -345,7 +345,7 @@ impl Manager {
         timeout: Duration,
     ) -> Arc<Waiter> {
         // allocate memory before hold the lock.
-        let (ch_tx, ch_rx) = sync_channel(WAITER_CH_CAPACITY);
+        let (ch_tx, ch_rx) = bounded(WAITER_CH_CAPACITY);
         let waiter = Arc::new(Waiter {
             deadline_time: Instant::now() + timeout,
             wake_up_delay_duration: self.wake_up_delay_duration,

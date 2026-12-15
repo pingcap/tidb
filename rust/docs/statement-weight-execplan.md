@@ -1,0 +1,199 @@
+# Make a statement cheaper than Go's
+
+This ExecPlan is a living document, kept current as work proceeds (`PLANS.md`).
+It holds remaining work only; finished steps live in commit messages.
+
+## Purpose / Big Picture
+
+The goroutine runtime (`goroutine-runtime-execplan.md`) removed the threading
+overhead: at low and medium load Rust TiDB now spends less CPU per query than
+Go (one thread, sysbench `oltp_point_select`: 62 us against Go's 81 us). The
+remaining gap is the work on a statement's own path. One point select's
+synchronous path costs about 38 us of CPU in Rust and about 19 us in Go (Go's
+figure omits its syscalls, so the real gap is near 16 us). At one thread that
+work is the latency difference (Rust ~124 us per point select, Go 104 us); at
+64 threads, where the machine is CPU-bound, it is the throughput difference
+(`oltp_read_only` tidb CPU 132 us per query against Go's 116 us, Rust 6%
+fewer TPS).
+
+The cause is not design: the port follows Go's structure, but several Rust
+shapes add work Go does not do. After this plan, Rust's per-statement CPU is
+below Go's at every load, and `oltp_read_only` at 64 threads is faster than
+Go.
+
+## Terms
+
+- Per-query CPU: the tidb-server process CPU time divided by queries, as
+  `bench.sh` prints it (`tidb_cpu_us/q`).
+- StmtContext: `tidb-sessionctx/src/stmt_context.rs`, the statement's state
+  (Go `stmtctx.StatementContext`). Built by
+  `tidb-executor/src/stmt_ctx_build.rs` (`session_statement_context`) at each
+  statement boundary.
+- Plan cache hit: a prepared statement whose cached physical plan is reused
+  (`tidb-planner/src/plan_cache.rs`, `get_plan_from_plan_cache`).
+- Batch commands: client-go's single gRPC stream per TiKV connection that
+  carries many requests per message (`third_party/tikv-client-rs/src/store/batch.rs`).
+
+## Measuring (read before changing anything)
+
+Server runs are noisy: the same binary varies ~6% between single runs. Compare
+two binaries by alternating them twice each and reading `tidb_cpu_us/q`
+(same-binary runs then agree within 0.3 us):
+
+    cd /Users/qiliu/projects/tidb-wt/bench
+    for i in 1 2; do for k in OLD NEW; do THREADS=1 DUR=20 \
+      WORKLOADS="oltp_point_select oltp_read_only" zsh bench.sh $k out/x$i-$k; done; done
+
+Binaries are release builds copied to `bench/bin/tidb-server-<kind>`. A run
+with `KEEP=1` leaves a server holding the spill directory: kill it, or later
+runs fail to start and silently measure the leftover.
+
+For the TiKV client alone use the in-process benchmark (stable to ~1%):
+
+    cd rust/third_party/tikv-client-rs
+    cargo test --release --lib bench_snapshot_get -- --ignored --nocapture
+
+Profiles: `bench/xprof-t.sh <kind> <outdir> <workload>` (XT=threads) records
+xctrace; attribute with the scratch tools (`tpcat.py`, `owner.py`, `kids.py`,
+generic-stripped children of a frame). Profile the client benchmark by
+launching its test binary under xctrace.
+
+## Plan of Work
+
+Five independent costs, largest first. Each milestone ends with a measured
+per-query reduction and the crate suites green.
+
+Milestone 1, StmtContext reuse (~5-6 us/q). Each statement rebuilds dozens of
+session-derived values (privilege-check closures that clone the privilege
+registry, cop response sink, phase observer, restricted SQL issuer, runaway
+deriver, view definer check) and drops the previous statement's, which costs
+5.7 us to build and ~3.5 us to drop at 64 threads. Go keeps one StmtCtx per
+session and resets it (`SessionVars.InitStatementContext`); its checks call
+back into the session. Make the session keep these values and hand the
+statement an `Arc` clone, rebuilding one only when its inputs change. Each
+cached value names its inputs explicitly (identity, active roles, privilege
+registry identity, bypass flags, auth plugin, extension checks) and compares
+them at the boundary; a privilege check that could go stale is a security bug,
+so the tests change each input and assert the next statement sees it.
+
+Milestone 2, a cheap clock (~3 us/q). A statement reads `Instant::now` about
+100 times; on macOS std's `Instant` costs ~20 ns (`mach_absolute_time` 5 ns, a
+raw counter 0.3 ns). Provide one monotonic clock in `tidb-goruntime`
+(`nanotime`, which already reads the generic timer on aarch64) with an
+`Instant`-like type, and move the per-statement and per-RPC readers to it.
+Durations reported to users or metrics must stay correct (same units, same
+monotonicity); tokio timers keep std `Instant`.
+
+Milestone 3, plan cache hit path (~2-3 us/q). `get_plan_from_plan_cache`
+costs 4.6 us at 64 threads: `bind_inner` 3.1 us (in-place plan rebuild 1.0,
+stats-version key 0.7, LRU lookup 0.7), `configure_session_plan_cache` 0.8.
+Compare each step with Go's `GetPlanFromPlanCache` and remove work Go does not
+do (for example the stats-version lookup builds pseudo-stats input on every
+hit; Go passes the table info).
+
+Milestone 4, async future layout in client-rust (~3-5 us/q of memcpy). Each
+await copies the callee's future into its caller; tracing wrappers copy again.
+Use `-Zprint-type-sizes` to find multi-KB futures on the Get, BatchGet and
+coprocessor paths and box only where a future is several KB and awaited under
+several layers (boxing a small one costs more than the copy it saves:
+measured). Measure every step with `bench_snapshot_get` and an equivalent
+coprocessor benchmark.
+
+Milestone 5, batching without tokio's wake cost (TiKV -6 us/q, fewer syscalls).
+Rust batches 1.5 requests per gRPC message at 64 threads, Go 6, because each
+goroutine worker owns a private TiKV connection. Routing reads through the
+shared batch loop raised batches to 4.2 and cut TiKV CPU, but its tokio
+multi-thread runtime added ~5 us/q of park/unpark. Drive the shared batch send
+and receive loops on goroutine workers instead (Go runs them as goroutines on
+its own scheduler), so a hand-off is a goroutine wake, then route reads through
+them at high load.
+
+## Progress
+
+- [x] M1 (2026-12-14): privilege checks share one per-statement account; the
+  cop sink and restricted-SQL issuer read typed values; sysvar name lookups
+  hit a per-thread cache. Open: the remaining StmtContext field copies.
+- [x] M2 (2026-12-14): `tidb_goruntime::time::Instant` and client-rust
+  `util::monotonic::Instant` on the statement, observation, connection, txn
+  event, planner and RPC paths. Open: region cache, read deadlines.
+- [x] M3 (2026-12-14): the stats-version key reads the cache before building
+  pseudo-stats input (Go `GetPhysicalTableStats`); the instance plan cache
+  switch is typed. Open: in-place rebuild (Go does it too).
+- [x] M4 (2026-12-14, partly): Get path futures (see client commits). Open:
+  cop task-local wrappers (~0.1 us each).
+- [x] M5 (2026-12-14): one batch pool per store, homed on the goroutine
+  worker that dialed it; its send loop is a goroutine there
+  (`go::go_local`), so callers on every worker share one queue (client-go
+  `batchConn`) and cross threads only as goroutine wakes. Replaces the
+  per-worker private pools. 64 threads: tidb CPU 99.8 -> 93.2 us/q
+  (point_select), 133.4 -> 127.9 (read_only); read_only TPS +4.3%.
+
+- [x] M6 (2026-12-14): thread wakes on the statement path. Placement spreads
+  connections over workers (packed four per worker, 16 connections ran on
+  4 workers). A goroutine fed from every worker once per statement (the
+  usage collector's merge loop) defers remote wakes to its next turn or
+  sysmon. A descriptor keeps its deadline timer armed between waits; the
+  client's per-RPC timeouts are Go timers (`go::timer`, now with Stop), so
+  tokio's wheel never wakes its own driver for them. 16 threads: kevent
+  20.6 -> 16.1 us/q.
+- [ ] M7 StmtContext lifecycle (~15 us/q of the connection's 61 at 16
+  threads): reused `RuntimeStatsColl` (Go `NewRuntimeStatsColl(reuse)`) and
+  privilege checks kept while their inputs are unchanged (done); next:
+  in-place reset in `CachedStmtCtx::acquire` (Go `StmtCtx.Reset`), shared
+  statement strings (`Arc<str>`) from the prepared statement through the
+  observation, summary and process info, the per-statement observer
+  closures, the process-list plan copy.
+- [x] M8 (2026-12-14): 16-thread latency. Go's `/sched/latencies` ported
+  as `TIDB_GOROUTINE_SCHED_LATENCY` (sysmon prints runnable-to-running by
+  wake kind): remote wakes to a parked worker waited ~23 us (Go's metric
+  starts after netpoll, so it hides the thread wake). The worker homing a
+  store's batch pool gets no placed goroutines (`reserve_worker_for_netpoll`):
+  its send and receive loops no longer wait behind a connection's
+  statement. point_select 47.0k -> 48.1k TPS, Get RPC 251 -> 241 us (Go
+  51.1k, 225). Then the batch loop's Go form: the turbo trigger's arrival
+  interval runs from the newest collected request (Go
+  `batchCommandsBuilder.push`), and its yield is Go's `Gosched` (a goroutine
+  yield, 0.1 us; tokio's `yield_now` on a goroutine waited 36 us for the
+  worker's other loops and I/O, so each batch overshot its wait size and the
+  size fed the next wait): 49.5k TPS, Get 233 us. The batch wait's timer
+  is its worker's (`proc::sleep_on_worker`, Go's per-P timers): it fires
+  ~11 us late (was ~21; Go ~12). Probed side by side with Go: arrivals
+  reach the send loop 14 us after they are made (Go 4), because the
+  store's home worker is ~50% busy, 17 points of it in one `kevent`
+  trigger per response (the caller's parked worker; Go readies the caller
+  on the receive loop's P). Open: that wake. Measure stages as
+  deltas over the run (`bench/netlat2.sh`); the batch send-loop step means
+  include the store's mostly idle shared-pool loop, whose rare iterations
+  last seconds.
+
+## Decision Log
+
+- 2026-12-14: M5 homes the shared pool on a goroutine worker instead of the
+  tokio multi-thread runtime (where a cross-thread wake unparked an idle
+  worker: +8 us/q) or one private pool per worker (1.46 requests per batch
+  against Go's 6). Measured once at 64 threads (one binary, a temporary
+  switch); the switch is gone.
+- 2026-12-14: the five milestones land as one batch: each change is verified by
+  its own tests (and the client benchmark when instant), then one release build,
+  one alternating server measurement and one gate for the whole batch.
+- 2026-12-14: the shared batch path alone is not a win (TiKV -6 us/q, tidb +8
+  us/q from tokio park/unpark); it waits for M5.
+- 2026-12-14: spinning before parking a worker gave no latency gain at one
+  thread; the single-thread gap is statement-path work, not wake latency.
+- 2026-12-14: one batch pool per worker (no cross-thread hop on an RPC)
+  removed 92% of remote wakes but lost cross-worker batching: TiKV CPU
+  101 -> 174 us/q, tidb 90 -> 117, TPS flat. Batching is worth more than
+  the hop; reverted.
+- 2026-12-15: two batch homes per store (each 2 of the 4 connections,
+  caller threads split in turn; `connection_thread::set_homes`, one per 8
+  workers) halve the network thread's wake load: Get RPC 226 -> 214 us,
+  batch_wait 45 -> 33, point_select 50.4k -> 51.0-51.2k (Go 51.07k). Cost,
+  profiled: +5.4 us/q kernel parks (a second network thread parks and
+  wakes; context switches 3.25 -> 3.85 per query) and smaller batches (5.3
+  -> 2.4 requests: tidb +4 us/q, TiKV 99 -> 116 us/q; Go 3.3 and 120).
+  Kept (user: the direction is right, fix its cost). Then one queue per
+  store (client-go's one batchCommandsCh), homes' loops collecting in turn:
+  batches 2.4 -> 3.05 (Go 3.3), tidb CPU 104.6 -> 100.2 us/q (Go 101), Get
+  212 -> 222 us (Go 225; bigger batches take longer in TiKV: send-to-recv
+  129 -> 134, Go 155), TPS 50.2k (Go 51.07k). The gap left is outside the
+  RPC: the statement path (~95 us of the query against Go's ~85).

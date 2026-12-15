@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI32, Ordering};
 
-use crossbeam_channel::{bounded, Receiver, Sender};
+use tidb_goruntime::chan::{bounded, Receiver, Sender};
 
 /// Go `Notifier`: a multi-producer, single-consumer wake-up primitive.
 pub struct Notifier {

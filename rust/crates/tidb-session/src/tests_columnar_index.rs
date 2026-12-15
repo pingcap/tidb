@@ -326,7 +326,7 @@ fn wait_tiflash_replica_status_updated(session: &mut Session) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while !last_job(session).starts_with("update tiflash replica status|synced|") {
         assert!(std::time::Instant::now() < deadline, "no TiFlash replica status update was synced");
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
     }
 }
 

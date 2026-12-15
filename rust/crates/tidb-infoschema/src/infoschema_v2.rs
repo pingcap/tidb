@@ -728,7 +728,7 @@ impl InfoSchemaV2 {
             let result = loop {
                 match self.loader.load_table(db_id, table_id, self.ts) {
                     Err(e) if e.to_string().contains("in flashback progress") => {
-                        std::thread::sleep(std::time::Duration::from_millis(200))
+                        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(200))
                     }
                     result => break result.map(Arc::new),
                 }
@@ -830,7 +830,7 @@ impl InfoSchemaV2 {
         loop {
             match self.loader.list_tables(db.read().id, self.ts) {
                 Err(e) if e.to_string().contains("in flashback progress") => {
-                    std::thread::sleep(std::time::Duration::from_millis(200))
+                    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(200))
                 }
                 result => return result,
             }

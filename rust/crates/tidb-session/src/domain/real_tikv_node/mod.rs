@@ -515,7 +515,7 @@ mod tests {
         reloader.waker().nudge();
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while reloader.stats().reloads == 0 && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
+            tidb_goruntime::proc::sleep(Duration::from_millis(2));
         }
         assert_eq!(reads.load(Ordering::SeqCst), 1);
         users
@@ -575,7 +575,7 @@ mod tests {
         reloader.waker().nudge();
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while reloader.stats().reloads == 0 && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
+            tidb_goruntime::proc::sleep(Duration::from_millis(2));
         }
         assert_eq!(reads.load(Ordering::SeqCst), 1);
         assert_eq!(

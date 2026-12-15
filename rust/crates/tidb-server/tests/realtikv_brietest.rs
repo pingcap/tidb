@@ -43,7 +43,7 @@ fn eventually(timeout: Duration, tick: Duration, mut check: impl FnMut() -> bool
             return;
         }
         assert!(Instant::now() < deadline, "condition never satisfied");
-        std::thread::sleep(tick);
+        tidb_goruntime::proc::sleep(tick);
     }
 }
 
@@ -173,7 +173,7 @@ fn test_show_backup_query_redact() {
     let store = realtikv!();
     let mut tk = store.new_tk();
     let mut background = store.new_tk();
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         let backup = scope.spawn(move || {
             background.exec_to_err(
                 "backup database * to 's3://nonexist/real?endpoint=http://127.0.0.1&access-key=notleaked&secret-access-key=notleaked'",
@@ -202,9 +202,9 @@ fn test_cancel() {
     let store = realtikv!();
     let mut tk = store.new_tk();
     tk.must_exec("use test;");
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = tidb_goruntime::chan::unbounded();
     let mut background = store.new_tk();
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         scope.spawn(move || {
             let err = background.exec("backup database * to 'noop://'");
             assert!(err.is_err(), "{err:?}");

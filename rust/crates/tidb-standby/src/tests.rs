@@ -122,7 +122,7 @@ fn test_activate_waits_until_server_ready() {
     let deadline = Instant::now() + Duration::from_secs(1);
     while shared().state != ACTIVATED_STATE {
         assert!(Instant::now() < deadline, "the request did not activate");
-        std::thread::sleep(Duration::from_millis(10));
+        tidb_goruntime::proc::sleep(Duration::from_millis(10));
     }
     assert!(!handle.is_finished(), "activate request returned before server ready");
 

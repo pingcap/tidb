@@ -1466,7 +1466,7 @@ fn observation_batch_summary_records_the_profilers_tidb_cpu_time() {
     session.set_user("root@%".into(), "root@localhost".into());
     let usages = std::sync::Arc::clone(session.sql_cpu_usages());
     let profiler = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(200));
         // `Session::run` numbers no command: the running statement is 0.
         usages.merge_tidb_cpu_time(0, 7_000_000);
     });

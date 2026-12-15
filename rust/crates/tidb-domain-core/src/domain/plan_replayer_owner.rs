@@ -227,8 +227,8 @@ impl PlanReplayerRuntime {
                                 Ok(task) => {
                                     worker.handle_task(&task);
                                 }
-                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                                Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) => {}
+                                Err(tidb_goruntime::chan::RecvTimeoutError::Disconnected) => return,
                             }
                         })
                         .expect("plan replayer dump worker spawns"),

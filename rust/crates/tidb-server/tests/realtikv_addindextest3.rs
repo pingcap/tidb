@@ -99,7 +99,7 @@ fn test_add_index_ingest_limit_one_backend() {
     tk2.must_exec("create table t2 (a int, b int);");
     tk2.must_exec("insert into t2 values (1, 1), (2, 2), (3, 3);");
 
-    std::thread::scope(|wg| {
+    tidb_goruntime::thread::scope(|wg| {
         wg.spawn(|| tk.must_exec("alter table t add index idx(a);"));
         wg.spawn(|| tk2.must_exec("alter table t2 add index idx_b(b);"));
     });
@@ -114,7 +114,7 @@ fn test_add_index_ingest_limit_one_backend() {
     // TODO(lance6716): dist_task also need this
 
     // test cancel is timely
-    let (enter_tx, enter) = std::sync::mpsc::sync_channel::<()>(1);
+    let (enter_tx, enter) = tidb_goruntime::chan::bounded::<()>(1);
     let block_once = AtomicBool::new(false);
     let _hook = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/beforeExecuteRegionJob",
@@ -127,7 +127,7 @@ fn test_add_index_ingest_limit_one_backend() {
             let _ = ctx.sleep(std::time::Duration::from_secs(20));
         },
     );
-    std::thread::scope(|wg| {
+    tidb_goruntime::thread::scope(|wg| {
         let ddl = wg.spawn(|| tk2.exec("alter table t add index idx_ba(b, a);"));
         enter.recv().unwrap();
         let job_id = tk.must_query("admin show ddl jobs 1;")[0][0].clone();
@@ -174,7 +174,7 @@ fn test_ingest_mv_index_on_partition_table() {
         tk.must_exec("");
         let add_index_done = AtomicBool::new(false);
         let mut internal_tk = store.new_tk();
-        std::thread::scope(|wg| {
+        tidb_goruntime::thread::scope(|wg| {
             let add_index_done = &add_index_done;
             wg.spawn(move || {
                 let mut n = 10240;
@@ -709,7 +709,7 @@ fn test_first_lit_slow_start() {
     let _resign = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/ownerResignAfterDispatchLoopCheck", "return()");
     let _slow = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/slowCreateFS", "return()");
 
-    std::thread::scope(|wg| {
+    tidb_goruntime::thread::scope(|wg| {
         wg.spawn(|| tk.must_exec("alter table t add unique index idx(a);"));
         wg.spawn(|| tk1.must_exec("alter table t2 add unique index idx(a);"));
     });
@@ -728,7 +728,7 @@ fn test_conc_fast_reorg() {
         tk.must_exec(&format!("create table t{i}(a int);"));
     }
     let tks: Vec<Tk> = (0..tbl_num).map(|_| store.new_tk()).collect();
-    std::thread::scope(|wg| {
+    tidb_goruntime::thread::scope(|wg| {
         for (i, mut tk2) in tks.into_iter().enumerate() {
             wg.spawn(move || {
                 tk2.must_exec("use addindexlit;");
@@ -901,7 +901,7 @@ fn test_ingest_concurrent_job_cleanup_race() {
     }
 
     // Ensure both jobs enter ingest and overlap at the ingest stage.
-    let (barrier_tx, barrier) = crossbeam_channel::bounded::<()>(0);
+    let (barrier_tx, barrier) = tidb_goruntime::chan::bounded::<()>(0);
     let barrier_tx = Mutex::new(Some(barrier_tx));
     let ingest_calls = Arc::new(AtomicI32::new(0));
     let ingest_timed_out = Arc::new(AtomicBool::new(false));
@@ -912,7 +912,7 @@ fn test_ingest_concurrent_job_cleanup_race() {
                 // close(ingestBarrier)
                 barrier_tx.lock().unwrap().take();
             }
-            if barrier.recv_timeout(std::time::Duration::from_secs(10)) == Err(crossbeam_channel::RecvTimeoutError::Timeout) {
+            if barrier.recv_timeout(std::time::Duration::from_secs(10)) == Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) {
                 ingest_timed_out.store(true, Ordering::SeqCst);
             }
         })
@@ -923,7 +923,7 @@ fn test_ingest_concurrent_job_cleanup_race() {
     tk1.must_exec("use addindexlit;");
     let mut tk2 = store.new_tk();
     tk2.must_exec("use addindexlit;");
-    let (err1, err2) = std::thread::scope(|wg| {
+    let (err1, err2) = tidb_goruntime::thread::scope(|wg| {
         let a = wg.spawn(|| tk1.exec("alter table t1 add index idx1(b);"));
         let b = wg.spawn(|| tk2.exec("alter table t2 add index idx2(b);"));
         (a.join().unwrap(), b.join().unwrap())
@@ -1026,7 +1026,7 @@ fn test_ingest_cancel_cleanup_order() {
     };
     let cancel_once = Once::new();
     let cancel_issued = Arc::new(AtomicBool::new(false));
-    let (cancel_err_tx, cancel_err) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    let (cancel_err_tx, cancel_err) = tidb_goruntime::chan::bounded::<Result<(), String>>(1);
     let _ingest = {
         let (job_id, backfill_started, cancel_issued) =
             (Arc::clone(&job_id), Arc::clone(&backfill_started), Arc::clone(&cancel_issued));
@@ -1304,21 +1304,21 @@ fn test_merge_temp_index_stuck() {
         format!("INSERT INTO t (id, a) VALUES {} ON DUPLICATE KEY UPDATE `a` = VALUES(`a`);", vals.join(", "))
     };
     // start workload
-    let (ch_pk_tx, ch_pk) = crossbeam_channel::bounded::<i32>(worker_num);
-    let (ch_pk_finish_tx, ch_pk_finish) = crossbeam_channel::bounded::<i32>(worker_num);
-    let (done_tx, done) = crossbeam_channel::bounded::<()>(0);
+    let (ch_pk_tx, ch_pk) = tidb_goruntime::chan::bounded::<i32>(worker_num);
+    let (ch_pk_finish_tx, ch_pk_finish) = tidb_goruntime::chan::bounded::<i32>(worker_num);
+    let (done_tx, done) = tidb_goruntime::chan::bounded::<()>(0);
     let tks: Vec<Tk> = (0..worker_num).map(|_| store.new_tk()).collect();
-    std::thread::scope(|wg| {
+    tidb_goruntime::thread::scope(|wg| {
         for mut tk in tks {
             let (ch_pk, ch_pk_finish_tx, done, exec_cnt, get_sql_stmt) =
                 (ch_pk.clone(), ch_pk_finish_tx.clone(), done.clone(), &exec_cnt, &get_sql_stmt);
             tk.must_exec("use test");
             wg.spawn(move || loop {
-                crossbeam_channel::select! {
+                tidb_goruntime::select! {
                     recv(ch_pk) -> pk => {
                         let Ok(pk) = pk else { return };
                         tk.must_exec(&get_sql_stmt(pk, batch_num));
-                        crossbeam_channel::select! {
+                        tidb_goruntime::select! {
                             send(ch_pk_finish_tx, pk) -> _ => { exec_cnt.fetch_add(1, Ordering::SeqCst); }
                             recv(done) -> _ => return,
                         }
@@ -1335,10 +1335,10 @@ fn test_merge_temp_index_stuck() {
         {
             let (ch_pk_tx, done) = (ch_pk_tx.clone(), done.clone());
             wg.spawn(move || loop {
-                crossbeam_channel::select! {
+                tidb_goruntime::select! {
                     recv(ch_pk_finish) -> pk => {
                         let Ok(pk) = pk else { return };
-                        crossbeam_channel::select! {
+                        tidb_goruntime::select! {
                             send(ch_pk_tx, pk) -> _ => {}
                             recv(done) -> _ => return,
                         }
@@ -1351,7 +1351,7 @@ fn test_merge_temp_index_stuck() {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while exec_cnt.load(Ordering::SeqCst) < 5000 {
             assert!(std::time::Instant::now() < deadline, "the workload ran {} batches", exec_cnt.load(Ordering::SeqCst));
-            std::thread::sleep(std::time::Duration::from_millis(300));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(300));
         }
         tk.must_exec("alter table t add index idx_a(a);");
         tk.must_exec("admin check index t idx_a;");
@@ -1603,7 +1603,7 @@ fn test_backend_ctx_concurrent_unregister() {
     let uniques = vec![false; idx_ids.len()];
     b_ctx.register(&idx_ids, &uniques, &tidb_model::TableInfo::default()).unwrap();
 
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         for _ in 0..3 {
             scope.spawn(|| {
                 b_ctx.finish_and_unregister_engines(&ctx, tidb_ddl_ingest::backend::UnregisterOpt::CLOSE_ENGINES).unwrap();

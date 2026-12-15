@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{sync_channel, ExecError, TaskDone};
+use super::{bounded, ExecError, TaskDone};
 use std::time::Duration;
 use tidb_goruntime::proc;
 
@@ -23,8 +23,8 @@ const STACK: usize = 2 * 1024 * 1024;
 // message. The timeout only breaks the deadlock on a broken implementation.
 fn check_wait(wait_for_outer: bool) {
     proc::spawn(STACK, move || {
-        let (result_tx, result_rx) = sync_channel::<TaskDone>(1);
-        let (done_tx, done_rx) = sync_channel(1);
+        let (result_tx, result_rx) = bounded::<TaskDone>(1);
+        let (done_tx, done_rx) = bounded(1);
         let (release, locked) = std::sync::mpsc::channel();
         let task = if wait_for_outer {
             Some(done_rx)

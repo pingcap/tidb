@@ -435,9 +435,9 @@ impl CachedTable {
     /// `wg`, then renews the lease every half lease until `exit`.
     pub fn write_lock_and_keep_alive(
         &self,
-        exit: &std::sync::mpsc::Receiver<()>,
+        exit: &tidb_goruntime::chan::Receiver<()>,
         lease: &std::sync::atomic::AtomicU64,
-        wg: &std::sync::mpsc::Sender<Result<(), tidb_sqlexec::SqlExecError>>,
+        wg: &tidb_goruntime::chan::Sender<Result<(), tidb_sqlexec::SqlExecError>>,
     ) {
         let locked = self.lock_for_write();
         let failed = match locked {
@@ -458,13 +458,13 @@ impl CachedTable {
         }
         loop {
             match exit.recv_timeout(CACHE_TABLE_WRITE_LEASE / 2) {
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) => {
                     if let Err(error) = self.renew(lease) {
                         tracing::warn!(category = "cached table", %error, "renew write lock lease fail");
                         return;
                     }
                 }
-                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                Ok(()) | Err(tidb_goruntime::chan::RecvTimeoutError::Disconnected) => return,
             }
         }
     }
@@ -666,8 +666,8 @@ mod tests {
         let remote = FakeRemote::default();
         table.init(Box::new(remote.clone()));
         let lease = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let (exit_tx, exit_rx) = std::sync::mpsc::channel();
-        let (wg_tx, wg_rx) = std::sync::mpsc::channel();
+        let (exit_tx, exit_rx) = tidb_goruntime::chan::unbounded();
+        let (wg_tx, wg_rx) = tidb_goruntime::chan::unbounded();
         let keeper = {
             let (table, lease) = (Arc::clone(&table), Arc::clone(&lease));
             std::thread::spawn(move || table.write_lock_and_keep_alive(&exit_rx, &lease, &wg_tx))
@@ -695,8 +695,8 @@ mod tests {
 /// Go `TestMockRenewLeaseABA2`: the unbuffered channel a test and the parked
 /// renewal (`mockRenewLeaseABA2`) hand each other turns on.
 pub struct TestRendezvous {
-    sender: std::sync::mpsc::SyncSender<()>,
-    receiver: tidb_goruntime::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    sender: tidb_goruntime::chan::Sender<()>,
+    receiver: tidb_goruntime::sync::Mutex<tidb_goruntime::chan::Receiver<()>>,
 }
 
 impl TestRendezvous {
@@ -713,6 +713,6 @@ impl TestRendezvous {
 
 /// Go `TestMockRenewLeaseABA2`.
 pub static TEST_MOCK_RENEW_LEASE_ABA2: std::sync::LazyLock<TestRendezvous> = std::sync::LazyLock::new(|| {
-    let (sender, receiver) = std::sync::mpsc::sync_channel(0);
+    let (sender, receiver) = tidb_goruntime::chan::bounded(0);
     TestRendezvous { sender, receiver: tidb_goruntime::sync::Mutex::new(receiver) }
 });

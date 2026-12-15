@@ -171,7 +171,7 @@ fn test_manager() {
             std::time::Instant::now() < deadline,
             "cross-KS schema loop did not advance"
         );
-        std::thread::sleep(Duration::from_millis(20));
+        tidb_goruntime::proc::sleep(Duration::from_millis(20));
     }
     assert!(runtime
         .info_cache()
@@ -589,9 +589,9 @@ fn test_manager_etcd() {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while runtime.info_cache().get_latest().schema_meta_version() < version {
         assert!(std::time::Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(20));
+        tidb_goruntime::proc::sleep(Duration::from_millis(20));
     }
-    std::thread::sleep(Duration::from_millis(150));
+    tidb_goruntime::proc::sleep(Duration::from_millis(150));
     assert!(
         observer.get(ack_key.as_bytes()).unwrap().is_none(),
         "old transaction must block the reserved-table MDL ack"
@@ -603,7 +603,7 @@ fn test_manager_etcd() {
             std::time::Instant::now() < deadline,
             "MDL ack did not follow commit"
         );
-        std::thread::sleep(Duration::from_millis(20));
+        tidb_goruntime::proc::sleep(Duration::from_millis(20));
     }
     assert_eq!(runtime.coordinator().internal_session_count(), 0);
     // Go TestDomainAlterTableModeInKeyspaceSubmitOnly: an uninitialized
@@ -684,7 +684,7 @@ fn test_manager_etcd() {
             std::time::Instant::now() < deadline,
             "cross-KS upgrade job was not submitted"
         );
-        std::thread::sleep(Duration::from_millis(50));
+        tidb_goruntime::proc::sleep(Duration::from_millis(50));
     }
     assert!(runtime.ddl_client.server_state.is_upgrading_state());
     cancel.cancel();

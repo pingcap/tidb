@@ -133,7 +133,7 @@ impl Manager for GlobalManager {
                     write_signal_file(&sig_file, &sp.id);
                 }
                 // Provide a small observation window for test scripts.
-                std::thread::sleep(Duration::from_secs(3));
+                tidb_goruntime::proc::sleep(Duration::from_secs(3));
             });
         }
         let last = *res.as_ref().unwrap_or(&0);
@@ -202,7 +202,7 @@ impl Manager for KeyspaceManager {
                 write_signal_file(&sig_file, &format!("keyspace={}\nid={}\n", self.keyspace_id, sp.id));
             }
             // Provide a small observation window for test scripts.
-            std::thread::sleep(Duration::from_secs(3));
+            tidb_goruntime::proc::sleep(Duration::from_secs(3));
         });
         tidb_log::debug(
             "set keyspace GC barrier succeeded",
@@ -279,10 +279,10 @@ pub fn start_service_safe_point_keeper(
     std::thread::Builder::new()
         .name("br-gc-keeper".into())
         .spawn(move || {
-            let update_tick = crossbeam_channel::tick(update_gap);
-            let check_tick = crossbeam_channel::tick(CHECK_GC_SAFE_POINT_GAP_TIME);
+            let update_tick = tidb_goruntime::chan::tick(update_gap);
+            let check_tick = tidb_goruntime::chan::tick(CHECK_GC_SAFE_POINT_GAP_TIME);
             loop {
-                crossbeam_channel::select! {
+                tidb_goruntime::select! {
                     recv(ctx.done()) -> _ => {
                         tidb_log::debug("service safe point keeper exited", &[]);
                         return None;

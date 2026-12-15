@@ -42,7 +42,7 @@ fn check_projection_wait(hold_slot: bool) {
         exec.open().unwrap();
         let child_ch = bounded(1);
         child_ch.0.send(exec.child.take().unwrap()).unwrap();
-        let (publish, output_ch) = result_chan::bounded(1);
+        let (publish, output_ch) = tidb_goruntime::chan::bounded(1);
         exec.parallel = Some(ParallelProjection {
             finish_ch: None,
             output_ch,

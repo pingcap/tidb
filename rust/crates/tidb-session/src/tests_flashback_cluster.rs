@@ -125,7 +125,7 @@ fn flashback_close_and_reset_pd_schedule_like_go() {
     let mut session = mock_store_session();
     let session = &mut session;
     set_pd_schedule_config(&HashMap::from([("merge-schedule-limit".to_owned(), serde_json::json!(1))])).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(10));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
     let ts = get_timestamp(session);
     let _mock = mock_flashback(session, ts);
 
@@ -163,7 +163,7 @@ fn add_ddl_during_flashback_like_go() {
     let session = &mut session;
     exec(session, "use test");
     exec(session, "create table t(a int)");
-    std::thread::sleep(std::time::Duration::from_millis(10));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
     let ts = get_timestamp(session);
     let _mock = mock_flashback(session, ts);
 
@@ -193,7 +193,7 @@ fn global_variables_on_flashback_like_go() {
     let session = &mut session;
     exec(session, "use test");
     exec(session, "create table t(a int)");
-    std::thread::sleep(std::time::Duration::from_millis(10));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
     let ts = get_timestamp(session);
     let _mock = mock_flashback(session, ts);
 
@@ -260,7 +260,7 @@ fn cancel_flashback_cluster_like_go() {
     }
     let mut session = mock_store_session();
     let session = &mut session;
-    std::thread::sleep(std::time::Duration::from_millis(10));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
     let ts = get_timestamp(session);
     let _mock = mock_flashback(session, ts);
 
@@ -333,9 +333,9 @@ fn a_ddl_job_at_the_flashback_timestamp_is_refused_like_go() {
         assert_eq!(job.type_, ActionType::ACTION_ADD_COLUMN);
         let mut seen = seen.lock().unwrap();
         if seen.is_none() {
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(20));
             *seen = Some(get_timestamp(&mut domain.new_session().expect("a second session")));
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(20));
         }
     });
     exec(session, "alter table t add column b int");
@@ -1000,7 +1000,7 @@ fn require_error_contains(error: Option<String>, want: &str) {
 impl AffinityFlashbackTest {
     /// Go `flashbackAfterFn`.
     fn flashback_after_fn(&mut self, f: impl FnOnce(&mut Self)) -> Option<String> {
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
         let ts = get_timestamp(&mut self.session);
         let _safe_ts = inject_safe_ts(ts);
         f(self);
@@ -1202,7 +1202,7 @@ fn flashback_cluster_with_affinity_changes_like_go() {
     // gc_delete_range would lose that cleanup entry.
     test.exec("create database db_leftover");
     test.exec("create table db_leftover.t1(a int) affinity = 'table'");
-    std::thread::sleep(std::time::Duration::from_millis(10));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
     let leftover_ts = get_timestamp(&mut test.session);
     let safe_ts = inject_safe_ts(leftover_ts);
     test.exec("create table db_leftover.t2(a int) affinity = 'table'");
@@ -1220,7 +1220,7 @@ fn flashback_cluster_with_affinity_changes_like_go() {
 
     test.exec("create database db_leftover_part");
     test.exec("create table db_leftover_part.t1(a int) affinity = 'table'");
-    std::thread::sleep(std::time::Duration::from_millis(10));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
     let leftover_part_ts = get_timestamp(&mut test.session);
     let safe_ts = inject_safe_ts(leftover_part_ts);
     test.exec(&format!("create table db_leftover_part.tp(a int) affinity = 'partition' {PARTITIONS}"));
@@ -1260,7 +1260,7 @@ fn flashback_cluster_with_affinity_changes_like_go() {
         let db_name = format!("db_legacy_plain_{i}");
         test.exec(&format!("create database {db_name}"));
         test.exec(&format!("create table {db_name}.y(a int)"));
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
         let plain_ts = get_timestamp(&mut test.session);
         let safe_ts = inject_safe_ts(plain_ts);
         test.exec(&format!("drop database {db_name}"));
@@ -1306,7 +1306,7 @@ fn flashback_cluster_with_affinity_changes_like_go() {
         // PD (404).
         let aff_db = format!("db_legacy_aff_{i}");
         test.exec(&format!("create database {aff_db}"));
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
         let aff_ts = get_timestamp(&mut test.session);
         let safe_ts = inject_safe_ts(aff_ts);
         test.exec(&format!("create table {aff_db}.x(a int) affinity = 'table'"));
@@ -1329,7 +1329,7 @@ fn flashback_cluster_with_affinity_changes_like_go() {
             test.exec(&format!("create database {leftover_legacy_db}"));
             let mut legacy_leftover_ts = 0;
             if !pre_restore {
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
                 legacy_leftover_ts = get_timestamp(&mut test.session);
             }
             test.exec(&format!("create table {leftover_legacy_db}.t(a int) affinity = 'table'"));
@@ -1338,7 +1338,7 @@ fn flashback_cluster_with_affinity_changes_like_go() {
             test.exec(&format!("alter table {leftover_legacy_db}.t affinity = ''"));
             AffinityFlashbackTest::set(&cli.fail_delete, false);
             if pre_restore {
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
                 legacy_leftover_ts = get_timestamp(&mut test.session);
             }
             let safe_ts = inject_safe_ts(legacy_leftover_ts);
@@ -1359,7 +1359,7 @@ fn flashback_cluster_with_affinity_changes_like_go() {
             test.exec(&format!("create database {leftover_legacy_part_db}"));
             let mut legacy_part_ts = 0;
             if !pre_restore {
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
                 legacy_part_ts = get_timestamp(&mut test.session);
             }
             test.exec(&format!("create table {leftover_legacy_part_db}.tp(a int) affinity = 'partition' {PARTITIONS}"));
@@ -1370,7 +1370,7 @@ fn flashback_cluster_with_affinity_changes_like_go() {
             tidb_domain_affinity::delete_groups(&[lp1_group]).unwrap();
             test.exec(&format!("alter table {leftover_legacy_part_db}.tp drop partition p0"));
             if pre_restore {
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
                 legacy_part_ts = get_timestamp(&mut test.session);
             }
             let safe_ts = inject_safe_ts(legacy_part_ts);
@@ -1569,7 +1569,7 @@ fn flashback_cluster_with_affinity_missing_pre_drop_metadata_like_go() {
     let mut test = new_affinity_flashback_test();
     test.exec("create database db_missing_meta");
     test.exec("create table db_missing_meta.x(a int) affinity = 'table'");
-    std::thread::sleep(std::time::Duration::from_millis(10));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
     let ts = get_timestamp(&mut test.session);
     let _safe_ts = inject_safe_ts(ts);
     test.exec("drop database db_missing_meta");
@@ -1624,9 +1624,9 @@ fn flashback_cluster_with_affinity_expired_gc_safe_point_drop_like_go() {
     // Advance the safe point past the drop job, then take flashbackTS after
     // it while the delete-range row is still pending, then simulate GC
     // completing it.
-    std::thread::sleep(std::time::Duration::from_millis(20));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(20));
     set_gc_safe_point(&mut test.session, chrono::Local::now());
-    std::thread::sleep(std::time::Duration::from_millis(20));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(20));
     let ts = get_timestamp(&mut test.session);
     let _safe_ts = inject_safe_ts(ts);
 

@@ -149,7 +149,7 @@ fn test_issue_20692() {
     });
     rows(&mut tk1, "commit;");
     let mut tk2 = insert.join().expect("tk2's insert");
-    let (stop2_tx, stop2) = std::sync::mpsc::channel();
+    let (stop2_tx, stop2) = tidb_goruntime::chan::unbounded();
     let update = std::thread::spawn(move || {
         rows(&mut tk3, "update t set id = 10, v = 20, vv = 30, vvv = 40 where id = 1 and v = 2 and vv = 3;");
         stop2_tx.send(()).unwrap();

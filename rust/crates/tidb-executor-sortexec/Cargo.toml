@@ -21,7 +21,6 @@ tidb-spill-storage = { path = "../tidb-spill-storage" }
 tidb-sqlkiller = { path = "../tidb-sqlkiller" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-driver-error = { path = "../tidb-driver-error" }
-crossbeam-channel = "0.5"
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-go-rand = { path = "../tidb-go-rand" }
 tidb-ast = { path = "../tidb-ast" }

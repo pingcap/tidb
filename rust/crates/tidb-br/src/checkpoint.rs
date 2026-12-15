@@ -30,7 +30,8 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
-use crossbeam_channel::{bounded, select, Receiver, Sender};
+use tidb_goruntime::chan::{bounded, Receiver, Sender};
+use tidb_goruntime::select;
 use sha2::{Digest, Sha256};
 use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
@@ -275,9 +276,9 @@ where
 /// Go `dispatcherTicker`: no ticks for a non-positive duration.
 fn dispatcher_ticker(d: Duration) -> Receiver<std::time::Instant> {
     if d > Duration::ZERO {
-        crossbeam_channel::tick(d)
+        tidb_goruntime::chan::tick(d)
     } else {
-        crossbeam_channel::never()
+        tidb_goruntime::chan::never()
     }
 }
 
@@ -349,8 +350,8 @@ where
                     let cctx = cctx.clone();
                     std::thread::spawn(move || flush_loop(&cctx, &state, &flush_rx, &ferr_tx, retry))
                 };
-                let flush_tick = crossbeam_channel::tick(flush);
-                let checksum_tick = crossbeam_channel::tick(checksum);
+                let flush_tick = tidb_goruntime::chan::tick(flush);
+                let checksum_tick = tidb_goruntime::chan::tick(checksum);
                 let lock_tick = dispatcher_ticker(lock);
                 let send = |msg: FlushMsg<K, V>| -> Result<()> {
                     select! {
@@ -543,7 +544,7 @@ fn flush_loop<K, V>(
 {
     let mut incomplete_metas: Vec<HashMap<K, RangeGroup<K, V>>> = Vec::new();
     let mut incomplete_checksums: Vec<Vec<ChecksumItem>> = Vec::new();
-    let retry_tick = crossbeam_channel::tick(retry);
+    let retry_tick = tidb_goruntime::chan::tick(retry);
     loop {
         select! {
             recv(ctx.done()) -> _ => {
@@ -793,7 +794,7 @@ pub fn remove_checkpoint_data(ctx: &Context, s: &Storage, sub_dir: &str) -> Resu
     let failed = std::sync::atomic::AtomicI64::new(0);
     let queue = Mutex::new(names);
     let first_err: Mutex<Option<errors::Error>> = Mutex::new(None);
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(|| loop {
                 if first_err.lock().unwrap().is_some() {
@@ -981,7 +982,7 @@ impl ExternalCheckpointStorage {
             self.check_lock_file(ctx, p)?;
         }
         self.flush_lock(ctx, p)?;
-        std::thread::sleep(Duration::from_secs(3));
+        tidb_goruntime::proc::sleep(Duration::from_secs(3));
         self.check_lock_file(ctx, p)
     }
 }

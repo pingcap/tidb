@@ -299,7 +299,7 @@ mod tests {
     }
     /// Go `TestStoreWriteLimiter rate assertions`.
     fn check_store_rates(limiter: &StoreWriteLimiter, limit: usize) {
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             for store in 0..10 {
                 scope.spawn(move || {
                     let (ctx, _cancel) =

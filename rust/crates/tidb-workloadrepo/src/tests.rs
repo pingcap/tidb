@@ -288,7 +288,7 @@ const GO_EVENTUALLY: Duration = Duration::from_secs(60);
 fn eventually(tick: Duration, mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + GO_EVENTUALLY;
     loop {
-        std::thread::sleep(tick);
+        tidb_goruntime::proc::sleep(tick);
         if condition() {
             return;
         }
@@ -305,7 +305,7 @@ fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) {
         if predicate() {
             return;
         }
-        std::thread::sleep(Duration::from_millis(20));
+        tidb_goruntime::proc::sleep(Duration::from_millis(20));
     }
     assert!(
         predicate(),
@@ -397,7 +397,7 @@ fn test_race_to_create_tables_worker() {
     let first = test_worker("worker1", &cluster, Arc::clone(&store), pool.clone());
     let second = test_worker("worker2", &cluster, store, pool.clone());
     let now = Local::now();
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         scope.spawn(|| first.create_all_tables(now).unwrap());
         scope.spawn(|| second.create_all_tables(now).unwrap());
     });
@@ -906,7 +906,7 @@ fn test_stopping_and_restarting_worker() {
         let database = pool.database.lock().unwrap();
         (database.captures.len(), database.max_snap_id)
     };
-    std::thread::sleep(Duration::from_millis(1_200));
+    tidb_goruntime::proc::sleep(Duration::from_millis(1_200));
     {
         let database = pool.database.lock().unwrap();
         assert_eq!((database.captures.len(), database.max_snap_id), stopped);

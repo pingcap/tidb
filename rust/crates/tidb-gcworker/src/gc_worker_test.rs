@@ -1272,7 +1272,7 @@ fn test_gc_with_pending_txn() {
     // Go's SQL writes since the begin take milliseconds, which puts the
     // job's millisecond-truncated safe point (oracle now - life time) past
     // the txn's start ts. The in-memory session takes none; wait one.
-    std::thread::sleep(Duration::from_millis(2));
+    tidb_goruntime::proc::sleep(Duration::from_millis(2));
 
     // Trigger the tick let the gc job start.
     s.leader_tick_and_wait();
@@ -1691,7 +1691,7 @@ fn test_resolve_locks_near_txn_safe_point() {
     s.job().resolve_locks(txn_safe_point, 1).unwrap();
 
     // Prevent amending lock behavior by making new write to the keys.
-    let (results_tx, results_rx) = std::sync::mpsc::channel();
+    let (results_tx, results_rx) = tidb_goruntime::chan::unbounded();
     for i in 0..3 {
         let store = (**s.tikv.store()).clone();
         let results_tx = results_tx.clone();
@@ -2304,7 +2304,7 @@ fn test_start_with_run_gc_job_failures() {
     for _ in 0..3 {
         done.send(Err(GcError::new("mock error"))).unwrap();
     }
-    std::thread::sleep(Duration::from_millis(100));
+    tidb_goruntime::proc::sleep(Duration::from_millis(100));
     handle.close();
     drop(handle);
 }

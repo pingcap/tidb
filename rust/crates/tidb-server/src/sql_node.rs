@@ -19,7 +19,8 @@ use tidb_worker_stack::SQL_WORKER_STACK_BYTES;
 use std::fmt;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
+use tidb_goruntime::chan as mpsc;
 use tidb_goruntime::sync::Mutex;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -111,7 +112,7 @@ impl ShutdownHandle {
                     tidb_log::Value::Duration(i64::try_from(wait_time.as_nanos()).unwrap_or(i64::MAX)),
                 )],
             );
-            std::thread::sleep(wait_time);
+            tidb_goruntime::proc::sleep(wait_time);
         }
         self.requested.store(true, Ordering::Release);
         self.waker.wake();
@@ -623,7 +624,7 @@ struct ServerMemoryLimitRunner {
 
 impl ServerMemoryLimitRunner {
     fn start(manager: Arc<dyn tidb_sessmgr::processinfo::SessionManager>) -> Self {
-        let (exit, receiver) = mpsc::channel();
+        let (exit, receiver) = mpsc::unbounded();
         let mut handle = tidb_servermemorylimit::new_server_memory_limit_handle(receiver);
         handle.set_session_manager(manager);
         let thread = std::thread::spawn(move || handle.run());
@@ -644,13 +645,13 @@ impl Drop for ServerMemoryLimitRunner {
 }
 
 struct MemoryUsageAlarmRunner {
-    exit: crossbeam_channel::Sender<()>,
+    exit: tidb_goruntime::chan::Sender<()>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl MemoryUsageAlarmRunner {
     fn start(manager: Arc<dyn tidb_sessmgr::processinfo::SessionManager>) -> Self {
-        let (exit, receiver) = crossbeam_channel::unbounded();
+        let (exit, receiver) = tidb_goruntime::chan::unbounded();
         let handle = tidb_memoryusagealarm::Handle::new(
             receiver,
             Arc::new(tidb_memoryusagealarm::TiDBConfigProvider),
@@ -883,7 +884,7 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
         });
         // Go `go s.onConn(clientConn)`: one goroutine per accepted
         // connection, nothing pre-spawned.
-        let (terminal_channel, terminal_workers) = mpsc::channel();
+        let (terminal_channel, terminal_workers) = mpsc::unbounded();
         let terminal_sender = TerminalSender {
             sender: terminal_channel,
             waker: self.shutdown.waker.clone(),
@@ -1095,7 +1096,7 @@ impl Acceptors {
         socket: Option<&SocketListener>,
     ) -> Result<(Self, mpsc::Receiver<Accepted>), SqlNodeError> {
         let stop = Arc::new(AtomicBool::new(false));
-        let (sender, incoming) = mpsc::channel::<Accepted>();
+        let (sender, incoming) = mpsc::unbounded::<Accepted>();
         let mut threads = Vec::new();
         let tcp = listener.try_clone().map_err(SqlNodeError::Listener)?;
         threads.push(Self::spawn(&stop, &sender, move || {
@@ -1315,7 +1316,7 @@ fn drain_workers(
                 logger.info("all sessions quit in drain wait time", &[]);
                 break;
             }
-            _ if Instant::now() < deadline => std::thread::sleep(ACCEPT_POLL_INTERVAL),
+            _ if Instant::now() < deadline => tidb_goruntime::proc::sleep(ACCEPT_POLL_INTERVAL),
             _ => {
                 logger.info("timeout waiting all sessions quit", &[]);
                 break;
@@ -1573,7 +1574,7 @@ mod tests {
     fn uptime_counts_from_the_server_infos_start_timestamp() {
         let uptime_start = tidb_session::domain::real_tikv_node::server_start_unix_timestamp();
         // A server info built a second later still carries the process start.
-        std::thread::sleep(std::time::Duration::from_millis(1100));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1100));
         let info = tidb_session::domain::serverinfo_etcd::get_server_info(&test_config());
         assert_eq!(info.static_info.start_timestamp, uptime_start);
     }
@@ -1666,7 +1667,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         while tracker.active() != 1 {
             assert!(Instant::now() < deadline, "first worker did not start");
-            std::thread::sleep(Duration::from_millis(1));
+            tidb_goruntime::proc::sleep(Duration::from_millis(1));
         }
         let failed_setup_client = TcpStream::connect(address).unwrap();
         server.join().unwrap().unwrap();
@@ -1708,8 +1709,8 @@ mod tests {
 
     #[test]
     fn worker_panic_surfaces_through_terminal_poll_and_stops_admission() {
-        let (_available_tx, _available_rx) = mpsc::sync_channel::<usize>(1);
-        let (terminal_tx, terminal_rx) = mpsc::channel();
+        let (_available_tx, _available_rx) = mpsc::bounded::<usize>(1);
+        let (terminal_tx, terminal_rx) = mpsc::unbounded();
         let worker = std::thread::spawn(move || {
             let _terminal = WorkerTerminalGuard::new(3, terminal_tx.into());
             panic!("injected pre-availability worker panic");
@@ -1721,7 +1722,7 @@ mod tests {
         let surfaced = loop {
             match poll_terminal(&terminal_rx) {
                 Err(error @ SqlNodeError::WorkerTerminated { .. }) => break error,
-                _ if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+                _ if Instant::now() < deadline => tidb_goruntime::proc::sleep(Duration::from_millis(5)),
                 _ => panic!("the panicked worker never surfaced through the terminal poll"),
             }
         };
@@ -1735,7 +1736,7 @@ mod tests {
         // A connection goroutine whose client simply disconnected reports
         // `Returned`; that is normal goroutine completion and must not stop
         // admission.
-        let (returned_tx, returned_rx) = mpsc::channel();
+        let (returned_tx, returned_rx) = mpsc::unbounded();
         returned_tx
             .send(WorkerTerminal {
                 index: 4,
@@ -1765,7 +1766,7 @@ mod tests {
                 cancellation.clone(),
             );
         let registration = ActiveSocketRegistration::new(connection_key, Arc::clone(&sockets));
-        let (terminal_tx, terminal_rx) = mpsc::channel();
+        let (terminal_tx, terminal_rx) = mpsc::unbounded();
         let worker = tidb_goruntime::proc::spawn(1 << 20, move || {
             let _terminal = WorkerTerminalGuard::new(2, terminal_tx.into());
             let _work = ConnectionWork {
@@ -1833,7 +1834,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !SERVER_HEALTH.load(Ordering::Acquire) {
             assert!(Instant::now() < deadline, "server should be healthy");
-            std::thread::sleep(Duration::from_millis(5));
+            tidb_goruntime::proc::sleep(Duration::from_millis(5));
         }
         shutdown.shutdown();
         server.join().unwrap().unwrap();
@@ -1918,7 +1919,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         while !server.is_finished() {
             assert!(Instant::now() < deadline, "shutdown did not stop admission");
-            std::thread::sleep(Duration::from_millis(5));
+            tidb_goruntime::proc::sleep(Duration::from_millis(5));
         }
         server.join().unwrap();
         assert_eq!(tracker.accepted(), 0);
@@ -1940,7 +1941,7 @@ mod tests {
                 cancellation.clone(),
             );
         let registration = ActiveSocketRegistration::new(connection_key, Arc::clone(&sockets));
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::unbounded();
         sender
             .send(ConnectionWork {
                 stream: server.into(),

@@ -149,7 +149,7 @@ pub trait DdlSessionPool: Send + Sync {
     /// bound.
     fn ddl_event_ch(
         &self,
-    ) -> Option<crossbeam_channel::Sender<tidb_ddl_notifier::SchemaChangeEvent>> {
+    ) -> Option<tidb_goruntime::chan::Sender<tidb_ddl_notifier::SchemaChangeEvent>> {
         None
     }
 

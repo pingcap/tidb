@@ -46,7 +46,7 @@ fn test_ddl_scheduling() {
     let sessions = Mutex::new(Some((0..ddl_jobs.len()).map(|_| tk.new_tk()).collect::<Vec<_>>()));
     let counter = Mutex::new(tk.new_tk());
     let runs = Arc::new(Mutex::new(Vec::new()));
-    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+    let (done_tx, done_rx) = tidb_goruntime::chan::bounded(1);
     let done_tx = Mutex::new(Some(done_tx));
     let submitted = runs.clone();
     let _load = tidb_failpoint::enable_call_for_test(
@@ -63,7 +63,7 @@ fn test_ddl_scheduling() {
                     let _ = tk.exec(job);
                 }));
                 loop {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
                     let jobs = counter.lock().unwrap().must_query("select count(*) from mysql.tidb_ddl_job");
                     if jobs.rows()[0][0] == (i + 1).to_string() {
                         break;

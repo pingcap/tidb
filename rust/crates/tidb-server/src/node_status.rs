@@ -962,7 +962,7 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         while job_state().as_deref() != Some("paused") {
             assert!(std::time::Instant::now() < deadline, "the job is not paused: {:?}", job_state());
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(50));
         }
         assert!(!ddl.is_finished());
 
@@ -1482,7 +1482,7 @@ mod tests {
         prewrite(b"x_gc_old", ts());
         let safe_point = ts();
         prewrite(b"x_gc_new", ts());
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(20));
         assert_eq!(locks(), [b"x_gc_new".to_vec(), b"x_gc_old".to_vec()]);
         let deps = tidb_gcworker::node::gc_worker_deps(&stack.factory, stack.opener.store(), Arc::new(stack.opener.clone()));
         assert_eq!(deps.store.keyspace_meta().as_ref(), stack.opener.store().store().keyspace_meta());

@@ -1031,7 +1031,7 @@ fn collect_result(
     let [own, parent] = ctx.done();
     let background = tidb_gocontext::Context::background();
     loop {
-        crossbeam_channel::select! {
+        tidb_goruntime::select! {
             recv(own) -> _ => return Err(OperatorError::canceled()),
             recv(parent) -> _ => return Err(OperatorError::canceled()),
             recv(receiver) -> result => {
@@ -1457,7 +1457,7 @@ fn collect_temp_index_result(
     let receiver = source.receiver();
     let [own, parent] = ctx.done();
     loop {
-        crossbeam_channel::select! {
+        tidb_goruntime::select! {
             recv(own) -> _ => return Err(ctx.err().unwrap_or_else(OperatorError::canceled)),
             recv(parent) -> _ => return Err(ctx.err().unwrap_or_else(OperatorError::canceled)),
             recv(receiver) -> result => {

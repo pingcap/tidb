@@ -19,7 +19,8 @@
 use super::native::{ApplyRuntimeSink, ApplyRuntimeSnapshot, InnerRows};
 use crate::{ExecError, Executor, ExecutorMeta, StatementMemory, StmtContext};
 use tidb_goruntime::goroutine::GiveBack;
-use crossbeam_channel::{bounded, select_biased, Receiver, Sender, TryRecvError};
+use tidb_goruntime::chan::{bounded, Receiver, Sender, TryRecvError};
+use tidb_goruntime::select_biased;
 use std::collections::BTreeMap;
 use std::sync::{atomic::{AtomicU64, Ordering}, Arc};
 use tidb_goruntime::sync::{Mutex, MutexGuard};
@@ -399,7 +400,7 @@ impl Workers {
         if let Some(ms) = tidb_failpoint::eval(name).and_then(|value| value.as_int()) {
             select_biased! {
                 recv(self.exit) -> _ => return Ok(false),
-                recv(crossbeam_channel::after(std::time::Duration::from_millis(ms.max(0) as u64))) -> _ => {}
+                recv(tidb_goruntime::chan::after(std::time::Duration::from_millis(ms.max(0) as u64))) -> _ => {}
             }
         }
         self.memory.check().map_err(ExecError::from)?;
@@ -851,7 +852,7 @@ impl Executor for ParallelNestedLoopApplyExec {
                     recv(killed) -> _ => {
                         self.memory.check().map_err(ExecError::from)?;
                         // A reset event stays ready; wait on the results alone.
-                        killed = crossbeam_channel::never();
+                        killed = tidb_goruntime::chan::never();
                     },
                 }
             }

@@ -7,7 +7,8 @@
 
 use std::sync::OnceLock;
 
-use crossbeam_channel::{Receiver, Sender, bounded, select_biased};
+use tidb_goruntime::chan::{Receiver, Sender, bounded};
+use tidb_goruntime::select_biased;
 use tidb_datatype::Datum;
 use tidb_gocontext::Context;
 use tidb_lightning_backend::EngineWriter;
@@ -302,7 +303,7 @@ impl<'a> ChunkProcessor<'a> {
             let _ = first_error.set(error);
             cancel.cancel();
         };
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             let deliver_ctx = &eg_ctx;
             let record_error = &record_error;
             scope.spawn(move || {

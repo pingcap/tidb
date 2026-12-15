@@ -64,7 +64,7 @@ fn with_cache(enable_quota: bool, operation: impl FnOnce(&Arc<StatsCacheImpl>)) 
 fn benchmark_update(name: &str, enable_quota: bool) {
     with_cache(enable_quota, |cache| {
         let started = Instant::now();
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             for id in 0..OPERATIONS as i64 {
                 let cache = Arc::clone(cache);
                 scope.spawn(move || {
@@ -82,7 +82,7 @@ fn benchmark_update(name: &str, enable_quota: bool) {
 fn benchmark_put_get(name: &str, enable_quota: bool) {
     with_cache(enable_quota, |cache| {
         let started = Instant::now();
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             for id in 0..OPERATIONS as i64 {
                 let writer = Arc::clone(cache);
                 scope.spawn(move || {
@@ -111,7 +111,7 @@ fn benchmark_get(name: &str, enable_quota: bool) {
         }
         cache.wait_for_async_updates();
         let started = Instant::now();
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             for id in 0..OPERATIONS as i64 {
                 let cache = Arc::clone(cache);
                 scope.spawn(move || {

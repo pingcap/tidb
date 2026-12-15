@@ -18,7 +18,7 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-use std::sync::mpsc::Receiver;
+use tidb_goruntime::chan::Receiver;
 
 /// Discards every value received from `channel` and returns after the channel
 /// disconnects.

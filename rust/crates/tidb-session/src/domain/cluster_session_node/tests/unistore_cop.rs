@@ -261,7 +261,7 @@ fn a_ddl_step_announces_its_version_to_the_reload_loop() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while stack._reloader.stats().nudged == before {
         assert!(std::time::Instant::now() < deadline, "no schema version was announced to the reload loop");
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(5));
     }
 }
 
@@ -830,7 +830,7 @@ fn drain_stats_ddl_events_with_notifier(
             notifier.stop();
             panic!("DDL notifier did not commit pending statistics events: {pending:?}");
         }
-        std::thread::sleep(Duration::from_millis(10));
+        tidb_goruntime::proc::sleep(Duration::from_millis(10));
     }
 }
 
@@ -1176,7 +1176,7 @@ fn independent_unistore_stores_can_both_own_statistics() {
     while !(first_owner.is_owner() && second_owner.is_owner())
         && std::time::Instant::now() < deadline
     {
-        std::thread::sleep(Duration::from_millis(10));
+        tidb_goruntime::proc::sleep(Duration::from_millis(10));
     }
     let ownership = (first_owner.is_owner(), second_owner.is_owner());
     first_owner.campaign_cancel();
@@ -1474,7 +1474,7 @@ fn runaway_processed_keys_rule_kills_then_quarantines() {
             break;
         }
         assert!(std::time::Instant::now() < deadline, "the quarantine record was never flushed");
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(50));
     }
 }
 
@@ -2222,7 +2222,7 @@ fn a_retried_range_dml_recomputes_at_the_advanced_for_update_ts() {
         "UPDATE test.retry_range SET v = v + 1 WHERE v > 0",
     );
 
-    let second = std::thread::scope(|scope| {
+    let second = tidb_goruntime::thread::scope(|scope| {
         let contender = scope.spawn(|| {
             let mut second = factory
                 .open_session(session_context(87))
@@ -2245,7 +2245,7 @@ fn a_retried_range_dml_recomputes_at_the_advanced_for_update_ts() {
                 .control_transaction("COMMIT")
                 .expect("commit");
         });
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(200));
         first
             .node_conn()
             .control_transaction("COMMIT")
@@ -2344,8 +2344,8 @@ fn locking_range_reselects_with_protocol(
     };
     assert_eq!(flatten(query_rows(&mut first)), before);
 
-    let (started_tx, started_rx) = std::sync::mpsc::channel();
-    let result = std::thread::scope(|scope| {
+    let (started_tx, started_rx) = tidb_goruntime::chan::unbounded();
+    let result = tidb_goruntime::thread::scope(|scope| {
         let contender = scope.spawn(|| {
             let mut second = factory
                 .open_session(session_context(111))
@@ -2363,7 +2363,7 @@ fn locking_range_reselects_with_protocol(
             result
         });
         started_rx.recv().expect("contender began");
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(200));
         rows(
             &mut first,
             "DELETE FROM test.lock_range WHERE w=1 AND d=1 AND id=1",
@@ -2637,7 +2637,7 @@ fn timestamp_entrypoints_batch_one_shot_and_external_share_history() {
     rows(&mut session, "USE ts_entry");
     rows(&mut session, "CREATE TABLE t (id INT PRIMARY KEY, v INT)");
     rows(&mut session, "INSERT INTO t VALUES (1,10)");
-    std::thread::sleep(Duration::from_millis(5));
+    tidb_goruntime::proc::sleep(Duration::from_millis(5));
     session.node_conn().control_transaction("BEGIN").unwrap();
     rows(&mut session, "SELECT * FROM t");
     let ts: u64 = displayed(rows(&mut session, "SELECT @@tidb_current_ts"))[0][0]
@@ -2649,7 +2649,7 @@ fn timestamp_entrypoints_batch_one_shot_and_external_share_history() {
         &format!("SELECT FROM_UNIXTIME({:.3})", (ts >> 18) as f64 / 1000.0),
     ))[0][0]
         .clone();
-    std::thread::sleep(Duration::from_millis(5));
+    tidb_goruntime::proc::sleep(Duration::from_millis(5));
     rows(&mut session, "UPDATE t SET v=20");
     rows(&mut session, "ALTER TABLE t ADD COLUMN extra INT DEFAULT 7");
     let set = format!("SET tx_read_ts='{stamp}'");
@@ -5196,7 +5196,7 @@ fn delete_ranges_are_recorded_and_worked_off_like_go() {
             started.elapsed() < std::time::Duration::from_secs(30),
             "emulator stuck"
         );
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(50));
     }
     let done: Vec<String> = displayed(rows(
         &mut session,
@@ -6536,7 +6536,7 @@ fn the_sysvar_reload_reads_a_peers_row_through_the_domains_sessions_as_go() {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while stack._sysvar_reloader.stats().reloads == reloads {
         assert!(std::time::Instant::now() < deadline, "the sysvar reload did not run");
-        std::thread::sleep(Duration::from_millis(10));
+        tidb_goruntime::proc::sleep(Duration::from_millis(10));
     }
     assert_eq!(
         displayed(rows(&mut session, "SELECT @@global.tidb_mem_quota_query")),
@@ -6573,7 +6573,7 @@ fn boost_ttl_job_schedule_for_test() -> Vec<tidb_failpoint::Guard> {
 fn wait_ttl_job_finished(session: &mut Session, table_id: i64) {
     let start = std::time::Instant::now();
     while start.elapsed() < std::time::Duration::from_secs(60) {
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
         let status = displayed(rows(
             session,
             &format!(
@@ -7255,7 +7255,7 @@ fn statement_context_answers_executor_session_vars() {
     use tidb_exprctx::Columns as _;
     let (stack, _users) = cop_backed_stack();
     let mut tk = stack.factory.open_session(session_context(90)).expect("session opens");
-    let read = |tk: &Session, name: &str| tk.statement_context_of(false, false, true).sysvar(None, name);
+    let read = |tk: &Session, name: &str| tk.statement_context_of(false, false, true, true).sysvar(None, name);
     assert_eq!(read(&tk, "tiflash_fine_grained_shuffle_batch_size"), Some(Datum::UInt(8192)));
     assert_eq!(read(&tk, "tidb_enable_parallel_hashagg_spill"), Some(Datum::Int(1)));
     assert_eq!(read(&tk, "tidb_track_aggregate_memory_usage"), Some(Datum::Int(1)));
@@ -7269,7 +7269,7 @@ fn statement_context_answers_executor_session_vars() {
     assert_eq!(read(&tk, "tidb_slow_query_file"), Some(Datum::Bytes(b"other-slow.log".to_vec())));
     assert_eq!(
         read(&tk, "tidb_slow_query_file"),
-        tk.statement_context_of(true, false, false).sysvar(None, "tidb_slow_query_file")
+        tk.statement_context_of(true, false, false, true).sysvar(None, "tidb_slow_query_file")
     );
 }
 

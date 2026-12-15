@@ -778,7 +778,7 @@ pub(super) fn on_add_table_partition(
         SchemaState::REPLICA_ONLY => {
             #[cfg(feature = "failpoints")]
             tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/sleepBeforeReplicaOnly", |val| {
-                std::thread::sleep(std::time::Duration::from_secs(u64::try_from(val.int()).unwrap_or(0)));
+                tidb_goruntime::proc::sleep(std::time::Duration::from_secs(u64::try_from(val.int()).unwrap_or(0)));
             });
             // A multi-keyspace node neither reads the new partitions'
             // replication from PD nor writes their progress into the
@@ -810,7 +810,7 @@ pub(super) fn on_add_table_partition(
                     if need_retry {
                         // The new added partition hasn't been replicated.
                         // Do nothing to the job this time, wait next worker round.
-                        std::thread::sleep(TIFLASH_CHECK_TIDB_HTTP_API_HALF_INTERVAL);
+                        tidb_goruntime::proc::sleep(TIFLASH_CHECK_TIDB_HTTP_API_HALF_INTERVAL);
                         // Set the error here which will lead this job exit when it's retry times beyond the limitation.
                         return Err(DdlPlanError::plain_refusal(
                             "[ddl] add partition wait for tiflash replica to complete",

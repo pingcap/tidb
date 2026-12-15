@@ -304,16 +304,10 @@ fn auto_analyze_fills_missing_partition_statistics_like_go() {
         &mut session,
         &format!("INSERT INTO missing_partition_stats VALUES {values}"),
     );
-    let reloads = stack._stats_reloader.stats().reloads;
     rows(&mut session, "FLUSH STATS_DELTA *.*");
-    let reload_deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while stack._stats_reloader.stats().reloads == reloads {
-        assert!(
-            std::time::Instant::now() < reload_deadline,
-            "statistics update did not run after FLUSH STATS_DELTA"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    // Go `h.Cache().Update`: a reload pass that read before the flush
+    // would leave the cache without the flushed counts.
+    session.update_stats_cache().expect("statsHandle.Update");
     rows(
         &mut session,
         "ANALYZE TABLE missing_partition_stats PARTITION p1",
@@ -1236,7 +1230,7 @@ fn stats_gc_matches_go_partition_phases() {
     );
 
     rows(&mut session, "DROP TABLE stats_gc_partition");
-    std::thread::sleep(Duration::from_millis(2));
+    tidb_goruntime::proc::sleep(Duration::from_millis(2));
     stack
         .factory
         .gc_stats(Duration::ZERO, Duration::ZERO)
@@ -1253,7 +1247,7 @@ fn stats_gc_matches_go_partition_phases() {
         vec![vec!["0".to_owned()]]
     );
 
-    std::thread::sleep(Duration::from_millis(2));
+    tidb_goruntime::proc::sleep(Duration::from_millis(2));
     stack
         .factory
         .gc_stats(Duration::ZERO, Duration::ZERO)
@@ -1429,16 +1423,10 @@ fn partition_global_stats_health_matches_go() {
         );
     };
     let flush_and_update = |session: &mut _| {
-        let reloads = stack._stats_reloader.stats().reloads;
         rows(session, "FLUSH STATS_DELTA *.*");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while stack._stats_reloader.stats().reloads == reloads {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "statistics update did not run after FLUSH STATS_DELTA"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        // Go `h.Cache().Update`: a reload pass that read before the flush
+        // would leave the cache without the flushed counts.
+        session.update_stats_cache().expect("statsHandle.Update");
     };
 
     rows(&mut session, "ANALYZE TABLE global_health");
@@ -1802,16 +1790,10 @@ fn partition_scoped_analyze_refreshes_global_count_and_modify_count() {
     // Go DDL tests handle the subscriber event before inspecting stats;
     // SHOW reads the cache, so also perform the equivalent of h.Update.
     drain_stats_ddl_events(&stack.factory, &mut session);
-    let reloads = stack._stats_reloader.stats().reloads;
     rows(&mut session, "FLUSH STATS_DELTA *.*");
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while stack._stats_reloader.stats().reloads == reloads {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "statistics cache did not refresh after dropping p2"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    // Go `h.Cache().Update`: a reload pass that read before the flush
+    // would leave the cache without the flushed counts.
+    session.update_stats_cache().expect("statsHandle.Update");
     assert_eq!(global_meta(&mut session)[5], "7");
     rows(&mut session, "ANALYZE TABLE global_stats_version");
     let meta = global_meta(&mut session);
@@ -1880,16 +1862,10 @@ fn truncate_partitions_refreshes_global_stats_meta_like_go() {
     drain_stats_ddl_events(&stack.factory, &mut session);
     // Go calls h.Update after handling the DDL event before reading SHOW's
     // cached statistics. Trigger and await the corresponding cache refresh.
-    let reloads = stack._stats_reloader.stats().reloads;
     rows(&mut session, "FLUSH STATS_DELTA *.*");
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while stack._stats_reloader.stats().reloads == reloads {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "statistics cache did not refresh"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    // Go `h.Cache().Update`: a reload pass that read before the flush
+    // would leave the cache without the flushed counts.
+    session.update_stats_cache().expect("statsHandle.Update");
     assert_eq!(global_count(&mut session), "11");
 
     rows(&mut session, "ANALYZE TABLE global_stats_truncate");

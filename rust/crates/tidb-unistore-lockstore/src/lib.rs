@@ -842,7 +842,7 @@ mod tests {
         check_mem_store(&ls, prefix, "", n);
         delete_mem_store(&mut ls, prefix, n);
         assert_eq!(ls.block_count(), num_blocks);
-        std::thread::sleep(REUSE_SAFE_DURATION);
+        tidb_goruntime::proc::sleep(REUSE_SAFE_DURATION);
         insert_mem_store(&mut ls, prefix, "", n);
         // Because the height is random, we insert again, the block number may
         // be different.

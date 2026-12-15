@@ -18,7 +18,7 @@
 
 use std::sync::Arc;
 
-use crossbeam_channel::{Receiver, RecvTimeoutError};
+use tidb_goruntime::chan::{Receiver, RecvTimeoutError};
 use tidb_gocontext::{CancelFunc, Context as GoContext};
 
 use tidb_timeutil::TimeZone;

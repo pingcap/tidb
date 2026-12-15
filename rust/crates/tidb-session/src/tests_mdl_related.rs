@@ -103,3 +103,50 @@ fn view_body_tables_are_locked_as_the_planner_resolves_them() {
     assert_eq!(locked, [view, base]);
     assert_eq!(*sink.unresolved.lock().unwrap(), 0);
 }
+
+/// Go `planCachePreprocess` step 3 locks the `PlanCacheStmt.dbName` /
+/// `tblName` tables on every EXECUTE and preprocesses the statement again
+/// only when the schema version moved (step 4). The kept names lock the
+/// table on each EXECUTE inside a transaction, and a DDL refreshes them.
+#[test]
+fn an_execute_in_a_transaction_locks_the_tables_prepare_named() {
+    let sink = Arc::new(RecordingMdlSink::default());
+    let mut session = Session::new();
+    session.set_mdl_related_table_sink(sink.clone());
+    session.run("CREATE TABLE kept_for_mdl (id INT PRIMARY KEY, v INT)").unwrap();
+    session.run("PREPARE s FROM 'SELECT v FROM kept_for_mdl WHERE id = ?'").unwrap();
+    session.run("SET @id = 1").unwrap();
+    let schema_version = |session: &Session| session.lock_catalog().unwrap().schema_version();
+    let kept = |session: &Session, version: u64| {
+        session.prepared_statements.get("s").unwrap().table_names.get(version)
+    };
+
+    let locked = |session: &mut Session| {
+        sink.tables.lock().unwrap().clear();
+        session.run("EXECUTE s USING @id").unwrap();
+        sink.tables.lock().unwrap().clone()
+    };
+    session.run("BEGIN").unwrap();
+    let first = locked(&mut session);
+    assert!(!first.is_empty());
+    assert_eq!(locked(&mut session), first, "each EXECUTE locks the same tables");
+    let before = schema_version(&session);
+    assert_eq!(
+        kept(&session, before).as_deref(),
+        Some(&[("test".to_owned(), "kept_for_mdl".to_owned())][..])
+    );
+    session.run("COMMIT").unwrap();
+
+    session.run("ALTER TABLE kept_for_mdl ADD COLUMN w INT").unwrap();
+    let after = schema_version(&session);
+    assert_ne!(before, after);
+    session.run("BEGIN").unwrap();
+    let refreshed = locked(&mut session);
+    assert_eq!(refreshed.len(), first.len());
+    assert!(
+        refreshed.iter().zip(&first).all(|(now, then)| now.0 == then.0 && now.1 > then.1),
+        "the altered table is locked at its new version: {refreshed:?} after {first:?}"
+    );
+    assert!(kept(&session, after).is_some(), "the new schema version preprocesses again");
+    session.run("COMMIT").unwrap();
+}

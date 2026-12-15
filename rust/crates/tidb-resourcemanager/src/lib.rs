@@ -61,7 +61,7 @@ struct Lifecycle {
 }
 
 struct ManagedThread {
-    stop: Option<crossbeam_channel::Sender<()>>,
+    stop: Option<tidb_goruntime::chan::Sender<()>>,
     thread: JoinHandle<()>,
 }
 
@@ -93,13 +93,13 @@ impl ResourceManager {
         let cpu_start = std::thread::spawn(move || cpu_observer.start());
         let pool_map = Arc::clone(&self.pool_map);
         let schedulers = Arc::clone(&self.schedulers);
-        let (stop, receiver) = crossbeam_channel::bounded(1);
+        let (stop, receiver) = tidb_goruntime::chan::bounded(1);
         let keepalive = stop.clone();
-        let ticker = crossbeam_channel::tick(Duration::from_millis(100));
+        let ticker = tidb_goruntime::chan::tick(Duration::from_millis(100));
         let thread = std::thread::spawn(move || {
             let _keepalive = keepalive;
             loop {
-                crossbeam_channel::select! {
+                tidb_goruntime::select! {
                     recv(receiver) -> _ => return,
                     recv(ticker) -> _ => schedule(&pool_map, &schedulers),
                 }

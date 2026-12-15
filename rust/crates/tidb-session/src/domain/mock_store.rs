@@ -424,7 +424,7 @@ impl NodeConn {
     }
 
     /// The channel a test build's DDL sends each schema change event to.
-    pub(crate) fn stats_ddl_event_ch(&self) -> crossbeam_channel::Receiver<tidb_ddl_notifier::SchemaChangeEvent> {
+    pub(crate) fn stats_ddl_event_ch(&self) -> tidb_goruntime::chan::Receiver<tidb_ddl_notifier::SchemaChangeEvent> {
         self.mock_store().stack.factory.ddl_event_ch()
     }
 
@@ -571,7 +571,7 @@ mod tests {
         drop(session);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while domain.strong_count() != 0 && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(50));
         }
         assert_eq!(domain.strong_count(), 0, "the domain outlived its store");
     }

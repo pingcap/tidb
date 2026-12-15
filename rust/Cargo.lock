@@ -5267,8 +5267,8 @@ dependencies = [
 name = "tidb-bitmap"
 version = "0.0.0"
 dependencies = [
- "crossbeam-channel",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "zerocopy",
 ]
@@ -5280,7 +5280,6 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "chrono",
- "crossbeam-channel",
  "getrandom 0.3.4",
  "hex",
  "memchr",
@@ -5473,6 +5472,7 @@ name = "tidb-channel"
 version = "0.0.0"
 dependencies = [
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
 ]
 
@@ -5790,7 +5790,6 @@ dependencies = [
 name = "tidb-cpu"
 version = "0.0.0"
 dependencies = [
- "crossbeam-channel",
  "fs4",
  "nix 0.31.3",
  "prometheus 0.14.0",
@@ -5922,7 +5921,6 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "chrono-tz",
- "crossbeam-channel",
  "hex",
  "reqwest 0.13.4",
  "serde",
@@ -6101,7 +6099,6 @@ name = "tidb-ddl-build"
 version = "0.0.0"
 dependencies = [
  "chrono",
- "crossbeam-channel",
  "regex",
  "serde_json",
  "tidb-allocator-stats",
@@ -7376,7 +7373,6 @@ name = "tidb-domain-core"
 version = "0.0.0"
 dependencies = [
  "chrono",
- "crossbeam-channel",
  "flate2",
  "rand 0.10.2",
  "serde_json",
@@ -7521,7 +7517,6 @@ dependencies = [
 name = "tidb-domain-crossks"
 version = "0.0.0"
 dependencies = [
- "crossbeam-channel",
  "tidb-allocator-stats",
  "tidb-cgroup",
  "tidb-config-kerneltype",
@@ -7914,7 +7909,6 @@ name = "tidb-dxf-handle"
 version = "0.0.0"
 dependencies = [
  "chrono",
- "crossbeam-channel",
  "serde_json",
  "tidb-allocator-stats",
  "tidb-backoff",
@@ -7971,7 +7965,6 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "crc32fast",
- "crossbeam-channel",
  "hex",
  "serde",
  "serde_json",
@@ -8077,7 +8070,6 @@ dependencies = [
 name = "tidb-dxf-importinto-conflictedkv"
 version = "0.0.0"
 dependencies = [
- "crossbeam-channel",
  "tempfile",
  "tidb-allocator-stats",
  "tidb-ast",
@@ -8281,7 +8273,6 @@ dependencies = [
 name = "tidb-dxf-metering"
 version = "0.0.0"
 dependencies = [
- "crossbeam-channel",
  "flate2",
  "getrandom 0.3.4",
  "serde_json",
@@ -8344,7 +8335,6 @@ dependencies = [
 name = "tidb-dxf-operator"
 version = "0.0.0"
 dependencies = [
- "crossbeam-channel",
  "regex",
  "tidb-allocator-stats",
  "tidb-breakpoint",
@@ -8427,7 +8417,6 @@ name = "tidb-dxf-scheduler"
 version = "0.0.0"
 dependencies = [
  "chrono",
- "crossbeam-channel",
  "prometheus 0.14.0",
  "serde_json",
  "tidb-allocator-stats",
@@ -8490,7 +8479,6 @@ name = "tidb-dxf-storage"
 version = "0.0.0"
 dependencies = [
  "chrono",
- "crossbeam-channel",
  "serde",
  "serde_json",
  "tidb-allocator-stats",
@@ -8545,7 +8533,6 @@ dependencies = [
 name = "tidb-dxf-taskexecutor"
 version = "0.0.0"
 dependencies = [
- "crossbeam-channel",
  "serde_json",
  "tidb-allocator-stats",
  "tidb-backoff",
@@ -8605,7 +8592,6 @@ name = "tidb-dxf-testutil"
 version = "0.0.0"
 dependencies = [
  "chrono",
- "crossbeam-channel",
  "rand 0.10.2",
  "tidb-allocator-stats",
  "tidb-cgroup",
@@ -8734,7 +8720,6 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "crc32fast",
- "crossbeam-channel",
  "flate2",
  "futures",
  "hashbrown 0.15.5",
@@ -9030,7 +9015,6 @@ dependencies = [
 name = "tidb-executor-aggregate"
 version = "0.0.0"
 dependencies = [
- "crossbeam-channel",
  "tidb-allocator-stats",
  "tidb-cgroup",
  "tidb-chunk",
@@ -9085,7 +9069,6 @@ version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
- "crossbeam-channel",
  "hex",
  "prost 0.14.4",
  "serde",
@@ -9211,7 +9194,6 @@ dependencies = [
 name = "tidb-executor-internal-exec"
 version = "0.0.0"
 dependencies = [
- "crossbeam-channel",
  "tidb-allocator-stats",
  "tidb-ast",
  "tidb-cgroup",
@@ -9338,7 +9320,6 @@ dependencies = [
 name = "tidb-executor-join"
 version = "0.0.0"
 dependencies = [
- "crossbeam-channel",
  "tidb-allocator-stats",
  "tidb-ast",
  "tidb-bitmap",
@@ -9478,7 +9459,6 @@ dependencies = [
 name = "tidb-executor-mviewdeltamergeagg"
 version = "0.0.0"
 dependencies = [
- "crossbeam-channel",
  "tidb-allocator-stats",
  "tidb-cgroup",
  "tidb-chunk",
@@ -9524,7 +9504,6 @@ dependencies = [
 name = "tidb-executor-sortexec"
 version = "0.0.0"
 dependencies = [
- "crossbeam-channel",
  "tidb-allocator-stats",
  "tidb-ast",
  "tidb-breakpoint",
@@ -10370,7 +10349,6 @@ dependencies = [
 name = "tidb-gocontext"
 version = "0.0.0"
 dependencies = [
- "crossbeam-channel",
  "tidb-dev-unify",
  "tidb-goruntime",
  "tidb-jemalloc",
@@ -10389,12 +10367,14 @@ dependencies = [
 name = "tidb-goruntime"
 version = "0.0.0"
 dependencies = [
- "async-lock",
  "bytes",
  "corosensei",
  "crossbeam-channel",
  "event-listener",
  "itoa",
+ "libc",
+ "lock_api",
+ "parking_lot",
  "serde",
  "serde_json",
  "simdutf8",
@@ -10448,7 +10428,6 @@ name = "tidb-infoschema"
 version = "0.0.0"
 dependencies = [
  "chrono",
- "crossbeam-channel",
  "foldhash 0.1.5",
  "indexmap",
  "serde_json",
@@ -10713,7 +10692,6 @@ dependencies = [
 name = "tidb-ingestor-globalsort"
 version = "0.0.0"
 dependencies = [
- "crossbeam-channel",
  "hex",
  "serde",
  "serde_json",
@@ -10788,7 +10766,6 @@ dependencies = [
 name = "tidb-ingestor-ingestctrl"
 version = "0.0.0"
 dependencies = [
- "crossbeam-channel",
  "flate2",
  "hex",
  "prost 0.14.4",
@@ -10935,6 +10912,7 @@ dependencies = [
 name = "tidb-jemalloc"
 version = "0.0.0"
 dependencies = [
+ "libc",
  "tidb-dev-unify",
  "tikv-jemallocator",
 ]
@@ -11128,6 +11106,7 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-ingestor-engineapi",
  "tidb-jemalloc",
  "tidb-lightning-verification",
@@ -11259,7 +11238,6 @@ dependencies = [
 name = "tidb-lightning-duplicate"
 version = "0.0.0"
 dependencies = [
- "crossbeam-channel",
  "tempfile",
  "tidb-allocator-stats",
  "tidb-cgroup",
@@ -11396,8 +11374,8 @@ dependencies = [
 name = "tidb-lightning-worker"
 version = "0.0.0"
 dependencies = [
- "crossbeam-channel",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "tidb-lightning-metric",
  "tikv-client",
@@ -11545,7 +11523,6 @@ name = "tidb-memory"
 version = "0.0.0"
 dependencies = [
  "arc-swap",
- "crossbeam-channel",
  "libproc",
  "parking_lot",
  "serde",
@@ -11576,7 +11553,6 @@ name = "tidb-memoryusagealarm"
 version = "0.0.0"
 dependencies = [
  "chrono",
- "crossbeam-channel",
  "tempfile",
  "tidb-allocator-stats",
  "tidb-cgroup",
@@ -11738,6 +11714,7 @@ name = "tidb-metaservice"
 version = "0.0.0"
 dependencies = [
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-keyspace",
@@ -11877,7 +11854,6 @@ name = "tidb-mvservice"
 version = "0.0.0"
 dependencies = [
  "chrono",
- "crossbeam-channel",
  "serde_json",
  "tidb-allocator-stats",
  "tidb-ast",
@@ -13771,7 +13747,6 @@ dependencies = [
 name = "tidb-resourcemanager"
 version = "0.0.0"
 dependencies = [
- "crossbeam-channel",
  "getrandom 0.3.4",
  "prometheus 0.14.0",
  "rand 0.8.7",
@@ -13827,7 +13802,6 @@ dependencies = [
 name = "tidb-resourcemanager-pool-spool"
 version = "0.0.0"
 dependencies = [
- "crossbeam-channel",
  "prometheus 0.14.0",
  "tidb-cgroup",
  "tidb-cpu",
@@ -13848,7 +13822,6 @@ dependencies = [
 name = "tidb-resourcemanager-pool-workerpool"
 version = "0.0.0"
 dependencies = [
- "crossbeam-channel",
  "rand 0.8.7",
  "tidb-allocator-stats",
  "tidb-breakpoint",
@@ -13893,7 +13866,6 @@ dependencies = [
 name = "tidb-resourcemanager-poolmanager"
 version = "0.0.0"
 dependencies = [
- "crossbeam-channel",
  "tidb-dev-unify",
  "tidb-goruntime",
  "tidb-jemalloc",
@@ -13928,7 +13900,6 @@ name = "tidb-ristretto"
 version = "0.0.0"
 dependencies = [
  "arc-swap",
- "crossbeam-channel",
  "foldhash 0.1.5",
  "parking_lot",
  "rand 0.10.2",
@@ -14191,7 +14162,6 @@ dependencies = [
  "backtrace",
  "base64 0.22.1",
  "chrono",
- "crossbeam-channel",
  "ctrlc",
  "difftest-result-tests",
  "flate2",
@@ -14491,7 +14461,6 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "chrono-tz",
- "crossbeam-channel",
  "ctrlc",
  "futures",
  "nix 0.31.3",
@@ -15148,7 +15117,6 @@ dependencies = [
 name = "tidb-sqlkiller"
 version = "0.0.0"
 dependencies = [
- "crossbeam-channel",
  "tidb-dbterror",
  "tidb-dev-unify",
  "tidb-exeerrors",
@@ -15284,7 +15252,6 @@ dependencies = [
 name = "tidb-stats-handle"
 version = "0.0.0"
 dependencies = [
- "crossbeam-channel",
  "serde_json",
  "tidb-allocator-stats",
  "tidb-breakpoint",
@@ -15816,7 +15783,6 @@ dependencies = [
 name = "tidb-stats-handle-initstats"
 version = "0.0.0"
 dependencies = [
- "crossbeam-channel",
  "tidb-config",
  "tidb-dev-unify",
  "tidb-goruntime",
@@ -16032,7 +15998,6 @@ dependencies = [
 name = "tidb-stats-handle-syncload"
 version = "0.0.0"
 dependencies = [
- "crossbeam-channel",
  "serde_json",
  "tidb-allocator-stats",
  "tidb-ast",
@@ -16364,7 +16329,6 @@ version = "0.0.0"
 dependencies = [
  "chrono",
  "chrono-tz",
- "crossbeam-channel",
  "serde",
  "serde_json",
  "tempfile",
@@ -16711,8 +16675,8 @@ dependencies = [
 name = "tidb-systimemon"
 version = "0.0.0"
 dependencies = [
- "crossbeam-channel",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-log",
@@ -17161,7 +17125,6 @@ version = "0.0.0"
 dependencies = [
  "chrono",
  "chrono-tz",
- "crossbeam-channel",
  "getrandom 0.3.4",
  "tidb-allocator-stats",
  "tidb-cgroup",
@@ -17203,7 +17166,6 @@ version = "0.0.0"
 dependencies = [
  "chrono",
  "chrono-tz",
- "crossbeam-channel",
  "tidb-allocator-stats",
  "tidb-cgroup",
  "tidb-copr",
@@ -17242,7 +17204,6 @@ version = "0.0.0"
 dependencies = [
  "chrono",
  "chrono-tz",
- "crossbeam-channel",
  "tidb-allocator-stats",
  "tidb-ast",
  "tidb-cgroup",
@@ -17365,7 +17326,6 @@ dependencies = [
 name = "tidb-topsql-reporter"
 version = "0.0.0"
 dependencies = [
- "crossbeam-channel",
  "futures",
  "prometheus 0.14.0",
  "prost 0.14.4",
@@ -17415,7 +17375,6 @@ dependencies = [
 name = "tidb-topsql-stmtstats"
 version = "0.0.0"
 dependencies = [
- "crossbeam-channel",
  "fastrand",
  "indexmap",
  "tidb-dev-unify",
@@ -17435,7 +17394,6 @@ name = "tidb-traceevent"
 version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
- "crossbeam-channel",
  "serde",
  "serde_json",
  "tidb-config-kerneltype",
@@ -17560,7 +17518,6 @@ dependencies = [
 name = "tidb-ttl-client"
 version = "0.0.0"
 dependencies = [
- "crossbeam-channel",
  "serde",
  "serde_json",
  "tidb-allocator-stats",
@@ -17613,7 +17570,6 @@ version = "0.0.0"
 dependencies = [
  "chrono",
  "chrono-tz",
- "crossbeam-channel",
  "serde",
  "serde_json",
  "tidb-allocator-stats",
@@ -17749,7 +17705,6 @@ version = "0.0.0"
 dependencies = [
  "chrono",
  "chrono-tz",
- "crossbeam-channel",
  "flate2",
  "prost 0.14.4",
  "tidb-allocator-stats",
@@ -17904,7 +17859,6 @@ dependencies = [
 name = "tidb-util"
 version = "0.0.0"
 dependencies = [
- "crossbeam-channel",
  "nix 0.31.3",
  "prost 0.14.4",
  "simdutf8",
@@ -18161,7 +18115,6 @@ dependencies = [
 name = "tidb-watcher"
 version = "0.0.0"
 dependencies = [
- "crossbeam-channel",
  "tempfile",
  "tidb-dev-unify",
  "tidb-goruntime",
@@ -18311,15 +18264,18 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "crc32fast",
+ "crossbeam-utils",
  "derive-new",
  "either",
  "fail",
  "farmhash",
  "futures",
+ "hyper 1.10.1",
  "iana-time-zone",
  "lazy_static",
  "log",
  "openssl",
+ "parking_lot",
  "pin-project",
  "prometheus 0.13.4",
  "prost 0.14.4",

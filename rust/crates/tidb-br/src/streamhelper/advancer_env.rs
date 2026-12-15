@@ -121,7 +121,7 @@ struct GrpcLogBackupClient {
 /// A tonic server stream, read by a task on the runtime into a channel;
 /// dropping it aborts the task, which drops the RPC.
 struct GrpcFlushStream {
-    rx: crossbeam_channel::Receiver<std::result::Result<Option<logbackup::SubscribeFlushEventResponse>, tonic::Status>>,
+    rx: tidb_goruntime::chan::Receiver<std::result::Result<Option<logbackup::SubscribeFlushEventResponse>, tonic::Status>>,
     task: tokio::task::JoinHandle<()>,
     ctx: Context,
 }
@@ -134,7 +134,7 @@ impl Drop for GrpcFlushStream {
 
 impl FlushEventStream for GrpcFlushStream {
     fn recv(&mut self) -> Result<logbackup::SubscribeFlushEventResponse> {
-        crossbeam_channel::select! {
+        tidb_goruntime::select! {
             recv(self.ctx.done()) -> _ => Err(errors::grpc(tonic::Status::cancelled("context canceled"))),
             recv(self.rx) -> msg => match msg {
                 Ok(Ok(Some(msg))) => Ok(msg),
@@ -172,7 +172,7 @@ impl LogBackupClient for GrpcLogBackupClient {
             .go_block_on(cli.subscribe_flush_event(req))
             .map(tonic::Response::into_inner)
             .map_err(errors::grpc)?;
-        let (tx, rx) = crossbeam_channel::unbounded();
+        let (tx, rx) = tidb_goruntime::chan::unbounded();
         let task = self.runtime.spawn(async move {
             let mut stream = stream;
             loop {
@@ -294,7 +294,7 @@ impl LogBackupService for ClusterEnv {
 }
 
 impl StreamMeta for ClusterEnv {
-    fn begin(&self, ctx: &Context, ch: crossbeam_channel::Sender<super::TaskEvent>) -> Result<()> {
+    fn begin(&self, ctx: &Context, ch: tidb_goruntime::chan::Sender<super::TaskEvent>) -> Result<()> {
         self.ext.begin(ctx, ch)
     }
     fn upload_v3_global_checkpoint_for_task(&self, ctx: &Context, task_name: &str, checkpoint: u64) -> Result<()> {

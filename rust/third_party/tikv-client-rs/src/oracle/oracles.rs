@@ -595,43 +595,24 @@ impl PdOracle {
 #[error("timestamp future was already waited")]
 struct TimestampFutureAlreadyWaited;
 
-struct PdFuture(Mutex<Option<JoinHandle<OracleResult<u64>>>>);
-
-struct AbortTaskOnDrop<T>(Option<JoinHandle<T>>);
-
-impl<T> Drop for AbortTaskOnDrop<T> {
-    fn drop(&mut self) {
-        if let Some(task) = self.0.take() {
-            task.abort();
-        }
-    }
-}
-
-impl Drop for PdFuture {
-    fn drop(&mut self) {
-        if let Some(task) = self.0.lock().unwrap().take() {
-            task.abort();
-        }
-    }
-}
+/// client-go `tsFuture`: the PD client's `GetTSAsync` future, already
+/// handed to the TSO dispatcher, and the oracle whose last timestamp its
+/// `Wait` records. Dropping it abandons the request.
+struct PdFuture(Mutex<Option<BoxFuture<'static, OracleResult<u64>>>>);
 
 #[async_trait]
 impl TimestampFuture for PdFuture {
     async fn wait(&self) -> OracleResult<u64> {
         let started = Instant::now();
-        let task = self
+        let request = self
             .0
             .lock()
             .unwrap()
             .take()
             .ok_or_else(|| Box::new(TimestampFutureAlreadyWaited) as OracleError)?;
-        let mut task = AbortTaskOnDrop(Some(task));
-        let result = task.0.as_mut().unwrap().await;
-        task.0.take();
+        let result = request.await;
         crate::stats::observe_tso_future_wait(started.elapsed());
-        result.map_err(|error| {
-            Box::new(PdOracleError::Validation(error.to_string())) as OracleError
-        })?
+        result
     }
 }
 
@@ -720,13 +701,20 @@ impl Oracle for PdOracle {
     fn get_timestamp_async(&self, option: &OracleOption) -> Box<dyn TimestampFuture> {
         let oracle = self.clone();
         let option = option.clone();
-        let task = tokio::spawn(async move {
+        let mut request: BoxFuture<'static, OracleResult<u64>> = Box::pin(async move {
             let (physical, logical) = oracle.state.source.get_timestamp_async().await?;
             let timestamp = super::compose_ts(physical, logical);
             oracle.set_last_timestamp(timestamp, Self::scope(&option));
             Ok(timestamp)
         });
-        Box::new(PdFuture(Mutex::new(Some(task))))
+        // Go `GetTSAsync` hands the request to the TSO dispatcher before it
+        // returns, on the caller's goroutine: the first poll does that here.
+        // `wait` polls it again with its own waker, which replaces this one.
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        if let std::task::Poll::Ready(result) = request.poll_unpin(&mut cx) {
+            request = Box::pin(std::future::ready(result));
+        }
+        Box::new(PdFuture(Mutex::new(Some(request))))
     }
 
     async fn get_low_resolution_timestamp(&self, option: &OracleOption) -> OracleResult<u64> {
@@ -2718,7 +2706,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pd_oracle_async_timestamp_starts_immediately_and_keeps_the_maximum_cache_value() {
+    async fn pd_oracle_async_timestamp_dispatches_on_the_caller_and_keeps_the_maximum_cache_value() {
         let source = Arc::new(GatePdSource::new());
         let oracle = PdOracle::new(
             source.clone(),
@@ -2732,14 +2720,17 @@ mod tests {
 
         source.block.store(true, Ordering::Release);
         let future = oracle.get_timestamp_async(&OracleOption::default());
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while source.calls.load(Ordering::Acquire) != 2 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        // Go `GetTSAsync` dispatches before it returns, on the caller: the
+        // source has the request with no yield to any other task.
         assert_eq!(source.calls.load(Ordering::Acquire), 2);
+        // Go `tsFuture.Wait` records the last timestamp, not the dispatch.
+        assert_ne!(
+            oracle
+                .get_low_resolution_timestamp(&OracleOption::default())
+                .await
+                .unwrap(),
+            super::super::compose_ts(1_700_000_000_000, 2)
+        );
         source.block.store(false, Ordering::Release);
         source.release.notify_waiters();
         assert_eq!(

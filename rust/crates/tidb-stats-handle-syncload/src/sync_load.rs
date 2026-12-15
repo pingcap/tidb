@@ -17,7 +17,8 @@
 //! the one-retry worker contract.
 
 use std::collections::HashMap;
-use std::sync::{mpsc, Arc, Weak};
+use std::sync::{Arc, Weak};
+use tidb_goruntime::chan as mpsc;
 use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -66,12 +67,12 @@ pub enum SyncLoadOutcome {
 struct NeededItemTask {
     item: tidb_model::StatsLoadItem,
     to_timeout: Instant,
-    result: mpsc::SyncSender<SyncLoadOutcome>,
+    result: mpsc::Sender<SyncLoadOutcome>,
     loader: Arc<dyn StatisticsItemLoader>,
     cache: Weak<dyn StatsCache>,
 }
 
-type Listener = mpsc::SyncSender<SyncLoadOutcome>;
+type Listener = mpsc::Sender<SyncLoadOutcome>;
 
 /// One statistics handle's synchronous-load queues and workers.
 pub struct StatisticsLoadWorkers {
@@ -84,10 +85,10 @@ pub struct StatisticsLoadWorkers {
     /// domain's pool for the same reason: what the domain's sessions leave
     /// for its asynchronous loader, which drains it.
     needed: Arc<tidb_stats_asyncload::NeededStatsMap>,
-    needed_items: crossbeam_channel::Sender<NeededItemTask>,
-    _needed_items_receiver: crossbeam_channel::Receiver<NeededItemTask>,
-    _timeout_items_receiver: crossbeam_channel::Receiver<NeededItemTask>,
-    stop: Option<crossbeam_channel::Sender<()>>,
+    needed_items: tidb_goruntime::chan::Sender<NeededItemTask>,
+    _needed_items_receiver: tidb_goruntime::chan::Receiver<NeededItemTask>,
+    _timeout_items_receiver: tidb_goruntime::chan::Receiver<NeededItemTask>,
+    stop: Option<tidb_goruntime::chan::Sender<()>>,
     workers: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -115,9 +116,9 @@ impl StatisticsLoadWorkers {
     }
 
     fn with_settings(concurrency: usize, queue_size: usize, retry_backoff: Duration) -> Arc<Self> {
-        let (needed_tx, needed_rx) = crossbeam_channel::bounded(queue_size);
-        let (timeout_tx, timeout_rx) = crossbeam_channel::bounded(queue_size);
-        let (stop, stopped) = crossbeam_channel::bounded(0);
+        let (needed_tx, needed_rx) = tidb_goruntime::chan::bounded(queue_size);
+        let (timeout_tx, timeout_rx) = tidb_goruntime::chan::bounded(queue_size);
+        let (stop, stopped) = tidb_goruntime::chan::bounded(0);
         let mut workers = Vec::with_capacity(concurrency);
         for _ in 0..concurrency {
             let needed_rx = needed_rx.clone();
@@ -367,7 +368,7 @@ impl SyncLoadService {
         item: tidb_model::StatsLoadItem,
         timeout: Duration,
     ) -> mpsc::Receiver<SyncLoadOutcome> {
-        let (listener_tx, listener_rx) = mpsc::sync_channel(1);
+        let (listener_tx, listener_rx) = mpsc::bounded(1);
         let key = item.key();
         if self.pool.join_flight(&key, listener_tx) {
             return listener_rx;
@@ -388,7 +389,7 @@ impl SyncLoadService {
     ) -> SyncLoadOutcome {
         let now = Instant::now();
         let deadline = now.checked_add(timeout).unwrap_or(now);
-        let (result_tx, result_rx) = mpsc::sync_channel(1);
+        let (result_tx, result_rx) = mpsc::bounded(1);
         let task = NeededItemTask {
             item,
             to_timeout: deadline,
@@ -402,13 +403,13 @@ impl SyncLoadService {
             .send_timeout(task, deadline.saturating_duration_since(Instant::now()))
         {
             Ok(()) => tidb_stats_handle_metrics::SYNC_LOAD_DEDUP_TOTAL.inc(),
-            Err(crossbeam_channel::SendTimeoutError::Timeout(_)) => {
+            Err(tidb_goruntime::chan::SendTimeoutError::Timeout(_)) => {
                 return SyncLoadOutcome::TransportError(
                     "sync load stats channel is full and timeout sending task to channel"
                         .to_owned(),
                 );
             }
-            Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => {
+            Err(tidb_goruntime::chan::SendTimeoutError::Disconnected(_)) => {
                 return SyncLoadOutcome::TransportError(
                     "sync load stats channel closed unexpectedly".to_owned(),
                 );
@@ -432,18 +433,18 @@ fn wait_for_task_result(
             // Go's request goroutine retains task.ResultCh even when an expired
             // task is dropped because the timeout queue is full. In that case
             // only the original request timer completes the request.
-            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            tidb_goruntime::proc::sleep(deadline.saturating_duration_since(Instant::now()));
             SyncLoadOutcome::TransportError("sync load took too long to return".to_owned())
         }
     }
 }
 
 fn worker_loop(
-    needed_rx: crossbeam_channel::Receiver<NeededItemTask>,
-    timeout_rx: crossbeam_channel::Receiver<NeededItemTask>,
-    timeout_tx: crossbeam_channel::Sender<NeededItemTask>,
+    needed_rx: tidb_goruntime::chan::Receiver<NeededItemTask>,
+    timeout_rx: tidb_goruntime::chan::Receiver<NeededItemTask>,
+    timeout_tx: tidb_goruntime::chan::Sender<NeededItemTask>,
     retry_backoff: Duration,
-    stopped: crossbeam_channel::Receiver<()>,
+    stopped: tidb_goruntime::chan::Receiver<()>,
 ) {
     while let Some(task) = drain_task(&needed_rx, &timeout_rx, &timeout_tx, &stopped) {
         handle_task(task, retry_backoff);
@@ -451,15 +452,15 @@ fn worker_loop(
 }
 
 fn drain_task(
-    needed_rx: &crossbeam_channel::Receiver<NeededItemTask>,
-    timeout_rx: &crossbeam_channel::Receiver<NeededItemTask>,
-    timeout_tx: &crossbeam_channel::Sender<NeededItemTask>,
-    stopped: &crossbeam_channel::Receiver<()>,
+    needed_rx: &tidb_goruntime::chan::Receiver<NeededItemTask>,
+    timeout_rx: &tidb_goruntime::chan::Receiver<NeededItemTask>,
+    timeout_tx: &tidb_goruntime::chan::Sender<NeededItemTask>,
+    stopped: &tidb_goruntime::chan::Receiver<()>,
 ) -> Option<NeededItemTask> {
     loop {
         // Go drainColTask waits on both queues and domain shutdown. Each
         // worker receives independently; no receiver lock or idle timer.
-        crossbeam_channel::select! {
+        tidb_goruntime::select! {
             recv(stopped) -> _ => return None,
             recv(needed_rx) -> task => {
                 let task = task.ok()?;
@@ -471,7 +472,7 @@ fn drain_task(
             }
             recv(timeout_rx) -> task => {
                 let task = task.ok()?;
-                crossbeam_channel::select! {
+                tidb_goruntime::select! {
                     recv(stopped) -> _ => return None,
                     recv(needed_rx) -> urgent => {
                         let _ = timeout_tx.try_send(task);
@@ -517,7 +518,7 @@ fn handle_task(task: NeededItemTask, retry_backoff: Duration) {
                     let jitter = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map_or(0, |now| u64::from(now.subsec_nanos()) % 500);
-                    std::thread::sleep(retry_backoff + Duration::from_micros(jitter));
+                    tidb_goruntime::proc::sleep(retry_backoff + Duration::from_micros(jitter));
                 }
             }
         }
@@ -549,7 +550,7 @@ mod tests {
             self.calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if !self.delay.is_zero() {
-                std::thread::sleep(self.delay);
+                tidb_goruntime::proc::sleep(self.delay);
             }
             if self
                 .panics_remaining
@@ -578,7 +579,7 @@ mod tests {
     }
 
     struct BlockingLoader {
-        started: mpsc::SyncSender<()>,
+        started: mpsc::Sender<()>,
         release: Mutex<mpsc::Receiver<()>>,
         finished: Arc<AtomicBool>,
     }
@@ -612,7 +613,7 @@ mod tests {
     }
 
     fn task(id: i64, to_timeout: Instant) -> NeededItemTask {
-        let (result, _receiver) = mpsc::sync_channel(1);
+        let (result, _receiver) = mpsc::bounded(1);
         NeededItemTask {
             item: item(id, true),
             to_timeout,
@@ -642,8 +643,8 @@ mod tests {
     /// joining the other's flight and taking its outcome for its own cache.
     #[test]
     fn two_domains_do_not_share_a_load_of_the_same_item_id() {
-        let (started_tx, started_rx) = mpsc::sync_channel(2);
-        let (release_tx, release_rx) = mpsc::sync_channel(2);
+        let (started_tx, started_rx) = mpsc::bounded(2);
+        let (release_tx, release_rx) = mpsc::bounded(2);
         let loader = Arc::new(BlockingLoader {
             started: started_tx,
             release: Mutex::new(release_rx),
@@ -678,8 +679,8 @@ mod tests {
 
     #[test]
     fn dropping_a_worker_pool_waits_for_an_active_worker() {
-        let (started_tx, started_rx) = mpsc::sync_channel(1);
-        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let (started_tx, started_rx) = mpsc::bounded(1);
+        let (release_tx, release_rx) = mpsc::bounded(1);
         let finished = Arc::new(AtomicBool::new(false));
         let loader = Arc::new(BlockingLoader {
             started: started_tx,
@@ -687,7 +688,7 @@ mod tests {
             finished: Arc::clone(&finished),
         });
         let pool = StatisticsLoadWorkers::with_settings(1, 1, Duration::ZERO);
-        let (result, _receiver) = mpsc::sync_channel(1);
+        let (result, _receiver) = mpsc::bounded(1);
         pool.needed_items
             .send(NeededItemTask {
                 item: item(100, true),
@@ -701,7 +702,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(1))
             .expect("worker starts task");
         let releaser = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
+            tidb_goruntime::proc::sleep(Duration::from_millis(20));
             release_tx.send(()).expect("release worker");
         });
 
@@ -719,8 +720,8 @@ mod tests {
     #[test]
     fn concurrent_identical_requests_share_one_load() {
         let admitted = tidb_stats_handle_metrics::SYNC_LOAD_DEDUP_TOTAL.get();
-        let (started_tx, started_rx) = mpsc::sync_channel(2);
-        let (release_tx, release_rx) = mpsc::sync_channel(2);
+        let (started_tx, started_rx) = mpsc::bounded(2);
+        let (release_tx, release_rx) = mpsc::bounded(2);
         let loader = Arc::new(BlockingLoader {
             started: started_tx,
             release: Mutex::new(release_rx),
@@ -809,8 +810,8 @@ mod tests {
 
     #[test]
     fn urgent_queue_preempts_an_expired_task() {
-        let (needed_tx, needed_rx) = crossbeam_channel::bounded(2);
-        let (timeout_tx, timeout_rx) = crossbeam_channel::bounded(2);
+        let (needed_tx, needed_rx) = tidb_goruntime::chan::bounded(2);
+        let (timeout_tx, timeout_rx) = tidb_goruntime::chan::bounded(2);
         timeout_tx
             .send(task(107, Instant::now()))
             .expect("expired task");
@@ -818,14 +819,14 @@ mod tests {
             .send(task(108, Instant::now() + Duration::from_secs(1)))
             .expect("urgent task");
 
-        let (_stop, stopped) = crossbeam_channel::bounded(0);
+        let (_stop, stopped) = tidb_goruntime::chan::bounded(0);
         let drained = drain_task(&needed_rx, &timeout_rx, &timeout_tx, &stopped).expect("one task");
         assert_eq!(drained.item, item(108, true));
     }
 
     #[test]
     fn dropped_expired_task_waits_for_the_singleflight_timer() {
-        let (sender, receiver) = mpsc::sync_channel(1);
+        let (sender, receiver) = mpsc::bounded(1);
         drop(sender);
         let started = Instant::now();
         let outcome = wait_for_task_result(receiver, started + Duration::from_millis(20));

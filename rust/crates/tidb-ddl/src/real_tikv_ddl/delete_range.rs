@@ -19,7 +19,7 @@
 //! then moved to `mysql.gc_delete_range_done`. On TiKV the GC worker does
 //! this after the safe point instead.
 
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+use tidb_goruntime::chan::{bounded, Receiver, Sender, TrySendError};
 
 use tidb_kv::transaction::BufferMutation;
 
@@ -35,7 +35,7 @@ const DEL_BACK_LOG: usize = 128;
 /// The emulator's wake-up handle (Go `delRange.emulatorCh`) and its worker
 /// (Go `delRange.wait`).
 pub struct DelRangeEmulator {
-    wake: tidb_goruntime::sync::Mutex<Option<SyncSender<()>>>,
+    wake: tidb_goruntime::sync::Mutex<Option<Sender<()>>>,
     worker: tidb_goruntime::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -72,7 +72,7 @@ pub fn start_del_range_emulator<S>(
 where
     S: StoreClient,
 {
-    let (wake, woken) = sync_channel(DEL_BACK_LOG);
+    let (wake, woken) = bounded(DEL_BACK_LOG);
     let worker = std::thread::Builder::new()
         .name("ddl-del-range-emulator".to_owned())
         .spawn(move || run_emulator(&opener, timeout, sess_pool.as_ref(), &woken))

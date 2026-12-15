@@ -65,7 +65,7 @@ impl DistributeTableExec {
                 break;
             }
             if i < 2 {
-                std::thread::sleep(std::time::Duration::from_millis(500));
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(500));
             }
         }
         Ok(job_id.map(|id| id as u64))

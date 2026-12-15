@@ -23,7 +23,7 @@ use std::io;
 #[cfg(any(target_os = "linux", test))]
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 #[cfg(target_os = "linux")]
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use tidb_goruntime::chan::{self as mpsc, RecvTimeoutError, Sender};
 #[cfg(target_os = "linux")]
 use tidb_goruntime::sync::Mutex;
 #[cfg(any(target_os = "linux", test))]
@@ -104,7 +104,7 @@ fn refresh_memory(get_cgroup_limit: impl FnOnce() -> io::Result<u64>) -> io::Res
 }
 
 #[cfg(target_os = "linux")]
-fn run(exit: std::sync::mpsc::Receiver<()>) {
+fn run(exit: tidb_goruntime::chan::Receiver<()>) {
     if let Err(error) = refresh_cpu(tidb_cgroup::get_cpu_period_and_quota) {
         tracing::warn!(%error, "failed to get cgroup cpu quota");
     }
@@ -148,7 +148,7 @@ pub fn start_cgroup_monitor() {
         if monitor.is_some() {
             return;
         }
-        let (exit, receiver) = mpsc::channel();
+        let (exit, receiver) = mpsc::unbounded();
         let thread = std::thread::spawn(move || run(receiver));
         *monitor = Some(MonitorThread { exit, thread });
         tracing::info!("cgroup monitor started");

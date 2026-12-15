@@ -34,7 +34,8 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
-use crossbeam_channel::{Receiver, Sender, bounded, never, select_biased};
+use tidb_goruntime::chan::{Receiver, Sender, bounded, never};
+use tidb_goruntime::select_biased;
 use tidb_datatype::Datum;
 use tidb_datatype::SessionTimeZone;
 use tidb_gocontext::{CancelFunc, Context};
@@ -110,7 +111,7 @@ impl CancelToken {
     pub fn is_done(&self) -> bool {
         matches!(
             self.done.try_recv(),
-            Err(crossbeam_channel::TryRecvError::Disconnected)
+            Err(tidb_goruntime::chan::TryRecvError::Disconnected)
         )
     }
 
@@ -2287,7 +2288,7 @@ pub(crate) mod tests {
             })
             .unwrap();
 
-        std::thread::sleep(Duration::from_millis(1_500));
+        tidb_goruntime::proc::sleep(Duration::from_millis(1_500));
         assert_eq!(receiver.recv().unwrap(), [0_u8; PAYLOAD_SIZE]);
         assert_eq!(
             receiver.recv_timeout(Duration::from_secs(1)).unwrap(),

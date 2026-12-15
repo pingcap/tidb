@@ -899,7 +899,7 @@ fn test_m_log_online_ddl_add_tracked_column() {
     let mut ctrl2 = start_ddl_paused_at_failpoint(ddl_test_kit(&stack), ADD_COLUMN_STATE_WRITE_REORG_FAILPOINT, "alter materialized view log on t_drop_race add column (added)");
     ctrl2.wait_until_paused("mlog add-column write-reorg before base drop");
     let mut tk_drop = ddl_test_kit(&stack);
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = tidb_goruntime::chan::unbounded();
     let drop = std::thread::spawn(move || {
         let _ = done_tx.send(exec_to_err(&mut tk_drop, "alter table t_drop_race drop column added"));
     });

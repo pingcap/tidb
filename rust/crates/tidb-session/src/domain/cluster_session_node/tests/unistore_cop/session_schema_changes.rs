@@ -201,7 +201,7 @@ fn a_transaction_keeps_the_schema_its_begin_saw() {
         author
     });
     // Give the drop time to reach its metadata-lock wait.
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(500));
     assert!(
         rows(&mut reader, "SELECT id FROM t").is_empty(),
         "a statement inside BEGIN must keep the schema BEGIN saw"

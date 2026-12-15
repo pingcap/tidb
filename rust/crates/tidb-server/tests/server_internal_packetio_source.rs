@@ -331,7 +331,7 @@ fn session_wait_timeout_closes_the_next_idle_command_read() {
     reader.set_sequence(1);
     assert_eq!(reader.read_packet().unwrap()[0], 0, "SET OK");
 
-    std::thread::sleep(Duration::from_millis(1_300));
+    tidb_goruntime::proc::sleep(Duration::from_millis(1_300));
     // The close can surface on either side of the exchange: the write of
     // this PING may already hit a closed socket, or it may land and the
     // read that follows return nothing. Both are the timeout doing its
@@ -366,7 +366,7 @@ fn idle_transaction_timeout_closes_an_idle_transaction() {
         assert_eq!(reader.read_packet().unwrap()[0], 0, "{sql} OK");
     }
 
-    std::thread::sleep(Duration::from_millis(1_300));
+    tidb_goruntime::proc::sleep(Duration::from_millis(1_300));
     let write_failed = try_write_raw_packet(&mut client, 0, &[COM_PING]).is_err();
     reader.set_sequence(1);
     let timed_out = write_failed || reader.read_packet().is_err();
@@ -390,7 +390,7 @@ fn idle_transaction_timeout_does_not_apply_outside_a_transaction() {
     reader.set_sequence(1);
     assert_eq!(reader.read_packet().unwrap()[0], 0, "SET OK");
 
-    std::thread::sleep(Duration::from_millis(1_300));
+    tidb_goruntime::proc::sleep(Duration::from_millis(1_300));
     write_raw_packet(&mut client, 0, &[COM_PING]);
     reader.set_sequence(1);
     assert_eq!(reader.read_packet().unwrap()[0], 0, "COM_PING remains live");
@@ -413,7 +413,7 @@ fn zero_wait_timeout_clears_the_previous_command_deadline() {
         assert_eq!(reader.read_packet().unwrap()[0], 0, "SET OK");
     }
 
-    std::thread::sleep(Duration::from_millis(1_300));
+    tidb_goruntime::proc::sleep(Duration::from_millis(1_300));
     write_raw_packet(&mut client, 0, &[COM_PING]);
     reader.set_sequence(1);
     assert_eq!(reader.read_packet().unwrap()[0], 0, "COM_PING remains live");

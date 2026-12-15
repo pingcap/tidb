@@ -6778,7 +6778,7 @@ fn append_schema_change_mutations(
                     if ch.try_send(event.clone()).is_ok() {
                         break;
                     }
-                    std::thread::sleep(std::time::Duration::from_micros(2));
+                    tidb_goruntime::proc::sleep(std::time::Duration::from_micros(2));
                 }
                 // Go logs this after its loop whether or not the send
                 // succeeded.

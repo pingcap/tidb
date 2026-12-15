@@ -523,8 +523,33 @@ impl TrackerArbitration {
 
 /// Go's `mu.children` map, keyed by label. A fixed hasher: the map is
 /// created with every tracker, and std's random one reads thread-local keys
-/// each time (Go's map is nil until the first child attaches).
-type Children = HashMap<i64, Vec<Arc<Tracker>>, std::hash::BuildHasherDefault<std::collections::hash_map::DefaultHasher>>;
+/// each time (Go's map is nil until the first child attaches). Labels are
+/// small integers: one multiply mixes them (SipHash is for untrusted keys).
+type Children = HashMap<i64, Vec<Arc<Tracker>>, std::hash::BuildHasherDefault<LabelHasher>>;
+
+/// FxHash's mix for one integer key.
+#[derive(Default)]
+struct LabelHasher(u64);
+
+impl std::hash::Hasher for LabelHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(u64::from(byte));
+        }
+    }
+
+    fn write_i64(&mut self, value: i64) {
+        self.write_u64(value as u64);
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
 
 /// The hierarchical memory tracker (Go `Tracker`). Always used behind an
 /// [`Arc`], mirroring Go's `*Tracker`.
@@ -974,10 +999,11 @@ impl Tracker {
             let mut children = self.children.lock();
             if let Some(list) = children.get_mut(&label) {
                 if let Some(i) = list.iter().position(|c| Arc::ptr_eq(c, old_child)) {
+                    // Go deletes the emptied label; the list is kept here (every
+                    // reader walks the lists, so an empty one reads as none): a
+                    // statement's tracker attaches and detaches under the same
+                    // label every statement, and would reallocate it each time.
                     list.remove(i);
-                    if list.is_empty() {
-                        children.remove(&label);
-                    }
                     found = true;
                 }
             }
@@ -1460,7 +1486,7 @@ mod tests {
     fn await_alloc_records_the_attempt_in_progress_and_its_duration() {
         let await_alloc = super::AwaitAlloc::default();
         let observed = await_alloc.timed(4096, || {
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(5));
             (
                 await_alloc.start_utime.load(std::sync::atomic::Ordering::SeqCst),
                 await_alloc.size.load(std::sync::atomic::Ordering::SeqCst),
@@ -1472,7 +1498,7 @@ mod tests {
         assert_eq!(await_alloc.size.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(await_alloc.total_dur.load(std::sync::atomic::Ordering::SeqCst) >= 5_000_000);
     }
-    use std::sync::mpsc;
+    use tidb_goruntime::chan as mpsc;
     use std::time::Duration;
 
     use super::super::action::{
@@ -2256,8 +2282,8 @@ mod tests {
     #[test]
     fn unbind_waits_for_the_running_hard_limit_action() {
         let tracker = Tracker::new(1, 1);
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
+        let (entered_tx, entered_rx) = mpsc::unbounded();
+        let (release_tx, release_rx) = mpsc::unbounded();
         let action: ArcAction = Arc::new(BlockingAction {
             base: BaseOomAction::default(),
             entered: Mutex::new(Some(entered_tx)),
@@ -2271,7 +2297,7 @@ mod tests {
 
         let unbinding_tracker = Arc::clone(&tracker);
         let unbinding_action = Arc::clone(&action);
-        let (unbound_tx, unbound_rx) = mpsc::channel();
+        let (unbound_tx, unbound_rx) = mpsc::unbounded();
         let unbind = std::thread::spawn(move || {
             unbinding_tracker.unbind_action_from_hard_limit(&unbinding_action);
             unbound_tx.send(()).unwrap();

@@ -331,14 +331,14 @@ fn split_region_batch_get_keys(
     batches
 }
 
-fn batch_get_shards_from_keys(
+fn batch_get_shards_from_keys<'a>(
     mut keys: Vec<Vec<u8>>,
-    pd_client: &Arc<impl PdClient>,
-) -> BoxStream<'static, Result<(Vec<Vec<u8>>, RegionWithLeader)>> {
+    pd_client: &'a Arc<impl PdClient>,
+) -> BoxStream<'a, Result<(Vec<Vec<u8>>, RegionWithLeader)>> {
     if !keys.windows(2).all(|pair| pair[0] <= pair[1]) {
         keys.sort();
     }
-    region_stream_for_keys(keys.into_iter(), pd_client.clone())
+    region_stream_for_keys(keys.into_iter(), pd_client.as_ref())
         .flat_map(|result| match result {
             Ok((keys, region)) => stream::iter(split_region_batch_get_keys(keys, region)).boxed(),
             Err(error) => stream::iter(Err(error)).boxed(),
@@ -349,17 +349,17 @@ fn batch_get_shards_from_keys(
 impl Shardable for kvrpcpb::BatchGetRequest {
     type Shard = Vec<Vec<u8>>;
 
-    fn shards(
+    fn shards<'a>(
         &self,
-        pd_client: &Arc<impl PdClient>,
-    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+        pd_client: &'a Arc<impl PdClient>,
+    ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
         batch_get_shards_from_keys(self.keys.clone(), pd_client)
     }
 
-    fn take_shards(
+    fn take_shards<'a>(
         &mut self,
-        pd_client: &Arc<impl PdClient>,
-    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+        pd_client: &'a Arc<impl PdClient>,
+    ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
         batch_get_shards_from_keys(std::mem::take(&mut self.keys), pd_client)
     }
 
@@ -654,13 +654,13 @@ impl Batchable for PrewriteShardBatcher {
     }
 }
 
-fn prewrite_shards_from_parts(
+fn prewrite_shards_from_parts<'a>(
     mutations: Vec<kvrpcpb::Mutation>,
     pessimistic_actions: &[i32],
     for_update_ts_constraints: &[kvrpcpb::prewrite_request::ForUpdateTsConstraint],
     retry: bool,
-    pd_client: &Arc<impl PdClient>,
-) -> BoxStream<'static, Result<((Vec<kvrpcpb::Mutation>, Vec<i32>, Vec<Option<u64>>, u64), RegionWithLeader)>> {
+    pd_client: &'a Arc<impl PdClient>,
+) -> BoxStream<'a, Result<((Vec<kvrpcpb::Mutation>, Vec<i32>, Vec<Option<u64>>, u64), RegionWithLeader)>> {
     let has_constraints = !for_update_ts_constraints.is_empty();
     let mut constraints_by_index = if has_constraints {
         let mut table = vec![None; mutations.len()];
@@ -706,7 +706,7 @@ fn prewrite_shards_from_parts(
         TXN_COMMIT_BATCH_SIZE.load(Ordering::Relaxed)
     };
 
-    region_stream_for_keys(items.into_iter(), pd_client.clone())
+    region_stream_for_keys(items.into_iter(), pd_client.as_ref())
         .flat_map(move |result| match result {
             Ok((items, region)) => {
                 let region_txn_size = if retry { u64::MAX } else { items.len() as u64 };
@@ -755,10 +755,10 @@ impl Shardable for kvrpcpb::PrewriteRequest {
     // the region, or `MaxUint64` when an already-sent batch is re-sharded.
     type Shard = (Vec<kvrpcpb::Mutation>, Vec<i32>, Vec<Option<u64>>, u64);
 
-    fn shards(
+    fn shards<'a>(
         &self,
-        pd_client: &Arc<impl PdClient>,
-    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+        pd_client: &'a Arc<impl PdClient>,
+    ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
         let retry = self
             .context
             .as_ref()
@@ -772,10 +772,10 @@ impl Shardable for kvrpcpb::PrewriteRequest {
         )
     }
 
-    fn take_shards(
+    fn take_shards<'a>(
         &mut self,
-        pd_client: &Arc<impl PdClient>,
-    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+        pd_client: &'a Arc<impl PdClient>,
+    ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
         let retry = self
             .context
             .as_ref()
@@ -959,10 +959,10 @@ impl_txn_v2_response!(
     }
 );
 
-fn two_pc_key_shards<B: Batchable<Item = Vec<u8>>>(
+fn two_pc_key_shards<'a, B: Batchable<Item = Vec<u8>>>(
     mut keys: Vec<Vec<u8>>,
-    pd_client: &Arc<impl PdClient>,
-) -> BoxStream<'static, Result<(Vec<Vec<u8>>, RegionWithLeader)>> {
+    pd_client: &'a Arc<impl PdClient>,
+) -> BoxStream<'a, Result<(Vec<Vec<u8>>, RegionWithLeader)>> {
     if !keys.windows(2).all(|pair| pair[0] <= pair[1]) {
         keys.sort();
     }
@@ -980,7 +980,7 @@ fn two_pc_key_shards<B: Batchable<Item = Vec<u8>>>(
         TXN_COMMIT_BATCH_SIZE.load(Ordering::Relaxed)
     };
 
-    region_stream_for_keys(keys.into_iter(), pd_client.clone())
+    region_stream_for_keys(keys.into_iter(), pd_client.as_ref())
         .flat_map(move |result| match result {
             Ok((keys, region)) => {
                 let batches = B::batches(keys, batch_size);
@@ -1005,17 +1005,17 @@ fn two_pc_key_shards<B: Batchable<Item = Vec<u8>>>(
 impl Shardable for kvrpcpb::CommitRequest {
     type Shard = Vec<Vec<u8>>;
 
-    fn shards(
+    fn shards<'a>(
         &self,
-        pd_client: &Arc<impl PdClient>,
-    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+        pd_client: &'a Arc<impl PdClient>,
+    ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
         two_pc_key_shards::<Self>(self.keys.clone(), pd_client)
     }
 
-    fn take_shards(
+    fn take_shards<'a>(
         &mut self,
-        pd_client: &Arc<impl PdClient>,
-    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+        pd_client: &'a Arc<impl PdClient>,
+    ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
         two_pc_key_shards::<Self>(std::mem::take(&mut self.keys), pd_client)
     }
 
@@ -1111,17 +1111,17 @@ impl_txn_v2_response!(
 impl Shardable for kvrpcpb::BatchRollbackRequest {
     type Shard = Vec<Vec<u8>>;
 
-    fn shards(
+    fn shards<'a>(
         &self,
-        pd_client: &Arc<impl PdClient>,
-    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+        pd_client: &'a Arc<impl PdClient>,
+    ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
         two_pc_key_shards::<Self>(self.keys.clone(), pd_client)
     }
 
-    fn take_shards(
+    fn take_shards<'a>(
         &mut self,
-        pd_client: &Arc<impl PdClient>,
-    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+        pd_client: &'a Arc<impl PdClient>,
+    ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
         two_pc_key_shards::<Self>(std::mem::take(&mut self.keys), pd_client)
     }
 
@@ -1200,17 +1200,17 @@ impl_txn_v2_response!(
 impl Shardable for kvrpcpb::PessimisticRollbackRequest {
     type Shard = Vec<Vec<u8>>;
 
-    fn shards(
+    fn shards<'a>(
         &self,
-        pd_client: &Arc<impl PdClient>,
-    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+        pd_client: &'a Arc<impl PdClient>,
+    ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
         two_pc_key_shards::<Self>(self.keys.clone(), pd_client)
     }
 
-    fn take_shards(
+    fn take_shards<'a>(
         &mut self,
-        pd_client: &Arc<impl PdClient>,
-    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+        pd_client: &'a Arc<impl PdClient>,
+    ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
         two_pc_key_shards::<Self>(std::mem::take(&mut self.keys), pd_client)
     }
 
@@ -1297,11 +1297,11 @@ impl_txn_v2_response!(
     }
 );
 
-fn pessimistic_lock_shards_from_mutations(
+fn pessimistic_lock_shards_from_mutations<'a>(
     mut mutations: Vec<kvrpcpb::Mutation>,
     wake_up_mode: i32,
-    pd_client: &Arc<impl PdClient>,
-) -> BoxStream<'static, Result<((Vec<kvrpcpb::Mutation>, i32), RegionWithLeader)>> {
+    pd_client: &'a Arc<impl PdClient>,
+) -> BoxStream<'a, Result<((Vec<kvrpcpb::Mutation>, i32), RegionWithLeader)>> {
     if !mutations.windows(2).all(|pair| pair[0].key <= pair[1].key) {
         mutations.sort_by(|a, b| a.key.cmp(&b.key));
     }
@@ -1318,7 +1318,7 @@ fn pessimistic_lock_shards_from_mutations(
     } else {
         TXN_COMMIT_BATCH_SIZE.load(Ordering::Relaxed)
     };
-    region_stream_for_keys(mutations.into_iter(), pd_client.clone())
+    region_stream_for_keys(mutations.into_iter(), pd_client.as_ref())
         .flat_map(move |result| match result {
             Ok((mutations, region)) => {
                 let batches = kvrpcpb::PessimisticLockRequest::batches(mutations, batch_size);
@@ -1346,10 +1346,10 @@ impl Shardable for kvrpcpb::PessimisticLockRequest {
     // matching client-go's two distinct response handlers.
     type Shard = (Vec<kvrpcpb::Mutation>, i32);
 
-    fn shards(
+    fn shards<'a>(
         &self,
-        pd_client: &Arc<impl PdClient>,
-    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+        pd_client: &'a Arc<impl PdClient>,
+    ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
         pessimistic_lock_shards_from_mutations(
             self.mutations.clone(),
             self.wake_up_mode,
@@ -1357,10 +1357,10 @@ impl Shardable for kvrpcpb::PessimisticLockRequest {
         )
     }
 
-    fn take_shards(
+    fn take_shards<'a>(
         &mut self,
-        pd_client: &Arc<impl PdClient>,
-    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+        pd_client: &'a Arc<impl PdClient>,
+    ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
         pessimistic_lock_shards_from_mutations(
             std::mem::take(&mut self.mutations),
             self.wake_up_mode,
@@ -1633,13 +1633,13 @@ impl_txn_v2_response!(
 impl Shardable for kvrpcpb::ScanLockRequest {
     type Shard = (Vec<u8>, Vec<u8>);
 
-    fn shards(
+    fn shards<'a>(
         &self,
-        pd_client: &Arc<impl PdClient>,
-    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+        pd_client: &'a Arc<impl PdClient>,
+    ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
         region_stream_for_range(
             (self.start_key.clone(), self.end_key.clone()),
-            pd_client.clone(),
+            pd_client.as_ref(),
         )
     }
 
@@ -1712,11 +1712,11 @@ impl_txn_v2_response!(
 impl Shardable for kvrpcpb::TxnHeartBeatRequest {
     type Shard = Vec<Vec<u8>>;
 
-    fn shards(
+    fn shards<'a>(
         &self,
-        pd_client: &Arc<impl PdClient>,
-    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
-        region_stream_for_keys(std::iter::once(self.key().clone()), pd_client.clone())
+        pd_client: &'a Arc<impl PdClient>,
+    ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
+        region_stream_for_keys(std::iter::once(self.key().clone()), pd_client.as_ref())
     }
 
     fn apply_shard(&mut self, mut shard: Self::Shard) {
@@ -1792,11 +1792,11 @@ impl_txn_v2_response!(
 impl Shardable for kvrpcpb::CheckTxnStatusRequest {
     type Shard = Vec<Vec<u8>>;
 
-    fn shards(
+    fn shards<'a>(
         &self,
-        pd_client: &Arc<impl PdClient>,
-    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
-        region_stream_for_keys(std::iter::once(self.key().clone()), pd_client.clone())
+        pd_client: &'a Arc<impl PdClient>,
+    ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
+        region_stream_for_keys(std::iter::once(self.key().clone()), pd_client.as_ref())
     }
 
     fn apply_shard(&mut self, mut shard: Self::Shard) {
@@ -2105,16 +2105,16 @@ impl_txn_v2_only_response!(
 impl Shardable for kvrpcpb::FlushRequest {
     type Shard = Vec<kvrpcpb::Mutation>;
 
-    fn shards(
+    fn shards<'a>(
         &self,
-        pd_client: &Arc<impl PdClient>,
-    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+        pd_client: &'a Arc<impl PdClient>,
+    ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
         let mut mutations = self.mutations.clone();
         mutations.sort_by(|a, b| a.key.cmp(&b.key));
         // Go `batched.appendBatchMutationsBySize`.
         let batch_size = if crate::util::eval_failpoint("twoPCRequestBatchSizeLimit", crate::util::FailpointValue).ok().flatten().is_some() { 1 }
             else { TXN_COMMIT_BATCH_SIZE.load(Ordering::Relaxed) };
-        region_stream_for_keys(mutations.into_iter(), pd_client.clone())
+        region_stream_for_keys(mutations.into_iter(), pd_client.as_ref())
             .flat_map(move |result| match result {
                 Ok((mutations, region)) => {
                     stream::iter(kvrpcpb::FlushRequest::batches(mutations, batch_size))
@@ -2189,13 +2189,13 @@ impl_txn_v2_only_response!(
 impl Shardable for kvrpcpb::BufferBatchGetRequest {
     type Shard = Vec<Vec<u8>>;
 
-    fn shards(
+    fn shards<'a>(
         &self,
-        pd_client: &Arc<impl PdClient>,
-    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+        pd_client: &'a Arc<impl PdClient>,
+    ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
         let mut keys = self.keys.clone();
         keys.sort();
-        region_stream_for_keys(keys.into_iter(), pd_client.clone())
+        region_stream_for_keys(keys.into_iter(), pd_client.as_ref())
             .flat_map(|result| match result {
                 Ok((keys, region)) => {
                     stream::iter(split_region_batch_get_keys(keys, region)).boxed()

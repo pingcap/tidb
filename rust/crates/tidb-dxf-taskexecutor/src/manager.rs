@@ -176,10 +176,10 @@ impl Manager {
     /// Every executor handles pausing, so that no executor runs a subtask
     /// before the task is marked paused.
     fn handle_tasks_loop(self: &Arc<Self>) {
-        let ticker = crossbeam_channel::tick(read(&TASK_CHECK_INTERVAL));
+        let ticker = tidb_goruntime::chan::tick(read(&TASK_CHECK_INTERVAL));
         let done = self.ctx.done();
         loop {
-            crossbeam_channel::select! {
+            tidb_goruntime::select! {
                 recv(done) -> _ => {
                     self.logger.info("handle tasks loop done", &[]);
                     return;
@@ -324,10 +324,10 @@ impl Manager {
     /// node. The owner deletes it after a long network partition of the
     /// node; once the partition heals, the meta must be inserted again.
     fn recover_meta_loop(self: &Arc<Self>) {
-        let ticker = crossbeam_channel::tick(RECOVER_META_INTERVAL);
+        let ticker = tidb_goruntime::chan::tick(RECOVER_META_INTERVAL);
         let done = self.ctx.done();
         loop {
-            crossbeam_channel::select! {
+            tidb_goruntime::select! {
                 recv(done) -> _ => {
                     self.logger.info("recoverMetaLoop done", &[]);
                     return;

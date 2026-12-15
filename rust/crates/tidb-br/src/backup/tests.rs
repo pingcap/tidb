@@ -9,7 +9,8 @@ use std::sync::{Arc, Once};
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
-use crossbeam_channel::{select, Sender};
+use tidb_goruntime::chan::Sender;
+use tidb_goruntime::select;
 use tidb_gocontext::Context;
 use tidb_proto::backup::{self as backuppb, BackupRequest, BackupResponse};
 use tidb_proto::{kvrpcpb, metapb};
@@ -435,7 +436,7 @@ fn resource_concurrent_limiter_bound() {
             let l = Arc::clone(&limiter);
             std::thread::spawn(move || {
                 let current = l.acquire(30);
-                std::thread::sleep(Duration::from_millis(10));
+                tidb_goruntime::proc::sleep(Duration::from_millis(10));
                 l.release(30);
                 assert!(current <= 120, "{current}");
             })
@@ -477,7 +478,7 @@ impl BackupSender for MockSender {
                 .cloned()
                 .unwrap_or_default();
             while resps.is_empty() {
-                std::thread::sleep(Duration::from_millis(100));
+                tidb_goruntime::proc::sleep(Duration::from_millis(100));
                 resps = me
                     .responses
                     .lock()
@@ -563,7 +564,7 @@ impl LoopCase {
         sender: MockSender,
         notifier: &(
             Sender<BackupRetryPolicy>,
-            crossbeam_channel::Receiver<BackupRetryPolicy>,
+            tidb_goruntime::chan::Receiver<BackupRetryPolicy>,
         ),
     ) -> MainBackupLoop {
         let connected = Arc::clone(&self.connected);
@@ -607,7 +608,7 @@ impl LoopCase {
 fn main_backup_loop() {
     let (pd, client) = suite();
     *pd.stores.lock().unwrap() = vec![up_store(1), up_store(2)];
-    let notifier = crossbeam_channel::bounded::<BackupRetryPolicy>(0);
+    let notifier = tidb_goruntime::chan::bounded::<BackupRetryPolicy>(0);
     let bg = Context::background();
     let set_state = |id: u64, state: metapb::StoreState| {
         pd.stores
@@ -638,7 +639,7 @@ fn main_backup_loop() {
     let mut l = case.main_loop(&client, sender, &notifier);
     let (ctx, cancel) = Context::with_cancel(&bg);
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(100));
+        tidb_goruntime::proc::sleep(Duration::from_millis(100));
         cancel.cancel();
     });
     assert!(client.run_loop(&ctx, &mut l).is_err());
@@ -680,7 +681,7 @@ fn main_backup_loop() {
     let mut l = case.main_loop(&client, sender, &notifier);
     let pd2 = Arc::clone(&pd);
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(500));
+        tidb_goruntime::proc::sleep(Duration::from_millis(500));
         pd2.stores
             .lock()
             .unwrap()
@@ -705,7 +706,7 @@ fn main_backup_loop() {
     };
     let mut l = case.main_loop(&client, sender, &notifier);
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(500));
+        tidb_goruntime::proc::sleep(Duration::from_millis(500));
         s2.lock().unwrap().insert(2, dropped);
     });
     client.run_loop(&bg, &mut l).unwrap();
@@ -722,7 +723,7 @@ fn observe_store_changes_async() {
         "return(true)",
     );
     let (ctx, cancel) = Context::with_cancel(&Context::background());
-    let (tx, rx) = crossbeam_channel::bounded::<BackupRetryPolicy>(1);
+    let (tx, rx) = tidb_goruntime::chan::bounded::<BackupRetryPolicy>(1);
     super::store::observe_store_changes_async(
         &ctx,
         tx,
@@ -814,10 +815,10 @@ fn timeout_recv() {
             .add_service(backuppb::backup_server::BackupServer::new(SilentBackup))
             .serve(addr),
     );
-    std::thread::sleep(Duration::from_millis(200));
+    tidb_goruntime::proc::sleep(Duration::from_millis(200));
     let origin = *super::store::TIMEOUT_ONE_RESPONSE.lock().unwrap();
     *super::store::TIMEOUT_ONE_RESPONSE.lock().unwrap() = Duration::from_millis(800);
-    let (tx, _rx) = crossbeam_channel::unbounded();
+    let (tx, _rx) = tidb_goruntime::chan::unbounded();
     let start = std::time::Instant::now();
     let err = super::store::start_backup(
         &Context::background(),

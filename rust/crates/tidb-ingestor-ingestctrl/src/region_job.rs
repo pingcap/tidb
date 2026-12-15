@@ -372,13 +372,13 @@ impl<S: tikv_client::PdClient> ImportClient for RemoteImportClient<S> {
     ) -> Result<sst::WriteResponse> {
         let mut client = self.client(id)?;
         let (ctx, cancel) = Context::with_cancel(ctx);
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             let (tx, rx) = tokio::sync::mpsc::channel(1);
             let write_ctx = ctx.clone();
-            let (stop_watch, stopped) = crossbeam_channel::bounded::<()>(0);
+            let (stop_watch, stopped) = tidb_goruntime::chan::bounded::<()>(0);
             let (interrupt, interrupted) = tokio::sync::oneshot::channel();
             let watch_ctx = ctx.clone();
-            scope.spawn(move || { crossbeam_channel::select! { recv(watch_ctx.done()) -> _ => { let _ = interrupt.send(()); },recv(stopped) -> _ => {} } });
+            scope.spawn(move || { tidb_goruntime::select! { recv(watch_ctx.done()) -> _ => { let _ = interrupt.send(()); },recv(stopped) -> _ => {} } });
             let producer = scope.spawn(move || -> Result<()> {
                 for request in requests {
                     if let Some(sst::write_request::Chunk::Batch(batch)) = &request.chunk {
@@ -566,9 +566,9 @@ pub fn do_import(
         errors.lock().unwrap().get_or_insert(error);
         cancel.cancel();
     };
-    let (to_jobs, jobs) = crossbeam_channel::bounded(0);
-    let (to_worker, worker_jobs) = crossbeam_channel::bounded(0);
-    let (from_worker, done_jobs) = crossbeam_channel::bounded(0);
+    let (to_jobs, jobs) = tidb_goruntime::chan::bounded(0);
+    let (to_worker, worker_jobs) = tidb_goruntime::chan::bounded(0);
+    let (from_worker, done_jobs) = tidb_goruntime::chan::bounded(0);
     let retryer = RegionJobRetryer::new(&ctx, to_jobs.clone());
     let balancer = StoreBalancer::default();
     let write = |ctx: &Context, job: &mut RegionJob<'_>| {
@@ -655,7 +655,7 @@ pub fn do_import(
         after_run_job_fn: Some(&after),
         regenerate_jobs_fn: &regenerate,
     };
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         scope.spawn(|| retryer.run());
         scope.spawn(|| balancer.run(&ctx, jobs, to_worker));
         scope.spawn(|| {
@@ -676,8 +676,8 @@ pub fn do_import(
             let fail = &fail;
             let ctx = &ctx;
             scope.spawn(move || loop {
-                let job = crossbeam_channel::select! { recv(ctx.done()) -> _ => return,recv(input) -> job => match job { Ok(job) => job,Err(_) => return } };
-                let result = worker.handle_task(job,&mut |job| { crossbeam_channel::select! { recv(ctx.done()) -> _ => {},send(output,job) -> _ => {} } });
+                let job = tidb_goruntime::select! { recv(ctx.done()) -> _ => return,recv(input) -> job => match job { Ok(job) => job,Err(_) => return } };
+                let result = worker.handle_task(job,&mut |job| { tidb_goruntime::select! { recv(ctx.done()) -> _ => {},send(output,job) -> _ => {} } });
                 if let Err(error) = result { fail(error);return; }
             });
         }
@@ -759,13 +759,13 @@ fn send_region_jobs<'a>(
     ctx: &Context,
     tracker: &JobTracker,
     mut jobs: Vec<RegionJob<'a>>,
-    output: &crossbeam_channel::Sender<RegionJob<'a>>,
+    output: &tidb_goruntime::chan::Sender<RegionJob<'a>>,
 ) {
     for job in &mut jobs {
         job.completion = Some(tracker.acquire());
     }
     for job in jobs {
-        crossbeam_channel::select! {
+        tidb_goruntime::select! {
             recv(ctx.done()) -> _ => return,
             send(output, job) -> result => if result.is_err() { return; },
         }
@@ -1797,10 +1797,10 @@ mod tests {
         }
         assert_eq!(*client.writes.lock().unwrap(), [11, 12, 13, 21, 22, 23]);
         assert_eq!(*client.ingests.lock().unwrap(), [11, 12, 21, 22, 23, 21]);
-        let (tx, rx) = crossbeam_channel::unbounded();
+        let (tx, rx) = tidb_goruntime::chan::unbounded();
         tx.send(retry.unwrap()).unwrap();
         drop(tx);
-        let (out, _) = crossbeam_channel::bounded(0);
+        let (out, _) = tidb_goruntime::chan::bounded(0);
         let retryer = RegionJobRetryer::new(&ctx, out);
         Dispatcher {
             ctx,
@@ -1912,7 +1912,7 @@ mod tests {
         // Go "context cancellation waits for running workers" (3f3660863c5):
         // doImport returns only after a worker blocked in its job exits.
         let (parent, cancel) = Context::with_cancel(&Context::background());
-        let (started_tx, started) = crossbeam_channel::bounded::<()>(1);
+        let (started_tx, started) = tidb_goruntime::chan::bounded::<()>(1);
         let exited = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let _hook = {
             let exited = std::sync::Arc::clone(&exited);
@@ -1922,12 +1922,12 @@ mod tests {
                     let ctx = ctx.downcast_ref::<Context>().expect("beforeExecuteRegionJob passes the worker context");
                     let _ = started_tx.try_send(());
                     let _ = ctx.done().recv();
-                    std::thread::sleep(Duration::from_millis(200));
+                    tidb_goruntime::proc::sleep(Duration::from_millis(200));
                     exited.store(true, std::sync::atomic::Ordering::SeqCst);
                 },
             )
         };
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             let import = scope.spawn(|| do_import(&parent, &engine, &MockImportClient::default(), &cfg, 1, 960_000));
             started.recv_timeout(Duration::from_secs(10)).expect("a region job worker starts");
             cancel.cancel();
@@ -2269,15 +2269,15 @@ pub struct RegionJobRetryer<'a> {
         u64,
         std::collections::BTreeMap<(std::time::Instant, u64), RegionJob<'a>>,
     )>,
-    reload: crossbeam_channel::Sender<()>,
-    wake: crossbeam_channel::Receiver<()>,
-    output: Mutex<Option<crossbeam_channel::Sender<RegionJob<'a>>>>,
+    reload: tidb_goruntime::chan::Sender<()>,
+    wake: tidb_goruntime::chan::Receiver<()>,
+    output: Mutex<Option<tidb_goruntime::chan::Sender<RegionJob<'a>>>>,
 }
 impl<'a> RegionJobRetryer<'a> {
     /// Go `newRegionJobRetryer`.
-    pub fn new(ctx: &Context, output: crossbeam_channel::Sender<RegionJob<'a>>) -> Self {
+    pub fn new(ctx: &Context, output: tidb_goruntime::chan::Sender<RegionJob<'a>>) -> Self {
         let (ctx, cancel) = Context::with_cancel(ctx);
-        let (reload, wake) = crossbeam_channel::bounded(1);
+        let (reload, wake) = tidb_goruntime::chan::bounded(1);
         Self {
             ctx,
             cancel,
@@ -2317,17 +2317,17 @@ impl<'a> RegionJobRetryer<'a> {
                 .map(|(key, _)| key.0);
             match deadline {
                 None => {
-                    crossbeam_channel::select! { recv(self.ctx.done()) -> _ => break,recv(self.wake) -> _ => {} }
+                    tidb_goruntime::select! { recv(self.ctx.done()) -> _ => break,recv(self.wake) -> _ => {} }
                 }
                 Some(deadline) => {
-                    let wait = crossbeam_channel::after(
+                    let wait = tidb_goruntime::chan::after(
                         deadline.saturating_duration_since(std::time::Instant::now()),
                     );
-                    crossbeam_channel::select! { recv(self.ctx.done()) -> _ => break,recv(self.wake) -> _ => continue,recv(wait) -> _ => {} }
+                    tidb_goruntime::select! { recv(self.ctx.done()) -> _ => break,recv(self.wake) -> _ => continue,recv(wait) -> _ => {} }
                     let Some((_, job)) = self.queue.lock().unwrap().2.pop_first() else {
                         continue;
                     };
-                    crossbeam_channel::select! { recv(self.ctx.done()) -> _ => break,send(output,job) -> result => if result.is_err() { break; } }
+                    tidb_goruntime::select! { recv(self.ctx.done()) -> _ => break,send(output,job) -> result => if result.is_err() { break; } }
                 }
             }
         }
@@ -2350,7 +2350,7 @@ pub struct Dispatcher<'a, 'b> {
     /// Go `workerCtx`.
     pub ctx: Context,
     /// Go `jobFromWorkerCh`.
-    pub input: crossbeam_channel::Receiver<RegionJob<'a>>,
+    pub input: tidb_goruntime::chan::Receiver<RegionJob<'a>>,
     /// Go `retryer`.
     pub retryer: &'b RegionJobRetryer<'a>,
 }
@@ -2358,7 +2358,7 @@ impl Dispatcher<'_, '_> {
     /// Go `dispatcher.run`.
     pub fn run(&self) -> Result<()> {
         loop {
-            let mut job = crossbeam_channel::select! { recv(self.ctx.done()) -> _ => return Ok(()),recv(self.input) -> job => match job { Ok(job) => job,Err(_) => { self.retryer.close();return Ok(()); } } };
+            let mut job = tidb_goruntime::select! { recv(self.ctx.done()) -> _ => return Ok(()),recv(self.input) -> job => match job { Ok(job) => job,Err(_) => { self.retryer.close();return Ok(()); } } };
             match job.stage {
                 JobStage::RegionScanned | JobStage::Wrote => {
                     job.retry_count += 1;
@@ -2456,27 +2456,27 @@ impl<'a> StoreBalancer<'a> {
     pub fn run(
         &self,
         ctx: &Context,
-        input: crossbeam_channel::Receiver<RegionJob<'a>>,
-        output: crossbeam_channel::Sender<RegionJob<'a>>,
+        input: tidb_goruntime::chan::Receiver<RegionJob<'a>>,
+        output: tidb_goruntime::chan::Sender<RegionJob<'a>>,
     ) {
-        let (wake_tx, wake) = crossbeam_channel::bounded(1);
+        let (wake_tx, wake) = tidb_goruntime::chan::bounded(1);
         let (ctx, cancel) = Context::with_cancel(ctx);
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             scope.spawn(|| loop {
-                crossbeam_channel::select! {
+                tidb_goruntime::select! {
                     recv(ctx.done()) -> _ => return,
                     recv(wake) -> _ => {}
                 }
                 while let Some(job) = self.pick_job() {
                     let peers = job.region.as_ref().map(|r| r.region.peers.clone()).unwrap_or_default();
-                    crossbeam_channel::select! {
+                    tidb_goruntime::select! {
                         recv(ctx.done()) -> _ => { self.release_store_load(&peers);return; },
                         send(output,job) -> sent => if sent.is_err() { self.release_store_load(&peers);cancel.cancel();return; }
                     }
                 }
             });
             loop {
-                crossbeam_channel::select! {
+                tidb_goruntime::select! {
                     recv(ctx.done()) -> _ => break,
                     recv(input) -> job => match job {
                         Ok(job) => { self.push(job);let _ = wake_tx.try_send(()); },
@@ -2523,9 +2523,9 @@ mod scheduling_tests {
     #[test]
     fn test_region_job_retryer() {
         let (ctx, cancel) = Context::with_cancel(&Context::background());
-        let (tx, rx) = crossbeam_channel::bounded(0);
+        let (tx, rx) = tidb_goruntime::chan::bounded(0);
         let queue = RegionJobRetryer::new(&ctx, tx);
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             scope.spawn(|| queue.run());
             for id in 0..8 {
                 let mut job = job(id, &[]);
@@ -2544,15 +2544,15 @@ mod scheduling_tests {
                 123
             );
             assert!(queue.push(job(456, &[])).is_ok());
-            std::thread::sleep(Duration::from_millis(20));
+            tidb_goruntime::proc::sleep(Duration::from_millis(20));
             assert!(queue.push(job(789, &[])).is_ok());
             cancel.cancel();
         });
         assert!(queue.queue.lock().unwrap().2.is_empty());
         assert!(queue.push(job(1, &[])).is_err());
-        let (tx, rx) = crossbeam_channel::bounded(0);
+        let (tx, rx) = tidb_goruntime::chan::bounded(0);
         let queue = RegionJobRetryer::new(&Context::background(), tx);
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             scope.spawn(|| queue.run());
             assert!(queue.push(job(1, &[])).is_ok());
             rx.recv().unwrap();
@@ -2581,10 +2581,10 @@ mod scheduling_tests {
     #[test]
     fn test_cancel_balancer() {
         let (ctx, cancel) = Context::with_cancel(&Context::background());
-        let (tx, rx) = crossbeam_channel::bounded(0);
-        let (out, _rx) = crossbeam_channel::bounded(0);
+        let (tx, rx) = tidb_goruntime::chan::bounded(0);
+        let (out, _rx) = tidb_goruntime::chan::bounded(0);
         let b = StoreBalancer::default();
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             scope.spawn(|| b.run(&ctx, rx, out));
             for n in 0..20 {
                 tx.send(job(n, &[n % 10])).unwrap();
@@ -2601,7 +2601,7 @@ mod scheduling_tests {
         for n in 0..200 {
             b.push(job(n, &[n % 10, (n * 7) % 10]));
         }
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             for _ in 0..4 {
                 let b = &b;
                 scope.spawn(move || {
@@ -2618,7 +2618,7 @@ mod scheduling_tests {
     #[test]
     fn test_update_and_get_limiter_concurrency_safety() {
         let limiter = crate::localhelper::StoreWriteLimiter::new(0);
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             for n in 0..100 {
                 let limiter = &limiter;
                 scope.spawn(move || limiter.update_limit(n));
@@ -2696,8 +2696,8 @@ mod job_reference_tests {
     #[test]
     fn test_ref_all_jobs_before_sending() {
         let tracker = JobTracker::default();
-        let (sender, receiver) = crossbeam_channel::bounded(0);
-        std::thread::scope(|scope| {
+        let (sender, receiver) = tidb_goruntime::chan::bounded(0);
+        tidb_goruntime::thread::scope(|scope| {
             scope.spawn(|| send_region_jobs(&Context::background(), &tracker, jobs(5), &sender));
             for remaining in (1..=5).rev() {
                 let job = receiver.recv().unwrap();
@@ -2712,8 +2712,8 @@ mod job_reference_tests {
     fn test_generate_and_send_job_done_all_refed_jobs_on_cancel() {
         let tracker = JobTracker::default();
         let (ctx, cancel) = Context::with_cancel(&Context::background());
-        let (sender, receiver) = crossbeam_channel::bounded(0);
-        std::thread::scope(|scope| {
+        let (sender, receiver) = tidb_goruntime::chan::bounded(0);
+        tidb_goruntime::thread::scope(|scope| {
             scope.spawn(|| send_region_jobs(&ctx, &tracker, jobs(4), &sender));
             let job = receiver.recv().unwrap();
             assert_eq!(*tracker.0.0.lock().unwrap(), 4);

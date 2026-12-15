@@ -77,7 +77,7 @@ pub fn sync_upgrade_state(
             }
             logger.warn("get owner op failed", &fields);
         }
-        std::thread::sleep(interval);
+        tidb_goruntime::proc::sleep(interval);
     }
 
     logger.info(

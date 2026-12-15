@@ -432,7 +432,7 @@ impl MockTiFlash {
         if delay > std::time::Duration::ZERO {
             let state = Arc::clone(&self.state);
             std::thread::spawn(move || {
-                std::thread::sleep(delay);
+                tidb_goruntime::proc::sleep(delay);
                 info(
                     "TiFlash replica is available after delay",
                     &[Field::new("duration", Value::Str(format!("{delay:?}")))],

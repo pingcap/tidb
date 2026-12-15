@@ -1228,12 +1228,12 @@ impl DiskSorter {
             return recover_batch(file_numbers);
         }
 
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             let mut batches = file_numbers.chunks(file_numbers.len().div_ceil(workers));
             let first = batches.next().expect("at least one recovery batch");
             let jobs = batches
                 .map(|batch| {
-                    std::thread::Builder::new().spawn_scoped(scope, move || recover_batch(batch))
+                    scope.spawn_with(std::thread::Builder::new(), move || recover_batch(batch))
                 })
                 .collect::<std::io::Result<Vec<_>>>()?;
             let mut files = Vec::with_capacity(file_numbers.len());
@@ -1342,7 +1342,7 @@ impl DiskSorter {
         let next = AtomicUsize::new(0);
         let abort = AtomicBool::new(false);
         let worker_count = self.inner.options.concurrency.min(compactions.len()).max(1);
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             for _ in 0..worker_count {
                 scope.spawn(|| loop {
                     if abort.load(AtomicOrdering::Relaxed) {
@@ -1908,7 +1908,7 @@ mod tests {
         let canceled = Arc::new(no_cancel());
         let key_values = Arc::new(random_key_values(10_000, 256, 1_024));
         let barrier = Arc::new(Barrier::new(WRITERS));
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             for writer_index in 0..WRITERS {
                 let sorter = sorter.clone();
                 let canceled = Arc::clone(&canceled);
@@ -2233,7 +2233,7 @@ mod tests {
             write_sst_file(directory.path(), file_num, &[]);
         }
         let pool = ReaderPool::new(directory.path().to_path_buf());
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             for index in 0..17 {
                 let pool = Arc::clone(&pool);
                 scope.spawn(move || {

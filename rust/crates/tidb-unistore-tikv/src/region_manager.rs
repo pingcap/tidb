@@ -837,7 +837,7 @@ mod tests {
     fn a_held_latch_blocks_its_hash_only() {
         let latches = Arc::new(Latches::default());
         let held = latches.acquire(&[1, 2]);
-        let (sent, received) = std::sync::mpsc::channel();
+        let (sent, received) = tidb_goruntime::chan::unbounded();
         let waiter = {
             let latches = Arc::clone(&latches);
             let sent = sent.clone();

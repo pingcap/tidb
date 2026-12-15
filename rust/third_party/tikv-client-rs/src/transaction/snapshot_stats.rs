@@ -5,8 +5,10 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+
+use crate::util::sync::Mutex;
+use std::time::Duration;
 
 use futures::future::BoxFuture;
 
@@ -45,6 +47,35 @@ struct RpcRuntimeStat {
     duration: Duration,
 }
 
+/// client-go `SnapshotRuntimeStats.rpcStats`, one slot per command in the
+/// commands' order: a map over four keys would allocate for every snapshot.
+#[derive(Clone, Default)]
+struct RpcStats([Option<RpcRuntimeStat>; 4]);
+
+impl RpcStats {
+    const COMMANDS: [SnapshotRpcCommand; 4] = [
+        SnapshotRpcCommand::Get,
+        SnapshotRpcCommand::BatchGet,
+        SnapshotRpcCommand::BufferBatchGet,
+        SnapshotRpcCommand::Scan,
+    ];
+
+    fn get(&self, command: SnapshotRpcCommand) -> Option<&RpcRuntimeStat> {
+        self.0[command as usize].as_ref()
+    }
+
+    fn entry(&mut self, command: SnapshotRpcCommand) -> &mut RpcRuntimeStat {
+        self.0[command as usize].get_or_insert_with(RpcRuntimeStat::default)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (SnapshotRpcCommand, &RpcRuntimeStat)> {
+        Self::COMMANDS
+            .into_iter()
+            .zip(&self.0)
+            .filter_map(|(command, stat)| stat.as_ref().map(|stat| (command, stat)))
+    }
+}
+
 #[derive(Clone, Default)]
 struct BackoffRuntimeStat {
     count: u64,
@@ -53,7 +84,7 @@ struct BackoffRuntimeStat {
 
 #[derive(Clone, Default)]
 struct SnapshotRuntimeStatsInner {
-    rpc: BTreeMap<SnapshotRpcCommand, RpcRuntimeStat>,
+    rpc: RpcStats,
     scan_detail: SnapshotScanDetail,
     point_response: PointResponseCoverage,
     time_detail: SnapshotTimeDetail,
@@ -357,7 +388,7 @@ impl SnapshotRuntimeStats {
             .lock()
             .expect("snapshot stats lock poisoned")
             .rpc
-            .get(&command)
+            .get(command)
             .map_or(0, |stat| stat.count)
     }
 
@@ -368,7 +399,7 @@ impl SnapshotRuntimeStats {
             .lock()
             .expect("snapshot stats lock poisoned")
             .rpc
-            .get(&command)
+            .get(command)
             .map_or(Duration::ZERO, |stat| stat.duration)
     }
 
@@ -469,8 +500,8 @@ impl SnapshotRuntimeStats {
             .expect("snapshot stats lock poisoned")
             .clone();
         let mut inner = self.inner.lock().expect("snapshot stats lock poisoned");
-        for (command, stat) in other.rpc {
-            let merged = inner.rpc.entry(command).or_default();
+        for (command, stat) in other.rpc.iter() {
+            let merged = inner.rpc.entry(command);
             merged.count += stat.count;
             merged.duration += stat.duration;
         }
@@ -502,7 +533,7 @@ impl SnapshotRuntimeStats {
 
     fn record_rpc(&self, command: SnapshotRpcCommand, duration: Duration) {
         let mut inner = self.inner.lock().expect("snapshot stats lock poisoned");
-        let stat = inner.rpc.entry(command).or_default();
+        let stat = inner.rpc.entry(command);
         stat.count += 1;
         stat.duration += duration;
     }
@@ -827,9 +858,9 @@ impl RpcInterceptor for SnapshotRuntimeStatsInterceptor {
         let command = snapshot_rpc_command(request);
         let stats = Arc::clone(&self.stats);
         Box::pin(async move {
-            let started = Instant::now();
+            let started = command.map(|_| crate::util::monotonic::Instant::now());
             let result = next().await;
-            if let Some(command) = command {
+            if let (Some(command), Some(started)) = (command, started) {
                 stats.record_rpc(command, started.elapsed());
             }
             if let Ok(response) = &result {

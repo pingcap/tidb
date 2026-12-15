@@ -100,6 +100,11 @@ impl<S: PdClient> TikvSnapshot<S> {
         }
     }
 
+    /// The client snapshot this one reads through.
+    pub(crate) fn kv_snapshot(&self) -> &Arc<tikv_client::transaction::KvSnapshot<S>> {
+        self.union.inner().get_snapshot()
+    }
+
     /// The timestamp this snapshot reads at.
     #[must_use]
     pub const fn read_ts(&self) -> u64 {

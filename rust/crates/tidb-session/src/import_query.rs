@@ -80,7 +80,7 @@ impl Session {
         // Like the plan cache, take the tables that the planner resolved for
         // the statement, including those in the views it expands.
         let ids: Vec<i64> = self
-            .stmt_related_table_ids
+            .statement_handles.stmt_related_table_ids
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
@@ -130,7 +130,7 @@ impl Session {
         // Preprocess the IMPORT INTO statement as it is, then plan its SELECT.
         tidb_planner::preprocess::check_param_marker(&import_stmt).map_err(DriverError::from)?;
         // Each statement starts with no related tables.
-        self.stmt_related_table_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        self.statement_handles.stmt_related_table_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         let stmt = tidb_ast::Stmt::Dml(tidb_ast::NodeBox::new(tidb_ast::DmlStmt::ImportInto(Box::new(import_stmt))));
         // Go's preprocessor (`staleReadProcessor.OnSelectTable`) marks a
         // statement whose SELECT reads a table AS OF a time stale.
@@ -162,7 +162,7 @@ impl Session {
         import_sql: &str,
         column_cnt: usize,
         mem_quota: i64,
-        output: &crossbeam_channel::Sender<QueryChunk>,
+        output: &tidb_goruntime::chan::Sender<QueryChunk>,
     ) -> Result<(), DriverError> {
         let (import_stmt, node) = self.prepare_import_query(q, import_sql)?;
         let result = self.run_prepared_import_query(ctx, &import_stmt, &node, column_cnt, mem_quota, output);
@@ -220,7 +220,7 @@ impl Session {
         node: &tidb_ast::QueryStmt,
         column_cnt: usize,
         mem_quota: i64,
-        output: &crossbeam_channel::Sender<QueryChunk>,
+        output: &tidb_goruntime::chan::Sender<QueryChunk>,
     ) -> Result<(), DriverError> {
         // Reset with the IMPORT INTO statement, so the SELECT is evaluated
         // under the same statement flags as classic IMPORT INTO.
@@ -299,7 +299,7 @@ fn query_source_table(is: &tidb_infoschema::SessionExtendedInfoSchema, id: i64) 
 fn send_query_chunks(
     ctx: &Context,
     source: &mut tidb_executor::ImportSelectSource,
-    output: &crossbeam_channel::Sender<QueryChunk>,
+    output: &tidb_goruntime::chan::Sender<QueryChunk>,
 ) -> Result<(), DriverError> {
     let mut row_id = 0i64;
     while let Some(rows) = source.next_chunk()? {
@@ -314,8 +314,8 @@ fn send_query_chunks(
             }
             match output.send_timeout(chunk, std::time::Duration::from_millis(50)) {
                 Ok(()) => break,
-                Err(crossbeam_channel::SendTimeoutError::Timeout(back)) => chunk = back,
-                Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => return Err(unknown("context canceled")),
+                Err(tidb_goruntime::chan::SendTimeoutError::Timeout(back)) => chunk = back,
+                Err(tidb_goruntime::chan::SendTimeoutError::Disconnected(_)) => return Err(unknown("context canceled")),
             }
         }
         row_id += count;

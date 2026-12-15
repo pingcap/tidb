@@ -36,7 +36,7 @@ use std::sync::{Arc, PoisonError};
 use tidb_goruntime::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{bounded, Receiver, Sender};
+use tidb_goruntime::chan::{bounded, Receiver, Sender};
 use tidb_mysql::errors::FormatArg;
 use tidb_terror::TerrorError;
 
@@ -539,18 +539,18 @@ mod kill_event_channel_tests {
         assert!(first.same_channel(&second));
         assert!(matches!(
             first.try_recv(),
-            Err(crossbeam_channel::TryRecvError::Empty)
+            Err(tidb_goruntime::chan::TryRecvError::Empty)
         ));
 
         // `close(ch)`: every receiver becomes permanently ready.
         killer.send_kill_signal_with_reason(KillSignal::QueryInterrupted, "killed");
         assert_eq!(
             first.recv_timeout(std::time::Duration::from_secs(1)),
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+            Err(tidb_goruntime::chan::RecvTimeoutError::Disconnected)
         );
         assert!(matches!(
             second.try_recv(),
-            Err(crossbeam_channel::TryRecvError::Disconnected)
+            Err(tidb_goruntime::chan::TryRecvError::Disconnected)
         ));
         // A receiver taken after the trigger is ready at once, and reset
         // starts a fresh, untriggered channel for the next statement.
@@ -558,14 +558,14 @@ mod kill_event_channel_tests {
         assert!(late.same_channel(&first));
         assert_eq!(
             late.try_recv(),
-            Err(crossbeam_channel::TryRecvError::Disconnected)
+            Err(tidb_goruntime::chan::TryRecvError::Disconnected)
         );
         killer.reset();
         let fresh = killer.get_kill_event_chan();
         assert!(!fresh.same_channel(&first));
         assert!(matches!(
             fresh.try_recv(),
-            Err(crossbeam_channel::TryRecvError::Empty)
+            Err(tidb_goruntime::chan::TryRecvError::Empty)
         ));
     }
 
@@ -578,11 +578,11 @@ mod kill_event_channel_tests {
         assert!(first.same_channel(&second));
         assert_eq!(
             first.try_recv(),
-            Err(crossbeam_channel::TryRecvError::Disconnected)
+            Err(tidb_goruntime::chan::TryRecvError::Disconnected)
         );
         assert_eq!(
             second.try_recv(),
-            Err(crossbeam_channel::TryRecvError::Disconnected)
+            Err(tidb_goruntime::chan::TryRecvError::Disconnected)
         );
     }
 
@@ -621,7 +621,7 @@ mod kill_event_channel_tests {
 #[cfg(all(test, feature = "failpoints"))]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
+    use tidb_goruntime::chan as mpsc;
     use std::thread;
     use std::time::Duration;
 
@@ -646,13 +646,13 @@ mod tests {
         let receiver = killer.get_kill_event_chan();
         assert!(matches!(
             receiver.try_recv(),
-            Err(crossbeam_channel::TryRecvError::Empty)
+            Err(tidb_goruntime::chan::TryRecvError::Empty)
         ));
 
         let killer = Arc::new(SqlKiller::default());
         let reason = "memory usage exceeds the instance limit";
         let after_reset_killer = Arc::clone(&killer);
-        let (sent_tx, sent_rx) = mpsc::channel();
+        let (sent_tx, sent_rx) = mpsc::unbounded();
         let stale_receiver = killer.get_kill_event_chan();
         tidb_failpoint::enable_call("github.com/pingcap/tidb/pkg/util/sqlkiller/afterResetKillSignalSwap", move |_| {
             assert!(after_reset_killer.kill_event.state.try_lock().is_err());
@@ -669,7 +669,7 @@ mod tests {
         killer.reset();
         assert!(matches!(
             stale_receiver.try_recv(),
-            Err(crossbeam_channel::TryRecvError::Disconnected)
+            Err(tidb_goruntime::chan::TryRecvError::Disconnected)
         ));
         sent_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         tidb_failpoint::disable("github.com/pingcap/tidb/pkg/util/sqlkiller/afterResetKillSignalSwap");
@@ -685,7 +685,7 @@ mod tests {
         let receiver = killer.get_kill_event_chan();
         assert_eq!(
             receiver.try_recv(),
-            Err(crossbeam_channel::TryRecvError::Disconnected)
+            Err(tidb_goruntime::chan::TryRecvError::Disconnected)
         );
     }
 }

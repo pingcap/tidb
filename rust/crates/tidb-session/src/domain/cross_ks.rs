@@ -30,7 +30,7 @@ struct Workers {
     server_info: Option<SyncerRunner>,
     info_schema: Option<InfoSchemaSyncer>,
     schema_version: Option<tidb_ddl::schema_sync::SchemaSyncAck>,
-    min_job_stop: Option<std::sync::mpsc::Sender<()>>,
+    min_job_stop: Option<tidb_goruntime::chan::Sender<()>>,
     min_job_thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -279,7 +279,7 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
             &mut run_min_job_id,
         );
         if run_min_job_id {
-            let (stop, stopped) = std::sync::mpsc::channel();
+            let (stop, stopped) = tidb_goruntime::chan::unbounded();
             workers.min_job_stop = Some(stop);
             let min_job_pool = pool.clone();
             workers.min_job_thread=Some(std::thread::Builder::new().name("cross-ks-min-job-id".into()).spawn(move || {

@@ -411,7 +411,7 @@ pub struct RetryClient<Cl = Cluster> {
     /// pd-client `innerClient.routerClient` and what creating one takes.
     router_client: std::sync::OnceLock<Arc<RouterClientSlot>>,
     /// pd-client `routerClientInitializer`.
-    router_initializer: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    router_initializer: tokio::sync::Mutex<Option<super::home::Task<()>>>,
 }
 
 impl<Cl> RetryClient<Cl> {
@@ -639,7 +639,8 @@ impl RetryClient<Cluster> {
             slot.enable().await;
         }
         let cancellation = self.cancellation.clone();
-        let initializer = tokio::spawn(async move {
+        // Go `go c.routerClientInitializer()`: a pd-client goroutine.
+        let initializer = super::home::spawn(async move {
             log::info!("[pd] start router client initializer");
             loop {
                 let changed = async {

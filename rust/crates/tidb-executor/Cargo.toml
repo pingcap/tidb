@@ -200,7 +200,6 @@ base64 = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
 crc32fast = { workspace = true }
-crossbeam-channel = "0.5"
 flate2 = { workspace = true }
 zstd.workspace = true
 snap.workspace = true

@@ -1,0 +1,136 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Go `time.Now()`'s monotonic reading for code that only measures
+//! durations. [`Instant`] reads [`crate::proc::nanotime`] (the generic
+//! timer's counter on aarch64, about 1 ns) where `std::time::Instant::now`
+//! costs about 20 ns on macOS; a statement and its RPCs read the clock
+//! dozens of times. It is a type of its own, so it never mixes with std's.
+
+use std::ops::{Add, AddAssign, Sub, SubAssign};
+use std::time::Duration;
+
+/// A monotonic instant in [`crate::proc::nanotime`] nanoseconds, with
+/// `std::time::Instant`'s API.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Instant(u64);
+
+impl Instant {
+    /// The current instant.
+    #[must_use]
+    #[inline]
+    pub fn now() -> Self {
+        Self(crate::proc::nanotime())
+    }
+
+    /// The time since this instant (zero if the clock reads earlier).
+    #[must_use]
+    #[inline]
+    pub fn elapsed(&self) -> Duration {
+        Self::now().saturating_duration_since(*self)
+    }
+
+    /// The time from `earlier` to this instant (zero if `earlier` is later,
+    /// as std's saturates).
+    #[must_use]
+    #[inline]
+    pub fn duration_since(&self, earlier: Self) -> Duration {
+        self.saturating_duration_since(earlier)
+    }
+
+    /// See [`Self::duration_since`].
+    #[must_use]
+    #[inline]
+    pub fn saturating_duration_since(&self, earlier: Self) -> Duration {
+        Duration::from_nanos(self.0.saturating_sub(earlier.0))
+    }
+
+    /// The time from `earlier` to this instant, `None` if `earlier` is later.
+    #[must_use]
+    #[inline]
+    pub fn checked_duration_since(&self, earlier: Self) -> Option<Duration> {
+        self.0.checked_sub(earlier.0).map(Duration::from_nanos)
+    }
+
+    /// This instant moved forward by `duration`, `None` on overflow.
+    #[must_use]
+    #[inline]
+    pub fn checked_add(&self, duration: Duration) -> Option<Self> {
+        u64::try_from(duration.as_nanos()).ok().and_then(|nanos| self.0.checked_add(nanos)).map(Self)
+    }
+
+    /// This instant moved back by `duration`, `None` before the clock's zero.
+    #[must_use]
+    #[inline]
+    pub fn checked_sub(&self, duration: Duration) -> Option<Self> {
+        u64::try_from(duration.as_nanos()).ok().and_then(|nanos| self.0.checked_sub(nanos)).map(Self)
+    }
+}
+
+impl Add<Duration> for Instant {
+    type Output = Self;
+
+    fn add(self, duration: Duration) -> Self {
+        self.checked_add(duration).expect("overflow when adding duration to instant")
+    }
+}
+
+impl AddAssign<Duration> for Instant {
+    fn add_assign(&mut self, duration: Duration) {
+        *self = *self + duration;
+    }
+}
+
+impl Sub<Duration> for Instant {
+    type Output = Self;
+
+    fn sub(self, duration: Duration) -> Self {
+        self.checked_sub(duration).expect("overflow when subtracting duration from instant")
+    }
+}
+
+impl SubAssign<Duration> for Instant {
+    fn sub_assign(&mut self, duration: Duration) {
+        *self = *self - duration;
+    }
+}
+
+impl Sub<Instant> for Instant {
+    type Output = Duration;
+
+    fn sub(self, earlier: Self) -> Duration {
+        self.duration_since(earlier)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Instant;
+    use std::time::Duration;
+
+    /// The fast clock is monotonic and runs at std's rate.
+    #[test]
+    fn measures_durations_like_std() {
+        let (fast, std) = (Instant::now(), std::time::Instant::now());
+        std::thread::sleep(Duration::from_millis(20));
+        let (fast, std) = (fast.elapsed(), std.elapsed());
+        assert!(fast >= Duration::from_millis(20), "{fast:?}");
+        let drift = fast.abs_diff(std);
+        assert!(drift < Duration::from_millis(2), "fast {fast:?} std {std:?}");
+        let later = Instant::now();
+        assert!(later >= Instant::now() - Duration::from_secs(1));
+        assert_eq!(later - (later + Duration::from_millis(5)), Duration::ZERO);
+        assert_eq!((later + Duration::from_millis(5)) - later, Duration::from_millis(5));
+    }
+}

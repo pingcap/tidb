@@ -526,7 +526,7 @@ fn test_add_index_merge_conflict_with_pessimistic() {
 
     let errs = Errs::default();
     let run_pessimistic_txn = Arc::new(AtomicBool::new(false));
-    let (after_pess_dml_tx, after_pess_dml) = std::sync::mpsc::sync_channel::<()>(1);
+    let (after_pess_dml_tx, after_pess_dml) = tidb_goruntime::chan::bounded::<()>(1);
     let step = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", {
         let (tk2, errs, run_pessimistic_txn) = (tk2.clone(), errs.clone(), run_pessimistic_txn.clone());
         let after_pess_dml_tx = Mutex::new(after_pess_dml_tx);
@@ -548,7 +548,7 @@ fn test_add_index_merge_conflict_with_pessimistic() {
             }
         }
     });
-    let (after_commit_tx, after_commit) = std::sync::mpsc::sync_channel::<()>(1);
+    let (after_commit_tx, after_commit) = tidb_goruntime::chan::bounded::<()>(1);
     let mut ddl = tk.new_tk();
     ddl.must_exec("use test");
     let alter = std::thread::spawn(move || {
@@ -585,7 +585,7 @@ fn test_next_gen_pessimistic_txn_not_fail_with_temp_index() {
 
     let lookup = shared(tk.new_tk());
     let started = Arc::new(AtomicBool::new(false));
-    let (txn_done_tx, txn_done) = std::sync::mpsc::sync_channel::<Option<String>>(1);
+    let (txn_done_tx, txn_done) = tidb_goruntime::chan::bounded::<Option<String>>(1);
     let tk2 = shared(tk.new_tk());
     let _synced = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", {
         let (lookup, started, tk2) = (lookup.clone(), started.clone(), tk2.clone());
@@ -600,7 +600,7 @@ fn test_next_gen_pessimistic_txn_not_fail_with_temp_index() {
                 return;
             }
             // let the user transaction acquire pessimistic lock first
-            let (ready_tx, ready) = std::sync::mpsc::sync_channel::<()>(1);
+            let (ready_tx, ready) = tidb_goruntime::chan::bounded::<()>(1);
             let tk2 = tk2.clone();
             let done = txn_done_tx.lock().unwrap().take().unwrap();
             std::thread::spawn(move || {
@@ -609,7 +609,7 @@ fn test_next_gen_pessimistic_txn_not_fail_with_temp_index() {
                 tk2.must_exec("begin pessimistic");
                 tk2.must_exec("update t_pess set b = b + 10 where id = 1");
                 ready_tx.send(()).unwrap();
-                std::thread::sleep(std::time::Duration::from_millis(200));
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(200));
                 let _ = done.send(tk2.exec_to_err("commit").map(|error| error.error_string()));
             });
             // Wait for the txn to hold the pessimistic lock

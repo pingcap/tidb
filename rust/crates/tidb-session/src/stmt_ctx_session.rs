@@ -520,10 +520,6 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         Session::with_txn_catalog(self, body)
     }
 
-    fn view_definer_privilege_check(&self) -> Option<tidb_sessionctx::ViewDefinerPrivilegeCheck> {
-        Session::request_verification_with_user(self)
-    }
-
     fn sys_warning_count(&self) -> usize {
         Session::sys_warning_count(self)
     }
@@ -539,8 +535,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
     /// A session with no owner manager runs its node's DDL itself, as Go's
     /// mock store's one node is the owner.
     fn ddl_owner_info(&self) -> Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>> {
-        let owner = self.ddl_owner_manager.clone();
-        Some(std::sync::Arc::new(move || owner.as_ref().is_none_or(|owner| owner.is_owner())))
+        Some(self.statement_handles.ddl_owner_info())
     }
 
     fn session_txn_future(&self) -> Option<std::sync::Arc<dyn tidb_sessionctx::SessionTxnFuture>> {
@@ -555,20 +550,12 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         self.min_safe_ts_provider.clone()
     }
 
-    fn session_privilege_check(&self) -> Option<tidb_sessionctx::SessionPrivilegeCheck> {
-        Session::session_privilege_check(self)
-    }
-
-    fn schema_read_only_write_check(&self) -> Option<tidb_sessionctx::SchemaReadOnlyWriteCheck> {
-        Session::schema_read_only_write_check(self)
-    }
-
     fn sequence_read_only_check(&self) -> Option<tidb_sessionctx::SequenceReadOnlyCheck> {
         Session::sequence_read_only_check(self)
     }
 
-    fn dynamic_privilege_check(&self) -> Option<tidb_sessionctx::DynamicPrivilegeCheck> {
-        Session::dynamic_privilege_check(self)
+    fn statement_privilege_checks(&self) -> tidb_executor::stmt_ctx_build::StatementPrivilegeChecks {
+        Session::statement_privilege_checks(self)
     }
 
     fn pessimistic_constraint_check_in_place(&self) -> bool {
@@ -580,10 +567,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
     }
 
     fn related_table_ids_recorder(&self) -> Option<tidb_variable::MdlRelatedTableRecorder> {
-        let ids = std::sync::Arc::clone(&self.stmt_related_table_ids);
-        Some(std::sync::Arc::new(move |id| {
-            ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id);
-        }))
+        Some(self.statement_handles.related_table_ids_recorder())
     }
 
     fn locked_tables(&self) -> Option<tidb_sessionctx::LockedTables> {

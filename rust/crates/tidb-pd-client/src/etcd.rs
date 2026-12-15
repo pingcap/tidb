@@ -1167,7 +1167,7 @@ where
                 );
                 last_error = Some(error);
                 if attempt + 1 < retry_cnt {
-                    std::thread::sleep(KEY_OP_RETRY_INTERVAL);
+                    tidb_goruntime::proc::sleep(KEY_OP_RETRY_INTERVAL);
                 }
             }
         }

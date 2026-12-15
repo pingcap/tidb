@@ -21,7 +21,8 @@ use tidb_goruntime::sync::Mutex;
 use tidb_goruntime::goroutine::GoHandle;
 
 use tidb_goruntime::goroutine::GiveBack;
-use crossbeam_channel::{bounded, select_biased, Receiver, Sender};
+use tidb_goruntime::chan::{bounded, Receiver, Sender};
+use tidb_goruntime::select_biased;
 
 use crate::{ExecError, Executor, ExecutorMeta};
 use tidb_chunk::chunk::Chunk;

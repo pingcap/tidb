@@ -30,7 +30,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use crossbeam_channel::RecvTimeoutError;
+use tidb_goruntime::chan::RecvTimeoutError;
 use tidb_timer::go_time::{GoTime, MINUTE};
 use tidb_timer::mem_store::{new_mem_timer_watch_event_notifier, new_memory_timer_store};
 use tidb_timer::store::{
@@ -77,7 +77,7 @@ fn test_mem_notifier_closes_with_pending_sends() {
         notifier.notify(WatchTimerEventType::Update, &i.to_string());
     }
 
-    let (stopped_tx, stopped_rx) = crossbeam_channel::bounded(1);
+    let (stopped_tx, stopped_rx) = tidb_goruntime::chan::bounded(1);
     let closer = std::thread::spawn(move || {
         notifier.close();
         stopped_tx.send(()).unwrap();
@@ -784,7 +784,7 @@ fn run_notifier_test(notifier: std::sync::Arc<dyn TimerWatchEventNotifier>) {
     let (ctx2, cancel_fn2) = Context::with_cancel();
     let watcher2 = notifier.watch(&ctx2);
 
-    std::thread::sleep(Duration::from_secs(1));
+    tidb_goruntime::proc::sleep(Duration::from_secs(1));
     notifier.notify(WatchTimerEventType::Create, "1");
     notifier.notify(WatchTimerEventType::Create, "2");
     notifier.notify(WatchTimerEventType::Update, "1");
@@ -838,10 +838,10 @@ fn run_notifier_test(notifier: std::sync::Arc<dyn TimerWatchEventNotifier>) {
     notifier.notify(WatchTimerEventType::Create, "5");
     notifier.close();
     let watcher3 = notifier.watch(&Context::background());
-    std::thread::sleep(Duration::from_secs(1));
+    tidb_goruntime::proc::sleep(Duration::from_secs(1));
     notifier.notify(WatchTimerEventType::Delete, "4");
     let watcher4 = notifier.watch(&Context::background());
-    std::thread::sleep(Duration::from_secs(1));
+    tidb_goruntime::proc::sleep(Duration::from_secs(1));
     check_watcher_closed(&watcher2, false);
     check_watcher_closed(&watcher3, true);
     check_watcher_closed(&watcher4, true);

@@ -374,7 +374,7 @@ mod tests {
 
     /// Serves `service` on a local port.
     fn serve_peer<S: tikvpb::tikv_server::Tikv>(service: S) -> (std::net::SocketAddr, ServedPeer) {
-        let (ready, receive) = std::sync::mpsc::channel();
+        let (ready, receive) = tidb_goruntime::chan::unbounded();
         let (stop, done) = tokio::sync::oneshot::channel();
         let worker = std::thread::spawn(move || {
             tokio::runtime::Builder::new_multi_thread()
@@ -2208,7 +2208,7 @@ mod tests {
             );
             // The incoming identity loads default roles from the shared registry.
             // A store session blocks on its own runtime, so it runs off this one.
-            std::thread::scope(|scope| {
+            tidb_goruntime::thread::scope(|scope| {
                 scope.spawn(|| {
                     for sql in [
                         "CREATE ROLE observer",
@@ -2624,7 +2624,7 @@ mod tests {
             }
         }
         let service = Recorder(inner, captured.clone());
-        let (ready, receive) = std::sync::mpsc::channel();
+        let (ready, receive) = tidb_goruntime::chan::unbounded();
         let (stop, done) = tokio::sync::oneshot::channel();
         let worker = std::thread::spawn(move || {
             tokio::runtime::Builder::new_multi_thread()

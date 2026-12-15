@@ -316,7 +316,7 @@ impl ClosedEngine<'_> {
                 Err(e) if !e.retryable => return Err(e),
                 Err(e) => {
                     last = Some(e);
-                    std::thread::sleep(self.engine.backend.retry_import_delay());
+                    tidb_goruntime::proc::sleep(self.engine.backend.retry_import_delay());
                 }
             }
         }

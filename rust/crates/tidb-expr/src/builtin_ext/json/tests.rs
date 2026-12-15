@@ -347,7 +347,7 @@ fn json_schema_valid_resolves_file_and_http_references() {
                 Ok(connection) => break connection,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     assert!(Instant::now() < deadline, "schema request did not arrive");
-                    std::thread::sleep(Duration::from_millis(5));
+                    tidb_goruntime::proc::sleep(Duration::from_millis(5));
                 }
                 Err(error) => panic!("accept schema request: {error}"),
             }

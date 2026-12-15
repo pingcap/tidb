@@ -471,19 +471,14 @@ impl MemArbitrator {
 
         let m = Arc::clone(self);
         std::thread::spawn(move || {
-            let ticker = crossbeam_channel::tick(duration);
+            let ticker = tidb_goruntime::chan::tick(duration);
             while m.control_running.load(SeqCst) {
-                let mut sel = Select::new();
-                let op_tick = sel.recv(&ticker);
-                let _op_notif = sel.recv(&m.notifer.rx);
-                let op = sel.select();
-                if op.index() == op_tick {
-                    let _ = op.recv(&ticker);
-                    m.weak_wake();
-                } else {
-                    let _ = op.recv(&m.notifer.rx);
-                    m.notifer.clear();
-                    m.tick();
+                tidb_goruntime::select! {
+                    recv(ticker) -> _ => m.weak_wake(),
+                    recv(m.notifer.rx) -> _ => {
+                        m.notifer.clear();
+                        m.tick();
+                    }
                 }
             }
             drop(finish_tx); // close(finishCh)

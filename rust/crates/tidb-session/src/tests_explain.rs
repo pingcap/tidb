@@ -357,6 +357,22 @@ fn process_stats_info_reports_the_get_stats_table_version() {
     assert_eq!(stats_info(&mut session), Some(0));
 }
 
+/// Go `SetProcessInfo` builds `BriefBinaryPlan` before it publishes the
+/// process info: encoding it holds no lock that the statement's RPC
+/// taggers or a processlist reader take.
+#[test]
+fn the_brief_plan_is_encoded_outside_the_process_plan_lock() {
+    let session = Session::new();
+    let cell = Arc::clone(&session.process_plan_info);
+    let probe = Arc::clone(&cell);
+    cell.lock().unwrap().brief_plan_source = Some(tidb_stmtctx::BriefPlanSource(Arc::new(move || {
+        assert!(probe.try_lock().is_ok(), "the process plan cell is locked while the brief plan encodes");
+        "plan".to_owned()
+    })));
+    session.materialize_brief_binary_plan_if_pending();
+    assert_eq!(cell.lock().unwrap().brief_binary_plan, "plan");
+}
+
 #[test]
 fn ordinary_execution_publishes_the_brief_binary_plan() {
     let registry = process::ProcessRegistry::default();
@@ -414,13 +430,9 @@ fn ordinary_execution_publishes_the_brief_binary_plan() {
     );
 }
 
-/// The brief binary plan Go's `SetProcessInfo(..., mysql.ComSleep, ...)`
-/// re-encodes when a statement ends is rendered when the process info is
-/// first read, to the same bytes, and once. A planless statement that
-/// replaces the plan drops the pending render without running it; a binary
-/// EXECUTE that keeps the plan renders it exactly once.
+/// A planless SET hides the last plan. Binary EXECUTE keeps its bytes.
 #[test]
-fn the_finished_statement_brief_plan_renders_on_first_read() {
+fn the_finished_statement_brief_plan_follows_the_published_plan() {
     let registry = process::ProcessRegistry::default();
     let mut session = Session::new();
     let guard = registry.register(
@@ -435,80 +447,15 @@ fn the_finished_statement_brief_plan_renders_on_first_read() {
     session.run("INSERT INTO src VALUES (1), (2)").unwrap();
 
     session.run("SELECT * FROM src WHERE a > 0").unwrap();
-    let pending = session
-        .process_plan_info
-        .lock()
-        .unwrap()
-        .finished_brief_plan_source
-        .clone()
-        .expect("the ended statement's encoding is pending");
-    let finished = (pending.0)();
-    assert!(!finished.is_empty());
-    let info = tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 41)
-        .expect("registered process");
-    assert_eq!(
-        info.brief_binary_plan, finished,
-        "the read renders the end-of-statement encoding"
-    );
-    {
-        let cell = session.process_plan_info.lock().unwrap();
-        assert!(cell.finished_brief_plan_source.is_none(), "rendered once");
-        assert_eq!(cell.brief_binary_plan, finished);
-    }
-
-    // Swaps the ended statement's pending render for one that counts its
-    // runs; returns the counter and the bytes the render produces.
-    let count_pending_render = |session: &Session| {
-        let mut cell = session.process_plan_info.lock().unwrap();
-        let inner = cell
-            .finished_brief_plan_source
-            .take()
-            .expect("the ended statement's encoding is pending");
-        let expected = (inner.0)();
-        let renders = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = Arc::clone(&renders);
-        cell.finished_brief_plan_source =
-            Some(tidb_stmtctx::BriefPlanSource(Arc::new(move || {
-                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                (inner.0)()
-            })));
-        (renders, expected)
-    };
-    let renders_of = |renders: &Arc<std::sync::atomic::AtomicUsize>| {
-        renders.load(std::sync::atomic::Ordering::SeqCst)
-    };
-
-    // A successful SET publishes a plan that renders no rows: the unread
-    // plan is unreachable, so its render (and the context and catalog
-    // snapshot it holds) is dropped unrun.
-    session.run("SELECT a FROM src WHERE a > 1").unwrap();
-    let (renders, _) = count_pending_render(&session);
     session.run("SET @lazy_brief = 1").unwrap();
-    {
-        let cell = session.process_plan_info.lock().unwrap();
-        assert!(cell.explain_marker);
-        assert!(
-            cell.previous_brief_plan_source.is_none(),
-            "dropped with the plan"
-        );
-    }
-    assert!(matches!(
-        registry.plan_of(41),
-        tidb_sessmgr::ProcessPlan::Explain
-    ));
-    tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 41)
-        .expect("registered process");
-    assert_eq!(renders_of(&renders), 0, "never rendered");
-    assert_eq!(Arc::strong_count(&renders), 1, "the render is released");
+    assert!(matches!(registry.plan_of(41), tidb_sessmgr::ProcessPlan::Explain));
 
-    // A binary EXECUTE's plan is nil, so it keeps the last valid plan, which
-    // it renders once to keep; later reads reuse those bytes.
     session.run("SELECT a FROM src WHERE a > 1").unwrap();
-    let (renders, expected) = count_pending_render(&session);
+    let expected = session.process_plan_info.lock().unwrap().brief_binary_plan.clone();
+    assert!(!expected.is_empty());
     session.set_binary_prepared_execution(true);
     session.run("SELECT * FROM src").unwrap();
     session.set_binary_prepared_execution(false);
-    assert_eq!(renders_of(&renders), 1, "rendered to keep the plan");
     let tidb_sessmgr::ProcessPlan::Plan(kept) = registry.plan_of(41) else {
         panic!("the binary EXECUTE keeps the last valid plan");
     };
@@ -516,7 +463,6 @@ fn the_finished_statement_brief_plan_renders_on_first_read() {
     let info = tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 41)
         .expect("registered process");
     assert_eq!(info.brief_binary_plan, expected);
-    assert_eq!(renders_of(&renders), 1, "exactly once");
 }
 
 /// `EXPLAIN <select>` reports the plan this tier would run, in Go's five
@@ -2203,6 +2149,43 @@ fn determinate_explain_reports_the_pseudo_table_get_stats_table_returns() {
         determinate.ends_with("stats:pseudo"),
         "determinate mode plans from a PseudoTable: {determinate}"
     );
+}
+
+/// A test's published table is the one later lookups return, even when the
+/// cache's admission of an earlier object for the key is still queued (as
+/// ANALYZE's may be): a second admission of a key is rejected by the LFU,
+/// which keeps the first object, so Go tests wait with
+/// `h.Cache().WaitForAsyncUpdates()` before replacing it.
+#[test]
+fn a_published_table_replaces_one_still_being_admitted() {
+    let mut session = Session::new();
+    session.run("CREATE TABLE t(a INT, b INT)").unwrap();
+    session.run("INSERT INTO t VALUES (1,1),(2,2)").unwrap();
+    session.run("ANALYZE TABLE t").unwrap();
+    let shared = session.shared_catalog();
+    let id = match shared.lock().unwrap().table_in("test", "t").unwrap() {
+        tidb_infoschema::TableEntry::Kv(table) => table.table_id(),
+        _ => panic!("t is not a KV table"),
+    };
+    let analyzed = session.stats_table_for_test(id).expect("analyzed");
+    for round in 0..20 {
+        // A key the cache has never held: each publish of it starts as an
+        // admission.
+        let key = id + 1_000 + round;
+        let copy = || {
+            let mut table = analyzed.copy_as(tidb_stats::CopyIntent::AllDataWritable);
+            table.hist_coll.physical_id = key;
+            Arc::new(table)
+        };
+        let (first, second) = (copy(), copy());
+        session.update_stats_cache_with(vec![first]);
+        session.update_stats_cache_with(vec![Arc::clone(&second)]);
+        session.node().domain().stats.wait_for_async_updates();
+        assert!(
+            Arc::ptr_eq(&session.stats_table_for_test(key).expect("published"), &second),
+            "round {round}: the cache kept the first table"
+        );
+    }
 }
 
 /// Port of Go `TestPartialStatsInExplain`'s SQL matrix. The compact in-memory
@@ -10009,6 +9992,9 @@ fn an_index_join_charges_its_inner_index_lookup_like_go() {
             session.run("CREATE TABLE u (id INT PRIMARY KEY, a INT, b INT, KEY(a))").unwrap();
             session.run("INSERT INTO u SELECT a + 1000, a, b FROM t WHERE a <= 50").unwrap();
         }
+        // The INSERTs' background secondaries must land first: a lookup
+        // meeting one of their locks falls back from its store batch.
+        session.commit_wait_group().wait();
         if let Some(size) = lookup_size {
             session.run(&format!("SET @@tidb_index_lookup_size = {size}")).unwrap();
         }
@@ -10065,7 +10051,12 @@ fn a_global_index_lookup_cuts_its_tasks_at_response_chunks_like_go() {
         .run("CREATE TABLE t (a INT, b INT, c INT, PRIMARY KEY (a) NONCLUSTERED, UNIQUE KEY ub (b) GLOBAL) PARTITION BY HASH(a) PARTITIONS 2")
         .unwrap();
     let values = (1..=100).map(|x| format!("({x}, {x}, {})", x % 5)).collect::<Vec<_>>().join(", ");
+    // The INSERT's secondaries commit in the background: a lookup meeting
+    // one of their locks falls back from its store batch and resolves it,
+    // RPCs Go's recording does not have. Go's session commit wait group
+    // orders the read after them.
     session.run(&format!("INSERT INTO t VALUES {values}")).unwrap();
+    session.commit_wait_group().wait();
     session.run("SET tidb_index_lookup_size = 2").unwrap();
     let sql = "SELECT * FROM t USE INDEX(ub) WHERE b > 1";
     let rows = row_text(session.run(&format!("EXPLAIN ANALYZE {sql}")));
@@ -10126,6 +10117,9 @@ fn a_narrowed_global_index_lookup_filters_its_entries_in_the_store_like_go() {
             .unwrap();
         let values = (1..=100).map(|x| format!("({x}, {x}, {})", x % 5)).collect::<Vec<_>>().join(", ");
         session.run(&format!("INSERT INTO t VALUES {values}")).unwrap();
+        // The INSERTs' background secondaries must land first: a lookup
+        // meeting one of their locks falls back from its store batch.
+        session.commit_wait_group().wait();
         if let Some(size) = lookup_size {
             session.run(&format!("SET tidb_index_lookup_size = {size}")).unwrap();
         }
@@ -10177,6 +10171,9 @@ fn a_keep_order_global_index_lookup_reads_its_index_remotely_like_go() {
             .unwrap();
         let values = (1..=100).map(|x| format!("({x}, {x}, {})", x % 5)).collect::<Vec<_>>().join(", ");
         session.run(&format!("INSERT INTO t VALUES {values}")).unwrap();
+        // The INSERTs' background secondaries must land first: a lookup
+        // meeting one of their locks falls back from its store batch.
+        session.commit_wait_group().wait();
         if let Some(size) = lookup_size {
             session.run(&format!("SET tidb_index_lookup_size = {size}")).unwrap();
         }

@@ -8,12 +8,14 @@ repository.workspace = true
 description = "The Go runtime and standard-library semantics the TiDB Rust rewrite reproduces."
 
 [dependencies]
-async-lock = "3.5"
 bytes.workspace = true
 corosensei = "0.3.4"
 crossbeam-channel = "0.5"
+parking_lot = "0.12"
 event-listener = "5.4"
+lock_api = "0.4"
 itoa = "1"
+libc = "0.2"
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 stacker.workspace = true
@@ -24,8 +26,10 @@ tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 [lints.rust]
 missing_docs = "warn"
 unconditional_recursion = "deny"
-# `proc` switches goroutine stacks (`#[allow(unsafe_code)]` on that module
-# only); every other module stays safe, as the workspace's `forbid` asks.
+# `proc` switches goroutine stacks, `chan` keeps Go's hchan fields under
+# the channel lock and `golock` builds lock guards over its raw locks
+# (`#[allow(unsafe_code)]` on those three modules only); every other module
+# stays safe, as the workspace's `forbid` asks.
 unsafe_code = "deny"
 
 [lints.clippy]

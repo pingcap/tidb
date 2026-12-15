@@ -236,7 +236,8 @@ impl<V: Clone> Store<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Weak, atomic::AtomicUsize, mpsc};
+    use std::sync::{Weak, atomic::AtomicUsize};
+use tidb_goruntime::chan as mpsc;
 
     struct CountedValue(Arc<AtomicUsize>);
 
@@ -300,7 +301,7 @@ mod tests {
             }
         }
 
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::unbounded();
         let lookup = std::thread::spawn(move || {
             let store = Arc::new(Store::new(Duration::from_secs(5)));
             store.set(Item {

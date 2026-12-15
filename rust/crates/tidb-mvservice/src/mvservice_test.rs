@@ -21,7 +21,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
-use crossbeam_channel::{bounded, Receiver, Sender};
+use tidb_goruntime::chan::{bounded, Receiver, Sender};
 use tidb_gocontext::Context;
 use tidb_timer::go_time::{GoTime, HOUR, MINUTE, SECOND};
 
@@ -669,7 +669,7 @@ fn test_mv_service_full_chain_simulation() {
 
     cancel.cancel();
     assert!(
-        matches!(run_done.recv_timeout(Duration::from_secs(1)), Err(crossbeam_channel::RecvTimeoutError::Disconnected)),
+        matches!(run_done.recv_timeout(Duration::from_secs(1)), Err(tidb_goruntime::chan::RecvTimeoutError::Disconnected)),
         "mv service did not stop in time"
     );
 }
@@ -1362,8 +1362,8 @@ fn test_mv_service_maybe_scan_mv_log_accumulation_alerts_uses_strict_greater_tha
 #[test]
 fn test_mv_service_maybe_scan_mv_log_accumulation_alerts_async_and_non_overlapping() {
     let _serial = serial();
-    let (entered_tx, entered_rx) = crossbeam_channel::bounded::<()>(2);
-    let (block_tx, block_rx) = crossbeam_channel::bounded::<()>(0);
+    let (entered_tx, entered_rx) = tidb_goruntime::chan::bounded::<()>(2);
+    let (block_tx, block_rx) = tidb_goruntime::chan::bounded::<()>(0);
     let helper = Arc::new(MockMVServiceHelper::default());
     {
         let mut knobs = helper.knobs.lock().unwrap();
@@ -1377,7 +1377,7 @@ fn test_mv_service_maybe_scan_mv_log_accumulation_alerts_async_and_non_overlappi
 
     let now = mvs_now();
     svc.next_mv_log_accumulation_scan_millis.store(0, SeqCst);
-    let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(1);
+    let (done_tx, done_rx) = tidb_goruntime::chan::bounded::<()>(1);
     {
         let svc = Arc::clone(&svc);
         let now = now.clone();

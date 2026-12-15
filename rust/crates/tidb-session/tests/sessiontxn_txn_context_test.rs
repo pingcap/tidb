@@ -353,7 +353,7 @@ fn test_txn_context_for_stale_read() {
     let is1 = setup.schema_version();
     tk.must_exec("do sleep(0.1)");
     tk.must_exec("set @a=now(6)");
-    std::thread::sleep(std::time::Duration::from_millis(1200));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1200));
 
     // change schema
     tk.must_exec("alter table t2 add column(c1 int)");
@@ -940,7 +940,7 @@ fn test_stale_read_txn_with_autocommit_off() {
     tk.must_exec("create table t (id int primary key, v int)");
     tk.must_exec("insert into t values (1, 10)");
 
-    std::thread::sleep(std::time::Duration::from_millis(1200));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1200));
 
     // Test 1: autocommit=0 should activate a stale-read txn with snapshot isolation
     tk.must_exec("set @@tidb_read_staleness = -1");
@@ -1075,7 +1075,7 @@ fn test_stale_read_no_extra_tso_request() {
     let mut tk = TestKit::new();
     tk.must_exec("use test");
     tk.must_exec("create table t (id int)");
-    std::thread::sleep(std::time::Duration::from_secs(3));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_secs(3));
     let no_tso = || tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/session/assertTSONotRequest", "return(true)");
     {
         let _guard = no_tso();

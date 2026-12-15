@@ -119,8 +119,13 @@ impl tidb_stats_handle::StatisticsSource for ClusterStatisticsSource {
     fn get_physical_table_stats(
         &self,
         physical_id: i64,
-        table: &tidb_stats::PseudoStatsTable,
+        table: &mut dyn FnMut() -> Option<Arc<tidb_stats::PseudoStatsTable>>,
     ) -> Option<Arc<tidb_stats::Table>> {
+        // Go reads the cache first; the table info only shapes a miss.
+        if let Some(statistics) = self.table(physical_id) {
+            return Some(statistics);
+        }
+        let table = table()?;
         self.0
             .get_physical_table_stats(physical_id, table.partitioned, table.cacheable, || {
                 tidb_stats::pseudo_table(&table.info.read(), false, true)
@@ -270,7 +275,7 @@ impl Domain {
 pub struct ClusterApproximateTableCountProvider {
     pub transactions: Arc<dyn ClusterTransactions>,
     pub cache: Arc<Mutex<tidb_pdhelper::ApproximateTableCountCache>>,
-    pub cleanup_tx: std::sync::mpsc::SyncSender<bool>,
+    pub cleanup_tx: tidb_goruntime::chan::Sender<bool>,
     pub cleanup_worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -282,7 +287,7 @@ impl ClusterApproximateTableCountProvider {
                 Duration::from_secs(30),
             ),
         ));
-        let (cleanup_tx, cleanup_rx) = std::sync::mpsc::sync_channel(1);
+        let (cleanup_tx, cleanup_rx) = tidb_goruntime::chan::bounded(1);
         let cleanup_cache = Arc::clone(&cache);
         let cleanup_worker = std::thread::Builder::new()
             .name("pd-helper-cleanup".to_owned())
@@ -296,9 +301,9 @@ impl ClusterApproximateTableCountProvider {
                     .next_expiration_delay(now)
                     .max(Duration::from_micros(1));
                 match cleanup_rx.recv_timeout(wait) {
-                    Ok(true) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    Ok(true) | Err(tidb_goruntime::chan::RecvTimeoutError::Disconnected) => break,
                     Ok(false) => {}
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) => {
                         let now = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .unwrap_or_default();
@@ -804,8 +809,8 @@ pub struct Domain {
     /// channel, which a test build's DDL sends its events to and a test
     /// handles them from (`statstestutil.HandleNextDDLEventWithTxn`).
     ddl_event_ch: (
-        crossbeam_channel::Sender<tidb_ddl_notifier::SchemaChangeEvent>,
-        crossbeam_channel::Receiver<tidb_ddl_notifier::SchemaChangeEvent>,
+        tidb_goruntime::chan::Sender<tidb_ddl_notifier::SchemaChangeEvent>,
+        tidb_goruntime::chan::Receiver<tidb_ddl_notifier::SchemaChangeEvent>,
     ),
     /// Go `analyzeJobsCleanupWorker`, installed after stable `Arc` ownership.
     pub analyze_jobs_cleanup_worker: std::sync::OnceLock<AnalyzeJobsCleanupWorker>,
@@ -847,7 +852,7 @@ pub struct Domain {
     expensive_query_handle: Arc<tidb_expensivequery::Handle>,
     /// Go `do.exit` as the expensive-query handle waits on it: dropped when
     /// the domain closes.
-    expensive_query_exit: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    expensive_query_exit: Mutex<Option<tidb_goruntime::chan::Sender<()>>>,
     /// Whether [`Domain::close`] has run.
     closed: std::sync::atomic::AtomicBool,
     /// Go's process-global approximate table-count cache.
@@ -1157,7 +1162,7 @@ impl Domain {
         let data_lock_waits = Arc::new(ClusterDataLockWaits {
             transactions: Arc::clone(&transactions),
         });
-        let (expensive_query_exit, expensive_query_exited) = std::sync::mpsc::channel();
+        let (expensive_query_exit, expensive_query_exited) = tidb_goruntime::chan::unbounded();
         let approximate_table_counts = Arc::new(ClusterApproximateTableCountProvider::new(
             Arc::clone(&transactions),
         ));
@@ -1219,7 +1224,7 @@ impl Domain {
             dxf_session_pool: std::sync::OnceLock::new(),
             sys_session_connection_ids: Arc::new(std::sync::atomic::AtomicU64::new(1_u64 << 61)),
             ddl_notifier: std::sync::OnceLock::new(),
-            ddl_event_ch: crossbeam_channel::bounded(1000),
+            ddl_event_ch: tidb_goruntime::chan::bounded(1000),
             analyze_jobs_cleanup_worker: std::sync::OnceLock::new(),
             ru_stats_writer: std::sync::OnceLock::new(),
             workload_learning_worker: std::sync::OnceLock::new(),
@@ -2786,17 +2791,17 @@ impl ClusterStatsReadWriter {
 /// The thread of Go `Domain.LoadSigningCertLoop`, stopped when the node is
 /// (Go's `do.exit`).
 pub(crate) struct SigningCertLoop {
-    exit: Option<std::sync::mpsc::Sender<()>>,
+    exit: Option<tidb_goruntime::chan::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl SigningCertLoop {
     fn start() -> Self {
-        let (exit, exited) = std::sync::mpsc::channel::<()>();
+        let (exit, exited) = tidb_goruntime::chan::unbounded::<()>();
         let thread = std::thread::Builder::new()
             .name("load-signing-cert-loop".to_owned())
             .spawn(move || {
-                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                while let Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) =
                     exited.recv_timeout(tidb_sessionstates::get_load_cert_interval())
                 {
                     tidb_sessionstates::reload_signing_cert();
@@ -3347,13 +3352,13 @@ impl Domain {
 
     /// Go `ddl.RegisterStatsHandle`: `d.ddlEventCh = h.DDLEventCh()`.
     #[must_use]
-    pub fn ddl_event_sender(&self) -> crossbeam_channel::Sender<tidb_ddl_notifier::SchemaChangeEvent> {
+    pub fn ddl_event_sender(&self) -> tidb_goruntime::chan::Sender<tidb_ddl_notifier::SchemaChangeEvent> {
         self.ddl_event_ch.0.clone()
     }
 
     /// Go `Handle.DDLEventCh()`: the events a test build's DDL sent.
     #[must_use]
-    pub fn ddl_event_ch(&self) -> crossbeam_channel::Receiver<tidb_ddl_notifier::SchemaChangeEvent> {
+    pub fn ddl_event_ch(&self) -> tidb_goruntime::chan::Receiver<tidb_ddl_notifier::SchemaChangeEvent> {
         self.ddl_event_ch.1.clone()
     }
 

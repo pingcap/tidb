@@ -30,7 +30,7 @@ fn test_alter_db_read_only_block_by_txn() {
         rows(&mut tk1, sql);
     }
     let txn_id: i64 = displayed(rows(&mut tk1, "select @@tidb_current_ts"))[0][0].parse().unwrap();
-    let (scanned, observed) = std::sync::mpsc::channel();
+    let (scanned, observed) = tidb_goruntime::chan::unbounded();
     let polls = std::sync::atomic::AtomicI32::new(0);
     let _scan = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/checkUncommittedTxns", move |ids| {
         if let Some(ids) = ids.downcast_ref::<std::collections::BTreeSet<i64>>() {
@@ -41,7 +41,7 @@ fn test_alter_db_read_only_block_by_txn() {
             }
         }
     });
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         let alter = scope.spawn(|| {
             let mut tk2 = factory.open_session(session_context(141)).expect("session opens");
             rows(&mut tk2, "alter database test_db read only = 1");
@@ -178,8 +178,8 @@ fn test_schema_read_only_rollback_retries() {
             }
             *error = Some("transient read-only rollback error".to_owned());
         });
-        let (entry_tx, entry_rx) = std::sync::mpsc::channel::<i64>();
-        let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+        let (entry_tx, entry_rx) = tidb_goruntime::chan::unbounded::<i64>();
+        let (resume_tx, resume_rx) = tidb_goruntime::chan::unbounded::<()>();
         let resume_rx = tidb_goruntime::sync::Mutex::new(resume_rx);
         let entry_tx = tidb_goruntime::sync::Mutex::new(entry_tx);
         let _transit = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeTransitOneJobStep", move |arg| {
@@ -195,7 +195,7 @@ fn test_schema_read_only_rollback_retries() {
                 let _ = resume_rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
             }
         });
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             let alter = scope.spawn(|| {
                 let mut alter = factory.open_session(session_context(151)).expect("session opens");
                 query_error(&mut alter, "alter database ro read only = 1")

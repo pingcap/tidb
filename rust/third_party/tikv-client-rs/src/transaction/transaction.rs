@@ -20,7 +20,7 @@ use crate::interceptor::RpcInterceptorChain;
 use crate::interceptor::RpcInterceptorHandle;
 use crate::kv::{
     FlagsOp, GetOption, KeyFlags, LockContext, ReplicaReadAdjuster, ReplicaReadConfig,
-    ReturnedValue, ValueEntry, Variables, DEFAULT_VARIABLES, LOCK_ALWAYS_WAIT, LOCK_NO_WAIT,
+    ReturnedValue, ValueEntry, Variables, LOCK_ALWAYS_WAIT, LOCK_NO_WAIT,
 };
 use crate::oracle::ReadTimestampValidator;
 use crate::pd::PdClient;
@@ -786,7 +786,7 @@ struct CommitSettings {
 impl Default for CommitSettings {
     fn default() -> Self {
         Self {
-            variables: DEFAULT_VARIABLES.clone(),
+            variables: crate::kv::default_variables(),
             force_sync_log: false,
             causal_consistency: false,
             scope: crate::oracle::GLOBAL_TXN_SCOPE.to_owned(),
@@ -1138,6 +1138,8 @@ pub(super) fn snapshot_runtime_interceptor(
 ) -> Option<RpcInterceptorChain> {
     match interceptor {
         Some(mut interceptor) if !interceptor.is_empty() => {
+            // The statement's chain is cloned at its length: make room once.
+            interceptor.reserve(2);
             interceptor.link(snapshot_read_sli_interceptor());
             if let Some(stats) = stats {
                 interceptor.link(stats.interceptor());
@@ -1146,6 +1148,7 @@ pub(super) fn snapshot_runtime_interceptor(
         }
         _ => {
             let mut interceptor = RpcInterceptorChain::new();
+            interceptor.reserve(2);
             interceptor.link(snapshot_read_sli_interceptor());
             if let Some(stats) = stats {
                 interceptor.link(stats.interceptor());
@@ -1359,7 +1362,8 @@ impl<PdC: PdClient> PointGet<PdC> {
         } else {
             String::new()
         };
-        let plan = plan_with_keyspace_name(
+        // Configured in place: each by-value builder step moves the plan.
+        let mut plan = plan_with_keyspace_name(
             rpc,
             keyspace,
             keyspace_name,
@@ -1369,21 +1373,21 @@ impl<PdC: PdClient> PointGet<PdC> {
             ru_details.cloned(),
             replica_read_config,
             request,
-        )
-        .request_source(request_source.to_owned())
-        .priority(priority)
-        .not_fill_cache(not_fill_cache)
-        .isolation_level(isolation_level)
-        .task_id(task_id)
-        .resource_group_tag(resource_group_tag)
-        .snapshot_read_timeout(read_timeout, SNAPSHOT_READ_TIMEOUT_SHORT)
-        .validate_read_timestamp(
+        );
+        plan.set_request_source(request_source.to_owned());
+        plan.set_priority(priority);
+        plan.set_not_fill_cache(not_fill_cache);
+        plan.set_isolation_level(isolation_level);
+        plan.set_task_id(task_id);
+        plan.set_resource_group_tag(resource_group_tag);
+        plan.set_snapshot_read_timeout(read_timeout, SNAPSHOT_READ_TIMEOUT_SHORT);
+        plan.set_validate_read_timestamp(
             read_timestamp_validator.cloned(),
             snapshot_version,
             stale_read,
             txn_scope,
-        )
-        .resolve_lock_for_read(
+        );
+        let mut plan = plan.resolve_lock_for_read(
             timestamp.clone(),
             lock_backoff.clone(),
             keyspace,
@@ -1391,15 +1395,16 @@ impl<PdC: PdClient> PointGet<PdC> {
             lock_resolver_context.clone(),
             runtime_stats.cloned(),
             variables.clone(),
-        )
-        .force_lite_lock_resolution()
-        .max_timestamp_point_get(snapshot_version == u64::MAX)
-        .retry_multi_region_with_snapshot_stats(
-            DEFAULT_REGION_BACKOFF,
-            runtime_stats.cloned(),
-            variables.clone(),
-        )
-        .plan();
+        );
+        plan.set_force_lite_lock_resolution();
+        plan.set_max_timestamp_point_get(snapshot_version == u64::MAX);
+        let plan = plan
+            .retry_multi_region_with_snapshot_stats(
+                DEFAULT_REGION_BACKOFF,
+                runtime_stats.cloned(),
+                variables.clone(),
+            )
+            .plan();
         let send_fut: std::pin::Pin<
             Box<dyn Future<Output = Result<Vec<Result<kvrpcpb::GetResponse>>>> + Send>,
         > = Box::pin(plan.execute_once());
@@ -1432,7 +1437,8 @@ impl<PdC: PdClient> PointGet<PdC> {
             SnapshotRequestType::Get,
         );
         let stale_read = self.replica_read_config.stale_read;
-        let plan = plan_with_keyspace_name(
+        // Configured in place: each by-value builder step moves the plan.
+        let mut plan = plan_with_keyspace_name(
             self.rpc,
             self.keyspace,
             self.keyspace_name.as_deref(),
@@ -1442,21 +1448,21 @@ impl<PdC: PdClient> PointGet<PdC> {
             self.ru_details,
             self.replica_read_config,
             request,
-        )
-        .request_source(self.request_source)
-        .priority(self.priority)
-        .not_fill_cache(self.not_fill_cache)
-        .isolation_level(self.isolation_level)
-        .task_id(self.task_id)
-        .resource_group_tag(resource_group_tag)
-        .snapshot_read_timeout(self.read_timeout, SNAPSHOT_READ_TIMEOUT_SHORT)
-        .validate_read_timestamp(
+        );
+        plan.set_request_source(self.request_source);
+        plan.set_priority(self.priority);
+        plan.set_not_fill_cache(self.not_fill_cache);
+        plan.set_isolation_level(self.isolation_level);
+        plan.set_task_id(self.task_id);
+        plan.set_resource_group_tag(resource_group_tag);
+        plan.set_snapshot_read_timeout(self.read_timeout, SNAPSHOT_READ_TIMEOUT_SHORT);
+        plan.set_validate_read_timestamp(
             self.read_timestamp_validator,
             snapshot_version,
             stale_read,
             self.read_replica_scope,
-        )
-        .resolve_lock_for_read(
+        );
+        let mut plan = plan.resolve_lock_for_read(
             self.timestamp,
             self.lock_backoff,
             self.keyspace,
@@ -1464,15 +1470,16 @@ impl<PdC: PdClient> PointGet<PdC> {
             self.lock_resolver_context,
             self.runtime_stats.clone(),
             self.variables.clone(),
-        )
-        .force_lite_lock_resolution()
-        .max_timestamp_point_get(snapshot_version == u64::MAX)
-        .retry_multi_region_with_snapshot_stats(
-            DEFAULT_REGION_BACKOFF,
-            self.runtime_stats,
-            self.variables,
-        )
-        .plan();
+        );
+        plan.set_force_lite_lock_resolution();
+        plan.set_max_timestamp_point_get(snapshot_version == u64::MAX);
+        let plan = plan
+            .retry_multi_region_with_snapshot_stats(
+                DEFAULT_REGION_BACKOFF,
+                self.runtime_stats,
+                self.variables,
+            )
+            .plan();
         Box::pin(plan.execute_once())
     }
 }
@@ -2360,7 +2367,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     async fn store_timestamp(&self) -> Result<Timestamp> {
         let mut bo = RetryBackoffer::new(crate::async_util::Cancellation::default(), TSO_MAX_BACKOFF);
         self.lock_resolver_context
-            .store_oracle
+            .store_oracle()
             .get_timestamp_with_retry(&self.rpc, &mut bo)
             .await
     }
@@ -6896,7 +6903,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         let start_ts = self.timestamp.clone();
         let region_backoff = self.options.retry_options.region_backoff.clone();
         let rpc = self.rpc.clone();
-        let store_oracle = self.lock_resolver_context.store_oracle.clone();
+        let store_oracle = self.lock_resolver_context.store_oracle().clone();
         let heartbeat_interval = match self.options.heartbeat_option {
             HeartbeatOption::NoHeartbeat => DEFAULT_HEARTBEAT_INTERVAL,
             HeartbeatOption::Managed => Duration::from_millis(managed_lock_ttl() / 2),
@@ -7019,13 +7026,14 @@ fn plan_with_keyspace_name<PdC: PdClient, Req: KvRequest>(
     replica_read_config: ReplicaReadConfig,
     request: Req,
 ) -> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
-    PlanBuilder::new(rpc, keyspace, request)
-        .keyspace_name_option(keyspace_name)
-        .rpc_interceptor_option(rpc_interceptor)
-        .resource_group_option(resource_group_name)
-        .resource_control_option(resource_control)
-        .ru_details_option(ru_details)
-        .replica_read(replica_read_config)
+    let mut builder = PlanBuilder::new(rpc, keyspace, request);
+    builder.set_keyspace_name_option(keyspace_name);
+    builder.set_rpc_interceptor_option(rpc_interceptor);
+    builder.set_resource_group_option(resource_group_name);
+    builder.set_resource_control_option(resource_control);
+    builder.set_ru_details_option(ru_details);
+    builder.set_replica_read(replica_read_config);
+    builder
 }
 
 impl<PdC: PdClient> std::fmt::Display for Transaction<PdC> {
@@ -7935,7 +7943,7 @@ impl<PdC: PdClient> Committer<PdC> {
     /// client-go `c.store.GetTimestampWithRetry(bo, c.txn.GetScope())`.
     async fn store_timestamp_with_retry(&self, bo: &mut RetryBackoffer) -> Result<Timestamp> {
         self.lock_resolver_context
-            .store_oracle
+            .store_oracle()
             .get_timestamp_with_retry(&self.rpc, bo)
             .await
     }
@@ -8138,7 +8146,7 @@ impl<PdC: PdClient> Committer<PdC> {
         let is_pessimistic = matches!(committer.options.kind, TransactionKind::Pessimistic(_));
         let is_one_pc = committer.options.try_one_pc;
         let cancellation = committer.lock_resolver_context.background_cancellation();
-        tokio::spawn(async move {
+        crate::go::go_detached(async move {
             match committer.rollback(prewritten, cancellation).await {
                 Err(error) => log::info!(
                     error:% = error,
@@ -8475,7 +8483,8 @@ impl<PdC: PdClient> Committer<PdC> {
         if let Some(pre) = &hooks.pre {
             pre();
         }
-        tokio::spawn(async move {
+        // client-go `go func() { ... commitSecondaries }`.
+        crate::go::go_detached(async move {
             let skip_async_commit = crate::util::eval_failpoint_async("asyncCommitDoNothing", |_| ()).await
                 .ok()
                 .flatten()
@@ -20661,7 +20670,7 @@ mod tests {
         );
         let oracle = Arc::new(crate::oracle::oracles::MockOracle::new());
         oracle.disable();
-        transaction.lock_resolver_context.store_oracle.set(oracle.clone());
+        transaction.lock_resolver_context.store_oracle().set(oracle.clone());
         let recovered = Arc::clone(&oracle);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(200)).await;

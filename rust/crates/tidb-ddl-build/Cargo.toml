@@ -10,7 +10,6 @@ description = "The metadata-building half of Go pkg/ddl for the TiDB Rust rewrit
 [dependencies]
 tidb-exprstatic = { path = "../tidb-exprstatic" }
 tidb-util-regionsplit = { path = "../tidb-util-regionsplit" }
-crossbeam-channel = "0.5"
 tidb-ddl-notifier = { path = "../tidb-ddl-notifier" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }

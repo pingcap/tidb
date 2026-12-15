@@ -203,9 +203,7 @@ impl RpcInterceptor for CallInterceptor {
                             if remaining == Duration::MAX {
                                 next().await
                             } else {
-                                tokio::time::timeout(remaining, next())
-                                    .await
-                                    .unwrap_or_else(|_| Err(deadline_exceeded()))
+                                with_deadline(remaining, next()).await
                             }
                         }
                         Some(interceptor) => {
@@ -214,11 +212,8 @@ impl RpcInterceptor for CallInterceptor {
                             } else {
                                 Arc::new(move || {
                                     let next = next.clone();
-                                    Box::pin(async move {
-                                        tokio::time::timeout(remaining, next())
-                                            .await
-                                            .unwrap_or_else(|_| Err(deadline_exceeded()))
-                                    }) as BoxFuture<'_, RpcDispatchResult>
+                                    Box::pin(async move { with_deadline(remaining, next()).await })
+                                        as BoxFuture<'_, RpcDispatchResult>
                                 })
                             };
                             interceptor.wrap(target, request, send).await
@@ -229,6 +224,22 @@ impl RpcInterceptor for CallInterceptor {
             self.record_page(request, &result);
             result
         })
+    }
+}
+
+/// Go's RPC under a context deadline `remaining` away: the call, or
+/// `DeadlineExceeded` once it passes. A Go timer (`tikv_client::go::timer`):
+/// arming one per RPC on the runtime's wheel would wake the runtime's
+/// driver whenever it is the earliest.
+async fn with_deadline(
+    remaining: Duration,
+    call: impl std::future::Future<Output = RpcDispatchResult>,
+) -> RpcDispatchResult {
+    match tikv_client::util::monotonic::Instant::now().checked_add(remaining) {
+        Some(deadline) => tikv_client::go::timer::timeout_at(deadline, call)
+            .await
+            .unwrap_or_else(|| Err(deadline_exceeded())),
+        None => call.await,
     }
 }
 

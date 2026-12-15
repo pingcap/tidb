@@ -19,7 +19,8 @@
 use tidb_jemalloc as _;
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tidb_goruntime::time::Instant;
 
 use tidb_goruntime::proc;
 use tidb_goruntime::sync::Mutex;
@@ -88,6 +89,10 @@ impl<T: Send + 'static> GlobalCollector<T> {
         let shared = Arc::clone(&self.shared);
         let merge = Arc::clone(&self.merge);
         let worker = proc::spawn(WORKER_STACK_BYTES, move || {
+            // Every statement's session sends a delta: in Go the send readies
+            // this goroutine on the sender's P; here it would wake this
+            // worker's thread through the kernel each time.
+            proc::defer_remote_wakes();
             let mut closed = shared.closed.clone();
             let mut receivers = shared.receivers.lock().expect("collector receivers lock");
             let Receivers { normal, high_priority } = &mut *receivers;

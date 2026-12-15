@@ -17,7 +17,6 @@ workspace = true
 [dependencies]
 tidb-goruntime = { path = "../tidb-goruntime" }
 chrono.workspace = true
-crossbeam-channel = "0.5"
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 rand = "0.10"
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }

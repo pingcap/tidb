@@ -293,9 +293,9 @@ impl ChecksumTableExec {
         let tasks = self.build_tasks()?;
         let task_count = tasks.len();
         let queue = Mutex::new(VecDeque::from(tasks));
-        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let (result_tx, result_rx) = tidb_goruntime::chan::unbounded();
         let exec = &self;
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             // The sysvar's floor is 1, so `max(1)` never changes a reachable
             // value; it only keeps a zero from leaving the tasks unserved.
             for _ in 0..concurrency.max(1) {
@@ -331,7 +331,7 @@ impl ChecksumTableExec {
     fn checksum_worker(
         &self,
         queue: &Mutex<VecDeque<ChecksumTask>>,
-        results: &std::sync::mpsc::Sender<(usize, Result<tipb::ChecksumResponse, DriverError>)>,
+        results: &tidb_goruntime::chan::Sender<(usize, Result<tipb::ChecksumResponse, DriverError>)>,
     ) {
         loop {
             let task = queue

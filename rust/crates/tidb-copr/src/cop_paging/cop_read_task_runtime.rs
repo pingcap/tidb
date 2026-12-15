@@ -1389,6 +1389,15 @@ impl CopReadTaskRuntime {
         })
     }
 
+    /// Whether one logical task accepted its last page (Go: it left
+    /// `copIterator.tasks`); an unknown task is done.
+    pub fn task_complete(&self, logical_task_id: u64) -> bool {
+        self.tasks
+            .iter()
+            .find(|task| task.task.task_id == logical_task_id)
+            .is_none_or(|task| task.paging.is_complete())
+    }
+
     /// Drains the next bounded response event for one logical task.
     pub fn next_response(
         &mut self,

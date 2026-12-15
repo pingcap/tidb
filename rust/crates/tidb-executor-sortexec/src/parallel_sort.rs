@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicI64, Ordering::SeqCst};
 use std::sync::{Arc, PoisonError};
 use tidb_goruntime::sync::{Condvar, Mutex, MutexGuard};
 
-use crossbeam_channel::Receiver;
+use tidb_goruntime::chan::Receiver;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::compare::ColumnCompareFunc;
 use tidb_datatype::FieldType;
@@ -142,7 +142,7 @@ fn inject_fail_point_for_worker_id(worker_id_for_test: usize, trigger_factor: i3
     inject_parallel_sort_random_fail(trigger_factor);
     tidb_failpoint::inject(FP_SLOW_SOME_WORKERS, |value| {
         if value.bool() && worker_id_for_test % 2 == 0 && tidb_go_rand::int31n(10000) < 10 {
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
         }
     });
 }
@@ -392,7 +392,7 @@ where
     let mut created = 0usize;
     let mut in_flight = 0usize;
     let (completed_tx, completed_rx) =
-        crossbeam_channel::bounded::<(ParallelSortWorker, Result<(), ExecError>)>(concurrency);
+        tidb_goruntime::chan::bounded::<(ParallelSortWorker, Result<(), ExecError>)>(concurrency);
     let mut first_error: Option<ExecError> = None;
     let mut sorted_rows_in_disk = Vec::new();
 
@@ -569,7 +569,7 @@ fn fetch_chunks_from_child<C: Columns + Send + Sync + 'static>(
     idle: &mut VecDeque<ParallelSortWorker>,
     created: &mut usize,
     in_flight: &mut usize,
-    completed_tx: &crossbeam_channel::Sender<(ParallelSortWorker, Result<(), ExecError>)>,
+    completed_tx: &tidb_goruntime::chan::Sender<(ParallelSortWorker, Result<(), ExecError>)>,
     completed_rx: &Receiver<(ParallelSortWorker, Result<(), ExecError>)>,
     first_error: &mut Option<ExecError>,
     sorted_rows_in_disk: &mut Vec<SortPartition>,

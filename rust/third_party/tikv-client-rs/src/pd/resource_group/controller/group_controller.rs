@@ -5,7 +5,12 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, RwLock};
+
+// Go `groupCostController.mu` is a `sync.Mutex`, which spins before it
+// parks: every request of a group takes it, and a pthread mutex sends each
+// contended lock to the kernel.
+use crate::util::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use prometheus::{Counter, Gauge, Histogram};
@@ -39,7 +44,7 @@ use crate::proto::resource_manager::{
 };
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|e| e.into_inner())
+    mutex.lock().unwrap_or_else(|never| match never {})
 }
 
 /// Go `groupCostController`.

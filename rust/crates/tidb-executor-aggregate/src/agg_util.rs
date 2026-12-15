@@ -40,7 +40,7 @@ pub(crate) struct AfFinalResult {
     pub(crate) chk: Option<Chunk>,
     pub(crate) err: Option<ExecError>,
     /// Go `giveBackCh`: where the main thread returns `chk`.
-    pub(crate) give_back_ch: Option<crossbeam_channel::Sender<Chunk>>,
+    pub(crate) give_back_ch: Option<tidb_goruntime::chan::Sender<Chunk>>,
 }
 
 /// Go's deferred `recover()` and `recoveryHashAgg`: a worker's panic (a

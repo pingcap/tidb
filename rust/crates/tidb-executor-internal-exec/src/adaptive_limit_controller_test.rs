@@ -14,7 +14,7 @@
 
 //! Go `pkg/executor/internal/exec/adaptive_limit_controller_test.go`.
 
-use std::sync::mpsc;
+use tidb_goruntime::chan as mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -62,7 +62,7 @@ fn eventually(mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(1);
     while !condition() {
         assert!(Instant::now() < deadline, "condition never held");
-        std::thread::sleep(Duration::from_millis(1));
+        tidb_goruntime::proc::sleep(Duration::from_millis(1));
     }
 }
 
@@ -74,7 +74,7 @@ fn spawn_reserve(
     stage: AdaptiveAdmissionStage,
     max_units: usize,
 ) -> mpsc::Receiver<ReservationResult> {
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::unbounded();
     let controller = Arc::clone(controller);
     let ctx = ctx.clone();
     std::thread::spawn(move || {
@@ -779,7 +779,7 @@ fn test_adaptive_limit_controller_merges_concurrent_lookup_blocks() {
     assert!(ok);
     let blocked_start = Instant::now();
 
-    let (results_tx, results) = mpsc::channel();
+    let (results_tx, results) = mpsc::unbounded();
     let spawn_two = |results_tx: &mpsc::Sender<ReservationResult>| {
         for _ in 0..2 {
             let controller = Arc::clone(&controller);
@@ -859,7 +859,7 @@ fn test_adaptive_limit_controller_nested_join() {
 
     // A blocked nested reserver is released when the parent reaches the LIMIT.
     admit(&nested, 40);
-    let (done_tx, done) = mpsc::channel();
+    let (done_tx, done) = mpsc::unbounded();
     {
         let nested = Arc::clone(&nested);
         std::thread::spawn(move || {

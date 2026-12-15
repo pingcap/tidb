@@ -23,7 +23,7 @@ pub mod ddl_job_table;
 
 use std::fmt;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use tidb_goruntime::chan::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -284,7 +284,7 @@ mod tests {
     fn start_refreshes_before_observing_cancellation_like_go() {
         let refresher = MinJobIdRefresher::new();
         let calls = Arc::new(AtomicUsize::new(0));
-        let (cancel, cancelled) = std::sync::mpsc::channel();
+        let (cancel, cancelled) = tidb_goruntime::chan::unbounded();
         cancel.send(()).unwrap();
         refresher.start(&cancelled, {
             let calls = Arc::clone(&calls);

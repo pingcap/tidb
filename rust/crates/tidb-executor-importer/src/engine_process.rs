@@ -13,7 +13,7 @@ pub enum ChunkSource<'a> {
     /// Go `DataSourceTypeFile`: the chunk's file range.
     File,
     /// Go `DataSourceTypeQuery`: `TableImporter.chunkCh`.
-    Query(&'a crossbeam_channel::Receiver<super::chunk_process::QueryChunk>),
+    Query(&'a tidb_goruntime::chan::Receiver<super::chunk_process::QueryChunk>),
 }
 
 /// Go `ProcessChunk`: opens the engines' writers and processes the chunk.
@@ -100,7 +100,7 @@ pub fn process_chunk_with_writer(
 pub fn process_query_chunk_with_writer(
     ctx: &Context,
     chunk: &Chunk,
-    chunk_ch: crossbeam_channel::Receiver<super::chunk_process::QueryChunk>,
+    chunk_ch: tidb_goruntime::chan::Receiver<super::chunk_process::QueryChunk>,
     ti: &TableImporter,
     data_writer: &mut dyn EngineWriter,
     index_writer: &mut dyn EngineWriter,

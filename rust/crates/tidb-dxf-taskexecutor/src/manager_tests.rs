@@ -61,7 +61,7 @@ fn eventually(timeout: Duration, tick: Duration, mut condition: impl FnMut() -> 
     let deadline = Instant::now() + timeout;
     while !condition() {
         assert!(Instant::now() < deadline, "the condition was not met in {timeout:?}");
-        std::thread::sleep(tick);
+        tidb_goruntime::proc::sleep(tick);
     }
 }
 
@@ -181,7 +181,7 @@ fn test_handle_executable_tasks() {
     m.handle_executable_tasks(&[exec_info(&task)]);
     assert!(ctrl.satisfied());
 
-    let (ch_tx, ch_rx) = crossbeam_channel::bounded::<()>(0);
+    let (ch_tx, ch_rx) = tidb_goruntime::chan::bounded::<()>(0);
     ctrl.ret(mock_internal_executor.key("Init"), Ok::<(), Error>(()));
     ctrl.expect(mock_internal_executor.key("Run"), ONCE, move |_| {
         let _ = ch_rx.recv();
@@ -270,7 +270,7 @@ fn test_start_task_executor_cross_keyspace_runtime() {
         let runtime_handle = tc.expect_runtime_acquired_and_released();
 
         let executor = MockTaskExecutor::new(&tc.ctrl, "executor");
-        let (run_tx, run_rx) = crossbeam_channel::bounded::<()>(0);
+        let (run_tx, run_rx) = tidb_goruntime::chan::bounded::<()>(0);
         {
             let (task_id, runtime_handle, executor) = (tc.task.base.id, Arc::clone(&runtime_handle), Arc::clone(&executor));
             register_task_type(
@@ -295,7 +295,7 @@ fn test_start_task_executor_cross_keyspace_runtime() {
         assert!(tc.manager.start_task_executor(&tc.task.base));
         assert!(matches!(
             run_rx.recv_timeout(Duration::from_secs(5)),
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+            Err(tidb_goruntime::chan::RecvTimeoutError::Disconnected)
         ));
         tc.manager.wait_executors();
         tc.assert_acquired();
@@ -458,7 +458,7 @@ fn test_manager_handle_tasks() {
     m.handle_tasks();
     assert!(ctrl.satisfied());
 
-    let (ch_tx, ch_rx) = crossbeam_channel::bounded::<()>(0);
+    let (ch_tx, ch_rx) = tidb_goruntime::chan::bounded::<()>(0);
     let mut task1 = TaskBase {
         id: 1,
         state: TASK_STATE_RUNNING,
@@ -549,7 +549,7 @@ fn test_slot_manager_in_manager() {
     assert_eq!(m.slot_manager().available_slots(), 10);
     assert!(m.slot_manager().executor_tasks().is_empty());
 
-    let (ch_tx, ch_rx) = crossbeam_channel::bounded::<()>(0);
+    let (ch_tx, ch_rx) = tidb_goruntime::chan::bounded::<()>(0);
     let expect_run = |id: i64| {
         let ch_rx = ch_rx.clone();
         ctrl.expect(executor(id).key("Run"), ONCE, move |_| {
@@ -721,7 +721,7 @@ fn test_start_task_executor_resolve_task_runtime_from_task_keyspace() {
     let server_dyn: Arc<dyn tidb_domain_sqlsvrapi::Server<dyn tidb_dxf_storage::SessionContext>> = server.clone();
     mock_task_table.set_session(Arc::new(MockSession { keyspace: INSTANCE_KS.to_owned(), server: Some(server_dyn) }));
     ctrl.ret(mock_executor.key("Init"), Ok::<(), Error>(()));
-    let (run_tx, run_rx) = crossbeam_channel::bounded::<()>(0);
+    let (run_tx, run_rx) = tidb_goruntime::chan::bounded::<()>(0);
     {
         let task = task.base.clone();
         ctrl.expect(mock_executor.key("GetTaskBase"), Times::Any, move |_| task.clone());

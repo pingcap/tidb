@@ -13,7 +13,6 @@ workspace = true
 [dependencies]
 tidb-goruntime = { path = "../tidb-goruntime" }
 chrono = { workspace = true }
-crossbeam-channel = "0.5"
 tidb-cpu = { path = "../tidb-cpu" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-ddl-build = { path = "../tidb-ddl-build" }

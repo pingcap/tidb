@@ -145,7 +145,7 @@ fn stats_notifier_uses_a_real_internal_transaction_like_go() {
             "stats notifier did not commit the subscriber mutation and clean up the event: \
              pending {pending:?}, version {version} (before {version_before})"
         );
-        std::thread::sleep(Duration::from_millis(10));
+        tidb_goruntime::proc::sleep(Duration::from_millis(10));
     };
     tidb_owner::Listener::on_retire_owner(notifier.as_ref());
     assert!(version_after > version_before);
@@ -415,7 +415,7 @@ fn skip_periodic_stats_refresh_keeps_only_the_initial_load() {
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     while stack._stats_reloader.stats().passes == 0 {
         assert!(std::time::Instant::now() < deadline, "the initial stats load did not run");
-        std::thread::sleep(Duration::from_millis(10));
+        tidb_goruntime::proc::sleep(Duration::from_millis(10));
     }
     let reloads = stack._stats_reloader.stats().reloads;
     let passes = stack._stats_reloader.stats().passes;
@@ -424,7 +424,7 @@ fn skip_periodic_stats_refresh_keeps_only_the_initial_load() {
     // Without the failpoint the next tick reads the new stats_meta version.
     while stack._stats_reloader.stats().passes < passes + 2 {
         assert!(std::time::Instant::now() < deadline, "the periodic tick did not run");
-        std::thread::sleep(Duration::from_millis(10));
+        tidb_goruntime::proc::sleep(Duration::from_millis(10));
     }
     assert_eq!(stack._stats_reloader.stats().reloads, reloads);
 }
@@ -480,16 +480,10 @@ fn auto_analyze_priority_queue_uses_shared_stats_ddl_and_ordinary_analyze_path()
         &format!("INSERT INTO queue_locked VALUES {values}"),
     );
     rows(&mut session, "LOCK STATS queue_locked");
-    let reloads = stack._stats_reloader.stats().reloads;
     rows(&mut session, "FLUSH STATS_DELTA *.*");
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while stack._stats_reloader.stats().reloads == reloads {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "statistics update did not run after FLUSH STATS_DELTA"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    // Go `h.Cache().Update`: a reload pass that read before the flush
+    // would leave the cache without the flushed counts.
+    session.update_stats_cache().expect("statsHandle.Update");
 
     let catalog = factory.catalog.get_latest();
     let analyze_id = catalog
@@ -537,7 +531,7 @@ fn auto_analyze_priority_queue_uses_shared_stats_ddl_and_ordinary_analyze_path()
             std::time::Instant::now() < queue_deadline,
             "priority queue subscriber did not commit the DROP event"
         );
-        std::thread::sleep(Duration::from_millis(10));
+        tidb_goruntime::proc::sleep(Duration::from_millis(10));
     }
     let snapshot = queue.snapshot().unwrap();
     assert_eq!(snapshot.current_jobs.len(), 1);
@@ -567,16 +561,10 @@ fn auto_analyze_priority_queue_uses_shared_stats_ddl_and_ordinary_analyze_path()
     factory.handle_auto_analyze_tick(false, Duration::ZERO);
     assert!(!queue.is_initialized());
     rows(&mut session, "UNLOCK STATS queue_locked");
-    let reloads = stack._stats_reloader.stats().reloads;
     rows(&mut session, "FLUSH STATS_DELTA *.*");
-    let reload_deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while stack._stats_reloader.stats().reloads == reloads {
-        assert!(
-            std::time::Instant::now() < reload_deadline,
-            "statistics update did not run after unlocking the table"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    // Go `h.Cache().Update`: a reload pass that read before the flush
+    // would leave the cache without the flushed counts.
+    session.update_stats_cache().expect("statsHandle.Update");
     rows(
         &mut session,
         "SET GLOBAL tidb_analyze_column_options = 'ALL'",
@@ -641,13 +629,10 @@ fn auto_analyze_skips_configured_column_types_like_go() {
         &mut session,
         &format!("INSERT INTO queue_skip_types VALUES {values}"),
     );
-    let reloads = stack._stats_reloader.stats().reloads;
     rows(&mut session, "FLUSH STATS_DELTA *.*");
-    let reload_deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while stack._stats_reloader.stats().reloads == reloads {
-        assert!(std::time::Instant::now() < reload_deadline);
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    // Go `h.Cache().Update`: a reload pass that read before the flush
+    // would leave the cache without the flushed counts.
+    session.update_stats_cache().expect("statsHandle.Update");
     rows(
         &mut session,
         "SET GLOBAL tidb_analyze_skip_column_types = 'json'",
@@ -1269,7 +1254,7 @@ fn auto_analyze_worker_observes_the_live_process_switch() {
             std::time::Instant::now() < deadline,
             "worker must observe Go's current process switch"
         );
-        std::thread::sleep(Duration::from_millis(10));
+        tidb_goruntime::proc::sleep(Duration::from_millis(10));
     }
     owner.campaign_cancel();
 }
@@ -1343,7 +1328,7 @@ fn stats_gc_runs_periodically_only_after_ownership_is_acquired() {
     let owner = factory.stats_owner.as_ref().unwrap();
     let mut session = factory.open_session(session_context(79)).unwrap();
     let gc_marker = "SELECT count(*) FROM mysql.tidb WHERE variable_name = 'tidb_stats_gc_last_ts'";
-    std::thread::sleep(Duration::from_millis(220));
+    tidb_goruntime::proc::sleep(Duration::from_millis(220));
     assert_eq!(displayed(rows(&mut session, gc_marker)), [["0"]]);
     rows(
         &mut session,
@@ -1372,7 +1357,7 @@ fn stats_gc_runs_periodically_only_after_ownership_is_acquired() {
             std::time::Instant::now() < deadline,
             "positive statistics lease must run GC through the elected owner without a manual call"
         );
-        std::thread::sleep(Duration::from_millis(10));
+        tidb_goruntime::proc::sleep(Duration::from_millis(10));
     }
     assert_eq!(
         displayed(rows(
@@ -1384,10 +1369,10 @@ fn stats_gc_runs_periodically_only_after_ownership_is_acquired() {
     owner.campaign_cancel();
     // A later ownership term must keep the same worker and continue after
     // storage errors. An invalid persisted watermark is a real GC read error.
-    std::thread::sleep(Duration::from_millis(220));
+    tidb_goruntime::proc::sleep(Duration::from_millis(220));
     rows(&mut session, "UPDATE mysql.tidb SET variable_value = 'invalid' WHERE variable_name = 'tidb_stats_gc_last_ts'");
     owner.campaign_owner(&[]).unwrap();
-    std::thread::sleep(Duration::from_millis(220));
+    tidb_goruntime::proc::sleep(Duration::from_millis(220));
     assert_eq!(
         displayed(rows(
             &mut session,
@@ -1412,7 +1397,7 @@ fn stats_gc_runs_periodically_only_after_ownership_is_acquired() {
             std::time::Instant::now() < deadline,
             "a failed GC pass must not retire the owner worker"
         );
-        std::thread::sleep(Duration::from_millis(10));
+        tidb_goruntime::proc::sleep(Duration::from_millis(10));
     }
     owner.campaign_cancel();
 }
@@ -1479,7 +1464,7 @@ fn stats_gc_matches_go_item_and_dropped_table_phases() {
     // Embedded DDL and GC can share one physical millisecond. Go's TSO has a
     // positive logical component while GC's wall-clock TSO has zero, so wait
     // until the strict `version < gcVer` window can include the drop event.
-    std::thread::sleep(Duration::from_millis(2));
+    tidb_goruntime::proc::sleep(Duration::from_millis(2));
     stack
         .factory
         .gc_stats(Duration::ZERO, Duration::ZERO)
@@ -1496,7 +1481,7 @@ fn stats_gc_matches_go_item_and_dropped_table_phases() {
         vec![vec!["1".to_owned()]]
     );
 
-    std::thread::sleep(Duration::from_millis(2));
+    tidb_goruntime::proc::sleep(Duration::from_millis(2));
     stack
         .factory
         .gc_stats(Duration::ZERO, Duration::ZERO)
@@ -1549,7 +1534,7 @@ fn stats_gc_matches_go_column_usage_cleanup() {
     );
 
     rows(&mut session, "DROP TABLE stats_gc_usage");
-    std::thread::sleep(Duration::from_millis(2));
+    tidb_goruntime::proc::sleep(Duration::from_millis(2));
     stack
         .factory
         .gc_stats(Duration::ZERO, Duration::ZERO)
@@ -2586,7 +2571,7 @@ fn stats_delta_flush_updates_meta_as_go() {
 /// read's record set is closed.
 #[test]
 fn slow_stats_delta_dump_bumps_the_stats_meta_version() {
-    use std::sync::mpsc;
+    use tidb_goruntime::chan as mpsc;
     use std::time::Duration;
     let (stack, _users) = cop_backed_stack();
     let mut tk = stack.factory.open_session(session_context(209)).unwrap();
@@ -2622,7 +2607,7 @@ fn slow_stats_delta_dump_bumps_the_stats_meta_version() {
         &format!("select * from mysql.stats_meta where table_id = {lock_table_id} for update"),
     );
 
-    let (ready_tx, ready) = mpsc::channel::<()>();
+    let (ready_tx, ready) = mpsc::unbounded::<()>();
     let ready_tx = tidb_goruntime::sync::Mutex::new(Some(ready_tx));
     let _before_dump = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/statistics/handle/usage/beforeDumpStatsDeltaToKV",
@@ -2632,7 +2617,7 @@ fn slow_stats_delta_dump_bumps_the_stats_meta_version() {
             }
         },
     );
-    let (dump_tx, dump_done) = mpsc::channel();
+    let (dump_tx, dump_done) = mpsc::unbounded();
     let dump_thread = {
         let factory = Arc::clone(&stack.factory);
         std::thread::spawn(move || {
@@ -2642,7 +2627,7 @@ fn slow_stats_delta_dump_bumps_the_stats_meta_version() {
     ready
         .recv_timeout(Duration::from_secs(10))
         .expect("the first dump initializes its deltas");
-    std::thread::sleep(Duration::from_millis(700));
+    tidb_goruntime::proc::sleep(Duration::from_millis(700));
     assert!(dump_done.try_recv().is_err(), "the lock blocks the first dump");
 
     // Before the first dump commits, the cache loads a t_other version newer
@@ -3148,7 +3133,7 @@ fn the_summary_plans_carry_the_statements_runtime_stats_like_go() {
 /// waits for it instead of deadlocking.
 #[test]
 fn insert_col_stats_2_kv_does_not_deadlock_with_analyze_save() {
-    use std::sync::mpsc;
+    use tidb_goruntime::chan as mpsc;
     use std::time::{Duration, Instant};
     let (stack, _users) = cop_backed_stack();
     let mut tk = stack.factory.open_session(session_context(209)).unwrap();
@@ -3172,8 +3157,8 @@ fn insert_col_stats_2_kv_does_not_deadlock_with_analyze_save() {
         ..tidb_model::ColumnInfo::default()
     };
 
-    let (entered_tx, entered) = mpsc::channel::<()>();
-    let (release_tx, release) = mpsc::channel::<()>();
+    let (entered_tx, entered) = mpsc::unbounded::<()>();
+    let (release_tx, release) = mpsc::unbounded::<()>();
     let release = tidb_goruntime::sync::Mutex::new(release);
     let entered_tx = tidb_goruntime::sync::Mutex::new(entered_tx);
     let _pause = tidb_failpoint::enable_call_for_test(
@@ -3185,7 +3170,7 @@ fn insert_col_stats_2_kv_does_not_deadlock_with_analyze_save() {
     );
 
     let pool = stack.factory.advanced_sys_session_pool();
-    let (col_stats_tx, col_stats) = mpsc::channel();
+    let (col_stats_tx, col_stats) = mpsc::unbounded();
     let col_stats_thread = {
         let pool = Arc::clone(&pool);
         std::thread::spawn(move || {
@@ -3208,7 +3193,7 @@ fn insert_col_stats_2_kv_does_not_deadlock_with_analyze_save() {
 
     let mut tk_a = stack.factory.open_session(session_context(210)).unwrap();
     rows(&mut tk_a, "set innodb_lock_wait_timeout = 15");
-    let (analyze_tx, analyze_done) = mpsc::channel();
+    let (analyze_tx, analyze_done) = mpsc::unbounded();
     let analyze_thread = std::thread::spawn(move || {
         // Go `runAnalyzeStatsSave`: SaveAnalyzeResultToStorage's lock order.
         let mut run = || -> Result<(), String> {
@@ -3242,7 +3227,7 @@ fn insert_col_stats_2_kv_does_not_deadlock_with_analyze_save() {
             break;
         }
         assert!(Instant::now() < deadline, "the analyze save never waited for the stats_meta lock");
-        std::thread::sleep(Duration::from_millis(20));
+        tidb_goruntime::proc::sleep(Duration::from_millis(20));
     }
     release_tx.send(()).unwrap();
 

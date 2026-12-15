@@ -148,7 +148,8 @@ impl StatsHandle {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         if let Some(view) = view {
-            return view.table(table_id, schema()?.as_ref());
+            let mut schema = Some(schema);
+            return view.table(table_id, &mut || schema.take().and_then(|schema| schema()));
         }
         self.values
             .read()

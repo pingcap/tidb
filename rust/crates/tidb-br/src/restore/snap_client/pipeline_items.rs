@@ -21,7 +21,8 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{bounded, select, Receiver, Sender};
+use tidb_goruntime::chan::{bounded, Receiver, Sender};
+use tidb_goruntime::select;
 use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
 use tidb_proto::backup::File;
@@ -145,7 +146,7 @@ impl<'a> PipelineConcurrentBuilder<'a> {
             err: Mutex::new(None),
             cancel: cancel.clone(),
         };
-        std::thread::scope(|s| {
+        tidb_goruntime::thread::scope(|s| {
             let (tx, mut rx) = bounded::<usize>(0);
             {
                 let (pctx, first) = (&pctx, &first);
@@ -239,7 +240,7 @@ fn concurrent_handle_tables(
     for _ in 0..f.concurrency {
         let _ = give.send(());
     }
-    std::thread::scope(|s| loop {
+    tidb_goruntime::thread::scope(|s| loop {
         let i = select! {
             recv(ectx.done()) -> _ => break,
             recv(in_rx) -> msg => match msg { Ok(i) => i, Err(_) => break },

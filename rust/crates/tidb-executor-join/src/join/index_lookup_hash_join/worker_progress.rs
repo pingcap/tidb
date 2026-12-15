@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{sync_channel, ExecError, HashJoinResult, SyncSender, NUM_RES_CHK_HOLD};
+use super::{bounded, ExecError, HashJoinResult, Sender, NUM_RES_CHK_HOLD};
 use std::time::Duration;
 use tidb_goruntime::proc;
 
@@ -22,10 +22,10 @@ const STACK: usize = 2 * 1024 * 1024;
 // worker. An external timeout breaks the cycle on the old implementation.
 fn receive_after_commit<T: Send + 'static>(
     capacity: usize,
-    send: impl FnOnce(SyncSender<T>) + Send + 'static,
+    send: impl FnOnce(Sender<T>) + Send + 'static,
 ) -> T {
     proc::spawn(STACK, move || {
-        let (tx, rx) = sync_channel(capacity);
+        let (tx, rx) = bounded(capacity);
         let (commit, release) = std::sync::mpsc::channel();
         let producer = std::thread::spawn(move || {
             let released = release.recv_timeout(Duration::from_secs(3)).is_ok();
@@ -47,7 +47,7 @@ fn receive_after_commit<T: Send + 'static>(
     .unwrap()
 }
 
-fn send_error(tx: SyncSender<HashJoinResult>) {
+fn send_error(tx: Sender<HashJoinResult>) {
     tx.send(Err(ExecError::internal("lookup failed"))).unwrap();
 }
 
@@ -59,7 +59,7 @@ fn unordered_result_wait_allows_commit() {
 #[test]
 fn ordered_task_wait_allows_commit() {
     let task = receive_after_commit(1, |tx| {
-        let (sender, results) = sync_channel(NUM_RES_CHK_HOLD);
+        let (sender, results) = bounded(NUM_RES_CHK_HOLD);
         send_error(sender);
         tx.send(results).unwrap();
     });

@@ -19,7 +19,8 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use crossbeam_channel::{select, Receiver, Sender};
+use tidb_goruntime::chan::{Receiver, Sender};
+use tidb_goruntime::select;
 use tidb_chunk::chunk::Chunk;
 use tidb_driver_error::ExecError;
 use tidb_executor_aggfuncs::agg_func::{new_agg_partial_result_mapper, AggPartialResultMapper};
@@ -220,7 +221,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggFinalWorker<C> {
                     if num < 5 {
                         panic!("Intest panic: final worker is panicked when running");
                     } else if num < 10 {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
                     } else if num < 15 {
                         let _ = self.base.mem_tracker.consume(1_000_000);
                     } else if num < 20 {
@@ -275,7 +276,7 @@ fn intest_before_final_worker_start() {
                 if num < 3 {
                     panic!("Intest panic: final worker is panicked before start");
                 } else if num < 6 {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
                 }
             }
         },

@@ -35,7 +35,7 @@ use tidb_jemalloc as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
-use std::time::Instant;
+use tidb_goruntime::time::Instant;
 
 use chrono::{DateTime, Utc};
 use tidb_memory::Tracker;
@@ -179,6 +179,11 @@ pub struct TransactionRow {
     pub all_sql_digests: Vec<String>,
     /// Physical table IDs touched by this transaction.
     pub related_table_ids: Vec<i64>,
+}
+
+/// `at` on std's clock, for the process list's readers.
+fn std_instant(at: Instant) -> std::time::Instant {
+    std::time::Instant::now() - at.elapsed()
 }
 
 /// Derives a UTC wall-clock timestamp from an already-sampled `Instant` using
@@ -1061,18 +1066,9 @@ impl ProcessRegistry {
                 .process_plan_info
                 .as_ref()
                 .map_or(ProcessPlan::None, |plan| {
-                    let mut cell = plan
+                    let cell = plan
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    cell.resolve_brief_binary_plan();
-                    if cell.plan.is_none() {
-                        // The marker hides the previous plan: answer before
-                        // rendering it.
-                        if cell.explain_marker {
-                            return ProcessPlan::Explain;
-                        }
-                        cell.resolve_previous_brief_binary_plan();
-                    }
                     let current = cell.plan.clone().map(|plan| PublishedPlan {
                         plan,
                         runtime_stats_coll: cell.runtime_stats_coll.clone(),
@@ -1092,6 +1088,9 @@ impl ProcessRegistry {
                             in_execute: cell.previous_in_execute,
                         })
                     };
+                    if current.is_none() && cell.explain_marker {
+                        return ProcessPlan::Explain;
+                    }
                     match current.or_else(previous) {
                         Some(published) => ProcessPlan::Plan(published),
                         None if cell.previous_explain => ProcessPlan::Explain,
@@ -1141,11 +1140,9 @@ impl ProcessRegistry {
                 .process_plan_info
                 .as_ref()
                 .map(|plan| {
-                    let mut cell = plan
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    cell.resolve_brief_binary_plan();
-                    cell.clone()
+                    plan.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone()
                 })
                 .unwrap_or_default();
             // A running statement's `Time` is its execution start, which Go's
@@ -1155,7 +1152,7 @@ impl ProcessRegistry {
             let (since, started_at) = plan_info
                 .execution_started
                 .filter(|_| running)
-                .unwrap_or((entry.since, entry.started_at));
+                .unwrap_or_else(|| (std_instant(entry.since), entry.started_at));
             Arc::new(ProcessInfo {
                 id,
                 user: entry.user.clone(),
@@ -1185,7 +1182,7 @@ impl ProcessRegistry {
                     0
                 },
                 state: entry.state.clone(),
-                cur_txn_create_time: entry.transaction.as_ref().map(|txn| txn.created),
+                cur_txn_create_time: entry.transaction.as_ref().map(|txn| std_instant(txn.created)),
                 in_restricted_sql: entry.restricted,
                 cursor_tracker: entry.cursor_tracker.clone(),
                 runaway_rule_kill_action: plan_info

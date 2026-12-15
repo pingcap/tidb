@@ -29,7 +29,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, bounded};
+use tidb_goruntime::chan::{Receiver, bounded};
 
 use tidb_timer::client::{new_default_timer_client, with_set_summary_data, with_set_watermark};
 use tidb_timer::go_time::{GoTime, MINUTE, SECOND};
@@ -282,7 +282,7 @@ fn test_worker_cancel_blocked_response() {
 
     let pending = finished_rx.recv_timeout(Duration::from_millis(20));
     cancel.cancel();
-    assert_eq!(pending, Err(crossbeam_channel::RecvTimeoutError::Timeout));
+    assert_eq!(pending, Err(tidb_goruntime::chan::RecvTimeoutError::Timeout));
     assert_eq!(finished_rx.recv_timeout(ONE_SECOND), Ok(false));
     sender.join().unwrap();
     wait_group.wait();
@@ -990,7 +990,7 @@ fn test_hook_worker_loop_panic_recover() {
         5 * SECOND,
     );
     first_call.wait_done(FIVE_SECONDS);
-    std::thread::sleep(Duration::from_millis(1));
+    tidb_goruntime::proc::sleep(Duration::from_millis(1));
     cancel.cancel();
     wait_group.wait();
 }

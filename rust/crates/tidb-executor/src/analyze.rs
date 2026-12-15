@@ -815,13 +815,13 @@ impl<'a> AnalyzeRun<'a> {
             built
         };
         let built = (0..total).map(|_| tidb_goruntime::sync::Mutex::new(None)).collect::<Vec<_>>();
-        let (task_tx, task_rx) = crossbeam_channel::bounded::<usize>(total.max(1));
+        let (task_tx, task_rx) = tidb_goruntime::chan::bounded::<usize>(total.max(1));
         for slice_pos in 0..total {
             let _ = task_tx.send(slice_pos);
         }
         drop(task_tx);
         let failure = tidb_goruntime::sync::Mutex::new(None);
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             for _ in 0..concurrency.clamp(1, total.max(1)) {
                 let (task_rx, built, failure, build) = (task_rx.clone(), &built, &failure, &build);
                 scope.spawn(tidb_cpuprofile::labels::inherit(move || {

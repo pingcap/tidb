@@ -23,7 +23,6 @@ tidb-mysql = { path = "../tidb-mysql" }
 tidb-dbterror = { path = "../tidb-dbterror" }
 tidb-fastrand = { path = "../tidb-fastrand" }
 tidb-intest = { path = "../tidb-intest" }
-crossbeam-channel = "0.5"
 tracing = "0.1"
 tidb-failpoint = { path = "../tidb-failpoint", optional = true }
 

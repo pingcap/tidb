@@ -764,7 +764,7 @@ pub(super) fn on_reorganize_partition(
                     if need_retry {
                         // The new added partition hasn't been replicated.
                         // Do nothing to the job this time, wait next worker round.
-                        std::thread::sleep(std::time::Duration::from_millis(2500));
+                        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(2500));
                         // Set the error here which will lead this job exit when it's retry times beyond the limitation.
                         return Err(DdlPlanError::plain_refusal(
                             "[ddl] add partition wait for tiflash replica to complete",

@@ -187,7 +187,7 @@ pub trait EtcdOps: Send + Sync {
             if result.is_ok() {
                 return result;
             }
-            std::thread::sleep(std::time::Duration::from_millis(30));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(30));
         }
         result
     }
@@ -518,7 +518,7 @@ impl Syncer {
             if result.is_ok() {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(200));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(200));
             result = etcd.get_prefix(prefix);
         }
         result
@@ -955,7 +955,7 @@ fn sleep_until_stopped(
             return true;
         }
         let step = STEP.min(interval - slept);
-        std::thread::sleep(step);
+        tidb_goruntime::proc::sleep(step);
         slept += step;
     }
     stop.load(std::sync::atomic::Ordering::Acquire)
@@ -1362,7 +1362,7 @@ mod tests {
         syncer.new_topology_session_and_store_server_info().unwrap();
         let (info_before, _) = etcd.value("/topology/tidb/10.0.0.1:4000/info").unwrap();
         let (ttl_before, _) = etcd.value("/topology/tidb/10.0.0.1:4000/ttl").unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(2));
         syncer.update_topology_aliveness().unwrap();
         let (info_after, _) = etcd.value("/topology/tidb/10.0.0.1:4000/info").unwrap();
         let (ttl_after, _) = etcd.value("/topology/tidb/10.0.0.1:4000/ttl").unwrap();
@@ -1437,7 +1437,7 @@ mod tests {
         assert!(etcd.value("/topology/tidb/10.0.0.1:4000/info").is_some());
         let (first_ttl, _) = etcd.value("/topology/tidb/10.0.0.1:4000/ttl").unwrap();
 
-        std::thread::sleep(std::time::Duration::from_millis(150));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(150));
         assert!(
             !etcd.keepalives.lock().unwrap().is_empty(),
             "the server-info lease is kept alive"
@@ -1477,7 +1477,7 @@ mod tests {
         // a session expires.
         etcd.fail_keepalives.store(true, Ordering::Release);
         etcd.delete("/tidb/server/info/uuid-1").unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(150));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(150));
         etcd.fail_keepalives.store(false, Ordering::Release);
 
         let second = syncer.session_lease().expect("a new session was taken");

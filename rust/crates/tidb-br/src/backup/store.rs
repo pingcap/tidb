@@ -20,7 +20,8 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
-use crossbeam_channel::{select, Sender};
+use tidb_goruntime::chan::Sender;
+use tidb_goruntime::select;
 use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
 use tidb_proto::backup::{self, BackupRequest, BackupResponse};
@@ -173,7 +174,7 @@ impl TimeoutRecv {
 /// Go `StartTimeoutRecv`.
 fn start_timeout_recv(ctx: &Context, timeout: Duration, store_id: u64) -> (Context, TimeoutRecv) {
     let (cctx, cancel) = Context::with_cancel_cause(ctx);
-    let (tx, rx) = crossbeam_channel::bounded::<()>(0);
+    let (tx, rx) = tidb_goruntime::chan::bounded::<()>(0);
     let parent = ctx.clone();
     let cancel_w = cancel.clone();
     let worker = std::thread::spawn(move || loop {
@@ -228,7 +229,7 @@ fn do_send_backup(
             if !file.is_empty() {
                 let _ = std::fs::File::create(file);
             }
-            std::thread::sleep(Duration::from_secs(3));
+            tidb_goruntime::proc::sleep(Duration::from_secs(3));
         },
     );
     let size = req.sub_ranges.len() as i64 + 1;
@@ -348,7 +349,7 @@ pub(crate) fn start_backup(
     let (ectx, ecancel) = Context::with_cancel(&ctx);
     let queue = Mutex::new(reqs.into_iter().enumerate().collect::<Vec<_>>());
     let first: Mutex<Option<errors::Error>> = Mutex::new(None);
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         for _ in 0..concurrency.max(1) {
             scope.spawn(|| loop {
                 let Some((req_index, bk_req)) = queue.lock().unwrap().pop() else { return };
@@ -437,7 +438,7 @@ pub fn observe_store_changes_async(
                 )],
             );
         }
-        let tick = crossbeam_channel::tick(interval);
+        let tick = tidb_goruntime::chan::tick(interval);
         let notify = |p: BackupRetryPolicy| {
             select! {
                 recv(ctx.done()) -> _ => {}

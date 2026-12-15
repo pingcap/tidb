@@ -283,6 +283,33 @@ impl Session {
         if let Some(guard) = &self.process {
             guard.statement_resource_group(&self.active_resource_group);
         }
+        tidb_goruntime::proc::set_priority(self.statement_goroutine_priority());
+    }
+
+    /// The scheduling class of the session's goroutine for this statement
+    /// (tidb_goruntime::proc::Priority; Go has no goroutine priorities, and
+    /// TiKV orders a group's requests by the same setting): internal SQL
+    /// yields to user statements, and a user statement runs at its resource
+    /// group's `PRIORITY` (Go `LowPriorityValue` 1, `MediumPriorityValue`
+    /// 8, `HighPriorityValue` 16).
+    pub(crate) fn statement_goroutine_priority(&self) -> tidb_goruntime::proc::Priority {
+        use tidb_goruntime::proc::Priority;
+        if self.vars.restricted_sql {
+            return Priority::Low;
+        }
+        let group = if self.active_resource_group.is_empty() {
+            tidb_model::DEFAULT_RESOURCE_GROUP_NAME
+        } else {
+            self.active_resource_group.as_str()
+        };
+        let priority = self.lock_catalog().ok().and_then(|catalog| {
+            catalog.resource_group(group).and_then(|info| info.settings.as_ref()).map(|settings| settings.priority)
+        });
+        match priority {
+            Some(1) => Priority::Low,
+            Some(16) => Priority::High,
+            _ => Priority::Normal,
+        }
     }
 
     fn resolve_statement_resource_group(&mut self, stmt: &Stmt) {

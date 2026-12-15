@@ -308,6 +308,24 @@ impl<R: tidb_kv::Response> CopIterator<R> {
     }
 }
 
+/// Go `liteWorkerFallbackHook`.
+static LITE_WORKER_FALLBACK_HOOK: std::sync::RwLock<Option<Arc<dyn Fn() + Send + Sync>>> = std::sync::RwLock::new(None);
+
+/// Go `SetLiteWorkerFallbackHookForTest`: installs a hook invoked when the
+/// lite worker falls back to the concurrent worker (`None` removes it).
+/// Production code should not rely on this hook.
+pub fn set_lite_worker_fallback_hook_for_test(hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+    *LITE_WORKER_FALLBACK_HOOK.write().unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+}
+
+/// Go `triggerLiteWorkerFallbackHook`.
+fn trigger_lite_worker_fallback_hook() {
+    let hook = LITE_WORKER_FALLBACK_HOOK.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 impl<R: tidb_kv::Response> CopIterator<R> {
     fn release_lite(&mut self) {
         if let Some(token) = self.lite.take() {
@@ -365,6 +383,8 @@ impl<R: CopTaskSource> CopIterator<R> {
                     else {
                         unreachable!()
                     };
+                    // Go `liteCopIteratorWorker.runWorkerConcurrently`.
+                    trigger_lite_worker_fallback_hook();
                     self.driver = Driver::Concurrent(start(source, true, self.action_on_exceed.clone()));
                 }
             }
@@ -386,7 +406,7 @@ impl<R: CopTaskSource> tidb_kv::Response for CopIterator<R> {
         {
             if let Some(tracker) = &self.mem_tracker {
                 while tracker.max_consumed() < 5 * super::MOCK_RESPONSE_SIZE_FOR_TEST {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
                 }
             }
         }
@@ -1180,6 +1200,33 @@ fn send_rate_capacity(keep_order: bool, request_source: &tidb_kv::RequestSource,
     }
 }
 
+/// A coprocessor worker goroutine's stack: its future lives on the heap;
+/// reserved address space, committed as touched.
+const COP_WORKER_STACK_BYTES: usize = 1024 * 1024;
+
+/// Starts one `copIteratorWorker`. Go's are goroutines: from a goroutine one
+/// starts beside it (`proc::go`), entered into the query runtime as a task
+/// of it would be, so its RPCs take the statement worker's transport and its
+/// hand-offs with the consumer stay on that thread; elsewhere it is a task of
+/// the query runtime.
+fn spawn_cop_worker<F>(runtime: &tokio::runtime::Runtime, worker: F, inherit_labels: bool)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    if tidb_goruntime::proc::is_goroutine() {
+        let handle = runtime.handle().clone();
+        let worker = tidb_cpuprofile::labels::inherit_future(worker);
+        drop(
+            tidb_goruntime::proc::go(COP_WORKER_STACK_BYTES, move || tidb_goruntime::proc::block_on_in(&handle, worker))
+                .expect("start a coprocessor worker goroutine"),
+        );
+    } else if inherit_labels {
+        drop(runtime.spawn(tidb_cpuprofile::labels::inherit_future(worker)));
+    } else {
+        drop(runtime.spawn(worker));
+    }
+}
+
 pub(crate) fn start_concurrent<R: CopWorkerSource + Send + 'static>(
     source: R,
     lite_fallback: bool,
@@ -1273,11 +1320,7 @@ pub(crate) fn start_concurrent<R: CopWorkerSource + Send + 'static>(
             Arc::clone(wake),
             usize::from(index >= normal_workers),
         );
-        if inherited_labels.is_some() {
-            drop(runtime.spawn(tidb_cpuprofile::labels::inherit_future(worker)));
-        } else {
-            drop(runtime.spawn(worker));
-        }
+        spawn_cop_worker(runtime, worker, inherited_labels.is_some());
     }
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/ticase-4171").is_some_and(|val| val.bool()) {
         if let Some(tracker) = &mem_tracker {
@@ -1453,6 +1496,28 @@ mod tests {
         assert!(!action.destroy_token_if_needed());
         action.action(&tracker);
         assert_eq!(fallback.acted.load(Ordering::SeqCst), 2, "a disabled action falls back");
+    }
+
+    /// Go's `copIteratorWorker` goroutines: one a goroutine starts is a
+    /// goroutine (on its caller's worker unless an idle worker took it), not
+    /// a task on a query runtime thread.
+    #[test]
+    fn a_goroutines_cop_worker_is_a_goroutine() {
+        let runtime = Arc::new(tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap());
+        let query = Arc::clone(&runtime);
+        let worker = tidb_goruntime::proc::spawn(256 * 1024, move || {
+            let (sent, received) = tidb_goruntime::chan::bounded(1);
+            spawn_cop_worker(
+                &query,
+                async move { sent.send((tidb_goruntime::proc::is_goroutine(), std::thread::current().name().map(str::to_owned))).unwrap() },
+                false,
+            );
+            received.recv().unwrap()
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        assert!(worker.0, "the cop worker ran off a goroutine, on {:?}", worker.1);
     }
 
     #[test]

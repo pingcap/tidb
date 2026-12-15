@@ -1,21 +1,64 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::proto::kvrpcpb::{ExecutorInputs, Ruv2};
+use crate::util::sync::Mutex;
 use crate::proto::resource_manager::Consumption;
 
-/// Concurrent resource-unit details accumulated by TiKV responses.
+/// Go `uatomic.Float64`: an `f64` updated by compare-and-swap.
+#[derive(Default)]
+struct AtomicF64(AtomicU64);
+
+impl AtomicF64 {
+    fn new(value: f64) -> Self {
+        Self(AtomicU64::new(value.to_bits()))
+    }
+
+    fn load(&self) -> f64 {
+        f64::from_bits(self.0.load(Ordering::Acquire))
+    }
+
+    /// Go `Float64.Add`.
+    fn add(&self, delta: f64) {
+        let mut current = self.0.load(Ordering::Relaxed);
+        loop {
+            let next = (f64::from_bits(current) + delta).to_bits();
+            match self.0.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl fmt::Debug for AtomicF64 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.load().fmt(formatter)
+    }
+}
+
+/// Concurrent resource-unit details accumulated by TiKV responses: Go
+/// `RUDetails`, whose counters are `uatomic.Float64` / `uatomic.Duration`
+/// (a fresh value per statement, so no lock is set up for each).
 #[derive(Debug, Default)]
 pub struct RuDetails {
-    read_ru: Mutex<f64>,
-    write_ru: Mutex<f64>,
-    ru_wait_duration: Mutex<Duration>,
-    tiflash_ru: Mutex<f64>,
-    tikv_ru_v2: Mutex<f64>,
+    read_ru: AtomicF64,
+    write_ru: AtomicF64,
+    /// Go `uatomic.Duration`, in nanoseconds.
+    ru_wait_duration: AtomicU64,
+    tiflash_ru: AtomicF64,
+    tikv_ru_v2: AtomicF64,
+    /// Whether [`Self::raw_ru_v2`] may hold a value: an empty one is read
+    /// without taking its lock.
+    has_raw_ru_v2: AtomicBool,
     raw_ru_v2: Mutex<Option<Ruv2>>,
+}
+
+fn duration_nanos(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
 impl RuDetails {
@@ -25,81 +68,88 @@ impl RuDetails {
 
     pub fn new_with(read_ru: f64, write_ru: f64, wait_duration: Duration) -> Self {
         Self {
-            read_ru: Mutex::new(read_ru),
-            write_ru: Mutex::new(write_ru),
-            ru_wait_duration: Mutex::new(wait_duration),
-            tiflash_ru: Mutex::new(0.0),
-            tikv_ru_v2: Mutex::new(0.0),
-            raw_ru_v2: Mutex::new(None),
+            read_ru: AtomicF64::new(read_ru),
+            write_ru: AtomicF64::new(write_ru),
+            ru_wait_duration: AtomicU64::new(duration_nanos(wait_duration)),
+            ..Self::default()
         }
     }
 
+    fn raw_ru_v2_cloned(&self) -> Option<Ruv2> {
+        if !self.has_raw_ru_v2.load(Ordering::Acquire) {
+            return None;
+        }
+        self.raw_ru_v2.lock().unwrap().clone()
+    }
+
     pub fn cloned(&self) -> Self {
+        let raw = self.raw_ru_v2_cloned();
         Self {
-            read_ru: Mutex::new(self.read_ru()),
-            write_ru: Mutex::new(self.write_ru()),
-            ru_wait_duration: Mutex::new(self.ru_wait_duration()),
-            tiflash_ru: Mutex::new(self.tiflash_ru()),
-            tikv_ru_v2: Mutex::new(self.tikv_ru_v2()),
-            raw_ru_v2: Mutex::new(self.raw_ru_v2.lock().unwrap().clone()),
+            read_ru: AtomicF64::new(self.read_ru()),
+            write_ru: AtomicF64::new(self.write_ru()),
+            ru_wait_duration: AtomicU64::new(duration_nanos(self.ru_wait_duration())),
+            tiflash_ru: AtomicF64::new(self.tiflash_ru()),
+            tikv_ru_v2: AtomicF64::new(self.tikv_ru_v2()),
+            has_raw_ru_v2: AtomicBool::new(raw.is_some()),
+            raw_ru_v2: Mutex::new(raw),
         }
     }
 
     pub fn merge(&self, other: &Self) {
-        let read_ru = other.read_ru();
-        let write_ru = other.write_ru();
-        let wait_duration = other.ru_wait_duration();
-        let tiflash_ru = other.tiflash_ru();
-        let tikv_ru_v2 = other.tikv_ru_v2();
-        let raw = other.raw_ru_v2.lock().unwrap().clone();
-        *self.read_ru.lock().unwrap() += read_ru;
-        *self.write_ru.lock().unwrap() += write_ru;
-        *self.ru_wait_duration.lock().unwrap() += wait_duration;
-        *self.tiflash_ru.lock().unwrap() += tiflash_ru;
-        *self.tikv_ru_v2.lock().unwrap() += tikv_ru_v2;
+        let raw = other.raw_ru_v2_cloned();
+        self.read_ru.add(other.read_ru());
+        self.write_ru.add(other.write_ru());
+        self.add_wait_duration(other.ru_wait_duration());
+        self.tiflash_ru.add(other.tiflash_ru());
+        self.tikv_ru_v2.add(other.tikv_ru_v2());
         self.add_ru_v2(raw.as_ref());
     }
 
+    fn add_wait_duration(&self, duration: Duration) {
+        self.ru_wait_duration
+            .fetch_add(duration_nanos(duration), Ordering::AcqRel);
+    }
+
     pub fn tikv_ru_v2(&self) -> f64 {
-        *self.tikv_ru_v2.lock().unwrap()
+        self.tikv_ru_v2.load()
     }
 
     /// Source `RUDetails.RRU`.
     pub fn read_ru(&self) -> f64 {
-        *self.read_ru.lock().unwrap()
+        self.read_ru.load()
     }
 
     /// Source `RUDetails.WRU`.
     pub fn write_ru(&self) -> f64 {
-        *self.write_ru.lock().unwrap()
+        self.write_ru.load()
     }
 
     /// Source `RUDetails.RUWaitDuration`.
     pub fn ru_wait_duration(&self) -> Duration {
-        *self.ru_wait_duration.lock().unwrap()
+        Duration::from_nanos(self.ru_wait_duration.load(Ordering::Acquire))
     }
 
     pub fn tiflash_ru(&self) -> f64 {
-        *self.tiflash_ru.lock().unwrap()
+        self.tiflash_ru.load()
     }
 
     /// Source `RUDetails.Update`: accumulate resource-controller consumption
     /// and the time spent waiting for resource tokens.
     pub fn update(&self, consumption: &Consumption, wait_duration: Duration) {
-        *self.read_ru.lock().unwrap() += consumption.r_r_u;
-        *self.write_ru.lock().unwrap() += consumption.w_r_u;
-        *self.ru_wait_duration.lock().unwrap() += wait_duration;
+        self.read_ru.add(consumption.r_r_u);
+        self.write_ru.add(consumption.w_r_u);
+        self.add_wait_duration(wait_duration);
     }
 
     pub fn update_tiflash(&self, consumption: &Consumption) {
-        *self.read_ru.lock().unwrap() += consumption.r_r_u;
-        *self.write_ru.lock().unwrap() += consumption.w_r_u;
-        *self.tiflash_ru.lock().unwrap() += consumption.r_r_u + consumption.w_r_u;
+        self.read_ru.add(consumption.r_r_u);
+        self.write_ru.add(consumption.w_r_u);
+        self.tiflash_ru.add(consumption.r_r_u + consumption.w_r_u);
     }
 
     pub fn add_tikv_ru_v2(&self, delta: f64) {
         if delta != 0.0 {
-            *self.tikv_ru_v2.lock().unwrap() += delta;
+            self.tikv_ru_v2.add(delta);
         }
     }
 
@@ -112,9 +162,13 @@ impl RuDetails {
             Some(current) => merge_ru_v2(current, delta),
             None => *raw = Some(delta.clone()),
         }
+        self.has_raw_ru_v2.store(true, Ordering::Release);
     }
 
     pub fn drain_ru_v2(&self) -> Option<Ruv2> {
+        if !self.has_raw_ru_v2.load(Ordering::Acquire) {
+            return None;
+        }
         self.raw_ru_v2.lock().unwrap().take()
     }
 }

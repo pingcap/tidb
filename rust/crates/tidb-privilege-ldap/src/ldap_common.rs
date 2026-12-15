@@ -219,7 +219,7 @@ impl LdapAuthState {
                     if retry_count >= GET_CONNECTION_MAX_RETRY {
                         return Err(format!("fail to bind to anonymous user: {error}"));
                     }
-                    std::thread::sleep(GET_CONNECTION_RETRY_INTERVAL);
+                    tidb_goruntime::proc::sleep(GET_CONNECTION_RETRY_INTERVAL);
                 }
             }
         }
@@ -581,7 +581,7 @@ mod ldap_common_test {
         let _restore = Restore;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let (after_timeout, wait) = std::sync::mpsc::channel::<()>();
+        let (after_timeout, wait) = tidb_goruntime::chan::unbounded::<()>();
         let server = std::thread::spawn(move || {
             let (conn, _) = listener.accept().unwrap();
             let _ = wait.recv();

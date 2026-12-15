@@ -39,7 +39,7 @@ fn test_ddl_last_info() {
     tk.must_query(last_ddl_sql).check([format!("\"drop table t, t2\" {}", first_sequence + 3)]);
 
     // owner change, sequence will be reset
-    let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+    let (closed_tx, closed_rx) = tidb_goruntime::chan::unbounded();
     let closed_tx = tidb_goruntime::sync::Mutex::new(Some(closed_tx));
     let _closed = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterSchedulerClose", move |_| {
         if let Some(tx) = closed_tx.lock().unwrap().take() {

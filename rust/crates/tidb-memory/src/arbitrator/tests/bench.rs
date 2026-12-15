@@ -18,7 +18,12 @@
 
 use super::*;
 
-fn bench_round(m: &Arc<MemArbitrator>, n: usize, priority_mode: bool) -> (i64, i64) {
+/// One round: the pools that saw their cancel while charging, the pools
+/// killed, and the pools cancelled after their last check (Go's test has the
+/// same window: priority mode may cancel a running pool after its loop
+/// ended and before `ResetRootPoolByID`; the metric counts it, the loop
+/// cannot).
+fn bench_round(m: &Arc<MemArbitrator>, n: usize, priority_mode: bool) -> (i64, i64, i64) {
     assert!({
         m.weak_wake();
         m.async_run(DEF_TASK_TICK_DUR)
@@ -26,12 +31,14 @@ fn bench_round(m: &Arc<MemArbitrator>, n: usize, priority_mode: bool) -> (i64, i
     let cancel_pool = Arc::new(AtomicI64::new(0));
     let killed_pool = Arc::new(AtomicI64::new(0));
     let start = Arc::new(tidb_goruntime::sync::Barrier::new(n));
+    let seen: Arc<Mutex<Vec<(Arc<AtomicI64>, bool)>>> = Arc::new(Mutex::new(Vec::with_capacity(n)));
     let mut handles = Vec::with_capacity(n);
     for i in 0..n {
         let m = Arc::clone(m);
         let cancel_pool = Arc::clone(&cancel_pool);
         let killed_pool = Arc::clone(&killed_pool);
         let start = Arc::clone(&start);
+        let seen = Arc::clone(&seen);
         handles.push(
             std::thread::Builder::new()
                 .stack_size(256 * 1024)
@@ -77,6 +84,7 @@ fn bench_round(m: &Arc<MemArbitrator>, n: usize, priority_mode: bool) -> (i64, i
                     assert!(m.restart_entry_by_context(root.clone(), Some(ctx)));
 
                     let b = ConcurrentBudget::new(Arc::clone(root.entry.as_ref().unwrap().pool()));
+                    let mut counted = false;
                     for _ in 0..200 {
                         if b.used.fetch_add(m.limit() / 150, SeqCst) + m.limit() / 150
                             > b.capacity()
@@ -89,10 +97,12 @@ fn bench_round(m: &Arc<MemArbitrator>, n: usize, priority_mode: bool) -> (i64, i
                             } else {
                                 cancel_pool.fetch_add(1, SeqCst);
                             }
+                            counted = true;
                             break;
                         }
                     }
                     m.reset_root_pool_by_id(i as u64, b.used.load(SeqCst), true);
+                    seen.lock().unwrap().push((cancel_event, counted));
                 })
                 .unwrap(),
         );
@@ -106,7 +116,8 @@ fn bench_round(m: &Arc<MemArbitrator>, n: usize, priority_mode: bool) -> (i64, i
     }
     m.stop();
     check_entries(m, &[]);
-    (cancel_pool.load(SeqCst), killed_pool.load(SeqCst))
+    let late = seen.lock().unwrap().iter().filter(|(event, counted)| !counted && event.load(SeqCst) != 0).count();
+    (cancel_pool.load(SeqCst), killed_pool.load(SeqCst), late as i64)
 }
 
 #[test]
@@ -125,7 +136,7 @@ fn bench() {
     m.set_work_mode(ArbitratorWorkMode::Standard);
     m.init_await_free_pool(4, 4);
     {
-        let (cancel_pool, killed_pool) = bench_round(&m, N, false);
+        let (cancel_pool, killed_pool, _) = bench_round(&m, N, false);
         assert_eq!(killed_pool, 0);
         assert_eq!(cancel_pool, N as i64);
         assert_eq!(m.exec_metrics().task.pair.fail, N as i64);
@@ -135,13 +146,13 @@ fn bench() {
 
     m.set_work_mode(ArbitratorWorkMode::Priority);
     {
-        let (cancel_pool, killed_pool) = bench_round(&m, N, true);
+        let (cancel_pool, killed_pool, late) = bench_round(&m, N, true);
         assert_eq!(killed_pool, 0);
         assert_ne!(cancel_pool, 0);
         let em = m.exec_metrics();
         assert!(em.task.pair.fail >= (N / 2) as i64);
         assert_eq!(
-            cancel_pool,
+            cancel_pool + late,
             em.cancel.wait_averse
                 + em.cancel.priority_mode[0]
                 + em.cancel.priority_mode[1]
@@ -149,8 +160,11 @@ fn bench() {
         );
         assert_eq!(em.cancel.wait_averse, (N / 2) as i64);
         // under priority mode, the arbitrator may cancel pools which are
-        // not waiting for alloc
-        assert!(cancel_pool >= em.task.pair.fail);
+        // not waiting for alloc. A waiting pool wakes on the closed cancel
+        // channel (a failed task) before its cancel callback runs (Go's
+        // test helper has the same order), so it may finish its loop
+        // without seeing the cancel: it is one of the late ones.
+        assert!(cancel_pool + late >= em.task.pair.fail);
         reset_exec_metrics_for_test(&m);
     }
 }

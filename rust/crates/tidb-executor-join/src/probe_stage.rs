@@ -17,12 +17,13 @@
 //! The parent owns child Open/Close and the built table until this stage closes.
 
 use std::collections::VecDeque;
-use tidb_goruntime::chan::{self, Receiver as CompletionReceiver};
+use tidb_goruntime::chan::Receiver as CompletionReceiver;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use tidb_goruntime::goroutine::GiveBack;
-use crossbeam_channel::{bounded, select_biased, Receiver, Sender, TryRecvError, TrySendError};
+use tidb_goruntime::chan::{bounded, Receiver, Sender, TryRecvError, TrySendError};
+use tidb_goruntime::select_biased;
 use tidb_chunk::chunk::Chunk;
 
 use super::probe_worker::{ProbeWorkerEvent, ProbeWorkerV2};
@@ -54,7 +55,7 @@ struct FetcherHandle {
 struct ProbeFetcher {
     requests: Receiver<FetchRequest>,
     inputs: Vec<Sender<Chunk>>,
-    events: chan::Sender<ProbeWorkerEvent>,
+    events: Sender<ProbeWorkerEvent>,
     close: Receiver<()>,
     killed: Receiver<()>,
     memory: StatementMemory,
@@ -71,7 +72,7 @@ enum FetchResult {
 }
 
 pub struct ProbeStage {
-    events: Option<chan::Receiver<ProbeWorkerEvent>>,
+    events: Receiver<ProbeWorkerEvent>,
     close_signal: Option<Sender<()>>,
     scan_ready: Option<Sender<()>>,
     recycles: Vec<Sender<Chunk>>,
@@ -139,11 +140,11 @@ impl ProbeStage {
             .as_ref()
             .ok_or_else(|| ExecError::internal("probe source missing before stage start"))?
             .max_chunk_size();
-        let (events_tx, events) = chan::bounded(concurrency + 1);
+        let (events_tx, events) = bounded(concurrency + 1);
         let (close_signal, close) = bounded(0);
         let (scan_ready, scan) = bounded(0);
         let mut stage = Self {
-            events: Some(events),
+            events,
             close_signal: Some(close_signal),
             scan_ready: Some(scan_ready),
             recycles: Vec::with_capacity(concurrency),
@@ -172,10 +173,10 @@ impl ProbeStage {
         let run = Arc::new(run);
         for id in 0..concurrency {
             // Go `hash_join_base.go` `joinChkResourceCh`: `exec.NewFirstChunk`.
-            let (worker, ports) = ProbeWorkerV2::new_with_events(
+            let (worker, ports) = ProbeWorkerV2::new(
                 id,
                 output.new_first_chunk(),
-                events_tx.clone().into(),
+                events_tx.clone(),
                 close.clone(),
                 scan.clone(),
             );
@@ -198,10 +199,11 @@ impl ProbeStage {
                     }),
                 ));
             }
-            let (run, memory, errors) = (
+            let (run, memory, errors, close) = (
                 Arc::clone(&run),
                 stage.memory.clone(),
                 events_tx.clone(),
+                close.clone(),
             );
             let worker_pool = stage
                 .workers
@@ -215,7 +217,10 @@ impl ProbeStage {
                         Ok(())
                     });
                     if let Err(error) = result {
-                        let _ = errors.send(ProbeWorkerEvent::Error { worker_id: id, error });
+                        select_biased! {
+                            recv(close) -> _ => {},
+                            send(errors, ProbeWorkerEvent::Error { worker_id: id, error }) -> _ => {},
+                        }
                     }
                 })
                 .map_err(|_| ExecError::internal("hash join probe worker pool stopped"))?;
@@ -230,8 +235,6 @@ impl ProbeStage {
             .take()
             .ok_or_else(|| ExecError::internal("probe source missing for fetcher"))?;
         let (requests_tx, requests_rx) = bounded(concurrency);
-        // Closing the stage can wait for a child blocked on another session
-        // on this SQL worker. Suspend only the caller until the child returns.
         let (completion_tx, completion_rx) = tidb_goruntime::chan::bounded(1);
         let closed = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
@@ -354,21 +357,16 @@ impl ProbeStage {
                     self.finish_fetch();
                 }
             }
-            let events = self.events.as_ref().expect("active stage has a receiver");
-            let event = match events.try_recv() {
+            let event = match self.events.try_recv() {
                 Ok(event) => event,
                 Err(TryRecvError::Empty) if !self.resources.is_empty() => continue,
-                Err(TryRecvError::Empty) => {
-                    // Workers publish their kill errors. Suspend only this
-                    // session and keep kill priority over a concurrent result.
-                    let event = events.recv();
-                    self.memory.check()?;
-                    if !matches!(killed.try_recv(), Err(TryRecvError::Empty)) {
+                Err(TryRecvError::Empty) => select_biased! {
+                    recv(killed) -> _ => {
                         self.memory.check()?;
                         return Err(ExecError::internal("probe kill event without a kill reason"));
-                    }
-                    event.map_err(|_| ExecError::internal("probe workers exited without completion"))?
-                }
+                    },
+                    recv(self.events) -> event => event.map_err(|_| ExecError::internal("probe workers exited without completion"))?,
+                },
                 Err(TryRecvError::Disconnected) => {
                     return Err(ExecError::internal(
                         "probe workers exited without completion",
@@ -439,9 +437,6 @@ impl ProbeStage {
     /// The parent may release the built table and close children after this.
     pub fn close(&mut self) -> Result<(), ExecError> {
         self.close_signal.take();
-        // A worker or the fetcher can be blocked publishing to a full queue.
-        // Disconnect before joining either, including on early LIMIT.
-        drop(self.events.take());
         self.scan_ready.take();
         self.finish_fetch();
         let mut error = None;
@@ -467,6 +462,7 @@ impl ProbeStage {
             }
         }
         self.recycles.clear();
+        while self.events.try_recv().is_ok() {}
         self.finished = true;
         error.map_or(Ok(()), Err)
     }
@@ -578,11 +574,17 @@ impl ProbeFetcher {
     }
 
     fn report_done(&self) {
-        let _ = self.events.send(ProbeWorkerEvent::FetcherDone);
+        select_biased! {
+            recv(self.close) -> _ => {},
+            send(self.events, ProbeWorkerEvent::FetcherDone) -> _ => {},
+        }
     }
 
     fn report_error(&self, error: ExecError) {
-        let _ = self.events.send(ProbeWorkerEvent::FetcherError { error });
+        select_biased! {
+            recv(self.close) -> _ => {},
+            send(self.events, ProbeWorkerEvent::FetcherError { error }) -> _ => {},
+        }
     }
 
     fn send_input(&self, worker_id: usize, chunk: Chunk) -> Result<bool, ExecError> {

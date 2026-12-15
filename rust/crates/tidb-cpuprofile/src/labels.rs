@@ -164,7 +164,7 @@ mod tests {
         set_goroutine_labels(Some(Arc::clone(&sql)));
         let with_sql = SystemTime::now();
         let plan = with_labels(Some(&sql), &[("plan_digest", "bb".to_owned()), ("sql_digest", "cc".to_owned())]);
-        std::thread::sleep(Duration::from_millis(2));
+        tidb_goruntime::proc::sleep(Duration::from_millis(2));
         set_goroutine_labels(Some(Arc::clone(&plan)));
         let with_plan = SystemTime::now();
 

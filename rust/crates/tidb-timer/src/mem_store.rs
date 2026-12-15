@@ -20,7 +20,8 @@ use std::sync::Arc;
 use tidb_goruntime::sync::{Mutex, RwLock};
 use std::thread::JoinHandle;
 
-use crossbeam_channel::{Sender, TrySendError, bounded, select_biased};
+use tidb_goruntime::chan::{Sender, TrySendError, bounded};
+use tidb_goruntime::select_biased;
 use tidb_timeutil::{parse_time_zone, system_location, TimeZone};
 
 use crate::error::{Result, TimerError};

@@ -11,7 +11,7 @@ description = "TiDB util/bitmap: Go pkg/util/bitmap (Rust rewrite)."
 workspace = true
 
 [dependencies]
-crossbeam-channel = "0.5"
+tidb-goruntime = { path = "../tidb-goruntime" }
 zerocopy = { version = "0.8", features = ["alloc"] }
 
 [dev-dependencies]

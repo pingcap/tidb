@@ -79,7 +79,7 @@ fn keeper_sets_then_exits() {
     let (ctx, cancel) = Context::with_cancel(&Context::background());
     let h = start_service_safe_point_keeper(&ctx, BrServiceSafePoint { id: "br-k".into(), ttl: 3, backup_ts: 10 }, mgr)
         .unwrap();
-    std::thread::sleep(Duration::from_millis(1100));
+    tidb_goruntime::proc::sleep(Duration::from_millis(1100));
     cancel.cancel();
     assert!(h.join().unwrap().is_none());
     let calls = pd.service_calls.lock().unwrap().clone();

@@ -232,7 +232,7 @@ pub trait OwnerWatch: Send {
 }
 
 struct EtcdOwnerWatch {
-    events: std::sync::mpsc::Receiver<bool>,
+    events: tidb_goruntime::chan::Receiver<bool>,
     _watcher: EtcdWatcher,
 }
 
@@ -240,8 +240,8 @@ impl OwnerWatch for EtcdOwnerWatch {
     fn wait_deleted(&mut self, timeout: Duration) -> Result<bool, String> {
         match self.events.recv_timeout(timeout) {
             Ok(deleted) => Ok(deleted),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(false),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) => Ok(false),
+            Err(tidb_goruntime::chan::RecvTimeoutError::Disconnected) => {
                 Err("watcher is closed".to_owned())
             }
         }
@@ -308,7 +308,7 @@ impl OwnerStore for EtcdClient {
     }
 
     fn watch(&self, key: &[u8], start_revision: i64) -> Result<Box<dyn OwnerWatch>, String> {
-        let (sender, events) = std::sync::mpsc::channel();
+        let (sender, events) = tidb_goruntime::chan::unbounded();
         let watcher = self
             .watch_key(key.to_vec(), start_revision, move |event| {
                 if event.deleted {
@@ -455,7 +455,7 @@ impl OwnerManager {
                 Err(error) => {
                     last_error = error;
                     if attempt + 1 < NEW_SESSION_RETRY_COUNT {
-                        std::thread::sleep(KEY_OP_RETRY_INTERVAL);
+                        tidb_goruntime::proc::sleep(KEY_OP_RETRY_INTERVAL);
                     }
                 }
             }
@@ -658,7 +658,7 @@ fn campaign_loop(manager: &OwnerManager, ttl: i64, stop: &AtomicBool) {
                     Err(_) if stop.load(Ordering::Acquire) || manager.inner.context.is_done() => {
                         return;
                     }
-                    Err(_) => std::thread::sleep(KEY_OP_RETRY_INTERVAL),
+                    Err(_) => tidb_goruntime::proc::sleep(KEY_OP_RETRY_INTERVAL),
                 }
             },
         };
@@ -681,7 +681,7 @@ fn campaign_loop(manager: &OwnerManager, ttl: i64, stop: &AtomicBool) {
             })
             .is_err()
         {
-            std::thread::sleep(CAMPAIGN_POLL_INTERVAL);
+            tidb_goruntime::proc::sleep(CAMPAIGN_POLL_INTERVAL);
             continue;
         }
         if wait_until_first_with_stop(
@@ -776,7 +776,7 @@ fn get_owner_info(
             Err(error) => last_error = error,
         }
         if attempt < 2 {
-            std::thread::sleep(KEY_OP_RETRY_INTERVAL);
+            tidb_goruntime::proc::sleep(KEY_OP_RETRY_INTERVAL);
         }
     }
     Err(last_error)
@@ -825,7 +825,7 @@ fn mock_del_owner_key(mock_cal: &str, owner_key: &[u8], m: &OwnerManager) -> Res
             if Manager::is_owner(m) == check_true {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(50));
         }
         if Manager::is_owner(m) == check_true {
             Ok(())
@@ -996,7 +996,7 @@ fn wait_until_first_with_stop(
         // revision makes the range-then-watch handoff race-free.
         let predecessor = &entries[position - 1];
         let Ok(mut watch) = store.watch(&predecessor.key, revision + 1) else {
-            std::thread::sleep(CAMPAIGN_POLL_INTERVAL);
+            tidb_goruntime::proc::sleep(CAMPAIGN_POLL_INTERVAL);
             continue;
         };
         loop {
@@ -1013,7 +1013,7 @@ fn wait_until_first_with_stop(
                 Ok(true) => break,
                 Ok(false) => {}
                 Err(_) => {
-                    std::thread::sleep(CAMPAIGN_POLL_INTERVAL);
+                    tidb_goruntime::proc::sleep(CAMPAIGN_POLL_INTERVAL);
                     break;
                 }
             }
@@ -1027,7 +1027,7 @@ fn sleep_context(context: &Context, duration: Duration) -> Result<(), ()> {
         if context.is_done() {
             return Err(());
         }
-        std::thread::sleep(Duration::from_millis(10));
+        tidb_goruntime::proc::sleep(Duration::from_millis(10));
     }
     Ok(())
 }
@@ -1096,7 +1096,7 @@ fn sleep_until_stopped(stop: &AtomicBool, duration: Duration) -> bool {
         if stop.load(Ordering::Acquire) {
             return true;
         }
-        std::thread::sleep(
+        tidb_goruntime::proc::sleep(
             Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
         );
     }

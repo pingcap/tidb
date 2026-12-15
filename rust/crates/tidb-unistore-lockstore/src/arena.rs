@@ -425,7 +425,7 @@ mod tests {
         arena.free(a);
         assert_eq!(arena.pending_block_count(), 1);
         assert!(arena.alloc(64).is_null());
-        std::thread::sleep(REUSE_SAFE_DURATION + Duration::from_millis(20));
+        tidb_goruntime::proc::sleep(REUSE_SAFE_DURATION + Duration::from_millis(20));
         let c = arena.alloc(32);
         assert_eq!(c.block_idx(), 0);
         assert_eq!(arena.pending_block_count(), 0);

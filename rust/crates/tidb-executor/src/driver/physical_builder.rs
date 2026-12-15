@@ -24,7 +24,8 @@ use crate::mem_table_retrieval::StmtMemTableRetrieval as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tidb_goruntime::time::Instant;
 
 use crate::access_path::{HandleOutputColumn, LookupProbePart};
 use crate::batch_point_get::BatchPointGetExec;
@@ -647,13 +648,15 @@ impl Executor for SqlKillerCheckExec {
             .as_ref()
             .and_then(|trace| trace.open_span.as_ref())
         {
-            if close_started.elapsed() > Duration::from_millis(1) {
+            let closing = close_started.elapsed();
+            if closing > Duration::from_millis(1) {
                 let tracer = parent.tracer();
+                // The span takes wall time from std's clock.
                 tracer
                     .start_span_child_of_at(
                         "limitExec.Close",
                         parent.context(),
-                        tracer.system_time_of(close_started),
+                        tracer.system_time_of(std::time::Instant::now() - closing),
                     )
                     .finish();
             }
@@ -8082,15 +8085,17 @@ pub(super) fn planned_result_columns(
 /// roots are already physical plans before executor construction begins.
 pub(super) fn open_query(
     query: &tidb_ast::QueryStmt,
-    physical: &mut PhysicalPlan,
+    shared: &mut std::sync::Arc<PhysicalPlan>,
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> Result<super::RecordSet, DriverError> {
+    // Mutated (copied first only if still shared) until published; the
+    // process list then keeps a reference, as Go keeps the plan pointer.
     // Go `runStmt` -> `ExecStmt.Exec`: build the executor and open it --
     // or, for a prepared point get in autocommit (`stmt.PsStmt`, set when
     // `IsSafeToReusePointGetExecutor` holds and the plan is a
     // `PointGetPlan`), `ExecStmt.PointGet`.
-    if matches!(physical, PhysicalPlan::PointGet(_))
+    if matches!(&**shared, PhysicalPlan::PointGet(_))
         && ctx.is_prepared_execution()
         && !ctx.pessimistic_transaction()
         && !ctx.optimistic_transaction()
@@ -8101,9 +8106,10 @@ pub(super) fn open_query(
     } else {
         super::begin_run_stmt_region();
     }
-    prepare_execution_plan(physical, catalog, ctx)?;
-    crate::isolation_advise::advise_optimize_with_plan(ctx, physical, false);
-    crate::explain::publish_physical_process_info(ctx, physical, catalog)?;
+    prepare_execution_plan(PhysicalPlan::make_unique(shared), catalog, ctx)?;
+    crate::isolation_advise::advise_optimize_with_plan(ctx, shared, false);
+    crate::explain::publish_shared_physical_process_info(ctx, shared, catalog)?;
+    let physical: &PhysicalPlan = shared;
     let root = build(physical, catalog, ctx)?;
     let columns = match query {
         tidb_ast::QueryStmt::Select(select) => {
@@ -8311,7 +8317,7 @@ use super::*;
                 Ok(())
             }
             fn close(&mut self) -> Result<(), crate::ExecError> {
-                std::thread::sleep(self.close_for);
+                tidb_goruntime::proc::sleep(self.close_for);
                 Ok(())
             }
             fn schema(&self) -> &Schema {
@@ -8382,8 +8388,8 @@ use super::*;
         let tracker = {
             let dml = DmlExec::new(&plan, &ctx);
             dml.next(|| {
-                dml.open(|| std::thread::sleep(pause));
-                dml.close(|| std::thread::sleep(pause));
+                dml.open(|| tidb_goruntime::proc::sleep(pause));
+                dml.close(|| tidb_goruntime::proc::sleep(pause));
             });
             dml.next(|| ());
             dml.mem_tracker.consume_checked(100).unwrap();
@@ -8738,7 +8744,7 @@ use super::*;
     impl PanickingExec {
         fn panic_if(&self, point: PanicAt) {
             if self.panic_at == point {
-                std::thread::sleep(Duration::from_millis(1));
+                tidb_goruntime::proc::sleep(Duration::from_millis(1));
                 panic!("executor panic at {point:?}");
             }
         }

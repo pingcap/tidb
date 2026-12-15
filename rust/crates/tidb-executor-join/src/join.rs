@@ -3152,8 +3152,6 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
             residual_conditions: self.residual_conditions.clone(),
             condition_types: self.condition_types.clone(),
         };
-        // The chunk budgets already limit outstanding batches. A shared
-        // CPU task must be able to publish even when Next is paused.
         let (result_tx, result_rx) = tidb_goruntime::chan::unbounded();
         self.parallel_probe = Some(ParallelProbePipeline {
             shared: Arc::new(shared),
@@ -4197,7 +4195,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         });
         tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue51998", |value| {
             if value.bool() {
-                std::thread::sleep(std::time::Duration::from_secs(2));
+                tidb_goruntime::proc::sleep(std::time::Duration::from_secs(2));
             }
         });
         while !stop {

@@ -20,7 +20,7 @@ use std::sync::{Arc, LazyLock};
 use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::Receiver;
+use tidb_goruntime::chan::Receiver;
 use tidb_datatype::Datum;
 use tidb_logutil::bg_logger;
 use tidb_timer::go_time::GoTime;
@@ -486,9 +486,9 @@ where
     let mut next_retry = Instant::now() + retry_buffer.retry_interval;
     while base.status() == WorkerStatus::Running {
         tracer.enter_phase(PHASE_IDLE);
-        crossbeam_channel::select! {
+        tidb_goruntime::select! {
             recv(ctx.done()) -> _ => break,
-            recv(crossbeam_channel::at(next_retry)) -> _ => {
+            recv(tidb_goruntime::chan::at(next_retry)) -> _ => {
                 tracer.enter_phase(PHASE_OTHER);
                 let next_interval = retry_buffer.do_retry(|item| item.task.do_delete(&ctx, tracer, limiter, se));
                 next_retry = Instant::now() + next_interval;

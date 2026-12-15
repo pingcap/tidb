@@ -20,7 +20,8 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-use std::sync::mpsc::{self, Receiver, RecvError, RecvTimeoutError, SyncSender, TryRecvError};
+use tidb_goruntime::chan::{Receiver, RecvError, RecvTimeoutError, Sender, TryRecvError};
+use tidb_goruntime::chan as mpsc;
 use std::sync::{Arc, LazyLock, OnceLock};
 use tidb_goruntime::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -371,7 +372,7 @@ fn create_session(
                     );
                 }
                 last = Some(error);
-                std::thread::sleep(NEW_SESSION_RETRY_INTERVAL);
+                tidb_goruntime::proc::sleep(NEW_SESSION_RETRY_INTERVAL);
             }
         }
     }
@@ -406,7 +407,7 @@ impl EtcdSyncer {
         path: Vec<u8>,
         context: Context,
     ) -> Result<(EtcdWatcher, WatchChannel), EtcdError> {
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::unbounded();
         let event_key = path.clone();
         let cancel_context = context.clone();
         let watcher = client.watch_key_responses(
@@ -463,7 +464,7 @@ impl EtcdSyncer {
                         ],
                     );
                     last = Some(error);
-                    std::thread::sleep(GET_KEY_RETRY_INTERVAL);
+                    tidb_goruntime::proc::sleep(GET_KEY_RETRY_INTERVAL);
                 }
             }
         }
@@ -504,7 +505,7 @@ impl EtcdSyncer {
                         ],
                     );
                     last = Some(error);
-                    std::thread::sleep(PUT_KEY_RETRY_INTERVAL);
+                    tidb_goruntime::proc::sleep(PUT_KEY_RETRY_INTERVAL);
                 }
             }
         }
@@ -640,7 +641,7 @@ fn memory_cluster_state() -> &'static RwLock<Option<StateInfo>> {
 
 /// Go `memSyncer`.
 pub struct MemSyncer {
-    watch: Mutex<Option<(SyncSender<WatchResponse>, WatchChannel)>>,
+    watch: Mutex<Option<(Sender<WatchResponse>, WatchChannel)>>,
 }
 
 impl MemSyncer {
@@ -660,7 +661,7 @@ impl Default for MemSyncer {
 
 impl Syncer for MemSyncer {
     fn init(&self, _context: &Context) -> Result<(), Error> {
-        let (sender, receiver) = mpsc::sync_channel(1);
+        let (sender, receiver) = mpsc::bounded(1);
         *self
             .watch
             .lock()
@@ -960,7 +961,7 @@ mod tests {
 
         // The watch is established asynchronously, as in the PD-client
         // transport integration test.
-        std::thread::sleep(Duration::from_millis(500));
+        tidb_goruntime::proc::sleep(Duration::from_millis(500));
         syncer
             .update_global_state(&context, &StateInfo::new(STATE_UPGRADING))
             .unwrap();

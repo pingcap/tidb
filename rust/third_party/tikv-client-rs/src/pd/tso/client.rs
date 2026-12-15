@@ -10,7 +10,6 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use async_trait::async_trait;
 use rand::Rng;
-use tokio::task::JoinHandle;
 
 use super::dispatcher::{TsoDispatcher, TsoServiceProvider};
 use super::request::Request;
@@ -49,7 +48,7 @@ pub(crate) struct CliCore {
     /// Go `updateConCtxsCh`: one pending wake-up.
     update_con_ctxs: tokio::sync::Notify,
     /// Go `checkLeader` goroutines, joined on close.
-    background: Mutex<Vec<JoinHandle<()>>>,
+    background: Mutex<Vec<crate::pd::home::Task<()>>>,
     self_ref: std::sync::Weak<CliCore>,
 }
 
@@ -59,7 +58,7 @@ pub(crate) struct Cli {
     /// Go `dispatcher` (set once, `CompareAndSwap(nil, ...)`).
     dispatcher: OnceLock<Arc<TsoDispatcher>>,
     /// Go `wg`: the dispatcher loop and the connection-contexts updater.
-    workers: Mutex<Vec<JoinHandle<()>>>,
+    workers: Mutex<Vec<crate::pd::home::Task<()>>>,
     #[cfg(test)]
     close_gate: tokio::sync::Mutex<()>,
 }
@@ -109,13 +108,13 @@ impl Cli {
         self.workers
             .lock()
             .unwrap()
-            .push(tokio::spawn(core.connection_ctxs_updater()));
+            .push(crate::pd::home::spawn(core.connection_ctxs_updater()));
         // Go checks the members synchronously here. The owner publishes a
         // client from inside its own membership refresh, so the check runs
         // beside it instead of waiting on that refresh; closing the client
         // abandons it.
         let check_core = Arc::clone(&self.core);
-        self.workers.lock().unwrap().push(tokio::spawn(async move {
+        self.workers.lock().unwrap().push(crate::pd::home::spawn(async move {
             let result = tokio::select! {
                 result = check_core.svc_discovery.check_member_changed() => result,
                 _ = check_core.ctx.cancelled() => return,
@@ -166,6 +165,16 @@ impl Cli {
         self.core.leader_url()
     }
 
+    /// What a per-thread TSO stream needs ([`super::local`]): PD's own TSO
+    /// (not the microservice), its leader, discovery and timeout.
+    pub(crate) fn local_stream_source(&self) -> Option<(String, &Arc<dyn ServiceDiscovery>, std::time::Duration)> {
+        if self.core.factory != StreamBuilderFactory::Pd || self.core.ctx.is_cancelled() {
+            return None;
+        }
+        let leader = self.core.leader_url();
+        (!leader.is_empty()).then_some((leader, &self.core.svc_discovery, self.core.timeout))
+    }
+
     /// Go `tryCreateTSODispatcher`.
     fn try_create_tso_dispatcher(self: &Arc<Self>) {
         if self.dispatcher.get().is_some() || self.core.leader_url().is_empty() {
@@ -179,7 +188,7 @@ impl Cli {
         self.workers
             .lock()
             .unwrap()
-            .push(tokio::spawn(dispatcher.handle_dispatcher()));
+            .push(crate::pd::home::spawn(dispatcher.handle_dispatcher()));
     }
 
     /// Go `DispatchRequest`: `Err((retryable, error, request))`. The request
@@ -264,6 +273,11 @@ where
 {
     const DISPATCH_RETRY_COUNT: usize = 2;
     const DISPATCH_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+    if let Some(client) = current() {
+        if let Some(timestamp) = super::local::get_timestamp(&client).await {
+            return Ok(timestamp);
+        }
+    }
     let (request, future) = Request::new();
     // pd-client `GetTSAsync`: its span covers handing the request to the
     // dispatcher; waiting on the future opens none.
@@ -559,7 +573,7 @@ impl CliCore {
                         let core = Arc::clone(self);
                         let check_ctx = ctx.clone();
                         let leader_url = url.clone();
-                        let handle = tokio::spawn(async move {
+                        let handle = crate::pd::home::spawn(async move {
                             core.check_leader(
                                 check_ctx,
                                 cctx,

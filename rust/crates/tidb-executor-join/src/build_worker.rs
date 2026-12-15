@@ -19,7 +19,8 @@
 //! A spill request drains admitted chunks before the
 //! coordinator borrows every worker's tables for parallel partition writes.
 
-use crossbeam_channel::{bounded, select_biased};
+use tidb_goruntime::chan::bounded;
+use tidb_goruntime::select_biased;
 use tidb_chunk::{chunk::Chunk, chunk_in_disk::DataInDiskByChunks};
 use tidb_codec::JoinKeyColumns;
 use tidb_datatype::FieldType;
@@ -381,7 +382,7 @@ impl HashJoinV2Exec {
                     }
                     tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue51998", |value| {
                         if value.bool() {
-                            std::thread::sleep(std::time::Duration::from_secs(2));
+                            tidb_goruntime::proc::sleep(std::time::Duration::from_secs(2));
                         }
                     });
                     for _ in 0..concurrency + 2 {
@@ -517,7 +518,7 @@ impl HashJoinV2Exec {
             .zip(&mut self.hash_table_context.row_tables)
             .map(tidb_goruntime::sync::Mutex::new)
             .collect();
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             let (input_tx, input_rx) = bounded(1);
             // At most N workers, one queued chunk and one fetcher-owned chunk.
             let (resource_tx, resource_rx) = bounded(concurrency + 2);
@@ -644,7 +645,7 @@ impl HashJoinV2Exec {
                     }
                     tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue51998", |value| {
                         if value.bool() {
-                            std::thread::sleep(std::time::Duration::from_secs(2));
+                            tidb_goruntime::proc::sleep(std::time::Duration::from_secs(2));
                         }
                     });
                 }

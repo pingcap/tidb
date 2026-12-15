@@ -48,7 +48,7 @@ struct TestEnv {
     checkpoint: Mutex<u64>,
     pd_disconnected: AtomicBool,
     ranges: Vec<Range>,
-    task_ch: Mutex<Option<crossbeam_channel::Sender<TaskEvent>>>,
+    task_ch: Mutex<Option<tidb_goruntime::chan::Sender<TaskEvent>>>,
     task: Mutex<TaskEvent>,
 }
 
@@ -107,7 +107,7 @@ impl TestEnv {
 }
 
 impl StreamMeta for TestEnv {
-    fn begin(&self, _ctx: &Context, ch: crossbeam_channel::Sender<TaskEvent>) -> Result<()> {
+    fn begin(&self, _ctx: &Context, ch: tidb_goruntime::chan::Sender<TaskEvent>) -> Result<()> {
         ch.send(self.task.lock().unwrap().clone()).unwrap();
         *self.task_ch.lock().unwrap() = Some(ch);
         Ok(())
@@ -197,14 +197,14 @@ fn eventually(timeout: Duration, mut f: impl FnMut() -> bool) {
         if f() {
             return;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        tidb_goruntime::proc::sleep(Duration::from_millis(100));
     }
     panic!("condition not met within {timeout:?}");
 }
 
 /// Go `shouldFinishInTime`.
 fn should_finish_in_time<T: Send + 'static>(d: Duration, name: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
-    let (tx, rx) = crossbeam_channel::bounded(1);
+    let (tx, rx) = tidb_goruntime::chan::bounded(1);
     std::thread::spawn(move || {
         let _ = tx.send(f());
     });
@@ -610,8 +610,8 @@ fn test_blocked() {
     let c = Cluster::new_basic(4, true);
     let ctx = Context::background();
     c.split_and_scatter(&["0012", "0034", "0048"]);
-    let (block_tx, block_rx) = crossbeam_channel::bounded::<()>(0);
-    let (first_tx, first_rx) = crossbeam_channel::bounded::<()>(1);
+    let (block_tx, block_rx) = tidb_goruntime::chan::bounded::<()>(0);
+    let (first_tx, first_rx) = tidb_goruntime::chan::bounded::<()>(1);
     for sid in c.store_ids() {
         let (block_rx, first_tx) = (block_rx.clone(), first_tx.clone());
         c.lock().store_map.get_mut(&sid).unwrap().on_get_region_checkpoint = Some(Arc::new(move |_| {
@@ -626,7 +626,7 @@ fn test_blocked() {
     adv.start_task_listener(&ctx);
     // Enough headroom that the blocked RPC is seen before the timeout.
     adv.update_config(Arc::new(CommandConfig { tick_duration: Duration::from_millis(100), ..CommandConfig::default() }));
-    let (err_tx, err_rx) = crossbeam_channel::bounded(1);
+    let (err_tx, err_rx) = tidb_goruntime::chan::bounded(1);
     let a = Arc::clone(&adv);
     std::thread::spawn(move || err_tx.send(a.on_tick(&Context::background())).unwrap());
     first_rx.recv_timeout(Duration::from_secs(5)).expect("wait until blocked request observed");
@@ -663,24 +663,24 @@ fn test_owner_dropped() {
     adv.spawn_subscription_handler(&ctx);
     adv.on_tick(&ctx).unwrap();
     assert!(adv.has_subscriptions());
-    let (enter_tx, enter_rx) = crossbeam_channel::bounded::<()>(1);
-    let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(0);
+    let (enter_tx, enter_rx) = tidb_goruntime::chan::bounded::<()>(1);
+    let (release_tx, release_rx) = tidb_goruntime::chan::bounded::<()>(0);
     let fp = "github.com/pingcap/tidb/br/pkg/streamhelper/get_subscriber";
     let guard = tidb_failpoint::enable_call_for_test(fp, move |_| {
         let _ = enter_tx.try_send(());
         let _ = release_rx.recv();
     });
-    let (tick_tx, tick_rx) = crossbeam_channel::bounded(1);
+    let (tick_tx, tick_rx) = tidb_goruntime::chan::bounded(1);
     let a = Arc::clone(&adv);
     std::thread::spawn(move || tick_tx.send(a.on_tick(&Context::background())).unwrap());
     enter_rx.recv_timeout(Duration::from_secs(1)).expect("in-flight OnTick enters subscribeTick");
-    let (stop_tx, stop_rx) = crossbeam_channel::bounded::<()>(1);
+    let (stop_tx, stop_rx) = tidb_goruntime::chan::bounded::<()>(1);
     let a = Arc::clone(&adv);
     std::thread::spawn(move || {
         a.on_stop();
         stop_tx.send(()).unwrap();
     });
-    std::thread::sleep(Duration::from_millis(50));
+    tidb_goruntime::proc::sleep(Duration::from_millis(50));
     assert!(stop_rx.try_recv().is_err(), "OnStop returned before subscribeTick was released");
     drop(release_tx);
     drop(guard);
@@ -1093,7 +1093,7 @@ fn test_encounter_error() {
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     while sub.pending_errors().is_ok() {
         assert!(std::time::Instant::now() < deadline, "the stream's error was never pending");
-        std::thread::sleep(Duration::from_millis(100));
+        tidb_goruntime::proc::sleep(Duration::from_millis(100));
     }
     sub.handle_errors();
     sub.pending_errors().unwrap();

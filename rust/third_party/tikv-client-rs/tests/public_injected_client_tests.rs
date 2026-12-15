@@ -42,7 +42,7 @@ impl PdClient for InProcessPdClient {
     type KvClient = InProcessKvClient;
 
     async fn map_region_to_store(
-        self: Arc<Self>,
+        &self,
         _region: RegionWithLeader,
     ) -> Result<RegionStore> {
         Err(Error::StringError("no route expected".to_owned()))

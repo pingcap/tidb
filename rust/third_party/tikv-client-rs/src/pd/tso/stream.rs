@@ -141,6 +141,13 @@ impl TsoStreamBuilder {
             forwarded_host,
         ))
     }
+
+    /// The stream without the transport check ([`Self::build`]): a
+    /// per-thread stream (`local`) learns of an unreachable server from its
+    /// first request and falls back to the shared dispatcher.
+    pub(crate) fn build_without_check(&self, ctx: &Cancellation) -> Arc<TsoStream> {
+        TsoStream::new(ctx, self.server_url.clone(), self.factory, self.channel.clone(), None)
+    }
 }
 
 const STREAM_STATE_IDLE: i32 = 0;
@@ -171,7 +178,7 @@ pub(crate) struct TsoStream {
     /// Go `evicted`: set before the connection manager cancels the stream
     /// for evicting it, so its pending requests fail with a retryable error.
     evicted: AtomicBool,
-    recv_loop: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    recv_loop: Mutex<Option<crate::pd::home::Task<()>>>,
 }
 
 impl TsoStream {
@@ -215,7 +222,7 @@ impl TsoStream {
             outbound_rx,
             stream.cancel.clone(),
         );
-        let handle = tokio::spawn(recv_loop(Arc::clone(&stream), responses, pending_rx));
+        let handle = crate::pd::home::spawn(recv_loop(Arc::clone(&stream), responses, pending_rx));
         *stream.recv_loop.lock().unwrap() = Some(handle);
         stream
     }

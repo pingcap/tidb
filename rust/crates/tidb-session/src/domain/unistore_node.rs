@@ -415,7 +415,7 @@ impl BootstrapImage {
             .has_locks()
             && std::time::Instant::now() < drained_by
         {
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(2));
         }
         let data = stack
             .handler

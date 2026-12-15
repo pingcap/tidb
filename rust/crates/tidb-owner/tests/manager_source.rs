@@ -55,7 +55,7 @@ impl OwnerWatch for FakeWatch {
             .find(|entry| entry.key == self.key)
             .is_none_or(|entry| entry.create_revision >= self.start_revision);
         if !changed {
-            std::thread::sleep(timeout);
+            tidb_goruntime::proc::sleep(timeout);
         }
         Ok(changed)
     }
@@ -215,7 +215,7 @@ fn wait_until(mut predicate: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !predicate() {
         assert!(Instant::now() < deadline, "condition did not become true");
-        std::thread::sleep(Duration::from_millis(10));
+        tidb_goruntime::proc::sleep(Duration::from_millis(10));
     }
 }
 
@@ -441,7 +441,7 @@ fn test_acquire_distributed_lock() {
         acquired_in_thread.store(true, Ordering::Release);
         second();
     });
-    std::thread::sleep(Duration::from_millis(100));
+    tidb_goruntime::proc::sleep(Duration::from_millis(100));
     assert!(!acquired.load(Ordering::Acquire));
     first();
     wait_until(|| acquired.load(Ordering::Acquire));

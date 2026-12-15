@@ -14,6 +14,7 @@
 
 //! Go `pkg/util/stmtsummary/statement_summary.go`.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering,
@@ -153,7 +154,7 @@ pub struct TableEntry {
 #[derive(Debug, Default)]
 pub struct StmtSummaryStmtCtx {
     /// Go `StatementContext.OriginalSQL`.
-    pub original_sql: String,
+    pub original_sql: std::sync::Arc<str>,
     /// Go `StatementContext.StmtType`.
     pub stmt_type: String,
     /// Go `StatementContext.Tables`.
@@ -217,31 +218,34 @@ pub trait StmtExecLazyInfo: Send + Sync {
 }
 
 /// Go `StmtExecInfo`: records execution information of each statement.
-pub struct StmtExecInfo {
+///
+/// Its text borrows from the statement that ran it: a record copies what it
+/// keeps only when its digest is first seen (Go shares the strings).
+pub struct StmtExecInfo<'a> {
     /// Go `StmtExecInfo.SchemaName`.
-    pub schema_name: String,
+    pub schema_name: Cow<'a, str>,
     /// Go `StmtExecInfo.Charset`.
-    pub charset: String,
+    pub charset: Cow<'a, str>,
     /// Go `StmtExecInfo.Collation`.
-    pub collation: String,
+    pub collation: Cow<'a, str>,
     /// Go `StmtExecInfo.NormalizedSQL`.
-    pub normalized_sql: String,
+    pub normalized_sql: Cow<'a, str>,
     /// Go `StmtExecInfo.SensitiveStmt`: a sensitive statement's
     /// `SecureText`, `None` for any other statement.
-    pub sensitive_stmt: Option<String>,
+    pub sensitive_stmt: Option<Cow<'a, str>>,
     /// Go `StmtExecInfo.SampleParams` (`PlanCacheParamList`), rendered by
     /// `Display` only when a record is created.
     pub sample_params: Option<Arc<dyn std::fmt::Display + Send + Sync>>,
     /// Go `StmtExecInfo.Digest`.
-    pub digest: String,
+    pub digest: Cow<'a, str>,
     /// Go `StmtExecInfo.PrevSQL`.
-    pub prev_sql: String,
+    pub prev_sql: Cow<'a, str>,
     /// Go `StmtExecInfo.PrevSQLDigest`.
-    pub prev_sql_digest: String,
+    pub prev_sql_digest: Cow<'a, str>,
     /// Go `StmtExecInfo.PlanDigest`.
-    pub plan_digest: String,
+    pub plan_digest: Cow<'a, str>,
     /// Go `StmtExecInfo.User`.
-    pub user: String,
+    pub user: Cow<'a, str>,
     /// Go `StmtExecInfo.TotalLatency`.
     pub total_latency: Duration,
     /// Go `StmtExecInfo.ParseLatency`.
@@ -283,17 +287,17 @@ pub struct StmtExecInfo {
     /// Go `StmtExecInfo.Prepared`.
     pub prepared: bool,
     /// Go `StmtExecInfo.KeyspaceName`.
-    pub keyspace_name: String,
+    pub keyspace_name: Cow<'a, str>,
     /// Go `StmtExecInfo.KeyspaceID`.
     pub keyspace_id: u32,
     /// Go `StmtExecInfo.ResourceGroupName`.
-    pub resource_group_name: String,
+    pub resource_group_name: Cow<'a, str>,
     /// Go `StmtExecInfo.RUDetail`.
     pub ru_detail: Option<Arc<RuDetails>>,
     /// Go `StmtExecInfo.CPUUsages`.
     pub cpu_usages: CpuUsages,
     /// Go `StmtExecInfo.PlanCacheUnqualified`.
-    pub plan_cache_unqualified: String,
+    pub plan_cache_unqualified: Cow<'a, str>,
     /// Go `StmtExecInfo.LazyInfo`.
     pub lazy_info: Arc<dyn StmtExecLazyInfo>,
 }
@@ -860,10 +864,10 @@ pub fn new_stmt_summary_stats(sei: &StmtExecInfo) -> Option<StmtSummaryStats> {
     }
     Some(StmtSummaryStats {
         sample_sql: format_sql(&sei.lazy_info.original_sql()),
-        charset: sei.charset.clone(),
-        collation: sei.collation.clone(),
+        charset: sei.charset.to_string(),
+        collation: sei.collation.to_string(),
         // PrevSQL is already truncated to cfg.Log.QueryLogMaxLen.
-        prev_sql: sei.prev_sql.clone(),
+        prev_sql: sei.prev_sql.to_string(),
         // samplePlan needs to be decoded so it can't be truncated.
         sample_plan,
         sample_binary_plan: bin_plan,
@@ -874,7 +878,7 @@ pub fn new_stmt_summary_stats(sei: &StmtExecInfo) -> Option<StmtSummaryStats> {
         last_seen: sei.start_time,
         prepared: sei.prepared,
         min_result_rows: i64::MAX,
-        resource_group_name: sei.resource_group_name.clone(),
+        resource_group_name: sei.resource_group_name.to_string(),
         ..StmtSummaryStats::default()
     })
 }
@@ -883,12 +887,12 @@ impl StmtSummaryStats {
     /// Go `(*stmtSummaryStats).add`.
     pub fn add(&mut self, sei: &StmtExecInfo, warning_count: i64, affected_rows: u64) {
         self.add_fast(&StmtExecFastUpdate {
-            schema_name: sei.schema_name.as_str(),
-            digest: sei.digest.as_str(),
-            prev_sql_digest: sei.prev_sql_digest.as_str(),
-            plan_digest: sei.plan_digest.as_str(),
-            resource_group_name: sei.resource_group_name.as_str(),
-            user: sei.user.as_str(),
+            schema_name: sei.schema_name.as_ref(),
+            digest: sei.digest.as_ref(),
+            prev_sql_digest: sei.prev_sql_digest.as_ref(),
+            plan_digest: sei.plan_digest.as_ref(),
+            resource_group_name: sei.resource_group_name.as_ref(),
+            user: sei.user.as_ref(),
             is_internal: sei.is_internal,
             succeed: sei.succeed,
             warning_count,
@@ -899,7 +903,7 @@ impl StmtSummaryStats {
             cop_tasks: sei.cop_tasks.as_ref(),
             exec_detail: &sei.exec_detail,
             plan_in_cache: sei.plan_in_cache,
-            plan_cache_unqualified: sei.plan_cache_unqualified.as_str(),
+            plan_cache_unqualified: sei.plan_cache_unqualified.as_ref(),
             plan_in_binding: sei.plan_in_binding,
             mem_max: sei.mem_max,
             mem_arbitration: sei.mem_arbitration,
@@ -1301,14 +1305,17 @@ impl StmtSummaryByDigest {
         };
         self.cumulative = cumulative;
 
-        let mut plan_digest = sei.plan_digest.clone();
+        let mut plan_digest = sei.plan_digest.to_string();
         if plan_digest.is_empty() {
             // It comes here only when the plan is 'Point_Get'.
             plan_digest = sei.lazy_info.plan_digest();
         }
-        self.schema_name.clone_from(&sei.schema_name);
-        self.keyspace_name.clone_from(&sei.keyspace_name);
-        self.digest.clone_from(&sei.digest);
+        self.schema_name.clear();
+        self.schema_name.push_str(&sei.schema_name);
+        self.digest.clear();
+        self.digest.push_str(&sei.digest);
+        self.keyspace_name.clear();
+        self.keyspace_name.push_str(&sei.keyspace_name);
         self.plan_digest = plan_digest;
         self.stmt_type.clone_from(&sei.stmt_ctx.stmt_type);
         self.normalized_sql = format_sql(&sei.normalized_sql);
@@ -1634,7 +1641,7 @@ impl StmtSummaryByDigestMap {
         // Clear is atomic w.r.t. AddStatement; otherwise a post-clear insert
         // could land under the wrong grouping mode.
         let user_for_key = if self.opt_group_by_user.load(Ordering::SeqCst) {
-            sei.user.as_str()
+            sei.user.as_ref()
         } else {
             ""
         };
@@ -1698,7 +1705,7 @@ impl StmtSummaryByDigestMap {
     pub fn add_statement_lazy(
         &self,
         fast: &StmtExecFastUpdate<'_>,
-        build_full: impl FnOnce() -> StmtExecInfo,
+        build_full: impl FnOnce() -> StmtExecInfo<'static>,
     ) {
         let mut now = unix_now();
         if let Some(unix_time) = tidb_failpoint::eval(
@@ -2086,10 +2093,10 @@ mod fast_update_tests {
         map.set_history_size(24);
 
         let mut first = crate::statement_summary::tests::generate_any_exec_info();
-        first.schema_name = "sbtest".to_owned();
-        first.digest = "abcd1234".to_owned();
-        first.plan_digest = "plan5678".to_owned();
-        first.user = "root".to_owned();
+        first.schema_name = "sbtest".to_owned().into();
+        first.digest = "abcd1234".to_owned().into();
+        first.plan_digest = "plan5678".to_owned().into();
+        first.user = "root".to_owned().into();
         first.total_latency = Duration::from_millis(3);
         first.result_rows = 1;
         first.succeed = true;
@@ -2133,10 +2140,10 @@ mod fast_update_tests {
         map.add_statement_lazy(&fast1, || {
             build_calls += 1;
             let mut info = crate::statement_summary::tests::generate_any_exec_info();
-            info.schema_name = "sbtest".to_owned();
-            info.digest = "abcd1234".to_owned();
-            info.plan_digest = "plan5678".to_owned();
-            info.user = "root".to_owned();
+            info.schema_name = "sbtest".to_owned().into();
+            info.digest = "abcd1234".to_owned().into();
+            info.plan_digest = "plan5678".to_owned().into();
+            info.user = "root".to_owned().into();
             info.total_latency = Duration::from_millis(3);
             info.result_rows = 1;
             info.succeed = true;
@@ -2203,7 +2210,7 @@ mod fast_update_tests {
         assert_eq!(worker.join().unwrap(), [true, true]);
     }
 
-    fn fast_of(info: &StmtExecInfo) -> StmtExecFastUpdate<'_> {
+    fn fast_of<'a>(info: &'a StmtExecInfo<'_>) -> StmtExecFastUpdate<'a> {
         StmtExecFastUpdate {
             schema_name: &info.schema_name,
             digest: &info.digest,
@@ -2252,7 +2259,7 @@ mod fast_update_tests {
         map.set_max_stmt_count(2).unwrap();
         let info = |digest: &str| {
             let mut info = crate::statement_summary::tests::generate_any_exec_info();
-            info.digest = digest.to_owned();
+            info.digest = digest.to_owned().into();
             info.start_time = Utc::now();
             info
         };

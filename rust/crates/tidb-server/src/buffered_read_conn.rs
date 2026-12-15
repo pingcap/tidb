@@ -428,7 +428,7 @@ mod tests {
         let start = Instant::now();
         while state.lock_deadline().polling.is_none() {
             assert!(start.elapsed() < Duration::from_secs(10), "reader never waited");
-            std::thread::sleep(Duration::from_millis(1));
+            tidb_goruntime::proc::sleep(Duration::from_millis(1));
         }
     }
 
@@ -455,7 +455,7 @@ mod tests {
         let reader = std::thread::spawn(move || conn.peek(1).map(<[u8]>::to_vec));
         eventually_polling(&state);
         state.set_read_deadline(Some(Instant::now() + Duration::from_secs(60))).unwrap();
-        std::thread::sleep(Duration::from_millis(400));
+        tidb_goruntime::proc::sleep(Duration::from_millis(400));
         std::io::Write::write_all(&mut client, b"x").unwrap();
         assert_eq!(reader.join().unwrap().unwrap(), b"x");
     }

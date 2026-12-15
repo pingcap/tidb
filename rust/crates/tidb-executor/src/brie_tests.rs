@@ -285,8 +285,8 @@ fn test_glue_get_version() {
 fn test_brie_kill_monitor_handles_query_interrupted() {
     let killer = Arc::new(tidb_sqlkiller::SqlKiller::default());
     let (task_ctx, cancel_task_ctx) = Context::with_cancel(&Context::background());
-    let (tick_tx, tick_rx) = crossbeam_channel::bounded(1);
-    let (cancelled_tx, cancelled_rx) = crossbeam_channel::bounded(1);
+    let (tick_tx, tick_rx) = tidb_goruntime::chan::bounded(1);
+    let (cancelled_tx, cancelled_rx) = tidb_goruntime::chan::bounded(1);
     let k = Arc::clone(&killer);
     std::thread::spawn(move || {
         cancel_brie_on_kill(&task_ctx, &k, &tick_rx, || {
@@ -331,13 +331,13 @@ fn test_brie_acquire_task_cancellation_records_terminal_state() {
     let _held = GLOBAL_BRIE_QUEUE.acquire_task(&held_ctx, held_id).unwrap();
     let exec = BRIEExec { backup_cfg: None, restore_cfg: None, info: BrieTaskInfo::new(&statement(BrieKind::Backup, "noop://queued")) };
     let (ctx, cancel) = Context::with_cancel(&Context::background());
-    let (tx, rx) = crossbeam_channel::bounded(1);
+    let (tx, rx) = tidb_goruntime::chan::bounded(1);
     std::thread::spawn(move || {
         let _ = tx.send(brie_next(&ctx, exec, 3, Arc::new(tidb_sqlkiller::SqlKiller::default())));
     });
     let queued = (0..100)
         .find_map(|_| {
-            std::thread::sleep(Duration::from_millis(10));
+            tidb_goruntime::proc::sleep(Duration::from_millis(10));
             GLOBAL_BRIE_QUEUE.tasks.lock().unwrap().iter().find(|(_, item)| item.info.lock().unwrap().storage == "noop://queued").map(|(id, _)| *id)
         })
         .expect("the task is queued");

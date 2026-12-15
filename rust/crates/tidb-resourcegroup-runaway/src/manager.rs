@@ -20,7 +20,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::{Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Local, TimeZone, Utc};
+use chrono::{DateTime, Local, Utc};
 use tidb_proto::resource_manager as rmpb;
 
 use crate::checker::Checker;
@@ -599,18 +599,26 @@ impl Manager {
 
     /// Go `DeriveChecker`: the statement's checker, `None` when its group
     /// has neither runaway settings nor active watches, or it has no plan.
-    ///
-    /// `start_time` is taken in any zone and becomes local time only when a
-    /// checker is built: the local offset is a time-zone lookup (`chrono`
-    /// stats `/etc/localtime` and reads `TZ`), which most statements, whose
-    /// group has no runaway settings, never need.
-    pub fn derive_checker<Tz: TimeZone>(
+    pub fn derive_checker(
         self: &Arc<Self>,
         resource_group_name: &str,
         original_sql: &str,
         sql_digest: &str,
         plan_digest: &str,
-        start_time: DateTime<Tz>,
+        start_time: DateTime<Local>,
+    ) -> Option<Arc<Checker>> {
+        self.derive_checker_at(resource_group_name, original_sql, sql_digest, plan_digest, || start_time)
+    }
+
+    /// [`Self::derive_checker`] whose start time is read only for a checker
+    /// it creates.
+    fn derive_checker_at(
+        self: &Arc<Self>,
+        resource_group_name: &str,
+        original_sql: &str,
+        sql_digest: &str,
+        plan_digest: &str,
+        start_time: impl FnOnce() -> DateTime<Local>,
     ) -> Option<Arc<Checker>> {
         let group = match self.resource_group_ctl.get_resource_group(resource_group_name) {
             Ok(Some(group)) => group,
@@ -637,12 +645,28 @@ impl Manager {
         Some(Arc::new(Checker::new(
             Arc::clone(self),
             resource_group_name,
-            group.runaway_settings,
+            group.runaway_settings.clone(),
             original_sql,
             sql_digest,
             plan_digest,
-            start_time.with_timezone(&Local),
+            start_time(),
         )))
+    }
+}
+
+impl tidb_kv::RunawayCheckerDeriver for Manager {
+    fn derive_checker(
+        self: Arc<Self>,
+        resource_group_name: &str,
+        original_sql: &str,
+        sql_digest: &str,
+        plan_digest: &str,
+        start_time: std::time::SystemTime,
+    ) -> Option<Arc<dyn tidb_kv::RunawayChecker>> {
+        self.derive_checker_at(resource_group_name, original_sql, sql_digest, plan_digest, || {
+            DateTime::<Local>::from(start_time)
+        })
+        .map(|checker| checker as Arc<dyn tidb_kv::RunawayChecker>)
     }
 }
 

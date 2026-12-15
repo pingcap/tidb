@@ -23,7 +23,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::{Condvar, Mutex};
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender};
+use tidb_goruntime::chan::{Receiver, Sender};
 use tidb_proto::mpp;
 use tidb_proto::tipb;
 
@@ -81,9 +81,9 @@ impl ExchangerTunnel {
     /// `buildMPPExchangeSender`: a ten-chunk data channel, a one-error
     /// channel).
     pub(crate) fn new(source_task: mpp::TaskMeta, target_task: mpp::TaskMeta) -> Self {
-        let (data_tx, data_rx) = crossbeam_channel::bounded(10);
-        let (connected_tx, connected_rx) = crossbeam_channel::bounded(0);
-        let (err_tx, err_rx) = crossbeam_channel::bounded(1);
+        let (data_tx, data_rx) = tidb_goruntime::chan::bounded(10);
+        let (connected_tx, connected_rx) = tidb_goruntime::chan::bounded(0);
+        let (err_tx, err_rx) = tidb_goruntime::chan::bounded(1);
         Self {
             data_tx: Mutex::new(Some(data_tx)),
             data_rx,
@@ -265,7 +265,7 @@ mod tests {
         let handler = Arc::new(MppTaskHandler::new(task(1), Arc::new(NoRpc)));
         let registrar = Arc::clone(&handler);
         let register = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
+            tidb_goruntime::proc::sleep(Duration::from_millis(100));
             registrar.register_tunnel(Arc::new(ExchangerTunnel::new(task(1), task(2)))).unwrap();
         });
         let req = mpp::EstablishMppConnectionRequest {

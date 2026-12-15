@@ -26,7 +26,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::bounded;
+use tidb_goruntime::chan::bounded;
 use tidb_kv::region_map::RegionStore;
 
 use super::{ClusterDdlError, LockSqlError};
@@ -281,7 +281,7 @@ pub(super) fn load_table_ranges(
                 if i >= max_retry_times {
                     return Err(error);
                 }
-                std::thread::sleep(RETRY_INTERVAL * i as u32);
+                tidb_goruntime::proc::sleep(RETRY_INTERVAL * i as u32);
                 i += 1;
             }
         }
@@ -401,13 +401,13 @@ pub(super) fn write_physical_table_record(
     let mut partial: HashMap<usize, Vec<u8>> = HashMap::new();
     let mut failure: Option<TableRecordOutcome> = None;
     let mut all_done = true;
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         let (task_tx, task_rx) = bounded::<ReorgBackfillTask>(BACKFILL_TASK_CHAN_SIZE);
         let (result_tx, result_rx) = bounded::<BackfillResult>(BACKFILL_TASK_CHAN_SIZE);
         let (stop, generated, batch_cnt, live) = (&stop, &generated, &batch_cnt, &live);
         // Go `backfillWorker.run`; a worker `adjustWorkerSize` closes leaves
         // after its task.
-        let spawn_worker = |id: usize, result_tx: crossbeam_channel::Sender<BackfillResult>| {
+        let spawn_worker = |id: usize, result_tx: tidb_goruntime::chan::Sender<BackfillResult>| {
             let task_rx = task_rx.clone();
             let closed = Arc::new(AtomicBool::new(false));
             let worker_closed = Arc::clone(&closed);
@@ -445,7 +445,7 @@ pub(super) fn write_physical_table_record(
                         tidb_topsql::mock_high_cpu_load(exec.job_query, &["alter"], 5);
                     });
                     tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockBackfillSlow", |_| {
-                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
                     });
                     // A stopped step drains the tasks it will not run:
                     // `handle_backfill_task` returns them unstarted.
@@ -571,8 +571,8 @@ pub(super) fn write_physical_table_record(
             }
             let result = match result_rx.recv_timeout(UPDATE_DDL_JOB_REORG_CFG_INTERVAL / 4) {
                 Ok(result) => result,
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) => continue,
+                Err(tidb_goruntime::chan::RecvTimeoutError::Disconnected) => break,
             };
             cnt += 1;
             merge_warnings(warnings, result.warnings);
@@ -714,7 +714,7 @@ mod tests {
                 tidb_cpuprofile::labels::goroutine_labels()
                     .and_then(|labels| labels.values().find(|value| value.len() == 64).cloned()),
             );
-            std::thread::sleep(Duration::from_millis(20));
+            tidb_goruntime::proc::sleep(Duration::from_millis(20));
             if start == b"f" && end == b"j" {
                 return Ok(BatchStep::Failed(LockSqlError::from(tidb_terror::MysqlError::unknown("dup"))));
             }
@@ -818,7 +818,7 @@ mod tests {
             if begun.elapsed() > Duration::from_millis(2300) {
                 peak_late.fetch_max(now, Ordering::SeqCst);
             }
-            std::thread::sleep(Duration::from_millis(400));
+            tidb_goruntime::proc::sleep(Duration::from_millis(400));
             running.fetch_sub(1, Ordering::SeqCst);
             seen.lock().unwrap().push(batch);
             Ok(BatchStep::Advanced { next_key: end.to_vec(), done: true, scanned: 1, added: 1, batch_warnings: Vec::new() })

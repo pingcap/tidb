@@ -616,7 +616,7 @@ mod reloader_tests {
         // is short, but a loaded CI box can still be slower than one tick.
         let deadline = std::time::Instant::now() + StdDuration::from_secs(2);
         while calls.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
-            std::thread::sleep(StdDuration::from_millis(2));
+            tidb_goruntime::proc::sleep(StdDuration::from_millis(2));
         }
         reloader.shutdown().expect("shutdown joins cleanly");
         assert!(calls.load(Ordering::SeqCst) >= 1);
@@ -643,7 +643,7 @@ mod reloader_tests {
             }),
         )
         .expect("a nonzero interval spawns");
-        std::thread::sleep(StdDuration::from_millis(100));
+        tidb_goruntime::proc::sleep(StdDuration::from_millis(100));
         reloader.shutdown().expect("shutdown joins cleanly");
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(reloader.stats().passes, 0);
@@ -666,7 +666,7 @@ mod reloader_tests {
         .expect("a nonzero interval spawns");
         let deadline = std::time::Instant::now() + StdDuration::from_secs(2);
         while reloader.stats().failures == 0 && std::time::Instant::now() < deadline {
-            std::thread::sleep(StdDuration::from_millis(2));
+            tidb_goruntime::proc::sleep(StdDuration::from_millis(2));
         }
         reloader.shutdown().expect("shutdown joins cleanly");
         assert_eq!(live.get("autocommit").as_deref(), Ok("OFF"));
@@ -695,8 +695,8 @@ mod reloader_tests {
         }
         let live = GlobalSysvars::new();
         let fence = SysvarPublicationFence::default();
-        let (read_started_tx, read_started_rx) = std::sync::mpsc::sync_channel(0);
-        let (release_read_tx, release_read_rx) = std::sync::mpsc::sync_channel(0);
+        let (read_started_tx, read_started_rx) = tidb_goruntime::chan::bounded(0);
+        let (release_read_tx, release_read_rx) = tidb_goruntime::chan::bounded(0);
         let mut reloader = SysvarReloader::spawn_with_read(
             live.clone(),
             StdDuration::from_secs(60),
@@ -759,8 +759,8 @@ mod reloader_tests {
         ]);
         let live_for_publish = live.clone();
         let fence_for_publish = fence.clone();
-        let (read_started_tx, read_started_rx) = std::sync::mpsc::sync_channel(0);
-        let (release_read_tx, release_read_rx) = std::sync::mpsc::sync_channel(0);
+        let (read_started_tx, read_started_rx) = tidb_goruntime::chan::bounded(0);
+        let (release_read_tx, release_read_rx) = tidb_goruntime::chan::bounded(0);
 
         let publisher = std::thread::spawn(move || {
             fence_for_publish.publish_local_after_commit_with_read(
@@ -817,8 +817,8 @@ mod reloader_tests {
         let first_scratch = GlobalSysvars::new();
         let live_for_first = live.clone();
         let fence_for_first = fence.clone();
-        let (first_read_started_tx, first_read_started_rx) = std::sync::mpsc::sync_channel(0);
-        let (release_first_read_tx, release_first_read_rx) = std::sync::mpsc::sync_channel(0);
+        let (first_read_started_tx, first_read_started_rx) = tidb_goruntime::chan::bounded(0);
+        let (release_first_read_tx, release_first_read_rx) = tidb_goruntime::chan::bounded(0);
         let first_publisher = std::thread::spawn(move || {
             fence_for_first.publish_local_after_commit_with_read(
                 &live_for_first,
@@ -851,8 +851,8 @@ mod reloader_tests {
         let fence_for_second = fence.clone();
         let second_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let second_called_from_thread = Arc::clone(&second_called);
-        let (second_read_started_tx, second_read_started_rx) = std::sync::mpsc::sync_channel(0);
-        let (release_second_read_tx, release_second_read_rx) = std::sync::mpsc::sync_channel(0);
+        let (second_read_started_tx, second_read_started_rx) = tidb_goruntime::chan::bounded(0);
+        let (release_second_read_tx, release_second_read_rx) = tidb_goruntime::chan::bounded(0);
         let second_publisher = std::thread::spawn(move || {
             second_called_from_thread.store(true, Ordering::SeqCst);
             fence_for_second.publish_local_after_commit_with_read(
@@ -948,8 +948,8 @@ mod reloader_tests {
         let newer_off = GlobalSysvars::new();
         let live_for_newer = live.clone();
         let fence_for_newer = fence.clone();
-        let (newer_read_started_tx, newer_read_started_rx) = std::sync::mpsc::sync_channel(0);
-        let (release_newer_read_tx, release_newer_read_rx) = std::sync::mpsc::sync_channel(0);
+        let (newer_read_started_tx, newer_read_started_rx) = tidb_goruntime::chan::bounded(0);
+        let (release_newer_read_tx, release_newer_read_rx) = tidb_goruntime::chan::bounded(0);
         let newer_publisher = std::thread::spawn(move || {
             fence_for_newer.publish_local_after_commit_with_read(
                 &live_for_newer,

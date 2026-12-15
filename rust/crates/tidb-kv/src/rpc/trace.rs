@@ -144,7 +144,7 @@ pub fn build_in_ctx<'a, T: 'a>(
     if let Some(context) = context {
         future = Box::pin(tikv_client::trace::with_trace_context(context, future));
     }
-    futures::executor::block_on(future)
+    tidb_goruntime::proc::block_on(future)
 }
 
 #[cfg(test)]

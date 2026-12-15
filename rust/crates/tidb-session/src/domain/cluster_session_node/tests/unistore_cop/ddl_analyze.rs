@@ -94,7 +94,7 @@ fn add_index_and_modify_column_analyze_the_table_like_go() {
     // Go `queryAnalyzeStatusSince` compares `start_time` at second
     // granularity: the next job must start in a later second than this
     // ANALYZE, or it reads this ANALYZE as its own.
-    std::thread::sleep(std::time::Duration::from_millis(1100));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1100));
     // test alter column
     rows(&mut tk, "ALTER TABLE t modify column a varchar(10)");
     let versions = stats_versions(&mut tk, t);

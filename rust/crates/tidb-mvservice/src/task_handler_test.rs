@@ -23,7 +23,7 @@ use tidb_timer::go_time::{GoTime, HOUR, MINUTE, SECOND};
 /// Go `time.Millisecond`.
 const MILLISECOND: i64 = SECOND / 1000;
 
-use crossbeam_channel::Receiver;
+use tidb_goruntime::chan::Receiver;
 use tidb_gocontext::Context;
 
 use crate::mvservice_test::{new_service, MockMVServiceHelper, MockSessionPool};
@@ -282,7 +282,7 @@ impl Drop for RunningService {
         }
         if !std::thread::panicking() {
             assert!(
-                matches!(self.done.recv_timeout(TEST_EVENTUALLY_WAIT), Err(crossbeam_channel::RecvTimeoutError::Disconnected)),
+                matches!(self.done.recv_timeout(TEST_EVENTUALLY_WAIT), Err(tidb_goruntime::chan::RecvTimeoutError::Disconnected)),
                 "mv service did not stop in time"
             );
         }
@@ -290,7 +290,7 @@ impl Drop for RunningService {
 }
 
 fn run_mv_service_for_test(svc: &Arc<MVService>, cancel: tidb_gocontext::CancelFunc) -> RunningService {
-    let (done_tx, done) = crossbeam_channel::bounded::<()>(0);
+    let (done_tx, done) = tidb_goruntime::chan::bounded::<()>(0);
     let run = Arc::clone(svc);
     std::thread::spawn(move || {
         run.run();
@@ -754,8 +754,8 @@ fn test_mv_service_m_log_analyze_scan_failure_waits_until_next_interval() {
 fn test_mv_service_m_log_analyze_task_dedup_and_no_immediate_retry() {
     let _serial = serial();
     let _clock = install_mock_time_for_test();
-    let (entered_tx, entered) = crossbeam_channel::bounded::<()>(1);
-    let (block_tx, block) = crossbeam_channel::bounded::<()>(0);
+    let (entered_tx, entered) = tidb_goruntime::chan::bounded::<()>(1);
+    let (block_tx, block) = tidb_goruntime::chan::bounded::<()>(0);
     let helper = Arc::new(MockMVServiceHelper::default());
     {
         let mut knobs = helper.knobs.lock().unwrap();

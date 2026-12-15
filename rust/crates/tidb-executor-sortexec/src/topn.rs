@@ -306,7 +306,7 @@ impl Drop for ParallelTopNWorker {
 type TopNCompletion = (ParallelTopNWorker, Result<(), ExecError>);
 
 fn receive_topn_worker(
-    completed: &crossbeam_channel::Receiver<TopNCompletion>,
+    completed: &tidb_goruntime::chan::Receiver<TopNCompletion>,
     idle: &mut Vec<ParallelTopNWorker>,
     in_flight: &mut usize,
 ) -> Result<(), ExecError> {
@@ -326,7 +326,7 @@ fn receive_topn_worker(
 }
 
 fn join_topn_workers(
-    completed: &crossbeam_channel::Receiver<TopNCompletion>,
+    completed: &tidb_goruntime::chan::Receiver<TopNCompletion>,
     idle: &mut Vec<ParallelTopNWorker>,
     in_flight: &mut usize,
 ) -> Result<(), ExecError> {
@@ -645,7 +645,7 @@ where
         let init_cap = self.child.init_cap();
         let max_chunk_size = self.child.max_chunk_size();
         let mut idle = Vec::with_capacity(workers);
-        let (completed_tx, completed) = crossbeam_channel::bounded(workers);
+        let (completed_tx, completed) = tidb_goruntime::chan::bounded(workers);
         let mut in_flight = 0;
         for _ in 0..workers {
             let mut heap = TopNChunkHeap::new();

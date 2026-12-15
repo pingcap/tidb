@@ -43,13 +43,13 @@ enum RuntimeState {
 /// sender disconnects every receiver.
 #[derive(Clone)]
 struct Done {
-    closed: crossbeam_channel::Receiver<()>,
-    close: Arc<Mutex<Option<crossbeam_channel::Sender<()>>>>,
+    closed: tidb_goruntime::chan::Receiver<()>,
+    close: Arc<Mutex<Option<tidb_goruntime::chan::Sender<()>>>>,
 }
 
 impl Default for Done {
     fn default() -> Self {
-        let (tx, rx) = crossbeam_channel::bounded(0);
+        let (tx, rx) = tidb_goruntime::chan::bounded(0);
         Self { closed: rx, close: Arc::new(Mutex::new(Some(tx))) }
     }
 }
@@ -66,7 +66,7 @@ impl Done {
 
     /// Go `select { case <-ctx.Done(): case <-done: }`.
     fn wait_with_context(&self, ctx: &Context) -> Result<(), String> {
-        crossbeam_channel::select! {
+        tidb_goruntime::select! {
             recv(ctx.done()) -> _ => Err(ctx_err(ctx)),
             recv(self.closed) -> _ => Ok(()),
         }
@@ -526,9 +526,9 @@ impl<C: ?Sized + 'static> Manager<C> {
             "github.com/pingcap/tidb/pkg/domain/crossks/mockRuntimeGCLoopConfig",
             &mut config,
         );
-        let ticker = crossbeam_channel::tick(config.0);
+        let ticker = tidb_goruntime::chan::tick(config.0);
         loop {
-            crossbeam_channel::select! {
+            tidb_goruntime::select! {
                 recv(ctx.done()) -> _ => return,
                 recv(ticker) -> _ => self.sweep_idle_runtimes(config.1),
             }

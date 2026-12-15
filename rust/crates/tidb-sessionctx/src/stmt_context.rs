@@ -604,6 +604,12 @@ impl Default for CachedStmtCtxSlots {
 struct CachedStmtCtxPool {
     ref_count: ReferenceCount,
     slots: Mutex<CachedStmtCtxSlots>,
+    /// Go `StmtCtx.RuntimeStatsColl`: the collection the current (or last)
+    /// statement took.
+    runtime_stats: Mutex<Option<Arc<tidb_execdetails::runtime_stats::RuntimeStatsColl>>>,
+    /// A statement boundary opened ([`CachedStmtCtx::begin_statement`]) and
+    /// the statement has not taken its collection yet.
+    new_statement: std::sync::atomic::AtomicBool,
 }
 
 impl CachedStmtCtxPool {
@@ -640,6 +646,40 @@ impl CachedStmtCtx {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Go `ResetContextOfStmt`'s boundary: the statement's first
+    /// [`Self::runtime_stats_coll`] starts its collection.
+    pub fn begin_statement(&self) {
+        self.pool.new_statement.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The statement's `StmtCtx.RuntimeStatsColl`. Its first request after a
+    /// boundary is Go's `execdetails.NewRuntimeStatsColl(reuseObj)`: the
+    /// previous statement's collection, cleared (Go clears it even while the
+    /// process-list row still shows it), or a new one when `reuse` is off
+    /// (`EXPLAIN FOR CONNECTION`, which shows the last statement's). The
+    /// statement's later contexts share it, as Go's one `StmtCtx` does. A
+    /// caller that opens no boundary gets the previous collection, cleared,
+    /// once nothing else holds it, else a new one.
+    #[must_use]
+    pub fn runtime_stats_coll(&self, reuse: bool) -> Arc<tidb_execdetails::runtime_stats::RuntimeStatsColl> {
+        let mut kept = self.pool.runtime_stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let new_statement = self.pool.new_statement.swap(false, std::sync::atomic::Ordering::Relaxed);
+        let coll = match kept.take() {
+            Some(previous) if new_statement && reuse => {
+                previous.reset();
+                previous
+            }
+            Some(current) if !new_statement && Arc::strong_count(&current) > 1 => current,
+            Some(previous) if !new_statement && Arc::weak_count(&previous) == 0 => {
+                previous.reset();
+                previous
+            }
+            _ => Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None)),
+        };
+        *kept = Some(Arc::clone(&coll));
+        coll
     }
 
     /// Go `SessionVars.RefCountOfStmtCtx`, allowing observers to block reuse
@@ -823,7 +863,7 @@ impl CachedStmtCtx {
                     memory,
                     session,
                 );
-                return StmtContext(arc_data, target);
+                return StmtContext(arc_data, target, None);
             }
         }
 
@@ -865,7 +905,7 @@ impl CachedStmtCtx {
         if !matches!(statement_class, StatementClass::Select) {
             data.set_strict_sql_mode(strict_sql_mode);
         }
-        StmtContext(Arc::new(data), recycle_target)
+        StmtContext(Arc::new(data), recycle_target, None)
     }
 }
 
@@ -1044,8 +1084,13 @@ impl ReusableStmtCells {
     }
 }
 
+/// The statement's shared data, where it returns to the session's pool, and
+/// the session-owned publication cell for the plan-derived fields Go stores
+/// on `ProcessInfo`. The cell is the handle's, not the data's: the lazy plan
+/// sources the cell keeps hold a handle without it, so neither owns the other
+/// and leaving it out copies nothing.
 #[derive(Clone, Default)]
-pub struct StmtContext(Arc<StmtContextData>, RecycleTarget);
+pub struct StmtContext(Arc<StmtContextData>, RecycleTarget, Option<Arc<Mutex<ProcessPlanInfo>>>);
 
 impl Drop for StmtContext {
     fn drop(&mut self) {
@@ -1098,10 +1143,16 @@ impl std::ops::DerefMut for StmtContext {
 }
 
 /// Go `rm.DeriveChecker(resourceGroupName, originalSQL, sqlDigest,
-/// planDigest, startTime)` with everything but the group and the plan digest
-/// bound by the session when the statement starts.
-pub type RunawayDeriver =
-    Arc<dyn Fn(&str, &str) -> Option<Arc<dyn tidb_kv::RunawayChecker>> + Send + Sync>;
+/// planDigest, startTime)`'s manager and the inputs the session binds when
+/// the statement starts; the group and the plan digest come once it is
+/// planned.
+pub struct RunawayDeriver {
+    pub manager: Arc<dyn tidb_kv::RunawayCheckerDeriver>,
+    /// Go `ExecStmt.OriginText()`.
+    pub original_sql: String,
+    /// Go `SessionVars.StartTime`.
+    pub start_time: std::time::SystemTime,
+}
 
 /// One statement's Go `StmtCtx.RunawayChecker` and the digests it is derived
 /// from, shared by every context of the statement and by its process-list
@@ -1109,9 +1160,9 @@ pub type RunawayDeriver =
 #[derive(Default)]
 pub struct StatementRunaway {
     /// Go `StatementContext.SQLDigest`'s digest.
-    sql_digest: String,
+    sql_digest: Arc<str>,
     /// Go `StatementContext.SQLDigest`'s normalized SQL.
-    normalized_sql: String,
+    normalized_sql: Arc<str>,
     /// Go `StmtCtx.planDigest` as `ExecStmt.Exec` sets it: `GetPlanDigest`
     /// runs there only for the checker.
     plan_digest: std::sync::OnceLock<String>,
@@ -1126,7 +1177,7 @@ impl StatementRunaway {
     /// The statement of `normalized_sql` and its `sql_digest` (Go
     /// `StatementContext.SQLDigest`), whose checker `deriver` derives.
     #[must_use]
-    pub fn new(normalized_sql: String, sql_digest: String, deriver: Option<RunawayDeriver>) -> Self {
+    pub fn new(normalized_sql: Arc<str>, sql_digest: Arc<str>, deriver: Option<RunawayDeriver>) -> Self {
         Self { sql_digest, normalized_sql, deriver, ..Self::default() }
     }
 
@@ -1160,9 +1211,26 @@ pub struct StmtCtxShared {
     /// successful statement does not imply this (a client can close a
     /// result set early).
     statement_ru_root_eof: AtomicBool,
+    /// Go `StmtCtx.SetPlanDigest`'s value for a cached plan: the cache
+    /// entry's normalized plan and digest cell, so a hit does not normalize
+    /// the plan again.
+    plan_digest: OnceLock<Arc<OnceLock<(String, String)>>>,
 }
 
 impl StmtCtxShared {
+    /// Go `GetPlanFromPlanCache`'s `stmtCtx.SetPlanDigest(stmt.NormalizedPlan,
+    /// stmt.PlanDigest)`: the statement runs this cached plan.
+    pub fn set_plan_digest(&self, digest: Arc<OnceLock<(String, String)>>) {
+        let _ = self.plan_digest.set(digest);
+    }
+
+    /// The cached plan's digest cell [`Self::set_plan_digest`] recorded
+    /// (Go `StmtCtx.GetPlanDigest` reads it).
+    #[must_use]
+    pub fn plan_digest(&self) -> Option<&Arc<OnceLock<(String, String)>>> {
+        self.plan_digest.get()
+    }
+
     /// Go `StmtCtx.IgnoreCalcFoundRows`.
     #[must_use]
     pub fn ignore_calc_found_rows(&self) -> bool {
@@ -1240,6 +1308,7 @@ impl StmtCtxShared {
             short_point_get,
             preserve_found_rows,
             statement_ru_root_eof,
+            plan_digest,
         } = self;
         *ignore_calc_found_rows.get_mut() = false;
         *found_rows
@@ -1249,6 +1318,7 @@ impl StmtCtxShared {
         *short_point_get.get_mut() = false;
         *preserve_found_rows.get_mut() = false;
         *statement_ru_root_eof.get_mut() = false;
+        plan_digest.take();
     }
 }
 
@@ -1263,7 +1333,7 @@ pub struct StmtContextSessionState {
     /// Current domain/server-info identity used when building MPP executors.
     pub mpp_server_id: u64,
     /// Go session TiFlashComputeDispatchPolicy, snapshotted per statement.
-    pub tiflash_compute_dispatch_policy: String,
+    pub tiflash_compute_dispatch_policy: Arc<str>,
     /// Whether TiFlash errors may fall back to TiKV, disabling MPP recovery.
     pub allow_tiflash_fallback: bool,
     /// Session advisory-lock ownership.
@@ -1305,9 +1375,9 @@ pub struct StmtContextSessionState {
     /// Go `SessionVars.SequenceState`: the session's per-sequence `LASTVAL`.
     pub sequence_state: SequenceState,
     /// Resolved statement resource group.
-    pub resource_group_name: String,
+    pub resource_group_name: Arc<str>,
     /// Captured storage-engine policy.
-    pub isolation_read_engines: String,
+    pub isolation_read_engines: Arc<str>,
     /// Go `SessionVars.SelectLimit`, used to suppress the fast point-plan path.
     pub select_limit: u64,
     /// Go `sctx.Value(plannercore.PointPlanKey)`: the point plan a
@@ -1315,11 +1385,11 @@ pub struct StmtContextSessionState {
     /// planner's `TryFastPlan` step takes instead of trying again.
     pub point_plan_val: Option<Arc<dyn std::any::Any + Send + Sync>>,
     /// Captured connection character set.
-    pub connection_charset: String,
+    pub connection_charset: Arc<str>,
     /// Captured connection collation.
-    pub connection_collation: String,
+    pub connection_collation: Arc<str>,
     /// Captured `@@default_collation_for_utf8mb4`.
-    pub default_collation_for_utf8mb4: String,
+    pub default_collation_for_utf8mb4: Arc<str>,
     /// The session's dynamic-privilege answer (Go's `PrivilegeChecker`
     /// property); `None` is an unrestricted session.
     pub dynamic_privilege: Option<DynamicPrivilegeCheck>,
@@ -1398,13 +1468,13 @@ impl Default for StmtContextSessionState {
             telemetry_info: Arc::default(),
             sequences: None,
             sequence_state: Arc::default(),
-            resource_group_name: "default".to_owned(),
-            isolation_read_engines: "tikv,tiflash,tidb".to_owned(),
+            resource_group_name: "default".to_owned().into(),
+            isolation_read_engines: "tikv,tiflash,tidb".to_owned().into(),
             select_limit: u64::MAX,
             point_plan_val: None,
-            connection_charset: "utf8mb4".to_owned(),
-            connection_collation: "utf8mb4_bin".to_owned(),
-            default_collation_for_utf8mb4: "utf8mb4_bin".to_owned(),
+            connection_charset: "utf8mb4".to_owned().into(),
+            connection_collation: "utf8mb4_bin".to_owned().into(),
+            default_collation_for_utf8mb4: "utf8mb4_bin".to_owned().into(),
             dynamic_privilege: None,
             schema_read_only_write: None,
             sequence_read_only_check: None,
@@ -1496,7 +1566,7 @@ struct StmtSessionVars {
     prev_affected_rows: i64,
     prev_last_insert_id: u64,
     last_insert_id: Arc<Mutex<Option<u64>>>,
-    resource_group_name: String,
+    resource_group_name: Arc<str>,
     user_vars: Option<tidb_variable::user_vars::UserVars>,
     sql_killer: Arc<tidb_sqlkiller::SqlKiller>,
     stmt_mem_tracker: Arc<tidb_memory::Tracker>,
@@ -1571,7 +1641,7 @@ impl tidb_expropt::SessionVars for StmtSessionVars {
     }
 
     fn hint_resource_group_name(&self) -> String {
-        self.resource_group_name.clone()
+        self.resource_group_name.to_string()
     }
 
     fn set_user_var_val(&self, name: &str, value: Datum) {
@@ -1936,7 +2006,7 @@ pub struct StmtContextData {
     min_safe_ts_provider: Option<MinSafeTsProvider>,
     mpp_query_info: Arc<tidb_kv::mpp_query::MppQueryInfo>,
     mpp_server_id: u64,
-    tiflash_compute_dispatch_policy: String,
+    tiflash_compute_dispatch_policy: Arc<str>,
     allow_tiflash_fallback: bool,
     /// Go `StatementContext.CtxID`, unique for each newly created statement.
     context_id: u64,
@@ -2065,7 +2135,7 @@ pub struct StmtContextData {
     time_zone: Option<tidb_datatype::SessionTimeZone>,
     /// Go `StmtCtx.ResourceGroupName`: the statement hint's group when one
     /// is present, otherwise the connection's selected resource group.
-    resource_group_name: String,
+    resource_group_name: Arc<str>,
     /// Go `StatementContext.distSQLCtxCache`, for the part of the cached
     /// DistSQL context this port derives per statement: `PagingSizeBytes`,
     /// captured once per statement.
@@ -2103,7 +2173,7 @@ pub struct StmtContextData {
     tiflash_replica_read: tidb_tiflash::ReplicaRead,
     /// Go `SessionVars.IsolationReadEngines`, in the session variable's
     /// canonical comma-separated spelling.
-    isolation_read_engines: String,
+    isolation_read_engines: Arc<str>,
     /// Go `StmtCtx.TiFlashEngineRemovedDueToStrictSQLMode`.
     tiflash_engine_removed_due_to_strict_sql_mode: bool,
     /// Go `SessionVars.SelectLimit`; `u64::MAX` is the unlimited sentinel.
@@ -2112,11 +2182,11 @@ pub struct StmtContextData {
     point_plan_val: Option<Arc<dyn std::any::Any + Send + Sync>>,
     /// Go `BuildContext.GetCharsetInfo`: the statement snapshot of
     /// `@@character_set_connection` and `@@collation_connection`.
-    connection_charset: String,
-    connection_collation: String,
+    connection_charset: Arc<str>,
+    connection_collation: Arc<str>,
     /// Go `SessionVars.DefaultCollationForUTF8MB4`: the collation a
     /// `_utf8mb4'...'` literal takes (`adjustUTF8MB4Collation`).
-    default_collation_for_utf8mb4: String,
+    default_collation_for_utf8mb4: Arc<str>,
     /// See [`StmtContextSessionState::dynamic_privilege`].
     dynamic_privilege: Option<DynamicPrivilegeCheck>,
     /// See [`StmtContextSessionState::schema_read_only_write`].
@@ -2526,11 +2596,6 @@ pub struct StmtContextData {
     /// prepared-statement layer that reads it is outside the driver that
     /// knows.
     planned_apply: Arc<AtomicBool>,
-    /// The session-owned publication cell for the plan-derived fields Go
-    /// stores on `ProcessInfo` while building the ordinary executor. Weak:
-    /// the cell keeps lazy plan sources that hold this statement's context,
-    /// and the session owns the cell for as long as it publishes.
-    process_plan_info: Option<Weak<Mutex<ProcessPlanInfo>>>,
     /// Whether the published process info renders `BriefBinaryPlan`. Go
     /// drops the plan detail for a binary-protocol EXECUTE (`executeStmtImpl`,
     /// `pkg/session/session.go`: "for exec-stmt on bin-protocol, ignore the
@@ -3028,7 +3093,6 @@ impl StmtContextData {
         self.hypo_indexes = None;
         self.hypo_tiflash_replicas = None;
         self.optimizer_cost_env = None;
-        self.process_plan_info = None;
         self.cached_plan_digest = None;
         self.statement_phase_observer = None;
         self.sql_cpu_usages = None;
@@ -3885,13 +3949,6 @@ context_configuration! {
     #[must_use]
     pub fn with_allow_write_row_id(mut self, allowed: bool) -> Self {
         self.allow_write_row_id = allowed;
-        self
-    }
-
-    /// Installs the current session's process-plan publication cell.
-    #[must_use]
-    pub fn with_process_plan_info_sink(mut self, sink: Arc<Mutex<ProcessPlanInfo>>) -> Self {
-        self.process_plan_info = Some(Arc::downgrade(&sink));
         self
     }
 
@@ -4911,7 +4968,6 @@ impl StmtContext {
             index_merge: true,
             no_index_merge_hint: false,
             planned_apply: session.planned_apply,
-            process_plan_info: None,
             publish_brief_binary_plan: true,
             in_execute: false,
             cached_plan_digest: None,
@@ -5054,6 +5110,7 @@ impl StmtContext {
                 session,
             )),
             RecycleTarget(None),
+            None,
         )
     }
 
@@ -6902,7 +6959,7 @@ impl StmtContext {
     /// Go `StmtCtx.IsDDLJobInQueue.Store(in_queue)`, which the process list
     /// shows the min-start-TS reporter.
     pub fn set_ddl_job_in_queue(&self, in_queue: bool) {
-        if let Some(sink) = self.process_plan_sink() {
+        if let Some(sink) = &self.2 {
             sink.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_ddl_job_in_queue = in_queue;
@@ -6915,7 +6972,7 @@ impl StmtContext {
     /// `a.Plan` and `StmtCtx.RuntimeStatsColl`) of a statement that publishes
     /// no physical plan, such as ANALYZE.
     pub fn record_statement_ru_plan(&self, plan: tidb_stmtctx::StoredPlan, runtime_stats_coll: Option<tidb_stmtctx::StoredPlan>) {
-        if let Some(sink) = self.process_plan_sink() {
+        if let Some(sink) = &self.2 {
             let mut cell = sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             cell.stmt_plan = Some(plan);
             cell.stmt_runtime_stats_coll = runtime_stats_coll;
@@ -6923,7 +6980,7 @@ impl StmtContext {
     }
 
     pub fn publish_process_plan_info(&self, mut plan: ProcessPlanInfo) {
-        if let Some(sink) = self.process_plan_sink() {
+        if let Some(sink) = &self.2 {
             let mut cell = sink
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -6931,9 +6988,6 @@ impl StmtContext {
             // protocol EXECUTE's `currentPlan` is nil) keeps the last valid
             // plan, its brief binary plan and its `RuntimeStatsColl`, so
             // `EXPLAIN FOR CONNECTION` can still query it.
-            if plan.plan.is_none() && cell.previous_plan.is_some() {
-                cell.resolve_previous_brief_binary_plan();
-            }
             if plan.plan.is_none()
                 && cell.previous_plan.is_some()
                 && !cell.previous_brief_binary_plan.is_empty()
@@ -6958,11 +7012,7 @@ impl StmtContext {
     ) -> Option<(std::time::Instant, chrono::DateTime<chrono::Utc>)> {
         // Go `optimize` returns its plan here: `DurationOptimizer.Total`.
         self.phase_durations.finish_optimize();
-        if self
-            .process_plan_info
-            .as_ref()
-            .is_none_or(|sink| sink.strong_count() == 0)
-        {
+        if self.2.is_none() {
             return None;
         }
         if let Some(observer) = &self.statement_phase_observer {
@@ -6984,17 +7034,27 @@ impl StmtContext {
         self
     }
 
-    /// The session's process-plan publication cell, while the session that
-    /// installed it lives.
-    fn process_plan_sink(&self) -> Option<Arc<Mutex<ProcessPlanInfo>>> {
-        self.process_plan_info.as_ref()?.upgrade()
+    /// This context without its process-info sink: what a value the
+    /// process info itself keeps (its lazy plan source) plans under, so the
+    /// two do not own each other.
+    #[must_use]
+    pub fn without_process_plan_info(mut self) -> Self {
+        self.2 = None;
+        self
+    }
+
+    /// Installs the current session's process-plan publication cell.
+    #[must_use]
+    pub fn with_process_plan_info_sink(mut self, sink: Arc<Mutex<ProcessPlanInfo>>) -> Self {
+        self.2 = Some(sink);
+        self
     }
 
     /// The cached plan's normalized form and digest, when this statement
     /// runs a cached plan.
     #[must_use]
     pub fn cached_plan_digest(&self) -> Option<&std::sync::OnceLock<(String, String)>> {
-        self.cached_plan_digest.as_deref()
+        self.cached_plan_digest.as_deref().or_else(|| self.shared.plan_digest().map(|digest| &**digest))
     }
 
     /// The planner's cost-model-v2 snapshot, when one is attached.
@@ -7026,7 +7086,8 @@ impl StmtContext {
     /// statement published it.
     #[must_use]
     pub fn stmt_plan(&self) -> Option<tidb_stmtctx::StoredPlan> {
-        self.process_plan_sink()?
+        self.2
+            .as_ref()?
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .stmt_plan
@@ -7407,7 +7468,7 @@ impl StmtContext {
     /// Attaches Go `SessionVars.IsolationReadEngines` to physical planning.
     #[must_use]
     pub fn with_isolation_read_engines(mut self, engines: String) -> Self {
-        self.isolation_read_engines = engines;
+        self.isolation_read_engines = (engines).into();
         self
     }
 
@@ -7536,7 +7597,7 @@ impl StmtContext {
     /// statement creates.
     #[must_use]
     pub fn with_resource_group_name(mut self, name: impl Into<String>) -> Self {
-        self.resource_group_name = name.into();
+        self.resource_group_name = name.into().into();
         self
     }
 
@@ -7681,7 +7742,15 @@ impl StmtContext {
         let checker = self
             .runaway
             .checker
-            .get_or_init(|| deriver(&self.resource_group_name, plan_digest))
+            .get_or_init(|| {
+                Arc::clone(&deriver.manager).derive_checker(
+                    &self.resource_group_name,
+                    &deriver.original_sql,
+                    &self.runaway.sql_digest,
+                    plan_digest,
+                    deriver.start_time,
+                )
+            })
             .clone();
         let Some(checker) = checker else {
             return Ok(());
@@ -7846,8 +7915,8 @@ impl StmtContext {
         charset: impl Into<String>,
         collation: impl Into<String>,
     ) -> Self {
-        self.connection_charset = charset.into();
-        self.connection_collation = collation.into();
+        self.connection_charset = charset.into().into();
+        self.connection_collation = collation.into().into();
         self
     }
 
@@ -9133,7 +9202,7 @@ impl Columns for StmtContext {
     fn time_zone(&self) -> tidb_datatype::SessionTimeZone {
         self.time_zone
             .clone()
-            .unwrap_or(tidb_datatype::SessionTimeZone::Fixed {
+            .unwrap_or_else(|| tidb_datatype::SessionTimeZone::Fixed {
                 name: "UTC".to_owned(),
                 offset_secs: 0,
             })
@@ -9233,7 +9302,7 @@ impl Columns for StmtContext {
         }
         if name.eq_ignore_ascii_case("default_collation_for_utf8mb4") {
             return Some(Datum::Bytes(
-                self.default_collation_for_utf8mb4.clone().into_bytes(),
+                self.default_collation_for_utf8mb4.as_bytes().to_vec(),
             ));
         }
         if name.eq_ignore_ascii_case("error_count") {
@@ -9391,6 +9460,54 @@ fn sequence_error(error: tidb_terror::TerrorError) -> tidb_exprctx::EvalError {
 
 #[cfg(test)]
 mod tests {
+    /// Go `ResetContextOfStmt`'s `NewRuntimeStatsColl(sc.RuntimeStatsColl)`:
+    /// a statement takes the previous collection back, cleared, even while
+    /// a process-list row still holds it; the statement's later contexts
+    /// share it; `EXPLAIN FOR CONNECTION` gets a new one.
+    #[test]
+    fn a_statement_reuses_the_previous_runtime_stats_collection() {
+        let cache = CachedStmtCtx::new();
+        cache.begin_statement();
+        let first = cache.runtime_stats_coll(true);
+        drop(first.get_basic_runtime_stats(7, true));
+        let process_row = Arc::clone(&first);
+        // A second context of the same statement shares it, stats intact.
+        let inner = cache.runtime_stats_coll(true);
+        assert_eq!(Arc::as_ptr(&inner), Arc::as_ptr(&first));
+        assert!(inner.exists_root_stats(7));
+        drop((first, inner));
+
+        cache.begin_statement();
+        let second = cache.runtime_stats_coll(true);
+        assert_eq!(Arc::as_ptr(&second), Arc::as_ptr(&process_row), "reused while the row holds it");
+        assert!(!second.exists_root_stats(7), "and cleared");
+        drop(second.get_basic_runtime_stats(8, true));
+        drop(second);
+
+        cache.begin_statement();
+        let explain_for = cache.runtime_stats_coll(false);
+        assert_ne!(Arc::as_ptr(&explain_for), Arc::as_ptr(&process_row));
+        assert!(process_row.exists_root_stats(8), "EXPLAIN FOR leaves the last statement's");
+    }
+
+    /// Without a boundary (a caller that builds contexts on its own), a
+    /// collection is reused only once nothing else holds it.
+    #[test]
+    fn without_a_boundary_a_held_collection_is_shared_and_a_free_one_reused() {
+        let cache = CachedStmtCtx::new();
+        let first = cache.runtime_stats_coll(true);
+        let first_ptr = Arc::as_ptr(&first);
+        drop(first.get_basic_runtime_stats(7, true));
+        drop(first);
+        let second = cache.runtime_stats_coll(true);
+        assert_eq!(Arc::as_ptr(&second), first_ptr);
+        assert!(!second.exists_root_stats(7), "a free collection is cleared");
+        drop(second.get_basic_runtime_stats(9, true));
+        let third = cache.runtime_stats_coll(true);
+        assert_eq!(Arc::as_ptr(&third), first_ptr, "a held one is shared");
+        assert!(third.exists_root_stats(9), "and kept");
+    }
+
     /// Go `ExecStmt.Exec`: `DeriveChecker` over the statement's group and
     /// plan digest, then `BeforeExecutor`; a switch group becomes the
     /// statement's `ResourceGroupName`, a quarantine fails the statement.
@@ -9419,15 +9536,34 @@ mod tests {
         let context = |answer: Result<String, tidb_terror::TerrorError>| {
             let derived = Arc::clone(&derived);
             let answer = tidb_goruntime::sync::Mutex::new(Some(answer));
-            let deriver: RunawayDeriver = Arc::new(move |group: &str, plan_digest: &str| {
-                derived.lock().unwrap().push((group.to_owned(), plan_digest.to_owned()));
-                answer.lock().unwrap().take().map(|answer| Arc::new(Switching(answer)) as Arc<dyn tidb_kv::RunawayChecker>)
-            });
+            struct Deriving {
+                derived: Arc<tidb_goruntime::sync::Mutex<Vec<(String, String)>>>,
+                answer: tidb_goruntime::sync::Mutex<Option<Result<String, tidb_terror::TerrorError>>>,
+            }
+            impl tidb_kv::RunawayCheckerDeriver for Deriving {
+                fn derive_checker(
+                    self: Arc<Self>,
+                    group: &str,
+                    _: &str,
+                    sql_digest: &str,
+                    plan_digest: &str,
+                    _: std::time::SystemTime,
+                ) -> Option<Arc<dyn tidb_kv::RunawayChecker>> {
+                    assert_eq!(sql_digest, "sd");
+                    self.derived.lock().unwrap().push((group.to_owned(), plan_digest.to_owned()));
+                    self.answer.lock().unwrap().take().map(|answer| Arc::new(Switching(answer)) as Arc<dyn tidb_kv::RunawayChecker>)
+                }
+            }
+            let deriver = RunawayDeriver {
+                manager: Arc::new(Deriving { derived, answer }),
+                original_sql: String::new(),
+                start_time: std::time::SystemTime::UNIX_EPOCH,
+            };
             StmtContext::for_query_with_session(
                 StatementMemory::default(),
                 StmtContextSessionState {
-                    resource_group_name: "rg1".to_owned(),
-                    runaway: Arc::new(StatementRunaway::new(String::new(), "sd".to_owned(), Some(deriver))),
+                    resource_group_name: "rg1".to_owned().into(),
+                    runaway: Arc::new(StatementRunaway::new("".into(), "sd".into(), Some(deriver))),
                     ..StmtContextSessionState::default()
                 },
             )
@@ -9451,7 +9587,7 @@ mod tests {
             StmtContext::for_query_with_session(
                 StatementMemory::default(),
                 StmtContextSessionState {
-                    runaway: Arc::new(StatementRunaway::new(String::new(), "sd".to_owned(), None)),
+                    runaway: Arc::new(StatementRunaway::new("".into(), "sd".into(), None)),
                     ..StmtContextSessionState::default()
                 },
             )
@@ -9476,6 +9612,22 @@ mod tests {
         assert!(cell.lock().unwrap().is_ddl_job_in_queue);
         ctx.set_ddl_job_in_queue(false);
         assert!(!cell.lock().unwrap().is_ddl_job_in_queue);
+    }
+
+    /// The lazy plan sources a statement's process info keeps plan under the
+    /// statement's context without its sink, so the two do not own each
+    /// other. Leaving the sink out shares the statement's data rather than
+    /// copying it per statement, and the statement still publishes.
+    #[test]
+    fn a_context_without_its_process_info_sink_shares_the_statement_data() {
+        let cell = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(tidb_stmtctx::ProcessPlanInfo::default()));
+        let ctx = super::StmtContext::for_query().with_process_plan_info_sink(std::sync::Arc::clone(&cell));
+        let source = ctx.clone().without_process_plan_info();
+        assert!(Arc::ptr_eq(&ctx.0, &source.0), "the statement data was copied");
+        source.set_ddl_job_in_queue(true);
+        assert!(!cell.lock().unwrap().is_ddl_job_in_queue, "the source publishes nothing");
+        ctx.set_ddl_job_in_queue(true);
+        assert!(cell.lock().unwrap().is_ddl_job_in_queue);
     }
 
     /// Go `initStats`' `RecordUsedInfo` stores a source's table entry like

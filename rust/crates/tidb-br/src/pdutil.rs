@@ -150,7 +150,7 @@ pub struct PdController {
     pd_http: pd_http::Client,
     version: Version,
     runtime: Arc<tokio::runtime::Runtime>,
-    scheduler_pause: Mutex<Option<crossbeam_channel::Sender<()>>>,
+    scheduler_pause: Mutex<Option<tidb_goruntime::chan::Sender<()>>>,
     /// Go `SchedulerPauseTTL`; zero is [`PAUSE_TIMEOUT`].
     pub scheduler_pause_ttl: Duration,
 }
@@ -316,7 +316,7 @@ impl PdController {
             }
             tidb_log::info("pause configs successful at beginning", &[Field::new("cfg", Value::Str(json_text(cfg)))]);
         }
-        let (tx, rx) = crossbeam_channel::bounded(1);
+        let (tx, rx) = tidb_goruntime::chan::bounded(1);
         *self.scheduler_pause.lock().unwrap() = Some(tx);
         let this = Arc::clone(self);
         let ctx = ctx.clone();
@@ -324,9 +324,9 @@ impl PdController {
         std::thread::Builder::new()
             .name("br-pause-schedulers".into())
             .spawn(move || {
-                let tick = crossbeam_channel::tick(this.ttl_of_pausing() / 3);
+                let tick = tidb_goruntime::chan::tick(this.ttl_of_pausing() / 3);
                 loop {
-                    crossbeam_channel::select! {
+                    tidb_goruntime::select! {
                         recv(ctx.done()) -> _ => return,
                         recv(tick) -> _ => {
                             if let (_, Some(err)) = this.do_pause_schedulers(&schedulers) {
@@ -613,7 +613,7 @@ impl PdController {
             PAUSE_TIMEOUT,
         )
         .map_err(errors::errorf);
-        std::thread::sleep(Duration::from_millis(20));
+        tidb_goruntime::proc::sleep(Duration::from_millis(20));
         match res {
             Ok((done, rule_id)) => (
                 rule_id,
@@ -804,7 +804,7 @@ pub fn pause_schedulers_by_key_range(
     // Wait for the rule to take effect because the PD operator is processed
     // asynchronously (pingcap/tidb#49477): two times the default
     // `patrol-region-interval`.
-    std::thread::sleep(Duration::from_millis(20));
+    tidb_goruntime::proc::sleep(Duration::from_millis(20));
     let (done, _) = paused?;
     Ok(PausedSchedulers { cancel: Some(cancel), done })
 }

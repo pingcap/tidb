@@ -939,7 +939,7 @@ impl TxnManager {
         // temporary-table data.
         if !has_temporary_data {
             if let Some(ms) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/mockSleepBeforeTxnCommit") {
-                std::thread::sleep(std::time::Duration::from_millis(u64::try_from(ms.int()).unwrap_or(0)));
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(u64::try_from(ms.int()).unwrap_or(0)));
             }
         }
         let commit_ts = transaction.commit(buffer)?;
@@ -1012,7 +1012,14 @@ impl TxnManager {
 
     /// Go `CommitTxn` of an autocommit statement's transaction.
     fn commit_autocommit_txn(&mut self, session: &mut Session, hooks: &dyn CommitHooks) -> Result<(), SqlQueryError> {
-        let transaction = self.take_implicit();
+        // Go `doCommitWithRetry` returns for `!txn.Valid()` and `doCommit`
+        // for `txn.IsReadOnly()`: a lazy transaction no statement activated,
+        // or one that cannot write (a point read at MaxTS), commits nothing,
+        // so it takes the path of no transaction at all rather than the
+        // commit's checks, lease renewal and delta publication.
+        let transaction = self
+            .take_implicit()
+            .filter(|transaction| !transaction.is_read_only() || !self.buffer.is_empty());
         // Go's autocommit `CommitTxn`, which a failed commit has run too.
         session.set_txn_isolation_level_one_shot_state_for_next_txn();
         let write_details = self.buffer_write_details();
@@ -1293,7 +1300,7 @@ impl TxnManager {
 /// write leases.
 pub(crate) struct CachedTableRenewLease {
     leases: Vec<std::sync::Arc<std::sync::atomic::AtomicU64>>,
-    exits: Vec<std::sync::mpsc::Sender<()>>,
+    exits: Vec<tidb_goruntime::chan::Sender<()>>,
 }
 
 impl CachedTableRenewLease {
@@ -1310,7 +1317,7 @@ impl CachedTableRenewLease {
         if tables.is_empty() {
             return Ok(None);
         }
-        let (wg, done) = std::sync::mpsc::channel();
+        let (wg, done) = tidb_goruntime::chan::unbounded();
         let mut renew = Self {
             leases: Vec::with_capacity(tables.len()),
             exits: Vec::with_capacity(tables.len()),
@@ -1320,7 +1327,7 @@ impl CachedTableRenewLease {
                 .downcast::<tidb_table::tables::cache::CachedTable>()
                 .map_err(|_| SqlQueryError::unknown("a cached table handle is not a cached table"))?;
             let lease = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-            let (exit, exit_rx) = std::sync::mpsc::channel();
+            let (exit, exit_rx) = tidb_goruntime::chan::unbounded();
             let (thread_lease, thread_wg) = (std::sync::Arc::clone(&lease), wg.clone());
             std::thread::spawn(move || {
                 table.write_lock_and_keep_alive(&exit_rx, &thread_lease, &thread_wg);
@@ -1370,7 +1377,7 @@ fn oracle_opener(
     last_commit_ts: std::sync::Arc<std::sync::atomic::AtomicU64>,
 ) -> TransactionOpener {
     Box::new(move |_options| {
-        let begin = std::time::Instant::now();
+        let begin = tidb_goruntime::time::Instant::now();
         let transaction = pending.and_then(|pending| pending.wait());
         // Go `txnFuture.wait`.
         tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/txnFutureWait");
@@ -1406,10 +1413,10 @@ pub(crate) struct TxnEvents {
     events: Vec<TxnEvent>,
     deferred_sql_bytes: usize,
     /// Go `lastInstant`; `None` is Go's zero time.
-    last_instant: Option<std::time::Instant>,
+    last_instant: Option<tidb_goruntime::time::Instant>,
     /// Go `enterTxnInstant`; `None` is Go's zero time, also standing for
     /// Go's nil `events`.
-    enter_txn_instant: Option<std::time::Instant>,
+    enter_txn_instant: Option<tidb_goruntime::time::Instant>,
     /// Whether this statement's `OnStmtStart` event is recorded: Go starts
     /// a statement once in `ExecuteStmt`, where a query here starts its
     /// provider again when it opens.
@@ -1427,7 +1434,7 @@ pub(crate) struct TxnEvent {
 }
 
 /// Go `time.Since` of a zero `time.Time`: `maxDuration`.
-fn since(instant: Option<std::time::Instant>) -> std::time::Duration {
+fn since(instant: Option<tidb_goruntime::time::Instant>) -> std::time::Duration {
     instant.map_or(std::time::Duration::from_nanos(i64::MAX as u64), |instant| instant.elapsed())
 }
 
@@ -1494,7 +1501,7 @@ impl TxnEvents {
             self.reset_events();
         }
         self.events.push(TxnEvent { event: name, duration: since(self.last_instant), redact_mode: String::new() });
-        self.last_instant = Some(std::time::Instant::now());
+        self.last_instant = Some(tidb_goruntime::time::Instant::now());
         self.events.last_mut().expect("just pushed")
     }
 
@@ -1502,7 +1509,7 @@ impl TxnEvents {
     fn reset_events(&mut self) {
         self.events.clear();
         self.deferred_sql_bytes = 0;
-        self.enter_txn_instant = Some(std::time::Instant::now());
+        self.enter_txn_instant = Some(tidb_goruntime::time::Instant::now());
     }
 
     /// Go `EnterNewTxn`'s events.
@@ -1583,6 +1590,6 @@ impl TxnEvents {
         // Go `clear(m.events)`: the raw SQL kept for lazy redaction goes.
         self.events.clear();
         self.deferred_sql_bytes = 0;
-        self.last_instant = Some(std::time::Instant::now());
+        self.last_instant = Some(tidb_goruntime::time::Instant::now());
     }
 }

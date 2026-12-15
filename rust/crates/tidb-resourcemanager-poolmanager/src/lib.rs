@@ -35,10 +35,10 @@ pub struct Channel<T> {
 }
 
 struct ChannelInner<T> {
-    sender: Mutex<Option<crossbeam_channel::Sender<T>>>,
-    receiver: crossbeam_channel::Receiver<T>,
-    close_sender: Mutex<Option<crossbeam_channel::Sender<()>>>,
-    closed: crossbeam_channel::Receiver<()>,
+    sender: Mutex<Option<tidb_goruntime::chan::Sender<T>>>,
+    receiver: tidb_goruntime::chan::Receiver<T>,
+    close_sender: Mutex<Option<tidb_goruntime::chan::Sender<()>>>,
+    closed: tidb_goruntime::chan::Receiver<()>,
 }
 
 impl<T> Clone for Channel<T> {
@@ -52,16 +52,16 @@ impl<T> Clone for Channel<T> {
 impl<T> Channel<T> {
     /// Creates a channel with the source buffer capacity.
     pub fn bounded(capacity: usize) -> Self {
-        let (sender, receiver) = crossbeam_channel::bounded(capacity);
+        let (sender, receiver) = tidb_goruntime::chan::bounded(capacity);
         Self::from_parts(sender, receiver)
     }
 
     /// Wraps an existing channel.
     pub fn from_parts(
-        sender: crossbeam_channel::Sender<T>,
-        receiver: crossbeam_channel::Receiver<T>,
+        sender: tidb_goruntime::chan::Sender<T>,
+        receiver: tidb_goruntime::chan::Receiver<T>,
     ) -> Self {
-        let (close_sender, closed) = crossbeam_channel::bounded(0);
+        let (close_sender, closed) = tidb_goruntime::chan::bounded(0);
         Self {
             inner: Arc::new(ChannelInner {
                 sender: Mutex::new(Some(sender)),
@@ -79,7 +79,7 @@ impl<T> Channel<T> {
     }
 
     /// Sends a value and returns it when the channel is closed.
-    pub fn send_result(&self, value: T) -> Result<(), crossbeam_channel::SendError<T>> {
+    pub fn send_result(&self, value: T) -> Result<(), tidb_goruntime::chan::SendError<T>> {
         let (sender, value) = {
             let guard = self
                 .inner
@@ -87,7 +87,7 @@ impl<T> Channel<T> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let Some(sender) = guard.as_ref() else {
-                return Err(crossbeam_channel::SendError(value));
+                return Err(tidb_goruntime::chan::SendError(value));
             };
             // A receiver on another thread may free a buffer slot before we
             // can park. One-slot channels reach this state on every handoff.
@@ -100,10 +100,10 @@ impl<T> Channel<T> {
             loop {
                 match sender.try_send(value) {
                     Ok(()) => return Ok(()),
-                    Err(crossbeam_channel::TrySendError::Disconnected(value)) => {
-                        return Err(crossbeam_channel::SendError(value));
+                    Err(tidb_goruntime::chan::TrySendError::Disconnected(value)) => {
+                        return Err(tidb_goruntime::chan::SendError(value));
                     }
-                    Err(crossbeam_channel::TrySendError::Full(pending)) => {
+                    Err(tidb_goruntime::chan::TrySendError::Full(pending)) => {
                         if retries == 0 {
                             break (sender.clone(), pending);
                         }
@@ -116,33 +116,30 @@ impl<T> Channel<T> {
         };
         // The sender clone keeps the underlying channel open while waiting.
         // Observe the explicit close notification before trying to send.
-        crossbeam_channel::select_biased! {
-            recv(self.inner.closed) -> _ => Err(crossbeam_channel::SendError(value)),
-            send(sender, value) -> result => result,
-        }
+        sender.send_unless(value, &self.inner.closed)
     }
 
     /// Attempts a nonblocking send.
-    pub fn try_send(&self, value: T) -> Result<(), crossbeam_channel::TrySendError<T>> {
+    pub fn try_send(&self, value: T) -> Result<(), tidb_goruntime::chan::TrySendError<T>> {
         let sender = self
             .inner
             .sender
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(sender) = sender.as_ref() else {
-            return Err(crossbeam_channel::TrySendError::Disconnected(value));
+            return Err(tidb_goruntime::chan::TrySendError::Disconnected(value));
         };
         sender.try_send(value)
     }
 
     /// Returns a receiver for this channel.
-    pub fn receiver(&self) -> crossbeam_channel::Receiver<T> {
+    pub fn receiver(&self) -> tidb_goruntime::chan::Receiver<T> {
         self.inner.receiver.clone()
     }
 
     /// The channel's sender while it is open (workerpool sends on it).
     #[must_use]
-    pub fn sender(&self) -> Option<crossbeam_channel::Sender<T>> {
+    pub fn sender(&self) -> Option<tidb_goruntime::chan::Sender<T>> {
         self.inner
             .sender
             .lock()
@@ -186,11 +183,11 @@ impl<T> Channel<T> {
 
     /// Sends unless a cancellation channel becomes ready.
     #[doc(hidden)]
-    pub fn send_or_cancel(&self, value: T, cancelled: &crossbeam_channel::Receiver<()>) -> bool {
+    pub fn send_or_cancel(&self, value: T, cancelled: &tidb_goruntime::chan::Receiver<()>) -> bool {
         let Some(sender) = self.sender() else {
             return false;
         };
-        crossbeam_channel::select! {
+        tidb_goruntime::select! {
             send(sender, value) -> result => result.is_ok(),
             recv(self.inner.closed) -> _ => false,
             recv(cancelled) -> _ => false,

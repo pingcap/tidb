@@ -29,7 +29,8 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use tidb_goruntime::goroutine::GoHandle;
 
-use crossbeam_channel::{bounded, select_biased, Receiver, Sender};
+use tidb_goruntime::chan::{bounded, Receiver, Sender};
+use tidb_goruntime::select_biased;
 
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::FieldType;
@@ -772,7 +773,7 @@ fn fetch_data_and_split<C: Columns>(
     output: &Sender<ShuffleOutput>,
 ) {
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/shuffleExecFetchDataAndSplit").is_some_and(|val| val.bool()) {
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
         panic!("shuffleExecFetchDataAndSplitPanic");
     }
     let mut results: Vec<Option<Chunk>> = (0..inboxes.len()).map(|_| None).collect();
@@ -1434,7 +1435,7 @@ use tidb_charset::Collation;
             finish.clone(),
         );
         receiver.open().unwrap();
-        let (done, result) = std::sync::mpsc::channel();
+        let (done, result) = tidb_goruntime::chan::unbounded();
         let worker = std::thread::spawn(move || {
             let mut chunk = receiver.new_chunk();
             done.send(receiver.next(&mut chunk).map(|()| chunk.num_rows()))

@@ -18,7 +18,8 @@
 //! dropping `close` interrupts every wait; dropping `scan_ready` releases the
 //! post-probe barrier. Neither the worker nor its queues collect whole results.
 
-use crossbeam_channel::{bounded, select_biased, Receiver, Sender, TryRecvError};
+use tidb_goruntime::chan::{bounded, Receiver, Sender, TryRecvError};
+use tidb_goruntime::select_biased;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::chunk_in_disk::DataInDiskByChunks;
 
@@ -61,14 +62,11 @@ pub enum ProbeWorkerEvent {
     FetcherDone,
 }
 
-mod events;
-use events::Events;
-
 pub struct ProbeWorkerV2 {
     worker_id: usize,
     input: Receiver<Chunk>,
     resources: Receiver<Chunk>,
-    events: Events,
+    events: Sender<ProbeWorkerEvent>,
     close: Receiver<()>,
     scan_ready: Receiver<()>,
     /// Go `HashJoinCtx.stats` and `startProbeJoinWorkers`' `start`.
@@ -123,16 +121,6 @@ impl ProbeWorkerV2 {
         worker_id: usize,
         output: Chunk,
         events: Sender<ProbeWorkerEvent>,
-        close: Receiver<()>,
-        scan_ready: Receiver<()>,
-    ) -> (Self, ProbeWorkerPorts) {
-        Self::new_with_events(worker_id, output, Events::Direct(events), close, scan_ready)
-    }
-
-    pub(crate) fn new_with_events(
-        worker_id: usize,
-        output: Chunk,
-        events: Events,
         close: Receiver<()>,
         scan_ready: Receiver<()>,
     ) -> (Self, ProbeWorkerPorts) {
@@ -234,7 +222,12 @@ impl ProbeWorkerV2 {
         if let Err(error) = result {
             // A kill must still be delivered as an error. Only executor Close
             // or a dropped consumer can suppress this terminal publication.
-            self.events.error(&self.close, self.worker_id, error);
+            select_biased! {
+                recv(self.close) -> _ => {},
+                send(self.events, ProbeWorkerEvent::Error {
+                    worker_id: self.worker_id, error,
+                }) -> _ => {},
+            }
         }
     }
 
@@ -261,7 +254,8 @@ impl ProbeWorkerV2 {
                     return Err(Stop::Closed);
                 }
                 if !matches!(killed.try_recv(), Err(TryRecvError::Empty)) {
-                    return Err(events::killed(memory));
+                    memory.check()?;
+                    return Err(Stop::Closed);
                 }
                 std::thread::yield_now();
             } else {
@@ -270,7 +264,10 @@ impl ProbeWorkerV2 {
         }
         select_biased! {
             recv(self.close) -> _ => Err(Stop::Closed),
-            recv(killed) -> _ => Err(events::killed(memory)),
+            recv(killed) -> _ => {
+                memory.check()?;
+                Err(Stop::Closed)
+            },
             recv(channel) -> value => Ok(value.ok()),
         }
     }
@@ -281,7 +278,14 @@ impl ProbeWorkerV2 {
         memory: &StatementMemory,
         killed: &Receiver<()>,
     ) -> Result<(), Stop> {
-        self.events.send(event, &self.close, memory, killed)
+        select_biased! {
+            recv(self.close) -> _ => Err(Stop::Closed),
+            recv(killed) -> _ => {
+                memory.check()?;
+                Err(Stop::Closed)
+            },
+            send(self.events, event) -> result => result.map_err(|_| Stop::Closed),
+        }
     }
 
     fn new_result(&self, memory: &StatementMemory, killed: &Receiver<()>) -> Result<Chunk, Stop> {

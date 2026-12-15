@@ -18,7 +18,8 @@ use crate::cluster_auto_id::{
     AutoIdServiceAllocRequest, AutoIdServiceRebaseRequest, AutoIdServiceRpc, AutoIdServiceRpcError,
 };
 use tidb_goruntime::proc::GoBlockOn as _;
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
+use tidb_goruntime::chan as mpsc;
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 use crate::AutoIdCall;
@@ -281,7 +282,7 @@ impl AutoIdServiceRpc for AutoIdClient {
         call: &AutoIdCall,
         request: AutoIdServiceAllocRequest,
     ) -> Result<(i64, i64), Error> {
-        let (reply, receive) = mpsc::channel();
+        let (reply, receive) = mpsc::unbounded();
         self.sender
             .as_ref()
             .ok_or_else(|| Error::Other("AutoID client closed".into()))?
@@ -296,7 +297,7 @@ impl AutoIdServiceRpc for AutoIdClient {
         call: &AutoIdCall,
         request: AutoIdServiceRebaseRequest,
     ) -> Result<(), Error> {
-        let (reply, receive) = mpsc::channel();
+        let (reply, receive) = mpsc::unbounded();
         self.sender
             .as_ref()
             .ok_or_else(|| Error::Other("AutoID client closed".into()))?

@@ -951,8 +951,8 @@ impl TaskManager {
 
 /// Go `TestChannel`: the unbuffered channel the `waitBeforeInsertSubtasks`
 /// failpoint waits on twice. Only used for test.
-pub static TEST_CHANNEL: std::sync::LazyLock<(crossbeam_channel::Sender<()>, crossbeam_channel::Receiver<()>)> =
-    std::sync::LazyLock::new(|| crossbeam_channel::bounded(0));
+pub static TEST_CHANNEL: std::sync::LazyLock<(tidb_goruntime::chan::Sender<()>, tidb_goruntime::chan::Receiver<()>)> =
+    std::sync::LazyLock::new(|| tidb_goruntime::chan::bounded(0));
 
 /// Go's package variable `maxSubtaskBatchSize`, which tests lower.
 /// Go `takeSubtaskBatch` (e04f0af14ed): the leading subtasks whose metas

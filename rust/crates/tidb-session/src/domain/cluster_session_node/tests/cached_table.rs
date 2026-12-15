@@ -153,8 +153,8 @@ fn the_schema_image_gives_a_cached_table_its_lock_meta_session() {
     let cached = Arc::clone(table.cached_table().expect("Go's cachedTable"));
 
     let lease = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let (exit, exit_rx) = std::sync::mpsc::channel();
-    let (wg, wg_rx) = std::sync::mpsc::channel();
+    let (exit, exit_rx) = tidb_goruntime::chan::unbounded();
+    let (wg, wg_rx) = tidb_goruntime::chan::unbounded();
     let keeper = {
         let lease = Arc::clone(&lease);
         std::thread::spawn(move || cached.write_lock_and_keep_alive(&exit_rx, &lease, &wg))
@@ -192,7 +192,7 @@ fn read_until_cached(session: &mut crate::Session, sql: &str, expected: &[Vec<i6
         if session.read_from_table_cache() {
             return;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        tidb_goruntime::proc::sleep(Duration::from_millis(50));
     }
     panic!("{sql} never read the cache");
 }
@@ -303,7 +303,7 @@ fn read_in_txn_until_cached(session: &mut crate::Session, sql: &str, expected: &
         if cached {
             return;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        tidb_goruntime::proc::sleep(Duration::from_millis(50));
     }
     panic!("{sql} never read the cache");
 }

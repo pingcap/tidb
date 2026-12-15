@@ -450,7 +450,7 @@ fn traceevent_response(body: &str) -> axum::response::Response {
             tidb_log::Value::Str(serde_json::to_string(&config).unwrap_or_default()),
         )],
     );
-    let (events_tx, events_rx) = crossbeam_channel::bounded(256);
+    let (events_tx, events_rx) = tidb_goruntime::chan::bounded(256);
     let recorder = match tidb_traceevent::start_http_flight_recorder(events_tx, config) {
         Ok(recorder) => recorder,
         Err(error) => return http_error(400, &format!("validate config failed: {error}")),
@@ -470,7 +470,7 @@ fn traceevent_response(body: &str) -> axum::response::Response {
                         break;
                     }
                 }
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) if !chunks_tx.is_closed() => {}
+                Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) if !chunks_tx.is_closed() => {}
                 Err(_) => break,
             }
         }
@@ -525,7 +525,7 @@ pub(crate) fn ddl_hook_answer(path: &str, request: &str) -> Option<Result<String
                         &format!("[DDL_HOOK] Hang for 0.5 seconds on {} state triggered", job.schema_state),
                         &[],
                     );
-                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(500));
                 }
             });
         }
@@ -800,7 +800,7 @@ fn debug_zip_response(path: &str, request: &str) -> Option<axum::response::Respo
         .ok()
         .filter(|sec| *sec > 0)
         .unwrap_or(10);
-    std::thread::sleep(std::time::Duration::from_secs(sec as u64));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_secs(sec as u64));
     let profile = match pc.stop_cpu_profile() {
         Ok(profile) => profile,
         Err(error) => return Some(serve_error(500, &format!("Could not enable CPU profiling: {error}"))),
@@ -1375,7 +1375,7 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while TRACEEVENT_STREAMING.load(std::sync::atomic::Ordering::SeqCst) {
             assert!(std::time::Instant::now() < deadline, "the stream released its slot");
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(20));
         }
         let bad = traceevent_response("{not json");
         assert_eq!(bad.status(), 400);
@@ -2460,7 +2460,7 @@ mod schema_route_tests {
         tidb_owner::Manager::campaign_owner(&owner, &[]).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !tidb_owner::Manager::is_owner(&owner) && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
         }
         let manager: &dyn tidb_owner::Manager = &owner;
         let one: serde_json::Value =

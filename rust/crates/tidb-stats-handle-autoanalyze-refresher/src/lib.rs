@@ -288,7 +288,7 @@ impl Refresher {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-    use std::sync::mpsc;
+    use tidb_goruntime::chan as mpsc;
     use std::time::Duration;
     use tidb_stats_handle_autoanalyze_priorityqueue::{
         AnalysisJobContext, PriorityQueueSource, QueueInventory, TableLookup,
@@ -394,9 +394,9 @@ mod tests {
         let worker = Worker::new(2);
         assert_eq!(worker.get_max_concurrency(), 2);
         worker.update_concurrency(2);
-        let (started_tx, started_rx) = mpsc::channel();
-        let (release_one_tx, release_one_rx) = mpsc::channel();
-        let (release_two_tx, release_two_rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::unbounded();
+        let (release_one_tx, release_one_rx) = mpsc::unbounded();
+        let (release_two_tx, release_two_rx) = mpsc::unbounded();
         assert!(worker.submit_job(TestJob {
             table_id: 1,
             started: Some(started_tx.clone()),
@@ -449,8 +449,8 @@ mod tests {
     #[test]
     fn source_worker_stop_waits_for_running_job() {
         let worker = Arc::new(Worker::new(1));
-        let (started_tx, started_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::unbounded();
+        let (release_tx, release_rx) = mpsc::unbounded();
         assert!(worker.submit_job(TestJob {
             table_id: 1,
             started: Some(started_tx),
@@ -459,7 +459,7 @@ mod tests {
         }));
         started_rx.recv().unwrap();
         let stopping = Arc::clone(&worker);
-        let (stopped_tx, stopped_rx) = mpsc::channel();
+        let (stopped_tx, stopped_rx) = mpsc::unbounded();
         std::thread::spawn(move || {
             stopping.stop();
             stopped_tx.send(()).unwrap();

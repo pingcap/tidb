@@ -387,3 +387,19 @@ fn test_prepared_multi_delete_privilege_revocation() {
     assert_eq!(rows(&mut admin, "select id from bind_b.t order by id"), [["1"], ["2"]]);
     assert_eq!(error_of(&mut writer, "delete from bind_b.t").0, 3989);
 }
+
+/// Go `TestSchemaReadOnlyTransitions/SequenceMutation`: a sequence's
+/// `nextval` and `setval` recheck its database's latest read-only flag
+/// (`sequenceOperator.checkReadOnly`); `lastval` writes nothing.
+#[test]
+fn test_schema_read_only_transitions_sequence_mutation() {
+    let _fp = enable_read_only_ddl_fp();
+    let mut tk = Session::new();
+    tk.run("create database ro").unwrap();
+    tk.run("create sequence ro.s nocache").unwrap();
+    assert_eq!(rows(&mut tk, "select nextval(ro.s)"), [["1"]]);
+    tk.run("alter database ro read only = 1").unwrap();
+    assert_eq!(error_of(&mut tk, "select nextval(ro.s)").0, 3989);
+    assert_eq!(error_of(&mut tk, "select setval(ro.s, 100)").0, 3989);
+    assert_eq!(rows(&mut tk, "select lastval(ro.s)"), [["1"]]);
+}

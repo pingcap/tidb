@@ -139,7 +139,6 @@ tidb-context = { path = "../tidb-context" }
 rand = "0.10"
 base64.workspace = true
 chrono.workspace = true
-crossbeam-channel = "0.5"
 backtrace = "0.3"
 tidb-failpoint = { path = "../tidb-failpoint" }
 prometheus = { version = "0.14", default-features = false }

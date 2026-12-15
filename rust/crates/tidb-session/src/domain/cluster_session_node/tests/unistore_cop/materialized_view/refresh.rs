@@ -1350,12 +1350,12 @@ fn test_materialized_view_refresh_history() {
                 break first;
             }
             assert!(std::time::Instant::now() < deadline, "no running heartbeat");
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
         };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while heartbeat(&mut tk).is_none_or(|current| current == first) {
             assert!(std::time::Instant::now() < deadline, "the heartbeat never moved");
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
         }
         drop(pause);
         assert_eq!(refresh.join().unwrap(), "OK");
@@ -1828,7 +1828,7 @@ fn test_materialized_view_refresh_complete_out_of_place_cutover_failure() {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while answer(&mut tk, shadow_tables) == "RS:[]" {
             assert!(std::time::Instant::now() < deadline, "the shadow table never appeared");
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
         }
         must_exec_all(&mut super::create::new_mview_test_kit(&stack, 3723), &["create index idx_mv_s_refresh_ddl on mv (s)"]);
         drop(pause);
@@ -1859,7 +1859,7 @@ fn eventually_shadow_table(tk: &mut Session) -> String {
             return first_cell(tk, r"show tables like '\_\_mv\_shadow\_%'");
         }
         assert!(std::time::Instant::now() < deadline, "the shadow table never appeared");
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
     }
 }
 
@@ -2093,7 +2093,7 @@ fn eventually_refresh_running(tk: &mut Session, id: i64) {
     let sql = format!("select count(*) from mysql.tidb_mview_refresh_hist where MVIEW_ID = {id} and REFRESH_STATUS = 'running'");
     while single_value(tk, &sql) != "1" {
         assert!(std::time::Instant::now() < deadline, "the refresh never wrote its running history row");
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
     }
 }
 
@@ -2223,7 +2223,7 @@ fn test_materialized_view_refresh_cancellation() {
         ]);
         let count_after_return = poll_count.load(std::sync::atomic::Ordering::SeqCst);
         assert!(count_after_return > 0);
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(200));
         assert_eq!(poll_count.load(std::sync::atomic::Ordering::SeqCst), count_after_return);
     }
     // t.Run("watcher_stops_before_shadow")

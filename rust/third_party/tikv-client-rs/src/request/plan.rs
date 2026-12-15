@@ -5,12 +5,14 @@ use std::marker::PhantomData;
 use std::ops::ControlFlow;
 use std::sync::atomic::AtomicI64;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::util::monotonic::Instant;
 
 use async_trait::async_trait;
 use futures::prelude::*;
 use tokio::sync::{Mutex, Semaphore};
-use tokio::task::JoinSet;
+use crate::go::GoSet;
 use tokio::time::sleep;
 
 use crate::async_util::Cancellation;
@@ -214,10 +216,13 @@ pub struct Dispatch<Req: KvRequest> {
     pub(crate) snapshot_replica_read_adjuster: Option<ReplicaReadAdjuster>,
     /// Region route retained so a stale read that meets a lock can rebuild a
     /// direct leader request before its next physical send.
-    pub(crate) region_with_leader: Option<RegionWithLeader>,
+    /// Boxed, as is the selector state: filled only once the request is
+    /// routed, they would otherwise be moved through every builder step
+    /// and into the boxed execution future.
+    pub(crate) region_with_leader: Option<Box<RegionWithLeader>>,
     /// Per-request source selector state. This remains internal so public
     /// replica-read configuration stays stable across independent requests.
-    pub(crate) replica_selector_state: ReplicaSelectorState,
+    pub(crate) replica_selector_state: Box<ReplicaSelectorState>,
     pub(crate) store_health: Option<Arc<crate::locate::StoreHealthStatus>>,
     pub(crate) record_client_side_slow_score: bool,
     /// Physical endpoint classification used by transport-side accounting.
@@ -322,7 +327,7 @@ impl<Req: KvRequest> Dispatch<Req> {
         self.replica_read_config = config;
         // client-go creates a new RegionRequestSender for every reconstructed
         // BatchGet request, including a locked-key-only retry.
-        self.replica_selector_state = ReplicaSelectorState::default();
+        *self.replica_selector_state = ReplicaSelectorState::default();
     }
 }
 
@@ -685,9 +690,12 @@ impl<Req: KvRequest> Dispatch<Req> {
             }
             Err(error) => Err(error),
         };
+        // client-go `sendReqToRegion`'s `rpcDuration := time.Since(start)`,
+        // read once for every account of this send.
+        let rpc_duration = started_at.elapsed();
         if let Some(runtime_stats) = &self.region_request_runtime_stats {
             if let Some(command) = CommandType::from_request_label(self.request.label()) {
-                runtime_stats.record_rpc(command, started_at.elapsed());
+                runtime_stats.record_rpc(command, rpc_duration);
             }
             if let Err(error) = &result {
                 let error = request_error_message(Some(error));
@@ -711,9 +719,9 @@ impl<Req: KvRequest> Dispatch<Req> {
         // its traffic, whether or not the send succeeded.
         let exec_details = self.exec_details();
         if let Some(exec_details) = &exec_details {
-            exec_details.add_wait_kv_response(started_at.elapsed());
+            exec_details.add_wait_kv_response(rpc_duration);
         }
-        self.charge_transaction_details(started_at.elapsed(), &result);
+        self.charge_transaction_details(rpc_duration, &result);
         let network_collector = crate::traffic::NetworkCollector {
             stale_read: self.network_stale_read || self.replica_read_config.stale_read,
             access_location: self.resource_control_access_location,
@@ -774,7 +782,7 @@ impl<Req: KvRequest> Dispatch<Req> {
         if crate::trace::is_category_enabled(crate::trace::Category::KvRequest) {
             let mut fields = vec![
                 crate::trace::TraceField::new("cmd", request_command_name(request.label())),
-                crate::trace::TraceField::new("latency", started_at.elapsed()),
+                crate::trace::TraceField::new("latency", rpc_duration),
                 crate::trace::TraceField::new("success", result.is_ok()),
             ];
             if let Err(error) = &result {
@@ -822,7 +830,7 @@ impl<Req: KvRequest> Dispatch<Req> {
         }
         if self.record_client_side_slow_score {
             if let Some(health_status) = &self.store_health {
-                health_status.record_client_side_latency(started_at.elapsed());
+                health_status.record_client_side_latency(rpc_duration);
             }
         }
         let result = stats.done(result);
@@ -866,7 +874,7 @@ fn request_command_name(label: &str) -> String {
 fn request_route_trace_fields<Req: KvRequest>(
     dispatch: &Dispatch<Req>,
 ) -> Vec<crate::trace::TraceField> {
-    let region = dispatch.region_with_leader.as_ref();
+    let region = dispatch.region_with_leader.as_deref();
     let region_id = region.map(RegionWithLeader::ver_id).unwrap_or_default();
     let store_addr = if dispatch.forwarded_host.is_empty() {
         dispatch.target.clone()
@@ -957,14 +965,14 @@ pub(crate) async fn invalidate_connection_for_error<PdC: PdClient>(
 /// Await every task in `join_set`, reassembling the results in spawn order.
 ///
 /// Contract: on any join failure (a panicked or cancelled task) the remaining tasks
-/// are aborted via [`JoinSet::shutdown`] before the error is returned — an error from
+/// are aborted via [`GoSet::shutdown`] before the error is returned — an error from
 /// the surrounding handler therefore means *no further effects from this call*. The
 /// previous `try_join_all`-over-`JoinHandle`s code instead **detached** in-flight
 /// tasks on early return, which let them race on after the caller had already
 /// observed the failure and panicked the runtime's timer driver when a short-lived
 /// runtime shut down underneath them (#534).
 async fn collect_join_set_results<T>(
-    mut join_set: JoinSet<(usize, T)>,
+    mut join_set: GoSet<(usize, T)>,
     task_count: usize,
     _handler_name: &str,
 ) -> Result<Vec<T>>
@@ -977,7 +985,7 @@ where
             Ok((idx, val)) => results[idx] = Some(val),
             Err(e) => {
                 join_set.shutdown().await;
-                return Err(Error::JoinError(e));
+                return Err(e);
             }
         }
     }
@@ -1536,7 +1544,7 @@ where
     // backoff instead of moving them through every layer.
     #[allow(clippy::too_many_arguments)]
     async fn single_plan_handler(
-        pd_client: Arc<PdC>,
+        pd_client: &Arc<PdC>,
         current_plan: &mut P,
         backoff: &mut R,
         permits: Option<&Arc<Semaphore>>,
@@ -1547,7 +1555,7 @@ where
         snapshot_async_batch_get: bool,
         relocated_from: Option<crate::region::RegionVerId>,
     ) -> Result<<Self as Plan>::Result> {
-        let mut shards = current_plan.take_shards(&pd_client).collect::<Vec<_>>().await;
+        let mut shards = current_plan.take_shards(pd_client).collect::<Vec<_>>().await;
         // client-go `doActionOnGroupMutations` on the request's grouping. A
         // region error's `batch.relocate` retries a batch whose first key
         // stays in the same region in place, and otherwise runs the action on
@@ -1657,7 +1665,7 @@ where
         };
         let (forked_backoff, cancel) = backoff.fork();
         let mut forked_backoff = Some(forked_backoff);
-        let mut join_set = JoinSet::new();
+        let mut join_set = GoSet::new();
         for (idx, shard) in shards.into_iter().enumerate() {
             let (shard, region) = shard.expect("all shard lookups were validated before fanout");
             let mut clone = current_plan.clone_then_apply_shard(shard);
@@ -1693,7 +1701,7 @@ where
                     crate::trace::inherit_client_spans(async move {
                         let mut backoff = backoff;
                         let result = Self::traced_single_shard_handler(
-                            pd_client,
+                            &pd_client,
                             &mut clone,
                             region,
                             &mut backoff,
@@ -1718,10 +1726,7 @@ where
         let mut selected_error_is_assertion = false;
         let mut last_forked = None;
         while let Some(joined) = join_set.join_next().await {
-            let (index, (result, forked)) = match joined {
-                Ok(joined) => joined,
-                Err(error) => return Err(error.into()),
-            };
+            let (index, (result, forked)) = joined?;
             if let Some(error) = multi_region_shard_error(&result) {
                 if snapshot_waits_for_all_shards {
                     // client-go's synchronous and callback BatchGet fanout
@@ -1810,7 +1815,7 @@ where
 
     #[allow(clippy::too_many_arguments)]
     async fn traced_single_shard_handler(
-        pd_client: Arc<PdC>,
+        pd_client: &Arc<PdC>,
         plan: &mut P,
         region: RegionWithLeader,
         backoff: &mut R,
@@ -1831,7 +1836,7 @@ where
         let slot = Self::bo_span_slot(backoff, plan).await;
         let batch_region = region.ver_id();
         let shard = Self::single_shard_handler(
-            pd_client.clone(),
+            pd_client,
             plan,
             region,
             backoff,
@@ -1887,7 +1892,7 @@ where
     /// again, and only this cold path pays for the allocation.
     #[allow(clippy::too_many_arguments)]
     fn resplit<'a>(
-        pd_client: Arc<PdC>,
+        pd_client: &'a Arc<PdC>,
         plan: &'a mut P,
         backoff: &'a mut R,
         region_miss: Option<(RetryConfig, String, Error)>,
@@ -1931,14 +1936,16 @@ where
     /// region's selected replica, retrying on this region while the sender
     /// can, until a response or an outcome for the caller.
     async fn single_shard_handler(
-        pd_client: Arc<PdC>,
+        pd_client: &Arc<PdC>,
         plan: &mut P,
         mut region: RegionWithLeader,
         backoff: &mut R,
         permits: Option<&Semaphore>,
     ) -> SendReqOutcome<<Self as Plan>::Result> {
         loop {
-            match Self::send_req_once(&pd_client, plan, region, backoff, permits).await {
+            // Boxed: its state (about 4 KiB) would otherwise be part of, and
+            // copied with, every future that awaits this handler.
+            match Box::pin(Self::send_req_once(pd_client, plan, region, backoff, permits)).await {
                 ControlFlow::Continue(retry_region) => region = retry_region,
                 ControlFlow::Break(outcome) => return outcome,
             }
@@ -1975,7 +1982,6 @@ where
         let replica_selector_state = plan.replica_selector_state();
         let is_read_request = plan.is_read_request();
         let region_store = match pd_client
-            .clone()
             .map_region_to_store_with_replica(
                 region,
                 replica_read_config,
@@ -3055,7 +3061,7 @@ where
             let result = crate::trace::with_bo_span_slot(
                 slot,
                 Self::single_plan_handler(
-                    self.pd_client.clone(),
+                    &self.pd_client,
                     &mut self.inner,
                     &mut self.backoff,
                     None,
@@ -3119,7 +3125,7 @@ where
             stores.retain(|store| store.endpoint_type == crate::store::EndpointType::TiKv);
         }
         let stores_len = stores.len();
-        let mut join_set = JoinSet::new();
+        let mut join_set = GoSet::new();
         for (idx, store) in stores.into_iter().enumerate() {
             let mut clone = self.inner.clone();
             clone.apply_store(&store);
@@ -3236,7 +3242,7 @@ impl<P: Plan + StoreRequest, PdC: PdClient> Plan for BroadcastTiKvStores<P, PdC>
             BROADCAST_MAX_CONCURRENCY.min(stores.len()).max(1),
         ));
         let stores_len = stores.len();
-        let mut join_set = JoinSet::new();
+        let mut join_set = GoSet::new();
         for (idx, store) in stores.into_iter().enumerate() {
             let mut plan = self.inner.clone();
             plan.apply_store(&store);
@@ -3944,7 +3950,6 @@ impl<P: Plan + Shardable, PdC: PdClient> ResolveLock<P, PdC> {
             let ver_id = region.ver_id();
             let store = match self
                 .pd_client
-                .clone()
                 .map_region_to_store_with_replica(
                     region,
                     self.inner.replica_read_config(),
@@ -6912,10 +6917,10 @@ mod test {
     impl Shardable for TwoShardPlan {
         type Shard = ();
 
-        fn shards(
+        fn shards<'a>(
             &self,
-            _: &Arc<impl crate::pd::PdClient>,
-        ) -> BoxStream<'static, crate::Result<(Self::Shard, RegionWithLeader)>> {
+            _: &'a Arc<impl crate::pd::PdClient>,
+        ) -> BoxStream<'a, crate::Result<(Self::Shard, RegionWithLeader)>> {
             Box::pin(stream::iter(vec![
                 Ok(((), MockPdClient::region1())),
                 Ok(((), MockPdClient::region2())),
@@ -6932,10 +6937,10 @@ mod test {
     impl Shardable for CancellationProbePlan {
         type Shard = bool;
 
-        fn shards(
+        fn shards<'a>(
             &self,
-            _: &Arc<impl crate::pd::PdClient>,
-        ) -> BoxStream<'static, crate::Result<(Self::Shard, RegionWithLeader)>> {
+            _: &'a Arc<impl crate::pd::PdClient>,
+        ) -> BoxStream<'a, crate::Result<(Self::Shard, RegionWithLeader)>> {
             Box::pin(stream::iter(vec![
                 Ok((true, MockPdClient::region1())),
                 Ok((false, MockPdClient::region2())),
@@ -6963,10 +6968,10 @@ mod test {
     impl Shardable for ErrPlan {
         type Shard = ();
 
-        fn shards(
+        fn shards<'a>(
             &self,
-            _: &Arc<impl crate::pd::PdClient>,
-        ) -> BoxStream<'static, crate::Result<(Self::Shard, RegionWithLeader)>> {
+            _: &'a Arc<impl crate::pd::PdClient>,
+        ) -> BoxStream<'a, crate::Result<(Self::Shard, RegionWithLeader)>> {
             Box::pin(stream::iter(1..=3).map(|_| Err(Error::Unimplemented))).boxed()
         }
 
@@ -6994,10 +6999,10 @@ mod test {
     impl Shardable for ConfigurableTimeoutPlan {
         type Shard = ();
 
-        fn shards(
+        fn shards<'a>(
             &self,
-            _: &Arc<impl crate::pd::PdClient>,
-        ) -> BoxStream<'static, crate::Result<(Self::Shard, RegionWithLeader)>> {
+            _: &'a Arc<impl crate::pd::PdClient>,
+        ) -> BoxStream<'a, crate::Result<(Self::Shard, RegionWithLeader)>> {
             Box::pin(stream::empty())
         }
 
@@ -7292,10 +7297,10 @@ mod test {
     impl Shardable for RunOnceCountingPlan {
         type Shard = ();
 
-        fn shards(
+        fn shards<'a>(
             &self,
-            _: &Arc<impl crate::pd::PdClient>,
-        ) -> BoxStream<'static, crate::Result<(Self::Shard, RegionWithLeader)>> {
+            _: &'a Arc<impl crate::pd::PdClient>,
+        ) -> BoxStream<'a, crate::Result<(Self::Shard, RegionWithLeader)>> {
             Box::pin(stream::iter(vec![Ok(((), MockPdClient::region1()))]))
         }
 
@@ -7344,10 +7349,10 @@ mod test {
     impl<const N: usize> Shardable for SizedPlan<N> {
         type Shard = ();
 
-        fn shards(
+        fn shards<'a>(
             &self,
-            _: &Arc<impl crate::pd::PdClient>,
-        ) -> BoxStream<'static, crate::Result<(Self::Shard, RegionWithLeader)>> {
+            _: &'a Arc<impl crate::pd::PdClient>,
+        ) -> BoxStream<'a, crate::Result<(Self::Shard, RegionWithLeader)>> {
             Box::pin(stream::iter(vec![Ok(((), MockPdClient::region1()))]))
         }
 
@@ -7422,10 +7427,10 @@ mod test {
     impl Shardable for CloneCountingPlan {
         type Shard = ();
 
-        fn shards(
+        fn shards<'a>(
             &self,
-            _: &Arc<impl crate::pd::PdClient>,
-        ) -> BoxStream<'static, crate::Result<(Self::Shard, RegionWithLeader)>> {
+            _: &'a Arc<impl crate::pd::PdClient>,
+        ) -> BoxStream<'a, crate::Result<(Self::Shard, RegionWithLeader)>> {
             Box::pin(stream::empty()).boxed()
         }
 
@@ -7470,7 +7475,7 @@ mod test {
 
     #[tokio::test]
     async fn test_join_set_results_keep_spawn_order() {
-        let mut join_set = JoinSet::new();
+        let mut join_set = GoSet::new();
         for (idx, delay_ms) in [(0, 30), (1, 10), (2, 20)] {
             join_set.spawn(async move {
                 sleep(Duration::from_millis(delay_ms)).await;

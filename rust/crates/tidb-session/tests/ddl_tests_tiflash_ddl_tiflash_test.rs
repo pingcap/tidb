@@ -101,7 +101,7 @@ fn check_flashback(tk: &mut TestKit, tiflash: &MockTiFlash) {
         let _gc = TempDisableEmulatorGc::new();
         tk.must_exec("drop table if exists ddltiflash");
         tk.must_exec("flashback table ddltiflash");
-        std::thread::sleep(poll_tiflash_interval() * 3);
+        tidb_goruntime::proc::sleep(poll_tiflash_interval() * 3);
         check_table_available(tk, 1, &[]);
 
         let meta = table_meta(tk, "test", "ddltiflash");
@@ -127,20 +127,20 @@ fn test_tiflash_replica_available() {
     tk.must_exec("drop table if exists ddltiflash");
     tk.must_exec("create table ddltiflash(z int)");
     tk.must_exec("alter table ddltiflash set tiflash replica 1");
-    std::thread::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE * 3);
+    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE * 3);
     check_table_available(&tk, 1, &[]);
 
     tk.must_exec("drop table if exists ddltiflash2");
     tk.must_exec("create table ddltiflash2 like ddltiflash");
     tk.must_exec("alter table ddltiflash2 set tiflash replica 1");
-    std::thread::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE * 3);
+    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE * 3);
     check_table_available_with_table_name(&tk, 1, &[], "test", "ddltiflash2");
 
     check_flashback(&mut tk, &tiflash);
     let meta = table_meta(&tk, "test", "ddltiflash");
     assert!(tiflash.get_placement_rule(&make_rule_id(meta.id)).is_some());
     tk.must_exec("alter table ddltiflash set tiflash replica 0");
-    std::thread::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE);
+    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE);
     let meta = table_meta(&tk, "test", "ddltiflash");
     assert!(meta.tiflash_replica.is_none());
     assert!(tiflash.get_placement_rule(&make_rule_id(meta.id)).is_none());
@@ -201,7 +201,7 @@ fn test_tiflash_replica_partition_table_normal() {
     let less_than = "40";
     tk.must_exec(&format!("ALTER TABLE ddltiflash ADD PARTITION (PARTITION pn VALUES LESS THAN ({less_than}))"));
 
-    std::thread::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
+    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
     // Should get schema again
     check_table_available(&tk, 1, &[]);
     check_added_partition_available(&tk, &tiflash, less_than);
@@ -219,7 +219,7 @@ fn test_tiflash_replica_partition_table_block() {
     tk.must_exec("create table ddltiflash(z int) PARTITION BY RANGE(z) (PARTITION p0 VALUES LESS THAN (10),PARTITION p1 VALUES LESS THAN (20), PARTITION p2 VALUES LESS THAN (30))");
     tk.must_exec("alter table ddltiflash set tiflash replica 1");
     // Make sure is available
-    std::thread::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
+    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
     check_table_available(&tk, 1, &[]);
 
     let less_than = "40";
@@ -256,7 +256,7 @@ fn wait_tables_available_with_table_name(tk: &TestKit, count: u64, labels: &[&st
                 .collect();
             panic!("the tables' replicas never became available: {pending:?}");
         }
-        std::thread::sleep(poll_tiflash_interval() / 2);
+        tidb_goruntime::proc::sleep(poll_tiflash_interval() / 2);
     }
     for table in tables {
         check_table_available_with_table_name(tk, count, labels, db, table);
@@ -272,10 +272,10 @@ fn test_tiflash_truncate_partition() {
     tk.must_exec("drop table if exists ddltiflash");
     tk.must_exec("create table ddltiflash(i int not null, s varchar(255)) partition by range (i) (partition p0 values less than (10), partition p1 values less than (20))");
     tk.must_exec("alter table ddltiflash set tiflash replica 1");
-    std::thread::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
+    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
     tk.must_exec("insert into ddltiflash values(1, 'abc'), (11, 'def')");
     tk.must_exec("alter table ddltiflash truncate partition p1");
-    std::thread::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
+    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
     check_table_available_with_table_name(&tk, 1, &[], "test", "ddltiflash");
 }
 
@@ -291,14 +291,14 @@ fn test_tiflash_fail_truncate_partition() {
     tk.must_exec("alter table ddltiflash set tiflash replica 1");
 
     let _fail = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/FailTiFlashTruncatePartition", "return");
-    std::thread::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
+    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
 
     tk.must_exec("insert into ddltiflash values(1, 'abc'), (11, 'def')");
     tk.must_get_err_msg(
         "alter table ddltiflash truncate partition p1",
         "[ddl:-1]DDL job rollback, error msg: enforced error",
     );
-    std::thread::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
+    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
     check_table_available_with_table_name(&tk, 1, &[], "test", "ddltiflash");
 }
 
@@ -311,10 +311,10 @@ fn test_tiflash_drop_partition() {
     tk.must_exec("drop table if exists ddltiflash");
     tk.must_exec("create table ddltiflash(i int not null, s varchar(255)) partition by range (i) (partition p0 values less than (10), partition p1 values less than (20))");
     tk.must_exec("alter table ddltiflash set tiflash replica 1");
-    std::thread::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
+    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
     check_table_available_with_table_name(&tk, 1, &[], "test", "ddltiflash");
     tk.must_exec("alter table ddltiflash drop partition p1");
-    std::thread::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE_PARTITION_TABLE * 5);
+    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE_PARTITION_TABLE * 5);
     check_table_available_with_table_name(&tk, 1, &[], "test", "ddltiflash");
 }
 
@@ -328,19 +328,19 @@ fn test_tiflash_truncate_table() {
     tk.must_exec("create table ddltiflashp(z int not null) partition by range (z) (partition p0 values less than (10), partition p1 values less than (20))");
     tk.must_exec("alter table ddltiflashp set tiflash replica 1");
 
-    std::thread::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
+    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
     // Should get schema right now
     tk.must_exec("truncate table ddltiflashp");
-    std::thread::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
+    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
     check_table_available_with_table_name(&tk, 1, &[], "test", "ddltiflashp");
     tk.must_exec("drop table if exists ddltiflash2");
     tk.must_exec("create table ddltiflash2(z int)");
     tk.must_exec("alter table ddltiflash2 set tiflash replica 1");
-    std::thread::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE);
+    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE);
     // Should get schema right now
 
     tk.must_exec("truncate table ddltiflash2");
-    std::thread::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE);
+    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE);
     check_table_available_with_table_name(&tk, 1, &[], "test", "ddltiflash2");
 }
 
@@ -381,7 +381,7 @@ fn eventually(timeout: Duration, tick: Duration, mut condition: impl FnMut() -> 
         if std::time::Instant::now() >= deadline {
             return false;
         }
-        std::thread::sleep(tick);
+        tidb_goruntime::proc::sleep(tick);
     }
 }
 
@@ -443,7 +443,7 @@ fn test_tiflash_flashback_cluster() {
     let ts = oracle_timestamp(&mut tk);
 
     tk.must_exec("alter table t set tiflash replica 1");
-    std::thread::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE);
+    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE);
     check_table_available_with_table_name(&tk, 1, &[], "test", "t");
 
     let inject_safe_ts = ((ts >> 18) + 10_000) << 18;
@@ -565,7 +565,7 @@ fn test_tiflash_backoff() {
 
     // 1, 1.5, 2.25, 3.375, 5.5625
     // (1), 1, 1, 2, 3, 5
-    std::thread::sleep(poll_tiflash_interval() * 5);
+    tidb_goruntime::proc::sleep(poll_tiflash_interval() * 5);
     assert!(!table_replica_with_table_name(&tk, "test", "ddltiflash").unwrap().available);
 
     tiflash.reset_sync_status(meta.id, true);
@@ -581,7 +581,7 @@ fn test_tiflash_backoff() {
     // reach the progress cache before teardown closes the mock status server.
     tk.session().set_tiflash_poll_for_test(false);
     // A pass already running when the switch flips may still refresh once.
-    std::thread::sleep(poll_tiflash_interval());
+    tidb_goruntime::proc::sleep(poll_tiflash_interval());
     tidb_domain_infosync::info_syncer::update_tiflash_progress_cache(meta.id, 0.0);
     assert!(!ever(poll_tiflash_interval() * 2, poll_tiflash_interval() / 5, || {
         tidb_domain_infosync::info_syncer::get_tiflash_progress_from_cache(meta.id) == Some(1.0)
@@ -601,7 +601,7 @@ fn test_alter_database_basic() {
     tk.must_exec("alter table tiflash_ddl.ddltiflash set tiflash replica 1");
     tk.must_exec("alter database tiflash_ddl set tiflash replica 2");
     tk.check_last_message("In total 2 tables: 2 succeed, 0 failed, 0 skipped");
-    std::thread::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE * 2);
+    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE * 2);
     check_table_available_with_table_name(&tk, 2, &[], "tiflash_ddl", "ddltiflash");
     check_table_available_with_table_name(&tk, 2, &[], "tiflash_ddl", "ddltiflash2");
 
@@ -643,8 +643,8 @@ fn test_alter_database_basic() {
 /// `BatchAddTiFlashSendDone` and waits for it. Whether it timed out, and
 /// the statement's error.
 fn exec_with_timeout(tk: &mut TestKit, to: Duration, sql: &str) -> (bool, Option<tidb_terror::MysqlError>) {
-    std::thread::scope(|scope| {
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
+    tidb_goruntime::thread::scope(|scope| {
+        let (done_tx, done_rx) = tidb_goruntime::chan::unbounded();
         scope.spawn(move || {
             let error = tk.exec(sql).err();
             let _ = done_tx.send(error);
@@ -740,7 +740,7 @@ fn test_tiflash_batch_kill() {
 
     let killer = tk.session().sql_killer();
     let wg = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(100));
+        tidb_goruntime::proc::sleep(Duration::from_millis(100));
         killer.send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
     });
 
@@ -808,7 +808,7 @@ fn test_tiflash_progress() {
     tk.must_exec("drop table tiflash_d.t");
     must_absent(meta.id);
 
-    std::thread::sleep(Duration::from_millis(100));
+    tidb_goruntime::proc::sleep(Duration::from_millis(100));
 }
 
 /// Go `TestTiFlashProgressForPartitionTable`.
@@ -825,7 +825,7 @@ fn test_tiflash_progress_for_partition_table() {
         table_meta(tk, "tiflash_d", "t").partition.as_ref().unwrap().read().definitions.snapshot()[0].id
     };
     let meta = table_meta(&tk, "tiflash_d", "t");
-    std::thread::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE);
+    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE);
     let p0 = first_partition(&tk);
     must_exist(p0);
     delete_tiflash_table_sync_progress(&meta);
@@ -846,7 +846,7 @@ fn test_tiflash_progress_for_partition_table() {
     tk.must_exec("drop table tiflash_d.t");
     must_absent(p0);
 
-    std::thread::sleep(Duration::from_millis(100));
+    tidb_goruntime::proc::sleep(Duration::from_millis(100));
 }
 
 /// Go `TestTiFlashGroupIndexWhenStartup`.
@@ -857,7 +857,7 @@ fn test_tiflash_group_index_when_startup() {
     let timeout = std::time::Instant::now() + Duration::from_secs(10);
     let mut err_msg = "time out";
     while std::time::Instant::now() < timeout {
-        std::thread::sleep(Duration::from_millis(100));
+        tidb_goruntime::proc::sleep(Duration::from_millis(100));
         if tiflash.get_rule_group_index() != 0 {
             err_msg = "invalid group index";
             break;
@@ -879,7 +879,7 @@ fn test_tiflash_failure_progress_after_available() {
     tk.must_exec("drop table if exists ddltiflash");
     tk.must_exec("create table ddltiflash(z int)");
     tk.must_exec("alter table ddltiflash set tiflash replica 1");
-    std::thread::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE * 3);
+    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE * 3);
     check_table_available(&tk, 1, &[]);
 
     let meta = table_meta(&tk, "test", "ddltiflash");
@@ -887,12 +887,12 @@ fn test_tiflash_failure_progress_after_available() {
     let mut poll_tiflash_context = TiFlashManagementContext::new().unwrap();
     poll_tiflash_context.updating_progress_tables.push_back(AvailableTableID { id: meta.id, is_partition: false });
     let schemas = tk.info_schema();
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = tidb_goruntime::chan::unbounded();
     let wg = std::thread::spawn(move || {
         poll_available_table_progress(&schemas, &mut poll_tiflash_context);
         let _ = done_tx.send(());
     });
-    std::thread::sleep(poll_tiflash_interval());
+    tidb_goruntime::proc::sleep(poll_tiflash_interval());
     done_rx.recv_timeout(Duration::from_secs(1)).expect("DDL can't finish");
     wg.join().unwrap();
     tiflash.set_network_error(false);
@@ -907,17 +907,17 @@ fn test_tiflash_progress_after_available() {
     tk.must_exec("drop table if exists ddltiflash");
     tk.must_exec("create table ddltiflash(z int)");
     tk.must_exec("alter table ddltiflash set tiflash replica 1");
-    std::thread::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE * 3);
+    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE * 3);
     check_table_available(&tk, 1, &[]);
 
     let meta = table_meta(&tk, "test", "ddltiflash");
     // after available, progress should can be updated.
     tiflash.reset_sync_status(meta.id, false);
-    std::thread::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE * 3);
+    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE * 3);
     assert_eq!(tidb_domain_infosync::info_syncer::get_tiflash_progress_from_cache(meta.id), Some(0.0));
 
     tiflash.reset_sync_status(meta.id, true);
-    std::thread::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE * 3);
+    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE * 3);
     assert_eq!(tidb_domain_infosync::info_syncer::get_tiflash_progress_from_cache(meta.id), Some(1.0));
 }
 
@@ -930,18 +930,18 @@ fn test_tiflash_progress_after_available_for_partition_table() {
     tk.must_exec("drop table if exists ddltiflash");
     tk.must_exec("create table ddltiflash(z int) PARTITION BY RANGE(z) (PARTITION p0 VALUES LESS THAN (10))");
     tk.must_exec("alter table ddltiflash set tiflash replica 1");
-    std::thread::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE * 3);
+    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE * 3);
     check_table_available(&tk, 1, &[]);
 
     let meta = table_meta(&tk, "test", "ddltiflash");
     let p0 = meta.partition.as_ref().unwrap().read().definitions.snapshot()[0].id;
     // after available, progress should can be updated.
     tiflash.reset_sync_status(p0, false);
-    std::thread::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE * 3);
+    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE * 3);
     assert_eq!(tidb_domain_infosync::info_syncer::get_tiflash_progress_from_cache(p0), Some(0.0));
 
     tiflash.reset_sync_status(p0, true);
-    std::thread::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE * 3);
+    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE * 3);
     assert_eq!(tidb_domain_infosync::info_syncer::get_tiflash_progress_from_cache(p0), Some(1.0));
 }
 
@@ -978,7 +978,7 @@ fn test_tiflash_progress_available_list() {
         tk.must_exec(&format!("create table {name}(z int)"));
         tk.must_exec(&format!("alter table {name} set tiflash replica 1"));
     }
-    std::thread::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE * 3);
+    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE * 3);
     for name in &table_names {
         check_table_available_with_table_name(&tk, 1, &[], "test", name);
     }
@@ -993,7 +993,7 @@ fn test_tiflash_progress_available_list() {
         "return(2)",
     );
 
-    std::thread::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE);
+    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE);
     let updated = || {
         ids.iter()
             .filter(|id| {
@@ -1008,7 +1008,7 @@ fn test_tiflash_progress_available_list() {
     assert_ne!(updated_table_count, table_count);
     assert_ne!(updated_table_count, 0);
     for _ in 0..table_count {
-        std::thread::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE);
+        tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE);
     }
     // All table have updated progress
     assert_eq!(updated(), table_count);
@@ -1023,7 +1023,7 @@ fn test_tiflash_available_after_reset_replica() {
     tk.must_exec("drop table if exists ddltiflash");
     tk.must_exec("create table ddltiflash(z int)");
     tk.must_exec("alter table ddltiflash set tiflash replica 1");
-    std::thread::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE * 3);
+    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE * 3);
     check_table_available(&tk, 1, &[]);
 
     let _store_count = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/infoschema/mockTiFlashStoreCount", "return(true)");
@@ -1071,7 +1071,7 @@ fn test_tiflash_available_after_add_partition() {
     tk.must_exec("drop table if exists ddltiflash");
     tk.must_exec("create table ddltiflash(z int) PARTITION BY RANGE(z) (PARTITION p0 VALUES LESS THAN (10))");
     tk.must_exec("alter table ddltiflash set tiflash replica 1");
-    std::thread::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE * 3);
+    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE * 3);
     check_table_available(&tk, 1, &[]);
 
     // still available after adding partition.
@@ -1082,7 +1082,7 @@ fn test_tiflash_available_after_add_partition() {
         "return(false)",
     );
     tk.must_exec("ALTER TABLE ddltiflash ADD PARTITION (PARTITION pn VALUES LESS THAN (20))");
-    std::thread::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE * 3);
+    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE * 3);
     check_table_available(&tk, 1, &[]);
     let meta = table_meta(&tk, "test", "ddltiflash");
     let partition = meta.partition.as_ref().expect("a partitioned table").read().clone();
@@ -1101,6 +1101,6 @@ fn test_tiflash_available_after_down_one_store() {
     let _infosync_down = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/domain/infosync/OneTiFlashStoreDown", "return");
 
     tk.must_exec("alter table ddltiflash set tiflash replica 1");
-    std::thread::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE * 3);
+    tidb_goruntime::proc::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE * 3);
     check_table_available(&tk, 1, &[]);
 }

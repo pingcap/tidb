@@ -18,7 +18,7 @@
 
 use std::time::Duration;
 
-use crossbeam_channel::Receiver;
+use tidb_goruntime::chan::Receiver;
 use tidb_timer::go_time::{GoTime, SECOND};
 
 use crate::test_helpers_test::{eventually, serial, TEST_EVENTUALLY_TICK, TEST_EVENTUALLY_WAIT};
@@ -82,7 +82,7 @@ fn test_time_proxy_mock_module_after_and_sleep() {
 
     module.set(start.clone());
     module.set_auto_advance_on_sleep(false);
-    let (done_tx, done) = crossbeam_channel::bounded::<()>(1);
+    let (done_tx, done) = tidb_goruntime::chan::bounded::<()>(1);
     let sleeper = std::thread::spawn(move || {
         mvs_sleep(4 * SECOND);
         let _ = done_tx.send(());

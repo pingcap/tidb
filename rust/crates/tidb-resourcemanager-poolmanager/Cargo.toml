@@ -16,7 +16,6 @@ workspace = true
 
 [dependencies]
 tidb-goruntime = { path = "../tidb-goruntime" }
-crossbeam-channel = "0.5"
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc" }

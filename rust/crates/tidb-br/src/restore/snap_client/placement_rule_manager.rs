@@ -226,9 +226,9 @@ impl OnlinePlacementRuleManager {
         } else {
             Duration::from_secs(10)
         };
-        let ticker = crossbeam_channel::tick(interval);
+        let ticker = tidb_goruntime::chan::tick(interval);
         loop {
-            crossbeam_channel::select! {
+            tidb_goruntime::select! {
                 recv(ticker) -> _ => {
                     let (ok, progress) = self.check_regions(ctx)?;
                     if ok {

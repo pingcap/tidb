@@ -125,7 +125,7 @@ impl CampaignStop {
 struct MockCampaign {
     stop: Arc<CampaignStop>,
     /// Go `resignDone`, unbuffered: a resign waits for the loop's next tick.
-    resign: std::sync::mpsc::SyncSender<()>,
+    resign: tidb_goruntime::chan::Sender<()>,
     worker: JoinHandle<()>,
 }
 
@@ -212,7 +212,7 @@ impl Manager for MockManager {
             return Ok(());
         }
         let stop = Arc::new(CampaignStop::default());
-        let (resign, resign_done) = std::sync::mpsc::sync_channel(0);
+        let (resign, resign_done) = tidb_goruntime::chan::bounded(0);
         let worker_stop = Arc::clone(&stop);
         let manager = self.clone();
         let worker = std::thread::Builder::new()
@@ -310,13 +310,13 @@ mod tests {
         manager.campaign_owner(&[]).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !manager.is_owner() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
+            tidb_goruntime::proc::sleep(Duration::from_millis(5));
         }
         assert!(manager.is_owner());
         manager.resign_owner(&Context::background()).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_millis(100);
         while manager.is_owner() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
+            tidb_goruntime::proc::sleep(Duration::from_millis(5));
         }
         assert!(!manager.is_owner(), "still the owner after the resign returned");
         manager.close();

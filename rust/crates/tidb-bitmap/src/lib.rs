@@ -202,7 +202,7 @@ mod tests {
     #![allow(non_snake_case)]
 
     use super::ConcurrentBitmap;
-    use crossbeam_channel::bounded;
+    use tidb_goruntime::chan::bounded;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::thread;

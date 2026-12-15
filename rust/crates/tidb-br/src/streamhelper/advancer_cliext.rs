@@ -92,7 +92,7 @@ pub trait StreamMeta: Send + Sync {
     ///
     /// # Errors
     /// The initial read error.
-    fn begin(&self, ctx: &Context, ch: crossbeam_channel::Sender<TaskEvent>) -> Result<()>;
+    fn begin(&self, ctx: &Context, ch: tidb_goruntime::chan::Sender<TaskEvent>) -> Result<()>;
     /// Go `UploadV3GlobalCheckpointForTask`.
     ///
     /// # Errors
@@ -237,9 +237,9 @@ impl AdvancerExt {
     /// Go `startListen`: the task and pause watches from `rev`, until `ctx`
     /// is done or a watch fails; the failure (or `ctx`'s error) is the last
     /// event.
-    fn start_listen(&self, ctx: &Context, rev: i64, ch: crossbeam_channel::Sender<TaskEvent>) -> Result<()> {
+    fn start_listen(&self, ctx: &Context, rev: i64, ch: tidb_goruntime::chan::Sender<TaskEvent>) -> Result<()> {
         let stopped = Arc::new(AtomicBool::new(false));
-        let handler = |ext: Self, ch: crossbeam_channel::Sender<TaskEvent>, stopped: Arc<AtomicBool>| {
+        let handler = |ext: Self, ch: tidb_goruntime::chan::Sender<TaskEvent>, stopped: Arc<AtomicBool>| {
             move |resp: &tidb_pd_client::WatchResponse| {
                 if stopped.load(Ordering::SeqCst) {
                     return;
@@ -314,7 +314,7 @@ impl AdvancerExt {
     ///
     /// # Errors
     /// The initial read or the watch creation failed.
-    pub fn begin(&self, ctx: &Context, ch: crossbeam_channel::Sender<TaskEvent>) -> Result<()> {
+    pub fn begin(&self, ctx: &Context, ch: tidb_goruntime::chan::Sender<TaskEvent>) -> Result<()> {
         let (initial, rev) = self.get_full_tasks_as_event()?;
         for task in initial {
             let _ = ch.send(task);

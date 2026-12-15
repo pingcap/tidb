@@ -55,7 +55,7 @@ fn http_batch(
                     streams.push((stream, request));
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(2))
+                    tidb_goruntime::proc::sleep(Duration::from_millis(2))
                 }
                 Err(error) => panic!("{error}"),
             }

@@ -1455,7 +1455,7 @@ fn test_task_executor_run_drain() {
         let e = new_task_executor_run_env();
         set(&SUBTASK_CHECK_INTERVAL, Duration::from_secs(10));
         set(&MAX_SUBTASK_CHECK_INTERVAL, Duration::from_secs(10));
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (entered_tx, entered_rx) = tidb_goruntime::chan::unbounded::<()>();
         let entered_tx = tidb_goruntime::sync::Mutex::new(Some(entered_tx));
         let _backoff = tidb_failpoint::enable_call_for_test(
             "github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/beforeRunBackoff",
@@ -1471,7 +1471,7 @@ fn test_task_executor_run_drain() {
             |_| StorageResult::Ok(Vec::<Subtask>::new()),
         );
         let task_executor = Arc::clone(&e.task_executor);
-        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = tidb_goruntime::chan::unbounded::<()>();
         let runner = std::thread::spawn(move || {
             task_executor.run();
             let _ = done_tx.send(());

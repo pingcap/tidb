@@ -137,12 +137,12 @@ fn delivery_panic_cancels_open_query_source() {
     }
 
     let (ctx, cancel) = Context::with_cancel(&Context::background());
-    let (input, rows) = crossbeam_channel::bounded(1);
+    let (input, rows) = tidb_goruntime::chan::bounded(1);
     input.send(QueryChunk {
         rows: vec![vec![Datum::Int(1), Datum::Int(2), Datum::Int(3)]],
         row_id_offset: 0,
     }).unwrap();
-    let (finished, result) = crossbeam_channel::bounded(1);
+    let (finished, result) = tidb_goruntime::chan::bounded(1);
     let processor = std::thread::spawn(move || {
         let capture = include_str!("../testdata/import_into_chunk_go.jsonl");
         let rec: Value = serde_json::from_str(capture.lines().next().unwrap()).unwrap();
@@ -294,7 +294,7 @@ fn import_selected_rows_writes_the_rows_kvs() {
     let ctrl = LoadDataController::new(plan, table, args).unwrap();
     let client = std::sync::Arc::new(RecordingImportClient::default());
     let ti = super::table_import::TableImporter::new(ctrl, "select-test", client.clone(), Vec::new()).unwrap();
-    let (tx, rx) = crossbeam_channel::unbounded();
+    let (tx, rx) = tidb_goruntime::chan::unbounded();
     let rows = |r: &[[i64; 3]]| r.iter().map(|row| row.iter().map(|v| Datum::Int(*v)).collect()).collect();
     tx.send(super::chunk_process::QueryChunk { rows: rows(&[[1, 2, 3], [4, 5, 6]]), row_id_offset: 0 }).unwrap();
     tx.send(super::chunk_process::QueryChunk { rows: rows(&[[7, 8, 9]]), row_id_offset: 2 }).unwrap();
@@ -335,7 +335,7 @@ fn mock_import_from_select_err_fails_before_the_data_engine_import() {
     let ctrl = LoadDataController::new(plan, table, args).unwrap();
     let client = std::sync::Arc::new(RecordingImportClient::default());
     let ti = super::table_import::TableImporter::new(ctrl, "select-err-test", client.clone(), Vec::new()).unwrap();
-    let (tx, rx) = crossbeam_channel::unbounded();
+    let (tx, rx) = tidb_goruntime::chan::unbounded();
     tx.send(super::chunk_process::QueryChunk { rows: vec![vec![Datum::Int(1), Datum::Int(2), Datum::Int(3)]], row_id_offset: 0 })
         .unwrap();
     drop(tx);

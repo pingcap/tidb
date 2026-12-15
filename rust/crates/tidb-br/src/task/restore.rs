@@ -2166,7 +2166,7 @@ fn run_snapshot_restore_inner(
             );
         } else {
             while std::path::Path::new(&file).exists() {
-                std::thread::sleep(Duration::from_millis(300));
+                tidb_goruntime::proc::sleep(Duration::from_millis(300));
             }
         }
     }

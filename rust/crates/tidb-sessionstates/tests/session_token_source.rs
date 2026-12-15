@@ -378,12 +378,12 @@ fn load_and_read_concurrently() {
     set_cert_path(cert_path.to_str().unwrap());
 
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         // the writer
         scope.spawn(|| {
             while std::time::Instant::now() < deadline {
                 create_rsa_cert(&cert_path, &key_path);
-                std::thread::sleep(Duration::from_secs(1));
+                tidb_goruntime::proc::sleep(Duration::from_secs(1));
             }
         });
         // the loader
@@ -391,7 +391,7 @@ fn load_and_read_concurrently() {
             scope.spawn(|| {
                 while std::time::Instant::now() < deadline {
                     reload_signing_cert();
-                    std::thread::sleep(Duration::from_millis(500));
+                    tidb_goruntime::proc::sleep(Duration::from_millis(500));
                 }
             });
         }
@@ -401,9 +401,9 @@ fn load_and_read_concurrently() {
                 let username = format!("test_user_{id}");
                 while std::time::Instant::now() < deadline {
                     let (_, token_bytes) = create_new_token(&username);
-                    std::thread::sleep(Duration::from_millis(10));
+                    tidb_goruntime::proc::sleep(Duration::from_millis(10));
                     validate_session_token(&token_bytes, &username, "%").unwrap();
-                    std::thread::sleep(Duration::from_millis(10));
+                    tidb_goruntime::proc::sleep(Duration::from_millis(10));
                 }
             });
         }

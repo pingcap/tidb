@@ -710,6 +710,10 @@ impl ServiceDiscovery for FixedDiscovery {
         Ok(self.channel.clone())
     }
     fn remove_client_conn(&self, _url: &str) {}
+    async fn new_grpc_conn(&self, url: &str) -> Option<crate::Result<Channel>> {
+        let endpoint = tonic::transport::Endpoint::from_shared(url.to_owned()).unwrap();
+        Some(Ok(crate::pd::service_discovery::lazy_channel(endpoint, &crate::pd::opt::Options::new())))
+    }
     fn schedule_check_member_changed(&self) {
         self.schedules.fetch_add(1, Ordering::SeqCst);
     }
@@ -4304,4 +4308,174 @@ async fn router_client_follows_the_enable_router_client_option() {
     assert!(crate::logutil::test_capture::any(
         |l| l == "INFO [pd] exit router client initializer"
     ));
+}
+
+/// A thread with its own reactor (`connection_thread::set_local_reactor`)
+/// takes timestamps from a TSO stream of its own, homed on that reactor,
+/// instead of handing each request to the shared dispatcher's thread.
+/// (Installs the process-wide reactor hook: nextest runs it alone.)
+#[test]
+fn a_thread_with_a_reactor_takes_timestamps_from_its_own_stream() {
+    // The reactor is this test thread's, as an embedder's is its worker
+    // thread's: other threads have none.
+    static LOCAL: std::sync::OnceLock<(std::thread::ThreadId, tokio::runtime::Handle)> = std::sync::OnceLock::new();
+    let local = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let _ = LOCAL.set((std::thread::current().id(), local.handle().clone()));
+    crate::store::connection_thread::set_local_reactor(|| {
+        LOCAL.get().filter(|(thread, _)| *thread == std::thread::current().id()).map(|(_, handle)| handle.clone())
+    });
+    let server_runtime = tokio::runtime::Runtime::new().unwrap();
+    let server = server_runtime.block_on(Server::start(Reply::Timestamp));
+    let routes = || {
+        server.service.wire_routes.lock().unwrap().iter().filter(|(route, _, _)| route == "/pdpb.PD/Tso").count()
+    };
+    let shared = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    let setup = Arc::clone(&shared);
+    let endpoint_url = server.service.endpoint.clone();
+    let cli = std::thread::spawn(move || setup.block_on(async move {
+        let options = crate::pd::opt::Options::new();
+        let endpoint = tonic::transport::Endpoint::from_shared(endpoint_url.clone()).unwrap();
+        let discovery = Arc::new(FixedDiscovery {
+            url: endpoint_url.clone(),
+            channel: crate::pd::service_discovery::lazy_channel(endpoint, &options),
+            schedules: AtomicUsize::new(0),
+        });
+        let cli = Cli::new(&Cancellation::default(), Arc::new(options), Duration::from_secs(5), discovery, StreamBuilderFactory::Pd);
+        cli.update_tso_leader_url(&endpoint_url);
+        cli.setup().await;
+        // The dispatcher's stream is up before the thread asks.
+        cli.get_timestamp().await.unwrap();
+        cli
+    }))
+    .join()
+    .unwrap();
+    let shared_streams = routes();
+    let timestamps = local.block_on(async {
+        let mut timestamps = Vec::new();
+        for _ in 0..5 {
+            let ts = tokio::time::timeout(Duration::from_secs(5), cli.get_timestamp()).await.unwrap().unwrap();
+            timestamps.push((ts.physical, ts.logical));
+        }
+        timestamps
+    });
+    assert!(timestamps.windows(2).all(|pair| pair[0] < pair[1]), "{timestamps:?}");
+    assert_eq!(routes(), shared_streams + 1, "the thread opened one stream of its own");
+    assert!(super::local::has_stream_for_test(), "the thread keeps its stream");
+    super::local::drop_stream_for_test();
+    shared.block_on(cli.close());
+    drop(server);
+}
+
+/// The router client's goroutines (its connection daemon and dispatcher,
+/// and pd-client's router client initializer) are pd-client goroutines too:
+/// with a home they outlive the runtime that connected the client, and a
+/// region lookup still takes the `QueryRegion` stream. (Installs the
+/// process-wide home: nextest runs it alone.)
+#[test]
+fn router_client_goroutines_run_on_the_pd_home() {
+    static HOME: std::sync::OnceLock<tokio::runtime::Handle> = std::sync::OnceLock::new();
+    let home = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let _ = HOME.set(home.handle().clone());
+    std::thread::spawn(move || home.block_on(std::future::pending::<()>()));
+    crate::pd::home::set_home(|job| drop(HOME.get().unwrap().spawn(job)));
+    let server_runtime = tokio::runtime::Runtime::new().unwrap();
+    let server = server_runtime.block_on(Server::start(Reply::Timestamp));
+    server.service.region_id.store(77, Ordering::SeqCst);
+    let routes = |path: &str| {
+        server
+            .service
+            .wire_routes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(route, _, _)| route == path)
+            .count()
+    };
+    let setup = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let client = setup.block_on(async {
+        let client = Arc::new(
+            RetryClient::connect_with_options(
+                &[server.service.endpoint.clone()],
+                Arc::new(SecurityManager::default()),
+                {
+                    let mut options = crate::pd::opt::Options::new();
+                    options.timeout = Duration::from_secs(3);
+                    options
+                },
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        client.clone().get_region_for_cache(b"k".to_vec(), false, false).await.unwrap();
+        client
+    });
+    assert_eq!(routes("/pdpb.PD/QueryRegion"), 1);
+    drop(setup);
+    let caller = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    caller.block_on(async {
+        let region = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.clone().get_region_for_cache(b"k".to_vec(), false, false),
+        )
+        .await
+        .expect("the router client outlives the runtime that connected it")
+        .unwrap();
+        assert_eq!(region.region.id, 77);
+    });
+    // Answered on the stream the first lookup opened, not by a unary GetRegion.
+    assert_eq!(routes("/pdpb.PD/QueryRegion"), 1);
+    assert_eq!(routes("/pdpb.PD/GetRegion"), 0);
+    drop(server);
+}
+
+/// pd-client's goroutines (the TSO dispatcher, its deadline watcher, its
+/// streams' receive loops, the gRPC connection) belong to the client, not to the caller that set it
+/// up. With a home ([`crate::pd::home`]) they run there: a TSO client and a
+/// PD channel made on a runtime that has since shut down keep serving
+/// timestamps. (Installs the process-wide home: nextest runs it alone.)
+#[test]
+fn tso_client_goroutines_run_on_the_pd_home() {
+    static HOME: std::sync::OnceLock<tokio::runtime::Handle> = std::sync::OnceLock::new();
+    let home = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let _ = HOME.set(home.handle().clone());
+    std::thread::spawn(move || home.block_on(std::future::pending::<()>()));
+    crate::pd::home::set_home(|job| drop(HOME.get().unwrap().spawn(job)));
+    let server_runtime = tokio::runtime::Runtime::new().unwrap();
+    let server = server_runtime.block_on(Server::start(Reply::Timestamp));
+    let options = crate::pd::opt::Options::new();
+    let setup = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let cli = setup.block_on(async {
+        let endpoint = tonic::transport::Endpoint::from_shared(server.service.endpoint.clone()).unwrap();
+        let discovery = Arc::new(FixedDiscovery {
+            url: server.service.endpoint.clone(),
+            channel: crate::pd::service_discovery::lazy_channel(endpoint, &options),
+            schedules: AtomicUsize::new(0),
+        });
+        let cli = Cli::new(
+            &Cancellation::default(),
+            Arc::new(options),
+            Duration::from_secs(5),
+            discovery,
+            StreamBuilderFactory::Pd,
+        );
+        cli.update_tso_leader_url(&server.service.endpoint);
+        cli.setup().await;
+        cli.get_timestamp().await.unwrap();
+        cli
+    });
+    drop(setup);
+    let caller = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    caller.block_on(async {
+        // More batches than the deadline watcher's queue holds: each batch
+        // waits for a slot, which only a live watcher frees.
+        for _ in 0..3 * super::dispatcher::TOKEN_CH_CAPACITY {
+            tokio::time::timeout(Duration::from_secs(5), cli.get_timestamp())
+                .await
+                .expect("the TSO client outlives the runtime that set it up")
+                .unwrap();
+        }
+        cli.close().await;
+    });
+    drop(server);
 }

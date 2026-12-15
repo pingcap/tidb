@@ -15,7 +15,8 @@
 //! Node-owned global bindings. Storage reload, owner GC and usage writes
 //! share one live cache and independent internal sessions.
 
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
+use tidb_goruntime::chan as mpsc;
 use tidb_goruntime::sync::{Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -194,7 +195,7 @@ impl BindingReloader {
         intervals: [Duration; 3],
         next_usage: impl Fn() -> Duration + Send + 'static,
     ) -> Result<Self, String> {
-        let (stop, stopped) = mpsc::channel();
+        let (stop, stopped) = mpsc::unbounded();
         let cleanup = Arc::clone(&target);
         let worker = tidb_worker_stack::sql_worker_thread("tidb-binding-maintenance")
             .spawn(move || {
@@ -388,7 +389,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while target.usage.load(Ordering::SeqCst) < 2 {
             assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(1));
+            tidb_goruntime::proc::sleep(Duration::from_millis(1));
         }
         drop(worker);
         assert!(target.closed.load(Ordering::SeqCst));
@@ -398,7 +399,7 @@ mod tests {
             target.usage.load(Ordering::SeqCst),
         ];
         assert!(counts.iter().all(|count| *count >= 2));
-        std::thread::sleep(Duration::from_millis(20));
+        tidb_goruntime::proc::sleep(Duration::from_millis(20));
         assert_eq!(
             counts,
             [

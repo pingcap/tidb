@@ -387,11 +387,11 @@ impl Backend {
             }
         };
         add_table_split_range();
-        let (cancel, cancelled) = crossbeam_channel::bounded::<()>(0);
+        let (cancel, cancelled) = tidb_goruntime::chan::bounded::<()>(0);
         let refresher = std::thread::spawn(move || loop {
-            crossbeam_channel::select! {
+            tidb_goruntime::select! {
                 recv(cancelled) -> _ => return,
-                recv(crossbeam_channel::after(std::time::Duration::from_secs(TTL_SECOND) / 5)) -> _ => add_table_split_range(),
+                recv(tidb_goruntime::chan::after(std::time::Duration::from_secs(TTL_SECOND) / 5)) -> _ => add_table_split_range(),
             }
         });
         ForceTableSplitRange {
@@ -1085,7 +1085,7 @@ struct ForceTableSplitRange<'a> {
     backend: &'a Backend,
     store_ids: Vec<(u64, String)>,
     remove: sst::RemovePartitionRangeRequest,
-    cancel: Option<crossbeam_channel::Sender<()>>,
+    cancel: Option<tidb_goruntime::chan::Sender<()>>,
     refresher: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -1108,7 +1108,7 @@ impl Drop for ForceTableSplitRange<'_> {
 /// The add/remove loops of Go `forceTableSplitRange`: one call per store,
 /// logging which stores succeeded and the first error.
 fn call_on_stores(stores: &[(u64, String)], message: &str, call: impl Fn(u64) -> Result<()> + Sync) {
-    let results: Vec<(String, Result<()>)> = std::thread::scope(|scope| {
+    let results: Vec<(String, Result<()>)> = tidb_goruntime::thread::scope(|scope| {
         let handles: Vec<_> = stores
             .iter()
             .map(|(id, addr)| (addr.clone(), scope.spawn(|| call(*id))))

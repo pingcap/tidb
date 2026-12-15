@@ -16,7 +16,7 @@
 //! package and the owner-side scheduler.
 
 use std::collections::HashSet;
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use tidb_goruntime::chan::{Receiver, RecvTimeoutError};
 use tidb_goruntime::sync::RwLock;
 use std::time::Duration;
 

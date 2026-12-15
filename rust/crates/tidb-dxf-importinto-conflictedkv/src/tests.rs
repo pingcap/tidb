@@ -214,7 +214,7 @@ impl TrafficRecorder for Traffic {
 }
 
 fn receiver(pairs: Vec<KVPair>) -> PairReceiver {
-    let (tx, rx) = crossbeam_channel::bounded(pairs.len());
+    let (tx, rx) = tidb_goruntime::chan::bounded(pairs.len());
     for p in pairs {
         tx.send(p).unwrap();
     }

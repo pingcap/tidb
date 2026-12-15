@@ -4,7 +4,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::Stream;
@@ -1549,10 +1549,7 @@ impl StoreMetrics {
 struct ConnectionInfo {
     address: String,
     version: u64,
-    closed: AtomicBool,
-    /// A private transport follows its store's invalidation. Its own idle
-    /// timeout must never close the store or another worker's transport.
-    parent: Option<Arc<ConnectionInfo>>,
+    closed: Arc<AtomicBool>,
     /// client-go `connPool.isIdle`: the batch loop found no request for its
     /// idle timeout and retired the pool; the next lookup recycles it.
     idle: AtomicBool,
@@ -1735,6 +1732,21 @@ impl KvRpcClient {
         if let Some(dispatcher) = BatchCommandsDispatcher::from_config(self.clone(), config) {
             let dispatcher = Arc::new(dispatcher);
             self.batch_worker = Some(Arc::new(dispatcher.spawn_worker(config)));
+        }
+        self
+    }
+
+    /// [`Self::with_batch_worker`] whose send loop is a goroutine on the
+    /// caller's thread ([`BatchCommandsDispatcher::spawn_local_worker`]),
+    /// taking from `queue` (a store's queue its homes share) or its own.
+    pub(crate) fn with_local_batch_worker(
+        mut self,
+        config: &crate::config::TiKvClient,
+        queue: Option<crate::store::batch::BatchQueue>,
+    ) -> Self {
+        if let Some(dispatcher) = BatchCommandsDispatcher::from_config(self.clone(), config) {
+            let dispatcher = Arc::new(dispatcher);
+            self.batch_worker = Some(Arc::new(dispatcher.spawn_local_worker(config, queue)));
         }
         self
     }
@@ -2002,7 +2014,7 @@ impl KvRpcClient {
         request: &crate::proto::debugpb::GetRegionPropertiesRequest,
         timeout: Option<Duration>,
         store_metrics: Arc<StoreMetrics>,
-        started_at: Instant,
+        started_at: crate::util::monotonic::Instant,
     ) -> Result<Box<dyn Any>> {
         let index = self.next_client_index();
         self.observe_transient_failure_before_send(index, request);
@@ -2056,7 +2068,7 @@ impl KvRpcClient {
         timeout: Option<Duration>,
         forwarded_host: &str,
         store_metrics: Arc<StoreMetrics>,
-        started_at: Instant,
+        started_at: crate::util::monotonic::Instant,
     ) -> Result<Box<dyn Any>> {
         let index = self.next_client_index();
         let timeout = timeout.unwrap_or(self.timeout);
@@ -2098,16 +2110,14 @@ impl KvRpcClient {
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
         if let Some(connection) = self.connection.load().as_deref() {
-            if connection.closed.load(Ordering::Acquire)
-                || connection.parent.as_ref().is_some_and(|owner| owner.closed.load(Ordering::Acquire))
-            {
+            if connection.closed.load(Ordering::Acquire) {
                 return Err(self.wrap_connection_error(crate::Error::GrpcAPI(
                     tonic::Status::unavailable("TiKV connection pool is closed"),
                 )));
             }
         }
         let store_metrics = self.store_metrics(request);
-        let started_at = Instant::now();
+        let started_at = crate::util::monotonic::Instant::now();
         if let Some(debug_req) = request
             .as_any()
             .downcast_ref::<crate::proto::debugpb::GetRegionPropertiesRequest>()
@@ -2137,11 +2147,14 @@ impl KvRpcClient {
         });
         if let Some((worker, submit_result)) = batch_submit {
             let timeout = timeout.unwrap_or(self.timeout);
-            let deadline = tokio::time::Instant::now() + timeout;
+            // client-go `sendBatchRequest`'s `time.NewTimer(timeout)`: a Go
+            // timer, not the runtime's wheel (see `go::timer`).
+            let deadline = started_at + timeout;
             let mut submission = match submit_result {
                 Ok(submission) => submission,
                 Err((entry, submission)) => {
-                    match Box::pin(worker.submit_entry_until(entry, submission, deadline)).await {
+                    let wait_until = tokio::time::Instant::now() + deadline.saturating_duration_since(crate::util::monotonic::Instant::now());
+                    match Box::pin(worker.submit_entry_until(entry, submission, wait_until)).await {
                         Ok(submission) => submission,
                         Err(error) => {
                             store_metrics
@@ -2152,16 +2165,16 @@ impl KvRpcClient {
                     }
                 }
             };
-            let response = match tokio::time::timeout_at(deadline, submission.recv()).await {
-                Err(_) => {
+            let response = match crate::go::timer::timeout_at(deadline, submission.recv()).await {
+                None => {
                     submission.cancellation.cancel();
                     let error = crate::Error::GrpcAPI(tonic::Status::deadline_exceeded(
-                        submission.timeout_reason(timeout, Instant::now()),
+                        submission.timeout_reason(timeout, crate::util::monotonic::Instant::now()),
                     ));
                     submission.complete_with_error(&error);
                     Err(error)
                 }
-                Ok(Err(_)) => {
+                Some(Err(_)) => {
                     submission.cancellation.cancel();
                     let error = crate::Error::StringError(
                         "BatchCommands worker stopped before responding".to_owned(),
@@ -2169,7 +2182,7 @@ impl KvRpcClient {
                     submission.complete_with_error(&error);
                     Err(error)
                 }
-                Ok(Ok(result)) => result,
+                Some(Ok(result)) => result,
             }
             .map_err(|error| self.wrap_connection_error(error));
             return match response {
@@ -2291,8 +2304,7 @@ impl KvClient for KvRpcClient {
         self.connection.store(Some(Arc::new(ConnectionInfo {
             address,
             version,
-            closed: AtomicBool::new(false),
-            parent: None,
+            closed: Arc::new(AtomicBool::new(false)),
             idle: AtomicBool::new(false),
         })));
         for index in 0..self.rpc_clients.len() {

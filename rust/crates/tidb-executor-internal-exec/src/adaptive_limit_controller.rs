@@ -20,7 +20,7 @@ use std::sync::{Arc, OnceLock, PoisonError};
 use tidb_goruntime::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender};
+use tidb_goruntime::chan::{Receiver, Sender};
 use tidb_gocontext::{Context, CtxError};
 
 /// Go `adaptiveYieldWindowSize`.
@@ -246,11 +246,11 @@ impl std::fmt::Debug for AdaptiveLimitController {
 }
 
 fn signal_channel() -> (Sender<()>, Receiver<()>) {
-    crossbeam_channel::bounded(1)
+    tidb_goruntime::chan::bounded(1)
 }
 
 fn stop_channel() -> (Option<Sender<()>>, Receiver<()>) {
-    let (tx, rx) = crossbeam_channel::bounded(0);
+    let (tx, rx) = tidb_goruntime::chan::bounded(0);
     (Some(tx), rx)
 }
 
@@ -528,7 +528,7 @@ impl AdaptiveLimitController {
             drop(c);
 
             let done = ctx.done();
-            crossbeam_channel::select! {
+            tidb_goruntime::select! {
                 recv(done) -> _ => {
                     self.lock().end_admission_blocked(stage, Instant::now());
                     return Err(ctx.err().unwrap_or(CtxError::Canceled));

@@ -26,7 +26,8 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{bounded, select, unbounded, Receiver, Sender};
+use tidb_goruntime::chan::{bounded, unbounded, Receiver, Sender};
+use tidb_goruntime::select;
 use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
 use tidb_model::{DBInfo, Job, TableInfo};
@@ -772,7 +773,7 @@ impl Client {
         let mut reset = true;
         'main: loop {
             round += 1;
-            std::thread::sleep(Duration::from_millis(200));
+            tidb_goruntime::proc::sleep(Duration::from_millis(200));
             tidb_log::info(
                 "This round of backup starts...",
                 &[Field::new("round", Value::U64(round))],
@@ -875,7 +876,7 @@ impl Client {
                 "start wait store backups",
                 &[Field::new("remainingProducers", Value::I64(store_count))],
             );
-            let mut ticker = crossbeam_channel::after(INCOMPLETE_RANGES_UPDATE_INTERVAL);
+            let mut ticker = tidb_goruntime::chan::after(INCOMPLETE_RANGES_UPDATE_INTERVAL);
             let mut global_rx = global_rx;
             loop {
                 select! {
@@ -894,7 +895,7 @@ impl Client {
                             "update the incomplete ranges",
                             &[Field::new("incomplete-ranges", Value::I64(l.backup_req.sub_ranges.len() as i64)), Field::new("take", Value::Duration(elapsed.as_nanos() as i64))],
                         );
-                        ticker = crossbeam_channel::after((elapsed * 5).max(INCOMPLETE_RANGES_UPDATE_INTERVAL));
+                        ticker = tidb_goruntime::chan::after((elapsed * 5).max(INCOMPLETE_RANGES_UPDATE_INTERVAL));
                     }
                     recv(l.state_notifier.1) -> info => {
                         let Ok(info) = info else { continue };

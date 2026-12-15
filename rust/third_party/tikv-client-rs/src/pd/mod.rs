@@ -7,6 +7,7 @@ mod codec;
 pub mod connectionctx;
 pub mod deadline;
 pub mod errs;
+pub mod home;
 pub mod http;
 pub mod keyspace;
 mod meta_storage_client;

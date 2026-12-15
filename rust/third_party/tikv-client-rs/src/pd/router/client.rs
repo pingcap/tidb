@@ -15,7 +15,6 @@ use std::time::{Duration, Instant};
 
 use futures::FutureExt;
 use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify};
-use tokio::task::JoinHandle;
 use tonic::transport::Channel;
 
 use super::request::Request;
@@ -44,7 +43,7 @@ type StreamCtx = ConnectionCtx<Arc<QueryRegionStream>>;
 pub(crate) struct Cli {
     inner: Arc<Inner>,
     /// Go `wg`: the connection daemon and the dispatcher.
-    workers: Mutex<Vec<JoinHandle<()>>>,
+    workers: Mutex<Vec<crate::pd::home::Task<()>>>,
 }
 
 struct Inner {
@@ -111,8 +110,10 @@ impl Cli {
         if let Some(ms_discovery) = &inner.ms_discovery {
             ms_discovery.add_members_changed_callback(schedule_update_connection_callback(&inner));
         }
-        let daemon = tokio::spawn(go_goroutine(Arc::clone(&inner).connection_daemon()));
-        let dispatcher = tokio::spawn(go_goroutine(Arc::clone(&inner).dispatcher(request_rx)));
+        // Go `go c.connectionDaemon()` / `go c.dispatcher()`: pd-client
+        // goroutines, on the PD home.
+        let daemon = crate::pd::home::spawn(go_goroutine(Arc::clone(&inner).connection_daemon()));
+        let dispatcher = crate::pd::home::spawn(go_goroutine(Arc::clone(&inner).dispatcher(request_rx)));
         Arc::new(Self {
             inner,
             workers: Mutex::new(vec![daemon, dispatcher]),

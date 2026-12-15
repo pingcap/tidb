@@ -16,7 +16,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use tidb_goruntime::chan::{Receiver, RecvTimeoutError, Sender};
+use tidb_goruntime::chan as mpsc;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::thread::JoinHandle;
@@ -328,7 +329,7 @@ impl GcWorker {
         desc: String,
         keyspace_id: u32,
     ) -> Self {
-        let (done_tx, done_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::unbounded();
         Self {
             job: Arc::new(GcJobContext {
                 uuid,
@@ -355,7 +356,7 @@ impl GcWorker {
     /// on a thread of its own until the handle is closed or dropped.
     pub fn start(mut self) -> GcWorkerHandle {
         let cancelled = Arc::new(AtomicBool::new(false));
-        let (ready_tx, ready_rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::unbounded();
         let thread_cancelled = Arc::clone(&cancelled);
         let thread = std::thread::Builder::new()
             .name("gc-worker".to_owned())
@@ -1043,7 +1044,7 @@ impl GcJobContext {
 
         // The txn safe point is synchronized to every component after
         // `txnSafePointSyncWaitTime`; nothing GC does may start before.
-        std::thread::sleep(self.txn_safe_point_sync_wait_time());
+        tidb_goruntime::proc::sleep(self.txn_safe_point_sync_wait_time());
 
         // Resolve locks: settle every transaction that started before the
         // txn safe point, so none of them can proceed.
@@ -1398,7 +1399,7 @@ impl GcJobContext {
             }
         };
 
-        let errors: Vec<String> = std::thread::scope(|scope| {
+        let errors: Vec<String> = tidb_goruntime::thread::scope(|scope| {
             let sends: Vec<_> = stores
                 .iter()
                 .map(|store| {
@@ -1984,7 +1985,7 @@ fn ddl_job_not_found(job_id: i64) -> GcError {
 /// Go's `concurrencyLimiter` channel and `WaitGroupWrapper` do.
 fn run_bounded<T: Sync>(items: &[T], concurrency: usize, work: impl Fn(&T) + Sync) {
     let next = AtomicUsize::new(0);
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         for _ in 0..concurrency.max(1).min(items.len()) {
             scope.spawn(|| loop {
                 let index = next.fetch_add(1, Ordering::AcqRel);
@@ -2370,7 +2371,7 @@ pub fn run_distributed_gc_job(
         GcWorker::with_identity(deps, identifier.to_owned(), String::new(), NULL_KEYSPACE_ID);
     let new_txn_safe_point = worker.job.advance_txn_safe_point(safe_point)?;
     // Let the txn safe point synchronize.
-    std::thread::sleep(worker.job.txn_safe_point_sync_wait_time());
+    tidb_goruntime::proc::sleep(worker.job.txn_safe_point_sync_wait_time());
     worker.job.resolve_locks(new_txn_safe_point, concurrency)?;
     let gc_safe_point = new_txn_safe_point;
     worker.job.broadcast_gc_safe_point(gc_safe_point)

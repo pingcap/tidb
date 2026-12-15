@@ -14,7 +14,7 @@
 
 //! Go `pkg/util/expensivequery`'s handle over this package's sessions.
 
-use std::sync::mpsc;
+use tidb_goruntime::chan as mpsc;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -61,7 +61,7 @@ fn served_session() -> (
         7,
         registry.register(7, "root".into(), "%".into(), "test".into(), Some(target)),
     );
-    let (exit, receiver) = mpsc::channel();
+    let (exit, receiver) = mpsc::unbounded();
     let handle = Handle::new(receiver);
     handle.set_session_manager(Arc::new(registry));
     let thread = std::thread::spawn(move || handle.run());
@@ -368,9 +368,9 @@ fn kill_query_interrupts_a_pessimistic_lock_wait() {
     waiter.run("begin pessimistic").unwrap();
     let cancellation = waiter.begin_query_cancellation();
     let started = Instant::now();
-    let error = std::thread::scope(|scope| {
+    let error = tidb_goruntime::thread::scope(|scope| {
         let waiting = scope.spawn(|| waiter.run("update locked set v = 2 where id = 1").unwrap_err().to_mysql_error());
-        std::thread::sleep(Duration::from_millis(500));
+        tidb_goruntime::proc::sleep(Duration::from_millis(500));
         cancellation.cancel_with(KillSignal::QueryInterrupted);
         waiting.join().unwrap()
     });

@@ -233,7 +233,7 @@ fn delete_recover_gc_barrier(store: Option<&dyn tidb_kv::region_map::RegionStore
 /// [`RECOVER_GC_BARRIER_TTL`]. Dropping it stops the renewal before the
 /// barrier can be deleted.
 struct RecoverGcBarrierRenewer {
-    stop: Option<std::sync::mpsc::Sender<()>>,
+    stop: Option<tidb_goruntime::chan::Sender<()>>,
     worker: Option<std::thread::JoinHandle<()>>,
     renew_err: Arc<tidb_goruntime::sync::Mutex<Option<String>>>,
 }
@@ -247,15 +247,15 @@ impl RecoverGcBarrierRenewer {
         let interval = std::time::Duration::from_millis(
             RECOVER_GC_BARRIER_RENEW_INTERVAL_MS.load(std::sync::atomic::Ordering::Relaxed),
         );
-        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let (stop, stopped) = tidb_goruntime::chan::unbounded::<()>();
         let slot = Arc::clone(&renew_err);
         let worker = std::thread::spawn(move || loop {
             match stopped.recv_timeout(interval) {
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) => {}
                 _ => return,
             }
             if let Err(error) = set_recover_gc_barrier(Some(store.as_ref()), job_id, snapshot_ts) {
-                if stopped.try_recv() != Err(std::sync::mpsc::TryRecvError::Empty) {
+                if stopped.try_recv() != Err(tidb_goruntime::chan::TryRecvError::Empty) {
                     return;
                 }
                 let mut slot = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1737,7 +1737,7 @@ mod recover_gc_barrier_tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while !condition() {
             assert!(std::time::Instant::now() < deadline, "condition never held");
-            std::thread::sleep(Duration::from_millis(10));
+            tidb_goruntime::proc::sleep(Duration::from_millis(10));
         }
     }
 

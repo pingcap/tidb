@@ -33,9 +33,7 @@ mod worker_progress;
 use super::*;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-// Waiting for the outer task or its lookup must let a lock holder on the
-// same SQL worker resume and commit. Both channels have positive capacity.
-use tidb_goruntime::chan::{bounded as sync_channel, Receiver, Sender as SyncSender};
+use tidb_goruntime::chan::{bounded, Receiver, Sender};
 use tidb_goruntime::goroutine::GoHandle;
 
 use tidb_chunk::iterator::{Iterator4RowPtr, LendingIterator};
@@ -56,7 +54,7 @@ struct LookUpJoinTask {
 type TaskDone = Receiver<Result<LookUpJoinTask, ExecError>>;
 
 /// What the outer worker hands an inner worker.
-type InnerTask = (OuterBatch, TrackerCharge, SyncSender<Result<LookUpJoinTask, ExecError>>);
+type InnerTask = (OuterBatch, TrackerCharge, Sender<Result<LookUpJoinTask, ExecError>>);
 
 /// Go `IndexLookUpJoin`.
 pub struct IndexLookUpJoin<C: Columns + Clone + Send + Sync + 'static> {
@@ -393,8 +391,8 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexLookUpJoin<C> {
     /// Go `startWorkers`: one outer worker and `concurrency` inner workers.
     fn start_workers(&mut self, init_batch_size: usize) -> Result<(), ExecError> {
         let concurrency = self.concurrency;
-        let (result_tx, result_rx) = sync_channel::<TaskDone>(concurrency);
-        let (inner_tx, inner_rx) = crossbeam_channel::bounded::<InnerTask>(concurrency);
+        let (result_tx, result_rx) = bounded::<TaskDone>(concurrency);
+        let (inner_tx, inner_rx) = tidb_goruntime::chan::bounded::<InnerTask>(concurrency);
         self.result_ch = Some(result_rx);
         let mut child = self
             .outer_child
@@ -505,8 +503,8 @@ impl<C: Columns> OuterWorker<C> {
     fn run(
         mut self,
         child: &mut dyn Executor,
-        inner_ch: &crossbeam_channel::Sender<InnerTask>,
-        result_ch: &SyncSender<TaskDone>,
+        inner_ch: &tidb_goruntime::chan::Sender<InnerTask>,
+        result_ch: &Sender<TaskDone>,
     ) {
         let outcome = catch_unwind(AssertUnwindSafe(|| self.run_tasks(child, inner_ch, result_ch)));
         let error = match outcome {
@@ -518,7 +516,7 @@ impl<C: Columns> OuterWorker<C> {
                 tidb_driver_error::panic_recovery::get_recover_error(panic.as_ref())
             }
         };
-        let (done_tx, done_rx) = sync_channel(1);
+        let (done_tx, done_rx) = bounded(1);
         let _ = done_tx.send(Err(error));
         let _ = result_ch.send(done_rx);
     }
@@ -526,8 +524,8 @@ impl<C: Columns> OuterWorker<C> {
     fn run_tasks(
         &mut self,
         child: &mut dyn Executor,
-        inner_ch: &crossbeam_channel::Sender<InnerTask>,
-        result_ch: &SyncSender<TaskDone>,
+        inner_ch: &tidb_goruntime::chan::Sender<InnerTask>,
+        result_ch: &Sender<TaskDone>,
     ) -> Result<(), ExecError> {
         loop {
             if self.finished.load(Ordering::SeqCst) {
@@ -557,7 +555,7 @@ impl<C: Columns> OuterWorker<C> {
             }
             // Go `outerWorker`: the task's memory, and the kill its Consume meets.
             let charge = TrackerCharge::new(&self.shared.tracker, outer.bytes)?;
-            let (done_tx, done_rx) = sync_channel(1);
+            let (done_tx, done_rx) = bounded(1);
             if inner_ch.send((outer, charge, done_tx)).is_err() {
                 return Ok(());
             }
@@ -575,11 +573,11 @@ fn inner_worker_run<C: Columns>(
     source: &IndexLookupSource,
     finished: &AtomicBool,
     ctx: &tidb_gocontext::Context,
-    task_ch: &crossbeam_channel::Receiver<InnerTask>,
+    task_ch: &tidb_goruntime::chan::Receiver<InnerTask>,
 ) {
     let ctx_done = ctx.done();
     loop {
-        let (outer, charge, done) = crossbeam_channel::select! {
+        let (outer, charge, done) = tidb_goruntime::select! {
             recv(task_ch) -> task => match task {
                 Ok(task) => task,
                 Err(_) => return,

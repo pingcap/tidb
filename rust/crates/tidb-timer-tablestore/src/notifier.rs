@@ -22,7 +22,7 @@ use tidb_goruntime::sync::{Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crossbeam_channel::{Sender, TrySendError, bounded};
+use tidb_goruntime::chan::{Sender, TrySendError, bounded};
 use tidb_pd_client::{EtcdClient, EtcdWatcher};
 use tidb_logutil::bg_logger;
 
@@ -332,7 +332,7 @@ fn deliver_response(
                 {
                     return false;
                 }
-                thread::sleep(Duration::from_millis(1));
+                tidb_goruntime::proc::sleep(Duration::from_millis(1));
             }
         }
     }

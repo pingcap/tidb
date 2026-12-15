@@ -6424,6 +6424,18 @@ impl PhysicalPlan {
         }
     }
 
+    /// Copy-on-write access to a shared plan: `plan` itself when nothing else
+    /// holds it, else a [`Self::deep_clone`] (no recursion) put in its place.
+    /// A cached plan is rebuilt in place for each execution while the process
+    /// list keeps the previous execution's tree only if someone still reads
+    /// it (Go shares the plan pointer).
+    pub fn make_unique(plan: &mut std::sync::Arc<Self>) -> &mut Self {
+        if std::sync::Arc::get_mut(plan).is_none() {
+            *plan = std::sync::Arc::new(plan.deep_clone());
+        }
+        std::sync::Arc::get_mut(plan).expect("a fresh copy is unique")
+    }
+
     /// A deep copy of this subtree, built without recursion; see
     /// [`tidb_planner_core_operator_logicalop::LogicalPlan::deep_clone`]. This is what
     /// [`Self::clone_plan`] (Go `Clone`) should be reached through when the

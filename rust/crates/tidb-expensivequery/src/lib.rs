@@ -30,7 +30,7 @@
 use tidb_jemalloc as _;
 
 use std::collections::HashMap;
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use tidb_goruntime::chan::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};

@@ -22,7 +22,8 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, select_biased, tick};
+use tidb_goruntime::chan::{Receiver, SendUnlessError, Sender, TrySendError, bounded};
+use tidb_goruntime::select_biased;
 use tidb_log::{Field, Value};
 use tidb_logutil::bg_logger;
 
@@ -304,7 +305,7 @@ impl HookWorker {
             };
 
             if total_panic > 0 {
-                std::thread::sleep(Duration::from_nanos(wait.max(0) as u64));
+                tidb_goruntime::proc::sleep(Duration::from_nanos(wait.max(0) as u64));
                 bg_logger().info(
                     "handleRequestLoop resumed from panic",
                     &self.logger_fields(),
@@ -558,17 +559,20 @@ impl HookWorker {
                 Err(TrySendError::Full(resp)) => resp,
             };
             let done = self.ctx.done();
-            let warning = tick(Duration::from_nanos(CHAN_BLOCK_INTERVAL as u64));
+            let mut resp = resp;
             loop {
-                select_biased! {
-                    recv(done) -> _ => break,
-                    send(ch, resp) -> result => return result.is_ok(),
-                    recv(warning) -> _ => {
+                // Go's ticker arm: a warning every interval while blocked.
+                match ch.send_unless_timeout(resp, &done, Duration::from_nanos(CHAN_BLOCK_INTERVAL as u64)) {
+                    Ok(()) => return true,
+                    Err(SendUnlessError::Disconnected(_)) => return false,
+                    Err(SendUnlessError::Cancelled(_)) => break,
+                    Err(SendUnlessError::Timeout(back)) => {
                         bg_logger().warn(
                             "sending resp to chan is blocked for a long time",
                             &self.logger_fields(),
                         );
-                    },
+                        resp = back;
+                    }
                 }
             }
         }

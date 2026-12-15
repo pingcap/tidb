@@ -7,10 +7,12 @@ mod execdetails;
 mod failpoint;
 pub mod iter;
 mod misc;
+pub mod monotonic;
 mod pd_interceptor;
 mod rate_limit;
 mod request_source;
 mod ru;
+pub(crate) mod sync;
 mod ts_set;
 
 pub use crate::trace::{

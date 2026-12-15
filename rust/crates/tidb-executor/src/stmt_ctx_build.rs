@@ -38,6 +38,26 @@ use crate::StmtOutput;
 
 use tidb_hack::GoToLower;
 
+/// A statement's privilege checks ([`StmtCtxSession::statement_privilege_checks`]).
+/// `None` is a session that enforces no privileges (Go's nil manager).
+#[derive(Clone)]
+pub struct StatementPrivilegeChecks {
+    /// Go `privilege.HasExplicitReplicaWriterAdmin` /
+    /// `CanWriteReadOnlySchema` for this session (bf712cf67f6).
+    pub schema_read_only_write: Option<tidb_sessionctx::SchemaReadOnlyWriteCheck>,
+    /// Go `PrivilegeChecker.RequestDynamicVerification` for checks Go makes
+    /// while building and evaluating an extension function.
+    pub dynamic: Option<tidb_sessionctx::DynamicPrivilegeCheck>,
+    /// Go `privilege.Manager.RequestVerificationWithUser` for the planner's
+    /// view expansion: whether an account -- matched against the stored ones
+    /// by host pattern, with its default roles -- holds a privilege.
+    pub view_definer: Option<tidb_sessionctx::ViewDefinerPrivilegeCheck>,
+    /// Go `privilege.Manager.RequestVerification(activeRoles, ...)` for the
+    /// planner: whether this session's account, with its active roles, holds
+    /// a privilege.
+    pub session: Option<crate::SessionPrivilegeCheck>,
+}
+
 /// The statement context's SESSION-VARIABLE half: what Go's
 /// `ResetContextOfStmt` and the planner read off `SessionVars`' typed fields
 /// (`AllowWriteRowID`, `CTEMaxRecursionDepth`, `SQLMode`...), each maintained
@@ -52,9 +72,9 @@ use tidb_hack::GoToLower;
 pub struct StatementVarSnapshot {
     generation: u64,
     time_zone: crate::SessionTimeZone,
-    connection_charset: String,
-    connection_collation: String,
-    default_collation_for_utf8mb4: String,
+    connection_charset: std::sync::Arc<str>,
+    connection_collation: std::sync::Arc<str>,
+    default_collation_for_utf8mb4: std::sync::Arc<str>,
     allow_write_row_id: bool,
     /// `tidb_enable_ordered_result_mode` (Go `EnableStableResultMode`).
     stable_result_mode: bool,
@@ -134,7 +154,7 @@ pub struct StatementVarSnapshot {
     remove_orderby_in_subquery: bool,
     replica_read: crate::ReplicaReadType,
     coprocessor_read_policy: tidb_distsql::remote_scan::CoprocessorReadPolicy,
-    isolation_read_engines: String,
+    isolation_read_engines: std::sync::Arc<str>,
     init_chunk_size: usize,
     max_chunk_size: usize,
     max_allowed_packet: u64,
@@ -174,7 +194,7 @@ pub struct StatementVarSnapshot {
 
 struct StatementExtraVars {
     executor_session_vars: (u64, bool, bool, String),
-    tiflash_compute_dispatch_policy: String,
+    tiflash_compute_dispatch_policy: std::sync::Arc<str>,
     allow_tiflash_fallback: bool,
     enable_vectorized_expression: bool,
     tiflash_fast_scan: bool,
@@ -1077,8 +1097,12 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         stmt: &tidb_ast::Stmt,
         is_dml: bool,
     ) -> crate::StmtContext {
+        // Go `ResetContextOfStmt`: `EXPLAIN FOR CONNECTION` shows the last
+        // statement's runtime stats, so it does not reuse their collection.
+        let reuse_runtime_stats =
+            !matches!(stmt, tidb_ast::Stmt::Admin(admin) if matches!(**admin, tidb_ast::AdminStmt::ExplainFor(_)));
         let mut ctx = self
-            .statement_context_of(is_dml, false, stmt.is_read_only(true))
+            .statement_context_of(is_dml, false, stmt.is_read_only(true), reuse_runtime_stats)
             .with_statement_priority(statement_priority(stmt))
             .with_not_fill_cache(crate::sessionctx::statement_not_fill_cache(stmt))
             .with_client_warning_counts(self.sys_error_count(), self.sys_warning_count());
@@ -1156,15 +1180,15 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 .with_skip_ascii_check(self.session_vars().skip_ascii_check())
                 .with_skip_utf8_check(self.session_vars().skip_utf8_check()),
             time_zone: self.session_vars().session_time_zone(),
-            connection_charset: self
+            connection_charset: (self
                 .session_vars()
                 .get_system("character_set_connection")
-                .unwrap_or_else(|_| "utf8mb4".to_owned()),
-            connection_collation: self
+                .unwrap_or_else(|_| "utf8mb4".to_owned())).into(),
+            connection_collation: (self
                 .session_vars()
                 .get_system("collation_connection")
-                .unwrap_or_else(|_| "utf8mb4_bin".to_owned()),
-            default_collation_for_utf8mb4: self.session_vars().default_collation_for_utf8mb4().to_owned(),
+                .unwrap_or_else(|_| "utf8mb4_bin".to_owned())).into(),
+            default_collation_for_utf8mb4: self.session_vars().default_collation_for_utf8mb4().to_owned().into(),
             allow_write_row_id: self.session_vars().allow_write_row_id(),
             stable_result_mode: self.session_vars().enable_stable_result_mode(),
             // Go `vardef.IgnoreInlistPlanDigest`: a GLOBAL-only switch.
@@ -1283,7 +1307,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 busy_threshold_ns: self.session_vars().load_based_replica_read_threshold(),
                 read_timeout_ms: self.session_vars().tikv_client_read_timeout(),
             },
-            isolation_read_engines: self.session_vars().isolation_read_engines().to_owned(),
+            isolation_read_engines: self.session_vars().isolation_read_engines().to_owned().into(),
             init_chunk_size: self.session_vars().init_chunk_size(),
             max_chunk_size: self.session_vars().max_chunk_size(),
             max_allowed_packet: self.session_vars().max_allowed_packet(),
@@ -1339,10 +1363,10 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             tiflash_compute_dispatch_policy: {
                 static IDX: tidb_variable::sysvar::StaticSysVarIndex =
                     tidb_variable::sysvar::StaticSysVarIndex::new("tiflash_compute_dispatch_policy");
-                self.session_vars()
+                (self.session_vars()
                     .system_value_at(IDX.get())
                     .map(std::borrow::Cow::into_owned)
-                    .unwrap_or_else(|_| "consistent_hash".into())
+                    .unwrap_or_else(|_| "consistent_hash".into())).into()
             },
             allow_tiflash_fallback: {
                 static IDX: tidb_variable::sysvar::StaticSysVarIndex =
@@ -1551,7 +1575,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         is_dml: bool,
         ignore_err: bool,
     ) -> crate::StmtContext {
-        self.statement_context_of(is_dml, ignore_err, !is_dml)
+        self.statement_context_of(is_dml, ignore_err, !is_dml, true)
     }
 
     /// Go `ResetContextOfStmt`'s `*ast.InsertStmt` arm: `IgnoreErr` is the
@@ -1604,12 +1628,13 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         is_dml: bool,
         ignore_err: bool,
         read_only: bool,
+        reuse_runtime_stats: bool,
     ) -> crate::StmtContext {
         // A transaction's reads that skip its own writes (`TABLESAMPLE`, Go
         // `GetSnapshot(TxnCtx.StartTS)`) go to the store snapshot under the
         // session's tables (`ClusterTableStorage::snapshot_first`).
         let mut ctx = self
-            .session_statement_context(is_dml, ignore_err, read_only)
+            .session_statement_context(is_dml, ignore_err, read_only, reuse_runtime_stats)
             .with_hypo_state(
                 self.hypo_indexes(),
                 Arc::clone(&self.hypo_tiflash_replicas_ref()),
@@ -1668,6 +1693,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         is_dml: bool,
         ignore_err: bool,
         read_only: bool,
+        reuse_runtime_stats: bool,
     ) -> crate::StmtContext {
         crate::expression_codec_fn::init();
         // Go hands the same `SessionVars` to every expression, which is where
@@ -1795,15 +1821,16 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         };
         // Go's TiFlash fallback re-runs a statement with TiFlash deleted from
         // `IsolationReadEngines`.
-        let isolation_read_engines = if self.tiflash_fallback() {
+        let isolation_read_engines: Arc<str> = if self.tiflash_fallback() {
             snapshot
                 .isolation_read_engines
                 .split(',')
                 .filter(|engine| !engine.trim().eq_ignore_ascii_case("tiflash"))
                 .collect::<Vec<_>>()
                 .join(",")
+                .into()
         } else {
-            snapshot.isolation_read_engines.clone()
+            Arc::clone(&snapshot.isolation_read_engines)
         };
         let max_allowed_packet = snapshot.max_allowed_packet;
         let group_concat_max_len = snapshot.group_concat_max_len;
@@ -1832,8 +1859,11 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         // The session collector may outlive a toggle, so its presence alone
         // must not decide whether this statement reports index usage.
         let collect_execution_info = self.session_vars().enable_collect_execution_info();
-        let runtime_stats_coll = collect_execution_info
-            .then(|| Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None)));
+        let runtime_stats_coll = collect_execution_info.then(|| {
+            self.session_vars()
+                .get_or_init_cached_stmt_ctx(tidb_sessionctx::CachedStmtCtx::new)
+                .runtime_stats_coll(reuse_runtime_stats)
+        });
         let runtime_stats_source: Option<
             Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>,
         > = runtime_stats_coll.clone().map(|coll| {
@@ -1865,6 +1895,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         };
         self.statement_result_authority_ref()
             .replace(Some(result_authority));
+        let privilege_checks = self.statement_privilege_checks();
         let session_state = crate::StmtContextSessionState {
             mpp_query_info: Arc::clone(&self.mpp_query_info_ref()),
             mpp_server_id: (self.server_id_getter_ref())(),
@@ -1892,17 +1923,17 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             telemetry_info: Arc::clone(self.telemetry_info_ref()),
             sequences: Some(self.sequence_snapshot()),
             sequence_state: Arc::clone(self.sequence_last_values_ref()),
-            resource_group_name: self.active_resource_group().to_owned(),
+            resource_group_name: self.active_resource_group().to_owned().into(),
             isolation_read_engines,
             select_limit: snapshot.select_limit,
             connection_charset,
             connection_collation,
             default_collation_for_utf8mb4,
-            dynamic_privilege: self.dynamic_privilege_check(),
-            schema_read_only_write: self.schema_read_only_write_check(),
+            dynamic_privilege: privilege_checks.dynamic,
+            schema_read_only_write: privilege_checks.schema_read_only_write,
             sequence_read_only_check: self.sequence_read_only_check(),
-            view_definer_privilege: self.view_definer_privilege_check(),
-            session_privilege: self.session_privilege_check(),
+            view_definer_privilege: privilege_checks.view_definer,
+            session_privilege: privilege_checks.session,
             mdl_related_table: self.mdl_related_table_recorder(),
             related_table_ids: self.related_table_ids_recorder(),
             sql_executor: self.sql_executor(),
@@ -1969,7 +2000,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_stats_handle(self.stats_handle())
                     .with_resource_group_runtime_state(self.resource_group_runtime_state())
                     .with_ru_version_provider(self.ru_version_provider())
-                    .with_process_plan_info_sink(Arc::clone(&self.process_plan_info_ref()))
                     .with_statement_phase_observer(self.statement_phase_observer())
                     .with_phase_durations(self.phase_durations_ref().clone())
                     .with_sql_cpu_usages(Some(Arc::clone(&self.sql_cpu_usages_ref())))
@@ -2122,7 +2152,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 if let Some(parameters) = &self.prepared_params_ref() {
                     let _ = ctx.with_prepared_params(Arc::clone(parameters));
                 }
-            });
+            })
+            .with_process_plan_info_sink(Arc::clone(&self.process_plan_info_ref()));
             // Go `ResetContextOfStmt`'s `default` branch for a `DoStmt`,
             // which Rust runs as a projection query:
             // `WithIgnoreTruncateErr(true)`, so a truncation in its
@@ -2162,7 +2193,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 .with_dist_sql_scan_concurrency(snapshot.extra.dist_sql_scan_concurrency)
                 .with_store_batch_size(snapshot.extra.store_batch_size)
                 .with_tiflash_replica_read(self.session_vars().tiflash_replica_read())
-                .with_process_plan_info_sink(Arc::clone(&self.process_plan_info_ref()))
                 .with_statement_phase_observer(self.statement_phase_observer())
                 .with_phase_durations(self.phase_durations_ref().clone())
                 .with_sql_cpu_usages(Some(Arc::clone(&self.sql_cpu_usages_ref())))
@@ -2366,6 +2396,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 let _ = ctx.with_latest_info_schema(crate::LatestInfoSchema::new(latest_index_schema));
             }
         })
+        .with_process_plan_info_sink(Arc::clone(&self.process_plan_info_ref()))
     }
 
     /// Go `SessionVars.ForeignKeyChecks`, read off `@@foreign_key_checks`.
@@ -2921,11 +2952,6 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     /// transaction's historical schema (Go `TxnCtx.InfoSchema`), otherwise the
     /// session's catalog.
     fn with_txn_catalog<T>(&self, body: impl FnOnce(&crate::SessionExtendedInfoSchema) -> T, ) -> Result<T, DriverError>;
-    /// Go `privilege.Manager.RequestVerificationWithUser` for the planner's
-    /// view expansion: whether an account -- matched against the stored ones by
-    /// host pattern, with its default roles -- holds a privilege. `None` is a
-    /// session that enforces no privileges (Go's nil manager).
-    fn view_definer_privilege_check(&self) -> Option<crate::ViewDefinerPrivilegeCheck>;
     /// Go `sysvar.go`'s `GetSession` hook on `warning_count`, which returns
     /// `s.SysWarningCount`.
     fn sys_warning_count(&self) -> usize;
@@ -2947,24 +2973,14 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     /// Go `kv.Storage.GetMinSafeTS` of the session's store, which the
     /// statement's `GetStmtMinSafeTime` reads; `None` without a store.
     fn min_safe_ts_provider(&self) -> Option<tidb_sessionctx::MinSafeTsProvider>;
-    /// Go `privilege.Manager.RequestVerification(activeRoles, ...)` for the
-    /// planner: whether this session's account, with its active roles, holds
-    /// a privilege. `None` is a session that enforces no privileges.
-    fn session_privilege_check(&self) -> Option<crate::SessionPrivilegeCheck>;
-    /// Go `PrivilegeChecker.RequestDynamicVerification` for checks Go makes
-    /// while building and evaluating an extension function. `None` is an
-    /// unrestricted session.
-    fn dynamic_privilege_check(&self) -> Option<tidb_sessionctx::DynamicPrivilegeCheck>;
-    /// Go `privilege.HasExplicitReplicaWriterAdmin` /
-    /// `CanWriteReadOnlySchema` for this session (bf712cf67f6).
-    fn schema_read_only_write_check(&self) -> Option<tidb_sessionctx::SchemaReadOnlyWriteCheck> {
-        None
-    }
     /// Go `sequenceOperator.checkReadOnly`'s latest-schema check for this
     /// session (bf712cf67f6).
     fn sequence_read_only_check(&self) -> Option<tidb_sessionctx::SequenceReadOnlyCheck> {
         None
     }
+    /// The statement's privilege checks, built over one reading of the
+    /// session's account ([`StatementPrivilegeChecks`]).
+    fn statement_privilege_checks(&self) -> StatementPrivilegeChecks;
     /// Go SessionVars.ConstraintCheckInPlacePessimistic, read live per statement.
     fn pessimistic_constraint_check_in_place(&self) -> bool;
     /// The node's followed cluster schema version, or 0 for a tier with no

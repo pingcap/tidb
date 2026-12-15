@@ -480,8 +480,8 @@ mod tests {
     #[test]
     fn mpp_failure_batch_stop_joins_active_detection() {
         struct GatedClient {
-            entered: std::sync::mpsc::Sender<()>,
-            release: Mutex<std::sync::mpsc::Receiver<()>>,
+            entered: tidb_goruntime::chan::Sender<()>,
+            release: Mutex<tidb_goruntime::chan::Receiver<()>>,
         }
         impl MppAliveClient for GatedClient {
             fn is_alive(&self, _: &str, _: Duration) -> Result<bool, String> {
@@ -490,8 +490,8 @@ mod tests {
                 Ok(true)
             }
         }
-        let (entered_tx, entered) = std::sync::mpsc::channel();
-        let (release, release_rx) = std::sync::mpsc::channel();
+        let (entered_tx, entered) = tidb_goruntime::chan::unbounded();
+        let (release, release_rx) = tidb_goruntime::chan::unbounded();
         let prober = MppFailedStoreProber::default();
         prober.add(
             "blocked",
@@ -503,7 +503,7 @@ mod tests {
         prober.scan();
         entered.recv_timeout(Duration::from_secs(2)).unwrap();
         let stopping = prober.clone();
-        let (done_tx, done) = std::sync::mpsc::channel();
+        let (done_tx, done) = tidb_goruntime::chan::unbounded();
         let join = std::thread::spawn(move || {
             stopping.stop();
             done_tx.send(()).unwrap();

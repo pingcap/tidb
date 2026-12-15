@@ -343,9 +343,9 @@ impl ImportStepExecutor {
         let (worker_ctx, cancel) = Context::with_cancel(ctx);
         // Go `importQueryOperator`: the query sends its chunks to the
         // encoders, which read them until the query closes the channel.
-        let (selected_tx, selected_rx) = crossbeam_channel::bounded::<tidb_executor_importer::chunk_process::QueryChunk>(1);
+        let (selected_tx, selected_rx) = tidb_goruntime::chan::bounded::<tidb_executor_importer::chunk_process::QueryChunk>(1);
         let mut selected_tx = query.map(|_| selected_tx);
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             if let (Some(q), Some(tx)) = (query, selected_tx.take()) {
                 let (worker_ctx, cancel, failure) = (&worker_ctx, &cancel, &failure);
                 scope.spawn(move || {
@@ -471,7 +471,7 @@ impl ImportStepExecutor {
         &self,
         ctx: &Context,
         q: &tidb_executor_importer::query_source::QuerySource,
-        selected: &crossbeam_channel::Sender<tidb_executor_importer::chunk_process::QueryChunk>,
+        selected: &tidb_goruntime::chan::Sender<tidb_executor_importer::chunk_process::QueryChunk>,
     ) -> Result<(), Error> {
         let runtime = self.query_runtime.as_ref().ok_or_else(|| plain("the import query step has no task runtime"))?;
         let session = runtime.sys_session_pool().get().map_err(|e| plain(e.to_string()))?;
@@ -520,7 +520,7 @@ fn run_chunks<C: Sync>(
     let next = std::sync::atomic::AtomicUsize::new(0);
     let failure: Mutex<Option<Error>> = Mutex::new(None);
     let (worker_ctx, cancel) = Context::with_cancel(ctx);
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         for _ in 0..concurrency.min(chunks.len().max(1)) {
             scope.spawn(|| loop {
                 let i = next.fetch_add(1, Ordering::SeqCst);
@@ -1071,7 +1071,7 @@ impl StepExecutor for PostProcessStepExecutor {
     /// Go `RunSubtask`.
     fn run_subtask(&self, ctx: &Context, subtask: &mut Subtask) -> StepResult<()> {
         let meta: PostProcessStepMeta = proto::unmarshal(&subtask.meta).map_err(step_err)?;
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/dxf/importinto/waitBeforePostProcess", |_| std::thread::sleep(std::time::Duration::from_secs(5)));
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/dxf/importinto/waitBeforePostProcess", |_| tidb_goruntime::proc::sleep(std::time::Duration::from_secs(5)));
         self.post_process(ctx, &meta).map_err(step_err)
     }
 

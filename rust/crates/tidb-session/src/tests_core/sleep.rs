@@ -80,7 +80,7 @@ fn sleep_uses_statement_conversion_and_waiting_semantics() {
     let interrupter = {
         let cancellation = std::sync::Arc::clone(&cancellation);
         std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(20));
             cancellation.cancel();
         })
     };

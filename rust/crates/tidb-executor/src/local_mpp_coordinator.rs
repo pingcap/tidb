@@ -25,7 +25,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
+use tidb_goruntime::chan::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, PoisonError};
 use tidb_goruntime::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -749,7 +749,7 @@ impl LocalMppCoordinator {
             }
         }
 
-        let (resp_tx, resp_rx) = std::sync::mpsc::sync_channel(0);
+        let (resp_tx, resp_rx) = tidb_goruntime::chan::bounded(0);
         let dispatch_all = {
             let client = Arc::clone(client);
             let reports = Arc::clone(&self.reports);
@@ -997,13 +997,13 @@ fn dispatch_all(
     need_trigger_fallback: bool,
     mpp_reqs: Vec<MppDispatchRequest>,
     reports: &CoordinatorReports,
-    resp_tx: &SyncSender<MppResponse>,
+    resp_tx: &Sender<MppResponse>,
 ) {
     reports.lock_tasks().tasks = mpp_reqs
         .iter()
         .map(|task| (task.meta.clone(), MppTaskState::Ready))
         .collect();
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         for (index, task) in mpp_reqs.into_iter().enumerate() {
             if reports.closed.load(Ordering::Acquire) {
                 break;
@@ -1062,7 +1062,7 @@ fn handle_dispatch_req(
     need_trigger_fallback: bool,
     req: MppDispatchRequest,
     reports: &CoordinatorReports,
-    resp_tx: &SyncSender<MppResponse>,
+    resp_tx: &Sender<MppResponse>,
 ) {
     // Go `DispatchMPPTask`: `originalTask, ok := req.Meta.(*batchCopTask)`;
     // a task placed by address alone carries no regions.
@@ -1131,7 +1131,7 @@ fn handle_dispatch_req(
         return;
     }
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/mpp/mppNonRootTaskError").is_some_and(|val| val.bool()) && !req.is_root {
-        std::thread::sleep(Duration::from_secs(1));
+        tidb_goruntime::proc::sleep(Duration::from_secs(1));
         reports.dispatch_failed.store(true, Ordering::Release);
         send_error(resp_tx, reports, client,
             &MppError::Sql(tidb_terror::MysqlError::from_terror(
@@ -1207,7 +1207,7 @@ fn receive_results(
     task_meta: TaskMeta,
     bo: &mut Backoffer,
     reports: &CoordinatorReports,
-    resp_tx: &SyncSender<MppResponse>,
+    resp_tx: &Sender<MppResponse>,
 ) {
     // Go `EstablishMPPConns`' receiver: the TiDB side, task -1.
     let receiver = TaskMeta {
@@ -1284,7 +1284,7 @@ fn receive_results(
 /// as Go's recovered `Consume` panic is. `true` once the gather has gone.
 fn send_to_resp_ch(
     memory: &StatementMemory,
-    resp_tx: &SyncSender<MppResponse>,
+    resp_tx: &Sender<MppResponse>,
     resp: tidb_kv::QueryResultSubset,
     resp_size: i64,
 ) -> bool {
@@ -1312,7 +1312,7 @@ fn send_to_resp_ch(
 /// Go `sendError`: the error goes to the response channel, and the gather's
 /// running tasks are cancelled on their stores.
 fn send_error(
-    resp_tx: &SyncSender<MppResponse>,
+    resp_tx: &Sender<MppResponse>,
     reports: &CoordinatorReports,
     client: &Arc<dyn MppClient>,
     err: &MppError,
@@ -1478,7 +1478,7 @@ mod tests {
         // inspect the task until cancellation has changed its state.
         let reports = Arc::new(reports_with(&[(1, "a", MppTaskState::Ready)]));
         let mut guard = reports.lock_tasks();
-        let (started, dispatch_started) = std::sync::mpsc::channel();
+        let (started, dispatch_started) = tidb_goruntime::chan::unbounded();
         let dispatch = {
             let reports = Arc::clone(&reports);
             std::thread::spawn(move || {
@@ -1579,7 +1579,7 @@ mod tests {
         let recorder = Arc::new(CancelRecorder::default());
         let client: Arc<dyn MppClient> = Arc::clone(&recorder) as Arc<dyn MppClient>;
         let reports = reports_with(&[(1, "a", MppTaskState::Running), (2, "b", MppTaskState::Running)]);
-        let (resp_tx, resp_rx) = std::sync::mpsc::sync_channel(1);
+        let (resp_tx, resp_rx) = tidb_goruntime::chan::bounded(1);
         send_error(&resp_tx, &reports, &client, &MppError::Other("dispatch failed".to_owned()));
         assert!(matches!(resp_rx.try_recv(), Ok(Err(QueryResponseError::Source(message))) if message == "dispatch failed"));
         let sent = recorder.0.lock().unwrap().clone();

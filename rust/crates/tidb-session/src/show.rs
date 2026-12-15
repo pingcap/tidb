@@ -405,7 +405,7 @@ impl tidb_executor::admin::AdminExec for Session {
     }
 
     fn ddl_owner_manager(&self) -> Option<&std::sync::Arc<dyn tidb_owner::Manager>> {
-        self.ddl_owner_manager.as_ref()
+        self.statement_handles.ddl_owner_manager()
     }
 
     fn ddl_job_history_store(&self) -> Option<&std::sync::Arc<dyn tidb_ddl::ddl_history::DdlJobHistoryStore>> {

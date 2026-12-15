@@ -17,12 +17,11 @@
 //! pools under quota/OOM pressure, and self-tunes via memory profiles.
 //!
 //! Faithful adaptations, none changing observable behavior:
-//! - Go channels map to `crossbeam-channel`: each entry's `resultCh` is a
+//! - Go channels are `tidb_goruntime::chan`: each entry's `resultCh` is a
 //!   bounded(1) channel; a session's `cancelCh` (a closed-channel
 //!   broadcast) is a zero-capacity channel whose sender side is dropped on
 //!   cancel — receiving from it then returns immediately, exactly like a
-//!   closed Go channel. `waitAlloc`'s two-way `select` uses crossbeam's
-//!   `Select`.
+//!   closed Go channel. `waitAlloc`'s two-way `select` is `select!`.
 //! - `atomic.Pointer[ArbitrationContext]` becomes a `Mutex<Option<Arc<..>>>`
 //!   (loads clone the `Arc`); the "data race is acceptable" hint fields
 //!   (`memPriority`, `waitAverse`, `preferPrivilege`) become atomics.
@@ -41,7 +40,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::{Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
-use crossbeam_channel::{bounded, never, Receiver, Select, Sender};
+use tidb_goruntime::chan::{bounded, never, Receiver, Sender};
 
 use super::arbitrator_utils::*;
 use super::pool::{OutOfCapacityActionArgs, PoolError, ResourcePool, DEF_MAX_LIMIT};
@@ -285,7 +284,7 @@ impl CancelChannel {
     pub(crate) fn is_closed(&self) -> bool {
         matches!(
             self.rx.try_recv(),
-            Err(crossbeam_channel::TryRecvError::Disconnected)
+            Err(tidb_goruntime::chan::TryRecvError::Disconnected)
         )
     }
 }
@@ -1587,7 +1586,6 @@ impl MemArbitrator {
             return ArbitrateResult::Fail;
         }
         if entry.ctx.canceled.load(SeqCst) {
-            self.exec_metrics.task_fail.fetch_add(1, SeqCst);
             return ArbitrateResult::Fail;
         }
         self.prepare_alloc(entry, requested_bytes);
@@ -1625,13 +1623,12 @@ impl MemArbitrator {
             None => &never_rx,
         };
 
-        let mut sel = Select::new();
-        let op_result = sel.recv(result_rx);
-        let _op_cancel = sel.recv(cancel);
-        let op = sel.select();
-        let idx = op.index();
-        if idx == op_result {
-            match op.recv(result_rx) {
+        let result = tidb_goruntime::select! {
+            recv(result_rx) -> result => Some(result),
+            recv(cancel) -> _ => None,
+        };
+        if let Some(result) = result {
+            match result {
                 Ok((r, delta)) => {
                     apply_cap(delta);
                     res = r;
@@ -1648,7 +1645,6 @@ impl MemArbitrator {
             }
         } else {
             // canceled: 1. by session; 2. by the arbitrate-helper.
-            let _ = op.recv(cancel); // consume the select operation
             res = ArbitrateResult::Fail;
             self.exec_metrics.task_fail.fetch_add(1, SeqCst);
             entry.ctx.canceled.store(true, SeqCst);

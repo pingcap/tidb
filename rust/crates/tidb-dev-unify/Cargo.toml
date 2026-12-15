@@ -94,7 +94,7 @@ cpufeatures-0_3_0 = { version = "=0.3.0", default-features = false, package = "c
 crc32c = { version = "=0.6.9", default-features = false }
 crc32fast = { version = "=1.5.0", features = ["std"] }
 crossbeam-channel = { version = "=0.5.16", features = ["std"] }
-crossbeam-utils = { version = "=0.8.22", default-features = false, features = ["std"] }
+crossbeam-utils = { version = "=0.8.22", features = ["std"] }
 crypto-common-0_1_7 = { version = "=0.1.7", default-features = false, features = ["std"], package = "crypto-common" }
 crypto-common-0_2_2 = { version = "=0.2.2", default-features = false, package = "crypto-common" }
 ctrlc = { version = "=3.5.2", default-features = false, features = ["termination"] }

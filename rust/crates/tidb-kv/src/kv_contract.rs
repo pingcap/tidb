@@ -788,6 +788,21 @@ where
     }
 }
 
+/// Go `resourcegroup.RunawayManager.DeriveChecker`: the checker of one
+/// statement, `None` when its group watches nothing.
+pub trait RunawayCheckerDeriver: Send + Sync {
+    /// Go `DeriveChecker(resourceGroupName, originalSQL, sqlDigest,
+    /// planDigest, startTime)`.
+    fn derive_checker(
+        self: Arc<Self>,
+        resource_group_name: &str,
+        original_sql: &str,
+        sql_digest: &str,
+        plan_digest: &str,
+        start_time: std::time::SystemTime,
+    ) -> Option<Arc<dyn RunawayChecker>>;
+}
+
 /// Go `resourcegroup.RunawayChecker`: checks runaway queries.
 pub trait RunawayChecker: Send + Sync {
     /// Go `BeforeExecutor`: whether the query is in the watch list before
@@ -840,7 +855,7 @@ pub const GLOBAL_REPLICA_SCOPE: &str = "global";
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
+    use tidb_goruntime::chan as mpsc;
     use std::time::Duration;
 
     use super::new_copr_request_limiter;
@@ -851,7 +866,7 @@ mod tests {
         assert!(limiter.try_acquire());
 
         let waiting = std::sync::Arc::clone(&limiter);
-        let (ready, done) = mpsc::channel();
+        let (ready, done) = mpsc::unbounded();
         let thread = std::thread::spawn(move || {
             let cancelled = waiting.acquire_blocking_with_context(|| false);
             ready.send(cancelled).expect("waiting thread is alive");

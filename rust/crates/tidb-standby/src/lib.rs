@@ -537,7 +537,7 @@ impl LoadKeyspaceController {
             "waiting for tiproxy to migrate and close all connections",
             &[Field::new("maxWaitTime", Value::Duration(i64::try_from(max_wait_time.as_nanos()).unwrap_or(i64::MAX)))],
         );
-        let (done, finished) = std::sync::mpsc::sync_channel(1);
+        let (done, finished) = tidb_goruntime::chan::bounded(1);
         let waiting = Arc::clone(svr);
         std::thread::spawn(move || {
             waiting.wait_zero_conn();
@@ -582,7 +582,7 @@ impl LoadKeyspaceController {
                             bg_logger().warn("manager free report timed out", &[]);
                             return false;
                         }
-                        std::thread::sleep(MANAGER_FREE_RETRY_INTERVAL);
+                        tidb_goruntime::proc::sleep(MANAGER_FREE_RETRY_INTERVAL);
                     }
                 }
             }

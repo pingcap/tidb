@@ -591,7 +591,7 @@ fn evaluate_subquery(
     }
     // Go `EvalSubqueryFirstRow`'s deferred `PreprocessSubQueries++` and
     // `DurationPreprocessSubQuery += time.Since(begin)`, error or not.
-    let begin_evaluation = std::time::Instant::now();
+    let begin_evaluation = tidb_goruntime::time::Instant::now();
     // Go `EvalSubqueryFirstRow`'s region: the subquery's executors run
     // under it.
     let region = tidb_tracing::start_thread_region_ex("executor.EvalSubQuery");
@@ -820,7 +820,7 @@ pub fn build_and_optimize_logical_plan_round(
     // Go `buildLogicalPlan`: `RewritePhaseInfo.Reset()`, then
     // `DurationRewrite` is the time `builder.Build` took.
     ctx.phase_durations().reset_rewrite_phase_info();
-    let begin_rewrite = std::time::Instant::now();
+    let begin_rewrite = tidb_goruntime::time::Instant::now();
     let (plan, found_rows_plan, opt_flag, built_visits, table_mode_check_tables) =
         build_logical_plan(parts, query, None)?;
     ctx.phase_durations()
@@ -1153,7 +1153,7 @@ pub fn bind_sql_binding<C: PlannerBindingContext + ?Sized>(
     if !ctx.use_plan_baselines() {
         return None;
     }
-    let begin_binding_match = std::time::Instant::now();
+    let begin_binding_match = tidb_goruntime::time::Instant::now();
     let matched = binding::match_sql_binding_core(ctx, stmt);
     ctx.set_binding_match_duration(begin_binding_match.elapsed());
     let (hints, bind_sql) = matched?;
@@ -1438,7 +1438,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
             return Ok(None);
         };
         self.configure_session_plan_cache();
-        let lookup_start = std::time::Instant::now();
+        let lookup_start = tidb_goruntime::time::Instant::now();
         {
             let Ok(catalog) = self.plan_cache_catalog() else {
                 return Ok(None);
@@ -1639,7 +1639,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         else {
             return Ok(None);
         };
-        let lookup_start = std::time::Instant::now();
+        let lookup_start = tidb_goruntime::time::Instant::now();
         let (plan, requests) = match self.non_prepared_plan_cache_mut().get(&parameterized.key) {
             Some(NonPreparedPlan::Dml(plan, requests)) => (plan, requests),
             Some(_) => return Ok(None),
@@ -1698,7 +1698,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         parameterized: &ParameterizedSelect,
         effective_statement: &Stmt,
         environment: &crate::plan_cache_utils::PreparedPlanCacheEnvironment,
-        lookup_start: std::time::Instant,
+        lookup_start: tidb_goruntime::time::Instant,
     ) -> Option<crate::plan_cache::PlanCacheExecution> {
         self.configure_session_plan_cache();
         {
@@ -1778,7 +1778,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         if !self.non_prepared_plan_cache_allowed(effective_statement) {
             return Ok(None);
         }
-        let lookup_start = std::time::Instant::now();
+        let lookup_start = tidb_goruntime::time::Instant::now();
         let Some(environment) =
             crate::plan_cache_utils::prepared_plan_cache_environment_for_binding(self, binding_sql)
         else {
@@ -1844,11 +1844,11 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         parameterized: &ParameterizedSelect,
         effective_statement: &Stmt,
         environment: &crate::plan_cache_utils::PreparedPlanCacheEnvironment,
-        lookup_start: std::time::Instant,
+        lookup_start: tidb_goruntime::time::Instant,
         always_warn: bool,
     ) -> Option<crate::plan_cache::PlanCacheExecution> {
         self.configure_session_plan_cache();
-        let observe = |start: std::time::Instant| {
+        let observe = |start: tidb_goruntime::time::Instant| {
             tidb_planner_core_metrics::get_plan_cache_lookup_duration(
                 self.plan_cache_rebuild().uses_instance(),
             )

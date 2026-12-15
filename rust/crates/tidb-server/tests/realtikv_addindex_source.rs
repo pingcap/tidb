@@ -205,7 +205,7 @@ fn test_add_index_dist_cancel() {
             }
         }),
     );
-    std::thread::scope(|wg| {
+    tidb_goruntime::thread::scope(|wg| {
         wg.spawn(|| tk.must_exec("alter table t add index idx(a);"));
         wg.spawn(|| tk2.must_exec("alter table t2 add index idx_b(b);"));
     });
@@ -219,7 +219,7 @@ fn test_add_index_dist_cancel() {
     drop(update_job);
 
     // test cancel is timely
-    let (enter_tx, enter) = std::sync::mpsc::sync_channel::<()>(1);
+    let (enter_tx, enter) = tidb_goruntime::chan::bounded::<()>(1);
     let _hook = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/beforeExecuteRegionJob",
         move |arg| {
@@ -228,7 +228,7 @@ fn test_add_index_dist_cancel() {
             let _ = ctx.sleep(std::time::Duration::from_secs(30));
         },
     );
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         let ddl = scope.spawn(|| tk2.exec("alter table t add index idx_ba(b, a);"));
         enter.recv().expect("a region job started");
         let job_id = tk.must_query("admin show ddl jobs 1;")[0][0].clone();
@@ -307,7 +307,7 @@ fn run_auto_pause_case(tk: &mut Tk, alter_sql: &str, check_sql: &str, verify_job
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while tk.exec(check_sql).is_err() {
         assert!(std::time::Instant::now() < deadline, "{check_sql} never succeeded");
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(200));
     }
 }
 
@@ -323,7 +323,7 @@ fn test_add_index_dist_auto_pause_on_kv_disk_full() {
     let _run_step = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", |job| {
         let job = job.downcast_ref::<tidb_model::Job>().unwrap();
         if job.state == tidb_model::JobState::PAUSING && job.has_pause_reason(tidb_model::job::JOB_PAUSE_REASON_KV_DISK_FULL) {
-            std::thread::sleep(std::time::Duration::from_millis(300));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(300));
         }
     });
 
@@ -377,7 +377,7 @@ fn test_add_index_dist_pause_and_resume() {
         assert_eq!(row.len(), 1);
         row[0][0].clone()
     };
-    let (sync_tx, sync_rx) = crossbeam_channel::bounded::<()>(0);
+    let (sync_tx, sync_rx) = tidb_goruntime::chan::bounded::<()>(0);
     let counter = std::sync::atomic::AtomicI32::new(0);
     let finish = {
         let tk1 = std::sync::Arc::clone(&tk1);
@@ -491,7 +491,7 @@ fn test_add_index_schedule_away() {
     };
     // Do not balance subtasks automatically.
     let _no_slots = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/dxf/framework/scheduler/mockNoEnoughSlots", "return");
-    let (after_cancel_tx, after_cancel) = std::sync::mpsc::sync_channel::<()>(1);
+    let (after_cancel_tx, after_cancel) = tidb_goruntime::chan::bounded::<()>(1);
     // Capture the cancel operation from checkBalanceLoop.
     let _after_cancel = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/afterCancelSubtaskExec",
@@ -562,7 +562,7 @@ fn test_add_index_schedule_away() {
 fn test_add_index_dist_clean_up_block() {
     let restore = tidb_dxf::set_max_concurrent_task_for_test(1);
     let _num_cpu = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/util/cpu/mockNumCpu", "return(1)");
-    let (ch_tx, ch) = crossbeam_channel::bounded::<()>(0);
+    let (ch_tx, ch) = tidb_goruntime::chan::bounded::<()>(0);
     let _clean_up = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/dxf/framework/scheduler/doCleanupTask",
         move |_| {
@@ -576,7 +576,7 @@ fn test_add_index_dist_clean_up_block() {
     tk.must_exec("use test;");
     tk.must_exec("set global tidb_enable_dist_task=1;");
     let tks: Vec<Tk> = (0..4).map(|_| store.new_tk()).collect();
-    std::thread::scope(|wg| {
+    tidb_goruntime::thread::scope(|wg| {
         for (i, mut tk) in tks.into_iter().enumerate() {
             wg.spawn(move || {
                 tk.must_exec(&format!("create table test.t{i} (a int, b int);"));

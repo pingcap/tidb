@@ -33,7 +33,6 @@ tidb-exeerrors = { path = "../tidb-exeerrors" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-tracing = { path = "../tidb-tracing" }
 tidb-driver-error = { path = "../tidb-driver-error" }
-crossbeam-channel = "0.5"
 tidb-chunk = { path = "../tidb-chunk" }
 tidb-codec = { path = "../tidb-codec" }
 tidb-datatype = { path = "../tidb-datatype" }

@@ -120,7 +120,7 @@ impl Shared {
         // Go `ActivateTxn`: "Inject delay before TSO wait for testing
         // maxExecutionTime".
         if let Some(delay) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/injectTSOWaitDelay") {
-            std::thread::sleep(std::time::Duration::from_millis(u64::try_from(delay.int()).unwrap_or(0)));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(u64::try_from(delay.int()).unwrap_or(0)));
         }
         match opener(state.options.clone()) {
             Ok(transaction) => {
@@ -377,6 +377,16 @@ impl OpenClusterTransaction for LazyClusterTransaction {
             .open
             .as_ref()
             .map(|transaction| transaction.start_ts())
+    }
+
+    /// Never activated (Go's invalid `LazyTxn`), or activated as a
+    /// transaction that cannot write.
+    fn is_read_only(&self) -> bool {
+        self.shared
+            .state()
+            .open
+            .as_ref()
+            .is_none_or(|transaction| transaction.is_read_only())
     }
 
     fn activate(&self) -> Result<(), String> {

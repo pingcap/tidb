@@ -118,7 +118,7 @@ fn transaction_summary_recorder_serializes_concurrent_completion_and_resize() {
     use std::time::{Duration, UNIX_EPOCH};
     use tidb_txninfo::TransactionHistoryRecorder;
     let recorder = Arc::new(TransactionHistoryRecorder::new(8, Duration::ZERO));
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         for i in 0..8 {
             let recorder = Arc::clone(&recorder);
             scope.spawn(move || {

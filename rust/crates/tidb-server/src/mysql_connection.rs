@@ -21,7 +21,7 @@ use crate::client_socket::ClientSocket;
 use crate::packet_read_loop::PacketIo;
 use tidb_session::domain::peer_address::PeerAddress;
 use std::sync::Arc;
-use std::time::Instant;
+use tidb_goruntime::time::Instant;
 
 use tidb_format_textrow::result_encoder::ResultEncoder;
 use crate::command::decode_command;
@@ -352,7 +352,7 @@ impl PreparedStatementRegistry {
                     id,
                     PreparedStmtInfo {
                         name: String::new(),
-                        stmt_text: sql.to_owned(),
+                        stmt_text: sql.to_string(),
                         stmt_db: prepared.database.clone(),
                         param_types: types,
                     },
@@ -2383,9 +2383,9 @@ fn pprof_label<S: QuerySession>(engine: &mut S, payload: &[u8], prepared: &Prepa
         tidb_mysql::consts::ComStmtExecute | tidb_mysql::consts::ComStmtFetch => {
             let id = data.get(..4).map_or(0, |id| u32::from_le_bytes([id[0], id[1], id[2], id[3]]));
             // Go `preparedStmt2StringNoArgs`.
-            let text = match prepared.statements.get(&id) {
-                Some(statement) => statement.statement.sql().to_owned(),
-                None => format!("prepared statement not found, ID: {id}"),
+            let text: std::borrow::Cow<'_, str> = match prepared.statements.get(&id) {
+                Some(statement) => std::borrow::Cow::Borrowed(statement.statement.sql()),
+                None => format!("prepared statement not found, ID: {id}").into(),
             };
             session.pprof_label_sql(&text, true)
         }
@@ -2446,9 +2446,9 @@ fn log_dispatch_failure<S: QuerySession>(
         }
         tidb_mysql::consts::ComStmtExecute | tidb_mysql::consts::ComStmtFetch => {
             let id = statement_id();
-            let text = match prepared.statements.get(&id) {
-                Some(statement) => statement.statement.sql().to_owned(),
-                None => format!("prepared statement not found, ID: {id}"),
+            let text: std::borrow::Cow<'_, str> = match prepared.statements.get(&id) {
+                Some(statement) => std::borrow::Cow::Borrowed(statement.statement.sql()),
+                None => format!("prepared statement not found, ID: {id}").into(),
             };
             statement_text(&text, true)
         }
@@ -2620,7 +2620,7 @@ fn run_connection_commands<S: QuerySession>(
     let mut last_metrics_sql_type = "general";
     // Go `clientConn.lastActive`: the moment the previous command finished;
     // `dispatch` observes the idle gap before every command (`conn.go:1446`).
-    let mut last_active = std::time::Instant::now();
+    let mut last_active = tidb_goruntime::time::Instant::now();
     // Go's `SetReadDeadline` before every packet is a netpoll bookkeeping
     // update, never a syscall. `set_read_timeout` is `setsockopt`, so the
     // socket is only rebound when `@@wait_timeout` actually changed; the
@@ -2642,6 +2642,9 @@ fn run_connection_commands<S: QuerySession>(
         // and its response share an envelope sequence, but the next command
         // starts a new exchange, not a continuation of the previous response.
         reader.set_compressed_sequence(0);
+        // The previous response is flushed: what its statement evicted is
+        // released while the client reads it.
+        engine.release_deferred_drops();
         let wait_timeout = engine.wait_timeout();
         let read_timeout = (!wait_timeout.is_zero()).then_some(wait_timeout);
         if applied_read_timeout != Some(read_timeout) {
@@ -2833,7 +2836,7 @@ fn run_connection_commands<S: QuerySession>(
                 &error,
             );
         }
-        last_active = std::time::Instant::now();
+        last_active = tidb_goruntime::time::Instant::now();
         // Go `clientConn.dispatch`'s deferred `OnConnActive`.
         if let Some(controller) = crate::standby_node::server_standby_controller() {
             controller.on_conn_active();
@@ -2892,7 +2895,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
         let command_metrics = &mut *self.command_metrics;
         let pending_extension = &mut *self.pending_extension;
 
-                    let query_started = std::time::Instant::now();
+                    let query_started = tidb_goruntime::time::Instant::now();
                     commands.text_query_commands += 1;
                     // `decode_command` has already trimmed exactly one terminal
                     // NUL for issue 1989. Embedded and repeated NUL bytes remain
@@ -3365,7 +3368,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
         let command_metrics = &mut *self.command_metrics;
         let pending_extension = &mut *self.pending_extension;
 
-                    let execute_started = std::time::Instant::now();
+                    let execute_started = tidb_goruntime::time::Instant::now();
                     commands.stmt_execute_commands += 1;
                     let statement_id = match prepared_statement_id(&bytes) {
                         Ok(statement_id) => statement_id,
@@ -3486,7 +3489,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                     let general = prepared_statement.as_ref();
                     if events.extensions.has_stmt_event_listeners() {
                         *pending_extension = Some((
-                            general.sql().to_owned(),
+                            general.sql().to_string(),
                             general.template().cloned(),
                             Some((general.clone(), values.clone())),
                         ));

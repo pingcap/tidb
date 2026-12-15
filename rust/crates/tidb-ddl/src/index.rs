@@ -116,7 +116,7 @@ pub fn modify_task_param_loop(
     vardef: &tidb_vardef::VardefSnapshot,
     sys_tbl_mgr: &dyn tidb_ddl_systable::Manager,
     task_manager: &dyn tidb_dxf_storage::Manager,
-    done: &crossbeam_channel::Receiver<()>,
+    done: &tidb_goruntime::chan::Receiver<()>,
     job_id: i64,
     task_id: i64,
     mut last_required_slots: i64,
@@ -131,9 +131,9 @@ pub fn modify_task_param_loop(
         let interval = std::time::Duration::from_millis(
             UPDATE_DDL_JOB_REORG_CFG_INTERVAL_MS.load(std::sync::atomic::Ordering::Relaxed),
         );
-        crossbeam_channel::select! {
+        tidb_goruntime::select! {
             recv(done) -> _ => return,
-            recv(crossbeam_channel::after(interval)) -> _ => {}
+            recv(tidb_goruntime::chan::after(interval)) -> _ => {}
         }
 
         let latest_job = match sys_tbl_mgr.get_job_by_id(job_id) {
@@ -476,7 +476,7 @@ mod tests {
         };
         let run = |calls: Vec<Call>, close_done: bool| {
             let script = Script { calls: tidb_goruntime::sync::Mutex::new(calls.into()), jobs: jobs.clone() };
-            let (done_tx, done) = crossbeam_channel::bounded::<()>(0);
+            let (done_tx, done) = tidb_goruntime::chan::bounded::<()>(0);
             if close_done {
                 drop(done_tx);
             } else {

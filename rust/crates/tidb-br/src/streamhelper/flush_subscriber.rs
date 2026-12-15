@@ -22,7 +22,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender};
+use tidb_goruntime::chan::{Receiver, Sender};
 use tidb_gocontext::{CancelFunc, Context};
 use tidb_log::{Field, Value};
 use tidb_proto::logbackup;
@@ -70,7 +70,7 @@ impl FlushSubscriber {
         cluster: Arc<dyn TiKVClusterMeta>,
         configs: Vec<SubscriberConfig>,
     ) -> Self {
-        let (events_tx, events_rx) = crossbeam_channel::bounded(1024);
+        let (events_tx, events_rx) = tidb_goruntime::chan::bounded(1024);
         let mut subs = Self {
             dialer,
             cluster,
@@ -297,7 +297,7 @@ impl Subscription {
                 return Err(errors::annotate(err, "failed to subscribe events"));
             }
         };
-        let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(0);
+        let (done_tx, done_rx) = tidb_goruntime::chan::bounded::<()>(0);
         let worker = Listener {
             store_id: self.store_id,
             idle_timeout: self.idle_timeout,
@@ -323,7 +323,7 @@ impl Subscription {
         if let Some(cancel) = self.cancel.take() {
             cancel.cancel();
             if let Some(bg) = self.background.take() {
-                crossbeam_channel::select! {
+                tidb_goruntime::select! {
                     recv(bg) -> _ => {}
                     recv(ctx.done()) -> _ => tidb_log::warn("join handle timed out.", &[]),
                 }
@@ -352,7 +352,7 @@ impl Listener {
         idle_timed_out: &AtomicBool,
     ) {
         loop {
-            crossbeam_channel::select! {
+            tidb_goruntime::select! {
                 recv(ctx.done()) -> _ => return,
                 recv(watcher_done) -> _ => return,
                 recv(activity) -> _ => {}
@@ -381,10 +381,10 @@ impl Listener {
                 Field::new("idle-timeout", Value::Str(format!("{:?}", self.idle_timeout))),
             ],
         );
-        let (activity_tx, activity_rx) = crossbeam_channel::bounded::<()>(1);
-        let (watcher_done_tx, watcher_done_rx) = crossbeam_channel::bounded::<()>(0);
+        let (activity_tx, activity_rx) = tidb_goruntime::chan::bounded::<()>(1);
+        let (watcher_done_tx, watcher_done_rx) = tidb_goruntime::chan::bounded::<()>(0);
         let idle_timed_out = AtomicBool::new(false);
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             if !self.idle_timeout.is_zero() {
                 let (activity_rx, watcher_done_rx, idle) = (&activity_rx, &watcher_done_rx, &idle_timed_out);
                 scope.spawn(move || self.start_timeout_watcher(ctx, watcher_done_rx, activity_rx, idle));
@@ -477,7 +477,7 @@ impl Listener {
                 };
                 tidb_failpoint::inject("github.com/pingcap/tidb/br/pkg/streamhelper/subscription.listenOver.aboutToSend", |_| {});
                 let evt = Valued { key: Span { start_key: start, end_key: end }, value: m.checkpoint };
-                crossbeam_channel::select! {
+                tidb_goruntime::select! {
                     send(self.output, evt) -> _ => {}
                     recv(ctx.done()) -> _ => {
                         tidb_log::warn("Context canceled while sending events.", &[Field::new("store", Value::U64(store_id))]);

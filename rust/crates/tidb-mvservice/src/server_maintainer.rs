@@ -141,7 +141,7 @@ impl ServerConsistentHash {
                             Field::new("error", Value::Str(err)),
                         ],
                     );
-                    crossbeam_channel::select! {
+                    tidb_goruntime::select! {
                         recv(self.ctx.done()) -> _ => {
                             bg_logger().warn(
                                 "stop initializing server consistent hash because context is done",

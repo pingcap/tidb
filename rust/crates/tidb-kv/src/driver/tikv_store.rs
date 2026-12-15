@@ -195,21 +195,64 @@ pub fn process_io_runtime() -> Result<IoRuntime, String> {
         .clone()
 }
 
-/// The client's synchronous waits ([`IoRuntime::block_on`] among them) poll
-/// in place on a goroutine, which suspends instead of parking its worker.
-///
-/// A goroutine's point reads and writes also use the private transport of
-/// its worker thread, except on a node that serves several keyspaces: that
-/// transport keeps one connection per worker, and each keyspace's store is a
-/// client of its own, so two tenants on one worker would replace each
-/// other's connection at every request. There they use the store's shared
-/// connections, as every other request does.
+/// A client goroutine's stack ([`tikv_client::go`]): its futures live on the
+/// heap; this is reserved address space, committed as touched.
+const CLIENT_GOROUTINE_STACK_BYTES: usize = 1024 * 1024;
+
+/// The PD client's home (`tikv_client::pd_home`): a dedicated goroutine
+/// thread. The TSO dispatcher, its streams' receive loops and PD's gRPC
+/// connections then hand a request and its response to each other on one
+/// thread, as Go's scheduler runs a woken goroutine on the waker's P,
+/// instead of waking one store runtime thread per hand-off.
+fn pd_client_home(job: tikv_client::pd_home::Job) {
+    static HOME: OnceLock<tidb_goruntime::proc::Dedicated> = OnceLock::new();
+    HOME.get_or_init(|| tidb_goruntime::proc::Dedicated::start("pd-client").expect("pd-client thread")).spawn(job);
+}
+
+/// Synchronous waits suspend the calling goroutine. Keep multi-keyspace
+/// clients on their store runtimes, including the per-reactor TSO path.
 fn install_goroutine_waits() {
     tikv_client::set_blocking_bridge(tikv_client::BlockingBridge {
         applies: tidb_goruntime::proc::is_goroutine,
         run: |handle, future| tidb_goruntime::proc::block_on_in(handle, future),
     });
     tikv_client::connection_thread::set_local_reactor(local_reactor);
+    tikv_client::connection_thread::set_on_homed(tidb_goruntime::proc::reserve_worker_for_netpoll);
+    // One store home per eight goroutine workers: client-go's
+    // receive loops run on any P; a single home thread waking every
+    // caller queued requests and responses behind it.
+    tikv_client::connection_thread::set_homes(tidb_goruntime::proc::gomaxprocs() / 8);
+    // client-go's goroutines on a request's path (2PC batch fan-out,
+    // the asynchronous secondary commit) start as goroutines beside
+    // their caller (`proc::go`), entered into the store runtime as
+    // the caller is: their RPCs take the caller's worker transport
+    // and the session callbacks they run park a goroutine.
+    tikv_client::go::set_spawner(tikv_client::go::Spawner {
+        applies: tidb_goruntime::proc::is_goroutine,
+        spawn: |job| {
+            let started = tidb_goruntime::proc::go(CLIENT_GOROUTINE_STACK_BYTES, move || match store_runtime() {
+                Ok(runtime) => tidb_goruntime::proc::block_on_in(runtime.handle(), job),
+                Err(_) => tidb_goruntime::proc::block_on(job),
+            });
+            if let Err(error) = started {
+                panic!("start a client goroutine: {error}");
+            }
+        },
+        // A loop beside the transport its worker's runtime drives
+        // (the batch send loop of a pool dialed on that worker).
+        spawn_local: |job| {
+            if let Err(error) =
+                tidb_goruntime::proc::spawn_local(CLIENT_GOROUTINE_STACK_BYTES, move || {
+                    tidb_goruntime::proc::block_on(job);
+                })
+            {
+                panic!("start a client goroutine: {error}");
+            }
+        },
+        gosched: tidb_goruntime::proc::yield_now,
+        sleep: tidb_goruntime::proc::sleep_on_worker,
+    });
+    tikv_client::pd_home::set_home(pd_client_home);
 }
 
 fn local_reactor() -> Option<tokio::runtime::Handle> {
@@ -713,7 +756,8 @@ impl<PdC: PdClient> TikvStore<PdC> {
         let option = tikv_client::oracle::OracleOption {
             txn_scope: tikv_client::oracle::GLOBAL_TXN_SCOPE.to_owned(),
         };
-        // The PD oracle spawns its request on the current runtime.
+        // The request is handed to the TSO dispatcher here; a retry's timer
+        // belongs to the store runtime.
         let _runtime = self.io.handle().enter();
         StoreTimestampFuture {
             io: self.io.clone(),
@@ -945,7 +989,7 @@ mod keyspace_lock_tests {
                 acquired.store(true, Ordering::SeqCst);
             })
         };
-        std::thread::sleep(Duration::from_millis(100));
+        tidb_goruntime::proc::sleep(Duration::from_millis(100));
         assert!(!acquired.load(Ordering::SeqCst), "the same keyspace must wait");
         drop(held);
         waiter.join().unwrap();

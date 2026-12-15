@@ -289,12 +289,12 @@ pub(super) fn execute_and_close_pipeline(
     step_cancelled: &AtomicBool,
 ) -> Result<(), PipelineError> {
     pipe.execute().map_err(|error| PipelineError::of(&error))?;
-    let close_result = std::thread::scope(|scope| {
-        let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(0);
+    let close_result = tidb_goruntime::thread::scope(|scope| {
+        let (done_tx, done_rx) = tidb_goruntime::chan::bounded::<()>(0);
         let watch_done = done_rx.clone();
         scope.spawn(move || loop {
             match watch_done.recv_timeout(Duration::from_millis(50)) {
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) => {}
                 _ => return,
             }
             if !matches!(reorg_runnable(step_cancelled, check_owner), Ok(true)) {
@@ -327,7 +327,7 @@ pub(super) fn execute_and_close_pipeline(
 /// until the pipeline closes, the job's latest reorg config retunes the
 /// write speed and the reader and writer pools.
 fn adjust_worker_cnt_and_max_write_speed(
-    done: &crossbeam_channel::Receiver<()>,
+    done: &tidb_goruntime::chan::Receiver<()>,
     pipe: &AsyncPipeline,
     bc: &Arc<dyn BackendCtx>,
     avg_row_size: usize,
@@ -340,7 +340,7 @@ fn adjust_worker_cnt_and_max_write_speed(
             crate::index::UPDATE_DDL_JOB_REORG_CFG_INTERVAL_MS.load(Ordering::SeqCst),
         );
         match done.recv_timeout(interval) {
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+            Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) => {}
             _ => return,
         }
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/onUpdateJobParam", &mut ());

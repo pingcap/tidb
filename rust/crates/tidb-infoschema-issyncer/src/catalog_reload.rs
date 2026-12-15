@@ -274,7 +274,7 @@ fn reload_catalog<S: MetaSnapshot>(snapshot: &mut S, current: &SessionExtendedIn
     // loading scenario".
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/infoschema/issyncer/mock-load-schema-long-time").is_some_and(|val| val.bool()) {
         tidb_log::error("sleep before doing a full load", &[]);
-        std::thread::sleep(std::time::Duration::from_secs(15));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_secs(15));
     }
     if let Some(row_ids) = row_ids {
         row_ids.rebuild_all_allocators();

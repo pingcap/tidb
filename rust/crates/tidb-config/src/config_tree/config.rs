@@ -1934,14 +1934,14 @@ mod update_concurrency_tests {
     fn runtime_settings_updates_preserve_unrelated_concurrent_changes() {
         let restore = restore_func();
         let barrier = tidb_goruntime::sync::Barrier::new(8);
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             for index in 0..8 {
                 let barrier = &barrier;
                 scope.spawn(move || {
                     barrier.wait();
                     update_global(|config| {
                         // Widen the old clone-before-lock lost-update window.
-                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(5));
                         config
                             .labels
                             .insert(format!("concurrent-setting-{index}"), index.to_string());

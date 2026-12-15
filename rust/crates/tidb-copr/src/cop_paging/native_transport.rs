@@ -578,7 +578,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             self.shared.cluster_id,
         );
         if let Some(millis) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/sleepCoprRequest") {
-            std::thread::sleep(std::time::Duration::from_millis(millis.int().max(0) as u64));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(millis.int().max(0) as u64));
         }
         // Go `handleTaskOnce`: `RunawayChecker.BeforeCopRequest(req)`.
         if let Some(checker) = &self.shared.metadata.runaway_checker {
@@ -1377,8 +1377,14 @@ impl<S: NativeCopStore + ?Sized> super::cop_iterator::CopTaskSource for NativeCo
         self.logical_order.len()
     }
 
+    /// Go `len(it.tasks) > 0` after `liteSendReq`: a task whose last page
+    /// was accepted is done, though its queued responses and close event are
+    /// still to be read.
     fn has_remaining_work(&self) -> bool {
-        !self.closed && self.logical_index < self.logical_order.len()
+        !self.closed
+            && self.logical_order[self.logical_index.min(self.logical_order.len())..]
+                .iter()
+                .any(|&logical_task_id| !self.runtime.task_complete(logical_task_id))
     }
 
     fn call(&self) -> tidb_gocontext::Context {

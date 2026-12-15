@@ -272,7 +272,7 @@ pub(super) fn wait_ddl_notifier_drained(tk: &mut Session) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
     while single_value(tk, "select count(*) from mysql.tidb_ddl_notifier") != "0" {
         assert!(std::time::Instant::now() < deadline, "the DDL notifier kept undelivered events");
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
     }
 }
 
@@ -579,7 +579,7 @@ fn eventually_single_value(tk: &mut Session, sql: &str, want: &str) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while single_value(tk, sql) != want {
         assert!(std::time::Instant::now() < deadline, "{sql} never answered {want}");
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
     }
 }
 

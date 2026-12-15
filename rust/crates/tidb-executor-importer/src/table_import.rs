@@ -740,7 +740,7 @@ impl TableImporter {
     pub fn import_selected_rows(
         &self,
         ctx: &Context,
-        chunk_ch: &crossbeam_channel::Receiver<super::chunk_process::QueryChunk>,
+        chunk_ch: &tidb_goruntime::chan::Receiver<super::chunk_process::QueryChunk>,
     ) -> Result<SelectedRowsImported, super::chunk_process::ChunkError> {
         let data_engine = self.open_data_engine(ctx, 1)?;
         let index_engine = match self.open_index_engine(ctx, INDEX_ENGINE_ID) {
@@ -754,7 +754,7 @@ impl TableImporter {
         let (worker_ctx, cancel) = Context::with_cancel(ctx);
         let failure: tidb_goruntime::sync::Mutex<Option<super::chunk_process::ChunkError>> = tidb_goruntime::sync::Mutex::new(None);
         let source = super::engine_process::ChunkSource::Query(chunk_ch);
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             for _ in 0..self.controller.plan.thread_cnt.max(1) {
                 scope.spawn(|| {
                     let chunk = Chunk::default();

@@ -1156,7 +1156,7 @@ fn a_detected_deadlock_aborts_the_statement_that_closes_the_cycle() {
         }
     });
     // The first transaction waits on k2 before the second closes the cycle.
-    std::thread::sleep(Duration::from_millis(200));
+    tidb_goruntime::proc::sleep(Duration::from_millis(200));
     let failure = lock_keys_plain(&mut second, &[b"k1".to_vec()], LockWaitTime::AlwaysWait, &call)
         .unwrap_err();
     // Go `errors.Cause(err).(*tikverr.ErrDeadlock)`.

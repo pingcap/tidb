@@ -4,7 +4,7 @@
 
 use super::*;
 use std::sync::atomic::AtomicI32;
-use std::sync::mpsc;
+use tidb_goruntime::chan as mpsc;
 use std::time::Instant;
 
 fn unavailable(_: &Context, _: &str, _: &str) -> Result<KsRuntime, String> {
@@ -208,7 +208,7 @@ fn test_keyspace_active_jobs_cancellation_stops_unchecked_work() {
     }
     let (ctx, cancel) = Context::with_cancel(&Context::background());
     let calls = AtomicI32::new(0);
-    let (started_tx, started_rx) = mpsc::channel();
+    let (started_tx, started_rx) = mpsc::unbounded();
     let started_tx = Mutex::new(Some(started_tx));
     let acquire = |ctx: &Context, _: &str, _: &str| -> Result<KsRuntime, String> {
         if calls.fetch_add(1, Ordering::AcqRel) == 0 {
@@ -217,7 +217,7 @@ fn test_keyspace_active_jobs_cancellation_stops_unchecked_work() {
         let _ = ctx.done().recv();
         Err(ctx.err().unwrap().to_string())
     };
-    let answer = std::thread::scope(|scope| {
+    let answer = tidb_goruntime::thread::scope(|scope| {
         let request = scope.spawn(|| with_acquire(&acquire).serve_http("POST", r#"{"keyspaces":["ks1","ks2","ks3"]}"#, &ctx));
         let cancel_on_exit = OnDrop(|| cancel.cancel());
         started_rx.recv_timeout(Duration::from_secs(5)).expect("keyspace check did not start");
@@ -242,9 +242,9 @@ fn test_keyspace_active_jobs_overlapping_requests() {
         return;
     }
     for cancel_request in [false, true] {
-        let (started_tx, started_rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::unbounded();
         let started_tx = Mutex::new(Some(started_tx));
-        let (unblock_tx, unblock_rx) = mpsc::channel::<()>();
+        let (unblock_tx, unblock_rx) = mpsc::unbounded::<()>();
         let unblock_rx = Mutex::new(unblock_rx);
         let first = |_: &Context, _: &str, _: &str| -> Result<KsRuntime, String> {
             started_tx.lock().unwrap().take().unwrap().send(()).unwrap();
@@ -258,7 +258,7 @@ fn test_keyspace_active_jobs_overlapping_requests() {
             Err("keyspace unavailable".to_owned())
         };
         let (ctx, cancel) = Context::with_cancel(&Context::background());
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             let request = scope.spawn(|| with_acquire(&first).serve_http("POST", r#"{"keyspaces":["ks1"]}"#, &ctx));
             let unblock = OnDrop(|| {
                 let _ = unblock_tx.send(());
@@ -271,7 +271,7 @@ fn test_keyspace_active_jobs_overlapping_requests() {
             let answer = post(&with_acquire(&second), r#"{"keyspaces":["ks2"]}"#);
             assert_eq!(answer.code, 429, "{}", answer.body);
             if cancel_request {
-                std::thread::sleep(Duration::from_millis(100));
+                tidb_goruntime::proc::sleep(Duration::from_millis(100));
                 assert!(!request.is_finished(), "cancellation returned before the worker exited");
                 assert_eq!(
                     post(&with_acquire(&second), r#"{"keyspaces":["ks2"]}"#).code,
@@ -303,15 +303,15 @@ fn test_keyspace_active_jobs_concurrency() {
         (r#","concurrency":2"#, 2),
         (r#","concurrency":100"#, 12),
     ] {
-        let (started_tx, started_rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::unbounded();
         let started_tx = Mutex::new(started_tx);
-        let (unblock_tx, unblock_rx) = crossbeam_channel::unbounded::<()>();
+        let (unblock_tx, unblock_rx) = tidb_goruntime::chan::unbounded::<()>();
         let (current, peak) = (AtomicI32::new(0), AtomicI32::new(0));
         let acquire = |ctx: &Context, _: &str, _: &str| -> Result<KsRuntime, String> {
             let n = current.fetch_add(1, Ordering::AcqRel) + 1;
             peak.fetch_max(n, Ordering::AcqRel);
             started_tx.lock().unwrap().send(()).unwrap();
-            let outcome = crossbeam_channel::select! {
+            let outcome = tidb_goruntime::select! {
                 recv(unblock_rx) -> _ => Err("keyspace unavailable".to_owned()),
                 recv(ctx.done()) -> _ => Err(ctx.err().unwrap().to_string()),
             };
@@ -322,7 +322,7 @@ fn test_keyspace_active_jobs_concurrency() {
             r#"{{"keyspaces":["ks1","ks2","ks3","ks4","ks5","ks6","ks7","ks8","ks9","ks10","ks11","ks12","ks13"]{raw}}}"#
         );
         let mut unblock_tx = Some(unblock_tx);
-        let answer = std::thread::scope(|scope| {
+        let answer = tidb_goruntime::thread::scope(|scope| {
             let request = scope.spawn(|| post(&with_acquire(&acquire), &body));
             let unblock = OnDrop(|| drop(unblock_tx.take()));
             for _ in 0..want {
@@ -408,9 +408,9 @@ fn test_keyspace_active_jobs_response_and_admission_wait_for_teardown() {
     }
     let (_store, domain) = mock_domain();
     let events = Arc::new(Mutex::new(Vec::new()));
-    let (release_tx, release_rx) = mpsc::channel::<bool>();
+    let (release_tx, release_rx) = mpsc::unbounded::<bool>();
     let release_tx = Mutex::new(release_tx);
-    let (unblock_tx, unblock_rx) = mpsc::channel::<()>();
+    let (unblock_tx, unblock_rx) = mpsc::unbounded::<()>();
     let unblock_rx = Mutex::new(unblock_rx);
     let runtime: KsRuntime = Arc::new(TestRuntime {
         domain,
@@ -428,14 +428,14 @@ fn test_keyspace_active_jobs_response_and_admission_wait_for_teardown() {
         acquired.store(true, Ordering::Release);
         Err("keyspace unavailable".to_owned())
     };
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         let request = scope.spawn(|| post(&with_acquire(&acquire), r#"{"keyspaces":["user_ks"]}"#));
         let unblock = OnDrop(|| {
             let _ = unblock_tx.send(());
         });
         let close_if_idle = release_rx.recv_timeout(Duration::from_secs(5)).expect("polling did not release its runtime");
         assert!(close_if_idle, "polling must start teardown instead of retaining an idle runtime");
-        std::thread::sleep(Duration::from_millis(100));
+        tidb_goruntime::proc::sleep(Duration::from_millis(100));
         assert!(!request.is_finished(), "polling responded before runtime teardown finished");
         let answer = post(&with_acquire(&next), r#"{"keyspaces":["another_ks"]}"#);
         assert_eq!(answer.code, 429, "{}", answer.body);

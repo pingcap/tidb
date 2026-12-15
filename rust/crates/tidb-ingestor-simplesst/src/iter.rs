@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver};
+use tidb_goruntime::chan::{bounded, Receiver};
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 
@@ -69,7 +69,7 @@ where
     let opened: Vec<Result<R>> = if openers.len() == 1 {
         openers.into_iter().map(|f| f()).collect()
     } else {
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             let handles: Vec<_> = openers.into_iter().map(|f| scope.spawn(f)).collect();
             handles
                 .into_iter()
@@ -603,7 +603,7 @@ impl MergePropBaseIter {
         };
         let limit = limit.min(files as i64) as usize;
         let pre_open_limit = (limit * 2).min(files);
-        let (pre_open_tx, pre_open_rx) = sync_channel::<PreOpened>(pre_open_limit - limit);
+        let (pre_open_tx, pre_open_rx) = bounded::<PreOpened>(pre_open_limit - limit);
         let pre_open = Arc::new(Mutex::new(Some(pre_open_rx)));
 
         let paths: Vec<String> = multi_stat.filenames.iter().map(|f| f[1].clone()).collect();
@@ -613,13 +613,13 @@ impl MergePropBaseIter {
             std::thread::spawn(move || {
                 let mut openers = Vec::new();
                 for path in paths {
-                    let (async_tx, async_rx) = sync_channel(1);
+                    let (async_tx, async_rx) = bounded(1);
                     let (ctx, store) = (ctx.clone(), Arc::clone(&store));
                     openers.push(std::thread::spawn(move || {
                         let rd = StatsReader::new(&ctx, store.as_ref(), &path, 250 * 1024)
                             .map(|r| StatReaderProxy { p: path, r });
                         // The iterator was closed: close what was opened.
-                        if let Err(std::sync::mpsc::SendError(Ok(mut rd))) = async_tx.send(rd) {
+                        if let Err(tidb_goruntime::chan::SendError(Ok(mut rd))) = async_tx.send(rd) {
                             let _ = SortedReader::close(&mut rd);
                         }
                     }));

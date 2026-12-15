@@ -18,7 +18,7 @@
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 
-use crossbeam_channel::{bounded, Receiver, Sender};
+use tidb_goruntime::chan::{bounded, Receiver, Sender};
 use tidb_gocontext::{CancelFunc, Context};
 
 use crate::errors::{Error, Result};

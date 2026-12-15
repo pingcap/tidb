@@ -853,9 +853,10 @@ pub struct Session {
     /// Where `ADMIN SHOW DDL JOBS` and `information_schema.DDL_JOBS` read
     /// the cluster's DDL jobs; the catalog's own history without one.
     ddl_job_history_store: Option<std::sync::Arc<dyn DdlJobHistoryStore>>,
-    /// Go `dom.DDL().OwnerManager()`, which `ADMIN SHOW DDL` and a reader
-    /// sent to the DDL owner ask for the owner (`getDDLOwner`).
-    ddl_owner_manager: Option<std::sync::Arc<dyn tidb_owner::Manager>>,
+    /// The DDL owner manager and the related-table set every statement's
+    /// context reaches, with the context's callbacks over them built once
+    /// ([`StatementHandles`]).
+    statement_handles: StatementHandles,
     /// Go's session-local `SessionStatsItem`, swept into the statistics
     /// handle independently of statement execution.
     stats_collector: Option<std::sync::Arc<tidb_stats_handle_usage::SessionStatsItem>>,
@@ -885,9 +886,6 @@ pub struct Session {
     /// The tables the running statement has already locked: Go's
     /// `GetRelatedTableForMDL().Load(id)` check, so each is recorded once.
     mdl_statement_tables: std::sync::Arc<tidb_goruntime::sync::Mutex<std::collections::HashSet<i64>>>,
-    /// Go `StmtCtx.RelatedTableIDs`: the tables, views and sequences the
-    /// statement's planner resolved; a statement starts with none.
-    pub(crate) stmt_related_table_ids: std::sync::Arc<tidb_goruntime::sync::Mutex<std::collections::BTreeSet<i64>>>,
     /// Go `ExecuteStmt(ctx, ...)`'s `ctx`: the running statement's context,
     /// which a materialized view task's context derives from (Go
     /// `newMVTaskCancelController(kctx)`); a connection's statements run
@@ -1010,21 +1008,17 @@ pub struct Session {
     /// which is why every check through it falls back to the pre-existing
     /// bit above rather than treating an absent registry as "no privilege".
     privileges: Option<tidb_privilege::PrivilegeRegistry>,
-    /// Go `UserPrivileges.extensionAccessCheckFuncs`, bound with the
-    /// privilege manager ([`Session::attach_privileges`]).
-    extension_access_check_funcs: Vec<tidb_extension::AccessCheckFunc>,
+    /// Go `UserPrivileges`' extension access checks and auth-plugin
+    /// verification, the read-only bypass, and the statement privilege
+    /// checks built over them ([`identity::PrivilegeExtras`]).
+    privilege_extras: identity::PrivilegeExtras,
     session_extensions: tidb_extension::SessionExtensions,
     extension_statement: Option<extension::StatementFacts>,
-    auth_plugin_verification: Option<tidb_privilege::AuthPluginVerification>,
     /// Go's process-wide `privileges.SkipWithGrant` admission copied onto
     /// this connection by the front end. The registry remains attached for
     /// account/role storage, while authorization readers treat the session
     /// as unrestricted.
     privilege_bypassed: bool,
-    /// Go `ctx.Value(schemaReadOnlyBypassKey{})` (bf712cf67f6): the
-    /// databases a trusted internal operation may write while read-only
-    /// (`WithInternalSchemaReadOnlyBypass`).
-    pub(crate) schema_read_only_bypass: Vec<String>,
     /// Go `InfoSyncer().GetSessionManager()` for a session with no process
     /// entry of its own (internal work): the node's process registry, which
     /// `TIDB_TRX` reads in its place.
@@ -1317,7 +1311,7 @@ impl Session {
             global_ids: None,
             regions: std::sync::Arc::new(tidb_kv::region_map::LocalRegionStore::default()),
             ddl_job_history_store: None,
-            ddl_owner_manager: None,
+            statement_handles: StatementHandles::default(),
             stats_collector: None,
             transaction_table_delta: std::sync::Arc::new(
                 tidb_variable::table_delta::TableDeltaMap::new(),
@@ -1325,7 +1319,6 @@ impl Session {
             mdl_related_tables: None,
             mdl_statement_locks: MdlStatementLocks::Off,
             mdl_statement_tables: std::sync::Arc::default(),
-            stmt_related_table_ids: std::sync::Arc::default(),
             exec_ctx: tidb_gocontext::Context::background(),
             refresh_plan_input: None,
             statement_var_cache: std::cell::RefCell::new(None),
@@ -1359,12 +1352,10 @@ impl Session {
             process: None,
             has_process_priv: false,
             privileges: None,
-            extension_access_check_funcs: Vec::new(),
+            privilege_extras: identity::PrivilegeExtras::default(),
             session_extensions: tidb_extension::SessionExtensions::default(),
             extension_statement: None,
-            auth_plugin_verification: None,
             privilege_bypassed: false,
-            schema_read_only_bypass: Vec::new(),
             domain_process_registry: None,
             prepared_statements: prepared_statements::PreparedStore::default(),
             protocol_session_states: Default::default(),
@@ -1947,15 +1938,12 @@ impl Session {
     /// a transaction that activated but did not commit -- read-only, rolled
     /// back, stale -- records the same struct with only scope and start set,
     /// zeros included, because Go marshals the whole thing.
+    ///
+    /// Kept as its start timestamp and rendered when read: Go marshals the
+    /// JSON at every statement that ends a transaction, though only a read of
+    /// `@@tidb_last_txn_info` sees it.
     pub(crate) fn set_last_txn_info_started(&mut self, start_ts: u64) {
-        self.vars.last_txn_info.set(
-            tikv_client::transaction::TxnInfo {
-                txn_scope: "global".to_owned(),
-                start_ts,
-                ..Default::default()
-            }
-            .marshal(),
-        );
+        self.vars.last_txn_info.set_started(start_ts);
     }
 
     pub(crate) fn last_txn_info_value(&self) -> String {
@@ -2186,7 +2174,7 @@ impl Session {
 
     /// Installs the node's DDL owner manager.
     pub fn set_ddl_owner_manager(&mut self, owner: std::sync::Arc<dyn tidb_owner::Manager>) {
-        self.ddl_owner_manager = Some(owner);
+        self.statement_handles.set_ddl_owner_manager(owner);
     }
 
     /// Whether the BDR role lives in an installed store.
@@ -2395,21 +2383,36 @@ impl Session {
             // statement's plan is nil (a binary EXECUTE, a statement that
             // failed before it planned); any other plan replaces it.
             let mut previous = std::mem::take(&mut *cell);
+            let mut evicted = tidb_stmtctx::process_plan::ProcessPlanInfo::default();
             if previous.plan.is_some() || previous.explain_marker {
-                previous.previous_plan = previous.plan.take();
-                previous.previous_runtime_stats_coll = previous.runtime_stats_coll.take();
+                evicted.previous_plan = std::mem::replace(&mut previous.previous_plan, previous.plan.take());
+                evicted.previous_runtime_stats_coll = std::mem::replace(
+                    &mut previous.previous_runtime_stats_coll,
+                    previous.runtime_stats_coll.take(),
+                );
                 previous.previous_explain = previous.explain_marker;
                 previous.previous_brief_binary_plan = std::mem::take(&mut previous.brief_binary_plan);
-                previous.previous_brief_plan_source = previous.finished_brief_plan_source.take();
                 previous.previous_in_execute = previous.in_execute;
             }
-            cell.previous_plan = previous.previous_plan;
-            cell.previous_brief_binary_plan = previous.previous_brief_binary_plan;
-            cell.previous_brief_plan_source = previous.previous_brief_plan_source;
+            cell.previous_plan = previous.previous_plan.take();
+            cell.previous_brief_binary_plan = std::mem::take(&mut previous.previous_brief_binary_plan);
             cell.previous_in_execute = previous.previous_in_execute;
-            cell.previous_runtime_stats_coll = previous.previous_runtime_stats_coll;
+            cell.previous_runtime_stats_coll = previous.previous_runtime_stats_coll.take();
             cell.previous_explain = previous.previous_explain;
+            drop(cell);
+            // A session no connection drives (an internal one) never
+            // releases: what the previous statement left goes now.
+            self.statement_handles.deferred_drops.clear();
+            self.statement_handles.deferred_drops.push(evicted);
+            self.statement_handles.deferred_drops.push(previous);
         }
+    }
+
+    /// Releases what statements evicted ([`StatementHandles::deferred_drops`]):
+    /// the connection calls it once a response is flushed, before it waits
+    /// for the next command.
+    pub fn release_deferred_drops(&mut self) {
+        self.statement_handles.deferred_drops.clear();
     }
 
     pub(crate) fn mark_planless_statement(&self, succeeded: bool) {
@@ -2427,29 +2430,32 @@ impl Session {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if cell.plan.is_none() {
             cell.explain_marker = true;
-            // The marker hides the previous plan from every reader, and the
-            // next statement replaces it, so its pending render (which holds
-            // that statement's context and catalog snapshot) is dropped now
-            // rather than kept by an idle connection.
-            cell.previous_brief_plan_source = None;
         }
     }
 
-    /// Go `SetProcessInfo(..., mysql.ComSleep, ...)` re-encodes the finished
-    /// statement's brief plan now; here its source moves to the finished slot
-    /// and is rendered when the process info is first read.
-    fn retire_brief_plan_source(&self) {
-        let mut cell = self
+    fn materialize_brief_binary_plan_if_pending(&self) {
+        // Go `SetProcessInfo` builds `BriefBinaryPlan` before it publishes
+        // the process info: the encoding holds no lock, and readers see the
+        // previous plan until then. The cell's lock is also taken by the
+        // statement's RPC taggers, from the transaction's background commit
+        // among others.
+        let source = self
             .process_plan_info
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(source) = cell.brief_plan_source.take() {
-            cell.finished_brief_plan_source = Some(source);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .brief_plan_source
+            .take();
+        if let Some(source) = source {
+            let plan = (source.0)();
+            self.process_plan_info
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .brief_binary_plan = plan;
         }
     }
 
     pub fn refresh_process_status(&self) {
-        self.retire_brief_plan_source();
+        self.materialize_brief_binary_plan_if_pending();
         if let Some(guard) = &self.process {
             guard.statement_finished(&self.vars.current_db, self.server_status_2_str_static());
         }
@@ -3224,7 +3230,7 @@ impl Session {
 
     /// Go `dom.StatsHandle().DDL().DDLEventCh()` on this session's node.
     #[doc(hidden)]
-    pub fn stats_ddl_event_ch_for_test(&self) -> crossbeam_channel::Receiver<tidb_ddl_notifier::SchemaChangeEvent> {
+    pub fn stats_ddl_event_ch_for_test(&self) -> tidb_goruntime::chan::Receiver<tidb_ddl_notifier::SchemaChangeEvent> {
         self.node().stats_ddl_event_ch()
     }
 
@@ -3422,6 +3428,10 @@ impl Session {
         } else {
             self.stmt_ctx_shared = Arc::default();
         }
+        // Go's `NewRuntimeStatsColl(reuseObj)` at this boundary.
+        self.vars
+            .get_or_init_cached_stmt_ctx(tidb_sessionctx::CachedStmtCtx::new)
+            .begin_statement();
         self.begin_process_plan_info();
         // Go's fresh `StmtCtx.StaleTSOProvider` per statement.
         self.stale_tso_now = None;
@@ -3431,7 +3441,7 @@ impl Session {
         // Go `session.ExecuteStmt`, after `LazyTxn.onStmtStart`.
         tidb_failpoint::inject("github.com/pingcap/tidb/pkg/session/mockStmtSlow", |value| {
             if sql.contains("/* sleep */") {
-                std::thread::sleep(std::time::Duration::from_millis(
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(
                     value.as_int().unwrap_or_default().max(0) as u64,
                 ));
             }
@@ -3460,10 +3470,12 @@ impl Session {
     /// cache, and the execution that follows opens no second boundary. A
     /// boundary the sandbox refuses stays closed, and the statement's
     /// lifecycle reports the refusal.
-    pub fn reset_context_of_prepared_stmt(&mut self, sql: &str, stmt: &Stmt) {
+    /// `retained` is the statement PREPARE kept when `stmt` is it: its
+    /// observation defers the binding normalization to the summary.
+    pub fn reset_context_of_prepared_stmt(&mut self, sql: &str, stmt: &Stmt, retained: Option<&Arc<Stmt>>) {
         self.close_context_of_prepared_stmt();
         if self.begin_statement_execution(sql).is_ok() {
-            self.begin_prepared_statement_boundary(stmt, None);
+            self.begin_prepared_statement_boundary_retained(stmt, None, retained);
             self.context_of_stmt_reset = true;
             self.statement_boundary_open = true;
         }
@@ -3698,7 +3710,7 @@ impl Session {
         Option<crate::txn_manager::CachedTableRenewLease>,
         tidb_store_driver_error::sql_query_error::SqlQueryError,
     > {
-        let now = std::time::Instant::now();
+        let now = tidb_goruntime::time::Instant::now();
         let renew = crate::txn_manager::CachedTableRenewLease::start(&self.txn_cached_tables)?;
         if renew.is_some() {
             self.wait_lock_lease_time += now.elapsed();
@@ -3750,7 +3762,7 @@ impl Session {
         }
         if self.routed_statement_observation_depth == 0 {
             self.mark_planless_statement(result.is_ok());
-            self.retire_brief_plan_source();
+            self.materialize_brief_binary_plan_if_pending();
             if let Some(guard) = &self.process {
                 guard.statement_finished_with_affected_rows(
                     affected_rows,
@@ -3980,7 +3992,7 @@ mod session_source_tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut sample = global.get_index_usage(41, 7);
         while sample.query_total == 0 && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
             sample = global.get_index_usage(41, 7);
         }
         assert_eq!(sample.query_total, 1);
@@ -4505,5 +4517,69 @@ impl PipelinedDmlDecision {
             autocommit: this.is_autocommit(),
             phases: this.statement_observation.as_ref().map(|observation| Arc::clone(&observation.phases)),
         }
+    }
+}
+
+/// Session-lifetime values every statement context takes, and the context's
+/// callbacks over them, built once rather than per statement (Go's
+/// `StmtCtx` reaches them through the session).
+pub(crate) struct StatementHandles {
+    /// Go `dom.DDL().OwnerManager()`, which `ADMIN SHOW DDL` and a reader
+    /// sent to the DDL owner ask for the owner (`getDDLOwner`).
+    ddl_owner_manager: Option<std::sync::Arc<dyn tidb_owner::Manager>>,
+    /// Go `IsDDLOwner` over [`Self::ddl_owner_manager`]: a session with no
+    /// owner manager runs its node's DDL itself, as Go's mock store's one
+    /// node is the owner.
+    ddl_owner_info: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Go `StmtCtx.RelatedTableIDs`: the tables, views and sequences the
+    /// statement's planner resolved; a statement starts with none.
+    pub(crate) stmt_related_table_ids: std::sync::Arc<tidb_goruntime::sync::Mutex<std::collections::BTreeSet<i64>>>,
+    /// The recorder into [`Self::stmt_related_table_ids`].
+    related_table_ids_recorder: tidb_variable::MdlRelatedTableRecorder,
+    /// What a statement evicted and nothing reads again (the process row's
+    /// plan and runtime stats from two statements back), released once its
+    /// response is flushed ([`Session::release_deferred_drops`]): Go's
+    /// collector frees them off the request path, and freeing them here as
+    /// the next statement starts cost ~3 us of its latency.
+    deferred_drops: Vec<tidb_stmtctx::process_plan::ProcessPlanInfo>,
+}
+
+impl Default for StatementHandles {
+    fn default() -> Self {
+        let stmt_related_table_ids: std::sync::Arc<tidb_goruntime::sync::Mutex<std::collections::BTreeSet<i64>>> =
+            std::sync::Arc::default();
+        let ids = std::sync::Arc::clone(&stmt_related_table_ids);
+        Self {
+            ddl_owner_manager: None,
+            ddl_owner_info: Self::owner_info(None),
+            stmt_related_table_ids,
+            related_table_ids_recorder: std::sync::Arc::new(move |id| {
+                ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id);
+            }),
+            deferred_drops: Vec::new(),
+        }
+    }
+}
+
+impl StatementHandles {
+    fn owner_info(owner: Option<std::sync::Arc<dyn tidb_owner::Manager>>) -> std::sync::Arc<dyn Fn() -> bool + Send + Sync> {
+        std::sync::Arc::new(move || owner.as_ref().is_none_or(|owner| owner.is_owner()))
+    }
+
+    fn set_ddl_owner_manager(&mut self, owner: std::sync::Arc<dyn tidb_owner::Manager>) {
+        self.ddl_owner_info = Self::owner_info(Some(std::sync::Arc::clone(&owner)));
+        self.ddl_owner_manager = Some(owner);
+    }
+
+    pub(crate) fn ddl_owner_manager(&self) -> Option<&std::sync::Arc<dyn tidb_owner::Manager>> {
+        self.ddl_owner_manager.as_ref()
+    }
+
+    pub(crate) fn ddl_owner_info(&self) -> std::sync::Arc<dyn Fn() -> bool + Send + Sync> {
+        std::sync::Arc::clone(&self.ddl_owner_info)
+    }
+
+    pub(crate) fn related_table_ids_recorder(&self) -> tidb_variable::MdlRelatedTableRecorder {
+        std::sync::Arc::clone(&self.related_table_ids_recorder)
     }
 }

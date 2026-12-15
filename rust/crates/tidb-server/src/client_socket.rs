@@ -408,7 +408,7 @@ mod goroutine_io_tests {
         let start = Instant::now();
         while !sibling_ran.load(Ordering::SeqCst) {
             assert!(start.elapsed() < Duration::from_secs(10), "the writer blocked its worker");
-            std::thread::sleep(Duration::from_millis(1));
+            tidb_goruntime::proc::sleep(Duration::from_millis(1));
         }
         let mut received = 0;
         let mut buffer = vec![0_u8; 1 << 16];
@@ -433,7 +433,7 @@ mod goroutine_io_tests {
         .join()
         .unwrap();
         let drainer = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
+            tidb_goruntime::proc::sleep(Duration::from_millis(50));
             let mut received = 0;
             let mut buffer = vec![0_u8; 1 << 16];
             while received < BYTES + 1 {

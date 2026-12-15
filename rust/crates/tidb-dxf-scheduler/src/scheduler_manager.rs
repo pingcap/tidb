@@ -78,7 +78,7 @@ pub struct Manager {
     logger: tidb_logutil::Logger,
     /// Buffers a finish signal per concurrent task at the largest
     /// `maxConcurrentTask`, so raising the limit after start drops none.
-    finish_ch: (crossbeam_channel::Sender<()>, crossbeam_channel::Receiver<()>),
+    finish_ch: (tidb_goruntime::chan::Sender<()>, tidb_goruntime::chan::Receiver<()>),
     mu: RwLock<Schedulers>,
     node_res: tidb_dxf::NodeResource,
     /// Go's `infosync` global: the cluster's server infos.
@@ -125,7 +125,7 @@ impl Manager {
             initialized: AtomicBool::new(false),
             server_id: server_id.to_owned(),
             logger,
-            finish_ch: crossbeam_channel::bounded(MAX_CONCURRENT_TASK_UPPER_BOUND as usize),
+            finish_ch: tidb_goruntime::chan::bounded(MAX_CONCURRENT_TASK_UPPER_BOUND as usize),
             mu: RwLock::new(Schedulers::default()),
             node_res,
             server_info,
@@ -226,20 +226,20 @@ impl Manager {
         self.start_daemons();
         self.spawn("collect", |sm| sm.collect_loop());
         self.spawn("live-nodes", |sm| {
-            let ticker = crossbeam_channel::tick(crate::nodes::nodes_check_interval());
+            let ticker = tidb_goruntime::chan::tick(crate::nodes::nodes_check_interval());
             let done = sm.ctx.done();
             loop {
-                crossbeam_channel::select! {
+                tidb_goruntime::select! {
                     recv(done) -> _ => return,
                     recv(ticker) -> _ => sm.node_mgr.maintain_live_nodes(&sm.ctx, sm.server_info.as_ref(), sm.task_mgr.as_ref()),
                 }
             }
         });
         self.spawn("refresh-nodes", |sm| {
-            let ticker = crossbeam_channel::tick(crate::nodes::nodes_check_interval());
+            let ticker = tidb_goruntime::chan::tick(crate::nodes::nodes_check_interval());
             let done = sm.ctx.done();
             loop {
-                crossbeam_channel::select! {
+                tidb_goruntime::select! {
                     recv(done) -> _ => return,
                     recv(ticker) -> _ => sm.node_mgr.refresh_nodes(&sm.ctx, sm.task_mgr.as_ref(), &sm.slot_mgr),
                 }
@@ -282,11 +282,11 @@ impl Manager {
     /// Go `scheduleTaskLoop`.
     fn schedule_task_loop(self: &Arc<Self>) {
         self.logger.info("schedule task loop start", &[]);
-        let ticker = crossbeam_channel::tick(read(&CHECK_TASK_RUNNING_INTERVAL));
+        let ticker = tidb_goruntime::chan::tick(read(&CHECK_TASK_RUNNING_INTERVAL));
         let done = self.ctx.done();
         let task_changed = tidb_dxf_handle::TASK_CHANGED_CH.1.clone();
         loop {
-            crossbeam_channel::select! {
+            tidb_goruntime::select! {
                 recv(done) -> _ => {
                     self.logger.info("schedule task loop exits", &[]);
                     return;
@@ -403,10 +403,10 @@ impl Manager {
         self.logger.info("subtask table gc loop start", &[]);
         let mut history_subtask_table_gc_interval = DEFAULT_HISTORY_SUBTASK_TABLE_GC_INTERVAL;
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/dxf/framework/scheduler/historySubtaskTableGcInterval", &mut history_subtask_table_gc_interval);
-        let ticker = crossbeam_channel::tick(history_subtask_table_gc_interval);
+        let ticker = tidb_goruntime::chan::tick(history_subtask_table_gc_interval);
         let done = self.ctx.done();
         loop {
-            crossbeam_channel::select! {
+            tidb_goruntime::select! {
                 recv(done) -> _ => {
                     self.logger.info("subtask history table gc loop exits", &[]);
                     return;
@@ -505,11 +505,11 @@ impl Manager {
     fn clean_task_loop(self: &Arc<Self>) {
         self.logger.info("cleanup loop start", &[]);
         self.drain_clean_task_batches();
-        let ticker = crossbeam_channel::tick(read(&DEFAULT_CLEAN_UP_INTERVAL));
+        let ticker = tidb_goruntime::chan::tick(read(&DEFAULT_CLEAN_UP_INTERVAL));
         let done = self.ctx.done();
         let finish = self.finish_ch.1.clone();
         loop {
-            crossbeam_channel::select! {
+            tidb_goruntime::select! {
                 recv(done) -> _ => {
                     self.logger.info("cleanup loop exits", &[]);
                     return;
@@ -634,7 +634,7 @@ impl Manager {
     /// Go `collectLoop`.
     fn collect_loop(self: &Arc<Self>) {
         self.logger.info("collect loop start", &[]);
-        let ticker = crossbeam_channel::tick(DEFAULT_COLLECT_METRICS_INTERVAL);
+        let ticker = tidb_goruntime::chan::tick(DEFAULT_COLLECT_METRICS_INTERVAL);
         let mut const_labels = HashMap::new();
         // we might create multiple domains in the same process in tests, we will
         // add a unique label to avoid conflict.
@@ -646,7 +646,7 @@ impl Manager {
         let registered = prometheus::default_registry().register(Box::new(SharedCollector(Arc::clone(&metric_collector))));
         let done = self.ctx.done();
         loop {
-            crossbeam_channel::select! {
+            tidb_goruntime::select! {
                 recv(done) -> _ => {
                     self.logger.info("collect loop exits", &[]);
                     break;

@@ -31,7 +31,8 @@ pub use types::{
 };
 pub use value::Value;
 pub use variables::{
-    KillSignalHandler, Variables, DEFAULT_VARIABLES, DEF_BACKOFF_LOCK_FAST, DEF_BACKOFF_WEIGHT,
+    default_variables, KillSignalHandler, Variables, DEFAULT_VARIABLES, DEF_BACKOFF_LOCK_FAST,
+    DEF_BACKOFF_WEIGHT,
 };
 
 pub struct HexRepr<'a>(pub &'a [u8]);

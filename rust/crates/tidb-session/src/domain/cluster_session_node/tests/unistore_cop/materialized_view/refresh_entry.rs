@@ -196,7 +196,7 @@ fn test_cancel_materialized_view_refresh_sql() {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while single_value(&mut tk, "select count(*) from mysql.tidb_mview_refresh_hist where refresh_status='running'") != "1" {
             assert!(std::time::Instant::now() < deadline, "{mode}: the refresh never reached its running history row");
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
         }
         let job_id = single_value(&mut tk, "select refresh_job_id from mysql.tidb_mview_refresh_hist where refresh_status='running'");
         must_exec_all(&mut tk, &["create user 'refresh_cancel_u'@'%' identified by 'abc'"]);

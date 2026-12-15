@@ -9,7 +9,7 @@ use tidb_gocontext::{Context, CtxError};
 const RATE_PER_SEC_MULTIPLIER: usize = 1000;
 struct Waiter {
     weight: usize,
-    ready: crossbeam_channel::Sender<()>,
+    ready: tidb_goruntime::chan::Sender<()>,
 }
 struct StoreState {
     used: usize,
@@ -128,7 +128,7 @@ impl IngestLimiter {
         if self.max_req_in_flight == 0 {
             return Ok(());
         }
-        let (ready, wait) = crossbeam_channel::bounded(1);
+        let (ready, wait) = tidb_goruntime::chan::bounded(1);
         {
             let mut s = store.state.lock().unwrap();
             if n <= self.max_req_in_flight.saturating_sub(s.used) && s.waiters.is_empty() {
@@ -144,7 +144,7 @@ impl IngestLimiter {
                 });
             }
         }
-        crossbeam_channel::select! {
+        tidb_goruntime::select! {
             recv(wait) -> _ => Ok(()),
             recv(self.ctx.done()) -> _ => {
                 let mut s = store.state.lock().unwrap();
@@ -212,7 +212,7 @@ mod tests {
     fn test_concurrency_limit() {
         let l = Arc::new(IngestLimiter::new(Context::background(), 1000, 1000.0));
         l.acquire(0, 1000).unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = tidb_goruntime::chan::unbounded();
         let worker = l.clone();
         let thread = std::thread::spawn(move || {
             worker.acquire(0, 1).unwrap();
@@ -253,7 +253,7 @@ mod tests {
         let (ctx, cancel) = Context::with_cancel(&Context::background());
         let l = Arc::new(IngestLimiter::new(ctx, concurrency, rate));
         l.acquire(0, 1).unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = tidb_goruntime::chan::unbounded();
         let worker = l.clone();
         let thread = std::thread::spawn(move || tx.send(worker.acquire(0, 1)).unwrap());
         cancel.cancel();

@@ -599,7 +599,7 @@ fn shutdown_stops_acceptance_and_forces_a_stalled_connection_after_grace() {
     let deadline = Instant::now() + Duration::from_secs(2);
     while tracker.active() != 1 {
         assert!(Instant::now() < deadline, "connection was not admitted");
-        std::thread::sleep(Duration::from_millis(1));
+        tidb_goruntime::proc::sleep(Duration::from_millis(1));
     }
     shutdown.shutdown();
     server.join().unwrap();
@@ -643,7 +643,7 @@ fn forced_shutdown_cancels_an_inflight_com_query_before_joining_worker() {
             Instant::now() < deadline,
             "COM_QUERY did not enter result pulling"
         );
-        std::thread::sleep(Duration::from_millis(1));
+        tidb_goruntime::proc::sleep(Duration::from_millis(1));
     }
 
     // A second connection waits on the same command owner. Cancelling its
@@ -690,7 +690,7 @@ fn command_dispatch_exports_success_and_error_counters() {
     let deadline = Instant::now() + Duration::from_secs(3);
     while tracker.completed() == 0 {
         assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(1));
+        tidb_goruntime::proc::sleep(Duration::from_millis(1));
     }
     shutdown.shutdown();
     server.join().unwrap();
@@ -764,7 +764,7 @@ impl QuerySession for MetricsSession {
         statement: &tidb_server::PreparedGeneral,
         _values: &[tidb_param::PreparedValue],
     ) -> Result<tidb_server::GeneralExecuteOutcome<'a>, SqlQueryError> {
-        if statement.sql() != "BEGIN" {
+        if &**statement.sql() != "BEGIN" {
             return Err(SqlQueryError::unknown("only a prepared BEGIN is part of this fixture"));
         }
         Ok(tidb_server::GeneralExecuteOutcome::Write(tidb_executor::ddl_exec::WriteOutcome::default()))
@@ -798,7 +798,7 @@ fn query_metrics_use_post_dispatch_group_and_exclude_text_ddl() {
     let deadline = Instant::now() + Duration::from_secs(3);
     while tracker.completed() == 0 {
         assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(1));
+        tidb_goruntime::proc::sleep(Duration::from_millis(1));
     }
     shutdown.shutdown();
     server.join().unwrap();
@@ -854,7 +854,7 @@ fn prepared_execute_exports_cached_statement_label() {
     let deadline = Instant::now() + Duration::from_secs(3);
     while tracker.completed() == 0 {
         assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(1));
+        tidb_goruntime::proc::sleep(Duration::from_millis(1));
     }
     shutdown.shutdown();
     server.join().unwrap();
@@ -946,7 +946,7 @@ fn a_client_logs_in_over_the_unix_socket_like_go() {
     let deadline = Instant::now() + Duration::from_secs(5);
     while tracker.completed() < 2 {
         assert!(Instant::now() < deadline, "the client was never served");
-        std::thread::sleep(Duration::from_millis(5));
+        tidb_goruntime::proc::sleep(Duration::from_millis(5));
     }
     shutdown.shutdown();
     server.join().unwrap().unwrap();

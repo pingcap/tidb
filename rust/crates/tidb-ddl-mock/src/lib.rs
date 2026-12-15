@@ -276,7 +276,7 @@ impl Manager for MockManager {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
+    use tidb_goruntime::chan as mpsc;
     use std::time::Duration;
 
     use tidb_ddl::ddl_job_scheduler::{must_reload_schemas, UnSyncedJobTracker};
@@ -286,7 +286,7 @@ mod tests {
     #[test]
     fn schema_loader_and_scheduler_contract() {
         let loader = MockSchemaLoader::new();
-        let (_cancel, cancelled) = mpsc::channel();
+        let (_cancel, cancelled) = mpsc::unbounded();
         loader.expect().reload(|| Ok(()));
         must_reload_schemas(&loader, &cancelled, Duration::from_millis(10));
 
@@ -294,7 +294,7 @@ mod tests {
         loader.expect().reload(|| Ok(()));
         must_reload_schemas(&loader, &cancelled, Duration::from_millis(10));
 
-        let (cancel, cancelled) = mpsc::channel();
+        let (cancel, cancelled) = mpsc::unbounded();
         loader.expect().reload(move || {
             cancel.send(()).unwrap();
             Err("mock err".to_owned())

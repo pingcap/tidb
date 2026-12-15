@@ -996,7 +996,7 @@ impl RowContainer {
         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/util/chunk/testRowContainerDeadLock")
             .is_some_and(|value| value.bool())
         {
-            std::thread::sleep(std::time::Duration::from_secs(1));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_secs(1));
         }
         let guard = match prepare() {
             Ok(guard) => guard,

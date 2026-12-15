@@ -120,7 +120,7 @@ impl ConflictResolutionStepExecutor {
             let (pair_rx, reader) = tidb_ingestor_globalsort::read_kv_files_async(&ctx, Arc::clone(obj_store), ci.files.clone());
             let (handler_rxs, dispatch) = create_conflict_handler_channels(pair_rx, concurrency, target_idx.as_ref());
             let mut first_err: Option<Error> = None;
-            std::thread::scope(|scope| {
+            tidb_goruntime::thread::scope(|scope| {
                 let mut handles = Vec::new();
                 for (rx, encoder) in handler_rxs.into_iter().zip(encoders) {
                     let deleter = Deleter::new(

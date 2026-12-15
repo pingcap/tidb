@@ -510,7 +510,7 @@ pub fn new_stmt_record(info: &StmtExecInfo) -> StmtRecord {
         buffer.push_str(&go_to_lower(&value.table));
     }
     let table_names = buffer;
-    let mut plan_digest = info.plan_digest.clone();
+    let mut plan_digest = info.plan_digest.to_string();
     if plan_digest.is_empty() {
         // It comes here only when the plan is 'Point_Get'.
         plan_digest = info.lazy_info.plan_digest();
@@ -534,13 +534,13 @@ pub fn new_stmt_record(info: &StmtExecInfo) -> StmtRecord {
     // The sample stays unredacted in memory; the log writer redacts its
     // output copy (Go `marshalStmtRecordWithEvicted`).
     let sample_sql = match (&info.sensitive_stmt, &info.sample_params) {
-        (Some(secure_text), _) => secure_text.clone(),
+        (Some(secure_text), _) => secure_text.to_string(),
         (None, Some(params)) => format!("{}{params}", info.stmt_ctx.original_sql),
-        (None, None) => info.stmt_ctx.original_sql.clone(),
+        (None, None) => info.stmt_ctx.original_sql.to_string(),
     };
     StmtRecord {
-        schema_name: info.schema_name.clone(),
-        digest: info.digest.clone(),
+        schema_name: info.schema_name.to_string(),
+        digest: info.digest.to_string(),
         plan_digest,
         stmt_type: info.stmt_ctx.stmt_type.clone(),
         normalized_sql: format_sql(&info.normalized_sql),
@@ -549,10 +549,10 @@ pub fn new_stmt_record(info: &StmtExecInfo) -> StmtRecord {
         binding_sql,
         binding_digest,
         sample_sql: format_sql(&sample_sql),
-        charset: info.charset.clone(),
-        collation: info.collation.clone(),
+        charset: info.charset.to_string(),
+        collation: info.collation.to_string(),
         // PrevSQL is already truncated to cfg.Log.QueryLogMaxLen.
-        prev_sql: info.prev_sql.clone(),
+        prev_sql: info.prev_sql.to_string(),
         // SamplePlan needs to be decoded so it can't be truncated.
         sample_plan,
         sample_binary_plan: bin_plan,
@@ -563,9 +563,9 @@ pub fn new_stmt_record(info: &StmtExecInfo) -> StmtRecord {
         prepared: info.prepared,
         first_seen: info.start_time,
         last_seen: info.start_time,
-        keyspace_name: info.keyspace_name.clone(),
+        keyspace_name: info.keyspace_name.to_string(),
         keyspace_id: info.keyspace_id,
-        resource_group_name: info.resource_group_name.clone(),
+        resource_group_name: info.resource_group_name.to_string(),
         ..StmtRecord::default()
     }
 }
@@ -577,8 +577,8 @@ impl StmtRecord {
     pub fn add(&mut self, info: &StmtExecInfo) {
         self.is_internal = self.is_internal && info.is_internal;
         // Add user to auth users set.
-        if !info.user.is_empty() && !self.auth_users.contains(&info.user) {
-            self.auth_users.insert(info.user.clone());
+        if !info.user.is_empty() && !self.auth_users.contains(info.user.as_ref()) {
+            self.auth_users.insert(info.user.to_string());
         }
         self.exec_count += 1;
         if !info.succeed {
@@ -743,8 +743,8 @@ impl StmtRecord {
         }
         if !info.plan_cache_unqualified.is_empty() {
             self.plan_cache_unqualified_count += 1;
-            self.plan_cache_unqualified_last_reason
-                .clone_from(&info.plan_cache_unqualified);
+            self.plan_cache_unqualified_last_reason.clear();
+            self.plan_cache_unqualified_last_reason.push_str(&info.plan_cache_unqualified);
         }
         // SPM.
         self.plan_in_binding = info.plan_in_binding;
@@ -1431,7 +1431,7 @@ impl StmtExecLazyInfo for MockLazyInfo {
 /// Go's `util.NewRUDetailsWith(1.2, 3.4, 2*time.Millisecond)` and
 /// `&util.ExecDetails{}` arrive here as the already-loaded snapshots v1's
 /// `StmtExecInfo` carries.
-pub fn generate_stmt_exec_info_4_test(digest: &str) -> StmtExecInfo {
+pub fn generate_stmt_exec_info_4_test(digest: &str) -> StmtExecInfo<'static> {
     let tables = vec![
         TableEntry {
             db: "db1".to_owned(),
@@ -1450,17 +1450,17 @@ pub fn generate_stmt_exec_info_4_test(digest: &str) -> StmtExecInfo {
     sc.add_affected_rows(10000);
 
     StmtExecInfo {
-        schema_name: "schema_name".to_owned(),
-        charset: String::new(),
-        collation: String::new(),
-        normalized_sql: "normalized_sql".to_owned(),
+        schema_name: "schema_name".to_owned().into(),
+        charset: String::new().into(),
+        collation: String::new().into(),
+        normalized_sql: "normalized_sql".to_owned().into(),
         sensitive_stmt: None,
         sample_params: None,
-        digest: digest.to_owned(),
-        prev_sql: String::new(),
-        prev_sql_digest: String::new(),
-        plan_digest: "plan_digest".to_owned(),
-        user: "user".to_owned(),
+        digest: digest.to_owned().into(),
+        prev_sql: String::new().into(),
+        prev_sql_digest: String::new().into(),
+        plan_digest: "plan_digest".to_owned().into(),
+        user: "user".to_owned().into(),
         total_latency: Duration::from_nanos(10000),
         parse_latency: Duration::from_nanos(100),
         compile_latency: Duration::from_nanos(1000),
@@ -1534,9 +1534,9 @@ pub fn generate_stmt_exec_info_4_test(digest: &str) -> StmtExecInfo {
         result_rows: 0,
         tikv_exec_details: Some(ExecDetailsSnapshot::default()),
         prepared: false,
-        keyspace_name: "keyspace_a".to_owned(),
+        keyspace_name: "keyspace_a".to_owned().into(),
         keyspace_id: 1,
-        resource_group_name: "rg1".to_owned(),
+        resource_group_name: "rg1".to_owned().into(),
         ru_detail: Some(Arc::new(RuDetails::new_with(
             1.2,
             3.4,
@@ -1546,7 +1546,7 @@ pub fn generate_stmt_exec_info_4_test(digest: &str) -> StmtExecInfo {
             tidb_cpu_time: 20,
             tikv_cpu_time: 10000,
         },
-        plan_cache_unqualified: String::new(),
+        plan_cache_unqualified: String::new().into(),
         lazy_info: Arc::new(MockLazyInfo),
     }
 }
@@ -1711,7 +1711,7 @@ mod tests {
                 table: String::new(),
             },
         ];
-        info.normalized_sql = "x".repeat(DEFAULT_MAX_SQL_LENGTH as usize + 1);
+        info.normalized_sql = ("x".repeat(DEFAULT_MAX_SQL_LENGTH as usize + 1)).into();
 
         let mut record = new_stmt_record(&info);
         record.add(&info);

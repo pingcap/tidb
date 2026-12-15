@@ -956,7 +956,7 @@ mod autoid_test {
         assert_eq!(rebase_request(&cli, to, false, 666, true), "");
         check_curr_value(&cli, to, 666, 666, NULLSPACE);
         // And +1 concurrently for 30 times
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             for _ in 0..CONCURRENCY {
                 let cli = Arc::clone(&cli);
                 scope.spawn(move || auto_id_request(&cli, to, false, 1, NULLSPACE, &[]));
@@ -1035,7 +1035,7 @@ mod autoid_test {
         let service = Service::new_with_manager(&addr, manager, store(), NULLSPACE).unwrap();
         let mut i = 0;
         while !service.is_owner() {
-            std::thread::sleep(Duration::from_millis(100));
+            tidb_goruntime::proc::sleep(Duration::from_millis(100));
             i += 1;
             if i >= 20 {
                 break;

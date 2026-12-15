@@ -12,7 +12,6 @@ workspace = true
 
 [dependencies]
 tidb-goruntime = { path = "../tidb-goruntime" }
-crossbeam-channel = "0.5"
 futures.workspace = true
 prost.workspace = true
 prometheus = { version = "0.14", default-features = false }

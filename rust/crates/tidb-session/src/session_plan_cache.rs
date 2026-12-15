@@ -89,10 +89,8 @@ impl Session {
         {
             return;
         }
-        let enabled = self
-            .vars
-            .get_global("tidb_enable_instance_plan_cache")
-            .is_ok_and(|value| value == "ON" || value == "1");
+        // Typed once per GLOBAL publication, not read by name per statement.
+        let enabled = self.vars.enable_instance_plan_cache();
         self.plan_cache_rebuild
             .select_instance(&self.plan_cache_invalidation, enabled);
         let epoch = self.plan_cache_invalidation.epoch();

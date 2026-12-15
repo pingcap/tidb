@@ -32,17 +32,17 @@ macro_rules! impl_inner_shardable {
             self.inner.request_source()
         }
 
-        fn shards(
+        fn shards<'a>(
             &self,
-            pd_client: &Arc<impl PdClient>,
-        ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+            pd_client: &'a Arc<impl PdClient>,
+        ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
             self.inner.shards(pd_client)
         }
 
-        fn take_shards(
+        fn take_shards<'a>(
             &mut self,
-            pd_client: &Arc<impl PdClient>,
-        ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+            pd_client: &'a Arc<impl PdClient>,
+        ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
             self.inner.take_shards(pd_client)
         }
 
@@ -209,18 +209,18 @@ macro_rules! impl_inner_shardable {
 pub trait Shardable {
     type Shard: Debug + Clone + Send + Sync;
 
-    fn shards(
+    fn shards<'a>(
         &self,
-        pd_client: &Arc<impl PdClient>,
-    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>>;
+        pd_client: &'a Arc<impl PdClient>,
+    ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>>;
 
     /// Shards an owned single-use plan, allowing request implementations to
     /// move their key/mutation buffers directly into shard payloads without
     /// cloning when `apply_shard` / `clone_then_apply_shard` will replace them.
-    fn take_shards(
+    fn take_shards<'a>(
         &mut self,
-        pd_client: &Arc<impl PdClient>,
-    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+        pd_client: &'a Arc<impl PdClient>,
+    ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
         self.shards(pd_client)
     }
 
@@ -530,17 +530,17 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
             .map_or("", |context| context.request_source.as_str())
     }
 
-    fn shards(
+    fn shards<'a>(
         &self,
-        pd_client: &Arc<impl PdClient>,
-    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+        pd_client: &'a Arc<impl PdClient>,
+    ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
         self.request.shards(pd_client)
     }
 
-    fn take_shards(
+    fn take_shards<'a>(
         &mut self,
-        pd_client: &Arc<impl PdClient>,
-    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+        pd_client: &'a Arc<impl PdClient>,
+    ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
         self.request.take_shards(pd_client)
     }
 
@@ -622,7 +622,7 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
     }
 
     fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
-        self.region_with_leader = Some(store.region_with_leader.clone());
+        self.region_with_leader = Some(Box::new(store.region_with_leader.clone()));
         self.kv_client = Some(store.client.clone());
         self.target = store.target.clone();
         self.forwarded_host = store.forwarded_host.clone();
@@ -694,11 +694,11 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
     }
 
     fn replica_selector_state(&self) -> ReplicaSelectorState {
-        self.replica_selector_state.clone()
+        (*self.replica_selector_state).clone()
     }
 
     fn reset_replica_selector_state(&mut self) {
-        self.replica_selector_state = ReplicaSelectorState::default();
+        *self.replica_selector_state = ReplicaSelectorState::default();
     }
 
     fn region_request_runtime_stats(&self) -> Option<Arc<crate::RegionRequestRuntimeStats>> {
@@ -841,7 +841,7 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
     }
 
     fn lock_retry_region(&self) -> Option<RegionWithLeader> {
-        self.region_with_leader.clone()
+        self.region_with_leader.as_deref().cloned()
     }
 
     fn retry_only_lock_keys(&mut self, locks: &[crate::proto::kvrpcpb::LockInfo]) -> bool {
@@ -883,17 +883,17 @@ impl<P: Plan + Shardable> Shardable for PreserveShard<P> {
         self.inner.request_source()
     }
 
-    fn shards(
+    fn shards<'a>(
         &self,
-        pd_client: &Arc<impl PdClient>,
-    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+        pd_client: &'a Arc<impl PdClient>,
+    ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
         self.inner.shards(pd_client)
     }
 
-    fn take_shards(
+    fn take_shards<'a>(
         &mut self,
-        pd_client: &Arc<impl PdClient>,
-    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+        pd_client: &'a Arc<impl PdClient>,
+    ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
         self.inner.take_shards(pd_client)
     }
 
@@ -1059,17 +1059,17 @@ impl<P: Plan + Shardable, PdC: PdClient> Shardable for CleanupLocks<P, PdC> {
         self.inner.is_interruptible()
     }
 
-    fn shards(
+    fn shards<'a>(
         &self,
-        pd_client: &Arc<impl PdClient>,
-    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+        pd_client: &'a Arc<impl PdClient>,
+    ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
         self.inner.shards(pd_client)
     }
 
-    fn take_shards(
+    fn take_shards<'a>(
         &mut self,
-        pd_client: &Arc<impl PdClient>,
-    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+        pd_client: &'a Arc<impl PdClient>,
+    ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
         self.inner.take_shards(pd_client)
     }
 
@@ -1129,16 +1129,16 @@ macro_rules! shardable_key {
         impl Shardable for $type_ {
             type Shard = Vec<Vec<u8>>;
 
-            fn shards(
+            fn shards<'a>(
                 &self,
-                pd_client: &std::sync::Arc<impl $crate::pd::PdClient>,
+                pd_client: &'a std::sync::Arc<impl $crate::pd::PdClient>,
             ) -> futures::stream::BoxStream<
-                'static,
+                'a,
                 $crate::Result<(Self::Shard, $crate::region::RegionWithLeader)>,
             > {
                 $crate::store::region_stream_for_keys(
                     std::iter::once(self.key.clone()),
-                    pd_client.clone(),
+                    pd_client.as_ref(),
                 )
             }
 
@@ -1165,16 +1165,16 @@ macro_rules! shardable_keys {
         impl Shardable for $type_ {
             type Shard = Vec<Vec<u8>>;
 
-            fn shards(
+            fn shards<'a>(
                 &self,
-                pd_client: &std::sync::Arc<impl $crate::pd::PdClient>,
+                pd_client: &'a std::sync::Arc<impl $crate::pd::PdClient>,
             ) -> futures::stream::BoxStream<
-                'static,
+                'a,
                 $crate::Result<(Self::Shard, $crate::region::RegionWithLeader)>,
             > {
                 let mut keys = self.keys.clone();
                 keys.sort();
-                $crate::store::region_stream_for_keys(keys.into_iter(), pd_client.clone())
+                $crate::store::region_stream_for_keys(keys.into_iter(), pd_client.as_ref())
             }
 
             fn apply_shard(&mut self, shard: Self::Shard) {
@@ -1225,10 +1225,10 @@ macro_rules! shardable_range {
         impl Shardable for $type_ {
             type Shard = (Vec<u8>, Vec<u8>);
 
-            fn shards(
+            fn shards<'a>(
                 &self,
-                pd_client: &Arc<impl $crate::pd::PdClient>,
-            ) -> BoxStream<'static, $crate::Result<(Self::Shard, $crate::region::RegionWithLeader)>>
+                pd_client: &'a Arc<impl $crate::pd::PdClient>,
+            ) -> BoxStream<'a, $crate::Result<(Self::Shard, $crate::region::RegionWithLeader)>>
             {
                 let mut start_key = self.start_key.clone().into();
                 let mut end_key = self.end_key.clone().into();
@@ -1237,7 +1237,7 @@ macro_rules! shardable_range {
                 if self.is_reverse() {
                     std::mem::swap(&mut start_key, &mut end_key);
                 }
-                $crate::store::region_stream_for_range((start_key, end_key), pd_client.clone())
+                $crate::store::region_stream_for_range((start_key, end_key), pd_client.as_ref())
             }
 
             fn apply_shard(&mut self, shard: Self::Shard) {
@@ -1292,10 +1292,10 @@ macro_rules! region_pinned {
         impl Shardable for $type_ {
             type Shard = ();
 
-            fn shards(
+            fn shards<'a>(
                 &self,
-                pd_client: &Arc<impl $crate::pd::PdClient>,
-            ) -> BoxStream<'static, $crate::Result<(Self::Shard, $crate::region::RegionWithLeader)>>
+                pd_client: &'a Arc<impl $crate::pd::PdClient>,
+            ) -> BoxStream<'a, $crate::Result<(Self::Shard, $crate::region::RegionWithLeader)>>
             {
                 let region_id = self.context.as_ref().map_or(0, |context| context.region_id);
                 let region_epoch = self.context.as_ref().and_then(|context| context.region_epoch.clone());
@@ -1390,7 +1390,7 @@ mod test {
             snapshot_replica_read_base_config: None,
             snapshot_replica_read_adjuster: None,
             region_with_leader: None,
-            replica_selector_state: ReplicaSelectorState::default(),
+            replica_selector_state: Box::default(),
             store_health: None,
             record_client_side_slow_score: false,
             physical_endpoint_type: crate::store::EndpointType::TiKv,
@@ -1453,7 +1453,7 @@ mod test {
             snapshot_replica_read_base_config: None,
             snapshot_replica_read_adjuster: None,
             region_with_leader: None,
-            replica_selector_state: ReplicaSelectorState::default(),
+            replica_selector_state: Box::default(),
             store_health: None,
             record_client_side_slow_score: false,
             physical_endpoint_type: crate::store::EndpointType::TiKv,
@@ -1529,7 +1529,7 @@ mod test {
             snapshot_replica_read_base_config: None,
             snapshot_replica_read_adjuster: None,
             region_with_leader: None,
-            replica_selector_state: ReplicaSelectorState::default(),
+            replica_selector_state: Box::default(),
             store_health: None,
             record_client_side_slow_score: false,
             physical_endpoint_type: crate::store::EndpointType::TiKv,
@@ -1602,7 +1602,7 @@ mod test {
             snapshot_replica_read_base_config: None,
             snapshot_replica_read_adjuster: None,
             region_with_leader: None,
-            replica_selector_state: ReplicaSelectorState::default(),
+            replica_selector_state: Box::default(),
             store_health: None,
             record_client_side_slow_score: false,
             physical_endpoint_type: crate::store::EndpointType::TiKv,

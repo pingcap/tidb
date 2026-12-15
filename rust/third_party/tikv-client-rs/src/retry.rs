@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::async_util::Cancellation;
 use crate::error::{QueryInterruptedWithSignalError, StaticError, MISMATCH_CLUSTER_ID};
-use crate::kv::{Variables, DEFAULT_VARIABLES};
+use crate::kv::Variables;
 use crate::proto::errorpb;
 use rand::{thread_rng, Rng};
 
@@ -412,6 +412,25 @@ pub struct RetryBackoffer {
 
 static NEXT_BACKOFFER_ID: AtomicU64 = AtomicU64::new(1);
 
+/// A fresh Backoffer identity. Each thread takes a block of ids from the
+/// process counter and hands them out itself, so a request does not write a
+/// cache line every thread shares.
+fn next_backoffer_id() -> u64 {
+    const BLOCK: u64 = 1 << 10;
+    thread_local! {
+        static NEXT: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    }
+    NEXT.with(|next| {
+        let (mut id, mut end) = next.get();
+        if id == end {
+            id = NEXT_BACKOFFER_ID.fetch_add(BLOCK, Ordering::Relaxed);
+            end = id + BLOCK;
+        }
+        next.set((id + 1, end));
+        id
+    })
+}
+
 /// client-go `retry.TxnStartKey` (`tikv.TxnStartKey()`): the trace-context
 /// key under which a read's transaction start ts travels, so every Backoffer
 /// created for it reports that ts.
@@ -436,7 +455,7 @@ fn current_txn_start_ts() -> Option<u64> {
 
 impl RetryBackoffer {
     pub fn new(cancellation: Cancellation, max_sleep_ms: u64) -> Self {
-        Self::with_variables(cancellation, max_sleep_ms, DEFAULT_VARIABLES.clone())
+        Self::with_variables(cancellation, max_sleep_ms, crate::kv::default_variables())
     }
 
     pub fn with_variables(
@@ -446,7 +465,7 @@ impl RetryBackoffer {
     ) -> Self {
         let max_sleep_ms = Self::weighted_max_sleep(max_sleep_ms, &variables);
         Self {
-            id: NEXT_BACKOFFER_ID.fetch_add(1, Ordering::Relaxed),
+            id: next_backoffer_id(),
             ancestors: Vec::new(),
             ancestor_types: Vec::new(),
             cancellation,
@@ -757,7 +776,7 @@ impl RetryBackoffer {
         let ancestor_types = self.types();
         (
             Self {
-                id: NEXT_BACKOFFER_ID.fetch_add(1, Ordering::Relaxed),
+                id: next_backoffer_id(),
                 ancestors,
                 ancestor_types,
                 cancellation: cancellation.clone(),
@@ -985,7 +1004,7 @@ fn civil_date_from_days(days_since_epoch: i64) -> (i64, i64, i64) {
 impl Clone for RetryBackoffer {
     fn clone(&self) -> Self {
         Self {
-            id: NEXT_BACKOFFER_ID.fetch_add(1, Ordering::Relaxed),
+            id: next_backoffer_id(),
             ancestors: self.ancestors.clone(),
             ancestor_types: self.ancestor_types.clone(),
             cancellation: self.cancellation.clone(),
@@ -1053,6 +1072,24 @@ mod tests {
         assert_eq!(left.times_by_type, right.times_by_type);
         assert_eq!(left.excluded_sleep_ms, right.excluded_sleep_ms);
         assert_eq!(left.total_sleep_ms, right.total_sleep_ms);
+    }
+
+    /// A Backoffer's identity (what a fork's `ancestors` record) stays
+    /// unique when threads take ids from their own blocks.
+    #[test]
+    fn backoffer_ids_from_every_thread_are_unique() {
+        let ids = (0..8)
+            .map(|_| std::thread::spawn(|| (0..3_000).map(|_| next_backoffer_id()).collect::<Vec<_>>()))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .flat_map(|thread| thread.join().unwrap())
+            .collect::<Vec<_>>();
+        let unique = ids.iter().collect::<std::collections::HashSet<_>>();
+        assert_eq!(unique.len(), ids.len());
+        let parent = RetryBackoffer::new(Cancellation::default(), 100);
+        let (child, _) = parent.fork();
+        assert_ne!(parent.id, child.id);
+        assert_eq!(child.ancestors, vec![parent.id]);
     }
 
     #[test]

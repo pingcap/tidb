@@ -684,7 +684,7 @@ fn retry_transient_error(
             Ok(()) => return Ok(()),
             Err(error) if !is_retryable(&error) || attempt == MAX_RETRY_TIMES => return Err(error),
             Err(_) => {
-                std::thread::sleep(RETRY_INTERVAL);
+                tidb_goruntime::proc::sleep(RETRY_INTERVAL);
                 attempt += 1;
             }
         }
@@ -735,7 +735,7 @@ pub fn delete_groups_with_retry(ids: &[String]) -> Result<(), PdHttpError> {
                 return Err(error);
             }
             Err(_) => {
-                std::thread::sleep(RETRY_INTERVAL);
+                tidb_goruntime::proc::sleep(RETRY_INTERVAL);
                 attempt += 1;
             }
         }

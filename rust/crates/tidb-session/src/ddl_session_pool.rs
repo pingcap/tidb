@@ -340,7 +340,7 @@ impl DdlSessionPool for NodeDdlSessionPool {
 
     fn ddl_event_ch(
         &self,
-    ) -> Option<crossbeam_channel::Sender<tidb_ddl_notifier::SchemaChangeEvent>> {
+    ) -> Option<tidb_goruntime::chan::Sender<tidb_ddl_notifier::SchemaChangeEvent>> {
         self.domain
             .get()
             .and_then(Weak::upgrade)

@@ -93,7 +93,7 @@ impl Keeper {
 /// duplicate table names and the minimum active checksum timestamp.
 pub struct GcTtlManager {
     inner: Arc<Keeper>,
-    worker: Mutex<Option<(crossbeam_channel::Sender<()>, JoinHandle<()>)>>,
+    worker: Mutex<Option<(tidb_goruntime::chan::Sender<()>, JoinHandle<()>)>>,
 }
 impl GcTtlManager {
     /// Go `newGCTTLManager`, default serviceSafePointTTL=600 seconds.
@@ -137,14 +137,14 @@ impl GcTtlManager {
         if worker.is_some() {
             return;
         }
-        let (close, stop) = crossbeam_channel::bounded(1);
+        let (close, stop) = tidb_goruntime::chan::bounded(1);
         let inner = self.inner.clone();
         let ctx = ctx.clone();
         let _ = inner.update(&ctx, inner.ttl, self.current_ts());
         let handle = std::thread::spawn(move || {
-            let tick = crossbeam_channel::tick(Duration::from_secs_f64(inner.ttl as f64 / 3.0));
+            let tick = tidb_goruntime::chan::tick(Duration::from_secs_f64(inner.ttl as f64 / 3.0));
             loop {
-                crossbeam_channel::select! {
+                tidb_goruntime::select! {
                     recv(ctx.done()) -> _ => return,
                     recv(stop) -> _ => { let _ = inner.update(&ctx,0,inner.last_sp.load(Ordering::SeqCst)); return; }
                     recv(tick) -> _ => {
@@ -231,7 +231,7 @@ mod tests {
         manager
             .add_one_job(&Context::background(), "test", 123)
             .unwrap();
-        std::thread::sleep(Duration::from_millis(2010));
+        tidb_goruntime::proc::sleep(Duration::from_millis(2010));
         assert!(pd.calls.load(Ordering::SeqCst) >= 5);
         manager.remove_one_job("test");
         assert!(pd.points.lock().unwrap().contains_key(manager.service_id()));
@@ -319,7 +319,7 @@ const GC_UPDATE: &str =
 fn sql_retry<T>(purpose: &str, mut operation: impl FnMut() -> Result<T>) -> Result<T> {
     for attempt in 0..3 {
         if attempt != 0 {
-            std::thread::sleep(Duration::from_secs(3));
+            tidb_goruntime::proc::sleep(Duration::from_secs(3));
         }
         match operation() {
             Ok(value) => return Ok(value),
@@ -590,7 +590,7 @@ mod sql_tests {
         let db = Arc::new(Db::new("10m"));
         db.0.lock().unwrap().barrier = Some(Arc::new(tidb_goruntime::sync::Barrier::new(5)));
         let executor = TiDBChecksumExecutor::new(db.clone());
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             for _ in 0..5 {
                 let executor = &executor;
                 scope.spawn(move || {
@@ -611,7 +611,7 @@ mod sql_tests {
         let db = Arc::new(Db::new("10m"));
         db.0.lock().unwrap().fail_update = true;
         let executor = TiDBChecksumExecutor::new(db.clone());
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             for _ in 0..5 {
                 let executor = &executor;
                 scope.spawn(move || {
@@ -877,10 +877,10 @@ impl TiKVChecksumManager {
     ) -> Result<RemoteChecksum> {
         use prost::Message;
         let cancellation = Arc::new(tidb_kv::CancelHandle::default());
-        let (stop, stopped) = crossbeam_channel::bounded::<()>(0);
-        std::thread::scope(|scope| {
+        let (stop, stopped) = tidb_goruntime::chan::bounded::<()>(0);
+        tidb_goruntime::thread::scope(|scope| {
             let cancellation = &cancellation;
-            scope.spawn(|| { crossbeam_channel::select! { recv(ctx.done()) -> _ => cancellation.cancel(),recv(stopped) -> _ => {} } });
+            scope.spawn(|| { tidb_goruntime::select! { recv(ctx.done()) -> _ => cancellation.cancel(),recv(stopped) -> _ => {} } });
             let result = (|| {
                 let mut total = RemoteChecksum::default();
                 let mut variables = tikv_client::Variables::default();

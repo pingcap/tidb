@@ -252,11 +252,11 @@ impl ImportClient {
 }
 
 /// Waits until a context's done channel is closed.
-async fn wait_done(done: crossbeam_channel::Receiver<()>) {
+async fn wait_done(done: tidb_goruntime::chan::Receiver<()>) {
     loop {
         if matches!(
             done.try_recv(),
-            Err(crossbeam_channel::TryRecvError::Disconnected)
+            Err(tidb_goruntime::chan::TryRecvError::Disconnected)
         ) {
             return;
         }

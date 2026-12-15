@@ -18,7 +18,7 @@
 //! that outlived every TiFlash read.
 
 use std::collections::HashMap;
-use std::sync::mpsc::{RecvTimeoutError, Sender};
+use tidb_goruntime::chan::{RecvTimeoutError, Sender};
 use std::sync::{Arc, LazyLock, PoisonError};
 use tidb_goruntime::sync::Mutex;
 use std::thread::JoinHandle;
@@ -103,7 +103,7 @@ impl MppCoordinatorManager {
     /// Go `MPPCoordinatorManager.Run`: use a loop to detect and delete
     /// out-of-time coordinators.
     pub fn run(&'static self) {
-        let (stop, stopped) = std::sync::mpsc::channel();
+        let (stop, stopped) = tidb_goruntime::chan::unbounded();
         let mut registry = self.registry();
         registry.max_life_time = (TIFLASH_READ_TIMEOUT_ULTRA_LONG + DETECT_FREQUENCY).as_nanos() as u64;
         let detector = std::thread::spawn(move || {

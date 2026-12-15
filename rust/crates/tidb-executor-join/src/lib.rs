@@ -1624,7 +1624,7 @@ pub(crate) fn trigger_intest(err_probability: i32) -> Result<(), tidb_driver_err
         if value.bool() {
             let num = tidb_go_rand::int31n(100_000);
             if num < 2 {
-                std::thread::sleep(std::time::Duration::from_millis(num as u64));
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(num as u64));
             }
         }
     });

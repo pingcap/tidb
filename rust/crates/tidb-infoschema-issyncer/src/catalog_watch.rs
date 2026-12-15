@@ -1076,7 +1076,7 @@ fn emit_reloaded(schema_version: i64, how: &str, trigger: &str) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
+    use tidb_goruntime::chan as mpsc;
     use std::time::Instant;
 
     use super::*;
@@ -1480,7 +1480,7 @@ mod tests {
     #[test]
     fn the_thread_publishes_each_pass_and_stops_promptly_on_shutdown() {
         let shared = Arc::new(InfoCache::new(catalog_at(1)));
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::unbounded();
         let mut version = 1;
         let mut reloader = Syncer::spawn(
             Arc::clone(&shared),
@@ -1511,7 +1511,7 @@ mod tests {
     #[test]
     fn a_watch_nudge_reloads_long_before_the_tick_would_have() {
         let shared = Arc::new(InfoCache::new(catalog_at(1)));
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::unbounded();
         // An hour-long tick: anything that arrives here arrived because the
         // nudge woke the thread, not because the lease elapsed.
         let mut reloader = Syncer::spawn(
@@ -1543,7 +1543,7 @@ mod tests {
     #[test]
     fn a_nudge_that_arrives_before_the_thread_waits_is_not_lost() {
         let shared = Arc::new(InfoCache::new(catalog_at(1)));
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::unbounded();
         let mut reloader = Syncer::spawn(
             Arc::clone(&shared),
             Duration::from_secs(3600),
@@ -1601,7 +1601,7 @@ mod tests {
     #[test]
     fn dropping_the_reloader_stops_its_thread() {
         let shared = Arc::new(InfoCache::new(catalog_at(1)));
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::unbounded();
         let reloader = Syncer::spawn(
             Arc::clone(&shared),
             Duration::from_millis(5),

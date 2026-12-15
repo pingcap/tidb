@@ -16,7 +16,7 @@
 
 use std::sync::Arc;
 
-use crossbeam_channel::Receiver;
+use tidb_goruntime::chan::Receiver;
 use tidb_executor_aggfuncs::agg_func::AggFunc;
 use tidb_memory::Tracker;
 
@@ -49,7 +49,7 @@ impl BaseHashAggWorker {
 
     /// Go `checkFinishChClosed`.
     pub(crate) fn check_finish_ch_closed(&self) -> bool {
-        matches!(self.finish_ch.try_recv(), Err(crossbeam_channel::TryRecvError::Disconnected))
+        matches!(self.finish_ch.try_recv(), Err(tidb_goruntime::chan::TryRecvError::Disconnected))
     }
 
     pub(crate) fn update_wait_time(&self, since: std::time::Instant) {

@@ -92,7 +92,7 @@ fn test_create_tables() {
             std::time::Instant::now() < deadline,
             "batch job did not finish"
         );
-        std::thread::sleep(Duration::from_millis(20));
+        tidb_goruntime::proc::sleep(Duration::from_millis(20));
     }
     assert!(
         reads.load(Ordering::SeqCst) >= 2,

@@ -159,7 +159,7 @@ struct RunawayResourceGroups<PdC: tikv_client::PdClient> {
 }
 
 impl<PdC: tikv_client::PdClient> tidb_resourcegroup_runaway::ResourceGroupsController for RunawayResourceGroups<PdC> {
-    fn get_resource_group(&self, name: &str) -> Result<Option<tidb_proto::resource_manager::ResourceGroup>, String> {
+    fn get_resource_group(&self, name: &str) -> Result<Option<Arc<tidb_proto::resource_manager::ResourceGroup>>, String> {
         use futures::FutureExt as _;
         // Go's lookup is the controller's cache first, which resolves on the
         // first poll; only a miss waits for the resource manager.
@@ -169,7 +169,7 @@ impl<PdC: tikv_client::PdClient> tidb_resourcegroup_runaway::ResourceGroupsContr
         };
         cached
             .unwrap_or_else(|| self.store.block_on(self.controller.get_resource_group(name)))
-            .map(|group| Some((*group).clone()))
+            .map(Some)
             .map_err(|error| error.to_string())
     }
 

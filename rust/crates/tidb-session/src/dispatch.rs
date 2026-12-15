@@ -112,7 +112,7 @@ pub(crate) fn query_has_lock(stmt: &Stmt) -> bool {
 /// `used` records whether the schema still matched while the catalog was
 /// locked; a moved schema falls through to ordinary physical planning.
 struct RetainedSelectPlan<'a> {
-    physical: &'a mut tidb_planner_core_operator_physicalop::PhysicalPlan,
+    physical: &'a mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
     schema_version: u64,
     used: &'a mut bool,
 }
@@ -184,7 +184,7 @@ pub(crate) struct CompiledDml {
 pub(crate) struct CompiledQuery {
     stmt: Stmt,
     current_db: String,
-    physical: tidb_planner_core_operator_physicalop::PhysicalPlan,
+    physical: std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
     stmt_hints: tidb_hint::StmtHints,
     warnings_start: usize,
 }
@@ -818,7 +818,7 @@ impl Session {
         prepared: &crate::PreparedAst,
     ) -> Result<crate::OpenedStatement, DriverError> {
         self.begin_statement_execution(prepared.sql())?;
-        self.observe_statement_node(prepared.statement(), true);
+        self.observe_statement_node_retained(prepared.statement(), true, Some(prepared.shared_statement()));
         let result = self.open_cached_prepared_select(execution, prepared)?;
         let result = match result {
             Some(result) => Ok(result),
@@ -841,7 +841,7 @@ impl Session {
         execution: &tidb_executor::PlanCacheExecution,
         prepared: &crate::PreparedAst,
     ) -> Result<Option<PendingExecution>, DriverError> {
-        let started = std::time::Instant::now();
+        let started = tidb_goruntime::time::Instant::now();
         let cache_hit = execution.cache_hit();
         let schema_version = execution.schema_version();
         let table_names = execution.plan().table_names().to_vec();
@@ -1046,9 +1046,14 @@ impl Session {
         // (`stats_meta.count`), which `I_S.TABLES`' TABLE_ROWS reads back.
         let current_db = self.vars.current_db.clone();
         let mut stats_update: Option<(String, String, i64)> = None;
+        // Taken before `with_plan`, which holds the entry's plan lock.
+        let plan_digest = execution.plan_digest_cell();
         let output = execution
             .with_plan(|statement, physical| {
                 self.begin_prepared_statement_boundary(statement, Some(execution.parameters()));
+                // Go `GetPlanFromPlanCache`: `stmtCtx.SetPlanDigest` with the
+                // cache entry's digest, once the statement's context is reset.
+                self.stmt_ctx_shared.set_plan_digest(plan_digest);
                 for warning in execution.take_planning_warnings() {
                     self.append_sql_warning(warning);
                 }
@@ -1056,7 +1061,7 @@ impl Session {
                     sql,
                     statement.clone(),
                     Some(privilege_requests),
-                    physical,
+                    tidb_planner_core_operator_physicalop::PhysicalPlan::make_unique(physical),
                 )?;
                 if let (StmtOutput::Affected(count), tidb_ast::Stmt::Dml(dml)) =
                     (&output, statement)
@@ -1117,8 +1122,12 @@ impl Session {
         // Go's `IsAutoCommitTxn && StmtCtx.IsReadOnly` exemption does not
         // apply to locking reads. `SELECT ... FOR UPDATE/FOR SHARE` enters
         // the transaction's related-table map even when autocommit is on.
-        let read_only = matches!(stmt, Stmt::Query(_)) && !query_has_lock(stmt);
-        self.mdl_statement_locks = if read_only && !self.in_transaction() && self.is_autocommit() {
+        // The lock walk (a tree copy) runs only when its answer matters.
+        self.mdl_statement_locks = if !self.in_transaction()
+            && self.is_autocommit()
+            && matches!(stmt, Stmt::Query(_))
+            && !query_has_lock(stmt)
+        {
             crate::MdlStatementLocks::Off
         } else {
             // Go `StmtCtx.IsReadOnly` (`plannercore.IsReadOnly`).
@@ -1162,7 +1171,16 @@ impl Session {
     /// `tryLockMDLAndUpdateSchemaIfNecessary` before the cached plan is looked
     /// up, so a table changed since the transaction began is the one the
     /// lookup's `RelateVersion` reads.
-    pub fn update_prepared_tables_for_plan_cache(&mut self, template: &Stmt) -> Result<(), DriverError> {
+    ///
+    /// `kept` holds the names of `template` when it is the prepared
+    /// statement itself (Go `PlanCacheStmt.dbName` / `tblName`): an EXECUTE
+    /// under the schema version they were preprocessed against reuses them,
+    /// as Go preprocesses again only when the version moved.
+    pub fn update_prepared_tables_for_plan_cache(
+        &mut self,
+        template: &Stmt,
+        kept: Option<&tidb_executor::compiler::prepared_ast::PreparedTableNames>,
+    ) -> Result<(), DriverError> {
         if !self.in_transaction() {
             return Ok(());
         }
@@ -1171,13 +1189,21 @@ impl Session {
         if let Ok(mut locked) = self.mdl_statement_tables.lock() {
             locked.clear();
         }
+        let schema_version = self.lock_catalog()?.schema_version();
+        if let Some(names) = kept.and_then(|kept| kept.get(schema_version)) {
+            return self.record_mdl_related_tables(template, &names);
+        }
         let mut stmt = template.clone();
-        let names = tidb_planner::preprocess::preprocess(
+        let names: std::sync::Arc<[(String, String)]> = tidb_planner::preprocess::preprocess(
             &mut stmt,
             &*self,
         )
         .map_err(tidb_executor::driver::planner_error_to_driver)?
-        .table_names;
+        .table_names
+        .into();
+        if let Some(kept) = kept {
+            kept.set(schema_version, std::sync::Arc::clone(&names));
+        }
         self.record_mdl_related_tables(&stmt, &names)
     }
 
@@ -1534,7 +1560,7 @@ impl Session {
         // compile succeeds (`session.go:2624`); a failed compile returns
         // before the observation. This door is where preprocess, privilege,
         // and planning happen, so it is the compile boundary.
-        let started = std::time::Instant::now();
+        let started = tidb_goruntime::time::Instant::now();
         self.start_observation_compile();
         // Go `executor.Compile`; the executor hands over to `session.runStmt`
         // where planning ends and execution begins, and a statement that
@@ -1589,7 +1615,7 @@ impl Session {
             locked.clear();
         }
         // Go `ResetContextOfStmt`'s new `StmtCtx`: no related tables yet.
-        self.stmt_related_table_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        self.statement_handles.stmt_related_table_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         // Go `ResetContextOfStmt`'s `PreserveFoundRows`, by the statement it
         // compiles (an EXECUTE's prepared statement).
         self.stmt_ctx_shared
@@ -1911,7 +1937,7 @@ impl Session {
             CompiledQuery {
                 stmt,
                 current_db,
-                physical,
+                physical: std::sync::Arc::new(physical),
                 stmt_hints,
                 warnings_start,
             },
@@ -2039,7 +2065,7 @@ impl Session {
         self.with_catalog_retrieving(ctx, |catalog| {
             compiled = match select_plan {
                 Some(retained) if retained.schema_version == catalog.schema_version() => None,
-                _ => Some(tidb_executor::driver::compile_query_plan(query, catalog, current_db, ctx)?),
+                _ => Some(std::sync::Arc::new(tidb_executor::driver::compile_query_plan(query, catalog, current_db, ctx)?)),
             };
             Ok(())
         })?;

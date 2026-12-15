@@ -328,3 +328,25 @@ fn session_falls_back_from_dropped_resource_group() {
     assert_eq!(group(&mut tk3), [["rg4"]]);
     assert!(warnings(&mut tk3).is_empty());
 }
+
+/// The session's goroutine runs each statement at its resource group's
+/// `PRIORITY` (its tidb_goruntime scheduling class); internal SQL runs Low.
+#[test]
+fn a_statement_runs_its_goroutine_at_its_resource_groups_priority() {
+    use tidb_goruntime::proc::Priority;
+    let privs = tidb_privilege::PrivilegeRegistry::default();
+    let mut session = bootstrap_session(&privs);
+    session.set_user("root@%".into(), "root@%".into());
+    run(&mut session, "create resource group rg_high ru_per_sec = 100 priority = high");
+    run(&mut session, "create resource group rg_low ru_per_sec = 100 priority = low");
+    let mut classes = Vec::new();
+    for group in ["rg_high", "rg_low", "default"] {
+        run(&mut session, &format!("set resource group {group}"));
+        run(&mut session, "select 1");
+        classes.push(session.statement_goroutine_priority());
+    }
+    assert_eq!(classes, [Priority::High, Priority::Low, Priority::Normal]);
+    session.vars.restricted_sql = true;
+    assert_eq!(session.statement_goroutine_priority(), Priority::Low);
+    session.vars.restricted_sql = false;
+}

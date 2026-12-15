@@ -44,6 +44,13 @@ with no caller outside tests. The gate runs `--check` against
 `go-port-census.baseline`; after removing duplicates, lower it with
 `--update`.
 
+`go-blocking-audit.py` counts thread-blocking waits (std or crossbeam
+channels, std condvars, `thread::sleep`, `thread::scope`, futures'
+`block_on`) in production code outside `tidb-goruntime`: on a goroutine they
+stall its worker. Use `tidb_goruntime::{chan, select!, sync, proc::sleep,
+thread::scope}`. The gate runs `--check` against `go-blocking-audit.baseline`
+(all zero).
+
 `tidb-errno`'s code constants and message catalog are generated from Go's
 `pkg/errno` (the Go master tree the drift ports read); after a Go error code
 change, regenerate instead of editing:

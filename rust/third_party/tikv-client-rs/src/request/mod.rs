@@ -271,11 +271,11 @@ mod test {
         impl Shardable for MockKvRequest {
             type Shard = Vec<Vec<u8>>;
 
-            fn shards(
+            fn shards<'a>(
                 &self,
-                pd_client: &std::sync::Arc<impl crate::pd::PdClient>,
+                pd_client: &'a std::sync::Arc<impl crate::pd::PdClient>,
             ) -> futures::stream::BoxStream<
-                'static,
+                'a,
                 crate::Result<(Self::Shard, crate::region::RegionWithLeader)>,
             > {
                 // Increases by 1 for each call.
@@ -283,7 +283,7 @@ mod test {
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 region_stream_for_keys(
                     Some(Key::from("mock_key".to_owned())).into_iter(),
-                    pd_client.clone(),
+                    pd_client.as_ref(),
                 )
             }
 
@@ -427,7 +427,7 @@ mod test {
             type KvClient = MockKvClient;
 
             async fn map_region_to_store(
-                self: Arc<Self>,
+                &self,
                 region: RegionWithLeader,
             ) -> Result<RegionStore> {
                 match region.get_store_id()? {
@@ -524,17 +524,17 @@ mod test {
         impl Shardable for MockKvRequest {
             type Shard = Vec<Vec<u8>>;
 
-            fn shards(
+            fn shards<'a>(
                 &self,
-                pd_client: &Arc<impl crate::pd::PdClient>,
+                pd_client: &'a Arc<impl crate::pd::PdClient>,
             ) -> futures::stream::BoxStream<
-                'static,
+                'a,
                 crate::Result<(Self::Shard, crate::region::RegionWithLeader)>,
             > {
                 self.shard_invoking_count.fetch_add(1, Ordering::SeqCst);
                 region_stream_for_keys(
                     Some(Key::from("mock_key".to_owned())).into_iter(),
-                    pd_client.clone(),
+                    pd_client.as_ref(),
                 )
             }
 
@@ -657,7 +657,7 @@ mod test {
             type KvClient = MockKvClient;
 
             async fn map_region_to_store(
-                self: Arc<Self>,
+                &self,
                 region: RegionWithLeader,
             ) -> Result<RegionStore> {
                 Ok(RegionStore::new(region, Arc::new(self.client.clone())))
@@ -748,16 +748,16 @@ mod test {
         impl Shardable for MockKvRequest {
             type Shard = Vec<Vec<u8>>;
 
-            fn shards(
+            fn shards<'a>(
                 &self,
-                pd_client: &Arc<impl crate::pd::PdClient>,
+                pd_client: &'a Arc<impl crate::pd::PdClient>,
             ) -> futures::stream::BoxStream<
-                'static,
+                'a,
                 crate::Result<(Self::Shard, crate::region::RegionWithLeader)>,
             > {
                 region_stream_for_keys(
                     Some(Key::from("mock_key".to_owned())).into_iter(),
-                    pd_client.clone(),
+                    pd_client.as_ref(),
                 )
             }
 

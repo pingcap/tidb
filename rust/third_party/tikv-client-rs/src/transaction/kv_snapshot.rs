@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crate::backoff::Backoff;
 use crate::interceptor::{RpcInterceptorChain, RpcInterceptorHandle};
-use crate::kv::{ReplicaReadAdjuster, ReplicaReadConfig, Variables, DEFAULT_VARIABLES};
+use crate::kv::{ReplicaReadAdjuster, ReplicaReadConfig, Variables};
 use crate::oracle::ReadTimestampValidator;
 use crate::pd::{PdClient, PdRpcClient};
 use crate::proto::kvrpcpb;
@@ -38,7 +38,7 @@ use crate::{Key, Result, Value, ValueEntry};
 /// [`crate::Transaction`]'s, and its [`Self::get`] sends the same request.
 pub struct KvSnapshot<PdC: PdClient = PdRpcClient> {
     rpc: Arc<PdC>,
-    keyspace: Keyspace,
+    pub(crate) keyspace: Keyspace,
     keyspace_name: Option<String>,
     /// client-go `KVSnapshot.mu`: the settings its setters change and the
     /// read cache. A read copies what it needs under the read lock and runs
@@ -283,7 +283,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                 rpc_interceptor: None,
                 runtime_stats: None,
                 read_interceptors: ReadInterceptors::default(),
-                variables: DEFAULT_VARIABLES.clone(),
+                variables: crate::kv::default_variables(),
                 resource_group_name: None,
                 snapshot_resource_group_name: None,
                 resource_control: None,
@@ -347,7 +347,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                 rpc_interceptor: None,
                 runtime_stats: None,
                 read_interceptors: ReadInterceptors::default(),
-                variables: DEFAULT_VARIABLES.clone(),
+                variables: crate::kv::default_variables(),
                 resource_group_name: None,
                 snapshot_resource_group_name: None,
                 resource_control: None,
@@ -1368,6 +1368,111 @@ mod tests {
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0], requests[1]);
+    }
+
+    /// The client's own cost of one autocommit point Get (a fresh snapshot
+    /// at MaxTS with its RU details) against an in-process store, in ns.
+    /// `cargo test --release --lib bench_snapshot_get -- --ignored --nocapture`
+    /// (`BENCH_ROUNDS` rounds of 50k).
+    #[test]
+    #[ignore]
+    fn bench_snapshot_get() {
+        let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |_request: &dyn Any| {
+                Ok(Box::new(kvrpcpb::GetResponse { value: b"value".to_vec(), ..Default::default() }) as Box<dyn Any>)
+            },
+        )));
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let run = |n: usize| {
+            let started = std::time::Instant::now();
+            for _ in 0..n {
+                let snapshot = KvSnapshot::new(
+                    Timestamp::from_version(u64::MAX),
+                    Arc::clone(&pd_client),
+                    Keyspace::Disable,
+                    None,
+                    ResolveLocksContext::default(),
+                    None,
+                    None,
+                );
+                snapshot.set_ru_details(Arc::new(crate::RuDetails::new()));
+                snapshot.set_exec_details(Arc::new(crate::util::ExecDetails::default()));
+                let value = runtime.block_on(snapshot.get(b"key".to_vec())).unwrap();
+                assert!(value.is_some());
+            }
+            started.elapsed().as_nanos() as f64 / n as f64
+        };
+        run(20_000);
+        let rounds: usize = std::env::var("BENCH_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(7);
+        let mut samples: Vec<f64> = (0..rounds).map(|_| run(50_000)).collect();
+        samples.sort_by(f64::total_cmp);
+        eprintln!("bench_snapshot_get: median {:.0} ns, min {:.0} ns", samples[samples.len() / 2], samples[0]);
+    }
+
+    /// [`bench_snapshot_get`] on `BENCH_THREADS` threads (default 12) that
+    /// share one client, as a server's connections do: the ns one Get takes
+    /// on each thread. Against the one-thread figure it shows what the
+    /// threads cost each other (shared cache lines).
+    /// `cargo test --release --lib bench_snapshot_get_parallel -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_snapshot_get_parallel() {
+        let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |_request: &dyn Any| {
+                Ok(Box::new(kvrpcpb::GetResponse { value: b"value".to_vec(), ..Default::default() }) as Box<dyn Any>)
+            },
+        )));
+        // A client's snapshots share its lock resolver (`Client::kv_snapshot`).
+        let lock_resolver_context = ResolveLocksContext::default();
+        let threads: usize = std::env::var("BENCH_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(12);
+        let run = |n: usize| {
+            let start = Arc::new(std::sync::Barrier::new(threads));
+            let handles = (0..threads)
+                .map(|_| {
+                    let pd_client = if std::env::var("BENCH_OWN_CLIENT").is_ok() {
+                        Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(move |_request: &dyn Any| {
+                            Ok(Box::new(kvrpcpb::GetResponse { value: b"value".to_vec(), ..Default::default() }) as Box<dyn Any>)
+                        })))
+                    } else {
+                        Arc::clone(&pd_client)
+                    };
+                    let start = Arc::clone(&start);
+                    let lock_resolver_context = lock_resolver_context.clone();
+                    std::thread::spawn(move || {
+                        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                        start.wait();
+                        let started = std::time::Instant::now();
+                        for _ in 0..n {
+                            let snapshot = KvSnapshot::new(
+                                Timestamp::from_version(u64::MAX),
+                                Arc::clone(&pd_client),
+                                Keyspace::Disable,
+                                None,
+                                lock_resolver_context.clone(),
+                                None,
+                                None,
+                            );
+                            snapshot.set_ru_details(Arc::new(crate::RuDetails::new()));
+                            snapshot.set_exec_details(Arc::new(crate::util::ExecDetails::default()));
+                            let value = runtime.block_on(snapshot.get(b"key".to_vec())).unwrap();
+                            assert!(value.is_some());
+                        }
+                        started.elapsed().as_nanos() as f64 / n as f64
+                    })
+                })
+                .collect::<Vec<_>>();
+            let per_thread = handles.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>();
+            per_thread.iter().sum::<f64>() / per_thread.len() as f64
+        };
+        run(10_000);
+        let rounds: usize = std::env::var("BENCH_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+        let mut samples: Vec<f64> = (0..rounds).map(|_| run(30_000)).collect();
+        samples.sort_by(f64::total_cmp);
+        eprintln!(
+            "bench_snapshot_get_parallel ({threads} threads): median {:.0} ns, min {:.0} ns",
+            samples[samples.len() / 2],
+            samples[0]
+        );
     }
 
     /// client-go's `KVTxn.Get` reads through its `KVSnapshot`: a snapshot

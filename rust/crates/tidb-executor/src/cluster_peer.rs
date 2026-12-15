@@ -315,7 +315,7 @@ impl ClusterPeerClient {
             }
             let data = Bytes::from(dag.encode_to_vec());
             for batch in addresses.chunks(concurrency.max(1)) {
-                let responses = std::thread::scope(|scope| {
+                let responses = tidb_goruntime::thread::scope(|scope| {
                     let handles: Vec<_> = batch
                         .iter()
                         .map(|address| {
@@ -437,11 +437,11 @@ impl ClusterPeerClient {
         let (call, cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
         let killer = Arc::clone(ctx.statement_memory().sql_killer());
         let killed = killer.get_kill_event_chan();
-        let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(0);
-        std::thread::scope(|scope| {
+        let (done_tx, done_rx) = tidb_goruntime::chan::bounded::<()>(0);
+        tidb_goruntime::thread::scope(|scope| {
             let cancel = &cancel;
             scope.spawn(tidb_cpuprofile::labels::inherit(move || {
-                crossbeam_channel::select! {
+                tidb_goruntime::select! {
                     recv(killed) -> _ => cancel.cancel(),
                     recv(done_rx) -> _ => {},
                 }
@@ -685,7 +685,7 @@ impl tidb_kv::Response for TiDbMemCopResponse {
             let this = &*self;
             let mut results = std::collections::VecDeque::with_capacity(self.tasks.len());
             for batch in this.tasks.chunks(this.concurrency) {
-                let answers: Vec<_> = std::thread::scope(|scope| {
+                let answers: Vec<_> = tidb_goruntime::thread::scope(|scope| {
                     let handles: Vec<_> = batch
                         .iter()
                         .map(|address| {

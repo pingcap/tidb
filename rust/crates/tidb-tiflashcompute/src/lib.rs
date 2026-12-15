@@ -605,7 +605,7 @@ mod tests {
     fn compute_topology_batch_concurrent_timestamp_publication() {
         let fetcher = Arc::new(AwsTopoFetcher::new("unused", "cluster", false).unwrap());
         let barrier = Arc::new(tidb_goruntime::sync::Barrier::new(16));
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             for timestamp in 0..16 {
                 let fetcher = Arc::clone(&fetcher);
                 let barrier = Arc::clone(&barrier);

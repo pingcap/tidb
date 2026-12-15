@@ -207,7 +207,7 @@ fn test_modify_column_with_indexes_write_conflict() {
     tk.must_exec("insert into t (val0, val1, padding) values ('1', 1, 'a'), ('2', 2, 'b'), ('3', 3, 'c')");
 
     let conflict_once = Arc::new(Once::new());
-    let (conflict_tx, conflict_rx) = std::sync::mpsc::channel::<()>();
+    let (conflict_tx, conflict_rx) = tidb_goruntime::chan::unbounded::<()>();
     let conflict_tx = Mutex::new(Some(conflict_tx));
     let tk1 = Mutex::new(tk.new_tk());
     let _remove = tidb_failpoint::enable_call_for_test(

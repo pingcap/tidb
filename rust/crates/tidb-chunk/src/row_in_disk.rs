@@ -879,7 +879,7 @@ mod tests {
                 let (fields, chunks) = mixed_case();
                 let container = spill(&fields, &chunks, Arc::clone(&storage));
 
-                std::thread::scope(|scope| {
+                tidb_goruntime::thread::scope(|scope| {
                     for _ in 0..concurrency {
                         scope.spawn(|| {
                             for (chunk_index, expected_chunk) in chunks.iter().enumerate() {

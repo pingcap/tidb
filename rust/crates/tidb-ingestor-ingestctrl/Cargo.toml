@@ -48,7 +48,6 @@ tokio-stream.workspace = true
 tonic.workspace = true
 uuid = { version = "1", features = ["v4", "v5"] }
 
-crossbeam-channel = "0.5"
 tidb-meta = { path = "../tidb-meta" }
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-br = { path = "../tidb-br" }

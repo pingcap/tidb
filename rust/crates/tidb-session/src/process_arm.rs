@@ -29,7 +29,7 @@ impl Session {
     /// (`infosync.GetServerInfoByID`), as the server ID a request on the DDL
     /// owner names. `None` without a DDL (the in-process tier).
     fn ddl_owner_server_id(&self) -> Option<std::sync::Arc<dyn Fn() -> Result<u64, String> + Send + Sync>> {
-        let owner = self.ddl_owner_manager.clone()?;
+        let owner = self.statement_handles.ddl_owner_manager().cloned()?;
         let syncer = self.server_info_syncer.clone()?;
         Some(std::sync::Arc::new(move || {
             let owner_id = owner.get_owner_id(&tidb_owner::Context::background())?;

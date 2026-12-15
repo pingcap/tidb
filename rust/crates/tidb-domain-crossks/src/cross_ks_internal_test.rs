@@ -148,7 +148,7 @@ fn test_acquire_runtime_handle() {
     let session = TestSessionManager::new("concurrent");
     let creates = AtomicUsize::new(0);
     let barrier = tidb_goruntime::sync::Barrier::new(23);
-    let results = std::thread::scope(|scope| {
+    let results = tidb_goruntime::thread::scope(|scope| {
         let attempts: Vec<_> = (0..23)
             .map(|i| {
                 let manager = &manager;
@@ -194,7 +194,7 @@ fn test_acquire_runtime_handle() {
             &session.pool
         ));
     }
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         for handle in results.into_iter().filter_map(Result::ok) {
             scope.spawn(move || {
                 handle.release(false);
@@ -281,7 +281,7 @@ fn test_runtime_handle_manager_close_closes_all_entries_regardless_of_idle_timeo
 fn test_gc_loop_exits_when_context_cancelled() {
     let manager = Arc::new(TestManager::new("SYSTEM".into()));
     let (ctx, cancel) = Context::with_cancel(&Context::default());
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = tidb_goruntime::chan::unbounded();
     let worker = std::thread::spawn(move || {
         manager.run_system_ks_gc_loop(&ctx);
         tx.send(()).unwrap();
@@ -354,8 +354,8 @@ fn test_eager_runtime_release() {
     let ks = "ks-release-shutdown";
     let (manager, session) = new_runtime_handle_test_manager(ks);
     let handle = manager.acquire(ks, "job-check", unused).unwrap();
-    let (closing_tx, closing_rx) = crossbeam_channel::unbounded::<()>();
-    let (finish_tx, finish_rx) = crossbeam_channel::unbounded::<()>();
+    let (closing_tx, closing_rx) = tidb_goruntime::chan::unbounded::<()>();
+    let (finish_tx, finish_rx) = tidb_goruntime::chan::unbounded::<()>();
     let finish_rx = Mutex::new(finish_rx);
     let weak = Arc::downgrade(&manager);
     let closing_tx = Mutex::new(closing_tx);
@@ -365,7 +365,7 @@ fn test_eager_runtime_release() {
         closing_tx.lock().unwrap().send(()).unwrap();
         let _ = finish_rx.lock().unwrap().recv();
     }));
-    let (waits_tx, waits_rx) = crossbeam_channel::unbounded::<()>();
+    let (waits_tx, waits_rx) = tidb_goruntime::chan::unbounded::<()>();
     let waits_tx = Mutex::new(waits_tx);
     let _wait_hook = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/domain/crossks/beforeRuntimeCloseWait",
@@ -373,7 +373,7 @@ fn test_eager_runtime_release() {
             let _ = waits_tx.lock().unwrap().send(());
         },
     );
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         // Go `defer unblock()`: a failed assertion unwinds this drop and frees the workers.
         let finish_tx = finish_tx;
         let releasing = scope.spawn(|| handle.release(true));
@@ -407,9 +407,9 @@ fn test_runtime_shutdown_during_initialization() {
         let ks = "ks-shutdown-initializing";
         let manager = Arc::new(TestManager::new("SYSTEM".into()));
         let runtime = TestSessionManager::new(ks);
-        let (initializing_tx, initializing_rx) = crossbeam_channel::unbounded::<()>();
-        let (finish_tx, finish_rx) = crossbeam_channel::unbounded::<()>();
-        let (waits_tx, waits_rx) = crossbeam_channel::unbounded::<()>();
+        let (initializing_tx, initializing_rx) = tidb_goruntime::chan::unbounded::<()>();
+        let (finish_tx, finish_rx) = tidb_goruntime::chan::unbounded::<()>();
+        let (waits_tx, waits_rx) = tidb_goruntime::chan::unbounded::<()>();
         let waits_tx = Mutex::new(waits_tx);
         let _wait_hook = tidb_failpoint::enable_call_for_test(
             "github.com/pingcap/tidb/pkg/domain/crossks/beforeRuntimeCloseWait",
@@ -430,7 +430,7 @@ fn test_runtime_shutdown_during_initialization() {
             let _ = finish_rx.recv();
             Ok(runtime.clone())
         };
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             // Go `defer unblock()`: a failed assertion unwinds this drop and frees the workers.
             let finish_tx = finish_tx;
             let initialized = scope.spawn(|| {
@@ -464,9 +464,9 @@ fn test_runtime_keyspaces_progress_independently() {
         return;
     }
     let manager = Arc::new(TestManager::new("SYSTEM".into()));
-    let (initializing_tx, initializing_rx) = crossbeam_channel::unbounded::<()>();
-    let (finish_tx, finish_rx) = crossbeam_channel::unbounded::<()>();
-    std::thread::scope(|scope| {
+    let (initializing_tx, initializing_rx) = tidb_goruntime::chan::unbounded::<()>();
+    let (finish_tx, finish_rx) = tidb_goruntime::chan::unbounded::<()>();
+    tidb_goruntime::thread::scope(|scope| {
         // Go `defer unblock()`: a failed assertion unwinds this drop and frees the workers.
         let finish_tx = finish_tx;
         let blocked = scope.spawn(|| {
@@ -497,9 +497,9 @@ fn test_runtime_initialization_failure_wakes_waiters() {
     }
     let ks = "ks-init-failure";
     let manager = Arc::new(TestManager::new("SYSTEM".into()));
-    let (initializing_tx, initializing_rx) = crossbeam_channel::unbounded::<()>();
-    let (finish_tx, finish_rx) = crossbeam_channel::unbounded::<()>();
-    let (waits_tx, waits_rx) = crossbeam_channel::unbounded::<()>();
+    let (initializing_tx, initializing_rx) = tidb_goruntime::chan::unbounded::<()>();
+    let (finish_tx, finish_rx) = tidb_goruntime::chan::unbounded::<()>();
+    let (waits_tx, waits_rx) = tidb_goruntime::chan::unbounded::<()>();
     let waits_tx = Mutex::new(waits_tx);
     let _wait_hook = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/domain/crossks/beforeRuntimeEntryWait",
@@ -508,7 +508,7 @@ fn test_runtime_initialization_failure_wakes_waiters() {
         },
     );
     let creates = AtomicUsize::new(0);
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         // Go `defer unblock()`: a failed assertion unwinds this drop and frees the workers.
         let finish_tx = finish_tx;
         let failing = scope.spawn(|| {
@@ -545,8 +545,8 @@ fn test_runtime_retires_before_store_close() {
         let ks = "ks-retiring";
         let (manager, session) = new_runtime_handle_test_manager(ks);
         let handle = manager.acquire(ks, "holder", unused).unwrap();
-        let (closing_tx, closing_rx) = crossbeam_channel::unbounded::<()>();
-        let (finish_tx, finish_rx) = crossbeam_channel::unbounded::<()>();
+        let (closing_tx, closing_rx) = tidb_goruntime::chan::unbounded::<()>();
+        let (finish_tx, finish_rx) = tidb_goruntime::chan::unbounded::<()>();
         let store_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         {
             let store_closed = Arc::clone(&store_closed);
@@ -556,7 +556,7 @@ fn test_runtime_retires_before_store_close() {
                 store_closed.store(true, Ordering::SeqCst);
             }));
         }
-        let (lookup_tx, lookup_rx) = crossbeam_channel::unbounded::<()>();
+        let (lookup_tx, lookup_rx) = tidb_goruntime::chan::unbounded::<()>();
         let _wait_hook = tidb_failpoint::enable_call_for_test(
             "github.com/pingcap/tidb/pkg/domain/crossks/beforeRuntimeEntryWait",
             move |_: &mut dyn std::any::Any| {
@@ -569,7 +569,7 @@ fn test_runtime_retires_before_store_close() {
         let new_runtime = TestSessionManager::new(ks);
         let created_before_close = std::sync::atomic::AtomicBool::new(false);
         let (ctx, cancel) = Context::with_cancel(&Context::background());
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             // Go `defer unblock()`: a failed assertion unwinds this drop and frees the workers.
             let finish_tx = finish_tx;
             let closed = scope.spawn(|| match operation {
@@ -692,9 +692,9 @@ fn test_runtime_initialization_isolation() {
     for creator_canceled in [true, false] {
         let (manager, _session) = new_runtime_handle_test_manager("ready");
         let (creator_ctx, cancel_creator) = Context::with_cancel(&Context::background());
-        let (started_tx, started_rx) = crossbeam_channel::unbounded::<()>();
-        let (finish_tx, finish_rx) = crossbeam_channel::unbounded::<()>();
-        let (waits_tx, waits_rx) = crossbeam_channel::unbounded::<()>();
+        let (started_tx, started_rx) = tidb_goruntime::chan::unbounded::<()>();
+        let (finish_tx, finish_rx) = tidb_goruntime::chan::unbounded::<()>();
+        let (waits_tx, waits_rx) = tidb_goruntime::chan::unbounded::<()>();
         let _wait_hook = tidb_failpoint::enable_call_for_test(
             "github.com/pingcap/tidb/pkg/domain/crossks/beforeRuntimeEntryWait",
             move |_: &mut dyn std::any::Any| {
@@ -707,7 +707,7 @@ fn test_runtime_initialization_isolation() {
             Ok(TestSessionManager::new(ks))
         };
         let (ctx, cancel_waiter) = Context::with_cancel(&Context::background());
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             // Go `defer finishCreate()`.
             let finish_tx = finish_tx;
             let creator = scope.spawn(|| {
@@ -731,7 +731,7 @@ fn test_runtime_initialization_isolation() {
                 if other.is_finished() {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                tidb_goruntime::proc::sleep(Duration::from_millis(10));
             }
             assert!(other.is_finished(), "unrelated keyspace acquire and release waited for cold initialization");
             other.join().unwrap().unwrap();

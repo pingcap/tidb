@@ -20,7 +20,8 @@ use tidb_goruntime::sync::{Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crossbeam_channel::{bounded, select, Receiver, Sender, TrySendError};
+use tidb_goruntime::chan::{bounded, Receiver, Sender, TrySendError};
+use tidb_goruntime::select;
 use tidb_pd_client::rm_client::RuVersion;
 use tidb_proto::tipb::TopRuRecord;
 use tidb_topsql_collector::{ProcessCpuTimeUpdater, SqlCpuCollector, SqlCpuTimeRecord};
@@ -378,7 +379,7 @@ impl RemoteTopSqlReporter {
                     // running, who writes to the data structure that `data`
                     // contains. So we wait for a little while to ensure that
                     // writes are finished.
-                    std::thread::sleep(Duration::from_millis(100));
+                    tidb_goruntime::proc::sleep(Duration::from_millis(100));
                     let rs = data.collected.get_report_records();
                     let keyspace_name = self.keyspace_name();
                     // Convert to protobuf data and do report.

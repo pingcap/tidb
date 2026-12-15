@@ -188,14 +188,19 @@ fn probe_event_wait(kill: bool, reset: bool) {
 }
 
 #[test]
-fn probe_event_close_disconnects_a_full_queue() {
+fn probe_event_close_releases_a_sender_on_a_full_queue() {
     let (mut stage, _, _, _, _) = waiting_stage(false, |_, _, _| {});
     let (events, rx) = chan::bounded(1);
-    stage.events = Some(rx);
+    stage.events = rx;
     assert!(events.send(ProbeWorkerEvent::FetcherDone).is_ok());
+    let (stop, closed) = chan::bounded::<()>(0);
+    stage.close_signal = Some(stop);
     let (done, stopped) = mpsc::channel();
     std::thread::spawn(move || {
-        done.send(events.send(ProbeWorkerEvent::FetcherDone).is_err())
+        done.send(tidb_goruntime::select_biased! {
+            recv(closed) -> _ => true,
+            send(events, ProbeWorkerEvent::FetcherDone) -> _ => false,
+        })
             .unwrap();
     });
     stage.close().unwrap();
@@ -207,7 +212,7 @@ fn probe_event_close_disconnects_a_full_queue() {
 fn probe_event_sender_disconnect_is_an_error() {
     let (mut stage, meta, _, _, _) = waiting_stage(false, |_, _, _| {});
     let (events, rx) = chan::bounded(1);
-    stage.events = Some(rx);
+    stage.events = rx;
     drop(events);
     stage.resources.clear();
     let result = stage.next(&mut meta.new_chunk());

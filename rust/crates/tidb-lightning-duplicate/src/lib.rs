@@ -26,7 +26,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::{Condvar, Mutex};
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender, TrySendError};
+use tidb_goruntime::chan::{Receiver, Sender, TrySendError};
 use tidb_log::{Field, Level, Value};
 
 use tidb_extsort::{ExternalSorter, Writer as ExternalWriter};
@@ -238,7 +238,7 @@ impl Detector {
             return Ok(0);
         }
 
-        let (task_sender, task_receiver) = crossbeam_channel::bounded(1);
+        let (task_sender, task_receiver) = tidb_goruntime::chan::bounded(1);
         task_sender
             .send(Task { start_key, end_key })
             .expect("new task channel is open");
@@ -476,8 +476,8 @@ impl Worker {
             }
             match self.task_receiver.recv_timeout(Duration::from_millis(1)) {
                 Ok(task) => self.run_task(canceled, task)?,
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return Ok(()),
+                Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) => continue,
+                Err(tidb_goruntime::chan::RecvTimeoutError::Disconnected) => return Ok(()),
             }
         }
     }
@@ -778,7 +778,7 @@ mod tests {
                 })
                 .collect(),
         );
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             for adder_index in 0..ADDERS {
                 let detector = detector.clone();
                 let canceled = Arc::clone(&canceled);
@@ -795,7 +795,7 @@ mod tests {
             }
         });
 
-        let (sender, receiver) = crossbeam_channel::bounded(KEY_COUNT);
+        let (sender, receiver) = tidb_goruntime::chan::bounded(KEY_COUNT);
         let constructor_sender = sender.clone();
         let duplicate_count = detector
             .detect(

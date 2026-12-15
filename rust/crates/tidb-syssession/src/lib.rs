@@ -778,7 +778,7 @@ impl<C: SessionContext + ?Sized + 'static> AdvancedSessionPool<C> {
                     if cancelled() {
                         return Err(SysSessionError::new("context canceled"));
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
                 }
             }
             callback(session)
@@ -894,7 +894,7 @@ impl<C: SessionContext + ?Sized + 'static> Pool<C> for AdvancedSessionPool<C> {
                         return Err(Box::new(SysSessionError::new("context canceled"))
                             as tidb_sqlexec::SqlExecError);
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
                 }
             }
             callback(session)

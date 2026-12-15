@@ -18,7 +18,8 @@
 //! threads with.
 
 use std::collections::HashMap;
-use std::sync::{mpsc, LazyLock, PoisonError};
+use std::sync::{LazyLock, PoisonError};
+use tidb_goruntime::chan as mpsc;
 use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -484,7 +485,7 @@ mod schema_version_manager_tests {
         let manager = Arc::new(SchemaVersionManager::new(Arc::new(CounterStore(AtomicI64::new(0)))));
         manager.lock_schema_version(1);
         manager.lock_schema_version(1);
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = tidb_goruntime::chan::unbounded();
         let waiter = std::thread::spawn({
             let manager = Arc::clone(&manager);
             move || {

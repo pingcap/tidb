@@ -676,14 +676,14 @@ fn frequently_read_coprocessor_result_survives_cold_admission() {
     };
     assert!(cache.set(b"hot".to_vec(), value.clone()));
     cache.wait();
-    std::thread::sleep(std::time::Duration::from_millis(20));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(20));
     for _ in 0..1024 {
         assert!(cache.get(b"hot").is_some());
     }
-    std::thread::sleep(std::time::Duration::from_millis(20));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(20));
     assert!(cache.set(b"cold".to_vec(), value));
     cache.wait();
-    std::thread::sleep(std::time::Duration::from_millis(20));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(20));
     assert!(
         cache.get(b"hot").is_some(),
         "hot result lost to a never-read replacement"

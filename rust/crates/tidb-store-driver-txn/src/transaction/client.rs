@@ -107,6 +107,49 @@ impl<S: PdClient> TikvTxn<S> {
         Self::new_opened_with(store, start_ts, read_only, None, authority_id)
     }
 
+    /// Go `store.GetSnapshot(kv.MaxVersion)` for an autocommit read at MaxTS:
+    /// a snapshot carrying the reads' settings, not a transaction (whose
+    /// MemDB, commit state and interceptor chain a read never uses).
+    pub(crate) fn max_ts_snapshot(
+        store: &TikvStore<S>,
+        options: &tidb_kv::SnapshotReadOptions,
+        resource_group_name: Option<&str>,
+    ) -> TikvSnapshot<S> {
+        let snapshot = store.store().kv_snapshot(Timestamp::from_version(u64::MAX));
+        let calls = CallSlot::default();
+        let mut chain = tikv_client::RpcInterceptorChain::new();
+        chain.link(calls.interceptor());
+        snapshot.set_rpc_interceptor_chain(Some(chain));
+        Self::apply_snapshot_read_options(&snapshot, options);
+        let stats = Arc::new(tikv_client::SnapshotRuntimeStats::default());
+        snapshot.set_snapshot_runtime_stats(Some(Arc::clone(&stats)));
+        if let Some(name) = resource_group_name {
+            snapshot.set_resource_group_name(name);
+        }
+        let union = tikv_client::transaction::SyncUnionStore::over_snapshot(
+            Arc::new(snapshot),
+            Arc::clone(store.runtime()),
+        );
+        let reader = TikvSnapshot::new(union, calls, u64::MAX, stats);
+        {
+            let mut state = reader.state();
+            if let Some(context) = &options.kv_context {
+                state.kv_context = Some(context.clone());
+            }
+            // A transaction's `set_resource_group_name` drops the read
+            // options' interceptor along with the options it last applied.
+            if resource_group_name.is_none() {
+                state.rpc_interceptor = Some(options.rpc_interceptor.clone());
+            }
+        }
+        if let Some(active) =
+            reader.set_reader_stats(options.runtime_stats.as_ref().map(|stats| Arc::clone(&stats.0)))
+        {
+            reader.kv_snapshot().set_snapshot_runtime_stats(Some(active));
+        }
+        reader
+    }
+
     /// [`Self::new_opened`] with Go `tikv.WithPipelinedTxn`'s options: a
     /// pipelined transaction, whose MemDB flushes while it runs.
     pub fn new_opened_with(

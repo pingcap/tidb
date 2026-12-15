@@ -16,7 +16,8 @@ use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
+use tidb_goruntime::chan as mpsc;
 use tidb_goruntime::sync::Mutex;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -253,7 +254,7 @@ impl DdlNotifier {
         let store = Arc::clone(&self.store);
         let handlers = self.handlers.lock().expect("handler lock poisoned").clone();
         let interval = self.poll_interval;
-        let (stop, stopped) = mpsc::channel();
+        let (stop, stopped) = mpsc::unbounded();
         let join = std::thread::spawn(move || loop {
             match stopped.recv_timeout(interval) {
                 Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,

@@ -630,7 +630,7 @@ impl TimeoutSyncer {
                 Ok(guard) => return run(guard),
                 Err(TryLockError::Poisoned(error)) => return run(error.into_inner()),
                 Err(TryLockError::WouldBlock) if Instant::now() >= deadline => return None,
-                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+                Err(TryLockError::WouldBlock) => tidb_goruntime::proc::sleep(Duration::from_millis(10)),
             }
         }
     }
@@ -935,7 +935,7 @@ impl BufferedSyncer {
         });
         let weak: Weak<Self> = Arc::downgrade(&syncer);
         std::thread::spawn(move || loop {
-            std::thread::sleep(interval);
+            tidb_goruntime::proc::sleep(interval);
             let Some(syncer) = weak.upgrade() else {
                 break;
             };

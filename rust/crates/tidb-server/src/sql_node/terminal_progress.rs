@@ -28,7 +28,7 @@ impl Drop for WaitOnDrop {
 
 #[test]
 fn normal_disconnect_during_sibling_unwind_keeps_admission_open() {
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::unbounded();
     proc::spawn(STACK, move || {
         let (done, wait) = chan::bounded(1);
         let sibling = proc::spawn_local(STACK, move || {
@@ -63,7 +63,7 @@ fn normal_disconnect_during_sibling_unwind_keeps_admission_open() {
 
 #[test]
 fn connection_unwind_still_stops_admission() {
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::unbounded();
     let worker = proc::spawn(STACK, move || {
         WorkerTerminalGuard::run(2, tx.into(), || panic!("uncaught connection error"));
     })

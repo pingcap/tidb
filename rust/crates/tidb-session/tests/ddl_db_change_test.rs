@@ -40,7 +40,7 @@ fn test_parallel_ddl_before_run_ddl_job() {
     // executing DDL. After the first session executes its DDL, then the
     // second session executes its DDL.
     let session_to_start = Barrier::new(2);
-    let (first_ddl_finished_tx, first_ddl_finished) = std::sync::mpsc::sync_channel::<()>(1);
+    let (first_ddl_finished_tx, first_ddl_finished) = tidb_goruntime::chan::bounded::<()>(1);
     let first_ddl_finished = Mutex::new(first_ddl_finished);
     let first = tk1.connection_id();
     let hook: Arc<tidb_ddl::cluster_ddl::AfterGetSchemaAndTableByIdent> = Arc::new(move |ctx| {
@@ -54,7 +54,7 @@ fn test_parallel_ddl_before_run_ddl_job() {
         hook,
     );
 
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         scope.spawn(move || {
             tk1.must_exec("alter table test_table drop column c2");
             first_ddl_finished_tx.send(()).unwrap();

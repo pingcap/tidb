@@ -58,7 +58,6 @@
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::RwLock;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::AutoIdCall;
@@ -451,7 +450,7 @@ impl AutoIdServiceBackoff {
         self.duration = self.duration.saturating_mul(2).min(AUTO_ID_BACKOFF_MAX);
 
         let Some(call) = call else {
-            thread::sleep(self.duration);
+            tidb_goruntime::proc::sleep(self.duration);
             return Ok(());
         };
         stopped(call)?;
@@ -1353,8 +1352,8 @@ mod tests {
 
         backoff.reset();
         let (scope, cancel_from_thread) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
-        let worker = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(5));
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
             cancel_from_thread.cancel();
         });
         let call = AutoIdCall::new(Duration::from_secs(1), &scope);

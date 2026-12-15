@@ -253,7 +253,7 @@ impl KeyspaceActiveJobsHandler<'_> {
         let next = AtomicUsize::new(0);
         let outcomes: Vec<Mutex<Option<Result<KeyspaceJobCounts, String>>>> =
             names.iter().map(|_| Mutex::new(None)).collect();
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             for _ in 0..concurrency {
                 scope.spawn(|| loop {
                     let i = next.fetch_add(1, Ordering::AcqRel);

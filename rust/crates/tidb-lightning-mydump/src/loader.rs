@@ -84,7 +84,7 @@ pub fn parallel_process<T: Send, R: Sync>(
     let next = std::sync::atomic::AtomicUsize::new(0);
     let outputs: Vec<tidb_goruntime::sync::Mutex<Option<T>>> = inputs.iter().map(|_| tidb_goruntime::sync::Mutex::new(None)).collect();
     let first_err: tidb_goruntime::sync::Mutex<Option<String>> = tidb_goruntime::sync::Mutex::new(None);
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         for _ in 0..concurrency.min(inputs.len().max(1)) {
             scope.spawn(|| loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

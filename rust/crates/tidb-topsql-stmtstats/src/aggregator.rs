@@ -465,10 +465,10 @@ mod tests {
         let _guard = global_test_guard();
         for _ in 0..3 {
             setup_aggregator();
-            std::thread::sleep(Duration::from_millis(100));
+            tidb_goruntime::proc::sleep(Duration::from_millis(100));
             assert!(!global_aggregator().closed());
             close_aggregator();
-            std::thread::sleep(Duration::from_millis(100));
+            tidb_goruntime::proc::sleep(Duration::from_millis(100));
             assert!(global_aggregator().closed());
         }
     }
@@ -488,7 +488,7 @@ mod tests {
             if !global_aggregator().closed() {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(10));
+            tidb_goruntime::proc::sleep(Duration::from_millis(10));
         }
         assert!(!global_aggregator().closed());
         assert_eq!(RuVersion::V2, global_aggregator().last_ru_version());
@@ -523,7 +523,7 @@ mod tests {
     fn register_unregister_collector() {
         let _guard = global_test_guard();
         setup_aggregator();
-        std::thread::sleep(Duration::from_millis(100));
+        tidb_goruntime::proc::sleep(Duration::from_millis(100));
         let collector: Arc<dyn Collector> = Arc::new(MockCollector::new(|_| {}));
         register_collector(collector.clone());
         assert!(global_aggregator().contains_collector(&collector));
@@ -537,7 +537,7 @@ mod tests {
     fn register_unregister_ru_collector() {
         let _guard = global_test_guard();
         setup_aggregator();
-        std::thread::sleep(Duration::from_millis(100));
+        tidb_goruntime::proc::sleep(Duration::from_millis(100));
         let collector: Arc<dyn RuCollector> = Arc::new(MockRuCollector::new(|_| {}));
         register_ru_collector(collector.clone());
         assert!(global_aggregator().contains_ru_collector(&collector));
@@ -640,7 +640,7 @@ mod tests {
         let aggregator = Aggregator::new();
         assert!(aggregator.closed());
         aggregator.start();
-        std::thread::sleep(Duration::from_millis(100));
+        tidb_goruntime::proc::sleep(Duration::from_millis(100));
         assert!(!aggregator.closed());
         aggregator.close();
         assert!(aggregator.closed());
@@ -1013,8 +1013,8 @@ mod tests {
             aggregator.register(&stats);
 
             let collected = Arc::new(Mutex::new(RuIncrementMap::new()));
-            let (enter_tx, enter_rx) = crossbeam_channel::bounded::<()>(1);
-            let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(0);
+            let (enter_tx, enter_rx) = tidb_goruntime::chan::bounded::<()>(1);
+            let (release_tx, release_rx) = tidb_goruntime::chan::bounded::<()>(0);
             let sink = Arc::clone(&collected);
             let collector: Arc<dyn RuCollector> = Arc::new(MockRuCollector::new(move |m| {
                 sink.lock().unwrap().merge(m);

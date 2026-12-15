@@ -144,8 +144,8 @@ pub struct BrieQueue {
     next_id: AtomicU64,
     tasks: Mutex<BTreeMap<u64, BrieQueueItem>>,
     last_clear_time: Mutex<Option<Instant>>,
-    worker_tx: crossbeam_channel::Sender<()>,
-    worker_rx: crossbeam_channel::Receiver<()>,
+    worker_tx: tidb_goruntime::chan::Sender<()>,
+    worker_rx: tidb_goruntime::chan::Receiver<()>,
     /// How many times a statement reached the queue's jobs (registered,
     /// queried, cancelled or listed one), for tests that assert a statement
     /// never did.
@@ -158,7 +158,7 @@ pub static GLOBAL_BRIE_QUEUE: LazyLock<BrieQueue> = LazyLock::new(BrieQueue::new
 impl BrieQueue {
     /// Go `globalBRIEQueue`'s initialization.
     pub fn new() -> Self {
-        let (worker_tx, worker_rx) = crossbeam_channel::bounded(1);
+        let (worker_tx, worker_rx) = tidb_goruntime::chan::bounded(1);
         Self {
             next_id: AtomicU64::new(0),
             tasks: Mutex::new(BTreeMap::new()),
@@ -203,7 +203,7 @@ impl BrieQueue {
     }
     /// Go `brieQueue.acquireTask`. Pair successful acquisition with release.
     pub fn acquire_task(&self, ctx: &Context, id: u64) -> Result<Arc<BrieTaskProgress>, String> {
-        crossbeam_channel::select! {
+        tidb_goruntime::select! {
             send(self.worker_tx, ()) -> _ => {
                 let progress = self.tasks.lock().unwrap().get(&id).map(|item| item.progress.clone());
                 if let Some(progress) = progress { return Ok(progress); }
@@ -775,11 +775,11 @@ impl tidb_br::glue::Glue for TidbGlue {
 fn cancel_brie_on_kill(
     task_ctx: &Context,
     killer: &tidb_sqlkiller::SqlKiller,
-    tick_ch: &crossbeam_channel::Receiver<Instant>,
+    tick_ch: &tidb_goruntime::chan::Receiver<Instant>,
     cancel_task: impl Fn(),
 ) {
     loop {
-        crossbeam_channel::select! {
+        tidb_goruntime::select! {
             recv(tick_ch) -> tick => {
                 if tick.is_err() {
                     return;
@@ -875,7 +875,7 @@ pub fn brie_next(
     {
         let (task_ctx, killer) = (task_ctx.clone(), Arc::clone(&killer));
         std::thread::spawn(move || {
-            cancel_brie_on_kill(&task_ctx, &killer, &crossbeam_channel::tick(Duration::from_secs(3)), || {
+            cancel_brie_on_kill(&task_ctx, &killer, &tidb_goruntime::chan::tick(Duration::from_secs(3)), || {
                 GLOBAL_BRIE_QUEUE.cancel_task(task_id);
             });
         });

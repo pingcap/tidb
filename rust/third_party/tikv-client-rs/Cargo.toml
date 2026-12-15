@@ -37,6 +37,7 @@ members = [
 
 [dependencies]
 arc-swap = "1.9.2"
+crossbeam-utils = "0.8"
 async-recursion = "0.3"
 async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
@@ -49,6 +50,7 @@ futures = { version = "0.3" }
 lazy_static = "1"
 log = { version = "0.4", features = ["kv_std", "kv_serde"] }
 openssl = "0.10"
+parking_lot = "0.12"
 pin-project = "1"
 prometheus = { version = "0.13", default-features = false }
 prost = "0.14"
@@ -70,11 +72,13 @@ thiserror = "1"
 tikv-client-kvproto = { path = "kvproto" }
 unistore = { path = "unistore" }
 tokio = { version = "1.21", features = ["sync", "rt-multi-thread", "macros", "time", "net", "io-util"] }
+hyper = { version = "1", default-features = false }
 tonic = { version = "0.14", features = ["tls-ring", "gzip"] }
 tonic-prost = "0.14"
 url = "2"
 
 [dev-dependencies]
+libc = "0.2"
 tikv-jemallocator = "0.7"
 clap = "2"
 env_logger = "0.10"

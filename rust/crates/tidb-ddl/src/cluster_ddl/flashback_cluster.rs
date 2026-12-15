@@ -258,7 +258,7 @@ pub(crate) fn validate_flashback_ts(pool: &dyn DdlSessionPool, flashback_ts: u64
                 tidb_go_time_layout::go_unix_milli_string(physical(min_safe_ts))
             )));
         }
-        std::thread::sleep(Duration::from_secs(1));
+        tidb_goruntime::proc::sleep(Duration::from_secs(1));
         min_safe_ts = get_store_global_min_safe_ts(pool);
     }
 

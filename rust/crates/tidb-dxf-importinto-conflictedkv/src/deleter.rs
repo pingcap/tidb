@@ -3,7 +3,7 @@
 //! the cluster.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use tidb_goruntime::chan::{bounded, Receiver, Sender};
 use std::sync::Arc;
 
 use tidb_datatype::Datum;
@@ -33,7 +33,7 @@ pub static BUFFERED_KEY_COUNT_LIMIT: AtomicUsize = AtomicUsize::new(9600);
 /// Go `Deleter`'s `EncodedRowHandler` part: gathers the existing keys of
 /// each row and sends them to the delete loop in batches.
 struct DeleteSink {
-    keys_tx: Option<SyncSender<Vec<Vec<u8>>>>,
+    keys_tx: Option<Sender<Vec<Vec<u8>>>>,
     snapshot: LazyRefreshedSnapshot,
     buffered_keys: Vec<Vec<u8>>,
     buf_size: usize,
@@ -76,11 +76,11 @@ impl Deleter {
     /// A KV could not be handled or a delete failed.
     pub fn run(mut self, ctx: &Context, rx: &PairReceiver) -> Result<()> {
         let (ctx, cancel) = Context::with_cancel(ctx);
-        let (tx, keys_rx) = sync_channel::<Vec<Vec<u8>>>(0);
+        let (tx, keys_rx) = bounded::<Vec<Vec<u8>>>(0);
         self.handler.row_handler.keys_tx = Some(tx);
         let store = Arc::clone(&self.store);
         let traffic = self.traffic_rec.clone();
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             let delete_loop = scope.spawn(|| {
                 let r = delete_loop(&ctx, store.as_ref(), traffic.as_deref(), &keys_rx);
                 if r.is_err() {

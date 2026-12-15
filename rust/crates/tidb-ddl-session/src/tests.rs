@@ -399,7 +399,7 @@ fn pessimistic_txn() {
         )
         .unwrap();
 
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = tidb_goruntime::chan::unbounded();
     let worker = thread::spawn(move || {
         let second_session = Session::new(second);
         second_session

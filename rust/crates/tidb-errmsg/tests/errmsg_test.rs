@@ -204,7 +204,7 @@ fn TestExtendConcurrentWithStoreGlobalConfig() {
             ),
         ],
         || {
-            std::thread::scope(|scope| {
+            tidb_goruntime::thread::scope(|scope| {
                 let published = get_global_config();
                 scope.spawn(move || {
                     for _ in 0..1_000 {

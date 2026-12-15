@@ -25,24 +25,25 @@
 //! std keep compiling).
 
 use std::fmt;
+use std::panic::Location;
 use std::sync::{LockResult, TryLockError, TryLockResult};
 use std::time::{Duration, Instant};
 
-use crate::proc::{block_on, block_on_until};
+use crate::golock::{lock_mutex_at, read_at, write_at, RawMutex, RawRwLock};
+use crate::proc::{block_on, block_on_at, block_on_until};
 
 /// Go `sync.Mutex`, with `std::sync::Mutex`'s API.
-#[derive(Default)]
 pub struct Mutex<T: ?Sized> {
-    inner: async_lock::Mutex<T>,
+    inner: lock_api::Mutex<RawMutex, T>,
 }
 
 /// A held [`Mutex`].
-pub type MutexGuard<'a, T> = async_lock::MutexGuard<'a, T>;
+pub type MutexGuard<'a, T> = lock_api::MutexGuard<'a, RawMutex, T>;
 
 impl<T> Mutex<T> {
     /// A new unlocked mutex.
     pub const fn new(value: T) -> Self {
-        Self { inner: async_lock::Mutex::new(value) }
+        Self { inner: lock_api::Mutex::const_new(<RawMutex as lock_api::RawMutex>::INIT, value) }
     }
 
     /// The value, consuming the mutex.
@@ -55,10 +56,9 @@ impl<T> Mutex<T> {
     }
 }
 
-fn lock_mutex<T: ?Sized>(mutex: &async_lock::Mutex<T>) -> MutexGuard<'_, T> {
-    match mutex.try_lock() {
-        Some(guard) => guard,
-        None => block_on(mutex.lock()),
+impl<T: Default> Default for Mutex<T> {
+    fn default() -> Self {
+        Self::new(T::default())
     }
 }
 
@@ -68,8 +68,9 @@ impl<T: ?Sized> Mutex<T> {
     /// # Errors
     ///
     /// Never (no poisoning).
+    #[track_caller]
     pub fn lock(&self) -> LockResult<MutexGuard<'_, T>> {
-        Ok(lock_mutex(&self.inner))
+        Ok(lock_mutex_at(&self.inner, Location::caller()))
     }
 
     /// Go `Mutex.TryLock`.
@@ -127,20 +128,19 @@ impl<T: ?Sized + fmt::Debug> fmt::Debug for Mutex<T> {
 
 /// Go `sync.RWMutex`, with `std::sync::RwLock`'s API. A waiting writer holds
 /// back new readers, as Go's does.
-#[derive(Default)]
 pub struct RwLock<T: ?Sized> {
-    inner: async_lock::RwLock<T>,
+    inner: lock_api::RwLock<RawRwLock, T>,
 }
 
 /// A [`RwLock`] held for reading.
-pub type RwLockReadGuard<'a, T> = async_lock::RwLockReadGuard<'a, T>;
+pub type RwLockReadGuard<'a, T> = lock_api::RwLockReadGuard<'a, RawRwLock, T>;
 /// A [`RwLock`] held for writing.
-pub type RwLockWriteGuard<'a, T> = async_lock::RwLockWriteGuard<'a, T>;
+pub type RwLockWriteGuard<'a, T> = lock_api::RwLockWriteGuard<'a, RawRwLock, T>;
 
 impl<T> RwLock<T> {
     /// A new unlocked lock.
     pub const fn new(value: T) -> Self {
-        Self { inner: async_lock::RwLock::new(value) }
+        Self { inner: lock_api::RwLock::const_new(<RawRwLock as lock_api::RawRwLock>::INIT, value) }
     }
 
     /// The value, consuming the lock.
@@ -153,17 +153,21 @@ impl<T> RwLock<T> {
     }
 }
 
+impl<T: Default> Default for RwLock<T> {
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+
 impl<T: ?Sized> RwLock<T> {
     /// Go `RWMutex.RLock`.
     ///
     /// # Errors
     ///
     /// Never (no poisoning).
+    #[track_caller]
     pub fn read(&self) -> LockResult<RwLockReadGuard<'_, T>> {
-        Ok(match self.inner.try_read() {
-            Some(guard) => guard,
-            None => block_on(self.inner.read()),
-        })
+        Ok(read_at(&self.inner, Location::caller()))
     }
 
     /// Go `RWMutex.Lock`.
@@ -171,11 +175,9 @@ impl<T: ?Sized> RwLock<T> {
     /// # Errors
     ///
     /// Never (no poisoning).
+    #[track_caller]
     pub fn write(&self) -> LockResult<RwLockWriteGuard<'_, T>> {
-        Ok(match self.inner.try_write() {
-            Some(guard) => guard,
-            None => block_on(self.inner.write()),
-        })
+        Ok(write_at(&self.inner, Location::caller()))
     }
 
     /// Go `RWMutex.TryRLock`.
@@ -264,13 +266,15 @@ impl Condvar {
     /// # Errors
     ///
     /// Never (no poisoning).
+    #[track_caller]
     pub fn wait<'a, T: ?Sized>(&self, guard: MutexGuard<'a, T>) -> LockResult<MutexGuard<'a, T>> {
         // Listening before the release: a notification after it is not lost.
         let listener = self.event.listen();
-        let mutex = async_lock::MutexGuard::source(&guard);
+        let mutex = lock_api::MutexGuard::mutex(&guard);
         drop(guard);
-        block_on(listener);
-        Ok(lock_mutex(mutex))
+        let site = Location::caller();
+        block_on_at(site, listener);
+        Ok(lock_mutex_at(mutex, site))
     }
 
     /// Waits while `condition` holds.
@@ -294,6 +298,7 @@ impl Condvar {
     /// # Errors
     ///
     /// Never (no poisoning).
+    #[track_caller]
     pub fn wait_timeout<'a, T: ?Sized>(
         &self,
         guard: MutexGuard<'a, T>,
@@ -301,7 +306,7 @@ impl Condvar {
     ) -> LockResult<(MutexGuard<'a, T>, WaitTimeoutResult)> {
         let deadline = Instant::now().checked_add(timeout);
         let listener = self.event.listen();
-        let mutex = async_lock::MutexGuard::source(&guard);
+        let mutex = lock_api::MutexGuard::mutex(&guard);
         drop(guard);
         let notified = match deadline {
             Some(deadline) => block_on_until(listener, deadline).is_some(),
@@ -310,7 +315,7 @@ impl Condvar {
                 true
             }
         };
-        Ok((lock_mutex(mutex), WaitTimeoutResult(!notified)))
+        Ok((lock_mutex_at(mutex, Location::caller()), WaitTimeoutResult(!notified)))
     }
 
     /// Waits while `condition` holds, for at most `timeout` in all.
@@ -342,7 +347,9 @@ impl Condvar {
 
     /// Go `Cond.Signal`.
     pub fn notify_one(&self) {
-        self.event.notify(1);
+        // One more waiter per call, as Go's: `notify(1)` would do nothing
+        // while an earlier notified waiter has not run yet.
+        self.event.notify_additional(1);
     }
 
     /// Go `Cond.Broadcast`.
@@ -412,6 +419,186 @@ impl fmt::Debug for Barrier {
 
 #[cfg(test)]
 mod tests {
+
+    /// Writers that hold the lock past the hand-off interval get it handed
+    /// to them while they leave the waiting count: none is left waiting on a
+    /// hand-off nobody claims.
+    #[test]
+    fn handed_off_write_locks_are_always_claimed() {
+        let lock = Arc::new(RwLock::new(0u64));
+        let (done, finished) = crate::chan::bounded(8);
+        for _ in 0..8 {
+            let lock = Arc::clone(&lock);
+            let done = done.clone();
+            std::thread::spawn(move || {
+                for round in 0..300u32 {
+                    let mut value = lock.write().unwrap();
+                    *value += 1;
+                    if round % 4 == 0 {
+                        let held = Instant::now();
+                        while held.elapsed() < Duration::from_micros(300) {
+                            std::hint::spin_loop();
+                        }
+                    }
+                    drop(value);
+                    let _ = lock.read().unwrap();
+                }
+                let _ = done.send(());
+            });
+        }
+        for _ in 0..8 {
+            finished.recv_timeout(Duration::from_secs(30)).expect("a writer waits on a hand-off forever");
+        }
+        assert_eq!(*lock.read().unwrap(), 2_400);
+    }
+
+    /// Go `Cond.Signal` wakes one more waiter per call: two signals given
+    /// before either waiter ran wake both.
+    #[test]
+    fn two_signals_wake_two_waiters() {
+        let state = Arc::new((Mutex::new(0u32), Condvar::new()));
+        let waiters: Vec<_> = (0..2)
+            .map(|_| {
+                let state = Arc::clone(&state);
+                std::thread::spawn(move || {
+                    let (tokens, cond) = &*state;
+                    let mut tokens = cond.wait_while(tokens.lock().unwrap(), |tokens| *tokens == 0).unwrap();
+                    *tokens -= 1;
+                })
+            })
+            .collect();
+        // Both waiting.
+        while state.0.lock().unwrap().eq(&0) && Arc::strong_count(&state) == 3 {
+            std::thread::sleep(Duration::from_millis(20));
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        {
+            let mut tokens = state.0.lock().unwrap();
+            *tokens = 2;
+            state.1.notify_one();
+            state.1.notify_one();
+        }
+        let (done, finished) = crate::chan::bounded(2);
+        for waiter in waiters {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                waiter.join().unwrap();
+                let _ = done.send(());
+            });
+        }
+        for _ in 0..2 {
+            finished.recv_timeout(Duration::from_secs(10)).expect("a signalled waiter never woke");
+        }
+    }
+
+    /// A woken waiter that loses the lock to an arriving one waits again and
+    /// is woken by the next unlock: many contenders never hang.
+    #[test]
+    fn a_contended_mutex_never_loses_a_wakeup() {
+        let mutex = Arc::new(Mutex::new(0u64));
+        let (done, finished) = crate::chan::bounded(16);
+        for _ in 0..16 {
+            let mutex = Arc::clone(&mutex);
+            let done = done.clone();
+            std::thread::spawn(move || {
+                for round in 0..2_000u32 {
+                    let mut value = mutex.lock().unwrap();
+                    *value += 1;
+                    // Now and then the holder outlasts the waiters' spin, so
+                    // they park and race arriving lockers when woken.
+                    if round % 8 == 0 {
+                        let held = Instant::now();
+                        while held.elapsed() < Duration::from_micros(30) {
+                            std::hint::spin_loop();
+                        }
+                    }
+                }
+                let _ = done.send(());
+            });
+        }
+        for _ in 0..16 {
+            finished.recv_timeout(Duration::from_secs(30)).expect("a waiter was never woken");
+        }
+        assert_eq!(*mutex.lock().unwrap(), 32_000);
+    }
+
+    /// Readers never see a writer's half-done update and no update is lost,
+    /// with threads and goroutines on several workers contending.
+    #[test]
+    fn an_rwlock_keeps_writers_exclusive_and_readers_consistent() {
+        let lock = Arc::new(RwLock::new((0u64, 0u64)));
+        let mut joins = Vec::new();
+        for writer in 0..4 {
+            let lock = Arc::clone(&lock);
+            joins.push(std::thread::spawn(move || {
+                for _ in 0..5_000 {
+                    let mut guard = lock.write().unwrap();
+                    guard.0 += 1;
+                    if writer % 2 == 0 {
+                        std::hint::spin_loop();
+                    }
+                    guard.1 += 1;
+                }
+            }));
+        }
+        for _ in 0..4 {
+            let lock = Arc::clone(&lock);
+            joins.push(std::thread::spawn(move || {
+                for _ in 0..20_000 {
+                    let guard = lock.read().unwrap();
+                    assert_eq!(guard.0, guard.1, "a reader saw a half-done write");
+                }
+            }));
+        }
+        let goroutines: Vec<_> = (0..4)
+            .map(|_| {
+                let lock = Arc::clone(&lock);
+                proc::spawn(STACK, move || {
+                    for _ in 0..5_000 {
+                        let mut guard = lock.write().unwrap();
+                        guard.0 += 1;
+                        guard.1 += 1;
+                    }
+                })
+                .unwrap()
+            })
+            .collect();
+        for join in joins {
+            join.join().unwrap();
+        }
+        for goroutine in goroutines {
+            goroutine.join().unwrap();
+        }
+        assert_eq!(*lock.read().unwrap(), (40_000, 40_000));
+    }
+
+    /// Go `Mutex.lockSlow` spins before it parks: threads contending a lock
+    /// held for a few instructions mostly take it while spinning. Parking on
+    /// every miss (each later woken) convoyed a per-statement lock.
+    #[test]
+    fn a_briefly_held_lock_is_taken_by_spinning_not_parking() {
+        let mutex = std::sync::Arc::new(Mutex::new(0u64));
+        let (spins, parks) = (crate::golock::SPINS.load(std::sync::atomic::Ordering::Relaxed), crate::golock::PARKS.load(std::sync::atomic::Ordering::Relaxed));
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let mutex = std::sync::Arc::clone(&mutex);
+                std::thread::spawn(move || {
+                    for _ in 0..20_000 {
+                        *mutex.lock().unwrap() += 1;
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(*mutex.lock().unwrap(), 80_000);
+        let contended = crate::golock::SPINS.load(std::sync::atomic::Ordering::Relaxed) - spins;
+        let parked = crate::golock::PARKS.load(std::sync::atomic::Ordering::Relaxed) - parks;
+        assert!(contended > 0, "the lock was never contended");
+        assert!(parked * 2 < contended, "{parked} of {contended} contended acquisitions parked");
+    }
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 

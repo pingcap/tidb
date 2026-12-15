@@ -792,10 +792,10 @@ mod tests {
         let mut sei0 = generate_any_exec_info();
         let mut sei1 = generate_any_exec_info();
 
-        sei0.schema_name = "I'll occupy this cache! :(".to_owned();
+        sei0.schema_name = ("I'll occupy this cache! :(".to_owned()).into();
         ss_map.add_statement(&sei0);
         let mut n = ss_map.begin_time_for_cur_interval();
-        sei1.schema_name = "sorry, it's mine now. =)".to_owned();
+        sei1.schema_name = ("sorry, it's mine now. =)".to_owned()).into();
         ss_map.add_statement(&sei1);
 
         assert_eq!(
@@ -826,13 +826,13 @@ mod tests {
         // Update the begin time.
         ss_map.set_begin_time_for_cur_interval(ss_map.begin_time_for_cur_interval() + interval * 2);
         let mut bandit_sei = generate_any_exec_info();
-        bandit_sei.schema_name = "Kick you out >:(".to_owned();
+        bandit_sei.schema_name = ("Kick you out >:(".to_owned()).into();
         ss_map.add_statement(&bandit_sei);
 
         let evicted_count_datums = ss_map.to_evicted_count_datum();
         assert_eq!(evicted_count_datums.len(), 25);
 
-        bandit_sei.schema_name = "Yet another kicker".to_owned();
+        bandit_sei.schema_name = ("Yet another kicker".to_owned()).into();
         ss_map.add_statement(&bandit_sei);
 
         let evicted_count_datums = ss_map.to_evicted_count_datum();
@@ -873,7 +873,7 @@ mod tests {
         ss_map.set_begin_time_for_cur_interval(ss_map.begin_time_for_cur_interval() - interval);
 
         let mut bandit_sei = generate_any_exec_info();
-        bandit_sei.schema_name = "kick you out >:(".to_owned();
+        bandit_sei.schema_name = ("kick you out >:(".to_owned()).into();
         ss_map.add_statement(&bandit_sei);
         let evicted_count_datums = ss_map.to_evicted_count_datum();
         let mut n = ss_map.begin_time_for_cur_interval();
@@ -883,7 +883,7 @@ mod tests {
         }
 
         // Test more than one eviction in a single interval.
-        bandit_sei.schema_name = "Yet another kicker".to_owned();
+        bandit_sei.schema_name = ("Yet another kicker".to_owned()).into();
         let n = ss_map.begin_time_for_cur_interval();
         let expected_datum = evicted_count_row(n, n + 60, 2);
         ss_map.add_statement(&bandit_sei);

@@ -4,7 +4,8 @@ use tidb_jemalloc as _;
 use autoid::auto_id_alloc_server::{AutoIdAlloc, AutoIdAllocServer};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
+use tidb_goruntime::chan as mpsc;
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 use tidb_autoid::auto_id_client::{AutoIdClient, AutoIdLeader};
@@ -87,7 +88,7 @@ struct Server {
 }
 impl Server {
     fn start(state: Arc<State>) -> Self {
-        let (ready, receive) = mpsc::channel();
+        let (ready, receive) = mpsc::unbounded();
         let (stop, done) = tokio::sync::oneshot::channel();
         let worker = std::thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread()

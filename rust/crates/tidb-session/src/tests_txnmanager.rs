@@ -158,10 +158,13 @@ fn slow_transaction_log_redacts_its_statements() {
     session.vars.set_enable_redact_log("MARKER".to_owned());
     session.run("select 'marked'").unwrap();
     session.vars.set_enable_redact_log("OFF".to_owned());
-    std::thread::sleep(std::time::Duration::from_millis(5));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(5));
     session.run("commit").unwrap();
     let text = read();
-    let line = text.lines().find(|line| line.contains("slow transaction")).expect("a slow transaction line");
+    // Go reads the threshold when a transaction ends, so the `set` that
+    // lowered it to 1 ms is logged too when it took that long: the explicit
+    // transaction is the one that ends last.
+    let line = text.lines().filter(|line| line.contains("slow transaction")).last().expect("a slow transaction line");
     assert!(line.contains("select ?"), "{line}");
     let marked = tidb_parser::normalize("select 'marked'", tidb_parser::RedactMode::Marker);
     assert!(line.contains(&marked), "{marked}: {line}");

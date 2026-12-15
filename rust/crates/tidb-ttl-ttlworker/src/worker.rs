@@ -18,7 +18,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender};
+use tidb_goruntime::chan::{Receiver, Sender};
 use tidb_log::{Field, Value};
 use tidb_logutil::bg_logger;
 use tidb_ttl_client::context::{CancelFunc, Context, CtxError};
@@ -98,7 +98,7 @@ impl<M: Send + 'static, S: Send + 'static> BaseWorker<M, S> {
             }),
             ctx,
             cancel,
-            ch: crossbeam_channel::bounded(0),
+            ch: tidb_goruntime::chan::bounded(0),
             loop_fn: Mutex::new(None),
             finished: (Mutex::new(false), Condvar::new()),
         })

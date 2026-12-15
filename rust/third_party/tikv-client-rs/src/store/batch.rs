@@ -11,7 +11,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{OnceLock, Arc, Mutex};
 use std::time::Duration;
-use std::time::Instant;
+use crate::util::monotonic::Instant;
 use std::time::SystemTime;
 
 use crate::proto::tikvpb;
@@ -939,7 +939,6 @@ pub(crate) struct BatchCommandEntry {
 /// `fetchMorePendingRequests`. It owns no streams: callers decide whether a
 /// turbo/overload wait is appropriate, then pass that wait into `collect`.
 struct BatchRequestCollector {
-    latest_arrival: Option<Instant>,
     last_head_received_at: Option<Instant>,
     last_head_arrival_interval: Option<Duration>,
     last_extra_fetched: Option<usize>,
@@ -949,7 +948,6 @@ struct BatchRequestCollector {
 impl BatchRequestCollector {
     fn new() -> Self {
         Self {
-            latest_arrival: None,
             last_head_received_at: None,
             last_head_arrival_interval: None,
             last_extra_fetched: None,
@@ -984,12 +982,11 @@ impl BatchRequestCollector {
         builder: &mut BatchCommandsBuilder,
     ) -> Option<Duration> {
         self.last_head_received_at = Some(Instant::now());
-        let interval = self
-            .latest_arrival
+        let interval = builder
+            .latest_req_arrive_time
             .filter(|previous| head.arrived_at > *previous)
             .map(|previous| head.arrived_at.duration_since(previous));
-        self.latest_arrival = Some(head.arrived_at);
-        builder.entries.push(head);
+        builder.push_entry(head);
         interval
     }
 
@@ -1004,30 +1001,23 @@ impl BatchRequestCollector {
             return;
         }
         let target = batch_wait_size.min(max_batch_size);
-        // Tokio's timer wheel has 1ms tick granularity; using `timeout_at` for
-        // sub-millisecond waits like BatchPolicyStandard's 100us stalls batches
-        // for ~1ms instead of 100us. Yield briefly and drain ready peers instead.
-        if wait < Duration::from_millis(1) {
-            let deadline = Instant::now() + wait;
-            for _ in 0..2 {
-                if builder.len() >= target || Instant::now() >= deadline {
-                    break;
-                }
-                tokio::task::yield_now().await;
-                Self::drain_ready(receiver, builder, max_batch_size);
-            }
-            return;
-        }
-        let deadline = tokio::time::Instant::now() + wait;
+        // client-go `time.NewTimer(maxWaitTime)`: Go's timers fire at their
+        // deadline, Tokio's wheel only on its next millisecond tick; on a
+        // goroutine the timer is its thread's, as Go's is its P's.
+        let mut timer = crate::go::sleep(wait);
         while builder.len() < target {
-            match tokio::time::timeout_at(deadline, receiver.recv()).await {
-                Ok(Some(entry)) => builder.entries.push(entry),
-                Ok(None) | Err(_) => return,
+            tokio::select! {
+                biased;
+                entry = receiver.recv() => match entry {
+                    Some(entry) => builder.push_entry(entry),
+                    None => return,
+                },
+                () = timer.as_mut() => return,
             }
         }
 
         // client-go yields once before its final non-blocking drain.
-        tokio::task::yield_now().await;
+        crate::go::gosched().await;
         Self::drain_ready(receiver, builder, max_batch_size);
     }
 
@@ -1085,7 +1075,7 @@ impl BatchRequestCollector {
     ) {
         while builder.len() < max_batch_size {
             match receiver.try_recv() {
-                Ok(entry) => builder.entries.push(entry),
+                Ok(entry) => builder.push_entry(entry),
                 Err(mpsc::error::TryRecvError::Empty | mpsc::error::TryRecvError::Disconnected) => {
                     return;
                 }
@@ -1243,8 +1233,60 @@ impl BatchCommandGroup {
 /// scheduling should use this worker so collection owns timing.
 pub(crate) struct BatchCommandsWorker {
     sender: mpsc::Sender<Box<BatchCommandEntry>>,
-    task: JoinHandle<()>,
+    task: SendLoopTask,
     dispatcher: Arc<BatchCommandsDispatcher>,
+}
+
+/// client-go's `batchConn.batchCommandsCh`: the queue a store's send loops
+/// take their requests from. A store whose connections are split over home
+/// threads gives every home's send loop the same queue; one loop collects a
+/// batch at a time (the receiver's lock), so batches are as large as one
+/// loop's, and each loop sends its batches on, and takes their responses
+/// from, its own connections.
+#[derive(Clone)]
+pub(crate) struct BatchQueue {
+    sender: mpsc::Sender<Box<BatchCommandEntry>>,
+    receiver: Arc<AsyncMutex<mpsc::Receiver<Box<BatchCommandEntry>>>>,
+    /// Send loops taking from the queue: the last one to exit fails what is
+    /// left in it.
+    loops: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl BatchQueue {
+    pub(crate) fn new(config: &crate::config::TiKvClient) -> Self {
+        let capacity =
+            usize::try_from(config.max_batch_size).expect("enabled batch size fits usize");
+        let (sender, receiver) = mpsc::channel(capacity);
+        Self {
+            sender,
+            receiver: Arc::new(AsyncMutex::new(receiver)),
+            loops: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+}
+
+/// The batch send loop: a tokio task, or a goroutine kept on the thread
+/// whose runtime drives its connections ([`crate::go::go_local`]).
+enum SendLoopTask {
+    Tokio(JoinHandle<()>),
+    Go(crate::go::LocalGoroutine),
+}
+
+impl SendLoopTask {
+    fn abort(&self) {
+        match self {
+            SendLoopTask::Tokio(task) => task.abort(),
+            SendLoopTask::Go(task) => task.abort(),
+        }
+    }
+
+    #[cfg(test)]
+    fn is_finished(&self) -> bool {
+        match self {
+            SendLoopTask::Tokio(task) => task.is_finished(),
+            SendLoopTask::Go(task) => task.is_finished(),
+        }
+    }
 }
 
 const BATCH_IDLE_TIMEOUT: Duration = Duration::from_secs(3 * 60);
@@ -2160,21 +2202,34 @@ impl BatchCommandsDispatcher {
         self: Arc<Self>,
         config: &crate::config::TiKvClient,
     ) -> BatchCommandsWorker {
-        self.spawn_worker_with_idle_timeout(config, BATCH_IDLE_TIMEOUT)
+        self.spawn_worker_with_idle_timeout(config, BATCH_IDLE_TIMEOUT, false, None)
+    }
+
+    /// [`Self::spawn_worker`] whose send loop is a goroutine on the caller's
+    /// thread, beside the connections that thread's runtime drives: callers
+    /// on other threads wake it as a goroutine is woken.
+    pub(crate) fn spawn_local_worker(
+        self: Arc<Self>,
+        config: &crate::config::TiKvClient,
+        queue: Option<BatchQueue>,
+    ) -> BatchCommandsWorker {
+        self.spawn_worker_with_idle_timeout(config, BATCH_IDLE_TIMEOUT, true, queue)
     }
 
     fn spawn_worker_with_idle_timeout(
         self: Arc<Self>,
         config: &crate::config::TiKvClient,
         idle_timeout: Duration,
+        local: bool,
+        queue: Option<BatchQueue>,
     ) -> BatchCommandsWorker {
-        let capacity =
-            usize::try_from(config.max_batch_size).expect("enabled batch size fits usize");
-        let (sender, mut receiver) = mpsc::channel::<Box<BatchCommandEntry>>(capacity);
+        let queue = queue.unwrap_or_else(|| BatchQueue::new(config));
+        queue.loops.fetch_add(1, Ordering::AcqRel);
+        let sender = queue.sender.clone();
         let config = config.clone();
         let transport_layer_load = self.transport_layer_load.clone();
         let dispatcher = self.clone();
-        let task = tokio::spawn(async move {
+        let send_loop = async move {
             // These are connection-owned in client-go. Keeping them outside
             // the caught generation preserves already-collected entries and
             // the latest-arrival boundary if the send loop panics.
@@ -2210,6 +2265,25 @@ impl BatchCommandsDispatcher {
                         collected.reset();
                         let send_loop_started = Instant::now();
                         let mut idle = false;
+                        // One loop collects at a time; a closed pool's loop
+                        // stops waiting for its turn.
+                        let receiver = tokio::select! {
+                            biased;
+                            _ = dispatcher.cancellation.cancelled() => None,
+                            receiver = queue.receiver.lock() => Some(receiver),
+                        };
+                        let Some(mut receiver) = receiver else {
+                            dispatcher.inspect_pending_requests(Instant::now());
+                            collected
+                                .cancel(|| Error::StringError("batch client closed".to_owned()));
+                            if queue.loops.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                let mut receiver = queue.receiver.lock().await;
+                                while let Ok(entry) = receiver.try_recv() {
+                                    entry.fail(|| Error::StringError("batch client closed".to_owned()));
+                                }
+                            }
+                            return;
+                        };
                         let head = if dispatcher.cancellation.is_cancelled() {
                             None
                         } else if let Ok(head) = receiver.try_recv() {
@@ -2247,14 +2321,18 @@ impl BatchCommandsDispatcher {
                             }
                             collected
                                 .cancel(|| Error::StringError("batch client closed".to_owned()));
-                            while let Ok(entry) = receiver.try_recv() {
-                                entry.fail(|| Error::StringError("batch client closed".to_owned()));
+                            // The last loop fails what is left; another
+                            // home's loop still serves the queue.
+                            if queue.loops.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                while let Ok(entry) = receiver.try_recv() {
+                                    entry.fail(|| Error::StringError("batch client closed".to_owned()));
+                                }
                             }
                             return;
                         };
                         collector
                             .collect_head_with_policy(
-                                &mut receiver,
+                                &mut *receiver,
                                 &mut collected,
                                 &mut policy,
                                 transport_layer_load.load(Ordering::Acquire),
@@ -2268,9 +2346,12 @@ impl BatchCommandsDispatcher {
                         let metrics = dispatcher.conn_metrics();
                         let head_received_at =
                             collector.last_head_received_at.unwrap_or(send_loop_started);
-                        idle_deadline =
-                            tokio::time::Instant::from_std(head_received_at) + idle_timeout;
+                        // `head_received_at + idle_timeout` on Tokio's clock.
+                        idle_deadline = tokio::time::Instant::now()
+                            + idle_timeout.saturating_sub(head_received_at.elapsed());
                         metrics.observe_pending_requests(receiver.len() + collected.len());
+                        // The next loop collects while this one sends.
+                        drop(receiver);
                         metrics.observe_best_batch_size(policy.average_batch_wait_size);
                         metrics.observe_head_arrival_interval(
                             collector.last_head_arrival_interval.unwrap_or_default(),
@@ -2309,7 +2390,15 @@ impl BatchCommandsDispatcher {
                 }
                 crate::stats::increment_batch_send_loop_panic();
             }
-        });
+        };
+        let task = if local {
+            match crate::go::go_local(send_loop) {
+                Ok(task) => SendLoopTask::Go(task),
+                Err(send_loop) => SendLoopTask::Tokio(tokio::spawn(send_loop)),
+            }
+        } else {
+            SendLoopTask::Tokio(tokio::spawn(send_loop))
+        };
         BatchCommandsWorker {
             sender,
             task,
@@ -2704,6 +2793,11 @@ impl BatchCommandsDispatcher {
 pub(crate) struct BatchCommandsBuilder {
     id_allocator: BatchRequestIdAllocator,
     entries: PriorityQueue<Box<BatchCommandEntry>>,
+    /// client-go `batchCommandsBuilder.latestReqArriveTime`: the newest
+    /// arrival among every entry collected so far ([`Self::push_entry`]);
+    /// `reset` keeps it, so the next head's arrival interval runs from the
+    /// previous batch's newest request.
+    latest_req_arrive_time: Option<Instant>,
 }
 
 impl BatchCommandsBuilder {
@@ -2711,11 +2805,20 @@ impl BatchCommandsBuilder {
         Self {
             id_allocator: BatchRequestIdAllocator::default(),
             entries: PriorityQueue::new(),
+            latest_req_arrive_time: None,
         }
     }
 
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// client-go `batchCommandsBuilder.push` for a collected entry.
+    fn push_entry(&mut self, entry: Box<BatchCommandEntry>) {
+        if self.latest_req_arrive_time.is_none_or(|latest| entry.arrived_at > latest) {
+            self.latest_req_arrive_time = Some(entry.arrived_at);
+        }
+        self.entries.push(entry);
     }
 
     /// Queues one candidate and returns the token that can cancel it before
@@ -3165,6 +3268,60 @@ mod tests {
         assert_eq!(receiver.len(), 1);
     }
 
+    // BatchPolicyStandard waits 100µs for more requests (client-go
+    // `fetchMorePendingRequests`); a request arriving inside that wait joins
+    // the batch.
+    #[tokio::test]
+    async fn a_sub_millisecond_wait_collects_a_request_that_arrives_inside_it() {
+        let (sender, mut receiver) = mpsc::channel(4);
+        let mut source = BatchCommandsBuilder::new();
+        let delayed = queued_entry(&mut source, 2);
+        let sent = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_micros(150));
+            sender.blocking_send(delayed).unwrap();
+        });
+        let mut collected = BatchCommandsBuilder::new();
+        collected.entries.push(queued_entry(&mut source, 1));
+        let started = Instant::now();
+        BatchRequestCollector::collect_more(
+            &mut receiver,
+            &mut collected,
+            4,
+            2,
+            Duration::from_micros(900),
+        )
+        .await;
+        assert_eq!(collected.len(), 2, "gave up after {:?}", started.elapsed());
+        sent.join().unwrap();
+    }
+
+    /// client-go measures a head's arrival interval from the newest request
+    /// collected before it (`batchCommandsBuilder.push` updates
+    /// `latestReqArriveTime` for every entry), not from the previous head.
+    #[tokio::test]
+    async fn the_head_arrival_interval_runs_from_the_newest_collected_request() {
+        let (sender, mut receiver) = mpsc::channel(4);
+        let mut source = BatchCommandsBuilder::new();
+        let first = queued_entry(&mut source, 1);
+        std::thread::sleep(Duration::from_millis(2));
+        let second = queued_entry(&mut source, 2);
+        let newest = second.arrived_at;
+        sender.send(first).await.unwrap();
+        sender.send(second).await.unwrap();
+        let mut collector = BatchRequestCollector::new();
+        let mut collected = BatchCommandsBuilder::new();
+        collector.collect(&mut receiver, &mut collected, 4, 4, None).await.unwrap();
+        assert_eq!(collected.len(), 2);
+        drop(collected.entries.take(collected.len()));
+
+        std::thread::sleep(Duration::from_millis(1));
+        let head = queued_entry(&mut source, 3);
+        let expected = head.arrived_at.duration_since(newest);
+        sender.send(head).await.unwrap();
+        let interval = collector.collect(&mut receiver, &mut collected, 4, 4, None).await.unwrap();
+        assert_eq!(interval, Some(expected));
+    }
+
     #[tokio::test]
     async fn source_collector_applies_overload_wait_even_for_first_head() {
         let (sender, mut receiver) = mpsc::channel(4);
@@ -3517,7 +3674,7 @@ mod tests {
         sender.send(occupied).await.unwrap();
         let worker = BatchCommandsWorker {
             sender,
-            task: tokio::spawn(futures::future::pending()),
+            task: SendLoopTask::Tokio(tokio::spawn(futures::future::pending())),
             dispatcher,
         };
 
@@ -3559,7 +3716,7 @@ mod tests {
         sender.send(occupied).await.unwrap();
         let worker = BatchCommandsWorker {
             sender,
-            task: tokio::spawn(futures::future::pending()),
+            task: SendLoopTask::Tokio(tokio::spawn(futures::future::pending())),
             dispatcher,
         };
 
@@ -4197,7 +4354,7 @@ mod tests {
         config.max_batch_size = 2;
         let worker = dispatcher
             .clone()
-            .spawn_worker_with_idle_timeout(&config, Duration::from_millis(5));
+            .spawn_worker_with_idle_timeout(&config, Duration::from_millis(5), false, None);
 
         tokio::time::sleep(Duration::from_millis(20)).await;
         let mut after_idle = worker.submit(empty(1), 0, "").await;
@@ -4207,6 +4364,60 @@ mod tests {
         ));
         // client-go marks the pool idle, so the next lookup recycles it.
         assert!(KvClient::is_idle(&cached));
+    }
+
+    /// Two homes' send loops share a store's queue (client-go's one
+    /// `batchCommandsCh`): one home's pool closing leaves the queue to the
+    /// other loop, and only the last loop to leave fails what is queued.
+    #[tokio::test]
+    async fn the_homes_of_a_store_serve_one_queue() {
+        let pool = || {
+            KvRpcClient::new(
+                vec![TikvClient::new(Channel::from_static("http://127.0.0.1:1").connect_lazy())],
+                Duration::from_secs(1),
+            )
+            .with_connection_info("127.0.0.1:1".to_owned(), 1)
+        };
+        let mut config = crate::config::TiKvClient::default();
+        config.max_batch_size = 2;
+        let queue = BatchQueue::new(&config);
+        let first = Arc::new(BatchCommandsDispatcher::new(pool(), 2));
+        let second = Arc::new(BatchCommandsDispatcher::new(pool(), 2));
+        let first_worker = first.clone().spawn_worker_with_idle_timeout(
+            &config,
+            Duration::from_secs(60),
+            false,
+            Some(queue.clone()),
+        );
+        let second_worker = second.clone().spawn_worker_with_idle_timeout(
+            &config,
+            Duration::from_secs(60),
+            false,
+            Some(queue.clone()),
+        );
+        assert_eq!(queue.loops.load(Ordering::Acquire), 2);
+
+        first.close_now();
+        while !first_worker.task.is_finished() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(queue.loops.load(Ordering::Acquire), 1, "the closed home's loop left");
+
+        // The other home's loop still takes from the queue: its request is
+        // sent (on an unreachable connection), not failed as closed, as the
+        // last loop to leave would fail it.
+        let mut served = second_worker.submit(empty(1), 0, "").await;
+        let answer = tokio::time::timeout(Duration::from_secs(10), served.recv()).await.unwrap();
+        assert!(
+            !matches!(&answer, Ok(Err(Error::StringError(message))) if message == "batch client closed"),
+            "{answer:?}"
+        );
+
+        second.close_now();
+        while !second_worker.task.is_finished() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(queue.loops.load(Ordering::Acquire), 0);
     }
 
     #[tokio::test]
@@ -4228,7 +4439,7 @@ mod tests {
         config.overload_threshold = 0;
         let worker = dispatcher
             .clone()
-            .spawn_worker_with_idle_timeout(&config, Duration::from_millis(5));
+            .spawn_worker_with_idle_timeout(&config, Duration::from_millis(5), false, None);
 
         let _submitted = worker.submit(empty(1), 0, "").await;
         tokio::time::sleep(Duration::from_millis(10)).await;

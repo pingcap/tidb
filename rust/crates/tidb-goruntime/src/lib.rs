@@ -32,8 +32,15 @@ pub mod goroutine;
 #[allow(unsafe_code)]
 pub mod proc;
 pub mod sync;
+mod block_profile;
+mod sched_latency;
+#[allow(unsafe_code)]
+mod golock;
+#[allow(unsafe_code)]
 pub mod chan;
 pub mod recovered;
+pub mod thread;
+pub mod time;
 pub mod go_runtime;
 pub mod go_strconv;
 mod go_string;

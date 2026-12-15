@@ -664,7 +664,7 @@ impl KvHandler {
         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/tikv/pessimisticLockReturnWriteConflict")
             .is_some_and(|value| value.bool())
         {
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
             let error = KvError::Conflict {
                 reason: kvrpcpb::write_conflict::Reason::Unknown,
                 start_ts: req.for_update_ts,

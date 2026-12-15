@@ -53,7 +53,7 @@ fn eventually(timeout: Duration, tick: Duration, mut condition: impl FnMut() -> 
     let deadline = std::time::Instant::now() + timeout;
     while !condition() {
         assert!(std::time::Instant::now() < deadline, "the condition was not met in {timeout:?}");
-        std::thread::sleep(tick);
+        tidb_goruntime::proc::sleep(tick);
     }
 }
 
@@ -420,7 +420,7 @@ fn test_on_reverting_drains_next_step_paused_subtasks() {
     let ctrl = Controller::new();
     let ctx = Context::background();
 
-    let (on_done_verified, on_done_wait) = crossbeam_channel::bounded::<()>(1);
+    let (on_done_verified, on_done_wait) = tidb_goruntime::chan::bounded::<()>(1);
     let mock_ext = MockSchedulerExtension::new(&ctrl);
     mock_ext.ret_times("OnTick", Times::Any, ());
     // Go's test expects no GetEligibleInstances, relying on the balance loop
@@ -488,10 +488,10 @@ fn test_manager_schedule_loop() {
     let concurrencies = [4, 6, 16, 2, 4, 4];
     // The test keeps the senders: unwinding closes the channels, so a
     // scheduler still waiting returns (Go's `<-ch` on a closed channel).
-    let (wait_channels, receivers): (HashMap<String, crossbeam_channel::Sender<()>>, HashMap<String, crossbeam_channel::Receiver<()>>) =
+    let (wait_channels, receivers): (HashMap<String, tidb_goruntime::chan::Sender<()>>, HashMap<String, tidb_goruntime::chan::Receiver<()>>) =
         (0..concurrencies.len())
             .map(|i| {
-                let (sender, receiver) = crossbeam_channel::bounded(0);
+                let (sender, receiver) = tidb_goruntime::chan::bounded(0);
                 ((format!("key/{i}"), sender), (format!("key/{i}"), receiver))
             })
             .unzip();

@@ -89,7 +89,7 @@ fn submit_task_and_check_success(
 
 /// Go `time.Sleep(time.Duration(random.Int63n(int64(3 * time.Second))))`.
 fn sleep_up_to_3s() {
-    std::thread::sleep(Duration::from_nanos(rand::random_range(0..3_000_000_000)));
+    tidb_goruntime::proc::sleep(Duration::from_nanos(rand::random_range(0..3_000_000_000)));
 }
 
 /// Go `TestRandomOwnerChangeWithMultipleTasks`.
@@ -100,7 +100,7 @@ fn test_random_owner_change_with_multiple_tasks() {
 
     let _registered =
         register_example_task(&c.mock_ctrl, testutil::get_mock_basic_scheduler_ext(&c.mock_ctrl), &c.test_context, None);
-    std::thread::scope(|wg| {
+    tidb_goruntime::thread::scope(|wg| {
         for i in 0..10 {
             let c = &c;
             wg.spawn(move || {
@@ -124,7 +124,7 @@ fn test_framework_scale_in_and_out() {
 
     let _registered =
         register_example_task(&c.mock_ctrl, testutil::get_mock_basic_scheduler_ext(&c.mock_ctrl), &c.test_context, None);
-    std::thread::scope(|wg| {
+    tidb_goruntime::thread::scope(|wg| {
         for i in 0..12 {
             let c = &c;
             wg.spawn(move || {
@@ -257,7 +257,7 @@ fn test_owner_change_when_schedule() {
         tidb_failpoint::enable_call("github.com/pingcap/tidb/pkg/dxf/framework/scheduler/mockOwnerChange", move |_| {
             if counter.fetch_add(1, Ordering::SeqCst) + 1 == 1 {
                 c.async_change_owner();
-                std::thread::sleep(Duration::from_secs(1));
+                tidb_goruntime::proc::sleep(Duration::from_secs(1));
             }
         }).unwrap();
     }
@@ -339,7 +339,7 @@ fn test_ha_multiple_owner() {
 
     let _registered =
         register_example_task(&c.mock_ctrl, testutil::get_mock_ha_test_scheduler_ext(&c.mock_ctrl), &c.test_context, None);
-    std::thread::scope(|wg| {
+    tidb_goruntime::thread::scope(|wg| {
         for i in 0..10 {
             let c = &c;
             wg.spawn(move || submit_task_and_check_success_for_ha(&c.ctx, &format!("key{i}"), &c.test_context));
@@ -449,7 +449,7 @@ fn test_on_task_error() {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while tm.get_task_by_id(&tidb_gocontext::Context::background(), task_id).unwrap().base.state != TASK_STATE_AWAITING_RESOLUTION {
             assert!(std::time::Instant::now() < deadline, "the task did not await resolution");
-            std::thread::sleep(Duration::from_millis(100));
+            tidb_goruntime::proc::sleep(Duration::from_millis(100));
         }
         subtask_err_retryable.store(true, Ordering::SeqCst);
         (task_id, registered)
@@ -604,7 +604,7 @@ fn run_target_scope_case(c: &testutil::TestDxfContext, tk: &mut Session, test_ca
             ),
         );
     }
-    let (ch_tx, ch_rx) = crossbeam_channel::bounded::<()>(0);
+    let (ch_tx, ch_rx) = tidb_goruntime::chan::bounded::<()>(0);
     let counter = AtomicI32::new(0);
     tidb_failpoint::enable_call("github.com/pingcap/tidb/pkg/dxf/framework/scheduler/syncRefresh", move |_| {
         if counter.fetch_add(1, Ordering::SeqCst) + 1 <= 3 {
@@ -670,7 +670,7 @@ fn eventually(timeout: Duration, tick: Duration, mut condition: impl FnMut() -> 
     let deadline = std::time::Instant::now() + timeout;
     while !condition() {
         assert!(std::time::Instant::now() < deadline, "the condition was not met in {timeout:?}");
-        std::thread::sleep(tick);
+        tidb_goruntime::proc::sleep(tick);
     }
 }
 
@@ -702,8 +702,8 @@ impl CollectedRuntimeInfo {
 /// context (fields drop in order): a failed assertion then ends the blocked
 /// subtasks instead of leaving the context's close waiting on them.
 struct ModifyTaskTest {
-    subtask_ch: crossbeam_channel::Sender<()>,
-    modify_wait_ch: crossbeam_channel::Sender<()>,
+    subtask_ch: tidb_goruntime::chan::Sender<()>,
+    modify_wait_ch: tidb_goruntime::chan::Sender<()>,
     runtime_info: Arc<CollectedRuntimeInfo>,
     test_modify_when_subtask_run: Arc<std::sync::atomic::AtomicBool>,
     c: Arc<testutil::TestDxfContext>,
@@ -720,10 +720,10 @@ fn prepare_modify_task_test(task_mgr: Arc<TaskManager>, node_count: usize) -> Mo
             step_infos: vec![testutil::StepInfo::new(STEP_ONE, 2), testutil::StepInfo::new(STEP_TWO, 3)],
         },
     );
-    let (subtask_ch, subtask_rx) = crossbeam_channel::bounded::<()>(0);
+    let (subtask_ch, subtask_rx) = tidb_goruntime::chan::bounded::<()>(0);
     let runtime_info = Arc::new(CollectedRuntimeInfo::default());
     let test_modify_when_subtask_run = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (modify_wait_ch, modify_wait_rx) = crossbeam_channel::bounded::<()>(0);
+    let (modify_wait_ch, modify_wait_rx) = tidb_goruntime::chan::bounded::<()>(0);
 
     let run_subtask_fn: RunSubtaskFn = {
         let (runtime_info, test_modify_when_subtask_run) = (Arc::clone(&runtime_info), Arc::clone(&test_modify_when_subtask_run));
@@ -740,7 +740,7 @@ fn prepare_modify_task_test(task_mgr: Arc<TaskManager>, node_count: usize) -> Mo
                 let _ = modify_wait_rx.recv();
                 let _ = modify_wait_rx.recv();
             }
-            crossbeam_channel::select! {
+            tidb_goruntime::select! {
                 recv(subtask_rx) -> _ => {
                     runtime_info.subtask_infos.lock().unwrap().push((subtask.base.step, subtask.base.concurrency));
                 }
@@ -800,7 +800,7 @@ fn modify_required_slots(prev_state: TaskState, to: i64) -> ModifyParam {
     ModifyParam { prev_state, modifications: vec![Modification { tp: MODIFY_REQUIRED_SLOTS, to }] }
 }
 
-fn finish_subtasks(subtask_ch: &crossbeam_channel::Sender<()>, n: usize) {
+fn finish_subtasks(subtask_ch: &tidb_goruntime::chan::Sender<()>, n: usize) {
     for _ in 0..n {
         subtask_ch.send(()).unwrap();
     }
@@ -820,7 +820,7 @@ fn test_modify_task_concurrency_and_meta() {
 
     // modify pending task concurrency
     {
-        let (modify_sync_ch, modify_sync_rx) = crossbeam_channel::bounded::<()>(0);
+        let (modify_sync_ch, modify_sync_rx) = tidb_goruntime::chan::bounded::<()>(0);
         let the_task = Arc::new(tidb_goruntime::sync::Mutex::new(None::<Task>));
         {
             let (once, task_mgr, scope, the_task) =
@@ -851,7 +851,7 @@ fn test_modify_task_concurrency_and_meta() {
 
     // modify running task concurrency at step two
     {
-        let (modify_sync_ch, modify_sync_rx) = crossbeam_channel::bounded::<()>(0);
+        let (modify_sync_ch, modify_sync_rx) = tidb_goruntime::chan::bounded::<()>(0);
         {
             let (once, task_mgr, runtime_info) = (std::sync::Once::new(), Arc::clone(&c.task_mgr), Arc::clone(runtime_info));
             tidb_failpoint::enable_call("github.com/pingcap/tidb/pkg/dxf/framework/scheduler/beforeRefreshTask", move |task| {
@@ -912,7 +912,7 @@ fn test_modify_task_concurrency_and_meta() {
 
     // modify paused task concurrency
     {
-        let (sync_ch, sync_rx) = crossbeam_channel::bounded::<()>(0);
+        let (sync_ch, sync_rx) = tidb_goruntime::chan::bounded::<()>(0);
         let the_task = Arc::new(tidb_goruntime::sync::Mutex::new(None::<Task>));
         {
             let (once, task_mgr, scope, the_task) =
@@ -946,7 +946,7 @@ fn test_modify_task_concurrency_and_meta() {
 
     // modify pending task concurrency, but other owner already done it
     {
-        let (modify_sync_ch, modify_sync_rx) = crossbeam_channel::bounded::<()>(0);
+        let (modify_sync_ch, modify_sync_rx) = tidb_goruntime::chan::bounded::<()>(0);
         let the_task = Arc::new(tidb_goruntime::sync::Mutex::new(None::<Task>));
         {
             let (once, task_mgr, scope, the_task) =
@@ -992,7 +992,7 @@ fn test_modify_task_concurrency_and_meta() {
 
     // modify pending task meta, only check the scheduler part
     {
-        let (modify_sync_ch, modify_sync_rx) = crossbeam_channel::bounded::<()>(0);
+        let (modify_sync_ch, modify_sync_rx) = tidb_goruntime::chan::bounded::<()>(0);
         let the_task = Arc::new(tidb_goruntime::sync::Mutex::new(None::<Task>));
         {
             let (once, task_mgr, scope, the_task) =
@@ -1058,7 +1058,7 @@ fn test_modify_task_concurrency_and_meta() {
 
     // modify running task max node count
     {
-        let (modify_sync_ch, modify_sync_rx) = crossbeam_channel::bounded::<()>(0);
+        let (modify_sync_ch, modify_sync_rx) = tidb_goruntime::chan::bounded::<()>(0);
         {
             let (once, task_mgr, runtime_info) = (std::sync::Once::new(), Arc::clone(&c.task_mgr), Arc::clone(runtime_info));
             tidb_failpoint::enable_call("github.com/pingcap/tidb/pkg/dxf/framework/scheduler/beforeRefreshTask", move |task| {
@@ -1107,7 +1107,7 @@ fn test_modify_task_max_node_count_for_subtask_balance() {
     let scope = tidb_dxf_handle::get_target_scope();
 
     // modify running task max node count, task can use more node after balance
-    let (modify_sync_ch, modify_sync_rx) = crossbeam_channel::bounded::<()>(0);
+    let (modify_sync_ch, modify_sync_rx) = tidb_goruntime::chan::bounded::<()>(0);
     {
         let (once, task_mgr) = (std::sync::Once::new(), Arc::clone(&c.task_mgr));
         tidb_failpoint::enable_call("github.com/pingcap/tidb/pkg/dxf/framework/scheduler/beforeRefreshTask", move |task| {
@@ -1202,7 +1202,7 @@ fn test_scope_basic() {
     assert_eq!(displayed(rows(&mut tk, "select @@tidb_service_scope")), [["background"]]);
 
     let wait_sync_refresh = || {
-        let (ch_tx, ch_rx) = crossbeam_channel::bounded::<()>(0);
+        let (ch_tx, ch_rx) = tidb_goruntime::chan::bounded::<()>(0);
         let counter = AtomicI32::new(0);
         tidb_failpoint::enable_call("github.com/pingcap/tidb/pkg/dxf/framework/scheduler/syncRefresh", move |_| {
             if counter.fetch_add(1, Ordering::SeqCst) + 1 == 1 {
@@ -1221,7 +1221,7 @@ fn test_scope_basic() {
 
     // 3. 2 "background" role.
     rows(&mut tk, r#"update mysql.dist_framework_meta set role = "background" where host = ":4001""#);
-    std::thread::sleep(Duration::from_secs(5));
+    tidb_goruntime::proc::sleep(Duration::from_secs(5));
     wait_sync_refresh();
     let task_id = submit_task_and_check_success_for_scope(&c.ctx, "😆", node_cnt, "background", &c.test_context);
     check_subtask_on_nodes(task_id, vec![":4000".to_owned(), ":4001".to_owned()]);
@@ -1241,7 +1241,7 @@ fn test_framework_with_query() {
 
     let _registered =
         register_example_task(&c.mock_ctrl, testutil::get_mock_basic_scheduler_ext(&c.mock_ctrl), &c.test_context, None);
-    std::thread::scope(|wg| {
+    tidb_goruntime::thread::scope(|wg| {
         wg.spawn(|| submit_task_and_check_success_for_basic(&c.ctx, "key1", &c.test_context));
 
         let mut tk = stack.factory.open_session(session_context(4006)).unwrap();
@@ -1260,7 +1260,7 @@ fn test_framework_with_query() {
 /// Go `TestGC`.
 #[test]
 fn test_gc() {
-    let (ch_tx, ch_rx) = crossbeam_channel::bounded::<()>(0);
+    let (ch_tx, ch_rx) = tidb_goruntime::chan::bounded::<()>(0);
     tidb_failpoint::enable_call("github.com/pingcap/tidb/pkg/dxf/framework/storage/subtaskHistoryKeepSeconds", |interval| {
         *interval.downcast_mut::<i64>().unwrap() = 1;
     })
@@ -1300,7 +1300,7 @@ fn test_framework_cleaner() {
     let c = testutil::new_test_dxf_context(task_mgr, 3, 16, true);
     let _registered =
         register_example_task(&c.mock_ctrl, testutil::get_mock_basic_scheduler_ext(&c.mock_ctrl), &c.test_context, None);
-    let (ch_tx, ch) = crossbeam_channel::bounded::<()>(1);
+    let (ch_tx, ch) = tidb_goruntime::chan::bounded::<()>(1);
     tidb_failpoint::enable_call("github.com/pingcap/tidb/pkg/dxf/framework/scheduler/WaitCleanUpFinished", move |_| {
         let _ = ch_tx.send(());
     }).unwrap();
@@ -1500,7 +1500,7 @@ fn test_max_runtime_slots() {
     }
 }
 
-type SubtaskChannels = std::collections::HashMap<i64, std::collections::HashMap<i64, crossbeam_channel::Sender<()>>>;
+type SubtaskChannels = std::collections::HashMap<i64, std::collections::HashMap<i64, tidb_goruntime::chan::Sender<()>>>;
 
 /// Go `resourceCtrlCaseContext`.
 struct ResourceCtrlCaseContext {
@@ -1552,10 +1552,10 @@ fn new_resource_ctrl_case_context(
         let (channel_map, total_subtask_count) = (Arc::clone(&channel_map), Arc::clone(&total_subtask_count));
         Arc::new(move |ctx, subtask| {
             // Go `enterSubtask`.
-            let (tx, ch) = crossbeam_channel::bounded::<()>(0);
+            let (tx, ch) = tidb_goruntime::chan::bounded::<()>(0);
             channel_map.write().unwrap().entry(subtask.base.task_id).or_default().insert(subtask.base.id, tx);
             total_subtask_count.fetch_add(1, Ordering::SeqCst);
-            let result = crossbeam_channel::select! {
+            let result = tidb_goruntime::select! {
                 recv(ctx.done()) -> _ => Err(Arc::new(ctx.err().expect("the context ended")) as tidb_dxf_taskexecutor::Error),
                 recv(ch) -> _ => Ok(()),
             };

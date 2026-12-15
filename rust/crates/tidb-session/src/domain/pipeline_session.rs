@@ -19,7 +19,7 @@
 
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode, UNSPECIFIED_LENGTH};
-use tidb_executor::adapter::{col_names_to_result_fields, ResultFieldMetadata, ResultFieldTypeMetadata};
+use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata};
 
 use crate::SessionRecordSet;
 
@@ -115,17 +115,14 @@ pub fn result_set_fields(
         .iter()
         .map(|(_, field_type)| result_field_type(field_type))
         .collect::<Vec<_>>();
-    col_names_to_result_fields(&schema, output_names, current_db)
-        .iter()
-        .zip(columns)
-        .map(|(field, (name, _))| {
-            // The display name is the one the executor resolved for the
-            // result, which the integration results pin.
-            let mut field = field.as_result_field();
-            name.clone_into(&mut field.name);
-            field
-        })
-        .collect()
+    // The display name is the one the executor resolved for the result,
+    // which the integration results pin.
+    tidb_executor::adapter::col_names_to_result_field_metadata(
+        &schema,
+        output_names,
+        current_db,
+        columns.iter().map(|(name, _)| name.as_str()),
+    )
 }
 
 fn result_field_type(field_type: &FieldType) -> ResultFieldTypeMetadata {

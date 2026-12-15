@@ -405,14 +405,14 @@ mod tests {
 
         // After the TTL every entry is expired, so a detect over unrelated
         // transactions finds no edge.
-        std::thread::sleep(Duration::from_millis(100));
+        tidb_goruntime::proc::sleep(Duration::from_millis(100));
         assert!(detector.detect(100, 200, 100, &empty).is_none());
         assert_eq!(detector.total_size(), 1);
         assert_eq!(detector.tracked_txns(), 1);
 
         // An expired edge never reports a deadlock: the walk removes it,
         // and this does not wait for the active-expire interval.
-        std::thread::sleep(Duration::from_millis(60));
+        tidb_goruntime::proc::sleep(Duration::from_millis(60));
         assert!(detector.detect(200, 100, 200, &empty).is_none());
         assert_eq!(detector.total_size(), 1);
         assert_eq!(detector.tracked_txns(), 1);

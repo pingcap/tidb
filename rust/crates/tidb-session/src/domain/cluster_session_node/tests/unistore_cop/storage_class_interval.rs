@@ -93,7 +93,7 @@ fn eventually(mut f: impl FnMut() -> bool, what: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !f() {
         assert!(Instant::now() < deadline, "{what}");
-        std::thread::sleep(Duration::from_millis(10));
+        tidb_goruntime::proc::sleep(Duration::from_millis(10));
     }
 }
 
@@ -122,7 +122,7 @@ struct Hooks {
     ticks: Arc<AtomicI64>,
     period: Arc<AtomicI64>,
     submitted: Arc<AtomicI64>,
-    rounds: crossbeam_channel::Receiver<()>,
+    rounds: tidb_goruntime::chan::Receiver<()>,
     /// Runs once, before the next job is submitted.
     before_submit: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
     _guards: Vec<tidb_failpoint::Guard>,
@@ -135,7 +135,7 @@ fn enable_hooks() -> Hooks {
     let ticks = Arc::new(AtomicI64::new(0));
     let period = Arc::new(AtomicI64::new(1_000_000));
     let submitted = Arc::new(AtomicI64::new(0));
-    let (rounds_tx, rounds) = crossbeam_channel::unbounded();
+    let (rounds_tx, rounds) = tidb_goruntime::chan::unbounded();
     let before_submit: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>> = Arc::default();
     let guards = vec![
         now_guard,
@@ -321,7 +321,7 @@ PARTITION BY RANGE COLUMNS (dt) (PARTITION p0 VALUES LESS THAN ('2020-01-01'), P
     // so the owner checks them again: an ALTER that sets an interval rule
     // runs first while PARTITION BY onto a string key waits behind it.
     tk.must_exec("CREATE TABLE t_race (dt DATE, ds VARCHAR(20)) PARTITION BY RANGE COLUMNS (dt) (PARTITION p0 VALUES LESS THAN ('2020-01-01'), PARTITION pmax VALUES LESS THAN (MAXVALUE))");
-    let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(0);
+    let (release_tx, release_rx) = tidb_goruntime::chan::bounded::<()>(0);
     let alter_blocked = Arc::new(AtomicBool::new(false));
     let block_guard = tidb_failpoint::enable_call_for_test(&format!("{DDL}beforeRunOneJobStep"), {
         let alter_blocked = Arc::clone(&alter_blocked);
@@ -504,7 +504,7 @@ fn test_storage_class_interval_recalc() {
             }
         }
     });
-    let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(0);
+    let (release_tx, release_rx) = tidb_goruntime::chan::bounded::<()>(0);
     *before_job_step.lock().unwrap() = Some(Box::new(move |_| {
         let _ = release_rx.recv();
     }));
@@ -749,7 +749,7 @@ fn test_storage_class_interval_recalc_denied_by_bdr_does_not_fail_other_ddl() {
             let ch = ch.downcast_mut::<tidb_ddl::LimitJobCh>().unwrap();
             let deadline = Instant::now() + Duration::from_secs(10);
             while ch.is_empty() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(1));
+                tidb_goruntime::proc::sleep(Duration::from_millis(1));
             }
             batched.store(!ch.is_empty(), Ordering::SeqCst);
         }
@@ -807,7 +807,7 @@ fn test_storage_class_interval_recalc_skips_tables_not_in_normal_mode() {
         tk.must_query("admin show ddl").rows()[0][0].parse().unwrap()
     };
     let version_before = Arc::new(AtomicI64::new(0));
-    let (mode_set_tx, mode_set) = crossbeam_channel::bounded::<()>(1);
+    let (mode_set_tx, mode_set) = tidb_goruntime::chan::bounded::<()>(1);
     let mut tk_version = new_tk(&stack, 3181);
     h.set_before_submit({
         let version_before = Arc::clone(&version_before);

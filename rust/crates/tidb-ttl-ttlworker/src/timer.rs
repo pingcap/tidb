@@ -277,9 +277,9 @@ struct JobWaiter {
 impl JobWaiter {
     /// Go `waitJobFinished`.
     fn wait_job_finished(&self, logger: &Logger, data: &TtlTimerData, timer_id: &str, event_id: &str, event_start: &GoTime) {
-        let ticker = crossbeam_channel::tick(self.interval);
+        let ticker = tidb_goruntime::chan::tick(self.interval);
         loop {
-            crossbeam_channel::select! {
+            tidb_goruntime::select! {
                 recv(self.ctx.done()) -> _ => {
                     logger.info("stop waiting TTL job because of context cancelled", &[]);
                     break;

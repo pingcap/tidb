@@ -133,9 +133,9 @@ impl ImportModeSwitcher {
         let this = Arc::clone(self);
         let loop_ctx = ctx.clone();
         let worker = std::thread::spawn(move || {
-            let tick = crossbeam_channel::tick(this.switch_mode_interval);
+            let tick = tidb_goruntime::chan::tick(this.switch_mode_interval);
             loop {
-                crossbeam_channel::select! {
+                tidb_goruntime::select! {
                     recv(loop_ctx.done()) -> _ => {
                         tidb_log::info("stop automatic switch to import mode when context done", &[]);
                         return;

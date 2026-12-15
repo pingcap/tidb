@@ -59,7 +59,7 @@ impl ClusterConfigClient {
     /// Fetches selected nodes concurrently. Node errors become statement warnings;
     /// successful rows retain discovery order and lexically sorted setting keys.
     pub fn fetch(&self, servers: &[ClusterServer], warnings: &mut Vec<String>) -> Vec<Vec<Datum>> {
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             let mut workers = Vec::new();
             for server in servers {
                 if server.status_address.is_empty() {

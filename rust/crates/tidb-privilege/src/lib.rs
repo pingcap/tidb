@@ -192,7 +192,12 @@ struct ColumnPrivRecord {
 /// The server's account/global-privilege registry, shared by every session
 /// of one TiDB instance -- Go's single `privilege.Manager` per `Domain`.
 #[derive(Clone)]
-pub struct PrivilegeRegistry {
+pub struct PrivilegeRegistry(Arc<RegistryTables>);
+
+/// The tables one [`PrivilegeRegistry`] handle reaches: shared by every
+/// clone, as Go's sessions share one `*privileges.Handle`, so a clone is one
+/// reference count rather than one per table.
+pub struct RegistryTables {
     users: Arc<Mutex<HashMap<(String, String), UserRecord>>>,
     global_priv: Arc<Mutex<Vec<crate::loaded::LoadedGlobalPriv>>>,
     /// Go `mysql.DB` rows: one bitmask per `(user, host, database)`, keyed
@@ -238,6 +243,15 @@ pub struct PrivilegeRegistry {
     handle: Arc<crate::handle::HandleState>,
 }
 
+impl std::ops::Deref for PrivilegeRegistry {
+    type Target = RegistryTables;
+
+    #[inline]
+    fn deref(&self) -> &RegistryTables {
+        &self.0
+    }
+}
+
 impl std::fmt::Debug for PrivilegeRegistry {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -265,6 +279,12 @@ impl Default for PrivilegeRegistry {
 }
 
 impl PrivilegeRegistry {
+    /// Whether `other` is a handle on the same tables (a clone of this one).
+    #[must_use]
+    pub fn same_tables(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// Whether `other` is a handle to this same table (both clones of one
     /// registry), not merely an equal one.
     #[must_use]
@@ -314,7 +334,7 @@ impl PrivilegeRegistry {
                 )
             })
             .collect();
-        Self {
+        Self(Arc::new(RegistryTables {
             users: Arc::new(Mutex::new(users)),
             global_priv: Arc::new(Mutex::new(Vec::new())),
             db_privs: Arc::new(Mutex::new(HashMap::new())),
@@ -326,7 +346,7 @@ impl PrivilegeRegistry {
             clock,
             reload_gate: Arc::new(tidb_goruntime::sync::RwLock::new(())),
             handle: Arc::default(),
-        }
+        }))
     }
 }
 

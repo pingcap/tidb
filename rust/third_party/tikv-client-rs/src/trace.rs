@@ -924,11 +924,16 @@ pub fn build_execution_detail_span(
     Some(root)
 }
 
-pub(crate) fn trace_exec_details_response(started_at: Instant, response: &dyn Any) {
+pub(crate) fn trace_exec_details_response(
+    started_at: crate::util::monotonic::Instant,
+    response: &dyn Any,
+) {
     let Ok(handler) = EXECUTION_DETAILS_TRACE_HANDLER.try_with(ExecutionDetailsTraceHandler::clone)
     else {
         return;
     };
+    // The handler's spans run on std's clock: the same instant on it.
+    let started_at = Instant::now() - started_at.elapsed();
     let Some(details) = crate::store::exec_details_v2(response) else {
         return;
     };
@@ -1973,7 +1978,8 @@ mod tests {
             })),
             ..Default::default()
         };
-        let start = Instant::now();
+        let before = Instant::now();
+        let start = crate::util::monotonic::Instant::now();
         trace_exec_details_response(start, &response);
         assert!(observed.lock().unwrap().is_empty());
 
@@ -1986,12 +1992,13 @@ mod tests {
             },
         )
         .await;
+        let observed = observed.lock().unwrap();
+        assert_eq!(observed.len(), 1);
+        // The RPC's start, on the handler's clock.
+        assert!(before <= observed[0].0 && observed[0].0 <= Instant::now());
         assert_eq!(
-            *observed.lock().unwrap(),
-            vec![(
-                start,
-                "tikv.RPC[1ms]{ tikv.Wait tikv.Process tikv.Suspend }".to_owned()
-            )]
+            observed[0].1,
+            "tikv.RPC[1ms]{ tikv.Wait tikv.Process tikv.Suspend }"
         );
     }
 }

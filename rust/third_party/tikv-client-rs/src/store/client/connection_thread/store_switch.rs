@@ -5,6 +5,7 @@ use crate::proto::tikvpb;
 use crate::store::mockserver::{start_mock_tikv_service, MockServer};
 use crate::store::KvConnect;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::runtime::Builder;
 
 async fn store(value: u8) -> (MockServer, KvRpcClient, Arc<AtomicUsize>) {
     let (server, _) = start_mock_tikv_service().await.unwrap();
@@ -62,97 +63,43 @@ fn alternating_stores_reuse_their_streams() {
         .unwrap();
     let (mut first, a, opens_a) = shared.block_on(store(1));
     let (mut second, b, opens_b) = shared.block_on(store(2));
-    serve(|| {
-        try_block_on(shared.handle(), async {
+
+    tests::with_reactor(|runtime| {
+        runtime.block_on(on_runtime(shared.handle(), async {
             for _ in 0..8 {
                 get(&a, 1).await;
                 get(&b, 2).await;
             }
-            assert_eq!(
-                (
-                    opens_a.load(Ordering::Relaxed),
-                    opens_b.load(Ordering::Relaxed)
-                ),
-                (1, 1)
-            );
-            a.close();
-            assert!(a.dispatch(&kvrpcpb::GetRequest::default()).await.is_err());
+            assert_eq!(opens_a.load(Ordering::Relaxed), 1);
+            assert_eq!(opens_b.load(Ordering::Relaxed), 1);
+            let home = home_of_current_thread();
+            let first = a.connection.load_full().unwrap();
+            let second = b.connection.load_full().unwrap();
+            let pool = homed_client(&first, home).unwrap();
+            let other = homed_client(&second, home).unwrap();
+            assert!(!Arc::ptr_eq(&pool, &other));
+
+            // Idling one home must not invalidate its owner or another store.
+            pool.mark_idle();
+            assert!(!a.is_idle());
+            assert!(homed_client(&first, home).is_none());
+            let request = kvrpcpb::GetRequest::default();
+            let pending = dispatch_connection_read(&a, &request, None, "").unwrap();
             get(&b, 2).await;
-            assert_eq!(opens_b.load(Ordering::Relaxed), 2);
-        })
-        .ok()
-        .unwrap();
+            drop(pending);
+            get(&a, 1).await;
+            let replacement = homed_client(&first, home).unwrap();
+            assert!(!Arc::ptr_eq(&pool, &replacement));
+
+            // Invalidating a store reaches all its homes, but not its neighbor.
+            a.close();
+            assert!(a.dispatch(&request).await.is_err());
+            get(&b, 2).await;
+            assert!(Arc::ptr_eq(&other, &homed_client(&second, home).unwrap()));
+            assert_eq!(opens_b.load(Ordering::Relaxed), 1);
+        }));
     });
     b.close();
     shared.block_on(first.stop()).unwrap();
     shared.block_on(second.stop()).unwrap();
-}
-
-#[test]
-fn a_pending_dial_uses_the_shared_pool_for_other_requests_until_cancelled() {
-    let shared = Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
-    let (mut server, client, opens) = shared.block_on(store(1));
-    serve(|| {
-        try_block_on(shared.handle(), async {
-            let request = kvrpcpb::GetRequest::default();
-            let pending = dispatch_connection_read(&client, &request, None, "").unwrap();
-            assert!(dispatch_connection_read(&client, &request, None, "").is_none());
-            get(&client, 1).await;
-            assert_eq!(opens.load(Ordering::Relaxed), 1);
-            drop(pending);
-            get(&client, 1).await;
-            assert_eq!(opens.load(Ordering::Relaxed), 2);
-            with_connection(|state| state.pool.borrow().as_ref().unwrap().1.mark_idle());
-            get(&client, 1).await;
-            assert_eq!(opens.load(Ordering::Relaxed), 3);
-        })
-        .ok()
-        .unwrap();
-    });
-    client.close();
-    shared.block_on(server.stop()).unwrap();
-}
-
-#[test]
-fn private_idle_timeout_leaves_the_store_pool_open() {
-    let shared = Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
-    let (mut server, client, opens) = shared.block_on(store(1));
-    serve(|| {
-        try_block_on(shared.handle(), async {
-            get(&client, 1).await;
-            let local = with_connection(|state| state.pool.borrow().as_ref().unwrap().1.clone());
-            on_runtime(&read_reactor().unwrap(), async {
-                tokio::time::pause();
-                tokio::time::advance(Duration::from_secs(181)).await;
-                tokio::time::resume();
-                tokio::time::timeout(Duration::from_secs(2), async {
-                    while !local.is_idle() {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .unwrap();
-            })
-            .await;
-            assert!(local.is_idle());
-            assert!(local
-                .dispatch(&kvrpcpb::GetRequest::default())
-                .await
-                .is_err());
-        })
-        .ok()
-        .unwrap();
-    });
-    shared.block_on(get(&client, 1));
-    assert_eq!(opens.load(Ordering::Relaxed), 2);
-    client.close();
-    shared.block_on(server.stop()).unwrap();
 }

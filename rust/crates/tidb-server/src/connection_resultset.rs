@@ -158,7 +158,7 @@ pub fn write_connection_result_set_to_sink<S: ResultSetSource, W: ResultSetSink>
     options: ResultSetOptions,
     batch_size: usize,
 ) -> Result<ResultSetWriteOutcome, ResultSetWriteError> {
-    let started = std::time::Instant::now();
+    let started = tidb_goruntime::time::Instant::now();
     let mut timed = tidb_session::domain::resultset_source::PullTimedResultSetSource::new(source);
     let result = write_result_set_tracked(&mut timed, sink, options, batch_size);
     let pulled = timed.pulled();
@@ -191,7 +191,7 @@ pub fn write_connection_binary_result_set_to_sink<S: ResultSetSource, W: ResultS
     options: ResultSetOptions,
     batch_size: usize,
 ) -> Result<ResultSetWriteOutcome, ResultSetWriteError> {
-    let started = std::time::Instant::now();
+    let started = tidb_goruntime::time::Instant::now();
     let mut timed = tidb_session::domain::resultset_source::PullTimedResultSetSource::new(source);
     let result = write_binary_result_set_tracked(&mut timed, sink, options, batch_size);
     let pulled = timed.pulled();
@@ -666,7 +666,7 @@ mod tests {
             &mut self,
             max_rows: usize,
         ) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
-            std::thread::sleep(self.pull_delay);
+            tidb_goruntime::proc::sleep(self.pull_delay);
             self.inner.next_batch(max_rows)
         }
         fn fields(&mut self) -> Result<Vec<tidb_executor::adapter::ResultFieldMetadata>, tidb_terror::MysqlError> {
@@ -706,7 +706,7 @@ mod tests {
             pull_delay,
             write_sql_resp: None,
         };
-        let started = std::time::Instant::now();
+        let started = tidb_goruntime::time::Instant::now();
         let response = super::write_connection_result_set(
             &mut source,
             crate::resultset::ResultSetOptions::default(),

@@ -154,6 +154,45 @@ pub fn col_names_to_result_fields(
         .collect()
 }
 
+/// [`col_names_to_result_fields`] then [`AdaptedResultField::as_result_field`]
+/// with each field renamed to its `display_names` entry, built directly: a
+/// result set sends these with every execute, and the intermediate fields
+/// copied each name in both cases and the alias it then replaced.
+pub fn col_names_to_result_field_metadata<'a>(
+    schema: &[ResultFieldTypeMetadata],
+    names: &[FieldNameMetadata],
+    default_db: &str,
+    display_names: impl IntoIterator<Item = &'a str>,
+) -> Vec<ResultFieldMetadata> {
+    assert_eq!(schema.len(), names.len());
+    schema
+        .iter()
+        .zip(names)
+        .zip(display_names)
+        .map(|((field_type, name), display)| {
+            let schema = if name.database.lower.is_empty() && !name.table.lower.is_empty() {
+                default_db.to_owned()
+            } else {
+                name.database.original.clone()
+            };
+            let (org_name, empty_org_name) = if name.original_column.lower.is_empty() {
+                (name.column.original.clone(), true)
+            } else {
+                (name.original_column.original.clone(), false)
+            };
+            ResultFieldMetadata {
+                schema,
+                table: name.table.original.clone(),
+                org_table: name.original_table.original.clone(),
+                name: display.to_owned(),
+                org_name,
+                empty_org_name,
+                field_type: field_type.clone(),
+            }
+        })
+        .collect()
+}
+
 fn truncate_alias(identifier: &IdentifierMetadata) -> IdentifierMetadata {
     IdentifierMetadata {
         original: truncate_alias_part(&identifier.original),
@@ -174,4 +213,44 @@ fn truncate_alias_part(value: &str) -> String {
         end -= 1;
     }
     value[..end].to_owned()
+}
+
+#[cfg(test)]
+mod direct_metadata_tests {
+    use super::*;
+
+    /// The direct builder answers what the adapted fields renamed to their
+    /// display names do: default database filled for a table column only, the
+    /// original column or (for a computed one) the column as the org name.
+    #[test]
+    fn direct_metadata_equals_the_adapted_fields_renamed() {
+        let id = IdentifierMetadata::new;
+        let names = vec![
+            FieldNameMetadata { database: id(""), table: id("T"), original_table: id("t"), column: id("C"), original_column: id("c") },
+            FieldNameMetadata { database: id("Db"), table: id("t"), original_table: id("t"), column: id("x"), original_column: id("") },
+            FieldNameMetadata { database: id(""), table: id(""), original_table: id(""), column: id("1+1"), original_column: id("") },
+        ];
+        let field_type = tidb_datatype::FieldType::new(FieldTypeCode::VarString);
+        let schema = vec![
+            ResultFieldTypeMetadata {
+                code: field_type.code(),
+                flags: 0,
+                flen: None,
+                decimal: None,
+                collation: field_type.collation(),
+            };
+            names.len()
+        ];
+        let display = ["c_shown", "x", "1+1"];
+        let expected: Vec<ResultFieldMetadata> = col_names_to_result_fields(&schema, &names, "test")
+            .iter()
+            .zip(display)
+            .map(|(field, name)| {
+                let mut field = field.as_result_field();
+                name.clone_into(&mut field.name);
+                field
+            })
+            .collect();
+        assert_eq!(col_names_to_result_field_metadata(&schema, &names, "test", display), expected);
+    }
 }

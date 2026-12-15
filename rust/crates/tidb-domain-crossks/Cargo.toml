@@ -12,7 +12,6 @@ tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-infoschema-issyncer = { path = "../tidb-infoschema-issyncer" }
 tidb-kv = { path = "../tidb-kv" }
 tidb-model = { path = "../tidb-model" }
-crossbeam-channel = "0.5"
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tidb-domain-sqlsvrapi = { path = "../tidb-domain-sqlsvrapi" }
 tidb-failpoint = { path = "../tidb-failpoint" }

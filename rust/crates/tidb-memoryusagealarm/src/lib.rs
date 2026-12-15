@@ -112,7 +112,7 @@ impl fmt::Display for AlarmReason {
 
 /// Go `Handle`: the handler for memory usage alarm.
 pub struct Handle {
-    exit: crossbeam_channel::Receiver<()>,
+    exit: tidb_goruntime::chan::Receiver<()>,
     // The outer option is Go's nil atomic pointer (SetSessionManager was
     // never called); the inner option is a stored nil sessmgr.Manager.
     sm: tidb_goruntime::sync::Mutex<Option<Option<Arc<dyn SessionManager>>>>,
@@ -122,7 +122,7 @@ pub struct Handle {
 impl Handle {
     /// Go `NewMemoryUsageAlarmHandle`.
     pub fn new(
-        exit: crossbeam_channel::Receiver<()>,
+        exit: tidb_goruntime::chan::Receiver<()>,
         config_provider: Arc<dyn ConfigProvider>,
     ) -> Handle {
         Handle {
@@ -143,7 +143,7 @@ impl Handle {
 
     /// Go `Handle.Run`: samples every 100ms until the exit channel fires.
     pub fn run(&self) {
-        let ticker = crossbeam_channel::tick(Duration::from_millis(100));
+        let ticker = tidb_goruntime::chan::tick(Duration::from_millis(100));
         let sm = self
             .sm
             .lock()
@@ -151,7 +151,7 @@ impl Handle {
             .clone();
         let mut record = MemoryUsageAlarm::new(Arc::clone(&self.config_provider));
         loop {
-            crossbeam_channel::select! {
+            tidb_goruntime::select! {
                 recv(ticker) -> _ => {
                     record.alarm4_excessive_mem_usage(
                         sm.as_ref()

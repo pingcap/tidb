@@ -12,7 +12,6 @@ workspace = true
 
 [dependencies]
 tidb-goruntime = { path = "../tidb-goruntime" }
-crossbeam-channel = "0.5"
 tempfile.workspace = true
 
 [dev-dependencies]

@@ -163,7 +163,7 @@ pub struct WatchEvent {
 /// A receive end shared by any number of holders, like one Go channel passed
 /// to several goroutines. Cloning shares the SAME queue.
 #[derive(Debug)]
-pub struct SharedRecv<T>(Arc<Mutex<std::sync::mpsc::Receiver<T>>>);
+pub struct SharedRecv<T>(Arc<Mutex<tidb_goruntime::chan::Receiver<T>>>);
 
 impl<T> Clone for SharedRecv<T> {
     fn clone(&self) -> Self {
@@ -184,7 +184,7 @@ pub enum Recv<T> {
 
 impl<T> SharedRecv<T> {
     /// Wraps one native receiver as a cloneable Go-channel equivalent.
-    pub fn new(receiver: std::sync::mpsc::Receiver<T>) -> Self {
+    pub fn new(receiver: tidb_goruntime::chan::Receiver<T>) -> Self {
         Self(Arc::new(Mutex::new(receiver)))
     }
 
@@ -196,8 +196,8 @@ impl<T> SharedRecv<T> {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match receiver.recv_timeout(wait) {
             Ok(item) => Recv::Item(item),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Recv::Timeout,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Recv::Closed,
+            Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) => Recv::Timeout,
+            Err(tidb_goruntime::chan::RecvTimeoutError::Disconnected) => Recv::Closed,
         }
     }
 }

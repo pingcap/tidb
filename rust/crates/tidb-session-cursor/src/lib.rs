@@ -250,7 +250,7 @@ mod tests {
     #[test]
     fn concurrent_creates_and_closes_stay_consistent() {
         let tracker = CursorTracker::new();
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             for _ in 0..8 {
                 let tracker = tracker.clone();
                 scope.spawn(move || {

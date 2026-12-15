@@ -391,7 +391,7 @@ fn test_allocate_continuous_row_id() {
     tk.must_exec(r#"use test"#);
     tk.must_exec(r#"create table t1 (a int,b int, key I_a(a));"#);
     let sessions: Vec<TestKit> = (0..5).map(|_| tk.new_tk()).collect();
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         for (idx, mut tk) in sessions.into_iter().enumerate() {
             scope.spawn(move || {
                 tk.must_exec("use test");

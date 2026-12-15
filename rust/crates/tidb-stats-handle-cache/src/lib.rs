@@ -547,7 +547,7 @@ impl StatsCache {
                     .fetch_max(table.version, Ordering::AcqRel);
                 return;
             }
-            std::thread::sleep(Duration::from_millis(5));
+            tidb_goruntime::proc::sleep(Duration::from_millis(5));
         }
     }
 
@@ -679,7 +679,7 @@ mod tests {
         assert!(cache.published.get().is_none());
         assert_eq!(cache.max_table_stats_version(), 2);
         let loaded = cache.published.get().unwrap().load();
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             scope.spawn(|| cache.replace(&replacement));
         });
 
@@ -704,7 +704,7 @@ mod tests {
             replacement.put(1, table(1, 3));
 
             let ready = Barrier::new(2);
-            std::thread::scope(|scope| {
+            tidb_goruntime::thread::scope(|scope| {
                 scope.spawn(|| {
                     ready.wait();
                     cache.replace(&replacement);

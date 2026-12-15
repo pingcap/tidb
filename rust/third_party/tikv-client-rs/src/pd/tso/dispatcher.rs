@@ -65,7 +65,7 @@ impl TsoInfo {
 /// Go `dispatcherCheckRPCConcurrencyInterval`.
 pub(crate) const DISPATCHER_CHECK_RPC_CONCURRENCY_INTERVAL: Duration = Duration::from_secs(5);
 /// Go `tokenChCapacity`.
-const TOKEN_CH_CAPACITY: usize = 64;
+pub(super) const TOKEN_CH_CAPACITY: usize = 64;
 
 type BatchController = Controller<Request>;
 
@@ -706,7 +706,7 @@ fn ts_less_equal(physical: i64, logical: i64, other_physical: i64, other_logical
 
 /// Rust additionally rejects a range that cannot compose into timestamps
 /// before handing any of it out.
-fn check_batch(result: &TsoRequestResult) -> crate::Result<()> {
+pub(super) fn check_batch(result: &TsoRequestResult) -> crate::Result<()> {
     let response = pdpb::TsoResponse {
         header: None,
         count: result.count,

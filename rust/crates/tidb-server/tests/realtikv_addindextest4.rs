@@ -150,7 +150,7 @@ fn test_fix_admin_alter_ddl_jobs() {
         if !tc.set_vars.is_empty() {
             tk1.must_exec(tc.set_vars);
         }
-        let (ch_tx, ch) = crossbeam_channel::bounded::<()>(0);
+        let (ch_tx, ch) = tidb_goruntime::chan::bounded::<()>(0);
         let _stuck = tidb_failpoint::enable_call_for_test(tc.stuck_fp, move |_| {
             let _ = ch.recv();
         });
@@ -158,7 +158,7 @@ fn test_fix_admin_alter_ddl_jobs() {
         let real_batch_size = Arc::new(AtomicI64::new(0));
         let real_max_write_speed = Arc::new(AtomicI64::new(0));
         let mut tk2 = store.new_tk();
-        std::thread::scope(|wg| {
+        tidb_goruntime::thread::scope(|wg| {
             let ddl = wg.spawn(|| tk1.must_exec(tc.sql));
             let _check = {
                 let (worker_cnt, batch_size, max_write_speed) =
@@ -199,7 +199,7 @@ fn test_fix_admin_alter_ddl_jobs() {
                     real_batch_size.load(Ordering::SeqCst),
                     real_max_write_speed.load(Ordering::SeqCst)
                 );
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
             }
             drop(ch_tx);
             ddl.join().unwrap();
@@ -435,15 +435,15 @@ fn test_analyze_timeout() {
     }
     let _restore = Restore(tidb_ddl::DEFAULT_ANALYZE_CHECK_INTERVAL_MILLIS.swap(10, Ordering::SeqCst));
 
-    let (analyzed_tx, analyzed_notify) = crossbeam_channel::bounded::<()>(0);
+    let (analyzed_tx, analyzed_notify) = tidb_goruntime::chan::bounded::<()>(0);
     let analyzed_tx = Mutex::new(Some(analyzed_tx));
     let _after = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterAnalyzeTable", move |_| {
         // wait an extra second because analyze start_time is compared at second granularity
-        std::thread::sleep(std::time::Duration::from_secs(1));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_secs(1));
         analyzed_tx.lock().unwrap().take();
     });
     let _before = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeAnalyzeTable", |_| {
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
     });
     let _timeout = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockAnalyzeTimeout", "return(1)");
 
@@ -453,7 +453,7 @@ fn test_analyze_timeout() {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
         while !f(tk1) {
             assert!(std::time::Instant::now() < deadline, "condition never held");
-            std::thread::sleep(std::time::Duration::from_millis(200));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(200));
         }
     };
     let show_has_timeout = |tk1: &mut Tk, job_id: i64| {
@@ -465,7 +465,7 @@ fn test_analyze_timeout() {
     };
     eventually(&mut tk1, 30, Box::new(|tk1| show_has_timeout(tk1, job_id.load(Ordering::SeqCst))));
     eventually(&mut tk1, 60, Box::new(|tk1| !tk1.must_query("show stats_meta where table_name = 't_timeout'").is_empty()));
-    eventually(&mut tk1, 30, Box::new(|_| matches!(analyzed_notify.try_recv(), Err(crossbeam_channel::TryRecvError::Disconnected))));
+    eventually(&mut tk1, 30, Box::new(|_| matches!(analyzed_notify.try_recv(), Err(tidb_goruntime::chan::TryRecvError::Disconnected))));
 
     drop(step);
     job_id.store(0, Ordering::SeqCst);
@@ -490,7 +490,7 @@ fn test_cancel_after_reorg_timeout() {
     tk.must_exec("insert into t values (1, 1);");
 
     // Mock subtask executor encounter the same error continuously.
-    let (meet_err_tx, meet_err) = crossbeam_channel::bounded::<()>(0);
+    let (meet_err_tx, meet_err) = tidb_goruntime::chan::bounded::<()>(0);
     let after_meet_err = AtomicBool::new(false);
     let _run = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/ddl/beforeReadIndexStepExecRunSubtask",
@@ -512,7 +512,7 @@ fn test_cancel_after_reorg_timeout() {
             }
         })
     };
-    let (timeout_tx, timeout) = crossbeam_channel::bounded::<()>(0);
+    let (timeout_tx, timeout) = tidb_goruntime::chan::bounded::<()>(0);
     let tk1 = Mutex::new(store.new_tk());
     let _submitted = {
         let job_id = Arc::clone(&job_id);
@@ -539,7 +539,7 @@ fn test_cancel_after_reorg_timeout() {
             break;
         }
         assert!(std::time::Instant::now() < deadline, "{result:?}");
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(300));
     }
 }
 
