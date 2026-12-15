@@ -78,7 +78,8 @@ type BackendCtx interface {
 	// CollectRemoteDuplicateRows is only used in global sort based ingest.
 	CollectRemoteDuplicateRows(indexID int64, tbl table.Table) error
 
-	GetDiskUsage() uint64
+	// GetDiskUsage returns backend disk usage and estimated buffered output in bytes.
+	GetDiskUsage() (diskSize, memSize uint64)
 	Close()
 }
 
@@ -349,10 +350,10 @@ func (bc *litBackendCtx) GetLocalBackend() *local.Backend {
 	return bc.backend
 }
 
-// GetDiskUsage returns current disk usage of underlying backend.
-func (bc *litBackendCtx) GetDiskUsage() uint64 {
-	_, _, bcDiskUsed, _ := local.CheckDiskQuota(bc.backend, math.MaxInt64)
-	return uint64(bcDiskUsed)
+// GetDiskUsage returns backend disk usage and estimated buffered output in bytes.
+func (bc *litBackendCtx) GetDiskUsage() (diskSize, memSize uint64) {
+	_, _, bcDiskUsed, bcMemUsed := local.CheckDiskQuota(bc.backend, math.MaxInt64)
+	return uint64(bcDiskUsed), uint64(bcMemUsed)
 }
 
 // Close closes underlying backend and remove it from disk root.
