@@ -493,6 +493,19 @@ operator-num = 1.0
 write-key = 1.0
 write-byte = 1.0
 
+<<<<<<< HEAD
+=======
+# Statement RU formulas are loaded at startup and default to zero. In Cloud,
+# the control plane can supply the formulas used for RU calculation.
+# Engine and total formulas can use expr_like, expr_json, expr_regexp and expr_hash.
+# For example, "cpu_work + 4 * expr_hash" adds four units per hash invocation.
+[ru-v2.ru_formula]
+total_ru = "0"
+tidb_ru = "0"
+tikv_ru = "0"
+tiflash_ru = "0"
+
+>>>>>>> d2ee89f32e2 (executor: account for nested expressions in statement RU (#74527))
 # DDL RU v2 weights. Values must be finite and non-negative; zero disables the
 # corresponding charge. These defaults are uncalibrated placeholders, not billing values.
 [ru-v2.ddl-weights]
