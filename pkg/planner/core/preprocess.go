@@ -891,8 +891,11 @@ func (p *preprocessor) Enter(in ast.Node) bool {
 		isModeOracle := p.sctx.GetSessionVars().SQLMode&mysql.ModeOracle != 0
 		_, isSelectStmt := node.Source.(*ast.SelectStmt)
 		_, isSetOprStmt := node.Source.(*ast.SetOprStmt)
-		if (isSelectStmt || isSetOprStmt) && !isModeOracle && len(node.AsName.L) == 0 {
-			p.err = dbterror.ErrDerivedMustHaveAlias.GenWithStackByArgs()
+		if isSelectStmt || isSetOprStmt {
+			p.setOprLockStack = append(p.setOprLockStack, nil)
+			if !isModeOracle && len(node.AsName.L) == 0 {
+				p.err = dbterror.ErrDerivedMustHaveAlias.GenWithStackByArgs()
+			}
 		}
 		if v, ok := node.Source.(*ast.TableName); ok && v.TableSample != nil {
 			switch v.TableSample.SampleMethod {
@@ -1175,9 +1178,12 @@ func (p *preprocessor) Leave(in ast.Node) bool {
 		}
 		p.handleTableName(x)
 	case *ast.TableSource:
-		if lockCtx := p.getLockSelectCtxStackTop(); lockCtx != nil {
-			if v, ok := x.Source.(*ast.TableName); ok {
-				lockCtx.collect(v, x.AsName)
+		switch x.Source.(type) {
+		case *ast.SelectStmt, *ast.SetOprStmt:
+			p.popSetOprLock()
+		case *ast.TableName:
+			if lockCtx := p.getLockSelectCtxStackTop(); lockCtx != nil {
+				lockCtx.collect(x.Source.(*ast.TableName), x.AsName)
 			}
 		}
 	case *ast.Join:
