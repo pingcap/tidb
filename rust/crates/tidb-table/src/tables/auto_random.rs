@@ -188,7 +188,7 @@ impl TableCommon {
     /// Rebases the distinct increasing counter after an UPDATE writes the
     /// auto-random column explicitly.
     pub(crate) fn rebase_auto_random_from_row(
-        &mut self,
+        &self,
         row: &[Datum],
     ) -> Result<(), super::KvTableError> {
         let Some(spec) = self.auto_random else {

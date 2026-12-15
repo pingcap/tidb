@@ -132,7 +132,7 @@ impl TableCommon {
     /// lazyCheck). A tombstone is an observed deletion and sets no presumption.
     /// Storage errors are never evidence of absence.
     pub fn check_insert_key(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         key: &Key,
         duplicate_value: &str,
@@ -1028,7 +1028,7 @@ impl TableCommon {
     /// Writes every index entry for `row`, rejecting a duplicate on a unique
     /// index as Go's `index.Create` does with `ErrKeyExists`.
     pub fn write_index_entries(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         row: &[Datum],
         handle: &TableHandle,
@@ -1087,7 +1087,7 @@ impl TableCommon {
     /// a unique one checked for a duplicate first.
     #[allow(clippy::too_many_arguments)]
     pub fn create_index_entries(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         index: &Index,
         row: &[Datum],
@@ -1200,7 +1200,7 @@ impl TableCommon {
     /// holds a live value for the key ("should not overwrite the key with
     /// un-commit flag").
     fn write_untouched_index_entries(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         index: &Index,
         row: &[Datum],
@@ -1234,7 +1234,7 @@ impl TableCommon {
     /// Go `index.Delete` for one index over `row`: removes every entry key it
     /// filed.
     fn remove_index_entries(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         index: &Index,
         row: &[Datum],
@@ -1252,7 +1252,7 @@ impl TableCommon {
 
     /// Removes every index entry for `row`.
     pub fn delete_index_entries(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         row: &[Datum],
         handle: &TableHandle,
@@ -1302,7 +1302,7 @@ impl TableCommon {
     /// single-row updates inside one region, where Go's 1PC lives).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn rewrite_changed_index_entries(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         old_row: &[Datum],
         new_row: &[Datum],

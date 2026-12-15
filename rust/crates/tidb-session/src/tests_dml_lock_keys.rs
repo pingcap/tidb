@@ -416,3 +416,30 @@ fn tidb_lock_unchanged_keys_default_and_assignment() {
         ["1"]
     );
 }
+
+/// Go's DML writes rows through the shared `table.Table`; the `InfoSchema`
+/// does not move when rows do. An UPDATE or DELETE of a row therefore leaves
+/// the session's catalog image as it was (the port used to copy the image and
+/// bump its mutation counter for every row it wrote).
+#[test]
+fn a_row_write_leaves_the_catalog_image_alone() {
+    let mut session = Session::new();
+    session.run("CREATE TABLE t (id INT PRIMARY KEY, v INT, KEY kv (v))").unwrap();
+    session.run("INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)").unwrap();
+    let catalog_version = |session: &Session| session.lock_catalog().unwrap().version();
+    let before = catalog_version(&session);
+    session.run("UPDATE t SET v = v + 10 WHERE id <= 2").unwrap();
+    session.run("DELETE FROM t WHERE id = 3").unwrap();
+    assert_eq!(catalog_version(&session), before);
+    assert_eq!(
+        session.run("SELECT id, v FROM t ORDER BY id").unwrap(),
+        StmtResult::Rows(vec![
+            vec![tidb_datatype::Datum::Int(1), tidb_datatype::Datum::Int(11)],
+            vec![tidb_datatype::Datum::Int(2), tidb_datatype::Datum::Int(12)],
+        ])
+    );
+    assert_eq!(
+        session.run("SELECT v FROM t USE INDEX (kv) WHERE v > 10 ORDER BY v").unwrap(),
+        StmtResult::Rows(vec![vec![tidb_datatype::Datum::Int(11)], vec![tidb_datatype::Datum::Int(12)]])
+    );
+}

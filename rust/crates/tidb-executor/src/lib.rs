@@ -290,6 +290,21 @@ impl WithStatementStore for TableCommon {
     }
 }
 
+/// [`with_statement_store`] through the shared table: a row write reads
+/// the table and writes the store, as Go's `table.Table` writes do, so the
+/// catalog entry is not copied for it.
+#[track_caller]
+pub fn with_statement_store_ref<R>(
+    ctx: &StmtContext,
+    table: &TableCommon,
+    f: impl FnOnce(&TableCommon, &mut dyn tidb_kv::storage::TableStorage) -> R,
+) -> R {
+    match ctx.txn_store() {
+        Some(mut store) => f(table, &mut *store),
+        None => panic!("a statement runs over its session's transaction store"),
+    }
+}
+
 /// [`statement_store`] for a write: `f` gets the table and the statement's
 /// store.
 #[track_caller]
