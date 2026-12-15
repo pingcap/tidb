@@ -5,6 +5,8 @@
 //! publication, response retirement, stream supervision, forwarding-host
 //! isolation, recovery epochs, and connection-local admission live together.
 
+mod inspection;
+
 use arc_swap::ArcSwapOption;
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
@@ -2258,7 +2260,8 @@ impl BatchCommandsDispatcher {
                                 .expect("batch inspection interval fits u64 nanoseconds"),
                         ),
                     );
-                    let mut last_pending_inspect_at = Instant::now() - initial_inspect_age;
+                    let mut next_pending_inspect_at =
+                        inspection::first_deadline(Instant::now(), initial_inspect_age);
                     let idle_sleep = tokio::time::sleep_until(idle_deadline);
                     tokio::pin!(idle_sleep);
                     loop {
@@ -2375,11 +2378,9 @@ impl BatchCommandsDispatcher {
                         if send_tail > BATCH_SEND_TAIL_LATENCY_THRESHOLD {
                             metrics.observe_send_tail(send_tail);
                         }
-                        if now.duration_since(last_pending_inspect_at)
-                            >= BATCH_REQUEST_INSPECT_INTERVAL
-                        {
+                        if now >= next_pending_inspect_at {
                             dispatcher.inspect_pending_requests(now);
-                            last_pending_inspect_at = now;
+                            next_pending_inspect_at = now + BATCH_REQUEST_INSPECT_INTERVAL;
                         }
                     }
                 })
