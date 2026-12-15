@@ -84,7 +84,7 @@ fn alternating_stores_reuse_their_streams() {
             assert!(!a.is_idle());
             assert!(homed_client(&first, home).is_none());
             let request = kvrpcpb::GetRequest::default();
-            let pending = dispatch_connection_read(&a, &request, None, "").unwrap();
+            let pending = dispatch_connection_read(&a, &request, None, None, "").unwrap();
             get(&b, 2).await;
             drop(pending);
             get(&a, 1).await;

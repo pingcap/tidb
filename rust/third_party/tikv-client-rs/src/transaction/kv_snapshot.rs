@@ -96,8 +96,8 @@ impl KvSnapshotMu {
         self.read_interceptors = ReadInterceptors::default();
     }
 
-    /// The chain a Get or BatchGet runs: the snapshot's own chain, then the
-    /// read-SLI observer and the runtime statistics collector.
+    /// The chain a Get or BatchGet runs: the snapshot's own chain, with the
+    /// snapshot-read hook (read SLI and runtime statistics).
     fn get_interceptors(&self) -> RpcInterceptorChain {
         self.get_interceptors_ref().clone()
     }
@@ -108,8 +108,8 @@ impl KvSnapshotMu {
             .get_or_init(|| read_chain(self.rpc_interceptor.clone(), self.runtime_stats.clone()))
     }
 
-    /// The chain a scan runs: the snapshot's own chain, then the read-SLI
-    /// observer.
+    /// The chain a scan runs: the snapshot's own chain, with the
+    /// snapshot-read hook (read SLI only).
     fn scan_interceptors(&self) -> RpcInterceptorChain {
         self.read_interceptors
             .scan
@@ -133,7 +133,7 @@ fn read_chain(
     runtime_stats: Option<Arc<SnapshotRuntimeStats>>,
 ) -> RpcInterceptorChain {
     snapshot_runtime_interceptor(rpc_interceptor, runtime_stats)
-        .expect("a snapshot read always runs the read-SLI interceptor")
+        .expect("a snapshot read always carries the snapshot-read hook")
 }
 
 /// client-go `KVSnapshot.mu.cached`, `cachedSize` and `hitCnt`: the entries
@@ -1257,32 +1257,27 @@ mod tests {
         (transaction, snapshot)
     }
 
-    /// A read's chain is the snapshot's own, then read-SLI and, for Get and
-    /// BatchGet, the runtime statistics; it follows each setter, and a
-    /// scan's chain has no statistics collector.
+    /// A read's chain is the snapshot's own, carrying the snapshot-read hook
+    /// (read SLI and, for Get and BatchGet, the runtime statistics; not a
+    /// linked interceptor since upstream's typed hook); it follows each
+    /// setter.
     #[test]
     fn a_reads_interceptor_chain_follows_the_snapshots_settings() {
         let (pd_client, _) = recording_store();
         let (_transaction, snapshot) = read_pair(&pd_client, 7);
         let names = |snapshot: &KvSnapshot<MockPdClient>| {
             let mu = snapshot.read_mu();
-            (
-                snapshot.read_settings(&mu).rpc_interceptor.unwrap().names(),
-                snapshot
-                    .scan_request_in(&mu, false, false)
-                    .0
-                    .scan_rpc_interceptor
-                    .unwrap()
-                    .names(),
-            )
+            let get = snapshot.read_settings(&mu).rpc_interceptor.unwrap();
+            let scan = snapshot
+                .scan_request_in(&mu, false, false)
+                .0
+                .scan_rpc_interceptor
+                .unwrap();
+            assert!(get.snapshot_read().is_some() && scan.snapshot_read().is_some());
+            (get.names(), scan.names())
         };
-        assert_eq!(
-            names(&snapshot),
-            (
-                vec!["snapshot-read-sli".to_owned()],
-                vec!["snapshot-read-sli".to_owned()]
-            )
-        );
+        let none: Vec<String> = Vec::new();
+        assert_eq!(names(&snapshot), (none.clone(), none.clone()));
 
         snapshot.add_rpc_interceptor(crate::new_rpc_interceptor("call", |_, _, next| next()));
         snapshot.set_snapshot_runtime_stats(Some(Arc::new(SnapshotRuntimeStats::default())));
@@ -1293,30 +1288,16 @@ mod tests {
             assert!(mu.read_interceptors.scan.get().is_none());
         }
         let (get, scan) = names(&snapshot);
-        assert_eq!(get, ["call", "snapshot-read-sli", "snapshot-runtime-stats"]);
-        assert_eq!(scan, ["call", "snapshot-read-sli"]);
+        assert_eq!(get, ["call"]);
+        assert_eq!(scan, ["call"]);
 
         snapshot.add_rpc_interceptor(crate::new_rpc_interceptor("topsql", |_, _, next| next()));
         let (get, _) = names(&snapshot);
-        assert_eq!(
-            get,
-            [
-                "call",
-                "topsql",
-                "snapshot-read-sli",
-                "snapshot-runtime-stats"
-            ]
-        );
+        assert_eq!(get, ["call", "topsql"]);
 
         snapshot.set_snapshot_runtime_stats(None);
         snapshot.set_rpc_interceptor_chain(None);
-        assert_eq!(
-            names(&snapshot),
-            (
-                vec!["snapshot-read-sli".to_owned()],
-                vec!["snapshot-read-sli".to_owned()]
-            )
-        );
+        assert_eq!(names(&snapshot), (none.clone(), none));
     }
 
     /// The statistics collector of the cached chain is the installed one:

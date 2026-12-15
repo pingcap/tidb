@@ -2087,7 +2087,7 @@ pub trait MviewRefreshExec: MvSession {
             let (threads, disk_quota) = if import_into {
                 let threads = self
                     .vars()
-                    .get_system(tidb_vardef::tidb_vars::TIDB_MVIEW_MAINTAIN_IMPORT_THREADS)
+                    .system_value(tidb_vardef::tidb_vars::TIDB_MVIEW_MAINTAIN_IMPORT_THREADS)
                     .ok()
                     .and_then(|value| value.parse::<i64>().ok())
                     .unwrap_or(tidb_vardef::defaults::DEF_TIDB_MVIEW_MAINTAIN_IMPORT_THREADS);

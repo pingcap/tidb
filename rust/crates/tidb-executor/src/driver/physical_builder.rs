@@ -827,8 +827,12 @@ pub(crate) fn build_check_table_lookups(
     Ok(reader_execs)
 }
 
-fn plan_schema(plan: &PhysicalPlan) -> Result<Schema, DriverError> {
-    plan.schema()
+fn plan_schema_owned(plan: &PhysicalPlan) -> Result<Schema, DriverError> {
+    plan_schema(plan).map(Arc::unwrap_or_clone)
+}
+
+fn plan_schema(plan: &PhysicalPlan) -> Result<Arc<Schema>, DriverError> {
+    plan.schema_shared()
         .cloned()
         .ok_or_else(|| DriverError::unsupported("a physical operator has no schema"))
 }
@@ -861,10 +865,10 @@ fn inline_projection_offsets(output: &Schema, child: &Schema) -> Option<Vec<usiz
     .then_some(offsets)
 }
 
-fn meta(ctx: &crate::StmtContext, plan: &PhysicalPlan, schema: Schema) -> ExecutorMeta {
+fn meta(ctx: &crate::StmtContext, plan: &PhysicalPlan, schema: impl Into<Arc<Schema>>) -> ExecutorMeta {
     let (init_cap, max_chunk_size) = ctx.executor_chunk_sizes();
-    ExecutorMeta::new(
-        schema,
+    ExecutorMeta::new_shared(
+        schema.into(),
         i64::from(plan.base().base.id()),
         init_cap,
         max_chunk_size,
@@ -3809,7 +3813,7 @@ fn build_hash_join_v2_from_child_execs(
         }
     }
 
-    let output_schema = plan_schema(plan)?;
+    let output_schema = plan_schema_owned(plan)?;
     let offsets =
         physical_join_output_offsets(plan, join.join_type, left.schema(), right.schema())?;
     let outer_semi = matches!(
@@ -4658,7 +4662,7 @@ fn with_select_lock(
         DriverError::unsupported("a locking point read's table ID is absent from the catalog")
     })?;
     let schema = plan_schema(plan)?;
-    let mut widened = schema.clone();
+    let mut widened = Schema::clone(&schema);
     let mut next_unique_id = i64::MAX;
     let mut synthetic = |id: i64, field_type: FieldType| {
         let mut column = Column::new(next_unique_id, field_type);
@@ -4733,7 +4737,7 @@ fn with_select_lock(
     // Id 0 keeps the wrapper out of the runtime statistics: they belong to
     // the point read the plan names.
     let (init_cap, max_chunk_size) = ctx.executor_chunk_sizes();
-    let restored = ExecutorMeta::new(schema, 0, init_cap, max_chunk_size);
+    let restored = ExecutorMeta::new_shared(schema, 0, init_cap, max_chunk_size);
     Ok(Box::new(ProjectionExec::new(restored, expressions, locked, ctx.clone())))
 }
 
@@ -4885,7 +4889,7 @@ fn build_point_get(
         validate_cached_table_schema(&schema)?;
     }
     let output_columns = table_output_columns(&schema, &table)?;
-    let executor_meta = ExecutorMeta::new(schema, i64::from(plan.base().base.id()), 1, 1)
+    let executor_meta = ExecutorMeta::new_shared(schema, i64::from(plan.base().base.id()), 1, 1)
         .with_alloc_pool(ctx.chunk_allocator());
     if let Some(index_id) = point.index_id {
         let index_values =
@@ -4902,7 +4906,7 @@ fn build_point_get(
         let child = Box::new(
             PointGetExecutor::new_by_unique_index(
                 executor_meta,
-                (*table).clone(),
+                std::sync::Arc::clone(&table),
                 point_store(&table, ctx),
                 index_id,
                 index_values.into_iter().next().expect("checked one key"),
@@ -4916,7 +4920,7 @@ fn build_point_get(
         );
         return Ok(wrap_point_index_usage(
             child,
-            std::sync::Arc::unwrap_or_clone(table),
+            table,
             catalog,
             ctx,
             Some(index_id),
@@ -4933,7 +4937,7 @@ fn build_point_get(
     let child = Box::new(
         PointGetExecutor::new_by_handle(
             executor_meta,
-            (*table).clone(),
+            std::sync::Arc::clone(&table),
             point_store(&table, ctx),
             handles.into_iter().next().expect("checked one handle"),
             output_columns,
@@ -4944,7 +4948,7 @@ fn build_point_get(
     );
     Ok(wrap_point_index_usage(
         child,
-        std::sync::Arc::unwrap_or_clone(table),
+        table,
         catalog,
         ctx,
         None,
@@ -4982,7 +4986,7 @@ fn build_batch_point_get(
     // Go buildBatchPointGet sizes both capacities to the retained access keys.
     let capacity = batch.ranges.len();
     let executor_meta =
-        ExecutorMeta::new(schema, i64::from(plan.base().base.id()), capacity, capacity)
+        ExecutorMeta::new_shared(schema, i64::from(plan.base().base.id()), capacity, capacity)
             .with_alloc_pool(ctx.chunk_allocator());
     if let Some(index_id) = batch.index_id {
         let index_values = unique_index_point_values(
@@ -4998,7 +5002,7 @@ fn build_batch_point_get(
         let child = Box::new(
             BatchPointGetExec::new_by_unique_index(
                 executor_meta,
-                (*table).clone(),
+                std::sync::Arc::clone(&table),
                 point_store(&table, ctx),
                 index_id,
                 index_values,
@@ -5012,7 +5016,7 @@ fn build_batch_point_get(
         );
         return Ok(wrap_point_index_usage(
             child,
-            std::sync::Arc::unwrap_or_clone(table),
+            table,
             catalog,
             ctx,
             Some(index_id),
@@ -5050,7 +5054,7 @@ fn build_batch_point_get(
     let child = Box::new(
         BatchPointGetExec::new_by_handles(
             executor_meta,
-            (*table).clone(),
+            std::sync::Arc::clone(&table),
             point_store(&table, ctx),
             handles,
             output_columns,
@@ -5062,7 +5066,7 @@ fn build_batch_point_get(
     );
     Ok(wrap_point_index_usage(
         child,
-        std::sync::Arc::unwrap_or_clone(table),
+        table,
         catalog,
         ctx,
         None,
@@ -5080,7 +5084,7 @@ fn configure_point_snapshot_read(
     snapshot_stats: Option<Arc<tikv_client::SnapshotRuntimeStats>>,
 ) -> Option<tidb_executor_internal_exec::index_usage_reporter::PointSnapshotStats> {
     let options = ctx.snapshot_read_options(avg_row_bytes);
-    let store = crate::statement_store(ctx);
+    let store = ctx.txn_store_ref().expect("a statement runs over its session's transaction store");
     let Some(stats) = snapshot_stats else {
         store.set_snapshot_read_options(options);
         return None;
@@ -5098,7 +5102,7 @@ fn configure_point_snapshot_read(
 
 fn wrap_point_index_usage(
     child: Box<dyn Executor>,
-    table: tidb_table::tables::TableCommon,
+    table: std::sync::Arc<tidb_table::tables::TableCommon>,
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
     index_id: Option<i64>,
@@ -5503,7 +5507,7 @@ fn build_index_merge_reader(
         };
         let reader_meta = meta(ctx, plan, schema.clone());
         executor = executor.with_final_table_reader(crate::index_merge_reader::FinalTableReader {
-            meta: ExecutorMeta::new(
+            meta: ExecutorMeta::new_shared(
                 schema.clone(),
                 i64::from(table_plan.id()),
                 reader_meta.init_cap(),
@@ -6451,7 +6455,7 @@ fn register_snapshot_stats_on_close(
         if let Some(sink) = &sink {
             sink.merge_read_pool_task_details(snapshot_stats.read_pool_task_details().as_ref());
         }
-        Box::new(crate::runtime_stats_groups::RuntimeStatsWithSnapshot::new(&snapshot_stats))
+        Box::new(crate::runtime_stats_groups::RuntimeStatsWithSnapshot::new(snapshot_stats))
     })
 }
 
@@ -6461,7 +6465,7 @@ fn register_snapshot_stats_on_close(
 /// executors are built and never read. A timestamp that fails to arrive is
 /// the build's error, as Go's `getSnapshotTS` returns it.
 fn get_snapshot_ts(ctx: &crate::StmtContext) -> Result<(), DriverError> {
-    if let Some(store) = ctx.txn_store() {
+    if let Some(store) = ctx.txn_store_ref() {
         store.stmt_read_ts()?;
     }
     Ok(())
@@ -6871,8 +6875,8 @@ fn build_with_state(
             let mut keys = join_key_offsets(
                 &join.left_join_keys,
                 &join.right_join_keys,
-                &plan_schema(left)?,
-                &plan_schema(right)?,
+                &plan_schema_owned(left)?,
+                &plan_schema_owned(right)?,
             )?;
             // Go `MergeJoinExec.CompareFuncs = v.CompareFuncs`.
             for (key, compare) in keys.iter_mut().zip(&join.compare_funcs) {
@@ -6945,7 +6949,7 @@ fn build_with_state(
             let child = build_with_state(only_child(plan)?, catalog, ctx, state)?;
             // Go `buildMaxOneRow`: `SetInitCap(2)`, `SetMaxChunkSize(2)` over
             // `newBaseExecutor`, whose `AllocPool` is the session's.
-            let executor_meta = ExecutorMeta::new(plan_schema(plan)?, i64::from(plan.base().base.id()), 2, 2)
+            let executor_meta = ExecutorMeta::new(plan_schema_owned(plan)?, i64::from(plan.base().base.id()), 2, 2)
                 .with_alloc_pool(ctx.chunk_allocator());
             Ok(Box::new(MaxOneRowExec::new(executor_meta, child)) as Box<dyn Executor>)
         }
@@ -7677,7 +7681,7 @@ fn union_scan_source(
     // reader is a dummy (`setDummy`); its schema may not hold the commit
     // timestamp.
     if table.cache_status() == tidb_model::TableCacheStatusType::ENABLE {
-        validate_cached_table_schema(&plan_schema(plan)?)?;
+        validate_cached_table_schema(&plan_schema_owned(plan)?)?;
     }
     let cache_table = cached_table_data(&table, ctx, true);
     // Go `getSnapIter`: the session's temporary table data, when it has any,
@@ -8028,6 +8032,23 @@ fn forwarded_output_names(plan: &PhysicalPlan) -> &[tidb_datatype::FieldName] {
     }
 }
 
+/// [`forwarded_output_names`], shared with the plan rather than copied.
+fn forwarded_output_names_shared(plan: &PhysicalPlan) -> tidb_datatype::OutputNames {
+    let mut node = plan;
+    loop {
+        let base = &node.base().base;
+        match node.children().first() {
+            Some(child) if base.output_names().is_empty() => node = child,
+            _ => {
+                return base
+                    .output_names_shared()
+                    .map(|names| tidb_datatype::OutputNames::shared(names.clone()))
+                    .unwrap_or_default()
+            }
+        }
+    }
+}
+
 fn physical_result_columns(plan: &PhysicalPlan, schema: &Schema) -> Vec<(String, FieldType)> {
     let names = forwarded_output_names(plan);
     schema
@@ -8118,10 +8139,7 @@ pub(super) fn open_query(
         tidb_ast::QueryStmt::SetOpr(_) => physical_result_columns(physical, root.schema()),
     };
     // Go `recordSet.Fields()` reads the names captured before optimization.
-    let output_names = forwarded_output_names(physical)
-        .iter()
-        .map(|name| name.names.clone())
-        .collect();
+    let output_names = forwarded_output_names_shared(physical);
     let current_db = ctx.current_database_name().unwrap_or_default();
     crate::notify_before_executor_first_run(ctx)?;
     super::RecordSet::open(root, columns, ctx.statement_memory())
@@ -8139,10 +8157,7 @@ pub(super) fn open_show(
     prepare_execution_plan(physical, catalog, ctx)?;
     let root = build(physical, catalog, ctx)?;
     let columns = physical_result_columns(physical, root.schema());
-    let output_names = forwarded_output_names(physical)
-        .iter()
-        .map(|name| name.names.clone())
-        .collect();
+    let output_names = forwarded_output_names_shared(physical);
     let current_db = ctx.current_database_name().unwrap_or_default();
     crate::notify_before_executor_first_run(ctx)?;
     super::RecordSet::open(root, columns, ctx.statement_memory())
@@ -8256,14 +8271,16 @@ pub(crate) fn execute_dml_source(
 /// `visit` receives the catalog the write mutates. The source executor owns
 /// what it read from the catalog while it was built, so the catalog is free
 /// again for the rows' writes.
+/// The caller prepared the write statement's DML root, which prepares this
+/// source with it (Go's one `buildExecutor` per statement); the source is
+/// only read here.
 pub(crate) fn execute_dml_source_writing(
-    physical: &mut PhysicalPlan,
+    physical: &PhysicalPlan,
     catalog: &mut SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
     dml: &DmlExec,
     visit: impl FnMut(&mut SessionExtendedInfoSchema, Vec<tidb_datatype::Datum>) -> Result<(), DriverError>,
 ) -> Result<(), DriverError> {
-    prepare_execution_plan(physical, catalog, ctx)?;
     let mut state = BuildState::default();
     let root = build_with_state(physical, catalog, ctx, &mut state)?;
     crate::notify_before_executor_first_run(ctx)?;

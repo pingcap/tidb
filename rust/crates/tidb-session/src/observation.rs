@@ -430,7 +430,7 @@ impl Session {
             digest,
             started: tidb_goruntime::time::Instant::now(),
             start_time,
-            label: String::new(),
+            label: std::borrow::Cow::Borrowed(""),
             prepared: false,
             plan_replayer_continues_capture_valid: false,
             routed: false,
@@ -553,12 +553,14 @@ impl Session {
         // Held weakly: the session owns its plan cell, and the tagger lives in
         // the KV context its transactions and plan contexts share.
         let plan = plan.as_ref().map(Arc::downgrade);
-        let plan_digest = move || {
-            plan.as_ref().and_then(std::sync::Weak::upgrade).map_or_else(Vec::new, |plan| {
+        // The digest's bytes, decoded into the caller's buffer: every
+        // tagged request reads them, none keeps them.
+        let plan_digest = move |buf: &mut [u8; 64]| -> usize {
+            plan.as_ref().and_then(std::sync::Weak::upgrade).map_or(0, |plan| {
                 let plan = plan
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                decode_hex_digest(&plan.plan_digest)
+                tidb_executor::exec_stmt_observation::decode_hex_digest_into(&plan.plan_digest, buf)
             })
         };
         let lock_plan_digest = plan_digest.clone();
@@ -578,7 +580,9 @@ impl Session {
                 txn_start_ts: None,
                 resource_group_tagger: Some(Arc::new(move || {
                     let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(keyspace.name_bytes());
-                    tagger.set_plan_digest(&plan_digest());
+                    let mut digest = [0u8; 64];
+                    let len = plan_digest(&mut digest);
+                    tagger.set_plan_digest(&digest[..len]);
                     if let Some(sql_digest) = &sql_digest {
                         tagger.set_sql_digest(sql_digest.as_bytes());
                     }
@@ -589,8 +593,10 @@ impl Session {
                         return Vec::new();
                     };
                     let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(lock_keyspace.name_bytes());
+                    let mut digest = [0u8; 64];
+                    let len = lock_plan_digest(&mut digest);
                     tagger
-                        .set_plan_digest(&lock_plan_digest())
+                        .set_plan_digest(&digest[..len])
                         .set_sql_digest(sql_digest.as_bytes());
                     tagger.encode_tag_with_key(key)
                 })),
@@ -606,7 +612,7 @@ impl Session {
                 keyspace_name,
                 allow_shared_lock_upgrade: self
                     .vars
-                    .get_system(tidb_vardef::tidb_vars::TIDB_ENABLE_SHARED_LOCK_UPGRADE)
+                    .system_value(tidb_vardef::tidb_vars::TIDB_ENABLE_SHARED_LOCK_UPGRADE)
                     .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value)),
             });
     }
@@ -626,9 +632,11 @@ impl Session {
             return;
         }
         stmt.label().clone_into(&mut self.vars.request_source_type);
-        let mut context = self.statement_kv_context.get();
-        context.request_source_type = Some(self.vars.request_source_type.clone());
-        self.statement_kv_context.publish(context);
+        let source = &self.vars.request_source_type;
+        self.statement_kv_context.update(|context| match &mut context.request_source_type {
+            Some(current) => source.clone_into(current),
+            None => context.request_source_type = Some(source.clone()),
+        });
     }
 
     /// Go `execdetails.ContextWithInitializedExecDetails` at the server's
@@ -747,7 +755,7 @@ impl Session {
             observation.text = text.into();
             observation.normalized = normalized.into();
             observation.digest = digest;
-            observation.label.clear();
+            observation.label = std::borrow::Cow::Borrowed("");
             observation.prepared = true;
             if let Some(guard) = &self.process {
                 guard.registry().retarget_statement_digest(guard.id(), observation.digest.as_str());
@@ -815,7 +823,7 @@ impl Session {
                 );
                 phases.execution_started = true;
             }
-            observation.label = stmt.label().to_owned();
+            observation.label = std::borrow::Cow::Borrowed(stmt.label());
             if tidb_stmtsummary::v2::stmtsummary::enabled() {
                 // Go reads these off the statement node when it records the
                 // summary, after the node has been consumed.
@@ -890,8 +898,15 @@ impl Session {
 
     /// Starts observation when durable completion belongs outside Session.
     pub fn begin_routed_statement_observation(&mut self, sql: &str, stmt: &Stmt) {
+        self.begin_routed_statement_observation_retained(sql, stmt, None);
+    }
+
+    /// [`Self::begin_routed_statement_observation`]; `retained` is the
+    /// statement PREPARE kept when `stmt` is it (see
+    /// [`Self::observe_statement_node_retained`]).
+    fn begin_routed_statement_observation_retained(&mut self, sql: &str, stmt: &Stmt, retained: Option<&Arc<Stmt>>) {
         self.begin_statement_observation(sql);
-        self.observe_statement_node(stmt, self.binary_prepared_execution);
+        self.observe_statement_node_retained(stmt, self.binary_prepared_execution, retained);
         // The outer routed execution owns one LazyTxn.onStmtStart, including
         // transaction control and SET. Its inner executor only republishes.
         if self.routed_statement_observation_depth == 0 {
@@ -905,7 +920,7 @@ impl Session {
                 guard.record_statement_started_with_digest(
                     &self.statement_text(sql),
                     digest.as_deref(),
-                    &self.server_status_2_str(),
+                    self.server_status_2_str_static(),
                 );
             }
         }
@@ -917,7 +932,16 @@ impl Session {
 
     /// Starts the outer durable scope for a binary prepared write.
     pub fn begin_prepared_routed_statement_observation(&mut self, sql: &str, stmt: &Stmt) {
-        self.begin_routed_statement_observation(sql, stmt);
+        self.begin_prepared_routed_statement_observation_retained(sql, stmt, None);
+    }
+
+    fn begin_prepared_routed_statement_observation_retained(
+        &mut self,
+        sql: &str,
+        stmt: &Stmt,
+        retained: Option<&Arc<Stmt>>,
+    ) {
+        self.begin_routed_statement_observation_retained(sql, stmt, retained);
         if let Some(observation) = &mut self.statement_observation {
             observation.prepared = true;
         }
@@ -929,11 +953,12 @@ impl Session {
         &mut self,
         sql: &Arc<str>,
         stmt: &Stmt,
+        retained: Option<&Arc<Stmt>>,
         normalized: &Arc<str>,
         digest: &tidb_parser::Digest,
     ) {
         self.context_with_initialized_exec_details_with_digest(sql, normalized, digest);
-        self.begin_prepared_routed_statement_observation(sql, stmt);
+        self.begin_prepared_routed_statement_observation_retained(sql, stmt, retained);
     }
 
     /// Publishes one routed completion through the same summary/counter owner.
@@ -1017,7 +1042,15 @@ impl Session {
         {
             observation.cop_stats.merge_commit_details(&commit_details);
         }
-        tidb_executor::exec_stmt_observation::ExecStmtObservation::register_commit_runtime_stats(self, &observation.cop_stats.exec_details());
+        observation.cop_stats.with_exec_details(|details| match details {
+            Some(details) => {
+                tidb_executor::exec_stmt_observation::ExecStmtObservation::register_commit_runtime_stats(self, details)
+            }
+            None => tidb_executor::exec_stmt_observation::ExecStmtObservation::register_commit_runtime_stats(
+                self,
+                &tidb_execdetails::exec_details::ExecDetails::default(),
+            ),
+        });
         // Go observes compiled statements, not a parser failure without an AST.
         if observation.label.is_empty() {
             return;
@@ -1214,7 +1247,7 @@ impl Session {
         let (start_ts, for_update_ts) = self.txn_start_and_for_update_ts();
         let txn_mode = self
             .vars
-            .get_system(tidb_vardef::tidb_vars::TIDB_TXN_MODE)
+            .system_value(tidb_vardef::tidb_vars::TIDB_TXN_MODE)
             .unwrap_or_default()
             .to_ascii_uppercase();
         let fields = [

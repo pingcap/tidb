@@ -4366,6 +4366,71 @@ fn a_thread_with_a_reactor_takes_timestamps_from_its_own_stream() {
     drop(server);
 }
 
+/// Two callers share the thread's stream and resume in the reverse of the
+/// order they asked (a goroutine readied later may run first): both answers
+/// are good, and the stream is kept. Comparing answers at resumption called
+/// the earlier one non-monotonic, dropped the stream and re-dialed PD for
+/// the next request (a TCP connect per timestamp under concurrency).
+/// (Installs the process-wide reactor hook: nextest runs it alone.)
+#[test]
+fn callers_resuming_out_of_order_keep_the_threads_stream() {
+    static LOCAL: std::sync::OnceLock<(std::thread::ThreadId, tokio::runtime::Handle)> = std::sync::OnceLock::new();
+    let local = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let _ = LOCAL.set((std::thread::current().id(), local.handle().clone()));
+    crate::store::connection_thread::set_local_reactor(|| {
+        LOCAL.get().filter(|(thread, _)| *thread == std::thread::current().id()).map(|(_, handle)| handle.clone())
+    });
+    let server_runtime = tokio::runtime::Runtime::new().unwrap();
+    let server = server_runtime.block_on(Server::start(Reply::Timestamp));
+    let routes = || {
+        server.service.wire_routes.lock().unwrap().iter().filter(|(route, _, _)| route == "/pdpb.PD/Tso").count()
+    };
+    let shared = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    let setup = Arc::clone(&shared);
+    let endpoint_url = server.service.endpoint.clone();
+    let cli = std::thread::spawn(move || setup.block_on(async move {
+        let options = crate::pd::opt::Options::new();
+        let endpoint = tonic::transport::Endpoint::from_shared(endpoint_url.clone()).unwrap();
+        let discovery = Arc::new(FixedDiscovery {
+            url: endpoint_url.clone(),
+            channel: crate::pd::service_discovery::lazy_channel(endpoint, &options),
+            schedules: AtomicUsize::new(0),
+        });
+        let cli = Cli::new(&Cancellation::default(), Arc::new(options), Duration::from_secs(5), discovery, StreamBuilderFactory::Pd);
+        cli.update_tso_leader_url(&endpoint_url);
+        cli.setup().await;
+        cli.get_timestamp().await.unwrap();
+        cli
+    }))
+    .join()
+    .unwrap();
+    let (first, second) = local.block_on(async {
+        // The thread's stream is up before the two callers ask.
+        tokio::time::timeout(Duration::from_secs(5), cli.get_timestamp()).await.unwrap().unwrap();
+        let mut first = Box::pin(cli.get_timestamp());
+        let mut second = Box::pin(cli.get_timestamp());
+        // Both requests go out before either caller resumes.
+        std::future::poll_fn(|cx| {
+            let _ = first.as_mut().poll(cx);
+            let _ = second.as_mut().poll(cx);
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let second = tokio::time::timeout(Duration::from_secs(5), second).await.unwrap().unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(5), first).await.unwrap().unwrap();
+        (first, second)
+    });
+    assert!((first.physical, first.logical) < (second.physical, second.logical));
+    let streams = routes();
+    let next = local.block_on(async { tokio::time::timeout(Duration::from_secs(5), cli.get_timestamp()).await.unwrap().unwrap() });
+    assert!((next.physical, next.logical) > (second.physical, second.logical));
+    assert!(super::local::has_stream_for_test(), "the thread keeps its stream");
+    assert_eq!(routes(), streams, "no stream was dialed again");
+    super::local::drop_stream_for_test();
+    shared.block_on(cli.close());
+    drop(server);
+}
+
 /// The router client's goroutines (its connection daemon and dispatcher,
 /// and pd-client's router client initializer) are pd-client goroutines too:
 /// with a home they outlive the runtime that connected the client, and a

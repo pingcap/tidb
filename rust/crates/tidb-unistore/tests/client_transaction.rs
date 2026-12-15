@@ -988,7 +988,7 @@ fn snapshot_read_options_reach_native_requests_and_reset() {
     // `KVSnapshot.mu.cached`), and a cached key sends nothing.
     for (round, group) in [Some("read-group"), None].into_iter().enumerate() {
         txn.set_snapshot_read_options(&tidb_kv::SnapshotReadOptions {
-            resource_group_name: group.map(str::to_owned),
+            resource_group_name: group.map(|group| group.to_owned().into()),
             ..Default::default()
         });
         let key = |name: &str| format!("{name}{round}").into_bytes();

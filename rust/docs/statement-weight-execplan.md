@@ -166,6 +166,76 @@ them at high load.
   include the store's mostly idle shared-pool loop, whose rare iterations
   last seconds.
 
+- [x] M9 (2026-12-15): transport and connections colocated. Transport
+  futures (HTTP/2 connection, buffer, body pipes, batch receive loop) are
+  goroutines on the dialing thread (0348231fa2: a goroutine a tokio task
+  woke waited 16 us for tokio's other tasks and an I/O turn); connections
+  pack onto gomaxprocs/4 workers, each with its own store pool and queue
+  (c0d40ba957). 16 thr point 58.9k vs Go 49.4k; 1 thr 80.0 vs 86.6 us.
+  Measured and explained (not levers): co-located connections never batch
+  (no other goroutine runnable at 78% of sends: they wait on TiKV); TiKV
+  reports transport_layer_load 0, so client-go's overload wait never fires.
+  Polling the reactor instead of parking right after activity
+  (`rerun` while active within 50/100 us) raised latency (1 thr 85-86 vs
+  83 us, 16 thr 230 vs 219): each poll is a user-event trigger plus a
+  zero-timeout kevent through tokio's park, so readiness is seen no
+  sooner than a blocking kevent wakes.
+- [ ] M10 point Get in client-go's shape (~5 us/q). The Get runs through
+  Dispatch -> ResolveLockForRead -> RetryableMultiRegion -> shard handler ->
+  send_req_once (7.5 us of layers on the connection goroutine; Go's
+  KVSnapshot.get layers ~2.2). Port `KVSnapshot.get`'s loop directly
+  (LocateKey, SendReqCtx, region error, key error -> resolve), reusing the
+  leaf functions the plan handlers use, and build the request once per
+  snapshot read instead of a plan per call.
+- [ ] M11 cached point plan open (~4 us/q): Go's point-plan short path
+  (`ExecStmt.PointGet`, `IsSafeToReusePointGetExecutor`) and the
+  statement-context acquire (1.75 us) in place.
+- [ ] M12 plan-cache hit and statement setup (~4 us/q): bind 1.7, reset 1.1,
+  implicit transaction 0.7.
+- [ ] M13 gRPC transport (~3 us/q): tonic + h2 8.6 us/q vs Go's grpc ~5.
+- [ ] M14 allocation and copies (~10 us/q spread): count allocations per
+  query and remove them path by path.
+
+- [x] M15 (2026-12-15): a cached UPDATE shares its prepared plan with the
+  process list (e64520204d): DML source writers read the plan, the root is
+  prepared once; zero plan copies per execution (`deep_clone_count`).
+- [x] M16 (2026-12-15): TSO wait on writes 50.4 -> 32.1 us (Go 34.7): the
+  per-thread TSO stream's receive loop and connection run as goroutines on
+  their thread (71acacf6f7). Undetermined-prewrite tracking is a typed chain
+  hook (c6e363bd61). A prepared write defers its binding text (289ac9a543).
+  1 thr update 3113 QPS vs Go 3121. Open: commit plumbing 12.3 us vs Go's
+  KVTxn.Commit 6.7 (the send itself 4.8 vs 4.0; the rest spread: future
+  memmoves 0.9, shard apply, drops).
+
+- [x] M17 (2026-12-15): TSO stream monotonicity checked in answer order
+  (cf09e74884: goroutine wake order exposed a resumption-order check that
+  re-dialed PD per request; 16 thr update 11.9k -> 18.6k). Span slot read
+  without the owner lock; point reader close moves its options. Probed again
+  on the current code: 4 connection workers stay best (5 even, 6 worse).
+- [ ] M18 statement-context handles (~1-1.3 us/q of the 2.0): StmtContextData
+  carries ~70 session-derived Arc/Option fields, each cleared at statement
+  end (StmtContext::drop 0.75 us) and cloned again at acquire (0.56) plus
+  ~100 sysvar copies (0.7). Move the session-constant ones into one
+  session-owned Arc bundle (rebuilt when an input changes, like the
+  StatementVarSnapshot generation), so a statement clones one Arc. Per-txn
+  and per-statement fields (txn_store, prepared_params, point_plan_val,
+  latest_info_schema...) stay. Measure at 16 threads, where the connection
+  workers run ~94% busy (each us of their CPU is ~1.5% TPS).
+- [x] M19 (2026-12-15): allocation sweep by exact call-site counts (bench-only
+  counting allocator on the statement threads). 1-thread point select 436 ->
+  389 allocs/query, cached point UPDATE 942 -> 779; UPDATE `execute_general`
+  61.6 -> 54.6 us/q (fc7607ca33). End-to-end 1-thread TPS and tidb CPU/q vary
+  +-10% run to run on the same binary, so per-thread profile time and alloc
+  counts are the measure.
+- [ ] M20 remaining UPDATE copies: catalog copy-on-write on every row write
+  (`get_rows_mut_in` -> `schema_mut`/`database_mut` + `make_mut(KvTable)`,
+  ~21 allocs; Go writes through a shared `table.Table`, Rust's table writes
+  take `&mut TableCommon`); the cached DML `Stmt` cloned per execution (13;
+  preprocess mutates it); `stored_column_metadata` rebuilt per statement (12;
+  Go reads `t.WritableCols()`); each RPC request copied twice (resource
+  control `to_mut` + `from_store_request`, ~12); privilege `(String, String)`
+  map keys (7-10).
+
 ## Decision Log
 
 - 2026-12-14: M5 homes the shared pool on a goroutine worker instead of the

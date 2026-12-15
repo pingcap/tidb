@@ -183,7 +183,7 @@ pub use explain_format::{
     EXPLAIN_FORMAT_TRADITIONAL, EXPLAIN_FORMAT_TRUE_CARD_COST, EXPLAIN_FORMAT_VERBOSE,
 };
 pub use field_name::{
-    contains_column, FieldName, FieldNameMetadata, IdentifierMetadata, QualifiedColumnName,
+    contains_column, FieldName, FieldNameMetadata, IdentifierMetadata, OutputNames, QualifiedColumnName,
     EMPTY_NAME,
 };
 pub use field_type::{

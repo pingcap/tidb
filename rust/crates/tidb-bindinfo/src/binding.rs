@@ -80,7 +80,17 @@ pub fn restore_without_db(stmt: &Stmt) -> String {
 
 /// Go `bindinfo.NormalizeStmtForBinding`, the with-DB half: the normalized
 /// text and its digest.
+/// How many statements [`normalize_stmt_for_binding`] has normalized in this
+/// process (a statement whose binding text is deferred normalizes none).
+#[must_use]
+pub fn normalized_for_binding_count() -> u64 {
+    NORMALIZED_FOR_BINDING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static NORMALIZED_FOR_BINDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn normalize_stmt_for_binding(stmt: &Stmt, default_db: &str) -> (String, String) {
+    NORMALIZED_FOR_BINDING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (normalized, digest) =
         tidb_parser::normalize_digest_for_binding(&restore_with_default_db(stmt, default_db));
     (normalized, digest.as_str().to_owned())

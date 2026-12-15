@@ -887,6 +887,10 @@ pub struct SessionPlanCache {
     has_instance: std::sync::atomic::AtomicBool,
     instance: Mutex<Option<Arc<InstancePlanCache<PhysicalPlanCacheKey, CachedPlanValue>>>>,
     instance_schema_version: Mutex<Option<u64>>,
+    /// The session's `tidb_session_plan_cache_size` and the variable-table
+    /// generation it was parsed at, plus one (zero: never parsed).
+    capacity_generation: std::sync::atomic::AtomicU64,
+    capacity: std::sync::atomic::AtomicUsize,
 }
 
 impl std::fmt::Debug for SessionPlanCache {
@@ -898,6 +902,20 @@ impl std::fmt::Debug for SessionPlanCache {
 }
 
 impl SessionPlanCache {
+    /// The capacity parsed at variable-table `generation`, if that is the
+    /// generation it was last parsed at.
+    pub fn capacity_at(&self, generation: u64) -> Option<usize> {
+        (self.capacity_generation.load(std::sync::atomic::Ordering::Relaxed) == generation.wrapping_add(1))
+            .then(|| self.capacity.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Remembers the capacity parsed at variable-table `generation`.
+    pub fn remember_capacity(&self, generation: u64, capacity: usize) {
+        self.capacity.store(capacity, std::sync::atomic::Ordering::Relaxed);
+        self.capacity_generation
+            .store(generation.wrapping_add(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Select the Domain cache for this statement; the session LRU remains separate.
     pub fn select_instance(&self, owner: &PlanCacheInvalidation, enabled: bool) {
         if enabled {

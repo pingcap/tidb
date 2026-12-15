@@ -923,6 +923,82 @@ fn unknown_execute_keeps_the_previous_statements_warnings() {
 /// of a point UPDATE whose assignment casts its parameter (`c = ?` on a CHAR
 /// column) is a plan-cache hit: counted on the hit counter, not the miss
 /// counter, and writing each execute's own values.
+/// A repeated prepared UPDATE defers its binding text to the summary (Go
+/// `LazyInfo`), as a prepared SELECT does: the statement is not normalized
+/// again on every execution.
+#[test]
+fn a_prepared_update_defers_its_binding_text() {
+    use tidb_param::PreparedValue::SignedLongLong;
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("create table t (id int primary key, k int)");
+    tk.must_exec("insert into t values (1, 1)");
+    let (id, _, _, err) = tk.prepare_stmt("update t set k=k+1 where id=?");
+    assert!(err.is_none());
+    for _ in 0..2 {
+        let (_, err) = tk.execute_prepared_stmt(id, &[SignedLongLong(1)]);
+        assert!(err.is_none());
+    }
+    let normalized = tidb_bindinfo::binding::normalized_for_binding_count();
+    let (_, err) = tk.execute_prepared_stmt(id, &[SignedLongLong(1)]);
+    assert!(err.is_none());
+    assert_eq!(tidb_bindinfo::binding::normalized_for_binding_count() - normalized, 0);
+    tk.must_query("select k from t").check(["4"]);
+}
+
+/// A cached UPDATE shares its prepared plan with the process list (as a
+/// cached SELECT does): a repeated execution copies no plan tree. Go keeps a
+/// plan pointer; the port copied the whole plan on every update.
+#[test]
+fn a_cached_update_shares_its_plan_with_the_process_list() {
+    use tidb_param::PreparedValue::SignedLongLong;
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("create table t (id int primary key, k int)");
+    tk.must_exec("insert into t values (1, 1), (2, 2)");
+    let (id, _, _, err) = tk.prepare_stmt("update t set k=k+1 where id=?");
+    assert!(err.is_none());
+    for round in 0..2 {
+        let (_, err) = tk.execute_prepared_stmt(id, &[SignedLongLong(1 + round)]);
+        assert!(err.is_none());
+    }
+    let copies = tidb_planner_core_operator_physicalop::PhysicalPlan::deep_clone_count();
+    let (_, err) = tk.execute_prepared_stmt(id, &[SignedLongLong(1)]);
+    assert!(err.is_none());
+    assert_eq!(
+        tidb_planner_core_operator_physicalop::PhysicalPlan::deep_clone_count() - copies,
+        0,
+        "plan trees copied by one cached UPDATE"
+    );
+    tk.must_query("select @@last_plan_from_cache").check(["1"]);
+    tk.must_query("select id, k from t order by id").check(["1 3", "2 3"]);
+}
+
+/// Go's UPDATE reads its table's columns in place; a cached UPDATE keeps
+/// what it derives from them with the plan, rebuilt when the table changes.
+#[test]
+fn a_cached_update_derives_its_table_metadata_once() {
+    use tidb_param::PreparedValue::SignedLongLong;
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("create table t (id int primary key, k int)");
+    tk.must_exec("insert into t values (1, 1), (2, 2)");
+    let (id, _, _, err) = tk.prepare_stmt("update t set k=k+1 where id=?");
+    assert!(err.is_none());
+    let (_, err) = tk.execute_prepared_stmt(id, &[SignedLongLong(1)]);
+    assert!(err.is_none());
+    let builds = tidb_executor::driver::update_table_meta_builds();
+    for round in 0..3 {
+        let (_, err) = tk.execute_prepared_stmt(id, &[SignedLongLong(1 + round % 2)]);
+        assert!(err.is_none());
+    }
+    tk.must_query("select @@last_plan_from_cache").check(["1"]);
+    assert_eq!(tidb_executor::driver::update_table_meta_builds() - builds, 0, "builds by cached UPDATEs");
+    tk.must_query("select id, k from t order by id").check(["1 4", "2 3"]);
+    tk.must_exec("alter table t add column c int default 7");
+    let (_, err) = tk.execute_prepared_stmt(id, &[SignedLongLong(2)]);
+    assert!(err.is_none());
+    assert!(tidb_executor::driver::update_table_meta_builds() > builds, "a changed table rebuilds it");
+    tk.must_query("select id, k, c from t order by id").check(["1 4 7", "2 4 7"]);
+}
+
 #[test]
 fn a_repeated_point_update_with_a_cast_assignment_hits_the_plan_cache() {
     use tidb_param::PreparedValue::{SignedLongLong, String as Text};

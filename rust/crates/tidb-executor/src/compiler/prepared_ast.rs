@@ -253,7 +253,7 @@ pub trait PreparedAstCompile: super::CompilerSession {
     fn prepared_plan_cache_environment_for_binding(
         &self,
         binding_sql: Option<&str>,
-    ) -> Option<crate::PreparedPlanCacheEnvironment> {
+    ) -> Option<Arc<crate::PreparedPlanCacheEnvironment>> {
         tidb_planner::plan_cache_utils::prepared_plan_cache_environment_for_binding(self, binding_sql)
     }
 

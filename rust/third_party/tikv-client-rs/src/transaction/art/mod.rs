@@ -111,6 +111,11 @@ impl Art {
     }
 
     /// Go `ART.Stages`.
+    /// How many stages are open (Go `len(ART.Stages())`), without copying them.
+    pub(crate) fn stage_count(&self) -> usize {
+        self.read().stages.len()
+    }
+
     pub(crate) fn stages(&self) -> Vec<MemdbCheckpoint> {
         self.read().stages.clone()
     }

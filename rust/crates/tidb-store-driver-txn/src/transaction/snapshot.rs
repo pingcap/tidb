@@ -191,15 +191,12 @@ impl<S: PdClient> TikvSnapshot<S> {
     /// and interceptor, its `RUDetails`, `ExecDetails` and tagger, which
     /// `SetOption` installs on the `KVSnapshot`).
     fn prepare_read(&self, call: &tidb_gocontext::Context) {
-        let (interceptor, context) = {
+        let (interceptor, cell) = {
             let state = self.read_state();
-            (
-                state.rpc_interceptor.clone().unwrap_or_default(),
-                state.kv_context.as_ref().map(|cell| cell.get()),
-            )
+            (state.rpc_interceptor.clone().unwrap_or_default(), state.kv_context.clone())
         };
         self.calls.set(&tidb_kv::rpc::with_rpc_interceptor(call, interceptor));
-        apply_statement_values(self.union.inner().get_snapshot(), context.as_ref());
+        apply_statement_values(self.union.inner().get_snapshot(), cell.as_ref());
     }
 
     /// Go `tikvSnapshot.Get`: one key at this snapshot's timestamp.
@@ -275,9 +272,11 @@ impl<S: PdClient> TikvSnapshot<S> {
 /// setting.
 fn apply_statement_values<S: PdClient>(
     snapshot: &tikv_client::KvSnapshot<S>,
-    context: Option<&tidb_kv::StatementKvContext>,
+    cell: Option<&tidb_kv::StatementKvContextCell>,
 ) {
-    if let Some(context) = context {
+    // Read in place: the statement's values are not copied per read.
+    if let Some(cell) = cell {
+        cell.with(|context| {
         if let Some(caller) = &context.caller_context {
             snapshot.set_caller_context(caller.clone());
         }
@@ -301,6 +300,7 @@ fn apply_statement_values<S: PdClient>(
         if let Some(name) = &context.resource_group_name {
             snapshot.set_resource_group_name(name.clone());
         }
+        });
     }
     snapshot.set_enable_async_batch_get(
         tidb_config::config_tree::config::get_global_config()
@@ -390,8 +390,7 @@ impl<S: PdClient> StoreSnapshot<S> {
         let interceptor = self.rpc_interceptor.clone().unwrap_or_default();
         self.calls
             .set(&tidb_kv::rpc::with_rpc_interceptor(call, interceptor));
-        let context = self.kv_context.as_ref().map(|cell| cell.get());
-        apply_statement_values(self.snapshot.inner(), context.as_ref());
+        apply_statement_values(self.snapshot.inner(), self.kv_context.as_ref());
         let before = self.stats.rpc_count(tikv_client::SnapshotRpcCommand::Get);
         let span = tidb_tracing::current_span();
         let value = self

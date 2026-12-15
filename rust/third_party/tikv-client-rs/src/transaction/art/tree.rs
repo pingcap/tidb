@@ -52,7 +52,8 @@ impl ArtTree {
         Self {
             allocator,
             root: NULL_ART_NODE,
-            stages: Vec::with_capacity(2),
+            // Go's `stages` starts nil; a statement's first stage grows it.
+            stages: Vec::new(),
             vlog_invalid: false,
             dirty: false,
             entry_size_limit: u64::MAX,

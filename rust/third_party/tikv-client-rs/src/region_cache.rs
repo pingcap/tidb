@@ -5264,6 +5264,7 @@ mod test {
         });
         let lock_resolver_context = crate::transaction::ResolveLocksContext::default();
         let threads: usize = std::env::var("BENCH_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(12);
+        let evict_kb: usize = std::env::var("BENCH_EVICT_KB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         let run = |n: usize| {
             let start = Arc::new(std::sync::Barrier::new(threads));
             let handles = (0..threads)
@@ -5273,9 +5274,19 @@ mod test {
                     let lock_resolver_context = lock_resolver_context.clone();
                     std::thread::spawn(move || {
                         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                        // `BENCH_EVICT_KB`: before each timed Get, walk this much
+                        // memory (as a server's other statement work does between two
+                        // Gets); only the Get itself is timed.
+                        let evict = vec![1u8; evict_kb * 1024];
+                        let mut sink = 0u64;
+                        let mut timed = std::time::Duration::ZERO;
                         start.wait();
                         let started = std::time::Instant::now();
                         for _ in 0..n {
+                            if evict_kb > 0 {
+                                sink = sink.wrapping_add(evict.iter().step_by(64).map(|b| u64::from(*b)).sum::<u64>());
+                            }
+                            let get_started = std::time::Instant::now();
                             let snapshot = crate::transaction::KvSnapshot::new(
                                 <crate::Timestamp as crate::timestamp::TimestampExt>::from_version(u64::MAX),
                                 Arc::clone(&client),
@@ -5289,8 +5300,12 @@ mod test {
                             snapshot.set_exec_details(Arc::new(crate::util::ExecDetails::default()));
                             let value = runtime.block_on(snapshot.get(b"key".to_vec())).unwrap();
                             assert!(value.is_some());
+                            drop(snapshot);
+                            timed += get_started.elapsed();
                         }
-                        started.elapsed().as_nanos() as f64 / n as f64
+                        std::hint::black_box(sink);
+                        let _ = started;
+                        timed.as_nanos() as f64 / n as f64
                     })
                 })
                 .collect::<Vec<_>>();

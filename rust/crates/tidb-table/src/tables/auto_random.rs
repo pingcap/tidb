@@ -124,7 +124,7 @@ impl TableCommon {
     /// Applies Go's explicit-value, rebase, retry, allocation, and composition
     /// rules to the auto-random column in `row`.
     pub fn apply_auto_random(
-        &mut self,
+        &self,
         row: &mut [Datum],
         step: (u64, u64),
         explicit_allowed: bool,
@@ -188,7 +188,7 @@ impl TableCommon {
     /// Rebases the distinct increasing counter after an UPDATE writes the
     /// auto-random column explicitly.
     pub(crate) fn rebase_auto_random_from_row(
-        &mut self,
+        &self,
         row: &[Datum],
     ) -> Result<(), super::KvTableError> {
         let Some(spec) = self.auto_random else {

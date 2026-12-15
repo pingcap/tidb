@@ -82,7 +82,7 @@ where
         let _ = done.send(future.await);
     };
     match (local_home(), HOME.get()) {
-        (Some(local), _) => drop(local.spawn(job)),
+        (Some(local), _) => spawn_local_home(&local, Box::pin(job)),
         (None, Some(home)) => home(Box::pin(job)),
         (None, None) => drop(tokio::spawn(job)),
     }
@@ -105,9 +105,55 @@ impl Executor {
 impl hyper::rt::Executor<Pin<Box<dyn Future<Output = ()> + Send>>> for Executor {
     fn execute(&self, future: Pin<Box<dyn Future<Output = ()> + Send>>) {
         match (&self.0, HOME.get()) {
-            (Some(local), _) => drop(local.spawn(future)),
+            (Some(local), _) => spawn_local_home(local, future),
             (None, Some(home)) => home(future),
             (None, None) => drop(tokio::spawn(future)),
         }
+    }
+}
+
+/// A PD goroutine homed on this thread ([`with_local_home`]; its spawns
+/// happen on the home thread): a goroutine of the embedder there
+/// ([`crate::go::go_local`]), so the timestamp it answers readies the
+/// waiting caller on the same thread, as Go's dispatcher readies it on its P.
+/// A tokio task waking a goroutine waits until the thread has run its other
+/// tasks and turned its I/O driver. Without the embedder's goroutines, a
+/// task on the home runtime.
+fn spawn_local_home(local: &tokio::runtime::Handle, job: Job) {
+    if let Err(job) = crate::go::go_local(job) {
+        drop(local.spawn(job));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    static LOCAL_SPAWNS: AtomicUsize = AtomicUsize::new(0);
+
+    /// On the embedder's goroutines, a PD goroutine homed on this thread (a
+    /// per-thread TSO stream's receive loop or connection) starts as a
+    /// goroutine there, so the timestamp it answers readies its caller on
+    /// the same thread. (Installs the process-wide spawner: nextest runs it
+    /// alone.)
+    #[tokio::test]
+    async fn a_locally_homed_pd_goroutine_is_a_local_goroutine() {
+        crate::go::set_spawner(crate::go::Spawner {
+            applies: || true,
+            spawn: |job| drop(tokio::spawn(job)),
+            spawn_local: |job| {
+                LOCAL_SPAWNS.fetch_add(1, Ordering::SeqCst);
+                drop(tokio::spawn(job));
+            },
+            gosched: || {},
+            sleep: |wait| Box::pin(tokio::time::sleep(wait)),
+        });
+        let handle = tokio::runtime::Handle::current();
+        let before = LOCAL_SPAWNS.load(Ordering::SeqCst);
+        let task = with_local_home(&handle, || spawn(async { 7 }));
+        assert_eq!(task.await.unwrap(), 7);
+        assert_eq!(LOCAL_SPAWNS.load(Ordering::SeqCst) - before, 1);
     }
 }

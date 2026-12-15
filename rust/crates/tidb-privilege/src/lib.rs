@@ -107,6 +107,48 @@ pub use user_privileges::{AuthPluginVerification, UserPrivileges};
 /// the shape a role is named by too, since a role IS an account.
 pub type Account = (String, String);
 
+/// A `(user, host)` an [`Account`]-keyed map is looked up by without building
+/// the key's two strings (Go looks its records up by the request's own
+/// strings). Hashes and compares exactly as the tuple key does.
+pub(crate) trait AccountRef {
+    fn parts(&self) -> (&str, &str);
+}
+
+impl AccountRef for Account {
+    fn parts(&self) -> (&str, &str) {
+        (&self.0, &self.1)
+    }
+}
+
+impl AccountRef for (&str, &str) {
+    fn parts(&self) -> (&str, &str) {
+        (self.0, self.1)
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn AccountRef + 'a> for Account {
+    fn borrow(&self) -> &(dyn AccountRef + 'a) {
+        self
+    }
+}
+
+impl std::hash::Hash for dyn AccountRef + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let (user, host) = self.parts();
+        // `(String, String)`'s derived hash: each field in order.
+        user.hash(state);
+        host.hash(state);
+    }
+}
+
+impl PartialEq for dyn AccountRef + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn AccountRef + '_ {}
+
 /// `mysql.DB` row key: `(user, host, database)`.
 type DbPrivKey = (String, String, String);
 /// `mysql.Tables_priv` row key: `(user, host, database, table)`.
@@ -847,5 +889,23 @@ mod tests {
         // the (now empty) role_edges on every check.
         assert!(!live.has_global_priv_with_roles("bridge", "%", &active_roles, tidb_mysql::SelectPriv));
         assert!(live.find_all_user_effective_roles(&bridge, &active_roles).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod account_ref_tests {
+    use super::{Account, AccountRef};
+
+    /// A borrowed `(user, host)` finds exactly the entries its owned tuple
+    /// key does: same hash, same equality.
+    #[test]
+    fn a_borrowed_account_finds_the_owned_key() {
+        let mut map: std::collections::HashMap<Account, u32> = std::collections::HashMap::new();
+        map.insert(("root".to_owned(), "%".to_owned()), 1);
+        map.insert(("u1".to_owned(), "localhost".to_owned()), 2);
+        assert_eq!(map.get(&("root", "%") as &dyn AccountRef), Some(&1));
+        assert_eq!(map.get(&("u1", "localhost") as &dyn AccountRef), Some(&2));
+        assert_eq!(map.get(&("u1", "%") as &dyn AccountRef), None);
+        assert_eq!(map.get(&("root%", "") as &dyn AccountRef), None);
     }
 }

@@ -2110,7 +2110,7 @@ pub struct StmtContextData {
     reorg: bool,
     current_db: Option<String>,
     current_user: Option<String>,
-    auth_plugin: String,
+    auth_plugin: std::borrow::Cow<'static, str>,
     connection_info: Option<Arc<tidb_variable::connection_info::ConnectionInfo>>,
     login_user: Option<String>,
     /// Go `tablelock.TableLockContext` of the session running the statement.
@@ -2420,7 +2420,7 @@ pub struct StmtContextData {
     /// Go `SessionVars.TxnCtx.IsExplicit`.
     txn_is_explicit: bool,
     /// Go `SessionVars.EnableRedactLog`.
-    enable_redact_log: String,
+    enable_redact_log: std::borrow::Cow<'static, str>,
     /// Go `StmtCtx.ForeignKeyTriggerCtx.HasFKCascades`: the statement's root
     /// executor cascades foreign keys.
     fk_cascades: Arc<std::sync::atomic::AtomicBool>,
@@ -2488,7 +2488,7 @@ pub struct StmtContextData {
     /// Go `SessionVars.Enable3StageMultiDistinctAgg`.
     enable_3_stage_multi_distinct_agg: bool,
     /// Go `SessionVars.TiFlashPreAggMode`.
-    tiflash_pre_agg_mode: String,
+    tiflash_pre_agg_mode: std::borrow::Cow<'static, str>,
     /// Go `SessionVars.IsPartialOrderedIndexForTopNEnabled`, resolved from
     /// `tidb_opt_partial_ordered_index_for_topn = COST` at statement start.
     partial_ordered_index_for_topn: bool,
@@ -2743,7 +2743,8 @@ pub struct StmtContextData {
     ddl_session_alias: String,
     /// Go `TraceInfo.TraceID`, captured when the DDL job is submitted.
     ddl_trace_id: Vec<u8>,
-    ddl_reorg_vars: DdlReorgVars,
+    /// `None` reads as the defaults: only a DDL statement captures them.
+    ddl_reorg_vars: Option<Box<DdlReorgVars>>,
     /// The implicit escape byte `LIKE` receives when the syntax omitted an
     /// `ESCAPE` clause. Go derives this from both `sql_mode` and
     /// `tidb_enable_no_backslash_escapes_in_like` while building expressions.
@@ -2884,7 +2885,7 @@ pub struct StmtContextData {
     /// Go `SessionVars.TrackAggregateMemoryUsage`.
     track_aggregate_memory_usage: bool,
     /// Go `SessionVars.SlowQueryFile` (`tidb_slow_query_file`).
-    slow_query_file: String,
+    slow_query_file: Arc<str>,
     /// Which `ResetContextOfStmt` arm built this context; see
     /// [`StatementClass`]. It is an INPUT to [`StmtContext::push_down_flags`],
     /// which is why it rides the context rather than being re-derived at the
@@ -3626,7 +3627,7 @@ context_configuration! {
         tiflash_fine_grained_shuffle_batch_size: u64,
         enable_parallel_hashagg_spill: bool,
         track_aggregate_memory_usage: bool,
-        slow_query_file: String,
+        slow_query_file: Arc<str>,
     ) -> Self {
         self.tiflash_fine_grained_shuffle_batch_size = tiflash_fine_grained_shuffle_batch_size;
         self.enable_parallel_hashagg_spill = enable_parallel_hashagg_spill;
@@ -3891,8 +3892,10 @@ context_configuration! {
 
     /// Sets Go `SessionVars.TiFlashPreAggMode` for this statement.
     #[must_use]
-    pub fn with_tiflash_pre_agg_mode(mut self, mode: impl Into<String>) -> Self {
-        self.tiflash_pre_agg_mode = mode.into();
+    pub fn with_tiflash_pre_agg_mode(mut self, mode: impl AsRef<str>) -> Self {
+        use tidb_vardef::tidb_vars::{AUTO_STR, FORCE_PRE_AGG_STR, FORCE_STREAMING_STR};
+        self.tiflash_pre_agg_mode =
+            static_or_owned(mode.as_ref(), &[FORCE_PRE_AGG_STR, FORCE_STREAMING_STR, AUTO_STR]);
         self
     }
 
@@ -4332,8 +4335,8 @@ context_configuration! {
     }
     /// Records Go `SessionVars.EnableRedactLog` for the statement.
     #[must_use]
-    pub fn with_enable_redact_log(mut self, enable_redact_log: String) -> Self {
-        self.enable_redact_log = enable_redact_log;
+    pub fn with_enable_redact_log(mut self, enable_redact_log: impl AsRef<str>) -> Self {
+        self.enable_redact_log = static_or_owned(enable_redact_log.as_ref(), &["ON", "OFF", "MARKER"]);
         self
     }
 
@@ -4409,7 +4412,10 @@ context_configuration! {
     #[must_use]
     pub fn with_connection_info(mut self, info: Option<Arc<tidb_variable::connection_info::ConnectionInfo>>, plugin: String) -> Self {
         self.connection_info = info;
-        self.auth_plugin = plugin;
+        self.auth_plugin = static_or_owned(
+            &plugin,
+            &["mysql_native_password", "caching_sha2_password", "tidb_sm3_password", "auth_socket", "tidb_auth_token", "authentication_ldap_sasl", "authentication_ldap_simple", ""],
+        );
         self
     }
 
@@ -4796,7 +4802,7 @@ impl StmtContext {
             reorg: false,
             current_db: None,
             current_user: None,
-            auth_plugin: String::new(),
+            auth_plugin: std::borrow::Cow::Borrowed(""),
             connection_info: None,
             active_roles: None,
             login_user: None,
@@ -4900,7 +4906,7 @@ impl StmtContext {
             in_transaction: false,
             txn_is_explicit: false,
             // Go `vardef.DefTiDBRedactLog`.
-            enable_redact_log: tidb_vardef::defaults::DEF_TIDB_REDACT_LOG.to_owned(),
+            enable_redact_log: std::borrow::Cow::Borrowed(tidb_vardef::defaults::DEF_TIDB_REDACT_LOG),
             fk_cascades: cells.fk_cascades,
             in_handle_foreign_key_trigger: cells.in_handle_foreign_key_trigger,
             updated_rows: cells.updated_rows,
@@ -4927,7 +4933,7 @@ impl StmtContext {
             enable_3_stage_distinct_agg: tidb_vardef::defaults::DEF_TIDB3_STAGE_DISTINCT_AGG,
             enable_3_stage_multi_distinct_agg:
                 tidb_vardef::defaults::DEF_TIDB3_STAGE_MULTI_DISTINCT_AGG,
-            tiflash_pre_agg_mode: tidb_vardef::defaults::DEF_TIFLASH_PRE_AGG_MODE.to_owned(),
+            tiflash_pre_agg_mode: std::borrow::Cow::Borrowed(tidb_vardef::defaults::DEF_TIFLASH_PRE_AGG_MODE),
             partial_ordered_index_for_topn: false,
             advanced_join_reorder: tidb_vardef::defaults::DEF_TIDB_OPT_ENABLE_ADVANCED_JOIN_REORDER,
             cartesian_join_order_threshold:
@@ -5014,7 +5020,7 @@ impl StmtContext {
             ddl_reorg_priority: 1,
             ddl_session_alias: String::new(),
             ddl_trace_id: Vec::new(),
-            ddl_reorg_vars: DdlReorgVars::default(),
+            ddl_reorg_vars: None,
             like_default_escape: b'\\',
             default_string_match_selectivity: 0.0,
             selectivity_factor: tidb_vardef::defaults::DEF_OPT_SELECTIVITY_FACTOR,
@@ -5075,7 +5081,7 @@ impl StmtContext {
             tiflash_fine_grained_shuffle_batch_size: tidb_vardef::defaults::DEF_TIFLASH_FINE_GRAINED_SHUFFLE_BATCH_SIZE as u64,
             enable_parallel_hashagg_spill: tidb_vardef::defaults::DEF_TIDB_ENABLE_PARALLEL_HASHAGG_SPILL,
             track_aggregate_memory_usage: tidb_vardef::defaults::DEF_TIDB_TRACK_AGGREGATE_MEMORY_USAGE,
-            slow_query_file: String::new(),
+            slow_query_file: empty_arc_str(),
             statement_class: StatementClass::Other,
             enable_stable_result_mode: false,
             ignore_inlist_plan_digest: tidb_vardef::defaults::DEF_TIDB_IGNORE_INLIST_PLAN_DIGEST,
@@ -5750,13 +5756,14 @@ impl StmtContext {
     /// reorganizing job's `ReorgMeta`.
     #[must_use]
     pub fn ddl_reorg_vars(&self) -> &DdlReorgVars {
-        &self.ddl_reorg_vars
+        static DEFAULT: std::sync::LazyLock<DdlReorgVars> = std::sync::LazyLock::new(DdlReorgVars::default);
+        self.ddl_reorg_vars.as_deref().unwrap_or(&DEFAULT)
     }
 
     /// Captures [`Self::ddl_reorg_vars`].
     #[must_use]
     pub fn with_ddl_reorg_vars(mut self, vars: DdlReorgVars) -> Self {
-        self.ddl_reorg_vars = vars;
+        self.ddl_reorg_vars = Some(Box::new(vars));
         self
     }
 
@@ -7821,13 +7828,19 @@ impl StmtContext {
     /// Transaction-provider scope, also used by coprocessor readers.
     #[must_use]
     pub fn read_replica_scope(&self) -> String {
-        self.read_replica_scope.clone().unwrap_or_else(|| {
-            if self.replica_read.is_closest_read() {
-                tidb_config::config_tree::config::get_txn_scope_from_config()
-            } else {
-                "global".into()
+        self.read_replica_scope_cow().into_owned()
+    }
+
+    /// [`Self::read_replica_scope`], borrowing the `global` scope.
+    #[must_use]
+    pub fn read_replica_scope_cow(&self) -> std::borrow::Cow<'static, str> {
+        match &self.read_replica_scope {
+            Some(scope) => std::borrow::Cow::Owned(scope.clone()),
+            None if self.replica_read.is_closest_read() => {
+                std::borrow::Cow::Owned(tidb_config::config_tree::config::get_txn_scope_from_config())
             }
-        })
+            None => std::borrow::Cow::Borrowed("global"),
+        }
     }
 
     /// Go StmtCtx.IsStaleness, distinct from a historical snapshot timestamp.
@@ -7862,7 +7875,7 @@ impl StmtContext {
     pub fn ru_details(&self) -> Option<Arc<tikv_client::RuDetails>> {
         self.statement_kv_context
             .as_ref()
-            .and_then(|context| context.get().ru_details)
+            .and_then(|context| context.with(|context| context.ru_details.clone()))
     }
 
     /// The statement's processed-keys budget; see [`KeysReadBudget`].
@@ -7879,22 +7892,24 @@ impl StmtContext {
 
     /// Go executor InitSnapshotWithSessCtx/newReplicaReadAdjuster for point readers.
     pub fn snapshot_read_options(&self, avg_row_bytes: f64) -> tidb_kv::SnapshotReadOptions {
-        let zone = tidb_config::config_tree::config::get_txn_scope_from_config();
         tidb_kv::SnapshotReadOptions {
             rpc_interceptor: self.rpc_interceptor(),
             is_staleness: self.is_staleness,
             rc_check_ts: self.rc_check_ts,
             weak_consistency: self.weak_consistency,
             replica_read: self.replica_read,
-            read_replica_scope: self.read_replica_scope(),
+            read_replica_scope: self.read_replica_scope_cow(),
             read_timeout_ms: self.coprocessor_read_policy.read_timeout_ms,
-            resource_group_name: Some(self.resource_group_name().to_owned()),
+            resource_group_name: Some(match self.resource_group_name() {
+                "default" => std::borrow::Cow::Borrowed("default"),
+                name => std::borrow::Cow::Owned(name.to_owned()),
+            }),
             busy_threshold_ns: self.coprocessor_read_policy.busy_threshold_ns,
             adaptive: (self.replica_read == ReplicaReadType::ClosestAdaptive).then(|| {
                 (
                     avg_row_bytes,
                     self.coprocessor_read_policy.closest_read_threshold,
-                    zone,
+                    tidb_config::config_tree::config::get_txn_scope_from_config(),
                 )
             }),
             kv_context: self.statement_kv_context.clone(),
@@ -8478,6 +8493,12 @@ impl StmtContext {
     #[must_use]
     pub fn txn_store(&self) -> Option<Box<dyn tidb_kv::storage::TableStorage>> {
         self.txn_store.clone()
+    }
+
+    /// [`Self::txn_store`] borrowed, for a caller that only reads through it.
+    #[must_use]
+    pub fn txn_store_ref(&self) -> Option<&dyn tidb_kv::storage::TableStorage> {
+        self.txn_store.as_deref()
     }
 
     /// Go `executorBuilder.getSnapshot` outside `inSelectLockStmt` (and the
@@ -9139,7 +9160,7 @@ impl Columns for StmtContext {
     }
 
     fn tidb_redact_log(&self) -> String {
-        self.enable_redact_log.clone()
+        self.enable_redact_log.to_string()
     }
 
     fn tidb_redact_log_ref(&self) -> std::borrow::Cow<'_, str> {
@@ -9321,7 +9342,7 @@ impl Columns for StmtContext {
             return Some(Datum::Int(i64::from(self.track_aggregate_memory_usage)));
         }
         if name.eq_ignore_ascii_case(tidb_vardef::tidb_vars::TIDB_SLOW_QUERY_FILE) {
-            return Some(Datum::Bytes(self.slow_query_file.clone().into_bytes()));
+            return Some(Datum::Bytes(self.slow_query_file.as_bytes().to_vec()));
         }
         if matches!(scope, Some(tidb_ast::SysVarScope::Global)) {
             return self
@@ -9460,6 +9481,22 @@ fn sequence_error(error: tidb_terror::TerrorError) -> tidb_exprctx::EvalError {
 
 #[cfg(test)]
 mod tests {
+    /// A statement that captures no DDL settings reads Go's defaults; one
+    /// that captures them reads its own. The session strings the statement
+    /// keeps read back as set.
+    #[test]
+    fn statement_settings_read_back_as_captured() {
+        let context = super::StmtContext::default();
+        assert!(*context.ddl_reorg_vars() == tidb_variable::session_vars::DdlReorgVars::default());
+        let vars = tidb_variable::session_vars::DdlReorgVars { worker_count: 9, ..Default::default() };
+        let context = context.with_ddl_reorg_vars(vars).with_enable_redact_log("MARKER").with_tiflash_pre_agg_mode("auto");
+        assert_eq!(context.ddl_reorg_vars().worker_count, 9);
+        assert_eq!(context.enable_redact_log(), "MARKER");
+        assert_eq!(context.tiflash_pre_agg_mode(), "auto");
+        let context = context.with_enable_redact_log(String::from("unknown")).with_tiflash_pre_agg_mode("x");
+        assert_eq!((context.enable_redact_log(), context.tiflash_pre_agg_mode()), ("unknown", "x"));
+    }
+
     /// Go `ResetContextOfStmt`'s `NewRuntimeStatsColl(sc.RuntimeStatsColl)`:
     /// a statement takes the previous collection back, cleared, even while
     /// a process-list row still holds it; the statement's later contexts
@@ -10224,4 +10261,27 @@ const fn priority_code(priority: tidb_ast::StatementPriority) -> u8 {
         tidb_ast::StatementPriority::High => 2,
         tidb_ast::StatementPriority::Delayed => 3,
     }
+}
+
+/// A session string the statement keeps: one of the variable's own spellings
+/// is borrowed, anything else copied.
+fn static_or_owned(value: &str, statics: &[&'static str]) -> std::borrow::Cow<'static, str> {
+    statics
+        .iter()
+        .find(|known| **known == value)
+        .map_or_else(|| std::borrow::Cow::Owned(value.to_owned()), |known| std::borrow::Cow::Borrowed(*known))
+}
+
+/// The empty shared string, reused rather than allocated per statement.
+fn empty_arc_str() -> Arc<str> {
+    static EMPTY: std::sync::LazyLock<Arc<str>> = std::sync::LazyLock::new(|| Arc::from(""));
+    Arc::clone(&EMPTY)
+}
+
+/// The `default` resource group's name, shared rather than allocated per
+/// statement.
+#[must_use]
+pub fn default_resource_group_name() -> Arc<str> {
+    static DEFAULT: std::sync::LazyLock<Arc<str>> = std::sync::LazyLock::new(|| Arc::from("default"));
+    Arc::clone(&DEFAULT)
 }

@@ -950,6 +950,34 @@ fn check_mb4_value_in_utf8_is_typed_once_per_global_publication() {
     assert!(vars.check_mb4_value_in_utf8());
 }
 
+/// Go's typed plan-cache memory globals (`vardef.PreparedPlanCacheMemoryGuardRatio`,
+/// the memory-monitor switch) follow each GLOBAL publication.
+#[test]
+fn plan_cache_memory_globals_are_typed_once_per_global_publication() {
+    let mut vars = mock_session_vars();
+    assert!(vars.prepared_plan_cache_memory_monitor());
+    assert_eq!(
+        vars.prepared_plan_cache_memory_guard_ratio(),
+        tidb_vardef::defaults::DEF_TIDB_PREP_PLAN_CACHE_MEMORY_GUARD_RATIO
+    );
+    vars.set_global("tidb_enable_prepared_plan_cache_memory_monitor", "OFF".to_owned()).unwrap();
+    vars.set_global("tidb_prepared_plan_cache_memory_guard_ratio", "0.5".to_owned()).unwrap();
+    assert!(!vars.prepared_plan_cache_memory_monitor());
+    assert_eq!(vars.prepared_plan_cache_memory_guard_ratio(), 0.5);
+}
+
+/// `tidb_session_plan_cache_size` is parsed once per variable generation and
+/// a `SET` takes effect at the next statement.
+#[test]
+fn session_plan_cache_capacity_follows_set() {
+    let mut session = Session::new();
+    assert_eq!(session.session_plan_cache_capacity(), 100);
+    session.run("SET SESSION tidb_session_plan_cache_size = 7");
+    assert_eq!(session.session_plan_cache_capacity(), 7);
+    session.run("SET SESSION tidb_session_plan_cache_size = 9");
+    assert_eq!(session.session_plan_cache_capacity(), 9);
+}
+
 /// `SessionVars` over a fresh domain's GLOBAL tier (Go's
 /// `GlobalVarsAccessor`, with its scope checks and SetGlobal hooks), as a
 /// session installs it.

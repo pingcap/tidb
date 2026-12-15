@@ -280,7 +280,7 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
         let mut statement = statement.clone();
         let on = |name: &str| {
             self.session_vars()
-                .get_system(name)
+                .system_value(name)
                 .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value))
         };
         // Go `buildAnalyze`: "auto " when the session is `InRestrictedSQL`.
@@ -297,7 +297,7 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
         statement.analyze_snapshot = on(tidb_vardef::tidb_vars::TIDB_ENABLE_ANALYZE_SNAPSHOT);
         statement.scan_concurrency = self
             .session_vars()
-            .get_system(analyze_scan_concurrency_variable(statement.auto_analyze))
+            .system_value(analyze_scan_concurrency_variable(statement.auto_analyze))
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(tidb_vardef::defaults::DEF_ANALYZE_DIST_SQL_SCAN_CONCURRENCY);
@@ -305,13 +305,13 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
         // Go `getBuildStatsConcurrency`: the session or global value.
         statement.build_stats_concurrency = self
             .session_vars()
-            .get_system(tidb_vardef::tidb_vars::TIDB_BUILD_STATS_CONCURRENCY)
+            .system_value(tidb_vardef::tidb_vars::TIDB_BUILD_STATS_CONCURRENCY)
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(tidb_vardef::defaults::DEF_BUILD_STATS_CONCURRENCY as usize);
         statement.analyze_partition_concurrency = self
             .session_vars()
-            .get_system(tidb_vardef::tidb_vars::TIDB_ANALYZE_PARTITION_CONCURRENCY)
+            .system_value(tidb_vardef::tidb_vars::TIDB_ANALYZE_PARTITION_CONCURRENCY)
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(tidb_vardef::defaults::DEF_TIDB_ANALYZE_PARTITION_CONCURRENCY as usize);
@@ -319,7 +319,7 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
         // workers fan out.
         statement.sampling_stats_concurrency = self
             .session_vars()
-            .get_system(tidb_vardef::tidb_vars::TIDB_BUILD_SAMPLING_STATS_CONCURRENCY)
+            .system_value(tidb_vardef::tidb_vars::TIDB_BUILD_SAMPLING_STATS_CONCURRENCY)
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(tidb_vardef::defaults::DEF_BUILD_SAMPLING_STATS_CONCURRENCY as usize);

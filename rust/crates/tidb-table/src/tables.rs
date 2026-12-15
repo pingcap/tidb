@@ -2617,7 +2617,7 @@ impl TableCommon {
     /// before a clustered one does, and the `1467` it reports is the
     /// allocator's own rule rather than a second bound.
     pub fn handle_of_row(
-        &mut self,
+        &self,
         row: &[Datum],
         zone: &SessionTimeZone,
         reserve_auto_id: u64,
@@ -3268,7 +3268,7 @@ impl TableCommon {
     /// `getDuplicateError`): the key's values, a prefix column cut to its
     /// prefix.
     pub fn row_conflicts(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         row: &[Datum],
         ctx: &dyn tidb_exprctx::Columns,
@@ -3280,7 +3280,7 @@ impl TableCommon {
     /// (`getKeysNeedCheckOneRow`); its candidate handle key also includes an
     /// explicitly supplied heap ID.
     pub fn row_conflicts_with_row_id(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         row: &[Datum],
         row_id: Option<i64>,
@@ -3290,7 +3290,7 @@ impl TableCommon {
     }
 
     fn row_conflicts_reported_as(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         row: &[Datum],
         row_id: Option<i64>,
@@ -3395,7 +3395,7 @@ impl TableCommon {
     /// of its handle (a clustered handle, or an explicitly supplied heap ID)
     /// and the key of every distinct unique-index entry it would file.
     fn insert_check_keys(
-        &mut self,
+        &self,
         row: &[Datum],
         row_id: Option<i64>,
         ctx: &dyn tidb_exprctx::Columns,
@@ -3440,7 +3440,7 @@ impl TableCommon {
     /// unique keys, filling the snapshot cache the rows' own duplicate
     /// checks then read. Returns the entries found.
     pub fn prefetch_unique_indices(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         rows: &[(&[Datum], Option<i64>)],
         ctx: &dyn tidb_exprctx::Columns,
@@ -3466,7 +3466,7 @@ impl TableCommon {
     /// unique keys point at, which an ON DUPLICATE KEY UPDATE or a REPLACE
     /// reads next.
     pub fn prefetch_conflicted_old_rows(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         rows: &[(&[Datum], Option<i64>)],
         values: &std::collections::HashMap<Key, Vec<u8>>,
@@ -3521,7 +3521,7 @@ impl TableCommon {
     /// staged key from an earlier statement is included by `batch_get`, so an
     /// explicit transaction falls back rather than hiding a duplicate.
     pub fn all_clustered_insert_keys_absent(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         rows: &[Vec<Datum>],
         ctx: &dyn tidb_exprctx::Columns,
@@ -4065,7 +4065,7 @@ impl TableCommon {
     /// mark; distinct secondary entries use the same policy. Each deferred
     /// key retains its own absence check and duplicate diagnostic.
     pub fn insert_row_with_row_id_checked(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         row: &[Datum],
         row_id: Option<i64>,
@@ -4097,10 +4097,10 @@ impl TableCommon {
     /// to this table's store when the statement is part of a transaction
     /// (see [`tidb_kv::storage::TableStorage::attach_txn_staging`]).
     fn with_txn_staging<T>(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         ctx: &dyn tidb_tblctx::MutateContext,
-        write: impl FnOnce(&mut Self, &mut dyn TableStorage) -> Result<T, KvTableError>,
+        write: impl FnOnce(&Self, &mut dyn TableStorage) -> Result<T, KvTableError>,
     ) -> Result<T, KvTableError> {
         // Go `addTemporaryTable` + `checkTempTableSize` before the write, and
         // `defer handleTempTableSize(tmpTable, txn.Size(), txn)` after it.
@@ -4154,7 +4154,7 @@ impl TableCommon {
     /// The batch proof helper refuses secondary-index tables; their ordinary
     /// insert path chooses record and index duplicate checking together.
     pub fn insert_row_with_row_id_checked_without_primary_duplicate_check(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         row: &[Datum],
         row_id: Option<i64>,
@@ -4233,7 +4233,7 @@ impl TableCommon {
     /// memBuffer.Cleanup(sh)`, and `memBuffer.Release(sh)` once the record and
     /// its indexes are written (and, with the mutation checker on, checked).
     fn insert_row_in(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         row: &[Datum],
         row_id: Option<i64>,
@@ -4265,7 +4265,7 @@ impl TableCommon {
     }
 
     fn add_record_staged(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         row: &[Datum],
         row_id: Option<i64>,
@@ -4484,7 +4484,7 @@ impl TableCommon {
 
     /// The row stored under `handle`, decoded, or `None` when absent.
     pub fn read_row(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         handle: &TableHandle,
         context: &RowDecodeContext,
@@ -4521,7 +4521,7 @@ impl TableCommon {
     /// second point read. The statement owns decoding, transaction policy,
     /// staged writes and table statistics, as Go's table mutation context does.
     pub fn update_row_with_old_context(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         handle: &TableHandle,
         old_row: Option<&[Datum]>,
@@ -4534,7 +4534,7 @@ impl TableCommon {
 
     /// Go `UpdateRecord`'s staging, as [`Self::insert_row_in`]'s.
     fn update_row_in(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         handle: &TableHandle,
         old_row: Option<&[Datum]>,
@@ -4551,7 +4551,7 @@ impl TableCommon {
     }
 
     fn update_record_staged(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         handle: &TableHandle,
         old_row: Option<&[Datum]>,
@@ -4871,7 +4871,7 @@ impl TableCommon {
     }
 
     fn delete_row_in(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         handle: &TableHandle,
         ctx: &dyn tidb_tblctx::MutateContext,
@@ -4886,7 +4886,7 @@ impl TableCommon {
     }
 
     fn delete_row_staged(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         handle: &TableHandle,
         ctx: &dyn tidb_tblctx::MutateContext,
@@ -4928,7 +4928,7 @@ impl TableCommon {
     /// derives its record key and index entries from the retained input row;
     /// no second storage read is needed.
     pub fn delete_row_with_old_context(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         handle: &TableHandle,
         old_row: &[Datum],
@@ -4939,7 +4939,7 @@ impl TableCommon {
     }
 
     fn delete_old_row_in(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         handle: &TableHandle,
         old_row: &[Datum],
@@ -4955,7 +4955,7 @@ impl TableCommon {
     }
 
     fn delete_old_row_staged(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         handle: &TableHandle,
         old_row: &[Datum],

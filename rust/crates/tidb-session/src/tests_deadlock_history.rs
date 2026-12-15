@@ -71,7 +71,7 @@ impl StmtExecLazyInfo for LazyInfo {
 
 fn add_statement_summary(digest: &str, normalized_sql: &str) {
     let mut stmt_ctx = StmtSummaryStmtCtx::new();
-    stmt_ctx.stmt_type = "Select".to_owned();
+    stmt_ctx.stmt_type = "Select".into();
     STMT_SUMMARY_BY_DIGEST_MAP.add_statement(&StmtExecInfo {
         schema_name: "test".to_owned().into(),
         charset: "utf8mb4".to_owned().into(),

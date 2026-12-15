@@ -556,7 +556,7 @@ impl<S: PdClient> TikvTxn<S> {
             }]);
         }
         snapshot.set_snapshot_read_timeout(Duration::from_millis(options.read_timeout_ms));
-        snapshot.set_snapshot_resource_group_name(options.resource_group_name.clone());
+        snapshot.set_snapshot_resource_group_name(options.resource_group_name.as_deref().map(str::to_owned));
         snapshot.set_load_based_replica_read_threshold(Duration::from_nanos(
             options.busy_threshold_ns.max(0) as u64,
         ));

@@ -44,7 +44,7 @@ impl CteScope {
         } else if let Some(cte) = node.downcast_mut::<tidb_ast::Cte>() {
             self.offsets.push(self.visible.len());
             if self.recursive.last().copied().unwrap_or(false) {
-                self.visible.push(go_to_lower(cte.name.clone()));
+                self.visible.push(go_to_lower(&cte.name));
             }
         }
     }
@@ -59,14 +59,14 @@ impl CteScope {
         } else if let Some(cte) = node.downcast_mut::<tidb_ast::Cte>() {
             self.visible
                 .truncate(self.offsets.pop().expect("CTE scope entered"));
-            self.visible.push(go_to_lower(cte.name.clone()));
+            self.visible.push(go_to_lower(&cte.name));
         }
     }
 
     /// Whether `path` is an unqualified name of a CTE visible here.
     #[must_use]
     pub fn contains(&self, path: &[String]) -> bool {
-        matches!(path, [name] if self.visible.contains(&go_to_lower(name.clone())))
+        matches!(path, [name] if self.visible.contains(&go_to_lower(&name)))
     }
 }
 
@@ -235,7 +235,7 @@ fn pin_prepared_multi_delete_targets(stmt: &mut tidb_ast::Stmt, stmt_db: &str) {
     let ctes: Vec<String> = delete
         .with
         .as_ref()
-        .map(|with| with.ctes.iter().map(|cte| go_to_lower(cte.name.clone())).collect())
+        .map(|with| with.ctes.iter().map(|cte| go_to_lower(&cte.name)).collect())
         .unwrap_or_default();
     let tidb_ast::DeleteKind::Multi { targets, from, .. } = &mut delete.kind else {
         return;
@@ -246,13 +246,13 @@ fn pin_prepared_multi_delete_targets(stmt: &mut tidb_ast::Stmt, stmt_db: &str) {
     let mut updatable = std::collections::BTreeMap::new();
     let mut by_key = std::collections::BTreeMap::new();
     let from = tidb_ast::JoinNode::Join(Box::new((**from).clone()));
-    collect_delete_table_names(&from, &go_to_lower(stmt_db.to_owned()), &ctes, &mut updatable, &mut by_key);
+    collect_delete_table_names(&from, &go_to_lower(&stmt_db), &ctes, &mut updatable, &mut by_key);
     for target in targets.iter_mut() {
         // Go `resolveMultiDeleteTarget`: a bare name the FROM provides (an
         // alias, a CTE) matches first; any other falls back to the default
         // database.
         if let [name] = target.as_slice() {
-            if !updatable.contains_key(&go_to_lower(name.clone())) {
+            if !updatable.contains_key(&go_to_lower(&name)) {
                 target.insert(0, stmt_db.to_owned());
             }
         }
@@ -373,8 +373,8 @@ impl Preprocessor<'_> {
 
     fn collect_table_name(&mut self, name: &[String]) {
         let (schema, table) = match name {
-            [table] => (String::new(), table.clone()),
-            [schema, table] => (schema.clone(), table.clone()),
+            [table] => ("", table.as_str()),
+            [schema, table] => (schema.as_str(), table.as_str()),
             _ => return,
         };
         self.result
@@ -478,7 +478,7 @@ impl Preprocessor<'_> {
 /// Go `checkCommitTSWrite`: the explicit write targets of INSERT and UPDATE
 /// may not name `_tidb_commit_ts`.
 fn check_commit_ts_write(columns: &[&str], assignments: &[tidb_ast::Assignment]) -> Result<(), PlanError> {
-    let is_commit_ts = |name: &str| go_to_lower(name.to_owned()) == crate::plan_builder::EXTRA_COMMIT_TS_NAME;
+    let is_commit_ts = |name: &str| tidb_hack::go_to_lower_cow(name) == crate::plan_builder::EXTRA_COMMIT_TS_NAME;
     if columns.iter().any(|column| is_commit_ts(column))
         || assignments.iter().any(|assign| assign.col.last().is_some_and(|name| is_commit_ts(name)))
     {
@@ -564,12 +564,12 @@ impl Visitor for Preprocessor<'_> {
             match expr {
                 // Go `*ast.VariableExpr`.
                 tidb_ast::Expr::Assign { name, .. } => {
-                    let name = go_to_lower(name.clone());
+                    let name = go_to_lower(&name);
                     self.result.readonly_user_vars.remove(&name);
                     self.vars_mutable.insert(name);
                 }
                 tidb_ast::Expr::UserVar(name) if self.stmt_tp == StmtType::Select => {
-                    let name = go_to_lower(name.clone());
+                    let name = go_to_lower(&name);
                     if !self.vars_mutable.contains(&name) {
                         self.result.readonly_user_vars.insert(name);
                     }
@@ -609,7 +609,7 @@ impl Visitor for Preprocessor<'_> {
         {
             // Go `Leave`'s `*ast.FuncCallExpr` arm: NAME_CONST's arguments are
             // constants.
-            if go_to_lower(name.clone()) == "name_const" {
+            if go_to_lower(&name) == "name_const" {
                 if let Err(error) = check_name_const_args(args) {
                     self.err = Some(PlanError::eval(error));
                 }
@@ -641,7 +641,7 @@ impl Preprocessor<'_> {
         }
         let db = path_schema(path, self.ctx.current_db());
         if let Some(name) = self.ctx.latest_read_only_schema(&db) {
-            if !self.ctx.can_write_read_only_schema(&go_to_lower(name.clone())) {
+            if !self.ctx.can_write_read_only_schema(&go_to_lower(&name)) {
                 self.err = Some(PlanError::from(
                     tidb_dbterror::ERR_SCHEMA_IN_READ_ONLY_MODE.gen_with_stack_by_args(&[name.into()]),
                 ));
@@ -683,9 +683,9 @@ impl Preprocessor<'_> {
         let mut names = Vec::new();
         for assignment in &update.assignments {
             let (schema, table, column) = match assignment.col.as_slice() {
-                [schema, table, column] => (go_to_lower(schema.clone()), go_to_lower(table.clone()), go_to_lower(column.clone())),
-                [table, column] => (String::new(), go_to_lower(table.clone()), go_to_lower(column.clone())),
-                [column] => (String::new(), String::new(), go_to_lower(column.clone())),
+                [schema, table, column] => (go_to_lower(&schema), go_to_lower(&table), go_to_lower(&column)),
+                [table, column] => (String::new(), go_to_lower(&table), go_to_lower(&column)),
+                [column] => (String::new(), String::new(), go_to_lower(&column)),
                 _ => continue,
             };
             if !schema.is_empty() {
@@ -704,7 +704,7 @@ impl Preprocessor<'_> {
                 if !update_assignment_targets_table(info, &column) {
                     return false;
                 }
-                table.is_empty() || table == go_to_lower(visible.to_owned())
+                table.is_empty() || table == go_to_lower(&visible)
             }));
         }
         names
@@ -731,8 +731,8 @@ impl Preprocessor<'_> {
         let mut names = Vec::new();
         for target in targets {
             let (schema, name) = match target.as_slice() {
-                [schema, name] => (go_to_lower(schema.clone()), go_to_lower(name.clone())),
-                [name] => (String::new(), go_to_lower(name.clone())),
+                [schema, name] => (go_to_lower(&schema), go_to_lower(&name)),
+                [name] => (String::new(), go_to_lower(&name)),
                 _ => continue,
             };
             let mut key = name.clone();
@@ -757,8 +757,11 @@ impl Preprocessor<'_> {
     /// Go `extractSchema` (bf712cf67f6): the databases `node` writes.
     fn extract_schema(&mut self, node: &dyn Any) -> Vec<String> {
         use tidb_ast::DdlStmt;
-        let current_db = self.ctx.current_db().to_owned();
-        let schema = |path: &[String]| path_schema(path, &current_db);
+        // Borrowed through the context reference, not copied per node: the
+        // walk leaves every node of the statement through here.
+        let ctx = self.ctx;
+        let current_db = ctx.current_db();
+        let schema = |path: &[String]| path_schema(path, current_db);
         if let Some(ddl) = node.downcast_ref::<DdlStmt>() {
             return match ddl {
                 DdlStmt::CreateTable(create) => vec![schema(&create.name)],
@@ -778,7 +781,7 @@ impl Preprocessor<'_> {
                     .flat_map(|(old, new)| [schema(old), schema(new)])
                     .collect(),
                 DdlStmt::AlterDatabase { name, options } => {
-                    let db = name.clone().unwrap_or_else(|| current_db.clone());
+                    let db = name.clone().unwrap_or_else(|| current_db.to_owned());
                     // Changing READ ONLY itself stays allowed, so a
                     // read-only database can be switched back.
                     options
@@ -842,13 +845,12 @@ impl Preprocessor<'_> {
         if let Some(delete) = node.downcast_ref::<tidb_ast::DeleteStmt>() {
             return match &delete.kind {
                 tidb_ast::DeleteKind::Multi { targets, from, .. } => {
-                    let (targets, from) = (targets.clone(), (**from).clone());
                     let ctes: Vec<String> = delete
                         .with
                         .as_ref()
-                        .map(|with| with.ctes.iter().map(|cte| go_to_lower(cte.name.clone())).collect())
+                        .map(|with| with.ctes.iter().map(|cte| go_to_lower(&cte.name)).collect())
                         .unwrap_or_default();
-                    self.extract_multi_delete_schemas(&targets, &from, &ctes)
+                    self.extract_multi_delete_schemas(targets, from, &ctes)
                 }
                 tidb_ast::DeleteKind::Single(table) => {
                     let path = table.name.clone();
@@ -858,8 +860,7 @@ impl Preprocessor<'_> {
             };
         }
         if let Some(update) = node.downcast_ref::<tidb_ast::UpdateStmt>() {
-            let update = update.clone();
-            return self.extract_update_schemas(&update);
+            return self.extract_update_schemas(update);
         }
         if let Some(select) = node.downcast_ref::<tidb_ast::SelectStmt>() {
             let Some(lock) = select.lock.as_ref() else {
@@ -904,7 +905,7 @@ impl Preprocessor<'_> {
                     let source = match name.as_slice() {
                         [single] => tables
                             .iter()
-                            .find(|(_, alias)| go_to_lower(alias.clone()) == go_to_lower(single.clone()))
+                            .find(|(_, alias)| go_to_lower(&alias) == go_to_lower(&single))
                             .map(|(path, _)| path.clone()),
                         _ => None,
                     };
@@ -939,7 +940,7 @@ impl Preprocessor<'_> {
         if self.err.is_some() {
             return;
         }
-        if self.ctx.read_only_schema(&db).is_some() && !self.ctx.can_write_read_only_schema(&go_to_lower(db.clone())) {
+        if self.ctx.read_only_schema(&db).is_some() && !self.ctx.can_write_read_only_schema(&go_to_lower(&db)) {
             self.err = Some(PlanError::from(
                 tidb_dbterror::ERR_SCHEMA_IN_READ_ONLY_MODE.gen_with_stack_by_args(&[db.into()]),
             ));
@@ -1019,12 +1020,12 @@ fn collect_delete_table_names(
             // Go's preprocessor has filled every base table's schema; a CTE
             // reference keeps its bare name and is not updatable
             // (`canUpdate && s.Schema.L != ""`).
-            let cte = matches!(table.name.as_slice(), [name] if ctes.contains(&go_to_lower(name.clone())));
+            let cte = matches!(table.name.as_slice(), [name] if ctes.contains(&go_to_lower(&name)));
             let name = match (&table.alias, table.name.as_slice()) {
-                (Some(alias), _) => go_to_lower(alias.clone()),
-                (None, [schema, name]) => format!("{}.{}", go_to_lower(schema.clone()), go_to_lower(name.clone())),
-                (None, [name]) if cte => go_to_lower(name.clone()),
-                (None, [name]) => format!("{current_db}.{}", go_to_lower(name.clone())),
+                (Some(alias), _) => go_to_lower(&alias),
+                (None, [schema, name]) => format!("{}.{}", go_to_lower(&schema), go_to_lower(&name)),
+                (None, [name]) if cte => go_to_lower(&name),
+                (None, [name]) => format!("{current_db}.{}", go_to_lower(&name)),
                 (None, _) => return,
             };
             by_key.insert(name.clone(), table.name.clone());
@@ -1032,7 +1033,7 @@ fn collect_delete_table_names(
         }
         tidb_ast::JoinNode::Derived { alias, .. } => {
             if let Some(alias) = alias {
-                updatable.insert(go_to_lower(alias.clone()), false);
+                updatable.insert(go_to_lower(&alias), false);
             }
         }
     }

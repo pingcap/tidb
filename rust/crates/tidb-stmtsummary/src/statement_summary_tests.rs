@@ -97,7 +97,7 @@ fn start_time(hour: u32, minute: u32, second: u32) -> DateTime<Utc> {
 /// Go `generateAnyExecInfo`.
 pub(crate) fn generate_any_exec_info() -> StmtExecInfo<'static> {
     let sc = StmtSummaryStmtCtx {
-        stmt_type: "Select".to_owned(),
+        stmt_type: "Select".into(),
         tables: vec![
             TableEntry {
                 db: "db1".to_owned(),
@@ -340,7 +340,7 @@ fn test_add_statement() {
     ss_map.set_begin_time_for_cur_interval(now + 60);
 
     let sc = Arc::new(StmtSummaryStmtCtx {
-        stmt_type: "Select".to_owned(),
+        stmt_type: "Select".into(),
         tables: vec![
             TableEntry {
                 db: "db1".to_owned(),
@@ -478,7 +478,7 @@ fn test_add_statement() {
         history.push_back(Arc::new(Mutex::new(element.clone())));
         StmtSummaryByDigest {
             schema_name: String::from(info.schema_name.clone()),
-            stmt_type: info.stmt_ctx.stmt_type.clone(),
+            stmt_type: info.stmt_ctx.stmt_type.to_string(),
             digest: String::from(info.digest.clone()),
             normalized_sql: String::from(info.normalized_sql.clone()),
             plan_digest: String::from(info.plan_digest.clone()),

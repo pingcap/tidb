@@ -97,6 +97,65 @@ pub struct FieldName {
     pub redundant: bool,
 }
 
+/// Go `ExecStmt.OutputNames` as a result set and the session keep them: the
+/// plan's own names, shared rather than copied per execution (Go's
+/// `types.FieldName` slices are shared the same way).
+#[derive(Clone, Debug, Default)]
+pub struct OutputNames(Option<std::sync::Arc<Vec<FieldName>>>);
+
+impl OutputNames {
+    /// The names a plan holds.
+    #[must_use]
+    pub fn shared(names: std::sync::Arc<Vec<FieldName>>) -> Self {
+        Self(Some(names))
+    }
+
+    /// Names built for one result set, not borrowed from a plan.
+    #[must_use]
+    pub fn from_metadata(names: Vec<FieldNameMetadata>) -> Self {
+        if names.is_empty() {
+            return Self(None);
+        }
+        Self(Some(std::sync::Arc::new(
+            names
+                .into_iter()
+                .map(|names| FieldName {
+                    names,
+                    ..FieldName::default()
+                })
+                .collect(),
+        )))
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.as_ref().map_or(0, |names| names.len())
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Each name's spellings, in column order.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &FieldNameMetadata> + Clone {
+        self.0.as_deref().map_or(&[][..], Vec::as_slice).iter().map(|name| &name.names)
+    }
+
+    #[must_use]
+    pub fn to_vec(&self) -> Vec<FieldNameMetadata> {
+        self.iter().cloned().collect()
+    }
+}
+
+impl std::ops::Index<usize> for OutputNames {
+    type Output = FieldNameMetadata;
+
+    fn index(&self, index: usize) -> &FieldNameMetadata {
+        &self.0.as_ref().expect("output name index out of range")[index].names
+    }
+}
+
 impl FieldName {
     /// Go `FieldName.MemoryUsage` (`types/field_name.go:62`): the five name
     /// spellings plus the three flag bytes.

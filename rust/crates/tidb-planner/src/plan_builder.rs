@@ -1004,7 +1004,7 @@ pub(crate) fn update_commit_ts_refs(update: &tidb_ast::UpdateStmt) -> BTreeSet<S
         let mut value = assignment.value.clone();
         aggregation::visit_exprs(&mut value, &mut |node| {
             if let Expr::Column(path) = node {
-                if path.last().is_some_and(|name| tidb_hack::go_to_lower(name.clone()) == EXTRA_COMMIT_TS_NAME) {
+                if path.last().is_some_and(|name| tidb_hack::go_to_lower(&name) == EXTRA_COMMIT_TS_NAME) {
                     let table = if path.len() >= 2 { tidb_hack::go_to_lower(path[path.len() - 2].clone()) } else { String::new() };
                     refs.insert(table);
                 }

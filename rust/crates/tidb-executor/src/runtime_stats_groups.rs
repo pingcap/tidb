@@ -17,14 +17,15 @@ use tidb_executor_internal_exec::Executor;
 
 /// Go `executor.runtimeStatsWithSnapshot`: a point reader's snapshot RPCs.
 pub(crate) struct RuntimeStatsWithSnapshot {
-    snapshot: Option<tikv_client::SnapshotRuntimeStats>,
+    /// Go's embedded `*SnapshotRuntimeStats`: the reader's own collector,
+    /// shared rather than copied; `merge` into an empty one and
+    /// `clone_box` copy it, as Go's `Clone` does.
+    snapshot: Option<std::sync::Arc<tikv_client::SnapshotRuntimeStats>>,
 }
 
 impl RuntimeStatsWithSnapshot {
-    pub(crate) fn new(snapshot: &tikv_client::SnapshotRuntimeStats) -> Self {
-        Self {
-            snapshot: Some(snapshot.clone()),
-        }
+    pub(crate) fn new(snapshot: std::sync::Arc<tikv_client::SnapshotRuntimeStats>) -> Self {
+        Self { snapshot: Some(snapshot) }
     }
 }
 
@@ -41,14 +42,16 @@ impl RuntimeStats for RuntimeStatsWithSnapshot {
             return;
         };
         match &self.snapshot {
+            // One shared collector registered twice holds the counts once.
+            Some(mine) if std::sync::Arc::ptr_eq(mine, theirs) => {}
             Some(mine) => mine.merge(theirs),
-            None => self.snapshot = Some(theirs.clone()),
+            None => self.snapshot = Some(std::sync::Arc::new((**theirs).clone())),
         }
     }
 
     fn clone_box(&self) -> Box<dyn RuntimeStats> {
         Box::new(Self {
-            snapshot: self.snapshot.clone(),
+            snapshot: self.snapshot.as_ref().map(|snapshot| std::sync::Arc::new((**snapshot).clone())),
         })
     }
 
@@ -124,12 +127,14 @@ impl RuntimeStats for ApplyJoinRuntimeStats {
 /// An executor whose `Close` registers a stats group on its plan in the
 /// statement's `RuntimeStatsColl`, as Go's `PointGetExecutor.Close` /
 /// `BatchPointGetExec.Close` do with their snapshot stats.
-pub(crate) struct RegisterStatsOnClose {
+pub(crate) struct RegisterStatsOnClose<F> {
     child: Box<dyn Executor>,
-    register: Option<Box<dyn FnOnce() + Send>>,
+    /// The collection, the plan id, and the stats to build at close; held
+    /// unboxed, so wrapping an executor allocates only the wrapper.
+    register: Option<(std::sync::Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>, i64, F)>,
 }
 
-impl RegisterStatsOnClose {
+impl RegisterStatsOnClose<()> {
     /// `child`, registering `stats()` under `plan_id` when it closes, or
     /// `child` itself when the statement collects no runtime stats.
     pub(crate) fn wrap(
@@ -141,14 +146,11 @@ impl RegisterStatsOnClose {
         let Some(source) = ctx.executor_runtime_stats_source().cloned() else {
             return child;
         };
-        Box::new(Self {
-            child,
-            register: Some(Box::new(move || source.register_stats(plan_id, stats()))),
-        })
+        Box::new(RegisterStatsOnClose { child, register: Some((source, plan_id, stats)) })
     }
 }
 
-impl Executor for RegisterStatsOnClose {
+impl<F: FnOnce() -> Box<dyn RuntimeStats> + Send + 'static> Executor for RegisterStatsOnClose<F> {
     /// Not an executor of Go's: every optional hook answers as the executor
     /// it wraps does (Go's `Detach` included).
     fn transparent_child(&mut self) -> Option<&mut dyn Executor> {
@@ -170,8 +172,8 @@ impl Executor for RegisterStatsOnClose {
     /// Go's deferred `RegisterStats`: after the executor's own `Close`.
     fn close(&mut self) -> Result<(), crate::ExecError> {
         let result = self.child.close();
-        if let Some(register) = self.register.take() {
-            register();
+        if let Some((source, plan_id, stats)) = self.register.take() {
+            source.register_stats(plan_id, stats());
         }
         result
     }

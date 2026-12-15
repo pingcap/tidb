@@ -2113,7 +2113,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
                     tidb_terror::MysqlError::from_terror(
                         &tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(
                             &[
-                                tidb_hack::go_to_lower(v.column.original.clone()).into(),
+                                tidb_hack::go_to_lower(&v.column.original).into(),
                                 clause.message().into(),
                             ],
                         ),
@@ -2171,7 +2171,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         Err(RewriteError::Mysql(
             tidb_terror::MysqlError::from_terror(
                 &tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
-                    tidb_hack::go_to_lower(v.column.original.clone()).into(),
+                    tidb_hack::go_to_lower(&v.column.original).into(),
                     clause.message().into(),
                 ]),
             ),

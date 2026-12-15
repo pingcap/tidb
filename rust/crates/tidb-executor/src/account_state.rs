@@ -297,7 +297,7 @@ impl VariablesState {
             if self.hides(definition.name) {
                 continue;
             }
-            let current = self.vars.get_system(definition.name).unwrap_or_default();
+            let current = self.vars.system_value(definition.name).unwrap_or_default();
             let default = if definition.has_global_scope() {
                 tidb_variable::vars::global_system_variable_initial_value(definition)
             } else {
@@ -348,7 +348,7 @@ impl VariablesState {
             }
             let value = self
                 .vars
-                .get_system(definition.name)
+                .system_value(definition.name)
                 .map_err(DriverError::from)?;
             rows.push(vec![text(definition.name), text(&value)]);
         }
@@ -430,7 +430,7 @@ impl MemTableRetriever for VariablesRetriever {
         }
         Ok(crate::memtable_retrievers::set_data_for_pseudo_profiling(
             tidb_vardef::option_values::tidb_opt_on(
-                &self.state.vars.get_system("profiling").unwrap_or_default(),
+                &self.state.vars.system_value("profiling").unwrap_or_default(),
             ),
         ))
     }

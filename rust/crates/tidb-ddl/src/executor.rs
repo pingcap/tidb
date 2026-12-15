@@ -1529,7 +1529,6 @@ pub(super) fn recover_table<S: StoreClient>(
         )?;
         let at = crate::real_tikv_ddl::StoreSnapshotMeta {
             opener: Arc::clone(&executor.opener),
-            timeout: executor.timeout,
         };
         let job = crate::cluster_ddl::recover_table::recover_table_by_job_or_name(
             snapshot,
@@ -1562,7 +1561,6 @@ pub(super) fn recover_schema<S: StoreClient>(
         )?;
         let at = crate::real_tikv_ddl::StoreSnapshotMeta {
             opener: Arc::clone(&executor.opener),
-            timeout: executor.timeout,
         };
         let job = crate::cluster_ddl::recover_table::recover_schema(
             snapshot,

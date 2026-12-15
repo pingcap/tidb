@@ -33,7 +33,7 @@ pub struct StaticRecordSet {
     /// Go `fields`, as the result columns and the inputs of
     /// `colNames2ResultFields`.
     columns: Vec<(String, FieldType)>,
-    output_names: Vec<tidb_datatype::FieldNameMetadata>,
+    output_names: tidb_datatype::OutputNames,
     current_db: String,
     /// Go `executor`; `None` once closed (Go sets it to nil).
     executor: Option<Box<dyn Executor>>,
@@ -47,7 +47,7 @@ impl StaticRecordSet {
     #[must_use]
     pub(crate) fn new(
         columns: Vec<(String, FieldType)>,
-        output_names: Vec<tidb_datatype::FieldNameMetadata>,
+        output_names: tidb_datatype::OutputNames,
         current_db: String,
         executor: Box<dyn Executor>,
         memory: StatementMemory,
@@ -72,7 +72,7 @@ impl StaticRecordSet {
     /// Go `Fields`: the output names and the database the statement opened
     /// under, from which the result fields derive.
     #[must_use]
-    pub fn output_names(&self) -> (&[tidb_datatype::FieldNameMetadata], &str) {
+    pub fn output_names(&self) -> (&tidb_datatype::OutputNames, &str) {
         (&self.output_names, &self.current_db)
     }
 
@@ -132,7 +132,7 @@ impl CursorRecordSet {
 
     /// Go `Fields`; see [`StaticRecordSet::output_names`].
     #[must_use]
-    pub fn output_names(&self) -> (&[tidb_datatype::FieldNameMetadata], &str) {
+    pub fn output_names(&self) -> (&tidb_datatype::OutputNames, &str) {
         self.record_set.output_names()
     }
 

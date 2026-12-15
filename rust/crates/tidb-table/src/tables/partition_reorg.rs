@@ -200,7 +200,7 @@ impl TableCommon {
     /// record under the same handle, and the partition's index set.
     #[allow(clippy::too_many_arguments)]
     pub fn add_partition_copy(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         physical_id: i64,
         row: &[Datum],
@@ -251,7 +251,7 @@ impl TableCommon {
 
     /// Go `removeRecord` on the other side of a reorganization.
     pub fn remove_record(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         physical_id: i64,
         row: &[Datum],
@@ -268,7 +268,7 @@ impl TableCommon {
 
     /// The stored copy under `handle` in `physical_id`, if any.
     pub fn partition_copy(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         physical_id: i64,
         handle: &TableHandle,
@@ -303,7 +303,7 @@ impl TableCommon {
     /// reorganization only mirrors deletions by now.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn double_write_insert(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         physical_id: i64,
         row: &[Datum],
@@ -336,7 +336,7 @@ impl TableCommon {
     /// `partitionedTable.RemoveRecord`'s tail: the copy goes too -- a heap
     /// table's only while it still holds this row's values.
     pub(crate) fn double_write_remove(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         physical_id: i64,
         row: &[Datum],
@@ -367,7 +367,7 @@ impl TableCommon {
     /// handle (`AllocHandle`) the row then moves to in BOTH partitions.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn plan_reorg_update(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         old_physical_id: i64,
         new_physical_id: i64,
@@ -446,7 +446,7 @@ impl TableCommon {
     /// Applies a [`ReorgUpdate`] after the update's own write.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_reorg_update(
-        &mut self,
+        &self,
         store: &mut dyn TableStorage,
         plan: ReorgUpdate,
         handle: &TableHandle,

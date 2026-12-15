@@ -905,7 +905,7 @@ pub fn run_persisted_ddl_job<S: StoreClient>(
         step_buffer: MutationBuffer::new(),
         step_start: Default::default(),
         step_sql: Default::default(),
-        store: Some(Arc::new(StoreSnapshotMeta { opener: Arc::clone(&opener), timeout })),
+        store: Some(Arc::new(StoreSnapshotMeta { opener: Arc::clone(&opener) })),
         region_store: backfiller.region_store(),
         auto_ids: backfiller.auto_id_client(),
         start_mode: backfiller.start_mode(),
@@ -1412,7 +1412,6 @@ pub(crate) fn prepare_executor_job<S: StoreClient>(
 /// `ts` (`store.GetSnapshot(kv.NewVersion(ts))`), outside any transaction.
 pub(crate) struct StoreSnapshotMeta<S: StoreClient> {
     pub(crate) opener: Arc<RealOptimisticTransactionOpener<S>>,
-    pub(crate) timeout: Duration,
 }
 
 impl<S: StoreClient> StoreSnapshotMeta<S> {
@@ -1420,7 +1419,6 @@ impl<S: StoreClient> StoreSnapshotMeta<S> {
         let snapshot = tidb_store_driver_txn::cluster_table_storage::StatementSnapshot::open_at(
             Arc::clone(&self.opener),
             ts,
-            self.timeout,
         )
             .map_err(|error| {
                 DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(error.to_string()))

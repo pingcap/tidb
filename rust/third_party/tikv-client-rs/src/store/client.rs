@@ -18,6 +18,7 @@ use tonic::Request as TonicRequest;
 use super::batch::{BatchCommandsDispatcher, BatchCommandsWorker, BatchRequestStageMetrics};
 use super::BatchCommandRequest;
 use super::Request;
+use super::ResourceControlPatch;
 use crate::proto::debugpb::debug_client::DebugClient;
 use crate::proto::kvrpcpb;
 use crate::proto::tikvpb::tikv_client::TikvClient;
@@ -1476,6 +1477,31 @@ pub trait KvClient {
         }
     }
 
+    /// [`Self::dispatch_with_timeout_and_forwarded_host`] of `req` with the
+    /// resource-control interceptor's `patch` applied to what is sent. A
+    /// client that sends its own copy applies it there; this default copies
+    /// the request once.
+    async fn dispatch_patched(
+        &self,
+        req: &dyn Request,
+        patch: Option<&ResourceControlPatch>,
+        timeout: Option<Duration>,
+        forwarded_host: &str,
+    ) -> Result<Box<dyn Any>> {
+        let patched = patch.and_then(|patch| {
+            let mut owned = req.clone_request()?;
+            owned.apply_resource_control_patch(patch);
+            Some(owned)
+        });
+        match patched {
+            Some(owned) => {
+                self.dispatch_with_timeout_and_forwarded_host(&*owned, timeout, forwarded_host)
+                    .await
+            }
+            None => self.dispatch_with_timeout_and_forwarded_host(req, timeout, forwarded_host).await,
+        }
+    }
+
     /// Installs the source `ClientEventListener` for this concrete transport.
     /// Test/custom clients may retain the default no-op behavior.
     fn set_event_listener(&self, _listener: Arc<dyn ClientEventListener>) {}
@@ -1875,12 +1901,24 @@ impl KvRpcClient {
         timeout: Option<Duration>,
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
+        self.dispatch_patched_inner(request, None, timeout, forwarded_host).await
+    }
+
+    /// The dispatch chain with the resource-control `patch` carried to the
+    /// copy each transport makes of the request (one copy per send).
+    pub(crate) async fn dispatch_patched_inner(
+        &self,
+        request: &dyn Request,
+        patch: Option<&ResourceControlPatch>,
+        timeout: Option<Duration>,
+        forwarded_host: &str,
+    ) -> Result<Box<dyn Any>> {
         if let Some(owner) = crate::async_util::background_rpc_cancellation() {
             if owner.is_cancelled() {
                 return Err(Error::ContextCanceled);
             }
             return Box::pin(async move {
-                let dispatch = self.dispatch_without_bg_cancel(request, timeout, forwarded_host);
+                let dispatch = self.dispatch_without_bg_cancel(request, patch, timeout, forwarded_host);
                 tokio::select! {
                     _ = owner.cancelled() => Err(Error::ContextCanceled),
                     result = dispatch => result,
@@ -1888,17 +1926,21 @@ impl KvRpcClient {
             })
             .await;
         }
-        self.dispatch_without_bg_cancel(request, timeout, forwarded_host)
+        self.dispatch_without_bg_cancel(request, patch, timeout, forwarded_host)
             .await
     }
 
     async fn dispatch_without_bg_cancel(
         &self,
         request: &dyn Request,
+        patch: Option<&ResourceControlPatch>,
         timeout: Option<Duration>,
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
-        if let Some((key, request)) = resolve_lock_collapse_request(request) {
+        if let Some((key, mut request)) = resolve_lock_collapse_request(request) {
+            if let Some(patch) = patch {
+                request.apply_resource_control_patch(patch);
+            }
             return Box::pin(self.dispatch_collapsed_resolve_lock(
                 key,
                 request,
@@ -1908,11 +1950,11 @@ impl KvRpcClient {
             .await;
         }
         if let Some(send) =
-            connection_thread::dispatch_connection_read(self, request, timeout, forwarded_host)
+            connection_thread::dispatch_connection_read(self, request, patch, timeout, forwarded_host)
         {
             return send.await;
         }
-        self.dispatch_uncollapsed(request, timeout, forwarded_host)
+        self.dispatch_uncollapsed(request, patch, timeout, forwarded_host)
             .await
     }
 
@@ -1942,7 +1984,7 @@ impl KvRpcClient {
             let spawned_flight = flight.clone();
             tokio::spawn(async move {
                 let result = client
-                    .dispatch_uncollapsed(&request, Some(READ_TIMEOUT_SHORT), &forwarded_host)
+                    .dispatch_uncollapsed(&request, None, Some(READ_TIMEOUT_SHORT), &forwarded_host)
                     .await
                     .and_then(|response| {
                         response
@@ -1980,9 +2022,10 @@ impl KvRpcClient {
         }
     }
 
-    async fn dispatch_uncollapsed(
+    pub(super) async fn dispatch_uncollapsed(
         &self,
         request: &dyn Request,
+        patch: Option<&ResourceControlPatch>,
         timeout: Option<Duration>,
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
@@ -2003,7 +2046,7 @@ impl KvRpcClient {
                 };
                 format!("rpcClient.{method}, region ID: {region_id}, type: {command}").into()
             },
-            self.send_request(request, timeout, forwarded_host),
+            self.send_request(request, patch, timeout, forwarded_host),
         )
         .await
     }
@@ -2106,6 +2149,7 @@ impl KvRpcClient {
     async fn send_request(
         &self,
         request: &dyn Request,
+        patch: Option<&ResourceControlPatch>,
         timeout: Option<Duration>,
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
@@ -2133,7 +2177,7 @@ impl KvRpcClient {
         // Submit synchronously before any `.await` so `BatchCommandRequest` is
         // never captured inside `send_request`'s async Future state machine.
         let batch_submit = self.batch_worker.as_ref().and_then(|worker| {
-            BatchCommandRequest::from_store_request(request).map(|batch_request| {
+            BatchCommandRequest::from_store_request(request, patch).map(|batch_request| {
                 (
                     worker,
                     worker.try_submit_with_stage_metrics(
@@ -2204,6 +2248,13 @@ impl KvRpcClient {
                 }
             };
         }
+        // The unary transport sends the request as given: its patched copy.
+        let patched = patch.and_then(|patch| {
+            let mut owned = request.clone_request()?;
+            owned.apply_resource_control_patch(patch);
+            Some(owned)
+        });
+        let request = patched.as_deref().unwrap_or(request);
         Box::pin(self.send_unary_request(
             request,
             timeout,
@@ -2294,6 +2345,16 @@ impl KvClient for KvRpcClient {
             forwarded_host,
         )
         .await
+    }
+
+    async fn dispatch_patched(
+        &self,
+        request: &dyn Request,
+        patch: Option<&ResourceControlPatch>,
+        timeout: Option<Duration>,
+        forwarded_host: &str,
+    ) -> Result<Box<dyn Any>> {
+        self.dispatch_patched_inner(request, patch, timeout, forwarded_host).await
     }
 
     fn set_event_listener(&self, listener: Arc<dyn ClientEventListener>) {

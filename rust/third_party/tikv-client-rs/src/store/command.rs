@@ -1109,12 +1109,18 @@ pub(crate) struct PendingBatchRequestStats {
 impl BatchCommandRequest {
     /// Converts an already-contextualized physical request into precisely the
     /// subset client-go admits through `ToBatchCommandsRequest`.
-    pub(crate) fn from_store_request(request: &dyn super::Request) -> Option<Self> {
+    pub(crate) fn from_store_request(
+        request: &dyn super::Request,
+        patch: Option<&super::ResourceControlPatch>,
+    ) -> Option<Self> {
         let request = request.as_any();
         macro_rules! contextual_request_variant {
             ($($variant:ident($type:ty)),+ $(,)?) => {
                 $(if let Some(request) = request.downcast_ref::<$type>() {
                     let mut request = request.clone();
+                    if let Some(patch) = patch {
+                        super::Request::apply_resource_control_patch(&mut request, patch);
+                    }
                     super::request::fill_context_default_request_origin(&mut request.context);
                     return Some(Self::$variant(request));
                 })+
@@ -1570,7 +1576,7 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            BatchCommandRequest::from_store_request(&get),
+            BatchCommandRequest::from_store_request(&get, None),
             Some(BatchCommandRequest::Get(request)) if request.key == b"key"
         ));
 
@@ -1579,7 +1585,7 @@ mod tests {
             delay_time: 11,
         };
         assert!(matches!(
-            BatchCommandRequest::from_store_request(&empty),
+            BatchCommandRequest::from_store_request(&empty, None),
             Some(BatchCommandRequest::Empty(request))
                 if request.test_id == 7 && request.delay_time == 11
         ));
@@ -1587,7 +1593,7 @@ mod tests {
         // client-go's ToBatchCommandsRequest switch deliberately excludes
         // RawChecksum even though it is an ordinary physical RPC.
         let checksum = kvrpcpb::RawChecksumRequest::default();
-        assert!(BatchCommandRequest::from_store_request(&checksum).is_none());
+        assert!(BatchCommandRequest::from_store_request(&checksum, None).is_none());
 
         let response = BatchCommandResponse::Get(kvrpcpb::GetResponse {
             value: b"value".to_vec(),
@@ -1780,10 +1786,10 @@ mod tests {
             test_id: 7,
             delay_time: 11,
         };
-        let first = BatchCommandRequest::from_store_request(&request)
+        let first = BatchCommandRequest::from_store_request(&request, None)
             .unwrap()
             .into_proto();
-        let second = BatchCommandRequest::from_store_request(&request)
+        let second = BatchCommandRequest::from_store_request(&request, None)
             .unwrap()
             .into_proto();
         assert_eq!(

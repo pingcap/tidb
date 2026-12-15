@@ -263,7 +263,7 @@ impl PrivilegeRegistry {
     #[must_use]
     pub fn user_exists(&self, user: &str, host: &str) -> bool {
         self.lock()
-            .contains_key(&(user.to_owned(), host.to_owned()))
+            .contains_key(&(user, host) as &dyn AccountRef)
     }
 
     /// Returns the most-specific stored account whose host pattern matches
@@ -428,7 +428,7 @@ impl PrivilegeRegistry {
     #[must_use]
     pub fn is_role(&self, user: &str, host: &str) -> bool {
         self.lock()
-            .get(&(user.to_owned(), host.to_owned()))
+            .get(&(user, host) as &dyn AccountRef)
             .is_some_and(|record| record.is_role)
     }
 
@@ -439,7 +439,7 @@ impl PrivilegeRegistry {
     #[must_use]
     pub fn auth_string(&self, user: &str, host: &str) -> Option<String> {
         self.lock()
-            .get(&(user.to_owned(), host.to_owned()))
+            .get(&(user, host) as &dyn AccountRef)
             .map(|record| record.auth_string.clone())
     }
 
@@ -449,7 +449,7 @@ impl PrivilegeRegistry {
     #[must_use]
     pub fn user_resources(&self, user: &str, host: &str) -> Option<(String, String, i64)> {
         self.lock()
-            .get(&(user.to_owned(), host.to_owned()))
+            .get(&(user, host) as &dyn AccountRef)
             .map(|record| (record.auth_string.clone(), record.plugin.clone(), record.max_user_connections))
     }
 
@@ -461,7 +461,7 @@ impl PrivilegeRegistry {
         host: &str,
     ) -> Option<(String, String, Option<String>)> {
         self.lock()
-            .get(&(user.to_owned(), host.to_owned()))
+            .get(&(user, host) as &dyn AccountRef)
             .map(|record| {
                 let secondary = record
                     .user_attributes
@@ -479,7 +479,7 @@ impl PrivilegeRegistry {
 
     /// Go `UserRecord.AuthTokenIssuer`, restored from `mysql.user.Token_issuer`.
     pub(crate) fn restore_auth_token_issuer(&self, user: &str, host: &str, issuer: &str) {
-        if let Some(record) = self.lock().get_mut(&(user.to_owned(), host.to_owned())) {
+        if let Some(record) = self.lock().get_mut(&(user, host) as &dyn AccountRef) {
             record.auth_token_issuer = issuer.to_owned();
         }
     }
@@ -488,7 +488,7 @@ impl PrivilegeRegistry {
     /// `AuthTokenIssuer` and its `Email` (`User_attributes->>"$.metadata.email"`).
     #[must_use]
     pub fn auth_token_record(&self, user: &str, host: &str) -> Option<(String, String)> {
-        self.lock().get(&(user.to_owned(), host.to_owned())).map(|record| {
+        self.lock().get(&(user, host) as &dyn AccountRef).map(|record| {
             let email = record
                 .user_attributes
                 .as_deref()
@@ -504,7 +504,7 @@ impl PrivilegeRegistry {
     #[must_use]
     pub fn plugin(&self, user: &str, host: &str) -> Option<String> {
         self.lock()
-            .get(&(user.to_owned(), host.to_owned()))
+            .get(&(user, host) as &dyn AccountRef)
             .map(|record| record.plugin.clone())
     }
 
@@ -659,7 +659,7 @@ impl PrivilegeRegistry {
 
     /// `WITH MAX_USER_CONNECTIONS n` (`mysql.user.max_user_connections`).
     pub(crate) fn set_max_user_connections(&self, user: &str, host: &str, count: i64) {
-        if let Some(record) = self.lock().get_mut(&(user.to_owned(), host.to_owned())) {
+        if let Some(record) = self.lock().get_mut(&(user, host) as &dyn AccountRef) {
             record.max_user_connections = count;
         }
     }
@@ -672,7 +672,7 @@ impl PrivilegeRegistry {
     /// whether the account existed.
     pub(crate) fn set_locked(&self, user: &str, host: &str, locked: bool) -> bool {
         let now = self.clock.now_unix();
-        match self.lock().get_mut(&(user.to_owned(), host.to_owned())) {
+        match self.lock().get_mut(&(user, host) as &dyn AccountRef) {
             Some(record) => {
                 record.is_role = locked;
                 // `ACCOUNT UNLOCK` also clears the failed-login counter and
@@ -707,7 +707,7 @@ impl PrivilegeRegistry {
     #[must_use]
     pub fn password_locking(&self, user: &str, host: &str) -> Option<PasswordLocking> {
         self.lock()
-            .get(&(user.to_owned(), host.to_owned()))
+            .get(&(user, host) as &dyn AccountRef)
             .and_then(|record| record.password_locking)
     }
 
@@ -716,7 +716,7 @@ impl PrivilegeRegistry {
     #[must_use]
     pub fn password_expiry(&self, user: &str, host: &str) -> Option<PasswordExpiry> {
         self.lock()
-            .get(&(user.to_owned(), host.to_owned()))
+            .get(&(user, host) as &dyn AccountRef)
             .map(|record| PasswordExpiry {
                 expired: record.password_expired,
                 lifetime: record.password_lifetime,
@@ -737,7 +737,7 @@ impl PrivilegeRegistry {
         lifetime: Option<i64>,
         changed: Option<tidb_datatype::Time>,
     ) {
-        if let Some(record) = self.lock().get_mut(&(user.to_owned(), host.to_owned())) {
+        if let Some(record) = self.lock().get_mut(&(user, host) as &dyn AccountRef) {
             record.password_expired = expired;
             record.password_lifetime = lifetime;
             record.password_last_changed = changed;
@@ -757,7 +757,7 @@ impl PrivilegeRegistry {
         let _view = self.read_view();
         let mut guard = self.lock();
         let Some(locking) = guard
-            .get_mut(&(user.to_owned(), host.to_owned()))
+            .get_mut(&(user, host) as &dyn AccountRef)
             .and_then(|record| record.password_locking.as_mut())
         else {
             return Ok(());
@@ -781,7 +781,7 @@ impl PrivilegeRegistry {
     pub fn record_failed_login(&self, user: &str, host: &str) -> Result<(), AccountLockout> {
         let mut guard = self.lock();
         let Some(locking) = guard
-            .get_mut(&(user.to_owned(), host.to_owned()))
+            .get_mut(&(user, host) as &dyn AccountRef)
             .and_then(|record| record.password_locking.as_mut())
         else {
             return Ok(());
@@ -800,7 +800,7 @@ impl PrivilegeRegistry {
     pub fn clear_failed_login_count(&self, user: &str, host: &str) -> Result<(), AccountLockout> {
         let mut guard = self.lock();
         let Some(locking) = guard
-            .get_mut(&(user.to_owned(), host.to_owned()))
+            .get_mut(&(user, host) as &dyn AccountRef)
             .and_then(|record| record.password_locking.as_mut())
         else {
             return Ok(());
@@ -853,7 +853,7 @@ impl PrivilegeRegistry {
         let removed = {
             let mut accounts = self.lock();
             let removed = accounts
-                .remove(&(user.to_owned(), host.to_owned()))
+                .remove(&(user, host) as &dyn AccountRef)
                 .is_some();
             self.global_priv
                 .lock()
@@ -872,7 +872,7 @@ impl PrivilegeRegistry {
         self.lock_column()
             .retain(|row| row.user != user || row.host != host);
         self.lock_dynamic()
-            .remove(&(user.to_owned(), host.to_owned()));
+            .remove(&(user, host) as &dyn AccountRef);
         // Go's `DROP USER`/`DROP ROLE` deletes the account's `role_edges`
         // rows in BOTH directions and every `default_roles` row naming it
         // (captured: after `DROP ROLE r1`, no edge mentions r1 and u1's
@@ -1010,7 +1010,7 @@ impl PrivilegeRegistry {
     /// Sets every bit in `mask`, on an account the caller has already
     /// confirmed exists (see [`Self::user_exists`]).
     pub(crate) fn grant(&self, user: &str, host: &str, mask: u64) {
-        if let Some(record) = self.lock().get_mut(&(user.to_owned(), host.to_owned())) {
+        if let Some(record) = self.lock().get_mut(&(user, host) as &dyn AccountRef) {
             record.privs |= mask;
         }
     }
@@ -1019,7 +1019,7 @@ impl PrivilegeRegistry {
     /// never had is a silent no-op, not an error.
     #[cfg(test)]
     pub(crate) fn revoke(&self, user: &str, host: &str, mask: u64) {
-        if let Some(record) = self.lock().get_mut(&(user.to_owned(), host.to_owned())) {
+        if let Some(record) = self.lock().get_mut(&(user, host) as &dyn AccountRef) {
             record.privs &= !mask;
         }
     }
@@ -1034,7 +1034,7 @@ impl PrivilegeRegistry {
 
     fn has_global_priv_mask(&self, user: &str, host: &str, mask: u64) -> bool {
         self.lock()
-            .get(&(user.to_owned(), host.to_owned()))
+            .get(&(user, host) as &dyn AccountRef)
             .is_some_and(|record| record.privs & mask != 0)
     }
 
@@ -1097,7 +1097,7 @@ impl PrivilegeRegistry {
         with_grant: bool,
     ) -> bool {
         self.lock_dynamic()
-            .get(&(user.to_owned(), host.to_owned()))
+            .get(&(user, host) as &dyn AccountRef)
             .and_then(|privs| privs.get(&go_to_upper(name)))
             .is_some_and(|grantable| !with_grant || *grantable)
     }
@@ -1322,7 +1322,7 @@ impl PrivilegeRegistry {
     ) -> bool {
         if self
             .lock()
-            .get(&(user.to_owned(), host.to_owned()))
+            .get(&(user, host) as &dyn AccountRef)
             .is_some_and(|record| record.privs & mask != 0)
         {
             return true;
@@ -1366,11 +1366,15 @@ impl PrivilegeRegistry {
         mask: u64,
     ) -> bool {
         let _view = self.read_view();
-        self.identities_for_check(user, host, active_roles)
-            .into_iter()
-            .any(|(role_user, role_host)| {
-                self.has_priv_mask(&role_user, &role_host, database, table, mask)
-            })
+        // The account itself is the first identity Go checks; only a miss
+        // needs the roles it holds.
+        self.has_priv_mask(user, host, database, table, mask)
+            || self.identities_for_check(user, host, active_roles)
+                .into_iter()
+                .skip(1)
+                .any(|(role_user, role_host)| {
+                    self.has_priv_mask(&role_user, &role_host, database, table, mask)
+                })
     }
 
     /// The account's `mysql.global_priv` `ssl_type` -- what its `REQUIRE`
@@ -1493,7 +1497,7 @@ impl PrivilegeRegistry {
     #[cfg(test)]
     pub(crate) fn set_tls_policy(&self, user: &str, host: &str, json: &str) {
         let accounts = self.lock();
-        if accounts.contains_key(&(user.to_owned(), host.to_owned())) {
+        if accounts.contains_key(&(user, host) as &dyn AccountRef) {
             self.store_tls_policy(user, host, json.to_owned());
         }
     }
@@ -1538,7 +1542,7 @@ impl PrivilegeRegistry {
     /// measured against Go.
     #[must_use]
     pub fn db_is_visible(&self, user: &str, host: &str, database: &str) -> bool {
-        if let Some(record) = self.lock().get(&(user.to_owned(), host.to_owned())) {
+        if let Some(record) = self.lock().get(&(user, host) as &dyn AccountRef) {
             if record.privs & global_db_visible() != 0 {
                 return true;
             }
@@ -1931,7 +1935,7 @@ impl PrivilegeRegistry {
     #[must_use]
     pub fn dynamic_priv_rows(&self, user: &str, host: &str) -> Vec<(String, bool)> {
         self.lock_dynamic()
-            .get(&(user.to_owned(), host.to_owned()))
+            .get(&(user, host) as &dyn AccountRef)
             .into_iter()
             .flatten()
             .map(|(name, grantable)| (name.clone(), *grantable))

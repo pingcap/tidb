@@ -292,7 +292,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                             PlanError::from(
                                 tidb_plannererrors::ERR_UNKNOWN_COLUMN
                                     .gen_with_stack_by_args(&[
-                                        tidb_hack::go_to_lower(written.clone()).into(),
+                                        tidb_hack::go_to_lower(&written).into(),
                                         "field list".into(),
                                     ]),
                             )
@@ -452,7 +452,7 @@ pub fn resolve_insert_target(
                         PlanError::from(
                             tidb_plannererrors::ERR_UNKNOWN_COLUMN
                                 .gen_with_stack_by_args(&[
-                                    tidb_hack::go_to_lower(name.clone()).into(),
+                                    tidb_hack::go_to_lower(&name).into(),
                                     "field list".into(),
                                 ]),
                         )

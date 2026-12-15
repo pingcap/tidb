@@ -228,7 +228,7 @@ pub use driver::{
     run_insert_on, run_insert_reporting, run_insert_stmt, run_insert_stmt_with_physical,
     run_query_meta_stmt_with_physical, run_select, run_select_meta_in, run_select_meta_on,
     run_select_meta_stmt, run_select_meta_stmt_with_physical, run_select_on, run_set_opr_stmt,
-    run_update_in, run_update_on, run_update_stmt, run_update_stmt_with_physical,
+    run_update_in, run_update_on, run_update_stmt, run_update_stmt_with_physical, run_update_stmt_with_shared_physical,
     ImportSelectSource, SelectMeta,
 };
 use tidb_infoschema::{SessionExtendedInfoSchema, TableEntry, ViewDef, DEFAULT_DATABASE};
@@ -264,7 +264,7 @@ pub fn statement_store(ctx: &StmtContext) -> Box<dyn tidb_kv::storage::TableStor
 ///
 /// The flush's failure.
 pub(crate) fn txn_may_flush(ctx: &StmtContext) -> Result<(), DriverError> {
-    match ctx.txn_store() {
+    match ctx.txn_store_ref() {
         Some(store) => store.may_flush().map_err(DriverError::from),
         None => Ok(()),
     }
@@ -288,6 +288,21 @@ impl WithStatementStore for TableCommon {
         f: impl FnOnce(&mut TableCommon, &mut dyn tidb_kv::storage::TableStorage) -> R,
     ) -> R {
         with_statement_store(ctx, self, f)
+    }
+}
+
+/// [`with_statement_store`] through the shared table: a row write reads
+/// the table and writes the store, as Go's `table.Table` writes do, so the
+/// catalog entry is not copied for it.
+#[track_caller]
+pub fn with_statement_store_ref<R>(
+    ctx: &StmtContext,
+    table: &TableCommon,
+    f: impl FnOnce(&TableCommon, &mut dyn tidb_kv::storage::TableStorage) -> R,
+) -> R {
+    match ctx.txn_store() {
+        Some(mut store) => f(table, &mut *store),
+        None => panic!("a statement runs over its session's transaction store"),
     }
 }
 

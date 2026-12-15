@@ -157,7 +157,7 @@ pub(crate) fn run_multi_update(
     update: &tidb_ast::UpdateStmt,
     catalog: &mut SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
-    physical_plan: Option<&mut tidb_planner_core_operator_physicalop::PhysicalPlan>,
+    physical_plan: Option<&tidb_planner_core_operator_physicalop::PhysicalPlan>,
     layout: (
         &[tidb_planner_core_operator_physicalop::UpdateTablePos],
         &[tidb_planner_core_operator_physicalop::UpdateAssign],

@@ -31,7 +31,7 @@ use crate::point_get::{append_point_row, is_common_handle_read, match_partition_
 pub struct BatchPointGetExec {
     meta: ExecutorMeta,
     /// Go `tblInfo` with its columns and indexes.
-    table: TableCommon,
+    table: std::sync::Arc<TableCommon>,
     /// The snapshot this reader reads (Go's `txn` / `snapshot`).
     store: Box<dyn tidb_kv::storage::TableStorage>,
     /// Go `handles`: a handle plan's list, or the handles `initialize`
@@ -66,7 +66,7 @@ impl BatchPointGetExec {
     #[must_use]
     pub fn new_by_handles(
         meta: ExecutorMeta,
-        table: TableCommon,
+        table: std::sync::Arc<TableCommon>,
         store: Box<dyn tidb_kv::storage::TableStorage>,
         handles: Vec<TableHandle>,
         output_columns: Vec<HandleOutputColumn>,
@@ -79,7 +79,7 @@ impl BatchPointGetExec {
     #[must_use]
     pub(crate) fn new_by_unique_index(
         meta: ExecutorMeta,
-        table: TableCommon,
+        table: std::sync::Arc<TableCommon>,
         store: Box<dyn tidb_kv::storage::TableStorage>,
         index_id: i64,
         index_values: Vec<Vec<Datum>>,
@@ -91,7 +91,7 @@ impl BatchPointGetExec {
 
     fn new(
         meta: ExecutorMeta,
-        table: TableCommon,
+        table: std::sync::Arc<TableCommon>,
         store: Box<dyn tidb_kv::storage::TableStorage>,
         handles: Vec<TableHandle>,
         idx: Option<(i64, Vec<Vec<Datum>>)>,

@@ -94,18 +94,37 @@ struct ThreadEntered {
     // Borrows `handle` (boxed, so it never moves); declared first, so it is
     // dropped first.
     _guard: tokio::runtime::EnterGuard<'static>,
-    _handle: Box<tokio::runtime::Handle>,
+    handle: Box<Option<tokio::runtime::Handle>>,
     id: tokio::runtime::Id,
 }
 
 /// The runtimes a worker thread is in for its goroutines, innermost last.
 /// Tokio's guards nest, so they leave innermost first, at thread exit too.
+///
+/// A goroutine switch leaves and re-enters runtimes, so the box a left
+/// entry's handle lived in is kept, emptied, for the next entry.
 #[derive(Default)]
-struct ThreadEnteredStack(Vec<ThreadEntered>);
+struct ThreadEnteredStack {
+    entered: Vec<ThreadEntered>,
+    spare: Option<Box<Option<tokio::runtime::Handle>>>,
+}
+
+impl ThreadEnteredStack {
+    fn leave_innermost(&mut self) {
+        let Some(ThreadEntered { _guard, mut handle, .. }) = self.entered.pop() else {
+            return;
+        };
+        drop(_guard);
+        *handle = None;
+        self.spare = Some(handle);
+    }
+}
 
 impl Drop for ThreadEnteredStack {
     fn drop(&mut self) {
-        while self.0.pop().is_some() {}
+        while !self.entered.is_empty() {
+            self.leave_innermost();
+        }
     }
 }
 
@@ -122,20 +141,22 @@ thread_local! {
 /// rest.
 fn reconcile_entered(wanted: &[Entered]) {
     THREAD_ENTERED.with(|thread| {
-        let thread = &mut thread.borrow_mut().0;
-        let common = thread.iter().zip(wanted).take_while(|(entered, wanted)| entered.id == wanted.id).count();
-        while thread.len() > common {
-            thread.pop();
+        let thread = &mut *thread.borrow_mut();
+        let common =
+            thread.entered.iter().zip(wanted).take_while(|(entered, wanted)| entered.id == wanted.id).count();
+        while thread.entered.len() > common {
+            thread.leave_innermost();
         }
         for runtime in &wanted[common..] {
-            let handle = Box::new(runtime.handle.clone());
-            let borrowed: *const tokio::runtime::Handle = &*handle;
+            let mut handle = thread.spare.take().unwrap_or_default();
+            let borrowed: *const tokio::runtime::Handle = handle.insert(runtime.handle.clone());
             // SAFETY: the guard borrows the boxed handle, which outlives it:
-            // the guard is declared first, so it is dropped first.
+            // the guard is declared first, so it is dropped first, and
+            // `leave_innermost` drops it before emptying the box.
             let guard = unsafe { (*borrowed).enter() };
             #[cfg(test)]
             RUNTIME_ENTERS.fetch_add(1, Ordering::Relaxed);
-            thread.push(ThreadEntered { _guard: guard, _handle: handle, id: runtime.id });
+            thread.entered.push(ThreadEntered { _guard: guard, handle, id: runtime.id });
         }
     });
 }
@@ -886,7 +907,42 @@ impl Fd {
         interest: Interest,
         deadline: Option<std::time::Instant>,
         interrupt: Option<&tokio::sync::Notify>,
+        io: impl FnMut() -> std::io::Result<R>,
+    ) -> std::io::Result<R> {
+        self.wait_io_drained(interest, deadline, interrupt, io, |_| false)
+    }
+
+    /// [`Self::wait_io`] for a read into `len` bytes. A read that returned
+    /// some bytes but fewer than `len` drained the socket, so its readiness
+    /// is cleared then (tokio's `PollEvented::poll_read` does the same; the
+    /// kqueue/epoll registration is edge-triggered, so bytes arriving later
+    /// raise a new event): the next wait parks on the netpoller at once
+    /// instead of first paying a read that would block.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::wait_io`].
+    ///
+    /// # Panics
+    ///
+    /// Called off a goroutine.
+    pub fn wait_read(
+        &self,
+        deadline: Option<std::time::Instant>,
+        interrupt: Option<&tokio::sync::Notify>,
+        len: usize,
+        io: impl FnMut() -> std::io::Result<usize>,
+    ) -> std::io::Result<usize> {
+        self.wait_io_drained(Interest::Read, deadline, interrupt, io, |read| (1..len).contains(read))
+    }
+
+    fn wait_io_drained<R>(
+        &self,
+        interest: Interest,
+        deadline: Option<std::time::Instant>,
+        interrupt: Option<&tokio::sync::Notify>,
         mut io: impl FnMut() -> std::io::Result<R>,
+        drained: impl Fn(&R) -> bool,
     ) -> std::io::Result<R> {
         assert!(is_goroutine(), "Fd::wait_io outside a goroutine");
         let handle = worker_handle();
@@ -905,6 +961,9 @@ impl Fd {
                     let mut guard = registration.ready(interest).await?;
                     // `try_io` clears the readiness when `io` would block.
                     if let Ok(result) = guard.try_io(|_| io()) {
+                        if result.as_ref().is_ok_and(&drained) {
+                            guard.clear_ready();
+                        }
                         return result;
                     }
                 }
@@ -1025,8 +1084,9 @@ struct Shared {
     idle: AtomicBool,
     /// When this worker last woke an idle one to steal from it.
     thief_woken_at: AtomicU64,
-    /// The worker runs network loops ([`reserve_worker_for_netpoll`]):
-    /// [`place`] puts goroutines elsewhere.
+    /// The worker hosts client connections ([`spawn_connection`]) or runs
+    /// network loops ([`reserve_worker_for_netpoll`]): [`place`] puts other
+    /// goroutines elsewhere.
     netpoll: AtomicBool,
 }
 
@@ -1991,7 +2051,7 @@ fn workers() -> &'static Workers {
                     runq_len: AtomicUsize::new(0),
                     idle: AtomicBool::new(false),
                     thief_woken_at: AtomicU64::new(0),
-                    netpoll: AtomicBool::new(false),
+                    netpoll: AtomicBool::new(index < connection_workers()),
                 });
                 let worker = Arc::clone(&shared);
                 std::thread::Builder::new()
@@ -2011,12 +2071,10 @@ fn workers() -> &'static Workers {
 }
 
 /// Where [`spawn`] places a goroutine: the worker with the fewest placed
-/// goroutines, the less busy one among those. Go never leaves a runnable
-/// goroutine waiting while a P is idle: `wakep` wakes an idle P that steals
-/// it. A goroutine here cannot move once it runs, so placement spreads
-/// instead: two connections packed on one worker take turns on it while
-/// another worker idles (16 sysbench connections packed four per worker ran
-/// on four of sixteen workers, each ~70% busy, and queued behind each other).
+/// goroutines, the less busy one among those, off the connection workers
+/// while another is left. Go never leaves a runnable goroutine waiting while
+/// a P is idle: `wakep` wakes an idle P that steals it. A goroutine here
+/// cannot move once it runs, so placement spreads instead.
 fn place(workers: &Workers) -> &Arc<Shared> {
     let now = clock_ms();
     let load = |shared: &Shared| {
@@ -2242,7 +2300,15 @@ where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    let shared = Arc::clone(place(workers()));
+    spawn_on(Arc::clone(place(workers())), stack_bytes, f)
+}
+
+#[track_caller]
+fn spawn_on<F, T>(shared: Arc<Shared>, stack_bytes: usize, f: F) -> std::io::Result<JoinHandle<T>>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
     let (job, handle) = with_result(f);
     shared.placed.fetch_add(1, Ordering::Relaxed);
     let home = Arc::clone(&shared);
@@ -2252,6 +2318,56 @@ where
     };
     shared.inject(Inject::Spawn(Box::new(job), stack_bytes, Location::caller()));
     Ok(handle)
+}
+
+/// How many workers host client connections ([`spawn_connection`]): one per
+/// four workers.
+fn connection_workers() -> usize {
+    (gomaxprocs() / 4).max(1)
+}
+
+/// A connection worker this busy (per mille) takes no new connection while
+/// another worker is less busy.
+const CONNECTION_WORKER_BUSY_PERMILLE: u32 = 900;
+
+/// Go `go s.onConn(conn)`: a client connection's goroutine, placed on one of
+/// the [`connection_workers`] (the fewest placed connections, the less busy
+/// one among those) and kept there. A connection's KV requests go out
+/// through the store pool homed on its own worker, whose send loop,
+/// HTTP/2 connection and receive loop are goroutines there too: a request
+/// and its response pass between them as Go's scheduler passes a goroutine
+/// it readied to the same P (`runnext`), with no thread wake, and the
+/// connections sharing a worker batch their requests. Go's goroutines run
+/// wherever a P is free; spreading one connection per worker instead put a
+/// thread wake on each hand-off (16 sysbench point-select connections:
+/// 50.6k QPS at 98 us of CPU a query spread, 59.4k at 62 us packed four per
+/// worker). Once every connection worker is busy, a new connection is
+/// placed as [`spawn`] places goroutines.
+///
+/// # Errors
+///
+/// None today (see [`spawn`]).
+#[track_caller]
+pub fn spawn_connection<F, T>(stack_bytes: usize, f: F) -> std::io::Result<JoinHandle<T>>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let workers = workers();
+    let now = clock_ms();
+    let load = |shared: &Shared| {
+        if now.saturating_sub(shared.measured_at.load(Ordering::Relaxed)) > 20 {
+            0
+        } else {
+            shared.busy_permille.load(Ordering::Relaxed)
+        }
+    };
+    let shared = workers.shared[..connection_workers().min(workers.shared.len())]
+        .iter()
+        .filter(|shared| load(shared) < CONNECTION_WORKER_BUSY_PERMILLE)
+        .min_by_key(|shared| (shared.placed.load(Ordering::Relaxed), load(shared)))
+        .unwrap_or_else(|| place(workers));
+    spawn_on(Arc::clone(shared), stack_bytes, f)
 }
 
 /// Go `go f()` for a goroutine's helper that may run anywhere (an executor's
@@ -2501,6 +2617,44 @@ mod tests {
         });
         assert_eq!(block_on(receiver).unwrap(), 3);
         thread.join().unwrap();
+    }
+
+    /// A short read drains the socket: the next read waits on the reactor
+    /// first and reads once, with no read that would block.
+    #[test]
+    fn a_short_read_clears_the_readiness() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        let (mut client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        server.set_nonblocking(true).unwrap();
+        client.write_all(b"one").unwrap();
+        let (sent, ready) = std::sync::mpsc::channel::<()>();
+        let reader = spawn(STACK, move || {
+            let fd = Fd::new(server.as_raw_fd());
+            let mut buffer = [0_u8; 16];
+            let mut calls = 0;
+            let first = fd
+                .wait_read(None, None, buffer.len(), || {
+                    calls += 1;
+                    (&server).read(&mut buffer)
+                })
+                .unwrap();
+            let first_calls = std::mem::replace(&mut calls, 0);
+            sent.send(()).unwrap();
+            let second = fd
+                .wait_read(None, None, buffer.len(), || {
+                    calls += 1;
+                    (&server).read(&mut buffer)
+                })
+                .unwrap();
+            drop(fd);
+            (first, first_calls, second, calls)
+        })
+        .unwrap();
+        ready.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        client.write_all(b"two!").unwrap();
+        assert_eq!(reader.join().unwrap(), (3, 1, 4, 1));
     }
 
     /// A goroutine waits on a socket through its worker's reactor: data
@@ -2768,6 +2922,47 @@ mod tests {
             fn wake(self: Arc<Self>) {}
         }
         Waker::from(Arc::new(Noop))
+    }
+
+    /// Connections go to the connection workers (spread over them), and
+    /// other placed goroutines go elsewhere while another worker is left.
+    #[test]
+    fn connections_are_packed_on_the_connection_workers() {
+        if gomaxprocs() < 2 {
+            return;
+        }
+        let connection_names: Vec<String> =
+            (0..connection_workers()).map(|index| format!("goroutine-worker-{index}")).collect();
+        let (release, released) = tokio::sync::watch::channel(false);
+        let park = |released: tokio::sync::watch::Receiver<bool>| {
+            move || {
+                let mut released = released;
+                block_on(async move {
+                    while !*released.borrow() {
+                        if released.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                std::thread::current().name().map(str::to_owned).unwrap()
+            }
+        };
+        let connections: Vec<_> = (0..2 * connection_workers())
+            .map(|_| spawn_connection(STACK, park(released.clone())).unwrap())
+            .collect();
+        let others: Vec<_> = (0..gomaxprocs() - connection_workers())
+            .map(|_| spawn(STACK, park(released.clone())).unwrap())
+            .collect();
+        release.send(true).unwrap();
+        let mut per_worker = std::collections::HashMap::<String, usize>::new();
+        for name in connections.into_iter().map(|c| c.join().unwrap()) {
+            assert!(connection_names.contains(&name), "a connection on {name}");
+            *per_worker.entry(name).or_default() += 1;
+        }
+        assert!(per_worker.values().all(|count| *count == 2), "spread: {per_worker:?}");
+        for name in others.into_iter().map(|g| g.join().unwrap()) {
+            assert!(!connection_names.contains(&name), "a goroutine on connection worker {name}");
+        }
     }
 
     /// A worker kept for network loops gets no placed goroutine while

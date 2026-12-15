@@ -497,8 +497,8 @@ impl MutateContext for StaticMutateContext {
     /// A leader read in the global scope, under the default resource group.
     fn snapshot_read_options(&self, _avg_row_bytes: f64) -> tidb_kv::SnapshotReadOptions {
         tidb_kv::SnapshotReadOptions {
-            read_replica_scope: "global".to_owned(),
-            resource_group_name: Some("default".to_owned()),
+            read_replica_scope: std::borrow::Cow::Borrowed("global"),
+            resource_group_name: Some(std::borrow::Cow::Borrowed("default")),
             busy_threshold_ns: 1_000_000_000,
             ..tidb_kv::SnapshotReadOptions::default()
         }

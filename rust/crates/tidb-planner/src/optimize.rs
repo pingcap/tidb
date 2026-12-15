@@ -1529,7 +1529,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
             .system_bool("tidb_enable_plan_cache_for_param_limit", true);
         let string_collation = self
             .get_session_vars()
-            .get_system("collation_connection")
+            .system_value("collation_connection")
             .ok()
             .and_then(|name| Collation::from_name(&name))
             .unwrap_or(Collation::Utf8Mb4Bin);
@@ -1583,7 +1583,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
             .system_bool("tidb_enable_plan_cache_for_param_limit", true);
         let string_collation = self
             .get_session_vars()
-            .get_system("collation_connection")
+            .system_value("collation_connection")
             .ok()
             .and_then(|name| Collation::from_name(&name))
             .unwrap_or(Collation::Utf8Mb4Bin);
@@ -1949,7 +1949,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         }
         let hint_only = self
             .get_session_vars()
-            .get_system(tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY)
+            .system_value(tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY)
             .is_ok_and(|strategy| {
                 strategy.eq_ignore_ascii_case(
                     tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY_HINT_ONLY,

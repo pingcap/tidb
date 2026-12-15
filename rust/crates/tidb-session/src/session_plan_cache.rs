@@ -94,13 +94,10 @@ impl Session {
         self.plan_cache_rebuild
             .select_instance(&self.plan_cache_invalidation, enabled);
         let epoch = self.plan_cache_invalidation.epoch();
-        let monitor = self.session_bool("tidb_enable_prepared_plan_cache_memory_monitor", true);
-        let guard = self
-            .vars
-            .system_value("tidb_prepared_plan_cache_memory_guard_ratio")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(tidb_vardef::defaults::DEF_TIDB_PREP_PLAN_CACHE_MEMORY_GUARD_RATIO);
+        // Go's typed globals (`vardef.EnablePreparedPlanCacheMemoryMonitor`,
+        // `vardef.PreparedPlanCacheMemoryGuardRatio`).
+        let monitor = self.vars.prepared_plan_cache_memory_monitor();
+        let guard = self.vars.prepared_plan_cache_memory_guard_ratio();
         self.plan_cache_rebuild.configure(
             self.session_plan_cache_capacity(),
             monitor,
@@ -140,11 +137,20 @@ impl Session {
         // field plus warning 1287 and has no readers — the Rust funnel reads
         // nothing it wouldn't. The `unwrap_or(100)` is the defensive default
         // matching `DefTiDBSessionPlanCacheSize`.
-        self.vars
+        // Go's typed `SessionVars.SessionPlanCacheSize`: parsed once per
+        // variable-table generation (a SET moves the generation).
+        let generation = self.vars.generation();
+        if let Some(capacity) = self.plan_cache_rebuild.capacity_at(generation) {
+            return capacity;
+        }
+        let capacity = self
+            .vars
             .system_value("tidb_session_plan_cache_size")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(100)
+            .unwrap_or(100);
+        self.plan_cache_rebuild.remember_capacity(generation, capacity);
+        capacity
     }
 
     /// Reads one session boolean, falling back to `default` when the variable

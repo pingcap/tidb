@@ -664,7 +664,7 @@ fn select_of(stmt: &Stmt) -> Option<&SelectStmt> {
 
 /// A table reference's `(schema, name)` lowercased, the schema defaulted.
 fn table_ref_name(default_schema: &str, table: &TableRef) -> (String, String) {
-    let lower = |name: &str| tidb_hack::go_to_lower(name.to_owned());
+    let lower = |name: &str| tidb_hack::go_to_lower(&name);
     match table.name.as_slice() {
         [schema, name] => {
             let schema = lower(schema);
@@ -764,7 +764,7 @@ fn extract_no_decorrelate_qbs(stmt: &Stmt) -> Vec<String> {
         .filter(|offset| *offset != top_offset)
         .filter_map(|offset| tidb_hint::generate_qb_name(tidb_hint::NodeType::Select, offset).ok())
         .collect();
-    qb_names.sort_by_key(|name| tidb_hack::go_to_lower(name.clone()));
+    qb_names.sort_by_key(|name| tidb_hack::go_to_lower(&name));
     qb_names
 }
 
@@ -816,7 +816,7 @@ impl Visitor for PredicateColumnExtractor<'_> {
         let Some(Expr::Column(path)) = node.downcast_ref::<Expr>() else {
             return false;
         };
-        let lower = |name: &String| tidb_hack::go_to_lower(name.clone());
+        let lower = |name: &String| tidb_hack::go_to_lower(&name);
         let (schema, table, name) = match path.as_slice() {
             [schema, table, name] => (lower(schema), lower(table), lower(name)),
             [table, name] => (String::new(), lower(table), lower(name)),
@@ -860,7 +860,7 @@ fn extract_select_table_names_with_alias(default_schema: &str, select: &SelectSt
         match node {
             JoinNode::Table(table) => {
                 let (schema, name) = table_ref_name(default_schema, table);
-                let alias = table.alias.as_deref().map(|alias| tidb_hack::go_to_lower(alias.to_owned())).unwrap_or_default();
+                let alias = table.alias.as_deref().map(|alias| tidb_hack::go_to_lower(&alias)).unwrap_or_default();
                 let key = format!("{schema}.{name}:{alias}");
                 tables.insert(key, TableName { schema, name, alias });
             }

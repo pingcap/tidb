@@ -403,7 +403,7 @@ impl TableCommon {
     /// ([`Self::alloc_batch_auto_increment_value`]): it is placed as an
     /// allocated one without drawing again.
     pub fn apply_auto_increment_in(
-        &mut self,
+        &self,
         row: &mut [Datum],
         step: (u64, u64),
         reuse: impl FnOnce() -> Option<u64>,

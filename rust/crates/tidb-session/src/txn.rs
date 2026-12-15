@@ -374,7 +374,7 @@ impl Session {
     /// Go SessionVars.ConstraintCheckInPlacePessimistic, read live per statement.
     pub fn pessimistic_constraint_check_in_place(&self) -> bool {
         self.vars
-            .get_system("tidb_constraint_check_in_place_pessimistic")
+            .system_value("tidb_constraint_check_in_place_pessimistic")
             .is_ok_and(|value| value.eq_ignore_ascii_case("on") || value == "1")
     }
 
@@ -412,7 +412,7 @@ impl Session {
                 Some(level) => level.eq_ignore_ascii_case("READ-COMMITTED"),
                 None => self
                     .vars
-                    .get_system("transaction_isolation")
+                    .system_value("transaction_isolation")
                     .is_ok_and(|value| value.eq_ignore_ascii_case("READ-COMMITTED")),
             },
             |txn| txn.isolation.eq_ignore_ascii_case("READ-COMMITTED"),
@@ -446,7 +446,7 @@ impl Session {
             && self.is_autocommit()
             && !self.vars.restricted_sql
             && crate::txn_mode::decide_txn_mode(crate::txn_mode::StatementTxnModeInputs {
-                txn_mode_var: &self.vars.get_system("tidb_txn_mode").unwrap_or_default(),
+                txn_mode_var: &self.vars.system_value("tidb_txn_mode").unwrap_or_default(),
                 retrying: false,
                 autocommit: true,
                 pessimistic_auto_commit: tidb_config::config_tree::config::get_global_config()
@@ -637,7 +637,7 @@ impl Session {
     /// Go `SessionVars.ForeignKeyCheckInSharedLock`.
     pub(crate) fn foreign_key_check_in_shared_lock(&self) -> bool {
         self.vars
-            .get_system(tidb_vardef::tidb_vars::TIDB_FOREIGN_KEY_CHECK_IN_SHARED_LOCK)
+            .system_value(tidb_vardef::tidb_vars::TIDB_FOREIGN_KEY_CHECK_IN_SHARED_LOCK)
             .is_ok_and(|value| value == "ON")
     }
 
@@ -677,7 +677,7 @@ impl Session {
         if begin_stmt == Some(true)
             || !self
                 .vars
-                .get_system(tidb_vardef::tidb_vars::TIDB_GUARANTEE_LINEARIZABILITY)
+                .system_value(tidb_vardef::tidb_vars::TIDB_GUARANTEE_LINEARIZABILITY)
                 .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value))
         {
             return false;
@@ -1010,7 +1010,7 @@ impl Session {
     pub(crate) fn publish_commit_max_execution_time(&self) {
         let batch_commit = self
             .vars
-            .get_system("tidb_batch_commit")
+            .system_value("tidb_batch_commit")
             .is_ok_and(|value| value.eq_ignore_ascii_case("ON") || value == "1");
         let max_execution_time = if batch_commit { 0 } else { self.vars.dml_max_execution_time() };
         self.process_plan_info

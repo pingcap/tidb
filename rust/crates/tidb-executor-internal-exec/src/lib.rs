@@ -185,7 +185,7 @@ impl RowCount {
 /// remain deferred.
 #[derive(Clone)]
 pub struct ExecutorMeta {
-    schema: Schema,
+    schema: Arc<Schema>,
     ret_field_types: Vec<FieldType>,
     id: i64,
     init_cap: usize,
@@ -218,6 +218,11 @@ impl ExecutorMeta {
     /// unconditionally, so a nil there is already a bug at this point.
     #[must_use]
     pub fn new(schema: Schema, id: i64, init_cap: usize, max_chunk_size: usize) -> Self {
+        Self::new_shared(Arc::new(schema), id, init_cap, max_chunk_size)
+    }
+
+    /// [`Self::new`] over a schema shared with its plan.
+    pub fn new_shared(schema: Arc<Schema>, id: i64, init_cap: usize, max_chunk_size: usize) -> Self {
         let ret_field_types = schema
             .columns
             .iter()

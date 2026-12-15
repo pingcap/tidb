@@ -542,7 +542,7 @@ pub fn new_stmt_record(info: &StmtExecInfo) -> StmtRecord {
         schema_name: info.schema_name.to_string(),
         digest: info.digest.to_string(),
         plan_digest,
-        stmt_type: info.stmt_ctx.stmt_type.clone(),
+        stmt_type: info.stmt_ctx.stmt_type.to_string(),
         normalized_sql: format_sql(&info.normalized_sql),
         table_names,
         is_internal: info.is_internal,
@@ -1444,7 +1444,7 @@ pub fn generate_stmt_exec_info_4_test(digest: &str) -> StmtExecInfo<'static> {
     ];
     let indexes = vec!["a".to_owned()];
     let mut sc = StmtSummaryStmtCtx::new();
-    sc.stmt_type = "Select".to_owned();
+    sc.stmt_type = "Select".into();
     sc.tables = tables;
     sc.index_names = indexes;
     sc.add_affected_rows(10000);

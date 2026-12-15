@@ -158,12 +158,13 @@ pub fn col_names_to_result_fields(
 /// with each field renamed to its `display_names` entry, built directly: a
 /// result set sends these with every execute, and the intermediate fields
 /// copied each name in both cases and the alias it then replaced.
-pub fn col_names_to_result_field_metadata<'a>(
+pub fn col_names_to_result_field_metadata<'a, 'n>(
     schema: &[ResultFieldTypeMetadata],
-    names: &[FieldNameMetadata],
+    names: impl IntoIterator<Item = &'n FieldNameMetadata, IntoIter: ExactSizeIterator>,
     default_db: &str,
     display_names: impl IntoIterator<Item = &'a str>,
 ) -> Vec<ResultFieldMetadata> {
+    let names = names.into_iter();
     assert_eq!(schema.len(), names.len());
     schema
         .iter()

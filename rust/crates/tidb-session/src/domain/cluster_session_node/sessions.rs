@@ -517,7 +517,7 @@ impl DomainSessions for Domain {
         // read at statement time rather than captured when the session opens.
         let catalog_versions = Arc::clone(&self.catalog);
         session.set_cluster_schema_version_source(Arc::new(move || {
-            catalog_versions.get_latest().schema_meta_version()
+            catalog_versions.latest_schema_meta_version()
         }));
         session.set_latest_info_schema(Arc::new(NodeLatestInfoSchema {
             catalog: Arc::clone(&self.catalog),
@@ -977,7 +977,7 @@ impl tidb_stats_handle_autoanalyze_exec::AutoAnalyzeSessionContext for ClusterSt
             session
                 .session
                 .vars()
-                .get_system(tidb_vardef::tidb_vars::TIDB_ENABLE_ANALYZE_SNAPSHOT)
+                .system_value(tidb_vardef::tidb_vars::TIDB_ENABLE_ANALYZE_SNAPSHOT)
                 .map(|value| tidb_vardef::option_values::tidb_opt_on(&value))
                 .map_err(|error| stats_session_error(format!("{error:?}")))
         })
@@ -1552,7 +1552,7 @@ impl tidb_domain_core::sys_session::DomainSysSession for ClusterStatsSessionCont
             Ok(session
                 .session
                 .vars()
-                .get_system(tidb_vardef::tidb_vars::TIDB_COST_MODEL_VERSION)
+                .system_value(tidb_vardef::tidb_vars::TIDB_COST_MODEL_VERSION)
                 .ok()
                 .and_then(|value| value.parse::<i64>().ok())
                 .unwrap_or(0))
@@ -1565,7 +1565,7 @@ impl tidb_domain_core::sys_session::DomainSysSession for ClusterStatsSessionCont
             Ok(session
                 .session
                 .vars()
-                .get_system(tidb_vardef::tidb_vars::TIDB_ENABLE_PAGING)
+                .system_value(tidb_vardef::tidb_vars::TIDB_ENABLE_PAGING)
                 .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value)))
         })
         .unwrap_or(false)

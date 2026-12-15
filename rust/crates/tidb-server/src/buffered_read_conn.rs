@@ -277,9 +277,9 @@ impl BufferedReadConn {
         let result = loop {
             self.state.read_stopped()?;
             // Go `netFD.Read` on a goroutine: the deadline first, then reads
-            // only as the netpoller reports the socket readable (a stale
-            // readiness costs one read that clears it). A TLS session may
-            // hold decrypted bytes the socket cannot report, so it reads first.
+            // only as the netpoller reports the socket readable (a short read
+            // clears the readiness: `Fd::wait_read`). A TLS session may hold
+            // decrypted bytes the socket cannot report, so it reads first.
             let speculative = !self.state.goroutine || self.tls;
             if speculative {
                 match self.stream.read_nonblocking(&mut self.buf[self.end..]) {
@@ -296,7 +296,8 @@ impl BufferedReadConn {
                     Err(error) => break Err(error),
                 };
                 let (stream, buf) = (&self.stream, &mut self.buf[self.end..]);
-                let waited = self.socket.wait_readable(deadline, &self.state.interrupt, || stream.read_nonblocking(buf));
+                let len = buf.len();
+                let waited = self.socket.wait_readable(deadline, &self.state.interrupt, len, || stream.read_nonblocking(buf));
                 self.state.end_poll();
                 match waited {
                     Err(error) if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::TimedOut) => {}

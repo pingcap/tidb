@@ -156,7 +156,7 @@ pub struct StmtSummaryStmtCtx {
     /// Go `StatementContext.OriginalSQL`.
     pub original_sql: std::sync::Arc<str>,
     /// Go `StatementContext.StmtType`.
-    pub stmt_type: String,
+    pub stmt_type: std::borrow::Cow<'static, str>,
     /// Go `StatementContext.Tables`.
     pub tables: Vec<TableEntry>,
     /// Go `StatementContext.IndexNames`.
@@ -1317,7 +1317,7 @@ impl StmtSummaryByDigest {
         self.keyspace_name.clear();
         self.keyspace_name.push_str(&sei.keyspace_name);
         self.plan_digest = plan_digest;
-        self.stmt_type.clone_from(&sei.stmt_ctx.stmt_type);
+        sei.stmt_ctx.stmt_type.as_ref().clone_into(&mut self.stmt_type);
         self.normalized_sql = format_sql(&sei.normalized_sql);
         self.table_names = table_names;
         self.history = VecDeque::new();

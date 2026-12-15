@@ -32,7 +32,7 @@ impl tidb_telemetry::Session for Session {
 
     fn cost_model_version(&self) -> i64 {
         self.vars
-            .get_system(tidb_vardef::tidb_vars::TIDB_COST_MODEL_VERSION)
+            .system_value(tidb_vardef::tidb_vars::TIDB_COST_MODEL_VERSION)
             .ok()
             .and_then(|value| value.parse::<i64>().ok())
             .unwrap_or(0)
@@ -40,7 +40,7 @@ impl tidb_telemetry::Session for Session {
 
     fn enable_paging(&self) -> bool {
         self.vars
-            .get_system(tidb_vardef::tidb_vars::TIDB_ENABLE_PAGING)
+            .system_value(tidb_vardef::tidb_vars::TIDB_ENABLE_PAGING)
             .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value))
     }
 
@@ -113,7 +113,7 @@ impl Session {
     /// Go `SessionVars.StoreBatchSize`.
     fn store_batch_size(&self) -> i64 {
         self.vars
-            .get_system(tidb_vardef::tidb_vars::TIDB_STORE_BATCH_SIZE)
+            .system_value(tidb_vardef::tidb_vars::TIDB_STORE_BATCH_SIZE)
             .ok()
             .and_then(|value| value.parse::<i64>().ok())
             .unwrap_or(0)

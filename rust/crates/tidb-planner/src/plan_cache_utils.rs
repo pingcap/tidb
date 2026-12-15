@@ -1308,10 +1308,10 @@ pub fn prepared_plan_cache_environment<S: PlanCacheSessionContext + ?Sized>(
             return cached.environment.clone();
         }
     }
-    let sql_select_limit = session.get_session_vars().get_system("sql_select_limit");
+    let sql_select_limit = session.get_session_vars().system_value("sql_select_limit");
     let read_staleness = session
         .get_session_vars()
-        .get_system(tidb_vardef::tidb_vars::TIDB_READ_STALENESS);
+        .system_value(tidb_vardef::tidb_vars::TIDB_READ_STALENESS);
     let environment = (sql_select_limit.as_deref() == Ok("18446744073709551615")
         && session.get_session_vars().snapshot_ts() == 0
         && !read_staleness
@@ -1355,7 +1355,7 @@ pub fn prepared_plan_cache_environment<S: PlanCacheSessionContext + ?Sized>(
                     .get_session_vars()
                     .get_system(tidb_vardef::tidb_vars::TIDB_ISOLATION_READ_ENGINES)
                     .unwrap_or_default(),
-                sql_select_limit.unwrap_or_default(),
+                sql_select_limit.map(std::borrow::Cow::into_owned).unwrap_or_default(),
                 in_transaction,
                 autocommit,
                 session
@@ -1367,14 +1367,14 @@ pub fn prepared_plan_cache_environment<S: PlanCacheSessionContext + ?Sized>(
             .with_no_backslash_escapes_in_like(
                 session
                     .get_session_vars()
-                    .get_system(tidb_vardef::tidb_vars::TIDB_ENABLE_NO_BACKSLASH_ESCAPES_IN_LIKE)
+                    .system_value(tidb_vardef::tidb_vars::TIDB_ENABLE_NO_BACKSLASH_ESCAPES_IN_LIKE)
                     .as_deref()
                     != Ok("OFF"),
             )
             .with_cache_admission(
                 session
                     .get_session_vars()
-                    .get_system(tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_MAX_PLAN_SIZE)
+                    .system_value(tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_MAX_PLAN_SIZE)
                     .ok()
                     .and_then(|value| value.parse::<u64>().ok())
                     .unwrap_or(tidb_vardef::defaults::DEF_TIDB_PLAN_CACHE_MAX_PLAN_SIZE as u64),
@@ -1396,7 +1396,7 @@ pub fn prepared_plan_cache_environment<S: PlanCacheSessionContext + ?Sized>(
             .with_opt_objective_determinate(
                 session
                     .get_session_vars()
-                    .get_system(tidb_vardef::tidb_vars::TIDB_OPT_OBJECTIVE)
+                    .system_value(tidb_vardef::tidb_vars::TIDB_OPT_OBJECTIVE)
                     .is_ok_and(|value| {
                         value
                             .eq_ignore_ascii_case(tidb_vardef::tidb_vars::OPT_OBJECTIVE_DETERMINATE)
@@ -1418,18 +1418,24 @@ pub fn prepared_plan_cache_environment<S: PlanCacheSessionContext + ?Sized>(
 pub fn prepared_plan_cache_environment_for_binding<S: PlanCacheSessionContext + ?Sized>(
     session: &S,
     binding_sql: Option<&str>,
-) -> Option<PreparedPlanCacheEnvironment> {
+) -> Option<std::sync::Arc<PreparedPlanCacheEnvironment>> {
     let environment = prepared_plan_cache_environment(session)?;
-    Some(
+    // Without a binding the key holds no binding SQL and no skip-stats bit:
+    // the memoized environment already is that key.
+    let Some(binding_sql) = binding_sql.filter(|sql| !sql.is_empty()) else {
+        return Some(environment);
+    };
+    let binding_sql = Some(binding_sql);
+    Some(std::sync::Arc::new(
         environment.as_ref().clone().with_binding_sql(
             binding_sql,
             session
                 .get_session_vars()
-                .get_system(tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_SKIP_STATS_ON_BINDING)
+                .system_value(tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_SKIP_STATS_ON_BINDING)
                 .as_deref()
                 != Ok("OFF"),
         ),
-    )
+    ))
 }
 
 #[cfg(test)]

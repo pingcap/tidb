@@ -613,8 +613,9 @@ impl LazySnapshotState {
                 .shared
                 .with_open(|transaction| make(transaction))
                 .map_err(StorageError::Backend)?;
-            if let Some(options) = &self.read_options {
-                snapshot.set_snapshot_read_options(options.clone());
+            // Read once, here: the snapshot opens once (`make` is consumed).
+            if let Some(options) = self.read_options.take() {
+                snapshot.set_snapshot_read_options(options);
             }
             if let Some(context) = &self.kv_context {
                 snapshot.set_statement_kv_context(context);
@@ -651,10 +652,11 @@ impl fmt::Debug for LazySnapshot {
 impl ClusterSnapshot for LazySnapshot {
     fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
         let mut state = self.state();
-        if let Some(opened) = state.opened.as_mut() {
-            opened.set_snapshot_read_options(options.clone());
+        // Kept only for the open still to come.
+        match state.opened.as_mut() {
+            Some(opened) => opened.set_snapshot_read_options(options),
+            None => state.read_options = Some(options),
         }
-        state.read_options = Some(options);
     }
 
     fn set_statement_kv_context(&self, context: &tidb_kv::StatementKvContextCell) {

@@ -133,7 +133,7 @@ impl ProviderSessionVars for ActivationVars<'_> {
     fn retry_limit(&self) -> i64 {
         self.session
             .vars()
-            .get_system(tidb_vardef::tidb_vars::TIDB_RETRY_LIMIT)
+            .system_value(tidb_vardef::tidb_vars::TIDB_RETRY_LIMIT)
             .ok()
             .and_then(|value| value.parse::<i64>().ok())
             .unwrap_or(tidb_vardef::defaults::DEF_TIDB_RETRY_LIMIT)
@@ -1095,7 +1095,7 @@ impl TxnManager {
         }
         let cdc_write_source = session
             .vars()
-            .get_system(tidb_vardef::tidb_vars::TIDB_CDC_WRITE_SOURCE)
+            .system_value(tidb_vardef::tidb_vars::TIDB_CDC_WRITE_SOURCE)
             .ok()
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(0);

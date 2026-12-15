@@ -106,7 +106,7 @@ pub fn select_fields(columns: &[(String, FieldType)]) -> Vec<ResultFieldMetadata
 /// no fields to derive and takes [`select_fields`]' shape.
 pub fn result_set_fields(
     columns: &[(String, FieldType)],
-    (output_names, current_db): (&[tidb_datatype::FieldNameMetadata], &str),
+    (output_names, current_db): (&tidb_datatype::OutputNames, &str),
 ) -> Vec<ResultFieldMetadata> {
     if output_names.len() != columns.len() {
         return select_fields(columns);
@@ -119,7 +119,7 @@ pub fn result_set_fields(
     // which the integration results pin.
     tidb_executor::adapter::col_names_to_result_field_metadata(
         &schema,
-        output_names,
+        output_names.iter(),
         current_db,
         columns.iter().map(|(name, _)| name.as_str()),
     )
