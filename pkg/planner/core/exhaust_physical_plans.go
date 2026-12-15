@@ -352,7 +352,79 @@ func constructIndexJoinStatic(
 		FromDecorrelatedApply: p.FromDecorrelatedApply && outerIdx == 0,
 	}.Init(p.SCtx(), p.StatsInfo().ScaleByExpectCnt(p.SCtx().GetSessionVars(), prop.ExpectedCnt), p.QueryBlockOffset(), chReqProps...)
 	join.SetSchema(p.Schema())
+	join.HelperPlan = buildIndexJoinHelperPlan(p, prop, outerIdx)
+	if join.HelperPlan != nil && !indexJoinHelperOrdered(prop) {
+		join.HelperLazy = true
+		join.HelperInnerRows = join.HelperPlan.StatsInfo().RowCount
+	} else if join.HelperPlan != nil {
+		join.FallbackPlan = buildIndexJoinFallbackPlan(p, prop, outerIdx)
+		for _, item := range prop.SortItems {
+			join.HelperSortCols = append(join.HelperSortCols, item.Col)
+			join.HelperSortDesc = append(join.HelperSortDesc, item.Desc)
+		}
+		join.HelperExpectedCnt = prop.ExpectedCnt
+		join.HelperOuterRows = outerStats.RowCount
+	}
 	return []base.PhysicalPlan{join}
+}
+
+// indexJoinHelperOrdered reports whether the join's outer side is read in a required order
+// under an early-stopping parent. How many outer rows such a join reads depends on how many
+// of them find a match, which is exactly what a wrong inner estimate gets wrong.
+func indexJoinHelperOrdered(prop *property.PhysicalProperty) bool {
+	return !prop.IsSortItemEmpty() && prop.ExpectedCnt < math.MaxFloat64/2
+}
+
+// buildIndexJoinHelperPlan (PROTOTYPE) returns a standalone plan of the inner side of an
+// index join, which gives the executor a second way to answer the lookups. It is attached
+// when tidb_enable_adaptive_plan is on. For an ordered join under an early-stopping parent
+// the executor starts it with the join; for any other join it starts it only when the outer
+// side proves large (see PhysicalIndexJoin.HelperLazy).
+func buildIndexJoinHelperPlan(p *logicalop.LogicalJoin, prop *property.PhysicalProperty, outerIdx int) base.PhysicalPlan {
+	// The join's own row estimate is deliberately not consulted: an underestimated inner
+	// side (the case the helper exists for) makes the join look smaller than the limit.
+	p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBEnableAdaptivePlan)
+	if !p.SCtx().GetSessionVars().EnableAdaptivePlan {
+		return nil
+	}
+	helperProp := &property.PhysicalProperty{TaskTp: property.RootTaskType, ExpectedCnt: math.MaxFloat64,
+		CTEProducerStatus: prop.CTEProducerStatus, NoCopPushDown: prop.NoCopPushDown}
+	t, err := physicalop.FindBestTask(p.Children()[1-outerIdx], helperProp)
+	if err != nil || t == nil || t.Invalid() {
+		return nil
+	}
+	// The plan carries state the plan cache does not clone.
+	p.SCtx().GetSessionVars().StmtCtx.SetSkipPlanCache("index join helper scan prototype")
+	return t.ConvertToRootTask(p.SCtx()).Plan()
+}
+
+// buildIndexJoinFallbackPlan (PROTOTYPE) returns an unordered plan of the whole join that is
+// an index join in the opposite direction: the helper's side drives and the ordered side is
+// looked up. The join hint is overridden while it is built, and the property uses an
+// ExpectedCnt that no other request uses so that the forced plan is not reused elsewhere.
+func buildIndexJoinFallbackPlan(p *logicalop.LogicalJoin, prop *property.PhysicalProperty, outerIdx int) base.PhysicalPlan {
+	saved := p.PreferJoinType
+	if outerIdx == 0 {
+		p.PreferJoinType = h.PreferLeftAsINLJInner
+	} else {
+		p.PreferJoinType = h.PreferRightAsINLJInner
+	}
+	defer func() { p.PreferJoinType = saved }()
+	fallbackProp := &property.PhysicalProperty{TaskTp: property.RootTaskType, ExpectedCnt: math.MaxFloat64 / 2,
+		CTEProducerStatus: prop.CTEProducerStatus, NoCopPushDown: prop.NoCopPushDown}
+	t, err := physicalop.FindBestTask(p, fallbackProp)
+	if err != nil || t == nil || t.Invalid() {
+		// The opposite direction cannot be an index join (e.g. no usable index, or a
+		// conflicting hint). Any unordered plan of the join is a correct fallback.
+		p.PreferJoinType = saved
+		fallbackProp = &property.PhysicalProperty{TaskTp: property.RootTaskType, ExpectedCnt: math.MaxFloat64 / 4,
+			CTEProducerStatus: prop.CTEProducerStatus, NoCopPushDown: prop.NoCopPushDown}
+		t, err = physicalop.FindBestTask(p, fallbackProp)
+		if err != nil || t == nil || t.Invalid() {
+			return nil
+		}
+	}
+	return t.ConvertToRootTask(p.SCtx()).Plan()
 }
 
 // completePhysicalIndexJoin

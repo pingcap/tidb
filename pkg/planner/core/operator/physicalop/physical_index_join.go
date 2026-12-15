@@ -70,6 +70,31 @@ type PhysicalIndexJoin struct {
 	// FromDecorrelatedApply is true only when this IndexJoin keeps the original
 	// Apply outer/inner order after decorrelation.
 	FromDecorrelatedApply bool
+
+	// HelperPlan (PROTOTYPE) is a standalone plan of the inner side, without the join keys
+	// as access conditions. The executor runs it concurrently with the per-outer-row
+	// lookups; once it has produced the whole inner side, the remaining outer rows are
+	// joined against its in-memory result instead of looking the inner side up in storage.
+	HelperPlan base.PhysicalPlan
+	// HelperLazy (PROTOTYPE) makes the executor start the helper only once it has read so
+	// many outer rows that the lookups made so far cost about as much as building the
+	// helper result; HelperInnerRows is the estimated size of that result. This turns an
+	// index join whose outer side is larger than estimated into an in-memory join, without
+	// paying for the build when the outer side is as small as estimated.
+	HelperLazy      bool
+	HelperInnerRows float64
+	// FallbackPlan (PROTOTYPE) is a complete, unordered plan of this join that starts from
+	// the inner side (the helper's side) and looks the outer side up. When the helper
+	// finishes and shows that only a few inner rows exist, the executor runs it and sorts
+	// its output by HelperSortCols rather than continuing the ordered outer scan.
+	FallbackPlan base.PhysicalPlan
+	// HelperSortCols / HelperSortDesc are the order this join must output.
+	HelperSortCols []*expression.Column
+	HelperSortDesc []bool
+	// HelperExpectedCnt is the number of rows the parent needs, HelperOuterRows the
+	// estimated size of the outer side.
+	HelperExpectedCnt float64
+	HelperOuterRows   float64
 }
 
 // Init initializes PhysicalIndexJoin.
@@ -156,6 +181,27 @@ func (p *PhysicalIndexJoin) ExplainInfoInternal(normalized bool, isIndexMergeJoi
 	evalCtx := exprCtx.GetEvalCtx()
 	buffer := new(strings.Builder)
 	buffer.WriteString(p.JoinType.String())
+	if p.HelperPlan != nil && normalized {
+		// Keeps the plan digest apart from the same join without a helper.
+		buffer.WriteString(", helper")
+		if p.HelperLazy {
+			buffer.WriteString("(lazy)")
+		}
+		if p.FallbackPlan != nil {
+			buffer.WriteString(", fallback")
+		}
+	}
+	if p.HelperPlan != nil && !normalized {
+		buffer.WriteString(", helper:")
+		buffer.WriteString(p.HelperPlan.ExplainID().String())
+		if p.HelperLazy {
+			buffer.WriteString("(lazy)")
+		}
+		if p.FallbackPlan != nil {
+			buffer.WriteString(", fallback:")
+			buffer.WriteString(p.FallbackPlan.ExplainID().String())
+		}
+	}
 	buffer.WriteString(", inner:")
 	if normalized {
 		buffer.WriteString(p.Children()[p.InnerChildIdx].TP())
@@ -381,6 +427,17 @@ func (p *PhysicalIndexJoin) ResolveIndices() (err error) {
 	err = p.PhysicalSchemaProducer.ResolveIndices()
 	if err != nil {
 		return err
+	}
+	if p.HelperPlan != nil {
+		// The helper plan is not a child, so the recursive resolution does not reach it.
+		if err = p.HelperPlan.ResolveIndices(); err != nil {
+			return err
+		}
+	}
+	if p.FallbackPlan != nil {
+		if err = p.FallbackPlan.ResolveIndices(); err != nil {
+			return err
+		}
 	}
 	lSchema := p.Children()[0].Schema()
 	rSchema := p.Children()[1].Schema()

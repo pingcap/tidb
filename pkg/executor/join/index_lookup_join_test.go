@@ -214,3 +214,53 @@ func TestIndexJoinInnerResultCleanup(t *testing.T) {
 		})
 	}
 }
+
+func TestIndexJoinHelperShouldFallback(t *testing.T) {
+	helperWithRows := func(n int) *indexJoinHelperResult {
+		rows := chunk.NewList([]*types.FieldType{types.NewFieldType(mysql.TypeLonglong)}, 32, 1024)
+		for i := range n {
+			chk := chunk.NewChunkWithCapacity([]*types.FieldType{types.NewFieldType(mysql.TypeLonglong)}, 1)
+			chk.AppendInt64(0, int64(i))
+			rows.AppendRow(chk.GetRow(0))
+		}
+		return &indexJoinHelperResult{rows: rows}
+	}
+	cases := []struct {
+		name               string
+		expectedCnt, outer float64
+		consumed, returned int
+		inner              int
+		fallback           bool
+	}{
+		// Fewer inner rows than the rows needed: the ordered scan would read everything left.
+		{"fewer matches than needed", 500, 1000000, 0, 0, 100, true},
+		// Enough matches, but still far fewer lookups than outer entries to read.
+		{"few matches", 500, 1000000, 0, 0, 2000, true},
+		// 500 of 40,000 matches needs about 12,500 outer entries; 40,000 lookups cost more.
+		{"many matches", 500, 1000000, 0, 0, 40000, false},
+		// Nothing more is needed.
+		{"limit already reached", 500, 1000000, 100000, 500, 600, false},
+		// The ordered scan is nearly done, so finishing it is cheaper than the lookups.
+		{"outer almost consumed", 500, 1000000, 999000, 10, 100, false},
+		// A small page out of a moderate number of matches: keep walking.
+		{"small page", 50, 1000000, 0, 0, 5000, false},
+		// The outer side is a join: 2,045 helper rows, but the scan has read more than its
+		// estimate and returned 9 rows, so the remaining 41 need far more than the lookups.
+		{"observed rate is low", 50, 27502, 30000, 9, 2045, true},
+		// Same, but the scan is about to finish at the observed rate.
+		{"observed rate is enough", 50, 27502, 30000, 45, 2045, false},
+		// Too few outer rows consumed to trust the observed rate.
+		{"too little observed", 50, 1000000, 500, 0, 5000, false},
+		// No inner rows at all: the ordered scan could never stop early.
+		{"empty inner side", 500, 1000000, 0, 0, 0, true},
+	}
+	for _, c := range cases {
+		e := &IndexLookUpJoin{
+			BaseExecutor:        exec.NewBaseExecutor(mock.NewContext(), nil, 1),
+			FallbackExpectedCnt: c.expectedCnt,
+			FallbackOuterRows:   c.outer,
+			consumedOuterRows:   c.consumed,
+		}
+		require.Equal(t, c.fallback, e.shouldFallback(helperWithRows(c.inner), c.returned), c.name)
+	}
+}
