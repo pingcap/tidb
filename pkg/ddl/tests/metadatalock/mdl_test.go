@@ -362,7 +362,7 @@ func TestMDLRRUpdateSchema(t *testing.T) {
 	case err := <-txnStarted:
 		require.NoError(t, err)
 	default:
-		t.Fatal("transaction did not start during index backfill")
+		t.Fatal("transaction did not start after the first StateWriteReorganization schema sync and before index backfill")
 	}
 
 	tk.MustQuery("select v from t_backfill where k = 1").Check(testkit.Rows("100"))

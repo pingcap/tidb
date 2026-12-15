@@ -5,6 +5,11 @@ exports_files(
     visibility = ["//pkg/planner/core/casetest/plancache:__pkg__"],
 )
 
+exports_files(
+    ["preprocess.go"],
+    visibility = ["//pkg/ddl/tests/metadatalock:__pkg__"],
+)
+
 go_library(
     name = "core",
     srcs = [
