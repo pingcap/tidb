@@ -2159,6 +2159,57 @@ func runSnapshotRestore(c context.Context, mgr *conn.Mgr, g glue.Glue, cmdName s
 	return nil
 }
 
+func newSplitRegionInvalidator(cache *tikv.RegionCache, codec tikv.Codec) func(context.Context, [][]byte) {
+	if cache == nil {
+		log.Warn("region cache unavailable for restore split points")
+		return nil
+	}
+	return func(ctx context.Context, splitKeys [][]byte) {
+		if len(splitKeys) == 0 {
+			return
+		}
+		start := time.Now()
+		keyspace := codec.GetKeyspace()
+		var invalid, lookups, invalidationCalls int
+		for _, encodedKey := range splitKeys {
+			if ctx.Err() != nil {
+				break
+			}
+			// Check the keyspace before decoding because the codec may log keys with unexpected prefixes.
+			if len(encodedKey) == 0 || !bytes.HasPrefix(encodedKey, keyspace) {
+				invalid++
+				continue
+			}
+			key, err := codec.DecodeKey(encodedKey)
+			if err != nil || len(key) == 0 {
+				invalid++
+				continue
+			}
+			lookups++
+			loc := cache.TryLocateKey(key)
+			if loc == nil || bytes.Equal(key, loc.StartKey) {
+				continue
+			}
+			// A point strictly inside the cached region indicates that its boundaries may be stale.
+			cache.InvalidateCachedRegion(loc.Region)
+			invalidationCalls++
+		}
+		fields := []zap.Field{
+			zap.Int("input", len(splitKeys)),
+			zap.Int("invalid_keys", invalid),
+			zap.Int("lookups", lookups),
+			zap.Int("invalidation_calls", invalidationCalls),
+			zap.Bool("canceled", ctx.Err() != nil),
+			zap.Duration("elapsed", time.Since(start)),
+		}
+		if invalid > 0 {
+			log.Warn("skipped invalid restore split keys while checking cached regions", fields...)
+		} else {
+			log.Info("checked cached regions at restore split points", fields...)
+		}
+	}
+}
+
 func checkPreallocIDReusable(ctx context.Context, cfg *SnapshotRestoreConfig, hash []byte, checkpointExist bool) (prealloc *checkpoint.PreallocIDs, err error) {
 	if !checkpointExist {
 		return nil, nil
