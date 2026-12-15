@@ -176,7 +176,7 @@ pub struct PointSnapshotStats {
 /// Go point readers report from `Close` after reading SnapshotRuntimeStats.
 pub struct PointIndexUsageExec {
     child: Box<dyn Executor>,
-    table: TableCommon,
+    table: std::sync::Arc<TableCommon>,
     /// The statement's store the point read went through (Go's snapshot).
     store: Box<dyn tidb_kv::storage::TableStorage>,
     stats: Option<UsedStatsInfoForTable>,
@@ -196,7 +196,7 @@ impl PointIndexUsageExec {
     /// Wraps a point executor so it reports its index usage when it closes.
     pub fn new(
         child: Box<dyn Executor>,
-        table: TableCommon,
+        table: std::sync::Arc<TableCommon>,
         store: Box<dyn tidb_kv::storage::TableStorage>,
         stats: Option<UsedStatsInfoForTable>,
         collector: Option<Arc<StmtIndexUsageCollector>>,

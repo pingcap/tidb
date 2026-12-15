@@ -108,7 +108,7 @@ pub(crate) fn append_point_row(
 pub struct PointGetExecutor {
     meta: ExecutorMeta,
     /// Go `tblInfo` with its columns and indexes.
-    table: TableCommon,
+    table: std::sync::Arc<TableCommon>,
     /// The snapshot this reader reads (Go's `txn` / `snapshot`).
     store: Box<dyn tidb_kv::storage::TableStorage>,
     /// Go `handle`, set by a handle plan.
@@ -183,7 +183,7 @@ impl PointGetExecutor {
     #[must_use]
     pub(crate) fn new_by_handle(
         meta: ExecutorMeta,
-        table: TableCommon,
+        table: std::sync::Arc<TableCommon>,
         store: Box<dyn tidb_kv::storage::TableStorage>,
         handle: TableHandle,
         output_columns: Vec<HandleOutputColumn>,
@@ -196,7 +196,7 @@ impl PointGetExecutor {
     #[must_use]
     pub(crate) fn new_by_unique_index(
         meta: ExecutorMeta,
-        table: TableCommon,
+        table: std::sync::Arc<TableCommon>,
         store: Box<dyn tidb_kv::storage::TableStorage>,
         index_id: i64,
         index_values: Vec<Datum>,
@@ -208,7 +208,7 @@ impl PointGetExecutor {
 
     fn new(
         meta: ExecutorMeta,
-        table: TableCommon,
+        table: std::sync::Arc<TableCommon>,
         store: Box<dyn tidb_kv::storage::TableStorage>,
         handle: Option<TableHandle>,
         idx: Option<(i64, Vec<Datum>)>,
@@ -407,7 +407,7 @@ impl PointGetExecutor {
                     if kept.is_empty() {
                         return Ok(());
                     }
-                    self.table.restrict_read_to_partitions(&kept);
+                    std::sync::Arc::make_mut(&mut self.table).restrict_read_to_partitions(&kept);
                 }
                 self.handle.clone().ok_or_else(|| ExecError::unsupported("a point get lost its retained handle"))?
             }

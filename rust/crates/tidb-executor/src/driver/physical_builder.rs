@@ -4897,7 +4897,7 @@ fn build_point_get(
         let child = Box::new(
             PointGetExecutor::new_by_unique_index(
                 executor_meta,
-                (*table).clone(),
+                std::sync::Arc::clone(&table),
                 point_store(&table, ctx),
                 index_id,
                 index_values.into_iter().next().expect("checked one key"),
@@ -4911,7 +4911,7 @@ fn build_point_get(
         );
         return Ok(wrap_point_index_usage(
             child,
-            std::sync::Arc::unwrap_or_clone(table),
+            table,
             catalog,
             ctx,
             Some(index_id),
@@ -4928,7 +4928,7 @@ fn build_point_get(
     let child = Box::new(
         PointGetExecutor::new_by_handle(
             executor_meta,
-            (*table).clone(),
+            std::sync::Arc::clone(&table),
             point_store(&table, ctx),
             handles.into_iter().next().expect("checked one handle"),
             output_columns,
@@ -4939,7 +4939,7 @@ fn build_point_get(
     );
     Ok(wrap_point_index_usage(
         child,
-        std::sync::Arc::unwrap_or_clone(table),
+        table,
         catalog,
         ctx,
         None,
@@ -4993,7 +4993,7 @@ fn build_batch_point_get(
         let child = Box::new(
             BatchPointGetExec::new_by_unique_index(
                 executor_meta,
-                (*table).clone(),
+                std::sync::Arc::clone(&table),
                 point_store(&table, ctx),
                 index_id,
                 index_values,
@@ -5007,7 +5007,7 @@ fn build_batch_point_get(
         );
         return Ok(wrap_point_index_usage(
             child,
-            std::sync::Arc::unwrap_or_clone(table),
+            table,
             catalog,
             ctx,
             Some(index_id),
@@ -5045,7 +5045,7 @@ fn build_batch_point_get(
     let child = Box::new(
         BatchPointGetExec::new_by_handles(
             executor_meta,
-            (*table).clone(),
+            std::sync::Arc::clone(&table),
             point_store(&table, ctx),
             handles,
             output_columns,
@@ -5057,7 +5057,7 @@ fn build_batch_point_get(
     );
     Ok(wrap_point_index_usage(
         child,
-        std::sync::Arc::unwrap_or_clone(table),
+        table,
         catalog,
         ctx,
         None,
@@ -5093,7 +5093,7 @@ fn configure_point_snapshot_read(
 
 fn wrap_point_index_usage(
     child: Box<dyn Executor>,
-    table: tidb_table::tables::TableCommon,
+    table: std::sync::Arc<tidb_table::tables::TableCommon>,
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
     index_id: Option<i64>,
