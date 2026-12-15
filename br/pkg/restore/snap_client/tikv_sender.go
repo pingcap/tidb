@@ -277,7 +277,8 @@ type RestoreTablesContext struct {
 	// tool client
 	Glue glue.Glue
 
-	// InvalidateSplitRegions receives the planned split keys after successful ingestion.
+	// InvalidateSplitRegions runs after successful ingestion because reads during
+	// ingestion can repopulate stale routes before checksum planning.
 	InvalidateSplitRegions func(context.Context, [][]byte)
 }
 

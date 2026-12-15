@@ -20,26 +20,17 @@ import (
 	"time"
 
 	"github.com/pingcap/log"
-	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/tikv/client-go/v2/tikv"
 	"go.uber.org/zap"
 )
 
-func newSplitRegionInvalidator(store kv.Storage) func(context.Context, [][]byte) {
-	var cache *tikv.RegionCache
-	var codec tikv.Codec
-	if provider, ok := store.(interface{ GetRegionCache() *tikv.RegionCache }); ok {
-		cache = provider.GetRegionCache()
-		if cache != nil {
-			codec = store.GetCodec()
-		}
+func newSplitRegionInvalidator(cache *tikv.RegionCache, codec tikv.Codec) func(context.Context, [][]byte) {
+	if cache == nil {
+		log.Warn("region cache unavailable for restore split points")
+		return nil
 	}
 	return func(ctx context.Context, splitKeys [][]byte) {
 		if len(splitKeys) == 0 {
-			return
-		}
-		if cache == nil || codec == nil {
-			log.Warn("region cache unavailable for restore split points", zap.Int("input", len(splitKeys)))
 			return
 		}
 		start := time.Now()
@@ -72,7 +63,6 @@ func newSplitRegionInvalidator(store kv.Storage) func(context.Context, [][]byte)
 			zap.Int("input", len(splitKeys)),
 			zap.Int("invalid_keys", invalid),
 			zap.Int("lookups", lookups),
-			zap.Int("skipped", lookups-invalidationCalls),
 			zap.Int("invalidation_calls", invalidationCalls),
 			zap.Bool("canceled", ctx.Err() != nil),
 			zap.Duration("elapsed", time.Since(start)),

@@ -2072,7 +2072,8 @@ func runSnapshotRestore(c context.Context, mgr *conn.Mgr, g glue.Glue, cmdName s
 	// Incremental snapshots lack the metadata needed to validate checksums.
 	checksumEnabled := cfg.Checksum && !client.IsIncremental()
 	store := mgr.GetStorage()
-	compactProtectStartKey, compactProtectEndKey := encodeCompactAndCheckKey(store.GetCodec(), preAllocRange)
+	codec := store.GetCodec()
+	compactProtectStartKey, compactProtectEndKey := encodeCompactAndCheckKey(codec, preAllocRange)
 	rtCtx := snapclient.RestoreTablesContext{
 		LogProgress:    cfg.LogProgress,
 		SplitSizeBytes: kvConfigs.MergeRegionSize.Value,
@@ -2093,7 +2094,7 @@ func runSnapshotRestore(c context.Context, mgr *conn.Mgr, g glue.Glue, cmdName s
 		Glue: g,
 	}
 	if checksumEnabled {
-		rtCtx.InvalidateSplitRegions = newSplitRegionInvalidator(store)
+		rtCtx.InvalidateSplitRegions = newSplitRegionInvalidator(mgr.GetStore().GetRegionCache(), codec)
 	}
 	if err := client.RestoreTables(ctx, rtCtx); err != nil {
 		return errors.Trace(err)

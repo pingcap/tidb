@@ -54,15 +54,6 @@ func (splitRegionTestPD) LoadKeyspace(context.Context, string) (*keyspacepb.Keys
 	}, nil
 }
 
-type splitRegionTestStorage struct {
-	kv.Storage
-	cache *tikv.RegionCache
-	codec tikv.Codec
-}
-
-func (s splitRegionTestStorage) GetRegionCache() *tikv.RegionCache { return s.cache }
-func (s splitRegionTestStorage) GetCodec() tikv.Codec              { return s.codec }
-
 func TestInvalidateRestoreSplitRegions(t *testing.T) {
 	for _, version := range []string{"V1", "V2"} {
 		t.Run(version, func(t *testing.T) {
@@ -78,6 +69,7 @@ func TestInvalidateRestoreSplitRegions(t *testing.T) {
 				require.NoError(t, err)
 			}
 			codec := codecPD.GetCodec()
+			require.Nil(t, newSplitRegionInvalidator(nil, codec))
 			encode := func(s string) []byte { return codec.EncodeKey([]byte(s)) }
 			_, regions, _ := testutils.BootstrapWithMultiRegions(cluster, encode("b"), encode("x"))
 			cache := tikv.NewRegionCache(codecPD)
@@ -88,7 +80,7 @@ func TestInvalidateRestoreSplitRegions(t *testing.T) {
 			_, err = cache.LocateKey(bo, []byte("z"))
 			require.NoError(t, err)
 
-			invalidate := newSplitRegionInvalidator(splitRegionTestStorage{cache: cache, codec: codec})
+			invalidate := newSplitRegionInvalidator(cache, codec)
 			parent := regions[1]
 			for _, key := range []string{"f", "k", "u"} {
 				next, peer := cluster.AllocID(), cluster.AllocID()
@@ -133,10 +125,6 @@ func TestInvalidateRestoreSplitRegions(t *testing.T) {
 			require.Nil(t, cache.TryLocateKey([]byte("z")), "last cached range has an unbounded end")
 		})
 	}
-
-	// A storage without a cache, or with a nil cache, still permits restore.
-	newSplitRegionInvalidator(struct{ kv.Storage }{})(context.Background(), [][]byte{[]byte("x")})
-	newSplitRegionInvalidator(splitRegionTestStorage{})(context.Background(), [][]byte{[]byte("x")})
 }
 
 // Pause at the next key so a reader can install an intermediate routing view.
@@ -184,20 +172,35 @@ func (c *splitDelayedPD) BatchScanRegions(ctx context.Context, ranges []router.K
 }
 
 func TestRestoreSplitRefill(t *testing.T) {
-	for _, timing := range []string{"between points", "after check", "tail only", "expired during check", "delayed PD response"} {
+	const (
+		betweenPoints      = "between points"
+		afterCheck         = "after check"
+		tailOnly           = "tail only"
+		expiredDuringCheck = "expired during check"
+		delayedPDResponse  = "delayed PD response"
+	)
+	for _, timing := range []string{betweenPoints, afterCheck, tailOnly, expiredDuringCheck, delayedPDResponse} {
 		t.Run(timing, func(t *testing.T) {
 			var cluster testutils.Cluster
 			var parent uint64
 			observer := &splitChecksumClient{}
-			var delayedSplit func()
+			table := &model.TableInfo{ID: 200}
+			first := tablecodec.EncodeRowKeyWithHandle(table.ID, kv.IntHandle(10))
+			second := tablecodec.EncodeRowKeyWithHandle(table.ID, kv.IntHandle(20))
+			split := func(key []byte) {
+				next, peer := cluster.AllocID(), cluster.AllocID()
+				cluster.Split(parent, next, key, []uint64{peer}, peer)
+				parent = next
+			}
+
 			store, err := mockstore.NewMockStore(mockstore.WithStoreType(mockstore.MockTiKV),
 				mockstore.WithPDClientHijacker(func(client pd.Client) pd.Client {
-					if timing != "delayed PD response" {
+					if timing != delayedPDResponse {
 						return client
 					}
 					// NewKVStore needs the codec wrapper to remain the outer client.
 					codecPD := client.(*tikv.CodecPDClient)
-					codecPD.Client = &splitDelayedPD{Client: codecPD.Client, afterScan: sync.OnceFunc(func() { delayedSplit() })}
+					codecPD.Client = &splitDelayedPD{Client: codecPD.Client, afterScan: sync.OnceFunc(func() { split(second) })}
 					return codecPD
 				}),
 				mockstore.WithClientHijacker(func(client tikv.Client) tikv.Client {
@@ -210,24 +213,14 @@ func TestRestoreSplitRefill(t *testing.T) {
 				}))
 			require.NoError(t, err)
 			defer store.Close()
-			cache := store.(interface{ GetRegionCache() *tikv.RegionCache }).GetRegionCache()
+			cache := store.(tikv.Storage).GetRegionCache()
 			ctx := context.Background()
 			bo := tikv.NewBackoffer(ctx, 1000)
-			table := &model.TableInfo{ID: 200}
-			first := tablecodec.EncodeRowKeyWithHandle(table.ID, kv.IntHandle(10))
-			second := tablecodec.EncodeRowKeyWithHandle(table.ID, kv.IntHandle(20))
 			load := func() *tikv.KeyLocation {
 				loc, err := cache.LocateKey(bo, second)
 				require.NoError(t, err)
 				return loc
 			}
-			split := func(key []byte) {
-				next, peer := cluster.AllocID(), cluster.AllocID()
-				cluster.Split(parent, next, key, []uint64{peer}, peer)
-				parent = next
-			}
-
-			delayedSplit = func() { split(second) }
 			original := load()
 			split(first)
 			refill := func() {
@@ -238,22 +231,22 @@ func TestRestoreSplitRefill(t *testing.T) {
 			}
 			codec := splitReadCodec{Codec: store.GetCodec(), beforeDecode: func(key []byte) {
 				switch timing {
-				case "between points":
+				case betweenPoints:
 					if bytes.Equal(key, second) {
 						refill()
 					}
-				case "expired during check":
+				case expiredDuringCheck:
 					if bytes.Equal(key, first) {
 						cache.InvalidateCachedRegion(original.Region)
 						split(second)
 					}
 				}
 			}}
-			invalidate := newSplitRegionInvalidator(splitRegionTestStorage{cache: cache, codec: codec})
+			invalidate := newSplitRegionInvalidator(cache, codec)
 			invalidate(ctx, [][]byte{first, second})
 			require.Nil(t, cache.TryLocateKey(second))
-			if timing == "after check" || timing == "tail only" {
-				if timing == "after check" {
+			if timing == afterCheck || timing == tailOnly {
+				if timing == afterCheck {
 					// A miss at the scan start would reload the entire range from PD.
 					_, err = cache.LocateKey(bo, tablecodec.EncodeRowKeyWithHandle(table.ID, kv.IntHandle(1)))
 					require.NoError(t, err)
@@ -273,7 +266,7 @@ func TestRestoreSplitRefill(t *testing.T) {
 			require.NoError(t, err)
 			// MockTiKV returns one KV per successful checksum fragment, including retries.
 			require.Equal(t, uint64(3), result.TotalKvs)
-			if timing == "after check" || timing == "delayed PD response" {
+			if timing == afterCheck || timing == delayedPDResponse {
 				require.Positive(t, observer.epochErrors.Load(), "stale refill must exercise Cop retry")
 			} else {
 				require.Zero(t, observer.epochErrors.Load())
@@ -367,7 +360,7 @@ func TestInvalidateRewrittenRestoreSplitRegions(t *testing.T) {
 
 			newRegion, newPeer := cluster.AllocID(), cluster.AllocID()
 			cluster.Split(regions[1], newRegion, splitKeys[0], []uint64{newPeer}, newPeer)
-			invalidate := newSplitRegionInvalidator(splitRegionTestStorage{cache: cache, codec: targetCodec})
+			invalidate := newSplitRegionInvalidator(cache, targetCodec)
 			if tc.targetV2 {
 				_, err := cache.LocateKey(bo, probeStart)
 				require.NoError(t, err)
