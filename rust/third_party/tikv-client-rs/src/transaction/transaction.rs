@@ -8998,7 +8998,7 @@ impl<PdC: PdClient> Committer<PdC> {
                 .clone()
                 .store_for_key(&Key::from(next.clone()))
                 .await?;
-            let region_end = store.region_with_leader.region.end_key;
+            let region_end = store.region_with_leader.region.end_key.clone();
             let end = if region_end.is_empty() || region_end >= exclusive_end {
                 exclusive_end.clone()
             } else {
@@ -9109,7 +9109,7 @@ impl<PdC: PdClient> Committer<PdC> {
             if let Some(error) = response.error {
                 return Err(Error::KeyError(error));
             }
-            let region_end = store.region_with_leader.region.end_key;
+            let region_end = store.region_with_leader.region.end_key.clone();
             if region_end.is_empty() || region_end >= exclusive_end {
                 return Ok(());
             }

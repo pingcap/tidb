@@ -916,3 +916,29 @@ fn unknown_execute_keeps_the_previous_statements_warnings() {
     assert_eq!(errno(session.run("DEALLOCATE PREPARE nonexist")), 8111);
     assert_eq!(codes(&mut session), ["8111"]);
 }
+
+/// Go `RebuildPlan4CachedPlan` rebuilds a cached UPDATE through its select
+/// plan only (`rebuildRange` of `Update.SelectPlan`); its assignments read
+/// the execute's parameters when the update runs. A repeated binary EXECUTE
+/// of a point UPDATE whose assignment casts its parameter (`c = ?` on a CHAR
+/// column) is a plan-cache hit: counted on the hit counter, not the miss
+/// counter, and writing each execute's own values.
+#[test]
+fn a_repeated_point_update_with_a_cast_assignment_hits_the_plan_cache() {
+    use tidb_param::PreparedValue::{SignedLongLong, String as Text};
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("create table t (id int primary key, k int, c char(120))");
+    tk.must_exec("insert into t values (1, 1, 'a'), (2, 2, 'b')");
+    let (id, _, _, err) = tk.prepare_stmt("update t set c=? where id=?");
+    assert!(err.is_none());
+    let (_, err) = tk.execute_prepared_stmt(id, &[Text(b"x".to_vec()), SignedLongLong(1)]);
+    assert!(err.is_none());
+    let hits = tidb_planner_core_metrics::get_plan_cache_hit_counter(false).get();
+    let misses = tidb_planner_core_metrics::plan_cache_miss_counter(false).get();
+    let (_, err) = tk.execute_prepared_stmt(id, &[Text(b"y".to_vec()), SignedLongLong(2)]);
+    assert!(err.is_none());
+    assert_eq!(tidb_planner_core_metrics::get_plan_cache_hit_counter(false).get() - hits, 1.0);
+    assert_eq!(tidb_planner_core_metrics::plan_cache_miss_counter(false).get() - misses, 0.0);
+    tk.must_query("select @@last_plan_from_cache").check(["1"]);
+    tk.must_query("select id, c from t order by id").check(["1 x", "2 y"]);
+}

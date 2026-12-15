@@ -745,7 +745,7 @@ pub fn update_tikv_ru_v2_from_exec_details_v2(
     let Some(ru) = details.ru_v2.as_mut() else {
         return;
     };
-    let weights = get_global_config().tikv_client.ruv2;
+    let weights = with_global_config(|config| config.tikv_client.ruv2);
     if read_rpc_count != 0 {
         ru.read_rpc_count = ru.read_rpc_count.wrapping_add(read_rpc_count as u64);
     }

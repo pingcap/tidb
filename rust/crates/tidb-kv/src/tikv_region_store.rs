@@ -751,8 +751,8 @@ fn pd_region(region: tikv_client::RegionWithLeader) -> crate::region_map::PdRegi
             .region_epoch
             .as_ref()
             .map(|epoch| (epoch.conf_ver, epoch.version)),
-        start_key: region.region.start_key,
-        end_key: region.region.end_key,
+        start_key: region.region.start_key.clone(),
+        end_key: region.region.end_key.clone(),
     }
 }
 

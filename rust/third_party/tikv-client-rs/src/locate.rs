@@ -497,8 +497,7 @@ pub struct ReplicaCandidate {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 #[doc(hidden)]
 pub struct ReplicaSelectorState {
-    attempts: HashMap<u64, u8>,
-    attempted_time: HashMap<u64, Duration>,
+    attempts: ReplicaAttempts,
     deadline_exceeded: HashSet<u64>,
     data_is_not_ready: HashSet<u64>,
     leader_busy_peer_id: Option<u64>,
@@ -512,6 +511,73 @@ pub struct ReplicaSelectorState {
     pending_backoffs: HashMap<u64, PendingBackoff>,
 }
 
+/// client-go `replica.attempts` and `replica.attemptedTime` of the replicas
+/// one request tried. A region has a few peers: they are kept inline, so a
+/// send records its attempt without allocating.
+#[derive(Clone, Debug, Default)]
+struct ReplicaAttempts {
+    inline: [ReplicaAttempt; INLINE_REPLICAS],
+    len: usize,
+    overflow: Vec<ReplicaAttempt>,
+}
+
+const INLINE_REPLICAS: usize = 5;
+
+/// A tried peer: its attempt count and attempted time, each present once
+/// recorded (as the per-peer entries of a map).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ReplicaAttempt {
+    peer_id: u64,
+    attempts: Option<u8>,
+    attempted_time: Option<Duration>,
+}
+
+impl ReplicaAttempts {
+    fn entries(&self) -> impl Iterator<Item = &ReplicaAttempt> {
+        self.inline[..self.len].iter().chain(self.overflow.iter())
+    }
+
+    fn get(&self, peer_id: u64) -> Option<&ReplicaAttempt> {
+        self.entries().find(|entry| entry.peer_id == peer_id)
+    }
+
+    fn entry(&mut self, peer_id: u64) -> &mut ReplicaAttempt {
+        if let Some(index) = self.inline[..self.len].iter().position(|entry| entry.peer_id == peer_id) {
+            return &mut self.inline[index];
+        }
+        if let Some(index) = self.overflow.iter().position(|entry| entry.peer_id == peer_id) {
+            return &mut self.overflow[index];
+        }
+        let fresh = ReplicaAttempt {
+            peer_id,
+            ..Default::default()
+        };
+        if self.len < INLINE_REPLICAS {
+            self.inline[self.len] = fresh;
+            self.len += 1;
+            &mut self.inline[self.len - 1]
+        } else {
+            self.overflow.push(fresh);
+            self.overflow.last_mut().expect("just pushed")
+        }
+    }
+}
+
+/// Equal when the same peers carry the same records, in any order (the maps
+/// these replace compared so).
+impl PartialEq for ReplicaAttempts {
+    fn eq(&self, other: &Self) -> bool {
+        let recorded = |entry: &&ReplicaAttempt| entry.attempts.is_some() || entry.attempted_time.is_some();
+        self.entries().filter(recorded).count() == other.entries().filter(recorded).count()
+            && self
+                .entries()
+                .filter(recorded)
+                .all(|entry| other.get(entry.peer_id) == Some(entry))
+    }
+}
+
+impl Eq for ReplicaAttempts {}
+
 const MAX_REPLICA_ATTEMPTS: u8 = 10;
 const MAX_REPLICA_ATTEMPT_TIME: Duration = Duration::from_secs(50);
 
@@ -523,7 +589,10 @@ struct PendingBackoff {
 
 impl ReplicaSelectorState {
     pub fn attempts(&self, peer_id: u64) -> u8 {
-        self.attempts.get(&peer_id).copied().unwrap_or_default()
+        self.attempts
+            .get(peer_id)
+            .and_then(|entry| entry.attempts)
+            .unwrap_or_default()
     }
 
     pub fn data_is_not_ready(&self, peer_id: u64) -> bool {
@@ -531,27 +600,27 @@ impl ReplicaSelectorState {
     }
 
     pub(crate) fn attempted_time(&self, peer_id: u64) -> Duration {
-        self.attempted_time
-            .get(&peer_id)
-            .copied()
+        self.attempts
+            .get(peer_id)
+            .and_then(|entry| entry.attempted_time)
             .unwrap_or_default()
     }
 
     pub(crate) fn record_attempt(&mut self, peer_id: u64) {
-        self.attempts
-            .entry(peer_id)
-            .and_modify(|attempts| *attempts = attempts.saturating_add(1))
-            .or_insert(1);
+        let entry = self.attempts.entry(peer_id);
+        entry.attempts = Some(entry.attempts.map_or(1, |attempts| attempts.saturating_add(1)));
     }
 
     /// Source records wall-clock RPC duration against both the logical target
     /// and a forwarding proxy. Saturation keeps a pathological duration from
     /// wrapping the selector's 50-second exhaustion boundary.
     pub(crate) fn record_attempted_time(&mut self, peer_id: u64, duration: Duration) {
-        self.attempted_time
-            .entry(peer_id)
-            .and_modify(|elapsed| *elapsed = elapsed.saturating_add(duration))
-            .or_insert(duration);
+        let entry = self.attempts.entry(peer_id);
+        entry.attempted_time = Some(
+            entry
+                .attempted_time
+                .map_or(duration, |elapsed| elapsed.saturating_add(duration)),
+        );
     }
 
     pub(crate) fn is_exhausted(
@@ -601,8 +670,9 @@ impl ReplicaSelectorState {
 
     pub(crate) fn total_attempts(&self) -> u32 {
         self.attempts
-            .values()
-            .map(|attempts| u32::from(*attempts))
+            .entries()
+            .filter_map(|entry| entry.attempts)
+            .map(u32::from)
             .sum()
     }
 
@@ -653,9 +723,9 @@ impl ReplicaSelectorState {
             MAX_REPLICA_ATTEMPTS,
             Some(MAX_REPLICA_ATTEMPT_TIME),
         ) {
-            self.attempts
-                .insert(leader_peer_id, MAX_REPLICA_ATTEMPTS - 1);
-            self.attempted_time.remove(&leader_peer_id);
+            let entry = self.attempts.entry(leader_peer_id);
+            entry.attempts = Some(MAX_REPLICA_ATTEMPTS - 1);
+            entry.attempted_time = None;
         }
         self.no_leader.remove(&leader_peer_id);
         self.suspect_not_leader.remove(&leader_peer_id);
@@ -873,6 +943,56 @@ impl MixedReplicaSelection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// client-go keeps `attempts` and `attemptedTime` on each tried replica:
+    /// every peer's records stay its own however many peers a request tries,
+    /// and two selectors that tried the same peers alike are equal.
+    #[test]
+    fn each_tried_replica_keeps_its_attempts_and_time() {
+        let mut state = ReplicaSelectorState::default();
+        for peer in 1..=7 {
+            for _ in 0..peer {
+                state.record_attempt(peer);
+            }
+            state.record_attempted_time(peer, Duration::from_millis(peer));
+        }
+        for peer in 1..=7 {
+            assert_eq!(state.attempts(peer), peer as u8);
+            assert_eq!(state.attempted_time(peer), Duration::from_millis(peer));
+        }
+        assert_eq!(state.attempts(8), 0);
+        assert_eq!(state.total_attempts(), (1..=7).sum::<u32>());
+
+        let mut reversed = ReplicaSelectorState::default();
+        for peer in (1..=7).rev() {
+            reversed.record_attempted_time(peer, Duration::from_millis(peer));
+            for _ in 0..peer {
+                reversed.record_attempt(peer);
+            }
+        }
+        assert_eq!(state, reversed);
+        reversed.record_attempt(3);
+        assert_ne!(state, reversed);
+
+        // A peer with only an attempt differs from one with an attempt and a
+        // recorded zero time, as the maps' entries did.
+        let mut attempt_only = ReplicaSelectorState::default();
+        attempt_only.record_attempt(1);
+        let mut with_time = attempt_only.clone();
+        with_time.record_attempted_time(1, Duration::ZERO);
+        assert_ne!(attempt_only, with_time);
+
+        // `replica.onUpdateLeader`: an exhausted hinted leader keeps one
+        // last attempt and loses its attempted time.
+        let mut exhausted = ReplicaSelectorState::default();
+        for _ in 0..MAX_REPLICA_ATTEMPTS {
+            exhausted.record_attempt(2);
+        }
+        exhausted.record_attempted_time(2, Duration::from_secs(1));
+        exhausted.record_not_leader(1, 2);
+        assert_eq!(exhausted.attempts(2), MAX_REPLICA_ATTEMPTS - 1);
+        assert_eq!(exhausted.attempted_time(2), Duration::ZERO);
+    }
 
     #[test]
     #[allow(non_snake_case)]

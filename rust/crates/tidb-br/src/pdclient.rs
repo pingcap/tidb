@@ -146,6 +146,7 @@ pub struct PdRegion {
 
 impl From<tikv_client::RegionWithLeader> for PdRegion {
     fn from(r: tikv_client::RegionWithLeader) -> Self {
+        let r = r.into_data();
         Self {
             meta: r.region,
             leader: r.leader,
