@@ -1472,7 +1472,26 @@ func matchPartialOrderProperty(path *util.AccessPath, partialOrderInfo *property
 // column in nullsHighColIdxs, every group is split into the ranges where that column is NULL and the ranges where
 // it is not. A keep-order scan returns NULLs first, so a merge sort that orders NULLs high needs them in separate
 // groups. The index columns before a nullsHighColIdxs column must be constant within each range.
+//
+// The grouping is only valid when those columns hold a single value in each range. That is checked when the plan is
+// built, but ranges rebuilt later (plan cache parameters, correlated columns) can lose it: `c = ? OR c = ?` gives
+// two point ranges for (1, 3) and one range [1,2] for (1, 2). An error is returned then, so a cached plan is
+// abandoned and the statement is optimized again.
 func GroupRangesByCols(ranges []*ranger.Range, groupByColIdxs, nullsHighColIdxs []int) ([][]*ranger.Range, error) {
+	for _, ran := range ranges {
+		for _, colIdx := range groupByColIdxs {
+			if !rangeColIsPoint(ran, colIdx) {
+				return nil, errors.Errorf("unexpected range %v when grouping by index column %d", ran, colIdx)
+			}
+		}
+		for _, nullsHighColIdx := range nullsHighColIdxs {
+			for colIdx := range nullsHighColIdx {
+				if !rangeColIsPoint(ran, colIdx) {
+					return nil, errors.Errorf("unexpected range %v when splitting NULLs of index column %d", ran, nullsHighColIdx)
+				}
+			}
+		}
+	}
 	groups := [][]*ranger.Range{ranges}
 	if len(groupByColIdxs) > 0 {
 		var err error
@@ -1498,6 +1517,15 @@ func GroupRangesByCols(ranges []*ranger.Range, groupByColIdxs, nullsHighColIdxs 
 		groups = split
 	}
 	return groups, nil
+}
+
+// rangeColIsPoint reports whether the range restricts the index column colIdx to a single value.
+func rangeColIsPoint(ran *ranger.Range, colIdx int) bool {
+	if len(ran.LowVal) <= colIdx || len(ran.HighVal) <= colIdx {
+		return false
+	}
+	cmpResult, err := ran.LowVal[colIdx].Compare(types.DefaultStmtNoWarningContext, &ran.HighVal[colIdx], ran.Collators[colIdx])
+	return err == nil && cmpResult == 0
 }
 
 // splitRangesByNull splits the ranges into the parts where the index column colIdx is NULL and is not NULL. The

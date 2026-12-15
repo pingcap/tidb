@@ -193,6 +193,31 @@ func TestNullsHighOrderPlanCache(t *testing.T) {
 	tk.MustQuery("execute st using @x").Check(testkit.Rows("<nil>", "1"))
 	tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
 
+	// The cached plan groups the ranges by c, which holds one value in each of [1,1] and [3,3]. The rebuilt
+	// ranges for (1, 2) are merged into [1,2], so the grouping no longer applies and the plan must not be reused.
+	tk.MustExec("create table t2 (c int, a int, key k(c, a))")
+	tk.MustExec("insert into t2 values (1, 7), (2, 3), (3, 1), (1, null)")
+	for _, where := range []string{"c = ? or c = ?", "c in (?, ?)"} {
+		tk.MustExec("prepare st from 'select c, a from t2 use index(k) where " + where + " order by a is null, a'")
+		tk.MustExec("set @x = 1, @y = 3")
+		tk.MustQuery("execute st using @x, @y").Check(testkit.Rows("3 1", "1 7", "1 <nil>"))
+		tk.MustQuery("execute st using @x, @y").Check(testkit.Rows("3 1", "1 7", "1 <nil>"))
+		tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
+		tk.MustExec("set @y = 2")
+		tk.MustQuery("execute st using @x, @y").Check(testkit.Rows("2 3", "1 7", "1 <nil>"))
+		tk.MustExec("set @y = 3")
+		tk.MustQuery("execute st using @x, @y").Check(testkit.Rows("3 1", "1 7", "1 <nil>"))
+
+		// The same grouping serves a plain ORDER BY through the IN-list merge sort.
+		tk.MustExec("prepare st from 'select c, a from t2 use index(k) where " + where + " order by a'")
+		tk.MustExec("set @x = 1, @y = 3")
+		tk.MustQuery("execute st using @x, @y").Check(testkit.Rows("1 <nil>", "3 1", "1 7"))
+		tk.MustQuery("execute st using @x, @y").Check(testkit.Rows("1 <nil>", "3 1", "1 7"))
+		tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
+		tk.MustExec("set @y = 2")
+		tk.MustQuery("execute st using @x, @y").Check(testkit.Rows("1 <nil>", "2 3", "1 7"))
+	}
+
 	// The CASE values are parameters, so the cached plan must not rely on their order.
 	tk.MustExec("prepare st from 'select a from t use index(ia) order by case when a is null then ? else ? end, a'")
 	tk.MustExec("set @x = 1, @y = 0")
