@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"math/rand"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -2976,5 +2977,107 @@ func TestFastAdminCheckPropagateSessionVarsToSysSession(t *testing.T) {
 	for _, tz := range []string{"+00:00", "+08:00"} {
 		tk.MustExec("set time_zone = ?", tz)
 		tk.MustExec("admin check index t_partial idx")
+	}
+}
+
+func TestFastAdminCheckMVHashPushdown(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set tidb_enable_fast_table_check = on, tidb_executor_concurrency = 4")
+	oldSize := executor.CheckTableFastBucketSize.Swap(2)
+	defer executor.CheckTableFastBucketSize.Store(oldSize)
+
+	tk.MustExec(`create table t (j json, flag int, id int primary key,
+		index m ((cast(j->'$.tags' as signed array))) where flag = 1)`)
+	tk.MustExec(`insert into t with recursive s as (select 1 n union all select n+1 from s where n<512)
+		select json_object('tags', json_array(n,n,n+1,n+2)), n%3<>0, n from s`)
+	for _, shift := range []int{512, 1024, 2048} {
+		tk.MustExec("insert into t select j, flag, id+? from t", shift)
+	}
+	tk.MustExec("admin check index t m")
+	tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
+	require.NoError(t, err)
+	idx := tbl.Meta().Indices[0].Clone()
+	idx.MVIndex = false
+	op, err := tables.NewIndex(tbl.Meta().ID, tbl.Meta(), idx)
+	require.NoError(t, err)
+	txn, err := store.Begin()
+	require.NoError(t, err)
+	require.NoError(t, op.Delete(mock.NewContext().GetTableCtx(), txn, types.MakeDatums(int64(5)), kv.IntHandle(5)))
+	require.NoError(t, txn.Commit(context.Background()))
+
+	for _, push := range []bool{true, false} {
+		if !push {
+			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/expression/PushDownTestSwitcher", `return("")`)
+		}
+		var scans, filtered [2]atomic.Int32
+		ctx := context.WithValue(context.Background(), "CheckSelectRequestHook", func(req *kv.Request) {
+			var dag tipb.DAGRequest
+			if !assert.NoError(t, dag.Unmarshal(req.Data)) {
+				return
+			}
+			side := 0
+			if dag.Executors[0].IdxScan != nil {
+				side = 1
+			}
+			round := scans[side].Add(1)
+			proj := dag.Executors[len(dag.Executors)-1].Projection.GetExprs()
+			if !push {
+				assert.Empty(t, proj)
+				assert.Len(t, dag.Executors, 1)
+				return
+			}
+			if side == 0 {
+				assert.True(t, slices.ContainsFunc(proj, func(e *tipb.Expr) bool { return e.Sig == tipb.ScalarFuncSig_JsonExtractSig }))
+			}
+			if round == 1 {
+				return
+			}
+			if assert.NotEmpty(t, proj) {
+				assert.Equal(t, tipb.ScalarFuncSig_CRC32, proj[len(proj)-1].Sig)
+				assert.Len(t, dag.OutputOffsets, len(proj))
+			}
+			if round > 2 {
+				conds := dag.Executors[1].Selection.GetConditions()
+				if assert.NotEmpty(t, conds) {
+					eq := conds[len(conds)-1]
+					assert.Equal(t, tipb.ScalarFuncSig_EQInt, eq.Sig)
+					assert.Equal(t, tipb.ScalarFuncSig_ModIntUnsignedUnsigned, eq.Children[0].Sig)
+					assert.Equal(t, tipb.ScalarFuncSig_CRC32, eq.Children[0].Children[0].Sig)
+					filtered[side].Add(1)
+				}
+			}
+		})
+		_, err = tk.ExecWithContext(ctx, "admin check index t m")
+		require.True(t, consistency.ErrAdminCheckInconsistent.Equal(err), err)
+		require.Contains(t, err.Error(), "handle: 5")
+		require.Equal(t, scans[0].Load(), scans[1].Load())
+		if push {
+			require.GreaterOrEqual(t, filtered[0].Load(), int32(2))
+			require.Equal(t, filtered[0].Load(), filtered[1].Load())
+		} else {
+			testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/expression/PushDownTestSwitcher")
+		}
+	}
+
+	tk.MustExec(`create table p (k varchar(16), j json, primary key(k(3)) clustered, index m ((cast(j as signed array))))`)
+	tk.MustExec(`insert into p values ('abcdef','[1,2]')`)
+	tk.MustExec(`create table g (id int primary key, j json, unique index m ((cast(j as unsigned array))) global) partition by hash(id) partitions 2`)
+	tk.MustExec(`insert into g values (1,'[1,2]'),(2,'[3,4]')`)
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/forceAdminCheckBucketed", "return(true)")
+	for _, name := range []string{"p", "g"} {
+		var indexes atomic.Int32
+		ctx := context.WithValue(context.Background(), "CheckSelectRequestHook", func(req *kv.Request) {
+			var dag tipb.DAGRequest
+			if assert.NoError(t, dag.Unmarshal(req.Data)) {
+				assert.Len(t, dag.Executors, 1)
+				if dag.Executors[0].IdxScan != nil {
+					indexes.Add(1)
+				}
+			}
+		})
+		tk.MustExecWithContext(ctx, "admin check index "+name+" m")
+		require.Equal(t, int32(2), indexes.Load())
 	}
 }
