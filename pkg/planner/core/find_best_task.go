@@ -2805,7 +2805,7 @@ func applySkipScanToCopTask(candidate *candidatePath, cop *physicalop.CopTask) b
 // convertToIndexMergeScan builds the index merge scan for intersection or union cases.
 func convertToIndexMergeScan(ds *logicalop.DataSource, prop *property.PhysicalProperty, candidate *candidatePath,
 	accessesCommitTS bool) (task base.Task, err error) {
-	if accessesCommitTS {
+	if accessesCommitTS && !ds.InternalRowVersion {
 		return base.InvalidTask, nil
 	}
 	if prop.IsFlashProp() || prop.TaskTp == property.CopSingleReadTaskType {
@@ -2893,7 +2893,8 @@ func convertToIndexMergeScan(ds *logicalop.DataSource, prop *property.PhysicalPr
 	if (prop.ExpectedCnt + cost.ToleranceFactor) < ds.StatsInfo().RowCount {
 		totalRowCount *= prop.ExpectedCnt / ds.StatsInfo().RowCount
 	}
-	needTableScan := !canBuildSingleMVIndexOnlyIndexMerge(ds, path)
+	// The transaction needs the table record's commit TS, even for a covering index.
+	needTableScan := accessesCommitTS || !canBuildSingleMVIndexOnlyIndexMerge(ds, path)
 	var ts base.PhysicalPlan
 	if needTableScan {
 		var remainingFilters2 []expression.Expression

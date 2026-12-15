@@ -127,6 +127,8 @@ type DataSource struct {
 	// 1. use `inside insert`, `update`, `delete` or `select for update` statement
 	// 2. isolation level is RC
 	IsForUpdateRead bool `hash64-equals:"true"`
+	// InternalRowVersion is true when only the transaction needs _tidb_commit_ts.
+	InternalRowVersion bool
 
 	// contain unique index and the first field is tidb_shard(),
 	// such as (tidb_shard(a), a ...), the fields are more than 2

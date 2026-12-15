@@ -368,6 +368,35 @@ func TestTiFlashExtraColumnPrune(t *testing.T) {
 		tk.MustHavePlan(indexLookUpSQL, "IndexLookUp")
 		tk.MustNotHavePlan(indexLookUpSQL, "IndexReader")
 
+		// IndexMerge can fetch an internal row version from the table probe.
+		// An explicit reference rules it out only for the referenced table alias.
+		tk.MustExec("begin pessimistic")
+		const hint = "/*+ use_index_merge(t_commit_ts, idx_b, idx_c) */ "
+		const from = "from t_commit_ts where b = 1 or c = 1"
+		tk.MustNotHavePlan("select _tidb_commit_ts "+from, "IndexMerge")
+		for _, sql := range []string{
+			"update " + hint + "t_commit_ts set b = b + 1 where b = 1 or c = 1",
+			"delete " + hint + from,
+			"select " + hint + "a " + from + " for update",
+			"select /*+ use_index_merge(x, idx_b, idx_c) */ y._tidb_commit_ts " +
+				"from t_commit_ts x join t_commit_ts y on x.a = y.a where x.b = 1 or x.c = 1 for update",
+		} {
+			tk.MustHavePlan(sql, "IndexMerge")
+			tk.MustHavePlan(sql, "TableRowIDScan")
+		}
+		for _, sql := range []string{
+			"select " + hint + "_tidb_commit_ts " + from,
+			"select " + hint + "_tidb_commit_ts " + from + " for update",
+			"select " + hint + "a " + from + " order by _tidb_commit_ts for update",
+			"select /*+ use_index_merge(x, idx_b, idx_c) */ x._tidb_commit_ts " +
+				"from t_commit_ts x join t_commit_ts y on x.a = y.a where x.b = 1 or x.c = 1 for update",
+			"update " + hint + "t_commit_ts set b = (_tidb_commit_ts > 0) where b = 1 or c = 1",
+			"delete " + hint + "from t_commit_ts where (b = 1 or c = 1) and _tidb_commit_ts > 0",
+		} {
+			tk.MustContainErrMsg("explain "+sql, "Can't find a proper physical plan")
+		}
+		tk.MustExec("rollback")
+
 		tk.MustExec("set @@tidb_isolation_read_engines = 'tiflash'")
 		tk.MustHavePlan(sql, "TableFullScan")
 		require.True(t, tk.HasTiFlashPlan(sql))

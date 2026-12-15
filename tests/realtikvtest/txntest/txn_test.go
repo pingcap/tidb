@@ -1304,10 +1304,14 @@ func testRowVersionSQLInputs(t *testing.T, store kv.Storage) {
 		{"optimistic", "update rv_inputs set v=v+1 where id=1"},
 		{"optimistic", "update rv_inputs set v=v+1 where id in (1,7)"},
 		{"optimistic", "update rv_inputs use index(i) set v=v+1 where i<12"},
+		// Only the secondary index matches. Its commit TS predates the table row.
+		{"optimistic", "update /*+ use_index_merge(rv_inputs,primary,i) */ rv_inputs set v=v+1 where id=7 or i=11"},
+		{"optimistic", "delete /*+ use_index_merge(rv_inputs,primary,i) */ from rv_inputs where id=7 or i=11"},
 		{"optimistic", "delete from rv_inputs where v=5"},
 		{"optimistic", "insert into rv_inputs values(4,11,7) on duplicate key update v=v+1"},
 		{"optimistic", "replace into rv_inputs values(4,11,7)"},
 		{"pessimistic", "select id from rv_inputs where v=5 for update"},
+		{"pessimistic", "select /*+ use_index_merge(rv_inputs,primary,i) */ id from rv_inputs where id=7 or i=11 for update"},
 		{"pessimistic", "select id from rv_inputs where v=5 for share"},
 	} {
 		tk.MustExec("delete from rv_inputs")

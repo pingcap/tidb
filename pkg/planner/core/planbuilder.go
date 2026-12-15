@@ -225,6 +225,9 @@ type PlanBuilder struct {
 	currentBlockExpand *logicalop.LogicalExpand
 	// colMapper stores the column that must be pre-resolved.
 	colMapper map[*ast.ColumnNameExpr]int
+	// rowVersionSources maps the commit TS column of each table alias to its source.
+	// An explicit SQL reference removes that alias from consideration.
+	rowVersionSources map[int64]*logicalop.DataSource
 	// visitInfo is used for privilege check.
 	visitInfo     []visitInfo
 	tableHintInfo []*hint.PlanHints
@@ -1729,7 +1732,7 @@ func (b *PlanBuilder) buildSelectLock(src base.LogicalPlan, lock *ast.SelectLock
 	}.Init(b.ctx)
 	if kv.EnableExpectedRowVersion {
 		selectLock.RowVersionCols = make(map[int64]logicalop.LockRowSource)
-		collectLockRowSources(src, selectLock.RowVersionCols)
+		b.collectLockRowSources(src, selectLock.RowVersionCols)
 	}
 	selectLock.SetChildren(src)
 	return selectLock, nil
@@ -1737,7 +1740,7 @@ func (b *PlanBuilder) buildSelectLock(src base.LogicalPlan, lock *ast.SelectLock
 
 // Use the handle column's unique ID so a self join keeps the partition and
 // version of each alias paired with its own physical record key.
-func collectLockRowSources(p base.LogicalPlan, sources map[int64]logicalop.LockRowSource) {
+func (b *PlanBuilder) collectLockRowSources(p base.LogicalPlan, sources map[int64]logicalop.LockRowSource) {
 	if ds, ok := p.(*logicalop.DataSource); ok {
 		if ds.HandleCols == nil || ds.TableInfo.TempTableType != model.TempTableNone {
 			return
@@ -1752,12 +1755,25 @@ func collectLockRowSources(p base.LogicalPlan, sources map[int64]logicalop.LockR
 			}
 		}
 		if source.Version != nil {
+			b.markInternalRowVersion(source.Version)
 			sources[ds.HandleCols.GetCol(0).UniqueID] = source
 		}
 		return
 	}
 	for _, child := range p.Children() {
-		collectLockRowSources(child, sources)
+		b.collectLockRowSources(child, sources)
+	}
+}
+
+func (b *PlanBuilder) initRowVersionSources() {
+	if kv.EnableExpectedRowVersion && b.rowVersionSources == nil {
+		b.rowVersionSources = make(map[int64]*logicalop.DataSource)
+	}
+}
+
+func (b *PlanBuilder) markInternalRowVersion(col *expression.Column) {
+	if ds := b.rowVersionSources[col.UniqueID]; ds != nil {
+		ds.InternalRowVersion = true
 	}
 }
 
