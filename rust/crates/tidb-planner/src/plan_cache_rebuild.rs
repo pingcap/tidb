@@ -540,12 +540,12 @@ fn bind_plan_expressions(
             &mut aggregation.group_by_items,
             context,
         )?,
-        PhysicalPlan::Dml(dml) => {
-            for expression in dml.update_expressions.iter_mut().flatten() {
-                bind_expression(expression, context)?;
-            }
-        }
-        PhysicalPlan::Limit(_)
+        // Go `rebuildRange` rebuilds an Update or Delete through its
+        // `SelectPlan` only (below): the assignments are evaluated when the
+        // update runs, reading this execute's parameters (`Constant.Eval`),
+        // so rebuilding them needs no statement.
+        PhysicalPlan::Dml(_)
+        | PhysicalPlan::Limit(_)
         | PhysicalPlan::TableScan(_)
         | PhysicalPlan::TableSample(_)
         | PhysicalPlan::MemTable(_)
