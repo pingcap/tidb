@@ -41,6 +41,12 @@ type stmt struct {
 // word is one of these is a command, not a query, even without a "--" prefix.
 var testerCommands = map[string]bool{}
 
+// queryCommands are the mysql-tester commands that run SQL themselves.
+var queryCommands = map[string]bool{
+	"query": true, "eval": true, "query_vertical": true, "query_horizontal": true,
+	"send": true, "reap": true, "send_eval": true, "single_query": true,
+}
+
 func init() {
 	for _, c := range strings.Fields(`connection query connect sleep real_sleep inc dec source
 		disconnect let echo while end system result require save_master_pos sync_with_master
@@ -92,6 +98,12 @@ func loadStmts(path string) ([]stmt, error) {
 		case cmd == "echo":
 			if !concurrent {
 				stmts = append(stmts, stmt{echo: strings.TrimSpace(arg) + "\n", line: line, isEcho: true})
+			}
+		case queryCommands[cmd]:
+			// These run SQL whose output is recorded; treat it like an
+			// unechoed query so that it is compared strictly.
+			if len(stmts) > 0 {
+				stmts[len(stmts)-1].hasUnechoed = true
 			}
 		case cmd == "sorted_result":
 			sorted = true

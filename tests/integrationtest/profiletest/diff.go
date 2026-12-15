@@ -224,10 +224,14 @@ func classify(p *profile, s stmt, baseline, actual string, strict bool) category
 	return catRows
 }
 
+// varItem matches one system variable in a select list, with an optional
+// alias: "@@a", "@@session.b as x", "@@c y".
+const varItem = "@@[\\w.`]+(\\s+(as\\s+)?[\\w`\"']+)?"
+
 // varSelectRe matches a SELECT of system variables only, such as
 // "select @@a, @@session.b as x;", and varRefRe one variable in its list.
 var (
-	varSelectRe = regexp.MustCompile("(?is)^select\\s+(@@[\\w.`]+(\\s+as\\s+\\w+)?(\\s*,\\s*@@[\\w.`]+(\\s+as\\s+\\w+)?)*)\\s*;?\\s*$")
+	varSelectRe = regexp.MustCompile("(?is)^select\\s+(" + varItem + "(\\s*,\\s*" + varItem + ")*)\\s*;?\\s*$")
 	varRefRe    = regexp.MustCompile("@@[\\w.`]+")
 )
 

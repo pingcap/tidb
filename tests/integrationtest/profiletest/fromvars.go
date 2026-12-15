@@ -57,6 +57,10 @@ func isEnvironmentVar(name string) bool {
 	return false
 }
 
+// batchUnescaper undoes the escaping that mysql applies to values in batch
+// (tab-separated) output.
+var batchUnescaper = strings.NewReplacer(`\\`, `\`, `\t`, "\t", `\n`, "\n", `\0`, "\x00")
+
 // parseShowVariables reads the output of SHOW GLOBAL VARIABLES. It accepts
 // tab-separated output (mysql -B) and the boxed table that the mysql client
 // prints interactively.
@@ -82,6 +86,7 @@ func parseShowVariables(text string) map[string]string {
 			if !ok {
 				continue
 			}
+			value = batchUnescaper.Replace(value)
 		}
 		name = strings.ToLower(name)
 		if name == "variable_name" {
@@ -148,7 +153,8 @@ func isTesterOverride(name string) bool {
 
 // quoteTOML writes integers bare and everything else as a TOML string.
 func quoteTOML(v string) string {
-	if _, err := strconv.ParseInt(v, 10, 64); err == nil {
+	// Only a canonical integer is a valid bare TOML value: "02" is not.
+	if n, err := strconv.ParseInt(v, 10, 64); err == nil && strconv.FormatInt(n, 10) == v {
 		return v
 	}
 	// A TOML basic string, which does not accept every Go escape (\a, \x..).

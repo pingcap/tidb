@@ -17,6 +17,7 @@ package main
 import (
 	"database/sql"
 	"fmt"
+	"math/big"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -181,16 +182,11 @@ func sameValue(a, b string) bool {
 		case "OFF", "FALSE":
 			return "0"
 		}
-		// Integers are compared exactly: float64 cannot tell apart large
-		// values, such as one that the server clamped to the maximum.
-		if _, err := strconv.ParseInt(s, 10, 64); err == nil {
-			return s
-		}
-		if _, err := strconv.ParseUint(s, 10, 64); err == nil {
-			return s
-		}
-		if f, err := strconv.ParseFloat(s, 64); err == nil {
-			return strconv.FormatFloat(f, 'g', -1, 64)
+		// Numbers are compared exactly, in any notation ("1e+06" and
+		// "1000000"): float64 cannot tell apart large integers, such as a
+		// value that the server clamped to the maximum.
+		if r, ok := new(big.Rat).SetString(s); ok {
+			return r.RatString()
 		}
 		return s
 	}

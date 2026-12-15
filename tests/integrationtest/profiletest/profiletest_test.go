@@ -100,6 +100,7 @@ func TestClassify(t *testing.T) {
 		{"recommend index", "recommend index run;", "x\n1\n", "x\n2\n", catPlan},
 		{"reads variable", "select @@tidb_executor_concurrency;", "@@x\n5\n", "@@x\n2\n", catReadsVar},
 		{"reads session variable", "select @@session.tidb_executor_concurrency as c, @@sql_mode;", "c\t@@sql_mode\n5\tA\n", "c\t@@sql_mode\n2\tA\n", catReadsVar},
+		{"implicit alias", "select @@tidb_executor_concurrency c;", "c\n5\n", "c\n2\n", catReadsVar},
 		{"other variable changes", "select @@tidb_executor_concurrency, @@sql_mode;", "x\ty\n5\tA\n", "x\ty\n2\tB\n", catRows},
 		{"variable mixed with data", "select @@tidb_executor_concurrency, a from t;", "x\ta\n5\t1\n", "x\ta\n2\t3\n", catRows},
 		{"plan cache status", "select @@last_plan_from_cache;", "@@last_plan_from_cache\n1\n", "@@last_plan_from_cache\n0\n", catRows},
@@ -156,6 +157,7 @@ tidb_max_chunk_size = 32
 	require.False(t, sameValue("ON", "0"))
 	require.False(t, sameValue("5", "6"))
 	require.True(t, sameValue("0.9", "0.90"))
+	require.True(t, sameValue("1e+06", "1000000"))
 	// Equal as float64, but not the same integer.
 	require.False(t, sameValue("9223372036854775808", "9223372036854775807"))
 }
@@ -195,6 +197,11 @@ func TestFromVars(t *testing.T) {
 	require.Contains(t, text, "\n# sql_mode = \"ANSI\"")
 	require.Contains(t, text, "\n# tidb_max_chunk_size = 32 ")
 	require.Contains(t, text, "\n# no_such_variable_xyz = 1 ")
+
+	require.Equal(t, `"02"`, quoteTOML("02"))
+	require.Equal(t, "2", quoteTOML("2"))
+	// mysql -B escapes backslashes and tabs in values.
+	require.Equal(t, map[string]string{"init_connect": "a\\b\tc"}, parseShowVariables("init_connect\ta\\\\b\\tc\n"))
 
 	// Control characters must be written in a form the TOML loader accepts.
 	require.Equal(t, `"a\u0007\"b\\"`, quoteTOML("a\a\"b\\"))
@@ -244,6 +251,12 @@ func TestDiffFileUncertainOutput(t *testing.T) {
 	test = "explain select 1;\n--disable_query_log\nselect 1;\n"
 	fr = diffTexts(t, test, "explain select 1;\nid\nP\n1\n1\n", "explain select 1;\nid\nP\n1\n9\n")
 	require.Equal(t, 1, fr.counts[catRows])
+
+	// The same for SQL run through the query command.
+	test = "explain select 1;\n--query select 1;\n"
+	fr = diffTexts(t, test, "explain select 1;\nid\nP\n1\n1\n", "explain select 1;\nid\nP\n1\n9\n")
+	require.Equal(t, 1, fr.counts[catRows])
+	require.Equal(t, 0, fr.counts[catPlan])
 }
 
 func TestAbortNotHiddenByOtherRun(t *testing.T) {
