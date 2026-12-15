@@ -374,10 +374,16 @@ func clonePlanForInstancePlanCache(ctx context.Context, sctx sessionctx.Context,
 	if fastPoint && isPoint { // special optimization for fast point plans
 		if stmt.PointGet.FastPlan == nil {
 			stmt.PointGet.FastPlan = new(physicalop.PointGetPlan)
-		} else if pi := sctx.ShowProcess(); pi != nil && pi.Plan == stmt.PointGet.FastPlan {
-			// Avoid mutating a FastPlan instance in place while it remains published
-			// in ProcessInfo for concurrent `EXPLAIN FOR CONNECTION`.
-			stmt.PointGet.FastPlan = new(physicalop.PointGetPlan)
+		} else if pi := sctx.ShowProcess(); pi != nil {
+			publishedPlan := pi.Plan
+			if execPlan, ok := publishedPlan.(*Execute); ok {
+				publishedPlan = execPlan.Plan
+			}
+			if publishedPlan == stmt.PointGet.FastPlan {
+				// Avoid mutating a FastPlan instance in place while it remains published
+				// in ProcessInfo for concurrent `EXPLAIN FOR CONNECTION`.
+				stmt.PointGet.FastPlan = new(physicalop.PointGetPlan)
+			}
 		}
 		FastClonePointGetForPlanCache(sctx.GetPlanCtx(), pointPlan, stmt.PointGet.FastPlan)
 		clonedPlan = stmt.PointGet.FastPlan

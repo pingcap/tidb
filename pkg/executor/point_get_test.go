@@ -909,6 +909,28 @@ func TestPartitionedPointGetInstancePlanCacheFastCloneAndExplainRace(t *testing.
 		require.Equal(t, 1, *plan2.PartitionIdx)
 		tkExplain.MustQuery(fmt.Sprintf("explain for connection %d", targetConnID)).CheckContain("partition:p1")
 
+		// Explicit-transaction SQL-text EXECUTE keeps the *Execute wrapper in ProcessInfo.Plan
+		// (stmt.PsStmt == nil) and must also detach FastPlan so subsequent executions cannot mutate it.
+		tkExec.MustExec("begin")
+		tkExec.MustExec("set @k = 5")
+		tkExec.MustQuery("execute s_race using @k").Check(testkit.Rows("5 50"))
+		require.Nil(t, sqlPsStmt.PointGet.FastPlan)
+		piTxn := tkExec.Session().ShowProcess()
+		require.NotNil(t, piTxn)
+		execWrapper, ok := piTxn.Plan.(*plannercore.Execute)
+		require.True(t, ok)
+		txnChildPlan, ok := execWrapper.Plan.(*physicalop.PointGetPlan)
+		require.True(t, ok)
+		require.Equal(t, int64(5), txnChildPlan.Handle.IntValue())
+		require.NotNil(t, txnChildPlan.PartitionIdx)
+		require.Equal(t, 0, *txnChildPlan.PartitionIdx)
+		tkExec.MustExec("commit")
+
+		tkExec.MustExec("set @k = 15")
+		tkExec.MustQuery("execute s_race using @k").Check(testkit.Rows("15 150"))
+		require.Equal(t, int64(5), txnChildPlan.Handle.IntValue())
+		require.Equal(t, 0, *txnChildPlan.PartitionIdx)
+
 		// 3. Multi-session concurrent SQL-text EXECUTE + binary ExecutePreparedStmt sharing Instance Plan Cache.
 		const workers = 4
 		workerTKs := make([]*testkit.TestKit, workers)

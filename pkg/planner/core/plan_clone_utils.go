@@ -77,7 +77,7 @@ func FastClonePointGetForPlanCache(newCtx base.PlanContext, src, dst *physicalop
 	}
 	dst.IndexConstants = utilfuncp.CloneConstantsForPlanCache(src.IndexConstants, dst.IndexConstants)
 	dst.ColsFieldType = src.ColsFieldType
-	dst.IdxCols = utilfuncp.CloneColumnsForPlanCache(src.IdxCols, dst.IdxCols)
+	dst.IdxCols = utilfuncp.CloneColumnsForPlanCache(src.IdxCols, nil)
 	if len(src.IdxColLens) == 0 {
 		dst.IdxColLens = nil
 	} else {
@@ -88,7 +88,7 @@ func FastClonePointGetForPlanCache(newCtx base.PlanContext, src, dst *physicalop
 		}
 		copy(dst.IdxColLens, src.IdxColLens)
 	}
-	dst.AccessConditions = utilfuncp.CloneExpressionsForPlanCache(src.AccessConditions, dst.AccessConditions)
+	dst.AccessConditions = utilfuncp.CloneExpressionsForPlanCache(src.AccessConditions, nil)
 	dst.UnsignedHandle = src.UnsignedHandle
 	dst.IsTableDual = src.IsTableDual
 	dst.Lock = src.Lock
@@ -97,7 +97,7 @@ func FastClonePointGetForPlanCache(newCtx base.PlanContext, src, dst *physicalop
 	dst.Columns = src.Columns
 	dst.CachedMeta = src.CachedMeta
 	dst.MaskingExprs = src.MaskingExprs
-	dst.SetAccessCols(utilfuncp.CloneColumnsForPlanCache(src.AccessCols(), dst.AccessCols()))
+	dst.SetAccessCols(utilfuncp.CloneColumnsForPlanCache(src.AccessCols(), nil))
 
 	// remaining fields are unnecessary to clone:
 	// cost, planCostInit, planCost, planCostVer2
