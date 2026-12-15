@@ -1565,6 +1565,10 @@ func (er *expressionRewriter) handleInSubquery(ctx context.Context, planCtx *exp
 	}
 
 	sessVars := planCtx.builder.ctx.GetSessionVars()
+	// The IN conditions can reference columns that hide volatile expressions
+	// in either input's top projection. Inlining such a projection after the
+	// rewrite can evaluate the same column more than once per row. For example,
+	// both occurrences of k in (k, k) IN (...) must see the same RAND() value.
 	projectionIsImmutable := func(p base.LogicalPlan) bool {
 		proj, ok := p.(*logicalop.LogicalProjection)
 		return !ok || sliceutil.AllOf(proj.Exprs, expression.IsImmutableFunc)
