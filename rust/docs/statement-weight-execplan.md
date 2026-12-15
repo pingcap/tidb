@@ -197,3 +197,31 @@ them at high load.
   212 -> 222 us (Go 225; bigger batches take longer in TiKV: send-to-recv
   129 -> 134, Go 155), TPS 50.2k (Go 51.07k). The gap left is outside the
   RPC: the statement path (~95 us of the query against Go's ~85).
+- 2026-12-15: shared cache lines. A parallel Get benchmark over the real
+  `PdRpcClient` (`bench_pd_rpc_client_get_parallel`) took 2.8 us per Get on
+  one thread and 33 us on twelve: per-request clones of process-wide Arcs
+  (the PD client at every plan layer, region stream and routing call; six
+  Arcs per `ResolveLocksContext` copy; the default `Variables`; a global
+  Backoffer id counter) and ~6 std `RwLock` reads per route. Requests now
+  borrow (`&self` routing, `BoxStream<'a>` shards), the lock resolver's
+  store-wide state is one Arc, each route reads its leader store and its
+  target once, and the hot caches take a reader-sharded lock: 33 -> 5.7 us.
+  The server gained only 1.6 us/q: at 16 threads a thread Gets every ~320 us,
+  so contention is rare there; the bench finds sharing, the server profile
+  ranks it.
+- 2026-12-15: oltp_update_non_index is where Rust trails Go (TPS -4%, tidb
+  CPU 289 vs 233 us/q). Every prepared UPDATE missed the plan cache under
+  the binary protocol: the context-free probe bound the Dml assignments
+  (a deferred `cast(?)` needs the statement), so a second statement context
+  and bind followed, counted as a miss. Go's `rebuildRange` rebuilds an
+  Update through its SelectPlan only; so does Rust now (d6669cdcb1, -5.75
+  us/q). `RegionWithLeader` became a shared copy-on-write value (client-go
+  `*Region`): warm Get 2.79 -> 2.37 us, server -0.65 (point) / -1.6 (update)
+  us/q; the hot region's shared count costs nothing measurable at server
+  duty. Open, ranked: the DML path deep-copies its plan for the process row
+  (`publish_physical_process_info`; the SELECT path shares the Arc) and
+  drops it at the next statement (~3 us/q of an update; sharing needs the
+  executor to read the plan after `prepare_execution_plan`, which runs
+  twice, and a spare plan buffer in the cache entry so the next bind does
+  not copy what the process row holds); the per-RPC sender (~15 us for a Get
+  or a 1PC prewrite, Go ~8); transaction activation (9 vs 3.9 us).
