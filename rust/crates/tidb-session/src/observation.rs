@@ -539,12 +539,14 @@ impl Session {
         // Held weakly: the session owns its plan cell, and the tagger lives in
         // the KV context its transactions and plan contexts share.
         let plan = plan.as_ref().map(Arc::downgrade);
-        let plan_digest = move || {
-            plan.as_ref().and_then(std::sync::Weak::upgrade).map_or_else(Vec::new, |plan| {
+        // The digest's bytes, decoded into the caller's buffer: every
+        // tagged request reads them, none keeps them.
+        let plan_digest = move |buf: &mut [u8; 64]| -> usize {
+            plan.as_ref().and_then(std::sync::Weak::upgrade).map_or(0, |plan| {
                 let plan = plan
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                decode_hex_digest(&plan.plan_digest)
+                tidb_executor::exec_stmt_observation::decode_hex_digest_into(&plan.plan_digest, buf)
             })
         };
         let lock_plan_digest = plan_digest.clone();
@@ -562,7 +564,9 @@ impl Session {
                 txn_start_ts: None,
                 resource_group_tagger: Some(Arc::new(move || {
                     let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(keyspace_name);
-                    tagger.set_plan_digest(&plan_digest());
+                    let mut digest = [0u8; 64];
+                    let len = plan_digest(&mut digest);
+                    tagger.set_plan_digest(&digest[..len]);
                     if let Some(sql_digest) = &sql_digest {
                         tagger.set_sql_digest(sql_digest.as_bytes());
                     }
@@ -573,8 +577,10 @@ impl Session {
                         return Vec::new();
                     };
                     let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(keyspace_name);
+                    let mut digest = [0u8; 64];
+                    let len = lock_plan_digest(&mut digest);
                     tagger
-                        .set_plan_digest(&lock_plan_digest())
+                        .set_plan_digest(&digest[..len])
                         .set_sql_digest(sql_digest.as_bytes());
                     tagger.encode_tag_with_key(key)
                 })),

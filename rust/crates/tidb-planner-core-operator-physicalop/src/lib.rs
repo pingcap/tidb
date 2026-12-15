@@ -5534,6 +5534,26 @@ impl PhysicalPlan {
         }
     }
 
+    /// [`Self::schema`] as the shared value the operator holds, so an
+    /// executor built from it need not copy it.
+    #[must_use]
+    pub fn schema_shared(&self) -> Option<&std::sync::Arc<Schema>> {
+        let mut node = self;
+        loop {
+            if let Self::Sequence(_) = node {
+                if let Some(child) = node.children().last() {
+                    node = child;
+                    continue;
+                }
+                return node.base().base.schema_shared();
+            }
+            if let Some(schema) = node.base().base.schema_shared() {
+                return Some(schema);
+            }
+            node = node.children().first()?;
+        }
+    }
+
     /// Go `Plan.StatsInfo()` (`<11th>`, inherited from `baseimpl.Plan`).
     #[must_use]
     pub const fn stats_info(&self) -> Option<&StatsInfo> {

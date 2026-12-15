@@ -1142,6 +1142,41 @@ pub trait PlanReplayerCapture: crate::sessionctx::SessionContext + crate::plan_r
 /// plan by (an odd or non-hex tail is dropped).
 #[must_use]
 pub fn decode_hex_digest(hex: &str) -> Vec<u8> {
+    let mut buf = [0u8; 64];
+    let len = decode_hex_digest_into(hex, &mut buf);
+    if len < buf.len() {
+        return buf[..len].to_vec();
+    }
+    decode_hex_digest_vec(hex)
+}
+
+/// [`decode_hex_digest`] into `buf`, for a caller that only reads the bytes
+/// (a plan digest is 32 of them); returns how many it wrote, `buf.len()`
+/// when the text may hold more.
+pub fn decode_hex_digest_into(hex: &str, buf: &mut [u8]) -> usize {
+    const fn nibble(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+    let mut len = 0;
+    for pair in hex.as_bytes().chunks_exact(2) {
+        let (Some(high), Some(low)) = (nibble(pair[0]), nibble(pair[1])) else {
+            break;
+        };
+        if len == buf.len() {
+            return len;
+        }
+        buf[len] = high << 4 | low;
+        len += 1;
+    }
+    len
+}
+
+fn decode_hex_digest_vec(hex: &str) -> Vec<u8> {
     // Go `fromHexChar`.
     const fn nibble(byte: u8) -> Option<u8> {
         match byte {
@@ -1167,6 +1202,12 @@ mod decode_hex_digest_tests {
         assert_eq!(super::decode_hex_digest("0a+f10"), [0x0a]);
         assert_eq!(super::decode_hex_digest("0ab"), [0x0a]);
         assert_eq!(super::decode_hex_digest(""), Vec::<u8>::new());
+        // The buffered form writes the same bytes and reports a full buffer.
+        let mut buf = [0u8; 2];
+        assert_eq!(super::decode_hex_digest_into("0aFf10", &mut buf), 2);
+        assert_eq!(buf, [0x0a, 0xff]);
+        let digest = "ab".repeat(40);
+        assert_eq!(super::decode_hex_digest(&digest), vec![0xab; 40]);
     }
 }
 

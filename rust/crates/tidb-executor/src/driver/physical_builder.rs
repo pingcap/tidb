@@ -827,8 +827,12 @@ pub(crate) fn build_check_table_lookups(
     Ok(reader_execs)
 }
 
-fn plan_schema(plan: &PhysicalPlan) -> Result<Schema, DriverError> {
-    plan.schema()
+fn plan_schema_owned(plan: &PhysicalPlan) -> Result<Schema, DriverError> {
+    plan_schema(plan).map(Arc::unwrap_or_clone)
+}
+
+fn plan_schema(plan: &PhysicalPlan) -> Result<Arc<Schema>, DriverError> {
+    plan.schema_shared()
         .cloned()
         .ok_or_else(|| DriverError::unsupported("a physical operator has no schema"))
 }
@@ -861,10 +865,10 @@ fn inline_projection_offsets(output: &Schema, child: &Schema) -> Option<Vec<usiz
     .then_some(offsets)
 }
 
-fn meta(ctx: &crate::StmtContext, plan: &PhysicalPlan, schema: Schema) -> ExecutorMeta {
+fn meta(ctx: &crate::StmtContext, plan: &PhysicalPlan, schema: impl Into<Arc<Schema>>) -> ExecutorMeta {
     let (init_cap, max_chunk_size) = ctx.executor_chunk_sizes();
-    ExecutorMeta::new(
-        schema,
+    ExecutorMeta::new_shared(
+        schema.into(),
         i64::from(plan.base().base.id()),
         init_cap,
         max_chunk_size,
@@ -3800,7 +3804,7 @@ fn build_hash_join_v2_from_child_execs(
         }
     }
 
-    let output_schema = plan_schema(plan)?;
+    let output_schema = plan_schema_owned(plan)?;
     let offsets =
         physical_join_output_offsets(plan, join.join_type, left.schema(), right.schema())?;
     let outer_semi = matches!(
@@ -4649,7 +4653,7 @@ fn with_select_lock(
         DriverError::unsupported("a locking point read's table ID is absent from the catalog")
     })?;
     let schema = plan_schema(plan)?;
-    let mut widened = schema.clone();
+    let mut widened = Schema::clone(&schema);
     let mut next_unique_id = i64::MAX;
     let mut synthetic = |id: i64, field_type: FieldType| {
         let mut column = Column::new(next_unique_id, field_type);
@@ -4724,7 +4728,7 @@ fn with_select_lock(
     // Id 0 keeps the wrapper out of the runtime statistics: they belong to
     // the point read the plan names.
     let (init_cap, max_chunk_size) = ctx.executor_chunk_sizes();
-    let restored = ExecutorMeta::new(schema, 0, init_cap, max_chunk_size);
+    let restored = ExecutorMeta::new_shared(schema, 0, init_cap, max_chunk_size);
     Ok(Box::new(ProjectionExec::new(restored, expressions, locked, ctx.clone())))
 }
 
@@ -4876,7 +4880,7 @@ fn build_point_get(
         validate_cached_table_schema(&schema)?;
     }
     let output_columns = table_output_columns(&schema, &table)?;
-    let executor_meta = ExecutorMeta::new(schema, i64::from(plan.base().base.id()), 1, 1)
+    let executor_meta = ExecutorMeta::new_shared(schema, i64::from(plan.base().base.id()), 1, 1)
         .with_alloc_pool(ctx.chunk_allocator());
     if let Some(index_id) = point.index_id {
         let index_values =
@@ -4973,7 +4977,7 @@ fn build_batch_point_get(
     // Go buildBatchPointGet sizes both capacities to the retained access keys.
     let capacity = batch.ranges.len();
     let executor_meta =
-        ExecutorMeta::new(schema, i64::from(plan.base().base.id()), capacity, capacity)
+        ExecutorMeta::new_shared(schema, i64::from(plan.base().base.id()), capacity, capacity)
             .with_alloc_pool(ctx.chunk_allocator());
     if let Some(index_id) = batch.index_id {
         let index_values = unique_index_point_values(
@@ -5494,7 +5498,7 @@ fn build_index_merge_reader(
         };
         let reader_meta = meta(ctx, plan, schema.clone());
         executor = executor.with_final_table_reader(crate::index_merge_reader::FinalTableReader {
-            meta: ExecutorMeta::new(
+            meta: ExecutorMeta::new_shared(
                 schema.clone(),
                 i64::from(table_plan.id()),
                 reader_meta.init_cap(),
@@ -6862,8 +6866,8 @@ fn build_with_state(
             let mut keys = join_key_offsets(
                 &join.left_join_keys,
                 &join.right_join_keys,
-                &plan_schema(left)?,
-                &plan_schema(right)?,
+                &plan_schema_owned(left)?,
+                &plan_schema_owned(right)?,
             )?;
             // Go `MergeJoinExec.CompareFuncs = v.CompareFuncs`.
             for (key, compare) in keys.iter_mut().zip(&join.compare_funcs) {
@@ -6936,7 +6940,7 @@ fn build_with_state(
             let child = build_with_state(only_child(plan)?, catalog, ctx, state)?;
             // Go `buildMaxOneRow`: `SetInitCap(2)`, `SetMaxChunkSize(2)` over
             // `newBaseExecutor`, whose `AllocPool` is the session's.
-            let executor_meta = ExecutorMeta::new(plan_schema(plan)?, i64::from(plan.base().base.id()), 2, 2)
+            let executor_meta = ExecutorMeta::new(plan_schema_owned(plan)?, i64::from(plan.base().base.id()), 2, 2)
                 .with_alloc_pool(ctx.chunk_allocator());
             Ok(Box::new(MaxOneRowExec::new(executor_meta, child)) as Box<dyn Executor>)
         }
@@ -7668,7 +7672,7 @@ fn union_scan_source(
     // reader is a dummy (`setDummy`); its schema may not hold the commit
     // timestamp.
     if table.cache_status() == tidb_model::TableCacheStatusType::ENABLE {
-        validate_cached_table_schema(&plan_schema(plan)?)?;
+        validate_cached_table_schema(&plan_schema_owned(plan)?)?;
     }
     let cache_table = cached_table_data(&table, ctx, true);
     // Go `getSnapIter`: the session's temporary table data, when it has any,
