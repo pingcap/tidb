@@ -2092,6 +2092,12 @@ func (e *ShowExec) fetchShowCreateUser(ctx context.Context) error {
 
 	userAttributes := rows[0].GetString(2)
 	if len(userAttributes) > 0 {
+		// Escape the value for the session SQL mode so that the output can be replayed.
+		if sessVars.SQLMode.HasNoBackslashEscapesMode() {
+			userAttributes = strings.ReplaceAll(userAttributes, "'", "''")
+		} else {
+			userAttributes = format.OutputFormat(userAttributes)
+		}
 		userAttributes = fmt.Sprintf(" ATTRIBUTE '%s'", userAttributes)
 	}
 
@@ -2170,7 +2176,7 @@ func (e *ShowExec) fetchShowCreateUser(ctx context.Context) error {
 		authStr = fmt.Sprintf(" AS '%s'", authData)
 	}
 
-	// FIXME: authPlugin, authData, tokenIssuer, and userAttributes are not escaped safely.
+	// FIXME: authPlugin, authData, and tokenIssuer are not escaped safely.
 	account := stringutil.Escape(userName, sessVars.SQLMode) + "@" +
 		stringutil.Escape(hostName, sessVars.SQLMode)
 	showStr := fmt.Sprintf("CREATE USER %s IDENTIFIED WITH '%s'%s REQUIRE %s%s%s %s ACCOUNT %s PASSWORD HISTORY %s PASSWORD REUSE INTERVAL %s%s%s%s",
