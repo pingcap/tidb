@@ -17,14 +17,15 @@ use tidb_executor_internal_exec::Executor;
 
 /// Go `executor.runtimeStatsWithSnapshot`: a point reader's snapshot RPCs.
 pub(crate) struct RuntimeStatsWithSnapshot {
-    snapshot: Option<tikv_client::SnapshotRuntimeStats>,
+    /// Go's embedded `*SnapshotRuntimeStats`: the reader's own collector,
+    /// shared rather than copied; `merge` into an empty one and
+    /// `clone_box` copy it, as Go's `Clone` does.
+    snapshot: Option<std::sync::Arc<tikv_client::SnapshotRuntimeStats>>,
 }
 
 impl RuntimeStatsWithSnapshot {
-    pub(crate) fn new(snapshot: &tikv_client::SnapshotRuntimeStats) -> Self {
-        Self {
-            snapshot: Some(snapshot.clone()),
-        }
+    pub(crate) fn new(snapshot: std::sync::Arc<tikv_client::SnapshotRuntimeStats>) -> Self {
+        Self { snapshot: Some(snapshot) }
     }
 }
 
@@ -41,14 +42,16 @@ impl RuntimeStats for RuntimeStatsWithSnapshot {
             return;
         };
         match &self.snapshot {
+            // One shared collector registered twice holds the counts once.
+            Some(mine) if std::sync::Arc::ptr_eq(mine, theirs) => {}
             Some(mine) => mine.merge(theirs),
-            None => self.snapshot = Some(theirs.clone()),
+            None => self.snapshot = Some(std::sync::Arc::new((**theirs).clone())),
         }
     }
 
     fn clone_box(&self) -> Box<dyn RuntimeStats> {
         Box::new(Self {
-            snapshot: self.snapshot.clone(),
+            snapshot: self.snapshot.as_ref().map(|snapshot| std::sync::Arc::new((**snapshot).clone())),
         })
     }
 

@@ -6446,7 +6446,7 @@ fn register_snapshot_stats_on_close(
         if let Some(sink) = &sink {
             sink.merge_read_pool_task_details(snapshot_stats.read_pool_task_details().as_ref());
         }
-        Box::new(crate::runtime_stats_groups::RuntimeStatsWithSnapshot::new(&snapshot_stats))
+        Box::new(crate::runtime_stats_groups::RuntimeStatsWithSnapshot::new(snapshot_stats))
     })
 }
 
