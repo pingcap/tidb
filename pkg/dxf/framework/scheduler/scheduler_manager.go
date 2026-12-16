@@ -342,6 +342,8 @@ func (sm *Manager) failTask(id int64, currState proto.TaskState, err error) {
 			zap.Int64("task-id", id), zap.Error(err2))
 	} else {
 		onTaskFinished(proto.TaskStateFailed, err)
+		// A failed initialization has no scheduler goroutine to wake cleanup.
+		sm.notifyCleanup()
 	}
 }
 
@@ -381,6 +383,9 @@ func (sm *Manager) startScheduler(basicTask *proto.TaskBase, allocateSlots bool,
 	if err != nil {
 		sm.logger.Warn("acquire task runtime failed", zap.Int64("task-id", basicTask.ID),
 			zap.String("task-key", basicTask.Key), zap.Error(err))
+		if task.Type == proto.ImportInto && (task.State == proto.TaskStateCancelling || task.State == proto.TaskStateReverting) {
+			sm.handleImportInitFailure(task, err)
+		}
 		return
 	}
 
@@ -398,17 +403,8 @@ func (sm *Manager) startScheduler(basicTask *proto.TaskBase, allocateSlots bool,
 		sm.logger.Error("init scheduler failed", zap.Error(err))
 		releaseFn()
 		if task.Type == proto.ImportInto {
-			// Retry session acquisition and preserve an existing cancellation or
-			// reversion. Executors only drain writers while the task is reverting.
-			if goerrors.Is(err, dxfutil.ErrTaskSessionUnavailable) || task.State == proto.TaskStateReverting || task.State == proto.TaskStateCancelling {
-				return
-			}
-			if task.State != proto.TaskStatePending {
-				if revertErr := sm.taskMgr.RevertTask(sm.ctx, task.ID, task.State, err); revertErr != nil {
-					sm.logger.Warn("failed to revert import after scheduler init failure", zap.Int64("task-id", task.ID), zap.Error(revertErr))
-				}
-				return
-			}
+			sm.handleImportInitFailure(task, err)
+			return
 		}
 		sm.failTask(task.ID, task.State, err)
 		return
@@ -430,11 +426,47 @@ func (sm *Manager) startScheduler(basicTask *proto.TaskBase, allocateSlots bool,
 			sm.logger.Info("task scheduler exit", zap.Int64("task-id", task.ID), zap.String("task-key", task.Key))
 		}()
 		scheduler.ScheduleTask()
-		select {
-		case sm.finishCh <- struct{}{}:
-		default:
-		}
+		sm.notifyCleanup()
 	})
+}
+
+// handleImportInitFailure uses only SYSTEM metadata. The cleaner reacquires
+// and validates the target runtime independently before touching the table.
+func (sm *Manager) handleImportInitFailure(task *proto.Task, initErr error) {
+	switch {
+	case task.State == proto.TaskStateCancelling:
+		initErr = errors.New(storage.TaskCancelMessage)
+	case task.State == proto.TaskStateReverting:
+		active, err := sm.taskMgr.GetActiveSubtasks(sm.ctx, task.ID)
+		if err != nil {
+			sm.logger.Warn("check remaining import subtasks failed", zap.Int64("task-id", task.ID), zap.Error(err))
+			return
+		}
+		if len(active) != 0 {
+			return
+		}
+		if task.Error != nil {
+			initErr = task.Error
+		}
+		sm.failTask(task.ID, task.State, initErr)
+		return
+	case goerrors.Is(initErr, dxfutil.ErrTaskSessionUnavailable):
+		return
+	case task.State == proto.TaskStatePending:
+		sm.failTask(task.ID, task.State, initErr)
+		return
+	}
+	// Executors only drain published work while the task is reverting.
+	if err := sm.taskMgr.RevertTask(sm.ctx, task.ID, task.State, initErr); err != nil {
+		sm.logger.Warn("failed to revert import after scheduler init failure", zap.Int64("task-id", task.ID), zap.Error(err))
+	}
+}
+
+func (sm *Manager) notifyCleanup() {
+	select {
+	case sm.finishCh <- struct{}{}:
+	default:
+	}
 }
 
 func (sm *Manager) cleanTaskLoop() {

@@ -165,6 +165,36 @@ func TestClientIngest(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestClientIngestDrain(t *testing.T) {
+	accepted, release := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(accepted)
+		<-release
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	client := NewClient(server.URL, 1, false, server.Client(), &storeClient{addr: strings.TrimPrefix(server.URL, "http://")})
+	req := &IngestRequest{
+		WriteResp: &WriteResponse{nextGenSSTMeta: &nextGenSSTMeta{ID: 1}},
+		Region:    &split.RegionInfo{Region: &metapb.Region{Id: 1, RegionEpoch: &metapb.RegionEpoch{Version: 1}}},
+	}
+	ctx, cancel := context.WithCancel(WithIngestDrain(t.Context()))
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- client.Ingest(ctx, req) }()
+	<-accepted
+	cancel()
+	select {
+	case err := <-done:
+		close(release)
+		t.Fatalf("ingest returned before acknowledgement: %v", err)
+	case <-time.After(100 * time.Millisecond):
+		close(release)
+	}
+	require.NoError(t, <-done)
+	require.ErrorIs(t, client.Ingest(ctx, req), context.Canceled)
+}
+
 func TestClientIngestDurationMetric(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		require.Equal(t, "/ingest_s3", r.URL.Path)

@@ -248,6 +248,14 @@ func (c *client) WriteClient(ctx context.Context, commitTS uint64) (WriteClient,
 	return cli, err
 }
 
+type drainIngestKey struct{}
+
+// WithIngestDrain keeps in-flight ingest requests alive for a bounded time
+// on cancellation so that storage can acknowledge application before rebuild.
+func WithIngestDrain(ctx context.Context) context.Context {
+	return context.WithValue(ctx, drainIngestKey{}, true)
+}
+
 func (c *client) Ingest(ctx context.Context, in *IngestRequest) error {
 	ri := in.Region.Region
 	store, err := c.splitCli.GetStore(ctx, in.Region.Leader.GetStoreId())
@@ -279,6 +287,18 @@ func (c *client) Ingest(ctx context.Context, in *IngestRequest) error {
 		return err
 	}
 
+	if ctx.Value(drainIngestKey{}) == true {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// CSE may already have accepted the SST when the writer is cancelled.
+		// Retain the request until its callback or the cancellation grace period.
+		drainCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		defer cancel()
+		stop := context.AfterFunc(ctx, func() { time.AfterFunc(time.Minute, cancel) })
+		defer stop()
+		req = req.WithContext(drainCtx)
+	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return errors.Trace(err)

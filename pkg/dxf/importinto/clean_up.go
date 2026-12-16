@@ -32,6 +32,7 @@ import (
 	"github.com/pingcap/tidb/pkg/dxf/framework/storage"
 	"github.com/pingcap/tidb/pkg/dxf/importinto/conflictrows"
 	"github.com/pingcap/tidb/pkg/dxf/importinto/taskinfo"
+	"github.com/pingcap/tidb/pkg/dxf/importinto/taskkey"
 	"github.com/pingcap/tidb/pkg/executor/importer"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/ingestor/globalsort"
@@ -95,6 +96,14 @@ func (*ImportCleaner) BatchClean(ctx context.Context, tasks []*proto.Task) error
 	for _, task := range tasks {
 		taskMeta := &taskinfo.TaskMeta{}
 		err := json.Unmarshal(task.Meta, taskMeta)
+		if kerneltype.IsNextGen() && task.State == proto.TaskStateFailed {
+			if err != nil {
+				return awaitImportRepair(ctx, task, errors.Annotate(err, "invalid import recovery metadata"))
+			}
+			if task.Key != "" && task.Key != taskkey.ForJobInKeyspace(task.Keyspace, taskMeta.JobID) {
+				return awaitImportRepair(ctx, task, errors.New("import recovery job or keyspace mismatch"))
+			}
+		}
 		if err != nil {
 			return err
 		}
@@ -174,6 +183,20 @@ func sendMeterOnCleanInParallel(ctx context.Context, tasks []*proto.Task, sendFn
 	return eg.Wait()
 }
 
+// A task with unverifiable ownership must keep its files and replica marker.
+// Move it out of the cleanup batch until the routing or metadata is repaired
+// and the operator reissues CANCEL IMPORT JOB.
+func awaitImportRepair(ctx context.Context, task *proto.Task, cause error) error {
+	mgr, err := storage.GetTaskManager()
+	if err != nil {
+		return err
+	}
+	if err = mgr.AwaitingResolveTask(ctx, task.ID, task.State, cause); err != nil {
+		return err
+	}
+	return cause
+}
+
 func cleanTableMode(ctx context.Context, task *proto.Task, taskMeta *taskinfo.TaskMeta) error {
 	// A scheduler initialization failure can bypass OnDone. Other terminal
 	// states already completed the restore before DXF finalized the task.
@@ -206,7 +229,10 @@ func cleanTableMode(ctx context.Context, task *proto.Task, taskMeta *taskinfo.Ta
 		}
 		defer release()
 		if err := dxfutil.CheckTaskRuntime(runtime, task.Keyspace); err != nil {
-			return err
+			if goerrors.Is(err, dxfutil.ErrTaskSessionUnavailable) {
+				return err
+			}
+			return awaitImportRepair(ctx, task, err)
 		}
 		if err := restoreImportReplica(ctx, runtime, taskMeta); err != nil {
 			return err

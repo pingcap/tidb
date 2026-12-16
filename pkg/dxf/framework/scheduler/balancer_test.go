@@ -411,6 +411,20 @@ func TestBalanceOneTask(t *testing.T) {
 	}
 
 	ctx := context.Background()
+	t.Run("keep live import writer until it acknowledges cancellation", func(t *testing.T) {
+		mgr := mock.NewMockTaskManager(ctrl)
+		writer := &proto.SubtaskBase{ID: 1, ExecID: "writer", State: proto.SubtaskStateRunning}
+		mgr.EXPECT().GetActiveSubtasks(ctx, int64(1)).Return([]*proto.SubtaskBase{writer}, nil)
+		mgr.EXPECT().GetUsedSlotsOnNodes(ctx).Return(map[string]int{}, nil)
+		slots := newSlotManager()
+		slots.updateCapacity(16)
+		b := newBalancer(Param{taskMgr: mgr, slotMgr: slots})
+		b.currUsedSlots = map[string]int{"writer": 16, "idle": 0}
+		task := &proto.Task{TaskBase: proto.TaskBase{ID: 1, Type: proto.ImportInto,
+			Step: proto.ImportStepWriteAndIngest, State: proto.TaskStateReverting, RequiredSlots: 16}}
+		require.NoError(t, b.doBalanceSubtasks(ctx, task, []string{"idle"}))
+		require.Equal(t, "writer", writer.ExecID)
+	})
 	for i, c := range testCases {
 		t.Run(fmt.Sprintf("case %d", i), func(t *testing.T) {
 			mockTaskMgr := mock.NewMockTaskManager(ctrl)

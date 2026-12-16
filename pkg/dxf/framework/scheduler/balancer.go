@@ -105,7 +105,7 @@ func (b *balancer) liveRunningNodes(subtasks []*proto.SubtaskBase, eligibleNodes
 	for _, st := range subtasks {
 		if _, alive := b.currUsedSlots[st.ExecID]; alive &&
 			st.State == proto.SubtaskStateRunning &&
-			slices.Contains(eligibleNodes, st.ExecID) {
+			(eligibleNodes == nil || slices.Contains(eligibleNodes, st.ExecID)) {
 			if nodes == nil {
 				nodes = make(map[string]bool)
 			}
@@ -210,7 +210,11 @@ func (b *balancer) doBalanceSubtasks(ctx context.Context, task *proto.Task, elig
 		return nil
 	}
 	var runningNodes map[string]bool
-	if task.ExtraParams.NonPreemptible {
+	if task.Type == proto.ImportInto && task.Step == proto.ImportStepWriteAndIngest {
+		// Moving a running writer would let a different executor acknowledge
+		// cancellation while the original attempt is still draining.
+		runningNodes = b.liveRunningNodes(subtasks, nil)
+	} else if task.ExtraParams.NonPreemptible {
 		runningNodes = b.liveRunningNodes(subtasks, eligibleNodes)
 	}
 	addRunningUsedSlots := func() {

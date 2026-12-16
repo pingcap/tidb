@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -37,7 +38,9 @@ import (
 	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
 	"github.com/pingcap/tidb/pkg/dxf/framework/scheduler"
 	"github.com/pingcap/tidb/pkg/dxf/framework/storage"
+	"github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor"
 	"github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/execute"
+	"github.com/pingcap/tidb/pkg/dxf/framework/testutil"
 	"github.com/pingcap/tidb/pkg/dxf/importinto"
 	"github.com/pingcap/tidb/pkg/dxf/importinto/taskinfo"
 	"github.com/pingcap/tidb/pkg/dxf/importinto/taskkey"
@@ -831,7 +834,28 @@ func TestImportSuspendsTiFlashBeforeIngest(t *testing.T) {
 	}
 }
 
+type failingImportScheduler struct {
+	scheduler.Scheduler
+	attempts *atomic.Int32
+}
+
+func (s failingImportScheduler) Init() error {
+	s.attempts.Add(1)
+	return errors.New("persistent scheduler initialization failure")
+}
+
 func TestImportCleanupAfterInitFailure(t *testing.T) {
+	t.Run("failed", func(t *testing.T) { testImportWriterDrain(t, "init") })
+	t.Run("cancelled", func(t *testing.T) { testImportWriterDrain(t, "persistent") })
+}
+
+func TestImportReplicaWriterDrain(t *testing.T) {
+	for _, outcome := range []string{"cancelled", "failed"} {
+		t.Run(outcome, func(t *testing.T) { testImportWriterDrain(t, outcome) })
+	}
+}
+
+func testImportWriterDrain(t *testing.T, outcome string) {
 	if kerneltype.IsClassic() {
 		t.Skip("NextGen import recovery")
 	}
@@ -864,9 +888,7 @@ func TestImportCleanupAfterInitFailure(t *testing.T) {
 		SchemaID: db.ID, SchemaName: db.Name, TableID: current().ID, TableName: current().Name,
 		TargetMode: model.TableModeImport, ImportJobID: jobID,
 	}))
-	pool := pools.NewResourcePool(func() (pools.Resource, error) { return tk.Session(), nil }, 1, 1, time.Second)
-	defer pool.Close()
-	mgr := storage.NewTaskManager(pool)
+	mgr := storage.NewTaskManager(dom.SysSessionPool())
 	old, _ := storage.GetTaskManager()
 	storage.SetTaskManager(mgr)
 	defer storage.SetTaskManager(old)
@@ -881,6 +903,116 @@ func TestImportCleanupAfterInitFailure(t *testing.T) {
 	subs, err := mgr.GetActiveSubtasks(ctx, taskID)
 	require.NoError(t, err)
 	require.Len(t, subs, 1)
+	if outcome == "persistent" {
+		testutil.ReduceCheckInterval(t)
+		require.NoError(t, mgr.StartSubtask(ctx, subs[0].ID, "writer"))
+		require.NoError(t, mgr.CancelTask(ctx, taskID))
+		var attempts atomic.Int32
+		scheduler.RegisterSchedulerFactory(proto.ImportInto, func(context.Context, *proto.Task, scheduler.Param) scheduler.Scheduler {
+			return failingImportScheduler{attempts: &attempts}
+		})
+		defer scheduler.RegisterSchedulerFactory(proto.ImportInto, importinto.NewImportScheduler)
+		owner := scheduler.NewManager(ctx, store, mgr, "writer", proto.NodeResourceForTest)
+		owner.Start()
+		defer owner.Stop()
+		require.Eventually(t, func() bool { return attempts.Load() >= 3 }, 5*time.Second, 10*time.Millisecond)
+		task, err = mgr.GetTaskByID(ctx, taskID)
+		require.NoError(t, err)
+		require.Equal(t, proto.TaskStateReverting, task.State)
+		require.NotNil(t, current().SuspendedTiFlashReplica)
+		require.NoError(t, mgr.CancelSubtask(ctx, "writer", taskID))
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			job, err := importer.GetJob(ctx, conn, jobID, "root", true)
+			if assert.NoError(c, err) {
+				assert.Equal(c, "cancelled", job.Status)
+			}
+		}, 10*time.Second, 50*time.Millisecond)
+		require.Equal(t, model.TableModeNormal, current().Mode)
+		require.NotNil(t, current().TiFlashReplica)
+		return
+	}
+	if outcome != "init" {
+		testutil.ReduceCheckInterval(t)
+		ctrl := gomock.NewController(t)
+		started, stopping, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		ext := testutil.GetCommonTaskExecutorExt(ctrl, func(task *proto.Task) (execute.StepExecutor, error) {
+			return testutil.GetCommonStepExecutor(ctrl, task.Step, func(ctx context.Context, _ *proto.Subtask) error {
+				close(started)
+				<-ctx.Done()
+				close(stopping)
+				<-release
+				return ctx.Err()
+			}), nil
+		})
+		original := taskexecutor.GetTaskExecutorFactory(proto.ImportInto)
+		defer taskexecutor.RegisterTaskType(proto.ImportInto, original)
+		taskexecutor.RegisterTaskType(proto.ImportInto, func(ctx context.Context, task *proto.Task, param taskexecutor.Param) taskexecutor.TaskExecutor {
+			exec := taskexecutor.NewBaseTaskExecutor(ctx, task, param)
+			exec.Extension = ext
+			return exec
+		})
+		workers, err := taskexecutor.NewManager(ctx, store, "writer", mgr, proto.NodeResourceForTest)
+		require.NoError(t, err)
+		require.NoError(t, workers.Start())
+		defer workers.Stop()
+		defer unblock()
+		wait := func(ch <-chan struct{}) {
+			select {
+			case <-ch:
+			case <-time.After(10 * time.Second):
+				t.Fatal("timeout waiting for import writer or scheduler")
+			}
+		}
+		wait(started)
+		if outcome == "failed" {
+			require.NoError(t, mgr.FailTask(ctx, taskID, proto.TaskStateRunning, errors.New("scheduler failed")))
+			failed, err := mgr.GetTaskByID(ctx, taskID)
+			require.NoError(t, err)
+			require.ErrorContains(t, (&importinto.ImportCleaner{}).Clean(ctx, failed), "drain subtasks")
+		} else {
+			require.NoError(t, mgr.CancelTask(ctx, taskID))
+		}
+		task, err = mgr.GetTaskByID(ctx, taskID)
+		require.NoError(t, err)
+		scheduleCtx, cancel := context.WithCancel(ctx)
+		sch := importinto.NewImportScheduler(scheduleCtx, task, scheduler.NewParamForTest(mgr, dom))
+		require.NoError(t, sch.Init())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			sch.ScheduleTask()
+		}()
+		defer func() {
+			cancel()
+			<-done
+			sch.Close()
+		}()
+		wait(stopping)
+		// Keep RunSubtask blocked across multiple scheduler and executor ticks.
+		require.Never(t, func() bool { return sch.GetTask().State != proto.TaskStateReverting },
+			500*time.Millisecond, 20*time.Millisecond)
+		active, err := mgr.GetActiveSubtasks(ctx, taskID)
+		require.NoError(t, err)
+		require.Len(t, active, 1)
+		require.Equal(t, proto.SubtaskStateRunning, active[0].State)
+		require.Equal(t, model.TableModeImport, current().Mode)
+		require.Nil(t, current().TiFlashReplica)
+		job, err := importer.GetJob(ctx, conn, jobID, "root", true)
+		require.NoError(t, err)
+		require.Equal(t, importer.JobStatusRunning, job.Status)
+		require.NotNil(t, current().SuspendedTiFlashReplica)
+		unblock()
+		wait(done)
+		require.Equal(t, proto.TaskStateReverted, sch.GetTask().State)
+		require.Equal(t, model.TableModeNormal, current().Mode)
+		require.NotNil(t, current().TiFlashReplica)
+		job, err = importer.GetJob(ctx, conn, jobID, "root", true)
+		require.NoError(t, err)
+		require.Equal(t, importer.JobStepImporting, job.Step)
+		require.Equal(t, outcome, job.Status)
+		return
+	}
 	require.NoError(t, mgr.StartSubtask(ctx, subs[0].ID, "writer"))
 	initErr := errors.New("replacement scheduler failed")
 	require.NoError(t, mgr.FailTask(ctx, taskID, proto.TaskStateRunning, initErr))
@@ -893,7 +1025,17 @@ func TestImportCleanupAfterInitFailure(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, proto.TaskStateReverting, task.State)
 	require.NoError(t, mgr.CancelSubtask(ctx, "writer", taskID))
-	// A second failure after the writer drains exercises terminal cleanup.
+	// A failed replacement must not use metadata for a different job.
+	require.NoError(t, mgr.FailTask(ctx, taskID, task.State, initErr))
+	task, err = mgr.GetTaskByID(ctx, taskID)
+	require.NoError(t, err)
+	task.Key = taskkey.ForJob(jobID + 1)
+	require.ErrorContains(t, cleaner.Clean(ctx, task), "mismatch")
+	task, err = mgr.GetTaskByID(ctx, taskID)
+	require.NoError(t, err)
+	require.Equal(t, proto.TaskStateAwaitingResolution, task.State)
+	require.NotNil(t, current().SuspendedTiFlashReplica)
+	// Retry with the original binding, including a second cleanup attempt.
 	require.NoError(t, mgr.FailTask(ctx, taskID, task.State, initErr))
 	for range 2 {
 		task, err = mgr.GetTaskByID(ctx, taskID)

@@ -193,6 +193,13 @@ func (m *Manager) handleTasks() {
 
 	executableTasks := make([]*storage.TaskExecInfo, 0, len(tasks))
 	for _, task := range tasks {
+		// Keep the running row assigned until RunSubtask and its cleanup have
+		// returned. Otherwise the scheduler can rebuild TiFlash while an
+		// ingest is still running. The next tick handles any remaining rows.
+		if task.Type == proto.ImportInto && task.Step == proto.ImportStepWriteAndIngest &&
+			(task.State == proto.TaskStatePausing || task.State == proto.TaskStateReverting) && m.stopExecutor(task.ID) {
+			continue
+		}
 		switch task.State {
 		case proto.TaskStateRunning:
 			if !m.isExecutorStarted(task.ID) {
@@ -261,12 +268,8 @@ func (m *Manager) cancelRunningSubtaskOf(taskID int64) {
 
 // onPausingTasks pauses/cancels the pending/running subtasks.
 func (m *Manager) handlePausingTask(taskID int64) error {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
 	m.logger.Info("handle pausing task", zap.Int64("task-id", taskID))
-	if executor, ok := m.mu.taskExecutors[taskID]; ok {
-		executor.Cancel()
-	}
+	m.stopExecutor(taskID)
 	// we pause subtasks belongs to this exec node even when there's no executor running.
 	// as balancer might move subtasks to this node when the executor hasn't started.
 	return m.taskTable.PauseSubtasks(m.ctx, m.id, taskID)
@@ -299,16 +302,23 @@ func (m *Manager) recoverMetaLoop() {
 	}
 }
 
+// stopExecutor reports whether a local executor was still registered.
+func (m *Manager) stopExecutor(taskID int64) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	executor, ok := m.mu.taskExecutors[taskID]
+	if ok {
+		executor.Cancel()
+	}
+	return ok
+}
+
 // cancelTaskExecutors cancels the task executors.
 // unlike cancelRunningSubtaskOf, this function doesn't change subtask state.
 func (m *Manager) cancelTaskExecutors(tasks []*proto.TaskBase) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
 	for _, task := range tasks {
 		m.logger.Info("cancel task executor", zap.Int64("task-id", task.ID))
-		if executor, ok := m.mu.taskExecutors[task.ID]; ok {
-			executor.Cancel()
-		}
+		m.stopExecutor(task.ID)
 	}
 }
 
