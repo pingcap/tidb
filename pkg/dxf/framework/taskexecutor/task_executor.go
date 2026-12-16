@@ -107,8 +107,10 @@ type BaseTaskExecutor struct {
 	Extension
 
 	currSubtaskID atomic.Int64
-	draining      atomic.Bool
-	drainCh       chan struct{}
+	// Set before starting the balance monitor and cleared after it returns.
+	writerToken string
+	draining    atomic.Bool
+	drainCh     chan struct{}
 
 	mu struct {
 		sync.RWMutex
@@ -175,6 +177,11 @@ func (e *BaseTaskExecutor) checkBalanceSubtask(ctx context.Context, subtaskCtxCa
 			dxfmetric.ExecuteEventCounter.WithLabelValues(fmt.Sprint(task.ID), dxfmetric.EventSubtaskSlow).Inc()
 		}
 
+		if e.writerToken != "" {
+			if err := storage.TouchImportWriter(ctx, e.taskTable, e.currSubtaskID.Load(), e.writerToken); err != nil {
+				e.sampleLogger.Warn("refresh import writer attempt", zap.Error(err))
+			}
+		}
 		subtasks, err := e.taskTable.GetSubtasksByExecIDAndStepAndStates(ctx, e.execID, task.ID, task.Step,
 			proto.SubtaskStateRunning)
 		if err != nil {
@@ -482,7 +489,23 @@ func (e *BaseTaskExecutor) cleanStepExecutor() {
 }
 
 func (e *BaseTaskExecutor) runSubtask(subtask *proto.Subtask) (resErr error) {
-	if subtask.State == proto.SubtaskStateRunning {
+	if storage.IsImportWriter(&subtask.SubtaskBase) {
+		if subtask.State != proto.SubtaskStatePending {
+			return storage.ErrSubtaskNotFound
+		}
+		token, err := storage.ClaimImportWriter(e.stepCtx, e.taskTable, &subtask.SubtaskBase)
+		if err != nil {
+			return err
+		}
+		e.writerToken = token
+		defer func() {
+			e.writerToken = ""
+			if err := storage.ReleaseImportWriter(e.ctx, e.taskTable, subtask.ID, token, goerrors.Is(resErr, storage.ErrIngestUnconfirmed)); err != nil {
+				e.logger.Error("acknowledge import writer exit", zap.Error(err))
+				resErr = err
+			}
+		}()
+	} else if subtask.State == proto.SubtaskStateRunning {
 		if !e.IsIdempotent(subtask) {
 			e.logger.Info("subtask in running state and is not idempotent, fail it",
 				zap.Int64("subtask-id", subtask.ID))
@@ -541,6 +564,9 @@ func (e *BaseTaskExecutor) runSubtask(subtask *proto.Subtask) (resErr error) {
 	logTask.End2(zap.InfoLevel, subtaskErr)
 	failpoint.InjectCall("mockTiDBShutdown", e, e.execID, e.GetTaskBase())
 
+	if goerrors.Is(subtaskErr, storage.ErrIngestUnconfirmed) {
+		return subtaskErr
+	}
 	if subtaskErr != nil {
 		if err := e.markSubTaskCanceledOrFailed(subtaskCtx, subtask, subtaskErr); err != nil {
 			logger.Error("failed to handle subtask error", zap.Error(err))

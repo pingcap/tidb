@@ -22,6 +22,7 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
 	llog "github.com/pingcap/tidb/pkg/lightning/log"
 	"github.com/pingcap/tidb/pkg/util/intest"
@@ -103,9 +104,11 @@ func (b *balancer) balance(ctx context.Context, sm *Manager) {
 func (b *balancer) liveRunningNodes(subtasks []*proto.SubtaskBase, eligibleNodes []string) map[string]bool {
 	var nodes map[string]bool
 	for _, st := range subtasks {
-		if _, alive := b.currUsedSlots[st.ExecID]; alive &&
-			st.State == proto.SubtaskStateRunning &&
-			(eligibleNodes == nil || slices.Contains(eligibleNodes, st.ExecID)) {
+		_, alive := b.currUsedSlots[st.ExecID]
+		// A stale task snapshot or missing registration is not proof of exit.
+		writer := st.Type == proto.ImportInto && st.Step == proto.ImportStepWriteAndIngest
+		if st.State == proto.SubtaskStateRunning && ((writer && (alive || kerneltype.IsNextGen())) ||
+			(alive && slices.Contains(eligibleNodes, st.ExecID))) {
 			if nodes == nil {
 				nodes = make(map[string]bool)
 			}
@@ -210,16 +213,16 @@ func (b *balancer) doBalanceSubtasks(ctx context.Context, task *proto.Task, elig
 		return nil
 	}
 	var runningNodes map[string]bool
-	if task.Type == proto.ImportInto && task.Step == proto.ImportStepWriteAndIngest {
-		// Moving a running writer would let a different executor acknowledge
-		// cancellation while the original attempt is still draining.
-		runningNodes = b.liveRunningNodes(subtasks, nil)
-	} else if task.ExtraParams.NonPreemptible {
+	if task.ExtraParams.NonPreemptible {
 		runningNodes = b.liveRunningNodes(subtasks, eligibleNodes)
+	} else if task.Type == proto.ImportInto {
+		runningNodes = b.liveRunningNodes(subtasks, nil)
 	}
 	addRunningUsedSlots := func() {
 		for node := range runningNodes {
-			b.currUsedSlots[node] += task.RequiredSlots
+			if _, live := b.currUsedSlots[node]; live {
+				b.currUsedSlots[node] += task.RequiredSlots
+			}
 		}
 	}
 

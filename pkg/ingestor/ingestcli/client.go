@@ -253,7 +253,14 @@ type drainIngestKey struct{}
 // WithIngestDrain keeps in-flight ingest requests alive for a bounded time
 // on cancellation so that storage can acknowledge application before rebuild.
 func WithIngestDrain(ctx context.Context) context.Context {
-	return context.WithValue(ctx, drainIngestKey{}, true)
+	return context.WithValue(ctx, drainIngestKey{}, new(atomic.Bool))
+}
+
+// HasUnconfirmedIngest reports whether any worker lost the acknowledgement
+// for a submitted ingest, even if another error won the worker group race.
+func HasUnconfirmedIngest(ctx context.Context) bool {
+	unknown, _ := ctx.Value(drainIngestKey{}).(*atomic.Bool)
+	return unknown != nil && unknown.Load()
 }
 
 func (c *client) Ingest(ctx context.Context, in *IngestRequest) error {
@@ -287,7 +294,8 @@ func (c *client) Ingest(ctx context.Context, in *IngestRequest) error {
 		return err
 	}
 
-	if ctx.Value(drainIngestKey{}) == true {
+	unknown, _ := ctx.Value(drainIngestKey{}).(*atomic.Bool)
+	if unknown != nil {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -301,6 +309,9 @@ func (c *client) Ingest(ctx context.Context, in *IngestRequest) error {
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		if unknown != nil {
+			unknown.Store(true)
+		}
 		return errors.Trace(err)
 	}
 	defer resp.Body.Close()

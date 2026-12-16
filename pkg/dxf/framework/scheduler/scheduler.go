@@ -24,6 +24,7 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/domain/serverinfo"
 	"github.com/pingcap/tidb/pkg/dxf/framework/dxfmetric"
@@ -264,6 +265,10 @@ func (s *BaseScheduler) scheduleTask() {
 			if err == nil && recreateScheduler {
 				return
 			}
+		case proto.TaskStateAwaitingResolution:
+			if kerneltype.IsNextGen() && task.Type == proto.ImportInto {
+				return
+			}
 		case proto.TaskStateSucceed, proto.TaskStateReverted, proto.TaskStateFailed:
 			s.onFinished()
 			return
@@ -371,6 +376,20 @@ func (s *BaseScheduler) onResuming() error {
 	return s.taskMgr.ResumeSubtasks(s.ctx, task.ID)
 }
 
+// checkImportWriters is shared by the scheduler and its initialization fallback.
+// Pending work can be cancelled on SYSTEM. Missing writer evidence must keep
+// the table suspended until an operator can establish the outcome.
+func checkImportWriters(ctx context.Context, mgr TaskManager, task *proto.Task) (bool, error) {
+	busy, unresolved, err := storage.CheckImportWriters(ctx, mgr, task)
+	if err != nil {
+		return true, err
+	}
+	if unresolved != nil {
+		return true, mgr.AwaitingResolveTask(ctx, task.ID, task.State, unresolved)
+	}
+	return busy, nil
+}
+
 // handle task in reverting state, check all revert subtasks finishes.
 func (s *BaseScheduler) onReverting() error {
 	task := s.getTaskClone()
@@ -378,7 +397,11 @@ func (s *BaseScheduler) onReverting() error {
 		zap.String("step", proto.Step2Str(task.Type, task.Step)))
 	// Batched step publication can leave paused subtasks beyond task.Step.
 	// Drain the whole task before deciding whether reversion is complete.
-	if err := s.taskMgr.CancelPausedSubtasks(s.ctx, task.ID); err != nil {
+	if kerneltype.IsNextGen() && task.Type == proto.ImportInto {
+		if busy, err := checkImportWriters(s.ctx, s.taskMgr, task); busy || err != nil {
+			return err
+		}
+	} else if err := s.taskMgr.CancelPausedSubtasks(s.ctx, task.ID); err != nil {
 		return errors.Trace(err)
 	}
 	cntByStates, err := s.taskMgr.GetSubtaskCntGroupByStates(s.ctx, task.ID, task.Step)
@@ -467,7 +490,18 @@ func (s *BaseScheduler) onRunning() error {
 		}
 		// we only store the first error as task error.
 		return s.revertTaskOrManualRecover(subTaskErrs[0])
-	} else if s.isStepSucceed(cntByStates) {
+	}
+	if kerneltype.IsNextGen() && task.Type == proto.ImportInto && task.Step == proto.ImportStepWriteAndIngest {
+		busy, err := checkImportWriters(s.ctx, s.taskMgr, task)
+		if err != nil {
+			return err
+		}
+		if busy {
+			s.OnTick(s.ctx, task)
+			return nil
+		}
+	}
+	if s.isStepSucceed(cntByStates) {
 		return s.switch2NextStep()
 	}
 

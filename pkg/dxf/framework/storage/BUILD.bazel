@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "converter.go",
         "history.go",
+        "import_writer.go",
         "nodes.go",
         "subtask_state.go",
         "task_state.go",
@@ -31,6 +32,7 @@ go_library(
         "//pkg/util/sqlexec",
         "//pkg/util/tracing",
         "@com_github_docker_go_units//:go-units",
+        "@com_github_google_uuid//:uuid",
         "@com_github_pingcap_errors//:errors",
         "@com_github_pingcap_failpoint//:failpoint",
         "@com_github_tikv_client_go_v2//util",
@@ -49,9 +51,10 @@ go_test(
     ],
     embed = [":storage"],
     flaky = True,
-    shard_count = 38,
+    shard_count = 39,
     deps = [
         "//pkg/config",
+        "//pkg/config/kerneltype",
         "//pkg/dxf/framework/proto",
         "//pkg/dxf/framework/schstatus",
         "//pkg/dxf/framework/taskexecutor/execute",

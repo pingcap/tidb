@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
 	"github.com/pingcap/tidb/pkg/dxf/framework/storage"
 	"github.com/pingcap/tidb/pkg/dxf/framework/testutil"
@@ -560,4 +561,58 @@ func TestCancelPausedSubtasks(t *testing.T) {
 		require.False(t, row.IsNull(1))
 		require.False(t, row.IsNull(2))
 	}
+}
+
+func TestImportWriterAttempt(t *testing.T) {
+	if kerneltype.IsClassic() {
+		t.Skip("NextGen writer attempts")
+	}
+	_, mgr, ctx := testutil.InitTableTest(t)
+	require.NoError(t, mgr.InitMeta(ctx, "writer", ""))
+	id, err := mgr.CreateTask(ctx, "attempt", proto.ImportInto, "", 1, "", 1, proto.ExtraParams{}, proto.EmptyMeta)
+	require.NoError(t, err)
+	task, err := mgr.GetTaskByID(ctx, id)
+	require.NoError(t, err)
+	step := proto.ImportStepWriteAndIngest
+	var subs []*proto.Subtask
+	for i := range 2 {
+		subs = append(subs, proto.NewSubtask(step, id, task.Type, "writer", 1, proto.EmptyMeta, i+1))
+	}
+	require.NoError(t, mgr.SwitchTaskStep(ctx, task, proto.TaskStateRunning, step, subs))
+	rows, err := mgr.GetActiveSubtasks(ctx, id)
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	first, err := storage.ClaimImportWriter(ctx, mgr, rows[0])
+	require.NoError(t, err)
+	require.NoError(t, storage.ReleaseImportWriter(ctx, mgr, rows[0].ID, first, false))
+	second, err := storage.ClaimImportWriter(ctx, mgr, rows[0])
+	require.NoError(t, err)
+	require.NotEqual(t, first, second)
+	require.NoError(t, mgr.PauseSubtasks(ctx, "writer", id))
+	require.NoError(t, mgr.ResumeSubtasks(ctx, id))
+	// A delayed retry of the first release must leave the new attempt intact.
+	require.NoError(t, storage.ReleaseImportWriter(ctx, mgr, rows[0].ID, first, false))
+	require.NoError(t, mgr.RevertTask(ctx, id, proto.TaskStateRunning, errors.New(storage.TaskCancelMessage)))
+	task, err = mgr.GetTaskByID(ctx, id)
+	require.NoError(t, err)
+	// A stale start that lost the race against reversion cannot run. The
+	// pending row drains independently while its sibling is still writing.
+	_, err = storage.ClaimImportWriter(ctx, mgr, rows[1])
+	require.ErrorIs(t, err, storage.ErrSubtaskNotFound)
+	busy, unresolved, err := storage.CheckImportWriters(ctx, mgr, task)
+	require.NoError(t, err)
+	require.NoError(t, unresolved)
+	require.True(t, busy)
+	active, err := mgr.GetActiveSubtasks(ctx, id)
+	require.NoError(t, err)
+	require.Len(t, active, 1)
+	require.Equal(t, rows[0].ID, active[0].ID)
+	checkpoint, err := mgr.GetSubtaskCheckpoint(ctx, rows[0].ID)
+	require.NoError(t, err)
+	require.Equal(t, second, checkpoint)
+	require.NoError(t, storage.ReleaseImportWriter(ctx, mgr, rows[0].ID, second, true))
+	busy, unresolved, err = storage.CheckImportWriters(ctx, mgr, task)
+	require.NoError(t, err)
+	require.True(t, busy)
+	require.ErrorContains(t, unresolved, second)
 }

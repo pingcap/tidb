@@ -193,6 +193,14 @@ func TestClientIngestDrain(t *testing.T) {
 	}
 	require.NoError(t, <-done)
 	require.ErrorIs(t, client.Ingest(ctx, req), context.Canceled)
+	require.False(t, HasUnconfirmedIngest(ctx))
+	// Close without replying after receiving the request.
+	lost := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }))
+	defer lost.Close()
+	client = NewClient(lost.URL, 1, false, lost.Client(), &storeClient{addr: strings.TrimPrefix(lost.URL, "http://")})
+	lostCtx := WithIngestDrain(t.Context())
+	require.Error(t, client.Ingest(lostCtx, req))
+	require.True(t, HasUnconfirmedIngest(lostCtx))
 }
 
 func TestClientIngestDurationMetric(t *testing.T) {

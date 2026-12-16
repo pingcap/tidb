@@ -17,6 +17,7 @@ package storage
 import (
 	"context"
 
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/util/injectfailpoint"
@@ -85,14 +86,15 @@ func (mgr *TaskManager) FailSubtask(ctx context.Context, execID string, taskID i
 		end_time = CURRENT_TIMESTAMP()
 		where exec_id = %? and
 		task_key = %? and
-		state in (%?, %?)
+		state in (%?, %?) and not (%? and type = %? and step = %? and state = %?)
 		limit 1;`,
 		proto.SubtaskStateFailed,
 		serializeErr(err),
 		execID,
 		TaskIDToKey(taskID),
 		proto.SubtaskStatePending,
-		proto.SubtaskStateRunning)
+		proto.SubtaskStateRunning,
+		kerneltype.IsNextGen(), proto.Type2Int(proto.ImportInto), proto.ImportStepWriteAndIngest, proto.SubtaskStateRunning)
 	return err1
 }
 
@@ -109,12 +111,13 @@ func (mgr *TaskManager) CancelSubtask(ctx context.Context, execID string, taskID
 		end_time = CURRENT_TIMESTAMP()
 		where exec_id = %? and
 		task_key = %? and
-		state in (%?, %?);`,
+		state in (%?, %?) and not (%? and type = %? and step = %? and state = %?);`,
 		proto.SubtaskStateCanceled,
 		execID,
 		TaskIDToKey(taskID),
 		proto.SubtaskStatePending,
-		proto.SubtaskStateRunning)
+		proto.SubtaskStateRunning,
+		kerneltype.IsNextGen(), proto.Type2Int(proto.ImportInto), proto.ImportStepWriteAndIngest, proto.SubtaskStateRunning)
 	return err1
 }
 
@@ -126,9 +129,11 @@ func (mgr *TaskManager) PauseSubtasks(ctx context.Context, execID string, taskID
 	_, err := mgr.ExecuteSQLWithNewSession(ctx,
 		`update mysql.tidb_background_subtask
 		 set state = %?, state_update_time = unix_timestamp()
-		 where task_key = %? and state in (%?, %?) and exec_id = %?`,
+		 where task_key = %? and state in (%?, %?) and exec_id = %?
+		 and not (%? and type = %? and step = %? and state = %?)`,
 		proto.SubtaskStatePaused, TaskIDToKey(taskID),
 		proto.SubtaskStateRunning, proto.SubtaskStatePending, execID,
+		kerneltype.IsNextGen(), proto.Type2Int(proto.ImportInto), proto.ImportStepWriteAndIngest, proto.SubtaskStateRunning,
 	)
 	return err
 }
@@ -170,6 +175,9 @@ func (mgr *TaskManager) RunningSubtasksBack2Pending(ctx context.Context, subtask
 	}
 	err := mgr.WithNewTxn(ctx, func(se sessionctx.Context) error {
 		for _, subtask := range subtasks {
+			if IsImportWriter(subtask) {
+				continue
+			}
 			_, err := sqlexec.ExecSQL(ctx, se.GetSQLExecutor(), `
 				update mysql.tidb_background_subtask
 				set state = %?, state_update_time = unix_timestamp()
