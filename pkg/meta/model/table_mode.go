@@ -89,4 +89,6 @@ type AlterTableModeTarget struct {
 	// ImportJobID identifies a NextGen import that temporarily suspends the
 	// TiFlash replica. Only that job can restore the replica and release the table.
 	ImportJobID int64
+	// ReplicaGeneration is captured in the import plan, before scheduling.
+	ReplicaGeneration int64
 }

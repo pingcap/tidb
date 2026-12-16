@@ -177,7 +177,7 @@ func sendMeterOnCleanInParallel(ctx context.Context, tasks []*proto.Task, sendFn
 func cleanTableMode(ctx context.Context, task *proto.Task, taskMeta *taskinfo.TaskMeta) error {
 	// A scheduler initialization failure can bypass OnDone. Other terminal
 	// states already completed the restore before DXF finalized the task.
-	if kerneltype.IsNextGen() && (task.State != proto.TaskStateFailed || !managesImportReplica(taskMeta)) {
+	if kerneltype.IsNextGen() && (task.State != proto.TaskStateFailed || taskMeta.JobID == 0) {
 		return nil
 	}
 	taskManager, err := storage.GetTaskManager()
@@ -185,12 +185,42 @@ func cleanTableMode(ctx context.Context, task *proto.Task, taskMeta *taskinfo.Ta
 		return err
 	}
 	if kerneltype.IsNextGen() {
+		// Older schedulers can leave published work on a failed task. Put it
+		// back on the cancellation path before releasing the table or files.
+		active, err := taskManager.GetActiveSubtasks(ctx, task.ID)
+		if err != nil {
+			return err
+		}
+		if len(active) != 0 {
+			if err := taskManager.RevertTask(ctx, task.ID, proto.TaskStateFailed, task.Error); err != nil {
+				return err
+			}
+			return errors.Errorf("waiting for import task %d to drain subtasks", task.ID)
+		}
+		if err := taskManager.CancelPausedSubtasks(ctx, task.ID); err != nil {
+			return err
+		}
 		runtime, release, err := dxfutil.AcquireTaskRuntime(taskManager, task.Keyspace, dxfutil.GenHolderID("import-cleanup", task.ID))
 		if err != nil {
 			return err
 		}
 		defer release()
-		return restoreImportReplica(ctx, runtime, taskMeta)
+		if err := dxfutil.CheckTaskRuntime(runtime, task.Keyspace); err != nil {
+			return err
+		}
+		if err := restoreImportReplica(ctx, runtime, taskMeta); err != nil {
+			return err
+		}
+		return storage.NewTaskManager(runtime.SysSessionPool()).WithNewSession(func(se sessionctx.Context) error {
+			if task.Error != nil && storage.IsCancelledErr(task.Error) {
+				return importer.CancelJob(ctx, se.GetSQLExecutor(), taskMeta.JobID)
+			}
+			msg := "import scheduler initialization failed"
+			if task.Error != nil {
+				msg = task.Error.Error()
+			}
+			return importer.FailJob(ctx, se.GetSQLExecutor(), taskMeta.JobID, msg, &taskMeta.Summary)
+		})
 	}
 	if err = taskManager.WithNewTxn(ctx, func(se sessionctx.Context) error {
 		return ddl.AlterTableMode(domain.GetDomain(se).DDLExecutor(), se, model.TableModeNormal, taskMeta.Plan.DBID, taskMeta.Plan.TableInfo.ID)

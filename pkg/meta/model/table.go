@@ -244,6 +244,9 @@ type TableInfo struct {
 	// SuspendedTiFlashReplica is set atomically with import mode so a new
 	// scheduler can recover the original settings after a failover.
 	SuspendedTiFlashReplica *SuspendedTiFlashReplica `json:"suspended_tiflash_replica,omitempty"`
+	// TiFlashReplicaGeneration identifies the last completed import. Compare it
+	// for equality only, since different servers allocate job IDs independently.
+	TiFlashReplicaGeneration int64 `json:"tiflash_replica_generation,omitempty"`
 }
 
 // Hash64 implement HashEquals interface.
@@ -288,6 +291,11 @@ func (t *TableInfo) GetUpdateTime() time.Time {
 // Clone clones TableInfo.
 func (t *TableInfo) Clone() *TableInfo {
 	nt := *t
+	if saved := t.SuspendedTiFlashReplica; saved != nil {
+		replica := *saved
+		replica.LocationLabels = slices.Clone(saved.LocationLabels)
+		nt.SuspendedTiFlashReplica = &replica
+	}
 	nt.Columns = make([]*ColumnInfo, len(t.Columns))
 	nt.Indices = make([]*IndexInfo, len(t.Indices))
 	nt.ForeignKeys = nil

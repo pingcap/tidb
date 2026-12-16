@@ -1030,6 +1030,9 @@ func CollectStorageClassStatusWithCtx(ctx context.Context, statusAddress string,
 	}, nil
 }
 
+// ErrColumnarStatusUnavailable marks transient failures from the TiKV status API.
+var ErrColumnarStatusUnavailable = errors.New("TiKV columnar status API unavailable")
+
 // CollectColumnarStatusWithCtx collects the columnar status from the TiKV status API.
 func CollectColumnarStatusWithCtx(ctx context.Context, statusAddress string, keyspaceID tikv.KeyspaceID, tableID int64, indexID *int64) (ColumnarStatusResp, error) {
 	statURL := fmt.Sprintf("%s://%s/kvengine/columnar_status?keyspace_id=%d&table_id=%d",
@@ -1059,7 +1062,9 @@ func CollectColumnarStatusWithCtx(ctx context.Context, statusAddress string, key
 	}()
 
 	if resp.StatusCode != http.StatusOK {
-		defer resp.Body.Close()
+		if resp.StatusCode >= 500 && resp.StatusCode < 600 {
+			return columnarStatus, errors.Annotatef(ErrColumnarStatusUnavailable, "HTTP %d", resp.StatusCode)
+		}
 		body, _ := io.ReadAll(resp.Body)
 		return columnarStatus, errors.Errorf("TiKV columnar status API returned status %d: %s", resp.StatusCode, string(body))
 	}

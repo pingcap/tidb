@@ -61,8 +61,8 @@ var (
 // including submitting subtasks and updating the status of a task.
 type Scheduler interface {
 	// Init initializes the scheduler, should be called before ExecuteTask.
-	// if Init returns error, scheduler manager will fail the task directly,
-	// so the returned error should be a fatal error.
+	// Errors are fatal by default. Imports can retry session acquisition and
+	// must revert published work before cleanup.
 	Init() error
 	// ScheduleTask schedules the task execution step by step.
 	ScheduleTask()

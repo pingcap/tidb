@@ -89,6 +89,9 @@ func switchImportReplica(tbl *model.TableInfo, args *model.AlterTableModeArgs) (
 		if saved != nil && saved.JobID == args.ImportJobID {
 			return false, nil
 		}
+		if tbl.TiFlashReplicaGeneration != args.ReplicaGeneration || tbl.TiFlashReplicaGeneration == args.ImportJobID {
+			return false, errors.Errorf("stale TiFlash suspension for import job %d on table %d", args.ImportJobID, tbl.ID)
+		}
 		if tbl.Mode != model.TableModeNormal || saved != nil || tbl.TiFlashReplica == nil {
 			return false, errors.Errorf("cannot suspend TiFlash replica for import job %d on table %d", args.ImportJobID, tbl.ID)
 		}
@@ -99,9 +102,20 @@ func switchImportReplica(tbl *model.TableInfo, args *model.AlterTableModeArgs) (
 		}
 		return true, setTiFlashReplica(tbl, ast.TiFlashReplicaSpec{}, false)
 	case model.TableModeNormal:
-		if saved == nil || saved.JobID != args.ImportJobID {
+		if saved == nil {
+			// OnDone can reach the owner before a previous scheduler's suspend.
+			// Invalidate that plan even though there is nothing to restore yet.
+			if tbl.Mode != model.TableModeNormal || tbl.TiFlashReplicaGeneration != args.ReplicaGeneration ||
+				tbl.TiFlashReplicaGeneration == args.ImportJobID {
+				return false, nil
+			}
+			tbl.TiFlashReplicaGeneration = args.ImportJobID
+			return true, nil
+		}
+		if saved.JobID != args.ImportJobID {
 			return false, nil
 		}
+		tbl.TiFlashReplicaGeneration = args.ImportJobID
 		tbl.SuspendedTiFlashReplica = nil
 		return true, setTiFlashReplica(tbl, ast.TiFlashReplicaSpec{Count: saved.Count, Labels: saved.LocationLabels}, true)
 	default:

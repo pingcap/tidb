@@ -566,6 +566,36 @@ func (tc *crossKeyspaceStartCase) holderID() string {
 }
 
 func TestStartSchedulerCrossKeyspaceRuntime(t *testing.T) {
+	t.Run("retry transient import session failure", func(t *testing.T) {
+		tc := newCrossKeyspaceStartCase(t, 106, "import-session-fail")
+		tc.task.Type = proto.ImportInto
+		tc.task.State = proto.TaskStateRunning
+		tc.expectRuntimeAcquiredAndReleased()
+		RegisterSchedulerFactory(proto.ImportInto, func(context.Context, *proto.Task, Param) Scheduler {
+			sch := mock.NewMockScheduler(tc.ctrl)
+			sch.EXPECT().Init().Return(errors.Trace(dxfutil.ErrTaskSessionUnavailable))
+			return sch
+		})
+		tc.manager.startScheduler(&tc.task.TaskBase, false, "")
+		require.False(t, tc.manager.hasScheduler(tc.task.ID))
+	})
+
+	t.Run("fatal import init failure drains published work", func(t *testing.T) {
+		tc := newCrossKeyspaceStartCase(t, 105, "import-init-fail")
+		tc.task.Type = proto.ImportInto
+		tc.task.State = proto.TaskStateRunning
+		tc.task.Step = proto.ImportStepWriteAndIngest
+		tc.expectRuntimeAcquiredAndReleased()
+		initErr := errors.New("invalid import runtime")
+		tc.taskMgr.EXPECT().RevertTask(gomock.Any(), tc.task.ID, tc.task.State, initErr)
+		RegisterSchedulerFactory(proto.ImportInto, func(context.Context, *proto.Task, Param) Scheduler {
+			sch := mock.NewMockScheduler(tc.ctrl)
+			sch.EXPECT().Init().Return(initErr)
+			return sch
+		})
+		tc.manager.startScheduler(&tc.task.TaskBase, false, "")
+	})
+
 	t.Run("acquires cross-keyspace runtime and releases it on exit", func(t *testing.T) {
 		tc := newCrossKeyspaceStartCase(t, 101, "cross-ks-scheduler")
 		runtimeHandle := tc.expectRuntimeAcquiredAndReleased()

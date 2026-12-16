@@ -525,7 +525,7 @@ func NewImportPlanFromInput(ctx context.Context, userSctx sessionctx.Context, in
 		User:                   userSctx.GetSessionVars().User.String(),
 		Keyspace:               userSctx.GetStore().GetKeyspace(),
 	}
-	if kerneltype.IsNextGen() && input.TableInfo.TiFlashReplica != nil {
+	if kerneltype.IsNextGen() {
 		p.ColumnarStoreType = tidb.GetGlobalConfig().CSE.ColumnarStoreType
 	}
 	p.setUseNewCollate(collate.NewCollationEnabled())

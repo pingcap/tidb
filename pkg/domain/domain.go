@@ -41,9 +41,11 @@ import (
 	"github.com/pingcap/tidb/pkg/bindinfo"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/ddl"
+	"github.com/pingcap/tidb/pkg/ddl/jobsubmit"
 	"github.com/pingcap/tidb/pkg/ddl/notifier"
 	"github.com/pingcap/tidb/pkg/ddl/placement"
 	"github.com/pingcap/tidb/pkg/ddl/schematracker"
+	ddlsess "github.com/pingcap/tidb/pkg/ddl/session"
 	"github.com/pingcap/tidb/pkg/ddl/systable"
 	ddlutil "github.com/pingcap/tidb/pkg/ddl/util"
 	"github.com/pingcap/tidb/pkg/domain/crossks"
@@ -1418,7 +1420,18 @@ func (do *Domain) SysSessionPool() util.DestroyableSessionPool {
 }
 
 // AlterTableMode implements sqlsvrapi.Runtime.
-func (do *Domain) AlterTableMode(_ context.Context, target model.AlterTableModeTarget) error {
+func (do *Domain) AlterTableMode(ctx context.Context, target model.AlterTableModeTarget) error {
+	if target.ImportJobID != 0 {
+		// Use the same cancellable submit-and-poll path as a remote scheduler.
+		pool := ddlsess.NewSessionPool(do.sysSessionPool)
+		return crossks.AlterTableMode(ctx, do.etcdClient, jobsubmit.SubmitOptions{
+			Store:             do.store,
+			SessPool:          pool,
+			SysTblMgr:         systable.NewManager(pool),
+			MinJobIDRefresher: do.ddl.GetMinJobIDRefresher(),
+			ServerStateSyncer: do.ddl.StateSyncer(),
+		}, target)
+	}
 	se, err := do.sysSessionPool.Get()
 	if err != nil {
 		return errors.Trace(err)

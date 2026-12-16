@@ -38,18 +38,20 @@ func BuildAlterTableModeJob(
 	}
 
 	args := &model.AlterTableModeArgs{
-		TableMode:   target.TargetMode,
-		ImportJobID: target.ImportJobID,
-		SchemaID:    target.SchemaID,
-		TableID:     target.TableID,
+		TableMode:         target.TargetMode,
+		ImportJobID:       target.ImportJobID,
+		ReplicaGeneration: target.ReplicaGeneration,
+		SchemaID:          target.SchemaID,
+		TableID:           target.TableID,
 	}
 	job := &model.Job{
-		Version:    model.JobVersion2,
-		SchemaID:   target.SchemaID,
-		TableID:    target.TableID,
-		SchemaName: target.SchemaName.L,
-		TableName:  target.TableName.L,
-		Type:       model.ActionAlterTableMode,
+		Version:             model.JobVersion2,
+		SchemaID:            target.SchemaID,
+		TableID:             target.TableID,
+		SchemaName:          target.SchemaName.L,
+		TableName:           target.TableName.L,
+		Type:                model.ActionAlterTableMode,
+		CheckSchemaReadOnly: target.TargetMode == model.TableModeImport,
 		// alter table mode is an internal DDL, use "skip" as placeholder.
 		Query:          "skip",
 		BinlogInfo:     &model.HistoryInfo{},

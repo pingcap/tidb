@@ -745,9 +745,29 @@ func TestDomainAlterTableModeInKeyspaceSubmitOnly(t *testing.T) {
 		require.Equal(t, model.TableModeImport, current().Mode)
 		require.NoError(t, change(10, model.TableModeNormal))
 		require.Equal(t, original, current().TiFlashReplica)
+		// Another scheduler may still have a suspend in flight after OnDone.
+		require.Error(t, change(10, model.TableModeImport))
+		require.Equal(t, model.TableModeNormal, current().Mode)
 		targetTK.MustExec("alter table t_mode set tiflash replica 0")
 		require.NoError(t, change(10, model.TableModeNormal))
 		require.Nil(t, current().TiFlashReplica)
+	})
+
+	t.Run("cancellation before suspend after rename", func(t *testing.T) {
+		t.Cleanup(config.RestoreFunc())
+		config.UpdateGlobal(func(c *config.Config) { c.CSE.ColumnarStoreType = "columnar" })
+		targetTK.MustExec("alter table t_mode_upgrade set tiflash replica 1")
+		_, table := getAlterTableModeTargetByName(t, targetDom.InfoSchema(), "t_mode_upgrade")
+		target := req
+		target.TableID, target.TableName = table.Meta().ID, table.Meta().Name
+		target.ImportJobID = 20
+		targetTK.MustExec("rename table t_mode_upgrade to renamed")
+		require.NoError(t, alterTableModeInKeyspaceForTest(ctx, sysKSDom, "test/cancel", targetKS, target))
+		target.TargetMode = model.TableModeImport
+		target.TableName = ast.NewCIStr("renamed")
+		require.Error(t, alterTableModeInKeyspaceForTest(ctx, sysKSDom, "test/late", targetKS, target))
+		require.Equal(t, model.TableModeNormal, getTargetTableMode(t, targetStore, dbInfo.ID, target.TableID))
+		targetTK.MustExec("rename table renamed to t_mode_upgrade")
 	})
 
 	_, upgradeTbl := getAlterTableModeTargetByName(t, targetDom.InfoSchema(), "t_mode_upgrade")
@@ -785,6 +805,10 @@ func TestDomainAlterTableModeInKeyspaceSubmitOnly(t *testing.T) {
 	}
 	upgradingCtx, upgradingCancel := context.WithCancel(context.Background())
 	defer upgradingCancel()
+
+	owned := upgradingReq
+	owned.ImportJobID = 30
+	require.ErrorContains(t, alterTableModeInKeyspaceForTest(ctx, sysKSDom, "test/import-upgrade", targetKS, owned), "during a cluster upgrade")
 
 	errCh := make(chan error, 1)
 	go func() {

@@ -16,13 +16,14 @@ package importinto
 
 import (
 	"context"
-	"strings"
+	goerrors "errors"
 	"time"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/domain/sqlsvrapi"
+	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
 	"github.com/pingcap/tidb/pkg/dxf/importinto/taskinfo"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
@@ -36,43 +37,30 @@ import (
 
 var errColumnarSyncPending = errors.New("waiting for columnar replica synchronization")
 
+// Legacy plans lack a store type. A previous scheduler may have suspended the
+// replica using a different local configuration, so consult the marker first.
 func managesImportReplica(m *taskinfo.TaskMeta) bool {
 	p := &m.Plan
-	if !kerneltype.IsNextGen() || !p.IsGlobalSort() || p.TableInfo == nil || p.TableInfo.TiFlashReplica == nil || p.TableInfo.TiFlashReplica.Count == 0 {
+	if !kerneltype.IsNextGen() || !p.IsGlobalSort() || p.TableInfo == nil || p.TableInfo.ID == 0 || m.JobID == 0 {
 		return false
 	}
-	if p.ColumnarStoreType == "" {
-		// Tasks submitted before the store type was persisted.
-		return config.GetGlobalConfig().CSE.IsColumnarStoreEnabled()
-	}
 	cse := config.CSE{ColumnarStoreType: p.ColumnarStoreType}
-	return cse.IsColumnarStoreEnabled()
+	return p.ColumnarStoreType == "" || cse.IsColumnarStoreEnabled()
 }
 
 func importModeTarget(m *taskinfo.TaskMeta, mode model.TableMode) model.AlterTableModeTarget {
 	return model.AlterTableModeTarget{
-		SchemaID:    m.Plan.DBID,
-		SchemaName:  ast.NewCIStr(m.Plan.DBName),
-		TableID:     m.Plan.TableInfo.ID,
-		TableName:   m.Plan.TableInfo.Name,
-		TargetMode:  mode,
-		ImportJobID: m.JobID,
+		SchemaID:          m.Plan.DBID,
+		SchemaName:        ast.NewCIStr(m.Plan.DBName),
+		TableID:           m.Plan.TableInfo.ID,
+		TableName:         m.Plan.TableInfo.Name,
+		TargetMode:        mode,
+		ImportJobID:       m.JobID,
+		ReplicaGeneration: m.Plan.TableInfo.TiFlashReplicaGeneration,
 	}
 }
 
-// suspendImportReplica must complete before any write subtask is dispatched.
-// Read the durable marker on each retry, including after a scheduler failover.
-func (sch *importScheduler) suspendImportReplica(ctx context.Context, m *taskinfo.TaskMeta) error {
-	if !managesImportReplica(m) {
-		return nil
-	}
-	// Bound the time a stalled schema sync can hold the table in import mode.
-	if sch.columnarSyncDeadline.IsZero() {
-		sch.columnarSyncDeadline = time.Now().Add(10 * time.Minute)
-	} else if time.Now().After(sch.columnarSyncDeadline) {
-		return errors.Errorf("columnar synchronization timed out for table %d", m.Plan.TableInfo.ID)
-	}
-	store := sch.TaskRuntime.Store()
+func readImportTable(ctx context.Context, store kv.Storage, m *taskinfo.TaskMeta) (*model.TableInfo, error) {
 	var tbl *model.TableInfo
 	ctx = kv.WithInternalSourceType(ctx, kv.InternalDistTask)
 	err := kv.RunInNewTxn(ctx, store, false, func(_ context.Context, txn kv.Transaction) error {
@@ -80,18 +68,71 @@ func (sch *importScheduler) suspendImportReplica(ctx context.Context, m *taskinf
 		tbl, err = meta.NewReader(txn).GetTable(m.Plan.DBID, m.Plan.TableInfo.ID)
 		return err
 	})
+	if err == nil && tbl == nil {
+		err = infoschema.ErrTableNotExists.GenWithStackByArgs(m.Plan.DBName, m.Plan.TableInfo.Name.O)
+	}
+	return tbl, err
+}
+
+// suspendImportReplica must complete before any write subtask is dispatched.
+func (sch *importScheduler) suspendImportReplica(ctx context.Context, m *taskinfo.TaskMeta) error {
+	if !managesImportReplica(m) {
+		return nil
+	}
+	now := time.Now()
+	if sch.columnarSyncDeadline.IsZero() {
+		sch.columnarSyncDeadline = now.Add(10 * time.Minute)
+	}
+	if !now.Before(sch.columnarSyncDeadline) {
+		return errors.Errorf("columnar synchronization timed out for table %d", m.Plan.TableInfo.ID)
+	}
+	if now.Before(sch.nextColumnarCheck) {
+		return errColumnarSyncPending
+	}
+	ctx, cancel := context.WithDeadline(ctx, sch.columnarSyncDeadline)
+	defer cancel()
+	// A DDL history wait or a large scan can span many DXF ticks. The scheduler
+	// loop cannot refresh its task state until this call returns.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				task, err := sch.GetTaskMgr().GetTaskBaseByID(ctx, sch.GetTask().ID)
+				if err == nil && task.State != proto.TaskStateRunning {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	err := sch.syncImportReplica(ctx, m)
+	cancel()
+	<-done
+	if goerrors.Is(err, errColumnarSyncPending) {
+		sch.columnarCheckInterval = min(max(time.Second, 2*sch.columnarCheckInterval), 10*time.Second)
+		sch.nextColumnarCheck = time.Now().Add(sch.columnarCheckInterval)
+	}
+	return err
+}
+
+func (sch *importScheduler) syncImportReplica(ctx context.Context, m *taskinfo.TaskMeta) error {
+	store := sch.TaskRuntime.Store()
+	tbl, err := readImportTable(ctx, store, m)
 	if err != nil {
 		return err
 	}
-	if tbl == nil {
-		return infoschema.ErrTableNotExists.GenWithStackByArgs(m.Plan.DBName, m.Plan.TableInfo.Name.O)
-	}
-	if strings.Contains(tbl.Comment, "columnar_engine") {
-		return errors.New("cannot suspend columnar storage enabled by the columnar_engine table comment")
-	}
 	if saved := tbl.SuspendedTiFlashReplica; saved == nil {
+		if m.Plan.ColumnarStoreType == "" && !config.GetGlobalConfig().CSE.IsColumnarStoreEnabled() {
+			return nil
+		}
 		if tbl.TiFlashReplica == nil || tbl.TiFlashReplica.Count == 0 {
-			return errors.Errorf("TiFlash replica of table %d changed before import", tbl.ID)
+			return nil
 		}
 		// A zero ready count can also mean the initial empty-table build is
 		// still running. Let that build finish before requesting its removal.
@@ -101,8 +142,16 @@ func (sch *importScheduler) suspendImportReplica(ctx context.Context, m *taskinf
 		if err := sch.TaskRuntime.AlterTableMode(ctx, importModeTarget(m, model.TableModeImport)); err != nil {
 			return err
 		}
-	} else if saved.JobID != m.JobID {
-		return errors.Errorf("table %d is being imported by job %d", tbl.ID, saved.JobID)
+		// A pre-upgrade owner can acknowledge a mode change without suspending
+		// the replica. Never dispatch based solely on the DDL's return value.
+		tbl, err = readImportTable(ctx, store, m)
+		if err != nil {
+			return err
+		}
+	}
+	if tbl.SuspendedTiFlashReplica == nil || tbl.SuspendedTiFlashReplica.JobID != m.JobID ||
+		tbl.Mode != model.TableModeImport || tbl.TiFlashReplica != nil {
+		return errors.Errorf("DDL owner did not suspend TiFlash for import job %d on table %d", m.JobID, tbl.ID)
 	}
 	// CSE asynchronously reads the latest table schema. Restoring too early
 	// could coalesce both DDLs and leave the original replica in place.
@@ -113,7 +162,15 @@ func restoreImportReplica(ctx context.Context, runtime sqlsvrapi.Runtime, m *tas
 	if !managesImportReplica(m) {
 		return nil
 	}
-	err := runtime.AlterTableMode(ctx, importModeTarget(m, model.TableModeNormal))
+	tbl, err := readImportTable(ctx, runtime.Store(), m)
+	if err == nil {
+		// Avoid issuing a DDL for tables with no replica to suspend. For a
+		// configured replica even an early cancellation must fence late DDLs.
+		if tbl.SuspendedTiFlashReplica == nil && tbl.TiFlashReplica == nil && m.Plan.TableInfo.TiFlashReplica == nil {
+			return nil
+		}
+		err = runtime.AlterTableMode(ctx, importModeTarget(m, model.TableModeNormal))
+	}
 	if infoschema.ErrTableNotExists.Equal(err) || infoschema.ErrDatabaseNotExists.Equal(err) {
 		return nil
 	}
@@ -127,11 +184,14 @@ func checkColumnarStatus(ctx context.Context, store kv.Storage, tbl *model.Table
 	if !ok || pdStore.GetPDHTTPClient() == nil {
 		return errors.New("cannot check columnar replicas without a PD HTTP client")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	stores, err := pdStore.GetPDHTTPClient().GetStores(ctx)
+	pdCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	stores, err := pdStore.GetPDHTTPClient().GetStores(pdCtx)
+	cancel()
 	if err != nil {
-		return err
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return errors.Annotatef(errColumnarSyncPending, "getting PD stores: %v", err)
 	}
 	keyspaceID := store.GetCodec().GetKeyspaceID()
 	check := func(ctx context.Context, id int64) error {
@@ -140,8 +200,18 @@ func checkColumnarStatus(ctx context.Context, store kv.Storage, tbl *model.Table
 			if s.Store.StateName == "Tombstone" || engine.IsTiFlashHTTPResp(&s.Store) {
 				continue
 			}
-			status, err := helper.CollectColumnarStatusWithCtx(ctx, s.Store.StatusAddress, keyspaceID, id, nil)
+			// Bound each request separately. All partitions share the remaining
+			// synchronization deadline, regardless of the number of stores.
+			reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			status, err := helper.CollectColumnarStatusWithCtx(reqCtx, s.Store.StatusAddress, keyspaceID, id, nil)
+			cancel()
 			if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if goerrors.Is(err, helper.ErrColumnarStatusUnavailable) || goerrors.Is(err, context.DeadlineExceeded) {
+					return errors.Annotatef(errColumnarSyncPending, "checking table %d: %v", id, err)
+				}
 				return err
 			}
 			if status.Ready > status.Total {
@@ -161,11 +231,13 @@ func checkColumnarStatus(ctx context.Context, store kv.Storage, tbl *model.Table
 	}
 	group, groupCtx := util.NewErrorGroupWithRecoverWithCtx(ctx)
 	group.SetLimit(8)
-	for _, part := range pi.Definitions {
-		if groupCtx.Err() != nil {
-			break
+	for _, partitions := range [][]model.PartitionDefinition{pi.Definitions, pi.AddingDefinitions} {
+		for _, part := range partitions {
+			if groupCtx.Err() != nil {
+				break
+			}
+			group.Go(func() error { return check(groupCtx, part.ID) })
 		}
-		group.Go(func() error { return check(groupCtx, part.ID) })
 	}
 	if err := group.Wait(); err != nil {
 		return err

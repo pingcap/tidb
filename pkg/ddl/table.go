@@ -758,6 +758,12 @@ func (w *worker) onTruncateTable(jobCtx *jobContext, job *model.Job) (ver int64,
 		job.State = model.JobStateCancelled
 		return ver, infoschema.ErrTableNotExists.GenWithStackByArgs(job.SchemaName, tblInfo.Name.O)
 	}
+	// A truncate queued before suspension must not copy the import marker
+	// to a new table ID that the original job cannot release.
+	if tblInfo.SuspendedTiFlashReplica != nil {
+		job.State = model.JobStateCancelled
+		return ver, checkTableModeIsNormal(tblInfo)
+	}
 	if err = checkTableMaterializedViewConstraints(nil, tblInfo, "TRUNCATE TABLE"); err != nil {
 		job.State = model.JobStateCancelled
 		return ver, errors.Trace(err)
@@ -1730,6 +1736,10 @@ func onUpdateTiFlashReplicaStatus(jobCtx *jobContext, job *model.Job) (ver int64
 	tblInfo, err := GetTableInfoAndCancelFaultJob(jobCtx.metaMut, job, job.SchemaID)
 	if err != nil {
 		return ver, errors.Trace(err)
+	}
+	if tblInfo.TiFlashReplicaGeneration != args.ReplicaGeneration {
+		job.State = model.JobStateCancelled
+		return ver, errors.Errorf("stale TiFlash replica status for table %d", tblInfo.ID)
 	}
 	if tblInfo.TiFlashReplica == nil || (tblInfo.ID == physicalID && tblInfo.TiFlashReplica.Available == available) ||
 		(tblInfo.ID != physicalID && available == tblInfo.TiFlashReplica.IsPartitionAvailable(physicalID)) {

@@ -16,6 +16,7 @@ package scheduler
 
 import (
 	"context"
+	goerrors "errors"
 	"slices"
 	"time"
 
@@ -395,8 +396,21 @@ func (sm *Manager) startScheduler(basicTask *proto.TaskBase, allocateSlots bool,
 	})
 	if err = scheduler.Init(); err != nil {
 		sm.logger.Error("init scheduler failed", zap.Error(err))
-		sm.failTask(task.ID, task.State, err)
 		releaseFn()
+		if task.Type == proto.ImportInto {
+			// Retry session acquisition and preserve an existing cancellation or
+			// reversion. Executors only drain writers while the task is reverting.
+			if goerrors.Is(err, dxfutil.ErrTaskSessionUnavailable) || task.State == proto.TaskStateReverting || task.State == proto.TaskStateCancelling {
+				return
+			}
+			if task.State != proto.TaskStatePending {
+				if revertErr := sm.taskMgr.RevertTask(sm.ctx, task.ID, task.State, err); revertErr != nil {
+					sm.logger.Warn("failed to revert import after scheduler init failure", zap.Int64("task-id", task.ID), zap.Error(revertErr))
+				}
+				return
+			}
+		}
+		sm.failTask(task.ID, task.State, err)
 		return
 	}
 	sm.addScheduler(task.ID, scheduler)
