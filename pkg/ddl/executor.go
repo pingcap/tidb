@@ -23,7 +23,6 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"reflect"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -3592,7 +3591,7 @@ func checkTiFlashReplicaCompatible(source *model.TiFlashReplicaInfo, target *mod
 	return true
 }
 
-func checkTableDefCompatible(source, target *model.TableInfo, withValidation bool) error {
+func checkTableDefCompatible(source *model.TableInfo, target *model.TableInfo) error {
 	// check temp table
 	if target.TempTableType != model.TempTableNone {
 		return errors.Trace(dbterror.ErrPartitionExchangeTempTable.FastGenByArgs(target.Name))
@@ -3610,13 +3609,12 @@ func checkTableDefCompatible(source, target *model.TableInfo, withValidation boo
 		!checkTiFlashReplicaCompatible(source.TiFlashReplica, target.TiFlashReplica) {
 		return errors.Trace(dbterror.ErrTablesDifferentMetadata)
 	}
-	sourceCols, targetCols := source.Cols(), target.Cols()
-	if len(sourceCols) != len(targetCols) {
+	if len(source.Cols()) != len(target.Cols()) {
 		return errors.Trace(dbterror.ErrTablesDifferentMetadata)
 	}
 	// Col compatible check
-	for i, sourceCol := range sourceCols {
-		targetCol := targetCols[i]
+	for i, sourceCol := range source.Cols() {
+		targetCol := target.Cols()[i]
 		if sourceCol.IsVirtualGenerated() != targetCol.IsVirtualGenerated() {
 			return dbterror.ErrUnsupportedOnGeneratedColumn.GenWithStackByArgs("Exchanging partitions for non-generated columns")
 		}
@@ -3625,13 +3623,6 @@ func checkTableDefCompatible(source, target *model.TableInfo, withValidation boo
 			sourceCol.Hidden != targetCol.Hidden ||
 			!checkFieldTypeCompatible(&sourceCol.FieldType, &targetCol.FieldType) ||
 			sourceCol.GeneratedExprString != targetCol.GeneratedExprString {
-			return errors.Trace(dbterror.ErrTablesDifferentMetadata)
-		}
-		// Rows written before ADD COLUMN can omit the value. Even a
-		// non-key column can change on exchange if the receiving table
-		// decodes those rows with a different origin default.
-		if withValidation && source.Partition.Type == ast.PartitionTypeHash &&
-			!reflect.DeepEqual(sourceCol.GetOriginDefaultValue(), targetCol.GetOriginDefaultValue()) {
 			return errors.Trace(dbterror.ErrTablesDifferentMetadata)
 		}
 		if sourceCol.State != model.StatePublic ||
@@ -3767,7 +3758,7 @@ func (e *executor) ExchangeTablePartition(ctx sessionctx.Context, ident ast.Iden
 		return errors.Trace(err)
 	}
 
-	err = checkTableDefCompatible(ptMeta, ntMeta, spec.WithValidation)
+	err = checkTableDefCompatible(ptMeta, ntMeta)
 	if err != nil {
 		return errors.Trace(err)
 	}

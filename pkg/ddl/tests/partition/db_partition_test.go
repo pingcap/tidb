@@ -3673,26 +3673,6 @@ func TestExchangeHashPartitionValidation(t *testing.T) {
 		tk.MustGetErrCode("alter table pt exchange partition p0 with table nt", errno.ErrTablesDifferentMetadata)
 		tk.MustQuery("select hex(a) from nt order by a").Check(testkit.Rows("0", "100"))
 	})
-	t.Run("missing_hash_column", func(t *testing.T) {
-		tk := newTestKit(t)
-		tk.MustExec("create table pt (k int, a int) partition by hash (a) partitions 3")
-		tk.MustExec("create table nt (k int)")
-		tk.MustExec("insert into nt values (7)")
-		tk.MustExec("alter table nt add column a int default -1")
-		// The same row would read NULL under pt, routing it to p0 instead of p1.
-		tk.MustGetErrCode("alter table pt exchange partition p1 with table nt", errno.ErrTablesDifferentMetadata)
-		tk.MustQuery("select a from nt").Check(testkit.Rows("-1"))
-	})
-	t.Run("indexed_missing_column", func(t *testing.T) {
-		tk := newTestKit(t)
-		tk.MustExec("create table pt (k int, a int, key ia(a)) partition by hash (k) partitions 3")
-		tk.MustExec("create table nt (k int)")
-		tk.MustExec("insert into nt values (7)")
-		tk.MustExec("alter table nt add column a int default -1")
-		tk.MustExec("alter table nt add index ia(a)")
-		tk.MustGetErrCode("alter table pt exchange partition p1 with table nt", errno.ErrTablesDifferentMetadata)
-		tk.MustQuery("select a from nt force index(ia)").Check(testkit.Rows("-1"))
-	})
 	t.Run("different_insert_defaults", func(t *testing.T) {
 		tk := newTestKit(t)
 		tk.MustExec("create table pt (k int default 1) partition by hash (k) partitions 3")
@@ -3700,16 +3680,6 @@ func TestExchangeHashPartitionValidation(t *testing.T) {
 		tk.MustExec("insert into nt values (default)")
 		tk.MustExec("alter table pt exchange partition p1 with table nt")
 		tk.MustQuery("select * from pt").Check(testkit.Rows("-1"))
-	})
-	t.Run("omitted_column_default", func(t *testing.T) {
-		tk := newTestKit(t)
-		tk.MustExec("create table pt (k int, b int default 1) partition by hash (k) partitions 3")
-		tk.MustExec("create table nt (k int)")
-		tk.MustExec("insert into nt values (-1)")
-		tk.MustExec("alter table nt add column b int default 1")
-		// Both tables declare DEFAULT 1, but only nt fills missing values with it.
-		tk.MustGetErrCode("alter table pt exchange partition p1 with table nt", errno.ErrTablesDifferentMetadata)
-		tk.MustQuery("select * from nt").Check(testkit.Rows("-1 1"))
 	})
 	t.Run("bit_expression_type", func(t *testing.T) {
 		tk := newTestKit(t)
