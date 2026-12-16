@@ -382,6 +382,25 @@ func TestClosureExecutor(t *testing.T) {
 	require.Equal(t, 0, rowCount)
 }
 
+func TestDefaultEncodingWideDecimal(t *testing.T) {
+	ft := types.NewFieldType(mysql.TypeNewDecimal)
+	ft.SetFlen(65)
+	ft.SetDecimal(30)
+	fields := []*types.FieldType{ft}
+	chk := chunk.NewChunkWithCapacity(fields, 1)
+	// A partial SUM may exceed its declared width before final aggregation.
+	sum := types.NewDecFromStringForTest("140000000000000000000000000000000000.000000000000000000000000000000")
+	chk.AppendMyDecimal(0, sum)
+	for _, offsets := range [][]uint32{nil, {0}} {
+		chunks, err := useDefaultEncoding(chk, stmtctx.NewStmtCtx(), fields, offsets, nil)
+		require.NoError(t, err)
+		require.Len(t, chunks, 1)
+		_, got, err := codec.DecodeOne(chunks[0].RowsData)
+		require.NoError(t, err)
+		require.Zero(t, sum.Compare(got.GetMysqlDecimal()))
+	}
+}
+
 func TestMppExecutor(t *testing.T) {
 	data, err := prepareTestTableData(keyNumber, tableID)
 	require.NoError(t, err)

@@ -1042,6 +1042,31 @@ func TestDisableGCConfig(t *testing.T) {
 }
 
 func TestConfig(t *testing.T) {
+	t.Run("RU formula defaults and config file", func(t *testing.T) {
+		conf := NewConfig()
+		require.Equal(t, RUFormula{TotalRU: "0", TiDBRU: "0", TiKVRU: "0", TiFlashRU: "0"}, conf.RUV2.RUFormula)
+		_, err := toml.Decode(`[ru-v2.ru_formula]
+total_ru = "cpuwork * 1.5 + scanbyte * 0.15"
+tidb_ru = "cpuwork * 2"
+tikv_ru = "scanbyte * 3"
+tiflash_ru = "cpuwork * 10"
+`, conf)
+		require.NoError(t, err)
+		require.Equal(t, RUFormula{
+			TotalRU: "cpuwork * 1.5 + scanbyte * 0.15", TiDBRU: "cpuwork * 2",
+			TiKVRU: "scanbyte * 3", TiFlashRU: "cpuwork * 10",
+		}, conf.RUV2.RUFormula)
+		data, err := json.Marshal(conf)
+		require.NoError(t, err)
+		require.NotContains(t, string(data), "ru_formula")
+		require.NotContains(t, string(data), "cpuwork * 1.5")
+
+		partial := NewConfig()
+		_, err = toml.Decode("[ru-v2.ru_formula]\ntidb_ru = \"cpuwork\"\n", partial)
+		require.NoError(t, err)
+		require.Equal(t, RUFormula{TotalRU: "0", TiDBRU: "cpuwork", TiKVRU: "0", TiFlashRU: "0"}, partial.RUV2.RUFormula)
+	})
+
 	t.Run("cross AZ weight is not configurable", func(t *testing.T) {
 		conf := NewConfig()
 		_, err := toml.Decode("[ru-v2.stmt-weights]\nCrossAZNetByte = 2\ncross-az-net-byte = 2\n", conf)

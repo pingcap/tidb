@@ -480,7 +480,7 @@ func (dc *ddlCtx) getResourceGroupTaggerForTopSQL(jobID int64) *kv.ResourceGroup
 	return ctx.getResourceGroupTaggerForTopSQL()
 }
 
-func (dc *ddlCtx) setAnalyzeDoneCh(jobID int64, ch chan error) {
+func (dc *ddlCtx) setRunningAnalyze(jobID int64, ch chan error, cancel context.CancelFunc) {
 	dc.jobCtx.Lock()
 	defer dc.jobCtx.Unlock()
 	ctx, exists := dc.jobCtx.jobCtxMap[jobID]
@@ -489,6 +489,7 @@ func (dc *ddlCtx) setAnalyzeDoneCh(jobID int64, ch chan error) {
 		dc.jobCtx.jobCtxMap[jobID] = ctx
 	}
 	ctx.analyzeDone = ch
+	ctx.analyzeCancel = cancel
 }
 
 func (dc *ddlCtx) getAnalyzeDoneCh(jobID int64) chan error {
@@ -501,77 +502,12 @@ func (dc *ddlCtx) getAnalyzeDoneCh(jobID int64) chan error {
 	return ctx.analyzeDone
 }
 
-// setAnalyzeStartTime sets the analyze start time for a given job ID.
-func (dc *ddlCtx) setAnalyzeStartTime(jobID int64, t time.Time) {
-	dc.jobCtx.Lock()
-	defer dc.jobCtx.Unlock()
-	ctx, exists := dc.jobCtx.jobCtxMap[jobID]
-	if !exists {
-		ctx = NewReorgContext()
-		dc.jobCtx.jobCtxMap[jobID] = ctx
-	}
-	ctx.analyzeStartTime = t
-}
-
-// getAnalyzeStartTime returns the analyze start time for a given job ID. If not set, returns zero time and false.
-func (dc *ddlCtx) getAnalyzeStartTime(jobID int64) (time.Time, bool) {
-	dc.jobCtx.RLock()
-	defer dc.jobCtx.RUnlock()
-	ctx, exists := dc.jobCtx.jobCtxMap[jobID]
-	if !exists {
-		return time.Time{}, false
-	}
-	t := ctx.analyzeStartTime
-	return t, !t.IsZero()
-}
-
-// clearAnalyzeStartTime clears the analyze start time for a given job ID.
-func (dc *ddlCtx) clearAnalyzeStartTime(jobID int64) {
-	dc.jobCtx.Lock()
-	defer dc.jobCtx.Unlock()
-	if ctx, exists := dc.jobCtx.jobCtxMap[jobID]; exists {
-		ctx.analyzeStartTime = time.Time{}
-	}
-}
-
-// setAnalyzeCumulativeTimeout sets the computed cumulative timeout for analyze for a given job ID.
-func (dc *ddlCtx) setAnalyzeCumulativeTimeout(jobID int64, dur time.Duration) {
-	dc.jobCtx.Lock()
-	defer dc.jobCtx.Unlock()
-	ctx, exists := dc.jobCtx.jobCtxMap[jobID]
-	if !exists {
-		ctx = NewReorgContext()
-		dc.jobCtx.jobCtxMap[jobID] = ctx
-	}
-	ctx.analyzeCumulativeTimeout = dur
-}
-
-// getAnalyzeCumulativeTimeout returns the stored analyze cumulative timeout and true if set.
-func (dc *ddlCtx) getAnalyzeCumulativeTimeout(jobID int64) (time.Duration, bool) {
-	dc.jobCtx.RLock()
-	defer dc.jobCtx.RUnlock()
-	ctx, exists := dc.jobCtx.jobCtxMap[jobID]
-	if !exists {
-		return 0, false
-	}
-	if ctx.analyzeCumulativeTimeout == 0 {
-		return 0, false
-	}
-	return ctx.analyzeCumulativeTimeout, true
-}
-
-// clearAnalyzeCumulativeTimeout clears the stored analyze cumulative timeout for a given job ID.
-func (dc *ddlCtx) clearAnalyzeCumulativeTimeout(jobID int64) {
-	dc.jobCtx.Lock()
-	defer dc.jobCtx.Unlock()
-	if ctx, exists := dc.jobCtx.jobCtxMap[jobID]; exists {
-		ctx.analyzeCumulativeTimeout = 0
-	}
-}
-
 func (dc *ddlCtx) removeJobCtx(job *model.Job) {
 	dc.jobCtx.Lock()
 	defer dc.jobCtx.Unlock()
+	if ctx, exists := dc.jobCtx.jobCtxMap[job.ID]; exists && ctx.analyzeCancel != nil {
+		ctx.analyzeCancel()
+	}
 	delete(dc.jobCtx.jobCtxMap, job.ID)
 }
 
@@ -715,9 +651,6 @@ func asyncNotifyEvent(jobCtx *jobContext, e *notifier.SchemaChangeEvent, job *mo
 	})
 	if subJobID == noSubJob && job.MultiSchemaInfo != nil {
 		subJobID = int64(job.MultiSchemaInfo.Seq)
-	}
-	if sctx != nil {
-		jobCtx.mustRollbackTxnOnError = true
 	}
 	err := notifier.PubSchemeChangeToStore(
 		jobCtx.stepCtx,
@@ -1310,6 +1243,20 @@ func (d *ddl) SwitchMDL(enable bool) error {
 	}
 	if len(rows) != 0 {
 		return errors.New("please wait for all jobs done")
+	}
+	if !enable {
+		for _, query := range []string{
+			"SELECT 1 FROM mysql.tidb_mview_refresh_info LIMIT 1",
+			"SELECT 1 FROM mysql.tidb_mlog_purge_info LIMIT 1",
+		} {
+			rows, err := se.Execute(ctx, query, "check materialized view metadata lock")
+			if err != nil {
+				return err
+			}
+			if len(rows) != 0 {
+				return errors.New("cannot disable tidb_enable_metadata_lock while materialized views or materialized view logs exist")
+			}
+		}
 	}
 
 	vardef.SetEnableMDL(enable)

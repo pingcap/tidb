@@ -457,6 +457,7 @@ func (*Domain) GetScope(string) vardef.ScopeFlag {
 // Reload reloads InfoSchema.
 // It's public in order to do the test.
 func (do *Domain) Reload() error {
+	failpoint.InjectCall("beforeDomainReload")
 	return do.isSyncer.Reload()
 }
 
