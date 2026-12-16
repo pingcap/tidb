@@ -4061,3 +4061,29 @@ func TestParseHandshakeAttrsTruncation(t *testing.T) {
 		require.Equal(t, int64(0), vardef.ConnectAttrsLost.Load())
 	})
 }
+
+func TestWriteSignalError(t *testing.T) {
+	originCfg := config.GetGlobalConfig()
+	newCfg := *originCfg
+	newCfg.ErrorMessageExtensions = []config.ErrorMessageExtension{{Pattern: "^my message$", Suffix: "see the docs"}}
+	config.StoreGlobalConfig(&newCfg)
+	t.Cleanup(func() {
+		config.StoreGlobalConfig(originCfg)
+	})
+
+	var outBuffer bytes.Buffer
+	cc := &clientConn{
+		alloc:      arena.NewAllocator(512),
+		pkt:        packetio.NewForTest(bufio.NewWriter(&outBuffer)),
+		capability: mysql.ClientProtocol41,
+	}
+	require.NoError(t, cc.writeError(context.Background(), errors.New("my message")))
+	require.True(t, strings.HasSuffix(outBuffer.String(), "#HY000my message, see the docs."), "%q", outBuffer.String())
+
+	// The message of a SIGNAL statement is sent as it is.
+	outBuffer.Reset()
+	require.NoError(t, cc.writeError(context.Background(), &mysql.SignalError{
+		SQLError: mysql.SQLError{Code: mysql.ErrSignalException, State: "45000", Message: "my message"},
+	}))
+	require.True(t, strings.HasSuffix(outBuffer.String(), "#45000my message"), "%q", outBuffer.String())
+}

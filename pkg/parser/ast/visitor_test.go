@@ -719,11 +719,11 @@ func (n *fixtureNode) AcceptInPlace(v InPlaceVisitor) bool {
 		}, fastPaths)
 	})
 
-	require.Equal(t, 228, acceptCount)
-	require.Equal(t, 228, acceptInPlaceCount)
+	require.Equal(t, 229, acceptCount)
+	require.Equal(t, 229, acceptInPlaceCount)
 	require.Equal(t, 6, legacyHelperCount)
-	require.Equal(t, 234, acceptCount+legacyHelperCount)
-	require.Equal(t, 154, functionsWithWritebacks)
+	require.Equal(t, 235, acceptCount+legacyHelperCount)
+	require.Equal(t, 155, functionsWithWritebacks)
 	require.Empty(t, cacheIssues, "replacement-mode cache issues: %s", formatCacheIssues(cacheIssues))
 	require.Empty(t, forbiddenSymbols, "removed in-place replacement symbols remain: %s", strings.Join(forbiddenSymbols, ", "))
 	require.Empty(t, acceptInPlaceContractViolations,
@@ -733,7 +733,7 @@ func (n *fixtureNode) AcceptInPlace(v InPlaceVisitor) bool {
 	require.Empty(t, inPlaceStopContractViolations,
 		"in-place child traversal results must stop the current traversal when false: %s",
 		strings.Join(inPlaceStopContractViolations, ", "))
-	require.Len(t, candidates, 301, "writeback candidates: %s", formatWritebackCandidates(candidates))
+	require.Len(t, candidates, 302, "writeback candidates: %s", formatWritebackCandidates(candidates))
 
 	var guarded []writebackCandidate
 	for _, candidate := range candidates {
@@ -742,7 +742,7 @@ func (n *fixtureNode) AcceptInPlace(v InPlaceVisitor) bool {
 		}
 	}
 	require.Empty(t, guarded, "guarded writebacks: %s", formatWritebackCandidates(guarded))
-	require.Equal(t, 301, len(candidates)-len(guarded), "unguarded writebacks: %s", formatWritebackCandidates(candidates))
+	require.Equal(t, 302, len(candidates)-len(guarded), "unguarded writebacks: %s", formatWritebackCandidates(candidates))
 }
 
 func unpropagatedInPlaceTraversalCalls(function *goast.FuncDecl) (int, []*goast.CallExpr) {
