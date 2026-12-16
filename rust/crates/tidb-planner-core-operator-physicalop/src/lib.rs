@@ -3448,6 +3448,11 @@ pub struct PointGetPlan {
     /// Go `MaskingExprs`: the masking expressions of the output columns, which
     /// the executor evaluates over each row it reads.
     pub masking_exprs: Option<Vec<tidb_expr::expression::Expression>>,
+    /// What the executor derives from this plan alone, not from an
+    /// execution's parameters (its row decoder), shared by every copy of the
+    /// plan: Go keeps the point-get executor with the cached plan
+    /// (`PlanCacheStmt.PointGet.Executor`).
+    pub exec_memo: SharedExecMemo,
 }
 
 /// Go `PointGetPlan.PartitionNames` and its execution-time `PartitionIdx`.
@@ -3812,6 +3817,25 @@ impl ExecMemo {
     /// Keeps `value`, replacing what was kept.
     pub fn set<T: std::any::Any + Send + Sync>(&self, value: std::sync::Arc<T>) {
         *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(value);
+    }
+}
+
+/// An [`ExecMemo`] every copy of its plan shares, for what an executor
+/// derives from the plan alone; the executor still validates what it finds.
+#[derive(Clone, Default)]
+pub struct SharedExecMemo(pub std::sync::Arc<ExecMemo>);
+
+impl std::ops::Deref for SharedExecMemo {
+    type Target = ExecMemo;
+
+    fn deref(&self) -> &ExecMemo {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SharedExecMemo {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SharedExecMemo")
     }
 }
 
@@ -6371,6 +6395,7 @@ impl PhysicalPlan {
                 lock: op.lock,
                 select_lock: op.select_lock,
                 masking_exprs: op.masking_exprs.clone(),
+                exec_memo: op.exec_memo.clone(),
             }),
             Self::BatchPointGet(op) => Self::BatchPointGet(BatchPointGetPlan {
                 base: base_of(&op.base),

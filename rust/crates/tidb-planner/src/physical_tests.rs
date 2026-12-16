@@ -407,6 +407,7 @@ fn cached_plan_rebuilds_point_batch_index_merge_and_dml_owned_trees() {
             false,
         ))),
         select_lock: None,
+        exec_memo: Default::default(),
     });
 
     let index_column = Column::new(2, int_type);
@@ -522,6 +523,7 @@ fn cached_point_plan_rebuilds_composite_equalities_as_one_closed_point() {
             lengths.clone(),
         ))),
         select_lock: None,
+        exec_memo: Default::default(),
     });
     let unique_index = PhysicalPlan::PointGet(PointGetPlan {
         masking_exprs: None,
@@ -539,6 +541,7 @@ fn cached_point_plan_rebuilds_composite_equalities_as_one_closed_point() {
             lengths,
         ))),
         select_lock: None,
+        exec_memo: Default::default(),
     });
 
     for template in [common_handle, unique_index] {
@@ -617,6 +620,7 @@ fn cached_point_plan_rebuilds_a_collated_string_key_as_its_sort_key() {
             vec![tidb_datatype::UNSPECIFIED_LENGTH],
         ))),
         select_lock: None,
+        exec_memo: Default::default(),
     });
 
     let value = Datum::String(tidb_datatype::StringDatum::new(

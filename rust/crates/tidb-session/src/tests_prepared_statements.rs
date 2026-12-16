@@ -999,6 +999,34 @@ fn a_cached_update_derives_its_table_metadata_once() {
     tk.must_query("select id, k, c from t order by id").check(["1 4 7", "2 4 7"]);
 }
 
+/// Go keeps a cached point-get plan's executor (`PlanCacheStmt.PointGet`):
+/// its executions compile the row projection once, and a changed table
+/// compiles a new one.
+#[test]
+fn a_cached_point_get_compiles_its_row_projection_once() {
+    use tidb_param::PreparedValue::SignedLongLong;
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("create table t (id int primary key, k int, c varchar(20))");
+    tk.must_exec("insert into t values (1, 10, 'a'), (2, 20, 'b'), (3, 30, 'c')");
+    let (id, _, _, err) = tk.prepare_stmt("select k, c from t where id = ?");
+    assert!(err.is_none());
+    let (rows, err) = tk.execute_prepared_stmt(id, &[SignedLongLong(1)]);
+    assert!(err.is_none());
+    let compiled = tidb_table::tables::point_row_projections();
+    for (key, expected) in [(2, "20 b"), (3, "30 c"), (1, "10 a")] {
+        let (rows, err) = tk.execute_prepared_stmt(id, &[SignedLongLong(key)]);
+        assert!(err.is_none());
+        rows.check([expected]);
+    }
+    assert_eq!(tidb_table::tables::point_row_projections() - compiled, 0, "projections by cached point gets");
+    tk.must_exec("alter table t modify c varchar(40)");
+    let (rows, err) = tk.execute_prepared_stmt(id, &[SignedLongLong(2)]);
+    assert!(err.is_none());
+    rows.check(["20 b"]);
+    assert!(tidb_table::tables::point_row_projections() > compiled, "a changed table compiles a new one");
+    drop(rows);
+}
+
 /// Go preprocesses a prepared statement once, not at every EXECUTE: a
 /// cached UPDATE reuses its walked statement, bound to each execution's own
 /// parameters.

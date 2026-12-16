@@ -4371,6 +4371,7 @@ fn find_best_task_4_logical_data_source_paths(
                                 .map(tidb_planner_core_operator_physicalop::range_rebuild::PointRangeRebuild::Table),
                             lock: false,
                             select_lock: None,
+                            exec_memo: Default::default(),
                         })
                     } else {
                         PhysicalPlan::BatchPointGet(tidb_planner_core_operator_physicalop::BatchPointGetPlan {
@@ -5276,6 +5277,7 @@ fn find_best_task_4_logical_data_source_paths(
                                 .map(tidb_planner_core_operator_physicalop::range_rebuild::PointRangeRebuild::Index),
                             lock: false,
                             select_lock: None,
+                            exec_memo: Default::default(),
                         })
                     } else {
                         PhysicalPlan::BatchPointGet(tidb_planner_core_operator_physicalop::BatchPointGetPlan {

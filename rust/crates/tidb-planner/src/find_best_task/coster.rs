@@ -1271,6 +1271,7 @@ mod tests {
             ranges: Vec::new(),
             range_rebuild: None,
             select_lock: None,
+            exec_memo: Default::default(),
         })
     }
 

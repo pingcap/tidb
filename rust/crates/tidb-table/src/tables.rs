@@ -4469,6 +4469,7 @@ impl TableCommon {
 
     /// Compiles the projection used to write an ordinary point row directly to a chunk.
     pub fn point_row_projection(&self, offsets: &[usize]) -> Option<PreparedPointGetRowDecoder> {
+        POINT_ROW_PROJECTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if self.has_nonpublic_columns() || self.columns().iter().any(|column| column.generated.is_some()) {
             return None;
         }
@@ -5325,4 +5326,14 @@ fn remove_record_assertion(ctx: &dyn tidb_exprctx::Columns) -> tidb_kv::Assertio
     } else {
         tidb_kv::AssertionOp::AssertExist
     }
+}
+
+
+static POINT_ROW_PROJECTIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many point-row projections this process compiled (a cached point-get
+/// plan compiles its projection once per table schema).
+#[must_use]
+pub fn point_row_projections() -> u64 {
+    POINT_ROW_PROJECTIONS.load(std::sync::atomic::Ordering::Relaxed)
 }
