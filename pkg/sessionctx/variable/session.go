@@ -1268,6 +1268,9 @@ type SessionVars struct {
 	// EnableVectorizedExpression  enables the vectorized expression evaluation.
 	EnableVectorizedExpression bool
 
+	// EnableOnDuplicateExprReuse enables reusing common expressions in ON DUPLICATE KEY UPDATE assignments.
+	EnableOnDuplicateExprReuse bool
+
 	// EnableTiKVShortCircuitExpression enables short-circuit expression evaluation in TiKV.
 	EnableTiKVShortCircuitExpression bool
 
@@ -1742,7 +1745,8 @@ type SessionVars struct {
 	// ranges would exceed the limit, it chooses less accurate ranges such as full range. 0 indicates that there is no
 	// memory limit for ranges.
 	RangeMaxSize int64
-	// RangeMaxCount is the range-count threshold for preferring more equality/IN predicates in skyline pruning.
+	// RangeMaxCount is the range-count threshold above which skyline pruning stops preferring more equality/IN
+	// predicates and full-key unique index lookups may consider shorter prefix-scan alternatives.
 	// It does not limit range construction. 0 disables the threshold.
 	RangeMaxCount int64
 
@@ -2476,6 +2480,7 @@ func NewSessionVars(hctx HookContext) *SessionVars {
 		SelectivityFactor:                vardef.DefOptSelectivityFactor,
 		enableForceInlineCTE:             vardef.DefOptForceInlineCTE,
 		EnableVectorizedExpression:       vardef.DefEnableVectorizedExpression,
+		EnableOnDuplicateExprReuse:       vardef.DefTiDBEnableOnDuplicateExpressionReuse,
 		EnableTiKVShortCircuitExpression: vardef.DefTiDBEnableTiKVShortCircuitExpression,
 		CommandValue:                     uint32(mysql.ComSleep),
 		TiDBOptJoinReorderThreshold:      vardef.DefTiDBOptJoinReorderThreshold,

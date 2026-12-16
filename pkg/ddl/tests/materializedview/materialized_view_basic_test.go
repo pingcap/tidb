@@ -106,6 +106,29 @@ func TestCreateMaterializedViewValidationCoverage(t *testing.T) {
 	tk.MustExec("create materialized view mv_upper_aggregate (a, s, cnt) as select a, SUM(b), COUNT(1) from t_mv_validation group by a")
 	tk.MustQuery("select a, s, cnt from mv_upper_aggregate order by a").Check(testkit.Rows("1 15 2", "2 7 1"))
 
+	t.Run("SUM requires strict SQL mode", func(t *testing.T) {
+		tk := newMViewTestKit(t, store)
+		tk.MustExec("use test")
+		for _, mode := range []string{"STRICT_TRANS_TABLES", "STRICT_ALL_TABLES"} {
+			tk.MustExec("set sql_mode = '" + mode + "'")
+			tk.MustExec("create materialized view mv_strict_sum (a, s, cnt) as select a, sum(b), count(*) from t_mv_validation group by a")
+			tk.MustQuery("show warnings").Check(testkit.Rows())
+			tk.MustExec("drop materialized view mv_strict_sum")
+		}
+
+		tk.MustExec("set sql_mode = ''")
+		tk.MustExec("create materialized view mv_no_sum (a, cnt) as select a, count(*) from t_mv_validation group by a")
+		tk.MustQuery("show warnings").Check(testkit.Rows())
+
+		require.ErrorContains(t, tk.ExecToErr("create materialized view mv_sum (a, s, cnt) as select a, sum(b), count(*) from t_mv_validation group by a"), "SUM requires strict SQL mode")
+
+		tk.MustExec("set sql_mode = 'NO_UNSIGNED_SUBTRACTION'")
+		const createMV = "create materialized view mv_multi_sum (a, sa, sb, cnt) as select a, SUM(a), sum(b), count(*) from t_mv_validation group by a"
+		require.ErrorContains(t, tk.ExecToErr(createMV), "SUM requires strict SQL mode")
+		tk.MustExec("set sql_mode = 'STRICT_TRANS_TABLES'")
+		tk.MustExec(createMV)
+	})
+
 	tk.MustExec("create materialized view mv_alias (a, cnt) as select x.a, count(1) from t_mv_validation x where x.b > 0 group by x.a")
 	tk.MustQuery("select a, cnt from mv_alias order by a").Check(testkit.Rows("1 2", "2 1"))
 	tk.MustExec("create materialized view mv_out_alias (k, cnt) as select a as k, count(1) from t_mv_validation group by a")

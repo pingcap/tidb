@@ -323,6 +323,7 @@ func checkAndSetFlashbackClusterInfo(ctx context.Context, se sessionctx.Context,
 	}
 
 	// If flashbackSchemaVersion not same as nowSchemaVersion, we should check all schema diffs during [flashbackTs, now).
+	var affinityDiffs flashbackAffinityDiffs
 	for i := flashbackSchemaVersion + 1; i <= nowSchemaVersion; i++ {
 		diff, err := t.GetSchemaDiff(i)
 		if err != nil {
@@ -338,6 +339,7 @@ func checkAndSetFlashbackClusterInfo(ctx context.Context, se sessionctx.Context,
 		if err != nil {
 			return errors.Trace(err)
 		}
+		affinityDiffs.record(diff)
 	}
 
 	jobs, err := GetAllDDLJobs(ctx, se)
@@ -360,7 +362,15 @@ func checkAndSetFlashbackClusterInfo(ctx context.Context, se sessionctx.Context,
 	if err := checkFlashbackMaterializedViews(ctx, se, 0); err != nil {
 		return err
 	}
-	return checkFlashbackMaterializedViews(ctx, se, flashbackTS)
+	if err := checkFlashbackMaterializedViews(ctx, se, flashbackTS); err != nil {
+		return err
+	}
+	if flashbackSchemaVersion != nowSchemaVersion {
+		if err = checkFlashbackAffinityGroups(ctx, se, store, flashbackSnapshotMeta, t, flashbackTS, flashbackTSString, affinityDiffs); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func addToSlice(schema string, tableName string, tableID int64, flashbackIDs []int64) []int64 {
