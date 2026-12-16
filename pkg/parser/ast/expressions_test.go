@@ -436,3 +436,27 @@ func TestExpressionDeepEqualIgnoresSourceText(t *testing.T) {
 	require.Equal(t, offset, groupBy(0).OriginTextPosition())
 	require.Equal(t, "Abs", field(2).(*FuncCallExpr).FnName.O)
 }
+
+func TestExpressionDeepEqualRestoresSharedNodes(t *testing.T) {
+	p := parser.New()
+	stmt, err := p.ParseOneStmt("select (Abs(a)) from t", "", "")
+	require.NoError(t, err)
+	inner := stmt.(*SelectStmt).Fields.Fields[0].Expr.(*ParenthesesExpr).Expr
+	text, offset := inner.OriginalText(), inner.OriginTextPosition()
+	require.Equal(t, "Abs(a)", text)
+
+	check := func() {
+		require.Equal(t, text, inner.OriginalText())
+		require.Equal(t, text, inner.Text())
+		require.Equal(t, offset, inner.OriginTextPosition())
+		require.Equal(t, "Abs", inner.(*FuncCallExpr).FnName.O)
+	}
+
+	// Both operands are the same node, as when GROUP BY refers to a select-field alias.
+	require.True(t, ExpressionDeepEqual(inner, inner))
+	check()
+
+	// Distinct operands that share a descendant.
+	require.True(t, ExpressionDeepEqual(&ParenthesesExpr{Expr: inner}, &ParenthesesExpr{Expr: inner}))
+	check()
+}

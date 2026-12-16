@@ -1800,7 +1800,9 @@ func ExpressionDeepEqual(a ExprNode, b ExprNode) bool {
 	result := reflect.DeepEqual(a, b)
 	cleanerA.BeginRestore()
 	cleanerB.BeginRestore()
-	Walk(a, cleanerA)
+	// Restore in reverse order. When a and b share a node, cleanerB saved the state
+	// cleanerA had already cleared, so cleanerA must write the original back last.
 	Walk(b, cleanerB)
+	Walk(a, cleanerA)
 	return result
 }
