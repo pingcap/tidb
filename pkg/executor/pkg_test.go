@@ -125,14 +125,20 @@ func TestMVScanParallelChunkMemory(t *testing.T) {
 		},
 		memTracker: tracker, rowSeenKeys: make(map[string]struct{}),
 	}
-	tracker.SetBytesLimit(-1)
+	// A small row should stay below the reporting threshold even with a one-byte quota.
+	tracker.SetActionOnExceed(&memory.PanicOnExceed{Killer: &se.GetSessionVars().SQLKiller})
 	require.NoError(t, worker.processRowKeys(kv.IntHandle(1), 0))
 	require.Zero(t, tracker.BytesConsumed())
 	require.Empty(t, worker.rowSeenKeys)
 
-	tracker.SetBytesLimit(1)
-	tracker.SetActionOnExceed(&memory.PanicOnExceed{Killer: &se.GetSessionVars().SQLKiller})
-	require.Panics(t, func() { _ = worker.processRowKeys(kv.IntHandle(1), 0) })
+	tracker.ResetMaxConsumed()
+	worker.idxVals = types.MakeDatums(make([]byte, mvRowSeenKeysMemBatch))
+	require.Panics(t, func() {
+		defer worker.resetRowSeenKeys() // Match processChunk's cleanup on panic.
+		_ = worker.processRowKeys(kv.IntHandle(1), 0)
+	})
+	require.GreaterOrEqual(t, tracker.MaxConsumed(), int64(mvRowSeenKeysMemBatch))
+	require.Zero(t, worker.trackedSeenBytes)
 	require.Zero(t, tracker.BytesConsumed())
 	require.Empty(t, worker.rowSeenKeys)
 }

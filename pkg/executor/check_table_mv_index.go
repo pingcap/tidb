@@ -894,19 +894,38 @@ func (w *mvChunkWorker) bucket(row chunk.Row, handle kv.Handle, phyID int64) (ui
 	return (hash / w.pass.mod) % uint64(len(w.out.buckets)), true
 }
 
+const mvRowSeenKeysMemBatch = 64 << 10
+
 type mvTableChunkWorker struct {
 	mvChunkWorker
-	base        *copr.CopContextBase
-	phyID       int64
-	idxOffsets  []int
-	ectx        *exprstatic.ExprContext
-	cols        []*expression.Column
-	cond        expression.Expression
-	memTracker  *memory.Tracker
-	rowSeenKeys map[string]struct{}
+	base             *copr.CopContextBase
+	phyID            int64
+	idxOffsets       []int
+	ectx             *exprstatic.ExprContext
+	cols             []*expression.Column
+	cond             expression.Expression
+	memTracker       *memory.Tracker
+	rowSeenKeys      map[string]struct{}
+	trackedSeenBytes int64
+}
+
+func (w *mvTableChunkWorker) resetRowSeenKeys() {
+	// Avoid retaining oversized map buckets in every worker after a large array.
+	if len(w.rowSeenKeys) > 1024 {
+		w.rowSeenKeys = make(map[string]struct{})
+	} else {
+		clear(w.rowSeenKeys)
+	}
+	if w.trackedSeenBytes != 0 {
+		w.memTracker.Consume(-w.trackedSeenBytes)
+		w.trackedSeenBytes = 0
+	}
 }
 
 func (w *mvTableChunkWorker) processChunk(chk *chunk.Chunk) error {
+	// Release the current row on early errors or quota panics.
+	defer w.resetRowSeenKeys()
+
 	if err := table.FillVirtualColumnValue(
 		w.base.VirtualColumnsFieldTypes, w.base.VirtualColumnsOutputOffsets,
 		w.cols, w.base.ColumnInfos, w.ectx, chk,
@@ -952,17 +971,6 @@ func (w *mvTableChunkWorker) processChunk(chk *chunk.Chunk) error {
 func (w *mvTableChunkWorker) processRowKeys(handle kv.Handle, bucket uint64) error {
 	// Distinct JSON values can encode to the same storage key within a row.
 	var seenBytes int64
-	defer func() {
-		// Avoid retaining oversized map buckets in every worker after a large array.
-		if len(w.rowSeenKeys) > 1024 {
-			w.rowSeenKeys = make(map[string]struct{})
-		} else {
-			clear(w.rowSeenKeys)
-		}
-		if seenBytes != 0 {
-			w.memTracker.Consume(-seenBytes)
-		}
-	}()
 	kvIter := w.idx.GenIndexKVIter(w.sc.ErrCtx(), w.sc.TimeZone(), w.idxVals, handle, nil)
 	for kvIter.Valid() {
 		var entryVals []types.Datum
@@ -979,12 +987,16 @@ func (w *mvTableChunkWorker) processRowKeys(handle kv.Handle, bucket uint64) err
 		}
 		w.rowSeenKeys[string(key)] = struct{}{}
 		if w.memTracker != nil {
-			size := int64(len(key))
-			seenBytes += size
-			w.memTracker.Consume(size)
+			seenBytes += int64(len(key))
+			if delta := seenBytes - w.trackedSeenBytes; delta >= mvRowSeenKeysMemBatch {
+				// Consume can panic after charging the tracker.
+				w.trackedSeenBytes = seenBytes
+				w.memTracker.Consume(delta)
+			}
 		}
 		w.out.add(bucket, handle, key, entryVals, w.phyID, w.global)
 	}
+	w.resetRowSeenKeys()
 	return nil
 }
 
