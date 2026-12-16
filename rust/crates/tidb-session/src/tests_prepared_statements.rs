@@ -1239,3 +1239,31 @@ fn is_isolation_follows_go_order() {
     assert!(tk.session().is_isolation("READ-COMMITTED"));
     tk.must_exec("rollback");
 }
+
+/// With a server's stats lease (3s), ANALYZE leaves a table's histograms
+/// out of the cache; the first execution sync-loads the one it reads, which
+/// moves the table's stats version past the cached plan's key, so the
+/// second execution plans again and the third hits. Pinned against a Go
+/// master server (`./gorun-master`: 0, 0, 1). A lease-less testkit (Go's
+/// `DisableStats4Test`) loads everything at ANALYZE and hits on the second.
+#[test]
+fn with_a_stats_lease_the_plan_cache_hits_after_the_sync_load_settles() {
+    crate::domain::mock_store::set_stats_lease_for_test(Some(std::time::Duration::from_secs(3)));
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("create table employees (id int not null, hired date not null) partition by hash(year(hired)) partitions 4");
+    tk.must_exec("insert into employees values (1, '2020-01-01'), (2, '2019-12-01')");
+    tk.must_exec("analyze table employees");
+    let global = "show stats_histograms where table_name='employees' and partition_name='global'";
+    assert!(tk.must_query(global).rows().is_empty());
+    tk.must_exec("prepare stmt from 'select id from employees where hired = ?'");
+    tk.must_exec("set @a = '2020-01-01'");
+    tk.must_query("execute stmt using @a").check(["1"]);
+    tk.must_query("select @@last_plan_from_cache").check(["0"]);
+    tk.must_exec("set @a = '2019-12-01'");
+    tk.must_query("execute stmt using @a").check(["2"]);
+    tk.must_query("select @@last_plan_from_cache").check(["0"]);
+    tk.must_query("execute stmt using @a").check(["2"]);
+    tk.must_query("select @@last_plan_from_cache").check(["1"]);
+    let loaded: Vec<_> = tk.must_query(global).rows().iter().map(|row| row[3].clone()).collect();
+    assert_eq!(loaded, ["hired"]);
+}

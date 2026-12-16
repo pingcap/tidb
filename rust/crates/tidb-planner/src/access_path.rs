@@ -450,11 +450,13 @@ pub fn get_possible_access_paths(
     let is_common_handle = table.is_common_handle();
     let mut paths = Vec::with_capacity(table.table_indices().len() + 1);
     let primary_index = table.table_indices().iter().find(|index| index.read().primary).cloned();
-    paths.push(AccessPath::table_path(
-        tidb_kv::store_type::StoreType::TiKv,
-        is_common_handle,
-        primary_index.clone(),
-    ));
+    // Go: `tp := kv.TiKV; if tbl.Type().IsClusterTable() { tp = kv.TiDB }`.
+    let store_type = if table.is_cluster_table {
+        tidb_kv::store_type::StoreType::TiDb
+    } else {
+        tidb_kv::store_type::StoreType::TiKv
+    };
+    paths.push(AccessPath::table_path(store_type, is_common_handle, primary_index.clone()));
     if table.has_tiflash_replica() || hypo_tiflash_replica {
         // Go `genTiFlashPath`.
         paths.push(AccessPath::table_path(
@@ -620,9 +622,11 @@ pub fn apply_table_index_hints(
     // shared path, and `available` lists those paths. Here `available` holds
     // positions into this working copy.
     let mut public_paths = public_paths.to_vec();
+    // Go's `tablePath`: the first path `getPossibleAccessPaths` builds, of
+    // whatever store (a cluster table's is `kv.TiDB`).
     let table_path = public_paths
         .iter()
-        .position(|path| path.is_tikv_table_path())
+        .position(|path| !path.is_tiflash_path() && (path.is_int_handle_path || path.is_common_handle_path))
         .expect("getPossibleAccessPaths always creates a table path");
     let mut has_scan_hint = false;
     let mut has_use_or_force = false;
