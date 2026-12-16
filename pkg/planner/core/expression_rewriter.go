@@ -1321,8 +1321,11 @@ func (er *expressionRewriter) buildInSubqueryConditions(left expression.Expressi
 	return onConds, nil
 }
 
-// inSubqueryDistinctKeys finds the RHS expressions used by the comparisons.
-// A nil result means DISTINCT cannot safely group by those expressions.
+// inSubqueryDistinctKeys returns the inner comparison keys, or nil if DISTINCT
+// cannot safely group them. Grouping must agree with equality after coercion,
+// including the comparison collation. For example, '1' and '01' are distinct
+// strings but both match the number 1, so grouping the raw strings would
+// duplicate the outer row.
 func (er *expressionRewriter) inSubqueryDistinctKeys(left expression.Expression, onConds []expression.Expression, inner base.LogicalPlan) []expression.Expression {
 	innerCols := inner.Schema().Columns
 	evalCtx := er.sctx.GetEvalCtx()
@@ -1390,7 +1393,8 @@ func (er *expressionRewriter) inSubqueryDistinctKeys(left expression.Expression,
 	return keys
 }
 
-// Project computed RHS keys so DISTINCT and the join reference the same columns.
+// projectInSubqueryKeys projects implicit casts below DISTINCT and updates the
+// join conditions to use the same projected columns as DISTINCT.
 func (b *PlanBuilder) projectInSubqueryKeys(inner base.LogicalPlan, keys, onConds []expression.Expression) base.LogicalPlan {
 	var proj *logicalop.LogicalProjection
 	for i, key := range keys {
@@ -1430,8 +1434,9 @@ func isInnerColumnOrCastOf(expr expression.Expression, col *expression.Column) b
 	return ok && c.EqualColumn(col)
 }
 
-// Check the WHERE and ON predicates directly below the RHS SELECT projection.
-// Join reorder and correlated Apply can evaluate them per outer match.
+// inSubqueryPredicatesAreImmutable checks the WHERE and ON predicates directly
+// below the subquery's SELECT projection. Join reordering and correlated Apply
+// can change how often these predicates are evaluated.
 func inSubqueryPredicatesAreImmutable(p base.LogicalPlan) bool {
 	if proj, ok := p.(*logicalop.LogicalProjection); ok {
 		p = proj.Children()[0]
@@ -1462,9 +1467,8 @@ func inSubqueryPredicatesAreImmutable(p base.LogicalPlan) bool {
 	return true
 }
 
-// exposeInSubqueryOuterHandle exposes the handle of each original outer row, even
-// when different rows have identical visible values. Only cross operators that
-// preserve that identity across repeated index lookups.
+// exposeInSubqueryOuterHandle passes the outer row handle through projections.
+// It returns nil if it cannot preserve row identity across repeated index lookups.
 func exposeInSubqueryOuterHandle(p base.LogicalPlan) []*expression.Column {
 	switch x := p.(type) {
 	case *logicalop.DataSource:
@@ -1583,15 +1587,25 @@ func (er *expressionRewriter) handleInSubquery(ctx context.Context, planCtx *exp
 			expression.ExprReferenceSchema(eq.GetArgs()[0], outerSchema) &&
 			expression.ExprReferenceSchema(eq.GetArgs()[1], np.Schema())
 	}
+	// Rewrite a positive IN used as a filter, where only TRUE retains the outer row.
+	// The subquery must be independent of the current outer row. References to
+	// higher query blocks are constant for each invocation of this query block.
+	//
+	// To return each matching outer row once, try these rewrites in order:
+	//   1. InnerJoin(outer, Distinct(inner comparison keys))
+	//   2. Aggregate(InnerJoin(outer, inner), group by outer handle)
+	// The second plan evaluates the original comparisons before deduplication.
+	// Grouping by handle keeps distinct outer rows with identical values.
+	// If neither plan is safe, fall back to SemiApply.
 	if sessVars.GetAllowInSubqToJoinAndAgg() && !v.Not && !asScalar && len(corCols) == 0 &&
 		sliceutil.AllOf(onConds, expression.IsImmutableFunc) && projectionIsImmutable(planCtx.plan) && projectionIsImmutable(np) {
-		// A correlated semi join can stop at its first match even when DISTINCT
-		// cannot group the inner keys with the comparison's semantics.
+		// The correlate alternative skips both rewrites so CorrelateSolver can
+		// turn the semi join into a correlated Apply with index lookups.
 		sessVars.RecordRelevantOptVar(vardef.TiDBOptEnableAlternativeLogicalPlans)
 		if sessVars.EnableAlternativeLogicalPlans && inSubqueryPredicatesAreImmutable(np) {
 			sessVars.StmtCtx.MarkAlternativeLogicalPlanPreferCorrelate()
 		}
-		// Without a cross-table equality, rewriting IN would create a forbidden Cartesian join.
+		// When Cartesian joins are disabled, the inner join needs a cross-table equality.
 		allowCartesian := AllowCartesianProduct.Load()
 		if !sessVars.EnableCorrelateSubquery && (allowCartesian || slices.ContainsFunc(onConds, isCrossTableEQ)) {
 			keys = er.inSubqueryDistinctKeys(lexpr, onConds, np)
@@ -1621,12 +1635,11 @@ func (er *expressionRewriter) handleInSubquery(ctx context.Context, planCtx *exp
 		copy(join.OutputNames(), outer.OutputNames())
 		copy(join.OutputNames()[outer.Schema().Len():], np.OutputNames())
 		join.AttachOnConds(onConds)
-		// set FullSchema and FullNames for this join
+		// Preserve qualified references to columns hidden by USING or NATURAL JOIN.
 		if left, ok := outer.(*logicalop.LogicalJoin); ok && left.FullSchema != nil {
 			join.FullSchema = left.FullSchema
 			join.FullNames = left.FullNames
 		}
-		// Set join hint for this join.
 		if planCtx.builder.TableHints() != nil {
 			join.SetPreferredJoinTypeAndOrder(planCtx.builder.TableHints())
 		}
