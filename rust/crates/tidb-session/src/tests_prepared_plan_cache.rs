@@ -3280,3 +3280,114 @@ fn cached_prepared_dml_rebinds_the_previous_execution_tree() {
     eprintln!("allocations per execution: recycled {recycled}, copied {copied}");
     assert_eq!(rows(&mut session)[2], ["3", "1", "30"]);
 }
+
+/// Go evaluates `PhysPlanPartInfo.PruningConds` against the current execute's
+/// `PlanCacheParams` on every plan-cache hit. Rebinding the scan ranges alone
+/// leaves `pruning_conds` pinned to the first execution's parameters and drops
+/// rows from newly targeted partitions.
+#[test]
+fn cached_dynamic_partition_plan_rebinds_pruning_conds() {
+    let mut session = Session::new();
+    for sql in [
+        "set tidb_enable_prepared_plan_cache = 1",
+        "set tidb_partition_prune_mode = 'dynamic'",
+        "create table t1 (c_int int, c_str varchar(40), primary key (c_int), key idx_str (c_str)) \
+         partition by range (c_int) ( \
+           partition p0 values less than (10), \
+           partition p1 values less than (20), \
+           partition p2 values less than maxvalue \
+         )",
+        "create table t2 (c_int int, c_str varchar(40), primary key (c_int)) \
+         partition by range (c_int) ( \
+           partition p0 values less than (10), \
+           partition p1 values less than (20), \
+           partition p2 values less than maxvalue \
+         )",
+        "insert into t1 values (1, 'a'), (5, 'b'), (6, 'c'), (8, 'd'), (11, 'e'), (25, 'f')",
+        "insert into t2 values (1, 'x'), (2, 'y'), (5, 'z'), (12, 'w')",
+        "prepare s_table from 'select c_int from t1 where c_int in (?, ?, ?) order by c_int'",
+        "prepare s_join from 'select /*+ INL_JOIN(t1, t2) */ t1.c_int, t2.c_int from t1, t2 where t2.c_int in (?, ?, ?) and t1.c_int in (?, ?, ?) order by t1.c_int, t2.c_int'",
+        "prepare s_idx from 'select c_int, c_str from t1 use index (idx_str) where c_int in (?, ?) and c_str > ? order by c_int'",
+    ] {
+        session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+    }
+
+    // 1. TableReader: warm in p0 (1, 5, 2), then hit crossing p0 + p1 + p2 (11, 6, 25).
+    session.run("set @a=1, @b=5, @c=2").unwrap();
+    assert_eq!(row_text(session.run("execute s_table using @a, @b, @c")), [["1"], ["5"]]);
+    assert_eq!(cache_flag(&mut session), "0");
+    session.run("set @a=11, @b=6, @c=25").unwrap();
+    assert_eq!(
+        row_text(session.run("execute s_table using @a, @b, @c")),
+        [["6"], ["11"], ["25"]]
+    );
+    assert_eq!(cache_flag(&mut session), "1");
+
+    // 2. IndexJoin on two partitioned tables (exact shape from tp-test plan-cache-multitable).
+    session.run("set @p1=1, @p2=5, @p3=2, @p4=1, @p5=5, @p6=6").unwrap();
+    let _ = row_text(session.run("execute s_join using @p1, @p2, @p3, @p4, @p5, @p6"));
+    assert_eq!(cache_flag(&mut session), "0");
+    session.run("set @p1=1, @p2=5, @p3=12, @p4=11, @p5=6, @p6=8").unwrap();
+    assert_eq!(
+        row_text(session.run("execute s_join using @p1, @p2, @p3, @p4, @p5, @p6")),
+        [
+            ["6", "1"],
+            ["6", "5"],
+            ["6", "12"],
+            ["8", "1"],
+            ["8", "5"],
+            ["8", "12"],
+            ["11", "1"],
+            ["11", "5"],
+            ["11", "12"],
+        ]
+    );
+    assert_eq!(cache_flag(&mut session), "1");
+
+    // 3. IndexLookUpReader on a partitioned table.
+    session.run("set @a=1, @b=5, @s=''").unwrap();
+    assert_eq!(
+        row_text(session.run("execute s_idx using @a, @b, @s")),
+        [["1", "a"], ["5", "b"]]
+    );
+    assert_eq!(cache_flag(&mut session), "0");
+    session.run("set @a=11, @b=25, @s=''").unwrap();
+    assert_eq!(
+        row_text(session.run("execute s_idx using @a, @b, @s")),
+        [["11", "e"], ["25", "f"]]
+    );
+    assert_eq!(cache_flag(&mut session), "1");
+
+    // 4. Dirty partitioned table in an open transaction must miss the clean
+    //    cached plan (so UnionScan is planned) and see the uncommitted row.
+    session.run("begin").unwrap();
+    session.run("set @p1=1, @p2=5, @p3=2, @p4=6, @p5=8, @p6=13").unwrap();
+    let clean_rows = [
+        ["6", "1"],
+        ["6", "2"],
+        ["6", "5"],
+        ["8", "1"],
+        ["8", "2"],
+        ["8", "5"],
+    ];
+    assert_eq!(row_text(session.run("execute s_join using @p1, @p2, @p3, @p4, @p5, @p6")), clean_rows);
+    assert_eq!(row_text(session.run("execute s_join using @p1, @p2, @p3, @p4, @p5, @p6")), clean_rows);
+    assert_eq!(cache_flag(&mut session), "1");
+    session.run("insert into t1 values (13, 'staged')").unwrap();
+    assert_eq!(
+        row_text(session.run("execute s_join using @p1, @p2, @p3, @p4, @p5, @p6")),
+        [
+            ["6", "1"],
+            ["6", "2"],
+            ["6", "5"],
+            ["8", "1"],
+            ["8", "2"],
+            ["8", "5"],
+            ["13", "1"],
+            ["13", "2"],
+            ["13", "5"],
+        ]
+    );
+    assert_eq!(cache_flag(&mut session), "0");
+    session.run("rollback").unwrap();
+}

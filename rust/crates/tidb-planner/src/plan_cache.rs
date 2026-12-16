@@ -1240,16 +1240,17 @@ pub fn dirty_statement_tables(
             continue;
         };
         // Go `tableHasDirtyContent`: a partitioned table is dirty when any
-        // partition is; its own id is not consulted.
-        let is_dirty = match table.meta().read().get_partition_info() {
-            Some(pi) => pi
-                .read()
-                .definitions
-                .map_visible(|definition| definition.id)
-                .iter()
-                .any(|id| dirty.contains(id)),
-            None => dirty.contains(&table.table_id()),
-        };
+        // partition is; this engine's `StagedWrites` also records partition
+        // writes under the logical table id (mirroring `build_data_source`).
+        let table_id = table.table_id();
+        let is_dirty = dirty.contains(&table_id)
+            || table.meta().read().get_partition_info().is_some_and(|pi| {
+                pi.read()
+                    .definitions
+                    .map_visible(|definition| definition.id)
+                    .iter()
+                    .any(|id| dirty.contains(id))
+            });
         if is_dirty {
             ids.push(table.table_id());
         }
@@ -1518,15 +1519,14 @@ impl PlanCacheStmt {
                         }
                     }
                     if !dirty_ids.is_empty() {
-                        let is_dirty = match info.get_partition_info() {
-                            Some(pi) => pi
-                                .read()
-                                .definitions
-                                .map_visible(|definition| definition.id)
-                                .iter()
-                                .any(|id| dirty_ids.contains(id)),
-                            None => dirty_ids.contains(&table_id),
-                        };
+                        let is_dirty = dirty_ids.contains(&table_id)
+                            || info.get_partition_info().is_some_and(|pi| {
+                                pi.read()
+                                    .definitions
+                                    .map_visible(|definition| definition.id)
+                                    .iter()
+                                    .any(|id| dirty_ids.contains(id))
+                            });
                         if is_dirty {
                             if dirty_heap.is_empty() && dirty_len < dirty_stack.len() {
                                 dirty_stack[dirty_len] = table_id;
