@@ -116,6 +116,15 @@ var DefaultCumulativeTimeout = 1 * time.Minute
 // exported for testing.
 var DefaultAnalyzeCheckInterval = 10 * time.Second
 
+func normalizeIndexColumnLength(col *model.ColumnInfo, length int) int {
+	if length != types.UnspecifiedLength &&
+		types.IsTypeChar(col.FieldType.GetType()) &&
+		length == col.FieldType.GetFlen() {
+		return types.UnspecifiedLength
+	}
+	return length
+}
+
 func buildIndexColumns(ctx *metabuild.Context, columns []*model.ColumnInfo, indexPartSpecifications []*ast.IndexPartSpecification, columnarIndexType model.ColumnarIndexType) ([]*model.IndexColumn, bool, error) {
 	// Build offsets.
 	idxParts := make([]*model.IndexColumn, 0, len(indexPartSpecifications))
@@ -151,12 +160,7 @@ func buildIndexColumns(ctx *metabuild.Context, columns []*model.ColumnInfo, inde
 			}
 			mvIndex = true
 		}
-		indexColLen := ip.Length
-		if indexColLen != types.UnspecifiedLength &&
-			types.IsTypeChar(col.FieldType.GetType()) &&
-			indexColLen == col.FieldType.GetFlen() {
-			indexColLen = types.UnspecifiedLength
-		}
+		indexColLen := normalizeIndexColumnLength(col, ip.Length)
 		indexColumnLength, err := getIndexColumnLength(col, indexColLen, columnarIndexType)
 		if err != nil {
 			return nil, false, err

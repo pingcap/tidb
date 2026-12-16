@@ -160,6 +160,35 @@ func TestMultiSchemaPlannerRefreshedMView(t *testing.T) {
 	}
 	require.ErrorContains(t, p.validate(info, is, nil, ast.NewCIStr("test"), base), "required by materialized view mv")
 
+	ddl, err := parser.New().ParseOneStmt("create table t (a varchar(10))", "", "")
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		key        string
+		wantLength int
+	}{
+		{"a(10)", -1},
+		{"a(3)", 3},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			tbl := base.Clone()
+			tbl.Columns[0].FieldType = *ddl.(*ast.CreateTableStmt).Cols[0].Tp
+			planner := newMultiSchemaPlanner(tbl)
+			alter, err := parser.New().ParseOneStmt("alter table t add c int, add index j("+tc.key+"), drop index ia", "", "")
+			require.NoError(t, err)
+			specs := alter.(*ast.AlterTableStmt).Specs
+			require.NoError(t, planner.prepare(specs))
+			arg := &model.IndexArg{IndexName: ast.NewCIStr("j"), IndexPartSpecifications: specs[1].Constraint.Keys}
+			planner.projectIndex(arg, false)
+			require.Equal(t, tc.wantLength, planner.projectedTable.FindIndexByName("j").Columns[0].Length)
+			err = planner.validate(info, is, nil, ast.NewCIStr("test"), tbl)
+			if tc.wantLength > 0 {
+				require.ErrorContains(t, err, "required by materialized view mv")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+
 	before := base.Clone()
 	ib := before.Indices[0].Clone()
 	ib.ID, ib.Name = 2, ast.NewCIStr("ib")

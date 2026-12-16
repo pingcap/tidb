@@ -821,7 +821,7 @@ func (p *multiSchemaPlanner) projectIndex(arg *model.IndexArg, primary bool) {
 		if c == nil {
 			return
 		}
-		idx.Columns = append(idx.Columns, &model.IndexColumn{Name: name, Length: part.Length, Offset: c.Offset})
+		idx.Columns = append(idx.Columns, &model.IndexColumn{Name: name, Length: normalizeIndexColumnLength(c, part.Length), Offset: c.Offset})
 	}
 	t.Indices = append(t.Indices, idx)
 }
