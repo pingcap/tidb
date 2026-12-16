@@ -567,6 +567,7 @@ func TestMaxAutoAnalyzeFailuresPerTable(t *testing.T) {
 	insertJob("t3", "p0", "auto analyze table all columns with 256 buckets", "failed", recent)
 	insertJob("t3", "p0", "auto analyze table all columns with 256 buckets", "failed", recent)
 	insertJob("t3", "p1", "auto analyze table all columns with 256 buckets", "failed", recent)
+	insertJob("t3", "p1", "auto analyze table all columns with 256 buckets", "failed", recent)
 
 	maxFailures, err = h.AutoAnalyze().MaxAutoAnalyzeFailuresPerTable(context.Background(), since)
 	require.NoError(t, err)
