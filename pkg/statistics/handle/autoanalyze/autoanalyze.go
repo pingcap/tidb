@@ -166,6 +166,7 @@ const selectMaxAutoAnalyzeFailuresPerTableSQL = `SELECT COALESCE(MAX(cnt), 0)
 			FROM mysql.analyze_jobs
 			WHERE state = 'failed'
 			AND job_info LIKE 'auto %%'
+			AND job_info NOT LIKE 'auto analyze ndv for index %%'
 			AND update_time >= CONVERT_TZ(%?, '+00:00', @@TIME_ZONE)
 			GROUP BY table_schema, table_name, partition_name
 		) AS t`
