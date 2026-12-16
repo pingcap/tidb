@@ -973,6 +973,8 @@ type ColumnarStatusResp struct {
 	VectorIndexReady uint `json:"vector-index-ready"`
 	FtsIndexReady    uint `json:"fts-index-ready"`
 	Total            uint `json:"total"`
+	// HasRegionCounts distinguishes an explicit zero from missing or null counters.
+	HasRegionCounts bool `json:"-"`
 	// HasFtsIndexReady reports whether the JSON payload contains "fts-index-ready".
 	HasFtsIndexReady bool `json:"-"`
 }
@@ -1073,19 +1075,24 @@ func CollectColumnarStatusWithCtx(ctx context.Context, statusAddress string, key
 		return columnarStatus, errors.Trace(err)
 	}
 	type columnarStatusPayload struct {
-		Ready            uint  `json:"ready"`
+		Ready            *uint `json:"ready"`
 		VectorIndexReady uint  `json:"vector-index-ready"`
 		FtsIndexReady    *uint `json:"fts-index-ready"`
-		Total            uint  `json:"total"`
+		Total            *uint `json:"total"`
 	}
 	var payload columnarStatusPayload
 	err = json.Unmarshal(body, &payload)
 	if err != nil {
 		return columnarStatus, errors.Trace(err)
 	}
-	columnarStatus.Ready = payload.Ready
+	columnarStatus.HasRegionCounts = payload.Ready != nil && payload.Total != nil
+	if payload.Ready != nil {
+		columnarStatus.Ready = *payload.Ready
+	}
+	if payload.Total != nil {
+		columnarStatus.Total = *payload.Total
+	}
 	columnarStatus.VectorIndexReady = payload.VectorIndexReady
-	columnarStatus.Total = payload.Total
 	if payload.FtsIndexReady != nil {
 		columnarStatus.HasFtsIndexReady = true
 		columnarStatus.FtsIndexReady = *payload.FtsIndexReady

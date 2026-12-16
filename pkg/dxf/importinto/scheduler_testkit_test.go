@@ -804,8 +804,9 @@ type columnarTestStore struct {
 
 type columnarTestPD struct {
 	pdhttp.Client
-	addr string
-	err  error
+	addr       string
+	secondAddr string
+	err        error
 }
 
 func (s *columnarTestStore) GetPDHTTPClient() pdhttp.Client { return s.columnarTestPD }
@@ -814,7 +815,11 @@ func (s *columnarTestPD) GetStores(context.Context) (*pdhttp.StoresInfo, error) 
 	if s.err != nil {
 		return nil, s.err
 	}
-	return &pdhttp.StoresInfo{Stores: []pdhttp.StoreInfo{{Store: pdhttp.MetaStore{StatusAddress: s.addr}}}}, nil
+	stores := &pdhttp.StoresInfo{Stores: []pdhttp.StoreInfo{{Store: pdhttp.MetaStore{StatusAddress: s.addr}}}}
+	if s.secondAddr != "" {
+		stores.Stores = append(stores.Stores, pdhttp.StoreInfo{Store: pdhttp.MetaStore{StatusAddress: s.secondAddr}})
+	}
+	return stores, nil
 }
 
 func TestImportSuspendsTiFlashBeforeIngest(t *testing.T) {
@@ -1026,6 +1031,24 @@ func testImportReplicaLifecycle(t *testing.T, outcome string) {
 	server := serve(`{"ready":0,"total":2}`)
 	defer server.Close()
 	ext = importinto.NewImportSchedulerForTest(proto.ImportStepEncodeAndSort, task, param)
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/dxf/importinto/mockWriteIngestSpecs", "return(true)")
+	if outcome == "finished" {
+		for _, body := range []string{`{"total":2}`, `{"total":2,"ready":null}`, `{"ready":0}`, `{"ready":0,"total":null}`} {
+			second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, body) }))
+			testStore.columnarTestPD.secondAddr = second.Listener.Addr().String()
+			ext = importinto.NewImportSchedulerForTest(proto.ImportStepEncodeAndSort, task, param)
+			specs, err := ext.OnNextSubtasksBatch(ctx, taskHandle, task, 1, proto.ImportStepWriteAndIngest)
+			second.Close()
+			require.Error(t, err, body)
+			require.True(t, ext.IsRetryableErr(err))
+			require.Empty(t, specs)
+		}
+		second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, `{"ready":0,"total":0}`) }))
+		defer second.Close()
+		testStore.columnarTestPD.secondAddr = second.Listener.Addr().String()
+		observed.Store(0)
+		ext = importinto.NewImportSchedulerForTest(proto.ImportStepEncodeAndSort, task, param)
+	}
 	if outcome == "failed" {
 		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/dxf/importinto/failWhenDispatchWriteIngestSubtask", "return(true)")
 		_, err = ext.OnNextSubtasksBatch(ctx, nil, task, 1, proto.ImportStepWriteAndIngest)
@@ -1033,7 +1056,6 @@ func testImportReplicaLifecycle(t *testing.T, outcome string) {
 		task.State = proto.TaskStateReverting
 		task.Error = err
 	} else {
-		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/dxf/importinto/mockWriteIngestSpecs", "return(true)")
 		subtasks, err := ext.OnNextSubtasksBatch(ctx, taskHandle, task, 1, proto.ImportStepWriteAndIngest)
 		require.NoError(t, err)
 		require.Len(t, subtasks, 2)

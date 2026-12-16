@@ -195,7 +195,7 @@ func checkColumnarStatus(ctx context.Context, store kv.Storage, tbl *model.Table
 	}
 	keyspaceID := store.GetCodec().GetKeyspaceID()
 	check := func(ctx context.Context, id int64) error {
-		var ready, total uint
+		var covered bool
 		for _, s := range stores.Stores {
 			if s.Store.StateName == "Tombstone" || engine.IsTiFlashHTTPResp(&s.Store) {
 				continue
@@ -214,14 +214,19 @@ func checkColumnarStatus(ctx context.Context, store kv.Storage, tbl *model.Table
 				}
 				return err
 			}
+			if !status.HasRegionCounts {
+				return errors.Annotatef(errColumnarSyncPending, "missing ready or total for table %d", id)
+			}
 			if status.Ready > status.Total {
 				return errors.Errorf("invalid columnar status for table %d: %d ready, %d total", id, status.Ready, status.Total)
 			}
-			ready += status.Ready
-			total += status.Total
+			covered = covered || status.Total != 0
+			if (wantReady && status.Ready != status.Total) || (!wantReady && status.Ready != 0) {
+				return errors.Annotatef(errColumnarSyncPending, "table %d has %d/%d ready regions, want ready=%t", id, status.Ready, status.Total, wantReady)
+			}
 		}
-		if total == 0 || (wantReady && ready != total) || (!wantReady && ready != 0) {
-			return errors.Annotatef(errColumnarSyncPending, "table %d has %d/%d ready regions, want ready=%t", id, ready, total, wantReady)
+		if !covered {
+			return errors.Annotatef(errColumnarSyncPending, "no regions reported for table %d", id)
 		}
 		return nil
 	}
