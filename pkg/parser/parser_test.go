@@ -6411,6 +6411,17 @@ func TestWithRollup(t *testing.T) {
 		// should be ERROR 1241 (21000): Operand should contain 1 column(s) in runtime.
 		{`select * from t group by (a, b) with rollup`, true, "SELECT * FROM `t` GROUP BY ROW(`a`,`b`) WITH ROLLUP"},
 		{`select * from t group by (a+b) with rollup`, true, "SELECT * FROM `t` GROUP BY (`a`+`b`) WITH ROLLUP"},
+		// GROUP BY ROLLUP (...), MySQL 9.x standard syntax for WITH ROLLUP
+		{`select * from t group by rollup (a, b)`, true, "SELECT * FROM `t` GROUP BY `a`,`b` WITH ROLLUP"},
+		{`select * from t group by rollup(a)`, true, "SELECT * FROM `t` GROUP BY `a` WITH ROLLUP"},
+		{`select * from t group by rollup ((a), a+b, 1)`, true, "SELECT * FROM `t` GROUP BY (`a`),`a`+`b`,1 WITH ROLLUP"},
+		{`select * from t group by rollup (a) having grouping(a) = 1`, true, "SELECT * FROM `t` GROUP BY `a` WITH ROLLUP HAVING GROUPING(`a`)=1"},
+		{`select * from t group by rollup ()`, false, ""},
+		{`select * from t group by rollup (a desc)`, false, ""},
+		{`select * from t group by rollup (a) with rollup`, false, ""},
+		{`select * from t group by rollup (a), b`, false, ""},
+		{`select * from t group by b, rollup (a)`, false, ""},
+		{`select rollup from t group by rollup`, true, "SELECT `rollup` FROM `t` GROUP BY `rollup`"},
 	}
 	RunTest(t, table, false, false)
 }

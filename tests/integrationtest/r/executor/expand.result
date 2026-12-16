@@ -579,3 +579,63 @@ Projection_18	8000.00	root		Column#8
   └─Projection_32(Probe)	6400.00	root		100.00->Column#8
     └─Selection_33	6400.00	root		eq(executor__expand.tr.a, 2024-09-15 00:00:00.000000)
       └─TableDual_34	8000.00	root		rows:1
+DROP TABLE IF EXISTS t_rollup;
+CREATE TABLE t_rollup(product VARCHAR(32), country_id INT NOT NULL, year INT, profit INT);
+INSERT INTO t_rollup VALUES ('Computer', 2, 2000, 1200), ('TV', 1, 1999, 150), ('Calculator', 1, 1999, 50), ('Computer', 1, 1999, 1500), ('TV', 2, 2000, 100), ('Calculator', 2, 2000, 75);
+SELECT product, country_id, SUM(profit) FROM t_rollup GROUP BY ROLLUP (product, country_id);
+product	country_id	SUM(profit)
+NULL	NULL	3075
+Calculator	NULL	125
+Calculator	1	50
+Calculator	2	75
+Computer	NULL	2700
+Computer	1	1500
+Computer	2	1200
+TV	NULL	250
+TV	1	150
+TV	2	100
+SELECT product, country_id, SUM(profit) FROM t_rollup GROUP BY product, country_id WITH ROLLUP;
+product	country_id	SUM(profit)
+NULL	NULL	3075
+Calculator	NULL	125
+Calculator	1	50
+Calculator	2	75
+Computer	NULL	2700
+Computer	1	1500
+Computer	2	1200
+TV	NULL	250
+TV	1	150
+TV	2	100
+SELECT year+1, SUM(profit) FROM t_rollup GROUP BY ROLLUP (year+1);
+year+1	SUM(profit)
+NULL	3075
+2000	1700
+2001	1375
+SELECT year, country_id, GROUPING(year), GROUPING(country_id), SUM(profit) FROM t_rollup GROUP BY ROLLUP (year, country_id);
+year	country_id	GROUPING(year)	GROUPING(country_id)	SUM(profit)
+NULL	NULL	1	1	3075
+1999	NULL	0	1	1700
+1999	1	0	0	1700
+2000	NULL	0	1	1375
+2000	2	0	0	1375
+SELECT product, SUM(profit) FROM t_rollup GROUP BY ROLLUP (1) HAVING GROUPING(product) = 1;
+product	SUM(profit)
+NULL	3075
+SELECT product, SUM(profit) FROM t_rollup GROUP BY ROLLUP (product) WITH ROLLUP;
+Error 1064 (42000): You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 72 near "WITH ROLLUP" 
+SELECT product, SUM(profit) FROM t_rollup GROUP BY ROLLUP (product DESC);
+Error 1064 (42000): You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 71 near "DESC)" 
+SELECT product, SUM(profit) FROM t_rollup GROUP BY country_id, ROLLUP (product);
+Error 1064 (42000): You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 71 near "(product)" 
+SELECT SUM(profit) FROM t_rollup GROUP BY ROLLUP ();
+Error 1064 (42000): You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 51 near ")" 
+EXPLAIN FORMAT='brief' SELECT product, country_id, SUM(profit) FROM t_rollup GROUP BY ROLLUP (product, country_id);
+id	estRows	task	access object	operator info
+Projection	8000.00	root		Column#7->Column#11, Column#8->Column#12, Column#10
+└─HashAgg	8000.00	root		group by:Column#15, Column#16, Column#17, funcs:sum(Column#14)->Column#10, funcs:firstrow(Column#15)->Column#7, funcs:firstrow(Column#16)->Column#8
+  └─Projection	10000.00	root		cast(executor__expand.t_rollup.profit, decimal(10,0) BINARY)->Column#14, Column#7->Column#15, Column#8->Column#16, gid->Column#17
+    └─Expand	10000.00	root		level-projection:[executor__expand.t_rollup.profit, <nil>->Column#7, <nil>->Column#8, 0->gid],[executor__expand.t_rollup.profit, Column#7, <nil>->Column#8, 1->gid],[executor__expand.t_rollup.profit, Column#7, Column#8, 3->gid]; schema: [executor__expand.t_rollup.profit,Column#7,Column#8,gid]
+      └─Projection	10000.00	root		executor__expand.t_rollup.profit, executor__expand.t_rollup.product->Column#7, executor__expand.t_rollup.country_id->Column#8
+        └─TableReader	10000.00	root		data:TableFullScan
+          └─TableFullScan	10000.00	cop[tikv]	table:t_rollup	keep order:false, stats:pseudo
+DROP TABLE t_rollup;
