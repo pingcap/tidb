@@ -1319,6 +1319,12 @@ func (b *builtinVersionSig) CloneWithArgs(args []Expression) builtinFunc {
 	return newSig
 }
 
+func (b *builtinVersionWithUpdateSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinVersionWithUpdateSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
 func (b *builtinTiDBVersionSig) CloneWithArgs(args []Expression) builtinFunc {
 	newSig := &builtinTiDBVersionSig{}
 	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
