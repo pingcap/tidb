@@ -4576,21 +4576,15 @@ fn select_lock_executor(
         let partition_offset = lock
             .tbl_id2_phys_tbl_id_col
             .get(table_id)
-            .map(|column| {
-                usize::try_from(child.schema().column_index(column)).map_err(|_| {
-                    DriverError::unsupported("SelectLock lost its physical table ID")
-                })
-            })
-            .transpose()?;
-        if table.partition().is_some() && !single_partition && partition_offset.is_none() {
-            return Err(DriverError::unsupported(
-                "SelectLock requires its physical partition ID",
-            ));
-        }
+            .and_then(|column| usize::try_from(child.schema().column_index(column)).ok());
+        let needs_partition_id = table.partition().is_some() && !single_partition;
         let table_id = *table_id;
         // Go `SelectLockExec.Next`: each handle of the table is built from
         // the row (`col.BuildHandle`) and locked under the row's partition,
-        // skipping a partition id of 0 (a left join's NULL side).
+        // skipping a partition id of 0 (a left join's NULL side). When
+        // `buildSelection` folded an always-false predicate into `TableDual`
+        // before `buildSelectLock`, no `DataSource` existed to attach
+        // `_tidb_tid`, and zero rows reach this closure.
         for col in handle_cols {
             let col = col.clone();
             let context = ctx.clone();
@@ -4607,6 +4601,10 @@ fn select_lock_executor(
                         // In that case, physTblID is 0, so skip adding the lock.
                         return Ok(None);
                     }
+                } else if needs_partition_id {
+                    return Err(crate::ExecError::internal(
+                        "SelectLock requires its physical partition ID",
+                    ));
                 }
                 Ok(Some(tidb_tablecodec::table_key::encode_row_key(phys_tbl_id, &handle.encoded())))
             }));

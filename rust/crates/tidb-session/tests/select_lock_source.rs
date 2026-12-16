@@ -45,3 +45,39 @@ fn a_left_joins_null_side_locks_handle_zero_like_go() {
     }
     tk.must_exec("rollback");
 }
+
+/// When `buildSelection` constant-folds an always-false predicate (`WHERE 1 = 0`)
+/// into a `LogicalTableDual` before `buildSelectLock`, no `DataSource` remains
+/// under the lock to attach `_tidb_tid`. Go's `SelectLockExec` accepts the
+/// empty `tblID2PhysTblIDCol` map and locks zero rows instead of failing with
+/// `SelectLock requires its physical partition ID`.
+#[test]
+fn select_lock_on_partitioned_always_false_dual_succeeds() {
+    let mut tk = TestKit::new();
+    for mode in ["dynamic", "static"] {
+        tk.must_exec(&format!("set @@session.tidb_partition_prune_mode = '{mode}'"));
+        tk.must_exec("drop table if exists tp1, tp2");
+        tk.must_exec(
+            "create table tp1 (id int primary key, v int) \
+             partition by range (id) ( \
+               partition p0 values less than (10), \
+               partition p1 values less than maxvalue \
+             )",
+        );
+        tk.must_exec(
+            "create table tp2 (id int primary key, v int) \
+             partition by range (id) ( \
+               partition p0 values less than (10), \
+               partition p1 values less than maxvalue \
+             )",
+        );
+        tk.must_exec("insert into tp1 values (1, 10), (15, 20)");
+        tk.must_exec("insert into tp2 values (1, 100), (15, 200)");
+        tk.must_exec("begin pessimistic");
+        tk.must_query("select * from tp1 where 1 = 0 for update").check(Vec::<&str>::new());
+        tk.must_exec("update tp1 set v = 99 where 1 = 0");
+        tk.must_exec("delete from tp1 where 1 = 0");
+        tk.must_exec("update tp1, tp2 set tp1.v = tp2.v where 1 = 0 and tp1.id = tp2.id");
+        tk.must_exec("rollback");
+    }
+}
