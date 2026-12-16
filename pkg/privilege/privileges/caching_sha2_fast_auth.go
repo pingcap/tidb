@@ -78,21 +78,21 @@ func cachingSha2CurrentHashes(record *UserRecord) []string {
 	return hashes
 }
 
-// verify returns the stored hash whose cached digest matches scramble, or "" if no digest
-// that is still valid for record matches. The primary password is checked first.
-func (c *cachingSha2FastAuthCache) verify(authUser, authHost string, record *UserRecord, nonce, scramble []byte) string {
+// verify reports whether scramble matches a cached digest that is still valid for record,
+// and returns the stored hash of that digest. The primary password is checked first.
+func (c *cachingSha2FastAuthCache) verify(authUser, authHost string, record *UserRecord, nonce, scramble []byte) (hash string, ok bool) {
 	c.mu.RLock()
 	entries := c.entries[cachingSha2FastAuthKey{user: authUser, host: authHost}]
 	c.mu.RUnlock()
 
-	for _, hash := range cachingSha2CurrentHashes(record) {
+	for _, current := range cachingSha2CurrentHashes(record) {
 		for _, entry := range entries {
-			if entry.storedHash == hash && auth.CheckCachingSha2FastAuth(entry.digest, nonce, scramble) {
-				return hash
+			if entry.storedHash == current && auth.CheckCachingSha2FastAuth(entry.digest, nonce, scramble) {
+				return current, true
 			}
 		}
 	}
-	return ""
+	return "", false
 }
 
 // store caches the digest of password, which has been verified against storedHash.

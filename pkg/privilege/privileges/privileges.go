@@ -375,7 +375,8 @@ func (p *UserPrivileges) VerifyCachingSha2FastAuth(ctx context.Context, authUser
 	if globalPriv := mysqlPriv.matchGlobalPriv(authUser, authHost); globalPriv != nil && !p.checkSSL(globalPriv, sessionVars.TLSConnectionState) {
 		return false
 	}
-	return p.Handle.cachingSha2FastAuth.verify(authUser, authHost, record, salt, scramble) != ""
+	_, ok := p.Handle.cachingSha2FastAuth.verify(authUser, authHost, record, salt, scramble)
+	return ok
 }
 
 // GetAuthPluginForConnection gets the authentication plugin used in connection establishment.
@@ -762,7 +763,7 @@ func (p *UserPrivileges) ConnectionVerification(user *auth.UserIdentity, authUse
 			// this connection's salt and a cached digest of a current password. authSha refuses
 			// one that a client sends after fastAuthFail, so it normally follows fastAuthOk.
 			if cachingSha2FastAuthEnabled(record) {
-				if matched := p.Handle.cachingSha2FastAuth.verify(authUser, authHost, record, salt, authentication); matched != "" {
+				if matched, ok := p.Handle.cachingSha2FastAuth.verify(authUser, authHost, record, salt, authentication); ok {
 					secondaryAccepted = matched != pwd
 					break
 				}
