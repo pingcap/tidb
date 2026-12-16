@@ -32,6 +32,7 @@ import (
 	"github.com/pingcap/failpoint"
 	backuppb "github.com/pingcap/kvproto/pkg/brpb"
 	"github.com/pingcap/kvproto/pkg/import_sstpb"
+	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/log"
 	"github.com/pingcap/tidb/br/pkg/checkpoint"
@@ -68,6 +69,8 @@ import (
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/rawkv"
+	"github.com/tikv/client-go/v2/tikv"
+	"github.com/tikv/client-go/v2/tikvrpc"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/grpc/keepalive"
@@ -253,6 +256,105 @@ func TestRestoreBatchMetaKVFiles(t *testing.T) {
 	next, err := client.RestoreBatchMetaKVFiles(context.Background(), files[0:], nil, make([]*logclient.KvEntryWithTS, 0), math.MaxUint64, nil, nil, "")
 	require.NoError(t, err)
 	require.Equal(t, 0, len(next))
+}
+
+// metaReplayRPC records the CF and physical keys after rawkv has applied its options.
+type metaReplayRPC struct {
+	tikv.Client
+	mu      sync.Mutex
+	batches []*kvrpcpb.RawBatchPutRequest
+}
+
+func (r *metaReplayRPC) SendRequest(_ context.Context, _ string, req *tikvrpc.Request, _ time.Duration) (*tikvrpc.Response, error) {
+	if req.Type != tikvrpc.CmdRawBatchPut {
+		return nil, errors.Errorf("unexpected meta replay request: %v", req.Type)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.batches = append(r.batches, req.RawBatchPut())
+	return &tikvrpc.Response{Resp: &kvrpcpb.RawBatchPutResponse{}}, nil
+}
+
+func TestRestoreMetaKVDefaultVersions(t *testing.T) {
+	const base uint64 = 400036290571534337 // realistic TSO for the write CF encoding
+	const rewriteTS = base + 200
+	key := func(db, table int64, ts uint64) kv.Key {
+		return (&stream.RawMetaKey{Key: meta.DBkey(db), Field: meta.TableKey(table), Ts: ts}).EncodeMetaKey()
+	}
+	event := func(ts uint64, value []byte) []byte {
+		return stream.EncodeKVEntry(key(1, 2, base+ts), value)
+	}
+	oldValue, err := json.Marshal(&model.TableInfo{ID: 2, State: model.StateWriteOnly})
+	require.NoError(t, err)
+	newValue, err := json.Marshal(&model.TableInfo{ID: 2, State: model.StatePublic})
+	require.NoError(t, err)
+	data, defaults := buildTestBuffer(consts.DefaultCF, event(100, oldValue), event(130, newValue))
+	defaults.Type, defaults.MinTs, defaults.MaxTs = backuppb.FileType_Put, base+100, base+130
+	buf, writes := buildTestBuffer(consts.WriteCF,
+		event(120, codec.EncodeUvarint([]byte{stream.WriteTypePut}, base+100)),
+		event(140, codec.EncodeUvarint([]byte{stream.WriteTypePut}, base+130)))
+	writes.Type, writes.MinTs, writes.MaxTs = backuppb.FileType_Put, base+120, base+140
+	writes.RangeOffset = uint64(len(data))
+	data = append(data, buf...)
+
+	for _, tc := range []struct {
+		restoreTS    uint64
+		wantStartTS  uint64
+		wantDefaults []uint64
+		wantState    model.SchemaState
+	}{
+		{125, 100, []uint64{100}, model.StateWriteOnly},
+		{135, 100, []uint64{100, 130}, model.StateWriteOnly},
+		{140, 130, []uint64{100, 130}, model.StatePublic},
+	} {
+		t.Run(fmt.Sprint(tc.restoreTS), func(t *testing.T) {
+			client := &logclient.LogClient{LogFileManager: logclient.TEST_NewLogFileManager(base, base+tc.restoreTS, base, &logclient.FakeStreamMetadataHelper{Data: data})}
+			db := stream.NewDBReplace("db", 11)
+			db.TableMap[2] = stream.NewTableReplace("t", 22)
+			sr := stream.NewSchemasReplace(map[int64]*stream.DBReplace{1: db}, false, nil, rewriteTS, nil, false)
+			rp := logclient.NewRestoreMetaKVProcessor(client, sr, func(uint64, uint64) {}, func() {})
+			ctx := context.Background()
+			sink := &metaReplayRPC{}
+			store := rawkv.ClientProbe{Client: &rawkv.Client{}}
+			store.SetRegionCache(mc.Storage.(tikv.Storage).GetRegionCache())
+			store.SetRPCClient(sink)
+			client.TEST_SetRawKVBatchClient(rawclient.NewRawKVBatchClient(store.Client, 64))
+			require.NoError(t, logclient.LoadAndProcessMetaKVFilesInBatch(ctx,
+				[]*backuppb.DataFileInfo{defaults}, []*backuppb.DataFileInfo{writes}, rp))
+
+			defaultsByKey := make(map[string][]byte)
+			var write stream.RawWriteCFValue
+			var visible []byte
+			for _, batch := range sink.batches {
+				switch batch.Cf {
+				case consts.DefaultCF:
+					for _, pair := range batch.Pairs {
+						defaultsByKey[string(pair.Key)] = pair.Value
+					}
+				case consts.WriteCF:
+					for _, pair := range batch.Pairs {
+						require.Equal(t, []byte(key(11, 22, rewriteTS)), pair.Key, "unexpected physical key in write CF")
+						require.NoError(t, write.ParseFrom(pair.Value))
+						require.True(t, write.IsPut(), "expected a committed Put")
+						require.False(t, write.HasShortValue(), "expected the value in default CF")
+						visible = defaultsByKey[string(key(11, 22, write.GetStartTs()))]
+						require.NotEmpty(t, visible, "write references a missing default CF version")
+					}
+				default:
+					t.Fatalf("unexpected column family %q", batch.Cf)
+				}
+			}
+			require.NotEmpty(t, visible, "missing restored write in write CF")
+			require.Equal(t, base+tc.wantStartTS, write.GetStartTs())
+			var table model.TableInfo
+			require.NoError(t, json.Unmarshal(visible, &table))
+			require.Equal(t, tc.wantState, table.State)
+			require.Len(t, defaultsByKey, len(tc.wantDefaults))
+			for _, ts := range tc.wantDefaults {
+				require.Contains(t, defaultsByKey, string(key(11, 22, base+ts)))
+			}
+		})
+	}
 }
 
 func TestRestoreMetaKVFilesWithBatchMethod1(t *testing.T) {

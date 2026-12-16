@@ -15,18 +15,17 @@
 package predicatecolumn
 
 import (
-	"context"
 	"fmt"
 	"time"
 
 	"github.com/pingcap/errors"
-	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	statstypes "github.com/pingcap/tidb/pkg/statistics/handle/types"
 	utilstats "github.com/pingcap/tidb/pkg/statistics/handle/util"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/intest"
 )
 
 // loadColumnStatsUsage is a helper function to load column stats usage information from disk.
@@ -76,16 +75,17 @@ func LoadColumnStatsUsageForTable(sctx sessionctx.Context, loc *time.Location, t
 }
 
 // GetPredicateColumns returns IDs of predicate columns, which are the columns whose stats are used(needed) when generating query plans.
-func GetPredicateColumns(sctx sessionctx.Context, tableID int64) ([]int64, error) {
+func GetPredicateColumns(sctx sessionctx.Context, tblInfo *model.TableInfo) ([]int64, error) {
+	intest.Assert(tblInfo != nil, "tblInfo should not be nil")
 	// Each time we retrieve the predicate columns, we also attempt to remove any column stats usage information whose column is dropped.
-	err := cleanupDroppedColumnStatsUsage(sctx, tableID)
+	err := cleanupDroppedColumnStatsUsage(sctx, tblInfo)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
 	rows, _, err := utilstats.ExecRows(
 		sctx,
 		"SELECT column_id, CONVERT_TZ(last_used_at, @@TIME_ZONE, '+00:00') FROM mysql.column_stats_usage WHERE table_id = %? AND last_used_at IS NOT NULL",
-		tableID,
+		tblInfo.ID,
 	)
 	if err != nil {
 		return nil, errors.Trace(err)
@@ -98,32 +98,33 @@ func GetPredicateColumns(sctx sessionctx.Context, tableID int64) ([]int64, error
 			continue
 		}
 		colID := row.GetInt64(0)
+		// A column that tblInfo does not have, such as one added after tblInfo was read, keeps
+		// its usage for a later ANALYZE.
+		if tblInfo.GetColumnByID(colID) == nil {
+			continue
+		}
 		columnIDs = append(columnIDs, colID)
 	}
 	return columnIDs, nil
 }
 
 // cleanupDroppedColumnStatsUsage deletes the column stats usage information whose column is dropped.
-func cleanupDroppedColumnStatsUsage(sctx sessionctx.Context, tableID int64) error {
-	is := sctx.GetLatestInfoSchema().(infoschema.InfoSchema)
-	table, ok := is.TableByID(context.Background(), tableID)
-	if !ok {
-		// Usually, it should not happen.
-		// But if it happens, we can safely do nothing.
-		return nil
-	}
-	allColumns := table.Meta().Columns
+func cleanupDroppedColumnStatsUsage(sctx sessionctx.Context, tblInfo *model.TableInfo) error {
+	tableID := tblInfo.ID
+	allColumns := tblInfo.Columns
 	// Due to SQL limitations, column IDs must be converted to strings for proper escaping in the query :(
 	columnIDs := make([]string, 0, len(allColumns))
 	for _, col := range allColumns {
 		columnIDs = append(columnIDs, fmt.Sprintf("%d", col.ID))
 	}
 
-	// Delete the column stats usage information whose column is dropped.
+	// Delete the column stats usage information whose column is dropped. A column added after
+	// tblInfo was read has an ID above MaxColumnID, so its usage stays.
 	_, _, err := utilstats.ExecRows(
 		sctx,
-		"DELETE FROM mysql.column_stats_usage WHERE table_id = %? AND column_id NOT IN (%?)",
+		"DELETE FROM mysql.column_stats_usage WHERE table_id = %? AND column_id <= %? AND column_id NOT IN (%?)",
 		tableID,
+		tblInfo.MaxColumnID,
 		columnIDs,
 	)
 

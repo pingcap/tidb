@@ -84,6 +84,7 @@ type LogicalPlanBuildState struct {
 	maskingPolicyChecks  []MaskingPolicyCheck
 	warnings             []SQLWarn
 	extraWarnings        []SQLWarn
+	disableSkipScan      bool
 	tables               []TableEntry
 	tableStats           map[int64]any
 	lockTableIDs         map[int64]struct{}
@@ -240,6 +241,8 @@ func (s *stmtCache) reset() *stmtCache {
 // StatementContext contains variables for a statement.
 // It should be reset before executing a statement.
 type StatementContext struct {
+	// DisableSkipScan prevents StreamAgg from producing strict Skip Scan requests.
+	DisableSkipScan bool
 	// NoCopy indicates that this struct cannot be copied because
 	// copying this object will make the copied TypeCtx field to refer a wrong `AppendWarnings` func.
 	_ nocopy.NoCopy
@@ -253,6 +256,11 @@ type StatementContext struct {
 
 	// errCtx is used to indicate how to handle the errors
 	errCtx errctx.Context
+
+	// KeysRead counts the keys read by the coprocessor responses this statement
+	// consumed, cache hits included. It enforces tidb_max_keys_read and feeds
+	// tidb_keys_examined.
+	KeysRead atomic2.Uint64
 
 	// distSQLCtxCache is used to persist all variables and tools needed by the `distsql`
 	// this cache is set on `StatementContext` because it has to be updated after each statement.
@@ -660,24 +668,39 @@ func (sc *StatementContext) Reset() bool {
 		}
 		defer sc.StaleTSOProvider.Unlock()
 	}
-	*sc = StatementContext{
-		ctxID:               contextutil.GenContextID(),
-		CTEStorageMap:       sc.CTEStorageMap,
-		LockTableIDs:        sc.LockTableIDs,
-		TableStats:          sc.TableStats,
-		RelatedTableIDs:     sc.RelatedTableIDs,
-		TblInfo2UnionScan:   sc.TblInfo2UnionScan,
-		WarnHandler:         sc.WarnHandler,
-		ExtraWarnHandler:    sc.ExtraWarnHandler,
-		IndexUsageCollector: sc.IndexUsageCollector,
-		mu:                  sc.mu,
-		stmtCache:           sc.stmtCache,
-		StaleTSOProvider:    sc.StaleTSOProvider,
-	}
-	sc.mu = sc.mu.reset()
+	// Save reused fields in locals, assign a pure zero StatementContext{}, and
+	// write them back instead of `*sc = StatementContext{Field: sc.Field, ...}`.
+	// Because *sc is a pointer dereference and a non-zero literal aliases sc.*,
+	// Go cannot lower the literal in place and instead allocates a ~2.2 KB
+	// stack temporary, zeroes it, populates the fields, and wbMove/copies it
+	// back (bloating Reset's frame to ~2.5 KB). Pure `*sc = StatementContext{}`
+	// hits the compiler's zero-assignment path (runtime.wbZero + REP STOSQ
+	// directly on *sc), shrinking Reset's frame to ~344 B and avoiding the copy.
+	cteStorageMap := sc.CTEStorageMap
+	lockTableIDs := sc.LockTableIDs
+	tableStats := sc.TableStats
+	relatedTableIDs := sc.RelatedTableIDs
+	tblInfo2UnionScan := sc.TblInfo2UnionScan
+	warnHandler := sc.WarnHandler
+	extraWarnHandler := sc.ExtraWarnHandler
+	indexUsageCollector := sc.IndexUsageCollector
+	mu := sc.mu
+	stmtCache := sc.stmtCache
+	staleTSOProvider := sc.StaleTSOProvider
+	*sc = StatementContext{}
+	sc.ctxID = contextutil.GenContextID()
+	sc.CTEStorageMap = cteStorageMap
+	sc.LockTableIDs = lockTableIDs
+	sc.TableStats = tableStats
+	sc.RelatedTableIDs = relatedTableIDs
+	sc.TblInfo2UnionScan = tblInfo2UnionScan
+	sc.WarnHandler = warnHandler
+	sc.ExtraWarnHandler = extraWarnHandler
+	sc.IndexUsageCollector = indexUsageCollector
+	sc.mu = mu.reset()
 	sc.affectedRows.Store(0)
-	sc.stmtCache = sc.stmtCache.reset()
-	sc.StaleTSOProvider = sc.StaleTSOProvider.reset()
+	sc.stmtCache = stmtCache.reset()
+	sc.StaleTSOProvider = staleTSOProvider.reset()
 	sc.typeCtx = types.NewContext(types.DefaultStmtFlags, time.UTC, sc.EvalWarnAppender())
 	sc.errCtx = newErrCtx(sc.typeCtx, DefaultStmtErrLevels, sc.EvalWarnAppender())
 	sc.PlanCacheTracker = contextutil.NewPlanCacheTracker(sc)
@@ -703,6 +726,7 @@ func (sc *StatementContext) SaveLogicalPlanBuildState() LogicalPlanBuildState {
 		maskingPolicyChecks:  slices.Clone(sc.MaskingPolicyChecks),
 		warnings:             slices.Clone(sc.GetWarnings()),
 		extraWarnings:        slices.Clone(sc.GetExtraWarnings()),
+		disableSkipScan:      sc.DisableSkipScan,
 		tables:               slices.Clone(sc.Tables),
 		tableStats:           maps.Clone(sc.TableStats),
 		lockTableIDs:         maps.Clone(sc.LockTableIDs),
@@ -723,6 +747,7 @@ func (sc *StatementContext) SaveLogicalPlanBuildState() LogicalPlanBuildState {
 // discarded logical plan build attempt.
 func (sc *StatementContext) RestoreLogicalPlanBuildState(state LogicalPlanBuildState) {
 	sc.MaskingPolicyChecks = slices.Clone(state.maskingPolicyChecks)
+	sc.DisableSkipScan = state.disableSkipScan
 	sc.SetWarnings(slices.Clone(state.warnings))
 	sc.SetExtraWarnings(slices.Clone(state.extraWarnings))
 	sc.Tables = slices.Clone(state.tables)
@@ -1334,6 +1359,7 @@ func (sc *StatementContext) ResetForRetry() {
 	sc.TableIDs = sc.TableIDs[:0]
 	sc.IndexNames = sc.IndexNames[:0]
 	sc.TaskID = AllocateTaskID()
+	sc.KeysRead.Store(0)
 	sc.WarnHandler.TruncateWarnings(0)
 	sc.ExtraWarnHandler.TruncateWarnings(0)
 

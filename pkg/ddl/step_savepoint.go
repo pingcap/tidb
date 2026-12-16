@@ -15,6 +15,8 @@
 package ddl
 
 import (
+	"maps"
+
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	sess "github.com/pingcap/tidb/pkg/ddl/session"
@@ -23,6 +25,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
+	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/tikv/client-go/v2/tikv"
 )
 
@@ -41,6 +44,7 @@ const (
 type stepOutcome struct {
 	discardWrites   bool
 	restoreEntryJob bool
+	panicked        bool
 	finish          stepFinishAction
 	schemaVer       int64
 	updateRawArgs   bool
@@ -55,6 +59,13 @@ func keepStepOutcome(schemaVer int64, updateRawArgs bool, err error) *stepOutcom
 		updateRawArgs: updateRawArgs,
 		err:           err,
 	}
+}
+
+// keepRollbackTransition records that a step has intentionally published
+// rollback metadata and a schema version before returning its trigger error,
+// so transitOneJobStep keeps those writes and syncs schemaVer.
+func keepRollbackTransition(jobCtx *jobContext, schemaVer int64) {
+	jobCtx.stepOutcome = keepStepOutcome(schemaVer, true, nil)
 }
 
 func discardStepOutcome(err error, applyDelta func(restored, postStep *model.Job)) *stepOutcome {
@@ -72,6 +83,7 @@ type runStepResult struct {
 	updateRawArgs bool
 	panicked      bool
 	err           error
+	outcome       *stepOutcome
 }
 
 // stepSavepoint captures the outer worker transaction identity, MemDB
@@ -90,7 +102,11 @@ type stepSavepoint struct {
 func captureStepSavepoint(se *sess.Session, txn kv.Transaction, jobW *model.JobW) (*stepSavepoint, error) {
 	entryBytes := jobW.Bytes
 	hasDurableBytes := len(entryBytes) > 0
-	if !hasDurableBytes && jobW.Job != nil {
+	// In tests, failpoint hooks such as beforeRunOneJobStep may mutate jobW.Job
+	// in place (for example rewriting RawArgs to simulate an older DDL owner)
+	// without rewriting jobW.Bytes. Re-encoding captures that effective entry
+	// baseline while leaving jobW.Bytes intact for checkJobMetaUnchanged.
+	if (!hasDurableBytes || intest.InTest) && jobW.Job != nil {
 		var err error
 		entryBytes, err = jobW.Job.Encode(false)
 		if err != nil {
@@ -145,14 +161,23 @@ func (sp *stepSavepoint) canRollbackInSameTxn() (kv.Transaction, bool) {
 // jobW.Bytes against persistent storage so an already-committed or concurrently
 // modified step is never overwritten.
 func (sp *stepSavepoint) discardWrites(w *worker, jobCtx *jobContext, jobW *model.JobW) error {
-	if curTxn, ok := sp.canRollbackInSameTxn(); ok {
-		curTxn.RollbackMemDBToCheckpoint(sp.memDBCheckpoint)
-		sp.origTxnCtx.RestoreBySavepoint(sp.txnCtxSavepoint)
-		jobCtx.metaMut = meta.NewMutator(curTxn)
-		return nil
+	forceFallback := false
+	failpoint.Inject("forceStepSavepointFallback", func(val failpoint.Value) {
+		if enabled, ok := val.(bool); ok && enabled {
+			forceFallback = true
+		}
+	})
+	if !forceFallback {
+		if curTxn, ok := sp.canRollbackInSameTxn(); ok {
+			curTxn.RollbackMemDBToCheckpoint(sp.memDBCheckpoint)
+			sp.origTxnCtx.RestoreBySavepoint(sp.txnCtxSavepoint)
+			jobCtx.metaMut = meta.NewMutator(curTxn)
+			return nil
+		}
 	}
 
 	sp.se.Rollback()
+	failpoint.InjectCall("afterStepSavepointFallbackRollback", jobW.Job)
 	newTxn, err := w.prepareTxn(jobW.Job)
 	if err != nil {
 		return errors.Trace(err)
@@ -170,6 +195,8 @@ func (sp *stepSavepoint) discardWrites(w *worker, jobCtx *jobContext, jobW *mode
 func (sp *stepSavepoint) restoreJob(
 	jobCtx *jobContext,
 	postStep *model.Job,
+	runJobErr error,
+	panicked bool,
 	applyDelta func(restored, postStep *model.Job),
 ) (*model.Job, error) {
 	if sp == nil || len(sp.entryJobBytes) == 0 {
@@ -179,7 +206,7 @@ func (sp *stepSavepoint) restoreJob(
 	if err := restored.Decode(sp.entryJobBytes); err != nil {
 		return nil, errors.Trace(err)
 	}
-	applyAbortedStepDiagnostics(&restored, postStep)
+	applyAbortedStepDiagnostics(&restored, postStep, runJobErr, panicked)
 	if applyDelta != nil {
 		applyDelta(&restored, postStep)
 	}
@@ -198,23 +225,62 @@ func isTerminalAnalyzeState(state int8) bool {
 
 // applyAbortedStepDiagnostics transfers post-runOneJobStep error accounting and
 // durable runtime choices from postStep onto the decoded entry baseline.
-func applyAbortedStepDiagnostics(restored, postStep *model.Job) {
+func applyAbortedStepDiagnostics(restored, postStep *model.Job, runJobErr error, panicked bool) {
 	restored.Error = postStep.Error
 	restored.ErrorCount = postStep.ErrorCount
 	restored.RealStartTS = postStep.RealStartTS
 	restored.LastSchemaVersion = 0
-	if restored.ReorgMeta != nil && postStep.ReorgMeta != nil {
+	ensureReorgMeta := func() *model.DDLReorgMeta {
+		if restored.ReorgMeta == nil {
+			restored.ReorgMeta = &model.DDLReorgMeta{}
+		}
+		return restored.ReorgMeta
+	}
+	if postStep.ReorgMeta != nil {
 		if postStep.ReorgMeta.UseCloudStorage {
-			restored.ReorgMeta.UseCloudStorage = true
+			ensureReorgMeta().UseCloudStorage = true
 		}
-		if !isTerminalAnalyzeState(restored.ReorgMeta.AnalyzeState) &&
+		if (restored.ReorgMeta == nil || !isTerminalAnalyzeState(restored.ReorgMeta.AnalyzeState)) &&
 			isTerminalAnalyzeState(postStep.ReorgMeta.AnalyzeState) {
-			restored.ReorgMeta.AnalyzeState = postStep.ReorgMeta.AnalyzeState
+			ensureReorgMeta().AnalyzeState = postStep.ReorgMeta.AnalyzeState
 		}
+	}
+	if !panicked && !postStep.IsRollingback() && !postStep.IsCancelling() && !postStep.IsCancelled() {
+		if postStep.GetRowCount() > restored.GetRowCount() {
+			// Preserve standalone reorg row counts already recorded by runReorgJob
+			// after out-of-transaction checkpoints (such as completed partitions).
+			restored.SetRowCount(postStep.GetRowCount())
+		}
+		if postStep.ReorgMeta != nil &&
+			(restored.ReorgMeta != nil || len(postStep.ReorgMeta.Warnings) > 0 || len(postStep.ReorgMeta.WarningsCount) > 0) {
+			reorgMeta := ensureReorgMeta()
+			if postStep.ReorgMeta.Warnings != nil {
+				reorgMeta.Warnings = maps.Clone(postStep.ReorgMeta.Warnings)
+			}
+			if postStep.ReorgMeta.WarningsCount != nil {
+				reorgMeta.WarningsCount = maps.Clone(postStep.ReorgMeta.WarningsCount)
+			}
+		}
+	}
+	if !panicked && meta.ErrDDLReorgElementNotExist.Equal(runJobErr) &&
+		restored.SnapshotVer != 0 && postStep.SnapshotVer == 0 {
+		// Keep the recovery reset from getReorgInfo so the next step recreates
+		// the missing reorg handle instead of looping on ErrDDLReorgElementNotExist.
+		restored.SnapshotVer = 0
+	}
+	if restored.Type == model.ActionModifySchemaReadOnly &&
+		postStep.SchemaState == model.StatePendingReadOnly &&
+		!postStep.IsCancelled() {
+		// ALTER SCHEMA READ ONLY records the attempted change in SchemaState so
+		// cancellation runs rollbackModifySchemaReadOnly even after a failed or
+		// panicked step.
+		restored.SchemaState = model.StatePendingReadOnly
 	}
 	if postStep.IsCancelling() || postStep.IsCancelled() {
 		restored.State = postStep.State
 		restored.AdminOperator = postStep.AdminOperator
+	} else if !panicked && postStep.IsRollingback() {
+		restored.State = model.JobStateRollingback
 	} else if (restored.IsQueueing() || restored.State == model.JobStateNone) &&
 		!postStep.IsQueueing() && postStep.State != model.JobStateNone && !postStep.IsPaused() && !postStep.IsPausing() {
 		// Preserve runOneJobStep's entry Queueing/None -> Running transition
@@ -226,44 +292,33 @@ func applyAbortedStepDiagnostics(restored, postStep *model.Job) {
 	}
 }
 
-func usesStepOutcomeContract(job *model.Job) bool {
-	if job == nil {
-		return false
-	}
-	return job.Type == model.ActionModifyEngineAttribute ||
-		job.Type == model.ActionMultiSchemaChange
-}
-
-func resolveStepOutcome(job *model.Job, jobCtx *jobContext, res runStepResult) (stepOutcome, bool) {
+func resolveStepOutcome(job *model.Job, res runStepResult) stepOutcome {
 	if res.panicked {
 		outcome := *discardStepOutcome(res.err, nil)
+		outcome.panicked = true
 		if job.IsCancelled() {
 			outcome.finish = stepFinishFinalizeJob
 		}
-		return outcome, true
+		return outcome
 	}
 
-	if jobCtx.stepOutcome != nil {
-		outcome := *jobCtx.stepOutcome
+	if res.outcome != nil {
+		outcome := *res.outcome
 		if job.IsCancelled() && outcome.finish == stepFinishUpdateJob && outcome.discardWrites {
 			outcome.finish = stepFinishFinalizeJob
 		}
-		return outcome, true
-	}
-
-	if !usesStepOutcomeContract(job) {
-		return stepOutcome{}, false
+		return outcome
 	}
 
 	if job.IsCancelled() {
 		outcome := *discardStepOutcome(nil, nil)
 		outcome.finish = stepFinishFinalizeJob
-		return outcome, true
+		return outcome
 	}
 	if res.err != nil {
-		return *discardStepOutcome(res.err, nil), true
+		return *discardStepOutcome(res.err, nil)
 	}
-	return *keepStepOutcome(res.ver, res.updateRawArgs, nil), true
+	return *keepStepOutcome(res.ver, res.updateRawArgs, nil)
 }
 
 func (w *worker) applyStepOutcome(
@@ -285,7 +340,7 @@ func (w *worker) applyStepOutcome(
 
 	updateRawArgs := outcome.updateRawArgs
 	if outcome.restoreEntryJob {
-		restoredJob, err := sp.restoreJob(jobCtx, job, outcome.applyJobDelta)
+		restoredJob, err := sp.restoreJob(jobCtx, job, outcome.err, outcome.panicked, outcome.applyJobDelta)
 		if err != nil {
 			w.sess.Rollback()
 			return 0, err
