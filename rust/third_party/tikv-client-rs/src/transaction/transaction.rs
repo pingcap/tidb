@@ -13134,6 +13134,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn source_single_batch_one_pc_preserves_try_one_pc_across_repeated_region_retries() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::new(Mutex::new(Vec::<(bool, u64)>::new()));
+        let captured_attempts = Arc::clone(&attempts);
+        let captured_observed = Arc::clone(&observed);
+        let rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |request: &dyn Any| {
+                let request = request
+                    .downcast_ref::<kvrpcpb::PrewriteRequest>()
+                    .expect("1PC retry test only sends prewrite requests");
+                let attempt = captured_attempts.fetch_add(1, Ordering::SeqCst);
+                captured_observed
+                    .lock()
+                    .unwrap()
+                    .push((request.try_one_pc, request.txn_size));
+                if attempt < 2 {
+                    return Ok(Box::new(kvrpcpb::PrewriteResponse {
+                        region_error: Some(Box::new(crate::proto::errorpb::Error {
+                            epoch_not_match: Some(crate::proto::errorpb::EpochNotMatch::default()),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                if request.try_one_pc {
+                    Ok(Box::new(kvrpcpb::PrewriteResponse {
+                        one_pc_commit_ts: 42,
+                        ..Default::default()
+                    }) as Box<dyn Any>)
+                } else {
+                    // Simulates TiKV executing async commit when try_one_pc was
+                    // erroneously cleared on the second single-region retry.
+                    Ok(Box::new(kvrpcpb::PrewriteResponse {
+                        min_commit_ts: 9,
+                        ..Default::default()
+                    }) as Box<dyn Any>)
+                }
+            },
+        )));
+        let options = TransactionOptions::new_optimistic()
+            .use_async_commit()
+            .try_one_pc();
+        let mut committer = source_test_committer(
+            rpc,
+            Some(Key::from(b"k1".to_vec())),
+            vec![
+                source_test_mutation("k1", kvrpcpb::Op::Put),
+                source_test_mutation("k2", kvrpcpb::Op::Put),
+            ],
+            options,
+            CommitSettings::default(),
+        );
+        assert_eq!(
+            committer.prewrite().await.unwrap(),
+            Some(Timestamp::from_version(42))
+        );
+        assert_eq!(
+            *observed.lock().unwrap(),
+            vec![(true, 2), (true, u64::MAX), (true, u64::MAX)]
+        );
+    }
+
+    #[tokio::test]
     async fn source_one_pc_failure_cleanup_depends_on_transaction_kind() {
         let optimistic_cleanups = Arc::new(AtomicUsize::new(0));
         let captured_optimistic_cleanups = Arc::clone(&optimistic_cleanups);
