@@ -458,7 +458,7 @@ pub(crate) fn run_multi_update(
                 matched_rows += 1;
                 write_rows[slot] += 1;
             }
-            on_update_now[slot].apply(old, new, ctx, chunk.get_row(0))?;
+            on_update_now[slot].apply(old, new, ctx, Some(chunk.get_row(0)))?;
             collect_stats.before_write();
             let outcome = records.write(
                 catalog,

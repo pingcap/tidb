@@ -2614,7 +2614,7 @@ fn apply_on_duplicate(
     let updated_chunk = row_chunk(&sql_row(&updated), &field_types)?;
     prepared
         .on_update_now
-        .apply(&existing, &mut updated, ctx, updated_chunk.get_row(0))?;
+        .apply(&existing, &mut updated, ctx, Some(updated_chunk.get_row(0)))?;
     let outcome = updates.write(
         catalog,
         database,
@@ -3462,13 +3462,18 @@ impl UpdateRowEvaluator<'_> {
         physical_input: Option<(&[Datum], &[FieldType])>,
         matched: &mut u64,
     ) -> Result<Vec<Datum>, DriverError> {
-        let mut evaluated: Vec<Datum> =
-            self.visible_offsets.iter().map(|offset| row[*offset].clone()).collect();
-        if self.stored_handle_slot.is_some() {
-            evaluated.push(handle.map_or(Datum::Null, Datum::Int));
-        }
-        let sql_row = evaluated.as_slice();
-        let chunk = row_chunk(sql_row, self.field_types)?;
+        // The visible row the implicit clock evaluates over, built only when
+        // the target has such a column.
+        let clock_chunk = if self.on_update_now.reads_row() {
+            let mut evaluated: Vec<Datum> =
+                self.visible_offsets.iter().map(|offset| row[*offset].clone()).collect();
+            if self.stored_handle_slot.is_some() {
+                evaluated.push(handle.map_or(Datum::Null, Datum::Int));
+            }
+            Some(row_chunk(&evaluated, self.field_types)?)
+        } else {
+            None
+        };
         let physical_chunk = physical_input
             .map(|(values, field_types)| row_chunk(values, field_types))
             .transpose()?;
@@ -3511,7 +3516,7 @@ impl UpdateRowEvaluator<'_> {
             )?;
         }
         self.on_update_now
-            .apply(row, &mut new_row, self.ctx, chunk.get_row(0))?;
+            .apply(row, &mut new_row, self.ctx, clock_chunk.as_ref().map(|chunk| chunk.get_row(0)))?;
         Ok(new_row)
     }
 }
