@@ -101,7 +101,7 @@ func (c *inFunctionClass) getFunction(ctx BuildContext, args []Expression) (sig 
 	in := baseInSig{baseBuiltinFunc: bf, leafOnlyAtBuild: true}
 	for i := 1; i < len(args); i++ {
 		in.leafOnlyAtBuild = in.leafOnlyAtBuild && isInListLeaf(args[i])
-		DisableParseJSONFlag4Expr(ctx.GetEvalCtx(), args[i])
+		args[i] = DisableParseJSONFlag4Expr(ctx.GetEvalCtx(), args[i])
 	}
 	bf.tp.SetFlen(1)
 	switch args[0].GetType(ctx.GetEvalCtx()).EvalType() {
