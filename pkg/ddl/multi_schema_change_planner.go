@@ -169,7 +169,9 @@ func (p *multiSchemaPlanner) bindMutations(specs []*ast.AlterTableSpec) {
 		p.nodes = append(p.nodes, n)
 		switch s.Tp {
 		case ast.AlterTableDropColumn:
-			p.mutate(n, mscObjColumn, s.OldColumnName.Name, ast.CIStr{})
+			if col := model.FindColumnInfo(p.origTable.Columns, s.OldColumnName.Name.L); col != nil && !col.Hidden {
+				p.mutate(n, mscObjColumn, s.OldColumnName.Name, ast.CIStr{})
+			}
 		case ast.AlterTableRenameColumn:
 			// renameColumn skips same-name and case-only renames.
 			if s.OldColumnName.Name.L != s.NewColumnName.Name.L {
@@ -845,6 +847,7 @@ func (p *multiSchemaPlanner) validate(info *model.MultiSchemaInfo, is infoschema
 		if !p.objects[mscObjKey{mscObjIndex, idx.ID}].visibilitySet {
 			idx.Invisible = baseIdx.Invisible
 		}
+		idx.State = baseIdx.State
 		return false
 	})
 	for _, idx := range p.origTable.Indices {

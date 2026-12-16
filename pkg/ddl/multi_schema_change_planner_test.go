@@ -90,6 +90,16 @@ func TestMultiSchemaPlannerGraph(t *testing.T) {
 	_, err = p.topoSort()
 	require.Error(t, err)
 	require.True(t, dbterror.ErrOperateSameColumn.Equal(bind("drop column b, rename column b to x").buildGraph()))
+
+	orig.Columns = append(orig.Columns,
+		&model.ColumnInfo{ID: 2, Name: ast.NewCIStr("c"), Offset: 1, State: model.StatePublic},
+		&model.ColumnInfo{ID: 3, Name: ast.NewCIStr("_V$_ix_0"), Offset: 2, State: model.StatePublic, Hidden: true},
+	)
+	for _, prefix := range []string{"drop column ", "drop column if exists "} {
+		require.Equal(t, orig.Columns, bind(prefix+"missing").projectedTable.Columns)
+		require.Nil(t, model.FindColumnInfo(bind(prefix+"c").projectedTable.Columns, "c"))
+	}
+	require.Equal(t, orig.Columns, bind("drop column if exists _V$_ix_0").projectedTable.Columns)
 }
 
 func TestMultiSchemaPlannerExpressionProjection(t *testing.T) {
@@ -158,6 +168,14 @@ func TestMultiSchemaPlannerRefreshedMView(t *testing.T) {
 		planner := newMultiSchemaPlanner(before)
 		require.NoError(t, planner.prepare(stmt.(*ast.AlterTableStmt).Specs))
 		require.ErrorContains(t, planner.validate(info, is, nil, ast.NewCIStr("test"), base), "required by materialized view mv")
+	})
+	t.Run("covering index transitioning to write only", func(t *testing.T) {
+		planner := newMultiSchemaPlanner(before)
+		require.NoError(t, planner.prepare(stmt.(*ast.AlterTableStmt).Specs))
+		refreshed := before.Clone()
+		refreshed.FindIndexByID(ib.ID).State = model.StateWriteOnly
+		require.ErrorContains(t, planner.validate(info, is, nil, ast.NewCIStr("test"), refreshed), "required by materialized view mv")
+		require.Equal(t, model.StateWriteOnly, planner.projectedTable.FindIndexByID(ib.ID).State)
 	})
 	t.Run("concurrent visibility change of covering index", func(t *testing.T) {
 		planner := newMultiSchemaPlanner(before)
