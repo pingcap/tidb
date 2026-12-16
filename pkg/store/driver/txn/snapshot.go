@@ -21,7 +21,6 @@ import (
 
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/tidb/pkg/kv"
-	derr "github.com/pingcap/tidb/pkg/store/driver/error"
 	"github.com/pingcap/tidb/pkg/store/driver/options"
 	"github.com/tikv/client-go/v2/tikvrpc"
 	"github.com/tikv/client-go/v2/tikvrpc/interceptor"
@@ -69,7 +68,9 @@ func (s *tikvSnapshot) Iter(k kv.Key, upperBound kv.Key) (kv.Iterator, error) {
 
 	scanner, err := s.KVSnapshot.Iter(k, upperBound)
 	if err != nil {
-		return nil, derr.ToTiDBErr(err)
+		// Opening a scanner reads its first batch, so it can meet the key
+		// errors Next can, a write conflict under RCCheckTS among them.
+		return nil, extractKeyErr(err)
 	}
 	return &tikvScanner{scanner.(*txnsnapshot.Scanner)}, err
 }
@@ -82,7 +83,9 @@ func (s *tikvSnapshot) IterReverse(k kv.Key, lowerBound kv.Key) (kv.Iterator, er
 
 	scanner, err := s.KVSnapshot.IterReverse(k, lowerBound)
 	if err != nil {
-		return nil, derr.ToTiDBErr(err)
+		// Opening a scanner reads its first batch, so it can meet the key
+		// errors Next can, a write conflict under RCCheckTS among them.
+		return nil, extractKeyErr(err)
 	}
 	return &tikvScanner{scanner.(*txnsnapshot.Scanner)}, err
 }
