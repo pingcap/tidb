@@ -6083,21 +6083,32 @@ func (e *executor) createIndex(ctx sessionctx.Context, ti ast.Ident, keyType ast
 	}
 
 	tblInfo := t.Meta()
-	finalColumns := make([]*model.ColumnInfo, len(tblInfo.Columns), len(tblInfo.Columns)+len(hiddenCols))
-	copy(finalColumns, tblInfo.Columns)
-	finalColumns = append(finalColumns, hiddenCols...)
+	indexTblInfo := tblInfo
+	if len(hiddenCols) > 0 {
+		// Resolve index offsets against the full column list without changing the hidden columns in the job args.
+		finalColumns := make([]*model.ColumnInfo, len(tblInfo.Columns), len(tblInfo.Columns)+len(hiddenCols))
+		copy(finalColumns, tblInfo.Columns)
+		for i, hiddenCol := range hiddenCols {
+			col := hiddenCol.Clone()
+			col.Offset = len(tblInfo.Columns) + i
+			finalColumns = append(finalColumns, col)
+		}
+		tblCopy := *tblInfo
+		tblCopy.Columns = finalColumns
+		indexTblInfo = &tblCopy
+	}
 	// Check before the job is put to the queue.
 	// This check is redundant, but useful. If DDL check fail before the job is put
 	// to job queue, the fail path logic is particularly fast.
 	// After DDL job is put to the queue, and if the check fail, TiDB will run the DDL cancel logic.
 	// The recover step causes DDL wait a few seconds, makes the unit test painfully slow.
 	// For same reason, decide whether index is global here.
-	indexColumns, _, err := buildIndexColumns(metaBuildCtx, finalColumns, indexPartSpecifications, model.ColumnarIndexTypeNA)
+	indexColumns, _, err := buildIndexColumns(metaBuildCtx, indexTblInfo.Columns, indexPartSpecifications, model.ColumnarIndexTypeNA)
 	if err != nil {
 		return errors.Trace(err)
 	}
 
-	if err = checkCreateGlobalIndex(ctx.GetSessionVars().StmtCtx.ErrCtx(), tblInfo, indexName.O, indexColumns, unique, indexOption != nil && indexOption.Global); err != nil {
+	if err = checkCreateGlobalIndex(ctx.GetSessionVars().StmtCtx.ErrCtx(), indexTblInfo, indexName.O, indexColumns, unique, indexOption != nil && indexOption.Global); err != nil {
 		return err
 	}
 
@@ -6110,17 +6121,14 @@ func (e *executor) createIndex(ctx sessionctx.Context, ti ast.Ident, keyType ast
 	}
 
 	if isHypo { // for hypo-index
-		hypoTblInfo := tblInfo
 		if len(hiddenCols) > 0 {
-			hypoTblInfo = tblInfo.Clone()
-			hypoTblInfo.Columns = finalColumns
+			hiddenCols = indexTblInfo.Columns[len(tblInfo.Columns):]
 			for i, col := range hiddenCols {
 				col.ID = tblInfo.MaxColumnID + int64(i) + 1
-				col.Offset = len(tblInfo.Columns) + i
 				col.State = model.StatePublic
 			}
 		}
-		indexInfo, err := BuildIndexInfo(metaBuildCtx, hypoTblInfo, indexName, false, unique, model.ColumnarIndexTypeNA,
+		indexInfo, err := BuildIndexInfo(metaBuildCtx, indexTblInfo, indexName, false, unique, model.ColumnarIndexTypeNA,
 			indexPartSpecifications, nil, indexOption, model.StatePublic)
 		if err != nil {
 			return err
