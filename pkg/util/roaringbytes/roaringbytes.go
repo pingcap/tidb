@@ -43,6 +43,13 @@ const maxValidatableCardinality = 65536
 // It wraps iteration in a recover() so that malformed containers that cause
 // the library iterator to panic (e.g. an empty run container with a non-zero
 // declared cardinality) are converted to errors rather than crashing the server.
+//
+// Known limitation: run-container descriptor cardinalities are normalised by
+// ReadFrom before this check runs, so a payload that declares e.g. cardinality 5
+// in its header but contains only 1 run element will pass (GetCardinality()
+// correctly returns 1 after normalisation, so count == GetCardinality()). This
+// is accepted: the library produces correct Contains/Cardinality results, and
+// fixing it would require re-parsing the binary format before ReadFrom is called.
 func checkBitmapIterator32(bm *roaring.Bitmap) error {
 	var (
 		count   uint64
