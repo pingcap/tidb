@@ -218,7 +218,7 @@ func probeFullTextPostings(ds *logicalop.DataSource, idx *model.IndexInfo, keyPr
 // term's rows cannot be counted in TiKV: those of a temporary table, and those
 // the transaction has written, are not there.
 func fullTextProbeKeys(ds *logicalop.DataSource, idx *model.IndexInfo, keyPrefix []byte, term string) (termValues []byte, indexKey, cacheKey string, ok bool) {
-	if ds.TableInfo.TempTableType != model.TempTableNone || tableHasDirtyContent(ds.SCtx(), ds.TableInfo) {
+	if ds.TableInfo.TempTableType != model.TempTableNone || util.TableHasDirtyContent(ds.SCtx(), ds.TableInfo) {
 		return nil, "", "", false
 	}
 	// The index stores each term as the token's sort key under its collation.

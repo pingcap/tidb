@@ -436,6 +436,20 @@ func TestShowViewPriv(t *testing.T) {
 func TestCheckCertBasedAuth(t *testing.T) {
 	store := createStoreAndPrepareDB(t)
 
+	t.Run("uses the matched host pattern for TLS", func(t *testing.T) {
+		admin := testkit.NewTestKit(t, store)
+		admin.MustExec(`CREATE USER 'tls_host_pattern'@'%' REQUIRE X509`)
+		admin.MustExec(`CREATE USER 'tls_host_pattern'@'192.0.2.%' REQUIRE SSL`)
+
+		se := testkit.NewTestKit(t, store).Session()
+		user := &auth.UserIdentity{Username: "tls_host_pattern", Hostname: "192.0.2.10"}
+		require.Error(t, se.Auth(user, nil, nil, nil))
+
+		se.GetSessionVars().TLSConnectionState = &tls.ConnectionState{}
+		require.NoError(t, se.Auth(user, nil, nil, nil))
+		require.Equal(t, "192.0.2.%", user.AuthHostname)
+	})
+
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec(`CREATE USER 'r1'@'localhost';`)
 	tk.MustExec(`CREATE USER 'r2'@'localhost' require none;`)

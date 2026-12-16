@@ -556,14 +556,16 @@ func buildIndexLookUpChecker(b *executorBuilder, p *physicalop.PhysicalIndexLook
 func (b *executorBuilder) buildCheckTable(v *plannercore.CheckTable) exec.Executor {
 	canUseFastCheck := true
 	for _, idx := range v.IndexInfos {
-		if idx.MVIndex || idx.IsColumnarIndex() {
+		if idx.IsColumnarIndex() {
 			canUseFastCheck = false
 			break
 		}
-		for _, col := range idx.Columns {
-			if col.Length != types.UnspecifiedLength {
-				canUseFastCheck = false
-				break
+		if !idx.MVIndex {
+			for _, col := range idx.Columns {
+				if col.Length != types.UnspecifiedLength {
+					canUseFastCheck = false
+					break
+				}
 			}
 		}
 		if !canUseFastCheck {
@@ -571,7 +573,13 @@ func (b *executorBuilder) buildCheckTable(v *plannercore.CheckTable) exec.Execut
 		}
 	}
 	if b.sctx.GetSessionVars().FastCheckTable && canUseFastCheck {
+		readTS, err := b.getSnapshotTS()
+		if err != nil {
+			b.err = err
+			return nil
+		}
 		e := &FastCheckTableExec{
+			readTS:       readTS,
 			BaseExecutor: exec.NewBaseExecutor(b.sctx, v.Schema(), v.ID()),
 			dbName:       v.DBName,
 			table:        v.Table,
@@ -925,7 +933,8 @@ func (b *executorBuilder) attachAdaptiveLimitController(
 		}
 		outer := skipAdaptiveLimitProjections(indexJoin.Children(0))
 		outerIndexLookup := adaptiveLimitIndexLookupCandidate(outer)
-		if outerIndexLookup == nil && !adaptiveLimitSingleReadEligible(outer) {
+		nestedJoins := adaptiveLimitNestedIndexJoins(outer)
+		if outerIndexLookup == nil && nestedJoins == nil && !adaptiveLimitSingleReadEligible(outer) {
 			return
 		}
 		demandRows := limitPlan.Offset + limitPlan.Count
@@ -948,6 +957,17 @@ func (b *executorBuilder) attachAdaptiveLimitController(
 		}
 		indexJoin.AdaptiveLimitController = controller
 		limitExec.adaptiveLimitController = controller
+		// Each nested join keeps its parent's window supplied, so admission at the
+		// top join also bounds the lookups queued by the joins below it.
+		parent := controller
+		for _, nestedJoin := range nestedJoins {
+			parent = exec.NewAdaptiveLimitNestedJoinController(exec.AdaptiveLimitConfig{
+				DemandRows:         demandRows,
+				InitialOuterWindow: min(initialOuterWindow, uint64(vars.MaxChunkSize)),
+				MaxOuterWindow:     maxOuterWindow,
+			}, parent)
+			nestedJoin.AdaptiveLimitController = parent
+		}
 		return
 	}
 
@@ -1013,6 +1033,29 @@ func adaptiveLimitIndexLookupCandidate(executor exec.Executor) *IndexLookUpExecu
 		return nil
 	}
 	return indexLookup
+}
+
+// adaptiveLimitNestedIndexJoins returns the chain of ordered IndexJoins that feed
+// the outer side of an adaptive IndexJoin, from the one nearest the Limit down to
+// the one that reads a single-read outer input. It returns nil unless every join
+// in the chain keeps its outer order and the chain ends in such a reader.
+func adaptiveLimitNestedIndexJoins(outer exec.Executor) []*join.IndexLookUpJoin {
+	var nestedJoins []*join.IndexLookUpJoin
+	for {
+		nestedJoin, ok := outer.(*join.IndexLookUpJoin)
+		if !ok || nestedJoin == nil {
+			break
+		}
+		if !nestedJoin.AdaptiveLimitEligible || nestedJoin.AdaptiveLimitController != nil {
+			return nil
+		}
+		nestedJoins = append(nestedJoins, nestedJoin)
+		outer = skipAdaptiveLimitProjections(nestedJoin.Children(0))
+	}
+	if len(nestedJoins) == 0 || !adaptiveLimitSingleReadEligible(outer) {
+		return nil
+	}
+	return nestedJoins
 }
 
 func skipAdaptiveLimitProjections(executor exec.Executor) exec.Executor {
@@ -4129,6 +4172,7 @@ func (b *executorBuilder) buildIndexLookUpJoin(v *physicalop.PhysicalIndexJoin) 
 		keyCollators = append(keyCollators, collate.GetCollator(v.InnerJoinKeys[i].RetType.GetCollate()))
 	}
 	readerBuilder.indexJoinKeyUniqueIDs = innerKeyColUniqueIDs
+	readerBuilder.indexJoinPlanID = v.ID()
 	e.OuterCtx.KeyCols = outerKeyCols
 	e.InnerCtx.KeyCols = innerKeyCols
 	e.InnerCtx.KeyColIDs = innerKeyColIDs
@@ -4214,6 +4258,7 @@ func (b *executorBuilder) buildIndexLookUpMergeJoin(v *physicalop.PhysicalIndexM
 		return nil
 	}
 	readerBuilder.indexJoinKeyUniqueIDs = innerKeyColUniqueIDs
+	readerBuilder.indexJoinPlanID = v.ID()
 
 	e := &join.IndexLookUpMergeJoin{
 		BaseExecutor: exec.NewBaseExecutor(b.sctx, v.Schema(), v.ID(), outerExec),
@@ -4325,6 +4370,7 @@ func buildNoRangeTableReader(b *executorBuilder, v *physicalop.PhysicalTableRead
 		tablePlan:                  v.GetTablePlan(),
 		storeType:                  v.StoreType,
 		batchCop:                   v.ReadReqType == physicalop.BatchCop,
+		isFTS:                      ts.HasFullTextIndexPushDown(),
 	}
 	e.buildVirtualColumnInfo()
 
@@ -4531,7 +4577,7 @@ func (b *executorBuilder) buildTableReader(v *physicalop.PhysicalTableReader) ex
 	return ret
 }
 
-func buildIndexRangeForEachPartition(rctx *rangerctx.RangerContext, usedPartitions []table.PhysicalTable, contentPos []int64,
+func (builder *dataReaderBuilder) buildIndexRangeForEachPartition(rctx *rangerctx.RangerContext, usedPartitions []table.PhysicalTable, contentPos []int64,
 	lookUpContent []*join.IndexJoinLookUpContent, indexRanges []*ranger.Range, keyOff2IdxOff []int, cwc *physicalop.ColWithCmpFuncManager,
 ) (map[int64][]*ranger.Range, error) {
 	contentBucket := make(map[int64][]*join.IndexJoinLookUpContent)
@@ -4545,7 +4591,7 @@ func buildIndexRangeForEachPartition(rctx *rangerctx.RangerContext, usedPartitio
 	}
 	nextRange := make(map[int64][]*ranger.Range)
 	for _, p := range usedPartitions {
-		ranges, err := buildRangesForIndexJoin(rctx, contentBucket[p.GetPhysicalID()], indexRanges, keyOff2IdxOff, cwc)
+		ranges, err := builder.buildRangesForIndexJoin(rctx, contentBucket[p.GetPhysicalID()], indexRanges, keyOff2IdxOff, cwc)
 		if err != nil {
 			return nil, err
 		}
@@ -4660,7 +4706,7 @@ func (builder *dataReaderBuilder) buildPartitionedTableReaderKVRangesForIndexJoi
 		}
 		if canLocateByKey {
 			for pid, contents := range contentsByPID {
-				tmp, err := buildKvRangesForIndexJoin(dctx, rctx, pid, -1, contents, indexRanges, keyOff2IdxOff, cwc, kvRangeMemTracker, interruptSignal)
+				tmp, err := builder.buildKvRangesForIndexJoin(dctx, rctx, pid, -1, contents, indexRanges, keyOff2IdxOff, cwc, kvRangeMemTracker, interruptSignal)
 				if err != nil {
 					return nil, err
 				}
@@ -4668,7 +4714,7 @@ func (builder *dataReaderBuilder) buildPartitionedTableReaderKVRangesForIndexJoi
 			}
 		} else {
 			for _, p := range usedPartitionList {
-				tmp, err := buildKvRangesForIndexJoin(dctx, rctx, p.GetPhysicalID(), -1, lookUpContents, indexRanges, keyOff2IdxOff, cwc, kvRangeMemTracker, interruptSignal)
+				tmp, err := builder.buildKvRangesForIndexJoin(dctx, rctx, p.GetPhysicalID(), -1, lookUpContents, indexRanges, keyOff2IdxOff, cwc, kvRangeMemTracker, interruptSignal)
 				if err != nil {
 					return nil, err
 				}
@@ -4739,7 +4785,7 @@ func (builder *dataReaderBuilder) buildIndexJoinPartitionRanges(
 		canPrune:   canPrune,
 	}
 	if canPrune {
-		rangeMap, err := buildIndexRangeForEachPartition(rctx, usedPartition, contentPos, lookUpContents, indexRanges, keyOff2IdxOff, cwc)
+		rangeMap, err := builder.buildIndexRangeForEachPartition(rctx, usedPartition, contentPos, lookUpContents, indexRanges, keyOff2IdxOff, cwc)
 		if err != nil {
 			return nil, err
 		}
@@ -4747,7 +4793,7 @@ func (builder *dataReaderBuilder) buildIndexJoinPartitionRanges(
 		res.ranges = indexRanges
 		return res, nil
 	}
-	ranges, err := buildRangesForIndexJoin(rctx, lookUpContents, indexRanges, keyOff2IdxOff, cwc)
+	ranges, err := builder.buildRangesForIndexJoin(rctx, lookUpContents, indexRanges, keyOff2IdxOff, cwc)
 	if err != nil {
 		return nil, err
 	}
@@ -5419,6 +5465,7 @@ type dataReaderBuilder struct {
 	selectResultHook // for testing
 	// indexJoinKeyUniqueIDs records the inner join key unique IDs for index join inner build.
 	indexJoinKeyUniqueIDs []int64
+	indexJoinPlanID       int
 	once                  *dataReaderBuilderOnce
 }
 
@@ -5450,6 +5497,7 @@ func (builder *dataReaderBuilder) cloneForIndexJoinBuild() *dataReaderBuilder {
 		executorBuilder:       &clonedExecBuilder,
 		selectResultHook:      builder.selectResultHook,
 		indexJoinKeyUniqueIDs: builder.indexJoinKeyUniqueIDs,
+		indexJoinPlanID:       builder.indexJoinPlanID,
 		once:                  builder.once,
 	}
 }
@@ -5634,6 +5682,7 @@ func (builder *dataReaderBuilder) buildUnionScanForIndexJoin(ctx context.Context
 		return nil, err
 	}
 	childBuilder.indexJoinKeyUniqueIDs = builder.indexJoinKeyUniqueIDs
+	childBuilder.indexJoinPlanID = builder.indexJoinPlanID
 
 	reader, err := childBuilder.BuildExecutorForIndexJoin(ctx, values, indexRanges, keyOff2IdxOff, cwc, canReorderHandles, memTracker, interruptSignal)
 	if err != nil {
@@ -5667,7 +5716,7 @@ func (builder *dataReaderBuilder) buildTableReaderForIndexJoin(ctx context.Conte
 	tbInfo := e.table.Meta()
 	if tbInfo.GetPartitionInfo() == nil || !builder.sctx.GetSessionVars().StmtCtx.UseDynamicPartitionPrune() {
 		if v.IsCommonHandle {
-			kvRanges, err := buildKvRangesForIndexJoin(e.dctx, e.rctx, getPhysicalTableID(e.table), -1, lookUpContents, indexRanges, keyOff2IdxOff, cwc, memTracker, interruptSignal)
+			kvRanges, err := builder.buildKvRangesForIndexJoin(e.dctx, e.rctx, getPhysicalTableID(e.table), -1, lookUpContents, indexRanges, keyOff2IdxOff, cwc, memTracker, interruptSignal)
 			if err != nil {
 				return nil, err
 			}
@@ -5841,7 +5890,7 @@ func (builder *dataReaderBuilder) buildIndexReaderForIndexJoin(ctx context.Conte
 	}
 	tbInfo := e.table.Meta()
 	if tbInfo.GetPartitionInfo() == nil || !builder.sctx.GetSessionVars().StmtCtx.UseDynamicPartitionPrune() {
-		kvRanges, err := buildKvRangesForIndexJoin(e.dctx, e.rctx, e.physicalTableID, e.index.ID, lookUpContents, indexRanges, keyOff2IdxOff, cwc, memoryTracker, interruptSignal)
+		kvRanges, err := builder.buildKvRangesForIndexJoin(e.dctx, e.rctx, e.physicalTableID, e.index.ID, lookUpContents, indexRanges, keyOff2IdxOff, cwc, memoryTracker, interruptSignal)
 		if err != nil {
 			return nil, err
 		}
@@ -5856,7 +5905,7 @@ func (builder *dataReaderBuilder) buildIndexReaderForIndexJoin(ctx context.Conte
 		if err != nil {
 			return nil, err
 		}
-		if e.ranges, err = buildRangesForIndexJoin(e.rctx, lookUpContents, indexRanges, keyOff2IdxOff, cwc); err != nil {
+		if e.ranges, err = builder.buildRangesForIndexJoin(e.rctx, lookUpContents, indexRanges, keyOff2IdxOff, cwc); err != nil {
 			return nil, err
 		}
 		if err := exec.Open(ctx, e); err != nil {
@@ -5898,7 +5947,7 @@ func (builder *dataReaderBuilder) buildIndexLookUpReaderForIndexJoin(ctx context
 
 	tbInfo := e.table.Meta()
 	if tbInfo.GetPartitionInfo() == nil || !builder.sctx.GetSessionVars().StmtCtx.UseDynamicPartitionPrune() {
-		kvRange, err := buildKvRangesForIndexJoin(e.dctx, e.rctx, getPhysicalTableID(e.table), e.index.ID, lookUpContents, indexRanges, keyOff2IdxOff, cwc, memTracker, interruptSignal)
+		kvRange, err := builder.buildKvRangesForIndexJoin(e.dctx, e.rctx, getPhysicalTableID(e.table), e.index.ID, lookUpContents, indexRanges, keyOff2IdxOff, cwc, memTracker, interruptSignal)
 		if err != nil {
 			return nil, err
 		}
@@ -5917,7 +5966,7 @@ func (builder *dataReaderBuilder) buildIndexLookUpReaderForIndexJoin(ctx context
 		if err != nil {
 			return nil, err
 		}
-		e.ranges, err = buildRangesForIndexJoin(e.rctx, lookUpContents, indexRanges, keyOff2IdxOff, cwc)
+		e.ranges, err = builder.buildRangesForIndexJoin(e.rctx, lookUpContents, indexRanges, keyOff2IdxOff, cwc)
 		if err != nil {
 			return nil, err
 		}
@@ -5987,12 +6036,15 @@ func (builder *dataReaderBuilder) buildProjectionForIndexJoin(
 }
 
 // buildRangesForIndexJoin builds kv ranges for index join when the inner plan is index scan plan.
-func buildRangesForIndexJoin(rctx *rangerctx.RangerContext, lookUpContents []*join.IndexJoinLookUpContent,
+func (builder *dataReaderBuilder) buildRangesForIndexJoin(rctx *rangerctx.RangerContext, lookUpContents []*join.IndexJoinLookUpContent,
 	ranges []*ranger.Range, keyOff2IdxOff []int, cwc *physicalop.ColWithCmpFuncManager,
 ) ([]*ranger.Range, error) {
 	retRanges := make([]*ranger.Range, 0, len(ranges)*len(lookUpContents))
 	lastPos := len(ranges[0].LowVal) - 1
 	tmpDatumRanges := make([]*ranger.Range, 0, len(lookUpContents))
+	if cwc != nil {
+		builder.sctx.GetSessionVars().StmtCtx.RuntimeStatsColl.RecordIndexJoinRangeRows(builder.indexJoinPlanID, len(lookUpContents))
+	}
 	for _, content := range lookUpContents {
 		for _, ran := range ranges {
 			for keyOff, idxOff := range keyOff2IdxOff {
@@ -6031,7 +6083,7 @@ func buildRangesForIndexJoin(rctx *rangerctx.RangerContext, lookUpContents []*jo
 }
 
 // buildKvRangesForIndexJoin builds kv ranges for index join when the inner plan is index scan plan.
-func buildKvRangesForIndexJoin(dctx *distsqlctx.DistSQLContext, pctx *rangerctx.RangerContext, tableID, indexID int64, lookUpContents []*join.IndexJoinLookUpContent,
+func (builder *dataReaderBuilder) buildKvRangesForIndexJoin(dctx *distsqlctx.DistSQLContext, pctx *rangerctx.RangerContext, tableID, indexID int64, lookUpContents []*join.IndexJoinLookUpContent,
 	ranges []*ranger.Range, keyOff2IdxOff []int, cwc *physicalop.ColWithCmpFuncManager, memTracker *memory.Tracker, interruptSignal *atomic.Value,
 ) (_ []kv.KeyRange, err error) {
 	kvRanges := make([]kv.KeyRange, 0, len(ranges)*len(lookUpContents))
@@ -6040,6 +6092,9 @@ func buildKvRangesForIndexJoin(dctx *distsqlctx.DistSQLContext, pctx *rangerctx.
 	}
 	lastPos := len(ranges[0].LowVal) - 1
 	tmpDatumRanges := make([]*ranger.Range, 0, len(lookUpContents))
+	if cwc != nil {
+		builder.sctx.GetSessionVars().StmtCtx.RuntimeStatsColl.RecordIndexJoinRangeRows(builder.indexJoinPlanID, len(lookUpContents))
+	}
 	for _, content := range lookUpContents {
 		for _, ran := range ranges {
 			for keyOff, idxOff := range keyOff2IdxOff {
