@@ -724,7 +724,9 @@ fn recycle_idle_kv_client<C: KvClient>(
     let retired = {
         let mut cache = cache.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         match cache.get(address) {
-            Some(cached) if cached.client.is_idle() => cache.remove(address),
+            Some(cached) if cached.client.is_idle() || cached.client.is_closed() => {
+                cache.remove(address)
+            }
             _ => None,
         }
     };
@@ -744,7 +746,7 @@ impl<KvC: KvConnect + Clone + Send + Sync + 'static> StoreHealthFeedbackRequeste
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(address)
         {
-            if !cached.client.is_idle() {
+            if !cached.client.is_idle() && !cached.client.is_closed() {
                 return Ok(cached.client.clone());
             }
         }
@@ -758,7 +760,7 @@ impl<KvC: KvConnect + Clone + Send + Sync + 'static> StoreHealthFeedbackRequeste
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(address)
         {
-            if !cached.client.is_idle() {
+            if !cached.client.is_idle() && !cached.client.is_closed() {
                 return Ok(cached.client.clone());
             }
         }
@@ -1452,7 +1454,7 @@ where
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(address)
         {
-            if !cached.client.is_idle() {
+            if !cached.client.is_idle() && !cached.client.is_closed() {
                 return Ok(Arc::clone(&cached.shared));
             }
         }
@@ -2798,7 +2800,7 @@ impl<KvC: KvConnect + Send + Sync + 'static, P> PdRpcClient<KvC, P> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(address)
         {
-            if !cached.client.is_idle() {
+            if !cached.client.is_idle() && !cached.client.is_closed() {
                 return Ok((cached.client.clone(), Arc::clone(&cached.shared)));
             }
         }
@@ -2812,7 +2814,7 @@ impl<KvC: KvConnect + Send + Sync + 'static, P> PdRpcClient<KvC, P> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(address)
         {
-            if !cached.client.is_idle() {
+            if !cached.client.is_idle() && !cached.client.is_closed() {
                 return Ok((cached.client.clone(), Arc::clone(&cached.shared)));
             }
         }

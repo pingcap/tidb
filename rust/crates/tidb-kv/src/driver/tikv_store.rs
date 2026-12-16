@@ -869,3 +869,22 @@ mod keyspace_lock_tests {
         assert!(!locks.contains_key("ks_a") && !locks.contains_key("ks_b"));
     }
 }
+
+#[cfg(test)]
+mod cluster_tls_tests {
+    /// Go `config.Security.ToTLSConfig` loads the client key pair of a
+    /// mutual-TLS cluster. This workspace links rustls with two crypto
+    /// providers (ring and aws-lc-rs), so a rustls builder with no installed
+    /// default panics: the key-pair check must install the client's one.
+    #[test]
+    fn cluster_mutual_tls_key_pair_loads() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../tidb-pd-client/testdata/tls");
+        let security = tikv_client::config::Security::new(
+            format!("{dir}/ca.crt"),
+            format!("{dir}/client.crt"),
+            format!("{dir}/client.key"),
+            Vec::new(),
+        );
+        assert!(security.to_tls_config().expect("the key pair loads").is_some());
+    }
+}

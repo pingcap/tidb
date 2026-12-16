@@ -277,6 +277,14 @@ fn joins() {
         "SELECT `a` FROM `t1` JOIN `t2` USING (`id`)"
     );
     assert_eq!(
+        r("select /*+ inl_hash_join(t2) */ t1.a from t t1 join t t2 using(t1.a) order by t1.a"),
+        "SELECT /*+ INL_HASH_JOIN(`t2`)*/ `t1`.`a` FROM `t` AS `t1` JOIN `t` AS `t2` USING (`t1`.`a`) ORDER BY `t1`.`a`"
+    );
+    assert_eq!(
+        r("select a from t1 join t2 using (db.t1.a, b)"),
+        "SELECT `a` FROM `t1` JOIN `t2` USING (`db`.`t1`.`a`,`b`)"
+    );
+    assert_eq!(
         r("select a from t1 join t2 on x join t3 on y"),
         "SELECT `a` FROM (`t1` JOIN `t2` ON `x`) JOIN `t3` ON `y`"
     );

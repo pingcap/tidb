@@ -4298,7 +4298,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // existed", Go issue 39543.
         let is_for_update_read_in_explicit_txn = self.is_for_update_read && self.ctx.txn_is_explicit();
         // "Skip storage engine check for CreateView."
-        if !is_for_update_read_in_explicit_txn && !self.can_expand_ast {
+        // Go gives a cluster table's table path `kv.TiDB`
+        // (`getPossibleAccessPaths`), which `FilterPathByIsolationRead` never
+        // removes; here that path is a TiKV path whose scan TiDB serves, so
+        // the filter is not asked about it.
+        if !is_for_update_read_in_explicit_txn && !self.can_expand_ast && !table.is_cluster_table {
             let isolation_read = crate::access_path::IsolationRead {
                 tikv: self.tikv_in_isolation_read,
                 tiflash: self.tiflash_in_isolation_read,

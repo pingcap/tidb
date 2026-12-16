@@ -5328,6 +5328,7 @@ dependencies = [
  "tidb-memory",
  "tidb-meta",
  "tidb-metadef",
+ "tidb-metrics",
  "tidb-model",
  "tidb-mysql",
  "tidb-objstore",

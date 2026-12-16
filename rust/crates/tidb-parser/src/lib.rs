@@ -651,9 +651,9 @@ pub fn is_sole_statement(sql: &str) -> bool {
                 };
             }
             b'-' if bytes.get(i + 1) == Some(&b'-')
-                && bytes.get(i + 2).is_some_and(u8::is_ascii_whitespace) =>
+                && bytes.get(i + 2).is_none_or(u8::is_ascii_whitespace) =>
             {
-                i += 3;
+                i += 2;
                 while i < bytes.len() && bytes[i] != b'\n' {
                     i += 1;
                 }

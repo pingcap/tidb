@@ -1126,7 +1126,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mut filter: BTreeMap<String, bool> = join
             .using
             .iter()
-            .map(|column| (tidb_mysql::to_lowercase(column), true))
+            .map(|path| {
+                let col = path.last().map(String::as_str).unwrap_or("");
+                (tidb_mysql::to_lowercase(col), true)
+            })
             .collect();
         self.coalesce_common_columns(p, left, right, join.tp, Some(&mut filter))
     }

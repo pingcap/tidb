@@ -415,10 +415,10 @@ impl<'sql> Parser<'sql> {
             columns_specified = true;
             let mut cols = Vec::new();
             if !self.is_op(")") {
-                cols.push(self.parse_name_or_keyword()?);
+                cols.push(self.parse_name_path()?);
                 while self.is_op(",") {
                     self.advance();
-                    cols.push(self.parse_name_or_keyword()?);
+                    cols.push(self.parse_name_path()?);
                 }
             }
             self.expect_op(")")?;

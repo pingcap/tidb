@@ -441,7 +441,8 @@ impl Listener {
                 }
             };
             let _ = activity.try_send(());
-            tidb_log::debug("Sending events.", &[Field::new("size", Value::U64(msg.events.len() as u64))]);
+            let event_count = msg.events.len();
+            tidb_log::debug("Sending events.", &[Field::new("size", Value::U64(event_count as u64))]);
             for m in msg.events {
                 let start = match decode_key(&m.start_key) {
                     Ok(k) => k,
@@ -494,6 +495,9 @@ impl Listener {
                     }
                 }
             }
+            tidb_metrics::log_backup::REGION_CHECKPOINT_SUBSCRIPTION_EVENT
+                .with_label_values(&[&store_id.to_string()])
+                .observe(event_count as f64);
         }
     }
 }

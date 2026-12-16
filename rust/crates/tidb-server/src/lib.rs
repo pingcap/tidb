@@ -295,6 +295,7 @@ fn run_node_with_log(config: NodeConfig) -> Result<(), RunConfiguredNodeError> {
     tidb_metrics::ddl::init_dashboard_series();
     tidb_metrics::domain::init_dashboard_series();
     tidb_metrics::owner::init_dashboard_series();
+    tidb_metrics::log_backup::init_dashboard_series();
     tidb_metrics::meta::init_dashboard_series();
     tidb_metrics::memory::init_dashboard_series();
     tidb_stats_handle_metrics::init_dashboard_series();

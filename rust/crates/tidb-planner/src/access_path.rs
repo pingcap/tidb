@@ -63,9 +63,13 @@ impl IsolationRead {
     }
 
     /// Whether the engines admit `path`'s store.
+    /// Go `FilterPathByIsolationRead`: `kv.TiDB` (memory/virtual tables) is
+    /// never filtered out by `tidb_isolation_read_engines`.
     #[must_use]
     pub fn permits(&self, path: &AccessPath) -> bool {
-        if path.is_tiflash_path() {
+        if path.store_type == tidb_kv::store_type::StoreType::TiDb {
+            true
+        } else if path.is_tiflash_path() {
             self.tiflash
         } else {
             self.tikv
@@ -84,6 +88,7 @@ pub fn filter_path_by_isolation_read<P: std::borrow::Borrow<AccessPath>>(
     isolation_read: &IsolationRead,
     mpp_warning_sink: Option<&dyn tidb_planner_core_operator_physicalop::enforce::MppWarningSink>,
 ) -> Result<(), tidb_planner_core_base::PlanError> {
+    // Go `metadef.IsSystemRelatedDB`.
     if matches!(
         tidb_mysql::to_lowercase(db_name).as_str(),
         "mysql" | "sys" | "workload_schema"
@@ -91,7 +96,11 @@ pub fn filter_path_by_isolation_read<P: std::borrow::Borrow<AccessPath>>(
         return Ok(());
     }
     let available_engines = paths.iter().rev().fold(Vec::<&'static str>::new(), |mut engines, path| {
-        let engine = if path.borrow().is_tiflash_path() { "tiflash" } else { "tikv" };
+        let engine = match path.borrow().store_type {
+            tidb_kv::store_type::StoreType::TiFlash => "tiflash",
+            tidb_kv::store_type::StoreType::TiDb => "tidb",
+            _ => "tikv",
+        };
         if !engines.contains(&engine) {
             engines.push(engine);
         }
@@ -1146,5 +1155,40 @@ mod index_range_collation_tests {
             tidb_planner_core_operator_logicalop::data_source_paths::PointRangePath::Index { column_count: 2 },
             &[range],
         ));
+    }
+
+    #[test]
+    fn system_dbs_and_tidb_store_paths_ignore_tiflash_only_isolation_read() {
+        use super::{AccessPath, IsolationRead, filter_path_by_isolation_read};
+        let tiflash_only = IsolationRead::new("tiflash", false);
+        for db in ["mysql", "MYSQL", "sys", "workload_schema"] {
+            let mut paths = vec![AccessPath::table_path(
+                tidb_kv::store_type::StoreType::TiKv,
+                true,
+                None,
+            )];
+            filter_path_by_isolation_read(&mut paths, "user", db, &tiflash_only, None)
+                .unwrap_or_else(|e| panic!("db {db} must bypass isolation-read filtering: {e}"));
+            assert_eq!(paths.len(), 1);
+        }
+
+        let tidb_path = AccessPath::table_path(
+            tidb_kv::store_type::StoreType::TiDb,
+            true,
+            None,
+        );
+        let mut paths = vec![tidb_path];
+        filter_path_by_isolation_read(&mut paths, "virtual_t", "test", &tiflash_only, None)
+            .expect("StoreType::TiDb path must never be removed by isolation read");
+        assert_eq!(paths.len(), 1);
+
+        let mut user_paths = vec![AccessPath::table_path(
+            tidb_kv::store_type::StoreType::TiKv,
+            true,
+            None,
+        )];
+        let err = filter_path_by_isolation_read(&mut user_paths, "t", "test", &tiflash_only, None)
+            .expect_err("user TiKV table without TiFlash path must still error under tiflash-only");
+        assert!(err.to_string().contains("No access path for table 't'"));
     }
 }

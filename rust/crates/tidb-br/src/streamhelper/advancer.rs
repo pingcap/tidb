@@ -432,6 +432,7 @@ impl CheckpointAdvancer {
     /// Go `tryAdvance`: polls the checkpoints of `ranges` (within the task's
     /// ranges) into the span tree.
     fn try_advance(self: &Arc<Self>, ctx: &Context, ranges: &[Range], task_range: &[Range]) -> Result<()> {
+        let _cost = RecordTimeCost::new("try-advance");
         if let Some(err) = ctx.err() {
             tidb_log::info("tryAdvance aborted due to context cancellation", &[Field::new("error", Value::Str(err.to_string()))]);
             return Err(Arc::new(err));
@@ -450,6 +451,7 @@ impl CheckpointAdvancer {
         for r in crate::utils::key::intersect_all(ranges, task_range) {
             let (this, cx, collector) = (Arc::clone(self), cx.clone(), Arc::clone(&collector));
             workers.apply_on_error_group(&eg, move || {
+                let _cost = RecordTimeCost::new("get-regions-in-range");
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     this.get_checkpoint_in_range(&cx, &r.start_key, &r.end_key, &collector)
                 }))
@@ -478,6 +480,8 @@ impl CheckpointAdvancer {
         let r = &region.region;
         let prs: Vec<u64> = r.peers.iter().map(|p| p.store_id).collect();
         let epoch = r.region_epoch.unwrap_or_default();
+        tidb_metrics::log_backup::LOG_BACKUP_CURRENT_LAST_REGION_ID.set(r.id as f64);
+        tidb_metrics::log_backup::LOG_BACKUP_CURRENT_LAST_REGION_LEADER_STORE_ID.set(region.leader.store_id as f64);
         format!(
             "ID={},Leader={},ConfVer={},Version={},Peers={prs:?},RealRange={}",
             r.id,
@@ -659,6 +663,8 @@ impl CheckpointAdvancer {
                 if let Err(err) = self.env.unblock_gc(ctx) {
                     tidb_log::warn("failed to remove service GC safepoint", &[Field::new("error", Value::Str(err.to_string()))]);
                 }
+                let _ = tidb_metrics::log_backup::LAST_CHECKPOINT.remove_label_values(&[e.name.as_str()]);
+                let _ = tidb_metrics::log_backup::EXTERNAL_STORAGE_CHECKPOINT.remove_label_values(&[e.name.as_str()]);
             }
             EventType::Pause => {
                 if st.task.as_ref().is_some_and(|t| t.name == e.name) {
@@ -830,6 +836,11 @@ impl CheckpointAdvancer {
             .write_file(ctx, &file_name, &checkpoint.to_le_bytes())
             .map_err(|e| errors::annotate(errors::errorf(e.to_string()), "failed to write global checkpoint to external storage"))?;
         st.last_external_storage_checkpoint = checkpoint;
+        if let Some(task) = st.task.as_ref() {
+            tidb_metrics::log_backup::EXTERNAL_STORAGE_CHECKPOINT
+                .with_label_values(&[task.name.as_str()])
+                .set(checkpoint as f64);
+        }
         tidb_log::info(
             "uploaded global checkpoint to external storage",
             &[
@@ -1109,12 +1120,16 @@ impl CheckpointAdvancer {
     /// # Errors
     /// The tick's errors.
     pub fn on_tick(self: &Arc<Self>, ctx: &Context) -> Result<()> {
+        let _cost = RecordTimeCost::new("tick");
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.tick(ctx)))
             .unwrap_or_else(|_| Err(errors::errorf("panicked during the advancer tick")))
     }
 
     /// Go `OnStop`.
     pub fn on_stop(&self) {
+        tidb_metrics::log_backup::ADVANCER_OWNER.set(0.0);
+        tidb_metrics::log_backup::LAST_CHECKPOINT.reset();
+        tidb_metrics::log_backup::EXTERNAL_STORAGE_CHECKPOINT.reset();
         {
             let mut st = lock(&self.task);
             Self::close_global_checkpoint_storage(&mut st);
@@ -1139,6 +1154,7 @@ impl super::daemon::Interface for Arc<CheckpointAdvancer> {
 
     /// Go `OnBecomeOwner`.
     fn on_become_owner(&self, ctx: &Context) {
+        tidb_metrics::log_backup::ADVANCER_OWNER.set(1.0);
         self.spawn_subscription_handler(ctx);
         self.spawn_log_backup_config_updater(ctx);
         let (this, ctx) = (Arc::clone(self), ctx.clone());
@@ -1154,6 +1170,26 @@ impl super::daemon::Interface for Arc<CheckpointAdvancer> {
 
     fn name(&self) -> String {
         "LogBackup::Advancer".to_owned()
+    }
+}
+
+/// Scope guard mirroring Go `CheckpointAdvancer.recordTimeCost`.
+struct RecordTimeCost {
+    label: &'static str,
+    start: Instant,
+}
+
+impl RecordTimeCost {
+    fn new(label: &'static str) -> Self {
+        Self { label, start: Instant::now() }
+    }
+}
+
+impl Drop for RecordTimeCost {
+    fn drop(&mut self) {
+        tidb_metrics::log_backup::ADVANCER_TICK_DURATION
+            .with_label_values(&[self.label])
+            .observe(self.start.elapsed().as_secs_f64());
     }
 }
 

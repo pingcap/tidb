@@ -102,6 +102,13 @@ impl Sub<Instant> for Instant {
     }
 }
 
+/// Non-zero epoch bias (10 years in nanoseconds) added to [`nanotime`] so
+/// `Instant::now() - duration` never underflows during early process or VM
+/// startup (off aarch64 `Instant::elapsed` starts at 0, and freshly booted
+/// aarch64 VMs can have small `CNTVCT_EL0`), while preserving >280 years of
+/// signed `i64` and >570 years of `u64` headroom.
+const NANOTIME_EPOCH_BIAS: u64 = 10 * 365 * 86_400 * 1_000_000_000;
+
 /// Go `nanotime`: monotonic nanoseconds. On aarch64 the generic timer's
 /// virtual counter, scaled by its frequency; elsewhere std's clock.
 #[cfg(target_arch = "aarch64")]
@@ -118,14 +125,18 @@ pub fn nanotime() -> u64 {
     let ticks: u64;
     // SAFETY: CNTVCT_EL0 is readable at EL0 (macOS and Linux enable it).
     unsafe { std::arch::asm!("mrs {}, cntvct_el0", out(reg) ticks, options(nomem, nostack)) };
-    u64::try_from((u128::from(ticks) * scale) >> 32).unwrap_or(u64::MAX)
+    NANOTIME_EPOCH_BIAS
+        .saturating_add(u64::try_from((u128::from(ticks) * scale) >> 32).unwrap_or(u64::MAX))
 }
 
 /// Go `nanotime` (std's clock off aarch64).
 #[cfg(not(target_arch = "aarch64"))]
 pub fn nanotime() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    u64::try_from(START.get_or_init(std::time::Instant::now).elapsed().as_nanos()).unwrap_or(u64::MAX)
+    NANOTIME_EPOCH_BIAS.saturating_add(
+        u64::try_from(START.get_or_init(std::time::Instant::now).elapsed().as_nanos())
+            .unwrap_or(u64::MAX),
+    )
 }
 
 #[cfg(test)]
@@ -146,5 +157,18 @@ mod tests {
         assert!(later >= Instant::now() - Duration::from_secs(1));
         assert_eq!(later - (later + Duration::from_millis(5)), Duration::ZERO);
         assert_eq!((later + Duration::from_millis(5)) - later, Duration::from_millis(5));
+    }
+
+    #[test]
+    fn subtracting_duration_near_startup_never_underflows() {
+        // Go's monotonic clock is signed, so `now - d` is always earlier;
+        // an unbiased counter starts at 0 (off aarch64, at process start;
+        // on aarch64, at boot) and `now - d` panicked for any `d` longer than
+        // that. Five years outlasts every uptime the clock starts from.
+        let five_years = Duration::from_secs(5 * 365 * 86_400);
+        let now = Instant::now();
+        let earlier = now - five_years;
+        assert!(earlier < now);
+        assert_eq!(now - earlier, five_years);
     }
 }

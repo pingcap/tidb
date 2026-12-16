@@ -680,17 +680,17 @@ impl<'sql> Parser<'sql> {
     }
 
     /// Parses an optional `ON expr` or `USING (col, ...)` join condition.
-    fn parse_join_cond(&mut self) -> PResult<(Option<Expr>, Vec<String>)> {
+    fn parse_join_cond(&mut self) -> PResult<(Option<Expr>, Vec<Vec<String>>)> {
         if self.is_kw("ON") {
             self.advance();
             Ok((Some(self.parse_expr(prec::NONE)?), Vec::new()))
         } else if self.is_kw("USING") {
             self.advance();
             self.expect_op("(")?;
-            let mut names = vec![self.parse_name()?];
+            let mut names = vec![self.parse_name_path()?];
             while self.is_op(",") {
                 self.advance();
-                names.push(self.parse_name()?);
+                names.push(self.parse_name_path()?);
             }
             self.expect_op(")")?;
             Ok((None, names))

@@ -1117,7 +1117,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     fn latest_index_schema_snapshot(
         &self,
     ) -> Option<Arc<tidb_infoschema::table_source::LatestIndexSchema>> {
-        let mut schema = self.domain_info_schema().lock().ok()?.latest_index_schema();
+        let mut schema = self.domain_latest_index_schema()?;
         for (_, _, table) in self.local_temporary_tables_ref() {
             Arc::make_mut(&mut schema).table_indexes.insert(
                 table.table_id(),
@@ -1165,10 +1165,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         let read_staleness = self.session_vars().read_staleness() != 0;
         let index_lookup_push_down_session =
             tidb_sessionctx::IndexLookupPushDownSession {
-                repeatable_read: self
-                    .session_vars()
-                    .system_value("transaction_isolation")
-                    .is_ok_and(|value| value.eq_ignore_ascii_case("REPEATABLE-READ")),
+                repeatable_read: self.is_isolation("REPEATABLE-READ"),
                 // The statement's `GetReplicaRead` replaces this per statement.
                 leader_read: self.session_vars().replica_read() == crate::ReplicaReadType::Leader,
                 staleness: read_staleness,
@@ -2623,8 +2620,27 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     }
     /// Go `SessionVars.ResourceGroupName`.
     fn active_resource_group(&self) -> &str;
+    /// Go `SessionVars.IsIsolation`: the open transaction's level, else a
+    /// waiting `SET TRANSACTION ISOLATION LEVEL` level, else
+    /// `transaction_isolation`.
+    fn is_isolation(&self, isolation: &str) -> bool {
+        let vars = self.session_vars();
+        match vars.txn_isolation_level_one_shot_in_use() {
+            Some(level) => level.eq_ignore_ascii_case(isolation),
+            None => vars
+                .system_value("transaction_isolation")
+                .is_ok_and(|level| level.eq_ignore_ascii_case(isolation)),
+        }
+    }
     /// Go `domain.GetDomain(ctx).InfoSchema()`: the domain's latest image.
     fn domain_info_schema(&self) -> std::sync::Arc<tidb_goruntime::sync::Mutex<crate::SessionExtendedInfoSchema>>;
+    /// The index view of [`Self::domain_info_schema`], read without copying
+    /// the image: every planned statement takes it.
+    fn domain_latest_index_schema(
+        &self,
+    ) -> Option<Arc<tidb_infoschema::table_source::LatestIndexSchema>> {
+        Some(self.domain_info_schema().lock().ok()?.latest_index_schema())
+    }
     /// Go `tikv.Storage`'s region cache and PD client.
     fn region_store(&self) -> std::sync::Arc<dyn tidb_kv::region_map::RegionStore>;
     /// The server's published pushdown and optimizer-rule blacklists.

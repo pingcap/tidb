@@ -305,8 +305,10 @@ pub struct Join {
     pub straight: bool,
     /// The `ON` condition, if any.
     pub on: Option<Expr>,
-    /// The `USING (...)` column names, if any.
-    pub using: Vec<String>,
+    /// The `USING (...)` column names, if any. Each entry preserves any
+    /// optional qualifier (`col`, `t.col`, `db.t.col`), matching Go's
+    /// `Join.Using []*ColumnName`.
+    pub using: Vec<Vec<String>>,
     /// Whether this is a `NATURAL JOIN` (implicitly joining on every
     /// column name common to both sides) — `on`/`using` are always empty
     /// when this is `true` (real MySQL/TiDB rejects combining `NATURAL`
@@ -399,7 +401,7 @@ impl Join {
                 if i > 0 {
                     out.push(',');
                 }
-                out.push_str(&back_quote(name));
+                crate::util::push_name_path(out, name);
             }
             out.push(')');
         }

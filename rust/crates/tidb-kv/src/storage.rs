@@ -362,6 +362,19 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
         self.delete(key)
     }
 
+    /// Deletes a key with transaction flags (such as `FlagsOp::SetNeedLocked`
+    /// for unique secondary index entries, Go `pkg/table/tables/index.go:621`)
+    /// and the table/index owner's existence assertion.
+    fn delete_with_flags(
+        &mut self,
+        key: Key,
+        flags: &[crate::FlagsOp],
+        assertion: crate::AssertionOp,
+    ) -> Result<(), StorageError> {
+        let _ = flags;
+        self.delete_with_assertion(key, assertion)
+    }
+
     /// Iterates `[start, upper_bound)` in key order, Go `kv.Retriever.Iter`.
     /// `None` is Go's `nil` unbounded end.
     fn iter(

@@ -1519,6 +1519,12 @@ pub trait KvClient {
     /// so implementations must make subsequent use fail deterministically.
     fn close(&self) {}
 
+    /// Whether this concrete pool (or its shared parent pool) has been closed,
+    /// so a cached lookup must recycle it rather than hand it out.
+    fn is_closed(&self) -> bool {
+        false
+    }
+
     /// client-go `connPool.isIdle`: whether the pool retired itself after its
     /// batch loop idled, so a cached lookup must recycle it rather than use
     /// it. Clients without a batch loop are never idle.
@@ -1576,9 +1582,23 @@ struct ConnectionInfo {
     address: String,
     version: u64,
     closed: Arc<AtomicBool>,
+    /// Shared parent pool's closed flag for homed pools: invalidating the
+    /// parent closes every homed pool derived from it, while retiring an idle
+    /// homed pool sets only its own `closed` and `idle` flags.
+    parent_closed: Option<Arc<AtomicBool>>,
     /// client-go `connPool.isIdle`: the batch loop found no request for its
     /// idle timeout and retired the pool; the next lookup recycles it.
     idle: AtomicBool,
+}
+
+impl ConnectionInfo {
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+            || self
+                .parent_closed
+                .as_ref()
+                .is_some_and(|parent| parent.load(Ordering::Acquire))
+    }
 }
 
 fn resolve_lock_collapse_request(
@@ -2154,7 +2174,7 @@ impl KvRpcClient {
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
         if let Some(connection) = self.connection.load().as_deref() {
-            if connection.closed.load(Ordering::Acquire) {
+            if connection.is_closed() {
                 return Err(self.wrap_connection_error(crate::Error::GrpcAPI(
                     tonic::Status::unavailable("TiKV connection pool is closed"),
                 )));
@@ -2366,12 +2386,20 @@ impl KvClient for KvRpcClient {
             address,
             version,
             closed: Arc::new(AtomicBool::new(false)),
+            parent_closed: None,
             idle: AtomicBool::new(false),
         })));
         for index in 0..self.rpc_clients.len() {
             self.set_connection_state(index, GrpcConnectionState::Idle);
         }
         self
+    }
+
+    fn is_closed(&self) -> bool {
+        self.connection
+            .load()
+            .as_deref()
+            .is_some_and(ConnectionInfo::is_closed)
     }
 
     fn is_idle(&self) -> bool {

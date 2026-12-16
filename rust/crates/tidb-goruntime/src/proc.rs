@@ -1117,6 +1117,12 @@ struct WorkerThread {
     parking: Arc<Parking>,
 }
 
+/// Non-zero epoch bias (10 years in nanoseconds) added to [`nanotime`] so
+/// `Instant::now() - duration` never underflows during early process or VM
+/// startup (off aarch64 `Instant::elapsed` starts at 0, and freshly booted
+/// aarch64 VMs can have small `CNTVCT_EL0`), and `nanotime()` never returns 0.
+const NANOTIME_EPOCH_BIAS: u64 = 10 * 365 * 86_400 * 1_000_000_000;
+
 /// Go `nanotime`: a monotonic clock in nanoseconds, cheap enough to read on
 /// every goroutine resume. On aarch64 it reads the generic timer's virtual
 /// counter directly (~1 ns): `Instant::now` on macOS goes through
@@ -1137,14 +1143,18 @@ pub fn nanotime() -> u64 {
     let ticks: u64;
     // SAFETY: CNTVCT_EL0 is readable at EL0 (macOS and Linux enable it).
     unsafe { std::arch::asm!("mrs {}, cntvct_el0", out(reg) ticks, options(nomem, nostack)) };
-    u64::try_from((u128::from(ticks) * scale) >> 32).unwrap_or(u64::MAX)
+    NANOTIME_EPOCH_BIAS
+        .saturating_add(u64::try_from((u128::from(ticks) * scale) >> 32).unwrap_or(u64::MAX))
 }
 
 /// Go `nanotime` ([`std::time::Instant`]-based off aarch64).
 #[cfg(not(target_arch = "aarch64"))]
 pub fn nanotime() -> u64 {
     static START: OnceLock<std::time::Instant> = OnceLock::new();
-    u64::try_from(START.get_or_init(std::time::Instant::now).elapsed().as_nanos()).unwrap_or(u64::MAX)
+    NANOTIME_EPOCH_BIAS.saturating_add(
+        u64::try_from(START.get_or_init(std::time::Instant::now).elapsed().as_nanos())
+            .unwrap_or(u64::MAX),
+    )
 }
 
 /// Milliseconds since the workers started.

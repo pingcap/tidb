@@ -3808,7 +3808,10 @@ fn should_build_clustered_index(
         Some(PrimaryKeyStorage::Unknown(_)) => false,
         None => match mode {
             ClusteredIndexDefMode::ON => true,
-            ClusteredIndexDefMode::INT_ONLY => single_int_primary_key,
+            ClusteredIndexDefMode::INT_ONLY => {
+                !tidb_config::config_tree::config::get_global_config().alter_primary_key
+                    && single_int_primary_key
+            }
             _ => false,
         },
     }
@@ -4357,5 +4360,32 @@ mod full_text_tests {
         desc.desc = true;
         assert!(refusal(&[desc], "").contains("fulltext index does not support DESC order"));
         tidb_config_deploymode::set(previous).unwrap();
+    }
+
+    #[test]
+    fn should_build_clustered_index_respects_alter_primary_key() {
+        let previous = tidb_config::config_tree::config::get_global_config();
+        let mut enabled = (*previous).clone();
+        enabled.alter_primary_key = true;
+        tidb_config::config_tree::config::store_global_config(enabled);
+        assert!(!should_build_clustered_index(
+            ClusteredIndexDefMode::INT_ONLY,
+            None,
+            true,
+        ));
+        assert!(should_build_clustered_index(
+            ClusteredIndexDefMode::INT_ONLY,
+            Some(PrimaryKeyStorage::Clustered),
+            true,
+        ));
+        let mut disabled = (*previous).clone();
+        disabled.alter_primary_key = false;
+        tidb_config::config_tree::config::store_global_config(disabled);
+        assert!(should_build_clustered_index(
+            ClusteredIndexDefMode::INT_ONLY,
+            None,
+            true,
+        ));
+        tidb_config::config_tree::config::store_global_config((*previous).clone());
     }
 }

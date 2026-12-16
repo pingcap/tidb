@@ -601,7 +601,12 @@ pub fn run_load_data(
         ignore: prepared.on_duplicate == LoadDataOnDuplicate::Ignore,
         table: vec![prepared.database.clone(), prepared.table.clone()],
         partitions: Vec::new(),
-        columns: prepared.insert_columns.clone(),
+        columns: prepared
+            .insert_columns
+            .iter()
+            .cloned()
+            .map(|column| vec![column])
+            .collect(),
         columns_specified: true,
         set_columns: Vec::new(),
         rows: Vec::new(),

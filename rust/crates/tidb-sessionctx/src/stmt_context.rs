@@ -6438,9 +6438,21 @@ impl StmtContext {
         } else {
             &tidb_util::misc::NoSequences
         };
-        lookup
+        let sequence = lookup
             .get_sequence_by_name(&database, &name)
-            .map_err(sequence_error)
+            .map_err(sequence_error)?;
+        // Go `preprocess.go:handleTableName`: resolving a sequence function
+        // (`nextval`/`lastval`/`setval`) registers the sequence's table ID in
+        // `RelatedTableIDs` and the transaction's MDL table set so concurrent
+        // `DROP SEQUENCE` / `ALTER SEQUENCE` waits for the active transaction.
+        let table_id = sequence.get_sequence_id();
+        if let Some(recorder) = self.mdl_related_table() {
+            recorder(table_id);
+        }
+        if let Some(recorder) = self.related_table_ids() {
+            recorder(table_id);
+        }
+        Ok(sequence)
     }
 
     /// See [`StmtContext::with_cte_max_recursion_depth`].

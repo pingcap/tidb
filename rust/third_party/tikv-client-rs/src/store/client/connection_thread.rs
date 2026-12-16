@@ -115,12 +115,17 @@ fn homed() -> &'static arc_swap::ArcSwap<Homed> {
 }
 
 /// client-go `connArray` lookup: the live pool of `identity`'s address; a
-/// pool its batch loop retired as idle is recycled by the next dial.
+/// pool its batch loop retired as idle (or closed) is recycled by the next dial.
 fn homed_client(identity: &Arc<ConnectionInfo>, home: usize) -> Option<Arc<KvRpcClient>> {
     homed()
         .load()
         .iter()
-        .find(|(owner, k, client)| Arc::ptr_eq(owner, identity) && *k == home && !client.is_idle())
+        .find(|(owner, k, client)| {
+            Arc::ptr_eq(owner, identity)
+                && *k == home
+                && !client.is_idle()
+                && !client.is_closed()
+        })
         .map(|(_, _, client)| Arc::clone(client))
 }
 
@@ -149,6 +154,9 @@ pub(super) fn dispatch_connection_read<'a>(
     }
     let connector = shared.read_connector.as_deref()?;
     let identity = shared.connection.load_full()?;
+    if identity.is_closed() {
+        return None;
+    }
     let timeout = timeout.unwrap_or(shared.timeout);
     // `dispatch_uncollapsed()` runs outside `on_runtime(&reactor, ...)`: its
     // per-RPC `timeout_at` timer stays on the caller's runtime wheel.
@@ -198,12 +206,14 @@ async fn dial(
     .map_err(|error| shared.wrap_connection_error(error))?;
     client.event_listener = Arc::clone(&shared.event_listener);
     client.store_metrics = Arc::clone(&shared.store_metrics);
-    // A shared pool's invalidation applies to its homed pool too. An idle
-    // homed batch loop must only retire the homed pool itself.
+    // A shared pool's invalidation applies to its homed pool too via
+    // `parent_closed`. An idle homed batch loop closing itself only sets its
+    // own `closed` and `idle` flags and never poisons `identity.closed`.
     client.connection.store(Some(Arc::new(ConnectionInfo {
         address: identity.address.clone(),
         version: identity.version,
-        closed: Arc::clone(&identity.closed),
+        closed: Arc::new(AtomicBool::new(false)),
+        parent_closed: Some(Arc::clone(&identity.closed)),
         idle: AtomicBool::new(false),
     })));
     let client = Arc::new(
@@ -213,7 +223,12 @@ async fn dial(
     homed().rcu(|current| {
         winner = current
             .iter()
-            .find(|(owner, k, existing)| Arc::ptr_eq(owner, identity) && *k == home && !existing.is_idle())
+            .find(|(owner, k, existing)| {
+                Arc::ptr_eq(owner, identity)
+                    && *k == home
+                    && !existing.is_idle()
+                    && !existing.is_closed()
+            })
             .map(|(_, _, existing)| Arc::clone(existing));
         if winner.is_some() {
             return Arc::clone(current);
@@ -221,7 +236,7 @@ async fn dial(
         let mut next: Homed = current
             .iter()
             .filter(|(owner, _, existing)| {
-                !owner.closed.load(Ordering::Acquire) && !existing.is_idle()
+                !owner.is_closed() && !existing.is_idle() && !existing.is_closed()
             })
             .cloned()
             .collect();
@@ -441,5 +456,67 @@ mod tests {
         assert_eq!(run.pools, 2);
         assert_eq!(run.homed_on, [run.first, run.second]);
         assert_eq!(run.receivers, [run.first, run.first, run.second, run.second]);
+    }
+
+    /// Retiring an idle homed pool closes only that homed pool and must never
+    /// poison its shared parent pool's `closed` flag; closing the parent pool
+    /// still invalidates every homed pool derived from it.
+    #[test]
+    fn idle_homed_pool_close_does_not_poison_shared_parent_pool() {
+        let shared = Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (mut server, _) = shared
+            .block_on(crate::store::mockserver::start_mock_tikv_service())
+            .unwrap();
+        let addr = server.addr().unwrap().to_string();
+        let connector = TikvConnect::new(Arc::default(), Duration::from_secs(5), 1024 * 1024);
+        let parent = shared
+            .block_on(crate::store::KvConnect::connect(&connector, &addr))
+            .unwrap()
+            .with_connection_info(addr.clone(), 1);
+        let identity = parent.connection.load_full().unwrap();
+
+        with_reactor(|runtime| {
+            runtime.block_on(async {
+                let homed_a = dial(&parent, &connector, &identity, 101, Duration::from_secs(5))
+                    .await
+                    .unwrap();
+                let homed_b = dial(&parent, &connector, &identity, 102, Duration::from_secs(5))
+                    .await
+                    .unwrap();
+
+                // Simulate homed_a's batch loop hitting BATCH_IDLE_TIMEOUT.
+                homed_a.mark_idle();
+                KvClient::close(&*homed_a);
+
+                assert!(homed_a.is_idle());
+                assert!(homed_a.is_closed());
+                assert!(
+                    !parent.is_closed(),
+                    "closing an idle homed pool must not close its shared parent pool"
+                );
+                assert!(
+                    !parent.is_idle(),
+                    "idling a homed pool must not mark its shared parent pool idle"
+                );
+                assert!(
+                    !homed_b.is_closed(),
+                    "closing one homed pool must not close sibling homed pools"
+                );
+                assert!(homed_client(&identity, 101).is_none());
+                assert!(homed_client(&identity, 102).is_some());
+
+                // Closing the shared parent pool must propagate to surviving homed pools.
+                KvClient::close(&parent);
+                assert!(parent.is_closed());
+                assert!(homed_b.is_closed());
+                assert!(homed_client(&identity, 102).is_none());
+            });
+        });
+
+        shared.block_on(server.stop()).unwrap();
     }
 }

@@ -60,8 +60,29 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
     }
 
 
+    /// Go `session.GetDomainInfoSchema`: the domain's latest image, not the
+    /// one the transaction pinned. A session given no latest-schema source
+    /// has only its own catalog.
     fn domain_info_schema(&self) -> std::sync::Arc<tidb_goruntime::sync::Mutex<SessionExtendedInfoSchema>> {
+        if let Some(source) = &self.latest_info_schema {
+            return std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(
+                (*source.latest()).clone(),
+            ));
+        }
         std::sync::Arc::clone(self.catalog.inner())
+    }
+
+    fn is_isolation(&self, isolation: &str) -> bool {
+        Session::is_isolation(self, isolation)
+    }
+
+    fn domain_latest_index_schema(
+        &self,
+    ) -> Option<std::sync::Arc<tidb_infoschema::table_source::LatestIndexSchema>> {
+        match &self.latest_info_schema {
+            Some(source) => Some(source.latest().latest_index_schema()),
+            None => Some(self.catalog.inner().lock().ok()?.latest_index_schema()),
+        }
     }
 
 

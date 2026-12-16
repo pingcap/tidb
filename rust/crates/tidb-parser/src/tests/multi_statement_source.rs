@@ -152,6 +152,7 @@ fn is_sole_statement_agrees_with_the_multi_statement_parse() {
         // same answer the sole-statement fast path gives.
         "SELECT 1 # trailing;\nSELECT 2",
         "SELECT '--not-a-comment'",
+        "SELECT 1 --",
         "BEGIN",
         "COMMIT",
     ];
@@ -170,6 +171,9 @@ fn is_sole_statement_agrees_with_the_multi_statement_parse() {
         "",
         "   ",
         "/* only a comment */",
+        "--",
+        "-- ",
+        "-- comment only",
         ";",
         " ;; ",
         "SELECT 1; SELECT 2",

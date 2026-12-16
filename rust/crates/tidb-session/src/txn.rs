@@ -402,17 +402,25 @@ impl Session {
     }
 
     pub(crate) fn read_committed_locking(&self) -> bool {
-        self.txn_ctx.as_ref().map_or_else(
-            || match self.vars.txn_isolation_level_one_shot_in_use() {
-                // Go `IsIsolation` adopts a waiting `SET TRANSACTION` level.
-                Some(level) => level.eq_ignore_ascii_case("READ-COMMITTED"),
-                None => self
-                    .vars
-                    .system_value("transaction_isolation")
-                    .is_ok_and(|value| value.eq_ignore_ascii_case("READ-COMMITTED")),
-            },
-            |txn| txn.isolation.eq_ignore_ascii_case("READ-COMMITTED"),
-        )
+        self.is_isolation("READ-COMMITTED")
+    }
+
+    /// Go `SessionVars.IsIsolation`: the open transaction's level
+    /// (`TxnCtx.Isolation`), else a waiting `SET TRANSACTION` level, else
+    /// `transaction_isolation`.
+    pub(crate) fn is_isolation(&self, isolation: &str) -> bool {
+        // Go: `if s.TxnCtx.Isolation != ""`; a transaction that never set
+        // its level (a stale read's) falls through like no transaction.
+        if let Some(txn) = self.txn_ctx.as_ref().filter(|txn| !txn.isolation.is_empty()) {
+            return txn.isolation.eq_ignore_ascii_case(isolation);
+        }
+        match self.vars.txn_isolation_level_one_shot_in_use() {
+            Some(level) => level.eq_ignore_ascii_case(isolation),
+            None => self
+                .vars
+                .system_value("transaction_isolation")
+                .is_ok_and(|value| value.eq_ignore_ascii_case(isolation)),
+        }
     }
 
     /// The transaction mode a statement will use, including autocommit.

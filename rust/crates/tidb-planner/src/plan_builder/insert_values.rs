@@ -423,7 +423,11 @@ pub fn resolve_insert_target(
             .map(|path| path.last().cloned().unwrap_or_default())
             .collect()
     } else {
-        insert.columns.clone()
+        insert
+            .columns
+            .iter()
+            .map(|path| path.last().cloned().unwrap_or_default())
+            .collect()
     };
     let names_a_column = insert.set_syntax || insert.columns_specified;
     let heap = !table.pk_is_handle() && !table.is_common_handle();

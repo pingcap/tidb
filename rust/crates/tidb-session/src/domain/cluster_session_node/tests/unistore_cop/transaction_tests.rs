@@ -5888,3 +5888,64 @@ fn an_autocommit_point_read_commits_nothing_as_go_does() {
     assert_eq!(displayed(rows(&mut session, "SELECT v FROM test.pk_read WHERE id = 1")), [["10"]]);
     assert!(session.node_conn().execute_write("INSERT INTO test.pk_read VALUES (2, 20)").is_err(), "a write commits through the failpoint");
 }
+
+/// Go `index.Delete`: a pessimistic transaction locks the distinct key it
+/// deletes (`DeleteWithFlags(key, kv.SetNeedLocked)`), so a concurrent
+/// insert of the same unique value waits; a non-distinct key is only
+/// deleted.
+#[test]
+fn a_deleted_unique_index_key_is_locked_by_a_pessimistic_transaction() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(941)).unwrap();
+    rows(&mut session, "CREATE DATABASE deleted_unique_lock");
+    rows(&mut session, "USE deleted_unique_lock");
+    rows(&mut session, "CREATE TABLE t (id INT PRIMARY KEY, u INT, v INT, UNIQUE KEY uk (u), KEY k (v))");
+    rows(&mut session, "INSERT INTO t VALUES (1,10,100),(2,20,200)");
+    for sql in ["DELETE FROM t WHERE id=1", "UPDATE t SET u=30, v=300 WHERE id=2"] {
+        session.node_conn().control_transaction("BEGIN PESSIMISTIC").unwrap();
+        let stage = session.node().buffer.checkpoint();
+        session.node_conn().execute_write(sql).unwrap();
+        let locked_indexes: std::collections::BTreeSet<i64> = session
+            .node()
+            .buffer
+            .pessimistic_keys_since(stage)
+            .iter()
+            .filter_map(|key| match tidb_tablecodec::table_key::decode_key_head(logical_rpc_key(key)) {
+                Ok(tidb_tablecodec::table_key::KeyHead::Index { index_id, .. }) => Some(index_id),
+                _ => None,
+            })
+            .collect();
+        // uk is index 1, k index 2.
+        assert_eq!(locked_indexes, [1].into(), "{sql}");
+        session.node().buffer.release(stage);
+        session.node_conn().control_transaction("ROLLBACK").unwrap();
+    }
+}
+
+/// Go `preprocess.handleTableName` takes the metadata lock of a sequence a
+/// sequence function names (`tryLockMDLAndUpdateSchemaIfNecessary`), so a
+/// `DROP SEQUENCE` waits for the transaction that read it.
+#[test]
+fn drop_sequence_waits_for_a_transaction_that_used_it() {
+    let (stack, _users) = cop_backed_stack();
+    let mut reader = stack.factory.open_session(session_context(199)).unwrap();
+    let mut probe = stack.factory.open_session(session_context(200)).unwrap();
+    rows(&mut reader, "create sequence test.s_mdl");
+    rows(&mut reader, "begin");
+    rows(&mut reader, "select nextval(test.s_mdl)");
+    let drop = std::thread::spawn({
+        let factory = Arc::clone(&stack.factory);
+        move || {
+            let mut writer = factory.open_session(session_context(201)).unwrap();
+            rows(&mut writer, "drop sequence test.s_mdl");
+        }
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while displayed(rows(&mut probe, "select count(*) from mysql.tidb_mdl_info")) != [["1"]] {
+        assert!(!drop.is_finished(), "DROP SEQUENCE did not wait for the reader");
+        assert!(std::time::Instant::now() < deadline, "DROP SEQUENCE never waited on the reader");
+        tidb_goruntime::proc::sleep(Duration::from_millis(20));
+    }
+    rows(&mut reader, "commit");
+    drop.join().unwrap();
+}

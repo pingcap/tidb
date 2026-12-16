@@ -1061,18 +1061,31 @@ fn append_index_merge_scan_columns(
             .iter()
             .any(|existing| existing.unique_id == column.unique_id)
     };
-    if ds.pk_is_handle() {
-        if let Some(pk) = ds.handle_cols.first() {
+    // Go reads the handle from the table (`ts.Table`) and its columns from
+    // `ts.TblCols`, never from the data source's pruned handle columns.
+    let table_info = ds.table_info.as_ref().map(|table| table.read());
+    if let Some(table_info) = table_info.as_ref().filter(|table| table.pk_is_handle) {
+        // Go `expression.ColInfo2Col(ts.TblCols, ts.Table.GetPkColInfo())`.
+        let pk_id = table_info.get_pk_col_info().map(|pk| pk.read().id);
+        if let Some(pk) = ds.table_columns.iter().find(|column| Some(column.id) == pk_id) {
             if !contains(&schema, pk) {
                 schema.columns.push(pk.clone());
                 added = true;
             }
         }
-    } else if !ds.common_handle_cols.is_empty() {
-        for column in &ds.common_handle_cols {
-            if !contains(&schema, column) {
-                schema.columns.push(column.clone());
-                added = true;
+    } else if let Some(table_info) = table_info.as_ref().filter(|table| table.is_common_handle) {
+        // Go `ts.TblCols[idxCol.Offset]` over `ts.Table.GetPrimaryKey()`.
+        if let Some(primary) = table_info.get_primary_key() {
+            for index_column in primary.read().columns.iter_deref() {
+                let column = usize::try_from(index_column.read().offset)
+                    .ok()
+                    .and_then(|offset| ds.table_columns.get(offset));
+                if let Some(column) = column {
+                    if !contains(&schema, column) {
+                        schema.columns.push(column.clone());
+                        added = true;
+                    }
+                }
             }
         }
     } else if let Some(handle) = match &*scan {
@@ -1921,5 +1934,50 @@ mod tests {
             vec![1, 2, -1, -3]
         );
         assert_eq!(columns.last().unwrap().unique_id, inherited.unique_id);
+
+        // Regression test: when column pruning drops a PKIsHandle primary key
+        // from `ds.handle_cols`, ordered IndexMerge must still append the PK
+        // column from `ds.table_columns` so `PhysicalIndexMergeReader::resolve_indices`
+        // can bind `handle_cols`.
+        let mut pruned_pk_ds = choices.clone();
+        pruned_pk_ds.set_is_common_handle(false);
+        pruned_pk_ds.set_pk_is_handle(true);
+        pruned_pk_ds.handle_cols.clear();
+        pruned_pk_ds.common_handle_cols.clear();
+        // Keep only non-PK column `b` (index 1) in the pruned schema.
+        let non_pk_col = pruned_pk_ds.table_columns[1].clone();
+        pruned_pk_ds.base.base.set_schema(Some(Schema::new(vec![non_pk_col.clone()])));
+        let pk_col_id = pruned_pk_ds.table_columns[0].id;
+        let pk_unique_id = pruned_pk_ds.table_columns[0].unique_id;
+        if let Some(table) = pruned_pk_ds.table_info.as_mut() {
+            let mut cloned = table.read().clone_like_go();
+            cloned.pk_is_handle = true;
+            cloned.is_common_handle = false;
+            if let Some(col_info) = cloned.columns.iter_deref().find(|c| c.read().id == pk_col_id) {
+                col_info.write().field_type.add_flags(tidb_datatype::FieldTypeFlags::PRI_KEY);
+            }
+            *table = tidb_model::GoShared::new(cloned);
+        }
+        let mut scan_base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
+            &allocator,
+            "TableRowIDScan",
+            0,
+        );
+        scan_base.base.set_schema(Some(Schema::new(vec![non_pk_col])));
+        let mut scan = PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PhysicalTableScan {
+            base: scan_base,
+            table: pruned_pk_ds.table_info.clone(),
+            handle_cols: index_merge_table_scan_handle_cols(&pruned_pk_ds, &ctx),
+            ..Default::default()
+        });
+        assert!(
+            append_index_merge_scan_columns(&pruned_pk_ds, &ctx, Some(&mut scan)),
+            "ordered IndexMerge must append pruned PKIsHandle column"
+        );
+        let appended_schema = scan.schema().expect("table scan schema");
+        assert!(
+            appended_schema.columns.iter().any(|c| c.unique_id == pk_unique_id),
+            "pruned PK column must be present in table scan schema for HandleCols::resolve_indices"
+        );
     }
 }

@@ -45,6 +45,7 @@ use tidb_format_textrow::TYPE_LONGLONG;
 use tidb_server_internal_column::TYPE_LONG_BLOB;
 use tidb_server_internal_column::TYPE_MEDIUM_BLOB;
 use tidb_format_textrow::TYPE_NEW_DECIMAL;
+use tidb_format_textrow::TYPE_NULL;
 use tidb_server_internal_column::TYPE_SET;
 use tidb_format_textrow::TYPE_SHORT;
 use tidb_server_internal_column::TYPE_STRING;
@@ -1059,6 +1060,13 @@ pub const fn is_binary_float_result_type(type_code: u8) -> bool {
     matches!(type_code, TYPE_FLOAT | TYPE_DOUBLE)
 }
 
+/// Whether a result column type is `mysql.TypeNull` (always NULL in every row,
+/// encoded via the binary-row NULL bitmap with zero payload bytes).
+#[must_use]
+pub const fn is_binary_null_result_type(type_code: u8) -> bool {
+    type_code == TYPE_NULL
+}
+
 /// Whether a result column type is `DumpBinaryRow`'s `TypeNewDecimal` case,
 /// dumped as the length-encoded `MyDecimal.String()`.
 #[must_use]
@@ -1088,7 +1096,8 @@ const fn cell_matches_result_type(cell: &BinaryResultCell, type_code: u8) -> boo
 
 fn validate_binary_columns(columns: &[ColumnInfo]) -> Result<(), PreparedStatementError> {
     for (column, metadata) in columns.iter().enumerate() {
-        if !is_binary_integer_result_type(metadata.type_code)
+        if !is_binary_null_result_type(metadata.type_code)
+            && !is_binary_integer_result_type(metadata.type_code)
             && !is_binary_float_result_type(metadata.type_code)
             && !is_binary_decimal_result_type(metadata.type_code)
             && !is_binary_string_result_type(metadata.type_code)
@@ -1420,6 +1429,12 @@ impl BinaryResultSetStream {
                 continue;
             }
             match column.type_code {
+                TYPE_NULL => {
+                    return Err(PreparedStatementError::UnsupportedBinaryResultColumn {
+                        column: index,
+                        type_code: column.type_code,
+                    });
+                }
                 TYPE_TINY => encoded.push(values.get_int64(row_index) as u8),
                 TYPE_SHORT | TYPE_YEAR => {
                     encoded.extend_from_slice(&(values.get_int64(row_index) as u16).to_le_bytes())

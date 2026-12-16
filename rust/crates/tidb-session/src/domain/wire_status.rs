@@ -27,5 +27,9 @@ use crate::Session;
 /// drift from the one the session acts on.
 #[must_use]
 pub fn session_status(session: &Session) -> WireStatus {
-    WireStatus::of_facts(session.is_autocommit(), session.server_status_in_trans())
+    WireStatus::of_session_facts(
+        session.is_autocommit(),
+        session.server_status_in_trans(),
+        session.vars().sql_mode().has_no_backslash_escapes_mode(),
+    )
 }

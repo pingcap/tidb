@@ -537,8 +537,8 @@ impl Visitor for Preprocessor<'_> {
             let columns: Vec<&str> = insert
                 .columns
                 .iter()
-                .map(String::as_str)
-                .chain(insert.set_columns.iter().filter_map(|path| path.last().map(String::as_str)))
+                .chain(insert.set_columns.iter())
+                .filter_map(|path| path.last().map(String::as_str))
                 .collect();
             if let Err(error) = check_commit_ts_write(&columns, &insert.on_duplicate) {
                 self.err = Some(error);

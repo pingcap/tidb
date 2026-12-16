@@ -102,8 +102,10 @@ pub struct InsertStmt {
     /// never implements table partitioning at all, so ANY non-empty
     /// list is always `Unsupported` at execution).
     pub partitions: Vec<String>,
-    /// The optional explicit column list.
-    pub columns: Vec<String>,
+    /// The optional explicit column list. Each entry preserves any optional
+    /// qualifier (`col`, `t.col`, `db.t.col`), matching Go's
+    /// `InsertStmt.Columns []*ColumnName`.
+    pub columns: Vec<Vec<String>>,
     /// Whether a column list was written, including the valid empty `()` form.
     pub columns_specified: bool,
     /// Typed assignment targets for `INSERT ... SET`. Empty for every other
@@ -209,7 +211,7 @@ impl InsertStmt {
                 if i > 0 {
                     out.push(',');
                 }
-                out.push_str(&back_quote(c));
+                push_name_path(out, c);
             }
             out.push(')');
         }

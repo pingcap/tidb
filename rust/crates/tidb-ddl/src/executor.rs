@@ -26,10 +26,15 @@ pub fn create_table<E: ExecutorStore>(
     let (schema, table) = split_name(&statement.name, current_db, "table")
         .map_err(|e| SqlQueryError::from(e.to_mysql_error()))?;
     let tiflash = || ExecutorStore::tiflash_store_count(executor);
+    let on_exist = if statement.if_not_exists {
+        crate::OnExist::Ignore
+    } else {
+        crate::OnExist::Error
+    };
     if let Some(source) = &statement.like_table {
         let (source_schema, source_table) = split_name(source, current_db, "table")
             .map_err(|e| SqlQueryError::from(e.to_mysql_error()))?;
-        return executor.with_meta(context.as_ref(), |snapshot, start_ts, upgrading| {
+        let result = executor.with_meta(context.as_ref(), |snapshot, start_ts, upgrading| {
             crate::cluster_ddl::create_object::create_table_like(
                 snapshot,
                 &schema,
@@ -45,10 +50,15 @@ pub fn create_table<E: ExecutorStore>(
                 upgrading,
             )
         });
+        return ignore_exists(
+            result,
+            on_exist,
+            &tidb_infoschema::infoschema_errors::ERR_TABLE_EXISTS,
+        );
     }
     let build = CreateTableBuild::new(statement, &schema, context)
         .map_err(|e| SqlQueryError::from(e.to_mysql_error()))?;
-    executor.with_meta(context.as_ref(), |snapshot, start_ts, upgrading| {
+    let result = executor.with_meta(context.as_ref(), |snapshot, start_ts, upgrading| {
         crate::cluster_ddl::create_table::create_table_job(
             snapshot,
             &schema,
@@ -60,7 +70,12 @@ pub fn create_table<E: ExecutorStore>(
             start_ts,
             upgrading,
         )
-    })
+    });
+    ignore_exists(
+        result,
+        on_exist,
+        &tidb_infoschema::infoschema_errors::ERR_TABLE_EXISTS,
+    )
 }
 
 /// Go `executor.CreateSequence`.
@@ -77,7 +92,12 @@ pub fn create_sequence<E: ExecutorStore>(
             .map_err(SqlQueryError::from)?;
     let info = crate::cluster_ddl::build_sequence_table_info(&name, sequence, comment);
     let tiflash = || ExecutorStore::tiflash_store_count(executor);
-    executor.with_meta(context.as_ref(), |snapshot, start_ts, upgrading| {
+    let on_exist = if statement.if_not_exists {
+        crate::OnExist::Ignore
+    } else {
+        crate::OnExist::Error
+    };
+    let result = executor.with_meta(context.as_ref(), |snapshot, start_ts, upgrading| {
         crate::cluster_ddl::create_object::create_sequence(
             snapshot,
             &schema,
@@ -88,7 +108,12 @@ pub fn create_sequence<E: ExecutorStore>(
             start_ts,
             upgrading,
         )
-    })
+    });
+    ignore_exists(
+        result,
+        on_exist,
+        &tidb_infoschema::infoschema_errors::ERR_TABLE_EXISTS,
+    )
 }
 
 /// Go `executor.AlterSequence`.
@@ -1133,7 +1158,7 @@ pub fn drop_schema<E: ExecutorStore>(
     if_exists: bool,
     context: &DdlContext,
 ) -> Result<ClusterDdlReport, SqlQueryError> {
-    executor.with_meta(context.as_ref(), |snapshot, start_ts, upgrading| {
+    let result = executor.with_meta(context.as_ref(), |snapshot, start_ts, upgrading| {
         crate::cluster_ddl::drop_object::drop_schema(
             snapshot,
             name,
@@ -1142,7 +1167,22 @@ pub fn drop_schema<E: ExecutorStore>(
             start_ts,
             upgrading,
         )
-    })
+    });
+    match result {
+        Err(error)
+            if if_exists
+                && (error.identity
+                    == Some(tidb_infoschema::infoschema_errors::ERR_DATABASE_DROP_EXISTS.identity())
+                    || error.identity
+                        == Some(tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS.identity())) =>
+        {
+            Ok(ClusterDdlReport::AlreadySatisfied {
+                detail: error.message,
+                warnings: Vec::new(),
+            })
+        }
+        result => result,
+    }
 }
 
 /// Go `executor.RenameTable`, `renameTable`, and `renameTables`.
@@ -1660,7 +1700,7 @@ fn alter_table_allowing<E: ExecutorStore>(
         table_size: &table_size,
     };
     let tiflash = || ExecutorStore::tiflash_store_count(executor);
-    executor.with_meta(context.as_ref(), |snapshot, start_ts, upgrading| {
+    let result = executor.with_meta(context.as_ref(), |snapshot, start_ts, upgrading| {
         let mut has_null = |schema: &str, table: &tidb_model::TableInfo, column_id: i64| {
             executor.has_null_value(schema, table, column_id)
         };
@@ -1676,7 +1716,54 @@ fn alter_table_allowing<E: ExecutorStore>(
             &tiflash,
             &mut has_null,
         )
-    })
+    });
+    ignore_alter_table_race(result, &statement.actions)
+}
+
+/// Go `executor.ChangeColumn` / `ModifyColumn` / `AddTablePartitions` /
+/// `DropTablePartitions`: when a concurrent DDL races ahead after the
+/// submitter's snapshot check, a guarded `IF EXISTS` / `IF NOT EXISTS`
+/// single-action `ALTER TABLE` records the error as a note instead of failing.
+fn ignore_alter_table_race(
+    result: Result<ClusterDdlReport, SqlQueryError>,
+    actions: &[tidb_ast::AlterTableAction],
+) -> Result<ClusterDdlReport, SqlQueryError> {
+    let [action] = actions else {
+        return result;
+    };
+    match action {
+        tidb_ast::AlterTableAction::ChangeColumn {
+            if_exists: true, ..
+        }
+        | tidb_ast::AlterTableAction::ModifyColumn {
+            if_exists: true, ..
+        } => ignore_exists(
+            result,
+            crate::OnExist::Ignore,
+            &tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS,
+        ),
+        tidb_ast::AlterTableAction::Partition(tidb_ast::AlterPartitionAction::Add {
+            if_not_exists: true,
+            ..
+        }) => ignore_exists(
+            result,
+            crate::OnExist::Ignore,
+            &tidb_dbterror::ERR_SAME_NAME_PARTITION,
+        ),
+        tidb_ast::AlterTableAction::Partition(
+            tidb_ast::AlterPartitionAction::Drop {
+                if_exists: true, ..
+            }
+            | tidb_ast::AlterPartitionAction::FirstPartitionLessThan {
+                if_exists: true, ..
+            },
+        ) => ignore_exists(
+            result,
+            crate::OnExist::Ignore,
+            &tidb_dbterror::ERR_DROP_PARTITION_NON_EXISTENT,
+        ),
+        _ => result,
+    }
 }
 
 /// Go `executor.UpdateTableReplicaInfo`.
@@ -2028,5 +2115,214 @@ fn mark_check_schema_read_only(spec: &mut tidb_ddl_jobsubmit::JobSpec, context: 
                 spec.job.check_schema_read_only = false;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod concurrent_if_not_exists_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    struct EmptySnapshot;
+
+    impl tidb_infoschema::cluster_catalog::MetaSnapshot for EmptySnapshot {
+        fn get(
+            &mut self,
+            _: &[u8],
+        ) -> Result<Option<Vec<u8>>, tidb_infoschema::cluster_catalog::ClusterCatalogError> {
+            Ok(None)
+        }
+
+        fn scan_prefix(
+            &mut self,
+            _: &[u8],
+        ) -> Result<
+            tidb_infoschema::cluster_catalog::MetaPairs,
+            tidb_infoschema::cluster_catalog::ClusterCatalogError,
+        > {
+            Ok(Vec::new())
+        }
+    }
+
+    struct StubErrorExecutor {
+        error: SqlQueryError,
+    }
+
+    impl ExecutorStore for StubErrorExecutor {
+        type Snapshot = EmptySnapshot;
+
+        fn with_meta(
+            &self,
+            _context: &dyn DdlSessionContext,
+            _build: impl FnOnce(
+                &mut Self::Snapshot,
+                u64,
+                bool,
+            ) -> Result<Option<AddIndexSubmission>, DdlPlanError>,
+        ) -> Result<ClusterDdlReport, SqlQueryError> {
+            Err(self.error.clone())
+        }
+
+        fn latest_schema(&self) -> Arc<tidb_infoschema::SessionExtendedInfoSchema> {
+            Arc::new(tidb_infoschema::SessionExtendedInfoSchema::init_with_db_infos(
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                0,
+            ))
+        }
+
+        fn store_count(&self) -> usize {
+            1
+        }
+
+        fn tiflash_store_count(&self) -> Result<u64, String> {
+            Ok(0)
+        }
+
+        fn keyspace(&self) -> String {
+            String::new()
+        }
+
+        fn table_size_by_id(&self, _table: &tidb_model::TableInfo) -> i64 {
+            0
+        }
+
+        fn has_null_value(
+            &self,
+            _schema: &str,
+            _table: &tidb_model::TableInfo,
+            _column_id: i64,
+        ) -> Result<bool, DdlPlanError> {
+            Ok(false)
+        }
+
+        fn uuid(&self) -> &str {
+            "test-uuid"
+        }
+    }
+
+    fn test_ddl_context() -> DdlContext {
+        Arc::new(tidb_sessionctx::StmtContext::default())
+    }
+
+    fn parse_create_table(sql: &str) -> tidb_ast::CreateTableStmt {
+        let mut stmts = tidb_parser::parse_multi(sql).expect("parse CREATE TABLE");
+        match stmts.pop().expect("statement") {
+            tidb_ast::Stmt::Ddl(ddl) => match &*ddl {
+                tidb_ast::DdlStmt::CreateTable(stmt) => (**stmt).clone(),
+                other => panic!("expected CreateTable, got {other:?}"),
+            },
+            other => panic!("expected DDL, got {other:?}"),
+        }
+    }
+
+    fn parse_create_sequence(sql: &str) -> tidb_ast::CreateSequenceStmt {
+        let mut stmts = tidb_parser::parse_multi(sql).expect("parse CREATE SEQUENCE");
+        match stmts.pop().expect("statement") {
+            tidb_ast::Stmt::Ddl(ddl) => match &*ddl {
+                tidb_ast::DdlStmt::CreateSequence(stmt) => (**stmt).clone(),
+                other => panic!("expected CreateSequence, got {other:?}"),
+            },
+            other => panic!("expected DDL, got {other:?}"),
+        }
+    }
+
+    fn parse_alter_table(sql: &str) -> tidb_ast::AlterTableStmt {
+        let mut stmts = tidb_parser::parse_multi(sql).expect("parse ALTER TABLE");
+        match stmts.pop().expect("statement") {
+            tidb_ast::Stmt::Ddl(ddl) => match &*ddl {
+                tidb_ast::DdlStmt::AlterTable(stmt) => (**stmt).clone(),
+                other => panic!("expected AlterTable, got {other:?}"),
+            },
+            other => panic!("expected DDL, got {other:?}"),
+        }
+    }
+
+    fn persisted_error(terror: &tidb_terror::TerrorError) -> SqlQueryError {
+        // Round-trip through JSON just like mysql.tidb_ddl_history does across nodes.
+        let json = serde_json::to_string(terror).expect("serialize TerrorError");
+        let decoded: tidb_terror::TerrorError =
+            serde_json::from_str(&json).expect("deserialize TerrorError");
+        SqlQueryError::from(tidb_ddl_build::plan_error::ddl_job_error_to_sql_error(
+            &decoded,
+        ))
+    }
+
+    #[test]
+    fn create_table_if_not_exists_converts_concurrent_table_exists_job_error_to_note() {
+        let exec = StubErrorExecutor {
+            error: persisted_error(
+                &tidb_infoschema::infoschema_errors::ERR_TABLE_EXISTS
+                    .gen_with_stack_by_args(&["txn0".to_owned().into()]),
+            ),
+        };
+        let ctx = test_ddl_context();
+        let stmt = parse_create_table("CREATE TABLE IF NOT EXISTS txn0 (id INT PRIMARY KEY)");
+        let report = create_table(&exec, &stmt, "test", &ctx)
+            .expect("CREATE TABLE IF NOT EXISTS must ignore concurrent ErrTableExists");
+        match report {
+            ClusterDdlReport::AlreadySatisfied { warnings, .. } => {
+                assert_eq!(warnings.len(), 1);
+                assert_eq!(warnings[0].level, tidb_context::WarningLevel::Note.as_str());
+                assert_eq!(warnings[0].code(), tidb_errno::errcode::ErrTableExists);
+            }
+            other => panic!("expected AlreadySatisfied with Note, got {other:?}"),
+        }
+
+        let strict_stmt = parse_create_table("CREATE TABLE txn0 (id INT PRIMARY KEY)");
+        let err = create_table(&exec, &strict_stmt, "test", &ctx)
+            .expect_err("CREATE TABLE without IF NOT EXISTS must still fail");
+        assert_eq!(err.code, tidb_errno::errcode::ErrTableExists);
+    }
+
+    #[test]
+    fn create_table_like_and_sequence_if_not_exists_ignore_concurrent_table_exists() {
+        let exec = StubErrorExecutor {
+            error: persisted_error(
+                &tidb_infoschema::infoschema_errors::ERR_TABLE_EXISTS
+                    .gen_with_stack_by_args(&["t2".to_owned().into()]),
+            ),
+        };
+        let ctx = test_ddl_context();
+        let like_stmt = parse_create_table("CREATE TABLE IF NOT EXISTS t2 LIKE t1");
+        let report = create_table(&exec, &like_stmt, "test", &ctx)
+            .expect("CREATE TABLE IF NOT EXISTS ... LIKE must ignore concurrent ErrTableExists");
+        assert!(matches!(report, ClusterDdlReport::AlreadySatisfied { .. }));
+
+        let seq_stmt = parse_create_sequence("CREATE SEQUENCE IF NOT EXISTS s1");
+        let report = create_sequence(&exec, &seq_stmt, "test", &ctx)
+            .expect("CREATE SEQUENCE IF NOT EXISTS must ignore concurrent ErrTableExists");
+        assert!(matches!(report, ClusterDdlReport::AlreadySatisfied { .. }));
+    }
+
+    #[test]
+    fn drop_schema_and_alter_table_if_exists_ignore_concurrent_races() {
+        let drop_exec = StubErrorExecutor {
+            error: persisted_error(
+                &tidb_infoschema::infoschema_errors::ERR_DATABASE_DROP_EXISTS
+                    .gen_with_stack_by_args(&["d1".to_owned().into()]),
+            ),
+        };
+        let ctx = test_ddl_context();
+        let report = drop_schema(&drop_exec, "d1", true, &ctx)
+            .expect("DROP DATABASE IF EXISTS must ignore concurrent ErrDatabaseDropExists");
+        assert!(matches!(report, ClusterDdlReport::AlreadySatisfied { .. }));
+        let err = drop_schema(&drop_exec, "d1", false, &ctx)
+            .expect_err("DROP DATABASE without IF EXISTS must fail");
+        assert_eq!(err.code, tidb_errno::errcode::ErrDBDropExists);
+
+        let part_exec = StubErrorExecutor {
+            error: persisted_error(
+                &tidb_dbterror::ERR_SAME_NAME_PARTITION
+                    .gen_with_stack_by_args(&["p1".to_owned().into()]),
+            ),
+        };
+        let add_part = parse_alter_table(
+            "ALTER TABLE t ADD PARTITION IF NOT EXISTS (PARTITION p1 VALUES LESS THAN (10))",
+        );
+        let report = alter_table(&part_exec, &add_part, "test", &ctx)
+            .expect("ADD PARTITION IF NOT EXISTS must ignore concurrent ErrSameNamePartition");
+        assert!(matches!(report, ClusterDdlReport::AlreadySatisfied { .. }));
     }
 }

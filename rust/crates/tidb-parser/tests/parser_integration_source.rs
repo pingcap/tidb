@@ -70,6 +70,7 @@ fn test_hand_parser_insert() {
     for sql in [
         "INSERT INTO t VALUES (1, 2, 3)",
         "INSERT INTO t (a, b, c) VALUES (1, 2, 3)",
+        "INSERT INTO t (t.a, db.t.b, `db`.`t`.`c`) VALUES (1, 2, 3)",
         "INSERT INTO t (a, b) VALUES (1, 2), (3, 4)",
         "INSERT INTO t SET a = 1, b = 2",
         "REPLACE INTO t VALUES (1, 2, 3)",

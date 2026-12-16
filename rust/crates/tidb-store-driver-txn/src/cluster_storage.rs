@@ -1818,6 +1818,17 @@ impl TableStorage for ClusterTableStorage {
             .stage_owned_batch([(key, None, false, assertion)])
     }
 
+    fn delete_with_flags(
+        &mut self,
+        key: Key,
+        flags: &[tidb_kv::FlagsOp],
+        assertion: tidb_kv::AssertionOp,
+    ) -> Result<(), StorageError> {
+        self.check_usable()?;
+        let flags = crate::driver::tikv_mem_buffer::to_tikv_flags_ops(flags);
+        self.shared.buffer.set_with_flags(&key, None, &flags, assertion)
+    }
+
     fn iter(
         &mut self,
         start: Option<&Key>,
@@ -2238,6 +2249,40 @@ mod tests {
             &1_i64.to_be_bytes(),
             plain
         ));
+    }
+
+    #[test]
+    fn delete_with_flags_marks_deleted_unique_index_key_need_locked() {
+        use tidb_kv::FlagsOp;
+        let buffer = MutationBuffer::new();
+        let snapshot: Arc<dyn ClusterSnapshot> = Arc::new(SharedMockSnapshot::default());
+        let mut storage = ClusterTableStorage::new(buffer.clone(), snapshot);
+        let uk_key = tidb_tablecodec::table_key::encode_index_seek_key(1, 2, b"unique-val");
+        let non_uk_key = tidb_tablecodec::table_key::encode_index_seek_key(1, 3, b"non-unique-val");
+        let checkpoint = buffer.checkpoint();
+        storage
+            .delete_with_flags(
+                Key::from_bytes(uk_key.clone()),
+                &[FlagsOp::SetNeedLocked],
+                tidb_kv::AssertionOp::AssertExist,
+            )
+            .unwrap();
+        storage
+            .delete_with_flags(
+                Key::from_bytes(non_uk_key.clone()),
+                &[],
+                tidb_kv::AssertionOp::AssertNone,
+            )
+            .unwrap();
+        let to_lock = buffer.pessimistic_keys_since(checkpoint);
+        assert!(
+            to_lock.contains(&uk_key),
+            "deleted distinct unique key with SetNeedLocked must be locked pessimistically"
+        );
+        assert!(
+            !to_lock.contains(&non_uk_key),
+            "deleted non-unique index key without SetNeedLocked must not require pessimistic lock"
+        );
     }
 
     #[test]

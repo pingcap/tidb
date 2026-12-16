@@ -128,12 +128,14 @@ fn locate_list_columns_condition(
                 let Some(range_fallback_handler) = ctx.range_fallback_handler else {
                     return Ok(ListColumnsLocated::Full);
                 };
+                let evaluator = tidb_ranger::points::StatementRangerEvaluator(ctx.eval);
                 let detached =
                     tidb_ranger::detacher::detach_partition_range_with_fallback_handler(
                         std::slice::from_ref(condition),
                         std::slice::from_ref(&columns[column_index]),
                         &[tidb_datatype::UNSPECIFIED_LENGTH],
                         ctx.range_max_size,
+                        &evaluator,
                         range_fallback_handler,
                         ctx.ranger_options,
                     )
@@ -343,12 +345,14 @@ pub fn partition_pruning(
         ));
     }
     let lengths = vec![tidb_datatype::UNSPECIFIED_LENGTH; columns.len()];
+    let evaluator = tidb_ranger::points::StatementRangerEvaluator(ctx.eval);
     let Some(Ok(detached)) = ctx.range_fallback_handler.map(|range_fallback_handler| {
         tidb_ranger::detacher::detach_partition_range_with_fallback_handler(
             &conditions,
             &columns,
             &lengths,
             ctx.range_max_size,
+            &evaluator,
             range_fallback_handler,
             ctx.ranger_options,
         )
