@@ -32,6 +32,9 @@ type columnBuffer struct {
 }
 
 func (buffer *columnBuffer) reset() {
+	// Release flushed payloads while retaining the column buffers for reuse.
+	clear(buffer.byteArrayValues)
+	clear(buffer.fixedLenByteArrayValues)
 	buffer.defLevels = buffer.defLevels[:0]
 	buffer.boolValues = buffer.boolValues[:0]
 	buffer.int32Values = buffer.int32Values[:0]
