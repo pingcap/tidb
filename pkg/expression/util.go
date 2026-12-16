@@ -579,6 +579,67 @@ func ColumnSubstituteAllFromSource(ctx BuildContext, expr Expression, schema *Sc
 	return hasFail, resExpr, buildErr
 }
 
+func hasByteExactEquality(tp *types.FieldType) bool {
+	return tp.EvalType() == types.ETString && (tp.GetCollate() == charset.CollationBin || tp.GetCollate() == charset.CollationUTF8MB40900Bin)
+}
+
+// canPropagateColumn distinguishes comparison equality from equal representation.
+// PAD SPACE and case-insensitive comparisons can equate different bytes, and
+// equal decimals with different scales need not stringify alike.
+func canPropagateColumn(parent *ScalarFunction, col *Column, replacement *types.FieldType) bool {
+	tp := col.RetType
+	switch tp.EvalType() {
+	case types.ETString:
+		if hasByteExactEquality(tp) {
+			return true
+		}
+	case types.ETDecimal:
+		if tp.GetDecimal() == replacement.GetDecimal() {
+			return true
+		}
+	default:
+		return true
+	}
+	switch parent.FuncName.L {
+	case ast.EQ, ast.NullEQ, ast.NE, ast.LT, ast.LE, ast.GT, ast.GE, ast.In:
+		return JoinKeyCollationCompatible(parent, col)
+	case ast.IsNull:
+		return true
+	}
+	return false
+}
+
+// canUseCurrentBinding checks whether the rebuilt function may depend on
+// this execution's value. Forced plan caching can override SetSkipPlanCache.
+func canUseCurrentBinding(ctx BuildContext, c *Constant, reason string) bool {
+	if !MaybeOverOptimized4PlanCache(ctx, c) {
+		return true
+	}
+	ctx.SetSkipPlanCache(reason)
+	return !ctx.IsUseCache()
+}
+
+// constantForSubstitution returns nil when rebuilding the parent with a
+// constant would change its semantics.
+func constantForSubstitution(ctx BuildContext, f *ScalarFunction, i int, c *Constant) *Constant {
+	arg := f.GetArgs()[i]
+	if col, ok := arg.(*Column); ok && !canPropagateColumn(f, col, c.GetType(ctx.GetEvalCtx())) {
+		return nil
+	}
+	switch f.FuncName.L {
+	case ast.Round, ast.Truncate:
+		if i == 1 && f.RetType.EvalType() == types.ETDecimal {
+			return decimalDigitsForPropagation(ctx, f.RetType.GetDecimal(), c)
+		}
+	case ast.EQ, ast.NullEQ, ast.NE, ast.LT, ast.LE, ast.GT, ast.GE:
+		if f.GetArgs()[1-i].GetType(ctx.GetEvalCtx()).GetType() == mysql.TypeYear &&
+			arg.GetType(ctx.GetEvalCtx()).GetType() != mysql.TypeYear {
+			return yearComparisonConstant(ctx, c)
+		}
+	}
+	return c
+}
+
 // columnSubstituteImpl uses the sources of functions when buildErr is not nil.
 func columnSubstituteImpl(ctx BuildContext, expr Expression, schema *Schema, newExprs []Expression, fail1Return bool, buildErr *error) (bool, bool, Expression) {
 	switch v := expr.(type) {
@@ -631,6 +692,9 @@ func columnSubstituteImpl(ctx BuildContext, expr Expression, schema *Schema, new
 				return substituted, hasFail, v
 			}
 			if substituted {
+				if c, ok := newArg.(*Constant); ok && ctx.IsConstantPropagateCheck() && constantForSubstitution(ctx, v, 0, c) == nil {
+					return false, true, v
+				}
 				flag := v.RetType.GetFlag()
 				var e Expression
 				var err error
@@ -665,28 +729,6 @@ func columnSubstituteImpl(ctx BuildContext, expr Expression, schema *Schema, new
 			}
 			return false, false, v
 		}
-		// If the collation of the column is PAD SPACE,
-		// we can't propagate the constant to the length function.
-		// For example, schema = ['name'], newExprs = ['a'], v = length(name).
-		// We can't substitute name with 'a' in length(name) because the collation of name is PAD SPACE.
-		// TODO: We will fix it here temporarily, and redesign the logic if we encounter more similar functions or situations later.
-		// Fixed issue #53730
-		if ctx.IsConstantPropagateCheck() && v.FuncName.L == ast.Length {
-			arg0, isColumn := v.GetArgs()[0].(*Column)
-			if isColumn {
-				id := schema.ColumnIndex(arg0)
-				if id != -1 {
-					_, isConstant := newExprs[id].(*Constant)
-					if isConstant {
-						mappedNewColumnCollate := schema.Columns[id].GetStaticType().GetCollate()
-						if mappedNewColumnCollate == charset.CollationUTF8MB4 ||
-							mappedNewColumnCollate == charset.CollationUTF8 {
-							return false, false, v
-						}
-					}
-				}
-			}
-		}
 		// cowExprRef is a copy-on-write util, args array allocation happens only
 		// when expr in args is changed
 		refExprArr := cowExprRef{v.GetArgs(), nil}
@@ -703,6 +745,13 @@ func columnSubstituteImpl(ctx BuildContext, expr Expression, schema *Schema, new
 			changed, failed, newFuncExpr := columnSubstituteImpl(ctx, arg, schema, newExprs, fail1Return, buildErr)
 			if fail1Return && failed {
 				return changed, failed, v
+			}
+			if c, ok := newFuncExpr.(*Constant); changed && ok && ctx.IsConstantPropagateCheck() {
+				c = constantForSubstitution(ctx, v, idx, c)
+				if c == nil {
+					return false, true, v
+				}
+				newFuncExpr = c
 			}
 			oldChanged := changed
 			if collate.NewCollationEnabled() && changed {
