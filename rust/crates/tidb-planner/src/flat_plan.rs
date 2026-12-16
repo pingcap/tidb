@@ -112,34 +112,29 @@ fn used_stats_suffix_for_scan(
     base: &tidb_planner_core_operator_physicalop::BasePhysicalPlan,
     catalog: &SessionExtendedInfoSchema,
 ) -> Option<String> {
-    if let Some(used_stats) = used_stats.map(|entry| {
-        entry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }) {
-        // Go `FindColumnNameByID` / `FindIndexNameByID`: the lower-cased names.
-        let (column_names, index_names) = catalog
-            .physical_kv_table_by_id(physical_table_id)
-            .map(|table| {
-                (
-                    table
-                        .columns()
-                        .iter()
-                        .map(|column| (column.read().id, column.read().name.lowercase().to_owned()))
-                        .collect(),
-                    table
-                        .indexes()
-                        .iter()
-                        .map(|index| (index.read().id, index.read().name.lowercase().to_owned()))
-                        .collect(),
-                )
+    if let Some(used_stats) = used_stats {
+        // Go `FindColumnNameByID` / `FindIndexNameByID`: the lower-cased
+        // name of each statistic it prints, looked up by id.
+        let table = catalog.physical_kv_table_by_id(physical_table_id);
+        let column_name = |id: i64| {
+            table.as_ref()?.columns().iter().find_map(|column| {
+                let column = column.read();
+                (column.id == id).then(|| std::borrow::Cow::Owned(column.name.lowercase().to_owned()))
             })
-            .unwrap_or_default();
+        };
+        let index_name = |id: i64| {
+            table.as_ref()?.indexes().iter().find_map(|index| {
+                let index = index.read();
+                (index.id == id).then(|| std::borrow::Cow::Owned(index.name.lowercase().to_owned()))
+            })
+        };
         // Go prints the used-stats text alone once a record exists -- nothing
         // when every statistic it used is fully loaded -- and falls back to
         // the plan's pseudo version only without one.
-        let formatted = used_stats.format_for_explain(&column_names, &index_names);
+        let formatted = used_stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .format_for_explain_with(&column_name, &index_name);
         return (!formatted.is_empty()).then_some(formatted);
     }
     scan_uses_pseudo_statistics(base).then(|| "stats:pseudo".to_owned())
@@ -4010,7 +4005,7 @@ mod expression_list_tests {
 
         let column = |name: &str| {
             let mut column = Column::default();
-            column.orig_name = name.to_owned();
+            column.orig_name = name.to_owned().into();
             column
         };
         let value = Expression::Constant(Constant::new(

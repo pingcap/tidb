@@ -1758,7 +1758,7 @@ mod tests {
             Column::new(12, FieldType::new(FieldTypeCode::LongLong)),
         ]);
         schema.columns[0].id = 101;
-        schema.columns[0].orig_name = "test.t1.a".to_owned();
+        schema.columns[0].orig_name = "test.t1.a".into();
         schema.columns[1].index = 5;
         let resolver = SchemaNameResolver::new(&NoResolver, &schema, &names);
         let path = |parts: &[&str]| -> tidb_ast::NamePath {

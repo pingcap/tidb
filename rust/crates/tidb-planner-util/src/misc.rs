@@ -250,8 +250,8 @@ pub fn extract_table_alias(names: &[FieldName]) -> Option<HintedTable> {
         }
     }
     Some(HintedTable {
-        db_name: first.names.database.lower.clone(),
-        table_name: first.names.table.lower.clone(),
+        db_name: first.names.database.lower.to_string(),
+        table_name: first.names.table.lower.to_string(),
         select_offset: 0,
     })
 }

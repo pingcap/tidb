@@ -2603,7 +2603,7 @@ pub(super) fn add_extra_phys_tbl_id_column(
         tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
     );
     column.id = tidb_model::column::EXTRA_PHYS_TBL_ID;
-    column.orig_name = "_tidb_tid".to_owned();
+    column.orig_name = tidb_ast::Name::new_static("_tidb_tid");
     schema.push(column);
     true
 }
@@ -5891,7 +5891,7 @@ fn find_best_task_4_logical_data_source_paths(
                                 ),
                             );
                             extra.id = tidb_planner_core_operator_logicalop::data_source::EXTRA_HANDLE_ID;
-                            extra.orig_name = "_tidb_rowid".to_owned();
+                            extra.orig_name = "_tidb_rowid".into();
                             extra
                         });
                         extra_handle_col = Some(column);

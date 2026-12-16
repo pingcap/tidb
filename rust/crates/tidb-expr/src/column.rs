@@ -59,7 +59,7 @@ pub struct Column {
     pub virtual_expr: Option<Box<Expression>>,
 
     /// Go `OrigName`.
-    pub orig_name: String,
+    pub orig_name: tidb_ast::Name,
 
     /// Go `IsHidden`.
     pub is_hidden: bool,
@@ -852,7 +852,7 @@ mod tests {
         assert!(!col1.equals(&col2));
 
         col2.index = col1.index;
-        col2.orig_name = "a".to_owned();
+        col2.orig_name = "a".into();
         assert_ne!(col1.hash64(), col2.hash64());
         assert!(!col1.equals(&col2));
 

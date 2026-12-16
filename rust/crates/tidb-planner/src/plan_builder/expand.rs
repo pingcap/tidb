@@ -90,14 +90,14 @@ pub fn build_expand_field_name(
     }
     match origin {
         Some(origin) => FieldName::new(FieldNameMetadata {
-            table: IdentifierMetadata::new(format!("ex_{}", origin.names.table.original)),
+            table: IdentifierMetadata::from_original(tidb_ast::format_name!("ex_{}", origin.names.table.original)),
             original_table: origin.names.original_table.clone(),
-            column: IdentifierMetadata::new(format!("ex_{}", origin.names.column.original)),
+            column: IdentifierMetadata::from_original(tidb_ast::format_name!("ex_{}", origin.names.column.original)),
             original_column: origin.names.original_column.clone(),
             database: origin.names.database.clone(),
         }),
         None => FieldName::new(FieldNameMetadata {
-            column: IdentifierMetadata::new(format!("ex_{expr_text}")),
+            column: IdentifierMetadata::from_original(tidb_ast::format_name!("ex_{expr_text}")),
             ..FieldNameMetadata::default()
         }),
     }
@@ -170,7 +170,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 .unwrap_or_else(|| FieldType::new(FieldTypeCode::LongLong));
             let mut column = Column::new(self.column_ids.alloc(), ret_type);
             column.index = proj_columns.len() as i64;
-            distinct_gby_col_names.push(name.names.column.original.clone());
+            distinct_gby_col_names.push(name.names.column.original.to_string());
             distinct_gby_field_names.push(name.clone());
             names.push(name);
             proj_columns.push(column.clone());
@@ -240,7 +240,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let has_duplicate_grouping_set =
             expand.rollup_grouping_sets.len() as i64 != expand.distinct_size;
         let mut gid = Column::new(self.column_ids.alloc(), grouping_id_type());
-        gid.orig_name = "gid".to_owned();
+        gid.orig_name = tidb_ast::Name::new_static("gid");
         gid.index = expand_columns.len() as i64;
         expand_columns.push(gid.clone());
         expand.extra_grouping_col_names.push("gid".to_owned());
@@ -251,7 +251,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mut gpos_column = None;
         if has_duplicate_grouping_set {
             let mut gpos = Column::new(self.column_ids.alloc(), grouping_id_type());
-            gpos.orig_name = "gpos".to_owned();
+            gpos.orig_name = tidb_ast::Name::new_static("gpos");
             gpos.index = expand_columns.len() as i64;
             expand_columns.push(gpos.clone());
             expand.extra_grouping_col_names.push("gpos".to_owned());
@@ -426,7 +426,7 @@ fn substitute_grouping_col(hash: &[u8], block: &BlockExpand) -> Option<Expressio
 /// `buildExpandFieldName` uses to NAME an expression column.
 fn expression_text(expr: &Expression) -> String {
     match expr {
-        Expression::Column(column) if !column.orig_name.is_empty() => column.orig_name.clone(),
+        Expression::Column(column) if !column.orig_name.is_empty() => column.orig_name.to_string(),
         other => format!("{other:?}"),
     }
 }

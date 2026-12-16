@@ -172,7 +172,7 @@ mod tests {
             + ret_type.memory_usage() as i64;
         assert_eq!(plain.memory_usage(), expected);
         let mut named = Column::new(1, long());
-        named.orig_name = "test.t.a".to_owned();
+        named.orig_name = "test.t.a".into();
         assert_eq!(named.memory_usage(), expected + 8);
     }
 

@@ -92,12 +92,12 @@ pub(super) fn check(
         return Err(if ungrouped {
             PlanError::from(
                 tidb_plannererrors::ERR_MIX_OF_GROUP_FUNC_AND_FIELDS
-                    .gen_with_stack_by_args(&[(offset + 1).into(), name.into()]),
+                    .gen_with_stack_by_args(&[(offset + 1).into(), name.as_str().into()]),
             )
         } else {
             PlanError::from(
                 tidb_plannererrors::ERR_FIELD_NOT_IN_GROUP_BY.gen_with_stack_by_args(
-                    &[(offset + 1).into(), "SELECT list".into(), name.into()],
+                    &[(offset + 1).into(), "SELECT list".into(), name.as_str().into()],
                 ),
             )
         });

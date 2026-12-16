@@ -8014,7 +8014,7 @@ fn result_columns(
                 // can leave the physical root without the naming projection.
                 output_names
                     .get(index)
-                    .map(|field| field.names.column.original.clone())
+                    .map(|field| field.names.column.original.to_string())
                     .filter(|name| !name.is_empty())
                     .unwrap_or_else(|| schema_column_name(column, index))
             };
@@ -8072,10 +8072,10 @@ fn physical_result_columns(plan: &PhysicalPlan, schema: &Schema) -> Vec<(String,
                         if field.names.column.lower.is_empty() {
                             schema_column_name(column, index)
                         } else {
-                            field.names.column.lower.clone()
+                            field.names.column.lower.to_string()
                         }
                     } else {
-                        field.names.column.original.clone()
+                        field.names.column.original.to_string()
                     }
                 },
             );

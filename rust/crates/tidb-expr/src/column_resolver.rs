@@ -192,7 +192,7 @@ pub trait ColumnResolver {
     /// crosses a Projection or aggregate boundary; execution still binds by
     /// index and unique id. Resolvers without source-name metadata keep the
     /// empty default.
-    fn orig_name(&self, _path: &[tidb_ast::Name]) -> Option<String> {
+    fn orig_name(&self, _path: &[tidb_ast::Name]) -> Option<tidb_ast::Name> {
         None
     }
 
@@ -399,7 +399,7 @@ impl<T: ColumnResolver + ?Sized> ColumnResolver for &T {
     fn param_value(&self, order: usize) -> Result<Datum, EvalError> {
         (**self).param_value(order)
     }
-    fn orig_name(&self, path: &[tidb_ast::Name]) -> Option<String> {
+    fn orig_name(&self, path: &[tidb_ast::Name]) -> Option<tidb_ast::Name> {
         (**self).orig_name(path)
     }
     fn resolve_constant(&self, path: &[tidb_ast::Name]) -> Option<Expression> {

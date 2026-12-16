@@ -234,7 +234,7 @@ impl MppPartitionColumn {
 
     /// Source-shaped owned memory accounting.
     pub fn memory_usage(&self) -> usize {
-        std::mem::size_of::<Self>() + self.col.orig_name.capacity()
+        std::mem::size_of::<Self>() + self.col.orig_name.len()
     }
 }
 
@@ -384,7 +384,7 @@ impl PartialOrderMatchResult {
             + self
                 .prefix_col
                 .as_ref()
-                .map_or(0, |column| column.orig_name.capacity())
+                .map_or(0, |column| column.orig_name.len())
     }
 }
 
@@ -552,7 +552,7 @@ impl SortItem {
 
     /// Source-shaped owned memory accounting.
     pub fn memory_usage(&self) -> usize {
-        std::mem::size_of::<Self>() + self.col.orig_name.capacity()
+        std::mem::size_of::<Self>() + self.col.orig_name.len()
     }
 
     /// Go `SortItem.Hash64`'s structural identity.
@@ -581,7 +581,7 @@ fn column_string(column: &tidb_expr::column::Column) -> String {
     if column.orig_name.is_empty() {
         format!("Column#{}", column.unique_id)
     } else {
-        column.orig_name.clone()
+        column.orig_name.to_string()
     }
 }
 

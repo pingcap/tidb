@@ -103,11 +103,11 @@ impl AdaptedResultField {
     /// protocol column conversion leaf.
     pub fn as_result_field(&self) -> ResultFieldMetadata {
         ResultFieldMetadata {
-            schema: self.database.original.clone(),
-            table: self.table.original.clone(),
-            org_table: self.original_table.original.clone(),
-            name: self.column_as_name.original.clone(),
-            org_name: self.column_name.original.clone(),
+            schema: self.database.original.to_string(),
+            table: self.table.original.to_string(),
+            org_table: self.original_table.original.to_string(),
+            name: self.column_as_name.original.to_string(),
+            org_name: self.column_name.original.to_string(),
             empty_org_name: self.empty_org_name,
             field_type: self.field_type.clone(),
         }
@@ -174,17 +174,17 @@ pub fn col_names_to_result_field_metadata<'a, 'n>(
             let schema = if name.database.lower.is_empty() && !name.table.lower.is_empty() {
                 default_db.to_owned()
             } else {
-                name.database.original.clone()
+                name.database.original.to_string()
             };
             let (org_name, empty_org_name) = if name.original_column.lower.is_empty() {
-                (name.column.original.clone(), true)
+                (name.column.original.to_string(), true)
             } else {
-                (name.original_column.original.clone(), false)
+                (name.original_column.original.to_string(), false)
             };
             ResultFieldMetadata {
                 schema,
-                table: name.table.original.clone(),
-                org_table: name.original_table.original.clone(),
+                table: name.table.original.to_string(),
+                org_table: name.original_table.original.to_string(),
                 name: display.to_owned(),
                 org_name,
                 empty_org_name,
@@ -196,8 +196,8 @@ pub fn col_names_to_result_field_metadata<'a, 'n>(
 
 fn truncate_alias(identifier: &IdentifierMetadata) -> IdentifierMetadata {
     IdentifierMetadata {
-        original: truncate_alias_part(&identifier.original),
-        lower: truncate_alias_part(&identifier.lower),
+        original: tidb_ast::Name::from(truncate_alias_part(&identifier.original)),
+        lower: tidb_ast::Name::from(truncate_alias_part(&identifier.lower)),
     }
 }
 

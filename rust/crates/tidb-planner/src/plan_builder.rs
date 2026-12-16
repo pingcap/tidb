@@ -833,7 +833,7 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     /// lower case (Go `pruneAndBuildColPositionInfoForDelete` for DELETE; the
     /// `used` set of `buildUpdate` for a multi-table UPDATE): everything
     /// else leaves the read. `None` keeps every column.
-    pub dml_keep: Option<BTreeSet<(String, String)>>,
+    pub dml_keep: Option<BTreeSet<(tidb_ast::Name, tidb_ast::Name)>>,
     /// The table qualifiers (lower-case, `""` for an unqualified one) under
     /// which an UPDATE's SET expressions read `_tidb_commit_ts`: Go
     /// `buildUpdate` keeps such a commit timestamp (`colRef.Has`), every
@@ -2483,7 +2483,14 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
     ) -> Result<Expression, PlanError> {
         // The plan's own names, not a copy: the projection name index covers
         // only the slice it was built over.
-        let schema = plan.schema().cloned().unwrap_or_default();
+        let empty;
+        let schema = match plan.schema() {
+            Some(schema) => schema,
+            None => {
+                empty = Schema::default();
+                &empty
+            }
+        };
         let names = plan.output_names();
         let full = from::find_join_full_schema(plan);
         let (full_schema, full_names) = full
@@ -2494,7 +2501,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             .replace(matches!(plan, LogicalPlan::UnionAll(_)));
         let rewritten = self.rewrite_scalar_with_scope(
             expr,
-            &schema,
+            schema,
             names,
             full_schema,
             full_names,
@@ -3980,27 +3987,43 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let handle_cols: Vec<Column>;
         let handle_is_int: bool;
 
+        // The qualifiers every column's `FieldName` shares, built once: Go
+        // copies the same `CIStr` headers into each name.
+        let table_name = table.table_name();
+        let database_ident = IdentifierMetadata::new(&db_name);
+        let original_table_ident = IdentifierMetadata::new(&table_name);
+        let visible_table_ident = IdentifierMetadata::new(&visible_table);
         for source_column in table.columns.iter() {
-            let name = self.table_field_name(
-                &db_name,
-                &table.table_name(),
-                &visible_table,
-                source_column.read().name.original(),
-                source_column.read().state != tidb_model::SchemaState::PUBLIC,
-                source_column.read().hidden,
+            let info = source_column.read();
+            // Go `ColName: col.Name, OrigColName: col.Name`: the model's own
+            // `CIStr`, shared rather than lowered again.
+            let column_ident = IdentifierMetadata::from_names(
+                info.name.original_name(),
+                info.name.lowercase_name().clone(),
             );
-            let mut column = Column::new(self.column_ids.alloc(), source_column.read().field_type.clone());
-            column.id = source_column.read().id;
+            let name = FieldName {
+                names: FieldNameMetadata {
+                    database: database_ident.clone(),
+                    table: visible_table_ident.clone(),
+                    original_table: original_table_ident.clone(),
+                    column: column_ident.clone(),
+                    original_column: column_ident,
+                },
+                hidden: info.hidden,
+                not_explicit_usable: info.state != tidb_model::SchemaState::PUBLIC,
+                redundant: false,
+            };
+            let mut column = Column::new(self.column_ids.alloc(), info.field_type.clone());
+            column.id = info.id;
             // Go `buildDataSource` sets `Column.OrigName` from the PRE-alias
             // `FieldName` (`logical_plan_builder.go:5259`) and
             // `buildResultSetNode` renames only the OUTPUT `FieldName` to the
             // table alias (`:518-522`). A base-table column therefore keeps
             // `db.table.column` with the ORIGINAL table name, which is what
             // expression text and explain render.
-            let mut original_name = name.clone();
-            original_name.names.table = original_name.names.original_table.clone();
-            column.orig_name = original_name.display_name();
-            column.is_hidden = source_column.read().hidden;
+            column.orig_name = name.original_display_name();
+            column.is_hidden = info.hidden;
+            drop(info);
             // Go `ds.Columns = append(ds.Columns, col.ToInfo())`.
             columns.push(source_column.info.clone());
             schema_columns.push(column);
@@ -4058,7 +4081,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             extra.id = EXTRA_HANDLE_ID;
             let name = self.table_field_name(
                 &db_name,
-                &table.table_name(),
+                &table_name,
                 &visible_table,
                 EXTRA_HANDLE_NAME,
                 false,
@@ -4066,9 +4089,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             );
             // Go `NewExtraHandleSchemaCol`: `OrigName` is `db.table.col` with
             // the ORIGINAL table name, as for every other base-table column.
-            let mut original_name = name.clone();
-            original_name.names.table = original_name.names.original_table.clone();
-            extra.orig_name = original_name.display_name();
+            extra.orig_name = name.original_display_name();
             // Go's `types.FieldName` for the extra handle names no
             // `OrigTblName`.
             let mut name = name;
@@ -4099,16 +4120,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             commit_ts.id = EXTRA_COMMIT_TS_ID;
             let commit_ts_name = self.table_field_name(
                 &db_name,
-                &table.table_name(),
+                &table_name,
                 &visible_table,
                 EXTRA_COMMIT_TS_NAME,
                 false,
                 false,
             );
-            let mut original_commit_ts_name = commit_ts_name.clone();
-            original_commit_ts_name.names.table =
-                original_commit_ts_name.names.original_table.clone();
-            commit_ts.orig_name = original_commit_ts_name.display_name();
+            commit_ts.orig_name = commit_ts_name.original_display_name();
             // Go's `types.FieldName` for the commit ts names no
             // `OrigTblName`.
             let mut commit_ts_name = commit_ts_name;
@@ -4139,8 +4157,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         );
         self.handle_helper.push_map(handle_map);
 
-        let sample_info = tidb_planner_tablesampler::new_table_sample_info(
-            table_ref.sample.as_ref(),
+        // Only a `TABLESAMPLE` read keeps the full schema.
+        let sample_info = table_ref.sample.as_ref().and_then(|sample| tidb_planner_tablesampler::new_table_sample_info(
+            Some(sample),
             &Schema::new(schema_columns.clone()),
             if table_ref.partitions.is_empty() {
                 table.partition_definition_ids()
@@ -4157,7 +4176,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     })
                     .collect()
             },
-        );
+        ));
         // Go `b.isSampling = ds.SampleInfo != nil`: the data source built
         // last decides.
         self.is_sampling = sample_info.is_some();
@@ -4748,7 +4767,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 expr: Expr::Column(path),
                 column_reference: true,
                 alias: None,
-                text: Some(name.names.column.original.clone()),
+                text: Some(name.names.column.original.to_string()),
                 hidden: false,
             });
         }
@@ -4859,7 +4878,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .or_else(|| field.text.clone())
             .unwrap_or_else(|| field.expr.restore());
         let mut name = FieldName::new(FieldNameMetadata {
-            column: IdentifierMetadata::new(column_name),
+            column: IdentifierMetadata::new(&column_name),
             ..FieldNameMetadata::default()
         });
         name.hidden = field.hidden;
@@ -5251,9 +5270,26 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 let (mut next_plan, _) = self.lower_scalar_subqueries(plan, &mut scratch)?;
                 hide_rewrite_columns(&mut next_plan, plan_len);
                 plan = next_plan;
-                let (schema, _) = snapshot_schema_and_names(&plan);
-                let mut current_markers = markers.clone();
-                current_markers.insert(MarkerKind::Column, schema.columns.clone());
+                // Only a field carrying a column marker (an ORDER BY / HAVING
+                // auxiliary field) reads the plan's columns through the map;
+                // the others rewrite against `markers` as they are.
+                let mut has_column_marker = false;
+                aggregation::visit_exprs(&mut scratch, &mut |node| {
+                    has_column_marker |= PlanMarker::index_of_kind(node, MarkerKind::Column).is_some();
+                    has_column_marker
+                });
+                let column_markers;
+                let current_markers = if has_column_marker {
+                    let mut with_columns = markers.clone();
+                    with_columns.insert(
+                        MarkerKind::Column,
+                        plan.schema().map(|schema| schema.columns.clone()).unwrap_or_default(),
+                    );
+                    column_markers = with_columns;
+                    &column_markers
+                } else {
+                    markers
+                };
                 // Go `rewriteWithPreprocess`: a field-list expression over a
                 // plan that reads a masked table keeps its column
                 // dependencies (`preserveMaskingDependencies`, built under
@@ -5265,7 +5301,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 }
                 let _skip_not_null = tidb_expr::constant_fold::skip_not_null_folding_scope(preserve);
                 let saved_preserve = self.preserve_masking_dependencies.replace(preserve);
-                let rewritten = self.rewrite_scalar_with_plan(&scratch, &plan, &current_markers);
+                let rewritten = self.rewrite_scalar_with_plan(&scratch, &plan, current_markers);
                 self.preserve_masking_dependencies.set(saved_preserve);
                 rewritten?
             };
@@ -6011,7 +6047,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 (column.id != EXTRA_COMMIT_TS_ID
                     || source_names.get(*position).is_some_and(|name| {
                         self.update_commit_ts_refs.contains("")
-                            || self.update_commit_ts_refs.contains(&name.names.table.lower)
+                            || self.update_commit_ts_refs.contains(name.names.table.lower.as_str())
                     }))
                     && keep_mask.as_ref().is_none_or(|mask| mask[*position])
                     && keep.as_ref().is_none_or(|keep| {

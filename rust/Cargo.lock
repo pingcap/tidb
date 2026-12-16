@@ -5868,6 +5868,7 @@ dependencies = [
  "sha2 0.10.9",
  "simdutf8",
  "smallvec",
+ "smol_str",
  "tidb-allocator-stats",
  "tidb-cgroup",
  "tidb-charset",

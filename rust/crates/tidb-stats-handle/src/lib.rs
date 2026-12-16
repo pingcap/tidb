@@ -159,6 +159,20 @@ impl StatsHandle {
     }
 }
 
+impl StatsHandle {
+    /// The `PseudoTable` Go's `GetPhysicalTableStats` cached for
+    /// `table_id`: what a statement whose [`Self::table_statistics`] is
+    /// `None` plans from, instead of building another.
+    #[must_use]
+    pub fn cached_pseudo_table(&self, table_id: i64) -> Option<Arc<tidb_stats::Table>> {
+        self.view
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|view| view.cached_pseudo_table(table_id))
+    }
+}
+
 impl tidb_stats_handle_types::stats_cache::StatsCache for StatsHandle {
     fn update_stats_cache(&self, tables: Vec<(i64, Arc<tidb_stats::Table>)>) {
         let mut values = self

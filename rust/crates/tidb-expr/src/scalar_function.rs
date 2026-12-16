@@ -573,10 +573,10 @@ fn math_overflow_expression(function: &ScalarFunction, ctx: &dyn Columns) -> Opt
                 _ => None,
             },
             Expression::Column(column) if !column.orig_name.is_empty() => {
-                Some(column.orig_name.clone())
+                Some(column.orig_name.to_string())
             }
             Expression::CorrelatedColumn(column) if !column.column.orig_name.is_empty() => {
-                Some(column.column.orig_name.clone())
+                Some(column.column.orig_name.to_string())
             }
             Expression::ScalarFunction(function) => {
                 if let Some(op) = binary_op_for_name(function.func_name.lowercase()) {

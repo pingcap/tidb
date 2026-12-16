@@ -256,7 +256,7 @@ pub fn show_next_row_id_exec<S: BuildSession>(
         .zip(&plan.schema.columns)
         .map(|(name, column)| {
             (
-                name.names.column.original.clone(),
+                name.names.column.original.to_string(),
                 column
                     .ret_type
                     .clone()

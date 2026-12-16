@@ -131,6 +131,10 @@ impl tidb_stats_handle::StatisticsSource for ClusterStatisticsSource {
                 tidb_stats::pseudo_table(&table.info.read(), false, true)
             })
     }
+
+    fn cached_pseudo_table(&self, physical_id: i64) -> Option<Arc<tidb_stats::Table>> {
+        self.0.cached_pseudo_table(physical_id)
+    }
 }
 
 pub struct ClusterColumnStatsUsageProvider {

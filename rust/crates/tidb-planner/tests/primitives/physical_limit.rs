@@ -55,7 +55,7 @@ fn redaction_modes_preserve_source_limit_shape() {
 #[test]
 fn partition_and_prefix_metadata_are_caller_owned() {
     let mut column = Column::new(1, FieldType::new(FieldTypeCode::LongLong));
-    column.orig_name = "a".to_owned();
+    column.orig_name = tidb_ast::Name::new_static("a");
     let mut plan = limit(1, 2, 0);
     plan.base.base.set_schema(Some(Schema::new(vec![column])));
     plan.partition_by = vec![SortItem::from_unique_id(1, false)];

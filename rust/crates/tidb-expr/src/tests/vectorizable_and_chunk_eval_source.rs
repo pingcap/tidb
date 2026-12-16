@@ -285,9 +285,9 @@ fn test_eval_expr_column_projected_through_both_modes_agrees() {
 #[test]
 fn test_expression_memory_usage() {
     let mut c1 = Column::default();
-    c1.orig_name = "Origin".to_owned();
+    c1.orig_name = "Origin".into();
     let mut c2 = Column::default();
-    c2.orig_name = "OriginName".to_owned();
+    c2.orig_name = "OriginName".into();
     assert!(c2.memory_usage() > c1.memory_usage());
 
     let mut c3 = Constant::default();

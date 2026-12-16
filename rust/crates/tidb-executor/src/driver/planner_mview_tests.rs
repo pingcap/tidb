@@ -191,11 +191,11 @@ fn name_slice_info(names: &[tidb_datatype::FieldName]) -> Vec<FieldNameInfo> {
         .map(|(pos, n)| FieldNameInfo {
             pos,
             hidden: n.hidden,
-            db: n.names.database.original.clone(),
-            tbl: n.names.table.original.clone(),
-            col: n.names.column.original.clone(),
-            orig_tbl: n.names.original_table.original.clone(),
-            orig_col: n.names.original_column.original.clone(),
+            db: n.names.database.original.to_string(),
+            tbl: n.names.table.original.to_string(),
+            col: n.names.column.original.to_string(),
+            orig_tbl: n.names.original_table.original.to_string(),
+            orig_col: n.names.original_column.original.to_string(),
         })
         .collect()
 }

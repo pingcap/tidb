@@ -746,7 +746,7 @@ mod tests {
     use super::*;
 
     fn column_names(names: &[FieldName]) -> Vec<String> {
-        names.iter().map(|name| name.names.column.original.clone()).collect()
+        names.iter().map(|name| name.names.column.original.to_string()).collect()
     }
 
     /// Go `buildShowSchema`'s ShowTables arm: the database and a literal

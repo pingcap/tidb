@@ -972,10 +972,17 @@ impl InitStats<'_> {
             .table_info
             .clone()
             .expect("a planned data source carries its TableInfo");
+        let cached_pseudo = if statistic_table.is_none() {
+            tidb_stats_handle::stmt_ctx::StatsStmtCtx::stats_handle(self.context)
+                .cached_pseudo_table(source.physical_table_id)
+        } else {
+            None
+        };
         crate::stats::init_stats::init_stats(
             source,
             &table_info.read(),
             statistic_table.as_ref(),
+            cached_pseudo.as_deref(),
             row_count,
             predicate_loaded,
         );

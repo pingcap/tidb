@@ -507,7 +507,7 @@ impl TableReaderExecutor {
                     ExecError::Internal("a partitioned table reader has no partition info".into())
                 })?;
                 let partition_names: Vec<String> =
-                    info.partition_names.iter().map(|name| name.original.clone()).collect();
+                    info.partition_names.iter().map(|name| name.original.to_string()).collect();
                 let idx_arr = crate::driver::planner_bridge::partition_pruning(
                     is,
                     table.id,

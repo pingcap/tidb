@@ -1049,7 +1049,13 @@ impl TableEntry {
     /// into is excluded once, at the source. A position here is therefore NOT
     /// a stored-row offset when the table has a hidden column.
     pub fn columns(&self) -> impl Iterator<Item = (String, FieldType)> {
-        let columns: Vec<_> = match self {
+        self.column_list().into_iter()
+    }
+
+    /// An owned schema for consumers that retain or modify column types:
+    /// [`Self::columns`] collected.
+    pub fn column_list(&self) -> Vec<(String, FieldType)> {
+        match self {
             TableEntry::Kv(kv) => kv
                 .visible_columns()
                 .into_iter()
@@ -1063,13 +1069,7 @@ impl TableEntry {
             // this tier accepts ever reads it: `SELECT * FROM <sequence>` is
             // refused, and `nextval` reaches the allocator directly.
             TableEntry::Sequence(_) => Vec::new(),
-        };
-        columns.into_iter()
-    }
-
-    /// An owned schema for consumers that retain or modify column types.
-    pub fn column_list(&self) -> Vec<(String, FieldType)> {
-        self.columns().collect()
+        }
     }
 
     /// The table's `(name, type)` pairs in schema order, for callers outside

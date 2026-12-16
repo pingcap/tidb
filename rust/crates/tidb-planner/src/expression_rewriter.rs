@@ -2098,7 +2098,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         let idx = find_field_name(&self.names, v).map_err(|_| {
             RewriteError::Mysql(tidb_terror::MysqlError::from_terror(
                 &tidb_plannererrors::ERR_AMBIGUOUS.gen_with_stack_by_args(&[
-                    v.column.original.clone().into(),
+                    v.column.original.as_str().into(),
                     ClauseCode::FieldList.message().into(),
                 ]),
             ))
@@ -2136,7 +2136,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
             let idx = find_field_name(outer_names, v).map_err(|_| {
                 RewriteError::Mysql(tidb_terror::MysqlError::from_terror(
                     &tidb_plannererrors::ERR_AMBIGUOUS.gen_with_stack_by_args(&[
-                        v.column.original.clone().into(),
+                        v.column.original.as_str().into(),
                         ClauseCode::FieldList.message().into(),
                     ]),
                 ))
@@ -2156,7 +2156,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         if matches!(plan, LogicalPlan::UnionAll(_)) && !v.table.original.is_empty() {
             return Err(RewriteError::Mysql(tidb_terror::MysqlError::from_terror(
                 &tidb_plannererrors::ERR_TABLENAME_NOT_ALLOWED_HERE.gen_with_stack_by_args(&[
-                    v.table.original.clone().into(),
+                    v.table.original.as_str().into(),
                     "SELECT".into(),
                     clause.message().into(),
                 ]),
@@ -2444,7 +2444,7 @@ fn lookup_full_names<'p>(
         Err(_) => Err(RewriteError::Mysql(
             tidb_terror::MysqlError::from_terror(
                 &tidb_plannererrors::ERR_AMBIGUOUS.gen_with_stack_by_args(&[
-                    column.column.original.clone().into(),
+                    column.column.original.as_str().into(),
                     ClauseCode::FieldList.message().into(),
                 ]),
             ),

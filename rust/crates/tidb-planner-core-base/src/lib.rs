@@ -90,24 +90,7 @@ impl PlanIdAllocator {
 
     /// Go `PlanID.Add(1)`: the next plan id.
     pub fn alloc(&self) -> i32 {
-        let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
-        if std::env::var_os("TIDB_RS_ALLOC_TRACE").is_some() {
-            let bt = std::backtrace::Backtrace::force_capture().to_string();
-            let interesting: Vec<&str> = bt
-                .lines()
-                .filter(|line| {
-                    (line.contains("tidb_planner") || line.contains("tidb_executor"))
-                        && !line.contains("PlanIdAllocator")
-                })
-                .take(6)
-                .collect();
-            eprintln!(
-                "ALLOC inst={:p} id={id}: {}",
-                self as *const Self,
-                interesting.join(" | ")
-            );
-        }
-        id
+        self.next.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     /// The last id handed out, without allocating one.
@@ -144,24 +127,7 @@ impl ColumnIdAllocator {
 
     /// Go `PlanColumnID.Add(1)`.
     pub fn alloc(&self) -> i64 {
-        let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        if std::env::var_os("TIDB_RS_COL_TRACE").is_some() {
-            let bt = std::backtrace::Backtrace::force_capture().to_string();
-            let interesting: Vec<&str> = bt
-                .lines()
-                .filter(|line| {
-                    (line.contains("tidb_planner") || line.contains("tidb_executor"))
-                        && !line.contains("ColumnIdAllocator")
-                })
-                .take(3)
-                .collect();
-            eprintln!(
-                "COLALLOC inst={:p} id={id}: {}",
-                self as *const Self,
-                interesting.join(" | ")
-            );
-        }
-        id
+        self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
     }
 
     /// The last id handed out, without allocating one.

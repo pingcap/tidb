@@ -662,7 +662,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         if let Some(first) = names.first() {
             self.select_block_as_names
                 .write().unwrap()
-                .insert(plan.query_block_offset(), first.names.table.lower.clone());
+                .insert(plan.query_block_offset(), first.names.table.lower.to_string());
         }
 
         // `:530` The `AS dt(c1, c2, ...)` column list, harvested from
@@ -689,7 +689,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             if !seen.insert(name.names.column.original.clone()) {
                 return Err(PlanError::from(
                     tidb_infoschema::infoschema_errors::ERR_COLUMN_EXISTS
-                        .gen_with_stack_by_args(&[(&name.names.column.original).into()]),
+                        .gen_with_stack_by_args(&[name.names.column.original.as_str().into()]),
                 ));
             }
         }
@@ -1220,7 +1220,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 for names in [&l_names, &r_names] {
                     let mut seen = BTreeSet::new();
                     for name in names {
-                        if !filter.contains_key(&name.names.column.lower) {
+                        if !filter.contains_key(name.names.column.lower.as_str()) {
                             continue;
                         }
                         if !seen.insert(name.names.column.lower.clone()) {
@@ -1233,8 +1233,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 // "(t3 cross join t4) natural join t1": a cross join can
                 // present the same name twice, and then no common column of a
                 // NATURAL join is well defined.
-                let mut l_name_map: BTreeMap<String, usize> = BTreeMap::new();
-                let mut r_name_map: BTreeMap<String, usize> = BTreeMap::new();
+                let mut l_name_map: BTreeMap<tidb_ast::Name, usize> = BTreeMap::new();
+                let mut r_name_map: BTreeMap<tidb_ast::Name, usize> = BTreeMap::new();
                 let mut common_names = Vec::new();
                 for (index, name) in l_names.iter().enumerate() {
                     if is_extra_column_name(&name.names.column.lower)
@@ -1255,7 +1255,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     *r_name_map
                         .entry(name.names.column.lower.clone())
                         .or_insert(0) += 1;
-                    if let Some(count) = l_name_map.get(&name.names.column.lower) {
+                    if let Some(count) = l_name_map.get(name.names.column.lower.as_str()) {
                         if *count > 1 {
                             return Err(ambiguous(&name.names.column.lower));
                         }
@@ -1288,7 +1288,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 }
                 if let Some(filter) = filter.as_deref_mut() {
                     if !filter.is_empty() {
-                        match filter.get_mut(&l_names[i].names.column.lower) {
+                        match filter.get_mut(l_names[i].names.column.lower.as_str()) {
                             // The USING list does not name this column, so it
                             // is NOT common: Go breaks out of the inner loop,
                             // leaving the left column where it is.
@@ -1808,7 +1808,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             let orig_column = view
                 .view_cols
                 .get(i)
-                .map_or_else(|| name.names.column.original.clone(), Clone::clone);
+                .map_or(name.names.column.original.as_str(), |column| column.as_str());
             proj_names.push(FieldName {
                 names: FieldNameMetadata {
                     database: IdentifierMetadata::new(&view.db_name),
@@ -1872,7 +1872,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 FieldType::new(FieldTypeCode::LongLong),
             );
             column.id = tidb_model::column::EXTRA_PHYS_TBL_ID;
-            column.orig_name = format!(
+            column.orig_name = tidb_ast::format_name!(
                 "{}.{}.{}",
                 source.db_name, source.table_name(), EXTRA_PHYS_TBL_ID_NAME
             );

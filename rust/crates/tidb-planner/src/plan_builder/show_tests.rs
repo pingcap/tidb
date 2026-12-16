@@ -74,7 +74,7 @@ impl Harness {
 fn column_names(plan: &LogicalPlan) -> Vec<String> {
     plan.output_names()
         .iter()
-        .map(|name| name.names.column.original.clone())
+        .map(|name| name.names.column.original.to_string())
         .collect()
 }
 

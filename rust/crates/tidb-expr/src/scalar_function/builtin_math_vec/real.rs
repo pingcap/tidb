@@ -302,7 +302,7 @@ mod tests {
         let field = FieldType::new(FieldTypeCode::Double);
         let mut column = ExpressionColumn::new(1, field.clone());
         column.index = 0;
-        column.orig_name = "x".to_owned();
+        column.orig_name = "x".into();
         let function = new_function_base(
             &NoColumns,
             name,

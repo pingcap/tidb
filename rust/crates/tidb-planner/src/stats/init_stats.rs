@@ -32,6 +32,7 @@ pub fn init_stats(
     source: &mut DataSource,
     table_info: &tidb_model::TableInfo,
     statistics: Option<&std::sync::Arc<Table>>,
+    cached_pseudo: Option<&Table>,
     row_count: f64,
     predicate_loaded: Option<(BTreeSet<i64>, BTreeSet<i64>)>,
 ) {
@@ -106,11 +107,15 @@ pub fn init_stats(
     let pseudo;
     let table = match statistics {
         Some(statistics) => statistics,
-        // Go `GetStatsTable`'s `statistics.PseudoTable(tblInfo, false, true)`.
-        None => {
-            pseudo = tidb_stats::pseudo_table(table_info, false, true);
-            &pseudo
-        }
+        // Go `GetStatsTable`'s `statistics.PseudoTable(tblInfo, false, true)`,
+        // the object `getStatsByPhysicalID` cached on the first miss.
+        None => match cached_pseudo {
+            Some(cached) => cached,
+            None => {
+                pseudo = tidb_stats::pseudo_table(table_info, false, true);
+                &pseudo
+            }
+        },
     };
     let mut hist_coll = table.hist_coll.generate_hist_coll_from_column_info(
         table_info,
@@ -346,6 +351,7 @@ use tidb_charset::Collation;
                 &mut source,
                 &table_info,
                 Some(&std::sync::Arc::new(statistics.clone())),
+                None,
                 statistics.hist_coll.realtime_count as f64,
                 None,
             );

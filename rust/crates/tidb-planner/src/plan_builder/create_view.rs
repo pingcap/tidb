@@ -144,7 +144,7 @@ pub fn adjust_overlong_view_colname(plan: &mut LogicalPlan) {
         if name.names.column.original.go_to_lower().len() > tidb_mysql::consts::MaxColumnNameLength
         {
             name.names.column =
-                tidb_datatype::IdentifierMetadata::new(format!("name_exp_{}", index + 1));
+                tidb_datatype::IdentifierMetadata::from_original(tidb_ast::format_name!("name_exp_{}", index + 1));
             changed = true;
         }
     }
@@ -404,7 +404,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             create.columns = plan
                 .output_names()
                 .iter()
-                .map(|name| name.names.column.original.clone())
+                .map(|name| name.names.column.original.to_string())
                 .collect();
         }
         if create.columns.len() != schema_len {

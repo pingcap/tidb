@@ -324,7 +324,7 @@ fn test_arithmetic_overflow_error_message_with_column_name() {
     // column name inside "BIGINT value is out of range in '(...)'" instead
     // of "Column#1". Reproduce by evaluating mul(col, constant) over a row.
     let mut column = Column::new(0, int_ft());
-    column.orig_name = "test.t.col1".to_owned();
+    column.orig_name = "test.t.col1".into();
     let function = crate::new_function::new_function_base(
         &crate::NoColumns,
         "mul",
@@ -354,9 +354,9 @@ fn test_arithmetic_overflow_error_message_with_column_name() {
     // `BIGINT value is out of range in '(plus(test.t5.col7, test.t5.col2) *
     // 9223372036854775807)'`.
     let mut left = Column::new(0, int_ft());
-    left.orig_name = "t5.col7".to_owned();
+    left.orig_name = "t5.col7".into();
     let mut right = Column::new(1, int_ft());
-    right.orig_name = "t5.col2".to_owned();
+    right.orig_name = "t5.col2".into();
     let add = crate::new_function::new_function_base(
         &crate::NoColumns,
         "plus",

@@ -137,7 +137,7 @@ impl<S: TableSource, C: tidb_exprctx::Columns> PlanBuilder<'_, S, C> {
                 target = Some(UpdateTarget {
                     database,
                     table: original,
-                    column: name.column.original.clone(),
+                    column: name.column.original.to_string(),
                 });
             }
             break;
@@ -145,7 +145,7 @@ impl<S: TableSource, C: tidb_exprctx::Columns> PlanBuilder<'_, S, C> {
         target.ok_or_else(|| {
             PlanError::from(
                 tidb_plannererrors::ERR_NON_UPDATABLE_TABLE.gen_with_stack_by_args(&[
-                    (name.table.original.clone()).into(),
+                    name.table.original.as_str().into(),
                     "UPDATE".into(),
                 ]),
             )
@@ -201,7 +201,7 @@ impl<S: TableSource, C: tidb_exprctx::Columns> PlanBuilder<'_, S, C> {
                     .map_err(|_| {
                         PlanError::from(
                             tidb_plannererrors::ERR_AMBIGUOUS.gen_with_stack_by_args(
-                                &[(column.display_name()).into(), "field list".into()],
+                                &[column.display_name().as_str().into(), "field list".into()],
                             ),
                         )
                     })?

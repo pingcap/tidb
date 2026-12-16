@@ -195,7 +195,7 @@ impl<S: AsRef<str>> PartialEq<NamePath> for Vec<S> {
 
 /// Formats a value straight into a [`Name`] (`to_smolstr`), inline when it
 /// fits, and the `&str` case helpers (`to_ascii_lowercase_smolstr`, ...).
-pub use smol_str::{SmolStrBuilder as NameBuilder, StrExt, ToSmolStr};
+pub use smol_str::{format_smolstr as format_name, SmolStrBuilder as NameBuilder, StrExt, ToSmolStr};
 
 /// A [`NamePath`] of `parts`.
 pub fn name_path<S: Into<Name>>(parts: impl IntoIterator<Item = S>) -> NamePath {

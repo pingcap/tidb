@@ -46,7 +46,7 @@ fn string_type() -> FieldType {
 fn col(id: i64) -> Expression {
     let mut column = Column::new(id, int_type());
     column.index = id;
-    column.orig_name = format!("t.c{id}");
+    column.orig_name = tidb_ast::format_name!("t.c{id}").into();
     Expression::Column(column)
 }
 

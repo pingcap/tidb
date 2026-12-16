@@ -235,7 +235,7 @@ fn parse_select_with_sql_mode(sql: &str, sql_mode: tidb_lexer::SqlMode) -> Selec
 fn column_names(plan: &LogicalPlan) -> Vec<String> {
     plan.output_names()
         .iter()
-        .map(|name| name.names.column.original.clone())
+        .map(|name| name.names.column.original.to_string())
         .collect()
 }
 

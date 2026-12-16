@@ -58,14 +58,12 @@ pub fn fast_point_output_names(
         .map(|(&offset, (name, _))| tidb_datatype::FieldName {
             names: tidb_datatype::FieldNameMetadata {
                 database: tidb_datatype::IdentifierMetadata::new(database),
-                table: tidb_datatype::IdentifierMetadata::new(output.table_alias.clone()),
+                table: tidb_datatype::IdentifierMetadata::new(&output.table_alias),
                 original_table: tidb_datatype::IdentifierMetadata::new(table_name),
-                column: tidb_datatype::IdentifierMetadata::new(name.clone()),
-                original_column: tidb_datatype::IdentifierMetadata::new(
-                    table
-                        .columns()
-                        .get(offset)
-                        .map_or_else(String::new, |column| column.read().name.original().to_owned()),
+                column: tidb_datatype::IdentifierMetadata::new(name),
+                original_column: table.columns().get(offset).map_or_else(
+                    tidb_datatype::IdentifierMetadata::default,
+                    |column| tidb_datatype::IdentifierMetadata::new(column.read().name.original()),
                 ),
             },
             hidden: false,
@@ -111,7 +109,7 @@ pub fn fast_point_schema(table: &TableCommon, output: &FastPointOutput) -> Schem
                 let mut column = Column::new(id, field_type.clone());
                 column.id = id;
                 column.index = position as i64;
-                column.orig_name = format!("{TIDB_ROW_CHECKSUM}()");
+                column.orig_name = tidb_ast::format_name!("{TIDB_ROW_CHECKSUM}()");
                 return column;
             }
             let id = table
@@ -121,7 +119,7 @@ pub fn fast_point_schema(table: &TableCommon, output: &FastPointOutput) -> Schem
             let mut column = Column::new(id, field_type.clone());
             column.id = id;
             column.index = position as i64;
-            column.orig_name.clone_from(name);
+            column.orig_name = tidb_ast::Name::new(name);
             column
         })
         .collect();
@@ -526,9 +524,12 @@ fn build_fast_point_physical_plan(
     let mut scope = single_table_scope(
         visible,
         table_ref.alias.is_none().then(|| database.to_owned()),
-        columns.clone(),
+        columns,
     );
     scope.zone = ctx.session_zone();
+    // The scope owns the one column list; the point checks read it there.
+    let scope = scope;
+    let columns = &scope.tables[0].columns;
     let output = if dml_source {
         fast_dml_point_output(table)
     } else {
@@ -542,7 +543,7 @@ fn build_fast_point_physical_plan(
     // `OutputNames` (the result set's field origins).
     let names = fast_point_output_names(table, &output, database, table.meta().read().name.original());
 
-    let mut batch = try_where_in_2_batch_point_get(select, table, &columns, &scope.zone, Some(ctx))?;
+    let mut batch = try_where_in_2_batch_point_get(select, table, columns, &scope.zone, Some(ctx))?;
     if batch.as_ref().is_some_and(|batch| !batch.ignores_hints()) {
         batch = batch.filter(|batch| {
             let index_name = match batch.index.as_ref() {
@@ -697,7 +698,7 @@ fn build_fast_point_physical_plan(
     let Some(point) = try_point_get(
         &PointPlanStmt::of_select(select),
         table,
-        &columns,
+        columns,
         &scope.zone,
         Some(ctx),
         &mut table_dual,
@@ -707,7 +708,7 @@ fn build_fast_point_physical_plan(
             && overflow_plans_table_dual(
                 select,
                 table,
-                &columns,
+                columns,
                 &scope.zone,
                 database,
                 visible,
@@ -727,7 +728,7 @@ fn build_fast_point_physical_plan(
         }
         return Ok(None);
     };
-    if !point_get_consumes_where(select, table, &columns, &scope.zone) {
+    if !point_get_consumes_where(select, table, columns, &scope.zone) {
         return Ok(None);
     }
     // Go `tryPointGetPlan` plans partitioned tables too. This fast path

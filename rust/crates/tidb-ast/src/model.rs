@@ -122,6 +122,19 @@ impl CiString {
         self.lowercase.as_str()
     }
 
+    /// The exact original spelling as a shared name: no copy.
+    #[must_use]
+    pub fn original_name(&self) -> SmolStr {
+        self.original.as_deref().unwrap_or(&self.lowercase).clone()
+    }
+
+    /// The lower-case comparison key as a shared name: no copy.
+    #[inline]
+    #[must_use]
+    pub fn lowercase_name(&self) -> &SmolStr {
+        &self.lowercase
+    }
+
     /// Returns the source-compatible owned-memory estimate.
     pub fn memory_usage(&self) -> usize {
         std::mem::size_of::<&str>() * 2 + self.original().len() + self.lowercase.len()

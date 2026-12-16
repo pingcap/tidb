@@ -362,7 +362,7 @@ impl MppTaskGeneratorContext for GeneratorContext<'_> {
             .get_partition_info()
             .ok_or_else(|| PlanError::internal("an MPP partition scan's table is unpartitioned"))?;
         let partition_names: Vec<String> =
-            info.partition_names.iter().map(|name| name.original.clone()).collect();
+            info.partition_names.iter().map(|name| name.original.to_string()).collect();
         let idx_arr = crate::driver::planner_bridge::partition_pruning(
             self.catalog,
             table.id,

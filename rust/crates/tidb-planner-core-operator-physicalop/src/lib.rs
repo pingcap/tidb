@@ -3097,7 +3097,7 @@ impl PhysicalIndexScan {
                 tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
             );
             column.id = id;
-            column.orig_name = name.to_owned();
+            column.orig_name = tidb_ast::Name::new(name);
             Ok(column)
         };
         if is_double_read || index.global {

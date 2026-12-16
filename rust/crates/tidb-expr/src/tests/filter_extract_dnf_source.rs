@@ -41,7 +41,7 @@ use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 /// `StringifyExpressionsWithCtx` and this local renderer print.
 fn table_column(unique_id: i64, name: &str) -> Expression {
     let mut column = Column::new(unique_id, FieldType::new(FieldTypeCode::LongLong));
-    column.orig_name = format!("test.t.{name}").to_string();
+    column.orig_name = tidb_ast::format_name!("test.t.{name}").into();
     Expression::Column(column)
 }
 
@@ -95,7 +95,7 @@ fn or(args: Vec<Expression>) -> Expression {
 /// render `name(arg, arg)` space-comma-separated as Go does.
 fn render(expr: &Expression) -> String {
     match expr {
-        Expression::Column(column) => column.orig_name.clone(),
+        Expression::Column(column) => column.orig_name.to_string(),
         Expression::Constant(constant) => match &constant.value {
             Datum::Int(value) => value.to_string(),
             other => panic!("test only pins integer constants, got {other:?}"),

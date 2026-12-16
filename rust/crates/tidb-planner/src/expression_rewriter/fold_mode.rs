@@ -100,7 +100,7 @@ impl ColumnResolver for FoldModeResolver<'_> {
         self.base.unknown_column_name(path)
     }
 
-    fn orig_name(&self, path: &[tidb_ast::Name]) -> Option<String> {
+    fn orig_name(&self, path: &[tidb_ast::Name]) -> Option<tidb_ast::Name> {
         self.base.orig_name(path)
     }
 

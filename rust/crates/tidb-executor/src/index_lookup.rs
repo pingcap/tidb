@@ -430,14 +430,19 @@ impl IndexLookUpExecutor {
         let dummy = table_info.temp_table_type != tidb_model::TempTableType::NONE;
         // Go `ExtraHandleCol` / `CommonHandleCols`, resolved against the
         // table side's schema.
-        let (handle_cols, primary_key_index): (Vec<Column>, _) = match &v.extra_handle_col {
-            Some(column) => (vec![column.clone()], None),
-            // Go `tables.FindPrimaryIndex(tbl.Meta())`, as the key codec
-            // reads it.
-            None => (
-                v.common_handle_cols.clone(),
-                table.codec_table_info().indices.into_iter().find(|index| index.primary),
-            ),
+        // Go `tables.FindPrimaryIndex(tbl.Meta())`, as the key codec reads
+        // it: only a clustered common handle has one, and only its handle
+        // decoding reads the codec's table view, so the others skip it.
+        let (handle_cols, primary_key_index, codec_table_info): (Vec<Column>, _, _) = match &v.extra_handle_col {
+            Some(column) => (vec![column.clone()], None, tidb_tablecodec::TableInfo::default()),
+            None if table.common_handle_offsets().is_empty() => {
+                (v.common_handle_cols.clone(), None, tidb_tablecodec::TableInfo::default())
+            }
+            None => {
+                let codec = table.codec_table_info();
+                let primary = codec.indices.iter().find(|index| index.primary).cloned();
+                (v.common_handle_cols.clone(), primary, codec)
+            }
         };
         let handle_idx = handle_cols
             .iter()
@@ -529,7 +534,7 @@ impl IndexLookUpExecutor {
             table_plan_ids,
             index: index.clone(),
             check_index_value: None,
-            codec_table_info: table.codec_table_info(),
+            codec_table_info,
             table_info,
             primary_key_index,
             handle_cols,

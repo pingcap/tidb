@@ -1010,7 +1010,7 @@ pub(super) fn index_merge_table_scan_handle_cols(
             .with_flags(tidb_datatype::FieldTypeFlags::NOT_NULL | tidb_datatype::FieldTypeFlags::PRI_KEY),
     );
     extra.id = tidb_planner_core_operator_logicalop::data_source::EXTRA_HANDLE_ID;
-    extra.orig_name = "_tidb_rowid".to_owned();
+    extra.orig_name = tidb_ast::Name::new_static("_tidb_rowid");
     Some(tidb_planner_util::handle_cols::HandleCols::Int(tidb_planner_util::handle_cols::IntHandleCols { col: extra }))
 }
 
@@ -1366,7 +1366,7 @@ fn extra_column(
         tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
     );
     column.id = id;
-    column.orig_name = name.to_owned();
+    column.orig_name = tidb_ast::Name::new(name);
     Ok(column)
 }
 
