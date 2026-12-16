@@ -3814,8 +3814,8 @@ def go_deps():
         name = "com_github_tikv_client_go_v2",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/tikv/client-go/v2",
-        sum = "h1:tnEAi5KT1SAxccj4mUEjZyVNrC4Iae0pCHQxpADDsas=",
-        version = "v2.0.8-0.20261105030141-19ea779ec6a9",
+        sum = "h1:KV0UXzQ7gFi/ziDv4g1FOM9vvSqH1qd8D87G3ql2Vx0=",
+        version = "v2.0.8-0.20261216104459-8c360a4261e3",
     )
     go_repository(
         name = "com_github_tikv_pd_client",
