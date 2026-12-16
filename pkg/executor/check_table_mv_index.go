@@ -687,19 +687,20 @@ func (s *mvScan) processChunks(
 	defer terror.Call(result.Close)
 	vars := s.se.GetSessionVars()
 	n := s.chunkWorkerConcurrency()
-	newProcessor := func(sc *stmtctx.StatementContext, local *mvScanResult) func(*chunk.Chunk) error {
+	newProcessor := func(sc *stmtctx.StatementContext, local *mvScanResult, trackChunk func(int64)) func(*chunk.Chunk) error {
 		return newWorker(mvChunkWorker{
-			sc:      sc,
-			pass:    pass,
-			out:     local,
-			idx:     s.idx,
-			global:  s.idxInfo.Global,
-			idxVals: make([]types.Datum, len(s.idxInfo.Columns)),
+			trackChunk: trackChunk,
+			sc:         sc,
+			pass:       pass,
+			out:        local,
+			idx:        s.idx,
+			global:     s.idxInfo.Global,
+			idxVals:    make([]types.Datum, len(s.idxInfo.Columns)),
 		})
 	}
 	newChunk := func() *chunk.Chunk { return chunk.New(fields, vars.InitChunkSize, vars.MaxChunkSize) }
 	if n == 1 {
-		process := newProcessor(vars.StmtCtx, out)
+		process := newProcessor(vars.StmtCtx, out, nil)
 		chk := newChunk()
 		for {
 			if err := result.Next(ctx, chk); err != nil || chk.NumRows() == 0 {
@@ -717,7 +718,7 @@ func (s *mvScan) processChunks(
 		mu   sync.Mutex
 		done bool
 	)
-	nextChunk := func(chk *chunk.Chunk, tracked *int64) (bool, error) {
+	nextChunk := func(chk *chunk.Chunk, trackChunk func(int64)) (bool, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		if done || ctx.Err() != nil {
@@ -727,12 +728,8 @@ func (s *mvScan) processChunks(
 			done = true
 			return false, err
 		}
-		if s.memTracker != nil {
-			prev := *tracked
-			// Consume can panic on quota after applying the delta.
-			*tracked = chk.MemoryUsage()
-			s.memTracker.Consume(*tracked - prev)
-		}
+		// Charge retained columns before another worker can release the DistSQL response.
+		trackChunk(chk.MemoryUsage())
 		return true, nil
 	}
 
@@ -744,19 +741,22 @@ func (s *mvScan) processChunks(
 		sc.SetErrLevels(vars.StmtCtx.ErrLevels())
 		contexts[i] = sc
 		locals[i] = out.newLocal()
-		process := newProcessor(sc, locals[i])
+		var tracked int64
+		trackChunk := func(usage int64) {
+			if s.memTracker == nil {
+				return
+			}
+			prev := tracked
+			// Consume can panic on quota after applying the delta.
+			tracked = usage
+			s.memTracker.Consume(tracked - prev)
+		}
+		process := newProcessor(sc, locals[i], trackChunk)
 		group.Go(func() error {
 			chk := newChunk()
-			// A worker can retain columns from a DistSQL response after another
-			// worker advances the result and releases the response's charge.
-			var tracked int64
-			defer func() {
-				if s.memTracker != nil && tracked != 0 {
-					s.memTracker.Consume(-tracked)
-				}
-			}()
+			defer trackChunk(0)
 			for {
-				if ok, err := nextChunk(chk, &tracked); !ok {
+				if ok, err := nextChunk(chk, trackChunk); !ok {
 					return err
 				}
 				if err := process(chk); err != nil {
@@ -879,6 +879,7 @@ func (w *checkIndexWorker) scanMVTableSide(
 }
 
 type mvChunkWorker struct {
+	trackChunk func(int64)
 	sc         *stmtctx.StatementContext
 	pass       mvScanPass
 	out        *mvScanResult
@@ -973,6 +974,9 @@ func (w *mvTableChunkWorker) processChunk(chk *chunk.Chunk) error {
 		w.cols, w.base.ColumnInfos, w.ectx, chk,
 	); err != nil {
 		return err
+	}
+	if len(w.base.VirtualColumnsOutputOffsets) > 0 && w.trackChunk != nil {
+		w.trackChunk(chk.MemoryUsage())
 	}
 	iter := chunk.NewIterator4Chunk(chk)
 	for row := iter.Begin(); row != iter.End(); row = iter.Next() {

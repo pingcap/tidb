@@ -109,13 +109,17 @@ func TestMVScanParallelChunkMemory(t *testing.T) {
 	tracker := memory.NewTracker(-1, -1)
 	scan := &mvScan{se: se, idxInfo: &model.IndexInfo{}, memTracker: tracker}
 	fields := []*types.FieldType{types.NewFieldType(mysql.TypeLonglong)}
-	var charged, usage int64
+	var charged, usage, grownCharge, grownUsage int64
 	run := func() error {
 		result := &oversizedChunkSelectResult{rows: []int64{1}}
-		return scan.processChunks(t.Context(), result, fields, mvScanPass{}, newMVBucketResult(1), func(mvChunkWorker) func(*chunk.Chunk) error {
+		return scan.processChunks(t.Context(), result, fields, mvScanPass{}, newMVBucketResult(1), func(common mvChunkWorker) func(*chunk.Chunk) error {
 			return func(chk *chunk.Chunk) error {
 				charged = tracker.BytesConsumed()
 				usage = chk.MemoryUsage()
+				chk.Column(0).ResizeInt64(4096, false)
+				grownUsage = chk.MemoryUsage()
+				common.trackChunk(grownUsage)
+				grownCharge = tracker.BytesConsumed()
 				return nil
 			}
 		})
@@ -123,6 +127,14 @@ func TestMVScanParallelChunkMemory(t *testing.T) {
 	require.NoError(t, run())
 	require.Positive(t, usage)
 	require.Equal(t, usage, charged)
+	require.Greater(t, grownUsage, usage)
+	require.Equal(t, grownUsage, grownCharge)
+	require.Zero(t, tracker.BytesConsumed())
+
+	// Only the growth during processing should exceed this quota.
+	tracker.SetBytesLimit(grownUsage - 1)
+	tracker.SetActionOnExceed(&memory.PanicOnExceed{Killer: &se.GetSessionVars().SQLKiller})
+	require.Error(t, run())
 	require.Zero(t, tracker.BytesConsumed())
 
 	tracker.SetBytesLimit(1)
