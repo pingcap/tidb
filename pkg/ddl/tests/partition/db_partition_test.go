@@ -3659,9 +3659,11 @@ func TestExchangeHashPartitionValidation(t *testing.T) {
 
 	newTestKitWithChecks := func(t *testing.T) *testkit.TestKit {
 		t.Helper()
-		enabled := vardef.EnableCheckConstraint.Swap(true)
-		t.Cleanup(func() { vardef.EnableCheckConstraint.Store(enabled) })
-		return newTestKit(t)
+		tk := newTestKit(t)
+		tk.MustExec("set @old_check = @@global.tidb_enable_check_constraint")
+		t.Cleanup(func() { tk.MustExec("set global tidb_enable_check_constraint = @old_check") })
+		tk.MustExec("set global tidb_enable_check_constraint = 1")
+		return tk
 	}
 
 	t.Run("indexed_bit_width", func(t *testing.T) {
@@ -3696,6 +3698,8 @@ func TestExchangeHashPartitionValidation(t *testing.T) {
 		tk.MustExec("create table nt (a bit(8))")
 		tk.MustGetErrCode("insert into pt values (1)", errno.ErrCheckConstraintViolated)
 		tk.MustExec("insert into nt values (1)")
+		// CHECK validation must remain enabled after a system variable cache refresh.
+		domain.GetDomain(tk.Session()).NotifyUpdateSysVarCache(true)
 		tk.MustGetErrCode("alter table pt exchange partition p0 with table nt", errno.ErrRowDoesNotMatchPartition)
 	})
 	t.Run("nested_bit_check", func(t *testing.T) {
