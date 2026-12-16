@@ -140,6 +140,13 @@ func findTableIndexByID(t table.Table, idxID int64) table.Index {
 // checkMVIndex verifies consistency of a multi-valued index using native Go streaming
 // scans with O(1) memory for the global quick pass and fixed-size bucket arrays for
 // localization, avoiding SQL HashAgg and disk spill on large tables.
+//
+// Unlike ordinary indexes in check_table_index.go, MV indexes do not use internal SQL:
+//   - Table side: standard SQL cannot replicate MV array expansion, type/collation key
+//     encoding, and per-row encoded-key deduplication without custom SQL/planner hacks.
+//   - Index side: SQL cannot select scalar elements directly from an ARRAY virtual column
+//     via a covering IndexFullScan, and both sides must hash identical canonical index keys
+//     (via GenIndexKVIter / GenIndexKey) to avoid encoding or collation drift.
 func (w *checkIndexWorker) checkMVIndex(ctx context.Context, se sessionctx.Context, idxInfo *model.IndexInfo) error {
 	// Until #70099 is resolved, the stored membership may depend on the writer's time zone.
 	if idxInfo.HasCondition() {
