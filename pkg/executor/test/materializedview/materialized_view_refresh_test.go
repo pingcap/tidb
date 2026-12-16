@@ -1818,10 +1818,11 @@ func TestMaterializedViewRefreshFastMinMax(t *testing.T) {
 		AND t.c05 != 0
 		AND t.c03 != 0
 		AND t.c04 != 0
-		AND t.c01 = 'sample'
+		AND t.c01 = '00'
 	GROUP BY t.c01, t.c02, t.c03, t.c04, t.c05, t.c06, t.c07`)
+		// '00' fails c01 != 0 without a string-to-number truncation in strict mode.
 		tk.MustExec(`INSERT INTO t_mv_fast_minmax_hint VALUES (
-		1, 'sample', 'k-1', 20, 10, 30, 'X', '2026-06-26', 2,
+		1, '00', 'k-1', 20, 10, 30, 'X', '2026-06-26', 2,
 		'2026-06-26 10:00:00', '2026-06-26 10:05:00',
 		100.000000, 80.000000, -5.000000
 	)`)
@@ -2003,6 +2004,49 @@ func testMaterializedViewRefreshFastMinMaxBit(t *testing.T) {
 }
 
 func TestMaterializedViewRefreshCastValues(t *testing.T) {
+	t.Run("source truncation", testMaterializedViewRefreshSourceTruncation)
+	t.Run("target conversion", testMaterializedViewRefreshTargetConversion)
+}
+
+func testMaterializedViewRefreshSourceTruncation(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := newMViewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table src (g int not null, v varchar(8) not null)")
+	tk.MustExec("create materialized view log on src (g,v)")
+	tk.MustExec("insert into src values (1,'1')")
+	const definition = " (g,n) refresh fast as select g,count(*) from src where cast(v as signed)>0 group by g"
+	const watermark = "select last_success_read_tso from mysql.tidb_mview_refresh_info where mview_id=" +
+		"(select tidb_table_id from information_schema.tables where table_schema='test' and table_name='strict_mv')"
+	tk.MustExec("set sql_mode='STRICT_TRANS_TABLES'")
+	tk.MustExec("create materialized view strict_mv" + definition)
+	ts := tk.MustQuery(watermark).Rows()
+	require.Len(t, ts, 1)
+	tk.MustExec("set sql_mode=''")
+	tk.MustExec("create materialized view loose_fast" + definition)
+	tk.MustExec("create materialized view loose_delta" + definition)
+	tk.MustExec("insert into src values (2,'2x')")
+	for _, tc := range []struct{ name, method string }{{"loose_fast", "fast"}, {"loose_delta", "complete delta apply"}} {
+		t.Run(tc.method, func(t *testing.T) {
+			tk := newMViewTestKit(t, store)
+			tk.MustExec("use test")
+			// The refresh caller uses the opposite SQL mode from each definition.
+			tk.MustExec("set sql_mode=''")
+			tk.MustGetErrCode("refresh materialized view strict_mv "+tc.method, mysql.ErrTruncatedWrongValue)
+			tk.MustQuery("select * from strict_mv").Check(testkit.Rows("1 1"))
+			tk.MustQuery(watermark).Check(ts)
+
+			tk.MustExec("set sql_mode='STRICT_TRANS_TABLES'")
+			tk.MustExec("refresh materialized view " + tc.name + " " + tc.method)
+			warnings := tk.MustQuery("show warnings").Rows()
+			require.Len(t, warnings, 1)
+			require.Equal(t, "1292", warnings[0][1])
+			tk.MustQuery("select * from " + tc.name + " order by g").Check(testkit.Rows("1 1", "2 1"))
+		})
+	}
+}
+
+func testMaterializedViewRefreshTargetConversion(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := newMViewTestKit(t, store)
 	tk.MustExec("use test")
