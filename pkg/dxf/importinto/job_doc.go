@@ -91,8 +91,9 @@ package importinto
 //     and history task tables by task key. C1 has already found the task in one
 //     of those tables, and transfer from live to history is transactional, so
 //     the task remains visible to this lookup. It then polls by task ID until
-//     the DXF task is succeed, reverted, or failed. It does not verify that the
-//     task was actually cancelled.
+//     the DXF task succeeds or reverts. For older failed imports, C2 waits
+//     for history transfer after cleanup. An unresolved writer or conflicting
+//     target identity returns a repair error and leaves the table suspended.
 //
 //   C3
 //     If C1 does not find a task in the live or history table, CANCEL skips C2
@@ -316,8 +317,9 @@ package importinto
 //      atomic across keyspaces.
 //
 //   2. The batch step-switch path can leave pending subtasks after the task is
-//      cancelling. Safety depends on executors refusing normal work for those
-//      subtasks and on executor managers draining them during revert.
+//      cancelling. SYSTEM cancels pending rows conditionally during reversion.
+//      A running NextGen writer retains its attempt in the subtask checkpoint
+//      until it exits. A lost acknowledgement requires reconciliation.
 //
 //   3. FinishJob, FailJob, and CancelJob use first-terminal-writer-wins updates.
 //      A later terminal writer silently no-ops, so the persisted import-job

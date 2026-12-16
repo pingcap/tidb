@@ -18,6 +18,7 @@ import (
 	"context"
 	goerrors "errors"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/pingcap/errors"
@@ -111,6 +112,7 @@ type Manager struct {
 	taskMgr     TaskManager
 	wg          tidbutil.WaitGroupWrapper
 	schedulerWG tidbutil.WaitGroupWrapper
+	recovering  sync.Map // import task IDs running recovery without a scheduler
 	slotMgr     *SlotManager
 	nodeMgr     *NodeManager
 	balancer    *balancer
@@ -283,7 +285,7 @@ func (sm *Manager) getSchedulableTasks(ctx context.Context) ([]*proto.TaskBase, 
 
 	schedulableTasks := make([]*proto.TaskBase, 0, len(tasks))
 	for _, task := range tasks {
-		if sm.hasScheduler(task.ID) {
+		if _, recovering := sm.recovering.Load(task.ID); recovering || sm.hasScheduler(task.ID) {
 			continue
 		}
 		// we check it before start scheduler, so no need to check it again.
@@ -342,8 +344,6 @@ func (sm *Manager) failTask(id int64, currState proto.TaskState, err error) {
 			zap.Int64("task-id", id), zap.Error(err2))
 	} else {
 		onTaskFinished(proto.TaskStateFailed, err)
-		// A failed initialization has no scheduler goroutine to wake cleanup.
-		sm.notifyCleanup()
 	}
 }
 
@@ -430,19 +430,31 @@ func (sm *Manager) startScheduler(basicTask *proto.TaskBase, allocateSlots bool,
 	})
 }
 
-// handleImportInitFailure uses only SYSTEM metadata. The cleaner reacquires
-// and validates the target runtime independently before touching the table.
+// handleImportInitFailure starts reversion using SYSTEM metadata. Recovery
+// must complete before publishing a terminal state to CANCEL IMPORT JOB.
 func (sm *Manager) handleImportInitFailure(task *proto.Task, initErr error) {
 	switch {
 	case task.State == proto.TaskStateCancelling:
 		initErr = errors.New(storage.TaskCancelMessage)
 	case task.State == proto.TaskStateReverting:
+		if kerneltype.IsNextGen() {
+			if busy, err := checkImportWriters(sm.ctx, sm.taskMgr, task); busy || err != nil {
+				if err != nil {
+					sm.logger.Warn("check import writer attempts", zap.Error(err))
+				}
+				return
+			}
+		}
 		active, err := sm.taskMgr.GetActiveSubtasks(sm.ctx, task.ID)
 		if err != nil {
 			sm.logger.Warn("check remaining import subtasks failed", zap.Int64("task-id", task.ID), zap.Error(err))
 			return
 		}
 		if len(active) != 0 {
+			return
+		}
+		if kerneltype.IsNextGen() {
+			sm.recoverImport(task)
 			return
 		}
 		if task.Error != nil {
@@ -452,7 +464,7 @@ func (sm *Manager) handleImportInitFailure(task *proto.Task, initErr error) {
 		return
 	case goerrors.Is(initErr, dxfutil.ErrTaskSessionUnavailable):
 		return
-	case task.State == proto.TaskStatePending:
+	case task.State == proto.TaskStatePending && kerneltype.IsClassic():
 		sm.failTask(task.ID, task.State, initErr)
 		return
 	}
@@ -460,6 +472,39 @@ func (sm *Manager) handleImportInitFailure(task *proto.Task, initErr error) {
 	if err := sm.taskMgr.RevertTask(sm.ctx, task.ID, task.State, initErr); err != nil {
 		sm.logger.Warn("failed to revert import after scheduler init failure", zap.Int64("task-id", task.ID), zap.Error(err))
 	}
+}
+
+// Target acquisition and DDL can block. Keep this task out of the terminal
+// cleanup batch and let the next scheduler tick retry transient failures.
+func (sm *Manager) recoverImport(task *proto.Task) {
+	factory := getCleanerFactory(task.Type)
+	if factory == nil {
+		sm.logger.Error("import cleaner missing", zap.Int64("task-id", task.ID))
+		return
+	}
+	recovery, ok := factory().(interface {
+		RecoverImport(context.Context, *proto.Task) error
+	})
+	if !ok {
+		sm.logger.Error("import recovery unavailable", zap.Int64("task-id", task.ID))
+		return
+	}
+	if _, loaded := sm.recovering.LoadOrStore(task.ID, struct{}{}); loaded {
+		return
+	}
+	sm.schedulerWG.RunWithLog(func() {
+		defer sm.recovering.Delete(task.ID)
+		if err := recovery.RecoverImport(sm.ctx, task); err != nil {
+			sm.logger.Warn("recover import after scheduler initialization failure", zap.Int64("task-id", task.ID), zap.Error(err))
+			return
+		}
+		if err := sm.taskMgr.RevertedTask(sm.ctx, task.ID); err != nil {
+			sm.logger.Warn("complete import reversion", zap.Int64("task-id", task.ID), zap.Error(err))
+			return
+		}
+		onTaskFinished(proto.TaskStateReverted, task.Error)
+		sm.notifyCleanup()
+	})
 }
 
 func (sm *Manager) notifyCleanup() {

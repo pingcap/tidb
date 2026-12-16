@@ -846,18 +846,33 @@ func (s failingImportScheduler) Init() error {
 	return errors.New("persistent scheduler initialization failure")
 }
 
+type retryingImportCleaner struct {
+	importinto.ImportCleaner
+	calls atomic.Int32
+}
+
+func (c *retryingImportCleaner) RecoverImport(ctx context.Context, task *proto.Task) error {
+	if c.calls.Add(1) == 1 {
+		return errors.New("target runtime temporarily unavailable")
+	}
+	return c.ImportCleaner.RecoverImport(ctx, task)
+}
+
 func TestImportCleanupAfterInitFailure(t *testing.T) {
-	t.Run("failed", func(t *testing.T) { testImportWriterDrain(t, "init") })
-	t.Run("cancelled", func(t *testing.T) { testImportWriterDrain(t, "persistent") })
+	for _, scenario := range []string{"failed", "persistent", "unverified", "wrong table", "wrong schema", "delayed"} {
+		t.Run(scenario, func(t *testing.T) { testImportWriterDrain(t, "", scenario) })
+	}
 }
 
 func TestImportReplicaWriterDrain(t *testing.T) {
 	for _, outcome := range []string{"cancelled", "failed"} {
-		t.Run(outcome, func(t *testing.T) { testImportWriterDrain(t, outcome) })
+		for _, scenario := range []string{"local", "stale step", "lost registration"} {
+			t.Run(outcome+"/"+scenario, func(t *testing.T) { testImportWriterDrain(t, outcome, scenario) })
+		}
 	}
 }
 
-func testImportWriterDrain(t *testing.T, outcome string) {
+func testImportWriterDrain(t *testing.T, outcome, scenario string) {
 	if kerneltype.IsClassic() {
 		t.Skip("NextGen import recovery")
 	}
@@ -886,6 +901,20 @@ func testImportWriterDrain(t *testing.T, outcome string) {
 		ColumnarStoreType: "columnar", DisableTiKVImportMode: true,
 	}})
 	require.NoError(t, err)
+	if scenario == "wrong table" || scenario == "wrong schema" {
+		tk.MustExec("create table other(a int)")
+		other, err := dom.InfoSchema().TableByName(ctx, db.Name, ast.NewCIStr("other"))
+		require.NoError(t, err)
+		var plan taskinfo.TaskMeta
+		require.NoError(t, json.Unmarshal(meta, &plan))
+		if scenario == "wrong table" {
+			plan.Plan.TableInfo = other.Meta()
+		} else {
+			plan.Plan.DBID = db.ID + 10000
+		}
+		meta, err = json.Marshal(plan)
+		require.NoError(t, err)
+	}
 	require.NoError(t, dom.AlterTableMode(ctx, model.AlterTableModeTarget{
 		SchemaID: db.ID, SchemaName: db.Name, TableID: current().ID, TableName: current().Name,
 		TargetMode: model.TableModeImport, ImportJobID: jobID,
@@ -905,36 +934,88 @@ func testImportWriterDrain(t *testing.T, outcome string) {
 	subs, err := mgr.GetActiveSubtasks(ctx, taskID)
 	require.NoError(t, err)
 	require.Len(t, subs, 1)
-	if outcome == "persistent" {
-		testutil.ReduceCheckInterval(t)
-		require.NoError(t, mgr.StartSubtask(ctx, subs[0].ID, "writer"))
+	testutil.ReduceCheckInterval(t)
+	if scenario == "persistent" || scenario == "unverified" || scenario == "delayed" {
+		if scenario == "unverified" {
+			require.NoError(t, mgr.StartSubtask(ctx, subs[0].ID, "writer"))
+		}
+		execID := "writer"
+		if scenario != "delayed" {
+			require.NoError(t, mgr.DeleteDeadNodes(ctx, []string{"writer"}))
+			execID = "idle"
+			require.NoError(t, mgr.InitMeta(ctx, execID, handle.GetTargetScope()))
+		}
+		idle, err := taskexecutor.NewManager(ctx, store, execID, mgr, proto.NodeResourceForTest)
+		require.NoError(t, err)
+		require.NoError(t, idle.Start())
+		defer idle.Stop()
 		require.NoError(t, mgr.CancelTask(ctx, taskID))
 		var attempts atomic.Int32
 		scheduler.RegisterSchedulerFactory(proto.ImportInto, func(context.Context, *proto.Task, scheduler.Param) scheduler.Scheduler {
 			return failingImportScheduler{attempts: &attempts}
 		})
 		defer scheduler.RegisterSchedulerFactory(proto.ImportInto, importinto.NewImportScheduler)
-		owner := scheduler.NewManager(ctx, store, mgr, "writer", proto.NodeResourceForTest)
+		retry := &retryingImportCleaner{}
+		blocked, resume := make(chan struct{}), make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(resume) })
+		if scenario == "delayed" {
+			scheduler.RegisterCleanerFactory(proto.ImportInto, func() scheduler.Cleaner { return retry })
+			defer scheduler.RegisterCleanerFactory(proto.ImportInto, func() scheduler.Cleaner { return &importinto.ImportCleaner{} })
+			hold := sync.OnceFunc(func() {
+				close(blocked)
+				<-resume
+			})
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+				if job.Type == model.ActionAlterTableMode {
+					hold()
+				}
+			})
+		}
+		owner := scheduler.NewManager(ctx, store, mgr, execID, proto.NodeResourceForTest)
 		owner.Start()
 		defer owner.Stop()
-		require.Eventually(t, func() bool { return attempts.Load() >= 3 }, 5*time.Second, 10*time.Millisecond)
-		task, err = mgr.GetTaskByID(ctx, taskID)
-		require.NoError(t, err)
-		require.Equal(t, proto.TaskStateReverting, task.State)
-		require.NotNil(t, current().SuspendedTiFlashReplica)
-		require.NoError(t, mgr.CancelSubtask(ctx, "writer", taskID))
-		require.EventuallyWithT(t, func(c *assert.CollectT) {
-			job, err := importer.GetJob(ctx, conn, jobID, "root", true)
-			if assert.NoError(c, err) {
-				assert.Equal(c, "cancelled", job.Status)
+		defer unblock()
+		waitCtx, cancel := context.WithTimeout(ctx, 7*time.Second)
+		defer cancel()
+		waited := make(chan error, 1)
+		go func() { waited <- handle.WaitTaskDoneByKey(waitCtx, taskkey.ForJob(jobID)) }()
+		if scenario == "unverified" {
+			require.ErrorContains(t, <-waited, "writer")
+			task, err = mgr.GetTaskByID(ctx, taskID)
+			require.NoError(t, err)
+			require.Equal(t, proto.TaskStateAwaitingResolution, task.State)
+			require.ErrorContains(t, task.Error, "writer")
+			require.NotNil(t, current().SuspendedTiFlashReplica)
+			return
+		}
+		if scenario == "delayed" {
+			select {
+			case <-blocked:
+			case <-waitCtx.Done():
+				t.Fatal("reset was not submitted")
 			}
-		}, 10*time.Second, 50*time.Millisecond)
+			select {
+			case err := <-waited:
+				t.Fatalf("waiter returned before reset: %v", err)
+			case <-time.After(650 * time.Millisecond):
+			}
+			require.GreaterOrEqual(t, retry.calls.Load(), int32(2))
+			require.NotNil(t, current().SuspendedTiFlashReplica)
+			stillRunning, err := mgr.GetTaskByID(ctx, taskID)
+			require.NoError(t, err)
+			require.Equal(t, proto.TaskStateReverting, stillRunning.State)
+			unblock()
+		}
+		require.NoError(t, <-waited)
+		require.GreaterOrEqual(t, attempts.Load(), int32(2))
+		job, err := importer.GetJob(ctx, conn, jobID, "root", true)
+		require.NoError(t, err)
+		require.Equal(t, "cancelled", job.Status)
 		require.Equal(t, model.TableModeNormal, current().Mode)
 		require.NotNil(t, current().TiFlashReplica)
 		return
 	}
-	if outcome != "init" {
-		testutil.ReduceCheckInterval(t)
+	if outcome != "" {
 		ctrl := gomock.NewController(t)
 		started, stopping, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
 		unblock := sync.OnceFunc(func() { close(release) })
@@ -991,6 +1072,21 @@ func testImportWriterDrain(t *testing.T, outcome string) {
 			sch.Close()
 		}()
 		wait(stopping)
+		if scenario != "local" {
+			if scenario == "lost registration" {
+				require.NoError(t, mgr.DeleteDeadNodes(ctx, []string{"writer"}))
+			}
+			require.NoError(t, mgr.InitMeta(ctx, "idle", handle.GetTargetScope()))
+			// Simulate a late assignment from a balancer using an older task
+			// snapshot. Even a persisted move cannot transfer the attempt.
+			_, err := mgr.ExecuteSQLWithNewSession(ctx,
+				"update mysql.tidb_background_subtask set exec_id='idle' where id=%?", subs[0].ID)
+			require.NoError(t, err)
+			idle, err := taskexecutor.NewManager(ctx, store, "idle", mgr, proto.NodeResourceForTest)
+			require.NoError(t, err)
+			require.NoError(t, idle.Start())
+			defer idle.Stop()
+		}
 		// Keep RunSubtask blocked across multiple scheduler and executor ticks.
 		require.Never(t, func() bool { return sch.GetTask().State != proto.TaskStateReverting },
 			500*time.Millisecond, 20*time.Millisecond)
@@ -1015,18 +1111,25 @@ func testImportWriterDrain(t *testing.T, outcome string) {
 		require.Equal(t, outcome, job.Status)
 		return
 	}
-	require.NoError(t, mgr.StartSubtask(ctx, subs[0].ID, "writer"))
 	initErr := errors.New("replacement scheduler failed")
-	require.NoError(t, mgr.FailTask(ctx, taskID, proto.TaskStateRunning, initErr))
-	task, err = mgr.GetTaskByID(ctx, taskID)
-	require.NoError(t, err)
 	cleaner := &importinto.ImportCleaner{}
-	require.Error(t, cleaner.Clean(ctx, task))
-	require.NotNil(t, current().SuspendedTiFlashReplica)
+	require.NoError(t, mgr.CancelSubtask(ctx, "writer", taskID))
+	if scenario == "wrong table" || scenario == "wrong schema" {
+		require.NoError(t, mgr.FailTask(ctx, taskID, proto.TaskStateRunning, initErr))
+		task, err = mgr.GetTaskByID(ctx, taskID)
+		require.NoError(t, err)
+		require.ErrorContains(t, cleaner.Clean(ctx, task), "mismatch")
+		task, err = mgr.GetTaskByID(ctx, taskID)
+		require.NoError(t, err)
+		require.Equal(t, proto.TaskStateAwaitingResolution, task.State)
+		require.Equal(t, jobID, current().SuspendedTiFlashReplica.JobID)
+		job, err := importer.GetJob(ctx, conn, jobID, "root", true)
+		require.NoError(t, err)
+		require.Equal(t, "running", job.Status)
+		return
+	}
 	task, err = mgr.GetTaskByID(ctx, taskID)
 	require.NoError(t, err)
-	require.Equal(t, proto.TaskStateReverting, task.State)
-	require.NoError(t, mgr.CancelSubtask(ctx, "writer", taskID))
 	// A failed replacement must not use metadata for a different job.
 	require.NoError(t, mgr.FailTask(ctx, taskID, task.State, initErr))
 	task, err = mgr.GetTaskByID(ctx, taskID)

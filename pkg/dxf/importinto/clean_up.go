@@ -19,6 +19,8 @@ import (
 	"encoding/json"
 	goerrors "errors"
 	"strconv"
+	"strings"
+	"time"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
@@ -36,11 +38,14 @@ import (
 	"github.com/pingcap/tidb/pkg/executor/importer"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/ingestor/globalsort"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/lightning/log"
 	"github.com/pingcap/tidb/pkg/lightning/verification"
+	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/util"
+	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"go.uber.org/zap"
 )
@@ -94,16 +99,7 @@ func (*ImportCleaner) BatchClean(ctx context.Context, tasks []*proto.Task) error
 	meterTasks := make([]*proto.Task, 0, len(tasks))
 	fileGroups := make(map[string]*cleanFileGroup, len(tasks))
 	for _, task := range tasks {
-		taskMeta := &taskinfo.TaskMeta{}
-		err := json.Unmarshal(task.Meta, taskMeta)
-		if kerneltype.IsNextGen() && task.State == proto.TaskStateFailed {
-			if err != nil {
-				return awaitImportRepair(ctx, task, errors.Annotate(err, "invalid import recovery metadata"))
-			}
-			if task.Key != "" && task.Key != taskkey.ForJobInKeyspace(task.Keyspace, taskMeta.JobID) {
-				return awaitImportRepair(ctx, task, errors.New("import recovery job or keyspace mismatch"))
-			}
-		}
+		taskMeta, err := recoveryMeta(ctx, task)
 		if err != nil {
 			return err
 		}
@@ -197,10 +193,101 @@ func awaitImportRepair(ctx context.Context, task *proto.Task, cause error) error
 	return cause
 }
 
+func recoveryMeta(ctx context.Context, task *proto.Task) (*taskinfo.TaskMeta, error) {
+	m := &taskinfo.TaskMeta{}
+	err := json.Unmarshal(task.Meta, m)
+	if kerneltype.IsNextGen() && (task.State == proto.TaskStateFailed || task.State == proto.TaskStateReverting) {
+		if err != nil {
+			return nil, awaitImportRepair(ctx, task, errors.Annotate(err, "invalid import recovery metadata"))
+		}
+		if task.Key != "" && task.Key != taskkey.ForJobInKeyspace(task.Keyspace, m.JobID) {
+			return nil, awaitImportRepair(ctx, task, errors.New("import recovery job or keyspace mismatch"))
+		}
+	}
+	return m, err
+}
+
+// RecoverImport restores the target before DXF publishes reverted. External
+// files are still needed until then, so leave them for the terminal cleaner.
+func (*ImportCleaner) RecoverImport(ctx context.Context, task *proto.Task) error {
+	m, err := recoveryMeta(ctx, task)
+	if err != nil {
+		return err
+	}
+	return cleanTableMode(ctx, task, m)
+}
+
+// The plan can be stale or damaged. Validate against the independently stored
+// job in the target keyspace. A same-schema rename preserves the table ID.
+func validateRecoveryTarget(ctx context.Context, task *proto.Task, m *taskinfo.TaskMeta, store kv.Storage, mgr *storage.TaskManager) error {
+	var job *importer.JobInfo
+	err := mgr.WithNewSession(func(se sessionctx.Context) error {
+		var err error
+		job, err = importer.GetJob(ctx, se.GetSQLExecutor(), m.JobID, "", true)
+		return err
+	})
+	if goerrors.Is(err, exeerrors.ErrLoadDataJobNotFound) {
+		return awaitImportRepair(ctx, task, err)
+	}
+	if err != nil {
+		return err
+	}
+	plan := &m.Plan
+	if plan.TableInfo == nil || plan.TableInfo.ID != job.TableID || !strings.EqualFold(plan.DBName, job.TableSchema) {
+		return awaitImportRepair(ctx, task, errors.Errorf("import recovery target mismatch for job %d, expected table ID %d", job.ID, job.TableID))
+	}
+	// The durable job stores the schema name only. In the missing-ID case,
+	// distinguish a dropped database from a plan pointing at the wrong ID.
+	var mismatch bool
+	ctx = kv.WithInternalSourceType(ctx, kv.InternalDistTask)
+	err = kv.RunInNewTxn(ctx, store, false, func(_ context.Context, txn kv.Transaction) error {
+		reader := meta.NewReader(txn)
+		db, err := reader.GetDatabase(plan.DBID)
+		if err != nil {
+			return err
+		}
+		if db != nil {
+			mismatch = !strings.EqualFold(job.TableSchema, db.Name.O)
+			return nil
+		}
+		dbs, err := reader.ListDatabases()
+		if err != nil {
+			return err
+		}
+		for _, candidate := range dbs {
+			if strings.EqualFold(job.TableSchema, candidate.Name.O) {
+				table, err := reader.GetTable(candidate.ID, job.TableID)
+				mismatch = table != nil
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if mismatch {
+		return awaitImportRepair(ctx, task, errors.Errorf("import recovery schema mismatch for job %d, schema ID %d", job.ID, plan.DBID))
+	}
+	return nil
+}
+
+// Retry unavailable targets outside the shared cleanup batch.
+func retryImportRecovery(ctx context.Context, mgr *storage.TaskManager, task *proto.Task, cause error) error {
+	if task.State == proto.TaskStateFailed {
+		if err := mgr.RevertTask(ctx, task.ID, task.State, task.Error); err != nil {
+			return err
+		}
+	} else if !task.StateUpdateTime.IsZero() && time.Since(task.StateUpdateTime) > 2*time.Minute {
+		return awaitImportRepair(ctx, task, errors.New("import recovery could not obtain the target runtime"))
+	}
+	return cause
+}
+
 func cleanTableMode(ctx context.Context, task *proto.Task, taskMeta *taskinfo.TaskMeta) error {
 	// A scheduler initialization failure can bypass OnDone. Other terminal
 	// states already completed the restore before DXF finalized the task.
-	if kerneltype.IsNextGen() && (task.State != proto.TaskStateFailed || taskMeta.JobID == 0) {
+	if kerneltype.IsNextGen() && (taskMeta.JobID == 0 || (task.State != proto.TaskStateFailed && task.State != proto.TaskStateReverting)) {
 		return nil
 	}
 	taskManager, err := storage.GetTaskManager()
@@ -214,9 +301,18 @@ func cleanTableMode(ctx context.Context, task *proto.Task, taskMeta *taskinfo.Ta
 		if err != nil {
 			return err
 		}
-		if len(active) != 0 {
-			if err := taskManager.RevertTask(ctx, task.ID, proto.TaskStateFailed, task.Error); err != nil {
-				return err
+		busy, unresolved, err := storage.CheckImportWriters(ctx, taskManager, task)
+		if err != nil {
+			return err
+		}
+		if unresolved != nil {
+			return awaitImportRepair(ctx, task, unresolved)
+		}
+		if busy || len(active) != 0 {
+			if task.State == proto.TaskStateFailed {
+				if err := taskManager.RevertTask(ctx, task.ID, proto.TaskStateFailed, task.Error); err != nil {
+					return err
+				}
 			}
 			return errors.Errorf("waiting for import task %d to drain subtasks", task.ID)
 		}
@@ -225,19 +321,23 @@ func cleanTableMode(ctx context.Context, task *proto.Task, taskMeta *taskinfo.Ta
 		}
 		runtime, release, err := dxfutil.AcquireTaskRuntime(taskManager, task.Keyspace, dxfutil.GenHolderID("import-cleanup", task.ID))
 		if err != nil {
-			return err
+			return retryImportRecovery(ctx, taskManager, task, err)
 		}
 		defer release()
 		if err := dxfutil.CheckTaskRuntime(runtime, task.Keyspace); err != nil {
 			if goerrors.Is(err, dxfutil.ErrTaskSessionUnavailable) {
-				return err
+				return retryImportRecovery(ctx, taskManager, task, err)
 			}
 			return awaitImportRepair(ctx, task, err)
+		}
+		target := storage.NewTaskManager(runtime.SysSessionPool())
+		if err := validateRecoveryTarget(ctx, task, taskMeta, runtime.Store(), target); err != nil {
+			return err
 		}
 		if err := restoreImportReplica(ctx, runtime, taskMeta); err != nil {
 			return err
 		}
-		return storage.NewTaskManager(runtime.SysSessionPool()).WithNewSession(func(se sessionctx.Context) error {
+		return target.WithNewSession(func(se sessionctx.Context) error {
 			if task.Error != nil && storage.IsCancelledErr(task.Error) {
 				return importer.CancelJob(ctx, se.GetSQLExecutor(), taskMeta.JobID)
 			}

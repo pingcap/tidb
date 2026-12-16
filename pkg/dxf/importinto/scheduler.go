@@ -582,6 +582,12 @@ func (sch *importScheduler) OnDone(ctx context.Context, _ storage.TaskHandle, ta
 	}
 	// DXF drains all running subtasks before OnDone, including on cancellation.
 	if task.State == proto.TaskStateReverting {
+		if managesImportReplica(taskMeta) {
+			target := storage.NewTaskManager(sch.TaskRuntime.SysSessionPool())
+			if err := validateRecoveryTarget(ctx, task, taskMeta, sch.TaskRuntime.Store(), target); err != nil {
+				return err
+			}
+		}
 		sch.switchTiKV2NormalMode(ctx, task, logger)
 		sch.unregisterTask(ctx, task)
 	}

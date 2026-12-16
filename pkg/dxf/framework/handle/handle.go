@@ -160,7 +160,7 @@ func WaitTaskDoneOrPaused(ctx context.Context, id int64) error {
 func WaitTaskDoneOrPausedWithResult(ctx context.Context, id int64) (*proto.Task, error) {
 	logger := logutil.Logger(ctx).With(zap.Int64("task-id", id))
 	_, err := WaitTask(ctx, id, func(t *proto.TaskBase) bool {
-		return t.IsDone() || t.State == proto.TaskStatePaused
+		return t.IsDone() || t.State == proto.TaskStatePaused || importNeedsRepair(t)
 	})
 	if err != nil {
 		return nil, err
@@ -186,10 +186,14 @@ func WaitTaskDoneOrPausedWithResult(ctx context.Context, id int64) (*proto.Task,
 	case proto.TaskStatePaused:
 		logger.Info("task paused")
 		return found, nil
-	case proto.TaskStateFailed:
+	case proto.TaskStateFailed, proto.TaskStateAwaitingResolution:
 		return found, errors.Errorf("task stopped with state %s, err %v", found.State, found.Error)
 	}
 	return found, nil
+}
+
+func importNeedsRepair(task *proto.TaskBase) bool {
+	return kerneltype.IsNextGen() && task.Type == proto.ImportInto && task.State == proto.TaskStateAwaitingResolution
 }
 
 // WaitTaskDoneByKey waits for a task done by task key.
@@ -202,10 +206,23 @@ func WaitTaskDoneByKey(ctx context.Context, taskKey string) error {
 	if err != nil {
 		return err
 	}
-	_, err = WaitTask(ctx, task.ID, func(t *proto.TaskBase) bool {
-		return t.IsDone()
+	finished, err := WaitTask(ctx, task.ID, func(t *proto.TaskBase) bool {
+		if kerneltype.IsNextGen() && t.Type == proto.ImportInto && t.State == proto.TaskStateFailed {
+			// Older schedulers publish failed before the cleaner runs. Wait for
+			// archival, or for cleanup to move it back to recovery.
+			_, lookupErr := taskManager.GetTaskBaseByID(ctx, t.ID)
+			return goerrors.Is(lookupErr, storage.ErrTaskNotFound)
+		}
+		return t.IsDone() || importNeedsRepair(t)
 	})
-	return err
+	if err != nil || !importNeedsRepair(finished) {
+		return err
+	}
+	current, err := taskManager.GetTaskByIDWithHistory(ctx, task.ID)
+	if err != nil {
+		return err
+	}
+	return errors.Errorf("import task %d requires repair before cancellation can finish: %v", task.ID, current.Error)
 }
 
 // WaitTask waits for a task until it meets the matchFn.
