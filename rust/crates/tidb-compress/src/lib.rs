@@ -27,7 +27,7 @@ use tidb_jemalloc as _;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::sync::{Arc, LazyLock};
 
-use flate2::read::GzDecoder;
+use flate2::bufread::GzDecoder;
 use flate2::{Compress, Compression, Crc, FlushCompress, Status};
 use snap::raw::{max_compress_len, Encoder};
 
@@ -311,19 +311,105 @@ impl Drop for GzipWriter {
 /// errors are returned by the normal `Read` implementation. `close` is a
 /// no-op, matching Go's reader, which never closes the caller's reader.
 pub struct GzipReader {
-    inner: BufReader<Box<GzDecoder<ReaderSource>>>,
+    inner: BufReader<Box<Members>>,
     failed_header: bool,
     buffer_reads: bool,
 }
 
+/// The compressed input under the decoder: the caller's reader behind a
+/// buffer the pooled reader keeps across resets.
+struct Source {
+    reader: ReaderSource,
+    buffer: Box<[u8]>,
+    pos: usize,
+    cap: usize,
+}
+
+impl Source {
+    /// A placeholder that owns no buffer, swapped in while the decoder's
+    /// source is rebound.
+    fn placeholder() -> Self {
+        Self { reader: Box::new(io::empty()), buffer: Box::default(), pos: 0, cap: 0 }
+    }
+}
+
+impl Read for Source {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        let available = self.fill_buf()?;
+        let count = available.len().min(output.len());
+        output[..count].copy_from_slice(&available[..count]);
+        self.consume(count);
+        Ok(count)
+    }
+}
+
+impl BufRead for Source {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.pos >= self.cap {
+            self.cap = self.reader.read(&mut self.buffer)?;
+            self.pos = 0;
+        }
+        Ok(&self.buffer[self.pos..self.cap])
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.pos = (self.pos + amount).min(self.cap);
+    }
+}
+
+/// Go `gzip.Reader` in its default multistream mode: when one member ends,
+/// the next header is read unless the input is exhausted, so concatenated
+/// members decode as one stream and trailing bytes that are no member fail.
+struct Members {
+    decoder: GzDecoder<Source>,
+}
+
+impl Members {
+    fn new() -> Self {
+        Self {
+            decoder: GzDecoder::new(Source {
+                reader: Box::new(io::empty()),
+                buffer: vec![0; GZIP_READ_BUFFER_SIZE].into_boxed_slice(),
+                pos: 0,
+                cap: 0,
+            }),
+        }
+    }
+
+    fn reset(&mut self, reader: ReaderSource) {
+        let mut source = self.decoder.reset(Source::placeholder());
+        source.reader = reader;
+        source.pos = 0;
+        source.cap = 0;
+        self.decoder.reset(source);
+    }
+
+    /// Starts the next member over the input the last one left.
+    fn next_member(&mut self) {
+        let source = self.decoder.reset(Source::placeholder());
+        self.decoder.reset(source);
+    }
+}
+
+impl Read for Members {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let count = self.decoder.read(output)?;
+            if count != 0 || output.is_empty() {
+                return Ok(count);
+            }
+            if self.decoder.get_mut().fill_buf()?.is_empty() {
+                return Ok(0);
+            }
+            self.next_member();
+        }
+    }
+}
+
 impl GzipReader {
     fn new() -> Self {
-        let source: ReaderSource = Box::new(io::empty());
         Self {
-            inner: BufReader::with_capacity(
-                GZIP_READ_BUFFER_SIZE,
-                Box::new(GzDecoder::new(source)),
-            ),
+            inner: BufReader::with_capacity(GZIP_READ_BUFFER_SIZE, Box::new(Members::new())),
             failed_header: false,
             buffer_reads: false,
         }
@@ -487,6 +573,36 @@ mod tests {
         let mut output = Vec::new();
         reader.read_to_end(&mut output).unwrap();
         assert_eq!(output, b"second member");
+        GzipReaderPool.put(reader);
+    }
+
+    /// Go `gzip.Reader` is multistream by default: concatenated members read
+    /// as one stream, and bytes after a member that are no member are an
+    /// error.
+    #[test]
+    fn reader_reads_concatenated_members_as_go_multistream() {
+        fn member(bytes: &[u8]) -> Vec<u8> {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(bytes).unwrap();
+            encoder.finish().unwrap()
+        }
+        let mut reader = GzipReaderPool.get();
+        let mut input = member(b"first ");
+        input.extend(member(&vec![b'x'; 40 * 1024]));
+        input.extend(member(b" last"));
+        reader.reset(Cursor::new(input)).unwrap();
+        let mut output = Vec::new();
+        reader.read_to_end(&mut output).unwrap();
+        let mut expected = b"first ".to_vec();
+        expected.extend(vec![b'x'; 40 * 1024]);
+        expected.extend(b" last");
+        assert_eq!(output, expected);
+
+        let mut trailing = member(b"ok");
+        trailing.extend(b"garbage");
+        reader.reset(Cursor::new(trailing)).unwrap();
+        assert!(reader.read_to_end(&mut Vec::new()).is_err());
         GzipReaderPool.put(reader);
     }
 

@@ -10661,6 +10661,7 @@ dependencies = [
  "tidb-build-tags",
  "tidb-cgroup",
  "tidb-codec",
+ "tidb-compress",
  "tidb-config-configtypes",
  "tidb-config-kerneltype",
  "tidb-copr",
