@@ -454,16 +454,6 @@ impl PreparedStatementRegistry {
         self.statements.get(&statement_id)
     }
 
-    fn remember_parameter_types(
-        &mut self,
-        statement_id: u32,
-        parameter_types: &[PreparedParameterType],
-    ) {
-        if let Some(statement) = self.statements.get_mut(&statement_id) {
-            statement.parameter_types = Some(parameter_types.to_vec());
-        }
-    }
-
     fn remove<S: QuerySession>(
         &mut self,
         statement_id: u32,
@@ -586,44 +576,6 @@ impl PreparedStatementRegistry {
         statement.bound_long_data_bytes =
             statement.bound_long_data_bytes.saturating_add(chunk_size);
         Ok(())
-    }
-
-    /// Go's `stmt.Reset()` call inside `handleStmtExecute`, run right after
-    /// `parseBinaryParams` has read the buffers
-    /// (`pkg/server/conn_stmt.go:212-217`): long data is consumed by exactly
-    /// one execute and never leaks into the next one.
-    fn take_bound_params<S: QuerySession>(
-        &mut self,
-        statement_id: u32,
-        session: &mut S,
-    ) -> Vec<Option<Vec<u8>>> {
-        let Some(statement) = self.statements.get_mut(&statement_id) else {
-            return Vec::new();
-        };
-        let bounds = if statement.bound_params.iter().any(Option::is_some) {
-            statement.bound_params.iter_mut().map(Option::take).collect()
-        } else {
-            Vec::new()
-        };
-        statement.clear_bound_params(session);
-        bounds
-    }
-
-    fn long_data_error(&self, statement_id: u32, connection_id: u64) -> Option<SqlQueryError> {
-        let statement = self.statements.get(&statement_id)?;
-        if statement.bound_params_mem_quota_exceeded {
-            let error = tidb_sqlkiller::memory_exceed_for_query(connection_id);
-            return Some(SqlQueryError::from(error));
-        }
-        if statement.bound_params_too_large {
-            return Some(SqlQueryError::from(
-                tidb_terror::MysqlError::from_terror(
-                    &tidb_server_err::servererr_errors::ERR_NET_PACKET_TOO_LARGE
-                        .gen_with_stack_by_args(&[]),
-                ),
-            ));
-        }
-        None
     }
 
     fn open_cursor(&mut self, statement_id: u32, state: CursorResultSet) -> Option<CursorResultSet> {
@@ -753,14 +705,6 @@ impl<O> crate::connection_writers::ClientErrorRecorder for ClientErrorRecordingO
 impl<O: ConnectionPacketOutput> ConnectionPacketOutput for ClientErrorRecordingOutput<O> {
     fn write_packet(&mut self, sequence: u8, payload: &[u8]) -> Result<u8, MysqlConnectionError> {
         self.inner.write_packet(sequence, payload)
-    }
-
-    fn write_packets(
-        &mut self,
-        sequence: u8,
-        payloads: &[&[u8]],
-    ) -> Result<u8, MysqlConnectionError> {
-        self.inner.write_packets(sequence, payloads)
     }
 
     fn record_client_error(&self, code: u16) {

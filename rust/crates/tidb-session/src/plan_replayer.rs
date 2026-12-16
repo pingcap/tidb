@@ -18,8 +18,6 @@
 //! `tidb_domain::plan_replayer::dump_plan_replayer_info`; this file gives it
 //! the session's seams and the archive in the global external storage.
 
-use std::cell::RefCell;
-use std::collections::BTreeMap;
 
 use tidb_datatype::Datum;
 use tidb_domain::plan_replayer as replayer;
@@ -518,25 +516,6 @@ impl tidb_domain::extract::ExtractSessionContext for ExtractWorkerSession {
         };
         run(&seams)
     }
-}
-
-/// Go `%?` of a string parameter.
-fn quote(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
-    out.push('\'');
-    for character in value.chars() {
-        match character {
-            '\'' => out.push_str("\\'"),
-            '\\' => out.push_str("\\\\"),
-            '\0' => out.push_str("\\0"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\u{1a}' => out.push_str("\\Z"),
-            character => out.push(character),
-        }
-    }
-    out.push('\'');
-    out
 }
 
 /// Go `PlanReplayerExec`'s `sctx`.

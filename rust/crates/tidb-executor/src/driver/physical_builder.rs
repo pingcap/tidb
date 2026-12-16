@@ -338,9 +338,6 @@ impl Drop for DmlExec {
     }
 }
 
-/// A reader's pushed plan nodes (leaf first) and its select-result root.
-type CopChain = (Vec<CopPlanId>, i64);
-
 /// Go `RuntimeStatsColl.RegisterStats(id, &RuntimeStatsWithConcurrencyInfo{..})`
 /// with one `name:num` (`name:OFF` for `num == 0`).
 fn register_concurrency_info(ctx: &crate::StmtContext, plan: &PhysicalPlan, name: &str, num: usize) {
@@ -8152,7 +8149,7 @@ pub(super) fn open_query(
     };
     // Go `recordSet.Fields()` reads the names captured before optimization.
     let output_names = forwarded_output_names_shared(physical);
-    let current_db = ctx.current_database_name().unwrap_or_default();
+    let current_db = ctx.current_database_shared().cloned();
     crate::notify_before_executor_first_run(ctx)?;
     super::RecordSet::open(root, columns, ctx.statement_memory())
         .map(|record_set| record_set.with_output_names(output_names, current_db))
@@ -8170,7 +8167,7 @@ pub(super) fn open_show(
     let root = build(physical, catalog, ctx)?;
     let columns = physical_result_columns(physical, root.schema());
     let output_names = forwarded_output_names_shared(physical);
-    let current_db = ctx.current_database_name().unwrap_or_default();
+    let current_db = ctx.current_database_shared().cloned();
     crate::notify_before_executor_first_run(ctx)?;
     super::RecordSet::open(root, columns, ctx.statement_memory())
         .map(|record_set| record_set.with_output_names(output_names, current_db))

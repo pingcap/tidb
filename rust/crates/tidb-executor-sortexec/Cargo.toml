@@ -61,6 +61,7 @@ tidb-mathutil = { path = "../tidb-mathutil", features = ["intest"] }
 tidb-memory = { path = "../tidb-memory", features = ["failpoints", "intest", "jemalloc"] }
 tidb-memoryusagealarm = { path = "../tidb-memoryusagealarm", features = ["failpoints", "intest", "jemalloc", "testexport"] }
 tidb-plancodec = { path = "../tidb-plancodec", features = ["failpoints", "intest", "jemalloc"] }
+tidb-planner = { path = "../tidb-planner", features = ["test-util"] }
 tidb-planner-core-operator-physicalop = { path = "../tidb-planner-core-operator-physicalop", features = ["test-util"] }
 tidb-printer = { path = "../tidb-printer", features = ["intest"] }
 tidb-redact = { path = "../tidb-redact", features = ["intest"] }

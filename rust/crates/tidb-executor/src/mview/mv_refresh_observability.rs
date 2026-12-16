@@ -18,10 +18,6 @@
 //! run, executing nothing.
 
 use super::mview_refresh::MviewRefreshExec as _;
-use super::mlog_purge::MlogPurgeExec as _;
-use super::mview_compare::MviewCompareExec as _;
-use super::mview_task::MviewTaskExec as _;
-use super::mview_show::MviewShowExec as _;
 use tidb_ast::{RefreshMaterializedViewMode, RefreshMaterializedViewStmt};
 use tidb_datatype::{Datum, FieldType};
 use tidb_driver_error::DriverError;

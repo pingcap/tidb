@@ -1122,10 +1122,6 @@ impl CheckpointAdvancer {
         self.stop_subscriber();
     }
 
-    /// The subscriber, for tests.
-    pub fn with_subscriber<R>(&self, f: impl FnOnce(Option<&mut FlushSubscriber>) -> R) -> R {
-        f(lock(&self.subscriber).as_mut())
-    }
 }
 
 /// Go `errors.Cause(e.Err) == context.Canceled`.

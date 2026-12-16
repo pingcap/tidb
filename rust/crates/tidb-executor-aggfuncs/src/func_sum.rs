@@ -236,7 +236,6 @@ macro_rules! delegate_agg_func {
         }
     };
 }
-pub(crate) use delegate_agg_func;
 
 impl AggFunc for Sum4Float64 {
     delegate_agg_func!(Sum4Float64);

@@ -20,7 +20,6 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use tidb_goruntime::sync::Mutex;
 
 use tidb_chunk::{chunk::Chunk, row::Row};
 use tidb_datatype::FieldType;

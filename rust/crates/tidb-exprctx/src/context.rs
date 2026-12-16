@@ -19,8 +19,7 @@
 //! the seam is the dependency-leaf [`tidb_datatype::Datum`].
 
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use tidb_datatype::Datum;
 
 /// What the first optimization round tells Go `planner.optimize` about the

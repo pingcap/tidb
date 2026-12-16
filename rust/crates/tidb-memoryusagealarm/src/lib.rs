@@ -23,7 +23,6 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
@@ -37,7 +36,7 @@ use tidb_datatype::EXPLAIN_FORMAT_ROW;
 use tidb_log::{Field, Value};
 
 use tidb_logutil::bg_logger;
-use tidb_memory::{format_bytes, Tracker};
+use tidb_memory::format_bytes;
 use tidb_plancodec::decode_binary_plan_for_connection;
 use tidb_sessmgr::processinfo::{zero_time, ProcessInfo, SessionManager};
 

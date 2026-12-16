@@ -20,7 +20,6 @@
 //! This is distinct from the `process` module, which owns the process
 //! registry and kill-target trait a server front end wires in.
 
-use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 use crate::*;
 
 impl Session {

@@ -41,7 +41,7 @@ use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::{compose_cnf_condition, extract_columns};
 
 use tidb_planner_cardinality::join::{
-    FullJoinRowCountInput, JoinKeyEstimate, estimate_full_join_row_count,
+    FullJoinRowCountInput, estimate_full_join_row_count,
 };
 use tidb_planner_core_base::ColumnIdAllocator;
 use tidb_planner_core_base::LogicalJoinType;

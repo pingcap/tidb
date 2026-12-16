@@ -18,7 +18,6 @@
 //! Mirrors Go's `PlanBuilder.buildInsert` / `buildUpdate` / `buildDelete` and
 //! the `executor` package's `InsertExec` / `UpdateExec` / `DeleteExec`.
 
-use crate::WithStatementStore as _;
 pub use tidb_planner::plan_cache::{PlanCacheExecution, PlanCacheStmt, build_prepared_dml_plan};
 pub(crate) use tidb_planner::dml_optimize::*;
 use crate::KvTableReader;
@@ -3364,11 +3363,13 @@ pub(crate) fn kv_handle(id: &TableHandle) -> Result<tidb_kv::Handle, DriverError
 /// replace it, a schema change does).
 ///
 /// [`ExecMemo`]: tidb_planner_core_operator_physicalop::ExecMemo
+#[cfg(any(test, feature = "test-util"))]
 static UPDATE_TABLE_META_BUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// How many times an UPDATE built its target's [`UpdateTableMeta`] in this
 /// process (a cached plan over an unchanged table builds it once).
 #[must_use]
+#[cfg(any(test, feature = "test-util"))]
 pub fn update_table_meta_builds() -> u64 {
     UPDATE_TABLE_META_BUILDS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -3407,6 +3408,7 @@ impl UpdateTableMeta {
     }
 
     fn build(table: &TableEntry, kv: Option<std::sync::Arc<tidb_table::tables::TableCommon>>) -> Self {
+        #[cfg(any(test, feature = "test-util"))]
         UPDATE_TABLE_META_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut column_list = table.column_list();
         // Go exposes the heap handle to expressions and assignment admission,

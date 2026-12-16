@@ -47,34 +47,6 @@ impl Session {
         self.privilege_extras.set_auth_plugin(auth_plugin);
     }
 
-    /// Checks one already-resolved table name without rebuilding an AST path.
-    pub(crate) fn require_named_table_privilege(
-        &self,
-        database: &str,
-        table: &str,
-        privilege: tidb_mysql::PrivilegeType,
-    ) -> Result<(), DriverError> {
-        let granted =
-            match tidb_privilege::verification::mem_db_verdict_mask(database, privilege.bit()) {
-                Some(verdict) => verdict,
-                None => self.has_scoped_privilege(database, table, privilege),
-            };
-        if granted {
-            return Ok(());
-        }
-        let Some((_, user, host)) = self.privilege_context() else {
-            return Ok(());
-        };
-        Err(DriverError::from(
-            tidb_plannererrors::ERR_TABLEACCESS_DENIED.gen_with_stack_by_args(&[
-                privilege.print_name().into(),
-                user.to_owned().into(),
-                host.to_owned().into(),
-                (go_to_lower(table)).into(),
-            ]),
-        ))
-    }
-
     /// Go `buildShow` (`planbuilder.go:3632`) for SHOW STATS_META,
     /// STATS_HISTOGRAMS, STATS_BUCKETS and STATS_LOCKED: SELECT on the
     /// `mysql` table the parser names, refused as the `SHOW` command.
@@ -271,23 +243,6 @@ impl Session {
             });
             admin || database.is_some_and(|database| bypass.iter().any(|target| target == database))
         }))
-    }
-
-    /// An owned [`Self::has_dynamic_privilege`] for the checks Go makes while
-    /// building and evaluating an extension function. `None` is an
-    /// unrestricted session.
-    #[must_use]
-    pub(crate) fn dynamic_privilege_check(&self) -> Option<tidb_sessionctx::DynamicPrivilegeCheck> {
-        self.privilege_context()?;
-        self.statement_account().as_ref().map(dynamic_privilege_check_over)
-    }
-
-    /// Go `privilege.Manager.RequestVerification(activeRoles, ...)` for the
-    /// planner: whether this session's account, with its active roles, holds
-    /// a privilege. `None` is a session that enforces no privileges.
-    pub(crate) fn session_privilege_check(&self) -> Option<tidb_sessionctx::SessionPrivilegeCheck> {
-        self.privilege_context()?;
-        self.statement_account().as_ref().map(session_privilege_check_over)
     }
 
     /// [`Self::has_scoped_privilege`] at table scope, the name the executor
@@ -932,17 +887,6 @@ impl Session {
         self.with_txn_catalog(overlay)?
     }
 
-    /// Go `privilege.Manager.RequestVerificationWithUser` for the planner's
-    /// view expansion: whether an account -- matched against the stored ones by
-    /// host pattern, with its default roles -- holds a privilege. `None` is a
-    /// session that enforces no privileges (Go's nil manager).
-    pub(crate) fn request_verification_with_user(
-        &self,
-    ) -> Option<tidb_sessionctx::ViewDefinerPrivilegeCheck> {
-        self.privilege_context()?;
-        self.statement_account().as_ref().map(view_definer_privilege_check_over)
-    }
-
     /// Go `Preprocess`'s walk alone, for a caller that records nothing on
     /// the statement (an internal refresh's own session).
     pub(crate) fn ddl_preprocess(
@@ -1496,22 +1440,6 @@ impl Session {
     #[must_use]
     pub(crate) const fn privilege_checks_bypassed(&self) -> bool {
         self.privilege_bypassed
-    }
-
-    /// Points this session at a different account table for one statement,
-    /// answering the one it was using.
-    ///
-    /// Unlike [`Self::attach_privileges`] this touches nothing else: the
-    /// session's active roles are its own state, and a front end that runs an
-    /// account statement against a scratch copy of the table -- which is how
-    /// a node whose registry is a read of somebody else's `mysql.*` validates
-    /// the statement before persisting it -- must be able to put the live
-    /// table back without a `SET ROLE` silently reverting to the defaults.
-    pub fn swap_privileges(
-        &mut self,
-        registry: tidb_privilege::PrivilegeRegistry,
-    ) -> Option<tidb_privilege::PrivilegeRegistry> {
-        self.privileges.replace(registry)
     }
 
     /// Joins this session to the server's shared GLOBAL-scope sysvar table

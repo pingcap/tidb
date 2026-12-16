@@ -41,7 +41,7 @@
 
 use std::ops::Range;
 
-use tidb_datatype::{ConversionFlags, Datum, FieldType, FieldTypeCode, Time, UNSPECIFIED_LENGTH};
+use tidb_datatype::{Datum, FieldType, FieldTypeCode, Time, UNSPECIFIED_LENGTH};
 use tidb_model::table_info::TableInfo;
 use tidb_sqlescape::{must_escape_sql, must_escape_sql_text, SqlArg};
 

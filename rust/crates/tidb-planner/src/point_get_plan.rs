@@ -193,22 +193,6 @@ pub fn try_fast_plan_checked(
     Ok(plan)
 }
 
-/// Go's fast-plan builder using the enclosing statement's plan-id counter.
-/// DML tries its point child before allocating the write root, while a plain
-/// query starts from a fresh counter; both call sites therefore share the
-/// same implementation without assigning fixed IDs by hand.
-pub fn try_fast_point_physical_plan_with_allocator(
-    select: &tidb_ast::SelectStmt,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &tidb_sessionctx::StmtContext,
-    plan_ids: &tidb_planner_core_base::PlanIdAllocator,
-) -> Result<Option<tidb_planner_core_operator_physicalop::PhysicalPlan>, DriverError> {
-    try_fast_point_physical_plan_with_allocator_mode(
-        select, catalog, current_db, ctx, plan_ids, false, &|_, _| true,
-    )
-}
-
 /// Go's `tryUpdatePointPlan` / `tryDeletePointPlan` retain the complete table
 /// row and its handle on the PointGet child instead of applying a SELECT-list
 /// projection. `check` is their `checkFastPlanPrivilege(ctx, dbName,
@@ -1046,29 +1030,6 @@ pub fn point_get_predicate_is_consumed(
         .point_get_indexes()
         .any(|index| index.read().unique && !index.has_prefix() && key_matches(&index.column_offsets));
     matches_unique_index
-}
-
-/// The partitions a single-table `SELECT` still reads, named as declared and
-/// in definition order -- Go's `PartitionProcessor` output, which is the list
-/// `EXPLAIN` fans a static-mode plan out over.
-///
-/// Two narrowings compose, in either order and both cumulative, exactly as
-/// [`crate::TableCommon::restrict_read_to_partitions`] composes them for the read
-/// itself: the statement's own `PARTITION (p, ...)` list, and whatever the
-/// `WHERE` pruned. Empty for an unpartitioned table.
-///
-/// An unresolvable `PARTITION (p)` name answers the FULL list rather than
-/// failing here: the read has already raised 1735 for it, and this is only
-/// ever asked for a plan that got built.
-pub fn single_table_ref(from: &Option<tidb_ast::Join>) -> Option<&tidb_ast::TableRef> {
-    let table_ref = sole_table_ref(from)?;
-    // A `PARTITION (...)` restriction is refused by `build_from`; declining
-    // the fast path here too keeps a point get from answering a statement the
-    // scan would have rejected.
-    if !table_ref.partitions.is_empty() {
-        return None;
-    }
-    Some(table_ref)
 }
 
 /// [`single_table_ref`] WITHOUT its fast-path refusal: the one table a `FROM`

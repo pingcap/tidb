@@ -1484,14 +1484,6 @@ impl PrivilegeRegistry {
         })
     }
 
-    /// SHOW CREATE USER reads every property from the shared global_priv image.
-    pub fn tls_require_clause(&self, user: &str, host: &str) -> String {
-        let rows = self.global_priv.lock().unwrap();
-        rows.iter()
-            .find(|row| row.user == user && row.host == host)
-            .map_or_else(|| "NONE".into(), |row| global_priv_require_str(&row.priv_json))
-    }
-
     // The caller holds the user lock through publication/retirement.
     /// REQUIRE replaces the entire raw policy while holding the account owner.
     #[cfg(test)]

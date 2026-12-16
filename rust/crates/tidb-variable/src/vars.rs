@@ -43,7 +43,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tidb_goruntime::sync::{Mutex, RwLock};
+use tidb_goruntime::sync::Mutex;
 
 use tidb_fixcontrol::OptimizerFixControl;
 
@@ -440,35 +440,6 @@ impl PrevStmtText {
                 self.present = false;
             }
         }
-    }
-
-    /// Stores an already-formatted previous statement text, reusing the internal buffer in place.
-    pub fn set_ready_str(&mut self, text: &str) {
-        self.rendered = std::sync::OnceLock::new();
-        self.params = None;
-        self.render = None;
-        self.redact_mode.clear();
-        self.text.clear();
-        self.text.push_str(text);
-        self.present = true;
-    }
-
-    /// Stores raw inputs for lazy rendering, reusing internal `String` buffers in place.
-    pub fn set_lazy(
-        &mut self,
-        text: &str,
-        redact_mode: &str,
-        params: Option<std::sync::Arc<[tidb_datatype::Datum]>>,
-        render: fn(&str, &str, Option<&[tidb_datatype::Datum]>) -> String,
-    ) {
-        self.present = true;
-        self.text.clear();
-        self.text.push_str(text);
-        self.redact_mode.clear();
-        self.redact_mode.push_str(redact_mode);
-        self.params = params;
-        self.render = Some(render);
-        self.rendered = std::sync::OnceLock::new();
     }
 
     /// Returns the rendered previous statement text, formatting lazily on first read.
@@ -2035,16 +2006,6 @@ impl SessionVars {
         }
     }
 
-    /// Reads a boolean system variable by pre-resolved registry index without hashing its name.
-    pub fn system_bool_at(&self, index: usize, default: bool) -> bool {
-        match self.system_value_at(index) {
-            Ok(value) => ["ON", "1", "TRUE", "YES"]
-                .iter()
-                .any(|on| value.eq_ignore_ascii_case(on)),
-            Err(_) => default,
-        }
-    }
-
     /// [`Self::system_value`] for a caller that already holds the variable's
     /// registry index (see [`crate::sysvar::StaticSysVarIndex`]), which skips
     /// only the name-to-index hash probe. Every other step, and the error a
@@ -2554,14 +2515,6 @@ impl SessionVars {
         std::mem::replace(&mut self.globals, globals)
     }
 
-    /// `SET GLOBAL name = DEFAULT`.
-    pub fn reset_global(&mut self, name: &str) -> Result<(), VarError> {
-        if name.eq_ignore_ascii_case("tidb_external_ts") {
-            return self.set_global(name, "0".into()).map(|_| ());
-        }
-        self.globals().reset(name)
-    }
-
     /// `SET INSTANCE name = DEFAULT`.
     pub fn reset_instance(&mut self, name: &str) -> Result<(), VarError> {
         self.globals().reset_instance(name)
@@ -2602,17 +2555,6 @@ impl SessionVars {
             return Ok(stored.clone());
         }
         Ok(global_system_variable_initial_value(def))
-    }
-
-    pub fn reset_system(&mut self, name: &str) -> Result<(), VarError> {
-        let def = get_sys_var(name).ok_or_else(|| {
-            tidb_terror::MysqlError::from_terror(
-                &crate::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            )
-        })?;
-        let value = global_system_variable_initial_value(def);
-        self.set_system(name, value).map(|_truncated| ())
     }
 
     /// Go `SetExecutor.setCharset` (`pkg/executor/set.go`): `SET NAMES`

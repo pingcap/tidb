@@ -1147,7 +1147,7 @@ mod account_tls_batch_handshake_tests {
     use crate::configured_user_store::ConfiguredUserStore;
     use crate::secure_transport::TransportKind;
     use std::net::TcpListener;
-    use tidb_privilege::{PrivilegeRegistry, SslType};
+    use tidb_privilege::PrivilegeRegistry;
 
     // Real TLS plus the exact transport-to-account handoff used by wire auth.
     fn handshake(client_kind: u8, tls12_only: bool, minimum: &str) -> (bool, bool, bool) {

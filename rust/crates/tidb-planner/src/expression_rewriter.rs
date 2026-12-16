@@ -130,7 +130,6 @@ use tidb_expr::column::{Column, CorrelatedColumn};
 use tidb_expr::constant::Constant;
 use tidb_expr::expr_util::builder::{FunctionBuilder, RealFunctionBuilder};
 use tidb_expr::expr_util::extract::set_expr_column_in_operand;
-use tidb_expr::expr_util::normal_form::into_cnf_items;
 #[cfg(test)]
 use tidb_expr::expr_util::normal_form::split_cnf_items;
 use tidb_expr::expr_util::predicates::{get_func_arg, get_row_len};

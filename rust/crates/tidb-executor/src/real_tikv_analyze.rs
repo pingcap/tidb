@@ -566,7 +566,7 @@ pub fn save_analyze_options(
     let mut args = Vec::with_capacity(to_save.len() * 8);
     // Go `writeSavedAnalyzeOption`: an option the statement did not set
     // writes the column DEFAULT, which the reader treats as unset.
-    let mut write_option = |sql: &mut String, args: &mut Vec<SqlArg>, raw: &AnalyzeOpts, opt_type: AnalyzeOptionType| {
+    let write_option = |sql: &mut String, args: &mut Vec<SqlArg>, raw: &AnalyzeOpts, opt_type: AnalyzeOptionType| {
         let Some(value) = raw.get(&opt_type) else {
             sql.push_str("DEFAULT");
             return;

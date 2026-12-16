@@ -121,7 +121,7 @@ use crate::expression_rewriter::{extract_cor_columns_by_schema_4_logical_plan, C
 use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_core_operator_logicalop::apply::LogicalApply;
 use tidb_planner_core_operator_logicalop::join::LogicalJoin;
-use tidb_planner_core_operator_logicalop::lock::{LogicalLock, SelectLockType};
+use tidb_planner_core_operator_logicalop::lock::LogicalLock;
 use tidb_planner_core_operator_logicalop::mem_table::{LogicalMemTable, MemTableColumn};
 use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
 use tidb_planner_core_rule::flags;

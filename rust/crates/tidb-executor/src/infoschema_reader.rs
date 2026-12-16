@@ -2503,7 +2503,7 @@ fn tidb_indexes_rows(catalog: &SessionExtendedInfoSchema, visibility: &SchemaVis
                             None => Datum::Null,
                         },
                         Datum::Int(index.read().id),
-                        text(if (!index.read().invisible) { "YES" } else { "NO" }),
+                        text(if !index.read().invisible { "YES" } else { "NO" }),
                         text(clustered),
                         Datum::Int(i64::from(index.read().global)),
                         predicate.clone(),

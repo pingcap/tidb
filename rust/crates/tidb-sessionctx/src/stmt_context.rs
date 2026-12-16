@@ -4058,23 +4058,6 @@ context_configuration! {
     }
 
 
-    /// Shares the statement's plan-cache-unqualified reason cell.
-    #[must_use]
-    pub fn with_plan_cache_unqualified(mut self, cell: Option<Arc<Mutex<String>>>) -> Self {
-        Arc::make_mut(&mut self.handles).plan_cache_unqualified = cell;
-        self
-    }
-
-    /// Shares the session's SQL CPU usages (Go `SessionVars.SQLCPUUsages`).
-    #[must_use]
-    pub fn with_sql_cpu_usages(
-        mut self,
-        usages: Option<Arc<tidb_ppcpuusage::SqlCpuUsages>>,
-    ) -> Self {
-        Arc::make_mut(&mut self.handles).sql_cpu_usages = usages;
-        self
-    }
-
     /// Installs the domain's statistics handle, type-erased (the executor's
     /// `StatsStmtCtx::with_stats_handle`).
     #[must_use]
@@ -4406,13 +4389,6 @@ context_configuration! {
     }
 
 
-    /// Attaches the live GLOBAL-variable reader used by expression builtins.
-    #[must_use]
-    pub fn with_global_sysvar_accessor(mut self, accessor: Arc<dyn GlobalSysvarAccessor>) -> Self {
-        Arc::make_mut(&mut self.handles).global_sysvars = Some(accessor);
-        self
-    }
-
     /// Attaches Go's typed `SessionVars.ActiveRoles` authority.
     #[must_use]
     pub fn with_active_roles(mut self, active_roles: Option<Arc<Vec<(String, String)>>>) -> Self {
@@ -4436,16 +4412,6 @@ context_configuration! {
     #[must_use]
     pub fn with_rand_session(mut self, rand_session: Arc<MysqlRng>) -> Self {
         Arc::make_mut(&mut self.handles).rand_session = Some(rand_session);
-        self
-    }
-
-    /// Attaches Go `session.BuiltinFunctionUsageInc`.
-    #[must_use]
-    pub fn with_builtin_function_usage_inc(
-        mut self,
-        builtin_function_usage_inc: Arc<dyn Fn(&str) + Send + Sync>,
-    ) -> Self {
-        Arc::make_mut(&mut self.handles).builtin_function_usage_inc = Some(builtin_function_usage_inc);
         self
     }
 
@@ -4630,13 +4596,6 @@ context_configuration! {
         self
     }
 
-    /// Declares whether `NO_AUTO_VALUE_ON_ZERO` is in the session's
-    /// `sql_mode`.
-    #[must_use]
-    pub fn with_auto_increment_zero_explicit(mut self, is_explicit: bool) -> Self {
-        self.set_sql_mode_bits(tidb_mysql::consts::ModeNoAutoValueOnZero, is_explicit);
-        self
-    }
 }
 
 /// Go `SessionVars.ExecutorConcurrency`, shared by executor families that do
@@ -5425,16 +5384,6 @@ impl StmtContext {
             memory = memory.with_spill_storage(storage);
         }
         self.memory = StatementMemorySlot(Some(memory));
-        self
-    }
-
-    /// Attaches the session-owned advisory-lock state.
-    #[must_use]
-    pub fn with_advisory_locks(
-        mut self,
-        locks: crate::advisory_lock_state::AdvisoryLockSession,
-    ) -> Self {
-        Arc::make_mut(&mut self.handles).advisory_locks = locks;
         self
     }
 
@@ -6437,20 +6386,6 @@ impl StmtContext {
         Self::for_query_with_memory(StatementMemory::default())
     }
 
-    /// A query inside an open transaction that has written `table_ids`: Go
-    /// plans such a table's reads under a `UnionScan`
-    /// (`tableHasDirtyContent`), through which alone the buffered rows reach
-    /// the statement.
-    #[cfg(any(test, feature = "test-util"))]
-    #[must_use]
-    pub fn for_query_in_dirty_transaction(table_ids: &[i64]) -> Self {
-        let ctx = Self::for_query().with_optimistic_transaction(true);
-        for table_id in table_ids {
-            ctx.staged_writes().mark_dirty(*table_id);
-        }
-        ctx
-    }
-
     /// Uses the session's statement trackers from construction onward. Go
     /// `ResetContextOfStmt` initializes these beneath the session roots;
     /// constructing and replacing standalone roots would only discard them.
@@ -6474,15 +6409,6 @@ impl StmtContext {
             session,
         )
         .with_statement_class(StatementClass::Select)
-    }
-
-    /// Attaches the sequences this statement may read. Without it, a
-    /// `NEXTVAL` reports that it needs a session rather than silently
-    /// answering NULL.
-    #[must_use]
-    pub fn with_sequences(mut self, sequences: Arc<dyn SequenceSchema>) -> Self {
-        self.sequences = Some(sequences);
-        self
     }
 
     /// The sequences this statement reaches: none without an attached
@@ -6748,13 +6674,6 @@ impl StmtContext {
         self.advanced_join_reorder
     }
 
-    /// Sets `@@tidb_opt_cartesian_join_order_threshold` for this statement.
-    #[must_use]
-    pub fn with_cartesian_join_order_threshold(mut self, threshold: f64) -> Self {
-        self.cartesian_join_order_threshold = threshold;
-        self
-    }
-
     /// Go `SessionVars.CartesianJoinOrderThreshold`.
     #[must_use]
     pub fn cartesian_join_order_threshold(&self) -> f64 {
@@ -6798,34 +6717,6 @@ impl StmtContext {
     #[must_use]
     pub fn allow_write_row_id(&self) -> bool {
         self.allow_write_row_id
-    }
-
-    /// Installs the channel [`Self::report_planned_apply`] writes.
-    #[must_use]
-    pub fn with_planned_apply_channel(mut self, channel: Arc<AtomicBool>) -> Self {
-        Arc::make_mut(&mut self.handles).planned_apply = channel;
-        self
-    }
-
-    /// Records that this statement's plan contains an Apply (Go
-    /// `PhysicalApply`), which `isPhysicalPlanCacheable` refuses to cache.
-    pub fn report_planned_apply(&self) {
-        self.handles.planned_apply
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Installs the session value and the statement-attempt latch used by
-    /// Go's executor-first-run breakpoint.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn with_executor_first_run_breakpoint(
-        mut self,
-        latch: Arc<AtomicBool>,
-        notify: Option<Arc<dyn Fn(String) + Send + Sync + 'static>>,
-    ) -> Self {
-        Arc::make_mut(&mut self.handles).before_executor_first_run = latch;
-        self.breakpoint_notify_func = notify;
-        self
     }
 
     /// Go `StatementContext.SetIndexForce` (`stmtctx.go:1034`): the statement
@@ -7455,11 +7346,10 @@ impl StmtContext {
         &self.isolation_read_engines
     }
 
-    /// The database in which this statement resolves unqualified object
-    /// names. DDL persists it into schema-bound expression defaults.
+    /// [`Self::current_database_name`] as the session shares it.
     #[must_use]
-    pub fn current_database_name(&self) -> Option<&str> {
-        self.current_db.as_deref()
+    pub fn current_database_shared(&self) -> Option<&Arc<str>> {
+        self.current_db.as_ref()
     }
 
     /// Length of the server identity this statement returns from
@@ -7467,15 +7357,6 @@ impl StmtContext {
     #[must_use]
     pub fn tidb_info_len(&self) -> usize {
         tidb_printer::get_tidb_info().len()
-    }
-
-    /// Installs the candidate row exposed to `VALUES(col)` while an insert
-    /// assignment is evaluated. Clones of this context share the same row,
-    /// matching Go's session-owned `CurrInsertValues` slot.
-    #[must_use]
-    pub fn with_current_insert_values(self, values: Vec<Datum>) -> Self {
-        self.set_current_insert_values(values);
-        self
     }
 
     /// Replaces the session's current insert row for the next expression
@@ -8289,26 +8170,6 @@ impl StmtContext {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Attaches the session's own publication cell so `LAST_INSERT_ID(expr)`
-    /// and an allocating INSERT write the SAME storage the session reads
-    /// after the statement. Without it each context would own a private cell
-    /// and only the branches that bother to read theirs back would publish.
-    #[must_use]
-    pub fn with_last_insert_id_channel(mut self, channel: Arc<Mutex<Option<u64>>>) -> Self {
-        Arc::make_mut(&mut self.handles).last_insert_id = channel;
-        self
-    }
-
-    /// Attaches the session's own [`RetryAutoIds`], so that a statement the
-    /// node runs a second time can take back the ids the first run assigned.
-    /// A context without one never reuses and never records, which is the
-    /// right behaviour for every caller that cannot retry at all.
-    #[must_use]
-    pub fn with_retry_auto_ids(mut self, channel: Arc<Mutex<RetryAutoIds>>) -> Self {
-        Arc::make_mut(&mut self.handles).retry_auto_ids = channel;
-        self
-    }
-
     /// The id a previous attempt at this statement gave the next
     /// AUTO_INCREMENT row, or `None` if there was no previous attempt or it
     /// did not reach this row. See [`RetryAutoIds::reuse`].
@@ -8334,14 +8195,6 @@ impl StmtContext {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .record(id);
-    }
-
-    /// Attaches the session's row-ID shard generator. Its retained shard is
-    /// shared by every statement in the connection, as in Go SessionVars.
-    #[must_use]
-    pub fn with_row_id_shards(mut self, shards: Arc<Mutex<RowIdShardGenerator>>) -> Self {
-        Arc::make_mut(&mut self.handles).row_id_shards = shards;
-        self
     }
 
     /// The complete AUTO_RANDOM id assigned to this row by the previous
@@ -8393,19 +8246,6 @@ impl StmtContext {
     #[must_use]
     pub fn with_current_tso(mut self, current_tso: CurrentTso) -> Self {
         self.current_tso = current_tso;
-        self
-    }
-
-    /// Replaces the staged-write tracker with a fresh, empty one -- the
-    /// state a new autocommit statement (or a freshly opened transaction)
-    /// starts with. Test fixtures that build rows and then run a query as if
-    /// no statement boundary had passed use this in place of the old
-    /// `SessionExtendedInfoSchema::clear_dirty_content`, which cleared marks stored on the
-    /// catalog itself; this tier's marks live on the context instead, so
-    /// there is nothing on the catalog left to clear.
-    #[must_use]
-    pub fn with_fresh_staged_writes(mut self) -> Self {
-        self.staged_writes = Arc::default();
         self
     }
 
@@ -8817,15 +8657,6 @@ impl Drop for CopEvalGuard<'_> {
 }
 
 use tidb_tblctx::resolve_statement_clock;
-
-/// The executor's statement context behind a table-layer context the
-/// executor built (Go asserts its own context type back the same way).
-#[must_use]
-pub fn stmt_context_of(ctx: &dyn tidb_tblctx::MutateContext) -> &StmtContext {
-    ctx.as_any()
-        .downcast_ref::<StmtContext>()
-        .expect("the table layer's context is the executor's statement context")
-}
 
 /// Go `table.MutateContext` over this statement.
 impl tidb_tblctx::MutateContext for StmtContext {

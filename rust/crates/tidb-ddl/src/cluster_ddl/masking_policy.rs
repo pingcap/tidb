@@ -19,9 +19,8 @@
 //! table, column and schema jobs keep that table's rows in step with what
 //! they change.
 
-use tidb_ast::MaskingPolicyRestrictOps;
 use tidb_datatype::Datum;
-use tidb_model::{ColumnInfo, MaskingPolicyInfo, MaskingPolicyStatus, MaskingPolicyType};
+use tidb_model::{ColumnInfo, MaskingPolicyInfo};
 use tidb_sqlescape::SqlArg;
 use tidb_terror::MysqlError;
 

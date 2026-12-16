@@ -222,11 +222,6 @@ impl Session {
         }
     }
 
-    /// An adapter over `get_temporary_table_ddl`: Go `temptable.GetTemporaryTableDDL(sctx)`.
-    pub(crate) fn temporary_table_ddl(&mut self) -> tidb_temptable::TemporaryTableDdl<'_, Self> {
-        tidb_temptable::get_temporary_table_ddl(self)
-    }
-
     /// An adapter over `table_by_name`: Go `SessionTables.TableByName` over `SessionVars.LocalTemporaryTables`.
     pub(crate) fn local_temporary_table(
         &self,

@@ -212,7 +212,7 @@ fn complete_func_index_error(
     error: tidb_exprctx::EvalError,
 ) -> tidb_exprctx::EvalError {
     use tidb_mysql::errors::FormatArg;
-    use tidb_terror::{TerrorClass, TerrorCode, TerrorError};
+    use tidb_terror::{TerrorClass, TerrorCode};
     let tidb_exprctx::EvalError::Conversion(cause) = &error else {
         return error;
     };

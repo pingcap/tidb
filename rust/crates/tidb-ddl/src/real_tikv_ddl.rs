@@ -46,7 +46,7 @@ use tidb_ddl_build::plan_error::DdlPlanError;
 use tidb_store_driver_txn::cluster_table_storage::{LockKeysOutcome, SessionTransaction};
 use tidb_ddl_jobsubmit::finish_insert_attempt;
 use tidb_store_driver_error::pessimistic_lock_error::LockSqlError;
-use tidb_infoschema_issyncer::real_tikv_catalog::{SnapshotMetaSnapshot, TransactionMetaSnapshot};
+use tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot;
 
 pub(crate) mod add_index_reorg;
 pub use add_index_reorg::TEST_REORG_GOROUTINE_RUNNING;
@@ -1806,7 +1806,7 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
     };
     let persisted_job_terminal = step.terminal;
     let run_error = step.run_error.map(|error| (error, step.error_count));
-    let mut job = step.job;
+    let job = step.job;
     let write = step.write;
     let placement_receipt = if let Some(pd_http_client) = opener.store().pd_http_client() {
         match deliver_placement_bundles(&pd_http_client, &write.placement_bundles, timeout) {

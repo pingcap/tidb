@@ -726,7 +726,7 @@ pub(super) fn on_flashback_cluster(
         }
         // Stage 4, get key ranges and send flashback RPC.
         SchemaState::WRITE_REORGANIZATION => {
-            let mut mutations = Vec::new();
+            let mutations = Vec::new();
             // TODO: Support flashback in unistore.
             if in_flashback_test {
                 append_schema_change_mutations(txn, active.job.id, &[(-1, SchemaChangeEvent::flashback_cluster())])?;

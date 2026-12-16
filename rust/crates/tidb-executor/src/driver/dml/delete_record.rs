@@ -17,7 +17,6 @@
 //! (`checkFKIgnoreErr`); otherwise its keys join the statement's checks,
 //! which run once every row is written. Statement staging owns rollback.
 
-use crate::WithStatementStore as _;
 use super::{kv_read_error, TableHandle};
 use crate::driver::{SessionExtendedInfoSchema, DriverError, TableEntry};
 use crate::foreign_key::WithForeignKeyTrigger;

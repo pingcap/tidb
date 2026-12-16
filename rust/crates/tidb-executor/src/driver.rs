@@ -37,9 +37,8 @@ use tidb_ast::{QueryStmt, Stmt, Visitable, Visitor};
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
-use tidb_expr::column_resolver::{rewrite_expr_resolved, ColumnResolver};
+use tidb_expr::column_resolver::ColumnResolver;
 
-use tidb_expr::schema::Schema;
 use tidb_planner::plan_builder::field_name::default_field_display_name;
 
 pub mod access;
@@ -55,6 +54,7 @@ mod catalog_statistics_tests;
 mod table_resolver;
 pub(crate) use table_resolver::TableResolver;
 mod dml;
+#[cfg(any(test, feature = "test-util"))]
 pub use dml::update_table_meta_builds;
 pub(crate) use tidb_planner::from_scope as from;
 mod multi_dml;
@@ -83,7 +83,6 @@ pub use record_set::RecordSet;
 pub(crate) mod physical_builder;
 pub use tidb_planner::plan_cache;
 pub(crate) mod planner_bridge;
-pub(crate) use tidb_planner::point_get_key;
 pub(crate) mod set_opr;
 #[cfg(test)]
 mod tests;
@@ -755,7 +754,6 @@ pub type PlannedResultColumns = (Vec<(String, FieldType)>, Vec<tidb_datatype::Fi
 
 
 
-pub(crate) use tidb_planner::from_scope::FromTable;
 
 /// [`visit_executor_rows`] for a write executor's source.
 ///

@@ -26,8 +26,9 @@ pub struct RecordSet {
     /// Go `ExecStmt.OutputNames`, one per column; empty when the plan has
     /// none.
     output_names: tidb_datatype::OutputNames,
-    /// Go `SessionVars.CurrentDB` when the statement opened.
-    current_db: String,
+    /// Go `SessionVars.CurrentDB` when the statement opened, shared with the
+    /// session; `None` with no database selected.
+    current_db: Option<std::sync::Arc<str>>,
     memory: StatementMemory,
     init_cap: usize,
     max_chunk_size: usize,
@@ -61,7 +62,7 @@ impl RecordSet {
             executor: Some(executor),
             columns,
             output_names: tidb_datatype::OutputNames::default(),
-            current_db: String::new(),
+            current_db: None,
             memory,
             found_rows: None,
             closed: None,
@@ -97,7 +98,7 @@ impl RecordSet {
         Some(crate::staticrecordset::StaticRecordSet::new(
             self.columns.clone(),
             self.output_names.clone(),
-            self.current_db.clone(),
+            self.current_db().to_owned(),
             executor,
             self.memory.clone(),
         ))
@@ -109,11 +110,11 @@ impl RecordSet {
     pub(super) fn with_output_names(
         mut self,
         output_names: tidb_datatype::OutputNames,
-        current_db: &str,
+        current_db: Option<std::sync::Arc<str>>,
     ) -> Self {
         if output_names.len() == self.columns.len() {
             self.output_names = output_names;
-            current_db.clone_into(&mut self.current_db);
+            self.current_db = current_db;
         }
         self
     }
@@ -131,7 +132,7 @@ impl RecordSet {
 
     /// Go `SessionVars.CurrentDB` as the statement saw it.
     pub fn current_db(&self) -> &str {
-        &self.current_db
+        self.current_db.as_deref().unwrap_or_default()
     }
 
     /// Go `recordSet.NewChunk(alloc)` with an allocator: `alloc.Alloc` over

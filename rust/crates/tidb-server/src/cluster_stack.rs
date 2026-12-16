@@ -1012,7 +1012,7 @@ fn new_cluster_domain(
     );
     // Go `GlobalInfoSyncerInit`: the process's global info syncer.
     tidb_domain_serverinfo::serverinfo_syncer::set_global_syncer(Some(Arc::clone(&server_info)));
-    let mut server_info_runner = match tidb_domain_serverinfo::serverinfo_syncer::SyncerRunner::start(
+    let server_info_runner = match tidb_domain_serverinfo::serverinfo_syncer::SyncerRunner::start(
         Arc::clone(&server_info),
         tidb_domain_serverinfo::serverinfo_syncer::SyncIntervals::default(),
     ) {

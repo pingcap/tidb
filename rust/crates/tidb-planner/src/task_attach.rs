@@ -5297,7 +5297,7 @@ fn convert_mpp_join_partition_keys_if_need(
                 tidb_expr::wrap_cast::build_cast_function(&tidb_expr::wrap_cast::ColumnsBuildContext(expr_ctx), Expression::Column(key.col.clone()), target.clone())
                     .map_err(|error| PlanError::internal(format!("{error:?}")))?;
             // Go `appendExpr`.
-            let mut column = tidb_expr::column::Column::new(
+            let column = tidb_expr::column::Column::new(
                 column_ids.map_or(0, tidb_planner_core_base::ColumnIdAllocator::alloc),
                 cast_expr.static_type().cloned().unwrap_or(target),
             );

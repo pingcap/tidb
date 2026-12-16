@@ -40,7 +40,7 @@ use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use tidb_ast::Stmt;
-use tidb_datatype::{Datum, FieldType};
+use tidb_datatype::Datum;
 use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_driver_error::DriverError;
 use tidb_mathutil::MysqlRng;
@@ -1515,7 +1515,6 @@ mod stmt_ctx_session;
 mod tiflash_cluster;
 mod execute_prepared;
 pub use binding_arm::GlobalBindingWriter;
-use tidb_bindinfo::binding_cache;
 use tidb_executor::blacklist;
 /// Go `pkg/testkit` for this crate's tests and its integration suites.
 #[cfg(any(test, feature = "testkit"))]
@@ -1573,7 +1572,7 @@ mod user_table;
 mod variables;
 mod warnings;
 pub(crate) use classify::{
-    statement_kind_of, statement_priority_of, StatementKind,
+    statement_kind_of, StatementKind,
 };
 pub use classify::StmtKind;
 pub use prepared_ast::PreparedAst;
@@ -4548,13 +4547,10 @@ pub(crate) struct StatementHandles {
     /// The variable-table generation and inspection cache the restricted SQL
     /// issuer last copied ([`Session::restricted_sql_issuer`]).
     pub(crate) restricted_sql_issuer_refreshed: std::cell::Cell<Option<(u64, usize)>>,
-    /// A cached DML plan's preprocessed statement and walk results, staged
-    /// for the execution about to enter the compile funnel
-    /// ([`Session::stage_cached_dml_preprocess`]); taken there or cleared.
-    pub(crate) cached_preprocess: Option<(tidb_ast::Stmt, tidb_planner::preprocess::PreprocessorReturn)>,
-    /// The walk results of a staged statement the funnel is handed as its
-    /// statement itself (no copy to replace).
-    pub(crate) cached_preprocess_scan: Option<tidb_planner::preprocess::PreprocessorReturn>,
+    /// A cached DML plan's preprocessing, staged for the execution about to
+    /// enter the compile funnel ([`Session::stage_cached_dml_preprocess`]);
+    /// taken there or cleared.
+    pub(crate) staged_preprocess: Option<StagedPreprocess>,
     /// The metadata-lock recorder of the last statement that locks, with its
     /// mode and the identities of what it records into.
     pub(crate) mdl_recorder:
@@ -4584,8 +4580,7 @@ impl Default for StatementHandles {
             current_db: std::cell::RefCell::new(None),
             session_handles: std::cell::RefCell::new(None),
             mdl_recorder: std::cell::RefCell::new(None),
-            cached_preprocess: None,
-            cached_preprocess_scan: None,
+            staged_preprocess: None,
             restricted_sql_issuer_refreshed: std::cell::Cell::new(None),
         }
     }
@@ -4612,4 +4607,15 @@ impl StatementHandles {
     pub(crate) fn related_table_ids_recorder(&self) -> tidb_variable::MdlRelatedTableRecorder {
         std::sync::Arc::clone(&self.related_table_ids_recorder)
     }
+}
+
+
+/// A statement's preprocessing done before the compile funnel, which takes
+/// it instead of walking the statement.
+pub(crate) enum StagedPreprocess {
+    /// The funnel replaces the statement it is handed with this walked one.
+    Replace(tidb_ast::Stmt, tidb_planner::preprocess::PreprocessorReturn),
+    /// The funnel is handed the walked statement itself: only the walk's
+    /// results.
+    Walked(tidb_planner::preprocess::PreprocessorReturn),
 }

@@ -401,6 +401,13 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         let mut cached = self.statement_handles.session_handles.borrow_mut();
         if let Some((built_from, handles)) = &*cached {
             if *built_from == key {
+                // The key must name every handle: a test build checks the kept
+                // bundle against a fresh one.
+                if tidb_intest::in_test() {
+                    let fresh = tidb_executor::stmt_ctx_build::build_statement_session_handles(self);
+                    let differing = differing_session_handles(handles, &fresh);
+                    assert!(differing.is_empty(), "session handles changed without a key change: {differing:?}");
+                }
                 return std::sync::Arc::clone(handles);
             }
         }
@@ -635,4 +642,55 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
     fn observe_parse_duration(&self, seconds: f64, internal: bool) {
         tidb_metrics::session::observe_parse_duration(seconds, internal);
     }
+}
+
+
+/// The handles `kept` and `fresh` do not share, by field name: the check
+/// that [`Session::statement_session_handles`]' key covers every handle.
+fn differing_session_handles(
+    kept: &tidb_sessionctx::StmtSessionHandles,
+    fresh: &tidb_sessionctx::StmtSessionHandles,
+) -> Vec<&'static str> {
+    fn same<T: ?Sized>(a: &Option<std::sync::Arc<T>>, b: &Option<std::sync::Arc<T>>) -> bool {
+        match (a, b) {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+    let stats = |handles: &tidb_sessionctx::StmtSessionHandles| {
+        handles
+            .stats_handle
+            .as_ref()
+            .and_then(|any| any.downcast_ref::<std::sync::Arc<tidb_stats_handle::StatsHandle>>())
+            .map(std::sync::Arc::as_ptr)
+    };
+    let checks: [(&'static str, bool); 21] = [
+        ("sql_executor", same(&kept.sql_executor, &fresh.sql_executor)),
+        ("ddl_owner_info", same(&kept.ddl_owner_info, &fresh.ddl_owner_info)),
+        ("min_safe_ts_provider", same(&kept.min_safe_ts_provider, &fresh.min_safe_ts_provider)),
+        ("before_executor_first_run", std::sync::Arc::ptr_eq(&kept.before_executor_first_run, &fresh.before_executor_first_run)),
+        ("telemetry_info", std::sync::Arc::ptr_eq(&kept.telemetry_info, &fresh.telemetry_info)),
+        ("global_sysvars", same(&kept.global_sysvars, &fresh.global_sysvars)),
+        ("advisory_locks", kept.advisory_locks.identity() == fresh.advisory_locks.identity()),
+        ("related_table_ids", same(&kept.related_table_ids, &fresh.related_table_ids)),
+        ("rand_session", same(&kept.rand_session, &fresh.rand_session)),
+        ("builtin_function_usage_inc", same(&kept.builtin_function_usage_inc, &fresh.builtin_function_usage_inc)),
+        ("last_insert_id", std::sync::Arc::ptr_eq(&kept.last_insert_id, &fresh.last_insert_id)),
+        ("retry_auto_ids", std::sync::Arc::ptr_eq(&kept.retry_auto_ids, &fresh.retry_auto_ids)),
+        ("row_id_shards", std::sync::Arc::ptr_eq(&kept.row_id_shards, &fresh.row_id_shards)),
+        ("planned_apply", std::sync::Arc::ptr_eq(&kept.planned_apply, &fresh.planned_apply)),
+        ("phase_durations", kept.phase_durations.identity() == fresh.phase_durations.identity()),
+        ("sql_cpu_usages", same(&kept.sql_cpu_usages, &fresh.sql_cpu_usages)),
+        ("plan_cache_unqualified", same(&kept.plan_cache_unqualified, &fresh.plan_cache_unqualified)),
+        (
+            "statement_kv_context",
+            kept.statement_kv_context.as_ref().map(tidb_kv::StatementKvContextCell::identity)
+                == fresh.statement_kv_context.as_ref().map(tidb_kv::StatementKvContextCell::identity),
+        ),
+        ("stats_handle", stats(kept) == stats(fresh)),
+        ("sequence_state", std::sync::Arc::ptr_eq(&kept.sequence_state, &fresh.sequence_state)),
+        ("regions", std::sync::Arc::ptr_eq(&kept.regions.0, &fresh.regions.0)),
+    ];
+    checks.into_iter().filter(|(_, same)| !same).map(|(name, _)| name).collect()
 }

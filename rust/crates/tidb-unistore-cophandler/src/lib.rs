@@ -1277,17 +1277,6 @@ fn convert_expr_with_context(
     ))
 }
 
-// Preserve SQL NULL independently of expression evaluation errors. Each caller
-// evaluates children in place, so lazy branches retain Go's evaluation order.
-macro_rules! nullable {
-    ($value:expr) => {
-        match $value {
-            Some(value) => value,
-            None => return Ok(None),
-        }
-    };
-}
-
 /// The collation id a comparison is evaluated under, taken from the
 /// `ScalarFunc`'s own field type as Go does.
 ///

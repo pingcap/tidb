@@ -22,11 +22,6 @@
 //! A statement this node runs is never Go's internal (scheduled) SQL, so the
 //! purge method is `manual` and the next purge time is not derived here.
 
-use super::mview_refresh::MviewRefreshExec as _;
-use super::mview_compare::MviewCompareExec as _;
-use super::mv_refresh_observability::MvRefreshObservabilityExec as _;
-use super::mview_task::MviewTaskExec as _;
-use super::mview_show::MviewShowExec as _;
 use std::time::{Duration, Instant};
 
 use tidb_ast::PurgeMaterializedViewLogStmt;

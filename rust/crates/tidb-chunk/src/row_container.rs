@@ -252,15 +252,6 @@ impl SpillDiskAction {
         }
     }
 
-    /// Whether an in-memory operation handed off a pending spill.
-    #[must_use]
-    pub fn is_triggered(&self) -> bool {
-        self.shared.upgrade().is_some_and(|shared| {
-            let coordinator = lock_unpoisoned(&shared.coordinator);
-            coordinator.pending_spill
-        })
-    }
-
     fn fallback(&self) -> Option<ArcAction> {
         let mut fallback = lock_unpoisoned(&self.fallback);
         while let Some(action) = fallback.clone() {

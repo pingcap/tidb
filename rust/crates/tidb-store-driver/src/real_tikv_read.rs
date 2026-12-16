@@ -25,7 +25,6 @@ use std::time::Duration;
 use tidb_copr::cop_paging::CopRuntimeConfig;
 use tidb_copr::copr_cache::CoprCache;
 use tidb_copr::copr_cache::CoprCacheConfig;
-use tidb_copr::query_transport::QueryTransport;
 use tidb_kv::driver::tikv_store::TikvStore;
 
 /// The production node's coprocessor transport: Go's `pkg/store/copr` over

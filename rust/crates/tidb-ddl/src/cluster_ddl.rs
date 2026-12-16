@@ -40,11 +40,11 @@ use tidb_ddl_build::plan_error::{unknown_ddl_job_error, DdlPlanError};
 use tidb_ddl_build::session_context::DdlSessionContext;
 use tidb_ddl_build::index::{add_index_column_flag, set_global_index_version};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
 use tidb_ast::CiString;
 use tidb_ast::{
-    AlterTableStmt, CreateIndexStmt, CreateTableStmt, DatabaseOption, DdlStmt,
+    AlterTableStmt, CreateIndexStmt, CreateTableStmt, DatabaseOption,
     IndexConstraintDefinition, IndexConstraintKind,
 };
 use tidb_datatype::{Datum, FieldType, FieldTypeCode, FieldTypeFlags};
@@ -4332,7 +4332,7 @@ fn plan_persisted_create_tables_job_step(
         },
     )?;
     // Go `asyncNotifyEvent` per table, the table's position its sub-job id.
-    let mut mutations = Vec::new();
+    let mutations = Vec::new();
     if !tidb_metadef::is_mem_or_sys_db(&schema.go_to_lower()) {
         let events: Vec<_> = table_infos
             .iter()
@@ -4444,7 +4444,7 @@ fn plan_persisted_drop_schema_job_step(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let ddl_job_id = active.job.id;
-    let mut mutations = Vec::new();
+    let mutations = Vec::new();
 
     let Some(database) = job_schema(txn, active.job.schema_id)?
         .map(|database| database.read().clone())
@@ -4631,7 +4631,7 @@ fn plan_persisted_drop_table_job_step(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let ddl_job_id = active.job.id;
-    let mut mutations = Vec::new();
+    let mutations = Vec::new();
 
     let mut table = checked_job_table(txn, active, false)?.read().clone_like_go();
     let database = job_schema(txn, active.job.schema_id)?

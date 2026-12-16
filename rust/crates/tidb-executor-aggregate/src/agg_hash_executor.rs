@@ -263,7 +263,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         self.num_of_spilled_chks = 0;
         self.executed = false;
         self.is_child_drained = false;
-        let mut data_in_disk = DataInDiskByChunks::new(self.child_field_types.clone(), "", self.memory.spill_storage());
+        let data_in_disk = DataInDiskByChunks::new(self.child_field_types.clone(), "", self.memory.spill_storage());
         let tmp_chk_for_spill = self.stmt_child().new_chunk();
         self.tmp_chk_for_spill = tmp_chk_for_spill;
         if self.track_aggregate_memory_usage && self.memory.tmp_storage_on_oom() {

@@ -437,16 +437,6 @@ pub(crate) trait ConnectionPacketOutput {
 
     fn set_compressed_sequence(&mut self, _sequence: u8) {}
 
-    fn write_packets(
-        &mut self,
-        mut sequence: u8,
-        payloads: &[&[u8]],
-    ) -> Result<u8, MysqlConnectionError> {
-        for payload in payloads {
-            sequence = self.write_packet(sequence, payload)?;
-        }
-        Ok(sequence)
-    }
 }
 
 impl ConnectionPacketOutput for ClientStream {
@@ -486,18 +476,6 @@ impl<W: Write + ClientErrorRecorder> ConnectionPacketOutput for PacketIoWriter<W
     fn write_packet(&mut self, sequence: u8, payload: &[u8]) -> Result<u8, MysqlConnectionError> {
         self.set_sequence(sequence);
         self.write_packet(payload)?;
-        let next_sequence = self.sequence();
-        self.flush()?;
-        Ok(next_sequence)
-    }
-
-    fn write_packets(
-        &mut self,
-        sequence: u8,
-        payloads: &[&[u8]],
-    ) -> Result<u8, MysqlConnectionError> {
-        self.set_sequence(sequence);
-        PacketIoWriter::write_packets(self, payloads)?;
         let next_sequence = self.sequence();
         self.flush()?;
         Ok(next_sequence)

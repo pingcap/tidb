@@ -28,8 +28,8 @@ use tidb_chunk::chunk::Chunk;
 use tidb_datatype::FieldType;
 use tidb_distsql::select_response::SelectResponseIter;
 use tidb_distsql::{
-    DistSqlContext, ExecutorKind, ExecutorShape, QueryResultContext, RequestBuilder,
-    RequestEnvelope, SelectInput,
+    DistSqlContext, ExecutorKind, ExecutorShape,
+    RequestEnvelope,
 };
 use tidb_driver_error::ExecError;
 use tidb_executor_internal_exec::{Executor, ExecutorMeta};

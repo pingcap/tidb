@@ -20,10 +20,6 @@
 //! table.
 
 use super::mview_refresh::MviewRefreshExec as _;
-use super::mlog_purge::MlogPurgeExec as _;
-use super::mv_refresh_observability::MvRefreshObservabilityExec as _;
-use super::mview_task::MviewTaskExec as _;
-use super::mview_show::MviewShowExec as _;
 use std::collections::HashMap;
 
 use tidb_ast::CompareMaterializedViewStmt;

@@ -1519,46 +1519,6 @@ impl SessionExtendedInfoSchema {
         })
     }
 
-    /// Go `Builder.ApplyDiff` for a table no diff names: the table `previous`
-    /// built from this very `TableInfo` pointer (one of its schema's
-    /// `Deprecated.Tables`) joins this image unchanged. `false` when
-    /// `previous` built nothing from it.
-    pub fn adopt_built_table(
-        &mut self,
-        previous: &SessionExtendedInfoSchema,
-        database: &str,
-        table: &tidb_model::GoShared<tidb_model::TableInfo>,
-    ) -> bool {
-        let database_key = database.go_to_lower();
-        let Some(built) = previous.schema.databases.get(&database_key) else {
-            return false;
-        };
-        let built_from_it = built
-            .info
-            .read()
-            .deprecated_tables
-            .iter_deref()
-            .any(|built_table| built_table.ptr_eq(table));
-        if !built_from_it {
-            return false;
-        }
-        let name = table.read().name.lowercase().to_owned();
-        let Some(entry) = built.tables.get(&name).cloned() else {
-            return false;
-        };
-        let (table_is_locked, table_mode_is_set, table_has_foreign_keys) = table_flags(&entry);
-        self.bump_metadata_version();
-        let Some(schema) = self.database_mut(&database_key) else {
-            return false;
-        };
-        schema.tables.insert(name, entry);
-        self.schema_mut().foreign_keys_present |= table_has_foreign_keys;
-        self.schema_mut().table_locks_present |= table_is_locked;
-        self.schema_mut().table_modes_present |= table_mode_is_set;
-        self.bump_version();
-        true
-    }
-
     /// Loads the stored table handles so runtime entries can retain their
     /// corresponding Go metadata pointer.
     pub fn load_stored_schema_tables_from_handles(
@@ -2573,18 +2533,6 @@ impl SessionExtendedInfoSchema {
         self.register_in(database, name, TableEntry::Kv(Arc::new(table)))
     }
 
-    /// Registers an already-admitted view. The caller owns object-kind checks.
-    /// Reports 1049 when the schema does not exist.
-    pub fn register_view_in(
-        &mut self,
-        database: &str,
-        name: &str,
-        view: ViewDef,
-    ) -> Result<(), DriverError> {
-        self.bump_metadata_version();
-        self.register_in(database, name, TableEntry::View(view))
-    }
-
     /// Whether `name` in `database` is a view.
     #[must_use]
     pub fn is_view_in(&self, database: &str, name: &str) -> bool {
@@ -2596,20 +2544,6 @@ impl SessionExtendedInfoSchema {
     pub fn is_sequence_in(&self, database: &str, name: &str) -> bool {
         self.get_in(database, name)
             .is_some_and(TableEntry::is_sequence)
-    }
-
-    /// Registers a sequence in `database`, replacing whatever the name held.
-    /// Callers own the name-collision check: Go answers 1050
-    /// `Table 'db.name' already exists` for `CREATE SEQUENCE` over ANY
-    /// existing name, table or sequence (captured).
-    pub fn register_sequence_in(
-        &mut self,
-        database: &str,
-        name: &str,
-        sequence: SequenceDef,
-    ) -> Result<(), DriverError> {
-        self.bump_metadata_version();
-        self.register_in(database, name, TableEntry::Sequence(sequence))
     }
 
     /// The sequence `name` in `database`, or `None` when the name is absent

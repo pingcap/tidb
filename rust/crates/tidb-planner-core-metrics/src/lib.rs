@@ -27,11 +27,9 @@ use tidb_jemalloc as _;
 use std::sync::LazyLock;
 
 use prometheus::{
-    exponential_buckets, Counter, CounterVec, Gauge, GaugeVec, Histogram, HistogramOpts,
-    HistogramVec, Opts,
+    Counter, Gauge, Histogram,
 };
 
-const LBL_TYPE: &str = "type";
 const LBL_PREPARED: &str = "prepared";
 const LBL_NON_PREPARED: &str = "non-prepared";
 const LBL_UNSUPPORTED: &str = "non-prepared-unsupported";

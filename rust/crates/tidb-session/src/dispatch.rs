@@ -842,20 +842,6 @@ impl Session {
         self.return_opened_record_set(result)
     }
 
-    /// Executes a prepared SELECT through the ordinary statement and
-    /// executor funnel, offering the retained physical tree at the same seam
-    /// where a fresh plan is handed to the executor builder.
-    /// Runs a cached prepared SELECT for the definition PREPARE retained;
-    /// its privilege requests are the ones derived then (Go
-    /// `checkPreparedPriv` on `PlanCacheStmt.VisitInfos`).
-    pub fn execute_prepared_select_for(
-        &mut self,
-        execution: &tidb_executor::PlanCacheExecution,
-        prepared: &crate::PreparedAst,
-    ) -> Result<StmtOutput, DriverError> {
-        self.execute_prepared_select(execution, prepared.sql(), prepared.privilege_requests())
-    }
-
     pub(crate) fn execute_prepared_select(
         &mut self,
         execution: &tidb_executor::PlanCacheExecution,
@@ -1146,11 +1132,11 @@ impl Session {
                 // than a copy it would replace.
                 let compiled = match staged {
                     Some((walked, scan)) if !tidb_sem_v2::is_enabled() => {
-                        self.statement_handles.cached_preprocess_scan = Some(scan);
+                        self.statement_handles.staged_preprocess = Some(crate::StagedPreprocess::Walked(scan));
                         walked
                     }
-                    Some(staged) => {
-                        self.statement_handles.cached_preprocess = Some(staged);
+                    Some((walked, scan)) => {
+                        self.statement_handles.staged_preprocess = Some(crate::StagedPreprocess::Replace(walked, scan));
                         statement.clone()
                     }
                     None => statement.clone(),
@@ -1162,8 +1148,7 @@ impl Session {
                     physical,
                 );
                 // Staged for this execution only, taken or not.
-                self.statement_handles.cached_preprocess = None;
-                self.statement_handles.cached_preprocess_scan = None;
+                self.statement_handles.staged_preprocess = None;
                 let output = output?;
                 if let (StmtOutput::Affected(count), tidb_ast::Stmt::Dml(dml)) =
                     (&output, statement)
@@ -1813,24 +1798,20 @@ impl Session {
         // A statement the node compiled ([`Self::compile_statement`]) was
         // walked there: its preprocessed statement and the walk's answers
         // continue here, as Go's one `Compile` carries them to `Optimize`.
-        let staged = self
-            .statement_handles
-            .cached_preprocess
-            .take()
-            .or_else(|| self.take_precompiled_preprocess(&stmt));
-        let walked_scan = if staged.is_none() {
-            self.statement_handles.cached_preprocess_scan.take()
-        } else {
-            None
+        let staged = match self.statement_handles.staged_preprocess.take() {
+            Some(staged) => Some(staged),
+            None => self
+                .take_precompiled_preprocess(&stmt)
+                .map(|(walked, scan)| crate::StagedPreprocess::Replace(walked, scan)),
         };
-        let mut scan = match (staged, walked_scan) {
+        let mut scan = match staged {
             // The statement handed in is already the walked one.
-            (None, Some(scan)) => scan,
-            (Some((walked, scan)), _) => {
+            Some(crate::StagedPreprocess::Walked(scan)) => scan,
+            Some(crate::StagedPreprocess::Replace(walked, scan)) => {
                 stmt = walked;
                 scan
             }
-            (None, None) => tidb_planner::preprocess::preprocess(&mut stmt, &*self)
+            None => tidb_planner::preprocess::preprocess(&mut stmt, &*self)
                 .map_err(tidb_executor::driver::planner_error_to_driver)?,
         };
         drop(region);

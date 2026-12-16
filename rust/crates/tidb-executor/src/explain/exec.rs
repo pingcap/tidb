@@ -20,7 +20,6 @@
 //! formats, or runtime counters: `ExplainExec` accepts the planner renderer
 //! and analyze child through narrow executor-facing traits.
 
-use std::any::Any;
 use std::fmt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 

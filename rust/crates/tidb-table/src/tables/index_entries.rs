@@ -201,23 +201,6 @@ impl TableCommon {
         }
     }
 
-    /// Moves a stored raw value to a different key, constructing an index
-    /// entry whose value still names the same row but whose indexed datum is
-    /// wrong. Ordinary writes cannot create this corruption.
-    pub fn move_raw_value_for_test(
-        &mut self,
-        store: &mut dyn TableStorage,
-        old_key: &[u8],
-        new_key: Vec<u8>,
-    ) -> Result<(), KvTableError> {
-        let old_key = tidb_kv::Key::from_bytes(old_key.to_vec());
-        let value = store.get(&old_key).map_err(KvTableError::from)?;
-        store.delete(old_key).map_err(KvTableError::from)?;
-        store
-            .set(tidb_kv::Key::from_bytes(new_key), value)
-            .map_err(KvTableError::from)
-    }
-
     /// Every stored entry of one index, as `(entry key, the handle it names)`.
     pub fn index_entries_for_check(
         &mut self,
@@ -325,29 +308,6 @@ impl TableCommon {
 
     pub fn index_values_for_check(&self, index: &Index, row: &[Datum]) -> Vec<Datum> {
         self.index_values(index, row)
-    }
-
-    /// Swaps the stored values of two raw keys without changing either key.
-    ///
-    /// This constructs the unique-index corruption where both expected keys
-    /// exist but each names the other row. Ordinary writes cannot create that
-    /// state because index maintenance updates keys and values atomically.
-    pub fn swap_raw_values_for_test(
-        &mut self,
-        store: &mut dyn TableStorage,
-        left: &[u8],
-        right: &[u8],
-    ) -> Result<(), KvTableError> {
-        let left_key = tidb_kv::Key::from_bytes(left.to_vec());
-        let right_key = tidb_kv::Key::from_bytes(right.to_vec());
-        let left_value = store.get(&left_key).map_err(KvTableError::from)?;
-        let right_value = store.get(&right_key).map_err(KvTableError::from)?;
-        store
-            .set(left_key, right_value)
-            .map_err(KvTableError::from)?;
-        store
-            .set(right_key, left_value)
-            .map_err(KvTableError::from)
     }
 
     /// The values one index entry is built from: the indexed columns of

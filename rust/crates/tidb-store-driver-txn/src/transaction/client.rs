@@ -683,15 +683,6 @@ impl<S: PdClient> TikvTxn<S> {
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
         self.snapshot.batch_get(keys, call)
     }
-    /// Batch reads keys at a statement timestamp.
-    pub fn snapshot_batch_get_at(
-        &mut self,
-        keys: &[Vec<u8>],
-        read_ts: u64,
-        call: &tidb_gocontext::Context,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
-        self.snapshot_at(read_ts, call)?.batch_get(keys, call)
-    }
     /// Scans the transaction view in key order.
     pub fn snapshot_scan(
         &self,
@@ -701,17 +692,6 @@ impl<S: PdClient> TikvTxn<S> {
         call: &tidb_gocontext::Context,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
         self.snapshot.scan(start, end, limit, call)
-    }
-    /// Scans at a statement timestamp with cancellation shared across pages.
-    pub fn snapshot_scan_at(
-        &mut self,
-        start: &[u8],
-        end: &[u8],
-        limit: Option<usize>,
-        read_ts: u64,
-        call: &tidb_gocontext::Context,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
-        self.snapshot_at(read_ts, call)?.scan(start, end, limit, call)
     }
     /// Go `KVTxn.GetSnapshot()`: a read-only native transaction over the same
     /// client at `read_ts`, which has none of this transaction's staged
@@ -766,67 +746,6 @@ impl<S: PdClient> TikvTxn<S> {
         ))
     }
 
-    /// Go `KVTxn.GetSnapshot().Iter`: scans the committed snapshot at
-    /// `read_ts` WITHOUT this transaction's staged writes.
-    pub fn snapshot_scan_committed_at(
-        &mut self,
-        start: &[u8],
-        end: &[u8],
-        limit: Option<usize>,
-        read_ts: u64,
-        call: &tidb_gocontext::Context,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
-        let mut committed = self.committed_snapshot_driver(read_ts, call)?;
-        use std::ops::Bound::{Excluded, Included, Unbounded};
-        let range = (
-            Included(start.to_vec()),
-            if end.is_empty() {
-                Unbounded
-            } else {
-                Excluded(end.to_vec())
-            },
-        );
-        let values = crate::driver::tikv_transaction::run_kv_txn(&mut committed, |transaction| {
-                transaction.scan(
-                    range,
-                    limit.unwrap_or(u32::MAX as usize).min(u32::MAX as usize) as u32,
-                )
-            })
-            .map_err(Self::client_read_error)?
-            .map(|pair| (Vec::from(pair.0), pair.1))
-            .collect();
-        Ok(values)
-    }
-
-    /// Go `KVTxn.GetSnapshot().Get`: one key of the committed snapshot at
-    /// `read_ts`, WITHOUT this transaction's staged writes.
-    pub fn snapshot_get_committed_at(
-        &mut self,
-        key: &[u8],
-        read_ts: u64,
-        call: &tidb_gocontext::Context,
-    ) -> Result<Option<Vec<u8>>, tidb_kv::Error> {
-        let mut committed = self.committed_snapshot_driver(read_ts, call)?;
-        crate::driver::tikv_transaction::run_kv_txn(&mut committed, |transaction| transaction.get(key.to_vec()))
-            .map_err(Self::client_read_error)
-    }
-
-    /// Go `KVTxn.GetSnapshot().BatchGet`: the keys of the committed snapshot
-    /// at `read_ts`, WITHOUT this transaction's staged writes.
-    pub fn snapshot_batch_get_committed_at(
-        &mut self,
-        keys: &[Vec<u8>],
-        read_ts: u64,
-        call: &tidb_gocontext::Context,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
-        let mut committed = self.committed_snapshot_driver(read_ts, call)?;
-        let values = crate::driver::tikv_transaction::run_kv_txn(&mut committed, |transaction| transaction.batch_get_with_options(keys.iter().cloned(), &[]))
-            .map_err(Self::client_read_error)?
-            .into_iter()
-            .map(|(key, entry)| (Vec::from(key), entry.value))
-            .collect();
-        Ok(values)
-    }
     /// Go `txn.SetOption(kv.CommitTSUpperBoundCheck, check)`.
     pub fn set_commit_ts_upper_bound_check(
         &mut self,
@@ -1039,15 +958,6 @@ impl<S: PdClient> TikvTxn<S> {
     /// Greatest conflict timestamp returned by fair locking.
     pub fn max_locked_with_conflict_ts(&self) -> u64 {
         self.max_conflict_ts
-    }
-    /// Reads at the current pessimistic statement timestamp.
-    pub fn for_update_get(
-        &mut self,
-        key: &[u8],
-        call: &tidb_gocontext::Context,
-    ) -> Result<Option<Vec<u8>>, tidb_kv::Error> {
-        self.snapshot_get_at(key, self.for_update_ts, call)
-            .map(|r| r.value)
     }
     /// Opens the client statement scope, reusing the SQL staging owner when bound.
     pub fn start_statement(&mut self) {

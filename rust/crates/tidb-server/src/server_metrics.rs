@@ -30,8 +30,7 @@
 
 
 use prometheus::{
-    Counter, CounterVec, GaugeVec, Histogram, HistogramOpts, HistogramVec, IntCounter,
-    IntCounterVec, IntGauge, IntGaugeVec, Opts,
+    CounterVec, Opts,
 };
 use std::sync::LazyLock;
 

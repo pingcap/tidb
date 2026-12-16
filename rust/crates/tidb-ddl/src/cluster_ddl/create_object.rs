@@ -199,7 +199,7 @@ pub fn alter_sequence<S: MetaSnapshot>(
     upgrading: bool,
 ) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
     let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
-    let mut warnings = Vec::new();
+    let warnings = Vec::new();
     let built =
         { build_alter_sequence_job(&catalog, schema, name, if_exists, options, job_context)? };
     submit_create_object(snapshot, built, warnings, start_ts, upgrading)

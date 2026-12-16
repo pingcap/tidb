@@ -71,7 +71,7 @@ fn check_column_can_use_index(
         }
         LogicalPlan::DataSource(source) => {
             // Go `AllPossibleAccessPaths`: the hint-filtered enumerated paths.
-            use tidb_planner_util::path::AccessPath;
+            
             for path in &source.all_possible_access_paths {
                 if path.is_int_handle_path {
                     if source

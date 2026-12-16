@@ -365,12 +365,6 @@ fn task(job: impl FnOnce() + 'static, stack_bytes: usize, spawned_at: &'static L
     Ok(Task { coroutine, stack_bytes, running, spawned_at })
 }
 
-/// Go `runtime.Gosched`'s blocking half: suspends the running goroutine
-/// until its task is woken. The caller registered the waker first.
-fn suspend() {
-    suspend_running(running());
-}
-
 /// [`suspend`] for the goroutine whose state is `running`: a goroutine never
 /// leaves its worker thread, so its state pointer stays valid across the
 /// switch and the caller need not read the thread-local again (a function

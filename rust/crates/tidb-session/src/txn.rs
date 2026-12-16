@@ -285,10 +285,6 @@ pub(crate) const fn server_status_2_str_static(in_trans: bool, autocommit: bool)
     }
 }
 
-pub(crate) fn server_status_2_str(in_trans: bool, autocommit: bool) -> String {
-    server_status_2_str_static(in_trans, autocommit).to_owned()
-}
-
 impl Session {
     /// Go `SessionVars.IsAutocommit()`: whether each statement stands on its
     /// own, or joins a transaction the session keeps open for it.
@@ -546,11 +542,6 @@ impl Session {
     /// version the transaction manager must answer.
     pub fn set_assert_txn_info_schema(&mut self, version: Option<i64>) {
         self.assert_txn_info_schema = version;
-    }
-
-    /// Go `SetValue(sessiontxn.AssertTxnInfoSchemaAfterRetryKey, is)`.
-    pub fn set_assert_txn_info_schema_after_retry(&mut self, version: Option<i64>) {
-        self.assert_txn_info_schema_after_retry = version;
     }
 
     /// Go `sessiontxn.RecordAssert(sctx, name, true)`.
@@ -1149,15 +1140,6 @@ impl Session {
         body: impl FnOnce(&mut SessionExtendedInfoSchema) -> Result<T, DriverError>,
     ) -> Result<T, DriverError> {
         self.with_committed_snapshot(|session| session.with_catalog_mut(body))?
-    }
-
-    /// Go's durable DDL executor uses the shared infoschema, without local
-    /// temporary names. Global temporary row storage remains session-owned.
-    pub(crate) fn with_persistent_catalog_mut<T>(
-        &mut self,
-        body: impl FnOnce(&mut SessionExtendedInfoSchema) -> Result<T, DriverError>,
-    ) -> Result<T, DriverError> {
-        self.with_catalog_scope(false, body)
     }
 
     /// Select the name scope while retaining the shared storage overlay lifecycle.

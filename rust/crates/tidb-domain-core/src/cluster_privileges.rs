@@ -38,13 +38,12 @@ use tidb_privilege::cluster_privilege_load::{
     ClusterPrivileges, LoadedColumnGrant, LoadedDbGrant, LoadedDefaultRole, LoadedDynamicGrant,
     LoadedRoleEdge, LoadedTableGrant, LoadedUser,
 };
-use tidb_privilege::cluster_privilege_load::{load_all, PrivilegeTableRows, PrivilegeTables};
+use tidb_privilege::cluster_privilege_load::{PrivilegeTableRows, PrivilegeTables};
 use tidb_stats_handle_storage::stats_read_writer::StatsSessionPool;
 use tidb_syssession::mysql_system_tables::{SystemTableError, SystemTableView};
 
 use tidb_privilege::PrivilegeRegistry;
 
-use tidb_mysql::consts::AuthNativePassword as DEFAULT_AUTH_PLUGIN;
 
 use tidb_privilege::load::registry_from_cluster;
 

@@ -1485,12 +1485,5 @@ pub fn write_backup_ddl_jobs(
 /// Go `ddl.DefNumHistoryJobs`.
 pub const DEF_NUM_HISTORY_JOBS: i32 = 10;
 
-/// A store change notification sink that drops what it gets, for callers
-/// that do not watch stores.
-#[must_use]
-pub fn new_state_notifier() -> (Sender<BackupRetryPolicy>, Receiver<BackupRetryPolicy>) {
-    bounded(0)
-}
-
 /// Re-export for tests: the map Go keys checkpoint checksums by.
 pub type ChecksumMap = HashMap<i64, crate::checkpoint::ChecksumItem>;

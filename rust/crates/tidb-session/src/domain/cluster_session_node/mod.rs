@@ -207,7 +207,6 @@ use crate::domain::pipeline_session::MaterializedResultSetSource;
 use crate::domain::session_api::{ConnectionKillTarget, GeneralExecuteOutcome, PreparedGeneral, QueryResult, SessionContext};
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_executor::ddl_exec::WriteOutcome;
-use tidb_variable::wire_status::WireStatus;
 use tidb_executor::ddl_exec::map_error;
 
 /// The PD/TiKV control-plane deadline this node's boot and statements use.
@@ -384,10 +383,6 @@ impl NodeConn {
         self.txn.events()
     }
 
-    /// Go `sessiontxn.GetTxnManager(sctx)`.
-    pub(crate) fn txn_manager(&self) -> &TxnManager {
-        &self.txn
-    }
 }
 
 /// One [`Session`] over a store with its store half ([`NodeConn`]) lent

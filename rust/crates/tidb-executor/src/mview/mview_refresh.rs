@@ -22,11 +22,7 @@
 //! APPLY and the DRY RUN / WITH PROFILE observers are refused until they are
 //! ported (phase 7 of the E29 ExecPlan).
 
-use super::mlog_purge::MlogPurgeExec as _;
-use super::mview_compare::MviewCompareExec as _;
 use super::mv_refresh_observability::MvRefreshObservabilityExec as _;
-use super::mview_task::MviewTaskExec as _;
-use super::mview_show::MviewShowExec as _;
 use tidb_ast::{RefreshMaterializedViewMode, RefreshMaterializedViewObserveType, RefreshMaterializedViewStmt};
 use tidb_datatype::Datum;
 use tidb_driver_error::DriverError;

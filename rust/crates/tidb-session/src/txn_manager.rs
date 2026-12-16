@@ -693,12 +693,6 @@ impl TxnManager {
         self.autocommit_txn_bytes
     }
 
-    /// Records the autocommit commit's `txnSize` before the commit resets the
-    /// buffer.
-    pub fn note_autocommit_txn_bytes(&mut self, bytes: usize) {
-        self.autocommit_txn_bytes = bytes;
-    }
-
     /// Go `resolveTxnMode` of `newProviderWithRequest`: `BEGIN <mode>` wins, a
     /// bare `BEGIN` falls back to `@@tidb_txn_mode` -- whose default is
     /// PESSIMISTIC (`vardef.DefTiDBTxnMode`). The session resolved the keyword

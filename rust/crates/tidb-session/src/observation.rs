@@ -790,11 +790,6 @@ impl Session {
         self.routed_statement_observation_depth += 1;
     }
 
-    /// Starts the outer durable scope for a binary prepared write.
-    pub fn begin_prepared_routed_statement_observation(&mut self, sql: &str, stmt: &Stmt) {
-        self.begin_prepared_routed_statement_observation_retained(sql, stmt, None);
-    }
-
     fn begin_prepared_routed_statement_observation_retained(
         &mut self,
         sql: &str,

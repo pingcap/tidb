@@ -154,12 +154,6 @@ impl BatchPointGetExec {
         self
     }
 
-    /// The live count of rows this executor produced.
-    #[must_use]
-    pub fn produced_rows(&self) -> tidb_executor_internal_exec::RowCount {
-        self.produced.clone()
-    }
-
     /// Go `initialize`'s unique-index half: the handles the entries name
     /// (`indexKeys` aligned with them), and the index keys that named no row.
     #[allow(clippy::type_complexity)]

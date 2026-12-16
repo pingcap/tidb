@@ -42,7 +42,7 @@ use tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions;
 use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
 use tidb_store_driver_txn::cluster_storage::MutationBuffer;
 use tidb_kv::storage::StorageError;
-use tidb_kv::transaction::{LockWaitTime, SchemaLeaseChecker};
+use tidb_kv::transaction::SchemaLeaseChecker;
 use tidb_kv::Key;
 
 use tidb_domain_core::cluster_transactions::{OpenClusterTransaction, TxnFuturePreparer};
@@ -609,7 +609,7 @@ impl LazySnapshotState {
             let make = self.make.take().ok_or_else(|| {
                 StorageError::Backend("the snapshot was already consumed".to_owned())
             })?;
-            let mut snapshot = self
+            let snapshot = self
                 .shared
                 .with_open(|transaction| make(transaction))
                 .map_err(StorageError::Backend)?;

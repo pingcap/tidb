@@ -1306,7 +1306,7 @@ pub(crate) fn create_materialized_view_job(
         involving(plan.mlog.name.lowercase()),
     ]);
     // Go `initMaterializedViewReorgMetaFromVariables`.
-    let mut reorg = tidb_model::DDLReorgMeta::new(
+    let reorg = tidb_model::DDLReorgMeta::new(
         sql_mode as u64,
         tidb_model::TimeZoneLocation::new(vars.time_zone_name.clone(), vars.time_zone_offset),
         vars.resource_group_name.clone(),

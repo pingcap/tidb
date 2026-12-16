@@ -26,7 +26,7 @@ use tidb_kv::ResponseRuntimeStats;
 use tidb_proto::ExecutorExecutionSummary;
 
 use tidb_execdetails::exec_details::{
-    CopExecDetails, CopTasksDetails, CopTasksSummary, ExecDetails, SyncExecDetails,
+    CopTasksDetails, CopTasksSummary, ExecDetails, SyncExecDetails,
 };
 
 /// Go `StmtCtx.mu.execDetails` as a [`CopResponseSink`].

@@ -492,28 +492,12 @@ impl MVService {
         self.ctx.clone()
     }
 
-    /// The service's server ownership view.
-    #[must_use]
-    pub fn server_consistent_hash(&self) -> &ServerConsistentHash {
-        &self.sch
-    }
-
     /// Go `combinedTaskExecutorMetrics`.
     #[must_use]
     pub fn combined_task_executor_metrics(&self) -> TaskExecutorMetricsSnapshot {
         snapshot_task_executor_metrics(&self.refresh_executor)
             .add(snapshot_task_executor_metrics(&self.purge_executor))
             .add(snapshot_task_executor_metrics(&self.mlog_analyze_executor))
-    }
-
-    /// The refresh, purge and MV log analyze executors' metrics.
-    #[must_use]
-    pub fn task_executor_metrics(&self) -> [TaskExecutorMetricsSnapshot; 3] {
-        [
-            snapshot_task_executor_metrics(&self.refresh_executor),
-            snapshot_task_executor_metrics(&self.purge_executor),
-            snapshot_task_executor_metrics(&self.mlog_analyze_executor),
-        ]
     }
 
     pub(crate) fn run_task_executors(&self) {

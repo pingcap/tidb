@@ -1298,7 +1298,7 @@ fn rollback_reorganize_partition_with_err(
     if active.job.schema_state == SchemaState::NONE {
         return Err(cancel_ddl_job(active, error));
     }
-    let mut info = checked_job_table(txn, active, true)?.read().clone_like_go();
+    let info = checked_job_table(txn, active, true)?.read().clone_like_go();
     let partition = info
         .partition
         .clone()

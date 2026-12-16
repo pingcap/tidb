@@ -71,7 +71,7 @@ impl tidb_executor::compiler::CompilerSession for Session {
     }
 
 
-    fn retrieving_memory_tables<T>(&mut self, ctx: &tidb_sessionctx::StmtContext, mut run: impl FnMut(&mut Self) -> Result<T, DriverError>, ) -> Result<T, DriverError> {
+    fn retrieving_memory_tables<T>(&mut self, ctx: &tidb_sessionctx::StmtContext, run: impl FnMut(&mut Self) -> Result<T, DriverError>, ) -> Result<T, DriverError> {
         Session::retrieving_memory_tables(self, ctx, run)
     }
 

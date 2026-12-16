@@ -866,7 +866,7 @@ pub(super) fn on_add_table_partition(
                 partition.ddl_state = SchemaState::NONE;
                 partition.ddl_action = ActionType::ACTION_NONE;
             }
-            let mut write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
             if !tidb_metadef::is_mem_or_sys_db(&schema.go_to_lower()) {
                 append_schema_change_mutations(txn, active.job.id, &[(
                         -1,
@@ -1144,7 +1144,7 @@ pub(super) fn on_drop_table_partition(
             active.job.schema_state = SchemaState::NONE;
             // `SetSchemaDiffForDropTablePartition`.
             let affects = build_placement_affects(&physical_table_ids, &physical_table_ids);
-            let mut write = table_step_with_diff(txn,
+            let write = table_step_with_diff(txn,
                 active,
                 database_id,
                 &info,
@@ -1437,7 +1437,7 @@ pub(super) fn on_truncate_table_partition(
                 &dropped_ids,
                 &get_partition_ids_from_definitions(&new_definitions),
             );
-            let mut write = table_step_with_diff(txn,
+            let write = table_step_with_diff(txn,
                 active,
                 database_id,
                 &info,

@@ -59,7 +59,6 @@ pub mod range_rebuild;
 pub mod tiflash_predicate_push_down;
 pub use part_info::PhysPlanPartInfo;
 use tidb_planner_property::stats_info::HistCollExt as _;
-use tidb_kv::store_type::StoreType;
 use tidb_planner_cardinality::derive_stats::StatsInfoScale;
 pub mod shuffle;
 pub mod single_scan_index_join;
@@ -3201,16 +3200,6 @@ impl PhysicalIndexScan {
             pushdown,
         )?);
         Ok(self)
-    }
-
-    /// Attaches access-path metadata that was already validated.
-    #[must_use]
-    pub fn with_validated_pushdown(
-        mut self,
-        pushdown: tidb_planner_core_operator_logicalop::tikv_scan_spec::ValidatedIndexPushdown,
-    ) -> Self {
-        self.tikv_pushdown = Some(pushdown);
-        self
     }
 
     /// Returns the row count installed in the physical operator's statistics.

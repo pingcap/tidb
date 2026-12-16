@@ -133,7 +133,7 @@ tidb-store-driver-txn = { path = "../tidb-store-driver-txn", features = ["test-u
 tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-planner-init = { path = "../tidb-planner-init" }
 tidb-session = { path = "../tidb-session", features = ["failpoints", "testkit"] }
-tidb-planner = { path = "../tidb-planner" }
+tidb-planner = { path = "../tidb-planner", features = ["test-util"] }
 chrono-tz.workspace = true
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 # The tests build sessions and data checks over the executor, as the node does.

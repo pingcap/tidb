@@ -259,10 +259,13 @@ fn pin_prepared_multi_delete_targets(stmt: &mut tidb_ast::Stmt, stmt_db: &str) {
     }
 }
 
+#[cfg(any(test, feature = "test-util"))]
 static PREPROCESS_WALKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// How many statements the preprocessor walked in this process (a cached
-/// prepared DML statement is walked once, not at every execution).
+/// prepared DML statement is walked once, not at every execution). A test
+/// hook: production builds keep no count.
+#[cfg(any(test, feature = "test-util"))]
 #[must_use]
 pub fn preprocess_walks() -> u64 {
     PREPROCESS_WALKS.load(std::sync::atomic::Ordering::Relaxed)
@@ -273,6 +276,7 @@ fn preprocess_with(
     ctx: &dyn PreprocessContext,
     in_prepare: bool,
 ) -> Result<PreprocessorReturn, PlanError> {
+    #[cfg(any(test, feature = "test-util"))]
     PREPROCESS_WALKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let found_rows = crate::calc_found_rows::FoundRowsPlacement::new(stmt);
     let mut preprocessor = Preprocessor {

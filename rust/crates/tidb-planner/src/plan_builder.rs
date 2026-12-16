@@ -1319,7 +1319,7 @@ impl<'a> PlanScopeResolver<'a> {
     /// Attach the statement's implicit charset/collation pair to this
     /// resolver, preserving `SET NAMES` through planning.
     #[must_use]
-    pub fn with_connection_charset_info(mut self, info: (&str, &str)) -> Self {
+    pub fn with_connection_charset_info(self, info: (&str, &str)) -> Self {
         self.with_connection_charset_info_inner(info)
     }
 
@@ -2784,7 +2784,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         evaluated: EvaluatedSubquery,
     ) -> Result<Expression, PlanError> {
         let placeholder = |id: i64, column: &tidb_expr::column::Column| {
-            let mut subquery = tidb_expr::expression::ScalarSubQueryExpr::new(
+            let subquery = tidb_expr::expression::ScalarSubQueryExpr::new(
                 id,
                 std::sync::Arc::clone(&evaluated.eval_ctx),
                 column.ret_type.clone().unwrap_or_else(|| {

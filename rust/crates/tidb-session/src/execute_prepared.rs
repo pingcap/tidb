@@ -122,7 +122,7 @@ impl Session {
         self.retarget_prepared_statement_observation_with_digest(&prepared.original_sql, &prepared.normalized_sql, &prepared.sql_digest);
         let (effective_statement, binding_sql) =
             self.prepared_statement_with_binding(&prepared.statement);
-        let mut effective_statement = effective_statement.into_owned();
+        let effective_statement = effective_statement.into_owned();
         // EXECUTE and its bound body share one result lifecycle. Keep the
         // binding match while the body applies its own hints and metadata.
         let binding_matched = binding_sql.is_some();

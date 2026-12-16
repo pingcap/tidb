@@ -973,59 +973,6 @@ pub fn format_process_rows(
         .collect()
 }
 
-/// The rows the discovered peers answer for a cluster memory table, after
-/// `rows` (this node's own, dropped when discovery does not list this node).
-/// Without a server-info syncer there are no peers and `rows` is the answer.
-/// The second value is the warnings the peers reported.
-#[allow(clippy::too_many_arguments)]
-pub fn peer_cluster_table_rows(
-    syncer: Option<&tidb_domain_serverinfo::serverinfo_syncer::Syncer>,
-    peer: Option<&crate::cluster_peer::ClusterPeerClient>,
-    ctx: &crate::StmtContext,
-    user: Option<(&str, &str)>,
-    zone: &tidb_datatype::SessionTimeZone,
-    table_name: &str,
-    columns: &[(String, FieldType)],
-    offsets: &[usize],
-    mut rows: Vec<Vec<Datum>>,
-    digests: Option<&std::collections::HashSet<String>>,
-) -> Result<(Vec<Vec<Datum>>, Vec<(u16, String)>), DriverError> {
-    let Some(syncer) = syncer else {
-        return Ok((rows, Vec::new()));
-    };
-    let local_id = syncer.get_local_server_info().static_info.id;
-    let discovered = syncer.get_all_server_info().map_err(DriverError::unsupported)?;
-    if !discovered
-        .values()
-        .any(|server| server.static_info.id == local_id && !server.static_info.is_disable_rpc())
-    {
-        rows.clear();
-    }
-    let servers: Vec<_> = discovered
-        .into_values()
-        .filter(|server| server.static_info.id != local_id && !server.static_info.is_disable_rpc())
-        .collect();
-    if servers.is_empty() {
-        return Ok((rows, Vec::new()));
-    }
-    let client =
-        peer.ok_or_else(|| DriverError::unsupported("TiDB peer RPC client is not installed"))?;
-    let result = client.scan_projected(
-        &servers,
-        tidb_infoschema::infoschema_meta::memory_table_id(table_name)
-            .expect("registered memory table"),
-        columns,
-        offsets,
-        user,
-        ctx,
-        zone,
-        ctx.dist_sql_scan_concurrency() as usize,
-        digests,
-    )?;
-    rows.extend(result.rows);
-    Ok((rows, result.warnings))
-}
-
 /// Go `time.Duration.String()` for a whole number of seconds, which is what
 /// `UPTIME` carries: `time.Since(startTime).String()` with the sub-second
 /// part always zero here because the start timestamp has second granularity.

@@ -22,7 +22,6 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 use tidb_datatype::{Datum, FieldType};
-use tidb_model::index::IndexInfo;
 use tidb_context::SqlWarn;
 
 /// Go `SessionStateType`: the type of a session state the connection
