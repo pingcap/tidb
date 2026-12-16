@@ -946,6 +946,7 @@ func mergeFullTextParserParams(dst, src *ast.FullTextParserSpec) string {
 	variance              "VARIANCE"
 	varPop                "VAR_POP"
 	varSamp               "VAR_SAMP"
+	vars                  "VARS"
 	verboseType           "VERBOSE"
 	voterConstraints      "VOTER_CONSTRAINTS"
 	voters                "VOTERS"
@@ -6858,6 +6859,7 @@ ExplainFormatType:
 |	"TRUE_CARD_COST"
 |	"TIDB_JSON"
 |	"RU"
+|	"VARS"
 
 SavepointStmt:
 	"SAVEPOINT" Identifier
@@ -8775,6 +8777,7 @@ NotKeywordToken:
 |	"LEARNER_CONSTRAINTS"
 |	"VOTER_CONSTRAINTS"
 |	"TIDB_JSON"
+|	"VARS"
 |	"IO_READ_BANDWIDTH"
 |	"IO_WRITE_BANDWIDTH"
 |	"RU_PER_SEC"

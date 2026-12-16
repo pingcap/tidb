@@ -964,6 +964,7 @@ var tokenMap = map[string]int{
 	"VARCHARACTER":                   varcharacter,
 	"VARIABLES":                      variables,
 	"VARIANCE":                       varPop,
+	"VARS":                           vars,
 	"VARYING":                        varying,
 	"VECTOR":                         vectorType,
 	"VERBOSE":                        verboseType,

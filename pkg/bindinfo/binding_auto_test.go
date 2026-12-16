@@ -349,6 +349,16 @@ func TestPlanGeneration(t *testing.T) {
 	}
 }
 
+// runExplainVars runs an EXPLAIN FORMAT='vars' statement and returns "type:name" -> [value, default].
+func runExplainVars(tk *testkit.TestKit, explainSQL string) map[string][]any {
+	rows := tk.MustQuery(explainSQL).Rows()
+	got := make(map[string][]any, len(rows))
+	for _, row := range rows {
+		got[row[0].(string)+":"+row[1].(string)] = row[2:]
+	}
+	return got
+}
+
 func TestExplainFormatVars(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
@@ -359,13 +369,7 @@ func TestExplainFormatVars(t *testing.T) {
 	tk.MustExec("set tidb_opt_fix_control = '44855:ON'")
 
 	explainVars := func(sql string) map[string][]any {
-		rows := tk.MustQuery("explain format='vars' " + sql).Rows()
-		got := make(map[string][]any, len(rows))
-		for _, row := range rows {
-			require.Len(t, row, 4)
-			got[row[0].(string)+":"+row[1].(string)] = row[2:] // type:name -> [value, default]
-		}
-		return got
+		return runExplainVars(tk, "explain format='vars' "+sql)
 	}
 
 	got := explainVars("select * from t1 join t2 on t1.a = t2.a where t1.b = 1")
@@ -380,6 +384,11 @@ func TestExplainFormatVars(t *testing.T) {
 	require.Contains(t, got, "variable:"+vardef.TiDBOptSortCostFactor)
 	require.NotContains(t, got, "variable:"+vardef.TiDBOptHashJoinCostFactor)
 	require.False(t, tk.Session().GetSessionVars().RecordRelevantOptVarsAndFixes)
+
+	// The format name is case-insensitive and can be written without quotes.
+	for _, format := range []string{"'VARS'", "VARS", "vars"} {
+		require.Equal(t, got, runExplainVars(tk, "explain format="+format+" select * from t1 order by c"))
+	}
 
 	tk.MustGetErrMsg("explain analyze format='vars' select * from t1",
 		"'explain format=vars' only works on a statement, without 'analyze' or 'explore'")
