@@ -49,6 +49,10 @@ func newKeyWatcher(ctx context.Context, etcd *clientv3.Client, prefix string) *k
 }
 
 func (w *keyWatcher) RenewClosedChan() {
+	if w.ctx.Err() != nil {
+		return
+	}
+
 	var sleep time.Duration
 	if interval := time.Since(w.chCreateTime); interval < MinEtcdReWatchInterval {
 		sleep = interval
@@ -67,6 +71,10 @@ func (w *keyWatcher) RenewClosedChan() {
 		} else {
 			time.Sleep(100 * time.Millisecond)
 		}
+	}
+
+	if w.ctx.Err() != nil {
+		return
 	}
 
 	w.Chan = w.etcd.Watch(w.ctx, w.prefix, clientv3.WithPrefix())

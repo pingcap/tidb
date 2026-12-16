@@ -2240,6 +2240,22 @@ func (do *Domain) GetEtcdClient() *clientv3.Client {
 	return do.etcdClient
 }
 
+// RunBackground runs fn in a goroutine tracked by the domain's wait group and context.
+// The goroutine is canceled and awaited before Domain.Close closes shared resources such as etcdClient.
+func (do *Domain) RunBackground(name string, fn func(context.Context)) {
+	ctx := do.ctx
+	if ctx == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(context.Background())
+		do.cancelFns.mu.Lock()
+		do.cancelFns.fns = append(do.cancelFns.fns, cancel)
+		do.cancelFns.mu.Unlock()
+	}
+	do.wg.Run(func() {
+		fn(ctx)
+	}, name)
+}
+
 // AutoIDClient returns the autoid client.
 func (do *Domain) AutoIDClient() *autoid.ClientDiscover {
 	return do.autoidClient

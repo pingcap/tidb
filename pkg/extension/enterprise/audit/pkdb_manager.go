@@ -32,12 +32,18 @@ const (
 	MinEtcdReWatchInterval = 5 * time.Second
 )
 
+type backgroundRunner interface {
+	RunBackground(name string, fn func(context.Context))
+}
+
 // LogManager is used to manage audit logs
 type LogManager struct {
 	sync.Mutex
 
-	ctx    context.Context
-	cancel func()
+	ctx          context.Context
+	cancel       func()
+	notifyCancel context.CancelFunc
+	notifyWG     sync.WaitGroup
 
 	loggerRef atomic.Value
 	loggerCfg LoggerConfig
@@ -104,8 +110,51 @@ func (m *LogManager) Bootstrap(ctx extension.BootstrapContext) error {
 		return err
 	}
 
-	go m.handleNotifyLoop(ctx, etcdCli)
+	if etcdCli == nil {
+		return nil
+	}
+
+	m.startNotifyLoop(ctx, etcdCli)
 	return nil
+}
+
+func (m *LogManager) startNotifyLoop(ctx extension.BootstrapContext, etcdCli *clientv3.Client) {
+	m.Lock()
+	if m.ctx == nil {
+		m.Unlock()
+		return
+	}
+	prevCancel := m.notifyCancel
+	loopCtx, loopCancel := context.WithCancel(ctx)
+	stopMgrWatch := context.AfterFunc(m.ctx, loopCancel)
+	m.notifyCancel = loopCancel
+	m.notifyWG.Add(1)
+	m.Unlock()
+
+	if prevCancel != nil {
+		prevCancel()
+	}
+
+	run := func(bgCtx context.Context) {
+		defer m.notifyWG.Done()
+		defer stopMgrWatch()
+		defer loopCancel()
+
+		if bgCtx != nil {
+			if bgCtx.Err() != nil {
+				return
+			}
+			stopBgWatch := context.AfterFunc(bgCtx, loopCancel)
+			defer stopBgWatch()
+		}
+		m.handleNotifyLoop(loopCtx, etcdCli)
+	}
+
+	if runner, ok := ctx.(backgroundRunner); ok {
+		runner.RunBackground("auditNotifyLoop", run)
+		return
+	}
+	go run(nil)
 }
 
 func (m *LogManager) runSQLInExecutor(fn func(sqlexec.SQLExecutor) error) error {
@@ -183,12 +232,13 @@ func (m *LogManager) globalNotify(key string) (bool, error) {
 }
 
 func (m *LogManager) handleNotifyLoop(ctx context.Context, etcd *clientv3.Client) {
-	if etcd == nil {
+	if etcd == nil || ctx.Err() != nil {
 		return
 	}
 
 	watcher := newKeyWatcher(ctx, etcd, EtcdKeyNotifyPrefix)
 	reloadFilterTicker := time.NewTicker(5 * time.Minute)
+	defer reloadFilterTicker.Stop()
 Loop:
 	for {
 		select {
@@ -196,6 +246,9 @@ Loop:
 			break Loop
 		case resp, ok := <-watcher.Chan:
 			if !ok {
+				if ctx.Err() != nil {
+					break Loop
+				}
 				watcher.RenewClosedChan()
 				continue
 			}
@@ -216,11 +269,11 @@ Loop:
 				case EtcdKeyNotifyRotate:
 					terror.Log(m.RotateLog())
 				case EtcdKeyNotifyFilter:
-					terror.Log(m.ReloadFilter())
+					terror.Log(m.reloadFilter(ctx))
 				}
 			}
 		case <-reloadFilterTicker.C:
-			terror.Log(m.ReloadFilter())
+			terror.Log(m.reloadFilter(ctx))
 		}
 	}
 	logutil.BgLogger().Info("audit globalRotateNotifyLoop exit")
@@ -229,15 +282,23 @@ Loop:
 // Close closes the log manager
 func (m *LogManager) Close() {
 	m.Lock()
-	defer m.Unlock()
 	m.ctx = nil
 	m.loggerCfg = LoggerConfig{}
 	m.loggerRef.Store(&Logger{})
 	m.etcdCli = nil
-	if m.cancel != nil {
-		m.cancel()
-		m.cancel = nil
+	cancel := m.cancel
+	m.cancel = nil
+	notifyCancel := m.notifyCancel
+	m.notifyCancel = nil
+	m.Unlock()
+
+	if notifyCancel != nil {
+		notifyCancel()
 	}
+	if cancel != nil {
+		cancel()
+	}
+	m.notifyWG.Wait()
 }
 
 // Enabled returns whether the log is enabled
@@ -418,6 +479,9 @@ func (m *LogManager) GlobalRotateLog() error {
 }
 
 func (m *LogManager) refreshLoggerRef() error {
+	if m.ctx == nil {
+		return errors.New("not initialized")
+	}
 	oldLogger := m.logger()
 	newLogger, err := LoggerWithConfig(m.ctx, m.loggerCfg, oldLogger)
 	if err != nil {
@@ -453,8 +517,22 @@ func (m *LogManager) notifyFilterConfigUpdated() error {
 
 // ReloadFilter reloads filters from table
 func (m *LogManager) ReloadFilter() error {
-	return m.runInTxn(m.ctx, func(exec sqlexec.SQLExecutor) error {
-		rules, err := ListFilterRules(m.ctx, exec)
+	m.Lock()
+	ctx := m.ctx
+	m.Unlock()
+	if ctx == nil {
+		return errors.New("not initialized")
+	}
+	return m.reloadFilter(ctx)
+}
+
+func (m *LogManager) reloadFilter(ctx context.Context) error {
+	if ctx == nil {
+		return errors.New("not initialized")
+	}
+
+	return m.runInTxn(ctx, func(exec sqlexec.SQLExecutor) error {
+		rules, err := ListFilterRules(ctx, exec)
 		if err != nil {
 			return err
 		}

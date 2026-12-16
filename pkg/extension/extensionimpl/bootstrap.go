@@ -30,6 +30,7 @@ import (
 type bootstrapContext struct {
 	context.Context
 
+	domain      *domain.Domain
 	sqlExecutor sqlexec.SQLExecutor
 	etcdCli     *clientv3.Client
 	sessionPool extension.SessionPool
@@ -64,6 +65,14 @@ func (c *bootstrapContext) SessionPool() extension.SessionPool {
 	return c.sessionPool
 }
 
+func (c *bootstrapContext) RunBackground(name string, fn func(context.Context)) {
+	if c.domain == nil {
+		go fn(c.Context)
+		return
+	}
+	c.domain.RunBackground(name, fn)
+}
+
 // Bootstrap bootstraps all extensions
 func Bootstrap(ctx context.Context, do *domain.Domain) error {
 	extensions, err := extension.GetExtensions()
@@ -90,6 +99,7 @@ func Bootstrap(ctx context.Context, do *domain.Domain) error {
 	executor := sctx.GetSQLExecutor()
 	return extensions.Bootstrap(&bootstrapContext{
 		Context:     ctx,
+		domain:      do,
 		sessionPool: pool,
 		sqlExecutor: executor,
 		etcdCli:     do.GetEtcdClient(),
