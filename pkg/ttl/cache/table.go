@@ -457,7 +457,7 @@ func (t *PhysicalTable) splitRawKeyRanges(ctx context.Context, store tikv.Storag
 	}
 
 	regionCache := store.GetRegionCache()
-	regions, err := regionCache.LocateKeyRange(
+	regions, err := regionCache.LoadRegionsInKeyRange(
 		tikv.NewBackofferWithVars(ctx, maxSleep, nil), startKey, endKey)
 	if err != nil {
 		return nil, err
@@ -477,13 +477,13 @@ func (t *PhysicalTable) splitRawKeyRanges(ctx context.Context, store tikv.Storag
 
 		endRegion := regions[endRegionIdx]
 
-		rangeStartKey := kv.Key(startRegion.StartKey)
+		rangeStartKey := kv.Key(startRegion.StartKey())
 		if rangeStartKey.Cmp(startKey) < 0 {
 			rangeStartKey = startKey
 		}
 
-		rangeEndKey := kv.Key(endRegion.EndKey)
-		if rangeEndKey.Cmp(endKey) > 0 {
+		rangeEndKey := kv.Key(endRegion.EndKey())
+		if len(rangeEndKey) == 0 || rangeEndKey.Cmp(endKey) > 0 {
 			rangeEndKey = endKey
 		}
 

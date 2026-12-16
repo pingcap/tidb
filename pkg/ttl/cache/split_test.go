@@ -1444,3 +1444,42 @@ func TestRegionDisappearDuringSplitRange(t *testing.T) {
 		tikvStore.cache.Close()
 	}
 }
+
+func TestSplitScanRangesRefreshesStaleRegionCache(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+
+	tikvStore := newMockTiKVStore(t)
+	defer tikvStore.cache.Close()
+
+	tbl := createTTLTable(t, tk, "t_stale_cache", "int")
+	tikvStore.clearRegions()
+
+	// First split populates the RegionCache with the single pre-split region.
+	ranges, err := tbl.SplitScanRanges(context.Background(), tikvStore, 8)
+	require.NoError(t, err)
+	require.Len(t, ranges, 1)
+
+	// Simulate an external SPLIT TABLE (e.g. executed by the Rust SQL engine in
+	// auto mode) updating PD regions without invalidating Go's local RegionCache.
+	tikvStore.pdClient.addRegion(
+		tablecodec.GenTablePrefix(tbl.ID),
+		tablecodec.EncodeRowKeyWithHandle(tbl.ID, kv.IntHandle(1000)),
+	)
+	for i := 1; i < 7; i++ {
+		tikvStore.pdClient.addRegion(
+			tablecodec.EncodeRowKeyWithHandle(tbl.ID, kv.IntHandle(int64(i*1000))),
+			tablecodec.EncodeRowKeyWithHandle(tbl.ID, kv.IntHandle(int64((i+1)*1000))),
+		)
+	}
+	tikvStore.pdClient.addRegion(
+		tablecodec.EncodeRowKeyWithHandle(tbl.ID, kv.IntHandle(7000)),
+		tablecodec.GenTablePrefix(tbl.ID+1),
+	)
+
+	// SplitScanRanges must reload region boundaries from PD instead of returning
+	// the stale single-region cache entry.
+	ranges, err = tbl.SplitScanRanges(context.Background(), tikvStore, 8)
+	require.NoError(t, err)
+	require.Len(t, ranges, 8)
+}
