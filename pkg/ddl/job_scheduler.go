@@ -213,11 +213,9 @@ func (s *jobScheduler) start() {
 			}
 		})
 	}
-	if s.affinityReconciler != nil {
-		s.wg.RunWithLog(func() {
-			s.affinityReconciler.run(s.schCtx, s.sessPool)
-		})
-	}
+	s.wg.RunWithLog(func() {
+		s.affinityReconciler.run(s.schCtx, s.sessPool)
+	})
 	// Unlike the transition poller, recalculation only submits DDL jobs, so it
 	// runs in both kernels; the jobs stage TiKV transitions only in next-gen.
 	if s.storageClassIntervalRecalculator != nil {

@@ -549,9 +549,19 @@ func TestAffinityReconcileIndexGCDeleteRangeDoesNotProtectTable(t *testing.T) {
 }
 
 func TestAffinityReconcileRechecksSchemaBeforeDelete(t *testing.T) {
+	ddlutil.EmulatorGCDisable()
+	t.Cleanup(ddlutil.EmulatorGCEnable)
+
 	store, dom, tk, cli := setupReconcileTest(t)
 	codec := store.GetCodec()
+	safePoint := time.Now().Add(-time.Hour).Format("20060102-15:04:05 -0700")
+	tk.MustExec("insert into mysql.tidb values ('tikv_gc_safe_point', ?, '') on duplicate key update variable_value = values(variable_value)", safePoint)
+	t.Cleanup(func() {
+		tk.MustExec("delete from mysql.tidb where variable_name = 'tikv_gc_safe_point'")
+	})
 
+	// 1. Re-enabling affinity and setting AFFINITY_POLICY='fixed' after snapshot S
+	// advances schema version, so orphan deletion defers and preserves 'fixed'.
 	tk.MustExec("create table t_recheck(a int) affinity='table'")
 	tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_recheck"))
 	require.NoError(t, err)
@@ -578,19 +588,107 @@ func TestAffinityReconcileRechecksSchemaBeforeDelete(t *testing.T) {
 		}
 	})
 	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/beforeAffinityReconcileDelete")
 	require.True(t, once.Load())
 	_, _, deleteBatches := cli.snapshotCalls()
 	require.Empty(t, deleteBatches)
 	require.True(t, cli.hasGroup(groupID))
 	require.Equal(t, "fixed", cli.groupPolicy(groupID))
+
+	// 2. Re-enabling affinity, setting 'fixed', and dropping the table into
+	// mysql.gc_delete_range after snapshot S must defer deletion so RECOVER TABLE
+	// and a subsequent reconcile both preserve 'fixed'.
+	tk.MustExec("create table t_recheck_gc(a int) affinity='table'")
+	tblGC, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_recheck_gc"))
+	require.NoError(t, err)
+	gcGroupID := ddl.GetTableAffinityGroupID(codec, tblGC.Meta().ID)
+	require.True(t, cli.hasGroup(gcGroupID))
+
+	cli.mu.Lock()
+	cli.deleteErr = fmt.Errorf("request pd http api failed with status: '503 Service Unavailable', body: 'temporary error'")
+	cli.mu.Unlock()
+	tk.MustExec("alter table t_recheck_gc affinity=''")
+	require.True(t, cli.hasGroup(gcGroupID))
+	cli.mu.Lock()
+	cli.deleteErr = nil
+	cli.mu.Unlock()
+	cli.resetCalls()
+
+	var gcOnce atomic.Bool
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeAffinityReconcileDelete", func() {
+		if gcOnce.CompareAndSwap(false, true) {
+			tk2.MustExec("alter table t_recheck_gc affinity='table'")
+			tk2.MustExec("alter table t_recheck_gc affinity_policy='fixed'")
+			tk2.MustExec("drop table t_recheck_gc")
+		}
+	})
+	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/beforeAffinityReconcileDelete")
+	require.True(t, gcOnce.Load())
+	_, _, deleteBatches = cli.snapshotCalls()
+	require.Empty(t, deleteBatches)
+	require.True(t, cli.hasGroup(gcGroupID), "dropped table moved into gc_delete_range after S must keep its group")
+	require.Equal(t, "fixed", cli.groupPolicy(gcGroupID))
+
+	tk.MustExec("recover table t_recheck_gc")
+	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+	require.True(t, cli.hasGroup(gcGroupID))
+	require.Equal(t, "fixed", cli.groupPolicy(gcGroupID), "recovered table must retain custom policy across subsequent reconcile")
+
+	// 3. Stale repair deferral: if ALTER AFFINITY='' + EXCHANGE PARTITION commits
+	// after snapshot S, repair defers instead of recreating the old partition group
+	// over the standalone table's exchanged physical ID.
+	tk.MustExec("create table tp_exch(a int) affinity='partition' partition by range(a) (partition p0 values less than (10), partition p1 values less than maxvalue)")
+	tk.MustExec("create table t_exch_target(a int)")
+	tpExch, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("tp_exch"))
+	require.NoError(t, err)
+	p0GroupID := ddl.GetPartitionAffinityGroupID(codec, tpExch.Meta().ID, tpExch.Meta().Partition.Definitions[0].ID)
+	cli.deleteGroupDirect(p0GroupID)
+	cli.resetCalls()
+
+	var exchOnce atomic.Bool
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeAffinityReconcileRepair", func() {
+		if exchOnce.CompareAndSwap(false, true) {
+			tk2.MustExec("alter table tp_exch affinity=''")
+			tk2.MustExec("alter table tp_exch exchange partition p0 with table t_exch_target")
+		}
+	})
+	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/beforeAffinityReconcileRepair")
+	require.True(t, exchOnce.Load())
+	_, createCalls, _ := cli.snapshotCalls()
+	require.Empty(t, createCalls, "stale repair batch must defer after schema version advances")
+	require.False(t, cli.hasGroup(p0GroupID))
+	// Subsequent ALTER TABLE ... AFFINITY='table' on t_exch_target must succeed without PD range overlap.
+	tk.MustExec("alter table t_exch_target affinity='table'")
+	tExchTarget, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_exch_target"))
+	require.NoError(t, err)
+	require.True(t, cli.hasGroup(ddl.GetTableAffinityGroupID(codec, tExchTarget.Meta().ID)))
+
+	// 4. An unrelated DDL advancing schema version defers the current round, and
+	// the next round with a fresh snapshot converges cleanly.
+	deferredOrphan := ddl.GetTableAffinityGroupID(codec, 995100)
+	cli.seedGroup(deferredOrphan)
+	var unrelatedOnce atomic.Bool
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeAffinityReconcileDelete", func() {
+		if unrelatedOnce.CompareAndSwap(false, true) {
+			tk2.MustExec("create table t_unrelated_bump(a int)")
+		}
+	})
+	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/beforeAffinityReconcileDelete")
+	require.True(t, unrelatedOnce.Load())
+	require.True(t, cli.hasGroup(deferredOrphan), "unrelated DDL mid-round defers deletion")
+	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+	require.False(t, cli.hasGroup(deferredOrphan), "next round converges and deletes deferred orphan")
 }
 
 func TestAffinityReconcilePDReadBeforeSnapshot(t *testing.T) {
 	store, dom, tk, cli := setupReconcileTest(t)
 	ctx := context.Background()
 	// One unrelated orphan keeps the round off the empty fast path.
-	// The call count below shows PD was read before this snapshot transaction.
-	// The table created in the hook is after S; the latest InfoSchema recheck can also keep its group.
+	// The call count below shows PD was read before this snapshot transaction;
+	// schema version advancing after S also defers deletion in the current round.
 	cli.seedGroup(ddl.GetTableAffinityGroupID(store.GetCodec(), 995001))
 	tk2 := testkit.NewTestKit(t, store)
 	tk2.MustExec("use test")
@@ -682,6 +780,72 @@ func TestAffinityReconcileRepairBisectPreservesContextError(t *testing.T) {
 	require.Len(t, createCalls, 2)
 	require.Equal(t, ids, createCalls[0])
 	require.Equal(t, []string{ids[0]}, createCalls[1])
+
+	t.Run("two-pass repair finishes healthy chunks before bounded BFS bisection", func(t *testing.T) {
+		cli := newReconcilePDClient()
+		affinity.InitManager(cli)
+		t.Cleanup(func() { affinity.InitManager(nil) })
+
+		// Chunk 1 (100 groups, IDs 000..099) all overlap a retained third-party range;
+		// Chunk 2 (10 groups, IDs 100..109) are healthy.
+		// Pass 1 must repair Chunk 2 before Pass 2 bisects Chunk 1, and Chunk 1
+		// must stop at maxBisectCallsPerChunk (32) while still returning HTTP 400.
+		missing := make(map[string][]pdhttp.AffinityGroupKeyRange, 110)
+		for i := range 110 {
+			id := fmt.Sprintf("_tidb_t_%03d", 1000+i)
+			start := tablecodec.EncodeTablePrefix(int64(1000 + i))
+			end := tablecodec.EncodeTablePrefix(int64(1000 + i + 1))
+			missing[id] = []pdhttp.AffinityGroupKeyRange{{StartKey: start, EndKey: end}}
+		}
+		cli.seedGroupWithRanges("custom_all_chunk1", []pdhttp.AffinityGroupKeyRange{{
+			StartKey: tablecodec.EncodeTablePrefix(1000),
+			EndKey:   tablecodec.EncodeTablePrefix(1100),
+		}})
+
+		err := ddl.RepairMissingAffinityGroupsForTest(context.Background(), missing)
+		require.Error(t, err)
+		require.ErrorContains(t, err, "400 Bad Request")
+		for i := 100; i < 110; i++ {
+			require.True(t, cli.hasGroup(fmt.Sprintf("_tidb_t_%03d", 1000+i)), "healthy chunk 2 must not be starved by conflicting chunk 1")
+		}
+		_, calls, _ := cli.snapshotCalls()
+		// 2 Pass-1 chunk calls + at most 32 Pass-2 bisection calls.
+		require.Equal(t, 2+32, len(calls))
+		require.Len(t, calls[0], 100)
+		require.Len(t, calls[1], 10)
+	})
+
+	t.Run("BFS bisection repairs right-half healthy groups when left half all conflicts", func(t *testing.T) {
+		cli := newReconcilePDClient()
+		affinity.InitManager(cli)
+		t.Cleanup(func() { affinity.InitManager(nil) })
+
+		// Single 100-group chunk: first 50 overlap, last 50 are healthy.
+		// BFS probes [0:50] (fails) then [50:100] (succeeds immediately on call 2 of pass 2).
+		missing := make(map[string][]pdhttp.AffinityGroupKeyRange, 100)
+		for i := range 100 {
+			id := fmt.Sprintf("_tidb_t_%03d", 2000+i)
+			start := tablecodec.EncodeTablePrefix(int64(2000 + i))
+			end := tablecodec.EncodeTablePrefix(int64(2000 + i + 1))
+			missing[id] = []pdhttp.AffinityGroupKeyRange{{StartKey: start, EndKey: end}}
+		}
+		cli.seedGroupWithRanges("custom_left_half", []pdhttp.AffinityGroupKeyRange{{
+			StartKey: tablecodec.EncodeTablePrefix(2000),
+			EndKey:   tablecodec.EncodeTablePrefix(2050),
+		}})
+
+		err := ddl.RepairMissingAffinityGroupsForTest(context.Background(), missing)
+		require.Error(t, err)
+		require.ErrorContains(t, err, "400 Bad Request")
+		for i := 50; i < 100; i++ {
+			require.True(t, cli.hasGroup(fmt.Sprintf("_tidb_t_%03d", 2000+i)), "healthy right half must be repaired in the first round")
+		}
+		for i := range 50 {
+			require.False(t, cli.hasGroup(fmt.Sprintf("_tidb_t_%03d", 2000+i)))
+		}
+		_, calls, _ := cli.snapshotCalls()
+		require.Equal(t, 1+32, len(calls))
+	})
 }
 
 func TestAffinityReconcileProtectsInFlightDDL(t *testing.T) {
@@ -740,15 +904,19 @@ func TestAffinityReconcileProtectsInFlightDDL(t *testing.T) {
 	require.False(t, cli.hasGroup(realOrphan))
 	require.False(t, cli.hasGroup(mutGroupID), "reconcile must suppress repair while ALTER AFFINITY is in-flight")
 
-	// 2. ActionCreateTables with table_ids="0" suppresses orphan deletion.
+	// 2. ActionCreateTables with table_ids="0" suppresses orphan deletion, while
+	// unrelated zero-table-ID actions (e.g. a paused CREATE DATABASE) do not.
 	batchOrphan := ddl.GetTableAffinityGroupID(codec, 920098)
 	cli.seedGroup(batchOrphan)
 	insertFakeDDLJobRow(t, tk, 880005, model.ActionCreateTables, "1", "0")
 	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
-	require.True(t, cli.hasGroup(batchOrphan), "table_ids='0' must suppress orphan deletion")
+	require.True(t, cli.hasGroup(batchOrphan), "ActionCreateTables must suppress orphan deletion")
 	deleteFakeDDLJob(t, tk, 880005)
+	insertFakeDDLJobRow(t, tk, 880007, model.ActionCreateSchema, "99", "0")
+	t.Cleanup(func() { deleteFakeDDLJob(t, tk, 880007) })
 	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
-	require.False(t, cli.hasGroup(batchOrphan))
+	require.False(t, cli.hasGroup(batchOrphan), "paused CREATE DATABASE must not disable orphan deletion")
+	deleteFakeDDLJob(t, tk, 880007)
 
 	// 3. ActionFlashbackCluster skips the entire round (neither repairs nor deletes).
 	flashbackOrphan := ddl.GetTableAffinityGroupID(codec, 920100)
