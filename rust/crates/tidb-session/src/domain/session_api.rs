@@ -645,6 +645,9 @@ impl ResultSetSource for ProcessTrackedResultSet<'_> {
     fn fields(&mut self) -> Result<Vec<ResultFieldMetadata>, tidb_terror::MysqlError> {
         self.inner.fields()
     }
+    fn column_infos(&self) -> Option<std::sync::Arc<crate::domain::resultset_source::ColumnInfoSlot>> {
+        self.inner.column_infos()
+    }
 
     fn finish(&mut self) -> Result<(), tidb_terror::MysqlError> {
         let result = self.inner.finish();
@@ -708,6 +711,9 @@ impl ResultSetSource for BoxedResultSetSource<'_> {
 
     fn fields(&mut self) -> Result<Vec<ResultFieldMetadata>, tidb_terror::MysqlError> {
         self.inner.fields()
+    }
+    fn column_infos(&self) -> Option<std::sync::Arc<crate::domain::resultset_source::ColumnInfoSlot>> {
+        self.inner.column_infos()
     }
 
     fn finish(&mut self) -> Result<(), tidb_terror::MysqlError> {

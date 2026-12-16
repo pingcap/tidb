@@ -157,6 +157,11 @@ impl StatementRecordSet {
         self.query.record_set.columns()
     }
 
+    /// See [`crate::driver::RecordSet::column_infos`].
+    pub fn column_infos(&self) -> Option<&std::sync::Arc<tidb_planner_core_operator_physicalop::ExecMemo>> {
+        self.query.record_set.column_infos()
+    }
+
     /// Go `ExecStmt.OutputNames`, one per column, and the `CurrentDB` the
     /// statement opened under: the inputs of `colNames2ResultFields`.
     pub fn output_names(&self) -> (&tidb_datatype::OutputNames, &str) {
@@ -340,6 +345,10 @@ impl<S: RecordSetSession> SessionRecordSet<'_, S> {
     /// See [`StatementRecordSet::output_names`].
     pub fn output_names(&self) -> (&tidb_datatype::OutputNames, &str) {
         self.state.output_names()
+    }
+    /// See [`StatementRecordSet::column_infos`].
+    pub fn column_infos(&self) -> Option<&std::sync::Arc<tidb_planner_core_operator_physicalop::ExecMemo>> {
+        self.state.column_infos()
     }
     /// Allocates a chunk with this statement's schema and sizing.
     pub fn new_chunk(&self) -> Chunk {

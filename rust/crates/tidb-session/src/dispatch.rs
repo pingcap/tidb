@@ -926,6 +926,7 @@ impl Session {
         let schema_version = execution.schema_version();
         let parameters = execution.parameters();
         let plan_digest = execution.plan_digest_cell();
+        let column_infos = execution.column_infos();
         self.set_statement_arbitration_key(prepared.sql());
         self.active_resource_group.clone_from(&self.vars.resource_group);
         self.statement_retargets_txn_resource_group = false;
@@ -981,7 +982,7 @@ impl Session {
                     &current_db,
                     &stmt_ctx,
                 )
-                .map(|record_set| Some((record_set, stmt_ctx.clone())))
+                .map(|record_set| Some((record_set.with_column_infos(column_infos.clone()), stmt_ctx.clone())))
             })
         });
         let Some(opened) = opened else {

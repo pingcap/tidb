@@ -248,6 +248,9 @@ impl ResultSetSource for ClusterRecordSet<'_> {
             self.state.output_names(),
         ))
     }
+    fn column_infos(&self) -> Option<std::sync::Arc<crate::domain::resultset_source::ColumnInfoSlot>> {
+        self.state.column_infos().cloned()
+    }
     fn finish(&mut self) -> Result<(), tidb_terror::MysqlError> {
         if std::mem::replace(&mut self.finished, true) {
             return Ok(());

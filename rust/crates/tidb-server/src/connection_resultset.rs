@@ -243,10 +243,27 @@ fn write_binary_result_set_tracked<S: ResultSetSource, W: ResultSetSink>(
     if let Some(status) = source.statement_status() {
         crate::resultset_writer::apply_statement_status(&status, &mut options);
     }
-    let columns = source
-        .fields()
-        .map(crate::column_convert::convert_column_infos_owned)
-        .map_err(|message| binary_failure(message, sink, false))?;
+    // Go `tidbResultSet.Columns`: a cached prepared plan's column
+    // descriptions are converted by its first execution and reused after.
+    let slot = source.column_infos();
+    let cached = slot
+        .as_ref()
+        .and_then(|slot| slot.get::<Vec<tidb_server_internal_column::ColumnInfo>>());
+    let columns = match cached {
+        Some(columns) => columns,
+        None => {
+            let columns = std::sync::Arc::new(
+                source
+                    .fields()
+                    .map(crate::column_convert::convert_column_infos_owned)
+                    .map_err(|message| binary_failure(message, sink, false))?,
+            );
+            if let Some(slot) = &slot {
+                slot.set(std::sync::Arc::clone(&columns));
+            }
+            columns
+        }
+    };
     let mut stream = BinaryResultSetStream::new(columns, options)
         .map_err(|error| binary_failure(error.to_string(), sink, false))?;
     if chunk.is_some() {

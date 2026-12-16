@@ -479,6 +479,11 @@ pub struct CachedPlan {
     /// Go `PlanCacheStmt.NormalizedPlan` / `PlanDigest`, shared by every
     /// execution of this entry.
     digest: std::sync::Arc<std::sync::OnceLock<(String, String)>>,
+    /// Go `PlanCacheStmt.PointGet.ColumnInfos`: the result's column
+    /// descriptions as the connection writes them, kept by the first
+    /// execution and reused by every later one of this entry. A new plan
+    /// (Go clears it on a schema change) starts empty.
+    column_infos: std::sync::Arc<tidb_planner_core_operator_physicalop::ExecMemo>,
 }
 
 impl CachedPlan {
@@ -490,6 +495,7 @@ impl CachedPlan {
             physical: std::sync::Arc::new(physical),
             generation: 0,
             digest: std::sync::Arc::default(),
+            column_infos: std::sync::Arc::default(),
         }
     }
 
@@ -505,6 +511,7 @@ impl CachedPlan {
             physical: std::sync::Arc::new(self.physical.deep_clone()),
             generation: self.generation,
             digest: std::sync::Arc::clone(&self.digest),
+            column_infos: std::sync::Arc::clone(&self.column_infos),
         }
     }
 
@@ -551,6 +558,11 @@ impl CachedPlan {
         Ok(self.generation)
     }
 
+    /// Go `PlanCacheStmt.PointGet.ColumnInfos`' slot.
+    pub fn column_infos(&self) -> std::sync::Arc<tidb_planner_core_operator_physicalop::ExecMemo> {
+        std::sync::Arc::clone(&self.column_infos)
+    }
+
     /// Go `PlanCacheStmt.NormalizedPlan` / `PlanDigest`, once computed.
     pub fn digest(&self) -> std::sync::Arc<std::sync::OnceLock<(String, String)>> {
         std::sync::Arc::clone(&self.digest)
@@ -587,6 +599,7 @@ pub fn cached_query_plan(
             physical: std::sync::Arc::new(physical),
             generation: 0,
             digest: std::sync::Arc::default(),
+            column_infos: std::sync::Arc::default(),
         },
         cacheable,
     )))
@@ -2042,6 +2055,13 @@ impl PlanCacheExecution {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
+    }
+
+    /// Go `PlanCacheStmt.PointGet.ColumnInfos`' slot of this execution's
+    /// entry.
+    #[must_use]
+    pub fn column_infos(&self) -> Option<std::sync::Arc<tidb_planner_core_operator_physicalop::ExecMemo>> {
+        self.cached_plan.lock().ok().map(|cached| cached.column_infos())
     }
 
     /// The immutable statement whose schema identity gates this execution.

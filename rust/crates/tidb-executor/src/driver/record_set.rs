@@ -37,6 +37,10 @@ pub struct RecordSet {
     /// closed executors are freed by its collector after the response, not
     /// before the statement's EOF is written.
     closed: Option<Box<dyn Executor>>,
+    /// Go `PlanCacheStmt.PointGet.ColumnInfos`' slot when the record set
+    /// runs a cached prepared plan: the connection keeps the result's
+    /// column descriptions there for the plan's next execution.
+    column_infos: Option<std::sync::Arc<tidb_planner_core_operator_physicalop::ExecMemo>>,
 }
 
 impl RecordSet {
@@ -61,7 +65,23 @@ impl RecordSet {
             memory,
             found_rows: None,
             closed: None,
+            column_infos: None,
         })
+    }
+
+    /// Attaches the cached plan's column-description slot.
+    #[must_use]
+    pub fn with_column_infos(
+        mut self,
+        column_infos: Option<std::sync::Arc<tidb_planner_core_operator_physicalop::ExecMemo>>,
+    ) -> Self {
+        self.column_infos = column_infos;
+        self
+    }
+
+    /// The cached plan's column-description slot, when it runs one.
+    pub fn column_infos(&self) -> Option<&std::sync::Arc<tidb_planner_core_operator_physicalop::ExecMemo>> {
+        self.column_infos.as_ref()
     }
 
     /// Go `recordSet.TryDetach`: when `Detach(a.executor)` succeeds, the
