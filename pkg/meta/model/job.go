@@ -120,6 +120,10 @@ const (
 	ActionCreateMaskingPolicy                   ActionType = 81
 	ActionAlterMaskingPolicy                    ActionType = 82
 	ActionDropMaskingPolicy                     ActionType = 83
+
+	// Downstream actions use [200, 256) to avoid conflicts with upstream v8.5 actions.
+	ActionAddFullTextIndex        ActionType = 200
+	ActionModifyTiFlashNgramBloom ActionType = 201
 )
 
 // ActionMap is the map of DDL ActionType to string.
@@ -201,6 +205,8 @@ var ActionMap = map[ActionType]string{
 	ActionCreateMaskingPolicy:                   "create masking policy",
 	ActionAlterMaskingPolicy:                    "alter masking policy",
 	ActionDropMaskingPolicy:                     "drop masking policy",
+	ActionAddFullTextIndex:                      "add fulltext index",
+	ActionModifyTiFlashNgramBloom:               "modify tiflash ngram bloom",
 
 	// `ActionAlterTableAlterPartition` is removed and will never be used.
 	// Just left a tombstone here for compatibility.
@@ -923,7 +929,7 @@ func (job *Job) IsRollbackable() bool {
 		return job.SchemaState == StatePublic
 	case ActionTruncateTablePartition:
 		return job.SchemaState == StatePublic || job.SchemaState == StateWriteOnly
-	case ActionRebaseAutoID, ActionShardRowID,
+	case ActionRebaseAutoID, ActionShardRowID, ActionModifyTiFlashNgramBloom,
 		ActionTruncateTable, ActionAddForeignKey, ActionRenameTable, ActionRenameTables,
 		ActionModifyTableCharsetAndCollate,
 		ActionModifySchemaCharsetAndCollate, ActionRepairTable,

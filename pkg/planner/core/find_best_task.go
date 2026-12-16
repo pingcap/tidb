@@ -31,6 +31,7 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/cardinality"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
@@ -806,6 +807,12 @@ func compareCandidates(sctx base.PlanContext, statsTbl *statistics.Table, prop *
 		lhsFullMatch := isFullIndexMatch(lhs)
 		rhsFullMatch := isFullIndexMatch(rhs)
 		pseudoResult = comparePseudo(lhsPseudo, rhsPseudo, lhsFullMatch, rhsFullMatch, eqOrInResult, lhs.eqOrInCount, rhs.eqOrInCount)
+		// A broad index lookup must not prune a table path on predicate counts alone.
+		rangeMaxCount := sctx.GetSessionVars().RangeMaxCount
+		if (pseudoResult > 0 && !canPseudoWinnerPrune(lhs, rhs, rangeMaxCount)) ||
+			(pseudoResult < 0 && !canPseudoWinnerPrune(rhs, lhs, rangeMaxCount)) {
+			pseudoResult = 0
+		}
 		// Predicate counts alone cannot justify pruning an index on different columns.
 		// The winner must also strictly dominate the other path's access conditions.
 		if pseudoResult > 0 && comparable1 && accessResult > 0 && totalSum >= 0 {
@@ -886,6 +893,30 @@ func hasStatsForEstimation(c *candidatePath, statsTbl *statistics.Table) bool {
 	return found == len(c.accessCondsColMap)
 }
 
+// isBroadIndexLookup returns true if c is a non-covering index that may read so much of the table that a
+// table lookup per row can cost more than scanning the table. That is the case if either:
+//   - its own estimate reads at least cost.SelectionFactor (the default selectivity) of tableRows. The estimate
+//     of an index without statistics is unreliable, but it still scales with the number of ranges. For example,
+//     a single column IN list with 900 values is estimated to read 90% of the table.
+//   - it has more ranges than rangeMaxCount (tidb_opt_range_max_count). Zero disables this check.
+//
+// See https://github.com/pingcap/tidb/issues/72561.
+func isBroadIndexLookup(c *candidatePath, tableRows float64, rangeMaxCount int64) bool {
+	if c.path.IsTablePath() || c.path.IsSingleScan {
+		return false
+	}
+	if rangeMaxCount > 0 && int64(len(c.path.Ranges)) > rangeMaxCount {
+		return true
+	}
+	return c.path.CountAfterAccess > 0 && c.path.CountAfterAccess >= tableRows*cost.SelectionFactor
+}
+
+// canPseudoWinnerPrune returns false if winner is a broad index lookup relative to the table path loser,
+// so that both paths are left for cost comparison.
+func canPseudoWinnerPrune(winner, loser *candidatePath, rangeMaxCount int64) bool {
+	return !loser.path.IsTablePath() || !isBroadIndexLookup(winner, loser.path.CountAfterAccess, rangeMaxCount)
+}
+
 func comparePseudo(lhsPseudo, rhsPseudo, lhsFullMatch, rhsFullMatch bool, eqOrInResult, lhsEqOrInCount, rhsEqOrInCount int) int {
 	// TO-DO: Consider a separate set of rules for global indexes.
 	// If one index has statistics and the other does not, choose the index with statistics if it
@@ -949,25 +980,6 @@ func isFullIndexMatch(candidate *candidatePath) bool {
 	return candidate.path.EqOrInCondCount > 0 && len(candidate.indexCondsColMap) >= len(candidate.path.Index.Columns)
 }
 
-// hasV0NewCollationStringHandle reports whether ds has CommonHandleVersion == 0
-// with new collation enabled and at least one non-binary string column in the
-// handle. In this combination the handle bytes stored in the index are collation
-// sortKey weights, not original values, so they cannot be used as scan ranges,
-// and collation-aware comparison on those bytes during merge-sort would be
-// incorrect.
-func hasV0NewCollationStringHandle(ds *logicalop.DataSource) bool {
-	if ds.TableInfo.CommonHandleVersion != 0 || !collate.NewCollationEnabled() {
-		return false
-	}
-	for _, col := range ds.CommonHandleCols {
-		if col != nil && col.RetType.EvalType() == types.ETString &&
-			!mysql.HasBinaryFlag(col.RetType.GetFlag()) {
-			return true
-		}
-	}
-	return false
-}
-
 // matchProperty returns the index columns satisfying SortItems in sort-item order.
 func matchProperty(ds *logicalop.DataSource, path *util.AccessPath, prop *property.PhysicalProperty) (property.PhysicalPropMatchResult, []*expression.Column) {
 	// This function may set the two fields below for the PropMatchedNeedMergeSort case, so we reset them here to
@@ -1026,8 +1038,9 @@ func matchProperty(ds *logicalop.DataSource, path *util.AccessPath, prop *proper
 	idxColLens := path.IdxColLens
 	if path.Index != nil && !path.Index.Unique && !path.Index.Primary &&
 		ds.TableInfo.IsCommonHandle && len(ds.CommonHandleCols) > 0 &&
+		len(ds.CommonHandleLens) == len(ds.CommonHandleCols) &&
 		len(path.Index.Columns) == len(path.IdxCols) &&
-		!hasV0NewCollationStringHandle(ds) {
+		!ds.HasV0NewCollationStringHandle() {
 		extended := false
 		for i, handleCol := range ds.CommonHandleCols {
 			if handleCol == nil {
@@ -1955,7 +1968,13 @@ func skylinePruning(ds *logicalop.DataSource, prop *property.PhysicalProperty) [
 				continue
 			}
 			result, missingStats := compareCandidates(ds.SCtx(), ds.StatisticTable, prop, candidates[i], currentCandidate)
-			if missingStats {
+			winner := currentCandidate
+			if result == 1 {
+				winner = candidates[i]
+			}
+			// idxMissingStats removes full scan paths below, so a broad index lookup must not set it,
+			// even if it won against another index.
+			if missingStats && !isBroadIndexLookup(winner, ds.TableStats.RowCount, ds.SCtx().GetSessionVars().RangeMaxCount) {
 				idxMissingStats = true // Ensure that we track idxMissingStats across all iterations
 			}
 			if result == 1 {
@@ -3493,6 +3512,12 @@ func convertToTableScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 			}
 			ts.SetStats(util.DeriveLimitStats(ts.StatsInfo(), float64(prop.VectorProp.TopK)))
 		}
+		// A common-handle table scan carries PRIMARY as handle metadata.
+		idx := candidate.path.Index
+		isPlainTiFlashScan := isTiFlashPath && (idx == nil || (candidate.path.IsCommonHandlePath && idx.Primary))
+		if prop.TaskTp == property.MppTaskType && isPlainTiFlashScan {
+			ts.expandMPPVirtualColumnFilters(ds)
+		}
 		// ********************************** future deprecated start **************************/
 		var hasVirtualColumn bool
 		for _, col := range ts.schema.Columns {
@@ -3802,6 +3827,112 @@ func (ts *PhysicalTableScan) buildPushedDownSelection(stats *property.StatsInfo)
 		return PhysicalSelection{Conditions: conditions}.Init(ts.SCtx(), stats, ts.QueryBlockOffset())
 	}
 	return PhysicalSelection{Conditions: ts.filterCondition}.Init(ts.SCtx(), stats, ts.QueryBlockOffset())
+}
+
+// expandMPPVirtualColumnFilters expands filter-only virtual columns
+// on this physical candidate. The logical schema and other access paths still
+// use the original column, including indexes on the generated value.
+func (ts *PhysicalTableScan) expandMPPVirtualColumnFilters(ds *logicalop.DataSource) {
+	// Without column pruning, we cannot tell whether a parent needs the virtual column.
+	if ds.ColsRequiringFullLen == nil || !expression.ContainVirtualColumn(ts.filterCondition) {
+		return
+	}
+	virtualCols := make([]*expression.Column, 0, len(ts.Schema().Columns))
+	replacements := make([]expression.Expression, 0, len(ts.Schema().Columns))
+	exprCtx := ds.SCtx().GetExprCtx()
+	mppVersion := ds.SCtx().GetSessionVars().ChooseMppVersion()
+	for _, col := range ts.Schema().Columns {
+		if col.VirtualExpr == nil {
+			continue
+		}
+		if slices.ContainsFunc(ds.ColsRequiringFullLen, func(used *expression.Column) bool {
+			return used.UniqueID == col.UniqueID
+		}) {
+			return
+		}
+		replacement, ok := mppVirtualColumnExpr(exprCtx, col, mppVersion)
+		if !ok {
+			return
+		}
+		virtualCols = append(virtualCols, col)
+		replacements = append(replacements, replacement)
+	}
+	if len(virtualCols) == 0 {
+		return
+	}
+
+	virtualSchema := expression.NewSchema(virtualCols...)
+	conditions := slices.Clone(ts.filterCondition)
+	usedVirtual := false
+	for i, cond := range conditions {
+		changed, failed, rewritten := expression.ColumnSubstituteImpl(exprCtx, cond, virtualSchema, replacements, true)
+		if failed {
+			return
+		}
+		usedVirtual = usedVirtual || changed
+		conditions[i] = rewritten
+	}
+	if !usedVirtual || !expression.CanExprsPushDown(util.GetPushDownCtx(ts.SCtx()), conditions, kv.TiFlash) {
+		return
+	}
+
+	schema := ts.Schema().Clone()
+	columns := ExpandVirtualColumn(ts.Columns, schema, ts.Table.Columns)
+	for i := len(schema.Columns) - 1; i >= 0; i-- {
+		if virtualSchema.Contains(schema.Columns[i]) {
+			schema.Columns = slices.Delete(schema.Columns, i, i+1)
+			columns = slices.Delete(columns, i, i+1)
+		}
+	}
+	ts.SetSchema(schema)
+	ts.Columns = columns
+	ts.filterCondition = conditions
+}
+
+// mppVirtualColumnExpr returns an expression that preserves the generated
+// column's value and can be evaluated from stored columns.
+func mppVirtualColumnExpr(ctx expression.BuildContext, col *expression.Column, version kv.MppVersion) (expression.Expression, bool) {
+	expr := col.VirtualExpr
+	evalCtx := ctx.GetEvalCtx()
+	target, source := col.GetType(evalCtx), expr.GetType(evalCtx)
+	if mysql.HasNotNullFlag(target.GetFlag()) && !mysql.HasNotNullFlag(source.GetFlag()) {
+		return nil, false
+	}
+	if types.IsTypeInteger(target.GetType()) && target.Equal(source) {
+		switch e := expr.(type) {
+		case *expression.Column:
+			if e.VirtualExpr == nil {
+				return e.Clone(), true
+			}
+		case *expression.ScalarFunction:
+			// A matching result type does not rule out conversions or warnings
+			// inside an expression. ABS of a stored integer needs no such cast.
+			if e.FuncName.L == ast.Abs {
+				if input, ok := e.GetArgs()[0].(*expression.Column); ok && input.VirtualExpr == nil &&
+					types.IsTypeInteger(input.GetType(evalCtx).GetType()) {
+					return e.Clone(), true
+				}
+			}
+		}
+	}
+	lower, ok := expr.(*expression.ScalarFunction)
+	if version < kv.MppVersionV3 || !ok || lower.FuncName.L != ast.Lower {
+		return nil, false
+	}
+	input, ok := lower.GetArgs()[0].(*expression.Column)
+	if !ok || input.VirtualExpr != nil || target.GetType() != mysql.TypeBlob || target.GetFlen() <= 0 ||
+		target.GetCharset() != charset.CharsetUTF8MB4 || target.GetCollate() != charset.CollationUTF8MB4 ||
+		source.GetCharset() != target.GetCharset() || source.GetCollate() != target.GetCollate() ||
+		mysql.HasNotNullFlag(target.GetFlag()) {
+		return nil, false
+	}
+	castType := target.Clone()
+	// In MPP v3, the generated-column flag on a CAST result field type
+	// requests generated-column assignment semantics on TiFlash.
+	castType.AddFlag(mysql.GeneratedColumnFlag)
+	cast := expression.BuildCastFunction(ctx, lower.Clone(), castType)
+	cast.SetCoercibility(col.Coercibility())
+	return cast, true
 }
 
 func (ts *PhysicalTableScan) addPushedDownSelectionToMppTask(mpp *MppTask, stats *property.StatsInfo) *MppTask {

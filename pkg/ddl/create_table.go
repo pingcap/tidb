@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"unicode/utf8"
@@ -1243,6 +1244,8 @@ func BuildTableInfoWithLike(ident ast.Ident, referTblInfo *model.TableInfo, s *a
 		}
 	}
 	tblInfo.Columns = newColumns
+	// LIKE keeps the public column IDs but the new table owns its configuration.
+	tblInfo.TiFlashNgramBloom = slices.Clone(referTblInfo.TiFlashNgramBloom)
 	tblInfo.Indices = newIndices
 	tblInfo.Name = ident.Name
 	tblInfo.AutoIncID = 0
@@ -1251,6 +1254,7 @@ func BuildTableInfoWithLike(ident ast.Ident, referTblInfo *model.TableInfo, s *a
 	// Ignore TiFlash replicas for temporary tables.
 	if s.TemporaryKeyword != ast.TemporaryNone {
 		tblInfo.TiFlashReplica = nil
+		tblInfo.TiFlashNgramBloom = nil
 	} else if tblInfo.TiFlashReplica != nil {
 		replica := *tblInfo.TiFlashReplica
 		// Keep the tiflash replica setting, remove the replica available status.
@@ -1407,14 +1411,9 @@ func BuildTableInfo(
 			}
 		}
 
-		if constr.Tp == ast.ConstraintFulltext {
-			ctx.AppendWarning(dbterror.ErrTableCantHandleFt.FastGenByArgs())
-			continue
-		}
-
 		var (
-			indexName               = constr.Name
-			primary, unique, vector bool
+			indexName                         = constr.Name
+			primary, unique, vector, fullText bool
 		)
 
 		// Check if the index is primary, unique or vector.
@@ -1430,6 +1429,8 @@ func BuildTableInfo(
 				return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("set vector index invisible")
 			}
 			vector = true
+		case ast.ConstraintFulltext:
+			fullText = true
 		}
 
 		// check constraint
@@ -1496,17 +1497,28 @@ func BuildTableInfo(
 		}
 
 		// build index info.
-		idxInfo, err := BuildIndexInfo(
-			ctx,
-			tbInfo,
-			pmodel.NewCIStr(indexName),
-			primary,
-			unique,
-			vector,
-			constr.Keys,
-			constr.Option,
-			model.StatePublic,
-		)
+		var idxInfo *model.IndexInfo
+		if fullText {
+			idxInfo, err = buildFullTextIndexInfo(
+				tbInfo,
+				pmodel.NewCIStr(indexName),
+				constr.Keys,
+				constr.Option,
+				model.StatePublic,
+			)
+		} else {
+			idxInfo, err = BuildIndexInfo(
+				ctx,
+				tbInfo,
+				pmodel.NewCIStr(indexName),
+				primary,
+				unique,
+				vector,
+				constr.Keys,
+				constr.Option,
+				model.StatePublic,
+			)
+		}
 		if err != nil {
 			return nil, errors.Trace(err)
 		}

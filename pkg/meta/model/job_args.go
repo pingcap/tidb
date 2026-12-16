@@ -1032,6 +1032,25 @@ func GetAlterTablePlacementArgs(job *Job) (*AlterTablePlacementArgs, error) {
 	return getOrDecodeArgs[*AlterTablePlacementArgs](&AlterTablePlacementArgs{}, job)
 }
 
+// ModifyTiFlashNgramBloomArgs identifies the column to configure. A zero GramSize removes its configuration.
+type ModifyTiFlashNgramBloomArgs struct {
+	ColumnID int64  `json:"column_id"`
+	GramSize uint64 `json:"gram_size"`
+}
+
+func (a *ModifyTiFlashNgramBloomArgs) getArgsV1(*Job) []any {
+	return []any{a.ColumnID, a.GramSize}
+}
+
+func (a *ModifyTiFlashNgramBloomArgs) decodeV1(job *Job) error {
+	return errors.Trace(job.decodeArgs(&a.ColumnID, &a.GramSize))
+}
+
+// GetModifyTiFlashNgramBloomArgs decodes a SET or UNSET TIFLASH NGRAM_BLOOM job.
+func GetModifyTiFlashNgramBloomArgs(job *Job) (*ModifyTiFlashNgramBloomArgs, error) {
+	return getOrDecodeArgs[*ModifyTiFlashNgramBloomArgs](&ModifyTiFlashNgramBloomArgs{}, job)
+}
+
 // SetTiFlashReplicaArgs is the arguments for setting TiFlash replica ddl.
 type SetTiFlashReplicaArgs struct {
 	TiflashReplica ast.TiFlashReplicaSpec `json:"tiflash_replica,omitempty"`
@@ -1460,6 +1479,10 @@ func (a *ModifyIndexArgs) getArgsV1(job *Job) []any {
 		arg := a.IndexArgs[0]
 		return []any{arg.IndexName, arg.IndexPartSpecifications[0], arg.IndexOption, arg.FuncExpr}
 	}
+	if job.Type == ActionAddFullTextIndex {
+		arg := a.IndexArgs[0]
+		return []any{arg.IndexName, arg.IndexPartSpecifications, arg.IndexOption}
+	}
 
 	// Add primary key
 	if job.Type == ActionAddPrimaryKey {
@@ -1508,6 +1531,8 @@ func (a *ModifyIndexArgs) decodeV1(job *Job) error {
 		err = a.decodeAddIndexV1(job)
 	case ActionAddVectorIndex:
 		err = a.decodeAddVectorIndexV1(job)
+	case ActionAddFullTextIndex:
+		err = a.decodeAddFullTextIndexV1(job)
 	case ActionAddPrimaryKey:
 		err = a.decodeAddPrimaryKeyV1(job)
 	default:
@@ -1609,6 +1634,21 @@ func (a *ModifyIndexArgs) decodeAddVectorIndexV1(job *Job) error {
 		IndexOption:             indexOption,
 		FuncExpr:                funcExpr,
 		IsVector:                true,
+	}}
+	return nil
+}
+
+func (a *ModifyIndexArgs) decodeAddFullTextIndexV1(job *Job) error {
+	var indexName pmodel.CIStr
+	var indexPartSpecifications []*ast.IndexPartSpecification
+	var indexOption *ast.IndexOption
+	if err := job.decodeArgs(&indexName, &indexPartSpecifications, &indexOption); err != nil {
+		return errors.Trace(err)
+	}
+	a.IndexArgs = []*IndexArg{{
+		IndexName:               indexName,
+		IndexPartSpecifications: indexPartSpecifications,
+		IndexOption:             indexOption,
 	}}
 	return nil
 }

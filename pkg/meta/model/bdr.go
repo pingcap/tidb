@@ -104,6 +104,8 @@ var BDRActionMap = map[DDLBDRType][]ActionType{
 		ActionAlterTablePartitioning,
 		ActionRemovePartitioning,
 		ActionAddVectorIndex,
+		ActionAddFullTextIndex,
+		ActionModifyTiFlashNgramBloom,
 		ActionAlterTableMode,
 		ActionRefreshMeta,
 		ActionModifySchemaSoftDeleteAndActiveActive,

@@ -253,6 +253,10 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		columns := getReplacedColumns(tblInfo, oldCol, args.Column)
 		allIdxs := buildRelatedIndexInfos(tblInfo, oldCol.ID)
 		for _, idx := range allIdxs {
+			if idx.FullTextInfo != nil {
+				job.State = model.JobStateCancelled
+				return ver, dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("column is covered by a FULLTEXT index")
+			}
 			if err := checkIndexInModifiableColumns(columns, idx.Columns, idx.VectorInfo != nil); err != nil {
 				job.State = model.JobStateCancelled
 				return ver, errors.Trace(err)
@@ -319,6 +323,24 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		case model.ModifyTypeIndexReorg:
 			// For those column-type-change jobs which reorg the index only.
 			return rollbackModifyColumnJobWithIndexReorg(jobCtx, tblInfo, job, oldCol, args)
+		}
+	}
+
+	if job.SchemaState == model.StateNone {
+		for _, cfg := range tblInfo.TiFlashNgramBloom {
+			if cfg.ColumnID != oldCol.ID {
+				continue
+			}
+			// A row reorganization can replace the column ID. Never transfer settings by name.
+			if args.ModifyColumnType == model.ModifyTypeReorg || args.ModifyColumnType == model.ModifyTypePrecheck ||
+				!isNgramBloomColumn(args.Column) || ngramBloomColumnTooShort(args.Column, cfg.GramSize) {
+				job.State = model.JobStateCancelled
+				return ver, dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("UNSET TIFLASH NGRAM_BLOOM before rebuilding or changing the column to an unsupported type or length")
+			}
+			if args.Column.GetCollate() != oldCol.GetCollate() {
+				warnNgramBloomCollation(job, args.Column.Name.O, args.Column.GetCollate())
+			}
+			break
 		}
 	}
 
@@ -1952,6 +1974,9 @@ func checkColumnWithIndexConstraint(tbInfo *model.TableInfo, originalCol, newCol
 		}
 		if !modified {
 			return
+		}
+		if indexInfo.FullTextInfo != nil {
+			return dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("column is covered by a FULLTEXT index")
 		}
 		err = checkIndexInModifiableColumns(columns, indexInfo.Columns, indexInfo.VectorInfo != nil)
 		if err != nil {

@@ -33,6 +33,23 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestWithParserWarningOnNonFullTextIndexes(t *testing.T) {
+	p := parser.New()
+	for _, sql := range []string{
+		"CREATE TABLE t (a INT, PRIMARY KEY (a) WITH PARSER ngram)",
+		"CREATE TABLE t (a INT, KEY idx (a) WITH PARSER ngram)",
+		"CREATE TABLE t (a INT, UNIQUE KEY idx (a) WITH PARSER ngram)",
+		"CREATE TABLE t (a VECTOR(3), VECTOR INDEX idx ((VEC_COSINE_DISTANCE(a))) WITH PARSER ngram)",
+		"CREATE INDEX idx ON t (a) WITH PARSER ngram",
+		"ALTER TABLE t ADD INDEX idx (a) WITH PARSER ngram",
+	} {
+		_, warnings, err := p.ParseSQL(sql)
+		require.NoError(t, err, sql)
+		require.Len(t, warnings, 1, sql)
+		require.ErrorContains(t, warnings[0], "The WITH PARSER clause is only supported for FULLTEXT indexes.", sql)
+	}
+}
+
 func TestMaxParenthesesDepth(t *testing.T) {
 	p := parser.New()
 	nestedExpr := func(depth int) string {
@@ -2588,6 +2605,23 @@ func TestBuiltinFuncAsIdentifier(t *testing.T) {
 	}
 	runTests(false)
 	runTests(true)
+}
+
+func TestTiFlashNgramBloom(t *testing.T) {
+	RunTest(t, []testCase{
+		{"alter table t set tiflash ngram_bloom on column `a``b` gram_size 3", true, "ALTER TABLE `t` SET TIFLASH NGRAM_BLOOM ON COLUMN `a``b` GRAM_SIZE 3"},
+		{"ALTER TABLE ngram_bloom SET TIFLASH NGRAM_BLOOM ON COLUMN gram_size GRAM_SIZE 2", true, "ALTER TABLE `ngram_bloom` SET TIFLASH NGRAM_BLOOM ON COLUMN `gram_size` GRAM_SIZE 2"},
+		{"ALTER TABLE t UNSET TIFLASH NGRAM_BLOOM ON COLUMN unset", true, "ALTER TABLE `t` UNSET TIFLASH NGRAM_BLOOM ON COLUMN `unset`"},
+		{"ALTER TABLE t SET TIFLASH NGRAM_BLOOM ON COLUMN c", false, ""},
+		{"ALTER TABLE t SET TIFLASH NGRAM_BLOOM ON COLUMN c GRAM_SIZE 0", false, ""},
+		{"ALTER TABLE t SET TIFLASH NGRAM_BLOOM ON COLUMN c GRAM_SIZE 258", false, ""},
+		{"ALTER TABLE t SET TIFLASH NGRAM_BLOOM ON COLUMN c GRAM_SIZE -2", false, ""},
+		{"ALTER TABLE t UNSET TIFLASH NGRAM_BLOOM ON COLUMN c GRAM_SIZE 3", false, ""},
+		{"CREATE INDEX idx ON t(c) USING NGRAM_BLOOM", false, ""},
+		{"CREATE INDEX idx USING NGRAM_BLOOM GRAM_SIZE 3 ON t(c)", false, ""},
+		{"ALTER TABLE t ADD INDEX idx(c) USING NGRAM_BLOOM GLOBAL", false, ""},
+		{"CREATE TABLE t (c TEXT, INDEX idx(c) USING NGRAM_BLOOM)", false, ""},
+	}, false)
 }
 
 func TestDDL(t *testing.T) {

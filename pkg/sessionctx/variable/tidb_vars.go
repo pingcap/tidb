@@ -284,6 +284,9 @@ const (
 	// TiFlashFastScan indicates whether use fast scan in tiflash.
 	TiFlashFastScan = "tiflash_fastscan"
 
+	// TiDBEnableTiFlashNGramBloom enables TiFlash to read NGram Bloom summaries for LIKE pruning.
+	TiDBEnableTiFlashNGramBloom = "tidb_enable_tiflash_ngram_bloom"
+
 	// TiDBEnableUnsafeSubstitute indicates whether to enable generate column takes unsafe substitute.
 	TiDBEnableUnsafeSubstitute = "tidb_enable_unsafe_substitute"
 
@@ -345,6 +348,17 @@ const (
 	// an extra non-decorrelate logical alternative when decorrelation does not
 	// produce an equivalent same-order index join candidate.
 	TiDBOptEnableAlternativeLogicalPlans = "tidb_opt_enable_alternative_logical_plans"
+	// TiDBOptEnableRiskBasedPlanSelection enables experimental physical risk selection.
+	TiDBOptEnableRiskBasedPlanSelection = "tidb_opt_enable_risk_based_plan_selection"
+
+	// TiDBEnableLocalMatchAgainst enables row-wise no-score MATCH ... AGAINST
+	// evaluation in TiDB and permits the equivalent scalar expression to run in TiFlash.
+	// Its ON default applies to fresh installations; upgrades preserve persisted
+	// values because an old default OFF cannot be distinguished from an opt-out.
+	//
+	// Deprecated: Local MATCH is enabled by default. This variable will be removed
+	// in a future release, when Local MATCH will always be enabled.
+	TiDBEnableLocalMatchAgainst = "tidb_enable_local_match_against"
 
 	// TiDBOptLimitPushDownThreshold determines if push Limit or TopN down to TiKV forcibly.
 	TiDBOptLimitPushDownThreshold = "tidb_opt_limit_push_down_threshold"
@@ -1367,6 +1381,7 @@ const (
 	DefOptEnableCorrelationAdjustment       = true
 	DefOptEnableNoDecorrelateInSelect       = false
 	DefOptEnableAlternativeLogicalPlans     = false
+	DefTiDBEnableLocalMatchAgainst          = true
 	DefOptEnableSemiJoinRewrite             = false
 	DefOptLimitPushDownThreshold            = 100
 	DefOptCorrelationThreshold              = 0.9
@@ -1595,6 +1610,7 @@ const (
 	DefTiDBEnableTmpStorageOnOOM                      = true
 	DefTiDBEnableMDL                                  = true
 	DefTiFlashFastScan                                = false
+	DefTiDBEnableTiFlashNGramBloom                    = true
 	DefMemoryUsageAlarmRatio                          = 0.7
 	DefMemoryUsageAlarmKeepRecordNum                  = 5
 	DefTiDBEnableFastReorg                            = true

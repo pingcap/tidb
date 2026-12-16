@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/cardinality"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
+	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
 	"github.com/pingcap/tidb/pkg/planner/property"
 	"github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/planner/util/costusage"
@@ -142,6 +143,13 @@ func (p *PhysicalIndexScan) GetPlanCostVer2(taskType property.TaskType, option *
 	p.PlanCostInit = true
 	// Multiply by cost factor - defaults to 1, but can be increased/decreased to influence the cost model
 	p.PlanCostVer2 = costusage.MulCostVer2(p.PlanCostVer2, p.SCtx().GetSessionVars().IndexScanCostFactor)
+	// Add a small tie-breaker cost based on the last 2 digits of the index ID to differentiate
+	// indexes that would otherwise cost the same (same predicates, and same length).
+	// This cost is intentionally not included in the trace output.
+	if p.Index != nil {
+		tieBreakerValue := float64(p.Index.ID%100) / 1000000.0
+		p.PlanCostVer2 = costusage.AddCostWithoutTrace(p.PlanCostVer2, tieBreakerValue)
+	}
 	return p.PlanCostVer2, nil
 }
 
@@ -742,6 +750,18 @@ func (p *PhysicalIndexJoin) getIndexJoinCostVer2(taskType property.TaskType, opt
 	// TODO: remove this empirical value.
 	batchRatio := 6.0
 	probeCost := costusage.DivCostVer2(costusage.MulCostVer2(probeChildCost, buildRows), batchRatio)
+	// For semi/anti-semi joins, all IndexJoin variants batch lookup keys and read
+	// ALL matching inner rows for the entire batch. Unlike Apply which executes
+	// per outer row and can short-circuit
+	// after finding the first match (EXISTS), IndexJoin cannot terminate early per
+	// key. Each key reads probeRowsOne inner rows but only 1 match is needed.
+	// Scale probeCost by the average inner rows per key to reflect this over-read.
+	if probeRowsOne > 1 {
+		if p.JoinType == logicalop.SemiJoin || p.JoinType == logicalop.AntiSemiJoin ||
+			p.JoinType == logicalop.LeftOuterSemiJoin || p.JoinType == logicalop.AntiLeftOuterSemiJoin {
+			probeCost = costusage.MulCostVer2(probeCost, probeRowsOne)
+		}
+	}
 
 	// Double Read Cost
 	doubleReadCost := costusage.NewZeroCostVer2(costusage.TraceCost(option))

@@ -655,6 +655,9 @@ var funcs = map[string]functionClass{
 	ast.MaskNull:    &maskNullFunctionClass{baseFunctionClass{ast.MaskNull, 1, 1}},
 	ast.MaskDate:    &maskDateFunctionClass{baseFunctionClass{ast.MaskDate, 2, 2}},
 
+	// FTS functions.
+	ast.FTSMysqlMatchAgainst: &mysqlMatchAgainstFunctionClass{baseFunctionClass{ast.FTSMysqlMatchAgainst, 2, -1}},
+
 	// math functions
 	ast.Abs:      &absFunctionClass{baseFunctionClass{ast.Abs, 1, 1}},
 	ast.Acos:     &acosFunctionClass{baseFunctionClass{ast.Acos, 1, 1}},
