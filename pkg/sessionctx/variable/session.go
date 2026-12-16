@@ -1788,8 +1788,10 @@ type SessionVars struct {
 	// RelevantOptVars is a map of relevant optimizer variables to be recorded.
 	RelevantOptVars map[string]struct{}
 
-	// RelevantOptFixes is a map of relevant optimizer fixes to be recorded.
-	RelevantOptFixes map[uint64]struct{}
+	// RelevantOptFixes is a map of relevant optimizer fixes to be recorded. The value holds the
+	// distinct defaults the optimizer applied where it read the fix: a fix control has no
+	// registered default, and the same fix can be read with different defaults in different places.
+	RelevantOptFixes map[uint64][]string
 
 	// EnableMPPSharedCTEExecution indicates whether we enable the shared CTE execution strategy on MPP side.
 	EnableMPPSharedCTEExecution bool
@@ -1920,15 +1922,18 @@ func (s *SessionVars) RecordRelevantOptVar(varName string) {
 	s.RelevantOptVars[varName] = struct{}{}
 }
 
-// RecordRelevantOptFix records the optimizer fix that is relevant to the current query.
-func (s *SessionVars) RecordRelevantOptFix(fixID uint64) {
+// RecordRelevantOptFix records the optimizer fix that is relevant to the current query, together
+// with the default the caller uses when the fix is not set in tidb_opt_fix_control.
+func (s *SessionVars) RecordRelevantOptFix(fixID uint64, defaultVal string) {
 	if !s.RecordRelevantOptVarsAndFixes {
 		return
 	}
 	if s.RelevantOptFixes == nil {
-		s.RelevantOptFixes = make(map[uint64]struct{})
+		s.RelevantOptFixes = make(map[uint64][]string)
 	}
-	s.RelevantOptFixes[fixID] = struct{}{}
+	if !slices.Contains(s.RelevantOptFixes[fixID], defaultVal) {
+		s.RelevantOptFixes[fixID] = append(s.RelevantOptFixes[fixID], defaultVal)
+	}
 }
 
 // GetSessionVars implements the `SessionVarsProvider` interface.
