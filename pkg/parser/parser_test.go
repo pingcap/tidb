@@ -6555,12 +6555,16 @@ func TestExplain(t *testing.T) {
 		{"EXPLAIN FORMAT = VARS SELECT 1", true, "EXPLAIN FORMAT = 'VARS' SELECT 1"},
 		{"EXPLAIN FORMAT = vars SELECT 1", true, "EXPLAIN FORMAT = 'vars' SELECT 1"},
 		{"EXPLAIN FORMAT = 'vars' SELECT 1", true, "EXPLAIN FORMAT = 'vars' SELECT 1"},
-		// VARS is not a reserved word, so it stays usable as an identifier.
+		// VARS is not a parser keyword: the format name is accepted as a plain identifier and
+		// validated later, so vars stays usable as an identifier everywhere.
 		{"SELECT vars FROM vars", true, "SELECT `vars` FROM `vars`"},
 		{"CALL vars()", true, "CALL `vars`()"},
 		{"CREATE ROLE vars", true, "CREATE ROLE `vars`@`%`"},
 		{"SET ROLE vars", true, "SET ROLE `vars`@`%`"},
 		{"GRANT vars TO u1", true, "GRANT `vars`@`%` TO `u1`@`%`"},
+		{"SELECT vars()", true, "SELECT VARS()"},
+		{"SELECT `vars`()", true, "SELECT VARS()"},
+		{"CREATE TABLE t (a INT DEFAULT vars())", true, "CREATE TABLE `t` (`a` INT DEFAULT (VARS()))"},
 		{"EXPLAIN FORMAT = tidb_json SELECT 1", true, "EXPLAIN FORMAT = 'tidb_json' SELECT 1"},
 		{"EXPLAIN ANALYZE FORMAT = tidb_json SELECT 1", true, "EXPLAIN ANALYZE FORMAT = 'tidb_json' SELECT 1"},
 		{"EXPLAIN 'sqldigest'", true, "EXPLAIN FORMAT = 'row' 'sqldigest'"},

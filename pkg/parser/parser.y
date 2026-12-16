@@ -946,7 +946,6 @@ func mergeFullTextParserParams(dst, src *ast.FullTextParserSpec) string {
 	variance              "VARIANCE"
 	varPop                "VAR_POP"
 	varSamp               "VAR_SAMP"
-	vars                  "VARS"
 	verboseType           "VERBOSE"
 	voterConstraints      "VOTER_CONSTRAINTS"
 	voters                "VOTERS"
@@ -6859,7 +6858,7 @@ ExplainFormatType:
 |	"TRUE_CARD_COST"
 |	"TIDB_JSON"
 |	"RU"
-|	"VARS"
+|	identifier
 
 SavepointStmt:
 	"SAVEPOINT" Identifier
@@ -8777,7 +8776,6 @@ NotKeywordToken:
 |	"LEARNER_CONSTRAINTS"
 |	"VOTER_CONSTRAINTS"
 |	"TIDB_JSON"
-|	"VARS"
 |	"IO_READ_BANDWIDTH"
 |	"IO_WRITE_BANDWIDTH"
 |	"RU_PER_SEC"
@@ -8870,7 +8868,6 @@ ProcedureIdentifier:
 |	"LOWER_CASE"
 |	"GRANULARITY"
 |	"DELIMITER"
-|	"VARS"
 
 /************************************************************************************
  *
@@ -12864,7 +12861,6 @@ RoleNameString:
 |	"LOWER_CASE"
 |	"GRANULARITY"
 |	"DELIMITER"
-|	"VARS"
 
 RolenameComposed:
 	StringName '@' StringName
@@ -16703,7 +16699,6 @@ ExtendedPrivName:
 |	"LOWER_CASE"
 |	"GRANULARITY"
 |	"DELIMITER"
-|	"VARS"
 
 RoleOrPrivElem:
 	"CREATE" "MASKING" "POLICY"
