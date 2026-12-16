@@ -716,6 +716,11 @@ func (e *executor) CreateMaterializedView(ctx sessionctx.Context, s *ast.CreateM
 	if err != nil {
 		return err
 	}
+	// FAST refresh uses the stored SUM as its starting point. Clipping it on overflow
+	// would lose information needed by subsequent refreshes.
+	if queryAnalysis.HasSum && !sessionVars.SQLMode.HasStrictMode() {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW with SUM requires strict SQL mode (STRICT_TRANS_TABLES or STRICT_ALL_TABLES)")
+	}
 	groupByInfos := queryAnalysis.GroupByInfos
 	normalizeMVDefinitionHintDBNames(s.Select, schemaName)
 
@@ -889,15 +894,7 @@ func (e *executor) CreateMaterializedView(ctx sessionctx.Context, s *ast.CreateM
 	if val, ok := jobW.GetSystemVars(vardef.TiDBScatterRegion); ok {
 		scatterScope = val
 	}
-	if err := e.createTableWithInfoPost(ctx, mvTableInfo, jobW.SchemaID, scatterScope); err != nil {
-		return errors.Trace(err)
-	}
-	// FAST refresh applies deltas to the stored SUM, which may have been clipped on overflow.
-	if queryAnalysis.HasSum && !definitionSQLMode.HasStrictMode() {
-		sessionVars.StmtCtx.AppendWarning(errors.NewNoStackError(
-			"Creating a materialized view with SUM in non-strict SQL mode may lead to incorrect FAST refresh results if the SUM value overflows its storage range. Strict SQL mode is recommended."))
-	}
-	return nil
+	return errors.Trace(e.createTableWithInfoPost(ctx, mvTableInfo, jobW.SchemaID, scatterScope))
 }
 
 func (e *executor) getMaterializedViewSchema(ctx sessionctx.Context, tableName *ast.TableName) (infoschema.InfoSchema, ast.CIStr, error) {
