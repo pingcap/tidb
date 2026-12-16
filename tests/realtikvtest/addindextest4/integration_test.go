@@ -17,14 +17,24 @@ package addindextest_test
 import (
 	"errors"
 	"fmt"
+<<<<<<< HEAD
 	"strings"
+=======
+	"strconv"
+>>>>>>> 998f7d7b13c (ddl, executor: remove the DDL analyze timeout and scan with tidb_distsql_scan_concurrency (#74517))
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/pingcap/tidb/pkg/config"
+<<<<<<< HEAD
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/disttask/framework/proto"
+=======
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
+	"github.com/pingcap/tidb/pkg/ddl/ingest"
+	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
+>>>>>>> 998f7d7b13c (ddl, executor: remove the DDL analyze timeout and scan with tidb_distsql_scan_concurrency (#74517))
 	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/testkit"
@@ -252,6 +262,7 @@ func TestAddIndexShowAnalyzeProgress(t *testing.T) {
 	require.Contains(t, show, "analyze_failed")
 }
 
+<<<<<<< HEAD
 func TestAnalyzeTimeout(t *testing.T) {
 	store := realtikvtest.CreateMockStoreAndSetup(t)
 	tk1 := testkit.NewTestKit(t, store)
@@ -337,6 +348,8 @@ func TestAnalyzeTimeout(t *testing.T) {
 	}, time.Minute, 200*time.Millisecond)
 }
 
+=======
+>>>>>>> 998f7d7b13c (ddl, executor: remove the DDL analyze timeout and scan with tidb_distsql_scan_concurrency (#74517))
 func TestMultiSchemaChangeAnalyzeOnlyOnce(t *testing.T) {
 	store := realtikvtest.CreateMockStoreAndSetup(t)
 	tk1 := testkit.NewTestKit(t, store)
