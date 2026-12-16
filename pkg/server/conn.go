@@ -790,22 +790,13 @@ func (cc *clientConn) authSha(ctx context.Context, resp handshake.Response41) ([
 		return []byte{}, nil
 	}
 
-	if cc.cachingSha2FastAuth(ctx, resp.Auth) {
-		err := cc.writePacket([]byte{0, 0, 0, 0, shaCommand, fastAuthOk})
-		if err != nil {
-			logutil.Logger(ctx).Warn("authSha packet write failed", zap.Error(err))
-			return nil, err
-		}
-		err = cc.flush(ctx)
-		if err != nil {
-			logutil.Logger(ctx).Warn("authSha packet flush failed", zap.Error(err))
-			return nil, err
-		}
-		return resp.Auth, nil
+	// A "FastAuthFail" triggers the client to send the full response.
+	reply := byte(fastAuthFail)
+	fastAuth := cc.cachingSha2FastAuth(ctx, resp.Auth)
+	if fastAuth {
+		reply = fastAuthOk
 	}
-
-	// Send a "FastAuthFail" to trigger the client to send the full response.
-	err := cc.writePacket([]byte{0, 0, 0, 0, shaCommand, fastAuthFail})
+	err := cc.writePacket([]byte{0, 0, 0, 0, shaCommand, reply})
 	if err != nil {
 		logutil.Logger(ctx).Warn("authSha packet write failed", zap.Error(err))
 		return nil, err
@@ -814,6 +805,9 @@ func (cc *clientConn) authSha(ctx context.Context, resp handshake.Response41) ([
 	if err != nil {
 		logutil.Logger(ctx).Warn("authSha packet flush failed", zap.Error(err))
 		return nil, err
+	}
+	if fastAuth {
+		return resp.Auth, nil
 	}
 
 	data, err := cc.readPacket()
