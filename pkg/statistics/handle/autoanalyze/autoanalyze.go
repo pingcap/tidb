@@ -163,8 +163,10 @@ func (sa *Analyzer) MaxAutoAnalyzeFailuresPerTable(ctx context.Context, since ti
 //
 // One run writes one job row per partition, so the rows are grouped by partition. A run that
 // analyzes columns can also write `auto analyze ndv for index ...` sub-job rows for the same
-// table or partition, and a killed run marks all of them as failed. Those rows are excluded,
-// so each run counts once. `merge global stats for ...` rows have no `auto ` prefix, so a
+// table or partition, and a killed run marks all of them as failed. A failed sub-job also
+// fails its run, because buildSamplingStats returns the sub-job error, so the run row is
+// always failed as well. Those rows are excluded, so each run counts once and no failure is
+// missed. `merge global stats for ...` rows have no `auto ` prefix, so a
 // failure in the global stats merge of a partitioned table is not counted.
 const selectMaxAutoAnalyzeFailuresPerTableSQL = `SELECT COALESCE(MAX(cnt), 0)
 		FROM (
