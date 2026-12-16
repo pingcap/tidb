@@ -579,7 +579,8 @@ func (sch *importScheduler) OnDone(ctx context.Context, _ storage.TaskHandle, ta
 	if err != nil {
 		return errors.Trace(err)
 	}
-	if kerneltype.IsNextGen() && task.Type == proto.ImportInto {
+	nextGenImport := kerneltype.IsNextGen() && task.Type == proto.ImportInto
+	if nextGenImport {
 		target := storage.NewTaskManager(sch.TaskRuntime.SysSessionPool())
 		if err := validateRecoveryTarget(ctx, task, taskMeta, sch.TaskRuntime.Store(), target); err != nil {
 			return err
@@ -590,8 +591,10 @@ func (sch *importScheduler) OnDone(ctx context.Context, _ storage.TaskHandle, ta
 		sch.switchTiKV2NormalMode(ctx, task, logger)
 		sch.unregisterTask(ctx, task)
 	}
-	if err := restoreImportReplica(ctx, sch.TaskRuntime, taskMeta); err != nil {
-		return err
+	if nextGenImport {
+		if err := restoreImportReplica(ctx, sch.TaskRuntime, taskMeta); err != nil {
+			return err
+		}
 	}
 	// Reset table mode earlier than scheduler cleanup. The cleaner remains a fallback.
 	sch.switchTableMode2NormalMode(ctx, taskMeta, logger)
