@@ -210,9 +210,7 @@ func CachingSha2Scramble(password string, nonce []byte) []byte {
 	h.Write(stage2[:])
 	h.Write(nonce)
 	stage3 := h.Sum(nil)
-	for i := range stage1 {
-		stage1[i] ^= stage3[i]
-	}
+	subtle.XORBytes(stage1[:], stage1[:], stage3)
 	return stage1[:]
 }
 
@@ -227,9 +225,7 @@ func CheckCachingSha2FastAuth(cachedDigest [sha256.Size]byte, nonce, scramble []
 	h.Write(nonce)
 	stage3 := h.Sum(nil)
 	var stage1 [sha256.Size]byte
-	for i := range stage1 {
-		stage1[i] = scramble[i] ^ stage3[i]
-	}
+	subtle.XORBytes(stage1[:], scramble, stage3)
 	candidate := sha256.Sum256(stage1[:])
 	return subtle.ConstantTimeCompare(candidate[:], cachedDigest[:]) == 1
 }
