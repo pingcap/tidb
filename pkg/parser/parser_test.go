@@ -6557,6 +6557,10 @@ func TestExplain(t *testing.T) {
 		{"EXPLAIN FORMAT = 'vars' SELECT 1", true, "EXPLAIN FORMAT = 'vars' SELECT 1"},
 		// VARS is not a reserved word, so it stays usable as an identifier.
 		{"SELECT vars FROM vars", true, "SELECT `vars` FROM `vars`"},
+		{"CALL vars()", true, "CALL `vars`()"},
+		{"CREATE ROLE vars", true, "CREATE ROLE `vars`@`%`"},
+		{"SET ROLE vars", true, "SET ROLE `vars`@`%`"},
+		{"GRANT vars TO u1", true, "GRANT `vars`@`%` TO `u1`@`%`"},
 		{"EXPLAIN FORMAT = tidb_json SELECT 1", true, "EXPLAIN FORMAT = 'tidb_json' SELECT 1"},
 		{"EXPLAIN ANALYZE FORMAT = tidb_json SELECT 1", true, "EXPLAIN ANALYZE FORMAT = 'tidb_json' SELECT 1"},
 		{"EXPLAIN 'sqldigest'", true, "EXPLAIN FORMAT = 'row' 'sqldigest'"},

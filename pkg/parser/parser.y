@@ -8870,6 +8870,7 @@ ProcedureIdentifier:
 |	"LOWER_CASE"
 |	"GRANULARITY"
 |	"DELIMITER"
+|	"VARS"
 
 /************************************************************************************
  *
@@ -12863,6 +12864,7 @@ RoleNameString:
 |	"LOWER_CASE"
 |	"GRANULARITY"
 |	"DELIMITER"
+|	"VARS"
 
 RolenameComposed:
 	StringName '@' StringName
@@ -16701,6 +16703,7 @@ ExtendedPrivName:
 |	"LOWER_CASE"
 |	"GRANULARITY"
 |	"DELIMITER"
+|	"VARS"
 
 RoleOrPrivElem:
 	"CREATE" "MASKING" "POLICY"
