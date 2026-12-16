@@ -2506,6 +2506,10 @@ func (do *Domain) updateAutoAnalyzeTableFailuresMetric() bool {
 	if err != nil {
 		// Keep the last value. The update time stops moving, so alerts can tell the value is stale.
 		logutil.BgLogger().Warn("get auto analyze failures per table failed", zap.Error(err))
+		if !do.statsOwner.IsOwner() {
+			resetAutoAnalyzeTableFailuresMetric()
+			return false
+		}
 		return true
 	}
 	if !do.statsOwner.IsOwner() {
