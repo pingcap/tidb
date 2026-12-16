@@ -23,6 +23,7 @@ go_library(
         "rate_limiter.go",
         "rate_limiter_param.go",
         "region_job.go",
+        "target_info.go",
         "tikv_mode.go",
     ],
     importpath = "github.com/pingcap/tidb/pkg/ingestor/ingestctrl",
