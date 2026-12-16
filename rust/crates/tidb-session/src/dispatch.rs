@@ -2050,6 +2050,7 @@ impl Session {
                 if matches!(dml.as_ref(), DmlStmt::Insert(_)) {
                     self.vars.statement_insert_id = ctx
                         .published_last_insert_id()
+                        .filter(|&id| id > 0)
                         .unwrap_or_else(|| ctx.given_insert_id());
                 }
                 self.statement_message = ctx.message();
@@ -2102,6 +2103,7 @@ impl Session {
                 // -- otherwise.
                 self.vars.statement_insert_id = ctx
                     .published_last_insert_id()
+                    .filter(|&id| id > 0)
                     .unwrap_or_else(|| ctx.given_insert_id());
                 // Go `InsertExec.setMessage`'s `Records: ...` text.
                 self.statement_message = ctx.message();
@@ -2834,6 +2836,7 @@ impl Session {
                         // cell this reads -- one channel, two readers.
                         self.vars.statement_insert_id = ctx
                             .published_last_insert_id()
+                            .filter(|&id| id > 0)
                             .unwrap_or_else(|| ctx.given_insert_id());
                         // Go `InsertExec.setMessage`'s `Records: ...` text.
                         self.statement_message = ctx.message();

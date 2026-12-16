@@ -2708,10 +2708,14 @@ impl<'s> ClusterServerSession<'s> {
                 self.node.ok_packet = outcome;
                 GeneralExecuteOutcome::Write(outcome)
             }
-            StmtOutput::Done(_) => GeneralExecuteOutcome::Write(WriteOutcome {
-                affected_rows: 0,
-                last_insert_id: 0,
-            }),
+            StmtOutput::Done(_) => {
+                let outcome = WriteOutcome {
+                    affected_rows: 0,
+                    last_insert_id: self.session.statement_insert_id(),
+                };
+                self.node.ok_packet = outcome;
+                GeneralExecuteOutcome::Write(outcome)
+            }
         })
     }
 }

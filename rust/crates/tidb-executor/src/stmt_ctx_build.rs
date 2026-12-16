@@ -2418,6 +2418,13 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(published) = published {
             self.session_vars_mut().last_insert_id = published;
+            // Go `session.LastInsertID()` returns `StmtCtx.LastInsertID` when
+            // non-zero for every statement kind (e.g. `UPDATE ... SET x =
+            // LAST_INSERT_ID(...)` or `DO LAST_INSERT_ID(...)`), falling back
+            // to `StmtCtx.InsertID` (explicit auto-inc) otherwise.
+            if published > 0 {
+                self.session_vars_mut().statement_insert_id = published;
+            }
         }
         // Go `recordSet.Next` at EOF: the count `SetFoundRows` published (a
         // `SQL_CALC_FOUND_ROWS` total), else the rows returned, unless the
