@@ -493,6 +493,12 @@ pub struct SessionExtendedInfoSchema {
 }
 
 impl SessionExtendedInfoSchema {
+    /// Whether this staged schema carries a V2 diff origin from the previous image.
+    #[must_use]
+    pub fn has_v2_origin(&self) -> bool {
+        self.v2_origin.is_some()
+    }
+
     /// Go `Builder.InitWithDBInfos` for V2: retain lightweight identities,
     /// special attributes and DBInfo, and discard eager ordinary tables.
     pub fn init_with_db_infos_v2(
