@@ -1358,7 +1358,16 @@ func matchProperty(ds *logicalop.DataSource, path *util.AccessPath, prop *proper
 		if prop.SkipScanInfo != nil {
 			return property.PropNotMatched, nil
 		}
-		groups, err := GroupRangesByCols(path.Ranges, groupByColIdxs, nullsHighColIdxs)
+		// Ranges on correlated columns are placeholders here and are not single values yet. They are rebuilt
+		// from the outer row, and checked by GroupRangesByCols, when the executor opens the scan.
+		checkPoints := true
+		for _, cond := range path.AccessConds {
+			if len(expression.ExtractCorColumns(cond)) > 0 {
+				checkPoints = false
+				break
+			}
+		}
+		groups, err := groupRangesByCols(path.Ranges, groupByColIdxs, nullsHighColIdxs, checkPoints)
 		if err != nil {
 			return property.PropNotMatched, nil
 		}
@@ -1492,16 +1501,24 @@ func matchPartialOrderProperty(path *util.AccessPath, partialOrderInfo *property
 // two point ranges for (1, 3) and one range [1,2] for (1, 2). An error is returned then, so a cached plan is
 // abandoned and the statement is optimized again.
 func GroupRangesByCols(ranges []*ranger.Range, groupByColIdxs, nullsHighColIdxs []int) ([][]*ranger.Range, error) {
-	for _, ran := range ranges {
-		for _, colIdx := range groupByColIdxs {
-			if !rangeColIsPoint(ran, colIdx) {
-				return nil, errors.Errorf("unexpected range %v when grouping by index column %d", ran, colIdx)
-			}
-		}
-		for _, nullsHighColIdx := range nullsHighColIdxs {
-			for colIdx := range nullsHighColIdx {
+	return groupRangesByCols(ranges, groupByColIdxs, nullsHighColIdxs, true)
+}
+
+// groupRangesByCols is GroupRangesByCols with the single-value check made optional. Only matchProperty turns it
+// off, for the placeholder ranges of correlated columns.
+func groupRangesByCols(ranges []*ranger.Range, groupByColIdxs, nullsHighColIdxs []int, checkPoints bool) ([][]*ranger.Range, error) {
+	if checkPoints {
+		for _, ran := range ranges {
+			for _, colIdx := range groupByColIdxs {
 				if !rangeColIsPoint(ran, colIdx) {
-					return nil, errors.Errorf("unexpected range %v when splitting NULLs of index column %d", ran, nullsHighColIdx)
+					return nil, errors.Errorf("unexpected range %v when grouping by index column %d", ran, colIdx)
+				}
+			}
+			for _, nullsHighColIdx := range nullsHighColIdxs {
+				for colIdx := range nullsHighColIdx {
+					if !rangeColIsPoint(ran, colIdx) {
+						return nil, errors.Errorf("unexpected range %v when splitting NULLs of index column %d", ran, nullsHighColIdx)
+					}
 				}
 			}
 		}

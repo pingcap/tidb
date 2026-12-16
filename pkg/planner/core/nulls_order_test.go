@@ -115,7 +115,13 @@ func TestNullsHighOrderAvoidSort(t *testing.T) {
 	tk.MustQuery("select a from t use index(ia) order by a is null, a").Check(testkit.Rows("0", "1", "2", "3", "<nil>", "<nil>", "<nil>"))
 	tk.MustExec("rollback")
 
-	// Correlated ranges are rebuilt, and split again, for every outer row.
+	// Correlated ranges are rebuilt, and split again, for every outer row. The plan-time range is only a
+	// placeholder, which must not stop the index order from being used.
+	for _, order := range []string{"t2.a is null, t2.a", "t2.a is null desc, t2.a desc"} {
+		rows := tk.MustQuery("explain format = 'brief' select id, (select t2.a from t t2 use index(icab) where t2.c = t1.c order by " + order + " limit 1) from t t1")
+		rows.CheckContain("keep order:true")
+		rows.CheckNotContain("TopN")
+	}
 	tk.MustQuery("select id, (select t2.a from t t2 use index(icab) where t2.c = t1.c order by t2.a is null, t2.a limit 1) from t t1 order by id").
 		Check(testkit.Rows("1 2", "2 2", "3 1", "4 1", "5 2"))
 	tk.MustQuery("select id, (select t2.a from t t2 use index(icab) where t2.c = t1.c order by t2.a is null desc, t2.a desc limit 1) from t t1 order by id").
@@ -128,6 +134,9 @@ func TestNullsHighOrderAvoidSort(t *testing.T) {
 	tk.MustExec("insert into ti values (1, 1, 5, 10), (2, 1, null, 40)")
 	tk.MustExec("create table o (id int primary key, x int)")
 	tk.MustExec("insert into o values (1, null), (2, 1)")
+	rows := tk.MustQuery("explain format = 'brief' select o.id, (select i.b from ti i use index(ica) where i.c = o.x order by i.a is null, i.a limit 1) from o")
+	rows.CheckContain("keep order:true")
+	rows.CheckNotContain("TopN")
 	tk.MustQuery("select o.id, (select i.b from ti i use index(ica) where i.c = o.x order by i.a is null desc, i.a desc limit 1) from o order by o.id").
 		Check(testkit.Rows("1 <nil>", "2 40"))
 	tk.MustQuery("select o.id, (select i.b from ti i use index(ica) where i.c = o.x order by i.a is null, i.a limit 1) from o order by o.id").
