@@ -2418,3 +2418,30 @@ fn sql_json_depth_cache_is_separate_and_clears_on_replacement() {
     column.append_json(&raw);
     assert_eq!(column.raw_cells().json_depth_for_sql(0), Err(BinaryJSONError::InvalidBinary));
 }
+
+/// A string read out of a chunk shares its bytes with its copies, as Go's
+/// datum shares its slice: a write that copies a row (its old and new rows)
+/// copies no string bytes. Short strings stay inline; long ones of an owned
+/// column are copied once, into the datum.
+#[test]
+fn a_copied_string_datum_shares_its_bytes_with_its_clones() {
+    let field_type = FieldType::new(tidb_datatype::FieldTypeCode::VarString);
+    for len in [33, 64, 120, 1000] {
+        let value = vec![b'x'; len];
+        // A packed column of many cells: reading one copies it rather than
+        // pinning the whole column.
+        let mut chunk = Chunk::new_chunk_with_capacity(std::slice::from_ref(&field_type), 16);
+        for _ in 0..16 {
+            chunk.append_bytes(0, &value);
+        }
+        let datum = chunk.get_row(0).get_datum(0, &field_type);
+        assert_ne!(datum.go_bytes().as_ptr(), chunk.column(0).get_bytes(0).as_ptr(), "len {len} copies");
+        let copy = datum.clone();
+        let (tidb_datatype::Datum::String(original), tidb_datatype::Datum::String(copied)) = (&datum, &copy)
+        else {
+            panic!("expected string datums: {datum:?}");
+        };
+        assert_eq!(original.bytes(), value.as_slice());
+        assert_eq!(original.bytes().as_ptr(), copied.bytes().as_ptr(), "len {len}");
+    }
+}

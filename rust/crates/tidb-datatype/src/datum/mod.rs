@@ -551,6 +551,19 @@ impl Datum {
     /// owned buffer when available.
     #[inline]
     pub fn set_copied_string(&mut self, bytes: &[u8], collation: Collation) {
+        // A string this datum alone owns is overwritten in place.
+        if bytes.len() > StringDatum::INLINE_CAPACITY {
+            if let Self::String(StringDatum {
+                bytes: StringBytes::Retained(retained),
+                collation: previous_collation,
+            }) = self
+            {
+                if retained.overwrite_unique(bytes) {
+                    *previous_collation = collation;
+                    return;
+                }
+            }
+        }
         match self {
             Self::String(StringDatum {
                 bytes: StringBytes::Inline { bytes: buffer, len },
@@ -568,6 +581,24 @@ impl Datum {
                 *previous_collation = collation;
             }
             _ => *self = Self::String(StringDatum::from_slice(bytes, collation)),
+        }
+    }
+
+    /// Whether [`Self::set_copied_string`] of `len` bytes overwrites this
+    /// datum's own string buffer in place (Go `DatumWithBuffer`'s reuse).
+    #[doc(hidden)]
+    #[inline]
+    pub fn reuses_string_buffer(&mut self, len: usize) -> bool {
+        match self {
+            Self::String(StringDatum {
+                bytes: StringBytes::Owned(buffer) | StringBytes::Snapshot(StringSnapshot(buffer)),
+                ..
+            }) => len > StringDatum::INLINE_CAPACITY && buffer.len() == len,
+            Self::String(StringDatum {
+                bytes: StringBytes::Retained(bytes),
+                ..
+            }) => len > StringDatum::INLINE_CAPACITY && bytes.can_overwrite(len),
+            _ => false,
         }
     }
 
