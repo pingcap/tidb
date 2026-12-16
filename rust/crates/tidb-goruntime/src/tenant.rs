@@ -207,35 +207,76 @@ pub fn snapshot() -> Vec<Tenant> {
         .collect()
 }
 
-/// One worker's view in sysmon: each tenant's polled wall time as of the
-/// last period.
+/// The poll (or the part of one since a tenant change) running on a worker
+/// as sysmon read its ledger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RunningPoll {
+    /// The worker's `schedtick` (odd), which tells one poll part from the
+    /// next.
+    pub(crate) tick: u64,
+    /// When it started (`proc::nanotime`).
+    pub(crate) started: u64,
+    /// Its tenant slot's index.
+    pub(crate) tenant: usize,
+}
+
+/// One worker's view in sysmon: each tenant's ledger time as of the last
+/// period, and the CPU credited so far to the poll running then.
 #[derive(Default)]
 pub(crate) struct WorkerCharge {
     seen: Vec<u64>,
     deltas: Vec<u64>,
+    /// The running poll's tick and the CPU credited to it so far.
+    running: Option<(u64, u64)>,
+    /// When the last period was read.
+    read_at: u64,
 }
 
 impl WorkerCharge {
-    /// Charges a period of one worker: `wall` is each tenant's polled wall
-    /// time on it so far (cumulative, nanoseconds), `cpu` the worker
-    /// thread's CPU used in the period (`None` when unknown: the period is
-    /// skipped).
+    /// Charges a period of one worker: `ledger` is each tenant's ledger
+    /// time on it so far (cumulative nanoseconds: polls' wall time, or
+    /// their thread CPU for the long ones), `cpu` the worker thread's CPU
+    /// used in the period (`None` when unknown: nothing is charged),
+    /// `running` the poll running at `now` (not in the ledger yet).
     ///
-    /// The polled wall time is the CPU of the polls while the thread ran
+    /// The running poll is credited the CPU the ended polls leave of the
+    /// period, at most its wall time in the period: a poll blocked in the
+    /// OS is credited none of the others' CPU, and when it ends the ledger
+    /// takes its own CPU, less what it was credited.
+    ///
+    /// The ledger time is the CPU of the polls while the thread ran
     /// without being descheduled; the thread's CPU caps it when the OS took
     /// the thread away within a poll. The capped total is split by each
-    /// tenant's share of the polled time, and the rest is unattributed.
-    pub(crate) fn charge(&mut self, wall: &[u64], cpu: Option<u64>) {
-        if self.seen.len() < wall.len() {
-            self.seen.resize(wall.len(), 0);
+    /// tenant's share of the ledger time, and the rest is unattributed.
+    pub(crate) fn charge(&mut self, ledger: &[u64], cpu: Option<u64>, running: Option<RunningPoll>, now: u64) {
+        if self.seen.len() < ledger.len() {
+            self.seen.resize(ledger.len(), 0);
         }
+        let ended: u64 = self.seen.iter().zip(ledger).map(|(seen, now)| now.saturating_sub(*seen)).sum();
+        let credited = running.map(|poll| {
+            let from = poll.started.max(self.read_at);
+            let credit = cpu.map_or(0, |cpu| cpu.saturating_sub(ended).min(now.saturating_sub(from)));
+            match self.running {
+                Some((tick, before)) if tick == poll.tick => (poll, before + credit),
+                _ => (poll, credit),
+            }
+        });
+        self.running = credited.map(|(poll, credit)| (poll.tick, credit));
+        self.read_at = now;
         self.deltas.clear();
         let mut polled = 0u64;
-        for (seen, now) in self.seen.iter_mut().zip(wall) {
-            // A value read while a poll was changing tenant may run ahead of
-            // the ledger; it is not taken back, so nothing is charged twice.
+        for (slot, (seen, now)) in self.seen.iter_mut().zip(ledger).enumerate() {
+            let mut now = *now;
+            if let Some((poll, credit)) = credited {
+                if poll.tenant == slot {
+                    now += credit;
+                }
+            }
+            // A ledger that ends below what was credited (or read while a
+            // poll was changing tenant) is not taken back: nothing is
+            // charged twice.
             let delta = now.saturating_sub(*seen);
-            *seen = (*seen).max(*now);
+            *seen = (*seen).max(now);
             polled = polled.saturating_add(delta);
             self.deltas.push(delta);
         }
@@ -402,21 +443,69 @@ mod tests {
         let width = a_index.max(b_index) + 1;
         let mut charge = WorkerCharge::default();
         let mut wall = vec![0u64; width];
-        charge.charge(&wall, None);
+        charge.charge(&wall, None, None, MS);
         let (a0, b0, u0) = (cpu_ns(a), cpu_ns(b), unattributed_cpu_ns());
         // Idle worker: 3 ms of polls (2:1) and 0.5 ms of its own work.
         wall[a_index] += 2_000_000;
         wall[b_index] += 1_000_000;
-        charge.charge(&wall, Some(3_500_000));
+        charge.charge(&wall, Some(3_500_000), None, 11 * MS);
         assert_eq!(cpu_ns(a) - a0, 2_000_000);
         assert_eq!(cpu_ns(b) - b0, 1_000_000);
         assert!(unattributed_cpu_ns() - u0 >= 500_000);
         // Descheduled within polls: 10 ms polled on 6 ms of CPU.
         wall[a_index] += 5_000_000;
         wall[b_index] += 5_000_000;
-        charge.charge(&wall, Some(6_000_000));
+        charge.charge(&wall, Some(6_000_000), None, 21 * MS);
         assert_eq!(cpu_ns(a) - a0, 5_000_000);
         assert_eq!(cpu_ns(b) - b0, 4_000_000);
+    }
+
+    const MS: u64 = 1_000_000;
+
+    /// A poll running across sysmon's looks is credited only the CPU the
+    /// ended polls leave: blocked in the OS, none of the other tenant's.
+    #[test]
+    fn a_running_poll_is_credited_only_the_cpu_left() {
+        let a = register("running-a", None);
+        let b = register("running-b", None);
+        let (a_index, b_index) = (usize::from(a), usize::from(b));
+        let width = a_index.max(b_index) + 1;
+        let mut charge = WorkerCharge::default();
+        let mut ledger = vec![0u64; width];
+        charge.charge(&ledger, None, None, 100 * MS);
+        let (a0, b0) = (cpu_ns(a), cpu_ns(b));
+        // A ran 2 ms, then B's poll started at 103 ms and blocks: the
+        // period's 2 ms of CPU are A's.
+        ledger[a_index] += 2 * MS;
+        let blocked = RunningPoll { tick: 7, started: 103 * MS, tenant: b_index };
+        charge.charge(&ledger, Some(2 * MS), Some(blocked), 110 * MS);
+        assert_eq!((cpu_ns(a) - a0, cpu_ns(b) - b0), (2 * MS, 0));
+        // Still blocked a whole period, using 0.1 ms.
+        charge.charge(&ledger, Some(MS / 10), Some(blocked), 120 * MS);
+        assert_eq!((cpu_ns(a) - a0, cpu_ns(b) - b0), (2 * MS, MS / 10));
+        // It ended at 121 ms having used 0.3 ms (the poll's measured CPU),
+        // and A's next poll burns 4 ms and is running.
+        ledger[b_index] += 3 * MS / 10;
+        let burning = RunningPoll { tick: 9, started: 121 * MS, tenant: a_index };
+        charge.charge(&ledger, Some(4 * MS + MS / 5), Some(burning), 125 * MS);
+        assert_eq!((cpu_ns(a) - a0, cpu_ns(b) - b0), (6 * MS, 3 * MS / 10));
+        // Still running a whole period on 9 ms of CPU, then it ends at 13 ms
+        // measured while nothing else runs.
+        charge.charge(&ledger, Some(9 * MS), Some(burning), 135 * MS);
+        assert_eq!(cpu_ns(a) - a0, 15 * MS);
+        ledger[a_index] += 13 * MS;
+        charge.charge(&ledger, Some(0), None, 145 * MS);
+        assert_eq!((cpu_ns(a) - a0, cpu_ns(b) - b0), (15 * MS, 3 * MS / 10));
+        // A poll that turns out to have used less than credited is not
+        // taken back, and the tenant's next polls are charged only past it.
+        let over = RunningPoll { tick: 11, started: 145 * MS, tenant: b_index };
+        charge.charge(&ledger, Some(5 * MS), Some(over), 150 * MS);
+        assert_eq!(cpu_ns(b) - b0, 3 * MS / 10 + 5 * MS);
+        ledger[b_index] += 4 * MS;
+        charge.charge(&ledger, Some(0), None, 160 * MS);
+        ledger[b_index] += 2 * MS;
+        charge.charge(&ledger, Some(2 * MS), None, 170 * MS);
+        assert_eq!(cpu_ns(b) - b0, 3 * MS / 10 + 5 * MS + MS);
     }
 
     /// The accuracy gate (plan step 2), in a process of its own so its
@@ -425,7 +514,8 @@ mod tests {
     /// CPU, each tenant within 5% of the per-poll thread clock, a goroutine
     /// that suspends across the other tenants' polls is charged only its own
     /// time, and helpers started with `go`, `spawn_local` and `spawn` count
-    /// for their starter's tenant.
+    /// for their starter's tenant. Then a tenant whose polls block the
+    /// worker in the OS beside one that burns CPU: each within its own CPU.
     #[test]
     fn two_tenants_are_charged_their_own_cpu() {
         if std::env::var_os(CHILD).is_some() {
@@ -554,6 +644,65 @@ mod tests {
             "sleeper charged {} vs reference {}",
             charged[3],
             referenced[3]
+        );
+        blocked_poll_phase();
+    }
+
+    /// One worker shared by a tenant whose polls block the thread in the OS
+    /// for 8 of every 10 ms and one that burns CPU for the other 2: each is
+    /// charged its own CPU, not a share of the polls' wall time.
+    fn blocked_poll_phase() {
+        let e = register("tenant-e", None);
+        let f = register("tenant-f", None);
+        let slots = [e, f];
+        let before: Vec<u64> = slots.iter().map(|slot| cpu_ns(*slot)).collect();
+        let reference_before: Vec<u64> = slots.iter().map(|slot| reference(*slot)).collect();
+        let started = Instant::now();
+        let both = proc::spawn_connection(STACK, move || {
+            proc::set_tenant(e);
+            let blocker = proc::spawn_local(STACK, || {
+                for _ in 0..40 {
+                    std::thread::sleep(Duration::from_millis(8));
+                    proc::yield_now();
+                }
+            })
+            .unwrap();
+            proc::set_tenant(f);
+            let burner = proc::spawn_local(STACK, || {
+                for _ in 0..40 {
+                    burn(2000);
+                    proc::yield_now();
+                }
+            })
+            .unwrap();
+            proc::set_tenant(UNTAGGED);
+            blocker.join().unwrap();
+            burner.join().unwrap();
+        })
+        .unwrap();
+        both.join().unwrap();
+        let elapsed = started.elapsed();
+        std::thread::sleep(Duration::from_millis(60));
+        let charged: Vec<u64> = slots.iter().zip(&before).map(|(slot, before)| cpu_ns(*slot) - before).collect();
+        let referenced: Vec<u64> =
+            slots.iter().zip(&reference_before).map(|(slot, before)| reference(*slot) - before).collect();
+        println!("ledger blocked: elapsed {elapsed:?} charged [E, F] {charged:?} reference {referenced:?}");
+        let within = charged[1] as f64 / referenced[1] as f64;
+        assert!(
+            (0.95..=1.05).contains(&within),
+            "burning tenant F: charged {} vs reference {}: {within:.4}",
+            charged[1],
+            referenced[1]
+        );
+        assert!(charged[1] > 70_000_000, "{charged:?}");
+        // E blocked ~320 ms in the OS on a few ms of CPU.
+        assert!(elapsed >= Duration::from_millis(320));
+        assert!(charged[0] < 5_000_000, "a blocked tenant was charged {} ns", charged[0]);
+        assert!(
+            charged[0].abs_diff(referenced[0]) < 2_000_000,
+            "blocked tenant charged {} vs reference {}",
+            charged[0],
+            referenced[0]
         );
     }
 }
