@@ -321,9 +321,7 @@ func optimizeForJoinGroup(ctx base.PlanContext, group *joinGroup) (p base.Logica
 
 	// Use DP for any join group under the configured threshold. ConflictDetector
 	// is responsible for validating both inner and non-inner join transitions.
-	if len(group.vertexes) > 2 {
-		ctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptJoinReorderThreshold)
-	}
+	ctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptJoinReorderThreshold)
 	useGreedy := len(group.vertexes) > ctx.GetSessionVars().TiDBOptJoinReorderThreshold
 	if useGreedy {
 		joinOrderGreedy := newJoinOrderGreedy(ctx, group)

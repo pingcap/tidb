@@ -389,7 +389,8 @@ func (s *JoinReOrderSolver) optimizeRecursive(ctx base.PlanContext, p base.Logic
 			}
 
 			joinGroupNum := len(curJoinGroup)
-			if joinGroupNum > 2 {
+			if allInnerJoin {
+				// The threshold is only consulted for all-inner-join groups: others always use greedy.
 				ctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptJoinReorderThreshold)
 			}
 			useGreedy := !allInnerJoin || joinGroupNum > ctx.GetSessionVars().TiDBOptJoinReorderThreshold

@@ -422,6 +422,8 @@ func TestExplainFormatVars(t *testing.T) {
 	tk.MustExec("set tidb_opt_fix_control = '44855:ON'")
 	got = explainVars("select * from t1 join t2 on t1.a = t2.a where t1.b = 1")
 	require.Equal(t, []any{"ON", "ON"}, got["variable:"+vardef.TiDBOptEnableHashJoin])
+	// The join reorder threshold picks the reorder algorithm even for a two-table join.
+	require.Contains(t, got, "variable:"+vardef.TiDBOptJoinReorderThreshold)
 	require.NotContains(t, got, "variable:"+vardef.TiDBOptAggPushDown)
 	got = explainVars("select sum(t1.a) from t1 join t2 on t1.a = t2.a")
 	require.Contains(t, got, "variable:"+vardef.TiDBOptAggPushDown)

@@ -337,6 +337,10 @@ func isPredicateSimpleCompare(cond expression.Expression) bool {
 func handleTiFlashPredicatePushDown(pctx base.PlanContext, ts *PhysicalTableScan, indexHints []*ast.IndexHint) {
 	// A forced late-materialization hint can bypass the small-table heuristic.
 	smallTable := ts.TblColHists.RealtimeCount <= tiflashDataPackSize
+	if smallTable && len(ts.ForcedLateMaterializationFilterColumnIDs) > 0 {
+		// The hint only bypasses the small-table heuristic when late materialization is enabled.
+		pctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptEnableLateMaterialization)
+	}
 	forcedLateMaterialization := pctx.GetSessionVars().EnableLateMaterialization && len(ts.ForcedLateMaterializationFilterColumnIDs) > 0
 	if (smallTable && !forcedLateMaterialization) || ts.KeepOrder || len(ts.FilterCondition) == 0 {
 		return
