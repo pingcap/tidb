@@ -1898,7 +1898,9 @@ func (c *compareFunctionClass) refineArgs(ctx BuildContext, args []Expression) (
 		}
 	}
 
-	// The literal can also occur in another predicate and have a cached hash.
+	// adjustYear clones the constant so that interpreting 1 as 2001 in a YEAR
+	// comparison leaves the original 1 intact for other predicates that share it.
+	// Clone copies the cached hash, so clear it when changing the value.
 	adjustYear := func(c *Constant) *Constant {
 		if adjusted, err := types.AdjustYear(c.Value.GetInt64(), false); err == nil && adjusted != c.Value.GetInt64() {
 			c = c.Clone().(*Constant)

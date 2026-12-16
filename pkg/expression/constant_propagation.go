@@ -105,8 +105,8 @@ func (s *basePropConstSolver) recordEquality(col *Column, con *Constant, substit
 	return false
 }
 
-// A false or NULL constant can eliminate a match only if it stays false or
-// NULL across executions of a cached plan.
+// isFalseConstant reports whether con is false or NULL and can safely rule
+// out a match even if the plan is reused with different parameter values.
 func (s *basePropConstSolver) isFalseConstant(con *Constant) (bool, error) {
 	if !ConstExprConsiderPlanCache(con, s.ctx.IsUseCache()) {
 		return false, nil
