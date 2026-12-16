@@ -529,9 +529,9 @@ pub fn check_binding_from_history_complete(statement: &Stmt, hint: &str) -> (boo
             "auto-generated hint for queries accessing TiFlash might not be complete, the plan might change even after creating this binding".to_owned(),
         );
     }
-    let mut statement = statement.clone();
+    
     let mut checker = BindableChecker::default();
-    statement.accept(&mut checker);
+    tidb_ast::Visitable::accept_ref(statement, &mut checker);
     (checker.complete, checker.reason)
 }
 
@@ -551,8 +551,8 @@ impl Default for BindableChecker {
     }
 }
 
-impl Visitor for BindableChecker {
-    fn enter(&mut self, node: &mut dyn Any) -> bool {
+impl tidb_ast::VisitorRef for BindableChecker {
+    fn enter(&mut self, node: &dyn Any) -> bool {
         if let Some(expression) = node.downcast_ref::<Expr>() {
             if matches!(
                 expression,
@@ -582,7 +582,7 @@ impl Visitor for BindableChecker {
         false
     }
 
-    fn leave(&mut self, _node: &mut dyn Any) -> bool {
+    fn leave(&mut self, _node: &dyn Any) -> bool {
         self.complete
     }
 }

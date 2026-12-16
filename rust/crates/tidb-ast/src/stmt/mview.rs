@@ -553,6 +553,15 @@ fn accept_exprs<V: crate::Visitor>(visitor: &mut V, start_with: &mut Option<Expr
     true
 }
 
+fn accept_exprs_ref<V: crate::VisitorRef>(visitor: &mut V, start_with: &Option<Expr>, next: &Option<Expr>) -> bool {
+    for expr in [start_with, next].into_iter().flatten() {
+        if !crate::Visitable::accept_ref(expr, visitor) {
+            return false;
+        }
+    }
+    true
+}
+
 impl crate::Visitable for CreateMaterializedViewStmt {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
@@ -569,6 +578,26 @@ impl crate::Visitable for CreateMaterializedViewStmt {
             }
         }
         if !crate::Visitable::accept(self.select.as_mut(), visitor) {
+            return false;
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        for option in &self.options {
+            if !crate::Visitable::accept_ref(option, visitor) {
+                return false;
+            }
+        }
+        if let Some(refresh) = &self.refresh {
+            if !accept_exprs_ref(visitor, &refresh.start_with, &refresh.next) {
+                return false;
+            }
+        }
+        if !crate::Visitable::accept_ref(self.select.as_ref(), visitor) {
             return false;
         }
         visitor.leave(self)
@@ -592,6 +621,23 @@ impl crate::Visitable for CreateMaterializedViewLogStmt {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        for option in &self.options {
+            if !crate::Visitable::accept_ref(option, visitor) {
+                return false;
+            }
+        }
+        if let Some(purge) = &self.purge {
+            if !accept_exprs_ref(visitor, &purge.start_with, &purge.next) {
+                return false;
+            }
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for AlterMaterializedViewAction {
@@ -601,6 +647,18 @@ impl crate::Visitable for AlterMaterializedViewAction {
         }
         if let Self::Refresh(refresh) = self {
             if !accept_exprs(visitor, &mut refresh.start_with, &mut refresh.next) {
+                return false;
+            }
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        if let Self::Refresh(refresh) = self {
+            if !accept_exprs_ref(visitor, &refresh.start_with, &refresh.next) {
                 return false;
             }
         }
@@ -620,6 +678,18 @@ impl crate::Visitable for AlterMaterializedViewStmt {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        for action in &self.actions {
+            if !crate::Visitable::accept_ref(action, visitor) {
+                return false;
+            }
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for AlterMaterializedViewLogAction {
@@ -629,6 +699,18 @@ impl crate::Visitable for AlterMaterializedViewLogAction {
         }
         if let Self::Purge(purge) = self {
             if !accept_exprs(visitor, &mut purge.start_with, &mut purge.next) {
+                return false;
+            }
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        if let Self::Purge(purge) = self {
+            if !accept_exprs_ref(visitor, &purge.start_with, &purge.next) {
                 return false;
             }
         }
@@ -648,6 +730,18 @@ impl crate::Visitable for AlterMaterializedViewLogStmt {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        for action in &self.actions {
+            if !crate::Visitable::accept_ref(action, visitor) {
+                return false;
+            }
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for RefreshMaterializedViewStmt {
@@ -657,6 +751,18 @@ impl crate::Visitable for RefreshMaterializedViewStmt {
         }
         if let Some(as_of) = &mut self.as_of {
             if !crate::Visitable::accept(as_of, visitor) {
+                return false;
+            }
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        if let Some(as_of) = &self.as_of {
+            if !crate::Visitable::accept_ref(as_of, visitor) {
                 return false;
             }
         }
@@ -674,6 +780,16 @@ impl crate::Visitable for RefreshMaterializedViewImplementStmt {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        if !crate::Visitable::accept_ref(&self.refresh_stmt, visitor) {
+            return false;
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for CompareMaterializedViewStmt {
@@ -686,6 +802,16 @@ impl crate::Visitable for CompareMaterializedViewStmt {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        if !crate::Visitable::accept_ref(&self.as_of, visitor) {
+            return false;
+        }
+        visitor.leave(self)
+    }
 }
 
 /// Go's leaf statements: `Accept` visits the node alone.
@@ -693,6 +819,13 @@ macro_rules! leaf_visitable {
     ($($ty:ty),*) => {$(
         impl crate::Visitable for $ty {
             fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+                if visitor.enter(self) {
+                    return visitor.leave(self);
+                }
+                visitor.leave(self)
+            }
+
+            fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
                 if visitor.enter(self) {
                     return visitor.leave(self);
                 }

@@ -79,6 +79,20 @@ impl crate::Visitable for CreateTableSplitTarget {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Table => {}
+            Self::PrimaryKey => {}
+            Self::Index(field_0) => {
+                let _ = field_0;
+            }
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for CreateTableSplit {
@@ -91,6 +105,22 @@ impl crate::Visitable for CreateTableSplit {
             return false;
         }
         if !crate::Visitable::accept(option, visitor) {
+            return false;
+        }
+        let _ = target;
+        let _ = option;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { target, option } = self;
+        if !crate::Visitable::accept_ref(target, visitor) {
+            return false;
+        }
+        if !crate::Visitable::accept_ref(option, visitor) {
             return false;
         }
         let _ = target;

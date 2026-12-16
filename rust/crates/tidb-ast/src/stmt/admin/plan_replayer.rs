@@ -200,6 +200,44 @@ impl crate::Visitable for PlanReplayerStmt {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Load(field_0) => {
+                let _ = field_0;
+            }
+            Self::Capture {
+                remove,
+                sql_digest,
+                plan_digest,
+            } => {
+                let _ = remove;
+                let _ = sql_digest;
+                let _ = plan_digest;
+            }
+            Self::Dump {
+                historical_stats,
+                analyze,
+                target,
+            } => {
+                if let Some(value) = historical_stats.as_ref() {
+                    if !crate::Visitable::accept_ref(value.as_ref(), visitor) {
+                        return false;
+                    }
+                }
+                if !crate::Visitable::accept_ref(target.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = historical_stats;
+                let _ = analyze;
+                let _ = target;
+            }
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for PlanReplayerTarget {
@@ -237,6 +275,51 @@ impl crate::Visitable for PlanReplayerTarget {
                 }
                 if let Some(value) = limit.as_mut() {
                     if !crate::Visitable::accept(value.as_mut(), visitor) {
+                        return false;
+                    }
+                }
+                let _ = where_clause;
+                let _ = order_by;
+                let _ = limit;
+            }
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Statement(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::File(field_0) => {
+                let _ = field_0;
+            }
+            Self::Statements(field_0) => {
+                let _ = field_0;
+            }
+            Self::SlowQuery {
+                where_clause,
+                order_by,
+                limit,
+            } => {
+                if let Some(value) = where_clause.as_ref() {
+                    if !crate::Visitable::accept_ref(value.as_ref(), visitor) {
+                        return false;
+                    }
+                }
+                for value in order_by.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                if let Some(value) = limit.as_ref() {
+                    if !crate::Visitable::accept_ref(value.as_ref(), visitor) {
                         return false;
                     }
                 }

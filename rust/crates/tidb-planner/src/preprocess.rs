@@ -36,12 +36,12 @@ pub struct CteScope {
 
 impl CteScope {
     /// Tracks the scope a visitor enters; call from `Visitor::enter`.
-    pub fn enter(&mut self, node: &mut dyn Any) {
+    pub fn enter(&mut self, node: &dyn Any) {
         if node.is::<tidb_ast::SelectStmt>() || node.is::<tidb_ast::SetOprStmt>() {
             self.offsets.push(self.visible.len());
-        } else if let Some(with) = node.downcast_mut::<tidb_ast::WithClause>() {
+        } else if let Some(with) = node.downcast_ref::<tidb_ast::WithClause>() {
             self.recursive.push(with.recursive);
-        } else if let Some(cte) = node.downcast_mut::<tidb_ast::Cte>() {
+        } else if let Some(cte) = node.downcast_ref::<tidb_ast::Cte>() {
             self.offsets.push(self.visible.len());
             if self.recursive.last().copied().unwrap_or(false) {
                 self.visible.push(go_to_lower(&cte.name));
@@ -50,13 +50,13 @@ impl CteScope {
     }
 
     /// Tracks the scope a visitor leaves; call from `Visitor::leave`.
-    pub fn leave(&mut self, node: &mut dyn Any) {
+    pub fn leave(&mut self, node: &dyn Any) {
         if node.is::<tidb_ast::SelectStmt>() || node.is::<tidb_ast::SetOprStmt>() {
             self.visible
                 .truncate(self.offsets.pop().expect("query scope entered"));
         } else if node.is::<tidb_ast::WithClause>() {
             self.recursive.pop();
-        } else if let Some(cte) = node.downcast_mut::<tidb_ast::Cte>() {
+        } else if let Some(cte) = node.downcast_ref::<tidb_ast::Cte>() {
             self.visible
                 .truncate(self.offsets.pop().expect("CTE scope entered"));
             self.visible.push(go_to_lower(&cte.name));
@@ -1168,8 +1168,8 @@ pub fn check_param_marker<N: Visitable + Clone>(node: &N) -> Result<(), tidb_ter
     struct Finder {
         found: bool,
     }
-    impl Visitor for Finder {
-        fn enter(&mut self, node: &mut dyn Any) -> bool {
+    impl tidb_ast::VisitorRef for Finder {
+        fn enter(&mut self, node: &dyn Any) -> bool {
             if matches!(
                 node.downcast_ref::<tidb_ast::Expr>(),
                 Some(tidb_ast::Expr::ParamMarker { .. })
@@ -1178,13 +1178,13 @@ pub fn check_param_marker<N: Visitable + Clone>(node: &N) -> Result<(), tidb_ter
             }
             self.found
         }
-        fn leave(&mut self, _node: &mut dyn Any) -> bool {
+        fn leave(&mut self, _node: &dyn Any) -> bool {
             !self.found
         }
     }
-    let mut node = node.clone();
+    
     let mut finder = Finder { found: false };
-    node.accept(&mut finder);
+    tidb_ast::Visitable::accept_ref(node, &mut finder);
     if finder.found {
         return Err(
             tidb_parser::parser_errors::ERR_SYNTAX.gen_with_stack("syntax error, unexpected '?'")
@@ -1220,10 +1220,10 @@ pub fn collect_physical_table_refs(stmt: &tidb_ast::Stmt) -> Vec<tidb_ast::NameP
         refs: Vec<tidb_ast::NamePath>,
         scope: CteScope,
     }
-    impl Visitor for Collector {
-        fn enter(&mut self, node: &mut dyn Any) -> bool {
+    impl tidb_ast::VisitorRef for Collector {
+        fn enter(&mut self, node: &dyn Any) -> bool {
             self.scope.enter(node);
-            if let Some(table_ref) = node.downcast_mut::<tidb_ast::TableRef>() {
+            if let Some(table_ref) = node.downcast_ref::<tidb_ast::TableRef>() {
                 if !self.scope.contains(&table_ref.name) {
                     self.refs.push(table_ref.name.clone());
                 }
@@ -1231,14 +1231,13 @@ pub fn collect_physical_table_refs(stmt: &tidb_ast::Stmt) -> Vec<tidb_ast::NameP
             false
         }
 
-        fn leave(&mut self, node: &mut dyn Any) -> bool {
+        fn leave(&mut self, node: &dyn Any) -> bool {
             self.scope.leave(node);
             true
         }
     }
-    let mut stmt = stmt.clone();
     let mut collector = Collector::default();
-    stmt.accept(&mut collector);
+    stmt.accept_ref(&mut collector);
     collector.refs
 }
 
@@ -2626,8 +2625,8 @@ pub fn validate_query_usage(
         oracle_mode: bool,
     }
 
-    impl tidb_ast::Visitor for SetOprUsage {
-        fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
+    impl tidb_ast::VisitorRef for SetOprUsage {
+        fn enter(&mut self, node: &dyn std::any::Any) -> bool {
             if self.error.is_some() {
                 return true;
             }
@@ -2650,19 +2649,16 @@ pub fn validate_query_usage(
             false
         }
 
-        fn leave(&mut self, _node: &mut dyn std::any::Any) -> bool {
+        fn leave(&mut self, _node: &dyn std::any::Any) -> bool {
             self.error.is_none()
         }
     }
 
-    // `Visitable` walks a MUTABLE child graph, which is what Go's visitor
-    // takes; the check itself only reads, so a clone is enough.
-    let mut owned = query.clone();
     let mut visitor = SetOprUsage {
         error: None,
         oracle_mode: ctx.ddl_sql_mode() & tidb_mysql::ModeOracle.0 != 0,
     };
-    tidb_ast::Visitable::accept(&mut owned, &mut visitor);
+    tidb_ast::Visitable::accept_ref(query, &mut visitor);
     match visitor.error {
         Some(error) => Err(error),
         None => Ok(()),

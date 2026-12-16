@@ -46,5 +46,16 @@ impl crate::Visitable for AlterTableCacheMode {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Cache => {}
+            Self::NoCache => {}
+        }
+        visitor.leave(self)
+    }
 }
 // END GENERATED AST VISITOR IMPLEMENTATIONS

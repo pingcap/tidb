@@ -2245,11 +2245,15 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
     /// (the select list before FROM). The query root then builds from the
     /// stamped copy, as Go builds from the stamped AST; `None` when an
     /// enclosing build already owns the hints.
-    fn begin_hint_build(&mut self, query: &tidb_ast::QueryStmt) -> Option<tidb_ast::QueryStmt> {
+    fn begin_hint_build(
+        &mut self,
+        query: impl FnOnce() -> tidb_ast::QueryStmt,
+    ) -> Option<tidb_ast::QueryStmt> {
         if self.qb_hint_handler.is_some() {
             return None;
         }
-        let mut query = query.clone();
+        // The one copy the stamping needs, made only when it runs.
+        let mut query = query();
         let mut handler = tidb_hint::QBHintHandler::build_query(&mut query);
         for warning in handler.take_warnings() {
             self.ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
@@ -3574,20 +3578,20 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// Go skips `tNameW == nil`.
     fn append_lock_visits_for_from(&mut self, from: &tidb_ast::Join) {
         struct Collector(Vec<TableRef>);
-        impl tidb_ast::Visitor for Collector {
-            fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
+        impl tidb_ast::VisitorRef for Collector {
+            fn enter(&mut self, node: &dyn std::any::Any) -> bool {
                 if let Some(table) = node.downcast_ref::<TableRef>() {
                     self.0.push(table.clone());
                 }
                 false
             }
-            fn leave(&mut self, _node: &mut dyn std::any::Any) -> bool {
+            fn leave(&mut self, _node: &dyn std::any::Any) -> bool {
                 true
             }
         }
         let mut collector = Collector(Vec::new());
-        let mut from = from.clone();
-        tidb_ast::Visitable::accept(&mut from, &mut collector);
+        
+        tidb_ast::Visitable::accept_ref(from, &mut collector);
         for table in collector.0 {
             let resolved = {
                 let context = self.resolve_ctx.read();
@@ -6174,7 +6178,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// Any clause's error, or an unported clause (`INTO OUTFILE`) or
     /// unported shape inside one, each naming its Go symbol.
     pub fn build_select(&mut self, select: &SelectStmt) -> Result<(LogicalPlan, u64), PlanError> {
-        let stamped = self.begin_hint_build(&tidb_ast::QueryStmt::Select(Box::new(select.clone())));
+        let stamped = self.begin_hint_build(|| tidb_ast::QueryStmt::Select(Box::new(select.clone())));
         let owns_hint_build = stamped.is_some();
         let select = match &stamped {
             Some(tidb_ast::QueryStmt::Select(stamped)) => stamped.as_ref(),

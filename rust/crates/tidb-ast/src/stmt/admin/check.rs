@@ -185,10 +185,46 @@ impl crate::Visitable for AdminCheckStmt {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Table { tables } => {
+                let _ = tables;
+            }
+            Self::Index {
+                table,
+                index,
+                handle_ranges,
+            } => {
+                for value in handle_ranges.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = table;
+                let _ = index;
+                let _ = handle_ranges;
+            }
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for AdminCheckHandleRange {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { begin, end } = self;
+        let _ = begin;
+        let _ = end;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -208,6 +244,15 @@ impl crate::Visitable for AdminChecksumStmt {
         let _ = tables;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { tables } = self;
+        let _ = tables;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for AdminRecoverIndexStmt {
@@ -220,10 +265,29 @@ impl crate::Visitable for AdminRecoverIndexStmt {
         let _ = index;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { table, index } = self;
+        let _ = table;
+        let _ = index;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for CleanupTableLockStmt {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { tables } = self;
+        let _ = tables;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }

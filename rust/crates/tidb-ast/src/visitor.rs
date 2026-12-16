@@ -30,10 +30,24 @@ pub trait Visitor {
     fn leave(&mut self, node: &mut dyn Any) -> bool;
 }
 
+/// [`Visitor`] over a shared tree: Go's read-only `ast.Visitor` uses, which
+/// inspect a statement without copying it.
+pub trait VisitorRef {
+    /// Called before a node's children. Return `true` to skip the children.
+    fn enter(&mut self, node: &dyn Any) -> bool;
+
+    /// Called after the children, or immediately after a skipped `enter`.
+    /// Return `false` to stop traversal.
+    fn leave(&mut self, node: &dyn Any) -> bool;
+}
+
 /// A node whose complete mutable child graph can accept a [`Visitor`].
 pub trait Visitable: Any {
     /// Traverses this node and returns `false` when the visitor stops early.
     fn accept<V: Visitor>(&mut self, visitor: &mut V) -> bool;
+
+    /// [`Self::accept`] for a [`VisitorRef`], over the tree in place.
+    fn accept_ref<V: VisitorRef>(&self, visitor: &mut V) -> bool;
 }
 
 #[cfg(test)]
@@ -200,6 +214,13 @@ mod tests {
 
 impl crate::Visitable for tidb_parser_opcode::Op {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }

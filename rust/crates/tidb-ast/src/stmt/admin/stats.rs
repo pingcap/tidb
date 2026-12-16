@@ -85,10 +85,34 @@ impl crate::Visitable for LoadStatsStmt {
         let _ = path;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { path } = self;
+        let _ = path;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for DropStatsStmt {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            tables,
+            global,
+            partitions,
+        } = self;
+        let _ = tables;
+        let _ = global;
+        let _ = partitions;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }

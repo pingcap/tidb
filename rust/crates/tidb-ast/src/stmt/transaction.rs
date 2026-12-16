@@ -105,11 +105,43 @@ impl crate::Visitable for BeginStmt {
         let _ = causal_consistency_only;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            mode,
+            read_only,
+            as_of,
+            causal_consistency_only,
+        } = self;
+        if !crate::Visitable::accept_ref(mode, visitor) {
+            return false;
+        }
+        if let Some(value) = as_of.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        let _ = mode;
+        let _ = read_only;
+        let _ = as_of;
+        let _ = causal_consistency_only;
+        visitor.leave(self)
+    }
 }
 // END GENERATED AST VISITOR IMPLEMENTATIONS
 
 impl crate::Visitable for CompletionType {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }

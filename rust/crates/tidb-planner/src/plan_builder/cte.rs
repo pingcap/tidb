@@ -421,7 +421,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         query: &QueryStmt,
         is_cte: bool,
     ) -> Result<LogicalPlan, PlanError> {
-        let stamped = self.begin_hint_build(query);
+        let stamped = self.begin_hint_build(|| query.clone());
         let owns_hint_build = stamped.is_some();
         let query = stamped.as_ref().unwrap_or(query);
         self.is_cte = is_cte;

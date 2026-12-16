@@ -192,6 +192,17 @@ impl crate::Visitable for WeightStringType {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Char => {}
+            Self::Binary => {}
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for TrimDirection {
@@ -206,10 +217,35 @@ impl crate::Visitable for TrimDirection {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Both => {}
+            Self::Leading => {}
+            Self::Trailing => {}
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for IsTarget {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Null => {}
+            Self::True => {}
+            Self::False => {}
+            Self::Unknown => {}
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -237,10 +273,54 @@ impl crate::Visitable for UnaryOp {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Plus => {}
+            Self::Minus => {}
+            Self::BitNeg => {}
+            Self::Not => {}
+            Self::NotKeyword => {}
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for BinaryOp {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Plus => {}
+            Self::Minus => {}
+            Self::Mul => {}
+            Self::Div => {}
+            Self::Mod => {}
+            Self::IntDiv => {}
+            Self::BitOr => {}
+            Self::BitAnd => {}
+            Self::BitXor => {}
+            Self::LeftShift => {}
+            Self::RightShift => {}
+            Self::Eq => {}
+            Self::NullEq => {}
+            Self::Ge => {}
+            Self::Gt => {}
+            Self::Le => {}
+            Self::Lt => {}
+            Self::Ne => {}
+            Self::LogicAnd => {}
+            Self::LogicOr => {}
+            Self::LogicXor => {}
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }

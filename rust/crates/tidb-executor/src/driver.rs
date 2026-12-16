@@ -201,9 +201,9 @@ fn validate_query_sequence_names(
         error: Option<DriverError>,
     }
 
-    impl Visitor for SequenceNameValidator<'_> {
-        fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
-            let Some(expr) = node.downcast_mut::<tidb_ast::Expr>() else {
+    impl tidb_ast::VisitorRef for SequenceNameValidator<'_> {
+        fn enter(&mut self, node: &dyn std::any::Any) -> bool {
+            let Some(expr) = node.downcast_ref::<tidb_ast::Expr>() else {
                 return self.error.is_some();
             };
             let (tidb_ast::Expr::Func { name, args, .. }
@@ -211,10 +211,10 @@ fn validate_query_sequence_names(
             else {
                 return self.error.is_some();
             };
-            if !matches!(
-                name.to_ascii_lowercase().as_str(),
-                "nextval" | "lastval" | "setval"
-            ) {
+            if !["nextval", "lastval", "setval"]
+                .iter()
+                .any(|function| name.eq_ignore_ascii_case(function))
+            {
                 return self.error.is_some();
             }
             let Some(tidb_ast::Expr::Column(path)) = args.first() else {
@@ -227,14 +227,13 @@ fn validate_query_sequence_names(
             false
         }
 
-        fn leave(&mut self, _node: &mut dyn std::any::Any) -> bool {
+        fn leave(&mut self, _node: &dyn std::any::Any) -> bool {
             self.error.is_none()
         }
     }
 
-    let mut query = query.clone();
     let mut validator = SequenceNameValidator { ctx, error: None };
-    query.accept(&mut validator);
+    tidb_ast::Visitable::accept_ref(query, &mut validator);
     validator.error.map_or(Ok(()), Err)
 }
 

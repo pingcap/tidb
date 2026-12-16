@@ -201,6 +201,15 @@ impl crate::Visitable for AdminShowNextRowIdStmt {
         let _ = table;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { table } = self;
+        let _ = table;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for AdminShowDdlJobsStmt {
@@ -221,10 +230,44 @@ impl crate::Visitable for AdminShowDdlJobsStmt {
         let _ = where_clause;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            job_number,
+            where_clause,
+        } = self;
+        if let Some(value) = where_clause.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        let _ = job_number;
+        let _ = where_clause;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for AdminShowDdlJobQueriesStmt {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::JobIds(field_0) => {
+                let _ = field_0;
+            }
+            Self::Limit { offset, count } => {
+                let _ = offset;
+                let _ = count;
+            }
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -254,6 +297,19 @@ impl crate::Visitable for AdminShowSlowStmt {
         let _ = count;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { mode, count } = self;
+        if !crate::Visitable::accept_ref(mode, visitor) {
+            return false;
+        }
+        let _ = mode;
+        let _ = count;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for AdminShowSlowMode {
@@ -272,10 +328,38 @@ impl crate::Visitable for AdminShowSlowMode {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Recent => {}
+            Self::Top(field_0) => {
+                if !crate::Visitable::accept_ref(field_0, visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for AdminShowSlowTopScope {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Default => {}
+            Self::Internal => {}
+            Self::All => {}
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -302,10 +386,36 @@ impl crate::Visitable for AdminReloadKind {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Statistics => {}
+            Self::OptRuleBlacklist => {}
+            Self::ExprPushdownBlacklist => {}
+            Self::Bindings => {}
+            Self::ClusterBindings => {}
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for AdminBindingControlKind {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Flush => {}
+            Self::Capture => {}
+            Self::Evolve => {}
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }

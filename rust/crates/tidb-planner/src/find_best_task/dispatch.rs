@@ -4955,27 +4955,13 @@ fn find_best_task_4_logical_data_source_paths(
                     // Go reads the path's own fields; the residual is
                     // `IndexFilters` then `TableFilters`, as Go's point get
                     // appends them.
-                    Some(tidb_ranger::detacher::DetachRangeResult {
-                        ranges: path.ranges.clone(),
-                        access_conds: path.access_conds.clone(),
-                        remained_conds: path
-                            .index_filters
-                            .iter()
-                            .chain(&path.table_filters)
-                            .cloned()
-                            .collect(),
-                        eq_cond_count: path.eq_cond_count,
-                        eq_or_in_count: path.eq_or_in_cond_count,
-                        is_dnf_cond: path.is_dnf_cond,
-                        min_access_conds_for_dnf_cond: path.min_access_conds_for_dnf_cond,
-                        ..Default::default()
-                    })
+                    Some(Detached::Path(path))
                 } else if ds.pushed_down_conds.is_empty() || index_cols.is_empty() {
                     None
                 } else {
                     match ctx.detach_index_range(&ds.pushed_down_conds, &index_cols, &index_lengths)
                     {
-                        Ok(result) => Some(result),
+                        Ok(result) => Some(Detached::Fresh(result)),
                         Err(_) => None,
                     }
                 };
@@ -4984,12 +4970,12 @@ fn find_best_task_4_logical_data_source_paths(
                     None => detach
                         .as_ref()
                         .map_or_else(tidb_ranger::points::full_range, |result| {
-                            result.ranges.clone()
+                            result.ranges().clone()
                         }),
                 };
                 if detach
                     .as_ref()
-                    .is_some_and(|result| result.ranges.is_empty())
+                    .is_some_and(|result| result.ranges().is_empty())
                 {
                     return Ok(empty_range_dual_task(ds, ctx));
                 }
@@ -5092,7 +5078,7 @@ fn find_best_task_4_logical_data_source_paths(
                 // explicitly here.
                 let access_conds_empty = detach
                     .as_ref()
-                    .is_none_or(|detached| detached.access_conds.is_empty());
+                    .is_none_or(|detached| detached.access_conds().is_empty());
                 if access_conds_empty
                     && prop.index_join_prop.is_none()
                     && prop.is_sort_item_empty()
@@ -5107,7 +5093,7 @@ fn find_best_task_4_logical_data_source_paths(
                     Some(result) => result.core.chosen_remained.clone(),
                     None => detach.as_ref().map_or_else(
                         || ds.pushed_down_conds.clone(),
-                        |result| result.remained_conds.clone(),
+                        |result| result.remained_conds(),
                     ),
                 };
                 // Go `GetOriginalPhysicalIndexScan`'s `AccessCondition:
@@ -5117,16 +5103,19 @@ fn find_best_task_4_logical_data_source_paths(
                 // read over each outer row (`rebuildIndexRanges`).
                 let access_condition = detach
                     .as_ref()
-                    .map_or_else(Vec::new, |result| result.access_conds.clone());
+                    .map_or_else(Vec::new, |result| result.access_conds().to_vec());
                 // A point plan converted from this path rebuilds its point
                 // ranges from the same source.
-                let index_range_rebuild = (!access_condition.is_empty()).then(|| {
-                    tidb_planner_core_operator_physicalop::range_rebuild::IndexRangeRebuild::new(
-                        access_condition.clone(),
-                        index_cols.clone(),
-                        index_lengths.clone(),
-                    )
-                });
+                // Only a point plan converted from this path keeps it.
+                let index_range_rebuild = || {
+                    (!access_condition.is_empty()).then(|| {
+                        tidb_planner_core_operator_physicalop::range_rebuild::IndexRangeRebuild::new(
+                            access_condition.clone(),
+                            index_cols.clone(),
+                            index_lengths.clone(),
+                        )
+                    })
+                };
                 let covered = |condition: &tidb_expr::expression::Expression| {
                     index_covers_condition(
                         ds,
@@ -5246,10 +5235,11 @@ fn find_best_task_4_logical_data_source_paths(
                     ctx.skip_over_optimized_point_get(
                         detach
                             .as_ref()
-                            .map_or(&[][..], |result| result.access_conds.as_slice()),
+                            .map_or(&[][..], |result| result.access_conds()),
                         ranges.first().map_or(0, |range| range.low_val.len()),
                         ranges.len(),
                     );
+                    let index_range_rebuild = index_range_rebuild();
                     let mut point = if ranges.len() == 1 {
                         PhysicalPlan::PointGet(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PointGetPlan {
                             masking_exprs: None,
@@ -8936,4 +8926,37 @@ fn calc_child_expected_cnt(
         return child_rows * (expected_cnt / estimated_rows) + rows_to_meet_first;
     }
     f64::MAX
+}
+
+/// The detached ranges a candidate index scan is built from: the access
+/// path's own fields when its derivation filled them (Go reads them in
+/// place), or a fresh detach of the pushed conditions.
+enum Detached<'p> {
+    Path(&'p tidb_planner_util::path::AccessPath),
+    Fresh(tidb_ranger::detacher::DetachRangeResult),
+}
+
+impl Detached<'_> {
+    fn ranges(&self) -> &tidb_ranger::types::Ranges {
+        match self {
+            Self::Path(path) => &path.ranges,
+            Self::Fresh(result) => &result.ranges,
+        }
+    }
+
+    fn access_conds(&self) -> &[tidb_expr::expression::Expression] {
+        match self {
+            Self::Path(path) => &path.access_conds,
+            Self::Fresh(result) => &result.access_conds,
+        }
+    }
+
+    /// The residual: a filled path's `IndexFilters` then `TableFilters`, as
+    /// Go's point get appends them.
+    fn remained_conds(&self) -> Vec<tidb_expr::expression::Expression> {
+        match self {
+            Self::Path(path) => path.index_filters.iter().chain(&path.table_filters).cloned().collect(),
+            Self::Fresh(result) => result.remained_conds.clone(),
+        }
+    }
 }

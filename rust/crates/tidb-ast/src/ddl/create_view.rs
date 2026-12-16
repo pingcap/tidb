@@ -141,6 +141,13 @@ impl crate::Visitable for AlterViewStmt {
         }
         self.query.accept(visitor)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        self.query.accept_ref(visitor)
+    }
 }
 
 impl crate::Visitable for CreateViewStmt {
@@ -171,6 +178,46 @@ impl crate::Visitable for CreateViewStmt {
             return false;
         }
         if !crate::Visitable::accept(check_option, visitor) {
+            return false;
+        }
+        let _ = or_replace;
+        let _ = algorithm;
+        let _ = definer;
+        let _ = security;
+        let _ = name;
+        let _ = columns;
+        let _ = query;
+        let _ = check_option;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            or_replace,
+            algorithm,
+            definer,
+            security,
+            name,
+            columns,
+            query,
+            check_option,
+        } = self;
+        if !crate::Visitable::accept_ref(algorithm, visitor) {
+            return false;
+        }
+        if !crate::Visitable::accept_ref(definer, visitor) {
+            return false;
+        }
+        if !crate::Visitable::accept_ref(security, visitor) {
+            return false;
+        }
+        if !crate::Visitable::accept_ref(query.as_ref(), visitor) {
+            return false;
+        }
+        if !crate::Visitable::accept_ref(check_option, visitor) {
             return false;
         }
         let _ = or_replace;

@@ -403,10 +403,113 @@ impl crate::Visitable for SessionStmt {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Use(field_0) => {
+                let _ = field_0;
+            }
+            Self::Set(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::SetPassword(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::SetRole(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::SetDefaultRole(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::SetResourceGroup(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::SetSessionStates(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::Prepare { name, source } => {
+                if !crate::Visitable::accept_ref(source, visitor) {
+                    return false;
+                }
+                let _ = name;
+                let _ = source;
+            }
+            Self::Execute { name, using } => {
+                for value in using.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = name;
+                let _ = using;
+            }
+            Self::Deallocate(field_0) => {
+                let _ = field_0;
+            }
+            Self::Begin(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::Commit(completion) => {
+                if !crate::Visitable::accept_ref(completion, visitor) {
+                    return false;
+                }
+            }
+            Self::Rollback {
+                savepoint,
+                completion,
+            } => {
+                if !crate::Visitable::accept_ref(completion, visitor) {
+                    return false;
+                }
+                let _ = savepoint;
+            }
+            Self::Savepoint(field_0) => {
+                let _ = field_0;
+            }
+            Self::ReleaseSavepoint(field_0) => {
+                let _ = field_0;
+            }
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for RoleIdentity {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { role, host } = self;
+        let _ = role;
+        let _ = host;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -445,6 +548,34 @@ impl crate::Visitable for SetRoleSelection {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Default => {}
+            Self::None => {}
+            Self::All => {}
+            Self::AllExcept(field_0) => {
+                for value in field_0.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = field_0;
+            }
+            Self::Roles(field_0) => {
+                for value in field_0.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = field_0;
+            }
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for SetRoleStmt {
@@ -454,6 +585,18 @@ impl crate::Visitable for SetRoleStmt {
         }
         let Self { selection } = self;
         if !crate::Visitable::accept(selection, visitor) {
+            return false;
+        }
+        let _ = selection;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { selection } = self;
+        if !crate::Visitable::accept_ref(selection, visitor) {
             return false;
         }
         let _ = selection;
@@ -472,6 +615,25 @@ impl crate::Visitable for DefaultRoleSelection {
             Self::Roles(field_0) => {
                 for value in field_0.iter_mut() {
                     if !crate::Visitable::accept(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = field_0;
+            }
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::None => {}
+            Self::All => {}
+            Self::Roles(field_0) => {
+                for value in field_0.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
                         return false;
                     }
                 }
@@ -500,6 +662,24 @@ impl crate::Visitable for SetDefaultRoleStmt {
         let _ = users;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { selection, users } = self;
+        if !crate::Visitable::accept_ref(selection, visitor) {
+            return false;
+        }
+        for value in users.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        let _ = selection;
+        let _ = users;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for SetPasswordStmt {
@@ -514,6 +694,26 @@ impl crate::Visitable for SetPasswordStmt {
         } = self;
         if let Some(value) = user.as_mut() {
             if !crate::Visitable::accept(value, visitor) {
+                return false;
+            }
+        }
+        let _ = user;
+        let _ = password;
+        let _ = retain_current_password;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            user,
+            password,
+            retain_current_password,
+        } = self;
+        if let Some(value) = user.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
                 return false;
             }
         }

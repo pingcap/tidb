@@ -456,6 +456,26 @@ impl crate::Visitable for CreateResourceGroupStmt {
         let _ = options;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            if_not_exists,
+            name,
+            options,
+        } = self;
+        for value in options.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        let _ = if_not_exists;
+        let _ = name;
+        let _ = options;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for AlterResourceGroupStmt {
@@ -478,10 +498,40 @@ impl crate::Visitable for AlterResourceGroupStmt {
         let _ = options;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            if_exists,
+            name,
+            options,
+        } = self;
+        for value in options.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        let _ = if_exists;
+        let _ = name;
+        let _ = options;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for DropResourceGroupStmt {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { if_exists, name } = self;
+        let _ = if_exists;
+        let _ = name;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -535,10 +585,66 @@ impl crate::Visitable for ResourceGroupOption {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::RuPerSec(field_0) => {
+                if !crate::Visitable::accept_ref(field_0, visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::Priority(field_0) => {
+                if !crate::Visitable::accept_ref(field_0, visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::Burstable(field_0) => {
+                if !crate::Visitable::accept_ref(field_0, visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::QueryLimit(field_0) => {
+                for value in field_0.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = field_0;
+            }
+            Self::Background(field_0) => {
+                for value in field_0.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = field_0;
+            }
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for ResourceGroupRate {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Limited(field_0) => {
+                let _ = field_0;
+            }
+            Self::Unlimited => {}
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -564,10 +670,34 @@ impl crate::Visitable for ResourceGroupPriority {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Low => {}
+            Self::Medium => {}
+            Self::High => {}
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for ResourceGroupBurstable {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Unlimited => {}
+            Self::Moderated => {}
+            Self::Off => {}
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -607,10 +737,55 @@ impl crate::Visitable for ResourceGroupRunawayOption {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Rule(field_0) => {
+                if !crate::Visitable::accept_ref(field_0, visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::Action(field_0) => {
+                if !crate::Visitable::accept_ref(field_0, visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::Watch(field_0) => {
+                if !crate::Visitable::accept_ref(field_0, visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for ResourceGroupRunawayRule {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::ExecElapsed(field_0) => {
+                let _ = field_0;
+            }
+            Self::ProcessedKeys(field_0) => {
+                let _ = field_0;
+            }
+            Self::RequestUnit(field_0) => {
+                let _ = field_0;
+            }
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -644,6 +819,21 @@ impl crate::Visitable for ResourceGroupRunawayAction {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::DryRun => {}
+            Self::Cooldown => {}
+            Self::Kill => {}
+            Self::SwitchGroup(field_0) => {
+                let _ = field_0;
+            }
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for ResourceGroupRunawayWatch {
@@ -656,6 +846,22 @@ impl crate::Visitable for ResourceGroupRunawayWatch {
             duration,
         } = self;
         if !crate::Visitable::accept(watch_type, visitor) {
+            return false;
+        }
+        let _ = watch_type;
+        let _ = duration;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            watch_type,
+            duration,
+        } = self;
+        if !crate::Visitable::accept_ref(watch_type, visitor) {
             return false;
         }
         let _ = watch_type;
@@ -678,6 +884,20 @@ impl crate::Visitable for AddQueryWatchStmt {
         let _ = options;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { options } = self;
+        for value in options.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        let _ = options;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for DropQueryWatchStmt {
@@ -687,6 +907,18 @@ impl crate::Visitable for DropQueryWatchStmt {
         }
         let Self { target } = self;
         if !crate::Visitable::accept(target, visitor) {
+            return false;
+        }
+        let _ = target;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { target } = self;
+        if !crate::Visitable::accept_ref(target, visitor) {
             return false;
         }
         let _ = target;
@@ -708,6 +940,27 @@ impl crate::Visitable for QueryWatchRemoveTarget {
             }
             Self::ResourceGroupExpr(field_0) => {
                 if !crate::Visitable::accept(field_0, visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Id(field_0) => {
+                let _ = field_0;
+            }
+            Self::ResourceGroup(field_0) => {
+                let _ = field_0;
+            }
+            Self::ResourceGroupExpr(field_0) => {
+                if !crate::Visitable::accept_ref(field_0, visitor) {
                     return false;
                 }
                 let _ = field_0;
@@ -747,6 +1000,36 @@ impl crate::Visitable for QueryWatchOption {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::ResourceGroup(field_0) => {
+                let _ = field_0;
+            }
+            Self::ResourceGroupExpr(field_0) => {
+                if !crate::Visitable::accept_ref(field_0, visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::Action(field_0) => {
+                if !crate::Visitable::accept_ref(field_0, visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::Text(field_0) => {
+                if !crate::Visitable::accept_ref(field_0, visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for QueryWatchTextOption {
@@ -770,10 +1053,46 @@ impl crate::Visitable for QueryWatchTextOption {
         let _ = type_specified;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            watch_type,
+            pattern,
+            type_specified,
+        } = self;
+        if !crate::Visitable::accept_ref(watch_type, visitor) {
+            return false;
+        }
+        if !crate::Visitable::accept_ref(pattern, visitor) {
+            return false;
+        }
+        let _ = watch_type;
+        let _ = pattern;
+        let _ = type_specified;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for ResourceGroupBackgroundOption {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::TaskTypes(field_0) => {
+                let _ = field_0;
+            }
+            Self::UtilizationLimit(field_0) => {
+                let _ = field_0;
+            }
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }

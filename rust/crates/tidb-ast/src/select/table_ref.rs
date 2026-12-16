@@ -560,6 +560,43 @@ impl crate::Visitable for TableRef {
         let _ = sample;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            identity: _,
+            name,
+            partitions,
+            alias,
+            as_of,
+            hints,
+            sample,
+        } = self;
+        if let Some(value) = as_of.as_ref() {
+            if !crate::Visitable::accept_ref(value.as_ref(), visitor) {
+                return false;
+            }
+        }
+        for value in hints.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        if let Some(value) = sample.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        let _ = name;
+        let _ = partitions;
+        let _ = alias;
+        let _ = as_of;
+        let _ = hints;
+        let _ = sample;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for TableSample {
@@ -599,6 +636,43 @@ impl crate::Visitable for TableSample {
         let _ = repeatable;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            method,
+            expr,
+            unit,
+            repeatable,
+        } = self;
+        if let Some(value) = method.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        if let Some(value) = expr.as_ref() {
+            if !crate::Visitable::accept_ref(value.as_ref(), visitor) {
+                return false;
+            }
+        }
+        if let Some(value) = unit.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        if let Some(value) = repeatable.as_ref() {
+            if !crate::Visitable::accept_ref(value.as_ref(), visitor) {
+                return false;
+            }
+        }
+        let _ = method;
+        let _ = expr;
+        let _ = unit;
+        let _ = repeatable;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for SampleMethod {
@@ -613,10 +687,33 @@ impl crate::Visitable for SampleMethod {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::System => {}
+            Self::Bernoulli => {}
+            Self::Region => {}
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for SampleUnit {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Percent => {}
+            Self::Rows => {}
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -669,6 +766,47 @@ impl crate::Visitable for Join {
         let _ = explicit_parens;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            left,
+            right,
+            tp,
+            straight,
+            on,
+            using,
+            natural,
+            explicit_parens,
+        } = self;
+        if !crate::Visitable::accept_ref(left, visitor) {
+            return false;
+        }
+        if let Some(value) = right.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        if !crate::Visitable::accept_ref(tp, visitor) {
+            return false;
+        }
+        if let Some(value) = on.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        let _ = left;
+        let _ = right;
+        let _ = tp;
+        let _ = straight;
+        let _ = on;
+        let _ = using;
+        let _ = natural;
+        let _ = explicit_parens;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for JoinNode {
@@ -706,10 +844,58 @@ impl crate::Visitable for JoinNode {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Table(field_0) => {
+                if !crate::Visitable::accept_ref(field_0, visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::Derived {
+                subquery,
+                alias,
+                lateral,
+                column_names,
+            } => {
+                if !crate::Visitable::accept_ref(subquery.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = subquery;
+                let _ = alias;
+                let _ = lateral;
+                let _ = column_names;
+            }
+            Self::Join(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for JoinType {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Cross => {}
+            Self::Left => {}
+            Self::Right => {}
+            Self::Full => {}
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }

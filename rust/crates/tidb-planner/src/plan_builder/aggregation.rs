@@ -173,10 +173,25 @@ pub fn visit_exprs(expr: &mut Expr, f: &mut impl FnMut(&mut Expr) -> bool) {
     tidb_ast::Visitable::accept(expr, &mut walker);
 }
 
-/// [`visit_exprs`] without the mutation, over a scratch clone.
+/// [`visit_exprs`] without the mutation, over the expression in place.
 pub fn walk_exprs(expr: &Expr, f: &mut impl FnMut(&Expr) -> bool) {
-    let mut owned = expr.clone();
-    visit_exprs(&mut owned, &mut |node| f(node));
+    struct Walker<'f, F> {
+        f: &'f mut F,
+    }
+    impl<F: FnMut(&Expr) -> bool> tidb_ast::VisitorRef for Walker<'_, F> {
+        fn enter(&mut self, node: &dyn std::any::Any) -> bool {
+            // As `visit_exprs`: stop at the QueryStmt boundary.
+            if node.is::<tidb_ast::QueryStmt>() {
+                return true;
+            }
+            node.downcast_ref::<Expr>().is_some_and(|expr| (self.f)(expr))
+        }
+        fn leave(&mut self, _node: &dyn std::any::Any) -> bool {
+            true
+        }
+    }
+    let mut walker = Walker { f };
+    tidb_ast::Visitable::accept_ref(expr, &mut walker);
 }
 
 /// Whether `expr` IS an aggregate call — Go's `*ast.AggregateFuncExpr` test.

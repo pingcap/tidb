@@ -621,10 +621,36 @@ impl crate::Visitable for IndexKind {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Ordinary => {}
+            Self::Unique => {}
+            Self::Spatial => {}
+            Self::Fulltext => {}
+            Self::Vector => {}
+            Self::Columnar => {}
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for IndexVisibility {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Visible => {}
+            Self::Invisible => {}
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -648,10 +674,34 @@ impl crate::Visitable for IndexAlgorithm {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Copy => {}
+            Self::Inplace => {}
+            Self::Instant => {}
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for IndexLock {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::None => {}
+            Self::Shared => {}
+            Self::Exclusive => {}
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -684,6 +734,26 @@ impl crate::Visitable for IndexOnlineDdl {
         let _ = lock;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { algorithm, lock } = self;
+        if let Some(value) = algorithm.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        if let Some(value) = lock.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        let _ = algorithm;
+        let _ = lock;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for IndexPreSplitRegions {
@@ -697,6 +767,24 @@ impl crate::Visitable for IndexPreSplitRegions {
             }
             Self::Boundaries(field_0) => {
                 if !crate::Visitable::accept(field_0, visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Count(field_0) => {
+                let _ = field_0;
+            }
+            Self::Boundaries(field_0) => {
+                if !crate::Visitable::accept_ref(field_0, visitor) {
                     return false;
                 }
                 let _ = field_0;
@@ -762,10 +850,84 @@ impl crate::Visitable for IndexOptions {
         let _ = condition;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            key_block_size,
+            index_type,
+            parser_name,
+            comment,
+            visibility,
+            primary_key_storage,
+            global,
+            pre_split_regions,
+            secondary_engine_attribute,
+            add_columnar_replica_on_demand,
+            condition,
+        } = self;
+        if let Some(value) = index_type.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        if let Some(value) = visibility.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        if let Some(value) = primary_key_storage.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        if let Some(value) = pre_split_regions.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        if let Some(value) = condition.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        let _ = key_block_size;
+        let _ = index_type;
+        let _ = parser_name;
+        let _ = comment;
+        let _ = visibility;
+        let _ = primary_key_storage;
+        let _ = global;
+        let _ = pre_split_regions;
+        let _ = secondary_engine_attribute;
+        let _ = add_columnar_replica_on_demand;
+        let _ = condition;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for IndexConstraintKind {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::PrimaryKey => {}
+            Self::Key => {}
+            Self::Index => {}
+            Self::Unique => {}
+            Self::UniqueKey => {}
+            Self::UniqueIndex => {}
+            Self::Fulltext => {}
+            Self::Vector => {}
+            Self::Columnar => {}
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -816,10 +978,55 @@ impl crate::Visitable for IndexConstraintDefinition {
         let _ = options;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            kind,
+            if_not_exists,
+            name,
+            is_empty_index,
+            parts,
+            options,
+        } = self;
+        if !crate::Visitable::accept_ref(kind, visitor) {
+            return false;
+        }
+        for value in parts.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        if !crate::Visitable::accept_ref(options, visitor) {
+            return false;
+        }
+        let _ = kind;
+        let _ = if_not_exists;
+        let _ = name;
+        let _ = is_empty_index;
+        let _ = parts;
+        let _ = options;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for MatchType {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::None => {}
+            Self::Full => {}
+            Self::Partial => {}
+            Self::Simple => {}
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -872,6 +1079,45 @@ impl crate::Visitable for ReferenceDef {
         let _ = on_update;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            table,
+            parts,
+            match_type,
+            on_delete,
+            on_update,
+        } = self;
+        if let Some(value) = parts.as_ref() {
+            for value in value.iter() {
+                if !crate::Visitable::accept_ref(value, visitor) {
+                    return false;
+                }
+            }
+        }
+        if !crate::Visitable::accept_ref(match_type, visitor) {
+            return false;
+        }
+        if let Some(value) = on_delete.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        if let Some(value) = on_update.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        let _ = table;
+        let _ = parts;
+        let _ = match_type;
+        let _ = on_delete;
+        let _ = on_update;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for ForeignKeyConstraintDefinition {
@@ -891,6 +1137,31 @@ impl crate::Visitable for ForeignKeyConstraintDefinition {
             }
         }
         if !crate::Visitable::accept(reference, visitor) {
+            return false;
+        }
+        let _ = name;
+        let _ = if_not_exists;
+        let _ = parts;
+        let _ = reference;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            name,
+            if_not_exists,
+            parts,
+            reference,
+        } = self;
+        for value in parts.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        if !crate::Visitable::accept_ref(reference, visitor) {
             return false;
         }
         let _ = name;

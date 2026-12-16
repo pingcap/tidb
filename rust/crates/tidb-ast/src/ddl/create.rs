@@ -357,10 +357,34 @@ impl crate::Visitable for CreateTableTemporary {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::None => {}
+            Self::Local => {}
+            Self::Global => {}
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for OnDuplicateKeyHandlingType {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Error => {}
+            Self::Ignore => {}
+            Self::Replace => {}
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -387,6 +411,27 @@ impl crate::Visitable for CreateTableAsQuery {
             return false;
         }
         if !crate::Visitable::accept(query.as_mut(), visitor) {
+            return false;
+        }
+        let _ = on_duplicate;
+        let _ = query;
+        let _ = parenthesized;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            on_duplicate,
+            query,
+            parenthesized,
+        } = self;
+        if !crate::Visitable::accept_ref(on_duplicate, visitor) {
+            return false;
+        }
+        if !crate::Visitable::accept_ref(query.as_ref(), visitor) {
             return false;
         }
         let _ = on_duplicate;
@@ -444,6 +489,70 @@ impl crate::Visitable for CreateTableStmt {
         }
         if let Some(value) = ctas.as_mut() {
             if !crate::Visitable::accept(value, visitor) {
+                return false;
+            }
+        }
+        let _ = temporary;
+        let _ = on_commit_delete;
+        let _ = if_not_exists;
+        let _ = name;
+        let _ = like_table;
+        let _ = columns;
+        let _ = table_constraints;
+        let _ = table_options;
+        let _ = partitioning;
+        let _ = splits;
+        let _ = ctas;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            temporary,
+            on_commit_delete,
+            if_not_exists,
+            name,
+            like_table,
+            columns,
+            table_constraints,
+            table_options,
+            partitioning,
+            splits,
+            ctas,
+        } = self;
+        if !crate::Visitable::accept_ref(temporary, visitor) {
+            return false;
+        }
+        for value in columns.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        for value in table_constraints.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        for value in table_options.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        if let Some(value) = partitioning.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        for value in splits.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        if let Some(value) = ctas.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
                 return false;
             }
         }
