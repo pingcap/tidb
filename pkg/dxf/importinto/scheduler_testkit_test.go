@@ -878,6 +878,41 @@ func TestImportReplicaWriterDrain(t *testing.T) {
 	}
 }
 
+func TestImportReplicaAttemptDrain(t *testing.T) {
+	for _, step := range []proto.Step{proto.ImportStepCollectConflicts, proto.ImportStepConflictResolution, proto.ImportStepPostProcess} {
+		for _, outcome := range []string{"cancelled", "failed"} {
+			for _, scenario := range []string{"local", "init failure", "same address"} {
+				t.Run(proto.Step2Str(proto.ImportInto, step)+"/"+outcome+"/"+scenario, func(t *testing.T) {
+					testImportStepDrain(t, outcome, scenario, step)
+				})
+			}
+		}
+	}
+	for _, outcome := range []string{"cancelled", "failed"} {
+		t.Run("sibling/"+outcome, func(t *testing.T) {
+			testImportStepDrain(t, outcome, "sibling", proto.ImportStepWriteAndIngest)
+		})
+		t.Run("missed reversion/"+outcome, func(t *testing.T) {
+			testImportStepDrain(t, outcome, "missed reversion", proto.ImportStepWriteAndIngest)
+		})
+	}
+}
+
+// Skip discovery on the original manager while its attempt keeps running.
+type delayedImportPoll struct {
+	*storage.TaskManager
+	hold    atomic.Bool
+	skipped atomic.Int32
+}
+
+func (m *delayedImportPoll) GetTaskExecInfoByExecID(ctx context.Context, id string) ([]*storage.TaskExecInfo, error) {
+	if m.hold.Load() {
+		m.skipped.Add(1)
+		return nil, nil
+	}
+	return m.TaskManager.GetTaskExecInfoByExecID(ctx, id)
+}
+
 func TestImportReplicaRecoveryFaults(t *testing.T) {
 	for _, scenario := range []string{
 		"post-process", "collect-conflicts",
@@ -905,15 +940,34 @@ func (s ingestStore) GetStore(context.Context, uint64, ...opt.GetStoreOption) (*
 	return &metapb.Store{StatusAddress: s.addr}, nil
 }
 
-// Simulate a gateway that can lose the outcome while its upstream is blocked.
-func blockedIngest(t *testing.T, response string, started, stopping chan struct{}, release <-chan struct{}) func(context.Context, *proto.Subtask) error {
-	reply := make(chan struct{})
-	backendDone := make(chan struct{})
+func testIngestRequest(t *testing.T, handler http.HandlerFunc) func(context.Context) error {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/write_sst" {
 			fmt.Fprint(w, `{"sst_meta":{"id":123}}`)
 			return
 		}
+		handler(w, r)
+	}))
+	t.Cleanup(server.Close)
+	client := ingestcli.NewClient(server.URL, 1, false, server.Client(), ingestStore{addr: server.Listener.Addr().String()})
+	writer, err := client.WriteClient(t.Context(), 1)
+	require.NoError(t, err)
+	defer writer.Close()
+	written, err := writer.Recv()
+	require.NoError(t, err)
+	return func(ctx context.Context) error {
+		return client.Ingest(ctx, &ingestcli.IngestRequest{
+			Region:    &split.RegionInfo{Region: &metapb.Region{Id: 1, RegionEpoch: &metapb.RegionEpoch{Version: 1}}},
+			WriteResp: written,
+		})
+	}
+}
+
+// Simulate a gateway that can lose the outcome while its upstream is blocked.
+func blockedIngest(t *testing.T, response string, started, stopping chan struct{}, release <-chan struct{}) func(context.Context, *proto.Subtask) error {
+	reply := make(chan struct{})
+	backendDone := make(chan struct{})
+	ingest := testIngestRequest(t, func(w http.ResponseWriter, _ *http.Request) {
 		go func() {
 			close(started)
 			<-release
@@ -948,14 +1002,7 @@ func blockedIngest(t *testing.T, response string, started, stopping chan struct{
 		assert.NoError(t, err)
 		w.WriteHeader(http.StatusInternalServerError)
 		w.Write(data)
-	}))
-	t.Cleanup(server.Close)
-	client := ingestcli.NewClient(server.URL, 1, false, server.Client(), ingestStore{addr: server.Listener.Addr().String()})
-	writer, err := client.WriteClient(t.Context(), 1)
-	require.NoError(t, err)
-	defer writer.Close()
-	written, err := writer.Recv()
-	require.NoError(t, err)
+	})
 	return func(ctx context.Context, _ *proto.Subtask) error {
 		ctx = ingestcli.WithIngestDrain(ctx)
 		go func() {
@@ -963,10 +1010,7 @@ func blockedIngest(t *testing.T, response string, started, stopping chan struct{
 			close(stopping)
 			close(reply)
 		}()
-		err := client.Ingest(ctx, &ingestcli.IngestRequest{
-			Region:    &split.RegionInfo{Region: &metapb.Region{Id: 1, RegionEpoch: &metapb.RegionEpoch{Version: 1}}},
-			WriteResp: written,
-		})
+		err := ingest(ctx)
 		if ingestcli.HasUnconfirmedIngest(ctx) {
 			return storage.ErrIngestUnconfirmed
 		}
@@ -975,7 +1019,7 @@ func blockedIngest(t *testing.T, response string, started, stopping chan struct{
 }
 
 type waiterPool struct {
-	tidbutil.SessionPool
+	tidbutil.DestroyableSessionPool
 	reads      int
 	transition func()
 	park       func()
@@ -986,10 +1030,10 @@ func (p *waiterPool) Get() (pools.Resource, error) {
 	if p.reads == 2 {
 		p.transition()
 	}
-	if p.reads == 3 {
+	if p.reads == 3 && p.park != nil {
 		p.park()
 	}
-	return p.SessionPool.Get()
+	return p.DestroyableSessionPool.Get()
 }
 
 // Inject inconsistent persisted metadata. The other job holds a real running
@@ -1067,6 +1111,17 @@ func testInvalidImportBinding(ctx context.Context, t *testing.T, mgr *storage.Ta
 }
 
 func testImportWriterDrain(t *testing.T, outcome, scenario string) {
+	step := proto.ImportStepWriteAndIngest
+	switch scenario {
+	case "post-process":
+		step = proto.ImportStepPostProcess
+	case "collect-conflicts":
+		step = proto.ImportStepCollectConflicts
+	}
+	testImportStepDrain(t, outcome, scenario, step)
+}
+
+func testImportStepDrain(t *testing.T, outcome, scenario string, step proto.Step) {
 	if kerneltype.IsClassic() {
 		t.Skip("NextGen import recovery")
 	}
@@ -1122,18 +1177,15 @@ func testImportWriterDrain(t *testing.T, outcome, scenario string) {
 	require.NoError(t, err)
 	task, err := mgr.GetTaskByID(ctx, taskID)
 	require.NoError(t, err)
-	step := proto.ImportStepWriteAndIngest
-	switch scenario {
-	case "post-process":
-		step = proto.ImportStepPostProcess
-	case "collect-conflicts":
-		step = proto.ImportStepCollectConflicts
+	pending := []*proto.Subtask{proto.NewSubtask(step, taskID, task.Type, "writer", 1, []byte("{}"), 1)}
+	sibling := scenario == "sibling" || scenario == "missed reversion"
+	if sibling {
+		pending = append(pending, proto.NewSubtask(step, taskID, task.Type, "peer", 1, []byte("{}"), 2))
 	}
-	sub := proto.NewSubtask(step, taskID, task.Type, "writer", 1, []byte("{}"), 1)
-	require.NoError(t, mgr.SwitchTaskStep(ctx, task, proto.TaskStateRunning, step, []*proto.Subtask{sub}))
+	require.NoError(t, mgr.SwitchTaskStep(ctx, task, proto.TaskStateRunning, step, pending))
 	subs, err := mgr.GetActiveSubtasks(ctx, taskID)
 	require.NoError(t, err)
-	require.Len(t, subs, 1)
+	require.Len(t, subs, len(pending))
 	testutil.ReduceCheckInterval(t)
 	if scenario == "paused" {
 		_, err := mgr.PauseTask(ctx, task.Key)
@@ -1147,7 +1199,7 @@ func testImportWriterDrain(t *testing.T, outcome, scenario string) {
 		return
 	}
 	if scenario == "retry cancel" || scenario == "retry cleanup" || scenario == "live failed" {
-		pool := &waiterPool{SessionPool: dom.SysSessionPool()}
+		pool := &waiterPool{DestroyableSessionPool: dom.SysSessionPool()}
 		// Change the row between the base and full reads. A subsequent poll
 		// must return the new repair error while the table is still suspended.
 		state := proto.TaskStateFailed
@@ -1180,7 +1232,7 @@ func testImportWriterDrain(t *testing.T, outcome, scenario string) {
 		return
 	}
 	orphan := step != proto.ImportStepWriteAndIngest
-	if orphan || scenario == "persistent" || scenario == "unverified" || scenario == "delayed" {
+	if (orphan && outcome == "") || scenario == "persistent" || scenario == "unverified" || scenario == "delayed" {
 		if orphan || scenario == "unverified" {
 			require.NoError(t, mgr.StartSubtask(ctx, subs[0].ID, "writer"))
 		}
@@ -1272,7 +1324,28 @@ func testImportWriterDrain(t *testing.T, outcome, scenario string) {
 		ctrl := gomock.NewController(t)
 		started, stopping, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
 		unblock := sync.OnceFunc(func() { close(release) })
+		poll := &delayedImportPoll{TaskManager: mgr}
+		var posts atomic.Int32
+		var ingest func(context.Context) error
+		writerCtx := make(chan context.Context, 1)
+		var peerToken string
+		var peerID int64
+		if sibling {
+			ingest = testIngestRequest(t, func(w http.ResponseWriter, _ *http.Request) {
+				posts.Add(1)
+				w.WriteHeader(http.StatusOK)
+			})
+			for _, st := range subs {
+				if st.ExecID == "peer" {
+					peerID = st.ID
+					peerToken, err = storage.ClaimImportWriter(ctx, mgr, st)
+					require.NoError(t, err)
+				}
+			}
+			require.NotEmpty(t, peerToken)
+		}
 		run := func(ctx context.Context, _ *proto.Subtask) error {
+			writerCtx <- ctx
 			close(started)
 			<-ctx.Done()
 			close(stopping)
@@ -1293,7 +1366,7 @@ func testImportWriterDrain(t *testing.T, outcome, scenario string) {
 			exec.Extension = ext
 			return exec
 		})
-		workers, err := taskexecutor.NewManager(ctx, store, "writer", mgr, proto.NodeResourceForTest)
+		workers, err := taskexecutor.NewManager(ctx, store, "writer", poll, proto.NodeResourceForTest)
 		require.NoError(t, err)
 		require.NoError(t, workers.Start())
 		defer workers.Stop()
@@ -1306,6 +1379,14 @@ func testImportWriterDrain(t *testing.T, outcome, scenario string) {
 			}
 		}
 		wait(started)
+		delayed := scenario == "same address" || sibling
+		if delayed {
+			poll.hold.Store(true)
+			require.Eventually(t, func() bool { return poll.skipped.Load() > 0 }, 5*time.Second, 10*time.Millisecond)
+		}
+		if sibling {
+			require.NoError(t, storage.ReleaseImportWriter(ctx, mgr, peerID, peerToken, true))
+		}
 		if outcome == "failed" {
 			require.NoError(t, mgr.FailTask(ctx, taskID, proto.TaskStateRunning, errors.New("scheduler failed")))
 			failed, err := mgr.GetTaskByID(ctx, taskID)
@@ -1316,22 +1397,103 @@ func testImportWriterDrain(t *testing.T, outcome, scenario string) {
 		}
 		task, err = mgr.GetTaskByID(ctx, taskID)
 		require.NoError(t, err)
-		scheduleCtx, cancel := context.WithCancel(ctx)
-		sch := importinto.NewImportScheduler(scheduleCtx, task, scheduler.NewParamForTest(mgr, dom))
-		require.NoError(t, sch.Init())
+		if scenario == "same address" {
+			require.NoError(t, mgr.DeleteDeadNodes(ctx, []string{"writer"}))
+			require.NoError(t, mgr.InitMeta(ctx, "writer", handle.GetTargetScope()))
+			replacement, err := taskexecutor.NewManager(ctx, store, "writer", mgr, proto.NodeResourceForTest)
+			require.NoError(t, err)
+			require.NoError(t, replacement.Start())
+			defer replacement.Stop()
+		}
+		var attempts atomic.Int32
 		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			sch.ScheduleTask()
-		}()
-		defer func() {
-			cancel()
-			<-done
-			sch.Close()
-		}()
+		if scenario == "init failure" {
+			scheduler.RegisterSchedulerFactory(proto.ImportInto, func(context.Context, *proto.Task, scheduler.Param) scheduler.Scheduler {
+				return failingImportScheduler{attempts: &attempts}
+			})
+			defer scheduler.RegisterSchedulerFactory(proto.ImportInto, importinto.NewImportScheduler)
+			owner := scheduler.NewManager(ctx, store, mgr, "writer", proto.NodeResourceForTest)
+			owner.Start()
+			defer owner.Stop()
+		} else {
+			scheduleCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			sch := importinto.NewImportScheduler(scheduleCtx, task, scheduler.NewParamForTest(mgr, dom))
+			require.NoError(t, sch.Init())
+			go func() {
+				defer close(done)
+				sch.ScheduleTask()
+			}()
+			defer func() {
+				cancel()
+				<-done
+				sch.Close()
+			}()
+		}
+		waitCtx, stop := context.WithTimeout(ctx, 10*time.Second)
+		defer stop()
+		waited := make(chan error, 1)
+		go func() { waited <- handle.WaitTaskDoneByKey(waitCtx, task.Key) }()
+		checkHeld := func() {
+			select {
+			case result := <-waited:
+				t.Fatalf("waiter returned before original attempt exited: %v", result)
+			case <-time.After(500 * time.Millisecond):
+			}
+			live, err := mgr.GetTaskByID(ctx, taskID)
+			require.NoError(t, err)
+			require.Equal(t, proto.TaskStateReverting, live.State)
+			require.Equal(t, model.TableModeImport, current().Mode)
+			require.Nil(t, current().TiFlashReplica)
+			require.Equal(t, jobID, current().SuspendedTiFlashReplica.JobID)
+			job, err := importer.GetJob(ctx, conn, jobID, "root", true)
+			require.NoError(t, err)
+			require.Equal(t, importer.JobStatusRunning, job.Status)
+		}
+		if delayed {
+			checkHeld()
+			if scenario == "missed reversion" {
+				// Simulate the peer being unreachable for an entire heartbeat
+				// timeout. Its original manager only polls again after repair.
+				_, err := mgr.ExecuteSQLWithNewSession(ctx, `update mysql.tidb_background_subtask
+					set state_update_time=0 where task_key=%? and exec_id='writer'`, storage.TaskIDToKey(taskID))
+				require.NoError(t, err)
+				require.ErrorContains(t, <-waited, "unconfirmed")
+				wait(done)
+				parked, err := mgr.GetTaskByID(ctx, taskID)
+				require.NoError(t, err)
+				require.Equal(t, proto.TaskStateAwaitingResolution, parked.State)
+			}
+			if scenario == "sibling" {
+				// Even before its next discovery poll, this writer must refuse
+				// a new submission once cancellation has reached SYSTEM.
+				require.ErrorIs(t, ingest(ingestcli.WithIngestDrain(<-writerCtx)), context.Canceled)
+				require.Zero(t, posts.Load())
+			}
+			poll.hold.Store(false)
+		}
 		wait(stopping)
+		if sibling {
+			if scenario == "sibling" {
+				checkHeld()
+				unblock()
+				require.ErrorContains(t, <-waited, peerToken)
+				wait(done)
+				left, err := mgr.GetActiveSubtasks(ctx, taskID)
+				require.NoError(t, err)
+				require.Len(t, left, 1)
+				require.Equal(t, peerID, left[0].ID)
+			}
+			held, err := mgr.GetSubtaskCheckpoint(ctx, peerID)
+			require.NoError(t, err)
+			require.Equal(t, "unconfirmed:"+peerToken, held)
+			require.Equal(t, model.TableModeImport, current().Mode)
+			require.NotNil(t, current().SuspendedTiFlashReplica)
+			return
+		}
 		if httpCase && scenario != "HTTP success" {
 			wait(done)
+			require.ErrorContains(t, <-waited, "unconfirmed")
 			task, err = mgr.GetTaskByID(ctx, taskID)
 			require.NoError(t, err)
 			require.Equal(t, proto.TaskStateAwaitingResolution, task.State)
@@ -1344,7 +1506,7 @@ func testImportWriterDrain(t *testing.T, outcome, scenario string) {
 			require.Equal(t, importer.JobStatusRunning, job.Status)
 			return
 		}
-		if !httpCase && scenario != "local" {
+		if scenario == "stale step" || scenario == "lost registration" {
 			if scenario == "lost registration" {
 				require.NoError(t, mgr.DeleteDeadNodes(ctx, []string{"writer"}))
 			}
@@ -1360,24 +1522,25 @@ func testImportWriterDrain(t *testing.T, outcome, scenario string) {
 			defer idle.Stop()
 		}
 		// Keep RunSubtask blocked across multiple scheduler and executor ticks.
-		require.Never(t, func() bool { return sch.GetTask().State != proto.TaskStateReverting },
-			500*time.Millisecond, 20*time.Millisecond)
+		checkHeld()
 		active, err := mgr.GetActiveSubtasks(ctx, taskID)
 		require.NoError(t, err)
 		require.Len(t, active, 1)
 		require.Equal(t, proto.SubtaskStateRunning, active[0].State)
-		require.Equal(t, model.TableModeImport, current().Mode)
-		require.Nil(t, current().TiFlashReplica)
-		job, err := importer.GetJob(ctx, conn, jobID, "root", true)
-		require.NoError(t, err)
-		require.Equal(t, importer.JobStatusRunning, job.Status)
-		require.NotNil(t, current().SuspendedTiFlashReplica)
 		unblock()
-		wait(done)
-		require.Equal(t, proto.TaskStateReverted, sch.GetTask().State)
+		require.NoError(t, <-waited)
+		if scenario == "init failure" {
+			require.GreaterOrEqual(t, attempts.Load(), int32(2))
+		} else {
+			wait(done)
+		}
+		finished, err := mgr.GetTaskByIDWithHistory(ctx, taskID)
+		require.NoError(t, err)
+		require.Equal(t, proto.TaskStateReverted, finished.State)
 		require.Equal(t, model.TableModeNormal, current().Mode)
 		require.NotNil(t, current().TiFlashReplica)
-		job, err = importer.GetJob(ctx, conn, jobID, "root", true)
+		require.Nil(t, current().SuspendedTiFlashReplica)
+		job, err := importer.GetJob(ctx, conn, jobID, "root", true)
 		require.NoError(t, err)
 		require.Equal(t, importer.JobStepImporting, job.Step)
 		require.Equal(t, outcome, job.Status)
@@ -1604,6 +1767,99 @@ func testImportReplicaLifecycle(t *testing.T, outcome string) {
 	require.Nil(t, tableInfo().SuspendedTiFlashReplica)
 	require.Equal(t, model.TableModeNormal, tableInfo().Mode)
 	require.Equal(t, &model.TiFlashReplicaInfo{Count: 2, LocationLabels: []string{"zone", "rack"}}, tableInfo().TiFlashReplica)
+}
+
+func TestImportReplicaQueuedSuspend(t *testing.T) {
+	if kerneltype.IsClassic() {
+		t.Skip("NextGen replica suspension")
+	}
+	t.Cleanup(config.RestoreFunc())
+	config.UpdateGlobal(func(c *config.Config) { c.CSE.ColumnarStoreType = "columnar" })
+	for _, scenario := range []string{"intact", "missing URI", "wrong store"} {
+		t.Run(scenario, func(t *testing.T) {
+			store, dom := testkit.CreateMockStoreAndDomain(t)
+			tk := testkit.NewTestKit(t, store)
+			ctx := util.WithInternalSourceType(t.Context(), "taskManager")
+			db, ok := dom.InfoSchema().SchemaByName(ast.NewCIStr("test"))
+			require.True(t, ok)
+			tk.MustExec("create table test.t(a int)")
+			tk.MustExec("alter table test.t set tiflash replica 1")
+			current := func() *model.TableInfo {
+				tbl, err := dom.InfoSchema().TableByName(ctx, db.Name, ast.NewCIStr("t"))
+				require.NoError(t, err)
+				return tbl.Meta()
+			}
+			conn := tk.Session().GetSQLExecutor()
+			jobID, err := importer.CreateJob(ctx, conn, "test", "t", current().ID, "root", "", &importer.ImportParameters{}, 123)
+			require.NoError(t, err)
+			require.NoError(t, importer.StartJob(ctx, conn, jobID, importer.JobStepGlobalSorting))
+			target := model.AlterTableModeTarget{SchemaID: db.ID, SchemaName: db.Name, TableID: current().ID,
+				TableName: current().Name, TargetMode: model.TableModeImport, ImportJobID: jobID}
+			atOwner, resume := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(resume) })
+			defer release()
+			hold := sync.OnceFunc(func() { close(atOwner); <-resume })
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+				if job.Type == model.ActionAlterTableMode {
+					hold()
+				}
+			})
+			suspended := make(chan error, 1)
+			go func() { suspended <- dom.AlterTableMode(ctx, target) }()
+			select {
+			case <-atOwner:
+			case <-time.After(5 * time.Second):
+				t.Fatal("suspension did not reach DDL owner")
+			}
+			require.Nil(t, current().SuspendedTiFlashReplica)
+			plan := importer.Plan{DBID: db.ID, DBName: "test", TableInfo: current(), CloudStorageURI: "file://" + t.TempDir(),
+				ColumnarStoreType: "columnar", DisableTiKVImportMode: true}
+			switch scenario {
+			case "missing URI":
+				plan.CloudStorageURI = ""
+			case "wrong store":
+				plan.ColumnarStoreType = "tiflash"
+			}
+			meta, err := json.Marshal(taskinfo.TaskMeta{JobID: jobID, Plan: plan})
+			require.NoError(t, err)
+			task := &proto.Task{TaskBase: proto.TaskBase{ID: jobID, Type: proto.ImportInto, Keyspace: store.GetKeyspace(),
+				Key: taskkey.ForJob(jobID), Step: proto.ImportStepMergeSort, State: proto.TaskStateReverting},
+				Meta: meta, Error: errors.New(storage.TaskCancelMessage)}
+			// The first session reads the durable job. Hold the second, which
+			// finalizes cancellation, until the queued suspension has committed.
+			atUpdate, update := make(chan struct{}), make(chan struct{})
+			finish := sync.OnceFunc(func() { close(update) })
+			defer finish()
+			pool := &waiterPool{DestroyableSessionPool: dom.SysSessionPool(), transition: func() { close(atUpdate); <-update }}
+			runtime := sqlsvrapimock.NewMockRuntime(gomock.NewController(t))
+			runtime.EXPECT().Store().Return(store).AnyTimes()
+			runtime.EXPECT().SysSessionPool().Return(pool).AnyTimes()
+			runtime.EXPECT().AlterTableMode(gomock.Any(), gomock.Any()).DoAndReturn(dom.AlterTableMode).AnyTimes()
+			sch := importinto.NewImportSchedulerForTest(proto.ImportStepEncodeAndSort, task,
+				scheduler.NewParamForTest(storage.NewTaskManager(pool), runtime))
+			result := make(chan error, 1)
+			go func() { result <- sch.OnDone(ctx, nil, task) }()
+			require.Eventually(t, func() bool {
+				select {
+				case <-atUpdate:
+					return true
+				default:
+					return len(tk.MustQuery("select job_id from mysql.tidb_ddl_job").Rows()) >= 2
+				}
+			}, 5*time.Second, 10*time.Millisecond)
+			release()
+			require.NoError(t, <-suspended)
+			finish()
+			require.NoError(t, <-result)
+			job, err := importer.GetJob(ctx, conn, jobID, "root", true)
+			require.NoError(t, err)
+			require.Equal(t, "cancelled", job.Status)
+			require.Equal(t, model.TableModeNormal, current().Mode)
+			require.Nil(t, current().SuspendedTiFlashReplica)
+			require.NotNil(t, current().TiFlashReplica)
+			require.ErrorContains(t, dom.AlterTableMode(ctx, target), "stale TiFlash suspension")
+		})
+	}
 }
 
 func TestImportReplicaCleanup(t *testing.T) {
