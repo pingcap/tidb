@@ -575,19 +575,18 @@ func (sch *importScheduler) OnNextSubtasksBatch(
 func (sch *importScheduler) OnDone(ctx context.Context, _ storage.TaskHandle, task *proto.Task) error {
 	logger := sch.GetLogger().With(zap.String("step", proto.Step2Str(task.Type, task.Step)))
 	logger.Info("task done", zap.Stringer("state", task.State), zap.Error(task.Error))
-	taskMeta := &taskinfo.TaskMeta{}
-	err := json.Unmarshal(task.Meta, taskMeta)
+	taskMeta, err := recoveryMeta(ctx, task)
 	if err != nil {
 		return errors.Trace(err)
 	}
+	if kerneltype.IsNextGen() && task.Type == proto.ImportInto {
+		target := storage.NewTaskManager(sch.TaskRuntime.SysSessionPool())
+		if err := validateRecoveryTarget(ctx, task, taskMeta, sch.TaskRuntime.Store(), target); err != nil {
+			return err
+		}
+	}
 	// DXF drains all running subtasks before OnDone, including on cancellation.
 	if task.State == proto.TaskStateReverting {
-		if managesImportReplica(taskMeta) {
-			target := storage.NewTaskManager(sch.TaskRuntime.SysSessionPool())
-			if err := validateRecoveryTarget(ctx, task, taskMeta, sch.TaskRuntime.Store(), target); err != nil {
-				return err
-			}
-		}
 		sch.switchTiKV2NormalMode(ctx, task, logger)
 		sch.unregisterTask(ctx, task)
 	}

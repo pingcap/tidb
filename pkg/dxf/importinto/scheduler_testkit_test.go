@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -28,6 +29,9 @@ import (
 	"github.com/fsouza/fake-gcs-server/fakestorage"
 	"github.com/ngaut/pools"
 	"github.com/pingcap/errors"
+	"github.com/pingcap/kvproto/pkg/errorpb"
+	"github.com/pingcap/kvproto/pkg/metapb"
+	"github.com/pingcap/tidb/br/pkg/restore/split"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl"
@@ -46,6 +50,7 @@ import (
 	"github.com/pingcap/tidb/pkg/dxf/importinto/taskkey"
 	"github.com/pingcap/tidb/pkg/executor/importer"
 	"github.com/pingcap/tidb/pkg/ingestor/globalsort"
+	"github.com/pingcap/tidb/pkg/ingestor/ingestcli"
 	"github.com/pingcap/tidb/pkg/ingestor/simplesst"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/lightning/importdef"
@@ -60,6 +65,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/util"
 	pdhttp "github.com/tikv/pd/client/http"
+	"github.com/tikv/pd/client/opt"
 	"go.uber.org/mock/gomock"
 )
 
@@ -872,6 +878,194 @@ func TestImportReplicaWriterDrain(t *testing.T) {
 	}
 }
 
+func TestImportReplicaRecoveryFaults(t *testing.T) {
+	for _, scenario := range []string{
+		"post-process", "collect-conflicts",
+		"other job", "missing table", "zero ID", "missing URI", "missing URI cleanup",
+		"retry cancel", "retry cleanup", "live failed", "paused",
+	} {
+		t.Run(scenario, func(t *testing.T) { testImportWriterDrain(t, "", scenario) })
+	}
+}
+
+func TestImportReplicaHTTPDrain(t *testing.T) {
+	for _, outcome := range []string{"cancelled", "failed"} {
+		for _, response := range []string{"success", "undetermined", "not leader", "502", "504", "truncated", "truncated 200"} {
+			t.Run(outcome+"/"+response, func(t *testing.T) { testImportWriterDrain(t, outcome, "HTTP "+response) })
+		}
+	}
+}
+
+type ingestStore struct {
+	split.SplitClient
+	addr string
+}
+
+func (s ingestStore) GetStore(context.Context, uint64, ...opt.GetStoreOption) (*metapb.Store, error) {
+	return &metapb.Store{StatusAddress: s.addr}, nil
+}
+
+// Simulate a gateway that can lose the outcome while its upstream is blocked.
+func blockedIngest(t *testing.T, response string, started, stopping chan struct{}, release <-chan struct{}) func(context.Context, *proto.Subtask) error {
+	reply := make(chan struct{})
+	backendDone := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/write_sst" {
+			fmt.Fprint(w, `{"sst_meta":{"id":123}}`)
+			return
+		}
+		go func() {
+			close(started)
+			<-release
+			close(backendDone)
+		}()
+		<-reply
+		var pb errorpb.Error
+		switch response {
+		case "HTTP success":
+			<-backendDone
+			w.WriteHeader(http.StatusOK)
+			return
+		case "HTTP 502":
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		case "HTTP 504":
+			w.WriteHeader(http.StatusGatewayTimeout)
+			return
+		case "HTTP truncated":
+			w.Header().Set("Content-Length", "100")
+		case "HTTP truncated 200":
+			w.Header().Set("Content-Length", "100")
+			w.WriteHeader(http.StatusOK)
+			return
+		case "HTTP not leader":
+			pb.NotLeader = &errorpb.NotLeader{}
+			pb.Message = "ingest_files channel error"
+		case "HTTP undetermined":
+			pb.UndeterminedResult = &errorpb.UndeterminedResult{}
+		}
+		data, err := pb.Marshal()
+		assert.NoError(t, err)
+		w.WriteHeader(http.StatusInternalServerError)
+		w.Write(data)
+	}))
+	t.Cleanup(server.Close)
+	client := ingestcli.NewClient(server.URL, 1, false, server.Client(), ingestStore{addr: server.Listener.Addr().String()})
+	writer, err := client.WriteClient(t.Context(), 1)
+	require.NoError(t, err)
+	defer writer.Close()
+	written, err := writer.Recv()
+	require.NoError(t, err)
+	return func(ctx context.Context, _ *proto.Subtask) error {
+		ctx = ingestcli.WithIngestDrain(ctx)
+		go func() {
+			<-ctx.Done()
+			close(stopping)
+			close(reply)
+		}()
+		err := client.Ingest(ctx, &ingestcli.IngestRequest{
+			Region:    &split.RegionInfo{Region: &metapb.Region{Id: 1, RegionEpoch: &metapb.RegionEpoch{Version: 1}}},
+			WriteResp: written,
+		})
+		if ingestcli.HasUnconfirmedIngest(ctx) {
+			return storage.ErrIngestUnconfirmed
+		}
+		return err
+	}
+}
+
+type waiterPool struct {
+	tidbutil.SessionPool
+	reads      int
+	transition func()
+	park       func()
+}
+
+func (p *waiterPool) Get() (pools.Resource, error) {
+	p.reads++
+	if p.reads == 2 {
+		p.transition()
+	}
+	if p.reads == 3 {
+		p.park()
+	}
+	return p.SessionPool.Get()
+}
+
+// Inject inconsistent persisted metadata. The other job holds a real running
+// attempt while the original scheduler tries to finalize cancellation.
+func testInvalidImportBinding(ctx context.Context, t *testing.T, mgr *storage.TaskManager, tk *testkit.TestKit, task *proto.Task, scenario string) {
+	dom := domain.GetDomain(tk.Session())
+	taskID := task.ID
+	require.NoError(t, mgr.RevertTask(ctx, taskID, proto.TaskStateRunning, errors.New(storage.TaskCancelMessage)))
+	var damaged taskinfo.TaskMeta
+	require.NoError(t, json.Unmarshal(task.Meta, &damaged))
+	switch scenario {
+	case "other job":
+		dbName := ast.NewCIStr(damaged.Plan.DBName)
+		conn := tk.Session().GetSQLExecutor()
+		step := proto.ImportStepWriteAndIngest
+		tk.MustExec("create table other(a int)")
+		tk.MustExec("alter table other set tiflash replica 1")
+		other, err := dom.InfoSchema().TableByName(ctx, dbName, ast.NewCIStr("other"))
+		require.NoError(t, err)
+		otherID, err := importer.CreateJob(ctx, conn, "test", "other", other.Meta().ID, "root", "", &importer.ImportParameters{}, 123)
+		require.NoError(t, err)
+		require.NoError(t, importer.StartJob(ctx, conn, otherID, importer.JobStepImporting))
+		damaged.JobID, damaged.Plan.TableInfo = otherID, other.Meta()
+		require.NoError(t, dom.AlterTableMode(ctx, model.AlterTableModeTarget{
+			SchemaID: damaged.Plan.DBID, SchemaName: dbName, TableID: other.Meta().ID, TableName: other.Meta().Name,
+			TargetMode: model.TableModeImport, ImportJobID: otherID,
+		}))
+		otherMeta, err := json.Marshal(damaged)
+		require.NoError(t, err)
+		otherTaskID, err := mgr.CreateTask(ctx, taskkey.ForJob(otherID), task.Type, task.Keyspace, 1, "", 1, proto.ExtraParams{}, otherMeta)
+		require.NoError(t, err)
+		otherTask, err := mgr.GetTaskByID(ctx, otherTaskID)
+		require.NoError(t, err)
+		writer := proto.NewSubtask(step, otherTaskID, task.Type, "writer", 1, proto.EmptyMeta, 1)
+		require.NoError(t, mgr.SwitchTaskStep(ctx, otherTask, proto.TaskStateRunning, step, []*proto.Subtask{writer}))
+		rows, err := mgr.GetActiveSubtasks(ctx, otherTaskID)
+		require.NoError(t, err)
+		require.Len(t, rows, 1)
+		token, err := storage.ClaimImportWriter(ctx, mgr, rows[0])
+		require.NoError(t, err)
+		defer func() {
+			got, err := mgr.GetSubtaskCheckpoint(ctx, rows[0].ID)
+			require.NoError(t, err)
+			require.Equal(t, token, got)
+			other, err := dom.InfoSchema().TableByName(ctx, dbName, ast.NewCIStr("other"))
+			require.NoError(t, err)
+			require.Equal(t, model.TableModeImport, other.Meta().Mode)
+			require.Equal(t, otherID, other.Meta().SuspendedTiFlashReplica.JobID)
+			job, err := importer.GetJob(ctx, conn, otherID, "root", true)
+			require.NoError(t, err)
+			require.Equal(t, importer.JobStatusRunning, job.Status)
+		}()
+	case "missing table":
+		damaged.Plan.TableInfo = nil
+	case "zero ID":
+		damaged.Plan.TableInfo.ID = 0
+	case "missing URI", "missing URI cleanup":
+		damaged.Plan.CloudStorageURI = ""
+	}
+	damagedMeta, err := json.Marshal(damaged)
+	require.NoError(t, err)
+	_, err = mgr.ExecuteSQLWithNewSession(ctx, "update mysql.tidb_global_task set meta=%? where id=%?", damagedMeta, taskID)
+	require.NoError(t, err)
+	task, err = mgr.GetTaskByID(ctx, taskID)
+	require.NoError(t, err)
+	if scenario == "missing URI cleanup" {
+		require.ErrorContains(t, (&importinto.ImportCleaner{}).RecoverImport(ctx, task), "incomplete plan")
+	} else {
+		sch := importinto.NewImportSchedulerForTest(proto.ImportStepEncodeAndSort, task, scheduler.NewParamForTest(mgr, dom))
+		require.Error(t, sch.OnDone(ctx, nil, task))
+	}
+	task, err = mgr.GetTaskByID(ctx, taskID)
+	require.NoError(t, err)
+	require.Equal(t, proto.TaskStateAwaitingResolution, task.State)
+}
+
 func testImportWriterDrain(t *testing.T, outcome, scenario string) {
 	if kerneltype.IsClassic() {
 		t.Skip("NextGen import recovery")
@@ -929,14 +1123,65 @@ func testImportWriterDrain(t *testing.T, outcome, scenario string) {
 	task, err := mgr.GetTaskByID(ctx, taskID)
 	require.NoError(t, err)
 	step := proto.ImportStepWriteAndIngest
+	switch scenario {
+	case "post-process":
+		step = proto.ImportStepPostProcess
+	case "collect-conflicts":
+		step = proto.ImportStepCollectConflicts
+	}
 	sub := proto.NewSubtask(step, taskID, task.Type, "writer", 1, []byte("{}"), 1)
 	require.NoError(t, mgr.SwitchTaskStep(ctx, task, proto.TaskStateRunning, step, []*proto.Subtask{sub}))
 	subs, err := mgr.GetActiveSubtasks(ctx, taskID)
 	require.NoError(t, err)
 	require.Len(t, subs, 1)
 	testutil.ReduceCheckInterval(t)
-	if scenario == "persistent" || scenario == "unverified" || scenario == "delayed" {
-		if scenario == "unverified" {
+	if scenario == "paused" {
+		_, err := mgr.PauseTask(ctx, task.Key)
+		require.NoError(t, err)
+		require.NoError(t, mgr.PausedTask(ctx, taskID))
+		waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		paused, err := handle.WaitTaskDoneOrPausedWithResult(waitCtx, taskID)
+		require.NoError(t, err)
+		require.Equal(t, proto.TaskStatePaused, paused.State)
+		return
+	}
+	if scenario == "retry cancel" || scenario == "retry cleanup" || scenario == "live failed" {
+		pool := &waiterPool{SessionPool: dom.SysSessionPool()}
+		// Change the row between the base and full reads. A subsequent poll
+		// must return the new repair error while the table is still suspended.
+		state := proto.TaskStateFailed
+		if scenario == "retry cancel" {
+			require.NoError(t, mgr.AwaitingResolveTask(ctx, taskID, proto.TaskStateRunning, errors.New("needs repair")))
+			pool.transition = func() {
+				require.NoError(t, mgr.CancelTask(ctx, taskID))
+				state = proto.TaskStateCancelling
+			}
+		} else {
+			require.NoError(t, mgr.FailTask(ctx, taskID, proto.TaskStateRunning, errors.New("failed")))
+			pool.transition = func() {
+				if scenario == "retry cleanup" {
+					require.NoError(t, mgr.RevertTask(ctx, taskID, proto.TaskStateFailed, errors.New("recovering")))
+					state = proto.TaskStateReverting
+				}
+			}
+		}
+		pool.park = func() {
+			require.NoError(t, mgr.AwaitingResolveTask(ctx, taskID, state, errors.New("verify executor")))
+		}
+		storage.SetTaskManager(storage.NewTaskManager(pool))
+		waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		result, err := handle.WaitTaskDoneOrPausedWithResult(waitCtx, taskID)
+		require.ErrorContains(t, err, "verify executor")
+		require.Equal(t, proto.TaskStateAwaitingResolution, result.State)
+		require.Equal(t, model.TableModeImport, current().Mode)
+		require.NotNil(t, current().SuspendedTiFlashReplica)
+		return
+	}
+	orphan := step != proto.ImportStepWriteAndIngest
+	if orphan || scenario == "persistent" || scenario == "unverified" || scenario == "delayed" {
+		if orphan || scenario == "unverified" {
 			require.NoError(t, mgr.StartSubtask(ctx, subs[0].ID, "writer"))
 		}
 		execID := "writer"
@@ -979,12 +1224,20 @@ func testImportWriterDrain(t *testing.T, outcome, scenario string) {
 		defer cancel()
 		waited := make(chan error, 1)
 		go func() { waited <- handle.WaitTaskDoneByKey(waitCtx, taskkey.ForJob(jobID)) }()
-		if scenario == "unverified" {
+		if orphan || scenario == "unverified" {
 			require.ErrorContains(t, <-waited, "writer")
 			task, err = mgr.GetTaskByID(ctx, taskID)
 			require.NoError(t, err)
 			require.Equal(t, proto.TaskStateAwaitingResolution, task.State)
 			require.ErrorContains(t, task.Error, "writer")
+			if orphan {
+				require.ErrorContains(t, task.Error, proto.Step2Str(task.Type, step))
+				require.GreaterOrEqual(t, attempts.Load(), int32(2))
+				require.Equal(t, model.TableModeImport, current().Mode)
+				job, err := importer.GetJob(ctx, conn, jobID, "root", true)
+				require.NoError(t, err)
+				require.Equal(t, importer.JobStatusRunning, job.Status)
+			}
 			require.NotNil(t, current().SuspendedTiFlashReplica)
 			return
 		}
@@ -1019,14 +1272,19 @@ func testImportWriterDrain(t *testing.T, outcome, scenario string) {
 		ctrl := gomock.NewController(t)
 		started, stopping, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
 		unblock := sync.OnceFunc(func() { close(release) })
+		run := func(ctx context.Context, _ *proto.Subtask) error {
+			close(started)
+			<-ctx.Done()
+			close(stopping)
+			<-release
+			return ctx.Err()
+		}
+		httpCase := strings.HasPrefix(scenario, "HTTP ")
+		if httpCase {
+			run = blockedIngest(t, scenario, started, stopping, release)
+		}
 		ext := testutil.GetCommonTaskExecutorExt(ctrl, func(task *proto.Task) (execute.StepExecutor, error) {
-			return testutil.GetCommonStepExecutor(ctrl, task.Step, func(ctx context.Context, _ *proto.Subtask) error {
-				close(started)
-				<-ctx.Done()
-				close(stopping)
-				<-release
-				return ctx.Err()
-			}), nil
+			return testutil.GetCommonStepExecutor(ctrl, task.Step, run), nil
 		})
 		original := taskexecutor.GetTaskExecutorFactory(proto.ImportInto)
 		defer taskexecutor.RegisterTaskType(proto.ImportInto, original)
@@ -1072,7 +1330,21 @@ func testImportWriterDrain(t *testing.T, outcome, scenario string) {
 			sch.Close()
 		}()
 		wait(stopping)
-		if scenario != "local" {
+		if httpCase && scenario != "HTTP success" {
+			wait(done)
+			task, err = mgr.GetTaskByID(ctx, taskID)
+			require.NoError(t, err)
+			require.Equal(t, proto.TaskStateAwaitingResolution, task.State)
+			require.ErrorContains(t, task.Error, "unconfirmed:writer/")
+			require.Equal(t, model.TableModeImport, current().Mode)
+			require.Nil(t, current().TiFlashReplica)
+			require.Equal(t, jobID, current().SuspendedTiFlashReplica.JobID)
+			job, err := importer.GetJob(ctx, conn, jobID, "root", true)
+			require.NoError(t, err)
+			require.Equal(t, importer.JobStatusRunning, job.Status)
+			return
+		}
+		if !httpCase && scenario != "local" {
 			if scenario == "lost registration" {
 				require.NoError(t, mgr.DeleteDeadNodes(ctx, []string{"writer"}))
 			}
@@ -1114,6 +1386,15 @@ func testImportWriterDrain(t *testing.T, outcome, scenario string) {
 	initErr := errors.New("replacement scheduler failed")
 	cleaner := &importinto.ImportCleaner{}
 	require.NoError(t, mgr.CancelSubtask(ctx, "writer", taskID))
+	switch scenario {
+	case "other job", "missing table", "zero ID", "missing URI", "missing URI cleanup":
+		testInvalidImportBinding(ctx, t, mgr, tk, task, scenario)
+		require.Equal(t, jobID, current().SuspendedTiFlashReplica.JobID)
+		job, err := importer.GetJob(ctx, conn, jobID, "root", true)
+		require.NoError(t, err)
+		require.Equal(t, importer.JobStatusRunning, job.Status)
+		return
+	}
 	if scenario == "wrong table" || scenario == "wrong schema" {
 		require.NoError(t, mgr.FailTask(ctx, taskID, proto.TaskStateRunning, initErr))
 		task, err = mgr.GetTaskByID(ctx, taskID)
@@ -1198,6 +1479,8 @@ func testImportReplicaLifecycle(t *testing.T, outcome string) {
 		TaskBase: proto.TaskBase{
 			ID:            1,
 			Type:          proto.ImportInto,
+			Key:           taskkey.ForJobInKeyspace(store.GetKeyspace(), jobID),
+			Keyspace:      store.GetKeyspace(),
 			Step:          proto.ImportStepMergeSort,
 			State:         proto.TaskStateRunning,
 			RequiredSlots: 1,
@@ -1386,6 +1669,7 @@ func TestImportReplicaCleanup(t *testing.T) {
 			}})
 			require.NoError(t, err)
 			task := &proto.Task{TaskBase: proto.TaskBase{ID: cancelID, Keyspace: store.GetKeyspace(), Type: proto.ImportInto,
+				Key:   taskkey.ForJobInKeyspace(store.GetKeyspace(), cancelID),
 				State: proto.TaskStateReverting, Step: proto.StepInit}, Meta: meta, Error: errors.New(storage.TaskCancelMessage)}
 			sch := importinto.NewImportSchedulerForTest(proto.ImportStepEncodeAndSort, task, scheduler.NewParamForTest(mgr, dom))
 			switch scenario {

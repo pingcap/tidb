@@ -196,11 +196,11 @@ func awaitImportRepair(ctx context.Context, task *proto.Task, cause error) error
 func recoveryMeta(ctx context.Context, task *proto.Task) (*taskinfo.TaskMeta, error) {
 	m := &taskinfo.TaskMeta{}
 	err := json.Unmarshal(task.Meta, m)
-	if kerneltype.IsNextGen() && (task.State == proto.TaskStateFailed || task.State == proto.TaskStateReverting) {
+	if kerneltype.IsNextGen() && task.Type == proto.ImportInto && task.State != proto.TaskStateSucceed && task.State != proto.TaskStateReverted {
 		if err != nil {
 			return nil, awaitImportRepair(ctx, task, errors.Annotate(err, "invalid import recovery metadata"))
 		}
-		if task.Key != "" && task.Key != taskkey.ForJobInKeyspace(task.Keyspace, m.JobID) {
+		if m.JobID <= 0 || task.Key != taskkey.ForJobInKeyspace(task.Keyspace, m.JobID) {
 			return nil, awaitImportRepair(ctx, task, errors.New("import recovery job or keyspace mismatch"))
 		}
 	}
@@ -233,12 +233,12 @@ func validateRecoveryTarget(ctx context.Context, task *proto.Task, m *taskinfo.T
 		return err
 	}
 	plan := &m.Plan
-	if plan.TableInfo == nil || plan.TableInfo.ID != job.TableID || !strings.EqualFold(plan.DBName, job.TableSchema) {
+	if plan.TableInfo == nil || plan.TableInfo.ID <= 0 || plan.TableInfo.ID != job.TableID || !strings.EqualFold(plan.DBName, job.TableSchema) {
 		return awaitImportRepair(ctx, task, errors.Errorf("import recovery target mismatch for job %d, expected table ID %d", job.ID, job.TableID))
 	}
 	// The durable job stores the schema name only. In the missing-ID case,
 	// distinguish a dropped database from a plan pointing at the wrong ID.
-	var mismatch bool
+	var mismatch, missedSuspension bool
 	ctx = kv.WithInternalSourceType(ctx, kv.InternalDistTask)
 	err = kv.RunInNewTxn(ctx, store, false, func(_ context.Context, txn kv.Transaction) error {
 		reader := meta.NewReader(txn)
@@ -248,6 +248,15 @@ func validateRecoveryTarget(ctx context.Context, task *proto.Task, m *taskinfo.T
 		}
 		if db != nil {
 			mismatch = !strings.EqualFold(job.TableSchema, db.Name.O)
+			// A damaged URI or store type can make a global-sort plan look
+			// local. Consult the durable marker before skipping restoration.
+			if !mismatch && !managesImportReplica(m) {
+				table, err := reader.GetTable(db.ID, job.TableID)
+				if err != nil {
+					return err
+				}
+				missedSuspension = table != nil && table.SuspendedTiFlashReplica != nil && table.SuspendedTiFlashReplica.JobID == job.ID
+			}
 			return nil
 		}
 		dbs, err := reader.ListDatabases()
@@ -268,6 +277,9 @@ func validateRecoveryTarget(ctx context.Context, task *proto.Task, m *taskinfo.T
 	}
 	if mismatch {
 		return awaitImportRepair(ctx, task, errors.Errorf("import recovery schema mismatch for job %d, schema ID %d", job.ID, plan.DBID))
+	}
+	if missedSuspension {
+		return awaitImportRepair(ctx, task, errors.Errorf("incomplete plan for suspended import job %d, table ID %d", job.ID, job.TableID))
 	}
 	return nil
 }

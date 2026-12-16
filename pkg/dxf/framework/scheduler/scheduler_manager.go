@@ -451,6 +451,11 @@ func (sm *Manager) handleImportInitFailure(task *proto.Task, initErr error) {
 			return
 		}
 		if len(active) != 0 {
+			if kerneltype.IsNextGen() {
+				if err := sm.checkImportExecutors(task, active); err != nil {
+					sm.logger.Warn("check import executors", zap.Int64("task-id", task.ID), zap.Error(err))
+				}
+			}
 			return
 		}
 		if kerneltype.IsNextGen() {
@@ -472,6 +477,29 @@ func (sm *Manager) handleImportInitFailure(task *proto.Task, initErr error) {
 	if err := sm.taskMgr.RevertTask(sm.ctx, task.ID, task.State, initErr); err != nil {
 		sm.logger.Warn("failed to revert import after scheduler init failure", zap.Int64("task-id", task.ID), zap.Error(err))
 	}
+}
+
+// A scheduler that failed Init never joins the balancer. A departed executor
+// cannot acknowledge cancellation of its running post-ingest work. Preserve
+// the row and files until its exit can be verified, including on address reuse.
+func (sm *Manager) checkImportExecutors(task *proto.Task, active []*proto.SubtaskBase) error {
+	nodes, err := sm.taskMgr.GetAllNodes(sm.ctx)
+	if err != nil {
+		return err
+	}
+	expired := !task.StateUpdateTime.IsZero() && time.Since(task.StateUpdateTime) > 2*time.Minute
+	for _, st := range active {
+		if st.State != proto.SubtaskStateRunning || storage.IsImportWriter(st) {
+			continue
+		}
+		if !expired && slices.ContainsFunc(nodes, func(n proto.ManagedNode) bool { return n.ID == st.ExecID }) {
+			continue
+		}
+		cause := errors.Errorf("verify exit of import subtask %d, step %s, executor %s before retrying cancellation",
+			st.ID, proto.Step2Str(st.Type, st.Step), st.ExecID)
+		return sm.taskMgr.AwaitingResolveTask(sm.ctx, task.ID, task.State, cause)
+	}
+	return nil
 }
 
 // Target acquisition and DDL can block. Keep this task out of the terminal

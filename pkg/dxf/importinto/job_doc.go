@@ -92,8 +92,10 @@ package importinto
 //     of those tables, and transfer from live to history is transactional, so
 //     the task remains visible to this lookup. It then polls by task ID until
 //     the DXF task succeeds or reverts. For older failed imports, C2 waits
-//     for history transfer after cleanup. An unresolved writer or conflicting
-//     target identity returns a repair error and leaves the table suspended.
+//     for history transfer after cleanup. Both the foreground statement and
+//     C2 recheck the full task in case recovery resumed between reads.
+//     An uncertain ingest, an unverified executor exit or conflicting target
+//     identity returns a repair error and retains the suspension and files.
 //
 //   C3
 //     If C1 does not find a task in the live or history table, CANCEL skips C2

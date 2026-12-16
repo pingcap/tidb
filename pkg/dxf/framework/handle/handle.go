@@ -159,17 +159,11 @@ func WaitTaskDoneOrPaused(ctx context.Context, id int64) error {
 // this API returns error if task failed or cancelled.
 func WaitTaskDoneOrPausedWithResult(ctx context.Context, id int64) (*proto.Task, error) {
 	logger := logutil.Logger(ctx).With(zap.Int64("task-id", id))
-	_, err := WaitTask(ctx, id, func(t *proto.TaskBase) bool {
-		return t.IsDone() || t.State == proto.TaskStatePaused || importNeedsRepair(t)
-	})
-	if err != nil {
-		return nil, err
-	}
 	taskManager, err := storage.GetDXFSvcTaskMgr()
 	if err != nil {
 		return nil, err
 	}
-	found, err := taskManager.GetTaskByIDWithHistory(ctx, id)
+	found, err := waitTaskResult(ctx, taskManager, id, true)
 	if err != nil {
 		return nil, err
 	}
@@ -186,14 +180,40 @@ func WaitTaskDoneOrPausedWithResult(ctx context.Context, id int64) (*proto.Task,
 	case proto.TaskStatePaused:
 		logger.Info("task paused")
 		return found, nil
-	case proto.TaskStateFailed, proto.TaskStateAwaitingResolution:
-		return found, errors.Errorf("task stopped with state %s, err %v", found.State, found.Error)
 	}
-	return found, nil
+	return found, errors.Errorf("task stopped with state %s, err %v", found.State, found.Error)
 }
 
 func importNeedsRepair(task *proto.TaskBase) bool {
 	return kerneltype.IsNextGen() && task.Type == proto.ImportInto && task.State == proto.TaskStateAwaitingResolution
+}
+
+func waitTaskResult(ctx context.Context, mgr *storage.TaskManager, id int64, allowPaused bool) (*proto.Task, error) {
+	ready := func(t *proto.TaskBase) bool {
+		return t.IsDone() || (allowPaused && t.State == proto.TaskStatePaused) || importNeedsRepair(t)
+	}
+	for {
+		if _, err := WaitTask(ctx, id, ready); err != nil {
+			return nil, err
+		}
+		task, err := mgr.GetTaskByIDWithHistory(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		// Reissuing CANCEL or the failed-task cleaner can resume recovery
+		// between the inexpensive state poll and fetching the full result.
+		if !ready(&task.TaskBase) {
+			continue
+		}
+		if kerneltype.IsNextGen() && task.Type == proto.ImportInto && task.State == proto.TaskStateFailed {
+			// Older schedulers publish failed before cleanup. Only an archived
+			// failure is final.
+			if _, err := mgr.GetTaskBaseByID(ctx, id); !goerrors.Is(err, storage.ErrTaskNotFound) {
+				continue
+			}
+		}
+		return task, nil
+	}
 }
 
 // WaitTaskDoneByKey waits for a task done by task key.
@@ -206,20 +226,8 @@ func WaitTaskDoneByKey(ctx context.Context, taskKey string) error {
 	if err != nil {
 		return err
 	}
-	finished, err := WaitTask(ctx, task.ID, func(t *proto.TaskBase) bool {
-		if kerneltype.IsNextGen() && t.Type == proto.ImportInto && t.State == proto.TaskStateFailed {
-			// Older schedulers publish failed before the cleaner runs. Wait for
-			// archival, or for cleanup to move it back to recovery.
-			_, lookupErr := taskManager.GetTaskBaseByID(ctx, t.ID)
-			return goerrors.Is(lookupErr, storage.ErrTaskNotFound)
-		}
-		return t.IsDone() || importNeedsRepair(t)
-	})
-	if err != nil || !importNeedsRepair(finished) {
-		return err
-	}
-	current, err := taskManager.GetTaskByIDWithHistory(ctx, task.ID)
-	if err != nil {
+	current, err := waitTaskResult(ctx, taskManager, task.ID, false)
+	if err != nil || !importNeedsRepair(&current.TaskBase) {
 		return err
 	}
 	return errors.Errorf("import task %d requires repair before cancellation can finish: %v", task.ID, current.Error)
