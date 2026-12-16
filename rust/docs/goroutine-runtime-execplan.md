@@ -52,94 +52,17 @@ is `cargo build --release -p tidb-server` copied to `bench/bin/tidb-server-rust`
 
 ## Milestones (remaining)
 
-State (2026-12-13, after 9855b47ef4): workers wake by Go's wakep rule
-(Parking); the PD client's goroutines run on a Dedicated thread; the PD
-oracle dispatches on the caller. Interleaved A/B, 16 threads, tidb CPU
-us/query: update 265.6 (Go 226.6), insert 401 (Go 315), point select 95.0
-(Go 100.7), read_only 169.7 at 1.8k TPS (Go 133 at 2.5k TPS).
+Per-statement CPU, the KV client's CPU, allocations and batching moved to
+`statement-weight-execplan.md`. The blocking rule (code on a goroutine never
+blocks its OS thread) is in the Decision Log and gated by
+`scripts/go-blocking-audit.py`.
 
-Measured with ps user/sys and xctrace (see Findings), the remaining gap is
-user CPU, not wakes or syscalls (update: user 185 vs 131, sys 82 vs 101).
-
-1. Per-statement SQL-layer state (update: Rust SQL layer ~70 us/query of
-   self time vs Go ~21): statement observation begin+finish 19 us
-   (begin_process_plan_info drops the previous ProcessPlanInfo, 8 us, whose
-   plan-source closure captures a whole statement context; summary_stmt
-   3.8; log_slow_query 1.3), get_plan_from_plan_cache 17 us
-   (session_statement_context 11.5, bind 6 of which
-   get_latest_version_from_stats_table 1.7), the remaining 18 us of
-   execute_cached_prepared_dml_for around the update itself. Port each
-   against Go's per-statement work (Go builds far less per statement).
-2. KV client user CPU 30 us/query vs Go's ~14 (client-go + grpc + proto).
-3. Allocation and copying 37 us/query vs Go's ~20 (malloc + GC).
-4. Resource-group tagger: Go snapshots the plan digest into a tag builder
-   when the option is set (stmtctx GetResourceGroupTagger); the port locks
-   the session's plan cell on every RPC. Port Go's value semantics.
-5. read_only throughput (1.8k vs 2.5k TPS): latency, not CPU; profile the
-   range queries.
-6. Batching: Rust sends 1.51 TiKV batches per update query (avg batch
-   1.33) where Go sends 1.05 (avg 1.91): per-worker transports only batch
-   their own worker's goroutines.
-7. One blocking design (decided 2026-12-13, see Decision Log). Rule: code
-   on a goroutine never blocks its OS thread (a short critical section of a
-   lock nobody holds across a wait excepted). Steps:
-   a. DONE: `tidb_goruntime::chan` is Go's
-      hchan/selectgo (bounded, unbounded, rendezvous, `select!`,
-      `select_biased!`, after/tick/never/at); worker_pool's submit, spawn,
-      spawn_lane, map and TaskGroup wait through it; sort, top-N and the
-      join probe pipeline use it.
-   b. DONE (aaedb51ac3): every crate's channels and selects are chan
-      (89 crates; tidb-wt/scripts/chan-convert.py, then hand edits);
-      crossbeam-channel remains only under tidb-goruntime. chan gained
-      Sender::send_unless / send_unless_timeout (Go's cancellable send; a
-      select arm cannot reuse a moved send value) and same_channel.
-   c. DONE: thread::sleep -> proc::sleep, thread::scope ->
-      tidb_goruntime::thread::scope (joins park a goroutine), futures
-      block_on -> proc::block_on. scripts/go-blocking-audit.py counts each
-      kind in production code outside tidb-goruntime; the gate's --check
-      holds every count at 0. Not covered textually: std JoinHandle::join
-      and other OS waits (milestone d's watchdog catches them at runtime).
-   d. DONE: proc::sysmon (Go's), one thread every 10 ms: a poll still
-      running since its last look sets the worker's preempt flag
-      (preempt_point reads it; the resume path reads no clock, only bumps
-      schedtick); worker load is thread CPU over wall time (thread_info on
-      macOS, pthread_getcpuclockid on Linux); a poll still running, off
-      CPU, with a pending wake for >= 1 s is reported with the goroutine's
-      spawn location, and debug builds abort at 20 s.
-   e. DONE (run queue): each worker runs Go's schedule loop as its tokio
-      root future: G entries with an atomic state, a local run queue per
-      Priority class (High/Normal/Low; every 16th pick scans from Low), an
-      inject queue for wakes and spawns from other threads, 256 polls per
-      root poll; yield_now is Go's goschedImpl (a flag, no wake); chan waits
-      are gopark/goready (the waiter's waker is set before it is queued, no
-      lock). Goroutine state is owner-only (a remote wake swaps one flag);
-      Go's runnext; the root yields to tokio by time (100 us), and re-runs
-      through tokio's own waker (re-waking through Parking made tokio park
-      and unpark, ~13 us per turn: most of a yield's cost). Release, one
-      worker: yield 231 -> 21 ns (Go 35), unbuffered round trip 957 ->
-      136 ns (Go 140); bare corosensei switch pair 1.55 ns. A statement sets
-      its goroutine's class (Session::statement_goroutine_priority):
-      internal SQL Low, else its resource group's PRIORITY.
-   f. Executor workers become goroutines (Go's model) instead of exec-pool
-      and lane threads, removing the session <-> worker thread hops.
-      DONE for lanes (HashAgg fetch/partial/final, IndexLookUp table
-      workers): proc::go queues a goroutine unstarted on the caller's
-      worker, which runs it when idle; an idle worker takes one that waited
-      100 us (Go runqsteal), woken by the busy worker or sysmon. Needed the
-      per-worker stack cache first: a fresh 32 MB stack per goroutine (mmap,
-      mprotect, munmap) cost ~900 us per DISTINCT. read_only 159 -> 126
-      us/query, context switches 5.4 -> 2.7 (Go 136). DONE for client-go's
-      request goroutines in client-rust (tikv_client::go: GoSet for the
-      multi-region fan-outs, go_detached for the secondary commit and async
-      rollback; tidb-kv installs proc::go entered into the store runtime):
-      insert 413 -> 288 us/query (Go 332). They must be goroutines, not
-      tasks on a worker's runtime: entering the worker runtime instead hung
-      insert, because a secondary-commit task called
-      Session::publish_kv_context, whose goroutine-aware Mutex parks a
-      non-goroutine thread -- the worker the lock holder runs on. DONE for
-      the concurrent cop workers (spawn_cop_worker): read_only 126 -> 107
-      us/query. The stack cache evicts its oldest stack when full (a burst
-      of 1 MB client stacks left lanes mapping 32 MB ones).
+1. Resource-group tagger: Go snapshots the plan digest into a tag builder
+   when the option is set (stmtctx `GetResourceGroupTagger`); the port reads
+   the session's plan cell on every RPC (`SessionStatementTagger::plan_digest`).
+   Port Go's value semantics.
+2. read_only throughput at 16 threads (was 1.8k vs Go 2.5k TPS): latency,
+   not CPU; re-measure, then profile the range queries.
 
 ## Findings
 
