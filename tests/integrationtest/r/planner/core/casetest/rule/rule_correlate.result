@@ -9,7 +9,7 @@ create table batches (id int primary key, file_id int not null, key(file_id));
 create table entries (batch_id int not null, txn_type int not null, key(batch_id, txn_type));
 insert into files values (1,1), (2,1), (3,1), (4,2);
 insert into batches values (10,1), (20,2), (40,4);
-insert into entries values (10,1), (10,1), (20,2), (40,2);
+insert into entries values (10,0), (10,1), (10,1), (20,2), (40,2);
 create table t (id int primary key, g int not null, k int);
 create table s (id int primary key, g int not null, k int, key(k));
 insert into t values (1,1,1), (2,1,null), (3,2,3), (4,2,4);
@@ -622,6 +622,7 @@ id
 2
 3
 4
+insert into s values (3,2,null);
 set tidb_opt_enable_alternative_logical_plans = off;
 explain format = 'plan_tree'
 select id from t where id not in (select id from s where s.g = t.g);
@@ -634,7 +635,6 @@ HashJoin	root		anti semi join, left side:TableReader, equal:[eq(planner__core__c
 select id from t where id not in (select id from s where s.g = t.g);
 id
 2
-3
 4
 explain format = 'plan_tree'
 select id from t where id not in (select id from s where s.g = t.g order by id limit 1);
@@ -675,7 +675,6 @@ HashJoin	root		anti semi join, left side:TableReader, equal:[eq(planner__core__c
 select id from t where id not in (select id from s where s.g = t.g);
 id
 2
-3
 4
 explain format = 'plan_tree'
 select id from t where id not in (select id from s where s.g = t.g order by id limit 1);
@@ -724,6 +723,7 @@ id
 1
 3
 4
+delete from s where id = 3;
 set tidb_opt_enable_alternative_logical_plans = off;
 select id from t where id not in (select max(id) from s);
 id

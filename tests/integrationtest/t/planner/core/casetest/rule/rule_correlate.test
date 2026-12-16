@@ -12,7 +12,7 @@ create table batches (id int primary key, file_id int not null, key(file_id));
 create table entries (batch_id int not null, txn_type int not null, key(batch_id, txn_type));
 insert into files values (1,1), (2,1), (3,1), (4,2);
 insert into batches values (10,1), (20,2), (40,4);
-insert into entries values (10,1), (10,1), (20,2), (40,2);
+insert into entries values (10,0), (10,1), (10,1), (20,2), (40,2);
 
 create table t (id int primary key, g int not null, k int);
 create table s (id int primary key, g int not null, k int, key(k));
@@ -20,8 +20,8 @@ insert into t values (1,1,1), (2,1,null), (3,2,3), (4,2,4);
 insert into s values (1,1,1), (2,2,null);
 
 # TestNotInThreeTableJoin
-# File 1 matches twice, file 2 has a different transaction type and file 3 has no batch.
-# Only the state predicate excludes file 4. The inner Limit must follow the type filter.
+# Batch 10 starts with type 0 in index order. Apply the type filter before Limit 1 to find either match.
+# File 2 has only type 2, file 3 has no batch and only the state predicate excludes file 4.
 set tidb_opt_enable_alternative_logical_plans = off;
 explain format = 'plan_tree'
 select f.id from files f
@@ -331,7 +331,8 @@ select id from t where (id, g) not in (select id, g from s);
 select id from t where (id, g) not in (select id, g from s);
 
 # TestNotInCorrelatedAndLimited
-# Keep the original correlation on g. For uncorrelated subqueries, apply the limit before comparing keys.
+# Group 2 contains IDs 2 and 3. LIMIT 1 keeps only 2 in the subquery, so outer ID 3 survives.
+insert into s values (3,2,null);
 set tidb_opt_enable_alternative_logical_plans = off;
 explain format = 'plan_tree'
 select id from t where id not in (select id from s where s.g = t.g);
@@ -364,6 +365,7 @@ explain format = 'plan_tree'
 select id from t where id not in (select id from s order by id limit 1 offset 1);
 -- sorted_result
 select id from t where id not in (select id from s order by id limit 1 offset 1);
+delete from s where id = 3;
 
 # TestNotInInnerPlan
 # Preserve the subquery result before evaluating NOT IN.

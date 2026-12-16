@@ -1412,7 +1412,8 @@ func canProbeNotInInner(p base.LogicalPlan) bool {
 	}
 	switch x := p.(type) {
 	case *logicalop.DataSource:
-		return true
+		// Reopening the inner executor for each outer key does not reset the sampler.
+		return x.SampleInfo == nil
 	case *logicalop.LogicalProjection:
 		for _, expr := range x.Exprs {
 			if _, ok := expr.(*expression.Column); !ok {
