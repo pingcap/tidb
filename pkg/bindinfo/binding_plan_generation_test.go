@@ -113,3 +113,25 @@ func TestStartState(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, state.Encode(), "1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,0.0100,0.0000,0.0000,0.0000,0.8000,true,false,false,0.0000,OFF,1000,OFF")
 }
+
+func TestExploreVarsRegistry(t *testing.T) {
+	// Every variable that plan generation tunes needs a start value, a setter and an adjuster
+	// that agree on the value type.
+	names := make([]string, 0, len(exploreVars))
+	for name, ev := range exploreVars {
+		require.NotNilf(t, ev.def, name)
+		require.NotNilf(t, ev.set, name)
+		require.NotNilf(t, ev.adjust, name)
+		require.IsTypef(t, ev.def, ev.adjust(ev.def), name)
+		names = append(names, name)
+	}
+	_, err := getStartState(names, nil, 0)
+	require.NoError(t, err)
+
+	// Variables and fix-controls that are recorded but cannot be tuned are dropped.
+	vars, fixes := explorableVarsAndFixes(
+		[]string{vardef.TiDBOptEnableSkipScan, vardef.TiDBOptHashJoinCostFactor, vardef.TiDBOptAggPushDown},
+		[]uint64{fixcontrol.Fix45822, fixcontrol.Fix44855})
+	require.Equal(t, []string{vardef.TiDBOptHashJoinCostFactor}, vars)
+	require.Equal(t, []uint64{fixcontrol.Fix44855}, fixes)
+}

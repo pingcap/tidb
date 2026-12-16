@@ -26,6 +26,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/cardinality"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/cost"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"go.uber.org/zap"
 )
@@ -450,6 +451,9 @@ func handleTiFlashPredicatePushDown(pctx base.PlanContext, ts *PhysicalTableScan
 	}
 
 	// if EnableLateMaterialization is set, try to push down some predicates to table scan
+	if len(ts.FilterCondition) > len(selectedConditions) {
+		pctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptEnableLateMaterialization)
+	}
 	if len(ts.FilterCondition) > len(selectedConditions) && pctx.GetSessionVars().EnableLateMaterialization {
 		remaining := make([]expression.Expression, 0, len(ts.FilterCondition)-len(selectedConditions))
 		for _, cond := range ts.FilterCondition {

@@ -55,6 +55,7 @@ func AdjustRowCountForTableScanByLimit(sctx planctx.PlanContext,
 			// to reduce risks of correlation adjustment, use the maximum between uniformEst and corrEst
 			rowCount = max(uniformEst, corrEst)
 		} else if abs := math.Abs(corr); abs < 1 {
+			sctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptCorrelationExpFactor)
 			correlationFactor := math.Pow(1-abs, float64(sctx.GetSessionVars().CorrelationExpFactor))
 			rowCount = min(path.CountAfterAccess, uniformEst/correlationFactor)
 		}
@@ -82,9 +83,14 @@ func crossEstimateTableRowCount(sctx planctx.PlanContext,
 	path *util.AccessPath, expectedCnt float64, desc bool) (float64, bool, float64) {
 	// Inverted retrieval does not preserve the handle order assumed by the
 	// correlation model. Its composed count still supports uniform estimation.
-	if path.FTSQueryInfo != nil || dsStatisticTable.Pseudo || len(path.TableFilters) == 0 || !sctx.GetSessionVars().EnableCorrelationAdjustment {
+	if path.FTSQueryInfo != nil || dsStatisticTable.Pseudo || len(path.TableFilters) == 0 {
 		return 0, false, 0
 	}
+	sctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptEnableCorrelationAdjustment)
+	if !sctx.GetSessionVars().EnableCorrelationAdjustment {
+		return 0, false, 0
+	}
+	sctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptCorrelationThreshold)
 	col, corr := getMostCorrCol4Handle(path.TableFilters, dsStatisticTable, sctx.GetSessionVars().CorrelationThreshold)
 	return crossEstimateRowCount(sctx, dsStatsInfo, dsTableStats, path, path.TableFilters, col, corr, expectedCnt, desc)
 }
@@ -103,6 +109,7 @@ func AdjustRowCountForIndexScanByLimit(sctx planctx.PlanContext,
 	} else if abs := math.Abs(corr); abs < 1 {
 		// Assume rows are linearly distributed throughout the range - for example: selectivity 0.1 assumes that a
 		// qualified row is found every 10th row.
+		sctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptCorrelationExpFactor)
 		correlationFactor := math.Pow(1-abs, float64(sctx.GetSessionVars().CorrelationExpFactor))
 		selectivity := dsStatsInfo.RowCount / rowCount
 		rowCount = min(expectedCnt/selectivity/correlationFactor, rowCount)
@@ -134,9 +141,14 @@ func crossEstimateIndexRowCount(sctx planctx.PlanContext,
 	dsStatsInfo, dsTableStats *property.StatsInfo, dsStatisticTable *statistics.Table,
 	path *util.AccessPath, expectedCnt float64, desc bool) (float64, bool, float64) {
 	filtersLen := len(path.TableFilters) + len(path.IndexFilters)
-	if dsStatisticTable.Pseudo || filtersLen == 0 || !sctx.GetSessionVars().EnableCorrelationAdjustment {
+	if dsStatisticTable.Pseudo || filtersLen == 0 {
 		return 0, false, 0
 	}
+	sctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptEnableCorrelationAdjustment)
+	if !sctx.GetSessionVars().EnableCorrelationAdjustment {
+		return 0, false, 0
+	}
+	sctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptCorrelationThreshold)
 	filters := make([]expression.Expression, 0, filtersLen)
 	filters = append(filters, path.TableFilters...)
 	filters = append(filters, path.IndexFilters...)

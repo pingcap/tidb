@@ -24,6 +24,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/joinorder"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	h "github.com/pingcap/tidb/pkg/util/hint"
 	"github.com/pingcap/tidb/pkg/util/intest"
@@ -64,6 +65,9 @@ func extractJoinGroupImpl(p base.LogicalPlan) *joinGroupResult {
 	// For volatile, side-effect, or otherwise non-deterministic expressions, moving them can
 	// change evaluation times/orders or observable results, so we skip reordering through
 	// Selection in such cases.
+	if _, isSelection := p.(*logicalop.LogicalSelection); isSelection {
+		p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptJoinReorderThroughSel)
+	}
 	if selection, isSelection := p.(*logicalop.LogicalSelection); isSelection && p.SCtx().GetSessionVars().TiDBOptJoinReorderThroughSel &&
 		!slices.ContainsFunc(selection.Conditions, func(expr expression.Expression) bool {
 			return expression.IsMutableEffectsExpr(expr) || expression.CheckNonDeterministic(expr)
@@ -327,6 +331,7 @@ type joinTypeWithExtMsg struct {
 
 // Optimize implements the base.LogicalOptRule.<0th> interface.
 func (s *JoinReOrderSolver) Optimize(_ context.Context, p base.LogicalPlan) (base.LogicalPlan, bool, error) {
+	p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptEnableAdvancedJoinReorder)
 	if p.SCtx().GetSessionVars().TiDBOptEnableAdvancedJoinReorder {
 		p, err := joinorder.Optimize(p)
 		return p, false, err
@@ -384,6 +389,9 @@ func (s *JoinReOrderSolver) optimizeRecursive(ctx base.PlanContext, p base.Logic
 			}
 
 			joinGroupNum := len(curJoinGroup)
+			if joinGroupNum > 2 {
+				ctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptJoinReorderThreshold)
+			}
 			useGreedy := !allInnerJoin || joinGroupNum > ctx.GetSessionVars().TiDBOptJoinReorderThreshold
 
 			leadingHintInfo, hasDiffLeadingHint := joinorder.CheckAndGenerateLeadingHint(joinOrderHintInfo)

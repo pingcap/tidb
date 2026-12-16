@@ -359,6 +359,23 @@ func runExplainVars(tk *testkit.TestKit, explainSQL string) map[string][]any {
 	return got
 }
 
+func TestExplainExploreIgnoresUntunableVars(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec(`create table t1 (a int, b int, c int, key(a), key(b))`)
+
+	// The optimizer records tidb_opt_enable_skip_scan as relevant to this statement, but plan
+	// generation has no way to tune it. It must skip such variables instead of failing.
+	sql := "select /*+ skip_scan(t1) */ * from t1 where b = 1"
+	stmt, err := parser.New().ParseOneStmt(sql, "", "")
+	require.NoError(t, err)
+	vars, _, err := bindinfo.RecordRelevantOptVarsAndFixes(tk.Session(), stmt)
+	require.NoError(t, err)
+	require.Contains(t, vars, vardef.TiDBOptEnableSkipScan)
+	require.NotEmpty(t, tk.MustQuery("explain explore "+sql).Rows())
+}
+
 func TestExplainFormatVars(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
@@ -400,6 +417,15 @@ func TestExplainFormatVars(t *testing.T) {
 	tk.MustExec("analyze table t1, t2 all columns")
 	got = explainVars("select * from t1 join t2 on t1.a = t2.a and t1.c = t2.c where t1.b = 1")
 	require.Equal(t, []any{"OFF,ON", "OFF,ON"}, got["fix_control:44855"])
+
+	// Recording covers switches and rule-level variables, not only cost factors.
+	tk.MustExec("set tidb_opt_fix_control = '44855:ON'")
+	got = explainVars("select * from t1 join t2 on t1.a = t2.a where t1.b = 1")
+	require.Equal(t, []any{"ON", "ON"}, got["variable:"+vardef.TiDBOptEnableHashJoin])
+	require.NotContains(t, got, "variable:"+vardef.TiDBOptAggPushDown)
+	got = explainVars("select sum(t1.a) from t1 join t2 on t1.a = t2.a")
+	require.Contains(t, got, "variable:"+vardef.TiDBOptAggPushDown)
+
 	tk.MustGetErrMsg("explain analyze format='vars' select * from t1",
 		"'explain format=vars' only works on a statement, without 'analyze' or 'explore'")
 }
