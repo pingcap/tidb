@@ -17,6 +17,7 @@ package ingestcli
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
 	goerrors "errors"
@@ -298,7 +299,7 @@ func (c *client) Ingest(ctx context.Context, in *IngestRequest) error {
 	}
 
 	unknown, _ := ctx.Value(drainIngestKey{}).(*atomic.Bool)
-	var connected atomic.Bool
+	var connected, handshakeFailed atomic.Bool
 	if unknown != nil {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -311,15 +312,18 @@ func (c *client) Ingest(ctx context.Context, in *IngestRequest) error {
 		defer stop()
 		req = req.WithContext(httptrace.WithClientTrace(drainCtx, &httptrace.ClientTrace{
 			GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+			TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
+				handshakeFailed.Store(err != nil)
+			},
 		}))
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		// A failed dial cannot have submitted this POST. A reused connection
-		// or an earlier HTTP exchange may already have sent it.
+		// A dial or handshake failure before GotConn cannot send this POST.
+		// Never clear uncertainty from another request sharing the drain.
 		var opErr *net.OpError
 		dialFailed := goerrors.Is(err, syscall.ECONNREFUSED) || (goerrors.As(err, &opErr) && opErr.Op == "dial")
-		if unknown != nil && (connected.Load() || !dialFailed) {
+		if unknown != nil && (connected.Load() || (!dialFailed && !handshakeFailed.Load())) {
 			unknown.Store(true)
 		}
 		return errors.Trace(err)
