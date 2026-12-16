@@ -81,3 +81,47 @@ fn select_lock_on_partitioned_always_false_dual_succeeds() {
         tk.must_exec("rollback");
     }
 }
+
+/// Go `buildUnionScanFromReader` (`pkg/executor/builder.go:1641`): when
+/// dynamic/static partition pruning turns the reader under a `UnionScan` into
+/// a `TableDualExec` (both in top-level queries and in `DataReaderBuilder` for
+/// `INL_JOIN`), skip `UnionScan` and return the `TableDualExec` directly
+/// instead of failing with `unexpected union scan children`.
+#[test]
+fn union_scan_over_pruned_partition_table_dual_succeeds() {
+    let mut tk = TestKit::new();
+    for mode in ["dynamic", "static"] {
+        tk.must_exec(&format!("set @@session.tidb_partition_prune_mode = '{mode}'"));
+        tk.must_exec("drop table if exists tp_us1, tp_us2");
+        tk.must_exec(
+            "create table tp_us1 (id int primary key, v int, key idx_v (v)) \
+             partition by range (id) ( \
+               partition p0 values less than (10), \
+               partition p1 values less than maxvalue \
+             )",
+        );
+        tk.must_exec(
+            "create table tp_us2 (id int primary key, v int) \
+             partition by range (id) ( \
+               partition p0 values less than (10), \
+               partition p1 values less than maxvalue \
+             )",
+        );
+        tk.must_exec("insert into tp_us1 values (1, 10), (15, 20)");
+        tk.must_exec("insert into tp_us2 values (15, 20)");
+        tk.must_exec("begin");
+        // Dirty tp_us1 so planner wraps readers over tp_us1 in UnionScan.
+        tk.must_exec("insert into tp_us1 values (2, 20)");
+        // Partition p0 pruned out by WHERE id IN (15, 20): TableReader -> TableDualExec under UnionScan.
+        tk.must_exec("update tp_us1 partition (p0) set v = 99 where id in (15, 20)");
+        tk.must_query("select * from tp_us1 partition (p0) where id in (15, 20)")
+            .check(Vec::<&str>::new());
+        // IndexLookUpJoin over dirty partitioned inner table whose partitions prune out for probe id=15.
+        tk.must_query(
+            "select /*+ INL_JOIN(tp_us1) */ tp_us2.id, tp_us1.v \
+             from tp_us2 join tp_us1 partition (p0) on tp_us2.id = tp_us1.id",
+        )
+        .check(Vec::<&str>::new());
+        tk.must_exec("rollback");
+    }
+}

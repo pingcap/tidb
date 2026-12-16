@@ -2557,10 +2557,28 @@ impl DataReaderBuilder {
                     PhysicalPlan::Selection(_) => only_child(child_plan).map_err(driver)?,
                     other => other,
                 };
+                if matches!(
+                    reader_plan,
+                    PhysicalPlan::PointGet(_)
+                        | PhysicalPlan::BatchPointGet(_)
+                        | PhysicalPlan::TableDual(_)
+                        | PhysicalPlan::TableSample(_)
+                ) {
+                    return self.build_internal(child_plan, probes);
+                }
                 let source = union_scan_source(plan, union_scan, reader_plan, &self.is, &self.ctx)
                     .map_err(driver)?
                     .ok_or_else(|| crate::ExecError::internal(format!("unexpected operator {} under UnionScan", reader_plan.tp())))?;
                 let mut child = self.build_internal(child_plan, probes)?;
+                // Go `buildUnionScanFromReader`: when partition pruning turns the
+                // underlying reader into a `TableDualExec`, skip UnionScan and
+                // return the child directly.
+                if child
+                    .union_scan_reader()
+                    .is_some_and(|reader| reader.is::<crate::table_dual::TableDualExec>())
+                {
+                    return Ok(child);
+                }
                 if source.cache_table.is_some() {
                     set_reader_dummy(child.as_mut());
                 }
@@ -7924,7 +7942,16 @@ fn build_union_scan(
     let previous = std::mem::replace(&mut state.dummy_reader, source.cache_table.is_some());
     let child = build_with_state(child_plan, catalog, ctx, state);
     state.dummy_reader = previous;
-    Ok(Box::new(build_union_scan_from_reader(plan, union_scan, reader_plan, source, child?, catalog, ctx)?))
+    let mut child = child?;
+    // Go `buildUnionScanFromReader`: a reader that pruned all partitions into a
+    // `TableDualExec` produces no rows, so skip UnionScan and return it directly.
+    if child
+        .union_scan_reader()
+        .is_some_and(|reader| reader.is::<crate::table_dual::TableDualExec>())
+    {
+        return Ok(child);
+    }
+    Ok(Box::new(build_union_scan_from_reader(plan, union_scan, reader_plan, source, child, catalog, ctx)?))
 }
 
 pub(super) fn build(
