@@ -19,9 +19,12 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -201,6 +204,79 @@ func TestClientIngestDrain(t *testing.T) {
 	lostCtx := WithIngestDrain(t.Context())
 	require.Error(t, client.Ingest(lostCtx, req))
 	require.True(t, HasUnconfirmedIngest(lostCtx))
+}
+
+func TestClientIngestRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		unknown bool
+	}{
+		{"dial refused", false},
+		{"lost response", true},
+		{"epoch mismatch", false},
+		{"disk full", false},
+		{"missing SST", false},
+		{"redirect", true},
+		{"malformed error", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests, dials atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if requests.Add(1) > 1 || tc.name == "dial refused" {
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				var rejection errorpb.Error
+				status := http.StatusInternalServerError
+				switch tc.name {
+				case "lost response":
+					panic(http.ErrAbortHandler)
+				case "epoch mismatch":
+					rejection.EpochNotMatch = &errorpb.EpochNotMatch{}
+				case "disk full":
+					rejection.DiskFull = &errorpb.DiskFull{}
+				case "missing SST":
+					rejection.Message = "file id 1 not found in s3"
+					status = http.StatusNotFound
+				case "redirect":
+					http.Redirect(w, r, "/redirected", http.StatusFound)
+					return
+				case "malformed error":
+					http.Error(w, "invalid protobuf", http.StatusInternalServerError)
+					return
+				}
+				body, _ := rejection.Marshal()
+				w.WriteHeader(status)
+				w.Write(body)
+			}))
+			defer server.Close()
+			httpClient := server.Client()
+			httpClient.Transport.(*http.Transport).DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if dials.Add(1) == 1 && tc.name == "dial refused" {
+					return nil, syscall.ECONNREFUSED
+				}
+				return (&net.Dialer{}).DialContext(ctx, network, addr)
+			}
+			client := NewClient(server.URL, 1, false, httpClient, &storeClient{addr: server.Listener.Addr().String()})
+			req := &IngestRequest{
+				WriteResp: &WriteResponse{nextGenSSTMeta: &nextGenSSTMeta{ID: 1}},
+				Region:    &split.RegionInfo{Region: &metapb.Region{Id: 1, RegionEpoch: &metapb.RegionEpoch{Version: 1}}},
+			}
+			ctx := WithIngestDrain(t.Context())
+			err := client.Ingest(ctx, req)
+			if tc.name == "redirect" {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+			if tc.name == "dial refused" {
+				require.ErrorIs(t, err, syscall.ECONNREFUSED)
+				require.Zero(t, requests.Load())
+			}
+			require.NoError(t, client.Ingest(ctx, req))
+			require.Equal(t, tc.unknown, HasUnconfirmedIngest(ctx))
+		})
+	}
 }
 
 func TestClientIngestDurationMetric(t *testing.T) {

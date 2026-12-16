@@ -22,8 +22,11 @@ import (
 	goerrors "errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/gogo/protobuf/proto"
@@ -295,6 +298,7 @@ func (c *client) Ingest(ctx context.Context, in *IngestRequest) error {
 	}
 
 	unknown, _ := ctx.Value(drainIngestKey{}).(*atomic.Bool)
+	var connected atomic.Bool
 	if unknown != nil {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -305,17 +309,34 @@ func (c *client) Ingest(ctx context.Context, in *IngestRequest) error {
 		defer cancel()
 		stop := context.AfterFunc(ctx, func() { time.AfterFunc(time.Minute, cancel) })
 		defer stop()
-		req = req.WithContext(drainCtx)
+		req = req.WithContext(httptrace.WithClientTrace(drainCtx, &httptrace.ClientTrace{
+			GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+		}))
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		if unknown != nil {
+		// A failed dial cannot have submitted this POST. A reused connection
+		// or an earlier HTTP exchange may already have sent it.
+		var opErr *net.OpError
+		dialFailed := goerrors.Is(err, syscall.ECONNREFUSED) || (goerrors.As(err, &opErr) && opErr.Op == "dial")
+		if unknown != nil && (connected.Load() || !dialFailed) {
 			unknown.Store(true)
 		}
 		return errors.Trace(err)
 	}
 	defer resp.Body.Close()
 
+	// Only a complete response can settle this request. A later retry (even
+	// for the same SST) cannot settle a different, outstanding submission.
+	confirmed := false
+	if unknown != nil {
+		defer func() {
+			// A redirect's final response only describes its last request.
+			if !confirmed || (resp.Request != nil && resp.Request.Response != nil) {
+				unknown.Store(true)
+			}
+		}()
+	}
 	if resp.StatusCode != http.StatusOK {
 		body, err1 := io.ReadAll(resp.Body)
 		if err1 != nil {
@@ -331,9 +352,38 @@ func (c *client) Ingest(ctx context.Context, in *IngestRequest) error {
 				Message:    fmt.Sprintf("failed to unmarshal error response: %s", err.Error()),
 			})
 		}
+		confirmed = ingestRejected(resp.StatusCode, &pbErr)
 		// we annotate the SST ID to help diagnose.
 		pbErr.Message = fmt.Sprintf("%s(ingest SST ID %d)", pbErr.Message, sstMeta.ID)
 		return NewIngestAPIError(&pbErr, nil)
 	}
+	if unknown != nil {
+		if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+			return errors.Trace(err)
+		}
+		confirmed = true
+	}
 	return nil
+}
+
+// CSE also returns NotLeader when the callback channel closes after dispatch.
+// Keep the retry classifier independent from proof of rejection.
+func ingestRejected(status int, e *errorpb.Error) bool {
+	if e.UndeterminedResult != nil || e.NotLeader != nil {
+		return false
+	}
+	switch status {
+	case http.StatusBadRequest:
+		return e.Message == "missing required parameter"
+	case http.StatusNotFound:
+		return strings.HasPrefix(e.Message, "file id ") && strings.HasSuffix(e.Message, " not found in s3")
+	case http.StatusInternalServerError:
+		return e.EpochNotMatch != nil || e.ServerIsBusy != nil || e.RegionNotFound != nil ||
+			e.DiskFull != nil || e.KeyNotInRegion != nil || e.StoreNotMatch != nil ||
+			e.RaftEntryTooLarge != nil || e.ReadIndexNotReady != nil || e.RegionNotInitialized != nil ||
+			strings.HasPrefix(e.Message, "failed to read request body: ") ||
+			strings.HasPrefix(e.Message, "failed to deserialize SstMeta from body: ") ||
+			strings.HasPrefix(e.Message, "failed to check s3 file existence: ")
+	}
+	return false
 }
