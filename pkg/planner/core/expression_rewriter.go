@@ -48,6 +48,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/hint"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	sem "github.com/pingcap/tidb/pkg/util/sem/compat"
+	"github.com/pingcap/tidb/pkg/util/slice"
 	"github.com/pingcap/tidb/pkg/util/stringutil"
 )
 
@@ -1386,6 +1387,56 @@ func (er *expressionRewriter) buildInSubqueryConditions(left expression.Expressi
 	return onConds, nil
 }
 
+// buildInSubqueryConditions marks nullable comparisons with InOperand.
+// Only correlate a single ordinary column equality without type coercion.
+func canCorrelateNotIn(conds []expression.Expression, inner base.LogicalPlan) bool {
+	if len(conds) != 1 {
+		return false
+	}
+	eq, ok := conds[0].(*expression.ScalarFunction)
+	if !ok || eq.FuncName.L != ast.EQ {
+		return false
+	}
+	left, right, ok := expression.IsColOpCol(eq)
+	if !ok || left.InOperand || right.InOperand || !left.RetType.Equal(right.RetType) {
+		return false
+	}
+	return canProbeNotInInner(inner)
+}
+
+// Probing per outer key can change how often expressions run. Accept only
+// simple joins and filters, without barriers such as LIMIT or aggregation.
+func canProbeNotInInner(p base.LogicalPlan) bool {
+	stable := func(e expression.Expression) bool {
+		return !e.IsCorrelated() && expression.IsImmutableFunc(e)
+	}
+	switch x := p.(type) {
+	case *logicalop.DataSource:
+		return true
+	case *logicalop.LogicalProjection:
+		for _, expr := range x.Exprs {
+			if _, ok := expr.(*expression.Column); !ok {
+				return false
+			}
+		}
+	case *logicalop.LogicalSelection:
+		if !slice.AllOf(x.Conditions, stable) {
+			return false
+		}
+	case *logicalop.LogicalJoin:
+		// EqualConditions are already column equalities.
+		if x.JoinType != base.InnerJoin ||
+			!slice.AllOf(x.LeftConditions, stable) ||
+			!slice.AllOf(x.RightConditions, stable) ||
+			!slice.AllOf(x.OtherConditions, stable) {
+			return false
+		}
+	default:
+		return false
+	}
+	return slice.AllOf(p.Children(), canProbeNotInInner)
+}
+
 func (er *expressionRewriter) handleInSubquery(ctx context.Context, planCtx *exprRewriterPlanCtx, v *ast.PatternInExpr) bool {
 	intest.AssertNotNil(planCtx)
 	ci := planCtx.builder.prepareCTECheckForSubQuery()
@@ -1433,39 +1484,43 @@ func (er *expressionRewriter) handleInSubquery(ctx context.Context, planCtx *exp
 		// Preserve the row-level check: the former RHS ROW used the connection collation.
 		_, rhsCollation = er.sctx.GetCharsetInfo()
 	}
-	collFlag := collate.CompatibleCollate(lexpr.GetType(er.sctx.GetEvalCtx()).GetCollate(), rhsCollation)
+	collationsCompatible := collate.CompatibleCollate(lexpr.GetType(er.sctx.GetEvalCtx()).GetCollate(), rhsCollation)
 	corCols := coreusage.ExtractCorColumnsBySchema4LogicalPlan(np, planCtx.plan.Schema())
+	isCorrelated := len(corCols) > 0
 	noDecorrelate := isNoDecorrelate(planCtx, corCols, hintFlags, handlingInSubquery)
-	// When EnableCorrelateSubquery is ON (set by the correlate alternative round),
-	// prevent decorrelation of correlated IN subqueries so they stay as Apply with index lookups.
-	if !noDecorrelate && len(corCols) > 0 && !v.Not {
-		planCtx.builder.ctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptEnableAlternativeLogicalPlans)
-		if planCtx.builder.ctx.GetSessionVars().EnableAlternativeLogicalPlans {
-			planCtx.builder.ctx.GetSessionVars().StmtCtx.MarkAlternativeLogicalPlanPreferCorrelate()
-		}
-		if planCtx.builder.ctx.GetSessionVars().EnableCorrelateSubquery {
+	vars := planCtx.builder.ctx.GetSessionVars()
+
+	// requestCorrelateRound applies to the whole statement. preferCorrelate
+	// marks this subquery for CorrelateSolver if the round runs.
+	var requestCorrelateRound, preferCorrelate, canRewriteToJoinAgg bool
+	if !v.Not {
+		// Any uncorrelated IN can participate in a round requested by another
+		// subquery. It requests its own alternative only for the DISTINCT rewrite.
+		preferCorrelate = !isCorrelated
+		canRewriteToJoinAgg = !isCorrelated && !asScalar && collationsCompatible && vars.GetAllowInSubqToJoinAndAgg()
+
+		// For an already correlated IN, preserve the existing Apply in this round.
+		keepCorrelated := isCorrelated && !noDecorrelate
+		requestCorrelateRound = canRewriteToJoinAgg || keepCorrelated
+		if keepCorrelated && vars.EnableCorrelateSubquery {
 			noDecorrelate = true
 		}
+	} else {
+		// NOT IN can only use a correlated anti-semi join when pushing the
+		// equality into the inner query preserves NULL semantics.
+		preferCorrelate = !isCorrelated && !asScalar && collationsCompatible && canCorrelateNotIn(onConds, np)
+		requestCorrelateRound = preferCorrelate
 	}
 
-	// If it's not the form of `not in (SUBQUERY)`,
-	// and has no correlated column from the current level plan(if the correlated column is from upper level,
-	// we can treat it as constant, because the upper LogicalApply cannot be eliminated since current node is a join node),
-	// and don't need to append a scalar value, we can rewrite it to inner join.
-	// When EnableCorrelateSubquery is ON (set by the correlate alternative round), skip the
-	// InnerJoin+Agg rewrite so that a SemiJoin is built instead; the CorrelateSolver rule can
-	// then convert it to a correlated Apply with index lookups.
-	canRewriteToJoinAgg := planCtx.builder.ctx.GetSessionVars().GetAllowInSubqToJoinAndAgg() && !v.Not && !asScalar && len(corCols) == 0 && collFlag
-	if canRewriteToJoinAgg {
-		// Record that the alternative logical plans variable is relevant — toggling it
-		// changes whether we take the InnerJoin+Agg path or the SemiApply path.
-		planCtx.builder.ctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptEnableAlternativeLogicalPlans)
-		// Signal that a correlate alternative round is worth attempting.
-		if planCtx.builder.ctx.GetSessionVars().EnableAlternativeLogicalPlans {
-			planCtx.builder.ctx.GetSessionVars().StmtCtx.MarkAlternativeLogicalPlanPreferCorrelate()
-		}
+	if requestCorrelateRound || preferCorrelate {
+		vars.RecordRelevantOptVar(vardef.TiDBOptEnableAlternativeLogicalPlans)
 	}
-	if canRewriteToJoinAgg && !planCtx.builder.ctx.GetSessionVars().EnableCorrelateSubquery {
+	if requestCorrelateRound && vars.EnableAlternativeLogicalPlans {
+		vars.StmtCtx.MarkAlternativeLogicalPlanPreferCorrelate()
+	}
+
+	// In the correlate round, leave a semi join for CorrelateSolver.
+	if canRewriteToJoinAgg && !vars.EnableCorrelateSubquery {
 		// We need to try to eliminate the agg and the projection produced by this operation.
 		planCtx.builder.optFlag |= rule.FlagEliminateAgg
 		planCtx.builder.optFlag |= rule.FlagEliminateProjection
@@ -1544,15 +1599,9 @@ func (er *expressionRewriter) handleInSubquery(ctx context.Context, planCtx *exp
 		if er.err != nil {
 			return true
 		}
-		// When EnableCorrelateSubquery is ON (set by the correlate alternative round)
-		// and the subquery is non-correlated, mark the join so that CorrelateSolver
-		// converts it to a correlated Apply.
-		if len(corCols) == 0 && !v.Not {
-			planCtx.builder.ctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptEnableAlternativeLogicalPlans)
-			if planCtx.builder.ctx.GetSessionVars().EnableCorrelateSubquery {
-				if ap, ok := planCtx.plan.(*logicalop.LogicalApply); ok {
-					ap.PreferCorrelate = true
-				}
+		if preferCorrelate && vars.EnableCorrelateSubquery {
+			if ap, ok := planCtx.plan.(*logicalop.LogicalApply); ok {
+				ap.PreferCorrelate = true
 			}
 		}
 	}

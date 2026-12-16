@@ -72,8 +72,6 @@ func (s *CorrelateSolver) correlate(ctx context.Context, p base.LogicalPlan) (ba
 		return p, planChanged, nil
 	}
 
-	// Check if this node is a LogicalJoin with a semi-join type that was
-	// marked for re-correlation (from a non-correlated IN subquery).
 	join, isJoin := p.(*logicalop.LogicalJoin)
 	if !isJoin || !join.JoinType.IsSemiJoin() || !join.PreferCorrelate {
 		return p, planChanged, nil
@@ -91,42 +89,6 @@ func (s *CorrelateSolver) correlate(ctx context.Context, p base.LogicalPlan) (ba
 
 	leftSchema := join.Children()[0].Schema()
 	rightSchema := join.Children()[1].Schema()
-
-	// Left outer semi joins (scalar IN / NOT IN) require 3-valued NULL
-	// semantics: the joiner must distinguish "no match" (→ 0) from "unknown
-	// due to NULL" (→ NULL). It does this by evaluating the equality join
-	// condition and tracking whether any comparison returned NULL.
-	//
-	// When we push the equality into the inner side as a correlated filter
-	// (rightCol = CorCol(leftCol)), two problems arise:
-	//  1. If the inner column is nullable, NULL inner values are silently
-	//     filtered out (NULL = X → NULL → filtered), so the joiner never
-	//     sees them and returns 0 instead of NULL.
-	//  2. If the outer column is nullable and its value is NULL, the
-	//     correlated filter becomes rightCol = NULL, which filters out all
-	//     inner rows, and the joiner returns 0 instead of NULL.
-	//
-	// Skip unless ALL equality columns on both sides are proven NOT NULL.
-	if join.JoinType == base.LeftOuterSemiJoin || join.JoinType == base.AntiLeftOuterSemiJoin {
-		for _, eqCond := range join.EqualConditions {
-			col0, col1, ok := expression.IsColOpCol(eqCond)
-			if !ok {
-				return p, planChanged, nil
-			}
-			leftCol := leftSchema.RetrieveColumn(col0)
-			rightCol := rightSchema.RetrieveColumn(col1)
-			if leftCol == nil || rightCol == nil {
-				leftCol = leftSchema.RetrieveColumn(col1)
-				rightCol = rightSchema.RetrieveColumn(col0)
-			}
-			if leftCol == nil || rightCol == nil {
-				return p, planChanged, nil
-			}
-			if !mysql.HasNotNullFlag(leftCol.RetType.GetFlag()) || !mysql.HasNotNullFlag(rightCol.RetType.GetFlag()) {
-				return p, planChanged, nil
-			}
-		}
-	}
 
 	selConds := make([]expression.Expression, 0, len(join.EqualConditions)+len(join.RightConditions))
 	corCols := make([]*expression.CorrelatedColumn, 0, len(join.EqualConditions))
@@ -237,6 +199,14 @@ func (*CorrelateSolver) buildCorrelatedCond(
 		rightCol = rightSchema.RetrieveColumn(col0)
 	}
 	if leftCol == nil || rightCol == nil {
+		return nil, nil
+	}
+
+	// Only a filtering IN can treat UNKNOWN like FALSE. Pushing a nullable
+	// equality into the inner plan would hide NULLs from NOT IN and scalar
+	// subqueries. Check the current schemas, including outer-join null extension.
+	if join.JoinType != base.SemiJoin &&
+		(!mysql.HasNotNullFlag(leftCol.RetType.GetFlag()) || !mysql.HasNotNullFlag(rightCol.RetType.GetFlag())) {
 		return nil, nil
 	}
 
