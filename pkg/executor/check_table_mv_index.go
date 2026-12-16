@@ -391,15 +391,16 @@ func applyMVScanPushdown(dag *tipb.DAGRequest, fields []*types.FieldType, basePr
 
 type mvScan struct {
 	mvCheckTarget
-	memTracker      *memory.Tracker
-	se              sessionctx.Context
-	idxInfo         *model.IndexInfo
-	startTS         uint64
-	cop             *copr.CopContextSingleIndex
-	idxCols         []*model.ColumnInfo
-	idxFields       []*types.FieldType
-	idxHandles      plannerutil.HandleCols
-	physTblIDOffset int
+	concurrentIndexes int
+	memTracker        *memory.Tracker
+	se                sessionctx.Context
+	idxInfo           *model.IndexInfo
+	startTS           uint64
+	cop               *copr.CopContextSingleIndex
+	idxCols           []*model.ColumnInfo
+	idxFields         []*types.FieldType
+	idxHandles        plannerutil.HandleCols
+	physTblIDOffset   int
 }
 
 type mvScanPass struct {
@@ -440,12 +441,13 @@ func (w *checkIndexWorker) checkMVIndexTarget(
 		return err
 	}
 	s := &mvScan{
-		mvCheckTarget: target,
-		cop:           cop,
-		se:            se,
-		idxInfo:       idxInfo,
-		startTS:       startTS,
-		memTracker:    w.sctx.GetSessionVars().StmtCtx.MemTracker,
+		mvCheckTarget:     target,
+		concurrentIndexes: max(min(len(w.indexInfos), fastCheckTableIndexConcurrency), 1),
+		cop:               cop,
+		se:                se,
+		idxInfo:           idxInfo,
+		startTS:           startTS,
+		memTracker:        w.sctx.GetSessionVars().StmtCtx.MemTracker,
 	}
 	s.idxCols, s.idxHandles, s.physTblIDOffset = buildMVIndexScanCols(tbl, idxInfo)
 	for _, col := range s.idxCols {
@@ -664,14 +666,27 @@ func firstSortedKey(m map[string][]types.Datum) string {
 	return first
 }
 
+func (s *mvScan) chunkWorkerConcurrency() int {
+	total := min(max(s.se.GetSessionVars().ExecutorConcurrency, 1), 16)
+	indexes := max(s.concurrentIndexes, 1)
+	// Round up to keep CPU workers busy across indexes.
+	return max((total+indexes-1)/indexes, 1)
+}
+
+func (s *mvScan) distSQLScanConcurrency() int {
+	total := max(s.se.GetSessionVars().DistSQLScanConcurrency(), 1)
+	indexes := max(s.concurrentIndexes, 1)
+	// Round down because prefetched responses share the statement memory quota.
+	return max(total/indexes, 1)
+}
+
 func (s *mvScan) processChunks(
 	ctx context.Context, result distsql.SelectResult, fields []*types.FieldType,
 	pass mvScanPass, out *mvScanResult, newWorker func(mvChunkWorker) func(*chunk.Chunk) error,
 ) error {
 	defer terror.Call(result.Close)
 	vars := s.se.GetSessionVars()
-	// Fast checks already run up to three indexes concurrently.
-	n := min(max(vars.ExecutorConcurrency, 1), 16)
+	n := s.chunkWorkerConcurrency()
 	newProcessor := func(sc *stmtctx.StatementContext, local *mvScanResult) func(*chunk.Chunk) error {
 		return newWorker(mvChunkWorker{
 			sc:      sc,
@@ -815,7 +830,7 @@ func (w *checkIndexWorker) scanMVTableSide(
 			SetStartTS(target.startTS).
 			SetMemTracker(target.memTracker).
 			SetKeepOrder(false).
-			SetConcurrency(se.GetSessionVars().DistSQLScanConcurrency()).
+			SetConcurrency(target.distSQLScanConcurrency()).
 			SetFromSessionVars(se.GetDistSQLCtx()).
 			SetFromInfoSchema(se.GetInfoSchema()).
 			SetConnIDAndConnAlias(se.GetSessionVars().ConnectionID, se.GetSessionVars().SessionAlias).
@@ -1038,7 +1053,7 @@ func (w *checkIndexWorker) scanMVIndexSide(
 		SetStartTS(target.startTS).
 		SetMemTracker(target.memTracker).
 		SetKeepOrder(false).
-		SetConcurrency(se.GetSessionVars().DistSQLScanConcurrency()).
+		SetConcurrency(target.distSQLScanConcurrency()).
 		SetFromSessionVars(se.GetDistSQLCtx()).
 		SetFromInfoSchema(se.GetInfoSchema()).
 		SetConnIDAndConnAlias(se.GetSessionVars().ConnectionID, se.GetSessionVars().SessionAlias).

@@ -88,6 +88,22 @@ func (*oversizedChunkSelectResult) IntoIter([][]*types.FieldType) (distsql.Selec
 }
 
 func TestMVScanParallelChunkMemory(t *testing.T) {
+	t.Run("concurrency", func(t *testing.T) {
+		se := mock.NewContext()
+		se.GetSessionVars().ExecutorConcurrency = 5
+		se.GetSessionVars().SetDistSQLScanConcurrency(15)
+		for _, tc := range []struct{ indexes, workers, streams int }{
+			{0, 5, 15},
+			{1, 5, 15},
+			{2, 3, 7},
+			{3, 2, 5},
+		} {
+			scan := &mvScan{se: se, concurrentIndexes: tc.indexes}
+			require.Equal(t, tc.workers, scan.chunkWorkerConcurrency(), "indexes=%d", tc.indexes)
+			require.Equal(t, tc.streams, scan.distSQLScanConcurrency(), "indexes=%d", tc.indexes)
+		}
+	})
+
 	se := mock.NewContext()
 	se.GetSessionVars().ExecutorConcurrency = 2
 	tracker := memory.NewTracker(-1, -1)
