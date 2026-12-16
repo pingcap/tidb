@@ -106,6 +106,29 @@ func TestCreateMaterializedViewValidationCoverage(t *testing.T) {
 	tk.MustExec("create materialized view mv_upper_aggregate (a, s, cnt) as select a, SUM(b), COUNT(1) from t_mv_validation group by a")
 	tk.MustQuery("select a, s, cnt from mv_upper_aggregate order by a").Check(testkit.Rows("1 15 2", "2 7 1"))
 
+	t.Run("SUM overflow warning", func(t *testing.T) {
+		tk := newMViewTestKit(t, store)
+		tk.MustExec("use test")
+		for _, mode := range []string{"STRICT_TRANS_TABLES", "STRICT_ALL_TABLES"} {
+			tk.MustExec("set sql_mode = '" + mode + "'")
+			tk.MustExec("create materialized view mv_strict_sum (a, s, cnt) as select a, sum(b), count(*) from t_mv_validation group by a")
+			tk.MustQuery("show warnings").Check(testkit.Rows())
+			tk.MustExec("drop materialized view mv_strict_sum")
+		}
+
+		tk.MustExec("set sql_mode = ''")
+		tk.MustExec("create materialized view mv_no_sum (a, cnt) as select a, count(*) from t_mv_validation group by a")
+		tk.MustQuery("show warnings").Check(testkit.Rows())
+
+		// Warn once per successful CREATE, even with multiple SUM expressions.
+		const createMV = "create materialized view if not exists mv_multi_sum (a, sa, sb, cnt) as select a, SUM(a), sum(b), count(*) from t_mv_validation group by a"
+		tk.MustExec(createMV)
+		tk.MustQuery("show warnings").Check(testkit.RowsWithSep("|",
+			"Warning|1105|Creating a materialized view with SUM in non-strict SQL mode may lead to incorrect FAST refresh results if the SUM value overflows its storage range. Strict SQL mode is recommended."))
+		tk.MustExec(createMV)
+		tk.MustQuery("show warnings").Check(testkit.Rows("Note 1050 Table 'test.mv_multi_sum' already exists"))
+	})
+
 	tk.MustExec("create materialized view mv_alias (a, cnt) as select x.a, count(1) from t_mv_validation x where x.b > 0 group by x.a")
 	tk.MustQuery("select a, cnt from mv_alias order by a").Check(testkit.Rows("1 2", "2 1"))
 	tk.MustExec("create materialized view mv_out_alias (k, cnt) as select a as k, count(1) from t_mv_validation group by a")

@@ -2002,6 +2002,60 @@ func testMaterializedViewRefreshFastMinMaxBit(t *testing.T) {
 	}
 }
 
+func TestMaterializedViewRefreshCastValues(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := newMViewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table src (g int not null, d decimal(65,30) not null, f double(8,2) not null)")
+	tk.MustExec("create materialized view log on src (g,d,f)")
+	const first = "60000000000000000000000000000000000"
+	const second = "80000000000000000000000000000000000"
+	tk.MustExec("insert into src values (1," + first + ",0.1)")
+	const query = "select g,sum(d),sum(f),count(*) from src group by g"
+	const definition = "(g,sd,sf,n) refresh fast as " + query
+	for _, name := range []string{"fast_mv", "delta_mv"} {
+		tk.MustExec("set sql_mode='STRICT_TRANS_TABLES'")
+		tk.MustExec("create materialized view strict_" + name + definition)
+		tk.MustExec("set sql_mode=''")
+		tk.MustExec("create materialized view loose_" + name + definition)
+	}
+	// Both an existing group and a new group overflow DECIMAL and need DOUBLE scale rounding.
+	tk.MustExec("insert into src values (1," + second + ",0.2),(2," + first + ",0.1),(2," + second + ",0.2)")
+	tk.MustExec("create table expected (g int primary key, sd decimal(65,30), sf double(23,2), n bigint)")
+	tk.MustExec("insert into expected " + query)
+	// Expose the stored double without display rounding.
+	const projection = "select g,sd,sf+0e0,n from "
+	expected := tk.MustQuery(projection + "expected order by g").Rows()
+	for _, tc := range []struct{ name, method string }{{"fast_mv", "fast"}, {"delta_mv", "complete delta apply"}} {
+		t.Run(tc.method, func(t *testing.T) {
+			tk := newMViewTestKit(t, store)
+			tk.MustExec("use test")
+			// The caller's SQL mode is deliberately opposite to the stored definition mode.
+			tk.MustExec("set sql_mode=''")
+			strictMV := "strict_" + tc.name
+			before := tk.MustQuery(projection + strictMV).Rows()
+			watermark := "select last_success_read_tso from mysql.tidb_mview_refresh_info where mview_id=" +
+				"(select tidb_table_id from information_schema.tables where table_schema='test' and table_name='" + strictMV + "')"
+			ts := tk.MustQuery(watermark).Rows()
+			require.Len(t, ts, 1)
+			tk.MustGetErrCode("refresh materialized view "+strictMV+" "+tc.method, mysql.ErrDataOutOfRange)
+			tk.MustQuery(projection + strictMV).Check(before)
+			tk.MustQuery(watermark).Check(ts)
+
+			tk.MustExec("set sql_mode='STRICT_TRANS_TABLES'")
+			refresh := "refresh materialized view loose_" + tc.name + " " + tc.method
+			tk.MustExec(refresh)
+			requireRefreshMVStatementResult(t, tk, 1, 1, 0)
+			tk.MustQuery(projection + "loose_" + tc.name + " order by g").Check(expected)
+			if tc.method == "complete delta apply" {
+				// Recomputed values still differ before conversion, but the stored row is unchanged.
+				tk.MustExec(refresh)
+				requireRefreshMVStatementResult(t, tk, 0, 0, 0)
+			}
+		})
+	}
+}
+
 func TestMaterializedViewRefreshCompleteUsesDefinitionSessionSemantics(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := newMViewTestKit(t, store)

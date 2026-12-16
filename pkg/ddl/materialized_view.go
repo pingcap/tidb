@@ -889,7 +889,15 @@ func (e *executor) CreateMaterializedView(ctx sessionctx.Context, s *ast.CreateM
 	if val, ok := jobW.GetSystemVars(vardef.TiDBScatterRegion); ok {
 		scatterScope = val
 	}
-	return errors.Trace(e.createTableWithInfoPost(ctx, mvTableInfo, jobW.SchemaID, scatterScope))
+	if err := e.createTableWithInfoPost(ctx, mvTableInfo, jobW.SchemaID, scatterScope); err != nil {
+		return errors.Trace(err)
+	}
+	// FAST refresh applies deltas to the stored SUM, which may have been clipped on overflow.
+	if queryAnalysis.HasSum && !definitionSQLMode.HasStrictMode() {
+		sessionVars.StmtCtx.AppendWarning(errors.NewNoStackError(
+			"Creating a materialized view with SUM in non-strict SQL mode may lead to incorrect FAST refresh results if the SUM value overflows its storage range. Strict SQL mode is recommended."))
+	}
+	return nil
 }
 
 func (e *executor) getMaterializedViewSchema(ctx sessionctx.Context, tableName *ast.TableName) (infoschema.InfoSchema, ast.CIStr, error) {
@@ -1678,6 +1686,7 @@ type mviewGroupByInfo struct {
 type mviewQueryAnalysis struct {
 	GroupByInfos []mviewGroupByInfo
 	GroupByCols  []string
+	HasSum       bool
 	HasMinOrMax  bool
 }
 
@@ -1781,6 +1790,7 @@ func validateCreateMaterializedViewQuery(
 
 	selectColIdx := make(map[string]int, len(sel.Fields.Fields))
 	hasCountStarOrOne := false
+	hasSum := false
 	hasMinOrMax := false
 	for i, f := range sel.Fields.Fields {
 		if f.WildCard != nil {
@@ -1844,6 +1854,7 @@ func validateCreateMaterializedViewQuery(
 					return nil, err
 				}
 				if aggFunc == ast.AggFuncSum {
+					hasSum = true
 					tp := baseColMap[colName].GetType()
 					if types.IsTypeTime(tp) || tp == mysql.TypeDuration {
 						return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW does not support SUM on DATE/DATETIME/TIMESTAMP/TIME column")
@@ -1899,6 +1910,7 @@ func validateCreateMaterializedViewQuery(
 	return &mviewQueryAnalysis{
 		GroupByInfos: groupByInfos,
 		GroupByCols:  groupByCols,
+		HasSum:       hasSum,
 		HasMinOrMax:  hasMinOrMax,
 	}, nil
 }
