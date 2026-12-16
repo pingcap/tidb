@@ -152,10 +152,11 @@ func TestNewMetaBuildContextWithSctx(t *testing.T) {
 				analyzer, err := NewMetaBuildContextWithSctx(sctx).GetTiKVFullTextAnalyzer()
 				require.NoError(t, err)
 				require.Equal(t, model.TiKVFullTextIndexInfo{
-					MinTokenSize:   8,
-					MaxTokenSize:   vardef.DefInnodbFtMaxTokenSize,
-					EnableStopword: false,
-					NgramTokenSize: 3,
+					MinTokenSize:      8,
+					MaxTokenSize:      vardef.DefInnodbFtMaxTokenSize,
+					EnableStopword:    false,
+					NgramTokenSize:    3,
+					StopwordCollation: mysql.DefaultCollationName,
 				}, analyzer)
 			},
 		},
