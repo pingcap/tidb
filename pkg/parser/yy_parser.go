@@ -443,6 +443,16 @@ func getInt64FromNUM(num interface{}) (val int64, errMsg string) {
 	}
 }
 
+// getRunawayLimitFromNUM returns a QUERY_LIMIT value such as PROCESSED_KEYS or RU.
+// The lexer returns literals above MaxInt64 as uint64; they are rejected with
+// ErrWrongValue so the client gets an invalid-value error, not a syntax error.
+func getRunawayLimitFromNUM(name string, num interface{}) (int64, error) {
+	if v, ok := num.(int64); ok {
+		return v, nil
+	}
+	return 0, ErrWrongValue.GenWithStackByArgs(name, fmt.Sprintf("%v", num))
+}
+
 func isRevokeAllGrant(roleOrPrivList []*ast.RoleOrPriv) bool {
 	if len(roleOrPrivList) != 2 {
 		return false

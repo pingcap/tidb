@@ -2149,18 +2149,28 @@ DirectResourceGroupRunawayOption:
 			RuleOption: &ast.ResourceGroupRunawayRuleOption{Tp: ast.RunawayRuleExecElapsed, ExecElapsed: $3},
 		}
 	}
-|	"PROCESSED_KEYS" EqOpt intLit
+|	"PROCESSED_KEYS" EqOpt NUM
 	{
+		v, err := getRunawayLimitFromNUM("PROCESSED_KEYS", $3)
+		if err != nil {
+			yylex.AppendError(err)
+			return 1
+		}
 		$$ = &ast.ResourceGroupRunawayOption{
 			Tp:         ast.RunawayRule,
-			RuleOption: &ast.ResourceGroupRunawayRuleOption{Tp: ast.RunawayRuleProcessedKeys, ProcessedKeys: $3.(int64)},
+			RuleOption: &ast.ResourceGroupRunawayRuleOption{Tp: ast.RunawayRuleProcessedKeys, ProcessedKeys: v},
 		}
 	}
-|	"RU" EqOpt intLit
+|	"RU" EqOpt NUM
 	{
+		v, err := getRunawayLimitFromNUM("RU", $3)
+		if err != nil {
+			yylex.AppendError(err)
+			return 1
+		}
 		$$ = &ast.ResourceGroupRunawayOption{
 			Tp:         ast.RunawayRule,
-			RuleOption: &ast.ResourceGroupRunawayRuleOption{Tp: ast.RunawayRuleRequestUnit, RequestUnit: $3.(int64)},
+			RuleOption: &ast.ResourceGroupRunawayRuleOption{Tp: ast.RunawayRuleRequestUnit, RequestUnit: v},
 		}
 	}
 |	"ACTION" EqOpt ResourceGroupRunawayActionOption
