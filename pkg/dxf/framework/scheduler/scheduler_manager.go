@@ -479,9 +479,8 @@ func (sm *Manager) handleImportInitFailure(task *proto.Task, initErr error) {
 	}
 }
 
-// A scheduler that failed Init never joins the balancer. A departed executor
-// cannot acknowledge cancellation of its running post-ingest work. Preserve
-// the row and files until its exit can be verified, including on address reuse.
+// A scheduler that failed Init never joins the balancer. For earlier steps
+// without an attempt token, preserve the files if the executor disappeared.
 func (sm *Manager) checkImportExecutors(task *proto.Task, active []*proto.SubtaskBase) error {
 	nodes, err := sm.taskMgr.GetAllNodes(sm.ctx)
 	if err != nil {
@@ -489,7 +488,7 @@ func (sm *Manager) checkImportExecutors(task *proto.Task, active []*proto.Subtas
 	}
 	expired := !task.StateUpdateTime.IsZero() && time.Since(task.StateUpdateTime) > 2*time.Minute
 	for _, st := range active {
-		if st.State != proto.SubtaskStateRunning || storage.IsImportWriter(st) {
+		if st.State != proto.SubtaskStateRunning || storage.TracksImportAttempt(st.Type, st.Step) {
 			continue
 		}
 		if !expired && slices.ContainsFunc(nodes, func(n proto.ManagedNode) bool { return n.ID == st.ExecID }) {

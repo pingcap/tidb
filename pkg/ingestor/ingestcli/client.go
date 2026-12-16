@@ -253,6 +253,13 @@ func (c *client) WriteClient(ctx context.Context, commitTS uint64) (WriteClient,
 }
 
 type drainIngestKey struct{}
+type ingestPrecheckKey struct{}
+
+// WithIngestPrecheck lets a distributed executor check admission immediately
+// before starting each protected POST, including retries.
+func WithIngestPrecheck(ctx context.Context, check func(context.Context) error) context.Context {
+	return context.WithValue(ctx, ingestPrecheckKey{}, check)
+}
 
 // WithIngestDrain keeps in-flight ingest requests alive for a bounded time
 // on cancellation so that storage can acknowledge application before rebuild.
@@ -301,6 +308,14 @@ func (c *client) Ingest(ctx context.Context, in *IngestRequest) error {
 	unknown, _ := ctx.Value(drainIngestKey{}).(*atomic.Bool)
 	var connected, handshakeFailed atomic.Bool
 	if unknown != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if check, ok := ctx.Value(ingestPrecheckKey{}).(func(context.Context) error); ok {
+			if err := check(ctx); err != nil {
+				return err
+			}
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}

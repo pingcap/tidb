@@ -196,7 +196,7 @@ func (m *Manager) handleTasks() {
 		// Keep the running row assigned until RunSubtask and its cleanup have
 		// returned. Otherwise the scheduler can rebuild TiFlash while an
 		// ingest is still running. The next tick handles any remaining rows.
-		if task.Type == proto.ImportInto && task.Step == proto.ImportStepWriteAndIngest &&
+		if task.Type == proto.ImportInto && (task.Step == proto.ImportStepWriteAndIngest || storage.TracksImportAttempt(task.Type, task.Step)) &&
 			(task.State == proto.TaskStatePausing || task.State == proto.TaskStateReverting) && m.stopExecutor(task.ID) {
 			continue
 		}
@@ -205,6 +205,10 @@ func (m *Manager) handleTasks() {
 			if !m.isExecutorStarted(task.ID) {
 				executableTasks = append(executableTasks, task)
 			}
+		case proto.TaskStateAwaitingResolution:
+			// A returning executor may have missed the entire reversion, for
+			// example after a stale heartbeat. Only signal the local attempt.
+			m.stopExecutor(task.ID)
 		case proto.TaskStatePausing:
 			if err := m.handlePausingTask(task.ID); err != nil {
 				m.logger.Error("failed to handle task in pausing state", zap.Error(err))

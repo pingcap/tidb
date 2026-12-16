@@ -22,6 +22,7 @@ go_library(
         "//pkg/dxf/framework/scheduler",
         "//pkg/dxf/framework/storage",
         "//pkg/dxf/framework/taskexecutor/execute",
+        "//pkg/ingestor/ingestcli",
         "//pkg/kv",
         "//pkg/lightning/log",
         "//pkg/metrics",

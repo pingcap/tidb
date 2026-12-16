@@ -35,6 +35,7 @@ import (
 	"github.com/pingcap/tidb/pkg/dxf/framework/scheduler"
 	"github.com/pingcap/tidb/pkg/dxf/framework/storage"
 	"github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/execute"
+	"github.com/pingcap/tidb/pkg/ingestor/ingestcli"
 	llog "github.com/pingcap/tidb/pkg/lightning/log"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/backoff"
@@ -499,7 +500,7 @@ func (e *BaseTaskExecutor) heartbeatImportWriter(ctx context.Context, id int64, 
 }
 
 func (e *BaseTaskExecutor) runSubtask(subtask *proto.Subtask) (resErr error) {
-	if storage.IsImportWriter(&subtask.SubtaskBase) {
+	if storage.TracksImportAttempt(subtask.Type, subtask.Step) {
 		if subtask.State != proto.SubtaskStatePending {
 			return storage.ErrSubtaskNotFound
 		}
@@ -548,6 +549,22 @@ func (e *BaseTaskExecutor) runSubtask(subtask *proto.Subtask) (resErr error) {
 	logTask := llog.BeginTask(logger, "run subtask")
 	subtaskCtx, subtaskCancel := context.WithCancel(e.stepCtx)
 	subtaskCtx = logutil.WithLogger(subtaskCtx, logger)
+	if subtask.Type == proto.ImportInto && subtask.Step == proto.ImportStepWriteAndIngest {
+		// The manager can miss a cancellation between polls. Check SYSTEM
+		// before admitting a new SST. Already admitted requests drain under
+		// the original attempt even if cancellation races this read.
+		subtaskCtx = ingestcli.WithIngestPrecheck(subtaskCtx, func(ctx context.Context) error {
+			task, err := e.taskTable.GetTaskBaseByID(ctx, subtask.TaskID)
+			if err != nil {
+				return err
+			}
+			if task.Step != subtask.Step || (task.State != proto.TaskStateRunning && task.State != proto.TaskStateModifying) {
+				subtaskCancel()
+				return context.Canceled
+			}
+			return nil
+		})
+	}
 	subtaskErr := func() error {
 		e.currSubtaskID.Store(subtask.ID)
 

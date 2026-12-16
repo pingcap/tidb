@@ -385,6 +385,10 @@ func checkImportWriters(ctx context.Context, mgr TaskManager, task *proto.Task) 
 		return true, err
 	}
 	if unresolved != nil {
+		if task.State == proto.TaskStateRunning {
+			// Stop publishing work and drain siblings before reporting repair.
+			return true, mgr.RevertTask(ctx, task.ID, task.State, unresolved)
+		}
 		return true, mgr.AwaitingResolveTask(ctx, task.ID, task.State, unresolved)
 	}
 	return busy, nil
@@ -491,7 +495,7 @@ func (s *BaseScheduler) onRunning() error {
 		// we only store the first error as task error.
 		return s.revertTaskOrManualRecover(subTaskErrs[0])
 	}
-	if kerneltype.IsNextGen() && task.Type == proto.ImportInto && task.Step == proto.ImportStepWriteAndIngest {
+	if storage.TracksImportAttempt(task.Type, task.Step) {
 		busy, err := checkImportWriters(s.ctx, s.taskMgr, task)
 		if err != nil {
 			return err

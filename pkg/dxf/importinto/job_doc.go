@@ -320,8 +320,10 @@ package importinto
 //
 //   2. The batch step-switch path can leave pending subtasks after the task is
 //      cancelling. SYSTEM cancels pending rows conditionally during reversion.
-//      A running NextGen writer retains its attempt in the subtask checkpoint
-//      until it exits. A lost acknowledgement requires reconciliation.
+//      From WriteAndIngest through PostProcess, each NextGen attempt retains
+//      its checkpoint until it exits. Reversion drains live siblings before
+//      reporting an unresolved attempt. A returning executor continues to
+//      receive the stop request while the task awaits resolution.
 //
 //   3. FinishJob, FailJob, and CancelJob use first-terminal-writer-wins updates.
 //      A later terminal writer silently no-ops, so the persisted import-job

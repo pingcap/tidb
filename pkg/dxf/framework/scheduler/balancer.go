@@ -22,8 +22,8 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
-	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
+	"github.com/pingcap/tidb/pkg/dxf/framework/storage"
 	llog "github.com/pingcap/tidb/pkg/lightning/log"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
@@ -107,8 +107,8 @@ func (b *balancer) liveRunningNodes(subtasks []*proto.SubtaskBase, eligibleNodes
 		_, alive := b.currUsedSlots[st.ExecID]
 		// A stale task snapshot or missing registration is not proof of exit.
 		writer := st.Type == proto.ImportInto && st.Step == proto.ImportStepWriteAndIngest
-		if st.State == proto.SubtaskStateRunning && ((writer && (alive || kerneltype.IsNextGen())) ||
-			(alive && slices.Contains(eligibleNodes, st.ExecID))) {
+		if st.State == proto.SubtaskStateRunning && (storage.TracksImportAttempt(st.Type, st.Step) ||
+			(alive && (writer || slices.Contains(eligibleNodes, st.ExecID)))) {
 			if nodes == nil {
 				nodes = make(map[string]bool)
 			}

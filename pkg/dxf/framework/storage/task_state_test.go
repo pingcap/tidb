@@ -567,13 +567,19 @@ func TestImportWriterAttempt(t *testing.T) {
 	if kerneltype.IsClassic() {
 		t.Skip("NextGen writer attempts")
 	}
+	for _, step := range []proto.Step{proto.ImportStepWriteAndIngest, proto.ImportStepCollectConflicts,
+		proto.ImportStepConflictResolution, proto.ImportStepPostProcess} {
+		t.Run(proto.Step2Str(proto.ImportInto, step), func(t *testing.T) { testImportAttempt(t, step) })
+	}
+}
+
+func testImportAttempt(t *testing.T, step proto.Step) {
 	_, mgr, ctx := testutil.InitTableTest(t)
 	require.NoError(t, mgr.InitMeta(ctx, "writer", ""))
 	id, err := mgr.CreateTask(ctx, "attempt", proto.ImportInto, "", 1, "", 1, proto.ExtraParams{}, proto.EmptyMeta)
 	require.NoError(t, err)
 	task, err := mgr.GetTaskByID(ctx, id)
 	require.NoError(t, err)
-	step := proto.ImportStepWriteAndIngest
 	var subs []*proto.Subtask
 	for i := range 2 {
 		subs = append(subs, proto.NewSubtask(step, id, task.Type, "writer", 1, proto.EmptyMeta, i+1))
@@ -607,9 +613,29 @@ func TestImportWriterAttempt(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, active, 1)
 	require.Equal(t, rows[0].ID, active[0].ID)
+	// No peer, including a replacement with the same address, may retire
+	// a running attempt by changing its assignment or state.
+	require.NoError(t, mgr.FailSubtask(ctx, "writer", id, errors.New("replacement failed")))
+	require.NoError(t, mgr.CancelSubtask(ctx, "writer", id))
+	require.NoError(t, mgr.RunningSubtasksBack2Pending(ctx, active))
+	active[0].ExecID = "replacement"
+	require.NoError(t, mgr.UpdateSubtasksExecIDs(ctx, active))
+	active, err = mgr.GetActiveSubtasks(ctx, id)
+	require.NoError(t, err)
+	require.Len(t, active, 1)
+	require.Equal(t, "writer", active[0].ExecID)
+	require.Equal(t, proto.SubtaskStateRunning, active[0].State)
 	checkpoint, err := mgr.GetSubtaskCheckpoint(ctx, rows[0].ID)
 	require.NoError(t, err)
 	require.Equal(t, second, checkpoint)
+	if step != proto.ImportStepWriteAndIngest {
+		require.NoError(t, storage.ReleaseImportWriter(ctx, mgr, rows[0].ID, second, false))
+		busy, unresolved, err = storage.CheckImportWriters(ctx, mgr, task)
+		require.NoError(t, err)
+		require.NoError(t, unresolved)
+		require.False(t, busy)
+		return
+	}
 	require.NoError(t, storage.ReleaseImportWriter(ctx, mgr, rows[0].ID, second, true))
 	// A later metadata update cannot acknowledge a lost storage response.
 	_, err = mgr.ExecuteSQLWithNewSession(ctx,
