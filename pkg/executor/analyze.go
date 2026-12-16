@@ -66,11 +66,20 @@ type AnalyzeExec struct {
 	exec.BaseExecutor
 	tasks      []*analyzeTask
 	wg         *util.WaitGroupPool
-	opts       map[ast.AnalyzeOptionType]uint64
+	opts       statistics.AnalyzeOptions
 	OptionsMap map[int64]core.V2AnalyzeOptions
 	gp         *gp.Pool
 	// errExitCh is used to notice the worker that the whole analyze task is finished when to meet error.
 	errExitCh chan struct{}
+	// Warnings must use the same threshold as the sampling requests.
+	sampledNDVThreshold int64
+}
+
+func (e *AnalyzeExec) optionsFor(physicalID int64) statistics.AnalyzeOptions {
+	if opts, ok := e.OptionsMap[physicalID]; ok {
+		return opts.FilledOpts
+	}
+	return e.opts
 }
 
 var (
@@ -320,7 +329,7 @@ func (e *AnalyzeExec) Next(ctx context.Context, _ *chunk.Chunk) (err error) {
 		return err
 	}
 	warnLockedTableMsg(sessionVars, needAnalyzeTableCnt, skippedTables)
-	warnUnusedNDVRate(sessionVars, tasks)
+	warnUnusedNDVRate(sessionVars, tasks, e.sampledNDVThreshold)
 
 	if len(tasks) == 0 {
 		return nil
@@ -577,10 +586,9 @@ func warnLockedTableMsg(sessionVars *variable.SessionVars, needAnalyzeTableCnt u
 // warnUnusedNDVRate warns when the tables and partitions to analyze ask for an
 // NDVRATE below 1, in the statement or in saved options, but none samples rows
 // because none has more than tidb_analyze_sampled_ndv_threshold rows.
-func warnUnusedNDVRate(sessionVars *variable.SessionVars, tasks []*analyzeTask) {
+func warnUnusedNDVRate(sessionVars *variable.SessionVars, tasks []*analyzeTask, sampledNDVThreshold int64) {
 	// Zero turns sampled NDV off, so skip the warning.
-	threshold := vardef.AnalyzeSampledNDVThreshold.Load()
-	if threshold == 0 {
+	if sampledNDVThreshold == 0 {
 		return
 	}
 	requested, used := false, false
@@ -594,14 +602,14 @@ func warnUnusedNDVRate(sessionVars *variable.SessionVars, tasks []*analyzeTask) 
 		if task.colExec.analyzePB.ColReq.NdvRate != nil {
 			used = true
 		}
-		if rate := math.Float64frombits(task.colExec.opts[ast.AnalyzeOptNDVRate]); rate > 0 && rate < 1 {
+		if rate := task.colExec.opts.NDVRate; rate > 0 && rate < 1 {
 			requested = true
 		}
 	}
 	if requested && !used {
 		sessionVars.StmtCtx.AppendWarning(errors.NewNoStackErrorf(
 			"NDVRATE is not used because no table or partition has more rows than %s(%d)",
-			vardef.TiDBAnalyzeSampledNDVThreshold, threshold))
+			vardef.TiDBAnalyzeSampledNDVThreshold, sampledNDVThreshold))
 	}
 }
 
@@ -640,7 +648,7 @@ func writeSavedAnalyzeOption(sql *strings.Builder, rawOpts map[ast.AnalyzeOption
 }
 
 func (e *AnalyzeExec) saveAnalyzeOptions() error {
-	if !vardef.PersistAnalyzeOptions.Load() || len(e.OptionsMap) == 0 {
+	if len(e.OptionsMap) == 0 {
 		return nil
 	}
 	// only to save table options if dynamic prune mode
@@ -967,7 +975,7 @@ type baseAnalyzeExec struct {
 	tableID     statistics.AnalyzeTableID
 	concurrency int
 	analyzePB   *tipb.AnalyzeReq
-	opts        map[ast.AnalyzeOptionType]uint64
+	opts        statistics.AnalyzeOptions
 	job         *statistics.AnalyzeJob
 	snapshot    uint64
 }

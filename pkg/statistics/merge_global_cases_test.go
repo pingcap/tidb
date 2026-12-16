@@ -21,7 +21,6 @@ import (
 
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
-	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/statistics"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/codec"
@@ -748,7 +747,7 @@ func TestMergePartTopNAndHistToGlobalErrors(t *testing.T) {
 	killer := sqlkiller.SQLKiller{}
 
 	t.Run("nil_topns_and_hists", func(t *testing.T) {
-		_, _, err := statistics.MergePartTopNAndHistToGlobal(sc, &killer, nil, nil, 2, 10, false)
+		_, _, err := statistics.MergePartTopNAndHistToGlobal(sc, &killer, nil, nil, statistics.HistogramOptions{NumTopN: 2, NumBuckets: 10}, false)
 		require.Error(t, err)
 	})
 
@@ -761,7 +760,7 @@ func TestMergePartTopNAndHistToGlobalErrors(t *testing.T) {
 			sc, &killer,
 			[]*statistics.TopN{topN, topN},
 			[]*statistics.Histogram{nil, nil},
-			2, 10, false,
+			statistics.HistogramOptions{NumTopN: 2, NumBuckets: 10}, false,
 		)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "no partition histograms")
@@ -825,7 +824,7 @@ func TestMergePartTopNAndHistToGlobalVirtualHistChunking(t *testing.T) {
 	killer := sqlkiller.SQLKiller{}
 	topNs, hists := buildInputs(t, sc, tc)
 	gTopN, gHist, err := statistics.MergePartTopNAndHistToGlobal(
-		sc, &killer, topNs, hists, tc.numTopN, tc.expBuckets, tc.isIndex,
+		sc, &killer, topNs, hists, tc.histogramOptions(true), tc.isIndex,
 	)
 	require.NoError(t, err)
 	require.NotNil(t, gHist)
@@ -878,12 +877,8 @@ func TestMergePartTopNAndHistToGlobalVirtualHistChunking(t *testing.T) {
 // signal than the histogram + NDV fallback already provides, and the
 // specific singletons that win heap ties are arbitrary. When there are
 // more distinct candidates than numTopN slots the merge may drop those
-// singletons, but only for the default TopN size. BuildHistAndTopN
-// (builder.go) disables pruning whenever numTopN differs from the active
-// analyze default (tidb_analyze_default_num_topn), treating an explicit
-// size as a value the user wants honored; the merge mirrors that so a
-// partitioned table's global TopN matches an identical non-partitioned
-// table.
+// singletons, but only if the planner enabled pruning for the table.
+// This mirrors the policy used by BuildHistAndTopN for individual partitions.
 //
 // Five checks, all of which must preserve total row count across the
 // global TopN + histogram:
@@ -895,9 +890,7 @@ func TestMergePartTopNAndHistToGlobalVirtualHistChunking(t *testing.T) {
 //     complete distinct-value set and are always retained.
 //  4. Pool exactly at capacity (NDV == numTopN): nothing was evicted, so
 //     this is a complete enumeration too and the singletons survive.
-//  5. The gate follows tidb_analyze_default_num_topn rather than the
-//     compiled-in constant: with the active default raised, that size
-//     prunes while the constant default is treated as explicit.
+//  5. The gate follows the supplied policy, not the compiled-in default.
 func TestMergePartTopNAndHistToGlobalSingletonFilter(t *testing.T) {
 	sc := stmtctx.NewStmtCtxWithTimeZone(time.UTC)
 	killer := sqlkiller.SQLKiller{}
@@ -937,7 +930,7 @@ func TestMergePartTopNAndHistToGlobalSingletonFilter(t *testing.T) {
 	}
 	topNs, hists := buildInputs(t, sc, explicitTC)
 	gTopN, gHist, err := statistics.MergePartTopNAndHistToGlobal(
-		sc, &killer, topNs, hists, explicitTC.numTopN, explicitTC.expBuckets, explicitTC.isIndex,
+		sc, &killer, topNs, hists, explicitTC.histogramOptions(false), explicitTC.isIndex,
 	)
 	require.NoError(t, err)
 	require.NotNil(t, gHist)
@@ -956,7 +949,7 @@ func TestMergePartTopNAndHistToGlobalSingletonFilter(t *testing.T) {
 	}
 	dTopNs, dHists := buildInputs(t, sc, defaultTC)
 	dTopN, dHist, err := statistics.MergePartTopNAndHistToGlobal(
-		sc, &killer, dTopNs, dHists, defaultTC.numTopN, defaultTC.expBuckets, defaultTC.isIndex,
+		sc, &killer, dTopNs, dHists, defaultTC.histogramOptions(true), defaultTC.isIndex,
 	)
 	require.NoError(t, err)
 	require.NotNil(t, dHist)
@@ -978,7 +971,7 @@ func TestMergePartTopNAndHistToGlobalSingletonFilter(t *testing.T) {
 	}
 	smallTopNs, smallHists := buildInputs(t, sc, smallTC)
 	smallGTopN, smallGHist, err := statistics.MergePartTopNAndHistToGlobal(
-		sc, &killer, smallTopNs, smallHists, smallTC.numTopN, smallTC.expBuckets, smallTC.isIndex,
+		sc, &killer, smallTopNs, smallHists, smallTC.histogramOptions(true), smallTC.isIndex,
 	)
 	require.NoError(t, err)
 	require.NotNil(t, smallGHist)
@@ -1001,7 +994,7 @@ func TestMergePartTopNAndHistToGlobalSingletonFilter(t *testing.T) {
 	}
 	exactTopNs, exactHists := buildInputs(t, sc, exactTC)
 	exactGTopN, exactGHist, err := statistics.MergePartTopNAndHistToGlobal(
-		sc, &killer, exactTopNs, exactHists, exactTC.numTopN, exactTC.expBuckets, exactTC.isIndex,
+		sc, &killer, exactTopNs, exactHists, exactTC.histogramOptions(true), exactTC.isIndex,
 	)
 	require.NoError(t, err)
 	require.NotNil(t, exactGHist)
@@ -1010,15 +1003,8 @@ func TestMergePartTopNAndHistToGlobalSingletonFilter(t *testing.T) {
 		"all %d singletons must appear in global TopN; got %d", statistics.DefaultTopNValue, len(exactGTopN.TopN))
 	rowsPreserved(t, exactTC, exactGTopN, exactGHist)
 
-	// 5. The gate follows tidb_analyze_default_num_topn, mirroring
-	// BuildHistAndTopN: with the active default raised to 150,
-	// numTopN=150 prunes singletons, while numTopN=statistics.DefaultTopNValue
-	// (the constant, no longer the active default) is treated as an
-	// explicit user choice and keeps them.
-	oldDefault := vardef.AnalyzeDefaultNumTopN.Load()
-	vardef.AnalyzeDefaultNumTopN.Store(150)
-	defer vardef.AnalyzeDefaultNumTopN.Store(oldDefault)
-
+	// 5. With a planned default of 150, the merge may prune at 150 but
+	// must keep singletons at the compiled-in default of 100.
 	sysvarTC := mergeCase{
 		name:       "sysvar_default_topn_filters_singletons",
 		numTopN:    150,
@@ -1027,7 +1013,7 @@ func TestMergePartTopNAndHistToGlobalSingletonFilter(t *testing.T) {
 	}
 	sTopNs, sHists := buildInputs(t, sc, sysvarTC)
 	sTopN, sHist, err := statistics.MergePartTopNAndHistToGlobal(
-		sc, &killer, sTopNs, sHists, sysvarTC.numTopN, sysvarTC.expBuckets, sysvarTC.isIndex,
+		sc, &killer, sTopNs, sHists, sysvarTC.histogramOptions(true), sysvarTC.isIndex,
 	)
 	require.NoError(t, err)
 	require.NotNil(t, sHist)
@@ -1047,7 +1033,7 @@ func TestMergePartTopNAndHistToGlobalSingletonFilter(t *testing.T) {
 	}
 	cTopNs, cHists := buildInputs(t, sc, constTC)
 	cTopN, cHist, err := statistics.MergePartTopNAndHistToGlobal(
-		sc, &killer, cTopNs, cHists, constTC.numTopN, constTC.expBuckets, constTC.isIndex,
+		sc, &killer, cTopNs, cHists, constTC.histogramOptions(false), constTC.isIndex,
 	)
 	require.NoError(t, err)
 	require.NotNil(t, cHist)
