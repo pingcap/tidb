@@ -479,7 +479,7 @@ mod tests {
     /// Go's 1305 arm rather than the `ErrNoDB` one.
     struct WithDatabase;
     impl Columns for WithDatabase {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
         fn current_database(&self) -> Option<String> {
@@ -490,7 +490,7 @@ mod tests {
     /// A context whose session has `tidb_sysdate_is_now` on.
     struct SysdateIsNow;
     impl Columns for SysdateIsNow {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
         fn sysdate_is_now(&self) -> bool {
@@ -588,7 +588,7 @@ mod tests {
         #[derive(Default)]
         struct Warnings(std::cell::RefCell<Vec<String>>);
         impl Columns for Warnings {
-            fn get(&self, _: &[String]) -> Option<Datum> {
+            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
             fn append_warning(&self, code: u16, message: &str) {
@@ -759,7 +759,7 @@ mod tests {
     fn folding_a_parameter_keeps_context_only_provenance() {
         struct Parameters(Vec<Datum>);
         impl Columns for Parameters {
-            fn get(&self, _: &[String]) -> Option<Datum> {
+            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
             fn param_value(&self, order: usize) -> Result<Datum, EvalError> {

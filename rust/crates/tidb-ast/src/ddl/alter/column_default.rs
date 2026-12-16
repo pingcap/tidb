@@ -25,7 +25,7 @@ use crate::Expr;
 #[derive(Debug, Clone, PartialEq)]
 pub struct AlterColumnDefault {
     /// Existing column name, including optional table/schema qualifiers.
-    pub name: Vec<String>,
+    pub name: crate::NamePath,
     /// New default expression, or `None` for `DROP DEFAULT`.
     pub default_value: Option<Expr>,
 }

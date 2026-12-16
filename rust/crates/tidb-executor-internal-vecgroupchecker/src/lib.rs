@@ -1387,7 +1387,7 @@ use tidb_exprctx::ErrorLevel;
             warnings: std::cell::RefCell<Vec<(u16, String)>>,
         }
         impl Columns for Context {
-            fn get(&self, _: &[String]) -> Option<Datum> {
+            fn get(&self, _: &[tidb_exprctx::Name]) -> Option<Datum> {
                 None
             }
             fn param_value(&self, _: usize) -> Result<Datum, EvalError> {
@@ -1623,7 +1623,7 @@ use tidb_exprctx::ErrorLevel;
             warnings: std::cell::RefCell<Vec<(u16, String)>>,
         }
         impl Columns for Context {
-            fn get(&self, _: &[String]) -> Option<Datum> {
+            fn get(&self, _: &[tidb_exprctx::Name]) -> Option<Datum> {
                 None
             }
             fn truncate_level(&self) -> ErrorLevel {
@@ -1982,7 +1982,7 @@ use tidb_exprctx::ErrorLevel;
             warnings: std::cell::RefCell<Vec<(u16, String)>>,
         }
         impl Columns for Context {
-            fn get(&self, _: &[String]) -> Option<Datum> {
+            fn get(&self, _: &[tidb_exprctx::Name]) -> Option<Datum> {
                 None
             }
             fn truncate_level(&self) -> ErrorLevel {
@@ -2085,7 +2085,7 @@ use tidb_exprctx::ErrorLevel;
         #[derive(Default)]
         struct Warnings(std::cell::RefCell<Vec<(u16, String)>>);
         impl Columns for Warnings {
-            fn get(&self, _: &[String]) -> Option<Datum> {
+            fn get(&self, _: &[tidb_exprctx::Name]) -> Option<Datum> {
                 None
             }
             fn append_warning(&self, code: u16, message: &str) {

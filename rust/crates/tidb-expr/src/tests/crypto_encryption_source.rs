@@ -46,7 +46,7 @@ struct ModeContext {
 }
 
 impl Columns for ModeContext {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
 
@@ -71,7 +71,7 @@ struct PasswordGlobals {
 }
 
 impl Columns for PasswordGlobals {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
 
@@ -1033,7 +1033,7 @@ fn encoding_error_rows_follow_session_charset_conversion() {
     struct GbkSession;
 
     impl crate::column_resolver::ColumnResolver for GbkSession {
-        fn resolve(&self, _: &[String]) -> Option<(usize, FieldType, i64)> {
+        fn resolve(&self, _: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
             None
         }
 
@@ -1047,7 +1047,7 @@ fn encoding_error_rows_follow_session_charset_conversion() {
     }
 
     impl Columns for GbkSession {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 
@@ -1387,7 +1387,7 @@ fn uncompress_rejects_payload_deeper_than_declared_length() {
 struct WarningSink(RefCell<Vec<(u16, String)>>);
 
 impl Columns for WarningSink {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
 

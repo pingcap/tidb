@@ -511,7 +511,7 @@ fn normalized_cast_prints_go_s_name_and_target_type() {
 fn get_uint64_from_constant_resolves_bound_param_marker() {
     struct BoundParams(Vec<Datum>);
     impl crate::Columns for BoundParams {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
         fn param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {

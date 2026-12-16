@@ -34,13 +34,13 @@ impl<'sql> Parser<'sql> {
     /// same argument-parsing shape and preserving `DISTINCT`).
     pub(crate) fn parse_aggregate(&mut self) -> PResult<Expr> {
         let written = self.bump().text.clone();
-        let name = agg_canonical(&written).expect("aggregate name").to_string();
+        let name = tidb_ast::Name::new_static(agg_canonical(&written).expect("aggregate name"));
         let window_name = window_name_as_written(&written);
         self.expect_op("(")?;
         if self.is_op("*") {
             self.advance();
             self.expect_op(")")?;
-            let arg = Expr::Int("1".to_string());
+            let arg = Expr::Int("1".into());
             if self.is_kw("OVER") {
                 self.advance();
                 let over = self.parse_over_clause()?;
@@ -240,9 +240,9 @@ impl<'sql> Parser<'sql> {
     /// why the two restore differently even when equivalent.
     fn parse_over_clause(&mut self) -> PResult<WindowOver> {
         if self.is_op("(") {
-            Ok(WindowOver::Def(self.parse_window_def_body()?))
+            Ok(WindowOver::Def(Box::new(self.parse_window_def_body()?)))
         } else {
-            Ok(WindowOver::Name(self.parse_name()?))
+            Ok(WindowOver::Name(self.parse_ident_name()?))
         }
     }
 
@@ -423,9 +423,9 @@ impl<'sql> Parser<'sql> {
                 return Err(self.err_here("expected a string literal after SEPARATOR"));
             }
             self.advance();
-            self.decode_string(&t.text)
+            tidb_ast::Name::from(self.decode_string(&t.text))
         } else {
-            ",".to_string()
+            tidb_ast::Name::new_inline(",")
         };
         self.expect_op(")")?;
         if self.is_kw("OVER") {
@@ -437,7 +437,7 @@ impl<'sql> Parser<'sql> {
             // aggregate-to-window conversion — see this function's own doc.
             let _ = (order_by, separator);
             return Ok(Expr::Window {
-                name: "GROUP_CONCAT".to_string(),
+                name: "GROUP_CONCAT".into(),
                 args,
                 distinct,
                 ignore_nulls: false,
@@ -446,15 +446,15 @@ impl<'sql> Parser<'sql> {
             });
         }
         Ok(Expr::GroupConcat {
-            written: Some(written.into_owned()),
+            written: Some(tidb_ast::Name::new(&*written)),
             distinct,
             args,
             order_by,
-            separator: tidb_ast::TypedString::new(
+            separator: Box::new(tidb_ast::TypedString::new(
                 separator,
-                self.connection_charset.to_owned(),
-                self.connection_collation.to_owned(),
-            ),
+                self.connection_charset,
+                self.connection_collation,
+            )),
         })
     }
 }
@@ -466,27 +466,27 @@ impl<'sql> Parser<'sql> {
 /// that the `STD`/`STDDEV`/`VARIANCE` synonyms become `STDDEV_POP`/`VAR_POP`.
 /// The spelling is observable: `NewWindowFuncDesc` matches its NOT NULL
 /// fixups against it case-sensitively.
-fn window_name_as_written(written: &str) -> String {
-    match crate::ascii_lower(&written).as_str() {
-        "std" | "stddev" => "STDDEV_POP".to_owned(),
-        "variance" => "VAR_POP".to_owned(),
-        _ => written.to_owned(),
+fn window_name_as_written(written: &str) -> tidb_ast::Name {
+    match crate::ascii_lower(&written).as_bytes() {
+        b"std" | b"stddev" => tidb_ast::Name::new_static("STDDEV_POP"),
+        b"variance" => tidb_ast::Name::new_static("VAR_POP"),
+        _ => tidb_ast::Name::new(written),
     }
 }
 
 pub(super) fn window_func_canonical(name: &str) -> Option<&'static str> {
-    match crate::ascii_upper(&name).as_str() {
-        "ROW_NUMBER" => Some("ROW_NUMBER"),
-        "RANK" => Some("RANK"),
-        "DENSE_RANK" => Some("DENSE_RANK"),
-        "LAG" => Some("LAG"),
-        "LEAD" => Some("LEAD"),
-        "FIRST_VALUE" => Some("FIRST_VALUE"),
-        "LAST_VALUE" => Some("LAST_VALUE"),
-        "NTH_VALUE" => Some("NTH_VALUE"),
-        "NTILE" => Some("NTILE"),
-        "PERCENT_RANK" => Some("PERCENT_RANK"),
-        "CUME_DIST" => Some("CUME_DIST"),
+    match crate::ascii_upper(&name).as_bytes() {
+        b"ROW_NUMBER" => Some("ROW_NUMBER"),
+        b"RANK" => Some("RANK"),
+        b"DENSE_RANK" => Some("DENSE_RANK"),
+        b"LAG" => Some("LAG"),
+        b"LEAD" => Some("LEAD"),
+        b"FIRST_VALUE" => Some("FIRST_VALUE"),
+        b"LAST_VALUE" => Some("LAST_VALUE"),
+        b"NTH_VALUE" => Some("NTH_VALUE"),
+        b"NTILE" => Some("NTILE"),
+        b"PERCENT_RANK" => Some("PERCENT_RANK"),
+        b"CUME_DIST" => Some("CUME_DIST"),
         _ => None,
     }
 }
@@ -495,32 +495,32 @@ pub(super) fn window_func_canonical(name: &str) -> Option<&'static str> {
 /// the name is not a (supported) aggregate. The `STD*`/`VAR*` synonyms fold to
 /// their canonical population forms, matching the Go AST.
 pub(super) fn agg_canonical(name: &str) -> Option<&'static str> {
-    match crate::ascii_upper(&name).as_str() {
-        "COUNT" => Some("COUNT"),
-        "SUM" => Some("SUM"),
+    match crate::ascii_upper(&name).as_bytes() {
+        b"COUNT" => Some("COUNT"),
+        b"SUM" => Some("SUM"),
         // Go `builtinFnSumInt` (`builtin_func.go`'s `isAggregateFunc`).
-        "SUM_INT" => Some("SUM_INT"),
-        "AVG" => Some("AVG"),
-        "MAX" => Some("MAX"),
-        "MIN" => Some("MIN"),
+        b"SUM_INT" => Some("SUM_INT"),
+        b"AVG" => Some("AVG"),
+        b"MAX" => Some("MAX"),
+        b"MIN" => Some("MIN"),
         // Go master `builtinMaxCount` / `builtinMinCount`: one argument, an
         // optional ALL, no DISTINCT.
-        "MAX_COUNT" => Some("MAX_COUNT"),
-        "MIN_COUNT" => Some("MIN_COUNT"),
-        "STD" | "STDDEV" | "STDDEV_POP" => Some("STDDEV_POP"),
-        "STDDEV_SAMP" => Some("STDDEV_SAMP"),
-        "VARIANCE" | "VAR_POP" => Some("VAR_POP"),
-        "VAR_SAMP" => Some("VAR_SAMP"),
-        "BIT_AND" => Some("BIT_AND"),
-        "BIT_OR" => Some("BIT_OR"),
-        "BIT_XOR" => Some("BIT_XOR"),
+        b"MAX_COUNT" => Some("MAX_COUNT"),
+        b"MIN_COUNT" => Some("MIN_COUNT"),
+        b"STD" | b"STDDEV" | b"STDDEV_POP" => Some("STDDEV_POP"),
+        b"STDDEV_SAMP" => Some("STDDEV_SAMP"),
+        b"VARIANCE" | b"VAR_POP" => Some("VAR_POP"),
+        b"VAR_SAMP" => Some("VAR_SAMP"),
+        b"BIT_AND" => Some("BIT_AND"),
+        b"BIT_OR" => Some("BIT_OR"),
+        b"BIT_XOR" => Some("BIT_XOR"),
         // Go's approximate aggregates share argument modifiers and OVER parsing.
-        "APPROX_COUNT_DISTINCT" => Some("APPROX_COUNT_DISTINCT"),
+        b"APPROX_COUNT_DISTINCT" => Some("APPROX_COUNT_DISTINCT"),
         // JSON aggregates reject DISTINCT and fix their arity (1 and 2).
         // APPROX_PERCENTILE permits multiple arguments like APPROX_COUNT_DISTINCT.
-        "JSON_ARRAYAGG" => Some("JSON_ARRAYAGG"),
-        "JSON_OBJECTAGG" => Some("JSON_OBJECTAGG"),
-        "APPROX_PERCENTILE" => Some("APPROX_PERCENTILE"),
+        b"JSON_ARRAYAGG" => Some("JSON_ARRAYAGG"),
+        b"JSON_OBJECTAGG" => Some("JSON_OBJECTAGG"),
+        b"APPROX_PERCENTILE" => Some("APPROX_PERCENTILE"),
         _ => None,
     }
 }

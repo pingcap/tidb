@@ -18,6 +18,9 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
+/// The AST identifier a column path is made of (`tidb_ast::Name`).
+pub use tidb_ast::Name;
+
 pub mod context;
 pub mod optional;
 

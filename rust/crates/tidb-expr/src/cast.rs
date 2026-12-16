@@ -2630,7 +2630,7 @@ mod tests {
     struct WarningContext(RefCell<Vec<(u16, String)>>);
 
     impl crate::Columns for WarningContext {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 
@@ -2677,7 +2677,7 @@ mod tests {
     fn string_owner_batch_typed_json_and_vector_skip_padding_and_packet_gate() {
         struct SmallPacket;
         impl crate::Columns for SmallPacket {
-            fn get(&self, _: &[String]) -> Option<Datum> {
+            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
             fn max_allowed_packet(&self) -> u64 {
@@ -2710,7 +2710,7 @@ mod tests {
     fn string_cast_policy(cast: CastType) {
         struct Policy(tidb_exprctx::context::ErrorLevel, RefCell<Vec<u16>>);
         impl crate::Columns for Policy {
-            fn get(&self, _: &[String]) -> Option<Datum> {
+            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
             fn truncate_level(&self) -> tidb_exprctx::context::ErrorLevel {
@@ -3034,7 +3034,7 @@ mod tests {
         use crate::Columns as _;
         struct Zoned(tidb_datatype::SessionTimeZone);
         impl crate::Columns for Zoned {
-            fn get(&self, _: &[String]) -> Option<Datum> {
+            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
             fn time_zone(&self) -> tidb_datatype::SessionTimeZone {
@@ -3083,7 +3083,7 @@ mod tests {
             warnings: RefCell<Vec<(u16, String)>>,
         }
         impl crate::Columns for ZonedWarnings {
-            fn get(&self, _: &[String]) -> Option<Datum> {
+            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
             fn time_zone(&self) -> tidb_datatype::SessionTimeZone {
@@ -3268,7 +3268,7 @@ mod tests {
     fn duration_to_date_keeps_go_visible_date() {
         struct AtMidnight;
         impl crate::Columns for AtMidnight {
-            fn get(&self, _: &[String]) -> Option<Datum> {
+            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
             fn now(&self) -> Option<(i64, u32, i32)> {
@@ -3295,7 +3295,7 @@ mod tests {
 
         struct Warnings(RefCell<Vec<(u16, String)>>);
         impl crate::Columns for Warnings {
-            fn get(&self, _: &[String]) -> Option<Datum> {
+            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
 
@@ -3433,7 +3433,7 @@ mod tests {
     fn calendar_batch_json_duration_uses_statement_clock() {
         struct Clock;
         impl crate::Columns for Clock {
-            fn get(&self, _: &[String]) -> Option<Datum> {
+            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
             fn now(&self) -> Option<(i64, u32, i32)> {
@@ -3462,7 +3462,7 @@ mod tests {
         );
         struct NoZero(RefCell<Vec<(u16, String)>>);
         impl crate::Columns for NoZero {
-            fn get(&self, _: &[String]) -> Option<Datum> {
+            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
             fn date_modes(&self) -> tidb_datatype::DateModes {

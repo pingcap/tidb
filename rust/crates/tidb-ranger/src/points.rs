@@ -2047,7 +2047,7 @@ mod tests {
         use tidb_expr::constant::{Constant, ParamMarker};
         struct Params(Vec<Datum>);
         impl tidb_exprctx::Columns for Params {
-            fn get(&self, _: &[String]) -> Option<Datum> {
+            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
             fn param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {

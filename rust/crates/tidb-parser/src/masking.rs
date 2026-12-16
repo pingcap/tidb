@@ -62,7 +62,7 @@ impl<'sql> Parser<'sql> {
                 or_replace,
                 if_not_exists,
                 name,
-                table,
+                table: table.into(),
                 column,
                 expr,
                 restrict_ops,
@@ -205,12 +205,27 @@ impl<'sql> Parser<'sql> {
     /// Go's `expectTableName` is `[schema.]table`, not the generic Rust
     /// parser's arbitrary-length dotted path. Its first and second slots use
     /// the same identifier-like token class for this source domain.
-    fn parse_masking_policy_table_name(&mut self) -> PResult<Vec<String>> {
-        let mut name = vec![self.parse_masking_policy_ident_like()?];
+    fn parse_masking_policy_table_name(&mut self) -> PResult<tidb_ast::NamePath> {
+        let mut name = tidb_ast::NamePath::new();
+        name.push(self.parse_masking_policy_ident_like_name()?);
         if self.is_op(".") {
             self.advance();
-            name.push(self.parse_masking_policy_ident_like()?);
+            name.push(self.parse_masking_policy_ident_like_name()?);
         }
         Ok(name)
+    }
+
+    /// [`Parser::parse_masking_policy_ident_like`] as a name-path part.
+    fn parse_masking_policy_ident_like_name(&mut self) -> PResult<tidb_ast::Name> {
+        let token = self.peek().clone();
+        match token.kind {
+            TokenKind::Ident => Ok(tidb_ast::Name::new(&*self.bump().text)),
+            TokenKind::Keyword if !is_reserved(&token.text) => Ok(tidb_ast::Name::new(&*self.bump().text)),
+            TokenKind::Str => {
+                self.advance();
+                Ok(self.decode_string(&token.text).into())
+            }
+            _ => Err(self.err_here("expected a masking-policy identifier")),
+        }
     }
 }

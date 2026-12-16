@@ -1790,13 +1790,13 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
         self.vars.sql_mode().has_strict_mode()
     }
 
-    fn is_local_temporary_table(&self, path: &[String]) -> bool {
+    fn is_local_temporary_table(&self, path: &[tidb_ast::Name]) -> bool {
         self.is_local_temporary_table_path(path)
     }
 
     fn is_not_global_temporary_table(
         &self,
-        path: &[String],
+        path: &[tidb_ast::Name],
     ) -> Result<bool, tidb_planner_core_base::PlanError> {
         let (db, name) = match path {
             [name] => (self.vars.current_db.as_str(), name.as_str()),
@@ -1834,7 +1834,7 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
         self.in_prepare || self.binary_prepared_execution
     }
 
-    fn table_by_name(&self, path: &[String], verb: &'static str) -> Result<(), tidb_planner_core_base::PlanError> {
+    fn table_by_name(&self, path: &[tidb_ast::Name], verb: &'static str) -> Result<(), tidb_planner_core_base::PlanError> {
         use tidb_planner_core_base::PlanError;
         let (database, name) = tidb_infoschema::split_table_path_pub(path, &self.vars.current_db)
             .map_err(|_| PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])))?;
@@ -1868,7 +1868,7 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
 
     fn like_source_info(
         &self,
-        path: &[String],
+        path: &[tidb_ast::Name],
     ) -> Result<Option<tidb_model::GoShared<tidb_model::TableInfo>>, tidb_planner_core_base::PlanError> {
         use tidb_planner_core_base::PlanError;
         let (database, name) = tidb_infoschema::split_table_path_pub(path, &self.vars.current_db)
@@ -1904,7 +1904,7 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
         Session::can_write_read_only_schema(self, db_lower)
     }
 
-    fn resolved_table(&self, path: &[String]) -> Option<(String, tidb_model::GoShared<tidb_model::TableInfo>)> {
+    fn resolved_table(&self, path: &[tidb_ast::Name]) -> Option<(String, tidb_model::GoShared<tidb_model::TableInfo>)> {
         let (database, name) = tidb_infoschema::split_table_path_pub(path, &self.vars.current_db).ok()?;
         let shared = self.lock_catalog().ok()?;
         let catalog = self.txn_ctx_stale_catalog().unwrap_or(&*shared);

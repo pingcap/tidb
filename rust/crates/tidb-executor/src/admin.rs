@@ -156,11 +156,11 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
     /// Resolves a written table path against the current database.
     fn split_table_path(
         &self,
-        path: &[String],
+        path: &[tidb_ast::Name],
     ) -> Result<(String, String), DriverError> {
         match path {
-            [name] => Ok((self.require_current_database()?.to_owned(), name.clone())),
-            [database, name] => Ok((database.clone(), name.clone())),
+            [name] => Ok((self.require_current_database()?.to_owned(), name.to_string())),
+            [database, name] => Ok((database.to_string(), name.to_string())),
             _ => Err(DriverError::unsupported("empty table name")),
         }
     }
@@ -222,7 +222,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
     /// row per distinct table, the schema of `buildChecksumTableSchema`.
     fn admin_checksum_stmt(
         &mut self,
-        tables: &[Vec<String>],
+        tables: &[tidb_ast::NamePath],
     ) -> Result<StmtOutput, DriverError> {
         let mut paths = Vec::with_capacity(tables.len());
         for path in tables {

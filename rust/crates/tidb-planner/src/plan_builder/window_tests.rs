@@ -430,7 +430,7 @@ fn test_an_extension_may_not_add_its_own_partitioning() {
         WindowDef {
             base: None,
             spec: WindowSpec {
-                partition_by: vec![Expr::Column(vec!["a".to_owned()])],
+                partition_by: vec![Expr::Column(tidb_ast::name_path(["a"]))],
                 ..WindowSpec::default()
             },
         },
@@ -438,7 +438,7 @@ fn test_an_extension_may_not_add_its_own_partitioning() {
     let mut extension = WindowDef {
         base: Some("w".to_owned()),
         spec: WindowSpec {
-            partition_by: vec![Expr::Column(vec!["b".to_owned()])],
+            partition_by: vec![Expr::Column(tidb_ast::name_path(["b"]))],
             ..WindowSpec::default()
         },
     };
@@ -453,9 +453,9 @@ fn test_merge_inherits_partitioning_and_clears_the_reference() {
         WindowDef {
             base: None,
             spec: WindowSpec {
-                partition_by: vec![Expr::Column(vec!["a".to_owned()])],
+                partition_by: vec![Expr::Column(tidb_ast::name_path(["a"]))],
                 order_by: vec![OrderItem {
-                    expr: Expr::Column(vec!["b".to_owned()]),
+                    expr: Expr::Column(tidb_ast::name_path(["b"])),
                     desc: true,
                 }],
                 frame: None,
@@ -858,7 +858,7 @@ fn test_window_name_reports_an_unnamed_window() {
 
 #[test]
 fn test_bound_predicates_classify_every_ast_bound() {
-    let one = || Box::new(Expr::Int("1".to_owned()));
+    let one = || Box::new(Expr::Int("1".into()));
     assert!(un_bounded(&AstFrameBound::UnboundedPreceding));
     assert!(un_bounded(&AstFrameBound::UnboundedFollowing));
     assert!(!un_bounded(&AstFrameBound::CurrentRow));
@@ -936,7 +936,7 @@ fn test_spec_equal_matches_gos_nil_arms() {
     let other = WindowDef {
         base: None,
         spec: WindowSpec {
-            partition_by: vec![Expr::Column(vec!["a".to_owned()])],
+            partition_by: vec![Expr::Column(tidb_ast::name_path(["a"]))],
             ..WindowSpec::default()
         },
     };
@@ -950,9 +950,9 @@ fn test_spec_equal_matches_gos_nil_arms() {
 #[test]
 fn test_all_by_items_is_partition_then_order() {
     let spec = WindowSpec {
-        partition_by: vec![Expr::Column(vec!["a".to_owned()])],
+        partition_by: vec![Expr::Column(tidb_ast::name_path(["a"]))],
         order_by: vec![OrderItem {
-            expr: Expr::Column(vec!["b".to_owned()]),
+            expr: Expr::Column(tidb_ast::name_path(["b"])),
             desc: true,
         }],
         frame: Some(AstWindowFrame {
@@ -970,7 +970,7 @@ fn test_all_by_items_is_partition_then_order() {
 #[test]
 fn test_compare_items_is_a_strict_weak_ordering_over_length_and_direction() {
     let item = |name: &str, desc: bool| OrderItem {
-        expr: Expr::Column(vec![name.to_owned()]),
+        expr: Expr::Column(tidb_ast::name_path([name])),
         desc,
     };
     // A shorter prefix sorts first.

@@ -380,7 +380,7 @@ impl ColumnResolver for SchemaNameResolver<'_> {
         self.base.param_value(order)
     }
 
-    fn resolve(&self, path: &[String]) -> Option<(usize, FieldType, i64)> {
+    fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
         let column = self.resolve_column(path)?;
         Some((
             usize::try_from(column.index).ok()?,
@@ -396,18 +396,18 @@ impl ColumnResolver for SchemaNameResolver<'_> {
     /// reach [`crate::find_field_name`] directly; carrying it through the
     /// rewrite would require an error channel the resolver trait does not
     /// have.
-    fn resolve_column(&self, path: &[String]) -> Option<Column> {
+    fn resolve_column(&self, path: &[tidb_ast::Name]) -> Option<Column> {
         let index = find_field_name(self.names, &qualified_name_of(path)).ok()??;
         self.schema.columns.get(index).cloned()
     }
 
-    fn resolve_default(&self, path: &[String]) -> Option<Expression> {
+    fn resolve_default(&self, path: &[tidb_ast::Name]) -> Option<Expression> {
         self.base.resolve_default(path)
     }
 
     fn resolve_default_in_query(
         &self,
-        path: &[String],
+        path: &[tidb_ast::Name],
     ) -> Option<Result<Expression, crate::EvalError>> {
         self.base.resolve_default_in_query(path)
     }
@@ -465,12 +465,12 @@ impl ColumnResolver for SchemaNameResolver<'_> {
 
 /// The `ast.ColumnName` a rewriter path denotes: `["db","t","a"]`,
 /// `["t","a"]` or `["a"]`.
-fn qualified_name_of(path: &[String]) -> QualifiedColumnName {
+fn qualified_name_of(path: &[tidb_ast::Name]) -> QualifiedColumnName {
     let part = |offset: usize| -> IdentifierMetadata {
         path.len()
             .checked_sub(offset)
             .and_then(|at| path.get(at))
-            .map(|raw| IdentifierMetadata::from_parts(raw, CiString::new(raw).lowercase()))
+            .map(|raw| IdentifierMetadata::from_parts(raw.as_str(), CiString::new(raw.as_str()).lowercase()))
             .unwrap_or_default()
     };
     QualifiedColumnName {
@@ -1404,7 +1404,7 @@ mod tests {
 
         struct CountingContext(crate::test_identity::TestSession);
         impl Columns for CountingContext {
-            fn get(&self, _path: &[String]) -> Option<crate::Datum> {
+            fn get(&self, _path: &[tidb_ast::Name]) -> Option<crate::Datum> {
                 None
             }
             fn get_optional_prop_provider(
@@ -1761,7 +1761,7 @@ mod tests {
         schema.columns[0].orig_name = "test.t1.a".to_owned();
         schema.columns[1].index = 5;
         let resolver = SchemaNameResolver::new(&NoResolver, &schema, &names);
-        let path = |parts: &[&str]| -> Vec<String> {
+        let path = |parts: &[&str]| -> tidb_ast::NamePath {
             parts.iter().map(|part| (*part).to_owned()).collect()
         };
 

@@ -149,7 +149,7 @@ pub fn build_range_bounds_with_unsigned(
 /// ordinary lexicographic upper bound rather than a fabricated string or
 /// integer maximum.
 pub fn build_range_columns_bounds(
-    columns: &[Vec<String>],
+    columns: &[tidb_ast::NamePath],
     definitions: &[PartitionDefinition],
     names: &[String],
     types: &[FieldType],
@@ -199,7 +199,7 @@ pub fn build_range_columns_bounds(
         if !super::table_partition_list::list_columns_type_allowed(&field_type) {
             return Err(tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_NOT_ALLOWED_TYPE_IN_PARTITION.gen_with_stack_by_args(&[(name.clone()).to_string().into()])));
         }
-        dependency_names.push(name.clone());
+        dependency_names.push(name.to_string());
         field_types.push(field_type);
     }
 

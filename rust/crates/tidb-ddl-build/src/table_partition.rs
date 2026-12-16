@@ -138,7 +138,7 @@ pub fn build_table_partitioning(
         .map(|partitioning| {
             build_table_partition_info(
                 partitioning,
-                create.name.last().map(String::as_str),
+                create.name.last().map(|part| part.as_str()),
                 None,
                 names,
                 types,
@@ -617,7 +617,7 @@ pub fn apply_update_indexes(
 /// indexes and no handle (`partition.go:4710`), so a bare heap table keeps
 /// its empty list and legally hashes the empty stream.
 fn build_key_partition_columns(
-    columns: &[Vec<String>],
+    columns: &[tidb_ast::NamePath],
     names: &[String],
     types: &[FieldType],
     handle_offsets: &[usize],
@@ -657,7 +657,7 @@ fn build_key_partition_columns(
         columns
             .iter()
             .map(|path| {
-                path.last().cloned().ok_or_else(|| {
+                path.last().map(|name| name.to_string()).ok_or_else(|| {
                     tidb_terror::MysqlError::from_terror(
                         &tidb_dbterror::ERR_WRONG_TYPE_COLUMN_VALUE
                             .gen_with_stack_by_args(&[]),
@@ -1027,7 +1027,7 @@ fn check_partition_expression_type(
     // `Field 'a'`. The assertion does not look through parentheses; that is
     // why `unwrap_parentheses` has no place here.
     if let (Expr::Column(path), None) = (expr, stored_names) {
-        let name = path.last().cloned().unwrap_or_else(|| "?".to_owned());
+        let name = path.last().map(ToString::to_string).unwrap_or_else(|| "?".to_owned());
         return Err(tidb_terror::MysqlError::from_terror(
             &tidb_dbterror::ERR_NOT_ALLOWED_TYPE_IN_PARTITION
                 .gen_with_stack_by_args(&[(go_to_lower(&name)).to_string().into()]),
@@ -1038,7 +1038,7 @@ fn check_partition_expression_type(
     // `schema.table.col` lowercased when the expression is the stored text
     // ALTER TABLE ... PARTITION BY rebuilds, the bare name otherwise.
     if let Expr::Column(path) = unwrap_parentheses(expr) {
-        let column = path.last().cloned().unwrap_or_else(|| "?".to_owned());
+        let column = path.last().map(ToString::to_string).unwrap_or_else(|| "?".to_owned());
         let name = match stored_names {
             Some((schema, table)) => {
                 format!("{}.{}.{}", go_to_lower(schema), go_to_lower(table), go_to_lower(&column))
@@ -1899,7 +1899,7 @@ fn partition_info_for(
         let written = method
             .columns
             .iter()
-            .filter_map(|path| path.last().cloned())
+            .filter_map(|path| path.last().map(|name| name.to_string()))
             .collect::<Vec<_>>();
         // Go `buildTablePartitionInfo`: `PARTITION BY KEY` with no column
         // list stores the PRIMARY KEY's columns and records that it filled

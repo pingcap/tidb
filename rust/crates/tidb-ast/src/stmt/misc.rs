@@ -117,8 +117,8 @@ pub struct CreateStatisticsStmt {
     pub if_not_exists: bool,
     pub name: String,
     pub stats_type: ExtendedStatsType,
-    pub table: Vec<String>,
-    pub columns: Vec<Vec<String>>,
+    pub table: crate::NamePath,
+    pub columns: Vec<crate::NamePath>,
 }
 
 /// Server-control and help statements.

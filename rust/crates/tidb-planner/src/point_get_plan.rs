@@ -894,7 +894,7 @@ fn fast_dml_point_output(table: &TableCommon) -> FastPointOutput {
 /// `Name.Schema` -- so `SELECT nosuch.t.a FROM t WHERE id = 1` is a point get
 /// that answers, where the ordinary planner would refuse the qualifier
 /// (1054).
-pub fn point_get_column_path(path: &[String]) -> &[String] {
+pub fn point_get_column_path(path: &[tidb_ast::Name]) -> &[tidb_ast::Name] {
     &path[path.len().saturating_sub(2)..]
 }
 
@@ -909,7 +909,7 @@ pub fn fast_point_output(select: &tidb_ast::SelectStmt, scope: &FromScope) -> Op
                 alias,
             } => {
                 let (offset, field_type, _) = resolver.resolve(point_get_column_path(path))?;
-                let name = alias.clone().unwrap_or_else(|| {
+                let name = alias.as_deref().map(str::to_owned).unwrap_or_else(|| {
                     default_field_display_name(&select.fields, field_index, expr)
                 });
                 offsets.push(offset);
@@ -928,8 +928,8 @@ pub fn fast_point_output(select: &tidb_ast::SelectStmt, scope: &FromScope) -> Op
                     .original_text(field_index)
                     .and_then(|text| text.split(|byte| *byte == b'(').next())
                     .map(|text| String::from_utf8_lossy(text.trim_ascii_end()).into_owned())
-                    .unwrap_or_else(|| name.clone());
-                let name = alias.clone().unwrap_or_else(|| format!("{written}()"));
+                    .unwrap_or_else(|| name.to_string());
+                let name = alias.as_deref().map(str::to_owned).unwrap_or_else(|| format!("{written}()"));
                 offsets.push(ROW_CHECKSUM_OUTPUT_OFFSET);
                 columns.push((name, row_checksum_field_type()));
             }
@@ -1670,11 +1670,11 @@ fn point_equal_pairs_visiting(
                 (value, None)
             };
             let mut pair = NameValuePair {
-                column: name.clone(),
+                column: name.to_string(),
                 table: column
                     .len()
                     .checked_sub(2)
-                    .map(|position| column[position].clone()),
+                    .map(|position| column[position].to_string()),
                 value,
                 marker,
             };
@@ -1812,7 +1812,7 @@ pub fn try_point_get(
                 table_ref
                     .alias
                     .as_deref()
-                    .or_else(|| table_ref.name.last().map(String::as_str))
+                    .or_else(|| table_ref.name.last().map(|part| part.as_str()))
                     .unwrap_or_default()
             });
             point_equal_pairs_visiting(where_clause, &mut pairs, zone, &[], &mut |pair| {
@@ -1886,7 +1886,7 @@ pub fn try_point_get(
         let visible = table_ref
             .alias
             .as_deref()
-            .or_else(|| table_ref.name.last().map(String::as_str))
+            .or_else(|| table_ref.name.last().map(|part| part.as_str()))
             .unwrap_or_default();
         if pairs.iter().any(|pair| {
             pair.table
@@ -2184,7 +2184,7 @@ pub fn static_global_index_point_lookup(
     let Some(where_clause) = select.where_clause.as_ref() else {
         return false;
     };
-    let (column_name, column_names, batch): (&str, &[String], bool) =
+    let (column_name, column_names, batch): (&str, &[tidb_ast::Name], bool) =
         match unparen_expression(where_clause) {
             tidb_ast::Expr::Binary(tidb_ast::BinaryOp::Eq, left, right) => {
                 let left = unparen_expression(left);
@@ -2262,7 +2262,7 @@ pub fn static_global_index_point_lookup(
 // table (`buildSchemaFromFields`, `getNameValuePairs`); a schema qualifier is
 // never read, whatever it names.
 fn table_column_matches(
-    names: &[String],
+    names: &[tidb_ast::Name],
     table_ref: &tidb_ast::TableRef,
     table_name: &str,
 ) -> bool {
@@ -2372,7 +2372,7 @@ pub fn get_hash_or_key_partition_column_name(table: &tidb_model::TableInfo) -> O
         return None;
     }
     match tidb_model::generated_expr::parse_expression(&pi.expr).ok()? {
-        tidb_ast::Expr::Column(name) => name.last().cloned(),
+        tidb_ast::Expr::Column(name) => name.last().map(ToString::to_string),
         _ => None,
     }
 }

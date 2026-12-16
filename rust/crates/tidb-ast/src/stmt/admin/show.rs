@@ -22,7 +22,7 @@ use super::*;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminShowNextRowIdStmt {
     /// The table whose next row ID is requested.
-    pub table: Vec<String>,
+    pub table: crate::NamePath,
 }
 
 impl AdminShowNextRowIdStmt {

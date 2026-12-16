@@ -158,15 +158,15 @@ mod tests {
     #[test]
     fn vector_functions_are_reachable_from_the_sql_expression_path() {
         let expression = tidb_ast::Expr::Func {
-            name: "vec_l2_distance".to_owned(),
+            name: "vec_l2_distance".into(),
             args: vec![
                 tidb_ast::Expr::Func {
-                    name: "vec_from_text".to_owned(),
+                    name: "vec_from_text".into(),
                     args: vec![tidb_ast::Expr::String("[0,0]".to_owned())],
                     origin_position: 0,
                 },
                 tidb_ast::Expr::Func {
-                    name: "vec_from_text".to_owned(),
+                    name: "vec_from_text".into(),
                     args: vec![tidb_ast::Expr::String("[3,4]".to_owned())],
                     origin_position: 0,
                 },

@@ -231,7 +231,7 @@ mod tests {
 
     struct Paris;
     impl Columns for Paris {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 

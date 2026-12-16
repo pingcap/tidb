@@ -225,7 +225,7 @@ pub fn parse_with_warnings(sql: &str) -> PResult<ParseOutput> {
     let statement = parse_one_with_parser(sql, &mut parser)?;
     Ok(ParseOutput {
         statement,
-        warnings: parser.warnings,
+        warnings: std::mem::take(&mut parser.warnings),
     })
 }
 
@@ -235,7 +235,7 @@ pub fn parse_with_sql_mode_and_warnings(sql: &str, sql_mode: SqlMode) -> PResult
     let statement = parse_one_with_parser(sql, &mut parser)?;
     Ok(ParseOutput {
         statement,
-        warnings: parser.warnings,
+        warnings: std::mem::take(&mut parser.warnings),
     })
 }
 
@@ -249,7 +249,7 @@ pub fn parse_with_sql_mode_config_and_warnings(
     let statement = parse_one_with_parser(sql, &mut parser)?;
     Ok(ParseOutput {
         statement,
-        warnings: parser.warnings,
+        warnings: std::mem::take(&mut parser.warnings),
     })
 }
 
@@ -265,7 +265,7 @@ pub fn parse_with_connection_and_warnings(
     let statement = parse_one_with_parser(sql, &mut parser)?;
     Ok(ParseOutput {
         statement,
-        warnings: parser.warnings,
+        warnings: std::mem::take(&mut parser.warnings),
     })
 }
 
@@ -557,7 +557,7 @@ pub fn parse_multi_with_connection_and_warnings(
     let mut parser =
         Parser::new_with_full_configuration(sql, false, SqlMode::default(), charset, collation);
     let statements = parse_multi_with_parser(sql, &mut parser)?;
-    Ok((statements, parser.warnings))
+    Ok((statements, std::mem::take(&mut parser.warnings)))
 }
 
 /// Whether `sql` provably holds EXACTLY ONE statement, decided without a
@@ -883,6 +883,46 @@ struct Parser<'sql> {
     scanner_error: Option<(usize, ParseError)>,
 }
 
+impl Drop for Parser<'_> {
+    fn drop(&mut self) {
+        recycle_token_buffer(std::mem::take(&mut self.toks));
+    }
+}
+
+/// Token buffers kept for reuse are at most this many tokens; a larger one
+/// (a huge statement) is freed rather than held by the thread.
+const RECYCLED_TOKEN_CAPACITY: usize = 4096;
+
+thread_local! {
+    /// One empty token buffer per thread, so a parse reuses the previous
+    /// parse's allocation.
+    static TOKEN_BUFFER: Cell<Vec<BorrowedToken<'static>>> = const { Cell::new(Vec::new()) };
+}
+
+/// The thread's spare token buffer (empty), or a new one. The in-place
+/// collect over the empty buffer only re-labels its token lifetime and keeps
+/// the allocation.
+fn take_token_buffer<'sql>() -> Vec<BorrowedToken<'sql>> {
+    TOKEN_BUFFER
+        .with(Cell::take)
+        .into_iter()
+        .map(|_| -> BorrowedToken<'sql> { unreachable!("the spare token buffer is empty") })
+        .collect()
+}
+
+/// Returns a parser's token buffer, emptied, for the thread's next parse.
+fn recycle_token_buffer(mut toks: Vec<BorrowedToken<'_>>) {
+    toks.clear();
+    if toks.capacity() == 0 || toks.capacity() > RECYCLED_TOKEN_CAPACITY {
+        return;
+    }
+    let spare: Vec<BorrowedToken<'static>> = toks
+        .into_iter()
+        .map(|_| -> BorrowedToken<'static> { unreachable!("the buffer was cleared") })
+        .collect();
+    TOKEN_BUFFER.with(|cell| cell.set(spare));
+}
+
 /// Bounds user-controlled nesting before recursive parsing can exhaust the
 /// parser stack. This is Go's `maxParenthesesDepth` guard.
 const MAX_PARENTHESES_DEPTH: usize = 10_000;
@@ -890,6 +930,10 @@ const MAX_AST_DEPTH: usize = MAX_PARENTHESES_DEPTH + 64;
 const LARGE_AST_VISIT_TOKEN_THRESHOLD: usize = 4_096;
 
 fn parentheses_depth_error(toks: &[BorrowedToken<'_>]) -> Option<ParseError> {
+    // The depth never exceeds the number of tokens.
+    if toks.len() <= MAX_PARENTHESES_DEPTH {
+        return None;
+    }
     let mut depth = 0;
     for token in toks {
         if token.kind == TokenKind::Op && token.text == "(" {
@@ -913,6 +957,10 @@ fn parentheses_depth_error(toks: &[BorrowedToken<'_>]) -> Option<ParseError> {
 }
 
 fn recursive_ast_depth_error(toks: &[BorrowedToken<'_>]) -> Option<ParseError> {
+    // Neither depth exceeds the number of tokens.
+    if toks.len() <= MAX_AST_DEPTH {
+        return None;
+    }
     let mut unary_depth = 0;
     let mut case_depth = 0;
     for token in toks {
@@ -1076,7 +1124,7 @@ impl<'sql> Parser<'sql> {
             .with_sql_mode(sql_mode)
             .with_client(encodings.charset_client);
         lexer.set_support_window_func(support_window_functions);
-        let (toks, lexer_warnings) = lexer.tokenize_borrowed_with_warnings();
+        let (toks, lexer_warnings) = lexer.tokenize_borrowed_into(take_token_buffer());
         let paren_depth_error = parentheses_depth_error(&toks);
         let recursive_ast_depth_error = recursive_ast_depth_error(&toks);
         let mut parser = Parser {
@@ -1262,11 +1310,8 @@ impl<'sql> Parser<'sql> {
     /// slice of this parser's source: the client's exact bytes, which the
     /// node's `Text()` decodes with the client encoding (spelling a
     /// non-printable string literal in hex) and `OriginalText()` returns.
-    fn source_text(&self, text: &str) -> (Option<Encoding>, Vec<u8>) {
-        (
-            Some(self.text_encoding()),
-            raw_bytes::str_to_bytes(text).into_owned(),
-        )
+    fn source_text<'t>(&self, text: &'t str) -> (Option<Encoding>, Cow<'t, [u8]>) {
+        (Some(self.text_encoding()), raw_bytes::str_to_bytes(text))
     }
 
     /// Consumes the next token and decodes it as a string literal. The
@@ -1291,6 +1336,14 @@ impl<'sql> Parser<'sql> {
 
     /// A name slot's text. A name WRITTEN as a string literal is decoded like
     /// one, so it obeys the same `NO_BACKSLASH_ESCAPES` rule the literal does.
+    fn table_name_token_name(&self, token: BorrowedToken<'_>) -> tidb_ast::Name {
+        match token.kind {
+            TokenKind::Str | TokenKind::UserVar => self.table_name_token_text(token).into(),
+            _ => normalize_name(&token.text),
+        }
+    }
+
+    /// [`Parser::table_name_token_name`] as an owned `String`.
     fn table_name_token_text(&self, token: BorrowedToken<'_>) -> String {
         match token.kind {
             TokenKind::Str => self.decode_string(&token.text),
@@ -2040,13 +2093,24 @@ impl<'sql> Parser<'sql> {
     /// Parses a dotted name path from Go's wider `isIdentLike` slots. This
     /// neutral primitive is shared by standalone FLUSH tables and ADMIN SHOW
     /// NEXT_ROW_ID; neither domain owns the other's grammar.
-    fn parse_ident_like_name_path(&mut self) -> PResult<Vec<String>> {
-        let mut path = vec![self.parse_ident_like_name()?];
+    fn parse_ident_like_name_path(&mut self) -> PResult<tidb_ast::NamePath> {
+        let mut path = tidb_ast::NamePath::new();
+        path.push(self.parse_ident_like_name_part()?);
         while self.is_op(".") {
             self.advance();
-            path.push(self.parse_ident_like_name()?);
+            path.push(self.parse_ident_like_name_part()?);
         }
         Ok(path)
+    }
+
+    /// [`Parser::parse_ident_like_name`] as a name-path part.
+    fn parse_ident_like_name_part(&mut self) -> PResult<tidb_ast::Name> {
+        if is_ident_like_name(self.peek()) {
+            let token = self.bump();
+            Ok(self.table_name_token_name(token))
+        } else {
+            Err(self.err_here("expected an identifier-like name"))
+        }
     }
 
     fn parse_ident_like_name(&mut self) -> PResult<String> {
@@ -2145,6 +2209,15 @@ impl<'sql> Parser<'sql> {
         }
     }
 
+    /// [`Parser::parse_name`] as a [`tidb_ast::Name`].
+    fn parse_ident_name(&mut self) -> PResult<tidb_ast::Name> {
+        if self.peek().kind == TokenKind::Ident {
+            Ok(normalize_name(&self.bump().text))
+        } else {
+            Err(self.err_here("expected identifier"))
+        }
+    }
+
     /// Parses a single identifier name, ALSO accepting a non-reserved
     /// keyword (real MySQL/TiDB grammar: a non-reserved keyword — e.g.
     /// `UUID`, `STATUS` — is usable as a bare table/column name anywhere
@@ -2157,6 +2230,17 @@ impl<'sql> Parser<'sql> {
     /// so other identifier positions keep using the stricter
     /// `parse_name` until individually confirmed to share this same
     /// broader acceptance.
+    /// [`Self::parse_name_or_keyword`] as a [`tidb_ast::Name`], without a heap
+    /// copy for a short name.
+    fn parse_name_or_keyword_name(&mut self) -> PResult<tidb_ast::Name> {
+        let t = self.peek();
+        if t.kind == TokenKind::Ident || (t.kind == TokenKind::Keyword && !is_reserved(&t.text)) {
+            Ok(normalize_name(&self.bump().text))
+        } else {
+            Err(self.err_here("expected identifier"))
+        }
+    }
+
     fn parse_name_or_keyword(&mut self) -> PResult<String> {
         let t = self.peek();
         if t.kind == TokenKind::Ident || (t.kind == TokenKind::Keyword && !is_reserved(&t.text)) {
@@ -2241,8 +2325,9 @@ impl<'sql> Parser<'sql> {
     /// Parses a dotted name path `a`, `a.b`, `a.b.c`. Each segment may be a
     /// non-reserved keyword (see [`Parser::parse_name_or_keyword`]'s own
     /// doc) — e.g. `t.uuid` is real, valid MySQL grammar.
-    fn parse_name_path(&mut self) -> PResult<Vec<String>> {
-        let mut path = vec![self.parse_name_or_keyword()?];
+    fn parse_name_path(&mut self) -> PResult<tidb_ast::NamePath> {
+        let mut path = tidb_ast::NamePath::new();
+        path.push(self.parse_name_or_keyword_name()?);
         while self.is_op(".") && is_name_or_keyword(self.peek_n(1)) {
             // A ColumnName has at most schema.table.column components in
             // TiDB's Go AST. Rejecting a fourth component here keeps the
@@ -2252,7 +2337,7 @@ impl<'sql> Parser<'sql> {
                 return Err(self.err_here("name path has too many components"));
             }
             self.advance(); // '.'
-            path.push(self.parse_name_or_keyword()?);
+            path.push(self.parse_name_or_keyword_name()?);
         }
         Ok(path)
     }
@@ -2262,19 +2347,19 @@ impl<'sql> Parser<'sql> {
     /// intentionally different from a generic column-name path: it has at
     /// most two components, accepts quoted/user-variable/charset tokens in
     /// the first slot, and uses the Go parser's broader second-slot boundary.
-    pub(crate) fn parse_table_name(&mut self) -> PResult<Vec<String>> {
+    pub(crate) fn parse_table_name(&mut self) -> PResult<tidb_ast::NamePath> {
         if self.is_op("*") && self.is_op_at(1, ".") {
             self.advance();
             self.advance();
             let token = self.bump();
-            return Ok(vec!["*".to_owned(), self.table_name_token_text(token)]);
+            return Ok(tidb_ast::name_path([tidb_ast::Name::new_inline("*"), self.table_name_token_name(token)]));
         }
 
         let token = self.bump();
         if !is_table_name_first_token(&token) {
             return Err(self.err_here("expected table name"));
         }
-        let first = self.table_name_token_text(token);
+        let first = self.table_name_token_name(token);
         if self.is_op(".") && !self.is_op_at(1, "*") {
             self.advance();
             let second = self.bump();
@@ -2287,20 +2372,21 @@ impl<'sql> Parser<'sql> {
             if first.trim().is_empty() {
                 return Err(self.err_here("incorrect database name"));
             }
-            Ok(vec![first, self.table_name_token_text(second)])
+            Ok(tidb_ast::name_path([first, self.table_name_token_name(second)]))
         } else {
-            Ok(vec![first])
+            Ok(tidb_ast::name_path([first]))
         }
     }
 
     /// Direct translation of `parser_helpers.go::parseColumnName` for AST
     /// slots that require a column name rather than a generic dotted path.
-    pub(crate) fn parse_column_name_path(&mut self) -> PResult<Vec<String>> {
+    pub(crate) fn parse_column_name_path(&mut self) -> PResult<tidb_ast::NamePath> {
         let first = self.bump();
         if first.kind == TokenKind::Str || !is_ident_like_name(&first) {
             return Err(self.err_here("expected column name"));
         }
-        let mut path = vec![self.table_name_token_text(first)];
+        let mut path = tidb_ast::NamePath::new();
+        path.push(self.table_name_token_name(first));
         while self.is_op(".") {
             if path.len() == 3 {
                 return Err(self.err_here("column name has too many components"));
@@ -2308,14 +2394,14 @@ impl<'sql> Parser<'sql> {
             self.advance();
             if self.is_op("*") {
                 self.advance();
-                path.push("*".to_owned());
+                path.push(tidb_ast::Name::new_inline("*"));
                 return Ok(path);
             }
             let component = self.bump();
             if !is_ident_like_name(&component) {
                 return Err(self.err_here("expected column name component"));
             }
-            path.push(self.table_name_token_text(component));
+            path.push(self.table_name_token_name(component));
         }
         Ok(path)
     }
@@ -2325,6 +2411,16 @@ impl<'sql> Parser<'sql> {
 /// identifier, or a non-reserved keyword.
 fn is_name_or_keyword(t: &BorrowedToken<'_>) -> bool {
     t.kind == TokenKind::Ident || (t.kind == TokenKind::Keyword && !is_reserved(&t.text))
+}
+
+/// [`normalize_identifier`] into a [`tidb_ast::Name`]: a short name is stored
+/// inline, without an allocation.
+fn normalize_name(name: &str) -> tidb_ast::Name {
+    if name.contains('\u{fffd}') {
+        tidb_ast::Name::new(name.replace('\u{fffd}', "?"))
+    } else {
+        tidb_ast::Name::new(name)
+    }
 }
 
 fn normalize_identifier(name: Cow<'_, str>) -> String {
@@ -2398,11 +2494,12 @@ impl AsciiFolded {
         Self { inline, len: bytes.len(), heap: None }
     }
 
-    pub(crate) fn as_str(&self) -> &str {
+    /// The folded bytes; callers match them against byte literals, so no
+    /// UTF-8 re-validation is needed.
+    pub(crate) fn as_bytes(&self) -> &[u8] {
         match &self.heap {
-            Some(heap) => heap,
-            // Only ASCII letters' case changed, so the UTF-8 stays valid.
-            None => std::str::from_utf8(&self.inline[..self.len]).expect("ASCII case folding keeps UTF-8 valid"),
+            Some(heap) => heap.as_bytes(),
+            None => &self.inline[..self.len],
         }
     }
 }

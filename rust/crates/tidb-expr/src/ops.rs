@@ -1467,7 +1467,7 @@ mod tests {
     struct WarningLog(std::cell::RefCell<Vec<(u16, String)>>);
 
     impl crate::Columns for WarningLog {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
         fn append_warning(&self, code: u16, message: &str) {
@@ -1502,7 +1502,7 @@ mod tests {
     }
 
     impl crate::Columns for TemporalContext {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 
@@ -2250,7 +2250,7 @@ use tidb_charset::Collation;
     fn decimal_integer_division_small_coefficients_match_bounded_kernel() {
         struct Precision(u32);
         impl crate::Columns for Precision {
-            fn get(&self, _: &[String]) -> Option<Datum> {
+            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
             fn div_precision_increment(&self) -> u32 {

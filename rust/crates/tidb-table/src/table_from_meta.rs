@@ -593,7 +593,7 @@ fn table_from_meta_impl(
             // DATE/DATETIME/TIMESTAMP alone, and a string column's
             // `DEFAULT 'current_date'` is that text.
             let marker = tidb_ast::Expr::Func {
-                name: "CURRENT_DATE".to_owned(),
+                name: "CURRENT_DATE".into(),
                 args: Vec::new(),
                 origin_position: 0,
             };

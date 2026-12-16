@@ -7992,7 +7992,7 @@ fn result_columns(
         .enumerate()
         .filter_map(|(index, field)| match field {
             tidb_ast::SelectField::Expr { expr, alias } => {
-                Some(alias.clone().unwrap_or_else(|| {
+                Some(alias.as_deref().map(str::to_owned).unwrap_or_else(|| {
                     super::default_field_display_name(&select.fields, index, expr)
                 }))
             }

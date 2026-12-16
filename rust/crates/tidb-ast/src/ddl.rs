@@ -279,7 +279,7 @@ pub struct DropIndexStmt {
     /// The local index name.
     pub name: String,
     /// The table that owns the index.
-    pub table: Vec<String>,
+    pub table: crate::NamePath,
     /// The optional non-default online DDL algorithm.
     pub algorithm: Option<DropIndexAlgorithm>,
     /// The optional non-default online DDL lock mode.
@@ -334,7 +334,7 @@ impl DropIndexStmt {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenameTableStmt {
     /// Each `(old_name, new_name)` pair, in written order.
-    pub pairs: Vec<(Vec<String>, Vec<String>)>,
+    pub pairs: Vec<(crate::NamePath, crate::NamePath)>,
 }
 
 impl RenameTableStmt {
@@ -368,7 +368,7 @@ pub struct DropTableStmt {
     /// exact per-name semantics, confirmed via `gorun`).
     pub if_exists: bool,
     /// Each table's name path, in written order.
-    pub names: Vec<Vec<String>>,
+    pub names: Vec<crate::NamePath>,
 }
 
 /// The temporary-ness of a `DROP ... TABLE` (`DROP TABLE` vs `DROP
@@ -478,7 +478,7 @@ pub struct CreateIndexStmt {
     /// Index identifier.
     pub name: String,
     /// Target table path.
-    pub table: Vec<String>,
+    pub table: crate::NamePath,
     /// Ordered key parts.
     pub parts: Vec<IndexPart>,
     /// Source-visible index options.
@@ -557,7 +557,7 @@ fn push_index_parts(out: &mut String, parts: &[IndexPart]) {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AlterTableStmt {
     /// The table name path.
-    pub name: Vec<String>,
+    pub name: crate::NamePath,
     /// Alteration actions in source order.
     pub actions: Vec<AlterTableAction>,
 }
@@ -650,7 +650,7 @@ pub struct SplitRegionStmt {
     /// Whether the input used the `PARTITION` prefix before `TABLE`.
     pub partition_syntax: bool,
     /// The target table name path.
-    pub table: Vec<String>,
+    pub table: crate::NamePath,
     /// Optional partition names after the table name.
     pub partitions: Vec<String>,
     /// Optional secondary-index name.
@@ -1404,7 +1404,7 @@ pub enum AlterTableAction {
         /// Whether a missing source column is ignored.
         if_exists: bool,
         /// The column's current name.
-        old_name: Vec<String>,
+        old_name: crate::NamePath,
         /// The new name (in `column.name`) and new type/options.
         column: ColumnDef,
         /// Where to move it; `Default` leaves it at its current position.
@@ -1421,7 +1421,7 @@ pub enum AlterTableAction {
     /// Go AST's normalization.
     RenameTable {
         /// The table's new name path.
-        new_name: Vec<String>,
+        new_name: crate::NamePath,
     },
     /// `ADD` followed by any Go index-bearing constraint class: primary,
     /// unique, ordinary, fulltext, vector, or columnar. All options remain
@@ -1473,7 +1473,7 @@ pub enum AlterTableAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlterOrderItem {
     /// Column path accepted by Go's `parseColumnName`.
-    pub column: Vec<String>,
+    pub column: crate::NamePath,
     /// Whether the source requested descending order.
     pub desc: bool,
 }
@@ -1493,7 +1493,7 @@ impl AlterOrderItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactTableStmt {
     /// Go `Table`.
-    pub table: Vec<String>,
+    pub table: crate::NamePath,
     /// Go `PartitionNames`.
     pub partition_names: Vec<String>,
     /// Go `ReplicaKind`.
@@ -2298,7 +2298,7 @@ mod tests {
                 is_hypo: false,
                 if_exists: true,
                 name: "idx`name".to_owned(),
-                table: vec!["app".to_owned(), "orders".to_owned()],
+                table: crate::name_path(["app", "orders"]),
                 algorithm: Some(DropIndexAlgorithm::Inplace),
                 lock: Some(DropIndexLock::Exclusive),
             }),
@@ -2309,7 +2309,7 @@ mod tests {
                 is_hypo: false,
                 if_exists: false,
                 name: "idx".to_owned(),
-                table: vec!["t".to_owned()],
+                table: crate::name_path(["t"]),
                 algorithm: None,
                 lock: Some(DropIndexLock::Shared),
             }),

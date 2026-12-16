@@ -1069,8 +1069,7 @@ fn strip_column_qualifier(expr: &Expr) -> Expr {
         fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
             if let Some(Expr::Column(path)) = node.downcast_mut::<Expr>() {
                 if path.len() > 1 {
-                    let name = path.pop().unwrap_or_default();
-                    *path = vec![name];
+                    path.drain(..path.len() - 1);
                 }
             }
             false
@@ -1147,8 +1146,8 @@ fn set_internal_aggregates(sel: &mut SelectStmt, renames: &[(String, &'static st
             continue;
         };
         if let Some((_, to)) = renames.iter().find(|(candidate, _)| candidate == alias) {
-            *name = to.to_uppercase();
-            *written = Some((*to).to_owned());
+            *name = tidb_ast::StrExt::to_uppercase_smolstr(*to);
+            *written = Some(tidb_ast::Name::new_static(to));
         }
     }
 }
@@ -1578,7 +1577,7 @@ fn build_full_update_agg_expr(sctx: Parse<'_>, ac: &AggColInfo) -> Result<String
 fn group_key_base_col_expr_at_offset(mv_sel: &SelectStmt, mv_offset: usize) -> Result<String, String> {
     match mv_sel.fields.fields().get(mv_offset) {
         None => Err(format!("invalid mv offset {mv_offset}")),
-        Some(SelectField::Expr { expr: Expr::Column(path), .. }) => Ok(path.last().cloned().unwrap_or_default()),
+        Some(SelectField::Expr { expr: Expr::Column(path), .. }) => Ok(path.last().map(ToString::to_string).unwrap_or_default()),
         Some(_) => Err(format!("mv field at offset {mv_offset} is not a group key column")),
     }
 }
@@ -1711,7 +1710,7 @@ pub fn build_complete_diff_source(
         let SelectField::Expr { alias, .. } = f else {
             return Err(format!("materialized view {name} select field {i} is nil"));
         };
-        *alias = Some(mv_columns[i].name.original().to_owned());
+        *alias = Some(mv_columns[i].name.original().into());
     }
 
     let group_key_offsets = extract_group_key_offsets_from_mv_select(&mv_sel)?;
@@ -2142,7 +2141,7 @@ mod mlog_commit_ts_stats_tests {
     struct EstimationContext(MLogCommitTSEstimation);
 
     impl Columns for EstimationContext {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 

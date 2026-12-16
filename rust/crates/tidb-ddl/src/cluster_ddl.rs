@@ -2187,7 +2187,7 @@ fn drop_foreign_key(info: &mut TableInfo, name: &str) -> Result<(), DdlPlanError
 }
 
 pub fn split_name(
-    path: &[String],
+    path: &[tidb_ast::Name],
     default_schema: &str,
     what: &str,
 ) -> Result<(String, String), DdlAdmissionError> {
@@ -2210,8 +2210,8 @@ pub fn split_name(
         [object] if default_schema.is_empty() => Err(DdlAdmissionError::from_terror(
             &tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
         )),
-        [object] => Ok((default_schema.to_owned(), object.clone())),
-        [schema, object] => Ok((schema.clone(), object.clone())),
+        [object] => Ok((default_schema.to_owned(), object.to_string())),
+        [schema, object] => Ok((schema.to_string(), object.to_string())),
         _ => Err(DdlAdmissionError::plain(format!(
             "{what} name `{}` is not a `[schema.]name` path",
             path.join(".")
@@ -6480,7 +6480,7 @@ fn create_foreign_key(
         ));
     }
     let ref_schema = match definition.reference.table.as_deref() {
-        Some([ref_schema, _]) => ref_schema.clone(),
+        Some([ref_schema, _]) => ref_schema.to_string(),
         _ => schema.to_owned(),
     };
     let fk = tidb_ddl_build::foreign_key::build_fk_info(

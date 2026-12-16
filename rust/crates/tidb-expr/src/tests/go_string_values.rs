@@ -160,7 +160,7 @@ fn go_test_repeat() {
     {
         struct SmallPacket;
         impl tidb_exprctx::context::Columns for SmallPacket {
-            fn get(&self, _: &[String]) -> Option<Datum> {
+            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
             fn time_zone(&self) -> tidb_datatype::SessionTimeZone {

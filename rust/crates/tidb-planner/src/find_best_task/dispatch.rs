@@ -7449,7 +7449,7 @@ mod tests {
         // PREPARE. Cover both table ranges and index detachment in this funnel.
         struct Parameters(Datum);
         impl tidb_exprctx::Columns for Parameters {
-            fn get(&self, _: &[String]) -> Option<Datum> {
+            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
             fn param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {

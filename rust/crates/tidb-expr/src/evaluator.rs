@@ -830,7 +830,7 @@ mod tests {
     }
 
     impl Columns for CountedParameter {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 
@@ -1148,7 +1148,7 @@ mod tests {
     fn numeric_batch_does_not_suppress_nested_errors_on_null_rows() {
         struct Context(bool);
         impl Columns for Context {
-            fn get(&self, _: &[String]) -> Option<Datum> {
+            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
             fn enable_vectorized_expression(&self) -> bool {
@@ -1223,7 +1223,7 @@ mod tests {
     struct UserVariables(VarMap);
 
     impl Columns for UserVariables {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 

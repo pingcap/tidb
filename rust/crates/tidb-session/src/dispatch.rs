@@ -1159,10 +1159,10 @@ impl Session {
                             .table
                             .len()
                             .ge(&2)
-                            .then(|| insert.table[0].clone())
+                            .then(|| insert.table[0].to_string())
                             .unwrap_or_else(|| self.vars.current_db.clone());
                         if let Some(name) = name {
-                            stats_update = Some((database, name, *count as i64));
+                            stats_update = Some((database, name.to_string(), *count as i64));
                         }
                     }
                 }
@@ -1287,8 +1287,8 @@ impl Session {
             if let Stmt::Admin(admin) = stmt {
                 if let tidb_ast::AdminStmt::PurgeMaterializedViewLog(purge) = admin.as_ref() {
                     let (db, table) = match purge.table.as_slice() {
-                        [table] => (String::new(), table.clone()),
-                        [db, table] => (db.clone(), table.clone()),
+                        [table] => (String::new(), table.to_string()),
+                        [db, table] => (db.to_string(), table.to_string()),
                         _ => (String::new(), String::new()),
                     };
                     names.push((tidb_hack::go_to_lower(&db), tidb_hack::go_to_lower(&table)));

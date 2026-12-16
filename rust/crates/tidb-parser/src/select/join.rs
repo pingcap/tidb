@@ -64,7 +64,7 @@ impl<'sql> Parser<'sql> {
         let sample = self.parse_table_sample_opt()?;
         Ok(TableRef {
             identity: Default::default(),
-            name,
+            name: name.into(),
             partitions,
             alias,
             as_of,
@@ -78,11 +78,11 @@ impl<'sql> Parser<'sql> {
     /// `parseTableName` has one table-only exception, `*.table`, used by
     /// wildcard bindings. Keeping it at this boundary prevents `*` from
     /// becoming a general identifier in DDL or expression paths.
-    pub(crate) fn parse_table_name_path(&mut self) -> PResult<Vec<String>> {
+    pub(crate) fn parse_table_name_path(&mut self) -> PResult<tidb_ast::NamePath> {
         if self.is_op("*") && self.is_op_at(1, ".") && is_name_or_keyword(self.peek_n(2)) {
             self.advance(); // wildcard schema
             self.advance(); // '.'
-            return Ok(vec!["*".to_owned(), self.parse_name_or_keyword()?]);
+            return Ok(tidb_ast::name_path([tidb_ast::Name::new_inline("*"), self.parse_name_or_keyword_name()?]));
         }
         self.parse_name_path()
     }
@@ -447,7 +447,7 @@ impl<'sql> Parser<'sql> {
             if self.is_kw("AS") {
                 self.advance();
             }
-            let alias = self.parse_name()?;
+            let alias = self.parse_ident_name()?;
             let mut column_names = Vec::new();
             if self.is_op("(") {
                 self.advance();
@@ -680,7 +680,7 @@ impl<'sql> Parser<'sql> {
     }
 
     /// Parses an optional `ON expr` or `USING (col, ...)` join condition.
-    fn parse_join_cond(&mut self) -> PResult<(Option<Expr>, Vec<Vec<String>>)> {
+    fn parse_join_cond(&mut self) -> PResult<(Option<Expr>, Vec<tidb_ast::NamePath>)> {
         if self.is_kw("ON") {
             self.advance();
             Ok((Some(self.parse_expr(prec::NONE)?), Vec::new()))

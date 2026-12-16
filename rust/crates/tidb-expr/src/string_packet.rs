@@ -377,7 +377,7 @@ mod space_tests {
     }
 
     impl Columns for Packet {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
         fn max_allowed_packet(&self) -> u64 {
@@ -602,7 +602,7 @@ mod to_base64_tests {
         const ALPHABET: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         struct Limit(u64);
         impl Columns for Limit {
-            fn get(&self, _: &[String]) -> Option<Datum> {
+            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
             fn max_allowed_packet(&self) -> u64 {

@@ -180,7 +180,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     }
                     // A bare DEFAULT is the assigned column's own default.
                     let value = match &assignment.value {
-                        Expr::Default(None) => Expr::Default(Some(assignment.col.clone())),
+                        Expr::Default(None) => Expr::Default(Some(assignment.col.clone().into())),
                         value => value.clone(),
                     };
                     let mut scratch = Self::clause_scratch(&value);
@@ -307,7 +307,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         let visible = candidate
                             .alias
                             .as_deref()
-                            .or_else(|| candidate.name.last().map(String::as_str))
+                            .or_else(|| candidate.name.last().map(|part| part.as_str()))
                             .unwrap_or_default();
                         go_to_lower(visible) == alias.0
                     });

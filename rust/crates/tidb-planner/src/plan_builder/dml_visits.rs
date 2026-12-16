@@ -112,7 +112,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 // Go `buildDelete`'s single-table arm: a view, then a
                 // sequence, then `CheckMViewUpdatable`, by the name written.
                 let (database, name) = self.update_table_path(table)?;
-                let written = table.name.last().map_or("", String::as_str);
+                let written = table.name.last().map_or("", |part| part.as_str());
                 if self.source.try_find_view(&database, &name)?.is_some() {
                     return Err(PlanError::internal(format!(
                         "delete view {written} is not supported now"

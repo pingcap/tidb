@@ -1313,18 +1313,18 @@ pub trait MviewRefreshExec: MvSession {
     fn resolve_mview_statement_target(
         &self,
         catalog: &tidb_infoschema::SessionExtendedInfoSchema,
-        view_name: &[String],
+        view_name: &[tidb_ast::Name],
         op: &str,
     ) -> Result<(String, tidb_model::TableInfo), DriverError> {
         let (schema, view) = match view_name {
-            [schema, view] => (schema.clone(), view.clone()),
+            [schema, view] => (schema.to_string(), view.to_string()),
             [view] => {
                 if self.current_database().is_empty() {
                     return Err(DriverError::Mysql(MysqlError::from_terror(
                         &tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
                     )));
                 }
-                (self.current_database().to_owned(), view.clone())
+                (self.current_database().to_owned(), view.to_string())
             }
             _ => return Err(plain(format!("{op}: missing view name"))),
         };
@@ -1701,7 +1701,7 @@ pub trait MviewRefreshExec: MvSession {
                 let implement = tidb_ast::Stmt::Admin(tidb_ast::NodeBox::new(tidb_ast::AdminStmt::RefreshMaterializedViewImplement(
                     Box::new(tidb_ast::RefreshMaterializedViewImplementStmt {
                         refresh_stmt: tidb_ast::RefreshMaterializedViewStmt {
-                            view_name: vec![schema.to_owned(), name.to_owned()],
+                            view_name: tidb_ast::name_path([schema, name]),
                             with_async_mode: false,
                             mode,
                             observe_type: RefreshMaterializedViewObserveType::None,

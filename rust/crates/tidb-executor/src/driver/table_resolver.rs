@@ -52,7 +52,7 @@ impl ColumnResolver for TableResolver<'_> {
         tidb_exprctx::Columns::builtin_function_usage_inc(&self.constant_context, scalar_func_sig_name);
     }
 
-    fn resolve_constant(&self, path: &[String]) -> Option<Expression> {
+    fn resolve_constant(&self, path: &[tidb_ast::Name]) -> Option<Expression> {
         let [name] = path else {
             return None;
         };
@@ -110,7 +110,7 @@ impl ColumnResolver for TableResolver<'_> {
         tidb_expr::eval_expression_once(expression, &self.constant_context)
     }
 
-    fn resolve(&self, path: &[String]) -> Option<(usize, FieldType, i64)> {
+    fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
         let (qualifier, name) = match path {
             [name] => (None, name),
             [table, name] => (Some(table), name),

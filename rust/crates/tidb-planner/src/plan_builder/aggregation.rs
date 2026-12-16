@@ -748,7 +748,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // Go ValueExpr stores booleans as int64, and parser ByItem
             // converts that value to a position before group resolution.
             if let Expr::Bool(value) = expr {
-                expr = Expr::Int(usize::from(value).to_string());
+                expr = Expr::Int(tidb_ast::ToSmolStr::to_smolstr(&usize::from(value)));
             }
             // `gbyResolver.Enter`'s `exprDepth == 1` test: only a TOP-LEVEL
             // integer is a position.
@@ -821,7 +821,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     error = Some(PlanError::from(
                         tidb_plannererrors::ERR_ILLEGAL_REFERENCE
                             .gen_with_stack_by_args(&[
-                                (path.last().cloned().unwrap_or_default()).into(),
+                                (path.last().map(ToString::to_string).unwrap_or_default()).into(),
                                 "reference to group function".into(),
                             ]),
                     ));
@@ -829,7 +829,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     error = Some(PlanError::from(
                         tidb_plannererrors::ERR_ILLEGAL_REFERENCE
                             .gen_with_stack_by_args(&[
-                                (path.last().cloned().unwrap_or_default()).into(),
+                                (path.last().map(ToString::to_string).unwrap_or_default()).into(),
                                 "reference to window function".into(),
                             ]),
                     ));
@@ -913,7 +913,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
 /// continue and is what [`ProjectionField::hidden`] carries.
 #[must_use]
 pub fn resolve_from_select_fields(
-    path: &[String],
+    path: &[tidb_ast::Name],
     fields: &[ProjectionField],
     ignore_as_name: bool,
 ) -> Result<Option<usize>, PlanError> {
@@ -982,7 +982,7 @@ pub fn resolve_from_select_fields(
 
 /// Go `ast.ColumnName.Match`: two written names denote the same column when
 /// every qualifier both of them carry agrees.
-fn column_paths_match(left: &[String], right: &[String]) -> bool {
+fn column_paths_match(left: &[tidb_ast::Name], right: &[tidb_ast::Name]) -> bool {
     let mut pairs = left.iter().rev().zip(right.iter().rev());
     pairs.all(|(l, r)| super::lower_name_matches(l, r))
 }
@@ -1110,15 +1110,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             if matches_group_by {
                 if let Some(source) = find_field_name(names, &path) {
                     let name = &names[source];
-                    let mut canonical = Vec::with_capacity(3);
+                    let mut canonical_path = tidb_ast::NamePath::new();
                     if !name.names.database.original.is_empty() {
-                        canonical.push(name.names.database.original.clone());
+                        canonical_path.push(name.names.database.original.as_str());
                     }
                     if !name.names.table.original.is_empty() {
-                        canonical.push(name.names.table.original.clone());
+                        canonical_path.push(name.names.table.original.as_str());
                     }
-                    canonical.push(name.names.column.original.clone());
-                    let canonical_path = canonical;
+                    canonical_path.push(name.names.column.original.as_str());
                     let canonical = Expr::Column(canonical_path.clone());
                     // Go `resolveFromPlan`'s final loop: ANY select field (the
                     // list's own or an auxiliary one appended earlier) that is
@@ -1336,7 +1335,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 field_type.set_charset_name(separator.charset.clone());
                 field_type.set_collation_name(separator.collation.clone());
                 built_args.push(Expression::Constant(tidb_expr::constant::Constant::new(
-                    tidb_datatype::Datum::new_string_datum(separator.value.clone()),
+                    tidb_datatype::Datum::new_string_datum(separator.value.as_bytes()),
                     field_type,
                 )));
             }
@@ -1355,7 +1354,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 let position = match &item.expr {
                     Expr::Int(digits) => Some((
                         digits.parse::<usize>().unwrap_or(usize::MAX),
-                        digits.clone(),
+                        digits.to_string(),
                     )),
                     Expr::ParamMarker {
                         value: Some(value), ..

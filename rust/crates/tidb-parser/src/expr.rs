@@ -187,13 +187,13 @@ impl<'sql> Parser<'sql> {
                 }
                 let path = Expr::String(self.bumped_string());
                 let extract = Expr::Func {
-                    name: "JSON_EXTRACT".to_string(),
+                    name: "JSON_EXTRACT".into(),
                     args: vec![left, path],
                     origin_position: 0,
                 };
                 left = if unquote {
                     Expr::Func {
-                        name: "JSON_UNQUOTE".to_string(),
+                        name: "JSON_UNQUOTE".into(),
                         args: vec![extract],
                         origin_position: 0,
                     }
@@ -241,7 +241,7 @@ impl<'sql> Parser<'sql> {
                 self.advance();
                 let right = self.parse_expr(prec::CONCAT + 1)?; // left-associative
                 left = Expr::Func {
-                    name: "concat".to_string(),
+                    name: "concat".into(),
                     args: vec![left, right],
                     origin_position: 0,
                 };
@@ -308,12 +308,12 @@ impl<'sql> Parser<'sql> {
                 Err(self.err_here("INTERVAL cannot be added to INTERVAL"))
             }
             BinaryOp::Plus if left_is_interval => Ok(Expr::Func {
-                name: "DATE_ADD".to_string(),
+                name: "DATE_ADD".into(),
                 args: vec![right, left],
                 origin_position: 0,
             }),
             BinaryOp::Plus if right_is_interval => Ok(Expr::Func {
-                name: "DATE_ADD".to_string(),
+                name: "DATE_ADD".into(),
                 args: vec![left, right],
                 origin_position: 0,
             }),
@@ -321,7 +321,7 @@ impl<'sql> Parser<'sql> {
                 Err(self.err_here("INTERVAL cannot be the left operand of -"))
             }
             BinaryOp::Minus if right_is_interval => Ok(Expr::Func {
-                name: "DATE_SUB".to_string(),
+                name: "DATE_SUB".into(),
                 args: vec![left, right],
                 origin_position: 0,
             }),
@@ -356,12 +356,12 @@ impl<'sql> Parser<'sql> {
                 "||" => Some((BinaryOp::LogicOr, prec::OR)), // default mode: pipes-as-or
                 _ => None,
             },
-            TokenKind::Keyword => match crate::ascii_upper(&t.text).as_str() {
-                "OR" => Some((BinaryOp::LogicOr, prec::OR)),
-                "XOR" => Some((BinaryOp::LogicXor, prec::XOR)),
-                "AND" => Some((BinaryOp::LogicAnd, prec::AND)),
-                "DIV" => Some((BinaryOp::IntDiv, prec::MUL_DIV)),
-                "MOD" => Some((BinaryOp::Mod, prec::MUL_DIV)),
+            TokenKind::Keyword => match crate::ascii_upper(&t.text).as_bytes() {
+                b"OR" => Some((BinaryOp::LogicOr, prec::OR)),
+                b"XOR" => Some((BinaryOp::LogicXor, prec::XOR)),
+                b"AND" => Some((BinaryOp::LogicAnd, prec::AND)),
+                b"DIV" => Some((BinaryOp::IntDiv, prec::MUL_DIV)),
+                b"MOD" => Some((BinaryOp::Mod, prec::MUL_DIV)),
                 _ => None,
             },
             _ => None,
@@ -383,8 +383,8 @@ impl<'sql> Parser<'sql> {
                     projection_offset: 0,
                 })
             }
-            TokenKind::IntLit => Ok(Expr::Int(self.bump().text.into_owned())),
-            TokenKind::DecLit => Ok(Expr::Decimal(self.bump().text.into_owned())),
+            TokenKind::IntLit => Ok(Expr::Int(tidb_ast::Name::new(&*self.bump().text))),
+            TokenKind::DecLit => Ok(Expr::Decimal(tidb_ast::Name::new(&*self.bump().text))),
             TokenKind::FloatLit => {
                 self.advance();
                 let text = &self.toks[pos].text;
@@ -565,7 +565,7 @@ impl<'sql> Parser<'sql> {
             // here under Go's builtin-token rule -- the `(` adjacent, or after
             // spaces under IGNORE_SPACE.
             TokenKind::Ident
-                if matches!(crate::ascii_upper(&t.text).as_str(), "MAX_COUNT" | "MIN_COUNT")
+                if matches!(crate::ascii_upper(&t.text).as_bytes(), b"MAX_COUNT" | b"MIN_COUNT")
                     && self.peek_n(1).kind == TokenKind::Op
                     && self.peek_n(1).text == "("
                     && (self.ignore_space || self.peek_n(1).offset == t.end_offset) =>
@@ -617,7 +617,7 @@ impl<'sql> Parser<'sql> {
                     && self.peek_n(1).kind == TokenKind::Op
                     && self.peek_n(1).text == "(" =>
             {
-                let name = self.bump().text.into_owned();
+                let name = tidb_ast::Name::new(&*self.bump().text);
                 self.expect_op("(")?;
                 self.expect_op(")")?;
                 Ok(Expr::Func {
@@ -635,16 +635,16 @@ impl<'sql> Parser<'sql> {
             {
                 self.parse_named_func()
             }
-            TokenKind::Keyword => match crate::ascii_upper(&t.text).as_str() {
-                "NULL" => {
+            TokenKind::Keyword => match crate::ascii_upper(&t.text).as_bytes() {
+                b"NULL" => {
                     self.advance();
                     Ok(Expr::Null)
                 }
-                "TRUE" => {
+                b"TRUE" => {
                     self.advance();
                     Ok(Expr::Bool(true))
                 }
-                "FALSE" => {
+                b"FALSE" => {
                     self.advance();
                     Ok(Expr::Bool(false))
                 }
@@ -658,12 +658,12 @@ impl<'sql> Parser<'sql> {
                 // parenthesized form
                 // (`CURRENT_TIMESTAMP(...)`, ...) never reaches this
                 // arm — it's caught earlier by `is_scalar_kw_func`.
-                "CURRENT_TIMESTAMP" | "CURRENT_DATE" | "CURRENT_TIME" | "UTC_DATE" | "UTC_TIME"
-                | "UTC_TIMESTAMP" | "CURRENT_ROLE" | "CURRENT_USER" | "LOCALTIME"
-                | "LOCALTIMESTAMP"
+                b"CURRENT_TIMESTAMP" | b"CURRENT_DATE" | b"CURRENT_TIME" | b"UTC_DATE" | b"UTC_TIME"
+                | b"UTC_TIMESTAMP" | b"CURRENT_ROLE" | b"CURRENT_USER" | b"LOCALTIME"
+                | b"LOCALTIMESTAMP"
                     if !(self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(") =>
                 {
-                    let name = t.text.to_ascii_uppercase();
+                    let name = tidb_ast::StrExt::to_ascii_uppercase_smolstr(&*t.text);
                     self.advance();
                     Ok(Expr::Func {
                         name,
@@ -671,7 +671,7 @@ impl<'sql> Parser<'sql> {
                         origin_position: offset,
                     })
                 }
-                "NOT" => {
+                b"NOT" => {
                     let precedence = if self.high_not_precedence {
                         prec::UNARY
                     } else {
@@ -700,7 +700,7 @@ impl<'sql> Parser<'sql> {
                 }
                 // `[NOT] EXISTS (subquery)`; `NOT` is handled by the unary path,
                 // so restore of `NOT EXISTS (...)` matches.
-                "EXISTS" => {
+                b"EXISTS" => {
                     self.advance();
                     let subquery = self.parse_query_subquery()?;
                     Ok(Expr::Exists {
@@ -720,13 +720,13 @@ impl<'sql> Parser<'sql> {
                 // temporal value (`INTERVAL (expr) UNIT`). The dedicated
                 // lookahead below resolves that grammar ambiguity before
                 // either parser consumes the opening parenthesis.
-                "INTERVAL" if self.interval_paren_is_temporal() => self.parse_interval(),
-                "INTERVAL"
+                b"INTERVAL" if self.interval_paren_is_temporal() => self.parse_interval(),
+                b"INTERVAL"
                     if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" =>
                 {
                     self.parse_named_func()
                 }
-                "INTERVAL" => self.parse_interval(),
+                b"INTERVAL" => self.parse_interval(),
                 // `CASE`/`BINARY`/`MATCH` are genuinely reserved, expression-
                 // introducing keywords with NO bare-identifier fallback in
                 // real TiDB either (confirmed via `godump restore`: `SELECT
@@ -734,7 +734,7 @@ impl<'sql> Parser<'sql> {
                 // are ALL genuine `ParseError`s there too) — unlike the
                 // builtin-function-NAME keywords immediately below, these
                 // three correctly dispatch unconditionally, no guard needed.
-                "CASE" => self.parse_case(),
+                b"CASE" => self.parse_case(),
                 // `EXTRACT`/`CAST`/`TIMESTAMPADD`/`TIMESTAMPDIFF`/
                 // `GET_FORMAT`/`ADDDATE`/`SUBDATE` are builtin-function-name
                 // keywords with a bare, no-parens identifier meaning TOO
@@ -749,10 +749,10 @@ impl<'sql> Parser<'sql> {
                 // `JSON_SUM_CRC32` — they fall through cleanly to the
                 // shared `_ if !is_clause_keyword(...) => parse_ident_or_func()`
                 // arm below once guarded, no bespoke fallback needed.
-                "EXTRACT" if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" => {
+                b"EXTRACT" if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" => {
                     self.parse_extract()
                 }
-                "CAST" if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" => {
+                b"CAST" if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" => {
                     self.parse_cast()
                 }
                 // `CONVERT`, unlike the seven above, IS a reserved keyword
@@ -765,34 +765,34 @@ impl<'sql> Parser<'sql> {
                 // own `tryBuiltinFunc` wrapper has no such reserved-word
                 // check at all, confirmed via `godump restore` that bare
                 // `SELECT convert FROM t` parses there).
-                "CONVERT" => {
+                b"CONVERT" => {
                     if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" {
                         self.parse_convert()
                     } else {
-                        Ok(Expr::Column(vec![self.bump().text.into_owned()]))
+                        Ok(Expr::Column(tidb_ast::name_path([self.bump().text])))
                     }
                 }
-                "BINARY" => self.parse_binary_operator(),
-                "MATCH" => self.parse_match_against(),
-                "TIMESTAMPADD"
+                b"BINARY" => self.parse_binary_operator(),
+                b"MATCH" => self.parse_match_against(),
+                b"TIMESTAMPADD"
                     if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" =>
                 {
                     self.parse_timestamp_add()
                 }
-                "TIMESTAMPDIFF"
+                b"TIMESTAMPDIFF"
                     if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" =>
                 {
                     self.parse_timestamp_diff()
                 }
-                "GET_FORMAT"
+                b"GET_FORMAT"
                     if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" =>
                 {
                     self.parse_get_format()
                 }
-                "ADDDATE" if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" => {
+                b"ADDDATE" if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" => {
                     self.parse_adddate_or_subdate("ADDDATE")
                 }
-                "SUBDATE" if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" => {
+                b"SUBDATE" if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" => {
                     self.parse_adddate_or_subdate("SUBDATE")
                 }
                 // `NEXT VALUE FOR seq_name` — SQL-standard sequence syntax,
@@ -817,19 +817,19 @@ impl<'sql> Parser<'sql> {
                 // sequence real TiDB's own parser does before consuming
                 // anything — a bare `SELECT next, value FROM t` (unrelated
                 // uses of these names) is unaffected.
-                "NEXT" if self.is_kw_at(1, "VALUE") && self.is_kw_at(2, "FOR") => {
+                b"NEXT" if self.is_kw_at(1, "VALUE") && self.is_kw_at(2, "FOR") => {
                     self.advance(); // NEXT
                     self.advance(); // VALUE
                     self.advance(); // FOR
                     let path = self.parse_name_path()?;
                     Ok(Expr::Func {
-                        name: "NEXTVAL".to_string(),
-                        args: vec![Expr::Column(path)],
+                        name: "NEXTVAL".into(),
+                        args: vec![Expr::Column(tidb_ast::name_path(path))],
                         origin_position: offset,
                     })
                 }
-                "ROW" => self.parse_row_constructor(),
-                "DEFAULT" => self.parse_default_expr(),
+                b"ROW" => self.parse_row_constructor(),
+                b"DEFAULT" => self.parse_default_expr(),
                 // `CHAR`/`JSON_SUM_CRC32`/`TRIM`/`POSITION`/`SUBSTR`/
                 // `SUBSTRING` are all builtin-function-name keywords with a
                 // bare, no-parens identifier meaning TOO — real TiDB's own
@@ -862,32 +862,32 @@ impl<'sql> Parser<'sql> {
                 // a single-component `Expr::Column` straight from the
                 // token text, the SAME shape `parse_name_or_keyword` would
                 // have produced were `CHAR` non-reserved.
-                "CHAR" => {
+                b"CHAR" => {
                     if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" {
                         self.parse_char_func()
                     } else {
-                        Ok(Expr::Column(vec![self.bump().text.into_owned()]))
+                        Ok(Expr::Column(tidb_ast::name_path([self.bump().text])))
                     }
                 }
-                "JSON_SUM_CRC32"
+                b"JSON_SUM_CRC32"
                     if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" =>
                 {
                     self.parse_json_sum_crc32()
                 }
-                "TRIM" if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" => {
+                b"TRIM" if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" => {
                     self.parse_trim()
                 }
-                "POSITION"
+                b"POSITION"
                     if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" =>
                 {
                     self.parse_position_func()
                 }
-                "SUBSTR" | "SUBSTRING"
+                b"SUBSTR" | b"SUBSTRING"
                     if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" =>
                 {
                     self.parse_substring_func(&t.text.to_ascii_uppercase())
                 }
-                "WEIGHT_STRING"
+                b"WEIGHT_STRING"
                     if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" =>
                 {
                     self.parse_weight_string()
@@ -909,7 +909,7 @@ impl<'sql> Parser<'sql> {
                 // call fallback (below) could otherwise wrongly desugar
                 // it to a plain `Expr::Func` call, which restores subtly
                 // differently.
-                "MOD" => {
+                b"MOD" => {
                     self.advance();
                     self.expect_op("(")?;
                     let left = self.parse_expr(prec::NONE)?;
@@ -929,7 +929,7 @@ impl<'sql> Parser<'sql> {
                 // get the SAME special routing in real TiDB but keep
                 // their own name unchanged — already covered by
                 // `is_scalar_kw_func` above, needing no rename here.
-                "INSERT" => {
+                b"INSERT" => {
                     self.advance();
                     self.expect_op("(")?;
                     let mut args = Vec::new();
@@ -942,7 +942,7 @@ impl<'sql> Parser<'sql> {
                     }
                     self.expect_op(")")?;
                     Ok(Expr::Func {
-                        name: "INSERT_FUNC".to_string(),
+                        name: "INSERT_FUNC".into(),
                         args,
                         origin_position: offset,
                     })
@@ -962,13 +962,13 @@ impl<'sql> Parser<'sql> {
                 // See `tidb_ast::CastStyle::DateLiteral`'s own doc for why
                 // evaluation is deliberately `Unsupported` here rather
                 // than reusing `CAST(... AS DATE)`'s existing logic.
-                "DATE" if self.peek_n(1).kind == TokenKind::Str => {
+                b"DATE" if self.peek_n(1).kind == TokenKind::Str => {
                     self.parse_typed_literal(CastStyle::DateLiteral, CastType::Date)
                 }
-                "TIME" if self.peek_n(1).kind == TokenKind::Str => {
+                b"TIME" if self.peek_n(1).kind == TokenKind::Str => {
                     self.parse_typed_literal(CastStyle::TimeLiteral, CastType::Time { fsp: None })
                 }
-                "TIMESTAMP" if self.peek_n(1).kind == TokenKind::Str => self.parse_typed_literal(
+                b"TIMESTAMP" if self.peek_n(1).kind == TokenKind::Str => self.parse_typed_literal(
                     CastStyle::TimestampLiteral,
                     CastType::DateTime { fsp: None },
                 ),
@@ -1112,20 +1112,20 @@ impl<'sql> Parser<'sql> {
 /// `ParseError`s in real TiDB too, not merely unrecognized-as-a-function).
 fn is_clause_keyword(name: &str) -> bool {
     matches!(
-        crate::ascii_upper(&name).as_str(),
-        "FROM"
-            | "WHERE"
-            | "GROUP"
-            | "ORDER"
-            | "LIMIT"
-            | "HAVING"
-            | "UNION"
-            | "INTO"
-            | "FOR"
-            | "LOCK"
-            | "SELECT"
-            | "SET"
-            | "ON"
+        crate::ascii_upper(&name).as_bytes(),
+        b"FROM"
+            | b"WHERE"
+            | b"GROUP"
+            | b"ORDER"
+            | b"LIMIT"
+            | b"HAVING"
+            | b"UNION"
+            | b"INTO"
+            | b"FOR"
+            | b"LOCK"
+            | b"SELECT"
+            | b"SET"
+            | b"ON"
     )
 }
 
@@ -1136,7 +1136,7 @@ fn is_clause_keyword(name: &str) -> bool {
 /// layer preserves the remaining syntax-dependent rules: quoted x'..'/X'..'
 /// requires pairs of digits, numeric lowercase 0x.. permits an odd count and
 /// pads it, and numeric uppercase 0X.. is invalid.
-fn normalize_hex(text: &str) -> Result<String, &'static str> {
+fn normalize_hex(text: &str) -> Result<tidb_ast::Name, &'static str> {
     let (digits, may_pad) = if let Some(rest) = text.strip_prefix("0x") {
         (rest, true)
     } else if text.starts_with("0X") {
@@ -1148,11 +1148,14 @@ fn normalize_hex(text: &str) -> Result<String, &'static str> {
         }
         (quoted, false)
     };
-    let mut lower = digits.to_ascii_lowercase();
-    if may_pad && !lower.len().is_multiple_of(2) {
-        lower.insert(0, '0');
+    let mut lower = tidb_ast::NameBuilder::with_capacity(digits.len() + 1);
+    if may_pad && !digits.len().is_multiple_of(2) {
+        lower.push('0');
     }
-    Ok(lower)
+    for digit in digits.chars() {
+        lower.push(digit.to_ascii_lowercase());
+    }
+    Ok(lower.finish())
 }
 
 /// Decodes an even-length hex digit string into its bytes, for the
@@ -1190,10 +1193,10 @@ impl<'sql> Parser<'sql> {
         if let Some(rest) = text.strip_prefix("@@") {
             // System variable, with an optional GLOBAL/SESSION/LOCAL scope.
             if let Some((prefix, name)) = rest.split_once('.') {
-                let scope = match crate::ascii_upper(&prefix).as_str() {
-                    "GLOBAL" => Some(SysVarScope::Global),
-                    "SESSION" | "LOCAL" => Some(SysVarScope::Session),
-                    "INSTANCE" => Some(SysVarScope::Instance),
+                let scope = match crate::ascii_upper(&prefix).as_bytes() {
+                    b"GLOBAL" => Some(SysVarScope::Global),
+                    b"SESSION" | b"LOCAL" => Some(SysVarScope::Session),
+                    b"INSTANCE" => Some(SysVarScope::Instance),
                     _ => None,
                 };
                 if scope.is_some() {

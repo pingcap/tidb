@@ -122,15 +122,15 @@ impl TablePrivilegeRequest {
 /// to the session's current database exactly as Go's builders do
 /// (`dbName == "" => CurrentDB`). `None` for a path this tier cannot read as
 /// a table name.
-pub fn split_path<'a>(path: &'a [String], current_db: &'a str) -> Option<(String, String)> {
+pub fn split_path<'a>(path: &'a [tidb_ast::Name], current_db: &'a str) -> Option<(String, String)> {
     match path {
         // An unqualified name with NO current database is Go's `ErrNoDB`,
         // raised during name resolution -- which runs BEFORE
         // `CheckPrivilege`. Dropping the request here lets the executor
         // report 1046 rather than turning "no database selected" into an
         // access-denied.
-        [table] if !current_db.is_empty() => Some((current_db.to_owned(), table.clone())),
-        [schema, table] => Some((schema.clone(), table.clone())),
+        [table] if !current_db.is_empty() => Some((current_db.to_owned(), table.to_string())),
+        [schema, table] => Some((schema.to_string(), table.to_string())),
         _ => None,
     }
 }

@@ -33,7 +33,7 @@ fn column(path: &[&str]) -> Expr {
 }
 
 fn int(value: &str) -> Expr {
-    Expr::Int(value.to_string())
+    Expr::Int(tidb_ast::ToSmolStr::to_smolstr(&value))
 }
 
 fn string(value: &str) -> Expr {
@@ -225,7 +225,7 @@ fn misc_visitor_cover() {
         session(SessionStmt::Use("db".to_string())),
         // &ast.AnalyzeTableStmt{TableNames}
         admin(AdminStmt::AnalyzeTable(Box::new(AnalyzeTableStmt {
-            tables: vec![vec!["t".to_string()]],
+            tables: vec![tidb_ast::name_path(["t"])],
             partitions: Vec::new(),
             no_write_to_binlog: false,
             target: tidb_ast::AnalyzeTarget::Default,
@@ -247,7 +247,7 @@ fn misc_visitor_cover() {
         }))),
         // &ast.DropStatsStmt{Tables}
         admin(AdminStmt::DropStats(Box::new(DropStatsStmt {
-            tables: vec![vec!["t".to_string()]],
+            tables: vec![tidb_ast::name_path(["t"])],
             global: false,
             partitions: Vec::new(),
         }))),
@@ -282,7 +282,7 @@ fn tidy_binlog() -> tidb_ast::BinlogStmt {
 /// Builds `ALTER TABLE <name> COMPACT` (Go's separate `CompactTableStmt`).
 pub fn compact_table(name: &str) -> tidb_ast::CompactTableStmt {
     tidb_ast::CompactTableStmt {
-        table: vec![name.to_string()],
+        table: tidb_ast::name_path([name]),
         partition_names: Vec::new(),
         replica_kind: CompactReplicaKind::All,
     }
@@ -347,7 +347,7 @@ fn sensitive_statement() {
         ddl(DdlStmt::DropIndex(Box::new(DropIndexStub::empty()))),
         ddl(DdlStmt::DropTable(Box::new(DropTableStub::empty()))),
         ddl(DdlStmt::RenameTable(Box::new(RenameStub::empty()))),
-        ddl(DdlStmt::TruncateTable(Box::new(vec!["t".to_string()]))),
+        ddl(DdlStmt::TruncateTable(Box::new(tidb_ast::name_path(["t"])))),
     ];
     for stmt in &negative {
         assert!(!stmt.is_sensitive(), "{stmt:?} must NOT be sensitive");
@@ -369,7 +369,7 @@ impl RevokedGrant {
 
 fn alter_table_noop() -> tidb_ast::AlterTableStmt {
     tidb_ast::AlterTableStmt {
-        name: vec!["t".to_string()],
+        name: tidb_ast::name_path(["t"]),
         actions: Vec::new(),
     }
 }
@@ -382,7 +382,7 @@ impl CreateIndexStub {
             kind: tidb_ast::IndexKind::Ordinary,
             if_not_exists: false,
             name: String::new(),
-            table: Vec::new(),
+            table: tidb_ast::NamePath::new(),
             parts: Vec::new(),
             options: Default::default(),
             online: tidb_ast::IndexOnlineDdl { algorithm: None, lock: None },
@@ -398,7 +398,7 @@ impl CreateTableStub {
             temporary: tidb_ast::CreateTableTemporary::None,
             on_commit_delete: false,
             if_not_exists: false,
-            name: vec!["t".to_string()],
+            name: tidb_ast::name_path(["t"]),
             like_table: None,
             columns: Vec::new(),
             table_constraints: Vec::new(),
@@ -418,7 +418,7 @@ impl DropIndexStub {
             is_hypo: false,
             if_exists: false,
             name: String::new(),
-            table: Vec::new(),
+            table: tidb_ast::NamePath::new(),
             algorithm: None,
             lock: None,
         }
@@ -1080,7 +1080,7 @@ fn compact_table_stmt_restore() {
     let alter = |name: &str, replica_kind: CompactReplicaKind| {
         Stmt::Admin(NodeBox::new(AdminStmt::CompactTable(Box::new(
             tidb_ast::CompactTableStmt {
-                table: vec![name.to_string()],
+                table: tidb_ast::name_path([name]),
                 partition_names: Vec::new(),
                 replica_kind,
             },
@@ -1098,7 +1098,7 @@ fn compact_table_stmt_restore() {
     assert_eq!(
         Stmt::Admin(NodeBox::new(AdminStmt::CompactTable(Box::new(
             tidb_ast::CompactTableStmt {
-                table: vec!["test".to_string(), "abc".to_string()],
+                table: tidb_ast::name_path(["test", "abc"]),
                 partition_names: Vec::new(),
                 replica_kind: CompactReplicaKind::All,
             },
@@ -1117,7 +1117,7 @@ fn plan_replayer_stmt_restore() {
         select.from = Some(tidb_ast::Join {
             left: JoinNode::Table(TableRef {
                 identity: Default::default(),
-                name: vec!["t".to_string()],
+                name: tidb_ast::name_path(["t"]),
                 partitions: Vec::new(),
                 alias: None,
                 as_of: None,

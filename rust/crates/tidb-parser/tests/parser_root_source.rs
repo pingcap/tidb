@@ -42,7 +42,7 @@ fn test_parentheses_depth_on_native_stack() {
             expr = *inner;
         }
         assert_eq!(actual_depth, depth);
-        assert_eq!(expr, Expr::Int("1".to_owned()));
+        assert_eq!(expr, Expr::Int("1".into()));
     }
 
     // Cargo sets RUST_MIN_STACK=32 MiB for unrelated integration tests.
@@ -195,7 +195,7 @@ fn test_insert_statement_memory_allocation() {
                     + row
                         .iter()
                         .map(|expr| match expr {
-                            Expr::Int(value) => value.capacity(),
+                            Expr::Int(value) if value.is_heap_allocated() => value.len(),
                             _ => 0,
                         })
                         .sum::<usize>()

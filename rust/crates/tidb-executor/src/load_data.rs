@@ -117,13 +117,13 @@ pub fn build_load_data(
     check_privileges: impl FnOnce(&str, &str) -> Result<(), DriverError>,
 ) -> Result<PreparedLoadData, DriverError> {
     let (database, name) = match load.table.as_slice() {
-        [database, name] => (database.clone(), name.clone()),
+        [database, name] => (database.to_string(), name.to_string()),
         [_] if current_db.is_empty() => {
             return Err(DriverError::from(
                 tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
             ));
         }
-        [name] => (current_db.to_owned(), name.clone()),
+        [name] => (current_db.to_owned(), name.to_string()),
         _ => return Err(DriverError::unsupported("LOAD DATA names a table path")),
     };
     let Some(entry) = catalog.table_in(&database, &name) else {
@@ -249,7 +249,7 @@ pub fn build_load_data(
     // columns are not already the whole visible table.
     if column_names.len() != visible.len() {
         for assignment in &load.column_assignments {
-            column_names.push(assignment.col.last().cloned().unwrap_or_default());
+            column_names.push(assignment.col.last().map(ToString::to_string).unwrap_or_default());
         }
     }
     let pk_is_handle = table.pk_handle_offset().is_some();
@@ -599,13 +599,12 @@ pub fn run_load_data(
         hints: Default::default(),
         priority: tidb_ast::StatementPriority::None,
         ignore: prepared.on_duplicate == LoadDataOnDuplicate::Ignore,
-        table: vec![prepared.database.clone(), prepared.table.clone()],
+        table: tidb_ast::name_path([prepared.database.as_str(), prepared.table.as_str()]),
         partitions: Vec::new(),
         columns: prepared
             .insert_columns
             .iter()
-            .cloned()
-            .map(|column| vec![column])
+            .map(|column| tidb_ast::name_path([column]))
             .collect(),
         columns_specified: true,
         set_columns: Vec::new(),

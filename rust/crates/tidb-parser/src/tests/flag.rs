@@ -36,13 +36,13 @@ fn first_expression(sql: &str) -> Expr {
 #[test]
 fn test_has_agg_flag() {
     let expression = Expr::Between {
-        expr: Box::new(Expr::Int("1".to_owned())),
-        low: Box::new(Expr::Int("0".to_owned())),
+        expr: Box::new(Expr::Int("1".into())),
+        low: Box::new(Expr::Int("0".into())),
         high: Box::new(Expr::Aggregate {
             written: None,
-            name: "COUNT".to_owned(),
+            name: "COUNT".into(),
             distinct: false,
-            args: vec![Expr::Int("1".to_owned())],
+            args: vec![Expr::Int("1".into())],
         }),
         not: false,
     };

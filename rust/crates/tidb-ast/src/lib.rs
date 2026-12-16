@@ -41,6 +41,167 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
+/// An identifier in the AST: up to 23 bytes inline, longer text shared, so
+/// parsing, cloning or dropping a name never allocates for a typical name.
+pub type Name = smol_str::SmolStr;
+
+/// A dotted name (`col`, `t.col`, `db.t.col`): one or two parts held inline,
+/// so a typical column or table reference is parsed, cloned and dropped
+/// without an allocation. It reads as a slice of [`Name`]s.
+#[derive(Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct NamePath(smallvec::SmallVec<[Name; 2]>);
+
+impl NamePath {
+    /// An empty path.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Appends one part.
+    pub fn push(&mut self, part: impl Into<Name>) {
+        self.0.push(part.into());
+    }
+
+    /// Removes and returns the last part.
+    pub fn pop(&mut self) -> Option<Name> {
+        self.0.pop()
+    }
+
+    /// Inserts one part at `index`.
+    pub fn insert(&mut self, index: usize, part: impl Into<Name>) {
+        self.0.insert(index, part.into());
+    }
+
+    /// Removes the part at `index`.
+    pub fn remove(&mut self, index: usize) -> Name {
+        self.0.remove(index)
+    }
+
+    /// Keeps the first `len` parts.
+    pub fn truncate(&mut self, len: usize) {
+        self.0.truncate(len);
+    }
+
+    /// Removes the parts in `range`, as `Vec::drain`.
+    pub fn drain<R: std::ops::RangeBounds<usize>>(
+        &mut self,
+        range: R,
+    ) -> smallvec::Drain<'_, [Name; 2]> {
+        self.0.drain(range)
+    }
+
+    /// The parts as a slice.
+    #[must_use]
+    pub fn as_slice(&self) -> &[Name] {
+        &self.0
+    }
+
+    /// The parts as owned strings.
+    #[must_use]
+    pub fn to_strings(&self) -> Vec<String> {
+        self.0.iter().map(ToString::to_string).collect()
+    }
+}
+
+impl std::fmt::Debug for NamePath {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_list().entries(self.0.iter()).finish()
+    }
+}
+
+impl std::ops::Deref for NamePath {
+    type Target = [Name];
+
+    fn deref(&self) -> &[Name] {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for NamePath {
+    fn deref_mut(&mut self) -> &mut [Name] {
+        &mut self.0
+    }
+}
+
+impl<S: Into<Name>> FromIterator<S> for NamePath {
+    fn from_iter<I: IntoIterator<Item = S>>(parts: I) -> Self {
+        Self(parts.into_iter().map(Into::into).collect())
+    }
+}
+
+impl<S: Into<Name>> Extend<S> for NamePath {
+    fn extend<I: IntoIterator<Item = S>>(&mut self, parts: I) {
+        self.0.extend(parts.into_iter().map(Into::into));
+    }
+}
+
+impl<S: Into<Name>, const N: usize> From<[S; N]> for NamePath {
+    fn from(parts: [S; N]) -> Self {
+        parts.into_iter().collect()
+    }
+}
+
+impl IntoIterator for NamePath {
+    type Item = Name;
+    type IntoIter = smallvec::IntoIter<[Name; 2]>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a NamePath {
+    type Item = &'a Name;
+    type IntoIter = std::slice::Iter<'a, Name>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut NamePath {
+    type Item = &'a mut Name;
+    type IntoIter = std::slice::IterMut<'a, Name>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter_mut()
+    }
+}
+
+impl<S: AsRef<str>> PartialEq<Vec<S>> for NamePath {
+    fn eq(&self, other: &Vec<S>) -> bool {
+        self.0.len() == other.len() && self.0.iter().zip(other).all(|(a, b)| a == b.as_ref())
+    }
+}
+
+impl<S: AsRef<str>> PartialEq<[S]> for NamePath {
+    fn eq(&self, other: &[S]) -> bool {
+        self.0.len() == other.len() && self.0.iter().zip(other).all(|(a, b)| a == b.as_ref())
+    }
+}
+
+impl<S: AsRef<str>, const N: usize> PartialEq<[S; N]> for NamePath {
+    fn eq(&self, other: &[S; N]) -> bool {
+        self == &other[..]
+    }
+}
+
+impl<S: AsRef<str>> PartialEq<NamePath> for Vec<S> {
+    fn eq(&self, other: &NamePath) -> bool {
+        other == self
+    }
+}
+
+/// Formats a value straight into a [`Name`] (`to_smolstr`), inline when it
+/// fits, and the `&str` case helpers (`to_ascii_lowercase_smolstr`, ...).
+pub use smol_str::{SmolStrBuilder as NameBuilder, StrExt, ToSmolStr};
+
+/// A [`NamePath`] of `parts`.
+pub fn name_path<S: Into<Name>>(parts: impl IntoIterator<Item = S>) -> NamePath {
+    parts.into_iter().collect()
+}
+
 pub mod ast_errors;
 #[path = "stmt/admin.rs"]
 mod admin;
@@ -112,7 +273,7 @@ pub use analyze::{
     AnalyzeIncrementalStmt, AnalyzeOption, AnalyzeOptionKind, AnalyzeTableStmt, AnalyzeTarget,
     HistogramOperation,
 };
-pub use base::{NodeBox, NodeText};
+pub use base::{IntoSourceBytes, NodeBox, NodeText};
 pub use binding::{
     BindingScope, BindingStatementTarget, BindingStatus, BindingValue, CreateBindingSource,
     CreateBindingStmt, DropBindingStmt, DropBindingTarget, SetBindingStmt, SetBindingTarget,
@@ -281,7 +442,7 @@ impl Stmt {
     pub fn set_text(
         &mut self,
         encoding: Option<tidb_charset::Encoding>,
-        text: impl Into<Vec<u8>>,
+        text: impl IntoSourceBytes,
     ) {
         self.node_text_mut().set_text(encoding, text);
     }

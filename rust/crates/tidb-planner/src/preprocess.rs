@@ -65,7 +65,7 @@ impl CteScope {
 
     /// Whether `path` is an unqualified name of a CTE visible here.
     #[must_use]
-    pub fn contains(&self, path: &[String]) -> bool {
+    pub fn contains(&self, path: &[tidb_ast::Name]) -> bool {
         matches!(path, [name] if self.visible.contains(&go_to_lower(&name)))
     }
 }
@@ -92,14 +92,14 @@ pub trait PreprocessContext {
     fn strict_sql_mode(&self) -> bool;
     /// Whether `path` names one of the session's local temporary tables
     /// (Go `checkCreateTableGrammar`'s LIKE source).
-    fn is_local_temporary_table(&self, path: &[String]) -> bool;
+    fn is_local_temporary_table(&self, path: &[tidb_ast::Name]) -> bool;
     /// Go `checkDropTemporaryTableGrammar` for `DROP GLOBAL TEMPORARY TABLE`:
     /// whether `path` names a table that is not a global temporary table.
     ///
     /// # Errors
     ///
     /// When the catalog cannot be read.
-    fn is_not_global_temporary_table(&self, path: &[String]) -> Result<bool, PlanError>;
+    fn is_not_global_temporary_table(&self, path: &[tidb_ast::Name]) -> Result<bool, PlanError>;
     /// Go `SessionVars.NoopFuncsMode` (`tidb_enable_noop_functions`).
     fn noop_funcs_mode(&self) -> tidb_variable::set_hooks::NoopFuncsMode;
     /// Go `tidb_enable_shared_lock_promotion`: a shared lock is promoted to
@@ -118,7 +118,7 @@ pub trait PreprocessContext {
     /// # Errors
     ///
     /// The lookup's refusal.
-    fn table_by_name(&self, path: &[String], verb: &'static str) -> Result<(), PlanError>;
+    fn table_by_name(&self, path: &[tidb_ast::Name], verb: &'static str) -> Result<(), PlanError>;
     /// Go `checkCreateTableGrammar`'s `TableByName` of a LIKE source: its
     /// `TableInfo` (`None` for a view or sequence, which
     /// `CreateTableWithLike` refuses later).
@@ -128,7 +128,7 @@ pub trait PreprocessContext {
     /// 1046 without a schema, 1146 when the source is missing.
     fn like_source_info(
         &self,
-        path: &[String],
+        path: &[tidb_ast::Name],
     ) -> Result<Option<tidb_model::GoShared<tidb_model::TableInfo>>, PlanError>;
     /// Go `p.ensureInfoSchema().SchemaByName(db)` (bf712cf67f6): the
     /// database's stored name when it exists and is read-only in the
@@ -149,7 +149,7 @@ pub trait PreprocessContext {
     /// Go `resolveCtx.GetTableName(tbl)`'s `DBInfo` and `TableInfo` for a
     /// statement table (bf712cf67f6): the stored database name and table
     /// metadata, `None` when it does not resolve to a table (a CTE).
-    fn resolved_table(&self, _path: &[String]) -> Option<(String, tidb_model::GoShared<tidb_model::TableInfo>)> {
+    fn resolved_table(&self, _path: &[tidb_ast::Name]) -> Option<(String, tidb_model::GoShared<tidb_model::TableInfo>)> {
         None
     }
 }
@@ -385,7 +385,7 @@ impl Preprocessor<'_> {
         }
     }
 
-    fn collect_table_name(&mut self, name: &[String]) {
+    fn collect_table_name(&mut self, name: &[tidb_ast::Name]) {
         let (schema, table) = match name {
             [table] => ("", table.as_str()),
             [schema, table] => (schema.as_str(), table.as_str()),
@@ -399,7 +399,7 @@ impl Preprocessor<'_> {
     /// Go `handleTableName`'s schema fill for a repair lookup: the lowered
     /// schema (the current one for a bare name, `ErrNoDB` without one) and
     /// table names.
-    fn repair_table_name(&self, path: &[String]) -> Result<(String, String), PlanError> {
+    fn repair_table_name(&self, path: &[tidb_ast::Name]) -> Result<(String, String), PlanError> {
         let (schema, name) = match path {
             [schema, name] => (schema.as_str(), name.as_str()),
             [name] if !self.ctx.current_db().is_empty() => (self.ctx.current_db(), name.as_str()),
@@ -538,7 +538,7 @@ impl Visitor for Preprocessor<'_> {
                 .columns
                 .iter()
                 .chain(insert.set_columns.iter())
-                .filter_map(|path| path.last().map(String::as_str))
+                .filter_map(|path| path.last().map(|part| part.as_str()))
                 .collect();
             if let Err(error) = check_commit_ts_write(&columns, &insert.on_duplicate) {
                 self.err = Some(error);
@@ -638,9 +638,9 @@ impl Visitor for Preprocessor<'_> {
 /// The database a statement path names: its schema, or the session's
 /// current database for an unqualified name (Go `handleTableName` fills
 /// `TableName.Schema` before `Leave`).
-fn path_schema(path: &[String], current_db: &str) -> String {
+fn path_schema(path: &[tidb_ast::Name], current_db: &str) -> String {
     match path {
-        [schema, _] => schema.clone(),
+        [schema, _] => schema.to_string(),
         _ => current_db.to_owned(),
     }
 }
@@ -649,7 +649,7 @@ impl Preprocessor<'_> {
     /// Go `checkLocalTemporaryTableReadOnly` (bf712cf67f6): a local
     /// temporary table is not protected by MDL or transaction draining, so
     /// its write reads the latest flag even inside an older transaction.
-    fn check_local_temporary_table_read_only(&mut self, path: &[String]) {
+    fn check_local_temporary_table_read_only(&mut self, path: &[tidb_ast::Name]) {
         if self.err.is_some() || !self.ctx.is_local_temporary_table(path) {
             return;
         }
@@ -667,7 +667,7 @@ impl Preprocessor<'_> {
     /// that `matches` accepts (Go `schemasForMatchingTables`).
     fn schemas_for_matching_tables(
         &mut self,
-        tables: &[(Vec<String>, String)],
+        tables: &[(tidb_ast::NamePath, String)],
         matches: impl Fn(&str, &tidb_model::TableInfo) -> bool,
     ) -> Vec<String> {
         let mut names = Vec::new();
@@ -692,7 +692,7 @@ impl Preprocessor<'_> {
             tidb_ast::UpdateKind::Single(table) => refs.push(table),
             tidb_ast::UpdateKind::Multi { from, .. } => collect_join_tables(from, &mut refs),
         }
-        let tables: Vec<(Vec<String>, String)> =
+        let tables: Vec<(tidb_ast::NamePath, String)> =
             refs.iter().map(|table| (table.name.clone(), table_ref_visible_name(table))).collect();
         let mut names = Vec::new();
         for assignment in &update.assignments {
@@ -703,7 +703,7 @@ impl Preprocessor<'_> {
                 _ => continue,
             };
             if !schema.is_empty() {
-                names.push(assignment.col[0].clone());
+                names.push(assignment.col[0].to_string());
                 for (path, _) in &tables {
                     let name = go_to_lower(path.last().cloned().unwrap_or_default());
                     if self.ctx.resolved_table(path).is_some_and(|(db, _)| go_to_lower(db) == schema)
@@ -728,7 +728,7 @@ impl Preprocessor<'_> {
     /// provides as an updatable table, through `resolveMultiDeleteTarget`.
     fn extract_multi_delete_schemas(
         &mut self,
-        targets: &[Vec<String>],
+        targets: &[tidb_ast::NamePath],
         from: &tidb_ast::Join,
         ctes: &[String],
     ) -> Vec<String> {
@@ -759,7 +759,7 @@ impl Preprocessor<'_> {
             let (Some(true), Some(path)) = (found, by_key.get(&key)) else {
                 continue;
             };
-            let path: &Vec<String> = path;
+            let path: &tidb_ast::NamePath = path;
             if let Some((db, _)) = self.ctx.resolved_table(path) {
                 names.push(db);
                 self.check_local_temporary_table_read_only(path);
@@ -775,7 +775,7 @@ impl Preprocessor<'_> {
         // walk leaves every node of the statement through here.
         let ctx = self.ctx;
         let current_db = ctx.current_db();
-        let schema = |path: &[String]| path_schema(path, current_db);
+        let schema = |path: &[tidb_ast::Name]| path_schema(path, current_db);
         if let Some(ddl) = node.downcast_ref::<DdlStmt>() {
             return match ddl {
                 DdlStmt::CreateTable(create) => vec![schema(&create.name)],
@@ -907,15 +907,15 @@ impl Preprocessor<'_> {
             if let Some(from) = select.from.as_ref() {
                 collect_join_tables(from, &mut refs);
             }
-            let tables: Vec<(Vec<String>, String)> =
+            let tables: Vec<(tidb_ast::NamePath, String)> =
                 refs.iter().map(|table| (table.name.clone(), table_ref_visible_name(table))).collect();
             // Go resolves each OF name to the FROM source it names: an alias,
             // or the table itself.
-            let of: Vec<(Vec<String>, String)> = lock
+            let of: Vec<(tidb_ast::NamePath, String)> = lock
                 .of
                 .iter()
                 .map(|name| {
-                    let visible = name.last().cloned().unwrap_or_default();
+                    let visible = name.last().map(|part| part.to_string()).unwrap_or_default();
                     let source = match name.as_slice() {
                         [single] => tables
                             .iter()
@@ -1021,7 +1021,7 @@ fn collect_delete_table_names(
     current_db: &str,
     ctes: &[String],
     updatable: &mut std::collections::BTreeMap<String, bool>,
-    by_key: &mut std::collections::BTreeMap<String, Vec<String>>,
+    by_key: &mut std::collections::BTreeMap<String, tidb_ast::NamePath>,
 ) {
     match node {
         tidb_ast::JoinNode::Join(join) => {
@@ -1068,21 +1068,21 @@ fn update_assignment_targets_table(info: &tidb_model::TableInfo, column: &str) -
 
 /// The name a statement table is visible under: its alias, else its name.
 fn table_ref_visible_name(table: &tidb_ast::TableRef) -> String {
-    table.alias.clone().unwrap_or_else(|| table.name.last().cloned().unwrap_or_default())
+    table.alias.as_deref().or_else(|| table.name.last().map(tidb_ast::Name::as_str)).unwrap_or_default().to_owned()
 }
 
 /// The table names Go's preprocessor visits under `inCreateOrDropTable`: a
 /// created, dropped or renamed table, view or sequence, and a CREATE TABLE
 /// LIKE source.
-fn create_or_drop_table_names(ddl: &DdlStmt) -> Vec<&[String]> {
+fn create_or_drop_table_names(ddl: &DdlStmt) -> Vec<&[tidb_ast::Name]> {
     match ddl {
         DdlStmt::CreateTable(create) => std::iter::once(create.name.as_slice())
             .chain(create.like_table.as_deref())
             .collect(),
         DdlStmt::CreateView(create) => vec![create.name.as_slice()],
         DdlStmt::CreateSequence(create) => vec![create.name.as_slice()],
-        DdlStmt::DropTable(drop) => drop.names.iter().map(Vec::as_slice).collect(),
-        DdlStmt::DropSequence(drop) => drop.names.iter().map(Vec::as_slice).collect(),
+        DdlStmt::DropTable(drop) => drop.names.iter().map(|path| path.as_slice()).collect(),
+        DdlStmt::DropSequence(drop) => drop.names.iter().map(|path| path.as_slice()).collect(),
         DdlStmt::RenameTable(rename) => rename
             .pairs
             .iter()
@@ -1214,10 +1214,10 @@ pub fn pin_current_database(
 /// table, even when a visible CTE has the same name. Binding matching keeps its
 /// separate, deliberately unfiltered syntactic table-name collection.
 #[must_use]
-pub fn collect_physical_table_refs(stmt: &tidb_ast::Stmt) -> Vec<Vec<String>> {
+pub fn collect_physical_table_refs(stmt: &tidb_ast::Stmt) -> Vec<tidb_ast::NamePath> {
     #[derive(Default)]
     struct Collector {
-        refs: Vec<Vec<String>>,
+        refs: Vec<tidb_ast::NamePath>,
         scope: CteScope,
     }
     impl Visitor for Collector {
@@ -1259,7 +1259,7 @@ pub fn handle_table_name<N: Visitable>(node: &mut N, current_db: &str) -> Result
         unresolved: bool,
     }
     impl Pinner<'_> {
-        fn pin(&mut self, path: &mut Vec<String>) {
+        fn pin(&mut self, path: &mut tidb_ast::NamePath) {
             if path.len() != 1 {
                 return;
             }
@@ -1334,11 +1334,11 @@ pub fn handle_table_name<N: Visitable>(node: &mut N, current_db: &str) -> Result
 /// REPAIR TABLE. FLASHBACK TABLE, RECOVER TABLE and OPTIMIZE TABLE hold
 /// names Go's `Accept` never visits.
 #[must_use]
-pub fn resolve_ctx_table_names(stmt: &Stmt) -> Vec<Vec<String>> {
+pub fn resolve_ctx_table_names(stmt: &Stmt) -> Vec<tidb_ast::NamePath> {
     use tidb_ast::{AdminCheckStmt, AdminStmt, AlterTableAction, DdlStmt, DmlStmt};
     struct Names {
         scope: CteScope,
-        names: Vec<Vec<String>>,
+        names: Vec<tidb_ast::NamePath>,
     }
     impl Visitor for Names {
         fn enter(&mut self, node: &mut dyn Any) -> bool {
@@ -1460,12 +1460,12 @@ pub fn resolve_show_stmt(
 ) -> Result<(), PlanError> {
     if node.db_name.is_empty() {
         node.db_name = match node.table.as_deref() {
-            Some([schema, _]) if !schema.is_empty() => schema.clone(),
+            Some([schema, _]) if !schema.is_empty() => schema.to_string(),
             _ => current_db.to_owned(),
         };
     } else if let Some(table) = node.table.as_mut() {
         if let [name] = table.as_slice() {
-            *table = vec![node.db_name.clone(), name.clone()];
+            *table = tidb_ast::name_path([node.db_name.as_str(), name.as_str()]);
         }
     }
     if let (Some(user), Some((auth_username, auth_hostname))) = (node.user.as_mut(), auth_user) {
@@ -1481,7 +1481,7 @@ pub fn resolve_show_stmt(
                     tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
                 ));
             }
-            *table = vec![current_db.to_owned(), name.clone()];
+            *table = tidb_ast::name_path([current_db, name.as_str()]);
         }
     }
     Ok(())
@@ -1683,8 +1683,8 @@ fn is_incorrect_identifier_name(name: &str) -> bool {
 }
 
 /// The last segment of a written object path: the object's own name.
-fn path_name(path: &[String]) -> &str {
-    path.last().map_or("", String::as_str)
+fn path_name(path: &[tidb_ast::Name]) -> &str {
+    path.last().map_or("", |part| part.as_str())
 }
 
 fn check_database_name(name: &str) -> Result<(), MysqlError> {
@@ -2475,10 +2475,10 @@ mod preprocessor_tests {
         fn strict_sql_mode(&self) -> bool {
             true
         }
-        fn is_local_temporary_table(&self, _path: &[String]) -> bool {
+        fn is_local_temporary_table(&self, _path: &[tidb_ast::Name]) -> bool {
             false
         }
-        fn is_not_global_temporary_table(&self, _path: &[String]) -> Result<bool, PlanError> {
+        fn is_not_global_temporary_table(&self, _path: &[tidb_ast::Name]) -> Result<bool, PlanError> {
             Ok(false)
         }
         fn noop_funcs_mode(&self) -> tidb_variable::set_hooks::NoopFuncsMode {
@@ -2493,12 +2493,12 @@ mod preprocessor_tests {
         fn in_prepare(&self) -> bool {
             false
         }
-        fn table_by_name(&self, _path: &[String], _verb: &'static str) -> Result<(), PlanError> {
+        fn table_by_name(&self, _path: &[tidb_ast::Name], _verb: &'static str) -> Result<(), PlanError> {
             Ok(())
         }
         fn like_source_info(
             &self,
-            _path: &[String],
+            _path: &[tidb_ast::Name],
         ) -> Result<Option<tidb_model::GoShared<tidb_model::TableInfo>>, PlanError> {
             Ok(None)
         }
@@ -2509,7 +2509,7 @@ mod preprocessor_tests {
         use tidb_ast::{BinaryOp, Expr, UnaryOp};
 
         let string = || Expr::String("hello".to_owned());
-        let int = || Expr::Int("1".to_owned());
+        let int = || Expr::Int("1".into());
         assert!(check_name_const_args(&[string(), int()]).is_ok());
         assert!(
             check_name_const_args(&[string(), Expr::Unary(UnaryOp::Minus, Box::new(int()))])
@@ -2517,15 +2517,15 @@ mod preprocessor_tests {
         );
 
         for args in [
-            vec![Expr::Column(vec!["a".to_owned()]), int()],
-            vec![string(), Expr::Column(vec!["b".to_owned()])],
+            vec![Expr::Column(tidb_ast::name_path(["a"])), int()],
+            vec![string(), Expr::Column(tidb_ast::name_path(["b"]))],
             vec![
                 string(),
                 Expr::Binary(BinaryOp::Plus, Box::new(int()), Box::new(int())),
             ],
             vec![
                 Expr::Func {
-                    name: "concat".to_owned(),
+                    name: "concat".into(),
                     args: vec![string(), string()],
                     origin_position: 0,
                 },
@@ -2634,7 +2634,7 @@ pub fn validate_query_usage(
             if let Some(tidb_ast::JoinNode::Derived { alias, .. }) =
                 node.downcast_ref::<tidb_ast::JoinNode>()
             {
-                if !self.oracle_mode && alias.as_ref().is_none_or(String::is_empty) {
+                if !self.oracle_mode && alias.as_ref().is_none_or(|alias| alias.is_empty()) {
                     self.error = Some(tidb_driver_error::DriverError::from(
                         tidb_dbterror::ERR_DERIVED_MUST_HAVE_ALIAS.gen_with_stack_by_args(&[]),
                     ));

@@ -26,7 +26,7 @@ use crate::{
 };
 
 fn check_expr() -> Expr {
-    Expr::Column(vec!["__check".to_string()])
+    Expr::Column(crate::name_path(["__check"]))
 }
 
 #[derive(Default)]
@@ -72,7 +72,7 @@ fn stmt_dml(dml: DmlStmt) -> Target {
 fn plain_table() -> TableRef {
     TableRef {
         identity: Default::default(),
-        name: vec!["t".to_string()],
+        name: crate::name_path(["t"]),
         partitions: Vec::new(),
         alias: None,
         as_of: None,
@@ -175,7 +175,7 @@ fn dml_visitor_cover() {
         quick: false,
         ignore: false,
         kind: DeleteKind::Multi {
-            targets: vec![vec!["t1".to_string()]],
+            targets: vec![crate::name_path(["t1"])],
             using: false,
             from: join_with_on(Some(ce.clone())),
         },
@@ -206,7 +206,7 @@ fn dml_visitor_cover() {
         path: String::new(),
         format: None,
         on_duplicate: LoadDataOnDuplicate::Error,
-        table: vec!["t".to_string()],
+        table: crate::name_path(["t"]),
         charset: None,
         fields: Default::default(),
         lines: Default::default(),
@@ -219,7 +219,7 @@ fn dml_visitor_cover() {
 
     // {&ImportIntoStmt{Table}}
     let import = ImportIntoStmt {
-        table: vec!["t".to_string()],
+        table: crate::name_path(["t"]),
         columns_and_user_vars: Vec::new(),
         column_assignments: Vec::new(),
         source: ImportSource::File {
@@ -238,7 +238,7 @@ fn dml_visitor_cover() {
     check_row(
         "assignment",
         Target::Assignment(Assignment {
-            col: vec!["c".to_string()],
+            col: crate::name_path(["c"]),
             value: ce.clone(),
         }),
         1,
@@ -334,7 +334,7 @@ fn dml_visitor_cover() {
         hints: Default::default(),
         priority: Default::default(),
         ignore: false,
-        table: vec!["t".to_string()],
+        table: crate::name_path(["t"]),
         partitions: Vec::new(),
         columns: Vec::new(),
         columns_specified: false,

@@ -69,7 +69,7 @@ fn select_stmt(lock: Option<SelectLock>) -> Stmt {
 fn empty_table() -> TableRef {
     TableRef {
         identity: Default::default(),
-        name: vec!["t".to_string()],
+        name: tidb_ast::name_path(["t"]),
         partitions: Vec::new(),
         alias: None,
         as_of: None,
@@ -83,7 +83,7 @@ fn insert_stmt() -> Stmt {
         hints: Default::default(),
         priority: StatementPriority::None,
         ignore: false,
-        table: vec!["t".to_string()],
+        table: tidb_ast::name_path(["t"]),
         partitions: Vec::new(),
         columns: Vec::new(),
         columns_specified: false,

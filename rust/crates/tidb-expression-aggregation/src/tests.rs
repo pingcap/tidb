@@ -246,7 +246,7 @@ fn type_infer_4_avg_sum_widens_a_decimal_column() {
 fn type_infer_4_avg_scale() {
     struct Increment(u32);
     impl tidb_exprctx::context::Columns for Increment {
-        fn get(&self, _: &[String]) -> Option<tidb_datatype::Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<tidb_datatype::Datum> {
             None
         }
         fn div_precision_increment(&self) -> u32 {
@@ -929,7 +929,7 @@ fn approx_percentile_reads_constants_like_go_eval_int() {
 fn approx_percentile_rechecks_contextual_constants() {
     struct Percentage(i64);
     impl tidb_exprctx::Columns for Percentage {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
         fn param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {

@@ -701,7 +701,7 @@ mod tests {
     struct ParisSession;
 
     impl Columns for ParisSession {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 

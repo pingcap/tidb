@@ -25,7 +25,7 @@ mod tests {
     struct WarningContext(RefCell<Vec<(u16, String)>>);
 
     impl crate::Columns for WarningContext {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 
@@ -41,7 +41,7 @@ mod tests {
     fn in_union_casts_answer_like_go() {
         struct Strict;
         impl crate::Columns for Strict {
-            fn get(&self, _: &[String]) -> Option<Datum> {
+            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
             fn truncate_level(&self) -> crate::ErrorLevel {

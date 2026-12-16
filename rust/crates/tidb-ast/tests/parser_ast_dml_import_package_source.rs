@@ -21,7 +21,7 @@ use tidb_ast::{
 };
 
 fn int(value: &str) -> Expr {
-    Expr::Int(value.to_string())
+    Expr::Int(tidb_ast::ToSmolStr::to_smolstr(&value))
 }
 
 fn string(value: &str) -> Expr {
@@ -107,7 +107,7 @@ fn import_into_stmt(
     options: Vec<LoadDataOption>,
 ) -> Stmt {
     Stmt::Dml(NodeBox::new(DmlStmt::ImportInto(Box::new(ImportIntoStmt {
-        table: vec!["t".to_string()],
+        table: tidb_ast::name_path(["t"]),
         columns_and_user_vars,
         column_assignments,
         source,
@@ -295,7 +295,7 @@ fn import_into_restore() {
             import_into_stmt(
                 Vec::new(),
                 vec![Assignment {
-                    col: vec!["a".to_string()],
+                    col: tidb_ast::name_path(["a"]),
                     value: int("100"),
                 }],
                 file("/file.csv"),
@@ -310,7 +310,7 @@ fn import_into_restore() {
                     ColumnOrUserVar::Column("c".to_string()),
                 ],
                 vec![Assignment {
-                    col: vec!["a".to_string()],
+                    col: tidb_ast::name_path(["a"]),
                     value: int("100"),
                 }],
                 file("/file.csv"),

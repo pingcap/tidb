@@ -264,7 +264,7 @@ fn parse_partition_expr(parser: &mut Parser) -> PResult<Expr> {
     Ok(expr)
 }
 
-fn parse_partition_columns(parser: &mut Parser, non_empty: bool) -> PResult<Vec<Vec<String>>> {
+fn parse_partition_columns(parser: &mut Parser, non_empty: bool) -> PResult<Vec<tidb_ast::NamePath>> {
     parser.expect_op("(")?;
     let mut columns = Vec::new();
     if !parser.is_op(")") {
@@ -330,7 +330,7 @@ fn parse_partition_less_than_bound_with_source(
     let end = parser.peek().offset;
     let mut bound = NodeBox::new(expr);
     if end > start && end <= parser.source.len() {
-        bound.set_text(None, parser.source.as_bytes()[start..end].to_vec());
+        bound.set_text(None, &parser.source.as_bytes()[start..end]);
     }
     bound.set_origin_text_position(start);
     Ok(bound)
@@ -837,7 +837,7 @@ pub(super) fn parse_alter_partition_action(
         let mut expr = NodeBox::new(parse_partition_expr(parser)?);
         let end = parser.peek().offset;
         if end > start && end <= parser.source.len() {
-            expr.set_text(None, parser.source.as_bytes()[start..end].to_vec());
+            expr.set_text(None, &parser.source.as_bytes()[start..end]);
         }
         expr.set_origin_text_position(start);
         return Ok(Some(AlterPartitionAction::SplitMaxValuePartition { expr }));

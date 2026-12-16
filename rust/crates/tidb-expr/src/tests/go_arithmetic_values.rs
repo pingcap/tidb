@@ -355,7 +355,7 @@ fn hybrid_arithmetic_uses_go_typed_numeric_arguments() {
     use tidb_datatype::{BinaryLiteral, MysqlEnum, MysqlSet};
     struct Strict;
     impl crate::Columns for Strict {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
         fn truncate_level(&self) -> crate::ErrorLevel {
@@ -726,7 +726,7 @@ fn temporal_json_arithmetic_uses_go_numeric_casts() {
     #[derive(Default)]
     struct Context(std::cell::RefCell<Vec<(u16, String)>>, bool);
     impl crate::Columns for Context {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
         fn truncate_level(&self) -> crate::ErrorLevel {
@@ -971,7 +971,7 @@ fn arithmetic_constant_casts_fold_before_evaluation_and_shape_result_metadata() 
     #[derive(Default)]
     struct Context(std::cell::RefCell<Vec<(u16, String)>>);
     impl crate::Columns for Context {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
         fn truncate_level(&self) -> crate::ErrorLevel {
@@ -1220,7 +1220,7 @@ fn strict_scalar_decimal_precision_probes_preserve_runtime_evaluation() {
     #[derive(Default)]
     struct Context(std::cell::RefCell<Vec<(u16, String)>>, bool);
     impl crate::Columns for Context {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
         fn truncate_level(&self) -> crate::ErrorLevel {
@@ -1398,7 +1398,7 @@ fn json_cast_arithmetic_batches_preserve_go_operand_passes() {
     #[derive(Default)]
     struct Context(std::cell::RefCell<Vec<(u16, String)>>);
     impl crate::Columns for Context {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
         fn truncate_level(&self) -> crate::ErrorLevel {

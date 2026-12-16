@@ -74,7 +74,7 @@ impl VarStore {
 }
 
 impl tidb_exprctx::context::Columns for VarStore {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
     fn get_uservar(&self, name: &str) -> Option<Datum> {
@@ -94,7 +94,7 @@ struct ParamStore {
 }
 
 impl tidb_exprctx::context::Columns for ParamStore {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
 
@@ -120,7 +120,7 @@ impl InsertValuesStore {
 }
 
 impl tidb_exprctx::context::Columns for InsertValuesStore {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
 

@@ -73,7 +73,7 @@ fn clean_node_text(stmt: &mut Stmt) {
                     ..
                 } = expression
                 {
-                    *name = name.to_ascii_uppercase();
+                    *name = tidb_ast::StrExt::to_ascii_uppercase_smolstr(name.as_str());
                     *origin_position = 0;
                 }
                 if let Expr::CharsetString { charset, value } = expression {

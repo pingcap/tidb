@@ -29,7 +29,7 @@ use tidb_exprctx::NoColumns;
 struct FoldResolver;
 
 impl tidb_expr::column_resolver::ColumnResolver for FoldResolver {
-    fn resolve(&self, _path: &[String]) -> Option<(usize, FieldType, i64)> {
+    fn resolve(&self, _path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
         None
     }
 
@@ -144,10 +144,10 @@ fn case_when_written_order_miss_returns_null_and_mutation_resets_result() {
     // int64(1); mutating the subject to 4 resets BOTH builds to NULL
     // (:136-158).
     let case_node = |subject: &str| tidb_ast::Expr::Case {
-        value: Some(Box::new(tidb_ast::Expr::Int(subject.to_owned()))),
+        value: Some(Box::new(tidb_ast::Expr::Int(subject.into()))),
         when_clauses: vec![(
-            tidb_ast::Expr::Int("1".to_owned()),
-            tidb_ast::Expr::Int("1".to_owned()),
+            tidb_ast::Expr::Int("1".into()),
+            tidb_ast::Expr::Int("1".into()),
         )],
         else_clause: None,
     };

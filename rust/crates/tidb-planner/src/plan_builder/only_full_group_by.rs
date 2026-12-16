@@ -523,10 +523,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // The column must be justified through a key OF ITS OWN TABLE, which
         // is what the qualifier on each probe below enforces.
         let determined = |column_name: &str| {
-            let path = vec![
-                name.names.table.original.clone(),
-                column_name.to_ascii_lowercase(),
-            ];
+            let path = tidb_ast::name_path([
+                name.names.table.original.as_str(),
+                column_name.to_ascii_lowercase().as_str(),
+            ]);
             let Some(index) = find_field_name(names, &path) else {
                 return false;
             };
@@ -618,7 +618,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 Some(alias) => reported_names.push(alias),
                 None => {
                     if let Expr::Column(path) = inner_from_parentheses_and_unary_plus(expr) {
-                        reported_names.extend(path.last().map(String::as_str));
+                        reported_names.extend(path.last().map(|part| part.as_str()));
                     }
                 }
             }
@@ -626,7 +626,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // A select-list alias is visible in ORDER BY only as the WHOLE item:
         // `ORDER BY v` resolves to the field aliased `v`, while `ORDER BY v+1`
         // resolves `v` against the TABLE.
-        let names_a_reported_field = |path: &[String]| {
+        let names_a_reported_field = |path: &[tidb_ast::Name]| {
             matches!(path, [name]
                 if reported_names.iter().any(|reported| super::lower_name_matches(reported, name)))
         };
@@ -833,8 +833,8 @@ fn collect_table_names(node: &JoinNode, out: &mut Vec<String>) {
         JoinNode::Table(table_ref) => {
             let visible = table_ref
                 .alias
-                .clone()
-                .or_else(|| table_ref.name.last().cloned())
+                .as_deref()
+                .or_else(|| table_ref.name.last().map(tidb_ast::Name::as_str))
                 .unwrap_or_default();
             out.push(visible.to_ascii_lowercase());
         }
@@ -988,7 +988,7 @@ fn collect_offenders(
         }
         out.push(Offender {
             offset,
-            name: path.last().cloned().unwrap_or_default(),
+            name: path.last().map(ToString::to_string).unwrap_or_default(),
             position,
             clause,
         });
@@ -1080,13 +1080,13 @@ pub fn aggregates_anywhere(expr: &Expr) -> bool {
 /// Every column `expr` reads OUTSIDE an aggregate or an `ANY_VALUE()`, which
 /// are the subtrees that answer for their own columns.
 #[must_use]
-pub fn bare_columns(expr: &Expr) -> Vec<Vec<String>> {
+pub fn bare_columns(expr: &Expr) -> Vec<tidb_ast::NamePath> {
     let mut found = Vec::new();
     collect_bare_columns(expr, &mut found);
     found
 }
 
-fn collect_bare_columns(expr: &Expr, out: &mut Vec<Vec<String>>) {
+fn collect_bare_columns(expr: &Expr, out: &mut Vec<tidb_ast::NamePath>) {
     super::aggregation::walk_exprs(expr, &mut |node| match node {
         Expr::Column(path) => {
             out.push(path.clone());

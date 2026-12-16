@@ -142,7 +142,7 @@ pub fn alter_sequence<E: ExecutorStore>(
 /// Go `executor.TruncateTable`.
 pub fn truncate_table<E: ExecutorStore>(
     executor: &E,
-    name: &[String],
+    name: &[tidb_ast::Name],
     current_db: &str,
     context: &DdlContext,
 ) -> Result<ClusterDdlReport, SqlQueryError> {
@@ -1006,7 +1006,7 @@ pub fn drop_table<E: ExecutorStore>(
 /// Go `executor.DropView`.
 pub fn drop_view<E: ExecutorStore>(
     executor: &E,
-    names: &[Vec<String>],
+    names: &[tidb_ast::NamePath],
     if_exists: bool,
     current_db: &str,
     context: &DdlContext,
@@ -1041,7 +1041,7 @@ pub fn drop_sequence<E: ExecutorStore>(
 /// Go `executor.dropTableObject`: one job per existing object, then missing names.
 fn drop_table_object<E: ExecutorStore>(
     executor: &E,
-    paths: &[Vec<String>],
+    paths: &[tidb_ast::NamePath],
     if_exists: bool,
     object: ObjectType,
     current_db: &str,
@@ -1550,7 +1550,7 @@ pub fn drop_index<E: ExecutorStore>(
 /// Go `executor.RecoverTable` through its snapshot history lookup.
 pub(super) fn recover_table<S: StoreClient>(
     executor: &RealClusterDdl<S>,
-    table: &Option<Vec<String>>,
+    table: &Option<tidb_ast::NamePath>,
     job_id: i64,
     new_name: &str,
     flashback: bool,
@@ -1952,7 +1952,7 @@ pub fn unlock_tables<E: ExecutorStore>(
 /// unlocked.
 pub fn cleanup_table_lock<E: ExecutorStore>(
     executor: &E,
-    tables: &[Vec<String>],
+    tables: &[tidb_ast::NamePath],
     current_db: &str,
     context: &dyn DdlSessionContext,
 ) -> Result<ClusterDdlReport, SqlQueryError> {

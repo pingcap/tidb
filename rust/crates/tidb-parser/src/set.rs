@@ -423,7 +423,7 @@ impl<'sql> Parser<'sql> {
         let expr = self.parse_expr(prec::NONE)?;
         Ok(match expr {
             Expr::Decimal(value) if value.ends_with('.') => {
-                Expr::Decimal(value.trim_end_matches('.').to_owned())
+                Expr::Decimal(value.trim_end_matches('.').into())
             }
             other => other,
         })

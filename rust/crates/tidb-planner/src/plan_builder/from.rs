@@ -1127,7 +1127,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .using
             .iter()
             .map(|path| {
-                let col = path.last().map(String::as_str).unwrap_or("");
+                let col = path.last().map(|part| part.as_str()).unwrap_or("");
                 (tidb_mysql::to_lowercase(col), true)
             })
             .collect();

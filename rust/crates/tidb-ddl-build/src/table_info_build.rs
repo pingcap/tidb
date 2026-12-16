@@ -240,7 +240,7 @@ pub fn build_table_info_from_ast(
     enable_check_constraint: bool,
 ) -> Refusal<TableInfo> {
     let schema = match create.name.as_slice() {
-        [schema, _] => schema.clone(),
+        [schema, _] => schema.to_string(),
         _ => String::new(),
     };
     let mut tb_info = build_table_info_with_stmt(
@@ -567,7 +567,7 @@ fn build_table_info_with_column_types(
     // dependency check and the anonymous index's name both resolve against
     // the completed column list, exactly as go interleaves them.
     synthesize_expression_index_columns(
-        create.name.last().map_or("", String::as_str),
+        create.name.last().map_or("", |part| part.as_str()),
         &mut columns,
         &mut constraints,
         context,
@@ -1830,7 +1830,7 @@ fn build_vector_info_with_check(parts: &[IndexPart], table: &TableInfo) -> Refus
         return refusal("currently only L2 and Cosine distance is indexable".to_owned());
     };
     let column_name = match args.first() {
-        Some(tidb_ast::Expr::Column(path)) => path.last().cloned().unwrap_or_default(),
+        Some(tidb_ast::Expr::Column(path)) => path.last().map(ToString::to_string).unwrap_or_default(),
         Some(other) => {
             return refusal(format!("unsupported function args: {}", other.restore()))
         }

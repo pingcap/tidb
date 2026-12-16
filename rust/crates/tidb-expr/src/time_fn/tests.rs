@@ -426,7 +426,7 @@ fn month_and_monthname_source_vectors() {
 struct FractionalClock;
 
 impl Columns for FractionalClock {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
 
@@ -887,7 +887,7 @@ fn str_to_date_exhausted_tokens_preserve_go_meridiem_fix_state() {
 struct Modes(tidb_datatype::DateModes);
 
 impl Columns for Modes {
-    fn get(&self, _path: &[String]) -> Option<Datum> {
+    fn get(&self, _path: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
 
@@ -1318,7 +1318,7 @@ fn test_week_without_mode_sig() {
     struct Mode(i64);
 
     impl Columns for Mode {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 

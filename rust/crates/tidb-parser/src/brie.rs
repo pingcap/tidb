@@ -298,15 +298,15 @@ fn brie_level_value(name: &str, level: BrieOptionLevel) -> BrieOptionValue {
 }
 
 fn brie_time_unit(unit: &str) -> Option<u64> {
-    Some(match crate::ascii_upper(&unit).as_str() {
-        "MICROSECOND" => 1,
-        "SECOND" => 1_000_000,
-        "MINUTE" => 60_000_000,
-        "HOUR" => 3_600_000_000,
-        "DAY" => 86_400_000_000,
-        "WEEK" => 604_800_000_000,
-        "MONTH" => 2_592_000_000_000,
-        "YEAR" => 31_536_000_000_000,
+    Some(match crate::ascii_upper(&unit).as_bytes() {
+        b"MICROSECOND" => 1,
+        b"SECOND" => 1_000_000,
+        b"MINUTE" => 60_000_000,
+        b"HOUR" => 3_600_000_000,
+        b"DAY" => 86_400_000_000,
+        b"WEEK" => 604_800_000_000,
+        b"MONTH" => 2_592_000_000_000,
+        b"YEAR" => 31_536_000_000_000,
         _ => return None,
     })
 }

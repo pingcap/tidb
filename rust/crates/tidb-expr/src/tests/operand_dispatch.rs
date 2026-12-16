@@ -38,7 +38,7 @@ fn over_columns(sql: &str, columns: &[(&str, FieldType, Datum)]) -> String {
 
     struct Resolver(Vec<(String, FieldType)>);
     impl crate::column_resolver::ColumnResolver for Resolver {
-        fn resolve(&self, path: &[String]) -> Option<(usize, FieldType, i64)> {
+        fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
             let name = path.last()?;
             let index = self.0.iter().position(|(n, _)| n == name)?;
             Some((index, self.0[index].1.clone(), index as i64 + 1))

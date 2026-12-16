@@ -46,7 +46,7 @@ fn alter_interval_partition_bounds_keep_typed_go_payload() {
         alter.actions,
         vec![tidb_ast::AlterTableAction::Partition(
             tidb_ast::AlterPartitionAction::LastPartitionLessThan {
-                expr: tidb_ast::NodeBox::new(tidb_ast::Expr::Int("100".to_owned())),
+                expr: tidb_ast::NodeBox::new(tidb_ast::Expr::Int("100".into())),
                 no_write_to_binlog: false,
             }
         )]
@@ -64,7 +64,7 @@ fn alter_interval_partition_bounds_keep_typed_go_payload() {
         alter.actions,
         vec![tidb_ast::AlterTableAction::Partition(
             tidb_ast::AlterPartitionAction::FirstPartitionLessThan {
-                expr: tidb_ast::NodeBox::new(tidb_ast::Expr::Int("30".to_owned())),
+                expr: tidb_ast::NodeBox::new(tidb_ast::Expr::Int("30".into())),
                 if_exists: false,
             }
         )]

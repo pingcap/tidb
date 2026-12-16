@@ -664,7 +664,7 @@ use tidb_charset::Collation;
         #[derive(Default)]
         struct Sink(std::cell::RefCell<Vec<(u16, String)>>);
         impl Columns for Sink {
-            fn get(&self, _: &[String]) -> Option<Datum> {
+            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
             fn append_warning(&self, code: u16, message: &str) {

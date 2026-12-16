@@ -31,7 +31,7 @@ fn string(value: &str) -> Expr {
 }
 
 fn int(value: &str) -> Expr {
-    Expr::Int(value.to_string())
+    Expr::Int(tidb_ast::ToSmolStr::to_smolstr(&value))
 }
 
 fn binary(op: BinaryOp, l: Expr, r: Expr) -> Expr {
@@ -126,7 +126,7 @@ fn create_procedure(parameters: Vec<ProcedureParameter>, body: ProcedureStatemen
     Stmt::Admin(NodeBox::new(AdminStmt::CreateProcedure(Box::new(
         CreateProcedureStmt {
             if_not_exists: false,
-            name: vec!["proc_2".to_string()],
+            name: tidb_ast::name_path(["proc_2"]),
             parameters,
             body: NodeBox::new(body),
         },
@@ -139,7 +139,7 @@ fn insert_into_t1_111() -> ProcedureStatement {
             hints: Default::default(),
             priority: Default::default(),
             ignore: false,
-            table: vec!["t1".to_string()],
+            table: tidb_ast::name_path(["t1"]),
             partitions: Vec::new(),
             columns: Vec::new(),
             columns_specified: false,
@@ -235,7 +235,7 @@ fn procedure_visitor_cover() {
     let mut drop = Stmt::Admin(NodeBox::new(AdminStmt::DropProcedure(Box::new(
         tidb_ast::DropProcedureStmt {
             if_exists: false,
-            name: vec!["proc_2".to_string()],
+            name: tidb_ast::name_path(["proc_2"]),
         },
     ))));
     assert!(drop.accept(&mut ProcCounter::default()));
@@ -246,7 +246,7 @@ fn procedure_visitor_cover() {
 fn show_create_procedure() {
     // Go: `ShowStmt{Tp: ShowCreateProcedure, Procedure: proc_2}`.
     let mut show = tidb_ast::ShowStmt::new(tidb_ast::ShowStmtType::CreateProcedure);
-    show.procedure = Some(vec!["proc_2".to_string()]);
+    show.procedure = Some(tidb_ast::name_path(["proc_2"]));
     let show = Stmt::Admin(NodeBox::new(AdminStmt::Show(Box::new(show))));
     assert_eq!(show.restore(), "SHOW CREATE PROCEDURE `proc_2`");
 
@@ -254,7 +254,7 @@ fn show_create_procedure() {
     let drop = Stmt::Admin(NodeBox::new(AdminStmt::DropProcedure(Box::new(
         tidb_ast::DropProcedureStmt {
             if_exists: false,
-            name: vec!["proc_2".to_string()],
+            name: tidb_ast::name_path(["proc_2"]),
         },
     ))));
     assert_eq!(drop.restore(), "DROP PROCEDURE `proc_2`");
@@ -529,7 +529,7 @@ fn procedure_restore() {
 
 fn func_from_unixtime() -> Expr {
     Expr::Func {
-        name: "FROM_UNIXTIME".to_string(),
+        name: "FROM_UNIXTIME".into(),
         args: vec![int("1447430881")],
         origin_position: 0,
     }
@@ -712,7 +712,7 @@ fn searched_case(
 
 fn func_now() -> Expr {
     Expr::Func {
-        name: "NOW".to_string(),
+        name: "NOW".into(),
         args: Vec::new(),
         origin_position: 0,
     }

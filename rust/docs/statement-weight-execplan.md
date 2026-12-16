@@ -96,6 +96,20 @@ suites green.
 - [ ] M25 small leftovers: monotonic clock in the region cache and read
   deadlines; cop task-local wrappers (~0.1 us each).
 
+- [ ] M26 AST storage. Done: name paths (`NamePath`), literal texts,
+  function/aggregate/window names, aliases and `TypedString` are
+  `tidb_ast::Name` (`SmolStr`, 23 bytes inline); `Expr` 168 -> 88 bytes
+  (window definition and GROUP_CONCAT separator boxed, offset by the names
+  they no longer allocate); `NodeBox` one pointer (text in the payload box);
+  node source text inline up to 16 bytes; token buffer reused per thread;
+  `TableIdentity` a block-allocated id. Parse bench vs 8065877119: PointGet
+  17 -> 7 allocs, 625 -> 546 ns; TPC-H Q3 89 -> 37, 3572 -> 2931 ns.
+  Left: `is_kw` compares token text (a keyword id on the token would make it
+  an integer compare); lexer scan is ~27% of parse; `SelectStmt` is 1240
+  bytes (`from` 456, `into_outfile` 176, `limit` 176); the select-field
+  vectors start at capacity 4; statement text over 16 bytes allocates. Each
+  step adds no allocation or copy on any path (per-hunk audit).
+
 ## Findings
 
 - Measure by interleaved runs of two binaries: end-to-end 1-thread TPS and

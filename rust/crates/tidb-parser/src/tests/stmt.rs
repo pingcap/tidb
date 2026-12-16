@@ -632,8 +632,8 @@ fn prepared_statements() {
             name: "stmt".to_owned(),
             using: vec![tidb_ast::Expr::Binary(
                 tidb_ast::BinaryOp::Plus,
-                Box::new(tidb_ast::Expr::Int("1".to_owned())),
-                Box::new(tidb_ast::Expr::Int("2".to_owned())),
+                Box::new(tidb_ast::Expr::Int("1".into())),
+                Box::new(tidb_ast::Expr::Int("2".into())),
             )],
         }));
     assert_eq!(statement.restore(), "EXECUTE `stmt` USING 1+2");

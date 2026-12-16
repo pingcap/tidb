@@ -806,7 +806,7 @@ fn native_build_stage_errors_join_workers_and_release_memory_source() {
         memory: &'a StatementMemory,
     }
     impl tidb_exprctx::Columns for FilterContext<'_> {
-        fn get(&self, _: &[String]) -> Option<tidb_datatype::Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<tidb_datatype::Datum> {
             None
         }
         fn param_value(&self, _: usize) -> Result<tidb_datatype::Datum, tidb_exprctx::EvalError> {

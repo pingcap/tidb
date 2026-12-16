@@ -424,14 +424,14 @@ pub trait MviewCompareExec: MvSession {
             return Ok(None);
         };
         let (schema, name) = match output.as_slice() {
-            [schema, name] => (schema.clone(), name.clone()),
+            [schema, name] => (schema.to_string(), name.to_string()),
             [name] if self.current_database().is_empty() => {
                 let _ = name;
                 return Err(DriverError::Mysql(MysqlError::from_terror(
                     &tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
                 )));
             }
-            [name] => (self.current_database().to_owned(), name.clone()),
+            [name] => (self.current_database().to_owned(), name.to_string()),
             _ => return Err(plain("compare materialized view: missing output table name")),
         };
         let catalog = self.refresh_latest_info_schema();

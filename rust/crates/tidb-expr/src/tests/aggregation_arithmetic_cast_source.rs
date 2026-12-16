@@ -33,7 +33,7 @@ use tidb_charset::Collation;
 struct WarningCtx(RefCell<Vec<(u16, String)>>);
 
 impl Columns for WarningCtx {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
 
@@ -94,7 +94,7 @@ struct ClockCtx {
 }
 
 impl Columns for ClockCtx {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
 

@@ -37,14 +37,14 @@ impl<'sql> Parser<'sql> {
     pub(super) fn parse_column_def(&mut self) -> PResult<ColumnDef> {
         let mut path = self.parse_name_path()?;
         let name = path.pop().expect("parse_name_path always has one segment");
-        self.parse_column_def_after_name_with_qualifier(name, path)
+        self.parse_column_def_after_name_with_qualifier(name.to_string(), path)
     }
 
     /// Parses the shared column type/options tail after the source name.
     fn parse_column_def_after_name_with_qualifier(
         &mut self,
         name: String,
-        qualifier: Vec<String>,
+        qualifier: tidb_ast::NamePath,
     ) -> PResult<ColumnDef> {
         // Go handles `SERIAL` before `parseFieldType`: it is a column
         // definition macro, not a real type. Retain its three injected

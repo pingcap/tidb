@@ -61,7 +61,7 @@ pub fn default_field_display_name(
     // returns without touching the stack ("expression (+ a) is equal to a").
     // So `select (a)` and `select +a` are named `a`, like `select a`.
     if let tidb_ast::Expr::Column(path) = inner_field_expr(expr) {
-        return path.last().cloned().unwrap_or_default();
+        return path.last().map(ToString::to_string).unwrap_or_default();
     }
     build_projection_field_name_from_expressions(fields, index, expr)
 }
@@ -176,7 +176,7 @@ fn literal_field_display_name(
 fn literal_label_value(expr: &tidb_ast::Expr) -> Option<String> {
     match expr {
         tidb_ast::Expr::String(value) | tidb_ast::Expr::RawString(value) => Some(value.clone()),
-        tidb_ast::Expr::Int(text) | tidb_ast::Expr::Decimal(text) => Some(text.clone()),
+        tidb_ast::Expr::Int(text) | tidb_ast::Expr::Decimal(text) => Some(text.to_string()),
         _ => None,
     }
 }

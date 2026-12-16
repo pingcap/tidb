@@ -57,7 +57,7 @@ pub(crate) fn parse(parser: &mut Parser) -> PResult<Option<AlterTableAction>> {
     };
     Ok(Some(AlterTableAction::AlterColumnDefault(
         AlterColumnDefault {
-            name,
+            name: name.into(),
             default_value,
         },
     )))

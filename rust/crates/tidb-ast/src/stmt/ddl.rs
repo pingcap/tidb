@@ -48,7 +48,7 @@ pub struct RecoverTableStmt {
     /// DDL job identifier used by the BY JOB form.
     pub job_id: i64,
     /// Table restored by name; `None` selects BY JOB.
-    pub table: Option<Vec<String>>,
+    pub table: Option<crate::NamePath>,
     /// Optional historical job count following a table name.
     pub job_num: i64,
 }
@@ -66,7 +66,7 @@ pub struct FlashbackToTimestampStmt {
     /// Numeric TSO; zero selects the timestamp-expression branch.
     pub flashback_tso: u64,
     /// Tables in source order; non-empty takes target precedence.
-    pub tables: Vec<Vec<String>>,
+    pub tables: Vec<crate::NamePath>,
     /// Database target, or an empty string for CLUSTER.
     pub database_name: String,
 }
@@ -76,7 +76,7 @@ pub struct FlashbackToTimestampStmt {
 pub struct FlashbackTableStmt {
     /// Table to restore. Invalid hand-built absence panics during restore,
     /// matching Go's required pointer dereference.
-    pub table: Option<Vec<String>>,
+    pub table: Option<crate::NamePath>,
     /// New table name; empty means retain the original name.
     pub new_name: String,
 }
@@ -87,14 +87,14 @@ pub struct OptimizeTableStmt {
     /// Suppress binary-log recording (`LOCAL` is the input alias).
     pub no_write_to_binlog: bool,
     /// Tables in source order.
-    pub tables: Vec<Vec<String>>,
+    pub tables: Vec<crate::NamePath>,
 }
 
 /// `ADMIN REPAIR TABLE table CREATE TABLE ...`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RepairTableStmt {
     /// Table being repaired.
-    pub table: Vec<String>,
+    pub table: crate::NamePath,
     /// Replacement table definition.
     pub create: CreateTableStmt,
 }
@@ -108,7 +108,7 @@ pub struct RepairTableStmt {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableLock {
     /// The target table name, including an optional schema component.
-    pub table: Vec<String>,
+    pub table: crate::NamePath,
     /// The exact Go AST lock kind, including its visible `NONE` zero value.
     pub lock_type: TableLockType,
 }
@@ -237,7 +237,7 @@ pub enum DdlStmt {
         /// Whether missing views are ignored.
         if_exists: bool,
         /// The view names in source order.
-        names: Vec<Vec<String>>,
+        names: Vec<crate::NamePath>,
     },
     /// A `DROP {DATABASE | SCHEMA} [IF EXISTS] name` statement.
     DropDatabase {
@@ -269,7 +269,7 @@ pub enum DdlStmt {
     /// A Go master `DROP MATERIALIZED VIEW LOG` statement.
     DropMaterializedViewLog(Box<crate::DropMaterializedViewLogStmt>),
     /// A `TRUNCATE [TABLE] name` statement.
-    TruncateTable(Box<Vec<String>>),
+    TruncateTable(Box<crate::NamePath>),
     /// A `CREATE SEQUENCE` statement.
     CreateSequence(Box<CreateSequenceStmt>),
     /// An `ALTER SEQUENCE` statement.
@@ -962,7 +962,7 @@ mod tests {
         assert_eq!(
             ddl(DdlStmt::RecoverTable(Box::new(RecoverTableStmt {
                 job_id: 99,
-                table: Some(vec!["db".into(), "t".into()]),
+                table: Some(crate::name_path(["db", "t"])),
                 job_num: 3,
             }))),
             "RECOVER TABLE `db`.`t` 3"
@@ -980,7 +980,7 @@ mod tests {
                 FlashbackToTimestampStmt {
                     flashback_ts: Some(Expr::String("2026-07-23".into())),
                     flashback_tso: 0,
-                    tables: vec![vec!["db".into(), "t".into()], vec!["t2".into()]],
+                    tables: vec![crate::name_path(["db", "t"]), crate::name_path(["t2"])],
                     database_name: "ignored".into(),
                 },
             ))),
@@ -1010,7 +1010,7 @@ mod tests {
         );
         assert_eq!(
             ddl(DdlStmt::FlashbackTable(Box::new(FlashbackTableStmt {
-                table: Some(vec!["old".into()]),
+                table: Some(crate::name_path(["old"])),
                 new_name: "new".into(),
             }))),
             "FLASHBACK TABLE `old` TO `new`"

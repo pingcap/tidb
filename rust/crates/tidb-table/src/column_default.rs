@@ -696,9 +696,9 @@ pub fn stored_clock_marker_default(
     fsp: Option<&str>,
 ) -> Result<ColumnDefault, MysqlError> {
     let expr = Expr::Func {
-        name: "CURRENT_TIMESTAMP".to_owned(),
+        name: "CURRENT_TIMESTAMP".into(),
         args: fsp
-            .map(|digits| vec![Expr::Int(digits.to_owned())])
+            .map(|digits| vec![Expr::Int(digits.into())])
             .unwrap_or_default(),
         origin_position: 0,
     };
@@ -746,7 +746,7 @@ pub fn build_with_current_database(
         // A bare `CURRENT_TIMESTAMP` keyword reaches the builder as an
         // identifier, and Go's parser hands `getDefaultValue` the same
         // function node either way.
-        _ => clock_marker_call(expr).map(|args| ("CURRENT_TIMESTAMP".to_owned(), args)),
+        _ => clock_marker_call(expr).map(|args| (tidb_ast::Name::new_static("CURRENT_TIMESTAMP"), args)),
     };
     if let Some((name, args)) = call {
         if let Some(default) = func_call_default(
@@ -792,11 +792,11 @@ pub fn on_update_current_timestamp(
     field_type: &FieldType,
 ) -> Result<ColumnDefault, MysqlError> {
     let args = (field_type.decimal() > 0)
-        .then(|| Expr::Int(field_type.decimal().to_string()))
+        .then(|| Expr::Int(tidb_ast::ToSmolStr::to_smolstr(&field_type.decimal())))
         .into_iter()
         .collect();
     let expr = Expr::Func {
-        name: "CURRENT_TIMESTAMP".to_owned(),
+        name: "CURRENT_TIMESTAMP".into(),
         args,
         origin_position: 0,
     };

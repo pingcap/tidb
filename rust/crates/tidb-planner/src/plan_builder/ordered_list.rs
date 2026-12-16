@@ -77,7 +77,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         &self,
         table_ref: &TableRef,
         schema: &Schema,
-        assignments: &[(Vec<String>, Option<Expr>)],
+        assignments: &[(tidb_ast::NamePath, Option<Expr>)],
     ) -> Result<Vec<Option<Expression>>, PlanError> {
         let (database, name) = match table_ref.name.as_slice() {
             [name] => (self.source.current_database(), name.as_str()),

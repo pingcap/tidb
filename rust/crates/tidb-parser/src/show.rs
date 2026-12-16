@@ -41,7 +41,7 @@ fn show_stmt(tp: ShowStmtType) -> ShowStmt {
         ShowStmtType::StatsBuckets => "STATS_BUCKETS",
         _ => return show,
     };
-    show.table = Some(vec!["mysql".to_owned(), table.to_owned()]);
+    show.table = Some(tidb_ast::name_path(["mysql", table]));
     show
 }
 
@@ -821,7 +821,7 @@ impl<'sql> Parser<'sql> {
             let object = table
                 .pop()
                 .ok_or_else(|| self.err_here("expected table name"))?;
-            table = vec![database, object];
+            table = tidb_ast::name_path([database.as_str(), object.as_str()]);
         }
         let mut show = show_stmt(ShowStmtType::Index);
         show.table = Some(table);

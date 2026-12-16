@@ -28,7 +28,7 @@ fn column(path: &[&str]) -> Expr {
 }
 
 fn int(value: &str) -> Expr {
-    Expr::Int(value.to_string())
+    Expr::Int(tidb_ast::ToSmolStr::to_smolstr(&value))
 }
 
 fn string(value: &str) -> Expr {
@@ -92,7 +92,7 @@ impl tidb_ast::Visitor for MarkCounter {
     fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
         if let Some(Expr::Column(path)) = node.downcast_ref::<Expr>() {
             if path.first().is_some_and(|name| name.starts_with("mark")) {
-                self.visited.push(path[0].clone());
+                self.visited.push(path[0].to_string());
             }
         }
         false
@@ -173,7 +173,7 @@ fn expresions_visitor_cover() {
     // count beyond the walk completing.
     let markless_trees = [
         column(&["plain"]),
-        Expr::Default(Some(vec!["i".to_string()])),
+        Expr::Default(Some(tidb_ast::name_path(["i"]))),
         int("42"),
     ];
     for mut tree in markless_trees {
@@ -579,7 +579,7 @@ fn when_clause() {
 fn default_expr() {
     assert_eq!(Expr::Default(None).restore(), "DEFAULT");
     assert_eq!(
-        Expr::Default(Some(vec!["i".to_string()])).restore(),
+        Expr::Default(Some(tidb_ast::name_path(["i"]))).restore(),
         "DEFAULT(`i`)"
     );
 }
@@ -648,7 +648,7 @@ fn pattern_like_expr_restore() {
 #[test]
 fn values_expr() {
     let values = |name: &str| Expr::Func {
-        name: "VALUES".to_string(),
+        name: "VALUES".into(),
         args: vec![column(&[name])],
         origin_position: 0,
     };
@@ -716,7 +716,7 @@ fn max_value_expr_restore() {
         PartitionDefinition, PartitionDefinitionClause, PartitionValue,
     };
     let stmt = Stmt::Ddl(NodeBox::new(DdlStmt::AlterTable(Box::new(AlterTableStmt {
-        name: vec!["posts".to_string()],
+        name: tidb_ast::name_path(["posts"]),
         actions: vec![AlterTableAction::Partition(AlterPartitionAction::Add {
             if_not_exists: false,
             no_write_to_binlog: false,
@@ -836,7 +836,7 @@ fn variable_expr() {
 /// `pkg/parser/ast/expressions_test.go::TestMatchAgainstExpr`.
 #[test]
 fn match_against_expr() {
-    let hex_literal = |digits: &str| Expr::Hex(digits.to_string());
+    let hex_literal = |digits: &str| Expr::Hex(tidb_ast::ToSmolStr::to_smolstr(&digits));
     let against_body: [&str; 4] = [
         "_UTF8MB4'search for'",
         "_UTF8MB4'search for' IN BOOLEAN MODE",
@@ -861,7 +861,7 @@ fn match_against_expr() {
         let expr = Expr::MatchAgainst {
             columns: columns_per_case[index]
                 .iter()
-                .map(|name| vec![name.to_string()])
+                .map(|name| tidb_ast::name_path([*name]))
                 .collect(),
             against: Box::new(string("search for")),
             modifier: modifiers[index],
@@ -878,7 +878,7 @@ fn match_against_expr() {
     // WHERE composition keeps bare operator punctuation.
     for (op, joiner) in [(BinaryOp::LogicAnd, "AND"), (BinaryOp::LogicOr, "OR")] {
         let match_expr = Expr::MatchAgainst {
-            columns: vec![vec!["content".to_string()]],
+            columns: vec![tidb_ast::name_path(["content"])],
             against: Box::new(string("search")),
             modifier: MatchModifier::None,
         };
@@ -890,7 +890,7 @@ fn match_against_expr() {
 
     // Hex disjunction inside AGAINST restores lowercase x'' literals.
     let against = Expr::MatchAgainst {
-        columns: vec![vec!["content".to_string()]],
+        columns: vec![tidb_ast::name_path(["content"])],
         against: Box::new(Expr::Binary(
             BinaryOp::BitOr,
             Box::new(hex_literal("40404040")),

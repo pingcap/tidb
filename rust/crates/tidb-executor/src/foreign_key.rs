@@ -1137,7 +1137,7 @@ pub(crate) fn gen_cascade_update_ast(
         .iter()
         .zip(couple.new_values)
         .map(|((name, field_type), datum)| tidb_ast::Assignment {
-            col: vec![name.clone()],
+            col: tidb_ast::name_path([name.as_str()]),
             value: value_expr(datum, field_type),
         })
         .collect();
@@ -1169,7 +1169,7 @@ fn value_expr(datum: Datum, field_type: &FieldType) -> tidb_ast::Expr {
 fn gen_table_refs_ast(schema: &str, table: &str, idx: Option<&str>) -> tidb_ast::TableRef {
     tidb_ast::TableRef {
         identity: tidb_ast::TableIdentity::new(),
-        name: vec![schema.to_owned(), table.to_owned()],
+        name: tidb_ast::name_path([schema, table]),
         partitions: Vec::new(),
         alias: None,
         as_of: None,
@@ -1197,7 +1197,7 @@ fn gen_where_condition_ast(cols: &[(String, FieldType)], fk_values: Vec<Vec<Datu
         .map(|mut fk_vals| value_expr(fk_vals.swap_remove(0), &cols[0].1))
         .collect();
     tidb_ast::Expr::In {
-        expr: Box::new(tidb_ast::Expr::Column(vec![cols[0].0.clone()])),
+        expr: Box::new(tidb_ast::Expr::Column(tidb_ast::name_path([cols[0].0.as_str()]))),
         list,
         not: false,
     }
@@ -1210,7 +1210,7 @@ fn gen_where_condition_ast_for_multi_column(
 ) -> tidb_ast::Expr {
     let col_values = cols
         .iter()
-        .map(|(name, _)| tidb_ast::Expr::Column(vec![name.clone()]))
+        .map(|(name, _)| tidb_ast::Expr::Column(tidb_ast::name_path([name.as_str()])))
         .collect();
     let list = fk_values
         .into_iter()

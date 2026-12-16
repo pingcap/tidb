@@ -156,7 +156,7 @@ fn the_int_cast_raises_the_cast_s_own_1292() {
         warnings: std::cell::RefCell<Vec<String>>,
     }
     impl crate::Columns for Sink {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
         fn append_warning(&self, code: u16, message: &str) {

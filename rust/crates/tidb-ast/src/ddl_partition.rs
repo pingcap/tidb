@@ -55,7 +55,7 @@ pub enum AlterPartitionAction {
     /// `EXCHANGE PARTITION name WITH TABLE name`.
     Exchange {
         partition: String,
-        table: Vec<String>,
+        table: crate::NamePath,
         with_validation: bool,
     },
     /// `DROP PARTITION [IF EXISTS] names`.
@@ -376,7 +376,7 @@ pub struct PartitionMethod {
     /// HASH/RANGE/LIST expression, when this is expression partitioning.
     pub expr: Option<Expr>,
     /// KEY columns or RANGE/LIST `COLUMNS` name paths.
-    pub columns: Vec<Vec<String>>,
+    pub columns: Vec<crate::NamePath>,
     /// Optional `ALGORITHM = n` for KEY methods.
     pub key_algorithm: Option<u64>,
     /// SYSTEM_TIME `INTERVAL expr <unit>` unit, retained separately so the

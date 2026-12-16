@@ -154,7 +154,7 @@ impl<'sql> Parser<'sql> {
                     None
                 };
                 Ok(AdminStmt::CompareMaterializedView(Box::new(CompareMaterializedViewStmt {
-                    view_name,
+                    view_name: view_name.into(),
                     as_of,
                     output_table,
                 })))

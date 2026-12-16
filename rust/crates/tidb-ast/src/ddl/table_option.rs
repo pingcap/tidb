@@ -112,7 +112,7 @@ pub enum TableOption {
     /// MariaDB compatibility option `SEQUENCE [=] n`.
     Sequence(String),
     /// `UNION [=] (table_name [, table_name ...])` for MERGE tables.
-    Union(Vec<Vec<String>>),
+    Union(Vec<crate::NamePath>),
     /// `INSERT_METHOD [=] name`.
     InsertMethod(String),
     /// `[DEFAULT] ENCRYPTION [=] '...'`.

@@ -113,7 +113,7 @@ pub fn dedup_index_columns(
 }
 
 #[derive(Default)]
-struct AstColumnPaths(Vec<Vec<String>>);
+struct AstColumnPaths(Vec<tidb_ast::NamePath>);
 
 impl tidb_ast::Visitor for AstColumnPaths {
     fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
@@ -162,7 +162,7 @@ fn extract_columns_from_expression(
         let name = path
             .last()
             .ok_or_else(|| "partial-index condition contains an empty column path".to_owned())?;
-        let lowercase_name = tidb_ast::CiString::new(name).lowercase().to_owned();
+        let lowercase_name = tidb_ast::CiString::new(name.as_str()).lowercase().to_owned();
         let (offset, column) = table
             .columns
             .iter_deref()
@@ -434,7 +434,7 @@ struct IndexConditionContext<'a> {
 }
 
 impl tidb_exprctx::Columns for IndexConditionContext<'_> {
-    fn get(&self, path: &[String]) -> Option<Datum> {
+    fn get(&self, path: &[tidb_ast::Name]) -> Option<Datum> {
         let name = path.last()?;
         let offset = self
             .columns

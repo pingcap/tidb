@@ -420,13 +420,13 @@ pub fn resolve_insert_target(
         insert
             .set_columns
             .iter()
-            .map(|path| path.last().cloned().unwrap_or_default())
+            .map(|path| path.last().map(|name| name.to_string()).unwrap_or_default())
             .collect()
     } else {
         insert
             .columns
             .iter()
-            .map(|path| path.last().cloned().unwrap_or_default())
+            .map(|path| path.last().map(|name| name.to_string()).unwrap_or_default())
             .collect()
     };
     let names_a_column = insert.set_syntax || insert.columns_specified;

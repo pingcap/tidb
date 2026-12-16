@@ -539,7 +539,7 @@ fn not_to_expression(
 fn match_against_to_expression(
     node: &Expr,
     modifier: tidb_ast::MatchModifier,
-    paths: &[Vec<String>],
+    paths: &[tidb_ast::NamePath],
     against: Expression,
     cols: Vec<Expression>,
     resolver: &impl ColumnResolver,
@@ -568,7 +568,7 @@ fn match_against_to_expression(
 fn fts_native_viable(
     plan_ctx: &dyn MatchAgainstPlanCtx,
     modifier: tidb_ast::MatchModifier,
-    paths: &[Vec<String>],
+    paths: &[tidb_ast::NamePath],
 ) -> bool {
     !paths.is_empty()
         && fts_modifier_allows_native_pushdown(modifier)
@@ -586,7 +586,7 @@ fn fts_modifier_allows_native_pushdown(modifier: tidb_ast::MatchModifier) -> boo
 fn match_against_to_like(
     plan_ctx: &dyn MatchAgainstPlanCtx,
     modifier: tidb_ast::MatchModifier,
-    paths: &[Vec<String>],
+    paths: &[tidb_ast::NamePath],
     against: Expression,
     cols: Vec<Expression>,
     resolver: &impl ColumnResolver,
@@ -1767,7 +1767,7 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
         // literal is transcoded (`HandleBinaryLiteral`).
         Expr::Position { substr, str } => rewrite_expr_resolved(
             &Expr::Func {
-                name: "position".to_owned(),
+                name: "position".into(),
                 args: vec![(**substr).clone(), (**str).clone()],
                 origin_position: 0,
             },
@@ -2247,7 +2247,7 @@ mod tests {
     struct PreparedValues(Vec<Datum>);
 
     impl tidb_exprctx::Columns for PreparedValues {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 
@@ -2260,7 +2260,7 @@ mod tests {
     }
 
     impl ColumnResolver for PreparedValues {
-        fn resolve(&self, _: &[String]) -> Option<(usize, FieldType, i64)> {
+        fn resolve(&self, _: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
             None
         }
 
@@ -2511,9 +2511,9 @@ mod tests {
     #[test]
     fn builtin_result_flens_match_go_getfunction() {
         let str_arg = |text: &str| Expr::String(text.to_owned());
-        let int_arg = |text: &str| Expr::Int(text.to_owned());
+        let int_arg = |text: &str| Expr::Int(text.into());
         let call = |name: &str, args: Vec<Expr>| Expr::Func {
-            name: name.to_owned(),
+            name: name.into(),
             args,
             origin_position: 0,
         };
@@ -2626,7 +2626,7 @@ mod tests {
         struct GbkResolver;
 
         impl ColumnResolver for GbkResolver {
-            fn resolve(&self, _path: &[String]) -> Option<(usize, FieldType, i64)> {
+            fn resolve(&self, _path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
                 None
             }
 
@@ -2640,10 +2640,10 @@ mod tests {
         }
 
         let expression = Expr::Func {
-            name: "CONCAT".to_owned(),
+            name: "CONCAT".into(),
             args: vec![
                 Expr::String("中文".to_owned()),
-                Expr::Hex("D2BB".to_owned()),
+                Expr::Hex("D2BB".into()),
             ],
             origin_position: 0,
         };
@@ -2668,7 +2668,7 @@ mod tests {
     /// NULL stays NULL rather than becoming true.
     #[test]
     fn rewrite_and_eval_in_lists() {
-        let int = |text: &str| Box::new(Expr::Int(text.to_owned()));
+        let int = |text: &str| Box::new(Expr::Int(text.into()));
         let in_list = |expr: Box<Expr>, list: Vec<Expr>, not: bool| Expr::In { expr, list, not };
 
         // 2 IN (1, 2, 3) -> 1; 5 IN (1, 2) -> 0.
@@ -2718,7 +2718,7 @@ mod tests {
         struct DateColumnResolver;
 
         impl ColumnResolver for DateColumnResolver {
-            fn resolve(&self, path: &[String]) -> Option<(usize, FieldType, i64)> {
+            fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
                 (path.last().is_some_and(|name| name == "d_date"))
                     .then(|| (0, FieldType::new(FieldTypeCode::Date), 1))
             }
@@ -2733,11 +2733,11 @@ mod tests {
         }
 
         let expression = Expr::In {
-            expr: Box::new(Expr::Column(vec![
-                "tpcds50".to_owned(),
-                "date_dim".to_owned(),
-                "d_date".to_owned(),
-            ])),
+            expr: Box::new(Expr::Column(tidb_ast::name_path([
+                "tpcds50",
+                "date_dim",
+                "d_date",
+            ]))),
             list: vec![
                 Expr::String("1998-01-02".to_owned()),
                 Expr::String("1998-10-15".to_owned()),
@@ -2783,7 +2783,7 @@ mod tests {
             not,
         };
         let null = || Expr::Null;
-        let int = |text: &str| Expr::Int(text.to_owned());
+        let int = |text: &str| Expr::Int(text.into());
 
         for (expr, want) in [
             (is(null(), IsTarget::Null, false), 1),
@@ -2808,13 +2808,13 @@ mod tests {
     #[test]
     fn rewrite_and_eval_arithmetic() {
         // 1 + 1
-        let one = || Box::new(Expr::Int("1".to_owned()));
+        let one = || Box::new(Expr::Int("1".into()));
         let plus = Expr::Binary(BinaryOp::Plus, one(), one());
         assert_eq!(eval_const(&plus), Datum::Int(2));
 
         // 2 * 3 - 1  ==  (2*3) - 1  == 5
-        let two = Box::new(Expr::Int("2".to_owned()));
-        let three = Box::new(Expr::Int("3".to_owned()));
+        let two = Box::new(Expr::Int("2".into()));
+        let three = Box::new(Expr::Int("3".into()));
         let mul = Box::new(Expr::Binary(BinaryOp::Mul, two, three));
         let minus = Expr::Binary(BinaryOp::Minus, mul, one());
         assert_eq!(eval_const(&minus), Datum::Int(5));
@@ -2834,7 +2834,7 @@ mod tests {
         struct ArithmeticColumns;
 
         impl ColumnResolver for ArithmeticColumns {
-            fn resolve(&self, path: &[String]) -> Option<(usize, FieldType, i64)> {
+            fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
                 let (index, mut field_type) = match path {
                     [name] if name == "price" => (0, FieldType::new(FieldTypeCode::NewDecimal)),
                     [name] if name == "qty" => (1, FieldType::new(FieldTypeCode::Long)),
@@ -2857,8 +2857,8 @@ mod tests {
 
         let expression = Expr::Binary(
             BinaryOp::Mul,
-            Box::new(Expr::Column(vec!["price".to_owned()])),
-            Box::new(Expr::Column(vec!["qty".to_owned()])),
+            Box::new(Expr::Column(tidb_ast::name_path(["price"]))),
+            Box::new(Expr::Column(tidb_ast::name_path(["qty"]))),
         );
         let Expression::ScalarFunction(multiply) =
             rewrite_expr_resolved(&expression, &ArithmeticColumns).unwrap()
@@ -2882,14 +2882,14 @@ mod tests {
             BinaryOp::Minus,
             Box::new(Expr::Binary(
                 BinaryOp::Minus,
-                Box::new(Expr::Int("5".to_owned())),
-                Box::new(Expr::Int("1".to_owned())),
+                Box::new(Expr::Int("5".into())),
+                Box::new(Expr::Int("1".into())),
             )),
-            Box::new(Expr::Int("2".to_owned())),
+            Box::new(Expr::Int("2".into())),
         );
         let power = Expr::Func {
-            name: "POWER".to_owned(),
-            args: vec![minus, Expr::Int("2".to_owned())],
+            name: "POWER".into(),
+            args: vec![minus, Expr::Int("2".into())],
             origin_position: 0,
         };
         let rewritten = rewrite_expr(&power).unwrap();
@@ -2921,8 +2921,8 @@ mod tests {
     fn rewrite_infers_compare_and_op_ret_types() {
         use tidb_datatype::{FieldTypeCode, FieldTypeFlags};
 
-        let one = || Box::new(Expr::Int("1".to_owned()));
-        let two = || Box::new(Expr::Int("2".to_owned()));
+        let one = || Box::new(Expr::Int("1".into()));
+        let two = || Box::new(Expr::Int("2".into()));
 
         // 1 < 2: comparison ret type is LongLong with flen 1 (boolean).
         let lt = rewrite_expr(&Expr::Binary(BinaryOp::Lt, one(), two())).unwrap();
@@ -2967,11 +2967,11 @@ mod tests {
         struct PlannerConstant;
 
         impl ColumnResolver for PlannerConstant {
-            fn resolve(&self, _path: &[String]) -> Option<(usize, FieldType, i64)> {
+            fn resolve(&self, _path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
                 None
             }
 
-            fn resolve_constant(&self, path: &[String]) -> Option<Expression> {
+            fn resolve_constant(&self, path: &[tidb_ast::Name]) -> Option<Expression> {
                 if path != ["scalar"] {
                     return None;
                 }
@@ -2988,8 +2988,8 @@ mod tests {
 
         let expression = Expr::Binary(
             BinaryOp::Gt,
-            Box::new(Expr::Int("3".to_owned())),
-            Box::new(Expr::Column(vec!["scalar".to_owned()])),
+            Box::new(Expr::Int("3".into())),
+            Box::new(Expr::Column(tidb_ast::name_path(["scalar"]))),
         );
         let Expression::ScalarFunction(comparison) =
             rewrite_expr_resolved(&expression, &PlannerConstant).unwrap()
@@ -3006,7 +3006,7 @@ mod tests {
     #[test]
     fn unsupported_form_errors() {
         // A column reference is not yet handled.
-        let col = Expr::Column(vec!["a".to_owned()]);
+        let col = Expr::Column(tidb_ast::name_path(["a"]));
         assert!(rewrite_expr(&col).is_err());
     }
 }
@@ -3183,7 +3183,7 @@ mod builtin_type_tests {
         struct TableResolver;
 
         impl ColumnResolver for TableResolver {
-            fn resolve(&self, path: &[String]) -> Option<(usize, FieldType, i64)> {
+            fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
                 let (offset, mut field_type) = match path.last()?.as_str() {
                     "a" => (0, FieldType::new(FieldTypeCode::Tiny)),
                     "b" => (1, FieldType::new(FieldTypeCode::Long)),

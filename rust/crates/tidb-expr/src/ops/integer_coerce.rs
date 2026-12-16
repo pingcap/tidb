@@ -338,7 +338,7 @@ mod source_tests {
     struct NoUnsignedSubtraction;
 
     impl crate::Columns for NoUnsignedSubtraction {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 

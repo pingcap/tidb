@@ -898,14 +898,14 @@ fn group_concat() {
     assert_eq!(
         expr,
         &Expr::GroupConcat {
-            written: Some("group_concat".to_owned()),
+            written: Some("group_concat".into()),
             distinct: false,
             args: vec![
-                Expr::Column(vec!["a".to_string()]),
-                Expr::Column(vec!["b".to_string()])
+                Expr::Column(tidb_ast::name_path(["a"])),
+                Expr::Column(tidb_ast::name_path(["b"]))
             ],
             order_by: vec![],
-            separator: "-".to_string().into(),
+            separator: Box::new("-".to_string().into()),
         }
     );
 }

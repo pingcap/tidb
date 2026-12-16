@@ -334,7 +334,7 @@ fn show_command_create_import() {
 /// `AdminCheckIndexRange` into `AdminCheckStmt::Index` with ranges.
 #[test]
 fn admin_command() {
-    let table = vec!["t".to_string()];
+    let table = tidb_ast::name_path(["t"]);
     let cases: Vec<(AdminStmt, &str)> = vec![
         (AdminStmt::ShowDdl, "ADMIN SHOW DDL"),
         (

@@ -64,7 +64,7 @@ impl DmlStmt {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CallStmt {
     /// Qualified procedure name.
-    pub name: Vec<String>,
+    pub name: crate::NamePath,
     /// Call arguments.
     pub args: Vec<Expr>,
 }
@@ -131,7 +131,7 @@ impl BatchDml {
 #[derive(Debug, Clone, PartialEq)]
 pub struct BatchDmlStmt {
     /// Optional shard column chosen by `ON`; absent means TiDB chooses it.
-    pub shard_column: Option<Vec<String>>,
+    pub shard_column: Option<crate::NamePath>,
     /// Required positive/zero unsigned batch limit as parsed by TiDB's
     /// `intLit` grammar.
     pub limit: u64,

@@ -509,7 +509,7 @@ impl MatchType {
 pub struct ReferenceDef {
     /// Referenced table. `None` is retained for the Go AST's partial node
     /// shape even though normal SQL construction supplies a table.
-    pub table: Option<Vec<String>>,
+    pub table: Option<crate::NamePath>,
     /// Referenced key parts. `None` differs from `Some(vec![])` exactly as
     /// Go's nil slice differs from an explicitly empty parenthesized list.
     pub parts: Option<Vec<IndexPart>>,
@@ -930,7 +930,7 @@ mod tests {
             temporary: CreateTableTemporary::None,
             on_commit_delete: false,
             if_not_exists: false,
-            name: vec!["child".to_string()],
+            name: crate::name_path(["child"]),
             like_table: None,
             columns: Vec::new(),
             table_constraints: vec![constraint],
@@ -954,11 +954,11 @@ mod tests {
             primary_key_storage: Some(PrimaryKeyStorage::Clustered),
             global: true,
             pre_split_regions: Some(IndexPreSplitRegions::Boundaries(SplitOption::By(vec![
-                vec![Expr::Int("1".to_string())],
+                vec![Expr::Int("1".into())],
             ]))),
             secondary_engine_attribute: Some("{\"engine\":\"x\"}".to_string()),
             add_columnar_replica_on_demand: 1,
-            condition: Some(Expr::Column(vec!["a".to_string()])),
+            condition: Some(Expr::Column(crate::name_path(["a"]))),
         };
 
         let out = options.restore();
@@ -1022,7 +1022,7 @@ mod tests {
             kind: IndexKind::Unique,
             if_not_exists: false,
             name: "ident".to_string(),
-            table: vec!["d_n".to_string(), "t_n".to_string()],
+            table: crate::name_path(["d_n", "t_n"]),
             parts: vec![column("ident"), column("ident")],
             options: IndexOptions {
                 index_type: Some(IndexType::HASH),
@@ -1043,11 +1043,11 @@ mod tests {
             kind: IndexKind::Vector,
             if_not_exists: false,
             name: "idx".to_string(),
-            table: vec!["t".to_string()],
+            table: crate::name_path(["t"]),
             parts: vec![IndexPart::Expr {
                 expr: Expr::Func {
-                    name: "vec_cosine_distance".to_string(),
-                    args: vec![Expr::Column(vec!["a".to_string()])],
+                    name: "vec_cosine_distance".into(),
+                    args: vec![Expr::Column(crate::name_path(["a"]))],
                     origin_position: 0,
                 },
                 desc: false,
@@ -1071,7 +1071,7 @@ mod tests {
             kind: IndexKind::Ordinary,
             if_not_exists: false,
             name: "i".to_string(),
-            table: vec!["t".to_string()],
+            table: crate::name_path(["t"]),
             parts: vec![column("a")],
             options: IndexOptions {
                 add_columnar_replica_on_demand: 1,
@@ -1089,7 +1089,7 @@ mod tests {
             kind: IndexKind::Ordinary,
             if_not_exists: false,
             name: "idx".to_string(),
-            table: vec!["t".to_string()],
+            table: crate::name_path(["t"]),
             parts: vec![column("a")],
             options: IndexOptions::default(),
             online: IndexOnlineDdl {
@@ -1162,12 +1162,12 @@ mod tests {
                 column("hello"),
             ],
             reference: ReferenceDef {
-                table: Some(vec!["parent".to_string()]),
+                table: Some(crate::name_path(["parent"])),
                 parts: Some(vec![IndexPart::Expr {
                     expr: Expr::Binary(
                         crate::BinaryOp::Plus,
-                        Box::new(Expr::Column(vec!["id".to_string()])),
-                        Box::new(Expr::Int("1".to_string())),
+                        Box::new(Expr::Column(crate::name_path(["id"]))),
+                        Box::new(Expr::Int("1".into())),
                     ),
                     desc: false,
                 }]),
@@ -1208,7 +1208,7 @@ mod tests {
                     desc: false,
                 }],
                 reference: ReferenceDef {
-                    table: Some(vec!["parent".to_string()]),
+                    table: Some(crate::name_path(["parent"])),
                     parts: Some(vec![column("id")]),
                     match_type: MatchType::Simple,
                     on_delete: Some(ReferOptionType::Cascade),
@@ -1225,7 +1225,7 @@ mod tests {
     #[test]
     fn alter_table_add_constraint_envelopes_keep_go_constraint_kinds() {
         let stmt = AlterTableStmt {
-            name: vec!["t".to_string()],
+            name: crate::name_path(["t"]),
             actions: vec![
                 AlterTableAction::AddIndexConstraint(IndexConstraintDefinition {
                     kind: IndexConstraintKind::Columnar,
@@ -1244,7 +1244,7 @@ mod tests {
                     if_not_exists: true,
                     parts: vec![column("a")],
                     reference: ReferenceDef {
-                        table: Some(vec!["p".to_string()]),
+                        table: Some(crate::name_path(["p"])),
                         parts: Some(vec![column("id")]),
                         match_type: MatchType::None,
                         on_delete: None,

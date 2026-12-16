@@ -2109,7 +2109,7 @@ mod statistics_initialization_tests {
 /// table); an EXPLAIN is not checked itself, so its names are the ones the
 /// optimization of the statement it explains checks.
 #[must_use]
-pub fn check_table_mode_names(stmt: &tidb_ast::Stmt) -> Vec<Vec<String>> {
+pub fn check_table_mode_names(stmt: &tidb_ast::Stmt) -> Vec<tidb_ast::NamePath> {
     use tidb_ast::{AdminStmt, ExplainTarget};
     if let tidb_ast::Stmt::Admin(admin) = stmt {
         match &**admin {

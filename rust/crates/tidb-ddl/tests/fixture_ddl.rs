@@ -318,7 +318,7 @@ impl ClusterDdl for FixtureDdl<'_> {
 
     fn recover_table(
         &self,
-        _table: &Option<Vec<String>>,
+        _table: &Option<tidb_ast::NamePath>,
         _job_id: i64,
         _new_name: &str,
         _flashback: bool,
@@ -448,7 +448,7 @@ impl ClusterDdl for FixtureDdl<'_> {
 
     fn cleanup_table_lock(
         &self,
-        tables: &[Vec<String>],
+        tables: &[tidb_ast::NamePath],
         current_db: &str,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, SqlQueryError> {
@@ -605,7 +605,7 @@ impl ClusterDdl for FixtureDdl<'_> {
 
     fn drop_view(
         &self,
-        names: &[Vec<String>],
+        names: &[tidb_ast::NamePath],
         if_exists: bool,
         current_db: &str,
         context: &tidb_ddl::cluster_ddl::DdlContext,
@@ -660,7 +660,7 @@ impl ClusterDdl for FixtureDdl<'_> {
 
     fn truncate_table(
         &self,
-        statement: &[String],
+        statement: &[tidb_ast::Name],
         current_db: &str,
         context: &tidb_ddl::cluster_ddl::DdlContext,
     ) -> Result<ClusterDdlReport, SqlQueryError> {

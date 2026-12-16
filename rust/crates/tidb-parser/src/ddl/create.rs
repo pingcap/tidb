@@ -63,7 +63,7 @@ impl<'sql> Parser<'sql> {
                 temporary,
                 on_commit_delete,
                 if_not_exists,
-                name,
+                name: name.into(),
                 like_table: Some(like_table),
                 columns: Vec::new(),
                 table_constraints: Vec::new(),
@@ -121,7 +121,7 @@ impl<'sql> Parser<'sql> {
             temporary,
             on_commit_delete,
             if_not_exists,
-            name,
+            name: name.into(),
             like_table: parenthesized_like,
             columns,
             table_constraints,
@@ -140,8 +140,9 @@ impl<'sql> Parser<'sql> {
     /// spelling remains valid with intervening whitespace, backticks, or a
     /// qualification. The generic name path deliberately stays broader for
     /// expression and non-CREATE grammar contexts.
-    fn parse_create_table_name_path(&mut self) -> PResult<Vec<String>> {
-        let mut path = vec![self.parse_create_table_name_segment()?];
+    fn parse_create_table_name_path(&mut self) -> PResult<tidb_ast::NamePath> {
+        let mut path = tidb_ast::NamePath::new();
+        path.push(self.parse_create_table_name_segment()?);
         while self.is_op(".") && self.is_name_path_segment(self.peek_n(1)) {
             self.advance();
             path.push(self.parse_create_table_name_segment()?);
@@ -155,7 +156,7 @@ impl<'sql> Parser<'sql> {
         Ok(path)
     }
 
-    fn parse_create_table_name_segment(&mut self) -> PResult<String> {
+    fn parse_create_table_name_segment(&mut self) -> PResult<tidb_ast::Name> {
         let token = self.peek();
         if token.kind == TokenKind::Keyword
             && is_builtin_function_keyword(&token.text)
@@ -164,7 +165,7 @@ impl<'sql> Parser<'sql> {
         {
             return Err(self.err_here("builtin function cannot be a bare table name"));
         }
-        self.parse_name_or_keyword()
+        self.parse_name_or_keyword_name()
     }
 
     fn is_name_path_segment(&self, token: &tidb_lexer::BorrowedToken<'_>) -> bool {

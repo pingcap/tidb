@@ -509,8 +509,8 @@ fn column_name_ref(expr: &Expr) -> (String, String) {
     let Expr::Column(path) = expr else {
         panic!("not a column: {expr:?}");
     };
-    let table = if path.len() > 1 { path[path.len() - 2].clone() } else { String::new() };
-    (table, path.last().unwrap().clone())
+    let table = if path.len() > 1 { path[path.len() - 2].to_string() } else { String::new() };
+    (table, path.last().unwrap().to_string())
 }
 
 /// Go `findIndexJoinPlan`.

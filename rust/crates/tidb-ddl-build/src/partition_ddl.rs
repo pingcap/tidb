@@ -674,7 +674,7 @@ pub fn add_table_partitions(
                 let columns = partition
                     .dependencies
                     .iter()
-                    .map(|name| vec![name.clone()])
+                    .map(|name| tidb_ast::name_path([name]))
                     .collect::<Vec<_>>();
                 let (_, added) = crate::table_partition_list::build_list_columns_values(
                     &columns,
@@ -798,7 +798,7 @@ pub fn add_table_partitions(
                 let columns = partition
                     .dependencies
                     .iter()
-                    .map(|name| vec![name.clone()])
+                    .map(|name| tidb_ast::name_path([name]))
                     .collect::<Vec<_>>();
                 let (_, added_types, added_bounds) =
                     crate::table_partition_range::build_range_columns_bounds(
@@ -1218,7 +1218,7 @@ fn existing_method(table: &PartitionedTable<'_>) -> Result<PartitionMethod, Mysq
         partition
             .dependencies
             .iter()
-            .map(|name| vec![name.clone()])
+            .map(|name| tidb_ast::name_path([name]))
             .collect::<Vec<_>>()
     };
     let expression = || {

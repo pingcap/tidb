@@ -517,13 +517,13 @@ fn geometry_type_name(token: &tidb_lexer::BorrowedToken<'_>) -> Option<&'static 
     if !matches!(token.kind, TokenKind::Ident | TokenKind::Keyword) {
         return None;
     }
-    match crate::ascii_upper(&token.text).as_str() {
-        "LINESTRING" => Some("LINESTRING"),
-        "POLYGON" => Some("POLYGON"),
-        "MULTIPOINT" => Some("MULTIPOINT"),
-        "MULTILINESTRING" => Some("MULTILINESTRING"),
-        "MULTIPOLYGON" => Some("MULTIPOLYGON"),
-        "GEOMETRYCOLLECTION" => Some("GEOMETRYCOLLECTION"),
+    match crate::ascii_upper(&token.text).as_bytes() {
+        b"LINESTRING" => Some("LINESTRING"),
+        b"POLYGON" => Some("POLYGON"),
+        b"MULTIPOINT" => Some("MULTIPOINT"),
+        b"MULTILINESTRING" => Some("MULTILINESTRING"),
+        b"MULTIPOLYGON" => Some("MULTIPOLYGON"),
+        b"GEOMETRYCOLLECTION" => Some("GEOMETRYCOLLECTION"),
         _ => None,
     }
 }

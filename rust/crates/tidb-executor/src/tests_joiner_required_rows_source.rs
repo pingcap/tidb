@@ -22,7 +22,7 @@ use tidb_executor_join::joiner::{new_joiner, JoinType, JoinerChunkSizes, NAAJTyp
 struct TestCtx;
 
 impl Columns for TestCtx {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
 }

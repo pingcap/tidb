@@ -41,7 +41,7 @@ impl<'sql> Parser<'sql> {
             && !self.is_op_at(1, "(")
         {
             Expr::Func {
-                name: self.bump().text.into_owned(),
+                name: tidb_ast::Name::new(&*self.bump().text),
                 args: Vec::new(),
                 origin_position: 0,
             }
@@ -93,14 +93,14 @@ impl<'sql> Parser<'sql> {
         if self.is_op("(") {
             self.advance();
             if accepts_fraction && self.peek().kind == TokenKind::IntLit {
-                args.push(Expr::Int(self.bump().text.into_owned()));
+                args.push(Expr::Int(tidb_ast::Name::new(&*self.bump().text)));
             }
             self.expect_op(")")?;
         } else if requires_parens {
             return Err(self.err_here("expected '(' after ON UPDATE time function"));
         }
         Ok(Expr::Func {
-            name: name.to_owned(),
+            name: name.into(),
             args,
             origin_position: 0,
         })
@@ -118,10 +118,10 @@ fn normalize_column_default_expression(mut expression: Expr) -> Expr {
         expression = *inner;
     }
     if let Expr::Func { name, .. } = &mut expression {
-        match crate::ascii_upper(&name).as_str() {
-            "NOW" | "LOCALTIME" | "LOCALTIMESTAMP" => *name = "CURRENT_TIMESTAMP".to_string(),
-            "CURDATE" => *name = "CURRENT_DATE".to_string(),
-            "CURTIME" => *name = "CURRENT_TIME".to_string(),
+        match crate::ascii_upper(&name).as_bytes() {
+            b"NOW" | b"LOCALTIME" | b"LOCALTIMESTAMP" => *name = "CURRENT_TIMESTAMP".into(),
+            b"CURDATE" => *name = "CURRENT_DATE".into(),
+            b"CURTIME" => *name = "CURRENT_TIME".into(),
             _ => {}
         }
     }

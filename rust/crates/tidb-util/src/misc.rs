@@ -96,19 +96,23 @@ pub trait SequenceSchema: std::fmt::Debug + Send + Sync {
         schema: &str,
         sequence: &str,
     ) -> Result<&dyn SequenceTable, tidb_terror::TerrorError>;
+}
 
+/// Name-path helpers over any sequence schema; generic over the path's part
+/// type, so they live on the trait object rather than in the trait.
+impl dyn SequenceSchema + '_ {
     /// The `(database, name)` a one- or two-part sequence path names.
-    fn schema_and_name<'a>(&'a self, path: &'a [String]) -> Option<(&'a str, &'a str)> {
+    pub fn schema_and_name<'a, S: AsRef<str>>(&'a self, path: &'a [S]) -> Option<(&'a str, &'a str)> {
         match path {
-            [name] => Some((self.current_db(), name.as_str())),
-            [database, name] => Some((database.as_str(), name.as_str())),
+            [name] => Some((self.current_db(), name.as_ref())),
+            [database, name] => Some((database.as_ref(), name.as_ref())),
             _ => None,
         }
     }
 
     /// The lowercase `(database, name)` the lookup and its errors name for
     /// `path`.
-    fn key(&self, path: &[String]) -> (String, String) {
+    pub fn key<S: AsRef<str>>(&self, path: &[S]) -> (String, String) {
         use tidb_hack::GoToLower;
         match path {
             [name] => (self.current_db().to_string(), name.go_to_lower()),

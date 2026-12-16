@@ -138,9 +138,9 @@ fn single_table(query: &Query) -> Result<Option<(String, String)>> {
     Ok(Some((schema.to_owned(), table.to_owned())))
 }
 
-fn column_name(expression: &Expr) -> Option<&String> {
+fn column_name(expression: &Expr) -> Option<&str> {
     match expression {
-        Expr::Column(path) => path.last(),
+        Expr::Column(path) => path.last().map(|part| part.as_str()),
         _ => None,
     }
 }
@@ -165,7 +165,7 @@ pub(crate) fn collect_select_columns_from_query(query: &Query) -> Result<Option<
                         columns.add(Column {
                             schema_name: schema.clone(),
                             table_name: table.clone(),
-                            column_name: name.clone(),
+                            column_name: name.to_string(),
                         });
                     }
                 }
@@ -202,7 +202,7 @@ pub(crate) fn collect_order_by_columns_from_query(query: &Query) -> Result<Vec<C
                     Some(name) => columns.push(Column {
                         schema_name: schema.clone(),
                         table_name: table.clone(),
-                        column_name: name.clone(),
+                        column_name: name.to_string(),
                     }),
                     None => {
                         columns.clear();
@@ -241,7 +241,7 @@ pub(crate) fn collect_dnf_columns_from_query(query: &Query) -> Result<Option<Col
                         continue;
                     }
                     // c1=1 or c2=2 or c3=3
-                    let columns: Option<Vec<&String>> = disjuncts
+                    let columns: Option<Vec<&str>> = disjuncts
                         .iter()
                         .map(|disjunct| flatten_col_eq_const(disjunct))
                         .collect();
@@ -252,7 +252,7 @@ pub(crate) fn collect_dnf_columns_from_query(query: &Query) -> Result<Option<Col
                         dnf_columns.add(Column {
                             schema_name: schema.clone(),
                             table_name: table.clone(),
-                            column_name: name.clone(),
+                            column_name: name.to_string(),
                         });
                     }
                 }
@@ -283,7 +283,7 @@ fn is_constant(expression: &Expr) -> bool {
 }
 
 /// Go `flattenColEQConst`: the column of `col = const` or `const = col`.
-fn flatten_col_eq_const(expression: &Expr) -> Option<&String> {
+fn flatten_col_eq_const(expression: &Expr) -> Option<&str> {
     match expression {
         Expr::Paren(inner) => flatten_col_eq_const(inner),
         Expr::Binary(BinaryOp::Eq, left, right) => {

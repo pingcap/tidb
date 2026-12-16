@@ -35,7 +35,7 @@ const NONE: Vec<String> = Vec::new();
 struct MockContext;
 
 impl tidb_exprctx::Columns for MockContext {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
     fn now(&self) -> Option<(i64, u32, i32)> {

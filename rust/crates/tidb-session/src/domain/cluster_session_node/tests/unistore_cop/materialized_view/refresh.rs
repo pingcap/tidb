@@ -1508,7 +1508,7 @@ fn test_materialized_view_refresh_with_async_mode_complete() {
 fn must_exec_complete_delta_apply_implement_stmt(tk: &mut Session, schema: &str, view: &str) {
     let stmt = tidb_ast::RefreshMaterializedViewImplementStmt {
         refresh_stmt: tidb_ast::RefreshMaterializedViewStmt {
-            view_name: vec![schema.to_owned(), view.to_owned()],
+            view_name: tidb_ast::name_path([schema, view]),
             with_async_mode: false,
             mode: tidb_ast::RefreshMaterializedViewMode::CompleteDeltaApply,
             observe_type: tidb_ast::RefreshMaterializedViewObserveType::None,

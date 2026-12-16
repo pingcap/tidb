@@ -782,7 +782,7 @@ mod tests {
     }
 
     impl tidb_exprctx::Columns for WarningContext {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
         fn truncate_level(&self) -> tidb_exprctx::ErrorLevel {

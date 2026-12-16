@@ -122,7 +122,7 @@ impl Session {
     /// runs (`statement` names the statement in the error).
     pub fn refuse_local_temporary_lock_targets(
         &self,
-        tables: &[Vec<String>],
+        tables: &[tidb_ast::NamePath],
         statement: &str,
     ) -> Result<(), DriverError> {
         for path in tables {
@@ -208,13 +208,13 @@ impl Session {
 
     /// A `LOCK TABLES` name, its schema defaulted to the current database as
     /// Go's preprocessor does.
-    fn table_lock_name(&self, path: &[String]) -> Result<(String, String), DriverError> {
+    fn table_lock_name(&self, path: &[tidb_ast::Name]) -> Result<(String, String), DriverError> {
         match path {
             [_] if self.vars.current_db.is_empty() => Err(DriverError::from(
                 tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
             )),
-            [table] => Ok((self.vars.current_db.clone(), table.clone())),
-            [db, table] => Ok((db.clone(), table.clone())),
+            [table] => Ok((self.vars.current_db.clone(), table.to_string())),
+            [db, table] => Ok((db.to_string(), table.to_string())),
             _ => Err(DriverError::unsupported(
                 "a LOCK TABLES name has one or two parts",
             )),

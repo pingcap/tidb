@@ -296,7 +296,7 @@ fn sleep_errctx_levels_and_null_arguments_follow_the_caller() {
         warnings: RefCell<Vec<(u16, String)>>,
     }
     impl Columns for Levels {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
         fn append_warning(&self, code: u16, message: &str) {

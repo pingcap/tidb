@@ -407,7 +407,7 @@ pub struct SelectLock {
     pub kind: LockKind,
     /// The `OF table[, table...]` clause's table names (dotted paths,
     /// e.g. `["db", "t"]`), empty if not given.
-    pub of: Vec<Vec<String>>,
+    pub of: Vec<crate::NamePath>,
     /// `NOWAIT` / `SKIP LOCKED`, if given.
     pub wait: LockWait,
 }
@@ -700,7 +700,7 @@ pub enum SelectField {
         /// The projected expression.
         expr: Expr,
         /// The `AS` alias, if present.
-        alias: Option<String>,
+        alias: Option<crate::Name>,
     },
 }
 
@@ -750,7 +750,7 @@ impl SelectFieldList {
     }
 
     /// Appends a field and records its exact source bytes.
-    pub fn push_with_text(&mut self, field: SelectField, source: impl Into<Vec<u8>>) {
+    pub fn push_with_text(&mut self, field: SelectField, source: impl crate::IntoSourceBytes) {
         self.push_with_text_and_projection_offset(field, None, source, None);
     }
 
@@ -761,7 +761,7 @@ impl SelectFieldList {
         &mut self,
         field: SelectField,
         encoding: Option<Encoding>,
-        source: impl Into<Vec<u8>>,
+        source: impl crate::IntoSourceBytes,
         projection_offset: Option<usize>,
     ) {
         let mut text = NodeText::default();

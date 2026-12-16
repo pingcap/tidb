@@ -62,11 +62,11 @@ pub(super) fn collect_tables<'a>(node: &'a JoinNode, tables: &mut Vec<&'a TableR
 }
 
 /// The name a column path (`c`, `t.c` or `d.t.c`) is written with.
-pub(super) fn path_column(path: &[String]) -> Result<QualifiedColumnName, PlanError> {
+pub(super) fn path_column(path: &[tidb_ast::Name]) -> Result<QualifiedColumnName, PlanError> {
     match path {
-        [column] => Ok(QualifiedColumnName::new("", "", column)),
-        [table, column] => Ok(QualifiedColumnName::new("", table, column)),
-        [database, table, column] => Ok(QualifiedColumnName::new(database, table, column)),
+        [column] => Ok(QualifiedColumnName::new("", "", column.as_str())),
+        [table, column] => Ok(QualifiedColumnName::new("", table.as_str(), column.as_str())),
+        [database, table, column] => Ok(QualifiedColumnName::new(database.as_str(), table.as_str(), column.as_str())),
         _ => Err(PlanError::from(
             tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
                 tidb_hack::go_to_lower(path.join(".")).into(),
@@ -89,8 +89,8 @@ impl<S: TableSource, C: tidb_exprctx::Columns> PlanBuilder<'_, S, C> {
             [_] if self.source.current_database().is_empty() => Err(PlanError::from(
                 tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
             )),
-            [name] => Ok((self.source.current_database().to_owned(), name.clone())),
-            [database, name] => Ok((database.clone(), name.clone())),
+            [name] => Ok((self.source.current_database().to_owned(), name.to_string())),
+            [database, name] => Ok((database.to_string(), name.to_string())),
             _ => Err(PlanError::internal("a table reference has no name")),
         }
     }
@@ -113,7 +113,7 @@ impl<S: TableSource, C: tidb_exprctx::Columns> PlanBuilder<'_, S, C> {
                 let visible = table
                     .alias
                     .as_deref()
-                    .or_else(|| table.name.last().map(String::as_str))
+                    .or_else(|| table.name.last().map(|part| part.as_str()))
                     .unwrap_or_default();
                 if go_to_lower(visible) == name.table.lower {
                     break;
@@ -169,7 +169,7 @@ impl<S: TableSource, C: tidb_exprctx::Columns> PlanBuilder<'_, S, C> {
                     .map(|column| UpdateTarget {
                         database: database.clone(),
                         table: name.clone(),
-                        column: column.clone(),
+                        column: column.to_string(),
                     })
                     .collect());
             }

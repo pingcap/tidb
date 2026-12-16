@@ -5010,6 +5010,7 @@ version = "0.0.0"
 dependencies = [
  "serde",
  "serde_json",
+ "smallvec",
  "smol_str",
  "tidb-charset",
  "tidb-dev-unify",

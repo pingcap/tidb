@@ -26,7 +26,7 @@ pub use incremental::AnalyzeIncrementalStmt;
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnalyzeTableStmt {
     /// One or more dotted table-name paths, in source order.
-    pub tables: Vec<Vec<String>>,
+    pub tables: Vec<crate::NamePath>,
     /// Optional simple partition names.
     pub partitions: Vec<String>,
     /// Whether `NO_WRITE_TO_BINLOG` or its `LOCAL` alias was specified.
@@ -131,7 +131,7 @@ impl AnalyzeTableStmt {
 
 pub(crate) fn restore_analyze_body(
     out: &mut String,
-    tables: &[Vec<String>],
+    tables: &[crate::NamePath],
     partitions: &[String],
     target: &AnalyzeTarget,
     options: &[AnalyzeOption],

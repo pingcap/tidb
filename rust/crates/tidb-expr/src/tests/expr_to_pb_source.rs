@@ -42,7 +42,7 @@ const JSONS: &str = include_str!("../../testdata/expr_to_pb_test_jsons.txt");
 struct MockContext;
 
 impl tidb_exprctx::Columns for MockContext {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
     fn now(&self) -> Option<(i64, u32, i32)> {

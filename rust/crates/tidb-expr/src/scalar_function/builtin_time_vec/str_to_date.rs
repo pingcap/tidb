@@ -109,7 +109,7 @@ mod tests {
     }
 
     impl Columns for Context {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 

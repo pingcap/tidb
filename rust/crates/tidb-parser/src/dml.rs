@@ -33,15 +33,16 @@ impl<'sql> Parser<'sql> {
         // identifier-like token, while the source deliberately consumes the
         // token after `.` without validating its class.
         let first = self.bump();
-        let first_name = match first.kind {
-            TokenKind::Ident => first.text.into_owned(),
-            TokenKind::Keyword if !crate::is_reserved(&first.text) => first.text.into_owned(),
-            TokenKind::Str => self.decode_string(&first.text),
-            TokenKind::UserVar if first.text.starts_with("@@") => first.text.into_owned(),
-            TokenKind::UserVar => self.decode_at_name(&first.text),
+        let first_name: tidb_ast::Name = match first.kind {
+            TokenKind::Ident => tidb_ast::Name::new(&*first.text),
+            TokenKind::Keyword if !crate::is_reserved(&first.text) => tidb_ast::Name::new(&*first.text),
+            TokenKind::Str => self.decode_string(&first.text).into(),
+            TokenKind::UserVar if first.text.starts_with("@@") => tidb_ast::Name::new(&*first.text),
+            TokenKind::UserVar => self.decode_at_name(&first.text).into(),
             _ => return Err(self.err_here("expected procedure name after CALL")),
         };
-        let mut name = vec![first_name];
+        let mut name = tidb_ast::NamePath::new();
+        name.push(first_name);
         if self.is_op(".") {
             self.advance();
             if self.at_eof() {
@@ -49,12 +50,12 @@ impl<'sql> Parser<'sql> {
             }
             let procedure = self.bump();
             name.push(match procedure.kind {
-                TokenKind::Str => self.decode_string(&procedure.text),
+                TokenKind::Str => self.decode_string(&procedure.text).into(),
                 TokenKind::UserVar if procedure.text.starts_with("@@") => {
-                    procedure.text.into_owned()
+                    tidb_ast::Name::new(&*procedure.text)
                 }
-                TokenKind::UserVar => self.decode_at_name(&procedure.text),
-                _ => procedure.text.into_owned(),
+                TokenKind::UserVar => self.decode_at_name(&procedure.text).into(),
+                _ => tidb_ast::Name::new(&*procedure.text),
             });
         }
         let mut args = Vec::new();
@@ -574,7 +575,7 @@ impl<'sql> Parser<'sql> {
     /// Parses `col=val, ...` for `INSERT ... SET`, retaining each LHS as a
     /// typed name path just like Go's `ast.ColumnName`. RHS values remain a
     /// parallel single row; each may be a bare `DEFAULT`.
-    fn parse_set_assignment_list(&mut self) -> PResult<(Vec<Vec<String>>, Vec<Expr>)> {
+    fn parse_set_assignment_list(&mut self) -> PResult<(Vec<tidb_ast::NamePath>, Vec<Expr>)> {
         let mut cols = Vec::new();
         let mut vals = Vec::new();
         loop {
@@ -887,7 +888,7 @@ impl<'sql> Parser<'sql> {
     /// Parses a multi-table `DELETE`'s comma-separated target table list
     /// (bare name paths, no aliases). A trailing `.*` (`t1.*`) is accepted
     /// and dropped, matching real TiDB — the target names the table itself.
-    fn parse_delete_targets(&mut self) -> PResult<Vec<Vec<String>>> {
+    fn parse_delete_targets(&mut self) -> PResult<Vec<tidb_ast::NamePath>> {
         let mut targets = vec![self.parse_delete_target()?];
         while self.is_op(",") {
             self.advance();
@@ -896,7 +897,7 @@ impl<'sql> Parser<'sql> {
         Ok(targets)
     }
 
-    fn parse_delete_target(&mut self) -> PResult<Vec<String>> {
+    fn parse_delete_target(&mut self) -> PResult<tidb_ast::NamePath> {
         let name = self.parse_name_path()?;
         // `t1.*` — the `.*` is a redundant wildcard on a delete target.
         if self.is_op(".") && self.is_op_at(1, "*") {

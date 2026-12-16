@@ -102,7 +102,7 @@ impl ClusterDdl for ReportDdl {
 
     fn recover_table(
         &self,
-        _: &Option<Vec<String>>,
+        _: &Option<tidb_ast::NamePath>,
         _: i64,
         _: &str,
         _: bool,
@@ -217,7 +217,7 @@ impl ClusterDdl for ReportDdl {
 
     fn cleanup_table_lock(
         &self,
-        _: &[Vec<String>],
+        _: &[tidb_ast::NamePath],
         _: &str,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, SqlQueryError> {
@@ -321,8 +321,8 @@ impl ClusterDdl for ReportDdl {
             .names
             .iter()
             .map(|path| match path.as_slice() {
-                [schema, table] => (schema.clone(), table.clone()),
-                [table] => (current_db.to_owned(), table.clone()),
+                [schema, table] => (schema.to_string(), table.to_string()),
+                [table] => (current_db.to_owned(), table.to_string()),
                 _ => panic!("unexpected name path {path:?}"),
             })
             .collect();
@@ -350,7 +350,7 @@ impl ClusterDdl for ReportDdl {
 
     fn drop_view(
         &self,
-        _: &[Vec<String>],
+        _: &[tidb_ast::NamePath],
         _: bool,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
@@ -409,7 +409,7 @@ impl ClusterDdl for ReportDdl {
 
     fn truncate_table(
         &self,
-        statement: &[String],
+        statement: &[tidb_ast::Name],
         current_db: &str,
         context: &tidb_ddl::cluster_ddl::DdlContext,
     ) -> Result<ClusterDdlReport, SqlQueryError> {
@@ -596,7 +596,7 @@ impl ClusterDdl for UndeterminedDdl {
 
     fn recover_table(
         &self,
-        table: &Option<Vec<String>>,
+        table: &Option<tidb_ast::NamePath>,
         job_id: i64,
         new_name: &str,
         flashback: bool,
@@ -721,7 +721,7 @@ impl ClusterDdl for UndeterminedDdl {
 
     fn cleanup_table_lock(
         &self,
-        _: &[Vec<String>],
+        _: &[tidb_ast::NamePath],
         _: &str,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, SqlQueryError> {
@@ -840,7 +840,7 @@ impl ClusterDdl for UndeterminedDdl {
     }
     fn drop_view(
         &self,
-        names: &[Vec<String>],
+        names: &[tidb_ast::NamePath],
         if_exists: bool,
         current_db: &str,
         context: &tidb_ddl::cluster_ddl::DdlContext,
@@ -900,7 +900,7 @@ impl ClusterDdl for UndeterminedDdl {
 
     fn truncate_table(
         &self,
-        statement: &[String],
+        statement: &[tidb_ast::Name],
         current_db: &str,
         context: &tidb_ddl::cluster_ddl::DdlContext,
     ) -> Result<ClusterDdlReport, SqlQueryError> {

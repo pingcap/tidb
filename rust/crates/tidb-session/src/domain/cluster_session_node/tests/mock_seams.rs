@@ -158,7 +158,7 @@ impl ClusterDdl for MockDdl {
 
     fn recover_table(
         &self,
-        _: &Option<Vec<String>>,
+        _: &Option<tidb_ast::NamePath>,
         _: i64,
         _: &str,
         _: bool,
@@ -272,7 +272,7 @@ impl ClusterDdl for MockDdl {
 
     fn cleanup_table_lock(
         &self,
-        _: &[Vec<String>],
+        _: &[tidb_ast::NamePath],
         _: &str,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, SqlQueryError> {
@@ -390,7 +390,7 @@ impl ClusterDdl for MockDdl {
 
     fn drop_view(
         &self,
-        _: &[Vec<String>],
+        _: &[tidb_ast::NamePath],
         _: bool,
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
@@ -445,7 +445,7 @@ impl ClusterDdl for MockDdl {
 
     fn truncate_table(
         &self,
-        _: &[String],
+        _: &[tidb_ast::Name],
         _: &str,
         _: &tidb_ddl::cluster_ddl::DdlContext,
     ) -> Result<ClusterDdlReport, SqlQueryError> {

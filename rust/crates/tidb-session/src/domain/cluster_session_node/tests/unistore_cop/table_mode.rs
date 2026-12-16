@@ -447,7 +447,7 @@ fn test_table_mode_plan_cache_hit() {
         session
             .lock_catalog()
             .unwrap()
-            .protected_table_mode(&[vec!["t".to_owned()]], "test"),
+            .protected_table_mode(&[tidb_ast::name_path(["t"])], "test"),
         Some(("t".to_owned(), TableMode::RESTORE))
     );
     assert_eq!(

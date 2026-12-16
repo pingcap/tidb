@@ -27,7 +27,7 @@ use tidb_expr::scalar_function::ScalarFunction;
 struct Parameters([i64; 2]);
 
 impl tidb_exprctx::Columns for Parameters {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
 

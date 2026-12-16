@@ -29,7 +29,7 @@ use tidb_datatype::FieldTypeFlags;
 fn rewritten_convert_result_type(expr_text: &str) -> tidb_datatype::FieldType {
     struct NoneResolver;
     impl crate::column_resolver::ColumnResolver for NoneResolver {
-        fn resolve(&self, _: &[String]) -> Option<(usize, tidb_datatype::FieldType, i64)> {
+        fn resolve(&self, _: &[tidb_ast::Name]) -> Option<(usize, tidb_datatype::FieldType, i64)> {
             None
         }
         fn time_zone(&self) -> tidb_datatype::SessionTimeZone {

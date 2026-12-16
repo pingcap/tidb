@@ -55,7 +55,7 @@ impl TestTable {
 }
 
 impl ColumnResolver for TestTable {
-    fn resolve(&self, path: &[String]) -> Option<(usize, FieldType, i64)> {
+    fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
         let name = path.last()?;
         match name.to_ascii_lowercase().as_str() {
             "a" => Some((0, self.a.ret_type.clone().expect("typed"), 1)),
@@ -64,7 +64,7 @@ impl ColumnResolver for TestTable {
         }
     }
 
-    fn resolve_column(&self, path: &[String]) -> Option<Column> {
+    fn resolve_column(&self, path: &[tidb_ast::Name]) -> Option<Column> {
         let name = path.last()?;
         match name.to_ascii_lowercase().as_str() {
             "a" => Some(self.a.clone()),
@@ -93,7 +93,7 @@ fn retained_conditions_rebuild_current_ranges_without_rewriting() {
         warnings: std::cell::Cell<usize>,
     }
     impl tidb_exprctx::Columns for Context {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
         fn param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
@@ -116,7 +116,7 @@ fn retained_conditions_rebuild_current_ranges_without_rewriting() {
         fn time_zone(&self) -> tidb_datatype::SessionTimeZone {
             tidb_datatype::SessionTimeZone::utc()
         }
-        fn resolve(&self, path: &[String]) -> Option<(usize, FieldType, i64)> {
+        fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
             self.table.resolve(path)
         }
         fn param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
@@ -377,7 +377,7 @@ impl ColumnRangeTable {
 }
 
 impl ColumnResolver for ColumnRangeTable {
-    fn resolve(&self, path: &[String]) -> Option<(usize, FieldType, i64)> {
+    fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
         let name = path.last()?;
         let column = self.by_name(&name.to_ascii_lowercase())?;
         Some((
@@ -387,7 +387,7 @@ impl ColumnResolver for ColumnRangeTable {
         ))
     }
 
-    fn resolve_column(&self, path: &[String]) -> Option<Column> {
+    fn resolve_column(&self, path: &[tidb_ast::Name]) -> Option<Column> {
         let name = path.last()?;
         self.by_name(&name.to_ascii_lowercase()).cloned()
     }
@@ -575,7 +575,7 @@ impl UnsignedTable {
 }
 
 impl ColumnResolver for UnsignedTable {
-    fn resolve(&self, path: &[String]) -> Option<(usize, FieldType, i64)> {
+    fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
         let name = path.last()?;
         let offset = Self::name_to_offset(&name.to_ascii_lowercase())?;
         let column = &self.columns[offset];
@@ -586,7 +586,7 @@ impl ColumnResolver for UnsignedTable {
         ))
     }
 
-    fn resolve_column(&self, path: &[String]) -> Option<Column> {
+    fn resolve_column(&self, path: &[tidb_ast::Name]) -> Option<Column> {
         let name = path.last()?;
         let offset = Self::name_to_offset(&name.to_ascii_lowercase())?;
         Some(self.columns[offset].clone())
@@ -883,7 +883,7 @@ impl YearTable {
 }
 
 impl ColumnResolver for YearTable {
-    fn resolve(&self, path: &[String]) -> Option<(usize, FieldType, i64)> {
+    fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
         let name = path.last()?;
         if name.eq_ignore_ascii_case("a") {
             return Some((0, self.a.ret_type.clone().expect("typed"), 1));
@@ -891,7 +891,7 @@ impl ColumnResolver for YearTable {
         None
     }
 
-    fn resolve_column(&self, path: &[String]) -> Option<Column> {
+    fn resolve_column(&self, path: &[tidb_ast::Name]) -> Option<Column> {
         let name = path.last()?;
         if name.eq_ignore_ascii_case("a") {
             return Some(self.a.clone());
@@ -993,7 +993,7 @@ impl PrefixScanTable {
 }
 
 impl ColumnResolver for PrefixScanTable {
-    fn resolve(&self, path: &[String]) -> Option<(usize, FieldType, i64)> {
+    fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
         let name = path.last()?;
         if name.eq_ignore_ascii_case("a") {
             return Some((0, self.a.ret_type.clone().expect("typed"), 1));
@@ -1004,7 +1004,7 @@ impl ColumnResolver for PrefixScanTable {
         None
     }
 
-    fn resolve_column(&self, path: &[String]) -> Option<Column> {
+    fn resolve_column(&self, path: &[tidb_ast::Name]) -> Option<Column> {
         let name = path.last()?;
         if name.eq_ignore_ascii_case("a") {
             return Some(self.a.clone());
@@ -1245,7 +1245,7 @@ impl IndexRangeTable {
 }
 
 impl ColumnResolver for IndexRangeTable {
-    fn resolve(&self, path: &[String]) -> Option<(usize, FieldType, i64)> {
+    fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
         let name = path.last()?;
         let offset = Self::name_to_offset(&name.to_ascii_lowercase())?;
         let column = &self.columns[offset];
@@ -1256,7 +1256,7 @@ impl ColumnResolver for IndexRangeTable {
         ))
     }
 
-    fn resolve_column(&self, path: &[String]) -> Option<Column> {
+    fn resolve_column(&self, path: &[tidb_ast::Name]) -> Option<Column> {
         let name = path.last()?;
         let offset = Self::name_to_offset(&name.to_ascii_lowercase())?;
         Some(self.columns[offset].clone())
@@ -1686,7 +1686,7 @@ impl Issue40997Table {
 }
 
 impl ColumnResolver for Issue40997Table {
-    fn resolve(&self, path: &[String]) -> Option<(usize, FieldType, i64)> {
+    fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
         let name = path.last()?;
         let offset = match name.to_ascii_lowercase().as_str() {
             "dt" => 0,
@@ -1702,7 +1702,7 @@ impl ColumnResolver for Issue40997Table {
         ))
     }
 
-    fn resolve_column(&self, path: &[String]) -> Option<Column> {
+    fn resolve_column(&self, path: &[tidb_ast::Name]) -> Option<Column> {
         let name = path.last()?;
         let offset = match name.to_ascii_lowercase().as_str() {
             "dt" => 0,
@@ -1787,7 +1787,7 @@ impl MinAccessTable {
 }
 
 impl ColumnResolver for MinAccessTable {
-    fn resolve(&self, path: &[String]) -> Option<(usize, FieldType, i64)> {
+    fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
         let name = path.last()?;
         let offset = match name.to_ascii_lowercase().as_str() {
             "a" => 0,
@@ -1804,7 +1804,7 @@ impl ColumnResolver for MinAccessTable {
         ))
     }
 
-    fn resolve_column(&self, path: &[String]) -> Option<Column> {
+    fn resolve_column(&self, path: &[tidb_ast::Name]) -> Option<Column> {
         let name = path.last()?;
         let offset = match name.to_ascii_lowercase().as_str() {
             "a" => 0,
@@ -2505,7 +2505,7 @@ impl PrefixNullTable {
 }
 
 impl ColumnResolver for PrefixNullTable {
-    fn resolve(&self, path: &[String]) -> Option<(usize, FieldType, i64)> {
+    fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
         let name = path.last()?;
         let offset = match name.to_ascii_lowercase().as_str() {
             "a" => 0,
@@ -2522,7 +2522,7 @@ impl ColumnResolver for PrefixNullTable {
         ))
     }
 
-    fn resolve_column(&self, path: &[String]) -> Option<Column> {
+    fn resolve_column(&self, path: &[tidb_ast::Name]) -> Option<Column> {
         let name = path.last()?;
         let offset = match name.to_ascii_lowercase().as_str() {
             "a" => 0,
@@ -2764,7 +2764,7 @@ fn taobench_edge_dnf_index_ranges_match_go() {
         }
     }
     impl ColumnResolver for EdgesTable {
-        fn resolve(&self, path: &[String]) -> Option<(usize, FieldType, i64)> {
+        fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
             let name = path.last()?;
             let offset = match name.to_ascii_lowercase().as_str() {
                 "id1" => 0,
@@ -2779,7 +2779,7 @@ fn taobench_edge_dnf_index_ranges_match_go() {
                 columns[offset].unique_id,
             ))
         }
-        fn resolve_column(&self, path: &[String]) -> Option<Column> {
+        fn resolve_column(&self, path: &[tidb_ast::Name]) -> Option<Column> {
             let name = path.last()?;
             let offset = match name.to_ascii_lowercase().as_str() {
                 "id1" => 0,

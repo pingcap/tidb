@@ -244,12 +244,12 @@ fn pin_field_names(stmt: &mut Stmt) -> bool {
     // The parser's per-field source bytes, read before the loop takes the
     // fields mutably. A field whose source was not recorded falls back to its
     // restored form, which is what the name would have been anyway.
-    let source: Vec<Option<String>> = (0..select.fields.fields().len())
+    let source: Vec<Option<tidb_ast::Name>> = (0..select.fields.fields().len())
         .map(|index| {
             select
                 .fields
                 .original_text(index)
-                .map(|bytes| tidb_hack::raw_bytes::bytes_to_str(bytes).trim().to_owned())
+                .map(|bytes| tidb_ast::Name::new(tidb_hack::raw_bytes::bytes_to_str(bytes).trim()))
                 .filter(|text| !text.is_empty())
         })
         .collect();
@@ -257,7 +257,7 @@ fn pin_field_names(stmt: &mut Stmt) -> bool {
     for (field, source) in select.fields.fields_mut().iter_mut().zip(source) {
         if let SelectField::Expr { expr, alias } = field {
             if alias.is_none() && !matches!(expr, Expr::Column(_)) {
-                *alias = Some(source.unwrap_or_else(|| expr.restore()));
+                *alias = Some(source.unwrap_or_else(|| expr.restore().into()));
                 pinned = true;
             }
         }

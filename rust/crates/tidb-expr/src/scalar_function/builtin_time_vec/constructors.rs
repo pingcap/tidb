@@ -217,7 +217,7 @@ mod tests {
     fn unix_timestamp_decimal_packs_go_zero_and_applies_fixed_offset() {
         struct FixedOffset;
         impl Columns for FixedOffset {
-            fn get(&self, _: &[String]) -> Option<Datum> {
+            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
 

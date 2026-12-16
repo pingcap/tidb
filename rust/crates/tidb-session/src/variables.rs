@@ -57,12 +57,12 @@ fn sysvar_native_expr(name: &str, value: String) -> tidb_ast::Expr {
     match sysvar::get_sys_var(name).map(|def| def.var_type) {
         Some(sysvar::TypeFlag::Bool) => {
             let on = value.eq_ignore_ascii_case("ON") || value == "1";
-            Expr::Int(i32::from(on).to_string())
+            Expr::Int(tidb_ast::ToSmolStr::to_smolstr(&i32::from(on)))
         }
         Some(sysvar::TypeFlag::Unsigned)
             if value.parse::<i64>().is_ok() || value.parse::<u64>().is_ok() =>
         {
-            Expr::Int(value)
+            Expr::Int(value.into())
         }
         _ => Expr::String(value),
     }
@@ -554,7 +554,7 @@ impl Session {
         // `gorun`).
         if let tidb_ast::Expr::Column(path) = bound {
             if let [word] = path.as_slice() {
-                return Ok(Datum::new_string_datum(word.clone()));
+                return Ok(Datum::new_string_datum(word.as_str().clone()));
             }
         }
         // Go SetExecutor evaluates constants directly, without allocating a
@@ -939,7 +939,7 @@ impl Session {
 fn add_extra_limit(stmt: &mut Stmt, cap: u64) {
     let limit = || tidb_ast::Limit {
         offset: None,
-        count: tidb_ast::Expr::Int(cap.to_string()),
+        count: tidb_ast::Expr::Int(tidb_ast::ToSmolStr::to_smolstr(&cap)),
     };
     match stmt {
         Stmt::Query(query) => match &mut **query {

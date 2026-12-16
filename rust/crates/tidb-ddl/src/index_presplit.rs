@@ -367,7 +367,7 @@ fn convert_to(
 struct NoColumns;
 
 impl tidb_expr::column_resolver::ColumnResolver for NoColumns {
-    fn resolve(&self, _path: &[String]) -> Option<(usize, tidb_datatype::FieldType, i64)> {
+    fn resolve(&self, _path: &[tidb_ast::Name]) -> Option<(usize, tidb_datatype::FieldType, i64)> {
         None
     }
     fn time_zone(&self) -> tidb_datatype::SessionTimeZone {

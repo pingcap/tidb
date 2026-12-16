@@ -155,7 +155,7 @@ impl<'sql> Parser<'sql> {
 
     fn parse_flashback_timestamp_tail(
         &mut self,
-        tables: Vec<Vec<String>>,
+        tables: Vec<tidb_ast::NamePath>,
         database_name: String,
     ) -> PResult<FlashbackToTimestampStmt> {
         self.expect_kw("TO")?;
@@ -499,14 +499,15 @@ impl<'sql> Parser<'sql> {
     /// Direct equivalent of Go's `parseTableName` for the narrow table-lock
     /// grammar. Unlike ordinary Rust name paths, Go allows any keyword token
     /// in this unambiguous table-name slot and accepts `*.table` too.
-    fn parse_lock_table_path(&mut self) -> PResult<Vec<String>> {
+    fn parse_lock_table_path(&mut self) -> PResult<tidb_ast::NamePath> {
         if self.is_op("*") && self.is_op_at(1, ".") {
             self.advance();
             self.advance();
-            return Ok(vec!["*".to_owned(), self.parse_lock_table_name()?]);
+            return Ok(tidb_ast::name_path([tidb_ast::Name::new_inline("*"), self.parse_lock_table_name()?]));
         }
 
-        let mut table = vec![self.parse_lock_table_name()?];
+        let mut table = tidb_ast::NamePath::new();
+        table.push(self.parse_lock_table_name()?);
         if self.is_op(".") {
             self.advance();
             table.push(self.parse_lock_table_name()?);
@@ -514,10 +515,10 @@ impl<'sql> Parser<'sql> {
         Ok(table)
     }
 
-    fn parse_lock_table_name(&mut self) -> PResult<String> {
+    fn parse_lock_table_name(&mut self) -> PResult<tidb_ast::Name> {
         match self.peek().kind {
             TokenKind::Ident | TokenKind::Keyword | TokenKind::CharsetIntroducer => {
-                Ok(self.bump().text.into_owned())
+                Ok(tidb_ast::Name::new(&*self.bump().text))
             }
             _ => Err(self.err_here("expected LOCK TABLES table name")),
         }
@@ -981,7 +982,7 @@ impl<'sql> Parser<'sql> {
         )))
     }
 
-    fn parse_alter_analyze_partition(&mut self, table: Vec<String>) -> PResult<Stmt> {
+    fn parse_alter_analyze_partition(&mut self, table: tidb_ast::NamePath) -> PResult<Stmt> {
         self.expect_kw("ANALYZE")?;
         self.expect_kw("PARTITION")?;
         let partitions = self.parse_ident_like_name_list()?;
@@ -1005,7 +1006,7 @@ impl<'sql> Parser<'sql> {
 
     /// Go `parseCompactTableStmt`: `ALTER TABLE name COMPACT [PARTITION p
     /// [, p ...]] [TIFLASH | TIKV [REPLICA]]`, its own statement node.
-    fn parse_compact_table_stmt(&mut self, name: Vec<String>) -> PResult<Stmt> {
+    fn parse_compact_table_stmt(&mut self, name: tidb_ast::NamePath) -> PResult<Stmt> {
         // `COMPACT`.
         self.advance();
         let mut partitions = Vec::new();
@@ -1047,7 +1048,7 @@ impl<'sql> Parser<'sql> {
         ))))
     }
 
-    fn parse_alter_table_after_name(&mut self, name: Vec<String>) -> PResult<AlterTableStmt> {
+    fn parse_alter_table_after_name(&mut self, name: tidb_ast::NamePath) -> PResult<AlterTableStmt> {
         let mut actions = Vec::new();
         let Some(action) = self.parse_alter_table_action()? else {
             return Ok(AlterTableStmt { name, actions });
@@ -1165,11 +1166,11 @@ impl<'sql> Parser<'sql> {
                 return Err(self.err_here("expected ALTER TABLE algorithm"));
             }
             self.advance();
-            let algorithm = match crate::ascii_upper(&token.text).as_str() {
-                "DEFAULT" => AlterTableAlgorithm::Default,
-                "COPY" => AlterTableAlgorithm::Copy,
-                "INPLACE" => AlterTableAlgorithm::Inplace,
-                "INSTANT" => AlterTableAlgorithm::Instant,
+            let algorithm = match crate::ascii_upper(&token.text).as_bytes() {
+                b"DEFAULT" => AlterTableAlgorithm::Default,
+                b"COPY" => AlterTableAlgorithm::Copy,
+                b"INPLACE" => AlterTableAlgorithm::Inplace,
+                b"INSTANT" => AlterTableAlgorithm::Instant,
                 _ => {
                     // Go `AlgorithmClause`'s identifier arm
                     // (parser.y:3188-3192): `ErrUnknownAlterAlgorithm` is

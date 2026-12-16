@@ -283,8 +283,18 @@ impl<'a> Lexer<'a> {
 
     /// Collects borrowed tokens and recoverable scanner warnings without
     /// allocating for unchanged source spans.
-    pub fn tokenize_borrowed_with_warnings(mut self) -> (Vec<BorrowedToken<'a>>, Vec<String>) {
-        let mut out = Vec::with_capacity((self.r.src().len() / 4 + 2).min(4096));
+    pub fn tokenize_borrowed_with_warnings(self) -> (Vec<BorrowedToken<'a>>, Vec<String>) {
+        self.tokenize_borrowed_into(Vec::new())
+    }
+
+    /// [`Lexer::tokenize_borrowed_with_warnings`] into `out`, which is cleared
+    /// first: a caller that keeps one buffer reuses its allocation.
+    pub fn tokenize_borrowed_into(
+        mut self,
+        mut out: Vec<BorrowedToken<'a>>,
+    ) -> (Vec<BorrowedToken<'a>>, Vec<String>) {
+        out.clear();
+        out.reserve((self.r.src().len() / 4 + 2).min(4096));
         loop {
             let t = self.next_token_borrowed();
             let is_eof = t.kind == TokenKind::Eof;

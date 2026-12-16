@@ -56,10 +56,10 @@ fn show_contents(show: &ShowStmt) -> ShowContents {
     ShowContents {
         tp: show.tp,
         db_name: show.db_name.clone(),
-        table_name: show.table.as_ref().and_then(|path| path.last().cloned()),
+        table_name: show.table.as_ref().and_then(|path| path.last().map(ToString::to_string)),
         table_partitions: show.table_partitions.clone(),
         partition: show.partition.clone(),
-        column_name: show.column.as_ref().and_then(|path| path.last().cloned()),
+        column_name: show.column.as_ref().and_then(|path| path.last().map(ToString::to_string)),
         index_name: show.index_name.clone(),
         resource_group_name: show.resource_group_name.clone(),
         flag: show.flag,
@@ -124,7 +124,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .source
             .find_table(schema_l, &tidb_hack::go_to_lower(&written))
             .and_then(|table| table.table_info.as_ref().map(|info| info.read().name.clone()))
-            .unwrap_or_else(|| tidb_ast::CiString::new(&written));
+            .unwrap_or_else(|| tidb_ast::CiString::new(written.as_str()));
         tidb_model::table::materialized_view_log_table_name(&base).lowercase().to_owned()
     }
 
@@ -301,7 +301,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     VisitAuthError::PrivilegeCheckFail,
                 );
                 return Ok(Plan::ShowNextRowID(ShowNextRowID {
-                    table_name: show.table.clone().unwrap_or_default(),
+                    table_name: show.table.as_ref().map(|path| path.to_strings()).unwrap_or_default(),
                     schema,
                     names,
                 }));
@@ -392,7 +392,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // with Pattern"; the pattern tests the first output column.
         if let (Some(pattern), true, Some(first_name)) = (&show.pattern, build_pattern, first_name) {
             let like = Expr::Like {
-                expr: Box::new(Expr::Column(vec![first_name])),
+                expr: Box::new(Expr::Column(tidb_ast::name_path([first_name]))),
                 pattern: Box::new(pattern.clone()),
                 not: false,
                 ilike: false,

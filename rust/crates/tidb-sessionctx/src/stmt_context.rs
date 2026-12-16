@@ -1796,7 +1796,7 @@ impl tidb_expropt::SessionVars for StmtSessionVars {
 /// each call as the statement holds it.
 struct StmtSequenceTable {
     ctx: StmtContext,
-    path: [String; 2],
+    path: [tidb_ast::Name; 2],
 }
 
 impl std::fmt::Debug for StmtSequenceTable {
@@ -1894,7 +1894,7 @@ impl tidb_sessionexpr::PropSessionContext for StmtContext {
         db: &str,
         name: &str,
     ) -> Result<Arc<dyn SequenceTable>, tidb_expropt::ExprOptError> {
-        let path = [db.to_owned(), name.to_owned()];
+        let path: [tidb_ast::Name; 2] = [db.into(), name.into()];
         // Go `GetSequenceByName`: a missing sequence, or another kind of
         // object, fails here.
         self.resolve_sequence(&path).map_err(tidb_expropt::ExprOptError::from_eval)?;
@@ -6422,13 +6422,13 @@ impl StmtContext {
     /// Validates a sequence name without consuming or otherwise mutating its
     /// allocator. Go resolves sequence builtins while building the expression
     /// tree, before an executor can evaluate an earlier projection item.
-    pub fn validate_sequence_path(&self, path: &[String]) -> Result<(), tidb_exprctx::EvalError> {
+    pub fn validate_sequence_path(&self, path: &[tidb_ast::Name]) -> Result<(), tidb_exprctx::EvalError> {
         self.resolve_sequence(path).map(|_| ())
     }
 
     /// Go `infoschema.GetSequenceByName`: the sequence `path` names, or the
     /// error Go reports for a missing sequence or another kind of object.
-    fn resolve_sequence(&self, path: &[String]) -> Result<&dyn SequenceTable, tidb_exprctx::EvalError> {
+    fn resolve_sequence(&self, path: &[tidb_ast::Name]) -> Result<&dyn SequenceTable, tidb_exprctx::EvalError> {
         let sequences = self.sequences();
         let (database, name) = sequences.key(path);
         // Only a one- or two-part name reaches the lookup; any other names
@@ -8960,7 +8960,7 @@ impl Columns for StmtContext {
         self.enable_vectorized_expression
     }
 
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
 

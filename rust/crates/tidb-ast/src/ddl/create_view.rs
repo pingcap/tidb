@@ -38,7 +38,7 @@ pub struct CreateViewStmt {
     /// privilege-aware catalog.
     pub security: ViewSecurity,
     /// The view name path.
-    pub name: Vec<String>,
+    pub name: crate::NamePath,
     /// Optional output column names, in written order.
     pub columns: Vec<String>,
     /// The view query. This uses the typed query envelope so a view cannot
@@ -106,7 +106,7 @@ impl CreateViewStmt {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AlterViewStmt {
     /// The view name path.
-    pub name: Vec<String>,
+    pub name: crate::NamePath,
     /// Optional output column names, in written order.
     pub columns: Vec<String>,
     /// The replacement view query.

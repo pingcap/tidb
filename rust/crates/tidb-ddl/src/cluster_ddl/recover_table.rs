@@ -888,9 +888,9 @@ struct RecoveredViewSchemaRewriter {
 
 impl RecoveredViewSchemaRewriter {
     /// A `schema.name` path's schema, when it names the old schema.
-    fn rewrite_qualified(&self, path: &mut [String], qualified_len: usize) {
+    fn rewrite_qualified<T: AsRef<str> + for<'s> From<&'s str>>(&self, path: &mut [T], qualified_len: usize) {
         if path.len() == qualified_len && path[0].go_to_lower() == self.old_name {
-            path[0] = self.new_name.clone();
+            path[0] = self.new_name.as_str().into();
         }
     }
 }

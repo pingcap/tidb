@@ -745,7 +745,7 @@ impl<'sql> Parser<'sql> {
                     return Err(self.err_here("expected FIRST or NEXT after FETCH"));
                 }
                 let count = if self.is_kw("ROW") || self.is_kw("ROWS") {
-                    Expr::Int("1".to_owned())
+                    Expr::Int("1".into())
                 } else {
                     self.parse_expr(prec::NONE)?
                 };
@@ -1123,7 +1123,7 @@ impl<'sql> Parser<'sql> {
         Ok(fields)
     }
 
-    fn parse_select_field(&mut self) -> PResult<(SelectField, Vec<u8>, Option<usize>)> {
+    fn parse_select_field(&mut self) -> PResult<(SelectField, Cow<'sql, [u8]>, Option<usize>)> {
         let start = self.peek().offset;
         let mut projection_offset = None;
         let field = if self.is_op("*") {
@@ -1150,9 +1150,9 @@ impl<'sql> Parser<'sql> {
         // Go `sf.SetText(p.connectionEncoding, strings.TrimSpace(..))`: the
         // client's exact bytes, which `Text()` decodes.
         let text = if end > start {
-            crate::raw_bytes::str_to_bytes(self.source[start..end].trim()).into_owned()
+            crate::raw_bytes::str_to_bytes(self.source[start..end].trim())
         } else {
-            Vec::new()
+            Cow::Borrowed(&[][..])
         };
         Ok((field, text, projection_offset))
     }
@@ -1210,7 +1210,7 @@ impl<'sql> Parser<'sql> {
     /// probe on this branch — because `is_alias_excluded_keyword` below
     /// (Go's `CanBeImplicitAlias` mirror) has never listed every reserved
     /// keyword, only the ones ambiguous as a BARE trailing word.
-    fn parse_opt_alias(&mut self) -> PResult<Option<String>> {
+    fn parse_opt_alias(&mut self) -> PResult<Option<tidb_ast::Name>> {
         // The lexer combines adjacent `AS OF` into one token for stale-read
         // grammar. In a select-field alias position there is no stale-read
         // production: this is still `AS` followed by the reserved word `OF`,
@@ -1231,7 +1231,7 @@ impl<'sql> Parser<'sql> {
         Ok(self.take_implicit_alias())
     }
 
-    fn parse_opt_table_alias(&mut self) -> PResult<Option<String>> {
+    fn parse_opt_table_alias(&mut self) -> PResult<Option<tidb_ast::Name>> {
         self.parse_opt_table_alias_with(false)
     }
 
@@ -1243,7 +1243,7 @@ impl<'sql> Parser<'sql> {
     fn parse_opt_table_alias_with(
         &mut self,
         disallow_returning_alias: bool,
-    ) -> PResult<Option<String>> {
+    ) -> PResult<Option<tidb_ast::Name>> {
         if self.is_kw("AS") {
             self.advance();
             if self.peek().kind == TokenKind::Str {
@@ -1284,13 +1284,13 @@ impl<'sql> Parser<'sql> {
         Some(text)
     }
 
-    fn take_implicit_alias(&mut self) -> Option<String> {
+    fn take_implicit_alias(&mut self) -> Option<tidb_ast::Name> {
         let name = if let Some(decoded) = self.lookahead_aliases.remove(&self.pos) {
-            decoded
+            decoded.into()
         } else {
             match self.implicit_alias_at(0)? {
-                Cow::Owned(decoded) => decoded,
-                Cow::Borrowed(name) => crate::normalize_identifier(Cow::Borrowed(name)),
+                Cow::Owned(decoded) => decoded.into(),
+                Cow::Borrowed(name) => crate::normalize_name(name),
             }
         };
         self.advance();
@@ -1311,7 +1311,7 @@ impl<'sql> Parser<'sql> {
     /// it is a genuine `ParseError`, not a silently-absent alias. See
     /// [`Parser::parse_opt_alias`]'s own doc for why this uses a
     /// different (broader) acceptance gate than [`Parser::take_implicit_alias`].
-    fn parse_explicit_alias_name(&mut self) -> PResult<String> {
+    fn parse_explicit_alias_name(&mut self) -> PResult<tidb_ast::Name> {
         if self.can_be_explicit_alias_name() {
             Ok(self.bump_alias_token())
         } else {
@@ -1322,12 +1322,12 @@ impl<'sql> Parser<'sql> {
     /// Consumes the current (already-validated-eligible) token as an
     /// alias name, decoding a string literal or normalizing an
     /// identifier/keyword as appropriate.
-    fn bump_alias_token(&mut self) -> String {
+    fn bump_alias_token(&mut self) -> tidb_ast::Name {
         let name = self.bump();
         if name.kind == TokenKind::Str {
-            self.decode_string(&name.text)
+            self.decode_string(&name.text).into()
         } else {
-            crate::normalize_identifier(name.text)
+            crate::normalize_name(&name.text)
         }
     }
 }
@@ -1354,94 +1354,94 @@ fn is_string_value_literal(expr: &Expr) -> bool {
 /// `SELECT 1 sum`/`SELECT 1 json`/`SELECT 1 binary` all parse fine).
 fn is_alias_excluded_keyword(name: &str) -> bool {
     matches!(
-        crate::ascii_upper(&name).as_str(),
-        "SELECT"
-            | "FROM"
-            | "WHERE"
-            | "GROUP"
-            | "ORDER"
-            | "LIMIT"
-            | "HAVING"
-            | "SET"
-            | "UPDATE"
-            | "DELETE"
-            | "INSERT"
-            | "INTO"
-            | "VALUES"
-            | "ON"
-            | "USING"
-            | "AS"
-            | "IF"
-            | "EXISTS"
-            | "JOIN"
-            | "INNER"
-            | "CROSS"
-            | "LEFT"
-            | "RIGHT"
-            | "NATURAL"
-            | "STRAIGHT_JOIN"
-            | "UNION"
-            | "EXCEPT"
-            | "INTERSECT"
-            | "USE"
-            | "IGNORE"
-            | "FORCE"
-            | "FETCH"
-            | "OFFSET"
-            | "FOR"
-            | "LOCK"
-            | "IN"
-            | "NOT"
-            | "AND"
-            | "OR"
-            | "IS"
-            | "NULL"
-            | "TRUE"
-            | "FALSE"
-            | "LIKE"
-            | "BETWEEN"
-            | "CASE"
-            | "WHEN"
-            | "THEN"
-            | "ELSE"
-            | "END"
-            | "CREATE"
-            | "ALTER"
-            | "DROP"
-            | "TABLE"
-            | "INDEX"
-            | "COLUMN"
-            | "PRIMARY"
-            | "KEY"
-            | "UNIQUE"
-            | "FOREIGN"
-            | "CHECK"
-            | "CONSTRAINT"
-            | "DEFAULT"
-            | "ALL"
-            | "DISTINCT"
+        crate::ascii_upper(&name).as_bytes(),
+        b"SELECT"
+            | b"FROM"
+            | b"WHERE"
+            | b"GROUP"
+            | b"ORDER"
+            | b"LIMIT"
+            | b"HAVING"
+            | b"SET"
+            | b"UPDATE"
+            | b"DELETE"
+            | b"INSERT"
+            | b"INTO"
+            | b"VALUES"
+            | b"ON"
+            | b"USING"
+            | b"AS"
+            | b"IF"
+            | b"EXISTS"
+            | b"JOIN"
+            | b"INNER"
+            | b"CROSS"
+            | b"LEFT"
+            | b"RIGHT"
+            | b"NATURAL"
+            | b"STRAIGHT_JOIN"
+            | b"UNION"
+            | b"EXCEPT"
+            | b"INTERSECT"
+            | b"USE"
+            | b"IGNORE"
+            | b"FORCE"
+            | b"FETCH"
+            | b"OFFSET"
+            | b"FOR"
+            | b"LOCK"
+            | b"IN"
+            | b"NOT"
+            | b"AND"
+            | b"OR"
+            | b"IS"
+            | b"NULL"
+            | b"TRUE"
+            | b"FALSE"
+            | b"LIKE"
+            | b"BETWEEN"
+            | b"CASE"
+            | b"WHEN"
+            | b"THEN"
+            | b"ELSE"
+            | b"END"
+            | b"CREATE"
+            | b"ALTER"
+            | b"DROP"
+            | b"TABLE"
+            | b"INDEX"
+            | b"COLUMN"
+            | b"PRIMARY"
+            | b"KEY"
+            | b"UNIQUE"
+            | b"FOREIGN"
+            | b"CHECK"
+            | b"CONSTRAINT"
+            | b"DEFAULT"
+            | b"ALL"
+            | b"DISTINCT"
             // Go's lexer maps DISTINCTROW to the same `distinct` token.
-            | "DISTINCTROW"
-            | "PARTITION"
-            | "WITH"
-            | "WINDOW"
-            | "OVER"
-            | "GROUPS"
-            | "ROW"
-            | "FUNCTION"
-            | "OF"
-            | "TABLESAMPLE"
+            | b"DISTINCTROW"
+            | b"PARTITION"
+            | b"WITH"
+            | b"WINDOW"
+            | b"OVER"
+            | b"GROUPS"
+            | b"ROW"
+            | b"FUNCTION"
+            | b"OF"
+            | b"TABLESAMPLE"
             // Window function names are reserved and cannot be aliases.
-            | "CUME_DIST"
-            | "DENSE_RANK"
-            | "FIRST_VALUE"
-            | "LAG"
-            | "LAST_VALUE"
-            | "LEAD"
-            | "NTH_VALUE"
-            | "NTILE"
-            | "PERCENT_RANK"
-            | "RANK"
-            | "ROW_NUMBER"
+            | b"CUME_DIST"
+            | b"DENSE_RANK"
+            | b"FIRST_VALUE"
+            | b"LAG"
+            | b"LAST_VALUE"
+            | b"LEAD"
+            | b"NTH_VALUE"
+            | b"NTILE"
+            | b"PERCENT_RANK"
+            | b"RANK"
+            | b"ROW_NUMBER"
     )
 }

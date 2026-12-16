@@ -674,8 +674,14 @@ pub fn cached_physical_query_plan(
 }
 
 /// The lowercase, even-length hex digits an `Expr::Hex` carries.
-fn hex_digits(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+fn hex_digits(bytes: &[u8]) -> tidb_ast::Name {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut digits = tidb_ast::NameBuilder::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        digits.push(char::from(HEX[usize::from(byte >> 4)]));
+        digits.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    digits.finish()
 }
 
 fn datum_to_literal(value: &Datum) -> Result<tidb_ast::Expr, DriverError> {
@@ -688,15 +694,15 @@ fn datum_to_literal(value: &Datum) -> Result<tidb_ast::Expr, DriverError> {
             if *v < 0 {
                 Expr::Unary(
                     tidb_ast::UnaryOp::Minus,
-                    Box::new(Expr::Int(v.unsigned_abs().to_string())),
+                    Box::new(Expr::Int(tidb_ast::ToSmolStr::to_smolstr(&v.unsigned_abs()))),
                 )
             } else {
-                Expr::Int(v.to_string())
+                Expr::Int(tidb_ast::ToSmolStr::to_smolstr(&v))
             }
         }
-        Datum::UInt(v) => Expr::Int(v.to_string()),
+        Datum::UInt(v) => Expr::Int(tidb_ast::ToSmolStr::to_smolstr(&v)),
         Datum::Real(v) => Expr::Float(*v),
-        Datum::Decimal(d) => Expr::Decimal(d.to_string()),
+        Datum::Decimal(d) => Expr::Decimal(tidb_ast::ToSmolStr::to_smolstr(&d)),
         // A byte string that is not UTF-8 becomes a hex literal, which is
         // lossless where a lossy string conversion would corrupt it.
         Datum::String(s) => bytes_to_literal(s.bytes()),

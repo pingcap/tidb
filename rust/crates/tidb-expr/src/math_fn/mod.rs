@@ -1035,7 +1035,7 @@ mod tests {
     }
 
     impl Columns for RandColumns {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 

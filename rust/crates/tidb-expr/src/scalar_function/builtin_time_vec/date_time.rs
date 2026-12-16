@@ -332,7 +332,7 @@ mod tests {
     fn timestamp_keeps_the_go_numeric_zero_policy_in_strict_mode() {
         struct Strict;
         impl Columns for Strict {
-            fn get(&self, _: &[String]) -> Option<tidb_datatype::Datum> {
+            fn get(&self, _: &[tidb_ast::Name]) -> Option<tidb_datatype::Datum> {
                 None
             }
 

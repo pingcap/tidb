@@ -1309,7 +1309,7 @@ mod clock_source_tests {
     }
 
     impl Columns for WarningContext {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 

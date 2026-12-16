@@ -169,7 +169,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             table: tidb_resolve::TableNameW {
                 table_name: TableRef {
                     identity: Default::default(),
-                    name: vec![table.db_name.clone(), table.table_name()],
+                    name: tidb_ast::name_path([table.db_name.as_str(), table.table_name().as_str()]),
                     partitions: Vec::new(),
                     alias: None,
                     as_of: None,

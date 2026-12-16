@@ -162,7 +162,7 @@ struct Harness {
 struct WarningColumns(tidb_goruntime::sync::Mutex<Vec<(u16, String)>>);
 
 impl Columns for WarningColumns {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
 
@@ -178,7 +178,7 @@ impl Columns for WarningColumns {
 struct LikeEscapeColumns(u8);
 
 impl Columns for LikeEscapeColumns {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
 
@@ -438,7 +438,7 @@ fn test_handle_less_table_gets_the_extra_row_id_handle() {
     let plan = builder
         .build_data_source(&tidb_ast::TableRef {
             identity: Default::default(),
-            name: vec!["t".to_owned()],
+            name: tidb_ast::name_path(["t"]),
             partitions: Vec::new(),
             alias: None,
             as_of: None,
@@ -1448,7 +1448,7 @@ fn test_a_marker_round_trips_through_a_clause_rewrite() {
 
     // `HAVING count(*) > 1` after 6c's substitution: the aggregate call has
     // become `#agg#0`.
-    let mut clause = Expr::Column(vec!["count(*)".to_owned()]);
+    let mut clause = Expr::Column(tidb_ast::name_path(["count(*)"]));
     super::marker::substitute(&mut clause, PlanMarker::new(MarkerKind::Agg, 0));
     let built = builder
         .rewrite_scalar(&clause, &schema, &names, &markers)

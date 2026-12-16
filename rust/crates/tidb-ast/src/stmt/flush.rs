@@ -36,7 +36,7 @@ pub enum FlushStmtType {
     /// `TABLE[S] [table [, ...]] [WITH READ LOCK]`.
     Tables {
         /// Empty means every table.
-        tables: Vec<Vec<String>>,
+        tables: Vec<crate::NamePath>,
         /// Whether `WITH READ LOCK` was present.
         read_lock: bool,
     },

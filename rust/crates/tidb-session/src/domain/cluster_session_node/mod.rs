@@ -1681,7 +1681,7 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
 
     fn refuse_local_temporary_lock_targets(
         &self,
-        tables: &[Vec<String>],
+        tables: &[tidb_ast::NamePath],
         statement: &str,
     ) -> Result<(), tidb_driver_error::DriverError> {
         self.session.refuse_local_temporary_lock_targets(tables, statement)
@@ -1690,7 +1690,7 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
     fn drop_table_job(
         &self,
         ddl: &tidb_ast::DdlStmt,
-    ) -> Option<(tidb_ast::DropTableStmt, Vec<Vec<String>>)> {
+    ) -> Option<(tidb_ast::DropTableStmt, Vec<tidb_ast::NamePath>)> {
         match self.session.ddl_exec_next(ddl) {
             tidb_executor::ddl_exec::DdlExecNext::DropTableJob { persistent, local } => {
                 Some((persistent, local))
@@ -1716,7 +1716,7 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
     }
 
 
-    fn require_table_exists(&mut self, path: &[String]) -> Result<(), tidb_driver_error::DriverError> {
+    fn require_table_exists(&mut self, path: &[tidb_ast::Name]) -> Result<(), tidb_driver_error::DriverError> {
         self.session.require_table_exists(path)
     }
 
@@ -1730,7 +1730,7 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
 
     fn drop_local_temporary_tables(
         &mut self,
-        names: &[Vec<String>],
+        names: &[tidb_ast::NamePath],
     ) -> Result<(), tidb_driver_error::DriverError> {
         self.session.drop_local_temporary_tables(names)
     }

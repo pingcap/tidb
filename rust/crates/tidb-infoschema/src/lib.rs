@@ -126,7 +126,7 @@ fn table_flags_from_meta(meta: &tidb_model::TableInfo) -> (bool, bool, bool) {
 ///
 /// Splits a table path for executor-adjacent statement arms.
 pub fn split_table_path_pub<'a>(
-    path: &'a [String],
+    path: &'a [tidb_ast::Name],
     current_db: &'a str,
 ) -> Result<(&'a str, &'a str), DriverError> {
     split_table_path(path, current_db)
@@ -135,7 +135,7 @@ pub fn split_table_path_pub<'a>(
 /// `current_db` is the session's selected schema (Go `SessionVars.CurrentDB`);
 /// an empty one is Go's `ErrNoDB`.
 pub fn split_table_path<'a>(
-    path: &'a [String],
+    path: &'a [tidb_ast::Name],
     current_db: &'a str,
 ) -> Result<(&'a str, &'a str), DriverError> {
     match path {
@@ -2048,7 +2048,7 @@ impl SessionExtendedInfoSchema {
     #[must_use]
     pub fn protected_table_mode(
         &self,
-        names: &[Vec<String>],
+        names: &[tidb_ast::NamePath],
         current_db: &str,
     ) -> Option<(String, tidb_model::TableMode)> {
         if !self.has_table_modes() {

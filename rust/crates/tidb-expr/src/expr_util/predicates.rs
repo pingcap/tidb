@@ -555,7 +555,7 @@ mod mutable_constant_tests {
 
     struct Strict;
     impl Columns for Strict {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
         fn truncate_level(&self) -> tidb_exprctx::context::ErrorLevel {

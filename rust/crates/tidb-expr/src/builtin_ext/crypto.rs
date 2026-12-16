@@ -809,7 +809,7 @@ mod tests {
     struct WarningContext(RefCell<Vec<(u16, String)>>);
 
     impl Columns for WarningContext {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 
@@ -826,7 +826,7 @@ mod tests {
     }
 
     impl Columns for PasswordContext {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 
