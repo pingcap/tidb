@@ -107,10 +107,8 @@ type BaseTaskExecutor struct {
 	Extension
 
 	currSubtaskID atomic.Int64
-	// Set before starting the balance monitor and cleared after it returns.
-	writerToken string
-	draining    atomic.Bool
-	drainCh     chan struct{}
+	draining      atomic.Bool
+	drainCh       chan struct{}
 
 	mu struct {
 		sync.RWMutex
@@ -177,11 +175,6 @@ func (e *BaseTaskExecutor) checkBalanceSubtask(ctx context.Context, subtaskCtxCa
 			dxfmetric.ExecuteEventCounter.WithLabelValues(fmt.Sprint(task.ID), dxfmetric.EventSubtaskSlow).Inc()
 		}
 
-		if e.writerToken != "" {
-			if err := storage.TouchImportWriter(ctx, e.taskTable, e.currSubtaskID.Load(), e.writerToken); err != nil {
-				e.sampleLogger.Warn("refresh import writer attempt", zap.Error(err))
-			}
-		}
 		subtasks, err := e.taskTable.GetSubtasksByExecIDAndStepAndStates(ctx, e.execID, task.ID, task.Step,
 			proto.SubtaskStateRunning)
 		if err != nil {
@@ -488,6 +481,23 @@ func (e *BaseTaskExecutor) cleanStepExecutor() {
 	e.mu.runtimeCancel = nil
 }
 
+// Keep the attempt live through cancellation drain and the SQL retry loop
+// after RunSubtask returns. The balance monitor stops before either can finish.
+func (e *BaseTaskExecutor) heartbeatImportWriter(ctx context.Context, id int64, token string) {
+	ticker := time.NewTicker(checkBalanceSubtaskInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := storage.TouchImportWriter(ctx, e.taskTable, id, token); err != nil {
+				e.sampleLogger.Warn("refresh import writer attempt", zap.Error(err))
+			}
+		}
+	}
+}
+
 func (e *BaseTaskExecutor) runSubtask(subtask *proto.Subtask) (resErr error) {
 	if storage.IsImportWriter(&subtask.SubtaskBase) {
 		if subtask.State != proto.SubtaskStatePending {
@@ -497,9 +507,12 @@ func (e *BaseTaskExecutor) runSubtask(subtask *proto.Subtask) (resErr error) {
 		if err != nil {
 			return err
 		}
-		e.writerToken = token
+		heartbeatCtx, stop := context.WithCancel(context.WithoutCancel(e.ctx))
+		var heartbeat util.WaitGroupWrapper
+		heartbeat.RunWithLog(func() { e.heartbeatImportWriter(heartbeatCtx, subtask.ID, token) })
 		defer func() {
-			e.writerToken = ""
+			stop()
+			heartbeat.Wait()
 			if err := storage.ReleaseImportWriter(e.ctx, e.taskTable, subtask.ID, token, goerrors.Is(resErr, storage.ErrIngestUnconfirmed)); err != nil {
 				e.logger.Error("acknowledge import writer exit", zap.Error(err))
 				resErr = err

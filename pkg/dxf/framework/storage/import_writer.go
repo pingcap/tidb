@@ -16,6 +16,7 @@ package storage
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -24,6 +25,7 @@ import (
 	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 )
 
@@ -38,6 +40,17 @@ func IsImportWriter(st *proto.SubtaskBase) bool {
 
 type writerSessions interface {
 	WithNewSession(func(sessionctx.Context) error) error
+}
+
+// Only retry operations qualified by the original attempt. Cancellation of the
+// step must still allow a committed claim to be reconciled or released.
+func retryWriterSession(ctx context.Context, mgr writerSessions, fn func(context.Context, sessionctx.Context) error) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	return util.RunWithRetryContext(ctx, 25, 100, func() (bool, error) {
+		err := mgr.WithNewSession(func(se sessionctx.Context) error { return fn(ctx, se) })
+		return true, err
+	})
 }
 
 // ClaimImportWriter reserves the otherwise unused WriteAndIngest checkpoint
@@ -57,6 +70,29 @@ func ClaimImportWriter(ctx context.Context, mgr writerSessions, st *proto.Subtas
 		}
 		return err
 	})
+	if err == nil || err == ErrSubtaskNotFound {
+		return token, err
+	}
+
+	// The claim may have committed before we lost its response. Only resume
+	// our own running attempt, and only while it is still assigned to us.
+	var claimed bool
+	lookupErr := retryWriterSession(ctx, mgr, func(ctx context.Context, se sessionctx.Context) error {
+		rows, err := sqlexec.ExecSQL(ctx, se.GetSQLExecutor(), `select 1 from mysql.tidb_background_subtask
+			where id = %? and exec_id = %? and state = %? and checkpoint = %?
+			and exists (select 1 from mysql.tidb_global_task where id = %? and state = %? and step = %?)`,
+			st.ID, st.ExecID, proto.SubtaskStateRunning, token, st.TaskID, proto.TaskStateRunning, proto.ImportStepWriteAndIngest)
+		claimed = len(rows) != 0
+		return err
+	})
+	if lookupErr == nil && claimed && ctx.Err() == nil {
+		return token, nil
+	}
+	// RunSubtask has never started. Undo just this reservation even if
+	// reversion or reassignment won the race with the lookup.
+	if releaseErr := ReleaseImportWriter(ctx, mgr, st.ID, token, false); releaseErr != nil {
+		return token, releaseErr
+	}
 	return token, err
 }
 
@@ -74,9 +110,7 @@ func TouchImportWriter(ctx context.Context, mgr writerSessions, id int64, token 
 // attempt leaves a pending row. Terminal results keep their state. If the
 // storage response was lost, retain the identity for explicit reconciliation.
 func ReleaseImportWriter(ctx context.Context, mgr writerSessions, id int64, token string, unconfirmed bool) error {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-	defer cancel()
-	return mgr.WithNewSession(func(se sessionctx.Context) error {
+	return retryWriterSession(ctx, mgr, func(ctx context.Context, se sessionctx.Context) error {
 		if unconfirmed {
 			_, err := sqlexec.ExecSQL(ctx, se.GetSQLExecutor(), `update mysql.tidb_background_subtask
 			    set checkpoint = %?, state_update_time = 0 where id = %? and checkpoint = %?`,
@@ -122,7 +156,7 @@ func CheckImportWriters(ctx context.Context, mgr writerSessions, task *proto.Tas
 		busy = len(rows) > 0
 		for _, row := range rows {
 			token := row.GetString(2)
-			if token == "{}" || row.GetInt64(3) != 0 {
+			if token == "{}" || strings.HasPrefix(token, "unconfirmed:") || row.GetInt64(3) != 0 {
 				unresolved = errors.Errorf("unconfirmed import writer for subtask %d, executor %s, attempt %s", row.GetInt64(0), row.GetString(1), token)
 				break
 			}

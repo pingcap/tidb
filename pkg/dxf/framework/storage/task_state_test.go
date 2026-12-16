@@ -611,6 +611,10 @@ func TestImportWriterAttempt(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, second, checkpoint)
 	require.NoError(t, storage.ReleaseImportWriter(ctx, mgr, rows[0].ID, second, true))
+	// A later metadata update cannot acknowledge a lost storage response.
+	_, err = mgr.ExecuteSQLWithNewSession(ctx,
+		"update mysql.tidb_background_subtask set state_update_time=unix_timestamp() where id=%?", rows[0].ID)
+	require.NoError(t, err)
 	busy, unresolved, err = storage.CheckImportWriters(ctx, mgr, task)
 	require.NoError(t, err)
 	require.True(t, busy)
