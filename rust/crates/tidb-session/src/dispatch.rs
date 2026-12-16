@@ -1138,17 +1138,32 @@ impl Session {
                 for warning in execution.take_planning_warnings() {
                     self.append_sql_warning(warning);
                 }
-                if let Some(slot) = &preprocessed {
-                    self.stage_cached_dml_preprocess(slot, statement, &parameters);
-                }
+                let staged = preprocessed
+                    .as_ref()
+                    .and_then(|slot| self.stage_cached_dml_preprocess(slot, statement, &parameters));
+                // Without SEM the funnel's steps before its walk change
+                // nothing, so it compiles the staged statement itself rather
+                // than a copy it would replace.
+                let compiled = match staged {
+                    Some((walked, scan)) if !tidb_sem_v2::is_enabled() => {
+                        self.statement_handles.cached_preprocess_scan = Some(scan);
+                        walked
+                    }
+                    Some(staged) => {
+                        self.statement_handles.cached_preprocess = Some(staged);
+                        statement.clone()
+                    }
+                    None => statement.clone(),
+                };
                 let output = self.execute_parsed_statement_with_dml_plan(
                     sql,
-                    statement.clone(),
+                    compiled,
                     Some(privilege_requests),
                     physical,
                 );
                 // Staged for this execution only, taken or not.
                 self.statement_handles.cached_preprocess = None;
+                self.statement_handles.cached_preprocess_scan = None;
                 let output = output?;
                 if let (StmtOutput::Affected(count), tidb_ast::Stmt::Dml(dml)) =
                     (&output, statement)
@@ -1195,13 +1210,13 @@ impl Session {
         slot: &tidb_planner_core_operator_physicalop::ExecMemo,
         statement: &Stmt,
         parameters: &[tidb_datatype::Datum],
-    ) {
+    ) -> Option<(Stmt, tidb_planner::preprocess::PreprocessorReturn)> {
         let generation = self.vars.generation();
         if let Some(kept) = slot.get::<CachedDmlPreprocess>() {
             if kept.generation == generation && kept.current_db == self.vars.current_db {
                 let mut walked = kept.walked.clone();
                 if tidb_planner::plan_cache::bind_prepared_statement_in_place(&mut walked, parameters).is_ok() {
-                    self.statement_handles.cached_preprocess = Some((
+                    return Some((
                         walked,
                         tidb_planner::preprocess::PreprocessorReturn {
                             table_names: kept.table_names.clone(),
@@ -1211,7 +1226,7 @@ impl Session {
                         },
                     ));
                 }
-                return;
+                return None;
             }
         }
         // The funnel's own steps before its walk, so the kept statement is
@@ -1220,7 +1235,7 @@ impl Session {
         let _ = tidb_planner::optimize::filter_sem_restricted_hints(&mut walked);
         let Ok(scan) = tidb_planner::preprocess::preprocess(&mut walked, &*self) else {
             // The funnel walks it again and reports the error.
-            return;
+            return None;
         };
         if scan.noop_warnings.is_empty() && scan.readonly_user_vars.is_empty() {
             let mut rebound = walked.clone();
@@ -1235,7 +1250,7 @@ impl Session {
                 }));
             }
         }
-        self.statement_handles.cached_preprocess = Some((walked, scan));
+        Some((walked, scan))
     }
 
     /// Records one cached point read's table on the transaction's metadata-
@@ -1803,12 +1818,19 @@ impl Session {
             .cached_preprocess
             .take()
             .or_else(|| self.take_precompiled_preprocess(&stmt));
-        let mut scan = match staged {
-            Some((walked, scan)) => {
+        let walked_scan = if staged.is_none() {
+            self.statement_handles.cached_preprocess_scan.take()
+        } else {
+            None
+        };
+        let mut scan = match (staged, walked_scan) {
+            // The statement handed in is already the walked one.
+            (None, Some(scan)) => scan,
+            (Some((walked, scan)), _) => {
                 stmt = walked;
                 scan
             }
-            None => tidb_planner::preprocess::preprocess(&mut stmt, &*self)
+            (None, None) => tidb_planner::preprocess::preprocess(&mut stmt, &*self)
                 .map_err(tidb_executor::driver::planner_error_to_driver)?,
         };
         drop(region);

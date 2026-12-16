@@ -4552,6 +4552,9 @@ pub(crate) struct StatementHandles {
     /// for the execution about to enter the compile funnel
     /// ([`Session::stage_cached_dml_preprocess`]); taken there or cleared.
     pub(crate) cached_preprocess: Option<(tidb_ast::Stmt, tidb_planner::preprocess::PreprocessorReturn)>,
+    /// The walk results of a staged statement the funnel is handed as its
+    /// statement itself (no copy to replace).
+    pub(crate) cached_preprocess_scan: Option<tidb_planner::preprocess::PreprocessorReturn>,
     /// The metadata-lock recorder of the last statement that locks, with its
     /// mode and the identities of what it records into.
     pub(crate) mdl_recorder:
@@ -4582,6 +4585,7 @@ impl Default for StatementHandles {
             session_handles: std::cell::RefCell::new(None),
             mdl_recorder: std::cell::RefCell::new(None),
             cached_preprocess: None,
+            cached_preprocess_scan: None,
             restricted_sql_issuer_refreshed: std::cell::Cell::new(None),
         }
     }
