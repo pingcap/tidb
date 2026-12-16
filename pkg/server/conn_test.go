@@ -36,6 +36,7 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/kvproto/pkg/metapb"
+	"github.com/pingcap/log"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/deploymode"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
@@ -82,6 +83,8 @@ import (
 	"github.com/tikv/client-go/v2/testutils"
 	"github.com/tikv/client-go/v2/tikvrpc"
 	tikvutil "github.com/tikv/client-go/v2/util"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func TestMatchIdentityWithVariantsStarter(t *testing.T) {
@@ -3352,10 +3355,15 @@ func TestAuthShaFastAuthAtConnectionLimit(t *testing.T) {
 
 	release, err := limited.increaseUserConnectionsCount()
 	require.NoError(t, err)
-	// The login is refused although the password sent after fastAuthFail is right.
+	core, logs := observer.New(zap.ErrorLevel)
+	restoreLog := log.ReplaceGlobals(zap.New(core), &log.ZapProperties{})
+	defer restoreLog()
+	// The login is refused although the password sent after fastAuthFail is right. The
+	// refusal is logged once, by the login and not by authSha.
 	answer, err = reply()
 	require.True(t, errors.ErrorEqual(err, servererr.ErrTooManyUserConnections), "%v", err)
 	require.EqualValues(t, fastAuthFail, answer)
+	require.Equal(t, 1, logs.FilterMessage("the maximum allowed connections exceeded").Len())
 
 	release()
 	answer, err = reply()

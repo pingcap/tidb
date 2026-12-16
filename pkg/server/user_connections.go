@@ -99,31 +99,36 @@ func (cc *clientConn) getUserConnectionCount(user *auth.UserIdentity) int {
 	return 0
 }
 
-// checkUserConnectionCount checks whether the count of connections exceeds the limits.
-func (cc *clientConn) checkUserConnectionCount(host string) error {
+// userConnectionLimitReached returns the account matched for the login and the connection
+// limit it has reached, or 0 if it can open another connection.
+func (cc *clientConn) userConnectionLimitReached(host string) (*auth.UserIdentity, uint32, error) {
 	authUser, err := cc.ctx.MatchIdentity(context.Background(), cc.user, host)
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
 
 	pm := privilege.GetPrivilegeManager(cc.ctx.Session)
 	userLimit, err := pm.GetUserResources(authUser.Username, authUser.Hostname)
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
 
 	limit := calculateConnectionLimit(vardef.MaxUserConnectionsValue.Load(), uint32(userLimit))
-	if limit == 0 {
-		return nil
+	if limit == 0 || cc.getUserConnectionCount(authUser) < int(limit) {
+		return authUser, 0, nil
 	}
+	return authUser, limit, nil
+}
 
-	conns := cc.getUserConnectionCount(authUser)
-	if conns >= int(limit) {
-		logutil.BgLogger().Error(("the maximum allowed connections exceeded"),
-			zap.String("user", authUser.LoginString()),
-			zap.Uint32("max-user-connections", limit),
-			zap.Error(servererr.ErrConCount))
-		return servererr.ErrTooManyUserConnections.GenWithStackByArgs(authUser.LoginString())
+// checkUserConnectionCount checks whether the count of connections exceeds the limits.
+func (cc *clientConn) checkUserConnectionCount(host string) error {
+	authUser, limit, err := cc.userConnectionLimitReached(host)
+	if err != nil || limit == 0 {
+		return err
 	}
-	return nil
+	logutil.BgLogger().Error(("the maximum allowed connections exceeded"),
+		zap.String("user", authUser.LoginString()),
+		zap.Uint32("max-user-connections", limit),
+		zap.Error(servererr.ErrConCount))
+	return servererr.ErrTooManyUserConnections.GenWithStackByArgs(authUser.LoginString())
 }
