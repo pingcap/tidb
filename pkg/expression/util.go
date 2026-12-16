@@ -39,6 +39,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/opcode"
 	"github.com/pingcap/tidb/pkg/parser/terror"
+	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/types"
 	driver "github.com/pingcap/tidb/pkg/types/parser_driver"
 	"github.com/pingcap/tidb/pkg/util/chunk"
@@ -2182,83 +2183,173 @@ func ExprHasSetVarOrSleep(expr Expression) bool {
 	return slices.ContainsFunc(scalaFunc.GetArgs(), ExprHasSetVarOrSleep)
 }
 
+// MaxCachedBinaryParams caps per-session slice reuse capacity for ExecBinaryParamWithCache
+// to bound per-connection idle memory while covering TPC-C batch statements (up to 135 params).
+const MaxCachedBinaryParams = 160
+
+type binaryParamBuf struct {
+	params   []Expression
+	consts   []Constant
+	fts      []types.FieldType
+	dirtyLen int
+}
+
+// ResetBinaryParamCache clears references retained by cached ExecBinaryParamWithCache slices.
+func ResetBinaryParamCache(sessVars *variable.SessionVars, n int) {
+	if sessVars == nil || n <= 0 {
+		return
+	}
+	buf, ok := sessVars.BinaryParamCache.(*binaryParamBuf)
+	if !ok || buf == nil {
+		return
+	}
+	clearLen := min(max(n, buf.dirtyLen), len(buf.consts))
+	if clearLen > 0 {
+		clear(buf.params[:clearLen])
+		clear(buf.consts[:clearLen])
+		clear(buf.fts[:clearLen])
+	}
+	buf.dirtyLen = 0
+}
+
+// ExecBinaryParamWithCache parses binary protocol parameters using session-cached buffers when safe.
+func ExecBinaryParamWithCache(sessVars *variable.SessionVars, binaryParams []param.BinaryParam) (params []Expression, usedCache bool, err error) {
+	n := len(binaryParams)
+	if n == 0 {
+		return []Expression{}, false, nil
+	}
+	typectx := types.DefaultStmtNoWarningContext
+	if sessVars != nil {
+		typectx = sessVars.StmtCtx.TypeCtx()
+	}
+	if sessVars == nil || n > MaxCachedBinaryParams {
+		params = make([]Expression, n)
+		consts := make([]Constant, n)
+		fts := make([]types.FieldType, n)
+		if err = execBinaryParamInto(typectx, binaryParams, params, consts, fts); err != nil {
+			return nil, false, err
+		}
+		return params, false, nil
+	}
+	buf, _ := sessVars.BinaryParamCache.(*binaryParamBuf)
+	if buf == nil {
+		buf = &binaryParamBuf{}
+		sessVars.BinaryParamCache = buf
+	}
+	if cap(buf.consts) < n {
+		newCap := max(n, 8)
+		if cap(buf.consts) > 0 {
+			newCap = max(n, cap(buf.consts)*2)
+		}
+		newCap = min(newCap, MaxCachedBinaryParams)
+		buf.params = make([]Expression, newCap)
+		buf.consts = make([]Constant, newCap)
+		buf.fts = make([]types.FieldType, newCap)
+		buf.dirtyLen = 0
+	} else if buf.dirtyLen > 0 {
+		clearLen := min(buf.dirtyLen, len(buf.consts))
+		clear(buf.params[:clearLen])
+		clear(buf.consts[:clearLen])
+		clear(buf.fts[:clearLen])
+		buf.dirtyLen = 0
+	}
+	params = buf.params[:n]
+	consts := buf.consts[:n]
+	fts := buf.fts[:n]
+	if err = execBinaryParamInto(typectx, binaryParams, params, consts, fts); err != nil {
+		clear(params)
+		clear(consts)
+		clear(fts)
+		buf.dirtyLen = 0
+		return nil, false, err
+	}
+	buf.dirtyLen = n
+	return params, true, nil
+}
+
 // ExecBinaryParam parse execute binary param arguments to datum slice.
 func ExecBinaryParam(typectx types.Context, binaryParams []param.BinaryParam) (params []Expression, err error) {
-	var (
-		tmp any
-	)
+	n := len(binaryParams)
+	params = make([]Expression, n)
+	if n == 0 {
+		return params, nil
+	}
+	consts := make([]Constant, n)
+	fts := make([]types.FieldType, n)
+	if err = execBinaryParamInto(typectx, binaryParams, params, consts, fts); err != nil {
+		return nil, err
+	}
+	return params, nil
+}
 
-	params = make([]Expression, len(binaryParams))
-	args := make([]types.Datum, len(binaryParams))
-	for i := range args {
+func execBinaryParamInto(typectx types.Context, binaryParams []param.BinaryParam, params []Expression, consts []Constant, fts []types.FieldType) (err error) {
+	for i := range binaryParams {
 		tp := binaryParams[i].Tp
 		isUnsigned := binaryParams[i].IsUnsigned
 
 		switch tp {
 		case mysql.TypeNull:
-			var nilDatum types.Datum
-			nilDatum.SetNull()
-			args[i] = nilDatum
+			consts[i].Value.SetNull()
 			continue
 
 		case mysql.TypeTiny:
 			if isUnsigned {
-				args[i] = types.NewUintDatum(uint64(binaryParams[i].Val[0]))
+				consts[i].Value = types.NewUintDatum(uint64(binaryParams[i].Val[0]))
 			} else {
-				args[i] = types.NewIntDatum(int64(int8(binaryParams[i].Val[0])))
+				consts[i].Value = types.NewIntDatum(int64(int8(binaryParams[i].Val[0])))
 			}
 			continue
 
 		case mysql.TypeShort, mysql.TypeYear:
 			valU16 := binary.LittleEndian.Uint16(binaryParams[i].Val)
 			if isUnsigned {
-				args[i] = types.NewUintDatum(uint64(valU16))
+				consts[i].Value = types.NewUintDatum(uint64(valU16))
 			} else {
-				args[i] = types.NewIntDatum(int64(int16(valU16)))
+				consts[i].Value = types.NewIntDatum(int64(int16(valU16)))
 			}
 			continue
 
 		case mysql.TypeInt24, mysql.TypeLong:
 			valU32 := binary.LittleEndian.Uint32(binaryParams[i].Val)
 			if isUnsigned {
-				args[i] = types.NewUintDatum(uint64(valU32))
+				consts[i].Value = types.NewUintDatum(uint64(valU32))
 			} else {
-				args[i] = types.NewIntDatum(int64(int32(valU32)))
+				consts[i].Value = types.NewIntDatum(int64(int32(valU32)))
 			}
 			continue
 
 		case mysql.TypeLonglong:
 			valU64 := binary.LittleEndian.Uint64(binaryParams[i].Val)
 			if isUnsigned {
-				args[i] = types.NewUintDatum(valU64)
+				consts[i].Value = types.NewUintDatum(valU64)
 			} else {
-				args[i] = types.NewIntDatum(int64(valU64))
+				consts[i].Value = types.NewIntDatum(int64(valU64))
 			}
 			continue
 
 		case mysql.TypeFloat:
-			args[i] = types.NewFloat32Datum(math.Float32frombits(binary.LittleEndian.Uint32(binaryParams[i].Val)))
+			consts[i].Value = types.NewFloat32Datum(math.Float32frombits(binary.LittleEndian.Uint32(binaryParams[i].Val)))
 			continue
 
 		case mysql.TypeDouble:
-			args[i] = types.NewFloat64Datum(math.Float64frombits(binary.LittleEndian.Uint64(binaryParams[i].Val)))
+			consts[i].Value = types.NewFloat64Datum(math.Float64frombits(binary.LittleEndian.Uint64(binaryParams[i].Val)))
 			continue
 
 		case mysql.TypeDate, mysql.TypeTimestamp, mysql.TypeDatetime:
+			var timeStr string
 			switch len(binaryParams[i].Val) {
 			case 0:
-				tmp = types.ZeroDatetimeStr
+				timeStr = types.ZeroDatetimeStr
 			case 4:
-				_, tmp = binaryDate(0, binaryParams[i].Val)
+				_, timeStr = binaryDate(0, binaryParams[i].Val)
 			case 7:
-				_, tmp = binaryDateTime(0, binaryParams[i].Val)
+				_, timeStr = binaryDateTime(0, binaryParams[i].Val)
 			case 11:
-				_, tmp = binaryTimestamp(0, binaryParams[i].Val)
+				_, timeStr = binaryTimestamp(0, binaryParams[i].Val)
 			case 13:
-				_, tmp = binaryTimestampWithTZ(0, binaryParams[i].Val)
+				_, timeStr = binaryTimestampWithTZ(0, binaryParams[i].Val)
 			default:
-				err = mysql.ErrMalformPacket
-				return
+				return mysql.ErrMalformPacket
 			}
 			// TODO: generate the time datum directly
 			var parseTime func(types.Context, string) (types.Time, error)
@@ -2272,87 +2363,83 @@ func ExecBinaryParam(typectx types.Context, binaryParams []param.BinaryParam) (p
 				// TypeTimestamp, the return type should also be `Datetime`.
 				parseTime = types.ParseDatetime
 			}
-			var time types.Time
-			time, err = parseTime(typectx, tmp.(string))
+			var tm types.Time
+			tm, err = parseTime(typectx, timeStr)
 			err = typectx.HandleTruncate(err)
 			if err != nil {
-				return
+				return err
 			}
-			args[i] = types.NewDatum(time)
+			consts[i].Value = types.NewTimeDatum(tm)
 			continue
 
 		case mysql.TypeDuration:
+			var durStr string
 			fsp := 0
 			switch len(binaryParams[i].Val) {
 			case 0:
-				tmp = "0"
+				durStr = "0"
 			case 8:
 				isNegative := binaryParams[i].Val[0]
 				if isNegative > 1 {
-					err = mysql.ErrMalformPacket
-					return
+					return mysql.ErrMalformPacket
 				}
-				_, tmp = binaryDuration(1, binaryParams[i].Val, isNegative)
+				_, durStr = binaryDuration(1, binaryParams[i].Val, isNegative)
 			case 12:
 				isNegative := binaryParams[i].Val[0]
 				if isNegative > 1 {
-					err = mysql.ErrMalformPacket
-					return
+					return mysql.ErrMalformPacket
 				}
-				_, tmp = binaryDurationWithMS(1, binaryParams[i].Val, isNegative)
+				_, durStr = binaryDurationWithMS(1, binaryParams[i].Val, isNegative)
 				fsp = types.MaxFsp
 			default:
-				err = mysql.ErrMalformPacket
-				return
+				return mysql.ErrMalformPacket
 			}
 			// TODO: generate the duration datum directly
 			var dur types.Duration
-			dur, _, err = types.ParseDuration(typectx, tmp.(string), fsp)
+			dur, _, err = types.ParseDuration(typectx, durStr, fsp)
 			err = typectx.HandleTruncate(err)
 			if err != nil {
-				return
+				return err
 			}
-			args[i] = types.NewDatum(dur)
+			consts[i].Value = types.NewDurationDatum(dur)
 			continue
 		case mysql.TypeNewDecimal:
 			if binaryParams[i].IsNull {
-				args[i] = types.NewDecimalDatum(nil)
+				consts[i].Value = types.NewDecimalDatum(nil)
 			} else {
 				var dec types.MyDecimal
 				if err := typectx.HandleTruncate(dec.FromString(binaryParams[i].Val)); err != nil && err != types.ErrTruncated {
-					return nil, err
+					return err
 				}
-				args[i] = types.NewDecimalDatum(&dec)
+				consts[i].Value = types.NewDecimalDatum(&dec)
 			}
 			continue
 		case mysql.TypeBlob, mysql.TypeTinyBlob, mysql.TypeMediumBlob, mysql.TypeLongBlob:
 			if binaryParams[i].IsNull {
-				args[i] = types.NewBytesDatum(nil)
+				consts[i].Value = types.NewBytesDatum(nil)
 			} else {
-				args[i] = types.NewBytesDatum(binaryParams[i].Val)
+				consts[i].Value = types.NewBytesDatum(binaryParams[i].Val)
 			}
 			continue
 		case mysql.TypeUnspecified, mysql.TypeVarchar, mysql.TypeVarString, mysql.TypeString,
 			mysql.TypeEnum, mysql.TypeSet, mysql.TypeGeometry, mysql.TypeBit:
 			if !binaryParams[i].IsNull {
-				tmp = string(hack.String(binaryParams[i].Val))
+				consts[i].Value = types.NewStringDatum(string(hack.String(binaryParams[i].Val)))
 			} else {
-				tmp = nil
+				consts[i].Value.SetNull()
 			}
-			args[i] = types.NewDatum(tmp)
 			continue
 		default:
-			err = param.ErrUnknownFieldType.GenWithStack("stmt unknown field type %d", tp)
-			return
+			return param.ErrUnknownFieldType.GenWithStack("stmt unknown field type %d", tp)
 		}
 	}
 
 	for i := range params {
-		ft := new(types.FieldType)
-		types.InferParamTypeFromUnderlyingValue(args[i].GetValue(), ft)
-		params[i] = &Constant{Value: args[i], RetType: ft}
+		types.InferParamTypeFromScalarDatum(&consts[i].Value, &fts[i])
+		consts[i].RetType = &fts[i]
+		params[i] = &consts[i]
 	}
-	return
+	return nil
 }
 
 func binaryDate(pos int, paramValues []byte) (int, string) {

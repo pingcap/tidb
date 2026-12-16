@@ -166,11 +166,27 @@ func newClientConn(s *Server) *clientConn {
 	return cc
 }
 
+type queryMetricCache struct {
+	valid          bool
+	commandSQLType string
+	sqlType        string
+	dbName         string
+	rgName         string
+	cmdDurObs      prometheus.Observer
+	rpcObs         prometheus.Observer
+	procKeyObs     prometheus.Observer
+}
+
+//go:linkname runtimeNanotime runtime.nanotime
+func runtimeNanotime() int64
+
 // clientConn represents a connection between server and client, it maintains connection specific state,
 // handles client query.
 type clientConn struct {
 	pkt          *packetio.PacketIO      // a helper to read and write data in packet format.
 	bufReadConn  *util2.BufferedReadConn // a buffered-read net.Conn or buffered-read tls.Conn.
+	isAliveFn    func() bool             // cached method value for SQLKiller.IsConnectionAlive.
+	metricCache  queryMetricCache
 	tlsConn      *tls.Conn               // TLS connection, nil if not TLS.
 	tlsConnState *tls.ConnectionState    // forwarded TLS state from gateway when starter mode is enabled.
 	server       *Server                 // a reference of server instance.
@@ -1107,10 +1123,19 @@ func (cc *clientConn) skipInitConnect() bool {
 
 // initResultEncoder initialize the result encoder for current connection.
 func (cc *clientConn) initResultEncoder(ctx context.Context) {
-	chs, err := cc.ctx.GetSessionVars().GetSessionOrGlobalSystemVar(context.Background(), vardef.CharacterSetResults)
-	if err != nil {
-		chs = ""
-		logutil.Logger(ctx).Warn("get character_set_results system variable failed", zap.Error(err))
+	sessVars := cc.ctx.GetSessionVars()
+	chs, ok := sessVars.GetSystemVar(vardef.CharacterSetResults)
+	if !ok {
+		var err error
+		chs, err = sessVars.GetSessionOrGlobalSystemVar(context.Background(), vardef.CharacterSetResults)
+		if err != nil {
+			chs = ""
+			logutil.Logger(ctx).Warn("get character_set_results system variable failed", zap.Error(err))
+		}
+	}
+	if cc.rsEncoder != nil && cc.rsEncoder.CharsetName() == chs {
+		cc.rsEncoder.PrepareReuse()
+		return
 	}
 	cc.rsEncoder = textrow.NewResultEncoder(chs)
 }
@@ -1458,15 +1483,62 @@ func (cc *clientConn) addQueryMetrics(cmd byte, startTime time.Time, err error) 
 	}
 	execDetails := vars.StmtCtx.GetExecDetails()
 
-	for _, dbName := range metricsutil.GetDBNames(vars) {
+	dbNames := metricsutil.GetDBNames(vars)
+	if len(dbNames) == 1 {
+		dbName := dbNames[0]
+		rgName := vars.StmtCtx.ResourceGroupName
+		if !cc.metricCache.valid ||
+			cc.metricCache.commandSQLType != commandSQLType ||
+			cc.metricCache.sqlType != sqlType ||
+			cc.metricCache.dbName != dbName ||
+			cc.metricCache.rgName != rgName {
+			cc.metricCache = queryMetricCache{
+				valid:          true,
+				commandSQLType: commandSQLType,
+				sqlType:        sqlType,
+				dbName:         dbName,
+				rgName:         rgName,
+				cmdDurObs:      metrics.CommandDurationHistogram.WithLabelValues(commandSQLType, dbName, rgName),
+				rpcObs:         metrics.QueryRPCHistogram.WithLabelValues(sqlType, dbName),
+				procKeyObs:     metrics.QueryProcessedKeyHistogram.WithLabelValues(sqlType, dbName),
+			}
+		}
+		cc.metricCache.cmdDurObs.Observe(cost.Seconds())
+		cc.metricCache.rpcObs.Observe(float64(execDetails.RequestCount))
+		if execDetails.ScanDetail != nil {
+			cc.metricCache.procKeyObs.Observe(float64(execDetails.ScanDetail.ProcessedKeys))
+			if execDetails.ScanDetail.IaCacheHitCount > 0 {
+				metrics.IACacheHitCount.WithLabelValues(sqlType, dbName).Add(float64(execDetails.ScanDetail.IaCacheHitCount))
+			}
+			iaStats := execdetails.GetIARemoteReadSegmentStats(execDetails.ScanDetail)
+			if iaStats.Count > 0 {
+				metrics.IARemoteReadSegmentCount.WithLabelValues(sqlType, dbName).Add(float64(iaStats.Count))
+			}
+			if iaStats.Bytes > 0 {
+				metrics.IARemoteReadSegmentSize.WithLabelValues(sqlType, dbName).Add(float64(iaStats.Bytes))
+			}
+			if iaStats.WaitTime > 0 {
+				metrics.IARemoteReadSegmentWaitDuration.WithLabelValues(sqlType, dbName).Observe(iaStats.WaitTime.Seconds())
+			}
+		}
+		return
+	}
+
+	for _, dbName := range dbNames {
 		metrics.CommandDurationHistogram.WithLabelValues(commandSQLType, dbName, vars.StmtCtx.ResourceGroupName).Observe(cost.Seconds())
 		metrics.QueryRPCHistogram.WithLabelValues(sqlType, dbName).Observe(float64(execDetails.RequestCount))
 		if execDetails.ScanDetail != nil {
 			metrics.QueryProcessedKeyHistogram.WithLabelValues(sqlType, dbName).Observe(float64(execDetails.ScanDetail.ProcessedKeys))
-			metrics.IACacheHitCount.WithLabelValues(sqlType, dbName).Add(float64(execDetails.ScanDetail.IaCacheHitCount))
+			if execDetails.ScanDetail.IaCacheHitCount > 0 {
+				metrics.IACacheHitCount.WithLabelValues(sqlType, dbName).Add(float64(execDetails.ScanDetail.IaCacheHitCount))
+			}
 			iaStats := execdetails.GetIARemoteReadSegmentStats(execDetails.ScanDetail)
-			metrics.IARemoteReadSegmentCount.WithLabelValues(sqlType, dbName).Add(float64(iaStats.Count))
-			metrics.IARemoteReadSegmentSize.WithLabelValues(sqlType, dbName).Add(float64(iaStats.Bytes))
+			if iaStats.Count > 0 {
+				metrics.IARemoteReadSegmentCount.WithLabelValues(sqlType, dbName).Add(float64(iaStats.Count))
+			}
+			if iaStats.Bytes > 0 {
+				metrics.IARemoteReadSegmentSize.WithLabelValues(sqlType, dbName).Add(float64(iaStats.Bytes))
+			}
 			if iaStats.WaitTime > 0 {
 				metrics.IARemoteReadSegmentWaitDuration.WithLabelValues(sqlType, dbName).Observe(iaStats.WaitTime.Seconds())
 			}
@@ -1710,17 +1782,17 @@ func stmtExecDetailsFromContext(ctx context.Context) *execdetails.StmtExecDetail
 	return stmtDetailRaw.(*execdetails.StmtExecDetails)
 }
 
-func beginWriteSQLRespDuration(stmtDetail *execdetails.StmtExecDetails) time.Time {
+func beginWriteSQLRespDuration(stmtDetail *execdetails.StmtExecDetails) int64 {
 	if stmtDetail == nil {
-		return time.Time{}
+		return 0
 	}
-	return time.Now()
+	return runtimeNanotime()
 }
 
-func finishWriteSQLRespDuration(stmtDetail *execdetails.StmtExecDetails, startTime *time.Time) {
-	if stmtDetail != nil && !startTime.IsZero() {
-		stmtDetail.WriteSQLRespDuration += time.Since(*startTime)
-		*startTime = time.Time{}
+func finishWriteSQLRespDuration(stmtDetail *execdetails.StmtExecDetails, startNano *int64) {
+	if stmtDetail != nil && *startNano != 0 {
+		stmtDetail.WriteSQLRespDuration += time.Duration(runtimeNanotime() - *startNano)
+		*startNano = 0
 	}
 }
 
@@ -2137,8 +2209,8 @@ func (cc *clientConn) prefetchPointPlanKeys(ctx context.Context, stmts []ast.Stm
 	}
 	// Multi-statement prefetch runs before handleStmt and can wait on pessimistic
 	// locks, so it needs its own connection-liveness probe.
-	clearConnectionAlive := cc.setSQLKillerConnectionAlive()
-	defer clearConnectionAlive()
+	aliveFn := cc.installConnectionAlive()
+	defer cc.clearConnectionAlive(aliveFn)
 	snapshot := txn.GetSnapshot()
 	setResourceGroupTaggerForMultiStmtPrefetch(snapshot, sqls)
 	idxVals, err1 := snapshot.BatchGet(ctx, idxKeys)
@@ -2183,19 +2255,32 @@ func setResourceGroupTaggerForMultiStmtPrefetch(snapshot kv.Snapshot, sqls strin
 	}
 }
 
+func (cc *clientConn) installConnectionAlive() *func() bool {
+	sessVars := cc.ctx.GetSessionVars()
+	if cc.isAliveFn == nil {
+		cc.isAliveFn = cc.isConnectionAlive
+	}
+	fn := &cc.isAliveFn
+	sessVars.SQLKiller.IsConnectionAlive.Store(fn)
+	return fn
+}
+
+func (cc *clientConn) clearConnectionAlive(fn *func() bool) {
+	if fn != nil {
+		cc.ctx.GetSessionVars().SQLKiller.IsConnectionAlive.CompareAndSwap(fn, nil)
+	}
+}
+
 // setSQLKillerConnectionAlive installs a connection-liveness probe on the
 // session SQLKiller for execution checkpoints such as HandleSignal and the
 // slow pre-commit backstop. The probe reads the connection reader's atomic
 // liveness state; it does not start a separate monitor for each statement.
 func (cc *clientConn) setSQLKillerConnectionAlive() func() {
-	sessVars := cc.ctx.GetSessionVars()
-	isAlive := cc.isConnectionAlive
-	sessVars.SQLKiller.IsConnectionAlive.Store(&isAlive)
-
+	fn := cc.installConnectionAlive()
 	var clearOnce sync.Once
 	return func() {
 		clearOnce.Do(func() {
-			sessVars.SQLKiller.IsConnectionAlive.CompareAndSwap(&isAlive, nil)
+			cc.clearConnectionAlive(fn)
 		})
 	}
 }
@@ -2286,14 +2371,14 @@ func (cc *clientConn) handleStmt(
 		}
 	}
 
-	clearConnectionAlive := func() {}
+	var aliveFn *func() bool
 	if shouldInstallConnectionAlive(stmt, cc.ctx.GetSessionVars()) {
-		clearConnectionAlive = cc.setSQLKillerConnectionAlive()
-		defer clearConnectionAlive()
+		aliveFn = cc.installConnectionAlive()
+		defer cc.clearConnectionAlive(aliveFn)
 	}
 	rs, err := cc.ctx.ExecuteStmt(ctx, stmt)
 	if rs == nil || err != nil {
-		clearConnectionAlive()
+		cc.clearConnectionAlive(aliveFn)
 	}
 	reg.End()
 	// - If rs is not nil, the statement tracker detachment from session tracker
@@ -2496,7 +2581,7 @@ func (cc *clientConn) handleFieldList(ctx context.Context, sql string) (err erro
 	}
 	data := cc.alloc.AllocWithLen(4, 1024)
 	cc.initResultEncoder(ctx)
-	defer cc.rsEncoder.Clean()
+	defer cc.rsEncoder.CleanForReuse()
 	for _, column := range columns {
 		data = data[0:4]
 		data = column.DumpWithDefault(data, cc.rsEncoder)
@@ -2536,7 +2621,7 @@ func (cc *clientConn) writeResultSet(ctx context.Context, rs resultset.ResultSet
 		logutil.Logger(ctx).Error("write query result panic", zap.Stringer("lastSQL", getLastStmtInConn{cc}), zap.Stack("stack"), zap.Any("recover", r))
 	}()
 	cc.initResultEncoder(ctx)
-	defer cc.rsEncoder.Clean()
+	defer cc.rsEncoder.CleanForReuse()
 	if mysql.HasCursorExistsFlag(serverStatus) {
 		crs, ok := rs.(resultset.CursorResultSet)
 		if !ok {
@@ -2582,7 +2667,7 @@ func (cc *clientConn) writeChunks(ctx context.Context, rs resultset.ResultSet, b
 	var columns []*column.Info
 	firstNext := true
 	validNextCount := 0
-	var start time.Time
+	var start int64
 	stmtDetail := stmtExecDetailsFromContext(ctx)
 	defer func() {
 		finishWriteSQLRespDuration(stmtDetail, &start)
@@ -2671,7 +2756,7 @@ func (cc *clientConn) writeChunksWithFetchSize(ctx context.Context, rs resultset
 	var (
 		stmtDetail *execdetails.StmtExecDetails
 		err        error
-		start      time.Time
+		start      int64
 	)
 	data := cc.alloc.AllocWithLen(4, 1024)
 	stmtDetail = stmtExecDetailsFromContext(ctx)

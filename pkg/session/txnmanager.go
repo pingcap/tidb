@@ -18,7 +18,9 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"testing"
 	"time"
+	_ "unsafe"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
@@ -30,11 +32,15 @@ import (
 	"github.com/pingcap/tidb/pkg/sessiontxn"
 	"github.com/pingcap/tidb/pkg/sessiontxn/isolation"
 	"github.com/pingcap/tidb/pkg/sessiontxn/staleread"
+	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/traceevent"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
+
+//go:linkname runtimeNanotime runtime.nanotime
+func runtimeNanotime() int64
 
 func init() {
 	sessiontxn.GetTxnManager = getTxnManager
@@ -63,8 +69,9 @@ type txnManager struct {
 	// used for slow transaction logs
 	events           []event
 	deferredSQLBytes int
-	lastInstant      time.Time
-	enterTxnInstant  time.Time
+	lastInstantNano  int64
+	enterTxnNano     int64
+	trackingEvents   bool
 }
 
 // maxDeferredSQLBytes limits the raw SQL retained for deferred redaction per transaction.
@@ -194,18 +201,25 @@ func (m *txnManager) EnterNewTxn(ctx context.Context, r *sessiontxn.EnterNewTxnR
 		traceevent.TraceEvent(ctx, traceevent.TxnLifecycle, "txn.enter", fields...)
 	}
 
-	m.resetEvents()
-	m.recordEvent("enter txn")
+	m.trackingEvents = intest.InTest || testing.Testing() || m.sctx.GetSessionVars().SlowTxnThreshold > 0 || traceevent.IsEnabled(traceevent.TxnLifecycle)
+	if m.trackingEvents {
+		m.resetEvents()
+		m.recordEvent("enter txn")
+	}
 	return nil
 }
 
 func (m *txnManager) OnTxnEnd() {
 	m.ctxProvider = nil
 	m.stmtNode = nil
+	if !m.trackingEvents {
+		return
+	}
 
-	m.events = append(m.events, event{event: "txn end", duration: time.Since(m.lastInstant)})
+	now := runtimeNanotime()
+	m.events = append(m.events, event{event: "txn end", duration: time.Duration(now - m.lastInstantNano)})
 
-	duration := time.Since(m.enterTxnInstant)
+	duration := time.Duration(now - m.enterTxnNano)
 	threshold := m.sctx.GetSessionVars().SlowTxnThreshold
 	slow := threshold > 0 && uint64(duration.Milliseconds()) >= threshold
 
@@ -233,7 +247,8 @@ func (m *txnManager) OnTxnEnd() {
 	m.events = m.events[:0]
 	m.deferredSQLBytes = 0
 
-	m.lastInstant = time.Now()
+	m.lastInstantNano = now
+	m.trackingEvents = false
 }
 
 func (m *txnManager) GetCurrentStmt() ast.StmtNode {
@@ -248,23 +263,25 @@ func (m *txnManager) OnStmtStart(ctx context.Context, node ast.StmtNode) error {
 		return errors.New("context provider not set")
 	}
 
-	var sql string
-	if node != nil {
-		sql = node.OriginalText()
-	}
-	stmtEvent := m.recordEvent(sql)
-	if node != nil {
-		mode := m.sctx.GetSessionVars().EnableRedactLog
-		if mode != "" && mode != errors.RedactLogDisable {
-			if len(sql) > maxDeferredSQLBytes-m.deferredSQLBytes {
-				// Normalize eagerly once the budget cannot fit this statement. Leave
-				// redactMode empty so MARKER output is not normalized again at logging.
-				stmtEvent.event = parser.Normalize(sql, mode)
-			} else {
-				// AST text can share storage with a much larger multi-statement input.
-				stmtEvent.event = strings.Clone(sql)
-				stmtEvent.redactMode = mode
-				m.deferredSQLBytes += len(sql)
+	if m.trackingEvents {
+		var sql string
+		if node != nil {
+			sql = node.OriginalText()
+		}
+		stmtEvent := m.recordEvent(sql)
+		if node != nil {
+			mode := m.sctx.GetSessionVars().EnableRedactLog
+			if mode != "" && mode != errors.RedactLogDisable {
+				if len(sql) > maxDeferredSQLBytes-m.deferredSQLBytes {
+					// Normalize eagerly once the budget cannot fit this statement. Leave
+					// redactMode empty so MARKER output is not normalized again at logging.
+					stmtEvent.event = parser.Normalize(sql, mode)
+				} else {
+					// AST text can share storage with a much larger multi-statement input.
+					stmtEvent.event = strings.Clone(sql)
+					stmtEvent.redactMode = mode
+					m.deferredSQLBytes += len(sql)
+				}
 			}
 		}
 	}
@@ -273,7 +290,9 @@ func (m *txnManager) OnStmtStart(ctx context.Context, node ast.StmtNode) error {
 
 // OnStmtEnd implements the TxnManager interface
 func (m *txnManager) OnStmtEnd() {
-	m.recordEvent("stmt end")
+	if m.trackingEvents {
+		m.recordEvent("stmt end")
+	}
 }
 
 // OnPessimisticStmtStart is the hook that should be called when starts handling a pessimistic DML or
@@ -323,7 +342,9 @@ func (m *txnManager) OnStmtCommit(ctx context.Context) error {
 	if m.ctxProvider == nil {
 		return errors.New("context provider not set")
 	}
-	m.recordEvent("stmt commit")
+	if m.trackingEvents {
+		m.recordEvent("stmt commit")
+	}
 	return m.ctxProvider.OnStmtCommit(ctx)
 }
 
@@ -331,8 +352,13 @@ func (m *txnManager) recordEvent(eventName string) *event {
 	if m.events == nil {
 		m.resetEvents()
 	}
-	m.events = append(m.events, event{event: eventName, duration: time.Since(m.lastInstant)})
-	m.lastInstant = time.Now()
+	now := runtimeNanotime()
+	var gap time.Duration
+	if m.lastInstantNano != 0 {
+		gap = time.Duration(now - m.lastInstantNano)
+	}
+	m.events = append(m.events, event{event: eventName, duration: gap})
+	m.lastInstantNano = now
 	return &m.events[len(m.events)-1]
 }
 
@@ -344,7 +370,7 @@ func (m *txnManager) resetEvents() {
 		m.events = m.events[:0]
 	}
 	m.deferredSQLBytes = 0
-	m.enterTxnInstant = time.Now()
+	m.enterTxnNano = runtimeNanotime()
 }
 
 // OnStmtRollback is the hook that should be called when a statement fails to execute.
@@ -352,7 +378,9 @@ func (m *txnManager) OnStmtRollback(ctx context.Context, isForPessimisticRetry b
 	if m.ctxProvider == nil {
 		return errors.New("context provider not set")
 	}
-	m.recordEvent("stmt rollback")
+	if m.trackingEvents {
+		m.recordEvent("stmt rollback")
+	}
 	return m.ctxProvider.OnStmtRollback(ctx, isForPessimisticRetry)
 }
 

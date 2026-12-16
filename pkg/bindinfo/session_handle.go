@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pingcap/tidb/pkg/parser"
@@ -52,8 +53,9 @@ type SessionBindingHandle interface {
 
 // sessionBindingHandle is used to handle all session sql bind operations.
 type sessionBindingHandle struct {
-	mu       sync.RWMutex
-	bindings map[string]*Binding // sqlDigest --> Binding
+	mu           sync.RWMutex
+	bindings     map[string]*Binding // sqlDigest --> Binding
+	bindingCount atomic.Int32
 }
 
 // NewSessionBindingHandle creates a new SessionBindingHandle.
@@ -84,6 +86,7 @@ func (h *sessionBindingHandle) CreateSessionBinding(sctx sessionctx.Context, bin
 		// update the BindMeta to the cache.
 		h.bindings[parser.DigestNormalized(binding.OriginalSQL).String()] = binding
 	}
+	h.bindingCount.Store(int32(len(h.bindings)))
 	return nil
 }
 
@@ -94,11 +97,15 @@ func (h *sessionBindingHandle) DropSessionBinding(sqlDigests []string) error {
 	for _, sqlDigest := range sqlDigests {
 		delete(h.bindings, sqlDigest)
 	}
+	h.bindingCount.Store(int32(len(h.bindings)))
 	return nil
 }
 
 // MatchSessionBinding returns the matched binding for this statement.
 func (h *sessionBindingHandle) MatchSessionBinding(sctx sessionctx.Context, noDBDigest string, tableNames []*ast.TableName) (matchedBinding *Binding, isMatched bool) {
+	if h.bindingCount.Load() == 0 {
+		return
+	}
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	// session bindings in most cases is only used for test, so there should be many session bindings, so match
@@ -176,6 +183,7 @@ func (h *sessionBindingHandle) DecodeSessionStates(_ context.Context, sctx sessi
 		}
 		h.bindings[parser.DigestNormalized(record.OriginalSQL).String()] = record
 	}
+	h.bindingCount.Store(int32(len(h.bindings)))
 	return nil
 }
 

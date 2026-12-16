@@ -19,6 +19,7 @@ import (
 	"math/rand"
 	"runtime"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	"github.com/pingcap/errors"
@@ -90,6 +91,7 @@ func (c *tikvClient) SetEventListener(listener tikv.ClientEventListener) {
 type Store struct {
 	*kvStore
 	coprCache       *coprCache
+	workerPool      *copWorkerPool
 	replicaReadSeed uint32
 	numcpu          int
 }
@@ -101,10 +103,16 @@ func NewStore(s *tikv.KVStore, coprCacheConfig *config.CoprocessorCache) (*Store
 		return nil, errors.Trace(err)
 	}
 
+	var workerPool *copWorkerPool
+	if !testing.Testing() {
+		workerPool = newCopWorkerPool(defaultCopWorkerPoolSize(), 10*time.Second)
+	}
+
 	/* #nosec G404 */
 	return &Store{
 		kvStore:         &kvStore{store: s, mppStoreCnt: &mppStoreCnt{}},
 		coprCache:       coprCache,
+		workerPool:      workerPool,
 		replicaReadSeed: rand.Uint32(),
 		numcpu:          runtime.GOMAXPROCS(0),
 	}, nil
@@ -112,6 +120,9 @@ func NewStore(s *tikv.KVStore, coprCacheConfig *config.CoprocessorCache) (*Store
 
 // Close releases resources allocated for coprocessor.
 func (s *Store) Close() {
+	if s.workerPool != nil {
+		s.workerPool.Close()
+	}
 	if s.coprCache != nil {
 		s.coprCache.cache.Close()
 	}

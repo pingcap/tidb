@@ -76,9 +76,10 @@ var (
 // The actions that could be triggered are: SpillDiskAction, SortAndSpillDiskAction, rateLimitAction,
 // PanicOnExceed, globalPanicOnExceed, LogOnExceed.
 type Tracker struct {
-	parent               atomic.Pointer[Tracker]
-	MemArbitrator        *memArbitrator
-	Killer               *sqlkiller.SQLKiller
+	parent                atomic.Pointer[Tracker]
+	MemArbitrator         *memArbitrator
+	reusableMemArbitrator *memArbitrator
+	Killer                *sqlkiller.SQLKiller
 	bytesLimit           atomic.Pointer[bytesLimits]
 	actionMuForHardLimit actionMu
 	actionMuForSoftLimit actionMu
@@ -722,6 +723,21 @@ func (t *Tracker) SearchTrackerWithoutLock(label int) *Tracker {
 	return nil
 }
 
+// SearchTracker searches the specific tracker under this tracker with mutex protection.
+func (t *Tracker) SearchTracker(label int) *Tracker {
+	if t.label == label {
+		return t
+	}
+	t.mu.Lock()
+	children := t.mu.children[label]
+	var child *Tracker
+	if len(children) > 0 {
+		child = children[0]
+	}
+	t.mu.Unlock()
+	return child
+}
+
 // SearchTrackerConsumedMoreThanNBytes searches the specific tracker that consumes more than NBytes.
 func (t *Tracker) SearchTrackerConsumedMoreThanNBytes(limit int64) (res []*Tracker) {
 	t.mu.Lock()
@@ -1324,6 +1340,52 @@ func (t *Tracker) InitMemArbitratorForTest() bool {
 	return t.InitMemArbitrator(GlobalMemArbitrator(), nil, InvalidDigestID, ArbitrationPriorityMedium, false, 0, false)
 }
 
+// ReusableMemArbitrator holds a detached small-budget memArbitrator across StatementContext.Reset.
+type ReusableMemArbitrator struct {
+	m *memArbitrator
+}
+
+// TakeReusableMemArbitrator detaches any active small-budget memArbitrator on t
+// and returns it for reuse after a StatementContext reset. Big-budget arbitrators
+// are discarded rather than reused.
+func (t *Tracker) TakeReusableMemArbitrator() ReusableMemArbitrator {
+	if t == nil {
+		return ReusableMemArbitrator{}
+	}
+	m := t.MemArbitrator
+	t.MemArbitrator = nil
+	if m == nil {
+		m = t.reusableMemArbitrator
+	}
+	t.reusableMemArbitrator = nil
+	if m == nil {
+		return ReusableMemArbitrator{}
+	}
+	m.reset(true, 0)
+	if m.budget.useBig.Load() {
+		return ReusableMemArbitrator{}
+	}
+	m.killer = nil
+	m.budget.smallB = nil
+	m.budget.smallLimit = 0
+	m.budget.mu.smallUsed.Store(0)
+	m.budget.mu.bigUsed.Store(0)
+	m.budget.reversal.Store(0)
+	m.AwaitAlloc.TotalDur.Store(0)
+	m.AwaitAlloc.StartUtime = 0
+	m.AwaitAlloc.Size = 0
+	return ReusableMemArbitrator{m: m}
+}
+
+// SetReusableMemArbitrator stashes a detached small-budget memArbitrator for the
+// next InitMemArbitrator call while keeping t.MemArbitrator nil until activated.
+func (t *Tracker) SetReusableMemArbitrator(r ReusableMemArbitrator) {
+	if t == nil || r.m == nil {
+		return
+	}
+	t.reusableMemArbitrator = r.m
+}
+
 // InitMemArbitrator attaches (not thread-safe) to the mem arbitrator and initializes the context
 // "m" is the mem-arbitrator.
 // "killer" is the sql killer.
@@ -1344,18 +1406,45 @@ func (t *Tracker) InitMemArbitrator(
 	if g == nil || t == nil {
 		return false
 	}
-	if t.MemArbitrator != nil {
-		t.MemArbitrator.reset(true, 0)
-		t.MemArbitrator = nil
-	}
 	uid := t.SessionID.Load()
-	m := &memArbitrator{
-		MemArbitrator: g,
-		uid:           uid,
-		killer:        killer,
-		digestID:      digestID,
-		reserveSize:   explicitReserveSize,
-		isInternal:    isInternal,
+	var m *memArbitrator
+	prev := t.MemArbitrator
+	if prev == nil {
+		prev = t.reusableMemArbitrator
+	}
+	t.reusableMemArbitrator = nil
+	if prev != nil {
+		prev.reset(true, 0)
+		if prev.MemArbitrator == g && !prev.budget.useBig.Load() {
+			m = prev
+			m.uid = uid
+			m.killer = killer
+			m.digestID = digestID
+			m.reserveSize = explicitReserveSize
+			m.isInternal = isInternal
+			m.preMaxMem = 0
+			m.budget.smallB = nil
+			m.budget.smallLimit = 0
+			m.budget.mu.smallUsed.Store(0)
+			m.budget.mu.bigUsed.Store(0)
+			m.budget.reversal.Store(0)
+			m.AwaitAlloc.TotalDur.Store(0)
+			m.AwaitAlloc.StartUtime = 0
+			m.AwaitAlloc.Size = 0
+			m.state.Store(memArbitratorStateSmallBudget)
+		} else {
+			t.MemArbitrator = nil
+		}
+	}
+	if m == nil {
+		m = &memArbitrator{
+			MemArbitrator: g,
+			uid:           uid,
+			killer:        killer,
+			digestID:      digestID,
+			reserveSize:   explicitReserveSize,
+			isInternal:    isInternal,
+		}
 	}
 	m.ctx = ArbitrationContext{
 		arbitrateHelper: m,

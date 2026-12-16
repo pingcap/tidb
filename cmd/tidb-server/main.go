@@ -1313,6 +1313,9 @@ func setupMetrics() {
 
 func setupTracing() error {
 	cfg := config.GetGlobalConfig()
+	if !cfg.OpenTracing.Enable {
+		return nil
+	}
 	tracingCfg := cfg.OpenTracing.ToTracingConfig()
 	tracingCfg.ServiceName = "TiDB"
 	tracer, _, err := tracingCfg.NewTracer()

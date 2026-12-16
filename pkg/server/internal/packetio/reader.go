@@ -17,10 +17,19 @@ package packetio
 import (
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 )
+
+const (
+	ownerReader int32 = iota
+	ownerHandler
+	ownerDecoding
+)
+
+const idlePrefetchGrace = 10 * time.Millisecond
 
 // Command is a decoded command packet. Data excludes the command byte; it is
 // owned by the consumer and remains valid across subsequent reads.
@@ -62,6 +71,8 @@ type packetReadLoop struct {
 	// Orders the idle-read wakeup before decoding starts. It is never held
 	// across a network read or a result delivery.
 	wakeMu sync.Mutex
+	owner  atomic.Int32
+	cmdSeq atomic.Uint64
 }
 
 // StartReadLoop moves packet decoding to a single background reader after TLS
@@ -81,6 +92,7 @@ func (p *PacketIO) StartReadLoop() {
 		results:     make(chan packetReadResult),
 		decoderDone: make(chan struct{}),
 	}
+	loop.owner.Store(ownerReader)
 	p.readLoop = loop
 	if !p.bufReadConn.StartReadLoop(func() { p.runReadLoop(loop) }) {
 		close(loop.decoderDone)
@@ -91,16 +103,81 @@ func (p *PacketIO) runReadLoop(loop *packetReadLoop) {
 	defer close(loop.decoderDone)
 	// Handshake deadlines must not apply while the handler executes SQL.
 	_ = p.bufReadConn.SetReadDeadline(time.Time{})
+	p.deadlineArmed = false
+	p.armedTimeout = 0
+	p.lastDeadlineNano = 0
+	idleTimer := time.NewTimer(idlePrefetchGrace)
+	idleTimer.Stop()
+	defer idleTimer.Stop()
 	for {
 		kind, ok := p.waitForReadRequest(loop)
 		if !ok {
 			return
 		}
 		result := p.handleReadRequest(loop, kind)
+		if result.err == nil && kind == readCommandPacket && p.compressionAlgorithm == mysql.CompressionNone {
+			loop.cmdSeq.Add(1)
+			loop.owner.Store(ownerHandler)
+			select {
+			case loop.results <- result:
+			case <-p.bufReadConn.Done():
+				return
+			}
+			if !p.waitForHandlerIdle(loop, idleTimer) {
+				return
+			}
+			continue
+		}
 		select {
 		case loop.results <- result:
 		case <-p.bufReadConn.Done():
 			return
+		}
+	}
+}
+
+func (p *PacketIO) waitForHandlerIdle(loop *packetReadLoop, idleTimer *time.Timer) bool {
+	seenSeq := loop.cmdSeq.Load()
+	for {
+		idleTimer.Reset(idlePrefetchGrace)
+		select {
+		case <-p.bufReadConn.Done():
+			return false
+		case kind := <-loop.requests:
+			loop.owner.Store(ownerReader)
+			result := p.handleReadRequest(loop, kind)
+			if result.err == nil && kind == readCommandPacket && p.compressionAlgorithm == mysql.CompressionNone {
+				loop.cmdSeq.Add(1)
+				loop.owner.Store(ownerHandler)
+				select {
+				case loop.results <- result:
+				case <-p.bufReadConn.Done():
+					return false
+				}
+				seenSeq = loop.cmdSeq.Load()
+				continue
+			}
+			select {
+			case loop.results <- result:
+			case <-p.bufReadConn.Done():
+				return false
+			}
+			return true
+		case <-idleTimer.C:
+			curSeq := loop.cmdSeq.Load()
+			if curSeq != seenSeq {
+				seenSeq = curSeq
+				continue
+			}
+			if loop.owner.CompareAndSwap(ownerHandler, ownerReader) {
+				if p.deadlineArmed {
+					_ = p.bufReadConn.SetReadDeadline(time.Time{})
+					p.deadlineArmed = false
+					p.armedTimeout = 0
+					p.lastDeadlineNano = 0
+				}
+				return true
+			}
 		}
 	}
 }
@@ -190,6 +267,22 @@ func (p *PacketIO) decodeRead(kind packetReadKind) packetReadResult {
 	return result
 }
 
+func (p *PacketIO) readLoopCall(kind packetReadKind) packetReadResult {
+	loop := p.readLoop
+	select {
+	case <-loop.decoderDone:
+		return packetReadResult{err: net.ErrClosed}
+	default:
+	}
+	if p.compressionAlgorithm == mysql.CompressionNone && loop.owner.CompareAndSwap(ownerHandler, ownerDecoding) {
+		result := p.decodeRead(kind)
+		loop.cmdSeq.Add(1)
+		loop.owner.Store(ownerHandler)
+		return result
+	}
+	return p.requestRead(kind)
+}
+
 // ReadCommand reads a command rather than an upload or authentication reply.
 // After StartReadLoop all framing, decompression and command extraction happen
 // in the reader; the caller only receives the decoded command.
@@ -198,7 +291,7 @@ func (p *PacketIO) ReadCommand() (Command, error) {
 	if p.readLoop == nil {
 		result = p.decodeRead(readCommandPacket)
 	} else {
-		result = p.requestRead(readCommandPacket)
+		result = p.readLoopCall(readCommandPacket)
 	}
 	return Command{Type: result.commandType, Data: result.data}, result.err
 }

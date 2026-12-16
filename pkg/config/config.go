@@ -1309,7 +1309,11 @@ var defaultConf = Config{
 		Reporter: OpenTracingReporter{},
 	},
 	PDClient:   defTiKVCfg.PDClient,
-	TiKVClient: defTiKVCfg.TiKVClient,
+	TiKVClient: func() tikvcfg.TiKVClient {
+		cfg := defTiKVCfg.TiKVClient
+		cfg.GrpcSharedBufferPool = true
+		return cfg
+	}(),
 	Plugin: Plugin{
 		Dir:  "/data/deploy/plugin",
 		Load: "",

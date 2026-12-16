@@ -136,9 +136,66 @@ func TryAddExtraLimit(ctx sessionctx.Context, node ast.StmtNode) ast.StmtNode {
 // preprocessReturn used to extract the infoschema for the tableName and the timestamp from the asof clause.
 func Preprocess(ctx context.Context, sctx sessionctx.Context, node *resolve.NodeW, preprocessOpt ...PreprocessOpt) error {
 	defer tracing.StartRegion(ctx, "planner.Preprocess").End()
+	if execStmt, ok := node.Node.(*ast.ExecuteStmt); ok && len(execStmt.UsingVars) == 0 {
+		var fast preprocessor
+		fast.ctx = ctx
+		fast.sctx = sctx
+		fast.resolveCtx = node.GetResolveContext()
+		for _, optFn := range preprocessOpt {
+			optFn(&fast)
+		}
+		if fast.PreprocessorReturn == nil {
+			fast.PreprocessorReturn = &PreprocessorReturn{}
+		}
+		if tryPreprocessFastExecute(&fast, execStmt) {
+			return nil
+		}
+	}
+	return preprocessSlow(ctx, sctx, node, nil, 0, preprocessOpt)
+}
+
+// PreprocessCompile runs Preprocess with InitTxnContextProvider and returns
+// PreprocessorReturn by value, avoiding closure, slice, and struct heap allocations on hot paths.
+func PreprocessCompile(ctx context.Context, sctx sessionctx.Context, node *resolve.NodeW) (PreprocessorReturn, error) {
+	defer tracing.StartRegion(ctx, "planner.Preprocess").End()
+	if execStmt, ok := node.Node.(*ast.ExecuteStmt); ok && len(execStmt.UsingVars) == 0 {
+		if prepared, err := GetPreparedStmt(execStmt, sctx.GetSessionVars()); err == nil {
+			vars := sctx.GetSessionVars()
+			if prepared.SnapshotTSEvaluator == nil && !vars.TxnCtx.IsStaleness &&
+				(vars.InTxn() || (vars.TxnReadTS.UseTxnReadTS() == 0 && vars.ReadStaleness == 0 && (!vars.EnableExternalTSRead || vars.InRestrictedSQL))) {
+				var ret PreprocessorReturn
+				ret.InfoSchema = sessiontxn.GetTxnManager(sctx).GetTxnInfoSchema()
+				sctx.GetPlanCtx().SetReadonlyUserVarMap(nil)
+				return ret, nil
+			}
+		}
+	}
+	var ret PreprocessorReturn
+	err := preprocessSlow(ctx, sctx, node, &ret, initTxnContextProvider, nil)
+	return ret, err
+}
+
+func tryPreprocessFastExecute(fast *preprocessor, execStmt *ast.ExecuteStmt) bool {
+	if fast.flag&inPrepare == 0 && !fast.useInfoSchemaAsIs && fast.readOnlyDefaultDB == "" {
+		if prepared, err := GetPreparedStmt(execStmt, fast.sctx.GetSessionVars()); err == nil {
+			vars := fast.sctx.GetSessionVars()
+			if prepared.SnapshotTSEvaluator == nil && !vars.TxnCtx.IsStaleness &&
+				(vars.InTxn() || (vars.TxnReadTS.UseTxnReadTS() == 0 && vars.ReadStaleness == 0 && (!vars.EnableExternalTSRead || vars.InRestrictedSQL))) {
+				fast.ensureInfoSchema()
+				fast.sctx.GetPlanCtx().SetReadonlyUserVarMap(nil)
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func preprocessSlow(ctx context.Context, sctx sessionctx.Context, node *resolve.NodeW, ret *PreprocessorReturn, flag preprocessorFlag, preprocessOpt []PreprocessOpt) error {
 	v := preprocessor{
 		ctx:                ctx,
 		sctx:               sctx,
+		flag:               flag,
+		PreprocessorReturn: ret,
 		tableAliasInJoin:   make([]map[tableAliasKey]string, 0),
 		preprocessWith:     &preprocessWith{cteCanUsed: make([]string, 0), cteBeforeOffset: make([]int, 0)},
 		lockSelectCtxStack: make([]lockSelectCtx, 0),
@@ -273,7 +330,8 @@ type preprocessor struct {
 	// caller, instead of upgrading table metadata to the latest domain schema.
 	useInfoSchemaAsIs bool
 	// readOnlyDefaultDB preserves PREPARE's binding for multi-delete targets.
-	readOnlyDefaultDB string
+	readOnlyDefaultDB          string
+	sawLocalTempReadOnlyTarget bool
 }
 
 type tableSourceCollector struct {
@@ -340,6 +398,7 @@ func (p *preprocessor) checkLocalTemporaryTableReadOnly(tbl *resolve.TableNameW)
 	if tbl == nil || tbl.DBInfo == nil || tbl.TableInfo == nil || tbl.TableInfo.TempTableType != model.TempTableLocal {
 		return
 	}
+	p.sawLocalTempReadOnlyTarget = true
 	// Local tables are not protected by MDL or database transaction draining.
 	// A write must therefore use the current flag even in an older transaction.
 	db, exists := p.sctx.GetLatestISWithoutSessExt().SchemaByName(tbl.DBInfo.Name)
@@ -606,29 +665,70 @@ func (p *preprocessor) checkSchemaReadOnlyInStmt(in ast.Node) {
 // name resolution or mutating the prepared statement's other preprocessing state.
 type schemaReadOnlyChecker struct {
 	*preprocessor
+	collectDBs   bool
+	collectedDBs []ast.CIStr
+	uncacheable  bool
 }
 
 func (*schemaReadOnlyChecker) Enter(ast.Node) bool { return false }
 
 func (c *schemaReadOnlyChecker) Leave(in ast.Node) bool {
-	c.checkSchemaReadOnlyInStmt(in)
+	if c.collectDBs && !c.uncacheable {
+		switch node := in.(type) {
+		case *ast.AlterDatabaseStmt:
+			if node.AlterDefaultDatabase {
+				c.uncacheable = true
+			}
+		case *ast.SelectStmt:
+			if node.LockInfo != nil && logicalop.IsSelectForShareLockType(node.LockInfo.LockType) {
+				c.uncacheable = true
+			}
+		case *ast.DeleteStmt:
+			if node.Tables != nil && c.readOnlyDefaultDB == "" {
+				c.uncacheable = true
+			}
+		}
+	}
+	dbNames := c.extractSchema(in)
+	if c.sawLocalTempReadOnlyTarget {
+		c.uncacheable = true
+	}
+	for _, dbName := range dbNames {
+		if c.collectDBs && !c.uncacheable {
+			exists := false
+			for _, seen := range c.collectedDBs {
+				if seen.L == dbName.L {
+					exists = true
+					break
+				}
+			}
+			if !exists {
+				c.collectedDBs = append(c.collectedDBs, dbName)
+			}
+		}
+		c.checkSchemaReadOnly(dbName)
+	}
 	return c.err == nil
+}
+
+func checkSchemaReadOnlyWithIS(sctx sessionctx.Context, is infoschema.InfoSchema, dbName ast.CIStr) error {
+	dbInfo, exists := is.SchemaByName(dbName)
+	if exists && dbInfo.ReadOnly {
+		// Accept an explicit replica-writer grant or a trusted operation's scoped
+		// authorization. Internal or unauthenticated sessions alone stay blocked.
+		if privilege.CanWriteReadOnlySchema(sctx, dbName.L) {
+			return nil
+		}
+		return errors.Trace(infoschema.ErrSchemaInReadOnlyMode.GenWithStackByArgs(dbName.O))
+	}
+	return nil
 }
 
 func (p *preprocessor) checkSchemaReadOnly(dbName ast.CIStr) {
 	if p.err != nil {
 		return
 	}
-
-	dbInfo, exists := p.ensureInfoSchema().SchemaByName(dbName)
-	if exists && dbInfo.ReadOnly {
-		// Accept an explicit replica-writer grant or a trusted operation's scoped
-		// authorization. Internal or unauthenticated sessions alone stay blocked.
-		if privilege.CanWriteReadOnlySchema(p.sctx, dbName.L) {
-			return
-		}
-		p.err = errors.Trace(infoschema.ErrSchemaInReadOnlyMode.GenWithStackByArgs(dbName.O))
-	}
+	p.err = checkSchemaReadOnlyWithIS(p.sctx, p.ensureInfoSchema(), dbName)
 }
 
 func (p *preprocessor) Enter(in ast.Node) bool {
@@ -2723,6 +2823,36 @@ func (p *preprocessor) hasAutoConvertWarning(colDef *ast.ColumnDef) bool {
 }
 
 func tryLockMDLAndUpdateSchemaIfNecessary(ctx context.Context, sctx base.PlanContext, dbName ast.CIStr, tbl table.Table, is infoschema.InfoSchema) (retTbl table.Table, err error) {
+	sessVars := sctx.GetSessionVars()
+	tblMeta := tbl.Meta()
+	if sessVars.TxnCtx.EnableMDL &&
+		is.SchemaMetaVersion() != 0 &&
+		sessVars.SnapshotInfoschema == nil &&
+		!sessVars.TxnCtx.IsStaleness &&
+		tblMeta.TempTableType == model.TempTableNone &&
+		tblMeta.State == model.StatePublic {
+		if IsAutoCommitTxn(sessVars) && sessVars.StmtCtx.IsReadOnly {
+			if sessVars.StmtCtx.RelatedTableIDs == nil {
+				sessVars.StmtCtx.RelatedTableIDs = make(map[int64]struct{}, 1)
+			}
+			sessVars.StmtCtx.RelatedTableIDs[tblMeta.ID] = struct{}{}
+			return tbl, nil
+		}
+		if !sessVars.InRestrictedSQL && sessVars.StmtCtx.IsReadOnly {
+			if _, locked := sessVars.GetRelatedTableForMDL().Load(tblMeta.ID); locked {
+				roTables := sessVars.GetRelatedTableForReadOnly()
+				if _, roOK := roTables.Load(tblMeta.ID); !roOK {
+					roTables.Store(tblMeta.ID, dbName)
+				}
+				if sessVars.StmtCtx.RelatedTableIDs == nil {
+					sessVars.StmtCtx.RelatedTableIDs = make(map[int64]struct{}, 1)
+				}
+				sessVars.StmtCtx.RelatedTableIDs[tblMeta.ID] = struct{}{}
+				return tbl, nil
+			}
+		}
+	}
+
 	skipLock := false
 	var lockedID int64
 

@@ -72,15 +72,8 @@ func (c *Compiler) Compile(ctx context.Context, stmtNode ast.StmtNode) (_ *ExecS
 	c.Ctx.GetSessionVars().StmtCtx.IsReadOnly = plannercore.IsReadOnly(stmtNode, c.Ctx.GetSessionVars())
 
 	// Do preprocess and validate.
-	ret := &plannercore.PreprocessorReturn{}
 	nodeW := resolve.NewNodeW(stmtNode)
-	err = plannercore.Preprocess(
-		ctx,
-		c.Ctx,
-		nodeW,
-		plannercore.WithPreprocessorReturn(ret),
-		plannercore.InitTxnContextProvider,
-	)
+	ret, err := plannercore.PreprocessCompile(ctx, c.Ctx, nodeW)
 	if err != nil {
 		return nil, err
 	}
@@ -161,8 +154,8 @@ func (c *Compiler) Compile(ctx context.Context, stmtNode ast.StmtNode) (_ *ExecS
 		StmtNode:      stmtNode,
 		Ctx:           c.Ctx,
 		OutputNames:   names,
-		Ti:            &TelemetryInfo{},
 	}
+	stmt.Ti = &stmt.ti
 	// Use cached plan if possible.
 	if preparedObj != nil && plannercore.IsSafeToReusePointGetExecutor(c.Ctx, is, preparedObj) {
 		if exec, isExec := finalPlan.(*plannercore.Execute); isExec {
