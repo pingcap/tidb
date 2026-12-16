@@ -697,12 +697,13 @@ fn test_materialized_view_out_of_place_cutover_failure_keeps_old_affinity_group(
             Ok(())
         })
         .unwrap();
-    let definitions = tidb_ddl::ddl_affinity::build_affinity_group_definitions(&old_info, None).unwrap();
+    let codec = stack.opener.store().store().keyspace();
+    let definitions = tidb_ddl::ddl_affinity::build_affinity_group_definitions(&codec, &old_info, None).unwrap();
     tidb_domain_affinity::create_groups_if_not_exists(&definitions).unwrap();
     // Go's `dom.Reload()` finds the schema version unchanged and keeps its
     // cache; the cutover job reads the stored metadata.
     let old_id = id_of(&stack, "mv_cutover_affinity");
-    let old_group = tidb_ddl::ddl_affinity::get_table_affinity_group_id(old_id);
+    let old_group = tidb_ddl::ddl_affinity::get_table_affinity_group_id(&codec, old_id);
     assert!(tidb_domain_affinity::get_groups(&[old_group.clone()]).unwrap().contains_key(&old_group));
 
     let shadow_id = create_shadow_like(&stack, &mut tk, "mv_cutover_affinity", "__mv_shadow_cutover_affinity");

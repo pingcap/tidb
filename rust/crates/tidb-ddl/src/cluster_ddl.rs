@@ -2777,6 +2777,7 @@ fn plan_persisted_action<S: MetaSnapshot>(
 /// buffer.
 fn step_session(worker: &DdlStepWorker) -> crate::job_txn::StepSession {
     crate::job_txn::StepSession {
+        keyspace: worker.keyspace,
         pool: std::sync::Arc::clone(&worker.sess_pool),
         buffer: worker.step_buffer.clone(),
         sql: std::sync::Arc::clone(&worker.step_sql),
@@ -3222,13 +3223,13 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
                     materialized_view::cleanup_mview_out_of_place_cutover_after_commit(&active.job, &session, start_ts);
                 }
                 ActionType::ACTION_ALTER_TABLE_AFFINITY => {
-                    alter_table::cleanup_alter_table_affinity_groups_after_commit(&mut active.job);
+                    alter_table::cleanup_alter_table_affinity_groups_after_commit(&session.keyspace, &mut active.job);
                 }
                 _ => {}
             }
             // Go master 6cc48a0c639: retired groups wait for delete-range GC,
             // unless a serving TiDB cannot GC them.
-            crate::ddl_affinity::cleanup_retired_affinity_groups_for_mixed_cluster(&active.job);
+            crate::ddl_affinity::cleanup_retired_affinity_groups_for_mixed_cluster(&session.keyspace, &active.job);
         }
         // Go `finishDDLJob`'s `finishRecoverTable` / `finishRecoverSchema` /
         // `finishFlashbackCluster`.
@@ -6189,7 +6190,7 @@ fn apply_create_table(
     // placement bundles and wrapped as Go wraps it; its failure cancels.
     // A cancelled job's `deleteAffinityGroupsOfCancelledJob` deletes the
     // groups, including groups PD created before it failed.
-    crate::ddl_affinity::create_table_affinity_groups_in_pd(info, &[])
+    crate::ddl_affinity::create_table_affinity_groups_in_pd(txn.keyspace(), info, &[])
         .map_err(|error| cancel_ddl_job(active, pd_step_error(Some(CREATE_TABLE_AFFINITY_ERROR), error)))?;
     // Go: "Updating auto id meta kv is done in a separate txn"; here it is
     // the job's, the ids being bound to a table no one reads before the

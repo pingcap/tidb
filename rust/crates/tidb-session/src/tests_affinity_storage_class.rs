@@ -356,12 +356,13 @@ fn show_affinity_lists_only_visible_tables() {
     assert!(client.gets.lock().unwrap().is_empty());
     assert_eq!(client.get_alls.load(std::sync::atomic::Ordering::SeqCst), 0);
     let table_id = rows(&mut root, "select tidb_table_id from information_schema.tables where table_schema = 'pub_db' and table_name = 'part_t'")[0][0].clone();
+    let codec = root.region_store().keyspace();
     let ids: Vec<String> = rows(
         &mut root,
         "select tidb_partition_id from information_schema.partitions where table_schema = 'pub_db' and table_name = 'part_t' order by partition_ordinal_position",
     )
     .into_iter()
-    .map(|row| tidb_ddl::ddl_affinity::get_partition_affinity_group_id(table_id.parse().unwrap(), row[0].parse().unwrap()))
+    .map(|row| tidb_ddl::ddl_affinity::get_partition_affinity_group_id(&codec, table_id.parse().unwrap(), row[0].parse().unwrap()))
     .collect();
 
     let visible = |session: &mut Session| {
@@ -473,7 +474,8 @@ fn table_id(session: &mut Session, table: &str) -> i64 {
 fn show_affinity_columns() {
     let mut session = Session::new();
     session.run("create table t1 (id int) affinity='table'").unwrap();
-    let group_id = tidb_ddl::ddl_affinity::get_table_affinity_group_id(table_id(&mut session, "t1"));
+    let codec = session.region_store().keyspace();
+    let group_id = tidb_ddl::ddl_affinity::get_table_affinity_group_id(&codec, table_id(&mut session, "t1"));
     let client = std::sync::Arc::new(ScriptedAffinityClient::default());
     client.states.lock().unwrap().insert(group_id.clone(), affinity_state(1, &[1, 2, 3], "", "stable", 10, 9));
     let restore = tidb_domain_affinity::set_pd_client_for_test(Some(
@@ -492,7 +494,7 @@ fn show_affinity_columns() {
         "select tidb_partition_id from information_schema.partitions where table_schema = 'test' and table_name = 't2' order by partition_ordinal_position",
     )
     .into_iter()
-    .map(|row| tidb_ddl::ddl_affinity::get_partition_affinity_group_id(partitioned, row[0].parse().unwrap()))
+    .map(|row| tidb_ddl::ddl_affinity::get_partition_affinity_group_id(&codec, partitioned, row[0].parse().unwrap()))
     .collect();
     {
         let mut states = client.states.lock().unwrap();
@@ -523,7 +525,8 @@ fn show_affinity_columns() {
 fn show_affinity_null_status() {
     let mut session = Session::new();
     session.run("create table t1 (id int) affinity='table'").unwrap();
-    let group_id = tidb_ddl::ddl_affinity::get_table_affinity_group_id(table_id(&mut session, "t1"));
+    let codec = session.region_store().keyspace();
+    let group_id = tidb_ddl::ddl_affinity::get_table_affinity_group_id(&codec, table_id(&mut session, "t1"));
     let client = std::sync::Arc::new(ScriptedAffinityClient::default());
     let restore = tidb_domain_affinity::set_pd_client_for_test(Some(
         std::sync::Arc::clone(&client) as std::sync::Arc<dyn tidb_domain_affinity::PdAffinityClient>,
@@ -557,6 +560,19 @@ fn show_affinity_cross_database_rename() {
     assert_eq!(before[0][1..], after[0][1..]);
     assert!(rows(&mut session, "show affinity where Db_name='z_db'").is_empty());
     assert_eq!(rows(&mut session, "select * from a_db.t1 order by a"), vec![vec!["1"], vec!["2"]]);
+}
+
+/// A session-local temporary table with the same name as a persistent
+/// affinity table must not hide the persistent table from `SHOW AFFINITY`
+/// (Go `e.is.ListTablesWithSpecialAttribute`).
+#[test]
+fn show_affinity_not_hidden_by_local_temporary_table() {
+    let mut session = Session::new();
+    session.run("create table t1 (id int) affinity='table'").unwrap();
+    session.run("create temporary table t1 (id int)").unwrap();
+    let shown = rows(&mut session, "show affinity");
+    assert_eq!(shown.len(), 1);
+    assert_eq!(&shown[0][..3], &["test", "t1", "NULL"]);
 }
 
 /// Go `TestStorageClassAdmission` (8936d7bdcb1): storage-class DDL needs

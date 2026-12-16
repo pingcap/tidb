@@ -1021,6 +1021,7 @@ pub fn run_persisted_ddl_job<S: StoreClient>(
     let sess_pool = backfiller.session_pool().ok_or_else(||
         ClusterDdlError::NotCommitted("the DDL worker has no session pool".to_owned()))?;
     let worker = crate::cluster_ddl::DdlStepWorker {
+        keyspace: opener.store().store().keyspace(),
         sess_pool,
         step_buffer: MutationBuffer::new(),
         step_start: Default::default(),
@@ -1861,6 +1862,7 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
     if let Some(mdl_info) = &write.mdl_info_update {
         let registered = mdl_info.register(
             &crate::job_txn::StepSession {
+                keyspace: opener.store().store().keyspace(),
                 pool: Arc::clone(&sess_pool), buffer: buffer.clone(),
                 sql: Arc::clone(&step_sql), start_mode: backfiller.start_mode(),
                 step_ctx: Default::default(), schema_ver: Arc::clone(&schema_ver), seq_allocator: Arc::clone(&seq_allocator),

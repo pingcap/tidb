@@ -19,34 +19,27 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use tidb_ddl_build::plan_error::DdlPlanError;
+use tidb_ddl_label::LabelCodec;
 use tidb_domain_affinity::{AffinityGroupKeyRange, AffinityGroups, PdHttpError};
 use tidb_ast::CiString;
 use tidb_model::{PartitionDefinition, TableInfo};
 
-/// Go `GetTableAffinityGroupID`: `_tidb_t_{tableID}`.
+/// Go `GetTableAffinityGroupID` in the current store's namespace.
 #[must_use]
-pub fn get_table_affinity_group_id(table_id: i64) -> String {
-    format!("_tidb_t_{table_id}")
+pub fn get_table_affinity_group_id(codec: &dyn LabelCodec, table_id: i64) -> String {
+    format!("{}t_{table_id}", affinity_group_id_prefix(codec))
 }
 
-/// Go `GetPartitionAffinityGroupID`: `_tidb_pt_{tableID}_p{partitionID}`.
+/// Go `GetPartitionAffinityGroupID` in the current store's namespace.
 #[must_use]
-pub fn get_partition_affinity_group_id(table_id: i64, partition_id: i64) -> String {
-    format!("_tidb_pt_{table_id}_p{partition_id}")
+pub fn get_partition_affinity_group_id(codec: &dyn LabelCodec, table_id: i64, partition_id: i64) -> String {
+    format!("{}pt_{table_id}_p{partition_id}", affinity_group_id_prefix(codec))
 }
 
-/// Go `buildAffinityGroupKeyRange`: the physical table's whole keyspace, in
-/// the store codec's region encoding (the classic codec memcomparable-encodes
-/// both bounds).
-fn build_affinity_group_key_range(physical_id: i64) -> AffinityGroupKeyRange {
-    let mut start_key = Vec::new();
-    let mut end_key = Vec::new();
-    tidb_codec::encode_bytes(
-        &mut start_key,
+/// Go `buildAffinityGroupKeyRange`: encode both physical table bounds using the store codec.
+fn build_affinity_group_key_range(codec: &dyn LabelCodec, physical_id: i64) -> AffinityGroupKeyRange {
+    let (start_key, end_key) = codec.encode_region_range(
         &tidb_tablecodec::table_key::encode_table_prefix(physical_id),
-    );
-    tidb_codec::encode_bytes(
-        &mut end_key,
         &tidb_tablecodec::table_key::encode_table_prefix(physical_id + 1),
     );
     AffinityGroupKeyRange { start_key, end_key }
@@ -56,6 +49,7 @@ fn build_affinity_group_key_range(physical_id: i64) -> AffinityGroupKeyRange {
 /// one per partition for a `partition`-level one. `partition_defs` names the
 /// partitions to cover; `None` reads the table's own.
 pub fn build_affinity_group_definitions(
+    codec: &dyn LabelCodec,
     table: &TableInfo,
     partition_defs: Option<&[PartitionDefinition]>,
 ) -> Result<AffinityGroups, String> {
@@ -66,8 +60,8 @@ pub fn build_affinity_group_definitions(
     match level.as_str() {
         // Go `ast.TableAffinityLevelTable`.
         "table" => Ok([(
-            get_table_affinity_group_id(table.id),
-            vec![build_affinity_group_key_range(table.id)],
+            get_table_affinity_group_id(codec, table.id),
+            vec![build_affinity_group_key_range(codec, table.id)],
         )]
         .into_iter()
         .collect()),
@@ -92,8 +86,8 @@ pub fn build_affinity_group_definitions(
                 .iter()
                 .map(|definition| {
                     (
-                        get_partition_affinity_group_id(table.id, definition.id),
-                        vec![build_affinity_group_key_range(definition.id)],
+                        get_partition_affinity_group_id(codec, table.id, definition.id),
+                        vec![build_affinity_group_key_range(codec, definition.id)],
                     )
                 })
                 .collect())
@@ -116,10 +110,11 @@ fn collect_affinity_group_ids(groups: &AffinityGroups) -> Vec<String> {
 /// operation: the caller fails the DDL when it fails. Used by CREATE TABLE
 /// and ALTER TABLE AFFINITY = 'xxx'.
 pub fn create_table_affinity_groups_in_pd(
+    codec: &dyn LabelCodec,
     table: &TableInfo,
     partition_defs: &[PartitionDefinition],
 ) -> Result<(), String> {
-    create_replacement_affinity_groups_in_pd(table, &BTreeMap::new(), partition_defs)
+    create_replacement_affinity_groups_in_pd(codec, table, &BTreeMap::new(), partition_defs)
 }
 
 /// Go `createReplacementAffinityGroupsInPD`: creates the groups of `table`
@@ -128,6 +123,7 @@ pub fn create_table_affinity_groups_in_pd(
 /// groups TRUNCATE creates keep the policies of the groups they replace.
 /// Used by TRUNCATE TABLE and TRUNCATE PARTITION.
 pub fn create_replacement_affinity_groups_in_pd(
+    codec: &dyn LabelCodec,
     table: &TableInfo,
     inherit_policy_from: &BTreeMap<String, String>,
     partition_defs: &[PartitionDefinition],
@@ -136,7 +132,7 @@ pub fn create_replacement_affinity_groups_in_pd(
         return Ok(());
     }
     let partition_defs = (!partition_defs.is_empty()).then_some(partition_defs);
-    let groups = build_affinity_group_definitions(table, partition_defs)?;
+    let groups = build_affinity_group_definitions(codec, table, partition_defs)?;
     if groups.is_empty() {
         return Ok(());
     }
@@ -163,6 +159,7 @@ pub fn create_replacement_affinity_groups_in_pd(
 /// partitions keep their order and get new IDs.
 #[must_use]
 pub fn affinity_policy_sources_of_truncate_table(
+    codec: &dyn LabelCodec,
     old_table: &TableInfo,
     new_table: &TableInfo,
 ) -> BTreeMap<String, String> {
@@ -176,8 +173,8 @@ pub fn affinity_policy_sources_of_truncate_table(
     match level.as_str() {
         // Go `ast.TableAffinityLevelTable`.
         "table" => BTreeMap::from([(
-            get_table_affinity_group_id(new_table.id),
-            get_table_affinity_group_id(old_table.id),
+            get_table_affinity_group_id(codec, new_table.id),
+            get_table_affinity_group_id(codec, old_table.id),
         )]),
         // Go `ast.TableAffinityLevelPartition`.
         "partition" => {
@@ -196,8 +193,8 @@ pub fn affinity_policy_sources_of_truncate_table(
                 .zip(old_definitions.iter())
                 .map(|(new_definition, old_definition)| {
                     (
-                        get_partition_affinity_group_id(new_table.id, new_definition.id),
-                        get_partition_affinity_group_id(old_table.id, old_definition.id),
+                        get_partition_affinity_group_id(codec, new_table.id, new_definition.id),
+                        get_partition_affinity_group_id(codec, old_table.id, old_definition.id),
                     )
                 })
                 .collect()
@@ -211,6 +208,7 @@ pub fn affinity_policy_sources_of_truncate_table(
 /// partitions with the IDs `old_ids`.
 #[must_use]
 pub fn affinity_policy_sources_of_truncate_partition(
+    codec: &dyn LabelCodec,
     table: &TableInfo,
     old_ids: &[i64],
     new_ids: &[i64],
@@ -227,8 +225,8 @@ pub fn affinity_policy_sources_of_truncate_partition(
         .enumerate()
         .map(|(i, new_id)| {
             (
-                get_partition_affinity_group_id(table.id, *new_id),
-                get_partition_affinity_group_id(table.id, old_ids[i]),
+                get_partition_affinity_group_id(codec, table.id, *new_id),
+                get_partition_affinity_group_id(codec, table.id, old_ids[i]),
             )
         })
         .collect()
@@ -238,6 +236,7 @@ pub fn affinity_policy_sources_of_truncate_partition(
 /// ALTER TABLE ... AFFINITY_POLICY sets -- all the groups of the table, or
 /// the groups of the named partitions.
 pub fn affinity_policy_group_ids(
+    codec: &dyn LabelCodec,
     table: &TableInfo,
     partition_names: &[CiString],
 ) -> Result<Vec<String>, DdlPlanError> {
@@ -248,7 +247,7 @@ pub fn affinity_policy_group_ids(
         ));
     };
     if partition_names.is_empty() {
-        let groups = build_affinity_group_definitions(table, None).map_err(DdlPlanError::plain_refusal)?;
+        let groups = build_affinity_group_definitions(codec, table, None).map_err(DdlPlanError::plain_refusal)?;
         let mut ids = collect_affinity_group_ids(&groups);
         ids.sort();
         return Ok(ids);
@@ -264,7 +263,7 @@ pub fn affinity_policy_group_ids(
         .iter()
         .map(|name| {
             tidb_table::partition_routing::find_partition_by_name(table, name.lowercase())
-                .map(|partition_id| get_partition_affinity_group_id(table.id, partition_id))
+                .map(|partition_id| get_partition_affinity_group_id(codec, table.id, partition_id))
                 .map_err(DdlPlanError::Source)
         })
         .collect()
@@ -367,18 +366,20 @@ pub fn set_affinity_policy_in_pd(
 /// post-commit cleanup run, after the step context may be cancelled. These
 /// PD calls take no context.
 pub fn delete_table_affinity_groups_with_timeout(
+    codec: &dyn LabelCodec,
     table: &TableInfo,
     partition_defs: Option<&[PartitionDefinition]>,
 ) -> Result<(), String> {
-    delete_table_affinity_groups(table, partition_defs)
+    delete_table_affinity_groups(codec, table, partition_defs)
 }
 
 /// Go `deleteTableAffinityGroups`.
 fn delete_table_affinity_groups(
+    codec: &dyn LabelCodec,
     table: &TableInfo,
     partition_defs: Option<&[PartitionDefinition]>,
 ) -> Result<(), String> {
-    let groups = build_affinity_group_definitions(table, partition_defs)?;
+    let groups = build_affinity_group_definitions(codec, table, partition_defs)?;
     tidb_domain_affinity::delete_groups_with_retry(&collect_affinity_group_ids(&groups))
         .map_err(|error| error.to_string())
 }
@@ -398,7 +399,7 @@ pub fn partition_definitions_from_ids(ids: &[i64]) -> Vec<PartitionDefinition> {
 /// Go `affinityGroupIDPrefix`: the group ID prefix of every affinity group
 /// in `codec`'s namespace (classic, or the current NextGen keyspace).
 #[must_use]
-pub fn affinity_group_id_prefix(codec: &dyn tidb_ddl_label::LabelCodec) -> String {
+pub fn affinity_group_id_prefix(codec: &dyn LabelCodec) -> String {
     if tidb_ddl_label::use_keyspace_aware_rules(codec) {
         format!("_tidb_ks{}_", codec.keyspace_id())
     } else {
@@ -406,37 +407,27 @@ pub fn affinity_group_id_prefix(codec: &dyn tidb_ddl_label::LabelCodec) -> Strin
     }
 }
 
-/// Go `GetTableAffinityGroupID(codec, tableID)`.
-fn table_group_id(codec: &dyn tidb_ddl_label::LabelCodec, table_id: i64) -> String {
-    format!("{}t_{table_id}", affinity_group_id_prefix(codec))
-}
-
-/// Go `GetPartitionAffinityGroupID(codec, tableID, partitionID)`.
-fn partition_group_id(codec: &dyn tidb_ddl_label::LabelCodec, table_id: i64, partition_id: i64) -> String {
-    format!("{}pt_{table_id}_p{partition_id}", affinity_group_id_prefix(codec))
-}
-
 /// Go `ParseAffinityGroupID`: strictly parses a group ID of `codec`'s
 /// namespace into (table ID, partition ID, is partition); `None` for other
 /// keyspaces, other namespaces, non-`_tidb_` IDs, non-positive IDs, leading
 /// zeros and trailing data.
 #[must_use]
-pub fn parse_affinity_group_id(codec: &dyn tidb_ddl_label::LabelCodec, group_id: &str) -> Option<(i64, i64, bool)> {
+pub fn parse_affinity_group_id(codec: &dyn LabelCodec, group_id: &str) -> Option<(i64, i64, bool)> {
     let rest = group_id.strip_prefix(&affinity_group_id_prefix(codec))?;
     if let Some(raw_table_id) = rest.strip_prefix("t_") {
         let table_id = tidb_go_strconv::parse_int(raw_table_id, 10, 64).ok()?;
-        return (table_id > 0 && table_group_id(codec, table_id) == group_id).then_some((table_id, 0, false));
+        return (table_id > 0 && get_table_affinity_group_id(codec, table_id) == group_id).then_some((table_id, 0, false));
     }
     let (raw_table_id, raw_partition_id) = rest.strip_prefix("pt_")?.split_once("_p")?;
     let table_id = tidb_go_strconv::parse_int(raw_table_id, 10, 64).ok()?;
     let partition_id = tidb_go_strconv::parse_int(raw_partition_id, 10, 64).ok()?;
-    (table_id > 0 && partition_id > 0 && partition_group_id(codec, table_id, partition_id) == group_id)
+    (table_id > 0 && partition_id > 0 && get_partition_affinity_group_id(codec, table_id, partition_id) == group_id)
         .then_some((table_id, partition_id, true))
 }
 
 /// Go `buildRetiredTableAffinityGroupIDs`.
 fn build_retired_table_affinity_group_ids(
-    codec: &dyn tidb_ddl_label::LabelCodec,
+    codec: &dyn LabelCodec,
     affinity: &tidb_model::TableAffinityInfo,
     table_id: i64,
     partition_ids: &[i64],
@@ -445,10 +436,10 @@ fn build_retired_table_affinity_group_ids(
         return Vec::new();
     }
     match affinity.level.as_str() {
-        "table" => vec![table_group_id(codec, table_id)],
+        "table" => vec![get_table_affinity_group_id(codec, table_id)],
         "partition" => {
             let mut ids: Vec<String> =
-                partition_ids.iter().map(|partition_id| partition_group_id(codec, table_id, *partition_id)).collect();
+                partition_ids.iter().map(|partition_id| get_partition_affinity_group_id(codec, table_id, *partition_id)).collect();
             ids.sort();
             ids
         }
@@ -468,7 +459,7 @@ fn job_history_table_affinity(job: &tidb_model::Job) -> Option<tidb_model::Table
 /// Single-table jobs give their retired group IDs; DROP DATABASE gives its
 /// dropped physical IDs when the PD groups must be listed.
 fn inspect_retired_affinity_targets(
-    codec: &dyn tidb_ddl_label::LabelCodec,
+    codec: &dyn LabelCodec,
     job: &tidb_model::Job,
 ) -> Result<(Vec<String>, Vec<i64>), String> {
     use tidb_model::ActionType;
@@ -522,7 +513,7 @@ fn inspect_retired_affinity_targets(
             if !args.old_mview_has_affinity || args.old_mview_id == 0 {
                 return Ok((Vec::new(), Vec::new()));
             }
-            Ok((vec![table_group_id(codec, args.old_mview_id)], Vec::new()))
+            Ok((vec![get_table_affinity_group_id(codec, args.old_mview_id)], Vec::new()))
         }
         ActionType::ACTION_DROP_SCHEMA => {
             let Some(args) = tidb_model::get_finished_drop_schema_args(&mut job).map_err(|error| error.to_string())? else {
@@ -550,7 +541,7 @@ fn inspect_retired_affinity_targets(
 /// # Errors
 /// The job's arguments do not decode, or PD's listing fails.
 pub fn resolve_retired_affinity_group_ids(
-    codec: &dyn tidb_ddl_label::LabelCodec,
+    codec: &dyn LabelCodec,
     job: &tidb_model::Job,
 ) -> Result<Vec<String>, String> {
     let (group_ids, dropped_schema_ids) = inspect_retired_affinity_targets(codec, job)?;
@@ -562,7 +553,7 @@ pub fn resolve_retired_affinity_group_ids(
 
 /// Go `resolveDropSchemaAffinityGroupIDs`.
 fn resolve_drop_schema_affinity_group_ids(
-    codec: &dyn tidb_ddl_label::LabelCodec,
+    codec: &dyn LabelCodec,
     all_dropped_table_ids: &[i64],
     match_parent_table: bool,
 ) -> Result<Vec<String>, String> {
@@ -621,16 +612,16 @@ fn check_gc_affinity_topology() -> (GcAffinityTopology, Option<String>) {
 /// finish the delete ranges without removing them). An unknown topology
 /// keeps the groups for GC so RECOVER and FLASHBACK retain them and their
 /// balance policies within the GC window.
-pub(crate) fn cleanup_retired_affinity_groups_for_mixed_cluster(job: &tidb_model::Job) {
-    cleanup_retired_affinity_groups_with_check(job, check_gc_affinity_topology);
+pub(crate) fn cleanup_retired_affinity_groups_for_mixed_cluster(codec: &dyn LabelCodec, job: &tidb_model::Job) {
+    cleanup_retired_affinity_groups_with_check(codec, job, check_gc_affinity_topology);
 }
 
 /// Go `cleanupRetiredAffinityGroupsWithCheck`.
 pub(crate) fn cleanup_retired_affinity_groups_with_check(
+    codec: &dyn LabelCodec,
     job: &tidb_model::Job,
     check_topology: impl FnOnce() -> (GcAffinityTopology, Option<String>),
 ) {
-    let codec = tidb_ddl_label::CodecV1;
     let warn = |message: &str, error: String| {
         tidb_ddl_logutil::ddl_logger().warn(
             message,
@@ -640,7 +631,7 @@ pub(crate) fn cleanup_retired_affinity_groups_with_check(
             ],
         );
     };
-    let (mut group_ids, dropped_schema_ids) = match inspect_retired_affinity_targets(&codec, job) {
+    let (mut group_ids, dropped_schema_ids) = match inspect_retired_affinity_targets(codec, job) {
         Ok(targets) => targets,
         Err(error) => return warn("failed to inspect job args for post-commit affinity cleanup", error),
     };
@@ -661,7 +652,7 @@ pub(crate) fn cleanup_retired_affinity_groups_with_check(
         // Scope the post-commit DROP DATABASE cleanup strictly to the
         // physical IDs this drop retired, so earlier truncated partitions
         // still inside the GC window keep their groups for FLASHBACK/RECOVER.
-        group_ids = match resolve_drop_schema_affinity_group_ids(&codec, &dropped_schema_ids, false) {
+        group_ids = match resolve_drop_schema_affinity_group_ids(codec, &dropped_schema_ids, false) {
             Ok(ids) => ids,
             Err(error) => return warn("failed to resolve retired affinity groups during rolling upgrade", error),
         };
@@ -754,7 +745,7 @@ impl FlashbackCurrentMeta for crate::job_txn::JobMeta<'_, '_> {
 
 /// Go `matchDropSchemaAffinityGroupID`.
 fn match_drop_schema_affinity_group_id(
-    codec: &dyn tidb_ddl_label::LabelCodec,
+    codec: &dyn LabelCodec,
     group_id: &str,
     dropped_ids: &BTreeSet<i64>,
     match_parent_table: bool,
@@ -784,7 +775,8 @@ fn collect_database_affinity_groups(
         if table.affinity.is_none() {
             continue;
         }
-        let definitions = build_affinity_group_definitions(&table, None).map_err(unknown)?;
+        // FLASHBACK CLUSTER is supported only on the classic kernel.
+        let definitions = build_affinity_group_definitions(&tidb_ddl_label::CodecV1, &table, None).map_err(unknown)?;
         let owner = format!("{db_name}.{}", table.name.original());
         for id in definitions.into_keys() {
             groups.insert(id, owner.clone());
@@ -1249,6 +1241,7 @@ pub(crate) fn check_flashback_affinity_groups(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tidb_ddl_label::CodecV1;
 
     fn table(id: i64, level: &str, partitions: &[i64]) -> TableInfo {
         let mut table = TableInfo {
@@ -1278,18 +1271,18 @@ mod tests {
 
     #[test]
     fn table_level_is_one_group_over_the_table() {
-        let groups = build_affinity_group_definitions(&table(42, "table", &[]), None).unwrap();
+        let groups = build_affinity_group_definitions(&CodecV1, &table(42, "table", &[]), None).unwrap();
         assert_eq!(groups.keys().collect::<Vec<_>>(), ["_tidb_t_42"]);
         assert_eq!(
             groups["_tidb_t_42"],
-            vec![build_affinity_group_key_range(42)]
+            vec![build_affinity_group_key_range(&CodecV1, 42)]
         );
     }
 
     #[test]
     fn partition_level_is_one_group_per_partition() {
         let groups =
-            build_affinity_group_definitions(&table(42, "partition", &[43, 44]), None).unwrap();
+            build_affinity_group_definitions(&CodecV1, &table(42, "partition", &[43, 44]), None).unwrap();
         assert_eq!(
             groups.keys().collect::<Vec<_>>(),
             ["_tidb_pt_42_p43", "_tidb_pt_42_p44"]
@@ -1299,19 +1292,47 @@ mod tests {
             ..PartitionDefinition::default()
         }];
         let groups =
-            build_affinity_group_definitions(&table(42, "partition", &[43, 44]), Some(&only))
+            build_affinity_group_definitions(&CodecV1, &table(42, "partition", &[43, 44]), Some(&only))
                 .unwrap();
         assert_eq!(groups.keys().collect::<Vec<_>>(), ["_tidb_pt_42_p44"]);
     }
 
     #[test]
+    fn affinity_policy_targets_and_ranges_use_the_store_codec() {
+        use tikv_client::request::{ApiV2Codec, KeyMode, Keyspace};
+
+        let codec = Keyspace::try_enable(42).unwrap();
+        let prefix = if tidb_config_kerneltype::is_next_gen() { "_tidb_ks42_" } else { "_tidb_" };
+        let plain = table(7, "table", &[]);
+        let partitioned = table(8, "partition", &[9]);
+        partitioned.get_partition_info().unwrap().write().definitions.with_visible_mut(|defs| {
+            defs[0].name = CiString::new("p0");
+        });
+        let table_id = format!("{prefix}t_7");
+        let partition_id = format!("{prefix}pt_8_p9");
+        assert_eq!(affinity_policy_group_ids(&codec, &plain, &[]).unwrap(), [table_id]);
+        assert_eq!(
+            affinity_policy_group_ids(&codec, &partitioned, &[CiString::new("p0")]).unwrap(),
+            [partition_id.clone()]
+        );
+        let groups = build_affinity_group_definitions(&codec, &partitioned, None).unwrap();
+        let (start_key, end_key) = ApiV2Codec::new(KeyMode::Txn, 42).unwrap().encode_region_range(
+            &tidb_tablecodec::table_key::encode_table_prefix(9),
+            &tidb_tablecodec::table_key::encode_table_prefix(10),
+        );
+        assert_eq!(groups[&partition_id], [AffinityGroupKeyRange { start_key, end_key }]);
+        let replacement = affinity_policy_sources_of_truncate_partition(&codec, &partitioned, &[9], &[10]);
+        assert_eq!(replacement[&format!("{prefix}pt_8_p10")], partition_id);
+    }
+
+    #[test]
     fn no_affinity_is_no_group_and_partition_level_needs_partitions() {
         assert!(
-            build_affinity_group_definitions(&TableInfo::default(), None)
+            build_affinity_group_definitions(&CodecV1, &TableInfo::default(), None)
                 .unwrap()
                 .is_empty()
         );
-        assert!(build_affinity_group_definitions(&table(42, "partition", &[]), None).is_err());
+        assert!(build_affinity_group_definitions(&CodecV1, &table(42, "partition", &[]), None).is_err());
     }
 
     /// Go master `TestParseAffinityGroupID` (6cc48a0c639), classic codec.
@@ -1319,9 +1340,9 @@ mod tests {
     fn test_parse_affinity_group_id() {
         let codec = tidb_ddl_label::CodecV1;
         let max = i64::MAX;
-        assert_eq!(parse_affinity_group_id(&codec, &get_table_affinity_group_id(123)), Some((123, 0, false)));
-        assert_eq!(parse_affinity_group_id(&codec, &get_partition_affinity_group_id(123, 456)), Some((123, 456, true)));
-        assert_eq!(parse_affinity_group_id(&codec, &get_partition_affinity_group_id(max, max)), Some((max, max, true)));
+        assert_eq!(parse_affinity_group_id(&codec, &get_table_affinity_group_id(&CodecV1, 123)), Some((123, 0, false)));
+        assert_eq!(parse_affinity_group_id(&codec, &get_partition_affinity_group_id(&CodecV1, 123, 456)), Some((123, 456, true)));
+        assert_eq!(parse_affinity_group_id(&codec, &get_partition_affinity_group_id(&CodecV1, max, max)), Some((max, max, true)));
         for invalid in [
             "",
             "_tidb_",
@@ -1381,7 +1402,7 @@ mod tests {
         })));
         assert_eq!(
             resolve_retired_affinity_group_ids(&codec, &round_trip(drop_partitioned)).unwrap(),
-            [get_partition_affinity_group_id(20, 21), get_partition_affinity_group_id(20, 22)]
+            [get_partition_affinity_group_id(&CodecV1, 20, 21), get_partition_affinity_group_id(&CodecV1, 20, 22)]
         );
         let mut drop_plain = finished_job(tidb_model::ActionType::ACTION_DROP_TABLE, 30, None);
         drop_plain.fill_finished_args(Some(tidb_model::GoShared::new(tidb_model::DropTableArgs::default())));
@@ -1389,7 +1410,7 @@ mod tests {
 
         let mut truncate = finished_job(tidb_model::ActionType::ACTION_TRUNCATE_TABLE, 40, Some("table"));
         truncate.fill_finished_args(Some(tidb_model::GoShared::new(tidb_model::TruncateTableArgs::default())));
-        assert_eq!(resolve_retired_affinity_group_ids(&codec, &round_trip(truncate)).unwrap(), [get_table_affinity_group_id(40)]);
+        assert_eq!(resolve_retired_affinity_group_ids(&codec, &round_trip(truncate)).unwrap(), [get_table_affinity_group_id(&CodecV1, 40)]);
 
         // TRUNCATE PARTITION of a table-level table retires no group.
         let mut truncate_partition = finished_job(tidb_model::ActionType::ACTION_TRUNCATE_TABLE_PARTITION, 50, Some("table"));
@@ -1422,7 +1443,7 @@ mod tests {
     #[test]
     fn test_cleanup_retired_affinity_groups_with_check() {
         tidb_domain_affinity::init_manager(None);
-        let group = get_table_affinity_group_id(80);
+        let group = get_table_affinity_group_id(&CodecV1, 80);
         let groups: AffinityGroups = [(group.clone(), Vec::new())].into_iter().collect();
         let mut truncate = finished_job(tidb_model::ActionType::ACTION_TRUNCATE_TABLE, 80, Some("table"));
         truncate.fill_finished_args(Some(tidb_model::GoShared::new(tidb_model::TruncateTableArgs::default())));
@@ -1430,10 +1451,10 @@ mod tests {
         let held = || tidb_domain_affinity::get_groups(&[group.clone()]).unwrap().contains_key(&group);
         tidb_domain_affinity::create_groups_if_not_exists(&groups).unwrap();
         for topology in [GcAffinityTopology::AllSupported, GcAffinityTopology::Unknown] {
-            cleanup_retired_affinity_groups_with_check(&job, || (topology, None));
+            cleanup_retired_affinity_groups_with_check(&CodecV1, &job, || (topology, None));
             assert!(held(), "{topology:?} keeps the group for GC");
         }
-        cleanup_retired_affinity_groups_with_check(&job, || (GcAffinityTopology::HasIncompatible, None));
+        cleanup_retired_affinity_groups_with_check(&CodecV1, &job, || (GcAffinityTopology::HasIncompatible, None));
         assert!(!held(), "an incompatible GC leader deletes it now");
     }
 
@@ -1671,8 +1692,8 @@ mod tests {
 
         let ks1_codec = tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, 1).unwrap();
         let dropped: BTreeSet<i64> = [10].into_iter().collect();
-        let want_table = table_group_id(&ks1_codec, 10);
-        let want_part = partition_group_id(&ks1_codec, 10, 9);
+        let want_table = get_table_affinity_group_id(&ks1_codec, 10);
+        let want_part = get_partition_affinity_group_id(&ks1_codec, 10, 9);
         let candidates = [
             "_tidb_t_10",
             "_tidb_pt_10_p9",

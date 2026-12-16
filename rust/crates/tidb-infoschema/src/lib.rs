@@ -1928,21 +1928,38 @@ impl SessionExtendedInfoSchema {
         self.table_handle_ref_by_strs(&db, &tbl).map(|entry| &**entry)
     }
 
+    /// The persistent table of `database`, skipping session-local temporary
+    /// tables (Go `InfoSchema.TableByName` as distinct from
+    /// `SessionExtendedInfoSchema.TableByName`).
+    #[must_use]
+    pub fn shared_table_in(&self, database: &str, name: &str) -> Option<&TableEntry> {
+        let db = Self::lower_cow(database);
+        let tbl = Self::lower_cow(name);
+        self.shared_table_handle_ref_by_strs(&db, &tbl)
+            .map(|entry| &**entry)
+    }
+
     fn table_handle_ref_by_strs(&self, database: &str, table: &str) -> Option<&Arc<TableEntry>> {
         self.local_temporary
             .iter()
             .find(|(local, _)| local.database == database && local.table == table)
             .map(|(_, entry)| entry)
+            .or_else(|| self.shared_table_handle_ref_by_strs(database, table))
+    }
+
+    fn shared_table_handle_ref_by_strs(
+        &self,
+        database: &str,
+        table: &str,
+    ) -> Option<&Arc<TableEntry>> {
+        self.schema
+            .databases
+            .get(database)
+            .and_then(|db| db.tables.get(table))
             .or_else(|| {
-                self.schema
-                    .databases
-                    .get(database)
-                    .and_then(|db| db.tables.get(table))
-                    .or_else(|| {
-                        self.v2()
-                            .and_then(|v2| self.v2_pins.get_by_strs(v2, database, table).ok().flatten())
-                            .map(|t| &t.table)
-                    })
+                self.v2()
+                    .and_then(|v2| self.v2_pins.get_by_strs(v2, database, table).ok().flatten())
+                    .map(|t| &t.table)
             })
     }
 

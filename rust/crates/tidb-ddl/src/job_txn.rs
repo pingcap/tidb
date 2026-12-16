@@ -75,6 +75,12 @@ impl<'a> JobTxn<'a> {
         self.region_store.clone()
     }
 
+    /// Go `jobCtx.store.GetCodec()` for the current DDL step.
+    #[must_use]
+    pub fn keyspace(&self) -> &tikv_client::request::Keyspace {
+        &self.session.keyspace
+    }
+
     /// The step's session, for a transaction nested in this one.
     #[must_use]
     pub fn session(&self) -> StepSession {
@@ -193,6 +199,8 @@ impl<'a> JobTxn<'a> {
 /// step commits with its meta writes.
 #[derive(Clone)]
 pub struct StepSession {
+    /// The DDL owner's transaction codec, shared with nested and rollback steps.
+    pub keyspace: tikv_client::request::Keyspace,
     /// Go `w.sessPool`.
     pub pool: std::sync::Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
     /// Go `w.sess`'s membuffer.
@@ -406,6 +414,7 @@ pub(crate) fn unused_step_session(start_mode: crate::StartMode) -> StepSession {
     }
 
     StepSession {
+        keyspace: tikv_client::request::Keyspace::Disable,
         pool: std::sync::Arc::new(UnusedPool),
         buffer: Default::default(),
         sql: Default::default(),

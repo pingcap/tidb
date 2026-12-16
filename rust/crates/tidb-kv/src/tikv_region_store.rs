@@ -405,6 +405,10 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
         (region_ids, result.err().map(|error| error.to_string()))
     }
 
+    fn keyspace(&self) -> tikv_client::request::Keyspace {
+        self.store.store().keyspace()
+    }
+
     fn gc_states_keyspace_id(&self) -> Option<u32> {
         Some(tidb_keyspace::KeyspaceCodec::keyspace_id(&self.store))
     }

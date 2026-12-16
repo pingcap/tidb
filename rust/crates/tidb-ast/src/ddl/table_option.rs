@@ -23,6 +23,23 @@ const FEATURE_AUTO_RANDOM_BASE: &str = "auto_rand_base";
 const FEATURE_FORCE_AUTO_INCREMENT: &str = "force_inc";
 const FEATURE_TTL: &str = "ttl";
 
+/// Go `ast.TableAffinityPolicyAuto`: lets PD balance the affinity groups of
+/// the partitions of a table.
+pub const TABLE_AFFINITY_POLICY_AUTO: &str = "auto";
+/// Go `ast.TableAffinityPolicyFixed`: keeps the targets of the affinity groups.
+pub const TABLE_AFFINITY_POLICY_FIXED: &str = "fixed";
+
+/// Go `ast.NormalizeTableAffinityPolicy`: lowers the case of an
+/// `AFFINITY_POLICY` value and reports whether it is valid. Unlike `AFFINITY`,
+/// an empty value is invalid.
+pub fn normalize_table_affinity_policy(s: &str) -> (String, bool) {
+    let lower = tidb_mysql::to_lowercase(s);
+    match lower.as_str() {
+        TABLE_AFFINITY_POLICY_AUTO | TABLE_AFFINITY_POLICY_FIXED => (lower, true),
+        _ => (s.to_owned(), false),
+    }
+}
+
 /// One trailing `CREATE TABLE` table option. Each variant's value is
 /// captured already canonicalized the way it restores (`Engine`'s value
 /// keeps the exact case written — MySQL/TiDB never canonicalize it — while

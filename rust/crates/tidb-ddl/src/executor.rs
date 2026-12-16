@@ -803,6 +803,11 @@ pub trait ExecutorStore {
     /// The number of TiKV stores (Go `store.(tikv.Storage).GetRegionCache().GetAllStores()`).
     fn store_count(&self) -> usize;
 
+    /// The store's transaction codec for resolving PD group IDs.
+    fn store_keyspace(&self) -> tikv_client::request::Keyspace {
+        tikv_client::request::Keyspace::Disable
+    }
+
     /// Go `store.GetKeyspace()`.
     fn keyspace(&self) -> String {
         String::new()
@@ -945,6 +950,10 @@ impl<S: StoreClient> ExecutorStore for RealClusterDdl<S> {
 
     fn tiflash_store_count(&self) -> Result<u64, String> {
         self.opener.store().get_tiflash_store_count()
+    }
+
+    fn store_keyspace(&self) -> tikv_client::request::Keyspace {
+        self.opener.store().store().keyspace()
     }
 
     fn keyspace(&self) -> String {
@@ -1712,6 +1721,7 @@ fn alter_table_allowing<E: ExecutorStore>(
             start_ts,
             upgrading,
             allow_materialized_view_related,
+            &executor.store_keyspace(),
             reorg_store,
             &tiflash,
             &mut has_null,

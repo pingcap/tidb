@@ -5217,6 +5217,7 @@ fn a_step_sessions_statements_all_commit_with_the_step_as_go() {
     txn.bind_mutation_buffer(&buffer);
     {
         let step = tidb_ddl::job_txn::StepSession {
+            keyspace: stack.opener.store().store().keyspace(),
             pool: pool.clone(),
             buffer: buffer.clone(),
             sql: Default::default(),

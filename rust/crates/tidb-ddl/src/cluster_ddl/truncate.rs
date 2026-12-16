@@ -338,8 +338,8 @@ pub(super) fn on_truncate_table(
     // 6cc48a0c639). The new groups keep the balance policies of the groups
     // they replace (Go master dae13f380e6).
     if info.affinity.is_some() {
-        let inherit_policy_from = crate::ddl_affinity::affinity_policy_sources_of_truncate_table(&stored, &info);
-        crate::ddl_affinity::create_replacement_affinity_groups_in_pd(&info, &inherit_policy_from, &[])
+        let inherit_policy_from = crate::ddl_affinity::affinity_policy_sources_of_truncate_table(txn.keyspace(), &stored, &info);
+        crate::ddl_affinity::create_replacement_affinity_groups_in_pd(txn.keyspace(), &info, &inherit_policy_from, &[])
             .map_err(|error| cancel_ddl_job(active, pd_step_error(None, error)))?;
     }
     let (schema_version, diff) = update_schema_version(

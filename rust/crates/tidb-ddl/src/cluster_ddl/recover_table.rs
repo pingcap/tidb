@@ -30,6 +30,8 @@ const RECOVER_CHECK_FLAG_DISABLE_GC: i64 = 2;
 /// (a dropped schema's tables).
 #[derive(Clone)]
 pub struct DdlStepWorker {
+    /// Go `w.store.GetCodec()`, including steps without a region cache.
+    pub keyspace: tikv_client::request::Keyspace,
     /// Go `w.sessPool`.
     pub sess_pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
     /// The step's staged writes (Go `w.sess`'s membuffer): the step's

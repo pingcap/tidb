@@ -601,6 +601,17 @@ pub(super) fn parse_alter_partition_action(
     // generic root table options must not claim this branch.
     if parser.is_kw(kw::PARTITION) {
         parser.bump();
+        // Go master: PARTITION Identifier AffinityPolicyLiteral. In this
+        // production @p0 and 'p0' must never resolve to partition p0.
+        if parser.is_word_at(1, "AFFINITY_POLICY") {
+            let partition = parser.parse_name_or_keyword()?;
+            let policy = parser.parse_affinity_policy_literal()?;
+            return Ok(Some(AlterPartitionAction::SetAffinityPolicy {
+                partition,
+                policy,
+                no_backslash_escapes: parser.no_backslash_escapes,
+            }));
+        }
         let partition = parser.parse_ident_like_name()?;
         if parser.is_kw(kw::ATTRIBUTES) {
             parser.bump();

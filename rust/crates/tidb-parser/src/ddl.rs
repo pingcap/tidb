@@ -56,6 +56,14 @@ mod partition;
 #[path = "ddl/table_option.rs"]
 mod table_option;
 
+fn is_affinity_policy(action: &AlterTableAction) -> bool {
+    matches!(
+        action,
+        AlterTableAction::SetAffinityPolicy { .. }
+            | AlterTableAction::Partition(AlterPartitionAction::SetAffinityPolicy { .. })
+    )
+}
+
 impl<'sql> Parser<'sql> {
     pub(crate) fn parse_recover_table(&mut self) -> PResult<RecoverTableStmt> {
         self.expect_kw(kw::RECOVER)?;
@@ -971,6 +979,7 @@ impl<'sql> Parser<'sql> {
             self.advance();
         }
         self.expect_kw(kw::TABLE)?;
+        let name_start = self.pos;
         let name = self.parse_table_name()?;
         if self.is_kw(kw::ANALYZE) {
             return self.parse_alter_analyze_partition(name);
@@ -978,8 +987,34 @@ impl<'sql> Parser<'sql> {
         if self.is_kw(kw::COMPACT) {
             return self.parse_compact_table_stmt(name);
         }
+        let spec_start = self.pos;
+        let alter = self.parse_alter_table_after_name(name)?;
+        if alter.actions.last().is_some_and(is_affinity_policy) {
+            // Go master's TableName requires Identifier in each name slot
+            // (or * as the schema). The shared hand parser also accepts
+            // strings and variables, which lose their token kind in the AST.
+            for pos in (name_start..spec_start).step_by(2) {
+                let token = &self.toks[pos];
+                if pos == name_start && token.kind == TokenKind::Op && token.text == "*" {
+                    continue;
+                }
+                if !crate::is_name_or_keyword(token) {
+                    return Err(crate::ParseError {
+                        offset: token.end_offset,
+                        near_offset: token.offset,
+                        ..self.err_here("expected identifier")
+                    });
+                }
+            }
+            if alter.name.len() == 2 && alter.name[0].ends_with(' ') {
+                return Err(self.err_coded(
+                    &crate::parser_errors::ERR_WRONG_DB_NAME,
+                    &format!("Incorrect database name '{}'", alter.name[0]),
+                ));
+            }
+        }
         Ok(Stmt::Ddl(tidb_ast::NodeBox::new(
-            tidb_ast::DdlStmt::AlterTable(Box::new(self.parse_alter_table_after_name(name)?)),
+            tidb_ast::DdlStmt::AlterTable(Box::new(alter)),
         )))
     }
 
@@ -1049,6 +1084,22 @@ impl<'sql> Parser<'sql> {
         ))))
     }
 
+    pub(crate) fn parse_affinity_policy_literal(&mut self) -> PResult<String> {
+        if !self.is_word_at(0, "AFFINITY_POLICY") {
+            return Err(self.err_here("expected AFFINITY_POLICY"));
+        }
+        self.advance();
+        if self.is_op("=") {
+            self.advance();
+        }
+        let token = self.peek().clone();
+        if token.kind != TokenKind::Str {
+            return Err(self.err_here("expected AFFINITY_POLICY string literal"));
+        }
+        self.advance();
+        Ok(self.decode_string(&token.text))
+    }
+
     fn parse_alter_table_after_name(&mut self, name: tidb_ast::NamePath) -> PResult<AlterTableStmt> {
         let mut actions = Vec::new();
         let Some(action) = self.parse_alter_table_action()? else {
@@ -1059,7 +1110,7 @@ impl<'sql> Parser<'sql> {
             AlterTableAction::Partition(
                 AlterPartitionAction::RemovePartitioning | AlterPartitionAction::Repartition(_)
             )
-        );
+        ) || is_affinity_policy(&action);
         actions.push(action);
 
         if terminal {
@@ -1080,9 +1131,15 @@ impl<'sql> Parser<'sql> {
                 if self.is_kw(kw::COMPACT) {
                     return Err(self.err_here("COMPACT must be the only ALTER TABLE action"));
                 }
+                if self.is_word_at(0, "AFFINITY_POLICY") {
+                    return Err(self.err_here("AFFINITY_POLICY must not follow a comma"));
+                }
                 let Some(action) = self.parse_alter_table_action()? else {
                     return Err(self.err_here("expected ALTER TABLE action after comma"));
                 };
+                if is_affinity_policy(&action) {
+                    return Err(self.err_here("AFFINITY_POLICY must not follow a comma"));
+                }
                 let terminal = matches!(
                     action,
                     AlterTableAction::Partition(
@@ -1104,13 +1161,22 @@ impl<'sql> Parser<'sql> {
                     .parse_alter_table_action()?
                     .expect("REMOVE was recognized as an ALTER TABLE action");
                 actions.push(action);
-            } else if self.is_kw(kw::PARTITION) {
-                // Go's AlterTableSpecList accepts the partition-option spec
-                // directly after another spec without a comma. Its restore
-                // later treats this as a separate placement-only spec.
+            } else if self.is_kw(kw::PARTITION) || self.is_word_at(0, "AFFINITY_POLICY") {
+                // Go's AlterTableSpecSingleOpt accepts partition options and
+                // AFFINITY_POLICY directly after AlterTableSpecList without a
+                // comma. AFFINITY_POLICY allows at most one leading ALGORITHM.
                 let action = self
                     .parse_alter_table_action()?
-                    .expect("PARTITION was recognized as an ALTER TABLE action");
+                    .expect("PARTITION or AFFINITY_POLICY was recognized as an ALTER TABLE action");
+                if is_affinity_policy(&action)
+                    && (actions.len() > 1
+                        || (actions.len() == 1
+                            && !matches!(actions[0], AlterTableAction::Algorithm(_))))
+                {
+                    return Err(
+                        self.err_action("AFFINITY_POLICY must be the only ALTER TABLE action"),
+                    );
+                }
                 actions.push(action);
             }
             break;
@@ -1160,13 +1226,24 @@ impl<'sql> Parser<'sql> {
             self.advance();
             AlterTableAction::Force
         } else if self.is_kw(kw::ALGORITHM) {
-            self.advance();
+            let keyword = self.bump();
             self.accept_optional_equals();
             let token = self.peek().clone();
             if !matches!(token.kind, TokenKind::Ident | TokenKind::Keyword) {
                 return Err(self.err_here("expected ALTER TABLE algorithm"));
             }
             self.advance();
+            // Go master's AlgorithmClause takes an identifier (including
+            // a quoted keyword) to ErrUnknownAlterAlgorithm with $1.
+            if token.kind == TokenKind::Ident
+                && (self.is_word_at(0, "AFFINITY_POLICY")
+                    || (self.is_kw(kw::PARTITION) && self.is_word_at(2, "AFFINITY_POLICY")))
+            {
+                return Err(self.err_coded(
+                    &crate::parser_errors::ERR_UNKNOWN_ALTER_ALGORITHM,
+                    &format!("Unknown ALGORITHM '{}'", keyword.text),
+                ));
+            }
             let algorithm = match crate::ascii_upper(&token.text).as_bytes() {
                 b"DEFAULT" => AlterTableAlgorithm::Default,
                 b"COPY" => AlterTableAlgorithm::Copy,
@@ -1238,6 +1315,12 @@ impl<'sql> Parser<'sql> {
                 Some(self.decode_string(&token.text))
             };
             AlterTableAction::SetAttributes(tidb_ast::AttributesSpec { attributes })
+        } else if self.is_word_at(0, "AFFINITY_POLICY") {
+            let policy = self.parse_affinity_policy_literal()?;
+            AlterTableAction::SetAffinityPolicy {
+                policy,
+                no_backslash_escapes: self.no_backslash_escapes,
+            }
         } else if self.is_kw(kw::STATS_OPTIONS) {
             // Go gives STATS_OPTIONS its own AlterTableStatsOptions spec and
             // StatsOptionsSpec child rather than treating it as a table

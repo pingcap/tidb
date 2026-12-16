@@ -44,6 +44,8 @@ pub const FEATURE_ID_PRESPLIT: &str = "pre_split";
 pub const FEATURE_ID_AUTO_PRE_SPLIT: &str = "auto_presplit";
 /// Affinity syntax.
 pub const FEATURE_ID_AFFINITY: &str = "affinity";
+/// Affinity-policy syntax (`ALTER TABLE ... AFFINITY_POLICY`).
+pub const FEATURE_ID_AFFINITY_POLICY: &str = "affinity_policy";
 /// Region-split syntax.
 pub const FEATURE_ID_SPLIT_REGION: &str = "region_split";
 
@@ -63,6 +65,7 @@ pub fn can_parse_feature(features: &[&str]) -> bool {
                 | FEATURE_ID_PRESPLIT
                 | FEATURE_ID_AUTO_PRE_SPLIT
                 | FEATURE_ID_AFFINITY
+                | FEATURE_ID_AFFINITY_POLICY
                 | FEATURE_ID_SPLIT_REGION
         )
     })
@@ -86,6 +89,7 @@ mod tests {
             FEATURE_ID_PRESPLIT,
             FEATURE_ID_AUTO_PRE_SPLIT,
             FEATURE_ID_AFFINITY,
+            FEATURE_ID_AFFINITY_POLICY,
             FEATURE_ID_SPLIT_REGION,
         ];
         assert!(can_parse_feature(&[]));
@@ -94,9 +98,11 @@ mod tests {
         assert!(!can_parse_feature(&[FEATURE_ID_RESOURCE_GROUP]));
         assert!(!can_parse_feature(&[FEATURE_ID_TTL, "unknown"]));
         assert!(can_parse_feature(&[FEATURE_ID_AFFINITY]));
+        assert!(can_parse_feature(&[FEATURE_ID_AFFINITY_POLICY]));
         assert!(can_parse_feature(&[FEATURE_ID_SPLIT_REGION]));
         assert!(can_parse_feature(&[
             FEATURE_ID_AFFINITY,
+            FEATURE_ID_AFFINITY_POLICY,
             FEATURE_ID_SPLIT_REGION
         ]));
         assert!(!can_parse_feature(&["nonsense"]));

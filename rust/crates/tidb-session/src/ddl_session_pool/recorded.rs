@@ -100,6 +100,7 @@ impl RecordedDdlSession {
             mdl_enabled,
             job,
             DdlStepWorker {
+                keyspace: self.opener.store().store().keyspace(),
                 sess_pool: self.pool.clone(),
                 step_buffer: self.buffer.clone(),
                 step_start: Default::default(),
