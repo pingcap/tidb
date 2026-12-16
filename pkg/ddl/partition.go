@@ -4582,13 +4582,8 @@ func checkExchangePartitionRecordValidation(
 		}
 		defer w.sessPool.Put(sctx)
 
-		exec := sctx.GetRestrictedSQLExecutor()
-		stmt, err := exec.ParseWithParams(ctx, sql, params...)
-		if err != nil {
-			return errors.Trace(err)
-		}
-		failpoint.InjectCall("beforeExchangePartitionValidationQuery", stmt)
-		rows, _, err := exec.ExecRestrictedStmt(ctx, stmt)
+		failpoint.InjectCall("beforeExchangePartitionValidationQuery", sql, params)
+		rows, _, err := sctx.GetRestrictedSQLExecutor().ExecRestrictedSQL(ctx, nil, sql, params...)
 		if err != nil {
 			return errors.Trace(err)
 		}

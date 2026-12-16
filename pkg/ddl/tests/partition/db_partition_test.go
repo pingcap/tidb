@@ -3777,7 +3777,7 @@ func TestExchangeHashPartitionValidation(t *testing.T) {
 					tk.MustExec(fmt.Sprintf("create table nt (a bit(%d), b bigint as (-a) virtual)", widths[1]))
 					tk.MustExec("insert into nt (a) values (1)")
 					var queried atomic.Bool
-					testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeExchangePartitionValidationQuery", func(ast.StmtNode) {
+					testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeExchangePartitionValidationQuery", func(string, []any) {
 						queried.Store(true)
 					})
 					tk.MustGetErrCode("alter table pt exchange partition p1 with table nt "+validation, errno.ErrTablesDifferentMetadata)
@@ -3872,7 +3872,7 @@ func TestExchangeHashPartitionValidation(t *testing.T) {
 			tk.MustExec(fmt.Sprintf("create table nt (a bit(%d))", width))
 			tk.MustExec("insert into nt values (1)")
 			var queried atomic.Bool
-			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeExchangePartitionValidationQuery", func(ast.StmtNode) {
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeExchangePartitionValidationQuery", func(string, []any) {
 				queried.Store(true)
 			})
 			tk.MustExec("alter table pt exchange partition p0 with table nt")

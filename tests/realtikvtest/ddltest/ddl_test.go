@@ -26,7 +26,6 @@ import (
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/kv"
-	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
@@ -47,15 +46,20 @@ func TestExchangeHashPartitionValidationOnTiKV(t *testing.T) {
 
 	requirePushedDown := func(t *testing.T, tk *testkit.TestKit, partition string) {
 		t.Helper()
-		var captured atomic.Pointer[ast.ExplainStmt]
-		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeExchangePartitionValidationQuery", func(stmt ast.StmtNode) {
-			captured.Store(&ast.ExplainStmt{Stmt: stmt, Format: "row"})
+		type validationQuery struct {
+			sql    string
+			params []any
+		}
+		var captured atomic.Pointer[validationQuery]
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeExchangePartitionValidationQuery", func(sql string, params []any) {
+			captured.Store(&validationQuery{sql: sql, params: append([]any(nil), params...)})
 		})
 		tk.MustGetErrCode("alter table pt exchange partition "+partition+" with table nt", errno.ErrRowDoesNotMatchPartition)
 		query := captured.Load()
 		require.NotNil(t, query)
 		ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
-		rows, _, err := tk.Session().GetRestrictedSQLExecutor().ExecRestrictedStmt(ctx, query)
+		exec := tk.Session().GetRestrictedSQLExecutor()
+		rows, _, err := exec.ExecRestrictedSQL(ctx, nil, "explain format = 'row' "+query.sql, query.params...)
 		require.NoError(t, err)
 		hashPushedDown := false
 		for _, row := range rows {

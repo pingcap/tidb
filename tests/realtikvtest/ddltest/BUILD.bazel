@@ -16,7 +16,6 @@ go_test(
         "//pkg/ddl",
         "//pkg/errno",
         "//pkg/kv",
-        "//pkg/parser/ast",
         "//pkg/parser/auth",
         "//pkg/testkit",
         "//pkg/testkit/external",
