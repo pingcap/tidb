@@ -1664,7 +1664,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .map(|column| Expression::Column(column.clone()))
             .collect();
         let mut proj_schema = Schema::new(schema.columns.clone());
-        let mut proj_names = names.clone();
+        let mut proj_names = names.to_vec();
 
         // Go builds windows under the clause `buildProjection` (or HAVING)
         // left; a positional ORDER BY item that names no column reports it.
@@ -1792,7 +1792,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
 
             let (child_schema, child_names) = snapshot_schema_and_names(&projected);
             let mut schema_columns = child_schema.columns.clone();
-            let mut output_names = child_names;
+            let mut output_names = child_names.to_vec();
             let mut descs = Vec::with_capacity(funcs.len());
             let mut consumed = 0usize;
             for (func, position) in funcs.iter().zip(positions) {

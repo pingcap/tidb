@@ -61,12 +61,12 @@ use super::{
 /// Go's `LogicalSchemaProducer.Schema()` MEMOISES the child's schema into the
 /// operator; here the memo is skipped and the answer is recomputed, which is
 /// the same value. See [`schema_producer::materialized_schema`].
-fn effective_schema(node: &LogicalPlan) -> Schema {
-    node.schema().cloned().unwrap_or_default()
+fn effective_schema(node: &LogicalPlan) -> std::sync::Arc<Schema> {
+    node.schema_shared().cloned().unwrap_or_default()
 }
 
 /// The schemas of `node`'s children, in child order.
-fn child_schemas(node: &LogicalPlan) -> Vec<Schema> {
+fn child_schemas(node: &LogicalPlan) -> Vec<std::sync::Arc<Schema>> {
     node.children().iter().map(effective_schema).collect()
 }
 
@@ -76,10 +76,10 @@ fn child_schemas(node: &LogicalPlan) -> Vec<Schema> {
 /// carries as its last output.
 fn build_logical_join_schema(
     join_type: LogicalJoinType,
-    children: &[Schema],
+    children: &[std::sync::Arc<Schema>],
     own: Option<&Schema>,
 ) -> Schema {
-    let left = children.first().cloned().unwrap_or_default();
+    let left = children.first().map(|schema| (**schema).clone()).unwrap_or_default();
     match join_type {
         LogicalJoinType::Semi | LogicalJoinType::AntiSemi => left,
         LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiLeftOuterSemi => {
@@ -121,36 +121,29 @@ fn build_logical_join_schema(
 /// `FullSchema`; transparent selections preserve that capability, while a
 /// projection is a derived-table boundary and must stay on its visible
 /// schema.
-fn used_column_schema(node: &LogicalPlan) -> Schema {
+fn used_column_schema(node: &LogicalPlan) -> Option<&Schema> {
     match node {
-        LogicalPlan::Join(join) => join
-            .full_schema
-            .clone()
-            .unwrap_or_else(|| effective_schema(node)),
-        LogicalPlan::Apply(apply) => apply
-            .join
-            .full_schema
-            .clone()
-            .unwrap_or_else(|| effective_schema(node)),
+        LogicalPlan::Join(join) => join.full_schema.as_ref().or_else(|| node.schema()),
+        LogicalPlan::Apply(apply) => apply.join.full_schema.as_ref().or_else(|| node.schema()),
         LogicalPlan::Selection(selection) => selection
             .base
             .children()
             .first()
-            .map_or_else(|| effective_schema(node), used_column_schema),
+            .map_or_else(|| node.schema(), used_column_schema),
         LogicalPlan::Limit(_)
         | LogicalPlan::TopN(_)
         | LogicalPlan::Sort(_)
         | LogicalPlan::MaxOneRow(_) => node
             .children()
             .first()
-            .map_or_else(|| effective_schema(node), used_column_schema),
-        _ => effective_schema(node),
+            .map_or_else(|| node.schema(), used_column_schema),
+        _ => node.schema(),
     }
 }
 
 /// Go `getAllJoinLeaf`: DataSource, Aggregation, and Projection each start a
 /// new leaf schema; every other operator contributes the leaves of its children.
-fn all_join_leaf_schemas(node: &LogicalPlan) -> Vec<Schema> {
+fn all_join_leaf_schemas(node: &LogicalPlan) -> Vec<std::sync::Arc<Schema>> {
     match node {
         LogicalPlan::DataSource(_) | LogicalPlan::Aggregation(_) | LogicalPlan::Projection(_) => {
             vec![effective_schema(node)]
@@ -173,7 +166,7 @@ pub fn get_proj(
         return Ok(());
     }
     let schema = child
-        .schema()
+        .schema_shared()
         .cloned()
         .ok_or_else(|| PlanError::internal("LogicalJoin.getProj: child has no schema"))?;
     let expressions = schema
@@ -182,15 +175,15 @@ pub fn get_proj(
         .cloned()
         .map(Expression::Column)
         .collect();
-    let output_names = child.output_names().to_vec();
+    let output_names = child.output_names_shared().cloned();
     let query_block_offset = child.base().base.query_block_offset();
     let owned = std::mem::replace(child, LogicalPlan::TableDual(LogicalTableDual::default()));
     let mut projection = LogicalProjection::new(
         BaseLogicalPlan::new(ctx.allocator, "Projection", query_block_offset),
         expressions,
     );
-    projection.base.base.set_schema(Some(schema));
-    projection.base.base.set_output_names(output_names);
+    projection.base.base.set_schema_shared(Some(schema));
+    projection.base.base.set_output_names_shared(output_names);
     projection.base.set_children(vec![owned]);
     *child = LogicalPlan::Projection(projection);
     Ok(())
@@ -296,7 +289,7 @@ fn update_join_equal_conditions(
         .children()
         .iter()
         .map(effective_schema)
-        .collect::<Vec<Schema>>()
+        .collect::<Vec<std::sync::Arc<Schema>>>()
         .try_into()
         .map_err(|_| PlanError::internal("LogicalJoin.updateEQCond needs two children"))?;
 
@@ -504,9 +497,9 @@ fn update_join_equal_conditions_in_plan(
 ///
 /// An operator with no schema of its own reads its child's; writing there
 /// would be writing into the child, which Go never does from these rules.
-fn set_own_schema(node: &mut LogicalPlan, schema: Schema) {
+fn set_own_schema(node: &mut LogicalPlan, schema: std::sync::Arc<Schema>) {
     if node.base().base.schema().is_some() {
-        node.base_mut().base.set_schema(Some(schema));
+        node.base_mut().base.set_schema_shared(Some(schema));
     }
 }
 
@@ -562,7 +555,7 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
         let schemas = child_schemas(node);
         let all_join_leaf = all_join_leaf_schemas(node);
         let own_schema = effective_schema(node);
-        let names = node.base().base.output_names().to_vec();
+        let names = node.base().base.output_names_shared().cloned().unwrap_or_default();
         let query_block_offset = node.base().base.query_block_offset();
         match node {
             // Go `LogicalSelection.PredicatePushDown` (`logical_selection.go:96`).
@@ -1065,8 +1058,8 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
                 self.ctx.allow_eliminate_apply,
                 op.prune_columns_local(
                     &parent_used_cols,
-                    schemas.first().unwrap_or(&empty),
-                    schemas.get(1).unwrap_or(&empty),
+                    schemas.first().map(|schema| &**schema).unwrap_or(&empty),
+                    schemas.get(1).map(|schema| &**schema).unwrap_or(&empty),
                 )
                 .1
                 .is_empty(),
@@ -1104,13 +1097,13 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
                     op.exprs.truncate(1);
                     op.exprs[0] = zero;
                     let column = Column::new(self.ctx.column_allocator.alloc(), ret_type);
-                    own_schema.columns.truncate(1);
-                    own_schema.columns[0] = column;
+                    std::sync::Arc::make_mut(&mut own_schema).columns.truncate(1);
+                    std::sync::Arc::make_mut(&mut own_schema).columns[0] = column;
                     set_own_schema(node, own_schema);
                     return Descend::Stop(());
                 }
                 let (child_used, emptied) =
-                    op.prune_columns_local(&parent_used_cols, &mut own_schema);
+                    op.prune_columns_local(&parent_used_cols, std::sync::Arc::make_mut(&mut own_schema));
                 set_own_schema(node, own_schema);
                 self.stash.push(if emptied {
                     PendingColumns::ProjectionEmptied
@@ -1129,8 +1122,8 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
                     .collect::<Vec<_>>();
                 let (left, right) = op.extract_used_cols(
                     &parent_used_cols,
-                    used_schemas.first().unwrap_or(&empty),
-                    used_schemas.get(1).unwrap_or(&empty),
+                    used_schemas.first().copied().flatten().unwrap_or(&empty),
+                    used_schemas.get(1).copied().flatten().unwrap_or(&empty),
                 );
                 self.stash
                     .push(PendingColumns::MergeSchema(parent_used_cols));
@@ -1140,8 +1133,8 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
             LogicalPlan::Apply(op) => {
                 let (mut left, right) = op.prune_columns_local(
                     &parent_used_cols,
-                    schemas.first().unwrap_or(&empty),
-                    schemas.get(1).unwrap_or(&empty),
+                    schemas.first().map(|schema| &**schema).unwrap_or(&empty),
+                    schemas.get(1).map(|schema| &**schema).unwrap_or(&empty),
                 );
                 let _outer_count = op.widen_outer_used_cols(&mut left);
                 self.stash
@@ -1150,10 +1143,10 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
             }
             // Go `LogicalAggregation.PruneColumns` (`logical_aggregation.go:113`).
             LogicalPlan::Aggregation(op) => {
-                let child_used = op.prune_columns_local(&parent_used_cols, &mut own_schema);
+                let child_used = op.prune_columns_local(&parent_used_cols, std::sync::Arc::make_mut(&mut own_schema));
                 // The local helper marks its repair output; Go allocates it
                 // from the statement's plan-column sequence at this point.
-                for column in &mut own_schema.columns {
+                for column in &mut std::sync::Arc::make_mut(&mut own_schema).columns {
                     if column.unique_id == i64::MIN {
                         column.unique_id = self.ctx.column_allocator.alloc();
                     }
@@ -1192,7 +1185,7 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
             // Go `LogicalExpand.PruneColumns` (`logical_expand.go:95`).
             LogicalPlan::Expand(op) => {
                 let widened = op.prune_columns_local(&parent_used_cols);
-                LogicalExpand::prune_schema(&mut own_schema, &widened);
+                LogicalExpand::prune_schema(std::sync::Arc::make_mut(&mut own_schema), &widened);
                 set_own_schema(node, own_schema);
                 self.stash.push(PendingColumns::Nothing);
                 Descend::Children(vec![widened])
@@ -1212,7 +1205,7 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
             // Go `LogicalUnionAll.PruneColumns` (`logical_union_all.go:59`).
             LogicalPlan::UnionAll(_) | LogicalPlan::PartitionUnionAll(_) => {
                 let pruning =
-                    LogicalUnionAll::prune_columns_local(&parent_used_cols, &mut own_schema);
+                    LogicalUnionAll::prune_columns_local(&parent_used_cols, std::sync::Arc::make_mut(&mut own_schema));
                 set_own_schema(node, own_schema);
                 self.stash
                     .push(PendingColumns::RepairUnionChildren(pruning.has_been_used));
@@ -1220,7 +1213,7 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
             }
             // Go `LogicalMemTable.PruneColumns` (`logical_mem_table.go:80`).
             LogicalPlan::MemTable(op) => {
-                let pruned = op.prune_columns(&mut own_schema, &parent_used_cols);
+                let pruned = op.prune_columns(std::sync::Arc::make_mut(&mut own_schema), &parent_used_cols);
                 set_own_schema(node, own_schema);
                 // Go deletes the output name with each pruned column, which
                 // keeps the names aligned for the extractor's `findColumn`.
@@ -1237,7 +1230,7 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
             }
             // Go `LogicalTableDual.PruneColumns` (`logical_table_dual.go:80`).
             LogicalPlan::TableDual(_) => {
-                LogicalTableDual::prune_columns(&mut own_schema, &parent_used_cols);
+                LogicalTableDual::prune_columns(std::sync::Arc::make_mut(&mut own_schema), &parent_used_cols);
                 set_own_schema(node, own_schema);
                 Descend::Stop(())
             }
@@ -1248,7 +1241,7 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
             // the local half reports the emptied case and the repair is the
             // catalogue-owning batch's.
             LogicalPlan::DataSource(op) => {
-                op.prune_columns_local(&parent_used_cols, &mut own_schema);
+                op.prune_columns_local(&parent_used_cols, std::sync::Arc::make_mut(&mut own_schema));
                 set_own_schema(node, own_schema);
                 if let LogicalPlan::DataSource(op) = &mut *node {
                     op.refresh_single_scan_of_index_paths(self.ctx.opt_prefix_index_single_scan);
@@ -1329,7 +1322,7 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
                 if let LogicalPlan::Apply(op) = &node {
                     let schema =
                         build_logical_join_schema(op.join.join_type, &schemas, own_schema.as_ref());
-                    set_own_schema(&mut node, schema);
+                    set_own_schema(&mut node, std::sync::Arc::new(schema));
                     return (node, ());
                 }
                 let mut parent_used_cols = parent_used_cols;
@@ -1368,7 +1361,7 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
                     }
                 }
                 schema_producer::inline_projection(&mut schema, &parent_used_cols);
-                set_own_schema(&mut node, schema);
+                set_own_schema(&mut node, std::sync::Arc::new(schema));
                 (node, ())
             }
             PendingColumns::RebuildFromChild(parent_used_cols) => {
@@ -1387,7 +1380,7 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
                     set_own_schema(&mut node, child_schema);
                 } else {
                     let mut schema = child_schema;
-                    schema_producer::inline_projection(&mut schema, &parent_used_cols);
+                    schema_producer::inline_projection(std::sync::Arc::make_mut(&mut schema), &parent_used_cols);
                     set_own_schema(&mut node, schema);
                 }
                 (node, ())
@@ -1412,7 +1405,7 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
                     }
                 };
                 if let Some(schema) = rebuilt {
-                    set_own_schema(&mut node, schema);
+                    set_own_schema(&mut node, std::sync::Arc::new(schema));
                 }
                 (node, ())
             }
@@ -1926,7 +1919,7 @@ impl OwnedRewrite for BuildKeyInfo<'_> {
     fn ascend(&mut self, mut node: LogicalPlan, _child_ups: Vec<()>) -> (LogicalPlan, ()) {
         let child_schemas = child_schemas(&node);
         let mut self_schema = effective_schema(&node);
-        node.build_key_info(&mut self_schema, &child_schemas);
+        node.build_key_info(std::sync::Arc::make_mut(&mut self_schema), &child_schemas);
         if let (Some(allocator), LogicalPlan::Projection(projection)) =
             (self.column_allocator, &node)
         {

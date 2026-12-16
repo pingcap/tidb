@@ -344,9 +344,9 @@ pub struct ExprRewriterPlanCtx {
     pub cur_clause: ClauseCode,
     /// Go `PlanBuilder.outerSchemas`, outermost first, which is what makes a
     /// column reference correlated.
-    pub outer_schemas: Vec<Schema>,
+    pub outer_schemas: Vec<std::sync::Arc<Schema>>,
     /// Go `PlanBuilder.outerNames`, index-parallel to `outer_schemas`.
-    pub outer_names: Vec<Vec<FieldName>>,
+    pub outer_names: Vec<std::sync::Arc<Vec<FieldName>>>,
     /// Go `PlanBuilder.inUpdateStmt || b.inDeleteStmt`, read only by
     /// [`should_remap_redundant_base_column`].
     pub in_dml_stmt: bool,

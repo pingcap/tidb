@@ -516,10 +516,10 @@ fn push_agg_cross_union(
                 );
                 proj_base
                     .base
-                    .set_schema(new_agg.base.base.schema().cloned());
+                    .set_schema_shared(new_agg.base.base.schema_shared().cloned());
                 proj_base
                     .base
-                    .set_output_names(new_agg.base.base.output_names().to_vec());
+                    .set_output_names_shared(new_agg.base.base.output_names_shared().cloned());
                 proj_base.set_children(vec![union_child]);
                 return Ok(LogicalPlan::Projection(LogicalProjection::new(
                     proj_base,
@@ -666,9 +666,9 @@ fn elimination_projection(
         LogicalProjection::TYPE,
         agg.base.base.query_block_offset(),
     );
-    base.base.set_schema(agg.base.base.schema().cloned());
+    base.base.set_schema_shared(agg.base.base.schema_shared().cloned());
     base.base
-        .set_output_names(agg.base.base.output_names().to_vec());
+        .set_output_names_shared(agg.base.base.output_names_shared().cloned());
     base.set_children(vec![child]);
     LogicalPlan::Projection(LogicalProjection::new(base, expressions))
 }

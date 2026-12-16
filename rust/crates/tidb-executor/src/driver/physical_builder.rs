@@ -9132,7 +9132,7 @@ use super::*;
         PhysicalPlan::TableScan(PhysicalTableScan {
             base,
             physical_table_id: table_id,
-            tbl_cols: schema.columns,
+            tbl_cols: std::sync::Arc::new(schema.columns),
             ranges: vec![tidb_ranger::types::Range {
                 low_val: vec![tidb_datatype::Datum::Int(low)].into(),
                 high_val: vec![tidb_datatype::Datum::Int(high)].into(),

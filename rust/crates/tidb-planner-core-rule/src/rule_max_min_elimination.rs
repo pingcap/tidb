@@ -153,9 +153,9 @@ fn clone_subplan(ctx: &RuleContext<'_>, plan: &LogicalPlan) -> Option<LogicalPla
                 source.base.base.tp(),
                 source.base.base.query_block_offset(),
             );
-            base.base.set_schema(source.base.base.schema().cloned());
+            base.base.set_schema_shared(source.base.base.schema_shared().cloned());
             base.base
-                .set_output_names(source.base.base.output_names().to_vec());
+                .set_output_names_shared(source.base.base.output_names_shared().cloned());
             cloned.base = base;
             Some(LogicalPlan::DataSource(cloned))
         }

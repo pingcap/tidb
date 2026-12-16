@@ -336,11 +336,11 @@ fn test_expression_rewriter_is_callable_from_the_builder_unchanged() {
     builder.cur_clause = crate::expression_rewriter::ClauseCode::Where;
     builder.outer_schemas.push(
         inner
-            .schema()
+            .schema_shared()
             .cloned()
             .expect("the projection carries a schema"),
     );
-    builder.outer_names.push(inner.output_names().to_vec());
+    builder.outer_names.push(std::sync::Arc::new(inner.output_names().to_vec()));
 
     let rewriter = builder.expression_rewriter();
     assert_eq!(

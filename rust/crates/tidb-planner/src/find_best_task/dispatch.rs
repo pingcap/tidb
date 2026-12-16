@@ -1417,7 +1417,7 @@ fn exhaust_physical_plans(
                         .map(|stats| stats.scale_by_expect_cnt(prop.expected_cnt, ctx.skew_ratio))
                         .or_else(|| op.base.base.stats_info().cloned()),
                 );
-                base.base.set_schema(op.base.base.schema().cloned());
+                base.base.set_schema_shared(op.base.base.schema_shared().cloned());
                 base.set_children_req_props(child_props.into_iter().map(Some).collect());
                 let physical = match strategy {
                     JoinStrategy::Hash(shape) => {
@@ -1709,7 +1709,7 @@ fn exhaust_physical_plans(
             base.base.set_stats(
                 stats.map(|stats| stats.scale_by_expect_cnt(prop.expected_cnt, ctx.skew_ratio)),
             );
-            base.base.set_schema(op.base().base.schema().cloned());
+            base.base.set_schema_shared(op.base().base.schema_shared().cloned());
             base.set_children_req_props(vec![Some(outer_prop), Some(inner_prop)]);
             let apply = tidb_planner_core_operator_physicalop::PhysicalApply {
                 hash_join: tidb_planner_core_operator_physicalop::PhysicalHashJoin {
@@ -2211,13 +2211,13 @@ fn find_best_task_4_logical_mem_table(
     );
     base.base
         .set_stats(mem_table.base.base.stats_info().cloned());
-    base.base.set_schema(mem_table.base.base.schema().cloned());
+    base.base.set_schema_shared(mem_table.base.base.schema_shared().cloned());
     // Go's `buildMemTable` preserves the logical source's output names on the
     // physical scan. The result-field adapter uses these names for wildcard
     // queries; without them, virtual INFORMATION_SCHEMA tables expose
     // synthetic `Column#N` headers instead of their declared columns.
     base.base
-        .set_output_names(mem_table.base.base.output_names().to_vec());
+        .set_output_names_shared(mem_table.base.base.output_names_shared().cloned());
     let physical = PhysicalPlan::MemTable(tidb_planner_core_operator_physicalop::PhysicalMemTable {
         base,
         db_name: mem_table.db_name.clone(),
@@ -2271,7 +2271,7 @@ fn empty_range_dual_task(ds: &tidb_planner_core_operator_logicalop::DataSource, 
         ds.base.base.query_block_offset(),
     );
     base.base.set_stats(ds.base.base.stats_info().cloned());
-    base.base.set_schema(ds.base.base.schema().cloned());
+    base.base.set_schema_shared(ds.base.base.schema_shared().cloned());
     let dual = PhysicalPlan::TableDual(tidb_planner_core_operator_physicalop::PhysicalTableDual { base, row_count: 0 });
     let mut root = tidb_planner_core_operator_physicalop::task::RootTask::default();
     root.set_plan(dual);
@@ -3636,7 +3636,7 @@ mod cross_estimate_dispatch_tests {
                         info
                     }),
             ],
-            table_columns: vec![handle, filtered],
+            table_columns: std::sync::Arc::new(vec![handle, filtered]),
             handle_cols: vec![Column::new(1, FieldType::new(FieldTypeCode::LongLong))],
             handle_is_int: true,
             pushed_down_conds: vec![filter],
@@ -3889,7 +3889,7 @@ fn find_best_task_4_logical_data_source_paths(
             "TableSample",
             ds.base.base.query_block_offset(),
         );
-        base.base.set_schema(ds.base.base.schema().cloned());
+        base.base.set_schema_shared(ds.base.base.schema_shared().cloned());
         base.base
             .set_stats(Some(tidb_planner_property::stats_info::StatsInfo::new(1.0, [])));
         let mut root = tidb_planner_core_operator_physicalop::task::RootTask::default();
@@ -4181,7 +4181,7 @@ fn find_best_task_4_logical_data_source_paths(
                     "TableScan",
                     ds.base.base.query_block_offset(),
                 );
-                base.base.set_schema(ds.base.base.schema().cloned());
+                base.base.set_schema_shared(ds.base.base.schema_shared().cloned());
                 let mut stats = original_table_scan_stats(
                     ds,
                     prop,
@@ -4400,7 +4400,7 @@ fn find_best_task_4_logical_data_source_paths(
                             ds.base.base.query_block_offset(),
                         );
                         // Go's Selection reports its child's (expanded) schema.
-                        selection_base.base.set_schema(point.schema().cloned());
+                        selection_base.base.set_schema_shared(point.schema_shared().cloned());
                         // Go reuses the datasource's final filtered profile;
                         // residual conditions have already contributed to it.
                         selection_base.base.set_stats(
@@ -4563,7 +4563,7 @@ fn find_best_task_4_logical_data_source_paths(
                     );
                     selection_base
                         .base
-                        .set_schema(ds.base.base.schema().cloned());
+                        .set_schema_shared(ds.base.base.schema_shared().cloned());
                     // Go `addPushedDownSelection4PhysicalTableScan`:
                     // `selStats = ts.StatsInfo().Scale(selectivity)`. For an
                     // IndexJoin inner scan the scan carries the per-probe
@@ -4650,7 +4650,7 @@ fn find_best_task_4_logical_data_source_paths(
                     "TableScan",
                     ds.base.base.query_block_offset(),
                 );
-                base.base.set_schema(ds.base.base.schema().cloned());
+                base.base.set_schema_shared(ds.base.base.schema_shared().cloned());
                 // Go's TiFlash arm reads the same `getOriginalPhysicalTableScan`
                 // scan: the path's ranges, access conditions and table filters,
                 // its stats scaled to the property's expected count
@@ -4838,7 +4838,7 @@ fn find_best_task_4_logical_data_source_paths(
                     );
                     selection_base
                         .base
-                        .set_schema(ds.base.base.schema().cloned());
+                        .set_schema_shared(ds.base.base.schema_shared().cloned());
                     // Go `PhysicalSelection.Init` (physical_selection.go:78):
                     // the selection's stats scale by the required property's
                     // ExpectedCnt -- a Limit above the scan caps the
@@ -5267,7 +5267,7 @@ fn find_best_task_4_logical_data_source_paths(
                                 }),
                             index_id: Some(source_index.read().id),
                             access_cols: Some(if single_scan {
-                                index_cols.clone()
+                                std::sync::Arc::new(index_cols)
                             } else {
                                 ds.table_columns.clone()
                             }),
@@ -5286,7 +5286,7 @@ fn find_best_task_4_logical_data_source_paths(
                             table_id: ds.physical_table_id,
                             index_id: Some(source_index.read().id),
                             access_cols: Some(if single_scan {
-                                index_cols.clone()
+                                std::sync::Arc::new(index_cols)
                             } else {
                                 ds.table_columns.clone()
                             }),
@@ -5310,7 +5310,7 @@ fn find_best_task_4_logical_data_source_paths(
                             ds.base.base.query_block_offset(),
                         );
                         // Go's Selection reports its child's (expanded) schema.
-                        selection_base.base.set_schema(point.schema().cloned());
+                        selection_base.base.set_schema_shared(point.schema_shared().cloned());
                         selection_base
                             .base
                             .set_stats(ds.base.base.stats_info().cloned().map(|stats| {
@@ -5704,7 +5704,7 @@ fn find_best_task_4_logical_data_source_paths(
                                     }
                                 })
                             }));
-                        table_base.base.set_schema(ds.base.base.schema().cloned());
+                        table_base.base.set_schema_shared(ds.base.base.schema_shared().cloned());
                         let table_scan = PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PhysicalTableScan {
                             // Go `UsedStatsInfo = GetUsedStatsInfo(false).GetUsedInfo(id)`.
                             used_stats_info: ctx.used_stats_recorder.and_then(|recorder| recorder.used_info(ds.physical_table_id)),
@@ -5771,7 +5771,7 @@ fn find_best_task_4_logical_data_source_paths(
                     );
                     selection_base
                         .base
-                        .set_schema(scan.schema().cloned());
+                        .set_schema_shared(scan.schema_shared().cloned());
                     selection_base.base.set_stats(
                         if let Some(runtime_stats) = &runtime_index_selection_stats {
                             Some(runtime_stats.clone())
@@ -5955,7 +5955,7 @@ fn find_best_task_4_logical_data_source_paths(
                     let mut selection_base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
                         ctx.allocator, "Selection", ds.base.base.query_block_offset(),
                     );
-                    selection_base.base.set_schema(table_scan.schema().cloned());
+                    selection_base.base.set_schema_shared(table_scan.schema_shared().cloned());
                     selection_base.base.set_stats(if has_root_filters {
                         ctx.pushed_filter_stats(ds, table_scan.stats_info(), &table_filters)
                     } else {
@@ -6163,7 +6163,7 @@ fn pruning_info_message(
                     .schema()
                     .into_iter()
                     .flat_map(|schema| &schema.columns)
-                    .chain(&ds.table_columns)
+                    .chain(ds.table_columns.iter())
                     .find(|column| column.unique_id == item.col.unique_id)
                 {
                     item.col.orig_name.clone_from(&column.orig_name);
@@ -7038,7 +7038,7 @@ mod tests {
         outer.base_mut().base.set_schema(Some(tidb_expr::schema::Schema::new(vec![column.clone()])));
         outer.base_mut().base.set_stats(Some(StatsInfo::new(100.0, [(1, outer_ndv)])));
         let mut base = BaseLogicalPlan::new(&allocator, "Apply", 0);
-        base.base.set_schema(outer.schema().cloned());
+        base.base.set_schema_shared(outer.schema_shared().cloned());
         base.base.set_stats(Some(StatsInfo::new(apply_rows, [(1, outer_ndv)])));
         base.set_children(vec![outer, dual(&allocator, 10.0)]);
         let mut apply = tidb_planner_core_operator_logicalop::LogicalApply::new(base, tidb_planner_core_base::LogicalJoinType::Inner);

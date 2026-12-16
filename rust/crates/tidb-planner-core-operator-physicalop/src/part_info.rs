@@ -42,7 +42,7 @@ pub struct PhysPlanPartInfo {
     /// Go `PartitionNames`.
     pub partition_names: Vec<IdentifierMetadata>,
     /// Go `Columns`.
-    pub columns: Vec<Column>,
+    pub columns: Arc<Vec<Column>>,
     /// Go `ColumnNames`.
     pub column_names: Vec<FieldName>,
 }

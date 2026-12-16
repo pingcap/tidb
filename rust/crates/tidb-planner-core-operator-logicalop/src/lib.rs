@@ -626,6 +626,23 @@ impl LogicalPlan {
         self.children().first().and_then(Self::schema)
     }
 
+    /// [`Self::schema`] as the shared handle Go's `*expression.Schema` is:
+    /// a caller that keeps the schema shares it instead of copying it.
+    #[must_use]
+    pub fn schema_shared(&self) -> Option<&std::sync::Arc<Schema>> {
+        if let Self::Sequence(_) = self {
+            let child = self
+                .children()
+                .last()
+                .expect("LogicalSequence.Schema requires a child");
+            return child.schema_shared();
+        }
+        if let Some(schema) = self.base().base.schema_shared() {
+            return Some(schema);
+        }
+        self.children().first().and_then(Self::schema_shared)
+    }
+
     /// Go's LAZY schema getter for schema producers
     /// (`logical_schema_producer.go:80-88`): when neither this operator nor a
     /// child materialized a schema, Go assigns `expression.NewSchema()` — an
@@ -660,6 +677,19 @@ impl LogicalPlan {
             return &[];
         }
         children.first().map_or(&[][..], Self::output_names)
+    }
+
+    /// [`Self::output_names`] as the shared slice Go's `NameSlice` is.
+    #[must_use]
+    pub fn output_names_shared(&self) -> Option<&std::sync::Arc<Vec<tidb_datatype::FieldName>>> {
+        if let Some(own) = self.base().base.output_names_shared() {
+            return Some(own);
+        }
+        let children = self.children();
+        if self.is_schema_producer() && children.len() != 1 {
+            return None;
+        }
+        children.first().and_then(Self::output_names_shared)
     }
 
     /// Whether Go's operator embeds `LogicalSchemaProducer`, owning its
@@ -781,7 +811,7 @@ impl LogicalPlan {
     /// still needs `logicalop.HasMaxOneRow`, whose table covers operators this
     /// batch does not port; the single-child propagation it performs is
     /// preserved here, and the per-operator overrides run on top.
-    pub fn build_key_info(&mut self, self_schema: &mut Schema, child_schema: &[Schema]) {
+    pub fn build_key_info(&mut self, self_schema: &mut Schema, child_schema: &[std::sync::Arc<Schema>]) {
         // Go `BaseLogicalPlan.BuildKeyInfo` (`base_logical_plan.go:196`): a
         // single-child operator inherits its child's `maxOneRow`.
         if self.base().child_len() == 1 {

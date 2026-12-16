@@ -53,7 +53,7 @@ impl FdExtractionContext {
             }
             match plan {
                 LogicalPlan::DataSource(source) => {
-                    for column in &source.table_columns {
+                    for column in source.table_columns.iter() {
                         context.next_column_id = context.next_column_id.max(column.unique_id + 1);
                     }
                 }
@@ -253,7 +253,7 @@ impl LogicalPlan {
                     let primary = source
                         .columns
                         .iter()
-                        .zip(&source.table_columns)
+                        .zip(source.table_columns.iter())
                         .filter(|(metadata, _)| metadata.read().field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY))
                         .map(|(_, column)| column.unique_id)
                         .collect::<Vec<_>>();
@@ -282,7 +282,7 @@ impl LogicalPlan {
                 }
                 add_condition_facts(context, &mut fds, &source.all_conds);
                 let mut declared_not_null = FastIntSet::default();
-                for (metadata, column) in source.columns.iter().zip(&source.table_columns) {
+                for (metadata, column) in source.columns.iter().zip(source.table_columns.iter()) {
                     if metadata.read().field_type.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL) {
                         declared_not_null.insert(column.unique_id);
                     }
@@ -733,7 +733,7 @@ mod tests {
 
     fn data_source(ids: &[i64], primary: usize) -> LogicalPlan {
         let mut source = DataSource::new(BaseLogicalPlan::default(), 1, "t");
-        source.table_columns = ids.iter().copied().map(column).collect();
+        source.table_columns = std::sync::Arc::new(ids.iter().copied().map(column).collect());
         source.columns = ids
             .iter()
             .enumerate()
@@ -758,7 +758,7 @@ mod tests {
 
     fn keyless_data_source(ids: &[i64]) -> LogicalPlan {
         let mut source = DataSource::new(BaseLogicalPlan::default(), 1, "t");
-        source.table_columns = ids.iter().copied().map(column).collect();
+        source.table_columns = std::sync::Arc::new(ids.iter().copied().map(column).collect());
         source.columns = ids.iter().map(|_| tidb_model::GoShared::new(tidb_model::ColumnInfo::default())).collect();
         source.base.base.set_schema(Some(schema(ids)));
         LogicalPlan::DataSource(source)
@@ -766,7 +766,7 @@ mod tests {
 
     fn nullable_unique_source(with_not_null_filter: bool) -> LogicalPlan {
         let mut source = DataSource::new(BaseLogicalPlan::default(), 1, "t");
-        source.table_columns = vec![column(1), column(2), column(3)];
+        source.table_columns = std::sync::Arc::new(vec![column(1), column(2), column(3)]);
         source.columns = vec![
             tidb_model::GoShared::new({
                     let info = tidb_model::ColumnInfo {

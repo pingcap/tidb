@@ -759,7 +759,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // which still holds the coalesced-away duplicates.
         let pushed_lateral = if is_lateral {
             let (outer_schema, outer_names) = match find_join_full_schema(&left_plan) {
-                Some((schema, names)) => (schema.clone(), names.to_vec()),
+                Some((schema, names)) => {
+                    (std::sync::Arc::new(schema.clone()), std::sync::Arc::new(names.to_vec()))
+                }
                 None => snapshot_schema_and_names(&left_plan),
             };
             self.outer_schemas.push(outer_schema);
@@ -862,9 +864,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // always means the OUTER side, which is what the `Redundant` marking
         // in [`Self::coalesce_common_columns`] then relies on.
         let (mut l_full_schema, mut l_full_names) =
-            left_full.unwrap_or_else(|| (left_schema.clone(), left_names.clone()));
+            left_full.unwrap_or_else(|| ((*left_schema).clone(), left_names.to_vec()));
         let (mut r_full_schema, mut r_full_names) =
-            right_full.unwrap_or_else(|| (right_schema.clone(), right_names.clone()));
+            right_full.unwrap_or_else(|| ((*right_schema).clone(), right_names.to_vec()));
         if join_node.tp == JoinType::Right {
             std::mem::swap(&mut l_full_schema, &mut r_full_schema);
             std::mem::swap(&mut l_full_names, &mut r_full_names);
@@ -1045,7 +1047,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // `:1017` The names are CLONED and the `DBName` is deliberately NOT
         // overridden: a real table inside the right subtree must keep its own
         // so that `ORDER BY test.t2.a` still resolves.
-        let mut names: Vec<FieldName> = left_names.clone();
+        let mut names: Vec<FieldName> = left_names.to_vec();
         names.extend(right_names.iter().cloned());
         apply.join.base.base.set_output_names(names);
 
@@ -1054,9 +1056,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // above. LEFT JOIN null-extends the inner side, so its FullSchema
         // columns lose NOT NULL just like the visible schema above.
         let (l_full_schema, l_full_names) =
-            left_full.unwrap_or_else(|| (left_schema.clone(), left_names.clone()));
+            left_full.unwrap_or_else(|| ((*left_schema).clone(), left_names.to_vec()));
         let (r_full_schema, r_full_names) =
-            right_full.unwrap_or_else(|| (right_schema.clone(), right_names.clone()));
+            right_full.unwrap_or_else(|| ((*right_schema).clone(), right_names.to_vec()));
         let mut full_schema =
             merge_schema(Some(&l_full_schema), Some(&r_full_schema)).unwrap_or_default();
         if join_type == LogicalJoinType::LeftOuter {
@@ -1896,7 +1898,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             let mut names = source.base.base.output_names().to_vec();
             names.push(name);
             source.base.base.set_output_names(names);
-            source.table_columns.push(column.clone());
+            std::sync::Arc::make_mut(&mut source.table_columns).push(column.clone());
             columns.insert(source.table_id(), column);
         } else {
             for child in plan.base_mut().children_mut() {

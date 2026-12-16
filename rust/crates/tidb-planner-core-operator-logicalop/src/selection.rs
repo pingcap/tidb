@@ -141,7 +141,7 @@ impl LogicalSelection {
     /// Go delegates the final test to `ruleutil.CheckMaxOneRowCond(eqCols,
     /// childSchema[0])`, which checks both `PKOrUK` and `NullableUK` because
     /// ordinary `=` rejects NULL duplicates.
-    pub fn build_key_info(&mut self, child_schema: &[Schema]) {
+    pub fn build_key_info(&mut self, child_schema: &[std::sync::Arc<Schema>]) {
         if self.base.max_one_row() {
             return;
         }

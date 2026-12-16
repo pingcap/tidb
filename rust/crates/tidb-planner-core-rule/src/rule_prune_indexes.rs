@@ -454,7 +454,7 @@ mod tests {
 
     fn source() -> DataSource {
         let mut source = DataSource {
-            table_columns: vec![column(1), column(2), column(3)],
+            table_columns: std::sync::Arc::new(vec![column(1), column(2), column(3)]),
             // Go `ds.TableInfo.Columns`, which index offsets address.
             table_info: Some(tidb_model::GoShared::new(tidb_model::TableInfo {
                 indices: tidb_model::GoSharedPointerSlice::from_handles((vec![
@@ -643,7 +643,7 @@ mod tests {
                     info
                 }))
             .collect();
-        source.table_columns[2]
+        std::sync::Arc::make_mut(&mut source.table_columns)[2]
             .ret_type
             .as_mut()
             .unwrap()
@@ -651,7 +651,7 @@ mod tests {
         source
             .base
             .base
-            .set_schema(Some(Schema::new(source.table_columns.clone())));
+            .set_schema(Some(Schema::new(source.table_columns.to_vec())));
         for index in &source.table_indices() {
             for key in index.read().columns.iter_deref() {
                 let mut key = key.write();

@@ -718,7 +718,7 @@ pub fn physical_optimize<C: OptimizeContext>(
     physical
         .base_mut()
         .base
-        .set_output_names(logical.output_names().to_vec());
+        .set_output_names_shared(logical.output_names_shared().cloned());
     Ok((physical, cost))
 }
 
@@ -1735,7 +1735,7 @@ mod statistics_initialization_tests {
                 source.set_table_indices(indexes);
             }
         }
-        source.table_columns = vec![column.clone()];
+        source.table_columns = std::sync::Arc::new(vec![column.clone()]);
         source.physical_table_id = 7;
         let histogram = tidb_stats::Histogram {
             id: 1,

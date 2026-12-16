@@ -678,9 +678,9 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     qb_hint_state: Option<tidb_hint::QBHintBuildState>,
 
     /// Go `outerSchemas`, outermost first.
-    pub outer_schemas: Vec<Schema>,
+    pub outer_schemas: Vec<std::sync::Arc<Schema>>,
     /// Go `outerNames`, index-parallel to [`Self::outer_schemas`].
-    pub outer_names: Vec<Vec<FieldName>>,
+    pub outer_names: Vec<std::sync::Arc<Vec<FieldName>>>,
     /// Go `lateralOuterCount`: how many trailing [`Self::outer_schemas`]
     /// entries `buildJoin` pushed for a `LATERAL` derived table, which a
     /// NON-lateral derived table must not see.
@@ -745,7 +745,7 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     pub subquery_constants: Vec<Expression>,
     /// Go `allNames [][]*types.FieldName`: the output names as they stood
     /// BEFORE each projection, which `evalDefaultExpr` searches.
-    pub all_names: Vec<Vec<FieldName>>,
+    pub all_names: Vec<std::sync::Arc<Vec<FieldName>>>,
     /// Go `projNameIndex`: the input names of the projection
     /// `buildProjection` is building, indexed so resolving many select
     /// fields (`SELECT *` on a wide table) does not scan every input name
@@ -989,10 +989,14 @@ fn rewriter_names(plan: &LogicalPlan) -> &[FieldName] {
         .unwrap_or(names)
 }
 
-pub fn snapshot_schema_and_names(plan: &LogicalPlan) -> (Schema, Vec<FieldName>) {
+pub fn snapshot_schema_and_names(
+    plan: &LogicalPlan,
+) -> (std::sync::Arc<Schema>, std::sync::Arc<Vec<FieldName>>) {
+    // Go reads `p.Schema()` and `p.OutputNames()`: the snapshot shares the
+    // plan's handles, so it costs no copy however wide the table is.
     (
-        plan.schema().cloned().unwrap_or_default(),
-        plan.output_names().to_vec(),
+        plan.schema_shared().cloned().unwrap_or_default(),
+        plan.output_names_shared().cloned().unwrap_or_default(),
     )
 }
 
@@ -1098,8 +1102,8 @@ pub struct PlanScopeResolver<'a> {
     /// Go `correlatedAggMapper`'s values, which `MarkerKind::CorrelatedAgg`
     /// markers index.
     correlated_agg_columns: &'a [tidb_expr::column::CorrelatedColumn],
-    outer_schemas: &'a [Schema],
-    outer_names: &'a [Vec<FieldName>],
+    outer_schemas: &'a [std::sync::Arc<Schema>],
+    outer_names: &'a [std::sync::Arc<Vec<FieldName>>],
     time_zone: SessionTimeZone,
     /// The session-selected charset/collation for coercible string literals.
     /// Go's expression rewriter reads this from `BuildContext.GetCharsetInfo`;
@@ -1257,8 +1261,8 @@ impl<'a> PlanScopeResolver<'a> {
         schema: &'a Schema,
         names: &'a [FieldName],
         marker_columns: &'a BTreeMap<MarkerKind, Vec<Column>>,
-        outer_schemas: &'a [Schema],
-        outer_names: &'a [Vec<FieldName>],
+        outer_schemas: &'a [std::sync::Arc<Schema>],
+        outer_names: &'a [std::sync::Arc<Vec<FieldName>>],
         time_zone: SessionTimeZone,
     ) -> Self {
         let (connection_charset, connection_collation) =
@@ -3262,8 +3266,8 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
                 dual.base.base.set_output_names(join.full_names.clone());
             }
             _ => {
-                dual.base.base.set_schema(plan.schema().cloned());
-                dual.base.base.set_output_names(plan.output_names().to_vec());
+                dual.base.base.set_schema_shared(plan.schema_shared().cloned());
+                dual.base.base.set_output_names_shared(plan.output_names_shared().cloned());
             }
         }
         dual
@@ -4183,7 +4187,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             partition_def_idx: table.partition_def_idx,
             partition_names: table_ref.partitions.clone(),
             columns,
-            table_columns,
+            table_columns: std::sync::Arc::new(table_columns),
             is_cluster_table: table.is_cluster_table,
             handle_cols,
             handle_is_int,
@@ -4374,7 +4378,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         union_scan
             .base
             .base
-            .set_schema(child.schema().cloned());
+            .set_schema_shared(child.schema_shared().cloned());
         union_scan.base.set_children(vec![child]);
         Ok(LogicalPlan::UnionScan(union_scan))
     }
@@ -4929,11 +4933,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             match field {
                 SelectField::Wildcard(path) => {
                     let (wildcard_schema, wildcard_names) = if !path.is_empty() {
-                        full.map_or((&schema, names.as_slice()), |(schema, names)| {
+                        full.map_or((&*schema, names.as_slice()), |(schema, names)| {
                             (schema, names)
                         })
                     } else {
-                        (&schema, names.as_slice())
+                        (&*schema, names.as_slice())
                     };
                     let list = Self::unfold_wild_star(path, wildcard_schema, wildcard_names);
                     if list.is_empty() {
@@ -5511,11 +5515,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // re-exports. Like Go's `Schema.Clone`, the column keeps a populated
         // `hashcode` cache under its new id, which the projection eliminator
         // later resolves through (see `replace_grouping_expr`).
-        let mut kept_columns: Vec<Column> = schema.columns.into_iter().take(old_len).collect();
+        let mut kept_columns: Vec<Column> = schema.columns.iter().take(old_len).cloned().collect();
         for column in &mut kept_columns {
             column.unique_id = self.column_ids.alloc();
         }
-        let kept_names: Vec<FieldName> = names.into_iter().take(old_len).collect();
+        let kept_names: Vec<FieldName> = names.iter().take(old_len).cloned().collect();
         let mut projection = LogicalProjection::new(self.base(LogicalProjection::TYPE), exprs);
         projection.base.set_children(vec![plan]);
         projection
@@ -5590,7 +5594,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     if lowered {
                         let mut lowered_markers = markers.clone();
                         let (grown, _) = snapshot_schema_and_names(&plan);
-                        lowered_markers.insert(MarkerKind::Column, grown.columns);
+                        lowered_markers.insert(MarkerKind::Column, grown.columns.clone());
                         self.rewrite_scalar_with_plan(&scratch, &plan, &lowered_markers)?
                     } else {
                         self.rewrite_scalar_with_plan(&scratch, &plan, markers)?
@@ -5811,8 +5815,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // source's schema. Rule 3 applies.
             let (schema, names) = snapshot_schema_and_names(&plan);
             let mut dual = LogicalTableDual::new(self.base(LogicalTableDual::TYPE), 0);
-            dual.base.base.set_schema(Some(schema));
-            dual.base.base.set_output_names(names);
+            dual.base.base.set_schema_shared(Some(schema));
+            dual.base.base.set_output_names_shared(Some(names));
             return Ok(LogicalPlan::TableDual(dual));
         }
         let mut logical_limit = LogicalLimit::new(self.base(LogicalLimit::TYPE), offset, count);
@@ -6338,7 +6342,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             having.as_mut(),
             &mut order_items,
             &source_names,
-            &snapshot_schema_and_names(&plan).0,
+            &plan.schema_shared().cloned().unwrap_or_default(),
         )?;
         let correlated_agg_fields = correlated_agg_from..fields.len();
         // 6a's ORDER BY half, which appends its own hidden fields past the
@@ -6431,7 +6435,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     let matched = schema
                         .columns
                         .iter()
-                        .zip(&names)
+                        .zip(names.iter())
                         .enumerate()
                         .filter_map(|(position, (column, name))| {
                             let (database, target) = match target.as_slice() {

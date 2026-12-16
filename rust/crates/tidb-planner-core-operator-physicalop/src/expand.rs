@@ -89,7 +89,7 @@ fn candidate(
 ) -> PhysicalPlan {
     let mut base =
         BasePhysicalPlan::new(allocator, "Expand", expand.base.base.query_block_offset());
-    base.base.set_schema(expand.base.base.schema().cloned());
+    base.base.set_schema_shared(expand.base.base.schema_shared().cloned());
     base.base.set_stats(
         expand
             .base

@@ -290,7 +290,7 @@ use tidb_charset::Collation;
                         info
                     }),
             ];
-            source.table_columns = vec![a_column.clone(), j_column.clone()];
+            source.table_columns = std::sync::Arc::new(vec![a_column.clone(), j_column.clone()]);
             source
                 .base
                 .base

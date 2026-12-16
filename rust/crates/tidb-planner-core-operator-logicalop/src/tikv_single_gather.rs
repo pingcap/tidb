@@ -73,7 +73,7 @@ impl TiKVSingleGather {
     ///
     /// That is sound only because a gather does not project: its schema IS its
     /// child's, so every key column necessarily survives.
-    pub fn build_key_info(self_schema: &mut Schema, child_schema: &[Schema]) {
+    pub fn build_key_info(self_schema: &mut Schema, child_schema: &[std::sync::Arc<Schema>]) {
         self_schema.pk_or_uk = match child_schema.first() {
             Some(child) => child.pk_or_uk.clone(),
             None => Vec::new(),

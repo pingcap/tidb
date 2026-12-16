@@ -713,7 +713,7 @@ pub(super) fn build_converged_union_index_merge_task(
                     "Selection",
                     ds.base.base.query_block_offset(),
                 );
-                base.base.set_schema(scan.schema().cloned());
+                base.base.set_schema_shared(scan.schema_shared().cloned());
                 let ratio = crate::access_path::ordinary::filter_selectivity(
                     ds,
                     &filters,
@@ -888,7 +888,7 @@ pub(super) fn build_converged_union_index_merge_task(
             "Selection",
             ds.base.base.query_block_offset(),
         );
-        base.base.set_schema(scan.schema().cloned());
+        base.base.set_schema_shared(scan.schema_shared().cloned());
         let selectivity = crate::access_path::ordinary::filter_selectivity(
             ds,
             &pushed_filters,
@@ -1244,7 +1244,7 @@ fn push_index_partial(
             "Selection",
             ds.base.base.query_block_offset(),
         );
-        base.base.set_schema(scan.schema().cloned());
+        base.base.set_schema_shared(scan.schema_shared().cloned());
         let ratio = if rows > 0.0 {
             path.count_after_index.unwrap_or(rows) / rows
         } else {
@@ -1497,7 +1497,7 @@ mod tests {
             ),
             ..tidb_model::TableInfo::default() })),
             base,
-            table_columns: vec![a.clone(), b],
+            table_columns: std::sync::Arc::new(vec![a.clone(), b]),
             columns: vec![tidb_model::GoShared::new({
                     let mut info = tidb_model::ColumnInfo {
                         id: 1,
@@ -1588,7 +1588,7 @@ mod tests {
         choices
             .base
             .base
-            .set_schema(Some(Schema::new(choices.table_columns.clone())));
+            .set_schema(Some(Schema::new(choices.table_columns.to_vec())));
         let mut multiple_or = choices.clone();
         let eq_b = |value| tidb_expr::new_function_base(
             &tidb_exprctx::NoColumns,

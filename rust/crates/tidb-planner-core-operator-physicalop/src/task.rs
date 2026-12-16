@@ -414,7 +414,7 @@ impl MppTask {
             plan.query_block_offset(),
         );
         sender_base.base.set_stats(plan.stats_info().cloned());
-        sender_base.base.set_schema(plan.schema().cloned());
+        sender_base.base.set_schema_shared(plan.schema_shared().cloned());
         let mut plan = *plan;
         // Go `PhysicalTableReader.Init`: an MPP reader's scans read through
         // MPP (`setMppOrBatchCopForTableScan`).
@@ -450,7 +450,7 @@ impl MppTask {
             sender.query_block_offset(),
         );
         reader_base.base.set_stats(sender.stats_info().cloned());
-        reader_base.base.set_schema(sender.schema().cloned());
+        reader_base.base.set_schema_shared(sender.schema_shared().cloned());
         let reader = PhysicalPlan::TableReader(crate::PhysicalTableReader {
             base: reader_base,
             table_plan: Some(Box::new(sender)),
@@ -717,7 +717,7 @@ impl CopTask {
             plan.stats_info()
                 .map(|stats| stats.scale(selectivity, stats_context.scale_ndv_skew_ratio)),
         );
-        base.base.set_schema(plan.schema().cloned());
+        base.base.set_schema_shared(plan.schema_shared().cloned());
         base.set_children(vec![plan]);
         let selection = PhysicalPlan::Selection(crate::PhysicalSelection {
             base,
@@ -756,7 +756,7 @@ impl CopTask {
             table_plan.query_block_offset(),
         );
         base.base.set_stats(table_plan.stats_info().cloned());
-        base.base.set_schema(table_plan.schema().cloned());
+        base.base.set_schema_shared(table_plan.schema_shared().cloned());
         let mut index_look_up_push_down = if self.index_lookup_push_down_by
             == tidb_planner_util::path::IndexLookUpPushDownByType::None
         {
@@ -995,7 +995,7 @@ impl CopTask {
             // index scan's DataSourceSchema, a table scan's own schema.
             if let Some(table_plan) = table_plan.as_deref() {
                 base.base.set_stats(table_plan.stats_info().cloned());
-                base.base.set_schema(table_plan.schema().cloned());
+                base.base.set_schema_shared(table_plan.schema_shared().cloned());
             } else {
                 let total_row_count: f64 = partial_plans_raw
                     .iter()
@@ -1205,7 +1205,7 @@ impl CopTask {
             table_plan.query_block_offset(),
         );
         base.base.set_stats(table_plan.stats_info().cloned());
-        base.base.set_schema(table_plan.schema().cloned());
+        base.base.set_schema_shared(table_plan.schema_shared().cloned());
         let reader = PhysicalPlan::TableReader(crate::PhysicalTableReader {
             base,
             table_plan: Some(table_plan),

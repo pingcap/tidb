@@ -134,7 +134,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         gby_items: Vec<Expression>,
     ) -> Result<(LogicalPlan, Vec<Expression>), PlanError> {
         self.opt_flag |= flags::RESOLVE_EXPAND;
-        let (schema, mut names) = snapshot_schema_and_names(&plan);
+        let (schema, names) = snapshot_schema_and_names(&plan);
+        let mut names = names.to_vec();
 
         // `:149` the projection below: the child's own columns, then one fresh
         // column per DISTINCT group-by expression.
