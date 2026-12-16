@@ -185,6 +185,9 @@ pub struct PreparedPlanCacheEnvironment {
     isolation_read_engines: String,
     sql_select_limit: String,
     in_transaction: bool,
+    in_restricted_sql: bool,
+    restricted_read_only: bool,
+    super_read_only: bool,
     pessimistic_transaction: bool,
     /// Go `NewPlanCacheKey` includes SharedLockPromotion.
     shared_lock_promotion: bool,
@@ -246,6 +249,9 @@ impl PreparedPlanCacheEnvironment {
             isolation_read_engines,
             sql_select_limit,
             in_transaction,
+            in_restricted_sql,
+            restricted_read_only,
+            super_read_only,
             pessimistic_transaction,
             shared_lock_promotion,
             repeatable_read,
@@ -274,6 +280,9 @@ impl PreparedPlanCacheEnvironment {
         isolation_read_engines.hash(&mut h);
         sql_select_limit.hash(&mut h);
         in_transaction.hash(&mut h);
+        in_restricted_sql.hash(&mut h);
+        restricted_read_only.hash(&mut h);
+        super_read_only.hash(&mut h);
         pessimistic_transaction.hash(&mut h);
         shared_lock_promotion.hash(&mut h);
         repeatable_read.hash(&mut h);
@@ -334,6 +343,9 @@ impl PartialEq for PreparedPlanCacheEnvironment {
             isolation_read_engines,
             sql_select_limit,
             in_transaction,
+            in_restricted_sql,
+            restricted_read_only,
+            super_read_only,
             pessimistic_transaction,
             shared_lock_promotion,
             repeatable_read,
@@ -361,6 +373,9 @@ impl PartialEq for PreparedPlanCacheEnvironment {
             && *isolation_read_engines == other.isolation_read_engines
             && *sql_select_limit == other.sql_select_limit
             && *in_transaction == other.in_transaction
+            && *in_restricted_sql == other.in_restricted_sql
+            && *restricted_read_only == other.restricted_read_only
+            && *super_read_only == other.super_read_only
             && *pessimistic_transaction == other.pessimistic_transaction
             && *shared_lock_promotion == other.shared_lock_promotion
             && *repeatable_read == other.repeatable_read
@@ -436,6 +451,9 @@ impl PreparedPlanCacheEnvironment {
             isolation_read_engines: String::new(),
             sql_select_limit: String::new(),
             in_transaction: false,
+            in_restricted_sql: false,
+            restricted_read_only: false,
+            super_read_only: false,
             pessimistic_transaction: false,
             shared_lock_promotion: false,
             repeatable_read: false,
@@ -450,6 +468,23 @@ impl PreparedPlanCacheEnvironment {
             enable_subquery: true,
             stats_hash_objective: StatsHashObjective::default(),
         }
+    }
+
+    /// Go NewPlanCacheKey includes InRestrictedSQL, RestrictedReadOnly, and
+    /// VarTiDBSuperReadOnly so plans built under different read-only states
+    /// never share a cache entry.
+    #[must_use]
+    pub const fn with_read_only_mode(
+        mut self,
+        in_restricted_sql: bool,
+        restricted_read_only: bool,
+        super_read_only: bool,
+    ) -> Self {
+        self.in_restricted_sql = in_restricted_sql;
+        self.restricted_read_only = restricted_read_only;
+        self.super_read_only = super_read_only;
+        self.cached_hash = CachedEnvHash::empty();
+        self
     }
 
     /// Go NewPlanCacheKey includes ForeignKeyChecks because it changes the
@@ -1217,6 +1252,9 @@ pub struct PreparedPlanCacheEnvironmentCache {
     vars_generation: u64,
     blacklist_generation: u64,
     in_transaction: bool,
+    in_restricted_sql: bool,
+    restricted_read_only: bool,
+    super_read_only: bool,
     pessimistic_transaction: bool,
     autocommit: bool,
     environment: Option<std::sync::Arc<PreparedPlanCacheEnvironment>>,
@@ -1293,12 +1331,18 @@ pub fn prepared_plan_cache_environment<S: PlanCacheSessionContext + ?Sized>(
     let vars_generation = session.get_session_vars().generation();
     let blacklist_generation = session.pushdown_blacklist_generation();
     let in_transaction = session.txn_active();
+    let in_restricted_sql = session.get_session_vars().restricted_sql;
+    let restricted_read_only = session.get_session_vars().restricted_read_only();
+    let super_read_only = session.get_session_vars().super_read_only();
     let autocommit = session.is_autocommit_txn();
     let pessimistic_transaction = session.txn_is_pessimistic();
     if let Some(cached) = session.plan_cache_environment_memo().borrow().as_ref() {
         if cached.vars_generation == vars_generation
             && cached.blacklist_generation == blacklist_generation
             && cached.in_transaction == in_transaction
+            && cached.in_restricted_sql == in_restricted_sql
+            && cached.restricted_read_only == restricted_read_only
+            && cached.super_read_only == super_read_only
             && cached.autocommit == autocommit
             && cached.pessimistic_transaction == pessimistic_transaction
         {
@@ -1333,6 +1377,7 @@ pub fn prepared_plan_cache_environment<S: PlanCacheSessionContext + ?Sized>(
                     .to_owned(),
             )
             .with_pessimistic_transaction(pessimistic_transaction)
+            .with_read_only_mode(in_restricted_sql, restricted_read_only, super_read_only)
             .with_repeatable_read(
                 session.get_session_vars().isolation_level_for_new_txn(in_transaction) == "REPEATABLE-READ",
             )
@@ -1406,6 +1451,9 @@ pub fn prepared_plan_cache_environment<S: PlanCacheSessionContext + ?Sized>(
         vars_generation,
         blacklist_generation,
         in_transaction,
+        in_restricted_sql,
+        restricted_read_only,
+        super_read_only,
         pessimistic_transaction,
         autocommit,
         environment: environment.clone(),
@@ -1454,5 +1502,22 @@ mod cached_env_hash_tests {
             .with_enable_alternative_logical_plans(base.enable_alternative_logical_plans);
         assert_eq!(base, restored);
         assert_eq!(h_default, restored.env_hash());
+    }
+
+    #[test]
+    fn with_read_only_mode_invalidates_cached_env_hash() {
+        let base = PreparedPlanCacheEnvironment::default();
+        let h_default = base.env_hash();
+        for (restricted_sql, restricted_ro, super_ro) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let toggled = base
+                .clone()
+                .with_read_only_mode(restricted_sql, restricted_ro, super_ro);
+            assert_ne!(base, toggled);
+            assert_ne!(h_default, toggled.env_hash());
+        }
     }
 }

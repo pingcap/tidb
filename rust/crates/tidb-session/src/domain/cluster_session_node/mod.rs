@@ -1225,6 +1225,18 @@ impl<'s> ClusterServerSession<'s> {
         };
         match control {
             Some(TransactionControl::Commit) => {
+                // Go `allowInReadOnlyMode` (`CommitStmt` case): reject a
+                // non-read-only commit under global read-only mode and roll
+                // back the transaction.
+                if self.node.txn.has_pending_writes() && self.session.is_restricted_by_read_only_mode() {
+                    drop(simple_exec.take());
+                    let _ = self.discard_explicit();
+                    self.session.refresh_process_status();
+                    return Err(
+                        tidb_terror::MysqlError::from_terror(&tidb_plannererrors::ERR_SQLIN_READ_ONLY_MODE)
+                            .into(),
+                    );
+                }
                 // Go `executeCommit` only leaves the transaction; `finishStmt`
                 // then commits it under `session.CommitTxn`, and
                 // `doCommitWithRetry` opens its region only over a valid
@@ -1971,6 +1983,9 @@ impl<'s> ClusterServerSession<'s> {
             self.session
                 .validate_statement_read_only_in_staleness(stmt)
                 .map_err(map_error)?;
+            self.session
+                .validate_statement_read_only_mode(stmt)
+                .map_err(map_error)?;
             self.accept_local_infile_parsed(sql, stmt)?;
             self.node.parked_local_infile = Some(ParkedLocalInfile {
                 sql: sql.to_owned(),
@@ -2248,6 +2263,23 @@ impl<'s> ClusterServerSession<'s> {
             self.session
                 .validate_execute_read_only_in_staleness(prepared)
                 .map_err(map_error)?;
+        }
+        // Go `planner.Optimize` -> `allowInReadOnlyMode` for binary-protocol
+        // prepared statements (including plan-cache hits).
+        if self.session.is_restricted_by_read_only_mode() {
+            let parsed;
+            let prepared = match statement.template().or_else(|| statement.transaction_control()) {
+                Some(retained) => Some(retained),
+                None => {
+                    parsed = (*self.session).parse_statement(statement.sql()).ok();
+                    parsed.as_ref()
+                }
+            };
+            if let Some(prepared) = prepared {
+                self.session
+                    .validate_statement_read_only_mode(prepared)
+                    .map_err(map_error)?;
+            }
         }
         let process_statement = self
             .session
@@ -2975,6 +3007,10 @@ impl<'s> ClusterServerSession<'s> {
         self
             .session
             .validate_statement_read_only_in_staleness(stmt)
+            .map_err(map_error)?;
+        self
+            .session
+            .validate_statement_read_only_mode(stmt)
             .map_err(map_error)?;
         self
             .session

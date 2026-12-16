@@ -982,6 +982,13 @@ impl TxnManager {
         }
     }
 
+    /// Whether the current transaction has staged or pipelined writes (Go
+    /// `!txn.IsReadOnly()`).
+    #[must_use]
+    pub fn has_pending_writes(&self) -> bool {
+        !self.buffer.is_empty() || self.buffer.is_pipelined()
+    }
+
     /// Commits the autocommit statement's implicit transaction when the
     /// session is not inside `BEGIN`: the statement's `CommitTxn` (Go
     /// `autoCommitAfterStmt`).
@@ -1030,6 +1037,24 @@ impl TxnManager {
             session.finish_txn_fair_locking(true);
             return Ok(());
         };
+        // Go `session.CommitTxn` (`pkg/session/session.go:544-554`): re-check
+        // read-only mode before committing a non-read-only autocommit txn.
+        if self.has_pending_writes() && session.is_restricted_by_read_only_mode() {
+            self.pin = None;
+            self.buffer
+                .set_memory_footprint_change_hook(std::sync::Arc::new(|_: u64| {}));
+            let _ = transaction.rollback();
+            self.buffer.reset();
+            session.clear_table_delta();
+            session.reset_txn_fair_locking();
+            if let Some(observer) = session.transaction_observer() {
+                observer.finished();
+            }
+            return Err(
+                tidb_terror::MysqlError::from_terror(&tidb_plannererrors::ERR_SQLIN_READ_ONLY_MODE)
+                    .into(),
+            );
+        }
         let pipelined = self.buffer.is_pipelined();
         if !pipelined {
             let skipped_mdl_table_ids = self.note_skipped_mdl_tables(hooks);
@@ -1126,6 +1151,19 @@ impl TxnManager {
         session: &mut Session,
         hooks: &dyn CommitHooks,
     ) -> Result<(), SqlQueryError> {
+        // Go `session.CommitTxn` (`pkg/session/session.go:544-554`): prevent a
+        // non-read-only explicit transaction from committing after read-only
+        // mode is enabled.
+        if self.explicit().is_some()
+            && self.has_pending_writes()
+            && session.is_restricted_by_read_only_mode()
+        {
+            let _ = self.rollback_explicit(session);
+            return Err(
+                tidb_terror::MysqlError::from_terror(&tidb_plannererrors::ERR_SQLIN_READ_ONLY_MODE)
+                    .into(),
+            );
+        }
         session.current_tso().clear();
         // Read before the transaction's pin releases the connection's
         // related-table record, where the skipped tables live.

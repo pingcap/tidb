@@ -1828,6 +1828,7 @@ impl Session {
         self.stmt_ctx_shared
             .set_preserve_found_rows(preserve_found_rows(&stmt));
         self.check_sem_stmt(sql, &stmt)?;
+        self.validate_statement_read_only_mode(&stmt)?;
         for warning in tidb_planner::optimize::filter_sem_restricted_hints(&mut stmt) {
             self.append_warning(WarningLevel::Warning, 1105, warning);
         }
@@ -3083,6 +3084,60 @@ impl Session {
         {
             return Err(DriverError::unsupported(
                 "only support read-only statement during read-only staleness transactions",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether cluster read-only mode (`tidb_restricted_read_only` or
+    /// `tidb_super_read_only`) restricts writes on this session
+    /// (Go `planner.Optimize` / `session.CommitTxn`).
+    #[must_use]
+    pub fn is_restricted_by_read_only_mode(&self) -> bool {
+        if self.vars.restricted_sql
+            || (!self.vars.restricted_read_only() && !self.vars.super_read_only())
+        {
+            return false;
+        }
+        // Go `allowInReadOnlyMode` / `CommitTxn`: without a privilege manager
+        // (in-process bootstrap/test sessions) or when the user holds explicit
+        // `RESTRICTED_REPLICA_WRITER_ADMIN`, read-only mode does not block.
+        if self.privilege_context().is_none() || self.has_explicit_replica_writer_admin() {
+            return false;
+        }
+        true
+    }
+
+    /// Go `planner.Optimize` -> `allowInReadOnlyMode` (`pkg/planner/optimize.go:147,424`).
+    pub fn validate_statement_read_only_mode(&self, stmt: &Stmt) -> Result<(), DriverError> {
+        if !self.is_restricted_by_read_only_mode() {
+            return Ok(());
+        }
+        let allowed = match stmt {
+            Stmt::Session(session) => match session.as_ref() {
+                tidb_ast::SessionStmt::Set(_)
+                | tidb_ast::SessionStmt::Use(_)
+                | tidb_ast::SessionStmt::Prepare { .. }
+                | tidb_ast::SessionStmt::Begin(_)
+                | tidb_ast::SessionStmt::Rollback { .. }
+                | tidb_ast::SessionStmt::Commit(_) => true,
+                tidb_ast::SessionStmt::Execute { name, .. } => self
+                    .prepared_statements
+                    .get(name)
+                    .is_some_and(|prepared| prepared.statement.is_read_only(false)),
+                _ => false,
+            },
+            Stmt::Admin(admin) => match admin.as_ref() {
+                tidb_ast::AdminStmt::AnalyzeTable(_)
+                | tidb_ast::AdminStmt::CreateBinding(_)
+                | tidb_ast::AdminStmt::DropBinding(_) => true,
+                _ => stmt.is_read_only(false),
+            },
+            _ => stmt.is_read_only(false),
+        };
+        if !allowed {
+            return Err(DriverError::from(
+                tidb_plannererrors::ERR_SQLIN_READ_ONLY_MODE.gen_with_stack_by_args(&[]),
             ));
         }
         Ok(())

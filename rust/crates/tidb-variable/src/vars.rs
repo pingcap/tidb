@@ -2135,6 +2135,18 @@ impl SessionVars {
         self.globals().enable_noop_variables()
     }
 
+    /// Go `vardef.RestrictedReadOnly` (`tidb_restricted_read_only`).
+    #[must_use]
+    pub fn restricted_read_only(&self) -> bool {
+        self.globals().restricted_read_only()
+    }
+
+    /// Go `vardef.VarTiDBSuperReadOnly` (`tidb_super_read_only`).
+    #[must_use]
+    pub fn super_read_only(&self) -> bool {
+        self.globals().super_read_only()
+    }
+
     /// Go's typed `tidb_enable_instance_plan_cache` global switch.
     #[must_use]
     pub fn enable_instance_plan_cache(&self) -> bool {

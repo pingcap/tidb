@@ -100,6 +100,18 @@ pub trait GlobalVarAccessor: crate::GlobalSysvarAccessor + std::fmt::Debug {
     /// Go's typed `vardef.EnableResourceControlStrictMode`.
     fn resource_control_strict_mode(&self) -> bool;
 
+    /// Go's typed `vardef.RestrictedReadOnly` (`tidb_restricted_read_only`).
+    fn restricted_read_only(&self) -> bool {
+        self.get(tidb_vardef::tidb_vars::TIDB_RESTRICTED_READ_ONLY)
+            .is_ok_and(|value| value.eq_ignore_ascii_case("on") || value == "1")
+    }
+
+    /// Go's typed `vardef.VarTiDBSuperReadOnly` (`tidb_super_read_only`).
+    fn super_read_only(&self) -> bool {
+        self.get(tidb_vardef::tidb_vars::TIDB_SUPER_READ_ONLY)
+            .is_ok_and(|value| value.eq_ignore_ascii_case("on") || value == "1")
+    }
+
     /// Go's typed `tidb_enable_instance_plan_cache` global switch.
     fn enable_instance_plan_cache(&self) -> bool {
         self.get("tidb_enable_instance_plan_cache")
