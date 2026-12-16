@@ -94,6 +94,77 @@ func TestCorrelateAlternativeChoosesApply(t *testing.T) {
 	tk.MustQuery(sql).Check(testkit.Rows("1 1"))
 }
 
+func TestCorrelateNotIn(t *testing.T) {
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk.MustExec("use test")
+	tk.MustExec("create table files (id int primary key, state int not null, key(state))")
+	tk.MustExec("create table batches (id int primary key, file_id int not null, key(file_id))")
+	tk.MustExec("create table entries (batch_id int not null, txn_type int not null, key(batch_id, txn_type))")
+	tk.MustExec("insert into files values (1,1),(2,1),(3,1),(4,2)")
+	tk.MustExec("insert into batches values (10,1),(20,2),(40,4)")
+	tk.MustExec("insert into entries values (10,1),(10,1),(20,2),(40,1)")
+
+	// File 1 matches twice, file 2 has only a different transaction type,
+	// and file 3 has no batches.
+	const query = `select f.id from files f
+		where f.state = 1 and f.id not in (
+			select f2.id from files f2
+			join batches b on b.file_id = f2.id
+			join entries e on e.batch_id = b.id
+			where e.txn_type = 1
+		) limit 1000`
+	tk.MustExec("set tidb_opt_enable_alternative_logical_plans = OFF")
+	tk.MustQuery("explain format='brief' " + query).CheckNotContain("Apply")
+	tk.MustQuery(query).Sort().Check(testkit.Rows("2", "3"))
+
+	tk.MustExec("set tidb_opt_enable_alternative_logical_plans = ON")
+	plan := tk.MustQuery("explain format='brief' " + query).String()
+	require.Regexp(t, `Apply .*anti semi join`, plan)
+	require.Regexp(t, `Limit\(Probe\) .*offset:0, count:1\b`, plan)
+	require.Contains(t, plan, "range: decided by [eq(test.batches.file_id, test.files.id)]")
+	tk.MustQuery(query).Sort().Check(testkit.Rows("2", "3"))
+	require.True(t, tk.Session().GetSessionVars().StmtCtx.AlternativeLogicalPlanPreferCorrelate)
+
+	tk.MustExec("delete from entries")
+	tk.MustQuery(query).Sort().Check(testkit.Rows("1", "2", "3"))
+}
+
+func TestCorrelateNotInEligibility(t *testing.T) {
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk.MustExec("use test")
+	tk.MustExec("set tidb_opt_enable_alternative_logical_plans = ON")
+	tk.MustExec("create table t (a int primary key, b int)")
+	tk.MustExec("create table s (a int primary key, b int)")
+	tk.MustExec("insert into t values (1,1), (2,null), (3,3)")
+	tk.MustExec("insert into s values (1,1), (2,null)")
+
+	// A nullable key on either side can make NOT IN return UNKNOWN.
+	// A left join can also introduce NULLs into a primary key.
+	for _, tc := range []struct {
+		sql  string
+		want []string
+	}{
+		{"select a from t where a not in (select b from s)", nil},
+		{"select a from t where b not in (select a from s)", []string{"3"}},
+		{"select a from t where a not in (select s.a from t left join s on t.a=s.a)", nil},
+		{"select t.a from t left join s on t.a=s.a where s.a not in (select a from s)", nil},
+		{"select a not in (select a from s) from t", []string{"0", "0", "1"}},
+		{"select a from t where (a,a) not in (select a,a from s)", []string{"3"}},
+		{"select a from t where a not in (select a from s where s.a=t.a)", []string{"3"}},
+		{"select a from t where a not in (select a from s order by a limit 1 offset 1)", []string{"1", "3"}},
+		{"select a from t where a not in (select a from s where rand() < 0)", []string{"1", "2", "3"}},
+		{"select a from t where a not in (select max(a) from s)", []string{"1", "3"}},
+		{"select a from t where a not in (select cast(a as char) from s)", []string{"3"}},
+	} {
+		tk.MustQuery(tc.sql).Sort().Check(testkit.Rows(tc.want...))
+		require.False(t, tk.Session().GetSessionVars().StmtCtx.AlternativeLogicalPlanPreferCorrelate, tc.sql)
+	}
+
+	// The first predicate triggers the round. The second still needs NULL-aware semantics.
+	tk.MustQuery("select a from t where a not in (select a from s) and a not in (select b from s)").Check(testkit.Rows())
+	require.True(t, tk.Session().GetSessionVars().StmtCtx.AlternativeLogicalPlanPreferCorrelate)
+}
+
 func TestCorrelatedInApplyEliminatesDistinct(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)

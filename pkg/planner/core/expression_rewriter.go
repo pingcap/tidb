@@ -1793,6 +1793,56 @@ func exposeInSubqueryOuterHandle(p base.LogicalPlan) []*expression.Column {
 	return nil
 }
 
+// buildInSubqueryConditions marks nullable comparisons with InOperand.
+// Only correlate a single ordinary column equality without type coercion.
+func canCorrelateNotIn(conds []expression.Expression, inner base.LogicalPlan) bool {
+	if len(conds) != 1 {
+		return false
+	}
+	eq, ok := conds[0].(*expression.ScalarFunction)
+	if !ok || eq.FuncName.L != ast.EQ {
+		return false
+	}
+	left, right, ok := expression.IsColOpCol(eq)
+	if !ok || left.InOperand || right.InOperand || !left.RetType.Equal(right.RetType) {
+		return false
+	}
+	return canProbeNotInInner(inner)
+}
+
+// Probing per outer key can change how often expressions run. Accept only
+// simple joins and filters, without barriers such as LIMIT or aggregation.
+func canProbeNotInInner(p base.LogicalPlan) bool {
+	stable := func(e expression.Expression) bool {
+		return !e.IsCorrelated() && expression.IsImmutableFunc(e)
+	}
+	switch x := p.(type) {
+	case *logicalop.DataSource:
+		return true
+	case *logicalop.LogicalProjection:
+		for _, expr := range x.Exprs {
+			if _, ok := expr.(*expression.Column); !ok {
+				return false
+			}
+		}
+	case *logicalop.LogicalSelection:
+		if !sliceutil.AllOf(x.Conditions, stable) {
+			return false
+		}
+	case *logicalop.LogicalJoin:
+		// EqualConditions are already column equalities.
+		if x.JoinType != base.InnerJoin ||
+			!sliceutil.AllOf(x.LeftConditions, stable) ||
+			!sliceutil.AllOf(x.RightConditions, stable) ||
+			!sliceutil.AllOf(x.OtherConditions, stable) {
+			return false
+		}
+	default:
+		return false
+	}
+	return sliceutil.AllOf(p.Children(), canProbeNotInInner)
+}
+
 func (er *expressionRewriter) handleInSubquery(ctx context.Context, planCtx *exprRewriterPlanCtx, v *ast.PatternInExpr) bool {
 	intest.AssertNotNil(planCtx)
 	ci := planCtx.builder.prepareCTECheckForSubQuery()
@@ -1929,22 +1979,30 @@ func (er *expressionRewriter) handleInSubquery(ctx context.Context, planCtx *exp
 			}
 		}
 	} else {
+		// A different subquery may have requested the correlate round for the
+		// whole statement. Check eligibility separately for each SemiApply.
+		preferCorrelate := false
+		if len(corCols) == 0 && !v.Not {
+			sessVars.RecordRelevantOptVar(vardef.TiDBOptEnableAlternativeLogicalPlans)
+			preferCorrelate = sessVars.EnableCorrelateSubquery && projectionIsImmutable(np) && inSubqueryPredicatesAreImmutable(np)
+		} else if len(corCols) == 0 && v.Not && !asScalar && lLen == 1 {
+			evalCtx := er.sctx.GetEvalCtx()
+			lhs, rhs := lexpr.GetType(evalCtx), np.Schema().Columns[0].GetType(evalCtx)
+			if collate.CompatibleCollate(lhs.GetCollate(), rhs.GetCollate()) && canCorrelateNotIn(onConds, np) {
+				sessVars.RecordRelevantOptVar(vardef.TiDBOptEnableAlternativeLogicalPlans)
+				if sessVars.EnableAlternativeLogicalPlans {
+					sessVars.StmtCtx.MarkAlternativeLogicalPlanPreferCorrelate()
+				}
+				preferCorrelate = sessVars.EnableCorrelateSubquery
+			}
+		}
 		semiRewrite := hintFlags&hint.HintFlagSemiJoinRewrite > 0
 		planCtx.plan, er.err = planCtx.builder.buildSemiApply(planCtx.plan, np, onConds, asScalar, v.Not, semiRewrite, noDecorrelate)
 		if er.err != nil {
 			return true
 		}
-		// When EnableCorrelateSubquery is ON (set by the correlate alternative round)
-		// and the subquery is non-correlated, mark the join so that CorrelateSolver
-		// converts it to a correlated Apply.
-		if len(corCols) == 0 && !v.Not {
-			planCtx.builder.ctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptEnableAlternativeLogicalPlans)
-			if planCtx.builder.ctx.GetSessionVars().EnableCorrelateSubquery {
-				if ap, ok := planCtx.plan.(*logicalop.LogicalApply); ok {
-					// Another IN may have requested this round for the whole statement.
-					ap.PreferCorrelate = projectionIsImmutable(np) && inSubqueryPredicatesAreImmutable(np)
-				}
-			}
+		if ap, ok := planCtx.plan.(*logicalop.LogicalApply); ok {
+			ap.PreferCorrelate = preferCorrelate
 		}
 	}
 
