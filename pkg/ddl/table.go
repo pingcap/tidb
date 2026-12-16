@@ -1492,7 +1492,12 @@ func onModifyTableComment(jobCtx *jobContext, job *model.Job) (ver int64, _ erro
 	return ver, nil
 }
 
-func onModifyTableCharsetAndCollate(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
+func isColumnAffectedByCharsetConversion(col *model.ColumnInfo, toCharset, toCollate string) bool {
+	return col != nil && col.State == model.StatePublic && field_types.HasCharset(&col.FieldType) &&
+		(!strings.EqualFold(col.GetCharset(), toCharset) || !strings.EqualFold(col.GetCollate(), toCollate))
+}
+
+func (w *worker) onModifyTableCharsetAndCollate(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
 	args, err := model.GetModifyTableCharsetAndCollateArgs(job)
 	if err != nil {
 		job.State = model.JobStateCancelled
@@ -1516,10 +1521,34 @@ func onModifyTableCharsetAndCollate(jobCtx *jobContext, job *model.Job) (ver int
 		job.State = model.JobStateCancelled
 		return ver, errors.Trace(err)
 	}
-
 	if job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible {
 		job.MarkNonRevertible()
 		return ver, nil
+	}
+
+	var affectedColumnIDs map[int64]struct{}
+	if needsOverwriteCols {
+		// Preceding DROP sub-jobs have already made their columns non-public
+		// in this transaction. The parent must keep these writes revertible
+		// until the policy check passes.
+		affectedColumnIDs = make(map[int64]struct{})
+		for _, col := range tblInfo.Columns {
+			if isColumnAffectedByCharsetConversion(col, toCharset, toCollate) {
+				affectedColumnIDs[col.ID] = struct{}{}
+			}
+		}
+	}
+	if len(affectedColumnIDs) > 0 {
+		policies, err := w.getMaskingPoliciesByTableIDFromSysTable(jobCtx.stepCtx, tblInfo.ID)
+		if err != nil {
+			return ver, errors.Trace(err)
+		}
+		for _, policy := range policies {
+			if _, affected := affectedColumnIDs[policy.ColumnID]; affected {
+				job.State = model.JobStateCancelled
+				return ver, dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("masked column charset/collation change is forbidden")
+			}
+		}
 	}
 
 	tblInfo.Charset = toCharset

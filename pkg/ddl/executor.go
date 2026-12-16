@@ -4338,6 +4338,21 @@ func (e *executor) AlterTableCharsetAndCollate(ctx sessionctx.Context, ident ast
 	if doNothing {
 		return nil
 	}
+	// Combined ALTER reaches its actual column states in the owner's batch.
+	if needsOverwriteCols && ctx.GetSessionVars().StmtCtx.MultiSchemaInfo == nil {
+		for _, col := range tb.Meta().Columns {
+			if !isColumnAffectedByCharsetConversion(col, toCharset, toCollate) {
+				continue
+			}
+			_, masked, err := is.MaskingPolicyByTableColumn(e.ctx, tb.Meta().ID, col.ID)
+			if err != nil {
+				return errors.Trace(err)
+			}
+			if masked {
+				return dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("masked column charset/collation change is forbidden")
+			}
+		}
+	}
 
 	job := &model.Job{
 		Version:        model.GetJobVerInUse(),
@@ -4356,6 +4371,7 @@ func (e *executor) AlterTableCharsetAndCollate(ctx sessionctx.Context, ident ast
 		ToCollate:          toCollate,
 		NeedsOverwriteCols: needsOverwriteCols,
 	}
+	failpoint.InjectCall("beforeSubmitModifyTableCharsetAndCollateJob")
 	err = e.doDDLJob2(ctx, job, args)
 	return errors.Trace(err)
 }
@@ -5885,12 +5901,6 @@ func (e *executor) createColumnarIndex(ctx sessionctx.Context, ti ast.Ident, ind
 	default:
 		return dbterror.ErrUnsupportedIndexType.GenWithStackByArgs(indexOption.Tp)
 	}
-	if columnarIndexType == model.ColumnarIndexTypeFulltext {
-		if err := checkFullTextSupportedInStarter(); err != nil {
-			return errors.Trace(err)
-		}
-	}
-
 	if err := checkTableTypeForColumnarIndex(tblInfo); err != nil {
 		return errors.Trace(err)
 	}
@@ -7782,7 +7792,7 @@ func (e *executor) ModifyMaskingPolicyExpression(ctx sessionctx.Context, ident a
 	}
 
 	// Validate and restore the new expression.
-	exprStr, err := restoreMaskingExpression(spec.MaskingPolicyExpr)
+	exprStr, err := checkAndRestoreMaskingExpression(spec.MaskingPolicyExpr)
 	if err != nil {
 		return errors.Trace(err)
 	}

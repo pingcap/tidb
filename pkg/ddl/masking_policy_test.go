@@ -83,6 +83,199 @@ func TestMaskingPolicyCaseExpression(t *testing.T) {
 		Check(testkit.Rows("1"))
 }
 
+func TestMaskingPolicyUnsupportedExpressions(t *testing.T) {
+	operations := []struct {
+		name           string
+		existingPolicy bool
+		sql            string
+	}{
+		{name: "create", sql: "create masking policy p_masking on t_masking(c) as %s"},
+		{name: "create_disabled", sql: "create masking policy p_masking on t_masking(c) as %s disable"},
+		{name: "replace", existingPolicy: true, sql: "create or replace masking policy p_masking on t_masking(c) as %s"},
+		{name: "modify", existingPolicy: true, sql: "alter table t_masking modify masking policy p_masking set expression=%s"},
+	}
+	for _, operation := range operations {
+		t.Run("implicit_commit/"+operation.name, func(t *testing.T) {
+			store := testkit.CreateMockStore(t)
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table t_masking(c bigint, b bigint default 10)")
+			if operation.existingPolicy {
+				tk.MustExec("create masking policy p_masking on t_masking(c) as c")
+			}
+			tk.MustExec("begin")
+			tk.MustExec("insert into t_masking(c) values (7)")
+			tk.MustGetErrCode(fmt.Sprintf(operation.sql, "default(b)"), errno.ErrUnsupportedDDLOperation)
+			tk.MustExec("rollback")
+			observer := testkit.NewTestKit(t, store)
+			observer.MustQuery("select count(*) from test.t_masking").Check(testkit.Rows("1"))
+		})
+	}
+
+	for _, tc := range []struct {
+		name, sql string
+		action    model.ActionType
+	}{
+		{"create", "create masking policy p on t(c) as c", model.ActionCreateMaskingPolicy},
+		{"modify", "alter table t modify masking policy p set expression=c+1", model.ActionAlterMaskingPolicy},
+	} {
+		t.Run("owner_validation/"+tc.name, func(t *testing.T) {
+			store := testkit.CreateMockStore(t)
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table t(c bigint default 10)")
+			if tc.action == model.ActionAlterMaskingPolicy {
+				tk.MustExec("create masking policy p on t(c) as c")
+			}
+			const policy = "select policy_id, column_id, expression, status, updated_at from mysql.tidb_masking_policy where policy_name='p'"
+			before := tk.MustQuery(policy).Rows()
+			var injected atomic.Bool
+			// Simulate a persisted job from an older submitter that accepted DEFAULT().
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+				if job.Type != tc.action {
+					return
+				}
+				args, err := model.GetMaskingPolicyArgs(job)
+				if err != nil || args.Policy == nil {
+					return
+				}
+				args.Policy.Expression = "DEFAULT(c)"
+				job.FillArgs(args)
+				_, err = job.Encode(true)
+				injected.Store(err == nil)
+			})
+			tk.MustGetErrCode(tc.sql, errno.ErrUnsupportedDDLOperation)
+			require.True(t, injected.Load())
+			tk.MustQuery(policy).Check(before)
+		})
+	}
+
+	for _, expr := range []string{
+		"default(c)",
+		"DEFAULT(test.t_masking.c)",
+		"concat(default(t_masking.c), c)",
+		"case when 1 then c else default(c) end",
+		"nextval(s_unsupported)",
+		"NeXtVaL(test.s_unsupported)",
+		"next value for s_unsupported",
+		"ifnull(c, nextval(s_unsupported))",
+		"if(1, c, nextval(s_unsupported))",
+		"setval(s_unsupported, 50)",
+		"LaStVaL(s_unsupported)",
+		"nextval(s_missing)",
+		"`lastval`('s_unsupported')",
+	} {
+		for _, operation := range operations {
+			t.Run(expr+"/"+operation.name, func(t *testing.T) {
+				store := testkit.CreateMockStore(t)
+				tk := testkit.NewTestKit(t, store)
+				tk.MustExec("use test")
+				tk.MustExec("create sequence s_unsupported start with 11 nocache")
+				tk.MustExec("create table t_masking(c bigint not null default 10)")
+				tk.MustExec("insert into t_masking values (7)")
+				result := "7"
+				if operation.existingPolicy {
+					tk.MustExec("create masking policy p_masking on t_masking(c) as c * 0")
+					result = "0"
+				}
+				query := "select column_id, column_name, expression, status from mysql.tidb_masking_policy where policy_name='p_masking'"
+				before := tk.MustQuery(query).Rows()
+				sql := fmt.Sprintf(operation.sql, expr)
+				tk.MustGetErrCode(sql, errno.ErrUnsupportedDDLOperation)
+				tk.MustQuery(query).Check(before)
+				tk.MustQuery("select c from t_masking").Check(testkit.Rows(result))
+				tk.MustQuery("select nextval(s_unsupported)").Check(testkit.Rows("11"))
+			})
+		}
+	}
+
+	for _, exhausted := range []bool{false, true} {
+		for _, operation := range operations {
+			t.Run(fmt.Sprintf("sequence_default/exhausted=%t/%s", exhausted, operation.name), func(t *testing.T) {
+				store := testkit.CreateMockStore(t)
+				tk := testkit.NewTestKit(t, store)
+				tk.MustExec("use test")
+				tk.MustExec("create sequence s_default start with 11 maxvalue 20 nocache")
+				tk.MustExec("create table t_masking(c bigint default next value for s_default)")
+				tk.MustExec("insert into t_masking values (7)")
+				result := "7"
+				if operation.existingPolicy {
+					tk.MustExec("create masking policy p_masking on t_masking(c) as c * 0 restrict on (ctas)")
+					result = "0"
+				}
+				if exhausted {
+					tk.MustQuery("select setval(s_default, 20)").Check(testkit.Rows("20"))
+				}
+				query := "select policy_id, db_name, table_name, table_id, column_name, column_id, expression, status, masking_type, restrict_on, created_at, updated_at, created_by from mysql.tidb_masking_policy where policy_name='p_masking'"
+				before := tk.MustQuery(query).Rows()
+				for _, expr := range []string{"default(c)", "nextval(s_default)"} {
+					sql := fmt.Sprintf(operation.sql, expr)
+					tk.MustGetErrCode(sql, errno.ErrUnsupportedDDLOperation)
+					tk.MustQuery(query).Check(before)
+					tk.MustQuery("select c from t_masking").Check(testkit.Rows(result))
+				}
+				tk.MustQuery("select lastval(s_default)").Check(testkit.Rows("<nil>"))
+				if exhausted {
+					require.EqualError(t, tk.QueryToErr("select nextval(s_default)"), "[table:4135]Sequence 'test.s_default' has run out")
+				} else {
+					tk.MustQuery("select nextval(s_default)").Check(testkit.Rows("11"))
+				}
+			})
+		}
+	}
+
+	t.Run("supported_defaults_and_literals", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create sequence s_default start with 11 nocache")
+		tk.MustExec("create table t_default(c bigint default next value for s_default)")
+		tk.MustExec("create masking policy p_default on t_default(c) as c * 0")
+		tk.MustExec("insert into t_default values (default)")
+		tk.MustQuery("select c from t_default").Check(testkit.Rows("0"))
+		tk.MustExec("alter table t_default disable masking policy p_default")
+		tk.MustQuery("select c from t_default").Check(testkit.Rows("11"))
+		tk.MustQuery("select nextval(s_default)").Check(testkit.Rows("12"))
+		tk.MustQuery("select `lastval`('s_default')").Check(testkit.Rows("12"))
+		tk.MustGetErrCode("select nextval(s_missing)", errno.ErrNoSuchTable)
+		tk.MustExec("create table t_literal(c bigint default 10)")
+		tk.MustExec("insert into t_literal values (default)")
+		tk.MustQuery("select c, default(c) from t_literal").Check(testkit.Rows("10 10"))
+		tk.MustExec("create masking policy p_literal on t_literal(c) as concat('DEFAULT(c) NEXTVAL(s_default)', c)")
+		tk.MustQuery("select c from t_literal").Check(testkit.Rows("DEFAULT(c) NEXTVAL(s_default)10"))
+	})
+
+	t.Run("expression_default", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table t_expr(c varchar(36) default (uuid()))")
+		tk.MustExec("insert into t_expr values (default)")
+		tk.MustQuery("select length(c), length(default(c)) from t_expr").Check(testkit.Rows("36 36"))
+		tk.MustGetErrCode("create masking policy p_expr on t_expr(c) as default(c)", errno.ErrUnsupportedDDLOperation)
+		tk.MustExec("create masking policy p_expr on t_expr(c) as mask_full(c)")
+		tk.MustQuery("select c from t_expr").Check(testkit.Rows(strings.Repeat("X", 36)))
+	})
+
+	const legacySequenceExpr = "NEXTVAL(test.s_enable)"
+	t.Run("enable_legacy/"+legacySequenceExpr, func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create sequence s_enable start with 11 nocache")
+		tk.MustExec("create table t_enable(c bigint)")
+		tk.MustExec("create masking policy p_enable on t_enable(c) as c disable")
+		// Simulate a disabled policy persisted by an older binary and refresh the policy snapshot.
+		tk.MustExec("update mysql.tidb_masking_policy set expression=? where policy_name='p_enable'", legacySequenceExpr)
+		tk.MustExec("alter table t_enable disable masking policy p_enable")
+
+		tk.MustExec("alter table t_enable enable masking policy p_enable")
+		tk.MustQuery("select expression, status from mysql.tidb_masking_policy where policy_name='p_enable'").
+			Check(testkit.Rows(legacySequenceExpr + " ENABLED"))
+		tk.MustQuery("select nextval(s_enable)").Check(testkit.Rows("11"))
+	})
+}
+
 func TestMaskingPolicyCreateWithRestrictOn(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
@@ -244,8 +437,8 @@ func TestMaskingPolicyRenameColumnUpdatesPolicy(t *testing.T) {
 		for _, tc := range []struct {
 			name, expr, rewritten, result string
 		}{
-			{"default", "default(c)", "DEFAULT(`c_new`)", "redacted"},
-			{"nested_default", "concat(default(c), '-', c)", "CONCAT(DEFAULT(`c_new`), _UTF8MB4'-', `c_new`)", "redacted-secret"},
+			{"column", "c", "`c_new`", "secret"},
+			{"nested_column", "concat(c, '-', c)", "CONCAT(`c_new`, _UTF8MB4'-', `c_new`)", "secret-secret"},
 		} {
 			for _, status := range []string{"enable", "disable"} {
 				t.Run(alter+"/"+tc.name+"/"+status, func(t *testing.T) {
@@ -293,6 +486,338 @@ func TestMaskingPolicyModifyColumnGuard(t *testing.T) {
 			"  `d` datetime(3) DEFAULT NULL /* MASKING POLICY `p_guard_d` ENABLED */\n" +
 			") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
 	))
+
+	t.Run("charset_collation_matrix", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table t_indexed_charset(c varchar(20), key idx(c)) charset utf8 collate utf8_bin")
+		tk.MustExec("insert into t_indexed_charset values ('secret')")
+		tk.MustExec("create masking policy p_indexed_charset on t_indexed_charset(c) as mask_full(c collate utf8_bin)")
+		const modifyCharset = "modify column c varchar(20) charset utf8mb4 collate utf8mb4_bin"
+		tk.MustGetErrCode("alter table t_indexed_charset "+modifyCharset, errno.ErrUnsupportedDDLOperation)
+		tk.MustQuery("select character_set_name, collation_name from information_schema.columns where table_schema='test' and table_name='t_indexed_charset'").
+			Check(testkit.Rows("utf8 utf8_bin"))
+		tk.MustQuery("select c from t_indexed_charset").Check(testkit.Rows("XXXXXX"))
+		tk.MustExec("admin check table t_indexed_charset")
+
+		tk.MustExec("create table t_charset(id int primary key, c varchar(20), key idx(id)) charset utf8 collate utf8_bin")
+		tk.MustExec("insert into t_charset values (1, 'secret')")
+		tk.MustExec("create masking policy p_charset on t_charset(c) as mask_full(c)")
+		checkRejected := func(want string, clauses ...string) {
+			t.Helper()
+			definition := tk.MustQuery("show create table t_charset").Rows()
+			const policySQL = "select table_id, column_id, column_name, expression, status from mysql.tidb_masking_policy where policy_name='p_charset'"
+			policy := tk.MustQuery(policySQL).Rows()
+			for _, clause := range clauses {
+				require.ErrorContains(t, tk.ExecToErr("alter table t_charset "+clause), "masked column", clause)
+				tk.MustQuery("show create table t_charset").Check(definition)
+				tk.MustQuery(policySQL).Check(policy)
+				tk.MustQuery("select c from t_charset").Check(testkit.Rows(want))
+				tk.MustExec("admin check table t_charset")
+			}
+		}
+		const changeCollation = "change column c renamed varchar(20) collate utf8_general_ci"
+		const convertCharset = "convert to charset utf8mb4 collate utf8mb4_bin"
+		checkRejected("XXXXXX",
+			modifyCharset,
+			"change column c renamed varchar(20) charset utf8mb4 collate utf8mb4_bin",
+			"modify column c varchar(20) collate utf8_general_ci",
+			changeCollation,
+			convertCharset,
+			"convert to charset utf8 collate utf8_general_ci",
+			"modify column c varchar(20) charset utf8mb4, add column d int",
+			"add column d int, convert to charset utf8mb4",
+			"convert to charset utf8mb4, modify column c varchar(20) charset utf8 collate utf8_bin",
+			"modify column c varchar(20) charset utf8mb4, convert to charset utf8 collate utf8_bin",
+			"convert to charset utf8mb4, default charset utf8 collate utf8_bin",
+			"convert to charset utf8mb4, convert to charset utf8 collate utf8_bin",
+		)
+		tk.MustExec("alter table t_charset disable masking policy p_charset")
+		checkRejected("secret", modifyCharset, changeCollation, convertCharset)
+		tk.MustExec("alter table t_charset drop masking policy p_charset")
+		tk.MustQuery("select c from t_charset").Check(testkit.Rows("secret"))
+		tk.MustExec("alter table t_charset " + convertCharset)
+		tk.MustExec("admin check table t_charset")
+	})
+
+	t.Run("charset_allowed_changes", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table t_allowed(c varchar(20), d int) charset utf8 collate utf8_bin")
+		tk.MustExec("insert into t_allowed values ('secret', 1)")
+		tk.MustExec("create masking policy p_allowed on t_allowed(c) as mask_full(c)")
+		tk.MustExec("alter table t_allowed change column c renamed varchar(20) charset utf8 collate utf8_bin")
+		tk.MustQuery("select renamed from t_allowed").Check(testkit.Rows("XXXXXX"))
+		tk.MustExec("alter table t_allowed rename column renamed to c")
+		for _, sql := range []string{
+			"alter table t_allowed modify column c varchar(20)",
+			"alter table t_allowed modify column c varchar(20) charset uTf8 collate UTF8_BIN",
+			"alter table t_allowed convert to charset utf8 collate utf8_bin",
+			"alter table t_allowed convert to charset utf8 collate utf8_bin, add column f int",
+			"alter table t_allowed modify column c varchar(20) charset utf8, add column e int",
+			"alter table t_allowed convert to charset utf8 collate utf8_bin, default charset utf8mb4 collate utf8mb4_bin",
+			"alter table t_allowed default charset utf8mb4 collate utf8mb4_bin",
+			"alter table t_allowed default collate utf8mb4_general_ci",
+		} {
+			tk.MustExec(sql)
+			tk.MustQuery("select character_set_name, collation_name from information_schema.columns where table_schema='test' and table_name='t_allowed' and column_name='c'").
+				Check(testkit.Rows("utf8 utf8_bin"))
+			tk.MustQuery("select c from t_allowed").Check(testkit.Rows("XXXXXX"))
+		}
+		// A matching table default does not make a column conversion a no-op.
+		tk.MustGetErrCode("alter table t_allowed convert to charset utf8mb4 collate utf8mb4_general_ci", errno.ErrUnsupportedDDLOperation)
+		tk.MustExec("alter table t_allowed disable masking policy p_allowed")
+		tk.MustGetErrCode("alter table t_allowed convert to charset utf8mb4 collate utf8mb4_bin", errno.ErrUnsupportedDDLOperation)
+		tk.MustExec("alter table t_allowed drop masking policy p_allowed")
+		tk.MustExec("alter table t_allowed modify column c varchar(20) charset utf8mb4 collate utf8mb4_bin")
+		tk.MustExec("alter table t_allowed convert to charset utf8mb4 collate utf8mb4_bin")
+		tk.MustQuery("select c from t_allowed").Check(testkit.Rows("secret"))
+
+		// CONVERT changes only the unprotected character column d. Numeric and
+		// binary protected columns, and c's matching attributes, stay unchanged.
+		tk.MustExec("create table t_partial(n int, c varchar(20), d varchar(20) charset utf8, b varbinary(20)) charset utf8mb4 collate utf8mb4_bin")
+		tk.MustExec("insert into t_partial values (1, 'secret', 'public', 'binary')")
+		tk.MustExec("create masking policy p_partial_c on t_partial(c) as mask_full(c)")
+		tk.MustExec("create masking policy p_partial_n on t_partial(n) as n")
+		tk.MustExec("create masking policy p_partial_b on t_partial(b) as mask_full(b)")
+		tk.MustExec("alter table t_partial convert to charset utf8mb4 collate utf8mb4_bin")
+		tk.MustQuery("select n, c, d, b from t_partial").Check(testkit.Rows("1 XXXXXX public XXXXXX"))
+		tk.MustQuery("select character_set_name, collation_name from information_schema.columns where table_schema='test' and table_name='t_partial' and column_name='d'").
+			Check(testkit.Rows("utf8mb4 utf8mb4_bin"))
+		tk.MustExec("alter table t_partial drop column c, convert to charset utf8mb4 collate utf8mb4_bin")
+		tk.MustQuery("select count(*) from mysql.tidb_masking_policy where policy_name='p_partial_c'").Check(testkit.Rows("0"))
+		tk.MustExec("admin check table t_partial")
+	})
+
+	t.Run("charset_no_affected_columns", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table t_numeric_charset(n int) charset utf8mb4 collate utf8mb4_bin")
+		tk.MustExec("create table t_same_charset(c varchar(20) collate utf8mb4_general_ci) charset utf8mb4 collate utf8mb4_bin")
+
+		tk.MustExec("set @saved_ddl_error_count_limit = @@global.tidb_ddl_error_count_limit")
+		defer tk.MustExec("set global tidb_ddl_error_count_limit = @saved_ddl_error_count_limit")
+		tk.MustExec("set global tidb_ddl_error_count_limit = 0")
+		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockMissingMaskingPolicySysTable", "return(true)")
+
+		for _, table := range []string{"t_numeric_charset", "t_same_charset"} {
+			tk.MustExec("alter table " + table + " convert to charset utf8mb4 collate utf8mb4_general_ci")
+			tk.MustQuery("select table_collation from information_schema.tables where table_schema='test' and table_name='" + table + "'").
+				Check(testkit.Rows("utf8mb4_general_ci"))
+		}
+	})
+
+	t.Run("charset_owner_check", func(t *testing.T) {
+		for _, tc := range []struct{ name, sql, hook, state, want string }{
+			{"modify_charset", "modify column c varchar(20) charset utf8mb4 collate utf8mb4_bin", "beforeSubmitModifyColumnJob", "enable", "XXXXXX"},
+			{"change_collation", "change column c renamed varchar(20) collate utf8_general_ci", "beforeSubmitModifyColumnJob", "disable", "secret"},
+			{"convert_charset", "convert to charset utf8mb4 collate utf8mb4_bin", "beforeSubmitModifyTableCharsetAndCollateJob", "disable", "secret"},
+			{"convert_collation", "convert to charset utf8 collate utf8_general_ci", "beforeSubmitModifyTableCharsetAndCollateJob", "enable", "XXXXXX"},
+			{"convert_charset_multi", "add column d int, convert to charset utf8mb4 collate utf8mb4_bin", "beforeSubmitModifyTableCharsetAndCollateJob", "enable", "XXXXXX"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				store := testkit.CreateMockStore(t)
+				tk := testkit.NewTestKit(t, store)
+				tk.MustExec("use test")
+				tk.MustExec("create table t_charset_owner(id int primary key, c varchar(20), key idx(id)) charset utf8 collate utf8_bin")
+				tk.MustExec("insert into t_charset_owner values (1, 'secret')")
+				other := testkit.NewTestKit(t, store)
+				other.MustExec("use test")
+				prepared, release := make(chan struct{}), make(chan struct{})
+				var releaseOnce sync.Once
+				resume := func() { releaseOnce.Do(func() { close(release) }) }
+				t.Cleanup(resume)
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/"+tc.hook, func() { close(prepared); <-release })
+				done := make(chan error, 1)
+				go func() { done <- other.ExecToErr("alter table t_charset_owner " + tc.sql) }()
+				select {
+				case <-prepared:
+				case err := <-done:
+					t.Fatalf("DDL finished before the submission hook: %v", err)
+				case <-time.After(10 * time.Second):
+					t.Fatal("DDL did not reach the submission hook")
+				}
+				// Admission saw no policy; only the owner's current-metadata
+				// check can reject this job after the policy is created.
+				tk.MustExec("create masking policy p_charset_owner on t_charset_owner(c) as mask_full(c) " + tc.state)
+				definition := tk.MustQuery("show create table t_charset_owner").Rows()
+				policySQL := "select table_id, column_id, column_name, expression, status from mysql.tidb_masking_policy where policy_name='p_charset_owner'"
+				policy := tk.MustQuery(policySQL).Rows()
+				resume()
+				require.ErrorContains(t, <-done, "masked column")
+				tk.MustQuery("show create table t_charset_owner").Check(definition)
+				tk.MustQuery(policySQL).Check(policy)
+				tk.MustQuery("select c from t_charset_owner").Check(testkit.Rows(tc.want))
+				tk.MustExec("admin check table t_charset_owner")
+				tk.MustExec("alter table t_charset_owner drop masking policy p_charset_owner")
+				tk.MustQuery("select c from t_charset_owner").Check(testkit.Rows("secret"))
+			})
+		}
+	})
+
+	t.Run("charset_drop_in_progress", func(t *testing.T) {
+		for _, state := range []string{"enable", "disable"} {
+			t.Run(state, func(t *testing.T) {
+				store, dom := testkit.CreateMockStoreAndDomain(t)
+				tk := testkit.NewTestKit(t, store)
+				tk.MustExec("use test")
+				tk.MustExec("create table t_drop_charset(c varchar(20), d varchar(20), key idx(d)) charset utf8 collate utf8_bin")
+				tk.MustExec("insert into t_drop_charset values ('secret', 'public')")
+				tk.MustExec("create masking policy p_drop_charset on t_drop_charset(c) as mask_full(c) " + state)
+				dropTK, convertTK := testkit.NewTestKit(t, store), testkit.NewTestKit(t, store)
+				dropTK.MustExec("use test")
+				convertTK.MustExec("use test")
+				paused, release, admitted := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				var pauseOnce, releaseOnce sync.Once
+				resume := func() { releaseOnce.Do(func() { close(release) }) }
+				defer resume()
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/onDropColumnStateWriteOnly", func() {
+					pauseOnce.Do(func() { close(paused); <-release })
+				})
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeSubmitModifyTableCharsetAndCollateJob", func() { close(admitted) })
+				dropDone, convertDone := make(chan error, 1), make(chan error, 1)
+				go func() { dropDone <- dropTK.ExecToErr("alter table t_drop_charset drop column c") }()
+				select {
+				case <-paused:
+				case err := <-dropDone:
+					t.Fatalf("DROP finished before the write-only hook: %v", err)
+				case <-time.After(10 * time.Second):
+					t.Fatal("DROP did not reach write-only")
+				}
+				tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_drop_charset"))
+				require.NoError(t, err)
+				require.Equal(t, model.StateWriteOnly, model.FindColumnInfo(tbl.Meta().Columns, "c").State)
+				tk.MustQuery("select count(*) from mysql.tidb_masking_policy where policy_name='p_drop_charset'").Check(testkit.Rows("1"))
+				go func() {
+					convertDone <- convertTK.ExecToErr("alter table t_drop_charset convert to charset utf8mb4 collate utf8mb4_bin")
+				}()
+				var convertErr error
+				select {
+				case <-admitted:
+					resume()
+					convertErr = <-convertDone
+				case convertErr = <-convertDone:
+					resume()
+				case <-time.After(10 * time.Second):
+					resume()
+					t.Fatal("CONVERT neither reached submission nor returned")
+				}
+				require.NoError(t, <-dropDone)
+				require.NoError(t, convertErr)
+				tk.MustQuery("select d from t_drop_charset").Check(testkit.Rows("public"))
+				tk.MustQuery("select column_name, character_set_name, collation_name from information_schema.columns where table_schema='test' and table_name='t_drop_charset'").
+					Check(testkit.Rows("d utf8mb4 utf8mb4_bin"))
+				tk.MustQuery("select count(*) from mysql.tidb_masking_policy where policy_name='p_drop_charset'").Check(testkit.Rows("0"))
+				tk.MustExec("admin check table t_drop_charset")
+			})
+		}
+	})
+
+	t.Run("charset_drop_convert", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table t_drop_convert(c varchar(20), d varchar(20), key idx_c(c), key idx_d(d)) charset utf8 collate utf8_bin")
+		tk.MustExec("insert into t_drop_convert values ('secret', 'public')")
+		tk.MustExec("create masking policy p_drop_convert on t_drop_convert(c) as mask_full(c)")
+		definition := tk.MustQuery("show create table t_drop_convert").Rows()
+		const policySQL = "select policy_name, table_id, column_id, column_name, status from mysql.tidb_masking_policy where db_name='test' and table_name='t_drop_convert' order by policy_name"
+		bindings := tk.MustQuery(policySQL).Rows()
+		for _, sql := range []string{
+			"alter table t_drop_convert convert to charset utf8mb4 collate utf8mb4_bin, drop column c",
+			"alter table t_drop_convert rename column c to renamed, convert to charset utf8mb4",
+			"alter table t_drop_convert drop column d, convert to charset utf8mb4",
+		} {
+			require.ErrorContains(t, tk.ExecToErr(sql), "masked column")
+			tk.MustQuery("show create table t_drop_convert").Check(definition)
+			tk.MustQuery(policySQL).Check(bindings)
+		}
+
+		tk.MustExec("create masking policy p_drop_remaining on t_drop_convert(d) as mask_full(d) disable")
+		definition = tk.MustQuery("show create table t_drop_convert").Rows()
+		bindings = tk.MustQuery(policySQL).Rows()
+		const dropThenConvert = "alter table t_drop_convert drop column c, convert to charset utf8mb4 collate utf8mb4_bin"
+		var stagedDrop, rejectedConvert atomic.Bool
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeBatchedMultiSchemaParentJobUpdate", func(parent, sub *model.Job) {
+			if parent.Query != dropThenConvert {
+				return
+			}
+			if sub.Type == model.ActionDropColumn && sub.SchemaState == model.StateWriteOnly {
+				stagedDrop.Store(true)
+			}
+			if sub.Type == model.ActionModifyTableCharsetAndCollate && sub.IsCancelled() {
+				rejectedConvert.Store(true)
+			}
+		})
+		require.ErrorContains(t, tk.ExecToErr(dropThenConvert), "masked column")
+		require.True(t, stagedDrop.Load(), "DROP must reach WriteOnly within the publication transaction")
+		require.True(t, rejectedConvert.Load(), "CONVERT must reject the remaining policy in that transaction")
+		tk.MustQuery("show create table t_drop_convert").Check(definition)
+		tk.MustQuery(policySQL).Check(bindings)
+		tk.MustQuery("select c, d from t_drop_convert").Check(testkit.Rows("XXXXXX public"))
+		tk.MustExec("admin check table t_drop_convert")
+
+		tk.MustExec("alter table t_drop_convert drop masking policy p_drop_remaining")
+		tk.MustExec(dropThenConvert)
+		tk.MustQuery("select d from t_drop_convert").Check(testkit.Rows("public"))
+		tk.MustQuery("select column_name, character_set_name, collation_name from information_schema.columns where table_schema='test' and table_name='t_drop_convert'").
+			Check(testkit.Rows("d utf8mb4 utf8mb4_bin"))
+		tk.MustQuery(policySQL).Check(testkit.Rows())
+		tk.MustExec("admin check table t_drop_convert")
+	})
+
+	t.Run("charset_legacy_metadata", func(t *testing.T) {
+		for _, tc := range []struct{ name, clause, column string }{
+			{"rename", "rename column c to renamed", "renamed"},
+			{"convert", "convert to charset utf8mb4 collate utf8mb4_bin", "c"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				store, dom := testkit.CreateMockStoreAndDomain(t)
+				tk := testkit.NewTestKit(t, store)
+				tk.MustExec("use test")
+				tk.MustExec("create table t_legacy_charset(c varchar(20), d varchar(20) charset utf8) charset utf8mb4 collate utf8mb4_bin")
+				tk.MustExec("insert into t_legacy_charset values ('secret', 'public')")
+				is := dom.InfoSchema()
+				db, ok := is.SchemaByName(ast.NewCIStr("test"))
+				require.True(t, ok)
+				tbl, err := is.TableByName(context.Background(), db.Name, ast.NewCIStr("t_legacy_charset"))
+				require.NoError(t, err)
+				legacy := tbl.Meta().Clone()
+				legacy.Version = model.TableInfoVersion2
+				model.FindColumnInfo(legacy.Columns, "c").SetCollate("UTF8MB4_BIN")
+				// Persist a supported old table representation, then reload it
+				// without an intervening DDL that rewrites its column metadata.
+				txn, err := store.Begin()
+				require.NoError(t, err)
+				defer func() { _ = txn.Rollback() }()
+				mut := meta.NewMutator(txn)
+				require.NoError(t, mut.UpdateTable(db.ID, legacy))
+				version, err := mut.GenSchemaVersion()
+				require.NoError(t, err)
+				require.NoError(t, mut.SetSchemaDiff(&model.SchemaDiff{Version: version, Type: model.ActionModifyTableCharsetAndCollate, SchemaID: db.ID, TableID: legacy.ID}))
+				require.NoError(t, txn.Commit(context.Background()))
+				require.NoError(t, dom.Reload())
+				tbl, err = dom.InfoSchema().TableByName(context.Background(), db.Name, legacy.Name)
+				require.NoError(t, err)
+				require.Equal(t, "utf8mb4_bin", model.FindColumnInfo(tbl.Meta().Columns, "c").GetCollate())
+				tk.MustExec("create masking policy p_legacy_charset on t_legacy_charset(c) as mask_full(c)")
+				checkTxn, err := store.Begin()
+				require.NoError(t, err)
+				stored, err := meta.NewReader(checkTxn).GetTable(db.ID, legacy.ID)
+				require.NoError(t, err)
+				require.Equal(t, "UTF8MB4_BIN", model.FindColumnInfo(stored.Columns, "c").GetCollate())
+				require.NoError(t, checkTxn.Rollback())
+				tk.MustGetErrCode("alter table t_legacy_charset modify column c varchar(20) collate utf8mb4_general_ci", errno.ErrUnsupportedDDLOperation)
+				tk.MustExec("alter table t_legacy_charset " + tc.clause)
+				tk.MustQuery("select " + tc.column + ", d from t_legacy_charset").Check(testkit.Rows("XXXXXX public"))
+				tk.MustQuery("select column_name from mysql.tidb_masking_policy where policy_name='p_legacy_charset'").Check(testkit.Rows(tc.column))
+				tk.MustExec("admin check table t_legacy_charset")
+			})
+		}
+	})
 }
 
 func TestMaskingPolicyDatabaseScopedUniqueness(t *testing.T) {
@@ -983,9 +1508,13 @@ func TestMaskingPolicyRejectFoldedDependencies(t *testing.T) {
 	tk.MustExec("create masking policy p on t_dependencies(a) as mask_full(a)")
 	tk.MustGetErrCode("alter table t_dependencies modify masking policy p set expression=if(1,a,b)", errno.ErrMaskingPolicyExprInvalidColumn)
 
+	type invalidExpression struct {
+		expr string
+		code int
+	}
 	for _, tc := range []struct {
 		name, columns, values, validExpr, original, masked string
-		invalid                                            []string
+		invalid                                            []invalidExpression
 	}{
 		{
 			name: "not_null",
@@ -993,15 +1522,15 @@ func TestMaskingPolicyRejectFoldedDependencies(t *testing.T) {
 				"b varchar(20) not null default ''",
 			values:    "'secret', 'backup'",
 			validExpr: "mask_full(a)", original: "secret", masked: "XXXXXX",
-			invalid: []string{
-				"mask_full(ifnull(a,b))",
-				"mask_full(ifnull(t_dependencies.a,t_dependencies.b))",
-				"mask_full(ifnull(test.t_dependencies.a,test.t_dependencies.b))",
-				"if(1,a,b)",
-				"case when 1 then a else b end",
-				"default(b)",
-				"concat(a, default(t_dependencies.b))",
-				"if(1,a,default(b))",
+			invalid: []invalidExpression{
+				{"mask_full(ifnull(a,b))", errno.ErrMaskingPolicyExprInvalidColumn},
+				{"mask_full(ifnull(t_dependencies.a,t_dependencies.b))", errno.ErrMaskingPolicyExprInvalidColumn},
+				{"mask_full(ifnull(test.t_dependencies.a,test.t_dependencies.b))", errno.ErrMaskingPolicyExprInvalidColumn},
+				{"if(1,a,b)", errno.ErrMaskingPolicyExprInvalidColumn},
+				{"case when 1 then a else b end", errno.ErrMaskingPolicyExprInvalidColumn},
+				{"default(b)", errno.ErrUnsupportedDDLOperation},
+				{"concat(a, default(t_dependencies.b))", errno.ErrUnsupportedDDLOperation},
+				{"if(1,a,default(b))", errno.ErrUnsupportedDDLOperation},
 			},
 		},
 		{
@@ -1010,10 +1539,15 @@ func TestMaskingPolicyRejectFoldedDependencies(t *testing.T) {
 				"b bigint unsigned not null default 0",
 			values:    "7, 9",
 			validExpr: "a", original: "7", masked: "7",
-			invalid: []string{"b >= 0", "b >= default(a)", "test.t_dependencies.b >= 0"},
+			invalid: []invalidExpression{
+				{"b >= 0", errno.ErrMaskingPolicyExprInvalidColumn},
+				{"b >= default(a)", errno.ErrUnsupportedDDLOperation},
+				{"test.t_dependencies.b >= 0", errno.ErrMaskingPolicyExprInvalidColumn},
+			},
 		},
 	} {
-		for _, expr := range tc.invalid {
+		for _, invalid := range tc.invalid {
+			expr := invalid.expr
 			for _, operation := range []string{"create", "replace", "modify"} {
 				t.Run(tc.name+"/"+expr+"/"+operation, func(t *testing.T) {
 					store := testkit.CreateMockStore(t)
@@ -1035,7 +1569,7 @@ func TestMaskingPolicyRejectFoldedDependencies(t *testing.T) {
 					case "modify":
 						stmt = "alter table t_dependencies modify masking policy p set expression=" + expr
 					}
-					tk.MustGetErrCode(stmt, errno.ErrMaskingPolicyExprInvalidColumn)
+					tk.MustGetErrCode(stmt, invalid.code)
 					tk.MustQuery(query).Check(before)
 					// A schema change must not expose a saved dependency on b.
 					tk.MustExec("alter table t_dependencies drop column b")
@@ -1052,21 +1586,21 @@ func TestMaskingPolicyRejectFoldedDependencies(t *testing.T) {
 		tk.MustExec("create table t_valid(a varchar(20) not null default 'redacted', b varchar(20) not null default 'redacted')")
 		tk.MustExec("insert into t_valid values ('secret', 'hidden')")
 		for _, tc := range []struct{ expr, result string }{
-			{"default(a)", "redacted"},
 			{"mask_full(a)", "XXXXXX"},
 			{"mask_full(ifnull(a,a))", "XXXXXX"},
 			{"mask_full(test.t_valid.a)", "XXXXXX"},
 			{"if(1,a,a)", "secret"},
-			{"concat(default(t_valid.A), '-', a)", "redacted-secret"},
 		} {
 			tk.MustExec("create or replace masking policy p_valid on t_valid(a) as " + tc.expr)
 			tk.MustQuery("select a from t_valid").Check(testkit.Rows(tc.result))
 			tk.MustExec("alter table t_valid modify masking policy p_valid set expression=" + tc.expr)
 			tk.MustQuery("select a from t_valid").Check(testkit.Rows(tc.result))
 		}
-		for _, expr := range []string{"missing", "default(t_valid.missing)"} {
-			tk.MustGetErrCode("create masking policy p_unknown on t_valid(a) as "+expr, errno.ErrBadField)
+		for _, expr := range []string{"default(a)", "concat(default(t_valid.A), '-', a)", "default(t_valid.missing)"} {
+			tk.MustGetErrCode("create or replace masking policy p_valid on t_valid(a) as "+expr, errno.ErrUnsupportedDDLOperation)
+			tk.MustGetErrCode("alter table t_valid modify masking policy p_valid set expression="+expr, errno.ErrUnsupportedDDLOperation)
 		}
+		tk.MustGetErrCode("create masking policy p_unknown on t_valid(a) as missing", errno.ErrBadField)
 	})
 }
 
@@ -1075,7 +1609,7 @@ func TestMaskingPolicyMultiRenameRollbackIsAtomic(t *testing.T) {
 		name, expr, rewrittenA, rewrittenB, result string
 	}{
 		{"column", "mask_full(%[1]s)", "MASK_FULL(`a`)", "MASK_FULL(`b`)", "XXXXXX XXXXXX"},
-		{"default", "concat(default(%[1]s), '-', %[1]s)", "CONCAT(DEFAULT(`a`), _UTF8MB4'-', `a`)", "CONCAT(DEFAULT(`b`), _UTF8MB4'-', `b`)", "redacted-secret redacted-hidden"},
+		{"nested_column", "concat(%[1]s, '-', %[1]s)", "CONCAT(`a`, _UTF8MB4'-', `a`)", "CONCAT(`b`, _UTF8MB4'-', `b`)", "secret-secret hidden-hidden"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := testkit.CreateMockStore(t)
@@ -1448,7 +1982,7 @@ func TestMaskingPolicyConcurrentColumnShapeChange(t *testing.T) {
 			tk.MustExec("create masking policy p on shape_change(c) as mask_full(c)")
 			close(release)
 			err := <-done
-			require.ErrorContains(t, err, "masked column type/length/precision change is forbidden")
+			require.ErrorContains(t, err, "masked column type/length/precision/charset/collation change is forbidden")
 			tk.MustQuery("select expression from mysql.tidb_masking_policy where table_name='shape_change'").Check(testkit.Rows("MASK_FULL(`c`)"))
 			tk.MustExec("alter table shape_change rename column c to d")
 			tk.MustQuery("select expression from mysql.tidb_masking_policy where table_name='shape_change'").Check(testkit.Rows("MASK_FULL(`d`)"))
@@ -1531,7 +2065,7 @@ func TestMaskingPolicyCreatedBeforeQueuedModifyColumnRuns(t *testing.T) {
 			<-prepared
 			tk.MustExec("create masking policy p on t_queued_modify(c) as mask_full(c)")
 			close(release)
-			require.ErrorContains(t, <-done, "masked column type/length/precision change is forbidden")
+			require.ErrorContains(t, <-done, "masked column type/length/precision/charset/collation change is forbidden")
 			tk.MustQuery("select column_name, column_type from information_schema.columns where table_schema='test' and table_name='t_queued_modify'").
 				Check(testkit.Rows("c varchar(20)"))
 			tk.MustQuery("select c from t_queued_modify").Check(testkit.Rows("XXXXXX"))

@@ -119,6 +119,7 @@ go_library(
         "//pkg/util",
         "//pkg/util/backoff",
         "//pkg/util/chunk",
+        "//pkg/util/coldpath",
         "//pkg/util/collate",
         "//pkg/util/dbterror",
         "//pkg/util/dbterror/exeerrors",
