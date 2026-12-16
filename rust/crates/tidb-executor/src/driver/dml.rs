@@ -2794,6 +2794,7 @@ pub fn run_update_stmt_with_physical(
     let tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(root) = plan else {
         unreachable!("run_prepared_update checked the DML root");
     };
+    let root = &mut **root;
     finish_update(written, &mut root.fk_triggers, root.plan_id, catalog, ctx)
 }
 
@@ -2829,6 +2830,7 @@ pub fn run_update_stmt_with_shared_physical(
     else {
         unreachable!("run_prepared_update checked the DML root");
     };
+    let root = &mut **root;
     finish_update(written, &mut root.fk_triggers, root.plan_id, catalog, ctx)
 }
 

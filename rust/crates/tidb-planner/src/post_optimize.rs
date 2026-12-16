@@ -370,8 +370,8 @@ fn count_star_rewrite_internal(plan: &mut PhysicalPlan, column_ids: &tidb_planne
     use tidb_expr::expression::Expression;
     use tidb_planner_core_operator_logicalop::data_source_paths::ResolvedTableScanKind;
     let (agg_funcs, group_by_items, children) = match plan {
-        PhysicalPlan::HashAgg(agg) => (&mut agg.agg_funcs, &agg.group_by_items, agg.base.children_mut()),
-        PhysicalPlan::StreamAgg(agg) => (&mut agg.agg_funcs, &agg.group_by_items, agg.base.children_mut()),
+        PhysicalPlan::HashAgg(agg) => { let agg = &mut **agg; (&mut agg.agg_funcs, &agg.group_by_items, agg.base.children_mut()) },
+        PhysicalPlan::StreamAgg(agg) => { let agg = &mut **agg; (&mut agg.agg_funcs, &agg.group_by_items, agg.base.children_mut()) },
         _ => return,
     };
     if !group_by_items.is_empty() || children.len() != 1 {

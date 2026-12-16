@@ -108,7 +108,7 @@ impl MppTask {
         sender_base.base.set_stats(child.stats_info().cloned());
         sender_base.base.set_schema_shared(child.schema_shared().cloned());
         sender_base.set_children(vec![child]);
-        let sender = PhysicalPlan::ExchangeSender(Box::new(crate::PhysicalExchangeSender {
+        let sender = PhysicalPlan::ExchangeSender(crate::PlanBox::new(crate::PhysicalExchangeSender {
             base: sender_base,
             exchange_type,
             hash_cols: required.mpp_partition_cols.clone(),
@@ -124,7 +124,7 @@ impl MppTask {
         receiver_base.base.set_stats(sender.stats_info().cloned());
         receiver_base.base.set_schema_shared(sender.schema_shared().cloned());
         receiver_base.set_children(vec![sender]);
-        let receiver = PhysicalPlan::ExchangeReceiver(Box::new(crate::PhysicalExchangeReceiver {
+        let receiver = PhysicalPlan::ExchangeReceiver(crate::PlanBox::new(crate::PhysicalExchangeReceiver {
             base: receiver_base,
             tasks: Vec::new(),
         }));
@@ -254,7 +254,7 @@ pub fn enforce_property_in(
             )
         })
         .collect();
-    let sort = PhysicalPlan::Sort(Box::new(PhysicalSort {
+    let sort = PhysicalPlan::Sort(crate::PlanBox::new(PhysicalSort {
         base,
         by_items,
         is_partial_sort: prop.is_sort_item_all_for_partition(),
@@ -325,7 +325,7 @@ mod tests {
     fn make_unique_copies_only_a_shared_plan() {
         let allocator = PlanIdAllocator::default();
         let dual = |rows| {
-            PhysicalPlan::TableDual(Box::new(PhysicalTableDual { base: BasePhysicalPlan::new(&allocator, "Dual", 0), row_count: rows }))
+            PhysicalPlan::TableDual(crate::PlanBox::new(PhysicalTableDual { base: BasePhysicalPlan::new(&allocator, "Dual", 0), row_count: rows }))
         };
         let mut plan = std::sync::Arc::new(dual(1));
         let before = std::sync::Arc::as_ptr(&plan);
@@ -346,7 +346,7 @@ mod tests {
         let mut base = BasePhysicalPlan::new(allocator, "Dual", 0);
         base.base.set_stats(Some(StatsInfo::new(8.0, [])));
         MppTask::new(
-            PhysicalPlan::TableDual(Box::new(PhysicalTableDual { base, row_count: 8 })),
+            PhysicalPlan::TableDual(crate::PlanBox::new(PhysicalTableDual { base, row_count: 8 })),
             MppPartitionType::Any,
             [],
         )
@@ -452,7 +452,7 @@ mod tests {
         let allocator = PlanIdAllocator::new();
         let hash_cols = vec![MppPartitionColumn::new(1, 0)];
         let task = MppTask::new_with_hash_cols(
-            PhysicalPlan::TableDual(Box::new(PhysicalTableDual {
+            PhysicalPlan::TableDual(crate::PlanBox::new(PhysicalTableDual {
                 base: BasePhysicalPlan::new(&allocator, "Dual", 0),
                 row_count: 1,
             })),

@@ -53,9 +53,9 @@ fn eq() -> tidb_expr::expression::ScalarFunction {
 }
 
 fn reader(reader_id: i32, scan_id: i32) -> PhysicalPlan {
-    PhysicalPlan::TableReader(Box::new(PhysicalTableReader {
+    PhysicalPlan::TableReader(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableReader {
         base: node(reader_id, "TableReader", Vec::new()),
-        table_plan: Some(Box::new(PhysicalPlan::TableScan(Box::new(PhysicalTableScan {
+        table_plan: Some(Box::new(PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableScan {
             base: node(scan_id, "TableFullScan", Vec::new()),
             store_type: StoreType::TiKv,
             ..Default::default()
@@ -90,13 +90,13 @@ fn walk(plan: &PhysicalPlan, coll: Option<&RuntimeStatsColl>) -> (StatementRuOpe
 // "MemTable and Lock preserve child work".
 #[test]
 fn test_memtable_and_lock_preserve_child_work() {
-    let memtable = PhysicalPlan::MemTable(Box::new(PhysicalMemTable { base: node(3, "MemTableScan", Vec::new()), ..Default::default() }));
-    let projection = PhysicalPlan::Projection(Box::new(PhysicalProjection {
+    let memtable = PhysicalPlan::MemTable(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalMemTable { base: node(3, "MemTableScan", Vec::new()), ..Default::default() }));
+    let projection = PhysicalPlan::Projection(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalProjection {
         base: node(2, "Projection", vec![memtable]),
         exprs: vec![column()],
         ..Default::default()
     }));
-    let lock = PhysicalPlan::Lock(Box::new(PhysicalLock { base: node(1, "SelectLock", vec![projection]), ..Default::default() }));
+    let lock = PhysicalPlan::Lock(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalLock { base: node(1, "SelectLock", vec![projection]), ..Default::default() }));
     for rows in [0, 3] {
         let coll = RuntimeStatsColl::new(None);
         for id in 1..=3 {
@@ -112,7 +112,7 @@ fn test_memtable_and_lock_preserve_child_work() {
 // "DML requires typed processed work".
 #[test]
 fn test_dml_requires_typed_processed_work() {
-    let plan = PhysicalPlan::Dml(Box::new(PhysicalDmlRoot {
+    let plan = PhysicalPlan::Dml(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalDmlRoot {
         base: node(9, "Insert", Vec::new()),
         go_operator: "Insert".to_owned(),
         plan_id: 9,
@@ -160,7 +160,7 @@ fn join(kind: &str, other_conditions: usize) -> PhysicalPlan {
         ..Default::default()
     };
     match kind {
-        "hash" => PhysicalPlan::HashJoin(Box::new(PhysicalHashJoin {
+        "hash" => PhysicalPlan::HashJoin(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalHashJoin {
             base: node(1, "HashJoin", children.clone()),
             inner_child_idx: 1,
             equal_conditions: vec![eq()],
@@ -170,7 +170,7 @@ fn join(kind: &str, other_conditions: usize) -> PhysicalPlan {
             other_conditions: conditions(other_conditions),
             ..Default::default()
         })),
-        "merge" => PhysicalPlan::MergeJoin(Box::new(PhysicalMergeJoin {
+        "merge" => PhysicalPlan::MergeJoin(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalMergeJoin {
             base: node(1, "MergeJoin", children.clone()),
             compare_funcs: vec![tidb_expr::builtin_compare::CompareFunc::Int],
             left_conditions: conditions(2),
@@ -178,8 +178,8 @@ fn join(kind: &str, other_conditions: usize) -> PhysicalPlan {
             other_conditions: conditions(other_conditions),
             ..Default::default()
         })),
-        "index" => PhysicalPlan::IndexJoin(Box::new(index_join(1, 0))),
-        "index_hash" => PhysicalPlan::IndexHashJoin(Box::new(PhysicalIndexHashJoin {
+        "index" => PhysicalPlan::IndexJoin(tidb_planner_core_operator_physicalop::PlanBox::new(index_join(1, 0))),
+        "index_hash" => PhysicalPlan::IndexHashJoin(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalIndexHashJoin {
             physical_index_join: index_join(0, 1),
             ..Default::default()
         })),
@@ -318,37 +318,37 @@ fn test_root_operators_use_direct_child_output_rows() {
     let cases: Vec<(&str, PhysicalPlan, StatementRuOperatorState, f64)> = vec![
         (
             "selection",
-            PhysicalPlan::Selection(Box::new(PhysicalSelection { base: node(1, "Selection", vec![child()]), conditions: vec![column(); 2], ..Default::default() })),
+            PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalSelection { base: node(1, "Selection", vec![child()]), conditions: vec![column(); 2], ..Default::default() })),
             StatementRuOperatorState::Complete,
             16.0,
         ),
         (
             "sort",
-            PhysicalPlan::Sort(Box::new(PhysicalSort { base: node(1, "Sort", vec![child()]), ..Default::default() })),
+            PhysicalPlan::Sort(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalSort { base: node(1, "Sort", vec![child()]), ..Default::default() })),
             StatementRuOperatorState::Complete,
             8.0 * 8f64.log2(),
         ),
         (
             "topn",
-            PhysicalPlan::TopN(Box::new(PhysicalTopN { base: node(1, "TopN", vec![child()]), offset: 1, count: 2, ..Default::default() })),
+            PhysicalPlan::TopN(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTopN { base: node(1, "TopN", vec![child()]), offset: 1, count: 2, ..Default::default() })),
             StatementRuOperatorState::Complete,
             8.0 * 3f64.log2(),
         ),
         (
             "topn count zero",
-            PhysicalPlan::TopN(Box::new(PhysicalTopN { base: node(1, "TopN", vec![child()]), offset: u64::MAX, count: 0, ..Default::default() })),
+            PhysicalPlan::TopN(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTopN { base: node(1, "TopN", vec![child()]), offset: u64::MAX, count: 0, ..Default::default() })),
             StatementRuOperatorState::Complete,
             0.0,
         ),
         (
             "topn overflow",
-            PhysicalPlan::TopN(Box::new(PhysicalTopN { base: node(1, "TopN", vec![child()]), offset: u64::MAX, count: 1, ..Default::default() })),
+            PhysicalPlan::TopN(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTopN { base: node(1, "TopN", vec![child()]), offset: u64::MAX, count: 1, ..Default::default() })),
             StatementRuOperatorState::Invalid,
             0.0,
         ),
         (
             "limit",
-            PhysicalPlan::Limit(Box::new(PhysicalLimit { base: node(1, "Limit", vec![child()]), count: 1, ..Default::default() })),
+            PhysicalPlan::Limit(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalLimit { base: node(1, "Limit", vec![child()]), count: 1, ..Default::default() })),
             StatementRuOperatorState::Complete,
             8.0,
         ),
@@ -435,13 +435,13 @@ fn test_index_lookup_counts_only_executed_request_branches() {
         // an expected summary.
         ("probe scan detail only", 0, false, false, 2.0),
     ] {
-        let plan = PhysicalPlan::IndexLookUpReader(Box::new(tidb_planner_core_operator_physicalop::PhysicalIndexLookUpReader {
+        let plan = PhysicalPlan::IndexLookUpReader(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalIndexLookUpReader {
             base: node(1, "IndexLookUp", Vec::new()),
-            index_plan: Some(Box::new(PhysicalPlan::IndexScan(Box::new(tidb_planner_core_operator_physicalop::PhysicalIndexScan {
+            index_plan: Some(Box::new(PhysicalPlan::IndexScan(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalIndexScan {
                 base: node(2, "IndexFullScan", Vec::new()),
                 ..Default::default()
             })))),
-            table_plan: Some(Box::new(PhysicalPlan::TableScan(Box::new(PhysicalTableScan {
+            table_plan: Some(Box::new(PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableScan {
                 base: node(3, "TableRowIDScan", Vec::new()),
                 store_type: StoreType::TiKv,
                 ..Default::default()
@@ -476,9 +476,9 @@ fn test_index_lookup_counts_only_executed_request_branches() {
 // Go master 7c8e52827d: an IndexReader counts its pushed scan, not itself.
 #[test]
 fn test_index_reader_counts_its_pushed_scan() {
-    let plan = PhysicalPlan::IndexReader(Box::new(tidb_planner_core_operator_physicalop::PhysicalIndexReader {
+    let plan = PhysicalPlan::IndexReader(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalIndexReader {
         base: node(1, "IndexReader", Vec::new()),
-        index_plan: Some(Box::new(PhysicalPlan::IndexScan(Box::new(tidb_planner_core_operator_physicalop::PhysicalIndexScan {
+        index_plan: Some(Box::new(PhysicalPlan::IndexScan(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalIndexScan {
             base: node(2, "IndexFullScan", Vec::new()),
             ..Default::default()
         })))),

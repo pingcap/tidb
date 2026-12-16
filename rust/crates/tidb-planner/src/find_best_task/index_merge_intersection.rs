@@ -55,7 +55,7 @@ pub(super) fn build_prepared_index_merge_task(
         if let Some(reason) = &path.noncacheable_reason {
             base.base.set_noncacheable_reason(reason);
         }
-        let mut partial_plan = PhysicalPlan::IndexScan(Box::new(tidb_planner_core_operator_physicalop::PhysicalIndexScan {
+        let mut partial_plan = PhysicalPlan::IndexScan(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalIndexScan {
         // Go `UsedStatsInfo = GetUsedStatsInfo(false).GetUsedInfo(id)`.
         used_stats_info: ctx.used_stats_recorder.and_then(|recorder| recorder.used_info(ds.physical_table_id)),
         range_info: String::new(),
@@ -115,7 +115,7 @@ pub(super) fn build_prepared_index_merge_task(
                     [],
                 )));
             selection.set_children(vec![partial_plan]);
-            partial_plan = PhysicalPlan::Selection(Box::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
+            partial_plan = PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
                 base: selection,
                 conditions: pushed,
                 from_data_source: true,
@@ -134,7 +134,7 @@ pub(super) fn build_prepared_index_merge_task(
         .base
         .set_stats(Some(merge_scan_stats(ds, output_rows, ctx)));
     table_scan_base.base.set_schema(Some(schema.clone()));
-    let table_scan = PhysicalPlan::TableScan(Box::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
+    let table_scan = PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
         // Go `BuildIndexMergeTableScan`: `UsedStatsInfo = GetUsedStatsInfo(false).GetUsedInfo(id)`.
         used_stats_info: ctx.used_stats_recorder.and_then(|recorder| recorder.used_info(ds.physical_table_id)),
         handle_idx: Vec::new(),
@@ -209,7 +209,7 @@ pub(super) fn build_prepared_index_merge_task(
         );
         selection_base.base.set_schema(Some(schema));
         selection_base.set_children(vec![table_scan]);
-        PhysicalPlan::Selection(Box::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
+        PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
             base: selection_base,
             conditions: table_filters,
             from_data_source: true,

@@ -514,16 +514,16 @@ fn bind_plan_expressions(
                 bind_expression(&mut item.expr, context)?;
             }
         }
-        PhysicalPlan::HashAgg(aggregation) => bind_aggregate_expressions(
+        PhysicalPlan::HashAgg(aggregation) => { let aggregation = &mut **aggregation; bind_aggregate_expressions(
             &mut aggregation.agg_funcs,
             &mut aggregation.group_by_items,
             context,
-        )?,
-        PhysicalPlan::StreamAgg(aggregation) => bind_aggregate_expressions(
+        )? },
+        PhysicalPlan::StreamAgg(aggregation) => { let aggregation = &mut **aggregation; bind_aggregate_expressions(
             &mut aggregation.agg_funcs,
             &mut aggregation.group_by_items,
             context,
-        )?,
+        )? },
         // Go `rebuildRange` rebuilds an Update or Delete through its
         // `SelectPlan` only (below): the assignments are evaluated when the
         // update runs, reading this execute's parameters (`Constant.Eval`),
@@ -1070,7 +1070,7 @@ pub fn rebuild_ranges_for_cached_plan(
                 }
             }
         }
-        PhysicalPlan::PointGet(point) => {
+        PhysicalPlan::PointGet(point) => { let point = &mut **point;
             let plan_id = point.base.base.id();
             let Some(rebuild) = point.range_rebuild.as_mut() else {
                 return Ok(());
@@ -1084,7 +1084,7 @@ pub fn rebuild_ranges_for_cached_plan(
                 &mut None,
             )?;
         }
-        PhysicalPlan::BatchPointGet(batch) => {
+        PhysicalPlan::BatchPointGet(batch) => { let batch = &mut **batch;
             let plan_id = batch.base.base.id();
             let expected_count = batch.ranges.len();
             let Some(rebuild) = batch.range_rebuild.as_mut() else {

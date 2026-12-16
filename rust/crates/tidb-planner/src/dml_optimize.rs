@@ -666,7 +666,7 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
         BuildVisits::Collect(collected) => collected.extend(statement_visits),
         BuildVisits::Check | BuildVisits::Cached | BuildVisits::Discard => {}
     }
-    let mut plan = PhysicalPlan::Dml(Box::new(PhysicalDmlRoot {
+    let mut plan = PhysicalPlan::Dml(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalDmlRoot {
         base,
         go_operator: operator.to_owned(),
         explain_info: None,

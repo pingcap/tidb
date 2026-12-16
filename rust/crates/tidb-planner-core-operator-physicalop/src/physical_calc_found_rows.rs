@@ -47,6 +47,6 @@ impl PhysicalCalcFoundRows {
         };
         base.set_children_req_props(vec![Some(root()), Some(root())]);
         base.set_children(vec![data, count]);
-        PhysicalPlan::CalcFoundRows(Box::new(Self { base }))
+        PhysicalPlan::CalcFoundRows(crate::PlanBox::new(Self { base }))
     }
 }

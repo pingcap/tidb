@@ -40,15 +40,15 @@ fn sort(items: Vec<SortItem>, partial: bool, offset: i32, stream_count: u64) -> 
 
 #[test]
 fn sort_memory_usage_grows_when_by_item_is_added() {
-    let empty = PhysicalPlan::Sort(Box::new(sort(vec![], false, 0, 0)));
-    let with_item = PhysicalPlan::Sort(Box::new(sort(vec![SortItem::from_unique_id(1, false)], false, 0, 0)));
+    let empty = PhysicalPlan::Sort(tidb_planner_core_operator_physicalop::PlanBox::new(sort(vec![], false, 0, 0)));
+    let with_item = PhysicalPlan::Sort(tidb_planner_core_operator_physicalop::PlanBox::new(sort(vec![SortItem::from_unique_id(1, false)], false, 0, 0)));
     assert!(with_item.memory_usage() > empty.memory_usage());
 }
 
 #[test]
 fn clone_preserves_sort_stream_count_for_zero_and_eight() {
     for stream_count in [0, 8] {
-        let plan = PhysicalPlan::Sort(Box::new(sort(vec![], false, 0, stream_count)));
+        let plan = PhysicalPlan::Sort(tidb_planner_core_operator_physicalop::PlanBox::new(sort(vec![], false, 0, stream_count)));
         let cloned = plan.clone_plan();
         assert_eq!(
             cloned.base().tiflash_fine_grained_shuffle_stream_count,
@@ -63,7 +63,7 @@ fn clone_preserves_sort_stream_count_for_zero_and_eight() {
 
 #[test]
 fn deep_clone_keeps_sort_items_independent() {
-    let plan = PhysicalPlan::Sort(Box::new(sort(vec![SortItem::from_unique_id(1, false)], false, 0, 0)));
+    let plan = PhysicalPlan::Sort(tidb_planner_core_operator_physicalop::PlanBox::new(sort(vec![SortItem::from_unique_id(1, false)], false, 0, 0)));
     let mut cloned = plan.clone_plan();
     let PhysicalPlan::Sort(cloned_sort) = &mut cloned else {
         unreachable!();

@@ -236,7 +236,7 @@ fn untwist_plan_and_remove_union_all<'a>(
                     CteGroupInFragment {
                         storage_child: storage_child.clone(),
                         storage_stats,
-                        storage_sink: PhysicalPlan::CTESink(Box::new(cte_sink)),
+                        storage_sink: PhysicalPlan::CTESink(crate::PlanBox::new(cte_sink)),
                         storage_tasks: Vec::new(),
                         storage_fragments: None,
                     },
@@ -364,8 +364,14 @@ fn fill_local_cte_counts(frags: &mut [Fragment]) -> Result<(), PlanError> {
                 return;
             }
             let (cte_id, sink_num, source_num) = match node {
-                PhysicalPlan::CTESink(x) => (x.id_for_storage, &mut x.cte_sink_num, &mut x.cte_source_num),
-                PhysicalPlan::CTESource(x) => (x.id_for_storage, &mut x.cte_sink_num, &mut x.cte_source_num),
+                PhysicalPlan::CTESink(x) => {
+            let x = &mut **x;
+            (x.id_for_storage, &mut x.cte_sink_num, &mut x.cte_source_num)
+        }
+                PhysicalPlan::CTESource(x) => {
+            let x = &mut **x;
+            (x.id_for_storage, &mut x.cte_sink_num, &mut x.cte_source_num)
+        }
                 _ => unreachable!("only CTE sinks and sources are visited"),
             };
             let sinks = sink_counts.get(&cte_id).unwrap_or(&empty);
@@ -675,7 +681,7 @@ impl MppTaskGenerator<'_> {
             cte_reader.base.base.schema().cloned().ok_or_else(|| PlanError::internal("a CTE reader has no schema"))?;
         let reader_stats = cte_reader.base.base.stats_info().cloned();
         // CTESource is a schema producer, so we clone the schema from the CTE producer's output.
-        let source = PhysicalPlan::CTESource(Box::new(crate::PhysicalCTESource::new(
+        let source = PhysicalPlan::CTESource(crate::PlanBox::new(crate::PhysicalCTESource::new(
             &self.plan_ids,
             cte_id,
             reader_stats.clone(),
@@ -700,7 +706,7 @@ impl MppTaskGenerator<'_> {
             base.base.set_stats(reader_stats);
             base.base.set_schema(Some(reader_schema));
             base.set_children(vec![source]);
-            let proj = PhysicalPlan::Projection(Box::new(crate::PhysicalProjection {
+            let proj = PhysicalPlan::Projection(crate::PlanBox::new(crate::PhysicalProjection {
                 base,
                 exprs: cols.into_iter().map(tidb_expr::expression::Expression::Column).collect(),
                 ..Default::default()
@@ -851,14 +857,14 @@ mod tests {
         let mut sender = PhysicalExchangeSender { exchange_type, ..PhysicalExchangeSender::default() };
         sender.base = BasePhysicalPlan::with_id(id + 100, "ExchangeSender", 0);
         let mut base = BasePhysicalPlan::with_id(id, "ExchangeReceiver", 0);
-        base.set_children(vec![PhysicalPlan::ExchangeSender(Box::new(sender))]);
-        PhysicalPlan::ExchangeReceiver(Box::new(PhysicalExchangeReceiver { base, ..PhysicalExchangeReceiver::default() }))
+        base.set_children(vec![PhysicalPlan::ExchangeSender(crate::PlanBox::new(sender))]);
+        PhysicalPlan::ExchangeReceiver(crate::PlanBox::new(PhysicalExchangeReceiver { base, ..PhysicalExchangeReceiver::default() }))
     }
 
     fn join(left: PhysicalPlan, right: PhysicalPlan) -> PhysicalPlan {
         let mut base = BasePhysicalPlan::with_id(1, "HashJoin", 0);
         base.set_children(vec![left, right]);
-        PhysicalPlan::HashJoin(Box::new(PhysicalHashJoin { base, ..PhysicalHashJoin::default() }))
+        PhysicalPlan::HashJoin(crate::PlanBox::new(PhysicalHashJoin { base, ..PhysicalHashJoin::default() }))
     }
 
     fn node(id: i32, tp: &str, children: Vec<PhysicalPlan>) -> crate::BasePhysicalPlan {
@@ -868,7 +874,7 @@ mod tests {
     }
 
     fn scan(id: i32) -> PhysicalPlan {
-        PhysicalPlan::TableScan(Box::new(crate::PhysicalTableScan { base: node(id, "TableScan", vec![]), ..Default::default() }))
+        PhysicalPlan::TableScan(crate::PlanBox::new(crate::PhysicalTableScan { base: node(id, "TableScan", vec![]), ..Default::default() }))
     }
 
     fn ids(plan: &PhysicalPlan) -> String {
@@ -884,10 +890,10 @@ mod tests {
     /// through the union becomes its own sink tree.
     #[test]
     fn untwist_copies_the_plans_above_a_union_all() {
-        let union = PhysicalPlan::UnionAll(Box::new(crate::PhysicalUnionAll { base: node(3, "Union", vec![scan(4), scan(5)]), mpp: true }));
+        let union = PhysicalPlan::UnionAll(crate::PlanBox::new(crate::PhysicalUnionAll { base: node(3, "Union", vec![scan(4), scan(5)]), mpp: true }));
         let projection =
-            PhysicalPlan::Projection(Box::new(crate::PhysicalProjection { base: node(2, "Projection", vec![union]), ..Default::default() }));
-        let sender = PhysicalPlan::ExchangeSender(Box::new(PhysicalExchangeSender {
+            PhysicalPlan::Projection(crate::PlanBox::new(crate::PhysicalProjection { base: node(2, "Projection", vec![union]), ..Default::default() }));
+        let sender = PhysicalPlan::ExchangeSender(crate::PlanBox::new(PhysicalExchangeSender {
             base: node(1, "ExchangeSender", vec![projection]),
             ..Default::default()
         }));
@@ -905,13 +911,13 @@ mod tests {
     /// copied whole into each.
     #[test]
     fn untwist_follows_a_hash_join_probe_side() {
-        let union = PhysicalPlan::UnionAll(Box::new(crate::PhysicalUnionAll { base: node(4, "Union", vec![scan(5), scan(6)]), mpp: true }));
-        let join = PhysicalPlan::HashJoin(Box::new(PhysicalHashJoin {
+        let union = PhysicalPlan::UnionAll(crate::PlanBox::new(crate::PhysicalUnionAll { base: node(4, "Union", vec![scan(5), scan(6)]), mpp: true }));
+        let join = PhysicalPlan::HashJoin(crate::PlanBox::new(PhysicalHashJoin {
             base: node(2, "HashJoin", vec![receiver(3, ExchangeType::Broadcast), union]),
             inner_child_idx: 0,
             ..Default::default()
         }));
-        let sender = PhysicalPlan::ExchangeSender(Box::new(PhysicalExchangeSender {
+        let sender = PhysicalPlan::ExchangeSender(crate::PlanBox::new(PhysicalExchangeSender {
             base: node(1, "ExchangeSender", vec![join]),
             ..Default::default()
         }));
@@ -993,23 +999,23 @@ mod tests {
     #[test]
     fn generate_root_mpp_tasks_wires_each_fragment_to_the_next() {
         let table = tidb_model::TableInfo { id: 42, ..tidb_model::TableInfo::default() };
-        let scan = PhysicalPlan::TableScan(Box::new(crate::PhysicalTableScan {
+        let scan = PhysicalPlan::TableScan(crate::PlanBox::new(crate::PhysicalTableScan {
             base: node(5, "TableScan", vec![]),
             table: Some(tidb_model::GoShared::new(table)),
             physical_table_id: 42,
             ..Default::default()
         }));
-        let lower_sender = PhysicalPlan::ExchangeSender(Box::new(PhysicalExchangeSender {
+        let lower_sender = PhysicalPlan::ExchangeSender(crate::PlanBox::new(PhysicalExchangeSender {
             base: node(4, "ExchangeSender", vec![scan]),
             exchange_type: ExchangeType::Hash,
             ..Default::default()
         }));
-        let receiver = PhysicalPlan::ExchangeReceiver(Box::new(PhysicalExchangeReceiver {
+        let receiver = PhysicalPlan::ExchangeReceiver(crate::PlanBox::new(PhysicalExchangeReceiver {
             base: node(3, "ExchangeReceiver", vec![lower_sender]),
             ..Default::default()
         }));
-        let agg = PhysicalPlan::HashAgg(Box::new(crate::PhysicalHashAgg { base: node(2, "HashAgg", vec![receiver]), ..Default::default() }));
-        let root_sender = PhysicalPlan::ExchangeSender(Box::new(PhysicalExchangeSender {
+        let agg = PhysicalPlan::HashAgg(crate::PlanBox::new(crate::PhysicalHashAgg { base: node(2, "HashAgg", vec![receiver]), ..Default::default() }));
+        let root_sender = PhysicalPlan::ExchangeSender(crate::PlanBox::new(PhysicalExchangeSender {
             base: node(1, "ExchangeSender", vec![agg]),
             ..Default::default()
         }));
@@ -1060,7 +1066,7 @@ mod tests {
             })
         };
         let cte_sink = |id: i32, tasks: Vec<crate::MppTask>| {
-            PhysicalPlan::CTESink(Box::new(crate::PhysicalCTESink {
+            PhysicalPlan::CTESink(crate::PlanBox::new(crate::PhysicalCTESink {
                 base: BasePhysicalPlan::with_id(id, "PhysicalCTESink", 0),
                 id_for_storage: 1,
                 target_tasks: Vec::new(),
@@ -1071,7 +1077,7 @@ mod tests {
             }))
         };
         let source_sink = |id: i32| {
-            let source = PhysicalPlan::CTESource(Box::new(crate::PhysicalCTESource {
+            let source = PhysicalPlan::CTESource(crate::PlanBox::new(crate::PhysicalCTESource {
                 base: BasePhysicalPlan::with_id(id + 1, "PhysicalCTESource", 0),
                 id_for_storage: 1,
                 cte_sink_num: 0,
@@ -1079,7 +1085,7 @@ mod tests {
             }));
             let mut base = BasePhysicalPlan::with_id(id, "ExchangeSender", 0);
             base.set_children(vec![source]);
-            PhysicalPlan::ExchangeSender(Box::new(PhysicalExchangeSender {
+            PhysicalPlan::ExchangeSender(crate::PlanBox::new(PhysicalExchangeSender {
                 base,
                 tasks: vec![task("tiflash0"), task("tiflash1")],
                 ..PhysicalExchangeSender::default()
@@ -1122,7 +1128,7 @@ mod tests {
     fn table_scan(id: i32, table_id: i64) -> PhysicalPlan {
         let table = tidb_model::TableInfo { id: table_id, ..tidb_model::TableInfo::default() };
         with_schema(
-            PhysicalPlan::TableScan(Box::new(crate::PhysicalTableScan {
+            PhysicalPlan::TableScan(crate::PlanBox::new(crate::PhysicalTableScan {
                 base: node(id, "TableFullScan", vec![]),
                 table: Some(tidb_model::GoShared::new(table)),
                 physical_table_id: table_id,
@@ -1135,8 +1141,8 @@ mod tests {
     fn one_child(id: i32, tp: &str, child: PhysicalPlan) -> PhysicalPlan {
         let base = node(id, tp, vec![child]);
         let plan = match tp {
-            "Selection" => PhysicalPlan::Selection(Box::new(crate::PhysicalSelection { base, ..Default::default() })),
-            "Projection" => PhysicalPlan::Projection(Box::new(crate::PhysicalProjection { base, ..Default::default() })),
+            "Selection" => PhysicalPlan::Selection(crate::PlanBox::new(crate::PhysicalSelection { base, ..Default::default() })),
+            "Projection" => PhysicalPlan::Projection(crate::PlanBox::new(crate::PhysicalProjection { base, ..Default::default() })),
             _ => unreachable!("{tp}"),
         };
         with_schema(plan, 3)
@@ -1144,7 +1150,7 @@ mod tests {
 
     fn sender(id: i32, exchange_type: ExchangeType, child: PhysicalPlan) -> PhysicalPlan {
         with_schema(
-            PhysicalPlan::ExchangeSender(Box::new(PhysicalExchangeSender {
+            PhysicalPlan::ExchangeSender(crate::PlanBox::new(PhysicalExchangeSender {
                 base: node(id, "ExchangeSender", vec![child]),
                 exchange_type,
                 ..Default::default()
@@ -1155,7 +1161,7 @@ mod tests {
 
     fn exchange(id: i32, exchange_type: ExchangeType, child: PhysicalPlan) -> PhysicalPlan {
         with_schema(
-            PhysicalPlan::ExchangeReceiver(Box::new(PhysicalExchangeReceiver {
+            PhysicalPlan::ExchangeReceiver(crate::PlanBox::new(PhysicalExchangeReceiver {
                 base: node(id, "ExchangeReceiver", vec![sender(id + 1, exchange_type, child)]),
                 ..Default::default()
             })),
@@ -1165,7 +1171,7 @@ mod tests {
 
     fn cte_reader(id: i32) -> PhysicalPlan {
         with_schema(
-            PhysicalPlan::CTE(Box::new(crate::PhysicalCTE {
+            PhysicalPlan::CTE(crate::PlanBox::new(crate::PhysicalCTE {
                 base: node(id, "CTEFullScan", vec![]),
                 seed_plan: Box::new(scan(id + 1000)),
                 recur_plan: None,
@@ -1191,7 +1197,7 @@ mod tests {
     /// `Sender(PassThrough) -> Sequence(CTEStorage(producer), consumer)`.
     fn shared_cte_plan(producer: PhysicalPlan, consumer: PhysicalPlan) -> PhysicalPlan {
         let storage = with_schema(
-            PhysicalPlan::CTEStorage(Box::new(crate::PhysicalCTEStorage {
+            PhysicalPlan::CTEStorage(crate::PlanBox::new(crate::PhysicalCTEStorage {
                 base: node(3, "CTE", vec![producer]),
 
                 cte_as_name: String::new(),
@@ -1207,7 +1213,7 @@ mod tests {
             3,
         );
         let sequence = with_schema(
-            PhysicalPlan::Sequence(Box::new(crate::PhysicalSequence {
+            PhysicalPlan::Sequence(crate::PlanBox::new(crate::PhysicalSequence {
                 base: node(2, "Sequence", vec![storage, consumer]),
             })),
             3,
@@ -1268,7 +1274,7 @@ mod tests {
     fn generate_root_mpp_tasks_splits_a_shared_cte_into_sink_and_source_fragments() {
         let producer = one_child(4, "Selection", table_scan(5, 42));
         let join = with_schema(
-            PhysicalPlan::HashJoin(Box::new(PhysicalHashJoin {
+            PhysicalPlan::HashJoin(crate::PlanBox::new(PhysicalHashJoin {
                 base: node(
                     6,
                     "HashJoin",
@@ -1350,14 +1356,14 @@ mod tests {
     #[test]
     fn generate_root_mpp_tasks_counts_a_union_all_producers_sinks_per_address() {
         let union = with_schema(
-            PhysicalPlan::UnionAll(Box::new(crate::PhysicalUnionAll {
+            PhysicalPlan::UnionAll(crate::PlanBox::new(crate::PhysicalUnionAll {
                 base: node(20, "Union", vec![one_child(21, "Selection", table_scan(22, 42)), one_child(23, "Projection", table_scan(24, 43))]),
                 mpp: true,
             })),
             3,
         );
         let join = with_schema(
-            PhysicalPlan::HashJoin(Box::new(PhysicalHashJoin {
+            PhysicalPlan::HashJoin(crate::PlanBox::new(PhysicalHashJoin {
                 base: node(
                     6,
                     "HashJoin",

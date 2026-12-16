@@ -1421,7 +1421,7 @@ fn exhaust_physical_plans(
                 base.set_children_req_props(child_props.into_iter().map(Some).collect());
                 let physical = match strategy {
                     JoinStrategy::Hash(shape) => {
-                        PhysicalPlan::HashJoin(Box::new(tidb_planner_core_operator_physicalop::PhysicalHashJoin {
+                        PhysicalPlan::HashJoin(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalHashJoin {
                             base: {
                                 let mut base = base;
                                 // Go's `Init` stores the physical join's own TP.
@@ -1495,7 +1495,7 @@ fn exhaust_physical_plans(
                             compare_funcs: Vec::new(),
                         };
                         merge_join.init_compare_funcs();
-                        PhysicalPlan::MergeJoin(Box::new(merge_join))
+                        PhysicalPlan::MergeJoin(tidb_planner_core_operator_physicalop::PlanBox::new(merge_join))
                     }
                     JoinStrategy::Index {
                         outer_idx,
@@ -1544,10 +1544,10 @@ fn exhaust_physical_plans(
                         // Go `constructIndexJoin` / `constructIndexHashJoin`.
                         match kind {
                             tidb_planner_core_operator_physicalop::IndexJoinKind::IndexJoin => {
-                                PhysicalPlan::IndexJoin(Box::new(physical_index_join))
+                                PhysicalPlan::IndexJoin(tidb_planner_core_operator_physicalop::PlanBox::new(physical_index_join))
                             }
                             tidb_planner_core_operator_physicalop::IndexJoinKind::IndexHashJoin => {
-                                PhysicalPlan::IndexHashJoin(Box::new(tidb_planner_core_operator_physicalop::PhysicalIndexHashJoin {
+                                PhysicalPlan::IndexHashJoin(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalIndexHashJoin {
                                     physical_index_join,
                                     keep_outer_order,
                                 }))
@@ -1737,7 +1737,7 @@ fn exhaust_physical_plans(
                 outer_schema: op.cor_cols.clone(),
                 no_decorrelate: op.no_decorrelate,
             };
-            Ok(one(vec![PhysicalPlan::Apply(Box::new(apply))]))
+            Ok(one(vec![PhysicalPlan::Apply(tidb_planner_core_operator_physicalop::PlanBox::new(apply))]))
         }
         other => Err(PlanError::internal(format!(
             "exhaustPhysicalPlans over {} is not ported to the dispatcher",
@@ -2218,7 +2218,7 @@ fn find_best_task_4_logical_mem_table(
     // synthetic `Column#N` headers instead of their declared columns.
     base.base
         .set_output_names_shared(mem_table.base.base.output_names_shared().cloned());
-    let physical = PhysicalPlan::MemTable(Box::new(tidb_planner_core_operator_physicalop::PhysicalMemTable {
+    let physical = PhysicalPlan::MemTable(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalMemTable {
         base,
         db_name: mem_table.db_name.clone(),
         table: mem_table.table_info.clone(),
@@ -2272,7 +2272,7 @@ fn empty_range_dual_task(ds: &tidb_planner_core_operator_logicalop::DataSource, 
     );
     base.base.set_stats(ds.base.base.stats_info().cloned());
     base.base.set_schema_shared(ds.base.base.schema_shared().cloned());
-    let dual = PhysicalPlan::TableDual(Box::new(tidb_planner_core_operator_physicalop::PhysicalTableDual { base, row_count: 0 }));
+    let dual = PhysicalPlan::TableDual(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalTableDual { base, row_count: 0 }));
     let mut root = tidb_planner_core_operator_physicalop::task::RootTask::default();
     root.set_plan(dual);
     Task::Root(root)
@@ -3894,7 +3894,7 @@ fn find_best_task_4_logical_data_source_paths(
             .set_stats(Some(tidb_planner_property::stats_info::StatsInfo::new(1.0, [])));
         let mut root = tidb_planner_core_operator_physicalop::task::RootTask::default();
         root.set_plan(PhysicalPlan::TableSample(
-            Box::new(tidb_planner_core_operator_physicalop::PhysicalTableSample {
+            tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalTableSample {
                 base,
                 table_sample_info: sample_info.clone(),
                 table_info: ds.table_info.clone(),
@@ -4353,7 +4353,7 @@ fn find_best_task_4_logical_data_source_paths(
                         && ds.physical_table_id == ds.table_id()
                         && (ds.pk_is_handle() || common_handle.is_some() || explicit_physical_id.is_some());
                     let mut point = if ranges.len() == 1 {
-                        PhysicalPlan::PointGet(Box::new(tidb_planner_core_operator_physicalop::PointGetPlan {
+                        PhysicalPlan::PointGet(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PointGetPlan {
                             masking_exprs: None,
                             base: point_base,
                             tbl_info: ds.table_info.clone(),
@@ -4374,7 +4374,7 @@ fn find_best_task_4_logical_data_source_paths(
                             exec_memo: Default::default(),
                         }))
                     } else {
-                        PhysicalPlan::BatchPointGet(Box::new(tidb_planner_core_operator_physicalop::BatchPointGetPlan {
+                        PhysicalPlan::BatchPointGet(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::BatchPointGetPlan {
                             masking_exprs: None,
                             base: point_base,
                             table_id: explicit_physical_id.unwrap_or(ds.physical_table_id),
@@ -4409,7 +4409,7 @@ fn find_best_task_4_logical_data_source_paths(
                             }),
                         );
                         selection_base.set_children(vec![point]);
-                        point = PhysicalPlan::Selection(Box::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
+                        point = PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
                             base: selection_base,
                             conditions: table_filters,
                             // Go sets `FromDataSource` only on `RootTaskConds`' selection.
@@ -4470,7 +4470,7 @@ fn find_best_task_4_logical_data_source_paths(
                     }),
                     None => None,
                 };
-                let scan = PhysicalPlan::TableScan(Box::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
+                let scan = PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
                     // Go `UsedStatsInfo = GetUsedStatsInfo(false).GetUsedInfo(id)`.
                     used_stats_info: ctx.used_stats_recorder.and_then(|recorder| recorder.used_info(ds.physical_table_id)),
                     handle_idx: Vec::new(),
@@ -4584,7 +4584,7 @@ fn find_best_task_4_logical_data_source_paths(
                             })
                         });
                     selection_base.set_children(vec![scan]);
-                    PhysicalPlan::Selection(Box::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
+                    PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
                         base: selection_base,
                         conditions: table_filters,
                         // Go sets `FromDataSource` only on `RootTaskConds`' selection.
@@ -4827,7 +4827,7 @@ fn find_best_task_4_logical_data_source_paths(
                     );
                     tidb_planner_core_operator_physicalop::tiflash_predicate_push_down::conditions_after_late_materialization(&scan)
                 };
-                let scan = PhysicalPlan::TableScan(Box::new(scan));
+                let scan = PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PlanBox::new(scan));
                 let table_plan = if table_filters.is_empty() {
                     scan
                 } else {
@@ -4851,7 +4851,7 @@ fn find_best_task_4_logical_data_source_paths(
                         }) },
                     );
                     selection_base.set_children(vec![scan]);
-                    PhysicalPlan::Selection(Box::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
+                    PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
                         base: selection_base,
                         conditions: table_filters,
                         // Go sets `FromDataSource` only on `RootTaskConds`' selection.
@@ -5251,7 +5251,7 @@ fn find_best_task_4_logical_data_source_paths(
                         ranges.len(),
                     );
                     let mut point = if ranges.len() == 1 {
-                        PhysicalPlan::PointGet(Box::new(tidb_planner_core_operator_physicalop::PointGetPlan {
+                        PhysicalPlan::PointGet(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PointGetPlan {
                             masking_exprs: None,
                             base: point_base,
                             tbl_info: ds.table_info.clone(),
@@ -5280,7 +5280,7 @@ fn find_best_task_4_logical_data_source_paths(
                             exec_memo: Default::default(),
                         }))
                     } else {
-                        PhysicalPlan::BatchPointGet(Box::new(tidb_planner_core_operator_physicalop::BatchPointGetPlan {
+                        PhysicalPlan::BatchPointGet(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::BatchPointGetPlan {
                             masking_exprs: None,
                             base: point_base,
                             table_id: ds.physical_table_id,
@@ -5317,7 +5317,7 @@ fn find_best_task_4_logical_data_source_paths(
                                 stats.scale_by_expect_cnt(prop.expected_cnt, ctx.skew_ratio)
                             }));
                         selection_base.set_children(vec![point]);
-                        point = PhysicalPlan::Selection(Box::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
+                        point = PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
                             base: selection_base,
                             conditions: remained_conds,
                             // Go sets `FromDataSource` only on `RootTaskConds`' selection.
@@ -5552,7 +5552,7 @@ fn find_best_task_4_logical_data_source_paths(
                     .schema()
                     .map(|schema| schema.columns.clone())
                     .unwrap_or_default();
-                let scan = PhysicalPlan::IndexScan(Box::new(tidb_planner_core_operator_physicalop::PhysicalIndexScan {
+                let scan = PhysicalPlan::IndexScan(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalIndexScan {
                     // Go `UsedStatsInfo = GetUsedStatsInfo(false).GetUsedInfo(id)`.
                     used_stats_info: ctx.used_stats_recorder.and_then(|recorder| recorder.used_info(ds.physical_table_id)),
                     base,
@@ -5705,7 +5705,7 @@ fn find_best_task_4_logical_data_source_paths(
                                 })
                             }));
                         table_base.base.set_schema_shared(ds.base.base.schema_shared().cloned());
-                        let table_scan = PhysicalPlan::TableScan(Box::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
+                        let table_scan = PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
                             // Go `UsedStatsInfo = GetUsedStatsInfo(false).GetUsedInfo(id)`.
                             used_stats_info: ctx.used_stats_recorder.and_then(|recorder| recorder.used_info(ds.physical_table_id)),
                             handle_idx: Vec::new(),
@@ -5828,7 +5828,7 @@ fn find_best_task_4_logical_data_source_paths(
                         },
                     );
                     selection_base.set_children(vec![scan]);
-                    PhysicalPlan::Selection(Box::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
+                    PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
                         base: selection_base,
                         conditions: index_filters
                             .into_iter()
@@ -5967,7 +5967,7 @@ fn find_best_task_4_logical_data_source_paths(
                     });
                     selection_base.set_children(vec![*table_scan]);
                     cop.table_plan = Some(Box::new(PhysicalPlan::Selection(
-                        Box::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
+                        tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
                             base: selection_base,
                             conditions: table_filters,
                             // Go sets `FromDataSource` only on `RootTaskConds`' selection.
@@ -7051,7 +7051,7 @@ mod tests {
         };
         let (mut candidates, _) = exhaust_physical_plans(&LogicalPlan::Apply(Box::new(apply)), &prop, &ctx).unwrap();
         let PhysicalPlan::Apply(apply) = candidates.remove(0).remove(0) else { panic!("Apply candidate") };
-        *apply
+        tidb_planner_core_operator_physicalop::PlanBox::into_inner(apply)
     }
 
     #[test]

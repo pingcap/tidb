@@ -31,7 +31,7 @@ fn column(id: i64) -> Expression {
 
 #[test]
 fn clone_preserves_topn_order_and_limit_fields() {
-    let plan = PhysicalPlan::TopN(Box::new(PhysicalTopN {
+    let plan = PhysicalPlan::TopN(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTopN {
         base: BasePhysicalPlan::with_id(1, "TopN", 0),
         by_items: vec![ByItems::new(column(1), false)],
         offset: 2333,

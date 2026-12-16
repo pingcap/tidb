@@ -426,11 +426,11 @@ mod tests {
     /// -> Projection -> Window -> Sort(partial) -> ExchangeReceiver ->
     /// ExchangeSender(Hash) -> TableScan`.
     fn mpp_window_plan(partial_sort: bool) -> PhysicalPlan {
-        let scan = PhysicalPlan::TableScan(Box::new(PhysicalTableScan {
+        let scan = PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableScan {
             base: node(1, "TableFullScan", Vec::new()),
             ..Default::default()
         }));
-        let hash_sender = PhysicalPlan::ExchangeSender(Box::new(PhysicalExchangeSender {
+        let hash_sender = PhysicalPlan::ExchangeSender(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalExchangeSender {
             base: node(2, "ExchangeSender", vec![scan]),
             exchange_type: ExchangeType::Hash,
             hash_cols: Vec::new(),
@@ -438,24 +438,24 @@ mod tests {
             target_tasks: Vec::new(),
             tasks: Vec::new(),
         }));
-        let receiver = PhysicalPlan::ExchangeReceiver(Box::new(PhysicalExchangeReceiver {
+        let receiver = PhysicalPlan::ExchangeReceiver(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalExchangeReceiver {
             base: node(3, "ExchangeReceiver", vec![hash_sender]),
             ..Default::default()
         }));
-        let sort = PhysicalPlan::Sort(Box::new(PhysicalSort {
+        let sort = PhysicalPlan::Sort(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalSort {
             base: node(4, "Sort", vec![receiver]),
             is_partial_sort: partial_sort,
             ..Default::default()
         }));
-        let window = PhysicalPlan::Window(Box::new(PhysicalWindow {
+        let window = PhysicalPlan::Window(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalWindow {
             base: node(5, "Window", vec![sort]),
             ..Default::default()
         }));
-        let projection = PhysicalPlan::Projection(Box::new(PhysicalProjection {
+        let projection = PhysicalPlan::Projection(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalProjection {
             base: node(6, "Projection", vec![window]),
             ..Default::default()
         }));
-        let pass_through = PhysicalPlan::ExchangeSender(Box::new(PhysicalExchangeSender {
+        let pass_through = PhysicalPlan::ExchangeSender(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalExchangeSender {
             base: node(7, "ExchangeSender", vec![projection]),
             exchange_type: ExchangeType::PassThrough,
             hash_cols: Vec::new(),
@@ -463,7 +463,7 @@ mod tests {
             target_tasks: Vec::new(),
             tasks: Vec::new(),
         }));
-        PhysicalPlan::TableReader(Box::new(PhysicalTableReader {
+        PhysicalPlan::TableReader(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableReader {
             base: node(8, "TableReader", Vec::new()),
             table_plan: Some(Box::new(pass_through)),
             ..Default::default()

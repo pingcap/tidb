@@ -31,7 +31,7 @@ use tidb_planner_core_operator_physicalop::physical_table_reader::ReadReqType;
 
 fn mpp_reader_over_sender(sender_id: i32) -> PhysicalTableReader {
     let scan_base = BasePhysicalPlan::with_id(8, "TableScan", 0);
-    let scan = PhysicalPlan::TableScan(Box::new(PhysicalTableScan {
+    let scan = PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableScan {
         base: scan_base,
         store_type: StoreType::TiFlash,
         ..PhysicalTableScan::default()
@@ -41,7 +41,7 @@ fn mpp_reader_over_sender(sender_id: i32) -> PhysicalTableReader {
     PhysicalTableReader {
         base: BasePhysicalPlan::with_id(5, "TableReader", 0),
         table_plan: Some(Box::new(PhysicalPlan::ExchangeSender(
-            Box::new(PhysicalExchangeSender {
+            tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalExchangeSender {
                 base: sender_base,
                 exchange_type: ExchangeType::PassThrough,
                 hash_cols: Vec::new(),

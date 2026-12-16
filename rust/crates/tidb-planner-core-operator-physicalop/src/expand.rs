@@ -100,7 +100,7 @@ fn candidate(
     let mut child_prop = prop.clone_essential_fields();
     child_prop.task_tp = task;
     base.set_children_req_props(vec![Some(child_prop)]);
-    PhysicalPlan::Expand(Box::new(PhysicalExpand {
+    PhysicalPlan::Expand(crate::PlanBox::new(PhysicalExpand {
         base,
         grouping_id_col: None,
         grouping_sets: expand.rollup_grouping_sets.clone(),

@@ -8450,7 +8450,7 @@ use super::*;
     fn a_write_executor_registers_its_write_cpu_work() {
         use tidb_model::{GoShared, GoSharedPointerSlice, IndexInfo, TableInfo};
         let root = |id: i32, operator: &str| {
-            PhysicalPlan::Dml(Box::new(tidb_planner_core_operator_physicalop::PhysicalDmlRoot {
+            PhysicalPlan::Dml(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalDmlRoot {
                 base: tidb_planner_core_operator_physicalop::BasePhysicalPlan::with_id(id, operator, 0),
                 go_operator: operator.to_owned(),
                 plan_id: id,
@@ -8904,7 +8904,7 @@ use super::*;
         let mut projection_base = BasePhysicalPlan::with_id(7, "Projection", 0);
         projection_base.base.set_schema(Some(empty_schema()));
         projection_base.set_children(vec![dual(1, 1)]);
-        let projected = PhysicalPlan::Projection(Box::new(tidb_planner_core_operator_physicalop::PhysicalProjection {
+        let projected = PhysicalPlan::Projection(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalProjection {
             base: projection_base,
             ..Default::default()
         }));
@@ -8912,7 +8912,7 @@ use super::*;
         for (id, source) in [(5, projected), (6, dual(2, 1))] {
             let mut base = BasePhysicalPlan::with_id(id, "Selection", 0);
             base.set_children(vec![source]);
-            tails.push(PhysicalPlan::Selection(Box::new(PhysicalSelection {
+            tails.push(PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalSelection {
                 base,
                 ..Default::default()
             })));
@@ -8920,7 +8920,7 @@ use super::*;
         let child = union(3, tails);
         let mut base = BasePhysicalPlan::with_id(4, "Shuffle", 0);
         base.set_children(vec![child]);
-        let plan = PhysicalPlan::Shuffle(Box::new(PhysicalShuffle {
+        let plan = PhysicalPlan::Shuffle(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalShuffle {
             base,
             concurrency: 3,
             tails: vec![5, 6],
@@ -8978,7 +8978,7 @@ use super::*;
     fn dual(id: i32, rows: usize) -> PhysicalPlan {
         let mut base = BasePhysicalPlan::with_id(id, "TableDual", 0);
         base.base.set_schema(Some(empty_schema()));
-        PhysicalPlan::TableDual(Box::new(PhysicalTableDual {
+        PhysicalPlan::TableDual(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableDual {
             base,
             row_count: rows,
         }))
@@ -8988,13 +8988,13 @@ use super::*;
         let mut base = BasePhysicalPlan::with_id(id, "UnionAll", 0);
         base.base.set_schema(Some(empty_schema()));
         base.set_children(children);
-        PhysicalPlan::UnionAll(Box::new(PhysicalUnionAll { base, mpp: false }))
+        PhysicalPlan::UnionAll(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalUnionAll { base, mpp: false }))
     }
 
     fn cte_table(id: i32, storage_id: i32) -> PhysicalPlan {
         let mut base = BasePhysicalPlan::with_id(id, "CTETable", 0);
         base.base.set_schema(Some(empty_schema()));
-        PhysicalPlan::CTETable(Box::new(PhysicalCTETable {
+        PhysicalPlan::CTETable(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalCTETable {
             base,
             id_for_storage: storage_id,
         }))
@@ -9010,7 +9010,7 @@ use super::*;
     ) -> PhysicalPlan {
         let mut base = BasePhysicalPlan::with_id(id, "CTE", 0);
         base.base.set_schema(Some(empty_schema()));
-        PhysicalPlan::CTE(Box::new(PhysicalCTE {
+        PhysicalPlan::CTE(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalCTE {
             base,
             seed_plan: Box::new(seed),
             recur_plan: recursive.map(Box::new),
@@ -9081,7 +9081,7 @@ use super::*;
         let mut base = BasePhysicalPlan::with_id(7, "MaxOneRow", 0);
         base.base.set_schema(Some(empty_schema()));
         base.set_children(vec![union]);
-        let max_one = PhysicalPlan::MaxOneRow(Box::new(PhysicalMaxOneRow { base }));
+        let max_one = PhysicalPlan::MaxOneRow(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalMaxOneRow { base }));
         let mut max_executor = build(&max_one, &catalog, &ctx).expect("build cached max-one-row");
         max_executor.open().expect("open cached max-one-row");
         let error = max_executor
@@ -9129,7 +9129,7 @@ use super::*;
         let schema = two_long_schema();
         let mut base = BasePhysicalPlan::with_id(id, "TableScan", 0);
         base.base.set_schema(Some(schema.clone()));
-        PhysicalPlan::TableScan(Box::new(PhysicalTableScan {
+        PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableScan {
             base,
             physical_table_id: table_id,
             tbl_cols: std::sync::Arc::new(schema.columns),
@@ -9164,7 +9164,7 @@ use super::*;
         ts.table = Some(catalog.kv_table_by_id(table_id).expect("registered").meta().clone());
         let mut base = BasePhysicalPlan::with_id(2, "TableReader", 0);
         base.base.set_schema(scan.schema().cloned());
-        let plan = PhysicalPlan::TableReader(Box::new(PhysicalTableReader {
+        let plan = PhysicalPlan::TableReader(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableReader {
             base,
             table_plan: Some(Box::new(scan)),
             store_type: tidb_kv::store_type::StoreType::TiKv,
@@ -9195,7 +9195,7 @@ use super::*;
         let schema = two_long_schema();
         let mut base = BasePhysicalPlan::with_id(id, "IndexScan", 0);
         base.base.set_schema(Some(schema.clone()));
-        PhysicalPlan::IndexScan(Box::new(PhysicalIndexScan {
+        PhysicalPlan::IndexScan(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalIndexScan {
             base,
             physical_table_id: table_id,
             cost_columns: schema.columns,
@@ -9231,7 +9231,7 @@ use super::*;
         let mut base = BasePhysicalPlan::with_id(id, "Selection", 0);
         base.base.set_schema(Some(schema));
         base.set_children(vec![child]);
-        PhysicalPlan::Selection(Box::new(PhysicalSelection {
+        PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalSelection {
             base,
             conditions: vec![condition],
             from_data_source: true,

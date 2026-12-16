@@ -29,13 +29,13 @@ use tidb_planner_property::{MppPartitionColumn, PhysicalProperty};
 /// [`tidb_planner_core_operator_physicalop::PhysicalSort::memory_usage`].
 #[test]
 fn physical_sort_memory_usage_grows_with_each_by_item() {
-    let empty = PhysicalPlan::Sort(Box::new(PhysicalSort {
+    let empty = PhysicalPlan::Sort(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalSort {
         base: BasePhysicalPlan::with_id(1, "Sort", 0),
         by_items: Vec::new(),
         is_partial_sort: false,
     }));
     let size = empty.memory_usage();
-    let with_item = PhysicalPlan::Sort(Box::new(PhysicalSort {
+    let with_item = PhysicalPlan::Sort(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalSort {
         base: BasePhysicalPlan::with_id(1, "Sort", 0),
         by_items: vec![ByItems::new(
             Expression::Column(Column::default()),

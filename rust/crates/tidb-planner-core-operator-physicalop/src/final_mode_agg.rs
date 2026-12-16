@@ -359,7 +359,7 @@ pub fn adjust_three_stage_single_distinct(
 
     Ok(Some(ThreeStageAggSplit {
         partial,
-        middle: PhysicalPlan::HashAgg(Box::new(middle_hash)),
+        middle: PhysicalPlan::HashAgg(crate::PlanBox::new(middle_hash)),
         final_agg: PhysicalPlan::HashAgg(final_hash),
         partition_cols,
     }))
@@ -434,7 +434,7 @@ pub fn adjust_three_stage_multi_distinct_with_group_ndv_skew_ratio(
     });
     expand_base.base.set_stats(expanded_stats.clone());
     expand_base.base.set_schema(Some(expand_schema.clone()));
-    let expand = PhysicalPlan::Expand(Box::new(PhysicalExpand {
+    let expand = PhysicalPlan::Expand(crate::PlanBox::new(PhysicalExpand {
         base: expand_base,
         grouping_id_col: Some(grouping_id_col.clone()),
         grouping_sets: grouping_sets.clone(),
@@ -521,7 +521,7 @@ pub fn adjust_three_stage_multi_distinct_with_group_ndv_skew_ratio(
     projection_base
         .base
         .set_schema(Some(Schema::new(projection_columns)));
-    let partial_projection = PhysicalPlan::Projection(Box::new(PhysicalProjection {
+    let partial_projection = PhysicalPlan::Projection(crate::PlanBox::new(PhysicalProjection {
         base: projection_base,
         exprs: projection_exprs,
         ..Default::default()
@@ -609,7 +609,7 @@ pub fn adjust_three_stage_multi_distinct_with_group_ndv_skew_ratio(
         expand,
         partial_projection,
         partial: PhysicalPlan::HashAgg(partial_hash),
-        middle: PhysicalPlan::HashAgg(Box::new(middle_hash)),
+        middle: PhysicalPlan::HashAgg(crate::PlanBox::new(middle_hash)),
         final_agg: PhysicalPlan::HashAgg(final_hash),
         partition_cols,
     }))
@@ -1650,14 +1650,14 @@ fn new_partial_aggregate_for_store(
         tidb_planner_property::PhysicalProperty::default(),
     )]);
     let mut final_plan = match &plan {
-        PhysicalPlan::HashAgg(_) => PhysicalPlan::HashAgg(Box::new(crate::PhysicalHashAgg {
+        PhysicalPlan::HashAgg(_) => PhysicalPlan::HashAgg(crate::PlanBox::new(crate::PhysicalHashAgg {
             base: final_base,
             agg_funcs: Vec::new(),
             group_by_items: Vec::new(),
             mpp_run_mode: mpp_run_mode.unwrap_or_default(),
             ..Default::default()
         })),
-        PhysicalPlan::StreamAgg(_) => PhysicalPlan::StreamAgg(Box::new(crate::PhysicalStreamAgg {
+        PhysicalPlan::StreamAgg(_) => PhysicalPlan::StreamAgg(crate::PlanBox::new(crate::PhysicalStreamAgg {
             base: final_base,
             agg_funcs: Vec::new(),
             group_by_items: Vec::new(),
@@ -1843,7 +1843,7 @@ mod tests {
         base.set_children_req_props(vec![Some(
             tidb_planner_property::PhysicalProperty::default(),
         )]);
-        let mut plan = crate::PhysicalPlan::HashAgg(Box::new(crate::PhysicalHashAgg {
+        let mut plan = crate::PhysicalPlan::HashAgg(crate::PlanBox::new(crate::PhysicalHashAgg {
             base,
             agg_funcs: vec![avg],
             group_by_items: Vec::new(),

@@ -386,7 +386,7 @@ impl ResolveIndicesItself for PhysicalPlan {
         match self {
             Self::ShuffleReceiver(_) => {}
             Self::Shuffle(op) => op.resolve_by_items()?,
-            Self::ExchangeSender(op) => {
+            Self::ExchangeSender(op) => { let op = &mut **op;
                 // Go `PhysicalExchangeSender.ResolveIndices`
                 // (`physical_exchange_sender.go`): resolve each hash column
                 // against the child schema.
@@ -398,7 +398,7 @@ impl ResolveIndicesItself for PhysicalPlan {
                 }
             }
             Self::ExchangeReceiver(_) => {}
-            Self::Expand(op) => {
+            Self::Expand(op) => { let op = &mut **op;
                 let input = child_schema(&op.base, 0)?;
                 for level in &mut op.level_exprs {
                     bind_exprs(level, input)?;
@@ -406,7 +406,7 @@ impl ResolveIndicesItself for PhysicalPlan {
             }
             // Go `resolveIndices4PhysicalUnionScan`: the conditions and the
             // handle columns bind against the child's schema.
-            Self::UnionScan(op) => {
+            Self::UnionScan(op) => { let op = &mut **op;
                 let input = child_schema(&op.base, 0)?;
                 bind_exprs(&mut op.conditions, input)?;
                 for handle in &mut op.handle_cols {
@@ -418,7 +418,7 @@ impl ResolveIndicesItself for PhysicalPlan {
                     *handle = column;
                 }
             }
-            Self::Projection(op) => {
+            Self::Projection(op) => { let op = &mut **op;
                 let input = child_schema(&op.base, 0)?;
                 bind_exprs(&mut op.exprs, input)?;
                 if let Some(Self::Projection(child)) = op.base.children().first() {
@@ -437,7 +437,7 @@ impl ResolveIndicesItself for PhysicalPlan {
                     }
                 }
             }
-            Self::Selection(op) => {
+            Self::Selection(op) => { let op = &mut **op;
                 if op.conditions.is_empty() {
                     return Ok(());
                 }
@@ -450,27 +450,27 @@ impl ResolveIndicesItself for PhysicalPlan {
                     }
                 }
             }
-            Self::Sort(op) => bind_by_items(&mut op.by_items, child_schema(&op.base, 0)?)?,
+            Self::Sort(op) => { let op = &mut **op; bind_by_items(&mut op.by_items, child_schema(&op.base, 0)?)? },
             // Go `resolveIndicesForSort`, shared by Sort and NominalSort.
-            Self::NominalSort(op) => bind_by_items(&mut op.by_items, child_schema(&op.base, 0)?)?,
-            Self::HashAgg(op) => bind_aggregation(
+            Self::NominalSort(op) => { let op = &mut **op; bind_by_items(&mut op.by_items, child_schema(&op.base, 0)?)? },
+            Self::HashAgg(op) => { let op = &mut **op; bind_aggregation(
                 &mut op.agg_funcs,
                 &mut op.group_by_items,
                 child_schema(&op.base, 0)?,
-            )?,
-            Self::StreamAgg(op) => bind_aggregation(
+            )? },
+            Self::StreamAgg(op) => { let op = &mut **op; bind_aggregation(
                 &mut op.agg_funcs,
                 &mut op.group_by_items,
                 child_schema(&op.base, 0)?,
-            )?,
-            Self::Limit(op) => {
+            )? },
+            Self::Limit(op) => { let op = &mut **op;
                 let input = child_schema(&op.base, 0)?;
                 for item in &mut op.partition_by {
                     bind_column(&mut item.col, input)?;
                 }
                 bind_inline_projection(&mut op.base)?;
             }
-            Self::TopN(op) => {
+            Self::TopN(op) => { let op = &mut **op;
                 let input = child_schema(&op.base, 0)?;
                 bind_by_items(&mut op.by_items, input)?;
                 for item in &mut op.partition_by {
@@ -482,7 +482,7 @@ impl ResolveIndicesItself for PhysicalPlan {
             Self::MergeJoin(op) => op.resolve_indices_itself()?,
             Self::IndexJoin(op) => op.resolve_indices_itself()?,
             Self::IndexHashJoin(op) => op.physical_index_join.resolve_indices_itself()?,
-            Self::Apply(op) => {
+            Self::Apply(op) => { let op = &mut **op;
                 op.hash_join.resolve_indices_itself()?;
                 let left = child_schema(&op.hash_join.base, 0)?;
                 let right = child_schema(&op.hash_join.base, 1)?;
@@ -503,7 +503,7 @@ impl ResolveIndicesItself for PhysicalPlan {
                     bind_exprs(&mut condition.args, &merged)?;
                 }
             }
-            Self::Lock(op) => {
+            Self::Lock(op) => { let op = &mut **op;
                 // Go `PhysicalLock.ResolveIndices` binds the handles only.
                 // `buildSelectLock` gives EVERY partitioned DataSource below
                 // the lock a physical-table-ID column, a subquery's included,
@@ -530,7 +530,7 @@ impl ResolveIndicesItself for PhysicalPlan {
                     plan.resolve_indices()?;
                 }
             }
-            Self::IndexReader(op) => {
+            Self::IndexReader(op) => { let op = &mut **op;
                 let plan = op
                     .index_plan
                     .as_mut()
@@ -545,7 +545,7 @@ impl ResolveIndicesItself for PhysicalPlan {
                     }
                 }
             }
-            Self::IndexLookUpReader(op) => {
+            Self::IndexLookUpReader(op) => { let op = &mut **op;
                 if let Some(plan) = &mut op.table_plan {
                     let input = op.base.base.schema().ok_or_else(|| {
                         PlanError::internal("IndexLookUpReader has no output schema")
@@ -589,7 +589,7 @@ impl ResolveIndicesItself for PhysicalPlan {
                 }
                 op.base.base.set_schema(Some(schema));
             }
-            Self::Window(op) => {
+            Self::Window(op) => { let op = &mut **op;
                 let input = child_schema(&op.base, 0)?.clone();
                 let mut schema = op
                     .base
@@ -626,7 +626,7 @@ impl ResolveIndicesItself for PhysicalPlan {
                     plan.resolve_indices()?;
                 }
             }
-            Self::IndexMergeReader(op) => {
+            Self::IndexMergeReader(op) => { let op = &mut **op;
                 let input =
                     op.base.base.schema().ok_or_else(|| {
                         PlanError::internal("IndexMergeReader has no output schema")
@@ -664,7 +664,7 @@ impl ResolveIndicesItself for PhysicalPlan {
                     op.handle_cols = Some(handle_cols.resolve_indices(schema).map_err(PlanError::internal)?);
                 }
             }
-            Self::Dml(op) => {
+            Self::Dml(op) => { let op = &mut **op;
                 if let Some(plan) = &mut op.select_plan {
                     plan.resolve_indices()?;
                     let schema = plan

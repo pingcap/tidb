@@ -147,7 +147,7 @@ pub(crate) fn optimize_by_shuffle_in(
     let mut base = BasePhysicalPlan::new(allocator, "Shuffle", plan.query_block_offset());
     base.base.set_stats(plan.stats_info().cloned());
     base.set_children_req_props(vec![Some(PhysicalProperty::default())]);
-    let shuffle = PhysicalPlan::Shuffle(Box::new(PhysicalShuffle {
+    let shuffle = PhysicalPlan::Shuffle(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalShuffle {
         base,
         concurrency,
         tails,
@@ -181,13 +181,13 @@ mod tests {
         let mut base = BasePhysicalPlan::with_id(id, "TableDual", 0);
         base.base.set_schema(Some(Schema::new(vec![column()])));
         base.base.set_stats(Some(StatsInfo::new(100.0, [(1, ndv)])));
-        let source = PhysicalPlan::TableDual(Box::new(PhysicalTableDual { base, row_count: 1 }));
+        let source = PhysicalPlan::TableDual(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableDual { base, row_count: 1 }));
         if !sorted {
             return source;
         }
         let mut base = BasePhysicalPlan::with_id(id + 1, "Sort", 0);
         base.set_children(vec![source]);
-        PhysicalPlan::Sort(Box::new(PhysicalSort {
+        PhysicalPlan::Sort(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalSort {
             base,
             ..Default::default()
         }))
@@ -211,7 +211,7 @@ mod tests {
                 let mut base = BasePhysicalPlan::with_id(50, kind, 0);
                 base.set_children(vec![input(10, ndv, sorted)]);
                 let plan = match kind {
-                    "window" => PhysicalPlan::Window(Box::new(PhysicalWindow {
+                    "window" => PhysicalPlan::Window(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalWindow {
                         base,
                         partition_by: vec![ColumnSortItem {
                             col: column(),
@@ -219,14 +219,14 @@ mod tests {
                         }],
                         ..Default::default()
                     })),
-                    "stream" => PhysicalPlan::StreamAgg(Box::new(PhysicalStreamAgg {
+                    "stream" => PhysicalPlan::StreamAgg(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalStreamAgg {
                         base,
                         group_by_items: vec![Expression::Column(column())],
                         ..Default::default()
                     })),
                     _ => {
                         base.set_children(vec![input(10, ndv, sorted), input(20, ndv, sorted)]);
-                        PhysicalPlan::MergeJoin(Box::new(PhysicalMergeJoin {
+                        PhysicalPlan::MergeJoin(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalMergeJoin {
                             base,
                             left_join_keys: vec![column()],
                             right_join_keys: vec![column()],

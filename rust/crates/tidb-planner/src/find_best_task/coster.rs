@@ -1259,7 +1259,7 @@ mod tests {
         let column = Column::new(id.into(), FieldType::new(FieldTypeCode::LongLong));
         base.base
             .set_schema(Some(Schema::new(vec![column.clone()])));
-        PhysicalPlan::PointGet(Box::new(PointGetPlan {
+        PhysicalPlan::PointGet(tidb_planner_core_operator_physicalop::PlanBox::new(PointGetPlan {
             masking_exprs: None,
             base,
             lock: false,
@@ -1288,11 +1288,11 @@ mod tests {
         base.base.set_schema(Some(Schema::new(vec![Column::new(
             1, FieldType::new(FieldTypeCode::LongLong),
         )])));
-        let scan = PhysicalPlan::TableScan(Box::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
+        let scan = PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
             base,
             ..Default::default()
         }));
-        let plan = PhysicalPlan::TableReader(Box::new(tidb_planner_core_operator_physicalop::PhysicalTableReader {
+        let plan = PhysicalPlan::TableReader(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalTableReader {
             table_plan: Some(Box::new(scan)),
             ..Default::default()
         }));
@@ -1312,7 +1312,7 @@ mod tests {
         let allocator = PlanIdAllocator::new();
         let mut union_base = BasePhysicalPlan::new(&allocator, "Union", 0);
         union_base.set_children(vec![point(3, true), point(4, true)]);
-        let mut union = PhysicalPlan::UnionAll(Box::new(PhysicalUnionAll {
+        let mut union = PhysicalPlan::UnionAll(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalUnionAll {
             base: union_base,
             mpp: false,
         }));
@@ -1350,13 +1350,13 @@ mod tests {
             topn_base.base.set_stats(Some(StatsInfo::new(10.0, [])));
             topn_base.base.set_schema_shared(base.base.schema_shared().cloned());
             topn_base.set_children(vec![PhysicalPlan::TableScan(
-                Box::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
+                tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
                     base: base.clone(),
                     store_type: tidb_kv::store_type::StoreType::TiFlash,
                     ..Default::default()
                 }),
             )]);
-            PhysicalPlan::TopN(Box::new(tidb_planner_core_operator_physicalop::PhysicalTopN {
+            PhysicalPlan::TopN(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalTopN {
                 base: topn_base,
                 count: 10,
                 ..Default::default()
@@ -1386,19 +1386,19 @@ mod tests {
                 1, FieldType::new(FieldTypeCode::LongLong),
             )])));
             if index {
-                PhysicalPlan::IndexScan(Box::new(tidb_planner_core_operator_physicalop::PhysicalIndexScan {
+                PhysicalPlan::IndexScan(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalIndexScan {
                     base,
                     ..Default::default()
                 }))
             } else {
-                PhysicalPlan::TableScan(Box::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
+                PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
                     base,
                     ..Default::default()
                 }))
             }
         }
         fn reader(index: PhysicalPlan, table: PhysicalPlan) -> PhysicalPlan {
-            PhysicalPlan::IndexLookUpReader(Box::new(tidb_planner_core_operator_physicalop::PhysicalIndexLookUpReader {
+            PhysicalPlan::IndexLookUpReader(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalIndexLookUpReader {
                 index_plan: Some(Box::new(index)),
                 table_plan: Some(Box::new(table)),
                 ..Default::default()
@@ -1470,7 +1470,7 @@ mod tests {
         let allocator = PlanIdAllocator::new();
         let mut union_base = BasePhysicalPlan::new(&allocator, "Union", 0);
         union_base.set_children(vec![point(3, true), point(4, true)]);
-        let union = PhysicalPlan::UnionAll(Box::new(PhysicalUnionAll {
+        let union = PhysicalPlan::UnionAll(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalUnionAll {
             base: union_base,
             mpp: false,
         }));
@@ -1483,9 +1483,9 @@ mod tests {
             10,
             FieldType::new(FieldTypeCode::LongLong),
         )])));
-        let cte = PhysicalPlan::CTE(Box::new(PhysicalCTE {
+        let cte = PhysicalPlan::CTE(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalCTE {
             base: cte_base,
-            seed_plan: Box::new(PhysicalPlan::TableDual(Box::new(PhysicalTableDual {
+            seed_plan: Box::new(PhysicalPlan::TableDual(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableDual {
                 base: BasePhysicalPlan::new(&allocator, "TableDual", 0),
                 row_count: 0,
             }))),
@@ -1523,7 +1523,7 @@ mod tests {
         let child = point(6, true);
         let mut sender_base = BasePhysicalPlan::new(&allocator, "ExchangeSender", 0);
         sender_base.set_children(vec![child]);
-        let sender = PhysicalPlan::ExchangeSender(Box::new(tidb_planner_core_operator_physicalop::PhysicalExchangeSender {
+        let sender = PhysicalPlan::ExchangeSender(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalExchangeSender {
             base: sender_base,
             exchange_type: tidb_planner_core_operator_physicalop::ExchangeType::Broadcast,
             hash_cols: Vec::new(),
@@ -1534,7 +1534,7 @@ mod tests {
         let mut receiver_base = BasePhysicalPlan::new(&allocator, "ExchangeReceiver", 0);
         receiver_base.base.set_stats(Some(StatsInfo::new(5.0, [])));
         receiver_base.set_children(vec![sender]);
-        let receiver = PhysicalPlan::ExchangeReceiver(Box::new(tidb_planner_core_operator_physicalop::PhysicalExchangeReceiver {
+        let receiver = PhysicalPlan::ExchangeReceiver(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalExchangeReceiver {
             base: receiver_base,
             tasks: Vec::new(),
         }));

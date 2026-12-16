@@ -659,7 +659,7 @@ fn build_fast_point_physical_plan(
             base.base.set_schema(Some(schema));
             base.base.set_output_names(names);
             return Ok(Some(tidb_planner_core_operator_physicalop::PhysicalPlan::TableDual(
-                Box::new(tidb_planner_core_operator_physicalop::PhysicalTableDual::new(base, 0)),
+                tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalTableDual::new(base, 0)),
             )));
         }
         let mut base =
@@ -673,7 +673,7 @@ fn build_fast_point_physical_plan(
             base.base.set_output_names(names);
         let ranges = closed_point_ranges(&batch.key_values);
         return Ok(Some(tidb_planner_core_operator_physicalop::PhysicalPlan::BatchPointGet(
-            Box::new(tidb_planner_core_operator_physicalop::BatchPointGetPlan {
+            tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::BatchPointGetPlan {
                 masking_exprs: None,
                 base,
                 table_id: table.table_id(),
@@ -723,7 +723,7 @@ fn build_fast_point_physical_plan(
             base.base.set_schema(Some(schema));
             base.base.set_output_names(names);
             return Ok(Some(tidb_planner_core_operator_physicalop::PhysicalPlan::TableDual(
-                Box::new(tidb_planner_core_operator_physicalop::PhysicalTableDual::new(base, 0)),
+                tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalTableDual::new(base, 0)),
             )));
         }
         return Ok(None);
@@ -789,7 +789,7 @@ fn build_fast_point_physical_plan(
         .has_parameters()
         .then_some(tidb_planner_core_operator_physicalop::range_rebuild::PointRangeRebuild::Constants(constants));
     Ok(Some(tidb_planner_core_operator_physicalop::PhysicalPlan::PointGet(
-        Box::new(tidb_planner_core_operator_physicalop::PointGetPlan {
+        tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PointGetPlan {
             masking_exprs: None,
             base,
             table_id: table.table_id(),

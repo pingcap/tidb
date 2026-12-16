@@ -420,7 +420,7 @@ impl MppTask {
         // MPP (`setMppOrBatchCopForTableScan`).
         crate::set_mpp_or_batch_cop_for_table_scan(&mut plan);
         sender_base.set_children(vec![plan]);
-        let sender = PhysicalPlan::ExchangeSender(Box::new(crate::PhysicalExchangeSender {
+        let sender = PhysicalPlan::ExchangeSender(crate::PlanBox::new(crate::PhysicalExchangeSender {
             base: sender_base,
             exchange_type: crate::ExchangeType::PassThrough,
             hash_cols: Vec::new(),
@@ -451,7 +451,7 @@ impl MppTask {
         );
         reader_base.base.set_stats(sender.stats_info().cloned());
         reader_base.base.set_schema_shared(sender.schema_shared().cloned());
-        let reader = PhysicalPlan::TableReader(Box::new(crate::PhysicalTableReader {
+        let reader = PhysicalPlan::TableReader(crate::PlanBox::new(crate::PhysicalTableReader {
             base: reader_base,
             table_plan: Some(Box::new(sender)),
             store_type: StoreType::TiFlash,
@@ -719,7 +719,7 @@ impl CopTask {
         );
         base.base.set_schema_shared(plan.schema_shared().cloned());
         base.set_children(vec![plan]);
-        let selection = PhysicalPlan::Selection(Box::new(crate::PhysicalSelection {
+        let selection = PhysicalPlan::Selection(crate::PlanBox::new(crate::PhysicalSelection {
             base,
             conditions: conds,
             from_data_source: true,
@@ -801,7 +801,7 @@ impl CopTask {
                     base.base.set_schema(schema);
                     base.set_children(vec![index_subtree, table_subtree]);
                     return Ok(PhysicalPlan::LocalIndexLookUp(
-                        Box::new(crate::PhysicalLocalIndexLookUp {
+                        crate::PlanBox::new(crate::PhysicalLocalIndexLookUp {
                             base,
                             index_handle_offsets,
                         }),
@@ -875,7 +875,7 @@ impl CopTask {
                 index_look_up_push_down = false;
             }
         }
-        let reader = PhysicalPlan::IndexLookUpReader(Box::new(crate::PhysicalIndexLookUpReader {
+        let reader = PhysicalPlan::IndexLookUpReader(crate::PlanBox::new(crate::PhysicalIndexLookUpReader {
             base,
             index_plan: Some(index_plan),
             table_plan: Some(table_plan),
@@ -961,7 +961,7 @@ impl CopTask {
         base.base.set_schema(Some(schema.clone()));
         base.set_children(vec![plan]);
         Ok(PhysicalPlan::Projection(
-            Box::new(crate::PhysicalProjection {
+            crate::PlanBox::new(crate::PhysicalProjection {
                 base,
                 exprs: schema.columns.into_iter().map(Expression::Column).collect(),
                 calculate_no_delay: false,
@@ -1017,7 +1017,7 @@ impl CopTask {
                 base.base.set_schema(schema);
             }
             let reader =
-                PhysicalPlan::IndexMergeReader(Box::new(crate::PhysicalIndexMergeReader {
+                PhysicalPlan::IndexMergeReader(crate::PlanBox::new(crate::PhysicalIndexMergeReader {
                     base,
                     partial_plans_raw,
                     table_plan,
@@ -1110,7 +1110,7 @@ impl CopTask {
             let output_columns = output_schema
                 .map(|schema| schema.columns.clone())
                 .unwrap_or_default();
-            let reader = PhysicalPlan::IndexReader(Box::new(crate::PhysicalIndexReader {
+            let reader = PhysicalPlan::IndexReader(crate::PlanBox::new(crate::PhysicalIndexReader {
                 base,
                 index_plan: Some(index_plan),
                 output_columns,
@@ -1206,7 +1206,7 @@ impl CopTask {
         );
         base.base.set_stats(table_plan.stats_info().cloned());
         base.base.set_schema_shared(table_plan.schema_shared().cloned());
-        let reader = PhysicalPlan::TableReader(Box::new(crate::PhysicalTableReader {
+        let reader = PhysicalPlan::TableReader(crate::PlanBox::new(crate::PhysicalTableReader {
             base,
             table_plan: Some(table_plan),
             store_type,

@@ -35,7 +35,7 @@ fn apply(outer: PhysicalPlan, inner: PhysicalPlan, ordered: bool) -> PhysicalPla
         ..Default::default()
     };
     base.set_children_req_props(vec![Some(outer_prop), None]);
-    PhysicalPlan::Apply(Box::new(PhysicalApply {
+    PhysicalPlan::Apply(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalApply {
         hash_join: PhysicalHashJoin {
             base,
             inner_child_idx: 1,

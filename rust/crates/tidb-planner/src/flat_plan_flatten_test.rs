@@ -28,7 +28,7 @@ fn node(id: i32, tp: &str, children: Vec<PhysicalPlan>) -> BasePhysicalPlan {
 }
 
 fn table_scan(id: i32) -> PhysicalPlan {
-    PhysicalPlan::TableScan(Box::new(PhysicalTableScan { base: node(id, "TableFullScan", Vec::new()), ..Default::default() }))
+    PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableScan { base: node(id, "TableFullScan", Vec::new()), ..Default::default() }))
 }
 
 fn plan() -> PhysicalPlan {
@@ -39,27 +39,27 @@ fn plan() -> PhysicalPlan {
     // └─IndexLookUp_5 (inner, build)
     //   ├─IndexRangeScan_6(Build) cop[tikv]
     //   └─TableRowIDScan_7(Probe) cop[tikv]
-    let selection = PhysicalPlan::Selection(Box::new(PhysicalSelection {
+    let selection = PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalSelection {
         base: node(3, "Selection", vec![table_scan(4)]),
         ..Default::default()
     }));
-    let reader = PhysicalPlan::TableReader(Box::new(PhysicalTableReader {
+    let reader = PhysicalPlan::TableReader(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableReader {
         base: node(2, "TableReader", Vec::new()),
         table_plan: Some(Box::new(selection)),
         store_type: StoreType::TiKv,
         read_req_type: ReadReqType::Cop,
         ..Default::default()
     }));
-    let lookup = PhysicalPlan::IndexLookUpReader(Box::new(PhysicalIndexLookUpReader {
+    let lookup = PhysicalPlan::IndexLookUpReader(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalIndexLookUpReader {
         base: node(5, "IndexLookUp", Vec::new()),
-        index_plan: Some(Box::new(PhysicalPlan::IndexScan(Box::new(PhysicalIndexScan {
+        index_plan: Some(Box::new(PhysicalPlan::IndexScan(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalIndexScan {
             base: node(6, "IndexRangeScan", Vec::new()),
             ..Default::default()
         })))),
         table_plan: Some(Box::new(table_scan(7))),
         ..Default::default()
     }));
-    PhysicalPlan::HashJoin(Box::new(PhysicalHashJoin {
+    PhysicalPlan::HashJoin(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalHashJoin {
         base: node(1, "HashJoin", vec![reader, lookup]),
         inner_child_idx: 1,
         use_outer_to_build: false,

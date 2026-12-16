@@ -1406,7 +1406,7 @@ mod tests {
     }
 
     fn reader(table_plan_id: i32) -> PhysicalPlan {
-        PhysicalPlan::TableReader(Box::new(PhysicalTableReader {
+        PhysicalPlan::TableReader(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableReader {
             base: base(10, Vec::new()),
             table_plan: Some(Box::new(selection(table_plan_id, Vec::new()))),
             ..PhysicalTableReader::default()
@@ -1414,14 +1414,14 @@ mod tests {
     }
 
     fn selection(id: i32, children: Vec<PhysicalPlan>) -> PhysicalPlan {
-        PhysicalPlan::Selection(Box::new(PhysicalSelection {
+        PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalSelection {
             base: base(id, children),
             ..PhysicalSelection::default()
         }))
     }
 
     fn limit(child: PhysicalPlan) -> PhysicalPlan {
-        PhysicalPlan::Limit(Box::new(PhysicalLimit {
+        PhysicalPlan::Limit(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalLimit {
             base: base(20, vec![child]),
             ..PhysicalLimit::default()
         }))

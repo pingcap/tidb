@@ -114,12 +114,12 @@ fn inject(ctx: &InjectContext<'_>, plan: PhysicalPlan) -> PhysicalPlan {
     }
 
     match plan {
-        PhysicalPlan::HashAgg(agg) => inject_proj_below_agg(ctx, *agg),
-        PhysicalPlan::StreamAgg(agg) => inject_proj_below_stream_agg(ctx, *agg),
+        PhysicalPlan::HashAgg(agg) => inject_proj_below_agg(ctx, tidb_planner_core_operator_physicalop::PlanBox::into_inner(agg)),
+        PhysicalPlan::StreamAgg(agg) => inject_proj_below_stream_agg(ctx, tidb_planner_core_operator_physicalop::PlanBox::into_inner(agg)),
         PhysicalPlan::Sort(sort) => inject_proj_below_sort(ctx, PhysicalPlan::Sort(sort)),
         PhysicalPlan::TopN(topn) => inject_proj_below_sort(ctx, PhysicalPlan::TopN(topn)),
-        PhysicalPlan::NominalSort(nominal) => turn_nominal_sort_into_proj(ctx, *nominal),
-        PhysicalPlan::UnionAll(union_all) => inject_proj_below_union(ctx, *union_all),
+        PhysicalPlan::NominalSort(nominal) => turn_nominal_sort_into_proj(ctx, tidb_planner_core_operator_physicalop::PlanBox::into_inner(nominal)),
+        PhysicalPlan::UnionAll(union_all) => inject_proj_below_union(ctx, tidb_planner_core_operator_physicalop::PlanBox::into_inner(union_all)),
         other => other,
     }
 }
@@ -132,7 +132,7 @@ fn inject_proj_below_union(
     mut union_all: tidb_planner_core_operator_physicalop::PhysicalUnionAll,
 ) -> PhysicalPlan {
     if !union_all.mpp {
-        return PhysicalPlan::UnionAll(Box::new(union_all));
+        return PhysicalPlan::UnionAll(tidb_planner_core_operator_physicalop::PlanBox::new(union_all));
     }
     let union_schema = union_all.base.base.schema().cloned().expect("a union has a schema");
     let children = union_all.base.take_children();
@@ -166,7 +166,7 @@ fn inject_proj_below_union(
             base.base.set_stats(ch.stats_info().cloned());
             base.base.set_schema(Some(union_schema.clone()));
             base.set_children(vec![ch]);
-            PhysicalPlan::Projection(Box::new(PhysicalProjection {
+            PhysicalPlan::Projection(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalProjection {
                 base,
                 exprs,
                 calculate_no_delay: false,
@@ -175,7 +175,7 @@ fn inject_proj_below_union(
         })
         .collect();
     union_all.base.set_children(children);
-    PhysicalPlan::UnionAll(Box::new(union_all))
+    PhysicalPlan::UnionAll(tidb_planner_core_operator_physicalop::PlanBox::new(union_all))
 }
 
 /// Whether any expression in the list is a scalar function.
@@ -214,7 +214,7 @@ fn inject_proj_below_agg(
             .any(|item| matches!(item, Expression::ScalarFunction(_)));
     }
     if !has_scalar_func {
-        return PhysicalPlan::HashAgg(Box::new(agg));
+        return PhysicalPlan::HashAgg(tidb_planner_core_operator_physicalop::PlanBox::new(agg));
     }
 
     let mut proj_exprs: Vec<Expression> = Vec::new();
@@ -303,8 +303,8 @@ fn inject_proj_below_agg(
         calculate_no_delay: false,
         avoid_column_evaluator: false,
     };
-    agg.base.set_children(vec![PhysicalPlan::Projection(Box::new(proj))]);
-    PhysicalPlan::HashAgg(Box::new(agg))
+    agg.base.set_children(vec![PhysicalPlan::Projection(tidb_planner_core_operator_physicalop::PlanBox::new(proj))]);
+    PhysicalPlan::HashAgg(tidb_planner_core_operator_physicalop::PlanBox::new(agg))
 }
 
 /// Go routes `PhysicalStreamAgg` to the same `InjectProjBelowAgg`; the port
@@ -322,7 +322,8 @@ fn inject_proj_below_stream_agg(
     };
     match inject_proj_below_agg(ctx, hash_like) {
         PhysicalPlan::HashAgg(rebuilt) => {
-            PhysicalPlan::StreamAgg(Box::new(tidb_planner_core_operator_physicalop::PhysicalStreamAgg {
+            let rebuilt = tidb_planner_core_operator_physicalop::PlanBox::into_inner(rebuilt);
+            PhysicalPlan::StreamAgg(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalStreamAgg {
                 base: rebuilt.base,
                 agg_funcs: rebuilt.agg_funcs,
                 group_by_items: rebuilt.group_by_items,
@@ -428,7 +429,7 @@ fn inject_proj_below_sort(ctx: &InjectContext<'_>, p: PhysicalPlan) -> PhysicalP
         .set_schema(Some(Schema::new(bottom_proj_schema_cols)));
     bottom_base.set_children(vec![child_plan]);
     bottom_base.set_children_req_props(vec![Some(child_prop)]);
-    let bottom_proj = PhysicalPlan::Projection(Box::new(PhysicalProjection {
+    let bottom_proj = PhysicalPlan::Projection(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalProjection {
         base: bottom_base,
         exprs: bottom_proj_exprs.clone(),
         calculate_no_delay: false,
@@ -469,7 +470,7 @@ fn inject_proj_below_sort(ctx: &InjectContext<'_>, p: PhysicalPlan) -> PhysicalP
 
     // Go: refine4NeighbourProj(topProj, bottomProj).
     refine_4_neighbour_proj_exprs(&mut top_proj.exprs, &bottom_proj_exprs);
-    PhysicalPlan::Projection(Box::new(top_proj))
+    PhysicalPlan::Projection(tidb_planner_core_operator_physicalop::PlanBox::new(top_proj))
 }
 
 /// Go `TurnNominalSortIntoProj` (`rule_inject_extra_projection.go:292`).
@@ -549,7 +550,7 @@ fn turn_nominal_sort_into_proj(
         .set_schema(Some(Schema::new(bottom_proj_schema_cols)));
     bottom_base.set_children(vec![child_plan]);
     bottom_base.set_children_req_props(vec![Some(child_prop.clone())]);
-    let bottom_proj = PhysicalPlan::Projection(Box::new(PhysicalProjection {
+    let bottom_proj = PhysicalPlan::Projection(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalProjection {
         base: bottom_base,
         exprs: bottom_proj_exprs.clone(),
         calculate_no_delay: false,
@@ -587,7 +588,7 @@ fn turn_nominal_sort_into_proj(
 
     // Go: refine4NeighbourProj(topProj, bottomProj).
     refine_4_neighbour_proj_exprs(&mut top_proj.exprs, &bottom_proj_exprs);
-    PhysicalPlan::Projection(Box::new(top_proj))
+    PhysicalPlan::Projection(tidb_planner_core_operator_physicalop::PlanBox::new(top_proj))
 }
 
 /// Go `refine4NeighbourProj` (`resolve_indices.go:56`): given a projection's
@@ -695,7 +696,7 @@ mod tests {
     fn dual(allocator: &PlanIdAllocator, schema_columns: Vec<Column>) -> PhysicalPlan {
         let mut base = BasePhysicalPlan::new(allocator, "Dual", 1);
         base.base.set_schema(Some(Schema::new(schema_columns)));
-        PhysicalPlan::TableDual(Box::new(PhysicalTableDual::new(base, 1)))
+        PhysicalPlan::TableDual(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableDual::new(base, 1)))
     }
 
     fn agg_node(
@@ -713,7 +714,7 @@ mod tests {
         base.set_children_req_props(vec![Some(
             tidb_planner_property::PhysicalProperty::default(),
         )]);
-        PhysicalPlan::HashAgg(Box::new(tidb_planner_core_operator_physicalop::PhysicalHashAgg {
+        PhysicalPlan::HashAgg(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalHashAgg {
             base,
             agg_funcs,
             group_by_items,
@@ -747,7 +748,7 @@ mod tests {
         base.set_children_req_props(vec![Some(
             tidb_planner_property::PhysicalProperty::default(),
         )]);
-        PhysicalPlan::Sort(Box::new(tidb_planner_core_operator_physicalop::PhysicalSort {
+        PhysicalPlan::Sort(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSort {
             base,
             by_items,
             is_partial_sort: false,
@@ -894,7 +895,7 @@ mod tests {
         base.set_children_req_props(vec![Some(
             tidb_planner_property::PhysicalProperty::default(),
         )]);
-        let plan = PhysicalPlan::NominalSort(Box::new(tidb_planner_core_operator_physicalop::NominalSort {
+        let plan = PhysicalPlan::NominalSort(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::NominalSort {
             base,
             by_items: vec![tidb_expression_aggregation::ByItems { expr: Expression::Column(column(1)), desc: false }],
             only_column: true,
@@ -917,7 +918,7 @@ mod tests {
         base.set_children_req_props(vec![Some(
             tidb_planner_property::PhysicalProperty::default(),
         )]);
-        let plan = PhysicalPlan::NominalSort(Box::new(tidb_planner_core_operator_physicalop::NominalSort {
+        let plan = PhysicalPlan::NominalSort(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::NominalSort {
             base,
             by_items: vec![tidb_expression_aggregation::ByItems { expr: Expression::Column(column(1)), desc: false }],
             only_column: false,
@@ -937,7 +938,7 @@ mod tests {
         base.base
             .set_schema(Some(child.schema().cloned().unwrap_or_default()));
         base.set_children(vec![child.clone(), child]);
-        let plan = PhysicalPlan::UnionAll(Box::new(tidb_planner_core_operator_physicalop::PhysicalUnionAll { base, mpp: false }));
+        let plan = PhysicalPlan::UnionAll(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalUnionAll { base, mpp: false }));
 
         let injected = inject(&ctx, plan);
         assert_eq!(shape(&injected), "Union(2 children)");
@@ -955,7 +956,7 @@ mod tests {
         base.set_children_req_props(vec![Some(
             tidb_planner_property::PhysicalProperty::default(),
         )]);
-        let plan = PhysicalPlan::StreamAgg(Box::new(tidb_planner_core_operator_physicalop::PhysicalStreamAgg {
+        let plan = PhysicalPlan::StreamAgg(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalStreamAgg {
             base,
             agg_funcs: vec![sum(plus(1, 1))],
             group_by_items: Vec::new(),

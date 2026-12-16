@@ -22,7 +22,7 @@ use tidb_planner_core_operator_physicalop::{BasePhysicalPlan, PhysicalApply, Phy
 fn apply(offset: i32) -> PhysicalPlan {
     let mut apply = PhysicalApply::default();
     apply.hash_join.base = BasePhysicalPlan::with_id(1, "Apply", offset);
-    PhysicalPlan::Apply(Box::new(apply))
+    PhysicalPlan::Apply(tidb_planner_core_operator_physicalop::PlanBox::new(apply))
 }
 
 #[test]

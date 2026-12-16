@@ -633,7 +633,7 @@ pub(super) fn build_converged_union_index_merge_task(
             base.base
                 .set_schema(Some(tidb_expr::schema::Schema::new(schema_columns)));
             partial_plans_raw.push(PhysicalPlan::TableScan(
-                Box::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
+                tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
                     // Go `UsedStatsInfo = GetUsedStatsInfo(false).GetUsedInfo(id)`.
                     used_stats_info: ctx.used_stats_recorder.and_then(|recorder| recorder.used_info(ds.physical_table_id)),
                     handle_idx: Vec::new(),
@@ -725,7 +725,7 @@ pub(super) fn build_converged_union_index_merge_task(
                 );
                 base.set_children(vec![scan]);
                 partial_plans_raw.push(PhysicalPlan::Selection(
-                    Box::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
+                    tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
                         base,
                         conditions: filters,
                         from_data_source: true,
@@ -817,7 +817,7 @@ pub(super) fn build_converged_union_index_merge_task(
                 .unwrap_or_default(),
         )));
         Box::new(PhysicalPlan::TableScan(
-            Box::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
+            tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
                 // Go `BuildIndexMergeTableScan`: `UsedStatsInfo = GetUsedStatsInfo(false).GetUsedInfo(id)`.
                 used_stats_info: ctx.used_stats_recorder.and_then(|recorder| recorder.used_info(ds.physical_table_id)),
                 handle_idx: Vec::new(),
@@ -900,7 +900,7 @@ pub(super) fn build_converged_union_index_merge_task(
         );
         base.set_children(vec![*scan]);
         table_plan = Some(Box::new(PhysicalPlan::Selection(
-            Box::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
+            tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
                 base,
                 conditions: pushed_filters,
                 from_data_source: true,
@@ -1173,7 +1173,7 @@ fn push_index_partial(
     base.base.set_stats(Some(merge_scan_stats(ds, scan_rows, ctx)));
     base.base
         .set_schema(Some(tidb_expr::schema::Schema::new(schema_columns)));
-    partial_plans_raw.push(PhysicalPlan::IndexScan(Box::new(tidb_planner_core_operator_physicalop::PhysicalIndexScan {
+    partial_plans_raw.push(PhysicalPlan::IndexScan(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalIndexScan {
         // Go `UsedStatsInfo = GetUsedStatsInfo(false).GetUsedInfo(id)`.
         used_stats_info: ctx.used_stats_recorder.and_then(|recorder| recorder.used_info(ds.physical_table_id)),
         range_info: String::new(),
@@ -1255,7 +1255,7 @@ fn push_index_partial(
                 .map(|stats| stats.scale(ratio, ctx.skew_ratio)),
         );
         base.set_children(vec![scan]);
-        partial_plans_raw.push(PhysicalPlan::Selection(Box::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
+        partial_plans_raw.push(PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
             base,
             conditions: pushed,
             from_data_source: true,
@@ -1964,7 +1964,7 @@ mod tests {
             0,
         );
         scan_base.base.set_schema(Some(Schema::new(vec![non_pk_col])));
-        let mut scan = PhysicalPlan::TableScan(Box::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
+        let mut scan = PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
             base: scan_base,
             table: pruned_pk_ds.table_info.clone(),
             handle_cols: index_merge_table_scan_handle_cols(&pruned_pk_ds, &ctx),
