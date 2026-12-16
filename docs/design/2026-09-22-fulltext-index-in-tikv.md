@@ -352,16 +352,18 @@ DDL flow on the classic kernel:
   path (`ActionAddIndex`, ordinary reorg backfill) with the marker set.
 - `KEY_COLUMNS` is turned into key parts ahead of the tokenized column where
   every caller enters the DDL layer (`NormalizeTiKVFullTextIndex`, called
-  for `CREATE TABLE`, `CREATE INDEX` / `ALTER TABLE ... ADD`, and the DM
-  schema tracker), so the stored `IndexInfo` keeps the encoding order, key
+  for `CREATE TABLE` and `CREATE INDEX` / `ALTER TABLE ... ADD`), so the stored `IndexInfo` keeps the encoding order, key
   columns then the tokenized column, and DDL job arguments carry only that
   form. The clause is refused on any other index.
 - The analyzer snapshot is captured from the session in the executor and
   carried in `model.IndexArg` (new `json:"tikv_fulltext,omitempty"` field),
   because the owner builds the `IndexInfo` without the user's session.
 - Refused: more than one column in the column list, partial `WHERE`,
-  `GLOBAL`, prefix length, `DESC`, a binary or non-string tokenized column,
-  an expression key part, a column named twice, `MULTILINGUAL` parser,
+  `GLOBAL`, a binary or non-string tokenized column, a column named twice,
+  a parser named on a column (`body WITH (NGRAM)`) or parameters on the
+  parser (`NGRAM(MIN_GRAM = 2)`), which configure the columnar index's
+  analyzers, a parser with no analyzer in TiDB (`MULTILINGUAL`, `EXACT`,
+  `PATH_HIERARCHY`),
   a tokenized column whose collation has no sort key
   (`utf8mb4_zh_pinyin_tidb_as_cs`), `MODIFY COLUMN` that changes the
   tokenized column's collation (drop and re-create the index instead; key
@@ -370,9 +372,14 @@ DDL flow on the classic kernel:
   Every `FULLTEXT` index over one column must be built with the same parser
   and analyzer settings, so a `MATCH` compiles its search string the same
   way whichever index serves it.
-- Schema tracker (DM) and `BuildTableInfoFromAST` callers (Lightning, importer)
-  go through the same builder with a default analyzer, mirroring what the
-  executor produces.
+- The grammar of a FULLTEXT column list takes column names only, so a prefix
+  length, `DESC` or an expression key part is a syntax error; the DDL layer
+  still refuses them for callers that build the definition without the
+  parser.
+- `BuildTableInfoFromAST` callers (Lightning, importer) go through the same
+  builder with a default analyzer, mirroring what the executor produces. The
+  DM schema tracker maintains btree indexes only and leaves a FULLTEXT index
+  out of the tracked schema, as it does the columnar one.
 
 Mixed versions: a TiDB without this change ignores the unknown field and
 maintains the index as an ordinary index over the text column, writing
@@ -707,7 +714,6 @@ structure and is what MySQL's InnoDB FTS does too.
 | Posting counts choose between index and scan without column statistics | `TestFullTextIndexPostingsProbedWithoutStatistics` (`pkg/planner/core`) |
 | Table-side row size on a wide table without column statistics | `TestFullTextIndexMergeRowSizeOnWideTable` (`pkg/planner/core`) |
 | A local `MATCH` takes its analyzer from its base column's index, or the session without one | `TestLocalMatchAgainstAnalyzerFollowsBaseColumn`, `TestLocalMatchAgainstFollowsSessionAnalyzer` (`pkg/planner/core`) |
-| Schema tracker mirrors the executor | `TestFullTextIndexMirrorsExecutor` (`pkg/ddl/schematracker`) |
 | Cluster version detection | `TestDetectAndUpdateJobVersion` (`pkg/ddl`) |
 | Plan shapes and results | `tests/integrationtest/t/planner/core/fulltext_index_tikv.test` |
 
