@@ -11061,7 +11061,6 @@ version = "0.0.0"
 dependencies = [
  "arc-swap",
  "libproc",
- "parking_lot",
  "serde",
  "serde_json",
  "tidb-allocator-stats",
