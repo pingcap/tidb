@@ -151,7 +151,6 @@ import (
 	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/trace"
-	"github.com/tikv/client-go/v2/txnkv/transaction"
 	tikvutil "github.com/tikv/client-go/v2/util"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -242,6 +241,8 @@ type session struct {
 
 	// indexUsageCollector collects index usage information.
 	idxUsageCollector *indexusage.SessionIndexUsageCollector
+
+	memDBFootprintHook func(uint64)
 
 	functionUsageMu struct {
 		syncutil.RWMutex
@@ -1079,12 +1080,7 @@ func (s *session) setLastTxnInfoBeforeTxnEnd() {
 		return
 	}
 
-	lastTxnInfo, err := json.Marshal(transaction.TxnInfo{
-		TxnScope: txnCtx.TxnScope,
-		StartTS:  txnCtx.StartTS,
-	})
-	terror.Log(err)
-	s.GetSessionVars().LastTxnInfo = string(lastTxnInfo)
+	s.GetSessionVars().SetPendingLastTxnInfo(txnCtx.TxnScope, txnCtx.StartTS)
 }
 
 func (s *session) GetClient() kv.Client {
@@ -1813,13 +1809,30 @@ func (s *session) SetProcessInfo(sql string, t time.Time, command byte, maxExecu
 		sqlCPUUsages = nil
 	}
 
+	oldPi := s.processInfo.Load()
+	var briefBinaryPlan string
+	var briefBinaryPlanFn func(*sessmgr.ProcessInfo) string
+	if p != nil {
+		_, isExecute := p.(*plannercore.Execute)
+		if isExecute || s.sessionVars.StmtCtx.UseCache() || len(s.sessionVars.MapScalarSubQ) > 0 {
+			if oldPi != nil && oldPi.Plan == p && oldPi.BriefBinaryPlan != "" {
+				briefBinaryPlan = oldPi.BriefBinaryPlan
+			} else {
+				briefBinaryPlan = plannercore.GetBriefBinaryPlan(p)
+			}
+		} else {
+			briefBinaryPlanFn = plannercore.GetBriefBinaryPlanFromProcessInfo
+		}
+	}
+
 	pi := sessmgr.ProcessInfo{
 		ID:                    s.sessionVars.ConnectionID,
 		Port:                  s.sessionVars.Port,
 		DB:                    s.sessionVars.CurrentDB,
 		Command:               command,
 		Plan:                  p,
-		BriefBinaryPlan:       plannercore.GetBriefBinaryPlan(p),
+		BriefBinaryPlan:       briefBinaryPlan,
+		BriefBinaryPlanFn:     briefBinaryPlanFn,
 		RedactPlanValues:      p != nil && s.sessionVars.StmtCtx.ReadsMaskedColumn,
 		RuntimeStatsColl:      s.sessionVars.StmtCtx.RuntimeStatsColl,
 		Time:                  t,
@@ -1846,14 +1859,14 @@ func (s *session) SetProcessInfo(sql string, t time.Time, command byte, maxExecu
 	if pi.RedactPlanValues {
 		pi.PlanExplainRows = plannercore.GetExplainRowsForPlan(p)
 	}
-	oldPi := s.ShowProcess()
 	if p == nil {
 		// Store the last valid plan when the current plan is nil.
 		// This is for `explain for connection` statement has the ability to query the last valid plan.
-		if oldPi != nil && oldPi.Plan != nil && (len(oldPi.BriefBinaryPlan) > 0 || len(oldPi.PlanExplainRows) > 0) {
+		if oldPi != nil && oldPi.Plan != nil && (len(oldPi.BriefBinaryPlan) > 0 || oldPi.BriefBinaryPlanFn != nil || len(oldPi.PlanExplainRows) > 0) {
 			pi.Plan = oldPi.Plan
 			pi.RuntimeStatsColl = oldPi.RuntimeStatsColl
 			pi.BriefBinaryPlan = oldPi.BriefBinaryPlan
+			pi.BriefBinaryPlanFn = oldPi.BriefBinaryPlanFn
 			pi.PlanExplainRows = oldPi.PlanExplainRows
 			pi.RedactPlanValues = oldPi.RedactPlanValues
 		}
@@ -1883,7 +1896,7 @@ func (s *session) SetProcessInfo(sql string, t time.Time, command byte, maxExecu
 
 // UpdateProcessInfo updates the session's process info for the running statement.
 func (s *session) UpdateProcessInfo() {
-	pi := s.ShowProcess()
+	pi := s.processInfo.Load()
 	if pi == nil || pi.CurTxnStartTS != 0 {
 		return
 	}
@@ -2586,11 +2599,14 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 
 	if execStmt, ok := stmtNode.(*ast.ExecuteStmt); ok {
 		if binParam, ok := execStmt.BinaryArgs.([]param.BinaryParam); ok {
-			args, err := expression.ExecBinaryParam(s.GetSessionVars().StmtCtx.TypeCtx(), binParam)
+			args, usedCache, err := expression.ExecBinaryParamWithCache(sessVars, binParam)
 			if err != nil {
 				return nil, err
 			}
 			execStmt.BinaryArgs = args
+			if usedCache {
+				defer expression.ResetBinaryParamCache(sessVars, len(args))
+			}
 		}
 	}
 
@@ -2764,7 +2780,11 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 		memPriority := memory.ArbitrationPriorityMedium
 
 		// A cross keyspace session has no domain, use its own info schema.
-		if sg, ok := s.infoCache.GetLatest().ResourceGroupByName(ast.NewCIStr(sessVars.StmtCtx.ResourceGroupName)); ok {
+		rgCIStr := ast.CIStr{O: sessVars.StmtCtx.ResourceGroupName, L: sessVars.StmtCtx.ResourceGroupName}
+		if rgCIStr.O != "default" {
+			rgCIStr = ast.NewCIStr(sessVars.StmtCtx.ResourceGroupName)
+		}
+		if sg, ok := s.infoCache.GetLatest().ResourceGroupByName(rgCIStr); ok {
 			switch sg.Priority {
 			case ast.LowPriorityValue:
 				memPriority = memory.ArbitrationPriorityLow
@@ -3069,6 +3089,14 @@ func (s stmtLabelAlias) stmtLabelDumpTriggerCheck(config *traceevent.DumpTrigger
 // resetStmtTraceID generates a new trace ID for the current statement,
 // injects it into the session context for cross-statement correlation, and returns the previous trace ID.
 func resetStmtTraceID(ctx context.Context, se *session) (context.Context, []byte) {
+	if !traceevent.IsAnyEnabled() {
+		se.currentCtx = ctx
+		if se.sessionVars.PrevTraceID != nil {
+			se.sessionVars.PrevTraceID = nil
+		}
+		return ctx, nil
+	}
+
 	// Capture previous trace ID from session variables (for statement chaining)
 	// We store it in session variables instead of context because the context
 	// is recreated for each statement and doesn't persist across executions
@@ -5954,6 +5982,24 @@ func (s *session) GetStmtStats() *stmtstats.StatementStats {
 
 // SetMemoryFootprintChangeHook sets the hook that is called when the memdb changes its size.
 // Call this after s.txn becomes valid, since TxnInfo is initialized when the txn becomes valid.
+func (s *session) onMemDBFootprintChange(mem uint64) {
+	if s.sessionVars.MemDBFootprint == nil {
+		tracker := memory.NewTracker(memory.LabelForMemDB, -1)
+		tracker.AttachTo(s.sessionVars.MemTracker)
+		s.sessionVars.MemDBFootprint = tracker
+	}
+	if s.txn.inStmtBufCleanup {
+		// ART can report previously unaccounted node allocations during cleanup.
+		// Keep the footprint accurate without interrupting this cleanup; later
+		// statements must still use the live hook and normal memory enforcement.
+		s.sessionVars.MemDBFootprint.ReplaceBytesUsedForCleanup(int64(mem))
+	} else {
+		s.sessionVars.MemDBFootprint.ReplaceBytesUsed(int64(mem))
+	}
+}
+
+// SetMemoryFootprintChangeHook sets the hook to track memory consumption of MemDB.
+// Call this after s.txn becomes valid, since TxnInfo is initialized when the txn becomes valid.
 func (s *session) SetMemoryFootprintChangeHook() {
 	if s.txn.MemHookSet() {
 		return
@@ -5963,22 +6009,10 @@ func (s *session) SetMemoryFootprintChangeHook() {
 		// work as before.
 		return
 	}
-	hook := func(mem uint64) {
-		if s.sessionVars.MemDBFootprint == nil {
-			tracker := memory.NewTracker(memory.LabelForMemDB, -1)
-			tracker.AttachTo(s.sessionVars.MemTracker)
-			s.sessionVars.MemDBFootprint = tracker
-		}
-		if s.txn.inStmtBufCleanup {
-			// ART can report previously unaccounted node allocations during cleanup.
-			// Keep the footprint accurate without interrupting this cleanup; later
-			// statements must still use the live hook and normal memory enforcement.
-			s.sessionVars.MemDBFootprint.ReplaceBytesUsedForCleanup(int64(mem))
-		} else {
-			s.sessionVars.MemDBFootprint.ReplaceBytesUsed(int64(mem))
-		}
+	if s.memDBFootprintHook == nil {
+		s.memDBFootprintHook = s.onMemDBFootprintChange
 	}
-	s.txn.SetMemoryFootprintChangeHook(hook)
+	s.txn.SetMemoryFootprintChangeHook(s.memDBFootprintHook)
 }
 
 func (s *session) EncodeStates(ctx context.Context,

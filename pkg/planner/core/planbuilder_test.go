@@ -35,6 +35,7 @@ import (
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/expression/aggregation"
+	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
@@ -47,6 +48,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/planner/util/coretestsdk"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/types"
 	driver "github.com/pingcap/tidb/pkg/types/parser_driver"
@@ -1685,4 +1687,180 @@ func TestStmtMayHaveSchemaReadOnlyTarget(t *testing.T) {
 		require.NoError(t, err, tc.sql)
 		require.Equal(t, tc.want, stmtMayHaveSchemaReadOnlyTarget(stmt), tc.sql)
 	}
+}
+
+type mockVersionedIS struct {
+	infoschema.InfoSchema
+	ver int64
+}
+
+func (m mockVersionedIS) SchemaMetaVersion() int64 { return m.ver }
+
+func TestSchemaReadOnlyDBCacheInPlanCachePreprocess(t *testing.T) {
+	ctx := context.Background()
+	p := parser.New()
+
+	makePreparedWithIS := func(sql, stmtType string, is infoschema.InfoSchema, dbList, tblList []string) (*mock.Context, *PlanCacheStmt) {
+		sctx := coretestsdk.MockContext()
+		sctx.SetInfoSchema(is)
+		sctx.GetSessionVars().CurrentDB = "test"
+		sctx.GetSessionVars().NoopFuncsMode = variable.OnInt
+		sctx.GetSessionVars().PlanCacheParams = variable.NewPlanCacheParamList()
+
+		stmtNode, err := p.ParseOneStmt(sql, "", "")
+		require.NoError(t, err, sql)
+		var ext paramMarkerExtractor
+		ast.Walk(stmtNode, &ext)
+
+		ret := &PreprocessorReturn{InfoSchema: is}
+		nodeW := resolve.NewNodeW(stmtNode)
+		require.NoError(t, Preprocess(ctx, sctx, nodeW, InPrepare, WithPreprocessorReturn(ret)))
+
+		dbNames := make([]ast.CIStr, len(tblList))
+		tblNames := make([]ast.CIStr, len(tblList))
+		tbls := make([]table.Table, len(tblList))
+		relateVer := make(map[int64]uint64, len(tblList))
+		for i := range tblList {
+			dbNames[i] = ast.NewCIStr(dbList[i])
+			tblNames[i] = ast.NewCIStr(tblList[i])
+			tbl, err := is.TableByName(ctx, dbNames[i], tblNames[i])
+			require.NoError(t, err)
+			tbls[i] = tbl
+			relateVer[tbl.Meta().ID] = tbl.Meta().Revision
+		}
+		pcs := &PlanCacheStmt{
+			PreparedAst:   &ast.Prepared{Stmt: stmtNode, StmtType: stmtType},
+			ResolveCtx:    nodeW.GetResolveContext(),
+			StmtDB:        "test",
+			Params:        ext.markers,
+			SchemaVersion: is.SchemaMetaVersion(),
+			RelateVersion: relateVer,
+			StmtCacheable: true,
+			dbName:        dbNames,
+			tblName:       tblNames,
+			tbls:          tbls,
+		}
+		return sctx, pcs
+	}
+
+	makePrepared := func(sql, stmtType string, tblInfo *model.TableInfo, schemaVer int64) (*mock.Context, infoschema.InfoSchema, *PlanCacheStmt) {
+		is := infoschema.MockInfoSchemaWithSchemaVer([]*model.TableInfo{tblInfo}, schemaVer)
+		sctx, pcs := makePreparedWithIS(sql, stmtType, is, []string{"test"}, []string{tblInfo.Name.L})
+		return sctx, is, pcs
+	}
+
+	makeParams := func(n int) []expression.Expression {
+		res := make([]expression.Expression, n)
+		for i := range n {
+			ft := types.NewFieldType(mysql.TypeLonglong)
+			res[i] = &expression.Constant{Value: types.NewIntDatum(1), RetType: ft}
+		}
+		return res
+	}
+
+	for _, tc := range []struct {
+		sql      string
+		stmtType string
+		params   int
+	}{
+		{"update t set b = ? where a = ?", "Update", 2},
+		{"insert into t (a, b) values (?, ?)", "Insert", 2},
+		{"delete from t where a = ?", "Delete", 1},
+		{"select a from t where a = ? for update", "Select", 1},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			tblInfo := coretestsdk.MockSignedTable()
+			sctx, is, pcs := makePrepared(tc.sql, tc.stmtType, tblInfo, 10)
+			params := makeParams(tc.params)
+
+			require.NoError(t, planCachePreprocess(ctx, sctx, false, is, pcs, params))
+			require.Equal(t, schemaReadOnlyTargetPresent, pcs.schemaReadOnlyTarget)
+			require.True(t, pcs.schemaReadOnlyDBsCached)
+			require.Len(t, pcs.schemaReadOnlyDBs, 1)
+			require.Equal(t, "test", pcs.schemaReadOnlyDBs[0].L)
+
+			// 2nd run uses cached target DBs and observes dbInfo.ReadOnly mutation immediately.
+			dbInfo, ok := is.SchemaByName(ast.NewCIStr("test"))
+			require.True(t, ok)
+			dbInfo.ReadOnly = true
+			err := planCachePreprocess(ctx, sctx, false, is, pcs, params)
+			require.True(t, infoschema.ErrSchemaInReadOnlyMode.Equal(err), "err=%v", err)
+
+			// Clearing ReadOnly succeeds again.
+			dbInfo.ReadOnly = false
+			require.NoError(t, planCachePreprocess(ctx, sctx, false, is, pcs, params))
+
+			// Schema version change clears and repopulates cached DBs cleanly.
+			is2 := infoschema.MockInfoSchemaWithSchemaVer([]*model.TableInfo{tblInfo}, 11)
+			sctx.SetInfoSchema(is2)
+			require.NoError(t, planCachePreprocess(ctx, sctx, false, is2, pcs, params))
+			require.True(t, pcs.schemaReadOnlyDBsCached)
+			require.Len(t, pcs.schemaReadOnlyDBs, 1)
+			require.Equal(t, "test", pcs.schemaReadOnlyDBs[0].L)
+		})
+	}
+
+	t.Run("cross_db_insert_select_caches_only_target", func(t *testing.T) {
+		tblInfo := coretestsdk.MockSignedTable()
+		is := mockVersionedIS{InfoSchema: infoschema.MockInfoSchema([]*model.TableInfo{tblInfo}), ver: 10}
+		mysqlDB, ok := is.SchemaByName(ast.NewCIStr("mysql"))
+		require.True(t, ok)
+		mysqlDB.ReadOnly = true
+
+		sctx, pcs := makePreparedWithIS(
+			"insert into test.t (a) select a from mysql.stats_meta where a = ?",
+			"Insert",
+			is,
+			[]string{"test", "mysql"},
+			[]string{"t", "stats_meta"},
+		)
+		params := makeParams(1)
+		require.NoError(t, planCachePreprocess(ctx, sctx, false, is, pcs, params))
+		require.True(t, pcs.schemaReadOnlyDBsCached)
+		require.Len(t, pcs.schemaReadOnlyDBs, 1)
+		require.Equal(t, "test", pcs.schemaReadOnlyDBs[0].L)
+
+		// Reading from read-only mysql continues to succeed on cached executions.
+		require.NoError(t, planCachePreprocess(ctx, sctx, false, is, pcs, params))
+		// Marking target db test read-only rejects execution.
+		testDB, ok := is.SchemaByName(ast.NewCIStr("test"))
+		require.True(t, ok)
+		testDB.ReadOnly = true
+		err := planCachePreprocess(ctx, sctx, false, is, pcs, params)
+		require.True(t, infoschema.ErrSchemaInReadOnlyMode.Equal(err), "err=%v", err)
+	})
+
+	t.Run("select_for_share_uncacheable", func(t *testing.T) {
+		tblInfo := coretestsdk.MockSignedTable()
+		sctx, is, pcs := makePrepared("select a from t where a = ? lock in share mode", "Select", tblInfo, 10)
+		params := makeParams(1)
+		require.NoError(t, planCachePreprocess(ctx, sctx, false, is, pcs, params))
+		require.False(t, pcs.schemaReadOnlyDBsCached)
+
+		dbInfo, ok := is.SchemaByName(ast.NewCIStr("test"))
+		require.True(t, ok)
+		dbInfo.ReadOnly = true
+		require.NoError(t, planCachePreprocess(ctx, sctx, false, is, pcs, params))
+		require.False(t, pcs.schemaReadOnlyDBsCached)
+
+		sctx.GetSessionVars().SharedLockPromotion = true
+		err := planCachePreprocess(ctx, sctx, false, is, pcs, params)
+		require.True(t, infoschema.ErrSchemaInReadOnlyMode.Equal(err), "err=%v", err)
+	})
+
+	t.Run("local_temp_table_uncacheable", func(t *testing.T) {
+		tblInfo := coretestsdk.MockSignedTable()
+		tblInfo.TempTableType = model.TempTableLocal
+		sctx, is, pcs := makePrepared("update t set b = ? where a = ?", "Update", tblInfo, 10)
+		params := makeParams(2)
+		require.NoError(t, planCachePreprocess(ctx, sctx, false, is, pcs, params))
+		require.False(t, pcs.schemaReadOnlyDBsCached)
+	})
+
+	t.Run("alter_default_db_uncacheable", func(t *testing.T) {
+		tblInfo := coretestsdk.MockSignedTable()
+		sctx, is, pcs := makePrepared("alter database character set = 'utf8mb4'", "AlterDatabase", tblInfo, 10)
+		require.NoError(t, planCachePreprocess(ctx, sctx, false, is, pcs, nil))
+		require.False(t, pcs.schemaReadOnlyDBsCached)
+	})
 }

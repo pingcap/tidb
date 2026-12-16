@@ -378,6 +378,20 @@ func NewBaseExecutor(ctx sessionctx.Context, schema *expression.Schema, id int, 
 	}
 }
 
+// ResetForReuse refreshes per-statement fields on a cached BaseExecutor in place.
+func (e *BaseExecutor) ResetForReuse(ctx sessionctx.Context, schema *expression.Schema, id int) {
+	if e.ctx == ctx && e.GetSchema() == schema && e.ID() == id && e.EmptyChildren() {
+		vars := ctx.GetSessionVars()
+		e.executorStats = newExecutorStats(vars.StmtCtx, id)
+		e.executorChunkAllocator.AllocPool = vars.GetChunkAllocator()
+		e.executorChunkAllocator.initCap = vars.InitChunkSize
+		e.executorChunkAllocator.maxChunkSize = vars.MaxChunkSize
+		e.executorKillerHandler = newExecutorKillerHandler(&vars.SQLKiller)
+		return
+	}
+	*e = NewBaseExecutor(ctx, schema, id)
+}
+
 // Ctx return ```sessionctx.Context``` of Executor
 func (e *BaseExecutor) Ctx() sessionctx.Context {
 	return e.ctx

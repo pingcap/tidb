@@ -1248,7 +1248,7 @@ func (b *builtinIntervalIntSig) evalInt(ctx EvalContext, row chunk.Row) (int64, 
 	if isNull {
 		return -1, false, nil
 	}
-	isUint1 := mysql.HasUnsignedFlag(b.args[0].GetType(ctx).GetFlag())
+	isUint1 := isExprUnsigned(ctx, b.args[0])
 	var idx int
 	if b.hasNullable {
 		idx, err = b.linearSearch(ctx, arg0, isUint1, b.args[1:], row)
@@ -1262,7 +1262,7 @@ func (b *builtinIntervalIntSig) evalInt(ctx EvalContext, row chunk.Row) (int64, 
 func (b *builtinIntervalIntSig) linearSearch(ctx EvalContext, target int64, isUint1 bool, args []Expression, row chunk.Row) (i int, err error) {
 	i = 0
 	for ; i < len(args); i++ {
-		isUint2 := mysql.HasUnsignedFlag(args[i].GetType(ctx).GetFlag())
+		isUint2 := isExprUnsigned(ctx, args[i])
 		arg, isNull, err := args[i].EvalInt(ctx, row)
 		if err != nil {
 			return 0, err
@@ -1303,7 +1303,7 @@ func (b *builtinIntervalIntSig) binSearch(ctx EvalContext, target int64, isUint1
 		if isNull {
 			v = target
 		}
-		isUint2 := mysql.HasUnsignedFlag(args[mid].GetType(ctx).GetFlag())
+		isUint2 := isExprUnsigned(ctx, args[mid])
 		switch {
 		case !isUint1 && !isUint2:
 			cmp = target < v
@@ -3067,7 +3067,7 @@ func (b *builtinNullEQIntSig) evalInt(ctx EvalContext, row chunk.Row) (val int64
 	if err != nil {
 		return 0, isNull1, err
 	}
-	isUnsigned0, isUnsigned1 := mysql.HasUnsignedFlag(b.args[0].GetType(ctx).GetFlag()), mysql.HasUnsignedFlag(b.args[1].GetType(ctx).GetFlag())
+	isUnsigned0, isUnsigned1 := isExprUnsigned(ctx, b.args[0]), isExprUnsigned(ctx, b.args[1])
 	var res int64
 	switch {
 	case isNull0 && isNull1:
@@ -3432,7 +3432,7 @@ func CompareInt(sctx EvalContext, lhsArg, rhsArg Expression, lhsRow, rhsRow chun
 		return compareNull(isNull0, isNull1), true, nil
 	}
 
-	isUnsigned0, isUnsigned1 := mysql.HasUnsignedFlag(lhsArg.GetType(sctx).GetFlag()), mysql.HasUnsignedFlag(rhsArg.GetType(sctx).GetFlag())
+	isUnsigned0, isUnsigned1 := isExprUnsigned(sctx, lhsArg), isExprUnsigned(sctx, rhsArg)
 	return int64(types.CompareInt(arg0, isUnsigned0, arg1, isUnsigned1)), false, nil
 }
 

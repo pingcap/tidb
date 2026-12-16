@@ -237,6 +237,7 @@ go_test(
         "//pkg/inference",
         "//pkg/kv",
         "//pkg/meta/model",
+        "//pkg/param",
         "//pkg/parser",
         "//pkg/parser/ast",
         "//pkg/parser/auth",

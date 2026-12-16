@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -84,7 +85,7 @@ func TestExplainFor(t *testing.T) {
 	}
 	tkRoot.MustQuery("select * from t1;")
 	tkRootProcess = tkRoot.Session().ShowProcess()
-	require.NotEmpty(t, tkRootProcess.BriefBinaryPlan)
+	require.NotEmpty(t, tkRootProcess.GetBriefBinaryPlan())
 	targetPlan, ok := tkRootProcess.Plan.(base.Plan)
 	require.True(t, ok)
 	statsColl := execdetails.NewRuntimeStatsColl(nil)
@@ -929,4 +930,61 @@ func TestIssue55669(t *testing.T) {
 		}
 	}
 	require.True(t, ok)
+}
+
+func TestExplainForLazyBriefBinaryPlan(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tkExplain := testkit.NewTestKit(t, store)
+
+	tk.MustExec("use test")
+	tkExplain.MustExec("use test")
+	tk.MustExec("drop table if exists t_lazy_bp")
+	tk.MustExec("create table t_lazy_bp(id int primary key, k int, c varchar(32))")
+	tk.MustExec("set @@tidb_enable_collect_execution_info=0")
+	tk.MustExec("set @@tidb_enable_non_prepared_plan_cache=0")
+
+	tk.MustExec("insert into t_lazy_bp values (1, 10, 'a')")
+	pi := tk.Session().ShowProcess()
+	require.NotNil(t, pi)
+	require.Empty(t, pi.BriefBinaryPlan)
+	require.NotNil(t, pi.BriefBinaryPlanFn)
+	require.NotEmpty(t, pi.GetBriefBinaryPlan())
+
+	tkExplain.Session().SetSessionManager(&testkit.MockSessionManager{PS: []*sessmgr.ProcessInfo{pi}})
+	rows := tkExplain.MustQuery(fmt.Sprintf("explain for connection %d", pi.ID)).Rows()
+	require.NotEmpty(t, rows)
+
+	tk.MustQuery("select id, c from t_lazy_bp where id = 1").Check(testkit.Rows("1 a"))
+	pi = tk.Session().ShowProcess()
+	require.Empty(t, pi.BriefBinaryPlan)
+	require.NotEmpty(t, pi.GetBriefBinaryPlan())
+	tkExplain.Session().SetSessionManager(&testkit.MockSessionManager{PS: []*sessmgr.ProcessInfo{pi}})
+	rows = tkExplain.MustQuery(fmt.Sprintf("explain format='brief' for connection %d", pi.ID)).Rows()
+	require.NotEmpty(t, rows)
+
+	// Verify concurrent EXPLAIN FOR CONNECTION during active execution is race-free.
+	var wg sync.WaitGroup
+	queryDone := make(chan error, 1)
+	go func() {
+		queryDone <- tk.QueryToErr("select id, sleep(0.5) from t_lazy_bp where id = 1")
+	}()
+	require.Eventually(t, func() bool {
+		p := tk.Session().ShowProcess()
+		return p != nil && strings.Contains(p.Info, "sleep(0.5)")
+	}, 5*time.Second, 20*time.Millisecond)
+
+	pActive := tk.Session().ShowProcess()
+	tkExplain.Session().SetSessionManager(&testkit.MockSessionManager{PS: []*sessmgr.ProcessInfo{pActive}})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range 5 {
+			_ = pActive.GetBriefBinaryPlan()
+		}
+	}()
+	rows = tkExplain.MustQuery(fmt.Sprintf("explain for connection %d", pActive.ID)).Rows()
+	require.NotEmpty(t, rows)
+	wg.Wait()
+	require.NoError(t, <-queryDone)
 }
