@@ -26,12 +26,18 @@ import (
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
 	"github.com/pingcap/tidb/pkg/config/diagnosticmode"
 	"github.com/pingcap/tidb/pkg/metrics"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/tikv/client-go/v2/tikv"
 	"github.com/tikv/client-go/v2/tikvrpc"
 	"github.com/tikv/client-go/v2/util"
 	"go.uber.org/zap"
+)
+
+const (
+	noPriorityOverride uint64 = 0
+	cooldownPriority   uint64 = ast.LowPriorityValue
 )
 
 // Checker is used to check if the query is runaway.
@@ -219,10 +225,9 @@ func (r *Checker) BeforeCopRequest(req *tikvrpc.Request) error {
 	if r == nil {
 		return nil
 	}
-	// If it's marked by watch and the action is cooldown, override the priority.
-	// Other watch actions should already been handled in `BeforeExecutor` before.
+	// BeforeExecutor handles the other watch actions.
 	if r.markedByQueryWatchRule && r.watchAction == rmpb.RunawayAction_CoolDown {
-		req.ResourceControlContext.OverridePriority = 1 // set priority to lowest
+		req.ResourceControlContext.OverridePriority = cooldownPriority
 	}
 	// If group settings are available, verify if it matches any rules in the settings.
 	if r.settings != nil {
@@ -242,7 +247,7 @@ func (r *Checker) BeforeCopRequest(req *tikvrpc.Request) error {
 		case rmpb.RunawayAction_Kill:
 			return exeerrors.ErrResourceGroupQueryRunawayInterrupted.FastGenByArgs(exceedCause)
 		case rmpb.RunawayAction_CoolDown:
-			req.ResourceControlContext.OverridePriority = 1 // set priority to lowest
+			req.ResourceControlContext.OverridePriority = cooldownPriority
 			return nil
 		case rmpb.RunawayAction_SwitchGroup:
 			if switchGroupName := r.checkSwitchGroupName(r.settings.SwitchGroupName); len(switchGroupName) != 0 {

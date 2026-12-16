@@ -54,6 +54,8 @@ func (r *Checker) NewWriteChecker(ctx context.Context, ru *util.RUDetails, cance
 	w := &WriteChecker{Checker: r, RUDetails: ru, cancel: cancel, watchGroup: watchGroup, execution: execution, stop: stop}
 	if r.settings != nil {
 		if r.settings.Action == rmpb.RunawayAction_SwitchGroup {
+			// An invalid target disables only the switch. Keep the checker to
+			// record threshold crossings and honor any matching watch.
 			w.ruleGroup = r.checkSwitchGroupName(r.settings.SwitchGroupName)
 		}
 		if r.ruThreshold > 0 && r.manager.ResourceGroupCtl.GetRUVersion() == rmclient.RUVersionV1 {
@@ -91,14 +93,14 @@ func (w *WriteChecker) InstallResourceOptions(target kv.OptionSetter) {
 
 func (w *WriteChecker) snapshot() (string, uint64) {
 	w.observe(0)
-	group, priority := w.watchGroup, uint64(0)
+	group, priority := w.watchGroup, noPriorityOverride
 	if w.watchAction == rmpb.RunawayAction_CoolDown {
-		priority = 1
+		priority = cooldownPriority
 	}
 	if w.isMarkedByIdentifyInRunawaySettings() {
 		switch w.settings.Action {
 		case rmpb.RunawayAction_CoolDown:
-			priority = 1
+			priority = cooldownPriority
 		case rmpb.RunawayAction_SwitchGroup:
 			if w.ruleGroup != "" {
 				group = w.ruleGroup
@@ -198,7 +200,7 @@ func (w *WriteChecker) BeforeCopRequest(req *tikvrpc.Request) error {
 	if group != "" {
 		req.ResourceControlContext.ResourceGroupName = group
 	}
-	if priority != 0 {
+	if priority != noPriorityOverride {
 		req.ResourceControlContext.OverridePriority = priority
 	}
 	w.mu.Lock()

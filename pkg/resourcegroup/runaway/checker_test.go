@@ -24,6 +24,7 @@ import (
 	"time"
 
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -327,6 +328,19 @@ func TestCheckThresholds(t *testing.T) {
 		assert.True(t, c.markedByIdentifyInRunawaySettings.Load())
 		assert.Equal(t, 1, len(m.runawayQueriesChan))
 	})
+
+	t.Run("EmptySwitchTargetPreservesCooldownWatch", func(t *testing.T) {
+		c, m := newCheckerWithAction(rmpb.RunawayAction_SwitchGroup)
+		c.markRunawayByQueryWatchRule(rmpb.RunawayAction_CoolDown, "", "")
+		w := c.NewWriteChecker(context.Background(), util.NewRUDetails(), nil, "")
+		defer w.Finish()
+
+		require.NoError(t, w.CheckThresholds(nil, 200, nil))
+		rc := tikvrpc.ResourceControlContextProvider(w.snapshot).Context("source")
+		require.Equal(t, "source", rc.ResourceGroupName)
+		require.EqualValues(t, ast.LowPriorityValue, rc.OverridePriority)
+		require.Len(t, m.runawayQueriesChan, 2) // The watch match and the threshold crossing.
+	})
 }
 
 func TestCheckRuleKillAction(t *testing.T) {
@@ -508,7 +522,7 @@ func TestWriteRunawayCommitAdmission(t *testing.T) {
 		case rmpb.RunawayAction_SwitchGroup:
 			require.Equal(t, "target", current.ResourceGroupName)
 		case rmpb.RunawayAction_CoolDown:
-			require.EqualValues(t, 1, current.OverridePriority)
+			require.EqualValues(t, ast.LowPriorityValue, current.OverridePriority)
 		}
 		w.Finish()
 		require.Len(t, w.manager.runawayQueriesChan, 1)
