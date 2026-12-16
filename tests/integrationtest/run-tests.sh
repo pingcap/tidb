@@ -329,7 +329,7 @@ init_sql_file="init.sql"
 if [[ -n "$profile" ]]; then
     rm -rf "$profile_out"
     mkdir -p "$profile_out"
-    find "$test_root/r" -name "*.$profile_ext" -delete
+    find -H "$test_root/r" -name "*.$profile_ext" -delete
     init_sql_file="$profile_out/init.sql"
     go run ./profiletest init-sql -profile "$profile" -base init.sql -out "$init_sql_file"
 fi
@@ -509,7 +509,7 @@ function run_profile_tester()
         target="$profile_out/${recorded%.$profile_ext}.result"
         mkdir -p "$(dirname "$target")"
         mv "$test_root/$recorded" "$target"
-    done < <(cd "$test_root" && find r -name "*.$profile_ext")
+    done < <(cd "$test_root" && find -H r -name "*.$profile_ext")
 }
 
 function run_tester()
