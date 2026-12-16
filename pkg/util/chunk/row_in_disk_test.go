@@ -610,3 +610,77 @@ func BenchmarkDataInDiskByRowsGetRowAndAppendToChunk(b *testing.B) {
 		})
 	}
 }
+
+// testGetRowConcurrentNullFixedColumn reads rows from several goroutines that
+// share one DataInDiskByRows, with a fixed-length column that alternates
+// between NULL and non-NULL. A non-NULL fixed cell feeds col.elemBuf, which
+// outlives the read because AppendNull reads it to pad the fixed-width slot and
+// Chunk.Reset does not clear it, so toRow must not leave elemBuf aliasing the
+// row buffer that GetRowAndAppendToChunk recycles.
+func testGetRowConcurrentNullFixedColumn(t *testing.T) {
+	const numRow = 512
+	fields := []*types.FieldType{
+		types.NewFieldType(mysql.TypeLonglong),
+		types.NewFieldType(mysql.TypeVarString),
+	}
+	chk := NewChunkWithCapacity(fields, numRow)
+	for i := range numRow {
+		if i%2 == 0 {
+			chk.AppendNull(0)
+		} else {
+			chk.AppendInt64(0, int64(i))
+		}
+		chk.AppendString(1, "0123456789abcdef")
+	}
+	l := NewDataInDiskByRows(fields)
+	defer func() { require.NoError(t, l.Close()) }()
+	require.NoError(t, l.Add(chk))
+
+	const concurrency = 8
+	wg := sync.WaitGroup{}
+	wg.Add(concurrency)
+	for w := range concurrency {
+		go func(w int) {
+			defer wg.Done()
+			dst := NewChunkWithCapacity(fields, 64)
+			for round := range 20 {
+				for i := range numRow {
+					if dst.IsFull() {
+						dst.Reset()
+					}
+					idx := (i + w*7 + round) % numRow
+					row, _, err := l.GetRowAndAppendToChunk(RowPtr{RowIdx: uint32(idx)}, dst)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					if row.IsNull(0) != (idx%2 == 0) {
+						t.Errorf("row %d: unexpected null state", idx)
+						return
+					}
+					if !row.IsNull(0) && row.GetInt64(0) != int64(idx) {
+						t.Errorf("row %d: got %d", idx, row.GetInt64(0))
+						return
+					}
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+}
+
+func TestDataInDiskByRowsGetRowConcurrentNullFixedColumn(t *testing.T) {
+	defer config.RestoreFunc()()
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.Security.SpilledFileEncryptionMethod = config.SpilledFileEncryptionMethodPlaintext
+	})
+	testGetRowConcurrentNullFixedColumn(t)
+}
+
+func TestDataInDiskByRowsGetRowConcurrentNullFixedColumnWithEncrypt(t *testing.T) {
+	defer config.RestoreFunc()()
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.Security.SpilledFileEncryptionMethod = config.SpilledFileEncryptionMethodAES128CTR
+	})
+	testGetRowConcurrentNullFixedColumn(t)
+}

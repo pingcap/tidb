@@ -450,7 +450,12 @@ func (format *diskFormatRow) toRow(fields []*types.FieldType, chk *Chunk) (Row, 
 			col.AppendNull()
 		} else {
 			if col.IsFixed() {
-				col.elemBuf = format.cells[cellOff]
+				// Copy into the column's own scratch buffer rather than pointing
+				// elemBuf at the cell. elemBuf outlives this call: AppendNull reads
+				// it to pad the fixed-width slot and Chunk.Reset does not clear it,
+				// so aliasing a cell would keep a reference to memory the caller may
+				// recycle, and GetRowAndAppendToChunk reads rows into a pooled buffer.
+				copy(col.elemBuf, format.cells[cellOff])
 				col.finishAppendFixed()
 			} else {
 				col.AppendBytes(format.cells[cellOff])
