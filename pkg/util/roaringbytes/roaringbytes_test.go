@@ -138,8 +138,9 @@ func TestOOMProtection(t *testing.T) {
 	require.Equal(t, uint64(0), bm.GetCardinality())
 }
 
-// TestStructuralValidation verifies that array containers with duplicate values are rejected
-// and that valid sorted-unique arrays are accepted.
+// TestStructuralValidation verifies that array containers with duplicate values are rejected,
+// empty run containers that would panic the iterator are caught, and inflated cardinality
+// headers are detected.
 func TestStructuralValidation(t *testing.T) {
 	// Valid [1,2,3] must be accepted.
 	data := buildPortable32(1, 2, 3)
@@ -148,8 +149,8 @@ func TestStructuralValidation(t *testing.T) {
 	require.Equal(t, uint64(3), bm.GetCardinality())
 
 	// Manually crafted 32-bit bitmap with duplicate array values [1, 1, 3].
-	// Format observed from WriteTo: cookie(4) | D(4) | (key,card-1)(4×D) | offset(4×D) | values...
-	// cookie=12346 (SERIAL_COOKIE_NO_RUNCONTAINER), D=1, key=0, card-1=2, offset=16, values=[1,1,3]
+	// Format: cookie(4) | D(4) | (key,card-1)(4×D) | offset(4×D) | values...
+	// cookie=12346 (SERIAL_COOKIE_NO_RUNCONTAINER), D=1, key=0, card-1=2, offset=16
 	crafted32 := []byte{
 		0x3A, 0x30, 0x00, 0x00, // cookie = 12346
 		0x01, 0x00, 0x00, 0x00, // D = 1 container
@@ -163,6 +164,22 @@ func TestStructuralValidation(t *testing.T) {
 	_, err = roaringbytes.ReadPortable32(crafted32)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "not strictly increasing")
+
+	// Empty run container with declared cardinality 1.
+	// cookie=12347 (SERIAL_COOKIE), upper 16 bits = D-1 = 0 → D=1.
+	// Bitset byte 0x01 = container 0 is a run container.
+	// Descriptor: key=0, card-1=0 → 1 declared element.
+	// Run container data: uint16 = 0 runs → empty, but library iterator may panic on Next().
+	emptyRun := []byte{
+		0x3B, 0x30, // cookie lower = 12347
+		0x00, 0x00, // D-1 = 0 → D = 1
+		0x01,       // bitset: container 0 is run-length
+		0x00, 0x00, // key[0] = 0
+		0x00, 0x00, // cardinality[0]-1 = 0 → declared cardinality = 1
+		0x00, 0x00, // 0 runs in the run container
+	}
+	_, err = roaringbytes.ReadPortable32(emptyRun)
+	require.Error(t, err)
 }
 
 func TestReadPortable32(t *testing.T) {

@@ -27,13 +27,100 @@ import (
 )
 
 // maxValidatableCardinality is the upper bound on element count for which we
-// run iterator-based strict-ordering validation after deserialization. Array
-// containers (the only container type that can carry duplicate or misordered
-// values) hold at most 4096 elements by spec; this threshold covers bitmaps
-// that consist entirely of array containers. For larger bitmaps the library
-// uses bitset or run-length containers, which are structurally ordered by
-// construction, so full iteration is unnecessary.
+// run iterator-based validation after deserialization. Array containers (the
+// only container type that can carry duplicate or misordered values) hold at
+// most 4096 elements by spec; this threshold covers bitmaps that consist
+// entirely of array containers. For larger bitmaps the library uses bitset or
+// run-length containers whose structure is validated separately.
 const maxValidatableCardinality = 65536
+
+// checkBitmapIterator32 validates two invariants for small 32-bit bitmaps:
+//  1. All element values are strictly increasing (no duplicates, no misordering).
+//  2. The number of elements visited by the iterator matches the library's
+//     GetCardinality(), catching inflated headers such as a bitset container
+//     that declares cardinality 4097 while containing only 1 set bit.
+//
+// It wraps iteration in a recover() so that malformed containers that cause
+// the library iterator to panic (e.g. an empty run container with a non-zero
+// declared cardinality) are converted to errors rather than crashing the server.
+func checkBitmapIterator32(bm *roaring.Bitmap) error {
+	var (
+		count   uint64
+		iterErr error
+		paniced bool
+	)
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				paniced = true
+			}
+		}()
+		it := bm.Iterator()
+		if it.HasNext() {
+			prev := it.Next()
+			count++
+			for it.HasNext() {
+				v := it.Next()
+				if v <= prev {
+					iterErr = fmt.Errorf("roaring: bitmap values not strictly increasing (%d >= %d)", prev, v)
+					return
+				}
+				prev = v
+				count++
+			}
+		}
+	}()
+	if paniced {
+		return fmt.Errorf("roaring: bitmap iteration panicked (malformed container)")
+	}
+	if iterErr != nil {
+		return iterErr
+	}
+	if count != bm.GetCardinality() {
+		return fmt.Errorf("roaring: declared cardinality %d does not match actual element count %d", bm.GetCardinality(), count)
+	}
+	return nil
+}
+
+// checkBitmapIterator64 is the 64-bit counterpart of checkBitmapIterator32.
+func checkBitmapIterator64(bm *roaring64.Bitmap) error {
+	var (
+		count   uint64
+		iterErr error
+		paniced bool
+	)
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				paniced = true
+			}
+		}()
+		it := bm.Iterator()
+		if it.HasNext() {
+			prev := it.Next()
+			count++
+			for it.HasNext() {
+				v := it.Next()
+				if v <= prev {
+					iterErr = fmt.Errorf("roaring64: bitmap values not strictly increasing (%d >= %d)", prev, v)
+					return
+				}
+				prev = v
+				count++
+			}
+		}
+	}()
+	if paniced {
+		return fmt.Errorf("roaring64: bitmap iteration panicked (malformed container)")
+	}
+	if iterErr != nil {
+		return iterErr
+	}
+	if count != bm.GetCardinality() {
+		return fmt.Errorf("roaring64: declared cardinality %d does not match actual element count %d", bm.GetCardinality(), count)
+	}
+	return nil
+}
 
 // ReadPortable32 deserializes a 32-bit Roaring bitmap from its portable wire format.
 // Returns an error if data is malformed or contains duplicate/unordered values in
@@ -47,20 +134,11 @@ func ReadPortable32(data []byte) (*roaring.Bitmap, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Validate sorted uniqueness for bitmaps small enough to use array containers.
-	// ReadFrom does not enforce this invariant; a crafted payload with [1,1,3]
-	// would be accepted and return a wrong cardinality of 3.
+	// Validate element ordering, uniqueness, and cardinality consistency for
+	// bitmaps small enough to be in array containers.
 	if bm.GetCardinality() <= maxValidatableCardinality {
-		it := bm.Iterator()
-		if it.HasNext() {
-			prev := it.Next()
-			for it.HasNext() {
-				v := it.Next()
-				if v <= prev {
-					return nil, fmt.Errorf("roaring: bitmap values not strictly increasing (%d >= %d)", prev, v)
-				}
-				prev = v
-			}
+		if err := checkBitmapIterator32(bm); err != nil {
+			return nil, err
 		}
 	}
 	return bm, nil
@@ -92,18 +170,10 @@ func ReadPortable64(data []byte) (*roaring64.Bitmap, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Same iterator-based ordering check as ReadPortable32.
+	// Same iterator-based ordering, uniqueness, and cardinality check as ReadPortable32.
 	if bm.GetCardinality() <= maxValidatableCardinality {
-		it := bm.Iterator()
-		if it.HasNext() {
-			prev := it.Next()
-			for it.HasNext() {
-				v := it.Next()
-				if v <= prev {
-					return nil, fmt.Errorf("roaring64: bitmap values not strictly increasing (%d >= %d)", prev, v)
-				}
-				prev = v
-			}
+		if err := checkBitmapIterator64(bm); err != nil {
+			return nil, err
 		}
 	}
 	return bm, nil
