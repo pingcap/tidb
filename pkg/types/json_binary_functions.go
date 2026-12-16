@@ -729,20 +729,6 @@ func (bm *binaryModifier) rebuildTo(buf []byte) ([]byte, JSONTypeCode) {
 	return buf, bj.TypeCode
 }
 
-// floatEpsilon is the acceptable error quantity when comparing two float numbers.
-const floatEpsilon = 1.e-8
-
-// compareFloat64PrecisionLoss returns an integer comparing the float64 x to y,
-// allowing precision loss.
-func compareFloat64PrecisionLoss(x, y float64) int {
-	if x-y < floatEpsilon && y-x < floatEpsilon {
-		return 0
-	} else if x-y < 0 {
-		return -1
-	}
-	return 1
-}
-
 func compareInt64(x int64, y int64) int {
 	if x < y {
 		return -1
@@ -781,11 +767,27 @@ func compareInt64Uint64(x int64, y uint64) int {
 }
 
 func compareFloat64Int64(x float64, y int64) int {
-	return compareFloat64PrecisionLoss(x, float64(y))
+	if y < 0 {
+		return -compareFloat64Uint64(-x, uint64(-y))
+	}
+	return compareFloat64Uint64(x, uint64(y))
 }
 
 func compareFloat64Uint64(x float64, y uint64) int {
-	return compareFloat64PrecisionLoss(x, float64(y))
+	if x != float64(y) {
+		return compareFloat64(x, float64(y))
+	}
+	if y <= 1<<53 {
+		return 0
+	}
+
+	// MySQL breaks ties using the shortest round-trip decimal value of
+	// the DOUBLE. The only possible overflow here is y rounding up to 2^64.
+	n, ok := jsonFloat64ToUint64(x)
+	if !ok {
+		return 1
+	}
+	return compareUint64(n, y)
 }
 
 // CompareBinaryJSON compares two binary json objects. Returns -1 if left < right,

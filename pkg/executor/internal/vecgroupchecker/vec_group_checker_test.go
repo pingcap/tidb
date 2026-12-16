@@ -278,3 +278,25 @@ func TestIssue53867(t *testing.T) {
 	checker.Reset()
 	require.True(t, checker.IsExhausted())
 }
+
+func TestJSONNumberAcrossChunks(t *testing.T) {
+	ctx := mock.NewContext()
+	tp := types.NewFieldType(mysql.TypeJSON)
+	col := &expression.Column{RetType: tp, Index: 0}
+	checker := NewVecGroupChecker(ctx, true, []expression.Expression{col})
+	chk := chunk.New([]*types.FieldType{tp}, 1, 1)
+	for _, tc := range []struct {
+		value any
+		same  bool
+	}{
+		{int64(1000000000000000100), false},
+		{1.0000000000000001e18, true},
+		{int64(1000000000000000128), false},
+	} {
+		chk.Reset()
+		chk.AppendJSON(0, types.CreateBinaryJSON(tc.value))
+		same, err := checker.SplitIntoGroups(chk)
+		require.NoError(t, err)
+		require.Equal(t, tc.same, same)
+	}
+}

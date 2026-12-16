@@ -14,3 +14,41 @@ SELECT 1 FROM `t` WHERE JSON_CONTAINS_PATH(`t`.`value`, 'one', '$."escape\\uffff
 1
 SELECT 1 FROM `t` WHERE JSON_CONTAINS_PATH(`t`.`value`, 'one', '$."escape\\uffff\'seq\'\\ufffdue\\uffff\'nce"');
 1
+select cast('1' as json) < cast('1.000000001' as json) as close_numbers,
+cast('18446744073709551615' as json) < cast('1.8446744073709552e19' as json) as uint_boundary;
+close_numbers	uint_boundary
+1	1
+drop table if exists json_numbers;
+create table json_numbers (id int primary key, j json, k int default 1, key(k));
+insert into json_numbers (id, j) values
+(1, '1000000000000000100'), (2, '1.0000000000000001e18'), (3, '1000000000000000128'),
+(4, '{"x":[1000000000000000100]}'), (5, '{"x":[1.0000000000000001e18]}');
+select id, j = cast('1.0000000000000001e18' as json) as eq from json_numbers where id <= 3 order by id;
+id	eq
+1	1
+2	1
+3	0
+select count(distinct j) from json_numbers;
+count(distinct j)
+3
+select /*+ hash_agg() */ min(id), count(*) from json_numbers group by j order by min(id);
+min(id)	count(*)
+1	2
+3	1
+4	2
+select /*+ stream_agg() */ min(id), count(*) from json_numbers group by j order by min(id);
+min(id)	count(*)
+1	2
+3	1
+4	2
+select /*+ hash_join(a, b), set_var(tidb_hash_join_version=optimized) */ a.id, b.id
+from json_numbers a join json_numbers b on a.j = b.j where a.id < b.id order by a.id, b.id;
+id	id
+1	2
+4	5
+select /*+ inl_join(b) */ a.id, b.id
+from json_numbers a join json_numbers b on a.k = b.k and a.j = b.j where a.id < b.id order by a.id, b.id;
+id	id
+1	2
+4	5
+drop table json_numbers;

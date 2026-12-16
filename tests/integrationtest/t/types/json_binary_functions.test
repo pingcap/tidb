@@ -12,3 +12,22 @@ SELECT 1 FROM `t` WHERE JSON_CONTAINS_PATH(`t`.`value`, 'one', '$."emo\\ud83e\\u
 SELECT 1 FROM `t` WHERE JSON_CONTAINS_PATH(`t`.`value`, 'one', '$."escape\\uffff\'seq\'\\uffffue\\uffff\'nce"');
 
 SELECT 1 FROM `t` WHERE JSON_CONTAINS_PATH(`t`.`value`, 'one', '$."escape\\uffff\'seq\'\\ufffdue\\uffff\'nce"');
+
+select cast('1' as json) < cast('1.000000001' as json) as close_numbers,
+       cast('18446744073709551615' as json) < cast('1.8446744073709552e19' as json) as uint_boundary;
+
+# Both integers round to the same double, but only the first matches its shortest decimal representation.
+drop table if exists json_numbers;
+create table json_numbers (id int primary key, j json, k int default 1, key(k));
+insert into json_numbers (id, j) values
+    (1, '1000000000000000100'), (2, '1.0000000000000001e18'), (3, '1000000000000000128'),
+    (4, '{"x":[1000000000000000100]}'), (5, '{"x":[1.0000000000000001e18]}');
+select id, j = cast('1.0000000000000001e18' as json) as eq from json_numbers where id <= 3 order by id;
+select count(distinct j) from json_numbers;
+select /*+ hash_agg() */ min(id), count(*) from json_numbers group by j order by min(id);
+select /*+ stream_agg() */ min(id), count(*) from json_numbers group by j order by min(id);
+select /*+ hash_join(a, b), set_var(tidb_hash_join_version=optimized) */ a.id, b.id
+from json_numbers a join json_numbers b on a.j = b.j where a.id < b.id order by a.id, b.id;
+select /*+ inl_join(b) */ a.id, b.id
+from json_numbers a join json_numbers b on a.k = b.k and a.j = b.j where a.id < b.id order by a.id, b.id;
+drop table json_numbers;
