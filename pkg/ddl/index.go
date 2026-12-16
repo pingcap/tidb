@@ -34,7 +34,6 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/tidb/pkg/config"
-	"github.com/pingcap/tidb/pkg/config/deploymode"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl/copr"
 	"github.com/pingcap/tidb/pkg/ddl/ingest"
@@ -626,22 +625,12 @@ func buildInvertedInfoWithCheck(indexPartSpecifications []*ast.IndexPartSpecific
 	return model.FieldTypeToInvertedIndexInfo(colInfo.FieldType, colInfo.ID), nil
 }
 
-func checkFullTextSupportedInStarter() error {
-	if !deploymode.IsStarter() {
-		return dbterror.ErrUnsupportedAddColumnarIndex.FastGen("FULLTEXT index is only supported in starter deployment mode")
-	}
-	return nil
-}
-
 func buildFullTextInfoWithCheck(
 	fullTextIndexPartSpecifications []*ast.FullTextIndexPartSpecification,
 	indexPartSpecifications []*ast.IndexPartSpecification,
 	indexOption *ast.IndexOption,
 	tblInfo *model.TableInfo,
 ) (*ast.FullTextIndexInfo, error) {
-	if err := checkFullTextSupportedInStarter(); err != nil {
-		return nil, err
-	}
 	indexOption.NormalizeLegacyFullTextParserName()
 	if len(fullTextIndexPartSpecifications) == 0 {
 		// Accept callers that only provide the generic, column-only projection.
@@ -1099,6 +1088,15 @@ func checkAndBuildIndexInfo(
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
+	// The condition AST is not marshaled, so restore the predicate before
+	// checking whether this index is an implicit primary key.
+	if len(args.ConditionString) > 0 {
+		indexInfo.ConditionExprString = args.ConditionString
+		indexInfo.AffectColumn, err = buildAffectColumn(indexInfo, tblInfo)
+		if err != nil {
+			return nil, errors.Trace(err)
+		}
+	}
 	if isPK {
 		if _, err = CheckPKOnGeneratedColumn(tblInfo, args.IndexPartSpecifications); err != nil {
 			return nil, err
@@ -1435,16 +1433,6 @@ func (w *worker) onCreateIndex(jobCtx *jobContext, job *model.Job, isPK bool) (v
 		if err != nil {
 			job.State = model.JobStateCancelled
 			return ver, errors.Trace(err)
-		}
-		// The condition in the index option is not marshaled, so we need to set it here.
-		if len(arg.ConditionString) > 0 {
-			indexInfo.ConditionExprString = arg.ConditionString
-			// As we've updated the `ConditionExprString`, we need to rebuild the AffectColumn.
-			indexInfo.AffectColumn, err = buildAffectColumn(indexInfo, tblInfo)
-			if err != nil {
-				job.State = model.JobStateCancelled
-				return ver, errors.Trace(err)
-			}
 		}
 		allIndexInfos = append(allIndexInfos, indexInfo)
 	}

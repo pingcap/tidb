@@ -31,6 +31,7 @@ import (
 	core_metrics "github.com/pingcap/tidb/pkg/planner/core/metrics"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
 	"github.com/pingcap/tidb/pkg/planner/core/resolve"
+	plannerutil "github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
@@ -171,7 +172,11 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 		// instead refreshes its session-dependent target even without a schema change.
 		ret := &PreprocessorReturn{InfoSchema: is}
 		nodeW := resolve.NewNodeW(stmtAst.Stmt)
-		err := Preprocess(ctx, sctx, nodeW, InPrepare, WithPreprocessorReturn(ret))
+		err := Preprocess(ctx, sctx, nodeW, InPrepare, WithPreprocessorReturn(ret), func(p *preprocessor) {
+			// Multi-delete targets keep PREPARE's binding after USE, including
+			// the read-only check performed during schema-change preprocessing.
+			p.readOnlyDefaultDB = stmt.StmtDB
+		})
 		if err != nil {
 			if !schemaChanged || infoschema.ErrSchemaInReadOnlyMode.Equal(err) || plannererrors.ErrNotSupportedYet.Equal(err) {
 				return err
@@ -239,7 +244,7 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 	// step 6: initialize the tableInfo2UnionScan, which indicates which tables are dirty.
 	for _, tbl := range stmt.tbls {
 		tblInfo := tbl.Meta()
-		if tableHasDirtyContent(sctx.GetPlanCtx(), tblInfo) {
+		if plannerutil.TableHasDirtyContent(sctx.GetPlanCtx(), tblInfo) {
 			if vars.StmtCtx.TblInfo2UnionScan == nil {
 				vars.StmtCtx.TblInfo2UnionScan = make(map[*model.TableInfo]bool)
 			}
@@ -433,6 +438,13 @@ func adjustCachedPlan(ctx context.Context, sctx sessionctx.Context,
 			return nil, false, err
 		}
 	}
+	reusable, err := physicalop.PinAndCheckCachedPlanFKTables(ctx, sctx.GetPlanCtx(), is, plan)
+	if err != nil {
+		return nil, false, err
+	}
+	if !reusable {
+		return nil, false, nil
+	}
 	if !RebuildPlan4CachedPlan(plan) {
 		return nil, false, nil
 	}
@@ -458,6 +470,9 @@ func adjustCachedPlan(ctx context.Context, sctx sessionctx.Context,
 	return plan, true, nil
 }
 
+// preparedMultiDeleteDBKey carries the statement's default database through planning.
+type preparedMultiDeleteDBKey struct{}
+
 // generateNewPlan call the optimizer to generate a new plan for current statement
 // and try to add it to cache
 func generateNewPlan(ctx context.Context, sctx sessionctx.Context, isNonPrepared bool, is infoschema.InfoSchema,
@@ -468,6 +483,15 @@ func generateNewPlan(ctx context.Context, sctx sessionctx.Context, isNonPrepared
 
 	core_metrics.GetPlanCacheMissCounter(isNonPrepared).Inc()
 	nodeW := resolve.NewNodeWWithCtx(stmtAst.Stmt, stmt.ResolveCtx)
+	stmtNode := stmtAst.Stmt
+	// TODO: Preserve the prepared database through TRACE's delayed child execution.
+	// Follow up in https://github.com/pingcap/tidb/issues/74366 (master first, then release-8.5).
+	if explainStmt, ok := stmtNode.(*ast.ExplainStmt); ok {
+		stmtNode = explainStmt.Stmt
+	}
+	if deleteStmt, ok := stmtNode.(*ast.DeleteStmt); ok && deleteStmt.Tables != nil {
+		ctx = context.WithValue(ctx, preparedMultiDeleteDBKey{}, stmt.StmtDB)
+	}
 	p, names, err := OptimizeAstNodeNoCache(ctx, sctx, nodeW, is)
 	if err != nil {
 		return nil, nil, err

@@ -30,6 +30,7 @@ var UnCacheableFunctions = map[string]struct{}{
 	ast.LastInsertId:         {},
 	ast.RowCount:             {},
 	ast.Version:              {},
+	ast.VersionWithUpdate:    {},
 	ast.Like:                 {},
 	// SETVAR called by name is a user variable assignment, which is not cached
 	// either. Its masking policy check depends on the session planning it, and
@@ -156,6 +157,7 @@ var IllegalFunctions4GeneratedColumns = map[string]struct{}{
 	ast.UUIDShort:            {},
 	ast.Values:               {},
 	ast.Version:              {},
+	ast.VersionWithUpdate:    {},
 }
 
 // IsDeferredFunctions checks whether the function is in DeferredFunctions.
@@ -232,7 +234,9 @@ var AllowedPartition4UnaryOpMap = map[opcode.Op]struct{}{
 
 // inequalFunctions stores functions which cannot be propagated from column equal condition.
 var inequalFunctions = map[string]struct{}{
-	ast.IsNull: {},
+	// Equal column values can have different full-text analyzers and index coverage.
+	ast.FTSMatchWord: {},
+	ast.IsNull:       {},
 }
 
 // mutableEffectsFunctions stores functions which are mutable or have side effects, specifically,
