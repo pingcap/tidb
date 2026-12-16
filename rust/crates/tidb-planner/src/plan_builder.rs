@@ -3203,7 +3203,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             plan: Some(plan),
             error: None,
             changed: false,
-            connectives: Vec::new(),
+            connectives: Vec::with_capacity(16),
         };
         use tidb_ast::Visitable as _;
         expr.accept(&mut lowerer);

@@ -362,7 +362,7 @@ fn drain_result_with_fields(
                 .filter(|_| native.len() == fields.len())
                 .cloned()
                 .unwrap_or_else(|| crate::domain::pipeline_session::field_type_of(&field.field_type));
-            (field.name.clone(), field_type)
+            (field.name.to_string(), field_type)
         })
         .collect();
     let mut rows = Vec::new();

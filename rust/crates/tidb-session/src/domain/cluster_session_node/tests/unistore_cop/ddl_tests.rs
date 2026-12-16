@@ -3864,7 +3864,7 @@ fn result_columns_keep_the_names_the_query_wrote() {
             .fields()
             .expect("fields")
             .into_iter()
-            .map(|field| field.name)
+            .map(|field| field.name.to_string())
             .collect();
         let _ = source.next_batch(8);
         columns

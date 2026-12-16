@@ -1330,9 +1330,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .then(|| self.current_block_expand.clone())
             .flatten();
 
-        let mut descriptors: Vec<AggFuncDesc> = Vec::with_capacity(agg_funcs.len());
-        let mut schema_columns: Vec<Column> = Vec::with_capacity(agg_funcs.len());
-        let mut output_names: Vec<FieldName> = Vec::with_capacity(agg_funcs.len());
+        // The aggregates, then one `firstrow()` per child column (`:366`).
+        let outputs = agg_funcs.len() + schema.columns.len();
+        let mut descriptors: Vec<AggFuncDesc> = Vec::with_capacity(outputs);
+        let mut schema_columns: Vec<Column> = Vec::with_capacity(outputs);
+        let mut output_names: Vec<FieldName> = Vec::with_capacity(outputs);
         let mut agg_index_map: Vec<usize> = Vec::with_capacity(agg_funcs.len());
         let mut all_aggs_first_row = true;
 

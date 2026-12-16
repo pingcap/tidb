@@ -18,6 +18,7 @@ workspace = true
 tidb-server-internal-dump = { path = "../tidb-server-internal-dump" }
 tidb-format-textrow = { path = "../tidb-format-textrow" }
 tidb-hack = { path = "../tidb-hack" }
+smol_str = { version = "0.3.7", default-features = false }
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc" }

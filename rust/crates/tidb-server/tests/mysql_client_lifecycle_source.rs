@@ -73,11 +73,11 @@ impl ResultSetSource for Rows {
     fn fields(&mut self) -> Result<Vec<ResultFieldMetadata>, tidb_terror::MysqlError> {
         Ok(vec![
             ResultFieldMetadata {
-                schema: "campaign20".to_owned(),
-                table: "rows".to_owned(),
-                org_table: "rows".to_owned(),
-                name: "amount".to_owned(),
-                org_name: "balance".to_owned(),
+                schema: "campaign20".into(),
+                table: "rows".into(),
+                org_table: "rows".into(),
+                name: "amount".into(),
+                org_name: "balance".into(),
                 empty_org_name: false,
                 field_type: ResultFieldTypeMetadata {
                     code: FieldTypeCode::LongLong,
@@ -88,11 +88,11 @@ impl ResultSetSource for Rows {
                 },
             },
             ResultFieldMetadata {
-                schema: "campaign20".to_owned(),
-                table: "rows".to_owned(),
-                org_table: "rows".to_owned(),
-                name: "id".to_owned(),
-                org_name: "id".to_owned(),
+                schema: "campaign20".into(),
+                table: "rows".into(),
+                org_table: "rows".into(),
+                name: "id".into(),
+                org_name: "id".into(),
                 empty_org_name: false,
                 field_type: ResultFieldTypeMetadata {
                     code: FieldTypeCode::LongLong,
@@ -451,11 +451,11 @@ fn load_stats_requires_client_local_files() {
 
 fn prepared_balance_column() -> ResultFieldMetadata {
     ResultFieldMetadata {
-        schema: "campaign27".to_owned(),
-        table: "rows".to_owned(),
-        org_table: "rows".to_owned(),
-        name: "balance".to_owned(),
-        org_name: "balance".to_owned(),
+        schema: "campaign27".into(),
+        table: "rows".into(),
+        org_table: "rows".into(),
+        name: "balance".into(),
+        org_name: "balance".into(),
         empty_org_name: false,
         field_type: ResultFieldTypeMetadata {
             code: FieldTypeCode::LongLong,
@@ -804,11 +804,11 @@ impl ResultSetSource for CursorReaderFailureRows {
 
     fn fields(&mut self) -> Result<Vec<ResultFieldMetadata>, tidb_terror::MysqlError> {
         Ok(vec![ResultFieldMetadata {
-            schema: "test".to_owned(),
-            table: "reader_failure".to_owned(),
-            org_table: "reader_failure".to_owned(),
-            name: "v".to_owned(),
-            org_name: "v".to_owned(),
+            schema: "test".into(),
+            table: "reader_failure".into(),
+            org_table: "reader_failure".into(),
+            name: "v".into(),
+            org_name: "v".into(),
             empty_org_name: false,
             field_type: ResultFieldTypeMetadata {
                 code: FieldTypeCode::Blob,
@@ -880,11 +880,11 @@ impl QuerySession for CursorReaderFailureSession {
             sql.to_owned(),
             0,
             vec![ResultFieldMetadata {
-                schema: "test".to_owned(),
-                table: "reader_failure".to_owned(),
-                org_table: "reader_failure".to_owned(),
-                name: "v".to_owned(),
-                org_name: "v".to_owned(),
+                schema: "test".into(),
+                table: "reader_failure".into(),
+                org_table: "reader_failure".into(),
+                name: "v".into(),
+                org_name: "v".into(),
                 empty_org_name: false,
                 field_type: ResultFieldTypeMetadata {
                     code: FieldTypeCode::Blob,

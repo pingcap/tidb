@@ -14256,6 +14256,7 @@ dependencies = [
 name = "tidb-server-internal-column"
 version = "0.0.0"
 dependencies = [
+ "smol_str",
  "tidb-allocator-stats",
  "tidb-cgroup",
  "tidb-dev-unify",
