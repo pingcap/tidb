@@ -18,7 +18,6 @@ tidb-codec = { path = "../tidb-codec" }
 tidb-driver-error = { path = "../tidb-driver-error" }
 tidb-expression-aggregation = { path = "../tidb-expression-aggregation" }
 tidb-goruntime = { path = "../tidb-goruntime" }
-tidb-parser-types = { path = "../tidb-parser-types" }
 tidb-selection = { path = "../tidb-selection" }
 tidb-set = { path = "../tidb-set" }
 tidb-serialization = { path = "../tidb-serialization" }

@@ -16,7 +16,6 @@ tidb-dxf-metering = { path = "../tidb-dxf-metering" }
 tidb-objstore-recording = { path = "../tidb-objstore-recording" }
 serde.workspace = true
 serde_json.workspace = true
-tidb-config = { path = "../tidb-config" }
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tidb-config-deploymode = { path = "../tidb-config-deploymode" }
 tidb-keyspace = { path = "../tidb-keyspace" }
@@ -44,7 +43,6 @@ tidb-ingestor-ingestctrl = { path = "../tidb-ingestor-ingestctrl" }
 tidb-ingestor-engineapi = { path = "../tidb-ingestor-engineapi" }
 tidb-ingestor-globalsort = { path = "../tidb-ingestor-globalsort" }
 tidb-ingestor-simplesst = { path = "../tidb-ingestor-simplesst" }
-tidb-ingestor-errdef = { path = "../tidb-ingestor-errdef" }
 base64.workspace = true
 hex = "0.4"
 tidb-failpoint = { path = "../tidb-failpoint" }
@@ -60,7 +58,6 @@ tidb-model = { path = "../tidb-model" }
 tidb-lightning-log = { path = "../tidb-lightning-log" }
 tidb-parser = { path = "../tidb-parser" }
 tidb-ast = { path = "../tidb-ast" }
-tidb-sqlescape = { path = "../tidb-sqlescape" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-table = { path = "../tidb-table" }
 tidb-terror = { path = "../tidb-terror" }

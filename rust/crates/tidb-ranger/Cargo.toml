@@ -20,7 +20,6 @@ tidb-codec = { path = "../tidb-codec" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-expr = { path = "../tidb-expr" }
 tidb-goruntime = { path = "../tidb-goruntime" }
-tidb-hack = { path = "../tidb-hack" }
 tidb-parser = { path = "../tidb-parser" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
 tidb-model = { path = "../tidb-model" }

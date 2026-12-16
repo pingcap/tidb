@@ -21,12 +21,12 @@ tidb-errno = { path = "../tidb-errno" }
 tidb-terror = { path = "../tidb-terror" }
 tidb-rowcodec = { path = "../tidb-rowcodec" }
 chrono.workspace = true
-chrono-tz.workspace = true
 tidb-codec = { path = "../tidb-codec" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-kv = { path = "../tidb-kv" }
 
 [dev-dependencies]
+chrono-tz.workspace = true
 tidb-jemalloc = { path = "../tidb-jemalloc" }
 prost.workspace = true
 tidb-proto = { path = "../tidb-proto" }

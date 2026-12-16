@@ -20,7 +20,6 @@ tidb-cpuprofile = { path = "../tidb-cpuprofile" }
 tidb-go-strconv = { path = "../tidb-go-strconv" }
 tidb-intest = { path = "../tidb-intest" }
 tidb-copr-metrics = { path = "../tidb-copr-metrics" }
-tidb-datatype = { path = "../tidb-datatype" }
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tidb-context = { path = "../tidb-context" }
 tidb-errno = { path = "../tidb-errno" }
@@ -34,7 +33,6 @@ tidb-terror = { path = "../tidb-terror" }
 tidb-tiflash = { path = "../tidb-tiflash" }
 tidb-fastrand = { path = "../tidb-fastrand" }
 tidb-logutil = { path = "../tidb-logutil" }
-tidb-sqlkiller = { path = "../tidb-sqlkiller" }
 tidb-tiflashcompute = { path = "../tidb-tiflashcompute" }
 tidb-topsql-state = { path = "../tidb-topsql-state" }
 tidb-vardef = { path = "../tidb-vardef" }
@@ -45,7 +43,6 @@ tidb-pd-client = { path = "../tidb-pd-client" }
 tidb-placement = { path = "../tidb-placement" }
 tidb-proto = { path = "../tidb-proto" }
 futures.workspace = true
-tidb-hack = { path = "../tidb-hack" }
 tidb-exeerrors = { path = "../tidb-exeerrors" }
 tidb-memory = { path = "../tidb-memory" }
 tikv-client.workspace = true
@@ -59,21 +56,17 @@ tokio-stream = { workspace = true, features = ["net"] }
 tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-planner-init = { path = "../tidb-planner-init" }
-tidb-exprctx = { path = "../tidb-exprctx" }
 tidb-variable = { path = "../tidb-variable" }
 tidb-store-driver-txn = { path = "../tidb-store-driver-txn", features = ["test-util"] }
 tidb-topsql-stmtstats = { path = "../tidb-topsql-stmtstats" }
 tidb-charset = { path = "../tidb-charset" }
 tidb-infoschema = { path = "../tidb-infoschema" }
 tidb-sessionctx = { path = "../tidb-sessionctx", features = ["test-util"] }
-tidb-distsql = { path = "../tidb-distsql" }
 tidb-infoschema-perfschema = { path = "../tidb-infoschema-perfschema" }
 tidb-table = { path = "../tidb-table", features = ["test-util"] }
 chrono-tz.workspace = true
 tidb-ast = { path = "../tidb-ast" }
-tidb-codec = { path = "../tidb-codec" }
 tidb-datatype = { path = "../tidb-datatype" }
-tidb-expr = { path = "../tidb-expr" }
 tidb-model = { path = "../tidb-model" }
 tidb-executor = { path = "../tidb-executor", features = ["test-util"] }
 tidb-unistore = { path = "../tidb-unistore", features = ["test-util"] }

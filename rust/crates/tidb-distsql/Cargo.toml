@@ -18,7 +18,6 @@ tidb-charset = { path = "../tidb-charset" }
 tidb-copr = { path = "../tidb-copr" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
 tidb-ranger = { path = "../tidb-ranger" }
-tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tidb-tiflash = { path = "../tidb-tiflash" }
 tidb-trxevents = { path = "../tidb-trxevents" }
 tidb-execdetails = { path = "../tidb-execdetails" }
@@ -38,7 +37,6 @@ tidb-datatype = { path = "../tidb-datatype" }
 tidb-proto = { path = "../tidb-proto" }
 tidb-mysql = { path = "../tidb-mysql" }
 tikv-client.workspace = true
-tokio.workspace = true
 
 [[test]]
 name = "all"
@@ -48,6 +46,7 @@ path = "tests/all.rs"
 workspace = true
 
 [dev-dependencies]
+tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-jemalloc = { path = "../tidb-jemalloc" }

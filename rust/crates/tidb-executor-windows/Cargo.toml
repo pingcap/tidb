@@ -22,7 +22,6 @@ tidb-chunk = { path = "../tidb-chunk" }
 tidb-memory = { path = "../tidb-memory" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-expr = { path = "../tidb-expr" }
-tidb-planner = { path = "../tidb-planner" }
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc" }

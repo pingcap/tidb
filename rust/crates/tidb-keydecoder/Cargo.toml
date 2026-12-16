@@ -16,13 +16,13 @@ workspace = true
 
 [dependencies]
 tidb-tablecodec = { path = "../tidb-tablecodec" }
-tidb-model = { path = "../tidb-model" }
 tidb-infoschema = { path = "../tidb-infoschema" }
 tidb-table = { path = "../tidb-table" }
-tidb-codec = { path = "../tidb-codec" }
 serde = { workspace = true }
 
 [dev-dependencies]
+tidb-codec = { path = "../tidb-codec" }
+tidb-model = { path = "../tidb-model" }
 tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-planner-init = { path = "../tidb-planner-init" }
 tidb-ast = { path = "../tidb-ast" }

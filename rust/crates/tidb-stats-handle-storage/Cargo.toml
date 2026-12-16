@@ -15,7 +15,6 @@ tikv-client.workspace = true
 tidb-stats-util = { path = "../tidb-stats-util" }
 tidb-store-driver-txn = { path = "../tidb-store-driver-txn" }
 tidb-store-driver-error = { path = "../tidb-store-driver-error" }
-tidb-compress = { path = "../tidb-compress" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }
 tidb-worker-stack = { path = "../tidb-worker-stack" }
 serde_json = { workspace = true }
@@ -28,11 +27,9 @@ tidb-datatype = { path = "../tidb-datatype" }
 tidb-hack = { path = "../tidb-hack" }
 tidb-infoschema = { path = "../tidb-infoschema" }
 tidb-infoschema-issyncer = { path = "../tidb-infoschema-issyncer" }
-tidb-kv = { path = "../tidb-kv" }
 tidb-model = { path = "../tidb-model" }
 tidb-parser = { path = "../tidb-parser" }
 tidb-stats = { path = "../tidb-stats" }
-tidb-stats-handle-cache = { path = "../tidb-stats-handle-cache" }
 tidb-syssession = { path = "../tidb-syssession" }
 tidb-table = { path = "../tidb-table" }
 chrono.workspace = true

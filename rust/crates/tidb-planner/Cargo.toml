@@ -42,7 +42,6 @@ tidb-planner-core-base = { path = "../tidb-planner-core-base" }
 tidb-planner-util-domainmisc = { path = "../tidb-planner-util-domainmisc" }
 tidb-planner-property = { path = "../tidb-planner-property" }
 tidb-planner-core-access = { path = "../tidb-planner-core-access" }
-tidb-planner-core-constraint = { path = "../tidb-planner-core-constraint" }
 tidb-planner-core-cost = { path = "../tidb-planner-core-cost" }
 tidb-exeerrors = { path = "../tidb-exeerrors" }
 tidb-expression-aggregation = { path = "../tidb-expression-aggregation" }

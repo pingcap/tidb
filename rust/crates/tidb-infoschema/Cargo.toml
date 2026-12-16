@@ -13,7 +13,6 @@ description = "TiDB infoschema: the schema image (Go pkg/infoschema) (Rust rewri
 failpoints = ["tidb-failpoint/failpoints"]
 
 [dependencies]
-chrono = { workspace = true }
 tidb-metadef = { path = "../tidb-metadef" }
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tidb-parser = { path = "../tidb-parser" }
@@ -21,7 +20,6 @@ tidb-domainutil = { path = "../tidb-domainutil" }
 tidb-metrics = { path = "../tidb-metrics" }
 tidb-placement = { path = "../tidb-placement" }
 tidb-failpoint = { path = "../tidb-failpoint" }
-tidb-vardef = { path = "../tidb-vardef" }
 tidb-dbterror = { path = "../tidb-dbterror" }
 tidb-charset = { path = "../tidb-charset" }
 tidb-kv = { path = "../tidb-kv" }

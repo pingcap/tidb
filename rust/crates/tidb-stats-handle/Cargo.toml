@@ -19,25 +19,17 @@ tidb-stats-handle-initstats = { path = "../tidb-stats-handle-initstats" }
 tidb-stats-handle-util = { path = "../tidb-stats-handle-util" }
 tidb-stats-handle-types = { path = "../tidb-stats-handle-types" }
 tidb-stats-asyncload = { path = "../tidb-stats-asyncload" }
-tidb-store-driver-txn = { path = "../tidb-store-driver-txn" }
 tidb-datatype = { path = "../tidb-datatype" }
-tidb-table = { path = "../tidb-table" }
-tidb-config-configtypes = { path = "../tidb-config-configtypes" }
 tidb-memory = { path = "../tidb-memory" }
-tidb-infoschema-issyncer = { path = "../tidb-infoschema-issyncer" }
 tidb-stats-handle-cache = { path = "../tidb-stats-handle-cache" }
 tidb-stats-handle-storage = { path = "../tidb-stats-handle-storage" }
 tidb-stats-handle-syncload = { path = "../tidb-stats-handle-syncload" }
-tidb-syssession = { path = "../tidb-syssession" }
 tidb-vardef = { path = "../tidb-vardef" }
 tidb-infoschema = { path = "../tidb-infoschema" }
 tidb-hack = { path = "../tidb-hack" }
 tidb-model = { path = "../tidb-model" }
 tidb-sessionctx = { path = "../tidb-sessionctx" }
 tidb-stats = { path = "../tidb-stats" }
-tidb-stats-handle-metrics = { path = "../tidb-stats-handle-metrics" }
-serde_json = { workspace = true }
-tidb-config = { path = "../tidb-config" }
 
 [lints]
 workspace = true

@@ -15,7 +15,6 @@ tidb-exprstatic = { path = "../tidb-exprstatic" }
 tidb-exprctx = { path = "../tidb-exprctx" }
 tidb-charset = { path = "../tidb-charset" }
 tidb-infoschema-context = { path = "../tidb-infoschema-context" }
-tidb-expr = { path = "../tidb-expr" }
 tidb-context = { path = "../tidb-context" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-mysql = { path = "../tidb-mysql" }

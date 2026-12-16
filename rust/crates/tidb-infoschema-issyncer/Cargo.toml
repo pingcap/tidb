@@ -27,8 +27,6 @@ tidb-meta = { path = "../tidb-meta" }
 tidb-domainutil = { path = "../tidb-domainutil" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-model = { path = "../tidb-model" }
-tidb-syssession = { path = "../tidb-syssession" }
-serde_json = { workspace = true }
 tikv-client.workspace = true
 
 

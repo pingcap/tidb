@@ -11,11 +11,11 @@ description = "Go pkg/ingestor/globalsort: merge sort, range splitting and the e
 workspace = true
 
 [dependencies]
+tidb-dxf-operator = { path = "../tidb-dxf-operator" }
 hex = "0.4"
 serde.workspace = true
 tidb-config-configtypes = { path = "../tidb-config-configtypes" }
 tidb-dxf-execute = { path = "../tidb-dxf-execute" }
-tidb-dxf-operator = { path = "../tidb-dxf-operator" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-go-strconv = { path = "../tidb-go-strconv" }
 tidb-gocontext = { path = "../tidb-gocontext" }

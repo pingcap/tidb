@@ -30,7 +30,6 @@ tidb-config = { path = "../tidb-config" }
 tidb-vardef = { path = "../tidb-vardef" }
 # Go `logutil.BgLogger`/`DDLLogger` and `strconv.Quote` for the log lines.
 tidb-ddl-logutil = { path = "../tidb-ddl-logutil" }
-tidb-hack = { path = "../tidb-hack" }
 tidb-log = { path = "../tidb-log" }
 
 [dev-dependencies]

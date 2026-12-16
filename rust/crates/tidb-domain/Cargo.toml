@@ -29,7 +29,6 @@ tidb-memory = { path = "../tidb-memory" }
 tidb-printer = { path = "../tidb-printer" }
 tidb-redact = { path = "../tidb-redact" }
 tidb-tls = { path = "../tidb-tls" }
-tidb-traceevent = { path = "../tidb-traceevent" }
 tidb-pd-client = { path = "../tidb-pd-client" }
 tidb-kv = { path = "../tidb-kv" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
@@ -60,8 +59,6 @@ tidb-vardef = { path = "../tidb-vardef" }
 # session installs answers from the domain's sysvar cache over its registry.
 tidb-variable = { path = "../tidb-variable" }
 tidb-datatype = { path = "../tidb-datatype" }
-tidb-stmtsummary = { path = "../tidb-stmtsummary" }
-tidb-tikvutil = { path = "../tidb-tikvutil" }
 tidb-stats-handle-metrics = { path = "../tidb-stats-handle-metrics" }
 # `ru_stats.go` computes interval buckets from local midnight and documents
 # DST as load-bearing; chrono replaces Go's time.Time/time.Location.

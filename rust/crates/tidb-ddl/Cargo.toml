@@ -12,6 +12,7 @@ description = "Go pkg/ddl's worker side: the owner-stepped DDL job scheduler, th
 workspace = true
 
 [dependencies]
+tidb-dxf-operator = { path = "../tidb-dxf-operator" }
 tidb-ddl-util = { path = "../tidb-ddl-util" }
 tidb-ddl-ingest = { path = "../tidb-ddl-ingest" }
 tidb-ingestor-ingestctrl = { path = "../tidb-ingestor-ingestctrl" }
@@ -30,7 +31,6 @@ tidb-dxf-scheduler = { path = "../tidb-dxf-scheduler" }
 tidb-dxf-storage = { path = "../tidb-dxf-storage" }
 tidb-dxf-handle = { path = "../tidb-dxf-handle" }
 tidb-backoff = { path = "../tidb-backoff" }
-tidb-dxf-operator = { path = "../tidb-dxf-operator" }
 tidb-resourcemanager-pool-workerpool = { path = "../tidb-resourcemanager-pool-workerpool" }
 tidb-resourcemanager-util = { path = "../tidb-resourcemanager-util" }
 tidb-gocontext = { path = "../tidb-gocontext" }
@@ -76,7 +76,6 @@ tidb-go-strconv = { path = "../tidb-go-strconv" }
 tidb-sessionctx = { path = "../tidb-sessionctx" }
 tidb-infoschema = { path = "../tidb-infoschema" }
 tidb-infoschema-issyncer = { path = "../tidb-infoschema-issyncer" }
-tidb-syssession = { path = "../tidb-syssession" }
 tidb-infoschema-isvalidator = { path = "../tidb-infoschema-isvalidator" }
 tidb-metrics = { path = "../tidb-metrics" }
 tikv-client.workspace = true
@@ -123,7 +122,6 @@ tidb-proto = { path = "../tidb-proto" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
 tidb-placement = { path = "../tidb-placement" }
 chrono.workspace = true
-tonic.workspace = true
 tokio = { workspace = true }
 reqwest = { workspace = true, features = ["blocking"] }
 tidb-failpoint = { path = "../tidb-failpoint" }

@@ -12,7 +12,6 @@ workspace = true
 
 [dependencies]
 tidb-kv = { path = "../tidb-kv" }
-tidb-config = { path = "../tidb-config" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 prost.workspace = true
 tidb-log = { path = "../tidb-log" }

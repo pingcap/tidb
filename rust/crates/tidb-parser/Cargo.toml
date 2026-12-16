@@ -25,7 +25,6 @@ workspace = true
 tidb-parser-types = { path = "../tidb-parser-types" }
 tidb-terror = { path = "../tidb-terror" }
 tidb-parser-format = { path = "../tidb-parser-format" }
-tidb-parser-util = { path = "../tidb-parser-util" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-hack = { path = "../tidb-hack" }
 tidb-lexer = { path = "../tidb-lexer" }

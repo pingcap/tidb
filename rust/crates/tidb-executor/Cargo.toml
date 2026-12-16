@@ -49,9 +49,6 @@ tidb-executor-sortexec = { path = "../tidb-executor-sortexec" }
 tidb-executor-join = { path = "../tidb-executor-join" }
 tidb-executor-internal-exec = { path = "../tidb-executor-internal-exec" }
 tidb-executor-lockstats = { path = "../tidb-executor-lockstats" }
-tidb-planner-core-access = { path = "../tidb-planner-core-access" }
-tidb-planner-core-cost = { path = "../tidb-planner-core-cost" }
-tidb-planner-core-metrics = { path = "../tidb-planner-core-metrics" }
 tidb-exeerrors = { path = "../tidb-exeerrors" }
 tidb-printer = { path = "../tidb-printer" }
 tidb-stats-asyncload = { path = "../tidb-stats-asyncload" }
@@ -81,22 +78,9 @@ tidb-rowcodec = { path = "../tidb-rowcodec" }
 tidb-store-driver-txn = { path = "../tidb-store-driver-txn" }
 tidb-parser-types = { path = "../tidb-parser-types" }
 tidb-lightning-mydump = { path = "../tidb-lightning-mydump" }
-tidb-lightning-backend = { path = "../tidb-lightning-backend" }
-tidb-lightning-backend-encode = { path = "../tidb-lightning-backend-encode" }
-tidb-lightning-backend-kv = { path = "../tidb-lightning-backend-kv" }
-tidb-lightning-common = { path = "../tidb-lightning-common" }
-tidb-lightning-verification = { path = "../tidb-lightning-verification" }
-tidb-ingestor-ingestctrl = { path = "../tidb-ingestor-ingestctrl" }
-tidb-ingestor-simplesst = { path = "../tidb-ingestor-simplesst" }
-tidb-dumpformat-parquetfile = { path = "../tidb-dumpformat-parquetfile" }
-tidb-dxf-execute = { path = "../tidb-dxf-execute" }
 tidb-dxf-handle = { path = "../tidb-dxf-handle" }
-tidb-dxf-scheduler = { path = "../tidb-dxf-scheduler" }
 tidb-dxf-storage = { path = "../tidb-dxf-storage" }
-tidb-go-rand = { path = "../tidb-go-rand" }
-tidb-cdcutil = { path = "../tidb-cdcutil" }
 tidb-go-url = { path = "../tidb-go-url" }
-tidb-config-deploymode = { path = "../tidb-config-deploymode" }
 tidb-config-configtypes = { path = "../tidb-config-configtypes" }
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tidb-domain-affinity = { path = "../tidb-domain-affinity" }
@@ -115,7 +99,6 @@ tidb-planner-costusage = { path = "../tidb-planner-costusage" }
 tidb-planner-indexadvisor = { path = "../tidb-planner-indexadvisor" }
 tidb-context = { path = "../tidb-context" }
 tidb-dbterror = { path = "../tidb-dbterror" }
-tidb-disk = { path = "../tidb-disk" }
 tidb-execdetails = { path = "../tidb-execdetails" }
 tidb-filter = { path = "../tidb-filter" }
 tidb-format = { path = "../tidb-format" }
@@ -127,12 +110,9 @@ tidb-password-validation = { path = "../tidb-password-validation" }
 tidb-plancodec = { path = "../tidb-plancodec" }
 tidb-ppcpuusage = { path = "../tidb-ppcpuusage" }
 tidb-redact = { path = "../tidb-redact" }
-tidb-selection = { path = "../tidb-selection" }
 tidb-sem-compat = { path = "../tidb-sem-compat" }
 tidb-sem-v2 = { path = "../tidb-sem-v2" }
-tidb-serialization = { path = "../tidb-serialization" }
 tidb-servermemorylimit = { path = "../tidb-servermemorylimit" }
-tidb-set = { path = "../tidb-set" }
 tidb-spill-storage = { path = "../tidb-spill-storage" }
 tidb-sqlkiller = { path = "../tidb-sqlkiller" }
 tidb-stringutil = { path = "../tidb-stringutil" }
@@ -141,7 +121,6 @@ tidb-tls = { path = "../tidb-tls" }
 tidb-topsql-stmtstats = { path = "../tidb-topsql-stmtstats" }
 tidb-topsql-state = { path = "../tidb-topsql-state" }
 tidb-topsql = { path = "../tidb-topsql" }
-tidb-traceevent = { path = "../tidb-traceevent" }
 tidb-tracing = { path = "../tidb-tracing" }
 tidb-ranger = { path = "../tidb-ranger" }
 tidb-fixcontrol = { path = "../tidb-fixcontrol" }
@@ -151,7 +130,6 @@ tidb-stats-handle-util = { path = "../tidb-stats-handle-util" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-stats-handle-types = { path = "../tidb-stats-handle-types" }
-tidb-kvcache = { path = "../tidb-kvcache" }
 tidb-infoschema-issyncer = { path = "../tidb-infoschema-issyncer" }
 tidb-stats-handle-storage = { path = "../tidb-stats-handle-storage" }
 tidb-stats-handle-syncload = { path = "../tidb-stats-handle-syncload" }
@@ -173,7 +151,6 @@ tidb-driver-error = { path = "../tidb-driver-error" }
 tidb-infoschema = { path = "../tidb-infoschema" }
 tidb-infoschema-context = { path = "../tidb-infoschema-context" }
 tidb-stats-handle = { path = "../tidb-stats-handle" }
-tidb-stats-handle-cache = { path = "../tidb-stats-handle-cache" }
 tidb-ddl-build = { path = "../tidb-ddl-build" }
 tidb-ddl-session = { path = "../tidb-ddl-session" }
 tidb-ddl-jobsubmit = { path = "../tidb-ddl-jobsubmit" }
@@ -198,16 +175,13 @@ signal-hook = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
-crc32fast = { workspace = true }
 flate2 = { workspace = true }
 zstd.workspace = true
 snap.workspace = true
-hashbrown = { workspace = true }
 prost = { workspace = true }
 smallvec = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-serde_yaml = { workspace = true }
 tikv-client = { workspace = true }
 tidb-hack = { path = "../tidb-hack" }
 tidb-go-strconv = { path = "../tidb-go-strconv" }

@@ -17,7 +17,6 @@ prost.workspace = true
 flate2 = "1"
 nix = { version = "0.26", default-features = false, features = ["pthread"] }
 tidb-proto = { path = "../tidb-proto" }
-tidb-log = { path = "../tidb-log" }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-metrics = { path = "../tidb-metrics" }
 

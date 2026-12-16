@@ -534,7 +534,7 @@ chrono = "0.4"
 chrono-tz = "0.10"
 # MySQL compressed protocol uses the same two standardized wire codecs as
 # TiDB's Go packetio owner. Keep codec choice separate from packet framing.
-flate2 = "1"
+flate2 = { version = "1", features = ["zlib-rs"] }
 zstd = "0.13"
 crc32fast = "1"
 num-traits = "0.2"
