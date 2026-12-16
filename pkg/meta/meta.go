@@ -2056,48 +2056,56 @@ type HLastJobIterator struct {
 	tableNames  set.StringSet
 }
 
-var jobExtractFields = []string{"schema_name", "table_name"}
+var jobExtractFields = []string{"type", "schema_name", "table_name"}
 
-// ExtractSchemaAndTableNameFromJob extract schema_name and table_name from encoded Job structure
-// Note, here we strongly rely on the order of fields in marshalled string, just like checkSubstringsInOrder
-// Exported for test
+// ExtractSchemaAndTableNameFromJob extracts the stored names from an encoded job for tests.
 func ExtractSchemaAndTableNameFromJob(data []byte) (schemaName, tableName string, err error) {
+	schemaName, tableName, _, err = extractJobFilterFields(data)
+	return
+}
+
+func extractJobFilterFields(data []byte) (schemaName, tableName string, isRename bool, err error) {
 	m, err := partialjson.ExtractTopLevelMembers(data, jobExtractFields)
+	if err != nil {
+		return "", "", false, errors.Trace(err)
+	}
+	if typ := m["type"]; len(typ) == 1 {
+		isRename = typ[0] == json.Number(strconv.Itoa(int(model.ActionRenameTable)))
+	}
 
 	schemaNameToken, ok := m["schema_name"]
 	if !ok || len(schemaNameToken) != 1 {
-		return "", "", errors.New("name field not found in JSON")
+		return "", "", false, errors.New("name field not found in JSON")
 	}
 	schemaName, ok = schemaNameToken[0].(string)
 	if !ok {
-		return "", "", errors.Errorf("unexpected name field in JSON, %v", schemaNameToken)
+		return "", "", false, errors.Errorf("unexpected name field in JSON, %v", schemaNameToken)
 	}
 
 	tableNameToken, ok := m["table_name"]
 	if !ok || len(tableNameToken) != 1 {
-		return "", "", errors.New("name field not found in JSON")
+		return "", "", false, errors.New("name field not found in JSON")
 	}
 	tableName, ok = tableNameToken[0].(string)
 	if !ok {
-		return "", "", errors.Errorf("unexpected name field in JSON, %v", tableNameToken)
+		return "", "", false, errors.Errorf("unexpected name field in JSON, %v", tableNameToken)
 	}
 	return
 }
 
-// IsJobMatch examines whether given job's table/schema name matches.
+// IsJobMatch checks whether a history job can match the DDL_JOBS name predicates.
 func IsJobMatch(job []byte, schemaNames, tableNames set.StringSet) (match bool, err error) {
 	if schemaNames.Count() == 0 && tableNames.Count() == 0 {
 		return true, nil
 	}
-	schemaName, tableName, err := ExtractSchemaAndTableNameFromJob(job)
+	schemaName, tableName, isRename, err := extractJobFilterFields(job)
 	if err != nil {
 		return
 	}
-	if (schemaNames.Count() == 0 || schemaNames.Exist(schemaName)) &&
-		(tableNames.Count() == 0 || tableNames.Exist(tableName)) {
-		match = true
-	}
-	return
+	// Rename jobs store the old table name. Let Selection check the name
+	// displayed by DDL_JOBS instead of discarding the job here.
+	return (schemaNames.Count() == 0 || schemaNames.Exist(schemaName)) &&
+		(isRename || tableNames.Count() == 0 || tableNames.Exist(tableName)), nil
 }
 
 // GetLastJobs gets last several jobs.

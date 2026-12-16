@@ -894,6 +894,11 @@ func TestInfoSchemaDDLJobs(t *testing.T) {
 		"create table|public|t1|synced",
 	))
 
+	tk.MustExec("alter table test2.t1 rename to test2.t2")
+	const renameJobs = "select table_name from information_schema.ddl_jobs where db_name = 'test2' and job_type = 'rename table'"
+	tk.MustQuery(renameJobs + " and table_name = 't2'").Check(testkit.Rows("t2"))
+	tk.MustQuery(renameJobs + " and table_name = 't1'").Check(testkit.Rows())
+
 	// Test explain output, since the output may change in future.
 	tk.MustQuery(`EXPLAIN FORMAT='brief' SELECT * FROM information_schema.ddl_jobs where db_name = "test2" limit 10;`).Check(testkit.Rows(
 		`Limit 10.00 root  offset:0, count:10`,
