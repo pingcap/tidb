@@ -734,6 +734,9 @@ const (
 	// TiDBEnableVectorizedExpression is used to control whether to enable the vectorized expression evaluation.
 	TiDBEnableVectorizedExpression = "tidb_enable_vectorized_expression"
 
+	// TiDBEnableOnDuplicateExpressionReuse enables reusing common expressions in ON DUPLICATE KEY UPDATE assignments.
+	TiDBEnableOnDuplicateExpressionReuse = "tidb_enable_on_duplicate_expression_reuse"
+
 	// TiDBEnableTiKVShortCircuitExpression controls whether to enable short-circuit expression evaluation in TiKV.
 	TiDBEnableTiKVShortCircuitExpression = "tidb_enable_tikv_short_circuit_expression"
 
@@ -790,6 +793,10 @@ const (
 	// TiDBStorageClassTransitionHistorySize limits the number of ended
 	// storage-class transitions retained in the system history table.
 	TiDBStorageClassTransitionHistorySize = "tidb_storage_class_transition_history_size"
+
+	// TiDBStorageClassIntervalRecalcPeriod is how often the DDL owner re-evaluates
+	// storage class 'less_than' interval selectors. 0 disables the recalculation.
+	TiDBStorageClassIntervalRecalcPeriod = "tidb_storage_class_interval_recalc_period"
 
 	// TiDBStmtSummaryMaxStmtCount indicates the max number of statements kept in memory.
 	TiDBStmtSummaryMaxStmtCount = "tidb_stmt_summary_max_stmt_count"
@@ -1093,8 +1100,9 @@ const (
 	// ranges would exceed the limit, it chooses less accurate ranges such as full range. 0 indicates that there is no memory
 	// limit for ranges.
 	TiDBOptRangeMaxSize = "tidb_opt_range_max_size"
-	// TiDBOptRangeMaxCount is the range-count threshold above which skyline pruning does not prefer an access path
-	// for having more equality/IN predicates. It does not limit range construction. 0 disables the threshold.
+	// TiDBOptRangeMaxCount is the range-count threshold above which skyline pruning stops preferring an access path
+	// solely for having more equality/IN predicates, and full-key unique index lookups may consider shorter prefix-scan
+	// alternatives. It does not limit range construction. 0 disables the threshold.
 	TiDBOptRangeMaxCount = "tidb_opt_range_max_count"
 
 	// TiDBOptAdvancedJoinHint indicates whether the join method hint is compatible with join order hint.
@@ -1716,6 +1724,7 @@ const (
 	DefTiDBEnableStrictNotNullCheck         = true
 	DefEnableStrictDoubleTypeCheck          = true
 	DefEnableVectorizedExpression           = true
+	DefTiDBEnableOnDuplicateExpressionReuse = false
 	DefTiDBEnableTiKVShortCircuitExpression = false
 	DefTiDBOptJoinReorderThreshold          = 0
 	DefTiDBOptEnableAdvancedJoinReorder     = true
@@ -1782,6 +1791,7 @@ const (
 	DefTiDBStmtSummaryRefreshInterval                 = 1800
 	DefTiDBStmtSummaryHistorySize                     = 24
 	DefTiDBStorageClassTransitionHistorySize          = 1000
+	DefTiDBStorageClassIntervalRecalcPeriod           = 24 * time.Hour
 	DefTiDBStmtSummaryMaxStmtCount                    = 3000
 	DefTiDBStmtSummaryMaxSQLLength                    = 32768
 	DefTiDBStmtSummaryPersistEvicted                  = false
@@ -1892,7 +1902,7 @@ const (
 	DefTiDBOptAdvancedJoinHint                = true
 	DefTiDBAnalyzePartitionConcurrency        = 2
 	DefTiDBOptRangeMaxSize                    = 64 * int64(size.MB) // 64 MB
-	// DefTiDBOptRangeMaxCount is the default range-count threshold for equality/IN preference in skyline pruning.
+	// DefTiDBOptRangeMaxCount is the default range-count threshold for equality/IN access path selection.
 	DefTiDBOptRangeMaxCount             int64 = 1000
 	DefTiDBCostModelVer                       = 2
 	DefTiDBServerMemoryLimitSessMinSize       = 128 << 20
@@ -2189,6 +2199,15 @@ var (
 
 	EnableConnectionEventLog = atomic.NewBool(DefTiDBEnableConnectionEventLog)
 )
+
+// StorageClassIntervalRecalcPeriod is the value of
+// tidb_storage_class_interval_recalc_period as a time.Duration.
+var StorageClassIntervalRecalcPeriod = atomic.NewInt64(int64(DefTiDBStorageClassIntervalRecalcPeriod))
+
+// SysVarCacheLoaded reports whether this node has loaded the global system
+// variable cache once. Before that, atomics kept by SetGlobal hooks hold their
+// defaults instead of the values saved for the cluster.
+var SysVarCacheLoaded = atomic.NewBool(false)
 
 func serverMemoryLimitDefaultValue() string {
 	total, err := memory.MemTotal()

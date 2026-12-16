@@ -325,11 +325,6 @@ func (e *executor) CreateSchemaWithInfo(
 	dbInfo *model.DBInfo,
 	onExist OnExist,
 ) error {
-	if dbInfo.ReadOnly {
-		if err := checkSchemaReadOnlyCompatibility(e.ctx); err != nil {
-			return err
-		}
-	}
 	is := e.infoCache.GetLatest()
 	_, ok := is.SchemaByName(dbInfo.Name)
 	if ok {
@@ -341,6 +336,12 @@ func (e *executor) CreateSchemaWithInfo(
 			return nil
 		case OnExistError, OnExistReplace:
 			// FIXME: can we implement MariaDB's CREATE OR REPLACE SCHEMA?
+			return err
+		}
+	}
+
+	if dbInfo.ReadOnly {
+		if err := checkSchemaReadOnlyCompatibility(e.ctx); err != nil {
 			return err
 		}
 	}
@@ -1178,6 +1179,15 @@ func (e *executor) CreateTable(ctx sessionctx.Context, s *ast.CreateTableStmt) (
 	if err = checkStorageClassAdmission(tbInfo.EngineAttribute, tbInfo); err != nil {
 		return err
 	}
+	// CREATE TABLE ... LIKE copies a rule that was validated when it was set.
+	if s.ReferTable == nil {
+		if err = checkStorageClassLessThanPartitionKey(tbInfo.EngineAttribute, tbInfo); err != nil {
+			return err
+		}
+		if err = checkStorageClassIntervalCompatibility(e.ctx, tbInfo.EngineAttribute); err != nil {
+			return err
+		}
+	}
 
 	// Process region split policies from CREATE TABLE
 	if len(s.SplitIndex) > 0 {
@@ -1569,6 +1579,12 @@ func preSplitAndScatterTable(ctx sessionctx.Context, store kv.Storage, tbInfo *m
 }
 
 func (e *executor) FlashbackCluster(ctx sessionctx.Context, flashbackTS uint64) error {
+	if kerneltype.IsNextGen() {
+		return variable.ErrNotSupportedInNextGen.GenWithStackByArgs(
+			"FLASHBACK CLUSTER",
+		)
+	}
+
 	logutil.DDLLogger().Info("get flashback cluster job", zap.Stringer("flashbackTS", oracle.GetTimeFromTS(flashbackTS)))
 	nowTS, err := ctx.GetStore().GetOracle().GetTimestamp(e.ctx, &oracle.Option{})
 	if err != nil {
@@ -2328,13 +2344,13 @@ func (e *executor) alterTable(ctx context.Context, sctx sessionctx.Context, stmt
 			switch spec.Constraint.Tp {
 			case ast.ConstraintKey, ast.ConstraintIndex:
 				err = e.createIndex(sctx, ident, ast.IndexKeyTypeNone, ast.NewCIStr(constr.Name),
-					spec.Constraint.Keys, constr.Option, constr.IfNotExists)
+					spec.Constraint.Keys, nil, constr.Option, constr.IfNotExists)
 			case ast.ConstraintUniq, ast.ConstraintUniqIndex, ast.ConstraintUniqKey:
 				err = e.createIndex(sctx, ident, ast.IndexKeyTypeUnique, ast.NewCIStr(constr.Name),
-					spec.Constraint.Keys, constr.Option, false) // IfNotExists should be not applied
+					spec.Constraint.Keys, nil, constr.Option, false) // IfNotExists should be not applied
 			case ast.ConstraintFulltext:
 				err = e.createIndex(sctx, ident, ast.IndexKeyTypeFulltext, ast.NewCIStr(constr.Name),
-					spec.Constraint.Keys, constr.Option, constr.IfNotExists)
+					spec.Constraint.Keys, constr.FullTextIndexPartSpecifications, constr.Option, constr.IfNotExists)
 			case ast.ConstraintForeignKey:
 				// NOTE: we do not handle `symbol` and `index_name` well in the parser and we do not check ForeignKey already exists,
 				// so we just also ignore the `if not exists` check.
@@ -2348,7 +2364,8 @@ func (e *executor) alterTable(ctx context.Context, sctx sessionctx.Context, stmt
 					err = e.CreateCheckConstraint(sctx, ident, ast.NewCIStr(constr.Name), spec.Constraint)
 				}
 			case ast.ConstraintColumnar:
-				err = e.createColumnarIndex(sctx, ident, ast.NewCIStr(constr.Name), spec.Constraint.Keys, constr.Option, constr.IfNotExists)
+				err = e.createColumnarIndex(sctx, ident, ast.NewCIStr(constr.Name), spec.Constraint.Keys,
+					constr.FullTextIndexPartSpecifications, constr.Option, constr.IfNotExists)
 			default:
 				// Nothing to do now.
 			}
@@ -2620,6 +2637,7 @@ func (e *executor) multiSchemaChange(ctx sessionctx.Context, ti ast.Ident, info 
 	}
 	job.AddSystemVars(vardef.TiDBEnableDDLAnalyze, getEnableDDLAnalyze(ctx))
 	job.AddSystemVars(vardef.TiDBAnalyzeVersion, getAnalyzeVersion(ctx))
+	job.AddSystemVars(vardef.TiDBDistSQLScanConcurrency, strconv.Itoa(ctx.GetSessionVars().DistSQLScanConcurrency()))
 	err = checkMultiSchemaInfo(info, t, e.infoCache.GetLatest(), ctx, schema.Name)
 	if err != nil {
 		return errors.Trace(err)
@@ -3040,6 +3058,9 @@ func (e *executor) AlterTablePartitioning(ctx sessionctx.Context, ident ast.Iden
 	newPartInfo := newMeta.Partition
 	if err = rewritePartitionQueryString(ctx, spec.Partition, newMeta); err != nil {
 		return errors.Trace(err)
+	}
+	if err = checkStorageClassRulesForNewPartitionKey(e.ctx, t.Meta(), newMeta); err != nil {
+		return err
 	}
 
 	if err = handlePartitionPlacement(ctx, newPartInfo); err != nil {
@@ -3562,12 +3583,15 @@ func (e *executor) DropTablePartition(ctx sessionctx.Context, ident ast.Ident, s
 }
 
 func checkFieldTypeCompatible(ft *types.FieldType, other *types.FieldType) bool {
-	// int(1) could match the type with int(8)
+	// Integer display widths may differ. A BIT length must match for either
+	// validation mode, even when both lengths fit in the same number of bytes.
+	lengthCompatible := ft.GetFlen() == other.GetFlen() ||
+		(ft.GetType() != mysql.TypeBit && ft.StorageLength() != types.VarStorageLen)
 	partialEqual := ft.GetType() == other.GetType() &&
 		ft.GetDecimal() == other.GetDecimal() &&
 		ft.GetCharset() == other.GetCharset() &&
 		ft.GetCollate() == other.GetCollate() &&
-		(ft.GetFlen() == other.GetFlen() || ft.StorageLength() != types.VarStorageLen) &&
+		lengthCompatible &&
 		mysql.HasUnsignedFlag(ft.GetFlag()) == mysql.HasUnsignedFlag(other.GetFlag()) &&
 		mysql.HasAutoIncrementFlag(ft.GetFlag()) == mysql.HasAutoIncrementFlag(other.GetFlag()) &&
 		mysql.HasNotNullFlag(ft.GetFlag()) == mysql.HasNotNullFlag(other.GetFlag()) &&
@@ -4023,6 +4047,7 @@ func (e *executor) ChangeColumn(ctx context.Context, sctx sessionctx.Context, id
 
 	jobW.AddSystemVars(vardef.TiDBEnableDDLAnalyze, getEnableDDLAnalyze(sctx))
 	jobW.AddSystemVars(vardef.TiDBAnalyzeVersion, getAnalyzeVersion(sctx))
+	jobW.AddSystemVars(vardef.TiDBDistSQLScanConcurrency, strconv.Itoa(sctx.GetSessionVars().DistSQLScanConcurrency()))
 
 	failpoint.InjectCall("beforeSubmitModifyColumnJob")
 	err = e.DoDDLJobWrapper(sctx, jobW)
@@ -4167,6 +4192,7 @@ func (e *executor) ModifyColumn(ctx context.Context, sctx sessionctx.Context, id
 
 	jobW.AddSystemVars(vardef.TiDBEnableDDLAnalyze, getEnableDDLAnalyze(sctx))
 	jobW.AddSystemVars(vardef.TiDBAnalyzeVersion, getAnalyzeVersion(sctx))
+	jobW.AddSystemVars(vardef.TiDBDistSQLScanConcurrency, strconv.Itoa(sctx.GetSessionVars().DistSQLScanConcurrency()))
 
 	failpoint.InjectCall("beforeSubmitModifyColumnJob")
 	err = e.DoDDLJobWrapper(sctx, jobW)
@@ -4341,6 +4367,21 @@ func (e *executor) AlterTableCharsetAndCollate(ctx sessionctx.Context, ident ast
 	if doNothing {
 		return nil
 	}
+	// Combined ALTER reaches its actual column states in the owner's batch.
+	if needsOverwriteCols && ctx.GetSessionVars().StmtCtx.MultiSchemaInfo == nil {
+		for _, col := range tb.Meta().Columns {
+			if !isColumnAffectedByCharsetConversion(col, toCharset, toCollate) {
+				continue
+			}
+			_, masked, err := is.MaskingPolicyByTableColumn(e.ctx, tb.Meta().ID, col.ID)
+			if err != nil {
+				return errors.Trace(err)
+			}
+			if masked {
+				return dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("masked column charset/collation change is forbidden")
+			}
+		}
+	}
 
 	job := &model.Job{
 		Version:        model.GetJobVerInUse(),
@@ -4359,6 +4400,7 @@ func (e *executor) AlterTableCharsetAndCollate(ctx sessionctx.Context, ident ast
 		ToCollate:          toCollate,
 		NeedsOverwriteCols: needsOverwriteCols,
 	}
+	failpoint.InjectCall("beforeSubmitModifyTableCharsetAndCollateJob")
 	err = e.doDDLJob2(ctx, job, args)
 	return errors.Trace(err)
 }
@@ -5864,7 +5906,9 @@ func checkTableTypeForColumnarIndex(tblInfo *model.TableInfo) error {
 }
 
 func (e *executor) createColumnarIndex(ctx sessionctx.Context, ti ast.Ident, indexName ast.CIStr,
-	indexPartSpecifications []*ast.IndexPartSpecification, indexOption *ast.IndexOption, ifNotExists bool) error {
+	indexPartSpecifications []*ast.IndexPartSpecification,
+	fullTextIndexPartSpecifications []*ast.FullTextIndexPartSpecification,
+	indexOption *ast.IndexOption, ifNotExists bool) error {
 	schema, t, err := e.getSchemaAndTableByIdent(ti)
 	if err != nil {
 		return errors.Trace(err)
@@ -5886,12 +5930,6 @@ func (e *executor) createColumnarIndex(ctx sessionctx.Context, ti ast.Ident, ind
 	default:
 		return dbterror.ErrUnsupportedIndexType.GenWithStackByArgs(indexOption.Tp)
 	}
-	if columnarIndexType == model.ColumnarIndexTypeFulltext {
-		if err := checkFullTextSupportedInStarter(); err != nil {
-			return errors.Trace(err)
-		}
-	}
-
 	if err := checkTableTypeForColumnarIndex(tblInfo); err != nil {
 		return errors.Trace(err)
 	}
@@ -5903,6 +5941,10 @@ func (e *executor) createColumnarIndex(ctx sessionctx.Context, ti ast.Ident, ind
 	indexName, _, err = checkIndexNameAndColumns(metaBuildCtx, t, indexName, indexPartSpecifications, columnarIndexType, ifNotExists)
 	if err != nil {
 		return errors.Trace(err)
+	}
+	if indexName.L == "" {
+		// IF NOT EXISTS found the index, so there is nothing to add.
+		return nil
 	}
 
 	// Do some checks here to fast fail the DDL job.
@@ -5917,7 +5959,7 @@ func (e *executor) createColumnarIndex(ctx sessionctx.Context, ti ast.Ident, ind
 			return errors.Trace(err)
 		}
 	case model.ColumnarIndexTypeFulltext:
-		if _, err = buildFullTextInfoWithCheck(indexPartSpecifications, indexOption, tblInfo); err != nil {
+		if _, err = buildFullTextInfoWithCheck(fullTextIndexPartSpecifications, indexPartSpecifications, indexOption, tblInfo); err != nil {
 			return errors.Trace(err)
 		}
 	}
@@ -5941,20 +5983,29 @@ func (e *executor) createColumnarIndex(ctx sessionctx.Context, ti ast.Ident, ind
 
 	job := buildAddIndexJobWithoutTypeAndArgs(ctx, schema, t)
 	job.Version = model.GetJobVerInUse()
+	// JobVersion1 args can carry only one index part and no column-level parsers
+	// (see model.IndexArg.getArgsV1), which would silently truncate a multi-column
+	// or column-level-parser FULLTEXT job. FULLTEXT requires Starter/NextGen, where
+	// the job version is always JobVersion2, so this is not reachable today; reject
+	// such statements if FULLTEXT is ever enabled in classic mode.
 	job.Type = model.ActionAddColumnarIndex
 	// indexPartSpecifications[0].Expr can not be unmarshaled, so we set it to nil.
 	indexPartSpecifications[0].Expr = nil
+	if columnarIndexType == model.ColumnarIndexTypeFulltext {
+		indexOption.FillLegacyFullTextParserName()
+	}
 
 	// TODO: support CDCWriteSource
 
 	args := &model.ModifyIndexArgs{
 		IndexArgs: []*model.IndexArg{{
-			IndexName:               indexName,
-			IndexPartSpecifications: indexPartSpecifications,
-			IndexOption:             indexOption,
-			FuncExpr:                funcExpr,
-			IsColumnar:              true,
-			ColumnarIndexType:       columnarIndexType,
+			IndexName:                       indexName,
+			IndexPartSpecifications:         indexPartSpecifications,
+			FullTextIndexPartSpecifications: fullTextIndexPartSpecifications,
+			IndexOption:                     indexOption,
+			FuncExpr:                        funcExpr,
+			IsColumnar:                      true,
+			ColumnarIndexType:               columnarIndexType,
 		}},
 		OpType: model.OpAddIndex,
 	}
@@ -5988,7 +6039,7 @@ func buildAddIndexJobWithoutTypeAndArgs(ctx sessionctx.Context, schema *model.DB
 func (e *executor) CreateIndex(ctx sessionctx.Context, stmt *ast.CreateIndexStmt) error {
 	ident := ast.Ident{Schema: stmt.Table.Schema, Name: stmt.Table.Name}
 	return e.createIndex(ctx, ident, stmt.KeyType, ast.NewCIStr(stmt.IndexName),
-		stmt.IndexPartSpecifications, stmt.IndexOption, stmt.IfNotExists)
+		stmt.IndexPartSpecifications, stmt.FullTextIndexPartSpecifications, stmt.IndexOption, stmt.IfNotExists)
 }
 
 // addHypoIndexIntoCtx adds this index as a hypo-index into this ctx.
@@ -6017,14 +6068,16 @@ func (*executor) addHypoIndexIntoCtx(ctx sessionctx.Context, schemaName, tableNa
 }
 
 func (e *executor) createIndex(ctx sessionctx.Context, ti ast.Ident, keyType ast.IndexKeyType, indexName ast.CIStr,
-	indexPartSpecifications []*ast.IndexPartSpecification, indexOption *ast.IndexOption, ifNotExists bool) error {
+	indexPartSpecifications []*ast.IndexPartSpecification,
+	fullTextIndexPartSpecifications []*ast.FullTextIndexPartSpecification,
+	indexOption *ast.IndexOption, ifNotExists bool) error {
 	// not support Spatial index
 	tikvFullText := false
 	switch keyType {
 	case ast.IndexKeyTypeSpatial:
 		return dbterror.ErrUnsupportedIndexType.GenWithStack("SPATIAL index is not supported")
 	case ast.IndexKeyTypeColumnar:
-		return e.createColumnarIndex(ctx, ti, indexName, indexPartSpecifications, indexOption, ifNotExists)
+		return e.createColumnarIndex(ctx, ti, indexName, indexPartSpecifications, fullTextIndexPartSpecifications, indexOption, ifNotExists)
 	case ast.IndexKeyTypeFulltext:
 		// On the classic kernel a FULLTEXT index is an ordinary KV index whose
 		// entries are analyzed terms; it continues down this path with the
@@ -6037,6 +6090,9 @@ func (e *executor) createIndex(ctx sessionctx.Context, ti ast.Ident, keyType ast
 			return errors.Trace(err)
 		}
 		if err := checkTiKVFullTextClusterSupport(); err != nil {
+			return errors.Trace(err)
+		}
+		if err := checkTiKVFullTextColumnParsers(fullTextIndexPartSpecifications); err != nil {
 			return errors.Trace(err)
 		}
 		var err error
@@ -6123,7 +6179,7 @@ func (e *executor) createIndex(ctx sessionctx.Context, ti ast.Ident, keyType ast
 			}
 		}
 		indexInfo, err := BuildIndexInfo(metaBuildCtx, hypoTblInfo, indexName, false, unique, model.ColumnarIndexTypeNA,
-			indexPartSpecifications, indexOption, model.StatePublic)
+			indexPartSpecifications, nil, indexOption, model.StatePublic)
 		if err != nil {
 			return err
 		}
@@ -6145,6 +6201,7 @@ func (e *executor) createIndex(ctx sessionctx.Context, ti ast.Ident, keyType ast
 	job.CDCWriteSource = ctx.GetSessionVars().CDCWriteSource
 	job.AddSystemVars(vardef.TiDBEnableDDLAnalyze, getEnableDDLAnalyze(ctx))
 	job.AddSystemVars(vardef.TiDBAnalyzeVersion, getAnalyzeVersion(ctx))
+	job.AddSystemVars(vardef.TiDBDistSQLScanConcurrency, strconv.Itoa(ctx.GetSessionVars().DistSQLScanConcurrency()))
 
 	err = initJobReorgMetaFromVariables(e.ctx, job, t, ctx)
 	if err != nil {
@@ -6395,7 +6452,7 @@ func (e *executor) CreateForeignKey(ctx sessionctx.Context, ti ast.Ident, fkName
 			})
 		}
 		indexOption := &ast.IndexOption{}
-		err = e.createIndex(ctx, ti, ast.IndexKeyTypeNone, fkInfo.Name, indexPartSpecifications, indexOption, false)
+		err = e.createIndex(ctx, ti, ast.IndexKeyTypeNone, fkInfo.Name, indexPartSpecifications, nil, indexOption, false)
 		if err != nil {
 			return err
 		}
@@ -7037,6 +7094,9 @@ func (e *executor) RepairTable(ctx sessionctx.Context, createStmt *ast.CreateTab
 	}
 	newTableInfo.AutoIncID = oldTableInfo.AutoIncID
 	// If any old columnInfo has lost, that means the old column ID lost too, repair failed.
+	// FULLTEXT field references are recorded by the freshly built column IDs, so
+	// remap them together with the columns.
+	columnIDMap := make(map[int64]int64, len(newTableInfo.Columns))
 	for i, newOne := range newTableInfo.Columns {
 		old := oldTableInfo.FindPublicColumnByName(newOne.Name.L)
 		if old == nil {
@@ -7048,7 +7108,19 @@ func (e *executor) RepairTable(ctx sessionctx.Context, createStmt *ast.CreateTab
 		if newOne.GetFlen() != old.GetFlen() {
 			logutil.DDLLogger().Warn("admin repair table : Column " + newOne.Name.L + " flen is not equal to the old one")
 		}
+		columnIDMap[newOne.ID] = old.ID
 		newTableInfo.Columns[i].ID = old.ID
+	}
+	for _, idx := range newTableInfo.Indices {
+		if idx.FullTextInfo == nil {
+			continue
+		}
+		for i := range idx.FullTextInfo.IndexFields {
+			field := &idx.FullTextInfo.IndexFields[i]
+			if oldID, ok := columnIDMap[field.ColumnID]; ok {
+				field.ColumnID = oldID
+			}
+		}
 	}
 	// If any old indexInfo has lost, that means the index ID lost too, so did the data, repair failed.
 	for i, newOne := range newTableInfo.Indices {
@@ -7780,7 +7852,7 @@ func (e *executor) ModifyMaskingPolicyExpression(ctx sessionctx.Context, ident a
 	}
 
 	// Validate and restore the new expression.
-	exprStr, err := restoreMaskingExpression(spec.MaskingPolicyExpr)
+	exprStr, err := checkAndRestoreMaskingExpression(spec.MaskingPolicyExpr)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -8913,4 +8985,8 @@ func checkAndWarnMissingRegionSplitPolicy(ctx sessionctx.Context, tblInfo *model
 		ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackError(
 			"It is recommended to add a region split strategy to the new index '" + newIndexName.O + "' to avoid write hotspots"))
 	}
+}
+
+func checkTableModeIsNormal(tblInfo *model.TableInfo) error {
+	return dbutil.CheckTableModeIsNormal(tblInfo.Name, tblInfo.Mode)
 }

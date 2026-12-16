@@ -119,6 +119,51 @@ func NormalizeTiKVFullTextIndex(option *ast.IndexOption, partSpecs []*ast.IndexP
 	return &normalized, append(parts, partSpecs...), nil
 }
 
+// checkTiKVFullTextColumnParsers refuses a parser named on a column, as in
+// (col WITH (NGRAM)). That form gives each column of a columnar FULLTEXT
+// index its own analyzers; the index built in TiKV tokenizes one column with
+// the one parser WITH PARSER names.
+func checkTiKVFullTextColumnParsers(parts []*ast.FullTextIndexPartSpecification) error {
+	for _, part := range parts {
+		if part != nil && len(part.ParserSpecs) > 0 {
+			return dbterror.ErrUnsupportedIndexType.GenWithStack(
+				"FULLTEXT index does not support a parser on a column; name the parser with WITH PARSER")
+		}
+	}
+	return nil
+}
+
+// tikvFullTextParserType resolves the parser a FULLTEXT index built in TiKV
+// tokenizes with from the WITH PARSER option. The parser's settings come from
+// the innodb_ft_* and ngram_token_size variables, as in MySQL, so parameters
+// written on the parser, which configure the columnar index's analyzers, are
+// refused rather than ignored.
+func tikvFullTextParserType(indexOption *ast.IndexOption) (model.FullTextParserType, error) {
+	if indexOption == nil {
+		return model.FullTextParserTypeStandardV1, nil
+	}
+	spec := indexOption.FullTextParser
+	if spec == nil {
+		// A DDL job from a binary that only knew the parser's name.
+		if indexOption.ParserName.L == "" {
+			return model.FullTextParserTypeStandardV1, nil
+		}
+		parserType := model.GetFullTextParserTypeBySQLName(indexOption.ParserName.L)
+		if parserType == model.FullTextParserTypeInvalid {
+			return parserType, dbterror.ErrUnsupportedIndexType.GenWithStack("Unsupported parser '%s'", indexOption.ParserName.O)
+		}
+		return parserType, nil
+	}
+	if spec.ParserType == model.FullTextParserTypeInvalid {
+		return spec.ParserType, dbterror.ErrUnsupportedIndexType.GenWithStack("Unsupported parser '%s'", spec.ParserName.O)
+	}
+	if spec.Ngram != nil || spec.PathHierarchy != nil {
+		return spec.ParserType, dbterror.ErrUnsupportedIndexType.GenWithStack(
+			"FULLTEXT index does not support parameters on parser %s", spec.ParserType.SQLName())
+	}
+	return spec.ParserType, nil
+}
+
 // buildTiKVFullTextInfoWithCheck validates a FULLTEXT index definition and
 // resolves the analyzer it is built with: the parser named by the definition,
 // and the settings snapshot carried by the meta-build context.
@@ -184,12 +229,9 @@ func buildTiKVFullTextInfoWithCheck(
 		}
 	}
 
-	parserType := model.FullTextParserTypeStandardV1
-	if indexOption != nil && indexOption.ParserName.L != "" {
-		parserType = model.GetFullTextParserTypeBySQLName(indexOption.ParserName.L)
-		if parserType == model.FullTextParserTypeInvalid {
-			return nil, dbterror.ErrUnsupportedIndexType.GenWithStack("Unsupported parser '%s'", indexOption.ParserName.O)
-		}
+	parserType, err := tikvFullTextParserType(indexOption)
+	if err != nil {
+		return nil, err
 	}
 
 	info := metabuild.DefaultTiKVFullTextAnalyzer()

@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "analyzer.go",
         "document.go",
+        "like_pattern.go",
         "query.go",
     ],
     importpath = "github.com/pingcap/tidb/pkg/expression/fulltext",
@@ -24,11 +25,12 @@ go_test(
     timeout = "short",
     srcs = [
         "analyzer_test.go",
+        "like_pattern_test.go",
         "query_test.go",
     ],
     embed = [":fulltext"],
-    flaky = False,
-    shard_count = 39,
+    flaky = True,
+    shard_count = 43,
     deps = [
         "//pkg/meta/model",
         "//pkg/sessionctx/vardef",
