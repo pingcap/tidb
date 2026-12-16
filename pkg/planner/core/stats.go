@@ -164,8 +164,19 @@ func deriveStats4DataSource(lp base.LogicalPlan) (*property.StatsInfo, bool, err
 		if err := derivePathStatsAndTryHeuristics(ds); err != nil {
 			return nil, false, err
 		}
+		// The postings of a MATCH are counted once the other paths are known,
+		// so that none is counted when one of them already reads only a few
+		// rows.
+		if estimateFullTextMatchSelectivities(ds) {
+			ds.SetStats(deriveStatsByFilter(ds, selectivityConds, filledPaths))
+		}
 		// Index merge paths are generated only from ordinary candidate paths.
 		if err := generateIndexMergePath(ds); err != nil {
+			return nil, false, err
+		}
+		// A MATCH ... AGAINST a FULLTEXT index built in TiKV answers is read
+		// through an IndexMerge over its postings.
+		if err := generateFullTextIndexPaths(ds); err != nil {
 			return nil, false, err
 		}
 	}

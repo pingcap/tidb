@@ -15,6 +15,9 @@
 package physicalop
 
 import (
+	"slices"
+
+	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/planner/cardinality"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
@@ -46,16 +49,45 @@ func collectPartitionInfosFromMPPPlan(p *PhysicalTableReader, mppPlan base.Physi
 
 func (t *CopTask) handleRootTaskConds(ctx base.PlanContext, newTask *RootTask) {
 	if len(t.RootTaskConds) > 0 {
-		selectivity, err := cardinality.Selectivity(ctx, t.TblColHists, t.RootTaskConds, nil)
-		if err != nil {
-			logutil.BgLogger().Debug("calculate selectivity failed, use selection factor", zap.Error(err))
-			selectivity = cost.SelectionFactor
+		selectivity := 1.0
+		if conds := t.rootTaskCondsToEstimate(ctx); len(conds) > 0 {
+			var err error
+			selectivity, err = cardinality.Selectivity(ctx, t.TblColHists, conds, nil)
+			if err != nil {
+				logutil.BgLogger().Debug("calculate selectivity failed, use selection factor", zap.Error(err))
+				selectivity = cost.SelectionFactor
+			}
 		}
 		sel := PhysicalSelection{Conditions: t.RootTaskConds}.Init(ctx, newTask.GetPlan().StatsInfo().Scale(ctx.GetSessionVars(), selectivity), newTask.GetPlan().QueryBlockOffset())
 		sel.FromDataSource = true
 		sel.SetChildren(newTask.GetPlan())
 		newTask.SetPlan(sel)
 	}
+}
+
+// rootTaskCondsToEstimate returns the root conditions whose selectivity the
+// rows of the task do not carry yet. A MATCH ... AGAINST that a FULLTEXT
+// posting scan answers with a superset of its rows stays a root condition,
+// but the scan's row count is already the MATCH's estimate, and the rows the
+// condition drops are the few the index could not tell apart.
+func (t *CopTask) rootTaskCondsToEstimate(ctx base.PlanContext) []expression.Expression {
+	var answered []expression.Expression
+	for _, partial := range t.IdxMergePartPlans {
+		if is, ok := partial.(*PhysicalIndexScan); ok && is.FullText != nil && is.FullText.ResidualMatch != nil {
+			answered = append(answered, is.FullText.ResidualMatch)
+		}
+	}
+	if len(answered) == 0 {
+		return t.RootTaskConds
+	}
+	evalCtx := ctx.GetExprCtx().GetEvalCtx()
+	conds := make([]expression.Expression, 0, len(t.RootTaskConds))
+	for _, cond := range t.RootTaskConds {
+		if !slices.ContainsFunc(answered, func(match expression.Expression) bool { return match.Equal(evalCtx, cond) }) {
+			conds = append(conds, cond)
+		}
+	}
+	return conds
 }
 
 // FinishIndexPlan means we no longer add plan to index plan, and compute the network cost for it.
