@@ -11,6 +11,7 @@ package_group(
 go_library(
     name = "ddl",
     srcs = [
+        "action_spec.go",
         "add_column.go",
         "affinity.go",
         "backfill_metrics.go",
@@ -261,6 +262,7 @@ go_test(
     name = "ddl_test",
     timeout = "moderate",
     srcs = [
+        "action_spec_test.go",
         "affinity_internal_test.go",
         "affinity_test.go",
         "attributes_sql_test.go",

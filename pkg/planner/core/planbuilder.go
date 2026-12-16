@@ -211,6 +211,8 @@ const (
 type PlanBuilder struct {
 	// buildDepth is the depth of the running Build calls.
 	buildDepth int
+	// hasUnboundParams is set on the builder validating a parameterized PREPARE.
+	hasUnboundParams bool
 	// maskingSources owns the sources recorded for the result expressions of
 	// the statement being built, see expressionRewriter.maskingSource.
 	maskingSources *expression.SubstituteSources
@@ -337,6 +339,10 @@ type PlanBuilder struct {
 	// Retain raw result dependencies for RESTRICT ON checks after masking has
 	// replaced an output expression with a constant.
 	maskingSourcePlans map[int]base.LogicalPlan
+	// tableModeCheckTables records tables resolved outside ResolveContext (such as
+	// expanded views and REFRESH MATERIALIZED VIEW ... COMPLETE OUT OF PLACE targets)
+	// that still need a table-mode check.
+	tableModeCheckTables []*model.TableInfo
 	// Check whether the current building query is a CTE
 	isCTE bool
 	// CTE table name in lower case, it can be nil
@@ -477,6 +483,13 @@ func (b *PlanBuilder) GetVisitInfo() []visitInfo {
 	return b.visitInfo
 }
 
+// GetTableModeCheckTables returns tables resolved outside ResolveContext (such
+// as expanded views and REFRESH MATERIALIZED VIEW ... COMPLETE OUT OF PLACE
+// targets) that still need a table-mode check.
+func (b *PlanBuilder) GetTableModeCheckTables() []*model.TableInfo {
+	return b.tableModeCheckTables
+}
+
 // GetIsForUpdateRead gets if the PlanBuilder use forUpdateRead
 func (b *PlanBuilder) GetIsForUpdateRead() bool {
 	return b.isForUpdateRead
@@ -594,6 +607,7 @@ func (b *PlanBuilder) Init(sctx base.PlanContext, is infoschema.InfoSchema, proc
 	b.ctx = sctx
 	b.is = is
 	b.maskingPolicyTables = nil
+	b.tableModeCheckTables = nil
 	b.hintProcessor = processor
 	if processor != nil {
 		b.hintState = processor.NewBuildState()
@@ -1440,7 +1454,7 @@ func getPossibleAccessPaths(ctx base.PlanContext, tableHints *hint.PlanHints, in
 		} else {
 			ctx.GetSessionVars().RaiseWarningWhenMPPEnforced("MPP mode may be blocked because there aren't tiflash replicas of table `" + tblInfo.Name.O + "`.")
 		}
-	} else if !tblInfo.TiFlashReplica.Available {
+	} else if tblInfo.TiFlashReplica == nil || !tblInfo.TiFlashReplica.Available {
 		if isHypoTiFlashReplica {
 			publicPaths = append(publicPaths, genTiFlashPath(tblInfo))
 		} else {
@@ -1503,7 +1517,7 @@ func getPossibleAccessPaths(ctx base.PlanContext, tableHints *hint.PlanHints, in
 			if index.IsColumnarIndex() {
 				// Because the value of `TiFlashReplica.Available` changes as the user modify replica, it is not ideal if the state of index changes accordingly.
 				// So the current way to use the columnar indexes is to require the TiFlash Replica to be available.
-				if !tblInfo.TiFlashReplica.Available {
+				if tblInfo.TiFlashReplica == nil || !tblInfo.TiFlashReplica.Available {
 					continue
 				}
 				path := genTiFlashPath(tblInfo)
@@ -4493,8 +4507,13 @@ func (b *PlanBuilder) buildInsert(ctx context.Context, insert *ast.InsertStmt) (
 	mockTablePlan.SetSchema(insertPlan.Schema4OnDuplicate)
 	mockTablePlan.SetOutputNames(insertPlan.Names4OnDuplicate)
 
+	var onDupMemo *onDuplicateExprMemo
+	if b.ctx.GetSessionVars().EnableOnDuplicateExprReuse && hasEnoughOnDuplicateFunctionsForExpressionReuse(insert.OnDuplicate) {
+		onDupMemo = newOnDuplicateExprMemo()
+		insertPlan.OnDuplicateExpressionReuseEnabled = true
+	}
 	onDupColSet, err := insertPlan.ResolveOnDuplicate(insert.OnDuplicate, tableInfo, func(node ast.ExprNode) (expression.Expression, error) {
-		return b.rewriteInsertOnDuplicateUpdate(ctx, node, mockTablePlan, insertPlan)
+		return b.rewriteInsertOnDuplicateUpdate(ctx, node, mockTablePlan, insertPlan, onDupMemo)
 	})
 	if err != nil {
 		return nil, err
@@ -4523,6 +4542,76 @@ func (b *PlanBuilder) buildInsert(ctx context.Context, insert *ast.InsertStmt) (
 	}
 	err = insertPlan.BuildOnInsertFKTriggers(b.ctx, b.is, tnW.DBInfo.Name.L)
 	return insertPlan, err
+}
+
+const minOnDuplicateFunctionCountForExpressionReuse = 8
+
+func hasEnoughOnDuplicateFunctionsForExpressionReuse(onDup []*ast.Assignment) bool {
+	hasNonSimpleExpr := false
+	for _, assign := range onDup {
+		if assign.Expr != nil && !isSimpleOnDuplicateExprForExpressionReuse(assign.Expr) {
+			hasNonSimpleExpr = true
+			break
+		}
+	}
+	if !hasNonSimpleExpr {
+		return false
+	}
+
+	counter := onDuplicateFunctionCounter{}
+	for _, assign := range onDup {
+		if assign.Expr == nil {
+			continue
+		}
+		assign.Expr.Accept(&counter)
+		if counter.count >= minOnDuplicateFunctionCountForExpressionReuse {
+			return true
+		}
+	}
+	return false
+}
+
+func isSimpleOnDuplicateExprForExpressionReuse(expr ast.ExprNode) bool {
+	for {
+		parentheses, ok := expr.(*ast.ParenthesesExpr)
+		if !ok {
+			break
+		}
+		expr = parentheses.Expr
+	}
+	switch expr.(type) {
+	case *ast.ColumnNameExpr, *ast.DefaultExpr, *ast.ValuesExpr, *driver.ValueExpr:
+		return true
+	default:
+		return false
+	}
+}
+
+func isOnDuplicateFunctionLikeExprNode(node ast.Node) bool {
+	switch node.(type) {
+	case *ast.BetweenExpr, *ast.BinaryOperationExpr, *ast.CaseExpr, *ast.FuncCallExpr,
+		*ast.FuncCastExpr, *ast.IsNullExpr, *ast.IsTruthExpr, *ast.PatternInExpr,
+		*ast.PatternLikeOrIlikeExpr, *ast.PatternRegexpExpr, *ast.RowExpr,
+		*ast.UnaryOperationExpr:
+		return true
+	default:
+		return false
+	}
+}
+
+type onDuplicateFunctionCounter struct {
+	count int
+}
+
+func (c *onDuplicateFunctionCounter) Enter(in ast.Node) (ast.Node, bool) {
+	if isOnDuplicateFunctionLikeExprNode(in) {
+		c.count++
+	}
+	return in, c.count >= minOnDuplicateFunctionCountForExpressionReuse
+}
+
+func (*onDuplicateFunctionCounter) Leave(in ast.Node) (ast.Node, bool) {
+	return in, true
 }
 
 func (*PlanBuilder) getAffectCols(insertStmt *ast.InsertStmt, insertPlan *physicalop.Insert) (affectedValuesCols []*table.Column, err error) {
@@ -6271,9 +6360,15 @@ func (b *PlanBuilder) buildExplain(ctx context.Context, explain *ast.ExplainStmt
 	var targetPlan base.Plan
 	if explain.Stmt != nil && !explain.Explore {
 		nodeW := resolve.NewNodeWWithCtx(explain.Stmt, b.resolveCtx)
-		if stmtCtx.ExplainFormat == types.ExplainFormatPlanCache {
+		switch {
+		case b.hasUnboundParams:
+			// TODO(tidb#74342): Revisit this workaround when FTS score binding handles
+			// zero-row plans. Optimizing here can fold a placeholder NULL into an
+			// empty scan before the matching score projection is bound.
+			targetPlan, err = b.Build(ctx, nodeW)
+		case stmtCtx.ExplainFormat == types.ExplainFormatPlanCache:
 			targetPlan, _, err = OptimizeAstNode(ctx, sctx, nodeW, b.is)
-		} else {
+		default:
 			targetPlan, _, err = OptimizeAstNodeNoCache(ctx, sctx, nodeW, b.is)
 		}
 		if err != nil {

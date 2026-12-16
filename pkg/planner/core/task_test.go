@@ -536,6 +536,94 @@ func TestSkipScanCandidateProperties(t *testing.T) {
 	})
 }
 
+func TestMPPProjectionPreservesHashKeys(t *testing.T) {
+	ctx := mock.NewContext()
+	ctx.Store = &mock.Store{Client: &mock.Client{}}
+	fieldType := types.NewFieldType(mysql.TypeVarchar)
+	a := &expression.Column{UniqueID: 1, RetType: fieldType}
+	b := &expression.Column{UniqueID: 2, RetType: fieldType}
+	alias := &expression.Column{UniqueID: 3, RetType: fieldType}
+	keys := []*property.MPPPartitionColumn{
+		{Col: a, CollateID: mysql.UTF8MB4DefaultCollationID},
+		{Col: b, CollateID: mysql.BinaryDefaultCollationID},
+	}
+	required := &property.PhysicalProperty{
+		TaskTp:           property.MppTaskType,
+		MPPPartitionTp:   property.HashType,
+		MPPPartitionCols: keys,
+	}
+	scan := (physicalop.PhysicalTableScan{}).Init(ctx, 0)
+	scan.SetSchema(expression.NewSchema(a, b))
+	child := physicalop.NewMppTask(scan, property.HashType, keys, nil)
+
+	for _, tc := range []struct {
+		name      string
+		exprs     []expression.Expression
+		schema    *expression.Schema
+		parentKey *expression.Column
+		preserves bool
+	}{
+		{"reordered", []expression.Expression{b, a}, expression.NewSchema(b, a), b, true},
+		{"renamed", []expression.Expression{a, b}, expression.NewSchema(a, alias), alias, false},
+		{"pruned", []expression.Expression{a}, expression.NewSchema(a), b, false},
+		{"replaced", []expression.Expression{a, a}, expression.NewSchema(a, b), b, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logical := (logicalop.LogicalProjection{Exprs: tc.exprs}).Init(ctx, 0)
+			logical.SetSchema(tc.schema)
+			parentProp := required.CloneEssentialFields()
+			parentProp.MPPPartitionCols = []*property.MPPPartitionColumn{
+				keys[0], {Col: tc.parentKey, CollateID: keys[1].CollateID},
+			}
+			_, ok := logical.TryToGetChildProp(parentProp)
+			require.Equal(t, tc.preserves, ok)
+
+			project := func(prop *property.PhysicalProperty) base.Task {
+				p := (physicalop.PhysicalProjection{Exprs: tc.exprs}).Init(ctx, nil, 0, prop)
+				p.SetSchema(tc.schema)
+				return p.Attach2Task(child)
+			}
+			mpp := project(&property.PhysicalProperty{TaskTp: property.MppTaskType}).(*physicalop.MppTask)
+			if tc.preserves {
+				require.Equal(t, property.HashType, mpp.GetPartitionType())
+				require.Equal(t, keys, mpp.GetHashCols())
+			} else {
+				require.Equal(t, property.AnyType, mpp.GetPartitionType())
+				require.Empty(t, mpp.GetHashCols())
+				require.True(t, project(required).Invalid())
+			}
+			require.Equal(t, keys, child.GetHashCols())
+		})
+	}
+}
+
+func TestMPPExpandPreservesHashKeys(t *testing.T) {
+	ctx := mock.NewContext()
+	tp := types.NewFieldType(mysql.TypeLong)
+	a := &expression.Column{UniqueID: 1, RetType: tp}
+	b := &expression.Column{UniqueID: 2, RetType: tp}
+	scan := (physicalop.PhysicalTableScan{}).Init(ctx, 0)
+	scan.SetSchema(expression.NewSchema(a, b))
+	keys := []*property.MPPPartitionColumn{{Col: a}, {Col: b}}
+	child := physicalop.NewMppTask(scan, property.HashType, keys, nil)
+
+	expandWith := func(secondLevelB expression.Expression) *physicalop.MppTask {
+		expand := (physicalop.PhysicalExpand{
+			LevelExprs: [][]expression.Expression{{a, b}, {a, secondLevelB}},
+		}).Init(ctx, nil, 0)
+		expand.SetSchema(scan.Schema().Clone())
+		return expand.Attach2Task(child).(*physicalop.MppTask)
+	}
+
+	preserved := expandWith(b)
+	require.Equal(t, property.HashType, preserved.GetPartitionType())
+	require.Equal(t, keys, preserved.GetHashCols())
+
+	nulled := expandWith(expression.NewNullWithFieldType(tp))
+	require.Equal(t, property.AnyType, nulled.GetPartitionType())
+	require.Empty(t, nulled.GetHashCols())
+}
+
 func TestPhysicalUnionScanAttach2Task(t *testing.T) {
 	ctx := mock.NewContext()
 	col, cst := &expression.Column{RetType: types.NewFieldType(mysql.TypeString)}, &expression.Constant{RetType: types.NewFieldType(mysql.TypeLonglong)}
