@@ -637,6 +637,7 @@ type mockResponse struct {
 	ctx   sessionctx.Context
 	// intermediateOutputs is used to mock the intermediate output from coprocessor.
 	intermediateOutputs       [][]*tipb.IntermediateOutput
+	warnings                  []*tipb.Error
 	closed                    bool
 	closeCalls                int
 	closeErr                  error
@@ -731,6 +732,7 @@ func (resp *mockResponse) Next(context.Context) (kv.ResultSubset, error) {
 	}
 
 	respPB := &tipb.SelectResponse{
+		Warnings:            resp.warnings,
 		Chunks:              chunks,
 		OutputCounts:        []int64{1},
 		IntermediateOutputs: intermediateOutputs,

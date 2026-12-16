@@ -32,6 +32,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/metadef"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/cardinality"
 	"github.com/pingcap/tidb/pkg/planner/cascades/impl"
@@ -3555,6 +3556,12 @@ func convertToTableScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 			ts.SetStats(property.DeriveLimitStats(ts.StatsInfo(), float64(prop.VectorProp.TopK)))
 		}
 		// ********************************** future deprecated start **************************/
+		// A common-handle table scan carries PRIMARY as handle metadata.
+		idx := candidate.path.Index
+		isPlainTiFlashScan := isTiFlashPath && (idx == nil || (candidate.path.IsCommonHandlePath && idx.Primary))
+		if prop.TaskTp == property.MppTaskType && isPlainTiFlashScan {
+			expandMPPVirtualColumnFilters(ts, ds)
+		}
 		var hasVirtualColumn bool
 		for _, col := range ts.Schema().Columns {
 			if col.VirtualExpr != nil {
@@ -3830,6 +3837,117 @@ func convertToBatchPointGet(ds *logicalop.DataSource, prop *property.PhysicalPro
 	}
 
 	return rTsk
+}
+
+// expandMPPVirtualColumnFilters expands filter-only virtual columns
+// on this physical candidate. The logical schema and other access paths still
+// use the original column, including indexes on the generated value.
+func expandMPPVirtualColumnFilters(ts *physicalop.PhysicalTableScan, ds *logicalop.DataSource) {
+	// Without column pruning, we cannot tell whether a parent needs the virtual column.
+	if ds.ColsRequiringFullLen == nil || !expression.ContainVirtualColumn(ts.FilterCondition) {
+		return
+	}
+	virtualCols := make([]*expression.Column, 0, len(ts.Schema().Columns))
+	replacements := make([]expression.Expression, 0, len(ts.Schema().Columns))
+	exprCtx := ds.SCtx().GetExprCtx()
+	vars := ds.SCtx().GetSessionVars()
+	mppVersion := vars.ChooseMppVersion()
+	if vars.EnableMPPSharedCTEExecution {
+		// A shared CTE can consume a task's output without its MPP exchange.
+		mppVersion = kv.MppVersionV3
+	}
+	for _, col := range ts.Schema().Columns {
+		if col.VirtualExpr == nil {
+			continue
+		}
+		if slices.ContainsFunc(ds.ColsRequiringFullLen, func(used *expression.Column) bool {
+			return used.UniqueID == col.UniqueID
+		}) {
+			return
+		}
+		replacement, ok := mppVirtualColumnExpr(exprCtx, col, mppVersion)
+		if !ok {
+			return
+		}
+		virtualCols = append(virtualCols, col)
+		replacements = append(replacements, replacement)
+	}
+	if len(virtualCols) == 0 {
+		return
+	}
+
+	virtualSchema := expression.NewSchema(virtualCols...)
+	conditions := slices.Clone(ts.FilterCondition)
+	usedVirtual := false
+	for i, cond := range conditions {
+		changed, failed, rewritten := expression.ColumnSubstituteImpl(exprCtx, cond, virtualSchema, replacements, true)
+		if failed {
+			return
+		}
+		usedVirtual = usedVirtual || changed
+		conditions[i] = rewritten
+	}
+	if !usedVirtual || !expression.CanExprsPushDown(util.GetPushDownCtx(ts.SCtx()), conditions, kv.TiFlash) {
+		return
+	}
+
+	schema := ts.Schema().Clone()
+	columns := physicalop.ExpandVirtualColumn(ts.Columns, schema, ts.Table.Columns)
+	for i := len(schema.Columns) - 1; i >= 0; i-- {
+		if virtualSchema.Contains(schema.Columns[i]) {
+			schema.Columns = slices.Delete(schema.Columns, i, i+1)
+			columns = slices.Delete(columns, i, i+1)
+		}
+	}
+	ts.SetSchema(schema)
+	ts.Columns = columns
+	ts.FilterCondition = conditions
+}
+
+// mppVirtualColumnExpr returns an expression that preserves the generated
+// column's value and can be evaluated from stored columns.
+func mppVirtualColumnExpr(ctx expression.BuildContext, col *expression.Column, version kv.MppVersion) (expression.Expression, bool) {
+	expr := col.VirtualExpr
+	evalCtx := ctx.GetEvalCtx()
+	target, source := col.GetType(evalCtx), expr.GetType(evalCtx)
+	if mysql.HasNotNullFlag(target.GetFlag()) && !mysql.HasNotNullFlag(source.GetFlag()) {
+		return nil, false
+	}
+	if types.IsTypeInteger(target.GetType()) && target.Equal(source) {
+		switch e := expr.(type) {
+		case *expression.Column:
+			if e.VirtualExpr == nil {
+				return e.Clone(), true
+			}
+		case *expression.ScalarFunction:
+			// A matching result type does not rule out conversions or warnings
+			// inside an expression. ABS of a stored integer needs no such cast.
+			if e.FuncName.L == ast.Abs {
+				if input, ok := e.GetArgs()[0].(*expression.Column); ok && input.VirtualExpr == nil &&
+					types.IsTypeInteger(input.GetType(evalCtx).GetType()) {
+					return e.Clone(), true
+				}
+			}
+		}
+	}
+	lower, ok := expr.(*expression.ScalarFunction)
+	if version < kv.MppVersionV4 || !ok || lower.FuncName.L != ast.Lower {
+		return nil, false
+	}
+	input, ok := lower.GetArgs()[0].(*expression.Column)
+	if !ok || input.VirtualExpr != nil || target.GetType() != mysql.TypeBlob || target.GetFlen() <= 0 ||
+		target.GetCharset() != charset.CharsetUTF8MB4 || target.GetCollate() != charset.CollationUTF8MB4 ||
+		source.GetCharset() != target.GetCharset() || source.GetCollate() != target.GetCollate() ||
+		mysql.HasNotNullFlag(target.GetFlag()) {
+		return nil, false
+	}
+	castType := target.Clone()
+	// In MPP v4, the generated-column flag on a CAST result field type
+	// requests generated-column assignment semantics on TiFlash.
+	castType.AddFlag(mysql.GeneratedColumnFlag)
+	cast := expression.BuildCastFunction(ctx, lower.Clone(), castType)
+	cast.SetCoercibility(col.Coercibility())
+	return cast, true
 }
 
 func addPushedDownSelectionToMppTask4PhysicalTableScan(ts *physicalop.PhysicalTableScan, mpp *physicalop.MppTask, stats *property.StatsInfo, indexHints []*ast.IndexHint) *physicalop.MppTask {

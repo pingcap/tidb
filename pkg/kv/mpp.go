@@ -43,6 +43,9 @@ const (
 	// MppVersionV3 supports TiFlash version [v9.0, ~], support new serdes format of strings
 	MppVersionV3
 
+	// MppVersionV4 supports byte-limited casts for virtual generated TEXT columns.
+	MppVersionV4
+
 	mppVersionMax
 
 	newestMppVersion MppVersion = mppVersionMax - 1
