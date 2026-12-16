@@ -195,6 +195,25 @@ func TestInsertOnDuplicateUpdateExpressionReuse(t *testing.T) {
 			tk.MustQuery("select a,b,d,e,f,g from t_escape").Check(testkit.Rows("0 1 0 1 0 1"))
 		}
 	})
+	t.Run("QuotedTrim", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+		tk.MustExec("use test")
+		tk.MustExec("create table t_trim(id int primary key, s varchar(10), a varchar(10), b varchar(10), n int)")
+		for _, reuse := range []string{"off", "on"} {
+			tk.MustExec("set tidb_enable_on_duplicate_expression_reuse = " + reuse)
+			for _, assignments := range []string{
+				"a = `trim`(s, s), b = `trim`(s, NULL, s)",
+				"b = `trim`(s, NULL, s), a = `trim`(s, s)",
+				"a = lower(`trim`(s, s)), b = lower(`trim`(s, NULL, s))",
+			} {
+				tk.MustExec("replace into t_trim(id, s, n) values (1, 'abc', -1)")
+				// The nested ABS calls ensure each statement reaches the reuse threshold.
+				tk.MustExec("insert into t_trim(id) values (1) on duplicate key update " + assignments +
+					", n = abs(abs(abs(abs(abs(abs(abs(abs(n))))))))")
+				tk.MustQuery("select length(a), b is null from t_trim").Check(testkit.Rows("0 1"))
+			}
+		}
+	})
 	t.Run("PreservesSharedExpressions", testInsertOnDuplicateUpdateExpressionReusePreservesSharedExpressions)
 	t.Run("LiteralTypes", testInsertOnDuplicateUpdateExpressionReuseLiteralTypes)
 	t.Run("PreservesCastTypes", testInsertOnDuplicateUpdateExpressionReusePreservesCastTypes)

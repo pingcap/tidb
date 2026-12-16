@@ -851,7 +851,7 @@ func TestNormalizeGeneratedColumnWeekMode(t *testing.T) {
 		normalized, err := normalizeGeneratedColumnWeekMode(ctx, expr)
 		require.NoError(t, err)
 		normalizedArgs := normalized.(*ast.FuncCallExpr).Args
-		// Restore omits this NULL, and parsing reconstructs it as an implicit space.
+		// An explicit NULL must stay distinct from the default space in TRIM(LEADING FROM ...).
 		trimArgs := normalizedArgs[1].(*ast.FuncCallExpr).Args
 		require.Nil(t, trimArgs[1].(ast.ValueExpr).GetValue())
 		require.Nil(t, originalArgs[1].(*ast.FuncCallExpr).Args[1].(ast.ValueExpr).GetValue())
