@@ -15,6 +15,7 @@
 //! Go `HandParser.parseAlterDrop`'s CHECK-constraint branch.
 
 use tidb_ast::{AlterTableAction, DropCheck};
+use tidb_lexer::kw;
 
 use crate::{PResult, Parser};
 
@@ -24,7 +25,7 @@ use crate::{PResult, Parser};
 /// `None` leaves FOREIGN KEY, INDEX/KEY, COLUMN, PARTITION, and every other
 /// `parseAlterDrop` branch to their independent parsers.
 pub(crate) fn parse(parser: &mut Parser) -> PResult<Option<AlterTableAction>> {
-    if !(parser.is_kw("CHECK") || parser.is_kw("CONSTRAINT")) {
+    if !(parser.is_kw(kw::CHECK) || parser.is_kw(kw::CONSTRAINT)) {
         return Ok(None);
     }
     parser.bump();

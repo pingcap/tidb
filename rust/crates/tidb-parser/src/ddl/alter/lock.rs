@@ -15,6 +15,7 @@
 //! Go `HandParser.parseAlterTableOptions`' LOCK branch.
 
 use tidb_ast::{AlterTableAction, AlterTableLock, AlterTableLockMode};
+use tidb_lexer::kw;
 
 use crate::{PResult, Parser};
 
@@ -23,23 +24,23 @@ use crate::{PResult, Parser};
 /// The outer ALTER action loop owns commas and any following action. This
 /// leaf consumes no token unless the first keyword is exactly `LOCK`.
 pub(crate) fn parse(parser: &mut Parser) -> PResult<Option<AlterTableAction>> {
-    if !parser.is_kw("LOCK") {
+    if !parser.is_kw(kw::LOCK) {
         return Ok(None);
     }
     parser.bump();
     if parser.is_op("=") {
         parser.bump();
     }
-    let mode = if parser.is_kw("DEFAULT") {
+    let mode = if parser.is_kw(kw::DEFAULT) {
         parser.bump();
         AlterTableLockMode::Default
-    } else if parser.is_kw("NONE") {
+    } else if parser.is_kw(kw::NONE) {
         parser.bump();
         AlterTableLockMode::None
-    } else if parser.is_kw("SHARED") {
+    } else if parser.is_kw(kw::SHARED) {
         parser.bump();
         AlterTableLockMode::Shared
-    } else if parser.is_kw("EXCLUSIVE") {
+    } else if parser.is_kw(kw::EXCLUSIVE) {
         parser.bump();
         AlterTableLockMode::Exclusive
     } else {

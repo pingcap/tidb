@@ -20,6 +20,7 @@
 //! `pkg/parser/parser.y`.
 
 use super::*;
+use tidb_lexer::kw;
 
 impl<'sql> Parser<'sql> {
     /// Parses an aggregate call `NAME([DISTINCT|ALL] arg [, arg ...])`;
@@ -41,7 +42,7 @@ impl<'sql> Parser<'sql> {
             self.advance();
             self.expect_op(")")?;
             let arg = Expr::Int("1".into());
-            if self.is_kw("OVER") {
+            if self.is_kw(kw::OVER) {
                 self.advance();
                 let over = self.parse_over_clause()?;
                 return Ok(Expr::Window {
@@ -63,19 +64,19 @@ impl<'sql> Parser<'sql> {
         // Go master's `builtinMaxCount '(' ["ALL"] Expression ')'`: no
         // DISTINCT and one argument, so the error is AT that token.
         let single_plain_argument = matches!(name.as_str(), "MAX_COUNT" | "MIN_COUNT");
-        if single_plain_argument && (self.is_kw("DISTINCT") || self.is_kw("DISTINCTROW")) {
+        if single_plain_argument && (self.is_kw(kw::DISTINCT) || self.is_kw(kw::DISTINCTROW)) {
             return Err(self.err_here(""));
         }
-        let distinct = if self.is_kw("DISTINCT") || self.is_kw("DISTINCTROW") {
+        let distinct = if self.is_kw(kw::DISTINCT) || self.is_kw(kw::DISTINCTROW) {
             self.advance();
             true
         } else {
-            if self.is_kw("ALL") {
+            if self.is_kw(kw::ALL) {
                 self.advance(); // ALL is the default
             }
             false
         };
-        if distinct && self.is_kw("ALL") {
+        if distinct && self.is_kw(kw::ALL) {
             if name == "COUNT" {
                 return Err(self.err_here("COUNT does not accept DISTINCT ALL"));
             }
@@ -97,7 +98,7 @@ impl<'sql> Parser<'sql> {
         }
         while self.is_op(",") {
             self.advance();
-            if self.is_kw("ALL") {
+            if self.is_kw(kw::ALL) {
                 self.advance();
             }
             args.push(self.parse_expr(prec::NONE)?);
@@ -120,7 +121,7 @@ impl<'sql> Parser<'sql> {
         if name == "JSON_OBJECTAGG" && args.len() != 2 {
             return Err(self.err_here("JSON_OBJECTAGG takes exactly two arguments"));
         }
-        if self.is_kw("OVER") {
+        if self.is_kw(kw::OVER) {
             self.advance();
             let over = self.parse_over_clause()?;
             return Ok(Expr::Window {
@@ -188,15 +189,15 @@ impl<'sql> Parser<'sql> {
             }
         };
         self.expect_op(")")?;
-        let from_last = if self.is_kw("FROM") && self.is_kw_at(1, "LAST") {
+        let from_last = if self.is_kw(kw::FROM) && self.is_kw_at(1, kw::LAST) {
             self.advance();
             self.advance();
             true
         } else {
-            if self.is_kw("FROM") && self.is_kw_at(1, "FIRST") {
+            if self.is_kw(kw::FROM) && self.is_kw_at(1, kw::FIRST) {
                 self.advance();
                 self.advance();
-            } else if self.is_kw("FROM") {
+            } else if self.is_kw(kw::FROM) {
                 // go's nth_value production consumes `FROM` expecting
                 // FIRST|LAST: a stray FROM (the query's own clause, when the
                 // OVER was forgotten) errors AT the token after it (oracle
@@ -209,18 +210,18 @@ impl<'sql> Parser<'sql> {
             }
             false
         };
-        let ignore_nulls = if self.is_kw("IGNORE") && self.is_kw_at(1, "NULLS") {
+        let ignore_nulls = if self.is_kw(kw::IGNORE) && self.is_kw_at(1, kw::NULLS) {
             self.advance();
             self.advance();
             true
         } else {
-            if self.is_kw("RESPECT") && self.is_kw_at(1, "NULLS") {
+            if self.is_kw(kw::RESPECT) && self.is_kw_at(1, kw::NULLS) {
                 self.advance();
                 self.advance();
             }
             false
         };
-        self.expect_kw("OVER")?;
+        self.expect_kw(kw::OVER)?;
         let over = self.parse_over_clause()?;
         Ok(Expr::Window {
             name: window_name_as_written(&written),
@@ -276,24 +277,24 @@ impl<'sql> Parser<'sql> {
             None
         };
         let mut partition_by = Vec::new();
-        if self.is_kw("PARTITION") {
+        if self.is_kw(kw::PARTITION) {
             self.advance();
-            self.expect_kw("BY")?;
+            self.expect_kw(kw::BY)?;
             partition_by = self.parse_expr_list()?;
         }
         let mut order_by = Vec::new();
-        if self.is_kw("ORDER") {
+        if self.is_kw(kw::ORDER) {
             self.advance();
-            self.expect_kw("BY")?;
+            self.expect_kw(kw::BY)?;
             order_by = self.parse_order_list()?;
         }
-        let frame = if self.is_kw("ROWS") {
+        let frame = if self.is_kw(kw::ROWS) {
             self.advance();
             Some(self.parse_window_frame(FrameKind::Rows)?)
-        } else if self.is_kw("RANGE") {
+        } else if self.is_kw(kw::RANGE) {
             self.advance();
             Some(self.parse_window_frame(FrameKind::Range)?)
-        } else if self.is_kw("GROUPS") {
+        } else if self.is_kw(kw::GROUPS) {
             self.advance();
             Some(self.parse_window_frame(FrameKind::Groups)?)
         } else {
@@ -317,10 +318,10 @@ impl<'sql> Parser<'sql> {
     /// real TiDB's own restore — confirmed via `godump`, there is only
     /// one shape past this point, for EITHER kind).
     fn parse_window_frame(&mut self, kind: FrameKind) -> PResult<WindowFrame> {
-        if self.is_kw("BETWEEN") {
+        if self.is_kw(kw::BETWEEN) {
             self.advance();
             let start = self.parse_frame_bound()?;
-            self.expect_kw("AND")?;
+            self.expect_kw(kw::AND)?;
             let end = self.parse_frame_bound()?;
             Ok(WindowFrame { kind, start, end })
         } else {
@@ -341,24 +342,24 @@ impl<'sql> Parser<'sql> {
     /// bound's own `AND` separator is never swallowed as part of a
     /// (nonsensical) boolean expression.
     fn parse_frame_bound(&mut self) -> PResult<FrameBound> {
-        if self.is_kw("UNBOUNDED") {
+        if self.is_kw(kw::UNBOUNDED) {
             self.advance();
-            if self.is_kw("PRECEDING") {
+            if self.is_kw(kw::PRECEDING) {
                 self.advance();
                 return Ok(FrameBound::UnboundedPreceding);
             }
-            self.expect_kw("FOLLOWING")?;
+            self.expect_kw(kw::FOLLOWING)?;
             return Ok(FrameBound::UnboundedFollowing);
         }
-        if self.is_kw("CURRENT") {
+        if self.is_kw(kw::CURRENT) {
             self.advance();
-            self.expect_kw("ROW")?;
+            self.expect_kw(kw::ROW)?;
             return Ok(FrameBound::CurrentRow);
         }
         // Go `parseFrameBound`: `INTERVAL expr unit`, or else only a number
         // literal or a `?` marker, as the yacc grammar's `NumLiteral` /
         // `paramMarker`; any other token is a syntax error at that token.
-        let n = if self.is_kw("INTERVAL") {
+        let n = if self.is_kw(kw::INTERVAL) {
             self.parse_expr(prec::PREDICATE + 1)?
         } else {
             let token = self.peek();
@@ -369,11 +370,11 @@ impl<'sql> Parser<'sql> {
             }
             self.parse_prefix(prec::PREDICATE + 1)?
         };
-        if self.is_kw("PRECEDING") {
+        if self.is_kw(kw::PRECEDING) {
             self.advance();
             return Ok(FrameBound::Preceding(Box::new(n)));
         }
-        self.expect_kw("FOLLOWING")?;
+        self.expect_kw(kw::FOLLOWING)?;
         Ok(FrameBound::Following(Box::new(n)))
     }
 
@@ -393,7 +394,7 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_group_concat(&mut self) -> PResult<Expr> {
         let written = self.bump().text.clone(); // GROUP_CONCAT
         self.expect_op("(")?;
-        let distinct = if self.is_kw("DISTINCT") || self.is_kw("DISTINCTROW") {
+        let distinct = if self.is_kw(kw::DISTINCT) || self.is_kw(kw::DISTINCTROW) {
             self.advance();
             true
         } else {
@@ -409,14 +410,14 @@ impl<'sql> Parser<'sql> {
         // references) the outer `SELECT`'s own `ORDER BY` does, via the
         // same `parse_order_list`, confirmed via `godump restore`:
         // `GROUP_CONCAT(a, b ORDER BY 1 DESC, a)`.
-        let order_by = if self.is_kw("ORDER") {
+        let order_by = if self.is_kw(kw::ORDER) {
             self.advance();
-            self.expect_kw("BY")?;
+            self.expect_kw(kw::BY)?;
             self.parse_order_list()?
         } else {
             Vec::new()
         };
-        let separator = if self.is_kw("SEPARATOR") {
+        let separator = if self.is_kw(kw::SEPARATOR) {
             self.advance();
             let t = self.peek().clone();
             if t.kind != TokenKind::Str {
@@ -428,7 +429,7 @@ impl<'sql> Parser<'sql> {
             tidb_ast::Name::new_inline(",")
         };
         self.expect_op(")")?;
-        if self.is_kw("OVER") {
+        if self.is_kw(kw::OVER) {
             self.advance();
             let over = self.parse_over_clause()?;
             // `order_by`/`separator` were consumed above to stay on-grammar

@@ -26,6 +26,7 @@
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;
+use tidb_lexer::kw;
 mod admin;
 mod analyze;
 pub mod parser_errors;
@@ -1592,15 +1593,13 @@ impl<'sql> Parser<'sql> {
     }
 
     /// True if the current token is the keyword `kw` (case-insensitive).
-    fn is_kw(&self, kw: &str) -> bool {
-        let t = self.peek();
-        t.kind == TokenKind::Keyword && t.text.eq_ignore_ascii_case(kw)
+    fn is_kw(&self, kw: impl KwArg) -> bool {
+        kw.matches(self.peek())
     }
 
     /// True if the token `n` ahead is the keyword `kw`.
-    fn is_kw_at(&self, n: usize, kw: &str) -> bool {
-        let t = self.peek_n(n);
-        t.kind == TokenKind::Keyword && t.text.eq_ignore_ascii_case(kw)
+    fn is_kw_at(&self, n: usize, kw: impl KwArg) -> bool {
+        kw.matches(self.peek_n(n))
     }
 
     /// True if the current token is the operator/punctuation `op`.
@@ -1612,9 +1611,9 @@ impl<'sql> Parser<'sql> {
     /// Consumes an `IF EXISTS` clause if present, returning whether it was.
     /// `EXISTS` is required after `IF` (matching real MySQL/TiDB grammar).
     fn parse_if_exists(&mut self) -> PResult<bool> {
-        if self.is_kw("IF") {
+        if self.is_kw(kw::IF) {
             self.advance();
-            self.expect_kw("EXISTS")?;
+            self.expect_kw(kw::EXISTS)?;
             Ok(true)
         } else {
             Ok(false)
@@ -1626,10 +1625,10 @@ impl<'sql> Parser<'sql> {
     /// statements and accepting one in place of the other would alter the
     /// statement's error-suppression contract.
     fn parse_if_not_exists(&mut self) -> PResult<bool> {
-        if self.is_kw("IF") {
+        if self.is_kw(kw::IF) {
             self.advance();
-            self.expect_kw("NOT")?;
-            self.expect_kw("EXISTS")?;
+            self.expect_kw(kw::NOT)?;
+            self.expect_kw(kw::EXISTS)?;
             Ok(true)
         } else {
             Ok(false)
@@ -1641,7 +1640,7 @@ impl<'sql> Parser<'sql> {
     /// expression grammar, and commas delimit only after a complete expression
     /// has been parsed.
     fn parse_do_stmt(&mut self) -> PResult<Vec<Expr>> {
-        self.expect_kw("DO")?;
+        self.expect_kw(kw::DO)?;
         let mut exprs = vec![self.parse_expr(prec::NONE)?];
         while self.is_op(",") {
             self.advance();
@@ -1681,14 +1680,14 @@ impl<'sql> Parser<'sql> {
         }
     }
 
-    fn expect_kw(&mut self, kw: &str) -> PResult<()> {
+    fn expect_kw(&mut self, kw: impl KwArg) -> PResult<()> {
         if self.is_kw(kw) {
             self.advance();
             Ok(())
         } else {
             let unexpected = self.bump();
             Err(ParseError {
-                message: format!("expected keyword {kw}"),
+                message: format!("expected keyword {}", kw.spelling()),
                 offset: unexpected.end_offset,
                 near_offset: unexpected.offset,
                 terror: None,
@@ -1703,7 +1702,7 @@ impl<'sql> Parser<'sql> {
     /// `PARTITION (p0, p1)` spellings.
     fn parse_stats_lock(&mut self, locked: bool) -> PResult<StatsLockStmt> {
         self.expect_kw(if locked { "LOCK" } else { "UNLOCK" })?;
-        self.expect_kw("STATS")?;
+        self.expect_kw(kw::STATS)?;
         let mut tables = vec![StatsLockTable {
             name: self.parse_table_name()?,
             partitions: Vec::new(),
@@ -1715,7 +1714,7 @@ impl<'sql> Parser<'sql> {
                 partitions: Vec::new(),
             });
         }
-        if self.is_kw("PARTITION") {
+        if self.is_kw(kw::PARTITION) {
             self.advance();
             let parenthesized = if self.is_op("(") {
                 self.advance();
@@ -1744,7 +1743,7 @@ impl<'sql> Parser<'sql> {
     /// table target is Go's shared `ShowColumns` fallback, not an explain
     /// wrapper, and therefore produces [`AdminStmt::DescribeTable`].
     fn parse_explain(&mut self) -> PResult<Stmt> {
-        self.expect_kw("EXPLAIN")?;
+        self.expect_kw(kw::EXPLAIN)?;
         self.parse_explain_tail()
     }
 
@@ -1753,7 +1752,7 @@ impl<'sql> Parser<'sql> {
     /// important: `DESC SELECT ...` is not a describe-table statement in
     /// TiDB, and Go restores it as an ordinary `EXPLAIN` wrapper.
     fn parse_explain_tail(&mut self) -> PResult<Stmt> {
-        let explore = if self.is_kw("EXPLORE") {
+        let explore = if self.is_kw(kw::EXPLORE) {
             self.advance();
             if self.peek().kind == TokenKind::Str {
                 let digest = self.bumped_string();
@@ -1765,7 +1764,7 @@ impl<'sql> Parser<'sql> {
                     }),
                 ))));
             }
-            if self.is_kw("REPLAYER") {
+            if self.is_kw(kw::REPLAYER) {
                 self.advance();
                 let token = self.bump();
                 if token.kind != TokenKind::Str {
@@ -1783,7 +1782,7 @@ impl<'sql> Parser<'sql> {
         } else {
             false
         };
-        let analyze = if self.is_kw("ANALYZE") {
+        let analyze = if self.is_kw(kw::ANALYZE) {
             self.advance();
             true
         } else {
@@ -1795,13 +1794,13 @@ impl<'sql> Parser<'sql> {
         // `column 25 near "SELECT * FROM p1 WHERE a < 20"`, i.e. at the
         // SELECT token itself, which the rust parser wrongly accepted as an
         // explainable statement).
-        if self.is_kw("PARTITIONS") {
+        if self.is_kw(kw::PARTITIONS) {
             self.advance();
             return Err(self.err_here("legacy EXPLAIN PARTITIONS is not supported"));
         }
         // Go: "Format is empty for EXPLORE".
         let mut format = if explore { String::new() } else { "row".to_string() };
-        if self.is_kw("FORMAT") {
+        if self.is_kw(kw::FORMAT) {
             self.advance();
             self.expect_op("=")?;
             let token = self.peek().clone();
@@ -1818,9 +1817,9 @@ impl<'sql> Parser<'sql> {
             };
         }
 
-        if !explore && !analyze && self.is_kw("FOR") {
+        if !explore && !analyze && self.is_kw(kw::FOR) {
             self.advance();
-            self.expect_kw("CONNECTION")?;
+            self.expect_kw(kw::CONNECTION)?;
             let token = self.bump();
             let connection_id = token
                 .text
@@ -1853,9 +1852,9 @@ impl<'sql> Parser<'sql> {
         // explainable tokens; any other name is the DESCRIBE form, and any
         // other token (a reserved word included) is a syntax error there.
         let explainable = self.is_op("(")
-            || ["SELECT", "INSERT", "REPLACE", "UPDATE", "DELETE", "ALTER", "WITH", "TABLE", "VALUES", "IMPORT"]
+            || [kw::SELECT, kw::INSERT, kw::REPLACE, kw::UPDATE, kw::DELETE, kw::ALTER, kw::WITH, kw::TABLE, kw::VALUES, kw::IMPORT]
                 .iter()
-                .any(|keyword| self.is_kw(keyword));
+                .any(|&keyword| self.is_kw(keyword));
         if !explainable {
             if !explore && is_name_or_keyword(self.peek()) {
                 return self.parse_describe_table();
@@ -1864,7 +1863,7 @@ impl<'sql> Parser<'sql> {
         }
         let statement_start = self.peek().offset;
         let mut statement =
-            if self.is_op("(") && self.is_op_at(1, "(") && self.is_kw_at(2, "VALUES") {
+            if self.is_op("(") && self.is_op_at(1, "(") && self.is_kw_at(2, kw::VALUES) {
                 Stmt::Query(tidb_ast::NodeBox::new(
                     self.parse_explain_parenthesized_values()?,
                 ))
@@ -1906,9 +1905,9 @@ impl<'sql> Parser<'sql> {
 
     /// Parses the complete Plan Replayer operation family.
     fn parse_plan_replayer_dump_explain(&mut self) -> PResult<Stmt> {
-        self.expect_kw("PLAN")?;
-        self.expect_kw("REPLAYER")?;
-        if self.is_kw("LOAD") {
+        self.expect_kw(kw::PLAN)?;
+        self.expect_kw(kw::REPLAYER)?;
+        if self.is_kw(kw::LOAD) {
             self.advance();
             let token = self.bump();
             if token.kind != TokenKind::Str {
@@ -1920,9 +1919,9 @@ impl<'sql> Parser<'sql> {
                 ))),
             )));
         }
-        if self.is_kw("CAPTURE") {
+        if self.is_kw(kw::CAPTURE) {
             self.advance();
-            let remove = if self.is_kw("REMOVE") {
+            let remove = if self.is_kw(kw::REMOVE) {
                 self.advance();
                 true
             } else {
@@ -1941,20 +1940,20 @@ impl<'sql> Parser<'sql> {
                 })),
             )));
         }
-        if self.is_kw("DUMP") {
+        if self.is_kw(kw::DUMP) {
             self.advance();
         }
-        let historical_stats = if self.is_kw("WITH") {
+        let historical_stats = if self.is_kw(kw::WITH) {
             self.advance();
-            self.expect_kw("STATS")?;
-            self.expect_kw("AS OF")?;
-            self.expect_kw("TIMESTAMP")?;
+            self.expect_kw(kw::STATS)?;
+            self.expect_kw(kw::AS_OF)?;
+            self.expect_kw(kw::TIMESTAMP)?;
             Some(Box::new(self.parse_expr(prec::NONE)?))
         } else {
             None
         };
-        self.expect_kw("EXPLAIN")?;
-        let analyze = if self.is_kw("ANALYZE") {
+        self.expect_kw(kw::EXPLAIN)?;
+        let analyze = if self.is_kw(kw::ANALYZE) {
             self.advance();
             true
         } else {
@@ -1978,9 +1977,9 @@ impl<'sql> Parser<'sql> {
             }
             self.expect_op(")")?;
             PlanReplayerTarget::Statements(statements)
-        } else if self.is_kw("SLOW") {
+        } else if self.is_kw(kw::SLOW) {
             self.parse_slow_query_target()?
-        } else if self.is_kw("WITH") {
+        } else if self.is_kw(kw::WITH) {
             let start = self.peek().offset;
             let mut statement = Stmt::Query(tidb_ast::NodeBox::new(self.parse_with_select()?));
             let end = if self.at_eof() {
@@ -2032,22 +2031,22 @@ impl<'sql> Parser<'sql> {
     }
 
     fn parse_slow_query_target(&mut self) -> PResult<PlanReplayerTarget> {
-        self.expect_kw("SLOW")?;
-        self.expect_kw("QUERY")?;
-        let where_clause = if self.is_kw("WHERE") {
+        self.expect_kw(kw::SLOW)?;
+        self.expect_kw(kw::QUERY)?;
+        let where_clause = if self.is_kw(kw::WHERE) {
             self.advance();
             Some(Box::new(self.parse_expr(prec::NONE)?))
         } else {
             None
         };
-        let order_by = if self.is_kw("ORDER") {
+        let order_by = if self.is_kw(kw::ORDER) {
             self.advance();
-            self.expect_kw("BY")?;
+            self.expect_kw(kw::BY)?;
             self.parse_order_list()?
         } else {
             Vec::new()
         };
-        let limit = if self.is_kw("LIMIT") {
+        let limit = if self.is_kw(kw::LIMIT) {
             self.advance();
             Some(Box::new(self.parse_limit()?))
         } else {
@@ -2234,7 +2233,7 @@ impl<'sql> Parser<'sql> {
     /// copy for a short name.
     fn parse_name_or_keyword_name(&mut self) -> PResult<tidb_ast::Name> {
         let t = self.peek();
-        if t.kind == TokenKind::Ident || (t.kind == TokenKind::Keyword && !is_reserved(&t.text)) {
+        if t.kind == TokenKind::Ident || (t.kind == TokenKind::Keyword && !keyword_token_reserved(&t)) {
             Ok(normalize_name(&self.bump().text))
         } else {
             Err(self.err_here("expected identifier"))
@@ -2243,7 +2242,7 @@ impl<'sql> Parser<'sql> {
 
     fn parse_name_or_keyword(&mut self) -> PResult<String> {
         let t = self.peek();
-        if t.kind == TokenKind::Ident || (t.kind == TokenKind::Keyword && !is_reserved(&t.text)) {
+        if t.kind == TokenKind::Ident || (t.kind == TokenKind::Keyword && !keyword_token_reserved(&t)) {
             Ok(normalize_identifier(self.bump().text))
         } else {
             Err(self.err_here("expected identifier"))
@@ -2308,7 +2307,7 @@ impl<'sql> Parser<'sql> {
     /// acceptance (see [`tidb_ast::TableRef::partitions`]'s own doc for
     /// the confirming probe).
     fn parse_partition_opt(&mut self) -> PResult<Vec<String>> {
-        if !self.is_kw("PARTITION") {
+        if !self.is_kw(kw::PARTITION) {
             return Ok(Vec::new());
         }
         self.advance();
@@ -2407,10 +2406,61 @@ impl<'sql> Parser<'sql> {
     }
 }
 
+/// A keyword a parser check names: a [`tidb_lexer::KeywordId`] (an integer
+/// compare against the lexer's stamp) or, for a word chosen at run time, its
+/// uppercase spelling.
+pub(crate) trait KwArg: Copy {
+    /// Whether the token is this keyword.
+    fn matches(self, t: &BorrowedToken<'_>) -> bool;
+    /// The keyword's uppercase spelling, for error messages.
+    fn spelling(&self) -> &str;
+}
+
+impl KwArg for tidb_lexer::KeywordId {
+    fn matches(self, t: &BorrowedToken<'_>) -> bool {
+        t.keyword == self
+    }
+
+    fn spelling(&self) -> &str {
+        self.upper()
+    }
+}
+
+impl KwArg for &str {
+    fn matches(self, t: &BorrowedToken<'_>) -> bool {
+        token_is_kw(t, self)
+    }
+
+    fn spelling(&self) -> &str {
+        self
+    }
+}
+
+/// Whether `t` is the keyword `kw` (uppercase, as every caller spells it):
+/// the lexer's keyword id when it recognized one, else the token text.
+fn token_is_kw(t: &BorrowedToken<'_>, kw: &str) -> bool {
+    t.kind == TokenKind::Keyword
+        && if t.keyword.is_none() {
+            t.text.eq_ignore_ascii_case(kw)
+        } else {
+            t.keyword.upper() == kw
+        }
+}
+
+/// Whether the keyword token `t` is a reserved word, from the lexer's
+/// keyword id when it has one.
+pub(crate) fn keyword_token_reserved(t: &BorrowedToken<'_>) -> bool {
+    if t.keyword.is_none() {
+        is_reserved(&t.text)
+    } else {
+        t.keyword.is_reserved()
+    }
+}
+
 /// Whether `t` is acceptable to [`Parser::parse_name_or_keyword`]: a plain
 /// identifier, or a non-reserved keyword.
 fn is_name_or_keyword(t: &BorrowedToken<'_>) -> bool {
-    t.kind == TokenKind::Ident || (t.kind == TokenKind::Keyword && !is_reserved(&t.text))
+    t.kind == TokenKind::Ident || (t.kind == TokenKind::Keyword && !keyword_token_reserved(&t))
 }
 
 /// [`normalize_identifier`] into a [`tidb_ast::Name`]: a short name is stored
@@ -2436,7 +2486,7 @@ fn is_table_name_first_token(token: &BorrowedToken<'_>) -> bool {
         TokenKind::Ident | TokenKind::Str | TokenKind::UserVar | TokenKind::CharsetIntroducer => {
             true
         }
-        TokenKind::Keyword => !is_reserved(&token.text),
+        TokenKind::Keyword => !keyword_token_reserved(&token),
         _ => false,
     }
 }
@@ -2445,7 +2495,7 @@ fn is_table_name_first_token(token: &BorrowedToken<'_>) -> bool {
 fn is_ident_like_name(t: &BorrowedToken<'_>) -> bool {
     match t.kind {
         TokenKind::Ident | TokenKind::Str | TokenKind::UserVar => true,
-        TokenKind::Keyword => !is_reserved(&t.text) && !is_builtin_function_keyword(&t.text),
+        TokenKind::Keyword => !keyword_token_reserved(&t) && !is_builtin_function_keyword(&t.text),
         _ => false,
     }
 }

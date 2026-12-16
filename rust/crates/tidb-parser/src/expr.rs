@@ -37,6 +37,7 @@ use tidb_ast::{
     WeightStringType, WindowDef, WindowFrame, WindowOver, WindowSpec,
 };
 use tidb_charset::{collation_name, known_charset_name};
+use tidb_lexer::kw;
 use tidb_lexer::{canonical_legacy_charset, TokenKind};
 
 use crate::{prec, PResult, Parser};
@@ -68,13 +69,13 @@ impl<'sql> Parser<'sql> {
         loop {
             // Keyword predicates: IN / LIKE / BETWEEN / IS, and NOT-prefixed
             // predicates, all at the predicate/comparison precedence levels.
-            if self.is_kw("NOT")
-                && (self.is_kw_at(1, "IN")
-                    || self.is_kw_at(1, "LIKE")
-                    || self.is_kw_at(1, "ILIKE")
-                    || self.is_kw_at(1, "BETWEEN")
-                    || self.is_kw_at(1, "REGEXP")
-                    || self.is_kw_at(1, "RLIKE"))
+            if self.is_kw(kw::NOT)
+                && (self.is_kw_at(1, kw::IN)
+                    || self.is_kw_at(1, kw::LIKE)
+                    || self.is_kw_at(1, kw::ILIKE)
+                    || self.is_kw_at(1, kw::BETWEEN)
+                    || self.is_kw_at(1, kw::REGEXP)
+                    || self.is_kw_at(1, kw::RLIKE))
             {
                 if no_more_predicate || min_prec > prec::PREDICATE {
                     break;
@@ -84,7 +85,7 @@ impl<'sql> Parser<'sql> {
                 no_more_predicate = true;
                 continue;
             }
-            if self.is_kw("NOT") && min_prec <= prec::PREDICATE {
+            if self.is_kw(kw::NOT) && min_prec <= prec::PREDICATE {
                 // Go shifts NOT before discovering that the following token
                 // cannot complete a NOT IN/LIKE/BETWEEN/REGEXP predicate.
                 // Consume it so the reported yacc boundary belongs to the
@@ -92,12 +93,12 @@ impl<'sql> Parser<'sql> {
                 self.advance();
                 return Err(self.err_here("expected a predicate after NOT"));
             }
-            if self.is_kw("IN")
-                || self.is_kw("LIKE")
-                || self.is_kw("ILIKE")
-                || self.is_kw("BETWEEN")
-                || self.is_kw("REGEXP")
-                || self.is_kw("RLIKE")
+            if self.is_kw(kw::IN)
+                || self.is_kw(kw::LIKE)
+                || self.is_kw(kw::ILIKE)
+                || self.is_kw(kw::BETWEEN)
+                || self.is_kw(kw::REGEXP)
+                || self.is_kw(kw::RLIKE)
             {
                 if no_more_predicate || min_prec > prec::PREDICATE {
                     break;
@@ -106,7 +107,7 @@ impl<'sql> Parser<'sql> {
                 no_more_predicate = true;
                 continue;
             }
-            if self.is_kw("IS") {
+            if self.is_kw(kw::IS) {
                 if no_more_is || min_prec > prec::COMPARISON {
                     break;
                 }
@@ -129,7 +130,7 @@ impl<'sql> Parser<'sql> {
             // here), confirmed via `godump restore`: `expr COLLATE
             // 'binary'` restores identically to the bare-identifier
             // form.
-            if self.is_kw("COLLATE") {
+            if self.is_kw(kw::COLLATE) {
                 if min_prec > prec::COLLATE {
                     break;
                 }
@@ -214,7 +215,7 @@ impl<'sql> Parser<'sql> {
             // genuine `ParseError`), while `left` (the candidate element)
             // has no type restriction at all, unlike `->`/`->>` just
             // above.
-            if self.is_kw("MEMBER OF") {
+            if self.is_kw(kw::MEMBER_OF) {
                 if no_more_predicate || min_prec > prec::PREDICATE {
                     break;
                 }
@@ -259,9 +260,9 @@ impl<'sql> Parser<'sql> {
 
             // `expr <cmp> ANY|SOME|ALL (subquery)` at comparison precedence.
             if p == prec::COMPARISON
-                && (self.is_kw("ANY") || self.is_kw("SOME") || self.is_kw("ALL"))
+                && (self.is_kw(kw::ANY) || self.is_kw(kw::SOME) || self.is_kw(kw::ALL))
             {
-                let all = self.is_kw("ALL");
+                let all = self.is_kw(kw::ALL);
                 self.advance(); // ANY / SOME / ALL
                 let subquery = self.parse_query_subquery()?;
                 left = Expr::CompareSubquery {
@@ -817,7 +818,7 @@ impl<'sql> Parser<'sql> {
                 // sequence real TiDB's own parser does before consuming
                 // anything — a bare `SELECT next, value FROM t` (unrelated
                 // uses of these names) is unaffected.
-                b"NEXT" if self.is_kw_at(1, "VALUE") && self.is_kw_at(2, "FOR") => {
+                b"NEXT" if self.is_kw_at(1, kw::VALUE) && self.is_kw_at(2, kw::FOR) => {
                     self.advance(); // NEXT
                     self.advance(); // VALUE
                     self.advance(); // FOR

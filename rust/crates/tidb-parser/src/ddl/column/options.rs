@@ -20,6 +20,7 @@
 //! copying their grammar into a broad table parser.
 
 use tidb_ast::{AutoRandomOption, ColumnFormat, ColumnOption, ColumnStorage, InlineKeyOption};
+use tidb_lexer::kw;
 use tidb_charset::collation_name;
 use tidb_lexer::TokenKind;
 
@@ -32,39 +33,39 @@ impl<'sql> Parser<'sql> {
     pub(super) fn parse_column_options(&mut self) -> PResult<Vec<ColumnOption>> {
         let mut options = Vec::new();
         loop {
-            let option = if self.is_kw("NOT") {
+            let option = if self.is_kw(kw::NOT) {
                 self.advance();
-                self.expect_kw("NULL")?;
+                self.expect_kw(kw::NULL)?;
                 ColumnOption::NotNull
-            } else if self.is_kw("NULL") {
+            } else if self.is_kw(kw::NULL) {
                 self.advance();
                 ColumnOption::Null
-            } else if self.is_kw("PRIMARY") || self.is_kw("KEY") || self.is_kw("UNIQUE") {
+            } else if self.is_kw(kw::PRIMARY) || self.is_kw(kw::KEY) || self.is_kw(kw::UNIQUE) {
                 self.parse_inline_key_option()?
-            } else if self.is_kw("AUTO_INCREMENT") {
+            } else if self.is_kw(kw::AUTO_INCREMENT) {
                 self.advance();
                 ColumnOption::AutoIncrement
-            } else if self.is_kw("SERIAL") {
+            } else if self.is_kw(kw::SERIAL) {
                 // Go's option-level `SERIAL DEFAULT VALUE` is a macro that
                 // injects these two entries before the current UNIQUE entry.
                 // Keep their written source order rather than collapsing it
                 // into a synthetic type or execution-only flag.
                 self.advance();
-                self.expect_kw("DEFAULT")?;
-                self.expect_kw("VALUE")?;
+                self.expect_kw(kw::DEFAULT)?;
+                self.expect_kw(kw::VALUE)?;
                 options.push(ColumnOption::NotNull);
                 options.push(ColumnOption::AutoIncrement);
                 ColumnOption::InlineKey(InlineKeyOption::unique(false))
-            } else if self.is_kw("DEFAULT") {
+            } else if self.is_kw(kw::DEFAULT) {
                 self.advance();
                 ColumnOption::Default(self.parse_column_default_expression()?)
-            } else if self.is_kw("AS") || self.is_kw("GENERATED") {
+            } else if self.is_kw(kw::AS) || self.is_kw(kw::GENERATED) {
                 self.parse_generated_or_mariadb_row_option()?
-            } else if self.is_kw("ON") {
+            } else if self.is_kw(kw::ON) {
                 self.advance();
-                self.expect_kw("UPDATE")?;
+                self.expect_kw(kw::UPDATE)?;
                 ColumnOption::OnUpdate(self.parse_now_sym_option_fraction()?)
-            } else if self.is_kw("COMMENT") {
+            } else if self.is_kw(kw::COMMENT) {
                 self.advance();
                 let token = self.peek().clone();
                 if token.kind != TokenKind::Str {
@@ -72,7 +73,7 @@ impl<'sql> Parser<'sql> {
                 }
                 self.advance();
                 ColumnOption::Comment(self.decode_string(&token.text))
-            } else if self.is_kw("SECONDARY_ENGINE_ATTRIBUTE") {
+            } else if self.is_kw(kw::SECONDARY_ENGINE_ATTRIBUTE) {
                 self.advance();
                 self.accept_optional_equals();
                 let token = self.peek().clone();
@@ -83,7 +84,7 @@ impl<'sql> Parser<'sql> {
                 }
                 self.advance();
                 ColumnOption::SecondaryEngineAttribute(self.decode_string(&token.text))
-            } else if self.is_kw("COLLATE") {
+            } else if self.is_kw(kw::COLLATE) {
                 // Go's yacc action checks `HasCollateOption` only in the
                 // base/first-option production.  Consequently a duplicate
                 // COLLATE is rejected when the first option is COLLATE, but
@@ -112,7 +113,7 @@ impl<'sql> Parser<'sql> {
                     return Err(self.err_here("Multiple COLLATE clauses"));
                 }
                 ColumnOption::Collate(collation.to_owned())
-            } else if self.is_kw("CHECK") {
+            } else if self.is_kw(kw::CHECK) {
                 self.advance();
                 let (check, injected_not_null) = self.parse_check_constraint(None, true)?;
                 options.push(ColumnOption::Check(check));
@@ -120,38 +121,38 @@ impl<'sql> Parser<'sql> {
                     options.push(ColumnOption::NotNull);
                 }
                 continue;
-            } else if self.is_kw("CONSTRAINT")
-                && (self.is_kw_at(1, "CHECK")
-                    || (is_ident_like_name(self.peek_n(1)) && self.is_kw_at(2, "CHECK")))
+            } else if self.is_kw(kw::CONSTRAINT)
+                && (self.is_kw_at(1, kw::CHECK)
+                    || (is_ident_like_name(self.peek_n(1)) && self.is_kw_at(2, kw::CHECK)))
             {
                 // A non-CHECK `CONSTRAINT` belongs to the enclosing table
                 // grammar. Do not consume it merely because a column option
                 // loop happens to be active.
                 self.advance();
-                let name = if self.is_kw("CHECK") {
+                let name = if self.is_kw(kw::CHECK) {
                     None
                 } else {
                     Some(self.bump().text.into_owned())
                 };
-                self.expect_kw("CHECK")?;
+                self.expect_kw(kw::CHECK)?;
                 let (check, injected_not_null) = self.parse_check_constraint(name, true)?;
                 options.push(ColumnOption::Check(check));
                 if injected_not_null {
                     options.push(ColumnOption::NotNull);
                 }
                 continue;
-            } else if self.is_kw("REFERENCES") {
+            } else if self.is_kw(kw::REFERENCES) {
                 ColumnOption::Reference(self.parse_foreign_key_reference()?)
-            } else if self.is_kw("COLUMN_FORMAT") {
+            } else if self.is_kw(kw::COLUMN_FORMAT) {
                 self.advance();
                 ColumnOption::ColumnFormat(self.parse_column_format()?)
-            } else if self.is_kw("STORAGE") {
+            } else if self.is_kw(kw::STORAGE) {
                 self.advance();
                 // Go records a warning after this parse. Rust deliberately
                 // has no parser warning channel, so retain the exact AST
                 // payload without inventing a separate runtime side effect.
                 ColumnOption::Storage(self.parse_column_storage()?)
-            } else if self.is_kw("AUTO_RANDOM") {
+            } else if self.is_kw(kw::AUTO_RANDOM) {
                 self.advance();
                 ColumnOption::AutoRandom(self.parse_auto_random_option()?)
             } else {
@@ -164,13 +165,13 @@ impl<'sql> Parser<'sql> {
     }
 
     fn parse_column_format(&mut self) -> PResult<ColumnFormat> {
-        if self.is_kw("DEFAULT") {
+        if self.is_kw(kw::DEFAULT) {
             self.advance();
             Ok(ColumnFormat::Default)
-        } else if self.is_kw("FIXED") {
+        } else if self.is_kw(kw::FIXED) {
             self.advance();
             Ok(ColumnFormat::Fixed)
-        } else if self.is_kw("DYNAMIC") {
+        } else if self.is_kw(kw::DYNAMIC) {
             self.advance();
             Ok(ColumnFormat::Dynamic)
         } else {
@@ -179,13 +180,13 @@ impl<'sql> Parser<'sql> {
     }
 
     fn parse_column_storage(&mut self) -> PResult<ColumnStorage> {
-        if self.is_kw("DEFAULT") {
+        if self.is_kw(kw::DEFAULT) {
             self.advance();
             Ok(ColumnStorage::Default)
-        } else if self.is_kw("DISK") {
+        } else if self.is_kw(kw::DISK) {
             self.advance();
             Ok(ColumnStorage::Disk)
-        } else if self.is_kw("MEMORY") {
+        } else if self.is_kw(kw::MEMORY) {
             self.advance();
             Ok(ColumnStorage::Memory)
         } else {

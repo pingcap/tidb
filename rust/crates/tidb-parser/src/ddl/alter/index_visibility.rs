@@ -15,6 +15,7 @@
 //! Go `HandParser.parseAlterAlter`'s index-visibility branch.
 
 use tidb_ast::{AlterIndexVisibility, AlterTableAction, IndexVisibility};
+use tidb_lexer::kw;
 
 use crate::{PResult, Parser};
 
@@ -24,16 +25,16 @@ use crate::{PResult, Parser};
 /// branches (`CHECK`, `CONSTRAINT`, and column defaults) owned by their
 /// future typed leaves rather than accidentally accepting their prefixes.
 pub(crate) fn parse(parser: &mut Parser) -> PResult<Option<AlterTableAction>> {
-    if !(parser.is_kw("ALTER") && parser.is_kw_at(1, "INDEX")) {
+    if !(parser.is_kw(kw::ALTER) && parser.is_kw_at(1, kw::INDEX)) {
         return Ok(None);
     }
     parser.bump();
     parser.bump();
     let name = parser.parse_ident_like_name()?;
-    let visibility = if parser.is_kw("VISIBLE") {
+    let visibility = if parser.is_kw(kw::VISIBLE) {
         parser.bump();
         IndexVisibility::Visible
-    } else if parser.is_kw("INVISIBLE") {
+    } else if parser.is_kw(kw::INVISIBLE) {
         parser.bump();
         IndexVisibility::Invisible
     } else {

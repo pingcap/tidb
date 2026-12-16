@@ -15,6 +15,7 @@
 //! Go `HandParser.parseAlterPartition`'s terminal `PARTITION BY` branch.
 
 use tidb_ast::AlterPartitionAction;
+use tidb_lexer::kw;
 
 use crate::{PResult, Parser};
 
@@ -22,7 +23,7 @@ use crate::{PResult, Parser};
 /// named-partition action.  The caller owns ALTER TABLE's terminal ordering;
 /// CREATE TABLE continues to share the exact `TablePartitioning` grammar.
 pub(crate) fn parse(parser: &mut Parser) -> PResult<Option<AlterPartitionAction>> {
-    if !(parser.is_kw("PARTITION") && parser.is_kw_at(1, "BY")) {
+    if !(parser.is_kw(kw::PARTITION) && parser.is_kw_at(1, kw::BY)) {
         return Ok(None);
     }
     Ok(Some(AlterPartitionAction::Repartition(Box::new(

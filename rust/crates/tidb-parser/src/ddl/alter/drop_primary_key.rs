@@ -15,6 +15,7 @@
 //! Go `HandParser.parseAlterDrop`'s payload-free primary-key branch.
 
 use tidb_ast::{AlterTableAction, DropPrimaryKey};
+use tidb_lexer::kw;
 
 use crate::{PResult, Parser};
 
@@ -23,10 +24,10 @@ use crate::{PResult, Parser};
 /// This branch must precede generic `DROP {INDEX|KEY}` and column handling:
 /// Go gives primary-key removal a distinct `AlterTableDropPrimaryKey` action.
 pub(crate) fn parse(parser: &mut Parser) -> PResult<Option<AlterTableAction>> {
-    if !parser.is_kw("PRIMARY") {
+    if !parser.is_kw(kw::PRIMARY) {
         return Ok(None);
     }
     parser.bump();
-    parser.expect_kw("KEY")?;
+    parser.expect_kw(kw::KEY)?;
     Ok(Some(AlterTableAction::DropPrimaryKey(DropPrimaryKey)))
 }

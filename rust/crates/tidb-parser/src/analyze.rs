@@ -19,6 +19,7 @@ use tidb_ast::{
     AnalyzeOption, AnalyzeOptionKind, AnalyzeTableStmt, AnalyzeTarget, HistogramOperation,
 };
 use tidb_lexer::TokenKind;
+use tidb_lexer::kw;
 
 #[path = "analyze/incremental.rs"]
 mod incremental;
@@ -28,14 +29,14 @@ use crate::{is_ident_like_name, PResult, Parser};
 impl<'sql> Parser<'sql> {
     /// Parses Go's complete `AnalyzeTableStmt` grammar.
     pub(crate) fn parse_analyze_table(&mut self) -> PResult<AnalyzeTableStmt> {
-        self.expect_kw("ANALYZE")?;
-        let no_write_to_binlog = if self.is_kw("NO_WRITE_TO_BINLOG") || self.is_kw("LOCAL") {
+        self.expect_kw(kw::ANALYZE)?;
+        let no_write_to_binlog = if self.is_kw(kw::NO_WRITE_TO_BINLOG) || self.is_kw(kw::LOCAL) {
             self.advance();
             true
         } else {
             false
         };
-        self.expect_kw("TABLE")?;
+        self.expect_kw(kw::TABLE)?;
 
         self.parse_analyze_table_body(no_write_to_binlog)
     }
@@ -51,34 +52,34 @@ impl<'sql> Parser<'sql> {
         }
 
         let mut partitions = Vec::new();
-        if self.is_kw("PARTITION") {
+        if self.is_kw(kw::PARTITION) {
             self.advance();
             partitions = self.parse_ident_like_name_list()?;
         }
 
         let target =
-            if (self.is_kw("UPDATE") || self.is_kw("DROP")) && self.is_kw_at(1, "HISTOGRAM") {
-                let operation = if self.is_kw("UPDATE") {
+            if (self.is_kw(kw::UPDATE) || self.is_kw(kw::DROP)) && self.is_kw_at(1, kw::HISTOGRAM) {
+                let operation = if self.is_kw(kw::UPDATE) {
                     HistogramOperation::Update
                 } else {
                     HistogramOperation::Drop
                 };
                 self.advance();
                 self.advance();
-                self.expect_kw("ON")?;
+                self.expect_kw(kw::ON)?;
                 let columns = self.parse_analyze_simple_column_names()?;
                 AnalyzeTarget::Histogram { operation, columns }
-            } else if self.is_kw("INDEX") {
+            } else if self.is_kw(kw::INDEX) {
                 self.advance();
                 let mut indexes = Vec::new();
-                if self.is_kw("PRIMARY") {
+                if self.is_kw(kw::PRIMARY) {
                     indexes.push(self.bump().text.into_owned());
                 } else if is_ident_like_name(self.peek()) {
                     indexes.push(self.parse_ident_like_name()?);
                 }
                 while self.is_op(",") {
                     self.advance();
-                    if self.is_kw("PRIMARY") {
+                    if self.is_kw(kw::PRIMARY) {
                         indexes.push(self.bump().text.into_owned());
                     } else if is_ident_like_name(self.peek()) {
                         indexes.push(self.parse_ident_like_name()?);
@@ -87,15 +88,15 @@ impl<'sql> Parser<'sql> {
                     }
                 }
                 AnalyzeTarget::Index(indexes)
-            } else if self.is_kw("ALL") {
+            } else if self.is_kw(kw::ALL) {
                 self.advance();
-                self.expect_kw("COLUMNS")?;
+                self.expect_kw(kw::COLUMNS)?;
                 AnalyzeTarget::AllColumns
-            } else if self.is_kw("PREDICATE") {
+            } else if self.is_kw(kw::PREDICATE) {
                 self.advance();
-                self.expect_kw("COLUMNS")?;
+                self.expect_kw(kw::COLUMNS)?;
                 AnalyzeTarget::PredicateColumns
-            } else if self.is_kw("COLUMNS") {
+            } else if self.is_kw(kw::COLUMNS) {
                 self.advance();
                 let columns = self.parse_analyze_simple_column_names()?;
                 AnalyzeTarget::Columns(columns)
@@ -115,7 +116,7 @@ impl<'sql> Parser<'sql> {
 
     pub(crate) fn parse_analyze_options(&mut self) -> PResult<Vec<AnalyzeOption>> {
         let mut options = Vec::new();
-        if self.is_kw("WITH") {
+        if self.is_kw(kw::WITH) {
             self.advance();
             loop {
                 let token = self.peek().clone();
@@ -126,30 +127,30 @@ impl<'sql> Parser<'sql> {
                     return Err(self.err_here("expected ANALYZE option number"));
                 }
                 self.advance();
-                let kind = if self.is_kw("TOPN") {
+                let kind = if self.is_kw(kw::TOPN) {
                     self.advance();
                     AnalyzeOptionKind::TopN
-                } else if self.is_kw("BUCKETS") {
+                } else if self.is_kw(kw::BUCKETS) {
                     self.advance();
                     AnalyzeOptionKind::Buckets
-                } else if self.is_kw("CMSKETCH") {
+                } else if self.is_kw(kw::CMSKETCH) {
                     self.advance();
-                    if self.is_kw("WIDTH") {
+                    if self.is_kw(kw::WIDTH) {
                         self.advance();
                         AnalyzeOptionKind::CmSketchWidth
-                    } else if self.is_kw("DEPTH") {
+                    } else if self.is_kw(kw::DEPTH) {
                         self.advance();
                         AnalyzeOptionKind::CmSketchDepth
                     } else {
                         return Err(self.err_here("expected WIDTH or DEPTH after CMSKETCH"));
                     }
-                } else if self.is_kw("SAMPLES") {
+                } else if self.is_kw(kw::SAMPLES) {
                     self.advance();
                     AnalyzeOptionKind::Samples
-                } else if self.is_kw("SAMPLERATE") {
+                } else if self.is_kw(kw::SAMPLERATE) {
                     self.advance();
                     AnalyzeOptionKind::SampleRate
-                } else if self.is_kw("NDVRATE") {
+                } else if self.is_kw(kw::NDVRATE) {
                     self.advance();
                     AnalyzeOptionKind::NdvRate
                 } else {

@@ -20,6 +20,7 @@
 //! empty `ColumnOption.StrValue` for both local and omitted locality.
 
 use tidb_ast::{ColumnOption, InlineKeyOption, PrimaryKeyStorage};
+use tidb_lexer::kw;
 
 use crate::{PResult, Parser};
 
@@ -27,16 +28,16 @@ impl<'sql> Parser<'sql> {
     /// Parses one Go inline key option after the shared column-option
     /// dispatcher has identified `PRIMARY`, `KEY`, or `UNIQUE`.
     pub(super) fn parse_inline_key_option(&mut self) -> PResult<ColumnOption> {
-        if self.is_kw("PRIMARY") {
+        if self.is_kw(kw::PRIMARY) {
             self.advance();
-            self.expect_kw("KEY")?;
+            self.expect_kw(kw::KEY)?;
             return Ok(ColumnOption::InlineKey(InlineKeyOption::primary(
                 self.parse_inline_primary_key_storage(),
                 self.parse_inline_key_global_local(),
             )));
         }
 
-        if self.is_kw("KEY") {
+        if self.is_kw(kw::KEY) {
             // Go's `case primary, key` accepts bare KEY as a PRIMARY KEY
             // column option. It is not merely an alias in table constraints.
             self.advance();
@@ -46,8 +47,8 @@ impl<'sql> Parser<'sql> {
             )));
         }
 
-        self.expect_kw("UNIQUE")?;
-        if self.is_kw("KEY") {
+        self.expect_kw(kw::UNIQUE)?;
+        if self.is_kw(kw::KEY) {
             self.advance();
         }
         Ok(ColumnOption::InlineKey(InlineKeyOption::unique(
@@ -59,10 +60,10 @@ impl<'sql> Parser<'sql> {
     /// Go `parseColumnOptions`: `CLUSTERED`/`NONCLUSTERED`, then
     /// `parseGlobalLocalOption`.
     fn parse_inline_primary_key_storage(&mut self) -> Option<PrimaryKeyStorage> {
-        if self.is_kw("CLUSTERED") {
+        if self.is_kw(kw::CLUSTERED) {
             self.advance();
             Some(PrimaryKeyStorage::Clustered)
-        } else if self.is_kw("NONCLUSTERED") {
+        } else if self.is_kw(kw::NONCLUSTERED) {
             self.advance();
             Some(PrimaryKeyStorage::NonClustered)
         } else {
@@ -72,11 +73,11 @@ impl<'sql> Parser<'sql> {
 
     /// Direct port of Go `HandParser.parseGlobalLocalOption`.
     fn parse_inline_key_global_local(&mut self) -> bool {
-        if self.is_kw("GLOBAL") {
+        if self.is_kw(kw::GLOBAL) {
             self.advance();
             true
         } else {
-            if self.is_kw("LOCAL") {
+            if self.is_kw(kw::LOCAL) {
                 self.advance();
             }
             false

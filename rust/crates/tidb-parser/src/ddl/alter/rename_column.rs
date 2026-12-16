@@ -15,18 +15,19 @@
 //! Go `HandParser.parseAlterRename`'s column branch.
 
 use tidb_ast::{AlterTableAction, RenameColumn};
+use tidb_lexer::kw;
 
 use crate::{PResult, Parser};
 
 /// Parses only `RENAME COLUMN old TO new`.
 pub(crate) fn parse(parser: &mut Parser) -> PResult<Option<AlterTableAction>> {
-    if !(parser.is_kw("RENAME") && parser.is_kw_at(1, "COLUMN")) {
+    if !(parser.is_kw(kw::RENAME) && parser.is_kw_at(1, kw::COLUMN)) {
         return Ok(None);
     }
     parser.bump();
     parser.bump();
     let from = parser.parse_ident_like_name()?;
-    parser.expect_kw("TO")?;
+    parser.expect_kw(kw::TO)?;
     let to = parser.parse_ident_like_name()?;
     Ok(Some(AlterTableAction::RenameColumn(RenameColumn {
         from,

@@ -15,12 +15,13 @@
 //! `PredicateExpr` production family in `pkg/parser/parser.y`.
 
 use super::*;
+use tidb_lexer::kw;
 
 impl<'sql> Parser<'sql> {
     // ---- predicates ----
 
     pub(crate) fn parse_predicate(&mut self, left: Expr, not: bool) -> PResult<Expr> {
-        if self.is_kw("IN") {
+        if self.is_kw(kw::IN) {
             self.advance();
             // `IN (SELECT ...)` / `IN (WITH ... SELECT ...)` is a
             // subquery; otherwise a value list — see the `"(" =>` prefix
@@ -35,7 +36,7 @@ impl<'sql> Parser<'sql> {
             if self.is_op("(") && self.is_query_start_at(1) {
                 self.advance(); // (
                 let start = self.peek().offset;
-                let subquery = if self.is_kw("WITH") {
+                let subquery = if self.is_kw(kw::WITH) {
                     self.parse_with_select()?
                 } else {
                     self.parse_select_or_setopr()?
@@ -65,8 +66,8 @@ impl<'sql> Parser<'sql> {
                 list,
                 not,
             })
-        } else if self.is_kw("LIKE") || self.is_kw("ILIKE") {
-            let ilike = self.is_kw("ILIKE");
+        } else if self.is_kw(kw::LIKE) || self.is_kw(kw::ILIKE) {
+            let ilike = self.is_kw(kw::ILIKE);
             self.advance();
             // The pattern is a `SimpleExpr`, NOT a `bit_expr` — the source
             // production is `BitExpr LikeOrNotOp SimpleExpr
@@ -85,7 +86,7 @@ impl<'sql> Parser<'sql> {
                 ilike,
                 escape,
             })
-        } else if self.is_kw("REGEXP") || self.is_kw("RLIKE") {
+        } else if self.is_kw(kw::REGEXP) || self.is_kw(kw::RLIKE) {
             self.advance();
             // Same `SimpleExpr` pattern precedence as `LIKE` above:
             // `pkg/parser/expr_parser.go`'s `parseRegexpExpr` is
@@ -97,10 +98,10 @@ impl<'sql> Parser<'sql> {
                 pattern: Box::new(pattern),
                 not,
             })
-        } else if self.is_kw("BETWEEN") {
+        } else if self.is_kw(kw::BETWEEN) {
             self.advance();
             let low = self.parse_expr(prec::PREDICATE + 1)?;
-            self.expect_kw("AND")?;
+            self.expect_kw(kw::AND)?;
             let high = self.parse_expr(prec::PREDICATE)?;
             Ok(Expr::Between {
                 expr: Box::new(left),
@@ -122,7 +123,7 @@ impl<'sql> Parser<'sql> {
     /// `ESCAPE '\'`: Go keeps `EscapeExplicit`, which decides whether
     /// NO_BACKSLASH_ESCAPES may drop the escape.
     fn parse_opt_escape_clause(&mut self) -> PResult<Option<u8>> {
-        if !self.is_kw("ESCAPE") {
+        if !self.is_kw(kw::ESCAPE) {
             return Ok(None);
         }
         self.advance();
@@ -145,21 +146,21 @@ impl<'sql> Parser<'sql> {
     /// (`true`), while `IS [NOT] TRUE/FALSE/UNKNOWN` sit at expression level
     /// and do NOT chain (`false`, including UNKNOWN despite its Null node).
     pub(crate) fn parse_is_expr(&mut self, left: Expr) -> PResult<(Expr, bool)> {
-        self.expect_kw("IS")?;
-        let not = self.is_kw("NOT");
+        self.expect_kw(kw::IS)?;
+        let not = self.is_kw(kw::NOT);
         if not {
             self.advance();
         }
-        let (target, chainable) = if self.is_kw("NULL") {
+        let (target, chainable) = if self.is_kw(kw::NULL) {
             self.advance();
             (IsTarget::Null, true)
-        } else if self.is_kw("TRUE") {
+        } else if self.is_kw(kw::TRUE) {
             self.advance();
             (IsTarget::True, false)
-        } else if self.is_kw("FALSE") {
+        } else if self.is_kw(kw::FALSE) {
             self.advance();
             (IsTarget::False, false)
-        } else if self.is_kw("UNKNOWN") {
+        } else if self.is_kw(kw::UNKNOWN) {
             // `IS [NOT] UNKNOWN` is the same node as `IS [NOT] NULL` in the Go
             // AST (IsNullExpr), and restores as NULL — but it still does not
             // chain (Go `expr_parser.go:738`).

@@ -15,7 +15,8 @@
 //! The no-`ON` role branches of Go's `parseGrantStmt` and `parseRevokeStmt`.
 
 use tidb_ast::{GrantRoleStmt, RevokeRoleStmt, RoleIdentity};
-use tidb_lexer::{is_reserved, TokenKind};
+use tidb_lexer::kw;
+use tidb_lexer::TokenKind;
 
 use crate::{PResult, Parser};
 
@@ -24,7 +25,7 @@ impl<'sql> Parser<'sql> {
     /// before consuming anything. `ALL` remains on the existing privilege
     /// path because `REVOKE ALL, GRANT OPTION` is a separate Go conversion.
     pub(crate) fn starts_role_membership(&self, terminator: &str) -> bool {
-        if self.is_kw_at(1, "PROXY") || self.is_kw_at(1, "ALL") {
+        if self.is_kw_at(1, kw::PROXY) || self.is_kw_at(1, kw::ALL) {
             return false;
         }
         for offset in 1..=64 {
@@ -40,9 +41,9 @@ impl<'sql> Parser<'sql> {
     }
 
     pub(crate) fn parse_grant_role_stmt(&mut self) -> PResult<GrantRoleStmt> {
-        self.expect_kw("GRANT")?;
+        self.expect_kw(kw::GRANT)?;
         let roles = self.parse_grant_revoke_role_list()?;
-        self.expect_kw("TO")?;
+        self.expect_kw(kw::TO)?;
         Ok(GrantRoleStmt {
             roles,
             users: self.parse_grant_revoke_role_users()?,
@@ -50,9 +51,9 @@ impl<'sql> Parser<'sql> {
     }
 
     pub(crate) fn parse_revoke_role_stmt(&mut self) -> PResult<RevokeRoleStmt> {
-        self.expect_kw("REVOKE")?;
+        self.expect_kw(kw::REVOKE)?;
         let roles = self.parse_grant_revoke_role_list()?;
-        self.expect_kw("FROM")?;
+        self.expect_kw(kw::FROM)?;
         Ok(RevokeRoleStmt {
             roles,
             users: self.parse_grant_revoke_role_users()?,
@@ -88,7 +89,7 @@ impl<'sql> Parser<'sql> {
                 self.advance();
                 self.decode_string(&token.text)
             }
-            TokenKind::Keyword if !is_reserved(&token.text) && composed => {
+            TokenKind::Keyword if !crate::keyword_token_reserved(&token) && composed => {
                 self.bump().text.into_owned()
             }
             _ => return Err(self.err_here("expected a role name")),

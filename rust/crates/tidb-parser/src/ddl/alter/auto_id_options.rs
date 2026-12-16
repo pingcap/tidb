@@ -15,6 +15,7 @@
 //! Go `parseAlterTableOptions` leaves for AUTO_ID_CACHE and AUTO_RANDOM_BASE.
 
 use tidb_ast::{AlterTableAction, TableOption};
+use tidb_lexer::kw;
 
 use crate::{PResult, Parser};
 
@@ -22,19 +23,19 @@ use crate::{PResult, Parser};
 /// Ordinary auto-ID options flow through the shared table-option loop so they
 /// compose with every adjacent option in one Go `AlterTableOption` spec.
 pub(crate) fn parse(parser: &mut Parser) -> PResult<Option<AlterTableAction>> {
-    if !parser.is_kw("FORCE")
-        || (!parser.is_kw_at(1, "AUTO_INCREMENT") && !parser.is_kw_at(1, "AUTO_RANDOM_BASE"))
+    if !parser.is_kw(kw::FORCE)
+        || (!parser.is_kw_at(1, kw::AUTO_INCREMENT) && !parser.is_kw_at(1, kw::AUTO_RANDOM_BASE))
     {
         return Ok(None);
     }
     parser.bump();
 
-    let option = if parser.is_kw("AUTO_INCREMENT") {
+    let option = if parser.is_kw(kw::AUTO_INCREMENT) {
         parser.bump();
         parser.accept_optional_equals();
         let value = parser.parse_table_option_integer("AUTO_INCREMENT")?;
         TableOption::ForceAutoIncrement(value)
-    } else if parser.is_kw("AUTO_RANDOM_BASE") {
+    } else if parser.is_kw(kw::AUTO_RANDOM_BASE) {
         parser.bump();
         parser.accept_optional_equals();
         let value = parser.parse_table_option_integer("AUTO_RANDOM_BASE")?;

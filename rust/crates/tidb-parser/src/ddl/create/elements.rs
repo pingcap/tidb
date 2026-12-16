@@ -20,6 +20,7 @@
 //! and typed AST construction.
 
 use tidb_ast::{ColumnDef, IndexConstraintKind, TableConstraint};
+use tidb_lexer::kw;
 
 use crate::{is_name_or_keyword, PResult, Parser};
 
@@ -33,7 +34,7 @@ impl<'sql> Parser<'sql> {
         let mut columns = Vec::new();
         let mut table_constraints = Vec::new();
         loop {
-            if self.is_kw("KEY") || self.is_kw("INDEX") {
+            if self.is_kw(kw::KEY) || self.is_kw(kw::INDEX) {
                 let kind = IndexConstraintKind::Index;
                 self.advance();
                 let if_not_exists = self.parse_if_not_exists()?;
@@ -46,9 +47,9 @@ impl<'sql> Parser<'sql> {
                     is_empty_index,
                     true,
                 )?));
-            } else if self.is_kw("VECTOR") {
+            } else if self.is_kw(kw::VECTOR) {
                 self.advance();
-                self.expect_kw("INDEX")?;
+                self.expect_kw(kw::INDEX)?;
                 let if_not_exists = self.parse_if_not_exists()?;
                 let name = self.parse_optional_index_name()?;
                 let is_empty_index = name.as_deref() == Some("");
@@ -59,9 +60,9 @@ impl<'sql> Parser<'sql> {
                     is_empty_index,
                     true,
                 )?));
-            } else if self.is_kw("FULLTEXT") {
+            } else if self.is_kw(kw::FULLTEXT) {
                 self.advance();
-                if self.is_kw("KEY") || self.is_kw("INDEX") {
+                if self.is_kw(kw::KEY) || self.is_kw(kw::INDEX) {
                     self.advance();
                 }
                 let name = self.parse_optional_index_name()?;
@@ -72,9 +73,9 @@ impl<'sql> Parser<'sql> {
                     false,
                     false,
                 )?));
-            } else if self.is_kw("COLUMNAR") {
+            } else if self.is_kw(kw::COLUMNAR) {
                 self.advance();
-                self.expect_kw("INDEX")?;
+                self.expect_kw(kw::INDEX)?;
                 let if_not_exists = self.parse_if_not_exists()?;
                 let name = self.parse_optional_index_name()?;
                 let is_empty_index = name.as_deref() == Some("");
@@ -85,7 +86,7 @@ impl<'sql> Parser<'sql> {
                     is_empty_index,
                     true,
                 )?));
-            } else if self.is_kw("GLOBAL") || self.is_kw("LOCAL") {
+            } else if self.is_kw(kw::GLOBAL) || self.is_kw(kw::LOCAL) {
                 return Err(self.err_here("expected index constraint kind"));
             } else if self.is_table_constraint_start() {
                 table_constraints.push(self.parse_table_constraint()?);
@@ -104,23 +105,23 @@ impl<'sql> Parser<'sql> {
     }
 
     pub(crate) fn is_table_constraint_start(&self) -> bool {
-        self.is_kw("CONSTRAINT")
-            || self.is_kw("PRIMARY")
-            || self.is_kw("UNIQUE")
-            || self.is_kw("KEY")
-            || self.is_kw("INDEX")
-            || self.is_kw("FULLTEXT")
-            || self.is_kw("VECTOR")
-            || self.is_kw("COLUMNAR")
-            || self.is_kw("CHECK")
-            || self.is_kw("FOREIGN")
+        self.is_kw(kw::CONSTRAINT)
+            || self.is_kw(kw::PRIMARY)
+            || self.is_kw(kw::UNIQUE)
+            || self.is_kw(kw::KEY)
+            || self.is_kw(kw::INDEX)
+            || self.is_kw(kw::FULLTEXT)
+            || self.is_kw(kw::VECTOR)
+            || self.is_kw(kw::COLUMNAR)
+            || self.is_kw(kw::CHECK)
+            || self.is_kw(kw::FOREIGN)
     }
 
     /// Dispatches the prefix grammar that chooses the existing typed
     /// index/check/foreign-key leaves. It intentionally owns no payload
     /// grammar itself.
     pub(crate) fn parse_table_constraint(&mut self) -> PResult<TableConstraint> {
-        let constraint_name = if self.is_kw("CONSTRAINT") {
+        let constraint_name = if self.is_kw(kw::CONSTRAINT) {
             self.advance();
             if self.is_ident_like_name() {
                 Some(self.parse_ident_like_name()?)
@@ -130,9 +131,9 @@ impl<'sql> Parser<'sql> {
         } else {
             None
         };
-        if self.is_kw("PRIMARY") {
+        if self.is_kw(kw::PRIMARY) {
             self.advance();
-            self.expect_kw("KEY")?;
+            self.expect_kw(kw::KEY)?;
             let inline_name = self.parse_optional_index_name()?;
             let name = constraint_name.or(inline_name);
             let is_empty_index = name.as_deref() == Some("");
@@ -143,9 +144,9 @@ impl<'sql> Parser<'sql> {
                 is_empty_index,
                 true,
             )?))
-        } else if self.is_kw("UNIQUE") {
+        } else if self.is_kw(kw::UNIQUE) {
             self.advance();
-            if self.is_kw("KEY") || self.is_kw("INDEX") {
+            if self.is_kw(kw::KEY) || self.is_kw(kw::INDEX) {
                 self.advance();
             }
             let inline_name = self.parse_optional_index_name()?;
@@ -158,7 +159,7 @@ impl<'sql> Parser<'sql> {
                 is_empty_index,
                 true,
             )?))
-        } else if self.is_kw("KEY") || self.is_kw("INDEX") {
+        } else if self.is_kw(kw::KEY) || self.is_kw(kw::INDEX) {
             self.advance();
             let if_not_exists = self.parse_if_not_exists()?;
             let inline_name = self.parse_optional_index_name()?;
@@ -171,9 +172,9 @@ impl<'sql> Parser<'sql> {
                 is_empty_index,
                 true,
             )?))
-        } else if self.is_kw("FULLTEXT") {
+        } else if self.is_kw(kw::FULLTEXT) {
             self.advance();
-            if self.is_kw("KEY") || self.is_kw("INDEX") {
+            if self.is_kw(kw::KEY) || self.is_kw(kw::INDEX) {
                 self.advance();
             }
             let inline_name = self.parse_optional_index_name()?;
@@ -184,9 +185,9 @@ impl<'sql> Parser<'sql> {
                 false,
                 false,
             )?))
-        } else if self.is_kw("VECTOR") {
+        } else if self.is_kw(kw::VECTOR) {
             self.advance();
-            self.expect_kw("INDEX")?;
+            self.expect_kw(kw::INDEX)?;
             let if_not_exists = self.parse_if_not_exists()?;
             let inline_name = self.parse_optional_index_name()?;
             let name = constraint_name.or(inline_name);
@@ -198,9 +199,9 @@ impl<'sql> Parser<'sql> {
                 is_empty_index,
                 true,
             )?))
-        } else if self.is_kw("COLUMNAR") {
+        } else if self.is_kw(kw::COLUMNAR) {
             self.advance();
-            self.expect_kw("INDEX")?;
+            self.expect_kw(kw::INDEX)?;
             let if_not_exists = self.parse_if_not_exists()?;
             let inline_name = self.parse_optional_index_name()?;
             let name = constraint_name.or(inline_name);
@@ -212,14 +213,14 @@ impl<'sql> Parser<'sql> {
                 is_empty_index,
                 true,
             )?))
-        } else if self.is_kw("CHECK") {
+        } else if self.is_kw(kw::CHECK) {
             self.advance();
             let (check, injected_not_null) = self.parse_check_constraint(constraint_name, false)?;
             debug_assert!(!injected_not_null);
             Ok(TableConstraint::Check(check))
-        } else if self.is_kw("FOREIGN") {
+        } else if self.is_kw(kw::FOREIGN) {
             self.advance();
-            self.expect_kw("KEY")?;
+            self.expect_kw(kw::KEY)?;
             let if_not_exists = self.parse_if_not_exists()?;
             let inline_name = if self.is_ident_like_name() {
                 Some(self.parse_ident_like_name()?)

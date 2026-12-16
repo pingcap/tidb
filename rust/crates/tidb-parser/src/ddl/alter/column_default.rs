@@ -15,6 +15,7 @@
 //! Go `HandParser.parseAlterAlter`'s ALTER-column-default branch.
 
 use tidb_ast::{AlterColumnDefault, AlterTableAction, Expr, UnaryOp};
+use tidb_lexer::kw;
 use tidb_lexer::TokenKind;
 
 use crate::{prec, PResult, Parser};
@@ -25,21 +26,21 @@ use crate::{prec, PResult, Parser};
 /// parenthesized form may use the general expression grammar. CHECK,
 /// CONSTRAINT, and INDEX prefixes remain owned by their preceding leaves.
 pub(crate) fn parse(parser: &mut Parser) -> PResult<Option<AlterTableAction>> {
-    if !parser.is_kw("ALTER")
-        || parser.is_kw_at(1, "INDEX")
-        || parser.is_kw_at(1, "CHECK")
-        || parser.is_kw_at(1, "CONSTRAINT")
+    if !parser.is_kw(kw::ALTER)
+        || parser.is_kw_at(1, kw::INDEX)
+        || parser.is_kw_at(1, kw::CHECK)
+        || parser.is_kw_at(1, kw::CONSTRAINT)
     {
         return Ok(None);
     }
     parser.bump();
-    if parser.is_kw("COLUMN") {
+    if parser.is_kw(kw::COLUMN) {
         parser.bump();
     }
     let name = parser.parse_column_name_path()?;
-    let default_value = if parser.is_kw("SET") {
+    let default_value = if parser.is_kw(kw::SET) {
         parser.bump();
-        parser.expect_kw("DEFAULT")?;
+        parser.expect_kw(kw::DEFAULT)?;
         Some(if parser.is_op("(") {
             parser.bump();
             let expression = parser.parse_expr(prec::NONE)?;
@@ -48,9 +49,9 @@ pub(crate) fn parse(parser: &mut Parser) -> PResult<Option<AlterTableAction>> {
         } else {
             parse_signed_literal(parser)?
         })
-    } else if parser.is_kw("DROP") {
+    } else if parser.is_kw(kw::DROP) {
         parser.bump();
-        parser.expect_kw("DEFAULT")?;
+        parser.expect_kw(kw::DEFAULT)?;
         None
     } else {
         return Err(parser.err_here("expected SET DEFAULT or DROP DEFAULT"));
@@ -92,7 +93,7 @@ fn parse_signed_literal(parser: &mut Parser) -> PResult<Expr> {
             | TokenKind::CharsetIntroducer
             | TokenKind::HexLit
             | TokenKind::BitLit
-    ) && !(parser.is_kw("NULL") || parser.is_kw("TRUE") || parser.is_kw("FALSE"))
+    ) && !(parser.is_kw(kw::NULL) || parser.is_kw(kw::TRUE) || parser.is_kw(kw::FALSE))
     {
         return Err(parser.err_here("expected default literal"));
     }

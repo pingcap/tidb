@@ -20,6 +20,7 @@
 //! generated parser.
 
 use super::*;
+use tidb_lexer::kw;
 
 impl<'sql> Parser<'sql> {
     /// Parses one hint inside a `/*+ ... */` comment, dispatching on the
@@ -673,7 +674,7 @@ impl<'sql> Parser<'sql> {
             None
         };
         let mut partitions = Vec::new();
-        if self.is_kw("PARTITION") {
+        if self.is_kw(kw::PARTITION) {
             self.advance();
             self.expect_op("(")?;
             partitions.push(self.parse_charset_name()?);

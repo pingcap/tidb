@@ -291,14 +291,17 @@ impl<'a> Normalizer<'a> {
             TokenKind::Op if token.text == "?" => Kind::Param,
             _ => Kind::Other,
         };
+        // A keyword's lowercase spelling is the lexer's shared one; only
+        // other text is lowercased (and copied) when it has capitals.
+        if kind == Kind::Keyword && !token.keyword.is_none() {
+            return NormalToken { kind, literal: Cow::Borrowed(token.keyword.lower()) };
+        }
         let literal = match kind {
             Kind::String => string_literal(raw),
             Kind::UserVar => variable_literal(raw),
             Kind::NullLiteral => Cow::Borrowed(raw),
             _ => token.text,
         };
-        // A keyword's lowercase spelling is the lexer's shared one; only
-        // other text is lowercased (and copied) when it has capitals.
         let literal = match (kind, &literal) {
             (Kind::Keyword, Cow::Borrowed(text)) => tidb_lexer::keyword_lowercase(text)
                 .map_or_else(|| lowercase(literal), Cow::Borrowed),

@@ -15,6 +15,7 @@
 //! Field-type parsing shared by CREATE and ALTER column definitions.
 
 use tidb_ast::{ColumnType, ColumnTypeArg};
+use tidb_lexer::kw;
 use tidb_charset::known_charset_name;
 use tidb_lexer::TokenKind;
 
@@ -28,30 +29,30 @@ impl<'sql> Parser<'sql> {
     /// it, and `ZEROFILL` sets both flags. `BIT` deliberately never accepts
     /// them (see below).
     pub(crate) fn parse_column_type(&mut self) -> PResult<ColumnType> {
-        let accepts_double_precision = self.is_kw("DOUBLE") || self.is_kw("FLOAT8");
-        let char_type = self.is_kw("CHAR") || self.is_kw("CHARACTER") || self.is_kw("NCHAR");
-        let national_type = self.is_kw("NATIONAL");
-        let long_type = self.is_kw("LONG");
+        let accepts_double_precision = self.is_kw(kw::DOUBLE) || self.is_kw(kw::FLOAT8);
+        let char_type = self.is_kw(kw::CHAR) || self.is_kw(kw::CHARACTER) || self.is_kw(kw::NCHAR);
+        let national_type = self.is_kw(kw::NATIONAL);
+        let long_type = self.is_kw(kw::LONG);
         // MariaDB's UUID pseudo-type is accepted only when the compatibility
         // mode is enabled. Go's branch materializes it as CHAR(36), rather
         // than carrying a distinct type through the AST.
-        let uuid_type = self.is_kw("UUID");
+        let uuid_type = self.is_kw(kw::UUID);
         let (mut name, boolean_alias, year_type, mut requires_type_arg) =
-            if self.is_kw("TINYINT") || self.is_kw("INT1") {
+            if self.is_kw(kw::TINYINT) || self.is_kw(kw::INT1) {
                 ("TINYINT", false, false, false)
-            } else if self.is_kw("SMALLINT") || self.is_kw("INT2") {
+            } else if self.is_kw(kw::SMALLINT) || self.is_kw(kw::INT2) {
                 ("SMALLINT", false, false, false)
-            } else if self.is_kw("MEDIUMINT") || self.is_kw("INT3") || self.is_kw("MIDDLEINT") {
+            } else if self.is_kw(kw::MEDIUMINT) || self.is_kw(kw::INT3) || self.is_kw(kw::MIDDLEINT) {
                 ("MEDIUMINT", false, false, false)
-            } else if self.is_kw("INT") || self.is_kw("INTEGER") || self.is_kw("INT4") {
+            } else if self.is_kw(kw::INT) || self.is_kw(kw::INTEGER) || self.is_kw(kw::INT4) {
                 ("INT", false, false, false)
-            } else if self.is_kw("BIGINT") || self.is_kw("INT8") {
+            } else if self.is_kw(kw::BIGINT) || self.is_kw(kw::INT8) {
                 ("BIGINT", false, false, false)
-            } else if self.is_kw("FLOAT") || self.is_kw("FLOAT4") {
+            } else if self.is_kw(kw::FLOAT) || self.is_kw(kw::FLOAT4) {
                 ("FLOAT", false, false, false)
-            } else if self.is_kw("DOUBLE") || self.is_kw("FLOAT8") {
+            } else if self.is_kw(kw::DOUBLE) || self.is_kw(kw::FLOAT8) {
                 ("DOUBLE", false, false, false)
-            } else if self.is_kw("REAL") {
+            } else if self.is_kw(kw::REAL) {
                 (
                     if self.real_as_float {
                         "FLOAT"
@@ -62,9 +63,9 @@ impl<'sql> Parser<'sql> {
                     false,
                     false,
                 )
-            } else if self.is_kw("VARCHAR") || self.is_kw("VARCHARACTER") {
+            } else if self.is_kw(kw::VARCHAR) || self.is_kw(kw::VARCHARACTER) {
                 ("VARCHAR", false, false, true)
-            } else if self.is_kw("NVARCHAR") {
+            } else if self.is_kw(kw::NVARCHAR) {
                 // Go's NVARCHAR alias is a mandatory-length VARCHAR.
                 ("VARCHAR", false, false, true)
             } else if char_type {
@@ -74,17 +75,17 @@ impl<'sql> Parser<'sql> {
                 // following CHAR/CHARACTER/VARCHAR/VARCHARACTER spelling is
                 // resolved below after the prefix token is consumed.
                 ("NATIONAL", false, false, false)
-            } else if self.is_kw("BINARY") {
+            } else if self.is_kw(kw::BINARY) {
                 ("BINARY", false, false, false)
-            } else if self.is_kw("VARBINARY") {
+            } else if self.is_kw(kw::VARBINARY) {
                 ("VARBINARY", false, false, false)
-            } else if self.is_kw("DEC")
-                || self.is_kw("DECIMAL")
-                || self.is_kw("NUMERIC")
-                || self.is_kw("FIXED")
+            } else if self.is_kw(kw::DEC)
+                || self.is_kw(kw::DECIMAL)
+                || self.is_kw(kw::NUMERIC)
+                || self.is_kw(kw::FIXED)
             {
                 ("DECIMAL", false, false, false)
-            } else if self.is_kw("TEXT") {
+            } else if self.is_kw(kw::TEXT) {
                 ("TEXT", false, false, false)
             // Go's `parseFieldType` distinguishes the byte-oriented BLOB
             // family from the character-oriented TEXT family even though their
@@ -93,19 +94,19 @@ impl<'sql> Parser<'sql> {
             // rewriting (`TEXT BYTE`, trailing `BINARY`, etc.) needs a distinct
             // field-type representation and deliberately stays outside this
             // translation slice.
-            } else if self.is_kw("TINYBLOB") {
+            } else if self.is_kw(kw::TINYBLOB) {
                 ("TINYBLOB", false, false, false)
-            } else if self.is_kw("BLOB") {
+            } else if self.is_kw(kw::BLOB) {
                 ("BLOB", false, false, false)
-            } else if self.is_kw("MEDIUMBLOB") {
+            } else if self.is_kw(kw::MEDIUMBLOB) {
                 ("MEDIUMBLOB", false, false, false)
-            } else if self.is_kw("LONGBLOB") {
+            } else if self.is_kw(kw::LONGBLOB) {
                 ("LONGBLOB", false, false, false)
-            } else if self.is_kw("TINYTEXT") {
+            } else if self.is_kw(kw::TINYTEXT) {
                 ("TINYTEXT", false, false, false)
-            } else if self.is_kw("MEDIUMTEXT") {
+            } else if self.is_kw(kw::MEDIUMTEXT) {
                 ("MEDIUMTEXT", false, false, false)
-            } else if self.is_kw("LONGTEXT") {
+            } else if self.is_kw(kw::LONGTEXT) {
                 ("LONGTEXT", false, false, false)
             } else if long_type {
                 // Go's LONG branch resolves the following compatibility spelling
@@ -113,12 +114,12 @@ impl<'sql> Parser<'sql> {
                 // family: LONG VARBINARY/BYTE is binary MEDIUMBLOB; every other
                 // accepted LONG spelling is character MEDIUMTEXT.
                 ("MEDIUMTEXT", false, false, false)
-            } else if self.is_kw("JSON") {
+            } else if self.is_kw(kw::JSON) {
                 ("JSON", false, false, false)
-            } else if self.is_kw("VECTOR") {
+            } else if self.is_kw(kw::VECTOR) {
                 ("VECTOR", false, false, false)
-            } else if self.is_kw("SPATIAL")
-                || self.is_kw("POINT")
+            } else if self.is_kw(kw::SPATIAL)
+                || self.is_kw(kw::POINT)
                 || geometry_type_name(self.peek()).is_some()
             {
                 // Go's `spatial, point` branch and its identifier-based
@@ -126,23 +127,23 @@ impl<'sql> Parser<'sql> {
                 // payload.  Keep the canonical restore spelling here rather
                 // than retaining the source alias (`POINT`, `POLYGON`, ...).
                 ("GEOMETRY", false, false, false)
-            } else if self.is_kw("DATE") {
+            } else if self.is_kw(kw::DATE) {
                 ("DATE", false, false, false)
-            } else if self.is_kw("DATETIME") {
+            } else if self.is_kw(kw::DATETIME) {
                 ("DATETIME", false, false, false)
-            } else if self.is_kw("TIME") {
+            } else if self.is_kw(kw::TIME) {
                 ("TIME", false, false, false)
-            } else if self.is_kw("TIMESTAMP") {
+            } else if self.is_kw(kw::TIMESTAMP) {
                 ("TIMESTAMP", false, false, false)
-            } else if self.is_kw("YEAR") || self.is_kw("SQL_TSI_YEAR") {
+            } else if self.is_kw(kw::YEAR) || self.is_kw(kw::SQL_TSI_YEAR) {
                 ("YEAR", false, true, false)
-            } else if self.is_kw("BIT") {
+            } else if self.is_kw(kw::BIT) {
                 ("BIT", false, false, false)
-            } else if self.is_kw("ENUM") {
+            } else if self.is_kw(kw::ENUM) {
                 ("ENUM", false, false, false)
-            } else if self.is_kw("SET") {
+            } else if self.is_kw(kw::SET) {
                 ("SET", false, false, false)
-            } else if self.is_kw("BOOL") || self.is_kw("BOOLEAN") {
+            } else if self.is_kw(kw::BOOL) || self.is_kw(kw::BOOLEAN) {
                 ("TINYINT", true, false, false)
             } else if uuid_type {
                 if !self.enable_mariadb {
@@ -166,16 +167,16 @@ impl<'sql> Parser<'sql> {
             // Go's `parseFieldType` accepts NATIONAL CHAR/CHARACTER with an
             // optional length, and NATIONAL VARCHAR/VARCHARACTER with a
             // required length. NATIONAL CHAR VARYING promotes to VARCHAR.
-            if self.is_kw("CHAR") || self.is_kw("CHARACTER") {
+            if self.is_kw(kw::CHAR) || self.is_kw(kw::CHARACTER) {
                 self.advance();
-                if self.is_kw("VARYING") || self.is_kw("VARCHAR") || self.is_kw("VARCHARACTER") {
+                if self.is_kw(kw::VARYING) || self.is_kw(kw::VARCHAR) || self.is_kw(kw::VARCHARACTER) {
                     self.advance();
                     name = "VARCHAR";
                     requires_type_arg = true;
                 } else {
                     name = "CHAR";
                 }
-            } else if self.is_kw("VARCHAR") || self.is_kw("VARCHARACTER") {
+            } else if self.is_kw(kw::VARCHAR) || self.is_kw(kw::VARCHARACTER) {
                 self.advance();
                 name = "VARCHAR";
                 requires_type_arg = true;
@@ -185,7 +186,7 @@ impl<'sql> Parser<'sql> {
                 ));
             }
         } else if char_type
-            && (self.is_kw("VARYING") || self.is_kw("VARCHAR") || self.is_kw("VARCHARACTER"))
+            && (self.is_kw(kw::VARYING) || self.is_kw(kw::VARCHAR) || self.is_kw(kw::VARCHARACTER))
         {
             self.advance();
             name = "VARCHAR";
@@ -195,12 +196,12 @@ impl<'sql> Parser<'sql> {
         // is intentionally not consumed; only its `... CHAR VARYING` form
         // is a LONG spelling, exactly like `parseFieldType`.
         if long_type {
-            if self.is_kw("VARBINARY") || self.is_kw("BYTE") {
+            if self.is_kw(kw::VARBINARY) || self.is_kw(kw::BYTE) {
                 self.advance();
                 name = "MEDIUMBLOB";
-            } else if self.is_kw("VARCHAR") || self.is_kw("VARCHARACTER") {
+            } else if self.is_kw(kw::VARCHAR) || self.is_kw(kw::VARCHARACTER) {
                 self.advance();
-            } else if (self.is_kw("CHAR") || self.is_kw("CHARACTER")) && self.is_kw_at(1, "VARYING")
+            } else if (self.is_kw(kw::CHAR) || self.is_kw(kw::CHARACTER)) && self.is_kw_at(1, kw::VARYING)
             {
                 self.advance();
                 self.advance();
@@ -209,7 +210,7 @@ impl<'sql> Parser<'sql> {
         // The yacc production accepts PRECISION only after DOUBLE/FLOAT8;
         // `REAL PRECISION` remains invalid, exactly as Go's separate REAL
         // branch leaves PRECISION unconsumed.
-        if accepts_double_precision && self.is_kw("PRECISION") {
+        if accepts_double_precision && self.is_kw(kw::PRECISION) {
             self.advance();
         }
         let mut args: Vec<ColumnTypeArg> = Vec::new();
@@ -219,7 +220,7 @@ impl<'sql> Parser<'sql> {
         // is deliberately a parse error rather than a second vector type.
         if name == "VECTOR" && self.is_op("<") {
             self.advance();
-            if self.is_kw("FLOAT") || self.is_kw("FLOAT4") {
+            if self.is_kw(kw::FLOAT) || self.is_kw(kw::FLOAT4) {
                 self.advance();
             } else {
                 return Err(self.err_here("only VECTOR<FLOAT> is supported"));
@@ -372,13 +373,13 @@ impl<'sql> Parser<'sql> {
         let mut unsigned = false;
         let mut zerofill = false;
         loop {
-            if self.is_kw("UNSIGNED") {
+            if self.is_kw(kw::UNSIGNED) {
                 self.advance();
                 unsigned = true;
-            } else if self.is_kw("SIGNED") {
+            } else if self.is_kw(kw::SIGNED) {
                 self.advance();
                 unsigned = false;
-            } else if self.is_kw("ZEROFILL") {
+            } else if self.is_kw(kw::ZEROFILL) {
                 self.advance();
                 zerofill = true;
                 unsigned = true;

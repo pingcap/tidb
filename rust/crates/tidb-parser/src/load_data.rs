@@ -19,6 +19,7 @@ use tidb_ast::{
     LoadDataStmt,
 };
 use tidb_charset::known_charset_name;
+use tidb_lexer::kw;
 use tidb_lexer::TokenKind;
 
 use crate::{PResult, Parser};
@@ -30,32 +31,32 @@ impl<'sql> Parser<'sql> {
     /// pipeline remain an executor concern. The seed executor rejects this
     /// typed statement before transaction or catalog mutation.
     pub(crate) fn parse_load_data(&mut self) -> PResult<LoadDataStmt> {
-        self.expect_kw("LOAD")?;
-        self.expect_kw("DATA")?;
-        let low_priority = if self.is_kw("LOW_PRIORITY") {
+        self.expect_kw(kw::LOAD)?;
+        self.expect_kw(kw::DATA)?;
+        let low_priority = if self.is_kw(kw::LOW_PRIORITY) {
             self.advance();
             true
         } else {
             false
         };
-        let local = if self.is_kw("LOCAL") {
+        let local = if self.is_kw(kw::LOCAL) {
             self.advance();
             true
         } else {
             false
         };
-        self.expect_kw("INFILE")?;
+        self.expect_kw(kw::INFILE)?;
         let path = self.parse_load_string_literal()?;
-        let format = if self.is_kw("FORMAT") {
+        let format = if self.is_kw(kw::FORMAT) {
             self.advance();
             Some(self.parse_load_string_literal()?)
         } else {
             None
         };
-        let mut on_duplicate = if self.is_kw("REPLACE") {
+        let mut on_duplicate = if self.is_kw(kw::REPLACE) {
             self.advance();
             LoadDataOnDuplicate::Replace
-        } else if self.is_kw("IGNORE") {
+        } else if self.is_kw(kw::IGNORE) {
             self.advance();
             LoadDataOnDuplicate::Ignore
         } else {
@@ -64,13 +65,13 @@ impl<'sql> Parser<'sql> {
         if local && on_duplicate == LoadDataOnDuplicate::Error {
             on_duplicate = LoadDataOnDuplicate::Ignore;
         }
-        self.expect_kw("INTO")?;
-        self.expect_kw("TABLE")?;
+        self.expect_kw(kw::INTO)?;
+        self.expect_kw(kw::TABLE)?;
         let table = self.parse_name_path()?;
 
-        let charset = if self.is_kw("CHARACTER") {
+        let charset = if self.is_kw(kw::CHARACTER) {
             self.advance();
-            self.expect_kw("SET")?;
+            self.expect_kw(kw::SET)?;
             let name = self.parse_charset_name()?;
             Some(
                 known_charset_name(&name)
@@ -84,10 +85,10 @@ impl<'sql> Parser<'sql> {
         let mut fields = LoadDataFields::default();
         let mut lines = LoadDataLines::default();
         loop {
-            if self.is_kw("FIELDS") || self.is_kw("COLUMNS") {
+            if self.is_kw(kw::FIELDS) || self.is_kw(kw::COLUMNS) {
                 self.advance();
                 fields = self.parse_fields_clause(true)?;
-            } else if self.is_kw("LINES") {
+            } else if self.is_kw(kw::LINES) {
                 self.advance();
                 lines = self.parse_lines_clause()?;
             } else {
@@ -95,14 +96,14 @@ impl<'sql> Parser<'sql> {
             }
         }
 
-        let ignore_lines = if self.is_kw("IGNORE") && self.peek_n(1).kind == TokenKind::IntLit {
+        let ignore_lines = if self.is_kw(kw::IGNORE) && self.peek_n(1).kind == TokenKind::IntLit {
             self.advance();
             let number = self
                 .bump()
                 .text
                 .parse::<u64>()
                 .map_err(|_| self.err_here("LOAD DATA IGNORE line count is out of range"))?;
-            self.expect_kw("LINES")?;
+            self.expect_kw(kw::LINES)?;
             Some(number)
         } else {
             None
@@ -136,7 +137,7 @@ impl<'sql> Parser<'sql> {
             Vec::new()
         };
 
-        let column_assignments = if self.is_kw("SET") {
+        let column_assignments = if self.is_kw(kw::SET) {
             self.advance();
             let mut assignments = vec![self.parse_assignment(true)?];
             while self.is_op(",") {
@@ -148,7 +149,7 @@ impl<'sql> Parser<'sql> {
             Vec::new()
         };
 
-        let options = if self.is_kw("WITH") {
+        let options = if self.is_kw(kw::WITH) {
             self.advance();
             let mut options = vec![self.parse_load_data_option()?];
             while self.is_op(",") {
@@ -180,38 +181,38 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_fields_clause(&mut self, load_data_mode: bool) -> PResult<LoadDataFields> {
         let mut fields = LoadDataFields::default();
         loop {
-            if self.is_kw("TERMINATED") {
+            if self.is_kw(kw::TERMINATED) {
                 self.advance();
-                self.expect_kw("BY")?;
+                self.expect_kw(kw::BY)?;
                 fields.terminated = Some(self.parse_load_string_value()?);
-            } else if self.is_kw("OPTIONALLY") {
+            } else if self.is_kw(kw::OPTIONALLY) {
                 self.advance();
-                self.expect_kw("ENCLOSED")?;
-                self.expect_kw("BY")?;
+                self.expect_kw(kw::ENCLOSED)?;
+                self.expect_kw(kw::BY)?;
                 let value = self.parse_load_string_value()?;
                 self.validate_load_field_separator(&value)?;
                 fields.enclosed = Some(value);
                 fields.optionally_enclosed = true;
-            } else if self.is_kw("ENCLOSED") {
+            } else if self.is_kw(kw::ENCLOSED) {
                 self.advance();
-                self.expect_kw("BY")?;
+                self.expect_kw(kw::BY)?;
                 let value = self.parse_load_string_value()?;
                 self.validate_load_field_separator(&value)?;
                 fields.enclosed = Some(value);
-            } else if self.is_kw("ESCAPED") {
+            } else if self.is_kw(kw::ESCAPED) {
                 self.advance();
-                self.expect_kw("BY")?;
+                self.expect_kw(kw::BY)?;
                 let value = self.parse_load_string_value()?;
                 self.validate_load_field_separator(&value)?;
                 fields.escaped = Some(value);
-            } else if load_data_mode && self.is_kw("DEFINED") {
+            } else if load_data_mode && self.is_kw(kw::DEFINED) {
                 self.advance();
-                self.expect_kw("NULL")?;
-                self.expect_kw("BY")?;
+                self.expect_kw(kw::NULL)?;
+                self.expect_kw(kw::BY)?;
                 fields.defined_null_by = Some(self.parse_load_string_value()?);
-                if self.is_kw("OPTIONALLY") {
+                if self.is_kw(kw::OPTIONALLY) {
                     self.advance();
-                    if self.is_kw("ENCLOSED") {
+                    if self.is_kw(kw::ENCLOSED) {
                         self.advance();
                     }
                     fields.null_optionally_enclosed = true;
@@ -226,13 +227,13 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_lines_clause(&mut self) -> PResult<LoadDataLines> {
         let mut lines = LoadDataLines::default();
         loop {
-            if self.is_kw("STARTING") {
+            if self.is_kw(kw::STARTING) {
                 self.advance();
-                self.expect_kw("BY")?;
+                self.expect_kw(kw::BY)?;
                 lines.starting = Some(self.parse_load_string_value()?);
-            } else if self.is_kw("TERMINATED") {
+            } else if self.is_kw(kw::TERMINATED) {
                 self.advance();
-                self.expect_kw("BY")?;
+                self.expect_kw(kw::BY)?;
                 lines.terminated = Some(self.parse_load_string_value()?);
             } else {
                 break;

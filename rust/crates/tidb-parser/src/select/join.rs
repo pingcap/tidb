@@ -16,6 +16,7 @@
 //! (`TableRefs` / `TableFactor` / `JoinTable`) in `pkg/parser/parser.y`.
 
 use super::*;
+use tidb_lexer::kw;
 
 impl<'sql> Parser<'sql> {
     /// Parses a plain table reference with an optional `PARTITION
@@ -47,9 +48,9 @@ impl<'sql> Parser<'sql> {
         // (`"AS OF"`, matching real TiDB's own lexer-level `AS OF`/
         // `MEMBER OF` two-word merges), so this checks for that single
         // token, not two.
-        let (alias, as_of) = if self.is_kw("AS OF") {
+        let (alias, as_of) = if self.is_kw(kw::AS_OF) {
             self.advance(); // AS OF
-            self.expect_kw("TIMESTAMP")?;
+            self.expect_kw(kw::TIMESTAMP)?;
             (None, Some(Box::new(self.parse_expr(prec::NONE)?)))
         } else {
             (
@@ -58,7 +59,7 @@ impl<'sql> Parser<'sql> {
             )
         };
         let mut hints = Vec::new();
-        while self.is_kw("USE") || self.is_kw("FORCE") || self.is_kw("IGNORE") {
+        while self.is_kw(kw::USE) || self.is_kw(kw::FORCE) || self.is_kw(kw::IGNORE) {
             hints.push(self.parse_index_hint()?);
         }
         let sample = self.parse_table_sample_opt()?;
@@ -93,17 +94,17 @@ impl<'sql> Parser<'sql> {
     /// hand-written parser (`pkg/parser/join_parser.go`)'s inline handling
     /// exactly, including its ordering: after any index hints.
     fn parse_table_sample_opt(&mut self) -> PResult<Option<TableSample>> {
-        if !self.is_kw("TABLESAMPLE") {
+        if !self.is_kw(kw::TABLESAMPLE) {
             return Ok(None);
         }
         self.advance();
-        let method = if self.is_kw("SYSTEM") {
+        let method = if self.is_kw(kw::SYSTEM) {
             self.advance();
             Some(SampleMethod::System)
-        } else if self.is_kw("BERNOULLI") {
+        } else if self.is_kw(kw::BERNOULLI) {
             self.advance();
             Some(SampleMethod::Bernoulli)
-        } else if self.is_kw("REGION") || self.is_kw("REGIONS") {
+        } else if self.is_kw(kw::REGION) || self.is_kw(kw::REGIONS) {
             self.advance();
             Some(SampleMethod::Region)
         } else {
@@ -114,10 +115,10 @@ impl<'sql> Parser<'sql> {
             (None, None)
         } else {
             let expr = self.parse_expr(prec::NONE)?;
-            let unit = if self.is_kw("PERCENT") {
+            let unit = if self.is_kw(kw::PERCENT) {
                 self.advance();
                 Some(SampleUnit::Percent)
-            } else if self.is_kw("ROWS") {
+            } else if self.is_kw(kw::ROWS) {
                 self.advance();
                 Some(SampleUnit::Rows)
             } else {
@@ -126,7 +127,7 @@ impl<'sql> Parser<'sql> {
             (Some(Box::new(expr)), unit)
         };
         self.expect_op(")")?;
-        let repeatable = if self.is_kw("REPEATABLE") {
+        let repeatable = if self.is_kw(kw::REPEATABLE) {
             self.advance();
             self.expect_op("(")?;
             let seed = self.parse_expr(prec::NONE)?;
@@ -160,33 +161,33 @@ impl<'sql> Parser<'sql> {
     /// names reuse [`Parser::parse_charset_name`]'s own broader
     /// Ident-or-Keyword acceptance.
     fn parse_index_hint(&mut self) -> PResult<tidb_ast::IndexHint> {
-        let kind = if self.is_kw("USE") {
+        let kind = if self.is_kw(kw::USE) {
             self.advance();
             tidb_ast::IndexHintKind::Use
-        } else if self.is_kw("FORCE") {
+        } else if self.is_kw(kw::FORCE) {
             self.advance();
             tidb_ast::IndexHintKind::Force
         } else {
             self.advance(); // IGNORE
             tidb_ast::IndexHintKind::Ignore
         };
-        if self.is_kw("INDEX") || self.is_kw("KEY") {
+        if self.is_kw(kw::INDEX) || self.is_kw(kw::KEY) {
             self.advance();
         } else {
             return Err(self.err_here("expected INDEX or KEY"));
         }
-        let scope = if self.is_kw("FOR") {
+        let scope = if self.is_kw(kw::FOR) {
             self.advance();
-            if self.is_kw("JOIN") {
+            if self.is_kw(kw::JOIN) {
                 self.advance();
                 tidb_ast::IndexHintScope::Join
-            } else if self.is_kw("ORDER") {
+            } else if self.is_kw(kw::ORDER) {
                 self.advance();
-                self.expect_kw("BY")?;
+                self.expect_kw(kw::BY)?;
                 tidb_ast::IndexHintScope::OrderBy
-            } else if self.is_kw("GROUP") {
+            } else if self.is_kw(kw::GROUP) {
                 self.advance();
-                self.expect_kw("BY")?;
+                self.expect_kw(kw::BY)?;
                 tidb_ast::IndexHintScope::GroupBy
             } else {
                 return Err(self.err_here("expected JOIN, ORDER BY, or GROUP BY"));
@@ -292,10 +293,10 @@ impl<'sql> Parser<'sql> {
             // though bare `NATURAL JOIN` (no `INNER` prefix) shares the
             // SAME `JoinType::Cross` a plain `INNER`/`CROSS`/bare `JOIN`
             // uses.
-            let natural = self.is_kw("NATURAL");
+            let natural = self.is_kw(kw::NATURAL);
             if natural {
                 self.advance();
-                if self.is_kw("INNER") || self.is_kw("CROSS") || self.is_kw("STRAIGHT_JOIN") {
+                if self.is_kw(kw::INNER) || self.is_kw(kw::CROSS) || self.is_kw(kw::STRAIGHT_JOIN) {
                     return Err(
                         self.err_here("NATURAL cannot be combined with INNER/CROSS/STRAIGHT_JOIN")
                     );
@@ -432,7 +433,7 @@ impl<'sql> Parser<'sql> {
         // start tokens `parse_select_or_setopr` already accepts — no
         // extra multi-paren lookahead needed here since the `(` right
         // after `LATERAL` is unambiguous.
-        if self.is_kw("LATERAL") {
+        if self.is_kw(kw::LATERAL) {
             self.advance();
             self.expect_op("(")?;
             let query_start = self.peek().offset;
@@ -444,7 +445,7 @@ impl<'sql> Parser<'sql> {
                 subquery.set_text(encoding, text);
             }
             self.expect_op(")")?;
-            if self.is_kw("AS") {
+            if self.is_kw(kw::AS) {
                 self.advance();
             }
             let alias = self.parse_ident_name()?;
@@ -551,7 +552,7 @@ impl<'sql> Parser<'sql> {
     /// `(SELECT ...)` may instead be the first parenthesized term of a set
     /// operation, whose braces Go preserves.
     fn parse_derived_query_payload(&mut self) -> PResult<QueryStmt> {
-        let mut query = if self.is_kw("WITH") {
+        let mut query = if self.is_kw(kw::WITH) {
             self.parse_with_select()?
         } else {
             self.parse_select_or_setopr()?
@@ -563,7 +564,7 @@ impl<'sql> Parser<'sql> {
     /// Reports whether the current position starts a derived table: `(`,
     /// then zero or more FURTHER `(` (each one a parenthesized set-
     /// operation TERM, not this table factor's own wrapper), then
-    /// `SELECT` or `WITH`. A plain single-`(` lookahead (`is_kw_at(1, "SELECT")`,
+    /// `SELECT` or `WITH`. A plain single-`(` lookahead (`is_kw_at(1, kw::SELECT)`,
     /// what every OTHER subquery position in this crate still uses) can't
     /// see past a first term that's independently parenthesized
     /// (`((SELECT ...) UNION (SELECT ...)) alias`) — this table-factor
@@ -579,9 +580,9 @@ impl<'sql> Parser<'sql> {
         // derived-table payload too (the oracle parses the payload and only
         // fails at a following column-alias list).
         n > 0
-            && (self.is_kw_at(n, "SELECT")
-                || self.is_kw_at(n, "WITH")
-                || self.is_kw_at(n, "VALUES"))
+            && (self.is_kw_at(n, kw::SELECT)
+                || self.is_kw_at(n, kw::WITH)
+                || self.is_kw_at(n, kw::VALUES))
     }
 
     /// Whether the current tokens start Go's structural parenthesized-join
@@ -599,21 +600,21 @@ impl<'sql> Parser<'sql> {
         // The factor after the immediate inner close is either `AS alias`
         // or a bare alias. This selected Go grammar then requires an explicit
         // join inside the still-open outer grouping paren.
-        let alias_offset = if self.is_kw_at(offset + 1, "AS") {
+        let alias_offset = if self.is_kw_at(offset + 1, kw::AS) {
             offset + 2
         } else {
             offset + 1
         };
         let after_alias = alias_offset + 1;
         if !(self.is_op_at(after_alias, ")")
-            || self.is_kw_at(after_alias, "JOIN")
-            || self.is_kw_at(after_alias, "INNER")
-            || self.is_kw_at(after_alias, "CROSS")
-            || self.is_kw_at(after_alias, "LEFT")
-            || self.is_kw_at(after_alias, "RIGHT")
+            || self.is_kw_at(after_alias, kw::JOIN)
+            || self.is_kw_at(after_alias, kw::INNER)
+            || self.is_kw_at(after_alias, kw::CROSS)
+            || self.is_kw_at(after_alias, kw::LEFT)
+            || self.is_kw_at(after_alias, kw::RIGHT)
             || self.is_full_outer_join_at(after_alias)
-            || self.is_kw_at(after_alias, "NATURAL")
-            || self.is_kw_at(after_alias, "STRAIGHT_JOIN"))
+            || self.is_kw_at(after_alias, kw::NATURAL)
+            || self.is_kw_at(after_alias, kw::STRAIGHT_JOIN))
         {
             return false;
         }
@@ -637,19 +638,19 @@ impl<'sql> Parser<'sql> {
     /// `fullJoinType` token, not an identifier (`FULL JOIN` alone keeps
     /// MySQL's meaning, `FULL` as an alias).
     pub(crate) fn is_full_outer_join_at(&self, n: usize) -> bool {
-        self.is_kw_at(n, "FULL") && self.is_kw_at(n + 1, "OUTER") && self.is_kw_at(n + 2, "JOIN")
+        self.is_kw_at(n, kw::FULL) && self.is_kw_at(n + 1, kw::OUTER) && self.is_kw_at(n + 2, kw::JOIN)
     }
 
     /// Returns the join type and straight flag if the current position starts a
     /// join clause, without consuming tokens.
     fn peek_join_kind(&self) -> Option<(JoinType, bool)> {
-        if self.is_kw("JOIN") || self.is_kw("INNER") || self.is_kw("CROSS") {
+        if self.is_kw(kw::JOIN) || self.is_kw(kw::INNER) || self.is_kw(kw::CROSS) {
             Some((JoinType::Cross, false))
-        } else if self.is_kw("STRAIGHT_JOIN") {
+        } else if self.is_kw(kw::STRAIGHT_JOIN) {
             Some((JoinType::Cross, true))
-        } else if self.is_kw("LEFT") {
+        } else if self.is_kw(kw::LEFT) {
             Some((JoinType::Left, false))
-        } else if self.is_kw("RIGHT") {
+        } else if self.is_kw(kw::RIGHT) {
             Some((JoinType::Right, false))
         } else if self.is_full_outer_join_at(0) {
             Some((JoinType::Full, false))
@@ -661,30 +662,30 @@ impl<'sql> Parser<'sql> {
     /// Consumes a join-kind prefix: `JOIN`, `INNER JOIN`, `CROSS JOIN`,
     /// `STRAIGHT_JOIN`, `{LEFT|RIGHT} [OUTER] JOIN`, or `FULL OUTER JOIN`.
     fn consume_join_kind(&mut self) {
-        if self.is_kw("STRAIGHT_JOIN") {
+        if self.is_kw(kw::STRAIGHT_JOIN) {
             self.advance();
             return;
         }
-        if self.is_kw("INNER") || self.is_kw("CROSS") {
+        if self.is_kw(kw::INNER) || self.is_kw(kw::CROSS) {
             self.advance();
-        } else if self.is_kw("LEFT") || self.is_kw("RIGHT") || self.is_full_outer_join_at(0) {
+        } else if self.is_kw(kw::LEFT) || self.is_kw(kw::RIGHT) || self.is_full_outer_join_at(0) {
             self.advance();
-            if self.is_kw("OUTER") {
+            if self.is_kw(kw::OUTER) {
                 self.advance();
             }
         }
         // The trailing JOIN keyword (present for every form except STRAIGHT_JOIN).
-        if self.is_kw("JOIN") {
+        if self.is_kw(kw::JOIN) {
             self.advance();
         }
     }
 
     /// Parses an optional `ON expr` or `USING (col, ...)` join condition.
     fn parse_join_cond(&mut self) -> PResult<(Option<Expr>, Vec<tidb_ast::NamePath>)> {
-        if self.is_kw("ON") {
+        if self.is_kw(kw::ON) {
             self.advance();
             Ok((Some(self.parse_expr(prec::NONE)?), Vec::new()))
-        } else if self.is_kw("USING") {
+        } else if self.is_kw(kw::USING) {
             self.advance();
             self.expect_op("(")?;
             let mut names = vec![self.parse_name_path()?];
@@ -707,7 +708,7 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_query_subquery(&mut self) -> PResult<tidb_ast::NodeBox<QueryStmt>> {
         self.expect_op("(")?;
         let start = self.peek().offset;
-        let mut query = if self.is_kw("WITH") {
+        let mut query = if self.is_kw(kw::WITH) {
             self.parse_with_select()?
         } else {
             self.parse_select_or_setopr()?

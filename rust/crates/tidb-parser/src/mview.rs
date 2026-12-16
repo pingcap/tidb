@@ -28,6 +28,7 @@ use tidb_ast::{
     RefreshMaterializedViewStmt, TableOption,
 };
 use tidb_lexer::TokenKind;
+use tidb_lexer::kw;
 
 use crate::{prec, PResult, Parser};
 
@@ -58,7 +59,7 @@ impl<'sql> Parser<'sql> {
 
     /// `<verb> MATERIALIZED VIEW` at the current token.
     fn is_materialized_view_after(&self, verb: &str) -> bool {
-        self.is_kw(verb) && self.is_word_at(1, "MATERIALIZED") && self.is_kw_at(2, "VIEW")
+        self.is_kw(verb) && self.is_word_at(1, "MATERIALIZED") && self.is_kw_at(2, kw::VIEW)
     }
 
     /// The statements of this file that are Go DDL nodes.
@@ -69,7 +70,7 @@ impl<'sql> Parser<'sql> {
     /// The statements of this file that are Go `stmtNode`s.
     pub(crate) fn is_materialized_view_misc_statement(&self) -> bool {
         ["PURGE", "CANCEL", "REFRESH"].iter().any(|verb| self.is_materialized_view_after(verb))
-            || (self.is_word_at(0, "COMPARE") && self.is_word_at(1, "MATERIALIZED") && self.is_kw_at(2, "VIEW"))
+            || (self.is_word_at(0, "COMPARE") && self.is_word_at(1, "MATERIALIZED") && self.is_kw_at(2, kw::VIEW))
     }
 
     /// Go `CreateMaterializedViewStmt`, `CreateMaterializedViewLogStmt`,
@@ -78,10 +79,10 @@ impl<'sql> Parser<'sql> {
         let verb = self.peek().text.to_ascii_uppercase();
         self.advance();
         self.expect_word("MATERIALIZED")?;
-        self.expect_kw("VIEW")?;
+        self.expect_kw(kw::VIEW)?;
         // Go master: CREATE and DROP take `LOG IF [NOT] EXISTS ON`.
-        let log = self.is_kw("LOG")
-            && (self.is_kw_at(1, "ON") || ((verb == "DROP" || verb == "CREATE") && self.is_kw_at(1, "IF")));
+        let log = self.is_kw(kw::LOG)
+            && (self.is_kw_at(1, kw::ON) || ((verb == "DROP" || verb == "CREATE") && self.is_kw_at(1, kw::IF)));
         match (verb.as_str(), log) {
             ("CREATE", false) => self.parse_create_materialized_view().map(|s| DdlStmt::CreateMaterializedView(Box::new(s))),
             ("CREATE", true) => {
@@ -94,7 +95,7 @@ impl<'sql> Parser<'sql> {
             }
             ("ALTER", true) => {
                 self.advance(); // LOG
-                self.expect_kw("ON")?;
+                self.expect_kw(kw::ON)?;
                 let table = self.parse_table_name_path()?;
                 let actions = self.parse_comma_list(Self::parse_alter_materialized_view_log_action)?;
                 Ok(DdlStmt::AlterMaterializedViewLog(Box::new(AlterMaterializedViewLogStmt { table, actions })))
@@ -107,7 +108,7 @@ impl<'sql> Parser<'sql> {
             _ => {
                 self.advance(); // LOG
                 let if_exists = self.parse_if_exists()?;
-                self.expect_kw("ON")?;
+                self.expect_kw(kw::ON)?;
                 let table = self.parse_table_name_path()?;
                 Ok(DdlStmt::DropMaterializedViewLog(Box::new(DropMaterializedViewLogStmt { if_exists, table })))
             }
@@ -120,24 +121,24 @@ impl<'sql> Parser<'sql> {
         let verb = self.peek().text.to_ascii_uppercase();
         self.advance();
         self.expect_word("MATERIALIZED")?;
-        self.expect_kw("VIEW")?;
+        self.expect_kw(kw::VIEW)?;
         match verb.as_str() {
             "PURGE" => {
-                self.expect_kw("LOG")?;
-                self.expect_kw("ON")?;
+                self.expect_kw(kw::LOG)?;
+                self.expect_kw(kw::ON)?;
                 let table = self.parse_table_name_path()?;
                 Ok(AdminStmt::PurgeMaterializedViewLog(Box::new(PurgeMaterializedViewLogStmt { table })))
             }
             "CANCEL" => {
-                let tp = if self.is_kw("REFRESH") {
+                let tp = if self.is_kw(kw::REFRESH) {
                     self.advance();
                     CancelMaterializedViewJobType::Refresh
                 } else {
-                    self.expect_kw("LOG")?;
-                    self.expect_kw("PURGE")?;
+                    self.expect_kw(kw::LOG)?;
+                    self.expect_kw(kw::PURGE)?;
                     CancelMaterializedViewJobType::LogPurge
                 };
-                self.expect_kw("JOB")?;
+                self.expect_kw(kw::JOB)?;
                 let job_id = self.parse_mview_int64_num()?;
                 Ok(AdminStmt::CancelMaterializedViewJob(Box::new(CancelMaterializedViewJobStmt { tp, job_id })))
             }
@@ -147,8 +148,8 @@ impl<'sql> Parser<'sql> {
                 let as_of = self.parse_mview_as_of_clause()?;
                 let output_table = if self.is_word_at(0, "OUTPUT") {
                     self.advance();
-                    self.expect_kw("INTO")?;
-                    self.expect_kw("TABLE")?;
+                    self.expect_kw(kw::INTO)?;
+                    self.expect_kw(kw::TABLE)?;
                     Some(self.parse_table_name_path()?)
                 } else {
                     None
@@ -208,8 +209,8 @@ impl<'sql> Parser<'sql> {
 
     /// Go `AsOfClause`: `AS OF TIMESTAMP Expression`.
     fn parse_mview_as_of_clause(&mut self) -> PResult<Expr> {
-        self.expect_kw("AS OF")?;
-        self.expect_kw("TIMESTAMP")?;
+        self.expect_kw(kw::AS_OF)?;
+        self.expect_kw(kw::TIMESTAMP)?;
         self.parse_expr(prec::NONE)
     }
 
@@ -222,14 +223,14 @@ impl<'sql> Parser<'sql> {
     /// Go `MViewStartWithOrNextOpt`: `START WITH e NEXT e`, `NEXT e`, or
     /// nothing.
     fn parse_mview_start_with_or_next_opt(&mut self) -> PResult<(Option<Expr>, Option<Expr>)> {
-        if self.is_kw("START") {
+        if self.is_kw(kw::START) {
             self.advance();
-            self.expect_kw("WITH")?;
+            self.expect_kw(kw::WITH)?;
             let start_with = self.parse_expr(prec::NONE)?;
-            self.expect_kw("NEXT")?;
+            self.expect_kw(kw::NEXT)?;
             let next = self.parse_expr(prec::NONE)?;
             Ok((Some(start_with), Some(next)))
-        } else if self.is_kw("NEXT") {
+        } else if self.is_kw(kw::NEXT) {
             self.advance();
             Ok((None, Some(self.parse_expr(prec::NONE)?)))
         } else {
@@ -248,7 +249,7 @@ impl<'sql> Parser<'sql> {
         let (mut has_comment, mut has_shard, mut has_pre_split) = (false, false, false);
         let mut options = Vec::new();
         loop {
-            if comment.is_some() && self.is_kw("COMMENT") {
+            if comment.is_some() && self.is_kw(kw::COMMENT) {
                 self.advance();
                 let text = self.parse_mview_eq_string()?;
                 if std::mem::replace(&mut has_comment, true) {
@@ -257,7 +258,7 @@ impl<'sql> Parser<'sql> {
                 if let Some(comment) = comment.as_deref_mut() {
                     *comment = text;
                 }
-            } else if self.is_kw("SHARD_ROW_ID_BITS") || self.is_kw("PRE_SPLIT_REGIONS") {
+            } else if self.is_kw(kw::SHARD_ROW_ID_BITS) || self.is_kw(kw::PRE_SPLIT_REGIONS) {
                 let keyword = self.peek().text.to_ascii_uppercase();
                 self.advance();
                 self.accept_optional_equals();
@@ -285,7 +286,7 @@ impl<'sql> Parser<'sql> {
         let cols = self.parse_mview_column_list()?;
         let mut comment = String::new();
         let options = self.parse_mview_create_options("CREATE MATERIALIZED VIEW", Some(&mut comment))?;
-        let refresh = if self.is_kw("REFRESH") {
+        let refresh = if self.is_kw(kw::REFRESH) {
             self.advance();
             self.expect_word("FAST")?;
             let (start_with, next) = self.parse_mview_start_with_or_next_opt()?;
@@ -293,30 +294,30 @@ impl<'sql> Parser<'sql> {
         } else {
             None
         };
-        let attributes = if self.is_kw("ATTRIBUTES") {
+        let attributes = if self.is_kw(kw::ATTRIBUTES) {
             self.advance();
             self.parse_mview_eq_string()?
         } else {
             String::new()
         };
-        self.expect_kw("AS")?;
+        self.expect_kw(kw::AS)?;
         let select = self.parse_create_view_select()?;
         Ok(CreateMaterializedViewStmt { if_not_exists, view_name, cols, comment, refresh, attributes, options, select })
     }
 
     /// Go `CreateMaterializedViewLogStmt`, after `CREATE MATERIALIZED VIEW`.
     fn parse_create_materialized_view_log(&mut self) -> PResult<CreateMaterializedViewLogStmt> {
-        self.expect_kw("LOG")?;
+        self.expect_kw(kw::LOG)?;
         // Go master `IfNotExists` before `ON`.
         let if_not_exists = self.parse_if_not_exists()?;
-        self.expect_kw("ON")?;
+        self.expect_kw(kw::ON)?;
         let table = self.parse_table_name_path()?;
         let cols = self.parse_mview_column_list()?;
         let options = self.parse_mview_create_options("CREATE MATERIALIZED VIEW LOG", None)?;
-        let purge = if self.is_kw("PURGE") { Some(self.parse_mlog_purge_clause(false)?) } else { None };
+        let purge = if self.is_kw(kw::PURGE) { Some(self.parse_mlog_purge_clause(false)?) } else { None };
         let accumulation_alert = if self.is_word_at(0, "ALERT") {
             self.advance();
-            self.expect_kw("ROWS")?;
+            self.expect_kw(kw::ROWS)?;
             Some(MLogAccumulationAlertClause { rows: self.parse_mview_signed_num()? })
         } else {
             None
@@ -327,32 +328,32 @@ impl<'sql> Parser<'sql> {
     /// Go `MLogPurgeClause` (`PURGE IMMEDIATE` or `PURGE [START WITH e] NEXT
     /// e`), and with `bare_allowed` Go `AlterMLogPurgeClause`'s bare `PURGE`.
     fn parse_mlog_purge_clause(&mut self, bare_allowed: bool) -> PResult<MLogPurgeClause> {
-        self.expect_kw("PURGE")?;
+        self.expect_kw(kw::PURGE)?;
         if self.is_word_at(0, "IMMEDIATE") {
             self.advance();
             return Ok(MLogPurgeClause { immediate: true, start_with: None, next: None });
         }
-        if bare_allowed && !self.is_kw("START") && !self.is_kw("NEXT") {
+        if bare_allowed && !self.is_kw(kw::START) && !self.is_kw(kw::NEXT) {
             return Ok(MLogPurgeClause { immediate: false, start_with: None, next: None });
         }
-        let start_with = if self.is_kw("START") {
+        let start_with = if self.is_kw(kw::START) {
             self.advance();
-            self.expect_kw("WITH")?;
+            self.expect_kw(kw::WITH)?;
             Some(self.parse_expr(prec::NONE)?)
         } else {
             None
         };
-        self.expect_kw("NEXT")?;
+        self.expect_kw(kw::NEXT)?;
         let next = Some(self.parse_expr(prec::NONE)?);
         Ok(MLogPurgeClause { immediate: false, start_with, next })
     }
 
     /// Go `AlterMaterializedViewAction`.
     fn parse_alter_materialized_view_action(&mut self) -> PResult<AlterMaterializedViewAction> {
-        if self.is_kw("COMMENT") {
+        if self.is_kw(kw::COMMENT) {
             self.advance();
             Ok(AlterMaterializedViewAction::Comment(self.parse_mview_eq_string()?))
-        } else if self.is_kw("REFRESH") {
+        } else if self.is_kw(kw::REFRESH) {
             self.advance();
             let (start_with, next) = self.parse_mview_start_with_or_next_opt()?;
             Ok(AlterMaterializedViewAction::Refresh(MViewRefreshClause {
@@ -360,7 +361,7 @@ impl<'sql> Parser<'sql> {
                 start_with,
                 next,
             }))
-        } else if self.is_kw("ATTRIBUTES") {
+        } else if self.is_kw(kw::ATTRIBUTES) {
             self.advance();
             Ok(AlterMaterializedViewAction::Attributes(self.parse_mview_eq_string()?))
         } else {
@@ -370,10 +371,10 @@ impl<'sql> Parser<'sql> {
 
     /// Go `AlterMaterializedViewLogAction`.
     fn parse_alter_materialized_view_log_action(&mut self) -> PResult<AlterMaterializedViewLogAction> {
-        if self.is_kw("ADD") {
+        if self.is_kw(kw::ADD) {
             self.advance();
             // Go `ColumnKeywordOpt`.
-            if self.is_kw("COLUMN") {
+            if self.is_kw(kw::COLUMN) {
                 self.advance();
             }
             Ok(AlterMaterializedViewLogAction::AddColumn(self.parse_mview_column_list()?))
@@ -386,10 +387,10 @@ impl<'sql> Parser<'sql> {
     fn parse_refresh_materialized_view(&mut self) -> PResult<RefreshMaterializedViewStmt> {
         let view_name = self.parse_table_name_path()?;
         // Go `RefreshWithAsyncModeOpt`.
-        let with_async_mode = if self.is_kw("WITH") && self.is_word_at(1, "ASYNC") {
+        let with_async_mode = if self.is_kw(kw::WITH) && self.is_word_at(1, "ASYNC") {
             self.advance();
             self.advance();
-            self.expect_kw("MODE")?;
+            self.expect_kw(kw::MODE)?;
             true
         } else {
             false
@@ -397,35 +398,35 @@ impl<'sql> Parser<'sql> {
         let (mode, as_of) = if self.is_word_at(0, "COMPLETE") {
             self.advance();
             // Go `RefreshCompleteMode`.
-            let mode = if self.is_kw("IN") {
+            let mode = if self.is_kw(kw::IN) {
                 self.advance();
                 self.expect_word("PLACE")?;
                 RefreshMaterializedViewMode::CompleteInPlace
-            } else if self.is_kw("OUT") {
+            } else if self.is_kw(kw::OUT) {
                 self.advance();
-                self.expect_kw("OF")?;
+                self.expect_kw(kw::OF)?;
                 self.expect_word("PLACE")?;
                 RefreshMaterializedViewMode::CompleteOutOfPlace
             } else {
                 self.expect_word("DELTA")?;
-                self.expect_kw("APPLY")?;
+                self.expect_kw(kw::APPLY)?;
                 RefreshMaterializedViewMode::CompleteDeltaApply
             };
             (mode, None)
         } else {
             self.expect_word("FAST")?;
             // Go `AsOfClauseOpt`.
-            let as_of = if self.is_kw("AS OF") { Some(self.parse_mview_as_of_clause()?) } else { None };
+            let as_of = if self.is_kw(kw::AS_OF) { Some(self.parse_mview_as_of_clause()?) } else { None };
             (RefreshMaterializedViewMode::Fast, as_of)
         };
         // Go `RefreshMaterializedViewObserveOpt`.
-        let observe_type = if self.is_kw("DRY") {
+        let observe_type = if self.is_kw(kw::DRY) {
             self.advance();
-            self.expect_kw("RUN")?;
+            self.expect_kw(kw::RUN)?;
             RefreshMaterializedViewObserveType::DryRun
-        } else if self.is_kw("WITH") {
+        } else if self.is_kw(kw::WITH) {
             self.advance();
-            self.expect_kw("PROFILE")?;
+            self.expect_kw(kw::PROFILE)?;
             RefreshMaterializedViewObserveType::Profile
         } else {
             RefreshMaterializedViewObserveType::None

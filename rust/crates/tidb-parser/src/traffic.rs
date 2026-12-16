@@ -19,23 +19,24 @@ use tidb_ast::{
     TrafficReplayOption, TrafficStmt,
 };
 use tidb_lexer::TokenKind;
+use tidb_lexer::kw;
 
 use crate::{is_ident_like_name, PResult, Parser};
 
 impl<'sql> Parser<'sql> {
     pub(crate) fn is_traffic_source_statement(&self) -> bool {
-        self.is_kw("TRAFFIC")
-            || ((self.is_kw("SHOW") || self.is_kw("CANCEL")) && self.is_kw_at(1, "TRAFFIC"))
-            || (self.is_kw("REFRESH") && self.is_kw_at(1, "STATS"))
+        self.is_kw(kw::TRAFFIC)
+            || ((self.is_kw(kw::SHOW) || self.is_kw(kw::CANCEL)) && self.is_kw_at(1, kw::TRAFFIC))
+            || (self.is_kw(kw::REFRESH) && self.is_kw_at(1, kw::STATS))
     }
 
     pub(crate) fn parse_traffic_source_statement(&mut self) -> PResult<AdminStmt> {
-        if self.is_kw("TRAFFIC") {
+        if self.is_kw(kw::TRAFFIC) {
             Ok(AdminStmt::Traffic(Box::new(self.parse_traffic()?)))
-        } else if self.is_kw("SHOW") {
+        } else if self.is_kw(kw::SHOW) {
             self.advance();
             self.parse_traffic_jobs(TrafficStmt::ShowJobs)
-        } else if self.is_kw("CANCEL") {
+        } else if self.is_kw(kw::CANCEL) {
             self.advance();
             self.parse_traffic_jobs(TrafficStmt::CancelJobs)
         } else {
@@ -46,10 +47,10 @@ impl<'sql> Parser<'sql> {
     }
 
     fn parse_traffic(&mut self) -> PResult<TrafficStmt> {
-        self.expect_kw("TRAFFIC")?;
-        if self.is_kw("CAPTURE") {
+        self.expect_kw(kw::TRAFFIC)?;
+        if self.is_kw(kw::CAPTURE) {
             self.advance();
-            self.expect_kw("TO")?;
+            self.expect_kw(kw::TO)?;
             let dir = self.parse_traffic_string("expected TRAFFIC CAPTURE path string")?;
             let mut options = Vec::new();
             while !self.at_eof() && !self.is_op(";") {
@@ -83,9 +84,9 @@ impl<'sql> Parser<'sql> {
                 }
             }
             Ok(TrafficStmt::Capture { dir, options })
-        } else if self.is_kw("REPLAY") {
+        } else if self.is_kw(kw::REPLAY) {
             self.advance();
-            self.expect_kw("FROM")?;
+            self.expect_kw(kw::FROM)?;
             let dir = self.parse_traffic_string("expected TRAFFIC REPLAY path string")?;
             let mut options = Vec::new();
             while !self.at_eof() && !self.is_op(";") {
@@ -124,25 +125,25 @@ impl<'sql> Parser<'sql> {
     }
 
     fn parse_traffic_jobs(&mut self, statement: TrafficStmt) -> PResult<AdminStmt> {
-        self.expect_kw("TRAFFIC")?;
-        self.expect_kw("JOBS")?;
+        self.expect_kw(kw::TRAFFIC)?;
+        self.expect_kw(kw::JOBS)?;
         Ok(AdminStmt::Traffic(Box::new(statement)))
     }
 
     fn parse_refresh_stats(&mut self) -> PResult<RefreshStatsStmt> {
-        self.expect_kw("REFRESH")?;
-        self.expect_kw("STATS")?;
+        self.expect_kw(kw::REFRESH)?;
+        self.expect_kw(kw::STATS)?;
         let objects = self.parse_stats_object_list()?;
-        let mode = if self.is_kw("FULL") {
+        let mode = if self.is_kw(kw::FULL) {
             self.advance();
             Some(RefreshStatsMode::Full)
-        } else if self.is_kw("LITE") {
+        } else if self.is_kw(kw::LITE) {
             self.advance();
             Some(RefreshStatsMode::Lite)
         } else {
             None
         };
-        let cluster_wide = if self.is_kw("CLUSTER") {
+        let cluster_wide = if self.is_kw(kw::CLUSTER) {
             self.advance();
             true
         } else {

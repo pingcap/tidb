@@ -15,30 +15,31 @@
 //! Scoped `ADMIN FLUSH PLAN_CACHE` grammar from Go's `parseAdminStmt`.
 
 use tidb_ast::AdminPlanCacheScope;
+use tidb_lexer::kw;
 
 use crate::{PResult, Parser};
 
 /// Parses every Go plan-cache scope, including the default SESSION spelling.
 pub(crate) fn parse(parser: &mut Parser) -> PResult<Option<AdminPlanCacheScope>> {
-    if !parser.is_kw("ADMIN") || !parser.is_kw_at(1, "FLUSH") {
+    if !parser.is_kw(kw::ADMIN) || !parser.is_kw_at(1, kw::FLUSH) {
         return Ok(None);
     }
-    let (scope, scoped) = if parser.is_kw_at(2, "PLAN_CACHE") {
+    let (scope, scoped) = if parser.is_kw_at(2, kw::PLAN_CACHE) {
         (AdminPlanCacheScope::Session, false)
-    } else if parser.is_kw_at(2, "SESSION") && parser.is_kw_at(3, "PLAN_CACHE") {
+    } else if parser.is_kw_at(2, kw::SESSION) && parser.is_kw_at(3, kw::PLAN_CACHE) {
         (AdminPlanCacheScope::Session, true)
-    } else if parser.is_kw_at(2, "INSTANCE") && parser.is_kw_at(3, "PLAN_CACHE") {
+    } else if parser.is_kw_at(2, kw::INSTANCE) && parser.is_kw_at(3, kw::PLAN_CACHE) {
         (AdminPlanCacheScope::Instance, true)
-    } else if parser.is_kw_at(2, "GLOBAL") && parser.is_kw_at(3, "PLAN_CACHE") {
+    } else if parser.is_kw_at(2, kw::GLOBAL) && parser.is_kw_at(3, kw::PLAN_CACHE) {
         (AdminPlanCacheScope::Global, true)
     } else {
         return Ok(None);
     };
-    parser.expect_kw("ADMIN")?;
-    parser.expect_kw("FLUSH")?;
+    parser.expect_kw(kw::ADMIN)?;
+    parser.expect_kw(kw::FLUSH)?;
     if scoped {
         parser.bump();
     }
-    parser.expect_kw("PLAN_CACHE")?;
+    parser.expect_kw(kw::PLAN_CACHE)?;
     Ok(Some(scope))
 }

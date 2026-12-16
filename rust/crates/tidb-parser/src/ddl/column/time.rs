@@ -21,6 +21,7 @@
 //! accepts only the narrow NOW/CURDATE family production.
 
 use tidb_ast::Expr;
+use tidb_lexer::kw;
 use tidb_lexer::TokenKind;
 
 use crate::{prec, PResult, Parser};
@@ -37,7 +38,7 @@ impl<'sql> Parser<'sql> {
     /// `LOCALTIME`/`LOCALTIMESTAMP` grammar forms are valid DDL defaults even
     /// though they are reserved words outside this narrow context.
     pub(super) fn parse_column_default_expression(&mut self) -> PResult<Expr> {
-        let expression = if (self.is_kw("LOCALTIME") || self.is_kw("LOCALTIMESTAMP"))
+        let expression = if (self.is_kw(kw::LOCALTIME) || self.is_kw(kw::LOCALTIMESTAMP))
             && !self.is_op_at(1, "(")
         {
             Expr::Func {
@@ -71,16 +72,16 @@ impl<'sql> Parser<'sql> {
     /// expression slot: only the NOW and CURDATE families are legal, and Go
     /// normalizes their aliases before AST restore.
     pub(super) fn parse_now_sym_option_fraction(&mut self) -> PResult<Expr> {
-        let (name, requires_parens, accepts_fraction) = if self.is_kw("CURRENT_TIMESTAMP")
-            || self.is_kw("LOCALTIME")
-            || self.is_kw("LOCALTIMESTAMP")
+        let (name, requires_parens, accepts_fraction) = if self.is_kw(kw::CURRENT_TIMESTAMP)
+            || self.is_kw(kw::LOCALTIME)
+            || self.is_kw(kw::LOCALTIMESTAMP)
         {
             ("CURRENT_TIMESTAMP", false, true)
-        } else if self.is_kw("NOW") {
+        } else if self.is_kw(kw::NOW) {
             ("CURRENT_TIMESTAMP", true, true)
-        } else if self.is_kw("CURRENT_DATE") {
+        } else if self.is_kw(kw::CURRENT_DATE) {
             ("CURRENT_DATE", false, false)
-        } else if self.is_kw("CURDATE") {
+        } else if self.is_kw(kw::CURDATE) {
             ("CURRENT_DATE", true, false)
         } else {
             return Err(

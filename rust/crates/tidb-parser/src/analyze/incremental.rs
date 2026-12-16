@@ -16,6 +16,7 @@
 //! `pkg/parser/ddl_drop_parser.go#HandParser.parseAnalyzeTableStmt`.
 
 use tidb_ast::AnalyzeIncrementalStmt;
+use tidb_lexer::kw;
 
 use crate::{PResult, Parser};
 
@@ -24,15 +25,15 @@ impl<'sql> Parser<'sql> {
     /// production. Ordinary ANALYZE and all other incremental payloads retain
     /// their existing, separate ownership boundaries.
     pub(crate) fn parse_analyze_incremental(&mut self) -> PResult<AnalyzeIncrementalStmt> {
-        self.expect_kw("ANALYZE")?;
-        let no_write_to_binlog = if self.is_kw("NO_WRITE_TO_BINLOG") || self.is_kw("LOCAL") {
+        self.expect_kw(kw::ANALYZE)?;
+        let no_write_to_binlog = if self.is_kw(kw::NO_WRITE_TO_BINLOG) || self.is_kw(kw::LOCAL) {
             self.advance();
             true
         } else {
             false
         };
-        self.expect_kw("INCREMENTAL")?;
-        self.expect_kw("TABLE")?;
+        self.expect_kw(kw::INCREMENTAL)?;
+        self.expect_kw(kw::TABLE)?;
         let ordinary = self.parse_analyze_table_body(no_write_to_binlog)?;
         Ok(AnalyzeIncrementalStmt {
             no_write_to_binlog: ordinary.no_write_to_binlog,

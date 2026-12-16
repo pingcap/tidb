@@ -21,6 +21,7 @@
 //! `FunctionCallGeneric` production families in `pkg/parser/parser.y`.
 
 use super::*;
+use tidb_lexer::kw;
 
 impl<'sql> Parser<'sql> {
     /// Distinguishes `INTERVAL (expr) UNIT` from the unrelated scalar
@@ -85,7 +86,7 @@ impl<'sql> Parser<'sql> {
             return Err(self.err_here("expected an EXTRACT unit"));
         }
         let unit = self.bump().text.to_ascii_uppercase();
-        self.expect_kw("FROM")?;
+        self.expect_kw(kw::FROM)?;
         let value = self.parse_expr(prec::NONE)?;
         self.expect_op(")")?;
         Ok(Expr::Extract {
@@ -213,13 +214,13 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_get_format(&mut self) -> PResult<Expr> {
         self.advance(); // GET_FORMAT
         self.expect_op("(")?;
-        let selector = if self.is_kw("DATE") {
+        let selector = if self.is_kw(kw::DATE) {
             self.advance();
             GetFormatSelector::Date
-        } else if self.is_kw("TIME") {
+        } else if self.is_kw(kw::TIME) {
             self.advance();
             GetFormatSelector::Time
-        } else if self.is_kw("DATETIME") || self.is_kw("TIMESTAMP") {
+        } else if self.is_kw(kw::DATETIME) || self.is_kw(kw::TIMESTAMP) {
             self.advance();
             GetFormatSelector::Datetime
         } else {
@@ -241,29 +242,29 @@ impl<'sql> Parser<'sql> {
     /// empty `when_clauses` the evaluator would need to special-case.
     pub(crate) fn parse_case(&mut self) -> PResult<Expr> {
         self.advance(); // CASE
-        let value = if self.is_kw("WHEN") {
+        let value = if self.is_kw(kw::WHEN) {
             None
         } else {
             Some(Box::new(self.parse_expr(prec::NONE)?))
         };
         let mut when_clauses = Vec::new();
-        while self.is_kw("WHEN") {
+        while self.is_kw(kw::WHEN) {
             self.advance();
             let cond = self.parse_expr(prec::NONE)?;
-            self.expect_kw("THEN")?;
+            self.expect_kw(kw::THEN)?;
             let result = self.parse_expr(prec::NONE)?;
             when_clauses.push((cond, result));
         }
         if when_clauses.is_empty() {
             return Err(self.err_here("CASE requires at least one WHEN clause"));
         }
-        let else_clause = if self.is_kw("ELSE") {
+        let else_clause = if self.is_kw(kw::ELSE) {
             self.advance();
             Some(Box::new(self.parse_expr(prec::NONE)?))
         } else {
             None
         };
-        self.expect_kw("END")?;
+        self.expect_kw(kw::END)?;
         Ok(Expr::Case {
             value,
             when_clauses,
@@ -353,7 +354,7 @@ impl<'sql> Parser<'sql> {
             self.advance();
             args.push(self.parse_expr(prec::NONE)?);
         }
-        if self.is_kw("USING") {
+        if self.is_kw(kw::USING) {
             self.advance();
             let raw = self.parse_using_charset_name()?;
             let charset = known_charset_name(&raw).ok_or_else(|| {
@@ -387,12 +388,12 @@ impl<'sql> Parser<'sql> {
         self.advance(); // WEIGHT_STRING
         self.expect_op("(")?;
         let expr = self.parse_expr(prec::NONE)?;
-        let as_type = if self.is_kw("AS") {
+        let as_type = if self.is_kw(kw::AS) {
             self.advance();
-            let ty = if self.is_kw("CHAR") || self.is_kw("CHARACTER") {
+            let ty = if self.is_kw(kw::CHAR) || self.is_kw(kw::CHARACTER) {
                 self.advance();
                 WeightStringType::Char
-            } else if self.is_kw("BINARY") {
+            } else if self.is_kw(kw::BINARY) {
                 self.advance();
                 WeightStringType::Binary
             } else {
@@ -429,7 +430,7 @@ impl<'sql> Parser<'sql> {
         self.advance(); // POSITION
         self.expect_op("(")?;
         let substr = self.parse_expr(prec::PREDICATE + 1)?;
-        self.expect_kw("IN")?;
+        self.expect_kw(kw::IN)?;
         let str = self.parse_expr(prec::NONE)?;
         self.expect_op(")")?;
         Ok(Expr::Position {
@@ -465,7 +466,7 @@ impl<'sql> Parser<'sql> {
         self.advance(); // SUBSTR / SUBSTRING
         self.expect_op("(")?;
         let str = self.parse_expr(prec::NONE)?;
-        let uses_for = if self.is_kw("FROM") {
+        let uses_for = if self.is_kw(kw::FROM) {
             self.advance();
             true
         } else {
@@ -475,7 +476,7 @@ impl<'sql> Parser<'sql> {
         let pos = self.parse_expr(prec::NONE)?;
         let mut args = vec![str, pos];
         let has_len = if uses_for {
-            self.is_kw("FOR")
+            self.is_kw(kw::FOR)
         } else {
             self.is_op(",")
         };
@@ -504,25 +505,25 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_trim(&mut self) -> PResult<Expr> {
         self.advance(); // TRIM
         self.expect_op("(")?;
-        let direction = if self.is_kw("BOTH") {
+        let direction = if self.is_kw(kw::BOTH) {
             self.advance();
             Some(TrimDirection::Both)
-        } else if self.is_kw("LEADING") {
+        } else if self.is_kw(kw::LEADING) {
             self.advance();
             Some(TrimDirection::Leading)
-        } else if self.is_kw("TRAILING") {
+        } else if self.is_kw(kw::TRAILING) {
             self.advance();
             Some(TrimDirection::Trailing)
         } else {
             None
         };
         if let Some(direction) = direction {
-            let remstr = if self.is_kw("FROM") {
+            let remstr = if self.is_kw(kw::FROM) {
                 Expr::String(" ".to_string())
             } else {
                 self.parse_expr(prec::NONE)?
             };
-            self.expect_kw("FROM")?;
+            self.expect_kw(kw::FROM)?;
             let expr = self.parse_expr(prec::NONE)?;
             self.expect_op(")")?;
             return Ok(Expr::Trim {
@@ -532,7 +533,7 @@ impl<'sql> Parser<'sql> {
             });
         }
         let first = self.parse_expr(prec::NONE)?;
-        if self.is_kw("FROM") {
+        if self.is_kw(kw::FROM) {
             self.advance();
             let expr = self.parse_expr(prec::NONE)?;
             self.expect_op(")")?;
@@ -650,33 +651,33 @@ impl<'sql> Parser<'sql> {
             columns.push(self.parse_name_path()?.into());
         }
         self.expect_op(")")?;
-        self.expect_kw("AGAINST")?;
+        self.expect_kw(kw::AGAINST)?;
         self.expect_op("(")?;
         let against = self.parse_expr(prec::PREDICATE + 1)?;
-        let modifier = if self.is_kw("IN") {
+        let modifier = if self.is_kw(kw::IN) {
             self.advance();
-            if self.is_kw("BOOLEAN") {
+            if self.is_kw(kw::BOOLEAN) {
                 self.advance();
-                self.expect_kw("MODE")?;
+                self.expect_kw(kw::MODE)?;
                 // Real TiDB rejects this specific combination at parse
                 // time (confirmed by reading `parseMatchAgainstExpr`),
                 // rather than silently accepting a modifier restore can't
                 // represent (`MatchAgainst.Restore` would need to print
                 // both suffixes, which its own real grammar never allows).
-                if self.is_kw("WITH") {
+                if self.is_kw(kw::WITH) {
                     return Err(
                         self.err_here("IN BOOLEAN MODE WITH QUERY EXPANSION is not supported")
                     );
                 }
                 MatchModifier::BooleanMode
-            } else if self.is_kw("NATURAL") {
+            } else if self.is_kw(kw::NATURAL) {
                 self.advance();
-                self.expect_kw("LANGUAGE")?;
-                self.expect_kw("MODE")?;
-                if self.is_kw("WITH") {
+                self.expect_kw(kw::LANGUAGE)?;
+                self.expect_kw(kw::MODE)?;
+                if self.is_kw(kw::WITH) {
                     self.advance();
-                    self.expect_kw("QUERY")?;
-                    self.expect_kw("EXPANSION")?;
+                    self.expect_kw(kw::QUERY)?;
+                    self.expect_kw(kw::EXPANSION)?;
                     MatchModifier::QueryExpansion
                 } else {
                     MatchModifier::None
@@ -684,10 +685,10 @@ impl<'sql> Parser<'sql> {
             } else {
                 return Err(self.err_here("expected BOOLEAN or NATURAL LANGUAGE after IN"));
             }
-        } else if self.is_kw("WITH") {
+        } else if self.is_kw(kw::WITH) {
             self.advance();
-            self.expect_kw("QUERY")?;
-            self.expect_kw("EXPANSION")?;
+            self.expect_kw(kw::QUERY)?;
+            self.expect_kw(kw::EXPANSION)?;
             MatchModifier::QueryExpansion
         } else {
             MatchModifier::None

@@ -15,6 +15,7 @@
 //! Shared table-, column-, and `ALTER TABLE ADD` CHECK-constraint grammar.
 
 use tidb_ast::CheckConstraintDefinition;
+use tidb_lexer::kw;
 
 use crate::{prec, PResult, Parser};
 
@@ -35,17 +36,17 @@ impl<'sql> Parser<'sql> {
         let expression = self.parse_expr(prec::NONE)?;
         self.expect_op(")")?;
         let mut injected_not_null = false;
-        let enforced = if self.is_kw("NOT") {
+        let enforced = if self.is_kw(kw::NOT) {
             self.advance();
-            if allow_not_null && self.is_kw("NULL") {
+            if allow_not_null && self.is_kw(kw::NULL) {
                 self.advance();
                 injected_not_null = true;
                 true
             } else {
-                self.expect_kw("ENFORCED")?;
+                self.expect_kw(kw::ENFORCED)?;
                 false
             }
-        } else if self.is_kw("ENFORCED") {
+        } else if self.is_kw(kw::ENFORCED) {
             self.advance();
             true
         } else {
