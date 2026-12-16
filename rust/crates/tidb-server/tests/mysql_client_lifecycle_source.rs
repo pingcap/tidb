@@ -2858,3 +2858,112 @@ fn test_stmt_send_long_data_max_allowed_packet() {
     write_packet(&mut client, 0, &[COM_QUIT]);
     worker.join().unwrap();
 }
+
+struct FailingBeforeBytesRows;
+
+impl ResultSetSource for FailingBeforeBytesRows {
+    fn next_batch(
+        &mut self,
+        _max_rows: usize,
+    ) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
+        Err(tidb_terror::MysqlError::unknown("boom before first row"))
+    }
+
+    fn fields(&mut self) -> Result<Vec<ResultFieldMetadata>, tidb_terror::MysqlError> {
+        Ok(vec![prepared_balance_column()])
+    }
+
+    fn finish(&mut self) -> Result<(), tidb_terror::MysqlError> {
+        Ok(())
+    }
+
+    fn close(&mut self) -> Result<(), tidb_terror::MysqlError> {
+        Ok(())
+    }
+}
+
+struct MultiStatementStreamErrorSession;
+
+impl QuerySession for MultiStatementStreamErrorSession {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+        Ok(tidb_parser::parse(sql)
+            .unwrap_or_else(|_| tidb_parser::parse("SELECT 1").expect("a statement")))
+    }
+
+    fn split_statements(
+        &mut self,
+        sql: &str,
+        _client_multi_statements: bool,
+    ) -> Result<Vec<String>, SqlQueryError> {
+        Ok(sql
+            .split(';')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    fn execute_stmt<'a>(
+        &'a mut self,
+        sql: &str,
+        _stmt: &tidb_ast::Stmt,
+    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+        if sql.starts_with("SELECT") {
+            Ok(Some(QueryResult::new(Box::new(FailingBeforeBytesRows))))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+struct MultiStatementStreamErrorFactory;
+
+impl QuerySessionFactory for MultiStatementStreamErrorFactory {
+    type Session = MultiStatementStreamErrorSession;
+
+    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+        Ok(MultiStatementStreamErrorSession)
+    }
+}
+
+#[test]
+fn multi_statement_result_set_error_preserves_packet_sequence() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let tracker = Arc::new(ConnectionTracker::default());
+    let worker_tracker = Arc::clone(&tracker);
+    let worker = std::thread::spawn(move || {
+        let (stream, peer_addr) = listener.accept().unwrap();
+        serve_mysql_connection(
+            stream,
+            peer_addr,
+            ConnectionCancellation::default(),
+            &MultiStatementStreamErrorFactory,
+            &users(),
+            &worker_tracker,
+            DEFAULT_MAX_ALLOWED_PACKET,
+        )
+        .unwrap()
+    });
+
+    let mut client = TcpStream::connect(address).unwrap();
+    let read_side = client.try_clone().unwrap();
+    let mut reader = PacketReader::new(read_side);
+    authenticate(&mut client, &mut reader, "alice", b"secret");
+    reader.set_sequence(2);
+    assert_eq!(reader.read_packet().unwrap()[0], 0);
+
+    let mut query = vec![COM_QUERY];
+    query.extend_from_slice(b"SET @a = 1; SET @b = 2; SELECT 1");
+    write_packet(&mut client, 0, &query);
+    reader.set_sequence(1);
+    assert_eq!(reader.read_packet().unwrap()[0], 0x00, "statement 1 OK (seq 1)");
+    assert_eq!(reader.read_packet().unwrap()[0], 0x00, "statement 2 OK (seq 2)");
+    let err = reader.read_packet().unwrap();
+    assert_eq!(err[0], 0xff, "statement 3 ERR must carry seq 3");
+    assert_eq!(u16::from_le_bytes([err[1], err[2]]), 1105);
+
+    write_packet(&mut client, 0, &[COM_QUIT]);
+    drop(client);
+    assert_eq!(worker.join().unwrap().exit, ConnectionExit::Quit);
+}
