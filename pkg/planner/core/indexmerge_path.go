@@ -531,7 +531,7 @@ func generateOtherIndexMerge(ds *logicalop.DataSource, regularPathCount int, ind
 			fixcontrol.Fix52869,
 			true,
 		)
-		ds.SCtx().GetSessionVars().RecordRelevantOptFix(fixcontrol.Fix52869)
+		ds.SCtx().GetSessionVars().RecordRelevantOptFix(fixcontrol.Fix52869, "ON")
 		if !skipRangeScanCheck {
 			for i := 1; i < len(ds.PossibleAccessPaths); i++ {
 				if len(ds.PossibleAccessPaths[i].AccessConds) != 0 {
