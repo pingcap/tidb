@@ -215,23 +215,23 @@ func (l *DataInDiskByRows) getOffset(chkIdx uint32, rowIdx uint32) (int64, error
 // it is. Rows are appended to the data file back to back and the offset file is
 // one flat array across all chunks, so the next entry is where this row ends;
 // for the very last row that boundary is the current write offset. Reading the
-// two adjacent entries costs no extra block read because they are 16 adjacent
-// bytes.
+// two adjacent entries costs no extra block read because they are adjacent in
+// the same checksum block.
 func (l *DataInDiskByRows) getOffsetAndRowLen(chkIdx uint32, rowIdx uint32) (off, rowLen int64, err error) {
 	offsetInOffsetFile := l.rowNumOfEachChunkFirstRow[chkIdx] + int(rowIdx)
 	isLastRow := offsetInOffsetFile+1 >= l.totalNumRows
 
-	size := 16
+	numEntries := 2
 	if isLastRow {
-		size = 8
+		numEntries = 1
 	}
-	b := make([]byte, size)
-	reader := l.offsetFile.getSectionReader(int64(offsetInOffsetFile) * 8)
+	b := make([]byte, numEntries*sizeInt64)
+	reader := l.offsetFile.getSectionReader(int64(offsetInOffsetFile) * int64Len)
 	n, err := io.ReadFull(reader, b)
 	if err != nil {
 		return 0, 0, err
 	}
-	if n != size {
+	if n != len(b) {
 		return 0, 0, errors2.New("The file spilled is broken, can not get data offset from the disk")
 	}
 
@@ -380,7 +380,7 @@ func (row *rowInDisk) ReadFrom(r io.Reader) (n int64, err error) {
 // cells point into buf instead of being copied, which is safe because toRow
 // deep copies them into the Chunk.
 func (row *rowInDisk) fromBytes(buf []byte) error {
-	sizesLen := 8 * row.numCol
+	sizesLen := sizeInt64 * row.numCol
 	if len(buf) < sizesLen {
 		return errors2.New("The file spilled is broken, a row is shorter than its column size list")
 	}
