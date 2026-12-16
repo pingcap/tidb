@@ -34,7 +34,7 @@ func TestVersion(t *testing.T) {
 }
 
 func TestMppVersion(t *testing.T) {
-	assert.Equal(t, int64(3), GetNewestMppVersion().ToInt64())
+	assert.Equal(t, int64(4), GetNewestMppVersion().ToInt64())
 	{
 		v, ok := ToMppVersion("unspecified")
 		assert.True(t, ok)
@@ -64,6 +64,11 @@ func TestMppVersion(t *testing.T) {
 		v, ok := ToMppVersion("3")
 		assert.True(t, ok)
 		assert.Equal(t, v, MppVersionV3)
+	}
+	{
+		v, ok := ToMppVersion("4")
+		assert.True(t, ok)
+		assert.Equal(t, v, MppVersionV4)
 	}
 }
 

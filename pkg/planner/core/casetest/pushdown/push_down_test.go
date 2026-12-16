@@ -16,11 +16,14 @@ package pushdown
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testdata"
 	"github.com/stretchr/testify/require"
@@ -255,4 +258,129 @@ func TestJoinNotSupportedByTiFlash(t *testing.T) {
 			testKit.MustQuery(tt).Check(testkit.Rows(output[i].Plan...))
 		}
 	})
+}
+
+func TestMPPVirtualTextFilter(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t, mockstore.WithMockTiFlash(2))
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table objects(id int primary key, label varchar(32), txt text, txt_lower text as (lower(txt)) virtual) collate utf8mb4_bin")
+	tk.MustExec("create table edges(obj_id int)")
+	testkit.SetTiFlashReplica(t, dom, "test", "objects")
+	testkit.SetTiFlashReplica(t, dom, "test", "edges")
+	tk.MustExec("set tidb_allow_mpp=on, tidb_allow_tiflash_cop=off, tidb_enforce_mpp=on")
+	tk.MustExec("set tidb_isolation_read_engines='tiflash,tidb'")
+	const query = "select o.id, o.label from objects o where o.txt_lower = 'fagor' and exists " +
+		"(select 1 from edges d where d.obj_id = o.id) order by o.label limit 1000"
+	explain := func(query string) string {
+		return fmt.Sprint(tk.MustQuery("explain format='brief' " + query).Rows())
+	}
+	require.NotContains(t, explain(query), "cast(lower")
+
+	tk.MustExec("set mpp_version=4")
+	plan := explain(query)
+	require.Regexp(t, `HashJoin[^]]*mpp\[tiflash\]`, plan)
+	require.Regexp(t, `Selection[^]]*mpp\[tiflash\][^]]*cast[(]lower`, plan)
+	require.NotContains(t, plan, "Apply")
+	projected := explain("select txt_lower from objects where txt_lower = 'fagor'")
+	require.NotContains(t, projected, "cast(lower")
+
+	tk.MustExec("set tidb_opt_enable_mpp_shared_cte_execution=on")
+	require.NotContains(t, explain(query), "cast(lower")
+	tk.MustExec("set tidb_opt_enable_mpp_shared_cte_execution=off")
+
+	// TiFlash plans are currently excluded from the cache. Check that a cached
+	// TiKV plan also gets a fresh lookup when the MPP protocol changes.
+	tk.MustExec("set tidb_isolation_read_engines='tikv,tidb'")
+	tk.MustExec("insert into edges values (1), (2)")
+	tk.MustExec("set tidb_enable_prepared_plan_cache=on")
+	tk.MustExec("prepare cache_probe from 'select obj_id from edges where obj_id < ?'")
+	tk.MustExec("set @edge_limit = 2")
+	tk.MustQuery("execute cache_probe using @edge_limit").Check(testkit.Rows("1"))
+	tk.MustQuery("execute cache_probe using @edge_limit").Check(testkit.Rows("1"))
+	tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
+	tk.MustExec("set mpp_version=3")
+	tk.MustQuery("execute cache_probe using @edge_limit").Check(testkit.Rows("1"))
+	tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("0"))
+	tk.MustExec("set mpp_version=4")
+	tk.MustQuery("execute cache_probe using @edge_limit").Check(testkit.Rows("1"))
+	tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
+	tk.MustExec("deallocate prepare cache_probe")
+	tk.MustExec("set tidb_isolation_read_engines='tiflash,tidb'")
+
+	tk.MustExec("insert into mysql.opt_rule_blacklist values ('column_prune')")
+	tk.MustExec("admin reload opt_rule_blacklist")
+	t.Cleanup(func() {
+		tk.MustExec("delete from mysql.opt_rule_blacklist where name = 'column_prune'")
+		tk.MustExec("admin reload opt_rule_blacklist")
+	})
+	withoutPruning := explain(strings.Replace(query, "o.id, o.label", "o.txt_lower, o.label", 1))
+	require.NotContains(t, withoutPruning, "cast(lower")
+}
+
+func TestMPPVirtualTextFilterWithCommonHandle(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t, mockstore.WithMockTiFlash(2))
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec(`create table obj_new(
+		workspace_id varchar(255) not null, id binary(16) not null,
+		obj_type_id binary(16) not null, sequential_id bigint, label varchar(255),
+		text_value_7 text, text_value_7_lower text as (lower(text_value_7)) virtual,
+		primary key (workspace_id, id) clustered,
+		key ix_obj_type_lower (workspace_id(36), obj_type_id, text_value_7_lower(500))
+	) collate utf8mb4_bin`)
+	tk.MustExec(`create table obj_relationship_new(
+		workspace_id varchar(255) not null, id binary(16) not null,
+		object_id binary(16) not null, object_type_attribute_id binary(16) not null,
+		primary key (workspace_id, id) clustered
+	) collate utf8mb4_bin`)
+	testkit.SetTiFlashReplica(t, dom, "test", "obj_new")
+	testkit.SetTiFlashReplica(t, dom, "test", "obj_relationship_new")
+	tk.MustExec("set tidb_allow_mpp=on, tidb_allow_tiflash_cop=off, tidb_enforce_mpp=on")
+	tk.MustExec("set tidb_isolation_read_engines='tiflash,tidb'")
+	const query = `explain format='brief'
+		select hex(o.id), o.sequential_id, o.label from obj_new o
+		where o.workspace_id = 'workspace' and o.obj_type_id = x'00000000000000000000000000000001'
+		and o.text_value_7_lower = 'fagor'
+		and exists (
+			select 1 from obj_relationship_new d
+			where d.object_id = o.id and d.object_type_attribute_id = x'00000000000000000000000000000002'
+		)
+		order by o.label, o.id limit 1000`
+
+	tk.MustExec("set mpp_version=3")
+	require.NotContains(t, fmt.Sprint(tk.MustQuery(query).Rows()), "cast(lower")
+
+	tk.MustExec("set mpp_version=4")
+	plan := fmt.Sprint(tk.MustQuery(query).Rows())
+	require.Regexp(t, `Selection[^]]*mpp\[tiflash\][^]]*cast[(]lower`, plan)
+	require.Regexp(t, `HashJoin[^]]*mpp\[tiflash\][^]]*semi join`, plan)
+	require.NotContains(t, plan, "Apply")
+}
+
+func TestMPPVirtualIntegerFilter(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t, mockstore.WithMockTiFlash(2))
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec(`create table t(
+		id int primary key, a bigint, b bigint as (abs(a)) virtual,
+		alias_col bigint as (a) virtual, narrow tinyint as (abs(a)) virtual
+	)`)
+	tk.MustExec("insert into t (id, a) values (1, -2), (2, null), (3, 4)")
+	testkit.SetTiFlashReplica(t, dom, "test", "t")
+	tk.MustExec("set tidb_allow_mpp=on, tidb_allow_tiflash_cop=off, tidb_enforce_mpp=on")
+	tk.MustExec("set tidb_isolation_read_engines='tiflash,tidb', mpp_version=2")
+
+	const query = "select id from t where b = 2"
+	plan := fmt.Sprint(tk.MustQuery("explain format='brief' " + query).Rows())
+	require.Regexp(t, `Selection[^]]*mpp\[tiflash\][^]]*abs\(`, plan)
+	tk.MustQuery(query).Check(testkit.Rows("1"))
+	tk.MustQuery("select id from t where b is null").Check(testkit.Rows("2"))
+	alias := fmt.Sprint(tk.MustQuery("explain format='brief' select id from t where alias_col = -2").Rows())
+	require.Regexp(t, `mpp\[tiflash\][^]]*eq\(test\.t\.a, -2\)`, alias)
+
+	narrow := fmt.Sprint(tk.MustQuery("explain format='brief' select id from t where narrow = 2").Rows())
+	require.NotRegexp(t, `Selection[^]]*mpp\[tiflash\][^]]*abs\(`, narrow)
+	projected := fmt.Sprint(tk.MustQuery("explain format='brief' select b from t where b = 2").Rows())
+	require.NotRegexp(t, `Selection[^]]*mpp\[tiflash\][^]]*abs\(`, projected)
 }

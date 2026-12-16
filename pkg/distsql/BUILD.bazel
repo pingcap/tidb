@@ -72,7 +72,7 @@ go_test(
     embed = [":distsql"],
     flaky = True,
     race = "on",
-    shard_count = 41,
+    shard_count = 42,
     deps = [
         "//pkg/config",
         "//pkg/distsql/context",
@@ -81,6 +81,7 @@ go_test(
         "//pkg/meta/model",
         "//pkg/parser/charset",
         "//pkg/parser/mysql",
+        "//pkg/parser/terror",
         "//pkg/resourcegroup",
         "//pkg/sessionctx",
         "//pkg/sessionctx/stmtctx",
