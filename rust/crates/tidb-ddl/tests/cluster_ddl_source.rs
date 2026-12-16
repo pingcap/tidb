@@ -751,7 +751,7 @@ fn a_worker_step_runs_under_the_jobs_sql_digest() {
     // Go `txn.SetOption(kv.ResourceGroupName, jobContext.resourceGroupName)`:
     // a job without reorg meta has none.
     assert_eq!(step_kv_context.get().resource_group_name.as_deref(), Some(""));
-    let tag = tagger().encode_tag_with_key(b"");
+    let tag = tagger.tag_builder().encode_tag_with_key(b"");
     assert!(
         tag.windows(digest.as_bytes().len()).any(|window| window == digest.as_bytes()),
         "the tag carries the job's SQL digest"

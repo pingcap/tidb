@@ -389,7 +389,7 @@ impl<S: PdClient> TikvTxn<S> {
                     .inner_mut()
                     .set_resource_group_tagger(Some(Arc::new(
                         move |request: &mut dyn tikv_client::tikv::Request| {
-                            tagger().build(Some(&mut tidb_kv::ClientRequest(request)));
+                            tagger.tag_builder().build(Some(&mut tidb_kv::ClientRequest(request)));
                         },
                     )));
             }
@@ -756,7 +756,7 @@ impl<S: PdClient> TikvTxn<S> {
             let tagger = Arc::clone(tagger);
             transaction.set_resource_group_tagger(Some(Arc::new(
                 move |request: &mut dyn tikv_client::tikv::Request| {
-                    tagger().build(Some(&mut tidb_kv::ClientRequest(request)));
+                    tagger.tag_builder().build(Some(&mut tidb_kv::ClientRequest(request)));
                 },
             )));
         }

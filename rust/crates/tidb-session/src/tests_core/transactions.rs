@@ -1220,3 +1220,29 @@ fn the_statement_label_is_the_transactions_request_source() {
     // only: an internal statement leaves the transaction's own.
     assert_eq!(session.statement_kv_context_cell().get().request_source_type, None);
 }
+
+/// Go `StatementContext.GetResourceGroupTagger` and `newLockCtx`'s tagger:
+/// one statement's requests and pessimistic locks are tagged with its SQL
+/// digest.
+#[test]
+fn a_statements_requests_and_locks_carry_its_sql_digest() {
+    let mut session = Session::new();
+    session.run("create table tag_t (id int primary key, v int)").unwrap();
+    session.run("select v from tag_t where id = 1").unwrap();
+    let (_, digest) = tidb_parser::normalize_digest("select v from tag_t where id = 1");
+    let context = session.statement_kv_context_cell().get();
+    let carries = |tag: &[u8]| tag.windows(digest.as_bytes().len()).any(|window| window == digest.as_bytes());
+    let request = context
+        .resource_group_tagger
+        .as_ref()
+        .expect("a statement's requests are tagged")
+        .tag_builder()
+        .encode_tag_with_key(b"");
+    assert!(carries(&request), "request tag {request:?}");
+    let lock = context
+        .pessimistic_lock_resource_group_tagger
+        .as_ref()
+        .expect("a statement's locks are tagged")
+        .pessimistic_lock_tag(b"k");
+    assert!(carries(&lock), "lock tag {lock:?}");
+}

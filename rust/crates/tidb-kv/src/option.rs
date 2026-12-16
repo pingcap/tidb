@@ -276,16 +276,43 @@ impl std::fmt::Debug for SnapshotRuntimeStatsHandle {
     }
 }
 
-/// Go `StatementContext.GetResourceGroupTagger`: builds the tag builder from the
-/// statement's keyspace, plan digest and SQL digest when it is called.
-pub type StatementResourceGroupTagger =
-    std::sync::Arc<dyn Fn() -> crate::ResourceGroupTagBuilder + Send + Sync>;
+/// A statement's resource-group tags, built when a request is sent: one
+/// object per statement serves both of Go's taggers.
+pub trait StatementTagger: Send + Sync {
+    /// Go `StatementContext.GetResourceGroupTagger`: the tag builder from the
+    /// statement's keyspace, plan digest and SQL digest.
+    fn tag_builder(&self) -> crate::ResourceGroupTagBuilder;
+    /// Go `newLockCtx`'s `lockCtx.ResourceGroupTagger`
+    /// (`pkg/executor/select.go`), given the key of the request's first
+    /// mutation: the encoded tag, or empty (Go `nil`) when the statement has
+    /// no normalized SQL.
+    fn pessimistic_lock_tag(&self, key: &[u8]) -> Vec<u8> {
+        let _ = key;
+        Vec::new()
+    }
+}
 
-/// Go `newLockCtx`'s `lockCtx.ResourceGroupTagger` (`pkg/executor/select.go`),
-/// given the key of the request's first mutation: the encoded tag, or empty
-/// (Go `nil`) when the statement has no normalized SQL.
-pub type PessimisticLockResourceGroupTagger =
-    std::sync::Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>;
+/// A tagger of a statement known only by its SQL digest (a DDL job's or a
+/// prefetch's): its tag carries the keyspace and that digest.
+pub struct SqlDigestTagger {
+    pub keyspace_name: Option<&'static [u8]>,
+    pub sql_digest: Vec<u8>,
+}
+
+impl StatementTagger for SqlDigestTagger {
+    fn tag_builder(&self) -> crate::ResourceGroupTagBuilder {
+        let mut tagger = crate::ResourceGroupTagBuilder::new(self.keyspace_name);
+        tagger.set_sql_digest(&self.sql_digest);
+        tagger
+    }
+}
+
+/// Go `StatementContext.GetResourceGroupTagger` ([`StatementTagger`]).
+pub type StatementResourceGroupTagger = std::sync::Arc<dyn StatementTagger>;
+
+/// Go `newLockCtx`'s `lockCtx.ResourceGroupTagger`
+/// ([`StatementTagger::pessimistic_lock_tag`]).
+pub type PessimisticLockResourceGroupTagger = std::sync::Arc<dyn StatementTagger>;
 
 /// The per-statement values Go reaches a transaction or snapshot call
 /// through: the statement ctx's `util.RUDetailsCtxKey` and

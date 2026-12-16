@@ -444,19 +444,11 @@ impl Session {
         // Go `StatementContext.GetPlanDigest`: empty until the plan is published.
         // Held weakly: the session owns its plan cell, and the tagger lives in
         // the KV context its transactions and plan contexts share.
-        let plan = plan.as_ref().map(Arc::downgrade);
-        // The digest's bytes, decoded into the caller's buffer: every
-        // tagged request reads them, none keeps them.
-        let plan_digest = move |buf: &mut [u8; 64]| -> usize {
-            plan.as_ref().and_then(std::sync::Weak::upgrade).map_or(0, |plan| {
-                let plan = plan
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                tidb_executor::exec_stmt_observation::decode_hex_digest_into(&plan.plan_digest, buf)
-            })
-        };
-        let lock_plan_digest = plan_digest.clone();
-        let lock_sql_digest = sql_digest.clone();
+        let tagger: Arc<dyn tidb_kv::StatementTagger> = Arc::new(SessionStatementTagger {
+            keyspace_name,
+            sql_digest,
+            plan: plan.as_ref().map(Arc::downgrade),
+        });
         // Go `setRequestSource` sets the open transaction's type for a user
         // session only; an internal one's reaches its own transactions at
         // activation.
@@ -474,28 +466,8 @@ impl Session {
                 ru_details: Some(Arc::clone(ru_details)),
                 exec_details: Some(Arc::clone(exec_details)),
                 txn_start_ts: None,
-                resource_group_tagger: Some(Arc::new(move || {
-                    let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(keyspace_name);
-                    let mut digest = [0u8; 64];
-                    let len = plan_digest(&mut digest);
-                    tagger.set_plan_digest(&digest[..len]);
-                    if let Some(sql_digest) = &sql_digest {
-                        tagger.set_sql_digest(sql_digest.as_bytes());
-                    }
-                    tagger
-                })),
-                pessimistic_lock_resource_group_tagger: Some(Arc::new(move |key: &[u8]| {
-                    let Some(sql_digest) = &lock_sql_digest else {
-                        return Vec::new();
-                    };
-                    let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(keyspace_name);
-                    let mut digest = [0u8; 64];
-                    let len = lock_plan_digest(&mut digest);
-                    tagger
-                        .set_plan_digest(&digest[..len])
-                        .set_sql_digest(sql_digest.as_bytes());
-                    tagger.encode_tag_with_key(key)
-                })),
+                resource_group_tagger: Some(Arc::clone(&tagger)),
+                pessimistic_lock_resource_group_tagger: Some(tagger),
                 commit_details: Some(Arc::clone(&self.statement_commit_details)),
                 request_source_type,
                 // The session sets its transaction's group per statement
@@ -1619,5 +1591,54 @@ where
                 Some(&tidb_parser::Digest::new(decode_hex_digest(&plan_digest))),
             );
         }
+    }
+}
+
+
+/// One statement's resource-group tags ([`tidb_kv::StatementTagger`]): its
+/// keyspace, SQL digest and plan digest.
+struct SessionStatementTagger {
+    keyspace_name: Option<&'static [u8]>,
+    /// Go `StatementContext.SQLDigest`: none for a statement with no
+    /// normalized text.
+    sql_digest: Option<tidb_parser::Digest>,
+    /// Go `StatementContext.GetPlanDigest`: empty until the plan is
+    /// published. Held weakly: the session owns its plan cell, and the tagger
+    /// lives in the KV context its transactions and plan contexts share.
+    plan: Option<std::sync::Weak<Mutex<tidb_stmtctx::ProcessPlanInfo>>>,
+}
+
+impl SessionStatementTagger {
+    /// The plan digest's bytes, decoded into `buf`: every tagged request
+    /// reads them, none keeps them.
+    fn plan_digest(&self, buf: &mut [u8; 64]) -> usize {
+        self.plan.as_ref().and_then(std::sync::Weak::upgrade).map_or(0, |plan| {
+            let plan = plan.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            tidb_executor::exec_stmt_observation::decode_hex_digest_into(&plan.plan_digest, buf)
+        })
+    }
+}
+
+impl tidb_kv::StatementTagger for SessionStatementTagger {
+    fn tag_builder(&self) -> tidb_kv::ResourceGroupTagBuilder {
+        let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(self.keyspace_name);
+        let mut digest = [0u8; 64];
+        let len = self.plan_digest(&mut digest);
+        tagger.set_plan_digest(&digest[..len]);
+        if let Some(sql_digest) = &self.sql_digest {
+            tagger.set_sql_digest(sql_digest.as_bytes());
+        }
+        tagger
+    }
+
+    fn pessimistic_lock_tag(&self, key: &[u8]) -> Vec<u8> {
+        let Some(sql_digest) = &self.sql_digest else {
+            return Vec::new();
+        };
+        let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(self.keyspace_name);
+        let mut digest = [0u8; 64];
+        let len = self.plan_digest(&mut digest);
+        tagger.set_plan_digest(&digest[..len]).set_sql_digest(sql_digest.as_bytes());
+        tagger.encode_tag_with_key(key)
     }
 }

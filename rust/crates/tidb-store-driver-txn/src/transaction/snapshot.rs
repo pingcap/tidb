@@ -212,7 +212,7 @@ impl<S: PdClient> TikvSnapshot<S> {
                 let tagger = Arc::clone(tagger);
                 snapshot.set_resource_group_tagger(Some(Arc::new(
                     move |request: &mut dyn tikv_client::tikv::Request| {
-                        tagger().build(Some(&mut tidb_kv::ClientRequest(request)));
+                        tagger.tag_builder().build(Some(&mut tidb_kv::ClientRequest(request)));
                     },
                 )));
             }

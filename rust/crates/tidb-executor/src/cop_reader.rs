@@ -551,7 +551,7 @@ fn open_scan(
     // Go `SetFromSessionVars`: `SetResourceGroupTagger(sv.StmtCtx.
     // GetResourceGroupTagger())`.
     if let Some(tagger) = &plan.kv_context.resource_group_tagger {
-        builder.set_resource_group_tagger(tagger());
+        builder.set_resource_group_tagger(tagger.tag_builder());
     }
     builder.set_closest_replica_read_adjuster(closest_read_adjuster(
         plan.replica_read,

@@ -218,7 +218,7 @@ fn finish_request(
         .set_resource_group_name(settings.resource_group_name.clone())
         .set_explicit_request_source_type(settings.explicit_request_source_type.clone());
     if let Some(tagger) = &settings.kv_context.resource_group_tagger {
-        builder.set_resource_group_tagger(tagger());
+        builder.set_resource_group_tagger(tagger.tag_builder());
     }
     let request = builder
         .build_transport_request(settings.statement.coprocessor_request_cancellation())
