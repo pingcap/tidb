@@ -16,6 +16,7 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -896,14 +897,19 @@ func JSONToString(j []*ExplainInfoForEncode) (string, error) {
 type Explain struct {
 	physicalop.SimpleSchemaProducer
 
-	TargetPlan       base.Plan
-	Format           string
-	Analyze          bool
-	Explore          bool   // EXPLAIN EXPLORE statement
-	SQLDigest        string // "EXPLAIN EXPLORE <sql_digest>"
-	ReplayerFile     string // "EXPLAIN EXPLORE REPLAYER <replayer_file_path>"
-	ExecStmt         ast.StmtNode
-	RuntimeStatsColl *execdetails.RuntimeStatsColl
+	TargetPlan base.Plan
+	Format     string
+	Analyze    bool
+	Explore    bool // EXPLAIN EXPLORE statement
+	// relevantOptVars and relevantOptFixes are the optimizer variables and fix controls that the
+	// optimizer consulted for the statement, sorted. Only recorded for "EXPLAIN FORMAT='vars'".
+	relevantOptVars         []string
+	relevantOptFixes        []uint64
+	relevantOptVarsRecorded bool
+	SQLDigest               string // "EXPLAIN EXPLORE <sql_digest>"
+	ReplayerFile            string // "EXPLAIN EXPLORE REPLAYER <replayer_file_path>"
+	ExecStmt                ast.StmtNode
+	RuntimeStatsColl        *execdetails.RuntimeStatsColl
 
 	Rows            [][]string
 	BriefBinaryPlan string
@@ -1007,6 +1013,8 @@ func (e *Explain) prepareSchema() error {
 		fieldNames = []string{"binary plan"}
 	case format == types.ExplainFormatTiDBJSON:
 		fieldNames = []string{"TiDB_JSON"}
+	case format == types.ExplainFormatVars:
+		fieldNames = []string{"type", "name", "value", "default"}
 	case format == types.ExplainFormatRU:
 		// TODO: Populate RU-specific columns after per-operator RU attribution is available.
 		fieldNames = []string{"id", "task", "actRows", "selfRU", "cumRU", "cumRU%", "detail"}
@@ -1084,6 +1092,32 @@ func (e *Explain) renderResultForExplore() error {
 	return nil
 }
 
+// renderResultForVars lists the optimizer variables and fix controls that are relevant to the
+// statement, with their current and default values. A fix control that is not set in
+// tidb_opt_fix_control has an empty value: its default is decided where the optimizer reads it.
+func (e *Explain) renderResultForVars() error {
+	if !e.relevantOptVarsRecorded {
+		return errors.Errorf("'explain format=%v' is not supported for this statement", types.ExplainFormatVars)
+	}
+	vars := e.SCtx().GetSessionVars()
+	for _, name := range e.relevantOptVars {
+		val, err := vars.GetSessionOrGlobalSystemVar(context.Background(), name)
+		if err != nil {
+			return err
+		}
+		var def string
+		if sv := variable.GetSysVar(name); sv != nil {
+			def = sv.Value
+		}
+		e.Rows = append(e.Rows, []string{"variable", name, val, def})
+	}
+	fixControls := vars.GetOptimizerFixControlMap()
+	for _, fixID := range e.relevantOptFixes {
+		e.Rows = append(e.Rows, []string{"fix_control", strconv.FormatUint(fixID, 10), fixControls[fixID], ""})
+	}
+	return nil
+}
+
 func (e *Explain) shouldDecodeBriefBinaryPlan() bool {
 	if e.BriefBinaryPlan == "" {
 		return false
@@ -1101,6 +1135,10 @@ func (e *Explain) shouldDecodeBriefBinaryPlan() bool {
 func (e *Explain) RenderResult() error {
 	if e.Explore {
 		return e.renderResultForExplore()
+	}
+
+	if e.Format == types.ExplainFormatVars {
+		return e.renderResultForVars()
 	}
 
 	if e.TargetPlan == nil {

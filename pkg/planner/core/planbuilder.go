@@ -6283,6 +6283,15 @@ func (b *PlanBuilder) buildExplain(ctx context.Context, explain *ast.ExplainStmt
 
 	stmtCtx := sctx.GetSessionVars().StmtCtx
 	var targetPlan base.Plan
+	explainVars := strings.ToLower(explain.Format) == types.ExplainFormatVars
+	if explainVars {
+		if explain.Analyze || explain.Explore || explain.Stmt == nil {
+			return nil, errors.Errorf("'explain format=%v' only works on a statement, without 'analyze' or 'explore'", types.ExplainFormatVars)
+		}
+		// Ask the optimizer to record every optimizer variable and fix control it consults.
+		sctx.GetSessionVars().ResetRelevantOptVarsAndFixes(true)
+		defer sctx.GetSessionVars().ResetRelevantOptVarsAndFixes(false)
+	}
 	if explain.Stmt != nil && !explain.Explore {
 		nodeW := resolve.NewNodeWWithCtx(explain.Stmt, b.resolveCtx)
 		switch {
@@ -6301,7 +6310,15 @@ func (b *PlanBuilder) buildExplain(ctx context.Context, explain *ast.ExplainStmt
 		}
 	}
 
-	return b.buildExplainPlan(targetPlan, explain.Format, "", explain.Analyze, explain.Explore, explain.Stmt, nil, explain.SQLDigest, explain.ReplayerFile)
+	p, err := b.buildExplainPlan(targetPlan, explain.Format, "", explain.Analyze, explain.Explore, explain.Stmt, nil, explain.SQLDigest, explain.ReplayerFile)
+	if err != nil || !explainVars {
+		return p, err
+	}
+	e := p.(*Explain)
+	e.relevantOptVars = slices.Sorted(maps.Keys(sctx.GetSessionVars().RelevantOptVars))
+	e.relevantOptFixes = slices.Sorted(maps.Keys(sctx.GetSessionVars().RelevantOptFixes))
+	e.relevantOptVarsRecorded = true
+	return e, nil
 }
 
 func (b *PlanBuilder) buildSelectInto(ctx context.Context, sel *ast.SelectStmt) (base.Plan, error) {

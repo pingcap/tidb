@@ -348,3 +348,39 @@ func TestPlanGeneration(t *testing.T) {
 		}
 	}
 }
+
+func TestExplainFormatVars(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec(`create table t1 (a int, b int, c int, key(a), key(b))`)
+	tk.MustExec(`create table t2 (a int, b int, c int, key(a), key(b))`)
+	tk.MustExec("set tidb_opt_hash_join_cost_factor = 2.5")
+	tk.MustExec("set tidb_opt_fix_control = '44855:ON'")
+
+	explainVars := func(sql string) map[string][]any {
+		rows := tk.MustQuery("explain format='vars' " + sql).Rows()
+		got := make(map[string][]any, len(rows))
+		for _, row := range rows {
+			require.Len(t, row, 4)
+			got[row[0].(string)+":"+row[1].(string)] = row[2:] // type:name -> [value, default]
+		}
+		return got
+	}
+
+	got := explainVars("select * from t1 join t2 on t1.a = t2.a where t1.b = 1")
+	require.Equal(t, []any{"2.5", "1"}, got["variable:"+vardef.TiDBOptHashJoinCostFactor])
+	require.Equal(t, []any{"ON", "ON"}, got["variable:"+vardef.TiDBOptPreferRangeScan])
+	require.Equal(t, []any{"ON", ""}, got["fix_control:44855"])
+	require.Equal(t, []any{"", ""}, got["fix_control:52869"]) // relevant, but not set
+	require.NotContains(t, got, "variable:"+vardef.TiDBOptSortCostFactor)
+
+	// Variables are relevant per statement, and recording stops once the statement is explained.
+	got = explainVars("select * from t1 order by c")
+	require.Contains(t, got, "variable:"+vardef.TiDBOptSortCostFactor)
+	require.NotContains(t, got, "variable:"+vardef.TiDBOptHashJoinCostFactor)
+	require.False(t, tk.Session().GetSessionVars().RecordRelevantOptVarsAndFixes)
+
+	tk.MustGetErrMsg("explain analyze format='vars' select * from t1",
+		"'explain format=vars' only works on a statement, without 'analyze' or 'explore'")
+}
