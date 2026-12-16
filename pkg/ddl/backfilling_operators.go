@@ -740,41 +740,40 @@ func NewIndexIngestOperator(
 	writerCfg := getLocalWriterConfig(len(indexes), concurrency)
 
 	var writerIDAlloc atomic.Int32
+	// The pool constructs workers synchronously, including during live tuning.
+	// Only a worker with a chunk needs to wait for an ongoing import.
+	createWriters := func() ([]ingest.Writer, error) {
+		writers := make([]ingest.Writer, 0, len(indexes))
+		for i := range indexes {
+			writerID := int(writerIDAlloc.Add(1))
+			writer, err := engines[i].CreateWriter(writerID, writerCfg)
+			if err != nil {
+				return nil, errors.Trace(err)
+			}
+			writers = append(writers, writer)
+		}
+		return writers, nil
+	}
 	pool := workerpool.NewWorkerPool(
 		"indexIngestOperator",
 		util.DDL,
 		concurrency,
 		func() workerpool.Worker[IndexRecordChunk, IndexWriteResult] {
-			writers := make([]ingest.Writer, 0, len(indexes))
-			for i := range indexes {
-				writerID := int(writerIDAlloc.Add(1))
-				writer, err := engines[i].CreateWriter(writerID, writerCfg)
-				if err != nil {
-					logutil.Logger(ctx).Error("create index ingest worker failed", zap.Error(err))
-					ctx.OnError(err)
-					return nil
-				}
-				writers = append(writers, writer)
-			}
-
 			w := &indexIngestLocalWorker{
 				indexIngestBaseWorker: indexIngestBaseWorker{
-					ctx:     ctx,
-					tbl:     tbl,
-					indexes: indexes,
-					copCtx:  copCtx,
-
-					se:           nil,
+					ctx:          ctx,
+					tbl:          tbl,
+					indexes:      indexes,
+					copCtx:       copCtx,
 					sessPool:     sessPool,
-					writers:      writers,
 					srcChunkPool: srcChunkPool,
 					reorgMeta:    reorgMeta,
 				},
 				backendCtx:     backendCtx,
+				createWriters:  createWriters,
 				rowCntListener: rowCntListener,
 			}
-			err := w.indexIngestBaseWorker.initIndexConditionCheckers()
-			if err != nil {
+			if err := w.indexIngestBaseWorker.initIndexConditionCheckers(); err != nil {
 				w.ctx.OnError(err)
 				return nil
 			}
@@ -797,7 +796,10 @@ func (w *indexIngestExternalWorker) HandleTask(ck IndexRecordChunk, send func(In
 			w.srcChunkPool.Put(ck.Chunk)
 		}
 	}()
-	rs, err := w.indexIngestBaseWorker.HandleTask(ck)
+	if err := w.initSessCtx(); err != nil {
+		return err
+	}
+	rs, err := w.processChunk(ck)
 	if err != nil {
 		return err
 	}
@@ -809,6 +811,7 @@ func (w *indexIngestExternalWorker) HandleTask(ck IndexRecordChunk, send func(In
 type indexIngestLocalWorker struct {
 	indexIngestBaseWorker
 	backendCtx     ingest.BackendCtx
+	createWriters  func() ([]ingest.Writer, error)
 	rowCntListener RowCountListener
 }
 
@@ -818,23 +821,46 @@ func (w *indexIngestLocalWorker) HandleTask(ck IndexRecordChunk, send func(Index
 			w.srcChunkPool.Put(ck.Chunk)
 		}
 	}()
-	rs, err := w.indexIngestBaseWorker.HandleTask(ck)
+	rs, err := w.writeLocalChunk(ck)
 	if err != nil {
 		return err
 	}
 	w.rowCntListener.Written(int(ck.tableScanRowCount))
 	if rs.Added == 0 {
-		// Mark empty chunks as finished so checkpoint progress can advance.
-		w.backendCtx.FinishChunk(ck.ID, 0)
 		return nil
 	}
-	err = w.backendCtx.IngestIfQuotaExceeded(w.ctx, ck.ID, rs.Added)
-	if err != nil {
+	if err := w.backendCtx.IngestIfQuotaExceeded(w.ctx); err != nil {
 		return err
 	}
 	rs.Total = w.backendCtx.TotalKeyCount()
 	send(rs)
 	return nil
+}
+
+func (w *indexIngestLocalWorker) writeLocalChunk(ck IndexRecordChunk) (IndexWriteResult, error) {
+	if err := w.initSessCtx(); err != nil {
+		return IndexWriteResult{}, err
+	}
+	unlock, err := w.backendCtx.LockForWrite(w.ctx)
+	if err != nil {
+		return IndexWriteResult{}, err
+	}
+	defer unlock()
+
+	if w.writers == nil {
+		w.writers, err = w.createWriters()
+		if err != nil {
+			return IndexWriteResult{}, err
+		}
+	}
+	rs, err := w.processChunk(ck)
+	if err != nil {
+		return IndexWriteResult{}, err
+	}
+	// Publish completion, including empty chunks, before a flush can advance
+	// the watermark. The quota check may take the exclusive lock.
+	w.backendCtx.FinishChunk(ck.ID, rs.Added)
+	return rs, nil
 }
 
 type indexIngestBaseWorker struct {
@@ -856,14 +882,9 @@ type indexIngestBaseWorker struct {
 	totalCount *atomic.Int64
 }
 
-func (w *indexIngestBaseWorker) HandleTask(rs IndexRecordChunk) (IndexWriteResult, error) {
-	failpoint.InjectCall("mockIndexIngestWorkerFault")
-
+func (w *indexIngestBaseWorker) processChunk(rs IndexRecordChunk) (IndexWriteResult, error) {
 	result := IndexWriteResult{
 		ID: rs.ID,
-	}
-	if err := w.initSessCtx(); err != nil {
-		return result, err
 	}
 	count, _, err := w.WriteChunk(&rs)
 	if err != nil {
@@ -881,6 +902,7 @@ func (w *indexIngestBaseWorker) HandleTask(rs IndexRecordChunk) (IndexWriteResul
 }
 
 func (w *indexIngestBaseWorker) initSessCtx() error {
+	failpoint.InjectCall("mockIndexIngestWorkerFault")
 	if w.se == nil {
 		sessCtx, err := w.sessPool.Get()
 		if err != nil {

@@ -490,6 +490,100 @@ func testAddIndexDiskQuotaTS(t *testing.T, tk *testkit.TestKit) {
 	tk.MustExec("alter table t add index idx_test2(b);")
 }
 
+func TestAddIndexPausesWritersDuringImport(t *testing.T) {
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/lightning/common/GetStorageSize", "return(1099511627776)")
+	store := realtikvtest.CreateMockStoreAndSetup(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set global tidb_enable_dist_task = off")
+	tk.MustExec("set global tidb_ddl_enable_fast_reorg = on")
+	tk.MustExec("set tidb_ddl_reorg_worker_cnt = 4, tidb_ddl_reorg_batch_size = 32")
+	tk.MustExec("create table t (a int primary key, b int)")
+	tk.MustExec("insert into t values (0, 0)")
+	for offset := 1; offset < 1024; offset *= 2 {
+		tk.MustExec("insert into t select a + ?, b + ? from t", offset, offset)
+	}
+
+	defer ingest.ForceSyncFlagForTest.Store(ingest.ForceSyncFlagForTest.Load())
+	ingest.ForceSyncFlagForTest.Store(true)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	importStarted, allowImport := make(chan struct{}), make(chan struct{})
+	var firstImport sync.Once
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/lightning/backend/local/ReadyForImportEngine", func() {
+		firstImport.Do(func() {
+			ingest.ForceSyncFlagForTest.Store(false)
+			close(importStarted)
+			select {
+			case <-allowImport:
+			case <-ctx.Done():
+			}
+		})
+	})
+	var attempts goatomic.Int32
+	secondWorkerStarted := make(chan struct{})
+	otherWriterReady := make(chan struct{})
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/mockIndexIngestWorkerFault", func() {
+		attempt := attempts.Add(1)
+		// Ensure two distinct workers have a chunk before the first one starts importing.
+		if attempt == 1 {
+			select {
+			case <-secondWorkerStarted:
+			case <-ctx.Done():
+			}
+			return
+		}
+		if attempt == 2 {
+			close(secondWorkerStarted)
+		}
+		select {
+		case <-importStarted:
+		case <-ctx.Done():
+		}
+		if attempt == 2 {
+			close(otherWriterReady)
+		}
+	})
+	var writes goatomic.Int32
+	var resetFinished, wroteBeforeReset goatomic.Bool
+	otherWriterWrote := make(chan struct{})
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/writeLocalExec", func(bool) {
+		if writes.Add(1) == 2 {
+			wroteBeforeReset.Store(!resetFinished.Load())
+			close(otherWriterWrote)
+		}
+	})
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/ingest/afterResetEngine", func() {
+		resetFinished.Store(true)
+	})
+	done := make(chan error, 1)
+	go func() {
+		defer close(done)
+		_, err := tk.ExecWithContext(ctx, "alter table t add index idx(b)")
+		done <- err
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	select {
+	case <-otherWriterReady:
+	case <-ctx.Done():
+		t.Fatal("second writer did not reach the import")
+	}
+	select {
+	case <-otherWriterWrote:
+		t.Error("second writer wrote while the import was paused")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(allowImport)
+	require.NoError(t, <-done)
+	require.True(t, resetFinished.Load())
+	require.GreaterOrEqual(t, writes.Load(), int32(2), "writers must resume after reset")
+	require.False(t, wroteBeforeReset.Load(), "second writer must wait until after reset")
+	tk.MustExec("admin check table t")
+}
+
 func TestAddIndexAdvanceWatermarkFailed(t *testing.T) {
 	store := realtikvtest.CreateMockStoreAndSetup(t)
 	tk := testkit.NewTestKit(t, store)

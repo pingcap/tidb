@@ -60,9 +60,13 @@ type BackendCtx interface {
 	// FinishAndUnregisterEngines is only used in local disk based ingest.
 	FinishAndUnregisterEngines(opt UnregisterOpt) error
 
-	// IngestIfQuotaExceeded updates the task and count to checkpoint manager, and try to ingest them to disk or TiKV
-	// according to the last ingest time or the usage of local disk.
-	IngestIfQuotaExceeded(ctx context.Context, taskID int, count int) error
+	// LockForWrite waits for an in-progress import and reset. The caller must
+	// release the lock before calling IngestIfQuotaExceeded.
+	LockForWrite(ctx context.Context) (unlock func(), err error)
+
+	// IngestIfQuotaExceeded checks the flush interval and disk usage after
+	// the caller finishes a chunk and releases the shared write lock.
+	IngestIfQuotaExceeded(ctx context.Context) error
 
 	// Ingest checks if all engines need to be flushed and imported. It's concurrent safe.
 	Ingest(ctx context.Context) (err error)
@@ -116,6 +120,10 @@ type litBackendCtx struct {
 	etcdClient      *clientv3.Client
 	initTS          uint64
 	importTS        uint64
+
+	// writerMu keeps writers paused across flush, import, and reset for all indexes.
+	writerMu sync.RWMutex
+	writeErr error // Protected by writerMu. A failed import stops writes for this backend.
 
 	// unregisterMu prevents concurrent calls of `FinishAndUnregisterEngines`.
 	// For details, see https://github.com/pingcap/tidb/issues/53843.
@@ -171,8 +179,21 @@ func (bc *litBackendCtx) collectRemoteDuplicateRows(indexID int64, tbl table.Tab
 	return bc.handleErrorAfterCollectRemoteDuplicateRows(err, indexID, tbl, hasDupe)
 }
 
-func (bc *litBackendCtx) IngestIfQuotaExceeded(ctx context.Context, taskID int, count int) error {
-	bc.FinishChunk(taskID, count)
+// LockForWrite implements BackendCtx.
+func (bc *litBackendCtx) LockForWrite(ctx context.Context) (func(), error) {
+	bc.writerMu.RLock()
+	err := bc.writeErr
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		bc.writerMu.RUnlock()
+		return nil, err
+	}
+	return bc.writerMu.RUnlock, nil
+}
+
+func (bc *litBackendCtx) IngestIfQuotaExceeded(ctx context.Context) (err error) {
 	shouldFlush, shouldImport := bc.checkFlush()
 	if !shouldFlush {
 		return nil
@@ -181,7 +202,17 @@ func (bc *litBackendCtx) IngestIfQuotaExceeded(ctx context.Context, taskID int, 
 		return nil
 	}
 	defer bc.flushing.Store(false)
-	err := bc.flushEngines(ctx)
+	bc.writerMu.Lock()
+	defer func() {
+		if shouldImport {
+			bc.writeErr = err
+		}
+		bc.writerMu.Unlock()
+	}()
+	if bc.writeErr != nil {
+		return bc.writeErr
+	}
+	err = bc.flushEngines(ctx)
 	if err != nil {
 		return err
 	}
@@ -208,6 +239,11 @@ func (bc *litBackendCtx) IngestIfQuotaExceeded(ctx context.Context, taskID int, 
 
 // Ingest implements BackendContext.
 func (bc *litBackendCtx) Ingest(ctx context.Context) error {
+	bc.writerMu.Lock()
+	defer bc.writerMu.Unlock()
+	if bc.writeErr != nil {
+		return bc.writeErr
+	}
 	err := bc.flushEngines(ctx)
 	if err != nil {
 		return err
@@ -235,15 +271,13 @@ func (bc *litBackendCtx) Ingest(ctx context.Context) error {
 	return bc.AdvanceWatermark(true)
 }
 
+// flushEngines requires the caller to hold writerMu exclusively.
 func (bc *litBackendCtx) flushEngines(ctx context.Context) error {
 	for _, ei := range bc.engines {
-		ei.flushLock.Lock()
 		if err := ei.Flush(); err != nil {
 			logutil.Logger(ctx).Error("flush error", zap.Error(err))
-			ei.flushLock.Unlock()
 			return err
 		}
-		ei.flushLock.Unlock()
 	}
 	return nil
 }
@@ -317,6 +351,7 @@ func (bc *litBackendCtx) unsafeImportAndReset(ctx context.Context, ei *engineInf
 		ei.openedEngine = nil
 		return err
 	}
+	failpoint.InjectCall("afterResetEngine")
 	return nil
 }
 
@@ -358,6 +393,9 @@ func (bc *litBackendCtx) GetDiskUsage() (diskSize, memSize uint64) {
 
 // Close closes underlying backend and remove it from disk root.
 func (bc *litBackendCtx) Close() {
+	if bc.checkpointMgr != nil {
+		bc.checkpointMgr.stop()
+	}
 	logutil.Logger(bc.ctx).Info(LitInfoCloseBackend, zap.Int64("jobID", bc.jobID),
 		zap.Int64("current memory usage", LitMemRoot.CurrentUsage()),
 		zap.Int64("max memory quota", LitMemRoot.MaxMemoryQuota()))

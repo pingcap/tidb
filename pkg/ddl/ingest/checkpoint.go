@@ -45,7 +45,7 @@ import (
 type CheckpointManager struct {
 	ctx           context.Context
 	cancel        context.CancelFunc
-	sessPool      *sess.Pool
+	session       *sess.Session
 	jobID         int64
 	indexIDs      []int64
 	localStoreDir string
@@ -88,10 +88,12 @@ type taskCheckpoint struct {
 	chunksFinished int
 }
 
-// NewCheckpointManager creates a new checkpoint manager.
+// NewCheckpointManager uses se exclusively for initialization and then hands
+// it to the single updater goroutine. The caller owns se and must wait for
+// the manager to stop before reusing it.
 func NewCheckpointManager(
 	ctx context.Context,
-	sessPool *sess.Pool,
+	se *sess.Session,
 	physicalID int64,
 	jobID int64,
 	localStoreDir string,
@@ -104,7 +106,7 @@ func NewCheckpointManager(
 	cm := &CheckpointManager{
 		ctx:           ctx2,
 		cancel:        cancel,
-		sessPool:      sessPool,
+		session:       se,
 		jobID:         jobID,
 		localStoreDir: localStoreDir,
 		pdCli:         pdCli,
@@ -118,12 +120,13 @@ func NewCheckpointManager(
 	}
 	err := cm.resumeOrInitCheckpoint()
 	if err != nil {
+		cancel()
 		return nil, err
 	}
 	cm.updaterWg.Add(1)
 	go func() {
+		defer cm.updaterWg.Done()
 		cm.updateCheckpointLoop()
-		cm.updaterWg.Done()
 	}()
 	logger.Info("create checkpoint manager")
 	return cm, nil
@@ -309,6 +312,12 @@ func (s *CheckpointManager) Close() {
 		s.logger.Error("update checkpoint failed", zap.Error(err))
 	}
 
+	s.stop()
+}
+
+// stop joins the updater without publishing another checkpoint on a failed
+// import. Successful imports already requested a synchronous update.
+func (s *CheckpointManager) stop() {
 	s.cancel()
 	s.updaterWg.Wait()
 	s.logger.Info("checkpoint manager closed")
@@ -348,13 +357,7 @@ const (
 )
 
 func (s *CheckpointManager) resumeOrInitCheckpoint() error {
-	sessCtx, err := s.sessPool.Get()
-	if err != nil {
-		return errors.Trace(err)
-	}
-	defer s.sessPool.Put(sessCtx)
-	ddlSess := sess.NewSession(sessCtx)
-	err = ddlSess.RunInTxn(func(se *sess.Session) error {
+	err := s.session.RunInTxn(func(se *sess.Session) error {
 		template := "select reorg_meta from mysql.tidb_ddl_reorg where job_id = %d and ele_type = %s;"
 		sql := fmt.Sprintf(template, s.jobID, util.WrapKey2String(meta.IndexElementKey))
 		ctx := kv.WithInternalSourceType(s.ctx, kv.InternalTxnBackfillDDLPrefix+"add_index")
@@ -431,13 +434,7 @@ func (s *CheckpointManager) updateCheckpointImpl() error {
 	ts := s.ts
 	s.mu.Unlock()
 
-	sessCtx, err := s.sessPool.Get()
-	if err != nil {
-		return errors.Trace(err)
-	}
-	defer s.sessPool.Put(sessCtx)
-	ddlSess := sess.NewSession(sessCtx)
-	err = ddlSess.RunInTxn(func(se *sess.Session) error {
+	err := s.session.RunInTxn(func(se *sess.Session) error {
 		template := "update mysql.tidb_ddl_reorg set reorg_meta = %s where job_id = %d and ele_type = %s;"
 		cp := &ReorgCheckpoint{
 			LocalSyncKey:   flushedKeyLowWatermark,
