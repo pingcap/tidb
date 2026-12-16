@@ -2435,7 +2435,7 @@ func (do *Domain) gcStatsWorker() {
 }
 
 const (
-	// autoAnalyzeTableFailuresWindow is the window over which failed auto analyze jobs of one table are counted.
+	// autoAnalyzeTableFailuresWindow is the window over which failed auto analyze runs of one table are counted.
 	autoAnalyzeTableFailuresWindow = 24 * time.Hour
 	// autoAnalyzeTableFailuresInterval is how often the stats owner refreshes the metric.
 	autoAnalyzeTableFailuresInterval = 30 * time.Minute
@@ -2446,8 +2446,8 @@ const (
 	autoAnalyzeTableFailuresQueryTimeout = time.Minute
 )
 
-// autoAnalyzeTableFailuresWorker reports the largest number of failed auto analyze jobs of a single
-// table or partition in the last 24 hours. It reads mysql.analyze_jobs, so it also counts jobs whose
+// autoAnalyzeTableFailuresWorker reports the largest number of failed auto analyze runs of a single
+// table or partition in the last 24 hours. It reads mysql.analyze_jobs, so it also counts runs whose
 // TiDB instance was killed, which the in-memory auto analyze counter misses. It runs in its own
 // goroutine so a slow query does not delay the other stats owner work.
 func (do *Domain) autoAnalyzeTableFailuresWorker() {
@@ -2457,26 +2457,16 @@ func (do *Domain) autoAnalyzeTableFailuresWorker() {
 		ticker.Stop()
 		logutil.BgLogger().Info("autoAnalyzeTableFailuresWorker exited.")
 	}()
-	// lastRefresh is the time of the last refresh attempt as the stats owner. It is zero while
-	// this instance is not the owner, so the first check as the owner refreshes the metric.
-	var lastRefresh time.Time
+	r := &autoAnalyzeTableFailuresRefresher{
+		isOwner: do.statsOwner.IsOwner,
+		query: func(since time.Time) (int64, error) {
+			ctx, cancel := context.WithTimeout(handleutil.StatsCtx, autoAnalyzeTableFailuresQueryTimeout)
+			defer cancel()
+			return do.StatsHandle().AutoAnalyze().MaxAutoAnalyzeFailuresPerTable(ctx, since)
+		},
+	}
 	check := func() {
-		callWithRecover("autoAnalyzeTableFailuresWorker", func() {
-			if !do.statsOwner.IsOwner() {
-				resetAutoAnalyzeTableFailuresMetric()
-				lastRefresh = time.Time{}
-				return
-			}
-			if time.Since(lastRefresh) < autoAnalyzeTableFailuresInterval {
-				return
-			}
-			lastRefresh = time.Now()
-			if !do.updateAutoAnalyzeTableFailuresMetric() {
-				// The ownership was lost during the refresh. Refresh again on the first check
-				// as the owner, even if no check sees this instance as a non-owner in between.
-				lastRefresh = time.Time{}
-			}
-		})
+		callWithRecover("autoAnalyzeTableFailuresWorker", func() { r.check(time.Now()) })
 	}
 	check()
 	for {
@@ -2489,37 +2479,63 @@ func (do *Domain) autoAnalyzeTableFailuresWorker() {
 	}
 }
 
+// autoAnalyzeTableFailuresRefresher decides when to refresh the auto analyze failures metric and
+// publishes the result only while this instance is the stats owner.
+type autoAnalyzeTableFailuresRefresher struct {
+	isOwner func() bool
+	// query returns the largest number of failed auto analyze runs of a single table or partition
+	// since the given time.
+	query func(since time.Time) (int64, error)
+	// lastRefresh is the time of the last refresh attempt as the stats owner. It is zero while
+	// this instance is not the owner, so the first check as the owner refreshes the metric.
+	lastRefresh time.Time
+}
+
+// check is called on every tick of the worker.
+func (r *autoAnalyzeTableFailuresRefresher) check(now time.Time) {
+	if !r.isOwner() {
+		resetAutoAnalyzeTableFailuresMetric()
+		r.lastRefresh = time.Time{}
+		return
+	}
+	if now.Sub(r.lastRefresh) < autoAnalyzeTableFailuresInterval {
+		return
+	}
+	r.lastRefresh = now
+	if !r.refresh(now) {
+		// The ownership was lost during the refresh. Refresh again on the first check
+		// as the owner, even if no check sees this instance as a non-owner in between.
+		r.lastRefresh = time.Time{}
+	}
+}
+
+// refresh runs the query and publishes its result. It returns false if this instance lost the
+// stats ownership during the refresh, in which case the metric is cleared. A query error as the
+// owner returns true, so the worker waits for the normal interval before it tries again.
+func (r *autoAnalyzeTableFailuresRefresher) refresh(now time.Time) bool {
+	maxFailures, err := r.query(now.Add(-autoAnalyzeTableFailuresWindow))
+	if err != nil {
+		logutil.BgLogger().Warn("get auto analyze failures per table failed", zap.Error(err))
+	}
+	if !r.isOwner() {
+		// The ownership was lost during the query. Do not publish or keep the result.
+		resetAutoAnalyzeTableFailuresMetric()
+		return false
+	}
+	if err != nil {
+		// Keep the last value. The update time stops moving, so alerts can tell the value is stale.
+		return true
+	}
+	metrics.AutoAnalyzeTableFailures.Set(float64(maxFailures))
+	metrics.AutoAnalyzeTableFailuresUpdateTime.Set(float64(time.Now().Unix()))
+	return true
+}
+
 // resetAutoAnalyzeTableFailuresMetric clears the metric, so an instance that is not the stats
 // owner does not keep a stale value.
 func resetAutoAnalyzeTableFailuresMetric() {
 	metrics.AutoAnalyzeTableFailures.Set(0)
 	metrics.AutoAnalyzeTableFailuresUpdateTime.Set(0)
-}
-
-// updateAutoAnalyzeTableFailuresMetric refreshes the metric. It returns false if this instance
-// lost the stats ownership during the refresh, in which case the metric is cleared. A query
-// error returns true, so the worker waits for the normal interval before it tries again.
-func (do *Domain) updateAutoAnalyzeTableFailuresMetric() bool {
-	ctx, cancel := context.WithTimeout(handleutil.StatsCtx, autoAnalyzeTableFailuresQueryTimeout)
-	defer cancel()
-	maxFailures, err := do.StatsHandle().AutoAnalyze().MaxAutoAnalyzeFailuresPerTable(ctx, time.Now().Add(-autoAnalyzeTableFailuresWindow))
-	if err != nil {
-		// Keep the last value. The update time stops moving, so alerts can tell the value is stale.
-		logutil.BgLogger().Warn("get auto analyze failures per table failed", zap.Error(err))
-		if !do.statsOwner.IsOwner() {
-			resetAutoAnalyzeTableFailuresMetric()
-			return false
-		}
-		return true
-	}
-	if !do.statsOwner.IsOwner() {
-		// The ownership was lost during the query. Do not publish the result.
-		resetAutoAnalyzeTableFailuresMetric()
-		return false
-	}
-	metrics.AutoAnalyzeTableFailures.Set(float64(maxFailures))
-	metrics.AutoAnalyzeTableFailuresUpdateTime.Set(float64(time.Now().Unix()))
-	return true
 }
 
 // callWithRecover calls fn and recovers a panic in it. gcStatsWorker uses it for each

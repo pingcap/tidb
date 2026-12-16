@@ -76,7 +76,7 @@ func InitStatsMetrics() {
 			Namespace: "tidb",
 			Subsystem: "statistics",
 			Name:      "auto_analyze_max_table_failures",
-			Help:      "Largest number of failed auto analyze jobs of a single table or partition in the last 24 hours. Non-owner instances report 0.",
+			Help:      "Largest number of failed auto analyze runs of a single table or partition in the last 24 hours, read from mysql.analyze_jobs. Failures in the global stats merge of a partitioned table are not counted. Non-owner instances report 0.",
 		})
 
 	AutoAnalyzeTableFailuresUpdateTime = metricscommon.NewGauge(

@@ -563,7 +563,14 @@ func TestMaxAutoAnalyzeFailuresPerTable(t *testing.T) {
 	for range 5 {
 		insertJob("t2", "", "auto analyze table all columns with 256 buckets", "failed", now.Add(-48*time.Hour))
 	}
-	// Partitions are counted separately.
+	// A failed run that also wrote a failed ndv sub-job row counts once.
+	insertJob("t1", "", "auto analyze ndv for index idx", "failed", recent)
+	// Failed runs that only analyze an index are counted, failures in the global stats merge are not.
+	for range 3 {
+		insertJob("t4", "", "auto analyze index idx", "failed", recent)
+	}
+	insertJob("t4", "", "merge global stats for test.t4 columns", "failed", recent)
+	// Partitions are counted separately: t3 has 4 failures in total but at most 2 per partition.
 	insertJob("t3", "p0", "auto analyze table all columns with 256 buckets", "failed", recent)
 	insertJob("t3", "p0", "auto analyze table all columns with 256 buckets", "failed", recent)
 	insertJob("t3", "p1", "auto analyze table all columns with 256 buckets", "failed", recent)
