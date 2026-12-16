@@ -59,6 +59,12 @@ func checkErrorCode(t *testing.T, err error, expected int) {
 	require.Equal(t, expected, int(sqlErr.Code))
 }
 
+func addRunningImport(tk *testkit.TestKit, tbl *model.TableInfo, id int64) {
+	tk.MustExec(`insert into mysql.tidb_import_jobs
+		(id, table_schema, table_name, table_id, created_by, parameters, source_file_size, status, step)
+		values (?, 'test', ?, ?, 'root', '{}', 123, 'running', 'global-sorting')`, id, tbl.Name.O, tbl.ID)
+}
+
 func TestImportReplicaStaleDDL(t *testing.T) {
 	t.Cleanup(config.RestoreFunc())
 	config.UpdateGlobal(func(c *config.Config) { c.CSE.ColumnarStoreType = "columnar" })
@@ -72,6 +78,8 @@ func TestImportReplicaStaleDDL(t *testing.T) {
 		tk.MustExec("alter table t set tiflash replica 1 location labels 'zone'")
 		current := func() *model.TableInfo { return getClonedTableInfoFromDomain(t, "test", "t", dom) }
 		tbl := current()
+		addRunningImport(tk, tbl, 42)
+		addRunningImport(tk, tbl, 3)
 		var polls []ddl.TiFlashReplicaStatus
 		ddl.LoadTiFlashReplicaInfo(tbl, &polls)
 		target := model.AlterTableModeTarget{
@@ -127,6 +135,7 @@ func TestImportReplicaStaleDDL(t *testing.T) {
 		target.TargetMode = model.TableModeImport
 		require.ErrorContains(t, dom.AlterTableMode(context.Background(), target), "stale TiFlash suspension")
 		tk.MustExec("drop table t")
+		tk.MustExec("delete from mysql.tidb_import_jobs where id in (3,42)")
 	}
 }
 
@@ -146,6 +155,7 @@ func TestImportReplicaDDLDeadline(t *testing.T) {
 		SchemaID: db.ID, SchemaName: db.Name, TableID: tbl.ID, TableName: tbl.Name,
 		TargetMode: model.TableModeImport, ImportJobID: 1,
 	}
+	addRunningImport(tk, tbl, 1)
 	// The client can stop waiting while the owner still has the durable DDL.
 	block := make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(block) })
@@ -617,4 +627,48 @@ func getPartitionDef(tblInfo *model.TableInfo, partName string) (index int, def 
 		}
 	}
 	return index, nil, table.ErrUnknownPartition.GenWithStackByArgs(partName, tblInfo.Name.O)
+}
+
+func TestImportReplicaQueuedRename(t *testing.T) {
+	for _, stmt := range []string{"rename table test.t to d.t", "rename table test.s to d.s, test.t to d.t"} {
+		t.Run(stmt, func(t *testing.T) {
+			t.Cleanup(config.RestoreFunc())
+			config.UpdateGlobal(func(c *config.Config) { c.CSE.ColumnarStoreType = "columnar" })
+			store, dom := testkit.CreateMockStoreAndDomain(t)
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("create database d")
+			tk.MustExec("create table test.s(a int)")
+			tk.MustExec("create table test.t(a int)")
+			tk.MustExec("alter table test.t set tiflash replica 1")
+			tbl := getClonedTableInfoFromDomain(t, "test", "t", dom)
+			db, ok := dom.InfoSchema().SchemaByName(ast.NewCIStr("test"))
+			require.True(t, ok)
+			target := model.AlterTableModeTarget{SchemaID: db.ID, SchemaName: db.Name, TableID: tbl.ID, TableName: tbl.Name,
+				TargetMode: model.TableModeImport, ImportJobID: 42}
+			addRunningImport(tk, tbl, 42)
+			queued, release := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			hold := sync.OnceFunc(func() {
+				close(queued)
+				<-release
+			})
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterGetJobFromLimitCh", func(chan *ddl.JobWrapper) { hold() })
+			result := make(chan error, 1)
+			go func() { result <- tk.ExecToErr(stmt) }()
+			select {
+			case <-queued:
+			case <-time.After(5 * time.Second):
+				t.Fatal("rename did not reach submitter")
+			}
+			require.NoError(t, dom.AlterTableMode(t.Context(), target))
+			unblock()
+			require.Error(t, <-result)
+			require.NotNil(t, getClonedTableInfoFromDomain(t, "test", "t", dom).SuspendedTiFlashReplica)
+			require.NotNil(t, getClonedTableInfoFromDomain(t, "test", "s", dom))
+			target.TargetMode = model.TableModeNormal
+			require.NoError(t, dom.AlterTableMode(t.Context(), target))
+			require.NotNil(t, getClonedTableInfoFromDomain(t, "test", "t", dom).TiFlashReplica)
+		})
+	}
 }

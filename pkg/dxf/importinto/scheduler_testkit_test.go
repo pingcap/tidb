@@ -51,6 +51,8 @@ import (
 	"github.com/pingcap/tidb/pkg/lightning/importdef"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/auth"
+	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	tidbutil "github.com/pingcap/tidb/pkg/util"
@@ -1216,4 +1218,135 @@ func testImportReplicaLifecycle(t *testing.T, outcome string) {
 	require.Nil(t, tableInfo().SuspendedTiFlashReplica)
 	require.Equal(t, model.TableModeNormal, tableInfo().Mode)
 	require.Equal(t, &model.TiFlashReplicaInfo{Count: 2, LocationLabels: []string{"zone", "rack"}}, tableInfo().TiFlashReplica)
+}
+
+func TestImportReplicaCleanup(t *testing.T) {
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL", "return")
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/mockModifySchemaReadOnlyDDL", "return")
+	if kerneltype.IsClassic() {
+		t.Skip("NextGen import recovery")
+	}
+	t.Cleanup(config.RestoreFunc())
+	config.UpdateGlobal(func(c *config.Config) { c.CSE.ColumnarStoreType = "columnar" })
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/domain/MockDisableDistTask", "return(true)")
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	ctx := util.WithInternalSourceType(t.Context(), "taskManager")
+	mgr := storage.NewTaskManager(dom.SysSessionPool())
+	old, _ := storage.GetTaskManager()
+	storage.SetTaskManager(mgr)
+	defer storage.SetTaskManager(old)
+	conn := tk.Session().GetSQLExecutor()
+	for _, scenario := range []string{"late", "closed before finalization", "competing", "drop table", "drop database", "failed cleanup", "ordinary", "authorized"} {
+		t.Run(scenario, func(t *testing.T) {
+			tk.MustExec("create database d")
+			defer tk.MustExec("drop database if exists d")
+			tk.MustExec("create table d.t(a int)")
+			if scenario != "late" && scenario != "closed before finalization" {
+				tk.MustExec("alter table d.t set tiflash replica 1")
+			}
+			db, ok := dom.InfoSchema().SchemaByName(ast.NewCIStr("d"))
+			require.True(t, ok)
+			tbl, err := dom.InfoSchema().TableByName(ctx, db.Name, ast.NewCIStr("t"))
+			require.NoError(t, err)
+			create := func() int64 {
+				id, err := importer.CreateJob(ctx, conn, "d", "t", tbl.Meta().ID, "root", "", &importer.ImportParameters{}, 123)
+				require.NoError(t, err)
+				require.NoError(t, importer.StartJob(ctx, conn, id, importer.JobStepGlobalSorting))
+				return id
+			}
+			if scenario == "authorized" {
+				tk.MustExec("create user 'writer'@'%'")
+				tk.MustExec("grant RESTRICTED_REPLICA_WRITER_ADMIN on *.* to 'writer'@'%'")
+				defer tk.MustExec("drop user 'writer'@'%'")
+				tk.MustExec("alter database d read only = 1")
+			}
+			var bypass bool
+			if scenario == "authorized" {
+				writer := testkit.NewTestKit(t, store)
+				require.NoError(t, writer.Session().Auth(&auth.UserIdentity{Username: "writer", Hostname: "%"}, nil, nil, nil))
+				bypass = privilege.CanWriteReadOnlySchema(writer.Session(), "d")
+				require.True(t, bypass)
+			}
+			target := model.AlterTableModeTarget{
+				SchemaID: db.ID, SchemaName: db.Name, TableID: tbl.Meta().ID, TableName: tbl.Meta().Name,
+				TargetMode: model.TableModeImport, ImportJobID: create(),
+			}
+			cancelID := target.ImportJobID
+			if scenario == "competing" {
+				cancelID = create()
+			}
+			meta, err := json.Marshal(&taskinfo.TaskMeta{JobID: cancelID, Plan: importer.Plan{
+				DBID: db.ID, DBName: "d", TableInfo: tbl.Meta(), SchemaReadOnlyBypass: bypass,
+				CloudStorageURI:   "file://" + t.TempDir(),
+				ColumnarStoreType: "columnar", DisableTiKVImportMode: true,
+			}})
+			require.NoError(t, err)
+			task := &proto.Task{TaskBase: proto.TaskBase{ID: cancelID, Keyspace: store.GetKeyspace(), Type: proto.ImportInto,
+				State: proto.TaskStateReverting, Step: proto.StepInit}, Meta: meta, Error: errors.New(storage.TaskCancelMessage)}
+			sch := importinto.NewImportSchedulerForTest(proto.ImportStepEncodeAndSort, task, scheduler.NewParamForTest(mgr, dom))
+			switch scenario {
+			case "ordinary", "authorized":
+				if scenario == "ordinary" {
+					tk.MustExec("alter database d read only = 1")
+				}
+				defer tk.MustExec("alter database d read only = 0")
+				wrong := target
+				wrong.ImportJobID += 1000
+				require.ErrorContains(t, dom.AlterTableMode(ctx, wrong), "stale TiFlash suspension")
+				wrong.ImportJobID = 0
+				require.Error(t, dom.AlterTableMode(ctx, wrong))
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, `{"ready":1,"total":1}`) }))
+				defer server.Close()
+				testStore := &columnarTestStore{Storage: store, columnarTestPD: &columnarTestPD{addr: server.Listener.Addr().String()}}
+				runtime := newImportTestRuntime(gomock.NewController(t), testStore, nil)
+				runtime.EXPECT().AlterTableMode(gomock.Any(), gomock.Any()).DoAndReturn(dom.AlterTableMode)
+				replacement := importinto.NewImportSchedulerForTest(proto.ImportStepEncodeAndSort, task, scheduler.NewParamForTest(mgr, runtime))
+				_, err = replacement.OnNextSubtasksBatch(ctx, nil, task, 1, proto.ImportStepWriteAndIngest)
+				require.ErrorContains(t, err, "waiting for columnar replica synchronization")
+			case "late", "closed before finalization":
+				tk.MustExec("alter table d.t set tiflash replica 1")
+				// A previous scheduler has built target and has yet to submit it.
+				tk.MustExec("alter table d.t set tiflash replica 0")
+				if scenario == "late" {
+					break
+				}
+				reset := target
+				reset.TargetMode = model.TableModeNormal
+				require.NoError(t, dom.AlterTableMode(ctx, reset))
+				require.NoError(t, importer.UpdateJobPreparedInfo(ctx, conn, cancelID, 123, "csv"))
+				tk.MustExec("alter table d.t set tiflash replica 1")
+				require.ErrorContains(t, dom.AlterTableMode(ctx, target), "stale TiFlash suspension")
+				tk.MustExec("alter table d.t set tiflash replica 0")
+			case "drop table", "drop database", "failed cleanup":
+				if scenario == "drop table" {
+					tk.MustExec("drop table d.t")
+				} else {
+					tk.MustExec("drop database d")
+				}
+				_, err := sch.OnNextSubtasksBatch(ctx, nil, task, 1, proto.ImportStepWriteAndIngest)
+				require.Error(t, err)
+			}
+			want := "cancelled"
+			if scenario == "failed cleanup" {
+				task.State, task.Error = proto.TaskStateFailed, errors.New("fatal init error")
+				require.NoError(t, (&importinto.ImportCleaner{}).Clean(ctx, task))
+				want = "failed"
+			} else {
+				require.NoError(t, sch.OnDone(ctx, nil, task))
+			}
+			job, err := importer.GetJob(ctx, conn, cancelID, "root", true)
+			require.NoError(t, err)
+			require.Equal(t, want, job.Status)
+			switch scenario {
+			case "late":
+				tk.MustExec("alter table d.t set tiflash replica 1")
+				require.Error(t, dom.AlterTableMode(ctx, target))
+			case "competing":
+				require.NoError(t, dom.AlterTableMode(ctx, target))
+				target.TargetMode = model.TableModeNormal
+				require.NoError(t, dom.AlterTableMode(ctx, target))
+			}
+		})
+	}
 }

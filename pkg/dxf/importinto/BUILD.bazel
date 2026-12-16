@@ -125,7 +125,7 @@ go_test(
     ],
     embed = [":importinto"],
     flaky = True,
-    shard_count = 41,
+    shard_count = 42,
     deps = [
         "//br/pkg/utils",
         "//pkg/config",
@@ -169,7 +169,9 @@ go_test(
         "//pkg/objstore/storeapi",
         "//pkg/parser",
         "//pkg/parser/ast",
+        "//pkg/parser/auth",
         "//pkg/planner/core",
+        "//pkg/privilege",
         "//pkg/resourcemanager/pool/workerpool",
         "//pkg/session",
         "//pkg/sessionctx/vardef",

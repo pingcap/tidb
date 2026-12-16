@@ -22,8 +22,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx"
 )
 
-// onAlterTableMode should only be called by alterTableMode, will call updateVersionAndTableInfo
-func onAlterTableMode(jobCtx *jobContext, job *model.Job) (ver int64, err error) {
+func (w *worker) onAlterTableMode(jobCtx *jobContext, job *model.Job) (ver int64, err error) {
 	args, err := model.GetAlterTableModeArgs(job)
 	if err != nil {
 		return ver, err
@@ -34,6 +33,14 @@ func onAlterTableMode(jobCtx *jobContext, job *model.Job) (ver int64, err error)
 	tbInfo, err = GetTableInfoAndCancelFaultJob(metaMut, job, job.SchemaID)
 	if err != nil {
 		return ver, err
+	}
+
+	// Restoring a saved replica advances the generation, which already
+	// invalidates every earlier request. An unclaimed job needs its own fence.
+	if args.ImportJobID != 0 && tbInfo.SuspendedTiFlashReplica == nil {
+		if err := w.checkImportReplicaJob(jobCtx, job, args); err != nil {
+			return ver, err
+		}
 	}
 
 	switch tbInfo.Mode {
@@ -59,6 +66,33 @@ func onAlterTableMode(jobCtx *jobContext, job *model.Job) (ver int64, err error)
 	}
 
 	return ver, err
+}
+
+// The target keyspace's import job is the durable admission record, including
+// for plans written before replica suspension was introduced. The owner runs
+// both operations in DDL order, even when a reset precedes a queued suspend.
+func (w *worker) checkImportReplicaJob(jobCtx *jobContext, job *model.Job, args *model.AlterTableModeArgs) error {
+	if args.TableMode == model.TableModeNormal {
+		// Close only this job's admission. A competing job can still claim the
+		// same generation when this job never suspended a replica.
+		_, err := w.sess.Execute(jobCtx.stepCtx, `UPDATE mysql.tidb_import_jobs
+			SET parameters = JSON_SET(parameters, '$.replica_closed', true)
+			WHERE id = %? AND table_id = %? AND status IN ('pending', 'running')`,
+			"close-import-replica", args.ImportJobID, job.TableID)
+		return err
+	}
+	rows, err := w.sess.Execute(jobCtx.stepCtx, `SELECT 1 FROM mysql.tidb_import_jobs
+		WHERE id = %? AND table_id = %? AND LOWER(table_schema) = %? AND status = 'running'
+		AND JSON_EXTRACT(parameters, '$.replica_closed') IS NULL`,
+		"check-import-replica", args.ImportJobID, job.TableID, job.SchemaName)
+	if err != nil {
+		return err
+	}
+	if len(rows) == 0 {
+		job.State = model.JobStateCancelled
+		return errors.Errorf("stale TiFlash suspension for import job %d on table %d", args.ImportJobID, job.TableID)
+	}
+	return nil
 }
 
 // alterTableMode reports whether a schema version needs to be published.
@@ -102,17 +136,7 @@ func switchImportReplica(tbl *model.TableInfo, args *model.AlterTableModeArgs) (
 		}
 		return true, setTiFlashReplica(tbl, ast.TiFlashReplicaSpec{}, false)
 	case model.TableModeNormal:
-		if saved == nil {
-			// OnDone can reach the owner before a previous scheduler's suspend.
-			// Invalidate that plan even though there is nothing to restore yet.
-			if tbl.Mode != model.TableModeNormal || tbl.TiFlashReplicaGeneration != args.ReplicaGeneration ||
-				tbl.TiFlashReplicaGeneration == args.ImportJobID {
-				return false, nil
-			}
-			tbl.TiFlashReplicaGeneration = args.ImportJobID
-			return true, nil
-		}
-		if saved.JobID != args.ImportJobID {
+		if saved == nil || saved.JobID != args.ImportJobID {
 			return false, nil
 		}
 		tbl.TiFlashReplicaGeneration = args.ImportJobID

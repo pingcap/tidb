@@ -162,16 +162,10 @@ func restoreImportReplica(ctx context.Context, runtime sqlsvrapi.Runtime, m *tas
 	if !managesImportReplica(m) {
 		return nil
 	}
-	tbl, err := readImportTable(ctx, runtime.Store(), m)
-	if err == nil {
-		// Avoid issuing a DDL for tables with no replica to suspend. For a
-		// configured replica even an early cancellation must fence late DDLs.
-		if tbl.SuspendedTiFlashReplica == nil && tbl.TiFlashReplica == nil && m.Plan.TableInfo.TiFlashReplica == nil {
-			return nil
-		}
-		err = runtime.AlterTableMode(ctx, importModeTarget(m, model.TableModeNormal))
-	}
-	if infoschema.ErrTableNotExists.Equal(err) || infoschema.ErrDatabaseNotExists.Equal(err) {
+	// A previous scheduler may have seen a replica even when both the plan
+	// and the current table lack one. Serialize completion with that request.
+	err := runtime.AlterTableMode(ctx, importModeTarget(m, model.TableModeNormal))
+	if infoschema.ErrTableNotExists.Equal(err) || infoschema.ErrDatabaseNotExists.Equal(err) || meta.ErrDBNotExists.Equal(err) {
 		return nil
 	}
 	return err

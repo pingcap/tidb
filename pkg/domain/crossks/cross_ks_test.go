@@ -735,6 +735,9 @@ func TestDomainAlterTableModeInKeyspaceSubmitOnly(t *testing.T) {
 			_, table := getAlterTableModeTarget(t, targetDom.InfoSchema())
 			return table.Meta()
 		}
+		targetTK.MustExec(`insert into mysql.tidb_import_jobs
+			(id, table_schema, table_name, table_id, created_by, parameters, source_file_size, status, step)
+			values (10, 'test', 't_mode', ?, 'root', '{}', 123, 'running', 'global-sorting')`, current().ID)
 		original := current().TiFlashReplica
 		require.NoError(t, change(10, model.TableModeImport))
 		require.NoError(t, change(10, model.TableModeImport))
@@ -761,6 +764,9 @@ func TestDomainAlterTableModeInKeyspaceSubmitOnly(t *testing.T) {
 		target := req
 		target.TableID, target.TableName = table.Meta().ID, table.Meta().Name
 		target.ImportJobID = 20
+		targetTK.MustExec(`insert into mysql.tidb_import_jobs
+			(id, table_schema, table_name, table_id, created_by, parameters, source_file_size, status, step)
+			values (20, 'test', 't_mode_upgrade', ?, 'root', '{}', 123, 'running', 'global-sorting')`, target.TableID)
 		targetTK.MustExec("rename table t_mode_upgrade to renamed")
 		require.NoError(t, alterTableModeInKeyspaceForTest(ctx, sysKSDom, "test/cancel", targetKS, target))
 		target.TargetMode = model.TableModeImport

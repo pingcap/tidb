@@ -326,9 +326,10 @@ func UpdateJobPreparedInfo(
 	if err != nil {
 		return err
 	}
+	// A late prepare must not overwrite the DDL owner's completion marker.
 	_, err = conn.ExecuteInternal(ctx, `UPDATE mysql.tidb_import_jobs
 				SET update_time = CURRENT_TIMESTAMP(6), source_file_size = %?, parameters = %?
-				WHERE id = %? AND status = %?;`,
+				WHERE id = %? AND status = %? AND JSON_EXTRACT(parameters, '$.replica_closed') IS NULL;`,
 		sourceFileSize, paramsBytes, jobID, JobStatusRunning)
 	return err
 }

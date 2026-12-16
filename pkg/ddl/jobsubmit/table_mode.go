@@ -44,6 +44,8 @@ func BuildAlterTableModeJob(
 		SchemaID:          target.SchemaID,
 		TableID:           target.TableID,
 	}
+	// Physical imports are authorized at statement entry. For an owned
+	// suspension the worker checks the admitted job in the target keyspace.
 	job := &model.Job{
 		Version:             model.JobVersion2,
 		SchemaID:            target.SchemaID,
@@ -51,7 +53,7 @@ func BuildAlterTableModeJob(
 		SchemaName:          target.SchemaName.L,
 		TableName:           target.TableName.L,
 		Type:                model.ActionAlterTableMode,
-		CheckSchemaReadOnly: target.TargetMode == model.TableModeImport,
+		CheckSchemaReadOnly: target.TargetMode == model.TableModeImport && target.ImportJobID == 0,
 		// alter table mode is an internal DDL, use "skip" as placeholder.
 		Query:          "skip",
 		BinlogInfo:     &model.HistoryInfo{},
