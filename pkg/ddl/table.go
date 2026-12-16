@@ -1254,9 +1254,9 @@ func (w *worker) onRenameTables(jobCtx *jobContext, job *model.Job) (ver int64, 
 }
 
 func checkAndRenameTables(jobCtx *jobContext, t *meta.Mutator, job *model.Job, tblInfo *model.TableInfo, args *model.RenameTableArgs) (ver int64, _ error) {
-	// RENAME can have passed admission before suspension. A cross-schema
-	// move would put the marker beyond cleanup's (schema ID, table ID) lookup.
-	if args.OldSchemaID != args.NewSchemaID && tblInfo.SuspendedTiFlashReplica != nil {
+	// A queued rename can overtake the reset after it resolved the table
+	// name by ID. Reject both same-schema and cross-schema moves here.
+	if tblInfo.SuspendedTiFlashReplica != nil {
 		job.State = model.JobStateCancelled
 		return ver, checkTableModeIsNormal(tblInfo)
 	}

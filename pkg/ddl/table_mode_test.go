@@ -630,7 +630,10 @@ func getPartitionDef(tblInfo *model.TableInfo, partName string) (index int, def 
 }
 
 func TestImportReplicaQueuedRename(t *testing.T) {
-	for _, stmt := range []string{"rename table test.t to d.t", "rename table test.s to d.s, test.t to d.t"} {
+	for _, stmt := range []string{
+		"rename table test.t to d.t", "rename table test.s to d.s, test.t to d.t",
+		"rename table test.t to test.renamed", "rename table test.s to test.first, test.t to test.renamed",
+	} {
 		t.Run(stmt, func(t *testing.T) {
 			t.Cleanup(config.RestoreFunc())
 			config.UpdateGlobal(func(c *config.Config) { c.CSE.ColumnarStoreType = "columnar" })
@@ -662,12 +665,36 @@ func TestImportReplicaQueuedRename(t *testing.T) {
 				t.Fatal("rename did not reach submitter")
 			}
 			require.NoError(t, dom.AlterTableMode(t.Context(), target))
+			// Let the rename reach the owner, then enqueue the reset under the
+			// original name before the rename can modify any table metadata.
+			atOwner, resume := make(chan struct{}), make(chan struct{})
+			continueRename := sync.OnceFunc(func() { close(resume) })
+			defer continueRename()
+			waitForReset := sync.OnceFunc(func() { close(atOwner); <-resume })
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+				if job.Type == model.ActionRenameTable || job.Type == model.ActionRenameTables {
+					waitForReset()
+				}
+			})
 			unblock()
-			require.Error(t, <-result)
-			require.NotNil(t, getClonedTableInfoFromDomain(t, "test", "t", dom).SuspendedTiFlashReplica)
-			require.NotNil(t, getClonedTableInfoFromDomain(t, "test", "s", dom))
+			select {
+			case <-atOwner:
+			case <-time.After(5 * time.Second):
+				t.Fatal("rename did not reach owner")
+			}
 			target.TargetMode = model.TableModeNormal
-			require.NoError(t, dom.AlterTableMode(t.Context(), target))
+			reset := make(chan error, 1)
+			go func() { reset <- dom.AlterTableMode(t.Context(), target) }()
+			observer := testkit.NewTestKit(t, store)
+			require.Eventually(t, func() bool {
+				return len(observer.MustQuery("select job_id from mysql.tidb_ddl_job").Rows()) >= 2
+			}, 5*time.Second, 10*time.Millisecond)
+			continueRename()
+			renameErr := <-result
+			require.NoError(t, <-reset)
+			require.Error(t, renameErr)
+			require.Equal(t, tbl.ID, getClonedTableInfoFromDomain(t, "test", "t", dom).ID)
+			require.NotNil(t, getClonedTableInfoFromDomain(t, "test", "s", dom))
 			require.NotNil(t, getClonedTableInfoFromDomain(t, "test", "t", dom).TiFlashReplica)
 		})
 	}
