@@ -582,7 +582,8 @@ func TestLocalIngestLoop(t *testing.T) {
 }
 
 func testMergeSSTs(t *testing.T, kvs [][]common.KvPair, meta *sstMeta) {
-	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/lightning/common/GetStorageSize", "return(1073741824)")
+	// IMPORT INTO and Lightning rely on merging even when disk space is low.
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/lightning/common/GetStorageSize", "return(1)")
 	opt := &pebble.Options{
 		MemTableSize:             1024 * 1024,
 		MaxConcurrentCompactions: func() int { return 16 },
@@ -639,6 +640,7 @@ func testMergeSSTs(t *testing.T, kvs [][]common.KvPair, meta *sstMeta) {
 	i := dbSSTIngester{e: f}
 	newMeta, err := i.mergeSSTs(metas, tmpPath, 16*1024)
 	require.NoError(t, err)
+	require.NotNil(t, newMeta)
 
 	require.Equal(t, meta.totalCount, newMeta.totalCount)
 	require.Equal(t, meta.totalSize, newMeta.totalSize)

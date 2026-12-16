@@ -74,8 +74,13 @@ func TestSSTIngestDiskHeadroom(t *testing.T) {
 			e := &Engine{
 				ctx: ctx, cancel: cancel, sstDir: dir,
 				sstMetasChan: make(chan metaOrFlush, 3),
-				config:       backend.LocalEngineConfig{Compact: true, CompactThreshold: math.MaxInt64, CompactConcurrency: 1},
-				logger:       log.L(),
+				config: backend.LocalEngineConfig{
+					Compact:            true,
+					CompactThreshold:   math.MaxInt64,
+					CompactConcurrency: 1,
+					SkipMergeOnLowDisk: true,
+				},
+				logger: log.L(),
 			}
 			e.db.Store(db)
 			e.sstIngester = dbSSTIngester{e: e}

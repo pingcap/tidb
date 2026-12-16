@@ -1354,20 +1354,22 @@ func (i dbSSTIngester) mergeSSTs(metas []*sstMeta, dir string, blockSize int) (*
 	} else if len(metas) == 1 {
 		return metas[0], nil
 	}
-	// The merged SST temporarily coexists with its inputs. Use their on-disk
-	// size to estimate the extra space needed before starting the writer.
-	var outputBytes uint64
-	for _, m := range metas {
-		if m.fileSize > 0 {
-			outputBytes += uint64(m.fileSize)
+	if i.e.config.SkipMergeOnLowDisk {
+		// The merged SST temporarily coexists with its inputs. Use their on-disk
+		// size to estimate the extra space needed before starting the writer.
+		var outputBytes uint64
+		for _, m := range metas {
+			if m.fileSize > 0 {
+				outputBytes += uint64(m.fileSize)
+			}
 		}
+		release, err := reserveSSTMergeDiskSpace(dir, outputBytes)
+		if err != nil {
+			i.e.logger.Warn("ingest SSTs without merging because disk headroom could not be reserved", zap.Error(err))
+			return nil, nil
+		}
+		defer release()
 	}
-	release, err := reserveSSTMergeDiskSpace(dir, outputBytes)
-	if err != nil {
-		i.e.logger.Warn("ingest SSTs without merging because disk headroom could not be reserved", zap.Error(err))
-		return nil, nil
-	}
-	defer release()
 
 	start := time.Now()
 	newMeta := &sstMeta{

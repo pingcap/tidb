@@ -48,9 +48,11 @@ func TestDiskRootBufferedUsage(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(b.Close)
 	engineID := uuid.New()
-	require.NoError(t, b.OpenEngine(ctx, &backend.EngineConfig{TS: 1}, engineID))
+	engineCfg := generateLocalEngineConfig(1)
+	require.True(t, engineCfg.Local.SkipMergeOnLowDisk)
+	require.NoError(t, b.OpenEngine(ctx, engineCfg, engineID))
 	t.Cleanup(func() {
-		require.NoError(t, b.CloseEngine(ctx, &backend.EngineConfig{}, engineID))
+		require.NoError(t, b.CloseEngine(ctx, engineCfg, engineID))
 	})
 	w, err := b.LocalWriter(ctx, &backend.LocalWriterConfig{}, engineID)
 	require.NoError(t, err)
