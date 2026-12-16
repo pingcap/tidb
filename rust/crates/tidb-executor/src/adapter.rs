@@ -43,11 +43,11 @@ pub enum SummaryStmtKind {
 ///
 /// Go: `pkg/executor/adapter.go:2189-2225`.
 #[derive(Clone, Debug)]
-pub struct SummaryGate {
+pub struct SummaryGate<'a> {
     /// Go: `sessVars.InRestrictedSQL`.
     pub in_restricted_sql: bool,
     /// Go: `sessVars.User.Username`, empty when `sessVars.User == nil`.
-    pub user_name: String,
+    pub user_name: &'a str,
     /// Go: `sessVars.InExplainExplore`.
     pub in_explain_explore: bool,
     /// Go: `stmtsummaryv2.Enabled()`.
@@ -57,7 +57,7 @@ pub struct SummaryGate {
     /// The statement's kind.
     pub stmt_kind: SummaryStmtKind,
     /// Go: `sessVars.GetPrevStmtDigest()`.
-    pub prev_stmt_digest: String,
+    pub prev_stmt_digest: &'a str,
 }
 
 /// What `SummaryStmt` does for a given gate.
@@ -96,7 +96,7 @@ pub fn is_internal_sql(in_restricted_sql: bool, user_name: &str, in_explain_expl
 ///
 /// Go: `ExecStmt.SummaryStmt` at `pkg/executor/adapter.go:2189`.
 #[must_use]
-pub fn decide_summary_stmt(gate: &SummaryGate) -> SummaryAction {
+pub fn decide_summary_stmt(gate: &SummaryGate<'_>) -> SummaryAction {
     let is_internal = is_internal_sql(
         gate.in_restricted_sql,
         &gate.user_name,
@@ -112,7 +112,7 @@ pub fn decide_summary_stmt(gate: &SummaryGate) -> SummaryAction {
         if gate.prev_stmt_digest.is_empty() {
             return SummaryAction::SkipCommitWithoutPrevDigest;
         }
-        Some(gate.prev_stmt_digest.clone())
+        Some(gate.prev_stmt_digest.to_owned())
     } else {
         None
     };
@@ -134,15 +134,15 @@ pub fn decide_summary_stmt(gate: &SummaryGate) -> SummaryAction {
 mod tests {
     use super::*;
 
-    fn summary_gate() -> SummaryGate {
+    fn summary_gate() -> SummaryGate<'static> {
         SummaryGate {
             in_restricted_sql: false,
-            user_name: "root".to_owned(),
+            user_name: "root",
             in_explain_explore: false,
             summary_enabled: true,
             summary_internal_enabled: false,
             stmt_kind: SummaryStmtKind::Other,
-            prev_stmt_digest: String::new(),
+            prev_stmt_digest: "",
         }
     }
 
@@ -197,7 +197,7 @@ mod tests {
     fn prepare_is_skipped_without_clearing_the_digest() {
         let gate = SummaryGate {
             stmt_kind: SummaryStmtKind::Prepare,
-            prev_stmt_digest: "abc".to_owned(),
+            prev_stmt_digest: "abc",
             ..summary_gate()
         };
         assert_eq!(decide_summary_stmt(&gate), SummaryAction::SkipPrepare);
@@ -219,7 +219,7 @@ mod tests {
     fn commit_is_attributed_to_the_previous_statement() {
         let gate = SummaryGate {
             stmt_kind: SummaryStmtKind::Commit,
-            prev_stmt_digest: "abc".to_owned(),
+            prev_stmt_digest: "abc",
             ..summary_gate()
         };
         assert_eq!(

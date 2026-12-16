@@ -585,7 +585,7 @@ pub struct Session {
     /// `ROW_COUNT()` promotion that a routed statement does not reach
     /// through the executor's own boundary.
     routed_statement_kind: Option<crate::classify::StatementKind>,
-    previous_summary_statement: Option<(String, String)>,
+    previous_summary_statement: Option<(String, tidb_parser::Digest)>,
     statement_stats: Arc<tidb_topsql_stmtstats::StatementStats>,
     /// Go's statement ctx values (`RUDetails`, resource-group taggers) of the
     /// statement that runs, shared with its transactions and requests.

@@ -1527,8 +1527,12 @@ impl tidb_executor::exec_stmt_observation::ExecStmtObservation for Session {
         self.prepared_params.as_deref()
     }
 
-    fn previous_summary_statement(&mut self) -> &mut Option<(String, String)> {
+    fn previous_summary_statement(&mut self) -> &mut Option<(String, tidb_parser::Digest)> {
         &mut self.previous_summary_statement
+    }
+
+    fn prepared_params_shared(&self) -> Option<Arc<[Datum]>> {
+        self.prepared_params.clone()
     }
 
     fn summary_user(&self) -> String {
