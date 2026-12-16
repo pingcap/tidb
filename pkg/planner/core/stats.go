@@ -168,6 +168,11 @@ func deriveStats4DataSource(lp base.LogicalPlan) (*property.StatsInfo, bool, err
 		if err := generateIndexMergePath(ds); err != nil {
 			return nil, false, err
 		}
+		// A MATCH ... AGAINST a FULLTEXT index built in TiKV answers is read
+		// through an IndexMerge over its postings.
+		if err := generateFullTextIndexPaths(ds); err != nil {
+			return nil, false, err
+		}
 	}
 	indexForce := false
 	ds.AccessPathMinSelectivity, indexForce = getGeneralAttributesFromPaths(ds.PossibleAccessPaths, float64(ds.TblColHists.RealtimeCount))

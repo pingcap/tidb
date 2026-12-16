@@ -432,8 +432,8 @@ func newPlanCacheKeyWithMatchedBinding(
 	hashLen += 8 + 8 + 1 + 8 + 4 /*len(kv.TiDB.Name())*/ + 4 /*len(kv.TiKV.Name())*/ + 7 /*len(kv.TiFlash.Name())*/ + 8
 	// binding + connCharset + connCollation + inRestrictedSQL + readOnly + superReadOnly +
 	// exprPushdownBlacklistReloadTimeStamp + hasSubquery + foreignKeyChecks + enableAlternativeLogicalPlans +
-	// maxKeysRead
-	hashLen += len(binding) + len(connCharset) + len(connCollation) + 3 + 8 + 4
+	// enableLocalMatchAgainst + maxKeysRead
+	hashLen += len(binding) + len(connCharset) + len(connCollation) + 3 + 8 + 5
 	if hasOnDuplicate {
 		hashLen++ // enableOnDuplicateExpressionReuse
 	}
@@ -506,6 +506,11 @@ func newPlanCacheKeyWithMatchedBinding(
 	hash = append(hash, bool2Byte(vars.ForeignKeyChecks))
 	// alternative logical plan rounds can replace the plan
 	hash = append(hash, bool2Byte(vars.EnableAlternativeLogicalPlans))
+
+	// A MATCH ... AGAINST predicate is planned as a builtin evaluated in TiDB
+	// with this on and as the native builtin, or its ILIKE fallback, with it
+	// off, and the two do not match the same rows.
+	hash = append(hash, bool2Byte(vars.EnableLocalMatchAgainst))
 
 	// tidb_max_keys_read disables index lookup push-down when the plan is built.
 	hash = append(hash, bool2Byte(vars.MaxKeysRead > 0))

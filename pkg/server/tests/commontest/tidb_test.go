@@ -2495,6 +2495,12 @@ func TestRcReadCheckTS(t *testing.T) {
 	tk.MustExec("drop table if exists t1")
 	tk.MustExec("create table t1(c1 int key, c2 int)")
 	tk.MustExec("insert into t1 values(1, 10), (2, 20), (3, 30)")
+	fullText := kerneltype.IsClassic()
+	if fullText {
+		tk.MustExec("drop table if exists t2")
+		tk.MustExec("create table t2(id int key, body text, fulltext index idx (body))")
+		tk.MustExec("insert into t2 values(1, 'apple pie'), (2, 'banana split')")
+	}
 
 	tk.MustExec(`set tidb_rc_read_check_ts = 'on';`)
 	tk.MustExec(`set tx_isolation = 'READ-COMMITTED';`)
@@ -2523,6 +2529,16 @@ func TestRcReadCheckTS(t *testing.T) {
 	tk2.MustExec("update t1 set c2 = c2 + 1")
 	rows = tk.MustQuery("select * from t1 order by c1 desc")
 	cli.CheckRows(t, rows, "3 34", "2 24", "1 14")
+	// Test FULLTEXT index read retry. The postings are read by a snapshot
+	// scan, which meets the conflict when it is opened.
+	if fullText {
+		match := "select id from t2 use index (idx) where match(body) against('+apple' in boolean mode) order by id"
+		rows = tk.MustQuery(match)
+		cli.CheckRows(t, rows, "1")
+		tk2.MustExec("insert into t2 values(3, 'apple tart')")
+		rows = tk.MustQuery(match)
+		cli.CheckRows(t, rows, "1", "3")
+	}
 
 	// Test retry caused by ongoing prewrite lock.
 	// As the `defaultLockTTL` is 3s and it's difficult to change it here, the lock
