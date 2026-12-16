@@ -20,6 +20,7 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
@@ -188,7 +189,13 @@ func (e *Exec) buildMinMaxMerger(
 		}
 	}
 
-	switch retTp.EvalType() {
+	evalType := retTp.EvalType()
+	// Match ordinary MIN/MAX aggregation: BIT values use byte literals in chunks,
+	// even though their evaluation type is ETInt. Keep that layout for writes and recomputation.
+	if retTp.GetType() == mysql.TypeBit {
+		evalType = types.ETString
+	}
+	switch evalType {
 	case types.ETInt:
 		if mysql.HasUnsignedFlag(retTp.GetFlag()) {
 			return &minMaxUintMerger{minMaxMergerBase: base}, nil
@@ -207,7 +214,7 @@ func (e *Exec) buildMinMaxMerger(
 		return &minMaxDurationMerger{minMaxMergerBase: base}, nil
 	case types.ETString:
 		switch retTp.GetType() {
-		case mysql.TypeVarchar, mysql.TypeVarString, mysql.TypeString, mysql.TypeBlob, mysql.TypeTinyBlob, mysql.TypeMediumBlob, mysql.TypeLongBlob:
+		case mysql.TypeBit, mysql.TypeVarchar, mysql.TypeVarString, mysql.TypeString, mysql.TypeBlob, mysql.TypeTinyBlob, mysql.TypeMediumBlob, mysql.TypeLongBlob:
 			return &minMaxStringMerger{
 				minMaxMergerBase: base,
 				collator:         collate.GetCollator(retTp.GetCollate()),
@@ -1562,6 +1569,18 @@ func (m *minMaxStringMerger) mergeChunk(input *chunk.Chunk, computedByOrder []*c
 				)
 			}
 			if cmpOld == 0 {
+				decision = minMaxDecisionRecompute
+			}
+		}
+
+		// For collations other than binary, equal extrema may have different bytes.
+		// A matching removal can delete the chosen old or added representation even
+		// with positive net counts, so recompute to find a surviving representation.
+		if m.retTp.GetCollate() != charset.CollationBin {
+			if decision == minMaxDecisionUseOld && oldExists && removeExists &&
+				m.collator.Compare(removeVal, oldVal) == 0 {
+				decision = minMaxDecisionRecompute
+			} else if decision == minMaxDecisionUseAdded && sameExtremumValue {
 				decision = minMaxDecisionRecompute
 			}
 		}

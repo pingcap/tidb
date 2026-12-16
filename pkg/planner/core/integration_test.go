@@ -44,6 +44,90 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestBinaryLiteralNumericAggregation(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table bit_agg(a int)")
+	tk.MustExec("insert into bit_agg values(1),(1),(2)")
+	tk.MustQuery("select a,sum(b'101010'),avg(b'101010') from bit_agg group by a order by a").Check(testkit.Rows("1 84 42", "2 42 42"))
+	tk.MustQuery("select a,sum(x'31'),avg(x'31') from bit_agg group by a order by a").Check(testkit.Rows("1 98 49", "2 49 49"))
+	tk.MustQuery("select a,sum('1'),avg('1') from bit_agg group by a order by a").Check(testkit.Rows("1 2 1", "2 1 1"))
+	tk.MustQuery("select hex(min(b'101010')),hex(max(b'101010')),count(b'101010') from bit_agg").Check(testkit.Rows("2A 2A 3"))
+	tk.MustQuery("select sum(b'101010'),avg(b'101010') from bit_agg where a=3").Check(testkit.Rows("<nil> <nil>"))
+}
+
+func TestReverseExpressionSortNullableColumn(t *testing.T) {
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk.MustExec("use test")
+	tk.MustExec("create table reverse_sort (id int primary key, c double, key i(c))")
+	tk.MustExec("insert into reverse_sort values (1,null),(2,0.3),(3,0.7),(4,0.8)")
+	for _, expr := range []string{"-c", "0-c", "-(c+1)"} {
+		tk.MustQuery(fmt.Sprintf("select id from reverse_sort use index(i) order by %s desc,id", expr)).Check(testkit.Rows("2", "3", "4", "1"))
+		tk.MustQuery(fmt.Sprintf("select id from reverse_sort use index(i) order by %s,id", expr)).Check(testkit.Rows("1", "4", "3", "2"))
+	}
+	// An even number of reversals preserves both value order and NULL order.
+	tk.MustQuery("select id from reverse_sort order by -(-c) desc,id").Check(testkit.Rows("4", "3", "2", "1"))
+	tk.MustExec("delete from reverse_sort where c is null")
+	tk.MustExec("alter table reverse_sort modify c double not null")
+	tk.MustQuery("select id from reverse_sort order by -c desc,id").Check(testkit.Rows("2", "3", "4"))
+	plan := tk.MustQuery("explain format='brief' select id from reverse_sort use index(i) order by -c desc,id").Rows()
+	require.NotContains(t, fmt.Sprint(plan), "Sort")
+}
+
+func TestBinaryLiteralMinMaxHaving(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	for _, key := range []string{" primary key", ""} {
+		tk.MustExec("create table binary_having(a int" + key + ")")
+		tk.MustExec("insert into binary_having values(1),(2)")
+		tk.MustQuery("select abs(min(b'101010')) c2,1 c3 from binary_having group by a having any_value(c2)").Check(testkit.Rows())
+		tk.MustQuery("select a from binary_having group by a having max(x'31')=49").Check(testkit.Rows())
+		tk.MustQuery("select a from binary_having group by a having max(x'31')=1 order by a").Check(testkit.Rows("1", "2"))
+		tk.MustQuery("select a from binary_having group by a having min(49)=49 order by a").Check(testkit.Rows("1", "2"))
+		tk.MustQuery("select a from binary_having group by a having min('1')=1 order by a").Check(testkit.Rows("1", "2"))
+		tk.MustExec("drop table binary_having")
+	}
+}
+
+func TestUnionStringCastLength(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table union_text(v longtext)")
+	tk.MustQuery("select 2 in (select 5 union select null)").Check(testkit.Rows("<nil>"))
+	tk.MustQuery("select 2 in (select null union select 5)").Check(testkit.Rows("<nil>"))
+	tk.MustExec("create view nullable_union as select 'a' c union all select null")
+	tk.MustQuery("show fields from nullable_union").Check(testkit.Rows("c varchar(1) YES  <nil> "))
+	tk.MustExec("drop view nullable_union")
+	tk.MustExec("create view nullable_union as select null c union select 'a'")
+	tk.MustQuery("show fields from nullable_union").Check(testkit.Rows("c varchar(1) YES  <nil> "))
+	tk.MustExec("drop view nullable_union")
+	tk.MustExec("insert into union_text values(repeat('z',1592)),(repeat('界',600)),(null)")
+	tk.MustQuery("select 2 in (select 5 union select null) from union_text").Check(testkit.Rows("<nil>", "<nil>", "<nil>"))
+	short := "select cast('q' as char(255)) as v where false"
+	text := "select v from union_text"
+	numeric := "select cast(10 as double)*cast(10 as double) as v where false"
+	for _, sql := range []string{
+		short + " union all " + text + " union all " + numeric,
+		numeric + " union all " + short + " union all " + text,
+		"(" + short + " union all " + text + ") union all " + numeric,
+	} {
+		rs, err := tk.Exec(sql)
+		require.NoError(t, err)
+		ft := rs.Fields()[0].Column.FieldType
+		flen := ft.GetFlen()
+		if flen < 0 {
+			flen, _ = mysql.GetDefaultFieldLengthAndDecimal(ft.GetType())
+		}
+		require.GreaterOrEqual(t, flen, 1592)
+		require.NoError(t, rs.Close())
+		tk.MustQuery(sql).Sort().Check(testkit.Rows("<nil>", strings.Repeat("z", 1592), strings.Repeat("界", 600)))
+	}
+	tk.MustQuery("select char_length(v) from (select cast('q' as char(255)) v where false union all select repeat('z',1592) union all select cast(10 as double)*cast(10 as double) where false)u").Check(testkit.Rows("1592"))
+}
+
 func TestNoneAccessPathsFoundByIsolationRead(t *testing.T) {
 	testkit.RunTestUnderCascades(t, func(t *testing.T, testKit *testkit.TestKit, cascades, caller string) {
 		testKit.MustExec("use test")
@@ -69,6 +153,342 @@ func TestNoneAccessPathsFoundByIsolationRead(t *testing.T) {
 		// Change instance config doesn't affect isolation read.
 		testKit.MustExec("select * from t")
 	})
+}
+
+func TestInsertSelectOnDuplicateUpdateExpressionReuseKeepsSchemaName(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustQuery("select @@global.tidb_enable_on_duplicate_expression_reuse, @@session.tidb_enable_on_duplicate_expression_reuse").Check(testkit.Rows("0 0"))
+
+	tk.MustExec("create database d1")
+	tk.MustExec("create database d2")
+	tk.MustExec("create table d1.t(id int primary key, c int, c1 int, c2 int)")
+	tk.MustExec("create table d2.t(id int primary key, c int)")
+	tk.MustExec("insert into d2.t values (1, 1)")
+	for _, mode := range []string{"off", "on"} {
+		tk.MustExec("set @@tidb_enable_on_duplicate_expression_reuse=" + mode)
+		tk.MustExec("truncate table d1.t")
+		tk.MustExec("insert into d1.t values (1, 0, 0, 0)")
+		tk.MustExec(`insert into d1.t(id, c, c1, c2)
+		select id, c, 100, 200 from d2.t
+		on duplicate key update
+			c1 = if(d1.t.c > 0 and d1.t.c + 1 > 0 and d1.t.c + 2 > 0 and d1.t.c + 3 > 0, values(c1), c1),
+			c2 = if(d2.t.c > 0 and d2.t.c + 1 > 0 and d2.t.c + 2 > 0 and d2.t.c + 3 > 0, values(c2), c2)`)
+		tk.MustQuery("select c1, c2 from d1.t where id = 1").Check(testkit.Rows("0 200"))
+	}
+}
+
+func TestInsertOnDuplicateUpdateExpressionReuse(t *testing.T) {
+	t.Run("ExplicitEscape", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+		tk.MustExec("use test")
+		tk.MustExec("set sql_mode = 'NO_BACKSLASH_ESCAPES'")
+		tk.MustExec("set tidb_enable_no_backslash_escapes_in_like = on")
+		tk.MustExec("create table t_escape(id int primary key, c varchar(5), a int, b int, d int, e int, f int, g int)")
+		for _, reuse := range []string{"off", "on"} {
+			tk.MustExec("set tidb_enable_on_duplicate_expression_reuse = " + reuse)
+			tk.MustExec("replace into t_escape(id,c) values (1,'x%')")
+			tk.MustExec(`insert into t_escape(id) values (1) on duplicate key update
+				a = c like 'x\%', b = c like 'x\%' escape '\',
+				d = if(c like 'x\%', 1, 0), e = if(c like 'x\%' escape '\', 1, 0),
+				f = c ilike 'x\%', g = c ilike 'x\%' escape '\'`)
+			tk.MustQuery("select a,b,d,e,f,g from t_escape").Check(testkit.Rows("0 1 0 1 0 1"))
+		}
+	})
+	t.Run("QuotedTrim", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+		tk.MustExec("use test")
+		tk.MustExec("create table t_trim(id int primary key, s varchar(10), a varchar(10), b varchar(10), n int)")
+		for _, reuse := range []string{"off", "on"} {
+			tk.MustExec("set tidb_enable_on_duplicate_expression_reuse = " + reuse)
+			for _, assignments := range []string{
+				"a = `trim`(s, s), b = `trim`(s, NULL, s)",
+				"b = `trim`(s, NULL, s), a = `trim`(s, s)",
+				"a = lower(`trim`(s, s)), b = lower(`trim`(s, NULL, s))",
+			} {
+				tk.MustExec("replace into t_trim(id, s, n) values (1, 'abc', -1)")
+				// The nested ABS calls ensure each statement reaches the reuse threshold.
+				tk.MustExec("insert into t_trim(id) values (1) on duplicate key update " + assignments +
+					", n = abs(abs(abs(abs(abs(abs(abs(abs(n))))))))")
+				tk.MustQuery("select length(a), b is null from t_trim").Check(testkit.Rows("0 1"))
+			}
+		}
+	})
+	t.Run("PreservesSharedExpressions", testInsertOnDuplicateUpdateExpressionReusePreservesSharedExpressions)
+	t.Run("LiteralTypes", testInsertOnDuplicateUpdateExpressionReuseLiteralTypes)
+	t.Run("PreservesCastTypes", testInsertOnDuplicateUpdateExpressionReusePreservesCastTypes)
+	t.Run("PreservesDefaultExpressions", testInsertOnDuplicateUpdateExpressionReusePreservesDefaultExpressions)
+	t.Run("PreservesFoldScope", testInsertOnDuplicateUpdateExpressionReusePreservesFoldScope)
+	t.Run("InvalidArguments", testInsertOnDuplicateUpdateExpressionReuseInvalidArguments)
+	t.Run("PreservesLastInsertID", testInsertOnDuplicateUpdateExpressionReusePreservesLastInsertID)
+	t.Run("PreservesAdvisoryLock", testInsertOnDuplicateUpdateExpressionReusePreservesAdvisoryLock)
+}
+
+func testInsertOnDuplicateUpdateExpressionReusePreservesSharedExpressions(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table shared_enum(id int primary key, e enum('one','two'), n int, s varchar(100))")
+	tk.MustExec("create table shared_decimal(id int primary key, d decimal(9,8), r double, s varchar(100))")
+	tk.MustExec("create table shared_year(id int primary key, y year, a int, b int)")
+
+	for _, reuse := range []string{"off", "on"} {
+		for _, reverse := range []bool{false, true} {
+			name := fmt.Sprintf("reuse_%s/reverse_%t", reuse, reverse)
+			t.Run(name, func(t *testing.T) {
+				for _, cmp := range []string{"y = (0 + 99)", "(0 + 99) = y"} {
+					t.Run(cmp, func(t *testing.T) {
+						tk := testkit.NewTestKit(t, store)
+						tk.MustExec("use test")
+						tk.MustExec("set tidb_enable_on_duplicate_expression_reuse = " + reuse)
+						tk.MustExec("delete from shared_year")
+						tk.MustExec("insert into shared_year values (1, 1999, 0, 0)")
+						assignments := []string{"a = 0 + 99", "b = (" + cmp + ") + 0 + 0 + 0 + 0 + 0"}
+						if reverse {
+							assignments[0], assignments[1] = assignments[1], assignments[0]
+						}
+						tk.MustExec("insert into shared_year values (1, 1999, 0, 0) on duplicate key update " + strings.Join(assignments, ", "))
+						tk.MustQuery("select a, b from shared_year").Check(testkit.Rows("99 1"))
+					})
+				}
+				for _, expr := range []string{
+					"if(id > 0, e, 'one')",
+					"case when id > 0 then e else 'one' end",
+					"elt(1 + (id < 0), e, 'one')",
+				} {
+					t.Run(expr, func(t *testing.T) {
+						tk := testkit.NewTestKit(t, store)
+						tk.MustExec("use test")
+						tk.MustExec("set @@tidb_enable_on_duplicate_expression_reuse=" + reuse)
+						tk.MustExec("delete from shared_enum")
+						tk.MustExec("insert into shared_enum values(1, 'two', 0, 'initial')")
+						assignments := []string{
+							"n = (" + expr + ") + 0 + 0 + 0 + 0 + 0",
+							"s = concat(" + expr + ", '!')",
+						}
+						if reverse {
+							assignments[0], assignments[1] = assignments[1], assignments[0]
+						}
+						tk.MustExec("insert into shared_enum values(1, 'two', 0, 'initial') on duplicate key update " + strings.Join(assignments, ", "))
+						tk.MustQuery("select e, n, s from shared_enum").Check(testkit.Rows("two 2 two!"))
+					})
+				}
+				t.Run("decimal", func(t *testing.T) {
+					tk := testkit.NewTestKit(t, store)
+					tk.MustExec("use test")
+					tk.MustExec("set @@tidb_enable_on_duplicate_expression_reuse=" + reuse)
+					tk.MustExec("delete from shared_decimal")
+					tk.MustExec("insert into shared_decimal values(1, 5.04600000, 0, 'initial')")
+					assignments := []string{
+						"r = cast(d / 36000 as double) + 0 + 0 + 0 + 0 + 0",
+						"s = cast(d / 36000 as char(100))",
+					}
+					if reverse {
+						assignments[0], assignments[1] = assignments[1], assignments[0]
+					}
+					tk.MustExec("insert into shared_decimal values(1, 5.04600000, 0, 'initial') on duplicate key update " + strings.Join(assignments, ", "))
+					tk.MustQuery("select s from shared_decimal").Check(testkit.Rows("0.000140166666666666"))
+				})
+			})
+		}
+	}
+}
+
+func testInsertOnDuplicateUpdateExpressionReuseLiteralTypes(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_collation(id int primary key, a varchar(64), b varchar(64), c int)")
+	for _, tc := range []struct {
+		name, a, b, expected string
+	}{
+		{"collation", "a = collation('x')", "b = collation(_utf8mb4'x')", "utf8mb4_general_ci utf8mb4_bin"},
+		{"comparison", "a = if('a' = 'A', 'yes', 'no')", "b = if(_utf8mb4'a' = 'A', 'yes', 'no')", "yes no"},
+		{"numeric type", "a = json_type(cast(abs(1) as json))", "b = json_type(cast(abs(1.) as json))", "INTEGER DOUBLE"},
+		{"bit width", "a = length(b'0000000000000001')", "b = length(b'1')", "2 1"},
+		{"binary introducer", "a = collation(_utf8mb4 x'78')", "b = collation(x'78')", "utf8mb4_bin binary"},
+	} {
+		for _, reuse := range []string{"off", "on"} {
+			for _, reverse := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/reuse_%s/reverse_%t", tc.name, reuse, reverse), func(t *testing.T) {
+					tk := testkit.NewTestKit(t, store)
+					tk.MustExec("use test")
+					tk.MustExec("set names utf8mb4 collate utf8mb4_general_ci")
+					tk.MustExec("set default_collation_for_utf8mb4 = 'utf8mb4_bin'")
+					tk.MustExec("set tidb_enable_on_duplicate_expression_reuse = " + reuse)
+					tk.MustExec("delete from t_collation")
+					tk.MustExec("insert into t_collation values(1, '', '', 0)")
+					assignments := []string{tc.a, tc.b}
+					if reverse {
+						assignments[0], assignments[1] = assignments[1], assignments[0]
+					}
+					// The ABS calls bring the total function count to the reuse threshold.
+					tk.MustExec("insert into t_collation values(1, '', '', 0) on duplicate key update " + strings.Join(assignments, ", ") + ", c = abs(abs(abs(abs(abs(abs(0))))))")
+					tk.MustQuery("select a, b from t_collation").Check(testkit.Rows(tc.expected))
+				})
+			}
+		}
+	}
+}
+
+func testInsertOnDuplicateUpdateExpressionReusePreservesCastTypes(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_cast(id int primary key, s varchar(30), a varchar(30), b varchar(30), filler int)")
+	for _, tc := range []struct {
+		name, value, a, b, expected, expectedErr string
+	}{
+		{"binary padding", "'a'", "a = hex(cast(s as binary(5)))", "b = hex(cast(s as char(5) binary))", "6100000000 61", ""},
+		{"vector dimensions", "'[1,2,3]'", "a = vec_dims(cast(s as vector(3)))", "b = vec_dims(cast(s as vector(4)))", "", "vector has 3 dimensions, does not fit VECTOR(4)"},
+	} {
+		for _, reuse := range []string{"off", "on"} {
+			for _, reverse := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/reuse_%s/reverse_%t", tc.name, reuse, reverse), func(t *testing.T) {
+					tk := testkit.NewTestKit(t, store)
+					tk.MustExec("use test")
+					tk.MustExec("set tidb_enable_on_duplicate_expression_reuse = " + reuse)
+					tk.MustExec("delete from t_cast")
+					insert := "insert into t_cast values (1, " + tc.value + ", '', '', 0)"
+					tk.MustExec(insert)
+					assignments := []string{tc.a, tc.b}
+					if reverse {
+						assignments[0], assignments[1] = assignments[1], assignments[0]
+					}
+					// Four ABS calls bring the total function count to the reuse threshold.
+					err := tk.ExecToErr(insert + " on duplicate key update " + strings.Join(assignments, ", ") + ", filler = abs(abs(abs(abs(0))))")
+					if tc.expectedErr != "" {
+						require.EqualError(t, err, tc.expectedErr)
+						return
+					}
+					require.NoError(t, err)
+					tk.MustQuery("select a, b from t_cast").Check(testkit.Rows(tc.expected))
+				})
+			}
+		}
+	}
+}
+
+func testInsertOnDuplicateUpdateExpressionReusePreservesDefaultExpressions(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	for _, reuse := range []string{"off", "on"} {
+		t.Run("reuse_"+reuse, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("set tidb_enable_on_duplicate_expression_reuse = " + reuse)
+			tk.MustExec("create sequence seq_" + reuse)
+			tableName := "t_default_" + reuse
+			tk.MustExec("create table " + tableName + "(id int primary key, a bigint default next value for seq_" + reuse + ", b bigint)")
+			// Explicit initial values avoid consuming the sequence before the UPDATE.
+			insert := "insert into " + tableName + " values (1, 0, 0)"
+			tk.MustExec(insert)
+			tk.MustExec(insert + " on duplicate key update a = default(a) + 0 + 0 + 0 + 0, b = default(a) + 0 + 0 + 0 + 0")
+			tk.MustQuery("select a, b from " + tableName).Check(testkit.Rows("1 2"))
+		})
+	}
+}
+
+func testInsertOnDuplicateUpdateExpressionReusePreservesFoldScope(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_fold(id int primary key, a double, b int, c int)")
+	for _, tc := range []struct {
+		name, first, second string
+		warnings            int
+	}{
+		{"disabled folding", "a = 1 / 0", "b = benchmark(2, 1 / 0)", 5},
+		{"repeated constants", "a = 1 / 0", "b = 1 / 0", 2},
+		{"nonconstant parents", "a = c + (1 / 0)", "b = c + (1 / 0)", 2},
+		{"runtime warnings", "a = 1 / c", "b = 1 / c", 4},
+		{"try folding", "a = 1 / 0", "b = if(c = 0, 1 / 0, 0)", 3},
+	} {
+		for _, reuse := range []string{"off", "on"} {
+			for _, reverse := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/reuse_%s/reverse_%t", tc.name, reuse, reverse), func(t *testing.T) {
+					tk := testkit.NewTestKit(t, store)
+					tk.MustExec("use test")
+					tk.MustExec("set sql_mode = 'ERROR_FOR_DIVISION_BY_ZERO'")
+					tk.MustExec("set tidb_enable_on_duplicate_expression_reuse = " + reuse)
+					tk.MustExec("delete from t_fold")
+					tk.MustExec("insert into t_fold values (1, 0, 0, 0)")
+					assignments := []string{tc.first, tc.second}
+					if reverse {
+						assignments[0], assignments[1] = assignments[1], assignments[0]
+					}
+					// Two rows distinguish warnings emitted once during folding from runtime warnings.
+					tk.MustExec("insert into t_fold values (1, 0, 0, 0), (1, 0, 0, 0) on duplicate key update " + strings.Join(assignments, ", ") + ", c = abs(abs(abs(abs(abs(abs(abs(abs(c))))))))")
+					warnings := make([]string, tc.warnings)
+					for i := range warnings {
+						warnings[i] = "Warning 1365 Division by 0"
+					}
+					tk.MustQuery("show warnings").Check(testkit.Rows(warnings...))
+				})
+			}
+		}
+	}
+}
+
+func testInsertOnDuplicateUpdateExpressionReuseInvalidArguments(t *testing.T) {
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk.MustExec("use test")
+	tk.MustExec("create table t_args(id int primary key, a double, c int)")
+	tk.MustExec("insert into t_args values (1, 0, 0)")
+	for _, expr := range []string{
+		"`convert`(1)", "abs(`convert`(1))", "`date_add`(c, 1)",
+		"`extract`(1)", "`position`(1)", "`weight_string`()", "`weight_string`(c, c, 1)",
+	} {
+		t.Run(expr, func(t *testing.T) {
+			sql := "insert into t_args values (1, 0, 0) on duplicate key update a = " + expr +
+				", c = abs(abs(abs(abs(abs(abs(abs(abs(c))))))))"
+			tk.MustExec("set tidb_enable_on_duplicate_expression_reuse = off")
+			baseline := tk.ExecToErr(sql)
+			require.Error(t, baseline)
+			tk.MustExec("set tidb_enable_on_duplicate_expression_reuse = on")
+			require.EqualError(t, tk.ExecToErr(sql), baseline.Error())
+		})
+	}
+}
+
+func testInsertOnDuplicateUpdateExpressionReusePreservesLastInsertID(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_last_id(id int primary key, a int, b int, c int)")
+	for _, reuse := range []string{"off", "on"} {
+		t.Run("reuse_"+reuse, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("set tidb_enable_on_duplicate_expression_reuse = " + reuse)
+			tk.MustExec("delete from t_last_id")
+			tk.MustExec("insert into t_last_id values (1, 0, 0, 0)")
+			// Nine function-like nodes enable reuse. The final repeated call must still set LAST_INSERT_ID.
+			tk.MustExec("insert into t_last_id values (1, 0, 0, 0) on duplicate key update a = last_insert_id(1) + 0 + 0, b = last_insert_id(2) + 0 + 0, c = last_insert_id(1) + 0 + 0")
+			tk.MustQuery("select last_insert_id()").Check(testkit.Rows("1"))
+			tk.MustQuery("select a, b, c from t_last_id").Check(testkit.Rows("1 2 1"))
+		})
+	}
+}
+
+func testInsertOnDuplicateUpdateExpressionReusePreservesAdvisoryLock(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_lock(id int primary key, a int, b int, c int)")
+	for _, reuse := range []string{"off", "on"} {
+		t.Run("reuse_"+reuse, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			t.Cleanup(func() { tk.MustExec("do release_all_locks()") })
+			tk.MustExec("set tidb_enable_on_duplicate_expression_reuse = " + reuse)
+			tk.MustExec("delete from t_lock")
+			tk.MustExec("insert into t_lock values (1, 0, 0, 0)")
+			// The final repeated call must reacquire the lock released by the middle assignment.
+			tk.MustExec("insert into t_lock values (1, 0, 0, 0) on duplicate key update a = get_lock('odku_reuse_guard', 0) + 0 + 0, b = release_lock('odku_reuse_guard') + 0 + 0, c = get_lock('odku_reuse_guard', 0) + 0 + 0")
+			tk.MustQuery("select is_free_lock('odku_reuse_guard')").Check(testkit.Rows("0"))
+			tk.MustQuery("select a, b, c from t_lock").Check(testkit.Rows("1 1 1"))
+		})
+	}
 }
 
 func TestAggPushDownEngine(t *testing.T) {
@@ -857,6 +1277,38 @@ func TestHypoIndexHint(t *testing.T) {
 		testKit.MustHavePlan(`select /*+ HYPO_INDEX(t1, idx_a, a, b, c) */ a from t1 where a=1 and b=1 and c<1`, "IndexRangeScan")
 		testKit.MustHavePlan(`select 1 from t1, t2 where t1.a=1 and t1.b=t2.b`, "─HashJoin")
 		testKit.MustHavePlan(`select /*+ HYPO_INDEX(t1, idx_ab, a, b), HYPO_INDEX(t2, idx_b, b) */ 1 from t1, t2 where t1.a=1 and t1.b=t2.b`, "IndexHashJoin")
+
+		// Expression hypothetical indexes must keep their hidden columns for planning.
+		testKit.MustExec("insert into t1 values (41, 41, 44)")
+		testKit.MustExec("create index hypo_expr_a type hypo on t1 ((a + 1))")
+		checkRange := func(sql, index, indexRange string) {
+			plan := fmt.Sprint(testKit.MustQuery("explain format = 'brief' " + sql).Rows())
+			require.Contains(t, plan, "IndexRangeScan")
+			require.Contains(t, plan, "index:"+index+"(")
+			require.Contains(t, plan, "range:"+indexRange)
+		}
+		checkRange("select * from t1 where a + 1 = 42", "hypo_expr_a", "[42,42]")
+		testKit.MustExec("create index hypo_expr_bc type hypo on t1 ((b + 2), c)")
+		checkRange("select b + 2, c from t1 where b + 2 = 43 and c = 44", "hypo_expr_bc", "[43 44,43 44]")
+		showCreate := testKit.MustQuery("show create table t1").Rows()[0][1].(string)
+		require.Contains(t, showCreate, "KEY `hypo_expr_a` ((`a` + 1)) /* HYPO INDEX */")
+		require.Contains(t, showCreate, "KEY `hypo_expr_bc` ((`b` + 2),`c`) /* HYPO INDEX */")
+
+		// The hypothetical columns must not leak into execution or another session.
+		testKit.MustQuery("select * from t1").Check(testkit.Rows("41 41 44"))
+		other := testkit.NewTestKit(t, testKit.Session().GetStore())
+		require.NotContains(t, other.MustQuery("show create table test.t1").Rows()[0][1], "HYPO INDEX")
+		other.MustQuery("select * from test.t1").Check(testkit.Rows("41 41 44"))
+		tbl, err := domain.GetDomain(testKit.Session()).InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t1"))
+		require.NoError(t, err)
+		require.Len(t, tbl.Meta().Columns, 3)
+		require.Empty(t, tbl.Meta().Indices)
+
+		testKit.MustExec("drop hypo index hypo_expr_a on t1")
+		checkRange("select b + 2, c from t1 where b + 2 = 43 and c = 44", "hypo_expr_bc", "[43 44,43 44]")
+		testKit.MustExec("drop hypo index hypo_expr_bc on t1")
+		testKit.MustNotHavePlan("select * from t1 where a + 1 = 42", "IndexRangeScan")
+		require.NotContains(t, testKit.MustQuery("show create table t1").Rows()[0][1], "HYPO INDEX")
 
 		// invalid cases
 		testKit.MustHavePlan(`select /*+ HYPO_INDEX(t1, idx_a) */ a from t1 where a=1`, "TableFullScan")
@@ -2251,12 +2703,15 @@ func TestVirtualExprPushDown(t *testing.T) {
 			key idx_exp_lower ((lower(s)))
 		)`)
 		tk.MustExec("insert into t_bug(s) values ('B'),('a')")
+		// `g` and the hidden column behind idx_exp_lower both evaluate lower(s), so the index
+		// order already satisfies ORDER BY g and the limit is pushed to the build side. This is
+		// the same plan the equivalent index on `g` gets just below.
 		tk.MustQuery("explain format='plan_tree' select /* issue:67981 */ * from t_bug force index (idx_exp_lower) where lower(s) >= 'a' order by g limit 1;").Check(testkit.Rows(
 			"Projection root  test.t_bug.id, test.t_bug.s, test.t_bug.g",
-			"└─TopN root  test.t_bug.g, offset:0, count:1",
-			"  └─IndexLookUp root  ",
-			"    ├─IndexRangeScan(Build) cop[tikv] table:t_bug, index:idx_exp_lower(lower(`s`)) range:[\"a\",+inf], keep order:false, stats:pseudo",
-			"    └─TableRowIDScan(Probe) cop[tikv] table:t_bug keep order:false, stats:pseudo"))
+			"└─IndexLookUp root  limit embedded(offset:0, count:1)",
+			"  ├─Limit(Build) cop[tikv]  offset:0, count:1",
+			"  │ └─IndexRangeScan cop[tikv] table:t_bug, index:idx_exp_lower(lower(`s`)) range:[\"a\",+inf], keep order:true, stats:pseudo",
+			"  └─TableRowIDScan(Probe) cop[tikv] table:t_bug keep order:false, stats:pseudo"))
 		tk.MustQuery("select /* issue:67981 */ * from t_bug force index (idx_exp_lower) where lower(s) >= 'a' order by g limit 1;").Check(testkit.Rows("2 a a"))
 		tk.MustQuery("explain format='plan_tree' select /* issue:67981 */ * from t_bug force index (g) where lower(s) >= 'a' order by g limit 1;").Check(testkit.Rows(
 			"Projection root  test.t_bug.id, test.t_bug.s, test.t_bug.g",
@@ -2381,7 +2836,8 @@ func TestIssue41458(t *testing.T) {
 	tk.MustExec("use special")
 	tk.MustExec(`create table t (a int, b int, c int, index ia(a));`)
 	tk.MustExec("select  * from t t1 join t t2 on t1.b = t2.b join t t3 on t2.b=t3.b join t t4 on t3.b=t4.b where t3.a=1 and t2.a=2;")
-	rawRows := tk.MustQuery("select plan from information_schema.statements_summary where SCHEMA_NAME = 'special' and STMT_TYPE = 'Select';").Sort().Rows()
+	rawRows := tk.MustQuery("select plan from information_schema.statements_summary where SCHEMA_NAME = 'special' and STMT_TYPE = 'Select' and QUERY_SAMPLE_TEXT like 'select  * from t t1 join t t2%';").Sort().Rows()
+	require.Len(t, rawRows, 1)
 	plan := rawRows[0][0].(string)
 	rows := strings.Split(plan, "\n")
 	rows = rows[1:]
@@ -2417,9 +2873,9 @@ func TestIssue48257(t *testing.T) {
 	testkit.RunTestUnderCascadesWithDomain(t, func(t *testing.T, tk *testkit.TestKit, dom *domain.Domain, cascades, caller string) {
 		h := dom.StatsHandle()
 		oriLease := h.Lease()
-		h.SetLease(1)
+		h.SetLeaseForTest(1)
 		defer func() {
-			h.SetLease(oriLease)
+			h.SetLeaseForTest(oriLease)
 		}()
 		tk.MustExec("use test")
 
@@ -2428,7 +2884,7 @@ func TestIssue48257(t *testing.T) {
 		testutil.HandleNextDDLEventWithTxn(h)
 		tk.MustExec("insert into t value(1)")
 		tk.MustExec("flush stats_delta *.*")
-		require.NoError(t, h.Update(context.Background(), dom.InfoSchema()))
+		require.NoError(t, h.Cache().Update(context.Background(), dom.InfoSchema()))
 		tk.MustExec("analyze table t all columns")
 		tk.MustQuery("explain format = brief select * from t").Check(testkit.Rows(
 			"TableReader 1.00 root  data:TableFullScan",
@@ -2436,7 +2892,7 @@ func TestIssue48257(t *testing.T) {
 		))
 		tk.MustExec("insert into t value(1)")
 		tk.MustExec("flush stats_delta *.*")
-		require.NoError(t, h.Update(context.Background(), dom.InfoSchema()))
+		require.NoError(t, h.Cache().Update(context.Background(), dom.InfoSchema()))
 		tk.MustQuery("explain format = brief select * from t").Check(testkit.Rows(
 			"TableReader 2.00 root  data:TableFullScan",
 			"└─TableFullScan 2.00 cop[tikv] table:t keep order:false",
@@ -2454,7 +2910,7 @@ func TestIssue48257(t *testing.T) {
 		testutil.HandleNextDDLEventWithTxn(h)
 		tk.MustExec("insert into t1 value(1)")
 		tk.MustExec("flush stats_delta *.*")
-		require.NoError(t, h.Update(context.Background(), dom.InfoSchema()))
+		require.NoError(t, h.Cache().Update(context.Background(), dom.InfoSchema()))
 		tk.MustExec("analyze table t1 all columns")
 		tk.MustQuery("explain format = brief select * from t1").Check(testkit.Rows(
 			"TableReader 1.00 root  data:TableFullScan",
@@ -2462,7 +2918,7 @@ func TestIssue48257(t *testing.T) {
 		))
 		tk.MustExec("insert into t1 value(1)")
 		tk.MustExec("flush stats_delta *.*")
-		require.NoError(t, h.Update(context.Background(), dom.InfoSchema()))
+		require.NoError(t, h.Cache().Update(context.Background(), dom.InfoSchema()))
 		tk.MustQuery("explain format = brief select * from t1").Check(testkit.Rows(
 			"TableReader 2.00 root  data:TableFullScan",
 			"└─TableFullScan 2.00 cop[tikv] table:t1 keep order:false, stats:pseudo",
@@ -2472,7 +2928,7 @@ func TestIssue48257(t *testing.T) {
 			"TableReader 10000.00 root  data:TableFullScan",
 			"└─TableFullScan 10000.00 cop[tikv] table:t1 keep order:false, stats:pseudo",
 		))
-		require.NoError(t, h.LoadNeededHistograms(dom.InfoSchema()))
+		require.NoError(t, h.Storage().LoadNeededHistograms(dom.InfoSchema()))
 		tk.MustQuery("explain format = brief select * from t1").Check(testkit.Rows(
 			"TableReader 1.00 root  data:TableFullScan",
 			"└─TableFullScan 1.00 cop[tikv] table:t1 keep order:false",
@@ -2711,4 +3167,184 @@ from (
     from t0
     group by t0.c1, t0.c0, t0.c2
 ) as s where ref3`).Check(testkit.Rows())
+}
+
+func TestIndexScanSeekCost(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	// Pruning needs fully loaded index stats; don't let a slow sync load fall back to partial stats.
+	tk.MustExec("set @@tidb_stats_load_sync_wait = 60000")
+	tk.MustExec("create table t (a int, b int, c int, d int, key idx_abcd(a, b, c, d))")
+	// Each value of `a` has only 25 rows, so most (a, b, c) point ranges are nearly empty and a
+	// seek per range costs more than scanning and filtering every row under `a`.
+	tk.MustExec("set @@cte_max_recursion_depth = 100000")
+	tk.MustExec(`insert into t with recursive cte(n) as (select 1 union all select n + 1 from cte where n < 50000)
+		select n % 2000, n % 7 + 1, n % 11 + 1, n from cte`)
+	// Flush the insert deltas before analyze. Otherwise a late flush raises the modify count
+	// and the table falls back to pseudo stats, which disables pruning.
+	dom := domain.GetDomain(tk.Session())
+	h := dom.StatsHandle()
+	require.NoError(t, h.Usage().DumpStatsDeltaToKV(true))
+	tk.MustExec("analyze table t")
+	tk.MustExec("set @@tidb_cost_model_version = 2")
+
+	// The IN-lists cover only part of the values of `b` and `c`, so the residual filters on a
+	// pruned scan must reject rows.
+	const where = "a = 1 and b in (1,2,3,4,5,6) and c in (1,2,3,4,5,6,7,8,9,10)"
+
+	// Without an ordering requirement the seek cost of 60 (a, b, c) ranges outweighs scanning the
+	// extra rows, so `c` is pruned from the ranges and applied as a filter, leaving 6 (a, b) ranges.
+	tk.MustQuery("explain format='brief' select a, b, c, d from t where " + where).Check(testkit.Rows(
+		"IndexReader 278.05 root  index:Selection",
+		"└─Selection 278.05 cop[tikv]  in(test.t.c, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10)",
+		"  └─IndexRangeScan 278.05 cop[tikv] table:t, index:idx_abcd(a, b, c, d) range:[1 1,1 1], [1 2,1 2], [1 3,1 3], [1 4,1 4], [1 5,1 5], [1 6,1 6], keep order:false"))
+
+	// With ORDER BY d the full point ranges satisfy the order through a per-range merge sort,
+	// so pruning must not be chosen: it would force a Sort on top of the pruned scan.
+	fullRanges := make([]string, 0, 60)
+	for b := 1; b <= 6; b++ {
+		for c := 1; c <= 10; c++ {
+			fullRanges = append(fullRanges, fmt.Sprintf("[1 %d %d,1 %d %d]", b, c, b, c))
+		}
+	}
+	tk.MustQuery("explain format='brief' select a, b, c, d from t where " + where + " order by d limit 5").Check(testkit.Rows(
+		"Limit 5.00 root  offset:0, count:5",
+		"└─IndexReader 5.00 root  index:Limit",
+		"  └─Limit 5.00 cop[tikv]  offset:0, count:5",
+		"    └─IndexRangeScan 5.00 cop[tikv] table:t, index:idx_abcd(a, b, c, d) range:"+strings.Join(fullRanges, ", ")+", keep order:true"))
+
+	// Compare against a full table scan, which applies every predicate as a filter.
+	tk.MustQuery("select a, b, c, d from t where " + where).Sort().Check(
+		tk.MustQuery("select a, b, c, d from t ignore index(idx_abcd) where " + where).Sort().Rows())
+	// Check the ordered result without sorting it, so a misordered keep-order scan is caught.
+	tk.MustQuery("select a, b, c, d from t where " + where + " order by d limit 5").Check(
+		tk.MustQuery("select a, b, c, d from t ignore index(idx_abcd) where " + where + " order by d limit 5").Rows())
+
+	// Many IN-lists ahead of a selective equality: 12*4*3*9 = 1296 ranges for a lookup that
+	// returns nothing. Dropping columns also drops the equality on `e` from the ranges, but each
+	// shorter prefix scans only a few rows per seek it saves, so pruning is allowed.
+	tk.MustExec("create table t2 (a int, b int, c int, d int, e int, f int, key idx(a, b, c, d, e, f))")
+	tk.MustExec(`insert into t2 with recursive cte(n) as (select 1 union all select n + 1 from cte where n < 100000)
+		select n % 1000, n % 5, n % 4, n % 10, n, n from cte`)
+	// The leading column has only 2 values, so a shorter prefix would scan far more rows per saved
+	// seek than the guard allows, and the full ranges must be kept.
+	tk.MustExec("create table t3 (a int, b int, c int, d int, e int, f int, key idx(a, b, c, d, e, f))")
+	tk.MustExec(`insert into t3 with recursive cte(n) as (select 1 union all select n + 1 from cte where n < 100000)
+		select n % 2, n % 10, n % 1000, n, n, n from cte`)
+	require.NoError(t, h.Usage().DumpStatsDeltaToKV(true))
+	tk.MustExec("analyze table t2")
+	tk.MustExec("analyze table t3")
+	require.NoError(t, h.Cache().Update(context.Background(), dom.InfoSchema()))
+
+	const where2 = "a in (1,2,3,4,5,6,7,8,9,10,11,12) and b in (1,2,3,4) and c in (1,2,3) and d in (1,2,3,4,5,6,7,8,9) and e = -1"
+	tk.MustQuery("explain format='brief' select * from t2 where " + where2).Check(testkit.Rows(
+		"IndexReader 1296.00 root  index:Selection",
+		"└─Selection 1296.00 cop[tikv]  eq(test.t2.e, -1), in(test.t2.b, 1, 2, 3, 4), in(test.t2.c, 1, 2, 3), in(test.t2.d, 1, 2, 3, 4, 5, 6, 7, 8, 9)",
+		"  └─IndexRangeScan 1296.00 cop[tikv] table:t2, index:idx(a, b, c, d, e, f) range:[1,1], [2,2], [3,3], [4,4], [5,5], [6,6], [7,7], [8,8], [9,9], [10,10], [11,11], [12,12], keep order:false"))
+	tk.MustQuery("select * from t2 where " + where2).Check(testkit.Rows())
+
+	const where3 = "a = 1 and b in (1,2,3,4,5,6,7,8,9) and c in (1,3,5,7,9,11,13,15,17,19,21)"
+	t3Ranges := make([]string, 0, 99)
+	for b := 1; b <= 9; b++ {
+		for c := 1; c <= 21; c += 2 {
+			t3Ranges = append(t3Ranges, fmt.Sprintf("[1 %d %d,1 %d %d]", b, c, b, c))
+		}
+	}
+	// Only the operators and ranges are checked: the row estimate for t3 depends on analyze
+	// sampling and varies between runs.
+	tk.MustQuery("explain format='brief' select * from t3 where "+where3).CheckAt([]int{0, 4}, [][]any{
+		{"IndexReader", "index:IndexRangeScan"},
+		{"└─IndexRangeScan", "range:" + strings.Join(t3Ranges, ", ") + ", keep order:false"},
+	})
+	tk.MustQuery("select * from t3 where " + where3).Sort().Check(
+		tk.MustQuery("select * from t3 ignore index(idx) where " + where3).Sort().Rows())
+
+	// For a non-unique index on a clustered composite handle, IdxCols has the handle columns
+	// appended, so a cutoff can extend past the index definition. Row estimation must project
+	// those ranges onto the index columns. The 1200 (a,b,c,d) ranges prune to 6 (a,b) ranges.
+	tk.MustExec("create table t4 (a int, b int, c int, d int, e int, primary key(c, d) clustered, key idx(a, b))")
+	tk.MustExec(`insert into t4 with recursive cte(n) as (select 1 union all select n + 1 from cte where n < 20000)
+		select n % 1000, n % 7, n % 13, n, n from cte`)
+	require.NoError(t, h.Usage().DumpStatsDeltaToKV(true))
+	tk.MustExec("analyze table t4")
+	require.NoError(t, h.Cache().Update(context.Background(), dom.InfoSchema()))
+	const where4 = "a = 1 and b in (1,2,3,4,5,6) and c in (1,2,3,4,5,6,7,8,9,10) and d in (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20)"
+	tk.MustQuery("explain format='brief' select * from t4 use index(idx) where "+where4).CheckAt([]int{0, 4}, [][]any{
+		{"IndexLookUp", ""},
+		{"├─Selection(Build)", "in(test.t4.c, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10), in(test.t4.d, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20)"},
+		{"│ └─IndexRangeScan", "range:[1 1,1 1], [1 2,1 2], [1 3,1 3], [1 4,1 4], [1 5,1 5], [1 6,1 6], keep order:false"},
+		{"└─TableRowIDScan(Probe)", "keep order:false"},
+	})
+	tk.MustQuery("select * from t4 use index(idx) where " + where4).Sort().Check(
+		tk.MustQuery("select * from t4 ignore index(idx) where " + where4).Sort().Rows())
+
+	// An IndexJoin inner scan's seeks are charged once per build row by the join
+	// (indexJoinSeekingCostVer2), so the scan itself must not charge them again.
+	ijRows := tk.MustQuery("explain format='cost_trace' select /*+ inl_join(t3) */ * from t2 join t3 on t2.a = t3.a where t3.b in (1,2,3)").Rows()
+	foundInnerScan := false
+	for _, row := range ijRows {
+		if strings.Contains(row[0].(string), "IndexRangeScan") {
+			foundInnerScan = true
+			require.NotContains(t, row[3].(string), "rangeSeek")
+		}
+	}
+	require.True(t, foundInnerScan)
+	require.Contains(t, tk.MustQuery("explain format='cost_trace' select * from t3 where a = 1 and b in (1,2,3)").Rows()[1][3].(string), "rangeSeek")
+	// Multi-range table scans are charged the same way, so they don't look cheaper than an
+	// equivalent multi-range index scan.
+	tsRows := tk.MustQuery("explain format='cost_trace' select * from t4 where c in (1,2,3) and d > 5").Rows()
+	require.Contains(t, tsRows[len(tsRows)-1][0].(string), "TableRangeScan")
+	require.Contains(t, tsRows[len(tsRows)-1][3].(string), "rangeSeek")
+}
+
+func TestIssue72090(t *testing.T) {
+	// column-free predicates must not be pushed below a scalar aggregation: it
+	// emits one row for empty input, while a grouped aggregation emits none.
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+
+	tk.MustExec("drop table if exists t")
+	tk.MustExec("create table t (k int, c0 int)")
+	tk.MustExec("insert into t values (1, 10), (1, 20), (2, 30)")
+
+	// requirePlanOrder asserts that the first occurrence of `before` comes before
+	// the first occurrence of `after` in the plan tree of the given query.
+	requirePlanOrder := func(t *testing.T, query, before, after string) {
+		plan := fmt.Sprint(tk.MustQuery("explain format = 'plan_tree' " + query).Rows())
+		beforePos := strings.Index(plan, before)
+		afterPos := strings.Index(plan, after)
+		require.NotEqual(t, -1, beforePos, plan)
+		require.NotEqual(t, -1, afterPos, plan)
+		require.Less(t, beforePos, afterPos, plan)
+	}
+
+	t.Run("scalar aggregation without group by", func(t *testing.T) {
+		tk.MustQuery("select count(*) from (select max(c0) as m from t) d where inet_aton('')").Check(testkit.Rows("0"))
+		requirePlanOrder(t, "select * from (select max(c0) as m from t) d where inet_aton('')", "Selection", "Agg")
+	})
+
+	t.Run("group by aggregation", func(t *testing.T) {
+		tk.MustQuery("select count(*) from (select k, max(c0) as m from t group by k) d where inet_aton('')").Check(testkit.Rows("0"))
+		requirePlanOrder(t, "select * from (select k, max(c0) as m from t group by k) d where inet_aton('')", "Agg", "Selection")
+	})
+}
+
+func TestUnionAllCorrelatedQuantifiedPredicate(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_union_fd (id bigint)")
+	tk.MustExec("create view v_union_fd as select * from t_union_fd union all select * from t_union_fd")
+	query := "select 1 from v_union_fd as t1 where (t1.id < all (select 1)) in (select t1.id)"
+	tk.MustQuery(query).Check(testkit.Rows())
+	tk.MustQuery("explain " + query)
+	corrAllQuery := "select t1.id from v_union_fd as t1 where t1.id <= all (select t1.id)"
+	tk.MustQuery(corrAllQuery).Check(testkit.Rows())
+	tk.MustQuery("explain " + corrAllQuery)
+	tk.MustExec("insert into t_union_fd values (null), (-1), (0), (1), (2)")
+	tk.MustQuery(query).Check(testkit.Rows())
+	tk.MustQuery("select t1.id from v_union_fd as t1 where (t1.id <= all (select 1)) in (select t1.id)").Check(testkit.Rows("1", "1"))
+	tk.MustQuery(corrAllQuery).Sort().Check(testkit.Rows("-1", "-1", "0", "0", "1", "1", "2", "2"))
 }

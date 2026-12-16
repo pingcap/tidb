@@ -3123,15 +3123,15 @@ CREATE TABLE t1(a VARCHAR(1000));
 INSERT INTO t1 VALUES('12345'), ('23456');
 SELECT HEX(COMPRESS(a)) FROM t1;
 HEX(COMPRESS(a))
-05000000789C323432363105040000FFFF02F80100
-05000000789C323236313503040000FFFF03070105
+05000000789C000500FAFF3132333435030002F80100
+05000000789C000500FAFF3233343536030003070105
 DROP TABLE IF EXISTS t2;
 CREATE TABLE t2(a VARCHAR(1000), b VARBINARY(1000));
 INSERT INTO t2 (a, b) SELECT a, COMPRESS(a) from t1;
 SELECT a, HEX(b) FROM t2;
 a	HEX(b)
-12345	05000000789C323432363105040000FFFF02F80100
-23456	05000000789C323236313503040000FFFF03070105
+12345	05000000789C000500FAFF3132333435030002F80100
+23456	05000000789C000500FAFF3233343536030003070105
 SELECT UNCOMPRESS(COMPRESS('123'));
 UNCOMPRESS(COMPRESS('123'))
 123
@@ -3519,3 +3519,60 @@ GET_FORMAT(TIME, 'usa')	GET_FORMAT(TIME, 'USA')	GET_FORMAT(TIME, 'UsA')	GET_FORM
 SELECT GET_FORMAT(DATE, 'jis'),GET_FORMAT(DATETIME, 'iso'),GET_FORMAT(TIMESTAMP, 'eur'),GET_FORMAT(TIME, 'internal');
 GET_FORMAT(DATE, 'jis')	GET_FORMAT(DATETIME, 'iso')	GET_FORMAT(TIMESTAMP, 'eur')	GET_FORMAT(TIME, 'internal')
 %Y-%m-%d	%Y-%m-%d %H:%i:%s	%Y-%m-%d %H.%i.%s	%H%i%s
+drop table if exists t;
+create table t (a int, b int, x int);
+insert into t values (10, NULL, 1);
+select interval(5, a, b, x) from t;
+interval(5, a, b, x)
+0
+set tidb_enable_vectorized_expression = 0;
+select interval(5, a, b, x) from t;
+interval(5, a, b, x)
+0
+set tidb_enable_vectorized_expression = default;
+select interval(5, 10, NULL, 1);
+interval(5, 10, NULL, 1)
+0
+select interval(5.5, a, b, x) from t;
+interval(5.5, a, b, x)
+0
+select mask_full('abc'), mask_full(cast('2012-01-02' as date)), mask_full(cast('2012-01-02 03:04:05' as datetime)), mask_full(cast('03:04:05' as time)), mask_full(cast('2012' as year));
+mask_full('abc')	mask_full(cast('2012-01-02' as date))	mask_full(cast('2012-01-02 03:04:05' as datetime))	mask_full(cast('03:04:05' as time))	mask_full(cast('2012' as year))
+XXX	1970-01-01	1970-01-01 00:00:00	00:00:00	0000
+select mask_null('abc'), mask_null(cast('2012-01-02' as date)), mask_null(cast('03:04:05' as time)), mask_null(cast('2012' as year));
+mask_null('abc')	mask_null(cast('2012-01-02' as date))	mask_null(cast('03:04:05' as time))	mask_null(cast('2012' as year))
+NULL	NULL	NULL	NULL
+drop table if exists t_mask_blob_clob;
+create table t_mask_blob_clob(c longtext, b longblob, b2 longblob);
+insert into t_mask_blob_clob values('secret', x'31323334', x'616263');
+select mask_full(c), hex(mask_full(b)), mask_null(b2) is null from t_mask_blob_clob;
+mask_full(c)	hex(mask_full(b))	mask_null(b2) is null
+XXXXXX	58585858	1
+drop table if exists t_mask_blob_clob;
+select mask_partial('abcdef',1,2,'*'), mask_partial('abcdef',10,0,'*'), mask_partial('abcdef',1,5,'*');
+mask_partial('abcdef',1,2,'*')	mask_partial('abcdef',10,0,'*')	mask_partial('abcdef',1,5,'*')
+a***ef	abcdef	abcdef
+select mask_partial('中文abcd',1,1,'*');
+mask_partial('中文abcd',1,1,'*')
+中****d
+select mask_partial('abc',1,2,'**');
+Error 1210 (HY000): Incorrect arguments to mask_partial
+select mask_partial('abc',-1,2,'*');
+Error 1210 (HY000): Incorrect arguments to mask_partial
+select mask_partial(12345,1,2,'*');
+Error 1210 (HY000): Incorrect arguments to mask_partial
+select mask_partial(cast('2012-01-02' as date),1,2,'*');
+Error 1210 (HY000): Incorrect arguments to mask_partial
+select mask_date(cast('2012-01-02' as date), '2020-12-31'), mask_date(cast('2012-01-02 03:04:05' as datetime), '2020-12-31');
+mask_date(cast('2012-01-02' as date), '2020-12-31')	mask_date(cast('2012-01-02 03:04:05' as datetime), '2020-12-31')
+2020-12-31	2020-12-31 00:00:00
+select mask_date(cast('2012-01-02' as date), 'Y-01-01'), mask_date(cast('2012-01-02' as date), 'Y-M-D');
+mask_date(cast('2012-01-02' as date), 'Y-01-01')	mask_date(cast('2012-01-02' as date), 'Y-M-D')
+2012-01-01	2012-01-02
+select mask_date(cast('2012-01-02' as date), '2020-1-2');
+mask_date(cast('2012-01-02' as date), '2020-1-2')
+2020-01-02
+select mask_date(cast('2012-01-02' as date), 'Y-13-01');
+Error 1210 (HY000): Incorrect arguments to mask_date
+select mask_date('2012-01-02', '2020-01-01');
+Error 1210 (HY000): Incorrect arguments to mask_date

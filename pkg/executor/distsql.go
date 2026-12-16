@@ -57,6 +57,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/codec"
 	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
+	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/logutil/consistency"
@@ -176,22 +177,13 @@ func rebuildIndexRanges(ectx expression.BuildContext, rctx *rangerctx.RangerCont
 		}
 		access = append(access, newCond)
 	}
-	// All of access conditions must be used to build ranges, so we don't limit range memory usage.
-	var remainedConds []expression.Expression
-	ranges, _, remainedConds, err = ranger.DetachSimpleCondAndBuildRangeForIndex(rctx, access, idxCols, colLens, 0)
+	// Disable memory fallback. Semantic fallback can still return residuals, whose
+	// predicates the planner retains in filters (including the suffix after a
+	// correlated TIMESTAMP equality); see SplitCorColAccessCondFromFilters.
+	ranges, _, _, err = ranger.DetachSimpleCondAndBuildRangeForIndex(rctx, access, idxCols, colLens, 0)
 	if err != nil {
 		return nil, err
 	}
-	// Residuals from the detacher don't cause incorrect results on this path:
-	//   - Binary-collation residuals are blocked upstream -- SplitCorColAccessCondFromFilters
-	//     in pkg/planner/util/path.go rejects collation-mismatched predicates before they
-	//     can be promoted into is.AccessCondition.
-	//   - For other shouldReserve cases (prefix indexes, range predicates), the planner
-	//     retains the original predicate in path.TableFilters, which becomes a parent
-	//     Selection / table-side filter; rebuilding only the access ranges here is safe.
-	// The assert below is a regression guard in case a future planner change introduces a
-	// shouldReserve case that isn't covered by one of these two mechanisms.
-	intest.Assert(len(remainedConds) == 0, "rebuildIndexRanges: detacher returned residuals on correlated-access path")
 	return ranges, nil
 }
 
@@ -256,6 +248,11 @@ type IndexReaderExecutor struct {
 
 	paging bool
 
+	// rowCountUpperBound is a proven upper bound of the number of rows the ranges can return.
+	// It is only valid when hasRowCountUpperBound is true.
+	rowCountUpperBound    uint64
+	hasRowCountUpperBound bool
+
 	keepOrder bool
 	desc      bool
 	// byItems only for partition table with orderBy + pushedLimit
@@ -298,6 +295,11 @@ func (e *IndexReaderExecutor) Close() (err error) {
 	}
 	e.result = nil
 	e.kvRanges = e.kvRanges[:0]
+	if e.corColInAccess {
+		// Rebuilt range bounds can alias the correlated outer row.
+		e.ranges = nil
+		e.groupedRanges = nil
+	}
 	if e.dummy {
 		return nil
 	}
@@ -335,6 +337,15 @@ func (e *IndexReaderExecutor) Open(ctx context.Context) error {
 	// partRangeMap comes from the index join code path, while groupedRanges will not be set in that case.
 	// They are two different sources of ranges, and should not appear together.
 	intest.Assert(!(len(e.partRangeMap) > 0 && len(e.groupedRanges) > 0), "partRangeMap and groupedRanges should not appear together")
+
+	// The bound only matters for a Scan -> Limit DAG with a small limit that is not smaller than the number of
+	// ranges. When partRangeMap is set, e.ranges is not what is sent to each partition, so no bound is derived.
+	e.hasRowCountUpperBound = false
+	if limit, ok := distsql.ScanLimitWithMinimalConcurrency(e.dagPB); ok && uint64(len(e.ranges)) <= limit &&
+		len(e.partRangeMap) == 0 && e.table != nil {
+		e.rowCountUpperBound, e.hasRowCountUpperBound = ranger.RowCountUpperBoundByUniqueKey(
+			e.rctx.TypeCtx, e.table.Meta(), e.idxCols, e.colLens, e.ranges)
+	}
 
 	// Build kvRanges considering both partitions and groupedRanges
 	kvRanges, err := e.buildKVRangesForIndexReader()
@@ -375,9 +386,13 @@ func (e *IndexReaderExecutor) buildKVRangesForIndexReader() ([]kv.KeyRange, erro
 
 func (e *IndexReaderExecutor) buildKVReq(r []kv.KeyRange) (*kv.Request, error) {
 	var builder distsql.RequestBuilder
-	builder.SetKeyRanges(r).
-		SetDAGRequest(e.dagPB).
-		SetStartTS(e.startTS).
+	builder.SetKeyRanges(r)
+	if e.hasRowCountUpperBound {
+		builder.SetDAGRequestWithRowCountUpperBound(e.dagPB, e.rowCountUpperBound)
+	} else {
+		builder.SetDAGRequest(e.dagPB)
+	}
+	builder.SetStartTS(e.startTS).
 		SetDesc(e.desc).
 		SetKeepOrder(e.keepOrder).
 		SetTxnScope(e.txnScope).
@@ -891,7 +906,7 @@ func (e *IndexLookUpExecutor) startIndexWorker(ctx context.Context, initBatchSiz
 	e.idxWorkerWg.Add(1)
 	e.pool.submit(func() {
 		defer trace.StartRegion(ctx, "IndexLookUpIndexTask").End()
-		growWorkerStack16K()
+		hack.GrowStack16K()
 		defer func() {
 			close(e.resultCh)
 			e.idxWorkerWg.Done()
@@ -1221,6 +1236,14 @@ func (e *IndexLookUpExecutor) buildTableReader(ctx context.Context, task *lookup
 
 // Close implements Exec Close interface.
 func (e *IndexLookUpExecutor) Close() error {
+	defer func() {
+		if e.corColInAccess {
+			// Rebuilt bounds can alias the outer row. Release them only after
+			// both workers exit, including when no workers were started.
+			e.ranges = nil
+			e.groupedRanges = nil
+		}
+	}()
 	if e.stats != nil {
 		defer func() {
 			if e.reportAdaptiveLimitStats && e.adaptiveLimitController != nil {
@@ -1688,7 +1711,8 @@ func (w *indexWorker) extractLookupTaskData(
 	if w.adaptiveLimitController != nil {
 		// Reserve before extracting handles so a large DistSQL chunk cannot be
 		// admitted directly into table lookup tasks beyond the physical window.
-		reserved, ok, err := w.adaptiveLimitController.ReserveLookup(ctx, w.batchSize)
+		// The controller applies its current batch limit after waking up.
+		reserved, ok, err := w.adaptiveLimitController.ReserveLookup(ctx, w.maxBatchSize)
 		if err != nil {
 			return data, err
 		}
@@ -1771,7 +1795,7 @@ func (w *indexWorker) buildAndDispatchLookupTasks(ctx context.Context, curResult
 				case <-e.finished:
 					return
 				default:
-					growWorkerStack16K()
+					hack.GrowStack16K()
 					execTableTask(e, tableLookUpTask)
 				}
 			})

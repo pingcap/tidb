@@ -20,12 +20,14 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
+	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/external"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
@@ -176,6 +178,57 @@ func turnRepairModeAndInit(on bool) {
 	}
 	domainutil.RepairInfo.SetRepairMode(on)
 	domainutil.RepairInfo.SetRepairTableList(list)
+}
+
+func TestRepairTableFullTextFieldIDs(t *testing.T) {
+	setupStarterFTSDDLTest(t)
+	require.NoError(t, failpoint.Enable("github.com/pingcap/tidb/pkg/infoschema/repairFetchCreateTable", `return(true)`))
+	defer func() {
+		require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/pkg/infoschema/repairFetchCreateTable"))
+	}()
+
+	store, dom := testkit.CreateMockStoreAndDomain(t, mockstore.WithMockTiFlash(2))
+	tiflash := infosync.NewMockTiFlash()
+	infosync.SetMockTiFlash(tiflash)
+	t.Cleanup(func() {
+		tiflash.Lock()
+		tiflash.StatusServer.Close()
+		tiflash.Unlock()
+	})
+
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+
+	tk.MustExec("create table t (id int, body text, fulltext ft (body with (NGRAM)))")
+	bodyID := external.GetTableByName(t, tk, "test", "t").Meta().FindPublicColumnByName("body").ID
+	require.NotZero(t, bodyID)
+
+	domainutil.RepairInfo.SetRepairMode(true)
+	domainutil.RepairInfo.SetRepairTableList([]string{"test.t"})
+	defer func() {
+		domainutil.RepairInfo.SetRepairMode(false)
+		domainutil.RepairInfo.SetRepairTableList(nil)
+	}()
+	snapshot := store.GetSnapshot(kv.NewVersion(mathutil.MaxUint))
+	_, err := dom.FetchAllSchemasWithTables(meta.NewReader(snapshot))
+	require.NoError(t, err)
+
+	// Reorder the columns so the freshly built column IDs differ from the
+	// original ones; the FULLTEXT field references must follow the remap.
+	tk.MustExec("admin repair table t create table t (body text, id int, fulltext ft (body with (NGRAM)))")
+
+	repaired := external.GetTableByName(t, tk, "test", "t")
+	repairedBody := repaired.Meta().FindPublicColumnByName("body")
+	require.NotNil(t, repairedBody)
+	require.Equal(t, bodyID, repairedBody.ID)
+	ft := repaired.Meta().FindIndexByName("ft")
+	require.NotNil(t, ft)
+	require.NotNil(t, ft.FullTextInfo)
+	require.Len(t, ft.FullTextInfo.IndexFields, 1)
+	require.Equal(t, bodyID, ft.FullTextInfo.IndexFields[0].ColumnID)
+
+	show := tk.MustQuery("show create table t").Rows()[0][1].(string)
+	require.Contains(t, show, "`body` WITH (NGRAM(")
 }
 
 func TestRepairTableWithPartition(t *testing.T) {

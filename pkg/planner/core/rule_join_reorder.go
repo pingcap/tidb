@@ -643,30 +643,21 @@ func (s *baseSingleGroupJoinOrderSolver) connectJoinNodes(
 	return currentJoin, true
 }
 
-// generateJoinOrderNode used to derive the stats for the joinNodePlans and generate the jrNode groups based on the cost.
-func (s *baseSingleGroupJoinOrderSolver) generateJoinOrderNode(joinNodePlans []base.LogicalPlan) ([]*jrNode, error) {
+// generateJoinOrderNode derives stats and estimates the cost of each join group input.
+func generateJoinOrderNode(joinNodePlans []base.LogicalPlan) ([]*jrNode, error) {
 	joinGroup := make([]*jrNode, 0, len(joinNodePlans))
 	for _, node := range joinNodePlans {
 		_, _, err := node.RecursiveDeriveStats(nil)
 		if err != nil {
 			return nil, err
 		}
-		cost := s.baseNodeCumCost(node)
+		cost := joinorder.LegacyLeafCost(node)
 		joinGroup = append(joinGroup, &jrNode{
 			p:       node,
 			cumCost: cost,
 		})
 	}
 	return joinGroup, nil
-}
-
-// baseNodeCumCost calculate the cumulative cost of the node in the join group.
-func (s *baseSingleGroupJoinOrderSolver) baseNodeCumCost(groupNode base.LogicalPlan) float64 {
-	cost := groupNode.StatsInfo().RowCount
-	for _, child := range groupNode.Children() {
-		cost += s.baseNodeCumCost(child)
-	}
-	return cost
 }
 
 // checkConnection used to check whether two nodes have equal conditions or not.
@@ -796,9 +787,10 @@ func canReuseInjectedJoinExpr(expr expression.Expression) bool {
 // injectExpr materializes expr as a column on top of p so rewritten join edges can keep using
 // column arguments only.
 //
-// If p is already a projection, we append/reuse the expression there. Otherwise we wrap p in a
-// pass-through projection first, so the new derived column stays local to this branch and the
-// branch's output schema remains explicit for later join construction.
+// If p is already a projection and inlining its referenced outputs would not re-evaluate volatile
+// or side-effecting expressions, we append/reuse the expression there. Otherwise we wrap p in a
+// pass-through projection first, preserving p's materialized outputs while keeping the new derived
+// column local to this branch with an explicit output schema for later join construction.
 //
 // When possible, we reuse an existing semantically equivalent deterministic expression instead of
 // appending a duplicate column. This keeps the rewritten join tree smaller and prevents repeated
@@ -806,6 +798,21 @@ func canReuseInjectedJoinExpr(expr expression.Expression) bool {
 func (s *baseSingleGroupJoinOrderSolver) injectExpr(p base.LogicalPlan, expr expression.Expression) (base.LogicalPlan, *expression.Column) {
 	originalPlanID := p.ID()
 	proj, ok := p.(*logicalop.LogicalProjection)
+	if ok {
+		// AppendExpr substitutes proj's output columns with their defining expressions.
+		// When expr references a volatile or side-effecting output of p, keep p as a
+		// child projection and wrap a new projection on top: for example, first compute
+		// `r = RAND()` in p and then `key = r + r + 1` in the outer projection; otherwise
+		// appending into p would inline `r` as `RAND() + RAND() + 1` and evaluate `RAND()`
+		// multiple times.
+		for _, col := range expression.ExtractColumns(expr) {
+			idx := proj.Schema().ColumnIndex(col)
+			if idx >= 0 && !canReuseInjectedJoinExpr(proj.Exprs[idx]) {
+				ok = false
+				break
+			}
+		}
+	}
 	if !ok {
 		// Build a pass-through projection so the injected expression has a stable output column
 		// without changing the child's original outputs.

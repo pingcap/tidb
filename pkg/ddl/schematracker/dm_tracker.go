@@ -207,14 +207,25 @@ func (d *SchemaTracker) CreateTable(ctx sessionctx.Context, s *ast.CreateTableSt
 	var (
 		tbInfo *model.TableInfo
 	)
+	// Build from a copy of the statement prepared for name allocation: the
+	// builder allocates anonymous names over the complete constraint list,
+	// including the column-level constraints it expands itself, so the names of
+	// the remaining indexes match upstream. See stmtForTrackerBuild for how the
+	// constraints the tracker does not maintain are handled.
+	buildStmt, ignoredConstraints, err := stmtForTrackerBuild(s)
+	if err != nil {
+		return errors.Trace(err)
+	}
 	if s.ReferTable != nil {
-		tbInfo, err = ddl.BuildTableInfoWithLike(ident, referTbl, s)
+		tbInfo, err = ddl.BuildTableInfoWithLike(ident, referTbl, buildStmt)
 	} else {
-		tbInfo, err = ddl.BuildTableInfoWithStmt(metaBuildCtx, s, schema.Charset, schema.Collate, nil)
+		tbInfo, err = ddl.BuildTableInfoWithStmt(metaBuildCtx, buildStmt, schema.Charset, schema.Collate, nil)
 	}
 	if err != nil {
 		return errors.Trace(err)
 	}
+	// Remove the placeholders that occupied the names of ignored constraints.
+	tbInfo = withoutConstraintPlaceholders(tbInfo, ignoredConstraints)
 
 	// TODO: to reuse the constant fold of expression in partition range definition we use CheckTableInfoValidWithStmt,
 	// but it may also introduce unwanted limit check in DM's use case. Should check it later.
@@ -244,6 +255,10 @@ func (d *SchemaTracker) CreateTableWithInfo(
 	if schema == nil {
 		return infoschema.ErrDatabaseNotExists.GenWithStackByArgs(dbName)
 	}
+
+	// Keep the in-memory schema consistent with tables built from DDL text:
+	// only btree indexes are tracked.
+	info = withoutUnsupportedIndexes(info)
 
 	oldTable, _ := d.TableByName(context.Background(), dbName, info.Name)
 	if oldTable != nil {
@@ -319,6 +334,9 @@ func (d *SchemaTracker) CreateMaterializedViewLog(ctx sessionctx.Context, s *ast
 
 	mlogName := model.MaterializedViewLogTableName(baseTable.Name)
 	if _, err := d.TableByName(context.Background(), schemaName, mlogName); err == nil {
+		if s.IfNotExists {
+			return nil
+		}
 		return infoschema.ErrTableExists.GenWithStackByArgs(ast.Ident{Schema: schemaName, Name: mlogName})
 	} else if !infoschema.ErrTableNotExists.Equal(err) {
 		return err
@@ -400,6 +418,7 @@ func (*SchemaTracker) RefreshMaterializedViewCompleteOutOfPlaceCutover(
 	int64,
 	int64,
 	uint64,
+	[]model.MViewRefreshSource,
 	*uint64,
 	uint64,
 	bool,
@@ -535,6 +554,16 @@ func (d *SchemaTracker) DropView(_ sessionctx.Context, stmt *ast.DropTableStmt) 
 
 // CreateIndex implements the DDL interface.
 func (d *SchemaTracker) CreateIndex(ctx sessionctx.Context, stmt *ast.CreateIndexStmt) error {
+	// The tracker only maintains btree indexes, so other index types are ignored.
+	//
+	// Known limitation: ignored index names are not reserved. If the upstream
+	// table has an ignored FULLTEXT/columnar index named "ix", a later
+	// "CREATE INDEX IF NOT EXISTS ix ..." is a no-op upstream but is applied here,
+	// so the tracked schema can diverge. Fixing this needs per-table bookkeeping
+	// of ignored names, which is also lost when the tracker restarts.
+	if isUnsupportedIndexKey(stmt.KeyType, stmt.IndexOption) {
+		return nil
+	}
 	ident := ast.Ident{Schema: stmt.Table.Schema, Name: stmt.Table.Name}
 	return d.createIndex(ctx, ident, stmt.KeyType, ast.NewCIStr(stmt.IndexName),
 		stmt.IndexPartSpecifications, stmt.IndexOption, stmt.IfNotExists)
@@ -601,6 +630,7 @@ func (d *SchemaTracker) createIndex(
 		unique,
 		model.ColumnarIndexTypeNA,
 		indexPartSpecifications,
+		nil,
 		indexOption,
 		model.StatePublic,
 	)
@@ -615,10 +645,152 @@ func (d *SchemaTracker) createIndex(
 	return nil
 }
 
+// isUnsupportedIndexType reports whether the index type is one that the
+// tracker does not maintain (anything other than btree).
+func isUnsupportedIndexType(indexType ast.IndexType) bool {
+	switch indexType {
+	case ast.IndexTypeVector, ast.IndexTypeInverted, ast.IndexTypeFulltext, ast.IndexTypeHNSW, ast.IndexTypeHypo:
+		return true
+	default:
+		return false
+	}
+}
+
+// isUnsupportedIndexOption reports whether the index option selects an index
+// type that the tracker does not maintain.
+func isUnsupportedIndexOption(option *ast.IndexOption) bool {
+	return option != nil && isUnsupportedIndexType(option.Tp)
+}
+
+// isUnsupportedConstraint reports whether the constraint defines an index type
+// that the tracker does not maintain.
+func isUnsupportedConstraint(constr *ast.Constraint) bool {
+	switch constr.Tp {
+	case ast.ConstraintFulltext, ast.ConstraintColumnar:
+		return true
+	default:
+		return isUnsupportedIndexOption(constr.Option)
+	}
+}
+
+// stmtForTrackerBuild returns a copy of the statement used for building the
+// tracked table info, plus the names of the constraints that were replaced by
+// placeholders. The builder allocates anonymous index names over the complete
+// constraint list, including the column-level constraints it expands itself,
+// so building from the complete list keeps the names of the remaining indexes
+// aligned with upstream.
+//
+// Two adaptations are needed:
+//   - The DDL preprocessor rewrites FULLTEXT constraints into columnar indexes
+//     before the builder runs; the tracker skips the preprocessor, so fill the
+//     ordinary index parts here so that anonymous names can be allocated.
+//   - Constraints that define indexes the tracker does not maintain are then
+//     replaced by named CHECK placeholders. They keep the names they would get
+//     upstream, which affects the anonymous names of later constraints, but
+//     they do not build the unsupported index itself: some of those indexes are
+//     rejected outside their deployment mode (e.g. FULLTEXT outside Starter).
+//
+// Constraints are copied so that name allocation does not leak into the
+// caller's AST.
+func stmtForTrackerBuild(stmt *ast.CreateTableStmt) (*ast.CreateTableStmt, map[string]struct{}, error) {
+	if len(stmt.Constraints) == 0 {
+		return stmt, nil, nil
+	}
+	cloned := *stmt
+	cloned.Constraints = make([]*ast.Constraint, 0, len(stmt.Constraints))
+	for _, constr := range stmt.Constraints {
+		c := *constr
+		if c.Tp == ast.ConstraintFulltext {
+			c.Keys = ast.FullTextIndexPartsToIndexParts(c.FullTextIndexPartSpecifications)
+		}
+		cloned.Constraints = append(cloned.Constraints, &c)
+	}
+	// Names are allocated over the same complete constraint list the builder
+	// uses, including the constraints it expands from column options, so the
+	// remaining indexes keep the names they would get upstream. See
+	// ddl.AssignAnonymousConstraintNames.
+	if err := ddl.AssignAnonymousConstraintNames(&cloned); err != nil {
+		return nil, nil, errors.Trace(err)
+	}
+	var placeholders map[string]struct{}
+	for i, constr := range cloned.Constraints {
+		if !isUnsupportedConstraint(constr) {
+			continue
+		}
+		if placeholders == nil {
+			placeholders = make(map[string]struct{})
+		}
+		placeholders[strings.ToLower(constr.Name)] = struct{}{}
+		cloned.Constraints[i] = &ast.Constraint{
+			Tp:   ast.ConstraintCheck,
+			Name: constr.Name,
+			Expr: ast.NewValueExpr(true, "", ""),
+		}
+	}
+	return &cloned, placeholders, nil
+}
+
+// withoutConstraintPlaceholders removes the CHECK placeholders created by
+// stmtForTrackerBuild from the built table info. The original info is left
+// untouched.
+func withoutConstraintPlaceholders(info *model.TableInfo, placeholders map[string]struct{}) *model.TableInfo {
+	if len(placeholders) == 0 || len(info.Constraints) == 0 {
+		return info
+	}
+	constraints := make([]*model.ConstraintInfo, 0, len(info.Constraints))
+	for _, constr := range info.Constraints {
+		if _, ok := placeholders[constr.Name.L]; ok {
+			continue
+		}
+		constraints = append(constraints, constr)
+	}
+	if len(constraints) == len(info.Constraints) {
+		return info
+	}
+	cloned := *info
+	cloned.Constraints = constraints
+	return &cloned
+}
+
+// isUnsupportedIndexKey reports whether a CREATE INDEX statement defines an
+// index type that the tracker does not maintain.
+func isUnsupportedIndexKey(keyType ast.IndexKeyType, option *ast.IndexOption) bool {
+	switch keyType {
+	case ast.IndexKeyTypeSpatial, ast.IndexKeyTypeFulltext, ast.IndexKeyTypeVector, ast.IndexKeyTypeColumnar:
+		return true
+	default:
+		return isUnsupportedIndexOption(option)
+	}
+}
+
+// withoutUnsupportedIndexes returns a table info without non-btree indexes.
+// The original table info is left untouched.
+func withoutUnsupportedIndexes(info *model.TableInfo) *model.TableInfo {
+	if len(info.Indices) == 0 {
+		return info
+	}
+	indices := make([]*model.IndexInfo, 0, len(info.Indices))
+	for _, idx := range info.Indices {
+		// IsColumnarIndex covers full-text, vector and inverted indexes. The Tp
+		// check additionally covers types that only exist in the AST, such as
+		// hypothetical indexes (normally session-local and not persisted).
+		if idx.IsColumnarIndex() || isUnsupportedIndexType(idx.Tp) {
+			continue
+		}
+		indices = append(indices, idx)
+	}
+	if len(indices) == len(info.Indices) {
+		return info
+	}
+	cloned := *info
+	cloned.Indices = indices
+	return &cloned
+}
+
 // DropIndex implements the DDL interface.
 func (d *SchemaTracker) DropIndex(ctx sessionctx.Context, stmt *ast.DropIndexStmt) error {
 	ti := ast.Ident{Schema: stmt.Table.Schema, Name: stmt.Table.Name}
-	err := d.dropIndex(ctx, ti, ast.NewCIStr(stmt.IndexName), stmt.IfExists)
+	err := d.dropIndex(ctx, ti, ast.NewCIStr(stmt.IndexName))
 	if (infoschema.ErrDatabaseNotExists.Equal(err) || infoschema.ErrTableNotExists.Equal(err)) && stmt.IfExists {
 		err = nil
 	}
@@ -626,7 +798,7 @@ func (d *SchemaTracker) DropIndex(ctx sessionctx.Context, stmt *ast.DropIndexStm
 }
 
 // dropIndex is shared by DropIndex and AlterTable.
-func (d *SchemaTracker) dropIndex(_ sessionctx.Context, ti ast.Ident, indexName ast.CIStr, ifExists bool) (err error) {
+func (d *SchemaTracker) dropIndex(_ sessionctx.Context, ti ast.Ident, indexName ast.CIStr) (err error) {
 	tblInfo, err := d.TableClonedByName(ti.Schema, ti.Name)
 	if err != nil {
 		return infoschema.ErrTableNotExists.GenWithStackByArgs(ti.Schema, ti.Name)
@@ -636,10 +808,9 @@ func (d *SchemaTracker) dropIndex(_ sessionctx.Context, ti ast.Ident, indexName 
 
 	indexInfo := tblInfo.FindIndexByName(indexName.L)
 	if indexInfo == nil {
-		if ifExists {
-			return nil
-		}
-		return dbterror.ErrCantDropFieldOrKey.GenWithStack("index %s doesn't exist", indexName)
+		// The tracker only maintains btree indexes; other index types are
+		// ignored on creation, so dropping them is a no-op.
+		return nil
 	}
 
 	newIndices := make([]*model.IndexInfo, 0, len(tblInfo.Indices))
@@ -924,6 +1095,11 @@ func (d *SchemaTracker) renameIndex(_ sessionctx.Context, ident ast.Ident, spec 
 		return nil
 	}
 	if err != nil {
+		if infoschema.ErrKeyNotExists.Equal(err) {
+			// The tracker only maintains btree indexes; other index types are
+			// ignored on creation, so renaming them is a no-op.
+			return nil
+		}
 		return err
 	}
 	ddl.RenameExpressionIndexColumns(tblInfo, spec.FromKey, spec.ToKey)
@@ -1037,6 +1213,7 @@ func (d *SchemaTracker) createPrimaryKey(
 		true,
 		model.ColumnarIndexTypeNA,
 		indexPartSpecifications,
+		nil,
 		indexOption,
 		model.StatePublic,
 	)
@@ -1090,26 +1267,28 @@ func (d *SchemaTracker) AlterTable(ctx context.Context, sctx sessionctx.Context,
 		case ast.AlterTableDropColumn:
 			err = d.dropColumn(sctx, ident, spec)
 		case ast.AlterTableDropIndex:
-			err = d.dropIndex(sctx, ident, ast.NewCIStr(spec.Name), spec.IfExists)
+			err = d.dropIndex(sctx, ident, ast.NewCIStr(spec.Name))
 		case ast.AlterTableDropPrimaryKey:
-			err = d.dropIndex(sctx, ident, ast.NewCIStr(mysql.PrimaryKeyName), spec.IfExists)
+			err = d.dropIndex(sctx, ident, ast.NewCIStr(mysql.PrimaryKeyName))
 		case ast.AlterTableRenameIndex:
 			err = d.renameIndex(sctx, ident, spec)
 		case ast.AlterTableDropPartition:
 			err = d.dropTablePartitions(sctx, ident, spec)
 		case ast.AlterTableAddConstraint:
 			constr := spec.Constraint
-			switch spec.Constraint.Tp {
+			if isUnsupportedConstraint(constr) {
+				continue
+			}
+			switch constr.Tp {
 			case ast.ConstraintKey, ast.ConstraintIndex:
 				err = d.createIndex(sctx, ident, ast.IndexKeyTypeNone, ast.NewCIStr(constr.Name),
-					spec.Constraint.Keys, constr.Option, constr.IfNotExists)
+					constr.Keys, constr.Option, constr.IfNotExists)
 			case ast.ConstraintUniq, ast.ConstraintUniqIndex, ast.ConstraintUniqKey:
 				err = d.createIndex(sctx, ident, ast.IndexKeyTypeUnique, ast.NewCIStr(constr.Name),
-					spec.Constraint.Keys, constr.Option, false) // IfNotExists should be not applied
+					constr.Keys, constr.Option, false) // IfNotExists should be not applied
 			case ast.ConstraintPrimaryKey:
-				err = d.createPrimaryKey(sctx, ident, ast.NewCIStr(constr.Name), spec.Constraint.Keys, constr.Option)
+				err = d.createPrimaryKey(sctx, ident, ast.NewCIStr(constr.Name), constr.Keys, constr.Option)
 			case ast.ConstraintForeignKey,
-				ast.ConstraintFulltext,
 				ast.ConstraintCheck:
 			default:
 				// Nothing to do now.
@@ -1175,6 +1354,17 @@ func (d *SchemaTracker) AlterTable(ctx context.Context, sctx sessionctx.Context,
 					_ = d.PutTable(ident.Schema, tblInfo)
 
 					handledCharsetOrCollate = true
+				case ast.TableOptionAffinity:
+					affinity, affinityErr := model.NewTableAffinityInfoWithLevel(opt.StrValue)
+					if affinityErr != nil {
+						return dbterror.ErrInvalidTableAffinity.GenWithStackByArgs("'" + opt.StrValue + "'")
+					}
+					tblInfo, err = d.TableClonedByName(ident.Schema, ident.Name)
+					if err != nil {
+						return errors.Trace(err)
+					}
+					tblInfo.Affinity = affinity
+					err = d.PutTable(ident.Schema, tblInfo)
 				case ast.TableOptionPlacementPolicy:
 				case ast.TableOptionEngine:
 				case ast.TableOptionEngineAttribute, ast.TableOptionStorageClass:
@@ -1195,7 +1385,10 @@ func (d *SchemaTracker) AlterTable(ctx context.Context, sctx sessionctx.Context,
 			tblInfo = tblInfo.Clone()
 			idx := tblInfo.FindIndexByName(spec.IndexName.L)
 			if idx == nil {
-				return errors.Trace(infoschema.ErrKeyNotExists.GenWithStackByArgs(spec.IndexName.O, ident.Name))
+				// The index may have been ignored when the table was tracked
+				// (e.g. a FULLTEXT index), so treat a missing index as a no-op
+				// like DROP/RENAME INDEX.
+				continue
 			}
 			idx.Invisible = spec.Visibility == ast.IndexVisibilityInvisible
 			_ = d.PutTable(ident.Schema, tblInfo)
@@ -1222,6 +1415,8 @@ func (d *SchemaTracker) AlterTable(ctx context.Context, sctx sessionctx.Context,
 			ast.AlterTableDropStatistics,
 			ast.AlterTableAttributes,
 			ast.AlterTablePartitionAttributes,
+			ast.AlterTableAffinityPolicy,
+			ast.AlterTablePartitionAffinityPolicy,
 			ast.AlterTableCache,
 			ast.AlterTableNoCache:
 		default:
