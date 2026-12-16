@@ -903,8 +903,10 @@ type Explain struct {
 	Explore    bool // EXPLAIN EXPLORE statement
 	// relevantOptVars and relevantOptFixes are the optimizer variables and fix controls that the
 	// optimizer consulted for the statement, sorted. Only recorded for "EXPLAIN FORMAT='vars'".
-	relevantOptVars         []string
-	relevantOptFixes        []uint64
+	relevantOptVars  []string
+	relevantOptFixes []uint64
+	// relevantOptFixDefaults maps each relevant fix control to the default(s) it was read with.
+	relevantOptFixDefaults  map[uint64]string
 	relevantOptVarsRecorded bool
 	SQLDigest               string // "EXPLAIN EXPLORE <sql_digest>"
 	ReplayerFile            string // "EXPLAIN EXPLORE REPLAYER <replayer_file_path>"
@@ -1093,8 +1095,10 @@ func (e *Explain) renderResultForExplore() error {
 }
 
 // renderResultForVars lists the optimizer variables and fix controls that are relevant to the
-// statement, with their current and default values. A fix control that is not set in
-// tidb_opt_fix_control has an empty value: its default is decided where the optimizer reads it.
+// statement, with their current and default values. A fix control has no registered default: the
+// default is the one the optimizer applied where it read the fix, and a fix that is read with
+// different defaults in different places lists all of them. A fix control that is not set in
+// tidb_opt_fix_control runs at its default, so its value is the same as its default.
 func (e *Explain) renderResultForVars() error {
 	if !e.relevantOptVarsRecorded {
 		return errors.Errorf("'explain format=%v' is not supported for this statement", types.ExplainFormatVars)
@@ -1113,7 +1117,12 @@ func (e *Explain) renderResultForVars() error {
 	}
 	fixControls := vars.GetOptimizerFixControlMap()
 	for _, fixID := range e.relevantOptFixes {
-		e.Rows = append(e.Rows, []string{"fix_control", strconv.FormatUint(fixID, 10), fixControls[fixID], ""})
+		def := e.relevantOptFixDefaults[fixID]
+		val, ok := fixControls[fixID]
+		if !ok {
+			val = def
+		}
+		e.Rows = append(e.Rows, []string{"fix_control", strconv.FormatUint(fixID, 10), val, def})
 	}
 	return nil
 }

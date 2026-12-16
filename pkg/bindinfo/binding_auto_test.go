@@ -375,8 +375,10 @@ func TestExplainFormatVars(t *testing.T) {
 	got := explainVars("select * from t1 join t2 on t1.a = t2.a where t1.b = 1")
 	require.Equal(t, []any{"2.5", "1"}, got["variable:"+vardef.TiDBOptHashJoinCostFactor])
 	require.Equal(t, []any{"ON", "ON"}, got["variable:"+vardef.TiDBOptPreferRangeScan])
-	require.Equal(t, []any{"ON", ""}, got["fix_control:44855"])
-	require.Equal(t, []any{"", ""}, got["fix_control:52869"]) // relevant, but not set
+	// A fix control has no registered default, so the default is the one the optimizer read it with.
+	require.Equal(t, []any{"ON", "OFF"}, got["fix_control:44855"])
+	// A fix control that is not set runs at its default.
+	require.Equal(t, []any{"ON", "ON"}, got["fix_control:52869"])
 	require.NotContains(t, got, "variable:"+vardef.TiDBOptSortCostFactor)
 
 	// Variables are relevant per statement, and recording stops once the statement is explained.
@@ -390,6 +392,14 @@ func TestExplainFormatVars(t *testing.T) {
 		require.Equal(t, got, runExplainVars(tk, "explain format="+format+" select * from t1 order by c"))
 	}
 
+	// 44855 is read with a different default when an index join probes only part of the join
+	// keys. Both defaults are listed, and so is the value while the fix control is not set.
+	tk.MustExec("set tidb_opt_fix_control = ''")
+	tk.MustExec("insert into t1 values (1,1,1), (2,2,2), (3,3,3), (4,4,4)")
+	tk.MustExec("insert into t2 values (1,1,1), (2,2,2), (3,3,3), (4,4,4)")
+	tk.MustExec("analyze table t1, t2 all columns")
+	got = explainVars("select * from t1 join t2 on t1.a = t2.a and t1.c = t2.c where t1.b = 1")
+	require.Equal(t, []any{"OFF,ON", "OFF,ON"}, got["fix_control:44855"])
 	tk.MustGetErrMsg("explain analyze format='vars' select * from t1",
 		"'explain format=vars' only works on a statement, without 'analyze' or 'explore'")
 }

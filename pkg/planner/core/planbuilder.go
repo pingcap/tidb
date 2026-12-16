@@ -6317,6 +6317,10 @@ func (b *PlanBuilder) buildExplain(ctx context.Context, explain *ast.ExplainStmt
 	e := p.(*Explain)
 	e.relevantOptVars = slices.Sorted(maps.Keys(sctx.GetSessionVars().RelevantOptVars))
 	e.relevantOptFixes = slices.Sorted(maps.Keys(sctx.GetSessionVars().RelevantOptFixes))
+	e.relevantOptFixDefaults = make(map[uint64]string, len(e.relevantOptFixes))
+	for fixID, defaults := range sctx.GetSessionVars().RelevantOptFixes {
+		e.relevantOptFixDefaults[fixID] = strings.Join(slices.Sorted(slices.Values(defaults)), ",")
+	}
 	e.relevantOptVarsRecorded = true
 	return e, nil
 }
