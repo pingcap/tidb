@@ -746,7 +746,7 @@ mod tests {
     use super::*;
 
     fn column_names(names: &[FieldName]) -> Vec<String> {
-        names.iter().map(|name| name.names.column.original.clone()).collect()
+        names.iter().map(|name| name.names.column.original.to_string()).collect()
     }
 
     /// Go `buildShowSchema`'s ShowTables arm: the database and a literal
@@ -811,15 +811,15 @@ mod tests {
         assert_eq!(column_names(&build_show_schema(&tables, false, false).1), ["Tables_in_test"]);
 
         let mut index = ShowStmt::new(ShowStmtType::Index);
-        index.table = Some(vec!["d1".to_owned(), "t".to_owned()]);
+        index.table = Some(tidb_ast::name_path(["d1", "t"]));
         crate::preprocess::resolve_show_stmt(&mut index, "test", None).unwrap();
         assert_eq!(index.db_name, "d1");
 
         let mut columns = ShowStmt::new(ShowStmtType::Columns);
         columns.db_name = "d2".to_owned();
-        columns.table = Some(vec!["t".to_owned()]);
+        columns.table = Some(tidb_ast::name_path(["t"]));
         crate::preprocess::resolve_show_stmt(&mut columns, "test", None).unwrap();
-        assert_eq!(columns.table, Some(vec!["d2".to_owned(), "t".to_owned()]));
+        assert_eq!(columns.table, Some(tidb_ast::name_path(["d2", "t"])));
 
         let mut grants = ShowStmt::new(ShowStmtType::Grants);
         grants.user = Some(tidb_ast::UserSpec {

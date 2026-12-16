@@ -1886,7 +1886,7 @@ fn builtin_other_type_conversion_source_scalars() {
     struct UserVar(Datum);
 
     impl Columns for UserVar {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 
@@ -2166,7 +2166,7 @@ fn ast_integer_overflow_preserves_go_error_shape() {
     struct NoUnsignedSubtraction;
 
     impl Columns for NoUnsignedSubtraction {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 
@@ -2448,7 +2448,7 @@ fn weight_string_and_load_file_source_vectors() {
 
     struct GeneralCi;
     impl Columns for GeneralCi {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 
@@ -2462,7 +2462,7 @@ fn weight_string_and_load_file_source_vectors() {
     // Go wraps the cast when the class builds the function, so the
     // connection collation is the build context's.
     impl crate::column_resolver::ColumnResolver for GeneralCi {
-        fn resolve(&self, _: &[String]) -> Option<(usize, tidb_datatype::FieldType, i64)> {
+        fn resolve(&self, _: &[tidb_ast::Name]) -> Option<(usize, tidb_datatype::FieldType, i64)> {
             None
         }
 

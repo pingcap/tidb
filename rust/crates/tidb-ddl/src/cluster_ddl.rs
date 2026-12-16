@@ -40,11 +40,11 @@ use tidb_ddl_build::plan_error::{unknown_ddl_job_error, DdlPlanError};
 use tidb_ddl_build::session_context::DdlSessionContext;
 use tidb_ddl_build::index::{add_index_column_flag, set_global_index_version};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
 use tidb_ast::CiString;
 use tidb_ast::{
-    AlterTableStmt, CreateIndexStmt, CreateTableStmt, DatabaseOption, DdlStmt,
+    AlterTableStmt, CreateIndexStmt, CreateTableStmt, DatabaseOption,
     IndexConstraintDefinition, IndexConstraintKind,
 };
 use tidb_datatype::{Datum, FieldType, FieldTypeCode, FieldTypeFlags};
@@ -2187,7 +2187,7 @@ fn drop_foreign_key(info: &mut TableInfo, name: &str) -> Result<(), DdlPlanError
 }
 
 pub fn split_name(
-    path: &[String],
+    path: &[tidb_ast::Name],
     default_schema: &str,
     what: &str,
 ) -> Result<(String, String), DdlAdmissionError> {
@@ -2210,8 +2210,8 @@ pub fn split_name(
         [object] if default_schema.is_empty() => Err(DdlAdmissionError::from_terror(
             &tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
         )),
-        [object] => Ok((default_schema.to_owned(), object.clone())),
-        [schema, object] => Ok((schema.clone(), object.clone())),
+        [object] => Ok((default_schema.to_owned(), object.to_string())),
+        [schema, object] => Ok((schema.to_string(), object.to_string())),
         _ => Err(DdlAdmissionError::plain(format!(
             "{what} name `{}` is not a `[schema.]name` path",
             path.join(".")
@@ -2787,6 +2787,7 @@ fn plan_persisted_action<S: MetaSnapshot>(
 /// buffer.
 fn step_session(worker: &DdlStepWorker) -> crate::job_txn::StepSession {
     crate::job_txn::StepSession {
+        keyspace: worker.keyspace,
         pool: std::sync::Arc::clone(&worker.sess_pool),
         buffer: worker.step_buffer.clone(),
         sql: std::sync::Arc::clone(&worker.step_sql),
@@ -3212,7 +3213,7 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
                 job_key,
                 schema_state.keyspace.as_ref(),
             ),
-            request_source_type: Some(source_type),
+            request_source_type: Some(source_type.into()),
             resource_group_name: Some(crate::job_ctx::job_resource_group_name(
                 job_key,
                 active
@@ -3236,13 +3237,13 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
                     materialized_view::cleanup_mview_out_of_place_cutover_after_commit(&active.job, &session, start_ts);
                 }
                 ActionType::ACTION_ALTER_TABLE_AFFINITY => {
-                    alter_table::cleanup_alter_table_affinity_groups_after_commit(&mut active.job);
+                    alter_table::cleanup_alter_table_affinity_groups_after_commit(&session.keyspace, &mut active.job);
                 }
                 _ => {}
             }
             // Go master 6cc48a0c639: retired groups wait for delete-range GC,
             // unless a serving TiDB cannot GC them.
-            crate::ddl_affinity::cleanup_retired_affinity_groups_for_mixed_cluster(&active.job);
+            crate::ddl_affinity::cleanup_retired_affinity_groups_for_mixed_cluster(&session.keyspace, &active.job);
         }
         // Go `finishDDLJob`'s `finishRecoverTable` / `finishRecoverSchema` /
         // `finishFlashbackCluster`.
@@ -4409,7 +4410,7 @@ fn plan_persisted_create_tables_job_step(
         },
     )?;
     // Go `asyncNotifyEvent` per table, the table's position its sub-job id.
-    let mut mutations = Vec::new();
+    let mutations = Vec::new();
     if !tidb_metadef::is_mem_or_sys_db(&schema.go_to_lower()) {
         let events: Vec<_> = table_infos
             .iter()
@@ -4521,7 +4522,7 @@ fn plan_persisted_drop_schema_job_step(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let ddl_job_id = active.job.id;
-    let mut mutations = Vec::new();
+    let mutations = Vec::new();
 
     let Some(database) = job_schema(txn, active.job.schema_id)?
         .map(|database| database.read().clone())
@@ -4711,7 +4712,7 @@ fn plan_persisted_drop_table_job_step(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let ddl_job_id = active.job.id;
-    let mut mutations = Vec::new();
+    let mutations = Vec::new();
 
     let mut table = checked_job_table(txn, active, false)?.read().clone_like_go();
     let database = job_schema(txn, active.job.schema_id)?
@@ -6342,7 +6343,7 @@ fn apply_create_table(
     // A cancelled job's `deleteAffinityGroupsOfCancelledJob` deletes the
     // groups, including groups PD created before it failed.
     if info.affinity.is_some() && step_pd_write("AFFINITY")? {
-        crate::ddl_affinity::create_table_affinity_groups_in_pd(info, &[])
+        crate::ddl_affinity::create_table_affinity_groups_in_pd(txn.keyspace(), info, &[])
             .map_err(|error| cancel_ddl_job(active, pd_step_error(Some(CREATE_TABLE_AFFINITY_ERROR), error)))?;
     }
     // Go: "Updating auto id meta kv is done in a separate txn"; here it is
@@ -6634,7 +6635,7 @@ fn create_foreign_key(
         ));
     }
     let ref_schema = match definition.reference.table.as_deref() {
-        Some([ref_schema, _]) => ref_schema.clone(),
+        Some([ref_schema, _]) => ref_schema.to_string(),
         _ => schema.to_owned(),
     };
     let fk = tidb_ddl_build::foreign_key::build_fk_info(

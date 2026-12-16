@@ -19,14 +19,15 @@ use tidb_ast::{
     PlacementOption, SequenceOption,
 };
 use tidb_lexer::TokenKind;
+use tidb_lexer::kw;
 
 use crate::{PResult, Parser};
 
 impl<'sql> Parser<'sql> {
     /// Parses `CREATE SEQUENCE [IF NOT EXISTS] name [options...]`.
     pub(crate) fn parse_create_sequence(&mut self) -> PResult<CreateSequenceStmt> {
-        self.expect_kw("CREATE")?;
-        self.expect_kw("SEQUENCE")?;
+        self.expect_kw(kw::CREATE)?;
+        self.expect_kw(kw::SEQUENCE)?;
         let if_not_exists = self.parse_if_not_exists()?;
         let name = self.parse_table_name()?;
         let mut options = Vec::new();
@@ -50,8 +51,8 @@ impl<'sql> Parser<'sql> {
 
     /// Parses `ALTER SEQUENCE [IF EXISTS] name option [option ...]`.
     pub(crate) fn parse_alter_sequence(&mut self) -> PResult<AlterSequenceStmt> {
-        self.expect_kw("ALTER")?;
-        self.expect_kw("SEQUENCE")?;
+        self.expect_kw(kw::ALTER)?;
+        self.expect_kw(kw::SEQUENCE)?;
         let if_exists = self.parse_if_exists()?;
         let name = self.parse_table_name()?;
         let mut options = Vec::new();
@@ -70,8 +71,8 @@ impl<'sql> Parser<'sql> {
 
     /// Parses `DROP SEQUENCE [IF EXISTS] name [, name2 ...]`.
     pub(crate) fn parse_drop_sequence(&mut self) -> PResult<DropSequenceStmt> {
-        self.expect_kw("DROP")?;
-        self.expect_kw("SEQUENCE")?;
+        self.expect_kw(kw::DROP)?;
+        self.expect_kw(kw::SEQUENCE)?;
         let if_exists = self.parse_if_exists()?;
         let mut names = Vec::new();
         loop {
@@ -88,15 +89,15 @@ impl<'sql> Parser<'sql> {
     /// `parseAlterInstanceStmt`: `ALTER INSTANCE RELOAD TLS` plus its
     /// optional rollback qualifier.
     pub(crate) fn parse_alter_instance(&mut self) -> PResult<AlterInstanceStmt> {
-        self.expect_kw("ALTER")?;
-        self.expect_kw("INSTANCE")?;
+        self.expect_kw(kw::ALTER)?;
+        self.expect_kw(kw::INSTANCE)?;
         self.expect_token_literal("RELOAD")?;
         self.expect_token_literal("TLS")?;
-        let no_rollback_on_error = if self.is_kw("NO") {
+        let no_rollback_on_error = if self.is_kw(kw::NO) {
             self.advance();
-            self.expect_kw("ROLLBACK")?;
-            self.expect_kw("ON")?;
-            self.expect_kw("ERROR")?;
+            self.expect_kw(kw::ROLLBACK)?;
+            self.expect_kw(kw::ON)?;
+            self.expect_kw(kw::ERROR)?;
             true
         } else {
             false
@@ -108,17 +109,17 @@ impl<'sql> Parser<'sql> {
 
     /// Parses `ALTER RANGE name placement_option`.
     pub(crate) fn parse_alter_range(&mut self) -> PResult<AlterRangeStmt> {
-        self.expect_kw("ALTER")?;
-        self.expect_kw("RANGE")?;
+        self.expect_kw(kw::ALTER)?;
+        self.expect_kw(kw::RANGE)?;
         let range_name = self.parse_non_string_ident_like_name()?;
 
-        let placement = if self.is_kw("PLACEMENT") {
+        let placement = if self.is_kw(kw::PLACEMENT) {
             self.advance();
-            self.expect_kw("POLICY")?;
+            self.expect_kw(kw::POLICY)?;
             if self.is_op("=") {
                 self.advance();
             }
-            let policy = if self.is_kw("DEFAULT") {
+            let policy = if self.is_kw(kw::DEFAULT) {
                 self.advance();
                 "default".to_owned()
             } else {
@@ -138,66 +139,66 @@ impl<'sql> Parser<'sql> {
     /// Parses one ordinary sequence option, or leaves the token cursor
     /// untouched when the next token belongs to another production.
     fn parse_sequence_option(&mut self) -> PResult<Option<SequenceOption>> {
-        let option = if self.is_kw("INCREMENT") {
+        let option = if self.is_kw(kw::INCREMENT) {
             self.advance();
-            if self.is_kw("BY") || self.is_op("=") {
+            if self.is_kw(kw::BY) || self.is_op("=") {
                 self.advance();
             }
             SequenceOption::IncrementBy(self.parse_sequence_integer()?)
-        } else if self.is_kw("START") {
+        } else if self.is_kw(kw::START) {
             self.advance();
-            if self.is_kw("WITH") || self.is_op("=") {
+            if self.is_kw(kw::WITH) || self.is_op("=") {
                 self.advance();
             }
             SequenceOption::StartWith(self.parse_sequence_integer()?)
-        } else if self.is_kw("MINVALUE") {
+        } else if self.is_kw(kw::MINVALUE) {
             self.advance();
             if self.is_op("=") {
                 self.advance();
             }
             SequenceOption::MinValue(self.parse_sequence_integer()?)
-        } else if self.is_kw("NOMINVALUE") {
+        } else if self.is_kw(kw::NOMINVALUE) {
             self.advance();
             SequenceOption::NoMinValue
-        } else if self.is_kw("NO") {
+        } else if self.is_kw(kw::NO) {
             self.advance();
-            if self.is_kw("MINVALUE") {
+            if self.is_kw(kw::MINVALUE) {
                 self.advance();
                 SequenceOption::NoMinValue
-            } else if self.is_kw("MAXVALUE") {
+            } else if self.is_kw(kw::MAXVALUE) {
                 self.advance();
                 SequenceOption::NoMaxValue
-            } else if self.is_kw("CACHE") {
+            } else if self.is_kw(kw::CACHE) {
                 self.advance();
                 SequenceOption::NoCache
-            } else if self.is_kw("CYCLE") {
+            } else if self.is_kw(kw::CYCLE) {
                 self.advance();
                 SequenceOption::NoCycle
             } else {
                 return Err(self.err_here("expected MINVALUE, MAXVALUE, CACHE, or CYCLE after NO"));
             }
-        } else if self.is_kw("MAXVALUE") {
+        } else if self.is_kw(kw::MAXVALUE) {
             self.advance();
             if self.is_op("=") {
                 self.advance();
             }
             SequenceOption::MaxValue(self.parse_sequence_integer()?)
-        } else if self.is_kw("NOMAXVALUE") {
+        } else if self.is_kw(kw::NOMAXVALUE) {
             self.advance();
             SequenceOption::NoMaxValue
-        } else if self.is_kw("CACHE") {
+        } else if self.is_kw(kw::CACHE) {
             self.advance();
             if self.is_op("=") {
                 self.advance();
             }
             SequenceOption::Cache(self.parse_sequence_integer()?)
-        } else if self.is_kw("NOCACHE") {
+        } else if self.is_kw(kw::NOCACHE) {
             self.advance();
             SequenceOption::NoCache
-        } else if self.is_kw("CYCLE") {
+        } else if self.is_kw(kw::CYCLE) {
             self.advance();
             SequenceOption::Cycle
-        } else if self.is_kw("NOCYCLE") {
+        } else if self.is_kw(kw::NOCYCLE) {
             self.advance();
             SequenceOption::NoCycle
         } else {
@@ -212,11 +213,11 @@ impl<'sql> Parser<'sql> {
         if let Some(option) = self.parse_sequence_option()? {
             return Ok(Some(option));
         }
-        if !self.is_kw("RESTART") {
+        if !self.is_kw(kw::RESTART) {
             return Ok(None);
         }
         self.advance();
-        if self.is_kw("WITH") || self.is_op("=") {
+        if self.is_kw(kw::WITH) || self.is_op("=") {
             self.advance();
             Ok(Some(SequenceOption::RestartWith(
                 self.parse_sequence_integer()?,

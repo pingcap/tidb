@@ -130,7 +130,6 @@ use tidb_expr::column::{Column, CorrelatedColumn};
 use tidb_expr::constant::Constant;
 use tidb_expr::expr_util::builder::{FunctionBuilder, RealFunctionBuilder};
 use tidb_expr::expr_util::extract::set_expr_column_in_operand;
-use tidb_expr::expr_util::normal_form::into_cnf_items;
 #[cfg(test)]
 use tidb_expr::expr_util::normal_form::split_cnf_items;
 use tidb_expr::expr_util::predicates::{get_func_arg, get_row_len};
@@ -345,9 +344,9 @@ pub struct ExprRewriterPlanCtx {
     pub cur_clause: ClauseCode,
     /// Go `PlanBuilder.outerSchemas`, outermost first, which is what makes a
     /// column reference correlated.
-    pub outer_schemas: Vec<Schema>,
+    pub outer_schemas: Vec<std::sync::Arc<Schema>>,
     /// Go `PlanBuilder.outerNames`, index-parallel to `outer_schemas`.
-    pub outer_names: Vec<Vec<FieldName>>,
+    pub outer_names: Vec<std::sync::Arc<Vec<FieldName>>>,
     /// Go `PlanBuilder.inUpdateStmt || b.inDeleteStmt`, read only by
     /// [`should_remap_redundant_base_column`].
     pub in_dml_stmt: bool,
@@ -2099,7 +2098,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         let idx = find_field_name(&self.names, v).map_err(|_| {
             RewriteError::Mysql(tidb_terror::MysqlError::from_terror(
                 &tidb_plannererrors::ERR_AMBIGUOUS.gen_with_stack_by_args(&[
-                    v.column.original.clone().into(),
+                    v.column.original.as_str().into(),
                     ClauseCode::FieldList.message().into(),
                 ]),
             ))
@@ -2137,7 +2136,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
             let idx = find_field_name(outer_names, v).map_err(|_| {
                 RewriteError::Mysql(tidb_terror::MysqlError::from_terror(
                     &tidb_plannererrors::ERR_AMBIGUOUS.gen_with_stack_by_args(&[
-                        v.column.original.clone().into(),
+                        v.column.original.as_str().into(),
                         ClauseCode::FieldList.message().into(),
                     ]),
                 ))
@@ -2157,7 +2156,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         if matches!(plan, LogicalPlan::UnionAll(_)) && !v.table.original.is_empty() {
             return Err(RewriteError::Mysql(tidb_terror::MysqlError::from_terror(
                 &tidb_plannererrors::ERR_TABLENAME_NOT_ALLOWED_HERE.gen_with_stack_by_args(&[
-                    v.table.original.clone().into(),
+                    v.table.original.as_str().into(),
                     "SELECT".into(),
                     clause.message().into(),
                 ]),
@@ -2445,7 +2444,7 @@ fn lookup_full_names<'p>(
         Err(_) => Err(RewriteError::Mysql(
             tidb_terror::MysqlError::from_terror(
                 &tidb_plannererrors::ERR_AMBIGUOUS.gen_with_stack_by_args(&[
-                    column.column.original.clone().into(),
+                    column.column.original.as_str().into(),
                     ClauseCode::FieldList.message().into(),
                 ]),
             ),

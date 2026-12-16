@@ -60,7 +60,7 @@ const MATRIX: &str = include_str!("../../testdata/function_class_matrix.txt");
 pub(super) struct MockContext;
 
 impl tidb_exprctx::Columns for MockContext {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
     fn now(&self) -> Option<(i64, u32, i32)> {
@@ -312,7 +312,7 @@ fn the_match_against_modifier_is_set_on_its_own_signature_only() {
 fn a_like_escape_is_as_wide_as_its_digits() {
     struct NoneResolver;
     impl crate::column_resolver::ColumnResolver for NoneResolver {
-        fn resolve(&self, _: &[String]) -> Option<(usize, FieldType, i64)> {
+        fn resolve(&self, _: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
             None
         }
         fn time_zone(&self) -> tidb_datatype::SessionTimeZone {

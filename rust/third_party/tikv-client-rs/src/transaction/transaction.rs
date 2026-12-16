@@ -2102,7 +2102,7 @@ pub struct Transaction<PdC: PdClient = PdRpcClient> {
     /// Shared client-side final-status and resolving-lock observer state.
     lock_resolver_context: ResolveLocksContext,
     is_heartbeat_started: FlagRef,
-    heartbeat_control: Arc<HeartbeatControl>,
+    heartbeat_control: HeartbeatRef,
     committer_initialized: bool,
     /// client-go `ctx.Value(util.SessionID)` of the current call.
     context_session_id: u64,
@@ -2123,7 +2123,10 @@ pub struct Transaction<PdC: PdClient = PdRpcClient> {
     for_update_ts_constraints: BTreeMap<Vec<u8>, u64>,
     /// Cancels background pipelined flush retries when the transaction is
     /// committed, rolled back, or dropped.
-    pipelined_cancellation: crate::async_util::Cancellation,
+    /// The pipelined flush's cancellation, made when the transaction first
+    /// configures a pipelined MemDB; a transaction that is not pipelined
+    /// never needs one.
+    pipelined_cancellation: Option<crate::async_util::Cancellation>,
     pipelined_heartbeat_started: FlagRef,
     pipelined_heartbeat_failed: FlagRef,
     /// The I/O runtime the pipelined helpers run on: the client's.
@@ -2285,7 +2288,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             read_lock_context,
             lock_resolver_context,
             is_heartbeat_started: FlagRef(Arc::clone(&flags), |flags| &flags.heartbeat_started),
-            heartbeat_control: Arc::new(HeartbeatControl::default()),
+            heartbeat_control: HeartbeatRef(Arc::clone(&flags)),
             committer_initialized: pipelined,
             context_session_id: 0,
             pessimistic_lock_count: 0,
@@ -2294,7 +2297,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             aggressive_locking: None,
             aggressive_locking_dirty: false,
             for_update_ts_constraints: BTreeMap::new(),
-            pipelined_cancellation: crate::async_util::Cancellation::default(),
+            pipelined_cancellation: None,
             pipelined_heartbeat_started: FlagRef(Arc::clone(&flags), |flags| &flags.pipelined_heartbeat_started),
             pipelined_heartbeat_failed: FlagRef(flags, |flags| &flags.pipelined_heartbeat_failed),
             io: None,
@@ -2565,7 +2568,10 @@ impl<PdC: PdClient> Transaction<PdC> {
         let ru_details = self.ru_details.clone();
         let lock_resolver_context = self.lock_resolver_context.clone();
         let pipelined_state = self.pipelined_state.clone();
-        let pipelined_cancellation = self.pipelined_cancellation.clone();
+        let pipelined_cancellation = self
+            .pipelined_cancellation
+            .get_or_insert_with(crate::async_util::Cancellation::default)
+            .clone();
         let pipelined_heartbeat_started = self.pipelined_heartbeat_started.clone();
         let pipelined_heartbeat_failed = self.pipelined_heartbeat_failed.clone();
         let start_instant = self.start_instant;
@@ -4711,14 +4717,14 @@ impl<PdC: PdClient> Transaction<PdC> {
         if self.is_pipelined() {
             self.configure_pipelined_memdb();
             if let Err(error) = self.buffer.mem_buffer().flush(true).map_err(Error::from) {
-                self.pipelined_cancellation.cancel();
+                if let Some(cancellation) = &self.pipelined_cancellation { cancellation.cancel(); }
                 return Err(error);
             }
             if let Err(error) = self.buffer.mem_buffer().flush_wait().map_err(Error::from) {
-                self.pipelined_cancellation.cancel();
+                if let Some(cancellation) = &self.pipelined_cancellation { cancellation.cancel(); }
                 return Err(error);
             }
-            self.pipelined_cancellation.cancel();
+            if let Some(cancellation) = &self.pipelined_cancellation { cancellation.cancel(); }
             self.sync_pipelined_state_from_memdb();
             if self.pipelined_state.range_start.is_none()
                 || self.pipelined_state.range_end.is_none()
@@ -5101,7 +5107,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         }
         if self.is_pipelined() {
             self.configure_pipelined_memdb();
-            self.pipelined_cancellation.cancel();
+            if let Some(cancellation) = &self.pipelined_cancellation { cancellation.cancel(); }
             // client-go ignores FlushWait's error before rolling back.
             let _ = self.buffer.mem_buffer().flush_wait();
             self.sync_pipelined_state_from_memdb();
@@ -6703,7 +6709,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     #[allow(clippy::too_many_arguments)]
     fn spawn_auto_heartbeat_task(
         started: FlagRef,
-        heartbeat_control: Arc<HeartbeatControl>,
+        heartbeat_control: HeartbeatRef,
         status: StatusRef,
         start_ts: Timestamp,
         primary_key: Key,
@@ -6737,7 +6743,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             return;
         }
         let generation = heartbeat_control.next_generation();
-        let control_for_task = Arc::clone(&heartbeat_control);
+        let control_for_task = heartbeat_control.clone();
         let status_for_task = status.clone();
         let start_ts_for_log = start_ts.version();
         let join_handle = tokio::spawn(crate::async_util::with_background_rpc_context(
@@ -7041,7 +7047,7 @@ impl<PdC: PdClient> std::fmt::Display for Transaction<PdC> {
 
 impl<PdC: PdClient> Drop for Transaction<PdC> {
     fn drop(&mut self) {
-        self.pipelined_cancellation.cancel();
+        if let Some(cancellation) = &self.pipelined_cancellation { cancellation.cancel(); }
         if std::thread::panicking() {
             self.set_status(TransactionStatus::Dropped);
             return;
@@ -7155,7 +7161,7 @@ fn may_need_auto_heartbeat(write_size: u64, config: &crate::config::Config) -> b
 
 struct PreparedAutoHeartbeat<PdC: PdClient> {
     started: FlagRef,
-    heartbeat_control: Arc<HeartbeatControl>,
+    heartbeat_control: HeartbeatRef,
     status: StatusRef,
     start_ts: Timestamp,
     primary_key: Key,
@@ -11479,14 +11485,14 @@ enum TransactionStatus {
 /// terminal state, mark it dropped and stop transaction-owned background work.
 struct TransactionAttemptGuard {
     status: StatusRef,
-    heartbeat_control: Arc<HeartbeatControl>,
+    heartbeat_control: HeartbeatRef,
     in_progress: TransactionStatus,
 }
 
 impl TransactionAttemptGuard {
     fn new(
         status: StatusRef,
-        heartbeat_control: Arc<HeartbeatControl>,
+        heartbeat_control: HeartbeatRef,
         in_progress: TransactionStatus,
     ) -> Self {
         Self {
@@ -19899,7 +19905,7 @@ mod tests {
         assert!(error
             .to_string()
             .contains("shared lock is not supported in pipelined transaction"));
-        pipelined.pipelined_cancellation.cancel();
+        if let Some(cancellation) = &pipelined.pipelined_cancellation { cancellation.cancel(); }
 
         pessimistic.start_aggressive_locking();
         let error = pessimistic
@@ -22168,7 +22174,7 @@ mod tests {
         let flush_min_commit_ts = flush_min_commit_ts.lock().unwrap().clone();
         assert_eq!(flush_min_commit_ts[0], (1, 2));
         assert_eq!(flush_min_commit_ts[1], (2, 2));
-        transaction.pipelined_cancellation.cancel();
+        if let Some(cancellation) = &transaction.pipelined_cancellation { cancellation.cancel(); }
         assert!(heartbeat
             .4
             .expect("TTL manager must carry its own lifetime")
@@ -22241,7 +22247,7 @@ mod tests {
             "ttl manager is closed"
         );
         assert_eq!(flushes.load(Ordering::SeqCst), 1);
-        transaction.pipelined_cancellation.cancel();
+        if let Some(cancellation) = &transaction.pipelined_cancellation { cancellation.cancel(); }
     }
 
     #[cfg(not(feature = "nextgen"))]
@@ -22307,7 +22313,7 @@ mod tests {
             "ttl manager is closed"
         );
         assert_eq!(flushes.load(Ordering::SeqCst), 1);
-        transaction.pipelined_cancellation.cancel();
+        if let Some(cancellation) = &transaction.pipelined_cancellation { cancellation.cancel(); }
     }
 
     #[tokio::test]
@@ -25599,7 +25605,7 @@ mod ownership_regressions {
 }
 
 
-/// A transaction's status and heartbeat flags, shared with its committer
+/// A transaction's status, heartbeat flags and heartbeat control, shared with its committer
 /// and background heartbeats in one allocation.
 #[derive(Default)]
 struct TxnFlags {
@@ -25607,6 +25613,20 @@ struct TxnFlags {
     heartbeat_started: atomic::AtomicBool,
     pipelined_heartbeat_started: atomic::AtomicBool,
     pipelined_heartbeat_failed: atomic::AtomicBool,
+    heartbeat_control: HeartbeatControl,
+}
+
+/// A handle on [`TxnFlags::heartbeat_control`], which the transaction's
+/// heartbeat task and attempt guards share.
+#[derive(Clone)]
+struct HeartbeatRef(Arc<TxnFlags>);
+
+impl std::ops::Deref for HeartbeatRef {
+    type Target = HeartbeatControl;
+
+    fn deref(&self) -> &HeartbeatControl {
+        &self.0.heartbeat_control
+    }
 }
 
 /// A handle on [`TxnFlags::status`].

@@ -1941,7 +1941,7 @@ fn plan_write_reorganization(
         stuck = stuck_until_sig_file(&val);
     });
     stuck?;
-    let mut write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+    let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
     // Go `asyncNotifyEvent(NewAddIndexEvent(...))`, skipped for the memory
     // and system databases.
     if !tidb_metadef::is_mem_or_sys_db(&active.job.schema_name.to_string().go_to_lower()) {

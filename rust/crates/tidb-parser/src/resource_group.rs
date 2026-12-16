@@ -21,22 +21,23 @@ use tidb_ast::{
     RunawayWatchType,
 };
 use tidb_lexer::TokenKind;
+use tidb_lexer::kw;
 
 use crate::{PResult, Parser};
 
 impl<'sql> Parser<'sql> {
     pub(crate) fn is_resource_group_source_statement(&self) -> bool {
-        (self.is_kw("CREATE") || self.is_kw("ALTER") || self.is_kw("DROP"))
-            && self.is_kw_at(1, "RESOURCE")
-            && self.is_kw_at(2, "GROUP")
+        (self.is_kw(kw::CREATE) || self.is_kw(kw::ALTER) || self.is_kw(kw::DROP))
+            && self.is_kw_at(1, kw::RESOURCE)
+            && self.is_kw_at(2, kw::GROUP)
     }
 
     pub(crate) fn parse_resource_group_source_statement(&mut self) -> PResult<DdlStmt> {
-        if self.is_kw("CREATE") {
+        if self.is_kw(kw::CREATE) {
             Ok(DdlStmt::CreateResourceGroup(Box::new(
                 self.parse_create_resource_group()?,
             )))
-        } else if self.is_kw("ALTER") {
+        } else if self.is_kw(kw::ALTER) {
             Ok(DdlStmt::AlterResourceGroup(Box::new(
                 self.parse_alter_resource_group()?,
             )))
@@ -48,9 +49,9 @@ impl<'sql> Parser<'sql> {
     }
 
     fn parse_create_resource_group(&mut self) -> PResult<CreateResourceGroupStmt> {
-        self.expect_kw("CREATE")?;
-        self.expect_kw("RESOURCE")?;
-        self.expect_kw("GROUP")?;
+        self.expect_kw(kw::CREATE)?;
+        self.expect_kw(kw::RESOURCE)?;
+        self.expect_kw(kw::GROUP)?;
         let if_not_exists = self.parse_if_not_exists()?;
         let name = self.parse_resource_group_token_name();
         let options = self.parse_resource_group_options()?;
@@ -62,9 +63,9 @@ impl<'sql> Parser<'sql> {
     }
 
     fn parse_alter_resource_group(&mut self) -> PResult<AlterResourceGroupStmt> {
-        self.expect_kw("ALTER")?;
-        self.expect_kw("RESOURCE")?;
-        self.expect_kw("GROUP")?;
+        self.expect_kw(kw::ALTER)?;
+        self.expect_kw(kw::RESOURCE)?;
+        self.expect_kw(kw::GROUP)?;
         let if_exists = self.parse_if_exists()?;
         let name = self.parse_resource_group_token_name();
         let options = self.parse_resource_group_options()?;
@@ -76,9 +77,9 @@ impl<'sql> Parser<'sql> {
     }
 
     fn parse_drop_resource_group(&mut self) -> PResult<DropResourceGroupStmt> {
-        self.expect_kw("DROP")?;
-        self.expect_kw("RESOURCE")?;
-        self.expect_kw("GROUP")?;
+        self.expect_kw(kw::DROP)?;
+        self.expect_kw(kw::RESOURCE)?;
+        self.expect_kw(kw::GROUP)?;
         let if_exists = self.parse_if_exists()?;
         Ok(DropResourceGroupStmt {
             if_exists,
@@ -117,10 +118,10 @@ impl<'sql> Parser<'sql> {
     }
 
     fn parse_resource_group_option(&mut self) -> PResult<Option<ResourceGroupOption>> {
-        if self.is_kw("RU_PER_SEC") {
+        if self.is_kw(kw::RU_PER_SEC) {
             self.advance();
             self.accept_eq();
-            let rate = if self.is_kw("UNLIMITED") {
+            let rate = if self.is_kw(kw::UNLIMITED) {
                 self.advance();
                 ResourceGroupRate::Unlimited
             } else if self.peek().kind == TokenKind::IntLit {
@@ -136,33 +137,33 @@ impl<'sql> Parser<'sql> {
                 ResourceGroupRate::Limited(0)
             };
             Ok(Some(ResourceGroupOption::RuPerSec(rate)))
-        } else if self.is_kw("PRIORITY") {
+        } else if self.is_kw(kw::PRIORITY) {
             self.advance();
             self.accept_eq();
-            let priority = if self.is_kw("LOW") {
+            let priority = if self.is_kw(kw::LOW) {
                 self.advance();
                 ResourceGroupPriority::Low
-            } else if self.is_kw("MEDIUM") {
+            } else if self.is_kw(kw::MEDIUM) {
                 self.advance();
                 ResourceGroupPriority::Medium
-            } else if self.is_kw("HIGH") {
+            } else if self.is_kw(kw::HIGH) {
                 self.advance();
                 ResourceGroupPriority::High
             } else {
                 return Err(self.err_here("expected LOW, MEDIUM, or HIGH resource group priority"));
             };
             Ok(Some(ResourceGroupOption::Priority(priority)))
-        } else if self.is_kw("BURSTABLE") {
+        } else if self.is_kw(kw::BURSTABLE) {
             self.advance();
             let policy = if self.is_op("=") {
                 self.advance();
-                if self.is_kw("UNLIMITED") {
+                if self.is_kw(kw::UNLIMITED) {
                     self.advance();
                     ResourceGroupBurstable::Unlimited
-                } else if self.is_kw("MODERATED") {
+                } else if self.is_kw(kw::MODERATED) {
                     self.advance();
                     ResourceGroupBurstable::Moderated
-                } else if self.is_kw("OFF") {
+                } else if self.is_kw(kw::OFF) {
                     self.advance();
                     ResourceGroupBurstable::Off
                 } else {
@@ -174,10 +175,10 @@ impl<'sql> Parser<'sql> {
                 ResourceGroupBurstable::Moderated
             };
             Ok(Some(ResourceGroupOption::Burstable(policy)))
-        } else if self.is_kw("QUERY_LIMIT") {
+        } else if self.is_kw(kw::QUERY_LIMIT) {
             self.advance();
             self.accept_eq();
-            if self.is_kw("NULL") {
+            if self.is_kw(kw::NULL) {
                 self.advance();
                 return Ok(Some(ResourceGroupOption::QueryLimit(Vec::new())));
             }
@@ -208,10 +209,10 @@ impl<'sql> Parser<'sql> {
                 }
             }
             Ok(Some(ResourceGroupOption::QueryLimit(options)))
-        } else if self.is_kw("BACKGROUND") {
+        } else if self.is_kw(kw::BACKGROUND) {
             self.advance();
             self.accept_eq();
-            if self.is_kw("NULL") {
+            if self.is_kw(kw::NULL) {
                 self.advance();
                 return Ok(Some(ResourceGroupOption::Background(Vec::new())));
             }
@@ -225,7 +226,7 @@ impl<'sql> Parser<'sql> {
                 if self.is_op(",") {
                     self.advance();
                 }
-                if self.is_kw("TASK_TYPES") {
+                if self.is_kw(kw::TASK_TYPES) {
                     self.advance();
                     self.accept_eq();
                     let tasks = if self.peek().kind == TokenKind::Str {
@@ -239,7 +240,7 @@ impl<'sql> Parser<'sql> {
                         return Err(self.err_here("duplicated background option"));
                     }
                     options.push(option);
-                } else if self.is_kw("UTILIZATION_LIMIT") {
+                } else if self.is_kw(kw::UTILIZATION_LIMIT) {
                     self.advance();
                     self.accept_eq();
                     if self.peek().kind != TokenKind::IntLit {
@@ -274,7 +275,7 @@ impl<'sql> Parser<'sql> {
     }
 
     fn parse_runaway_option(&mut self) -> PResult<Option<ResourceGroupRunawayOption>> {
-        if self.is_kw("EXEC_ELAPSED") {
+        if self.is_kw(kw::EXEC_ELAPSED) {
             self.advance();
             self.accept_eq();
             let value = if self.peek().kind == TokenKind::Str {
@@ -286,31 +287,31 @@ impl<'sql> Parser<'sql> {
             Ok(Some(ResourceGroupRunawayOption::Rule(
                 ResourceGroupRunawayRule::ExecElapsed(value),
             )))
-        } else if self.is_kw("PROCESSED_KEYS") {
+        } else if self.is_kw(kw::PROCESSED_KEYS) {
             self.advance();
             self.accept_eq();
             Ok(Some(ResourceGroupRunawayOption::Rule(
                 ResourceGroupRunawayRule::ProcessedKeys(self.parse_optional_int64_literal()),
             )))
-        } else if self.is_kw("RU") {
+        } else if self.is_kw(kw::RU) {
             self.advance();
             self.accept_eq();
             Ok(Some(ResourceGroupRunawayOption::Rule(
                 ResourceGroupRunawayRule::RequestUnit(self.parse_optional_int64_literal()),
             )))
-        } else if self.is_kw("ACTION") {
+        } else if self.is_kw(kw::ACTION) {
             self.advance();
             self.accept_eq();
-            let action = if self.is_kw("COOLDOWN") {
+            let action = if self.is_kw(kw::COOLDOWN) {
                 self.advance();
                 ResourceGroupRunawayAction::Cooldown
-            } else if self.is_kw("KILL") {
+            } else if self.is_kw(kw::KILL) {
                 self.advance();
                 ResourceGroupRunawayAction::Kill
-            } else if self.is_kw("DRYRUN") {
+            } else if self.is_kw(kw::DRYRUN) {
                 self.advance();
                 ResourceGroupRunawayAction::DryRun
-            } else if self.is_kw("SWITCH_GROUP") {
+            } else if self.is_kw(kw::SWITCH_GROUP) {
                 self.advance();
                 self.expect_op("(")?;
                 let name = self.parse_resource_group_token_name();
@@ -320,13 +321,13 @@ impl<'sql> Parser<'sql> {
                 return Err(self.err_here("expected resource group runaway action"));
             };
             Ok(Some(ResourceGroupRunawayOption::Action(action)))
-        } else if self.is_kw("WATCH") {
+        } else if self.is_kw(kw::WATCH) {
             self.advance();
             self.accept_eq();
-            let watch_type = if self.is_kw("SIMILAR") {
+            let watch_type = if self.is_kw(kw::SIMILAR) {
                 self.advance();
                 RunawayWatchType::Similar
-            } else if self.is_kw("EXACT") {
+            } else if self.is_kw(kw::EXACT) {
                 self.advance();
                 RunawayWatchType::Exact
             } else if self.token_literal_is_at(0, "PLAN") {
@@ -335,10 +336,10 @@ impl<'sql> Parser<'sql> {
             } else {
                 return Err(self.err_here("expected SIMILAR, EXACT, or PLAN after WATCH"));
             };
-            let duration = if self.is_kw("DURATION") {
+            let duration = if self.is_kw(kw::DURATION) {
                 self.advance();
                 self.accept_eq();
-                if self.is_kw("UNLIMITED") {
+                if self.is_kw(kw::UNLIMITED) {
                     self.advance();
                     None
                 } else if self.peek().kind == TokenKind::Str {

@@ -93,7 +93,7 @@ fn find_field_name_in(
                 }
                 continue;
             }
-            return Err(NonUniqueFieldName::new(column.display_name()));
+            return Err(NonUniqueFieldName::new(column.display_name().to_string()));
         }
         index = Some(candidate_index);
     }
@@ -112,7 +112,7 @@ pub struct FieldNameIndex {
     address: usize,
     len: usize,
     /// Go `first`: each lower-case column name's first position.
-    first: HashMap<String, usize>,
+    first: HashMap<tidb_ast::Name, usize>,
     /// Go `next`: the next position after `i` with the same column name.
     next: Vec<Option<usize>>,
 }
@@ -122,7 +122,7 @@ impl FieldNameIndex {
     /// unchanged; [`Self::covers`] checks that it still applies.
     #[must_use]
     pub fn new(names: &[FieldName]) -> Self {
-        let mut first: HashMap<String, usize> = HashMap::with_capacity(names.len());
+        let mut first: HashMap<tidb_ast::Name, usize> = HashMap::with_capacity(names.len());
         let mut next = vec![None; names.len()];
         // Walk backwards so that first ends up holding the lowest position of
         // each name and next links the positions in ascending order.

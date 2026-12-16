@@ -15,13 +15,14 @@
 //! Go-shaped ALTER TABLE TTL option and REMOVE TTL grammar.
 
 use tidb_ast::{AlterTableAction, AlterTableRemoveTtl};
+use tidb_lexer::kw;
 
 use crate::{PResult, Parser};
 
 /// Parses only the alter-only `REMOVE TTL` branch. Ordinary TTL options use
 /// the same table-option loop as CREATE TABLE and every adjacent ALTER option.
 pub(crate) fn parse(parser: &mut Parser) -> PResult<Option<AlterTableAction>> {
-    if !(parser.is_kw("REMOVE") && parser.is_kw_at(1, "TTL")) {
+    if !(parser.is_kw(kw::REMOVE) && parser.is_kw_at(1, kw::TTL)) {
         return Ok(None);
     }
     parser.bump();

@@ -124,12 +124,6 @@ impl Session {
         )
     }
 
-    /// Whether `@@last_plan_from_binding` should report a hit, which is the
-    /// PRECEDING statement's outcome (Go `PrevFoundInBinding`).
-    pub(crate) fn last_plan_from_binding(&self) -> bool {
-        self.vars.prev_found_in_binding
-    }
-
     /// Go `checkBindingValidation`'s effect: the hinted statement must plan
     /// against the current catalog. Go reaches it through `EXPLAIN
     /// FORMAT='hint'`; this runs the same planner entry `EXPLAIN` runs.

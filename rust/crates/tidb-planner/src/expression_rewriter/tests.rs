@@ -782,8 +782,8 @@ fn a_name_the_inner_block_resolves_is_a_plain_column() {
     let mut er = f.rewriter(RewriterSessionFlags::default());
     er.schema = Some(Schema::new(vec![col(2)]));
     er.names = vec![name("s", "b")];
-    er.plan_ctx.outer_schemas = vec![Schema::new(vec![col(1)])];
-    er.plan_ctx.outer_names = vec![vec![name("t", "a")]];
+    er.plan_ctx.outer_schemas = vec![std::sync::Arc::new(Schema::new(vec![col(1)]))];
+    er.plan_ctx.outer_names = vec![std::sync::Arc::new(vec![name("t", "a")])];
     er.to_column(&f.inner(), &qualified("s", "b"))
         .expect("resolve");
     let Expression::Column(column) = &er.ctx_stack[0] else {
@@ -798,8 +798,8 @@ fn a_name_only_an_outer_block_resolves_becomes_a_correlated_column() {
     let mut er = f.rewriter(RewriterSessionFlags::default());
     er.schema = Some(Schema::new(vec![col(2)]));
     er.names = vec![name("s", "b")];
-    er.plan_ctx.outer_schemas = vec![Schema::new(vec![col(1)])];
-    er.plan_ctx.outer_names = vec![vec![name("t", "a")]];
+    er.plan_ctx.outer_schemas = vec![std::sync::Arc::new(Schema::new(vec![col(1)]))];
+    er.plan_ctx.outer_names = vec![std::sync::Arc::new(vec![name("t", "a")])];
     er.to_column(&f.inner(), &qualified("t", "a"))
         .expect("resolve");
     let Expression::CorrelatedColumn(cor) = &er.ctx_stack[0] else {
@@ -816,8 +816,8 @@ fn the_innermost_enclosing_block_wins() {
     er.names = vec![name("u", "z")];
     // Two enclosing blocks both name `t.a`; Go walks outerSchemas backwards,
     // so the innermost one (last) resolves it.
-    er.plan_ctx.outer_schemas = vec![Schema::new(vec![col(1)]), Schema::new(vec![col(5)])];
-    er.plan_ctx.outer_names = vec![vec![name("t", "a")], vec![name("t", "a")]];
+    er.plan_ctx.outer_schemas = vec![std::sync::Arc::new(Schema::new(vec![col(1)])), std::sync::Arc::new(Schema::new(vec![col(5)]))];
+    er.plan_ctx.outer_names = vec![std::sync::Arc::new(vec![name("t", "a")]), std::sync::Arc::new(vec![name("t", "a")])];
     er.to_column(&f.inner(), &qualified("t", "a"))
         .expect("resolve");
     let Expression::CorrelatedColumn(cor) = &er.ctx_stack[0] else {

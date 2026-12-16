@@ -671,7 +671,7 @@ impl ClusterAutoIdStore {
             // Go `autoid`'s `kv.WithInternalSourceType(ctx, kv.InternalTxnMeta)`.
             transaction.set_request_source(&tidb_kv::RequestSource {
                 internal: true,
-                source_type: tidb_kv::INTERNAL_TXN_META.to_owned(),
+                source_type: std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_TXN_META),
                 explicit_source_type: String::new(),
             });
             if let Some(stats) = stats {

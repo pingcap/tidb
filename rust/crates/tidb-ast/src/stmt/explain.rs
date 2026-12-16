@@ -22,7 +22,7 @@ use crate::Stmt;
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatsLockTable {
     /// Target table's dotted name path.
-    pub name: Vec<String>,
+    pub name: crate::NamePath,
     /// Optional partition names attached to this target.
     pub partitions: Vec<String>,
 }

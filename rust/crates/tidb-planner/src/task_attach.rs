@@ -616,7 +616,7 @@ fn sink_into_index_look_up(
                         limit.base.base.query_block_offset(),
                     );
                     base.base.set_stats(limit_stats);
-                    base.base.set_schema(limit.base.base.schema().cloned());
+                    base.base.set_schema_shared(limit.base.base.schema_shared().cloned());
                     let exprs = limit.base.base.schema().map_or_else(Vec::new, |schema| {
                         schema
                             .columns
@@ -736,7 +736,7 @@ fn attach_limit_to_index_merge(
                 .stats_info()
                 .map(|stats| stats.derive_limit_stats(count as f64)),
         );
-        base.base.set_schema(child.schema().cloned());
+        base.base.set_schema_shared(child.schema_shared().cloned());
         base.set_children(vec![child]);
         PhysicalPlan::Limit(tidb_planner_core_operator_physicalop::PhysicalLimit {
             base,
@@ -802,7 +802,7 @@ fn attach_advisory_topn_to_index_merge(
                     .stats_info()
                     .map(|stats| stats.derive_limit_stats(count as f64)),
             );
-            base.base.set_schema(child.schema().cloned());
+            base.base.set_schema_shared(child.schema_shared().cloned());
             base.set_children(vec![child]);
             partials.push(PhysicalPlan::Limit(tidb_planner_core_operator_physicalop::PhysicalLimit {
                 base,
@@ -851,7 +851,7 @@ fn merge_partial_topn(
             .stats_info()
             .map(|stats| stats.derive_limit_stats(count as f64)),
     );
-    pushed.base.base.set_schema(child.schema().cloned());
+    pushed.base.base.set_schema_shared(child.schema_shared().cloned());
     pushed.base.set_children(vec![child]);
     pushed.offset = 0;
     pushed.count = count;
@@ -955,7 +955,7 @@ fn push_limit_down_to_tidb_cop(
             .as_ref()
             .map(|profile| profile.derive_limit_stats(new_count as f64)),
     );
-    base.base.set_schema(table_plan.schema().cloned());
+    base.base.set_schema_shared(table_plan.schema_shared().cloned());
     // The limit's child is the (cloned) table plan: scale its top node's
     // statistics to the pushed row count, then the scan's back up by the
     // selection's selectivity.
@@ -1549,7 +1549,7 @@ pub(crate) fn attach2_task_in(
                         selection.base.base.query_block_offset(),
                     );
                     base.base.set_stats(selection.base.base.stats_info().cloned());
-                    base.base.set_schema(selection.base.base.schema().cloned());
+                    base.base.set_schema_shared(selection.base.base.schema_shared().cloned());
                     tidb_planner_core_operator_physicalop::PhysicalSelection {
                         base,
                         conditions: conds,
@@ -2029,7 +2029,7 @@ pub(crate) fn attach2_task_in(
                             plan.query_block_offset(),
                         );
                         base.base.set_stats(stats);
-                        base.base.set_schema(child.schema().cloned());
+                        base.base.set_schema_shared(child.schema_shared().cloned());
                         base.set_children(vec![*child]);
                         cop.index_plan = Some(Box::new(PhysicalPlan::Limit(
                             tidb_planner_core_operator_physicalop::PhysicalLimit {
@@ -3689,7 +3689,7 @@ mod attach_tests {
                 physical_table_id: 1,
                 table_as_name: None,
                 dynamic_partition_access: None,
-                tbl_cols: Vec::new(),
+                tbl_cols: std::sync::Arc::new(Vec::new()),
                 store_type: tidb_kv::store_type::StoreType::TiKv,
                 keep_order: false,
                 desc: false,
@@ -4058,7 +4058,7 @@ mod task_tests {
             physical_table_id: 1,
             table_as_name: None,
             dynamic_partition_access: None,
-            tbl_cols: Vec::new(),
+            tbl_cols: std::sync::Arc::new(Vec::new()),
             store_type: tidb_kv::store_type::StoreType::TiKv,
             keep_order: false,
             desc: false,
@@ -4294,7 +4294,7 @@ mod task_tests {
         let mut table_scan = scan_with_schema(&allocator, "TableScan", table_schema, 500.0);
         let mut selection_base =
             tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(&allocator, "Selection", 10);
-        selection_base.base.set_schema(table_scan.schema().cloned());
+        selection_base.base.set_schema_shared(table_scan.schema_shared().cloned());
         selection_base
             .base
             .set_stats(Some(StatsInfo::new(200.0, [])));
@@ -4324,7 +4324,7 @@ mod task_tests {
 
         let index_scan = scan_with_schema(&allocator, "IndexScan", index_schema, 1_000.0);
         let mut limit_base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(&allocator, "Limit", 10);
-        limit_base.base.set_schema(index_scan.schema().cloned());
+        limit_base.base.set_schema_shared(index_scan.schema_shared().cloned());
         limit_base.base.set_stats(Some(StatsInfo::new(1_000.0, [])));
         limit_base.set_children(vec![index_scan]);
         let limit = PhysicalPlan::Limit(tidb_planner_core_operator_physicalop::PhysicalLimit {
@@ -4360,7 +4360,7 @@ mod task_tests {
             physical_table_id: 9,
             table_as_name: None,
             dynamic_partition_access: None,
-            tbl_cols: Vec::new(),
+            tbl_cols: std::sync::Arc::new(Vec::new()),
             store_type: tidb_kv::store_type::StoreType::TiKv,
             keep_order: false,
             desc: false,
@@ -5297,7 +5297,7 @@ fn convert_mpp_join_partition_keys_if_need(
                 tidb_expr::wrap_cast::build_cast_function(&tidb_expr::wrap_cast::ColumnsBuildContext(expr_ctx), Expression::Column(key.col.clone()), target.clone())
                     .map_err(|error| PlanError::internal(format!("{error:?}")))?;
             // Go `appendExpr`.
-            let mut column = tidb_expr::column::Column::new(
+            let column = tidb_expr::column::Column::new(
                 column_ids.map_or(0, tidb_planner_core_base::ColumnIdAllocator::alloc),
                 cast_expr.static_type().cloned().unwrap_or(target),
             );

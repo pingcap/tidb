@@ -408,7 +408,7 @@ fn counted_parameter(order: i64) -> Expression {
 struct CountedParameters(std::sync::Arc<tidb_goruntime::sync::Mutex<Vec<usize>>>);
 
 impl Columns for CountedParameters {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
     fn param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
@@ -791,7 +791,7 @@ fn partition_update_error_precedes_aggregate_finalization_error() {
     use tidb_exprctx::EvalError;
     struct FailingParameter;
     impl Columns for FailingParameter {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
         fn param_value(&self, _: usize) -> Result<Datum, EvalError> {

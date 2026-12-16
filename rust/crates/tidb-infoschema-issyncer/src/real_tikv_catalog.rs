@@ -23,7 +23,6 @@ use tidb_kv::kv_storage::{SnapshotScanRegion, Storage, Transaction};
 use tidb_kv::Key;
 
 use crate::catalog_reload::ReloadedCatalog;
-use crate::catalog_reload::load_info_schema;
 use tidb_infoschema::cluster_catalog::{ClusterCatalogError, MetaPairs, MetaSnapshot, PagedMetaSnapshot};
 use tidb_infoschema::SessionExtendedInfoSchema;
 

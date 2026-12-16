@@ -114,7 +114,7 @@ mod tests {
             temporary: CreateTableTemporary::Global,
             on_commit_delete: true,
             if_not_exists: false,
-            name: vec!["t".to_owned()],
+            name: crate::name_path(["t"]),
             like_table: None,
             columns: Vec::new(),
             table_constraints: Vec::new(),
@@ -123,13 +123,13 @@ mod tests {
             splits: vec![
                 CreateTableSplit {
                     target: CreateTableSplitTarget::Table,
-                    option: SplitOption::By(vec![vec![Expr::Int("1".to_owned())]]),
+                    option: SplitOption::By(vec![vec![Expr::Int("1".into())]]),
                 },
                 CreateTableSplit {
                     target: CreateTableSplitTarget::Index("idx".to_owned()),
                     option: SplitOption::Between {
-                        lower: vec![Expr::Int("2".to_owned())],
-                        upper: vec![Expr::Int("3".to_owned())],
+                        lower: vec![Expr::Int("2".into())],
+                        upper: vec![Expr::Int("3".into())],
                         regions: 4,
                     },
                 },

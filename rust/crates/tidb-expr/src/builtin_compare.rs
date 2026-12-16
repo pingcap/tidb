@@ -801,7 +801,7 @@ mod tests {
     }
 
     impl Columns for Sink {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
         fn append_warning(&self, code: u16, message: &str) {
@@ -838,7 +838,7 @@ mod tests {
     fn numeric_datetime_refinement_matches_go_shapes_and_date_flags() {
         struct DateContext(u8, tidb_datatype::SessionTimeZone);
         impl Columns for DateContext {
-            fn get(&self, _: &[String]) -> Option<Datum> {
+            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
             fn time_zone(&self) -> tidb_datatype::SessionTimeZone {
@@ -1363,7 +1363,7 @@ mod tests {
     fn duration_refinement_propagates_strict_conversion_errors() {
         struct StrictSink;
         impl Columns for StrictSink {
-            fn get(&self, _: &[String]) -> Option<Datum> {
+            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
             fn truncate_level(&self) -> tidb_exprctx::context::ErrorLevel {
@@ -1459,7 +1459,7 @@ mod tests {
         }
         struct Parameter(Datum);
         impl crate::Columns for Parameter {
-            fn get(&self, _: &[String]) -> Option<Datum> {
+            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
             fn param_value(&self, order: usize) -> Result<Datum, EvalError> {

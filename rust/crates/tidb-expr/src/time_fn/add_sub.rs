@@ -809,7 +809,7 @@ mod sysdate_source_tests {
     struct StatementClock(i64);
 
     impl Columns for StatementClock {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 

@@ -63,7 +63,7 @@ pub fn field_type_for_materialized_view_log_column(base: &ColumnInfo) -> FieldTy
 #[must_use]
 pub fn built_type_column_def(name: &str) -> ColumnDef {
     ColumnDef {
-        qualifier: Vec::new(),
+        qualifier: tidb_ast::NamePath::new(),
         name: name.to_owned(),
         ty: ColumnType {
             name: String::new(),
@@ -426,7 +426,7 @@ pub fn build_materialized_view_log_table_info(
     let mlog_name = materialized_view_log_table_name(&base.name);
     crate::check_too_long_identifier(mlog_name.original()).map_err(DdlAdmissionError::from_mysql_error)?;
 
-    let base_name = stmt.table.last().map_or("", String::as_str);
+    let base_name = stmt.table.last().map_or("", |part| part.as_str());
     let mut seen = std::collections::HashSet::new();
     let mut columns = Vec::with_capacity(stmt.cols.len() + 2);
     let mut field_types = Vec::with_capacity(stmt.cols.len() + 2);
@@ -472,7 +472,7 @@ pub fn build_materialized_view_log_table_info(
         temporary: CreateTableTemporary::None,
         on_commit_delete: false,
         if_not_exists: false,
-        name: vec![schema_name.to_owned(), mlog_name.original().to_owned()],
+        name: tidb_ast::name_path([schema_name, mlog_name.original()]),
         like_table: None,
         columns,
         table_constraints: Vec::new(),
@@ -546,7 +546,7 @@ impl ScheduleEvalContext {
 }
 
 impl tidb_expr::column_resolver::ColumnResolver for ScheduleEvalContext {
-    fn resolve(&self, _path: &[String]) -> Option<(usize, FieldType, i64)> {
+    fn resolve(&self, _path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
         None
     }
     fn time_zone(&self) -> tidb_datatype::SessionTimeZone {
@@ -558,7 +558,7 @@ impl tidb_expr::column_resolver::ColumnResolver for ScheduleEvalContext {
 }
 
 impl tidb_exprctx::context::Columns for ScheduleEvalContext {
-    fn get(&self, _path: &[String]) -> Option<tidb_datatype::Datum> {
+    fn get(&self, _path: &[tidb_ast::Name]) -> Option<tidb_datatype::Datum> {
         None
     }
     fn now(&self) -> Option<(i64, u32, i32)> {
@@ -697,7 +697,7 @@ mod tests {
     struct NoColumns;
 
     impl tidb_expr::column_resolver::ColumnResolver for NoColumns {
-        fn resolve(&self, _path: &[String]) -> Option<(usize, FieldType, i64)> {
+        fn resolve(&self, _path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
             None
         }
         fn time_zone(&self) -> tidb_datatype::SessionTimeZone {

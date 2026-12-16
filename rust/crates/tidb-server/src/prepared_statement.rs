@@ -1086,24 +1086,6 @@ const fn cell_matches_result_type(cell: &BinaryResultCell, type_code: u8) -> boo
     }
 }
 
-fn validate_binary_columns(columns: &[ColumnInfo]) -> Result<(), PreparedStatementError> {
-    for (column, metadata) in columns.iter().enumerate() {
-        if !is_binary_integer_result_type(metadata.type_code)
-            && !is_binary_float_result_type(metadata.type_code)
-            && !is_binary_decimal_result_type(metadata.type_code)
-            && !is_binary_string_result_type(metadata.type_code)
-            && !is_binary_datetime_result_type(metadata.type_code)
-            && !is_binary_duration_result_type(metadata.type_code)
-        {
-            return Err(PreparedStatementError::UnsupportedBinaryResultColumn {
-                column,
-                type_code: metadata.type_code,
-            });
-        }
-    }
-    Ok(())
-}
-
 fn build_binary_data_encodings(
     columns: &[ColumnInfo],
     has_string_columns: bool,
@@ -1151,7 +1133,7 @@ fn build_binary_data_encodings(
 /// Incremental binary result-set framing for the bounded column types.
 #[derive(Debug)]
 pub struct BinaryResultSetStream {
-    columns: Vec<ColumnInfo>,
+    columns: std::sync::Arc<Vec<ColumnInfo>>,
     options: ResultSetOptions,
     /// Per-column result encoders resolved once when the stream is created.
     /// Empty when no column requires charset conversion (UTF-8/binary pass-through).
@@ -1168,18 +1150,15 @@ enum BinaryResultSetState {
 }
 
 impl BinaryResultSetStream {
-    /// Creates a binary stream after verifying every advertised result column is
-    /// one `DumpBinaryRow` has an arm for.
-    ///
-    /// This is Go's `default: return nil, err.ErrInvalidType.GenWithStack(
-    /// "invalid type %v", columns[i].Type)`, hoisted from the per-row dump to
-    /// stream construction so an unencodable column is rejected before any byte
-    /// of the result reaches the client.
+    /// Creates a binary stream. Like Go's `DumpBinaryRow`, a column type with
+    /// no arm is refused only when a row carries a non-NULL value of it
+    /// (`default: return nil, err.ErrInvalidType...`); its NULLs are the
+    /// NULL bitmap's.
     pub fn new(
-        columns: Vec<ColumnInfo>,
+        columns: impl Into<std::sync::Arc<Vec<ColumnInfo>>>,
         options: ResultSetOptions,
     ) -> Result<Self, PreparedStatementError> {
-        validate_binary_columns(&columns)?;
+        let columns = columns.into();
         let has_string_columns = columns
             .iter()
             .any(|column| is_binary_string_result_type(column.type_code));
@@ -1220,7 +1199,7 @@ impl BinaryResultSetStream {
         if let Err(error) = emit(payload) {
             return Ok(Err(error));
         }
-        for column in &self.columns {
+        for column in self.columns.iter() {
             payload.clear();
             column.dump(payload, &self.options.result_encoder);
             if let Err(error) = emit(payload) {
@@ -1249,7 +1228,7 @@ impl BinaryResultSetStream {
         let mut count = Vec::new();
         append_length_encoded_int(&mut count, self.columns.len() as u64);
         packets.push(count);
-        for column in &self.columns {
+        for column in self.columns.iter() {
             let mut payload = Vec::new();
             column.dump(&mut payload, &self.options.result_encoder);
             packets.push(payload);
@@ -1278,7 +1257,7 @@ impl BinaryResultSetStream {
                 actual: cells.len(),
             });
         }
-        for (column, (cell, metadata)) in cells.iter().zip(&self.columns).enumerate() {
+        for (column, (cell, metadata)) in cells.iter().zip(self.columns.iter()).enumerate() {
             if !cell_matches_result_type(cell, metadata.type_code) {
                 return Err(PreparedStatementError::MismatchedBinaryResultCell {
                     column,
@@ -1321,7 +1300,7 @@ impl BinaryResultSetStream {
                 actual: cells.len(),
             });
         }
-        for (column, (cell, metadata)) in cells.iter().zip(&self.columns).enumerate() {
+        for (column, (cell, metadata)) in cells.iter().zip(self.columns.iter()).enumerate() {
             if !cell_matches_result_type(cell, metadata.type_code) {
                 return Err(PreparedStatementError::MismatchedBinaryResultCell {
                     column,
@@ -1351,7 +1330,7 @@ impl BinaryResultSetStream {
                 actual: fields.len(),
             });
         }
-        for (column, (field, metadata)) in fields.iter().zip(&self.columns).enumerate() {
+        for (column, (field, metadata)) in fields.iter().zip(self.columns.iter()).enumerate() {
             let code = match field.code() {
                 tidb_datatype::FieldTypeCode::Varchar => TYPE_VAR_STRING,
                 code => code.mysql_type(),
@@ -1461,6 +1440,13 @@ impl BinaryResultSetStream {
                     BinaryJSON::append_encoded_text(values.get_bytes(row_index).as_ref(), encoded)
                         .expect("chunk JSON can be formatted as text");
                     finish_cell_prefix(encoded, start, start + 1);
+                }
+                code if !is_binary_string_result_type(code) => {
+                    // Go `DumpBinaryRow`'s `default:` arm.
+                    return Err(PreparedStatementError::UnsupportedBinaryResultColumn {
+                        column: index,
+                        type_code: code,
+                    });
                 }
                 _ => {
                     let append = |bytes: &[u8], encoded: &mut Vec<u8>| {

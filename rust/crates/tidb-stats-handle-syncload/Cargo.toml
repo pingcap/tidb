@@ -15,13 +15,11 @@ tidb-config-configtypes = { path = "../tidb-config-configtypes" }
 tidb-stats-handle-metrics = { path = "../tidb-stats-handle-metrics" }
 tidb-stats-handle-types = { path = "../tidb-stats-handle-types" }
 tidb-stats-asyncload = { path = "../tidb-stats-asyncload" }
-tidb-store-driver-txn = { path = "../tidb-store-driver-txn" }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-stats-handle-logutil = { path = "../tidb-stats-handle-logutil" }
 tidb-ast = { path = "../tidb-ast" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-failpoint = { path = "../tidb-failpoint" }
-tidb-infoschema = { path = "../tidb-infoschema" }
 tidb-infoschema-issyncer = { path = "../tidb-infoschema-issyncer" }
 tidb-log = { path = "../tidb-log" }
 tidb-model = { path = "../tidb-model" }

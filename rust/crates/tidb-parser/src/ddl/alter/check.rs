@@ -15,6 +15,7 @@
 //! Go `HandParser.parseAlterAlter`'s CHECK-enforcement branch.
 
 use tidb_ast::{AlterCheck, AlterTableAction};
+use tidb_lexer::kw;
 
 use crate::{PResult, Parser};
 
@@ -24,7 +25,7 @@ use crate::{PResult, Parser};
 /// leaves. This function consumes no token until it recognizes the exact
 /// CHECK/CONSTRAINT prefix.
 pub(crate) fn parse(parser: &mut Parser) -> PResult<Option<AlterTableAction>> {
-    if !(parser.is_kw("ALTER") && (parser.is_kw_at(1, "CHECK") || parser.is_kw_at(1, "CONSTRAINT")))
+    if !(parser.is_kw(kw::ALTER) && (parser.is_kw_at(1, kw::CHECK) || parser.is_kw_at(1, kw::CONSTRAINT)))
     {
         return Ok(None);
     }
@@ -34,12 +35,12 @@ pub(crate) fn parse(parser: &mut Parser) -> PResult<Option<AlterTableAction>> {
     // `unknown` here, so preserve that grammar boundary rather than using
     // the stricter ordinary-name parser.
     let name = parser.parse_ident_like_name()?;
-    let enforced = if parser.is_kw("ENFORCED") {
+    let enforced = if parser.is_kw(kw::ENFORCED) {
         parser.bump();
         true
-    } else if parser.is_kw("NOT") {
+    } else if parser.is_kw(kw::NOT) {
         parser.bump();
-        parser.expect_kw("ENFORCED")?;
+        parser.expect_kw(kw::ENFORCED)?;
         false
     } else {
         return Err(parser.err_here("expected ENFORCED or NOT ENFORCED"));

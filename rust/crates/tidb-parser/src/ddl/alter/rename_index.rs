@@ -15,6 +15,7 @@
 //! Go `HandParser.parseAlterRename`'s index/key branch.
 
 use tidb_ast::{AlterTableAction, RenameIndex};
+use tidb_lexer::kw;
 
 use crate::{PResult, Parser};
 
@@ -23,13 +24,13 @@ use crate::{PResult, Parser};
 /// It consumes no token for RENAME TABLE or RENAME COLUMN, which remain
 /// independent actions in the outer ALTER parser.
 pub(crate) fn parse(parser: &mut Parser) -> PResult<Option<AlterTableAction>> {
-    if !(parser.is_kw("RENAME") && (parser.is_kw_at(1, "INDEX") || parser.is_kw_at(1, "KEY"))) {
+    if !(parser.is_kw(kw::RENAME) && (parser.is_kw_at(1, kw::INDEX) || parser.is_kw_at(1, kw::KEY))) {
         return Ok(None);
     }
     parser.bump();
     parser.bump();
     let from = parser.parse_ident_like_name()?;
-    parser.expect_kw("TO")?;
+    parser.expect_kw(kw::TO)?;
     let to = parser.parse_ident_like_name()?;
     Ok(Some(AlterTableAction::RenameIndex(RenameIndex {
         from,

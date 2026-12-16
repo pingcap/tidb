@@ -148,7 +148,7 @@ pub struct BrieStmt {
     /// Database targets.
     pub schemas: Vec<String>,
     /// Qualified table targets.
-    pub tables: Vec<Vec<String>>,
+    pub tables: Vec<crate::NamePath>,
     /// External-storage URL.
     pub storage: String,
     /// BR job identifier.

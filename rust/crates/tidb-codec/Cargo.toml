@@ -9,6 +9,7 @@ description = "TiDB mem-comparable scalar and datum-key codec."
 autotests = false
 
 [dev-dependencies]
+crc32fast.workspace = true
 tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
@@ -39,7 +40,6 @@ tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-chunk = { path = "../tidb-chunk" }
 chrono.workspace = true
 chrono-tz.workspace = true
-crc32fast.workspace = true
 tidb-datatype = { path = "../tidb-datatype" }
 
 [[test]]

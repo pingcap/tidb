@@ -1736,7 +1736,7 @@ let worker = std::thread::spawn(move || {
     assert_eq!(rx.recv().unwrap(), 1);
     assert_eq!(rx.recv().unwrap(), 0);
     rx.recv().unwrap();
-let mut tk1 = worker.join().unwrap();
+let tk1 = worker.join().unwrap();
 
 }
 

@@ -113,7 +113,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mut value = match value {
             // Go: `cn.Name.Table.L == ""` converts to a string value with
             // the session's connection charset and collation.
-            Expr::Column(path) if path.len() == 1 => Expr::String(path[0].clone()),
+            Expr::Column(path) if path.len() == 1 => Expr::String(path[0].to_string()),
             other => other.clone(),
         };
         // The mocked plan needs one output row for the complex cases.

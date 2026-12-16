@@ -24,7 +24,7 @@ fn column(path: &[&str]) -> Expr {
 }
 
 fn int(value: &str) -> Expr {
-    Expr::Int(value.to_string())
+    Expr::Int(tidb_ast::ToSmolStr::to_smolstr(&value))
 }
 
 fn string(value: &str) -> Expr {
@@ -59,8 +59,8 @@ fn ast_format() {
         (int("350"), "350"),
         // Float prints via Go's %v formatting.
         (Expr::Float(1e-12), "1e-12"),
-        (Expr::Decimal("345.678".to_string()), "345.678"),
-        (Expr::Decimal("00.0001000".to_string()), "0.0001000"),
+        (Expr::Decimal("345.678".into()), "345.678"),
+        (Expr::Decimal("00.0001000".into()), "0.0001000"),
         (Expr::Null, "NULL"),
         (string("Hello, world"), "\"Hello, world\""),
         (string("Hello, world"), "\"Hello, world\""),
@@ -75,9 +75,9 @@ fn ast_format() {
             },
             "\"你好\"",
         ),
-        (Expr::Hex("bcde".to_string()), "x'bcde'"),
-        (Expr::Hex(String::new()), "x''"),
-        (Expr::Hex("0035".to_string()), "x'0035'"),
+        (Expr::Hex("bcde".into()), "x'bcde'"),
+        (Expr::Hex(tidb_ast::Name::default()), "x''"),
+        (Expr::Hex("0035".into()), "x'0035'"),
         (
             Expr::Bit(BitLiteralValue::from_digits("00111111")),
             "b'111111'",
@@ -457,7 +457,7 @@ fn like_expr_not(expr: Expr, pattern: Expr) -> Expr {
 
 fn plain_func(name: &str, args: Vec<Expr>) -> Expr {
     Expr::Func {
-        name: name.to_string(),
+        name: tidb_ast::ToSmolStr::to_smolstr(&name),
         args,
         origin_position: 0,
     }

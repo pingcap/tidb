@@ -1226,7 +1226,7 @@ mod tests {
     }
 
     impl Columns for GatedProjectionContext {
-        fn get(&self, _path: &[String]) -> Option<Datum> {
+        fn get(&self, _path: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 

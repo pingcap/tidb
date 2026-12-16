@@ -389,7 +389,7 @@ impl<S: StoreClient> tidb_meta::MetaStore for MetaStore<S> {
         let context = tidb_kv::RunInNewTxnContext {
             request_source: Some(tidb_kv::RequestSource {
                 internal: true,
-                source_type: source_type.to_owned(),
+                source_type: source_type.to_owned().into(),
                 ..tidb_kv::RequestSource::default()
             }),
         };

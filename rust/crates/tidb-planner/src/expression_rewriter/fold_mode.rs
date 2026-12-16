@@ -73,7 +73,7 @@ impl ColumnResolver for FoldModeResolver<'_> {
         self.base.param_value(order)
     }
 
-    fn resolve(&self, path: &[String]) -> Option<(usize, FieldType, i64)> {
+    fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
         self.base.resolve(path)
     }
 
@@ -83,11 +83,11 @@ impl ColumnResolver for FoldModeResolver<'_> {
     /// to sit under a function -- Go's `toColumn` hands back the schema column
     /// itself at every depth. Callers that read `VirtualExpr` off a built
     /// expression (`pkg/ddl/copr`'s `GetCondition`) depend on this.
-    fn resolve_column(&self, path: &[String]) -> Option<tidb_expr::column::Column> {
+    fn resolve_column(&self, path: &[tidb_ast::Name]) -> Option<tidb_expr::column::Column> {
         self.base.resolve_column(path)
     }
 
-    fn resolve_expression(&self, path: &[String]) -> Option<Expression> {
+    fn resolve_expression(&self, path: &[tidb_ast::Name]) -> Option<Expression> {
         self.base.resolve_expression(path)
     }
 
@@ -96,15 +96,15 @@ impl ColumnResolver for FoldModeResolver<'_> {
     fn clause_message(&self) -> &'static str {
         self.base.clause_message()
     }
-    fn unknown_column_name(&self, path: &[String]) -> String {
+    fn unknown_column_name(&self, path: &[tidb_ast::Name]) -> String {
         self.base.unknown_column_name(path)
     }
 
-    fn orig_name(&self, path: &[String]) -> Option<String> {
+    fn orig_name(&self, path: &[tidb_ast::Name]) -> Option<tidb_ast::Name> {
         self.base.orig_name(path)
     }
 
-    fn resolve_constant(&self, path: &[String]) -> Option<Expression> {
+    fn resolve_constant(&self, path: &[tidb_ast::Name]) -> Option<Expression> {
         self.base.resolve_constant(path)
     }
 
@@ -112,18 +112,18 @@ impl ColumnResolver for FoldModeResolver<'_> {
         self.base.has_resolved_constants()
     }
 
-    fn resolve_default(&self, path: &[String]) -> Option<Expression> {
+    fn resolve_default(&self, path: &[tidb_ast::Name]) -> Option<Expression> {
         self.base.resolve_default(path)
     }
 
     fn resolve_default_in_query(
         &self,
-        path: &[String],
+        path: &[tidb_ast::Name],
     ) -> Option<Result<Expression, tidb_exprctx::EvalError>> {
         self.base.resolve_default_in_query(path)
     }
 
-    fn resolve_values(&self, path: &[String]) -> Option<(usize, FieldType)> {
+    fn resolve_values(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType)> {
         self.base.resolve_values(path)
     }
 

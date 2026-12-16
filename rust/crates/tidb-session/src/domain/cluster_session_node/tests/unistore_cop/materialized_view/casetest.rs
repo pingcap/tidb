@@ -57,7 +57,7 @@ fn unbounded_fast_implement(
 ) -> tidb_ast::RefreshMaterializedViewImplementStmt {
     tidb_ast::RefreshMaterializedViewImplementStmt {
         refresh_stmt: tidb_ast::RefreshMaterializedViewStmt {
-            view_name: vec!["test".to_owned(), view.to_owned()],
+            view_name: tidb_ast::name_path(["test", view]),
             with_async_mode: false,
             mode: tidb_ast::RefreshMaterializedViewMode::Fast,
             observe_type: tidb_ast::RefreshMaterializedViewObserveType::None,

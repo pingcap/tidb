@@ -218,7 +218,7 @@ fn propagate_child_keys_needs_every_key_column() {
     let mut child = schema(&[1, 2, 3]);
     child.set_keys(vec![vec![column(1)], vec![column(1), column(3)]]);
     let mut output = schema(&[1, 2]);
-    schema_producer::propagate_child_keys(&mut output, std::slice::from_ref(&child));
+    schema_producer::propagate_child_keys(&mut output, &[std::sync::Arc::new(child.clone())]);
     assert_eq!(output.pk_or_uk.len(), 1);
     assert_eq!(output.pk_or_uk[0][0].unique_id, 1);
 }
@@ -285,7 +285,7 @@ fn selection_build_key_info_detects_max_one_row() {
         BaseLogicalPlan::with_id(1, LogicalSelection::TYPE, 0),
         vec![eq(col_expr(1), one())],
     );
-    selection.build_key_info(std::slice::from_ref(&child));
+    selection.build_key_info(&[std::sync::Arc::new(child.clone())]);
     assert!(selection.base.max_one_row());
 
     // A filter on a NON-key column proves nothing.
@@ -293,7 +293,7 @@ fn selection_build_key_info_detects_max_one_row() {
         BaseLogicalPlan::with_id(2, LogicalSelection::TYPE, 0),
         vec![eq(col_expr(2), one())],
     );
-    other.build_key_info(std::slice::from_ref(&child));
+    other.build_key_info(&[std::sync::Arc::new(child.clone())]);
     assert!(!other.base.max_one_row());
 }
 
@@ -476,7 +476,7 @@ fn projection_build_key_info_maps_through_the_expression_schema() {
     assert_eq!(by_exprs.columns[1].unique_id, i64::MIN + 1);
 
     let mut output = schema(&[100, 101]);
-    projection.build_key_info(&mut output, std::slice::from_ref(&child));
+    projection.build_key_info(&mut output, &[std::sync::Arc::new(child.clone())]);
     assert_eq!(output.pk_or_uk.len(), 1);
     assert_eq!(output.pk_or_uk[0][0].unique_id, 100);
 }
@@ -897,7 +897,7 @@ fn join_build_key_info_semi_keeps_the_left_keys() {
     let right = schema(&[11]);
     let join = LogicalJoin::new(BaseLogicalPlan::default(), LogicalJoinType::Semi);
     let mut output = schema(&[1, 2]);
-    join.build_key_info(&mut output, &[left, right]);
+    join.build_key_info(&mut output, &[std::sync::Arc::new(left), std::sync::Arc::new(right)]);
     assert_eq!(output.pk_or_uk.len(), 1);
     assert_eq!(output.pk_or_uk[0][0].unique_id, 1);
 }
@@ -914,21 +914,21 @@ fn join_build_key_info_inner_needs_a_covered_key() {
     let mut join = LogicalJoin::new(BaseLogicalPlan::default(), LogicalJoinType::Inner);
     join.equal_conditions = vec![call("eq", vec![col_expr(1), col_expr(11)])];
     let mut output = schema(&[1, 11]);
-    join.build_key_info(&mut output, &[left.clone(), right.clone()]);
+    join.build_key_info(&mut output, &[std::sync::Arc::new(left.clone()), std::sync::Arc::new(right.clone())]);
     // Both sides are covered, so both sets of keys carry.
     assert_eq!(output.pk_or_uk.len(), 2);
 
     // With NO equal condition the cartesian product destroys uniqueness.
     let bare = LogicalJoin::new(BaseLogicalPlan::default(), LogicalJoinType::Inner);
     let mut output = schema(&[1, 11]);
-    bare.build_key_info(&mut output, &[left.clone(), right.clone()]);
+    bare.build_key_info(&mut output, &[std::sync::Arc::new(left.clone()), std::sync::Arc::new(right.clone())]);
     assert!(output.pk_or_uk.is_empty());
 
     // A LEFT OUTER join may not carry the RIGHT child's keys.
     let mut outer = LogicalJoin::new(BaseLogicalPlan::default(), LogicalJoinType::LeftOuter);
     outer.equal_conditions = vec![call("eq", vec![col_expr(1), col_expr(11)])];
     let mut output = schema(&[1, 11]);
-    outer.build_key_info(&mut output, &[left, right]);
+    outer.build_key_info(&mut output, &[std::sync::Arc::new(left), std::sync::Arc::new(right)]);
     assert_eq!(output.pk_or_uk.len(), 1);
     assert_eq!(output.pk_or_uk[0][0].unique_id, 1);
 }
@@ -1451,7 +1451,7 @@ fn enum_build_key_info_inherits_max_one_row_from_one_child() {
     base.set_children(vec![child]);
     let mut plan = LogicalPlan::Projection(LogicalProjection::new(base, vec![col_expr(1)]));
     let mut output = schema(&[100]);
-    plan.build_key_info(&mut output, &[schema(&[1])]);
+    plan.build_key_info(&mut output, &[std::sync::Arc::new(schema(&[1]))]);
     assert!(plan.max_one_row());
 }
 
@@ -1588,13 +1588,13 @@ fn limit_build_key_info_marks_max_one_row_only_for_count_one() {
 
     let mut limit = LogicalLimit::new(BaseLogicalPlan::with_id(1, LogicalLimit::TYPE, 0), 0, 1);
     let mut output = schema(&[1, 2]);
-    limit.build_key_info(&mut output, std::slice::from_ref(&child));
+    limit.build_key_info(&mut output, &[std::sync::Arc::new(child.clone())]);
     assert!(limit.base.max_one_row());
     assert_eq!(output.pk_or_uk.len(), 1);
 
     let mut limit = LogicalLimit::new(BaseLogicalPlan::with_id(2, LogicalLimit::TYPE, 0), 0, 5);
     let mut output = schema(&[1, 2]);
-    limit.build_key_info(&mut output, &[child]);
+    limit.build_key_info(&mut output, &[std::sync::Arc::new(child)]);
     assert!(!limit.base.max_one_row());
 }
 
@@ -1783,7 +1783,7 @@ fn topn_is_wired_into_the_enum_dispatches() {
         1,
     ));
     let mut output = schema(&[1]);
-    plan.build_key_info(&mut output, &[schema(&[1])]);
+    plan.build_key_info(&mut output, &[std::sync::Arc::new(schema(&[1]))]);
     assert!(plan.max_one_row());
     assert!(plan.extract_correlated_cols().is_empty());
     assert!(plan.pull_up_constant_predicates().is_empty());
@@ -3202,11 +3202,11 @@ fn tikv_single_gather_adopts_child_keys_wholesale() {
     // across, unlike `propagate_child_keys`.
     child.pk_or_uk = vec![vec![column(1)], vec![column(999)]];
     let mut output = schema(&[1]);
-    TiKVSingleGather::build_key_info(&mut output, std::slice::from_ref(&child));
+    TiKVSingleGather::build_key_info(&mut output, &[std::sync::Arc::new(child.clone())]);
     assert_eq!(output.pk_or_uk.len(), 2);
     // The schema-producer body would have dropped the second key.
     let mut compare = schema(&[1]);
-    schema_producer::propagate_child_keys(&mut compare, &[child]);
+    schema_producer::propagate_child_keys(&mut compare, &[std::sync::Arc::new(child)]);
     assert_eq!(compare.pk_or_uk.len(), 1);
 
     // No child leaves no keys rather than panicking.
@@ -3485,7 +3485,7 @@ fn expand_build_key_info_drops_every_key() {
         BaseLogicalPlan::with_id(2, LogicalTableDual::TYPE, 0),
         1,
     ))]);
-    plan.build_key_info(&mut self_schema, std::slice::from_ref(&child));
+    plan.build_key_info(&mut self_schema, &[std::sync::Arc::new(child.clone())]);
     assert!(self_schema.pk_or_uk.is_empty());
     assert!(self_schema.nullable_uk.is_empty());
 }

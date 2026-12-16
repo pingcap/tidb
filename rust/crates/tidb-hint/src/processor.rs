@@ -568,9 +568,9 @@ impl Visitor for BindableChecker {
         }
         if let Some(table) = node.downcast_ref::<TableRef>() {
             let schema = table.name.first().filter(|_| table.name.len() > 1);
-            if schema.is_none_or(|schema| !self.tables.contains(schema)) {
+            if schema.is_none_or(|schema| !self.tables.contains(schema.as_str())) {
                 if let Some(name) = table.name.last() {
-                    self.tables.insert(name.clone());
+                    self.tables.insert(name.to_string());
                 }
             }
             if self.tables.len() >= 3 {

@@ -100,7 +100,7 @@ fn classify(value: &Expr) -> OptionValue {
         Expr::Bool(_) => OptionValue::Bool,
         Expr::String(text) => OptionValue::Text(text.clone()),
         Expr::CharsetString { value, .. } => OptionValue::Text(value.clone()),
-        Expr::Hex(digits) => OptionValue::Text(digits.clone()),
+        Expr::Hex(digits) => OptionValue::Text(digits.to_string()),
         Expr::Int(text) => text.parse::<i64>().map_or(OptionValue::Other, OptionValue::Int),
         Expr::Unary(UnaryOp::Plus, inner) => match classify(inner) {
             OptionValue::Int(value) => OptionValue::Int(value),

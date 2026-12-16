@@ -179,13 +179,13 @@ const fn specific(privilege: &'static str) -> VisitAuthError {
 impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// A table name as Go's preprocessor leaves it: `(schema.L, name.L,
     /// name.O)`, the schema defaulting to the current database.
-    fn qualified(&self, path: &[String]) -> (String, String, String) {
+    fn qualified(&self, path: &[tidb_ast::Name]) -> (String, String, String) {
         match path {
-            [schema, table] => (go_to_lower(schema), go_to_lower(table), table.clone()),
+            [schema, table] => (go_to_lower(schema), go_to_lower(table), table.to_string()),
             [table] => (
                 go_to_lower(self.source.current_database()),
                 go_to_lower(table),
-                table.clone(),
+                table.to_string(),
             ),
             _ => (String::new(), String::new(), String::new()),
         }
@@ -705,7 +705,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     }
 
     /// Go `requireInsertAndSelectPriv`.
-    pub(super) fn require_insert_and_select_priv<'p>(&mut self, tables: impl Iterator<Item = &'p Vec<String>>) {
+    pub(super) fn require_insert_and_select_priv<'p>(&mut self, tables: impl Iterator<Item = &'p tidb_ast::NamePath>) {
         for table in tables {
             let (database, table_l, table_o) = self.qualified(table);
             self.visit_info.push(visit(
@@ -906,8 +906,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 // Go's preprocessor (`handleTableName`) gives the table the
                 // current database before `ShowNextRowIDExec` resolves it.
                 let table_name = match show.table.as_slice() {
-                    [table] => vec![self.source.current_database().to_owned(), table.clone()],
-                    _ => show.table.clone(),
+                    [table] => vec![self.source.current_database().to_owned(), table.to_string()],
+                    _ => show.table.to_strings(),
                 };
                 Plan::ShowNextRowID(ShowNextRowID {
                     table_name,
@@ -1542,13 +1542,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// sequence counts),
     /// then `materializedViewLogNameForBaseTable`: the schema, the base
     /// table's lowercase name and the log table's name.
-    fn materialized_view_log_target(&self, path: &[String]) -> Result<(String, String, tidb_ast::CiString), PlanError> {
+    fn materialized_view_log_target(&self, path: &[tidb_ast::Name]) -> Result<(String, String, tidb_ast::CiString), PlanError> {
         let (database, table, original) = self.qualified(path);
         if database.is_empty() {
             return Err(PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
         }
         let written_db = match path {
-            [schema, _] => schema.clone(),
+            [schema, _] => schema.to_string(),
             _ => self.source.current_database().to_owned(),
         };
         let base_name = match self.source.find_table(&database, &table) {
@@ -1591,7 +1591,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             && self.source.find_sequence(&database, &table).is_none()
         {
             let written_db = match purge.table.as_slice() {
-                [schema, _] => schema.clone(),
+                [schema, _] => schema.to_string(),
                 _ => self.source.current_database().to_owned(),
             };
             return Err(PlanError::from(
@@ -1738,7 +1738,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             && self.source.find_sequence(&database, &table).is_none()
         {
             let written_db = match refresh.view_name.as_slice() {
-                [schema, _] => schema.clone(),
+                [schema, _] => schema.to_string(),
                 _ => self.source.current_database().to_owned(),
             };
             return Err(PlanError::from(
@@ -1778,7 +1778,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// A referenced table named relative to `owner_db`, as Go's
     /// preprocessor qualifies a foreign key's reference with the child
     /// table's schema: `(schema.L, name.L)`.
-    fn qualified_in(&self, path: &[String], owner_db: &str) -> (String, String) {
+    fn qualified_in(&self, path: &[tidb_ast::Name], owner_db: &str) -> (String, String) {
         match path {
             [schema, table] => (go_to_lower(schema), go_to_lower(table)),
             [table] => (go_to_lower(owner_db), go_to_lower(table)),
@@ -1787,7 +1787,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     }
 
     /// Go `buildDDL`'s REFERENCES visit for a foreign key `ALTER TABLE` adds.
-    fn append_references_visit(&mut self, refer: &[String], owner_db: &str) {
+    fn append_references_visit(&mut self, refer: &[tidb_ast::Name], owner_db: &str) {
         let (database, table) = self.qualified_in(refer, owner_db);
         self.visit_info.push(visit(
             tidb_mysql::ReferencesPriv,

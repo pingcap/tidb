@@ -748,7 +748,7 @@ fn deferred_constant_clone_preserves_the_deferred_expression() {
 fn test_get_type_thread_safe() {
     struct Parameters;
     impl crate::Columns for Parameters {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 

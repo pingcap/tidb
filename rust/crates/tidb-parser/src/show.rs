@@ -25,6 +25,7 @@ use tidb_ast::{
     ShowProfileType,
     };
 use tidb_lexer::TokenKind;
+use tidb_lexer::kw;
 
 use crate::{prec, PResult, Parser};
 
@@ -41,7 +42,7 @@ fn show_stmt(tp: ShowStmtType) -> ShowStmt {
         ShowStmtType::StatsBuckets => "STATS_BUCKETS",
         _ => return show,
     };
-    show.table = Some(vec!["mysql".to_owned(), table.to_owned()]);
+    show.table = Some(tidb_ast::name_path(["mysql", table]));
     show
 }
 
@@ -49,70 +50,70 @@ impl<'sql> Parser<'sql> {
     /// Parses the currently typed ordinary `SHOW` inspection forms after the
     /// top-level dispatcher has excluded bindings and security-owned forms.
     pub(crate) fn parse_show_inspection(&mut self) -> PResult<AdminStmt> {
-        self.expect_kw("SHOW")?;
-        if self.is_kw("RAW") || self.is_kw("IMPORT") {
+        self.expect_kw(kw::SHOW)?;
+        if self.is_kw(kw::RAW) || self.is_kw(kw::IMPORT) {
             return self.parse_show_import();
         }
-        if self.is_kw("CREATE") {
+        if self.is_kw(kw::CREATE) {
             return self.parse_show_create();
         }
-        if self.is_kw("DISTRIBUTION") {
+        if self.is_kw(kw::DISTRIBUTION) {
             return self.parse_show_distribution_jobs();
         }
-        if self.is_kw("PLACEMENT") {
+        if self.is_kw(kw::PLACEMENT) {
             return self.parse_show_placement();
         }
-        if self.is_kw("PROFILE") {
+        if self.is_kw(kw::PROFILE) {
             return self.parse_show_profile();
         }
-        if self.is_kw("MASKING") {
+        if self.is_kw(kw::MASKING) {
             return self.parse_show_masking_policies();
         }
-        if self.is_kw("MASTER") {
+        if self.is_kw(kw::MASTER) {
             self.advance();
             self.expect_keyword_or_ident("STATUS")?;
             return Ok(AdminStmt::Show(Box::new(show_stmt(ShowStmtType::MasterStatus))));
         }
-        if self.is_kw("PRIVILEGES") {
+        if self.is_kw(kw::PRIVILEGES) {
             self.advance();
             return Ok(AdminStmt::Show(Box::new(show_stmt(ShowStmtType::Privileges))));
         }
-        if self.is_kw("BUILTINS") {
+        if self.is_kw(kw::BUILTINS) {
             self.advance();
             return Ok(AdminStmt::Show(Box::new(show_stmt(ShowStmtType::Builtins))));
         }
         if let Some(show) = self.parse_common_show_inspection()? {
             return Ok(AdminStmt::Show(Box::new(show)));
         }
-        if self.is_kw("VARIABLES")
-            || ((self.is_kw("GLOBAL") || self.is_kw("SESSION")) && self.is_kw_at(1, "VARIABLES"))
+        if self.is_kw(kw::VARIABLES)
+            || ((self.is_kw(kw::GLOBAL) || self.is_kw(kw::SESSION)) && self.is_kw_at(1, kw::VARIABLES))
         {
             return self.parse_show_variables();
         }
-        if self.is_kw("STATUS")
-            || ((self.is_kw("GLOBAL") || self.is_kw("SESSION")) && self.is_kw_at(1, "STATUS"))
+        if self.is_kw(kw::STATUS)
+            || ((self.is_kw(kw::GLOBAL) || self.is_kw(kw::SESSION)) && self.is_kw_at(1, kw::STATUS))
         {
             return self.parse_show_status();
         }
-        if self.is_kw("WARNINGS") {
+        if self.is_kw(kw::WARNINGS) {
             self.advance();
             return self.show_with_like_or_where(ShowStmtType::Warnings);
         }
-        if self.is_kw("ERRORS") {
+        if self.is_kw(kw::ERRORS) {
             self.advance();
             return self.show_with_like_or_where(ShowStmtType::Errors);
         }
-        if self.is_kw("COUNT") {
+        if self.is_kw(kw::COUNT) {
             return self.parse_show_count_warnings_or_errors();
         }
-        if self.is_kw("COLLATION") {
+        if self.is_kw(kw::COLLATION) {
             self.advance();
             return self.show_with_like_or_where(ShowStmtType::Collation);
         }
         if let Some(show) = self.parse_show_charset()? {
             return Ok(show);
         }
-        if self.is_kw("ENGINES") {
+        if self.is_kw(kw::ENGINES) {
             self.advance();
             return self.show_with_like_or_where(ShowStmtType::Engines);
         }
@@ -124,38 +125,38 @@ impl<'sql> Parser<'sql> {
             self.advance();
             return self.show_with_like_or_where(ShowStmtType::StatsBuckets);
         }
-        if self.is_kw("STATS_HISTOGRAMS") {
+        if self.is_kw(kw::STATS_HISTOGRAMS) {
             self.advance();
             return self.show_with_like_or_where(ShowStmtType::StatsHistograms);
         }
-        if self.is_kw("STATS_TOPN") {
+        if self.is_kw(kw::STATS_TOPN) {
             self.advance();
             return self.show_with_like_or_where(ShowStmtType::StatsTopN);
         }
-        if self.is_kw("DATABASES") {
+        if self.is_kw(kw::DATABASES) {
             self.advance();
             return self.show_with_like_or_where(ShowStmtType::Databases);
         }
-        if self.is_kw("TABLES") || (self.is_kw("FULL") && self.is_kw_at(1, "TABLES")) {
+        if self.is_kw(kw::TABLES) || (self.is_kw(kw::FULL) && self.is_kw_at(1, kw::TABLES)) {
             return self.parse_show_tables();
         }
         if let Some(show) = self.parse_show_open_tables()? {
             return Ok(show);
         }
-        if self.is_kw("TABLE") && self.keyword_or_ident_is_at(1, "STATUS") {
+        if self.is_kw(kw::TABLE) && self.keyword_or_ident_is_at(1, "STATUS") {
             return self.parse_show_table_status();
         }
-        if self.is_kw("TABLE") {
+        if self.is_kw(kw::TABLE) {
             return self.parse_show_table_inspection();
         }
-        if self.is_kw("COLUMNS")
-            || self.is_kw("FIELDS")
-            || self.is_kw("EXTENDED")
-            || (self.is_kw("FULL") && (self.is_kw_at(1, "COLUMNS") || self.is_kw_at(1, "FIELDS")))
+        if self.is_kw(kw::COLUMNS)
+            || self.is_kw(kw::FIELDS)
+            || self.is_kw(kw::EXTENDED)
+            || (self.is_kw(kw::FULL) && (self.is_kw_at(1, kw::COLUMNS) || self.is_kw_at(1, kw::FIELDS)))
         {
             return self.parse_show_columns();
         }
-        if self.is_kw("INDEX") || self.is_kw("INDEXES") || self.is_kw("KEYS") {
+        if self.is_kw(kw::INDEX) || self.is_kw(kw::INDEXES) || self.is_kw(kw::KEYS) {
             return self.parse_show_index();
         }
         if let Some(statement) = self.parse_show_ident_based_fallback()? {
@@ -255,7 +256,7 @@ impl<'sql> Parser<'sql> {
             }
             "OPEN" => {
                 self.advance();
-                self.expect_kw("TABLES")?;
+                self.expect_kw(kw::TABLES)?;
                 self.show_with_database_name_opt(ShowStmtType::OpenTables).map(Some)
             }
             "MATERIALIZED" if self.is_word_at(0, "MATERIALIZED") => self.parse_show_materialized_view().map(Some),
@@ -316,11 +317,11 @@ impl<'sql> Parser<'sql> {
 
     /// Go `"SHOW" CharsetKw ShowLikeOrWhereOpt`.
     fn parse_show_charset(&mut self) -> PResult<Option<AdminStmt>> {
-        if self.is_kw("CHARSET") {
+        if self.is_kw(kw::CHARSET) {
             self.advance();
-        } else if self.is_kw("CHARACTER") || self.is_kw("CHAR") {
+        } else if self.is_kw(kw::CHARACTER) || self.is_kw(kw::CHAR) {
             self.advance();
-            self.expect_kw("SET")?;
+            self.expect_kw(kw::SET)?;
         } else {
             return Ok(None);
         }
@@ -330,10 +331,10 @@ impl<'sql> Parser<'sql> {
     /// Go `ShowLikeOrWhereOpt`: `LIKE` sets `Pattern` (Go's
     /// `PatternLikeOrIlikeExpr` with `Escape: '\\'`), `WHERE` sets `Where`.
     pub(crate) fn parse_show_like_or_where(&mut self, show: &mut ShowStmt) -> PResult<()> {
-        if self.is_kw("LIKE") {
+        if self.is_kw(kw::LIKE) {
             self.advance();
             show.pattern = Some(self.parse_expr(prec::UNARY)?);
-        } else if self.is_kw("WHERE") {
+        } else if self.is_kw(kw::WHERE) {
             self.advance();
             show.r#where = Some(self.parse_expr(prec::NONE)?);
         }
@@ -358,12 +359,12 @@ impl<'sql> Parser<'sql> {
             self.advance();
             return self.show_with_database_name_opt(ShowStmtType::MaterializedViews);
         }
-        self.expect_kw("VIEW")?;
-        if self.is_kw("LOGS") {
+        self.expect_kw(kw::VIEW)?;
+        if self.is_kw(kw::LOGS) {
             self.advance();
             return self.show_with_database_name_opt(ShowStmtType::MaterializedViewLogs);
         }
-        let (tp, suffix) = if self.is_kw("LOG") && self.is_kw_at(1, "ON") {
+        let (tp, suffix) = if self.is_kw(kw::LOG) && self.is_kw_at(1, kw::ON) {
             self.advance();
             self.advance();
             (ShowStmtType::MaterializedViewLogWaitPurge, "wait_purge")
@@ -384,11 +385,11 @@ impl<'sql> Parser<'sql> {
 
     /// Go `"SHOW" "OPEN" "TABLES" ShowDatabaseNameOpt ShowLikeOrWhereOpt`.
     fn parse_show_open_tables(&mut self) -> PResult<Option<AdminStmt>> {
-        if !self.is_kw("OPEN") {
+        if !self.is_kw(kw::OPEN) {
             return Ok(None);
         }
         self.advance();
-        self.expect_kw("TABLES")?;
+        self.expect_kw(kw::TABLES)?;
         self.show_with_database_name_opt(ShowStmtType::OpenTables).map(Some)
     }
 
@@ -403,43 +404,43 @@ impl<'sql> Parser<'sql> {
 
     fn parse_common_show_inspection(&mut self) -> PResult<Option<ShowStmt>> {
         let mut full = false;
-        let (kind, words, allow_database, allow_filter) = if self.is_kw("TRIGGERS") {
+        let (kind, words, allow_database, allow_filter) = if self.is_kw(kw::TRIGGERS) {
             (ShowStmtType::Triggers, 1, true, true)
-        } else if self.is_kw("PROCEDURE") && self.keyword_or_ident_is_at(1, "STATUS") {
+        } else if self.is_kw(kw::PROCEDURE) && self.keyword_or_ident_is_at(1, "STATUS") {
             (ShowStmtType::ProcedureStatus, 2, false, true)
-        } else if self.is_kw("FUNCTION") && self.keyword_or_ident_is_at(1, "STATUS") {
+        } else if self.is_kw(kw::FUNCTION) && self.keyword_or_ident_is_at(1, "STATUS") {
             (ShowStmtType::FunctionStatus, 2, false, true)
-        } else if self.is_kw("EVENTS") {
+        } else if self.is_kw(kw::EVENTS) {
             (ShowStmtType::Events, 1, true, true)
-        } else if self.is_kw("PLUGINS") {
+        } else if self.is_kw(kw::PLUGINS) {
             (ShowStmtType::Plugins, 1, false, true)
-        } else if self.is_kw("STATS_EXTENDED") {
+        } else if self.is_kw(kw::STATS_EXTENDED) {
             (ShowStmtType::StatsExtended, 1, false, true)
-        } else if self.is_kw("STATS_META") {
+        } else if self.is_kw(kw::STATS_META) {
             (ShowStmtType::StatsMeta, 1, false, true)
-        } else if self.is_kw("STATS_HEALTHY") {
+        } else if self.is_kw(kw::STATS_HEALTHY) {
             (ShowStmtType::StatsHealthy, 1, false, true)
-        } else if self.is_kw("HISTOGRAMS_IN_FLIGHT") {
+        } else if self.is_kw(kw::HISTOGRAMS_IN_FLIGHT) {
             (ShowStmtType::HistogramsInFlight, 1, false, true)
-        } else if self.is_kw("COLUMN_STATS_USAGE") {
+        } else if self.is_kw(kw::COLUMN_STATS_USAGE) {
             (ShowStmtType::ColumnStatsUsage, 1, false, true)
-        } else if self.is_kw("BINDING_CACHE") && self.keyword_or_ident_is_at(1, "STATUS") {
+        } else if self.is_kw(kw::BINDING_CACHE) && self.keyword_or_ident_is_at(1, "STATUS") {
             (ShowStmtType::BindingCacheStatus, 2, false, false)
-        } else if self.is_kw("ANALYZE") && self.keyword_or_ident_is_at(1, "STATUS") {
+        } else if self.is_kw(kw::ANALYZE) && self.keyword_or_ident_is_at(1, "STATUS") {
             (ShowStmtType::AnalyzeStatus, 2, false, true)
-        } else if self.is_kw("BACKUPS") {
+        } else if self.is_kw(kw::BACKUPS) {
             (ShowStmtType::Backups, 1, false, true)
-        } else if self.is_kw("RESTORES") {
+        } else if self.is_kw(kw::RESTORES) {
             (ShowStmtType::Restores, 1, false, true)
-        } else if self.is_kw("IMPORTS") {
+        } else if self.is_kw(kw::IMPORTS) {
             (ShowStmtType::Imports, 1, false, true)
-        } else if self.is_kw("CONFIG") {
+        } else if self.is_kw(kw::CONFIG) {
             (ShowStmtType::Config, 1, false, true)
-        } else if (self.is_kw("REPLICA") || self.is_kw("SLAVE"))
+        } else if (self.is_kw(kw::REPLICA) || self.is_kw(kw::SLAVE))
             && self.keyword_or_ident_is_at(1, "STATUS")
         {
             (ShowStmtType::ReplicaStatus, 2, false, false)
-        } else if self.is_kw("BINARY") {
+        } else if self.is_kw(kw::BINARY) {
             // go's grammar accepts `SHOW BINARY LOG STATUS`; any other
             // follower fails AT that follower -- `SHOW BINARY LOGS` answers
             // `line 1 column 16 near "LOGS" ` (oracle m22), not the
@@ -449,16 +450,16 @@ impl<'sql> Parser<'sql> {
                 return Err(self.err_here("expected LOG STATUS after BINARY"));
             }
             (ShowStmtType::BinlogStatus, 3, false, false)
-        } else if self.is_kw("PROFILES") {
+        } else if self.is_kw(kw::PROFILES) {
             (ShowStmtType::Profiles, 1, false, false)
-        } else if self.is_kw("SESSION_STATES") {
+        } else if self.is_kw(kw::SESSION_STATES) {
             (ShowStmtType::SessionStates, 1, false, false)
-        } else if self.is_kw("PROCESSLIST") {
+        } else if self.is_kw(kw::PROCESSLIST) {
             (ShowStmtType::ProcessList, 1, false, false)
-        } else if self.is_kw("FULL") && self.is_kw_at(1, "PROCESSLIST") {
+        } else if self.is_kw(kw::FULL) && self.is_kw_at(1, kw::PROCESSLIST) {
             full = true;
             (ShowStmtType::ProcessList, 2, false, false)
-        } else if self.is_kw("AFFINITY") {
+        } else if self.is_kw(kw::AFFINITY) {
             (ShowStmtType::Affinity, 1, false, true)
         } else {
             return Ok(None);
@@ -478,15 +479,15 @@ impl<'sql> Parser<'sql> {
     }
 
     fn parse_show_import(&mut self) -> PResult<AdminStmt> {
-        let raw = if self.is_kw("RAW") {
+        let raw = if self.is_kw(kw::RAW) {
             self.advance();
             true
         } else {
             false
         };
-        self.expect_kw("IMPORT")?;
-        if self.is_kw("JOB") || self.is_kw("JOBS") {
-            let singular = self.is_kw("JOB");
+        self.expect_kw(kw::IMPORT)?;
+        if self.is_kw(kw::JOB) || self.is_kw(kw::JOBS) {
+            let singular = self.is_kw(kw::JOB);
             self.advance();
             let job_id = if singular {
                 let token = self.bump();
@@ -513,8 +514,8 @@ impl<'sql> Parser<'sql> {
         if raw {
             return Err(self.err_here("RAW is valid only for SHOW IMPORT JOB(S)"));
         }
-        if self.is_kw("GROUP") || self.is_kw("GROUPS") {
-            let singular = self.is_kw("GROUP");
+        if self.is_kw(kw::GROUP) || self.is_kw(kw::GROUPS) {
+            let singular = self.is_kw(kw::GROUP);
             self.advance();
             let group_key = if singular {
                 let token = self.bump();
@@ -536,10 +537,10 @@ impl<'sql> Parser<'sql> {
     /// Go `parseShowStmt`'s DISTRIBUTION arm: a singular job takes an
     /// integer literal id; the plural list takes LIKE / WHERE.
     fn parse_show_distribution_jobs(&mut self) -> PResult<AdminStmt> {
-        self.expect_kw("DISTRIBUTION")?;
-        let singular = if self.is_kw("JOB") {
+        self.expect_kw(kw::DISTRIBUTION)?;
+        let singular = if self.is_kw(kw::JOB) {
             true
-        } else if self.is_kw("JOBS") {
+        } else if self.is_kw(kw::JOBS) {
             false
         } else {
             return Err(self.err_here("expected DISTRIBUTION JOB or JOBS"));
@@ -559,7 +560,7 @@ impl<'sql> Parser<'sql> {
     }
 
     fn parse_show_placement(&mut self) -> PResult<AdminStmt> {
-        self.expect_kw("PLACEMENT")?;
+        self.expect_kw(kw::PLACEMENT)?;
         self.parse_show_placement_tail()
     }
 
@@ -571,16 +572,16 @@ impl<'sql> Parser<'sql> {
             self.advance();
             show.tp = ShowStmtType::PlacementLabels;
             self.parse_show_like_or_where(&mut show)?;
-        } else if self.is_kw("FOR") {
+        } else if self.is_kw(kw::FOR) {
             self.advance();
-            if self.is_kw("DATABASE") || self.is_kw("SCHEMA") {
+            if self.is_kw(kw::DATABASE) || self.is_kw(kw::SCHEMA) {
                 self.advance();
                 show.tp = ShowStmtType::PlacementForDatabase;
                 show.db_name = self.parse_non_string_ident_like_name()?;
-            } else if self.is_kw("TABLE") {
+            } else if self.is_kw(kw::TABLE) {
                 self.advance();
                 show.table = Some(self.parse_table_name()?);
-                if self.is_kw("PARTITION") {
+                if self.is_kw(kw::PARTITION) {
                     self.advance();
                     show.tp = ShowStmtType::PlacementForPartition;
                     show.partition = self.parse_non_string_ident_like_name()?;
@@ -597,7 +598,7 @@ impl<'sql> Parser<'sql> {
     }
 
     fn parse_show_profile(&mut self) -> PResult<AdminStmt> {
-        self.expect_kw("PROFILE")?;
+        self.expect_kw(kw::PROFILE)?;
         self.parse_show_profile_tail()
     }
 
@@ -605,23 +606,23 @@ impl<'sql> Parser<'sql> {
         let mut types = Vec::new();
         let mut type_required = false;
         loop {
-            let kind = if self.is_kw("CPU") {
+            let kind = if self.is_kw(kw::CPU) {
                 Some((ShowProfileType::Cpu, 1))
-            } else if self.is_kw("MEMORY") {
+            } else if self.is_kw(kw::MEMORY) {
                 Some((ShowProfileType::Memory, 1))
-            } else if self.is_kw("BLOCK") && self.is_kw_at(1, "IO") {
+            } else if self.is_kw(kw::BLOCK) && self.is_kw_at(1, kw::IO) {
                 Some((ShowProfileType::BlockIo, 2))
-            } else if self.is_kw("CONTEXT") && self.is_kw_at(1, "SWITCHES") {
+            } else if self.is_kw(kw::CONTEXT) && self.is_kw_at(1, kw::SWITCHES) {
                 Some((ShowProfileType::ContextSwitches, 2))
-            } else if self.is_kw("PAGE") && self.is_kw_at(1, "FAULTS") {
+            } else if self.is_kw(kw::PAGE) && self.is_kw_at(1, kw::FAULTS) {
                 Some((ShowProfileType::PageFaults, 2))
-            } else if self.is_kw("IPC") {
+            } else if self.is_kw(kw::IPC) {
                 Some((ShowProfileType::Ipc, 1))
-            } else if self.is_kw("SWAPS") {
+            } else if self.is_kw(kw::SWAPS) {
                 Some((ShowProfileType::Swaps, 1))
-            } else if self.is_kw("SOURCE") {
+            } else if self.is_kw(kw::SOURCE) {
                 Some((ShowProfileType::Source, 1))
-            } else if self.is_kw("ALL") {
+            } else if self.is_kw(kw::ALL) {
                 Some((ShowProfileType::All, 1))
             } else {
                 None
@@ -643,9 +644,9 @@ impl<'sql> Parser<'sql> {
                 break;
             }
         }
-        let query_id = if self.is_kw("FOR") {
+        let query_id = if self.is_kw(kw::FOR) {
             self.advance();
-            self.expect_kw("QUERY")?;
+            self.expect_kw(kw::QUERY)?;
             let token = self.bump();
             if token.kind != TokenKind::IntLit {
                 return Err(self.err_here("expected profile query ID"));
@@ -659,7 +660,7 @@ impl<'sql> Parser<'sql> {
         } else {
             None
         };
-        let limit = if self.is_kw("LIMIT") {
+        let limit = if self.is_kw(kw::LIMIT) {
             self.advance();
             Some(self.parse_limit()?)
         } else {
@@ -673,12 +674,12 @@ impl<'sql> Parser<'sql> {
     }
 
     fn parse_show_masking_policies(&mut self) -> PResult<AdminStmt> {
-        self.expect_kw("MASKING")?;
-        self.expect_kw("POLICIES")?;
-        self.expect_kw("FOR")?;
+        self.expect_kw(kw::MASKING)?;
+        self.expect_kw(kw::POLICIES)?;
+        self.expect_kw(kw::FOR)?;
         let mut show = show_stmt(ShowStmtType::MaskingPolicies);
         show.table = Some(self.parse_table_name()?);
-        if self.is_kw("WHERE") {
+        if self.is_kw(kw::WHERE) {
             self.advance();
             show.r#where = Some(self.parse_expr(prec::NONE)?);
         }
@@ -688,11 +689,11 @@ impl<'sql> Parser<'sql> {
     /// Go `"SHOW" "COUNT" '(' '*' ')' ("WARNINGS" | "ERRORS")`: the count
     /// form sets `CountWarningsOrErrors`.
     fn parse_show_count_warnings_or_errors(&mut self) -> PResult<AdminStmt> {
-        self.expect_kw("COUNT")?;
+        self.expect_kw(kw::COUNT)?;
         self.expect_op("(")?;
         self.expect_op("*")?;
         self.expect_op(")")?;
-        let tp = if self.is_kw("WARNINGS") {
+        let tp = if self.is_kw(kw::WARNINGS) {
             ShowStmtType::Warnings
         } else if self.token_literal_is_at(0, "ERRORS") {
             ShowStmtType::Errors
@@ -710,7 +711,7 @@ impl<'sql> Parser<'sql> {
     /// the name lands in (`Table`, `Procedure`, `DBName` or
     /// `ResourceGroupName`).
     fn parse_show_create(&mut self) -> PResult<AdminStmt> {
-        self.expect_kw("CREATE")?;
+        self.expect_kw(kw::CREATE)?;
         let show = if self.ident_like_literal_is_at(0, "PLACEMENT") {
             self.advance();
             self.expect_token_literal("POLICY")?;
@@ -723,11 +724,11 @@ impl<'sql> Parser<'sql> {
             let mut show = show_stmt(ShowStmtType::CreateResourceGroup);
             show.resource_group_name = self.parse_any_token_name();
             show
-        } else if self.is_word_at(0, "MATERIALIZED") && self.is_kw_at(1, "VIEW") {
+        } else if self.is_word_at(0, "MATERIALIZED") && self.is_kw_at(1, kw::VIEW) {
             // Go master `SHOW CREATE MATERIALIZED VIEW [LOG ON] TableName`.
             self.advance();
             self.advance();
-            let tp = if self.is_kw("LOG") && self.is_kw_at(1, "ON") {
+            let tp = if self.is_kw(kw::LOG) && self.is_kw_at(1, kw::ON) {
                 self.advance();
                 self.advance();
                 ShowStmtType::CreateMaterializedViewLog
@@ -737,25 +738,25 @@ impl<'sql> Parser<'sql> {
             let mut show = show_stmt(tp);
             show.table = Some(self.parse_table_name()?);
             show
-        } else if self.is_kw("DATABASE") || self.is_kw("SCHEMA") {
+        } else if self.is_kw(kw::DATABASE) || self.is_kw(kw::SCHEMA) {
             self.advance();
             let mut show = show_stmt(ShowStmtType::CreateDatabase);
-            if self.is_kw("IF") {
+            if self.is_kw(kw::IF) {
                 self.advance();
-                self.expect_kw("NOT")?;
-                self.expect_kw("EXISTS")?;
+                self.expect_kw(kw::NOT)?;
+                self.expect_kw(kw::EXISTS)?;
                 show.if_not_exists = true;
             }
             show.db_name = self.parse_any_token_name();
             show
         } else {
-            let tp = if self.is_kw("TABLE") {
+            let tp = if self.is_kw(kw::TABLE) {
                 ShowStmtType::CreateTable
-            } else if self.is_kw("VIEW") {
+            } else if self.is_kw(kw::VIEW) {
                 ShowStmtType::CreateView
-            } else if self.is_kw("SEQUENCE") {
+            } else if self.is_kw(kw::SEQUENCE) {
                 ShowStmtType::CreateSequence
-            } else if self.is_kw("PROCEDURE") {
+            } else if self.is_kw(kw::PROCEDURE) {
                 ShowStmtType::CreateProcedure
             } else {
                 return Err(self.err_here("unsupported SHOW CREATE object"));
@@ -777,18 +778,18 @@ impl<'sql> Parser<'sql> {
     fn parse_show_variables(&mut self) -> PResult<AdminStmt> {
         let mut show = show_stmt(ShowStmtType::Variables);
         show.global_scope = self.parse_show_global_scope();
-        self.expect_kw("VARIABLES")?;
+        self.expect_kw(kw::VARIABLES)?;
         self.parse_show_like_or_where(&mut show)?;
         Ok(AdminStmt::Show(Box::new(show)))
     }
 
     /// Go `GlobalScope`: `GLOBAL` is true; `SESSION` or nothing is false.
     fn parse_show_global_scope(&mut self) -> bool {
-        if self.is_kw("GLOBAL") {
+        if self.is_kw(kw::GLOBAL) {
             self.advance();
             return true;
         }
-        if self.is_kw("SESSION") {
+        if self.is_kw(kw::SESSION) {
             self.advance();
         }
         false
@@ -798,7 +799,7 @@ impl<'sql> Parser<'sql> {
     fn parse_show_status(&mut self) -> PResult<AdminStmt> {
         let mut show = show_stmt(ShowStmtType::Status);
         show.global_scope = self.parse_show_global_scope();
-        self.expect_kw("STATUS")?;
+        self.expect_kw(kw::STATUS)?;
         self.parse_show_like_or_where(&mut show)?;
         Ok(AdminStmt::Show(Box::new(show)))
     }
@@ -807,11 +808,11 @@ impl<'sql> Parser<'sql> {
     /// Go `"SHOW" ShowIndexKwd ShowTableAliasOpt ShowDatabaseNameOpt
     /// ShowLikeOrWhereOpt`: a separate database becomes the table's schema.
     fn parse_show_index(&mut self) -> PResult<AdminStmt> {
-        if !(self.is_kw("INDEX") || self.is_kw("INDEXES") || self.is_kw("KEYS")) {
+        if !(self.is_kw(kw::INDEX) || self.is_kw(kw::INDEXES) || self.is_kw(kw::KEYS)) {
             return Err(self.err_here("expected INDEX, INDEXES, or KEYS"));
         }
         self.advance();
-        if self.is_kw("FROM") || self.is_kw("IN") {
+        if self.is_kw(kw::FROM) || self.is_kw(kw::IN) {
             self.advance();
         } else {
             return Err(self.err_here("expected FROM or IN"));
@@ -821,7 +822,7 @@ impl<'sql> Parser<'sql> {
             let object = table
                 .pop()
                 .ok_or_else(|| self.err_here("expected table name"))?;
-            table = vec![database, object];
+            table = tidb_ast::name_path([database.as_str(), object.as_str()]);
         }
         let mut show = show_stmt(ShowStmtType::Index);
         show.table = Some(table);
@@ -832,11 +833,11 @@ impl<'sql> Parser<'sql> {
     /// Go `"SHOW" OptFull "TABLES" ShowDatabaseNameOpt ShowLikeOrWhereOpt`.
     fn parse_show_tables(&mut self) -> PResult<AdminStmt> {
         let mut show = show_stmt(ShowStmtType::Tables);
-        if self.is_kw("FULL") {
+        if self.is_kw(kw::FULL) {
             self.advance();
             show.full = true;
         }
-        self.expect_kw("TABLES")?;
+        self.expect_kw(kw::TABLES)?;
         show.db_name = self.parse_show_database_name_opt().unwrap_or_default();
         self.parse_show_like_or_where(&mut show)?;
         Ok(AdminStmt::Show(Box::new(show)))
@@ -844,7 +845,7 @@ impl<'sql> Parser<'sql> {
 
     /// Go `"SHOW" "TABLE" "STATUS" ShowDatabaseNameOpt ShowLikeOrWhereOpt`.
     fn parse_show_table_status(&mut self) -> PResult<AdminStmt> {
-        self.expect_kw("TABLE")?;
+        self.expect_kw(kw::TABLE)?;
         self.expect_keyword_or_ident("STATUS")?;
         self.show_with_database_name_opt(ShowStmtType::TableStatus)
     }
@@ -852,14 +853,14 @@ impl<'sql> Parser<'sql> {
     /// Go `parseShowTable` after TABLE: NEXT_ROW_ID takes the bare table;
     /// REGIONS / DISTRIBUTIONS take optional partitions, an index, and WHERE.
     fn parse_show_table_inspection(&mut self) -> PResult<AdminStmt> {
-        self.expect_kw("TABLE")?;
+        self.expect_kw(kw::TABLE)?;
         let mut show = show_stmt(ShowStmtType::TableNextRowId);
         show.table = Some(self.parse_table_name()?);
-        if self.is_kw("NEXT_ROW_ID") {
+        if self.is_kw(kw::NEXT_ROW_ID) {
             self.advance();
             return Ok(AdminStmt::Show(Box::new(show)));
         }
-        if self.is_kw("PARTITION") {
+        if self.is_kw(kw::PARTITION) {
             self.advance();
             self.expect_op("(")?;
             loop {
@@ -872,19 +873,19 @@ impl<'sql> Parser<'sql> {
             }
             self.expect_op(")")?;
         }
-        if self.is_kw("INDEX") {
+        if self.is_kw(kw::INDEX) {
             self.advance();
             show.index_name = self.parse_non_string_ident_like_name()?;
         }
-        show.tp = if self.is_kw("REGIONS") {
+        show.tp = if self.is_kw(kw::REGIONS) {
             ShowStmtType::Regions
-        } else if self.is_kw("DISTRIBUTIONS") {
+        } else if self.is_kw(kw::DISTRIBUTIONS) {
             ShowStmtType::Distributions
         } else {
             return Err(self.err_here("expected NEXT_ROW_ID, REGIONS, or DISTRIBUTIONS"));
         };
         self.advance();
-        if self.is_kw("WHERE") {
+        if self.is_kw(kw::WHERE) {
             self.advance();
             show.r#where = Some(self.parse_expr(prec::NONE)?);
         }
@@ -897,10 +898,10 @@ impl<'sql> Parser<'sql> {
         let mut full = false;
         let mut extended = false;
         loop {
-            if self.is_kw("EXTENDED") && !extended {
+            if self.is_kw(kw::EXTENDED) && !extended {
                 self.advance();
                 extended = true;
-            } else if self.is_kw("FULL") && !full {
+            } else if self.is_kw(kw::FULL) && !full {
                 self.advance();
                 full = true;
             } else {
@@ -911,7 +912,7 @@ impl<'sql> Parser<'sql> {
     }
 
     fn parse_show_columns_tail(&mut self, full: bool, extended: bool) -> PResult<AdminStmt> {
-        if !(self.is_kw("COLUMNS") || self.is_kw("FIELDS")) {
+        if !(self.is_kw(kw::COLUMNS) || self.is_kw(kw::FIELDS)) {
             return Err(self.err_here("expected COLUMNS or FIELDS"));
         }
         self.advance();
@@ -925,7 +926,7 @@ impl<'sql> Parser<'sql> {
         full: bool,
         extended: bool,
     ) -> PResult<AdminStmt> {
-        if self.is_kw("FROM") || self.is_kw("IN") {
+        if self.is_kw(kw::FROM) || self.is_kw(kw::IN) {
             self.advance();
         } else {
             return Err(self.err_here("expected FROM or IN"));
@@ -942,7 +943,7 @@ impl<'sql> Parser<'sql> {
     /// Go consumes an optional `FROM|IN` even when the following token is
     /// EOF, but its empty DBName restores as no clause.
     fn parse_show_database_name_opt(&mut self) -> Option<String> {
-        if !(self.is_kw("FROM") || self.is_kw("IN")) {
+        if !(self.is_kw(kw::FROM) || self.is_kw(kw::IN)) {
             return None;
         }
         self.advance();

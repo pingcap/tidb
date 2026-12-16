@@ -1035,7 +1035,8 @@ impl AffinityFlashbackTest {
 
     /// Go `tableGroupID`.
     fn table_group_id(&mut self, schema: &str, table: &str) -> String {
-        tidb_ddl::ddl_affinity::get_table_affinity_group_id(self.table_id(schema, table))
+        let codec = self.session.region_store().keyspace();
+        tidb_ddl::ddl_affinity::get_table_affinity_group_id(&codec, self.table_id(schema, table))
     }
 
     /// The group IDs of a partitioned table's first two partitions.
@@ -1050,9 +1051,10 @@ impl AffinityFlashbackTest {
         .into_iter()
         .map(|row| row[0].parse().unwrap())
         .collect();
+        let codec = self.session.region_store().keyspace();
         (
-            tidb_ddl::ddl_affinity::get_partition_affinity_group_id(table_id, ids[0]),
-            tidb_ddl::ddl_affinity::get_partition_affinity_group_id(table_id, ids[1]),
+            tidb_ddl::ddl_affinity::get_partition_affinity_group_id(&codec, table_id, ids[0]),
+            tidb_ddl::ddl_affinity::get_partition_affinity_group_id(&codec, table_id, ids[1]),
         )
     }
 
@@ -1553,8 +1555,7 @@ fn flashback_cluster_with_affinity_changes_like_go() {
     // DDL that keeps the expected groups does not block flashback.
     assert_eq!(test.flashback_after(&["alter table tp add column b int"]), None);
     assert_eq!(test.flashback_after(&["create table t2(a int)"]), None);
-    // Go's last case, `alter table tp affinity_policy = 'fixed'`, waits for
-    // the statement's grammar (register row dae13f380e6).
+    assert_eq!(test.flashback_after(&["alter table tp affinity_policy = 'fixed'"]), None);
 }
 
 /// Go `TestFlashbackClusterWithAffinityChanges`'s "missing pre-drop

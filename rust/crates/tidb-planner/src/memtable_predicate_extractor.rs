@@ -147,7 +147,7 @@ impl ExtractHelper {
         for (i, name) in names.iter().enumerate() {
             if name.names.column.lower == col_name {
                 if let Some(column) = schema.columns.get(i) {
-                    extract_cols.insert(column.unique_id, name.names.column.lower.clone());
+                    extract_cols.insert(column.unique_id, name.names.column.lower.to_string());
                 }
             }
         }
@@ -688,7 +688,7 @@ impl ExtractHelper {
                 return (Vec::new(), true, BTreeMap::new());
             }
             if !values.is_empty() {
-                cols.insert(col_name.clone(), values);
+                cols.insert(col_name.to_string(), values);
             }
         }
         (remained, false, cols)

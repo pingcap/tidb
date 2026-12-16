@@ -15,6 +15,7 @@
 //! Creation-side `CREATE TABLE ... SPLIT` parser leaf.
 
 use tidb_ast::{CreateTableSplit, CreateTableSplitTarget};
+use tidb_lexer::kw;
 
 use crate::{PResult, Parser};
 
@@ -25,23 +26,23 @@ impl<'sql> Parser<'sql> {
     /// before CTAS and ON COMMIT, matching `ast.CreateTableStmt.Restore`.
     pub(super) fn parse_create_table_splits(&mut self) -> PResult<Vec<CreateTableSplit>> {
         let mut splits = Vec::new();
-        while self.is_kw("SPLIT") {
+        while self.is_kw(kw::SPLIT) {
             self.advance();
             // Go accepts but canonicalizes away the optional REGION word.
-            if self.is_kw("REGION") {
+            if self.is_kw(kw::REGION) {
                 self.advance();
             }
-            let target = if self.is_kw("PRIMARY") {
+            let target = if self.is_kw(kw::PRIMARY) {
                 self.advance();
-                self.expect_kw("KEY")?;
+                self.expect_kw(kw::KEY)?;
                 CreateTableSplitTarget::PrimaryKey
-            } else if self.is_kw("INDEX") {
+            } else if self.is_kw(kw::INDEX) {
                 self.advance();
                 CreateTableSplitTarget::Index(self.parse_non_string_ident_like_name()?)
-            } else if self.is_kw("TABLE") {
+            } else if self.is_kw(kw::TABLE) {
                 self.advance();
                 CreateTableSplitTarget::Table
-            } else if self.is_kw("BY") || self.is_kw("BETWEEN") {
+            } else if self.is_kw(kw::BY) || self.is_kw(kw::BETWEEN) {
                 // Go's `parseSplitIndexOption` treats the value grammar as
                 // the implicit table-level target.
                 CreateTableSplitTarget::Table

@@ -44,7 +44,7 @@ pub(crate) fn get_partition_ids_after_pruning(
     let info = info.ok_or_else(|| {
         ExecError::Internal("physPlanPartInfo in getPartitionIDsAfterPruning must not be nil".into())
     })?;
-    let partition_names: Vec<String> = info.partition_names.iter().map(|name| name.original.clone()).collect();
+    let partition_names: Vec<String> = info.partition_names.iter().map(|name| name.original.to_string()).collect();
     let idx_arr = crate::driver::planner_bridge::partition_pruning(
         is,
         table_info.id,

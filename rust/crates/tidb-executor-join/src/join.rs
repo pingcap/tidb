@@ -2245,10 +2245,6 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         Ok(())
     }
 
-    pub fn set_vectorized_expression(&mut self, enabled: bool) {
-        self.vectorized = enabled;
-    }
-
     /// Install the order selected by physical planning. Both children must
     /// deliver it; their sort/index choice belongs to the planner.
     pub fn set_merge_plan(&mut self, plan: crate::merge_join_plan::MergeJoinPlan) {

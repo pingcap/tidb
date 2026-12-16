@@ -45,7 +45,7 @@ fn json_comparison_parses_an_explicit_cast_string_as_a_document() {
 
     struct JsonColumn;
     impl ColumnResolver for JsonColumn {
-        fn resolve(&self, path: &[String]) -> Option<(usize, FieldType, i64)> {
+        fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
             (path.last()? == "j").then(|| (0, FieldType::new(FieldTypeCode::Json), 1))
         }
 
@@ -124,7 +124,7 @@ fn eval_over_date_column(sql: &str, code: tidb_datatype::FieldTypeCode, literal:
 
     struct Resolver(FieldType);
     impl crate::column_resolver::ColumnResolver for Resolver {
-        fn resolve(&self, path: &[String]) -> Option<(usize, FieldType, i64)> {
+        fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
             (path.last()? == "d").then(|| (0, self.0.clone(), 1))
         }
         fn time_zone(&self) -> tidb_datatype::SessionTimeZone {

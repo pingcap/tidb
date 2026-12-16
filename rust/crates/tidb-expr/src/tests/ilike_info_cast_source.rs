@@ -225,7 +225,7 @@ struct InfoSession {
 }
 
 impl Columns for InfoSession {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
 
@@ -356,7 +356,7 @@ fn test_current_resource_group() {
 #[test]
 fn test_current_resource_group_ast_path() {
     let expression = tidb_ast::Expr::Func {
-        name: "CURRENT_RESOURCE_GROUP".to_owned(),
+        name: "CURRENT_RESOURCE_GROUP".into(),
         args: Vec::new(),
         origin_position: 0,
     };

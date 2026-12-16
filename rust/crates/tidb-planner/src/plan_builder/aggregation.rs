@@ -323,8 +323,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         fields: &mut Vec<ProjectionField>,
         having: Option<&mut Expr>,
         order_by: &mut [OrderItem],
-        names: &[FieldName],
-        outer_schema: &Schema,
+        names: &std::sync::Arc<Vec<FieldName>>,
+        outer_schema: &std::sync::Arc<Schema>,
     ) -> Result<Vec<Expr>, PlanError> {
         let mut lifted = Vec::new();
         let mut clauses: Vec<&mut Expr> = Vec::new();
@@ -415,7 +415,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     fn subquery_source_scope(
         &mut self,
         select: &SelectStmt,
-    ) -> Result<(Schema, Vec<FieldName>), PlanError> {
+    ) -> Result<(std::sync::Arc<Schema>, std::sync::Arc<Vec<FieldName>>), PlanError> {
         let handle_depth = self.handle_helper.depth();
         let cte_depth = self.outer_ctes.len();
         let result = (|| {
@@ -430,8 +430,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         }
         self.outer_ctes.truncate(cte_depth);
         let plan = result?;
-        let schema = plan.schema().cloned().unwrap_or_default();
-        let names = plan.output_names().to_vec();
+        let schema = plan.schema_shared().cloned().unwrap_or_default();
+        let names = plan.output_names_shared().cloned().unwrap_or_default();
         plan.dismantle();
         Ok((schema, names))
     }
@@ -455,8 +455,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     fn lift_correlated_aggregates_in_query(
         &mut self,
         query: &mut tidb_ast::QueryStmt,
-        outer: (&Schema, &[FieldName]),
-        scopes: &mut Vec<(Schema, Vec<FieldName>)>,
+        outer: (&std::sync::Arc<Schema>, &std::sync::Arc<Vec<FieldName>>),
+        scopes: &mut Vec<(std::sync::Arc<Schema>, std::sync::Arc<Vec<FieldName>>)>,
         slot_base: usize,
         lifted: &mut Vec<Expr>,
     ) -> Result<(), PlanError> {
@@ -473,8 +473,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     fn lift_correlated_aggregates_in_set_opr(
         &mut self,
         set_opr: &mut tidb_ast::SetOprStmt,
-        outer: (&Schema, &[FieldName]),
-        scopes: &mut Vec<(Schema, Vec<FieldName>)>,
+        outer: (&std::sync::Arc<Schema>, &std::sync::Arc<Vec<FieldName>>),
+        scopes: &mut Vec<(std::sync::Arc<Schema>, std::sync::Arc<Vec<FieldName>>)>,
         slot_base: usize,
         lifted: &mut Vec<Expr>,
     ) -> Result<(), PlanError> {
@@ -503,8 +503,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     fn lift_correlated_aggregates_in_select(
         &mut self,
         select: &mut SelectStmt,
-        outer: (&Schema, &[FieldName]),
-        scopes: &mut Vec<(Schema, Vec<FieldName>)>,
+        outer: (&std::sync::Arc<Schema>, &std::sync::Arc<Vec<FieldName>>),
+        scopes: &mut Vec<(std::sync::Arc<Schema>, std::sync::Arc<Vec<FieldName>>)>,
         slot_base: usize,
         lifted: &mut Vec<Expr>,
     ) -> Result<(), PlanError> {
@@ -514,7 +514,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // only once the current block's aggregation fills its slot.
         let depth = self.outer_schemas.len();
         self.outer_schemas.push(outer.0.clone());
-        self.outer_names.push(outer.1.to_vec());
+        self.outer_names.push(outer.1.clone());
         for (schema, names) in scopes.iter() {
             self.outer_schemas.push(schema.clone());
             self.outer_names.push(names.clone());
@@ -572,8 +572,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     fn lift_correlated_aggregates_in_expr(
         &mut self,
         expr: &mut Expr,
-        outer: (&Schema, &[FieldName]),
-        scopes: &mut Vec<(Schema, Vec<FieldName>)>,
+        outer: (&std::sync::Arc<Schema>, &std::sync::Arc<Vec<FieldName>>),
+        scopes: &mut Vec<(std::sync::Arc<Schema>, std::sync::Arc<Vec<FieldName>>)>,
         slot_base: usize,
         lifted: &mut Vec<Expr>,
     ) -> Result<(), PlanError> {
@@ -629,8 +629,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     fn lift_correlated_aggregates_in_join(
         &mut self,
         join: &mut tidb_ast::Join,
-        outer: (&Schema, &[FieldName]),
-        scopes: &mut Vec<(Schema, Vec<FieldName>)>,
+        outer: (&std::sync::Arc<Schema>, &std::sync::Arc<Vec<FieldName>>),
+        scopes: &mut Vec<(std::sync::Arc<Schema>, std::sync::Arc<Vec<FieldName>>)>,
         slot_base: usize,
         lifted: &mut Vec<Expr>,
     ) -> Result<(), PlanError> {
@@ -679,7 +679,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
 fn reads_only_the_current_block(
     aggregate: &Expr,
     outer_names: &[FieldName],
-    scopes: &[(Schema, Vec<FieldName>)],
+    scopes: &[(std::sync::Arc<Schema>, std::sync::Arc<Vec<FieldName>>)],
 ) -> bool {
     let args: &[Expr] = match aggregate {
         Expr::Aggregate { args, .. } | Expr::GroupConcat { args, .. } => args,
@@ -748,7 +748,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // Go ValueExpr stores booleans as int64, and parser ByItem
             // converts that value to a position before group resolution.
             if let Expr::Bool(value) = expr {
-                expr = Expr::Int(usize::from(value).to_string());
+                expr = Expr::Int(tidb_ast::ToSmolStr::to_smolstr(&usize::from(value)));
             }
             // `gbyResolver.Enter`'s `exprDepth == 1` test: only a TOP-LEVEL
             // integer is a position.
@@ -821,7 +821,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     error = Some(PlanError::from(
                         tidb_plannererrors::ERR_ILLEGAL_REFERENCE
                             .gen_with_stack_by_args(&[
-                                (path.last().cloned().unwrap_or_default()).into(),
+                                (path.last().map(ToString::to_string).unwrap_or_default()).into(),
                                 "reference to group function".into(),
                             ]),
                     ));
@@ -829,7 +829,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     error = Some(PlanError::from(
                         tidb_plannererrors::ERR_ILLEGAL_REFERENCE
                             .gen_with_stack_by_args(&[
-                                (path.last().cloned().unwrap_or_default()).into(),
+                                (path.last().map(ToString::to_string).unwrap_or_default()).into(),
                                 "reference to window function".into(),
                             ]),
                     ));
@@ -888,7 +888,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 let mut markers = markers.clone();
                 markers.insert(
                     MarkerKind::Column,
-                    snapshot_schema_and_names(&plan).0.columns,
+                    snapshot_schema_and_names(&plan).0.columns.clone(),
                 );
                 self.rewrite_scalar_with_plan(&item, &plan, &markers)?
             } else {
@@ -913,7 +913,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
 /// continue and is what [`ProjectionField::hidden`] carries.
 #[must_use]
 pub fn resolve_from_select_fields(
-    path: &[String],
+    path: &[tidb_ast::Name],
     fields: &[ProjectionField],
     ignore_as_name: bool,
 ) -> Result<Option<usize>, PlanError> {
@@ -982,7 +982,7 @@ pub fn resolve_from_select_fields(
 
 /// Go `ast.ColumnName.Match`: two written names denote the same column when
 /// every qualifier both of them carry agrees.
-fn column_paths_match(left: &[String], right: &[String]) -> bool {
+fn column_paths_match(left: &[tidb_ast::Name], right: &[tidb_ast::Name]) -> bool {
     let mut pairs = left.iter().rev().zip(right.iter().rev());
     pairs.all(|(l, r)| super::lower_name_matches(l, r))
 }
@@ -1110,15 +1110,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             if matches_group_by {
                 if let Some(source) = find_field_name(names, &path) {
                     let name = &names[source];
-                    let mut canonical = Vec::with_capacity(3);
+                    let mut canonical_path = tidb_ast::NamePath::new();
                     if !name.names.database.original.is_empty() {
-                        canonical.push(name.names.database.original.clone());
+                        canonical_path.push(name.names.database.original.as_str());
                     }
                     if !name.names.table.original.is_empty() {
-                        canonical.push(name.names.table.original.clone());
+                        canonical_path.push(name.names.table.original.as_str());
                     }
-                    canonical.push(name.names.column.original.clone());
-                    let canonical_path = canonical;
+                    canonical_path.push(name.names.column.original.as_str());
                     let canonical = Expr::Column(canonical_path.clone());
                     // Go `resolveFromPlan`'s final loop: ANY select field (the
                     // list's own or an auxiliary one appended earlier) that is
@@ -1247,8 +1246,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         &mut self,
         plan: LogicalPlan,
         operand: &Expr,
-        schema: &mut Schema,
-        names: &mut Vec<FieldName>,
+        schema: &mut std::sync::Arc<Schema>,
+        names: &mut std::sync::Arc<Vec<FieldName>>,
         markers: &BTreeMap<MarkerKind, Vec<Column>>,
     ) -> Result<(LogicalPlan, Expression), PlanError> {
         let mut scratch = Self::clause_scratch(operand);
@@ -1336,7 +1335,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 field_type.set_charset_name(separator.charset.clone());
                 field_type.set_collation_name(separator.collation.clone());
                 built_args.push(Expression::Constant(tidb_expr::constant::Constant::new(
-                    tidb_datatype::Datum::new_string_datum(separator.value.clone()),
+                    tidb_datatype::Datum::new_string_datum(separator.value.as_bytes()),
                     field_type,
                 )));
             }
@@ -1355,7 +1354,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 let position = match &item.expr {
                     Expr::Int(digits) => Some((
                         digits.parse::<usize>().unwrap_or(usize::MAX),
-                        digits.clone(),
+                        digits.to_string(),
                     )),
                     Expr::ParamMarker {
                         value: Some(value), ..
@@ -1562,7 +1561,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         aggregation.prefer_agg_to_cop = self.hints.prefer_agg_to_cop;
         aggregation.base.set_children(vec![child]);
         aggregation.base.base.set_schema(Some(Schema::new(columns)));
-        aggregation.base.base.set_output_names(names);
+        aggregation.base.base.set_output_names_shared(Some(names));
         Ok(LogicalPlan::Aggregation(aggregation))
     }
 

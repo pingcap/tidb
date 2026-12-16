@@ -158,7 +158,7 @@ impl ScopeResolver<'_> {
     /// truncation message renders. The rewritten `Expression` keeps only an
     /// index and a unique id, so the name has to be read here, where the
     /// scope still knows which table the reference bound to.
-    pub fn orig_name(&self, path: &[String]) -> Option<String> {
+    pub fn orig_name(&self, path: &[tidb_ast::Name]) -> Option<tidb_ast::Name> {
         let (index, _, _) = self.resolve(path)?;
         let table =
             self.scope.tables.iter().find(|table| {
@@ -166,12 +166,13 @@ impl ScopeResolver<'_> {
             })?;
         let column = table.columns.get(index - table.offset)?;
         let database = table.database.as_deref()?;
-        Some(format!(
-            "{}.{}.{}",
-            database.go_to_lower(),
-            table.name.go_to_lower(),
-            column.0.go_to_lower()
-        ))
+        let mut name = tidb_ast::NameBuilder::new();
+        name.push_str(&tidb_hack::go_to_lower_cow(database));
+        name.push('.');
+        name.push_str(&tidb_hack::go_to_lower_cow(&table.name));
+        name.push('.');
+        name.push_str(&tidb_hack::go_to_lower_cow(&column.0));
+        Some(name.finish())
     }
 }
 
@@ -286,7 +287,7 @@ impl ColumnResolver for ScopeResolver<'_> {
         }
     }
 
-    fn resolve(&self, path: &[String]) -> Option<(usize, FieldType, i64)> {
+    fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
         let (schema, qualifier, name) = match path {
             [name] => (None, None, name),
             [table, name] => (None, Some(table), name),
@@ -327,7 +328,7 @@ impl ColumnResolver for ScopeResolver<'_> {
         Some((index, ft, (index + 1) as i64))
     }
 
-    fn orig_name(&self, path: &[String]) -> Option<String> {
+    fn orig_name(&self, path: &[tidb_ast::Name]) -> Option<tidb_ast::Name> {
         Self::orig_name(self, path)
     }
 

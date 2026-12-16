@@ -711,7 +711,7 @@ impl LogicalJoin {
         predicates: Vec<Expression>,
         left_schema: &Schema,
         right_schema: &Schema,
-        all_join_leaf: &[Schema],
+        all_join_leaf: &[std::sync::Arc<Schema>],
         opts: &SubstituteOptions<'_>,
         simplify: impl Fn(
             Vec<Expression>,
@@ -1017,7 +1017,7 @@ impl LogicalJoin {
         condition: &Expression,
         left_schema: &Schema,
         right_schema: &Schema,
-        all_join_leaf: &[Schema],
+        all_join_leaf: &[std::sync::Arc<Schema>],
         derive_left: bool,
         derive_right: bool,
         can_left_push_down: bool,
@@ -1097,7 +1097,7 @@ impl LogicalJoin {
     /// child's join keys cover one of its own keys — the join then matches at
     /// most one row from that other side. The null-filling side is excluded,
     /// because a manufactured NULL row destroys uniqueness.
-    pub fn build_key_info(&self, self_schema: &mut Schema, child_schema: &[Schema]) {
+    pub fn build_key_info(&self, self_schema: &mut Schema, child_schema: &[std::sync::Arc<Schema>]) {
         schema_producer::propagate_child_keys(self_schema, child_schema);
         match self.join_type {
             LogicalJoinType::Semi

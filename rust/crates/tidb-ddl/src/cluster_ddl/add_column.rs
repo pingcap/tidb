@@ -400,7 +400,7 @@ pub(super) fn on_add_column(
     if matches!(next, SchemaState::DELETE_ONLY | SchemaState::PUBLIC) {
         check_table_info_valid(&info)?;
     }
-    let mut write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+    let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
     if next != SchemaState::PUBLIC {
         active.job.schema_state = next;
         if next == SchemaState::WRITE_REORGANIZATION {

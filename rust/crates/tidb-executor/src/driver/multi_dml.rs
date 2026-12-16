@@ -231,18 +231,6 @@ pub(crate) fn run_multi_update(
             )
         })
         .collect::<Result<_, _>>()?;
-    let field_types: Vec<FieldType> = plan
-        .schema()
-        .ok_or_else(|| DriverError::unsupported("a multi-table read has no schema"))?
-        .columns
-        .iter()
-        .map(|column| {
-            column
-                .ret_type
-                .clone()
-                .ok_or_else(|| DriverError::unsupported("a multi-table read column has no type"))
-        })
-        .collect::<Result<_, _>>()?;
     let delete_layout: Vec<tidb_planner_core_operator_physicalop::DeleteTablePos> = tables
         .iter()
         .map(|table| tidb_planner_core_operator_physicalop::DeleteTablePos {
@@ -322,7 +310,7 @@ pub(crate) fn run_multi_update(
     // Go `UpdateExec.writeRows`: first matched rows per target-table
     // position, aggregated at Close.
     let mut write_rows = vec![0u64; targets.len()];
-    let split = delete_source_splitter(&delete_layout, catalog, ctx, true)?;
+    let split = delete_source_splitter(&delete_layout, catalog, ctx)?;
     let mut row_index = 0usize;
     // Go `UpdateExec.updateRows`: each row is composed and written before the
     // child is asked for its next chunk.
@@ -331,10 +319,9 @@ pub(crate) fn run_multi_update(
         catalog,
         ctx,
         dml,
-        |catalog, row| {
+        |catalog, row, source_row| {
             let row = split(row)?;
         let ids = &row.ids;
-        let chunk = row_chunk(&row.raw, &field_types)?;
         let evaluated = assigns
             .iter()
             .map(|assign| {
@@ -348,7 +335,7 @@ pub(crate) fn run_multi_update(
                     .and_then(Option::as_ref)
                     .ok_or_else(|| DriverError::unsupported("an UPDATE assignment was not planned"))?;
                 let value = expression
-                    .eval(ctx, chunk.get_row(0))
+                    .eval(ctx, source_row)
                     .map_err(|error| DriverError::Exec(ExecError::Eval(error)))?;
                 if extra {
                     return Ok(None);
@@ -458,7 +445,7 @@ pub(crate) fn run_multi_update(
                 matched_rows += 1;
                 write_rows[slot] += 1;
             }
-            on_update_now[slot].apply(old, new, ctx, chunk.get_row(0))?;
+            on_update_now[slot].apply(old, new, ctx, Some(source_row))?;
             collect_stats.before_write();
             let outcome = records.write(
                 catalog,
@@ -757,20 +744,16 @@ impl tidb_hack::MapValueLayout for HandleInfoPair {
 struct DeleteSourceRow {
     ids: Vec<Option<TableHandle>>,
     stored: Vec<Vec<Datum>>,
-    /// The read's row as the planner's expressions see it; kept only when
-    /// the caller evaluates assignments over it (a multi-table UPDATE).
-    raw: Vec<Datum>,
 }
 
 /// Splits a multi-table write's read row by the table layouts the planner
 /// decided (`logical_plan_builder.go:6200`): each target's row identity and
-/// stored columns, with the joined row itself when `keep_raw` (an UPDATE
-/// evaluates its assignments over it).
+/// stored columns. An UPDATE evaluates its assignments over the read's own
+/// chunk row.
 fn delete_source_splitter<'a>(
     tables: &'a [tidb_planner_core_operator_physicalop::DeleteTablePos],
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
-    keep_raw: bool,
 ) -> Result<impl Fn(Vec<Datum>) -> Result<DeleteSourceRow, DriverError> + 'a, DriverError> {
     use tidb_planner_core_operator_physicalop::DeleteHandle;
     let kv_tables = tables
@@ -824,8 +807,7 @@ fn delete_source_splitter<'a>(
             }
             stored.push(part);
         }
-        let raw = if keep_raw { row } else { Vec::new() };
-        Ok(DeleteSourceRow { ids, stored, raw })
+        Ok(DeleteSourceRow { ids, stored })
     })
 }
 
@@ -841,7 +823,7 @@ fn visit_delete_source_rows(
     dml: &super::physical_builder::DmlExec,
     mut visit: impl FnMut(DeleteSourceRow, i64) -> Result<(), DriverError>,
 ) -> Result<(), DriverError> {
-    let split = delete_source_splitter(tables, catalog, ctx, false)?;
+    let split = delete_source_splitter(tables, catalog, ctx)?;
     super::physical_builder::execute_dml_source(
         plan,
         catalog,

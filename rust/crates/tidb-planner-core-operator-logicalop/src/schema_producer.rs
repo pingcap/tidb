@@ -139,7 +139,7 @@ pub fn inline_projection(schema: &mut Schema, parent_used_cols: &[Column]) -> Ve
 ///
 /// The `BaseLogicalPlan.BuildKeyInfo` half Go calls first is the `maxOneRow`
 /// propagation, which stays on [`crate::LogicalPlan::build_key_info`].
-pub fn propagate_child_keys(self_schema: &mut Schema, child_schema: &[Schema]) {
+pub fn propagate_child_keys(self_schema: &mut Schema, child_schema: &[std::sync::Arc<Schema>]) {
     self_schema.pk_or_uk.clear();
     if child_schema.len() != 1 {
         return;

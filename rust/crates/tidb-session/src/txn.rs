@@ -285,10 +285,6 @@ pub(crate) const fn server_status_2_str_static(in_trans: bool, autocommit: bool)
     }
 }
 
-pub(crate) fn server_status_2_str(in_trans: bool, autocommit: bool) -> String {
-    server_status_2_str_static(in_trans, autocommit).to_owned()
-}
-
 impl Session {
     /// Go `SessionVars.IsAutocommit()`: whether each statement stands on its
     /// own, or joins a transaction the session keeps open for it.
@@ -406,17 +402,25 @@ impl Session {
     }
 
     pub(crate) fn read_committed_locking(&self) -> bool {
-        self.txn_ctx.as_ref().map_or_else(
-            || match self.vars.txn_isolation_level_one_shot_in_use() {
-                // Go `IsIsolation` adopts a waiting `SET TRANSACTION` level.
-                Some(level) => level.eq_ignore_ascii_case("READ-COMMITTED"),
-                None => self
-                    .vars
-                    .system_value("transaction_isolation")
-                    .is_ok_and(|value| value.eq_ignore_ascii_case("READ-COMMITTED")),
-            },
-            |txn| txn.isolation.eq_ignore_ascii_case("READ-COMMITTED"),
-        )
+        self.is_isolation("READ-COMMITTED")
+    }
+
+    /// Go `SessionVars.IsIsolation`: the open transaction's level
+    /// (`TxnCtx.Isolation`), else a waiting `SET TRANSACTION` level, else
+    /// `transaction_isolation`.
+    pub(crate) fn is_isolation(&self, isolation: &str) -> bool {
+        // Go: `if s.TxnCtx.Isolation != ""`; a transaction that never set
+        // its level (a stale read's) falls through like no transaction.
+        if let Some(txn) = self.txn_ctx.as_ref().filter(|txn| !txn.isolation.is_empty()) {
+            return txn.isolation.eq_ignore_ascii_case(isolation);
+        }
+        match self.vars.txn_isolation_level_one_shot_in_use() {
+            Some(level) => level.eq_ignore_ascii_case(isolation),
+            None => self
+                .vars
+                .system_value("transaction_isolation")
+                .is_ok_and(|value| value.eq_ignore_ascii_case(isolation)),
+        }
     }
 
     /// The transaction mode a statement will use, including autocommit.
@@ -546,11 +550,6 @@ impl Session {
     /// version the transaction manager must answer.
     pub fn set_assert_txn_info_schema(&mut self, version: Option<i64>) {
         self.assert_txn_info_schema = version;
-    }
-
-    /// Go `SetValue(sessiontxn.AssertTxnInfoSchemaAfterRetryKey, is)`.
-    pub fn set_assert_txn_info_schema_after_retry(&mut self, version: Option<i64>) {
-        self.assert_txn_info_schema_after_retry = version;
     }
 
     /// Go `sessiontxn.RecordAssert(sctx, name, true)`.
@@ -748,21 +747,21 @@ impl Session {
             // plus the duration.
             let stale = self.stale_tso_now.take();
             let today = self.eval_value(&tidb_ast::Expr::Func {
-                name: "CURDATE".to_owned(),
+                name: "CURDATE".into(),
                 args: Vec::new(),
                 origin_position: 0,
             });
             self.stale_tso_now = stale;
             let today = today?.sql_string().unwrap_or_default();
             let timestamp = self.eval_value(&tidb_ast::Expr::Func {
-                name: "TIMESTAMP".to_owned(),
+                name: "TIMESTAMP".into(),
                 args: vec![tidb_ast::Expr::String(today), tidb_ast::Expr::String(text)],
                 origin_position: 0,
             })?;
             text = timestamp.sql_string().unwrap_or_default();
         }
         let unix_call = |text: &str| tidb_ast::Expr::Func {
-            name: "UNIX_TIMESTAMP".to_owned(),
+            name: "UNIX_TIMESTAMP".into(),
             args: vec![tidb_ast::Expr::String(text.to_owned())],
             origin_position: 0,
         };
@@ -1149,15 +1148,6 @@ impl Session {
         body: impl FnOnce(&mut SessionExtendedInfoSchema) -> Result<T, DriverError>,
     ) -> Result<T, DriverError> {
         self.with_committed_snapshot(|session| session.with_catalog_mut(body))?
-    }
-
-    /// Go's durable DDL executor uses the shared infoschema, without local
-    /// temporary names. Global temporary row storage remains session-owned.
-    pub(crate) fn with_persistent_catalog_mut<T>(
-        &mut self,
-        body: impl FnOnce(&mut SessionExtendedInfoSchema) -> Result<T, DriverError>,
-    ) -> Result<T, DriverError> {
-        self.with_catalog_scope(false, body)
     }
 
     /// Select the name scope while retaining the shared storage overlay lifecycle.

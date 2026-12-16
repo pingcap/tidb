@@ -1275,37 +1275,6 @@ impl Drop for IndexRangeCursor {
     }
 }
 
-pub(crate) fn insert_extra_handle(
-    mut row: Vec<Datum>,
-    slot: usize,
-    handle: &TableHandle,
-) -> Vec<Datum> {
-    let value = match integer_record_handle(&handle.record_handle()) {
-        Some(value) => Datum::Int(value),
-        // Fail-closed rather than inventing a rowid a heap table cannot have.
-        None => Datum::Null,
-    };
-    if slot == row.len() {
-        row.push(value);
-    } else if let Some(cell) = row.get_mut(slot) {
-        *cell = value;
-    }
-    row
-}
-
-/// The integer inside a record handle, through a partition's wrapper.
-///
-/// A partitioned heap table's rows are keyed by `(partition_id, handle)`, and
-/// Go's `_tidb_rowid` reports the handle -- which is why the same rowid
-/// recurs across partitions, as the source corpus's own comments note.
-fn integer_record_handle(handle: &RecordHandle) -> Option<i64> {
-    match handle {
-        RecordHandle::Int(value) => Some(*value),
-        RecordHandle::Partition { handle, .. } => integer_record_handle(handle),
-        RecordHandle::Common(_) => None,
-    }
-}
-
 /// The executor's constructors of a [`RowDecodeContext`], over its own
 /// statement context: a zone-only context for callers not yet migrated to a
 /// caller class, and the test fixture's.

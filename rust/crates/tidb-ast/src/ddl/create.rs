@@ -90,11 +90,11 @@ pub struct CreateTableStmt {
     /// Whether `IF NOT EXISTS` was specified.
     pub if_not_exists: bool,
     /// The table name path.
-    pub name: Vec<String>,
+    pub name: crate::NamePath,
     /// The source table for `CREATE [TEMPORARY] TABLE target LIKE source`.
     /// A present value means this statement has no column list, constraints,
     /// or table options.
-    pub like_table: Option<Vec<String>>,
+    pub like_table: Option<crate::NamePath>,
     /// The declared columns, in order.
     pub columns: Vec<ColumnDef>,
     /// The declared table-level constraints (`PRIMARY KEY`/`UNIQUE`/basic
@@ -334,7 +334,7 @@ impl CreateTableStmt {
     }
 }
 
-fn push_name_path_bytes(out: &mut Vec<u8>, path: &[String]) {
+fn push_name_path_bytes(out: &mut Vec<u8>, path: &[crate::Name]) {
     for (index, part) in path.iter().enumerate() {
         if index > 0 {
             out.push(b'.');

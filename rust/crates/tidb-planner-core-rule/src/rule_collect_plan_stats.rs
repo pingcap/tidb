@@ -1149,7 +1149,7 @@ mod tests {
             .base
             .base
             .set_schema(Some(Schema::new(vec![first.clone(), second.clone()])));
-        source.table_columns = vec![first.clone(), second];
+        source.table_columns = std::sync::Arc::new(vec![first.clone(), second]);
         source.set_table_indices(vec![
             tidb_model::GoShared::new(tidb_model::IndexInfo {
                 id: 101,

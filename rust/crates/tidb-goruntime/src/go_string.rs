@@ -350,6 +350,38 @@ impl GoString {
     /// Returns the unchanged source bytes.
     #[inline]
     #[must_use]
+    /// Whether [`Self::overwrite_unique`] can replace this string's bytes
+    /// with `len` others in place: it alone owns a copied buffer of exactly
+    /// that length.
+    #[must_use]
+    pub fn can_overwrite(&mut self, len: usize) -> bool {
+        match &mut self.0 {
+            GoStringBacking::Copy(bytes, range) => {
+                range.len() == len && range.start == 0 && bytes.len() == len && Arc::get_mut(bytes).is_some()
+            }
+            _ => false,
+        }
+    }
+
+    /// Replaces this string's bytes in place when [`Self::can_overwrite`];
+    /// `false` (and unchanged) otherwise. No other string sees the change:
+    /// only an unshared buffer is written.
+    pub fn overwrite_unique(&mut self, source: &[u8]) -> bool {
+        if !self.can_overwrite(source.len()) {
+            return false;
+        }
+        let GoStringBacking::Copy(bytes, _) = &mut self.0 else {
+            return false;
+        };
+        match Arc::get_mut(bytes) {
+            Some(buffer) => {
+                buffer.copy_from_slice(source);
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn as_bytes(&self) -> &[u8] {
         match &self.0 {
             GoStringBacking::Empty => &[],

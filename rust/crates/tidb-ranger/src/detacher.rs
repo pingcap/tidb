@@ -2013,6 +2013,7 @@ pub fn detach_partition_range_with_fallback_handler(
     cols: &[tidb_expr::column::Column],
     lengths: &[i64],
     range_max_size: i64,
+    eval_expression: &ExpressionEvaluator<'_>,
     handler: &tidb_context::RangeFallbackHandler,
     options: RangerOptions,
 ) -> Result<DetachRangeResult, super::points::PointBuilderError> {
@@ -2023,7 +2024,7 @@ pub fn detach_partition_range_with_fallback_handler(
         range_max_size,
         false,
         false,
-        &super::points::evaluate_static,
+        eval_expression,
         Some(handler),
         options,
     )

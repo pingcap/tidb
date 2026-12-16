@@ -100,6 +100,11 @@ pub struct PdStoreMeta {
 /// Go `kv.SplittableStore` with the reads `SHOW TABLE ... REGIONS` and
 /// `TABLESAMPLE REGIONS()` make of the store's region cache and PD.
 pub trait RegionStore: Send + Sync + std::fmt::Debug {
+    /// The store codec's keyspace for PD rules and affinity groups.
+    fn keyspace(&self) -> tikv_client::request::Keyspace {
+        tikv_client::request::Keyspace::Disable
+    }
+
     /// client-go `SplitRegions(keys, scatter, tableID)`: the ids of the
     /// regions the split produced -- one per region it created, as client-go
     /// drops each response's last region -- and the error that stopped it

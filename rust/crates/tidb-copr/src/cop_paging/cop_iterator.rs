@@ -1460,7 +1460,7 @@ mod tests {
         // Go `TestBuildCopIteratorWithRowCountHint` 7e6543dfffb cases (concurrency 1).
         let source = |internal: bool, source_type: &str| tidb_kv::RequestSource {
             internal,
-            source_type: source_type.to_string(),
+            source_type: source_type.to_string().into(),
             ..tidb_kv::RequestSource::default()
         };
         for (name, request_source, want) in [

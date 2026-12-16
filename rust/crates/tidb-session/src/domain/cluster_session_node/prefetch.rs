@@ -155,11 +155,7 @@ fn set_resource_group_tagger_for_multi_stmt_prefetch(
     let sql_digest = digest.as_bytes().to_vec();
     let context = tidb_kv::StatementKvContextCell::default();
     context.publish(tidb_kv::StatementKvContext {
-        resource_group_tagger: Some(std::sync::Arc::new(move || {
-            let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(keyspace.name_bytes());
-            tagger.set_sql_digest(&sql_digest);
-            tagger
-        })),
+        resource_group_tagger: Some(std::sync::Arc::new(tidb_kv::KeyspaceSqlDigestTagger { keyspace, sql_digest })),
         ..tidb_kv::StatementKvContext::default()
     });
     snapshot.set_statement_kv_context(&context);

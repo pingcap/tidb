@@ -228,7 +228,7 @@ pub(super) fn on_create_table(
     let database_id = database.read().id;
     let schema = database.read().name.original().to_owned();
     let has_foreign_keys = !info.foreign_keys.is_empty();
-    let mut mutations = Vec::new();
+    let mutations = Vec::new();
     let mut placement_bundles = Vec::new();
     let finished = match info.state {
         SchemaState::NONE | SchemaState::PUBLIC => {

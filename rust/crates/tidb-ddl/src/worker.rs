@@ -104,7 +104,7 @@ pub trait ClusterDdl: Send + Sync {
     /// Go `executor.RecoverTable`.
     fn recover_table(
         &self,
-        table: &Option<Vec<String>>,
+        table: &Option<tidb_ast::NamePath>,
         job_id: i64,
         new_name: &str,
         flashback: bool,
@@ -207,7 +207,7 @@ pub trait ClusterDdl: Send + Sync {
     /// Go `executor.CleanupTableLock`.
     fn cleanup_table_lock(
         &self,
-        tables: &[Vec<String>],
+        tables: &[tidb_ast::NamePath],
         current_db: &str,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, SqlQueryError>;
@@ -324,7 +324,7 @@ pub trait ClusterDdl: Send + Sync {
     /// Go `executor.TruncateTable`.
     fn truncate_table(
         &self,
-        statement: &[String],
+        statement: &[tidb_ast::Name],
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
     ) -> Result<ClusterDdlReport, SqlQueryError>;
@@ -429,7 +429,7 @@ pub trait ClusterDdl: Send + Sync {
     /// Go `executor.DropView`.
     fn drop_view(
         &self,
-        names: &[Vec<String>],
+        names: &[tidb_ast::NamePath],
         if_exists: bool,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
@@ -3922,7 +3922,7 @@ where
 
     fn recover_table(
         &self,
-        table: &Option<Vec<String>>,
+        table: &Option<tidb_ast::NamePath>,
         job_id: i64,
         new_name: &str,
         flashback: bool,
@@ -4054,7 +4054,7 @@ where
 
     fn cleanup_table_lock(
         &self,
-        tables: &[Vec<String>],
+        tables: &[tidb_ast::NamePath],
         current_db: &str,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, SqlQueryError> {
@@ -4243,7 +4243,7 @@ where
 
     fn drop_view(
         &self,
-        names: &[Vec<String>],
+        names: &[tidb_ast::NamePath],
         if_exists: bool,
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
@@ -4298,7 +4298,7 @@ where
 
     fn truncate_table(
         &self,
-        statement: &[String],
+        statement: &[tidb_ast::Name],
         current_db: &str,
         context: &crate::cluster_ddl::DdlContext,
     ) -> Result<ClusterDdlReport, SqlQueryError> {

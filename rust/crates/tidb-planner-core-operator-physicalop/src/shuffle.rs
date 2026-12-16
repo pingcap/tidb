@@ -190,7 +190,7 @@ pub fn install_receivers(
             .expect("validated source under shuffle tail");
         let mut base =
             BasePhysicalPlan::new(allocator, "ShuffleReceiver", source.query_block_offset());
-        base.base.set_schema(source.schema().cloned());
+        base.base.set_schema_shared(source.schema_shared().cloned());
         base.base.set_stats(source.stats_info().cloned());
         base.set_children_req_props(vec![None]);
         tail.set_children(vec![PhysicalPlan::ShuffleReceiver(

@@ -131,6 +131,10 @@ impl tidb_stats_handle::StatisticsSource for ClusterStatisticsSource {
                 tidb_stats::pseudo_table(&table.info.read(), false, true)
             })
     }
+
+    fn cached_pseudo_table(&self, physical_id: i64) -> Option<Arc<tidb_stats::Table>> {
+        self.0.cached_pseudo_table(physical_id)
+    }
 }
 
 pub struct ClusterColumnStatsUsageProvider {
@@ -488,7 +492,7 @@ pub(crate) fn exact_physical_row_count(
     ));
     let end = prefix.prefix_next();
     let mut cursor = prefix;
-    let mut snapshot = transactions.open_snapshot(resource_group)?;
+    let snapshot = transactions.open_snapshot(resource_group)?;
     let mut count = 0_i64;
     loop {
         let page = snapshot
@@ -2310,12 +2314,6 @@ impl Domain {
         &self.boot_skipped
     }
 
-    /// The schema version this node has followed the cluster to.
-    #[must_use]
-    pub fn followed_schema_version(&self) -> i64 {
-        self.catalog.get_latest().schema_meta_version()
-    }
-
     /// The catalog this node currently serves, for the status server's
     /// `/schema` routes. Go answers those from `GetLatest()` per request, so
     /// this reads the live pointer rather than a captured snapshot.
@@ -2849,15 +2847,6 @@ pub(crate) fn spawn_usage_worker(
 
 // Go `subscriber.handle`'s best-effort DROP SCHEMA line: one entry whichever
 // half of `delayedDeleteStats4PhysicalID` failed.
-pub fn log_stats_gc_version_failed(physical_id: i64, error: String) {
-    tidb_stats_handle_logutil::stats_logger().error(
-        "Failed to update stats meta version for gc",
-        &[
-            tidb_log::Field::new("tableID", tidb_log::Value::I64(physical_id)),
-            tidb_logutil::zap_error(error),
-        ],
-    );
-}
 
 // The failure line of the Go worker each usage worker ports:
 // `indexUsageWorker`, `dumpColStatsUsageWorker`, `deltaUpdateTickerWorker`.
@@ -2919,23 +2908,6 @@ pub(crate) fn table_and_partition_ids(table: &tidb_model::table_info::TableInfo)
                 .into_iter()
                 .map(|definition| definition.id),
         );
-    }
-    ids
-}
-
-pub fn stats_physical_ids(table: &tidb_model::table_info::TableInfo, dynamic: bool) -> Vec<i64> {
-    let Some(partition) = &table.partition else {
-        return vec![table.id];
-    };
-    let mut ids = partition
-        .read()
-        .definitions
-        .snapshot()
-        .into_iter()
-        .map(|definition| definition.id)
-        .collect::<Vec<_>>();
-    if dynamic {
-        ids.push(table.id);
     }
     ids
 }
@@ -3362,11 +3334,6 @@ impl Domain {
         self.ddl_event_ch.1.clone()
     }
 
-    pub fn owned_ddl_notifier_for_test(self: &Arc<Self>) -> Arc<tidb_ddl_notifier::DdlNotifier> {
-        let notifier = ddl_notifier::build_notifier_for_test(self, std::time::Duration::ZERO);
-        tidb_owner::Listener::on_become_owner(notifier.as_ref());
-        notifier
-    }
 }
 
 /// Go `Builder.factory` as `tableFromMeta` uses it: an internal session from

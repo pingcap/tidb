@@ -253,16 +253,6 @@ impl<'a> CachedPlanRebuildContext<'a> {
         }
     }
 
-    /// Installs the executing statement's ranger switches.
-    #[must_use]
-    pub const fn with_ranger_options(
-        mut self,
-        options: tidb_ranger::detacher::RangerOptions,
-    ) -> Self {
-        self.ranger_options = options;
-        self
-    }
-
     /// Installs the statement evaluator used by deferred constants and ranges.
     #[must_use]
     pub const fn with_deferred_evaluator(
@@ -282,7 +272,7 @@ impl<'a> CachedPlanRebuildContext<'a> {
 }
 
 impl tidb_exprctx::Columns for CachedPlanRebuildContext<'_> {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
 

@@ -26,10 +26,9 @@
 
 use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 use std::sync::Arc;
-use tidb_goruntime::sync::Mutex;
 
 use tidb_store_driver_txn::cluster_table_storage::{
-    LockKeysOutcome, StatementLockFailure, StatementLockFailureSlot,
+    LockKeysOutcome, StatementLockFailure,
 };
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_executor::access_path::StatementReadShape;

@@ -269,6 +269,13 @@ impl HistColl {
         write(&self.columns).insert(id, Arc::new(RwLock::new(column)));
     }
 
+    /// Room for `columns` and `indices` more entries, so a caller that
+    /// knows the counts fills the maps without regrowing them.
+    pub fn reserve(&self, columns: usize, indices: usize) {
+        write(&self.columns).reserve(columns);
+        write(&self.indices).reserve(indices);
+    }
+
     pub fn set_index(&self, id: i64, index: Index) {
         write(&self.indices).insert(id, Arc::new(RwLock::new(index)));
     }
@@ -883,6 +890,9 @@ pub fn pseudo_table(
     allow_fill_hist_meta: bool,
 ) -> Table {
     let coll = pseudo_hist_coll(table_info.id, allow_trigger_loading);
+    if allow_fill_hist_meta {
+        coll.reserve(table_info.columns.len(), table_info.indices.len());
+    }
     let mut existence =
         ColAndIdxExistenceMap::new(table_info.columns.len(), table_info.indices.len());
     for column in table_info.columns.iter_deref() {

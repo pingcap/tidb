@@ -60,11 +60,11 @@ fn date_add_sub() {
     assert_eq!(
         expr,
         &Expr::Func {
-            name: "date_add".to_string(),
+            name: "date_add".into(),
             args: vec![
-                Expr::Column(vec!["a".to_string()]),
+                Expr::Column(tidb_ast::name_path(["a"])),
                 Expr::Interval {
-                    value: Box::new(Expr::Int("5".to_string())),
+                    value: Box::new(Expr::Int("5".into())),
                     unit: "DAY".to_string(),
                 },
             ],
@@ -159,7 +159,7 @@ fn extract() {
         expr,
         &Expr::Extract {
             unit: "YEAR".to_string(),
-            value: Box::new(Expr::Column(vec!["a".to_string()])),
+            value: Box::new(Expr::Column(tidb_ast::name_path(["a"]))),
         }
     );
 }
@@ -408,7 +408,7 @@ fn cast_and_convert() {
     assert_eq!(
         expr,
         &Expr::Cast(tidb_ast::CastExpr {
-            expr: Box::new(Expr::Column(vec!["a".to_string()])),
+            expr: Box::new(Expr::Column(tidb_ast::name_path(["a"]))),
             cast_type: tidb_ast::CastType::Decimal { flen: 10, scale: 2 },
             style: tidb_ast::CastStyle::Cast,
             array: false,

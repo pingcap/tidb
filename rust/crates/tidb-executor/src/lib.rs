@@ -231,12 +231,7 @@ pub use driver::{
     run_update_in, run_update_on, run_update_stmt, run_update_stmt_with_physical, run_update_stmt_with_shared_physical,
     ImportSelectSource, SelectMeta,
 };
-use tidb_infoschema::{SessionExtendedInfoSchema, TableEntry, ViewDef, DEFAULT_DATABASE};
-use tidb_executor_internal_exec::predicate_pushdown::PushedScanFilter;
-use tidb_executor_internal_exec::table_access::TableAccess;
-use tidb_ddl_build::table_lifecycle::split_drop_table_targets;
-use tidb_executor_join::join::{JoinExec, JoinKind};
-use tidb_ddl_build::table_backfill::KvTableBackfill;
+use tidb_infoschema::{SessionExtendedInfoSchema, TableEntry, ViewDef};
 use tidb_driver_error::DriverError;
 use tidb_terror::MysqlError;
 use tidb_driver_error::ExecError;
@@ -327,7 +322,7 @@ pub use mem_table::MemTableSourceExec;
 pub use mpp_query::MppQueryInfo;
 pub use projection::ProjectionExec;
 pub use selection::SelectionExec;
-use tidb_sessionctx::{scanner_sql_mode, SessionPrivilegeCheck, LatestInfoSchema, LockedTables, RetryAutoIds, RowIdShardGenerator, ViewDefinerPrivilegeCheck, StatementClass, StatementPhase, StmtContext, StmtContextSessionState};
+use tidb_sessionctx::{scanner_sql_mode, SessionPrivilegeCheck, LatestInfoSchema, LockedTables, RetryAutoIds, RowIdShardGenerator, StatementClass, StmtContext, StmtContextSessionState};
 use tidb_stmtctx::{PlanSource, ProcessPlanInfo, StoredPlan};
 use tidb_variable::session_vars::DdlReorgVars;
 use tidb_variable::MdlRelatedTableRecorder;

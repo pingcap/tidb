@@ -58,14 +58,12 @@ pub fn fast_point_output_names(
         .map(|(&offset, (name, _))| tidb_datatype::FieldName {
             names: tidb_datatype::FieldNameMetadata {
                 database: tidb_datatype::IdentifierMetadata::new(database),
-                table: tidb_datatype::IdentifierMetadata::new(output.table_alias.clone()),
+                table: tidb_datatype::IdentifierMetadata::new(&output.table_alias),
                 original_table: tidb_datatype::IdentifierMetadata::new(table_name),
-                column: tidb_datatype::IdentifierMetadata::new(name.clone()),
-                original_column: tidb_datatype::IdentifierMetadata::new(
-                    table
-                        .columns()
-                        .get(offset)
-                        .map_or_else(String::new, |column| column.read().name.original().to_owned()),
+                column: tidb_datatype::IdentifierMetadata::new(name),
+                original_column: table.columns().get(offset).map_or_else(
+                    tidb_datatype::IdentifierMetadata::default,
+                    |column| tidb_datatype::IdentifierMetadata::new(column.read().name.original()),
                 ),
             },
             hidden: false,
@@ -111,7 +109,7 @@ pub fn fast_point_schema(table: &TableCommon, output: &FastPointOutput) -> Schem
                 let mut column = Column::new(id, field_type.clone());
                 column.id = id;
                 column.index = position as i64;
-                column.orig_name = format!("{TIDB_ROW_CHECKSUM}()");
+                column.orig_name = tidb_ast::format_name!("{TIDB_ROW_CHECKSUM}()");
                 return column;
             }
             let id = table
@@ -121,7 +119,7 @@ pub fn fast_point_schema(table: &TableCommon, output: &FastPointOutput) -> Schem
             let mut column = Column::new(id, field_type.clone());
             column.id = id;
             column.index = position as i64;
-            column.orig_name.clone_from(name);
+            column.orig_name = tidb_ast::Name::new(name);
             column
         })
         .collect();
@@ -191,22 +189,6 @@ pub fn try_fast_plan_checked(
         return Ok(None);
     }
     Ok(plan)
-}
-
-/// Go's fast-plan builder using the enclosing statement's plan-id counter.
-/// DML tries its point child before allocating the write root, while a plain
-/// query starts from a fresh counter; both call sites therefore share the
-/// same implementation without assigning fixed IDs by hand.
-pub fn try_fast_point_physical_plan_with_allocator(
-    select: &tidb_ast::SelectStmt,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &tidb_sessionctx::StmtContext,
-    plan_ids: &tidb_planner_core_base::PlanIdAllocator,
-) -> Result<Option<tidb_planner_core_operator_physicalop::PhysicalPlan>, DriverError> {
-    try_fast_point_physical_plan_with_allocator_mode(
-        select, catalog, current_db, ctx, plan_ids, false, &|_, _| true,
-    )
 }
 
 /// Go's `tryUpdatePointPlan` / `tryDeletePointPlan` retain the complete table
@@ -542,9 +524,12 @@ fn build_fast_point_physical_plan(
     let mut scope = single_table_scope(
         visible,
         table_ref.alias.is_none().then(|| database.to_owned()),
-        columns.clone(),
+        columns,
     );
     scope.zone = ctx.session_zone();
+    // The scope owns the one column list; the point checks read it there.
+    let scope = scope;
+    let columns = &scope.tables[0].columns;
     let output = if dml_source {
         fast_dml_point_output(table)
     } else {
@@ -558,7 +543,7 @@ fn build_fast_point_physical_plan(
     // `OutputNames` (the result set's field origins).
     let names = fast_point_output_names(table, &output, database, table.meta().read().name.original());
 
-    let mut batch = try_where_in_2_batch_point_get(select, table, &columns, &scope.zone, Some(ctx))?;
+    let mut batch = try_where_in_2_batch_point_get(select, table, columns, &scope.zone, Some(ctx))?;
     if batch.as_ref().is_some_and(|batch| !batch.ignores_hints()) {
         batch = batch.filter(|batch| {
             let index_name = match batch.index.as_ref() {
@@ -713,7 +698,7 @@ fn build_fast_point_physical_plan(
     let Some(point) = try_point_get(
         &PointPlanStmt::of_select(select),
         table,
-        &columns,
+        columns,
         &scope.zone,
         Some(ctx),
         &mut table_dual,
@@ -723,7 +708,7 @@ fn build_fast_point_physical_plan(
             && overflow_plans_table_dual(
                 select,
                 table,
-                &columns,
+                columns,
                 &scope.zone,
                 database,
                 visible,
@@ -743,7 +728,7 @@ fn build_fast_point_physical_plan(
         }
         return Ok(None);
     };
-    if !point_get_consumes_where(select, table, &columns, &scope.zone) {
+    if !point_get_consumes_where(select, table, columns, &scope.zone) {
         return Ok(None);
     }
     // Go `tryPointGetPlan` plans partitioned tables too. This fast path
@@ -823,6 +808,7 @@ fn build_fast_point_physical_plan(
             range_rebuild,
             lock: select_lock.is_some(),
             select_lock,
+            exec_memo: Default::default(),
         },
     )))
 }
@@ -909,7 +895,7 @@ fn fast_dml_point_output(table: &TableCommon) -> FastPointOutput {
 /// `Name.Schema` -- so `SELECT nosuch.t.a FROM t WHERE id = 1` is a point get
 /// that answers, where the ordinary planner would refuse the qualifier
 /// (1054).
-pub fn point_get_column_path(path: &[String]) -> &[String] {
+pub fn point_get_column_path(path: &[tidb_ast::Name]) -> &[tidb_ast::Name] {
     &path[path.len().saturating_sub(2)..]
 }
 
@@ -924,7 +910,7 @@ pub fn fast_point_output(select: &tidb_ast::SelectStmt, scope: &FromScope) -> Op
                 alias,
             } => {
                 let (offset, field_type, _) = resolver.resolve(point_get_column_path(path))?;
-                let name = alias.clone().unwrap_or_else(|| {
+                let name = alias.as_deref().map(str::to_owned).unwrap_or_else(|| {
                     default_field_display_name(&select.fields, field_index, expr)
                 });
                 offsets.push(offset);
@@ -943,8 +929,8 @@ pub fn fast_point_output(select: &tidb_ast::SelectStmt, scope: &FromScope) -> Op
                     .original_text(field_index)
                     .and_then(|text| text.split(|byte| *byte == b'(').next())
                     .map(|text| String::from_utf8_lossy(text.trim_ascii_end()).into_owned())
-                    .unwrap_or_else(|| name.clone());
-                let name = alias.clone().unwrap_or_else(|| format!("{written}()"));
+                    .unwrap_or_else(|| name.to_string());
+                let name = alias.as_deref().map(str::to_owned).unwrap_or_else(|| format!("{written}()"));
                 offsets.push(ROW_CHECKSUM_OUTPUT_OFFSET);
                 columns.push((name, row_checksum_field_type()));
             }
@@ -1045,29 +1031,6 @@ pub fn point_get_predicate_is_consumed(
         .point_get_indexes()
         .any(|index| index.read().unique && !index.has_prefix() && key_matches(&index.column_offsets));
     matches_unique_index
-}
-
-/// The partitions a single-table `SELECT` still reads, named as declared and
-/// in definition order -- Go's `PartitionProcessor` output, which is the list
-/// `EXPLAIN` fans a static-mode plan out over.
-///
-/// Two narrowings compose, in either order and both cumulative, exactly as
-/// [`crate::TableCommon::restrict_read_to_partitions`] composes them for the read
-/// itself: the statement's own `PARTITION (p, ...)` list, and whatever the
-/// `WHERE` pruned. Empty for an unpartitioned table.
-///
-/// An unresolvable `PARTITION (p)` name answers the FULL list rather than
-/// failing here: the read has already raised 1735 for it, and this is only
-/// ever asked for a plan that got built.
-pub fn single_table_ref(from: &Option<tidb_ast::Join>) -> Option<&tidb_ast::TableRef> {
-    let table_ref = sole_table_ref(from)?;
-    // A `PARTITION (...)` restriction is refused by `build_from`; declining
-    // the fast path here too keeps a point get from answering a statement the
-    // scan would have rejected.
-    if !table_ref.partitions.is_empty() {
-        return None;
-    }
-    Some(table_ref)
 }
 
 /// [`single_table_ref`] WITHOUT its fast-path refusal: the one table a `FROM`
@@ -1708,11 +1671,11 @@ fn point_equal_pairs_visiting(
                 (value, None)
             };
             let mut pair = NameValuePair {
-                column: name.clone(),
+                column: name.to_string(),
                 table: column
                     .len()
                     .checked_sub(2)
-                    .map(|position| column[position].clone()),
+                    .map(|position| column[position].to_string()),
                 value,
                 marker,
             };
@@ -1850,7 +1813,7 @@ pub fn try_point_get(
                 table_ref
                     .alias
                     .as_deref()
-                    .or_else(|| table_ref.name.last().map(String::as_str))
+                    .or_else(|| table_ref.name.last().map(|part| part.as_str()))
                     .unwrap_or_default()
             });
             point_equal_pairs_visiting(where_clause, &mut pairs, zone, &[], &mut |pair| {
@@ -1924,7 +1887,7 @@ pub fn try_point_get(
         let visible = table_ref
             .alias
             .as_deref()
-            .or_else(|| table_ref.name.last().map(String::as_str))
+            .or_else(|| table_ref.name.last().map(|part| part.as_str()))
             .unwrap_or_default();
         if pairs.iter().any(|pair| {
             pair.table
@@ -2222,7 +2185,7 @@ pub fn static_global_index_point_lookup(
     let Some(where_clause) = select.where_clause.as_ref() else {
         return false;
     };
-    let (column_name, column_names, batch): (&str, &[String], bool) =
+    let (column_name, column_names, batch): (&str, &[tidb_ast::Name], bool) =
         match unparen_expression(where_clause) {
             tidb_ast::Expr::Binary(tidb_ast::BinaryOp::Eq, left, right) => {
                 let left = unparen_expression(left);
@@ -2300,7 +2263,7 @@ pub fn static_global_index_point_lookup(
 // table (`buildSchemaFromFields`, `getNameValuePairs`); a schema qualifier is
 // never read, whatever it names.
 fn table_column_matches(
-    names: &[String],
+    names: &[tidb_ast::Name],
     table_ref: &tidb_ast::TableRef,
     table_name: &str,
 ) -> bool {
@@ -2410,7 +2373,7 @@ pub fn get_hash_or_key_partition_column_name(table: &tidb_model::TableInfo) -> O
         return None;
     }
     match tidb_model::generated_expr::parse_expression(&pi.expr).ok()? {
-        tidb_ast::Expr::Column(name) => name.last().cloned(),
+        tidb_ast::Expr::Column(name) => name.last().map(ToString::to_string),
         _ => None,
     }
 }

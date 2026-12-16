@@ -133,4 +133,17 @@ mod tests {
         assert_eq!(later - (later + Duration::from_millis(5)), Duration::ZERO);
         assert_eq!((later + Duration::from_millis(5)) - later, Duration::from_millis(5));
     }
+
+    #[test]
+    fn subtracting_duration_near_startup_never_underflows() {
+        // Go's monotonic clock is signed, so `now - d` is always earlier;
+        // an unbiased counter starts at 0 (off aarch64, at process start;
+        // on aarch64, at boot) and `now - d` panicked for any `d` longer than
+        // that. Five years outlasts every uptime the clock starts from.
+        let five_years = Duration::from_secs(5 * 365 * 86_400);
+        let now = Instant::now();
+        let earlier = now - five_years;
+        assert!(earlier < now);
+        assert_eq!(now - earlier, five_years);
+    }
 }

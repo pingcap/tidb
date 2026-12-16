@@ -109,7 +109,7 @@ pub fn show_index_rows(
                 expression,
                 nullable,
                 &index.read().comment,
-                (!index.read().invisible),
+                !index.read().invisible,
                 index.read().global,
                 sub_part,
                 // Go `fetchShowIndex`: `idx.Meta().Tp.String()`.

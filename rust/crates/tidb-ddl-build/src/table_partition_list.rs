@@ -31,7 +31,7 @@ use tidb_hack::GoCaseCompare;
 
 /// Builds `LIST COLUMNS`' typed tuple key set.
 pub fn build_list_columns_values(
-    columns: &[Vec<String>],
+    columns: &[tidb_ast::NamePath],
     definitions: &[PartitionDefinition],
     names: &[String],
     types: &[FieldType],
@@ -82,7 +82,7 @@ pub fn build_list_columns_values(
                     .gen_with_stack_by_args(&[(name.clone()).to_string().into()]),
             ));
         }
-        dependency_names.push(name.clone());
+        dependency_names.push(name.to_string());
         field_types.push(field_type);
     }
 

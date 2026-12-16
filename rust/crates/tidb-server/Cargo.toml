@@ -38,11 +38,8 @@ tidb-server-internal-util = { path = "../tidb-server-internal-util" }
 tidb-server-internal-column = { path = "../tidb-server-internal-column" }
 tidb-param = { path = "../tidb-param" }
 tidb-ddl-systable = { path = "../tidb-ddl-systable" }
-tidb-executor-sortexec = { path = "../tidb-executor-sortexec" }
-tidb-executor-internal-exec = { path = "../tidb-executor-internal-exec" }
 tidb-format-textrow = { path = "../tidb-format-textrow" }
 tidb-planner-core-metrics = { path = "../tidb-planner-core-metrics" }
-tidb-expression-aggregation = { path = "../tidb-expression-aggregation" }
 tidb-sys-linux = { path = "../tidb-sys-linux" }
 tidb-exprctx = { path = "../tidb-exprctx" }
 tidb-charset = { path = "../tidb-charset" }
@@ -56,7 +53,6 @@ tidb-domain-affinity = { path = "../tidb-domain-affinity" }
 tidb-domain-infosync = { path = "../tidb-domain-infosync" }
 tidb-owner = { path = "../tidb-owner" }
 tidb-util = { path = "../tidb-util" }
-tidb-stats-handle-lockstats = { path = "../tidb-stats-handle-lockstats" }
 tidb-stats-handle-util = { path = "../tidb-stats-handle-util" }
 tidb-stats-handle-storage = { path = "../tidb-stats-handle-storage" }
 tidb-stats-util = { path = "../tidb-stats-util" }
@@ -101,7 +97,6 @@ tidb-systimemon = { path = "../tidb-systimemon" }
 tidb-tiflashcompute = { path = "../tidb-tiflashcompute" }
 tidb-timeutil = { path = "../tidb-timeutil" }
 tidb-tls = { path = "../tidb-tls" }
-tidb-topsql-stmtstats = { path = "../tidb-topsql-stmtstats" }
 tidb-traceevent = { path = "../tidb-traceevent" }
 tidb-versioninfo = { path = "../tidb-versioninfo" }
 tidb-worker-stack = { path = "../tidb-worker-stack" }
@@ -136,7 +131,6 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 tonic.workspace = true
 tidb-codec = { path = "../tidb-codec" }
 tidb-context = { path = "../tidb-context" }
-rand = "0.10"
 base64.workspace = true
 chrono.workspace = true
 backtrace = "0.3"
@@ -155,7 +149,6 @@ rustls-pemfile.workspace = true
 x509-parser = { version = "=0.18.1", default-features = false }
 sha1.workspace = true
 sha2.workspace = true
-subtle.workspace = true
 tidb-hack = { path = "../tidb-hack" }
 tidb-chunk = { path = "../tidb-chunk" }
 tidb-ast = { path = "../tidb-ast" }
@@ -163,7 +156,6 @@ tidb-datatype = { path = "../tidb-datatype" }
 tidb-ddl = { path = "../tidb-ddl" }
 tidb-ddl-build = { path = "../tidb-ddl-build" }
 tidb-ddl-serverstate = { path = "../tidb-ddl-serverstate" }
-tidb-expr = { path = "../tidb-expr" }
 tidb-planner = { path = "../tidb-planner" }
 tidb-unistore = { path = "../tidb-unistore" }
 tidb-executor = { path = "../tidb-executor" }
@@ -210,6 +202,8 @@ tidb-syssession = { path = "../tidb-syssession" }
 serde = { workspace = true }
 
 [dev-dependencies]
+tidb-dxf-operator = { path = "../tidb-dxf-operator" }
+rand = "0.10"
 tidb-planner-init = { path = "../tidb-planner-init" }
 tidb-test-isolation = { path = "../tidb-test-isolation" }
 tikv-client = { workspace = true, features = ["failpoints"] }
@@ -219,7 +213,6 @@ tidb-ddl = { path = "../tidb-ddl", features = ["failpoints"] }
 tidb-dxf-storage = { path = "../tidb-dxf-storage", features = ["failpoints"] }
 tidb-dxf-taskexecutor = { path = "../tidb-dxf-taskexecutor", features = ["failpoints"] }
 tidb-dxf-testutil = { path = "../tidb-dxf-testutil" }
-tidb-dxf-operator = { path = "../tidb-dxf-operator" }
 tidb-dxf-execute = { path = "../tidb-dxf-execute" }
 tidb-ingestor-simplesst = { path = "../tidb-ingestor-simplesst" }
 tidb-objstore = { path = "../tidb-objstore" }
@@ -264,6 +257,7 @@ tidb-mathutil = { path = "../tidb-mathutil", features = ["intest"] }
 tidb-memory = { path = "../tidb-memory", features = ["failpoints", "intest", "jemalloc"] }
 tidb-memoryusagealarm = { path = "../tidb-memoryusagealarm", features = ["failpoints", "intest", "jemalloc", "testexport"] }
 tidb-plancodec = { path = "../tidb-plancodec", features = ["failpoints", "intest", "jemalloc"] }
+tidb-planner = { path = "../tidb-planner", features = ["test-util"] }
 tidb-planner-core-operator-physicalop = { path = "../tidb-planner-core-operator-physicalop", features = ["test-util"] }
 tidb-printer = { path = "../tidb-printer", features = ["intest"] }
 tidb-redact = { path = "../tidb-redact", features = ["intest"] }

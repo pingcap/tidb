@@ -19,8 +19,6 @@ tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-ast = { path = "../tidb-ast" }
 tidb-proto = { path = "../tidb-proto" }
 tidb-executor-join-joinversion = { path = "../tidb-executor-join-joinversion" }
-tracing = "0.1"
-tidb-exeerrors = { path = "../tidb-exeerrors" }
 tidb-replayer = { path = "../tidb-replayer" }
 tidb-spill-storage = { path = "../tidb-spill-storage" }
 tidb-sqlkiller = { path = "../tidb-sqlkiller" }
@@ -61,7 +59,6 @@ tikv-client.workspace = true
 chrono = { workspace = true }
 serde_json.workspace = true
 tidb-kv = { path = "../tidb-kv" }
-chrono-tz = { workspace = true }
 
 [dev-dependencies]
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }

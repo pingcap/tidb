@@ -166,7 +166,7 @@ mod tests {
 
         assert!(ShowBaseExtractor::extract(&show_like(
             ShowStmtType::Columns,
-            Expr::Column(vec!["abc".to_owned()]),
+            Expr::Column(tidb_ast::name_path(["abc"])),
         ))
         .is_none());
     }
@@ -175,7 +175,7 @@ mod tests {
     #[test]
     fn describe_column_is_an_exact_field() {
         let mut show = ShowStmt::new(ShowStmtType::Columns);
-        show.column = Some(vec!["A".to_owned()]);
+        show.column = Some(tidb_ast::name_path(["A"]));
         assert_eq!(ShowBaseExtractor::extract(&show).unwrap().field, "a");
         assert!(ShowBaseExtractor::extract(&ShowStmt::new(ShowStmtType::Columns)).is_none());
     }

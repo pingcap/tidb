@@ -102,7 +102,7 @@ fn masking_policy_exists(name: &str) -> MysqlError {
 /// Go `maskingPolicyColumnVisitor` (Go master f4afcbefd2): the column names
 /// a policy expression's stored syntax references.
 struct MaskingPolicyColumnVisitor {
-    names: Vec<Vec<String>>,
+    names: Vec<tidb_ast::NamePath>,
 }
 
 impl tidb_ast::Visitor for MaskingPolicyColumnVisitor {
@@ -128,7 +128,7 @@ impl tidb_ast::Visitor for MaskingPolicyColumnVisitor {
 /// Go `expression.FindFieldName` over `ColumnInfos2ColumnsAndNames(ctx,
 /// ast.CIStr{}, tblInfo.Name, tblInfo.Cols(), tblInfo)`'s names: no database,
 /// the table's name, its columns. The matched column's id, if any.
-fn masking_policy_field_column_id(table: &TableInfo, name: &[String]) -> Option<i64> {
+fn masking_policy_field_column_id(table: &TableInfo, name: &[tidb_ast::Name]) -> Option<i64> {
     let (database, table_name, column) = match name {
         [column] => (None, None, column),
         [table_name, column] => (None, Some(table_name), column),
@@ -207,7 +207,7 @@ impl MaskingExec<'_> {
     /// Go `executor.getSchemaAndTableByIdent` over the latest schema.
     fn masking_policy_schema_and_table(
         &self,
-        path: &[String],
+        path: &[tidb_ast::Name],
     ) -> Result<(CiString, TableInfo), MysqlError> {
         let (database, name) = tidb_infoschema::split_table_path_pub(path, &self.current_db)
             .map_err(|error| error.to_mysql_error())?;

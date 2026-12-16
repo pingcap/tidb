@@ -159,7 +159,7 @@ impl AggFunc {
         let arg_orig_name = args
             .first()
             .and_then(Expression::as_column)
-            .map(|column| column.orig_name.clone())
+            .map(|column| column.orig_name.to_string())
             .unwrap_or_default();
         // Go buildApproxPercentile does not consult HasDistinct: its
         // percentile accumulator ranks every row, including duplicates.

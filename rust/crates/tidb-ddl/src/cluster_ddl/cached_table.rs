@@ -33,7 +33,7 @@ pub fn check_cached_table_ddl(
     let tidb_ast::Stmt::Ddl(ddl) = stmt else {
         return Ok(());
     };
-    let cached = |path: &[String]| {
+    let cached = |path: &[tidb_ast::Name]| {
         let (database, name) = match path {
             [database, name] => (database.as_str(), name.as_str()),
             [name] => (current_db, name.as_str()),

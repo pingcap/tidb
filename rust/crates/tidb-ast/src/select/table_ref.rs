@@ -23,14 +23,33 @@ use super::*;
 /// identity without tying correctness to an address on the Rust stack. Cloning
 /// a table reference copies the Go-pointer identity, as copying a Go pointer
 /// does; a newly parsed or constructed reference receives a fresh identity.
-#[derive(Clone)]
-pub struct TableIdentity(std::sync::Arc<()>);
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TableIdentity(u64);
+
+/// Identities are handed to each thread in blocks, so a parse takes a fresh
+/// one without touching shared memory.
+const TABLE_IDENTITY_BLOCK: u64 = 1 << 16;
+static NEXT_TABLE_IDENTITY_BLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    /// The thread's next identity and the end of its block.
+    static TABLE_IDENTITIES: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
 
 impl TableIdentity {
     /// Creates the identity of a new table-name AST node.
     #[must_use]
     pub fn new() -> Self {
-        Self(std::sync::Arc::new(()))
+        TABLE_IDENTITIES.with(|ids| {
+            let (mut next, mut end) = ids.get();
+            if next == end {
+                next = NEXT_TABLE_IDENTITY_BLOCK
+                    .fetch_add(TABLE_IDENTITY_BLOCK, std::sync::atomic::Ordering::Relaxed);
+                end = next + TABLE_IDENTITY_BLOCK;
+            }
+            ids.set((next + 1, end));
+            Self(next)
+        })
     }
 }
 
@@ -42,24 +61,7 @@ impl Default for TableIdentity {
 
 impl std::fmt::Debug for TableIdentity {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_tuple("TableIdentity")
-            .field(&(std::sync::Arc::as_ptr(&self.0) as usize))
-            .finish()
-    }
-}
-
-impl PartialEq for TableIdentity {
-    fn eq(&self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl Eq for TableIdentity {}
-
-impl std::hash::Hash for TableIdentity {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        state.write_usize(std::sync::Arc::as_ptr(&self.0) as usize);
+        formatter.debug_tuple("TableIdentity").field(&self.0).finish()
     }
 }
 
@@ -69,7 +71,7 @@ pub struct TableRef {
     /// Go `*ast.TableName` pointer identity used by semantic resolution.
     pub identity: TableIdentity,
     /// The dotted name path, e.g. `["db", "t"]` or `["t"]`.
-    pub name: Vec<String>,
+    pub name: crate::NamePath,
     /// An optional `PARTITION (name, ...)` clause restricting which
     /// partitions the query targets — empty if not written. Parses
     /// BEFORE the alias (confirmed via `godump restore`: `t PARTITION
@@ -90,7 +92,7 @@ pub struct TableRef {
     /// per-table validation needed the way index-hint names would need.
     pub partitions: Vec<String>,
     /// The table alias, if present.
-    pub alias: Option<String>,
+    pub alias: Option<crate::Name>,
     /// An `AS OF TIMESTAMP expr` clause — TiDB's own stale-read/time-travel
     /// syntax, reading the table as of a historical MVCC snapshot rather
     /// than the current one. Mutually exclusive with `alias` at the SAME
@@ -305,8 +307,10 @@ pub struct Join {
     pub straight: bool,
     /// The `ON` condition, if any.
     pub on: Option<Expr>,
-    /// The `USING (...)` column names, if any.
-    pub using: Vec<String>,
+    /// The `USING (...)` column names, if any. Each entry preserves any
+    /// optional qualifier (`col`, `t.col`, `db.t.col`), matching Go's
+    /// `Join.Using []*ColumnName`.
+    pub using: Vec<crate::NamePath>,
     /// Whether this is a `NATURAL JOIN` (implicitly joining on every
     /// column name common to both sides) — `on`/`using` are always empty
     /// when this is `true` (real MySQL/TiDB rejects combining `NATURAL`
@@ -399,7 +403,7 @@ impl Join {
                 if i > 0 {
                     out.push(',');
                 }
-                out.push_str(&back_quote(name));
+                crate::util::push_name_path(out, name);
             }
             out.push(')');
         }
@@ -427,7 +431,7 @@ pub enum JoinNode {
         /// `parseLateralTableSource`, `pkg/parser/join_parser.go`, always
         /// requires one) — the parser enforces that distinction, this
         /// field's own type doesn't.
-        alias: Option<String>,
+        alias: Option<crate::Name>,
         /// `LATERAL (subquery) ...` — the subquery may reference columns of
         /// tables preceding it in the same `FROM` clause (confirmed via
         /// `godump restore`: `pkg/parser/join_parser.go`'s

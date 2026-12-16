@@ -251,7 +251,7 @@ mod tests {
     struct Warnings(RefCell<Vec<(u16, String)>>);
 
     impl Columns for Warnings {
-        fn get(&self, _path: &[String]) -> Option<Datum> {
+        fn get(&self, _path: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 

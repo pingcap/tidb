@@ -145,7 +145,7 @@ pub struct DataSource {
     /// Go `TblCols`: the original table columns before logical pruning.
     /// Physical table-scan costing uses this complete row width even when
     /// the scan only returns a narrow projected schema.
-    pub table_columns: Vec<Column>,
+    pub table_columns: std::sync::Arc<Vec<Column>>,
     /// Go `FtsPushDown`.
     pub fts_push_down: Option<FtsPushDown>,
     /// Go `PushedDownConds`: the conditions the storage layer will evaluate.
@@ -1275,9 +1275,19 @@ impl DataSource {
         );
 
         // Go `originSchemaColumns := ds.Schema().Columns` and
-        // `originColumns := ds.Columns`.
-        let origin_schema_columns = schema.columns.clone();
-        let origin_columns = self.columns.clone();
+        // `originColumns := ds.Columns` share the backing arrays, which Go
+        // reads only when every column is pruned. Pruning runs from the tail,
+        // so in that case nothing shifted and they still hold the original
+        // columns; copy them only when the schema will empty.
+        let empties = (0..used.len()).all(|i| {
+            !used[i]
+                && !expr_used[i]
+                && !(self.contain_expr_prefix_uk && is_shard_column(&schema.columns[i]))
+        });
+        let origin_columns = if empties { self.columns.clone() } else { Vec::new() };
+        let origin_first = empties
+            .then(|| Some((schema.columns.first()?.clone(), origin_columns.first()?.clone())))
+            .flatten();
         for i in (0..used.len()).rev() {
             if used[i] || expr_used[i] {
                 continue;
@@ -1297,9 +1307,9 @@ impl DataSource {
             // is not valid as they are memory tables. Use the first column
             // from originColumns if available, otherwise fall back to the
             // first column from table metadata."
-            let forced = match (origin_schema_columns.first(), origin_columns.first()) {
-                (Some(column), Some(info)) => Some((column.clone(), info.clone())),
-                _ => self.table_info.as_ref().and_then(|table| {
+            let forced = match origin_first {
+                Some(first) => Some(first),
+                None => self.table_info.as_ref().and_then(|table| {
                     let info = table.read().columns.get(0)?;
                     let column = self
                         .table_columns

@@ -276,16 +276,59 @@ impl std::fmt::Debug for SnapshotRuntimeStatsHandle {
     }
 }
 
-/// Go `StatementContext.GetResourceGroupTagger`: builds the tag builder from the
-/// statement's keyspace, plan digest and SQL digest when it is called.
-pub type StatementResourceGroupTagger =
-    std::sync::Arc<dyn Fn() -> crate::ResourceGroupTagBuilder + Send + Sync>;
+/// A statement's resource-group tags, built when a request is sent: one
+/// object per statement serves both of Go's taggers.
+pub trait StatementTagger: Send + Sync {
+    /// Go `StatementContext.GetResourceGroupTagger`: the tag builder from the
+    /// statement's keyspace, plan digest and SQL digest.
+    fn tag_builder(&self) -> crate::ResourceGroupTagBuilder;
+    /// Go `newLockCtx`'s `lockCtx.ResourceGroupTagger`
+    /// (`pkg/executor/select.go`), given the key of the request's first
+    /// mutation: the encoded tag, or empty (Go `nil`) when the statement has
+    /// no normalized SQL.
+    fn pessimistic_lock_tag(&self, key: &[u8]) -> Vec<u8> {
+        let _ = key;
+        Vec::new()
+    }
+}
 
-/// Go `newLockCtx`'s `lockCtx.ResourceGroupTagger` (`pkg/executor/select.go`),
-/// given the key of the request's first mutation: the encoded tag, or empty
-/// (Go `nil`) when the statement has no normalized SQL.
-pub type PessimisticLockResourceGroupTagger =
-    std::sync::Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>;
+/// A tagger of a statement known only by its SQL digest (a DDL job's or a
+/// prefetch's): its tag carries the keyspace and that digest.
+pub struct SqlDigestTagger {
+    pub keyspace_name: Option<&'static [u8]>,
+    pub sql_digest: Vec<u8>,
+}
+
+impl StatementTagger for SqlDigestTagger {
+    fn tag_builder(&self) -> crate::ResourceGroupTagBuilder {
+        let mut tagger = crate::ResourceGroupTagBuilder::new(self.keyspace_name);
+        tagger.set_sql_digest(&self.sql_digest);
+        tagger
+    }
+}
+
+/// [`SqlDigestTagger`] for one keyspace's runtime: its tag carries that
+/// keyspace's name, not the process's, which a multi-keyspace node does not
+/// share between its tenants.
+pub struct KeyspaceSqlDigestTagger {
+    pub keyspace: std::sync::Arc<tidb_keyspace::KeyspaceContext>,
+    pub sql_digest: Vec<u8>,
+}
+
+impl StatementTagger for KeyspaceSqlDigestTagger {
+    fn tag_builder(&self) -> crate::ResourceGroupTagBuilder {
+        let mut tagger = crate::ResourceGroupTagBuilder::new(self.keyspace.name_bytes());
+        tagger.set_sql_digest(&self.sql_digest);
+        tagger
+    }
+}
+
+/// Go `StatementContext.GetResourceGroupTagger` ([`StatementTagger`]).
+pub type StatementResourceGroupTagger = std::sync::Arc<dyn StatementTagger>;
+
+/// Go `newLockCtx`'s `lockCtx.ResourceGroupTagger`
+/// ([`StatementTagger::pessimistic_lock_tag`]).
+pub type PessimisticLockResourceGroupTagger = std::sync::Arc<dyn StatementTagger>;
 
 /// The per-statement values Go reaches a transaction or snapshot call
 /// through: the statement ctx's `util.RUDetailsCtxKey` and
@@ -326,7 +369,7 @@ pub struct StatementKvContext {
     pub commit_details: Option<tikv_client::util::SharedCommitDetails>,
     /// Go `txn.SetOption(kv.RequestSourceType, ...)` for the statement that
     /// runs (`session.setRequestSource`, the DDL worker's `prepareTxn`).
-    pub request_source_type: Option<String>,
+    pub request_source_type: Option<std::borrow::Cow<'static, str>>,
     /// Go `txn.SetOption(kv.ResourceGroupName, ...)` for the statement that
     /// runs (the DDL worker's `prepareTxn`).
     pub resource_group_name: Option<String>,
@@ -405,6 +448,12 @@ impl StatementKvContext {
 pub struct StatementKvContextCell(std::sync::Arc<tidb_goruntime::sync::Mutex<StatementKvContext>>);
 
 impl StatementKvContextCell {
+    /// The address of the shared state: equal for two handles on one state.
+    #[must_use]
+    pub fn identity(&self) -> usize {
+        std::sync::Arc::as_ptr(&self.0) as *const () as usize
+    }
+
     /// Installs the values of the statement that now runs.
     pub fn publish(&self, context: StatementKvContext) {
         *self
@@ -454,8 +503,9 @@ impl std::fmt::Debug for StatementKvContextCell {
 pub struct RequestSource {
     /// Whether the request is internal to TiDB.
     pub internal: bool,
-    /// Internal request category.
-    pub source_type: String,
+    /// Internal request category: a statement label or an internal
+    /// source constant, shared rather than copied per request.
+    pub source_type: std::borrow::Cow<'static, str>,
     /// Explicit user/client category.
     pub explicit_source_type: String,
 }
@@ -463,7 +513,7 @@ pub struct RequestSource {
 /// Returns the internal source type carried by a typed request context.
 #[must_use]
 pub fn get_internal_source_type(source: Option<&RequestSource>) -> &str {
-    source.map_or("", |source| source.source_type.as_str())
+    source.map_or("", |source| &*source.source_type)
 }
 
 /// Low-cardinality internal transaction categories.
@@ -551,10 +601,10 @@ mod statement_kv_context_cell_tests {
     fn update_changes_one_value_in_place() {
         let cell = StatementKvContextCell::default();
         cell.publish(StatementKvContext { session_id: Some(7), ..StatementKvContext::default() });
-        cell.update(|context| context.request_source_type = Some("update".to_owned()));
+        cell.update(|context| context.request_source_type = Some("update".into()));
         assert_eq!(
             cell.with(|context| (context.session_id, context.request_source_type.clone())),
-            (Some(7), Some("update".to_owned()))
+            (Some(7), Some("update".into()))
         );
     }
 }

@@ -273,7 +273,7 @@ fn first_table_name(statement: &tidb_ast::Stmt) -> String {
     let mut visitor = |node: &mut dyn std::any::Any| {
         if name.is_empty() {
             if let Some(table) = node.downcast_ref::<tidb_ast::TableRef>() {
-                name = table.name.last().cloned().unwrap_or_default();
+                name = table.name.last().map(ToString::to_string).unwrap_or_default();
             }
         }
         false

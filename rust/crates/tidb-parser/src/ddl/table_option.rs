@@ -15,6 +15,7 @@
 //! Shared CREATE and ALTER table-option parsing.
 
 use tidb_ast::TableOption;
+use tidb_lexer::kw;
 use tidb_charset::{collation_name, known_charset_name};
 use tidb_lexer::TokenKind;
 
@@ -26,7 +27,7 @@ impl<'sql> Parser<'sql> {
     /// token untouched for the caller's next grammar production. Neither
     /// CREATE TABLE nor CREATE SEQUENCE may discard it.
     pub(crate) fn parse_table_option(&mut self) -> PResult<Option<TableOption>> {
-        let had_default = if self.is_kw("DEFAULT") {
+        let had_default = if self.is_kw(kw::DEFAULT) {
             let next = self.peek_n(1).text.to_ascii_uppercase();
             if !matches!(
                 next.as_str(),
@@ -67,7 +68,7 @@ impl<'sql> Parser<'sql> {
             "AUTO_INCREMENT" if !had_default => integer_option!(TableOption::AutoIncrement),
             "CHARACTER" | "CHAR" => {
                 self.advance();
-                self.expect_kw("SET")?;
+                self.expect_kw(kw::SET)?;
                 self.accept_optional_equals();
                 let raw = self.parse_table_option_word()?;
                 let charset = known_charset_name(&raw).ok_or_else(|| {
@@ -117,18 +118,18 @@ impl<'sql> Parser<'sql> {
             }
             "PLACEMENT" => {
                 self.advance();
-                if self.is_kw("POLICY") {
+                if self.is_kw(kw::POLICY) {
                     self.advance();
                 }
-                let value = if self.is_kw("SET") && self.is_kw_at(1, "DEFAULT") {
+                let value = if self.is_kw(kw::SET) && self.is_kw_at(1, kw::DEFAULT) {
                     self.advance();
                     self.advance();
                     "DEFAULT".to_string()
-                } else if self.is_kw("SET") {
+                } else if self.is_kw(kw::SET) {
                     return Err(self.err_here("expected DEFAULT after PLACEMENT POLICY SET"));
                 } else {
                     self.accept_optional_equals();
-                    if self.is_kw("DEFAULT") {
+                    if self.is_kw(kw::DEFAULT) {
                         self.advance();
                         "DEFAULT".to_string()
                     } else {
@@ -154,11 +155,11 @@ impl<'sql> Parser<'sql> {
             "COMPRESSION" => string_option!(TableOption::Compression),
             "STORAGE" => {
                 self.advance();
-                if self.is_kw("ENGINE") {
+                if self.is_kw(kw::ENGINE) {
                     self.advance();
                     self.accept_optional_equals();
                     Some(TableOption::Engine(self.parse_table_option_word()?))
-                } else if self.is_kw("DISK") || self.is_kw("MEMORY") {
+                } else if self.is_kw(kw::DISK) || self.is_kw(kw::MEMORY) {
                     Some(TableOption::StorageMedia(
                         self.bump().text.to_ascii_uppercase(),
                     ))
@@ -182,7 +183,7 @@ impl<'sql> Parser<'sql> {
             "STATS_PERSISTENT" | "PACK_KEYS" => {
                 self.advance();
                 self.accept_optional_equals();
-                if self.is_kw("DEFAULT") || self.peek().kind == TokenKind::IntLit {
+                if self.is_kw(kw::DEFAULT) || self.peek().kind == TokenKind::IntLit {
                     self.advance();
                 } else {
                     return Err(
@@ -239,7 +240,7 @@ impl<'sql> Parser<'sql> {
             "STATS_AUTO_RECALC" => {
                 self.advance();
                 self.accept_optional_equals();
-                let value = if self.is_kw("DEFAULT") {
+                let value = if self.is_kw(kw::DEFAULT) {
                     self.advance();
                     "DEFAULT".to_string()
                 } else {
@@ -253,7 +254,7 @@ impl<'sql> Parser<'sql> {
             "STATS_SAMPLE_PAGES" => {
                 self.advance();
                 self.accept_optional_equals();
-                let value = if self.is_kw("DEFAULT") {
+                let value = if self.is_kw(kw::DEFAULT) {
                     self.advance();
                     "DEFAULT".to_string()
                 } else {
@@ -261,7 +262,7 @@ impl<'sql> Parser<'sql> {
                 };
                 Some(TableOption::StatsSamplePages(value))
             }
-            "DATA" | "INDEX" if self.is_kw_at(1, "DIRECTORY") => {
+            "DATA" | "INDEX" if self.is_kw_at(1, kw::DIRECTORY) => {
                 let is_data = keyword == "DATA";
                 self.advance();
                 self.advance();
@@ -283,7 +284,7 @@ impl<'sql> Parser<'sql> {
             "SECONDARY_ENGINE" => {
                 self.advance();
                 self.accept_optional_equals();
-                if self.is_kw("NULL") {
+                if self.is_kw(kw::NULL) {
                     self.advance();
                     Some(TableOption::SecondaryEngineNull)
                 } else {
@@ -334,7 +335,7 @@ impl<'sql> Parser<'sql> {
                 self.accept_optional_equals();
                 let column = self.parse_name()?;
                 self.expect_op("+")?;
-                self.expect_kw("INTERVAL")?;
+                self.expect_kw(kw::INTERVAL)?;
                 let value = self.parse_expr(prec::NONE)?;
                 if self.peek().kind != TokenKind::Keyword {
                     return Err(self.err_here("expected a TTL INTERVAL unit"));

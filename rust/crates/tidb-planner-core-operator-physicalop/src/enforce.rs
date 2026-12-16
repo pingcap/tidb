@@ -106,7 +106,7 @@ impl MppTask {
             child.query_block_offset(),
         );
         sender_base.base.set_stats(child.stats_info().cloned());
-        sender_base.base.set_schema(child.schema().cloned());
+        sender_base.base.set_schema_shared(child.schema_shared().cloned());
         sender_base.set_children(vec![child]);
         let sender = PhysicalPlan::ExchangeSender(crate::PhysicalExchangeSender {
             base: sender_base,
@@ -122,7 +122,7 @@ impl MppTask {
             sender.query_block_offset(),
         );
         receiver_base.base.set_stats(sender.stats_info().cloned());
-        receiver_base.base.set_schema(sender.schema().cloned());
+        receiver_base.base.set_schema_shared(sender.schema_shared().cloned());
         receiver_base.set_children(vec![sender]);
         let receiver = PhysicalPlan::ExchangeReceiver(crate::PhysicalExchangeReceiver {
             base: receiver_base,

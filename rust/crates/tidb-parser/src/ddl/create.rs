@@ -22,6 +22,7 @@ use tidb_ast::{
 };
 
 use tidb_lexer::{is_builtin_function_keyword, TokenKind};
+use tidb_lexer::kw;
 
 use crate::{PResult, Parser};
 
@@ -33,28 +34,28 @@ mod elements;
 impl<'sql> Parser<'sql> {
     /// Parses Go's `HandParser.parseCreateTableStmt` statement envelope.
     pub(crate) fn parse_create_table_stmt(&mut self) -> PResult<CreateTableStmt> {
-        self.expect_kw("CREATE")?;
-        let temporary = if self.is_kw("TEMPORARY") {
+        self.expect_kw(kw::CREATE)?;
+        let temporary = if self.is_kw(kw::TEMPORARY) {
             self.advance();
             CreateTableTemporary::Local
-        } else if self.is_kw("GLOBAL") {
+        } else if self.is_kw(kw::GLOBAL) {
             self.advance();
-            self.expect_kw("TEMPORARY")?;
+            self.expect_kw(kw::TEMPORARY)?;
             CreateTableTemporary::Global
         } else {
             CreateTableTemporary::None
         };
-        self.expect_kw("TABLE")?;
-        let if_not_exists = if self.is_kw("IF") {
+        self.expect_kw(kw::TABLE)?;
+        let if_not_exists = if self.is_kw(kw::IF) {
             self.advance();
-            self.expect_kw("NOT")?;
-            self.expect_kw("EXISTS")?;
+            self.expect_kw(kw::NOT)?;
+            self.expect_kw(kw::EXISTS)?;
             true
         } else {
             false
         };
         let name = self.parse_create_table_name_path()?;
-        if self.is_kw("LIKE") {
+        if self.is_kw(kw::LIKE) {
             self.advance();
             let like_table = self.parse_name_path()?;
             let on_commit_delete = self.parse_global_temporary_on_commit(temporary)?;
@@ -63,7 +64,7 @@ impl<'sql> Parser<'sql> {
                 temporary,
                 on_commit_delete,
                 if_not_exists,
-                name,
+                name: name.into(),
                 like_table: Some(like_table),
                 columns: Vec::new(),
                 table_constraints: Vec::new(),
@@ -76,7 +77,7 @@ impl<'sql> Parser<'sql> {
         let mut parenthesized_like = None;
         let (columns, table_constraints) = if self.is_op("(") {
             self.advance();
-            if self.is_kw("LIKE") {
+            if self.is_kw(kw::LIKE) {
                 self.advance();
                 parenthesized_like = Some(self.parse_name_path()?);
             }
@@ -97,21 +98,21 @@ impl<'sql> Parser<'sql> {
                 self.advance();
             }
         }
-        let partitioning = if self.is_kw("PARTITION") {
+        let partitioning = if self.is_kw(kw::PARTITION) {
             Some(partition::parse_partition_options(self)?)
         } else {
             None
         };
-        let on_duplicate = if self.is_kw("IGNORE") {
+        let on_duplicate = if self.is_kw(kw::IGNORE) {
             self.advance();
             OnDuplicateKeyHandlingType::Ignore
-        } else if self.is_kw("REPLACE") {
+        } else if self.is_kw(kw::REPLACE) {
             self.advance();
             OnDuplicateKeyHandlingType::Replace
         } else {
             OnDuplicateKeyHandlingType::Error
         };
-        if self.is_kw("AS") {
+        if self.is_kw(kw::AS) {
             self.advance();
         }
         let ctas = self.parse_create_table_result_source(on_duplicate)?;
@@ -121,7 +122,7 @@ impl<'sql> Parser<'sql> {
             temporary,
             on_commit_delete,
             if_not_exists,
-            name,
+            name: name.into(),
             like_table: parenthesized_like,
             columns,
             table_constraints,
@@ -140,8 +141,9 @@ impl<'sql> Parser<'sql> {
     /// spelling remains valid with intervening whitespace, backticks, or a
     /// qualification. The generic name path deliberately stays broader for
     /// expression and non-CREATE grammar contexts.
-    fn parse_create_table_name_path(&mut self) -> PResult<Vec<String>> {
-        let mut path = vec![self.parse_create_table_name_segment()?];
+    fn parse_create_table_name_path(&mut self) -> PResult<tidb_ast::NamePath> {
+        let mut path = tidb_ast::NamePath::new();
+        path.push(self.parse_create_table_name_segment()?);
         while self.is_op(".") && self.is_name_path_segment(self.peek_n(1)) {
             self.advance();
             path.push(self.parse_create_table_name_segment()?);
@@ -155,7 +157,7 @@ impl<'sql> Parser<'sql> {
         Ok(path)
     }
 
-    fn parse_create_table_name_segment(&mut self) -> PResult<String> {
+    fn parse_create_table_name_segment(&mut self) -> PResult<tidb_ast::Name> {
         let token = self.peek();
         if token.kind == TokenKind::Keyword
             && is_builtin_function_keyword(&token.text)
@@ -164,12 +166,12 @@ impl<'sql> Parser<'sql> {
         {
             return Err(self.err_here("builtin function cannot be a bare table name"));
         }
-        self.parse_name_or_keyword()
+        self.parse_name_or_keyword_name()
     }
 
     fn is_name_path_segment(&self, token: &tidb_lexer::BorrowedToken<'_>) -> bool {
         token.kind == TokenKind::Ident
-            || (token.kind == TokenKind::Keyword && !tidb_lexer::is_reserved(&token.text))
+            || (token.kind == TokenKind::Keyword && !crate::keyword_token_reserved(&token))
     }
 
     /// Parses the `ResultSetNode` stored directly on Go's
@@ -184,13 +186,13 @@ impl<'sql> Parser<'sql> {
         } else {
             false
         };
-        let query = if self.is_kw("WITH") {
+        let query = if self.is_kw(kw::WITH) {
             Some(self.parse_with_select()?)
-        } else if self.is_kw("SELECT") {
+        } else if self.is_kw(kw::SELECT) {
             Some(self.parse_select_or_setopr()?)
-        } else if self.is_kw("TABLE") {
+        } else if self.is_kw(kw::TABLE) {
             Some(QueryStmt::Select(Box::new(self.parse_table_statement()?)))
-        } else if self.is_kw("VALUES") {
+        } else if self.is_kw(kw::VALUES) {
             Some(QueryStmt::Select(Box::new(self.parse_values_statement()?)))
         } else {
             None

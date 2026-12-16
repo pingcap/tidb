@@ -31,7 +31,7 @@ fn column(path: &[&str]) -> Expr {
 }
 
 fn int(value: &str) -> Expr {
-    Expr::Int(value.to_string())
+    Expr::Int(tidb_ast::ToSmolStr::to_smolstr(&value))
 }
 
 fn string(value: &str) -> Expr {
@@ -58,7 +58,7 @@ fn has_agg_flag() {
     // FlagHasAggregateFunc alone (its own arg is constant-like in Go).
     let with_aggregate = Expr::Aggregate {
         written: None,
-        name: "SUM".to_string(),
+        name: "SUM".into(),
         distinct: false,
         args: vec![int("1")],
     };
@@ -69,7 +69,7 @@ fn has_agg_flag() {
         BinaryOp::Eq,
         Expr::Aggregate {
             written: None,
-            name: "SUM".to_string(),
+            name: "SUM".into(),
             distinct: false,
             args: vec![int("1")],
         },
@@ -214,7 +214,7 @@ fn flag() {
 
     let sum_column = Expr::Aggregate {
         written: None,
-        name: "SUM".to_string(),
+        name: "SUM".into(),
         distinct: false,
         args: vec![column(&["a"])],
     };
@@ -223,11 +223,11 @@ fn flag() {
     let mut subquery_field_select = empty_select();
     subquery_field_select.fields.push(SelectField::Expr {
         expr: Expr::Subquery(scalar_select(int("1"))),
-        alias: Some("a".to_string()),
+        alias: Some("a".into()),
     });
     let _ = subquery_field_select;
 
-    let default_a = Expr::Default(Some(vec!["a".to_string()]));
+    let default_a = Expr::Default(Some(tidb_ast::name_path(["a"])));
 
     // `a in (1, count(*), 3)`: COUNT(*) parses into the aggregate family.
     let in_with_count = Expr::In {
@@ -236,7 +236,7 @@ fn flag() {
             int("1"),
             Expr::Aggregate {
                 written: None,
-                name: "COUNT".to_string(),
+                name: "COUNT".into(),
                 distinct: false,
                 args: vec![int("1")],
             },
@@ -337,7 +337,7 @@ fn like(expr: Expr, pattern: Expr) -> Expr {
 
 fn func_expr(name: &str, args: Vec<Expr>) -> Expr {
     Expr::Func {
-        name: name.to_string(),
+        name: tidb_ast::ToSmolStr::to_smolstr(&name),
         args,
         origin_position: 0,
     }

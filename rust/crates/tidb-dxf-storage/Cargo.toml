@@ -37,7 +37,6 @@ tidb-syssession = { path = "../tidb-syssession" }
 tidb-terror = { path = "../tidb-terror" }
 tidb-kv = { path = "../tidb-kv" }
 tidb-vardef = { path = "../tidb-vardef" }
-tikv-client.workspace = true
 tracing = "0.1"
 
 [dev-dependencies]

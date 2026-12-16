@@ -39,7 +39,7 @@ pub enum StatementPriority {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DistributeTableStmt {
     /// Target table path.
-    pub table: Vec<String>,
+    pub table: crate::NamePath,
     /// Optional partition list.
     pub partitions: Vec<String>,
     /// Optional distribution rule.
@@ -94,7 +94,7 @@ pub struct InsertStmt {
     /// unchanged) rather than raising a duplicate-key error.
     pub ignore: bool,
     /// The target table name path.
-    pub table: Vec<String>,
+    pub table: crate::NamePath,
     /// An optional `PARTITION (name, ...)` clause restricting which
     /// partitions the insert targets — empty if not written. See
     /// [`TableRef::partitions`]'s own doc for the shared grammar and
@@ -102,15 +102,17 @@ pub struct InsertStmt {
     /// never implements table partitioning at all, so ANY non-empty
     /// list is always `Unsupported` at execution).
     pub partitions: Vec<String>,
-    /// The optional explicit column list.
-    pub columns: Vec<String>,
+    /// The optional explicit column list. Each entry preserves any optional
+    /// qualifier (`col`, `t.col`, `db.t.col`), matching Go's
+    /// `InsertStmt.Columns []*ColumnName`.
+    pub columns: Vec<crate::NamePath>,
     /// Whether a column list was written, including the valid empty `()` form.
     pub columns_specified: bool,
     /// Typed assignment targets for `INSERT ... SET`. Empty for every other
     /// insert form. Unlike [`InsertStmt::columns`], these preserve a written
     /// table/schema qualifier (`t.c` or `db.t.c`) exactly as Go's
     /// `InsertStmt.Columns []*ColumnName` does for the `SET` production.
-    pub set_columns: Vec<Vec<String>>,
+    pub set_columns: Vec<crate::NamePath>,
     /// The `VALUES` rows. Empty when this is an `INSERT ... SELECT`
     /// instead (see [`InsertStmt::source`]) — the two forms are mutually
     /// exclusive, matching real TiDB's own `Lists` vs `Select`.
@@ -209,7 +211,7 @@ impl InsertStmt {
                 if i > 0 {
                     out.push(',');
                 }
-                out.push_str(&back_quote(c));
+                push_name_path(out, c);
             }
             out.push(')');
         }
@@ -276,7 +278,7 @@ pub enum ImportSource {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImportIntoStmt {
     /// Destination table name path.
-    pub table: Vec<String>,
+    pub table: crate::NamePath,
     /// Optional source-column / user-variable mappings.
     pub columns_and_user_vars: Vec<ColumnOrUserVar>,
     /// Optional `SET column=expression` mappings for file imports.
@@ -514,7 +516,7 @@ pub enum DeleteKind {
     /// restores in its own written form (confirmed via `godump restore`).
     Multi {
         /// The tables to delete matching rows from, in written order.
-        targets: Vec<Vec<String>>,
+        targets: Vec<crate::NamePath>,
         /// Whether the `USING` spelling was written (targets before `FROM`
         /// vs. `FROM` targets before `USING`).
         using: bool,
@@ -621,7 +623,7 @@ fn restore_dml_order_limit(out: &mut String, order_by: &[OrderItem], limit: &Opt
 
 /// Restores a multi-table `DELETE` target list: comma-joined (no space),
 /// each a back-quoted name path — `` `t1`,`t2` ``.
-fn restore_target_list(out: &mut String, targets: &[Vec<String>], context: &RestoreContext) {
+fn restore_target_list(out: &mut String, targets: &[crate::NamePath], context: &RestoreContext) {
     for (i, t) in targets.iter().enumerate() {
         if i > 0 {
             out.push(',');
@@ -686,7 +688,7 @@ fn restore_returning(out: &mut String, fields: &[SelectField]) {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Assignment {
     /// The assigned column's name path.
-    pub col: Vec<String>,
+    pub col: crate::NamePath,
     /// The assigned value.
     pub value: Expr,
 }

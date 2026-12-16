@@ -118,7 +118,7 @@ pub fn simple_resolve_name(
 
 fn validate_names(expression: &mut Expr, table: &TableInfo) -> Result<(), ResolveNameError> {
     let missing = if let Expr::Column(path) = &*expression {
-        let name = path.last().map_or("", String::as_str);
+        let name = path.last().map_or("", |part| part.as_str());
         let key = tidb_mysql::to_lowercase_cow(name);
         (!contains_column(table, &key)).then(|| name.to_owned())
     } else {
@@ -164,7 +164,7 @@ impl Visitor for ColumnNames {
 
     fn leave(&mut self, node: &mut dyn std::any::Any) -> bool {
         if let Some(Expr::Column(path)) = node.downcast_ref::<Expr>() {
-            self.insert(path.last().map_or("", String::as_str));
+            self.insert(path.last().map_or("", |part| part.as_str()));
         }
         true
     }

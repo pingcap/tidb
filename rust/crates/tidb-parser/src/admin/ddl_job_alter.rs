@@ -15,19 +15,20 @@
 //! Go's `ADMIN ALTER DDL JOBS` parser leaf.
 
 use tidb_ast::{AdminAlterDdlJobOption, AdminAlterDdlJobsStmt, Expr, UnaryOp};
+use tidb_lexer::kw;
 use tidb_lexer::TokenKind;
 
 use crate::{prec, PResult, Parser};
 
 /// Parses the source-owned `ADMIN ALTER DDL JOBS` branch.
 pub(super) fn parse(parser: &mut Parser) -> PResult<Option<AdminAlterDdlJobsStmt>> {
-    if !parser.is_kw_at(1, "ALTER") || !parser.is_kw_at(2, "DDL") {
+    if !parser.is_kw_at(1, kw::ALTER) || !parser.is_kw_at(2, kw::DDL) {
         return Ok(None);
     }
 
-    parser.expect_kw("ADMIN")?;
-    parser.expect_kw("ALTER")?;
-    parser.expect_kw("DDL")?;
+    parser.expect_kw(kw::ADMIN)?;
+    parser.expect_kw(kw::ALTER)?;
+    parser.expect_kw(kw::DDL)?;
     // Go consumes the noun token without checking it and restores JOBS.
     parser.bump();
 
@@ -93,7 +94,7 @@ fn parse_signed_literal(parser: &mut Parser) -> PResult<Expr> {
             | TokenKind::CharsetIntroducer
             | TokenKind::HexLit
             | TokenKind::BitLit
-    ) && !(parser.is_kw("NULL") || parser.is_kw("TRUE") || parser.is_kw("FALSE"))
+    ) && !(parser.is_kw(kw::NULL) || parser.is_kw(kw::TRUE) || parser.is_kw(kw::FALSE))
     {
         return Err(parser.err_here("expected ADMIN ALTER DDL JOBS literal"));
     }

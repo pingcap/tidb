@@ -189,7 +189,7 @@ fn refresh_materialized_view_statements() {
 
     // Go's restore cases. A FAST refresh carries no complete type here, and a
     // COMPLETE one without its mode cannot be built.
-    let view_name = vec!["test".to_owned(), "mv".to_owned()];
+    let view_name = tidb_ast::name_path(["test", "mv"]);
     let implement = AdminStmt::RefreshMaterializedViewImplement(Box::new(RefreshMaterializedViewImplementStmt {
         refresh_stmt: RefreshMaterializedViewStmt {
             view_name: view_name.clone(),

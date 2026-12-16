@@ -19,14 +19,15 @@ use tidb_ast::{
     QueryWatchTextOption, ResourceGroupRunawayAction, RunawayWatchType,
 };
 use tidb_lexer::TokenKind;
+use tidb_lexer::kw;
 
 use crate::{prec, PResult, Parser};
 
 impl<'sql> Parser<'sql> {
     pub(crate) fn parse_query_watch(&mut self) -> PResult<tidb_ast::AdminStmt> {
-        self.expect_kw("QUERY")?;
-        self.expect_kw("WATCH")?;
-        if self.is_kw("ADD") {
+        self.expect_kw(kw::QUERY)?;
+        self.expect_kw(kw::WATCH)?;
+        if self.is_kw(kw::ADD) {
             self.advance();
             let mut options = Vec::new();
             while let Some(option) = self.parse_query_watch_option()? {
@@ -38,7 +39,7 @@ impl<'sql> Parser<'sql> {
             Ok(tidb_ast::AdminStmt::AddQueryWatch(Box::new(
                 AddQueryWatchStmt { options },
             )))
-        } else if self.is_kw("REMOVE") {
+        } else if self.is_kw(kw::REMOVE) {
             self.advance();
             let target = if self.peek().kind == TokenKind::IntLit {
                 let token = self.bump();
@@ -49,8 +50,8 @@ impl<'sql> Parser<'sql> {
                         .map_err(|_| self.err_here("expected query watch ID"))?,
                 )
             } else {
-                self.expect_kw("RESOURCE")?;
-                self.expect_kw("GROUP")?;
+                self.expect_kw(kw::RESOURCE)?;
+                self.expect_kw(kw::GROUP)?;
                 if self.peek().kind == TokenKind::UserVar {
                     QueryWatchRemoveTarget::ResourceGroupExpr(self.parse_expr(prec::NONE)?)
                 } else {
@@ -60,7 +61,7 @@ impl<'sql> Parser<'sql> {
             Ok(tidb_ast::AdminStmt::DropQueryWatch(Box::new(
                 DropQueryWatchStmt { target },
             )))
-        } else if self.is_kw("DROP") {
+        } else if self.is_kw(kw::DROP) {
             // Go keeps this compatibility fallback separate from REMOVE:
             // it consumes only an optional integer and otherwise leaves the
             // zero-valued ID in the AST.  In particular, bare
@@ -83,9 +84,9 @@ impl<'sql> Parser<'sql> {
     }
 
     fn parse_query_watch_option(&mut self) -> PResult<Option<QueryWatchOption>> {
-        if self.is_kw("RESOURCE") {
+        if self.is_kw(kw::RESOURCE) {
             self.advance();
-            self.expect_kw("GROUP")?;
+            self.expect_kw(kw::GROUP)?;
             return if self.peek().kind == TokenKind::UserVar {
                 Ok(Some(QueryWatchOption::ResourceGroupExpr(
                     self.parse_expr(prec::NONE)?,
@@ -96,21 +97,21 @@ impl<'sql> Parser<'sql> {
                 )))
             };
         }
-        if self.is_kw("ACTION") {
+        if self.is_kw(kw::ACTION) {
             self.advance();
             if self.is_op("=") {
                 self.advance();
             }
-            let action = if self.is_kw("KILL") {
+            let action = if self.is_kw(kw::KILL) {
                 self.advance();
                 ResourceGroupRunawayAction::Kill
-            } else if self.is_kw("COOLDOWN") {
+            } else if self.is_kw(kw::COOLDOWN) {
                 self.advance();
                 ResourceGroupRunawayAction::Cooldown
-            } else if self.is_kw("DRYRUN") {
+            } else if self.is_kw(kw::DRYRUN) {
                 self.advance();
                 ResourceGroupRunawayAction::DryRun
-            } else if self.is_kw("SWITCH_GROUP") {
+            } else if self.is_kw(kw::SWITCH_GROUP) {
                 self.advance();
                 self.expect_op("(")?;
                 let name = self.parse_query_watch_name(true)?;
@@ -126,20 +127,20 @@ impl<'sql> Parser<'sql> {
             return Ok(Some(QueryWatchOption::Action(action)));
         }
 
-        let (watch_type, type_specified) = if self.is_kw("SQL") {
+        let (watch_type, type_specified) = if self.is_kw(kw::SQL) {
             self.advance();
-            if self.is_kw("DIGEST") {
+            if self.is_kw(kw::DIGEST) {
                 self.advance();
                 (RunawayWatchType::Similar, false)
             } else {
-                self.expect_kw("TEXT")?;
+                self.expect_kw(kw::TEXT)?;
                 let watch_type = self.parse_query_watch_type();
-                self.expect_kw("TO")?;
+                self.expect_kw(kw::TO)?;
                 (watch_type, true)
             }
-        } else if self.is_kw("PLAN") {
+        } else if self.is_kw(kw::PLAN) {
             self.advance();
-            self.expect_kw("DIGEST")?;
+            self.expect_kw(kw::DIGEST)?;
             (RunawayWatchType::Plan, false)
         } else {
             return Ok(None);

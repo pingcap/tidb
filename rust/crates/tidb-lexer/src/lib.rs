@@ -30,6 +30,7 @@
 use tidb_jemalloc as _;
 
 mod keyword_catalog;
+mod keyword_ids;
 mod keywords;
 mod reader;
 mod reserved;
@@ -52,6 +53,7 @@ pub fn canonical_legacy_charset(name: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+pub use keyword_ids::kw;
 pub use reserved::is_reserved;
 pub use token::{BorrowedToken, Token, TokenKind};
 
@@ -83,11 +85,7 @@ pub enum LiteralValue {
 /// Keeping the generated keyword table behind this helper prevents parser
 /// crates from maintaining a second list.
 pub fn is_builtin_function_keyword(word: &str) -> bool {
-    let mut upper_buffer = [0u8; KEYWORD_UPPER_MAX];
-    // A word longer than any builtin keyword name is a cheap negative, same
-    // as the search miss the old table walk produced.
-    uppercased_into(word, &mut upper_buffer)
-        .is_some_and(|upper| keyword_sets().builtin.contains(upper))
+    keyword_classes(word) & KEYWORD_BUILTIN != 0
 }
 
 use reader::Reader;
@@ -149,7 +147,7 @@ pub struct Lexer<'a> {
     /// (`[0]` = most recent), `None` where a token was not a keyword. Mirrors
     /// the scanner's `lastKeyword`/`lastKeyword2`/`lastKeyword3`, which gate
     /// optimizer-hint recognition.
-    kw_hist: [Option<&'static str>; 3],
+    kw_hist: [KeywordId; 3],
     warnings: Vec<String>,
     /// Go `Scanner.client`: the encoding the SQL bytes are in, whose
     /// multibyte characters `reader.skipRune` steps over inside quoted
@@ -197,16 +195,10 @@ pub fn skip_rune_len(enc: Encoding, rest: &str) -> usize {
 }
 
 /// Keywords after which a `/*+ ... */` hint comment is recognized
-/// (`hintedTokens` in pkg/parser/misc.go). Sorted for binary search.
-const HINTED_KEYWORDS: &[&str] = &[
-    "CREATE",
-    "DELETE",
-    "INSERT",
-    "PARTITION",
-    "REPLACE",
-    "SELECT",
-    "UPDATE",
-];
+/// (`hintedTokens` in pkg/parser/misc.go).
+fn is_hinted_keyword(keyword: KeywordId) -> bool {
+    matches!(keyword, kw::CREATE | kw::DELETE | kw::INSERT | kw::PARTITION | kw::REPLACE | kw::SELECT | kw::UPDATE)
+}
 
 impl<'a> Lexer<'a> {
     /// Creates a scanner over `sql` with the default SQL mode and window
@@ -220,7 +212,7 @@ impl<'a> Lexer<'a> {
             support_window_func: true,
             identifier_dot: false,
             in_bang_comment: false,
-            kw_hist: [None, None, None],
+            kw_hist: [KeywordId::NONE; 3],
             warnings: Vec::new(),
             client: tidb_charset::find_encoding(tidb_mysql::DefaultCharset),
         }
@@ -287,8 +279,18 @@ impl<'a> Lexer<'a> {
 
     /// Collects borrowed tokens and recoverable scanner warnings without
     /// allocating for unchanged source spans.
-    pub fn tokenize_borrowed_with_warnings(mut self) -> (Vec<BorrowedToken<'a>>, Vec<String>) {
-        let mut out = Vec::with_capacity((self.r.src().len() / 4 + 2).min(4096));
+    pub fn tokenize_borrowed_with_warnings(self) -> (Vec<BorrowedToken<'a>>, Vec<String>) {
+        self.tokenize_borrowed_into(Vec::new())
+    }
+
+    /// [`Lexer::tokenize_borrowed_with_warnings`] into `out`, which is cleared
+    /// first: a caller that keeps one buffer reuses its allocation.
+    pub fn tokenize_borrowed_into(
+        mut self,
+        mut out: Vec<BorrowedToken<'a>>,
+    ) -> (Vec<BorrowedToken<'a>>, Vec<String>) {
+        out.clear();
+        out.reserve((self.r.src().len() / 4 + 2).min(4096));
         loop {
             let t = self.next_token_borrowed();
             let is_eof = t.kind == TokenKind::Eof;
@@ -314,47 +316,35 @@ impl<'a> Lexer<'a> {
 
     /// Scans the next token without allocating for unchanged source text.
     pub fn next_token_borrowed(&mut self) -> BorrowedToken<'a> {
-        let (kind, mut start, mut end, mut text) = self.scan_token();
+        let (kind, mut start, mut end, mut text, mut keyword) = self.scan_token();
 
         // `AS`/`MEMBER` followed by `OF` merges into a single keyword token
         // whose offset is the `OF` position (matching Scanner.Lex).
-        if kind == TokenKind::Keyword {
-            let mut merge_buffer = [0u8; KEYWORD_UPPER_MAX];
-            if let Some(upper) = uppercased_into(&text, &mut merge_buffer) {
-                if upper == "AS" || upper == "MEMBER" {
-                    let saved = (self.r.offset(), self.identifier_dot, self.in_bang_comment);
-                    let (k2, s2, e2, t2) = self.scan_token();
-                    let mut of_buffer = [0u8; KEYWORD_UPPER_MAX];
-                    if k2 == TokenKind::Keyword
-                        && uppercased_into(&t2, &mut of_buffer) == Some("OF")
-                    {
-                        text = Cow::Owned(format!("{text} {t2}"));
-                        start = s2;
-                        end = e2;
-                    } else {
-                        self.r.set_offset(saved.0);
-                        self.identifier_dot = saved.1;
-                        self.in_bang_comment = saved.2;
-                    }
-                }
+        if kind == TokenKind::Keyword && (keyword == kw::AS || keyword == kw::MEMBER) {
+            let saved = (self.r.offset(), self.identifier_dot, self.in_bang_comment);
+            let (k2, s2, e2, t2, keyword2) = self.scan_token();
+            if k2 == TokenKind::Keyword && keyword2 == kw::OF {
+                keyword = if keyword == kw::AS { kw::AS_OF } else { kw::MEMBER_OF };
+                text = Cow::Owned(format!("{text} {t2}"));
+                start = s2;
+                end = e2;
+            } else {
+                self.r.set_offset(saved.0);
+                self.identifier_dot = saved.1;
+                self.in_bang_comment = saved.2;
             }
         }
 
-        // Shift the keyword history (mirrors Scanner.Lex's lastKeyword shift),
-        // recording only the keywords that gate optimizer-hint recognition.
-        let interned = if kind == TokenKind::Keyword {
-            let mut hint_buffer = [0u8; KEYWORD_UPPER_MAX];
-            uppercased_into(&text, &mut hint_buffer).and_then(intern_hint_keyword)
-        } else {
-            None
-        };
-        self.kw_hist = [interned, self.kw_hist[0], self.kw_hist[1]];
+        // Shift the keyword history (mirrors Scanner.Lex's lastKeyword shift);
+        // a non-keyword token records `NONE`.
+        self.kw_hist = [keyword, self.kw_hist[0], self.kw_hist[1]];
 
         BorrowedToken {
             kind,
             offset: start,
             end_offset: end,
             text,
+            keyword,
         }
     }
 
@@ -401,8 +391,9 @@ impl<'a> Lexer<'a> {
     /// Scans one token with keyword recognition, ANSI-quote handling, and the
     /// unquoting of quoted identifiers, but without the two-word merges or the
     /// keyword-history shift (those live in `next_token`).
-    fn scan_token(&mut self) -> (TokenKind, usize, usize, Cow<'a, str>) {
+    fn scan_token(&mut self) -> (TokenKind, usize, usize, Cow<'a, str>, KeywordId) {
         let (kind, start, end) = self.scan();
+        let mut keyword = KeywordId::NONE;
         let raw = &self.r.src()[start..end];
 
         let mut kind = kind;
@@ -427,6 +418,7 @@ impl<'a> Lexer<'a> {
                 // `NULL` keyword already goes through — no new parser
                 // code needed at all.
                 kind = TokenKind::Keyword;
+                keyword = kw::NULL;
                 introducer = Some("NULL");
             } else if let Some(rest) = raw.strip_prefix('_') {
                 if let Some(canon) = tidb_charset::known_charset_name(rest) {
@@ -443,8 +435,11 @@ impl<'a> Lexer<'a> {
                 introducer = Some("utf8");
             }
             // Otherwise a bare identifier may still be a keyword.
-            if introducer.is_none() && self.try_keyword(raw, start).is_some() {
-                kind = TokenKind::Keyword;
+            if introducer.is_none() {
+                if let Some(found) = self.try_keyword(raw, start) {
+                    kind = TokenKind::Keyword;
+                    keyword = found;
+                }
             }
         }
 
@@ -482,12 +477,12 @@ impl<'a> Lexer<'a> {
             },
         };
 
-        (kind, start, end, text)
+        (kind, start, end, text, keyword)
     }
 
     /// Decides whether the bare identifier `text` (starting at `start`) is a
     /// keyword, mirroring `Scanner.isTokenIdentifier`.
-    fn try_keyword(&mut self, text: &str, start: usize) -> Option<()> {
+    fn try_keyword(&mut self, text: &str, start: usize) -> Option<KeywordId> {
         // Followed immediately by '.': part of a qualified name.
         if self.r.peek() == b'.' {
             return None;
@@ -507,11 +502,11 @@ impl<'a> Lexer<'a> {
             break;
         }
 
-        // Uppercase into a stack buffer: keywords are short, so no token ever
-        // allocates here, and anything past the bound is simply not a keyword
-        // -- the same negative the old binary search produced.
-        let mut upper_buffer = [0u8; KEYWORD_UPPER_MAX];
-        let upper = uppercased_into(text, &mut upper_buffer)?;
+        let found = keyword_lookup(text);
+        let classes = found.entry().classes;
+        if classes == 0 {
+            return None;
+        }
 
         // Builtin function keywords normally require an adjacent `(`. Under
         // IGNORE_SPACE, Go scans past whitespace for this one decision without
@@ -525,22 +520,12 @@ impl<'a> Lexer<'a> {
         } else {
             self.r.peek() == b'('
         };
-        // Keyword recognition is a membership test against three fixed name
-        // sets. Go answers it with one map probe (`tokenMap`); hashing the
-        // uppercased token once beats walking a 805-entry binary search with
-        // per-probe string compares, and the stack buffer keeps every token
-        // allocation off the heap.
-        let sets = keyword_sets();
-        if check_bt_func && sets.builtin.contains(upper) {
-            return Some(());
-        }
-        if sets.general.contains(upper) {
-            return Some(());
-        }
-        if self.support_window_func && sets.window.contains(upper) {
-            return Some(());
-        }
-        None
+        // Go answers keyword recognition with one `tokenMap` probe; the
+        // three generated tables share one probe here too.
+        let keyword = (check_bt_func && classes & KEYWORD_BUILTIN != 0)
+            || classes & KEYWORD_GENERAL != 0
+            || (self.support_window_func && classes & KEYWORD_WINDOW != 0);
+        keyword.then_some(found)
     }
 
     /// Scans one raw token, returning its kind and `[start, end)` byte span.
@@ -989,10 +974,10 @@ impl<'a> Lexer<'a> {
                 if self.keep_hint {
                     is_hint = true;
                 } else {
-                    let hinted = matches!(self.kw_hist[0], Some(keyword) if HINTED_KEYWORDS.binary_search(&keyword).is_ok());
+                    let hinted = is_hinted_keyword(self.kw_hist[0]);
                     if hinted
-                        && self.kw_hist[1] == Some("FOR")
-                        && self.kw_hist[2] != Some("BINDING")
+                        && self.kw_hist[1] == kw::FOR
+                        && self.kw_hist[2] != kw::BINDING
                     {
                         let line = self.r.src().as_bytes()[..start]
                             .iter()
@@ -1136,7 +1121,18 @@ fn is_ident_extend(ch: u8) -> bool {
     ch >= 0x80
 }
 fn is_ident_char(ch: u8) -> bool {
-    is_letter(ch) || is_digit(ch) || ch == b'_' || ch == b'$' || is_ident_extend(ch)
+    /// `is_letter || is_digit || _ || $ || is_ident_extend`, one load per byte.
+    const IDENT: [bool; 256] = {
+        let mut table = [false; 256];
+        let mut byte = 0;
+        while byte < 256 {
+            let ch = byte as u8;
+            table[byte] = ch.is_ascii_alphanumeric() || ch == b'_' || ch == b'$' || ch >= 0x80;
+            byte += 1;
+        }
+        table
+    };
+    IDENT[usize::from(ch)]
 }
 fn is_user_var_char(ch: u8) -> bool {
     is_letter(ch) || is_digit(ch) || ch == b'_' || ch == b'$' || ch == b'.' || is_ident_extend(ch)
@@ -1190,65 +1186,109 @@ fn supported_feature(id: &str) -> bool {
 }
 
 /// Longest keyword in the generated tables is 30 bytes, so any token past
-/// this bound cannot be one; `uppercased_into` turns that into a cheap `None`.
+/// this bound cannot be one; `keyword_classes` answers it without a probe.
 const KEYWORD_UPPER_MAX: usize = 40;
 
-/// Uppercases ASCII letters into `buffer` without touching the heap. Non-ASCII
-/// bytes pass through untouched (which keeps UTF-8 valid), and a token longer
-/// than the buffer yields `None` -- callers only use the result for keyword
-/// membership, where "too long" and "not found" are the same answer.
-fn uppercased_into<'b>(text: &str, buffer: &'b mut [u8]) -> Option<&'b str> {
-    let bytes = text.as_bytes();
-    if bytes.len() > buffer.len() {
-        return None;
-    }
-    for (slot, &byte) in buffer.iter_mut().zip(bytes) {
-        *slot = if byte.is_ascii_lowercase() {
-            byte - 32
-        } else {
-            byte
-        };
-    }
-    // The transform only rewrites ASCII letters in place, so validity of the
-    // input UTF-8 carries over; the check keeps this safe by construction.
-    std::str::from_utf8(&buffer[..bytes.len()]).ok()
+/// A word's keyword classes: [`KEYWORD_GENERAL`], [`KEYWORD_BUILTIN`],
+/// [`KEYWORD_WINDOW`] and [`KEYWORD_RESERVED`] bits, `0` for no keyword
+/// (Go's `tokenMap` probe).
+fn keyword_classes(word: &str) -> u8 {
+    keyword_lookup(word).entry().classes
 }
 
-struct KeywordSets {
-    general: std::collections::HashSet<&'static str>,
-    builtin: std::collections::HashSet<&'static str>,
-    window: std::collections::HashSet<&'static str>,
+/// A keyword's lowercase spelling, shared by every caller (the digest
+/// normalizer lowercases each keyword it emits): `None` for a word that is no
+/// keyword.
+pub fn keyword_lowercase(word: &str) -> Option<&'static str> {
+    let keyword = keyword_lookup(word);
+    (!keyword.is_none()).then(|| keyword.lower())
 }
 
-/// The three generated keyword tables as hashed name sets. Go resolves a word
-/// with one `tokenMap` probe (`pkg/parser/misc.go`).
-fn keyword_sets() -> &'static KeywordSets {
-    static SETS: std::sync::OnceLock<KeywordSets> = std::sync::OnceLock::new();
-    SETS.get_or_init(|| KeywordSets {
-        general: keywords::GENERAL_KEYWORDS.iter().copied().collect(),
-        builtin: keywords::BUILTIN_FUNC_KEYWORDS.iter().copied().collect(),
-        window: keywords::WINDOW_FUNC_KEYWORDS.iter().copied().collect(),
-    })
-}
+const KEYWORD_GENERAL: u8 = 1;
+const KEYWORD_BUILTIN: u8 = 2;
+const KEYWORD_WINDOW: u8 = 4;
+/// Go's reserved words (`reserved::RESERVED_KEYWORDS`), which cannot be
+/// bare identifiers.
+const KEYWORD_RESERVED: u8 = 8;
 
-/// Interns only the keywords that gate optimizer-hint recognition, so the
-/// keyword history can be tracked without allocating. Any other keyword (or a
-/// non-keyword) collapses to `None`, which is sufficient because hint gating
-/// only inspects these specific keywords.
-fn intern_hint_keyword(upper: &str) -> Option<&'static str> {
-    match upper {
-        "SELECT" => Some("SELECT"),
-        "INSERT" => Some("INSERT"),
-        "REPLACE" => Some("REPLACE"),
-        "UPDATE" => Some("UPDATE"),
-        "DELETE" => Some("DELETE"),
-        "CREATE" => Some("CREATE"),
-        "PARTITION" => Some("PARTITION"),
-        "FOR" => Some("FOR"),
-        "BINDING" => Some("BINDING"),
-        _ => None,
+/// A keyword token's identity in the lexer's keyword table, so a consumer
+/// compares keywords as integers instead of re-reading the token text.
+/// [`KeywordId::NONE`] marks a token the lexer did not recognize as a keyword.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct KeywordId(u16);
+
+impl KeywordId {
+    /// No keyword.
+    pub const NONE: Self = Self(0);
+
+    /// Whether this is [`KeywordId::NONE`].
+    #[must_use]
+    pub const fn is_none(self) -> bool {
+        self.0 == 0
+    }
+
+    /// The keyword's uppercase spelling (`""` for [`KeywordId::NONE`]).
+    #[must_use]
+    pub fn upper(self) -> &'static str {
+        self.entry().upper
+    }
+
+    /// The keyword's lowercase spelling (`""` for [`KeywordId::NONE`]).
+    #[must_use]
+    pub fn lower(self) -> &'static str {
+        self.entry().lower
+    }
+
+    /// Whether the keyword is one of Go's reserved words.
+    #[must_use]
+    pub fn is_reserved(self) -> bool {
+        self.entry().classes & KEYWORD_RESERVED != 0
+    }
+
+    fn entry(self) -> &'static KeywordEntry {
+        &keyword_ids::KEYWORD_ENTRIES[usize::from(self.0)]
     }
 }
+
+/// One keyword: its spellings and classes.
+struct KeywordEntry {
+    upper: &'static str,
+    lower: &'static str,
+    classes: u8,
+}
+
+/// FNV-1a over the word with ASCII letters folded to lower case; the final
+/// case-insensitive compare decides, so folding non-letters too is harmless.
+/// `rust/scripts/generate-keyword-ids.py` builds the index with the same hash.
+fn keyword_hash(bytes: &[u8]) -> usize {
+    let mut hash: u32 = 0x811c_9dc5;
+    for &byte in bytes {
+        hash = (hash ^ u32::from(byte | 0x20)).wrapping_mul(0x0100_0193);
+    }
+    hash as usize & (keyword_ids::KEYWORD_SLOTS.len() - 1)
+}
+
+/// The keyword `word` spells (case-insensitively), or [`KeywordId::NONE`].
+#[must_use]
+pub fn keyword_lookup(word: &str) -> KeywordId {
+    let bytes = word.as_bytes();
+    if bytes.is_empty() || bytes.len() > KEYWORD_UPPER_MAX {
+        return KeywordId::NONE;
+    }
+    let slots = &keyword_ids::KEYWORD_SLOTS;
+    let mut slot = keyword_hash(bytes);
+    loop {
+        let index = slots[slot];
+        if index == 0 {
+            return KeywordId::NONE;
+        }
+        if keyword_ids::KEYWORD_ENTRIES[usize::from(index)].upper.as_bytes().eq_ignore_ascii_case(bytes) {
+            return KeywordId(index);
+        }
+        slot = (slot + 1) & (slots.len() - 1);
+    }
+}
+
 
 /// Go `scanQuotedIdent`'s buffer: the surrounding backticks stripped, a
 /// doubled backtick collapsed, and a client multibyte character copied whole.
@@ -1402,6 +1442,42 @@ fn decode_bit_literal(raw: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The generated keyword table (`rust/scripts/generate-keyword-ids.py`)
+    /// is the scanner's keyword lists, each word once with the union of its
+    /// classes, and every word finds its own id; rerun the script when a
+    /// list changes.
+    #[test]
+    fn keyword_ids_match_the_keyword_lists() {
+        let mut expected: Vec<(&str, u8)> = Vec::new();
+        for (names, class) in [
+            (keywords::GENERAL_KEYWORDS, KEYWORD_GENERAL),
+            (keywords::BUILTIN_FUNC_KEYWORDS, KEYWORD_BUILTIN),
+            (keywords::WINDOW_FUNC_KEYWORDS, KEYWORD_WINDOW),
+            (reserved::RESERVED_KEYWORDS, KEYWORD_RESERVED),
+        ] {
+            for &name in names {
+                match expected.iter_mut().find(|(word, _)| *word == name) {
+                    Some(entry) => entry.1 |= class,
+                    None => expected.push((name, class)),
+                }
+            }
+        }
+        let entries = &keyword_ids::KEYWORD_ENTRIES;
+        assert_eq!(entries.len(), expected.len() + 3, "regenerate keyword_ids.rs");
+        for (index, (word, classes)) in expected.iter().enumerate() {
+            let entry = &entries[index + 1];
+            assert_eq!((entry.upper, entry.classes), (*word, *classes), "regenerate keyword_ids.rs");
+            assert_eq!(entry.lower, word.to_ascii_lowercase());
+            let id = KeywordId(u16::try_from(index + 1).unwrap());
+            assert_eq!(keyword_lookup(word), id);
+            assert_eq!(keyword_lookup(&word.to_ascii_lowercase()), id);
+        }
+        assert_eq!(keyword_lookup("AS OF"), KeywordId::NONE);
+        assert_eq!(kw::AS_OF.upper(), "AS OF");
+        assert_eq!(kw::MEMBER_OF.lower(), "member of");
+        assert_eq!(keyword_lookup("not_a_keyword"), KeywordId::NONE);
+    }
 
     #[path = "lexer_source.rs"]
     mod lexer_source;

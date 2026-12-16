@@ -1007,7 +1007,7 @@ mod tests {
         );
         struct Strict;
         impl crate::Columns for Strict {
-            fn get(&self, _: &[String]) -> Option<Datum> {
+            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
             fn truncate_level(&self) -> crate::ErrorLevel {

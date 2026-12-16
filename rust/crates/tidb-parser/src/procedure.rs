@@ -20,17 +20,18 @@ use tidb_ast::{
     ProcedureWhen,
 };
 use tidb_lexer::TokenKind;
+use tidb_lexer::kw;
 
 use crate::{prec, PResult, Parser};
 
 impl<'sql> Parser<'sql> {
     pub(crate) fn parse_create_procedure(&mut self) -> PResult<CreateProcedureStmt> {
-        self.expect_kw("CREATE")?;
-        self.expect_kw("PROCEDURE")?;
-        let if_not_exists = if self.is_kw("IF") {
+        self.expect_kw(kw::CREATE)?;
+        self.expect_kw(kw::PROCEDURE)?;
+        let if_not_exists = if self.is_kw(kw::IF) {
             self.advance();
-            self.expect_kw("NOT")?;
-            self.expect_kw("EXISTS")?;
+            self.expect_kw(kw::NOT)?;
+            self.expect_kw(kw::EXISTS)?;
             true
         } else {
             false
@@ -40,14 +41,14 @@ impl<'sql> Parser<'sql> {
         let mut parameters = Vec::new();
         if !self.is_op(")") {
             loop {
-                let mode = if self.is_kw("INOUT") {
+                let mode = if self.is_kw(kw::INOUT) {
                     self.advance();
                     ProcedureParameterMode::InOut
-                } else if self.is_kw("OUT") {
+                } else if self.is_kw(kw::OUT) {
                     self.advance();
                     ProcedureParameterMode::Out
                 } else {
-                    if self.is_kw("IN") {
+                    if self.is_kw(kw::IN) {
                         self.advance();
                     }
                     ProcedureParameterMode::In
@@ -83,11 +84,11 @@ impl<'sql> Parser<'sql> {
     }
 
     pub(crate) fn parse_drop_procedure(&mut self) -> PResult<DropProcedureStmt> {
-        self.expect_kw("DROP")?;
-        self.expect_kw("PROCEDURE")?;
-        let if_exists = if self.is_kw("IF") {
+        self.expect_kw(kw::DROP)?;
+        self.expect_kw(kw::PROCEDURE)?;
+        let if_exists = if self.is_kw(kw::IF) {
             self.advance();
-            self.expect_kw("EXISTS")?;
+            self.expect_kw(kw::EXISTS)?;
             true
         } else {
             false
@@ -99,37 +100,37 @@ impl<'sql> Parser<'sql> {
     }
 
     fn parse_procedure_statement(&mut self) -> PResult<ProcedureStatement> {
-        if self.is_kw("BEGIN") {
+        if self.is_kw(kw::BEGIN) {
             return self.parse_procedure_block();
         }
-        if self.is_kw("IF") {
+        if self.is_kw(kw::IF) {
             return self.parse_procedure_if();
         }
-        if self.is_kw("CASE") {
+        if self.is_kw(kw::CASE) {
             return self.parse_procedure_case();
         }
-        if self.is_kw("WHILE") {
+        if self.is_kw(kw::WHILE) {
             return self.parse_procedure_while();
         }
-        if self.is_kw("REPEAT") {
+        if self.is_kw(kw::REPEAT) {
             return self.parse_procedure_repeat();
         }
-        if self.is_kw("OPEN") {
+        if self.is_kw(kw::OPEN) {
             self.advance();
             return Ok(ProcedureStatement::OpenCursor(
                 self.parse_name_or_keyword()?,
             ));
         }
-        if self.is_kw("CLOSE") {
+        if self.is_kw(kw::CLOSE) {
             self.advance();
             return Ok(ProcedureStatement::CloseCursor(
                 self.parse_name_or_keyword()?,
             ));
         }
-        if self.is_kw("FETCH") {
+        if self.is_kw(kw::FETCH) {
             self.advance();
             let cursor = self.parse_name_or_keyword()?;
-            self.expect_kw("INTO")?;
+            self.expect_kw(kw::INTO)?;
             let mut variables = vec![self.parse_name_or_keyword()?];
             while self.is_op(",") {
                 self.advance();
@@ -137,8 +138,8 @@ impl<'sql> Parser<'sql> {
             }
             return Ok(ProcedureStatement::FetchInto { cursor, variables });
         }
-        if self.is_kw("LEAVE") || self.is_kw("ITERATE") {
-            let leave = self.is_kw("LEAVE");
+        if self.is_kw(kw::LEAVE) || self.is_kw(kw::ITERATE) {
+            let leave = self.is_kw(kw::LEAVE);
             self.advance();
             return Ok(ProcedureStatement::Jump {
                 leave,
@@ -161,14 +162,14 @@ impl<'sql> Parser<'sql> {
     }
 
     fn parse_procedure_block(&mut self) -> PResult<ProcedureStatement> {
-        self.expect_kw("BEGIN")?;
+        self.expect_kw(kw::BEGIN)?;
         let mut declarations = Vec::new();
-        while self.is_kw("DECLARE") {
+        while self.is_kw(kw::DECLARE) {
             declarations.push(self.parse_procedure_declaration()?);
             self.expect_op(";")?;
         }
         let statements = self.parse_procedure_list_until(&["END"])?;
-        self.expect_kw("END")?;
+        self.expect_kw(kw::END)?;
         Ok(ProcedureStatement::Block {
             declarations,
             statements,
@@ -176,16 +177,16 @@ impl<'sql> Parser<'sql> {
     }
 
     fn parse_procedure_declaration(&mut self) -> PResult<ProcedureDeclaration> {
-        self.expect_kw("DECLARE")?;
-        if self.is_kw("CONTINUE") || self.is_kw("EXIT") {
-            let action = if self.is_kw("CONTINUE") {
+        self.expect_kw(kw::DECLARE)?;
+        if self.is_kw(kw::CONTINUE) || self.is_kw(kw::EXIT) {
+            let action = if self.is_kw(kw::CONTINUE) {
                 ProcedureHandlerAction::Continue
             } else {
                 ProcedureHandlerAction::Exit
             };
             self.advance();
-            self.expect_kw("HANDLER")?;
-            self.expect_kw("FOR")?;
+            self.expect_kw(kw::HANDLER)?;
+            self.expect_kw(kw::FOR)?;
             let mut conditions = vec![self.parse_procedure_handler_condition()?];
             while self.is_op(",") {
                 self.advance();
@@ -200,9 +201,9 @@ impl<'sql> Parser<'sql> {
         }
 
         let first_name = self.parse_name_or_keyword()?;
-        if self.is_kw("CURSOR") {
+        if self.is_kw(kw::CURSOR) {
             self.advance();
-            self.expect_kw("FOR")?;
+            self.expect_kw(kw::FOR)?;
             return Ok(ProcedureDeclaration::Cursor {
                 name: first_name,
                 query: Box::new(self.parse_statement()?),
@@ -214,7 +215,7 @@ impl<'sql> Parser<'sql> {
             names.push(self.parse_name_or_keyword()?);
         }
         let ty = self.parse_column_type()?;
-        let default = if self.is_kw("DEFAULT") {
+        let default = if self.is_kw(kw::DEFAULT) {
             self.advance();
             Some(Box::new(self.parse_expr(prec::NONE)?))
         } else {
@@ -232,7 +233,7 @@ impl<'sql> Parser<'sql> {
                 .map_err(|_| self.err_here("expected handler error code"))?;
             return Ok(ProcedureHandlerCondition::ErrorCode(code));
         }
-        if self.is_kw("SQLSTATE") {
+        if self.is_kw(kw::SQLSTATE) {
             self.advance();
             let token = self.bump();
             if token.kind != TokenKind::Str {
@@ -242,16 +243,16 @@ impl<'sql> Parser<'sql> {
                 self.decode_string(&token.text),
             ));
         }
-        if self.is_kw("SQLWARNING") {
+        if self.is_kw(kw::SQLWARNING) {
             self.advance();
             return Ok(ProcedureHandlerCondition::SqlWarning);
         }
-        if self.is_kw("NOT") {
+        if self.is_kw(kw::NOT) {
             self.advance();
-            self.expect_kw("FOUND")?;
+            self.expect_kw(kw::FOUND)?;
             return Ok(ProcedureHandlerCondition::NotFound);
         }
-        if self.is_kw("SQLEXCEPTION") {
+        if self.is_kw(kw::SQLEXCEPTION) {
             self.advance();
             return Ok(ProcedureHandlerCondition::SqlException);
         }
@@ -259,26 +260,26 @@ impl<'sql> Parser<'sql> {
     }
 
     fn parse_procedure_if(&mut self) -> PResult<ProcedureStatement> {
-        self.expect_kw("IF")?;
+        self.expect_kw(kw::IF)?;
         let mut branches = Vec::new();
         loop {
             let condition = self.parse_expr(prec::NONE)?;
-            self.expect_kw("THEN")?;
+            self.expect_kw(kw::THEN)?;
             let statements = self.parse_procedure_list_until(&["ELSEIF", "ELSE", "END"])?;
             branches.push((condition, statements));
-            if !self.is_kw("ELSEIF") {
+            if !self.is_kw(kw::ELSEIF) {
                 break;
             }
             self.advance();
         }
-        let else_statements = if self.is_kw("ELSE") {
+        let else_statements = if self.is_kw(kw::ELSE) {
             self.advance();
             self.parse_procedure_list_until(&["END"])?
         } else {
             Vec::new()
         };
-        self.expect_kw("END")?;
-        self.expect_kw("IF")?;
+        self.expect_kw(kw::END)?;
+        self.expect_kw(kw::IF)?;
         Ok(ProcedureStatement::If {
             branches,
             else_statements,
@@ -286,31 +287,31 @@ impl<'sql> Parser<'sql> {
     }
 
     fn parse_procedure_case(&mut self) -> PResult<ProcedureStatement> {
-        self.expect_kw("CASE")?;
-        let value = if self.is_kw("WHEN") {
+        self.expect_kw(kw::CASE)?;
+        let value = if self.is_kw(kw::WHEN) {
             None
         } else {
             Some(self.parse_expr(prec::NONE)?)
         };
         let mut when = Vec::new();
-        while self.is_kw("WHEN") {
+        while self.is_kw(kw::WHEN) {
             self.advance();
             let expression = self.parse_expr(prec::NONE)?;
-            self.expect_kw("THEN")?;
+            self.expect_kw(kw::THEN)?;
             let statements = self.parse_procedure_list_until(&["WHEN", "ELSE", "END"])?;
             when.push(ProcedureWhen {
                 expression,
                 statements,
             });
         }
-        let else_statements = if self.is_kw("ELSE") {
+        let else_statements = if self.is_kw(kw::ELSE) {
             self.advance();
             self.parse_procedure_list_until(&["END"])?
         } else {
             Vec::new()
         };
-        self.expect_kw("END")?;
-        self.expect_kw("CASE")?;
+        self.expect_kw(kw::END)?;
+        self.expect_kw(kw::CASE)?;
         Ok(if let Some(value) = value {
             ProcedureStatement::SimpleCase {
                 value,
@@ -326,22 +327,22 @@ impl<'sql> Parser<'sql> {
     }
 
     fn parse_procedure_while(&mut self) -> PResult<ProcedureStatement> {
-        self.expect_kw("WHILE")?;
+        self.expect_kw(kw::WHILE)?;
         let condition = self.parse_expr(prec::NONE)?;
-        self.expect_kw("DO")?;
+        self.expect_kw(kw::DO)?;
         let body = self.parse_procedure_list_until(&["END"])?;
-        self.expect_kw("END")?;
-        self.expect_kw("WHILE")?;
+        self.expect_kw(kw::END)?;
+        self.expect_kw(kw::WHILE)?;
         Ok(ProcedureStatement::While { condition, body })
     }
 
     fn parse_procedure_repeat(&mut self) -> PResult<ProcedureStatement> {
-        self.expect_kw("REPEAT")?;
+        self.expect_kw(kw::REPEAT)?;
         let body = self.parse_procedure_list_until(&["UNTIL"])?;
-        self.expect_kw("UNTIL")?;
+        self.expect_kw(kw::UNTIL)?;
         let condition = self.parse_expr(prec::NONE)?;
-        self.expect_kw("END")?;
-        self.expect_kw("REPEAT")?;
+        self.expect_kw(kw::END)?;
+        self.expect_kw(kw::REPEAT)?;
         Ok(ProcedureStatement::Repeat { body, condition })
     }
 
@@ -350,7 +351,7 @@ impl<'sql> Parser<'sql> {
         terminators: &[&str],
     ) -> PResult<Vec<ProcedureStatement>> {
         let mut statements = Vec::new();
-        while !terminators.iter().any(|keyword| self.is_kw(keyword)) {
+        while !terminators.iter().any(|keyword| self.is_kw(*keyword)) {
             statements.push(self.parse_procedure_statement()?);
             self.expect_op(";")?;
         }

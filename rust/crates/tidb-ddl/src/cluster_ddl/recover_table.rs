@@ -30,6 +30,8 @@ const RECOVER_CHECK_FLAG_DISABLE_GC: i64 = 2;
 /// (a dropped schema's tables).
 #[derive(Clone)]
 pub struct DdlStepWorker {
+    /// Go `w.store.GetCodec()`, including steps without a region cache.
+    pub keyspace: tikv_client::request::Keyspace,
     /// Go `w.sessPool`.
     pub sess_pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
     /// The step's staged writes (Go `w.sess`'s membuffer): the step's
@@ -893,9 +895,9 @@ struct RecoveredViewSchemaRewriter {
 
 impl RecoveredViewSchemaRewriter {
     /// A `schema.name` path's schema, when it names the old schema.
-    fn rewrite_qualified(&self, path: &mut [String], qualified_len: usize) {
+    fn rewrite_qualified<T: AsRef<str> + for<'s> From<&'s str>>(&self, path: &mut [T], qualified_len: usize) {
         if path.len() == qualified_len && path[0].go_to_lower() == self.old_name {
-            path[0] = self.new_name.clone();
+            path[0] = self.new_name.as_str().into();
         }
     }
 }

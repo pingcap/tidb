@@ -28,8 +28,8 @@ use tidb_chunk::chunk::Chunk;
 use tidb_datatype::FieldType;
 use tidb_distsql::select_response::SelectResponseIter;
 use tidb_distsql::{
-    DistSqlContext, ExecutorKind, ExecutorShape, QueryResultContext, RequestBuilder,
-    RequestEnvelope, SelectInput,
+    DistSqlContext, ExecutorKind, ExecutorShape,
+    RequestEnvelope,
 };
 use tidb_driver_error::ExecError;
 use tidb_executor_internal_exec::{Executor, ExecutorMeta};
@@ -496,7 +496,7 @@ impl TableReaderExecutor {
                     ExecError::Internal("a partitioned table reader has no partition info".into())
                 })?;
                 let partition_names: Vec<String> =
-                    info.partition_names.iter().map(|name| name.original.clone()).collect();
+                    info.partition_names.iter().map(|name| name.original.to_string()).collect();
                 let idx_arr = crate::driver::planner_bridge::partition_pruning(
                     is,
                     table.id,

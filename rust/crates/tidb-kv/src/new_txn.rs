@@ -231,7 +231,7 @@ fn set_request_source<T: NewTxnTransaction>(context: &RunInNewTxnContext, transa
     );
     transaction.set_option(
         OptionKey::RequestSourceType,
-        TxnOptionValue::String(source.source_type.clone()),
+        TxnOptionValue::String(source.source_type.to_string()),
     );
     if !source.explicit_source_type.is_empty() {
         transaction.set_option(

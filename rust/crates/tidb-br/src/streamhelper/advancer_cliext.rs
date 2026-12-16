@@ -395,7 +395,9 @@ impl AdvancerExt {
                 }
                 Ok(())
             },
-        )
+        )?;
+        tidb_metrics::log_backup::LAST_CHECKPOINT.with_label_values(&[task_name]).set(checkpoint as f64);
+        Ok(())
     }
 
     /// Go `ClearV3GlobalCheckpointForTask`.
@@ -559,5 +561,25 @@ mod tests {
         let err = ext.get_global_checkpoint_for_task(&ctx, "deadlines").unwrap_err();
         assert!(err.to_string().contains("context deadline exceeded"), "{err}");
         assert_eq!(meta.timeouts.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn upload_global_checkpoint_updates_prometheus_metric() {
+        let (ext, _) = ext();
+        let ctx = Context::background();
+        let task = "metric_update_task";
+        let _ = tidb_metrics::log_backup::LAST_CHECKPOINT.remove_label_values(&[task]);
+        ext.upload_v3_global_checkpoint_for_task(&ctx, task, 123_456).unwrap();
+        assert_eq!(
+            tidb_metrics::log_backup::LAST_CHECKPOINT.with_label_values(&[task]).get(),
+            123_456.0
+        );
+        // Stale checkpoint must not overwrite the gauge.
+        ext.upload_v3_global_checkpoint_for_task(&ctx, task, 100_000).unwrap();
+        assert_eq!(
+            tidb_metrics::log_backup::LAST_CHECKPOINT.with_label_values(&[task]).get(),
+            123_456.0
+        );
+        let _ = tidb_metrics::log_backup::LAST_CHECKPOINT.remove_label_values(&[task]);
     }
 }

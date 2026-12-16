@@ -286,8 +286,8 @@ pub trait StatsExec: AnalyzeExec {
         let mut tables = Vec::with_capacity(stmt.tables.len());
         for path in &stmt.tables {
             let (database, name) = match path.as_slice() {
-                [name] => (self.session_vars().current_db.clone(), name.clone()),
-                [database, name] => (database.clone(), name.clone()),
+                [name] => (self.session_vars().current_db.to_string(), name.to_string()),
+                [database, name] => (database.to_string(), name.to_string()),
                 _ => {
                     return Err(DriverError::unsupported(
                         "DROP STATS of a malformed table name",

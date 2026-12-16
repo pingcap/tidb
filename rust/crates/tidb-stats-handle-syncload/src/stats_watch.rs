@@ -246,6 +246,14 @@ impl SharedStats {
         None
     }
 
+    /// The `PseudoTable` [`Self::get_physical_table_stats`] cached for
+    /// `physical_id`, while it is still pseudo: the object Go's
+    /// `getStatsByPhysicalID` returns on every later statement.
+    #[must_use]
+    pub fn cached_pseudo_table(&self, physical_id: i64) -> Option<Arc<Table>> {
+        self.cache.get(physical_id).filter(|table| table.hist_coll.pseudo)
+    }
+
     /// Go `StatsHandle.GetNextCheckVersionWithOffset` over the canonical
     /// cache owned by this shared statistics image.
     #[must_use]

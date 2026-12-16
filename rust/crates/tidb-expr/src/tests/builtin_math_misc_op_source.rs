@@ -123,7 +123,7 @@ impl WarnCountCtx {
 }
 
 impl Columns for WarnCountCtx {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
     fn append_warning(&self, code: u16, message: &str) {
@@ -138,7 +138,7 @@ impl Columns for WarnCountCtx {
 fn chunk_row_value(sql: &str, columns: &[(&str, FieldType, Datum)]) -> String {
     struct Resolver(Vec<(String, FieldType)>);
     impl crate::column_resolver::ColumnResolver for Resolver {
-        fn resolve(&self, path: &[String]) -> Option<(usize, FieldType, i64)> {
+        fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
             let name = path.last()?;
             let index = self.0.iter().position(|(n, _)| n == name)?;
             Some((index, self.0[index].1.clone(), index as i64 + 1))
@@ -214,7 +214,7 @@ fn crc32_gbk_charset_connection_rows() {
     struct GbkSession;
 
     impl crate::column_resolver::ColumnResolver for GbkSession {
-        fn resolve(&self, _: &[String]) -> Option<(usize, FieldType, i64)> {
+        fn resolve(&self, _: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
             None
         }
 
@@ -228,7 +228,7 @@ fn crc32_gbk_charset_connection_rows() {
     }
 
     impl Columns for GbkSession {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 
@@ -591,7 +591,7 @@ fn vectorized_builtin_math_func() {
 fn vectorized_builtin_math_func_for_rand() {
     struct Seeded;
     impl Columns for Seeded {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
         fn rand_seeded_next(&self, _key: usize, seed: i64) -> Option<f64> {
@@ -864,7 +864,7 @@ fn sleep_vectorized_incorrect_argument_levels() {
         warnings: RefCell<Vec<(u16, String)>>,
     }
     impl Columns for Levels {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
         fn append_warning(&self, code: u16, message: &str) {
@@ -929,7 +929,7 @@ fn sleep_vectorized_incorrect_argument_levels() {
 fn sleep_is_interrupted_by_the_session_killer() {
     struct Session(crate::test_identity::TestSession);
     impl Columns for Session {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
         fn get_optional_prop_provider(

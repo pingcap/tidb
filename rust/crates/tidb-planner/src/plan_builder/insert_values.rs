@@ -99,7 +99,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mut names = Vec::with_capacity(table.columns.len());
         for column in table.columns.iter() {
             let mut built = Column::new(self.column_ids.alloc(), column.read().field_type.clone());
-            built.orig_name = format!("{}.{}.{}", table.db_name, table.table_name(), column.read().name);
+            built.orig_name = tidb_ast::format_name!("{}.{}.{}", table.db_name, table.table_name(), column.read().name);
             schema.columns.push(built);
             names.push(FieldName::new(FieldNameMetadata {
                 original_table: IdentifierMetadata::new(table.table_name().as_str()),
@@ -252,7 +252,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         for (name, field_type) in &target.columns {
             let id = self.column_ids.alloc();
             let mut column = Column::new(id, field_type.clone());
-            column.orig_name = format!("{}.{}.{name}", target.database, target.table);
+            column.orig_name = tidb_ast::format_name!("{}.{}.{name}", target.database, target.table);
             schema.columns.push(column);
             names.push(FieldName::new(FieldNameMetadata {
                 original_table: IdentifierMetadata::new(target.table.as_str()),
@@ -420,10 +420,14 @@ pub fn resolve_insert_target(
         insert
             .set_columns
             .iter()
-            .map(|path| path.last().cloned().unwrap_or_default())
+            .map(|path| path.last().map(|name| name.to_string()).unwrap_or_default())
             .collect()
     } else {
-        insert.columns.clone()
+        insert
+            .columns
+            .iter()
+            .map(|path| path.last().map(|name| name.to_string()).unwrap_or_default())
+            .collect()
     };
     let names_a_column = insert.set_syntax || insert.columns_specified;
     let heap = !table.pk_is_handle() && !table.is_common_handle();

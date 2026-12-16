@@ -296,8 +296,7 @@ pub static RESERVED_KEYWORDS: &[&str] = &[
 /// Reports whether `word` (matched case-insensitively) is a real
 /// MySQL/TiDB RESERVED keyword — see this module's own doc.
 pub fn is_reserved(word: &str) -> bool {
-    let upper = word.to_ascii_uppercase();
-    RESERVED_KEYWORDS.binary_search(&upper.as_str()).is_ok()
+    crate::keyword_classes(word) & crate::KEYWORD_RESERVED != 0
 }
 
 #[cfg(test)]

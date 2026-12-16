@@ -19,9 +19,8 @@
 //! table, column and schema jobs keep that table's rows in step with what
 //! they change.
 
-use tidb_ast::MaskingPolicyRestrictOps;
 use tidb_datatype::Datum;
-use tidb_model::{ColumnInfo, MaskingPolicyInfo, MaskingPolicyStatus, MaskingPolicyType};
+use tidb_model::{ColumnInfo, MaskingPolicyInfo};
 use tidb_sqlescape::SqlArg;
 use tidb_terror::MysqlError;
 
@@ -671,7 +670,7 @@ impl tidb_ast::Visitor for RenameMaskingExprVisitor<'_> {
         };
         if let Some(name) = path.and_then(|path| path.last_mut()) {
             if name.to_lowercase() == self.old_col.lowercase() {
-                *name = self.new_col.original().to_owned();
+                *name = self.new_col.original().into();
             }
         }
         false
@@ -1153,10 +1152,7 @@ fn build_rebound_masking_policy_query(
     let tidb_ast::Stmt::Ddl(ddl) = &mut stmt else {
         return Err(unexpected());
     };
-    let table = vec![
-        policy.db_name.original().to_owned(),
-        policy.table_name.original().to_owned(),
-    ];
+    let table = tidb_ast::name_path([policy.db_name.original(), policy.table_name.original()]);
     match &mut **ddl {
         tidb_ast::DdlStmt::CreateMaskingPolicy(create) => {
             create.table = table;

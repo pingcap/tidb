@@ -355,7 +355,7 @@ fn alter_table() {
         AlterTableAction::AddColumn {
             if_not_exists: false,
             column: ColumnDef {
-                qualifier: vec![],
+                qualifier: tidb_ast::NamePath::new(),
                 name: "c".to_string(),
                 ty: ColumnType {
                     name: "INT".to_string(),
@@ -491,6 +491,223 @@ fn alter_table_affinity_keeps_the_go_string_literal_boundary() {
         "alter table t affinity = table",
     ] {
         assert!(parse(sql).is_err(), "{sql}");
+    }
+}
+
+/// Go master parser.y: TableName, Identifier and AlgorithmClause in
+/// ALTER TABLE ... [PARTITION p] AFFINITY_POLICY.
+#[test]
+fn alter_table_affinity_policy_requires_identifiers_and_algorithm_keywords() {
+    for table in [
+        "@t", "'t'", r#""t""#, "test.@t", "test.'t'", "'test'.t", "@db.t", "`test `.t", "_utf8",
+    ] {
+        let sql = format!("alter table {table} affinity_policy='fixed'");
+        assert!(parse(&sql).is_err(), "accepted invalid table: {sql}");
+    }
+    for partition in ["@p0", "'p0'", r#""p0""#, "@@p0", "@'p0'", "''", "1", "key", "_binary"] {
+        let sql = format!("alter table test.t partition {partition} affinity_policy='fixed'");
+        assert!(parse(&sql).is_err(), "accepted invalid partition: {sql}");
+    }
+    for sql in [
+        "alter table t algorithm=`copy` affinity_policy='fixed'",
+        "alter table t algorithm `instant` partition p0 affinity_policy='auto'",
+    ] {
+        assert_eq!(parse(sql).unwrap_err().errno(), Some(1800), "{sql}");
+    }
+    for partition in ["main", "name", "hash", "user", "first", "affinity_policy", "0abc"] {
+        let sql = format!("alter table test.t partition {partition} affinity_policy='fixed'");
+        assert_eq!(
+            r(&sql),
+            format!("ALTER TABLE `test`.`t` PARTITION `{partition}` AFFINITY_POLICY = 'fixed'")
+        );
+    }
+    assert_eq!(
+        r("alter table `db 1`.`@t` algorithm=copy partition `@p0` affinity_policy='auto'"),
+        "ALTER TABLE `db 1`.`@t` ALGORITHM = COPY PARTITION `@p0` AFFINITY_POLICY = 'auto'"
+    );
+    assert_eq!(
+        r("alter table *.t affinity_policy='fixed'"),
+        "ALTER TABLE `*`.`t` AFFINITY_POLICY = 'fixed'"
+    );
+    let ansi = tidb_lexer::SqlMode {
+        ansi_quotes: true,
+        ..tidb_lexer::SqlMode::default()
+    };
+    let sql = r#"alter table "db"."t" partition "p0" affinity_policy='fixed'"#;
+    assert_eq!(
+        parse_with_sql_mode(sql, ansi).unwrap().restore(),
+        "ALTER TABLE `db`.`t` PARTITION `p0` AFFINITY_POLICY = 'fixed'"
+    );
+    let sql = r#"alter table t algorithm="copy" affinity_policy='fixed'"#;
+    assert_eq!(parse_with_sql_mode(sql, ansi).unwrap_err().errno(), Some(1800));
+}
+
+/// Go `pkg/parser/parser_test.go::TestTableAffinityPolicy` (PR #73951 / #73945).
+#[test]
+fn alter_table_affinity_policy_matches_go() {
+    let accepted = [
+        (
+            "alter table t AFFINITY_POLICY = 'fixed'",
+            "ALTER TABLE `t` AFFINITY_POLICY = 'fixed'",
+        ),
+        (
+            "alter table t affinity_policy 'AUTO'",
+            "ALTER TABLE `t` AFFINITY_POLICY = 'AUTO'",
+        ),
+        (
+            "alter table t affinity_policy = \"fixed\"",
+            "ALTER TABLE `t` AFFINITY_POLICY = 'fixed'",
+        ),
+        (
+            "alter table t AFFINITY_POLICY = ''",
+            "ALTER TABLE `t` AFFINITY_POLICY = ''",
+        ),
+        (
+            "alter table t partition p0 AFFINITY_POLICY = 'auto'",
+            "ALTER TABLE `t` PARTITION `p0` AFFINITY_POLICY = 'auto'",
+        ),
+        (
+            "alter table t partition `p 1` affinity_policy 'Fixed'",
+            "ALTER TABLE `t` PARTITION `p 1` AFFINITY_POLICY = 'Fixed'",
+        ),
+        (
+            "alter table t algorithm=default affinity_policy='fixed'",
+            "ALTER TABLE `t` ALGORITHM = DEFAULT AFFINITY_POLICY = 'fixed'",
+        ),
+        (
+            "alter table t algorithm=default partition p0 affinity_policy='auto'",
+            "ALTER TABLE `t` ALGORITHM = DEFAULT PARTITION `p0` AFFINITY_POLICY = 'auto'",
+        ),
+        (
+            "/*T![affinity_policy] ALTER TABLE `t` AFFINITY_POLICY = 'fixed' */",
+            "ALTER TABLE `t` AFFINITY_POLICY = 'fixed'",
+        ),
+        (
+            "/*T![affinity_policy] ALTER TABLE `t` ALGORITHM = DEFAULT PARTITION `p 0` AFFINITY_POLICY = 'AUTO' */",
+            "ALTER TABLE `t` ALGORITHM = DEFAULT PARTITION `p 0` AFFINITY_POLICY = 'AUTO'",
+        ),
+        // AFFINITY_POLICY remains an ordinary identifier outside the policy clause.
+        (
+            "create table affinity_policy (affinity_policy int)",
+            "CREATE TABLE `affinity_policy` (`affinity_policy` INT)",
+        ),
+        ("call affinity_policy()", "CALL `affinity_policy`()"),
+        ("call affinity_policy", "CALL `affinity_policy`()"),
+        ("select affinity_policy()", "SELECT AFFINITY_POLICY()"),
+    ];
+    for (src, expected) in accepted {
+        let restored = r(src);
+        assert_eq!(restored, expected, "src={src}");
+        // Round-trip the restored SQL as Go's RunTest does.
+        assert_eq!(r(&restored), expected, "round-trip src={src}");
+    }
+
+    let rejected = [
+        // The value is a string.
+        "alter table t AFFINITY_POLICY = DEFAULT",
+        "alter table t AFFINITY_POLICY = fixed",
+        "alter table t AFFINITY_POLICY = 1",
+        "alter table t AFFINITY_POLICY",
+        // A policy is the only action, with an optional leading ALGORITHM.
+        "create table t (a int) AFFINITY_POLICY = 'fixed'",
+        "create table t (a int) partition by hash(a) (partition p0 AFFINITY_POLICY = 'fixed')",
+        "alter table t `affinity_policy` = 'fixed'",
+        "alter table t partition p0 unknown_option = 'fixed'",
+        "alter table t partition p0, p1 AFFINITY_POLICY = 'fixed'",
+        "alter table t AFFINITY_POLICY = 'fixed', AFFINITY_POLICY = 'auto'",
+        "alter table t AFFINITY_POLICY = 'fixed', add column c int",
+        "alter table t add column c int AFFINITY_POLICY = 'fixed'",
+        "alter table t lock=none partition p0 AFFINITY_POLICY = 'auto'",
+        "alter table t read write AFFINITY_POLICY = 'fixed'",
+        "alter table t algorithm=default, read write partition p0 AFFINITY_POLICY = 'auto'",
+        "alter table t algorithm=default, affinity_policy='fixed'",
+    ];
+    for src in rejected {
+        assert!(parse(src).is_err(), "expected parse failure for: {src}");
+    }
+
+    for src in [
+        "alter table t add column c int AFFINITY_POLICY = 'fixed'",
+        "alter table t lock=none partition p0 AFFINITY_POLICY = 'auto'",
+        "alter table t read write AFFINITY_POLICY = 'fixed'",
+        "alter table t algorithm=default, read write partition p0 AFFINITY_POLICY = 'auto'",
+    ] {
+        let err = parse(src).unwrap_err();
+        assert!(err.message_follows_near, "src={src}: {err:?}");
+        assert!(
+            err.message
+                .contains("AFFINITY_POLICY must be the only ALTER TABLE action"),
+            "src={src}: {err:?}"
+        );
+    }
+
+    // Special comment restore rejects embedded `*/` comment terminators.
+    for (table_name, policy, plain_sql) in [
+        ("*/", "fixed", "ALTER TABLE `*/` AFFINITY_POLICY = 'fixed'"),
+        ("t", "*/", "ALTER TABLE `t` AFFINITY_POLICY = '*/'"),
+    ] {
+        let stmt = Stmt::Ddl(tidb_ast::NodeBox::new(tidb_ast::DdlStmt::AlterTable(
+            Box::new(tidb_ast::AlterTableStmt {
+                name: tidb_ast::NamePath::from([table_name]),
+                actions: vec![AlterTableAction::SetAffinityPolicy {
+                    policy: policy.to_owned(),
+                    no_backslash_escapes: false,
+                }],
+            }),
+        )));
+        let special_ctx = tidb_ast::RestoreContext::new(
+            tidb_parser_format::RestoreFlags::DEFAULT
+                | tidb_parser_format::RestoreFlags::TIDB_SPECIAL_COMMENT,
+        );
+        let err = stmt.try_restore_with_context(&special_ctx).unwrap_err();
+        assert!(err.contains("comment terminator"), "{err}");
+
+        let plain_ctx = tidb_ast::RestoreContext::new(tidb_parser_format::RestoreFlags::DEFAULT);
+        assert_eq!(stmt.try_restore_with_context(&plain_ctx).unwrap(), plain_sql);
+    }
+
+    // Backslash escaping round-trip across default and NO_BACKSLASH_ESCAPES modes.
+    for (no_backslash_escapes, extra_flags, literal, restored_lit) in [
+        (
+            false,
+            tidb_parser_format::RestoreFlags::DEFAULT,
+            r"'fi\\xed'",
+            r"'fi\\xed'",
+        ),
+        (
+            false,
+            tidb_parser_format::RestoreFlags::DEFAULT
+                | tidb_parser_format::RestoreFlags::STRING_ESCAPE_BACKSLASH,
+            r"'fi\\xed'",
+            r"'fi\\xed'",
+        ),
+        (
+            true,
+            tidb_parser_format::RestoreFlags::DEFAULT,
+            r"'fi\xed'",
+            r"'fi\xed'",
+        ),
+    ] {
+        let mode = tidb_lexer::SqlMode {
+            no_backslash_escapes,
+            ..tidb_lexer::SqlMode::default()
+        };
+        let sql = format!("alter table t affinity_policy={literal}");
+        let stmt = parse_with_sql_mode(&sql, mode).unwrap();
+        let alt = ddl_payload!(stmt.clone(), AlterTable);
+        assert_eq!(
+            only_alter_action(&alt),
+            AlterTableAction::SetAffinityPolicy {
+                policy: r"fi\xed".to_owned(),
+                no_backslash_escapes,
+            }
+        );
+
+        let restored = stmt.restore_with_flags(extra_flags);
+        assert_eq!(restored, format!("ALTER TABLE `t` AFFINITY_POLICY = {restored_lit}"));
+        let reparsed = parse_with_sql_mode(&restored, mode).unwrap();
+        let reparsed_alt = ddl_payload!(reparsed, AlterTable);
+        assert_eq!(only_alter_action(&reparsed_alt), only_alter_action(&alt));
     }
 }
 
@@ -630,7 +847,7 @@ fn alter_table_tiflash_replica_and_compact_are_typed_and_restore_like_go() {
     assert_eq!(
         admin.into_inner(),
         tidb_ast::AdminStmt::CompactTable(Box::new(tidb_ast::CompactTableStmt {
-            table: vec!["db".to_owned(), "t".to_owned()],
+            table: tidb_ast::name_path(["db", "t"]),
             partition_names: vec!["p1".to_owned(), "p2".to_owned()],
             replica_kind: CompactReplicaKind::TiFlash,
         }))
@@ -680,7 +897,7 @@ fn alter_table_exchange_partition() {
         only_alter_action(&stmt),
         AlterTableAction::Partition(tidb_ast::AlterPartitionAction::Exchange {
             partition: "p0".to_owned(),
-            table: vec!["db".to_owned(), "archive".to_owned()],
+            table: tidb_ast::name_path(["db", "archive"]),
             with_validation: false,
         })
     );
@@ -768,9 +985,9 @@ fn alter_table_modify_change_column() {
         only_alter_action(&alt),
         AlterTableAction::ChangeColumn {
             if_exists: false,
-            old_name: vec!["b".to_string()],
+            old_name: tidb_ast::name_path(["b"]),
             column: ColumnDef {
-                qualifier: vec![],
+                qualifier: tidb_ast::NamePath::new(),
                 name: "c".to_string(),
                 ty: ColumnType {
                     name: "INT".to_string(),
@@ -817,7 +1034,7 @@ fn alter_table_rename() {
     assert_eq!(
         only_alter_action(&alt),
         AlterTableAction::RenameTable {
-            new_name: vec!["t2".to_string()],
+            new_name: tidb_ast::name_path(["t2"]),
         }
     );
 }
@@ -835,8 +1052,8 @@ fn rename_table() {
     assert_eq!(
         rt.pairs,
         vec![
-            (vec!["t".to_string()], vec!["t2".to_string()]),
-            (vec!["u".to_string()], vec!["u2".to_string()]),
+            (tidb_ast::name_path(["t"]), tidb_ast::name_path(["t2"])),
+            (tidb_ast::name_path(["u"]), tidb_ast::name_path(["u2"])),
         ]
     );
 }

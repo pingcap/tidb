@@ -194,7 +194,7 @@ pub fn find_depended_column_names(
             if !db.go_lower_eq(schema) {
                 return Err(MysqlError::from_terror(
                     &tidb_dbterror::ERR_WRONG_DB_NAME
-                        .gen_with_stack_by_args(&[db.into()]),
+                        .gen_with_stack_by_args(&[db.as_str().into()]),
                 ));
             }
         }
@@ -202,7 +202,7 @@ pub fn find_depended_column_names(
             if !tbl.go_lower_eq(table) {
                 return Err(MysqlError::from_terror(
                     &tidb_dbterror::ERR_WRONG_TABLE_NAME
-                        .gen_with_stack_by_args(&[tbl.into()]),
+                        .gen_with_stack_by_args(&[tbl.as_str().into()]),
                 ));
             }
         }
@@ -219,7 +219,7 @@ pub fn find_depended_column_names(
 /// the general AST visitor also traverses nested statements and subqueries.
 fn visit_column_paths(
     expr: &tidb_ast::Expr,
-    visit: &mut impl FnMut(&[String]) -> Result<(), MysqlError>,
+    visit: &mut impl FnMut(&[tidb_ast::Name]) -> Result<(), MysqlError>,
 ) -> Result<(), MysqlError> {
     use tidb_ast::{Expr, Visitable, Visitor};
 
@@ -227,7 +227,7 @@ fn visit_column_paths(
         visit: &'a mut F,
         result: Result<(), MysqlError>,
     }
-    impl<F: FnMut(&[String]) -> Result<(), MysqlError>> Visitor for ColumnVisitor<'_, F> {
+    impl<F: FnMut(&[tidb_ast::Name]) -> Result<(), MysqlError>> Visitor for ColumnVisitor<'_, F> {
         fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
             if let Some(Expr::Column(path)) = node.downcast_ref::<Expr>() {
                 self.result = (self.visit)(path);
@@ -466,7 +466,7 @@ pub fn normalize_generated_column_week_mode(default_week_format: i64, expr: &tid
         fn leave(&mut self, node: &mut dyn std::any::Any) -> bool {
             if let Some(tidb_ast::Expr::Func { name, args, .. }) = node.downcast_mut::<tidb_ast::Expr>() {
                 if name.eq_ignore_ascii_case("week") && args.len() == 1 {
-                    args.push(tidb_ast::Expr::Int(self.mode.to_string()));
+                    args.push(tidb_ast::Expr::Int(tidb_ast::ToSmolStr::to_smolstr(&self.mode)));
                     self.found = true;
                 }
             }

@@ -816,7 +816,7 @@ impl Visitor for PredicateColumnExtractor<'_> {
         let Some(Expr::Column(path)) = node.downcast_ref::<Expr>() else {
             return false;
         };
-        let lower = |name: &String| tidb_hack::go_to_lower(&name);
+        let lower = |name: &str| tidb_hack::go_to_lower(name);
         let (schema, table, name) = match path.as_slice() {
             [schema, table, name] => (lower(schema), lower(table), lower(name)),
             [table, name] => (String::new(), lower(table), lower(name)),

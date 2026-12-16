@@ -26,7 +26,7 @@ pub struct AnalyzeIncrementalStmt {
     /// Whether `NO_WRITE_TO_BINLOG` or `LOCAL` preceded `INCREMENTAL`.
     pub no_write_to_binlog: bool,
     /// One or more source table names.
-    pub tables: Vec<Vec<String>>,
+    pub tables: Vec<crate::NamePath>,
     /// Optional partition-name restriction.
     pub partitions: Vec<String>,
     /// The complete selector shared with ordinary ANALYZE TABLE.

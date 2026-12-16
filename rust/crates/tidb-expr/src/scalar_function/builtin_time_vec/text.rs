@@ -399,7 +399,7 @@ mod tests {
         #[derive(Default)]
         struct Strict(RefCell<Vec<(u16, String)>>);
         impl Columns for Strict {
-            fn get(&self, _: &[String]) -> Option<tidb_datatype::Datum> {
+            fn get(&self, _: &[tidb_ast::Name]) -> Option<tidb_datatype::Datum> {
                 None
             }
             fn truncate_level(&self) -> crate::ErrorLevel {

@@ -694,7 +694,7 @@ pub(super) fn on_rename_table(
         schema_id: active.job.schema_id,
         ..SchemaDiff::default()
     };
-    let mut mutations = Vec::new();
+    let mutations = Vec::new();
     let mut label_rules = LabelRuleSteps::new();
     if active.job.schema_state == SchemaState::PUBLIC {
         // Go `finishJobRenameTable(s)`: the old schema ids pinned to the new

@@ -13,10 +13,8 @@ workspace = true
 [dependencies]
 tidb-bitmap = { path = "../tidb-bitmap" }
 tidb-gocontext = { path = "../tidb-gocontext" }
-tidb-cpuprofile = { path = "../tidb-cpuprofile" }
 tidb-variable = { path = "../tidb-variable" }
 tidb-executor-internal-vecgroupchecker = { path = "../tidb-executor-internal-vecgroupchecker" }
-tidb-planner = { path = "../tidb-planner" }
 tidb-ranger = { path = "../tidb-ranger" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
 tidb-executor-internal-exec = { path = "../tidb-executor-internal-exec" }
@@ -71,6 +69,7 @@ tidb-mathutil = { path = "../tidb-mathutil", features = ["intest"] }
 tidb-memory = { path = "../tidb-memory", features = ["failpoints", "intest", "jemalloc"] }
 tidb-memoryusagealarm = { path = "../tidb-memoryusagealarm", features = ["failpoints", "intest", "jemalloc", "testexport"] }
 tidb-plancodec = { path = "../tidb-plancodec", features = ["failpoints", "intest", "jemalloc"] }
+tidb-planner = { path = "../tidb-planner", features = ["test-util"] }
 tidb-planner-core-operator-physicalop = { path = "../tidb-planner-core-operator-physicalop", features = ["test-util"] }
 tidb-printer = { path = "../tidb-printer", features = ["intest"] }
 tidb-redact = { path = "../tidb-redact", features = ["intest"] }

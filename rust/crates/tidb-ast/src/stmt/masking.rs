@@ -133,7 +133,7 @@ pub struct CreateMaskingPolicyStmt {
     /// The policy name.
     pub name: String,
     /// The policy's target table.
-    pub table: Vec<String>,
+    pub table: crate::NamePath,
     /// The target column.
     pub column: String,
     /// The masking expression.

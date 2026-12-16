@@ -105,7 +105,7 @@ impl Session {
     /// database is 1046 and a missing table 1146. It runs before the
     /// planner's privilege check, so a missing table answers 1146 even to a
     /// user who holds no privilege on it.
-    pub fn require_table_exists(&mut self, path: &[String]) -> Result<(), DriverError> {
+    pub fn require_table_exists(&mut self, path: &[tidb_ast::Name]) -> Result<(), DriverError> {
         let current_db = self.vars.current_db.clone();
         let (database, name) = tidb_infoschema::split_table_path_pub(path, &current_db)?;
         let (database, name) = (database.to_owned(), name.to_owned());

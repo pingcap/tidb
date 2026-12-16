@@ -28,12 +28,12 @@ pub enum AdminCheckStmt {
     /// than one table for the actual consistency-check operation.
     Table {
         /// Table-name paths in source order.
-        tables: Vec<Vec<String>>,
+        tables: Vec<crate::NamePath>,
     },
     /// `ADMIN CHECK INDEX table index [(begin, end), ...]`.
     Index {
         /// Checked table's dotted name path.
-        table: Vec<String>,
+        table: crate::NamePath,
         /// Parsed index identifier, restored as a bare name by Go.
         index: String,
         /// Optional half-open handle intervals.
@@ -96,7 +96,7 @@ impl AdminCheckStmt {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdminChecksumStmt {
     /// Table-name paths in source order.
-    pub tables: Vec<Vec<String>>,
+    pub tables: Vec<crate::NamePath>,
 }
 
 impl AdminChecksumStmt {
@@ -117,7 +117,7 @@ impl AdminChecksumStmt {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdminRecoverIndexStmt {
     /// Recovered table's dotted name path.
-    pub table: Vec<String>,
+    pub table: crate::NamePath,
     /// Index identifier, restored bare by Go's AST.
     pub index: String,
 }
@@ -126,7 +126,7 @@ pub struct AdminRecoverIndexStmt {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CleanupTableLockStmt {
     /// Table-name paths in source order.
-    pub tables: Vec<Vec<String>>,
+    pub tables: Vec<crate::NamePath>,
 }
 
 impl CleanupTableLockStmt {

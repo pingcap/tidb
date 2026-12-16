@@ -122,7 +122,9 @@ impl StoreCollector {
     /// Go `sendPendingRequests`.
     fn send_pending_requests(&mut self, ctx: &Context) -> Result<()> {
         let cli = self.service.get_log_backup_client(ctx, self.store_id)?;
-        let cps = match cli.get_last_flush_ts_of_region(ctx, std::mem::take(&mut self.current_request)) {
+        let req = std::mem::take(&mut self.current_request);
+        let batch_len = req.regions.len();
+        let cps = match cli.get_last_flush_ts_of_region(ctx, req) {
             Ok(cps) => cps,
             Err(err) => {
                 // Disable the connection cache after an error.
@@ -130,13 +132,24 @@ impl StoreCollector {
                 return Err(err);
             }
         };
+        tidb_metrics::log_backup::GET_CHECKPOINT_BATCH_SIZE
+            .with_label_values(&["checkpoint"])
+            .observe(batch_len as f64);
         for checkpoint in cps.checkpoints {
             let id = checkpoint.region.as_ref().map_or(0, |r| r.id);
             let range = self.region_map.get(&id).cloned().unwrap_or_default();
             if let Some(err) = &checkpoint.err {
                 tidb_log::debug("failed to get region checkpoint", &[Field::new("err", Value::Str(format!("{err:?}")))]);
+                if err.epoch_not_match.is_some() {
+                    tidb_metrics::log_backup::REGION_CHECKPOINT_FAILURE.with_label_values(&["epoch-not-match"]).inc();
+                }
+                if err.not_leader.is_some() {
+                    tidb_metrics::log_backup::REGION_CHECKPOINT_FAILURE.with_label_values(&["not-leader"]).inc();
+                }
+                tidb_metrics::log_backup::REGION_CHECKPOINT_REQUEST.with_label_values(&["fail"]).inc();
                 self.inconsistent.push(range);
             } else {
+                tidb_metrics::log_backup::REGION_CHECKPOINT_REQUEST.with_label_values(&["success"]).inc();
                 if let Some(hook) = &self.on_success {
                     hook(checkpoint.checkpoint, range);
                 }

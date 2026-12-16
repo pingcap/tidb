@@ -645,7 +645,7 @@ impl<'a> TableColumnResolver<'a> {
     }
 
     /// Whether Go's `toColumn` looks `path` up in the source table.
-    fn names_source_table(&self, path: &[String]) -> bool {
+    fn names_source_table(&self, path: &[tidb_ast::Name]) -> bool {
         match (&self.source_table, path.len().checked_sub(2)) {
             (Some(table), Some(qualifier)) => path[qualifier].go_lower_eq(table),
             _ => true,
@@ -714,16 +714,16 @@ impl ColumnResolver for TableColumnResolver<'_> {
 
     /// Go `toColumn`: a column missing from the source table is quoted by
     /// its name alone, a reference to another table as written.
-    fn unknown_column_name(&self, path: &[String]) -> String {
+    fn unknown_column_name(&self, path: &[tidb_ast::Name]) -> String {
         match path.last() {
             Some(name) if self.source_table.is_some() && self.names_source_table(path) => {
-                name.clone()
+                name.to_string()
             }
             _ => path.join("."),
         }
     }
 
-    fn resolve(&self, path: &[String]) -> Option<(usize, FieldType, i64)> {
+    fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
         let name = path.last()?;
         let offset = self
             .names
@@ -751,7 +751,7 @@ impl ColumnResolver for TableColumnResolver<'_> {
                     // table that is `toColumn`'s spelling.
                     *missing = Some(match self.source_table {
                         Some(_) => self.unknown_column_name(path),
-                        None => name.clone(),
+                        None => name.to_string(),
                     });
                 }
                 None

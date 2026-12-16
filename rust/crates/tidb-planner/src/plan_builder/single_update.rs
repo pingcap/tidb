@@ -186,7 +186,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 continue;
             }
             let value = match &assignment.value {
-                Expr::Default(None) => Expr::Default(Some(assignment.col.clone())),
+                Expr::Default(None) => Expr::Default(Some(assignment.col.clone().into())),
                 value => value.clone(),
             };
             resolved.push(SingleUpdateAssignment {

@@ -1343,7 +1343,7 @@ pub(super) fn on_create_materialized_view_log(
     set_schema_diff_for_multi_infos(&mut diff, &[(schema_id, base.id)]);
     let (schema_version, diff) = update_schema_version(&txn.meta(), active, diff)?;
     *table_handle.write() = mlog.clone_like_go();
-    let mut mutations = Vec::new();
+    let mutations = Vec::new();
     append_schema_change_mutations(txn, active.job.id, &[(-1, SchemaChangeEvent::create_table(mlog.clone_like_go()))])?;
     active.job.finish_multiple_table_job(
         JobState::DONE,
@@ -1536,7 +1536,7 @@ pub(super) fn on_alter_materialized_view_log_purge(
         .unwrap_or_default();
     let args = args.read().clone();
     // Go `GetTableInfoAndCancelFaultJob`.
-    let mut table = checked_job_table(txn, active, true)?.read().clone_like_go();
+    let table = checked_job_table(txn, active, true)?.read().clone_like_go();
     let Some(log) = table.materialized_view_log.clone() else {
         return Err(cancel_ddl_job(
             active,
@@ -1564,7 +1564,7 @@ pub(super) fn on_alter_materialized_view_log_purge(
     let schema_id = active.job.schema_id;
     let mut write = super::add_index::update_version_and_table_info(txn, active, schema_id, &table, true, start_ts)?;
     let schema_version = write.schema_version;
-    let mut mutations = Vec::new();
+    let mutations = Vec::new();
     append_schema_change_mutations(txn, active.job.id, &[(
             -1,
             SchemaChangeEvent::alter_materialized_view_log_purge(table.clone_like_go(), old_table),
@@ -2866,7 +2866,7 @@ pub(super) fn on_create_materialized_view(
             set_schema_diff_for_multi_infos(&mut diff, &infos);
             let (schema_version, diff) = update_schema_version(&txn.meta(), active, diff)?;
             *table_handle.write() = mview.clone_like_go();
-            let mut mutations = Vec::new();
+            let mutations = Vec::new();
             append_schema_change_mutations(txn, active.job.id, &[(-1, SchemaChangeEvent::create_table(mview.clone_like_go()))])?;
             if let Err(error) = prewrite_create_materialized_view_refresh_info(sessions, mview.id) {
                 active.job.state = JobState::ROLLINGBACK;
@@ -3247,7 +3247,7 @@ fn on_alter_materialized_view(
     let schema_id = active.job.schema_id;
     let mut write = super::add_index::update_version_and_table_info(txn, active, schema_id, &table, true, start_ts)?;
     let schema_version = write.schema_version;
-    let mut mutations = Vec::new();
+    let mutations = Vec::new();
     append_schema_change_mutations(txn, active.job.id, &[(-1, event(table.clone_like_go(), old_table))])?;
     active.job.finish_table_job(JobState::DONE, SchemaState::PUBLIC, schema_version, Some(GoShared::new(table)));
     write.mutations.extend(mutations);
@@ -3764,7 +3764,7 @@ pub(super) fn on_refresh_materialized_view_complete_out_of_place_cutover(
     let info_ids: Vec<(i64, i64)> = infos.iter().map(|table| (schema_id, table.id)).collect();
     set_schema_diff_for_multi_infos(&mut diff, &info_ids);
     let (schema_version, diff) = update_schema_version(&txn.meta(), active, diff)?;
-    let mut mutations = Vec::new();
+    let mutations = Vec::new();
     append_schema_change_mutations(txn, active.job.id, &[(
             -1,
             SchemaChangeEvent::mview_refresh_out_of_place_cutover(

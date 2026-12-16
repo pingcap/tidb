@@ -58,19 +58,19 @@ pub const FLAG_HAS_WINDOW_FUNC: u64 = 1 << 9;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypedString {
     /// Decoded string contents.
-    pub value: String,
+    pub value: crate::Name,
     /// Connection character set attached to the value.
-    pub charset: String,
+    pub charset: crate::Name,
     /// Connection collation attached to the value.
-    pub collation: String,
+    pub collation: crate::Name,
 }
 
 impl TypedString {
     /// Creates a typed string from its decoded value and connection metadata.
     pub fn new(
-        value: impl Into<String>,
-        charset: impl Into<String>,
-        collation: impl Into<String>,
+        value: impl Into<crate::Name>,
+        charset: impl Into<crate::Name>,
+        collation: impl Into<crate::Name>,
     ) -> Self {
         Self {
             value: value.into(),
@@ -230,7 +230,7 @@ pub struct ValueExpr {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     /// A qualified column reference, e.g. `["t", "a"]`.
-    Column(Vec<String>),
+    Column(crate::NamePath),
     /// A prepared-statement parameter marker (`?`).
     ///
     /// The parser assigns positions from zero in left-to-right source order
@@ -253,13 +253,13 @@ pub enum Expr {
         projection_offset: isize,
     },
     /// An integer literal (original digits).
-    Int(String),
+    Int(crate::Name),
     /// A fixed-point decimal literal (original text).
-    Decimal(String),
+    Decimal(crate::Name),
     /// A floating-point literal's parsed value.
     Float(f64),
     /// A hexadecimal literal's normalized lowercase, even-length hex digits.
-    Hex(String),
+    Hex(crate::Name),
     /// A decoded bit-literal value.
     Bit(BitLiteralValue),
     /// A string literal's decoded value (delimiters and doubling removed).
@@ -321,7 +321,7 @@ pub enum Expr {
     Bool(bool),
     /// `DEFAULT` or `DEFAULT(column)`. `None` is the bare value placeholder
     /// accepted only by INSERT/UPDATE assignment grammar.
-    Default(Option<Vec<String>>),
+    Default(Option<crate::NamePath>),
     /// A user variable reference `@name`.
     UserVar(String),
     /// A system variable reference `@@[scope.]name`.
@@ -392,7 +392,7 @@ pub enum Expr {
     /// A function call `name(args...)`.
     Func {
         /// The function name (restored uppercase).
-        name: String,
+        name: crate::Name,
         /// The call arguments.
         args: Vec<Expr>,
         /// Byte offset of the function name in the original SQL.
@@ -413,9 +413,9 @@ pub enum Expr {
     /// database.
     GenericFuncCall {
         /// The schema/qualifier name, restored back-quoted, case-preserved.
-        schema: String,
+        schema: crate::Name,
         /// The function name, restored back-quoted, case-preserved.
-        name: String,
+        name: crate::Name,
         /// The call arguments.
         args: Vec<Expr>,
         /// Byte offset of the schema name in the original SQL.
@@ -434,11 +434,11 @@ pub enum Expr {
     /// single-element literal `1` (matching the Go AST's `COUNT(1)` restore).
     Aggregate {
         /// The canonical aggregate name (restored uppercase).
-        name: String,
+        name: crate::Name,
         /// The name as the statement wrote it (Go `AggregateFuncExpr.F`),
         /// which a restore without keyword-case flags prints. \`None\` for an
         /// aggregate the parser did not read from text.
-        written: Option<String>,
+        written: Option<crate::Name>,
         /// Whether `DISTINCT` was specified.
         distinct: bool,
         /// The argument list — always exactly one element except
@@ -457,7 +457,7 @@ pub enum Expr {
     /// sort/dedup interaction with `DISTINCT`.
     GroupConcat {
         /// The name as the statement wrote it (Go `AggregateFuncExpr.F`).
-        written: Option<String>,
+        written: Option<crate::Name>,
         /// Whether `DISTINCT` was specified.
         distinct: bool,
         /// The per-row arguments, concatenated like `CONCAT(args...)`.
@@ -466,7 +466,7 @@ pub enum Expr {
         order_by: Vec<OrderItem>,
         /// The separator between rows; `,` if not written (always restored
         /// explicitly, matching the Go AST's normalization).
-        separator: TypedString,
+        separator: Box<TypedString>,
     },
     /// A window function call: `NAME(args...) OVER (window_spec)`. Five
     /// shapes share this one node, distinguished by `name` and `args.len()`:
@@ -494,7 +494,7 @@ pub enum Expr {
         /// The function name as written (Go `WindowFuncExpr.Name`), with
         /// only the `STD`/`STDDEV`/`VARIANCE` synonyms normalized to
         /// `STDDEV_POP`/`VAR_POP`; compare it case-insensitively.
-        name: String,
+        name: crate::Name,
         /// The call arguments — empty for a ranking function; see this
         /// variant's own doc for each function's exact arity.
         args: Vec<Expr>,
@@ -893,7 +893,7 @@ pub enum Expr {
     /// boundary).
     MatchAgainst {
         /// The matched columns, in written order.
-        columns: Vec<Vec<String>>,
+        columns: Vec<crate::NamePath>,
         /// The search string/expression.
         against: Box<Expr>,
         /// The search modifier, if any.
@@ -994,7 +994,7 @@ pub fn expression_deep_equal(a: &Expr, b: &Expr) -> bool {
             if let Some(expr) = node.downcast_mut::<Expr>() {
                 expr.set_origin_text_position(0);
                 if let Expr::Func { name, .. } | Expr::GenericFuncCall { name, .. } = expr {
-                    *name = identifier_to_lower(name);
+                    *name = identifier_to_lower(name).into();
                 }
             }
             false
@@ -1221,19 +1221,19 @@ fn format_cast(cast: &CastExpr, out: &mut String) {
 ///
 /// Go writes no schema for a column whose table is a CTE in scope
 /// (`!ctx.IsCTETableName(n.Table.L)`): a CTE belongs to no database.
-fn restore_path_with_context(path: &[String], out: &mut String, context: &RestoreContext) {
+fn restore_path_with_context<S: AsRef<str>>(path: &[S], out: &mut String, context: &RestoreContext) {
     let flags = context.flags();
     let without_schema = flags.contains(RestoreFlags::WITHOUT_SCHEMA_NAME)
-        || matches!(path, [_, table, _] if context.is_cte_table_name(table));
+        || matches!(path, [_, table, _] if context.is_cte_table_name(table.as_ref()));
     let without_table = flags.contains(RestoreFlags::WITHOUT_TABLE_NAME);
     let visible = match path {
         [_, _] if without_table => &path[1..],
         [_, _, _] if without_schema && without_table => &path[2..],
         [_, _, _] if without_schema => &path[1..],
         [schema, _, column] if without_table => {
-            push_back_quoted(out, schema);
+            push_back_quoted(out, schema.as_ref());
             out.push('.');
-            push_back_quoted(out, column);
+            push_back_quoted(out, column.as_ref());
             return;
         }
         _ => path,

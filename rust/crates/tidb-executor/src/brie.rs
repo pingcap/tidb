@@ -531,11 +531,11 @@ pub fn build_brie(
             .iter()
             .map(|table| tidb_table_filter::Table {
                 schema: if table.len() > 1 {
-                    table[0].clone()
+                    table[0].to_string()
                 } else {
                     String::new()
                 },
-                name: table.last().cloned().unwrap_or_default(),
+                name: table.last().map(ToString::to_string).unwrap_or_default(),
             })
             .collect();
         config

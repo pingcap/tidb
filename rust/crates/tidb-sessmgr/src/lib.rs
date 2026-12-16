@@ -1047,10 +1047,6 @@ impl ProcessRegistry {
         true
     }
 
-    fn set_statement_tracker(&self, id: u64, tracker: Arc<Tracker>) {
-        self.with_entry(id, |entry| entry.stmt_mem_tracker = Some(tracker));
-    }
-
     fn set_trackers(&self, id: u64, mem: Arc<Tracker>, disk: Arc<Tracker>) {
         self.with_entry(id, |entry| {
             entry.mem_tracker = Some(mem);
@@ -1588,20 +1584,6 @@ impl ProcessGuard {
         if let Some(transaction) = &mut entry.transaction {
             transaction.state = state;
             transaction.waiting_start = (state == "LockWaiting").then(chrono::Utc::now);
-        }
-    }
-
-    /// Direct per-entry callback for lock-state updates without touching the global registry map.
-    pub fn transaction_state_updater(&self) -> impl Fn(&'static str) + Send + Sync + 'static {
-        let entry = Arc::clone(&self.entry);
-        move |state: &'static str| {
-            let mut entry = entry
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(transaction) = &mut entry.transaction {
-                transaction.state = state;
-                transaction.waiting_start = (state == "LockWaiting").then(chrono::Utc::now);
-            }
         }
     }
 

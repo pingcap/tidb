@@ -253,7 +253,7 @@ impl Session {
             };
             // interval duration
             let date_arith = |name: &str, date: tidb_ast::Expr| tidb_ast::Expr::Func {
-                name: name.to_owned(),
+                name: name.into(),
                 args: vec![
                     date,
                     tidb_ast::Expr::Interval { value: Box::new(value.clone()), unit: unit.to_owned() },
@@ -266,7 +266,7 @@ impl Session {
                 None => {
                     let to_time_expr = end_time_expr.clone().filter(|_| end_time.is_some()).unwrap_or_else(|| {
                         tidb_ast::Expr::Func {
-                            name: "CURRENT_TIMESTAMP".to_owned(),
+                            name: "CURRENT_TIMESTAMP".into(),
                             args: Vec::new(),
                             origin_position: 0,
                         }

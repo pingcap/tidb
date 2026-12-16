@@ -562,45 +562,6 @@ impl DelRangeExecWrapper for SessionDelRangeExecWrapper<'_> {
     }
 }
 
-/// The ranges staged by deterministic snapshot-plan fixtures
-/// ([`del_range_rows_mutations`]); live worker steps use their SQL session.
-#[derive(Default)]
-struct StagedDelRanges {
-    ranges: Vec<DelRangeTask>,
-}
-
-impl DelRangeExecWrapper for StagedDelRanges {
-    fn update_tso_for_job(&mut self) -> Result<(), DdlPlanError> {
-        Ok(())
-    }
-
-    fn prepare_params_list(&mut self, _size: usize) {}
-
-    fn rewrite_table_id(&self, table_id: i64) -> Option<i64> {
-        Some(table_id)
-    }
-
-    fn append_params_list(
-        &mut self,
-        job_id: i64,
-        elem_id: i64,
-        start_key: String,
-        end_key: String,
-    ) {
-        let decode = |key: String| hex_decode(key.as_bytes()).expect("hex_encode's output");
-        self.ranges.push(DelRangeTask {
-            job_id,
-            element_id: elem_id,
-            start_key: decode(start_key),
-            end_key: decode(end_key),
-        });
-    }
-
-    fn consume_delete_range(&mut self, _sql: &str) -> Result<(), DdlPlanError> {
-        Ok(())
-    }
-}
-
 /// Go `pkg/ddl/util`'s `deleteRangesTable`.
 const DELETE_RANGES_TABLE: &str = "gc_delete_range";
 /// Go `doneDeleteRangesTable`.

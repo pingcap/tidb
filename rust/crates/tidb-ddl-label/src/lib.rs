@@ -263,6 +263,31 @@ impl LabelCodec for tikv_client::request::ApiV2Codec {
     }
 }
 
+/// The transaction codec selected when opening a TiKV store.
+impl LabelCodec for tikv_client::request::Keyspace {
+    fn has_keyspace_meta(&self) -> bool {
+        matches!(self, Self::Enable { .. })
+    }
+
+    fn keyspace_id(&self) -> u32 {
+        match self {
+            Self::Enable { keyspace_id } => *keyspace_id,
+            _ => CodecV1.keyspace_id(),
+        }
+    }
+
+    fn encode_region_range(&self, start: &[u8], end: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        match self {
+            Self::Enable { keyspace_id } => {
+                tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, *keyspace_id)
+                    .expect("enabled keyspaces are validated when opening the store")
+                    .encode_region_range(start, end)
+            }
+            _ => CodecV1.encode_region_range(start, end),
+        }
+    }
+}
+
 fn mem_comparable(key: &[u8]) -> Vec<u8> {
     let mut encoded = Vec::with_capacity(encoded_bytes_len(key.len()));
     encode_bytes(&mut encoded, key);

@@ -18,11 +18,6 @@
 //! WAIT_PURGE, whose counts read the logs on a system session of the
 //! domain (Go `beginMViewLogShowInternalTxn`).
 
-use super::mview_refresh::MviewRefreshExec as _;
-use super::mlog_purge::MlogPurgeExec as _;
-use super::mview_compare::MviewCompareExec as _;
-use super::mv_refresh_observability::MvRefreshObservabilityExec as _;
-use super::mview_task::MviewTaskExec as _;
 use std::sync::Arc;
 
 use tidb_ast::ShowStmtType;

@@ -999,6 +999,59 @@ fn a_cached_update_derives_its_table_metadata_once() {
     tk.must_query("select id, k, c from t order by id").check(["1 4 7", "2 4 7"]);
 }
 
+/// Go keeps a cached point-get plan's executor (`PlanCacheStmt.PointGet`):
+/// its executions compile the row projection once, and a changed table
+/// compiles a new one.
+#[test]
+fn a_cached_point_get_compiles_its_row_projection_once() {
+    use tidb_param::PreparedValue::SignedLongLong;
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("create table t (id int primary key, k int, c varchar(20))");
+    tk.must_exec("insert into t values (1, 10, 'a'), (2, 20, 'b'), (3, 30, 'c')");
+    let (id, _, _, err) = tk.prepare_stmt("select k, c from t where id = ?");
+    assert!(err.is_none());
+    let (rows, err) = tk.execute_prepared_stmt(id, &[SignedLongLong(1)]);
+    assert!(err.is_none());
+    let compiled = tidb_table::tables::point_row_projections();
+    for (key, expected) in [(2, "20 b"), (3, "30 c"), (1, "10 a")] {
+        let (rows, err) = tk.execute_prepared_stmt(id, &[SignedLongLong(key)]);
+        assert!(err.is_none());
+        rows.check([expected]);
+    }
+    assert_eq!(tidb_table::tables::point_row_projections() - compiled, 0, "projections by cached point gets");
+    tk.must_exec("alter table t modify c varchar(40)");
+    let (rows, err) = tk.execute_prepared_stmt(id, &[SignedLongLong(2)]);
+    assert!(err.is_none());
+    rows.check(["20 b"]);
+    assert!(tidb_table::tables::point_row_projections() > compiled, "a changed table compiles a new one");
+    drop(rows);
+}
+
+/// Go preprocesses a prepared statement once, not at every EXECUTE: a
+/// cached UPDATE reuses its walked statement, bound to each execution's own
+/// parameters.
+#[test]
+fn a_cached_update_walks_its_statement_once() {
+    use tidb_param::PreparedValue::SignedLongLong;
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("create table t (id int primary key, k int)");
+    tk.must_exec("insert into t values (1, 1), (2, 2), (3, 3)");
+    let (id, _, _, err) = tk.prepare_stmt("update t set k=k+? where id=?");
+    assert!(err.is_none());
+    for _ in 0..2 {
+        let (_, err) = tk.execute_prepared_stmt(id, &[SignedLongLong(10), SignedLongLong(1)]);
+        assert!(err.is_none());
+    }
+    let walks = tidb_planner::preprocess::preprocess_walks();
+    let (_, err) = tk.execute_prepared_stmt(id, &[SignedLongLong(100), SignedLongLong(2)]);
+    assert!(err.is_none());
+    let (_, err) = tk.execute_prepared_stmt(id, &[SignedLongLong(1000), SignedLongLong(3)]);
+    assert!(err.is_none());
+    assert_eq!(tidb_planner::preprocess::preprocess_walks() - walks, 0, "walks by cached UPDATEs");
+    tk.must_query("select @@last_plan_from_cache").check(["1"]);
+    tk.must_query("select id, k from t order by id").check(["1 21", "2 102", "3 1003"]);
+}
+
 #[test]
 fn a_repeated_point_update_with_a_cast_assignment_hits_the_plan_cache() {
     use tidb_param::PreparedValue::{SignedLongLong, String as Text};
@@ -1017,4 +1070,200 @@ fn a_repeated_point_update_with_a_cast_assignment_hits_the_plan_cache() {
     assert_eq!(tidb_planner_core_metrics::plan_cache_miss_counter(false).get() - misses, 0.0);
     tk.must_query("select @@last_plan_from_cache").check(["1"]);
     tk.must_query("select id, c from t order by id").check(["1 x", "2 y"]);
+}
+
+#[test]
+fn prepared_window_func_nth_value_and_ntile_bind_param_markers() {
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("create table t (a int, b int)");
+    tk.must_exec("insert into t values (1, 10), (1, 20), (1, 30), (2, 40), (2, 50)");
+    tk.must_exec("prepare stmt from 'select a, b, nth_value(b, ?) over (partition by a order by b rows between unbounded preceding and unbounded following) from t order by a, b'");
+    tk.must_exec("set @n = 2");
+    tk.must_query("execute stmt using @n").check([
+        "1 10 20",
+        "1 20 20",
+        "1 30 20",
+        "2 40 50",
+        "2 50 50",
+    ]);
+    tk.must_exec("prepare stmt_ntile from 'select b, ntile(?) over (order by b) from t order by b'");
+    tk.must_exec("set @k = 2");
+    tk.must_query("execute stmt_ntile using @k").check([
+        "10 1",
+        "20 1",
+        "30 1",
+        "40 2",
+        "50 2",
+    ]);
+}
+
+#[test]
+fn prepared_hash_partition_prune_evaluates_params() {
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec(
+        "create table employees (
+            id int not null,
+            fname varchar(30),
+            lname varchar(30),
+            hired date not null default '1970-01-01',
+            separated date default '9999-12-31',
+            job_code int,
+            store_id int
+        ) partition by hash(year(hired)) partitions 4",
+    );
+    tk.must_exec("insert into employees values (1, 'a', 'b', '2020-01-01', '9999-12-31', 1, 1), (2, 'c', 'd', '2019-12-01', '9999-12-31', 2, 2)");
+    tk.must_exec("analyze table employees");
+    tk.must_exec("prepare stmt from 'select id from employees where hired = ?'");
+    tk.must_exec("set @a = '2020-01-01'");
+    tk.must_query("execute stmt using @a").check(["1"]);
+    tk.must_exec("set @a = '2019-12-01'");
+    tk.must_query("execute stmt using @a").check(["2"]);
+    tk.must_query("execute stmt using @a").check(["2"]);
+    tk.must_query("select @@last_plan_from_cache").check(["1"]);
+}
+
+#[test]
+fn resolve_sequence_records_sequence_table_id_for_mdl() {
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("create sequence s_mdl start 1 increment 1");
+    let seq_id = tk
+        .session()
+        .catalog
+        .inner()
+        .lock()
+        .unwrap()
+        .table_info_by_name("test", "s_mdl")
+        .expect("sequence table info")
+        .1
+        .read()
+        .id;
+    tk.must_exec("begin");
+    tk.must_query("select nextval(s_mdl)").check(["1"]);
+    let related = tk
+        .session()
+        .statement_handles
+        .stmt_related_table_ids
+        .lock()
+        .unwrap()
+        .clone();
+    assert!(
+        related.contains(&seq_id),
+        "select nextval(s_mdl) must record sequence table id {seq_id} in related_table_ids (got {related:?})"
+    );
+    tk.must_exec("rollback");
+}
+
+#[test]
+fn latest_index_schema_snapshot_reads_latest_domain_schema_not_pinned_txn_catalog() {
+    use tidb_executor::stmt_ctx_build::ResetContextOfStmt as _;
+    struct FixedLatest(std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema>);
+    impl crate::LatestInfoSchema for FixedLatest {
+        fn latest(&self) -> std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema> {
+            std::sync::Arc::clone(&self.0)
+        }
+        fn table_from_meta(
+            &self,
+            _: &tidb_model::TableInfo,
+            _: i64,
+        ) -> Result<tidb_table::tables::TableCommon, String> {
+            Err("unused in test".to_owned())
+        }
+    }
+    // The pinned image is taken before the table exists, so the two images
+    // share no table metadata a later DDL could change for both.
+    let mut tk = crate::testkit::TestKit::new();
+    let pinned = tk.session().catalog.inner().lock().unwrap().clone();
+    tk.must_exec("create table t_rc_idx (id int primary key, v int, key iv(v))");
+    let latest = std::sync::Arc::new(tk.session().catalog.inner().lock().unwrap().clone());
+    let table_id = latest.table_info_by_name("test", "t_rc_idx").expect("table t_rc_idx").1.read().id;
+    *tk.session().catalog.inner().lock().unwrap() = pinned;
+    tk.session().set_latest_info_schema(std::sync::Arc::new(FixedLatest(latest)));
+    let latest_indexes = tk.session().latest_index_schema_snapshot().expect("latest index schema");
+    let indices = latest_indexes.indexes_for_table(table_id).unwrap_or_default();
+    assert!(
+        indices.iter().any(|index| index.read().name.lowercase() == "iv"),
+        "the snapshot must come from the latest image, not the pinned one (got {indices:?})"
+    );
+}
+
+/// Go `FilterPathByIsolationRead` never filters a memory table (its path is
+/// `kv.TiDB`), so a TiFlash-only session still reads the information schema;
+/// a stored table with no TiFlash replica is still refused.
+#[test]
+fn tiflash_only_isolation_read_keeps_memory_tables() {
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("create table t (a int)");
+    tk.must_exec("set tidb_isolation_read_engines = 'tiflash'");
+    tk.must_query("select count(*) from information_schema.tiflash_replica").check(["0"]);
+    tk.must_query("select count(*) from mysql.user").check(["1"]);
+    tk.must_get_err_code("select * from t", 1815);
+}
+
+/// Go master accepts and ignores a qualifier on an INSERT column and on a
+/// `JOIN ... USING` column (`ColumnName.Name` only is used).
+#[test]
+fn qualified_insert_and_using_columns_resolve_by_name() {
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("create table t (a int, b int)");
+    tk.must_exec("insert into t (x.a) values (1)");
+    tk.must_exec("insert into t (test.t.a, t.b) values (2, 3)");
+    tk.must_exec("insert into t (other.t.a) values (4)");
+    tk.must_query("select * from t order by a").check(["1 <nil>", "2 3", "4 <nil>"]);
+    tk.must_query("select count(*) from t t1 join t t2 using (t1.a)").check(["3"]);
+}
+
+/// Go `SessionVars.IsIsolation`: the open transaction keeps its level, a
+/// waiting `SET TRANSACTION ISOLATION LEVEL` level comes next, then the
+/// session variable.
+#[test]
+fn is_isolation_follows_go_order() {
+    use tidb_executor::stmt_ctx_build::StmtCtxSession as _;
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("set transaction_isolation = 'REPEATABLE-READ'");
+    assert!(tk.session().is_isolation("REPEATABLE-READ"));
+    tk.must_exec("set transaction isolation level read committed");
+    assert!(!tk.session().is_isolation("REPEATABLE-READ"));
+    assert!(tk.session().is_isolation("READ-COMMITTED"));
+    tk.must_exec("begin pessimistic");
+    assert!(tk.session().is_isolation("READ-COMMITTED"));
+    tk.must_exec("rollback");
+    assert!(tk.session().is_isolation("REPEATABLE-READ"));
+    // A stale-read transaction sets no level: the session's applies.
+    tk.must_exec("start transaction read only as of timestamp now(6) - interval 0.1 second");
+    assert!(tk.session().is_isolation("REPEATABLE-READ"));
+    tk.must_exec("rollback");
+    // An open transaction keeps the level it began at.
+    tk.must_exec("set transaction_isolation = 'READ-COMMITTED'");
+    tk.must_exec("begin pessimistic");
+    tk.must_exec("set transaction_isolation = 'REPEATABLE-READ'");
+    assert!(tk.session().is_isolation("READ-COMMITTED"));
+    tk.must_exec("rollback");
+}
+
+/// With a server's stats lease (3s), ANALYZE leaves a table's histograms
+/// out of the cache; the first execution sync-loads the one it reads, which
+/// moves the table's stats version past the cached plan's key, so the
+/// second execution plans again and the third hits. Pinned against a Go
+/// master server (`./gorun-master`: 0, 0, 1). A lease-less testkit (Go's
+/// `DisableStats4Test`) loads everything at ANALYZE and hits on the second.
+#[test]
+fn with_a_stats_lease_the_plan_cache_hits_after_the_sync_load_settles() {
+    crate::domain::mock_store::set_stats_lease_for_test(Some(std::time::Duration::from_secs(3)));
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("create table employees (id int not null, hired date not null) partition by hash(year(hired)) partitions 4");
+    tk.must_exec("insert into employees values (1, '2020-01-01'), (2, '2019-12-01')");
+    tk.must_exec("analyze table employees");
+    let global = "show stats_histograms where table_name='employees' and partition_name='global'";
+    assert!(tk.must_query(global).rows().is_empty());
+    tk.must_exec("prepare stmt from 'select id from employees where hired = ?'");
+    tk.must_exec("set @a = '2020-01-01'");
+    tk.must_query("execute stmt using @a").check(["1"]);
+    tk.must_query("select @@last_plan_from_cache").check(["0"]);
+    tk.must_exec("set @a = '2019-12-01'");
+    tk.must_query("execute stmt using @a").check(["2"]);
+    tk.must_query("select @@last_plan_from_cache").check(["0"]);
+    tk.must_query("execute stmt using @a").check(["2"]);
+    tk.must_query("select @@last_plan_from_cache").check(["1"]);
+    let loaded: Vec<_> = tk.must_query(global).rows().iter().map(|row| row[3].clone()).collect();
+    assert_eq!(loaded, ["hired"]);
 }

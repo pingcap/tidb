@@ -244,7 +244,7 @@ mod tests {
     fn sec_to_time_clips_go_overflow_diagnostic() {
         struct Strict;
         impl Columns for Strict {
-            fn get(&self, _: &[String]) -> Option<tidb_datatype::Datum> {
+            fn get(&self, _: &[tidb_ast::Name]) -> Option<tidb_datatype::Datum> {
                 None
             }
 

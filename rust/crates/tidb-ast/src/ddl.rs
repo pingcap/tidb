@@ -165,7 +165,10 @@ pub use check::CheckConstraintDefinition;
 // root so option work can proceed independently from the table envelopes.
 #[path = "ddl/table_option.rs"]
 mod table_option;
-pub use table_option::TableOption;
+pub use table_option::{
+    normalize_table_affinity_policy, TableOption, TABLE_AFFINITY_POLICY_AUTO,
+    TABLE_AFFINITY_POLICY_FIXED,
+};
 
 // Creation-side SPLIT owns a different envelope from ALTER TABLE SPLIT: the
 // table name is already carried by CREATE TABLE, and Go stores a list of
@@ -279,7 +282,7 @@ pub struct DropIndexStmt {
     /// The local index name.
     pub name: String,
     /// The table that owns the index.
-    pub table: Vec<String>,
+    pub table: crate::NamePath,
     /// The optional non-default online DDL algorithm.
     pub algorithm: Option<DropIndexAlgorithm>,
     /// The optional non-default online DDL lock mode.
@@ -334,7 +337,7 @@ impl DropIndexStmt {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenameTableStmt {
     /// Each `(old_name, new_name)` pair, in written order.
-    pub pairs: Vec<(Vec<String>, Vec<String>)>,
+    pub pairs: Vec<(crate::NamePath, crate::NamePath)>,
 }
 
 impl RenameTableStmt {
@@ -368,7 +371,7 @@ pub struct DropTableStmt {
     /// exact per-name semantics, confirmed via `gorun`).
     pub if_exists: bool,
     /// Each table's name path, in written order.
-    pub names: Vec<Vec<String>>,
+    pub names: Vec<crate::NamePath>,
 }
 
 /// The temporary-ness of a `DROP ... TABLE` (`DROP TABLE` vs `DROP
@@ -478,7 +481,7 @@ pub struct CreateIndexStmt {
     /// Index identifier.
     pub name: String,
     /// Target table path.
-    pub table: Vec<String>,
+    pub table: crate::NamePath,
     /// Ordered key parts.
     pub parts: Vec<IndexPart>,
     /// Source-visible index options.
@@ -557,7 +560,7 @@ fn push_index_parts(out: &mut String, parts: &[IndexPart]) {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AlterTableStmt {
     /// The table name path.
-    pub name: Vec<String>,
+    pub name: crate::NamePath,
     /// Alteration actions in source order.
     pub actions: Vec<AlterTableAction>,
 }
@@ -650,7 +653,7 @@ pub struct SplitRegionStmt {
     /// Whether the input used the `PARTITION` prefix before `TABLE`.
     pub partition_syntax: bool,
     /// The target table name path.
-    pub table: Vec<String>,
+    pub table: crate::NamePath,
     /// Optional partition names after the table name.
     pub partitions: Vec<String>,
     /// Optional secondary-index name.
@@ -703,7 +706,48 @@ fn push_split_tuple(out: &mut String, values: &[Expr]) {
     out.push(')');
 }
 
+const FEATURE_AFFINITY_POLICY: &str = "affinity_policy";
+
+/// Go `AlterTableStmt.Restore`'s error for a special-comment body that would
+/// end the comment early.
+const AFFINITY_POLICY_COMMENT_TERMINATOR: &str =
+    "cannot restore ALTER TABLE AFFINITY_POLICY as a TiDB special comment: \
+     statement contains a comment terminator";
+
+/// Go `AlterTableSpec.Restore` uses the caller's quote flags and escapes
+/// backslashes when required by the source SQL mode or explicitly requested.
+fn restore_affinity_policy(
+    out: &mut String,
+    partition: Option<&str>,
+    policy: &str,
+    no_backslash_escapes: bool,
+    context: &RestoreContext,
+) {
+    let mut ctx = tidb_parser_format::RestoreCtx::new(context.flags(), out);
+    if let Some(partition) = partition {
+        ctx.write_keyword("PARTITION ");
+        ctx.write_name(partition);
+        ctx.write_plain(" ");
+    }
+    ctx.write_keyword("AFFINITY_POLICY ");
+    ctx.write_plain("= ");
+    if !no_backslash_escapes {
+        ctx.flags |= crate::RestoreFlags::STRING_ESCAPE_BACKSLASH;
+    }
+    ctx.write_string(policy);
+}
+
 impl AlterTableStmt {
+    fn is_affinity_policy_statement(&self) -> bool {
+        matches!(
+            self.actions.last(),
+            Some(
+                AlterTableAction::SetAffinityPolicy { .. }
+                    | AlterTableAction::Partition(AlterPartitionAction::SetAffinityPolicy { .. })
+            )
+        )
+    }
+
     /// Appends the ordinary canonical SQL used by default restoration.
     pub(crate) fn restore_into(&self, out: &mut String) {
         out.push_str("ALTER TABLE ");
@@ -719,6 +763,25 @@ impl AlterTableStmt {
     }
 
     pub(crate) fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
+        if context.flags().has_tidb_special_comment() && self.is_affinity_policy_statement() {
+            let mut body = String::new();
+            self.restore_body_with_context(&mut body, context);
+            // A server skipping the comment stops at the first closing
+            // delimiter, so Go's `AlterTableStmt.Restore` fails and writes
+            // nothing.
+            if body.contains("*/") {
+                crate::format::note_restore_error(AFFINITY_POLICY_COMMENT_TERMINATOR);
+                return;
+            }
+            context.write_with_tidb_special_comment(out, FEATURE_AFFINITY_POLICY, |out| {
+                out.push_str(&body);
+            });
+            return;
+        }
+        self.restore_body_with_context(out, context);
+    }
+
+    fn restore_body_with_context(&self, out: &mut String, context: &RestoreContext) {
         if context.flags().has_skip_placement_rule_for_restore()
             && !self.actions.is_empty()
             && self.actions.iter().all(|action| {
@@ -840,14 +903,17 @@ impl AlterTableAction {
                 ))
     }
 
-    /// Go joins terminal partition replacement/removal specs with whitespace
-    /// rather than the ordinary comma separator.
+    /// Go joins terminal partition replacement/removal and affinity-policy specs
+    /// with whitespace rather than the ordinary comma separator.
     fn uses_space_separator(&self) -> bool {
         matches!(
             self,
-            Self::Partition(
-                AlterPartitionAction::RemovePartitioning | AlterPartitionAction::Repartition(_)
-            )
+            Self::SetAffinityPolicy { .. }
+                | Self::Partition(
+                    AlterPartitionAction::RemovePartitioning
+                        | AlterPartitionAction::Repartition(_)
+                        | AlterPartitionAction::SetAffinityPolicy { .. }
+                )
         )
     }
 
@@ -1127,6 +1193,10 @@ impl AlterTableAction {
                 });
             }
             AlterTableAction::SetAttributes(spec) => spec.restore_into(out),
+            AlterTableAction::SetAffinityPolicy {
+                policy,
+                no_backslash_escapes,
+            } => restore_affinity_policy(out, None, policy, *no_backslash_escapes, context),
             AlterTableAction::SetStatsOptions(spec) => spec.restore_into(out),
             AlterTableAction::Algorithm(algorithm) => {
                 out.push_str("ALGORITHM = ");
@@ -1264,6 +1334,13 @@ pub enum AlterTableAction {
     /// `AlterTableAttributes` specification, rather than a generic table
     /// option; `None` retains Go's `DEFAULT` payload exactly.
     SetAttributes(AttributesSpec),
+    /// `AFFINITY_POLICY [=] 'policy'` (Go `AlterTableAffinityPolicy`).
+    SetAffinityPolicy {
+        /// The policy value as written in the statement.
+        policy: String,
+        /// Whether `NO_BACKSLASH_ESCAPES` was active when parsed.
+        no_backslash_escapes: bool,
+    },
     /// `STATS_OPTIONS [=] {DEFAULT | 'options'}` with its distinct Go AST
     /// node and visitor boundary.
     SetStatsOptions(StatsOptionsSpec),
@@ -1404,7 +1481,7 @@ pub enum AlterTableAction {
         /// Whether a missing source column is ignored.
         if_exists: bool,
         /// The column's current name.
-        old_name: Vec<String>,
+        old_name: crate::NamePath,
         /// The new name (in `column.name`) and new type/options.
         column: ColumnDef,
         /// Where to move it; `Default` leaves it at its current position.
@@ -1421,7 +1498,7 @@ pub enum AlterTableAction {
     /// Go AST's normalization.
     RenameTable {
         /// The table's new name path.
-        new_name: Vec<String>,
+        new_name: crate::NamePath,
     },
     /// `ADD` followed by any Go index-bearing constraint class: primary,
     /// unique, ordinary, fulltext, vector, or columnar. All options remain
@@ -1473,7 +1550,7 @@ pub enum AlterTableAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlterOrderItem {
     /// Column path accepted by Go's `parseColumnName`.
-    pub column: Vec<String>,
+    pub column: crate::NamePath,
     /// Whether the source requested descending order.
     pub desc: bool,
 }
@@ -1493,7 +1570,7 @@ impl AlterOrderItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactTableStmt {
     /// Go `Table`.
-    pub table: Vec<String>,
+    pub table: crate::NamePath,
     /// Go `PartitionNames`.
     pub partition_names: Vec<String>,
     /// Go `ReplicaKind`.
@@ -1975,6 +2052,13 @@ impl crate::Visitable for AlterTableAction {
                 }
                 let _ = field_0;
             }
+            Self::SetAffinityPolicy {
+                policy,
+                no_backslash_escapes,
+            } => {
+                let _ = policy;
+                let _ = no_backslash_escapes;
+            }
             Self::SetStatsOptions(field_0) => {
                 if !crate::Visitable::accept(field_0, visitor) {
                     return false;
@@ -2298,7 +2382,7 @@ mod tests {
                 is_hypo: false,
                 if_exists: true,
                 name: "idx`name".to_owned(),
-                table: vec!["app".to_owned(), "orders".to_owned()],
+                table: crate::name_path(["app", "orders"]),
                 algorithm: Some(DropIndexAlgorithm::Inplace),
                 lock: Some(DropIndexLock::Exclusive),
             }),
@@ -2309,7 +2393,7 @@ mod tests {
                 is_hypo: false,
                 if_exists: false,
                 name: "idx".to_owned(),
-                table: vec!["t".to_owned()],
+                table: crate::name_path(["t"]),
                 algorithm: None,
                 lock: Some(DropIndexLock::Shared),
             }),

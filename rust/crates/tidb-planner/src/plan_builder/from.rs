@@ -121,7 +121,7 @@ use crate::expression_rewriter::{extract_cor_columns_by_schema_4_logical_plan, C
 use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_core_operator_logicalop::apply::LogicalApply;
 use tidb_planner_core_operator_logicalop::join::LogicalJoin;
-use tidb_planner_core_operator_logicalop::lock::{LogicalLock, SelectLockType};
+use tidb_planner_core_operator_logicalop::lock::LogicalLock;
 use tidb_planner_core_operator_logicalop::mem_table::{LogicalMemTable, MemTableColumn};
 use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
 use tidb_planner_core_rule::flags;
@@ -662,7 +662,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         if let Some(first) = names.first() {
             self.select_block_as_names
                 .write().unwrap()
-                .insert(plan.query_block_offset(), first.names.table.lower.clone());
+                .insert(plan.query_block_offset(), first.names.table.lower.to_string());
         }
 
         // `:530` The `AS dt(c1, c2, ...)` column list, harvested from
@@ -689,7 +689,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             if !seen.insert(name.names.column.original.clone()) {
                 return Err(PlanError::from(
                     tidb_infoschema::infoschema_errors::ERR_COLUMN_EXISTS
-                        .gen_with_stack_by_args(&[(&name.names.column.original).into()]),
+                        .gen_with_stack_by_args(&[name.names.column.original.as_str().into()]),
                 ));
             }
         }
@@ -759,7 +759,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // which still holds the coalesced-away duplicates.
         let pushed_lateral = if is_lateral {
             let (outer_schema, outer_names) = match find_join_full_schema(&left_plan) {
-                Some((schema, names)) => (schema.clone(), names.to_vec()),
+                Some((schema, names)) => {
+                    (std::sync::Arc::new(schema.clone()), std::sync::Arc::new(names.to_vec()))
+                }
                 None => snapshot_schema_and_names(&left_plan),
             };
             self.outer_schemas.push(outer_schema);
@@ -862,9 +864,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // always means the OUTER side, which is what the `Redundant` marking
         // in [`Self::coalesce_common_columns`] then relies on.
         let (mut l_full_schema, mut l_full_names) =
-            left_full.unwrap_or_else(|| (left_schema.clone(), left_names.clone()));
+            left_full.unwrap_or_else(|| ((*left_schema).clone(), left_names.to_vec()));
         let (mut r_full_schema, mut r_full_names) =
-            right_full.unwrap_or_else(|| (right_schema.clone(), right_names.clone()));
+            right_full.unwrap_or_else(|| ((*right_schema).clone(), right_names.to_vec()));
         if join_node.tp == JoinType::Right {
             std::mem::swap(&mut l_full_schema, &mut r_full_schema);
             std::mem::swap(&mut l_full_names, &mut r_full_names);
@@ -1045,7 +1047,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // `:1017` The names are CLONED and the `DBName` is deliberately NOT
         // overridden: a real table inside the right subtree must keep its own
         // so that `ORDER BY test.t2.a` still resolves.
-        let mut names: Vec<FieldName> = left_names.clone();
+        let mut names: Vec<FieldName> = left_names.to_vec();
         names.extend(right_names.iter().cloned());
         apply.join.base.base.set_output_names(names);
 
@@ -1054,9 +1056,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // above. LEFT JOIN null-extends the inner side, so its FullSchema
         // columns lose NOT NULL just like the visible schema above.
         let (l_full_schema, l_full_names) =
-            left_full.unwrap_or_else(|| (left_schema.clone(), left_names.clone()));
+            left_full.unwrap_or_else(|| ((*left_schema).clone(), left_names.to_vec()));
         let (r_full_schema, r_full_names) =
-            right_full.unwrap_or_else(|| (right_schema.clone(), right_names.clone()));
+            right_full.unwrap_or_else(|| ((*right_schema).clone(), right_names.to_vec()));
         let mut full_schema =
             merge_schema(Some(&l_full_schema), Some(&r_full_schema)).unwrap_or_default();
         if join_type == LogicalJoinType::LeftOuter {
@@ -1126,7 +1128,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mut filter: BTreeMap<String, bool> = join
             .using
             .iter()
-            .map(|column| (tidb_mysql::to_lowercase(column), true))
+            .map(|path| {
+                let col = path.last().map(|part| part.as_str()).unwrap_or("");
+                (tidb_mysql::to_lowercase(col), true)
+            })
             .collect();
         self.coalesce_common_columns(p, left, right, join.tp, Some(&mut filter))
     }
@@ -1215,7 +1220,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 for names in [&l_names, &r_names] {
                     let mut seen = BTreeSet::new();
                     for name in names {
-                        if !filter.contains_key(&name.names.column.lower) {
+                        if !filter.contains_key(name.names.column.lower.as_str()) {
                             continue;
                         }
                         if !seen.insert(name.names.column.lower.clone()) {
@@ -1228,8 +1233,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 // "(t3 cross join t4) natural join t1": a cross join can
                 // present the same name twice, and then no common column of a
                 // NATURAL join is well defined.
-                let mut l_name_map: BTreeMap<String, usize> = BTreeMap::new();
-                let mut r_name_map: BTreeMap<String, usize> = BTreeMap::new();
+                let mut l_name_map: BTreeMap<tidb_ast::Name, usize> = BTreeMap::new();
+                let mut r_name_map: BTreeMap<tidb_ast::Name, usize> = BTreeMap::new();
                 let mut common_names = Vec::new();
                 for (index, name) in l_names.iter().enumerate() {
                     if is_extra_column_name(&name.names.column.lower)
@@ -1250,7 +1255,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     *r_name_map
                         .entry(name.names.column.lower.clone())
                         .or_insert(0) += 1;
-                    if let Some(count) = l_name_map.get(&name.names.column.lower) {
+                    if let Some(count) = l_name_map.get(name.names.column.lower.as_str()) {
                         if *count > 1 {
                             return Err(ambiguous(&name.names.column.lower));
                         }
@@ -1283,7 +1288,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 }
                 if let Some(filter) = filter.as_deref_mut() {
                     if !filter.is_empty() {
-                        match filter.get_mut(&l_names[i].names.column.lower) {
+                        match filter.get_mut(l_names[i].names.column.lower.as_str()) {
                             // The USING list does not name this column, so it
                             // is NOT common: Go breaks out of the inner loop,
                             // leaving the left column where it is.
@@ -1803,7 +1808,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             let orig_column = view
                 .view_cols
                 .get(i)
-                .map_or_else(|| name.names.column.original.clone(), Clone::clone);
+                .map_or(name.names.column.original.as_str(), |column| column.as_str());
             proj_names.push(FieldName {
                 names: FieldNameMetadata {
                     database: IdentifierMetadata::new(&view.db_name),
@@ -1867,7 +1872,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 FieldType::new(FieldTypeCode::LongLong),
             );
             column.id = tidb_model::column::EXTRA_PHYS_TBL_ID;
-            column.orig_name = format!(
+            column.orig_name = tidb_ast::format_name!(
                 "{}.{}.{}",
                 source.db_name, source.table_name(), EXTRA_PHYS_TBL_ID_NAME
             );
@@ -1893,7 +1898,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             let mut names = source.base.base.output_names().to_vec();
             names.push(name);
             source.base.base.set_output_names(names);
-            source.table_columns.push(column.clone());
+            std::sync::Arc::make_mut(&mut source.table_columns).push(column.clone());
             columns.insert(source.table_id(), column);
         } else {
             for child in plan.base_mut().children_mut() {

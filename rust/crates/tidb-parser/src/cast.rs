@@ -23,6 +23,7 @@
 //! type.
 
 use tidb_ast::{CastExpr, CastStyle, CastType, Expr};
+use tidb_lexer::kw;
 use tidb_charset::known_charset_name;
 use tidb_lexer::TokenKind;
 
@@ -34,7 +35,7 @@ impl<'sql> Parser<'sql> {
         self.advance(); // CAST
         self.expect_op("(")?;
         let expr = self.parse_expr(prec::NONE)?;
-        self.expect_kw("AS")?;
+        self.expect_kw(kw::AS)?;
         let cast_type = self.parse_cast_type()?;
         let array = self.parse_array_suffix();
         self.expect_op(")")?;
@@ -54,7 +55,7 @@ impl<'sql> Parser<'sql> {
         self.advance(); // CONVERT
         self.expect_op("(")?;
         let expr = self.parse_expr(prec::NONE)?;
-        if self.is_kw("USING") {
+        if self.is_kw(kw::USING) {
             self.advance();
             let raw = self.parse_using_charset_name()?;
             // Go `parseConvertFunc`: a name `charset.GetCharsetInfo` cannot
@@ -115,7 +116,7 @@ impl<'sql> Parser<'sql> {
         self.advance(); // JSON_SUM_CRC32
         self.expect_op("(")?;
         let expr = self.parse_expr(prec::NONE)?;
-        self.expect_kw("AS")?;
+        self.expect_kw(kw::AS)?;
         let cast_type = self.parse_cast_type()?;
         if !self.parse_array_suffix() {
             return Err(self.err_here("JSON_SUM_CRC32 requires ARRAY type"));
@@ -133,7 +134,7 @@ impl<'sql> Parser<'sql> {
     /// `CONVERT`/`JSON_SUM_CRC32` target type — see
     /// [`tidb_ast::CastExpr::array`]'s own doc.
     fn parse_array_suffix(&mut self) -> bool {
-        if self.is_kw("ARRAY") {
+        if self.is_kw(kw::ARRAY) {
             self.advance();
             true
         } else {
@@ -144,22 +145,22 @@ impl<'sql> Parser<'sql> {
     /// Parses a `CAST`/`CONVERT` target type. See this module's own doc for
     /// how this differs from `crate::ddl`'s column-type grammar.
     fn parse_cast_type(&mut self) -> PResult<CastType> {
-        if self.is_kw("SIGNED") {
+        if self.is_kw(kw::SIGNED) {
             self.advance();
             self.eat_int_suffix();
             Ok(CastType::Signed)
-        } else if self.is_kw("UNSIGNED") {
+        } else if self.is_kw(kw::UNSIGNED) {
             self.advance();
             self.eat_int_suffix();
             Ok(CastType::Unsigned)
-        } else if self.is_kw("CHAR") || self.is_kw("CHARACTER") {
+        } else if self.is_kw(kw::CHAR) || self.is_kw(kw::CHARACTER) {
             self.advance();
             let len = self.parse_optional_paren_uint()?;
             // Go's `Char OptFieldLen OptBinary` production accepts a bare
             // `BINARY` suffix as the binary charset. It is checked before
             // the longer CHARACTER SET / CHARSET forms and restores as a
             // BINARY cast type (`CHAR(3) BINARY` -> `BINARY(3)`).
-            let charset = if self.is_kw("BINARY") {
+            let charset = if self.is_kw(kw::BINARY) {
                 self.advance();
                 Some("BINARY".to_string())
             } else {
@@ -182,11 +183,11 @@ impl<'sql> Parser<'sql> {
             // hypothesis here was wrong; the real rule lives in restore,
             // keyed on the charset NAME, not on whether `len` is present).
             Ok(CastType::Char { len, charset })
-        } else if self.is_kw("BINARY") {
+        } else if self.is_kw(kw::BINARY) {
             self.advance();
             let len = self.parse_optional_paren_uint()?;
             Ok(CastType::Binary { len })
-        } else if self.is_kw("DECIMAL") {
+        } else if self.is_kw(kw::DECIMAL) {
             self.advance();
             if self.is_op("(") {
                 self.advance();
@@ -205,24 +206,24 @@ impl<'sql> Parser<'sql> {
                 // own doc.
                 Ok(CastType::Decimal { flen: 10, scale: 0 })
             }
-        } else if self.is_kw("DATE") {
+        } else if self.is_kw(kw::DATE) {
             self.advance();
             Ok(CastType::Date)
-        } else if self.is_kw("DATETIME") {
+        } else if self.is_kw(kw::DATETIME) {
             self.advance();
             let fsp = self.parse_optional_paren_uint()?;
             Ok(CastType::DateTime { fsp })
-        } else if self.is_kw("TIME") {
+        } else if self.is_kw(kw::TIME) {
             self.advance();
             let fsp = self.parse_optional_paren_uint()?;
             Ok(CastType::Time { fsp })
-        } else if self.is_kw("YEAR") {
+        } else if self.is_kw(kw::YEAR) {
             self.advance();
             Ok(CastType::Year)
-        } else if self.is_kw("DOUBLE") {
+        } else if self.is_kw(kw::DOUBLE) {
             self.advance();
             Ok(CastType::Double)
-        } else if self.is_kw("REAL") {
+        } else if self.is_kw(kw::REAL) {
             // REAL follows the same SQL-mode switch as field types. It still
             // takes no parenthesized CAST argument in either mode.
             self.advance();
@@ -231,14 +232,14 @@ impl<'sql> Parser<'sql> {
             } else {
                 CastType::Double
             })
-        } else if self.is_kw("FLOAT") {
+        } else if self.is_kw(kw::FLOAT) {
             self.advance();
             self.parse_float_cast_type()
-        } else if self.is_kw("VECTOR") {
+        } else if self.is_kw(kw::VECTOR) {
             self.advance();
             if self.is_op("<") {
                 self.advance();
-                if self.is_kw("FLOAT") || self.is_kw("FLOAT4") {
+                if self.is_kw(kw::FLOAT) || self.is_kw(kw::FLOAT4) {
                     self.advance();
                 } else {
                     return Err(self.err_here("only VECTOR<FLOAT> is supported"));
@@ -247,7 +248,7 @@ impl<'sql> Parser<'sql> {
             }
             let dimensions = self.parse_optional_paren_uint()?;
             Ok(CastType::Vector { dimensions })
-        } else if self.is_kw("JSON") {
+        } else if self.is_kw(kw::JSON) {
             self.advance();
             Ok(CastType::Json)
         } else {
@@ -304,10 +305,10 @@ impl<'sql> Parser<'sql> {
 
     /// Consumes an optional `CHARACTER SET name` / `CHARSET name` clause.
     fn parse_optional_charset_clause(&mut self) -> PResult<Option<String>> {
-        if self.is_kw("CHARACTER") {
+        if self.is_kw(kw::CHARACTER) {
             self.advance();
-            self.expect_kw("SET")?;
-        } else if self.is_kw("CHARSET") {
+            self.expect_kw(kw::SET)?;
+        } else if self.is_kw(kw::CHARSET) {
             self.advance();
         } else {
             return Ok(None);
@@ -334,7 +335,7 @@ impl<'sql> Parser<'sql> {
     /// AS SIGNED INTEGER)`/bare `SIGNED`), unlike the original code, which
     /// only recognized `INTEGER`.
     fn eat_int_suffix(&mut self) {
-        if self.is_kw("INT") || self.is_kw("INTEGER") {
+        if self.is_kw(kw::INT) || self.is_kw(kw::INTEGER) {
             self.advance();
         }
     }

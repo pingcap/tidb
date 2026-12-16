@@ -31,6 +31,7 @@ pub mod executor;
 pub mod external_workload;
 pub mod gc_worker;
 pub mod globalsort;
+pub mod log_backup;
 pub mod materialized_view;
 pub mod memory;
 pub mod metricsutil;

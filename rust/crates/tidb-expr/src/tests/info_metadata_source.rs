@@ -110,7 +110,7 @@ fn column_metadata_survives_the_table_backed_rewrite_path() {
     struct Resolver(FieldType);
 
     impl ColumnResolver for Resolver {
-        fn resolve(&self, path: &[String]) -> Option<(usize, FieldType, i64)> {
+        fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
             (path.last().is_some_and(|name| name == "c")).then(|| (0, self.0.clone(), 1))
         }
 

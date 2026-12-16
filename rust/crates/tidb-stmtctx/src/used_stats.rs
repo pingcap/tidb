@@ -57,6 +57,20 @@ impl UsedStatsInfoForTable {
         column_names: &BTreeMap<i64, String>,
         index_names: &BTreeMap<i64, String>,
     ) -> String {
+        self.format_for_explain_with(
+            &|id| column_names.get(&id).map(|name| std::borrow::Cow::Borrowed(name.as_str())),
+            &|id| index_names.get(&id).map(|name| std::borrow::Cow::Borrowed(name.as_str())),
+        )
+    }
+
+    /// [`Self::format_for_explain`] with Go's `FindColumnNameByID` /
+    /// `FindIndexNameByID` as lookups: only the statuses it prints ask for a
+    /// name.
+    pub fn format_for_explain_with<'n>(
+        &self,
+        column_name: &dyn Fn(i64) -> Option<std::borrow::Cow<'n, str>>,
+        index_name: &dyn Fn(i64) -> Option<std::borrow::Cow<'n, str>>,
+    ) -> String {
         if self.version == 0 {
             return "stats:pseudo".to_owned();
         }
@@ -76,7 +90,7 @@ impl UsedStatsInfoForTable {
             &mut output_left,
             &mut status_counts,
             &self.index_stats_load_status,
-            index_names,
+            index_name,
         );
         append_explain_statuses(
             &mut output,
@@ -84,7 +98,7 @@ impl UsedStatsInfoForTable {
             &mut output_left,
             &mut status_counts,
             &self.column_stats_load_status,
-            column_names,
+            column_name,
         );
         if !status_counts.is_empty() {
             // Go writes the join of the printed statuses and then `...(more: `
@@ -134,13 +148,13 @@ impl UsedStatsInfoForTable {
     }
 }
 
-fn append_explain_statuses(
+fn append_explain_statuses<'n>(
     output: &mut String,
     first: &mut bool,
     output_left: &mut usize,
     status_counts: &mut BTreeMap<String, usize>,
     statuses: &BTreeMap<i64, String>,
-    names: &BTreeMap<i64, String>,
+    name_of: &dyn Fn(i64) -> Option<std::borrow::Cow<'n, str>>,
 ) {
     for (id, status) in statuses {
         if *output_left == 0 {
@@ -151,12 +165,14 @@ fn append_explain_statuses(
             output.push_str(", ");
         }
         *first = false;
-        let name = names
-            .get(id)
-            .filter(|name| !name.is_empty())
-            .cloned()
-            .unwrap_or_else(|| format!("ID {id}"));
-        let _ = write!(output, "{name}:{status}");
+        match name_of(*id).filter(|name| !name.is_empty()) {
+            Some(name) => {
+                let _ = write!(output, "{name}:{status}");
+            }
+            None => {
+                let _ = write!(output, "ID {id}:{status}");
+            }
+        }
         *output_left -= 1;
     }
 }

@@ -48,7 +48,7 @@ pub fn column_explain_info_normalized(col: &Column) -> String {
     if col.orig_name.is_empty() {
         "?".to_owned()
     } else {
-        col.orig_name.clone()
+        col.orig_name.to_string()
     }
 }
 

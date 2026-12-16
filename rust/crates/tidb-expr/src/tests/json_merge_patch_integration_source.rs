@@ -82,7 +82,7 @@ fn eval_in_column(j: Option<&str>, vc: Option<&str>) -> Result<Datum, EvalError>
     impl ColumnResolver for ColumnsCtx {
         // The resolver's `(index, ret_type, unique_id)` triple places `j` at
         // chunk offset 0 and `vc` at 1.
-        fn resolve(&self, path: &[String]) -> Option<(usize, FieldType, i64)> {
+        fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
             match path.last()?.as_str() {
                 "j" => Some((0, FieldType::new(FieldTypeCode::Json), 1)),
                 "vc" => Some((1, FieldType::new(FieldTypeCode::VarString), 2)),

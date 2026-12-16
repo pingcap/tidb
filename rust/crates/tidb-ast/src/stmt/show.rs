@@ -109,15 +109,15 @@ pub struct ShowStmt {
     /// Go `DBName`.
     pub db_name: String,
     /// Go `Table`, as its name path (`[schema,] table`).
-    pub table: Option<Vec<String>>,
+    pub table: Option<crate::NamePath>,
     /// Go `Table.PartitionNames`, for SHOW TABLE ... PARTITION (...).
     pub table_partitions: Vec<String>,
     /// Go `Procedure`, as its name path.
-    pub procedure: Option<Vec<String>>,
+    pub procedure: Option<crate::NamePath>,
     /// Go `Partition`.
     pub partition: String,
     /// Go `Column`, for `DESC table column`, as its name path.
-    pub column: Option<Vec<String>>,
+    pub column: Option<crate::NamePath>,
     /// Go `IndexName`.
     pub index_name: String,
     /// Go `ResourceGroupName`.

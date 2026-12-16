@@ -14,7 +14,7 @@
 
 //! Binding cache refresh and maintenance use the existing internal-session
 //! authority, including its transaction, record locks and SQL executor.
-use super::{Domain, DomainSessions as _, InternalBindingWriter};
+use super::{Domain, InternalBindingWriter};
 use tidb_bindinfo::binding::Binding;
 use crate::binding_arm::GlobalBindingWriter;
 use tidb_bindinfo::binding_utils::{InternalSqlRunner, BINDING_STORAGE_COLUMNS};

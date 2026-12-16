@@ -193,8 +193,8 @@ pub fn rename_changes_fk_reference(from_table: &str, to_table: &str) -> bool {
 /// order and dropping local names in reverse order after cluster success.
 pub fn split_drop_table_targets(
     drop: &tidb_ast::DropTableStmt,
-    mut is_local: impl FnMut(&[String]) -> bool,
-) -> (tidb_ast::DropTableStmt, Vec<Vec<String>>) {
+    mut is_local: impl FnMut(&[tidb_ast::Name]) -> bool,
+) -> (tidb_ast::DropTableStmt, Vec<tidb_ast::NamePath>) {
     let mut persistent = drop.clone();
     let mut local = Vec::new();
     for index in (0..persistent.names.len()).rev() {

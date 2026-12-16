@@ -28,7 +28,6 @@ tidb-chunk = { path = "../tidb-chunk" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-expr = { path = "../tidb-expr" }
 tidb-expression-aggregation = { path = "../tidb-expression-aggregation" }
-tidb-stats = { path = "../tidb-stats" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
 tidb-vardef = { path = "../tidb-vardef" }
 tracing = "0.1"
@@ -61,6 +60,7 @@ tidb-mathutil = { path = "../tidb-mathutil", features = ["intest"] }
 tidb-memory = { path = "../tidb-memory", features = ["failpoints", "intest", "jemalloc"] }
 tidb-memoryusagealarm = { path = "../tidb-memoryusagealarm", features = ["failpoints", "intest", "jemalloc", "testexport"] }
 tidb-plancodec = { path = "../tidb-plancodec", features = ["failpoints", "intest", "jemalloc"] }
+tidb-planner = { path = "../tidb-planner", features = ["test-util"] }
 tidb-planner-core-operator-physicalop = { path = "../tidb-planner-core-operator-physicalop", features = ["test-util"] }
 tidb-printer = { path = "../tidb-printer", features = ["intest"] }
 tidb-redact = { path = "../tidb-redact", features = ["intest"] }

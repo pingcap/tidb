@@ -33,6 +33,24 @@ fn observation_batch_completed_sql_reaches_summary_reader() {
     );
 }
 
+/// The summary keeps the statement's plan facts: the indexes it read
+/// (`INDEX_NAMES`, Go `StmtCtx.IndexNames`) and its plan digest.
+#[test]
+fn the_summary_keeps_the_plans_index_names_and_digest() {
+    let mut session = Session::new();
+    session.set_user("root@%".into(), "root@localhost".into());
+    session.run("create table summary_idx (a int, b int, key kb(b))").unwrap();
+    session.run("select a from summary_idx use index(kb) where b = 3").unwrap();
+    let (_, rows) = tests_support::query_text(
+        &mut session,
+        "select index_names, plan_digest from information_schema.statements_summary \
+         where digest_text like 'select `a` from `summary_idx`%'",
+    );
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0][0], "summary_idx:kb", "{rows:?}");
+    assert!(!rows[0][1].is_empty() && rows[0][1] != "NULL", "{rows:?}");
+}
+
 /// Go `TestStmtSummaryTable`'s `mockPlanRowCount`: the summary's plan shows
 /// the failpoint's row count for every operator of the select.
 #[test]

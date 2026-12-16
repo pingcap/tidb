@@ -32,7 +32,7 @@ pub struct LoadStatsStmt {
 /// TiDB's statistics-deletion command and its optional deprecated scopes.
 pub struct DropStatsStmt {
     /// Target tables in source order.
-    pub tables: Vec<Vec<String>>,
+    pub tables: Vec<crate::NamePath>,
     /// Whether the deprecated `GLOBAL` scope was specified.
     pub global: bool,
     /// Optional deprecated partition names.

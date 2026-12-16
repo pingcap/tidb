@@ -33,7 +33,7 @@ pub struct CreateSequenceStmt {
     /// Whether `IF NOT EXISTS` was written.
     pub if_not_exists: bool,
     /// The sequence name path.
-    pub name: Vec<String>,
+    pub name: crate::NamePath,
     /// Sequence options, in source order.
     pub options: Vec<SequenceOption>,
     /// All Go `parseTableOption` payloads, in source order.
@@ -64,7 +64,7 @@ pub struct AlterSequenceStmt {
     /// Whether `IF EXISTS` was written.
     pub if_exists: bool,
     /// The sequence name path.
-    pub name: Vec<String>,
+    pub name: crate::NamePath,
     /// The non-empty sequence-option list, in source order.
     pub options: Vec<SequenceOption>,
 }
@@ -89,7 +89,7 @@ pub struct DropSequenceStmt {
     /// Whether `IF EXISTS` was written.
     pub if_exists: bool,
     /// Sequence name paths, in source order.
-    pub names: Vec<Vec<String>>,
+    pub names: Vec<crate::NamePath>,
 }
 
 impl DropSequenceStmt {

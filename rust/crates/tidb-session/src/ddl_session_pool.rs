@@ -283,7 +283,7 @@ impl<S: tidb_store_driver_txn::transaction::StoreClient>
 /// (`kv.WithInternalSourceType(ctx, kv.InternalTxnDDL)`), whose source a
 /// restricted session adopts (`setRequestSource`).
 fn set_ddl_request_source(session: &mut crate::Session) {
-    tidb_kv::INTERNAL_TXN_DDL.clone_into(&mut session.vars.request_source_type);
+    session.vars.request_source_type = std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_TXN_DDL);
 }
 
 /// Go `ddl.WithResourcePool(sysCtxPool)`: the domain's system sessions as

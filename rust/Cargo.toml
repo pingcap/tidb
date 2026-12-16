@@ -437,8 +437,6 @@ repository = "https://github.com/pingcap/tidb"
 async-trait = "0.1"
 bytes = "1"
 futures = "0.3"
-futures-timer = "3"
-hyper = "1"
 encoding_rs = "0.8"
 regex = "1"
 regex-syntax = "0.8"
@@ -446,7 +444,6 @@ regex-syntax = "0.8"
 # `crates/tidb-proto/proto`; keeping prost in the workspace makes subsequent
 # tipb/kvproto extraction use one generator and one lockfile.
 prost = "0.14"
-prost-build = "0.14"
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 tokio-stream = "0.1"
 tonic = { version = "0.14", features = ["transport", "tls-ring"] }
@@ -521,7 +518,6 @@ unicode-general-category = "1.1"
 # `JSON_SCHEMA_VALID` follows TiDB's qri-io validator at draft 2019-09,
 # including its file and HTTP(S) retrieval of external `$ref` schemas.
 jsonschema = { version = "0.49.9", default-features = false, features = ["resolve-file", "resolve-http", "tls-ring"] }
-fluent-uri = "0.3"
 # PD's placement-rule API is HTTP-only -- `pd/client/http` is what Go reaches
 # it through, and neither this tree's gRPC PD client nor `tikv/client-rust`
 # exposes it. Already in the lock as a transitive dependency of `jsonschema`,
@@ -535,14 +531,14 @@ chrono = "0.4"
 chrono-tz = "0.10"
 # MySQL compressed protocol uses the same two standardized wire codecs as
 # TiDB's Go packetio owner. Keep codec choice separate from packet framing.
-flate2 = "1"
+flate2 = { version = "1", features = ["zlib-rs"] }
 zstd = "0.13"
 crc32fast = "1"
 num-traits = "0.2"
 # Go's MyDecimal keeps ordinary coefficients inline. Preserve that hot-path
 # ownership model in the Rust value layer while retaining heap fallback for
 # the full DECIMAL precision range.
-smallvec = "1"
+smallvec = { version = "1", features = ["union"] }
 # `pkg/util/hack` reaches into Go's private Swiss-map ABI to account for the
 # allocation behind a map. Rust's standard HashMap deliberately hides that
 # layout. Pin hashbrown, the table implementation, so the Rust transcreation

@@ -268,7 +268,7 @@ fn observation_and_resource_tags_name_the_session_keyspace() {
         .get()
         .resource_group_tagger
         .expect("the statement's tagger");
-    let tag = tidb_proto::ResourceGroupTag::decode(tagger().encode_tag_with_key(&[]).as_slice()).unwrap();
+    let tag = tidb_proto::ResourceGroupTag::decode(tagger.tag_builder().encode_tag_with_key(&[]).as_slice()).unwrap();
     assert_eq!(tag.keyspace_name.as_deref(), Some(&b"ks_b"[..]));
 
 }

@@ -290,7 +290,7 @@ pub fn resolve_statement_clock(timestamp: Option<f64>, zone: &SessionTimeZone) -
 }
 
 impl Columns for StaticMutateContext {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_exprctx::Name]) -> Option<Datum> {
         None
     }
 

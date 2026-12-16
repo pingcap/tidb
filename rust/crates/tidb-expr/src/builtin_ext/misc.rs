@@ -806,7 +806,7 @@ use tidb_charset::Collation;
     struct WarningContext(RefCell<Vec<(u16, String)>>);
 
     impl crate::Columns for WarningContext {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 
@@ -1467,7 +1467,7 @@ use tidb_charset::Collation;
     }
 
     impl crate::Columns for MvccContext {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 

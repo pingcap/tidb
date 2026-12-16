@@ -26,8 +26,9 @@ pub struct RecordSet {
     /// Go `ExecStmt.OutputNames`, one per column; empty when the plan has
     /// none.
     output_names: tidb_datatype::OutputNames,
-    /// Go `SessionVars.CurrentDB` when the statement opened.
-    current_db: String,
+    /// Go `SessionVars.CurrentDB` when the statement opened, shared with the
+    /// session; `None` with no database selected.
+    current_db: Option<std::sync::Arc<str>>,
     memory: StatementMemory,
     init_cap: usize,
     max_chunk_size: usize,
@@ -37,6 +38,10 @@ pub struct RecordSet {
     /// closed executors are freed by its collector after the response, not
     /// before the statement's EOF is written.
     closed: Option<Box<dyn Executor>>,
+    /// Go `PlanCacheStmt.PointGet.ColumnInfos`' slot when the record set
+    /// runs a cached prepared plan: the connection keeps the result's
+    /// column descriptions there for the plan's next execution.
+    column_infos: Option<std::sync::Arc<tidb_planner_core_operator_physicalop::ExecMemo>>,
 }
 
 impl RecordSet {
@@ -57,11 +62,27 @@ impl RecordSet {
             executor: Some(executor),
             columns,
             output_names: tidb_datatype::OutputNames::default(),
-            current_db: String::new(),
+            current_db: None,
             memory,
             found_rows: None,
             closed: None,
+            column_infos: None,
         })
+    }
+
+    /// Attaches the cached plan's column-description slot.
+    #[must_use]
+    pub fn with_column_infos(
+        mut self,
+        column_infos: Option<std::sync::Arc<tidb_planner_core_operator_physicalop::ExecMemo>>,
+    ) -> Self {
+        self.column_infos = column_infos;
+        self
+    }
+
+    /// The cached plan's column-description slot, when it runs one.
+    pub fn column_infos(&self) -> Option<&std::sync::Arc<tidb_planner_core_operator_physicalop::ExecMemo>> {
+        self.column_infos.as_ref()
     }
 
     /// Go `recordSet.TryDetach`: when `Detach(a.executor)` succeeds, the
@@ -77,7 +98,7 @@ impl RecordSet {
         Some(crate::staticrecordset::StaticRecordSet::new(
             self.columns.clone(),
             self.output_names.clone(),
-            self.current_db.clone(),
+            self.current_db().to_owned(),
             executor,
             self.memory.clone(),
         ))
@@ -89,11 +110,11 @@ impl RecordSet {
     pub(super) fn with_output_names(
         mut self,
         output_names: tidb_datatype::OutputNames,
-        current_db: &str,
+        current_db: Option<std::sync::Arc<str>>,
     ) -> Self {
         if output_names.len() == self.columns.len() {
             self.output_names = output_names;
-            current_db.clone_into(&mut self.current_db);
+            self.current_db = current_db;
         }
         self
     }
@@ -111,7 +132,7 @@ impl RecordSet {
 
     /// Go `SessionVars.CurrentDB` as the statement saw it.
     pub fn current_db(&self) -> &str {
-        &self.current_db
+        self.current_db.as_deref().unwrap_or_default()
     }
 
     /// Go `recordSet.NewChunk(alloc)` with an allocator: `alloc.Alloc` over

@@ -33,7 +33,7 @@ struct UtcClock {
 }
 
 impl Columns for UtcClock {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
 
@@ -797,7 +797,7 @@ fn with_time_zone_clock_builtins_render_the_session_zone() {
     struct TokyoClock(i64);
 
     impl Columns for TokyoClock {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 
@@ -955,7 +955,7 @@ fn tidb_bounded_staleness_safets_windows_and_monotonicity() {
     }
 
     impl Columns for SafeTsContext {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 
@@ -1050,7 +1050,7 @@ fn str_datetime_add_duration_warns_once_with_frozen_arg_text() {
     struct WarnSink(RefCell<Vec<String>>);
 
     impl Columns for WarnSink {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 
@@ -1088,7 +1088,7 @@ fn current_tso_reports_session_transaction_tso() {
     struct SessionTso(i64);
 
     impl Columns for SessionTso {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 

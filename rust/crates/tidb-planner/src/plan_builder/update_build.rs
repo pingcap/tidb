@@ -91,7 +91,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                             PlanError::from(
                                 tidb_plannererrors::ERR_AMBIGUOUS
                                     .gen_with_stack_by_args(&[
-                                        (column.display_name()).into(),
+                                        column.display_name().as_str().into(),
                                         "field list".into(),
                                     ]),
                             )
@@ -180,7 +180,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     }
                     // A bare DEFAULT is the assigned column's own default.
                     let value = match &assignment.value {
-                        Expr::Default(None) => Expr::Default(Some(assignment.col.clone())),
+                        Expr::Default(None) => Expr::Default(Some(assignment.col.clone().into())),
                         value => value.clone(),
                     };
                     let mut scratch = Self::clause_scratch(&value);
@@ -205,7 +205,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         frozen_names[position].names.database.lower.clone(),
                     )
                 };
-                let mut aliases: Vec<((String, String), &ResolvedAssignment)> = Vec::new();
+                let mut aliases: Vec<((tidb_ast::Name, tidb_ast::Name), &ResolvedAssignment)> = Vec::new();
                 for assigned in &written {
                     let alias = alias_of(assigned.position);
                     if !aliases.iter().any(|(existing, _)| *existing == alias) {
@@ -307,7 +307,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         let visible = candidate
                             .alias
                             .as_deref()
-                            .or_else(|| candidate.name.last().map(String::as_str))
+                            .or_else(|| candidate.name.last().map(|part| part.as_str()))
                             .unwrap_or_default();
                         go_to_lower(visible) == alias.0
                     });
@@ -315,7 +315,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         table_id: table.table_id(),
                         database: table.db_name.clone(),
                         table: table.table_name(),
-                        visible: frozen_names[run[0]].names.table.original.clone(),
+                        visible: frozen_names[run[0]].names.table.original.to_string(),
                         stored_width: table.columns.len(),
                         columns,
                         handle,

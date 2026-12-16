@@ -127,7 +127,7 @@ fn table_flags_from_meta(meta: &tidb_model::TableInfo) -> (bool, bool, bool) {
 ///
 /// Splits a table path for executor-adjacent statement arms.
 pub fn split_table_path_pub<'a>(
-    path: &'a [String],
+    path: &'a [tidb_ast::Name],
     current_db: &'a str,
 ) -> Result<(&'a str, &'a str), DriverError> {
     split_table_path(path, current_db)
@@ -136,7 +136,7 @@ pub fn split_table_path_pub<'a>(
 /// `current_db` is the session's selected schema (Go `SessionVars.CurrentDB`);
 /// an empty one is Go's `ErrNoDB`.
 pub fn split_table_path<'a>(
-    path: &'a [String],
+    path: &'a [tidb_ast::Name],
     current_db: &'a str,
 ) -> Result<(&'a str, &'a str), DriverError> {
     match path {
@@ -1050,7 +1050,13 @@ impl TableEntry {
     /// into is excluded once, at the source. A position here is therefore NOT
     /// a stored-row offset when the table has a hidden column.
     pub fn columns(&self) -> impl Iterator<Item = (String, FieldType)> {
-        let columns: Vec<_> = match self {
+        self.column_list().into_iter()
+    }
+
+    /// An owned schema for consumers that retain or modify column types:
+    /// [`Self::columns`] collected.
+    pub fn column_list(&self) -> Vec<(String, FieldType)> {
+        match self {
             TableEntry::Kv(kv) => kv
                 .visible_columns()
                 .into_iter()
@@ -1064,13 +1070,7 @@ impl TableEntry {
             // this tier accepts ever reads it: `SELECT * FROM <sequence>` is
             // refused, and `nextval` reaches the allocator directly.
             TableEntry::Sequence(_) => Vec::new(),
-        };
-        columns.into_iter()
-    }
-
-    /// An owned schema for consumers that retain or modify column types.
-    pub fn column_list(&self) -> Vec<(String, FieldType)> {
-        self.columns().collect()
+        }
     }
 
     /// The table's `(name, type)` pairs in schema order, for callers outside
@@ -1339,9 +1339,10 @@ impl SessionExtendedInfoSchema {
         tidb_model::GoShared<tidb_model::db::DBInfo>,
         tidb_model::GoShared<tidb_model::TableInfo>,
     )> {
-        if let Some(v2) = self.v2().filter(|_| !infoschema_v2::is_special_db(&schema.go_to_lower())) { v2.keep_alive(); }
+        let special = infoschema_v2::is_special_db(&tidb_hack::go_to_lower_cow(schema));
+        if let Some(v2) = self.v2().filter(|_| !special) { v2.keep_alive(); }
         let info = self.schema_by_name(schema)?;
-        if let Some(v2) = self.v2().filter(|_| !infoschema_v2::is_special_db(&schema.go_to_lower())) {
+        if let Some(v2) = self.v2().filter(|_| !special) {
             return v2.table_by_name(schema, table, None).ok().map(|table| (info, table.info.clone()));
         }
         let found = info
@@ -1517,46 +1518,6 @@ impl SessionExtendedInfoSchema {
             database: built,
             sources,
         })
-    }
-
-    /// Go `Builder.ApplyDiff` for a table no diff names: the table `previous`
-    /// built from this very `TableInfo` pointer (one of its schema's
-    /// `Deprecated.Tables`) joins this image unchanged. `false` when
-    /// `previous` built nothing from it.
-    pub fn adopt_built_table(
-        &mut self,
-        previous: &SessionExtendedInfoSchema,
-        database: &str,
-        table: &tidb_model::GoShared<tidb_model::TableInfo>,
-    ) -> bool {
-        let database_key = database.go_to_lower();
-        let Some(built) = previous.schema.databases.get(&database_key) else {
-            return false;
-        };
-        let built_from_it = built
-            .info
-            .read()
-            .deprecated_tables
-            .iter_deref()
-            .any(|built_table| built_table.ptr_eq(table));
-        if !built_from_it {
-            return false;
-        }
-        let name = table.read().name.lowercase().to_owned();
-        let Some(entry) = built.tables.get(&name).cloned() else {
-            return false;
-        };
-        let (table_is_locked, table_mode_is_set, table_has_foreign_keys) = table_flags(&entry);
-        self.bump_metadata_version();
-        let Some(schema) = self.database_mut(&database_key) else {
-            return false;
-        };
-        schema.tables.insert(name, entry);
-        self.schema_mut().foreign_keys_present |= table_has_foreign_keys;
-        self.schema_mut().table_locks_present |= table_is_locked;
-        self.schema_mut().table_modes_present |= table_mode_is_set;
-        self.bump_version();
-        true
     }
 
     /// Loads the stored table handles so runtime entries can retain their
@@ -1968,21 +1929,38 @@ impl SessionExtendedInfoSchema {
         self.table_handle_ref_by_strs(&db, &tbl).map(|entry| &**entry)
     }
 
+    /// The persistent table of `database`, skipping session-local temporary
+    /// tables (Go `InfoSchema.TableByName` as distinct from
+    /// `SessionExtendedInfoSchema.TableByName`).
+    #[must_use]
+    pub fn shared_table_in(&self, database: &str, name: &str) -> Option<&TableEntry> {
+        let db = Self::lower_cow(database);
+        let tbl = Self::lower_cow(name);
+        self.shared_table_handle_ref_by_strs(&db, &tbl)
+            .map(|entry| &**entry)
+    }
+
     fn table_handle_ref_by_strs(&self, database: &str, table: &str) -> Option<&Arc<TableEntry>> {
         self.local_temporary
             .iter()
             .find(|(local, _)| local.database == database && local.table == table)
             .map(|(_, entry)| entry)
+            .or_else(|| self.shared_table_handle_ref_by_strs(database, table))
+    }
+
+    fn shared_table_handle_ref_by_strs(
+        &self,
+        database: &str,
+        table: &str,
+    ) -> Option<&Arc<TableEntry>> {
+        self.schema
+            .databases
+            .get(database)
+            .and_then(|db| db.tables.get(table))
             .or_else(|| {
-                self.schema
-                    .databases
-                    .get(database)
-                    .and_then(|db| db.tables.get(table))
-                    .or_else(|| {
-                        self.v2()
-                            .and_then(|v2| self.v2_pins.get_by_strs(v2, database, table).ok().flatten())
-                            .map(|t| &t.table)
-                    })
+                self.v2()
+                    .and_then(|v2| self.v2_pins.get_by_strs(v2, database, table).ok().flatten())
+                    .map(|t| &t.table)
             })
     }
 
@@ -1990,6 +1968,13 @@ impl SessionExtendedInfoSchema {
     #[inline]
     pub fn get_by_key(&self, key: &CatalogTableKey) -> Option<&TableEntry> {
         self.table_handle_ref(key).map(|entry| &**entry)
+    }
+
+    /// [`Self::table_handle_by_key`] by names, lowercased without a copy
+    /// when they already are.
+    pub fn table_handle_by_name(&self, database: &str, table: &str) -> Option<Arc<TableEntry>> {
+        self.table_handle_ref_by_strs(&Self::lower_cow(database), &Self::lower_cow(table))
+            .cloned()
     }
 
     /// Retains immutable statement metadata without cloning the table or its store.
@@ -2081,7 +2066,7 @@ impl SessionExtendedInfoSchema {
     #[must_use]
     pub fn protected_table_mode(
         &self,
-        names: &[Vec<String>],
+        names: &[tidb_ast::NamePath],
         current_db: &str,
     ) -> Option<(String, tidb_model::TableMode)> {
         if !self.has_table_modes() {
@@ -2566,18 +2551,6 @@ impl SessionExtendedInfoSchema {
         self.register_in(database, name, TableEntry::Kv(Arc::new(table)))
     }
 
-    /// Registers an already-admitted view. The caller owns object-kind checks.
-    /// Reports 1049 when the schema does not exist.
-    pub fn register_view_in(
-        &mut self,
-        database: &str,
-        name: &str,
-        view: ViewDef,
-    ) -> Result<(), DriverError> {
-        self.bump_metadata_version();
-        self.register_in(database, name, TableEntry::View(view))
-    }
-
     /// Whether `name` in `database` is a view.
     #[must_use]
     pub fn is_view_in(&self, database: &str, name: &str) -> bool {
@@ -2589,20 +2562,6 @@ impl SessionExtendedInfoSchema {
     pub fn is_sequence_in(&self, database: &str, name: &str) -> bool {
         self.get_in(database, name)
             .is_some_and(TableEntry::is_sequence)
-    }
-
-    /// Registers a sequence in `database`, replacing whatever the name held.
-    /// Callers own the name-collision check: Go answers 1050
-    /// `Table 'db.name' already exists` for `CREATE SEQUENCE` over ANY
-    /// existing name, table or sequence (captured).
-    pub fn register_sequence_in(
-        &mut self,
-        database: &str,
-        name: &str,
-        sequence: SequenceDef,
-    ) -> Result<(), DriverError> {
-        self.bump_metadata_version();
-        self.register_in(database, name, TableEntry::Sequence(sequence))
     }
 
     /// The sequence `name` in `database`, or `None` when the name is absent

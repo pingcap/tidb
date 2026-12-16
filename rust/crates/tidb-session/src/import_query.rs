@@ -192,7 +192,7 @@ impl Session {
         self.vars.store_partition_prune_mode("static".to_owned());
         self.vars.in_mview_maintenance = q.in_mview_maintenance;
         self.vars.restricted_sql = true;
-        self.vars.request_source_type = tidb_kv::INTERNAL_DIST_TASK.to_owned();
+        self.vars.request_source_type = std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_DIST_TASK);
         let domain = self
             .domain_services()
             .and_then(|services| services.domain.upgrade())

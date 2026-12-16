@@ -71,7 +71,7 @@ fn check_column_can_use_index(
         }
         LogicalPlan::DataSource(source) => {
             // Go `AllPossibleAccessPaths`: the hint-filtered enumerated paths.
-            use tidb_planner_util::path::AccessPath;
+            
             for path in &source.all_possible_access_paths {
                 if path.is_int_handle_path {
                     if source
@@ -153,9 +153,9 @@ fn clone_subplan(ctx: &RuleContext<'_>, plan: &LogicalPlan) -> Option<LogicalPla
                 source.base.base.tp(),
                 source.base.base.query_block_offset(),
             );
-            base.base.set_schema(source.base.base.schema().cloned());
+            base.base.set_schema_shared(source.base.base.schema_shared().cloned());
             base.base
-                .set_output_names(source.base.base.output_names().to_vec());
+                .set_output_names_shared(source.base.base.output_names_shared().cloned());
             cloned.base = base;
             Some(LogicalPlan::DataSource(cloned))
         }

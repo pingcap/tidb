@@ -37,7 +37,7 @@ extern "C" fn init_at_load() {
 
 /// What [`link!`] references, so the linker keeps the object that holds the
 /// initializer.
-pub static LINKED: &(extern "C" fn()) = &INIT_AT_LOAD;
+pub static LINKED: &extern "C" fn() = &INIT_AT_LOAD;
 
 /// Links this crate's load-time `init` into the binary whose crate root names
 /// it (Go's blank import of `planner/core`).

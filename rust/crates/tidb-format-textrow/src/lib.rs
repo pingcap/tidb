@@ -50,6 +50,8 @@ pub const TYPE_INT24: u8 = 9;
 pub const TYPE_FLOAT: u8 = 4;
 /// MySQL's `DOUBLE` type code.
 pub const TYPE_DOUBLE: u8 = 5;
+/// MySQL's `NULL` type code (`mysql.TypeNull`).
+pub const TYPE_NULL: u8 = 6;
 /// MySQL's `BIGINT` type code.
 pub const TYPE_LONGLONG: u8 = 8;
 /// MySQL's `YEAR` type code.

@@ -900,7 +900,7 @@ impl Executor for Sequence {
 #[derive(Clone, Copy)]
 struct JoinCtx;
 impl Columns for JoinCtx {
-    fn get(&self, _path: &[String]) -> Option<Datum> {
+    fn get(&self, _path: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
 }

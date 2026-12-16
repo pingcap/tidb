@@ -718,7 +718,7 @@ pub fn physical_optimize<C: OptimizeContext>(
     physical
         .base_mut()
         .base
-        .set_output_names(logical.output_names().to_vec());
+        .set_output_names_shared(logical.output_names_shared().cloned());
     Ok((physical, cost))
 }
 
@@ -972,10 +972,17 @@ impl InitStats<'_> {
             .table_info
             .clone()
             .expect("a planned data source carries its TableInfo");
+        let cached_pseudo = if statistic_table.is_none() {
+            tidb_stats_handle::stmt_ctx::StatsStmtCtx::stats_handle(self.context)
+                .cached_pseudo_table(source.physical_table_id)
+        } else {
+            None
+        };
         crate::stats::init_stats::init_stats(
             source,
             &table_info.read(),
             statistic_table.as_ref(),
+            cached_pseudo.as_deref(),
             row_count,
             predicate_loaded,
         );
@@ -1735,7 +1742,7 @@ mod statistics_initialization_tests {
                 source.set_table_indices(indexes);
             }
         }
-        source.table_columns = vec![column.clone()];
+        source.table_columns = std::sync::Arc::new(vec![column.clone()]);
         source.physical_table_id = 7;
         let histogram = tidb_stats::Histogram {
             id: 1,
@@ -2109,7 +2116,7 @@ mod statistics_initialization_tests {
 /// table); an EXPLAIN is not checked itself, so its names are the ones the
 /// optimization of the statement it explains checks.
 #[must_use]
-pub fn check_table_mode_names(stmt: &tidb_ast::Stmt) -> Vec<Vec<String>> {
+pub fn check_table_mode_names(stmt: &tidb_ast::Stmt) -> Vec<tidb_ast::NamePath> {
     use tidb_ast::{AdminStmt, ExplainTarget};
     if let tidb_ast::Stmt::Admin(admin) = stmt {
         match &**admin {

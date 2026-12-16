@@ -414,7 +414,7 @@ fn show_columns_restore_and_scope() {
         panic!("expected ShowColumns");
     };
     assert_eq!(show.tp, tidb_ast::ShowStmtType::Columns);
-    assert_eq!(show.table, Some(vec!["t".to_string()]));
+    assert_eq!(show.table, Some(tidb_ast::name_path(["t"])));
     assert!(show.r#where.is_some());
 
     let stmt = parse("show columns from t from test")
@@ -426,7 +426,7 @@ fn show_columns_restore_and_scope() {
         panic!("expected ShowColumns");
     };
     assert_eq!(show.tp, tidb_ast::ShowStmtType::Columns);
-    assert_eq!(show.table, Some(vec!["t".to_string()]));
+    assert_eq!(show.table, Some(tidb_ast::name_path(["t"])));
     assert_eq!(show.db_name, "test");
 
     assert!(parse("show columns t").is_err());
@@ -464,7 +464,7 @@ fn show_index_restore_and_scope() {
         panic!("expected ShowIndex");
     };
     assert_eq!(show.tp, tidb_ast::ShowStmtType::Index);
-    assert_eq!(show.table, Some(vec!["t".to_string()]));
+    assert_eq!(show.table, Some(tidb_ast::name_path(["t"])));
     assert!(show.r#where.is_some());
 
     assert!(parse("show index t").is_err());
@@ -908,12 +908,12 @@ fn show_stats_locked_preserves_shared_show_filters() {
             panic!("expected typed SHOW for {sql}");
         };
         assert_eq!(
-            show.table.as_deref(),
-            Some(&["mysql".to_owned(), table.to_owned()][..]),
+            show.table.as_ref().map(|path| path.to_strings()),
+            Some(vec!["mysql".to_owned(), table.to_owned()]),
             "{sql}"
         );
     }
-    assert_eq!(locked.table.as_deref().map(<[String]>::len), Some(2));
+    assert_eq!(locked.table.as_ref().map(|path| path.len()), Some(2));
 
     for sql in [
         "show stats_locked like",

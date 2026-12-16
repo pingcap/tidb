@@ -974,6 +974,7 @@ fn alter_table_with_special_comment_restore() {
     run_node_restore_test_with_flags(
         "ALTER TABLE t %s",
         &[
+            case("affinity='table'", "/*T![affinity] AFFINITY = 'table' */"),
             case(
                 "placement policy p1",
                 "/*T![placement] PLACEMENT POLICY = `p1` */",
@@ -990,6 +991,82 @@ fn alter_table_with_special_comment_restore() {
         SPECIAL_COMMENT,
         |stmt, context| first_alter_action(stmt).restore_with_context(context),
     );
+
+    run_node_restore_test_with_flags(
+        "%s",
+        &[
+            case(
+                "ALTER TABLE t affinity_policy='fixed'",
+                "/*T![affinity_policy] ALTER TABLE `t` AFFINITY_POLICY = 'fixed' */",
+            ),
+            case(
+                "ALTER TABLE t algorithm=default partition `p 0` affinity_policy='AUTO'",
+                "/*T![affinity_policy] ALTER TABLE `t` ALGORITHM = DEFAULT PARTITION `p 0` AFFINITY_POLICY = 'AUTO' */",
+            ),
+        ],
+        RestoreFlags::DEFAULT | SPECIAL_COMMENT,
+        whole_statement,
+    );
+}
+
+#[test]
+fn affinity_policy_restore_respects_quote_flags() {
+    let double = RestoreFlags::DEFAULT.without(RestoreFlags::STRING_SINGLE_QUOTES)
+        | RestoreFlags::STRING_DOUBLE_QUOTES;
+    let stmt = tidb_parser::parse(r#"ALTER TABLE t AFFINITY_POLICY = 'fi"\\xed'"#).unwrap();
+    assert_eq!(
+        stmt.restore_with_flags(double),
+        r#"ALTER TABLE `t` AFFINITY_POLICY = "fi""\\xed""#,
+    );
+    // As in Go's WriteString, single quotes win when both flags are set.
+    assert_eq!(
+        stmt.restore_with_flags(double | RestoreFlags::STRING_SINGLE_QUOTES),
+        r#"ALTER TABLE `t` AFFINITY_POLICY = 'fi"\\xed'"#,
+    );
+
+    let stmt = tidb_parser::parse_with_sql_mode(
+        r#"ALTER TABLE t PARTITION p0 AFFINITY_POLICY = 'fi"\xed'"#,
+        tidb_lexer::SqlMode {
+            no_backslash_escapes: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let action = first_alter_action(&stmt);
+    let flags = double | RestoreFlags::NAME_DOUBLE_QUOTES;
+    assert_eq!(
+        action.restore_with_context(&RestoreContext::new(flags)),
+        r#"PARTITION "p0" AFFINITY_POLICY = "fi""\xed""#,
+    );
+    assert_eq!(
+        action.restore_with_context(&RestoreContext::new(
+            flags | RestoreFlags::STRING_ESCAPE_BACKSLASH,
+        )),
+        r#"PARTITION "p0" AFFINITY_POLICY = "fi""\\xed""#,
+    );
+    assert_eq!(
+        action.restore_with_context(&RestoreContext::new(RestoreFlags::from_bits(0))),
+        r#"PARTITION p0 AFFINITY_POLICY = fi"\xed"#,
+    );
+}
+
+#[test]
+fn normalize_table_affinity_policy_matches_go() {
+    for (input, expected, ok) in [
+        ("auto", "auto", true),
+        ("AUTO", "auto", true),
+        ("fixed", "fixed", true),
+        ("FiXeD", "fixed", true),
+        ("FİXED", "fixed", true), // Go's strings.ToLower maps U+0130 to a single i.
+        ("", "", false),
+        ("manual", "manual", false),
+    ] {
+        assert_eq!(
+            tidb_ast::normalize_table_affinity_policy(input),
+            (expected.to_owned(), ok),
+            "input={input:?}"
+        );
+    }
 }
 
 /// `pkg/parser/ast/ddl_test.go::TestAlterTableOptionRestore`.

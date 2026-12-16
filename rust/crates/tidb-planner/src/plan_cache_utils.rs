@@ -1331,8 +1331,9 @@ pub fn prepared_plan_cache_environment<S: PlanCacheSessionContext + ?Sized>(
                 session
                     .get_session_vars()
                     .current_user
-                    .clone()
-                    .unwrap_or_default(),
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_owned(),
             )
             .with_pessimistic_transaction(pessimistic_transaction)
             .with_repeatable_read(

@@ -45,7 +45,7 @@ fn scan(id: i32, columns: &[i64]) -> PhysicalPlan {
         physical_table_id: i64::from(id),
         table_as_name: None,
         dynamic_partition_access: None,
-        tbl_cols: Vec::new(),
+        tbl_cols: std::sync::Arc::new(Vec::new()),
         store_type: Default::default(),
         keep_order: false,
         desc: false,
@@ -407,6 +407,7 @@ fn cached_plan_rebuilds_point_batch_index_merge_and_dml_owned_trees() {
             false,
         ))),
         select_lock: None,
+        exec_memo: Default::default(),
     });
 
     let index_column = Column::new(2, int_type);
@@ -522,6 +523,7 @@ fn cached_point_plan_rebuilds_composite_equalities_as_one_closed_point() {
             lengths.clone(),
         ))),
         select_lock: None,
+        exec_memo: Default::default(),
     });
     let unique_index = PhysicalPlan::PointGet(PointGetPlan {
         masking_exprs: None,
@@ -539,6 +541,7 @@ fn cached_point_plan_rebuilds_composite_equalities_as_one_closed_point() {
             lengths,
         ))),
         select_lock: None,
+        exec_memo: Default::default(),
     });
 
     for template in [common_handle, unique_index] {
@@ -617,6 +620,7 @@ fn cached_point_plan_rebuilds_a_collated_string_key_as_its_sort_key() {
             vec![tidb_datatype::UNSPECIFIED_LENGTH],
         ))),
         select_lock: None,
+        exec_memo: Default::default(),
     });
 
     let value = Datum::String(tidb_datatype::StringDatum::new(
@@ -1120,7 +1124,7 @@ fn index_merge_resolve_indices_stops_before_partial_plans_on_table_error() {
     schema.columns[0].index = 77;
     partial.base_mut().base.set_schema(Some(schema));
     let mut base = BasePhysicalPlan::with_id(4, "IndexMerge", 0);
-    base.base.set_schema(table.schema().cloned());
+    base.base.set_schema_shared(table.schema_shared().cloned());
     let mut reader = PhysicalPlan::IndexMergeReader(PhysicalIndexMergeReader {
         base,
         table_plan: Some(Box::new(table)),
@@ -2578,14 +2582,14 @@ fn snapshot_read_policy_point_sizes_follow_go_fast_and_optimizer_plans() {
                 let plan = if batch {
                     PhysicalPlan::BatchPointGet(BatchPointGetPlan {
                         masking_exprs: None,
-                        access_cols: access,
+                        access_cols: access.map(std::sync::Arc::new),
                         index_id: index,
                         ..Default::default()
                     })
                 } else {
                     PhysicalPlan::PointGet(PointGetPlan {
                         masking_exprs: None,
-                        access_cols: access,
+                        access_cols: access.map(std::sync::Arc::new),
                         index_id: index,
                         ..Default::default()
                     })

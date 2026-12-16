@@ -191,11 +191,11 @@ fn name_slice_info(names: &[tidb_datatype::FieldName]) -> Vec<FieldNameInfo> {
         .map(|(pos, n)| FieldNameInfo {
             pos,
             hidden: n.hidden,
-            db: n.names.database.original.clone(),
-            tbl: n.names.table.original.clone(),
-            col: n.names.column.original.clone(),
-            orig_tbl: n.names.original_table.original.clone(),
-            orig_col: n.names.original_column.original.clone(),
+            db: n.names.database.original.to_string(),
+            tbl: n.names.table.original.to_string(),
+            col: n.names.column.original.to_string(),
+            orig_tbl: n.names.original_table.original.to_string(),
+            orig_col: n.names.original_column.original.to_string(),
         })
         .collect()
 }
@@ -509,8 +509,8 @@ fn column_name_ref(expr: &Expr) -> (String, String) {
     let Expr::Column(path) = expr else {
         panic!("not a column: {expr:?}");
     };
-    let table = if path.len() > 1 { path[path.len() - 2].clone() } else { String::new() };
-    (table, path.last().unwrap().clone())
+    let table = if path.len() > 1 { path[path.len() - 2].to_string() } else { String::new() };
+    (table, path.last().unwrap().to_string())
 }
 
 /// Go `findIndexJoinPlan`.

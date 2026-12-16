@@ -138,6 +138,12 @@ impl Security {
                 .ok_or_else(|| {
                     ConfigError("could not load client key pair: no private key found".to_owned())
                 })?;
+            // rustls needs a process crypto provider; this crate builds
+            // rustls with `ring` only, so that is the one installed when none
+            // is (as `SecurityManager::connect` does).
+            if rustls::crypto::CryptoProvider::get_default().is_none() {
+                let _ = rustls::crypto::ring::default_provider().install_default();
+            }
             rustls::ClientConfig::builder()
                 .with_root_certificates(roots)
                 .with_client_auth_cert(certs, key)

@@ -59,7 +59,6 @@ pub mod range_rebuild;
 pub mod tiflash_predicate_push_down;
 pub use part_info::PhysPlanPartInfo;
 use tidb_planner_property::stats_info::HistCollExt as _;
-use tidb_kv::store_type::StoreType;
 use tidb_planner_cardinality::derive_stats::StatsInfoScale;
 pub mod shuffle;
 pub mod single_scan_index_join;
@@ -497,7 +496,7 @@ pub fn exhaust_physical_plans_4_logical_projection_with_mpp(
                 p.base.base.query_block_offset(),
             );
             base.base.set_stats(stats.clone());
-            base.base.set_schema(p.base.base.schema().cloned());
+            base.base.set_schema_shared(p.base.base.schema_shared().cloned());
             base.set_children_req_props(vec![Some(child_prop)]);
             PhysicalPlan::Projection(PhysicalProjection {
                 base,
@@ -1462,7 +1461,7 @@ pub struct PhysicalTableScan {
     /// Dynamic partition access selected for the reader above this scan.
     pub dynamic_partition_access: Option<tidb_planner_core_access::DynamicPartitionAccessObject>,
     /// Go `TblCols`: all original table columns used by scan costing.
-    pub tbl_cols: Vec<Column>,
+    pub tbl_cols: std::sync::Arc<Vec<Column>>,
     /// Go `TblColHists`: the data source's statistics of every table
     /// column, which `GetScanRowSize` prices the scan's rows by.
     pub tbl_col_hists: Option<std::sync::Arc<tidb_planner_property::stats_info::HistColl>>,
@@ -1802,7 +1801,7 @@ pub fn find_best_task_4_logical_table_dual(
     base.base
         .set_schema(Some(p.base.base.schema().cloned().unwrap_or_default()));
     base.base
-        .set_output_names(p.base.base.output_names().to_vec());
+        .set_output_names_shared(p.base.base.output_names_shared().cloned());
     let dual = PhysicalPlan::TableDual(PhysicalTableDual {
         base,
         row_count: p.row_count,
@@ -1944,7 +1943,7 @@ impl PhysicalCTESink {
     ) -> Self {
         let mut base = BasePhysicalPlan::new(allocator, tidb_plancodec::TYPE_PHYSICAL_CTE_SINK, 0);
         base.base.set_stats(stats);
-        base.base.set_schema(child.schema().cloned());
+        base.base.set_schema_shared(child.schema_shared().cloned());
         base.set_children(vec![child]);
         Self {
             base,
@@ -2064,9 +2063,9 @@ pub fn find_best_task_4_logical_cte(
         p.base.base.query_block_offset(),
     );
     base.base.set_stats(p.base.base.stats_info().cloned());
-    base.base.set_schema(p.base.base.schema().cloned());
+    base.base.set_schema_shared(p.base.base.schema_shared().cloned());
     base.base
-        .set_output_names(p.base.base.output_names().to_vec());
+        .set_output_names_shared(p.base.base.output_names_shared().cloned());
     let physical = PhysicalPlan::CTE(PhysicalCTE {
         base,
         seed_plan: Box::new(seed_plan.deep_clone()),
@@ -2150,7 +2149,7 @@ pub fn find_best_task_4_logical_cte_table(
     }
     let mut base = BasePhysicalPlan::new(allocator, tidb_planner_core_operator_logicalop::LogicalCTETable::TYPE, 0);
     base.base.set_stats(p.base.base.stats_info().cloned());
-    base.base.set_schema(p.base.base.schema().cloned());
+    base.base.set_schema_shared(p.base.base.schema_shared().cloned());
     let cte_table = PhysicalPlan::CTETable(PhysicalCTETable {
         base,
         id_for_storage: p.id_for_storage,
@@ -2206,7 +2205,7 @@ pub fn find_best_task_4_logical_show(
     }
     let mut base = BasePhysicalPlan::new(allocator, tidb_planner_core_operator_logicalop::LogicalShow::TYPE, 0);
     base.base.set_stats(Some(StatsInfo::new(1.0, [])));
-    base.base.set_schema(p.base.base.schema().cloned());
+    base.base.set_schema_shared(p.base.base.schema_shared().cloned());
     let show = PhysicalPlan::Show(PhysicalShow {
         base,
         contents: p.contents.clone(),
@@ -2231,7 +2230,7 @@ pub fn find_best_task_4_logical_show_ddl_jobs(
     }
     let mut base = BasePhysicalPlan::new(allocator, tidb_planner_core_operator_logicalop::LogicalShowDDLJobs::TYPE, 0);
     base.base.set_stats(Some(StatsInfo::new(1.0, [])));
-    base.base.set_schema(p.base.base.schema().cloned());
+    base.base.set_schema_shared(p.base.base.schema_shared().cloned());
     let show = PhysicalPlan::ShowDDLJobs(PhysicalShowDDLJobs {
         base,
         job_number: p.job_number,
@@ -2366,7 +2365,7 @@ pub fn exhaust_physical_plans_4_logical_union_all(
         p.base.base.query_block_offset(),
     );
     base.base.set_stats(stats.clone());
-    base.base.set_schema(p.base.base.schema().cloned());
+    base.base.set_schema_shared(p.base.base.schema_shared().cloned());
     base.set_children_req_props(ch_req_props);
     let mut plans = vec![PhysicalPlan::UnionAll(PhysicalUnionAll { base, mpp })];
     // Go `ExhaustPhysicalPlans4LogicalUnionAll`: with MPP allowed and a root
@@ -2391,7 +2390,7 @@ pub fn exhaust_physical_plans_4_logical_union_all(
             p.base.base.query_block_offset(),
         );
         mpp_base.base.set_stats(stats);
-        mpp_base.base.set_schema(p.base.base.schema().cloned());
+        mpp_base.base.set_schema_shared(p.base.base.schema_shared().cloned());
         mpp_base.set_children_req_props(mpp_ch_req_props);
         plans.push(PhysicalPlan::UnionAll(PhysicalUnionAll {
             base: mpp_base,
@@ -2541,7 +2540,7 @@ pub fn exhaust_physical_plans_4_logical_cte(
 ) -> Vec<PhysicalPlan> {
     let mut base = BasePhysicalPlan::new(allocator, "CTE", p.base.base.query_block_offset());
     base.base.set_stats(p.base.base.stats_info().cloned());
-    base.base.set_schema(p.base.base.schema().cloned());
+    base.base.set_schema_shared(p.base.base.schema_shared().cloned());
     base.set_children_req_props(vec![Some(prop.clone_essential_fields())]);
     vec![PhysicalPlan::CTEStorage(PhysicalCTEStorage {
         base,
@@ -2815,7 +2814,7 @@ impl PhysicalTableReader {
         );
         base.base
             .set_stats(table_scan.base.base.stats_info().cloned());
-        base.base.set_schema(table_scan.base.base.schema().cloned());
+        base.base.set_schema_shared(table_scan.base.base.schema_shared().cloned());
         let store_type = table_scan.store_type;
         let plan_part_info = table_scan.plan_part_info.clone();
         Ok(Self {
@@ -3098,7 +3097,7 @@ impl PhysicalIndexScan {
                 tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
             );
             column.id = id;
-            column.orig_name = name.to_owned();
+            column.orig_name = tidb_ast::Name::new(name);
             Ok(column)
         };
         if is_double_read || index.global {
@@ -3201,16 +3200,6 @@ impl PhysicalIndexScan {
             pushdown,
         )?);
         Ok(self)
-    }
-
-    /// Attaches access-path metadata that was already validated.
-    #[must_use]
-    pub fn with_validated_pushdown(
-        mut self,
-        pushdown: tidb_planner_core_operator_logicalop::tikv_scan_spec::ValidatedIndexPushdown,
-    ) -> Self {
-        self.tikv_pushdown = Some(pushdown);
-        self
     }
 
     /// Returns the row count installed in the physical operator's statistics.
@@ -3432,7 +3421,7 @@ pub struct PointGetPlan {
     /// Go `PointGetPlan.accessCols`: `None` identifies the statement-level
     /// fast-plan path, while `Some` identifies an optimizer-created point
     /// plan whose lookup contributes network cost.
-    pub access_cols: Option<Vec<tidb_expr::column::Column>>,
+    pub access_cols: Option<std::sync::Arc<Vec<tidb_expr::column::Column>>>,
     /// The single point range represented by this plan.
     pub ranges: tidb_ranger::types::Ranges,
     /// Parameter-dependent range metadata retained for cache rebuilding.
@@ -3448,6 +3437,11 @@ pub struct PointGetPlan {
     /// Go `MaskingExprs`: the masking expressions of the output columns, which
     /// the executor evaluates over each row it reads.
     pub masking_exprs: Option<Vec<tidb_expr::expression::Expression>>,
+    /// What the executor derives from this plan alone, not from an
+    /// execution's parameters (its row decoder), shared by every copy of the
+    /// plan: Go keeps the point-get executor with the cached plan
+    /// (`PlanCacheStmt.PointGet.Executor`).
+    pub exec_memo: SharedExecMemo,
 }
 
 /// Go `PointGetPlan.PartitionNames` and its execution-time `PartitionIdx`.
@@ -3472,7 +3466,7 @@ pub struct BatchPointGetPlan {
     /// The selected index, or `None` for table handles.
     pub index_id: Option<i64>,
     /// Go `BatchPointGetPlan.accessCols`; see [`PointGetPlan::access_cols`].
-    pub access_cols: Option<Vec<tidb_expr::column::Column>>,
+    pub access_cols: Option<std::sync::Arc<Vec<tidb_expr::column::Column>>>,
     /// Go `UnsignedHandle` (`physical_batch_point_get.go`): the table handle
     /// column is unsigned, so `handle:` values print as their uint64 reading
     /// (`strconv.FormatUint`), never the signed reinterpretation.
@@ -3812,6 +3806,25 @@ impl ExecMemo {
     /// Keeps `value`, replacing what was kept.
     pub fn set<T: std::any::Any + Send + Sync>(&self, value: std::sync::Arc<T>) {
         *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(value);
+    }
+}
+
+/// An [`ExecMemo`] every copy of its plan shares, for what an executor
+/// derives from the plan alone; the executor still validates what it finds.
+#[derive(Clone, Default)]
+pub struct SharedExecMemo(pub std::sync::Arc<ExecMemo>);
+
+impl std::ops::Deref for SharedExecMemo {
+    type Target = ExecMemo;
+
+    fn deref(&self) -> &ExecMemo {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SharedExecMemo {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SharedExecMemo")
     }
 }
 
@@ -4429,7 +4442,7 @@ pub fn get_hash_aggs_with_mpp_options(
         let mut base =
             BasePhysicalPlan::new(allocator, "HashAgg", agg.base.base.query_block_offset());
         base.base.set_stats(stats);
-        base.base.set_schema(agg.base.base.schema().cloned());
+        base.base.set_schema_shared(agg.base.base.schema_shared().cloned());
         base.set_children_req_props(vec![Some(child_prop)]);
         hash_aggs.push(PhysicalPlan::HashAgg(PhysicalHashAgg {
             base,
@@ -4496,7 +4509,7 @@ fn get_mpp_hash_aggs(
         let mut base =
             BasePhysicalPlan::new(allocator, "HashAgg", agg.base.base.query_block_offset());
         base.base.set_stats(stats.clone());
-        base.base.set_schema(agg.base.base.schema().cloned());
+        base.base.set_schema_shared(agg.base.base.schema_shared().cloned());
         base.set_children_req_props(vec![Some(child_prop)]);
         let mut agg_funcs = agg.agg_funcs.clone();
         if mode == AggMppRunMode::Mpp1Phase {
@@ -4828,7 +4841,7 @@ pub fn get_stream_aggs(
                 let mut base =
                     BasePhysicalPlan::new(allocator, "StreamAgg", agg.base.base.query_block_offset());
                 base.base.set_stats(stats);
-                base.base.set_schema(agg.base.base.schema().cloned());
+                base.base.set_schema_shared(agg.base.base.schema_shared().cloned());
                 base.set_children_req_props(vec![Some(child)]);
                 PhysicalPlan::StreamAgg(PhysicalStreamAgg {
                     base,
@@ -4897,7 +4910,7 @@ pub fn get_stream_aggs(
                     agg.base.base.query_block_offset(),
                 );
                 base.base.set_stats(stats);
-                base.base.set_schema(agg.base.base.schema().cloned());
+                base.base.set_schema_shared(agg.base.base.schema_shared().cloned());
                 base.set_children_req_props(vec![Some(child_prop)]);
                 stream_aggs.push(PhysicalPlan::StreamAgg(PhysicalStreamAgg {
                     base,
@@ -5201,7 +5214,7 @@ fn physical_window(
         window.base.base.query_block_offset(),
     );
     base.base.set_stats(stats);
-    base.base.set_schema(window.base.base.schema().cloned());
+    base.base.set_schema_shared(window.base.base.schema_shared().cloned());
     base.set_children_req_props(vec![Some(child_prop)]);
     PhysicalPlan::Window(PhysicalWindow {
         base,
@@ -6371,6 +6384,7 @@ impl PhysicalPlan {
                 lock: op.lock,
                 select_lock: op.select_lock,
                 masking_exprs: op.masking_exprs.clone(),
+                exec_memo: op.exec_memo.clone(),
             }),
             Self::BatchPointGet(op) => Self::BatchPointGet(BatchPointGetPlan {
                 base: base_of(&op.base),

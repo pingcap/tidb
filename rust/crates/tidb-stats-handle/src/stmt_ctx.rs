@@ -82,7 +82,8 @@ pub trait StatsStmtCtxData {
     fn with_stats_handle(&mut self, handle: Arc<StatsHandle>) -> &mut Self;
 }
 
-fn erased(handle: Arc<StatsHandle>) -> Arc<dyn std::any::Any + Send + Sync> {
+/// The statement context's type-erased form of the statistics handle.
+pub fn erase_stats_handle(handle: Arc<StatsHandle>) -> Arc<dyn std::any::Any + Send + Sync> {
     Arc::new(handle)
 }
 
@@ -95,7 +96,7 @@ impl StatsStmtCtx for StmtContext {
     }
 
     fn with_stats_handle(self, handle: Arc<StatsHandle>) -> Self {
-        self.with_stats_handle_any(erased(handle))
+        self.with_stats_handle_any(erase_stats_handle(handle))
     }
 
     fn record_table_runtime_statistics(
@@ -147,6 +148,6 @@ impl StatsStmtCtx for StmtContext {
 
 impl StatsStmtCtxData for StmtContextData {
     fn with_stats_handle(&mut self, handle: Arc<StatsHandle>) -> &mut Self {
-        self.with_stats_handle_any(erased(handle))
+        self.with_stats_handle_any(erase_stats_handle(handle))
     }
 }

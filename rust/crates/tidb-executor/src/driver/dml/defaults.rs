@@ -127,19 +127,31 @@ impl PreparedOnUpdateNow {
         Ok(Self { columns })
     }
 
+    /// Whether the target has an implicit clock column, the only reader of
+    /// the evaluation row [`Self::apply`] takes.
+    pub(crate) fn reads_row(&self) -> bool {
+        !self.columns.is_empty()
+    }
+
     /// Applies the implicit clock only after some ordinary assignment really
     /// changed the row. A no-op update returns `false` without reading the
-    /// statement clock.
+    /// statement clock. `row` is needed only when [`Self::reads_row`].
     pub(crate) fn apply(
         &self,
         old_row: &[Datum],
         new_row: &mut [Datum],
         ctx: &crate::StmtContext,
-        row: tidb_chunk::row::Row<'_>,
+        row: Option<tidb_chunk::row::Row<'_>>,
     ) -> Result<bool, DriverError> {
         if new_row == old_row {
             return Ok(false);
         }
+        if self.columns.is_empty() {
+            return Ok(true);
+        }
+        let row = row.ok_or_else(|| {
+            DriverError::unsupported("an implicit clock column has no evaluation row")
+        })?;
         for (offset, default, meta) in &self.columns {
             new_row[*offset] = tidb_table::column_default::evaluate(
                 default,

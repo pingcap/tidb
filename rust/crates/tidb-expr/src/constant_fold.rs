@@ -730,7 +730,7 @@ mod deferred_function_tests {
     struct WarningCollector(std::cell::RefCell<Vec<(u16, String)>>);
 
     impl Columns for WarningCollector {
-        fn get(&self, _path: &[String]) -> Option<Datum> {
+        fn get(&self, _path: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
         fn now(&self) -> Option<(i64, u32, i32)> {
@@ -747,7 +747,7 @@ mod deferred_function_tests {
     struct Clock(u64);
 
     impl Columns for Clock {
-        fn get(&self, _path: &[String]) -> Option<Datum> {
+        fn get(&self, _path: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
         fn now(&self) -> Option<(i64, u32, i32)> {
@@ -855,7 +855,7 @@ mod deferred_function_tests {
         struct RecordingColumns(crate::test_identity::TestSession);
 
         impl Columns for RecordingColumns {
-            fn get(&self, _path: &[String]) -> Option<Datum> {
+            fn get(&self, _path: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
 
@@ -1038,7 +1038,7 @@ impl FoldWarningContext {
 }
 
 impl Columns for FoldWarningContext {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
 

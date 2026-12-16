@@ -2858,11 +2858,11 @@ fn result_output_names_carry_each_column_origin() {
             .iter()
             .map(|name| {
                 [
-                    name.database.original.clone(),
-                    name.table.original.clone(),
-                    name.original_table.original.clone(),
-                    name.column.original.clone(),
-                    name.original_column.original.clone(),
+                    name.database.original.to_string(),
+                    name.table.original.to_string(),
+                    name.original_table.original.to_string(),
+                    name.column.original.to_string(),
+                    name.original_column.original.to_string(),
                 ]
             })
             .collect()
@@ -3075,11 +3075,11 @@ fn point_plans_carry_output_names() {
             .iter()
             .map(|name| {
                 [
-                    name.database.original.clone(),
-                    name.table.original.clone(),
-                    name.original_table.original.clone(),
-                    name.column.original.clone(),
-                    name.original_column.original.clone(),
+                    name.database.original.to_string(),
+                    name.table.original.to_string(),
+                    name.original_table.original.to_string(),
+                    name.column.original.to_string(),
+                    name.original_column.original.to_string(),
                 ]
             })
             .collect();

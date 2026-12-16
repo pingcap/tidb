@@ -277,7 +277,7 @@ fn create_table_like_preserves_the_reference_without_an_empty_column_list() {
     assert_eq!(ct.name, vec!["clone"]);
     assert_eq!(
         ct.like_table,
-        Some(vec!["source_schema".to_string(), "source".to_string()])
+        Some(tidb_ast::name_path(["source_schema", "source"]))
     );
     assert!(ct.columns.is_empty());
     assert!(ct.table_constraints.is_empty());
@@ -664,7 +664,7 @@ fn create_table_foreign_key() {
     };
     assert_eq!(fk.name, None);
     assert_eq!(fk.parts, plain_key_parts(&["pid"]));
-    assert_eq!(fk.reference.table, Some(vec!["parent".to_string()]));
+    assert_eq!(fk.reference.table, Some(tidb_ast::name_path(["parent"])));
     assert_eq!(fk.reference.parts, Some(plain_key_parts(&["id"])));
     assert_eq!(fk.reference.on_delete, None);
     assert_eq!(fk.reference.on_update, None);

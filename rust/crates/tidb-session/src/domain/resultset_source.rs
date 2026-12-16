@@ -17,6 +17,10 @@
 use tidb_datatype::Datum;
 use tidb_executor::adapter::ResultFieldMetadata;
 
+/// The type-erased slot a cached plan keeps its result's wire column
+/// descriptions in ([`ResultSetSource::column_infos`]).
+pub use tidb_planner_core_operator_physicalop::ExecMemo as ColumnInfoSlot;
+
 /// Statement values read at the metadata/terminal boundary, not before Next.
 pub struct StatementStatus<'a> {
     /// Warnings produced so far, including during Next/Finish.
@@ -82,6 +86,13 @@ pub trait ResultSetSource {
     /// Go `RecordSet.Fields()`: the result fields, read after the first pull
     /// has established a dynamic schema.
     fn fields(&mut self) -> Result<Vec<ResultFieldMetadata>, tidb_terror::MysqlError>;
+
+    /// Go `tidbResultSet.preparedStmt.PointGet.ColumnInfos`: the slot where
+    /// the connection keeps a cached prepared plan's column descriptions,
+    /// `None` for any other result.
+    fn column_infos(&self) -> Option<std::sync::Arc<ColumnInfoSlot>> {
+        None
+    }
 
     /// Finishes statement execution once rows are drained.
     fn finish(&mut self) -> Result<(), tidb_terror::MysqlError>;
@@ -177,6 +188,10 @@ impl<S: ResultSetSource + ?Sized> ResultSetSource for PullTimedResultSetSource<'
             self.column_count = fields.len();
         }
         fields
+    }
+
+    fn column_infos(&self) -> Option<std::sync::Arc<ColumnInfoSlot>> {
+        self.inner.column_infos()
     }
 
     fn finish(&mut self) -> Result<(), tidb_terror::MysqlError> {

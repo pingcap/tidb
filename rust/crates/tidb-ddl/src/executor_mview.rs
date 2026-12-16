@@ -41,7 +41,7 @@ pub(crate) fn check_materialized_view_enabled(context: &dyn DdlSessionContext) -
 struct SessionExprContext<'a>(&'a dyn DdlSessionContext);
 
 impl tidb_expr::column_resolver::ColumnResolver for SessionExprContext<'_> {
-    fn resolve(&self, _path: &[String]) -> Option<(usize, tidb_datatype::FieldType, i64)> {
+    fn resolve(&self, _path: &[tidb_ast::Name]) -> Option<(usize, tidb_datatype::FieldType, i64)> {
         None
     }
     fn time_zone(&self) -> tidb_datatype::SessionTimeZone {
@@ -63,12 +63,12 @@ pub(crate) fn create_materialized_view_log_job(
 ) -> Result<(crate::JobWrapper, String), MysqlError> {
     check_materialized_view_enabled(context)?;
     let (schema_name, table_name) = match stmt.table.as_slice() {
-        [schema, table] => (schema.clone(), table.clone()),
+        [schema, table] => (schema.to_string(), table.to_string()),
         [table] => {
             if current_db.is_empty() {
                 return Err(MysqlError::from_terror(&tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
             }
-            (current_db.to_owned(), table.clone())
+            (current_db.to_owned(), table.to_string())
         }
         _ => return Err(MysqlError::unknown("invalid materialized view log table name".to_owned())),
     };
@@ -154,16 +154,16 @@ pub(crate) fn create_materialized_view_log_job(
 /// current database for an unqualified name.
 fn materialized_view_schema(
     catalog: &SessionExtendedInfoSchema,
-    path: &[String],
+    path: &[tidb_ast::Name],
     current_db: &str,
 ) -> Result<(String, String), MysqlError> {
     let (schema, table) = match path {
-        [schema, table] => (schema.clone(), table.clone()),
+        [schema, table] => (schema.to_string(), table.to_string()),
         [table] => {
             if current_db.is_empty() {
                 return Err(MysqlError::from_terror(&tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
             }
-            (current_db.to_owned(), table.clone())
+            (current_db.to_owned(), table.to_string())
         }
         _ => return Err(MysqlError::unknown("invalid materialized view table name".to_owned())),
     };
@@ -720,22 +720,22 @@ fn extract_single_table_name_and_alias_from_select(
     let tidb_ast::JoinNode::Table(table) = &from.left else {
         return Err(single());
     };
-    Ok((table.name.clone(), table.alias.clone()))
+    Ok((table.name.to_strings(), table.alias.as_deref().map(str::to_owned)))
 }
 
 /// The statement's base table as Go's `ast.TableName` holds it: schema and
 /// name, the schema empty when not written.
 fn split_table_path(path: &[String]) -> (String, String) {
     match path {
-        [schema, table] => (schema.clone(), table.clone()),
-        [table] => (String::new(), table.clone()),
+        [schema, table] => (schema.to_string(), table.to_string()),
+        [table] => (String::new(), table.to_string()),
         _ => (String::new(), String::new()),
     }
 }
 
 /// Go master `resolveMViewColumnName`: the base column a reference names.
 fn resolve_mview_column_name(
-    path: &[String],
+    path: &[tidb_ast::Name],
     base_schema: &str,
     base_table: &str,
     from_alias: Option<&str>,
@@ -772,8 +772,8 @@ fn resolve_mview_column_name(
 
 /// Go master `collectColumnNamesInExpr`: the column references in `expr`
 /// (not under a subquery).
-fn collect_column_names_in_expr(expr: &tidb_ast::Expr) -> Vec<Vec<String>> {
-    struct ColumnNameCollector(Vec<Vec<String>>);
+fn collect_column_names_in_expr(expr: &tidb_ast::Expr) -> Vec<tidb_ast::NamePath> {
+    struct ColumnNameCollector(Vec<tidb_ast::NamePath>);
     impl tidb_ast::Visitor for ColumnNameCollector {
         fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
             if let Some(tidb_ast::Expr::Column(path)) = node.downcast_ref::<tidb_ast::Expr>() {
@@ -807,7 +807,7 @@ struct MViewBaseColumns<'a> {
 }
 
 impl tidb_expr::column_resolver::ColumnResolver for MViewBaseColumns<'_> {
-    fn resolve(&self, path: &[String]) -> Option<(usize, tidb_datatype::FieldType, i64)> {
+    fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, tidb_datatype::FieldType, i64)> {
         let lower = |name: &str| tidb_hack::go_to_lower(name);
         let (schema, table, column) = match path {
             [column] => (None, None, column),
@@ -877,7 +877,7 @@ pub(crate) fn validate_create_materialized_view_query(
     let base_columns: Vec<tidb_model::ColumnInfo> =
         base.columns.iter_deref().map(|column| column.read().clone_like_go()).collect();
     let alias = from_alias.as_deref();
-    let resolve = |path: &[String]| resolve_mview_column_name(path, base_schema, base_table, alias, &base_columns);
+    let resolve = |path: &[tidb_ast::Name]| resolve_mview_column_name(path, base_schema, base_table, alias, &base_columns);
     let base_column = |name: &str| base_columns.iter().find(|base| base.name.lowercase() == name).expect("resolved");
 
     let mut group_by_cols: Vec<String> = Vec::new();
@@ -1018,7 +1018,7 @@ pub(crate) fn validate_create_materialized_view_query(
     for (item, (name, not_null)) in select.group_by.iter().zip(group_by_cols.iter().zip(&group_by_not_null)) {
         let Some((_, select_idx)) = select_col_idx.iter().find(|(seen, _)| seen == name) else {
             let written = match &item.expr {
-                tidb_ast::Expr::Column(path) => path.last().cloned().unwrap_or_default(),
+                tidb_ast::Expr::Column(path) => path.last().map(|name| name.to_string()).unwrap_or_default(),
                 _ => String::new(),
             };
             return Err(MysqlError::unknown(format!("GROUP BY column {written} must appear in SELECT list")));
@@ -1092,12 +1092,12 @@ pub(crate) fn create_materialized_view_plan(
 ) -> Result<CreateMaterializedViewPlan, MysqlError> {
     check_materialized_view_enabled(context)?;
     let (schema_name, view_name) = match stmt.view_name.as_slice() {
-        [schema, view] => (schema.clone(), view.clone()),
+        [schema, view] => (schema.to_string(), view.to_string()),
         [view] => {
             if current_db.is_empty() {
                 return Err(MysqlError::from_terror(&tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
             }
-            (current_db.to_owned(), view.clone())
+            (current_db.to_owned(), view.to_string())
         }
         _ => return Err(MysqlError::unknown("invalid materialized view name".to_owned())),
     };
@@ -1132,7 +1132,7 @@ pub(crate) fn create_materialized_view_plan(
         base_schema = schema_name.clone();
         if let Some(from) = &mut select_stmt.from {
             if let tidb_ast::JoinNode::Table(table) = &mut from.left {
-                table.name = vec![schema_name.clone(), base_table.clone()];
+                table.name = tidb_ast::name_path([schema_name.as_str(), base_table.as_str()]);
             }
         }
     }
@@ -1246,7 +1246,7 @@ pub(crate) fn create_materialized_view_job(
         temporary: tidb_ast::CreateTableTemporary::None,
         on_commit_delete: false,
         if_not_exists: false,
-        name: vec![plan.schema.name.original().to_owned(), plan.view_name.clone()],
+        name: tidb_ast::name_path([plan.schema.name.original(), plan.view_name.as_str()]),
         like_table: None,
         columns,
         table_constraints: vec![tidb_ast::TableConstraint::Index(key)],
@@ -1306,7 +1306,7 @@ pub(crate) fn create_materialized_view_job(
         involving(plan.mlog.name.lowercase()),
     ]);
     // Go `initMaterializedViewReorgMetaFromVariables`.
-    let mut reorg = tidb_model::DDLReorgMeta::new(
+    let reorg = tidb_model::DDLReorgMeta::new(
         sql_mode as u64,
         tidb_model::TimeZoneLocation::new(vars.time_zone_name.clone(), vars.time_zone_offset),
         vars.resource_group_name.clone(),
@@ -1433,12 +1433,12 @@ pub(crate) fn drop_materialized_view_target(
     current_db: &str,
 ) -> Result<Result<(String, String), String>, MysqlError> {
     let (schema, view) = match stmt.view_name.as_slice() {
-        [schema, view] => (schema.clone(), view.clone()),
+        [schema, view] => (schema.to_string(), view.to_string()),
         [view] => {
             if current_db.is_empty() {
                 return Err(MysqlError::from_terror(&tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
             }
-            (current_db.to_owned(), view.clone())
+            (current_db.to_owned(), view.to_string())
         }
         _ => return Err(MysqlError::unknown("invalid materialized view name".to_owned())),
     };
@@ -1548,12 +1548,12 @@ pub(crate) fn alter_materialized_view_steps(
     context: &dyn DdlSessionContext,
 ) -> Result<Vec<AlterMaterializedViewStep>, MysqlError> {
     let (schema_name, view) = match stmt.view_name.as_slice() {
-        [schema, view] => (schema.clone(), view.clone()),
+        [schema, view] => (schema.to_string(), view.to_string()),
         [view] => {
             if current_db.is_empty() {
                 return Err(MysqlError::from_terror(&tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
             }
-            (current_db.to_owned(), view.clone())
+            (current_db.to_owned(), view.to_string())
         }
         _ => return Err(MysqlError::unknown("invalid materialized view name".to_owned())),
     };
@@ -1616,7 +1616,7 @@ pub(crate) fn alter_materialized_view_steps(
             tidb_ast::AlterMaterializedViewAction::Comment(_) => {
                 let comment = validated_comments.next().expect("one checked comment per COMMENT action");
                 steps.push(AlterMaterializedViewStep::Comment(tidb_ast::AlterTableStmt {
-                    name: vec![schema_name.clone(), view.clone()],
+                    name: tidb_ast::name_path([schema_name.as_str(), view.as_str()]),
                     actions: vec![tidb_ast::AlterTableAction::SetTableOptions {
                         options: vec![tidb_ast::TableOption::Comment(comment)],
                     }],

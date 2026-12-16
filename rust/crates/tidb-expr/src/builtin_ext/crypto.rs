@@ -499,10 +499,6 @@ fn password_eval_error(error: tidb_password_validation::PwdError<EvalError>) -> 
     }
 }
 
-fn identity_username(identity: &str) -> &str {
-    identity.rsplit_once('@').map_or(identity, |(user, _)| user)
-}
-
 /// Go `builtinValidatePasswordStrengthSig.evalInt`: the user and session
 /// first; a password under four characters is 0 before the globals are
 /// read.
@@ -813,7 +809,7 @@ mod tests {
     struct WarningContext(RefCell<Vec<(u16, String)>>);
 
     impl Columns for WarningContext {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 
@@ -830,7 +826,7 @@ mod tests {
     }
 
     impl Columns for PasswordContext {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 

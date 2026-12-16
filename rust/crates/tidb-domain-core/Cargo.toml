@@ -15,7 +15,6 @@ test-util = []
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-mvservice = { path = "../tidb-mvservice" }
-tidb-timeutil = { path = "../tidb-timeutil" }
 tidb-metrics = { path = "../tidb-metrics" }
 tidb-timer = { path = "../tidb-timer" }
 tidb-ingestor-ingestctrl = { path = "../tidb-ingestor-ingestctrl" }
@@ -41,7 +40,6 @@ tidb-intest = { path = "../tidb-intest" }
 tidb-ddl-jobsubmit = { path = "../tidb-ddl-jobsubmit" }
 tidb-stats-util = { path = "../tidb-stats-util" }
 tidb-exprctx = { path = "../tidb-exprctx" }
-tidb-charset = { path = "../tidb-charset" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
 tidb-pdhelper = { path = "../tidb-pdhelper" }
 tidb-driver-error = { path = "../tidb-driver-error" }
@@ -107,7 +105,6 @@ tidb-sessionstates = { path = "../tidb-sessionstates" }
 tidb-stats-handle = { path = "../tidb-stats-handle" }
 tidb-stats-handle-autoanalyze-priorityqueue = { path = "../tidb-stats-handle-autoanalyze-priorityqueue" }
 tidb-stats-handle-autoanalyze-refresher = { path = "../tidb-stats-handle-autoanalyze-refresher" }
-tidb-stats-handle-cache = { path = "../tidb-stats-handle-cache" }
 tidb-stats-handle-logutil = { path = "../tidb-stats-handle-logutil" }
 tidb-stats-handle-metrics = { path = "../tidb-stats-handle-metrics" }
 tidb-stats-handle-usage = { path = "../tidb-stats-handle-usage" }
@@ -116,7 +113,6 @@ tidb-vardef = { path = "../tidb-vardef" }
 tidb-variable = { path = "../tidb-variable" }
 tikv-client.workspace = true
 chrono.workspace = true
-rand = "0.10"
 serde_json.workspace = true
 
 [lints]
@@ -153,6 +149,7 @@ tidb-mathutil = { path = "../tidb-mathutil", features = ["intest"] }
 tidb-memory = { path = "../tidb-memory", features = ["failpoints", "intest", "jemalloc"] }
 tidb-memoryusagealarm = { path = "../tidb-memoryusagealarm", features = ["failpoints", "intest", "jemalloc", "testexport"] }
 tidb-plancodec = { path = "../tidb-plancodec", features = ["failpoints", "intest", "jemalloc"] }
+tidb-planner = { path = "../tidb-planner", features = ["test-util"] }
 tidb-planner-core-operator-physicalop = { path = "../tidb-planner-core-operator-physicalop", features = ["test-util"] }
 tidb-printer = { path = "../tidb-printer", features = ["intest"] }
 tidb-redact = { path = "../tidb-redact", features = ["intest"] }

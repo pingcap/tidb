@@ -41,7 +41,7 @@ fn check_and_override_partition_id(
             "Old table doesn't have partitions".to_owned(),
         ));
     };
-    let mut new_partition = new_partition.write();
+    let new_partition = new_partition.write();
     let old_partition = old_partition.read();
     if new_partition.partition_type != old_partition.partition_type {
         return Err(repair_table_fail(

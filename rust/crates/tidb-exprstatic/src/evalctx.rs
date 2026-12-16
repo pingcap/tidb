@@ -1661,7 +1661,7 @@ mod tests {
 /// [`tidb_exprctx::Columns`]; a static context is what Go's
 /// `metabuild.NewNonStrictContext` evaluates DDL defaults in.
 impl tidb_exprctx::Columns for EvalContext {
-    fn get(&self, _path: &[String]) -> Option<Datum> {
+    fn get(&self, _path: &[tidb_exprctx::Name]) -> Option<Datum> {
         None
     }
 

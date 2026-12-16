@@ -1701,6 +1701,94 @@ fn client_found_rows_reports_matched_updates_over_the_mysql_wire() {
     assert_eq!(worker.join().unwrap().exit, ConnectionExit::Quit);
 }
 
+/// Sends COM_STMT_EXECUTE and returns the raw column definitions of its
+/// result, draining the rows.
+fn execute_statement_definitions(
+    client: &mut TcpStream,
+    reader: &mut PacketReader<TcpStream>,
+    statement_id: u32,
+    parameter: i64,
+) -> Vec<Vec<u8>> {
+    let mut command = vec![COM_STMT_EXECUTE];
+    command.extend_from_slice(&statement_id.to_le_bytes());
+    command.push(0);
+    command.extend_from_slice(&1u32.to_le_bytes());
+    command.push(0); // null bitmap
+    command.push(1); // types follow
+    command.extend_from_slice(&[8, 0]); // MYSQL_TYPE_LONGLONG, signed
+    command.extend_from_slice(&parameter.to_le_bytes());
+    write_packet(client, 0, &command);
+    reader.set_sequence(1);
+    let first = reader.read_packet().unwrap();
+    assert_ne!(first[0], 0xff, "execute errored: {first:?}");
+    let definitions = (0..usize::from(first[0]))
+        .map(|_| reader.read_packet().unwrap())
+        .collect();
+    loop {
+        let packet = reader.read_packet().unwrap();
+        if packet[0] == 0xfe && packet.len() < 9 + 4 {
+            break;
+        }
+    }
+    definitions
+}
+
+/// Go `tidbResultSet.Columns`: a cached prepared plan's column definitions
+/// are kept by its first execution and reused, and a schema change (a new
+/// plan) describes the new column.
+#[test]
+fn a_cached_prepared_select_keeps_its_column_definitions_until_the_schema_changes() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let tracker = Arc::new(ConnectionTracker::default());
+    let worker_tracker = Arc::clone(&tracker);
+    let worker = std::thread::spawn(move || {
+        let (stream, peer_addr) = listener.accept().unwrap();
+        let store = users();
+        serve_mysql_connection(
+            stream,
+            peer_addr,
+            ConnectionCancellation::default(),
+            node_over(&store).factory().as_ref(),
+            &store,
+            &worker_tracker,
+            DEFAULT_MAX_ALLOWED_PACKET,
+        )
+        .unwrap()
+    });
+
+    let mut client = TcpStream::connect(address).unwrap();
+    let read_side = client.try_clone().unwrap();
+    let mut reader = PacketReader::new(read_side);
+    authenticate(&mut client, &mut reader);
+    run_write(&mut client, &mut reader, "CREATE TABLE colinfo_t (id BIGINT PRIMARY KEY, c VARCHAR(10))");
+    run_write(&mut client, &mut reader, "INSERT INTO colinfo_t VALUES (1, 'a')");
+    let (statement_id, _, _) =
+        prepare_statement(&mut client, &mut reader, "SELECT c FROM colinfo_t WHERE id = ?");
+    let first = execute_statement_definitions(&mut client, &mut reader, statement_id, 1);
+    let second = execute_statement_definitions(&mut client, &mut reader, statement_id, 1);
+    assert_eq!(first, second);
+    run_write(&mut client, &mut reader, "ALTER TABLE colinfo_t MODIFY c VARCHAR(40)");
+    let altered = execute_statement_definitions(&mut client, &mut reader, statement_id, 1);
+    assert_eq!(altered.len(), 1);
+    // The new plan's next execution reads what its first one kept.
+    let reused = execute_statement_definitions(&mut client, &mut reader, statement_id, 1);
+    assert_eq!(reused, altered);
+    // The fixed block after the six strings: 0x0c, charset(2), length(4).
+    let length = |definition: &[u8]| {
+        let mut remaining = definition;
+        for _ in 0..6 {
+            read_length_encoded_string(&mut remaining);
+        }
+        u32::from_le_bytes(remaining[3..7].try_into().unwrap())
+    };
+    assert_eq!(length(&altered[0]), length(&first[0]) * 4, "{first:?} -> {altered:?}");
+
+    write_packet(&mut client, 0, &[0x01]);
+    drop(client);
+    assert_eq!(worker.join().unwrap().exit, ConnectionExit::Quit);
+}
+
 /// Source: `pkg/planner/core/tests/rewriter.TestVariableRewritter`.
 ///
 /// Go's expression rewriter rejects an explicitly invalid system-variable

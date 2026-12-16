@@ -154,7 +154,7 @@ fn resolve_where(ctx: &RuleContext<'_>, root: &mut LogicalPlan, path: &[usize]) 
             query_type: Some(tipb::FtsQueryType::NoScore as i32),
             index_id: Some(index_id),
             columns: vec![tidb_util::misc::column_to_proto(&fts_info.column.to_info(), false, false)],
-            column_names: vec![fts_info.column.orig_name.clone()],
+            column_names: vec![fts_info.column.orig_name.to_string()],
             query_text: Some(fts_info.query),
             query_tokenizer,
             top_k: Some(MAX_FTS_TOP_K),
@@ -170,7 +170,7 @@ fn resolve_where(ctx: &RuleContext<'_>, root: &mut LogicalPlan, path: &[usize]) 
     }));
     let mut score = Column::new(ctx.column_allocator.alloc(), fts_score_type());
     score.id = VIRTUAL_COL_FTS_SCORE_ID;
-    score.orig_name = "_FTS_SCORE".to_owned();
+    score.orig_name = tidb_ast::Name::new_static("_FTS_SCORE");
     let mut schema = ds.base.base.schema().cloned().unwrap_or_default();
     schema.columns.push(score);
     ds.base.base.set_schema(Some(schema));

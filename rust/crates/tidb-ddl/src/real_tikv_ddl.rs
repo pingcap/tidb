@@ -46,7 +46,7 @@ use tidb_ddl_build::plan_error::DdlPlanError;
 use tidb_store_driver_txn::cluster_table_storage::{LockKeysOutcome, SessionTransaction};
 use tidb_ddl_jobsubmit::finish_insert_attempt;
 use tidb_store_driver_error::pessimistic_lock_error::LockSqlError;
-use tidb_infoschema_issyncer::real_tikv_catalog::{SnapshotMetaSnapshot, TransactionMetaSnapshot};
+use tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot;
 
 pub(crate) mod add_index_reorg;
 pub use add_index_reorg::TEST_REORG_GOROUTINE_RUNNING;
@@ -901,6 +901,7 @@ pub fn run_persisted_ddl_job<S: StoreClient>(
     // keyspace's managers (design §6.2).
     let _info_syncer = sess_pool.info_syncer().map(tidb_domain_infosync::info_syncer::enter);
     let worker = crate::cluster_ddl::DdlStepWorker {
+        keyspace: opener.store().store().keyspace(),
         sess_pool,
         step_buffer: MutationBuffer::new(),
         step_start: Default::default(),
@@ -1601,7 +1602,7 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
         // kv.InternalTxnDDL)` (`ddl.Start`).
         .with_request_source(tidb_kv::RequestSource {
             internal: true,
-            source_type: tidb_kv::INTERNAL_TXN_DDL.to_owned(),
+            source_type: std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_TXN_DDL),
             explicit_source_type: String::new(),
         }),
     )?;
@@ -1696,7 +1697,7 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
     };
     let persisted_job_terminal = step.terminal;
     let run_error = step.run_error.map(|error| (error, step.error_count));
-    let mut job = step.job;
+    let job = step.job;
     let write = step.write;
     let codec = tidb_domain_infosync::info_syncer::store_codec(sess_pool.keyspace_id());
     // The step's PD writes, journaled before they are made, whose records
@@ -1770,6 +1771,7 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
     if let Some(mdl_info) = &write.mdl_info_update {
         let registered = mdl_info.register(
             &crate::job_txn::StepSession {
+                keyspace: opener.store().store().keyspace(),
                 pool: Arc::clone(&sess_pool), buffer: buffer.clone(),
                 sql: Arc::clone(&step_sql), start_mode: backfiller.start_mode(),
                 step_ctx: Default::default(), schema_ver: Arc::clone(&schema_ver), seq_allocator: Arc::clone(&seq_allocator),

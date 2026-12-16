@@ -3040,7 +3040,8 @@ fn table_affinity_and_its_groups_as_go_does() {
          WHERE table_schema = 'test' AND table_name = 't1'",
     ))[0][0]
         .clone();
-    let group = format!("_tidb_t_{table_id}");
+    let codec = stack.opener.store().store().keyspace();
+    let group = tidb_ddl::ddl_affinity::get_table_affinity_group_id(&codec, table_id.parse().unwrap());
     let held = |group: &str| {
         tidb_domain_affinity::get_groups(&[group.to_owned()])
             .unwrap()
@@ -3058,13 +3059,13 @@ fn table_affinity_and_its_groups_as_go_does() {
         &mut session,
         "CREATE TABLE test.t2 (a INT) AFFINITY = 'table'",
     );
-    let t2_group = format!(
-        "_tidb_t_{}",
+    let t2_group = tidb_ddl::ddl_affinity::get_table_affinity_group_id(
+        &codec,
         displayed(rows(
             &mut session,
             "SELECT tidb_table_id FROM information_schema.tables \
              WHERE table_schema = 'test' AND table_name = 't2'",
-        ))[0][0]
+        ))[0][0].parse().unwrap(),
     );
     assert!(held(&t2_group));
     rows(&mut session, "DROP TABLE test.t2");

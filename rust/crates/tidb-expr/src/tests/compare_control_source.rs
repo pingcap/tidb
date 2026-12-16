@@ -40,7 +40,7 @@ pub(crate) struct Ctx {
 }
 
 impl Columns for Ctx {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
 
@@ -60,7 +60,7 @@ impl Columns for Ctx {
 pub(crate) struct IntColA(pub(crate) bool);
 
 impl ColumnResolver for IntColA {
-    fn resolve(&self, path: &[String]) -> Option<(usize, FieldType, i64)> {
+    fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
         if path.last()? != "a" {
             return None;
         }
@@ -85,7 +85,7 @@ impl ColumnResolver for IntColA {
 struct DecColD;
 
 impl ColumnResolver for DecColD {
-    fn resolve(&self, path: &[String]) -> Option<(usize, FieldType, i64)> {
+    fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
         if path.last()? != "d" {
             return None;
         }
@@ -105,7 +105,7 @@ impl ColumnResolver for DecColD {
 struct TypedColB(FieldTypeCode);
 
 impl ColumnResolver for TypedColB {
-    fn resolve(&self, path: &[String]) -> Option<(usize, FieldType, i64)> {
+    fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
         if path.last()? != "b" {
             return None;
         }
@@ -730,7 +730,7 @@ fn test_refine_args_with_cast_enum() {
 
     struct EnumColA;
     impl ColumnResolver for EnumColA {
-        fn resolve(&self, path: &[String]) -> Option<(usize, FieldType, i64)> {
+        fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
             if path.last()? != "e" {
                 return None;
             }

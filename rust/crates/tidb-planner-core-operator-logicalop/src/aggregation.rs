@@ -493,7 +493,7 @@ impl LogicalAggregation {
     /// (`logical_aggregation.go:194`): a PARTIAL-mode aggregate with functions
     /// contributes nothing, otherwise the schema producer's key propagation
     /// runs and then [`Self::build_self_key_info`].
-    pub fn build_key_info(&mut self, self_schema: &mut Schema, child_schema: &[Schema]) {
+    pub fn build_key_info(&mut self, self_schema: &mut Schema, child_schema: &[std::sync::Arc<Schema>]) {
         if !self.agg_funcs.is_empty() && self.is_partial_mode_agg() {
             return;
         }

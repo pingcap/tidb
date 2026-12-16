@@ -120,10 +120,9 @@ impl ReorgContext {
             return None;
         }
         let digest = self.cache_digest.as_ref()?.as_bytes().to_vec();
-        Some(std::sync::Arc::new(move || {
-            let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(keyspace.name_bytes());
-            tagger.set_sql_digest(&digest);
-            tagger
+        Some(std::sync::Arc::new(tidb_kv::KeyspaceSqlDigestTagger {
+            keyspace,
+            sql_digest: digest,
         }))
     }
 }
@@ -182,7 +181,7 @@ pub(crate) fn set_ddl_source_for_diagnosis(job: JobKey, job_type: ActionType) ->
 pub(crate) fn internal_ddl_source() -> tidb_kv::RequestSource {
     tidb_kv::RequestSource {
         internal: true,
-        source_type: tidb_kv::INTERNAL_TXN_DDL.to_owned(),
+        source_type: std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_TXN_DDL),
         explicit_source_type: String::new(),
     }
 }
@@ -199,7 +198,8 @@ pub(crate) fn backfill_request_source(job: JobKey) -> tidb_kv::RequestSource {
             .unwrap_or_else(PoisonError::into_inner)
             .get(&job)
             .map(|ctx| ctx.tp.clone())
-            .unwrap_or_default(),
+            .unwrap_or_default()
+            .into(),
         explicit_source_type: tikv_client::util::EXPLICIT_TYPE_DDL.to_owned(),
     }
 }
@@ -292,7 +292,7 @@ mod tests {
             backfill_request_source(key(9_100)),
             tidb_kv::RequestSource {
                 internal: true,
-                source_type: "ddl_add_index".to_owned(),
+                source_type: std::borrow::Cow::Borrowed("ddl_add_index"),
                 explicit_source_type: "ddl".to_owned(),
             }
         );

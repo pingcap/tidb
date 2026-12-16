@@ -371,7 +371,7 @@ mod tests {
     /// `AdminStmtType` even though Rust removes that invalid duplicated state.
     #[test]
     fn admin_command_is_total_and_preserves_index_range_identity() {
-        let table = vec!["t".to_string()];
+        let table = crate::name_path(["t"]);
         let index = "i".to_string();
         let plain = AdminStmt::AdminCheck(Box::new(AdminCheckStmt::Index {
             table: table.clone(),

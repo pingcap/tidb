@@ -20,7 +20,6 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use tidb_goruntime::sync::Mutex;
 
 use tidb_chunk::{chunk::Chunk, row::Row};
 use tidb_datatype::FieldType;
@@ -67,7 +66,10 @@ pub fn new_lock_ctx(
     if let Some(tagger) = kv.pessimistic_lock_resource_group_tagger.clone() {
         lock_ctx.resource_group_tagger = Some(Arc::new(
             move |request: &tikv_client::proto::kvrpcpb::PessimisticLockRequest| {
-                request.mutations.first().map_or_else(Vec::new, |mutation| tagger(&mutation.key))
+                request
+                    .mutations
+                    .first()
+                    .map_or_else(Vec::new, |mutation| tagger.pessimistic_lock_tag(&mutation.key))
             },
         ));
     }

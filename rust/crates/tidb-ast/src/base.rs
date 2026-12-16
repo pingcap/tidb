@@ -39,7 +39,7 @@ pub struct NodeText {
     utf8_text: OnceLock<Vec<u8>>,
     encoding: Option<Encoding>,
     no_backslash_escapes: bool,
-    original: Vec<u8>,
+    original: SourceBytes,
     offset: usize,
 }
 
@@ -49,64 +49,82 @@ pub struct NodeText {
 /// Statement families were already boxed to keep the root enum small. Keeping
 /// metadata at that existing ownership boundary preserves stable movement and
 /// pattern matching without a side table or a second wrapper around `Stmt`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct NodeBox<T> {
-    value: Box<T>,
+    // The source metadata shares the payload's allocation, so a `NodeBox` is
+    // one pointer wide wherever it is embedded (`Stmt`, subquery `Expr`s).
+    inner: Box<NodeInner<T>>,
+}
+
+#[derive(Clone)]
+struct NodeInner<T> {
+    value: T,
     text: NodeText,
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for NodeBox<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeBox")
+            .field("value", &self.inner.value)
+            .field("text", &self.inner.text)
+            .finish()
+    }
 }
 
 impl<T> NodeBox<T> {
     /// Boxes `value` with empty source metadata.
     pub fn new(value: T) -> Self {
         Self {
-            value: Box::new(value),
-            text: NodeText::default(),
+            inner: Box::new(NodeInner {
+                value,
+                text: NodeText::default(),
+            }),
         }
     }
 
     /// Returns the payload's source metadata.
-    pub const fn node_text(&self) -> &NodeText {
-        &self.text
+    pub fn node_text(&self) -> &NodeText {
+        &self.inner.text
     }
 
     /// Returns mutable payload source metadata.
     pub fn node_text_mut(&mut self) -> &mut NodeText {
-        &mut self.text
+        &mut self.inner.text
     }
 
     /// Replaces the node's exact source bytes.
-    pub fn set_text(&mut self, encoding: Option<Encoding>, text: impl Into<Vec<u8>>) {
-        self.text.set_text(encoding, text);
+    pub fn set_text(&mut self, encoding: Option<Encoding>, text: impl IntoSourceBytes) {
+        self.inner.text.set_text(encoding, text);
     }
 
     /// Marks whether `NO_BACKSLASH_ESCAPES` was active for this node.
     pub fn set_no_backslash_escapes(&mut self, value: bool) {
-        self.text.set_no_backslash_escapes(value);
+        self.inner.text.set_no_backslash_escapes(value);
     }
 
     /// Returns the node text decoded to UTF-8.
     pub fn text(&self) -> &[u8] {
-        self.text.text()
+        self.inner.text.text()
     }
 
     /// Returns the node's exact original source bytes.
     pub fn original_text(&self) -> &[u8] {
-        self.text.original_text()
+        self.inner.text.original_text()
     }
 
     /// Sets the byte offset in the original SQL input.
     pub fn set_origin_text_position(&mut self, offset: usize) {
-        self.text.set_origin_text_position(offset);
+        self.inner.text.set_origin_text_position(offset);
     }
 
     /// Returns the byte offset in the original SQL input.
-    pub const fn origin_text_position(&self) -> usize {
-        self.text.origin_text_position()
+    pub fn origin_text_position(&self) -> usize {
+        self.inner.text.origin_text_position()
     }
 
     /// Consumes the wrapper and returns its payload.
     pub fn into_inner(self) -> T {
-        *self.value
+        self.inner.value
     }
 }
 
@@ -115,7 +133,7 @@ impl<T> NodeBox<T> {
 // which clears origin positions before comparing trees.
 impl<T: PartialEq> PartialEq for NodeBox<T> {
     fn eq(&self, other: &Self) -> bool {
-        self.value == other.value
+        self.inner.value == other.inner.value
     }
 }
 
@@ -123,19 +141,19 @@ impl<T: Eq> Eq for NodeBox<T> {}
 
 impl<T: crate::Visitable> crate::Visitable for NodeBox<T> {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        self.value.accept(visitor)
+        self.inner.value.accept(visitor)
     }
 }
 
 impl<T> AsRef<T> for NodeBox<T> {
     fn as_ref(&self) -> &T {
-        &self.value
+        &self.inner.value
     }
 }
 
 impl<T> AsMut<T> for NodeBox<T> {
     fn as_mut(&mut self) -> &mut T {
-        &mut self.value
+        &mut self.inner.value
     }
 }
 
@@ -143,13 +161,13 @@ impl<T> Deref for NodeBox<T> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
-        &self.value
+        &self.inner.value
     }
 }
 
 impl<T> DerefMut for NodeBox<T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.value
+        &mut self.inner.value
     }
 }
 
@@ -164,11 +182,61 @@ impl PartialEq for NodeText {
 
 impl Eq for NodeText {}
 
+/// A node's source bytes: up to 16 bytes inline (a short select field, a
+/// literal), so most need no allocation; the same size as a `Vec<u8>`.
+type SourceBytes = smallvec::SmallVec<[u8; 16]>;
+
+/// Source bytes a [`NodeText`] can take without a copy it does not need: an
+/// owned `Vec` moves in, a borrowed slice is copied only once.
+pub trait IntoSourceBytes {
+    /// The bytes as the node stores them.
+    fn into_source_bytes(self) -> SourceBytes;
+}
+
+impl IntoSourceBytes for Vec<u8> {
+    fn into_source_bytes(self) -> SourceBytes {
+        SourceBytes::from_vec(self)
+    }
+}
+
+impl IntoSourceBytes for &[u8] {
+    fn into_source_bytes(self) -> SourceBytes {
+        SourceBytes::from_slice(self)
+    }
+}
+
+impl<const N: usize> IntoSourceBytes for &[u8; N] {
+    fn into_source_bytes(self) -> SourceBytes {
+        SourceBytes::from_slice(self)
+    }
+}
+
+impl IntoSourceBytes for &str {
+    fn into_source_bytes(self) -> SourceBytes {
+        SourceBytes::from_slice(self.as_bytes())
+    }
+}
+
+impl IntoSourceBytes for String {
+    fn into_source_bytes(self) -> SourceBytes {
+        SourceBytes::from_vec(self.into_bytes())
+    }
+}
+
+impl IntoSourceBytes for std::borrow::Cow<'_, [u8]> {
+    fn into_source_bytes(self) -> SourceBytes {
+        match self {
+            std::borrow::Cow::Borrowed(bytes) => SourceBytes::from_slice(bytes),
+            std::borrow::Cow::Owned(bytes) => SourceBytes::from_vec(bytes),
+        }
+    }
+}
+
 impl NodeText {
     /// Replaces the source text and invalidates the decoded cache.
-    pub fn set_text(&mut self, encoding: Option<Encoding>, text: impl Into<Vec<u8>>) {
+    pub fn set_text(&mut self, encoding: Option<Encoding>, text: impl IntoSourceBytes) {
         self.encoding = encoding;
-        self.original = text.into();
+        self.original = text.into_source_bytes();
         self.utf8_text.take();
     }
 
@@ -182,12 +250,13 @@ impl NodeText {
 
     /// Returns UTF-8 SQL text, preserving binary literals as hexadecimal.
     pub fn text(&self) -> &[u8] {
-        self.utf8_text.get_or_init(|| match self.encoding {
-            None => self.original.clone(),
-            Some(encoding) => {
+        match self.encoding {
+            // No encoding to convert from: the source bytes are the text.
+            None => &self.original,
+            Some(encoding) => self.utf8_text.get_or_init(|| {
                 convert_binary_string_literals(&self.original, encoding, self.no_backslash_escapes)
-            }
-        })
+            }),
+        }
     }
 
     /// Returns the exact source bytes supplied by the parser.

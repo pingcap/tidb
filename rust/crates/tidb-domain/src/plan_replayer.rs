@@ -2466,8 +2466,8 @@ impl TableNameExtractor<'_> {
 /// Go `t.Schema`/`t.Name` with the empty-schema default to the current db.
 fn resolve_schema_table(t: &TableRef, cur_db: &str) -> (String, String) {
     match t.name.as_slice() {
-        [db, table] => (db.clone(), table.clone()),
-        [table] => (cur_db.to_owned(), table.clone()),
+        [db, table] => (db.to_string(), table.to_string()),
+        [table] => (cur_db.to_owned(), table.to_string()),
         _ => (String::new(), String::new()),
     }
 }

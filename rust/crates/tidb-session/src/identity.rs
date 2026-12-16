@@ -47,34 +47,6 @@ impl Session {
         self.privilege_extras.set_auth_plugin(auth_plugin);
     }
 
-    /// Checks one already-resolved table name without rebuilding an AST path.
-    pub(crate) fn require_named_table_privilege(
-        &self,
-        database: &str,
-        table: &str,
-        privilege: tidb_mysql::PrivilegeType,
-    ) -> Result<(), DriverError> {
-        let granted =
-            match tidb_privilege::verification::mem_db_verdict_mask(database, privilege.bit()) {
-                Some(verdict) => verdict,
-                None => self.has_scoped_privilege(database, table, privilege),
-            };
-        if granted {
-            return Ok(());
-        }
-        let Some((_, user, host)) = self.privilege_context() else {
-            return Ok(());
-        };
-        Err(DriverError::from(
-            tidb_plannererrors::ERR_TABLEACCESS_DENIED.gen_with_stack_by_args(&[
-                privilege.print_name().into(),
-                user.to_owned().into(),
-                host.to_owned().into(),
-                (go_to_lower(table)).into(),
-            ]),
-        ))
-    }
-
     /// Go `buildShow` (`planbuilder.go:3632`) for SHOW STATS_META,
     /// STATS_HISTOGRAMS, STATS_BUCKETS and STATS_LOCKED: SELECT on the
     /// `mysql` table the parser names, refused as the `SHOW` command.
@@ -273,23 +245,6 @@ impl Session {
         }))
     }
 
-    /// An owned [`Self::has_dynamic_privilege`] for the checks Go makes while
-    /// building and evaluating an extension function. `None` is an
-    /// unrestricted session.
-    #[must_use]
-    pub(crate) fn dynamic_privilege_check(&self) -> Option<tidb_sessionctx::DynamicPrivilegeCheck> {
-        self.privilege_context()?;
-        self.statement_account().as_ref().map(dynamic_privilege_check_over)
-    }
-
-    /// Go `privilege.Manager.RequestVerification(activeRoles, ...)` for the
-    /// planner: whether this session's account, with its active roles, holds
-    /// a privilege. `None` is a session that enforces no privileges.
-    pub(crate) fn session_privilege_check(&self) -> Option<tidb_sessionctx::SessionPrivilegeCheck> {
-        self.privilege_context()?;
-        self.statement_account().as_ref().map(session_privilege_check_over)
-    }
-
     /// [`Self::has_scoped_privilege`] at table scope, the name the executor
     /// arms that predate the general form call it by.
     #[must_use]
@@ -350,8 +305,8 @@ impl Session {
         tidb_executor::account_state::AccountState {
             privileges: self.privileges.clone(),
             privilege_bypassed: self.privilege_bypassed,
-            login_user: self.vars.login_user.clone(),
-            current_user: self.vars.current_user.clone(),
+            login_user: self.vars.login_user.as_deref().map(str::to_owned),
+            current_user: self.vars.current_user.as_deref().map(str::to_owned),
             active_roles: self.vars.active_roles.to_vec(),
             restricted_sql: self.restricted_sql_executor(),
         }
@@ -932,17 +887,6 @@ impl Session {
         self.with_txn_catalog(overlay)?
     }
 
-    /// Go `privilege.Manager.RequestVerificationWithUser` for the planner's
-    /// view expansion: whether an account -- matched against the stored ones by
-    /// host pattern, with its default roles -- holds a privilege. `None` is a
-    /// session that enforces no privileges (Go's nil manager).
-    pub(crate) fn request_verification_with_user(
-        &self,
-    ) -> Option<tidb_sessionctx::ViewDefinerPrivilegeCheck> {
-        self.privilege_context()?;
-        self.statement_account().as_ref().map(view_definer_privilege_check_over)
-    }
-
     /// Go `Preprocess`'s walk alone, for a caller that records nothing on
     /// the statement (an internal refresh's own session).
     pub(crate) fn ddl_preprocess(
@@ -1304,8 +1248,8 @@ impl Session {
     /// front end that has no user leaves it unset and the builtins answer
     /// NULL, which is what Go does for a session without one.
     pub fn set_user(&mut self, current_user: String, login_user: String) {
-        self.vars.current_user = Some(current_user);
-        self.vars.login_user = Some(login_user);
+        self.vars.current_user = Some(current_user.into());
+        self.vars.login_user = Some(login_user.into());
     }
 
     /// Grants or revokes this session's `PROCESS` privilege.
@@ -1496,22 +1440,6 @@ impl Session {
     #[must_use]
     pub(crate) const fn privilege_checks_bypassed(&self) -> bool {
         self.privilege_bypassed
-    }
-
-    /// Points this session at a different account table for one statement,
-    /// answering the one it was using.
-    ///
-    /// Unlike [`Self::attach_privileges`] this touches nothing else: the
-    /// session's active roles are its own state, and a front end that runs an
-    /// account statement against a scratch copy of the table -- which is how
-    /// a node whose registry is a read of somebody else's `mysql.*` validates
-    /// the statement before persisting it -- must be able to put the live
-    /// table back without a `SET ROLE` silently reverting to the defaults.
-    pub fn swap_privileges(
-        &mut self,
-        registry: tidb_privilege::PrivilegeRegistry,
-    ) -> Option<tidb_privilege::PrivilegeRegistry> {
-        self.privileges.replace(registry)
     }
 
     /// Joins this session to the server's shared GLOBAL-scope sysvar table
@@ -1862,13 +1790,13 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
         self.vars.sql_mode().has_strict_mode()
     }
 
-    fn is_local_temporary_table(&self, path: &[String]) -> bool {
+    fn is_local_temporary_table(&self, path: &[tidb_ast::Name]) -> bool {
         self.is_local_temporary_table_path(path)
     }
 
     fn is_not_global_temporary_table(
         &self,
-        path: &[String],
+        path: &[tidb_ast::Name],
     ) -> Result<bool, tidb_planner_core_base::PlanError> {
         let (db, name) = match path {
             [name] => (self.vars.current_db.as_str(), name.as_str()),
@@ -1906,7 +1834,7 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
         self.in_prepare || self.binary_prepared_execution
     }
 
-    fn table_by_name(&self, path: &[String], verb: &'static str) -> Result<(), tidb_planner_core_base::PlanError> {
+    fn table_by_name(&self, path: &[tidb_ast::Name], verb: &'static str) -> Result<(), tidb_planner_core_base::PlanError> {
         use tidb_planner_core_base::PlanError;
         let (database, name) = tidb_infoschema::split_table_path_pub(path, &self.vars.current_db)
             .map_err(|_| PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])))?;
@@ -1940,7 +1868,7 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
 
     fn like_source_info(
         &self,
-        path: &[String],
+        path: &[tidb_ast::Name],
     ) -> Result<Option<tidb_model::GoShared<tidb_model::TableInfo>>, tidb_planner_core_base::PlanError> {
         use tidb_planner_core_base::PlanError;
         let (database, name) = tidb_infoschema::split_table_path_pub(path, &self.vars.current_db)
@@ -1976,7 +1904,7 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
         Session::can_write_read_only_schema(self, db_lower)
     }
 
-    fn resolved_table(&self, path: &[String]) -> Option<(String, tidb_model::GoShared<tidb_model::TableInfo>)> {
+    fn resolved_table(&self, path: &[tidb_ast::Name]) -> Option<(String, tidb_model::GoShared<tidb_model::TableInfo>)> {
         let (database, name) = tidb_infoschema::split_table_path_pub(path, &self.vars.current_db).ok()?;
         let shared = self.lock_catalog().ok()?;
         let catalog = self.txn_ctx_stale_catalog().unwrap_or(&*shared);

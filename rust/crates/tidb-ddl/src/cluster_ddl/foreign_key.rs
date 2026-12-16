@@ -64,7 +64,7 @@ pub(super) fn build_add_foreign_key_jobs<S: MetaSnapshot>(
             kind: tidb_ast::IndexKind::Ordinary,
             if_not_exists: false,
             name: created.fk.name.original().to_owned(),
-            table: vec![schema.to_owned(), table.to_owned()],
+            table: tidb_ast::name_path([schema, table]),
             parts: created
                 .fk
                 .cols

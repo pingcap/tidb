@@ -87,16 +87,6 @@ pub mod scan_receipt {
         *SHAPE.lock().unwrap_or_else(|poison| poison.into_inner()) = String::new();
     }
 
-    /// Records the executor list the last opened DAG carried.
-    pub fn record_shape(shape: String) {
-        *SHAPE.lock().unwrap_or_else(|poison| poison.into_inner()) = shape;
-    }
-
-    /// Adds the rows one wire chunk carried.
-    pub fn add_wire_rows(rows: u64) {
-        WIRE_ROWS.fetch_add(rows, Ordering::SeqCst);
-    }
-
     /// The (wire rows, DAG shape) observed since the last reset.
     #[must_use]
     pub fn snapshot() -> (u64, String) {
@@ -551,7 +541,7 @@ fn open_scan(
     // Go `SetFromSessionVars`: `SetResourceGroupTagger(sv.StmtCtx.
     // GetResourceGroupTagger())`.
     if let Some(tagger) = &plan.kv_context.resource_group_tagger {
-        builder.set_resource_group_tagger(tagger());
+        builder.set_resource_group_tagger(tagger.tag_builder());
     }
     builder.set_closest_replica_read_adjuster(closest_read_adjuster(
         plan.replica_read,

@@ -264,10 +264,6 @@ impl ExactIntTable {
         Self::place(&mut self.slots, self.mask, hash, index);
     }
 
-    fn bytes(&self) -> usize {
-        self.slots.capacity() * std::mem::size_of::<u64>()
-            + self.keys.capacity() * std::mem::size_of::<ExactKey>()
-    }
 }
 
 /// Go v1 `entry`: one build-row pointer and the next entry under the same

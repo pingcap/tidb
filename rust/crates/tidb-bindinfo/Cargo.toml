@@ -12,7 +12,6 @@ tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }
 tikv-client.workspace = true
-tidb-plannererrors = { path = "../tidb-plannererrors" }
 tidb-terror = { path = "../tidb-terror" }
 tidb-store-driver-error = { path = "../tidb-store-driver-error" }
 tidb-timeutil = { path = "../tidb-timeutil" }
@@ -20,14 +19,12 @@ tidb-variable = { path = "../tidb-variable" }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-worker-stack = { path = "../tidb-worker-stack" }
 rand = "0.10"
-tidb-ddl = { path = "../tidb-ddl" }
 tidb-infoschema = { path = "../tidb-infoschema" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
 tidb-infoschema-issyncer = { path = "../tidb-infoschema-issyncer" }
 tidb-kv = { path = "../tidb-kv" }
 tidb-store-driver-txn = { path = "../tidb-store-driver-txn" }
 tidb-owner = { path = "../tidb-owner" }
-tidb-syssession = { path = "../tidb-syssession" }
 tidb-lexer = { path = "../tidb-lexer" }
 tidb-metrics = { path = "../tidb-metrics" }
 tidb-ast = { path = "../tidb-ast" }
@@ -35,7 +32,6 @@ tidb-datatype = { path = "../tidb-datatype" }
 tidb-driver-error = { path = "../tidb-driver-error" }
 tidb-hack = { path = "../tidb-hack" }
 tidb-hint = { path = "../tidb-hint" }
-tidb-mysql = { path = "../tidb-mysql" }
 tidb-parser = { path = "../tidb-parser" }
 tidb-ristretto = { path = "../tidb-ristretto" }
 tidb-vardef = { path = "../tidb-vardef" }
@@ -75,6 +71,7 @@ tidb-mathutil = { path = "../tidb-mathutil", features = ["intest"] }
 tidb-memory = { path = "../tidb-memory", features = ["failpoints", "intest", "jemalloc"] }
 tidb-memoryusagealarm = { path = "../tidb-memoryusagealarm", features = ["failpoints", "intest", "jemalloc", "testexport"] }
 tidb-plancodec = { path = "../tidb-plancodec", features = ["failpoints", "intest", "jemalloc"] }
+tidb-planner = { path = "../tidb-planner", features = ["test-util"] }
 tidb-planner-core-operator-physicalop = { path = "../tidb-planner-core-operator-physicalop", features = ["test-util"] }
 tidb-printer = { path = "../tidb-printer", features = ["intest"] }
 tidb-redact = { path = "../tidb-redact", features = ["intest"] }

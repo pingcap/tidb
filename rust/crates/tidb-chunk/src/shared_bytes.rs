@@ -560,7 +560,11 @@ impl SharedBytes {
                 }
                 Backing::Owned(_) | Backing::Retained { .. } | Backing::Shared(_) => {}
             }
-            if len < STRING_COPY_CAPACITY {
+            // A copied cell is a shared string, as Go's datum shares its
+            // bytes: copies of the datum (a write's old and new rows) share
+            // it instead of copying it again. A datum read into again keeps
+            // overwriting its own buffer (Go `DatumWithBuffer`).
+            if !datum.reuses_string_buffer(len) {
                 let bytes = copy_string(&self.read()[range]);
                 *datum = Datum::String(StringDatum::from_go_string(bytes, collation));
                 return;

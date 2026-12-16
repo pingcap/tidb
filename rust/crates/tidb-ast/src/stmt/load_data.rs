@@ -181,7 +181,7 @@ pub struct LoadDataStmt {
     /// Duplicate-key action, including LOCAL's parser default.
     pub on_duplicate: LoadDataOnDuplicate,
     /// Target table name path.
-    pub table: Vec<String>,
+    pub table: crate::NamePath,
     /// Optional canonical charset name.
     pub charset: Option<String>,
     /// Optional field delimiters.

@@ -39,6 +39,7 @@ use tidb_server::resultset::ResultSetOptions;
 use tidb_server_internal_column::BINARY_DEFAULT_COLLATION_ID;
 use tidb_server_internal_column::TYPE_JSON;
 use tidb_format_textrow::TYPE_LONGLONG;
+use tidb_format_textrow::TYPE_NULL;
 use tidb_format_textrow::result_encoder::ResultEncoder;
 
 /// pkg/server/internal/parse/parse.go:35-48 `StmtFetchCmd`.
@@ -702,15 +703,20 @@ fn reused_binary_row_buffer_matches_borrowed_encoding_and_retains_errors() {
 }
 
 #[test]
-fn the_stream_rejects_an_unsupported_result_column_type() {
+fn the_stream_rejects_an_unsupported_result_column_value() {
     let mut column = varstring_column("c");
     // TypeGeometry: Go's DumpBinaryRow has no arm for it and falls into
-    // `default: return nil, ErrInvalidType`.
+    // `default: return nil, ErrInvalidType` for the first non-NULL value.
     column.type_code = 0xff;
+    let mut chunk = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(
+        &[tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::VarString)],
+        1,
+    );
+    chunk.append_string(0, "x");
+    let mut stream = BinaryResultSetStream::new(vec![column], ResultSetOptions::default()).unwrap();
+    stream.metadata_packets().unwrap();
     assert_eq!(
-        BinaryResultSetStream::new(vec![column], ResultSetOptions::default())
-            .map(|_| ())
-            .unwrap_err(),
+        stream.row_packet_chunk_into(chunk.get_row(0), &mut Vec::new()).unwrap_err(),
         PreparedStatementError::UnsupportedBinaryResultColumn {
             column: 0,
             type_code: 0xff,
@@ -778,15 +784,29 @@ fn the_stream_admits_every_type_go_dump_binary_row_has_an_arm_for() {
             "type {tp} is a DumpBinaryRow arm and must be admitted"
         );
     }
-    // Go's `default:` arm returns ErrInvalidType. Null(6), Geometry(255) and
-    // NewDate(14) have no arm, so the stream refuses them up front.
+    // Go's `default:` arm returns ErrInvalidType for a non-NULL value only:
+    // a NULL is written by the NULL bitmap before the switch. Null(6),
+    // Geometry(255) and NewDate(14) have no arm.
     for tp in [6u8, 255, 14] {
         let mut c = longlong_column("n");
         c.type_code = tp;
+        let mut stream = BinaryResultSetStream::new(vec![c], ResultSetOptions::default())
+            .expect("a column type is checked by the values, not up front");
+        stream.metadata_packets().unwrap();
+        assert!(stream.row_packet(&[BinaryResultCell::Null]).is_ok(), "type {tp}: NULL");
         assert!(
-            BinaryResultSetStream::new(vec![c], ResultSetOptions::default()).is_err(),
-            "type {tp} has no DumpBinaryRow arm and must be refused"
+            stream.row_packet(&[BinaryResultCell::String(b"x".to_vec())]).is_err(),
+            "type {tp}: a non-NULL value has no DumpBinaryRow arm"
         );
+        // The chunk path: a NULL row encodes, a value row is refused rather
+        // than dumped as a string.
+        let mut chunk = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(&[tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::VarString)], 2);
+        chunk.append_null(0);
+        chunk.append_string(0, "x");
+        let mut encoded = Vec::new();
+        stream.row_packet_chunk_into(chunk.get_row(0), &mut encoded).unwrap();
+        assert_eq!(encoded, encode_binary_result_row(&[BinaryResultCell::Null]));
+        assert!(stream.row_packet_chunk_into(chunk.get_row(1), &mut encoded).is_err(), "type {tp}");
     }
 }
 
@@ -1305,4 +1325,38 @@ fn a_bound_parameter_consumes_no_bytes_from_the_execute_value_section() {
         decoded.values[0],
         PreparedValue::Bytes(b"long data".to_vec())
     );
+}
+
+#[test]
+fn binary_result_set_stream_accepts_mysql_type_null_columns() {
+    let column = ColumnInfo {
+        schema: String::new(),
+        table: String::new(),
+        org_table: String::new(),
+        name: "NULL".to_owned(),
+        org_name: String::new(),
+        column_length: 0,
+        charset: BINARY_DEFAULT_COLLATION_ID,
+        flag: 0,
+        decimal: 0,
+        type_code: TYPE_NULL,
+        default_value: None,
+    };
+    let mut stream =
+        BinaryResultSetStream::new(vec![column], ResultSetOptions::default()).unwrap();
+    let metadata = stream.metadata_packets().unwrap();
+    assert!(!metadata.is_empty());
+    let row = stream.row_packet(&[BinaryResultCell::Null]).unwrap();
+    // Binary row header (0x00) + 1-byte NULL bitmap with bit 2 (column 0) set.
+    assert_eq!(row, vec![0x00, 0x04]);
+    let mut chunk_row_buf = Vec::new();
+    let fields = vec![tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Null)];
+    stream.validate_chunk_types(&fields).unwrap();
+    let mut chunk = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(&fields, 1);
+    chunk.append_null(0);
+    stream
+        .row_packet_chunk_into(chunk.get_row(0), &mut chunk_row_buf)
+        .unwrap();
+    assert_eq!(chunk_row_buf, vec![0x00, 0x04]);
+    assert!(!stream.finish_packet().unwrap().is_empty());
 }

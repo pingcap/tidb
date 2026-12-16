@@ -247,8 +247,7 @@ fn update_schema_if_necessary(
 ) -> Result<(i64, i64, bool), DriverError> {
     let latest_is = latest.latest();
     let domain_schema_ver = latest_is.schema_meta_version();
-    let key = tidb_infoschema::CatalogTableKey::new(db, table);
-    let Some(entry) = latest_is.table_handle_by_key(&key) else {
+    let Some(entry) = latest_is.table_handle_by_name(db, table) else {
         return Err(DriverError::Mysql(tidb_terror::MysqlError::from_terror(
             &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
                 .fast_gen_by_args(&[tidb_hack::GoToLower::go_to_lower(&db).into(), table.into()]),
@@ -761,20 +760,6 @@ impl Session {
         self.return_opened_record_set(result)
     }
 
-    /// Executes a prepared SELECT through the ordinary statement and
-    /// executor funnel, offering the retained physical tree at the same seam
-    /// where a fresh plan is handed to the executor builder.
-    /// Runs a cached prepared SELECT for the definition PREPARE retained;
-    /// its privilege requests are the ones derived then (Go
-    /// `checkPreparedPriv` on `PlanCacheStmt.VisitInfos`).
-    pub fn execute_prepared_select_for(
-        &mut self,
-        execution: &tidb_executor::PlanCacheExecution,
-        prepared: &crate::PreparedAst,
-    ) -> Result<StmtOutput, DriverError> {
-        self.execute_prepared_select(execution, prepared.sql(), prepared.privilege_requests())
-    }
-
     pub(crate) fn execute_prepared_select(
         &mut self,
         execution: &tidb_executor::PlanCacheExecution,
@@ -845,6 +830,7 @@ impl Session {
         let schema_version = execution.schema_version();
         let parameters = execution.parameters();
         let plan_digest = execution.plan_digest_cell();
+        let column_infos = execution.column_infos();
         self.set_statement_arbitration_key(prepared.sql());
         self.active_resource_group.clone_from(&self.vars.resource_group);
         self.statement_retargets_txn_resource_group = false;
@@ -900,7 +886,7 @@ impl Session {
                     &current_db,
                     &stmt_ctx,
                 )
-                .map(|record_set| Some((record_set, stmt_ctx.clone())))
+                .map(|record_set| Some((record_set.with_column_infos(column_infos.clone()), stmt_ctx.clone())))
             })
         });
         let Some(opened) = opened else {
@@ -1042,10 +1028,11 @@ impl Session {
     ) -> Result<StmtOutput, DriverError> {
         // go's stats meta bumps the target table's row count on every INSERT
         // (`stats_meta.count`), which `I_S.TABLES`' TABLE_ROWS reads back.
-        let current_db = self.vars.current_db.clone();
         let mut stats_update: Option<(String, String, i64)> = None;
         // Taken before `with_plan`, which holds the entry's plan lock.
         let plan_digest = execution.plan_digest_cell();
+        let preprocessed = execution.preprocessed();
+        let parameters = execution.parameters();
         let output = execution
             .with_plan(|statement, physical| {
                 self.begin_prepared_statement_boundary(statement, Some(execution.parameters()));
@@ -1055,12 +1042,32 @@ impl Session {
                 for warning in execution.take_planning_warnings() {
                     self.append_sql_warning(warning);
                 }
+                let staged = preprocessed
+                    .as_ref()
+                    .and_then(|slot| self.stage_cached_dml_preprocess(slot, statement, &parameters));
+                // Without SEM the funnel's steps before its walk change
+                // nothing, so it compiles the staged statement itself rather
+                // than a copy it would replace.
+                let compiled = match staged {
+                    Some((walked, scan)) if !tidb_sem_v2::is_enabled() => {
+                        self.statement_handles.staged_preprocess = Some(crate::StagedPreprocess::Walked(scan));
+                        walked
+                    }
+                    Some((walked, scan)) => {
+                        self.statement_handles.staged_preprocess = Some(crate::StagedPreprocess::Replace(walked, scan));
+                        statement.clone()
+                    }
+                    None => statement.clone(),
+                };
                 let output = self.execute_parsed_statement_with_dml_plan(
                     sql,
-                    statement.clone(),
+                    compiled,
                     Some(privilege_requests),
                     physical,
-                )?;
+                );
+                // Staged for this execution only, taken or not.
+                self.statement_handles.staged_preprocess = None;
+                let output = output?;
                 if let (StmtOutput::Affected(count), tidb_ast::Stmt::Dml(dml)) =
                     (&output, statement)
                 {
@@ -1070,10 +1077,10 @@ impl Session {
                             .table
                             .len()
                             .ge(&2)
-                            .then(|| insert.table[0].clone())
-                            .unwrap_or_else(|| current_db.clone());
+                            .then(|| insert.table[0].to_string())
+                            .unwrap_or_else(|| self.vars.current_db.clone());
                         if let Some(name) = name {
-                            stats_update = Some((database, name, *count as i64));
+                            stats_update = Some((database, name.to_string(), *count as i64));
                         }
                     }
                 }
@@ -1092,6 +1099,61 @@ impl Session {
         }
         self.vars.found_in_plan_cache = execution.cache_hit();
         Ok(output)
+    }
+
+    /// Go preprocesses a prepared statement once (at PREPARE, and again
+    /// only after a schema change, `planCachePreprocess`), not at every
+    /// EXECUTE. A cached DML plan keeps its statement as the preprocessor
+    /// walked it, with what the walk returned, and stages a copy bound to
+    /// this execution's parameters for the compile funnel instead of walking
+    /// it again. The kept walk is reused only under the variable table and
+    /// current database it was made under; a walk that warned is not kept.
+    fn stage_cached_dml_preprocess(
+        &mut self,
+        slot: &tidb_planner_core_operator_physicalop::ExecMemo,
+        statement: &Stmt,
+        parameters: &[tidb_datatype::Datum],
+    ) -> Option<(Stmt, tidb_planner::preprocess::PreprocessorReturn)> {
+        let generation = self.vars.generation();
+        if let Some(kept) = slot.get::<CachedDmlPreprocess>() {
+            if kept.generation == generation && kept.current_db == self.vars.current_db {
+                let mut walked = kept.walked.clone();
+                if tidb_planner::plan_cache::bind_prepared_statement_in_place(&mut walked, parameters).is_ok() {
+                    return Some((
+                        walked,
+                        tidb_planner::preprocess::PreprocessorReturn {
+                            table_names: kept.table_names.clone(),
+                            has_as_of: kept.has_as_of,
+                            ignore_calc_found_rows: kept.ignore_calc_found_rows,
+                            ..Default::default()
+                        },
+                    ));
+                }
+                return None;
+            }
+        }
+        // The funnel's own steps before its walk, so the kept statement is
+        // the one it would have walked.
+        let mut walked = statement.clone();
+        let _ = tidb_planner::optimize::filter_sem_restricted_hints(&mut walked);
+        let Ok(scan) = tidb_planner::preprocess::preprocess(&mut walked, &*self) else {
+            // The funnel walks it again and reports the error.
+            return None;
+        };
+        if scan.noop_warnings.is_empty() && scan.readonly_user_vars.is_empty() {
+            let mut rebound = walked.clone();
+            if tidb_planner::plan_cache::bind_prepared_statement_in_place(&mut rebound, parameters).is_ok() {
+                slot.set(std::sync::Arc::new(CachedDmlPreprocess {
+                    generation,
+                    current_db: self.vars.current_db.clone(),
+                    walked: walked.clone(),
+                    table_names: scan.table_names.clone(),
+                    has_as_of: scan.has_as_of,
+                    ignore_calc_found_rows: scan.ignore_calc_found_rows,
+                }));
+            }
+        }
+        Some((walked, scan))
     }
 
     /// Records one cached point read's table on the transaction's metadata-
@@ -1143,8 +1205,8 @@ impl Session {
             if let Stmt::Admin(admin) = stmt {
                 if let tidb_ast::AdminStmt::PurgeMaterializedViewLog(purge) = admin.as_ref() {
                     let (db, table) = match purge.table.as_slice() {
-                        [table] => (String::new(), table.clone()),
-                        [db, table] => (db.clone(), table.clone()),
+                        [table] => (String::new(), table.to_string()),
+                        [db, table] => (db.to_string(), table.to_string()),
                         _ => (String::new(), String::new()),
                     };
                     names.push((tidb_hack::go_to_lower(&db), tidb_hack::go_to_lower(&table)));
@@ -1633,8 +1695,16 @@ impl Session {
         // A statement the node compiled ([`Self::compile_statement`]) was
         // walked there: its preprocessed statement and the walk's answers
         // continue here, as Go's one `Compile` carries them to `Optimize`.
-        let mut scan = match self.take_precompiled_preprocess(&stmt) {
-            Some((walked, scan)) => {
+        let staged = match self.statement_handles.staged_preprocess.take() {
+            Some(staged) => Some(staged),
+            None => self
+                .take_precompiled_preprocess(&stmt)
+                .map(|(walked, scan)| crate::StagedPreprocess::Replace(walked, scan)),
+        };
+        let mut scan = match staged {
+            // The statement handed in is already the walked one.
+            Some(crate::StagedPreprocess::Walked(scan)) => scan,
+            Some(crate::StagedPreprocess::Replace(walked, scan)) => {
                 stmt = walked;
                 scan
             }
@@ -1647,11 +1717,19 @@ impl Session {
         self.record_preprocess_effects(&mut scan);
         // An execution of a prepared statement preprocesses its EXECUTE,
         // which reads no variable under a SELECT.
-        self.readonly_user_vars = std::sync::Arc::new(if prepared.is_none() {
+        // Most statements read no user variable: they share one empty set.
+        static NO_READONLY_USER_VARS: std::sync::OnceLock<std::sync::Arc<std::collections::HashSet<String>>> =
+            std::sync::OnceLock::new();
+        let readonly_user_vars = if prepared.is_none() {
             std::mem::take(&mut scan.readonly_user_vars)
         } else {
             std::collections::HashSet::new()
-        });
+        };
+        self.readonly_user_vars = if readonly_user_vars.is_empty() {
+            std::sync::Arc::clone(NO_READONLY_USER_VARS.get_or_init(std::sync::Arc::default))
+        } else {
+            std::sync::Arc::new(readonly_user_vars)
+        };
         self.validate_statement_in_txn(&stmt, self.server_status_in_trans())?;
         self.validate_statement_read_only_in_staleness(&stmt)?;
         self.check_explain_target_for_update_ts(&stmt)?;
@@ -3191,4 +3269,17 @@ fn preserve_found_rows(stmt: &Stmt) -> bool {
         },
         _ => false,
     }
+}
+
+
+/// A cached DML plan's statement as the preprocessor walked it, and what the
+/// walk returned ([`Session::stage_cached_dml_preprocess`]).
+struct CachedDmlPreprocess {
+    /// The variable table and current database the walk ran under.
+    generation: u64,
+    current_db: String,
+    walked: Stmt,
+    table_names: Vec<(String, String)>,
+    has_as_of: bool,
+    ignore_calc_found_rows: bool,
 }

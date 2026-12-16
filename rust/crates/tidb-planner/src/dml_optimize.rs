@@ -209,7 +209,7 @@ pub fn optimize_for_foreign_key_cascade(
 /// The child schema a cascade statement names (`genTableRefsAST`).
 pub fn cascade_database(table: &Option<&tidb_ast::TableRef>) -> Result<String, DriverError> {
     table
-        .and_then(|table| (table.name.len() == 2).then(|| table.name[0].clone()))
+        .and_then(|table| (table.name.len() == 2).then(|| table.name[0].to_string()))
         .ok_or_else(|| DriverError::unsupported("a cascade statement names no child table"))
 }
 
@@ -705,7 +705,7 @@ pub fn build_tbl_2_update_columns(
         updated_cols: update
             .assignments
             .iter()
-            .filter_map(|assignment| assignment.col.last().cloned())
+            .filter_map(|assignment| assignment.col.last().map(|name| name.to_string()))
             .collect(),
         replace: false,
         on_duplicate_cols: Vec::new(),
@@ -783,7 +783,7 @@ pub fn fast_update_ordered_list(
     let schema = fast
         .schema()
         .ok_or_else(|| DriverError::unsupported("a fast UPDATE's point plan has no schema"))?;
-    let targets: Vec<(Vec<String>, Option<tidb_ast::Expr>)> = update
+    let targets: Vec<(tidb_ast::NamePath, Option<tidb_ast::Expr>)> = update
         .assignments
         .iter()
         .map(|assignment| assignment.col.clone())
@@ -1397,7 +1397,7 @@ pub fn point_update_ordered_list(
     hooks: &dyn crate::optimize::PlanningHooks,
     table_ref: &tidb_ast::TableRef,
     schema: &tidb_expr::schema::Schema,
-    assignments: &[(Vec<String>, Option<tidb_ast::Expr>)],
+    assignments: &[(tidb_ast::NamePath, Option<tidb_ast::Expr>)],
     catalog: &SessionExtendedInfoSchema,
     current_database: &str,
     ctx: &StmtContext,

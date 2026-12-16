@@ -21,7 +21,6 @@ tidb-terror = { path = "../tidb-terror" }
 tidb-mysql = { path = "../tidb-mysql" }
 tidb-dbterror = { path = "../tidb-dbterror" }
 tidb-spill-storage = { path = "../tidb-spill-storage" }
-tidb-sqlkiller = { path = "../tidb-sqlkiller" }
 tidb-expr = { path = "../tidb-expr" }
 tidb-table = { path = "../tidb-table" }
 tidb-util = { path = "../tidb-util" }

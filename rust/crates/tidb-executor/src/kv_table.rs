@@ -45,7 +45,6 @@ use tidb_kv::{CommonHandle, Key};
 
 mod table_scan;
 pub use table_scan::RowDecodeContextExt;
-pub(crate) use table_scan::insert_extra_handle;
 pub use table_scan::KvTableReader;
 pub use table_scan::{capture_decoded_column_ids, RowCursor};
 

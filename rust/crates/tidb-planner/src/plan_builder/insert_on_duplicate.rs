@@ -47,8 +47,8 @@ pub use tidb_planner_core_operator_physicalop::OnDuplicateAssign;
 /// references and `VALUES(col)` arguments.
 #[derive(Default)]
 struct References {
-    columns: Vec<Vec<String>>,
-    values: Vec<Vec<String>>,
+    columns: Vec<tidb_ast::NamePath>,
+    values: Vec<tidb_ast::NamePath>,
 }
 
 fn collect_references(expr: &Expr, references: &mut References) {
@@ -132,8 +132,8 @@ fn has_agg(expr: &Expr) -> bool {
 
 /// Go's loose field match in `buildSelectPlanOfInsert`: a column field whose
 /// qualifiers do not conflict with the reference's.
-fn matches_select_field(select: &SelectStmt, path: &[String]) -> bool {
-    let split = |path: &[String]| -> (String, String, String) {
+fn matches_select_field(select: &SelectStmt, path: &[tidb_ast::Name]) -> bool {
+    let split = |path: &[tidb_ast::Name]| -> (String, String, String) {
         match path {
             [col] => (String::new(), String::new(), go_to_lower(col)),
             [tbl, col] => (String::new(), go_to_lower(tbl), go_to_lower(col)),
@@ -191,7 +191,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         for assignment in &insert.on_duplicate {
             collect_references(&assignment.value, &mut references);
         }
-        let mut seen: Vec<Vec<String>> = Vec::new();
+        let mut seen: Vec<tidb_ast::NamePath> = Vec::new();
         let mut appended = Vec::new();
         for path in references.values.iter().chain(&references.columns) {
             if seen.contains(path) {
@@ -211,7 +211,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mut select = select.as_ref().clone();
         for path in appended {
             select.fields.push(SelectField::Expr {
-                expr: Expr::Column(path),
+                expr: Expr::Column(path.into()),
                 alias: None,
             });
         }
@@ -280,7 +280,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             };
             // A bare DEFAULT is the assigned column's own default.
             let value = match &assignment.value {
-                Expr::Default(None) => Expr::Default(Some(assignment.col.clone())),
+                Expr::Default(None) => Expr::Default(Some(assignment.col.clone().into())),
                 value => value.clone(),
             };
             let (expr, lazy_error) =

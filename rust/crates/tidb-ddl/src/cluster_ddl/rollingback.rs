@@ -104,7 +104,7 @@ fn delete_affinity_groups_of_tables_not_created(
         if exists {
             continue;
         }
-        ids.extend(crate::ddl_affinity::build_affinity_group_definitions(&table, None)?.into_keys());
+        ids.extend(crate::ddl_affinity::build_affinity_group_definitions(txn.keyspace(), &table, None)?.into_keys());
     }
     if ids.is_empty() {
         return Ok(());
@@ -146,7 +146,7 @@ fn delete_alter_table_affinity_new_groups(txn: &mut JobTxn<'_>, job: &mut Job) -
         partition: table.partition.clone(),
         ..TableInfo::default()
     };
-    crate::ddl_affinity::delete_table_affinity_groups_with_timeout(&new_table, None)
+    crate::ddl_affinity::delete_table_affinity_groups_with_timeout(txn.keyspace(), &new_table, None)
 }
 
 /// Go `deleteTruncateTableReplacementAffinityGroups`: the groups of the
@@ -178,6 +178,7 @@ fn delete_truncate_table_replacement_affinity_groups(
         ..TableInfo::default()
     };
     crate::ddl_affinity::delete_table_affinity_groups_with_timeout(
+        txn.keyspace(),
         &replacement,
         Some(&crate::ddl_affinity::partition_definitions_from_ids(&new_partition_ids)),
     )
@@ -228,6 +229,7 @@ fn delete_truncate_partition_replacement_affinity_groups(
         return Ok(());
     }
     crate::ddl_affinity::delete_table_affinity_groups_with_timeout(
+        txn.keyspace(),
         &table,
         Some(&crate::ddl_affinity::partition_definitions_from_ids(&unused)),
     )

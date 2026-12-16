@@ -465,7 +465,7 @@ impl LoadDataController {
                 self.ast_args
                     .column_assignments
                     .iter()
-                    .map(|assignment| assignment.col.last().cloned().unwrap_or_default()),
+                    .map(|assignment| assignment.col.last().map(|name| name.to_string()).unwrap_or_default()),
             );
         }
         let cols = tidb_model::GoSharedPointerSlice::from_handles(

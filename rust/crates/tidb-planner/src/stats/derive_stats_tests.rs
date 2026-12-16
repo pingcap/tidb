@@ -857,7 +857,7 @@ fn deriving_an_index_path_records_the_index_in_the_used_stats_ledger() {
 fn derive_stats_by_filter_uses_mlog_commit_ts_selectivity() {
     struct EstimationContext(tidb_exprctx::MLogCommitTSEstimation);
     impl tidb_exprctx::Columns for EstimationContext {
-        fn get(&self, _: &[String]) -> Option<tidb_datatype::Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<tidb_datatype::Datum> {
             None
         }
         fn mlog_commit_ts_estimation(&self) -> Option<tidb_exprctx::MLogCommitTSEstimation> {

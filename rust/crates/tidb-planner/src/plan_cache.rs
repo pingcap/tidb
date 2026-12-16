@@ -479,6 +479,16 @@ pub struct CachedPlan {
     /// Go `PlanCacheStmt.NormalizedPlan` / `PlanDigest`, shared by every
     /// execution of this entry.
     digest: std::sync::Arc<std::sync::OnceLock<(String, String)>>,
+    /// Go `PlanCacheStmt.PointGet.ColumnInfos`: the result's column
+    /// descriptions as the connection writes them, kept by the first
+    /// execution and reused by every later one of this entry. A new plan
+    /// (Go clears it on a schema change) starts empty.
+    column_infos: std::sync::Arc<tidb_planner_core_operator_physicalop::ExecMemo>,
+    /// The statement as the preprocessor walked it, with what the walk
+    /// returned, for an execution to reuse instead of walking it again (Go
+    /// preprocesses a prepared statement once, and again only when the
+    /// schema changed). A new plan starts empty.
+    preprocessed: std::sync::Arc<tidb_planner_core_operator_physicalop::ExecMemo>,
 }
 
 impl CachedPlan {
@@ -490,6 +500,8 @@ impl CachedPlan {
             physical: std::sync::Arc::new(physical),
             generation: 0,
             digest: std::sync::Arc::default(),
+            column_infos: std::sync::Arc::default(),
+            preprocessed: std::sync::Arc::default(),
         }
     }
 
@@ -505,6 +517,8 @@ impl CachedPlan {
             physical: std::sync::Arc::new(self.physical.deep_clone()),
             generation: self.generation,
             digest: std::sync::Arc::clone(&self.digest),
+            column_infos: std::sync::Arc::clone(&self.column_infos),
+            preprocessed: std::sync::Arc::clone(&self.preprocessed),
         }
     }
 
@@ -551,6 +565,16 @@ impl CachedPlan {
         Ok(self.generation)
     }
 
+    /// The preprocessed statement's slot ([`Self::preprocessed`]).
+    pub fn preprocessed(&self) -> std::sync::Arc<tidb_planner_core_operator_physicalop::ExecMemo> {
+        std::sync::Arc::clone(&self.preprocessed)
+    }
+
+    /// Go `PlanCacheStmt.PointGet.ColumnInfos`' slot.
+    pub fn column_infos(&self) -> std::sync::Arc<tidb_planner_core_operator_physicalop::ExecMemo> {
+        std::sync::Arc::clone(&self.column_infos)
+    }
+
     /// Go `PlanCacheStmt.NormalizedPlan` / `PlanDigest`, once computed.
     pub fn digest(&self) -> std::sync::Arc<std::sync::OnceLock<(String, String)>> {
         std::sync::Arc::clone(&self.digest)
@@ -587,6 +611,8 @@ pub fn cached_query_plan(
             physical: std::sync::Arc::new(physical),
             generation: 0,
             digest: std::sync::Arc::default(),
+            column_infos: std::sync::Arc::default(),
+            preprocessed: std::sync::Arc::default(),
         },
         cacheable,
     )))
@@ -648,8 +674,14 @@ pub fn cached_physical_query_plan(
 }
 
 /// The lowercase, even-length hex digits an `Expr::Hex` carries.
-fn hex_digits(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+fn hex_digits(bytes: &[u8]) -> tidb_ast::Name {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut digits = tidb_ast::NameBuilder::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        digits.push(char::from(HEX[usize::from(byte >> 4)]));
+        digits.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    digits.finish()
 }
 
 fn datum_to_literal(value: &Datum) -> Result<tidb_ast::Expr, DriverError> {
@@ -662,15 +694,15 @@ fn datum_to_literal(value: &Datum) -> Result<tidb_ast::Expr, DriverError> {
             if *v < 0 {
                 Expr::Unary(
                     tidb_ast::UnaryOp::Minus,
-                    Box::new(Expr::Int(v.unsigned_abs().to_string())),
+                    Box::new(Expr::Int(tidb_ast::ToSmolStr::to_smolstr(&v.unsigned_abs()))),
                 )
             } else {
-                Expr::Int(v.to_string())
+                Expr::Int(tidb_ast::ToSmolStr::to_smolstr(&v))
             }
         }
-        Datum::UInt(v) => Expr::Int(v.to_string()),
+        Datum::UInt(v) => Expr::Int(tidb_ast::ToSmolStr::to_smolstr(&v)),
         Datum::Real(v) => Expr::Float(*v),
-        Datum::Decimal(d) => Expr::Decimal(d.to_string()),
+        Datum::Decimal(d) => Expr::Decimal(tidb_ast::ToSmolStr::to_smolstr(&d)),
         // A byte string that is not UTF-8 becomes a hex literal, which is
         // lossless where a lossy string conversion would corrupt it.
         Datum::String(s) => bytes_to_literal(s.bytes()),
@@ -2042,6 +2074,19 @@ impl PlanCacheExecution {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
+    }
+
+    /// The preprocessed statement's slot of this execution's entry.
+    #[must_use]
+    pub fn preprocessed(&self) -> Option<std::sync::Arc<tidb_planner_core_operator_physicalop::ExecMemo>> {
+        self.cached_plan.lock().ok().map(|cached| cached.preprocessed())
+    }
+
+    /// Go `PlanCacheStmt.PointGet.ColumnInfos`' slot of this execution's
+    /// entry.
+    #[must_use]
+    pub fn column_infos(&self) -> Option<std::sync::Arc<tidb_planner_core_operator_physicalop::ExecMemo>> {
+        self.cached_plan.lock().ok().map(|cached| cached.column_infos())
     }
 
     /// The immutable statement whose schema identity gates this execution.

@@ -71,6 +71,7 @@
 //! no following set operator, too late to matter for this shape.
 
 use std::borrow::Cow;
+use tidb_lexer::kw;
 
 use tidb_ast::{
     Cte, Expr, Hint, HintKind, HintTable, Join, JoinNode, JoinType, LeadingElement, Limit,
@@ -105,8 +106,8 @@ impl<'sql> Parser<'sql> {
     /// Go attaches identical `WithClause` data to either owner; parsing it
     /// once avoids a second, subtly different grammar for mutation prefixes.
     pub(crate) fn parse_with_clause(&mut self) -> PResult<WithClause> {
-        self.expect_kw("WITH")?;
-        let recursive = if self.is_kw("RECURSIVE") {
+        self.expect_kw(kw::WITH)?;
+        let recursive = if self.is_kw(kw::RECURSIVE) {
             self.advance();
             true
         } else {
@@ -131,7 +132,7 @@ impl<'sql> Parser<'sql> {
                 }
                 self.expect_op(")")?;
             }
-            self.expect_kw("AS")?;
+            self.expect_kw(kw::AS)?;
             self.expect_op("(")?;
             let query_start = self.peek().offset;
             // Go's CTE production delegates the body to the general
@@ -139,7 +140,7 @@ impl<'sql> Parser<'sql> {
             // existing QueryStmt/WithClause representation already owns
             // that nested query losslessly; only this parser seam was
             // narrower than the source grammar.
-            let query = if self.is_kw("WITH") {
+            let query = if self.is_kw(kw::WITH) {
                 self.parse_with_select()?
             } else {
                 self.parse_select_or_setopr()?
@@ -171,7 +172,7 @@ impl<'sql> Parser<'sql> {
         // this must not be folded into the generic parenthesized-term path.
         if self.starts_parenthesized_query() {
             self.advance();
-            let query = if self.is_kw("WITH") {
+            let query = if self.is_kw(kw::WITH) {
                 self.parse_with_select()?
             } else {
                 self.parse_select_or_setopr()?
@@ -310,7 +311,7 @@ impl<'sql> Parser<'sql> {
             // parentheses consumed here belong to the set-operation term.
             // Keep both owners. Ordinary nested parentheses around SELECT
             // are collapsed by Go, so their inner SelectStmt bit is cleared.
-            let inner_starts_with = self.is_kw("WITH");
+            let inner_starts_with = self.is_kw(kw::WITH);
             let inner = if inner_starts_with {
                 self.parse_with_select()?
             } else {
@@ -327,12 +328,12 @@ impl<'sql> Parser<'sql> {
                 QueryStmt::SetOpr(so) => SetOprTermBody::Nested(so),
             };
             Ok((true, body))
-        } else if self.is_kw("SELECT") {
+        } else if self.is_kw(kw::SELECT) {
             Ok((
                 false,
                 SetOprTermBody::Select(Box::new(self.parse_select_no_tail()?)),
             ))
-        } else if self.is_kw("TABLE") {
+        } else if self.is_kw(kw::TABLE) {
             // Go's `parseSubquery` admits the TABLE shorthand anywhere a
             // result-set query is accepted, including both CTE bodies and an
             // INSERT ... WITH ... TABLE source. Keep it as the existing
@@ -341,7 +342,7 @@ impl<'sql> Parser<'sql> {
                 false,
                 SetOprTermBody::Select(Box::new(self.parse_table_no_tail()?)),
             ))
-        } else if self.is_kw("VALUES") {
+        } else if self.is_kw(kw::VALUES) {
             Ok((
                 false,
                 SetOprTermBody::Select(Box::new(self.parse_values_no_tail()?)),
@@ -370,7 +371,7 @@ impl<'sql> Parser<'sql> {
     /// `LIMIT`/the locking clause unparsed (consumed by
     /// [`Parser::parse_order_limit_lock`]).
     fn parse_select_no_tail(&mut self) -> PResult<SelectStmt> {
-        self.expect_kw("SELECT")?;
+        self.expect_kw(kw::SELECT)?;
         // A `/*+ ... */` hint comment is only ever recognized DIRECTLY
         // after `SELECT` (matching `tidb_lexer`'s own `HINTED_KEYWORDS`
         // gate) — before `DISTINCT`/`ALL`, confirmed via `godump restore`:
@@ -398,46 +399,46 @@ impl<'sql> Parser<'sql> {
         let mut sql_no_cache = false;
         let mut straight_join = false;
         loop {
-            if self.is_kw("DISTINCT") || self.is_kw("DISTINCTROW") {
+            if self.is_kw(kw::DISTINCT) || self.is_kw(kw::DISTINCTROW) {
                 self.advance();
                 if all {
                     return Err(self.err_here("wrong usage of ALL and DISTINCT"));
                 }
                 distinct = true;
-            } else if self.is_kw("ALL") {
+            } else if self.is_kw(kw::ALL) {
                 self.advance();
                 if distinct {
                     return Err(self.err_here("wrong usage of ALL and DISTINCT"));
                 }
                 all = true;
-            } else if self.is_kw("HIGH_PRIORITY") {
+            } else if self.is_kw(kw::HIGH_PRIORITY) {
                 self.advance();
                 priority = tidb_ast::StatementPriority::High;
-            } else if self.is_kw("LOW_PRIORITY") {
+            } else if self.is_kw(kw::LOW_PRIORITY) {
                 self.advance();
                 priority = tidb_ast::StatementPriority::Low;
-            } else if self.is_kw("DELAYED") {
+            } else if self.is_kw(kw::DELAYED) {
                 self.advance();
                 priority = tidb_ast::StatementPriority::Delayed;
-            } else if self.is_kw("STRAIGHT_JOIN") {
+            } else if self.is_kw(kw::STRAIGHT_JOIN) {
                 self.advance();
                 straight_join = true;
-            } else if self.is_kw("SQL_CALC_FOUND_ROWS") {
+            } else if self.is_kw(kw::SQL_CALC_FOUND_ROWS) {
                 self.advance();
                 calc_found_rows = true;
-            } else if self.is_kw("SQL_CACHE") {
+            } else if self.is_kw(kw::SQL_CACHE) {
                 self.advance();
                 sql_no_cache = false;
-            } else if self.is_kw("SQL_NO_CACHE") {
+            } else if self.is_kw(kw::SQL_NO_CACHE) {
                 self.advance();
                 sql_no_cache = true;
-            } else if self.is_kw("SQL_SMALL_RESULT") {
+            } else if self.is_kw(kw::SQL_SMALL_RESULT) {
                 self.advance();
                 sql_small_result = true;
-            } else if self.is_kw("SQL_BIG_RESULT") {
+            } else if self.is_kw(kw::SQL_BIG_RESULT) {
                 self.advance();
                 sql_big_result = true;
-            } else if self.is_kw("SQL_BUFFER_RESULT") {
+            } else if self.is_kw(kw::SQL_BUFFER_RESULT) {
                 self.advance();
                 sql_buffer_result = true;
             } else {
@@ -445,11 +446,11 @@ impl<'sql> Parser<'sql> {
             }
         }
         let fields = self.parse_select_list()?;
-        let from = if self.is_kw("FROM") {
+        let from = if self.is_kw(kw::FROM) {
             self.advance();
             // `FROM DUAL` alone is a no-op placeholder table and is dropped,
             // matching the Go AST.
-            if self.is_kw("DUAL") {
+            if self.is_kw(kw::DUAL) {
                 self.advance();
                 None
             } else {
@@ -458,15 +459,15 @@ impl<'sql> Parser<'sql> {
         } else {
             None
         };
-        let where_clause = if self.is_kw("WHERE") {
+        let where_clause = if self.is_kw(kw::WHERE) {
             self.advance();
             Some(self.parse_expr(prec::NONE)?)
         } else {
             None
         };
-        let group_by = if self.is_kw("GROUP") {
+        let group_by = if self.is_kw(kw::GROUP) {
             self.advance();
-            self.expect_kw("BY")?;
+            self.expect_kw(kw::BY)?;
             self.parse_group_by_list()?
         } else {
             Vec::new()
@@ -477,18 +478,18 @@ impl<'sql> Parser<'sql> {
         // which only checks for it there; a bare `GROUP BY WITH ROLLUP`
         // with no items is itself already a `ParseError` from
         // `parse_group_by_list` above).
-        let rollup = !group_by.is_empty() && self.is_kw("WITH") && self.is_kw_at(1, "ROLLUP");
+        let rollup = !group_by.is_empty() && self.is_kw(kw::WITH) && self.is_kw_at(1, kw::ROLLUP);
         if rollup {
             self.advance(); // WITH
             self.advance(); // ROLLUP
         }
-        let having = if self.is_kw("HAVING") {
+        let having = if self.is_kw(kw::HAVING) {
             self.advance();
             Some(self.parse_expr(prec::NONE)?)
         } else {
             None
         };
-        let windows = if self.is_kw("WINDOW") {
+        let windows = if self.is_kw(kw::WINDOW) {
             self.parse_window_clause()?
         } else {
             Vec::new()
@@ -530,7 +531,7 @@ impl<'sql> Parser<'sql> {
     /// restore. Unlike a `FROM` clause, this grammar accepts exactly one bare
     /// table name: aliases, joins, and comma lists are not silently absorbed.
     fn parse_table_no_tail(&mut self) -> PResult<SelectStmt> {
-        self.expect_kw("TABLE")?;
+        self.expect_kw(kw::TABLE)?;
         let table = TableRef {
             identity: Default::default(),
             name: self.parse_table_name_path()?,
@@ -596,10 +597,10 @@ impl<'sql> Parser<'sql> {
     }
 
     fn parse_values_no_tail(&mut self) -> PResult<SelectStmt> {
-        self.expect_kw("VALUES")?;
+        self.expect_kw(kw::VALUES)?;
         let mut values = Vec::new();
         loop {
-            self.expect_kw("ROW")?;
+            self.expect_kw(kw::ROW)?;
             self.expect_op("(")?;
             let mut row = Vec::new();
             if !self.is_op(")") {
@@ -677,11 +678,11 @@ impl<'sql> Parser<'sql> {
     /// body is [`Parser::parse_window_def_body`], shared with a
     /// parenthesized `OVER (...)` reference.
     fn parse_window_clause(&mut self) -> PResult<Vec<(String, WindowDef)>> {
-        self.expect_kw("WINDOW")?;
+        self.expect_kw(kw::WINDOW)?;
         let mut windows = Vec::new();
         loop {
             let name = self.parse_name()?;
-            self.expect_kw("AS")?;
+            self.expect_kw(kw::AS)?;
             let def = self.parse_window_def_body()?;
             windows.push((name, def));
             if self.is_op(",") {
@@ -730,36 +731,36 @@ impl<'sql> Parser<'sql> {
         let mut limit = None;
         let mut lock = None;
         loop {
-            if self.is_kw("ORDER") {
+            if self.is_kw(kw::ORDER) {
                 self.advance();
-                self.expect_kw("BY")?;
+                self.expect_kw(kw::BY)?;
                 order_by = self.parse_order_list()?;
-            } else if self.is_kw("LIMIT") {
+            } else if self.is_kw(kw::LIMIT) {
                 self.advance();
                 limit = Some(self.parse_limit()?);
-            } else if self.is_kw("FETCH") {
+            } else if self.is_kw(kw::FETCH) {
                 self.advance();
-                if self.is_kw("FIRST") || self.is_kw("NEXT") {
+                if self.is_kw(kw::FIRST) || self.is_kw(kw::NEXT) {
                     self.advance();
                 } else {
                     return Err(self.err_here("expected FIRST or NEXT after FETCH"));
                 }
-                let count = if self.is_kw("ROW") || self.is_kw("ROWS") {
-                    Expr::Int("1".to_owned())
+                let count = if self.is_kw(kw::ROW) || self.is_kw(kw::ROWS) {
+                    Expr::Int("1".into())
                 } else {
                     self.parse_expr(prec::NONE)?
                 };
-                if self.is_kw("ROW") || self.is_kw("ROWS") {
+                if self.is_kw(kw::ROW) || self.is_kw(kw::ROWS) {
                     self.advance();
                 } else {
                     return Err(self.err_here("expected ROW or ROWS in FETCH clause"));
                 }
-                self.expect_kw("ONLY")?;
+                self.expect_kw(kw::ONLY)?;
                 limit = Some(Limit {
                     offset: None,
                     count,
                 });
-            } else if accept_lock && (self.is_kw("FOR") || self.is_kw("LOCK")) {
+            } else if accept_lock && (self.is_kw(kw::FOR) || self.is_kw(kw::LOCK)) {
                 if lock.is_some() {
                     return Err(self.err_here("duplicate locking clause"));
                 }
@@ -776,22 +777,22 @@ impl<'sql> Parser<'sql> {
     /// loop — real TiDB's own grammar checks for `INTO` only once that
     /// entire loop has already finished, not interleaved with it.
     fn parse_opt_into_outfile(&mut self) -> PResult<Option<tidb_ast::SelectIntoOption>> {
-        if !self.is_kw("INTO") {
+        if !self.is_kw(kw::INTO) {
             return Ok(None);
         }
         self.advance();
-        self.expect_kw("OUTFILE")?;
+        self.expect_kw(kw::OUTFILE)?;
         if self.peek().kind != TokenKind::Str {
             return Err(self.err_here("expected a string literal after INTO OUTFILE"));
         }
         let file_name = self.bumped_string();
-        let fields = if self.is_kw("FIELDS") || self.is_kw("COLUMNS") {
+        let fields = if self.is_kw(kw::FIELDS) || self.is_kw(kw::COLUMNS) {
             self.advance();
             self.parse_fields_clause(false)?
         } else {
             tidb_ast::LoadDataFields::default()
         };
-        let lines = if self.is_kw("LINES") {
+        let lines = if self.is_kw(kw::LINES) {
             self.advance();
             self.parse_lines_clause()?
         } else {
@@ -811,29 +812,29 @@ impl<'sql> Parser<'sql> {
     /// that spelling; see [`tidb_ast::SelectLock`]'s own doc). Starts
     /// from the `FOR`/`LOCK` keyword itself (the caller only peeks it).
     fn parse_select_lock(&mut self) -> PResult<tidb_ast::SelectLock> {
-        if self.is_kw("LOCK") {
+        if self.is_kw(kw::LOCK) {
             self.advance();
-            self.expect_kw("IN")?;
-            self.expect_kw("SHARE")?;
-            self.expect_kw("MODE")?;
+            self.expect_kw(kw::IN)?;
+            self.expect_kw(kw::SHARE)?;
+            self.expect_kw(kw::MODE)?;
             return Ok(tidb_ast::SelectLock {
                 kind: tidb_ast::LockKind::Share,
                 of: Vec::new(),
                 wait: tidb_ast::LockWait::Default,
             });
         }
-        self.expect_kw("FOR")?;
-        let kind = if self.is_kw("UPDATE") {
+        self.expect_kw(kw::FOR)?;
+        let kind = if self.is_kw(kw::UPDATE) {
             self.advance();
             tidb_ast::LockKind::Update
-        } else if self.is_kw("SHARE") {
+        } else if self.is_kw(kw::SHARE) {
             self.advance();
             tidb_ast::LockKind::Share
         } else {
             return Err(self.err_here("expected UPDATE or SHARE after FOR"));
         };
         let mut of = Vec::new();
-        if self.is_kw("OF") {
+        if self.is_kw(kw::OF) {
             self.advance();
             of.push(self.parse_name_path()?);
             while self.is_op(",") {
@@ -841,14 +842,14 @@ impl<'sql> Parser<'sql> {
                 of.push(self.parse_name_path()?);
             }
         }
-        let wait = if self.is_kw("NOWAIT") {
+        let wait = if self.is_kw(kw::NOWAIT) {
             self.advance();
             tidb_ast::LockWait::NoWait
-        } else if self.is_kw("SKIP") {
+        } else if self.is_kw(kw::SKIP) {
             self.advance();
-            self.expect_kw("LOCKED")?;
+            self.expect_kw(kw::LOCKED)?;
             tidb_ast::LockWait::SkipLocked
-        } else if kind == tidb_ast::LockKind::Update && self.is_kw("WAIT") {
+        } else if kind == tidb_ast::LockKind::Update && self.is_kw(kw::WAIT) {
             self.advance();
             if !matches!(self.peek().kind, TokenKind::IntLit | TokenKind::DecLit) {
                 return Err(self.err_here("expected an unsigned integer after WAIT"));
@@ -867,26 +868,26 @@ impl<'sql> Parser<'sql> {
 
     /// Returns the set operator at the current position, without consuming it.
     pub(crate) fn peek_set_op(&self) -> Option<()> {
-        (self.is_kw("UNION") || self.is_kw("EXCEPT") || self.is_kw("INTERSECT")).then_some(())
+        (self.is_kw(kw::UNION) || self.is_kw(kw::EXCEPT) || self.is_kw(kw::INTERSECT)).then_some(())
     }
 
     /// Consumes a set operator (`UNION`/`EXCEPT`/`INTERSECT` with optional `ALL`).
     fn parse_set_op(&mut self) -> PResult<SetOp> {
-        let kind = if self.is_kw("UNION") {
+        let kind = if self.is_kw(kw::UNION) {
             0
-        } else if self.is_kw("EXCEPT") {
+        } else if self.is_kw(kw::EXCEPT) {
             1
-        } else if self.is_kw("INTERSECT") {
+        } else if self.is_kw(kw::INTERSECT) {
             2
         } else {
             return Err(self.err_here("expected a set operator"));
         };
         self.advance();
-        let all = if self.is_kw("ALL") {
+        let all = if self.is_kw(kw::ALL) {
             self.advance();
             true
         } else {
-            if self.is_kw("DISTINCT") || self.is_kw("DISTINCTROW") {
+            if self.is_kw(kw::DISTINCT) || self.is_kw(kw::DISTINCTROW) {
                 self.advance(); // DISTINCT is the default
             }
             false
@@ -1002,10 +1003,10 @@ impl<'sql> Parser<'sql> {
         let mut items = Vec::new();
         loop {
             let expr = self.parse_expr(prec::NONE)?;
-            let desc = if self.is_kw("ASC") {
+            let desc = if self.is_kw(kw::ASC) {
                 self.advance();
                 Some(false)
-            } else if self.is_kw("DESC") {
+            } else if self.is_kw(kw::DESC) {
                 self.advance();
                 Some(true)
             } else {
@@ -1025,10 +1026,10 @@ impl<'sql> Parser<'sql> {
         let mut items = Vec::new();
         loop {
             let expr = self.parse_expr(prec::NONE)?;
-            let desc = if self.is_kw("ASC") {
+            let desc = if self.is_kw(kw::ASC) {
                 self.advance();
                 false
-            } else if self.is_kw("DESC") {
+            } else if self.is_kw(kw::DESC) {
                 self.advance();
                 true
             } else {
@@ -1054,7 +1055,7 @@ impl<'sql> Parser<'sql> {
                 offset: Some(first),
                 count,
             })
-        } else if self.is_kw("OFFSET") {
+        } else if self.is_kw(kw::OFFSET) {
             self.advance();
             let offset = self.parse_limit_option()?;
             Ok(Limit {
@@ -1123,7 +1124,7 @@ impl<'sql> Parser<'sql> {
         Ok(fields)
     }
 
-    fn parse_select_field(&mut self) -> PResult<(SelectField, Vec<u8>, Option<usize>)> {
+    fn parse_select_field(&mut self) -> PResult<(SelectField, Cow<'sql, [u8]>, Option<usize>)> {
         let start = self.peek().offset;
         let mut projection_offset = None;
         let field = if self.is_op("*") {
@@ -1150,9 +1151,9 @@ impl<'sql> Parser<'sql> {
         // Go `sf.SetText(p.connectionEncoding, strings.TrimSpace(..))`: the
         // client's exact bytes, which `Text()` decodes.
         let text = if end > start {
-            crate::raw_bytes::str_to_bytes(self.source[start..end].trim()).into_owned()
+            crate::raw_bytes::str_to_bytes(self.source[start..end].trim())
         } else {
-            Vec::new()
+            Cow::Borrowed(&[][..])
         };
         Ok((field, text, projection_offset))
     }
@@ -1210,28 +1211,28 @@ impl<'sql> Parser<'sql> {
     /// probe on this branch — because `is_alias_excluded_keyword` below
     /// (Go's `CanBeImplicitAlias` mirror) has never listed every reserved
     /// keyword, only the ones ambiguous as a BARE trailing word.
-    fn parse_opt_alias(&mut self) -> PResult<Option<String>> {
+    fn parse_opt_alias(&mut self) -> PResult<Option<tidb_ast::Name>> {
         // The lexer combines adjacent `AS OF` into one token for stale-read
         // grammar. In a select-field alias position there is no stale-read
         // production: this is still `AS` followed by the reserved word `OF`,
         // and Go rejects it through FieldAsName's Identifier gate.
-        if self.is_kw("AS OF") {
+        if self.is_kw(kw::AS_OF) {
             return Err(self.err_here("expected identifier after AS"));
         }
-        if self.is_kw("AS") {
+        if self.is_kw(kw::AS) {
             self.advance();
             return Ok(Some(self.parse_explicit_alias_name()?));
         }
         // Go `parseSelectField`: RETURNING is never an implicit field alias,
         // so that it can start a DML RETURNING clause (yacc:
         // FieldAsNameOpt %prec higherThanReturning).
-        if self.is_kw("RETURNING") {
+        if self.is_kw(kw::RETURNING) {
             return Ok(None);
         }
         Ok(self.take_implicit_alias())
     }
 
-    fn parse_opt_table_alias(&mut self) -> PResult<Option<String>> {
+    fn parse_opt_table_alias(&mut self) -> PResult<Option<tidb_ast::Name>> {
         self.parse_opt_table_alias_with(false)
     }
 
@@ -1243,15 +1244,15 @@ impl<'sql> Parser<'sql> {
     fn parse_opt_table_alias_with(
         &mut self,
         disallow_returning_alias: bool,
-    ) -> PResult<Option<String>> {
-        if self.is_kw("AS") {
+    ) -> PResult<Option<tidb_ast::Name>> {
+        if self.is_kw(kw::AS) {
             self.advance();
             if self.peek().kind == TokenKind::Str {
                 return Err(self.err_here("table alias must be an identifier"));
             }
             return Ok(Some(self.parse_explicit_alias_name()?));
         }
-        if disallow_returning_alias && self.is_kw("RETURNING") {
+        if disallow_returning_alias && self.is_kw(kw::RETURNING) {
             return Ok(None);
         }
         Ok(self.take_implicit_alias())
@@ -1277,20 +1278,20 @@ impl<'sql> Parser<'sql> {
         if text.eq_ignore_ascii_case("FETCH")
             || (text.eq_ignore_ascii_case("WINDOW")
                 && self.peek_n(n + 1).kind == TokenKind::Ident
-                && self.is_kw_at(n + 2, "AS"))
+                && self.is_kw_at(n + 2, kw::AS))
         {
             return None;
         }
         Some(text)
     }
 
-    fn take_implicit_alias(&mut self) -> Option<String> {
+    fn take_implicit_alias(&mut self) -> Option<tidb_ast::Name> {
         let name = if let Some(decoded) = self.lookahead_aliases.remove(&self.pos) {
-            decoded
+            decoded.into()
         } else {
             match self.implicit_alias_at(0)? {
-                Cow::Owned(decoded) => decoded,
-                Cow::Borrowed(name) => crate::normalize_identifier(Cow::Borrowed(name)),
+                Cow::Owned(decoded) => decoded.into(),
+                Cow::Borrowed(name) => crate::normalize_name(name),
             }
         };
         self.advance();
@@ -1303,7 +1304,7 @@ impl<'sql> Parser<'sql> {
     /// [`Parser::parse_opt_alias`]'s own doc).
     fn can_be_explicit_alias_name(&self) -> bool {
         matches!(self.peek().kind, TokenKind::Ident | TokenKind::Str)
-            || (self.peek().kind == TokenKind::Keyword && !crate::is_reserved(&self.peek().text))
+            || (self.peek().kind == TokenKind::Keyword && !crate::keyword_token_reserved(self.peek()))
     }
 
     /// Parses an EXPLICIT `AS name` alias name that MUST be present —
@@ -1311,7 +1312,7 @@ impl<'sql> Parser<'sql> {
     /// it is a genuine `ParseError`, not a silently-absent alias. See
     /// [`Parser::parse_opt_alias`]'s own doc for why this uses a
     /// different (broader) acceptance gate than [`Parser::take_implicit_alias`].
-    fn parse_explicit_alias_name(&mut self) -> PResult<String> {
+    fn parse_explicit_alias_name(&mut self) -> PResult<tidb_ast::Name> {
         if self.can_be_explicit_alias_name() {
             Ok(self.bump_alias_token())
         } else {
@@ -1322,12 +1323,12 @@ impl<'sql> Parser<'sql> {
     /// Consumes the current (already-validated-eligible) token as an
     /// alias name, decoding a string literal or normalizing an
     /// identifier/keyword as appropriate.
-    fn bump_alias_token(&mut self) -> String {
+    fn bump_alias_token(&mut self) -> tidb_ast::Name {
         let name = self.bump();
         if name.kind == TokenKind::Str {
-            self.decode_string(&name.text)
+            self.decode_string(&name.text).into()
         } else {
-            crate::normalize_identifier(name.text)
+            crate::normalize_name(&name.text)
         }
     }
 }
@@ -1354,94 +1355,94 @@ fn is_string_value_literal(expr: &Expr) -> bool {
 /// `SELECT 1 sum`/`SELECT 1 json`/`SELECT 1 binary` all parse fine).
 fn is_alias_excluded_keyword(name: &str) -> bool {
     matches!(
-        name.to_ascii_uppercase().as_str(),
-        "SELECT"
-            | "FROM"
-            | "WHERE"
-            | "GROUP"
-            | "ORDER"
-            | "LIMIT"
-            | "HAVING"
-            | "SET"
-            | "UPDATE"
-            | "DELETE"
-            | "INSERT"
-            | "INTO"
-            | "VALUES"
-            | "ON"
-            | "USING"
-            | "AS"
-            | "IF"
-            | "EXISTS"
-            | "JOIN"
-            | "INNER"
-            | "CROSS"
-            | "LEFT"
-            | "RIGHT"
-            | "NATURAL"
-            | "STRAIGHT_JOIN"
-            | "UNION"
-            | "EXCEPT"
-            | "INTERSECT"
-            | "USE"
-            | "IGNORE"
-            | "FORCE"
-            | "FETCH"
-            | "OFFSET"
-            | "FOR"
-            | "LOCK"
-            | "IN"
-            | "NOT"
-            | "AND"
-            | "OR"
-            | "IS"
-            | "NULL"
-            | "TRUE"
-            | "FALSE"
-            | "LIKE"
-            | "BETWEEN"
-            | "CASE"
-            | "WHEN"
-            | "THEN"
-            | "ELSE"
-            | "END"
-            | "CREATE"
-            | "ALTER"
-            | "DROP"
-            | "TABLE"
-            | "INDEX"
-            | "COLUMN"
-            | "PRIMARY"
-            | "KEY"
-            | "UNIQUE"
-            | "FOREIGN"
-            | "CHECK"
-            | "CONSTRAINT"
-            | "DEFAULT"
-            | "ALL"
-            | "DISTINCT"
+        crate::ascii_upper(&name).as_bytes(),
+        b"SELECT"
+            | b"FROM"
+            | b"WHERE"
+            | b"GROUP"
+            | b"ORDER"
+            | b"LIMIT"
+            | b"HAVING"
+            | b"SET"
+            | b"UPDATE"
+            | b"DELETE"
+            | b"INSERT"
+            | b"INTO"
+            | b"VALUES"
+            | b"ON"
+            | b"USING"
+            | b"AS"
+            | b"IF"
+            | b"EXISTS"
+            | b"JOIN"
+            | b"INNER"
+            | b"CROSS"
+            | b"LEFT"
+            | b"RIGHT"
+            | b"NATURAL"
+            | b"STRAIGHT_JOIN"
+            | b"UNION"
+            | b"EXCEPT"
+            | b"INTERSECT"
+            | b"USE"
+            | b"IGNORE"
+            | b"FORCE"
+            | b"FETCH"
+            | b"OFFSET"
+            | b"FOR"
+            | b"LOCK"
+            | b"IN"
+            | b"NOT"
+            | b"AND"
+            | b"OR"
+            | b"IS"
+            | b"NULL"
+            | b"TRUE"
+            | b"FALSE"
+            | b"LIKE"
+            | b"BETWEEN"
+            | b"CASE"
+            | b"WHEN"
+            | b"THEN"
+            | b"ELSE"
+            | b"END"
+            | b"CREATE"
+            | b"ALTER"
+            | b"DROP"
+            | b"TABLE"
+            | b"INDEX"
+            | b"COLUMN"
+            | b"PRIMARY"
+            | b"KEY"
+            | b"UNIQUE"
+            | b"FOREIGN"
+            | b"CHECK"
+            | b"CONSTRAINT"
+            | b"DEFAULT"
+            | b"ALL"
+            | b"DISTINCT"
             // Go's lexer maps DISTINCTROW to the same `distinct` token.
-            | "DISTINCTROW"
-            | "PARTITION"
-            | "WITH"
-            | "WINDOW"
-            | "OVER"
-            | "GROUPS"
-            | "ROW"
-            | "FUNCTION"
-            | "OF"
-            | "TABLESAMPLE"
+            | b"DISTINCTROW"
+            | b"PARTITION"
+            | b"WITH"
+            | b"WINDOW"
+            | b"OVER"
+            | b"GROUPS"
+            | b"ROW"
+            | b"FUNCTION"
+            | b"OF"
+            | b"TABLESAMPLE"
             // Window function names are reserved and cannot be aliases.
-            | "CUME_DIST"
-            | "DENSE_RANK"
-            | "FIRST_VALUE"
-            | "LAG"
-            | "LAST_VALUE"
-            | "LEAD"
-            | "NTH_VALUE"
-            | "NTILE"
-            | "PERCENT_RANK"
-            | "RANK"
-            | "ROW_NUMBER"
+            | b"CUME_DIST"
+            | b"DENSE_RANK"
+            | b"FIRST_VALUE"
+            | b"LAG"
+            | b"LAST_VALUE"
+            | b"LEAD"
+            | b"NTH_VALUE"
+            | b"NTILE"
+            | b"PERCENT_RANK"
+            | b"RANK"
+            | b"ROW_NUMBER"
     )
 }

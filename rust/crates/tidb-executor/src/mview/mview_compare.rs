@@ -20,10 +20,6 @@
 //! table.
 
 use super::mview_refresh::MviewRefreshExec as _;
-use super::mlog_purge::MlogPurgeExec as _;
-use super::mv_refresh_observability::MvRefreshObservabilityExec as _;
-use super::mview_task::MviewTaskExec as _;
-use super::mview_show::MviewShowExec as _;
 use std::collections::HashMap;
 
 use tidb_ast::CompareMaterializedViewStmt;
@@ -403,7 +399,7 @@ pub trait MviewCompareExec: MvSession {
             .columns
             .iter()
             .zip(names)
-            .map(|(column, name)| (name.names.column.original.clone(), column.ret_type.clone().unwrap_or_else(|| FieldType::new(tidb_datatype::FieldTypeCode::String))))
+            .map(|(column, name)| (name.names.column.original.to_string(), column.ret_type.clone().unwrap_or_else(|| FieldType::new(tidb_datatype::FieldTypeCode::String))))
             .collect();
         let summary = format_compare_materialized_view_summary(last_success_read_tso, diff_rows, &self.vars().session_time_zone());
         Ok(StmtOutput::Rows { columns, rows: vec![vec![Datum::String(tidb_datatype::StringDatum::new(summary, tidb_charset::Collation::Utf8Mb4Bin))]] })
@@ -428,14 +424,14 @@ pub trait MviewCompareExec: MvSession {
             return Ok(None);
         };
         let (schema, name) = match output.as_slice() {
-            [schema, name] => (schema.clone(), name.clone()),
+            [schema, name] => (schema.to_string(), name.to_string()),
             [name] if self.current_database().is_empty() => {
                 let _ = name;
                 return Err(DriverError::Mysql(MysqlError::from_terror(
                     &tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
                 )));
             }
-            [name] => (self.current_database().to_owned(), name.clone()),
+            [name] => (self.current_database().to_owned(), name.to_string()),
             _ => return Err(plain("compare materialized view: missing output table name")),
         };
         let catalog = self.refresh_latest_info_schema();

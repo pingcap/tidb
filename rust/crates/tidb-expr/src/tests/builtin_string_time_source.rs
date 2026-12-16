@@ -55,7 +55,7 @@ impl PacketWarnCtx {
 }
 
 impl Columns for PacketWarnCtx {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
 
@@ -110,7 +110,7 @@ impl UtcClockCtx {
 }
 
 impl Columns for UtcClockCtx {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
 
@@ -870,7 +870,7 @@ fn test_to_base64_gbk_session_rows() {
     struct GbkSession;
 
     impl crate::column_resolver::ColumnResolver for GbkSession {
-        fn resolve(&self, _path: &[String]) -> Option<(usize, FieldType, i64)> {
+        fn resolve(&self, _path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
             None
         }
 
@@ -884,7 +884,7 @@ fn test_to_base64_gbk_session_rows() {
     }
 
     impl Columns for GbkSession {
-        fn get(&self, _path: &[String]) -> Option<Datum> {
+        fn get(&self, _path: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 
@@ -1632,7 +1632,7 @@ impl tidb_expropt::AdvisoryLockContext for LockSession {
 }
 
 impl Columns for LockSession {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
 
@@ -1801,7 +1801,7 @@ fn test_date_zero_value_mode_rows() {
     }
 
     impl Columns for DateModeCtx {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 
@@ -2005,7 +2005,7 @@ fn test_day_of_month_zero_date_rows() {
     struct IgnoreZeroDateCtx;
 
     impl Columns for IgnoreZeroDateCtx {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 

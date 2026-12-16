@@ -24,7 +24,7 @@ fn column(path: &[&str]) -> Expr {
 }
 
 fn int(value: &str) -> Expr {
-    Expr::Int(value.to_string())
+    Expr::Int(tidb_ast::ToSmolStr::to_smolstr(&value))
 }
 
 fn string(value: &str) -> Expr {
@@ -33,7 +33,7 @@ fn string(value: &str) -> Expr {
 
 fn func(name: &str, args: Vec<Expr>) -> Expr {
     Expr::Func {
-        name: name.to_string(),
+        name: tidb_ast::ToSmolStr::to_smolstr(&name),
         args,
         origin_position: 0,
     }
@@ -41,8 +41,8 @@ fn func(name: &str, args: Vec<Expr>) -> Expr {
 
 fn generic(schema: &str, name: &str, args: Vec<Expr>) -> Expr {
     Expr::GenericFuncCall {
-        schema: schema.to_string(),
-        name: name.to_string(),
+        schema: tidb_ast::ToSmolStr::to_smolstr(&schema),
+        name: tidb_ast::ToSmolStr::to_smolstr(&name),
         args,
         origin_position: 0,
     }
@@ -89,7 +89,7 @@ fn window(
     over: WindowOver,
 ) -> Expr {
     Expr::Window {
-        name: name.to_string(),
+        name: tidb_ast::ToSmolStr::to_smolstr(&name),
         args,
         distinct,
         ignore_nulls,
@@ -111,7 +111,7 @@ fn functions_visitor_cover() {
     let mut trees = [
         Expr::Aggregate {
             written: None,
-            name: "SUM".to_string(),
+            name: "SUM".into(),
             distinct: false,
             args: vec![value.clone()],
         },
@@ -140,7 +140,7 @@ fn rank_over_partition_a_with_arg(arg: Expr) -> Expr {
         false,
         false,
         false,
-        WindowOver::Def(WindowDef {
+        WindowOver::def(WindowDef {
             base: None,
             spec: WindowSpec {
                 partition_by: vec![column(&["a"])],
@@ -159,7 +159,7 @@ fn func_call_expr_restore() {
         (
             Expr::Aggregate {
                 written: None,
-                name: "JSON_ARRAYAGG".to_string(),
+                name: "JSON_ARRAYAGG".into(),
                 distinct: false,
                 args: vec![column(&["attribute"])],
             },
@@ -168,7 +168,7 @@ fn func_call_expr_restore() {
         (
             Expr::Aggregate {
                 written: None,
-                name: "JSON_OBJECTAGG".to_string(),
+                name: "JSON_OBJECTAGG".into(),
                 distinct: false,
                 args: vec![column(&["attribute"]), column(&["value"])],
             },
@@ -182,7 +182,7 @@ fn func_call_expr_restore() {
             "ABS(-1024)",
         ),
         (
-            func("ACOS", vec![Expr::Decimal("3.14".to_string())]),
+            func("ACOS", vec![Expr::Decimal("3.14".into())]),
             "ACOS(3.14)",
         ),
         (func("CONV", vec![string("a"), int("16"), int("2")]), "CONV(_UTF8MB4'a', 16, 2)"),
@@ -477,7 +477,7 @@ fn trim(expr: &str, remstr: &str, direction: TrimDirection) -> Expr {
 fn agg(name: &str, distinct: bool, args: Vec<Expr>) -> Expr {
     Expr::Aggregate {
         written: None,
-        name: name.to_string(),
+        name: tidb_ast::ToSmolStr::to_smolstr(&name),
         distinct,
         args,
     }
@@ -636,16 +636,16 @@ fn aggregate_func_expr_restore() {
     ];
     for (order_by, separator, want) in group_cases {
         let typed = TypedString {
-            value: separator.unwrap_or(",").to_string(),
-            charset: String::new(),
-            collation: String::new(),
+            value: separator.unwrap_or(",").into(),
+            charset: tidb_ast::Name::default(),
+            collation: tidb_ast::Name::default(),
         };
         let expr = Expr::GroupConcat {
             written: None,
             distinct: false,
             args: vec![column(&["a"])],
             order_by,
-            separator: typed,
+            separator: Box::new(typed),
         };
         assert_eq!(expr.restore(), want);
     }
@@ -660,7 +660,7 @@ fn window_func_expr_restore() {
         frame: None,
     };
     let named_base_w =
-        || WindowOver::Def(WindowDef {
+        || WindowOver::def(WindowDef {
             base: Some("w".to_string()),
             spec: WindowSpec {
                 partition_by: Vec::new(),
@@ -670,7 +670,7 @@ fn window_func_expr_restore() {
         });
     let cases: [(Expr, &str); 10] = [
         (
-            window("RANK", Vec::new(), false, false, false, WindowOver::Name("w".to_string())),
+            window("RANK", Vec::new(), false, false, false, WindowOver::Name("w".into())),
             "RANK() OVER `w`",
         ),
         (
@@ -680,7 +680,7 @@ fn window_func_expr_restore() {
                 false,
                 false,
                 false,
-                WindowOver::Def(WindowDef {
+                WindowOver::def(WindowDef {
                     base: None,
                     spec: partition_a_spec(),
                 }),
@@ -689,20 +689,20 @@ fn window_func_expr_restore() {
         ),
         // DISTINCT / DISTINCTROW / DISTINCT ALL store the same flag.
         (
-            window("MAX", vec![column(&["a"])], true, false, false, WindowOver::Def(WindowDef { base: None, spec: partition_a_spec() })),
+            window("MAX", vec![column(&["a"])], true, false, false, WindowOver::def(WindowDef { base: None, spec: partition_a_spec() })),
             "MAX(DISTINCT `a`) OVER (PARTITION BY `a`)",
         ),
         (
-            window("MAX", vec![column(&["a"])], true, false, false, WindowOver::Def(WindowDef { base: None, spec: partition_a_spec() })),
+            window("MAX", vec![column(&["a"])], true, false, false, WindowOver::def(WindowDef { base: None, spec: partition_a_spec() })),
             "MAX(DISTINCT `a`) OVER (PARTITION BY `a`)",
         ),
         (
-            window("MAX", vec![column(&["a"])], true, false, false, WindowOver::Def(WindowDef { base: None, spec: partition_a_spec() })),
+            window("MAX", vec![column(&["a"])], true, false, false, WindowOver::def(WindowDef { base: None, spec: partition_a_spec() })),
             "MAX(DISTINCT `a`) OVER (PARTITION BY `a`)",
         ),
         // A bare ALL collapses away entirely.
         (
-            window("MAX", vec![column(&["a"])], false, false, false, WindowOver::Def(WindowDef { base: None, spec: partition_a_spec() })),
+            window("MAX", vec![column(&["a"])], false, false, false, WindowOver::def(WindowDef { base: None, spec: partition_a_spec() })),
             "MAX(`a`) OVER (PARTITION BY `a`)",
         ),
         (
@@ -724,12 +724,12 @@ fn window_func_expr_restore() {
                 false,
                 false,
                 false,
-                WindowOver::Name("w".to_string()),
+                WindowOver::Name("w".into()),
             ),
             "FIRST_VALUE(`val`) OVER `w`",
         ),
         (
-            window("NTH_VALUE", vec![column(&["val"]), int("233")], false, true, true, WindowOver::Name("w".to_string())),
+            window("NTH_VALUE", vec![column(&["val"]), int("233")], false, true, true, WindowOver::Name("w".into())),
             "NTH_VALUE(`val`, 233) FROM LAST IGNORE NULLS OVER `w`",
         ),
         // `FROM FIRST` is the silent default.

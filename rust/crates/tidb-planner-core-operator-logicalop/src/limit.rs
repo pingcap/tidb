@@ -134,7 +134,7 @@ impl LogicalLimit {
     /// Go `LogicalLimit.BuildKeyInfo(selfSchema, childSchema)`
     /// (`logical_limit.go:98`): the schema producer's key propagation, then
     /// `LIMIT 1` is at most one row.
-    pub fn build_key_info(&mut self, self_schema: &mut Schema, child_schema: &[Schema]) {
+    pub fn build_key_info(&mut self, self_schema: &mut Schema, child_schema: &[std::sync::Arc<Schema>]) {
         schema_producer::propagate_child_keys(self_schema, child_schema);
         if self.count == 1 {
             self.base.set_max_one_row(true);

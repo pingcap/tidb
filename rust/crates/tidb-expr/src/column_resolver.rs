@@ -90,7 +90,7 @@ pub trait MatchAgainstPlanCtx {
     fn mark_non_viable_fts_match(&self);
     /// Go `ftsNativeViable`'s test of one matched column: its table has an
     /// available TiFlash replica and a public FULLTEXT index on the column.
-    fn fts_native_viable_column(&self, path: &[String]) -> bool;
+    fn fts_native_viable_column(&self, path: &[tidb_ast::Name]) -> bool;
 }
 
 /// Resolves a dotted column path to an output column, standing in for the
@@ -119,7 +119,7 @@ pub trait ColumnResolver {
 
     /// Resolves `path` (e.g. `["t", "a"]` or `["a"]`) to
     /// `(row index, result type, unique id)`, or `None` when unknown.
-    fn resolve(&self, path: &[String]) -> Option<(usize, FieldType, i64)>;
+    fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)>;
 
     /// Go's session user-variable owner: declared types are resolved at build time.
     fn user_vars(&self) -> Option<&tidb_variable::user_vars::UserVars> {
@@ -150,7 +150,7 @@ pub trait ColumnResolver {
     /// The default combines `(index, type, unique id)` with the optional
     /// source name. Overrides return all metadata in one lookup; rewriting
     /// does not resolve the name again after receiving a complete column.
-    fn resolve_column(&self, path: &[String]) -> Option<Column> {
+    fn resolve_column(&self, path: &[tidb_ast::Name]) -> Option<Column> {
         let (index, ret_type, unique_id) = self.resolve(path)?;
         let mut col = Column::new(unique_id, ret_type);
         col.index = index as i64;
@@ -162,7 +162,7 @@ pub trait ColumnResolver {
     /// plan-aware rewriter produces. Ordinary scopes return a plain column;
     /// a nested-query scope may override this with a `CorrelatedColumn` that
     /// retains the outer binding identity.
-    fn resolve_expression(&self, path: &[String]) -> Option<Expression> {
+    fn resolve_expression(&self, path: &[tidb_ast::Name]) -> Option<Expression> {
         self.resolve_column(path).map(Expression::Column)
     }
 
@@ -176,14 +176,14 @@ pub trait ColumnResolver {
 
     /// The name Go's `toColumn` quotes for a column that resolved to nothing:
     /// `v.String()`, the reference as written.
-    fn unknown_column_name(&self, path: &[String]) -> String {
+    fn unknown_column_name(&self, path: &[tidb_ast::Name]) -> String {
         path.join(".")
     }
 
     /// Go `toColumn`'s answer for a column no scope resolves: by default
     /// `ErrUnknownColumn` over [`Self::unknown_column_name`] in
     /// [`Self::clause_message`].
-    fn unknown_column_error(&self, path: &[String]) -> EvalError {
+    fn unknown_column_error(&self, path: &[tidb_ast::Name]) -> EvalError {
         EvalError::UnknownColumnInClause(self.unknown_column_name(path), self.clause_message())
     }
 
@@ -192,7 +192,7 @@ pub trait ColumnResolver {
     /// crosses a Projection or aggregate boundary; execution still binds by
     /// index and unique id. Resolvers without source-name metadata keep the
     /// empty default.
-    fn orig_name(&self, _path: &[String]) -> Option<String> {
+    fn orig_name(&self, _path: &[tidb_ast::Name]) -> Option<tidb_ast::Name> {
         None
     }
 
@@ -200,7 +200,7 @@ pub trait ColumnResolver {
     /// represents. Go uses this for an evaluated scalar subquery: its
     /// `Constant` keeps `SubqueryRefID` for EXPLAIN, while estimation and
     /// execution consume the ordinary datum.
-    fn resolve_constant(&self, _path: &[String]) -> Option<Expression> {
+    fn resolve_constant(&self, _path: &[tidb_ast::Name]) -> Option<Expression> {
         None
     }
 
@@ -216,14 +216,14 @@ pub trait ColumnResolver {
     /// DML planner prepared. A default implementation keeps ordinary query
     /// resolvers unaware of write-only metadata; write resolvers override it
     /// after materializing defaults in Go's planning order.
-    fn resolve_default(&self, _path: &[String]) -> Option<Expression> {
+    fn resolve_default(&self, _path: &[tidb_ast::Name]) -> Option<Expression> {
         None
     }
 
     /// Go `evalDefaultExprWithPlanCtx`: `DEFAULT(column)` inside a query,
     /// resolved through the plan's name scopes with Go's own errors (1052,
     /// 1054, 1364). `None` leaves the leaf to [`Self::resolve_default`].
-    fn resolve_default_in_query(&self, _path: &[String]) -> Option<Result<Expression, EvalError>> {
+    fn resolve_default_in_query(&self, _path: &[tidb_ast::Name]) -> Option<Result<Expression, EvalError>> {
         None
     }
 
@@ -233,7 +233,7 @@ pub trait ColumnResolver {
     /// INSERT's ON DUPLICATE KEY UPDATE resolves `insertPlan.TableColNames`
     /// instead, which its resolver overrides this with. Outside that scope
     /// the function reads an empty `CurrInsertValues` and answers NULL.
-    fn resolve_values(&self, path: &[String]) -> Option<(usize, FieldType)> {
+    fn resolve_values(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType)> {
         let (index, field_type, _) = self.resolve(path)?;
         Some((index, field_type))
     }
@@ -364,7 +364,7 @@ impl<T: ColumnResolver + ?Sized> ColumnResolver for &T {
     fn default_collation_for_utf8mb4(&self) -> String {
         (**self).default_collation_for_utf8mb4()
     }
-    fn unknown_column_error(&self, path: &[String]) -> EvalError {
+    fn unknown_column_error(&self, path: &[tidb_ast::Name]) -> EvalError {
         (**self).unknown_column_error(path)
     }
     fn user_vars(&self) -> Option<&tidb_variable::user_vars::UserVars> {
@@ -381,40 +381,40 @@ impl<T: ColumnResolver + ?Sized> ColumnResolver for &T {
         (**self).roll_expand_grouping(args)
     }
 
-    fn resolve(&self, path: &[String]) -> Option<(usize, FieldType, i64)> {
+    fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
         (**self).resolve(path)
     }
-    fn resolve_column(&self, path: &[String]) -> Option<Column> {
+    fn resolve_column(&self, path: &[tidb_ast::Name]) -> Option<Column> {
         (**self).resolve_column(path)
     }
-    fn resolve_expression(&self, path: &[String]) -> Option<Expression> {
+    fn resolve_expression(&self, path: &[tidb_ast::Name]) -> Option<Expression> {
         (**self).resolve_expression(path)
     }
     fn clause_message(&self) -> &'static str {
         (**self).clause_message()
     }
-    fn unknown_column_name(&self, path: &[String]) -> String {
+    fn unknown_column_name(&self, path: &[tidb_ast::Name]) -> String {
         (**self).unknown_column_name(path)
     }
     fn param_value(&self, order: usize) -> Result<Datum, EvalError> {
         (**self).param_value(order)
     }
-    fn orig_name(&self, path: &[String]) -> Option<String> {
+    fn orig_name(&self, path: &[tidb_ast::Name]) -> Option<tidb_ast::Name> {
         (**self).orig_name(path)
     }
-    fn resolve_constant(&self, path: &[String]) -> Option<Expression> {
+    fn resolve_constant(&self, path: &[tidb_ast::Name]) -> Option<Expression> {
         (**self).resolve_constant(path)
     }
     fn has_resolved_constants(&self) -> bool {
         (**self).has_resolved_constants()
     }
-    fn resolve_default(&self, path: &[String]) -> Option<Expression> {
+    fn resolve_default(&self, path: &[tidb_ast::Name]) -> Option<Expression> {
         (**self).resolve_default(path)
     }
-    fn resolve_default_in_query(&self, path: &[String]) -> Option<Result<Expression, EvalError>> {
+    fn resolve_default_in_query(&self, path: &[tidb_ast::Name]) -> Option<Result<Expression, EvalError>> {
         (**self).resolve_default_in_query(path)
     }
-    fn resolve_values(&self, path: &[String]) -> Option<(usize, FieldType)> {
+    fn resolve_values(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType)> {
         (**self).resolve_values(path)
     }
     fn time_zone(&self) -> tidb_datatype::SessionTimeZone {
@@ -495,7 +495,7 @@ impl ZonedNoResolver {
 }
 
 impl ColumnResolver for ZonedNoResolver {
-    fn resolve(&self, _path: &[String]) -> Option<(usize, FieldType, i64)> {
+    fn resolve(&self, _path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
         None
     }
 
@@ -529,7 +529,7 @@ impl ColumnResolver for ContextResolver<'_> {
         self.0.param_value(order)
     }
 
-    fn resolve(&self, _path: &[String]) -> Option<(usize, FieldType, i64)> {
+    fn resolve(&self, _path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
         None
     }
 
@@ -581,7 +581,7 @@ impl ColumnResolver for ContextResolver<'_> {
 pub struct NoResolver;
 
 impl ColumnResolver for NoResolver {
-    fn resolve(&self, _path: &[String]) -> Option<(usize, FieldType, i64)> {
+    fn resolve(&self, _path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
         None
     }
 

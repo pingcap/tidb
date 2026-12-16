@@ -1267,10 +1267,11 @@ mod tests {
             tbl_info: None,
             partition: None,
             index_id: None,
-            access_cols: access_cols.then_some(vec![column]),
+            access_cols: access_cols.then_some(std::sync::Arc::new(vec![column])),
             ranges: Vec::new(),
             range_rebuild: None,
             select_lock: None,
+            exec_memo: Default::default(),
         })
     }
 
@@ -1347,7 +1348,7 @@ mod tests {
         let scan = || {
             let mut topn_base = BasePhysicalPlan::with_id(2, "TopN", 0);
             topn_base.base.set_stats(Some(StatsInfo::new(10.0, [])));
-            topn_base.base.set_schema(base.base.schema().cloned());
+            topn_base.base.set_schema_shared(base.base.schema_shared().cloned());
             topn_base.set_children(vec![PhysicalPlan::TableScan(
                 tidb_planner_core_operator_physicalop::PhysicalTableScan {
                     base: base.clone(),

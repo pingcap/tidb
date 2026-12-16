@@ -43,14 +43,14 @@
 //!
 //! **A marker is a reserved column name substituted INTO the AST in place of
 //! the node it stands for.** The pass that PRODUCES an output column rewrites
-//! the sub-expression into `Expr::Column(vec![marker_name])`; a later pass
+//! the sub-expression into `Expr::Column(tidb_ast::name_path([marker_name]))`; a later pass
 //! reading that clause decodes the name back to `(kind, index)` and binds it
 //! to the column at that index of the producing operator's schema.
 //!
 //! This is not invented here. `tidb-executor`'s driver already made exactly
 //! this call and has shipped on it: `driver/agg_build.rs:787`
 //! `substitute_aggregates` walks a clause and replaces each aggregate call
-//! with `Expr::Column(vec![name])` naming the aggregation output it just
+//! with `Expr::Column(tidb_ast::name_path([name]))` naming the aggregation output it just
 //! appended (`agg_build.rs:662` for `GROUPING()`, and the same for every
 //! `AggFunc`), and `:818` / `:830` (`hoisted_window_index`,
 //! `expr_has_hoisted_window`) READ those markers back out by name. Harvesting
@@ -223,7 +223,7 @@ impl PlanMarker {
     /// The AST node a producing pass substitutes IN, per rule 2.
     #[must_use]
     pub fn as_expr(self) -> Expr {
-        Expr::Column(vec![self.encode()])
+        Expr::Column(tidb_ast::name_path([self.encode()]))
     }
 
     /// The inverse of [`Self::encode`]; `None` for any text that is not a
@@ -337,16 +337,16 @@ mod tests {
         assert!(!is_marker_name("#agg#x"));
 
         // Rule 2: only a single-segment column path can be a marker.
-        let qualified = Expr::Column(vec!["t".to_owned(), "#agg#0".to_owned()]);
+        let qualified = Expr::Column(tidb_ast::name_path(["t", "#agg#0"]));
         assert!(PlanMarker::from_expr(&qualified).is_none());
-        assert!(PlanMarker::from_expr(&Expr::Int("1".to_owned())).is_none());
+        assert!(PlanMarker::from_expr(&Expr::Int("1".into())).is_none());
     }
 
     #[test]
     fn test_substitute_returns_the_replaced_node() {
-        let mut expr = Expr::Column(vec!["a".to_owned()]);
+        let mut expr = Expr::Column(tidb_ast::name_path(["a"]));
         let replaced = substitute(&mut expr, PlanMarker::new(MarkerKind::Total, 4));
-        assert_eq!(replaced, Expr::Column(vec!["a".to_owned()]));
+        assert_eq!(replaced, Expr::Column(tidb_ast::name_path(["a"])));
         assert_eq!(
             PlanMarker::from_expr(&expr),
             Some(PlanMarker::new(MarkerKind::Total, 4))

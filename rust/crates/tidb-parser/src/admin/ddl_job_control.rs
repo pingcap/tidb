@@ -15,28 +15,29 @@
 //! Go's shared `ADMIN {CANCEL|PAUSE|RESUME} DDL JOBS` parser leaf.
 
 use tidb_ast::{AdminDdlJobControlKind, AdminDdlJobControlStmt};
+use tidb_lexer::kw;
 use tidb_lexer::TokenKind;
 
 use crate::{PResult, Parser};
 
 pub(super) fn parse(parser: &mut Parser) -> PResult<Option<AdminDdlJobControlStmt>> {
-    let kind = if parser.is_kw_at(1, "CANCEL") {
+    let kind = if parser.is_kw_at(1, kw::CANCEL) {
         AdminDdlJobControlKind::Cancel
-    } else if parser.is_kw_at(1, "PAUSE") {
+    } else if parser.is_kw_at(1, kw::PAUSE) {
         AdminDdlJobControlKind::Pause
-    } else if parser.is_kw_at(1, "RESUME") {
+    } else if parser.is_kw_at(1, kw::RESUME) {
         AdminDdlJobControlKind::Resume
     } else {
         return Ok(None);
     };
 
-    if !parser.is_kw_at(2, "DDL") {
+    if !parser.is_kw_at(2, kw::DDL) {
         return Ok(None);
     }
 
-    parser.expect_kw("ADMIN")?;
+    parser.expect_kw(kw::ADMIN)?;
     parser.bump(); // CANCEL, PAUSE, or RESUME
-    parser.expect_kw("DDL")?;
+    parser.expect_kw(kw::DDL)?;
 
     // Keep Go's `parseAdminDDLJobs` transit exactly: it calls `next()` for
     // this token without checking its spelling, then restores it as `JOBS`.

@@ -999,7 +999,7 @@ where
         let context = tidb_kv::RunInNewTxnContext {
             request_source: Some(tidb_kv::RequestSource {
                 internal: true,
-                source_type: tidb_kv::INTERNAL_DIST_TASK.to_owned(),
+                source_type: std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_DIST_TASK),
                 explicit_source_type: String::new(),
             }),
         };
@@ -1554,7 +1554,7 @@ impl tidb_kv::storage::KvStorage for ClusterKvStorage {
         let context = tidb_kv::RunInNewTxnContext {
             request_source: Some(tidb_kv::RequestSource {
                 internal: true,
-                source_type: source_type.to_owned(),
+                source_type: source_type.to_owned().into(),
                 ..tidb_kv::RequestSource::default()
             }),
         };
@@ -1626,7 +1626,7 @@ impl tidb_kv::NewTxnTransaction for ClusterWriteTxn {
                 self.request_source.internal = internal;
             }
             (OptionKey::RequestSourceType, TxnOptionValue::String(source_type)) => {
-                self.request_source.source_type = source_type;
+                self.request_source.source_type = source_type.into();
             }
             (OptionKey::ExplicitRequestSourceType, TxnOptionValue::String(source_type)) => {
                 self.request_source.explicit_source_type = source_type;
@@ -1775,7 +1775,7 @@ impl tidb_kv::NewTxnTransaction for ClusterNewTxn {
                 self.request_source.internal = internal;
             }
             (OptionKey::RequestSourceType, TxnOptionValue::String(source_type)) => {
-                self.request_source.source_type = source_type;
+                self.request_source.source_type = source_type.into();
             }
             (OptionKey::ExplicitRequestSourceType, TxnOptionValue::String(source_type)) => {
                 self.request_source.explicit_source_type = source_type;

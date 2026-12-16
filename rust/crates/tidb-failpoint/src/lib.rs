@@ -138,6 +138,38 @@ pub fn enable(name: &str, terms: &str) -> Result<(), String> {
     configure(|| fail::cfg(name, &go_panic_terms(terms)))
 }
 
+/// Go failpoint's `init`: `GO_FAILPOINTS` is
+/// `<FAILPOINT>=<TERMS>[;<FAILPOINT>=<TERMS>;...]`; an entry that does not
+/// split into exactly two parts on `=`, or whose terms do not parse, is Go's
+/// "bad failpoint" (the process exits). A build without the `failpoints`
+/// feature has no failpoint sites, so it checks the format only.
+///
+/// # Errors
+/// Go's message for the first bad entry.
+fn init_from_env_str(spec: &str) -> Result<(), String> {
+    for fp in spec.split(';') {
+        let fp_terms: Vec<&str> = fp.split('=').collect();
+        let [name, terms] = fp_terms[..] else {
+            return Err(format!("bad failpoint {fp:?}"));
+        };
+        if cfg!(feature = "failpoints") {
+            enable(name, terms).map_err(|error| format!("bad failpoint {error}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Go failpoint's `init`: enables each failpoint `GO_FAILPOINTS` names.
+///
+/// # Errors
+/// Go's "bad failpoint" message; Go then exits with status 1.
+pub fn init_from_env() -> Result<(), String> {
+    match std::env::var("GO_FAILPOINTS") {
+        Ok(spec) if !spec.is_empty() => init_from_env_str(&spec),
+        _ => Ok(()),
+    }
+}
+
 /// Go failpoint `actPanic`: `panic(fmt.Sprintf("failpoint panic: %v", val))`
 /// with a value, `panic("failpoint panic")` without. `fail` panics with the
 /// action's raw argument (or its own text), so each `panic` term is given
@@ -164,28 +196,6 @@ fn go_panic_terms(terms: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("->")
-}
-
-/// Go's `failpoint` package `init`: the failpoints `GO_FAILPOINTS` names
-/// (`name=terms;name=terms`), enabled before the process starts its work. A
-/// build without failpoints ignores the variable.
-///
-/// # Errors
-/// An entry does not parse.
-pub fn enable_from_env() -> Result<(), String> {
-    if !cfg!(feature = "failpoints") {
-        return Ok(());
-    }
-    let Ok(value) = std::env::var("GO_FAILPOINTS") else {
-        return Ok(());
-    };
-    for entry in value.split(';').filter(|entry| !entry.trim().is_empty()) {
-        let (name, terms) = entry
-            .split_once('=')
-            .ok_or_else(|| format!("GO_FAILPOINTS entry {entry:?} has no `=`"))?;
-        enable(name.trim(), terms.trim())?;
-    }
-    Ok(())
 }
 
 /// The functions `enable_call` registers, by failpoint name.
@@ -372,5 +382,22 @@ mod tests {
             assert_eq!(site("a"), Some("a".to_owned()));
         }
         assert_eq!(site("a"), None);
+    }
+
+    #[test]
+    fn init_from_env_enables_each_entry_and_refuses_go_bad_failpoints() {
+        let fp1 = "github.com/pingcap/tidb/pkg/server/enableTestAPI";
+        let fp2 = "github.com/pingcap/tidb/pkg/failpoint/envInit";
+        init_from_env_str(&format!("{fp1}=return;{fp2}=return(7)")).unwrap();
+        assert!(eval(fp1).is_some());
+        assert_eq!(eval(fp2).map(|v| v.int()), Some(7));
+        disable(fp1);
+        disable(fp2);
+        // Go splits on ';' and '=' as is: a trailing ';' leaves an empty
+        // entry, and a missing '=' leaves one part.
+        assert_eq!(init_from_env_str(&format!("{fp1}=return;")), Err("bad failpoint \"\"".to_owned()));
+        assert_eq!(init_from_env_str("missing_equals"), Err("bad failpoint \"missing_equals\"".to_owned()));
+        assert!(init_from_env_str(&format!("{fp1}=return(1)=2")).is_err());
+        disable(fp1);
     }
 }

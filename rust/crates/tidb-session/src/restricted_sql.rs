@@ -97,6 +97,13 @@ impl Session {
     /// variables an internal session copies from it now.
     pub(crate) fn restricted_sql_issuer(&self) -> Arc<RestrictedSqlIssuer> {
         use tidb_vardef::tidb_vars::{TIDB_OPT_USE_INVISIBLE_INDEXES, TIDB_SKIP_MISSING_PARTITION_STATS};
+        // Both inherited variables are session-scoped, so the variable
+        // table's generation is a complete key: an unchanged session skips
+        // the refresh.
+        let refreshed_from = (self.vars.generation(), Arc::as_ptr(&self.inspection_table_cache) as *const () as usize);
+        if self.statement_handles.restricted_sql_issuer_refreshed.get() == Some(refreshed_from) {
+            return Arc::clone(&self.restricted_sql_issuer);
+        }
         let mut state = self.restricted_sql_issuer.state();
         let names = [TIDB_OPT_USE_INVISIBLE_INDEXES, TIDB_SKIP_MISSING_PARTITION_STATS];
         let values = names.map(|name| self.vars.system_value(name).unwrap_or_default());
@@ -110,6 +117,7 @@ impl Session {
             state.inspection_table_cache = Some(Arc::clone(&self.inspection_table_cache));
         }
         drop(state);
+        self.statement_handles.restricted_sql_issuer_refreshed.set(Some(refreshed_from));
         Arc::clone(&self.restricted_sql_issuer)
     }
 
@@ -125,6 +133,13 @@ impl Session {
     /// Go `GetRestrictedSQLExecutor`'s backing: what the node installs.
     pub fn set_restricted_sql_executor(&mut self, executor: Arc<dyn RestrictedSqlExecutor>) {
         self.restricted_sql_executor = Some(executor);
+    }
+
+    /// The address of the installed executor, 0 when none is.
+    pub(crate) fn restricted_sql_executor_identity(&self) -> usize {
+        self.restricted_sql_executor
+            .as_ref()
+            .map_or(0, |executor| Arc::as_ptr(executor) as *const () as usize)
     }
 
     /// The installed executor, which retriever snapshots carry.

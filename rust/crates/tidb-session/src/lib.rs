@@ -40,7 +40,7 @@ use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use tidb_ast::Stmt;
-use tidb_datatype::{Datum, FieldType};
+use tidb_datatype::Datum;
 use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_driver_error::DriverError;
 use tidb_mathutil::MysqlRng;
@@ -585,7 +585,7 @@ pub struct Session {
     /// `ROW_COUNT()` promotion that a routed statement does not reach
     /// through the executor's own boundary.
     routed_statement_kind: Option<crate::classify::StatementKind>,
-    previous_summary_statement: Option<(String, String)>,
+    previous_summary_statement: Option<(String, tidb_parser::Digest)>,
     statement_stats: Arc<tidb_topsql_stmtstats::StatementStats>,
     /// Go's statement ctx values (`RUDetails`, resource-group taggers) of the
     /// statement that runs, shared with its transactions and requests.
@@ -1447,8 +1447,8 @@ impl Session {
     /// must precede the fused Rust session runner to carry the locked value.
     #[doc(hidden)]
     pub fn notify_before_executor_first_run(&self) {
-        if let Some(observer) = self.statement_phase_observer() {
-            observer(tidb_sessionctx::StatementPhase::ExecutorReady);
+        if let Some(hooks) = self.statement_hooks() {
+            hooks.phase(tidb_sessionctx::StatementPhase::ExecutorReady);
         }
         if self
             .executor_first_run_breakpoint
@@ -1519,7 +1519,6 @@ mod stmt_ctx_session;
 mod tiflash_cluster;
 mod execute_prepared;
 pub use binding_arm::GlobalBindingWriter;
-use tidb_bindinfo::binding_cache;
 use tidb_executor::blacklist;
 /// Go `pkg/testkit` for this crate's tests and its integration suites.
 #[cfg(any(test, feature = "testkit"))]
@@ -1578,7 +1577,7 @@ mod user_table;
 mod variables;
 mod warnings;
 pub(crate) use classify::{
-    statement_kind_of, statement_priority_of, StatementKind,
+    statement_kind_of, StatementKind,
 };
 pub use classify::StmtKind;
 pub use prepared_ast::PreparedAst;
@@ -1777,6 +1776,7 @@ impl Session {
             tidb_domain::cluster_topology::ClusterTopology::new(Arc::clone(&syncer), None),
         ));
         self.server_info_syncer = Some(syncer);
+        self.statement_handles.tiflash_cluster = std::sync::OnceLock::new();
     }
 
     /// Go `SessionVars.GetReplicaRead`: replica read only serves a read-only
@@ -1835,6 +1835,7 @@ impl Session {
         client: Arc<tidb_executor::cluster_diagnostics::ClusterDiagnosticsClient>,
     ) {
         self.cluster_diagnostics = Some(client);
+        self.statement_handles.tiflash_cluster = std::sync::OnceLock::new();
     }
 
     /// Installs the shared outgoing TiDB coprocessor capability.
@@ -1879,10 +1880,37 @@ impl Session {
     /// view's body included -- joins the transaction's map at the node's
     /// schema version then. `None` when this statement locks nothing.
     pub(crate) fn mdl_related_table_recorder(&self) -> Option<tidb_variable::MdlRelatedTableRecorder> {
+        fn addr<T: ?Sized>(handle: &std::sync::Arc<T>) -> usize {
+            std::sync::Arc::as_ptr(handle) as *const () as usize
+        }
         let mode = self.mdl_statement_locks;
         if mode == MdlStatementLocks::Off {
             return None;
         }
+        // The recorder depends on these alone: statements share it until one
+        // changes.
+        let key = [
+            addr(self.mdl_related_tables.as_ref()?),
+            addr(&self.mdl_statement_tables),
+            self.cluster_schema_version.as_ref().map_or(0, addr),
+            self.process.as_ref().map_or(0, |process| std::ptr::from_ref(process.registry()) as usize),
+            self.process.as_ref().map_or(0, |process| process.id() as usize),
+        ];
+        let mut cached = self.statement_handles.mdl_recorder.borrow_mut();
+        if let Some((cached_mode, built_from, recorder)) = &*cached {
+            if *cached_mode == mode && *built_from == key {
+                return Some(std::sync::Arc::clone(recorder));
+            }
+        }
+        let recorder = self.build_mdl_related_table_recorder(mode)?;
+        *cached = Some((mode, key, std::sync::Arc::clone(&recorder)));
+        Some(recorder)
+    }
+
+    fn build_mdl_related_table_recorder(
+        &self,
+        mode: MdlStatementLocks,
+    ) -> Option<tidb_variable::MdlRelatedTableRecorder> {
         let sink = self.mdl_related_tables.clone()?;
         let locked = self.mdl_statement_tables.clone();
         let version = self.cluster_schema_version.clone();
@@ -2044,6 +2072,7 @@ impl Session {
         collector: std::sync::Arc<tidb_stats_handle_usage::SessionStatsItem>,
     ) {
         self.stats_collector = Some(collector);
+        self.statement_handles.column_stats_usage = std::sync::OnceLock::new();
     }
 
     /// Publishes Go's committed `TxnCtx.TableDeltaMap` to the session collector.
@@ -4496,21 +4525,14 @@ impl Session {
 impl PipelinedDmlDecision {
     fn from_session(session: &Session) -> Self {
         let this = session;
-        let on = |name: &str| this.vars.system_value(name).is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value));
-        let dml_batch_size = this
-            .vars
-            .system_value(tidb_vardef::tidb_vars::TIDB_DML_BATCH_SIZE)
-            .ok()
-            .and_then(|value| value.parse::<i64>().ok())
-            .unwrap_or(0);
+        let (batch_commit, batch_delete, dml_batch_size) =
+            tidb_executor::stmt_ctx_build::ResetContextOfStmt::statement_var_snapshot(this).batch_dml_vars();
         PipelinedDmlDecision {
             bulk_dml_enabled: this.vars.bulk_dml_enabled(),
             config: this.vars.pipelined_dml_config(),
             read_only: this.statement_read_only,
             in_dml_stmt: this.statement_kind == StatementKind::Dml,
-            batch_dml: (on(tidb_vardef::tidb_vars::TIDB_BATCH_COMMIT)
-                || this.vars.batch_insert()
-                || on(tidb_vardef::tidb_vars::TIDB_BATCH_DELETE))
+            batch_dml: (batch_commit || this.vars.batch_insert() || batch_delete)
                 && dml_batch_size > 0
                 && tidb_vardef::ENABLE_BATCH_DML.load(std::sync::atomic::Ordering::SeqCst),
             internal: this.vars.restricted_sql,
@@ -4543,6 +4565,30 @@ pub(crate) struct StatementHandles {
     /// collector frees them off the request path, and freeing them here as
     /// the next statement starts cost ~3 us of its latency.
     deferred_drops: Vec<tidb_stmtctx::process_plan::ProcessPlanInfo>,
+    /// The statement contexts' callbacks over session-lifetime cells, built
+    /// on a statement's first use and dropped when the session replaces an
+    /// input: Go's statement reaches the same cells through the session, so
+    /// one callback serves every statement.
+    pub(crate) builtin_function_usage_inc: std::sync::OnceLock<std::sync::Arc<dyn Fn(&str) + Send + Sync>>,
+    pub(crate) column_stats_usage: std::sync::OnceLock<Option<tidb_sessionctx::ColStatsUsageUpdater>>,
+    pub(crate) tiflash_cluster: std::sync::OnceLock<Option<std::sync::Arc<dyn tidb_sessionctx::TiFlashClusterInfo>>>,
+    /// The current database's name as the statement contexts share it.
+    pub(crate) current_db: std::cell::RefCell<Option<std::sync::Arc<str>>>,
+    /// The variable-table generation and inspection cache the restricted SQL
+    /// issuer last copied ([`Session::restricted_sql_issuer`]).
+    pub(crate) restricted_sql_issuer_refreshed: std::cell::Cell<Option<(u64, usize)>>,
+    /// A cached DML plan's preprocessing, staged for the execution about to
+    /// enter the compile funnel ([`Session::stage_cached_dml_preprocess`]);
+    /// taken there or cleared.
+    pub(crate) staged_preprocess: Option<StagedPreprocess>,
+    /// The metadata-lock recorder of the last statement that locks, with its
+    /// mode and the identities of what it records into.
+    pub(crate) mdl_recorder:
+        std::cell::RefCell<Option<(MdlStatementLocks, [usize; 5], tidb_variable::MdlRelatedTableRecorder)>>,
+    /// The statement contexts' shared session handles, with the identities
+    /// of the session handles they were built from.
+    pub(crate) session_handles:
+        std::cell::RefCell<Option<([usize; 21], std::sync::Arc<tidb_sessionctx::StmtSessionHandles>)>>,
 }
 
 impl Default for StatementHandles {
@@ -4558,6 +4604,14 @@ impl Default for StatementHandles {
                 ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id);
             }),
             deferred_drops: Vec::new(),
+            builtin_function_usage_inc: std::sync::OnceLock::new(),
+            column_stats_usage: std::sync::OnceLock::new(),
+            tiflash_cluster: std::sync::OnceLock::new(),
+            current_db: std::cell::RefCell::new(None),
+            session_handles: std::cell::RefCell::new(None),
+            mdl_recorder: std::cell::RefCell::new(None),
+            staged_preprocess: None,
+            restricted_sql_issuer_refreshed: std::cell::Cell::new(None),
         }
     }
 }
@@ -4583,4 +4637,15 @@ impl StatementHandles {
     pub(crate) fn related_table_ids_recorder(&self) -> tidb_variable::MdlRelatedTableRecorder {
         std::sync::Arc::clone(&self.related_table_ids_recorder)
     }
+}
+
+
+/// A statement's preprocessing done before the compile funnel, which takes
+/// it instead of walking the statement.
+pub(crate) enum StagedPreprocess {
+    /// The funnel replaces the statement it is handed with this walked one.
+    Replace(tidb_ast::Stmt, tidb_planner::preprocess::PreprocessorReturn),
+    /// The funnel is handed the walked statement itself: only the walk's
+    /// results.
+    Walked(tidb_planner::preprocess::PreprocessorReturn),
 }

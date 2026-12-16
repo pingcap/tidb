@@ -43,7 +43,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tidb_goruntime::sync::{Mutex, RwLock};
+use tidb_goruntime::sync::Mutex;
 
 use tidb_fixcontrol::OptimizerFixControl;
 
@@ -442,35 +442,6 @@ impl PrevStmtText {
         }
     }
 
-    /// Stores an already-formatted previous statement text, reusing the internal buffer in place.
-    pub fn set_ready_str(&mut self, text: &str) {
-        self.rendered = std::sync::OnceLock::new();
-        self.params = None;
-        self.render = None;
-        self.redact_mode.clear();
-        self.text.clear();
-        self.text.push_str(text);
-        self.present = true;
-    }
-
-    /// Stores raw inputs for lazy rendering, reusing internal `String` buffers in place.
-    pub fn set_lazy(
-        &mut self,
-        text: &str,
-        redact_mode: &str,
-        params: Option<std::sync::Arc<[tidb_datatype::Datum]>>,
-        render: fn(&str, &str, Option<&[tidb_datatype::Datum]>) -> String,
-    ) {
-        self.present = true;
-        self.text.clear();
-        self.text.push_str(text);
-        self.redact_mode.clear();
-        self.redact_mode.push_str(redact_mode);
-        self.params = params;
-        self.render = Some(render);
-        self.rendered = std::sync::OnceLock::new();
-    }
-
     /// Returns the rendered previous statement text, formatting lazily on first read.
     #[must_use]
     pub fn as_deref(&self) -> Option<&str> {
@@ -697,13 +668,13 @@ pub struct SessionVars {
     /// identity `CURRENT_USER()` reports and the login identity `USER()`
     /// reports. Empty until a front end authenticates one.
     /// (Go `SessionVars.User (rendered)`.)
-    pub current_user: Option<String>,
+    pub current_user: Option<std::sync::Arc<str>>,
     /// Go `SessionVars.User.AuthPlugin`.
     pub auth_plugin: String,
     /// Go `SessionVars.ConnectionInfo`.
     pub connection_info: Option<std::sync::Arc<crate::connection_info::ConnectionInfo>>,
     /// Go `SessionVars.User.AuthUsername@AuthHostname (rendered)`.
-    pub login_user: Option<String>,
+    pub login_user: Option<std::sync::Arc<str>>,
     /// Go `SessionVars.ActiveRoles`: the `(user, host)` of each role `SET
     /// ROLE` activated for this session.
     pub active_roles: std::sync::Arc<Vec<(String, String)>>,
@@ -796,7 +767,7 @@ pub struct SessionVars {
     pub in_mview_maintenance: bool,
     /// Go `SessionVars.RequestSourceType`: the source the session's requests
     /// carry, the running statement's label (`session.setRequestSource`).
-    pub request_source_type: String,
+    pub request_source_type: std::borrow::Cow<'static, str>,
     /// Go `SessionVars.TLSConnectionState`: the connection's negotiated TLS
     /// state, `None` for a connection without TLS.
     pub tls_connection_state: Option<TlsConnectionState>,
@@ -1114,7 +1085,7 @@ impl Default for SessionVars {
             resource_group: "default".to_owned(),
             restricted_sql: false,
             in_mview_maintenance: false,
-            request_source_type: String::new(),
+            request_source_type: std::borrow::Cow::Borrowed(""),
             tls_connection_state: None,
             compression_algorithm: tidb_mysql::consts::CompressionNone,
             compression_level: 0,
@@ -2045,16 +2016,6 @@ impl SessionVars {
         }
     }
 
-    /// Reads a boolean system variable by pre-resolved registry index without hashing its name.
-    pub fn system_bool_at(&self, index: usize, default: bool) -> bool {
-        match self.system_value_at(index) {
-            Ok(value) => ["ON", "1", "TRUE", "YES"]
-                .iter()
-                .any(|on| value.eq_ignore_ascii_case(on)),
-            Err(_) => default,
-        }
-    }
-
     /// [`Self::system_value`] for a caller that already holds the variable's
     /// registry index (see [`crate::sysvar::StaticSysVarIndex`]), which skips
     /// only the name-to-index hash probe. Every other step, and the error a
@@ -2390,6 +2351,12 @@ impl SessionVars {
 
     /// Shares the currently selected global accessor, not its values. Account
     /// writes may temporarily swap this owner for a scratch validation table.
+    /// The address of the installed GLOBAL-variable accessor, 0 when none is.
+    #[must_use]
+    pub fn global_sysvars_identity(&self) -> usize {
+        self.globals.as_ref().map_or(0, |globals| Arc::as_ptr(globals) as *const () as usize)
+    }
+
     pub fn global_sysvars(&self) -> Arc<dyn crate::GlobalVarAccessor> {
         Arc::clone(
             self.globals
@@ -2571,14 +2538,6 @@ impl SessionVars {
         std::mem::replace(&mut self.globals, globals)
     }
 
-    /// `SET GLOBAL name = DEFAULT`.
-    pub fn reset_global(&mut self, name: &str) -> Result<(), VarError> {
-        if name.eq_ignore_ascii_case("tidb_external_ts") {
-            return self.set_global(name, "0".into()).map(|_| ());
-        }
-        self.globals().reset(name)
-    }
-
     /// `SET INSTANCE name = DEFAULT`.
     pub fn reset_instance(&mut self, name: &str) -> Result<(), VarError> {
         self.globals().reset_instance(name)
@@ -2619,17 +2578,6 @@ impl SessionVars {
             return Ok(stored.clone());
         }
         Ok(global_system_variable_initial_value(def))
-    }
-
-    pub fn reset_system(&mut self, name: &str) -> Result<(), VarError> {
-        let def = get_sys_var(name).ok_or_else(|| {
-            tidb_terror::MysqlError::from_terror(
-                &crate::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
-                    .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
-            )
-        })?;
-        let value = global_system_variable_initial_value(def);
-        self.set_system(name, value).map(|_truncated| ())
     }
 
     /// Go `SetExecutor.setCharset` (`pkg/executor/set.go`): `SET NAMES`

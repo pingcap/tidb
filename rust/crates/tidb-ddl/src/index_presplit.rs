@@ -16,7 +16,7 @@
 //! splits the new index's (or, under ingest and txn-merge, its temporary
 //! index's) key range before any entry is written.
 
-use tidb_datatype::{Datum, FieldType};
+use tidb_datatype::Datum;
 use tidb_ddl_build::plan_error::DdlPlanError;
 use tidb_kv::region_map::RegionStore;
 use tidb_log::{Field, Value};
@@ -367,7 +367,7 @@ fn convert_to(
 struct NoColumns;
 
 impl tidb_expr::column_resolver::ColumnResolver for NoColumns {
-    fn resolve(&self, _path: &[String]) -> Option<(usize, tidb_datatype::FieldType, i64)> {
+    fn resolve(&self, _path: &[tidb_ast::Name]) -> Option<(usize, tidb_datatype::FieldType, i64)> {
         None
     }
     fn time_zone(&self) -> tidb_datatype::SessionTimeZone {

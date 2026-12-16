@@ -79,7 +79,7 @@ pub fn split_region(
 ) -> Result<Vec<Datum>, DriverError> {
     let stored_name = table.name();
     let table_name = match stored_name.as_str() {
-        "" => stmt.table.last().map_or("", String::as_str),
+        "" => stmt.table.last().map_or("", |part| part.as_str()),
         name => name,
     };
     if table.is_temporary() {

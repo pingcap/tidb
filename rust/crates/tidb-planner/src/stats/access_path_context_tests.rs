@@ -27,7 +27,7 @@ use tidb_expr::scalar_function::ScalarFunction;
 struct Parameters([i64; 2]);
 
 impl tidb_exprctx::Columns for Parameters {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
 
@@ -66,7 +66,7 @@ fn logical_range_derivation_uses_current_statement_parameters() {
     let mut source = tidb_planner_core_operator_logicalop::data_source::DataSource {
         handle_is_int: true,
         handle_cols: vec![column.clone()],
-        table_columns: vec![column.clone()],
+        table_columns: std::sync::Arc::new(vec![column.clone()]),
         // Go `initStats` attaches `PseudoTable`'s collection, whose
         // handle column is `IsHandle`.
         table_stats: Some(StatsInfo::new(10_000.0, [(1, 10_000.0)]).with_hist_coll({
@@ -195,7 +195,7 @@ fn analyzed_derivation_evaluates_parameters_like_literal_predicates() {
     context.eval_context = &parameters;
     let estimate = |predicates| {
         let mut source = tidb_planner_core_operator_logicalop::data_source::DataSource {
-            table_columns: columns.to_vec(),
+            table_columns: std::sync::Arc::new(columns.to_vec()),
             table_stats: Some(profile.clone()),
             pushed_down_conds: predicates,
             ..Default::default()

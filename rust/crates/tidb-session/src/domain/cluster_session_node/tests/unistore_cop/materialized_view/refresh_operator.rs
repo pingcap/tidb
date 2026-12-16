@@ -41,7 +41,7 @@ fn implement(
 ) -> tidb_ast::RefreshMaterializedViewImplementStmt {
     tidb_ast::RefreshMaterializedViewImplementStmt {
         refresh_stmt: tidb_ast::RefreshMaterializedViewStmt {
-            view_name: vec!["mv_refresh_ops".to_owned()],
+            view_name: tidb_ast::name_path(["mv_refresh_ops"]),
             with_async_mode: false,
             mode,
             observe_type: tidb_ast::RefreshMaterializedViewObserveType::None,

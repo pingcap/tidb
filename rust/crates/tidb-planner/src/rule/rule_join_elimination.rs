@@ -93,7 +93,7 @@ fn null_extended_projection(
     );
     base.base.set_schema(Some(join_schema));
     base.base
-        .set_output_names(join.base.base.output_names().to_vec());
+        .set_output_names_shared(join.base.base.output_names_shared().cloned());
     base.set_children(vec![outer]);
     LogicalPlan::Projection(LogicalProjection::new(base, expressions))
 }

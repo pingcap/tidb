@@ -218,6 +218,10 @@ impl ResultSetSource for PreparedRecordSet<'_> {
         ))
     }
 
+    fn column_infos(&self) -> Option<std::sync::Arc<crate::domain::resultset_source::ColumnInfoSlot>> {
+        self.state.column_infos().cloned()
+    }
+
     fn finish(&mut self) -> Result<(), tidb_terror::MysqlError> {
         self.state.finish().map_err(|error| error.to_mysql_error())
     }

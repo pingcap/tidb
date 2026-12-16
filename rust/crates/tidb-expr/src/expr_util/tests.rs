@@ -46,7 +46,7 @@ fn string_type() -> FieldType {
 fn col(id: i64) -> Expression {
     let mut column = Column::new(id, int_type());
     column.index = id;
-    column.orig_name = format!("t.c{id}");
+    column.orig_name = tidb_ast::format_name!("t.c{id}").into();
     Expression::Column(column)
 }
 
@@ -505,4 +505,36 @@ fn normalized_cast_prints_go_s_name_and_target_type() {
         explain_normalized_info_4_in_list(&cast),
         "cast(t.c1, decimal(10,0))"
     );
+}
+
+#[test]
+fn get_uint64_from_constant_resolves_bound_param_marker() {
+    struct BoundParams(Vec<Datum>);
+    impl crate::Columns for BoundParams {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
+            None
+        }
+        fn param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
+            self.0
+                .get(order)
+                .cloned()
+                .ok_or(tidb_exprctx::EvalError::Unsupported("missing param"))
+        }
+    }
+    let marker = |order: i64| {
+        let mut c = Constant::new(Datum::Null, int_type());
+        c.param_marker = Some(crate::constant::ParamMarker { order });
+        Expression::Constant(c)
+    };
+    let ctx = BoundParams(vec![
+        Datum::Int(2),
+        Datum::UInt(3),
+        Datum::Null,
+        Datum::Int(-1),
+    ]);
+    assert_eq!(get_uint64_from_constant(&marker(0), &ctx), Some((2, false)));
+    assert_eq!(get_uint64_from_constant(&marker(1), &ctx), Some((3, false)));
+    assert_eq!(get_uint64_from_constant(&marker(2), &ctx), Some((0, true)));
+    assert_eq!(get_uint64_from_constant(&marker(3), &ctx), None);
+    assert_eq!(get_uint64_from_constant(&marker(4), &ctx), None);
 }

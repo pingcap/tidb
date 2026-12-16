@@ -93,7 +93,7 @@ pub struct CreateMaterializedViewStmt {
     /// Go master `IfNotExists`.
     pub if_not_exists: bool,
     /// Go `ViewName`.
-    pub view_name: Vec<String>,
+    pub view_name: crate::NamePath,
     /// Go `Cols`.
     pub cols: Vec<String>,
     /// Go `Comment`.
@@ -176,7 +176,7 @@ pub struct CreateMaterializedViewLogStmt {
     /// Go master `IfNotExists`.
     pub if_not_exists: bool,
     /// Go `Table`.
-    pub table: Vec<String>,
+    pub table: crate::NamePath,
     /// Go `Cols`.
     pub cols: Vec<String>,
     /// Go `Options`: `SHARD_ROW_ID_BITS` and `PRE_SPLIT_REGIONS`.
@@ -250,7 +250,7 @@ impl AlterMaterializedViewAction {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AlterMaterializedViewStmt {
     /// Go `ViewName`.
-    pub view_name: Vec<String>,
+    pub view_name: crate::NamePath,
     /// Go `Actions`.
     pub actions: Vec<AlterMaterializedViewAction>,
 }
@@ -297,7 +297,7 @@ impl AlterMaterializedViewLogAction {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AlterMaterializedViewLogStmt {
     /// Go `Table`.
-    pub table: Vec<String>,
+    pub table: crate::NamePath,
     /// Go `Actions`.
     pub actions: Vec<AlterMaterializedViewLogAction>,
 }
@@ -323,7 +323,7 @@ pub struct DropMaterializedViewStmt {
     /// Go `IfExists`.
     pub if_exists: bool,
     /// Go `ViewName`.
-    pub view_name: Vec<String>,
+    pub view_name: crate::NamePath,
 }
 
 impl DropMaterializedViewStmt {
@@ -343,7 +343,7 @@ pub struct DropMaterializedViewLogStmt {
     /// Go `IfExists`.
     pub if_exists: bool,
     /// Go `Table`.
-    pub table: Vec<String>,
+    pub table: crate::NamePath,
 }
 
 impl DropMaterializedViewLogStmt {
@@ -362,7 +362,7 @@ impl DropMaterializedViewLogStmt {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PurgeMaterializedViewLogStmt {
     /// Go `Table`.
-    pub table: Vec<String>,
+    pub table: crate::NamePath,
 }
 
 impl PurgeMaterializedViewLogStmt {
@@ -450,7 +450,7 @@ pub enum RefreshMaterializedViewObserveType {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RefreshMaterializedViewStmt {
     /// Go `ViewName`.
-    pub view_name: Vec<String>,
+    pub view_name: crate::NamePath,
     /// Go `WithAsyncMode`.
     pub with_async_mode: bool,
     /// Go `Type` and `CompleteType`, as `Mode` resolves them.
@@ -521,11 +521,11 @@ impl RefreshMaterializedViewImplementStmt {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompareMaterializedViewStmt {
     /// Go `ViewName`.
-    pub view_name: Vec<String>,
+    pub view_name: crate::NamePath,
     /// Go `AsOf`: the `AS OF TIMESTAMP` expression.
     pub as_of: Expr,
     /// Go `OutputTable`.
-    pub output_table: Option<Vec<String>>,
+    pub output_table: Option<crate::NamePath>,
 }
 
 impl CompareMaterializedViewStmt {

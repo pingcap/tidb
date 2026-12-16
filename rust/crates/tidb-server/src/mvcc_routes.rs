@@ -154,7 +154,7 @@ fn handle_delete_key(
     let context = tidb_kv::RunInNewTxnContext {
         request_source: Some(tidb_kv::RequestSource {
             internal: true,
-            source_type: tidb_kv::INTERNAL_TXN_TOOLS.to_owned(),
+            source_type: std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_TXN_TOOLS),
             explicit_source_type: String::new(),
         }),
     };

@@ -222,11 +222,6 @@ impl Session {
         }
     }
 
-    /// An adapter over `get_temporary_table_ddl`: Go `temptable.GetTemporaryTableDDL(sctx)`.
-    pub(crate) fn temporary_table_ddl(&mut self) -> tidb_temptable::TemporaryTableDdl<'_, Self> {
-        tidb_temptable::get_temporary_table_ddl(self)
-    }
-
     /// An adapter over `table_by_name`: Go `SessionTables.TableByName` over `SessionVars.LocalTemporaryTables`.
     pub(crate) fn local_temporary_table(
         &self,
@@ -243,7 +238,7 @@ impl Session {
 
     /// [`Self::is_local_temporary_table`] for a written name path, an
     /// unqualified one in the current database.
-    pub(crate) fn is_local_temporary_table_path(&self, path: &[String]) -> bool {
+    pub(crate) fn is_local_temporary_table_path(&self, path: &[tidb_ast::Name]) -> bool {
         match path {
             [table] => self.is_local_temporary_table(&self.vars.current_db, table),
             [schema, table] => self.is_local_temporary_table(schema, table),

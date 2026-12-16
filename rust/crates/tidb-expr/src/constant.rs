@@ -683,7 +683,7 @@ mod tests {
     struct Parameters(Vec<Datum>);
 
     impl crate::Columns for Parameters {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 

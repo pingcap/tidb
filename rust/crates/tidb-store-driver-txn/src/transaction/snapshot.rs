@@ -100,11 +100,6 @@ impl<S: PdClient> TikvSnapshot<S> {
         }
     }
 
-    /// The client snapshot this one reads through.
-    pub(crate) fn kv_snapshot(&self) -> &Arc<tikv_client::transaction::KvSnapshot<S>> {
-        self.union.inner().get_snapshot()
-    }
-
     /// The timestamp this snapshot reads at.
     #[must_use]
     pub const fn read_ts(&self) -> u64 {
@@ -290,12 +285,12 @@ fn apply_statement_values<S: PdClient>(
             let tagger = Arc::clone(tagger);
             snapshot.set_resource_group_tagger(Some(Arc::new(
                 move |request: &mut dyn tikv_client::tikv::Request| {
-                    tagger().build(Some(&mut tidb_kv::ClientRequest(request)));
+                    tagger.tag_builder().build(Some(&mut tidb_kv::ClientRequest(request)));
                 },
             )));
         }
         if let Some(source_type) = &context.request_source_type {
-            snapshot.set_request_source_type(source_type.clone());
+            snapshot.set_request_source_type(source_type.to_string());
         }
         if let Some(name) = &context.resource_group_name {
             snapshot.set_resource_group_name(name.clone());
@@ -498,7 +493,7 @@ mod store_snapshot_tests {
     ) -> tidb_kv::SnapshotReadOptions {
         let kv_context = tidb_kv::StatementKvContextCell::default();
         kv_context.publish(tidb_kv::StatementKvContext {
-            request_source_type: Some("leader".to_owned()),
+            request_source_type: Some("leader".into()),
             resource_group_name: Some("rg_stmt".to_owned()),
             ru_details: Some(Arc::new(tikv_client::RuDetails::default())),
             ..Default::default()

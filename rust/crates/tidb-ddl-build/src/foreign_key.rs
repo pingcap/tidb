@@ -227,7 +227,7 @@ pub fn build_fk_infos(create: &CreateTableStmt, schema: &str, table: &mut TableI
             return Err(cannot_add());
         }
         let ref_schema = match definition.reference.table.as_deref() {
-            Some([schema, _]) => schema.clone(),
+            Some([schema, _]) => schema.to_string(),
             _ => schema.to_owned(),
         };
         let fk = build_fk_info(&fk_name, &definition.parts, &definition.reference, &ref_schema, table)?;

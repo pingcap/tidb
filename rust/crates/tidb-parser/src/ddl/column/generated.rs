@@ -22,6 +22,7 @@
 //! column-definition callers share an identical generated-column path.
 
 use tidb_ast::ColumnOption;
+use tidb_lexer::kw;
 
 use crate::{prec, PResult, Parser};
 
@@ -30,21 +31,21 @@ impl<'sql> Parser<'sql> {
     /// `AS`/`GENERATED ALWAYS AS` dispatch. The VIRTUAL default is represented
     /// as `stored: false`, exactly as Go's `ColumnOption.Stored` default.
     pub(super) fn parse_generated_or_mariadb_row_option(&mut self) -> PResult<ColumnOption> {
-        if self.is_kw("GENERATED") {
+        if self.is_kw(kw::GENERATED) {
             self.advance();
-            self.expect_kw("ALWAYS")?;
-            self.expect_kw("AS")?;
+            self.expect_kw(kw::ALWAYS)?;
+            self.expect_kw(kw::AS)?;
         } else {
             self.advance();
         }
 
-        if self.enable_mariadb && self.is_kw("ROW") {
+        if self.enable_mariadb && self.is_kw(kw::ROW) {
             self.advance();
-            if self.is_kw("START") {
+            if self.is_kw(kw::START) {
                 self.advance();
                 return Ok(ColumnOption::MariaDbRowStart);
             }
-            if self.is_kw("END") {
+            if self.is_kw(kw::END) {
                 self.advance();
                 return Ok(ColumnOption::MariaDbRowEnd);
             }
@@ -64,11 +65,11 @@ impl<'sql> Parser<'sql> {
             Vec::new()
         };
         self.expect_op(")")?;
-        let stored = if self.is_kw("STORED") {
+        let stored = if self.is_kw(kw::STORED) {
             self.advance();
             true
         } else {
-            if self.is_kw("VIRTUAL") {
+            if self.is_kw(kw::VIRTUAL) {
                 self.advance();
             }
             false

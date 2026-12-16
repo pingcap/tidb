@@ -25,7 +25,7 @@
 
 use std::sync::Arc;
 
-use tidb_datatype::{FieldName, FieldNameMetadata, IdentifierMetadata};
+use tidb_datatype::{FieldName, IdentifierMetadata};
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 
@@ -42,9 +42,11 @@ pub struct PhysPlanPartInfo {
     /// Go `PartitionNames`.
     pub partition_names: Vec<IdentifierMetadata>,
     /// Go `Columns`.
-    pub columns: Vec<Column>,
-    /// Go `ColumnNames`.
-    pub column_names: Vec<FieldName>,
+    pub columns: Arc<Vec<Column>>,
+    /// Go `ColumnNames.MemoryUsage()`: the plan cache's charge for the names
+    /// `rule.ReconstructTableColNames` builds, the only thing this port
+    /// reads of them.
+    pub column_names_memory: i64,
 }
 
 impl PhysPlanPartInfo {
@@ -54,41 +56,6 @@ impl PhysPlanPartInfo {
     /// commit-ts columns under their internal names.
     #[must_use]
     pub fn from_data_source(ds: &DataSource) -> Arc<Self> {
-        let db = IdentifierMetadata::new(ds.db_name.as_str());
-        let table = IdentifierMetadata::new(ds.table_name().as_str());
-        let column_names = ds
-            .table_columns
-            .iter()
-            .map(|column| {
-                let (name, original_table) = match column.id {
-                    tidb_model::column::EXTRA_HANDLE_ID => {
-                        (tidb_model::column::EXTRA_HANDLE_NAME.to_owned(), None)
-                    }
-                    tidb_model::column::EXTRA_PHYS_TBL_ID => {
-                        (tidb_model::column::EXTRA_PHYS_TBL_ID_NAME.to_owned(), None)
-                    }
-                    tidb_model::column::EXTRA_COMMIT_TS_ID => {
-                        (tidb_model::column::EXTRA_COMMIT_TS_NAME.to_owned(), None)
-                    }
-                    id => (
-                        ds.columns
-                            .iter()
-                            .find(|info| info.read().id == id)
-                            .map(|info| info.read().name.original().to_owned())
-                            .unwrap_or_default(),
-                        Some(&table),
-                    ),
-                };
-                let name = IdentifierMetadata::new(name.as_str());
-                FieldName::new(FieldNameMetadata {
-                    original_table: original_table.cloned().unwrap_or_default(),
-                    original_column: name.clone(),
-                    database: db.clone(),
-                    table: table.clone(),
-                    column: name,
-                })
-            })
-            .collect();
         Arc::new(Self {
             pruning_conds: ds.all_conds.clone(),
             partition_names: ds
@@ -97,7 +64,7 @@ impl PhysPlanPartInfo {
                 .map(|name| IdentifierMetadata::new(name.as_str()))
                 .collect(),
             columns: ds.table_columns.clone(),
-            column_names,
+            column_names_memory: reconstructed_names_memory(ds),
         })
     }
 
@@ -116,16 +83,112 @@ impl PhysPlanPartInfo {
                 .map(IdentifierMetadata::memory_usage)
                 .sum::<i64>()
             + self.columns.iter().map(Column::memory_usage).sum::<i64>()
-            + self
-                .column_names
-                .iter()
-                .map(FieldName::memory_usage)
-                .sum::<i64>()
+            + self.column_names_memory
     }
+}
+
+/// `MemoryUsage` of the names Go `rule.ReconstructTableColNames(ds)` builds
+/// (`rule_partition_processor.go:462`), without building them: one name per
+/// `TblCols` column with `DBName` and the table's name, the column's own
+/// `CIStr` from `Table.DeletableCols()` for both column slots, and for the
+/// extra handle, physical-table-id and commit-ts columns their internal name
+/// and no `OrigTblName`. A column the table does not hold is Go's error, on
+/// which `buildPhysPlanPartInfo` falls back to `ds.OutputNames()`.
+fn reconstructed_names_memory(ds: &DataSource) -> i64 {
+    // Go `CIStr.MemoryUsage`: two string headers plus both spellings.
+    const CI_STR: i64 = 32;
+    // `FieldName`'s three flags.
+    const FLAGS: i64 = 3;
+    let cistr = |original: &str, lower: &str| CI_STR + (original.len() + lower.len()) as i64;
+    let lowered = |text: &str| cistr(text, &tidb_hack::go_to_lower_cow(text));
+    let table_info = ds.table_info.as_ref().map(|info| info.read());
+    let table = table_info
+        .as_ref()
+        .map_or(CI_STR, |info| cistr(info.name.original(), info.name.lowercase()));
+    let database = lowered(&ds.db_name);
+    let columns: std::collections::HashMap<i64, i64> = table_info
+        .as_ref()
+        .map(|info| {
+            info.columns
+                .iter_deref()
+                .map(|column| {
+                    let column = column.read();
+                    (column.id, cistr(column.name.original(), column.name.lowercase()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut sum = 0;
+    for column in ds.table_columns.iter() {
+        let extra = match column.id {
+            tidb_model::column::EXTRA_HANDLE_ID => Some(tidb_model::column::EXTRA_HANDLE_NAME),
+            tidb_model::column::EXTRA_PHYS_TBL_ID => Some(tidb_model::column::EXTRA_PHYS_TBL_ID_NAME),
+            tidb_model::column::EXTRA_COMMIT_TS_ID => Some(tidb_model::column::EXTRA_COMMIT_TS_NAME),
+            _ => None,
+        };
+        sum += match extra {
+            Some(name) => CI_STR + 2 * lowered(name) + database + table + FLAGS,
+            None => match columns.get(&column.id) {
+                Some(name) => 2 * name + database + 2 * table + FLAGS,
+                None => {
+                    return ds
+                        .base
+                        .base
+                        .output_names()
+                        .iter()
+                        .map(FieldName::memory_usage)
+                        .sum();
+                }
+            },
+        };
+    }
+    sum
 }
 
 /// Go `(*PhysPlanPartInfo).MemoryUsage` on a possibly nil pointer.
 #[must_use]
 pub fn part_info_memory_usage(info: Option<&Arc<PhysPlanPartInfo>>) -> i64 {
     info.map_or(0, |info| info.memory_usage())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Go `ReconstructTableColNames` names every `TblCols` column from
+    /// `Table.DeletableCols()`, so a column that pruning dropped from
+    /// `ds.Columns` is still charged under its own name.
+    #[test]
+    fn reconstructed_names_memory_covers_pruned_columns() {
+        let mut ds = DataSource::new(Default::default(), 7, "T1");
+        let infos: Vec<tidb_model::ColumnInfo> = ["Abc", "d"]
+            .iter()
+            .enumerate()
+            .map(|(offset, name)| tidb_model::ColumnInfo {
+                id: offset as i64 + 1,
+                name: tidb_ast::CiString::new(*name),
+                ..tidb_model::ColumnInfo::default()
+            })
+            .collect();
+        let table_info = ds.table_info.clone().expect("DataSource::new sets the table info");
+        table_info.write().columns = infos.into();
+        // Pruning kept only the first column.
+        ds.columns = table_info.read().columns.iter_deref().take(1).collect();
+        let column = |id: i64| {
+            let mut column = Column::default();
+            column.id = id;
+            column
+        };
+        ds.table_columns = Arc::new(vec![column(1), column(2), column(tidb_model::column::EXTRA_HANDLE_ID)]);
+        ds.db_name = "Test".to_owned();
+
+        let ci_str = |original: &str, lower: &str| 32 + (original.len() + lower.len()) as i64;
+        let (database, table) = (ci_str("Test", "test"), ci_str("T1", "t1"));
+        let ordinary = |original: &str, lower: &str| 2 * ci_str(original, lower) + database + 2 * table + 3;
+        let handle = 32 + 2 * ci_str("_tidb_rowid", "_tidb_rowid") + database + table + 3;
+        assert_eq!(
+            PhysPlanPartInfo::from_data_source(&ds).column_names_memory,
+            ordinary("Abc", "abc") + ordinary("d", "d") + handle,
+        );
+    }
 }

@@ -1395,10 +1395,10 @@ mod tests {
         );
 
         let expression = tidb_ast::Expr::Func {
-            name: "greatest".to_owned(),
+            name: "greatest".into(),
             args: vec![
                 tidb_ast::Expr::Func {
-                    name: "vec_from_text".to_owned(),
+                    name: "vec_from_text".into(),
                     args: vec![tidb_ast::Expr::String("[1,2]".to_owned())],
                     origin_position: 0,
                 },

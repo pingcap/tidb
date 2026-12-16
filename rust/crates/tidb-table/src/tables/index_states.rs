@@ -412,10 +412,26 @@ impl TableCommon {
                         }
                     }
                 }
+                // Go `index.Delete`: `SetNeedLocked` on a distinct key, and on
+                // a non-distinct one while DDL may merge the temporary index.
+                let merging = matches!(
+                    index.backfill_state,
+                    tidb_model::BackfillState::READY_TO_MERGE | tidb_model::BackfillState::MERGING
+                );
                 if ok_to_delete {
-                    store
-                        .delete(Key::from_bytes(key))
-                        .map_err(KvTableError::from)?;
+                    if distinct || merging {
+                        store
+                            .delete_with_flags(
+                                Key::from_bytes(key),
+                                &[tidb_kv::FlagsOp::SetNeedLocked],
+                                tidb_kv::AssertionOp::AssertNone,
+                            )
+                            .map_err(KvTableError::from)?;
+                    } else {
+                        store
+                            .delete(Key::from_bytes(key))
+                            .map_err(KvTableError::from)?;
+                    }
                 }
             }
             if let Some(temp_key) = temp_key {

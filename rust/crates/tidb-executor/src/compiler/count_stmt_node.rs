@@ -117,7 +117,7 @@ struct Resolver<'a> {
 
 impl Resolver<'_> {
     /// Go `x.Schema.L` of a name `handleTableName` visited.
-    fn schema(&self, name: &[String]) -> String {
+    fn schema(&self, name: &[tidb_ast::Name]) -> String {
         match name {
             [schema, _] => schema.to_lowercase(),
             _ => self.current_db.to_lowercase(),
@@ -125,14 +125,14 @@ impl Resolver<'_> {
     }
 
     /// Go `resolveCtx.GetTableName(x).DBInfo.Name.L`, or no label.
-    fn table(&self, name: &[String], ctes: &BTreeSet<String>) -> Vec<String> {
+    fn table(&self, name: &[tidb_ast::Name], ctes: &BTreeSet<String>) -> Vec<String> {
         if let [table] = name {
             if ctes.contains(&table.to_lowercase()) {
                 return Vec::new();
             }
         }
         let schema = self.schema(name);
-        let table = name.last().map(String::as_str).unwrap_or_default();
+        let table = name.last().map(|part| part.as_str()).unwrap_or_default();
         if (self.resolves)(&schema, table) {
             vec![schema]
         } else {
@@ -142,7 +142,7 @@ impl Resolver<'_> {
 }
 
 /// Go `x.Schema.L` of a name the preprocessor did not visit.
-fn written_schema(name: &[String]) -> String {
+fn written_schema(name: &[tidb_ast::Name]) -> String {
     match name {
         [schema, _] => schema.to_lowercase(),
         _ => String::new(),
@@ -352,7 +352,7 @@ pub fn get_stmt_db_label(
 /// `handleTableName`: the resolved `DBName` and the table's schema.
 fn show_db_labels(x: &ShowStmt, current_db: &str) -> Vec<String> {
     let db_name = match (x.db_name.as_str(), x.table.as_deref()) {
-        ("", Some([schema, _])) => schema.clone(),
+        ("", Some([schema, _])) => schema.to_string(),
         ("", _) => current_db.to_owned(),
         (db_name, _) => db_name.to_owned(),
     };

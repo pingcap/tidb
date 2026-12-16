@@ -13,7 +13,7 @@ use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 use tidb_gocontext::Context;
 use tidb_ingestor_ingestctrl::{
-    disk_quota::{DiskUsage, check_disk_quota},
+    disk_quota::check_disk_quota,
     local::Backend,
 };
 

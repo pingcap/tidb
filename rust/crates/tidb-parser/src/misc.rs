@@ -20,24 +20,25 @@ use tidb_ast::{
     RecommendIndexStmt, ServerControlStmt, SetConfigStmt, SetConfigTarget, TraceStmt,
 };
 use tidb_lexer::TokenKind;
+use tidb_lexer::kw;
 
 use crate::{prec, PResult, Parser};
 
 impl<'sql> Parser<'sql> {
     pub(crate) fn parse_trace(&mut self) -> PResult<TraceStmt> {
-        self.expect_kw("TRACE")?;
+        self.expect_kw(kw::TRACE)?;
         let mut format = "row".to_string();
         let mut trace_plan = false;
         let mut trace_plan_target = String::new();
-        if self.is_kw("PLAN") {
+        if self.is_kw(kw::PLAN) {
             self.advance();
             trace_plan = true;
-            if self.is_kw("TARGET") {
+            if self.is_kw(kw::TARGET) {
                 self.advance();
                 self.expect_op("=")?;
                 trace_plan_target = self.parse_misc_string("TRACE PLAN target")?;
             }
-        } else if self.is_kw("FORMAT") {
+        } else if self.is_kw(kw::FORMAT) {
             self.advance();
             self.expect_op("=")?;
             format = self.parse_misc_string("TRACE format")?;
@@ -65,25 +66,25 @@ impl<'sql> Parser<'sql> {
     }
 
     pub(crate) fn parse_binlog(&mut self) -> PResult<BinlogStmt> {
-        self.expect_kw("BINLOG")?;
+        self.expect_kw(kw::BINLOG)?;
         Ok(BinlogStmt {
             value: self.parse_misc_string("BINLOG payload")?,
         })
     }
 
     pub(crate) fn parse_kill(&mut self) -> PResult<KillStmt> {
-        self.expect_kw("KILL")?;
-        let tidb_extension = if self.is_kw("TIDB") {
+        self.expect_kw(kw::KILL)?;
+        let tidb_extension = if self.is_kw(kw::TIDB) {
             self.advance();
             true
         } else {
             false
         };
-        let query = if self.is_kw("QUERY") {
+        let query = if self.is_kw(kw::QUERY) {
             self.advance();
             true
         } else {
-            if self.is_kw("CONNECTION") {
+            if self.is_kw(kw::CONNECTION) {
                 self.advance();
             }
             false
@@ -101,8 +102,8 @@ impl<'sql> Parser<'sql> {
     }
 
     pub(crate) fn parse_set_config(&mut self) -> PResult<SetConfigStmt> {
-        self.expect_kw("SET")?;
-        self.expect_kw("CONFIG")?;
+        self.expect_kw(kw::SET)?;
+        self.expect_kw(kw::CONFIG)?;
         let target = if self.peek().kind == TokenKind::Str {
             SetConfigTarget::Instance(self.bumped_string())
         } else {
@@ -134,13 +135,13 @@ impl<'sql> Parser<'sql> {
     /// an `APPLY`/`IGNORE` id too, and a sub-command the parser does not know
     /// is recorded (lower-cased) for the planner to refuse.
     pub(crate) fn parse_recommend_stmt(&mut self) -> PResult<RecommendIndexStmt> {
-        self.expect_kw("RECOMMEND")?;
-        if self.is_kw("INDEX") {
+        self.expect_kw(kw::RECOMMEND)?;
+        if self.is_kw(kw::INDEX) {
             self.advance();
         }
-        if self.is_kw("RUN") {
+        if self.is_kw(kw::RUN) {
             self.advance();
-            let sql = if self.is_kw("FOR") {
+            let sql = if self.is_kw(kw::FOR) {
                 self.advance();
                 if self.peek().kind == TokenKind::Str {
                     Some(self.parse_misc_string("recommendation SQL")?)
@@ -150,7 +151,7 @@ impl<'sql> Parser<'sql> {
             } else {
                 None
             };
-            let options = if self.is_kw("WITH") {
+            let options = if self.is_kw(kw::WITH) {
                 self.advance();
                 self.parse_recommend_options()?
             } else {
@@ -163,23 +164,23 @@ impl<'sql> Parser<'sql> {
             // Go master tokens.
             self.bump();
             self.expect_word("RESULT")?;
-            self.expect_kw("FOR")?;
+            self.expect_kw(kw::FOR)?;
             let sql = self.parse_misc_string("recommendation SQL")?;
-            let options = if self.is_kw("WITH") {
+            let options = if self.is_kw(kw::WITH) {
                 self.bump();
                 self.parse_recommend_options()?
             } else {
                 Vec::new()
             };
             Ok(RecommendIndexStmt::ReturnResult { sql, options })
-        } else if self.is_kw("SHOW") {
+        } else if self.is_kw(kw::SHOW) {
             self.advance();
-            if self.is_kw("OPTION") {
+            if self.is_kw(kw::OPTION) {
                 self.advance();
             }
             Ok(RecommendIndexStmt::ShowOption)
-        } else if self.is_kw("APPLY") || self.is_kw("IGNORE") {
-            let apply = self.is_kw("APPLY");
+        } else if self.is_kw(kw::APPLY) || self.is_kw(kw::IGNORE) {
+            let apply = self.is_kw(kw::APPLY);
             self.advance();
             let id = if self.peek().kind == TokenKind::IntLit {
                 self.parse_misc_i64("recommendation ID")?
@@ -191,13 +192,13 @@ impl<'sql> Parser<'sql> {
             } else {
                 RecommendIndexStmt::Ignore(id)
             })
-        } else if self.is_kw("SET") {
+        } else if self.is_kw(kw::SET) {
             self.advance();
             Ok(RecommendIndexStmt::Set(self.parse_recommend_options()?))
-        } else if self.is_kw("STATUS") {
+        } else if self.is_kw(kw::STATUS) {
             self.advance();
             Ok(RecommendIndexStmt::Status)
-        } else if self.is_kw("CANCEL") {
+        } else if self.is_kw(kw::CANCEL) {
             self.advance();
             Ok(RecommendIndexStmt::Cancel)
         } else {
@@ -207,8 +208,8 @@ impl<'sql> Parser<'sql> {
     }
 
     pub(crate) fn parse_create_statistics(&mut self) -> PResult<CreateStatisticsStmt> {
-        self.expect_kw("CREATE")?;
-        self.expect_kw("STATISTICS")?;
+        self.expect_kw(kw::CREATE)?;
+        self.expect_kw(kw::STATISTICS)?;
         let if_not_exists = self.parse_if_not_exists()?;
         let name = self.bumped_table_name();
         self.expect_op("(")?;
@@ -222,7 +223,7 @@ impl<'sql> Parser<'sql> {
             ExtendedStatsType::Cardinality
         };
         self.expect_op(")")?;
-        self.expect_kw("ON")?;
+        self.expect_kw(kw::ON)?;
         let table = self.parse_table_name()?;
         self.expect_op("(")?;
         let mut columns = vec![self.parse_column_name_path()?];
@@ -241,14 +242,14 @@ impl<'sql> Parser<'sql> {
     }
 
     pub(crate) fn parse_server_control(&mut self) -> PResult<ServerControlStmt> {
-        if self.is_kw("SHUTDOWN") {
+        if self.is_kw(kw::SHUTDOWN) {
             self.advance();
             Ok(ServerControlStmt::Shutdown)
-        } else if self.is_kw("RESTART") {
+        } else if self.is_kw(kw::RESTART) {
             self.advance();
             Ok(ServerControlStmt::Restart)
         } else {
-            self.expect_kw("HELP")?;
+            self.expect_kw(kw::HELP)?;
             Ok(ServerControlStmt::Help(
                 self.parse_misc_string("HELP topic")?,
             ))
@@ -256,9 +257,9 @@ impl<'sql> Parser<'sql> {
     }
 
     pub(crate) fn parse_calibrate_resource(&mut self) -> PResult<CalibrateResourceStmt> {
-        self.expect_kw("CALIBRATE")?;
-        self.expect_kw("RESOURCE")?;
-        if self.is_kw("WORKLOAD") {
+        self.expect_kw(kw::CALIBRATE)?;
+        self.expect_kw(kw::RESOURCE)?;
+        if self.is_kw(kw::WORKLOAD) {
             self.advance();
             let value = self.bump().text.to_ascii_uppercase();
             let workload = match value.as_str() {
@@ -294,7 +295,7 @@ impl<'sql> Parser<'sql> {
                 _ if self.peek().kind == TokenKind::Str => {
                     CalibrateResourceOption::DurationString(self.bumped_string())
                 }
-                _ if self.is_kw("INTERVAL") => {
+                _ if self.is_kw(kw::INTERVAL) => {
                     self.advance();
                     let value = self.parse_expr(prec::NONE)?;
                     let unit = self.parse_name_or_keyword()?;

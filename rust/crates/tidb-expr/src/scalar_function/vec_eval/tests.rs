@@ -97,7 +97,7 @@ fn vectorized_arithmetic_overflow_leaves_go_partial_results() {
 
     struct SubtractionMode(bool);
     impl Columns for SubtractionMode {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 
@@ -566,7 +566,7 @@ fn vectorized_control_fallback_preserves_go_warnings_and_partial_rows() {
     #[derive(Default)]
     struct Warnings(RefCell<Vec<(u16, String)>>);
     impl Columns for Warnings {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 
@@ -734,7 +734,7 @@ fn vectorized_integer_cast_overflow_preserves_go_result_cells() {
         warnings: RefCell<Vec<(u16, String)>>,
     }
     impl Columns for CastContext {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 
@@ -1019,7 +1019,7 @@ fn vectorized_format_matches_go_signs_rounding_and_locale_warnings() {
     #[derive(Default)]
     struct Warnings(std::cell::RefCell<Vec<(u16, String)>>);
     impl Columns for Warnings {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 
@@ -1541,7 +1541,7 @@ struct InformationContext {
 }
 
 impl Columns for InformationContext {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
     fn current_database(&self) -> Option<String> {
@@ -1688,7 +1688,7 @@ fn vectorized_calendar_parts_match_go_zero_date_rules() {
         warnings: RefCell<Vec<(u16, String)>>,
     }
     impl Columns for CalendarContext {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
         fn date_modes(&self) -> DateModes {
@@ -1963,7 +1963,7 @@ fn test_vectorized_builtin_date_arithmetic() {
     // non-clock unit converts through it (`Duration.ConvertToTime`).
     struct StmtClock;
     impl Columns for StmtClock {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
         fn now(&self) -> Option<(i64, u32, i32)> {
@@ -2451,7 +2451,7 @@ impl PacketLimitContext {
 }
 
 impl Columns for PacketLimitContext {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
 
@@ -2681,7 +2681,7 @@ fn vectorized_concat_checks_packets_in_argument_order() {
 fn test_vectorized_concat_ws_packet_accounting() {
     struct PacketLimit;
     impl Columns for PacketLimit {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
         fn max_allowed_packet(&self) -> u64 {
@@ -2841,7 +2841,7 @@ fn test_vectorized_builtin_time_literal_func() {
 fn vectorized_clock_nulls_and_snapshot_follow_go() {
     struct Clock(std::cell::Cell<usize>);
     impl Columns for Clock {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
         fn now(&self) -> Option<(i64, u32, i32)> {
@@ -3069,7 +3069,7 @@ fn test_in_decimal() {
 fn test_get_param_vec() {
     struct Params;
     impl Columns for Params {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
         fn get_param_value(&self, index: usize) -> Result<Datum, EvalError> {
@@ -3564,7 +3564,7 @@ fn week_vector_kernels_compute_on_an_invalid_zero_date() {
 fn str_to_date_vector_kernel_names_the_parsed_time() {
     struct Warnings(std::cell::RefCell<Vec<(u16, String)>>);
     impl crate::Columns for Warnings {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
         fn append_warning(&self, code: u16, message: &str) {
@@ -3614,7 +3614,7 @@ fn str_to_date_vector_kernel_names_the_parsed_time() {
 fn cast_string_as_time_vector_kernel_warns_where_the_row_form_fails() {
     struct Warnings(std::cell::RefCell<Vec<(u16, String)>>);
     impl crate::Columns for Warnings {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
         fn append_warning(&self, code: u16, message: &str) {
@@ -3657,7 +3657,7 @@ fn cast_string_as_time_vector_kernel_warns_where_the_row_form_fails() {
 fn cast_json_as_duration_vector_kernel_names_the_type_in_lowercase() {
     struct Warnings(std::cell::RefCell<Vec<(u16, String)>>);
     impl crate::Columns for Warnings {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
         fn append_warning(&self, code: u16, message: &str) {

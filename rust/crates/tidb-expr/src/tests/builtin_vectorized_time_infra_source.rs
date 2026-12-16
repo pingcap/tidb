@@ -195,7 +195,7 @@ fn vec_month_zero_dates_stay_warning_free_in_both_flag_modes() {
     }
 
     impl Columns for WarnSink {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 

@@ -362,7 +362,7 @@ mod tests {
             .set_schema(Some(Schema::new(vec![column(table_id)])));
         base.base.set_output_names(vec![field_name(table, "a")]);
         let mut source = DataSource::new(base, table_id, table);
-        source.table_columns = vec![column(table_id)];
+        source.table_columns = std::sync::Arc::new(vec![column(table_id)]);
         if indexed {
             source.set_table_indices(vec![tidb_model::GoShared::new(tidb_model::IndexInfo {
                 state: tidb_model::SchemaState::PUBLIC,

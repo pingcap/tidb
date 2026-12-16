@@ -573,10 +573,10 @@ fn math_overflow_expression(function: &ScalarFunction, ctx: &dyn Columns) -> Opt
                 _ => None,
             },
             Expression::Column(column) if !column.orig_name.is_empty() => {
-                Some(column.orig_name.clone())
+                Some(column.orig_name.to_string())
             }
             Expression::CorrelatedColumn(column) if !column.column.orig_name.is_empty() => {
-                Some(column.column.orig_name.clone())
+                Some(column.column.orig_name.to_string())
             }
             Expression::ScalarFunction(function) => {
                 if let Some(op) = binary_op_for_name(function.func_name.lowercase()) {
@@ -3201,7 +3201,7 @@ mod tests {
             warnings: std::cell::RefCell<Vec<(u16, String)>>,
         }
         impl crate::Columns for Context {
-            fn get(&self, _: &[String]) -> Option<Datum> {
+            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
             fn truncate_level(&self) -> crate::ErrorLevel {
@@ -3325,7 +3325,7 @@ mod tests {
             warnings: std::cell::RefCell<Vec<(u16, String)>>,
         }
         impl crate::Columns for Context {
-            fn get(&self, _: &[String]) -> Option<Datum> {
+            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
             fn truncate_level(&self) -> crate::ErrorLevel {
@@ -3561,7 +3561,7 @@ mod tests {
     }
 
     impl Columns for WarningColumns {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 
@@ -3642,7 +3642,7 @@ mod tests {
     }
 
     impl Columns for PacketColumns {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 
@@ -4015,7 +4015,7 @@ use tidb_charset::Collation;
             next: std::cell::Cell<f64>,
         }
         impl Columns for SeqColumns {
-            fn get(&self, _: &[String]) -> Option<Datum> {
+            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
             fn rand_next(&self) -> Option<f64> {

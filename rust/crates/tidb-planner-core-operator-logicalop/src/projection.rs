@@ -370,7 +370,7 @@ impl LogicalProjection {
     /// of its columns is projected, mapping through
     /// [`Self::build_schema_by_exprs`] rather than through `selfSchema`,
     /// because the projection renames.
-    pub fn build_key_info(&self, self_schema: &mut Schema, child_schema: &[Schema]) {
+    pub fn build_key_info(&self, self_schema: &mut Schema, child_schema: &[std::sync::Arc<Schema>]) {
         self_schema.pk_or_uk.clear();
         let Some(child) = child_schema.first() else {
             return;

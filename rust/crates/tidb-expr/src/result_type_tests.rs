@@ -342,7 +342,7 @@ mod time_source_tests {
 
     fn chunk_time(value: &str) -> Datum {
         let expression = Expr::Func {
-            name: "time".to_owned(),
+            name: "time".into(),
             args: vec![Expr::String(value.to_owned())],
             origin_position: 0,
         };
@@ -463,7 +463,7 @@ mod info_source_tests {
     }
 
     impl Columns for LastInsertColumns {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 

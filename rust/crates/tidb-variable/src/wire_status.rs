@@ -34,8 +34,9 @@
 //! ServerStatusInTrans      uint16 = 0x0001
 //! ServerStatusAutocommit   uint16 = 0x0002
 //! ServerMoreResultsExists  uint16 = 0x0008
-//! ServerStatusCursorExists uint16 = 0x0040
-//! ServerStatusLastRowSend  uint16 = 0x0080
+//! ServerStatusCursorExists       uint16 = 0x0040
+//! ServerStatusLastRowSend        uint16 = 0x0080
+//! ServerStatusNoBackslashEscaped uint16 = 0x0200
 //! ```
 
 
@@ -80,6 +81,11 @@ pub const SERVER_STATUS_CURSOR_EXISTS: u16 = tidb_mysql::ServerStatusCursorExist
 /// carried this EOF drained the cursor, which is retired in the same breath --
 /// so this bit arrives with `SERVER_STATUS_CURSOR_EXISTS` cleared.
 pub const SERVER_STATUS_LAST_ROW_SEND: u16 = tidb_mysql::ServerStatusLastRowSend;
+/// `ServerStatusNoBackslashEscaped` (`pkg/parser/mysql/const.go:128`): tracks
+/// whether `NO_BACKSLASH_ESCAPES` is active in the session's `sql_mode`
+/// (`pkg/sessionctx/variable/sysvar.go:1948`), so clients escape quotes with
+/// `''` instead of `\'`.
+pub const SERVER_STATUS_NO_BACKSLASH_ESCAPED: u16 = tidb_mysql::ServerStatusNoBackslashEscaped;
 
 /// One server status word, on its way to one OK or EOF packet.
 ///
@@ -104,19 +110,33 @@ impl WireStatus {
     pub const AUTOCOMMIT: Self = Self(SERVER_STATUS_AUTOCOMMIT);
 
 
-    /// Assembles the word from the two session facts Go keeps in it.
+    /// Assembles the word from the session facts Go keeps in it.
     ///
     /// This takes the FACTS, never a bit pattern, which is what keeps the
     /// assembly in one place: a caller that owns its transaction state some
     /// other way than a session still cannot express a word Go would not.
     #[must_use]
     pub const fn of_facts(autocommit: bool, in_transaction: bool) -> Self {
+        Self::of_session_facts(autocommit, in_transaction, false)
+    }
+
+    /// Assembles the word from all session-owned status bits: autocommit,
+    /// active transaction, and `NO_BACKSLASH_ESCAPES` SQL mode.
+    #[must_use]
+    pub const fn of_session_facts(
+        autocommit: bool,
+        in_transaction: bool,
+        no_backslash_escaped: bool,
+    ) -> Self {
         let mut status = 0;
         if autocommit {
             status |= SERVER_STATUS_AUTOCOMMIT;
         }
         if in_transaction {
             status |= SERVER_STATUS_IN_TRANS;
+        }
+        if no_backslash_escaped {
+            status |= SERVER_STATUS_NO_BACKSLASH_ESCAPED;
         }
         Self(status)
     }
@@ -159,5 +179,21 @@ impl WireStatus {
 impl Default for WireStatus {
     fn default() -> Self {
         Self::AUTOCOMMIT
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn of_session_facts_tracks_no_backslash_escaped_flag() {
+        let normal = WireStatus::of_session_facts(true, false, false);
+        assert_eq!(normal.bits(), SERVER_STATUS_AUTOCOMMIT);
+        let no_backslash = WireStatus::of_session_facts(true, true, true);
+        assert_eq!(
+            no_backslash.bits(),
+            SERVER_STATUS_AUTOCOMMIT | SERVER_STATUS_IN_TRANS | SERVER_STATUS_NO_BACKSLASH_ESCAPED
+        );
     }
 }

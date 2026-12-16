@@ -27,7 +27,7 @@ use tidb_ast::{QueryStmt, SelectField, Stmt};
 /// `(utc_secs, nanos, tz_offset_seconds)`.
 struct FixedClock(i64, u32, i32);
 impl Columns for FixedClock {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
     fn now(&self) -> Option<(i64, u32, i32)> {

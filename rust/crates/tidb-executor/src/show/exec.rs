@@ -196,78 +196,95 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
         extractor: crate::show::Extractor<'_>,
     ) -> Result<Vec<Vec<Datum>>, DriverError> {
         struct AffinityRow {
-            db_lower: String,
-            table_id: i64,
             db: String,
             table: String,
             partition: Option<String>,
             group_id: String,
         }
-        // Go master 727915525b9: the statement's infoschema (`e.is`), so a
-        // `tidb_snapshot` read lists the tables as they were.
-        let mut infos = self.with_catalog_mut(|catalog| {
-            let mut infos = Vec::new();
+        // Go master 727915525b9: read the statement's infoschema, including
+        // tidb_snapshot. V2 already has all affinity tables resident. V1
+        // enumerates the shared catalog so local temporary tables can't hide them.
+        let databases = self.with_catalog_mut(|catalog| {
+            let matches = |table: &tidb_model::TableInfo| {
+                let name = table.name.lowercase();
+                table.affinity.is_some() && crate::show::extractor_admits(extractor, name, name)
+            };
+            if catalog.is_v2() {
+                return Ok(catalog.list_tables_with_special_attribute(matches));
+            }
+
+            // Match V2's descending database name and table ID order.
+            let mut databases = Vec::new();
             for database in catalog.database_names() {
+                let mut tables = Vec::new();
                 for name in catalog.table_names(&database).unwrap_or_default() {
                     let Some(crate::TableEntry::Kv(table)) =
-                        catalog.table_in(&database, &name)
+                        catalog.shared_table_in(&database, &name)
                     else {
                         continue;
                     };
-                    let Some(affinity) = table.affinity() else {
-                        continue;
-                    };
-                    let lower = go_to_lower(&table.name());
-                    if !crate::show::extractor_admits(extractor, &lower, &lower) {
-                        continue;
+                    if matches(&table.read_meta()) {
+                        tables.push(table.meta());
                     }
-                    let row = |partition: Option<String>, group_id: String| AffinityRow {
-                        db_lower: go_to_lower(&database),
-                        table_id: table.table_id(),
-                        db: database.clone(),
-                        table: table.name(),
-                        partition,
-                        group_id,
-                    };
-                    match affinity.level.as_str() {
-                        "table" => infos.push(row(
-                            None,
-                            tidb_ddl::ddl_affinity::get_table_affinity_group_id(table.table_id()),
-                        )),
-                        "partition" => {
-                            let definitions = table
-                                .meta()
-                                .read()
-                                .get_partition_info()
-                                .map(|pi| pi.read().definitions.snapshot())
-                                .unwrap_or_default();
-                            for definition in &definitions {
+                }
+                if !tables.is_empty() {
+                    tables.sort_by_cached_key(|table| std::cmp::Reverse(table.read().id));
+                    databases.push((tidb_ast::CiString::new(database), tables));
+                }
+            }
+            databases.sort_by(|(left, _), (right, _)| right.lowercase().cmp(left.lowercase()));
+            Ok(databases)
+        })?;
+
+        let codec = self.region_store().keyspace();
+        // Go checks visibility once per table, before expanding its partitions.
+        let mut infos = Vec::new();
+        for (database, tables) in databases {
+            let db = database.original();
+            for table in tables {
+                let table = table.read();
+                let table_name = table.name.original();
+                if !self.has_any_scoped_privilege(db, table_name, tidb_privilege::all_priv_mask()) {
+                    continue;
+                }
+                let Some(affinity) = table.affinity.as_ref() else {
+                    continue;
+                };
+                let table_id = table.id;
+                let row = |partition: Option<String>, group_id: String| AffinityRow {
+                    db: db.to_owned(),
+                    table: table_name.to_owned(),
+                    partition,
+                    group_id,
+                };
+                match affinity.read().level.as_str() {
+                    "table" => infos.push(row(
+                        None,
+                        tidb_ddl::ddl_affinity::get_table_affinity_group_id(&codec, table_id),
+                    )),
+                    "partition" => {
+                        let Some(partition) = table.get_partition_info() else {
+                            continue;
+                        };
+                        partition.read().definitions.with_visible(|definitions| {
+                            for definition in definitions {
                                 infos.push(row(
                                     Some(definition.name.original().to_owned()),
                                     tidb_ddl::ddl_affinity::get_partition_affinity_group_id(
-                                        table.table_id(),
+                                        &codec,
+                                        table_id,
                                         definition.id,
                                     ),
                                 ));
                             }
-                        }
-                        _ => {}
+                        });
                     }
-                }
+                    _ => {}
+                };
             }
-            Ok(infos)
-        })?;
-        // Go checks `mysql.AllPrivMask` on each table, as SHOW PLACEMENT does.
-        infos.retain(|info| {
-            self.has_any_scoped_privilege(&info.db, &info.table, tidb_privilege::all_priv_mask())
-        });
-        // A stable sort keeps a table's partitions in definition order.
-        infos.sort_by(|left, right| {
-            right
-                .db_lower
-                .cmp(&left.db_lower)
-                .then(right.table_id.cmp(&left.table_id))
-        });
+        }
+        // PD's affinity groups are named by bare table IDs, which another
+        // keyspace on this node may also use.
         crate::multi_keyspace::refuse_on_multi_keyspace_node("SHOW AFFINITY")?;
         // Query only the groups of the tables the SHOW filters and the
         // privileges admit.
@@ -315,8 +332,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                     // Go dae13f380e6: PD's policy, `auto` when PD reports none.
                     state.map_or(Datum::Null, |state| {
                         text(match state.group.balance_policy.as_str() {
-                            // Go `ast.TableAffinityPolicyAuto`.
-                            "" => "auto",
+                            "" => tidb_ast::TABLE_AFFINITY_POLICY_AUTO,
                             policy => policy,
                         })
                     }),

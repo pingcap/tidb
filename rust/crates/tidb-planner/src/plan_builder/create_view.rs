@@ -144,7 +144,7 @@ pub fn adjust_overlong_view_colname(plan: &mut LogicalPlan) {
         if name.names.column.original.go_to_lower().len() > tidb_mysql::consts::MaxColumnNameLength
         {
             name.names.column =
-                tidb_datatype::IdentifierMetadata::new(format!("name_exp_{}", index + 1));
+                tidb_datatype::IdentifierMetadata::from_original(tidb_ast::format_name!("name_exp_{}", index + 1));
             changed = true;
         }
     }
@@ -191,7 +191,7 @@ pub fn apply_expanded_selects(query: &mut QueryStmt, expanded: &BTreeMap<i32, Ex
 /// Go `ast.ColumnName.Match(b)` with `written` as the receiver: each part
 /// `written` carries equals `b`'s, and the names agree. `resolved` is
 /// `(DBName, TblName, ColName)`, any of the first two possibly empty.
-fn column_name_match(written: &[String], resolved: (&str, &str, &str)) -> bool {
+fn column_name_match(written: &[tidb_ast::Name], resolved: (&str, &str, &str)) -> bool {
     let (schema, table, column) = match written {
         [column] => ("", "", column.as_str()),
         [table, column] => ("", table.as_str(), column.as_str()),
@@ -208,7 +208,7 @@ fn column_name_match(written: &[String], resolved: (&str, &str, &str)) -> bool {
 /// operators that keep their child's columns and into a join's `FullNames`,
 /// and remapping a redundant `USING`/`NATURAL` column to the canonical one.
 /// `None` is Go's `-1`, a hidden column included.
-fn resolve_from_plan_name(plan: &LogicalPlan, path: &[String]) -> Option<FieldName> {
+fn resolve_from_plan_name(plan: &LogicalPlan, path: &[tidb_ast::Name]) -> Option<FieldName> {
     let (schema, names) = snapshot_schema_and_names(plan);
     let (column, name, full) = match find_field_name(&names, path) {
         Some(index) => (
@@ -404,7 +404,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             create.columns = plan
                 .output_names()
                 .iter()
-                .map(|name| name.names.column.original.clone())
+                .map(|name| name.names.column.original.to_string())
                 .collect();
         }
         if create.columns.len() != schema_len {
@@ -448,7 +448,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             let expr = self.written_expr(&field.expr);
             let name = match (&expr, &field.alias) {
                 (_, Some(alias)) => alias.clone(),
-                (Expr::Column(path), None) => path.last().cloned().unwrap_or_default(),
+                (Expr::Column(path), None) => path.last().map(ToString::to_string).unwrap_or_default(),
                 (expr, None) => match written_index {
                     Some(index) => super::field_name::build_projection_field_name_from_expressions(
                         &select.fields,
@@ -557,7 +557,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     }
                     SelectField::Expr {
                         expr,
-                        alias: field.alias.clone(),
+                        alias: field.alias.as_deref().map(tidb_ast::Name::new),
                     }
                 })
                 .collect(),

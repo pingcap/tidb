@@ -55,7 +55,6 @@ pub mod table_meta;
 
 use tidb_autoid::{
     AutoIdError, AutoIdStoreError,
-    DEFAULT_AUTO_ID_STEP,
 };
 
 use tidb_autoid::AutoIdCall;
@@ -114,7 +113,7 @@ pub fn dedup_index_columns(
 }
 
 #[derive(Default)]
-struct AstColumnPaths(Vec<Vec<String>>);
+struct AstColumnPaths(Vec<tidb_ast::NamePath>);
 
 impl tidb_ast::Visitor for AstColumnPaths {
     fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
@@ -163,7 +162,7 @@ fn extract_columns_from_expression(
         let name = path
             .last()
             .ok_or_else(|| "partial-index condition contains an empty column path".to_owned())?;
-        let lowercase_name = tidb_ast::CiString::new(name).lowercase().to_owned();
+        let lowercase_name = tidb_ast::CiString::new(name.as_str()).lowercase().to_owned();
         let (offset, column) = table
             .columns
             .iter_deref()
@@ -435,7 +434,7 @@ struct IndexConditionContext<'a> {
 }
 
 impl tidb_exprctx::Columns for IndexConditionContext<'_> {
-    fn get(&self, path: &[String]) -> Option<Datum> {
+    fn get(&self, path: &[tidb_ast::Name]) -> Option<Datum> {
         let name = path.last()?;
         let offset = self
             .columns
@@ -1065,28 +1064,10 @@ impl TableCommon {
         &self.indexes
     }
 
-    /// The shared index list, for copy-on-write edits.
-    pub fn indexes_arc_mut(&mut self) -> &mut std::sync::Arc<Vec<Index>> {
-        &mut self.indexes
-    }
-
-    /// Clears Go `TableInfo.PKIsHandle`: the table's rows are keyed by the
-    /// implicit row id instead.
-    pub fn clear_pk_handle(&mut self) {
-        if self.meta.read().pk_is_handle {
-            self.update_meta(|meta| meta.pk_is_handle = false);
-        }
-    }
-
     /// The auto-increment allocator.
     #[must_use]
     pub fn auto_id(&self) -> &AutoIdAllocator {
         &self.auto_id
-    }
-
-    /// The auto-increment allocator, mutably.
-    pub fn auto_id_mut(&mut self) -> &mut AutoIdAllocator {
-        &mut self.auto_id
     }
 
     /// The hidden row-id allocator.
@@ -1095,20 +1076,10 @@ impl TableCommon {
         self.row_id.as_ref()
     }
 
-    /// The hidden row-id allocator, mutably.
-    pub fn row_id_mut(&mut self) -> &mut Option<AutoIdAllocator> {
-        &mut self.row_id
-    }
-
     /// The auto-random allocator.
     #[must_use]
     pub fn auto_random_id(&self) -> &AutoIdAllocator {
         &self.auto_random_id
-    }
-
-    /// The auto-random allocator, mutably.
-    pub fn auto_random_id_mut(&mut self) -> &mut AutoIdAllocator {
-        &mut self.auto_random_id
     }
 
     /// Partial-index condition texts by index id.
@@ -1117,32 +1088,10 @@ impl TableCommon {
         &self.partial_index_condition_texts
     }
 
-    /// Partial-index condition texts, mutably.
-    pub fn partial_index_condition_texts_mut(
-        &mut self,
-    ) -> &mut std::collections::BTreeMap<i64, String> {
-        &mut self.partial_index_condition_texts
-    }
-
     /// The partitions a read is restricted to, if any.
     #[must_use]
     pub fn read_partitions(&self) -> Option<&[i64]> {
         self.read_partitions.as_deref()
-    }
-
-    /// The partition restriction, mutably.
-    pub fn read_partitions_mut(&mut self) -> &mut Option<Vec<i64>> {
-        &mut self.read_partitions
-    }
-
-    /// The partition spec, mutably.
-    pub fn partition_mut(&mut self) -> &mut Option<Box<crate::partition_routing::PartitionExpr>> {
-        &mut self.partition
-    }
-
-    /// Whether the table uses the new-collation encoding, mutably.
-    pub fn use_new_collation_mut(&mut self) -> &mut bool {
-        &mut self.use_new_collation
     }
 
     /// Go `Cols()`: the public columns in metadata order, hidden
@@ -1411,21 +1360,6 @@ impl TableCommon {
         staged.has_dirty_content(self.table_id)
     }
 
-    /// An adapter over `contains`: Go `memBufSnap.Get(checkKey)`'s answer for one row handle: does the
-    /// current transaction hold a staged write under this record key? A
-    /// staged DELETE stages a tombstone and still answers true, exactly as
-    /// Go's probe succeeds on the tombstone value.
-    #[must_use]
-    pub fn record_key_is_staged(
-        &self,
-        staged: &StagedWrites,
-        physical_id: i64,
-        handle: &TableHandle,
-    ) -> bool {
-        let key = encode_row_key_with_handle(physical_id, &handle.record_handle());
-        staged.contains(self.table_id, &key)
-    }
-
     /// Records how this table is partitioned (Go's `TableInfo.Partition`),
     /// which is what makes its record keys carry a partition id.
     pub fn set_partition(&mut self, partition: crate::partition_routing::PartitionExpr) {
@@ -1482,16 +1416,6 @@ impl TableCommon {
             counts.push((definition.name.original().to_owned(), rows));
         }
         Ok(counts)
-    }
-
-    /// The table's record-row count: the embedded-tier equivalent of the
-    /// row count Go's session stats-delta flush maintains in
-    /// `mysql.stats_meta`. A table written but never ANALYZEd plans from
-    /// this real count with the pseudo distribution (Go
-    /// `GetStatsTable` rule 3), so the planner needs the same number the
-    /// flushed delta would have produced.
-    pub fn stats_row_count(&self, store: &mut dyn TableStorage) -> Result<i64, KvTableError> {
-        self.stats_row_count_for_physical_id(store, self.table_id)
     }
 
     /// Reads the record count for one physical table ID, including a single
@@ -1662,68 +1586,6 @@ impl TableCommon {
         self.record_physical_ids()
             .contains(&id)
             .then_some((ordinal, id))
-    }
-
-    /// Go `BatchPointGetPlan.AccessObject().Partitions`: the partitions a set
-    /// of HANDLES routes into, named as declared and in DEFINITION order,
-    /// deduplicated.
-    ///
-    /// Empty for an unpartitioned table, which is what makes the caller's
-    /// annotation unconditional: `partition:` is printed exactly when there
-    /// is something to print.
-    ///
-    /// Go builds one zero-valued row per handle, copies ONLY the handle
-    /// column into it (`physical_batch_point_get.go:900`), and evaluates the
-    /// partition expression over that -- so a partition expression reading a
-    /// column the handle does not determine sees NULL, exactly as here. A
-    /// handle that routes nowhere (`ErrNoPartitionForGivenValue`) is Go's
-    /// `pIdx = -1`, which drops the handle from the plan altogether; it
-    /// contributes no partition name either way, which is all this answers.
-    ///
-    /// # Recorded (`tests/integrationtest/r/planner/core/partition_pruner.result`)
-    ///
-    /// ```text
-    /// create table t (a int primary key, b int, key (b))
-    ///   partition by hash(a) (partition P0, partition p1, partition P2);
-    /// explain format = 'brief' select * from t where a IN (1, 2);
-    ///   Batch_Point_Get  2.00  root  table:t, partition:p1,P2  handle:[1 2], ...
-    /// ```
-    ///
-    /// The names keep the case they were DECLARED in (`p1,P2`), not the case
-    /// the statement wrote, and the order is the definition order rather than
-    /// the handle order -- Go sorts the ordinals before naming them.
-    #[must_use]
-    pub fn handle_partition_names(
-        &self,
-        handles: &[TableHandle],
-        zone: &SessionTimeZone,
-        ctx: &dyn tidb_exprctx::Columns,
-    ) -> Vec<String> {
-        if self.partition.is_none() {
-            return Vec::new();
-        }
-        let Some(pi) = self.meta.read().get_partition_info() else {
-            return Vec::new();
-        };
-        let names = pi
-            .read()
-            .definitions
-            .map_visible(|definition| definition.name.original().to_owned());
-        let mut ordinals: Vec<usize> = Vec::new();
-        for (ordinal, _) in self
-            .handle_partition_routes(handles, zone, ctx)
-            .into_iter()
-            .flatten()
-        {
-            if !ordinals.contains(&ordinal) {
-                ordinals.push(ordinal);
-            }
-        }
-        ordinals.sort_unstable();
-        ordinals
-            .into_iter()
-            .filter_map(|ordinal| names.get(ordinal).cloned())
-            .collect()
     }
 
     /// Every physical table id a READ of this table has to touch, ascending.
@@ -2013,24 +1875,6 @@ impl TableCommon {
         self.row_id = None;
     }
 
-    /// Counts the keys this copy's range scans and handle lookups process
-    /// against the statement's budget, as Go's coprocessor reads add each
-    /// response's `ScanDetail.ProcessedKeys`. Reader executors install it on
-    /// their own copy; point gets, foreign-key checks and DDL reads stay
-    /// outside it, as they stay outside Go's coprocessor.
-    pub fn count_keys_read(
-        &mut self,
-        store: &dyn TableStorage,
-        budget: &tidb_kv::keys_read::KeysReadBudget,
-    ) {
-        // A union scan's mem reader walks the membuffer, which no
-        // coprocessor processes.
-        if !store.reads_processed_keys() {
-            return;
-        }
-        self.keys_read = Some(budget.clone());
-    }
-
     /// Opens one scan range, counting the keys it moves past when this copy
     /// carries a statement budget.
     pub fn scan_iterator(
@@ -2170,21 +2014,6 @@ impl TableCommon {
         if !self.meta.read().is_common_handle {
             self.update_meta(|meta| meta.is_common_handle = true);
         }
-    }
-
-    /// Records Go `IndexColumn.Length` for each common-handle component.
-    pub fn set_common_handle_prefix_lengths(&mut self, lengths: Vec<i64>) {
-        assert_eq!(lengths.len(), self.common_handle_offsets.len());
-        if self.common_handle_prefix_lengths == lengths {
-            return;
-        }
-        self.update_meta_cloned(|meta| {
-            if let Some(primary) = meta.indices.iter_deref().find(|index| index.read().primary) {
-                for (column, length) in primary.read().columns.iter_deref().zip(&lengths) {
-                    column.write().length = *length;
-                }
-            }
-        });
     }
 
     /// Sets Go `TableInfo.CommonHandleVersion` of a table built from
@@ -3027,17 +2856,6 @@ impl TableCommon {
         &self.visible_offsets
     }
 
-    /// The visible columns' values of a stored `row`, in order: the row a
-    /// statement's visible schema describes.
-    #[must_use]
-    pub fn visible_row(&self, row: &[Datum]) -> Vec<Datum> {
-        row.iter()
-            .enumerate()
-            .filter(|(offset, _)| !self.is_hidden(*offset))
-            .map(|(_, value)| value.clone())
-            .collect()
-    }
-
     /// The stored row whose visible columns hold `visible`, in order, and
     /// whose hidden columns are NULL until their generation fills them.
     #[must_use]
@@ -3057,20 +2875,6 @@ impl TableCommon {
     #[must_use]
     pub fn logical_columns(&self) -> &[crate::column::Column] {
         &self.public_columns
-    }
-
-    /// How many columns a user can name or see.
-    #[must_use]
-    pub fn visible_column_count(&self) -> usize {
-        self.visible_offsets.len()
-    }
-
-    /// Columns Go's logical `DataSource` allocates before appending its
-    /// synthetic handle and commit-ts columns. Unlike user-facing wildcard
-    /// expansion, this includes hidden expression-index columns.
-    #[must_use]
-    pub fn logical_data_source_column_count(&self) -> usize {
-        self.public_columns.len()
     }
 
     /// Go `ColumnInfo.Hidden` of the column at `offset`.
@@ -4213,21 +4017,6 @@ impl TableCommon {
             })
     }
 
-    /// The record handle a clustered table derives from `row` (Go
-    /// `kv.BuildHandleFromDatumRow` over the primary key, or the integer
-    /// primary key itself); `None` for a table whose rows live under an
-    /// allocated `_tidb_rowid`.
-    pub fn clustered_handle_of_row(
-        &mut self,
-        row: &[Datum],
-        zone: &SessionTimeZone,
-    ) -> Result<Option<TableHandle>, KvTableError> {
-        if self.pk_handle_offset.is_none() && self.common_handle_offsets.is_empty() {
-            return Ok(None);
-        }
-        self.handle_of_row(row, zone, 0, None).map(Some)
-    }
-
     #[allow(clippy::too_many_arguments)]
     /// Go `AddRecord`'s staging: `sh := memBuffer.Staging()`, `defer
     /// memBuffer.Cleanup(sh)`, and `memBuffer.Release(sh)` once the record and
@@ -4447,15 +4236,6 @@ impl TableCommon {
             .map_err(KvTableError::from)
     }
 
-    /// Removes one row's record entry, leaving its index entries orphaned.
-    /// See [`TableCommon::delete_raw_key_for_test`].
-    pub fn delete_record_for_test(&mut self, store: &mut dyn TableStorage, handle: &TableHandle) -> Result<(), KvTableError> {
-        let Some(key) = self.stored_record_key(store, handle)? else {
-            return Ok(());
-        };
-        self.delete_raw_key_for_test(store, key.as_bytes())
-    }
-
     /// The row stored under `handle`, decoded, or `None` when absent -- the
     /// single read a point-get plan performs.
     pub fn get_row_by_handle_with_context(
@@ -4469,6 +4249,8 @@ impl TableCommon {
 
     /// Compiles the projection used to write an ordinary point row directly to a chunk.
     pub fn point_row_projection(&self, offsets: &[usize]) -> Option<PreparedPointGetRowDecoder> {
+        #[cfg(any(test, feature = "test-util"))]
+        POINT_ROW_PROJECTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if self.has_nonpublic_columns() || self.columns().iter().any(|column| column.generated.is_some()) {
             return None;
         }
@@ -5122,37 +4904,6 @@ fn clustered_key_text(table: &TableCommon, row: &[Datum]) -> String {
         .join("-")
 }
 
-/// How Go reports a value the modified column cannot hold.
-///
-/// A string that is not a number going into a numeric column is
-/// `ErrTruncatedWrongValue` naming the numeric domain (Go converts through
-/// `StrToFloat`, hence "DOUBLE"); anything else -- a string too long for the
-/// new width, an out-of-range number -- is `ErrTruncatedWrongValueForField`
-/// naming the column.
-pub fn convert_failure(column: &str, target: &FieldType, value: &Datum) -> KvTableError {
-    let text = datum_text(value);
-    let source_is_string = matches!(value, Datum::Bytes(_) | Datum::String(_));
-    let numeric_target = matches!(
-        target.eval_type(),
-        tidb_datatype::EvalType::Int
-            | tidb_datatype::EvalType::Real
-            | tidb_datatype::EvalType::Decimal
-    );
-    if source_is_string && numeric_target {
-        return KvTableError::Mysql(tidb_terror::MysqlError::from_terror(
-            &tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL
-                .gen_with_stack_by_args(&["DOUBLE".into(), text.into()]),
-        ));
-    }
-    KvTableError::Mysql(tidb_terror::MysqlError::from_terror(
-        &tidb_datatype::types_errors::ERR_TRUNCATED.gen_with_stack(format!(
-            "Data truncated for column '{}', value is '{}'",
-            (column.to_owned()),
-            (text)
-        )),
-    ))
-}
-
 /// A datum as MySQL prints it inside an error message.
 pub fn datum_text(value: &Datum) -> String {
     match value {
@@ -5227,38 +4978,6 @@ pub fn common_handle_primary(table: &TableCommon) -> Option<&Index> {
         .find(|index| index.read().primary && index.column_offsets == table.common_handle_offsets())
 }
 
-/// The clustered PRIMARY's index METADATA, whether or not the catalog stores
-/// it as a [`Index`].
-///
-/// Go's `TableInfo.Indices` always carries the clustered primary `IndexInfo`
-/// (`Primary: true`), and `deriveCommonHandleTablePathStats` builds the table
-/// path's ranges from it. This tier's `CREATE TABLE` stores no `Index` for
-/// a clustered key -- the record key itself enforces it, and a stored index
-/// would be physically maintained as a duplicate -- so the same metadata is
-/// synthesized here from the handle offsets. Prefix lengths are carried
-/// alongside those offsets in the table metadata. Id `0` collides with
-/// no stored index (the DDL allocates from 1), so a statistics lookup under
-/// it misses and the estimate is the pseudo one -- exactly what Go computes
-/// for an unanalyzed primary.
-///
-/// The tables that DO store a PRIMARY `Index` (test scaffolding injects one
-/// for statistics) keep using it, its id and its declared parts.
-pub fn clustered_primary_metadata(table: &TableCommon) -> Option<std::borrow::Cow<'_, Index>> {
-    if table.common_handle_offsets().is_empty() {
-        return None;
-    }
-    if let Some(index) = common_handle_primary(table) {
-        return Some(std::borrow::Cow::Borrowed(index));
-    }
-    // Go's clustered table lists its PRIMARY KEY in `TableInfo.Indices`.
-    let primary = table.meta().read().get_primary_key()?;
-    Some(std::borrow::Cow::Owned(Index {
-        info: primary,
-        column_offsets: table.common_handle_offsets().to_vec(),
-        clustered_primary: false,
-    }))
-}
-
 /// Go `GetHypoIndexTableInfo` + `TableFromMeta` (c09f6278deb): `table` with
 /// the hidden columns of `hypo`'s expression indexes on it, or `None` when
 /// none is needed. Readers that render the table as an EXPLAIN plans it
@@ -5325,4 +5044,17 @@ fn remove_record_assertion(ctx: &dyn tidb_exprctx::Columns) -> tidb_kv::Assertio
     } else {
         tidb_kv::AssertionOp::AssertExist
     }
+}
+
+
+#[cfg(any(test, feature = "test-util"))]
+static POINT_ROW_PROJECTIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many point-row projections this process compiled (a cached point-get
+/// plan compiles its projection once per table schema). A test hook:
+/// production builds keep no count.
+#[cfg(any(test, feature = "test-util"))]
+#[must_use]
+pub fn point_row_projections() -> u64 {
+    POINT_ROW_PROJECTIONS.load(std::sync::atomic::Ordering::Relaxed)
 }

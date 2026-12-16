@@ -36,7 +36,6 @@ use tidb_store_driver_txn::transaction::StoreClient;
 use tidb_autoid::cluster_auto_id::ClusterAutoIdStore;
 use tidb_autoid::cluster_sequence::ClusterSequenceCounter;
 use tidb_table::sequence::SequenceDef;
-use tidb_autoid::DEFAULT_AUTO_ID_STEP;
 use tidb_table::tables::TableAutoId;
 use tidb_table::sequence::SequenceAllocator;
 use tidb_model::TableInfo;

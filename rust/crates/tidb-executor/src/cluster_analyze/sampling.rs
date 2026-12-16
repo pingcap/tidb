@@ -1110,7 +1110,7 @@ pub(super) fn collect_regions<S>(
 where
     S: tidb_store_driver_txn::transaction::StoreClient,
 {
-    use prost::Message;
+    
     use tidb_stats::row_sample_collector::SamplePolicy;
     let error = |e: String| AnalyzeError::unsupported(e);
     let policy = SamplePolicy::new_row_sample_collector(options.num_samples, request.sample_rate)

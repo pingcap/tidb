@@ -1662,3 +1662,28 @@ fn keep_alive_ignores_zero_and_expired_readers() {
     reader(51).keep_alive();
     assert_eq!(data.recent_min_ts.load(Ordering::SeqCst), 51);
 }
+
+/// The borrowed by-name lookup answers as the owned-key one does: the
+/// newest version at or below the asked one, a tomb hides the name, and a
+/// neighbouring name never answers.
+#[test]
+fn a_borrowed_name_lookup_answers_like_the_owned_key() {
+    let mut index: Versions<(String, String), i64> = Versions::default();
+    let key = |schema: &str, table: &str| (schema.to_owned(), table.to_owned());
+    index.set(key("db", "t"), 1, Some(10));
+    index.set(key("db", "t"), 3, Some(30));
+    index.set(key("db", "t"), 5, None);
+    index.set(key("db", "ta"), 2, Some(20));
+    index.set(key("da", "t"), 4, Some(40));
+    for version in 0..7 {
+        for (schema, table) in [("db", "t"), ("db", "ta"), ("da", "t"), ("db", "s"), ("dc", "t")] {
+            assert_eq!(
+                index.get_by_name(schema, table, version),
+                index.get(&key(schema, table), version),
+                "{schema}.{table}@{version}"
+            );
+        }
+    }
+    assert_eq!(index.get_by_name("db", "t", 4), Some(30));
+    assert_eq!(index.get_by_name("db", "t", 5), None);
+}

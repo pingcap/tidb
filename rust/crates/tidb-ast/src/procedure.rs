@@ -393,7 +393,7 @@ pub struct CreateProcedureStmt {
     /// Whether `IF NOT EXISTS` was written.
     pub if_not_exists: bool,
     /// Procedure name path.
-    pub name: Vec<String>,
+    pub name: crate::NamePath,
     /// Signature parameters.
     pub parameters: Vec<ProcedureParameter>,
     /// Procedure body.
@@ -425,7 +425,7 @@ pub struct DropProcedureStmt {
     /// Whether `IF EXISTS` was written.
     pub if_exists: bool,
     /// Procedure name path.
-    pub name: Vec<String>,
+    pub name: crate::NamePath,
 }
 
 impl DropProcedureStmt {

@@ -21,6 +21,7 @@
 //! `FunctionCallGeneric` production families in `pkg/parser/parser.y`.
 
 use super::*;
+use tidb_lexer::kw;
 
 impl<'sql> Parser<'sql> {
     /// Distinguishes `INTERVAL (expr) UNIT` from the unrelated scalar
@@ -85,7 +86,7 @@ impl<'sql> Parser<'sql> {
             return Err(self.err_here("expected an EXTRACT unit"));
         }
         let unit = self.bump().text.to_ascii_uppercase();
-        self.expect_kw("FROM")?;
+        self.expect_kw(kw::FROM)?;
         let value = self.parse_expr(prec::NONE)?;
         self.expect_op(")")?;
         Ok(Expr::Extract {
@@ -201,7 +202,7 @@ impl<'sql> Parser<'sql> {
             },
         };
         Ok(Expr::Func {
-            name: name.to_string(),
+            name: tidb_ast::ToSmolStr::to_smolstr(&name),
             args: vec![date, interval],
             origin_position: 0,
         })
@@ -213,13 +214,13 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_get_format(&mut self) -> PResult<Expr> {
         self.advance(); // GET_FORMAT
         self.expect_op("(")?;
-        let selector = if self.is_kw("DATE") {
+        let selector = if self.is_kw(kw::DATE) {
             self.advance();
             GetFormatSelector::Date
-        } else if self.is_kw("TIME") {
+        } else if self.is_kw(kw::TIME) {
             self.advance();
             GetFormatSelector::Time
-        } else if self.is_kw("DATETIME") || self.is_kw("TIMESTAMP") {
+        } else if self.is_kw(kw::DATETIME) || self.is_kw(kw::TIMESTAMP) {
             self.advance();
             GetFormatSelector::Datetime
         } else {
@@ -241,29 +242,29 @@ impl<'sql> Parser<'sql> {
     /// empty `when_clauses` the evaluator would need to special-case.
     pub(crate) fn parse_case(&mut self) -> PResult<Expr> {
         self.advance(); // CASE
-        let value = if self.is_kw("WHEN") {
+        let value = if self.is_kw(kw::WHEN) {
             None
         } else {
             Some(Box::new(self.parse_expr(prec::NONE)?))
         };
         let mut when_clauses = Vec::new();
-        while self.is_kw("WHEN") {
+        while self.is_kw(kw::WHEN) {
             self.advance();
             let cond = self.parse_expr(prec::NONE)?;
-            self.expect_kw("THEN")?;
+            self.expect_kw(kw::THEN)?;
             let result = self.parse_expr(prec::NONE)?;
             when_clauses.push((cond, result));
         }
         if when_clauses.is_empty() {
             return Err(self.err_here("CASE requires at least one WHEN clause"));
         }
-        let else_clause = if self.is_kw("ELSE") {
+        let else_clause = if self.is_kw(kw::ELSE) {
             self.advance();
             Some(Box::new(self.parse_expr(prec::NONE)?))
         } else {
             None
         };
-        self.expect_kw("END")?;
+        self.expect_kw(kw::END)?;
         Ok(Expr::Case {
             value,
             when_clauses,
@@ -312,7 +313,7 @@ impl<'sql> Parser<'sql> {
         self.expect_op(")")?;
         // Go's hand-written parser returns `DEFAULT(col)` as an ordinary
         // prefix leaf (`parseDefaultExpr`), so operators may follow it.
-        Ok(Expr::Default(Some(path)))
+        Ok(Expr::Default(Some(path.into())))
     }
 
     /// `CHAR(expr, ...)` / `CHAR(expr, ... USING charset)` — desugars to a
@@ -343,7 +344,7 @@ impl<'sql> Parser<'sql> {
         if self.is_op(")") {
             self.advance();
             return Ok(Expr::Func {
-                name: "CHAR".to_string(),
+                name: "CHAR".into(),
                 args: vec![],
                 origin_position: 0,
             });
@@ -353,7 +354,7 @@ impl<'sql> Parser<'sql> {
             self.advance();
             args.push(self.parse_expr(prec::NONE)?);
         }
-        if self.is_kw("USING") {
+        if self.is_kw(kw::USING) {
             self.advance();
             let raw = self.parse_using_charset_name()?;
             let charset = known_charset_name(&raw).ok_or_else(|| {
@@ -368,7 +369,7 @@ impl<'sql> Parser<'sql> {
         }
         self.expect_op(")")?;
         Ok(Expr::Func {
-            name: "CHAR_FUNC".to_string(),
+            name: "CHAR_FUNC".into(),
             args,
             origin_position: 0,
         })
@@ -387,12 +388,12 @@ impl<'sql> Parser<'sql> {
         self.advance(); // WEIGHT_STRING
         self.expect_op("(")?;
         let expr = self.parse_expr(prec::NONE)?;
-        let as_type = if self.is_kw("AS") {
+        let as_type = if self.is_kw(kw::AS) {
             self.advance();
-            let ty = if self.is_kw("CHAR") || self.is_kw("CHARACTER") {
+            let ty = if self.is_kw(kw::CHAR) || self.is_kw(kw::CHARACTER) {
                 self.advance();
                 WeightStringType::Char
-            } else if self.is_kw("BINARY") {
+            } else if self.is_kw(kw::BINARY) {
                 self.advance();
                 WeightStringType::Binary
             } else {
@@ -429,7 +430,7 @@ impl<'sql> Parser<'sql> {
         self.advance(); // POSITION
         self.expect_op("(")?;
         let substr = self.parse_expr(prec::PREDICATE + 1)?;
-        self.expect_kw("IN")?;
+        self.expect_kw(kw::IN)?;
         let str = self.parse_expr(prec::NONE)?;
         self.expect_op(")")?;
         Ok(Expr::Position {
@@ -465,7 +466,7 @@ impl<'sql> Parser<'sql> {
         self.advance(); // SUBSTR / SUBSTRING
         self.expect_op("(")?;
         let str = self.parse_expr(prec::NONE)?;
-        let uses_for = if self.is_kw("FROM") {
+        let uses_for = if self.is_kw(kw::FROM) {
             self.advance();
             true
         } else {
@@ -475,7 +476,7 @@ impl<'sql> Parser<'sql> {
         let pos = self.parse_expr(prec::NONE)?;
         let mut args = vec![str, pos];
         let has_len = if uses_for {
-            self.is_kw("FOR")
+            self.is_kw(kw::FOR)
         } else {
             self.is_op(",")
         };
@@ -485,7 +486,7 @@ impl<'sql> Parser<'sql> {
         }
         self.expect_op(")")?;
         Ok(Expr::Func {
-            name: name.to_string(),
+            name: tidb_ast::ToSmolStr::to_smolstr(&name),
             args,
             origin_position: 0,
         })
@@ -504,25 +505,25 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_trim(&mut self) -> PResult<Expr> {
         self.advance(); // TRIM
         self.expect_op("(")?;
-        let direction = if self.is_kw("BOTH") {
+        let direction = if self.is_kw(kw::BOTH) {
             self.advance();
             Some(TrimDirection::Both)
-        } else if self.is_kw("LEADING") {
+        } else if self.is_kw(kw::LEADING) {
             self.advance();
             Some(TrimDirection::Leading)
-        } else if self.is_kw("TRAILING") {
+        } else if self.is_kw(kw::TRAILING) {
             self.advance();
             Some(TrimDirection::Trailing)
         } else {
             None
         };
         if let Some(direction) = direction {
-            let remstr = if self.is_kw("FROM") {
+            let remstr = if self.is_kw(kw::FROM) {
                 Expr::String(" ".to_string())
             } else {
                 self.parse_expr(prec::NONE)?
             };
-            self.expect_kw("FROM")?;
+            self.expect_kw(kw::FROM)?;
             let expr = self.parse_expr(prec::NONE)?;
             self.expect_op(")")?;
             return Ok(Expr::Trim {
@@ -532,7 +533,7 @@ impl<'sql> Parser<'sql> {
             });
         }
         let first = self.parse_expr(prec::NONE)?;
-        if self.is_kw("FROM") {
+        if self.is_kw(kw::FROM) {
             self.advance();
             let expr = self.parse_expr(prec::NONE)?;
             self.expect_op(")")?;
@@ -644,39 +645,39 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_match_against(&mut self) -> PResult<Expr> {
         self.advance(); // MATCH
         self.expect_op("(")?;
-        let mut columns = vec![self.parse_name_path()?];
+        let mut columns: Vec<tidb_ast::NamePath> = vec![self.parse_name_path()?.into()];
         while self.is_op(",") {
             self.advance();
-            columns.push(self.parse_name_path()?);
+            columns.push(self.parse_name_path()?.into());
         }
         self.expect_op(")")?;
-        self.expect_kw("AGAINST")?;
+        self.expect_kw(kw::AGAINST)?;
         self.expect_op("(")?;
         let against = self.parse_expr(prec::PREDICATE + 1)?;
-        let modifier = if self.is_kw("IN") {
+        let modifier = if self.is_kw(kw::IN) {
             self.advance();
-            if self.is_kw("BOOLEAN") {
+            if self.is_kw(kw::BOOLEAN) {
                 self.advance();
-                self.expect_kw("MODE")?;
+                self.expect_kw(kw::MODE)?;
                 // Real TiDB rejects this specific combination at parse
                 // time (confirmed by reading `parseMatchAgainstExpr`),
                 // rather than silently accepting a modifier restore can't
                 // represent (`MatchAgainst.Restore` would need to print
                 // both suffixes, which its own real grammar never allows).
-                if self.is_kw("WITH") {
+                if self.is_kw(kw::WITH) {
                     return Err(
                         self.err_here("IN BOOLEAN MODE WITH QUERY EXPANSION is not supported")
                     );
                 }
                 MatchModifier::BooleanMode
-            } else if self.is_kw("NATURAL") {
+            } else if self.is_kw(kw::NATURAL) {
                 self.advance();
-                self.expect_kw("LANGUAGE")?;
-                self.expect_kw("MODE")?;
-                if self.is_kw("WITH") {
+                self.expect_kw(kw::LANGUAGE)?;
+                self.expect_kw(kw::MODE)?;
+                if self.is_kw(kw::WITH) {
                     self.advance();
-                    self.expect_kw("QUERY")?;
-                    self.expect_kw("EXPANSION")?;
+                    self.expect_kw(kw::QUERY)?;
+                    self.expect_kw(kw::EXPANSION)?;
                     MatchModifier::QueryExpansion
                 } else {
                     MatchModifier::None
@@ -684,10 +685,10 @@ impl<'sql> Parser<'sql> {
             } else {
                 return Err(self.err_here("expected BOOLEAN or NATURAL LANGUAGE after IN"));
             }
-        } else if self.is_kw("WITH") {
+        } else if self.is_kw(kw::WITH) {
             self.advance();
-            self.expect_kw("QUERY")?;
-            self.expect_kw("EXPANSION")?;
+            self.expect_kw(kw::QUERY)?;
+            self.expect_kw(kw::EXPANSION)?;
             MatchModifier::QueryExpansion
         } else {
             MatchModifier::None
@@ -732,8 +733,8 @@ impl<'sql> Parser<'sql> {
             }
             self.expect_op(")")?;
             return Ok(Expr::GenericFuncCall {
-                schema: schema.into_owned(),
-                name: name.into_owned(),
+                schema: tidb_ast::Name::new(&*schema),
+                name: tidb_ast::Name::new(&*name),
                 args,
                 origin_position,
             });
@@ -774,8 +775,9 @@ impl<'sql> Parser<'sql> {
     /// rejected: `Database` passed the clause-keyword gate correctly, then
     /// got rejected AGAIN by `parse_name_or_keyword`'s unrelated
     /// `is_reserved` check, which Go never applies at this point at all.
-    fn parse_column_ref_path(&mut self) -> PResult<Vec<String>> {
-        let mut path = vec![crate::normalize_identifier(self.bump().text)];
+    fn parse_column_ref_path(&mut self) -> PResult<tidb_ast::NamePath> {
+        let mut path = tidb_ast::NamePath::new();
+        path.push(crate::normalize_name(&self.bump().text));
         while self.is_op(".")
             && matches!(self.peek_n(1).kind, TokenKind::Ident | TokenKind::Keyword)
         {
@@ -785,7 +787,7 @@ impl<'sql> Parser<'sql> {
                 return Err(self.err_here("name path has too many components"));
             }
             self.advance(); // '.'
-            path.push(crate::normalize_identifier(self.bump().text));
+            path.push(crate::normalize_name(&self.bump().text));
         }
         Ok(path)
     }
@@ -796,16 +798,16 @@ impl<'sql> Parser<'sql> {
         // NEVER start a function call, so `in(1)`/`and(-1)` are yacc's 1064
         // at the keyword token itself (captured: line 1 column 9 near
         // "in(1)"), not the binder's 1582.
-        let upper = self.peek().text.to_ascii_uppercase();
+        let upper = crate::ascii_upper(&self.peek().text);
         if self.peek().kind == TokenKind::Keyword
-            && matches!(upper.as_str(), "IN" | "AND" | "OR" | "XOR")
+            && matches!(upper.as_bytes(), b"IN" | b"AND" | b"OR" | b"XOR")
         {
             return Err(self.err_here("reserved keyword cannot be used as a function name"));
         }
         // Go `parseScalarFuncCall` routes SYSDATE and CURTIME to
         // `parseDatetimePrecFuncCall`: an integer literal or nothing, so
         // `sysdate(-1)` is 1064 near "-1)".
-        if matches!(upper.as_str(), "SYSDATE" | "CURTIME") {
+        if matches!(upper.as_bytes(), b"SYSDATE" | b"CURTIME") {
             return self.parse_datetime_precision_func();
         }
         let origin_position = self.peek().offset;
@@ -815,10 +817,10 @@ impl<'sql> Parser<'sql> {
         if !self.is_op(")") {
             args.push(self.parse_expr(prec::NONE)?);
             // A sequence call rejects a second argument at the comma.
-            if matches!(upper.as_str(), "LASTVAL" | "NEXTVAL") && self.is_op(",") {
+            if matches!(upper.as_bytes(), b"LASTVAL" | b"NEXTVAL") && self.is_op(",") {
                 return Err(self.err_here("sequence function takes one sequence name"));
             }
-            let requires_interval = matches!(upper.as_str(), "DATE_ADD" | "DATE_SUB");
+            let requires_interval = matches!(upper.as_bytes(), b"DATE_ADD" | b"DATE_SUB");
             while self.is_op(",") {
                 self.advance();
                 // go's DATE_ADD/DATE_SUB production requires the second
@@ -843,14 +845,14 @@ impl<'sql> Parser<'sql> {
         // boundary byte for byte. Go's `parseScalarFuncCall` accepts an EMPTY
         // argument list for every other name, so `lastval()`, `nextval()` and
         // `interval()` reach the binder's 1582.
-        match upper.as_str() {
-            "MID" if args.len() != 2 && args.len() != 3 => {
+        match upper.as_bytes() {
+            b"MID" if args.len() != 2 && args.len() != 3 => {
                 return Err(self.err_here("MID requires two or three arguments"));
             }
             // The datetime-arithmetic functions have a dedicated grammar
             // production whose second operand MUST be INTERVAL: go's yacc
             // rejects the empty-argument spelling at the `)` boundary.
-            "DATE_ADD" | "DATE_SUB"
+            b"DATE_ADD" | b"DATE_SUB"
                 if args.len() != 2 || !matches!(args[1], Expr::Interval { .. }) =>
             {
                 return Err(self.err_here("DATE_ADD/DATE_SUB requires an INTERVAL argument"));
@@ -859,7 +861,7 @@ impl<'sql> Parser<'sql> {
         }
         self.expect_op(")")?;
         Ok(Expr::Func {
-            name: name.into_owned(),
+            name: tidb_ast::Name::new(&*name),
             args,
             origin_position,
         })
@@ -888,11 +890,11 @@ impl<'sql> Parser<'sql> {
             if self.peek().kind != TokenKind::IntLit {
                 return Err(self.err_here("expected integer datetime precision"));
             }
-            args.push(Expr::Int(self.bump().text.into_owned()));
+            args.push(Expr::Int(tidb_ast::Name::new(&*self.bump().text)));
         }
         self.expect_op(")")?;
         Ok(Expr::Func {
-            name: name.into_owned(),
+            name: tidb_ast::Name::new(&*name),
             args,
             origin_position,
         })
@@ -910,60 +912,60 @@ pub(super) fn is_scalar_kw_func(name: &str) -> bool {
     // there's no ambiguity with `VALUES(col)` inside an `ON DUPLICATE KEY
     // UPDATE` assignment.
     matches!(
-        name.to_ascii_uppercase().as_str(),
-        "IF" | "COALESCE"
-            | "LEFT"
-            | "RIGHT"
-            | "MID"
-            | "VALUES"
-            | "YEAR"
-            | "MONTH"
-            | "DAY"
-            | "QUARTER"
-            | "HOUR"
-            | "MINUTE"
-            | "SECOND"
-            | "DATE_ADD"
-            | "DATE_SUB"
-            | "LOG"
-            | "NOW"
+        crate::ascii_upper(&name).as_bytes(),
+        b"IF" | b"COALESCE"
+            | b"LEFT"
+            | b"RIGHT"
+            | b"MID"
+            | b"VALUES"
+            | b"YEAR"
+            | b"MONTH"
+            | b"DAY"
+            | b"QUARTER"
+            | b"HOUR"
+            | b"MINUTE"
+            | b"SECOND"
+            | b"DATE_ADD"
+            | b"DATE_SUB"
+            | b"LOG"
+            | b"NOW"
             // `CURRENT_TIMESTAMP` also has a special no-parens grammar form
             // (see the `TokenKind::Keyword` literal match below), but is
             // just as often written `CURRENT_TIMESTAMP(...)` — both need to
             // reach the SAME `Expr::Func` shape, confirmed via
             // `godump restore`: `current_timestamp` (no parens) restores as
             // `CURRENT_TIMESTAMP()`, identical to the parenthesized form.
-            | "CURRENT_TIMESTAMP"
+            | b"CURRENT_TIMESTAMP"
             // `TRUNCATE` is also the `TRUNCATE TABLE` statement keyword, but
             // that's parsed at the statement level, never through expression
             // parsing — confirmed real MySQL/TiDB also allows it as an
             // ordinary function here (`pkg/parser/digester_test.go`:
             // `select truncate(1, 2)`), unlike `ROUND`/`CEIL`/`FLOOR`, which
             // aren't lexer keywords at all and need no entry here.
-            | "TRUNCATE"
+            | b"TRUNCATE"
             // `CURDATE`/`CURTIME` are lexer keywords but, UNLIKE
             // `CURRENT_DATE`/`CURRENT_TIME`/`UTC_DATE`/`UTC_TIME`/
             // `UTC_TIMESTAMP` below, have NO bare no-parens grammar form —
             // confirmed via `godump restore`: bare `curdate` parses as an
             // ordinary (unqualified) COLUMN reference, not a function call
-            // (the same pre-existing "reserved keyword as identifier" gap
+            // (the same pre-existing b"reserved keyword as identifier" gap
             // bare `now` hits, left alone — not this crate's concern here).
-            | "CURTIME"
+            | b"CURTIME"
             // `CURRENT_DATE`/`CURRENT_TIME`/`UTC_DATE`/`UTC_TIME`/
             // `UTC_TIMESTAMP`/`CURRENT_ROLE` all have a bare no-parens
             // form too (each gets its own arm in the `TokenKind::Keyword`
             // literal match below, alongside `CURRENT_TIMESTAMP`) but are
             // just as often written with `()` — both forms need to reach
             // here.
-            | "CURRENT_DATE"
-            | "CURRENT_TIME"
-            | "UTC_DATE"
-            | "UTC_TIME"
-            | "UTC_TIMESTAMP"
-            | "CURRENT_ROLE"
-            | "LOCALTIME"
-            | "LOCALTIMESTAMP"
-            | "CURRENT_USER"
+            | b"CURRENT_DATE"
+            | b"CURRENT_TIME"
+            | b"UTC_DATE"
+            | b"UTC_TIME"
+            | b"UTC_TIMESTAMP"
+            | b"CURRENT_ROLE"
+            | b"LOCALTIME"
+            | b"LOCALTIMESTAMP"
+            | b"CURRENT_USER"
             // `COLLATION` is a lexer keyword (matching real TiDB) that
             // otherwise falls through `parse_prefix`'s keyword-in-
             // expression catch-all with no function-call treatment at
@@ -978,41 +980,41 @@ pub(super) fn is_scalar_kw_func(name: &str) -> bool {
             // `Parser::parse_weight_string`'s own doc — since its `AS
             // {CHAR|BINARY}(N)` clause needs a genuinely different parse
             // shape this generic comma-arg path can't produce.)
-            | "COLLATION"
+            | b"COLLATION"
     )
 }
 
 fn is_interval_unit(unit: &str) -> bool {
     matches!(
-        unit.to_ascii_uppercase().as_str(),
-        "MICROSECOND"
-            | "SECOND"
-            | "MINUTE"
-            | "HOUR"
-            | "DAY"
-            | "WEEK"
-            | "MONTH"
-            | "QUARTER"
-            | "YEAR"
-            | "SECOND_MICROSECOND"
-            | "MINUTE_MICROSECOND"
-            | "MINUTE_SECOND"
-            | "HOUR_MICROSECOND"
-            | "HOUR_SECOND"
-            | "HOUR_MINUTE"
-            | "DAY_MICROSECOND"
-            | "DAY_SECOND"
-            | "DAY_MINUTE"
-            | "DAY_HOUR"
-            | "YEAR_MONTH"
-            | "SQL_TSI_SECOND"
-            | "SQL_TSI_MINUTE"
-            | "SQL_TSI_HOUR"
-            | "SQL_TSI_DAY"
-            | "SQL_TSI_WEEK"
-            | "SQL_TSI_MONTH"
-            | "SQL_TSI_QUARTER"
-            | "SQL_TSI_YEAR"
+        crate::ascii_upper(&unit).as_bytes(),
+        b"MICROSECOND"
+            | b"SECOND"
+            | b"MINUTE"
+            | b"HOUR"
+            | b"DAY"
+            | b"WEEK"
+            | b"MONTH"
+            | b"QUARTER"
+            | b"YEAR"
+            | b"SECOND_MICROSECOND"
+            | b"MINUTE_MICROSECOND"
+            | b"MINUTE_SECOND"
+            | b"HOUR_MICROSECOND"
+            | b"HOUR_SECOND"
+            | b"HOUR_MINUTE"
+            | b"DAY_MICROSECOND"
+            | b"DAY_SECOND"
+            | b"DAY_MINUTE"
+            | b"DAY_HOUR"
+            | b"YEAR_MONTH"
+            | b"SQL_TSI_SECOND"
+            | b"SQL_TSI_MINUTE"
+            | b"SQL_TSI_HOUR"
+            | b"SQL_TSI_DAY"
+            | b"SQL_TSI_WEEK"
+            | b"SQL_TSI_MONTH"
+            | b"SQL_TSI_QUARTER"
+            | b"SQL_TSI_YEAR"
     )
 }
 
@@ -1023,8 +1025,8 @@ fn is_interval_unit(unit: &str) -> bool {
 /// AT the comma.
 pub(super) fn is_datetime_no_arg_func(name: &str) -> bool {
     matches!(
-        name.to_ascii_uppercase().as_str(),
-        "CURRENT_DATE" | "UTC_DATE" | "CURRENT_ROLE" | "CURRENT_USER"
+        crate::ascii_upper(&name).as_bytes(),
+        b"CURRENT_DATE" | b"UTC_DATE" | b"CURRENT_ROLE" | b"CURRENT_USER"
     )
 }
 
@@ -1034,17 +1036,17 @@ pub(super) fn is_datetime_no_arg_func(name: &str) -> bool {
 /// expression arguments.
 pub(super) fn is_datetime_precision_func(name: &str) -> bool {
     matches!(
-        name.to_ascii_uppercase().as_str(),
-        "CURRENT_TIMESTAMP"
-            | "CURRENT_DATE"
-            | "CURRENT_TIME"
-            | "UTC_DATE"
-            | "UTC_TIME"
-            | "UTC_TIMESTAMP"
-            | "CURRENT_ROLE"
-            | "CURRENT_USER"
-            | "LOCALTIME"
-            | "LOCALTIMESTAMP"
-            | "CURTIME"
+        crate::ascii_upper(&name).as_bytes(),
+        b"CURRENT_TIMESTAMP"
+            | b"CURRENT_DATE"
+            | b"CURRENT_TIME"
+            | b"UTC_DATE"
+            | b"UTC_TIME"
+            | b"UTC_TIMESTAMP"
+            | b"CURRENT_ROLE"
+            | b"CURRENT_USER"
+            | b"LOCALTIME"
+            | b"LOCALTIMESTAMP"
+            | b"CURTIME"
     )
 }

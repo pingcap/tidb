@@ -190,7 +190,7 @@ fn plan_columns(
         .zip(&schema.columns)
         .map(|(name, column)| {
             (
-                name.names.column.original.clone(),
+                name.names.column.original.to_string(),
                 column.ret_type.clone().unwrap_or_else(|| tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Varchar)),
             )
         })

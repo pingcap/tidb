@@ -358,24 +358,10 @@ impl Expr {
     }
 
     /// Fallible restore for source AST shapes whose validity is checked at
-    /// restore time rather than parse time.
+    /// restore time rather than parse time (Go `Restore`'s error).
     pub fn try_restore(&self) -> Result<String, String> {
-        self.validate_restore()?;
-        Ok(self.restore())
-    }
-
-    /// Validate this node without formatting its subtree. Statement validation
-    /// visits descendants separately, so restoring here would repeat their work.
-    pub(crate) fn validate_restore(&self) -> Result<(), String> {
-        if let Self::Func { name, args, .. } = self {
-            if name.eq_ignore_ascii_case("JSON_MEMBEROF") && args.len() != 2 {
-                return Err(
-                    "Incorrect parameter count in the call to native function 'json_memberof'"
-                        .to_string(),
-                );
-            }
-        }
-        Ok(())
+        let (restored, error) = crate::format::capture_restore_error(|| self.restore());
+        error.map_or(Ok(restored), |error| Err(error.to_owned()))
     }
 
     pub(crate) fn restore_into(&self, out: &mut String) {
@@ -555,6 +541,9 @@ impl Expr {
                 out.push(')');
             }
             Expr::Func { name, args, .. } => {
+                if name.eq_ignore_ascii_case("JSON_MEMBEROF") && args.len() != 2 {
+                    crate::format::note_restore_error(JSON_MEMBEROF_PARAMETER_COUNT);
+                }
                 if name.eq_ignore_ascii_case("JSON_MEMBEROF") && args.len() == 2 {
                     args[0].restore_into_with_context(
                         out,
@@ -1114,3 +1103,8 @@ fn is_parent_op(target: IsTarget) -> RestoreParentOp {
         IsTarget::False => RestoreParentOp::IsFalsity,
     }
 }
+
+/// Go `FuncCallExpr.Restore`'s error for a `json_memberof` call that is not
+/// `x MEMBER OF (y)`.
+const JSON_MEMBEROF_PARAMETER_COUNT: &str =
+    "Incorrect parameter count in the call to native function 'json_memberof'";

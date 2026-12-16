@@ -247,20 +247,6 @@ pub fn plan_mysql_bootstrap_with_layout<S: MetaSnapshot>(
     }
 }
 
-/// Plans the whole `mysql` schema — the named entry point for a caller that
-/// just wants a fresh keyspace bootstrapped.
-///
-/// This is [`plan_mysql_bootstrap`] under the name the bootstrap contract is
-/// stated in; it plans the mutations but does not commit them, because only the
-/// caller owns the transaction they belong to.
-pub fn bootstrap_mysql_schema<S: MetaSnapshot>(
-    snapshot: &mut S,
-    start_ts: u64,
-    environment: &BootstrapEnvironment,
-) -> Result<BootstrapWrite, BootstrapError> {
-    plan_mysql_bootstrap(snapshot, start_ts, environment)
-}
-
 /// Reads Go `Mutator.GetDDLTableVersion` at this snapshot.
 ///
 /// A keyspace no TiDB has touched has no such key, and Go's own reader treats
@@ -300,7 +286,7 @@ fn ddl_txn_context() -> tidb_kv::RunInNewTxnContext {
     tidb_kv::RunInNewTxnContext {
         request_source: Some(tidb_kv::RequestSource {
             internal: true,
-            source_type: tidb_kv::INTERNAL_TXN_DDL.to_owned(),
+            source_type: std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_TXN_DDL),
             explicit_source_type: String::new(),
         }),
     }

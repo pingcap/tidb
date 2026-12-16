@@ -78,7 +78,7 @@ impl tidb_expropt::AdvisoryLockContext for HeldLocks {
 }
 
 impl Columns for LockSession {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
 
@@ -125,7 +125,7 @@ impl LockSession {
 
 struct NoResolver;
 impl ColumnResolver for NoResolver {
-    fn resolve(&self, path: &[String]) -> Option<(usize, FieldType, i64)> {
+    fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
         let _ = path;
         None
     }
@@ -170,7 +170,7 @@ fn test_get_lock_call_semantics_table() {
         warnings: &'a std::cell::RefCell<Vec<(u16, String)>>,
     }
     impl Columns for WarnSession<'_> {
-        fn get(&self, path: &[String]) -> Option<Datum> {
+        fn get(&self, path: &[tidb_ast::Name]) -> Option<Datum> {
             self.inner.get(path)
         }
         fn get_optional_prop_provider(

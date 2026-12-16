@@ -2750,7 +2750,7 @@ mod tests {
         base.base
             .set_schema(Some(Schema::new(vec![column(1), column(2), column(3)])));
         let mut data_source = DataSource::new(base, 1, "t");
-        data_source.table_columns = vec![column(1), column(2), column(3)];
+        data_source.table_columns = std::sync::Arc::new(vec![column(1), column(2), column(3)]);
         data_source.set_table_indices(vec![tidb_model::GoShared::new(tidb_model::IndexInfo {
             state: tidb_model::SchemaState::PUBLIC,
             columns: vec![

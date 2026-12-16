@@ -15,22 +15,23 @@
 //! Backup/restore grammar transcreated from `pkg/parser/import_brie_parser.go`.
 
 use tidb_ast::{BrieKind, BrieOption, BrieOptionLevel, BrieOptionValue, BrieStmt};
+use tidb_lexer::kw;
 use tidb_lexer::TokenKind;
 
 use crate::{PResult, Parser};
 
 impl<'sql> Parser<'sql> {
     pub(crate) fn parse_brie(&mut self) -> PResult<BrieStmt> {
-        let kind = if self.is_kw("BACKUP") {
+        let kind = if self.is_kw(kw::BACKUP) {
             self.advance();
             BrieKind::Backup
         } else {
-            self.expect_kw("RESTORE")?;
+            self.expect_kw(kw::RESTORE)?;
             BrieKind::Restore
         };
-        if kind == BrieKind::Backup && self.is_kw("LOGS") {
+        if kind == BrieKind::Backup && self.is_kw(kw::LOGS) {
             self.advance();
-            self.expect_kw("TO")?;
+            self.expect_kw(kw::TO)?;
             let storage = self.parse_brie_string()?;
             return Ok(BrieStmt {
                 kind: BrieKind::StreamStart,
@@ -41,9 +42,9 @@ impl<'sql> Parser<'sql> {
                 options: self.parse_brie_options()?,
             });
         }
-        if kind == BrieKind::Restore && self.is_kw("POINT") {
+        if kind == BrieKind::Restore && self.is_kw(kw::POINT) {
             self.advance();
-            self.expect_kw("FROM")?;
+            self.expect_kw(kw::FROM)?;
             let storage = self.parse_brie_string()?;
             return Ok(BrieStmt {
                 kind: BrieKind::RestorePoint,
@@ -57,7 +58,7 @@ impl<'sql> Parser<'sql> {
 
         let mut schemas = Vec::new();
         let mut tables = Vec::new();
-        if self.is_kw("DATABASE") || self.is_kw("SCHEMA") {
+        if self.is_kw(kw::DATABASE) || self.is_kw(kw::SCHEMA) {
             self.advance();
             if self.is_op("*") {
                 self.advance();
@@ -68,7 +69,7 @@ impl<'sql> Parser<'sql> {
                     schemas.push(self.parse_name_or_keyword()?);
                 }
             }
-        } else if self.is_kw("TABLE") {
+        } else if self.is_kw(kw::TABLE) {
             self.advance();
             tables.push(self.parse_name_path()?);
             while self.is_op(",") {
@@ -95,18 +96,18 @@ impl<'sql> Parser<'sql> {
     }
 
     pub(crate) fn parse_brie_control(&mut self) -> PResult<BrieStmt> {
-        let kind = if self.is_kw("PAUSE") {
+        let kind = if self.is_kw(kw::PAUSE) {
             BrieKind::StreamPause
-        } else if self.is_kw("RESUME") {
+        } else if self.is_kw(kw::RESUME) {
             BrieKind::StreamResume
-        } else if self.is_kw("STOP") {
+        } else if self.is_kw(kw::STOP) {
             BrieKind::StreamStop
         } else {
             return Err(self.err_here("expected backup-log control"));
         };
         self.advance();
-        self.expect_kw("BACKUP")?;
-        self.expect_kw("LOGS")?;
+        self.expect_kw(kw::BACKUP)?;
+        self.expect_kw(kw::LOGS)?;
         Ok(BrieStmt {
             kind,
             schemas: Vec::new(),
@@ -118,10 +119,10 @@ impl<'sql> Parser<'sql> {
     }
 
     pub(crate) fn parse_purge_backup_logs(&mut self) -> PResult<BrieStmt> {
-        self.expect_kw("PURGE")?;
-        self.expect_kw("BACKUP")?;
-        self.expect_kw("LOGS")?;
-        self.expect_kw("FROM")?;
+        self.expect_kw(kw::PURGE)?;
+        self.expect_kw(kw::BACKUP)?;
+        self.expect_kw(kw::LOGS)?;
+        self.expect_kw(kw::FROM)?;
         let storage = self.parse_brie_string()?;
         Ok(BrieStmt {
             kind: BrieKind::StreamPurge,
@@ -134,11 +135,11 @@ impl<'sql> Parser<'sql> {
     }
 
     pub(crate) fn parse_show_brie(&mut self) -> PResult<BrieStmt> {
-        self.expect_kw("SHOW")?;
+        self.expect_kw(kw::SHOW)?;
         if self.token_literal_is_at(0, "BR") {
             self.advance();
-            self.expect_kw("JOB")?;
-            let kind = if self.is_kw("QUERY") {
+            self.expect_kw(kw::JOB)?;
+            let kind = if self.is_kw(kw::QUERY) {
                 self.advance();
                 BrieKind::ShowQuery
             } else {
@@ -154,24 +155,24 @@ impl<'sql> Parser<'sql> {
             });
         }
         self.expect_token_literal("BACKUP")?;
-        let kind = if self.is_kw("LOGS") {
+        let kind = if self.is_kw(kw::LOGS) {
             self.advance();
-            if self.is_kw("STATUS") {
+            if self.is_kw(kw::STATUS) {
                 self.advance();
                 BrieKind::StreamStatus
             } else {
-                self.expect_kw("METADATA")?;
+                self.expect_kw(kw::METADATA)?;
                 BrieKind::StreamMetadata
             }
         } else {
-            self.expect_kw("METADATA")?;
+            self.expect_kw(kw::METADATA)?;
             BrieKind::ShowBackupMetadata
         };
         let storage = if matches!(
             kind,
             BrieKind::StreamMetadata | BrieKind::ShowBackupMetadata
         ) {
-            self.expect_kw("FROM")?;
+            self.expect_kw(kw::FROM)?;
             self.parse_brie_string()?
         } else {
             String::new()
@@ -187,9 +188,9 @@ impl<'sql> Parser<'sql> {
     }
 
     pub(crate) fn parse_cancel_brie(&mut self) -> PResult<BrieStmt> {
-        self.expect_kw("CANCEL")?;
-        self.expect_kw("BR")?;
-        self.expect_kw("JOB")?;
+        self.expect_kw(kw::CANCEL)?;
+        self.expect_kw(kw::BR)?;
+        self.expect_kw(kw::JOB)?;
         Ok(BrieStmt {
             kind: BrieKind::CancelJob,
             schemas: Vec::new(),
@@ -229,16 +230,16 @@ impl<'sql> Parser<'sql> {
             }
             let value = if self.peek().kind == TokenKind::Str {
                 BrieOptionValue::String(self.bumped_string())
-            } else if self.is_kw("OFF") || self.is_kw("FALSE") {
+            } else if self.is_kw(kw::OFF) || self.is_kw(kw::FALSE) {
                 self.advance();
                 brie_level_value(&name, BrieOptionLevel::Off)
-            } else if self.is_kw("REQUIRED") || self.is_kw("TRUE") {
+            } else if self.is_kw(kw::REQUIRED) || self.is_kw(kw::TRUE) {
                 self.advance();
                 brie_level_value(&name, BrieOptionLevel::Required)
-            } else if self.is_kw("OPTIONAL") {
+            } else if self.is_kw(kw::OPTIONAL) {
                 self.advance();
                 brie_level_value(&name, BrieOptionLevel::Optional)
-            } else if self.is_kw("COLUMNS") {
+            } else if self.is_kw(kw::COLUMNS) {
                 self.advance();
                 BrieOptionValue::CsvHeaderColumns
             } else {
@@ -250,12 +251,12 @@ impl<'sql> Parser<'sql> {
                     .text
                     .parse::<u64>()
                     .map_err(|_| self.err_here("expected BRIE unsigned option value"))?;
-                if name == "RATE_LIMIT" && self.is_kw("MB") {
+                if name == "RATE_LIMIT" && self.is_kw(kw::MB) {
                     self.advance();
                     if self.is_op("/") {
                         self.advance();
                     }
-                    self.expect_kw("SECOND")?;
+                    self.expect_kw(kw::SECOND)?;
                     value *= 1_048_576;
                     BrieOptionValue::RateLimitBytes(value)
                 } else if (name == "SNAPSHOT" || name == "LAST_BACKUP")
@@ -263,7 +264,7 @@ impl<'sql> Parser<'sql> {
                 {
                     let multiplier =
                         brie_time_unit(self.bump().text.as_ref()).expect("time unit was checked");
-                    if self.is_kw("AGO") {
+                    if self.is_kw(kw::AGO) {
                         self.advance();
                     }
                     BrieOptionValue::MicrosecondsAgo(value * multiplier * 1_000)
@@ -298,15 +299,15 @@ fn brie_level_value(name: &str, level: BrieOptionLevel) -> BrieOptionValue {
 }
 
 fn brie_time_unit(unit: &str) -> Option<u64> {
-    Some(match unit.to_ascii_uppercase().as_str() {
-        "MICROSECOND" => 1,
-        "SECOND" => 1_000_000,
-        "MINUTE" => 60_000_000,
-        "HOUR" => 3_600_000_000,
-        "DAY" => 86_400_000_000,
-        "WEEK" => 604_800_000_000,
-        "MONTH" => 2_592_000_000_000,
-        "YEAR" => 31_536_000_000_000,
+    Some(match crate::ascii_upper(&unit).as_bytes() {
+        b"MICROSECOND" => 1,
+        b"SECOND" => 1_000_000,
+        b"MINUTE" => 60_000_000,
+        b"HOUR" => 3_600_000_000,
+        b"DAY" => 86_400_000_000,
+        b"WEEK" => 604_800_000_000,
+        b"MONTH" => 2_592_000_000_000,
+        b"YEAR" => 31_536_000_000_000,
         _ => return None,
     })
 }

@@ -20,7 +20,6 @@
 //! This is distinct from the `process` module, which owns the process
 //! registry and kill-target trait a server front end wires in.
 
-use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 use crate::*;
 
 impl Session {
@@ -71,7 +70,7 @@ impl Session {
             current_db: self.vars.current_db.clone(),
             status: self.server_status_2_str(),
             resource_group: self.active_resource_group.clone(),
-            login_user: self.vars.login_user.clone(),
+            login_user: self.vars.login_user.as_deref().map(str::to_owned),
             auth_identity: self
                 .current_identity()
                 .map(|(user, host)| (user.to_owned(), host.to_owned())),

@@ -65,16 +65,16 @@ mod tests {
 
     fn expression_tree() -> Expr {
         Expr::Case {
-            value: Some(Box::new(Expr::Int("0".to_string()))),
+            value: Some(Box::new(Expr::Int("0".into()))),
             when_clauses: vec![(
-                Expr::Int("1".to_string()),
+                Expr::Int("1".into()),
                 Expr::Binary(
                     crate::BinaryOp::Plus,
-                    Box::new(Expr::Int("2".to_string())),
-                    Box::new(Expr::Int("3".to_string())),
+                    Box::new(Expr::Int("2".into())),
+                    Box::new(Expr::Int("3".into())),
                 ),
             )],
-            else_clause: Some(Box::new(Expr::Int("4".to_string()))),
+            else_clause: Some(Box::new(Expr::Int("4".into()))),
         }
     }
 
@@ -142,7 +142,7 @@ mod tests {
     /// for `Leave`/`Enter` to return a different concrete expression type.
     #[test]
     fn visitor_can_replace_expression_variants() {
-        let mut expression = Expr::Row(vec![Expr::Int("1".to_string())]);
+        let mut expression = Expr::Row(vec![Expr::Int("1".into())]);
         assert!(expression.accept(&mut ReplaceInteger));
         assert_eq!(expression.restore(), "ROW(_UTF8MB4'replaced')");
     }
@@ -154,8 +154,8 @@ mod tests {
         let mut statement = ProcedureStatement::While {
             condition: Expr::Binary(
                 crate::BinaryOp::Lt,
-                Box::new(Expr::Column(vec!["id".to_string()])),
-                Box::new(Expr::Int("10".to_string())),
+                Box::new(Expr::Column(crate::name_path(["id"]))),
+                Box::new(Expr::Int("10".into())),
             ),
             body: Vec::new(),
         };
@@ -189,7 +189,7 @@ mod tests {
     #[test]
     fn false_leave_stops_the_complete_traversal() {
         let mut expression =
-            Expr::Row(vec![Expr::Int("1".to_string()), Expr::Int("2".to_string())]);
+            Expr::Row(vec![Expr::Int("1".into()), Expr::Int("2".into())]);
         let mut visitor = StopAtFirstInteger {
             left_expressions: 0,
         };

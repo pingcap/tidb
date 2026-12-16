@@ -79,13 +79,13 @@ pub fn prepare_cluster_stats_lock_parsed(
         .iter()
         .map(|target| {
             let (schema, table) = match target.name.as_slice() {
-                [table] if !default_schema.is_empty() => (default_schema.to_owned(), table.clone()),
+                [table] if !default_schema.is_empty() => (default_schema.to_owned(), table.to_string()),
                 [_table] => {
                     return Err(tidb_plannererrors::ERR_NO_DB
                         .gen_with_stack_by_args(&[])
                         .into())
                 }
-                [schema, table] => (schema.clone(), table.clone()),
+                [schema, table] => (schema.to_string(), table.to_string()),
                 _ => {
                     return Err(ClusterStatsLockError::Invalid(
                         "empty table name".to_owned(),

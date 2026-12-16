@@ -122,11 +122,11 @@ pub struct PointGetExecutor {
     /// Go `!StmtCtx.WeakConsistency`: the reporter a missing row answers.
     consistency_report: Option<crate::admin_check::ReportContext>,
     /// The plan's output columns (Go `Schema()` / `columns`).
-    output_columns: Vec<HandleOutputColumn>,
+    output_columns: std::sync::Arc<[HandleOutputColumn]>,
     /// The statement's row-decode flags and time zone (Go `rowDecoder`'s).
     decode_context: tidb_table::tables::RowDecodeContext,
     /// Compiled output slots for the direct Row V2 path.
-    projection: Option<tidb_table::tables::PreparedPointGetRowDecoder>,
+    projection: Option<std::sync::Arc<tidb_table::tables::PreparedPointGetRowDecoder>>,
     /// Go `done`.
     done: bool,
     produced: tidb_executor_internal_exec::RowCount,
@@ -186,10 +186,10 @@ impl PointGetExecutor {
         table: std::sync::Arc<TableCommon>,
         store: Box<dyn tidb_kv::storage::TableStorage>,
         handle: TableHandle,
-        output_columns: Vec<HandleOutputColumn>,
+        output: PointOutput,
         decode_context: tidb_table::tables::RowDecodeContext,
     ) -> Self {
-        Self::new(meta, table, store, Some(handle), None, output_columns, decode_context)
+        Self::new(meta, table, store, Some(handle), None, output, decode_context)
     }
 
     /// Go `buildPointGet` over a unique-index plan.
@@ -200,25 +200,23 @@ impl PointGetExecutor {
         store: Box<dyn tidb_kv::storage::TableStorage>,
         index_id: i64,
         index_values: Vec<Datum>,
-        output_columns: Vec<HandleOutputColumn>,
+        output: PointOutput,
         decode_context: tidb_table::tables::RowDecodeContext,
     ) -> Self {
-        Self::new(meta, table, store, None, Some((index_id, index_values)), output_columns, decode_context)
+        Self::new(meta, table, store, None, Some((index_id, index_values)), output, decode_context)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new(
         meta: ExecutorMeta,
         table: std::sync::Arc<TableCommon>,
         store: Box<dyn tidb_kv::storage::TableStorage>,
         handle: Option<TableHandle>,
         idx: Option<(i64, Vec<Datum>)>,
-        output_columns: Vec<HandleOutputColumn>,
+        output: PointOutput,
         decode_context: tidb_table::tables::RowDecodeContext,
     ) -> Self {
-        let projection = output_columns.iter().map(|output| match output {
-            HandleOutputColumn::Stored(offset) => Some(*offset),
-            _ => None,
-        }).collect::<Option<Vec<_>>>().and_then(|offsets| table.point_row_projection(&offsets));
+        let PointOutput { columns: output_columns, projection } = output;
         Self {
             meta,
             table,
@@ -512,3 +510,29 @@ impl Executor for PointGetExecutor {
 /// A point get refuses every offer by taking the fail-closed defaults: its
 /// key is fixed by the statement text and nothing is scanned.
 impl tidb_executor_internal_exec::table_access::TableAccess for PointGetExecutor {}
+
+
+/// What a point-get executor reads its row through, derived from the plan
+/// and the table alone: the output columns and their compiled projection.
+/// A cached plan keeps it (Go keeps the plan's `PointGetExecutor`), so its
+/// executions share one.
+#[derive(Clone)]
+pub(crate) struct PointOutput {
+    pub(crate) columns: std::sync::Arc<[HandleOutputColumn]>,
+    pub(crate) projection: Option<std::sync::Arc<tidb_table::tables::PreparedPointGetRowDecoder>>,
+}
+
+impl PointOutput {
+    /// Compiles the projection of `columns` over `table`.
+    pub(crate) fn compile(table: &TableCommon, columns: Vec<HandleOutputColumn>) -> Self {
+        let projection = columns
+            .iter()
+            .map(|output| match output {
+                HandleOutputColumn::Stored(offset) => Some(*offset),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+            .and_then(|offsets| table.point_row_projection(&offsets).map(std::sync::Arc::new));
+        Self { columns: columns.into(), projection }
+    }
+}

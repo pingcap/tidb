@@ -162,7 +162,7 @@ struct Harness {
 struct WarningColumns(tidb_goruntime::sync::Mutex<Vec<(u16, String)>>);
 
 impl Columns for WarningColumns {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
 
@@ -178,7 +178,7 @@ impl Columns for WarningColumns {
 struct LikeEscapeColumns(u8);
 
 impl Columns for LikeEscapeColumns {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
 
@@ -235,7 +235,7 @@ fn parse_select_with_sql_mode(sql: &str, sql_mode: tidb_lexer::SqlMode) -> Selec
 fn column_names(plan: &LogicalPlan) -> Vec<String> {
     plan.output_names()
         .iter()
-        .map(|name| name.names.column.original.clone())
+        .map(|name| name.names.column.original.to_string())
         .collect()
 }
 
@@ -336,11 +336,11 @@ fn test_expression_rewriter_is_callable_from_the_builder_unchanged() {
     builder.cur_clause = crate::expression_rewriter::ClauseCode::Where;
     builder.outer_schemas.push(
         inner
-            .schema()
+            .schema_shared()
             .cloned()
             .expect("the projection carries a schema"),
     );
-    builder.outer_names.push(inner.output_names().to_vec());
+    builder.outer_names.push(std::sync::Arc::new(inner.output_names().to_vec()));
 
     let rewriter = builder.expression_rewriter();
     assert_eq!(
@@ -438,7 +438,7 @@ fn test_handle_less_table_gets_the_extra_row_id_handle() {
     let plan = builder
         .build_data_source(&tidb_ast::TableRef {
             identity: Default::default(),
-            name: vec!["t".to_owned()],
+            name: tidb_ast::name_path(["t"]),
             partitions: Vec::new(),
             alias: None,
             as_of: None,
@@ -1448,7 +1448,7 @@ fn test_a_marker_round_trips_through_a_clause_rewrite() {
 
     // `HAVING count(*) > 1` after 6c's substitution: the aggregate call has
     // become `#agg#0`.
-    let mut clause = Expr::Column(vec!["count(*)".to_owned()]);
+    let mut clause = Expr::Column(tidb_ast::name_path(["count(*)"]));
     super::marker::substitute(&mut clause, PlanMarker::new(MarkerKind::Agg, 0));
     let built = builder
         .rewrite_scalar(&clause, &schema, &names, &markers)

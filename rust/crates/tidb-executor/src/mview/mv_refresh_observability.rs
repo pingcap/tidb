@@ -18,10 +18,6 @@
 //! run, executing nothing.
 
 use super::mview_refresh::MviewRefreshExec as _;
-use super::mlog_purge::MlogPurgeExec as _;
-use super::mview_compare::MviewCompareExec as _;
-use super::mview_task::MviewTaskExec as _;
-use super::mview_show::MviewShowExec as _;
 use tidb_ast::{RefreshMaterializedViewMode, RefreshMaterializedViewStmt};
 use tidb_datatype::{Datum, FieldType};
 use tidb_driver_error::DriverError;
@@ -268,7 +264,7 @@ fn refresh_steps_output(rows: Vec<String>) -> StmtOutput {
         .zip(names)
         .map(|(column, name)| {
             (
-                name.names.column.original.clone(),
+                name.names.column.original.to_string(),
                 column.ret_type.clone().unwrap_or_else(|| FieldType::new(tidb_datatype::FieldTypeCode::String)),
             )
         })

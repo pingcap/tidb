@@ -515,7 +515,7 @@ mod tests {
     struct UserVariables(VarMap);
 
     impl Columns for UserVariables {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 

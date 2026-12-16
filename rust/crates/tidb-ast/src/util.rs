@@ -310,11 +310,11 @@ pub(crate) fn format_go_float(f: f64) -> String {
 }
 
 /// Restores a dotted, back-quoted name path (`db`.`t`).
-pub fn push_name_path(out: &mut String, path: &[String]) {
+pub fn push_name_path<S: AsRef<str>>(out: &mut String, path: &[S]) {
     for (i, part) in path.iter().enumerate() {
         if i > 0 {
             out.push('.');
         }
-        push_back_quoted(out, part);
+        push_back_quoted(out, part.as_ref());
     }
 }

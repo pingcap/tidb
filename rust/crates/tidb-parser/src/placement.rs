@@ -19,6 +19,7 @@ use tidb_ast::{
     PlacementOption,
 };
 use tidb_lexer::TokenKind;
+use tidb_lexer::kw;
 
 use crate::{PResult, Parser};
 
@@ -31,22 +32,22 @@ struct CountOptionSpec {
 
 impl<'sql> Parser<'sql> {
     pub(crate) fn is_placement_policy_source_statement(&self) -> bool {
-        ((self.is_kw("CREATE") || self.is_kw("ALTER") || self.is_kw("DROP"))
-            && self.is_kw_at(1, "PLACEMENT")
-            && self.is_kw_at(2, "POLICY"))
-            || (self.is_kw("CREATE")
-                && self.is_kw_at(1, "OR")
-                && self.is_kw_at(2, "REPLACE")
-                && self.is_kw_at(3, "PLACEMENT")
-                && self.is_kw_at(4, "POLICY"))
+        ((self.is_kw(kw::CREATE) || self.is_kw(kw::ALTER) || self.is_kw(kw::DROP))
+            && self.is_kw_at(1, kw::PLACEMENT)
+            && self.is_kw_at(2, kw::POLICY))
+            || (self.is_kw(kw::CREATE)
+                && self.is_kw_at(1, kw::OR)
+                && self.is_kw_at(2, kw::REPLACE)
+                && self.is_kw_at(3, kw::PLACEMENT)
+                && self.is_kw_at(4, kw::POLICY))
     }
 
     pub(crate) fn parse_placement_policy_source_statement(&mut self) -> PResult<DdlStmt> {
-        if self.is_kw("CREATE") {
+        if self.is_kw(kw::CREATE) {
             Ok(DdlStmt::CreatePlacementPolicy(Box::new(
                 self.parse_create_placement_policy()?,
             )))
-        } else if self.is_kw("ALTER") {
+        } else if self.is_kw(kw::ALTER) {
             Ok(DdlStmt::AlterPlacementPolicy(Box::new(
                 self.parse_alter_placement_policy()?,
             )))
@@ -58,16 +59,16 @@ impl<'sql> Parser<'sql> {
     }
 
     fn parse_create_placement_policy(&mut self) -> PResult<CreatePlacementPolicyStmt> {
-        self.expect_kw("CREATE")?;
-        let or_replace = if self.is_kw("OR") {
+        self.expect_kw(kw::CREATE)?;
+        let or_replace = if self.is_kw(kw::OR) {
             self.advance();
-            self.expect_kw("REPLACE")?;
+            self.expect_kw(kw::REPLACE)?;
             true
         } else {
             false
         };
-        self.expect_kw("PLACEMENT")?;
-        self.expect_kw("POLICY")?;
+        self.expect_kw(kw::PLACEMENT)?;
+        self.expect_kw(kw::POLICY)?;
         let if_not_exists = self.parse_if_not_exists()?;
         let name = self.parse_placement_policy_name()?;
         let options = self.parse_placement_options()?;
@@ -80,9 +81,9 @@ impl<'sql> Parser<'sql> {
     }
 
     fn parse_alter_placement_policy(&mut self) -> PResult<AlterPlacementPolicyStmt> {
-        self.expect_kw("ALTER")?;
-        self.expect_kw("PLACEMENT")?;
-        self.expect_kw("POLICY")?;
+        self.expect_kw(kw::ALTER)?;
+        self.expect_kw(kw::PLACEMENT)?;
+        self.expect_kw(kw::POLICY)?;
         let if_exists = self.parse_if_exists()?;
         let name = self.parse_placement_policy_name()?;
         let options = self.parse_placement_options()?;
@@ -94,9 +95,9 @@ impl<'sql> Parser<'sql> {
     }
 
     fn parse_drop_placement_policy(&mut self) -> PResult<DropPlacementPolicyStmt> {
-        self.expect_kw("DROP")?;
-        self.expect_kw("PLACEMENT")?;
-        self.expect_kw("POLICY")?;
+        self.expect_kw(kw::DROP)?;
+        self.expect_kw(kw::PLACEMENT)?;
+        self.expect_kw(kw::POLICY)?;
         Ok(DropPlacementPolicyStmt {
             if_exists: self.parse_if_exists()?,
             name: self.parse_placement_policy_name()?,

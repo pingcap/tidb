@@ -105,7 +105,7 @@ pub(super) fn build_prepared_index_merge_task(
                 "Selection",
                 ds.base.base.query_block_offset(),
             );
-            selection.base.set_schema(partial_plan.schema().cloned());
+            selection.base.set_schema_shared(partial_plan.schema_shared().cloned());
             selection
                 .base
                 .set_stats(Some(tidb_planner_property::stats_info::StatsInfo::new(

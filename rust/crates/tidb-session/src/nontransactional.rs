@@ -78,31 +78,31 @@ struct ColumnName {
 }
 
 impl ColumnName {
-    fn from_path(path: &[String]) -> Self {
+    fn from_path(path: &[tidb_ast::Name]) -> Self {
         match path {
             [name] => Self {
-                name: name.clone(),
+                name: name.to_string(),
                 ..Self::default()
             },
             [table, name] => Self {
-                table: table.clone(),
-                name: name.clone(),
+                table: table.to_string(),
+                name: name.to_string(),
                 ..Self::default()
             },
             [schema, table, name, ..] => Self {
-                schema: schema.clone(),
-                table: table.clone(),
-                name: name.clone(),
+                schema: schema.to_string(),
+                table: table.to_string(),
+                name: name.to_string(),
             },
             [] => Self::default(),
         }
     }
 
-    fn to_path(&self) -> Vec<String> {
+    fn to_path(&self) -> tidb_ast::NamePath {
         [&self.schema, &self.table, &self.name]
             .into_iter()
             .skip_while(|part| part.is_empty())
-            .cloned()
+            .map(String::as_str)
             .collect()
     }
 
@@ -130,14 +130,14 @@ struct TableSource {
 impl TableSource {
     fn from_ref(table: &TableRef) -> Option<Self> {
         let (schema, name) = match table.name.as_slice() {
-            [schema, name] => (schema.clone(), name.clone()),
-            [name] => (String::new(), name.clone()),
+            [schema, name] => (schema.to_string(), name.to_string()),
+            [name] => (String::new(), name.to_string()),
             _ => return None,
         };
         Some(Self {
             schema,
             name,
-            as_name: table.alias.clone().unwrap_or_default(),
+            as_name: table.alias.as_deref().unwrap_or_default().to_owned(),
         })
     }
 }
@@ -424,7 +424,7 @@ impl Session {
         let current_db = self.current_database().to_owned();
         let mut ctes = CteNames(Vec::new());
         accept_dml(&mut stmt.dml, &mut ctes);
-        let needs_db = |path: &[String]| path.len() == 1 && !ctes.0.contains(&lower(&path[0]));
+        let needs_db = |path: &[tidb_ast::Name]| path.len() == 1 && !ctes.0.contains(&lower(&path[0]));
         let mut unqualified = false;
         {
             let mut finder = FindUnqualified {
@@ -1213,16 +1213,16 @@ fn value_expr(datum: &Datum, field_type: &FieldType) -> Option<Expr> {
             if field_type.has_flag(tidb_datatype::FieldTypeFlags::IS_BOOLEAN) {
                 Expr::Bool(*value > 0)
             } else {
-                Expr::Int(value.to_string())
+                Expr::Int(tidb_ast::ToSmolStr::to_smolstr(&value))
             }
         }
-        Datum::UInt(value) => Expr::Int(value.to_string()),
+        Datum::UInt(value) => Expr::Int(tidb_ast::ToSmolStr::to_smolstr(&value)),
         Datum::Real(value) | Datum::Float32(value) => Expr::Float(*value),
         Datum::String(value) => {
             Expr::RawString(String::from_utf8_lossy(value.bytes()).into_owned())
         }
         Datum::Bytes(value) => Expr::RawString(String::from_utf8_lossy(value).into_owned()),
-        Datum::Decimal(value) => Expr::Decimal(value.to_string()),
+        Datum::Decimal(value) => Expr::Decimal(tidb_ast::ToSmolStr::to_smolstr(&value)),
         Datum::BinaryLiteral(value) => {
             if field_type.is_unsigned() {
                 Expr::Hex(
@@ -1233,7 +1233,7 @@ fn value_expr(datum: &Datum, field_type: &FieldType) -> Option<Expr> {
                         .collect(),
                 )
             } else {
-                Expr::Decimal(value.to_bit_literal_string(true))
+                Expr::Decimal(value.to_bit_literal_string(true).into())
             }
         }
         Datum::Duration(value) => Expr::RawString(value.to_string()),

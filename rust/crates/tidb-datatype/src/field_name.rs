@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Source-shaped field-name authority from `pkg/types/field_name.go`.
-use tidb_hack::GoToLower;
+use smol_str::SmolStr;
 
 /// The string returned by Go's `(*FieldName).String` for a hidden field.
 pub const EMPTY_NAME: &str = "EMPTY_NAME";
@@ -26,9 +26,9 @@ pub const EMPTY_NAME: &str = "EMPTY_NAME";
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct IdentifierMetadata {
     /// Original/display spelling (`CIStr.O`).
-    pub original: String,
+    pub original: SmolStr,
     /// Normalized lookup spelling (`CIStr.L`).
-    pub lower: String,
+    pub lower: SmolStr,
 }
 
 impl IdentifierMetadata {
@@ -43,21 +43,35 @@ impl IdentifierMetadata {
     /// Creates the ordinary `ast.NewCIStr` shape for ASCII SQL identifiers.
     ///
     /// Call [`Self::from_parts`] at an AST boundary that already has Go's
-    /// one-rune-at-a-time Unicode `strings.ToLower` result. Rust applies full
-    /// Unicode lowercasing here, whose expansion behavior is not identical for
-    /// a small set of non-ASCII code points.
-    pub fn new(original: impl Into<String>) -> Self {
-        let original = original.into();
-        let lower = original.go_to_lower();
+    /// one-rune-at-a-time Unicode `strings.ToLower` result. As Go's string
+    /// headers do, an already-lowercase spelling shares one buffer for both.
+    #[must_use]
+    pub fn new(original: &str) -> Self {
+        Self::from_original(SmolStr::new(original))
+    }
+
+    /// [`Self::new`] over a spelling already held as a [`SmolStr`].
+    #[must_use]
+    pub fn from_original(original: SmolStr) -> Self {
+        let lower = match tidb_hack::go_to_lower_cow(&original) {
+            std::borrow::Cow::Borrowed(_) => original.clone(),
+            std::borrow::Cow::Owned(lower) => SmolStr::from(lower),
+        };
         Self { original, lower }
     }
 
     /// Preserves an already-supplied `O`/`L` pair exactly.
-    pub fn from_parts(original: impl Into<String>, lower: impl Into<String>) -> Self {
-        Self {
-            original: original.into(),
-            lower: lower.into(),
-        }
+    #[must_use]
+    pub fn from_parts(original: &str, lower: &str) -> Self {
+        let original = SmolStr::new(original);
+        let lower = if lower == original { original.clone() } else { SmolStr::new(lower) };
+        Self { original, lower }
+    }
+
+    /// Preserves an already-held `O`/`L` pair without copying either.
+    #[must_use]
+    pub const fn from_names(original: SmolStr, lower: SmolStr) -> Self {
+        Self { original, lower }
     }
 }
 
@@ -179,19 +193,26 @@ impl FieldName {
     }
 
     /// Go's `(*FieldName).String`, using normalized (`L`) spellings.
-    pub fn display_name(&self) -> String {
+    pub fn display_name(&self) -> SmolStr {
         if self.hidden {
-            return EMPTY_NAME.to_owned();
+            return SmolStr::new_static(EMPTY_NAME);
         }
-        let mut parts = Vec::with_capacity(3);
-        if !self.names.database.lower.is_empty() {
-            parts.push(self.names.database.lower.as_str());
+        join_dotted(&self.names.database.lower, &self.names.table.lower, &self.names.column.lower)
+    }
+
+    /// [`Self::display_name`] with the ORIGINAL table name in the table
+    /// slot: Go's `Column.OrigName` for a base-table column, whose output
+    /// name may carry an alias.
+    #[must_use]
+    pub fn original_display_name(&self) -> SmolStr {
+        if self.hidden {
+            return SmolStr::new_static(EMPTY_NAME);
         }
-        if !self.names.table.lower.is_empty() {
-            parts.push(self.names.table.lower.as_str());
-        }
-        parts.push(self.names.column.lower.as_str());
-        parts.join(".")
+        join_dotted(
+            &self.names.database.lower,
+            &self.names.original_table.lower,
+            &self.names.column.lower,
+        )
     }
 
     /// Go's `NameSlice.FindAstColName` predicate for one field.
@@ -215,11 +236,7 @@ pub struct QualifiedColumnName {
 
 impl QualifiedColumnName {
     /// Builds the ordinary source shape from original spellings.
-    pub fn new(
-        database: impl Into<String>,
-        table: impl Into<String>,
-        column: impl Into<String>,
-    ) -> Self {
+    pub fn new(database: &str, table: &str, column: &str) -> Self {
         Self {
             database: IdentifierMetadata::new(database),
             table: IdentifierMetadata::new(table),
@@ -228,17 +245,41 @@ impl QualifiedColumnName {
     }
 
     /// Go's `ast.ColumnName.String` shape used by `FindFieldName` errors.
-    pub fn display_name(&self) -> String {
-        let mut parts = Vec::with_capacity(3);
-        if !self.database.lower.is_empty() {
-            parts.push(self.database.lower.as_str());
-        }
-        if !self.table.lower.is_empty() {
-            parts.push(self.table.lower.as_str());
-        }
-        parts.push(self.column.lower.as_str());
-        parts.join(".")
+    pub fn display_name(&self) -> SmolStr {
+        join_dotted(&self.database.lower, &self.table.lower, &self.column.lower)
     }
+}
+
+/// Go `FieldName.String`'s `db.table.column`, skipping empty qualifiers:
+/// inline for a short name, one exact-size buffer otherwise.
+#[must_use]
+pub fn join_dotted(database: &str, table: &str, column: &str) -> SmolStr {
+    let qualifiers = [database, table];
+    let total = qualifiers
+        .iter()
+        .filter(|part| !part.is_empty())
+        .map(|part| part.len() + 1)
+        .sum::<usize>()
+        + column.len();
+    let mut buffer = [0_u8; 256];
+    if total > buffer.len() {
+        let mut joined = String::with_capacity(total);
+        for part in qualifiers.into_iter().filter(|part| !part.is_empty()) {
+            joined.push_str(part);
+            joined.push('.');
+        }
+        joined.push_str(column);
+        return SmolStr::from(joined);
+    }
+    let mut len = 0;
+    for part in qualifiers.into_iter().filter(|part| !part.is_empty()) {
+        buffer[len..len + part.len()].copy_from_slice(part.as_bytes());
+        buffer[len + part.len()] = b'.';
+        len += part.len() + 1;
+    }
+    buffer[len..total].copy_from_slice(column.as_bytes());
+    // Whole UTF-8 strings joined by ASCII dots are UTF-8.
+    std::str::from_utf8(&buffer[..total]).map_or_else(|_| SmolStr::default(), SmolStr::new)
 }
 
 /// Go's `NameSlice.FindAstColName` over the shared field-name authority.

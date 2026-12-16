@@ -153,7 +153,7 @@ impl CacheableChecker<'_> {
         }
     }
 
-    fn check_table(&mut self, path: &[String]) -> bool {
+    fn check_table(&mut self, path: &[tidb_ast::Name]) -> bool {
         let Some(table) = path.last() else {
             return false;
         };
@@ -533,7 +533,7 @@ pub fn parameterize_dml(
 impl Walk<'_> {
     /// Go `extractTableNames` for a DML target: the dotted name path is
     /// lowered exactly like a SELECT's table reference.
-    fn dml_table(&mut self, name: &[String]) -> Result<(), Refusal> {
+    fn dml_table(&mut self, name: &[tidb_ast::Name]) -> Result<(), Refusal> {
         let Some(table_name) = name.last() else {
             return Err(Refusal::walk("some column is not found in table schema"));
         };
@@ -1229,7 +1229,7 @@ impl Walk<'_> {
         check(&assignment.value, target, &columns)
     }
 
-    fn column(&mut self, name: &[String]) -> Result<(), Refusal> {
+    fn column(&mut self, name: &[tidb_ast::Name]) -> Result<(), Refusal> {
         if self.filter_depth == 0 {
             return Ok(());
         }

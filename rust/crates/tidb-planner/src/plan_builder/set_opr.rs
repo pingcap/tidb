@@ -269,7 +269,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         &mut self,
         children: Vec<LogicalPlan>,
     ) -> Result<(Vec<LogicalPlan>, Schema, Vec<FieldName>), PlanError> {
-        let snapshots: Vec<(Schema, Vec<FieldName>)> =
+        let snapshots: Vec<(std::sync::Arc<Schema>, std::sync::Arc<Vec<FieldName>>)> =
             children.iter().map(snapshot_schema_and_names).collect();
         let (first_schema, first_names) = &snapshots[0];
 
@@ -502,8 +502,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         }
 
         join.base.set_children(vec![left_plan, right_plan]);
-        join.base.base.set_schema(Some(left_schema));
-        join.base.base.set_output_names(left_names);
+        join.base.base.set_schema_shared(Some(left_schema));
+        join.base.base.set_output_names_shared(Some(left_names));
         Ok(LogicalPlan::Join(join))
     }
 
@@ -764,11 +764,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .cloned()
             .map(Expression::Column)
             .collect();
-        let mut kept_columns: Vec<Column> = schema.columns.into_iter().take(old_len).collect();
+        let mut kept_columns: Vec<Column> = schema.columns.iter().take(old_len).cloned().collect();
         for column in &mut kept_columns {
             column.unique_id = self.column_ids.alloc();
         }
-        let kept_names: Vec<FieldName> = names.into_iter().take(old_len).collect();
+        let kept_names: Vec<FieldName> = names.iter().take(old_len).cloned().collect();
         let mut projection = LogicalProjection::new(self.base(LogicalProjection::TYPE), exprs);
         projection.base.set_children(vec![plan]);
         projection

@@ -124,7 +124,7 @@ fn is_slow_query_cacheable(observation: &StatementObservation) -> bool {
 
 /// Go `variable.PlanCacheParamList` as `StmtExecInfo.SampleParams` holds it:
 /// a prepared execution's arguments, `String` rendering them as a log suffix.
-struct PlanCacheParams(Vec<tidb_datatype::Datum>);
+struct PlanCacheParams(Arc<[tidb_datatype::Datum]>);
 
 impl std::fmt::Display for PlanCacheParams {
     /// Go `PlanCacheParamList.String`.
@@ -275,7 +275,9 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
     /// Go `PlanCacheParams`: the prepared execution's arguments.
     fn prepared_params(&self) -> Option<&[tidb_datatype::Datum]>;
     /// Go `SessionVars.PrevStmt` / `PrevStmtDigest` as the summary keeps them.
-    fn previous_summary_statement(&mut self) -> &mut Option<(String, String)>;
+    fn previous_summary_statement(&mut self) -> &mut Option<(String, tidb_parser::Digest)>;
+    /// [`Self::prepared_params`] as the session shares them.
+    fn prepared_params_shared(&self) -> Option<Arc<[tidb_datatype::Datum]>>;
     /// The user the statement summary records.
     fn summary_user(&self) -> String;
     /// Borrowed variant of [`Self::summary_user`] to avoid per-statement allocation.
@@ -671,7 +673,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             conn_id,
             sess_alias: session_alias,
             txn_ts,
-            user: self.session_vars().current_user.clone().unwrap_or_default(),
+            user: self.session_vars().current_user.as_deref().unwrap_or_default().to_owned(),
             db: self.session_vars().current_db.clone(),
             table_ids,
             index_names: items.index_names,
@@ -820,20 +822,20 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         let prev_stmt_digest = if stmt_kind == SummaryStmtKind::Commit {
             self.previous_summary_statement()
                 .as_ref()
-                .map_or_else(String::new, |(_, digest)| digest.clone())
+                .map(|(_, digest)| digest.clone())
         } else {
-            String::new()
+            None
         };
         let action = decide_summary_stmt(&SummaryGate {
             // Go `sessVars.InRestrictedSQL`: an internal session's statements
             // are internal. EXPLAIN EXPLORE has no runtime consumer here yet.
             in_restricted_sql,
-            user_name: user.clone(),
+            user_name: &user,
             in_explain_explore: false,
             summary_enabled,
             summary_internal_enabled,
             stmt_kind,
-            prev_stmt_digest,
+            prev_stmt_digest: prev_stmt_digest.as_ref().map_or("", tidb_parser::Digest::as_str),
         });
         let (internal, attributed_prev_digest) = match action {
             SummaryAction::ClearPrevDigestAndSkip => {
@@ -860,30 +862,31 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         let summary_sql = self.text_to_log(observation, false);
         *self.previous_summary_statement() = Some((
             tidb_variable::slow_log::format_sql(&summary_sql, self.query_log_max_len()),
-            observation.digest.to_string(),
+            observation.digest.clone(),
         ));
         // Go `SummaryStmt`: `SampleParams = sessVars.PlanCacheParams`, the
         // v2 record's unredacted sample suffix.
         let sample_params = self
-            .prepared_params()
+            .prepared_params_shared()
             .filter(|params| !params.is_empty())
-            .map(|params| {
-                Arc::new(PlanCacheParams(params.to_vec())) as Arc<dyn std::fmt::Display + Send + Sync>
-            });
-        let plan = self
-            .process_plan_info_cell()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+            .map(|params| Arc::new(PlanCacheParams(params)) as Arc<dyn std::fmt::Display + Send + Sync>);
+        // The four plan facts the summary keeps, not a copy of the whole
+        // process-row plan (its rendered texts and stats among them).
+        let (index_names, plan_hints, plan_digest, plan_source) = {
+            let cell = self.process_plan_info_cell();
+            let plan = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                if observation.routed { Vec::new() } else { plan.index_names.clone() },
+                if observation.routed { None } else { plan.plan_hints.clone() },
+                if observation.routed { String::new() } else { plan.plan_digest.clone() },
+                if observation.routed { None } else { plan.plan_source.clone() },
+            )
+        };
         let mut ctx = StmtSummaryStmtCtx::default();
         ctx.original_sql = std::sync::Arc::clone(&observation.text);
         ctx.stmt_type = observation.label.clone();
         ctx.tables = phases.tables.clone();
-        ctx.index_names = if observation.routed {
-            Vec::new()
-        } else {
-            plan.index_names
-        };
+        ctx.index_names = index_names;
         ctx.add_affected_rows(affected_rows);
         ctx.set_warning_count(u32::try_from(self.statement_warning_count()).unwrap_or(u32::MAX));
         // One copy of the statement's details, for the summary that keeps it;
@@ -893,7 +896,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         tidb_stmtsummary::v2::stmtsummary::add(&StmtExecInfo {
             // The record borrows the statement's text; a summary entry
             // copies what it keeps only when its digest is first seen.
-            schema_name: self.session_vars().current_db.go_to_lower().into(),
+            schema_name: tidb_hack::go_to_lower_cow(&self.session_vars().current_db),
             charset: self
                 .session_vars()
                 .system_value("character_set_connection")
@@ -910,11 +913,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             digest: observation.digest.as_str().into(),
             prev_sql: prev_sql.into(),
             prev_sql_digest: prev_sql_digest.into(),
-            plan_digest: if observation.routed {
-                "".into()
-            } else {
-                plan.plan_digest.as_str().into()
-            },
+            plan_digest: plan_digest.as_str().into(),
             user: user.into(),
             total_latency: elapsed,
             parse_latency: phases.parse,
@@ -952,7 +951,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             },
             plan_cache_unqualified: self.plan_cache_unqualified().into(),
             lazy_info: Arc::new(LazyStatement {
-                plan_hints: (!observation.routed && !internal).then_some(plan.plan_hints),
+                plan_hints: (!observation.routed && !internal).then_some(plan_hints),
                 // Go `getEncodedPlan`: the statement's own hints of these kinds.
                 statement_hints: if observation.routed || internal {
                     Vec::new()
@@ -980,13 +979,9 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
                 rendered_plan_hint: std::sync::OnceLock::new(),
                 binding: observation.binding.clone(),
                 sql: summary_sql,
-                plan_digest: if observation.routed {
-                    String::new()
-                } else {
-                    plan.plan_digest.clone()
-                },
+                plan_digest: plan_digest.clone(),
                 binary_plan_enabled: !observation.routed && tidb_variable::sysvar::generate_binary_plan(),
-                plan_source: (!observation.routed).then_some(plan.plan_source).flatten(),
+                plan_source,
                 rendered_plan: std::sync::OnceLock::new(),
             }),
         });
@@ -1414,8 +1409,9 @@ fn ru_details_for_statement_log(
 }
 
 /// The statement's plan as Go `observeStmtBeginForTopProfiling` reads it off
-/// the statement context: whether it is a fast plan, its normalized text and
-/// its digest's hex text (empty until the plan is published).
+/// the statement context: whether it is a fast plan, its normalized text
+/// (read only with Top Profiling on, so empty otherwise) and its digest's
+/// hex text (empty until the plan is published).
 pub struct TopProfilingPlan {
     pub is_fast_plan: bool,
     pub normalized_plan: String,
@@ -1430,6 +1426,7 @@ pub struct TopProfilingPlan {
 /// still observes the begin.
 #[allow(clippy::too_many_arguments)]
 pub fn observe_stmt_begin_for_top_profiling(
+    top_profiling: bool,
     stats: &Arc<tidb_topsql_stmtstats::StatementStats>,
     kv_exec_counter: &tidb_topsql_stmtstats::KvExecCounterHandle,
     normalized: &str,
@@ -1442,7 +1439,6 @@ pub fn observe_stmt_begin_for_top_profiling(
     ru_version: tidb_pd_client::rm_client::RuVersion,
 ) {
     use tidb_topsql_stmtstats::StatementObserver as _;
-    let top_profiling = tidb_topsql_state::top_profiling_enabled();
     if plan.is_fast_plan && !top_profiling {
         return;
     }

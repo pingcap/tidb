@@ -12,7 +12,6 @@ tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-resourcemanager-pool-workerpool = { path = "../tidb-resourcemanager-pool-workerpool" }
 tidb-resourcemanager-poolmanager = { path = "../tidb-resourcemanager-poolmanager" }
 tidb-resourcemanager-util = { path = "../tidb-resourcemanager-util" }
-tidb-resourcemanager = { path = "../tidb-resourcemanager" }
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc" }

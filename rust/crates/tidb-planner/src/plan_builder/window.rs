@@ -412,7 +412,7 @@ pub fn extract_window_funcs(fields: &mut [ProjectionField]) -> Vec<WindowFuncCal
                 return false;
             };
             let call = WindowFuncCall {
-                name: name.clone(),
+                name: name.to_string(),
                 args: args.clone(),
                 distinct: *distinct,
                 ignore_null: *ignore_nulls,
@@ -771,7 +771,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             let Some(&spec_id) = named.get(&lower) else {
                 return Err(PlanError::from(
                     tidb_plannererrors::ERR_WINDOW_NO_SUCH_WINDOW
-                        .gen_with_stack_by_args(&[name.into()]),
+                        .gen_with_stack_by_args(&[name.as_str().into()]),
                 ));
             };
             let named_spec = arena.get(spec_id);
@@ -1215,7 +1215,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         None => continue,
                     }
                 }
-                WindowOver::Def(def) => NamedWindowSpec::anonymous(def.clone()),
+                WindowOver::Def(def) => NamedWindowSpec::anonymous((**def).clone()),
             };
             self.check_origin_window_spec(&spec, order_by)?;
         }
@@ -1664,7 +1664,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .map(|column| Expression::Column(column.clone()))
             .collect();
         let mut proj_schema = Schema::new(schema.columns.clone());
-        let mut proj_names = names.clone();
+        let mut proj_names = names.to_vec();
 
         // Go builds windows under the clause `buildProjection` (or HAVING)
         // left; a positional ORDER BY item that names no column reports it.
@@ -1792,7 +1792,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
 
             let (child_schema, child_names) = snapshot_schema_and_names(&projected);
             let mut schema_columns = child_schema.columns.clone();
-            let mut output_names = child_names;
+            let mut output_names = child_names.to_vec();
             let mut descs = Vec::with_capacity(funcs.len());
             let mut consumed = 0usize;
             for (func, position) in funcs.iter().zip(positions) {
@@ -1984,7 +1984,7 @@ fn window_item_position(expr: &Expr) -> Option<(usize, String)> {
             let position = digits.parse::<i64>().ok()?;
             Some((
                 usize::try_from(position).unwrap_or(usize::MAX),
-                digits.clone(),
+                digits.to_string(),
             ))
         }
         Expr::ParamMarker {

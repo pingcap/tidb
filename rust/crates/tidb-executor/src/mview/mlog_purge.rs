@@ -22,11 +22,6 @@
 //! A statement this node runs is never Go's internal (scheduled) SQL, so the
 //! purge method is `manual` and the next purge time is not derived here.
 
-use super::mview_refresh::MviewRefreshExec as _;
-use super::mview_compare::MviewCompareExec as _;
-use super::mv_refresh_observability::MvRefreshObservabilityExec as _;
-use super::mview_task::MviewTaskExec as _;
-use super::mview_show::MviewShowExec as _;
 use std::time::{Duration, Instant};
 
 use tidb_ast::PurgeMaterializedViewLogStmt;
@@ -151,7 +146,7 @@ fn purge_method(internal: bool) -> &'static str {
 
 /// Go master `validatePurgeMaterializedViewLogStmt`.
 fn validate_purge_materialized_view_log_stmt(stmt: &PurgeMaterializedViewLogStmt, is_internal_sql: bool) -> Result<&'static str, DriverError> {
-    if stmt.table.last().is_none_or(String::is_empty) {
+    if stmt.table.last().is_none_or(|name| name.is_empty()) {
         return Err(plain("purge materialized view log: missing table name"));
     }
     Ok(purge_method(is_internal_sql))
@@ -1449,14 +1444,14 @@ pub trait MlogPurgeExec: MvSession {
     fn resolve_purge_materialized_view_log_meta(&self, stmt: &PurgeMaterializedViewLogStmt) -> Result<PurgeTarget, DriverError> {
         let catalog = self.refresh_latest_info_schema();
         let (schema, table) = match stmt.table.as_slice() {
-            [schema, table] if !schema.is_empty() => (schema.clone(), table.clone()),
+            [schema, table] if !schema.is_empty() => (schema.to_string(), table.to_string()),
             [.., table] => {
                 if self.current_database().is_empty() {
                     return Err(DriverError::Mysql(MysqlError::from_terror(
                         &tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
                     )));
                 }
-                (self.current_database().to_owned(), table.clone())
+                (self.current_database().to_owned(), table.to_string())
             }
             [] => return Err(plain("purge materialized view log: missing table name")),
         };

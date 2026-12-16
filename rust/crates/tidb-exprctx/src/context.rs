@@ -19,8 +19,7 @@
 //! the seam is the dependency-leaf [`tidb_datatype::Datum`].
 
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use tidb_datatype::Datum;
 
 /// What the first optimization round tells Go `planner.optimize` about the
@@ -518,7 +517,7 @@ pub struct MLogCommitTSEstimation {
 /// Resolves column and session state during evaluation.
 pub trait Columns {
     /// Returns the referenced column, matched by its final name segment.
-    fn get(&self, path: &[String]) -> Option<Datum>;
+    fn get(&self, path: &[tidb_ast::Name]) -> Option<Datum>;
 
     /// Go master `SessionVars.InMViewMaintenance` of the statement's
     /// session (the planner's materialized view guards read it).
@@ -944,7 +943,7 @@ pub trait Columns {
 pub struct NoColumns;
 
 impl Columns for NoColumns {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
 
@@ -960,7 +959,7 @@ impl Columns for NoColumns {
 pub struct PlanCacheParams<'a>(pub &'a [Datum]);
 
 impl Columns for PlanCacheParams<'_> {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
 
@@ -988,7 +987,7 @@ impl Columns for PlanCacheParams<'_> {
 pub struct ZonedNoColumns(pub SessionTimeZone);
 
 impl Columns for ZonedNoColumns {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
 

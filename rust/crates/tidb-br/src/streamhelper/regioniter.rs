@@ -182,6 +182,9 @@ impl RegionIter<'_> {
                     check_region_consistency(&self.current_start_key, &self.end_key, &regions)
                 })();
                 if let Err(err) = &res {
+                    tidb_metrics::log_backup::REGION_CHECKPOINT_FAILURE
+                        .with_label_values(&["retryable-scan-region"])
+                        .inc();
                     tidb_log::warn(
                         "failed with trying to scan regions",
                         &[

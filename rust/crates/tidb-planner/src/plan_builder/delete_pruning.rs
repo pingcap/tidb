@@ -40,7 +40,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         &self,
         select: &SelectStmt,
         has_fk: bool,
-    ) -> Option<(DeleteColPos, BTreeSet<(String, String)>)> {
+    ) -> Option<(DeleteColPos, BTreeSet<(tidb_ast::Name, tidb_ast::Name)>)> {
         let from = select.from.as_ref()?;
         if from.right.is_some() {
             return None;
@@ -97,13 +97,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         }
         let kept: Vec<usize> = (0..keep.len()).filter(|offset| keep[*offset]).collect();
         let extra_handle = !table.pk_is_handle() && !table.is_common_handle();
-        let visible = go_to_lower(table_ref.alias.as_deref().unwrap_or(name));
-        let mut pairs: BTreeSet<(String, String)> = kept
+        let lower = |text: &str| tidb_ast::Name::new(&*tidb_hack::go_to_lower_cow(text));
+        let visible = lower(table_ref.alias.as_deref().unwrap_or(name));
+        let mut pairs: BTreeSet<(tidb_ast::Name, tidb_ast::Name)> = kept
             .iter()
-            .map(|offset| (visible.clone(), go_to_lower(&table.columns[*offset].read().name.original())))
+            .map(|offset| (visible.clone(), lower(table.columns[*offset].read().name.original())))
             .collect();
         if extra_handle {
-            pairs.insert((visible, go_to_lower(tidb_model::column::EXTRA_HANDLE_NAME)));
+            pairs.insert((visible, lower(tidb_model::column::EXTRA_HANDLE_NAME)));
         }
         Some((DeleteColPos { kept, extra_handle }, pairs))
     }

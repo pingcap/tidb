@@ -54,9 +54,6 @@ pub const ERR_SHARED_LOCK_LOST: u16 = 9015;
 /// one of `pkg/kv.IsTxnRetryableError`'s three retryable identities.
 pub const ERR_REGION_UNAVAILABLE: u16 = 9005;
 
-/// Go `mysql.DefaultMySQLState`, used by every code absent from `state.go`.
-const DEFAULT_SQL_STATE: [u8; 5] = *b"HY000";
-
 /// One client-visible SQL error: the wire triple, with nothing else attached.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LockSqlError {

@@ -147,7 +147,7 @@ struct InfoColumns {
 }
 
 impl Columns for InfoColumns {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
 
@@ -1503,7 +1503,7 @@ fn json_schema_valid_cache_replaces_context_only_schema() {
     }
 
     impl Columns for SchemaContext {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 
@@ -1576,7 +1576,7 @@ fn json_modify_path_cache_replaces_context_only_paths() {
     }
 
     impl Columns for PathContext {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
 
@@ -1996,7 +1996,7 @@ fn rand() {
         rng: MysqlRng,
     }
     impl Columns for SeqColumns {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
         fn rand_next(&self) -> Option<f64> {

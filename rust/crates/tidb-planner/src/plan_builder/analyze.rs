@@ -572,10 +572,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     }
 
     /// Go `resolveCtx.GetTableName(tbl)` for an `ANALYZE` target.
-    fn analyze_table_name(&self, path: &[String]) -> Result<TableNameW, PlanError> {
+    fn analyze_table_name(&self, path: &[tidb_ast::Name]) -> Result<TableNameW, PlanError> {
         let (schema, name) = match path {
-            [name] => (self.source.current_database().to_owned(), name.clone()),
-            [schema, name] => (schema.clone(), name.clone()),
+            [name] => (self.source.current_database().to_owned(), name.to_string()),
+            [schema, name] => (schema.to_string(), name.to_string()),
             _ => return Err(errorf(format!("`{}` does not name a table", path.join(".")))),
         };
         if schema.is_empty() {

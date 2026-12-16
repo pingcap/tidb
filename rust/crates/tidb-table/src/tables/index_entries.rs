@@ -201,23 +201,6 @@ impl TableCommon {
         }
     }
 
-    /// Moves a stored raw value to a different key, constructing an index
-    /// entry whose value still names the same row but whose indexed datum is
-    /// wrong. Ordinary writes cannot create this corruption.
-    pub fn move_raw_value_for_test(
-        &mut self,
-        store: &mut dyn TableStorage,
-        old_key: &[u8],
-        new_key: Vec<u8>,
-    ) -> Result<(), KvTableError> {
-        let old_key = tidb_kv::Key::from_bytes(old_key.to_vec());
-        let value = store.get(&old_key).map_err(KvTableError::from)?;
-        store.delete(old_key).map_err(KvTableError::from)?;
-        store
-            .set(tidb_kv::Key::from_bytes(new_key), value)
-            .map_err(KvTableError::from)
-    }
-
     /// Every stored entry of one index, as `(entry key, the handle it names)`.
     pub fn index_entries_for_check(
         &mut self,
@@ -325,29 +308,6 @@ impl TableCommon {
 
     pub fn index_values_for_check(&self, index: &Index, row: &[Datum]) -> Vec<Datum> {
         self.index_values(index, row)
-    }
-
-    /// Swaps the stored values of two raw keys without changing either key.
-    ///
-    /// This constructs the unique-index corruption where both expected keys
-    /// exist but each names the other row. Ordinary writes cannot create that
-    /// state because index maintenance updates keys and values atomically.
-    pub fn swap_raw_values_for_test(
-        &mut self,
-        store: &mut dyn TableStorage,
-        left: &[u8],
-        right: &[u8],
-    ) -> Result<(), KvTableError> {
-        let left_key = tidb_kv::Key::from_bytes(left.to_vec());
-        let right_key = tidb_kv::Key::from_bytes(right.to_vec());
-        let left_value = store.get(&left_key).map_err(KvTableError::from)?;
-        let right_value = store.get(&right_key).map_err(KvTableError::from)?;
-        store
-            .set(left_key, right_value)
-            .map_err(KvTableError::from)?;
-        store
-            .set(right_key, left_value)
-            .map_err(KvTableError::from)
     }
 
     /// The values one index entry is built from: the indexed columns of
@@ -1231,6 +1191,23 @@ impl TableCommon {
         Ok(())
     }
 
+    /// Go `index.Delete`'s flags on the index key it removes: a distinct key
+    /// is locked by a pessimistic transaction (`SetNeedLocked`), and so is a
+    /// non-distinct one while a DDL may be merging the temporary index into it
+    /// (`mayDDLMergingTempIndex`: DDL writes that key without locking the
+    /// record).
+    fn index_delete_flags(index: &Index, distinct: bool) -> &'static [tidb_kv::FlagsOp] {
+        let merging = matches!(
+            index.read().backfill_state,
+            tidb_model::BackfillState::READY_TO_MERGE | tidb_model::BackfillState::MERGING
+        );
+        if distinct || merging {
+            &[tidb_kv::FlagsOp::SetNeedLocked]
+        } else {
+            &[]
+        }
+    }
+
     /// Go `index.Delete` for one index over `row`: removes every entry key it
     /// filed.
     fn remove_index_entries(
@@ -1242,9 +1219,10 @@ impl TableCommon {
         physical_id: i64,
         zone: &SessionTimeZone,
     ) -> Result<(), KvTableError> {
-        for (key, _) in self.index_keys_for_row(index, row, handle, physical_id, zone)? {
+        for (key, distinct) in self.index_keys_for_row(index, row, handle, physical_id, zone)? {
+            let flags = Self::index_delete_flags(index, distinct);
             store
-                .delete_with_assertion(Key::from_bytes(key), AssertionOp::AssertExist)
+                .delete_with_flags(Key::from_bytes(key), flags, AssertionOp::AssertExist)
                 .map_err(KvTableError::from)?;
         }
         Ok(())
@@ -1431,9 +1409,11 @@ impl TableCommon {
                     // one it leaves the entry in the membuffer, where the
                     // transaction's `UnionScanExec` reads it.
                     if write_untouched {
+                        let old_flags = Self::index_delete_flags(index, old_distinct);
                         store
-                            .delete_with_assertion(
+                            .delete_with_flags(
                                 Key::from_bytes(old_key),
+                                old_flags,
                                 AssertionOp::AssertExist,
                             )
                             .map_err(KvTableError::from)?;
@@ -1486,8 +1466,13 @@ impl TableCommon {
             } else {
                 false
             };
+            let old_flags = Self::index_delete_flags(index, old_distinct);
             store
-                .delete_with_assertion(Key::from_bytes(old_key), AssertionOp::AssertExist)
+                .delete_with_flags(
+                    Key::from_bytes(old_key),
+                    old_flags,
+                    AssertionOp::AssertExist,
+                )
                 .map_err(KvTableError::from)?;
             store
                 .set_with_flags(

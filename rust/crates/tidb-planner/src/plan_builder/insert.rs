@@ -63,7 +63,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 insert
                     .on_duplicate
                     .iter()
-                    .filter_map(|assignment| assignment.col.last().cloned())
+                    .filter_map(|assignment| assignment.col.last().map(|name| name.to_string()))
                     .collect()
             });
         let mut fk_triggers = build_fk_triggers(&target, &on_duplicate_columns)?;

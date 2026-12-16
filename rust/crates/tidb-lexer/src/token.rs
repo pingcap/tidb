@@ -68,6 +68,9 @@ pub struct BorrowedToken<'a> {
     pub end_offset: usize,
     /// The same text as the owned token, sharing raw spans when possible.
     pub text: std::borrow::Cow<'a, str>,
+    /// The keyword a [`TokenKind::Keyword`] token is, so consumers compare
+    /// keywords as integers; [`crate::KeywordId::NONE`] for every other token.
+    pub keyword: crate::KeywordId,
 }
 
 /// A scanned token with its source span and text.

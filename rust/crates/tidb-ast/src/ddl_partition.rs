@@ -37,6 +37,16 @@ pub enum AlterPartitionAction {
         /// Attribute text, or `None` for `ATTRIBUTES=DEFAULT`.
         attributes: Option<String>,
     },
+    /// `PARTITION name AFFINITY_POLICY [=] 'policy'` (Go
+    /// `AlterTablePartitionAffinityPolicy`).
+    SetAffinityPolicy {
+        /// The partition whose affinity balance policy changes.
+        partition: String,
+        /// The policy value as written in the statement.
+        policy: String,
+        /// Whether `NO_BACKSLASH_ESCAPES` was active when parsed.
+        no_backslash_escapes: bool,
+    },
     /// `PARTITION name table_option...`. Go stores the shared table-option
     /// list in an `AlterTablePartitionOptions` spec alongside its target.
     SetOptions {
@@ -55,7 +65,7 @@ pub enum AlterPartitionAction {
     /// `EXCHANGE PARTITION name WITH TABLE name`.
     Exchange {
         partition: String,
-        table: Vec<String>,
+        table: crate::NamePath,
         with_validation: bool,
     },
     /// `DROP PARTITION [IF EXISTS] names`.
@@ -146,6 +156,17 @@ pub(super) fn restore_alter_action(
                 None => out.push_str("DEFAULT"),
             }
         }
+        AlterPartitionAction::SetAffinityPolicy {
+            partition,
+            policy,
+            no_backslash_escapes,
+        } => super::restore_affinity_policy(
+            out,
+            Some(partition),
+            policy,
+            *no_backslash_escapes,
+            context,
+        ),
         AlterPartitionAction::SetOptions { partition, options } => {
             let plain_context = context.without_flags(crate::RestoreFlags::TIDB_SPECIAL_COMMENT);
             context.write_with_tidb_special_comment(out, "placement", |out| {
@@ -376,7 +397,7 @@ pub struct PartitionMethod {
     /// HASH/RANGE/LIST expression, when this is expression partitioning.
     pub expr: Option<Expr>,
     /// KEY columns or RANGE/LIST `COLUMNS` name paths.
-    pub columns: Vec<Vec<String>>,
+    pub columns: Vec<crate::NamePath>,
     /// Optional `ALGORITHM = n` for KEY methods.
     pub key_algorithm: Option<u64>,
     /// SYSTEM_TIME `INTERVAL expr <unit>` unit, retained separately so the
@@ -705,6 +726,15 @@ impl crate::Visitable for AlterPartitionAction {
             } => {
                 let _ = partition;
                 let _ = attributes;
+            }
+            Self::SetAffinityPolicy {
+                partition,
+                policy,
+                no_backslash_escapes,
+            } => {
+                let _ = partition;
+                let _ = policy;
+                let _ = no_backslash_escapes;
             }
             Self::SetOptions { partition, options } => {
                 for option in options.iter_mut() {

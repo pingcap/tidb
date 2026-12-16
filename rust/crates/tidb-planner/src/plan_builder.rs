@@ -678,9 +678,9 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     qb_hint_state: Option<tidb_hint::QBHintBuildState>,
 
     /// Go `outerSchemas`, outermost first.
-    pub outer_schemas: Vec<Schema>,
+    pub outer_schemas: Vec<std::sync::Arc<Schema>>,
     /// Go `outerNames`, index-parallel to [`Self::outer_schemas`].
-    pub outer_names: Vec<Vec<FieldName>>,
+    pub outer_names: Vec<std::sync::Arc<Vec<FieldName>>>,
     /// Go `lateralOuterCount`: how many trailing [`Self::outer_schemas`]
     /// entries `buildJoin` pushed for a `LATERAL` derived table, which a
     /// NON-lateral derived table must not see.
@@ -745,7 +745,7 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     pub subquery_constants: Vec<Expression>,
     /// Go `allNames [][]*types.FieldName`: the output names as they stood
     /// BEFORE each projection, which `evalDefaultExpr` searches.
-    pub all_names: Vec<Vec<FieldName>>,
+    pub all_names: Vec<std::sync::Arc<Vec<FieldName>>>,
     /// Go `projNameIndex`: the input names of the projection
     /// `buildProjection` is building, indexed so resolving many select
     /// fields (`SELECT *` on a wide table) does not scan every input name
@@ -833,7 +833,7 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     /// lower case (Go `pruneAndBuildColPositionInfoForDelete` for DELETE; the
     /// `used` set of `buildUpdate` for a multi-table UPDATE): everything
     /// else leaves the read. `None` keeps every column.
-    pub dml_keep: Option<BTreeSet<(String, String)>>,
+    pub dml_keep: Option<BTreeSet<(tidb_ast::Name, tidb_ast::Name)>>,
     /// The table qualifiers (lower-case, `""` for an unqualified one) under
     /// which an UPDATE's SET expressions read `_tidb_commit_ts`: Go
     /// `buildUpdate` keeps such a commit timestamp (`colRef.Has`), every
@@ -989,10 +989,14 @@ fn rewriter_names(plan: &LogicalPlan) -> &[FieldName] {
         .unwrap_or(names)
 }
 
-pub fn snapshot_schema_and_names(plan: &LogicalPlan) -> (Schema, Vec<FieldName>) {
+pub fn snapshot_schema_and_names(
+    plan: &LogicalPlan,
+) -> (std::sync::Arc<Schema>, std::sync::Arc<Vec<FieldName>>) {
+    // Go reads `p.Schema()` and `p.OutputNames()`: the snapshot shares the
+    // plan's handles, so it costs no copy however wide the table is.
     (
-        plan.schema().cloned().unwrap_or_default(),
-        plan.output_names().to_vec(),
+        plan.schema_shared().cloned().unwrap_or_default(),
+        plan.output_names_shared().cloned().unwrap_or_default(),
     )
 }
 
@@ -1098,8 +1102,8 @@ pub struct PlanScopeResolver<'a> {
     /// Go `correlatedAggMapper`'s values, which `MarkerKind::CorrelatedAgg`
     /// markers index.
     correlated_agg_columns: &'a [tidb_expr::column::CorrelatedColumn],
-    outer_schemas: &'a [Schema],
-    outer_names: &'a [Vec<FieldName>],
+    outer_schemas: &'a [std::sync::Arc<Schema>],
+    outer_names: &'a [std::sync::Arc<Vec<FieldName>>],
     time_zone: SessionTimeZone,
     /// The session-selected charset/collation for coercible string literals.
     /// Go's expression rewriter reads this from `BuildContext.GetCharsetInfo`;
@@ -1140,7 +1144,7 @@ pub struct PlanScopeResolver<'a> {
     allow_build_cast_array: bool,
     /// Go `evalDefaultExprWithPlanCtx` for a `DEFAULT(column)` leaf, bound by
     /// the builder that owns the name scopes and the catalog hook.
-    default_lookup: Option<&'a dyn Fn(&[String]) -> Result<Expression, EvalError>>,
+    default_lookup: Option<&'a dyn Fn(&[tidb_ast::Name]) -> Result<Expression, EvalError>>,
     /// Go `insertPlan.Schema4OnDuplicate`'s target half, which `VALUES(col)`
     /// resolves instead of the current scope.
     values_scope: Option<(usize, &'a Schema, &'a [FieldName])>,
@@ -1154,7 +1158,7 @@ struct MatchAgainstScope<'a> {
     /// a WHERE, HAVING or ON clause under parentheses, AND, OR and NOT only.
     direct: Vec<*const Expr>,
     /// Go `ftsNativeViable`'s test of one matched column.
-    native_viable_column: &'a dyn Fn(&[String]) -> bool,
+    native_viable_column: &'a dyn Fn(&[tidb_ast::Name]) -> bool,
 }
 
 impl tidb_expr::column_resolver::MatchAgainstPlanCtx for PlanScopeResolver<'_> {
@@ -1186,7 +1190,7 @@ impl tidb_expr::column_resolver::MatchAgainstPlanCtx for PlanScopeResolver<'_> {
         }
     }
 
-    fn fts_native_viable_column(&self, path: &[String]) -> bool {
+    fn fts_native_viable_column(&self, path: &[tidb_ast::Name]) -> bool {
         self.match_against_scope
             .as_ref()
             .is_some_and(|scope| (scope.native_viable_column)(path))
@@ -1257,8 +1261,8 @@ impl<'a> PlanScopeResolver<'a> {
         schema: &'a Schema,
         names: &'a [FieldName],
         marker_columns: &'a BTreeMap<MarkerKind, Vec<Column>>,
-        outer_schemas: &'a [Schema],
-        outer_names: &'a [Vec<FieldName>],
+        outer_schemas: &'a [std::sync::Arc<Schema>],
+        outer_names: &'a [std::sync::Arc<Vec<FieldName>>],
         time_zone: SessionTimeZone,
     ) -> Self {
         let (connection_charset, connection_collation) =
@@ -1310,7 +1314,7 @@ impl<'a> PlanScopeResolver<'a> {
     #[must_use]
     pub fn with_default_lookup(
         mut self,
-        lookup: &'a dyn Fn(&[String]) -> Result<Expression, EvalError>,
+        lookup: &'a dyn Fn(&[tidb_ast::Name]) -> Result<Expression, EvalError>,
     ) -> Self {
         self.default_lookup = Some(lookup);
         self
@@ -1319,7 +1323,7 @@ impl<'a> PlanScopeResolver<'a> {
     /// Attach the statement's implicit charset/collation pair to this
     /// resolver, preserving `SET NAMES` through planning.
     #[must_use]
-    pub fn with_connection_charset_info(mut self, info: (&str, &str)) -> Self {
+    pub fn with_connection_charset_info(self, info: (&str, &str)) -> Self {
         self.with_connection_charset_info_inner(info)
     }
 
@@ -1340,7 +1344,7 @@ impl<'a> PlanScopeResolver<'a> {
     /// Go `FindFieldName`'s errNonUniq side-channel: the Option-only resolve
     /// contract cannot raise, so an ambiguous path records its written name
     /// here; the rewrite caller swaps the 1054 fall-through for 1052.
-    fn record_ambiguity(&self, names: Option<&[FieldName]>, path: &[String]) {
+    fn record_ambiguity(&self, names: Option<&[FieldName]>, path: &[tidb_ast::Name]) {
         let Some(names) = names else {
             return;
         };
@@ -1429,7 +1433,7 @@ impl<'a> PlanScopeResolver<'a> {
     /// it covers `names`, else the full scan. `first` marks a reference's
     /// first lookup, the one Go makes; the port's retries on the other name
     /// slices are not reported to the test hook.
-    fn find_field_name(&self, names: &[FieldName], path: &[String], first: bool) -> Option<usize> {
+    fn find_field_name(&self, names: &[FieldName], path: &[tidb_ast::Name], first: bool) -> Option<usize> {
         let index = self.name_index.filter(|index| index.covers(names));
         #[cfg(test)]
         if first {
@@ -1475,7 +1479,7 @@ impl<'a> PlanScopeResolver<'a> {
 /// [`aggregation`] and [`only_full_group_by`] read this directly and take the
 /// same permissive arm.
 #[must_use]
-pub fn find_field_name(names: &[FieldName], path: &[String]) -> Option<usize> {
+pub fn find_field_name(names: &[FieldName], path: &[tidb_ast::Name]) -> Option<usize> {
     find_field_name_in(names, path, None)
 }
 
@@ -1484,7 +1488,7 @@ pub fn find_field_name(names: &[FieldName], path: &[String]) -> Option<usize> {
 /// name is the written one, in the same ascending order.
 fn find_field_name_in(
     names: &[FieldName],
-    path: &[String],
+    path: &[tidb_ast::Name],
     index: Option<&tidb_expr::FieldNameIndex>,
 ) -> Option<usize> {
     let (db, table, column) = match path {
@@ -1537,7 +1541,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn field_name_lookup_hook_for_test(path: &[String], indexed: bool) {
+fn field_name_lookup_hook_for_test(path: &[tidb_ast::Name], indexed: bool) {
     FIELD_NAME_LOOKUP_HOOK_FOR_TEST.with(|hook| {
         if let Some(hook) = hook.borrow_mut().as_mut() {
             let table = match path {
@@ -1572,7 +1576,7 @@ pub(crate) fn partition_name_matches(definition: &str, written: &str) -> bool {
 /// Option-only [`find_field_name`] cannot distinguish from an ordinary
 /// miss. Returns the path as written for the error text.
 #[must_use]
-pub(crate) fn field_name_ambiguity(names: &[FieldName], path: &[String]) -> Option<String> {
+pub(crate) fn field_name_ambiguity(names: &[FieldName], path: &[tidb_ast::Name]) -> Option<String> {
     let (db, table, column) = match path {
         [column] => (None, None, column.as_str()),
         [table, column] => (None, Some(table.as_str()), column.as_str()),
@@ -1609,7 +1613,7 @@ impl ColumnResolver for PlanScopeResolver<'_> {
         self.masking_sources
     }
 
-    fn resolve_values(&self, path: &[String]) -> Option<(usize, FieldType)> {
+    fn resolve_values(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType)> {
         if let Some((target_len, schema, names)) = self.values_scope {
             let index = find_field_name(&names[..target_len.min(names.len())], path)?;
             let field_type = schema.columns.get(index)?.ret_type.clone()?;
@@ -1619,7 +1623,7 @@ impl ColumnResolver for PlanScopeResolver<'_> {
         Some((index, field_type))
     }
 
-    fn resolve_default_in_query(&self, path: &[String]) -> Option<Result<Expression, EvalError>> {
+    fn resolve_default_in_query(&self, path: &[tidb_ast::Name]) -> Option<Result<Expression, EvalError>> {
         self.default_lookup.map(|lookup| lookup(path))
     }
 
@@ -1654,10 +1658,10 @@ impl ColumnResolver for PlanScopeResolver<'_> {
     /// Go `toColumn`: over a UNION ALL a qualified name names a table of one
     /// of its SELECTs (1250); otherwise `ErrUnknownColumn`, a global ORDER
     /// clause reported as the ORDER clause.
-    fn unknown_column_error(&self, path: &[String]) -> EvalError {
+    fn unknown_column_error(&self, path: &[tidb_ast::Name]) -> EvalError {
         if self.over_union_all && path.len() > 1 {
             return EvalError::Conversion(tidb_plannererrors::ERR_TABLENAME_NOT_ALLOWED_HERE.gen_with_stack_by_args(&[
-                path[path.len() - 2].clone().into(),
+                path[path.len() - 2].as_str().into(),
                 "SELECT".into(),
                 self.clause_message.into(),
             ]));
@@ -1760,7 +1764,7 @@ impl ColumnResolver for PlanScopeResolver<'_> {
         }
     }
 
-    fn resolve(&self, path: &[String]) -> Option<(usize, FieldType, i64)> {
+    fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
         let column = self.resolve_column(path)?;
         Some((
             usize::try_from(column.index).unwrap_or(0),
@@ -1769,7 +1773,7 @@ impl ColumnResolver for PlanScopeResolver<'_> {
         ))
     }
 
-    fn resolve_column(&self, path: &[String]) -> Option<Column> {
+    fn resolve_column(&self, path: &[tidb_ast::Name]) -> Option<Column> {
         // A marker is checked FIRST: a producing pass put it there in place of
         // a node this scope's names know nothing about.
         if let [name] = path {
@@ -1830,7 +1834,7 @@ impl ColumnResolver for PlanScopeResolver<'_> {
         Some(column)
     }
 
-    fn resolve_expression(&self, path: &[String]) -> Option<Expression> {
+    fn resolve_expression(&self, path: &[tidb_ast::Name]) -> Option<Expression> {
         if let [name] = path {
             if let Some(marker) = PlanMarker::decode(name) {
                 if marker.kind == MarkerKind::Constant {
@@ -2134,10 +2138,10 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
     /// t) t0`), and the default's own evaluation error.
     fn eval_default_expr(
         &self,
-        path: &[String],
+        path: &[tidb_ast::Name],
         names: &[FieldName],
     ) -> Result<Expression, EvalError> {
-        let ambiguous = |path: &[String]| {
+        let ambiguous = |path: &[tidb_ast::Name]| {
             EvalError::Conversion(tidb_terror::TerrorError::registered(
                 tidb_terror::TerrorClass::Expression,
                 tidb_terror::TerrorCode::new(1052),
@@ -2164,7 +2168,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
                     Some(index) => &names[index],
                     None => {
                         return Err(EvalError::UnknownColumnInClause(
-                            path.last().cloned().unwrap_or_default(),
+                            path.last().map(ToString::to_string).unwrap_or_default(),
                             "field list",
                         ))
                     }
@@ -2479,7 +2483,14 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
     ) -> Result<Expression, PlanError> {
         // The plan's own names, not a copy: the projection name index covers
         // only the slice it was built over.
-        let schema = plan.schema().cloned().unwrap_or_default();
+        let empty;
+        let schema = match plan.schema() {
+            Some(schema) => schema,
+            None => {
+                empty = Schema::default();
+                &empty
+            }
+        };
         let names = plan.output_names();
         let full = from::find_join_full_schema(plan);
         let (full_schema, full_names) = full
@@ -2490,7 +2501,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             .replace(matches!(plan, LogicalPlan::UnionAll(_)));
         let rewritten = self.rewrite_scalar_with_scope(
             expr,
-            &schema,
+            schema,
             names,
             full_schema,
             full_names,
@@ -2504,7 +2515,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
 
     /// Go `ftsNativeViable` for one matched column: its table has an
     /// available TiFlash replica and a public FULLTEXT index on the column.
-    fn fts_native_viable_column(&self, names: &[FieldName], path: &[String]) -> bool {
+    fn fts_native_viable_column(&self, names: &[FieldName], path: &[tidb_ast::Name]) -> bool {
         let Some(name) = find_field_name(names, path).and_then(|index| names.get(index)) else {
             return false;
         };
@@ -2574,7 +2585,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
                 .filter(|_| self.preserve_masking_dependencies.get()),
         );
         resolver.block_expand = self.current_block_expand.as_ref();
-        let default_lookup = |path: &[String]| self.eval_default_expr(path, names);
+        let default_lookup = |path: &[tidb_ast::Name]| self.eval_default_expr(path, names);
         let mut resolver = resolver.with_default_lookup(&default_lookup);
         let mut direct = Vec::new();
         if matches!(
@@ -2583,7 +2594,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         ) {
             direct_match_nodes(expr, &mut direct);
         }
-        let native_viable_column = |path: &[String]| self.fts_native_viable_column(names, path);
+        let native_viable_column = |path: &[tidb_ast::Name]| self.fts_native_viable_column(names, path);
         resolver.match_against_scope = Some(MatchAgainstScope {
             direct,
             native_viable_column: &native_viable_column,
@@ -2784,7 +2795,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         evaluated: EvaluatedSubquery,
     ) -> Result<Expression, PlanError> {
         let placeholder = |id: i64, column: &tidb_expr::column::Column| {
-            let mut subquery = tidb_expr::expression::ScalarSubQueryExpr::new(
+            let subquery = tidb_expr::expression::ScalarSubQueryExpr::new(
                 id,
                 std::sync::Arc::clone(&evaluated.eval_ctx),
                 column.ret_type.clone().unwrap_or_else(|| {
@@ -3262,8 +3273,8 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
                 dual.base.base.set_output_names(join.full_names.clone());
             }
             _ => {
-                dual.base.base.set_schema(plan.schema().cloned());
-                dual.base.base.set_output_names(plan.output_names().to_vec());
+                dual.base.base.set_schema_shared(plan.schema_shared().cloned());
+                dual.base.base.set_output_names_shared(plan.output_names_shared().cloned());
             }
         }
         dual
@@ -3619,7 +3630,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let check_all = || {
             resolved
                 .iter()
-                .try_for_each(|(info, table)| check(info, table.name.last().map_or("", String::as_str)))
+                .try_for_each(|(info, table)| check(info, table.name.last().map_or("", |part| part.as_str())))
         };
         let of = &select.lock.as_ref().expect("a locking SELECT").of;
         if of.is_empty() {
@@ -3651,7 +3662,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             let Some((info, _)) = matched else {
                 return Ok(());
             };
-            targets.push((info, target.last().map_or("", String::as_str)));
+            targets.push((info, target.last().map_or("", |part| part.as_str())));
         }
         targets.iter().try_for_each(|(info, name)| check(info, name))?;
         if targets.iter().all(|(info, _)| info.is_none()) {
@@ -3692,8 +3703,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
                 ));
             }
-            [table] => (self.source.current_database().to_owned(), table.clone()),
-            [db, table] => (db.clone(), table.clone()),
+            [table] => (self.source.current_database().to_owned(), table.to_string()),
+            [db, table] => (db.to_string(), table.to_string()),
             _ => {
                 return Err(PlanError::internal(format!(
                     "Unknown table '{}'",
@@ -3899,7 +3910,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             self.opt_flag |= flags::GC_SUBSTITUTE;
         }
         let as_name = table_ref.alias.clone();
-        let visible_table = as_name.clone().unwrap_or_else(|| table.table_name());
+        let visible_table = as_name.as_deref().map(str::to_owned).unwrap_or_else(|| table.table_name());
         let mut force_no_index_lookup_push_down = false;
         for hint in &mut self.no_index_lookup_push_down_hints {
             let hint_db = hint
@@ -3976,27 +3987,43 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let handle_cols: Vec<Column>;
         let handle_is_int: bool;
 
+        // The qualifiers every column's `FieldName` shares, built once: Go
+        // copies the same `CIStr` headers into each name.
+        let table_name = table.table_name();
+        let database_ident = IdentifierMetadata::new(&db_name);
+        let original_table_ident = IdentifierMetadata::new(&table_name);
+        let visible_table_ident = IdentifierMetadata::new(&visible_table);
         for source_column in table.columns.iter() {
-            let name = self.table_field_name(
-                &db_name,
-                &table.table_name(),
-                &visible_table,
-                source_column.read().name.original(),
-                source_column.read().state != tidb_model::SchemaState::PUBLIC,
-                source_column.read().hidden,
+            let info = source_column.read();
+            // Go `ColName: col.Name, OrigColName: col.Name`: the model's own
+            // `CIStr`, shared rather than lowered again.
+            let column_ident = IdentifierMetadata::from_names(
+                info.name.original_name(),
+                info.name.lowercase_name().clone(),
             );
-            let mut column = Column::new(self.column_ids.alloc(), source_column.read().field_type.clone());
-            column.id = source_column.read().id;
+            let name = FieldName {
+                names: FieldNameMetadata {
+                    database: database_ident.clone(),
+                    table: visible_table_ident.clone(),
+                    original_table: original_table_ident.clone(),
+                    column: column_ident.clone(),
+                    original_column: column_ident,
+                },
+                hidden: info.hidden,
+                not_explicit_usable: info.state != tidb_model::SchemaState::PUBLIC,
+                redundant: false,
+            };
+            let mut column = Column::new(self.column_ids.alloc(), info.field_type.clone());
+            column.id = info.id;
             // Go `buildDataSource` sets `Column.OrigName` from the PRE-alias
             // `FieldName` (`logical_plan_builder.go:5259`) and
             // `buildResultSetNode` renames only the OUTPUT `FieldName` to the
             // table alias (`:518-522`). A base-table column therefore keeps
             // `db.table.column` with the ORIGINAL table name, which is what
             // expression text and explain render.
-            let mut original_name = name.clone();
-            original_name.names.table = original_name.names.original_table.clone();
-            column.orig_name = original_name.display_name();
-            column.is_hidden = source_column.read().hidden;
+            column.orig_name = name.original_display_name();
+            column.is_hidden = info.hidden;
+            drop(info);
             // Go `ds.Columns = append(ds.Columns, col.ToInfo())`.
             columns.push(source_column.info.clone());
             schema_columns.push(column);
@@ -4054,7 +4081,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             extra.id = EXTRA_HANDLE_ID;
             let name = self.table_field_name(
                 &db_name,
-                &table.table_name(),
+                &table_name,
                 &visible_table,
                 EXTRA_HANDLE_NAME,
                 false,
@@ -4062,9 +4089,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             );
             // Go `NewExtraHandleSchemaCol`: `OrigName` is `db.table.col` with
             // the ORIGINAL table name, as for every other base-table column.
-            let mut original_name = name.clone();
-            original_name.names.table = original_name.names.original_table.clone();
-            extra.orig_name = original_name.display_name();
+            extra.orig_name = name.original_display_name();
             // Go's `types.FieldName` for the extra handle names no
             // `OrigTblName`.
             let mut name = name;
@@ -4095,16 +4120,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             commit_ts.id = EXTRA_COMMIT_TS_ID;
             let commit_ts_name = self.table_field_name(
                 &db_name,
-                &table.table_name(),
+                &table_name,
                 &visible_table,
                 EXTRA_COMMIT_TS_NAME,
                 false,
                 false,
             );
-            let mut original_commit_ts_name = commit_ts_name.clone();
-            original_commit_ts_name.names.table =
-                original_commit_ts_name.names.original_table.clone();
-            commit_ts.orig_name = original_commit_ts_name.display_name();
+            commit_ts.orig_name = commit_ts_name.original_display_name();
             // Go's `types.FieldName` for the commit ts names no
             // `OrigTblName`.
             let mut commit_ts_name = commit_ts_name;
@@ -4135,8 +4157,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         );
         self.handle_helper.push_map(handle_map);
 
-        let sample_info = tidb_planner_tablesampler::new_table_sample_info(
-            table_ref.sample.as_ref(),
+        // Only a `TABLESAMPLE` read keeps the full schema.
+        let sample_info = table_ref.sample.as_ref().and_then(|sample| tidb_planner_tablesampler::new_table_sample_info(
+            Some(sample),
             &Schema::new(schema_columns.clone()),
             if table_ref.partitions.is_empty() {
                 table.partition_definition_ids()
@@ -4153,7 +4176,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     })
                     .collect()
             },
-        );
+        ));
         // Go `b.isSampling = ds.SampleInfo != nil`: the data source built
         // last decides.
         self.is_sampling = sample_info.is_some();
@@ -4176,14 +4199,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             base: self.base(DataSource::TYPE),
             table_info: table.table_info.clone(),
             table: table.table.clone(),
-            table_as_name: as_name,
+            table_as_name: as_name.as_deref().map(str::to_owned),
             db_name,
             physical_table_id: table.physical_table_id,
             sample_info,
             partition_def_idx: table.partition_def_idx,
             partition_names: table_ref.partitions.clone(),
             columns,
-            table_columns,
+            table_columns: std::sync::Arc::new(table_columns),
             is_cluster_table: table.is_cluster_table,
             handle_cols,
             handle_is_int,
@@ -4374,7 +4397,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         union_scan
             .base
             .base
-            .set_schema(child.schema().cloned());
+            .set_schema_shared(child.schema_shared().cloned());
         union_scan.base.set_children(vec![child]);
         Ok(LogicalPlan::UnionScan(union_scan))
     }
@@ -4730,21 +4753,21 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             {
                 continue;
             }
-            let mut path = Vec::new();
+            let mut path = tidb_ast::NamePath::new();
             if !name.names.table.original.is_empty() {
                 if !name.names.database.original.is_empty() {
-                    path.push(name.names.database.original.clone());
+                    path.push(name.names.database.original.as_str());
                 }
-                path.push(name.names.table.original.clone());
+                path.push(name.names.table.original.as_str());
             }
-            path.push(name.names.column.original.clone());
+            path.push(name.names.column.original.as_str());
             fields.push(ProjectionField {
                 default_name: None,
                 window_spec_column: false,
                 expr: Expr::Column(path),
                 column_reference: true,
                 alias: None,
-                text: Some(name.names.column.original.clone()),
+                text: Some(name.names.column.original.to_string()),
                 hidden: false,
             });
         }
@@ -4765,7 +4788,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 let mut name =
                     FieldName::new(FieldNameMetadata {
                         column: IdentifierMetadata::new(field.alias.as_deref().unwrap_or_else(
-                            || path.last().map(String::as_str).unwrap_or_default(),
+                            || path.last().map(|part| part.as_str()).unwrap_or_default(),
                         )),
                         ..FieldNameMetadata::default()
                     });
@@ -4783,7 +4806,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 let matches_path = |name: &FieldName| {
                     let column = lower_name_matches(
                         &name.names.column.lower,
-                        path.last().map(String::as_str).unwrap_or_default(),
+                        path.last().map(|part| part.as_str()).unwrap_or_default(),
                     );
                     let table = path.len() < 2
                         || lower_name_matches(&name.names.table.lower, &path[path.len() - 2]);
@@ -4800,7 +4823,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         field
                             .alias
                             .as_deref()
-                            .or_else(|| path.last().map(String::as_str))
+                            .or_else(|| path.last().map(|part| part.as_str()))
                             .unwrap_or_default(),
                     );
                     name.redundant = false;
@@ -4811,14 +4834,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     let table = &path[path.len() - 2];
                     let column = path.last().expect("column path is non-empty");
                     let mut metadata = FieldNameMetadata {
-                        column: IdentifierMetadata::new(column),
-                        table: IdentifierMetadata::new(table),
-                        original_table: IdentifierMetadata::new(table),
-                        original_column: IdentifierMetadata::new(column),
+                        column: IdentifierMetadata::new(column.as_str()),
+                        table: IdentifierMetadata::new(table.as_str()),
+                        original_table: IdentifierMetadata::new(table.as_str()),
+                        original_column: IdentifierMetadata::new(column.as_str()),
                         ..FieldNameMetadata::default()
                     };
                     if path.len() >= 3 {
-                        metadata.database = IdentifierMetadata::new(&path[path.len() - 3]);
+                        metadata.database = IdentifierMetadata::new(path[path.len() - 3].as_str());
                     }
                     let mut name = FieldName {
                         names: metadata,
@@ -4837,7 +4860,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     name.names.column = IdentifierMetadata::new(alias);
                 } else if let Expr::Column(path) = &field.expr {
                     if let Some(written) = path.last() {
-                        name.names.column = IdentifierMetadata::new(written);
+                        name.names.column = IdentifierMetadata::new(written.as_str());
                     }
                 }
                 name.redundant = false;
@@ -4855,7 +4878,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .or_else(|| field.text.clone())
             .unwrap_or_else(|| field.expr.restore());
         let mut name = FieldName::new(FieldNameMetadata {
-            column: IdentifierMetadata::new(column_name),
+            column: IdentifierMetadata::new(&column_name),
             ..FieldNameMetadata::default()
         });
         name.hidden = field.hidden;
@@ -4886,7 +4909,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         inner_from_parentheses_and_unary_plus(expr),
                         Expr::Column(_)
                     ),
-                    alias: alias.clone(),
+                    alias: alias.as_deref().map(str::to_owned),
                     text: fields
                         .text(index)
                         .map(|bytes| tidb_hack::raw_bytes::bytes_to_str(bytes).into_owned())
@@ -4929,11 +4952,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             match field {
                 SelectField::Wildcard(path) => {
                     let (wildcard_schema, wildcard_names) = if !path.is_empty() {
-                        full.map_or((&schema, names.as_slice()), |(schema, names)| {
+                        full.map_or((&*schema, names.as_slice()), |(schema, names)| {
                             (schema, names)
                         })
                     } else {
-                        (&schema, names.as_slice())
+                        (&*schema, names.as_slice())
                     };
                     let list = Self::unfold_wild_star(path, wildcard_schema, wildcard_names);
                     if list.is_empty() {
@@ -4955,7 +4978,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         inner_from_parentheses_and_unary_plus(expr),
                         Expr::Column(_)
                     ),
-                    alias: alias.clone(),
+                    alias: alias.as_deref().map(str::to_owned),
                     text: fields
                         .text(index)
                         .map(|bytes| tidb_hack::raw_bytes::bytes_to_str(bytes).into_owned())
@@ -5247,9 +5270,26 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 let (mut next_plan, _) = self.lower_scalar_subqueries(plan, &mut scratch)?;
                 hide_rewrite_columns(&mut next_plan, plan_len);
                 plan = next_plan;
-                let (schema, _) = snapshot_schema_and_names(&plan);
-                let mut current_markers = markers.clone();
-                current_markers.insert(MarkerKind::Column, schema.columns.clone());
+                // Only a field carrying a column marker (an ORDER BY / HAVING
+                // auxiliary field) reads the plan's columns through the map;
+                // the others rewrite against `markers` as they are.
+                let mut has_column_marker = false;
+                aggregation::visit_exprs(&mut scratch, &mut |node| {
+                    has_column_marker |= PlanMarker::index_of_kind(node, MarkerKind::Column).is_some();
+                    has_column_marker
+                });
+                let column_markers;
+                let current_markers = if has_column_marker {
+                    let mut with_columns = markers.clone();
+                    with_columns.insert(
+                        MarkerKind::Column,
+                        plan.schema().map(|schema| schema.columns.clone()).unwrap_or_default(),
+                    );
+                    column_markers = with_columns;
+                    &column_markers
+                } else {
+                    markers
+                };
                 // Go `rewriteWithPreprocess`: a field-list expression over a
                 // plan that reads a masked table keeps its column
                 // dependencies (`preserveMaskingDependencies`, built under
@@ -5261,7 +5301,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 }
                 let _skip_not_null = tidb_expr::constant_fold::skip_not_null_folding_scope(preserve);
                 let saved_preserve = self.preserve_masking_dependencies.replace(preserve);
-                let rewritten = self.rewrite_scalar_with_plan(&scratch, &plan, &current_markers);
+                let rewritten = self.rewrite_scalar_with_plan(&scratch, &plan, current_markers);
                 self.preserve_masking_dependencies.set(saved_preserve);
                 rewritten?
             };
@@ -5511,11 +5551,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // re-exports. Like Go's `Schema.Clone`, the column keeps a populated
         // `hashcode` cache under its new id, which the projection eliminator
         // later resolves through (see `replace_grouping_expr`).
-        let mut kept_columns: Vec<Column> = schema.columns.into_iter().take(old_len).collect();
+        let mut kept_columns: Vec<Column> = schema.columns.iter().take(old_len).cloned().collect();
         for column in &mut kept_columns {
             column.unique_id = self.column_ids.alloc();
         }
-        let kept_names: Vec<FieldName> = names.into_iter().take(old_len).collect();
+        let kept_names: Vec<FieldName> = names.iter().take(old_len).cloned().collect();
         let mut projection = LogicalProjection::new(self.base(LogicalProjection::TYPE), exprs);
         projection.base.set_children(vec![plan]);
         projection
@@ -5590,7 +5630,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     if lowered {
                         let mut lowered_markers = markers.clone();
                         let (grown, _) = snapshot_schema_and_names(&plan);
-                        lowered_markers.insert(MarkerKind::Column, grown.columns);
+                        lowered_markers.insert(MarkerKind::Column, grown.columns.clone());
                         self.rewrite_scalar_with_plan(&scratch, &plan, &lowered_markers)?
                     } else {
                         self.rewrite_scalar_with_plan(&scratch, &plan, markers)?
@@ -5708,7 +5748,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// SELECT's FROM clause, by its alias or, unaliased, its name: Go's
     /// `lockSelectCtx.collect` records each FROM `TableName`, and a derived
     /// table is not one.
-    fn from_names_cte_reference(&self, from: Option<&tidb_ast::Join>, target: &[String]) -> bool {
+    fn from_names_cte_reference(&self, from: Option<&tidb_ast::Join>, target: &[tidb_ast::Name]) -> bool {
         fn table_refs<'a>(join: &'a tidb_ast::Join, out: &mut Vec<&'a tidb_ast::TableRef>) {
             for node in std::iter::once(&join.left).chain(join.right.as_ref()) {
                 match node {
@@ -5811,8 +5851,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // source's schema. Rule 3 applies.
             let (schema, names) = snapshot_schema_and_names(&plan);
             let mut dual = LogicalTableDual::new(self.base(LogicalTableDual::TYPE), 0);
-            dual.base.base.set_schema(Some(schema));
-            dual.base.base.set_output_names(names);
+            dual.base.base.set_schema_shared(Some(schema));
+            dual.base.base.set_output_names_shared(Some(names));
             return Ok(LogicalPlan::TableDual(dual));
         }
         let mut logical_limit = LogicalLimit::new(self.base(LogicalLimit::TYPE), offset, count);
@@ -6007,7 +6047,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 (column.id != EXTRA_COMMIT_TS_ID
                     || source_names.get(*position).is_some_and(|name| {
                         self.update_commit_ts_refs.contains("")
-                            || self.update_commit_ts_refs.contains(&name.names.table.lower)
+                            || self.update_commit_ts_refs.contains(name.names.table.lower.as_str())
                     }))
                     && keep_mask.as_ref().is_none_or(|mask| mask[*position])
                     && keep.as_ref().is_none_or(|keep| {
@@ -6338,7 +6378,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             having.as_mut(),
             &mut order_items,
             &source_names,
-            &snapshot_schema_and_names(&plan).0,
+            &plan.schema_shared().cloned().unwrap_or_default(),
         )?;
         let correlated_agg_fields = correlated_agg_from..fields.len();
         // 6a's ORDER BY half, which appends its own hidden fields past the
@@ -6396,7 +6436,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             let (schema, names) = snapshot_schema_and_names(&plan);
             plan = self.build_select_lock(
                 plan,
-                tidb_planner_core_operator_logicalop::lock::SelectLockInfo { lock_type, wait_sec, tables: lock.of.clone() },
+                tidb_planner_core_operator_logicalop::lock::SelectLockInfo { lock_type, wait_sec, tables: lock.of.iter().map(|path| path.to_strings()).collect() },
             )?;
             if lock.of.is_empty() {
                 if let Some(from) = &select.from {
@@ -6431,7 +6471,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     let matched = schema
                         .columns
                         .iter()
-                        .zip(&names)
+                        .zip(names.iter())
                         .enumerate()
                         .filter_map(|(position, (column, name))| {
                             let (database, target) = match target.as_slice() {

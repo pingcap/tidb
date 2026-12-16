@@ -108,7 +108,7 @@ pub trait DdlExec {
     /// statement) before the DDL executor runs.
     fn refuse_local_temporary_lock_targets(
         &self,
-        tables: &[Vec<String>],
+        tables: &[tidb_ast::NamePath],
         statement: &str,
     ) -> Result<(), DriverError>;
     /// A DROP that also names LOCAL temporary tables: the DROP without them
@@ -117,7 +117,7 @@ pub trait DdlExec {
     fn drop_table_job(
         &self,
         ddl: &tidb_ast::DdlStmt,
-    ) -> Option<(tidb_ast::DropTableStmt, Vec<Vec<String>>)>;
+    ) -> Option<(tidb_ast::DropTableStmt, Vec<tidb_ast::NamePath>)>;
     /// Go `BuildContext` for the statement's DDL executor methods.
     fn ddl_statement_context(&self) -> crate::StmtContext;
     /// The session's current database.
@@ -127,13 +127,13 @@ pub trait DdlExec {
     /// The DDL executor's target checks against the session's catalog.
     fn ddl_target_checks(&mut self, stmt: &Stmt) -> Result<(), DriverError>;
     /// Go's preprocessor resolving one named table (1146 / 1046).
-    fn require_table_exists(&mut self, path: &[String]) -> Result<(), DriverError>;
+    fn require_table_exists(&mut self, path: &[tidb_ast::Name]) -> Result<(), DriverError>;
     /// Starts the statement's own warnings.
     fn begin_routed_statement_warnings(&mut self);
     /// Appends the DDL build context's warnings to the statement's.
     fn drain_context_warnings(&mut self, ctx: &crate::StmtContext);
     /// Go `dropLocalTemporaryTables`.
-    fn drop_local_temporary_tables(&mut self, names: &[Vec<String>]) -> Result<(), DriverError>;
+    fn drop_local_temporary_tables(&mut self, names: &[tidb_ast::NamePath]) -> Result<(), DriverError>;
     /// The session's statement-kill switch.
     fn sql_killer(&self) -> Arc<tidb_sqlkiller::SqlKiller>;
     /// Appends one warning to the statement context.
@@ -269,7 +269,7 @@ pub trait DdlExec {
             if let tidb_ast::Stmt::Ddl(ddl) = stmt {
                 match &**ddl {
                     tidb_ast::DdlStmt::LockTables(locks) => {
-                        let tables: Vec<Vec<String>> =
+                        let tables: Vec<tidb_ast::NamePath> =
                             locks.iter().map(|lock| lock.table.clone()).collect();
                         self.refuse_local_temporary_lock_targets(&tables, "LOCK TABLES")
                             .map_err(map_error)?;
@@ -699,7 +699,7 @@ pub trait TemporaryTableDdlExec:
 
     /// [`Self::has_local_temporary_table`] for a written name path, an
     /// unqualified one in the current database.
-    fn local_temporary_path(&self, path: &[String]) -> bool {
+    fn local_temporary_path(&self, path: &[tidb_ast::Name]) -> bool {
         match path {
             [table] => self.has_local_temporary_table(&self.session_vars().current_db, table),
             [schema, table] => self.has_local_temporary_table(schema, table),
@@ -710,7 +710,7 @@ pub trait TemporaryTableDdlExec:
     /// Go `DDLExec.Next`'s statement switch: where it takes `ddl`, judged
     /// against the session's LOCAL temporary tables (`getLocalTemporaryTable`).
     fn ddl_exec_next<'a>(&self, ddl: &'a DdlStmt) -> DdlExecNext<'a> {
-        let refuse = |path: &[String], statement| {
+        let refuse = |path: &[tidb_ast::Name], statement| {
             self.local_temporary_path(path)
                 .then_some(DdlExecNext::UnsupportedLocalTempTableDdl(statement))
         };
@@ -822,7 +822,7 @@ pub trait TemporaryTableDdlExec:
     /// Go `DDLExec.dropLocalTemporaryTables`.
     fn drop_local_temporary_tables(
         &mut self,
-        local: &[Vec<String>],
+        local: &[tidb_ast::NamePath],
     ) -> Result<(), DriverError> {
         let current_db = self.session_vars().current_db.clone();
         for path in local {
@@ -911,16 +911,16 @@ pub enum DdlExecNext<'a> {
     /// dropped.
     DropTemporaryNonLocal {
         /// The tables the statement names, as written.
-        names: Vec<Vec<String>>,
+        names: Vec<tidb_ast::NamePath>,
         /// `IF EXISTS`.
         if_exists: bool,
     },
     /// Before `NewTxnInStmt`: a DROP naming only LOCAL temporary tables,
     /// which `dropLocalTemporaryTables` drops without a job.
-    DropLocalTemporaryTables(Vec<Vec<String>>),
+    DropLocalTemporaryTables(Vec<tidb_ast::NamePath>),
     /// After `NewTxnInStmt`: `executeTruncateTable` of a LOCAL temporary
     /// table, `TruncateLocalTemporaryTable`.
-    TruncateLocalTemporaryTable(&'a [String]),
+    TruncateLocalTemporaryTable(&'a [tidb_ast::Name]),
     /// After `NewTxnInStmt`: `ErrUnsupportedLocalTempTableDDL` naming the
     /// statement (`executeAlterTable`, `executeCreateIndex`,
     /// `executeDropIndex`, `executeRenameTable`).
@@ -932,7 +932,7 @@ pub enum DdlExecNext<'a> {
         /// The DROP the job runs.
         persistent: tidb_ast::DropTableStmt,
         /// The LOCAL temporary tables dropped after it.
-        local: Vec<Vec<String>>,
+        local: Vec<tidb_ast::NamePath>,
     },
     /// After `NewTxnInStmt`: the DDL executor's, which runs the statement's
     /// job or changes the session's hypothetical indexes and TiFlash

@@ -98,7 +98,7 @@ impl Columns for RequestEvalContext {
         Some((secs, nanos, offset))
     }
 
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_exprctx::Name]) -> Option<Datum> {
         None
     }
     fn time_zone(&self) -> SessionTimeZone {

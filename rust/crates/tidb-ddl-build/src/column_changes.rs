@@ -22,7 +22,7 @@ use tidb_hack::GoToLower;
 /// Go `ModifyColumn`'s check of a qualified column name (`db.t.c`): its
 /// schema and table must be the altered table's.
 pub fn check_column_qualifier(
-    qualifier: &[String],
+    qualifier: &[tidb_ast::Name],
     database: &str,
     table: &str,
 ) -> Result<(), MysqlError> {
@@ -35,7 +35,7 @@ pub fn check_column_qualifier(
 /// with the altered table's, `ErrWrongDBName` / `ErrWrongTableName` when it
 /// names another.
 fn check_column_qualifier_part(
-    qualifier: &[String],
+    qualifier: &[tidb_ast::Name],
     from_end: usize,
     expected: &str,
     schema: bool,

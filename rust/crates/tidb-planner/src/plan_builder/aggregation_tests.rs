@@ -984,7 +984,7 @@ fn test_resolve_from_select_fields_precedence() {
         ProjectionField {
             default_name: None,
             window_spec_column: false,
-            expr: Expr::Column(vec!["b".to_owned()]),
+            expr: Expr::Column(tidb_ast::name_path(["b"])),
             column_reference: true,
             alias: Some("x".to_owned()),
             text: None,
@@ -993,7 +993,7 @@ fn test_resolve_from_select_fields_precedence() {
         ProjectionField {
             default_name: None,
             window_spec_column: false,
-            expr: Expr::Column(vec!["c".to_owned()]),
+            expr: Expr::Column(tidb_ast::name_path(["c"])),
             column_reference: true,
             alias: None,
             text: None,
@@ -1002,7 +1002,7 @@ fn test_resolve_from_select_fields_precedence() {
         ProjectionField {
             default_name: None,
             window_spec_column: false,
-            expr: Expr::Column(vec!["hidden".to_owned()]),
+            expr: Expr::Column(tidb_ast::name_path(["hidden"])),
             column_reference: true,
             alias: None,
             text: None,
@@ -1011,23 +1011,23 @@ fn test_resolve_from_select_fields_precedence() {
     ];
     // 1. an alias wins.
     assert_eq!(
-        super::aggregation::resolve_from_select_fields(&["x".to_owned()], &fields, false).unwrap(),
+        super::aggregation::resolve_from_select_fields(&["x".into()], &fields, false).unwrap(),
         Some(0)
     );
     // 2. a field that IS that column.
     assert_eq!(
-        super::aggregation::resolve_from_select_fields(&["c".to_owned()], &fields, false).unwrap(),
+        super::aggregation::resolve_from_select_fields(&["c".into()], &fields, false).unwrap(),
         Some(1)
     );
     // 3. an AUXILIARY field is never matched (Go's `field.Auxiliary` skip).
     assert_eq!(
-        super::aggregation::resolve_from_select_fields(&["hidden".to_owned()], &fields, false)
+        super::aggregation::resolve_from_select_fields(&["hidden".into()], &fields, false)
             .unwrap(),
         None
     );
     // `ignoreAsName` looks past the alias at the underlying column.
     assert_eq!(
-        super::aggregation::resolve_from_select_fields(&["b".to_owned()], &fields, true).unwrap(),
+        super::aggregation::resolve_from_select_fields(&["b".into()], &fields, true).unwrap(),
         Some(0)
     );
 }
@@ -1337,8 +1337,8 @@ fn fast_point_update_ordered_list_rewrites_over_the_point_schema() {
             &table_ref,
             &schema,
             &[
-                (vec!["b".to_owned()], Some(value("c + 1"))),
-                (vec!["B".to_owned()], None),
+                (tidb_ast::name_path(["b"]), Some(value("c + 1"))),
+                (tidb_ast::name_path(["B"]), None),
             ],
         )
         .unwrap_or_else(|error| panic!("should build: {}", error.message()));

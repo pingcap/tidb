@@ -222,92 +222,34 @@ impl Session {
         Some(stats)
     }
 
-    pub(crate) fn statement_phase_observer(
-        &self,
-    ) -> Option<Arc<dyn Fn(tidb_sessionctx::StatementPhase) + Send + Sync>> {
+    /// The session's observation of the running statement: one object
+    /// for its phase boundaries and its Top SQL registration.
+    pub(crate) fn statement_hooks(&self) -> Option<Arc<dyn tidb_sessionctx::StatementHooks>> {
         let observation = self.statement_observation.as_ref()?;
-        let phases = Arc::clone(&observation.phases);
-        let stats = Arc::clone(&self.statement_stats);
-        let kv_exec_counter = observation.kv_exec_counter.clone();
-        // The session owns its plan cell; a hook that outlives the statement
-        // (a plan context kept for deferred rendering) must not keep it.
-        let plan = Arc::downgrade(&self.process_plan_info);
-        let digest = observation.digest.clone();
-        let normalized = observation.normalized.clone();
-        let restricted_sql = self.vars.restricted_sql;
-        let statement_started = observation.started;
-        let ru_details = Arc::clone(&observation.ru_details);
-        let user = self.top_ru_user();
-        let ru_version = self.domain_ru_version();
-        // Go `ExecStmt.Exec`'s `SetProcessInfo` after `buildExecutor`: the
-        // process row's `State` is the status the build left.
-        let process = self
-            .process
-            .as_ref()
-            .map(tidb_sessmgr::ProcessGuard::statement_state_updater);
-        let autocommit = self.is_autocommit();
-        let in_trans_after_build = self.server_status_in_trans_after_build();
-        Some(Arc::new(move |phase| {
-            let mut phases = phases
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match phase {
-                tidb_sessionctx::StatementPhase::PlanReady => {
-                    if phases.compile_finished {
-                        return;
-                    }
-                    phases.compile_finished = true;
-                    phases.compile_measured = true;
-                    phases.compile = match phases.compile_started {
-                        Some(started) => started.elapsed(),
-                        // Retained prepared plans bypass the compile wrapper.
-                        None => statement_started
-                            .elapsed()
-                            .saturating_sub(phases.parse.saturating_sub(phases.parse_before_start)),
-                    };
-                    return;
-                }
-                tidb_sessionctx::StatementPhase::ExecutorReady => {
-                    if phases.execution_started {
-                        return;
-                    }
-                    phases.execution_started = true;
-                    // External pre-lock and EXPLAIN paths may execute before
-                    // a physical plan-ready notification. Do not fabricate a
-                    // compile duration from work that has already executed.
-                    phases.compile_finished = true;
-                    if let Some(update_state) = &process {
-                        update_state(crate::txn::server_status_2_str_static(
-                            in_trans_after_build(),
-                            autocommit,
-                        ));
-                    }
-                }
-            }
-            // Go `observeStmtBeginForTopProfiling`.
-            let Some(plan) = plan.upgrade() else {
-                return;
-            };
-            let plan = {
-                let plan = plan.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                tidb_executor::exec_stmt_observation::TopProfilingPlan {
-                    is_fast_plan: plan.is_fast_plan,
-                    normalized_plan: plan.normalized_plan.clone(),
-                    plan_digest: plan.plan_digest.clone(),
-                }
-            };
-            tidb_executor::exec_stmt_observation::observe_stmt_begin_for_top_profiling(
-                &stats,
-                &kv_exec_counter,
-                &normalized,
-                &digest,
-                restricted_sql,
-                phases.sql_registered,
-                &plan,
-                &ru_details,
-                &user,
-                ru_version,
-            );
+        Some(Arc::new(SessionStatementHooks {
+            phases: Arc::clone(&observation.phases),
+            stats: Arc::clone(&self.statement_stats),
+            kv_exec_counter: observation.kv_exec_counter.clone(),
+            // The session owns its plan cell; a hook that outlives the
+            // statement (a plan context kept for deferred rendering) must
+            // not keep it.
+            plan: Arc::downgrade(&self.process_plan_info),
+            digest: observation.digest.clone(),
+            normalized: observation.normalized.clone(),
+            restricted_sql: self.vars.restricted_sql,
+            statement_started: observation.started,
+            ru_details: Arc::clone(&observation.ru_details),
+            user: self.top_ru_user(),
+            ru_version: self.domain_ru_version(),
+            // Go `ExecStmt.Exec`'s `SetProcessInfo` after `buildExecutor`:
+            // the process row's `State` is the status the build left.
+            process: self
+                .process
+                .as_ref()
+                .map(tidb_sessmgr::ProcessGuard::statement_state_updater),
+            autocommit: self.is_autocommit(),
+            in_trans_after_build: self.server_status_in_trans_after_build(),
+            top_profiling_registered: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -458,43 +400,6 @@ impl Session {
         self.attach_and_register_top_sql_info();
     }
 
-    /// Go `ExecuteStmt`'s (and a prepared execution's, `conn_stmt.go`)
-    /// `topsql.AttachAndRegisterSQLInfo`: with Top Profiling on, the
-    /// statement's SQL digest labels this thread and its text is registered.
-    /// Go `executorStats.RegisterSQLAndPlanInExecForTopProfiling`: the
-    /// statement's executors register its SQL and plan with Top SQL once,
-    /// when Top profiling is on as they run (so a statement that began
-    /// before Top SQL was enabled still names its text).
-    pub(crate) fn statement_top_profiling_registration(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
-        let observation = self.statement_observation.as_ref()?;
-        let normalized = observation.normalized.clone();
-        let digest = observation.digest.clone();
-        let restricted = self.vars.restricted_sql;
-        let plan = Arc::downgrade(&self.process_plan_info);
-        let registered = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        Some(Arc::new(move || {
-            if !tidb_topsql_state::top_profiling_enabled()
-                || registered.swap(true, std::sync::atomic::Ordering::SeqCst)
-            {
-                return;
-            }
-            tidb_topsql::register_sql(&normalized, (!normalized.is_empty()).then_some(&digest), restricted);
-            let Some(plan) = plan.upgrade() else {
-                return;
-            };
-            let (normalized_plan, plan_digest) = {
-                let plan = plan.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                (plan.normalized_plan.clone(), plan.plan_digest.clone())
-            };
-            if !normalized_plan.is_empty() {
-                tidb_topsql::register_plan(
-                    &normalized_plan,
-                    Some(&tidb_parser::Digest::new(decode_hex_digest(&plan_digest))),
-                );
-            }
-        }))
-    }
-
     fn attach_and_register_top_sql_info(&self) {
         if !tidb_topsql_state::top_profiling_enabled() {
             return;
@@ -552,23 +457,20 @@ impl Session {
         // Go `StatementContext.GetPlanDigest`: empty until the plan is published.
         // Held weakly: the session owns its plan cell, and the tagger lives in
         // the KV context its transactions and plan contexts share.
-        let plan = plan.as_ref().map(Arc::downgrade);
-        // The digest's bytes, decoded into the caller's buffer: every
-        // tagged request reads them, none keeps them.
-        let plan_digest = move |buf: &mut [u8; 64]| -> usize {
-            plan.as_ref().and_then(std::sync::Weak::upgrade).map_or(0, |plan| {
-                let plan = plan
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                tidb_executor::exec_stmt_observation::decode_hex_digest_into(&plan.plan_digest, buf)
-            })
-        };
-        let lock_plan_digest = plan_digest.clone();
-        let lock_sql_digest = sql_digest.clone();
-        let lock_keyspace = Arc::clone(&keyspace);
+        let tagger: Arc<dyn tidb_kv::StatementTagger> = Arc::new(SessionStatementTagger {
+            keyspace: Arc::clone(&keyspace),
+            sql_digest,
+            plan: plan.as_ref().map(Arc::downgrade),
+        });
         let keyspace_name = keyspace.name().to_owned();
-        self.statement_kv_context
-            .publish(tidb_kv::StatementKvContext {
+        // Go `setRequestSource` sets the open transaction's type for a user
+        // session only; an internal one's reaches its own transactions at
+        // activation.
+        let source_type = &self.vars.request_source_type;
+        let user_source = !self.vars.restricted_sql && !source_type.is_empty();
+        self.statement_kv_context.update(|context| {
+            let request_source_type = user_source.then(|| source_type.clone());
+            *context = tidb_kv::StatementKvContext {
                 caller_context: Some(tikv_client::trace::current_trace_context()),
                 session_id: self.vars.connection_id,
                 killed: Some(Arc::clone(&self.sql_killer().signal)),
@@ -578,34 +480,10 @@ impl Session {
                 ru_details: Some(Arc::clone(ru_details)),
                 exec_details: Some(Arc::clone(exec_details)),
                 txn_start_ts: None,
-                resource_group_tagger: Some(Arc::new(move || {
-                    let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(keyspace.name_bytes());
-                    let mut digest = [0u8; 64];
-                    let len = plan_digest(&mut digest);
-                    tagger.set_plan_digest(&digest[..len]);
-                    if let Some(sql_digest) = &sql_digest {
-                        tagger.set_sql_digest(sql_digest.as_bytes());
-                    }
-                    tagger
-                })),
-                pessimistic_lock_resource_group_tagger: Some(Arc::new(move |key: &[u8]| {
-                    let Some(sql_digest) = &lock_sql_digest else {
-                        return Vec::new();
-                    };
-                    let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(lock_keyspace.name_bytes());
-                    let mut digest = [0u8; 64];
-                    let len = lock_plan_digest(&mut digest);
-                    tagger
-                        .set_plan_digest(&digest[..len])
-                        .set_sql_digest(sql_digest.as_bytes());
-                    tagger.encode_tag_with_key(key)
-                })),
+                resource_group_tagger: Some(Arc::clone(&tagger)),
+                pessimistic_lock_resource_group_tagger: Some(tagger),
                 commit_details: Some(Arc::clone(&self.statement_commit_details)),
-                // Go `setRequestSource` sets the open transaction's type for
-                // a user session only; an internal one's reaches its own
-                // transactions at activation.
-                request_source_type: Some(self.vars.request_source_type.clone())
-                    .filter(|source_type| !self.vars.restricted_sql && !source_type.is_empty()),
+                request_source_type,
                 // The session sets its transaction's group per statement
                 // itself (`SessionTransaction::set_resource_group_name`).
                 resource_group_name: None,
@@ -614,13 +492,14 @@ impl Session {
                     .vars
                     .system_value(tidb_vardef::tidb_vars::TIDB_ENABLE_SHARED_LOCK_UPGRADE)
                     .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value)),
-            });
+            };
+        });
     }
 
     /// Go `kv.WithInternalSourceType(ctx, source)` around an internal
     /// session's work: the source `setRequestSource` gives its statements.
     pub fn set_internal_request_source(&mut self, source: &str) {
-        source.clone_into(&mut self.vars.request_source_type);
+        self.vars.request_source_type = std::borrow::Cow::Owned(source.to_owned());
     }
 
     /// Go `session.setRequestSource`: a user statement's requests carry its
@@ -631,12 +510,9 @@ impl Session {
         if self.vars.restricted_sql {
             return;
         }
-        stmt.label().clone_into(&mut self.vars.request_source_type);
+        self.vars.request_source_type = std::borrow::Cow::Borrowed(stmt.label());
         let source = &self.vars.request_source_type;
-        self.statement_kv_context.update(|context| match &mut context.request_source_type {
-            Some(current) => source.clone_into(current),
-            None => context.request_source_type = Some(source.clone()),
-        });
+        self.statement_kv_context.update(|context| context.request_source_type = Some(source.clone()));
     }
 
     /// Go `execdetails.ContextWithInitializedExecDetails` at the server's
@@ -711,8 +587,8 @@ impl Session {
 
     /// Go `vars.User.String()` for Top RU: `user@host`, empty with no user.
     /// The session keeps the identity as that text already.
-    fn top_ru_user(&self) -> String {
-        self.vars.current_user.as_deref().filter(|identity| identity.contains('@')).map(str::to_owned).unwrap_or_default()
+    fn top_ru_user(&self) -> Option<Arc<str>> {
+        self.vars.current_user.clone().filter(|identity| identity.contains('@'))
     }
 
     /// The session's statement ctx values, shared with the transactions and
@@ -806,6 +682,7 @@ impl Session {
                 // Go `observeStmtBeginForTopProfiling` over a plan with no
                 // digest or normalized text.
                 tidb_executor::exec_stmt_observation::observe_stmt_begin_for_top_profiling(
+                    tidb_topsql_state::top_profiling_enabled(),
                     &self.statement_stats,
                     &observation.kv_exec_counter,
                     &observation.normalized,
@@ -818,7 +695,7 @@ impl Session {
                         plan_digest: String::new(),
                     },
                     &observation.ru_details,
-                    &user,
+                    user.as_deref().unwrap_or_default(),
                     ru_version,
                 );
                 phases.execution_started = true;
@@ -928,11 +805,6 @@ impl Session {
             observation.routed = !matches!(stmt, Stmt::Dml(_) | Stmt::Query(_));
         }
         self.routed_statement_observation_depth += 1;
-    }
-
-    /// Starts the outer durable scope for a binary prepared write.
-    pub fn begin_prepared_routed_statement_observation(&mut self, sql: &str, stmt: &Stmt) {
-        self.begin_prepared_routed_statement_observation_retained(sql, stmt, None);
     }
 
     fn begin_prepared_routed_statement_observation_retained(
@@ -1199,7 +1071,6 @@ impl Session {
     /// as `CRUCIAL OPERATION`; any other goes to the general log
     /// (`logGeneralQuery`) while `tidb_general_log` is on.
     fn log_stmt(&self, observation: &StatementObservation) {
-        let user = self.vars.current_user.clone().unwrap_or_default();
         let schema_version = self.cluster_schema_version_now();
         if observation.crucial {
             let mut fields = vec![
@@ -1222,7 +1093,7 @@ impl Session {
                     tidb_log::Value::Str(observation.text.to_string()),
                 ));
             }
-            fields.push(tidb_log::Field::new("user", tidb_log::Value::Str(user)));
+            fields.push(tidb_log::Field::new("user", tidb_log::Value::Str(self.vars.current_user.as_deref().unwrap_or_default().to_owned())));
             tidb_logutil::bg_logger().info("CRUCIAL OPERATION", &fields);
             return;
         }
@@ -1261,7 +1132,7 @@ impl Session {
             ),
             tidb_log::Field::new(
                 "user",
-                tidb_log::Value::Str(self.vars.login_user.clone().unwrap_or_default()),
+                tidb_log::Value::Str(self.vars.login_user.as_deref().unwrap_or_default().to_owned()),
             ),
             tidb_log::Field::new("schemaVersion", tidb_log::Value::I64(schema_version)),
             tidb_log::Field::new("txnStartTS", tidb_log::Value::U64(start_ts)),
@@ -1547,8 +1418,12 @@ impl tidb_executor::exec_stmt_observation::ExecStmtObservation for Session {
         self.prepared_params.as_deref()
     }
 
-    fn previous_summary_statement(&mut self) -> &mut Option<(String, String)> {
+    fn previous_summary_statement(&mut self) -> &mut Option<(String, tidb_parser::Digest)> {
         &mut self.previous_summary_statement
+    }
+
+    fn prepared_params_shared(&self) -> Option<Arc<[Datum]>> {
+        self.prepared_params.clone()
     }
 
     fn summary_user(&self) -> String {
@@ -1592,7 +1467,7 @@ impl tidb_executor::exec_stmt_observation::FinishExecuteStmt for Session {
     }
 
     fn top_ru_user(&self) -> String {
-        Session::top_ru_user(self)
+        Session::top_ru_user(self).as_deref().unwrap_or_default().to_owned()
     }
 
     fn statement_ru_session_facts(&self) -> tidb_executor::exec_stmt_observation::StatementRuSessionFacts {
@@ -1607,5 +1482,189 @@ impl tidb_executor::exec_stmt_observation::FinishExecuteStmt for Session {
             read_only_or_select: self.statement_read_only || self.statement_in_select,
             connection_id: self.connection_id(),
         }
+    }
+}
+
+
+/// One statement's observation hooks ([`Session::statement_hooks`]).
+struct SessionStatementHooks<P, T> {
+    phases: Arc<tidb_goruntime::sync::Mutex<tidb_executor::exec_stmt_observation::StatementPhases>>,
+    stats: Arc<tidb_topsql_stmtstats::StatementStats>,
+    kv_exec_counter: tidb_topsql_stmtstats::KvExecCounterHandle,
+    plan: std::sync::Weak<tidb_goruntime::sync::Mutex<tidb_stmtctx::ProcessPlanInfo>>,
+    digest: tidb_parser::Digest,
+    normalized: Arc<str>,
+    restricted_sql: bool,
+    statement_started: tidb_goruntime::time::Instant,
+    ru_details: Arc<tikv_client::RuDetails>,
+    user: Option<Arc<str>>,
+    /// Go `domain.GetDomain(sctx).GetRUVersion()` of the session's own
+    /// domain (its keyspace's).
+    ru_version: tidb_pd_client::rm_client::RuVersion,
+    process: Option<P>,
+    autocommit: bool,
+    in_trans_after_build: T,
+    /// The once-only latch of [`Self::register_top_profiling`].
+    top_profiling_registered: std::sync::atomic::AtomicBool,
+}
+
+impl<P, T> tidb_sessionctx::StatementHooks for SessionStatementHooks<P, T>
+where
+    P: Fn(&str) + Send + Sync,
+    T: Fn() -> bool + Send + Sync,
+{
+    fn phase(&self, phase: tidb_sessionctx::StatementPhase) {
+        let mut phases = self
+            .phases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match phase {
+            tidb_sessionctx::StatementPhase::PlanReady => {
+                if phases.compile_finished {
+                    return;
+                }
+                phases.compile_finished = true;
+                phases.compile_measured = true;
+                phases.compile = match phases.compile_started {
+                    Some(started) => started.elapsed(),
+                    // Retained prepared plans bypass the compile wrapper.
+                    None => self
+                        .statement_started
+                        .elapsed()
+                        .saturating_sub(phases.parse.saturating_sub(phases.parse_before_start)),
+                };
+                return;
+            }
+            tidb_sessionctx::StatementPhase::ExecutorReady => {
+                if phases.execution_started {
+                    return;
+                }
+                phases.execution_started = true;
+                // External pre-lock and EXPLAIN paths may execute before
+                // a physical plan-ready notification. Do not fabricate a
+                // compile duration from work that has already executed.
+                phases.compile_finished = true;
+                if let Some(update_state) = &self.process {
+                    update_state(crate::txn::server_status_2_str_static(
+                        (self.in_trans_after_build)(),
+                        self.autocommit,
+                    ));
+                }
+            }
+        }
+        // Go `observeStmtBeginForTopProfiling`.
+        let Some(plan) = self.plan.upgrade() else {
+            return;
+        };
+        // Read once: the plan text is copied only when Top Profiling
+        // reads it, and a fast plan reads nothing with it off.
+        let top_profiling = tidb_topsql_state::top_profiling_enabled();
+        let plan = {
+            let plan = plan.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if plan.is_fast_plan && !top_profiling {
+                return;
+            }
+            tidb_executor::exec_stmt_observation::TopProfilingPlan {
+                is_fast_plan: plan.is_fast_plan,
+                normalized_plan: if top_profiling { plan.normalized_plan.clone() } else { String::new() },
+                plan_digest: plan.plan_digest.clone(),
+            }
+        };
+        tidb_executor::exec_stmt_observation::observe_stmt_begin_for_top_profiling(
+            top_profiling,
+            &self.stats,
+            &self.kv_exec_counter,
+            &self.normalized,
+            &self.digest,
+            self.restricted_sql,
+            phases.sql_registered,
+            &plan,
+            &self.ru_details,
+            self.user.as_deref().unwrap_or_default(),
+            self.ru_version,
+        );
+    }
+
+    /// Go `RegisterSQLAndPlanInExecForTopProfiling`: the statement's
+    /// executors register its SQL and plan with Top SQL once, when Top
+    /// profiling is on as they run (so a statement that began before Top SQL
+    /// was enabled still names its text).
+    fn register_top_profiling(&self) {
+        if !tidb_topsql_state::top_profiling_enabled()
+            || self
+                .top_profiling_registered
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        tidb_topsql::register_sql(
+            &self.normalized,
+            (!self.normalized.is_empty()).then_some(&self.digest),
+            self.restricted_sql,
+        );
+        let Some(plan) = self.plan.upgrade() else {
+            return;
+        };
+        let (normalized_plan, plan_digest) = {
+            let plan = plan.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (plan.normalized_plan.clone(), plan.plan_digest.clone())
+        };
+        if !normalized_plan.is_empty() {
+            tidb_topsql::register_plan(
+                &normalized_plan,
+                Some(&tidb_parser::Digest::new(decode_hex_digest(&plan_digest))),
+            );
+        }
+    }
+}
+
+
+/// One statement's resource-group tags ([`tidb_kv::StatementTagger`]): its
+/// keyspace, SQL digest and plan digest.
+struct SessionStatementTagger {
+    /// The session's keyspace (Go `GetKeyspaceNameBytesBySettings`), which a
+    /// multi-keyspace node does not share between its tenants.
+    keyspace: Arc<tidb_keyspace::KeyspaceContext>,
+    /// Go `StatementContext.SQLDigest`: none for a statement with no
+    /// normalized text.
+    sql_digest: Option<tidb_parser::Digest>,
+    /// Go `StatementContext.GetPlanDigest`: empty until the plan is
+    /// published. Held weakly: the session owns its plan cell, and the tagger
+    /// lives in the KV context its transactions and plan contexts share.
+    plan: Option<std::sync::Weak<Mutex<tidb_stmtctx::ProcessPlanInfo>>>,
+}
+
+impl SessionStatementTagger {
+    /// The plan digest's bytes, decoded into `buf`: every tagged request
+    /// reads them, none keeps them.
+    fn plan_digest(&self, buf: &mut [u8; 64]) -> usize {
+        self.plan.as_ref().and_then(std::sync::Weak::upgrade).map_or(0, |plan| {
+            let plan = plan.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            tidb_executor::exec_stmt_observation::decode_hex_digest_into(&plan.plan_digest, buf)
+        })
+    }
+}
+
+impl tidb_kv::StatementTagger for SessionStatementTagger {
+    fn tag_builder(&self) -> tidb_kv::ResourceGroupTagBuilder {
+        let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(self.keyspace.name_bytes());
+        let mut digest = [0u8; 64];
+        let len = self.plan_digest(&mut digest);
+        tagger.set_plan_digest(&digest[..len]);
+        if let Some(sql_digest) = &self.sql_digest {
+            tagger.set_sql_digest(sql_digest.as_bytes());
+        }
+        tagger
+    }
+
+    fn pessimistic_lock_tag(&self, key: &[u8]) -> Vec<u8> {
+        let Some(sql_digest) = &self.sql_digest else {
+            return Vec::new();
+        };
+        let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(self.keyspace.name_bytes());
+        let mut digest = [0u8; 64];
+        let len = self.plan_digest(&mut digest);
+        tagger.set_plan_digest(&digest[..len]).set_sql_digest(sql_digest.as_bytes());
+        tagger.encode_tag_with_key(key)
     }
 }

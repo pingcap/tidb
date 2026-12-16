@@ -13,7 +13,6 @@ description = "TiDB infoschema: the schema image (Go pkg/infoschema) (Rust rewri
 failpoints = ["tidb-failpoint/failpoints"]
 
 [dependencies]
-chrono = { workspace = true }
 tidb-metadef = { path = "../tidb-metadef" }
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tidb-parser = { path = "../tidb-parser" }
@@ -21,7 +20,6 @@ tidb-domainutil = { path = "../tidb-domainutil" }
 tidb-metrics = { path = "../tidb-metrics" }
 tidb-placement = { path = "../tidb-placement" }
 tidb-failpoint = { path = "../tidb-failpoint" }
-tidb-vardef = { path = "../tidb-vardef" }
 tidb-dbterror = { path = "../tidb-dbterror" }
 tidb-charset = { path = "../tidb-charset" }
 tidb-kv = { path = "../tidb-kv" }
@@ -84,6 +82,7 @@ tidb-mathutil = { path = "../tidb-mathutil", features = ["intest"] }
 tidb-memory = { path = "../tidb-memory", features = ["failpoints", "intest", "jemalloc"] }
 tidb-memoryusagealarm = { path = "../tidb-memoryusagealarm", features = ["failpoints", "intest", "jemalloc", "testexport"] }
 tidb-plancodec = { path = "../tidb-plancodec", features = ["failpoints", "intest", "jemalloc"] }
+tidb-planner = { path = "../tidb-planner", features = ["test-util"] }
 tidb-planner-core-operator-physicalop = { path = "../tidb-planner-core-operator-physicalop", features = ["test-util"] }
 tidb-printer = { path = "../tidb-printer", features = ["intest"] }
 tidb-redact = { path = "../tidb-redact", features = ["intest"] }

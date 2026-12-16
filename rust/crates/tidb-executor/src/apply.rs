@@ -866,7 +866,7 @@ use tidb_exprctx::Columns;
         #[derive(Clone)]
         struct Parameters(Arc<AtomicUsize>);
         impl Columns for Parameters {
-            fn get(&self, _: &[String]) -> Option<Datum> {
+            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
             fn param_value(&self, _: usize) -> Result<Datum, tidb_exprctx::EvalError> {

@@ -27,7 +27,7 @@ pub struct ColumnDef {
     /// Optional schema/table qualifier accepted on a column definition.
     /// Go keeps these components on `ast.ColumnName` and restores each one as
     /// a separately quoted path segment.
-    pub qualifier: Vec<String>,
+    pub qualifier: crate::NamePath,
     /// The column name.
     pub name: String,
     /// The declared type.
@@ -74,12 +74,13 @@ impl ColumnDef {
     pub(crate) fn restore_into_with_name_path(
         &self,
         out: &mut String,
-        qualifier: &[String],
+        qualifier: &[crate::Name],
         context: &RestoreContext,
     ) {
         for (index, part) in qualifier
             .iter()
-            .chain(std::iter::once(&self.name))
+            .map(crate::Name::as_str)
+            .chain(std::iter::once(self.name.as_str()))
             .enumerate()
         {
             if index > 0 {
@@ -102,7 +103,8 @@ impl ColumnDef {
         for (index, part) in self
             .qualifier
             .iter()
-            .chain(std::iter::once(&self.name))
+            .map(crate::Name::as_str)
+            .chain(std::iter::once(self.name.as_str()))
             .enumerate()
         {
             if index > 0 {

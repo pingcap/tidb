@@ -528,7 +528,7 @@ mod tests {
     struct SignedSubtraction;
 
     impl Columns for SignedSubtraction {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_exprctx::Name]) -> Option<Datum> {
             None
         }
 

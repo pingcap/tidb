@@ -333,7 +333,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             ts.columns.push(GoShared::new(tidb_model::ColumnInfo::new_extra_phys_tbl_id_col_info()));
             let mut column = Column::new(column_ids.alloc(), FieldType::new(FieldTypeCode::LongLong));
             column.id = tidb_model::column::EXTRA_PHYS_TBL_ID;
-            column.orig_name = "_tidb_tid".to_owned();
+            column.orig_name = tidb_ast::Name::new_static("_tidb_tid");
             ts_schema.push(column);
         }
         ts.base.base.set_schema(Some(Schema::new(ts_schema)));

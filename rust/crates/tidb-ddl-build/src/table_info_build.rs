@@ -240,7 +240,7 @@ pub fn build_table_info_from_ast(
     enable_check_constraint: bool,
 ) -> Refusal<TableInfo> {
     let schema = match create.name.as_slice() {
-        [schema, _] => schema.clone(),
+        [schema, _] => schema.to_string(),
         _ => String::new(),
     };
     let mut tb_info = build_table_info_with_stmt(
@@ -567,7 +567,7 @@ fn build_table_info_with_column_types(
     // dependency check and the anonymous index's name both resolve against
     // the completed column list, exactly as go interleaves them.
     synthesize_expression_index_columns(
-        create.name.last().map_or("", String::as_str),
+        create.name.last().map_or("", |part| part.as_str()),
         &mut columns,
         &mut constraints,
         context,
@@ -1830,7 +1830,7 @@ fn build_vector_info_with_check(parts: &[IndexPart], table: &TableInfo) -> Refus
         return refusal("currently only L2 and Cosine distance is indexable".to_owned());
     };
     let column_name = match args.first() {
-        Some(tidb_ast::Expr::Column(path)) => path.last().cloned().unwrap_or_default(),
+        Some(tidb_ast::Expr::Column(path)) => path.last().map(ToString::to_string).unwrap_or_default(),
         Some(other) => {
             return refusal(format!("unsupported function args: {}", other.restore()))
         }
@@ -3808,7 +3808,10 @@ fn should_build_clustered_index(
         Some(PrimaryKeyStorage::Unknown(_)) => false,
         None => match mode {
             ClusteredIndexDefMode::ON => true,
-            ClusteredIndexDefMode::INT_ONLY => single_int_primary_key,
+            ClusteredIndexDefMode::INT_ONLY => {
+                !tidb_config::config_tree::config::get_global_config().alter_primary_key
+                    && single_int_primary_key
+            }
             _ => false,
         },
     }
@@ -4357,5 +4360,32 @@ mod full_text_tests {
         desc.desc = true;
         assert!(refusal(&[desc], "").contains("fulltext index does not support DESC order"));
         tidb_config_deploymode::set(previous).unwrap();
+    }
+
+    #[test]
+    fn should_build_clustered_index_respects_alter_primary_key() {
+        let previous = tidb_config::config_tree::config::get_global_config();
+        let mut enabled = (*previous).clone();
+        enabled.alter_primary_key = true;
+        tidb_config::config_tree::config::store_global_config(enabled);
+        assert!(!should_build_clustered_index(
+            ClusteredIndexDefMode::INT_ONLY,
+            None,
+            true,
+        ));
+        assert!(should_build_clustered_index(
+            ClusteredIndexDefMode::INT_ONLY,
+            Some(PrimaryKeyStorage::Clustered),
+            true,
+        ));
+        let mut disabled = (*previous).clone();
+        disabled.alter_primary_key = false;
+        tidb_config::config_tree::config::store_global_config(disabled);
+        assert!(should_build_clustered_index(
+            ClusteredIndexDefMode::INT_ONLY,
+            None,
+            true,
+        ));
+        tidb_config::config_tree::config::store_global_config((*previous).clone());
     }
 }

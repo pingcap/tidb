@@ -35,6 +35,14 @@ pub trait StatisticsSource: Send + Sync {
         let _ = table;
         self.table(physical_id)
     }
+
+    /// The `PseudoTable` a [`Self::get_physical_table_stats`] miss cached,
+    /// while it is still pseudo (Go returns that same object to every later
+    /// statement); `None` when nothing is cached.
+    fn cached_pseudo_table(&self, physical_id: i64) -> Option<Arc<tidb_stats::Table>> {
+        let _ = physical_id;
+        None
+    }
 }
 
 /// The domain's statistics as the planner reads them: Go's `Handle` answering
@@ -65,5 +73,11 @@ impl StatisticsView {
     ) -> Option<Arc<tidb_stats::Table>> {
         self.source
             .get_physical_table_stats(physical_id, schema)
+    }
+
+    /// [`StatisticsSource::cached_pseudo_table`].
+    #[must_use]
+    pub fn cached_pseudo_table(&self, physical_id: i64) -> Option<Arc<tidb_stats::Table>> {
+        self.source.cached_pseudo_table(physical_id)
     }
 }

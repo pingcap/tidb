@@ -27,8 +27,6 @@ tidb-meta = { path = "../tidb-meta" }
 tidb-domainutil = { path = "../tidb-domainutil" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-model = { path = "../tidb-model" }
-tidb-syssession = { path = "../tidb-syssession" }
-serde_json = { workspace = true }
 tikv-client.workspace = true
 
 
@@ -70,6 +68,7 @@ tidb-mathutil = { path = "../tidb-mathutil", features = ["intest"] }
 tidb-memory = { path = "../tidb-memory", features = ["failpoints", "intest", "jemalloc"] }
 tidb-memoryusagealarm = { path = "../tidb-memoryusagealarm", features = ["failpoints", "intest", "jemalloc", "testexport"] }
 tidb-plancodec = { path = "../tidb-plancodec", features = ["failpoints", "intest", "jemalloc"] }
+tidb-planner = { path = "../tidb-planner", features = ["test-util"] }
 tidb-planner-core-operator-physicalop = { path = "../tidb-planner-core-operator-physicalop", features = ["test-util"] }
 tidb-printer = { path = "../tidb-printer", features = ["intest"] }
 tidb-redact = { path = "../tidb-redact", features = ["intest"] }

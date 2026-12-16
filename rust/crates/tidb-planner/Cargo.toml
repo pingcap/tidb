@@ -8,6 +8,10 @@ repository.workspace = true
 description = "Source-backed TiDB planner primitives (Rust)."
 autotests = false
 
+[features]
+# Test hooks other crates' tests read (the preprocessor's walk counter).
+test-util = []
+
 [lints]
 workspace = true
 
@@ -38,7 +42,6 @@ tidb-planner-core-base = { path = "../tidb-planner-core-base" }
 tidb-planner-util-domainmisc = { path = "../tidb-planner-util-domainmisc" }
 tidb-planner-property = { path = "../tidb-planner-property" }
 tidb-planner-core-access = { path = "../tidb-planner-core-access" }
-tidb-planner-core-constraint = { path = "../tidb-planner-core-constraint" }
 tidb-planner-core-cost = { path = "../tidb-planner-core-cost" }
 tidb-exeerrors = { path = "../tidb-exeerrors" }
 tidb-expression-aggregation = { path = "../tidb-expression-aggregation" }
@@ -142,6 +145,7 @@ tidb-mathutil = { path = "../tidb-mathutil", features = ["intest"] }
 tidb-memory = { path = "../tidb-memory", features = ["failpoints", "intest", "jemalloc"] }
 tidb-memoryusagealarm = { path = "../tidb-memoryusagealarm", features = ["failpoints", "intest", "jemalloc", "testexport"] }
 tidb-plancodec = { path = "../tidb-plancodec", features = ["failpoints", "intest", "jemalloc"] }
+tidb-planner = { path = ".", features = ["test-util"] }
 tidb-planner-core-operator-physicalop = { path = "../tidb-planner-core-operator-physicalop", features = ["test-util"] }
 tidb-printer = { path = "../tidb-printer", features = ["intest"] }
 tidb-redact = { path = "../tidb-redact", features = ["intest"] }

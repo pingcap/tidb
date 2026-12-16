@@ -37,9 +37,8 @@ use tidb_ast::{QueryStmt, Stmt, Visitable, Visitor};
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
-use tidb_expr::column_resolver::{rewrite_expr_resolved, ColumnResolver};
+use tidb_expr::column_resolver::ColumnResolver;
 
-use tidb_expr::schema::Schema;
 use tidb_planner::plan_builder::field_name::default_field_display_name;
 
 pub mod access;
@@ -55,6 +54,7 @@ mod catalog_statistics_tests;
 mod table_resolver;
 pub(crate) use table_resolver::TableResolver;
 mod dml;
+#[cfg(any(test, feature = "test-util"))]
 pub use dml::update_table_meta_builds;
 pub(crate) use tidb_planner::from_scope as from;
 mod multi_dml;
@@ -83,7 +83,6 @@ pub use record_set::RecordSet;
 pub(crate) mod physical_builder;
 pub use tidb_planner::plan_cache;
 pub(crate) mod planner_bridge;
-pub(crate) use tidb_planner::point_get_key;
 pub(crate) mod set_opr;
 #[cfg(test)]
 mod tests;
@@ -755,7 +754,6 @@ pub type PlannedResultColumns = (Vec<(String, FieldType)>, Vec<tidb_datatype::Fi
 
 
 
-pub(crate) use tidb_planner::from_scope::FromTable;
 
 /// [`visit_executor_rows`] for a write executor's source.
 ///
@@ -837,7 +835,7 @@ fn visit_executor_rows_writing<C: ?Sized>(
     memory: &crate::StatementMemory,
     dml: &physical_builder::DmlExec,
     state: &mut C,
-    mut visit: impl FnMut(&mut C, Vec<Datum>) -> Result<(), DriverError>,
+    mut visit: impl FnMut(&mut C, Vec<Datum>, tidb_chunk::row::Row<'_>) -> Result<(), DriverError>,
 ) -> Result<(), DriverError> {
     let result = (|| {
         dml.open(|| exec.open())?;
@@ -855,7 +853,10 @@ fn visit_executor_rows_writing<C: ?Sized>(
                 mem_usage_of_chk = req.memory_usage();
                 dml.mem_tracker.consume_checked(mem_usage_of_chk)?;
                 for r in 0..req.num_rows() {
-                    visit(state, req.get_row(r).get_datum_row(types))?;
+                    // The row as datums and as the child's chunk row, which
+                    // Go's write executors evaluate their expressions over.
+                    let row = req.get_row(r);
+                    visit(state, row.get_datum_row(types), row)?;
                 }
                 // Go `UpdateExec.exec` / `DeleteExec.deleteSingleTableByChunk`'s
                 // `txn.MayFlush()` after the rows it wrote.

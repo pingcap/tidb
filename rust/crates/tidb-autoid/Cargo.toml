@@ -16,7 +16,6 @@ tidb-tablecodec = { path = "../tidb-tablecodec" }
 tidb-variable = { path = "../tidb-variable" }
 tidb-errno = { path = "../tidb-errno" }
 tidb-terror = { path = "../tidb-terror" }
-tidb-store-driver-error = { path = "../tidb-store-driver-error" }
 tidb-sqlkiller = { path = "../tidb-sqlkiller" }
 tidb-tracing = { path = "../tidb-tracing" }
 tidb-meta = { path = "../tidb-meta" }

@@ -359,7 +359,7 @@ pub fn analyze_result_metadata(
 pub fn analyze_request_source() -> RequestSource {
     RequestSource {
         internal: true,
-        source_type: INTERNAL_TXN_STATS_SOURCE.to_owned(),
+        source_type: std::borrow::Cow::Borrowed(INTERNAL_TXN_STATS_SOURCE),
         explicit_source_type: String::new(),
     }
 }

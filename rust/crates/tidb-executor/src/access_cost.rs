@@ -20,8 +20,6 @@
 //! The table statistics type itself is `tidb_planner::table_statistics`.
 
 
-use crate::StatsStmtCtx as _;
-use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
 use tidb_stats::Table;
 
 pub use tidb_planner::stats::stats_table::{get_stats_table, load_table_stats, realtime_row_count, table_statistics};

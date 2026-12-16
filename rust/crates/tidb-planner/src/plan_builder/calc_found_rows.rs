@@ -84,10 +84,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         self.current_block_expand = None;
         let count = self.build_query_stmt(&QueryStmt::Select(Box::new(count_select)), false)?;
         let count_agg = Expr::Aggregate {
-            name: "COUNT".to_owned(),
+            name: "COUNT".into(),
             written: None,
             distinct: false,
-            args: vec![Expr::Int("1".to_owned())],
+            args: vec![Expr::Int("1".into())],
         };
         let (count, _) = self.build_aggregation(count, &[count_agg], Vec::new(), &BTreeMap::new())?;
         // buildAggregation also exposes FIRST_ROW expressions for its input

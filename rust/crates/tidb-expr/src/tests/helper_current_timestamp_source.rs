@@ -43,7 +43,7 @@ struct TimestampSysVar {
 }
 
 impl Columns for TimestampSysVar {
-    fn get(&self, _: &[String]) -> Option<Datum> {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
 
@@ -58,7 +58,7 @@ struct Zone {
 }
 
 impl Columns for Zone {
-    fn get(&self, path: &[String]) -> Option<Datum> {
+    fn get(&self, path: &[tidb_ast::Name]) -> Option<Datum> {
         self.inner.get(path)
     }
     fn now(&self) -> Option<(i64, u32, i32)> {
@@ -70,7 +70,7 @@ impl Columns for Zone {
 }
 
 impl ColumnResolver for Zone {
-    fn resolve(&self, path: &[String]) -> Option<(usize, FieldType, i64)> {
+    fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
         let _ = path;
         None
     }
@@ -134,7 +134,7 @@ fn test_timestamp_sysvar_renders_fixed_now_literal_rows() {
         offset_secs: i32,
     }
     impl Columns for Sys {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
         fn now(&self) -> Option<(i64, u32, i32)> {
@@ -143,7 +143,7 @@ fn test_timestamp_sysvar_renders_fixed_now_literal_rows() {
     }
     struct ZeroZone;
     impl ColumnResolver for ZeroZone {
-        fn resolve(&self, path: &[String]) -> Option<(usize, FieldType, i64)> {
+        fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
             let _ = path;
             None
         }
@@ -191,7 +191,7 @@ fn test_get_time_value_build_context_helper() {
         inner: TimestampSysVar { offset_secs: 0 },
     };
     let func = |name: &str| tidb_ast::Expr::Func {
-        name: name.to_owned(),
+        name: name.into(),
         args: vec![],
         origin_position: 0,
     };
@@ -213,7 +213,7 @@ fn test_get_time_value_build_context_helper() {
             Some("2012-12-12 00:00:00"),
         ),
         (
-            tidb_ast::Expr::Int("0".to_owned()),
+            tidb_ast::Expr::Int("0".into()),
             Some("0000-00-00 00:00:00"),
         ),
         (tidb_ast::Expr::Null, None),
@@ -221,7 +221,7 @@ fn test_get_time_value_build_context_helper() {
         (
             tidb_ast::Expr::Unary(
                 tidb_ast::UnaryOp::Minus,
-                Box::new(tidb_ast::Expr::Int("0".to_owned())),
+                Box::new(tidb_ast::Expr::Int("0".into())),
             ),
             Some("0000-00-00 00:00:00"),
         ),
@@ -239,7 +239,7 @@ fn test_get_time_value_build_context_helper() {
     let invalid_rows = [
         tidb_ast::Expr::RawString("2012-13-12 00:00:00".to_owned()),
         tidb_ast::Expr::String("2012-13-12 00:00:00".to_owned()),
-        tidb_ast::Expr::Int("1".to_owned()),
+        tidb_ast::Expr::Int("1".into()),
         func("xxx"),
     ];
     for expr in invalid_rows {
@@ -256,11 +256,11 @@ fn test_is_current_timestamp_expr_predicate() {
     use tidb_datatype::{FieldType, FieldTypeCode};
 
     let current_timestamp = |args: Vec<tidb_ast::Expr>| tidb_ast::Expr::Func {
-        name: "CURRENT_TIMESTAMP".to_owned(),
+        name: "CURRENT_TIMESTAMP".into(),
         args,
         origin_position: 0,
     };
-    let int = |value: &str| tidb_ast::Expr::Int(value.to_owned());
+    let int = |value: &str| tidb_ast::Expr::Int(value.into());
 
     // helper_test.go:136-139: non-function values fail, while a bare
     // CURRENT_TIMESTAMP is valid without a destination FSP.

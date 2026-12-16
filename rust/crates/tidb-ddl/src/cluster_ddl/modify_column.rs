@@ -39,11 +39,6 @@ use super::*;
 /// Go `mysql.TypeNull`, the `ModifyColumnType` older versions submitted.
 const MYSQL_TYPE_NULL: u8 = 6;
 
-/// Go `mysql.ModeStrictTransTables` and `ModeStrictAllTables`
-/// (`SQLMode.HasStrictMode`).
-const STRICT_TRANS_TABLES: i64 = 1 << 21;
-const STRICT_ALL_TABLES: i64 = 1 << 22;
-
 /// Go `executor.ModifyColumn`: its typed column arguments and reorganization job.
 #[allow(unused_variables, clippy::too_many_arguments)]
 pub(crate) fn modify_column_with_info<S: MetaSnapshot>(
@@ -3447,7 +3442,7 @@ fn do_modify_column_type_with_data(
                 &target.old.read(),
                 &target_col,
             )?;
-            let mut write = update_version_and_table_info(txn, active, database_id, &target.info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, database_id, &target.info, true, start_ts)?;
             // Go `asyncNotifyEvent(NewModifyColumnEvent(...))`.
             if !tidb_metadef::is_mem_or_sys_db(&active.job.schema_name.to_string().go_to_lower()) {
                 let analyzed = analyze_state(&active.job) == tidb_model::reorg::analyze_state::DONE;

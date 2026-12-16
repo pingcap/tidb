@@ -15,6 +15,7 @@
 //! Go `HandParser.parseAlterDrop`'s foreign-key branch.
 
 use tidb_ast::{AlterTableAction, DropForeignKey};
+use tidb_lexer::kw;
 
 use crate::{PResult, Parser};
 
@@ -26,11 +27,11 @@ use crate::{PResult, Parser};
 /// parser expects `KEY` followed directly by an identifier-like name; in
 /// particular, it does not parse `IF EXISTS` here despite the wider AST field.
 pub(crate) fn parse(parser: &mut Parser) -> PResult<Option<AlterTableAction>> {
-    if !parser.is_kw("FOREIGN") {
+    if !parser.is_kw(kw::FOREIGN) {
         return Ok(None);
     }
     parser.bump();
-    parser.expect_kw("KEY")?;
+    parser.expect_kw(kw::KEY)?;
     Ok(Some(AlterTableAction::DropForeignKey(DropForeignKey {
         name: parser.parse_ident_like_name()?,
     })))

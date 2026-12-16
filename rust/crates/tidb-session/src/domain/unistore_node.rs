@@ -36,7 +36,7 @@ use tidb_unistore_tikv::mvcc_store::MvccStore;
 #[cfg(test)]
 use tidb_unistore_tikv::tso::InProcessPd;
 
-use tidb_ddl::embedded_store::{in_process_stack, InProcessStack, IN_PROCESS_TIMEOUT};
+use tidb_ddl::embedded_store::{InProcessStack, IN_PROCESS_TIMEOUT};
 #[cfg(test)]
 use tidb_ddl::embedded_store::{
     embedded_tikv_store, in_process_write_stack, InProcessOpener,

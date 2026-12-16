@@ -74,13 +74,19 @@ pub struct WindowDef {
 #[derive(Debug, Clone, PartialEq)]
 pub enum WindowOver {
     /// `OVER name` — a bare window name, no parentheses.
-    Name(String),
+    Name(crate::Name),
     /// `OVER (...)` — parenthesized: fully inline when `base` is `None`,
     /// otherwise naming (and optionally extending) an earlier window.
-    Def(WindowDef),
+    Def(Box<WindowDef>),
 }
 
 impl WindowOver {
+    /// `OVER (...)` over `def`.
+    #[must_use]
+    pub fn def(def: WindowDef) -> Self {
+        Self::Def(Box::new(def))
+    }
+
     /// Restores the `OVER` payload: a bare window name, or a parenthesized
     /// definition body, matching Go's public `ast.WindowSpec.Restore`.
     pub fn restore(&self) -> String {
@@ -333,7 +339,7 @@ impl crate::Visitable for WindowOver {
                 let _ = field_0;
             }
             Self::Def(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
+                if !crate::Visitable::accept(&mut **field_0, visitor) {
                     return false;
                 }
                 let _ = field_0;

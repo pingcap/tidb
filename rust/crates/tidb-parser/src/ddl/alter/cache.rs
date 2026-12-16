@@ -15,6 +15,7 @@
 //! Go-shaped table-level `ALTER TABLE CACHE` and `NOCACHE` grammar.
 
 use tidb_ast::{AlterTableAction, AlterTableCacheMode};
+use tidb_lexer::kw;
 
 use crate::{PResult, Parser};
 
@@ -22,9 +23,9 @@ use crate::{PResult, Parser};
 /// cache/nocache alter-table branch. Sequence `CACHE` and SELECT `SQL_CACHE`
 /// have separate grammar owners and intentionally do not enter here.
 pub(crate) fn parse(parser: &mut Parser) -> PResult<Option<AlterTableAction>> {
-    let mode = if parser.is_kw("CACHE") {
+    let mode = if parser.is_kw(kw::CACHE) {
         AlterTableCacheMode::Cache
-    } else if parser.is_kw("NOCACHE") {
+    } else if parser.is_kw(kw::NOCACHE) {
         AlterTableCacheMode::NoCache
     } else {
         return Ok(None);

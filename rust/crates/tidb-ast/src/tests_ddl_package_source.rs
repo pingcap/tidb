@@ -28,7 +28,7 @@ use crate::{CreateViewStmt, RenameTableStmt, UserSpec};
 /// Go's `checkExpr` sentinel: the visitor counts only visits reaching this
 /// distinctive column expression.
 fn check_expr() -> Expr {
-    Expr::Column(vec!["__check".to_string()])
+    Expr::Column(crate::name_path(["__check"]))
 }
 
 /// Counts visits reaching the [`check_expr`] marker; everything else passes
@@ -97,7 +97,7 @@ fn key_constraint() -> IndexConstraintDefinition {
 
 fn reference_def() -> ReferenceDef {
     ReferenceDef {
-        table: Some(vec!["parent".to_string()]),
+        table: Some(crate::name_path(["parent"])),
         parts: Some(vec![named_part("id"), named_part("hello")]),
         match_type: MatchType::default(),
         on_delete: None,
@@ -107,7 +107,7 @@ fn reference_def() -> ReferenceDef {
 
 fn plain_column(name: &str) -> ColumnDef {
     ColumnDef {
-        qualifier: Vec::new(),
+        qualifier: crate::NamePath::new(),
         name: name.to_string(),
         ty: crate::ColumnType {
             name: String::new(),
@@ -170,7 +170,7 @@ fn bare_create_table(
         temporary: CreateTableTemporary::None,
         on_commit_delete: false,
         if_not_exists: false,
-        name: vec!["t".to_string()],
+        name: crate::name_path(["t"]),
         like_table: None,
         columns,
         table_constraints: constraints,
@@ -224,7 +224,7 @@ fn ddl_visitor_cover() {
                 is_hypo: false,
                 if_exists: false,
                 name: String::new(),
-                table: vec![String::new()],
+                table: crate::name_path([String::new()]),
                 algorithm: None,
                 lock: None::<DropIndexLock>,
             }))),
@@ -235,7 +235,7 @@ fn ddl_visitor_cover() {
             stmt_ddl(DdlStmt::DropTable(Box::new(DropTableStmt {
                 temporary: DropTemporary::None,
                 if_exists: false,
-                names: vec![Vec::new(), Vec::new()],
+                names: vec![crate::NamePath::new(), crate::NamePath::new()],
             }))),
             0,
         ),
@@ -252,7 +252,7 @@ fn ddl_visitor_cover() {
         // grouped columns, single column with position, attributes spec.
         (
             stmt_ddl(DdlStmt::AlterTable(Box::new(AlterTableStmt {
-                name: vec!["t".to_string()],
+                name: crate::name_path(["t"]),
                 actions: vec![
                     AlterTableAction::AddIndexConstraint(key_constraint()),
                     AlterTableAction::AddForeignKey(ForeignKeyConstraintDefinition {
@@ -282,7 +282,7 @@ fn ddl_visitor_cover() {
                 kind: IndexKind::Ordinary,
                 if_not_exists: false,
                 name: "idx".to_string(),
-                table: vec!["t".to_string()],
+                table: crate::name_path(["t"]),
                 parts: Vec::new(),
                 options: Default::default(),
                 online: Default::default(),
@@ -293,7 +293,7 @@ fn ddl_visitor_cover() {
         (
             stmt_ddl(DdlStmt::CreateTable(Box::new({
                 let mut create = bare_create_table(Vec::new(), Vec::new());
-                create.like_table = Some(vec!["src".to_string()]);
+                create.like_table = Some(crate::name_path(["src"]));
                 create
             }))),
             0,
@@ -305,7 +305,7 @@ fn ddl_visitor_cover() {
                 algorithm: Default::default(),
                 definer: empty_user_spec(),
                 security: ViewSecurity::DEFINER,
-                name: vec!["v".to_string()],
+                name: crate::name_path(["v"]),
                 columns: Vec::new(),
                 query: NodeBox::new(crate::QueryStmt::Select(Box::new(empty_select()))),
                 check_option: ViewCheckOption::default(),
@@ -315,7 +315,7 @@ fn ddl_visitor_cover() {
         // {&AlterTableSpec{}} — a payload-free specification.
         (
             stmt_ddl(DdlStmt::AlterTable(Box::new(AlterTableStmt {
-                name: vec!["t".to_string()],
+                name: crate::name_path(["t"]),
                 actions: vec![AlterTableAction::Force],
             }))),
             0,
@@ -324,7 +324,7 @@ fn ddl_visitor_cover() {
         (
             stmt_ddl(DdlStmt::CreateTable(Box::new(bare_create_table(
                 vec![ColumnDef {
-                    qualifier: Vec::new(),
+                    qualifier: crate::NamePath::new(),
                     name: "col".to_string(),
                     ty: plain_column("").ty,
                     options: vec![ColumnOption::Default(ce.clone())],
@@ -359,7 +359,7 @@ fn ddl_visitor_cover() {
         // {&AlterTableSpec{NewConstraints: [constraint, constraint]}}
         (
             stmt_ddl(DdlStmt::AlterTable(Box::new(AlterTableStmt {
-                name: Vec::new(),
+                name: crate::NamePath::new(),
                 actions: vec![
                     AlterTableAction::AddIndexConstraint(key_constraint()),
                     AlterTableAction::AddIndexConstraint(key_constraint()),
@@ -370,7 +370,7 @@ fn ddl_visitor_cover() {
         // {&AlterTableSpec{NewConstraints:[c], NewColumns:[def]}}
         (
             stmt_ddl(DdlStmt::AlterTable(Box::new(AlterTableStmt {
-                name: Vec::new(),
+                name: crate::NamePath::new(),
                 actions: vec![
                     AlterTableAction::AddIndexConstraint(key_constraint()),
                     AlterTableAction::AddColumns {
