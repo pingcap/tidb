@@ -25,7 +25,7 @@ SQL → DDL module:
 
 Job execution (owner worker):
 
-- Worker dispatch: `pkg/ddl/job_worker.go` (`case model.ActionAddTablePartition`, `...Drop...`, `...Truncate...`, `...Reorganize...`, `...Exchange...`)
+- Worker dispatch: `pkg/ddl/action_spec.go` (`model.ActionAddTablePartition`, `...Drop...`, `...Truncate...`, `...Reorganize...`, `...Exchange...`, invoked by `pkg/ddl/job_worker.go:runOneJobStep`)
 - Handlers live in: `pkg/ddl/partition.go`
 
 Schema diff helpers (used by schema sync/apply diff):

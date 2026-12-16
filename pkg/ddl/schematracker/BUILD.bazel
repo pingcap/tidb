@@ -10,7 +10,6 @@ go_library(
     importpath = "github.com/pingcap/tidb/pkg/ddl/schematracker",
     visibility = ["//visibility:public"],
     deps = [
-        "//pkg/config/kerneltype",
         "//pkg/ddl",
         "//pkg/ddl/schemaver",
         "//pkg/ddl/serverstate",
@@ -52,9 +51,8 @@ go_test(
     ],
     embed = [":schematracker"],
     flaky = True,
-    shard_count = 26,
+    shard_count = 27,
     deps = [
-        "//pkg/config/kerneltype",
         "//pkg/ddl",
         "//pkg/executor",
         "//pkg/infoschema",
@@ -65,6 +63,7 @@ go_test(
         "//pkg/parser/mysql",
         "//pkg/planner/core/resolve",
         "//pkg/sessionctx",
+        "//pkg/sessionctx/vardef",
         "//pkg/testkit",
         "//pkg/util/chunk",
         "//pkg/util/dbterror",

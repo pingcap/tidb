@@ -207,8 +207,17 @@ func TestFullTextIndexBuiltInTiKVRefusals(t *testing.T) {
 		{"create fulltext index idx on t (b)", "FULLTEXT index requires a non-binary string column"},
 		{"create fulltext index idx on t (body) with parser unknown", "Unsupported parser 'unknown'"},
 		{"create fulltext index idx on t (body) with parser multilingual", "has no analyzer in TiDB"},
-		{"create fulltext index idx on t (body(10))", "FULLTEXT index does not support prefix length"},
-		{"create fulltext index idx on t (body desc)", "FULLTEXT index does not support DESC order"},
+		// The grammar of a FULLTEXT column list takes column names only.
+		{"create fulltext index idx on t (body(10))", "You have an error in your SQL syntax"},
+		{"create fulltext index idx on t (body desc)", "You have an error in your SQL syntax"},
+		// The parser is named once, with WITH PARSER, and takes its settings
+		// from the innodb_ft_* and ngram_token_size variables.
+		{"create fulltext index idx on t (body with (ngram))", "FULLTEXT index does not support a parser on a column"},
+		{"create table bad (body text, fulltext index idx (body with (standard)))", "FULLTEXT index does not support a parser on a column"},
+		{"alter table t add fulltext index idx (body with (ngram))", "FULLTEXT index does not support a parser on a column"},
+		{"create fulltext index idx on t (body) with parser ngram (min_gram = 2, max_gram = 2)", "FULLTEXT index does not support parameters on parser NGRAM"},
+		{"create fulltext index idx on t (body) with parser exact", "has no analyzer in TiDB"},
+		{"create fulltext index idx on t (body) with parser path_hierarchy", "has no analyzer in TiDB"},
 		// Only the last column is tokenized; the ones before it are key
 		// columns under the ordinary rules.
 		// As in MySQL, the column list names the tokenized columns, and
@@ -222,8 +231,8 @@ func TestFullTextIndexBuiltInTiKVRefusals(t *testing.T) {
 		{"create fulltext index idx on t (body) key_columns (n, n)", "Duplicate column name 'n'"},
 		{"create fulltext index idx on t (body) key_columns (nosuch)", "nosuch"},
 		{"create fulltext index idx on t (body) key_columns ((n))", "You have an error in your SQL syntax"},
-		{"create fulltext index idx on t ((lower(title)))", "FULLTEXT index does not support an expression key part"},
-		{"create table bad (j json, body text, fulltext index idx ((cast(j as signed array))))", "FULLTEXT index does not support an expression key part"},
+		{"create fulltext index idx on t ((lower(title)))", "You have an error in your SQL syntax"},
+		{"create table bad (j json, body text, fulltext index idx ((cast(j as signed array))))", "You have an error in your SQL syntax"},
 		{"create index idx on t (n) key_columns (title)", "KEY_COLUMNS can only be used on a FULLTEXT index stored in TiKV"},
 		{"alter table t add unique index idx (n) key_columns (title)", "KEY_COLUMNS can only be used on a FULLTEXT index stored in TiKV"},
 		{"create table bad (n int, body text, index idx (n) key_columns (body))", "KEY_COLUMNS can only be used on a FULLTEXT index stored in TiKV"},
@@ -245,6 +254,9 @@ func TestFullTextIndexBuiltInTiKVRefusals(t *testing.T) {
 	// MATCH compiles its search string the same way whichever index serves
 	// it; a second index with another parser or other settings is refused.
 	tk.MustExec("create fulltext index idx_body on t (body)")
+	// FTS_MATCH_WORD searches the columnar index only; the index built in
+	// TiKV answers MATCH ... AGAINST.
+	tk.MustContainErrMsg("explain select * from t where fts_match_word('hello', body)", "full text search can only be used with a matching current TiFlash full-text index path")
 	tk.MustContainErrMsg("create fulltext index idx_tenant_body on t (body) key_columns (n) with parser ngram", "FULLTEXT index over body must use the parser and analyzer settings of the existing FULLTEXT index idx_body")
 	tk.MustExec("set global innodb_ft_min_token_size = 4")
 	tk.MustContainErrMsg("create fulltext index idx_tenant_body on t (body) key_columns (n)", "must use the parser and analyzer settings of the existing FULLTEXT index idx_body")
