@@ -77,6 +77,18 @@ func newDMLChildChunk(dmlExec exec.Executor, fields []*types.FieldType, maxInitC
 	return dmlExec.NewChunkWithCapacity(fields, initCap, maxChunkSize)
 }
 
+func reuseOrRenewDMLChildChunk(chk *chunk.Chunk, dmlMaxChunkSize, childMaxChunkSize int, canReuse bool) *chunk.Chunk {
+	maxChunkSize := dmlMaxChunkSize
+	if childMaxChunkSize > 0 && childMaxChunkSize < maxChunkSize {
+		maxChunkSize = childMaxChunkSize
+	}
+	if canReuse && (chk.NumRows() < chk.Capacity() || chk.Capacity() >= maxChunkSize) {
+		chk.Reset()
+		return chk
+	}
+	return chunk.Renew(chk, maxChunkSize)
+}
+
 func estimateDMLChildChunkInitCap(fields []*types.FieldType, maxChunkSize, maxInitCap int) int {
 	if maxChunkSize <= 0 || maxInitCap <= 0 {
 		return chunk.ZeroCapacity
