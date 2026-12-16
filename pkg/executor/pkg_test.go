@@ -123,24 +123,27 @@ func TestMVScanParallelChunkMemory(t *testing.T) {
 			sc: se.GetSessionVars().StmtCtx, idx: idx,
 			idxVals: types.MakeDatums(int64(1)), out: newMVBucketResult(1),
 		},
-		memTracker: tracker, rowSeenKeys: make(map[string]struct{}),
+		rowSeenKeys: newMVRowKeySet(tracker),
 	}
 	// A small row should stay below the reporting threshold even with a one-byte quota.
 	tracker.SetActionOnExceed(&memory.PanicOnExceed{Killer: &se.GetSessionVars().SQLKiller})
 	require.NoError(t, worker.processRowKeys(kv.IntHandle(1), 0))
 	require.Zero(t, tracker.BytesConsumed())
-	require.Empty(t, worker.rowSeenKeys)
+	require.Zero(t, worker.rowSeenKeys.charged)
+	require.Zero(t, worker.rowSeenKeys.pending)
+	require.Empty(t, worker.rowSeenKeys.keys)
 
 	tracker.ResetMaxConsumed()
 	worker.idxVals = types.MakeDatums(make([]byte, mvRowSeenKeysMemBatch))
 	require.Panics(t, func() {
-		defer worker.resetRowSeenKeys() // Match processChunk's cleanup on panic.
+		defer worker.rowSeenKeys.reset() // Match processChunk's cleanup on panic.
 		_ = worker.processRowKeys(kv.IntHandle(1), 0)
 	})
 	require.GreaterOrEqual(t, tracker.MaxConsumed(), int64(mvRowSeenKeysMemBatch))
-	require.Zero(t, worker.trackedSeenBytes)
 	require.Zero(t, tracker.BytesConsumed())
-	require.Empty(t, worker.rowSeenKeys)
+	require.Zero(t, worker.rowSeenKeys.charged)
+	require.Zero(t, worker.rowSeenKeys.pending)
+	require.Empty(t, worker.rowSeenKeys.keys)
 }
 
 // CancelAndWaitImportJobForTest exposes cancelAndWaitImportJob to external package tests.
