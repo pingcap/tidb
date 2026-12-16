@@ -6047,6 +6047,19 @@ func (b *PlanBuilder) buildApplyWithJoinType(outerPlan, innerPlan base.LogicalPl
 	for i := outerPlan.Schema().Len(); i < ap.Schema().Len(); i++ {
 		ap.OutputNames()[i] = types.EmptyName
 	}
+	// Keep redundant columns of a USING/NATURAL join in the outer plan resolvable by
+	// name above the apply, as buildSemiJoin does for semi joins.
+	if fullSchema, fullNames := findJoinFullSchema(outerPlan); fullSchema != nil {
+		ap.FullSchema = expression.MergeSchema(fullSchema, innerPlan.Schema())
+		if tp == base.LeftOuterJoin {
+			util.ResetNotNullFlag(ap.FullSchema, fullSchema.Len(), ap.FullSchema.Len())
+		}
+		ap.FullNames = make(types.NameSlice, 0, ap.FullSchema.Len())
+		ap.FullNames = append(ap.FullNames, fullNames...)
+		for range innerPlan.Schema().Columns {
+			ap.FullNames = append(ap.FullNames, types.EmptyName)
+		}
+	}
 	ap.LogicalJoin.SetPreferredJoinTypeAndOrder(b.TableHints())
 	return ap
 }
@@ -6123,6 +6136,18 @@ func (b *PlanBuilder) buildSemiJoin(outerPlan, innerPlan base.LogicalPlan, onCon
 			joinPlan.JoinType = base.AntiSemiJoin
 		} else {
 			joinPlan.JoinType = base.SemiJoin
+		}
+	}
+	// A semi join outputs the outer rows unchanged, so redundant columns of a
+	// USING/NATURAL join below it must stay resolvable by name above it, for example
+	// by a later subquery predicate, the select list or GROUP BY.
+	if fullSchema, fullNames := findJoinFullSchema(outerPlan); fullSchema != nil {
+		joinPlan.FullSchema = fullSchema.Clone()
+		joinPlan.FullNames = make(types.NameSlice, len(fullNames), len(fullNames)+1)
+		copy(joinPlan.FullNames, fullNames)
+		if asScalar {
+			joinPlan.FullSchema.Append(joinPlan.Schema().Columns[joinPlan.Schema().Len()-1])
+			joinPlan.FullNames = append(joinPlan.FullNames, types.EmptyName)
 		}
 	}
 	if b.ctx.GetSessionVars().EnableAlternativeLogicalPlans &&
