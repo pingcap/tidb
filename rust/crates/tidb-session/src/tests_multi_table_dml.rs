@@ -1221,6 +1221,16 @@ fn multi_statement_admission_follows_capability_then_sysvar() {
         .unwrap();
     assert_eq!(split, vec!["SELECT 1;".to_owned(), "SELECT 2".to_owned()]);
 
+    // Executable comments (`/*!...*/`, `/*T!...*/`) emit live statements, so
+    // a dumpling/mysqldump schema batch starting with one must be split into
+    // two statements rather than misclassified as a sole statement.
+    let split = session
+        .split_statements("/*!40101 SET NAMES binary*/; CREATE TABLE t (a INT);", true)
+        .unwrap();
+    assert_eq!(split.len(), 2);
+    assert!(split[0].contains("SET NAMES binary"), "{split:?}");
+    assert!(split[1].contains("CREATE TABLE t"), "{split:?}");
+
     // Without it, the sysvar's default (OFF) refuses with Go's 8130.
     let error = session
         .split_statements("SELECT 1; SELECT 2", false)
