@@ -583,7 +583,7 @@ func (r *affinityReconciler) repairMissingGroups(
 		}
 		end := min(i+affinityReconcileBatchSize, len(ids))
 		chunkIDs := ids[i:end]
-		err := r.createAffinityGroupBatch(ctx, chunkIDs, missing)
+		err := createAffinityGroupBatch(ctx, chunkIDs, missing)
 		if err == nil {
 			continue
 		}
@@ -626,7 +626,7 @@ func (r *affinityReconciler) repairMissingGroups(
 	return stderrors.Join(errs...)
 }
 
-func (r *affinityReconciler) createAffinityGroupBatch(
+func createAffinityGroupBatch(
 	ctx context.Context,
 	chunkIDs []string,
 	missing map[string][]pdhttp.AffinityGroupKeyRange,
@@ -682,7 +682,7 @@ func (r *affinityReconciler) bisectRepairChunk(
 		sub := queue[0]
 		queue = queue[1:]
 		calls++
-		err := r.createAffinityGroupBatch(ctx, sub, missing)
+		err := createAffinityGroupBatch(ctx, sub, missing)
 		if err == nil {
 			continue
 		}
