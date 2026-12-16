@@ -517,7 +517,7 @@ fn geometry_type_name(token: &tidb_lexer::BorrowedToken<'_>) -> Option<&'static 
     if !matches!(token.kind, TokenKind::Ident | TokenKind::Keyword) {
         return None;
     }
-    match token.text.to_ascii_uppercase().as_str() {
+    match crate::ascii_upper(&token.text).as_str() {
         "LINESTRING" => Some("LINESTRING"),
         "POLYGON" => Some("POLYGON"),
         "MULTIPOINT" => Some("MULTIPOINT"),

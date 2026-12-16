@@ -51,7 +51,19 @@ impl Digest {
     /// Creates a digest from caller-supplied bytes.
     pub fn new(bytes: impl Into<Vec<u8>>) -> Self {
         let bytes = bytes.into();
-        let hex = tidb_goruntime::go_hex::encode_to_string(&bytes).into();
+        // A digest's hex text (SHA-256: 64 digits) is formatted on the stack
+        // and copied once into its shared allocation.
+        let hex: std::sync::Arc<str> = if bytes.len() <= 32 {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut text = [0u8; 64];
+            for (pair, byte) in text.chunks_exact_mut(2).zip(&bytes) {
+                pair[0] = HEX[usize::from(byte >> 4)];
+                pair[1] = HEX[usize::from(byte & 0x0f)];
+            }
+            std::str::from_utf8(&text[..bytes.len() * 2]).expect("hex digits are ASCII").into()
+        } else {
+            tidb_goruntime::go_hex::encode_to_string(&bytes).into()
+        };
         Self(std::sync::Arc::new(DigestText { bytes, hex }))
     }
 
@@ -285,10 +297,14 @@ impl<'a> Normalizer<'a> {
             Kind::NullLiteral => Cow::Borrowed(raw),
             _ => token.text,
         };
-        NormalToken {
-            kind,
-            literal: lowercase(literal),
-        }
+        // A keyword's lowercase spelling is the lexer's shared one; only
+        // other text is lowercased (and copied) when it has capitals.
+        let literal = match (kind, &literal) {
+            (Kind::Keyword, Cow::Borrowed(text)) => tidb_lexer::keyword_lowercase(text)
+                .map_or_else(|| lowercase(literal), Cow::Borrowed),
+            _ => lowercase(literal),
+        };
+        NormalToken { kind, literal }
     }
 
     fn reduce_optimizer_hint(&mut self, token: &mut NormalToken<'a>) -> bool {

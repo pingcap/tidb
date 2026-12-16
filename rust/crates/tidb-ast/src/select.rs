@@ -713,9 +713,16 @@ pub enum SelectField {
 #[derive(Debug, Clone, Default)]
 pub struct SelectFieldList {
     fields: Vec<SelectField>,
-    text: Vec<NodeText>,
-    written_literal: Vec<bool>,
-    projection_offsets: Vec<Option<usize>>,
+    /// Each field's parser-only source context, one entry per field.
+    sources: Vec<FieldSource>,
+}
+
+/// The source context Go keeps on a `SelectField` node.
+#[derive(Debug, Clone, Default)]
+struct FieldSource {
+    text: NodeText,
+    written_literal: bool,
+    projection_offset: Option<usize>,
 }
 
 impl SelectFieldList {
@@ -734,10 +741,12 @@ impl SelectFieldList {
 
     /// Appends a field with empty source metadata.
     pub fn push(&mut self, field: SelectField) {
-        self.written_literal.push(was_written_as_literal(&field));
-        self.projection_offsets.push(None);
+        self.sources.push(FieldSource {
+            text: NodeText::default(),
+            written_literal: was_written_as_literal(&field),
+            projection_offset: None,
+        });
         self.fields.push(field);
-        self.text.push(NodeText::default());
     }
 
     /// Appends a field and records its exact source bytes.
@@ -757,20 +766,22 @@ impl SelectFieldList {
     ) {
         let mut text = NodeText::default();
         text.set_text(encoding, source);
-        self.written_literal.push(was_written_as_literal(&field));
-        self.projection_offsets.push(projection_offset);
+        self.sources.push(FieldSource {
+            text,
+            written_literal: was_written_as_literal(&field),
+            projection_offset,
+        });
         self.fields.push(field);
-        self.text.push(text);
     }
 
     /// Returns decoded source text for field `index`.
     pub fn text(&self, index: usize) -> Option<&[u8]> {
-        self.text.get(index).map(NodeText::text)
+        self.sources.get(index).map(|source| source.text.text())
     }
 
     /// Returns exact source bytes for field `index`.
     pub fn original_text(&self, index: usize) -> Option<&[u8]> {
-        self.text.get(index).map(NodeText::original_text)
+        self.sources.get(index).map(|source| source.text.original_text())
     }
 
     /// Whether field `index` was WRITTEN as a literal -- whether the parsed
@@ -788,14 +799,14 @@ impl SelectFieldList {
     /// source text and under the same alignment guarantee, it can.
     #[must_use]
     pub fn written_literal(&self, index: usize) -> bool {
-        self.written_literal.get(index).copied().unwrap_or(false)
+        self.sources.get(index).is_some_and(|source| source.written_literal)
     }
 
     /// Decoded byte length of the first adjacent string literal for field
     /// `index`, or `None` when the field was not formed by concatenation.
     #[must_use]
     pub fn projection_offset(&self, index: usize) -> Option<usize> {
-        self.projection_offsets.get(index).copied().flatten()
+        self.sources.get(index).and_then(|source| source.projection_offset)
     }
 }
 
@@ -828,15 +839,15 @@ fn was_written_as_literal(field: &SelectField) -> bool {
 
 impl From<Vec<SelectField>> for SelectFieldList {
     fn from(fields: Vec<SelectField>) -> Self {
-        let text = vec![NodeText::default(); fields.len()];
-        let written_literal = fields.iter().map(was_written_as_literal).collect();
-        let projection_offsets = vec![None; fields.len()];
-        Self {
-            fields,
-            text,
-            written_literal,
-            projection_offsets,
-        }
+        let sources = fields
+            .iter()
+            .map(|field| FieldSource {
+                text: NodeText::default(),
+                written_literal: was_written_as_literal(field),
+                projection_offset: None,
+            })
+            .collect();
+        Self { fields, sources }
     }
 }
 

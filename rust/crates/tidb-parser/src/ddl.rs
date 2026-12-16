@@ -1165,7 +1165,7 @@ impl<'sql> Parser<'sql> {
                 return Err(self.err_here("expected ALTER TABLE algorithm"));
             }
             self.advance();
-            let algorithm = match token.text.to_ascii_uppercase().as_str() {
+            let algorithm = match crate::ascii_upper(&token.text).as_str() {
                 "DEFAULT" => AlterTableAlgorithm::Default,
                 "COPY" => AlterTableAlgorithm::Copy,
                 "INPLACE" => AlterTableAlgorithm::Inplace,

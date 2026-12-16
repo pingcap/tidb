@@ -82,6 +82,10 @@ impl SessionStmt {
                 out.push_str(" FROM ");
                 match source {
                     PrepareSource::Sql(sql) => {
+                        // Go `PrepareStmt.Restore` refuses an empty SQL text.
+                        if sql.is_empty() {
+                            crate::format::note_restore_error("An error occurred while restore PrepareStmt");
+                        }
                         out.push('\'');
                         out.push_str(&escape_string_literal(sql));
                         out.push('\'');

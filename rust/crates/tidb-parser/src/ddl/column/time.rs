@@ -118,7 +118,7 @@ fn normalize_column_default_expression(mut expression: Expr) -> Expr {
         expression = *inner;
     }
     if let Expr::Func { name, .. } = &mut expression {
-        match name.to_ascii_uppercase().as_str() {
+        match crate::ascii_upper(&name).as_str() {
             "NOW" | "LOCALTIME" | "LOCALTIMESTAMP" => *name = "CURRENT_TIMESTAMP".to_string(),
             "CURDATE" => *name = "CURRENT_DATE".to_string(),
             "CURTIME" => *name = "CURRENT_TIME".to_string(),

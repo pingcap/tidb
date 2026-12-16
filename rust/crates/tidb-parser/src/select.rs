@@ -1354,7 +1354,7 @@ fn is_string_value_literal(expr: &Expr) -> bool {
 /// `SELECT 1 sum`/`SELECT 1 json`/`SELECT 1 binary` all parse fine).
 fn is_alias_excluded_keyword(name: &str) -> bool {
     matches!(
-        name.to_ascii_uppercase().as_str(),
+        crate::ascii_upper(&name).as_str(),
         "SELECT"
             | "FROM"
             | "WHERE"

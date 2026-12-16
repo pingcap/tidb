@@ -910,7 +910,7 @@ pub(super) fn is_scalar_kw_func(name: &str) -> bool {
     // there's no ambiguity with `VALUES(col)` inside an `ON DUPLICATE KEY
     // UPDATE` assignment.
     matches!(
-        name.to_ascii_uppercase().as_str(),
+        crate::ascii_upper(&name).as_str(),
         "IF" | "COALESCE"
             | "LEFT"
             | "RIGHT"
@@ -984,7 +984,7 @@ pub(super) fn is_scalar_kw_func(name: &str) -> bool {
 
 fn is_interval_unit(unit: &str) -> bool {
     matches!(
-        unit.to_ascii_uppercase().as_str(),
+        crate::ascii_upper(&unit).as_str(),
         "MICROSECOND"
             | "SECOND"
             | "MINUTE"
@@ -1023,7 +1023,7 @@ fn is_interval_unit(unit: &str) -> bool {
 /// AT the comma.
 pub(super) fn is_datetime_no_arg_func(name: &str) -> bool {
     matches!(
-        name.to_ascii_uppercase().as_str(),
+        crate::ascii_upper(&name).as_str(),
         "CURRENT_DATE" | "UTC_DATE" | "CURRENT_ROLE" | "CURRENT_USER"
     )
 }
@@ -1034,7 +1034,7 @@ pub(super) fn is_datetime_no_arg_func(name: &str) -> bool {
 /// expression arguments.
 pub(super) fn is_datetime_precision_func(name: &str) -> bool {
     matches!(
-        name.to_ascii_uppercase().as_str(),
+        crate::ascii_upper(&name).as_str(),
         "CURRENT_TIMESTAMP"
             | "CURRENT_DATE"
             | "CURRENT_TIME"

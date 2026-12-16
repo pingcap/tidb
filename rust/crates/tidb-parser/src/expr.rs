@@ -356,7 +356,7 @@ impl<'sql> Parser<'sql> {
                 "||" => Some((BinaryOp::LogicOr, prec::OR)), // default mode: pipes-as-or
                 _ => None,
             },
-            TokenKind::Keyword => match t.text.to_ascii_uppercase().as_str() {
+            TokenKind::Keyword => match crate::ascii_upper(&t.text).as_str() {
                 "OR" => Some((BinaryOp::LogicOr, prec::OR)),
                 "XOR" => Some((BinaryOp::LogicXor, prec::XOR)),
                 "AND" => Some((BinaryOp::LogicAnd, prec::AND)),
@@ -565,7 +565,7 @@ impl<'sql> Parser<'sql> {
             // here under Go's builtin-token rule -- the `(` adjacent, or after
             // spaces under IGNORE_SPACE.
             TokenKind::Ident
-                if matches!(t.text.to_ascii_uppercase().as_str(), "MAX_COUNT" | "MIN_COUNT")
+                if matches!(crate::ascii_upper(&t.text).as_str(), "MAX_COUNT" | "MIN_COUNT")
                     && self.peek_n(1).kind == TokenKind::Op
                     && self.peek_n(1).text == "("
                     && (self.ignore_space || self.peek_n(1).offset == t.end_offset) =>
@@ -635,7 +635,7 @@ impl<'sql> Parser<'sql> {
             {
                 self.parse_named_func()
             }
-            TokenKind::Keyword => match t.text.to_ascii_uppercase().as_str() {
+            TokenKind::Keyword => match crate::ascii_upper(&t.text).as_str() {
                 "NULL" => {
                     self.advance();
                     Ok(Expr::Null)
@@ -1112,7 +1112,7 @@ impl<'sql> Parser<'sql> {
 /// `ParseError`s in real TiDB too, not merely unrecognized-as-a-function).
 fn is_clause_keyword(name: &str) -> bool {
     matches!(
-        name.to_ascii_uppercase().as_str(),
+        crate::ascii_upper(&name).as_str(),
         "FROM"
             | "WHERE"
             | "GROUP"
@@ -1190,7 +1190,7 @@ impl<'sql> Parser<'sql> {
         if let Some(rest) = text.strip_prefix("@@") {
             // System variable, with an optional GLOBAL/SESSION/LOCAL scope.
             if let Some((prefix, name)) = rest.split_once('.') {
-                let scope = match prefix.to_ascii_uppercase().as_str() {
+                let scope = match crate::ascii_upper(&prefix).as_str() {
                     "GLOBAL" => Some(SysVarScope::Global),
                     "SESSION" | "LOCAL" => Some(SysVarScope::Session),
                     "INSTANCE" => Some(SysVarScope::Instance),

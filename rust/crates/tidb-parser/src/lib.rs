@@ -2374,3 +2374,45 @@ fn decode_string_with_mode(raw: &str, no_backslash_escapes: bool, client: Encodi
 
 #[cfg(test)]
 mod tests;
+
+/// An ASCII-case-folded copy of a word for `match` dispatch on its spelling:
+/// a keyword-sized word stays on the stack, longer text is copied to the
+/// heap.
+pub(crate) struct AsciiFolded {
+    inline: [u8; 64],
+    len: usize,
+    heap: Option<String>,
+}
+
+impl AsciiFolded {
+    fn new(text: &str, upper: bool) -> Self {
+        let bytes = text.as_bytes();
+        if bytes.len() > 64 {
+            let heap = if upper { text.to_ascii_uppercase() } else { text.to_ascii_lowercase() };
+            return Self { inline: [0; 64], len: 0, heap: Some(heap) };
+        }
+        let mut inline = [0u8; 64];
+        for (slot, &byte) in inline.iter_mut().zip(bytes) {
+            *slot = if upper { byte.to_ascii_uppercase() } else { byte.to_ascii_lowercase() };
+        }
+        Self { inline, len: bytes.len(), heap: None }
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        match &self.heap {
+            Some(heap) => heap,
+            // Only ASCII letters' case changed, so the UTF-8 stays valid.
+            None => std::str::from_utf8(&self.inline[..self.len]).expect("ASCII case folding keeps UTF-8 valid"),
+        }
+    }
+}
+
+/// [`str::to_ascii_uppercase`] without a heap copy for keyword-sized words.
+pub(crate) fn ascii_upper(text: &str) -> AsciiFolded {
+    AsciiFolded::new(text, true)
+}
+
+/// [`str::to_ascii_lowercase`] without a heap copy for keyword-sized words.
+pub(crate) fn ascii_lower(text: &str) -> AsciiFolded {
+    AsciiFolded::new(text, false)
+}

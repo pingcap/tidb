@@ -81,13 +81,9 @@ impl<'a> Reader<'a> {
     /// Advances while `pred` holds on the current byte; returns the byte that
     /// stopped it (0 at EOF), mirroring `reader.incAsLongAs`.
     pub(crate) fn inc_as_long_as<F: Fn(u8) -> bool>(&mut self, pred: F) -> u8 {
-        loop {
-            let b = self.peek();
-            if self.eof() || !pred(b) {
-                return b;
-            }
-            self.inc();
-        }
+        let rest = &self.bytes[self.off.min(self.bytes.len())..];
+        self.off += rest.iter().position(|&byte| !pred(byte)).unwrap_or(rest.len());
+        self.peek()
     }
 
     /// Case-insensitive prefix check at the current position.

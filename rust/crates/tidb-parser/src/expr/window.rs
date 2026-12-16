@@ -467,7 +467,7 @@ impl<'sql> Parser<'sql> {
 /// The spelling is observable: `NewWindowFuncDesc` matches its NOT NULL
 /// fixups against it case-sensitively.
 fn window_name_as_written(written: &str) -> String {
-    match written.to_ascii_lowercase().as_str() {
+    match crate::ascii_lower(&written).as_str() {
         "std" | "stddev" => "STDDEV_POP".to_owned(),
         "variance" => "VAR_POP".to_owned(),
         _ => written.to_owned(),
@@ -475,7 +475,7 @@ fn window_name_as_written(written: &str) -> String {
 }
 
 pub(super) fn window_func_canonical(name: &str) -> Option<&'static str> {
-    match name.to_ascii_uppercase().as_str() {
+    match crate::ascii_upper(&name).as_str() {
         "ROW_NUMBER" => Some("ROW_NUMBER"),
         "RANK" => Some("RANK"),
         "DENSE_RANK" => Some("DENSE_RANK"),
@@ -495,7 +495,7 @@ pub(super) fn window_func_canonical(name: &str) -> Option<&'static str> {
 /// the name is not a (supported) aggregate. The `STD*`/`VAR*` synonyms fold to
 /// their canonical population forms, matching the Go AST.
 pub(super) fn agg_canonical(name: &str) -> Option<&'static str> {
-    match name.to_ascii_uppercase().as_str() {
+    match crate::ascii_upper(&name).as_str() {
         "COUNT" => Some("COUNT"),
         "SUM" => Some("SUM"),
         // Go `builtinFnSumInt` (`builtin_func.go`'s `isAggregateFunc`).

@@ -298,7 +298,7 @@ fn brie_level_value(name: &str, level: BrieOptionLevel) -> BrieOptionValue {
 }
 
 fn brie_time_unit(unit: &str) -> Option<u64> {
-    Some(match unit.to_ascii_uppercase().as_str() {
+    Some(match crate::ascii_upper(&unit).as_str() {
         "MICROSECOND" => 1,
         "SECOND" => 1_000_000,
         "MINUTE" => 60_000_000,

@@ -137,15 +137,19 @@ impl Default for RestoreContext {
 }
 
 impl RestoreContext {
-    /// Creates a restore policy with the supplied flags.
+    /// Creates a restore policy with the supplied flags. Its empty default
+    /// database, CTE list and `utf8mb4` literal charset are shared, so a
+    /// context costs no allocation.
     pub fn new(flags: RestoreFlags) -> Self {
+        static EMPTY: std::sync::LazyLock<(Arc<str>, Arc<Vec<String>>, Arc<str>)> =
+            std::sync::LazyLock::new(|| (Arc::from(""), Arc::new(Vec::new()), Arc::from("utf8mb4")));
         Self {
             flags,
-            default_db: Arc::from(""),
-            cte_names: Arc::new(Vec::new()),
+            default_db: Arc::clone(&EMPTY.0),
+            cte_names: Arc::clone(&EMPTY.1),
             parent: None,
             in_unary: false,
-            string_charset: Arc::from("utf8mb4"),
+            string_charset: Arc::clone(&EMPTY.2),
         }
     }
 
@@ -291,3 +295,35 @@ impl RestoreContext {
         }
     }
 }
+
+/// The error Go's `Restore` returns for a node it parsed but cannot restore,
+/// recorded by that node while it restores (restoration itself is
+/// infallible here) and taken by [`capture_restore_error`].
+mod restore_error {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ERROR: Cell<Option<&'static str>> = const { Cell::new(None) };
+    }
+
+    /// Records `message` unless an earlier node of this restore did.
+    pub(crate) fn note(message: &'static str) {
+        ERROR.with(|error| {
+            if error.get().is_none() {
+                error.set(Some(message));
+            }
+        });
+    }
+
+    /// Runs `restore` and returns what it produced with the first error a
+    /// node recorded. Restores nest (a node may restore a subtree on its
+    /// own), so an enclosing capture's slot is kept aside.
+    pub(crate) fn capture<T>(restore: impl FnOnce() -> T) -> (T, Option<&'static str>) {
+        let outer = ERROR.with(Cell::take);
+        let output = restore();
+        let error = ERROR.with(|error| error.replace(outer));
+        (output, error)
+    }
+}
+
+pub(crate) use restore_error::{capture as capture_restore_error, note as note_restore_error};

@@ -83,11 +83,7 @@ pub enum LiteralValue {
 /// Keeping the generated keyword table behind this helper prevents parser
 /// crates from maintaining a second list.
 pub fn is_builtin_function_keyword(word: &str) -> bool {
-    let mut upper_buffer = [0u8; KEYWORD_UPPER_MAX];
-    // A word longer than any builtin keyword name is a cheap negative, same
-    // as the search miss the old table walk produced.
-    uppercased_into(word, &mut upper_buffer)
-        .is_some_and(|upper| keyword_sets().builtin.contains(upper))
+    keyword_classes(word) & KEYWORD_BUILTIN != 0
 }
 
 use reader::Reader;
@@ -318,33 +314,26 @@ impl<'a> Lexer<'a> {
 
         // `AS`/`MEMBER` followed by `OF` merges into a single keyword token
         // whose offset is the `OF` position (matching Scanner.Lex).
-        if kind == TokenKind::Keyword {
-            let mut merge_buffer = [0u8; KEYWORD_UPPER_MAX];
-            if let Some(upper) = uppercased_into(&text, &mut merge_buffer) {
-                if upper == "AS" || upper == "MEMBER" {
-                    let saved = (self.r.offset(), self.identifier_dot, self.in_bang_comment);
-                    let (k2, s2, e2, t2) = self.scan_token();
-                    let mut of_buffer = [0u8; KEYWORD_UPPER_MAX];
-                    if k2 == TokenKind::Keyword
-                        && uppercased_into(&t2, &mut of_buffer) == Some("OF")
-                    {
-                        text = Cow::Owned(format!("{text} {t2}"));
-                        start = s2;
-                        end = e2;
-                    } else {
-                        self.r.set_offset(saved.0);
-                        self.identifier_dot = saved.1;
-                        self.in_bang_comment = saved.2;
-                    }
-                }
+        if kind == TokenKind::Keyword
+            && (text.eq_ignore_ascii_case("AS") || text.eq_ignore_ascii_case("MEMBER"))
+        {
+            let saved = (self.r.offset(), self.identifier_dot, self.in_bang_comment);
+            let (k2, s2, e2, t2) = self.scan_token();
+            if k2 == TokenKind::Keyword && t2.eq_ignore_ascii_case("OF") {
+                text = Cow::Owned(format!("{text} {t2}"));
+                start = s2;
+                end = e2;
+            } else {
+                self.r.set_offset(saved.0);
+                self.identifier_dot = saved.1;
+                self.in_bang_comment = saved.2;
             }
         }
 
         // Shift the keyword history (mirrors Scanner.Lex's lastKeyword shift),
         // recording only the keywords that gate optimizer-hint recognition.
         let interned = if kind == TokenKind::Keyword {
-            let mut hint_buffer = [0u8; KEYWORD_UPPER_MAX];
-            uppercased_into(&text, &mut hint_buffer).and_then(intern_hint_keyword)
+            intern_hint_keyword(&text)
         } else {
             None
         };
@@ -507,11 +496,10 @@ impl<'a> Lexer<'a> {
             break;
         }
 
-        // Uppercase into a stack buffer: keywords are short, so no token ever
-        // allocates here, and anything past the bound is simply not a keyword
-        // -- the same negative the old binary search produced.
-        let mut upper_buffer = [0u8; KEYWORD_UPPER_MAX];
-        let upper = uppercased_into(text, &mut upper_buffer)?;
+        let classes = keyword_classes(text);
+        if classes == 0 {
+            return None;
+        }
 
         // Builtin function keywords normally require an adjacent `(`. Under
         // IGNORE_SPACE, Go scans past whitespace for this one decision without
@@ -525,22 +513,12 @@ impl<'a> Lexer<'a> {
         } else {
             self.r.peek() == b'('
         };
-        // Keyword recognition is a membership test against three fixed name
-        // sets. Go answers it with one map probe (`tokenMap`); hashing the
-        // uppercased token once beats walking a 805-entry binary search with
-        // per-probe string compares, and the stack buffer keeps every token
-        // allocation off the heap.
-        let sets = keyword_sets();
-        if check_bt_func && sets.builtin.contains(upper) {
-            return Some(());
-        }
-        if sets.general.contains(upper) {
-            return Some(());
-        }
-        if self.support_window_func && sets.window.contains(upper) {
-            return Some(());
-        }
-        None
+        // Go answers keyword recognition with one `tokenMap` probe; the
+        // three generated tables share one probe here too.
+        let keyword = (check_bt_func && classes & KEYWORD_BUILTIN != 0)
+            || classes & KEYWORD_GENERAL != 0
+            || (self.support_window_func && classes & KEYWORD_WINDOW != 0);
+        keyword.then_some(())
     }
 
     /// Scans one raw token, returning its kind and `[start, end)` byte span.
@@ -1136,7 +1114,18 @@ fn is_ident_extend(ch: u8) -> bool {
     ch >= 0x80
 }
 fn is_ident_char(ch: u8) -> bool {
-    is_letter(ch) || is_digit(ch) || ch == b'_' || ch == b'$' || is_ident_extend(ch)
+    /// `is_letter || is_digit || _ || $ || is_ident_extend`, one load per byte.
+    const IDENT: [bool; 256] = {
+        let mut table = [false; 256];
+        let mut byte = 0;
+        while byte < 256 {
+            let ch = byte as u8;
+            table[byte] = ch.is_ascii_alphanumeric() || ch == b'_' || ch == b'$' || ch >= 0x80;
+            byte += 1;
+        }
+        table
+    };
+    IDENT[usize::from(ch)]
 }
 fn is_user_var_char(ch: u8) -> bool {
     is_letter(ch) || is_digit(ch) || ch == b'_' || ch == b'$' || ch == b'.' || is_ident_extend(ch)
@@ -1190,64 +1179,101 @@ fn supported_feature(id: &str) -> bool {
 }
 
 /// Longest keyword in the generated tables is 30 bytes, so any token past
-/// this bound cannot be one; `uppercased_into` turns that into a cheap `None`.
+/// this bound cannot be one; `keyword_classes` answers it without a probe.
 const KEYWORD_UPPER_MAX: usize = 40;
 
-/// Uppercases ASCII letters into `buffer` without touching the heap. Non-ASCII
-/// bytes pass through untouched (which keeps UTF-8 valid), and a token longer
-/// than the buffer yields `None` -- callers only use the result for keyword
-/// membership, where "too long" and "not found" are the same answer.
-fn uppercased_into<'b>(text: &str, buffer: &'b mut [u8]) -> Option<&'b str> {
-    let bytes = text.as_bytes();
-    if bytes.len() > buffer.len() {
+/// A word's keyword classes: [`KEYWORD_GENERAL`], [`KEYWORD_BUILTIN`],
+/// [`KEYWORD_WINDOW`] and [`KEYWORD_RESERVED`] bits, `0` for no keyword
+/// (Go's `tokenMap` probe).
+fn keyword_classes(word: &str) -> u8 {
+    keyword_entry(word).map_or(0, |entry| entry.1)
+}
+
+/// A keyword's lowercase spelling, shared by every caller (the digest
+/// normalizer lowercases each keyword it emits): `None` for a word that is no
+/// keyword.
+pub fn keyword_lowercase(word: &str) -> Option<&'static str> {
+    keyword_entry(word).map(|entry| entry.2)
+}
+
+const KEYWORD_GENERAL: u8 = 1;
+const KEYWORD_BUILTIN: u8 = 2;
+const KEYWORD_WINDOW: u8 = 4;
+/// Go's reserved words (`reserved::RESERVED_KEYWORDS`), which cannot be
+/// bare identifiers.
+const KEYWORD_RESERVED: u8 = 8;
+
+/// One keyword: its uppercase spelling, classes and lowercase spelling.
+type KeywordEntry = (&'static str, u8, &'static str);
+
+/// The keyword tables bucketed by length and first letter: a word is
+/// compared, case-insensitively and in place, only against the few keywords
+/// that share both.
+struct KeywordBuckets {
+    buckets: Vec<Vec<KeywordEntry>>,
+}
+
+const KEYWORD_FIRST_CLASSES: usize = 27;
+
+fn keyword_bucket(len: usize, first: u8) -> usize {
+    let first = match first {
+        b'A'..=b'Z' => usize::from(first - b'A'),
+        b'a'..=b'z' => usize::from(first - b'a'),
+        _ => 26,
+    };
+    len * KEYWORD_FIRST_CLASSES + first
+}
+
+fn keyword_buckets() -> &'static KeywordBuckets {
+    static TABLE: std::sync::OnceLock<KeywordBuckets> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut entries: Vec<KeywordEntry> = Vec::new();
+        for (names, class) in [
+            (keywords::GENERAL_KEYWORDS, KEYWORD_GENERAL),
+            (keywords::BUILTIN_FUNC_KEYWORDS, KEYWORD_BUILTIN),
+            (keywords::WINDOW_FUNC_KEYWORDS, KEYWORD_WINDOW),
+            (reserved::RESERVED_KEYWORDS, KEYWORD_RESERVED),
+        ] {
+            for &name in names {
+                match entries.iter_mut().find(|entry| entry.0 == name) {
+                    Some(entry) => entry.1 |= class,
+                    None => {
+                        let lower: &'static str = Box::leak(name.to_ascii_lowercase().into_boxed_str());
+                        entries.push((name, class, lower));
+                    }
+                }
+            }
+        }
+        let mut buckets = vec![Vec::new(); (KEYWORD_UPPER_MAX + 1) * KEYWORD_FIRST_CLASSES];
+        for entry in entries {
+            let bytes = entry.0.as_bytes();
+            buckets[keyword_bucket(bytes.len(), bytes[0])].push(entry);
+        }
+        KeywordBuckets { buckets }
+    })
+}
+
+fn keyword_entry(word: &str) -> Option<&'static KeywordEntry> {
+    let bytes = word.as_bytes();
+    let (&first, _) = bytes.split_first()?;
+    if bytes.len() > KEYWORD_UPPER_MAX {
         return None;
     }
-    for (slot, &byte) in buffer.iter_mut().zip(bytes) {
-        *slot = if byte.is_ascii_lowercase() {
-            byte - 32
-        } else {
-            byte
-        };
-    }
-    // The transform only rewrites ASCII letters in place, so validity of the
-    // input UTF-8 carries over; the check keeps this safe by construction.
-    std::str::from_utf8(&buffer[..bytes.len()]).ok()
-}
-
-struct KeywordSets {
-    general: std::collections::HashSet<&'static str>,
-    builtin: std::collections::HashSet<&'static str>,
-    window: std::collections::HashSet<&'static str>,
-}
-
-/// The three generated keyword tables as hashed name sets. Go resolves a word
-/// with one `tokenMap` probe (`pkg/parser/misc.go`).
-fn keyword_sets() -> &'static KeywordSets {
-    static SETS: std::sync::OnceLock<KeywordSets> = std::sync::OnceLock::new();
-    SETS.get_or_init(|| KeywordSets {
-        general: keywords::GENERAL_KEYWORDS.iter().copied().collect(),
-        builtin: keywords::BUILTIN_FUNC_KEYWORDS.iter().copied().collect(),
-        window: keywords::WINDOW_FUNC_KEYWORDS.iter().copied().collect(),
-    })
+    keyword_buckets().buckets[keyword_bucket(bytes.len(), first)]
+        .iter()
+        .find(|entry| entry.0.as_bytes().eq_ignore_ascii_case(bytes))
 }
 
 /// Interns only the keywords that gate optimizer-hint recognition, so the
 /// keyword history can be tracked without allocating. Any other keyword (or a
 /// non-keyword) collapses to `None`, which is sufficient because hint gating
 /// only inspects these specific keywords.
-fn intern_hint_keyword(upper: &str) -> Option<&'static str> {
-    match upper {
-        "SELECT" => Some("SELECT"),
-        "INSERT" => Some("INSERT"),
-        "REPLACE" => Some("REPLACE"),
-        "UPDATE" => Some("UPDATE"),
-        "DELETE" => Some("DELETE"),
-        "CREATE" => Some("CREATE"),
-        "PARTITION" => Some("PARTITION"),
-        "FOR" => Some("FOR"),
-        "BINDING" => Some("BINDING"),
-        _ => None,
-    }
+fn intern_hint_keyword(word: &str) -> Option<&'static str> {
+    const HINT_KEYWORDS: [&str; 9] =
+        ["SELECT", "INSERT", "REPLACE", "UPDATE", "DELETE", "CREATE", "PARTITION", "FOR", "BINDING"];
+    HINT_KEYWORDS
+        .into_iter()
+        .find(|keyword| keyword.len() == word.len() && keyword.eq_ignore_ascii_case(word))
 }
 
 /// Go `scanQuotedIdent`'s buffer: the surrounding backticks stripped, a
