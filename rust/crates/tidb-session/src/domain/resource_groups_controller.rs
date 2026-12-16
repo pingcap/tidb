@@ -59,7 +59,9 @@ pub fn start_resource_groups_controller_over<PdC: tikv_client::PdClient>(
     let mut options = vec![rmclient::with_max_wait_duration(
         RESOURCE_GROUP_MAX_WAIT_DURATION,
     )];
-    if let Some(source) = sql_cpu_source(store.get_keyspace(), keyspace_id) {
+    let source = sql_cpu_source(store.get_keyspace(), keyspace_id)
+        .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+    if let Some(source) = source {
         options.push(rmclient::with_sql_cpu_source(source));
     }
     let controller = store
@@ -106,41 +108,59 @@ pub fn start_resource_groups_controller_over<PdC: tikv_client::PdClient>(
 /// - `off`: Go's behaviour;
 /// - `report`: the CPU the scheduler measured for the keyspace's goroutines
 ///   (`tidb_goruntime::tenant`) is reported as request units every state
-///   update, and charged to no group;
-/// - `enforce`: reported, and also charged to the keyspace's `default`
-///   group (its consumption and its tokens).
+///   update (a metric), and charged to no group: no group's consumption
+///   changes, so PD sees the same RU and `sql_layer_cpu_time_ms` (0) as
+///   with `off`.
 ///
-/// Unset, a multi-keyspace node reports and a single-keyspace node is off:
-/// charging stays off until the reported figure is validated against the
-/// thread CPU clock under load.
+/// Unset, a multi-keyspace node reports and a single-keyspace node is off.
+/// Any other value (`enforce` included: charging is not implemented) is a
+/// startup error ([`check_sql_cpu_ru_env`]).
 pub const SQL_CPU_RU_ENV: &str = "TIDB_SQL_CPU_RU";
+
+/// Whether [`SQL_CPU_RU_ENV`] asks to report, or the error a value other
+/// than `off` or `report` is.
+fn sql_cpu_ru_reports() -> Result<bool, String> {
+    let value = std::env::var(SQL_CPU_RU_ENV).ok();
+    match value.as_deref().map(str::trim) {
+        None | Some("") => Ok(tidb_keyspace::is_multi_keyspace_mode()),
+        Some("off") => Ok(false),
+        Some("report") => Ok(true),
+        Some(other) => Err(format!(
+            "invalid {SQL_CPU_RU_ENV}={other:?}: expected \"off\" or \"report\" \
+             (SQL CPU is reported as request units, never charged)"
+        )),
+    }
+}
+
+/// Checks [`SQL_CPU_RU_ENV`] at startup, before any keyspace opens.
+pub fn check_sql_cpu_ru_env() -> Result<(), String> {
+    sql_cpu_ru_reports().map(|_| ())
+}
 
 fn sql_cpu_source(
     keyspace: &str,
     keyspace_id: Option<u32>,
-) -> Option<tikv_client::pd_resource_group::controller::SqlCpuSource> {
+) -> Result<Option<tikv_client::pd_resource_group::controller::SqlCpuSource>, String> {
     use tidb_goruntime::tenant;
-    let multi_keyspace = tidb_keyspace::is_multi_keyspace_mode();
-    let enforce = match std::env::var(SQL_CPU_RU_ENV).ok().as_deref().map(str::trim) {
-        Some("off") => return None,
-        Some("report") => false,
-        Some("enforce") => true,
-        _ if multi_keyspace => false,
-        _ => return None,
-    };
+    if !sql_cpu_ru_reports()? {
+        return Ok(None);
+    }
     // A single-keyspace node tags no goroutine: its one tenant is the
-    // untagged slot.
-    let slot = if multi_keyspace {
-        tenant::register(keyspace, keyspace_id)
+    // untagged slot. A multi-keyspace keyspace the ledger has no slot for
+    // (a full table, or no name) has no CPU of its own to report.
+    let slot = if tidb_keyspace::is_multi_keyspace_mode() {
+        match tenant::register(keyspace, keyspace_id) {
+            tenant::UNTAGGED => return Ok(None),
+            slot => slot,
+        }
     } else {
         tenant::UNTAGGED
     };
     let from = tenant::cpu_ns(slot);
-    Some(tikv_client::pd_resource_group::controller::SqlCpuSource::new(
+    Ok(Some(tikv_client::pd_resource_group::controller::SqlCpuSource::new(
         move || tenant::cpu_ns(slot).saturating_sub(from) as f64 / 1e6,
         move |_cpu_ms, ru| tenant::add_reported_ru(slot, ru),
-        enforce,
-    ))
+    )))
 }
 
 /// Go `dom.ResourceGroupsController()` as `GetDistSQLCtx` reads it, and Go

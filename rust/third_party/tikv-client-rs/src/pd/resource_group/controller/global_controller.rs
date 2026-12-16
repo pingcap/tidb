@@ -156,8 +156,7 @@ pub fn enable_single_group_by_keyspace() -> ResourceControlCreateOption {
 }
 
 /// Feeds the keyspace's own SQL CPU from `source` (not in Go; see
-/// [`SqlCpuSource`]): reported every state update, charged to the `default`
-/// group only when the source enforces it.
+/// [`SqlCpuSource`]): reported every state update, charged to no group.
 pub fn with_sql_cpu_source(source: SqlCpuSource) -> ResourceControlCreateOption {
     Arc::new(move |options| options.ru_config.sql_cpu = Some(source.clone()))
 }
@@ -383,7 +382,7 @@ impl ResourceGroupsController {
             groups_generation: std::sync::atomic::AtomicU64::new(1),
             calculators: vec![
                 Box::new(new_kv_calculator(ru_config.clone())),
-                Box::new(new_sql_calculator(ru_config.clone(), "")),
+                Box::new(new_sql_calculator(ru_config.clone())),
             ],
             ru_config: ArcSwap::new(ru_config),
             keyspace_id,

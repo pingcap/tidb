@@ -465,35 +465,27 @@ impl RUConfig {
 /// (not in Go: Go reads the process CPU clock in single-group-by-keyspace
 /// mode and has no SQL CPU otherwise). The node's scheduler measures each
 /// keyspace's CPU; the controller reports it every state update as request
-/// units at `cpu_ms_cost` per millisecond, and charges it to the keyspace's
-/// `default` group only when the source enforces it.
+/// units at `cpu_ms_cost` per millisecond, to the source's `report` only.
+/// Nothing is charged: no group's consumption (so nothing PD aggregates as
+/// RU or SQL CPU) and no token bucket changes.
 #[derive(Clone)]
 pub struct SqlCpuSource {
     read: std::sync::Arc<dyn Fn() -> f64 + Send + Sync>,
     report: std::sync::Arc<dyn Fn(f64, f64) + Send + Sync>,
-    enforce: bool,
 }
 
 impl SqlCpuSource {
     /// `read` answers the keyspace's SQL CPU in milliseconds, cumulative
     /// from any fixed start; `report` receives each state update's CPU
-    /// milliseconds and their request units; with `enforce` the `default`
-    /// group is also charged them (consumption and its token bucket).
+    /// milliseconds and their request units.
     pub fn new(
         read: impl Fn() -> f64 + Send + Sync + 'static,
         report: impl Fn(f64, f64) + Send + Sync + 'static,
-        enforce: bool,
     ) -> Self {
         Self {
             read: std::sync::Arc::new(read),
             report: std::sync::Arc::new(report),
-            enforce,
         }
-    }
-
-    /// Whether the `default` group is charged the CPU.
-    pub fn enforce(&self) -> bool {
-        self.enforce
     }
 
     pub(crate) fn read_ms(&self) -> f64 {
@@ -507,10 +499,7 @@ impl SqlCpuSource {
 
 impl std::fmt::Debug for SqlCpuSource {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("SqlCpuSource")
-            .field("enforce", &self.enforce)
-            .finish_non_exhaustive()
+        formatter.debug_struct("SqlCpuSource").finish_non_exhaustive()
     }
 }
 
@@ -518,7 +507,6 @@ impl PartialEq for SqlCpuSource {
     fn eq(&self, other: &Self) -> bool {
         std::sync::Arc::ptr_eq(&self.read, &other.read)
             && std::sync::Arc::ptr_eq(&self.report, &other.report)
-            && self.enforce == other.enforce
     }
 }
 

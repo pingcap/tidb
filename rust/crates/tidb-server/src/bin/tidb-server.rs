@@ -83,6 +83,12 @@ fn main() -> ExitCode {
             }
         };
     }
+    // Not in Go: the scheduler's per-keyspace SQL CPU is reported, never
+    // charged; any other `TIDB_SQL_CPU_RU` (`enforce` included) stops here.
+    if let Err(error) = tidb_session::domain::resource_groups_controller::check_sql_cpu_ru_env() {
+        eprintln!("tidb-server configuration failure: {error}");
+        return ExitCode::from(2);
+    }
     match tidb_server::parse_node_config(arguments) {
         Ok(config) => {
             if !config.affinity_cpus.is_empty() {

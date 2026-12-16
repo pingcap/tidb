@@ -19,8 +19,8 @@
 //!   goroutines used on the workers (`keyspace=""`: untagged work, which is
 //!   all of it on a single-keyspace node);
 //! - `tidb_server_tenant_sql_cpu_ru_total{keyspace}`: the request units its
-//!   resource-group controller reported for that CPU (reported, not
-//!   charged unless `TIDB_SQL_CPU_RU=enforce`);
+//!   resource-group controller reported for that CPU (reported only:
+//!   charged to no resource group);
 //! - `tidb_server_goroutine_unattributed_cpu_seconds_total`: worker CPU no
 //!   goroutine's poll covered (the scheduler, tokio's tasks and I/O driver);
 //! - `tidb_server_shared_thread_cpu_seconds_total{thread}`: threads every
