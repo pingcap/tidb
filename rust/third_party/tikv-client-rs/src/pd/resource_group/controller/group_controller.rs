@@ -295,7 +295,7 @@ pub(crate) fn new_group_cost_controller(
         mode,
         calculators: vec![
             Box::new(new_kv_calculator(main_cfg.clone())),
-            Box::new(new_sql_calculator(main_cfg.clone())),
+            Box::new(new_sql_calculator(main_cfg.clone(), &group.name)),
         ],
         main_cfg,
         priority: std::sync::atomic::AtomicU32::new(group.priority),
@@ -416,10 +416,20 @@ impl GroupCostController {
         let mut run = lock(&self.run);
         {
             let mut mu = lock(&self.mu);
+            let read_ru = mu.consumption.r_r_u;
             for calc in &self.calculators {
                 calc.trickle(&mut mu.consumption);
             }
             run.consumption = mu.consumption.clone();
+            // Go's trickle charges no request units; an enforced SQL CPU
+            // source does ([`super::config::SqlCpuSource`]), and they come
+            // out of the group's tokens as a KV request's do.
+            let charged = mu.consumption.r_r_u - read_ru;
+            if charged > 0.0 {
+                self.request_unit_tokens
+                    .limiter
+                    .remove_tokens(new_time, charged);
+            }
         }
         log_controller_trace!(
             name = self.name.as_str(),

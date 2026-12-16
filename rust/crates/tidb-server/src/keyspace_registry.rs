@@ -332,6 +332,8 @@ impl Opener {
         // The open's records (bootstrap, loaders, provisioning) are the
         // tenant's (design §6.1).
         let _tenant = tidb_logutil::enter_tenant(keyspace);
+        // Goroutines the open starts work for the tenant too.
+        let _cpu_tenant = tidb_goruntime::proc::enter_tenant(tidb_goruntime::tenant::register(keyspace, None));
         let mut config = self.base_config.clone();
         config.global_config.keyspace_name = keyspace.to_owned();
         // The node's status port serves its configured keyspace's AutoID
@@ -402,6 +404,7 @@ fn start_expensive_query_watchdog(keyspace: &str, factory: &Domain) {
         .name("tidb-expensive-query".to_owned())
         .spawn(move || {
             let _tenant = tidb_logutil::enter_tenant(&keyspace);
+            let _cpu_tenant = tidb_goruntime::proc::enter_tenant(tidb_goruntime::tenant::register(&keyspace, None));
             handle.run();
         });
     if let Err(error) = spawned {

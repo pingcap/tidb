@@ -32,6 +32,7 @@ pub mod goroutine;
 #[allow(unsafe_code)]
 pub mod proc;
 pub mod sync;
+pub mod tenant;
 pub mod deferred_drop;
 mod block_profile;
 mod sched_latency;

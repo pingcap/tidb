@@ -106,6 +106,7 @@ mod domain_test_support;
 mod production_replay;
 mod set_global_vars;
 mod sql_node;
+mod tenant_metrics;
 mod stat;
 mod status_transport;
 mod user_connections;
@@ -451,6 +452,8 @@ fn start_system_time_monitor() {
 /// start timestamp under the running version/hash (`conn.go`'s
 /// `addConnMetrics` counterpart in `server.go:507`).
 fn install_server_boot_gauges() {
+    // The scheduler's CPU by tenant (not in Go).
+    tenant_metrics::register();
     let parallelism = std::thread::available_parallelism()
         .map(|count| count.get())
         .unwrap_or(1);

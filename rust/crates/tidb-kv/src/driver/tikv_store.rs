@@ -192,7 +192,16 @@ pub fn process_io_runtime() -> Result<IoRuntime, String> {
     RUNTIME
         .get_or_init(|| {
             install_goroutine_waits();
-            IoRuntime::new(store_runtime_workers(), "tidb-io").map_err(|error| error.to_string())
+            // `IoRuntime::new`'s runtime, with its threads' CPU counted as
+            // shared by every tenant (`tidb_goruntime::tenant`).
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(store_runtime_workers().max(1))
+                .thread_name("tidb-io")
+                .on_thread_start(|| tidb_goruntime::tenant::track_shared_thread("tidb-io"))
+                .enable_all()
+                .build()
+                .map(|runtime| IoRuntime::from_runtime(Arc::new(runtime)))
+                .map_err(|error| error.to_string())
         })
         .clone()
 }

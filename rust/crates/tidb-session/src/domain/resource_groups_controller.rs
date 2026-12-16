@@ -55,15 +55,20 @@ pub fn start_resource_groups_controller_over<PdC: tikv_client::PdClient>(
     RunConfiguredNodeError,
 > {
     use tikv_client::pd_resource_group::controller as rmclient;
+    let keyspace_id = store.store().keyspace().context_keyspace_id();
+    let mut options = vec![rmclient::with_max_wait_duration(
+        RESOURCE_GROUP_MAX_WAIT_DURATION,
+    )];
+    if let Some(source) = sql_cpu_source(store.get_keyspace(), keyspace_id) {
+        options.push(rmclient::with_sql_cpu_source(source));
+    }
     let controller = store
         .block_on(rmclient::new_resource_group_controller(
             server_id,
             provider,
             None,
-            store.store().keyspace().context_keyspace_id().unwrap_or(tikv_client::tikv::NULLSPACE_ID),
-            vec![rmclient::with_max_wait_duration(
-                RESOURCE_GROUP_MAX_WAIT_DURATION,
-            )],
+            keyspace_id.unwrap_or(tikv_client::tikv::NULLSPACE_ID),
+            options,
         ))
         .map_err(|error| {
             RunConfiguredNodeError::Engine(SqlQueryError::unknown(error.to_string()))
@@ -92,6 +97,50 @@ pub fn start_resource_groups_controller_over<PdC: tikv_client::PdClient>(
         ))));
     }
     Ok(controller)
+}
+
+/// How the node feeds a keyspace's own SQL CPU to its resource-group
+/// controller (not in Go, which reads the process CPU clock in
+/// single-group-by-keyspace mode and has no SQL CPU otherwise), from the
+/// `TIDB_SQL_CPU_RU` environment variable:
+/// - `off`: Go's behaviour;
+/// - `report`: the CPU the scheduler measured for the keyspace's goroutines
+///   (`tidb_goruntime::tenant`) is reported as request units every state
+///   update, and charged to no group;
+/// - `enforce`: reported, and also charged to the keyspace's `default`
+///   group (its consumption and its tokens).
+///
+/// Unset, a multi-keyspace node reports and a single-keyspace node is off:
+/// charging stays off until the reported figure is validated against the
+/// thread CPU clock under load.
+pub const SQL_CPU_RU_ENV: &str = "TIDB_SQL_CPU_RU";
+
+fn sql_cpu_source(
+    keyspace: &str,
+    keyspace_id: Option<u32>,
+) -> Option<tikv_client::pd_resource_group::controller::SqlCpuSource> {
+    use tidb_goruntime::tenant;
+    let multi_keyspace = tidb_keyspace::is_multi_keyspace_mode();
+    let enforce = match std::env::var(SQL_CPU_RU_ENV).ok().as_deref().map(str::trim) {
+        Some("off") => return None,
+        Some("report") => false,
+        Some("enforce") => true,
+        _ if multi_keyspace => false,
+        _ => return None,
+    };
+    // A single-keyspace node tags no goroutine: its one tenant is the
+    // untagged slot.
+    let slot = if multi_keyspace {
+        tenant::register(keyspace, keyspace_id)
+    } else {
+        tenant::UNTAGGED
+    };
+    let from = tenant::cpu_ns(slot);
+    Some(tikv_client::pd_resource_group::controller::SqlCpuSource::new(
+        move || tenant::cpu_ns(slot).saturating_sub(from) as f64 / 1e6,
+        move |_cpu_ms, ru| tenant::add_reported_ru(slot, ru),
+        enforce,
+    ))
 }
 
 /// Go `dom.ResourceGroupsController()` as `GetDistSQLCtx` reads it, and Go

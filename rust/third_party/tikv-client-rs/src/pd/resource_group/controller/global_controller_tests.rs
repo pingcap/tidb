@@ -952,3 +952,98 @@ async fn interceptor_settles_through_go_on_response() {
         .unwrap();
     assert_eq!(settled.wait_duration, Duration::ZERO);
 }
+
+/// Not in Go (multi-keyspace node): a keyspace's SQL CPU source is reported
+/// every state update at `cpu_ms_cost` request units per millisecond and
+/// charges no group; enforced, the `default` group alone is charged it, in
+/// its consumption and its tokens.
+#[test]
+#[serial]
+fn sql_cpu_source_is_reported_and_charged_only_when_enforced() {
+    use super::config::SqlCpuSource;
+    use super::global_controller::with_sql_cpu_source;
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    let cpu_ms = Arc::new(Mutex::new(0.0_f64));
+    let reported = Arc::new(Mutex::new((0.0_f64, 0.0_f64)));
+    let source = |enforce: bool| {
+        let cpu_ms = Arc::clone(&cpu_ms);
+        let reported = Arc::clone(&reported);
+        SqlCpuSource::new(
+            move || *cpu_ms.lock().unwrap(),
+            move |ms, ru| {
+                let mut reported = reported.lock().unwrap();
+                reported.0 += ms;
+                reported.1 += ru;
+            },
+            enforce,
+        )
+    };
+    let tokens = |gc: &super::group_controller::GroupCostController| {
+        gc.request_unit_tokens.limiter.available_tokens(Instant::now())
+    };
+    for enforce in [false, true] {
+        *cpu_ms.lock().unwrap() = 0.0;
+        *reported.lock().unwrap() = (0.0, 0.0);
+        let controller = ResourceGroupsController::build(
+            0,
+            new_mock_resource_group_provider(),
+            default_ru_config(),
+            1,
+            vec![with_sql_cpu_source(source(enforce))],
+        );
+        let config = controller.get_config();
+        let cost = config.cpu_ms_cost;
+        let groups: Vec<_> = [DEFAULT_RESOURCE_GROUP_NAME, "other"]
+            .into_iter()
+            .map(|name| {
+                // No refill: the bucket holds what it was given.
+                let gc = new_group_cost_controller(
+                    Arc::new(ru_group(name, 0, 0)),
+                    Arc::clone(&config),
+                    closed_channel(),
+                    closed_channel(),
+                )
+                .unwrap();
+                gc.request_unit_tokens.limiter.reconfigure(
+                    Instant::now(),
+                    super::limiter::TokenBucketReconfigureArgs {
+                        new_tokens: 1000.0,
+                        ..Default::default()
+                    },
+                    &[],
+                );
+                controller.store_group_controller(name, Arc::clone(&gc));
+                gc
+            })
+            .collect();
+        // The first update is the baseline.
+        controller.report_sql_cpu();
+        controller.execute_on_all_groups(|gc| gc.update_run_state());
+        *cpu_ms.lock().unwrap() = 300.0;
+        controller.report_sql_cpu();
+        controller.execute_on_all_groups(|gc| gc.update_run_state());
+
+        let (ms, ru) = *reported.lock().unwrap();
+        assert_eq!(ms, 300.0, "enforce={enforce}");
+        assert!((ru - 300.0 * cost).abs() < 1e-9, "enforce={enforce}: {ru}");
+        let default = &groups[0];
+        let other = &groups[1];
+        let consumption = |gc: &super::group_controller::GroupCostController| {
+            gc.run.lock().unwrap_or_else(|never| match never {}).consumption.clone()
+        };
+        assert_eq!(consumption(other).sql_layer_cpu_time_ms, 0.0);
+        assert_eq!(consumption(other).r_r_u, 0.0);
+        assert!((tokens(other) - 1000.0).abs() < 1e-6);
+        if enforce {
+            assert_eq!(consumption(default).sql_layer_cpu_time_ms, 300.0);
+            assert!((consumption(default).r_r_u - 300.0 * cost).abs() < 1e-9);
+            assert!((tokens(default) - (1000.0 - 300.0 * cost)).abs() < 1e-6);
+        } else {
+            assert_eq!(consumption(default).sql_layer_cpu_time_ms, 0.0);
+            assert_eq!(consumption(default).r_r_u, 0.0);
+            assert!((tokens(default) - 1000.0).abs() < 1e-6);
+        }
+    }
+}

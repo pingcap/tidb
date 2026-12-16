@@ -365,15 +365,43 @@ pub(crate) fn reported_response_consumption<'a>(
 #[derive(Clone, Debug)]
 pub struct SQLCalculator {
     pub ru_config: Arc<RUConfig>,
+    /// The calculator charges an enforced [`super::config::SqlCpuSource`]:
+    /// the `default` group's (the source measures a keyspace, not a group).
+    charges_sql_cpu: bool,
+    /// The source's reading at the last trickle.
+    sql_cpu_seen: Arc<crate::util::sync::Mutex<Option<f64>>>,
 }
 
-pub(crate) fn new_sql_calculator(cfg: Arc<RUConfig>) -> SQLCalculator {
-    SQLCalculator { ru_config: cfg }
+/// The calculator of group `group` (empty for the controller's own).
+pub(crate) fn new_sql_calculator(cfg: Arc<RUConfig>, group: &str) -> SQLCalculator {
+    SQLCalculator {
+        ru_config: cfg,
+        charges_sql_cpu: group == super::global_controller::DEFAULT_RESOURCE_GROUP_NAME,
+        sql_cpu_seen: Arc::default(),
+    }
 }
 
 impl ResourceCalculator for SQLCalculator {
     /// Updates the SQL layer CPU consumption.
     fn trickle(&self, consumption: &mut Consumption) {
+        if let Some(source) = self
+            .ru_config
+            .sql_cpu
+            .as_ref()
+            .filter(|source| self.charges_sql_cpu && source.enforce())
+        {
+            // The keyspace's CPU since the last trickle (none at the first)
+            // as CPU time and as read request units, at `cpu_ms_cost` per
+            // millisecond as the KV calculator charges TiKV's CPU.
+            let now = source.read_ms();
+            let mut seen = self.sql_cpu_seen.lock().unwrap_or_else(|never| match never {});
+            let delta = seen.map_or(0.0, |seen| (now - seen).max(0.0));
+            *seen = Some(seen.map_or(now, |seen| seen.max(now)));
+            consumption.total_cpu_time_ms += delta;
+            consumption.sql_layer_cpu_time_ms += delta;
+            consumption.r_r_u += self.ru_config.cpu_ms_cost * delta;
+            return;
+        }
         let delta = get_sql_process_cpu_time(self.ru_config.is_single_group_by_keyspace)
             - consumption.sql_layer_cpu_time_ms;
         consumption.total_cpu_time_ms += delta;
