@@ -163,6 +163,29 @@ func TestCorrelateNotInEligibility(t *testing.T) {
 	// The first predicate triggers the round. The second still needs NULL-aware semantics.
 	tk.MustQuery("select a from t where a not in (select a from s) and a not in (select b from s)").Check(testkit.Rows())
 	require.True(t, tk.Session().GetSessionVars().StmtCtx.AlternativeLogicalPlanPreferCorrelate)
+
+	// A sampled table anywhere in the inner plan rules out per-key probes.
+	tk.MustExec("delete from s where a = 1")
+	for _, sql := range []string{
+		"select a from t where a not in (select a from s tablesample regions())",
+		"select a from t where a not in (select x.a from s tablesample regions() join t x on x.a = s.a)",
+	} {
+		tk.MustQuery(sql).Sort().Check(testkit.Rows("1", "3"))
+		require.False(t, tk.Session().GetSessionVars().StmtCtx.AlternativeLogicalPlanPreferCorrelate, sql)
+	}
+
+	// Favor Apply for the second NOT IN. Probing the sample for key 1 would
+	// exhaust it before key 2 is checked, incorrectly returning both keys.
+	tk.MustExec("set tidb_enable_parallel_apply = off")
+	tk.MustExec("set tidb_opt_hash_join_cost_factor = 1000")
+	tk.MustExec("set tidb_opt_merge_join_cost_factor = 1000")
+	tk.MustExec("set tidb_opt_index_join_cost_factor = 1000")
+	const query = `select a from t
+		where a not in (select a from s tablesample regions())
+		and a not in (select a from t where a = 3)`
+	tk.MustHavePlan(query, "TableSample")
+	tk.MustQuery(query).Check(testkit.Rows("1"))
+	require.True(t, tk.Session().GetSessionVars().StmtCtx.AlternativeLogicalPlanPreferCorrelate)
 }
 
 func TestCorrelatedInApplyEliminatesDistinct(t *testing.T) {
