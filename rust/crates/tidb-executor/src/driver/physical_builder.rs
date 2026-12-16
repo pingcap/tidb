@@ -93,7 +93,7 @@ struct BuildState {
     cte_slots: HashMap<i32, CteBuildSlot>,
     executor_runtime_stats_source: Option<Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
     /// Go `executorStats`' Top SQL registration of the statement being built.
-    top_profiling: Option<Arc<dyn Fn() + Send + Sync>>,
+    top_profiling: Option<Arc<dyn tidb_sessionctx::StatementHooks>>,
     /// Whether a `PhysicalProjection` may run Go's projection workers. Go
     /// keeps every projection serial inside INSERT/UPDATE/DELETE (its
     /// `inUpdateStmt`/`inDeleteStmt`/`inInsertStmt` builder flags, because
@@ -429,7 +429,7 @@ struct SqlKillerCheckExec {
     /// The regions and events the node's Go executor adds itself.
     trace: Option<Box<GoExecutorTrace>>,
     /// Go `exec.Next`'s `RegisterSQLAndPlanInExecForTopProfiling`.
-    top_profiling: Option<Arc<dyn Fn() + Send + Sync>>,
+    top_profiling: Option<Arc<dyn tidb_sessionctx::StatementHooks>>,
 }
 
 /// The trace a node's Go executor adds to its own `Open`, `Next` and
@@ -620,8 +620,8 @@ impl Executor for SqlKillerCheckExec {
         // A goroutine past its time slice yields between operators.
         tidb_goruntime::proc::preempt_point();
         let start = self.runtime_stats.as_ref().map(|_| Instant::now());
-        if let Some(register) = &self.top_profiling {
-            register();
+        if let Some(hooks) = &self.top_profiling {
+            hooks.register_top_profiling();
         }
         let result = tidb_driver_error::panic_recovery::recover_executor_panic(|| {
             self.memory.check().map_err(crate::ExecError::from)?;
@@ -6469,7 +6469,7 @@ fn build_with_state(
     state: &mut BuildState,
 ) -> Result<Box<dyn Executor>, DriverError> {
     if state.top_profiling.is_none() {
-        state.top_profiling = ctx.top_profiling_registration();
+        state.top_profiling = ctx.statement_hooks();
     }
     if state.executor_runtime_stats_source.is_none() && !state.untraced {
         state.executor_runtime_stats_source = ctx.executor_runtime_stats_source().cloned();
@@ -8270,7 +8270,11 @@ pub(crate) fn execute_dml_source_writing(
     catalog: &mut SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
     dml: &DmlExec,
-    visit: impl FnMut(&mut SessionExtendedInfoSchema, Vec<tidb_datatype::Datum>) -> Result<(), DriverError>,
+    visit: impl FnMut(
+        &mut SessionExtendedInfoSchema,
+        Vec<tidb_datatype::Datum>,
+        tidb_chunk::row::Row<'_>,
+    ) -> Result<(), DriverError>,
 ) -> Result<(), DriverError> {
     let mut state = BuildState::default();
     let root = build_with_state(physical, catalog, ctx, &mut state)?;

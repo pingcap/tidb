@@ -1443,8 +1443,8 @@ impl Session {
     /// must precede the fused Rust session runner to carry the locked value.
     #[doc(hidden)]
     pub fn notify_before_executor_first_run(&self) {
-        if let Some(observer) = self.statement_phase_observer() {
-            observer(tidb_sessionctx::StatementPhase::ExecutorReady);
+        if let Some(hooks) = self.statement_hooks() {
+            hooks.phase(tidb_sessionctx::StatementPhase::ExecutorReady);
         }
         if self
             .executor_first_run_breakpoint

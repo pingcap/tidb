@@ -837,7 +837,7 @@ fn visit_executor_rows_writing<C: ?Sized>(
     memory: &crate::StatementMemory,
     dml: &physical_builder::DmlExec,
     state: &mut C,
-    mut visit: impl FnMut(&mut C, Vec<Datum>) -> Result<(), DriverError>,
+    mut visit: impl FnMut(&mut C, Vec<Datum>, tidb_chunk::row::Row<'_>) -> Result<(), DriverError>,
 ) -> Result<(), DriverError> {
     let result = (|| {
         dml.open(|| exec.open())?;
@@ -855,7 +855,10 @@ fn visit_executor_rows_writing<C: ?Sized>(
                 mem_usage_of_chk = req.memory_usage();
                 dml.mem_tracker.consume_checked(mem_usage_of_chk)?;
                 for r in 0..req.num_rows() {
-                    visit(state, req.get_row(r).get_datum_row(types))?;
+                    // The row as datums and as the child's chunk row, which
+                    // Go's write executors evaluate their expressions over.
+                    let row = req.get_row(r);
+                    visit(state, row.get_datum_row(types), row)?;
                 }
                 // Go `UpdateExec.exec` / `DeleteExec.deleteSingleTableByChunk`'s
                 // `txn.MayFlush()` after the rows it wrote.

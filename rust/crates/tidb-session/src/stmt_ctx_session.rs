@@ -186,10 +186,6 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &self.process_plan_info
     }
 
-    fn top_profiling_registration(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
-        self.statement_top_profiling_registration()
-    }
-
     fn process_plan_info_mut(&mut self) -> &mut Arc<tidb_goruntime::sync::Mutex<tidb_stmtctx::ProcessPlanInfo>> {
         &mut self.process_plan_info
     }
@@ -528,8 +524,8 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         Session::txn_is_stale_read(self)
     }
 
-    fn statement_phase_observer(&self) -> Option<Arc<dyn Fn(tidb_sessionctx::StatementPhase) + Send + Sync>> {
-        Session::statement_phase_observer(self)
+    fn statement_hooks(&self) -> Option<std::sync::Arc<dyn tidb_sessionctx::StatementHooks>> {
+        Session::statement_hooks(self)
     }
 
     fn statement_kv_exec_counter(&self) -> tidb_topsql_stmtstats::KvExecCounterHandle {

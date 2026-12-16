@@ -349,6 +349,18 @@ impl Default for CostSessionValues {
     }
 }
 
+/// The session's observation of one statement, as its executors reach it:
+/// Go `ExecStmt`'s phase boundaries and `executorStats`' Top SQL
+/// registration. One object per statement.
+pub trait StatementHooks: Send + Sync {
+    /// The statement reached `phase`.
+    fn phase(&self, phase: StatementPhase);
+    /// Go `RegisterSQLAndPlanInExecForTopProfiling`: registers the
+    /// statement's SQL and plan with Top SQL once, when Top profiling is on
+    /// as an executor runs.
+    fn register_top_profiling(&self);
+}
+
 /// Boundaries shared by statement summaries and execution counters.
 #[derive(Clone, Copy)]
 pub enum StatementPhase {
@@ -2639,11 +2651,8 @@ pub struct StmtContextData {
     /// normalized form and digest, computed once for the cache entry and
     /// copied onto each hit (`stmtCtx.SetPlanDigest`).
     cached_plan_digest: Option<Arc<std::sync::OnceLock<(String, String)>>>,
-    statement_phase_observer: Option<Arc<dyn Fn(StatementPhase) + Send + Sync>>,
-    /// Go `executorStats.RegisterSQLAndPlanInExecForTopProfiling` for this
-    /// statement: registers its SQL and plan with Top SQL once, when Top
-    /// profiling is on as an executor runs.
-    top_profiling_registration: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// The session's observation of this statement ([`StatementHooks`]).
+    statement_hooks: Option<Arc<dyn StatementHooks>>,
     /// Go `StmtCtx.IsTiFlash` as `buildDataSource` sets it: MPP is allowed
     /// and a table the statement reads has an available TiFlash replica.
     is_tiflash: Arc<AtomicBool>,
@@ -3091,8 +3100,7 @@ impl StmtContextData {
         self.hypo_tiflash_replicas = None;
         self.optimizer_cost_env = None;
         self.cached_plan_digest = None;
-        self.statement_phase_observer = None;
-        self.top_profiling_registration = None;
+        self.statement_hooks = None;
         self.cop_response_sink = None;
         self.sequences = None;
         self.column_stats_usage = None;
@@ -4024,12 +4032,9 @@ context_configuration! {
         self
     }
 
-    /// Installs the existing statement phase notification.
-    pub fn with_statement_phase_observer(
-        mut self,
-        observer: Option<Arc<dyn Fn(StatementPhase) + Send + Sync>>,
-    ) -> Self {
-        self.statement_phase_observer = observer;
+    /// Installs the session's observation of this statement.
+    pub fn with_statement_hooks(mut self, hooks: Option<Arc<dyn StatementHooks>>) -> Self {
+        self.statement_hooks = hooks;
         self
     }
 
@@ -4052,13 +4057,6 @@ context_configuration! {
         self
     }
 
-    /// Go `executorStats`' Top SQL registration for the statement's
-    /// executors.
-    #[must_use]
-    pub fn with_top_profiling_registration(mut self, register: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
-        self.top_profiling_registration = register;
-        self
-    }
 
     /// Shares the statement's plan-cache-unqualified reason cell.
     #[must_use]
@@ -4939,8 +4937,7 @@ impl StmtContext {
             publish_brief_binary_plan: true,
             in_execute: false,
             cached_plan_digest: None,
-            statement_phase_observer: None,
-            top_profiling_registration: None,
+            statement_hooks: None,
             is_tiflash: cells.is_tiflash,
             fts_function_is_used: cells.fts_function_is_used,
             kv_exec_counter: Default::default(),
@@ -6905,8 +6902,8 @@ impl StmtContext {
     pub fn claim_before_executor_first_run(&self) -> bool {
         // A cluster pre-lock may have consumed the breakpoint latch already;
         // statement counters have their own once-only lifecycle.
-        if let Some(observer) = &self.statement_phase_observer {
-            observer(StatementPhase::ExecutorReady);
+        if let Some(hooks) = &self.statement_hooks {
+            hooks.phase(StatementPhase::ExecutorReady);
         }
         !self.handles.before_executor_first_run.swap(true, Ordering::AcqRel)
     }
@@ -6977,8 +6974,8 @@ impl StmtContext {
         if self.2.is_none() {
             return None;
         }
-        if let Some(observer) = &self.statement_phase_observer {
-            observer(StatementPhase::PlanReady);
+        if let Some(hooks) = &self.statement_hooks {
+            hooks.phase(StatementPhase::PlanReady);
         }
         // Go records the start before `buildExecutor`, so the timeout covers
         // executor construction and TSO waits but not planning.
@@ -7525,11 +7522,12 @@ impl StmtContext {
         self
     }
 
-    /// Go `RegisterSQLAndPlanInExecForTopProfiling` for the statement's
-    /// executors, when the session supplies one.
+    /// The session's observation of this statement, which the statement's
+    /// executors register with Top SQL through
+    /// ([`StatementHooks::register_top_profiling`]).
     #[must_use]
-    pub fn top_profiling_registration(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
-        self.top_profiling_registration.clone()
+    pub fn statement_hooks(&self) -> Option<Arc<dyn StatementHooks>> {
+        self.statement_hooks.clone()
     }
 
     /// The source the statement's DistSQL requests carry.

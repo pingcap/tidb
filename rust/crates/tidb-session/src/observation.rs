@@ -222,97 +222,33 @@ impl Session {
         Some(stats)
     }
 
-    pub(crate) fn statement_phase_observer(
-        &self,
-    ) -> Option<Arc<dyn Fn(tidb_sessionctx::StatementPhase) + Send + Sync>> {
+    /// The session's observation of the running statement: one object
+    /// for its phase boundaries and its Top SQL registration.
+    pub(crate) fn statement_hooks(&self) -> Option<Arc<dyn tidb_sessionctx::StatementHooks>> {
         let observation = self.statement_observation.as_ref()?;
-        let phases = Arc::clone(&observation.phases);
-        let stats = Arc::clone(&self.statement_stats);
-        let kv_exec_counter = observation.kv_exec_counter.clone();
-        // The session owns its plan cell; a hook that outlives the statement
-        // (a plan context kept for deferred rendering) must not keep it.
-        let plan = Arc::downgrade(&self.process_plan_info);
-        let digest = observation.digest.clone();
-        let normalized = observation.normalized.clone();
-        let restricted_sql = self.vars.restricted_sql;
-        let statement_started = observation.started;
-        let ru_details = Arc::clone(&observation.ru_details);
-        let user = self.top_ru_user();
-        // Go `ExecStmt.Exec`'s `SetProcessInfo` after `buildExecutor`: the
-        // process row's `State` is the status the build left.
-        let process = self
-            .process
-            .as_ref()
-            .map(tidb_sessmgr::ProcessGuard::statement_state_updater);
-        let autocommit = self.is_autocommit();
-        let in_trans_after_build = self.server_status_in_trans_after_build();
-        Some(Arc::new(move |phase| {
-            let mut phases = phases
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match phase {
-                tidb_sessionctx::StatementPhase::PlanReady => {
-                    if phases.compile_finished {
-                        return;
-                    }
-                    phases.compile_finished = true;
-                    phases.compile_measured = true;
-                    phases.compile = match phases.compile_started {
-                        Some(started) => started.elapsed(),
-                        // Retained prepared plans bypass the compile wrapper.
-                        None => statement_started
-                            .elapsed()
-                            .saturating_sub(phases.parse.saturating_sub(phases.parse_before_start)),
-                    };
-                    return;
-                }
-                tidb_sessionctx::StatementPhase::ExecutorReady => {
-                    if phases.execution_started {
-                        return;
-                    }
-                    phases.execution_started = true;
-                    // External pre-lock and EXPLAIN paths may execute before
-                    // a physical plan-ready notification. Do not fabricate a
-                    // compile duration from work that has already executed.
-                    phases.compile_finished = true;
-                    if let Some(update_state) = &process {
-                        update_state(crate::txn::server_status_2_str_static(
-                            in_trans_after_build(),
-                            autocommit,
-                        ));
-                    }
-                }
-            }
-            // Go `observeStmtBeginForTopProfiling`.
-            let Some(plan) = plan.upgrade() else {
-                return;
-            };
-            // Read once: the plan text is copied only when Top Profiling
-            // reads it, and a fast plan reads nothing with it off.
-            let top_profiling = tidb_topsql_state::top_profiling_enabled();
-            let plan = {
-                let plan = plan.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if plan.is_fast_plan && !top_profiling {
-                    return;
-                }
-                tidb_executor::exec_stmt_observation::TopProfilingPlan {
-                    is_fast_plan: plan.is_fast_plan,
-                    normalized_plan: if top_profiling { plan.normalized_plan.clone() } else { String::new() },
-                    plan_digest: plan.plan_digest.clone(),
-                }
-            };
-            tidb_executor::exec_stmt_observation::observe_stmt_begin_for_top_profiling(
-                top_profiling,
-                &stats,
-                &kv_exec_counter,
-                &normalized,
-                &digest,
-                restricted_sql,
-                phases.sql_registered,
-                &plan,
-                &ru_details,
-                user.as_deref().unwrap_or_default(),
-            );
+        Some(Arc::new(SessionStatementHooks {
+            phases: Arc::clone(&observation.phases),
+            stats: Arc::clone(&self.statement_stats),
+            kv_exec_counter: observation.kv_exec_counter.clone(),
+            // The session owns its plan cell; a hook that outlives the
+            // statement (a plan context kept for deferred rendering) must
+            // not keep it.
+            plan: Arc::downgrade(&self.process_plan_info),
+            digest: observation.digest.clone(),
+            normalized: observation.normalized.clone(),
+            restricted_sql: self.vars.restricted_sql,
+            statement_started: observation.started,
+            ru_details: Arc::clone(&observation.ru_details),
+            user: self.top_ru_user(),
+            // Go `ExecStmt.Exec`'s `SetProcessInfo` after `buildExecutor`:
+            // the process row's `State` is the status the build left.
+            process: self
+                .process
+                .as_ref()
+                .map(tidb_sessmgr::ProcessGuard::statement_state_updater),
+            autocommit: self.is_autocommit(),
+            in_trans_after_build: self.server_status_in_trans_after_build(),
+            top_profiling_registered: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -451,43 +387,6 @@ impl Session {
         });
         self.publish_statement_kv_context();
         self.attach_and_register_top_sql_info();
-    }
-
-    /// Go `ExecuteStmt`'s (and a prepared execution's, `conn_stmt.go`)
-    /// `topsql.AttachAndRegisterSQLInfo`: with Top Profiling on, the
-    /// statement's SQL digest labels this thread and its text is registered.
-    /// Go `executorStats.RegisterSQLAndPlanInExecForTopProfiling`: the
-    /// statement's executors register its SQL and plan with Top SQL once,
-    /// when Top profiling is on as they run (so a statement that began
-    /// before Top SQL was enabled still names its text).
-    pub(crate) fn statement_top_profiling_registration(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
-        let observation = self.statement_observation.as_ref()?;
-        let normalized = observation.normalized.clone();
-        let digest = observation.digest.clone();
-        let restricted = self.vars.restricted_sql;
-        let plan = Arc::downgrade(&self.process_plan_info);
-        let registered = std::sync::atomic::AtomicBool::new(false);
-        Some(Arc::new(move || {
-            if !tidb_topsql_state::top_profiling_enabled()
-                || registered.swap(true, std::sync::atomic::Ordering::SeqCst)
-            {
-                return;
-            }
-            tidb_topsql::register_sql(&normalized, (!normalized.is_empty()).then_some(&digest), restricted);
-            let Some(plan) = plan.upgrade() else {
-                return;
-            };
-            let (normalized_plan, plan_digest) = {
-                let plan = plan.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                (plan.normalized_plan.clone(), plan.plan_digest.clone())
-            };
-            if !normalized_plan.is_empty() {
-                tidb_topsql::register_plan(
-                    &normalized_plan,
-                    Some(&tidb_parser::Digest::new(decode_hex_digest(&plan_digest))),
-                );
-            }
-        }))
     }
 
     fn attach_and_register_top_sql_info(&self) {
@@ -1590,6 +1489,135 @@ impl tidb_executor::exec_stmt_observation::FinishExecuteStmt for Session {
             cursor_exists: false,
             read_only_or_select: self.statement_read_only || self.statement_in_select,
             connection_id: self.connection_id(),
+        }
+    }
+}
+
+
+/// One statement's observation hooks ([`Session::statement_hooks`]).
+struct SessionStatementHooks<P, T> {
+    phases: Arc<tidb_goruntime::sync::Mutex<tidb_executor::exec_stmt_observation::StatementPhases>>,
+    stats: Arc<tidb_topsql_stmtstats::StatementStats>,
+    kv_exec_counter: tidb_topsql_stmtstats::KvExecCounterHandle,
+    plan: std::sync::Weak<tidb_goruntime::sync::Mutex<tidb_stmtctx::ProcessPlanInfo>>,
+    digest: tidb_parser::Digest,
+    normalized: Arc<str>,
+    restricted_sql: bool,
+    statement_started: tidb_goruntime::time::Instant,
+    ru_details: Arc<tikv_client::RuDetails>,
+    user: Option<Arc<str>>,
+    process: Option<P>,
+    autocommit: bool,
+    in_trans_after_build: T,
+    /// The once-only latch of [`Self::register_top_profiling`].
+    top_profiling_registered: std::sync::atomic::AtomicBool,
+}
+
+impl<P, T> tidb_sessionctx::StatementHooks for SessionStatementHooks<P, T>
+where
+    P: Fn(&str) + Send + Sync,
+    T: Fn() -> bool + Send + Sync,
+{
+    fn phase(&self, phase: tidb_sessionctx::StatementPhase) {
+        let mut phases = self
+            .phases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match phase {
+            tidb_sessionctx::StatementPhase::PlanReady => {
+                if phases.compile_finished {
+                    return;
+                }
+                phases.compile_finished = true;
+                phases.compile_measured = true;
+                phases.compile = match phases.compile_started {
+                    Some(started) => started.elapsed(),
+                    // Retained prepared plans bypass the compile wrapper.
+                    None => self
+                        .statement_started
+                        .elapsed()
+                        .saturating_sub(phases.parse.saturating_sub(phases.parse_before_start)),
+                };
+                return;
+            }
+            tidb_sessionctx::StatementPhase::ExecutorReady => {
+                if phases.execution_started {
+                    return;
+                }
+                phases.execution_started = true;
+                // External pre-lock and EXPLAIN paths may execute before
+                // a physical plan-ready notification. Do not fabricate a
+                // compile duration from work that has already executed.
+                phases.compile_finished = true;
+                if let Some(update_state) = &self.process {
+                    update_state(crate::txn::server_status_2_str_static(
+                        (self.in_trans_after_build)(),
+                        self.autocommit,
+                    ));
+                }
+            }
+        }
+        // Go `observeStmtBeginForTopProfiling`.
+        let Some(plan) = self.plan.upgrade() else {
+            return;
+        };
+        // Read once: the plan text is copied only when Top Profiling
+        // reads it, and a fast plan reads nothing with it off.
+        let top_profiling = tidb_topsql_state::top_profiling_enabled();
+        let plan = {
+            let plan = plan.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if plan.is_fast_plan && !top_profiling {
+                return;
+            }
+            tidb_executor::exec_stmt_observation::TopProfilingPlan {
+                is_fast_plan: plan.is_fast_plan,
+                normalized_plan: if top_profiling { plan.normalized_plan.clone() } else { String::new() },
+                plan_digest: plan.plan_digest.clone(),
+            }
+        };
+        tidb_executor::exec_stmt_observation::observe_stmt_begin_for_top_profiling(
+            top_profiling,
+            &self.stats,
+            &self.kv_exec_counter,
+            &self.normalized,
+            &self.digest,
+            self.restricted_sql,
+            phases.sql_registered,
+            &plan,
+            &self.ru_details,
+            self.user.as_deref().unwrap_or_default(),
+        );
+    }
+
+    /// Go `RegisterSQLAndPlanInExecForTopProfiling`: the statement's
+    /// executors register its SQL and plan with Top SQL once, when Top
+    /// profiling is on as they run (so a statement that began before Top SQL
+    /// was enabled still names its text).
+    fn register_top_profiling(&self) {
+        if !tidb_topsql_state::top_profiling_enabled()
+            || self
+                .top_profiling_registered
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        tidb_topsql::register_sql(
+            &self.normalized,
+            (!self.normalized.is_empty()).then_some(&self.digest),
+            self.restricted_sql,
+        );
+        let Some(plan) = self.plan.upgrade() else {
+            return;
+        };
+        let (normalized_plan, plan_digest) = {
+            let plan = plan.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (plan.normalized_plan.clone(), plan.plan_digest.clone())
+        };
+        if !normalized_plan.is_empty() {
+            tidb_topsql::register_plan(
+                &normalized_plan,
+                Some(&tidb_parser::Digest::new(decode_hex_digest(&plan_digest))),
+            );
         }
     }
 }

@@ -1985,9 +1985,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_index_merge(index_merge)
                     .with_no_index_merge_hint(self.stmt_hints_ref().no_index_merge_hint)
                     .with_pushdown_blacklists(self.pushdown_blacklists().snapshot())
-                    .with_statement_phase_observer(self.statement_phase_observer())
+                    .with_statement_hooks(self.statement_hooks())
                     .with_request_source(session_request_source(self.session_vars()))
-                    .with_top_profiling_registration(self.top_profiling_registration())
                     .with_kv_exec_counter(self.statement_kv_exec_counter())
                     .with_cop_response_sink(cop_response_sink.clone())
                     .with_keys_read(crate::KeysReadBudget::new(
@@ -2165,9 +2164,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 .with_dist_sql_scan_concurrency(snapshot.extra.dist_sql_scan_concurrency)
                 .with_store_batch_size(snapshot.extra.store_batch_size)
                 .with_tiflash_replica_read(self.session_vars().tiflash_replica_read())
-                .with_statement_phase_observer(self.statement_phase_observer())
+                .with_statement_hooks(self.statement_hooks())
                 .with_request_source(session_request_source(self.session_vars()))
-                .with_top_profiling_registration(self.top_profiling_registration())
                 .with_kv_exec_counter(self.statement_kv_exec_counter())
                 .with_cop_response_sink(cop_response_sink.clone())
                 .with_keys_read(crate::KeysReadBudget::new(
@@ -2739,10 +2737,6 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn sql_cpu_usages_ref(&self) -> &Arc<tidb_ppcpuusage::SqlCpuUsages>;
     /// Go `StmtCtx.PlanCacheTracker`'s unqualified reason, the statement's.
     fn plan_cache_unqualified_ref(&self) -> &Arc<tidb_goruntime::sync::Mutex<String>>;
-    /// Go `newExecutorStats`' Top SQL registration for the running
-    /// statement (`RegisterSQLAndPlanInExecForTopProfiling`), `None` with no
-    /// statement observed.
-    fn top_profiling_registration(&self) -> Option<Arc<dyn Fn() + Send + Sync>>;
     /// Go `SessionVars` / `StmtCtx` state `sql_cpu_usages`, mutably.
     fn sql_cpu_usages_mut(&mut self) -> &mut Arc<tidb_ppcpuusage::SqlCpuUsages>;
     /// Go `SessionVars` / `StmtCtx` state `staged_writes`, read.
@@ -2840,7 +2834,10 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     /// Whether the open transaction is a stale read (Go `TxnCtx.IsStaleness`).
     fn txn_is_stale_read(&self) -> bool;
     /// Session primitive.
-    fn statement_phase_observer(&self) -> Option<Arc<dyn Fn(crate::StatementPhase) + Send + Sync>>;
+    /// The session's observation of the running statement (its phases and
+    /// Go `RegisterSQLAndPlanInExecForTopProfiling`), `None` with no
+    /// statement observed.
+    fn statement_hooks(&self) -> Option<Arc<dyn tidb_sessionctx::StatementHooks>>;
     /// Session primitive.
     fn statement_kv_exec_counter(&self) -> tidb_topsql_stmtstats::KvExecCounterHandle;
     /// The session's statement ctx values, shared with the transactions and

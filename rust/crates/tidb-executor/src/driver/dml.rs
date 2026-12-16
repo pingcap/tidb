@@ -3223,7 +3223,7 @@ fn run_update_with_physical(
             ctx,
             dml,
             None,
-            |catalog, row, physical_field_types| {
+            |catalog, row, _, physical_row| {
                 let handle = extra_handle_value(&row.id);
                 let mut new_row = UpdateRowEvaluator {
                     field_types: &field_types,
@@ -3234,12 +3234,7 @@ fn run_update_with_physical(
                     on_update_now: &on_update_now,
                     stored_handle_slot,
                 }
-                .compute(
-                    &row.stored,
-                    handle,
-                    Some((&row.output, physical_field_types)),
-                    &mut matched,
-                )?;
+                .compute(&row.stored, handle, Some(physical_row), &mut matched)?;
                 collect_stats.before_write();
                 let outcome = records.write(
                     catalog,
@@ -3289,10 +3284,11 @@ fn run_update_with_physical(
     };
     for row in rows {
         let handle = extra_handle_value(&row.id);
+        let physical_chunk = row_chunk(&row.output, &physical_field_types)?;
         let new_row = row_evaluator.compute(
             &row.stored,
             handle,
-            Some((&row.output, &physical_field_types)),
+            Some(physical_chunk.get_row(0)),
             &mut matched,
         )?;
         rewrites.push((row.id, row.stored, new_row));
@@ -3459,7 +3455,7 @@ impl UpdateRowEvaluator<'_> {
         &self,
         row: &[Datum],
         handle: Option<i64>,
-        physical_input: Option<(&[Datum], &[FieldType])>,
+        physical_row: Option<tidb_chunk::row::Row<'_>>,
         matched: &mut u64,
     ) -> Result<Vec<Datum>, DriverError> {
         // The visible row the implicit clock evaluates over, built only when
@@ -3474,10 +3470,6 @@ impl UpdateRowEvaluator<'_> {
         } else {
             None
         };
-        let physical_chunk = physical_input
-            .map(|(values, field_types)| row_chunk(values, field_types))
-            .transpose()?;
-        let physical_row = physical_chunk.as_ref().map(|chunk| chunk.get_row(0));
         // Matched rows include unchanged rows; the record owner separately
         // counts touched and affected rows.
         let row_index = *matched as usize;
@@ -3768,7 +3760,7 @@ fn run_delete_with_physical(
         ctx,
         dml,
         delete_col_pos,
-        |catalog, row, _| {
+        |catalog, row, _, _| {
             processed_rows += 1;
             // Go `DeleteExec.removeRow`'s `AddAffectedRows(1)`.
             if records.write(
@@ -3976,7 +3968,7 @@ fn execute_physical_write_rows(
         ctx,
         dml,
         pruning,
-        |_, row, _| {
+        |_, row, _, _| {
             rows.push(row);
             Ok(())
         },
@@ -4011,7 +4003,12 @@ fn stream_physical_write_rows(
     ctx: &crate::StmtContext,
     dml: &super::physical_builder::DmlExec,
     pruning: Option<&tidb_planner_core_operator_physicalop::DeleteColPos>,
-    mut apply: impl FnMut(&mut SessionExtendedInfoSchema, PhysicalWriteRow, &[FieldType]) -> Result<(), DriverError>,
+    mut apply: impl FnMut(
+        &mut SessionExtendedInfoSchema,
+        PhysicalWriteRow,
+        &[FieldType],
+        tidb_chunk::row::Row<'_>,
+    ) -> Result<(), DriverError>,
 ) -> Result<Vec<FieldType>, DriverError> {
     let shape = PhysicalWriteShape::new(physical, catalog, database, name, pruning)?;
     super::physical_builder::execute_dml_source_writing(
@@ -4019,9 +4016,9 @@ fn stream_physical_write_rows(
         catalog,
         ctx,
         dml,
-        |catalog, row| {
+        |catalog, row, chunk_row| {
             let row = shape.row(row, ctx)?;
-            apply(catalog, row, &shape.field_types)
+            apply(catalog, row, &shape.field_types, chunk_row)
         },
     )?;
     Ok(shape.field_types)
