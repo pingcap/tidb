@@ -518,7 +518,7 @@ pub(crate) fn is_used_lock(function: &ScalarFunction, values: &[Datum], ctx: &dy
 /// Go `builtinGetVar*Sig`: the variable's name is a build-time constant and
 /// its value is converted onto the type the build declared.
 pub(crate) fn getvar(function: &ScalarFunction, ctx: &dyn Columns, _: Row<'_>) -> Result<Datum, EvalError> {
-    let (Some(var), Some(ret_type)) = (function.uservar_name(), function.ret_type.as_ref()) else {
+    let (Some(var), Some(ret_type)) = (function.uservar_name(), function.ret_type.as_deref()) else {
         return Err(EvalError::Unsupported("GETVAR has no constant variable name"));
     };
     let kind = match ret_type.eval_type() {

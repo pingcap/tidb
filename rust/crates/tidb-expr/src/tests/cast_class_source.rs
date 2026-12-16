@@ -104,7 +104,7 @@ fn build_cast_function_matches_go_for_every_target_and_argument() {
                     "{}:{}\t{}\t{},{}\t{slot}",
                     f.func_name.lowercase(),
                     pb_code(built.as_ref().expect("built")).as_str_name(),
-                    type_text(f.ret_type.as_ref().expect("typed")),
+                    type_text(f.ret_type.as_deref().expect("typed")),
                     f.collation.coercibility().0,
                     f.collation.repertoire().0,
                 )

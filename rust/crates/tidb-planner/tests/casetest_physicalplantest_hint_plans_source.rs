@@ -29,7 +29,7 @@ use tidb_planner_core_operator_physicalop::{PhysicalApply, PhysicalHashJoin, Phy
 ///   making Apply omit those methods.
 #[test]
 fn physical_apply_is_not_physical_join() {
-    let apply = PhysicalPlan::Apply(PhysicalApply::default());
+    let apply = PhysicalPlan::Apply(Box::new(PhysicalApply::default()));
     // Go: new(physicalop.PhysicalApply) does not implement base.PhysicalJoin.
     assert_eq!(apply.join_type(), None);
     assert_eq!(apply.inner_child_idx(), None);
@@ -37,7 +37,7 @@ fn physical_apply_is_not_physical_join() {
     // And a genuine hash join still DOES answer GetJoinType, showing the
     // boundary separates Apply from the join interface rather than being
     // absent entirely.
-    let join = PhysicalPlan::HashJoin(PhysicalHashJoin::default());
+    let join = PhysicalPlan::HashJoin(Box::new(PhysicalHashJoin::default()));
     assert_eq!(
         join.join_type(),
         Some(tidb_planner_core_base::LogicalJoinType::Inner)

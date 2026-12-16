@@ -118,7 +118,7 @@ pub(super) fn argument(index: usize, label: char, tp: FieldType) -> Expression {
         Some(value) => Expression::Constant(Constant::new(value, tp)),
         None => {
             let mut column = Column::default();
-            column.ret_type = Some(tp);
+            column.ret_type = Some(tidb_datatype::SharedFieldType::new(tp));
             column.id = index as i64 + 1;
             column.unique_id = index as i64 + 1;
             column.index = index as i64;
@@ -197,7 +197,7 @@ fn get_function_matches_go_for_every_ported_class() {
                 format!(
                     "{}\t{}\t{},{}\t{}",
                     pb_code(built.as_ref().expect("built")).as_str_name(),
-                    type_text(f.ret_type.as_ref().expect("typed")),
+                    type_text(f.ret_type.as_deref().expect("typed")),
                     f.collation.coercibility().0,
                     f.collation.repertoire().0,
                     slots.join(";")
@@ -231,7 +231,7 @@ fn get_function_matches_go_for_every_ported_class() {
 fn pb_code_is_the_signature_of_the_built_function() {
     let int = || {
         let mut column = Column::default();
-        column.ret_type = Some(FieldType::new(FieldTypeCode::LongLong));
+        column.ret_type = Some(tidb_datatype::SharedFieldType::new(FieldType::new(FieldTypeCode::LongLong)));
         Expression::Column(column)
     };
     let f = funcs("minus")
@@ -254,7 +254,7 @@ fn pb_code_is_the_signature_of_the_built_function() {
 #[test]
 fn a_signature_without_a_pb_decoder_keeps_its_pb_code() {
     let mut column = Column::default();
-    column.ret_type = Some(FieldType::new(FieldTypeCode::LongLong));
+    column.ret_type = Some(tidb_datatype::SharedFieldType::new(FieldType::new(FieldTypeCode::LongLong)));
     let f = funcs("grouping")
         .expect("grouping has a class")
         .get_function(
@@ -279,7 +279,7 @@ fn a_signature_without_a_pb_decoder_keeps_its_pb_code() {
 fn the_match_against_modifier_is_set_on_its_own_signature_only() {
     let string = || {
         let mut column = Column::default();
-        column.ret_type = Some(FieldType::new(FieldTypeCode::Varchar));
+        column.ret_type = Some(tidb_datatype::SharedFieldType::new(FieldType::new(FieldTypeCode::Varchar)));
         Expression::Column(column)
     };
     let escape = Expression::Constant(Constant::new(

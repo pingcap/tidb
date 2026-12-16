@@ -145,7 +145,7 @@ impl ApplyWorker {
                 let ty = col
                     .column
                     .ret_type
-                    .as_ref()
+                    .as_deref()
                     .expect("correlated column type");
                 let value = row.get_datum(col.column.index as usize, ty);
                 col.bind(value.clone());

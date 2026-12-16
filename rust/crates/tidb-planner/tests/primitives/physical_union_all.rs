@@ -31,10 +31,10 @@ fn mpp_requirement_is_the_mpp_union_over_mpp_children() {
     let mut base = BaseLogicalPlan::new(&allocator, LogicalUnionAll::TYPE, 0);
     base.set_children(vec![
         tidb_planner_core_operator_logicalop::LogicalPlan::TableDual(
-            tidb_planner_core_operator_logicalop::LogicalTableDual::new(
+            Box::new(tidb_planner_core_operator_logicalop::LogicalTableDual::new(
                 BaseLogicalPlan::new(&allocator, "TableDual", 0),
                 1,
-            ),
+            )),
         ),
     ]);
     let union = LogicalUnionAll::new(base);

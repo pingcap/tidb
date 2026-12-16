@@ -141,7 +141,7 @@ mod tests {
             column(tidb_model::column::EXTRA_HANDLE_ID),
             column(tidb_model::column::EXTRA_PHYS_TBL_ID),
         ])));
-        let mut plan = PhysicalPlan::TableScan(scan);
+        let mut plan = PhysicalPlan::TableScan(Box::new(scan));
         for _ in 0..2 {
             expand(&mut plan).unwrap();
             assert_eq!(

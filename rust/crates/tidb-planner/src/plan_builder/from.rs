@@ -923,7 +923,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // scalar or EXISTS subquery is planned and evaluated into a
             // constant; one that would replace the join with an apply or a
             // semi-join (`newPlan != joinPlan`) is refused.
-            let on_plan = LogicalPlan::Join(join_plan.clone());
+            let on_plan = LogicalPlan::Join(Box::new(join_plan.clone()));
             let on_plan_id = on_plan.id();
             let mut scratch = Self::clause_scratch(on);
             let (on_plan, lowered) = self.lower_scalar_subqueries(on_plan, &mut scratch)?;
@@ -948,14 +948,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     LogicalSelection::new(self.base(LogicalSelection::TYPE), on_condition);
                 selection
                     .base
-                    .set_children(vec![LogicalPlan::Join(join_plan)]);
-                return Ok(LogicalPlan::Selection(selection));
+                    .set_children(vec![LogicalPlan::Join(Box::new(join_plan))]);
+                return Ok(LogicalPlan::Selection(Box::new(selection)));
             }
             let builder = RealFunctionBuilder::new(self.ctx);
             let opts = SubstituteOptions::new(&builder);
             join_plan.attach_on_conds(&on_condition, &left_schema, &right_schema, &opts);
         }
-        Ok(LogicalPlan::Join(join_plan))
+        Ok(LogicalPlan::Join(Box::new(join_plan)))
     }
 
     /// Go `buildLateralJoin(ctx, leftPlan, rightPlan, joinNode)` (`:956`):
@@ -1077,7 +1077,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
 
         if let Some(on) = join_node.on.as_ref() {
             self.cur_clause = ClauseCode::On;
-            let on_plan = LogicalPlan::Apply(apply.clone());
+            let on_plan = LogicalPlan::Apply(Box::new(apply.clone()));
             let on_expr = self.rewrite_scalar_with_plan(
                 &Self::clause_scratch(on),
                 &on_plan,
@@ -1107,7 +1107,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             (&right_names, right_offset),
             self.ctx,
         );
-        Ok(LogicalPlan::Apply(apply))
+        Ok(LogicalPlan::Apply(Box::new(apply)))
     }
 
     /// Go `buildUsingClause(p, leftPlan, rightPlan, join)` (`:1104`).
@@ -1503,7 +1503,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .base
             .set_schema(Some(Schema::new(schema_columns)));
         mem_table.base.base.set_output_names(names);
-        LogicalPlan::MemTable(mem_table)
+        LogicalPlan::MemTable(Box::new(mem_table))
     }
 
     /// Go `checkRecursiveView(dbName, tableName)` (`:5487`), returning the
@@ -1829,10 +1829,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             projected.index = i as i64;
             proj_schema.push(Column::new(
                 column.unique_id,
-                column
+                (column
                     .ret_type
                     .clone()
-                    .unwrap_or_else(|| FieldType::new(FieldTypeCode::Unspecified)),
+                    .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(FieldType::new(FieldTypeCode::Unspecified)))).into_inner(),
             ));
             proj_exprs.push(Expression::Column(column.clone()));
         }
@@ -1844,7 +1844,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .base
             .set_schema(Some(Schema::new(proj_schema)));
         projection.base.base.set_output_names(proj_names);
-        Ok(LogicalPlan::Projection(projection))
+        Ok(LogicalPlan::Projection(Box::new(projection)))
     }
 
     /// Go setExtraPhysTblIDColsOnDataSource/addExtraPhysTblIDColumn4DS.
@@ -1941,7 +1941,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         lock.tbl_id2_phys_tbl_id_col = physical_columns;
         lock.tbl_id2_handle = tbl_id2_handle;
         lock.base.set_children(vec![src]);
-        Ok(LogicalPlan::Lock(lock))
+        Ok(LogicalPlan::Lock(Box::new(lock)))
     }
 }
 

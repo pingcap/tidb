@@ -52,7 +52,7 @@ impl ConditionChecker<'_> {
         self.length == UNSPECIFIED_LENGTH
             || self
                 .checker_col
-                .and_then(|col| col.ret_type.as_ref())
+                .and_then(|col| col.ret_type.as_deref())
                 .is_some_and(|ft| self.length == ft.flen())
     }
 
@@ -64,7 +64,7 @@ impl ConditionChecker<'_> {
             Expression::Column(column) => {
                 if column
                     .ret_type
-                    .as_ref()
+                    .as_deref()
                     .is_some_and(|ft| ft.eval_type() == EvalType::String)
                 {
                     return (false, true);
@@ -144,7 +144,7 @@ impl ConditionChecker<'_> {
                 if let Expression::Column(column) = &scalar.args[0] {
                     if column
                         .ret_type
-                        .as_ref()
+                        .as_deref()
                         .is_some_and(|ft| ft.eval_type() == EvalType::String)
                     {
                         return (false, true);

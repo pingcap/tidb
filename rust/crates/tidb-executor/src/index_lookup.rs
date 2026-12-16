@@ -479,7 +479,7 @@ impl IndexLookUpExecutor {
             && (index.global || (!scan.by_items.is_empty() && !ctx.static_partition_prune()));
         let handle_len = if v.common_handle_cols.is_empty() { 1 } else { v.common_handle_cols.len() };
         let mut index_output_offsets = Vec::new();
-        let mut index_types = Vec::new();
+        let mut index_types: Vec<FieldType> = Vec::new();
         let mut by_items = Vec::new();
         for item in &scan.by_items {
             let tidb_expr::expression::Expression::Column(column) = &item.expr else {
@@ -493,7 +493,7 @@ impl IndexLookUpExecutor {
             index_output_offsets.push(position as u32);
             let mut key = column.clone();
             key.index = by_items.len() as i64;
-            index_types.push(column.ret_type.clone().unwrap_or_else(|| FieldType::new(tidb_datatype::FieldTypeCode::Null)));
+            index_types.push(column.ret_type.as_deref().map_or_else(|| FieldType::new(tidb_datatype::FieldTypeCode::Null), FieldType::clone));
             by_items.push(tidb_expression_aggregation::ByItems {
                 expr: tidb_expr::expression::Expression::Column(key),
                 desc: item.desc,
@@ -508,7 +508,7 @@ impl IndexLookUpExecutor {
         }
         if is_common_handle {
             index_types.extend(handle_cols.iter().map(|column| {
-                column.ret_type.clone().unwrap_or_else(|| FieldType::new(tidb_datatype::FieldTypeCode::Null))
+                column.ret_type.as_deref().map_or_else(|| FieldType::new(tidb_datatype::FieldTypeCode::Null), FieldType::clone)
             }));
         } else {
             index_types.push(FieldType::new(tidb_datatype::FieldTypeCode::LongLong));
@@ -1693,7 +1693,7 @@ fn get_handle(
             let mut rtp = shared.handle_cols[i]
                 .ret_type
                 .clone()
-                .unwrap_or_else(|| FieldType::new(tidb_datatype::FieldTypeCode::Null));
+                .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(FieldType::new(tidb_datatype::FieldTypeCode::Null)));
             // Go: a version-0 common handle's index entry stores a string
             // column under the binary collation.
             if tidb_datatype::new_collation_enabled()

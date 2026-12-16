@@ -222,11 +222,11 @@ impl LogicalTopN {
                 is_partial: false,
             };
             limit.base.set_children(vec![child]);
-            return LogicalPlan::Limit(limit);
+            return LogicalPlan::Limit(Box::new(limit));
         }
         let mut topn = self;
         topn.base.set_children(vec![child]);
-        LogicalPlan::TopN(topn)
+        LogicalPlan::TopN(Box::new(topn))
     }
 
     /// Go `LogicalTopN.ExplainInfo()` (`logical_top_n.go:50`).

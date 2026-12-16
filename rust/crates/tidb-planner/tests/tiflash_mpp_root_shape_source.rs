@@ -31,24 +31,24 @@ use tidb_planner_core_operator_physicalop::physical_table_reader::ReadReqType;
 
 fn mpp_reader_over_sender(sender_id: i32) -> PhysicalTableReader {
     let scan_base = BasePhysicalPlan::with_id(8, "TableScan", 0);
-    let scan = PhysicalPlan::TableScan(PhysicalTableScan {
+    let scan = PhysicalPlan::TableScan(Box::new(PhysicalTableScan {
         base: scan_base,
         store_type: StoreType::TiFlash,
         ..PhysicalTableScan::default()
-    });
+    }));
     let mut sender_base = BasePhysicalPlan::with_id(sender_id, "ExchangeSender", 0);
     sender_base.set_children(vec![scan]);
     PhysicalTableReader {
         base: BasePhysicalPlan::with_id(5, "TableReader", 0),
         table_plan: Some(Box::new(PhysicalPlan::ExchangeSender(
-            PhysicalExchangeSender {
+            Box::new(PhysicalExchangeSender {
                 base: sender_base,
                 exchange_type: ExchangeType::PassThrough,
                 hash_cols: Vec::new(),
                 compression_mode: Default::default(),
                 target_tasks: Vec::new(),
                 tasks: Vec::new(),
-            },
+            }),
         ))),
         store_type: StoreType::TiFlash,
         is_common_handle: false,

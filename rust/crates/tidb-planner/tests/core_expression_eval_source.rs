@@ -275,7 +275,7 @@ fn cast_ret_type_clones_share_nothing_across_builds() {
     let Expression::ScalarFunction(first) = built else {
         panic!("cast(a as signed) builds a scalar function")
     };
-    let first_ret = first.ret_type.as_ref().expect("ret type present");
+    let first_ret = first.ret_type.as_deref().expect("ret type present");
     assert_ne!(
         std::ptr::from_ref(first_ret),
         std::ptr::from_ref(&target),
@@ -299,7 +299,7 @@ fn cast_ret_type_clones_share_nothing_across_builds() {
     let Expression::ScalarFunction(second) = rebuilt else {
         panic!("second cast(a as signed) builds a scalar function")
     };
-    let second_ret = second.ret_type.as_ref().expect("ret type present");
+    let second_ret = second.ret_type.as_deref().expect("ret type present");
     assert_eq!(second_ret.code(), FieldTypeCode::LongLong);
     assert!(second_ret.flags() & FieldTypeFlags::NOT_NULL == 0);
     assert!(second_ret.flags() & FieldTypeFlags::UNSIGNED == 0);

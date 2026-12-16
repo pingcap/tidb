@@ -336,11 +336,11 @@ pub fn exhaust_physical_plans_4_logical_selection_with_mpp(
             );
             base.base.set_stats(stats.clone());
             base.set_children_req_props(vec![Some(child_prop)]);
-            PhysicalPlan::Selection(PhysicalSelection {
+            PhysicalPlan::Selection(Box::new(PhysicalSelection {
                 base,
                 conditions: p.conditions.clone(),
                 from_data_source: false,
-            })
+            }))
         })
         .collect()
 }
@@ -364,11 +364,11 @@ pub fn exhaust_physical_plans_4_logical_union_scan(
     );
     base.base.set_stats(p.base.base.stats_info().cloned());
     base.set_children_req_props(vec![Some(child_prop)]);
-    vec![PhysicalPlan::UnionScan(PhysicalUnionScan {
+    vec![PhysicalPlan::UnionScan(Box::new(PhysicalUnionScan {
         base,
         conditions: p.conditions.clone(),
         handle_cols: p.handle_cols.clone(),
-    })]
+    }))]
 }
 
 /// Go `physicalop.PhysicalProjection` (`physical_projection.go`, whole
@@ -498,12 +498,12 @@ pub fn exhaust_physical_plans_4_logical_projection_with_mpp(
             base.base.set_stats(stats.clone());
             base.base.set_schema_shared(p.base.base.schema_shared().cloned());
             base.set_children_req_props(vec![Some(child_prop)]);
-            PhysicalPlan::Projection(PhysicalProjection {
+            PhysicalPlan::Projection(Box::new(PhysicalProjection {
                 base,
                 exprs: p.exprs.clone(),
                 calculate_no_delay: p.calculate_no_delay,
                 avoid_column_evaluator: false,
-            })
+            }))
         })
         .collect()
 }
@@ -862,7 +862,7 @@ impl ColWithCmpFuncManager {
                         target.clone(),
                         tidb_expr::expression::Expression::Constant(tidb_expr::constant::Constant::new(
                             value.clone(),
-                            target_type.clone(),
+                            target_type.clone().into_inner(),
                         )),
                     ],
                 )
@@ -1117,11 +1117,11 @@ fn get_physical_sort(
         no_cop_push_down: prop.no_cop_push_down,
         ..PhysicalProperty::default()
     };
-    PhysicalPlan::Sort(PhysicalSort {
+    PhysicalPlan::Sort(Box::new(PhysicalSort {
         base: sort_base(sort, prop.expected_cnt, allocator, skew_ratio, child_prop),
         by_items: sort.by_items.clone(),
         is_partial_sort: false,
-    })
+    }))
 }
 
 /// Go `getNominalSort`: requests the written order (a column, or the single
@@ -1139,11 +1139,11 @@ fn get_nominal_sort(
         no_cop_push_down: req_prop.no_cop_push_down,
         ..PhysicalProperty::default()
     };
-    Some(PhysicalPlan::NominalSort(NominalSort {
+    Some(PhysicalPlan::NominalSort(Box::new(NominalSort {
         base: sort_base(sort, child_prop.expected_cnt, allocator, skew_ratio, child_prop),
         by_items: sort.by_items.clone(),
         only_column,
-    }))
+    })))
 }
 
 /// Go `getNominalSortSimple`: the MPP arm, columns only.
@@ -1159,11 +1159,11 @@ fn get_nominal_sort_simple(
     }
     let mut child_prop = req_prop.clone_essential_fields();
     child_prop.sort_items = sort_items;
-    Some(PhysicalPlan::NominalSort(NominalSort {
+    Some(PhysicalPlan::NominalSort(Box::new(NominalSort {
         base: sort_base(sort, req_prop.expected_cnt, allocator, skew_ratio, child_prop),
         by_items: sort.by_items.clone(),
         only_column: true,
-    }))
+    })))
 }
 
 /// Go `GetPropByOrderByItemsContainScalarFunc`: the sort property a column
@@ -1186,7 +1186,7 @@ pub fn get_prop_by_order_by_items_contain_scalar_func(
                 let (column, desc) = function.get_single_column(item.desc)?;
                 let not_null = column
                     .ret_type
-                    .as_ref()
+                    .as_deref()
                     .is_some_and(|ft| ft.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL));
                 if desc != item.desc && !not_null {
                     return None;
@@ -1346,14 +1346,14 @@ pub fn exhaust_physical_plans_4_logical_limit(
         base.base.set_stats(p.base.base.stats_info().cloned());
         base.base.set_schema(p.base.schema_or_child_schema().cloned());
         base.set_children_req_props(vec![Some(result_prop.clone())]);
-        ret.push(PhysicalPlan::Limit(PhysicalLimit {
+        ret.push(PhysicalPlan::Limit(Box::new(PhysicalLimit {
             base,
             partition_by: p.partition_by.clone(),
             offset: p.offset,
             count: p.count,
             prefix_col: None,
             prefix_len: 0,
-        }));
+        })));
     }
     ret
 }
@@ -1802,10 +1802,10 @@ pub fn find_best_task_4_logical_table_dual(
         .set_schema(Some(p.base.base.schema().cloned().unwrap_or_default()));
     base.base
         .set_output_names_shared(p.base.base.output_names_shared().cloned());
-    let dual = PhysicalPlan::TableDual(PhysicalTableDual {
+    let dual = PhysicalPlan::TableDual(Box::new(PhysicalTableDual {
         base,
         row_count: p.row_count,
-    });
+    }));
     let mut root = RootTask::default();
     root.set_plan(dual);
     Task::Root(root)
@@ -1876,7 +1876,7 @@ pub fn exhaust_physical_plans_4_logical_max_one_row(
         no_cop_push_down: prop.no_cop_push_down,
         ..PhysicalProperty::default()
     })]);
-    vec![PhysicalPlan::MaxOneRow(PhysicalMaxOneRow { base })]
+    vec![PhysicalPlan::MaxOneRow(Box::new(PhysicalMaxOneRow { base }))]
 }
 
 /// Go `physicalop.PhysicalCTEStorage` (`type PhysicalCTEStorage
@@ -2066,7 +2066,7 @@ pub fn find_best_task_4_logical_cte(
     base.base.set_schema_shared(p.base.base.schema_shared().cloned());
     base.base
         .set_output_names_shared(p.base.base.output_names_shared().cloned());
-    let physical = PhysicalPlan::CTE(PhysicalCTE {
+    let physical = PhysicalPlan::CTE(Box::new(PhysicalCTE {
         base,
         seed_plan: Box::new(seed_plan.deep_clone()),
         recur_plan: class
@@ -2078,7 +2078,7 @@ pub fn find_best_task_4_logical_cte(
         cte: p.cte.as_ref().unwrap().clone(),
         cte_as_name: p.cte_as_name.clone(),
         cte_name: p.cte_name.clone(),
-    });
+    }));
     drop(class);
 
     let task = if prop.is_flash_prop()
@@ -2150,10 +2150,10 @@ pub fn find_best_task_4_logical_cte_table(
     let mut base = BasePhysicalPlan::new(allocator, tidb_planner_core_operator_logicalop::LogicalCTETable::TYPE, 0);
     base.base.set_stats(p.base.base.stats_info().cloned());
     base.base.set_schema_shared(p.base.base.schema_shared().cloned());
-    let cte_table = PhysicalPlan::CTETable(PhysicalCTETable {
+    let cte_table = PhysicalPlan::CTETable(Box::new(PhysicalCTETable {
         base,
         id_for_storage: p.id_for_storage,
-    });
+    }));
     let mut root = RootTask::default();
     root.set_plan(cte_table);
     Task::Root(root)
@@ -2206,11 +2206,11 @@ pub fn find_best_task_4_logical_show(
     let mut base = BasePhysicalPlan::new(allocator, tidb_planner_core_operator_logicalop::LogicalShow::TYPE, 0);
     base.base.set_stats(Some(StatsInfo::new(1.0, [])));
     base.base.set_schema_shared(p.base.base.schema_shared().cloned());
-    let show = PhysicalPlan::Show(PhysicalShow {
+    let show = PhysicalPlan::Show(Box::new(PhysicalShow {
         base,
         contents: p.contents.clone(),
         extractor: p.extractor.clone(),
-    });
+    }));
     let mut root = RootTask::default();
     root.set_plan(show);
     Task::Root(root)
@@ -2231,10 +2231,10 @@ pub fn find_best_task_4_logical_show_ddl_jobs(
     let mut base = BasePhysicalPlan::new(allocator, tidb_planner_core_operator_logicalop::LogicalShowDDLJobs::TYPE, 0);
     base.base.set_stats(Some(StatsInfo::new(1.0, [])));
     base.base.set_schema_shared(p.base.base.schema_shared().cloned());
-    let show = PhysicalPlan::ShowDDLJobs(PhysicalShowDDLJobs {
+    let show = PhysicalPlan::ShowDDLJobs(Box::new(PhysicalShowDDLJobs {
         base,
         job_number: p.job_number,
-    });
+    }));
     let mut root = RootTask::default();
     root.set_plan(show);
     Task::Root(root)
@@ -2294,12 +2294,12 @@ pub fn exhaust_physical_plans_4_logical_lock(
     let mut base = BasePhysicalPlan::new(allocator, tidb_planner_core_operator_logicalop::LogicalLock::TYPE, 0);
     base.base.set_stats(stats);
     base.set_children_req_props(vec![Some(child_prop)]);
-    vec![PhysicalPlan::Lock(PhysicalLock {
+    vec![PhysicalPlan::Lock(Box::new(PhysicalLock {
         base,
         lock: p.lock.clone(),
         tbl_id2_handle: p.tbl_id2_handle.clone(),
         tbl_id2_phys_tbl_id_col: p.tbl_id2_phys_tbl_id_col.clone(),
-    })]
+    }))]
 }
 
 /// Go `physicalop.PhysicalUnionAll` (`physical_union_all.go`, whole file):
@@ -2367,7 +2367,7 @@ pub fn exhaust_physical_plans_4_logical_union_all(
     base.base.set_stats(stats.clone());
     base.base.set_schema_shared(p.base.base.schema_shared().cloned());
     base.set_children_req_props(ch_req_props);
-    let mut plans = vec![PhysicalPlan::UnionAll(PhysicalUnionAll { base, mpp })];
+    let mut plans = vec![PhysicalPlan::UnionAll(Box::new(PhysicalUnionAll { base, mpp }))];
     // Go `ExhaustPhysicalPlans4LogicalUnionAll`: with MPP allowed and a root
     // requirement, a second `PhysicalUnionAll{Mpp: true}` candidate is
     // constructed right after the root one (its children are then refused by
@@ -2392,10 +2392,10 @@ pub fn exhaust_physical_plans_4_logical_union_all(
         mpp_base.base.set_stats(stats);
         mpp_base.base.set_schema_shared(p.base.base.schema_shared().cloned());
         mpp_base.set_children_req_props(mpp_ch_req_props);
-        plans.push(PhysicalPlan::UnionAll(PhysicalUnionAll {
+        plans.push(PhysicalPlan::UnionAll(Box::new(PhysicalUnionAll {
             base: mpp_base,
             mpp: true,
-        }));
+        })));
     }
     plans
 }
@@ -2524,7 +2524,7 @@ pub fn exhaust_physical_plans_4_logical_sequence(
             base.base.set_stats(p.base.base.stats_info().cloned());
             base.base.set_schema(seq_schema.clone());
             base.set_children_req_props(child_reqs);
-            PhysicalPlan::Sequence(PhysicalSequence { base })
+            PhysicalPlan::Sequence(Box::new(PhysicalSequence { base }))
         })
         .collect()
 }
@@ -2542,12 +2542,12 @@ pub fn exhaust_physical_plans_4_logical_cte(
     base.base.set_stats(p.base.base.stats_info().cloned());
     base.base.set_schema_shared(p.base.base.schema_shared().cloned());
     base.set_children_req_props(vec![Some(prop.clone_essential_fields())]);
-    vec![PhysicalPlan::CTEStorage(PhysicalCTEStorage {
+    vec![PhysicalPlan::CTEStorage(Box::new(PhysicalCTEStorage {
         base,
         cte: p.cte.clone().expect("LogicalCTE.Cte for CTE storage"),
         cte_as_name: p.cte_as_name.clone(),
         cte_name: p.cte_name.clone(),
-    })]
+    }))]
 }
 
 /// Go `physicalop.PhysicalApply` (`physical_apply.go`, whole file): the
@@ -2819,7 +2819,7 @@ impl PhysicalTableReader {
         let plan_part_info = table_scan.plan_part_info.clone();
         Ok(Self {
             base,
-            table_plan: Some(Box::new(PhysicalPlan::TableScan(table_scan))),
+            table_plan: Some(Box::new(PhysicalPlan::TableScan(Box::new(table_scan)))),
             store_type,
             is_common_handle,
             read_req_type: ReadReqType::Cop,
@@ -3978,14 +3978,14 @@ pub fn get_phys_limits(
         base.base.set_stats(topn.base.base.stats_info().cloned());
         base.base.set_schema(topn.base.schema_or_child_schema().cloned());
         base.set_children_req_props(vec![Some(result_prop.clone())]);
-        ret.push(PhysicalPlan::Limit(PhysicalLimit {
+        ret.push(PhysicalPlan::Limit(Box::new(PhysicalLimit {
             base,
             partition_by: topn.partition_by.clone(),
             offset: topn.offset,
             count: topn.count,
             prefix_col: None,
             prefix_len: 0,
-        }));
+        })));
     }
     ret
 }
@@ -4108,7 +4108,7 @@ pub fn get_phys_top_n(
             base.base.set_stats(topn.base.base.stats_info().cloned());
             base.base.set_schema(topn.base.schema_or_child_schema().cloned());
             base.set_children_req_props(vec![Some(result_prop)]);
-            ret.push(PhysicalPlan::TopN(PhysicalTopN {
+            ret.push(PhysicalPlan::TopN(Box::new(PhysicalTopN {
                 base,
                 by_items: topn.by_items.clone(),
                 partition_by: topn.partition_by.clone(),
@@ -4118,7 +4118,7 @@ pub fn get_phys_top_n(
                 prefix_len: 0,
                 allow_projection_push_down,
                 heavy_function_optimize,
-            }));
+            })));
         }
     }
     for tp in all_task_types {
@@ -4137,7 +4137,7 @@ pub fn get_phys_top_n(
         base.base.set_stats(topn.base.base.stats_info().cloned());
         base.base.set_schema(topn.base.schema_or_child_schema().cloned());
         base.set_children_req_props(vec![Some(result_prop.clone())]);
-        ret.push(PhysicalPlan::TopN(PhysicalTopN {
+        ret.push(PhysicalPlan::TopN(Box::new(PhysicalTopN {
             base,
             by_items: topn.by_items.clone(),
             partition_by: topn.partition_by.clone(),
@@ -4147,7 +4147,7 @@ pub fn get_phys_top_n(
             prefix_len: 0,
             allow_projection_push_down,
             heavy_function_optimize,
-        }));
+        })));
         if tp == TaskType::CopMultiRead {
             if let Some(advisory_sort_items) = &advisory_sort_items {
                 let mut advisory_prop = result_prop.clone_essential_fields();
@@ -4160,7 +4160,7 @@ pub fn get_phys_top_n(
                 base.base.set_stats(topn.base.base.stats_info().cloned());
                 base.base.set_schema(topn.base.schema_or_child_schema().cloned());
                 base.set_children_req_props(vec![Some(advisory_prop)]);
-                ret.push(PhysicalPlan::TopN(PhysicalTopN {
+                ret.push(PhysicalPlan::TopN(Box::new(PhysicalTopN {
                     base,
                     by_items: topn.by_items.clone(),
                     partition_by: topn.partition_by.clone(),
@@ -4170,7 +4170,7 @@ pub fn get_phys_top_n(
                     prefix_len: 0,
                     allow_projection_push_down,
                     heavy_function_optimize,
-                }));
+                })));
             }
         }
     }
@@ -4199,7 +4199,7 @@ pub fn get_phys_top_n(
                 base.base.set_stats(topn.base.base.stats_info().cloned());
                 base.base.set_schema(topn.base.schema_or_child_schema().cloned());
                 base.set_children_req_props(vec![Some(result_prop)]);
-                ret.push(PhysicalPlan::TopN(PhysicalTopN {
+                ret.push(PhysicalPlan::TopN(Box::new(PhysicalTopN {
                     base,
                     by_items: topn.by_items.clone(),
                     partition_by: topn.partition_by.clone(),
@@ -4209,7 +4209,7 @@ pub fn get_phys_top_n(
                     prefix_len: 0,
                     allow_projection_push_down,
                     heavy_function_optimize,
-                }));
+                })));
             }
         }
     }
@@ -4444,12 +4444,12 @@ pub fn get_hash_aggs_with_mpp_options(
         base.base.set_stats(stats);
         base.base.set_schema_shared(agg.base.base.schema_shared().cloned());
         base.set_children_req_props(vec![Some(child_prop)]);
-        hash_aggs.push(PhysicalPlan::HashAgg(PhysicalHashAgg {
+        hash_aggs.push(PhysicalPlan::HashAgg(Box::new(PhysicalHashAgg {
             base,
             agg_funcs: agg.agg_funcs.clone(),
             group_by_items: agg.group_by_items.clone(),
             ..PhysicalHashAgg::default()
-        }));
+        })));
     }
 
     // Go `getHashAggs` admits the TiFlash candidates only when the
@@ -4515,7 +4515,7 @@ fn get_mpp_hash_aggs(
         if mode == AggMppRunMode::Mpp1Phase {
             adjust_final_count_for_mpp(&mut agg_funcs);
         }
-        PhysicalPlan::HashAgg(PhysicalHashAgg {
+        PhysicalPlan::HashAgg(Box::new(PhysicalHashAgg {
             base,
             agg_funcs,
             group_by_items: agg.group_by_items.clone(),
@@ -4524,7 +4524,7 @@ fn get_mpp_hash_aggs(
             enable_3_stage_distinct_agg,
             enable_3_stage_multi_distinct_agg,
             tiflash_pre_agg_mode: tiflash_pre_agg_mode.to_owned(),
-        })
+        }))
     };
 
     // Go checks `validMppAgg` on the aggregates that run whole in TiFlash
@@ -4843,11 +4843,11 @@ pub fn get_stream_aggs(
                 base.base.set_stats(stats);
                 base.base.set_schema_shared(agg.base.base.schema_shared().cloned());
                 base.set_children_req_props(vec![Some(child)]);
-                PhysicalPlan::StreamAgg(PhysicalStreamAgg {
+                PhysicalPlan::StreamAgg(Box::new(PhysicalStreamAgg {
                     base,
                     agg_funcs: agg.agg_funcs.clone(),
                     group_by_items: agg.group_by_items.clone(),
-                })
+                }))
             };
             // Go 5d9691285f3: a second candidate asks its child for a skip
             // scan over the grouping key, in the direction the aggregates need.
@@ -4912,11 +4912,11 @@ pub fn get_stream_aggs(
                 base.base.set_stats(stats);
                 base.base.set_schema_shared(agg.base.base.schema_shared().cloned());
                 base.set_children_req_props(vec![Some(child_prop)]);
-                stream_aggs.push(PhysicalPlan::StreamAgg(PhysicalStreamAgg {
+                stream_aggs.push(PhysicalPlan::StreamAgg(Box::new(PhysicalStreamAgg {
                     base,
                     agg_funcs: agg.agg_funcs.clone(),
                     group_by_items: agg.group_by_items.clone(),
-                }));
+                })));
             }
         }
     }
@@ -4974,7 +4974,7 @@ pub fn get_skip_scan_agg_requirement(
             // ENUM and SET extrema use name order; TIMESTAMP extrema can
             // compare local times whose order differs from the UTC index
             // order at DST transitions.
-            if col.ret_type.as_ref().is_some_and(|tp| {
+            if col.ret_type.as_deref().is_some_and(|tp| {
                 matches!(
                     tp.code(),
                     tidb_datatype::FieldTypeCode::Enum
@@ -5216,14 +5216,14 @@ fn physical_window(
     base.base.set_stats(stats);
     base.base.set_schema_shared(window.base.base.schema_shared().cloned());
     base.set_children_req_props(vec![Some(child_prop)]);
-    PhysicalPlan::Window(PhysicalWindow {
+    PhysicalPlan::Window(Box::new(PhysicalWindow {
         base,
         window_func_descs: window.window_func_descs.clone(),
         partition_by: window.partition_by.clone(),
         order_by: window.order_by.clone(),
         frame: window.frame.clone(),
         store_tp,
-    })
+    }))
 }
 
 /// Go `physicalop.ExhaustPhysicalPlans4LogicalWindow`
@@ -5315,96 +5315,96 @@ pub struct InsertSelectOutput {
 #[derive(Clone, Debug)]
 pub enum PhysicalPlan {
     /// Go `physicalop.PhysicalShuffle`.
-    Shuffle(PhysicalShuffle),
+    Shuffle(Box<PhysicalShuffle>),
     /// Go `physicalop.PhysicalShuffleReceiverStub`.
-    ShuffleReceiver(PhysicalShuffleReceiverStub),
+    ShuffleReceiver(Box<PhysicalShuffleReceiverStub>),
     /// Grouping-level projections for ROLLUP.
-    Expand(expand::PhysicalExpand),
+    Expand(Box<expand::PhysicalExpand>),
     /// Go `physicalop.PhysicalSelection`.
-    Selection(PhysicalSelection),
+    Selection(Box<PhysicalSelection>),
     /// Go `physicalop.PhysicalProjection`.
-    Projection(PhysicalProjection),
+    Projection(Box<PhysicalProjection>),
     /// Go `physicalop.PhysicalHashJoin`.
-    HashJoin(PhysicalHashJoin),
+    HashJoin(Box<PhysicalHashJoin>),
     /// Go `physicalop.PhysicalMergeJoin`.
-    MergeJoin(PhysicalMergeJoin),
+    MergeJoin(Box<PhysicalMergeJoin>),
     /// Go's three index-join execution variants, which share cache-rebuild
     /// behavior.
-    IndexJoin(PhysicalIndexJoin),
+    IndexJoin(Box<PhysicalIndexJoin>),
     /// Go `physicalop.PhysicalIndexHashJoin`.
-    IndexHashJoin(PhysicalIndexHashJoin),
+    IndexHashJoin(Box<PhysicalIndexHashJoin>),
     /// Go `physicalop.PhysicalSort`.
-    Sort(PhysicalSort),
+    Sort(Box<PhysicalSort>),
     /// Go `physicalop.PhysicalLimit`.
-    Limit(PhysicalLimit),
+    Limit(Box<PhysicalLimit>),
     /// Go `physicalop.PhysicalTableScan`.
-    TableScan(PhysicalTableScan),
+    TableScan(Box<PhysicalTableScan>),
     /// Go `physicalop.PhysicalTableSample`.
-    TableSample(PhysicalTableSample),
+    TableSample(Box<PhysicalTableSample>),
     /// Go `physicalop.PhysicalMemTable`.
-    MemTable(PhysicalMemTable),
+    MemTable(Box<PhysicalMemTable>),
     /// Go `physicalop.PhysicalTableDual`.
-    TableDual(PhysicalTableDual),
+    TableDual(Box<PhysicalTableDual>),
     /// Go `physicalop.PhysicalMaxOneRow`.
-    MaxOneRow(PhysicalMaxOneRow),
+    MaxOneRow(Box<PhysicalMaxOneRow>),
     /// Go `physicalop.NominalSort`.
-    NominalSort(NominalSort),
+    NominalSort(Box<NominalSort>),
     /// Go `physicalop.PhysicalCTE`.
-    CTE(PhysicalCTE),
+    CTE(Box<PhysicalCTE>),
     /// Go `physicalop.PhysicalCTEStorage`.
-    CTEStorage(PhysicalCTEStorage),
+    CTEStorage(Box<PhysicalCTEStorage>),
     /// Go `physicalop.PhysicalCTESink`.
-    CTESink(PhysicalCTESink),
+    CTESink(Box<PhysicalCTESink>),
     /// Go `physicalop.PhysicalCTESource`.
-    CTESource(PhysicalCTESource),
+    CTESource(Box<PhysicalCTESource>),
     /// Go `physicalop.PhysicalCTETable`.
-    CTETable(PhysicalCTETable),
+    CTETable(Box<PhysicalCTETable>),
     /// Go `physicalop.PhysicalShow`.
-    Show(PhysicalShow),
+    Show(Box<PhysicalShow>),
     /// Go `physicalop.PhysicalShowDDLJobs`.
-    ShowDDLJobs(PhysicalShowDDLJobs),
+    ShowDDLJobs(Box<PhysicalShowDDLJobs>),
     /// Go `physicalop.PhysicalLock`.
-    Lock(PhysicalLock),
+    Lock(Box<PhysicalLock>),
     /// Go `physicalop.PhysicalUnionAll`.
-    UnionAll(PhysicalUnionAll),
+    UnionAll(Box<PhysicalUnionAll>),
     /// Go `physicalop.PhysicalSequence`.
-    Sequence(PhysicalSequence),
+    Sequence(Box<PhysicalSequence>),
     /// Go `physicalop.PhysicalCalcFoundRows`.
-    CalcFoundRows(physical_calc_found_rows::PhysicalCalcFoundRows),
+    CalcFoundRows(Box<physical_calc_found_rows::PhysicalCalcFoundRows>),
     /// Go `physicalop.PhysicalApply`.
-    Apply(PhysicalApply),
+    Apply(Box<PhysicalApply>),
     /// Go `physicalop.PhysicalTableReader`.
-    TableReader(PhysicalTableReader),
+    TableReader(Box<PhysicalTableReader>),
     /// Go `physicalop.PhysicalExchangeSender`.
-    ExchangeSender(PhysicalExchangeSender),
+    ExchangeSender(Box<PhysicalExchangeSender>),
     /// Go `physicalop.PhysicalExchangeReceiver`.
-    ExchangeReceiver(PhysicalExchangeReceiver),
+    ExchangeReceiver(Box<PhysicalExchangeReceiver>),
     /// Go `physicalop.PhysicalIndexScan` (planning slice).
-    IndexScan(PhysicalIndexScan),
+    IndexScan(Box<PhysicalIndexScan>),
     /// Go `physicalop.PhysicalIndexReader`.
-    IndexReader(PhysicalIndexReader),
+    IndexReader(Box<PhysicalIndexReader>),
     /// Go `PhysicalIndexLookUpReader`.
-    IndexLookUpReader(PhysicalIndexLookUpReader),
+    IndexLookUpReader(Box<PhysicalIndexLookUpReader>),
     /// Go `physicalop.PhysicalLocalIndexLookUp`.
-    LocalIndexLookUp(PhysicalLocalIndexLookUp),
+    LocalIndexLookUp(Box<PhysicalLocalIndexLookUp>),
     /// Go `physicalop.PointGetPlan`.
-    PointGet(PointGetPlan),
+    PointGet(Box<PointGetPlan>),
     /// Go `physicalop.BatchPointGetPlan`.
-    BatchPointGet(BatchPointGetPlan),
+    BatchPointGet(Box<BatchPointGetPlan>),
     /// Go `physicalop.PhysicalIndexMergeReader`.
-    IndexMergeReader(PhysicalIndexMergeReader),
+    IndexMergeReader(Box<PhysicalIndexMergeReader>),
     /// Go `Insert`/`Update`/`Delete` cached roots.
-    Dml(PhysicalDmlRoot),
+    Dml(Box<PhysicalDmlRoot>),
     /// Go `physicalop.PhysicalTopN` (planning slice).
-    TopN(PhysicalTopN),
+    TopN(Box<PhysicalTopN>),
     /// Go `physicalop.PhysicalHashAgg` (planning slice).
-    HashAgg(PhysicalHashAgg),
+    HashAgg(Box<PhysicalHashAgg>),
     /// Go `physicalop.PhysicalStreamAgg` (planning slice).
-    StreamAgg(PhysicalStreamAgg),
+    StreamAgg(Box<PhysicalStreamAgg>),
     /// Go `physicalop.PhysicalWindow`.
-    Window(PhysicalWindow),
+    Window(Box<PhysicalWindow>),
     /// Go `physicalop.PhysicalUnionScan`.
-    UnionScan(PhysicalUnionScan),
+    UnionScan(Box<PhysicalUnionScan>),
 }
 
 impl tidb_planner_core_base::PhysicalPlanHandle for PhysicalPlan {
@@ -5423,6 +5423,26 @@ impl tidb_planner_core_base::PhysicalPlanHandle for PhysicalPlan {
 }
 
 impl PhysicalPlan {
+    /// The `PhysicalIndexJoin` an `IndexJoin` node is, or an `IndexHashJoin`
+    /// embeds (Go's `PhysicalIndexHashJoin` embeds `PhysicalIndexJoin`).
+    #[must_use]
+    pub fn index_join(&self) -> Option<&PhysicalIndexJoin> {
+        match self {
+            Self::IndexJoin(join) => Some(join),
+            Self::IndexHashJoin(hash) => Some(&hash.physical_index_join),
+            _ => None,
+        }
+    }
+
+    /// [`Self::index_join`], mutably.
+    pub fn index_join_mut(&mut self) -> Option<&mut PhysicalIndexJoin> {
+        match self {
+            Self::IndexJoin(join) => Some(join),
+            Self::IndexHashJoin(hash) => Some(&mut hash.physical_index_join),
+            _ => None,
+        }
+    }
+
     /// The shared physical base of whichever operator this is.
     #[must_use]
     pub const fn base(&self) -> &BasePhysicalPlan {
@@ -5844,7 +5864,12 @@ impl PhysicalPlan {
                 expressions(&mut result, &op.right_conditions);
                 expressions(&mut result, &op.other_conditions);
             }
-            Self::IndexJoin(op) | Self::IndexHashJoin(PhysicalIndexHashJoin { physical_index_join: op, .. }) => {
+            Self::IndexJoin(op) => {
+                expressions(&mut result, &op.left_conditions);
+                expressions(&mut result, &op.right_conditions);
+            }
+            Self::IndexHashJoin(hash) => {
+                let op = &hash.physical_index_join;
                 expressions(&mut result, &op.left_conditions);
                 expressions(&mut result, &op.right_conditions);
             }
@@ -6076,18 +6101,18 @@ impl PhysicalPlan {
             }
         }
         match self {
-            Self::Selection(op) => Self::Selection(PhysicalSelection {
+            Self::Selection(op) => Self::Selection(Box::new(PhysicalSelection {
                 base: base_of(&op.base),
                 conditions: op.conditions.clone(),
                 from_data_source: op.from_data_source,
-            }),
-            Self::Projection(op) => Self::Projection(PhysicalProjection {
+            })),
+            Self::Projection(op) => Self::Projection(Box::new(PhysicalProjection {
                 base: base_of(&op.base),
                 exprs: op.exprs.clone(),
                 calculate_no_delay: op.calculate_no_delay,
                 avoid_column_evaluator: op.avoid_column_evaluator,
-            }),
-            Self::HashJoin(op) => Self::HashJoin(PhysicalHashJoin {
+            })),
+            Self::HashJoin(op) => Self::HashJoin(Box::new(PhysicalHashJoin {
                 base: base_of(&op.base),
                 concurrency: op.concurrency,
                 join_type: op.join_type,
@@ -6104,8 +6129,8 @@ impl PhysicalPlan {
                 default_values: op.default_values.clone(),
                 store_tp: op.store_tp,
                 mpp_shuffle_join: op.mpp_shuffle_join,
-            }),
-            Self::MergeJoin(op) => Self::MergeJoin(PhysicalMergeJoin {
+            })),
+            Self::MergeJoin(op) => Self::MergeJoin(Box::new(PhysicalMergeJoin {
                 base: base_of(&op.base),
                 join_type: op.join_type,
                 left_join_keys: op.left_join_keys.clone(),
@@ -6117,26 +6142,26 @@ impl PhysicalPlan {
                 default_values: op.default_values.clone(),
                 desc: op.desc,
                 compare_funcs: op.compare_funcs.clone(),
-            }),
-            Self::IndexJoin(op) => Self::IndexJoin(index_join_of(op)),
-            Self::IndexHashJoin(op) => Self::IndexHashJoin(PhysicalIndexHashJoin {
+            })),
+            Self::IndexJoin(op) => Self::IndexJoin(Box::new(index_join_of(op))),
+            Self::IndexHashJoin(op) => Self::IndexHashJoin(Box::new(PhysicalIndexHashJoin {
                 physical_index_join: index_join_of(&op.physical_index_join),
                 keep_outer_order: op.keep_outer_order,
-            }),
-            Self::Sort(op) => Self::Sort(PhysicalSort {
+            })),
+            Self::Sort(op) => Self::Sort(Box::new(PhysicalSort {
                 base: base_of(&op.base),
                 by_items: op.by_items.clone(),
                 is_partial_sort: op.is_partial_sort,
-            }),
-            Self::Limit(op) => Self::Limit(PhysicalLimit {
+            })),
+            Self::Limit(op) => Self::Limit(Box::new(PhysicalLimit {
                 base: base_of(&op.base),
                 partition_by: op.partition_by.clone(),
                 offset: op.offset,
                 count: op.count,
                 prefix_col: op.prefix_col,
                 prefix_len: op.prefix_len,
-            }),
-            Self::TableScan(op) => Self::TableScan(PhysicalTableScan {
+            })),
+            Self::TableScan(op) => Self::TableScan(Box::new(PhysicalTableScan {
                 table: op.table.clone(),
                 columns: op.columns.clone(),
                 handle_idx: op.handle_idx.clone(),
@@ -6174,35 +6199,35 @@ impl PhysicalPlan {
                 handle_cols: op.handle_cols.clone(),
                 prop: op.prop.clone(),
                 is_temporary: op.is_temporary,
-            }),
-            Self::TableSample(op) => Self::TableSample(PhysicalTableSample {
+            })),
+            Self::TableSample(op) => Self::TableSample(Box::new(PhysicalTableSample {
                 base: base_of(&op.base),
                 table_sample_info: op.table_sample_info.clone(),
                 table_info: op.table_info.clone(),
                 physical_table_id: op.physical_table_id,
                 desc: op.desc,
-            }),
-            Self::MemTable(op) => Self::MemTable(PhysicalMemTable {
+            })),
+            Self::MemTable(op) => Self::MemTable(Box::new(PhysicalMemTable {
                 base: base_of(&op.base),
                 db_name: op.db_name.clone(),
                 table: op.table.clone(),
                 columns: op.columns.clone(),
                 query_time_range: op.query_time_range.clone(),
                 extractor: op.extractor.clone(),
-            }),
-            Self::TableDual(op) => Self::TableDual(PhysicalTableDual {
+            })),
+            Self::TableDual(op) => Self::TableDual(Box::new(PhysicalTableDual {
                 base: base_of(&op.base),
                 row_count: op.row_count,
-            }),
-            Self::MaxOneRow(op) => Self::MaxOneRow(PhysicalMaxOneRow {
+            })),
+            Self::MaxOneRow(op) => Self::MaxOneRow(Box::new(PhysicalMaxOneRow {
                 base: base_of(&op.base),
-            }),
-            Self::NominalSort(op) => Self::NominalSort(NominalSort {
+            })),
+            Self::NominalSort(op) => Self::NominalSort(Box::new(NominalSort {
                 base: base_of(&op.base),
                 by_items: op.by_items.clone(),
                 only_column: op.only_column,
-            }),
-            Self::CTE(op) => Self::CTE(PhysicalCTE {
+            })),
+            Self::CTE(op) => Self::CTE(Box::new(PhysicalCTE {
                 base: base_of(&op.base),
                 seed_plan: Box::new(op.seed_plan.deep_clone()),
                 recur_plan: op
@@ -6213,14 +6238,14 @@ impl PhysicalPlan {
                 cte: op.cte.clone(),
                 cte_as_name: op.cte_as_name.clone(),
                 cte_name: op.cte_name.clone(),
-            }),
-            Self::CTEStorage(op) => Self::CTEStorage(PhysicalCTEStorage {
+            })),
+            Self::CTEStorage(op) => Self::CTEStorage(Box::new(PhysicalCTEStorage {
                 base: base_of(&op.base),
                 cte: op.cte.clone(),
                 cte_as_name: op.cte_as_name.clone(),
                 cte_name: op.cte_name.clone(),
-            }),
-            Self::CTESink(op) => Self::CTESink(PhysicalCTESink {
+            })),
+            Self::CTESink(op) => Self::CTESink(Box::new(PhysicalCTESink {
                 base: base_of(&op.base),
                 id_for_storage: op.id_for_storage,
                 // Go's `Clone` leaves the tasks to fragment generation.
@@ -6229,43 +6254,43 @@ impl PhysicalPlan {
                 compression_mode: op.compression_mode,
                 cte_sink_num: op.cte_sink_num,
                 cte_source_num: op.cte_source_num,
-            }),
-            Self::CTESource(op) => Self::CTESource(PhysicalCTESource {
+            })),
+            Self::CTESource(op) => Self::CTESource(Box::new(PhysicalCTESource {
                 base: base_of(&op.base),
                 id_for_storage: op.id_for_storage,
                 cte_sink_num: op.cte_sink_num,
                 cte_source_num: op.cte_source_num,
-            }),
-            Self::CTETable(op) => Self::CTETable(PhysicalCTETable {
+            })),
+            Self::CTETable(op) => Self::CTETable(Box::new(PhysicalCTETable {
                 base: base_of(&op.base),
                 id_for_storage: op.id_for_storage,
-            }),
-            Self::Show(op) => Self::Show(PhysicalShow {
+            })),
+            Self::Show(op) => Self::Show(Box::new(PhysicalShow {
                 base: base_of(&op.base),
                 contents: op.contents.clone(),
                 extractor: op.extractor.clone(),
-            }),
-            Self::ShowDDLJobs(op) => Self::ShowDDLJobs(PhysicalShowDDLJobs {
+            })),
+            Self::ShowDDLJobs(op) => Self::ShowDDLJobs(Box::new(PhysicalShowDDLJobs {
                 base: base_of(&op.base),
                 job_number: op.job_number,
-            }),
-            Self::Lock(op) => Self::Lock(PhysicalLock {
+            })),
+            Self::Lock(op) => Self::Lock(Box::new(PhysicalLock {
                 base: base_of(&op.base),
                 lock: op.lock.clone(),
                 tbl_id2_handle: op.tbl_id2_handle.clone(),
                 tbl_id2_phys_tbl_id_col: op.tbl_id2_phys_tbl_id_col.clone(),
-            }),
-            Self::UnionAll(op) => Self::UnionAll(PhysicalUnionAll {
+            })),
+            Self::UnionAll(op) => Self::UnionAll(Box::new(PhysicalUnionAll {
                 base: base_of(&op.base),
                 mpp: op.mpp,
-            }),
-            Self::Sequence(op) => Self::Sequence(PhysicalSequence {
+            })),
+            Self::Sequence(op) => Self::Sequence(Box::new(PhysicalSequence {
                 base: base_of(&op.base),
-            }),
-            Self::CalcFoundRows(op) => Self::CalcFoundRows(physical_calc_found_rows::PhysicalCalcFoundRows {
+            })),
+            Self::CalcFoundRows(op) => Self::CalcFoundRows(Box::new(physical_calc_found_rows::PhysicalCalcFoundRows {
                 base: base_of(&op.base),
-            }),
-            Self::Apply(op) => Self::Apply(PhysicalApply {
+            })),
+            Self::Apply(op) => Self::Apply(Box::new(PhysicalApply {
                 hash_join: PhysicalHashJoin {
                     base: base_of(&op.hash_join.base),
                     concurrency: op.hash_join.concurrency,
@@ -6289,8 +6314,8 @@ impl PhysicalPlan {
                 keep_order: op.keep_order,
                 outer_schema: op.outer_schema.clone(),
                 no_decorrelate: op.no_decorrelate,
-            }),
-            Self::TableReader(op) => Self::TableReader(PhysicalTableReader {
+            })),
+            Self::TableReader(op) => Self::TableReader(Box::new(PhysicalTableReader {
                 base: base_of(&op.base),
                 table_plan: op.table_plan.clone(),
                 store_type: op.store_type,
@@ -6298,8 +6323,8 @@ impl PhysicalPlan {
                 read_req_type: op.read_req_type,
                 plan_part_info: op.plan_part_info.clone(),
                 table_scan_and_partition_infos: op.table_scan_and_partition_infos.clone(),
-            }),
-            Self::ExchangeSender(op) => Self::ExchangeSender(PhysicalExchangeSender {
+            })),
+            Self::ExchangeSender(op) => Self::ExchangeSender(Box::new(PhysicalExchangeSender {
                 base: base_of(&op.base),
                 exchange_type: op.exchange_type,
                 hash_cols: op.hash_cols.clone(),
@@ -6308,12 +6333,12 @@ impl PhysicalPlan {
                 // `Tasks`) to fragment generation.
                 target_tasks: Vec::new(),
                 tasks: Vec::new(),
-            }),
-            Self::ExchangeReceiver(op) => Self::ExchangeReceiver(PhysicalExchangeReceiver {
+            })),
+            Self::ExchangeReceiver(op) => Self::ExchangeReceiver(Box::new(PhysicalExchangeReceiver {
                 base: base_of(&op.base),
                 tasks: Vec::new(),
-            }),
-            Self::IndexScan(op) => Self::IndexScan(PhysicalIndexScan {
+            })),
+            Self::IndexScan(op) => Self::IndexScan(Box::new(PhysicalIndexScan {
                 // Go `plan-cache-clone:"shallow"`.
                 used_stats_info: op.used_stats_info.clone(),
                 columns: op.columns.clone(),
@@ -6348,14 +6373,14 @@ impl PhysicalPlan {
                 prop: op.prop.clone(),
                 pk_is_handle_col: op.pk_is_handle_col.clone(),
                 is_temporary: op.is_temporary,
-            }),
-            Self::IndexReader(op) => Self::IndexReader(PhysicalIndexReader {
+            })),
+            Self::IndexReader(op) => Self::IndexReader(Box::new(PhysicalIndexReader {
                 output_columns: op.output_columns.clone(),
                 base: base_of(&op.base),
                 index_plan: op.index_plan.clone(),
                 plan_part_info: op.plan_part_info.clone(),
-            }),
-            Self::IndexLookUpReader(op) => Self::IndexLookUpReader(PhysicalIndexLookUpReader {
+            })),
+            Self::IndexLookUpReader(op) => Self::IndexLookUpReader(Box::new(PhysicalIndexLookUpReader {
                 base: base_of(&op.base),
                 index_plan: op.index_plan.clone(),
                 table_plan: op.table_plan.clone(),
@@ -6367,12 +6392,12 @@ impl PhysicalPlan {
                 paging: op.paging,
                 pushed_limit: op.pushed_limit,
                 plan_part_info: op.plan_part_info.clone(),
-            }),
-            Self::LocalIndexLookUp(op) => Self::LocalIndexLookUp(PhysicalLocalIndexLookUp {
+            })),
+            Self::LocalIndexLookUp(op) => Self::LocalIndexLookUp(Box::new(PhysicalLocalIndexLookUp {
                 base: base_of(&op.base),
                 index_handle_offsets: op.index_handle_offsets.clone(),
-            }),
-            Self::PointGet(op) => Self::PointGet(PointGetPlan {
+            })),
+            Self::PointGet(op) => Self::PointGet(Box::new(PointGetPlan {
                 base: base_of(&op.base),
                 table_id: op.table_id,
                 tbl_info: op.tbl_info.clone(),
@@ -6385,8 +6410,8 @@ impl PhysicalPlan {
                 select_lock: op.select_lock,
                 masking_exprs: op.masking_exprs.clone(),
                 exec_memo: op.exec_memo.clone(),
-            }),
-            Self::BatchPointGet(op) => Self::BatchPointGet(BatchPointGetPlan {
+            })),
+            Self::BatchPointGet(op) => Self::BatchPointGet(Box::new(BatchPointGetPlan {
                 base: base_of(&op.base),
                 table_id: op.table_id,
                 index_id: op.index_id,
@@ -6401,8 +6426,8 @@ impl PhysicalPlan {
                 lock: op.lock,
                 select_lock: op.select_lock,
                 masking_exprs: op.masking_exprs.clone(),
-            }),
-            Self::IndexMergeReader(op) => Self::IndexMergeReader(PhysicalIndexMergeReader {
+            })),
+            Self::IndexMergeReader(op) => Self::IndexMergeReader(Box::new(PhysicalIndexMergeReader {
                 base: base_of(&op.base),
                 partial_plans_raw: op.partial_plans_raw.clone(),
                 table_plan: op.table_plan.clone(),
@@ -6413,8 +6438,8 @@ impl PhysicalPlan {
                 keep_order: op.keep_order,
                 plan_part_info: op.plan_part_info.clone(),
                 handle_cols: op.handle_cols.clone(),
-            }),
-            Self::Dml(op) => Self::Dml(PhysicalDmlRoot {
+            })),
+            Self::Dml(op) => Self::Dml(Box::new(PhysicalDmlRoot {
                 base: base_of(&op.base),
                 go_operator: op.go_operator.clone(),
                 explain_info: op.explain_info.clone(),
@@ -6431,8 +6456,8 @@ impl PhysicalPlan {
                 insert_expressions: op.insert_expressions.clone(),
                 plan_id: op.plan_id,
                 exec_memo: ExecMemo::default(),
-            }),
-            Self::TopN(op) => Self::TopN(PhysicalTopN {
+            })),
+            Self::TopN(op) => Self::TopN(Box::new(PhysicalTopN {
                 base: base_of(&op.base),
                 by_items: op.by_items.clone(),
                 partition_by: op.partition_by.clone(),
@@ -6442,8 +6467,8 @@ impl PhysicalPlan {
                 prefix_len: op.prefix_len,
                 allow_projection_push_down: op.allow_projection_push_down,
                 heavy_function_optimize: op.heavy_function_optimize,
-            }),
-            Self::HashAgg(op) => Self::HashAgg(PhysicalHashAgg {
+            })),
+            Self::HashAgg(op) => Self::HashAgg(Box::new(PhysicalHashAgg {
                 base: base_of(&op.base),
                 agg_funcs: op.agg_funcs.clone(),
                 group_by_items: op.group_by_items.clone(),
@@ -6452,45 +6477,45 @@ impl PhysicalPlan {
                 enable_3_stage_distinct_agg: op.enable_3_stage_distinct_agg,
                 enable_3_stage_multi_distinct_agg: op.enable_3_stage_multi_distinct_agg,
                 tiflash_pre_agg_mode: op.tiflash_pre_agg_mode.clone(),
-            }),
-            Self::StreamAgg(op) => Self::StreamAgg(PhysicalStreamAgg {
+            })),
+            Self::StreamAgg(op) => Self::StreamAgg(Box::new(PhysicalStreamAgg {
                 base: base_of(&op.base),
                 agg_funcs: op.agg_funcs.clone(),
                 group_by_items: op.group_by_items.clone(),
-            }),
-            Self::ShuffleReceiver(op) => Self::ShuffleReceiver(PhysicalShuffleReceiverStub {
+            })),
+            Self::ShuffleReceiver(op) => Self::ShuffleReceiver(Box::new(PhysicalShuffleReceiverStub {
                 base: base_of(&op.base),
                 data_source: op.data_source.clone(),
                 receiver: tidb_goruntime::sync::Mutex::new(op.receiver.lock().unwrap().clone()),
-            }),
-            Self::Shuffle(op) => Self::Shuffle(PhysicalShuffle {
+            })),
+            Self::Shuffle(op) => Self::Shuffle(Box::new(PhysicalShuffle {
                 base: base_of(&op.base),
                 concurrency: op.concurrency,
                 tails: op.tails.clone(),
                 data_sources: op.data_sources.clone(),
                 splitter_type: op.splitter_type,
                 by_item_arrays: op.by_item_arrays.clone(),
-            }),
-            Self::UnionScan(op) => Self::UnionScan(PhysicalUnionScan {
+            })),
+            Self::UnionScan(op) => Self::UnionScan(Box::new(PhysicalUnionScan {
                 base: base_of(&op.base),
                 conditions: op.conditions.clone(),
                 handle_cols: op.handle_cols.clone(),
-            }),
-            Self::Window(op) => Self::Window(PhysicalWindow {
+            })),
+            Self::Window(op) => Self::Window(Box::new(PhysicalWindow {
                 base: base_of(&op.base),
                 window_func_descs: op.window_func_descs.clone(),
                 partition_by: op.partition_by.clone(),
                 order_by: op.order_by.clone(),
                 frame: op.frame.clone(),
                 store_tp: op.store_tp,
-            }),
-            Self::Expand(op) => Self::Expand(expand::PhysicalExpand {
+            })),
+            Self::Expand(op) => Self::Expand(Box::new(expand::PhysicalExpand {
                 base: base_of(&op.base),
                 grouping_id_col: op.grouping_id_col.clone(),
                 grouping_sets: op.grouping_sets.clone(),
                 level_exprs: op.level_exprs.clone(),
                 extra_grouping_col_names: op.extra_grouping_col_names.clone(),
-            }),
+            })),
         }
     }
 
@@ -6721,8 +6746,12 @@ fn visit_physical_correlated_columns_mut(
             expressions(&mut op.right_conditions, visitor);
             expressions(&mut op.other_conditions, visitor);
         }
-        PhysicalPlan::IndexJoin(op)
-        | PhysicalPlan::IndexHashJoin(PhysicalIndexHashJoin { physical_index_join: op, .. }) => {
+        PhysicalPlan::IndexJoin(op) => {
+            expressions(&mut op.left_conditions, visitor);
+            expressions(&mut op.right_conditions, visitor);
+        }
+        PhysicalPlan::IndexHashJoin(hash) => {
+            let op = &mut hash.physical_index_join;
             expressions(&mut op.left_conditions, visitor);
             expressions(&mut op.right_conditions, visitor);
         }

@@ -356,7 +356,7 @@ fn replace_eq_condition_with_true(
             {
                 if let Ok(expression) = builder.new_function(
                     function.func_name.lowercase(),
-                    function.ret_type.clone(),
+                    function.ret_type.clone().map(tidb_datatype::SharedFieldType::into_inner),
                     rewritten,
                 ) {
                     return expression;
@@ -507,7 +507,7 @@ fn try_replace_column(
     if !replaced {
         return (false, false, condition.clone());
     }
-    match builder.new_function(name, function.ret_type.clone(), args) {
+    match builder.new_function(name, function.ret_type.clone().map(tidb_datatype::SharedFieldType::into_inner), args) {
         Ok(expression) => (true, false, expression),
         Err(_) => (false, false, condition.clone()),
     }

@@ -339,7 +339,7 @@ fn get_potential_eq_or_in_col_offset_in(
             } else {
                 return -1;
             };
-            let column_type = column.ret_type.as_ref();
+            let column_type = column.ret_type.as_deref();
             if column_type.is_some_and(|ft| ft.eval_type() == tidb_datatype::EvalType::String)
                 && !tidb_datatype::compatible_collate(
                     column_type.map_or("", |ft| ft.collation_name()),
@@ -381,7 +381,7 @@ fn get_potential_eq_or_in_col_offset_in(
             let Expression::Column(c) = &f.args[0] else {
                 return -1;
             };
-            let column_type = c.ret_type.as_ref();
+            let column_type = c.ret_type.as_deref();
             if column_type.is_some_and(|ft| ft.eval_type() == tidb_datatype::EvalType::String)
                 && !tidb_datatype::compatible_collate(
                     column_type.map_or("", |ft| ft.collation_name()),
@@ -540,7 +540,7 @@ fn points_to_eq_or_in_cond(
     let ret_type = col
         .ret_type
         .clone()
-        .unwrap_or_else(|| tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong));
+        .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)));
     let ctx = tidb_exprctx::NoColumns;
     let mut args: Vec<Expression> = vec![Expression::Column(col.clone())];
     let mut or_args: Vec<Expression> = Vec::new();
@@ -550,13 +550,13 @@ fn points_to_eq_or_in_cond(
             or_args.push(tidb_expr::new_function::new_function_internal(
                 &ctx,
                 "isnull",
-                ret_type.clone(),
+                ret_type.clone().into_inner(),
                 vec![Expression::Column(col.clone())],
             )?);
         } else {
             args.push(Expression::Constant(tidb_expr::constant::Constant::new(
                 points[i].value.clone(),
-                ret_type.clone(),
+                ret_type.clone().into_inner(),
             )));
         }
         i += 2;
@@ -567,7 +567,7 @@ fn points_to_eq_or_in_cond(
         result = Some(tidb_expr::new_function::new_function_internal(
             &ctx,
             func_name,
-            ret_type.clone(),
+            ret_type.clone().into_inner(),
             args,
         )?);
     }
@@ -580,7 +580,7 @@ fn points_to_eq_or_in_cond(
     if or_args.len() == 1 {
         return or_args.into_iter().next();
     }
-    tidb_expr::new_function::new_function_internal(&ctx, "or", ret_type, or_args)
+    tidb_expr::new_function::new_function_internal(&ctx, "or", ret_type.into_inner(), or_args)
 }
 
 /// Go `ExtractEqAndInCondition`'s product.
@@ -703,7 +703,7 @@ pub fn extract_eq_and_in_condition_in<'a, C: std::borrow::Borrow<Expression>>(
         }
         // Multiple eq/in for one column: intersect their points.
         let default_col_type;
-        let col_type = match cols[offset].ret_type.as_ref() {
+        let col_type = match cols[offset].ret_type.as_deref() {
             Some(ft) => ft,
             None => {
                 default_col_type =
@@ -763,7 +763,7 @@ pub fn extract_eq_and_in_condition_in<'a, C: std::borrow::Borrow<Expression>>(
         }
         let col_collation = cols[i]
             .ret_type
-            .as_ref()
+            .as_deref()
             .map_or(tidb_charset::Collation::Binary, |ft| ft.collation());
         match all_single_points(std::mem::take(&mut points[i]), col_collation) {
             None => {
@@ -815,7 +815,7 @@ pub fn extract_eq_and_in_condition_in<'a, C: std::borrow::Borrow<Expression>>(
         let is_full_length = lengths[i] == UNSPECIFIED_LENGTH
             || cols[i]
                 .ret_type
-                .as_ref()
+                .as_deref()
                 .is_some_and(|ft| lengths[i] == ft.flen());
         if !is_full_length {
             filters.push(access.clone());
@@ -1189,7 +1189,7 @@ pub fn detach_simple_cond_and_build_range_for_index_in(
 > {
     let new_tp_slice: Vec<tidb_datatype::FieldType> = cols
         .iter()
-        .map(|col| match col.ret_type.as_ref() {
+        .map(|col| match col.ret_type.as_deref() {
             Some(ft) => super::ranger::new_field_type(ft),
             None => super::ranger::new_field_type(&tidb_datatype::FieldType::new(
                 tidb_datatype::FieldTypeCode::LongLong,
@@ -2044,7 +2044,7 @@ fn detach_cond_and_build_range(
 ) -> Result<DetachRangeResult, super::points::PointBuilderError> {
     let new_tp_slice: Vec<tidb_datatype::FieldType> = cols
         .iter()
-        .map(|col| match col.ret_type.as_ref() {
+        .map(|col| match col.ret_type.as_deref() {
             Some(ft) => super::ranger::new_field_type(ft),
             None => super::ranger::new_field_type(&tidb_datatype::FieldType::new(
                 tidb_datatype::FieldTypeCode::LongLong,
@@ -2766,9 +2766,9 @@ fn eval_virtual_expr_at(
         match expression {
             Expression::Column(column) => Expression::Constant(tidb_expr::constant::Constant::new(
                 value.clone(),
-                column.ret_type.clone().unwrap_or_else(|| {
-                    tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)
-                }),
+                (column.ret_type.clone().unwrap_or_else(|| {
+                    tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong))
+                })).into_inner(),
             )),
             Expression::ScalarFunction(function) => {
                 let mut rewritten = function.clone();
@@ -2831,10 +2831,10 @@ pub fn add_gc_column4_eq_cond(
     let ret_type = cols[0]
         .ret_type
         .clone()
-        .unwrap_or_else(|| tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong));
+        .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)));
     let constant = Expression::Constant(tidb_expr::constant::Constant::new(
         evaluated.clone(),
-        ret_type.clone(),
+        ret_type.clone().into_inner(),
     ));
     access_cond[0] = Some(eq_function(
         Expression::Column(cols[0].clone()),
@@ -2872,11 +2872,11 @@ pub fn add_gc_column4_in_cond(
     let shard_type = cols[0]
         .ret_type
         .clone()
-        .unwrap_or_else(|| tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong));
+        .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)));
     let column_type = in_column
         .ret_type
         .clone()
-        .unwrap_or_else(|| tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong));
+        .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)));
     let mut and_or: Option<Expression> = None;
     for member in &function.args[1..] {
         let Expression::Constant(constant) = member else {
@@ -2887,7 +2887,7 @@ pub fn add_gc_column4_in_cond(
         let shard_value = eval_virtual_expr_at(virtual_expr, &constant.value)?;
         let shard_constant = Expression::Constant(tidb_expr::constant::Constant::new(
             shard_value,
-            shard_type.clone(),
+            shard_type.clone().into_inner(),
         ));
         let shard_eq = eq_function(
             Expression::Column(cols[0].clone()),

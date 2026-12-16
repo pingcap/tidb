@@ -410,7 +410,7 @@ fn build_masking_exprs_for_point_get(
         // metadata, including integer width, string length/charset and temporal
         // precision. Scalar real expressions produce float64 datums even for
         // FLOAT columns."
-        let (Some(masked_type), Some(col_type)) = (masked.static_type(), col.ret_type.as_ref()) else {
+        let (Some(masked_type), Some(col_type)) = (masked.static_type(), col.ret_type.as_deref()) else {
             return Err(());
         };
         let not_null = tidb_datatype::FieldTypeFlags::NOT_NULL;
@@ -659,7 +659,7 @@ fn build_fast_point_physical_plan(
             base.base.set_schema(Some(schema));
             base.base.set_output_names(names);
             return Ok(Some(tidb_planner_core_operator_physicalop::PhysicalPlan::TableDual(
-                tidb_planner_core_operator_physicalop::PhysicalTableDual::new(base, 0),
+                Box::new(tidb_planner_core_operator_physicalop::PhysicalTableDual::new(base, 0)),
             )));
         }
         let mut base =
@@ -673,7 +673,7 @@ fn build_fast_point_physical_plan(
             base.base.set_output_names(names);
         let ranges = closed_point_ranges(&batch.key_values);
         return Ok(Some(tidb_planner_core_operator_physicalop::PhysicalPlan::BatchPointGet(
-            tidb_planner_core_operator_physicalop::BatchPointGetPlan {
+            Box::new(tidb_planner_core_operator_physicalop::BatchPointGetPlan {
                 masking_exprs: None,
                 base,
                 table_id: table.table_id(),
@@ -690,7 +690,7 @@ fn build_fast_point_physical_plan(
                 desc: false,
                 lock: select_lock.is_some(),
                 select_lock,
-            },
+            }),
         )));
     }
 
@@ -723,7 +723,7 @@ fn build_fast_point_physical_plan(
             base.base.set_schema(Some(schema));
             base.base.set_output_names(names);
             return Ok(Some(tidb_planner_core_operator_physicalop::PhysicalPlan::TableDual(
-                tidb_planner_core_operator_physicalop::PhysicalTableDual::new(base, 0),
+                Box::new(tidb_planner_core_operator_physicalop::PhysicalTableDual::new(base, 0)),
             )));
         }
         return Ok(None);
@@ -789,7 +789,7 @@ fn build_fast_point_physical_plan(
         .has_parameters()
         .then_some(tidb_planner_core_operator_physicalop::range_rebuild::PointRangeRebuild::Constants(constants));
     Ok(Some(tidb_planner_core_operator_physicalop::PhysicalPlan::PointGet(
-        tidb_planner_core_operator_physicalop::PointGetPlan {
+        Box::new(tidb_planner_core_operator_physicalop::PointGetPlan {
             masking_exprs: None,
             base,
             table_id: table.table_id(),
@@ -809,7 +809,7 @@ fn build_fast_point_physical_plan(
             lock: select_lock.is_some(),
             select_lock,
             exec_memo: Default::default(),
-        },
+        }),
     )))
 }
 

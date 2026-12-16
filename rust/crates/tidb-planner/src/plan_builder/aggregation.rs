@@ -1428,7 +1428,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             )
             .map_err(|error| PlanError::internal(format!("{error}")))?;
             let mut output = column.clone();
-            output.ret_type = Some(descriptor.ret_type().clone());
+            output.ret_type = Some(tidb_datatype::SharedFieldType::new(descriptor.ret_type().clone()));
             output.index = schema_columns.len() as i64;
             schema_columns.push(output);
             output_names.push(names.get(index).cloned().unwrap_or_default());
@@ -1451,7 +1451,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 )
                 .map_err(|error| PlanError::internal(format!("{error}")))?;
                 let mut output = column.clone();
-                output.ret_type = Some(descriptor.ret_type().clone());
+                output.ret_type = Some(tidb_datatype::SharedFieldType::new(descriptor.ret_type().clone()));
                 output.index = schema_columns.len() as i64;
                 schema_columns.push(output);
                 output_names.push(full_names.get(index).cloned().unwrap_or_default());
@@ -1468,7 +1468,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 .update_not_null_flag_4_ret_type(has_group_by, all_aggs_first_row)
                 .map_err(|error| PlanError::internal(format!("{error}")))?;
             if let Some(column) = schema_columns.get_mut(index) {
-                column.ret_type = Some(descriptor.ret_type().clone());
+                column.ret_type = Some(tidb_datatype::SharedFieldType::new(descriptor.ret_type().clone()));
             }
         }
 
@@ -1497,7 +1497,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .base
             .set_schema(Some(Schema::new(schema_columns)));
         aggregation.base.base.set_output_names(output_names);
-        Ok((LogicalPlan::Aggregation(aggregation), agg_index_map))
+        Ok((LogicalPlan::Aggregation(Box::new(aggregation)), agg_index_map))
     }
 
     /// Go `buildDistinct(child, length)` (`logical_plan_builder.go:1966`): a
@@ -1547,7 +1547,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // since the return type of first_row is not always the same as the
             // column arg of first_row." (`:1994`)
             let mut output = column.clone();
-            output.ret_type = Some(descriptor.ret_type().clone());
+            output.ret_type = Some(tidb_datatype::SharedFieldType::new(descriptor.ret_type().clone()));
             columns.push(output);
             descriptors.push(descriptor);
         }
@@ -1562,7 +1562,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         aggregation.base.set_children(vec![child]);
         aggregation.base.base.set_schema(Some(Schema::new(columns)));
         aggregation.base.base.set_output_names_shared(Some(names));
-        Ok(LogicalPlan::Aggregation(aggregation))
+        Ok(LogicalPlan::Aggregation(Box::new(aggregation)))
     }
 
     /// Go `buildSortWithCheck(ctx, p, byItems, aggMapper, windowMapper,

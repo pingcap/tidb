@@ -405,7 +405,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     .base
                     .set_schema(Some(Schema::new(output_columns)));
                 projection.base.base.set_output_names(output_names);
-                LogicalPlan::Projection(projection)
+                LogicalPlan::Projection(Box::new(projection))
             }
         }
     }

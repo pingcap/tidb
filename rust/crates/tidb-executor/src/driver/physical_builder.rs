@@ -3188,7 +3188,7 @@ fn build_index_join(
         .map(|(index, (left, right))| {
             let collation = inner_keys
                 .get(index)
-                .and_then(|inner| inner.ret_type.as_ref())
+                .and_then(|inner| inner.ret_type.as_deref())
                 .filter(|field_type| field_type.eval_type() == tidb_datatype::EvalType::String)
                 .map(FieldType::collation);
             join_equality_with_collation(
@@ -3200,7 +3200,7 @@ fn build_index_join(
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let key_flags = |key: &tidb_expr::column::Column| key.ret_type.as_ref().map_or(0, FieldType::raw_flags);
+    let key_flags = |key: &tidb_expr::column::Column| key.ret_type.as_deref().map_or(0, FieldType::raw_flags);
     let hash_key_flags: Vec<(u64, u64)> = left_keys
         .iter()
         .zip(right_keys)
@@ -3245,8 +3245,8 @@ fn build_index_join(
             .map(|column| {
                 column
                     .ret_type
-                    .clone()
-                    .unwrap_or_else(|| FieldType::new(FieldTypeCode::LongLong))
+                    .as_deref()
+                    .map_or_else(|| FieldType::new(FieldTypeCode::LongLong), tidb_datatype::FieldType::clone)
             })
             .collect()
     };
@@ -3747,14 +3747,14 @@ fn build_hash_join_v2_from_child_execs(
         let mut left_type = left.ret_field_types()[key.left].clone().with_flags(
             join.left_join_keys[index]
                 .ret_type
-                .as_ref()
+                .as_deref()
                 .ok_or_else(|| DriverError::unsupported("a left hash join key has no type"))?
                 .flags(),
         );
         let mut right_type = right.ret_field_types()[key.right].clone().with_flags(
             join.right_join_keys[index]
                 .ret_type
-                .as_ref()
+                .as_deref()
                 .ok_or_else(|| DriverError::unsupported("a right hash join key has no type"))?
                 .flags(),
         );
@@ -4101,7 +4101,7 @@ fn join_key_offsets(
             // collation `CheckAndDeriveCollationFromExprs` derives from both.
             let fallback = left_key
                 .ret_type
-                .as_ref()
+                .as_deref()
                 .map_or(tidb_charset::Collation::Binary, |ty| ty.collation());
             let collation = tidb_expr::collation_derive::check_and_derive_collation_from_exprs(
                 "",
@@ -5170,7 +5170,7 @@ fn build_partial_index_worker(
     let index_schema = scan.base.base.schema().ok_or_else(|| DriverError::unsupported("the index scan has no schema"))?;
     // Go `buildIndexScanOutputOffsets`.
     let mut output_offsets = Vec::new();
-    let mut ret_types = Vec::new();
+    let mut ret_types: Vec<FieldType> = Vec::new();
     let mut by_items = Vec::new();
     for item in &scan.by_items {
         let Expression::Column(column) = &item.expr else {
@@ -5182,11 +5182,11 @@ fn build_partial_index_worker(
             .position(|candidate| candidate.id == column.id)
             .ok_or_else(|| DriverError::unsupported("Not found order by related columns in indexScan.schema"))?;
         output_offsets.push(position as u32);
-        let field_type = column.ret_type.clone().unwrap_or_else(|| FieldType::new(tidb_datatype::FieldTypeCode::Null));
+        let field_type = column.ret_type.clone().unwrap_or_else(|| tidb_datatype::SharedFieldType::new(FieldType::new(tidb_datatype::FieldTypeCode::Null)));
         let mut key = column.clone();
         key.index = by_items.len() as i64;
-        key.ret_type = Some(field_type.clone());
-        ret_types.push(field_type);
+        ret_types.push(FieldType::clone(&field_type));
+        key.ret_type = Some(field_type);
         by_items.push(ByItems { expr: Expression::Column(key), desc: item.desc });
     }
     let index_columns = index.columns.len();
@@ -5198,7 +5198,7 @@ fn build_partial_index_worker(
     // Go `getRetTpsForIndexScan`.
     ret_types.extend(handle_cols.get_fields_types());
     if need_partition_handle {
-        ret_types.push(FieldType::new(tidb_datatype::FieldTypeCode::LongLong));
+        ret_types.push(tidb_datatype::SharedFieldType::new(FieldType::new(tidb_datatype::FieldTypeCode::LongLong)).into_inner());
     }
     // Go `buildPartialWorkerKVRanges`: each range group over each table.
     let grouped_ranges = if scan.grouped_ranges.is_empty() {
@@ -7776,7 +7776,7 @@ fn build_union_scan_from_reader(
         .map(|(column, offset)| {
             let mut column = column.clone();
             column.index = *offset as i64;
-            column.ret_type = Some(types[*offset].clone());
+            column.ret_type = Some(tidb_datatype::SharedFieldType::new(types[*offset].clone()));
             column
         })
         .collect::<Vec<_>>();
@@ -8020,8 +8020,8 @@ fn result_columns(
             };
             let field_type = column
                 .ret_type
-                .clone()
-                .unwrap_or_else(|| FieldType::new(FieldTypeCode::LongLong));
+                .as_deref()
+                .map_or_else(|| FieldType::new(FieldTypeCode::LongLong), tidb_datatype::FieldType::clone);
             (name, field_type)
         })
         .collect()
@@ -8081,8 +8081,8 @@ fn physical_result_columns(plan: &PhysicalPlan, schema: &Schema) -> Vec<(String,
             );
             let field_type = column
                 .ret_type
-                .clone()
-                .unwrap_or_else(|| FieldType::new(FieldTypeCode::LongLong));
+                .as_deref()
+                .map_or_else(|| FieldType::new(FieldTypeCode::LongLong), tidb_datatype::FieldType::clone);
             (name, field_type)
         })
         .collect()
@@ -8450,12 +8450,12 @@ use super::*;
     fn a_write_executor_registers_its_write_cpu_work() {
         use tidb_model::{GoShared, GoSharedPointerSlice, IndexInfo, TableInfo};
         let root = |id: i32, operator: &str| {
-            PhysicalPlan::Dml(tidb_planner_core_operator_physicalop::PhysicalDmlRoot {
+            PhysicalPlan::Dml(Box::new(tidb_planner_core_operator_physicalop::PhysicalDmlRoot {
                 base: tidb_planner_core_operator_physicalop::BasePhysicalPlan::with_id(id, operator, 0),
                 go_operator: operator.to_owned(),
                 plan_id: id,
                 ..Default::default()
-            })
+            }))
         };
         let table = |is_common_handle: bool| TableInfo {
             is_common_handle,
@@ -8904,30 +8904,30 @@ use super::*;
         let mut projection_base = BasePhysicalPlan::with_id(7, "Projection", 0);
         projection_base.base.set_schema(Some(empty_schema()));
         projection_base.set_children(vec![dual(1, 1)]);
-        let projected = PhysicalPlan::Projection(tidb_planner_core_operator_physicalop::PhysicalProjection {
+        let projected = PhysicalPlan::Projection(Box::new(tidb_planner_core_operator_physicalop::PhysicalProjection {
             base: projection_base,
             ..Default::default()
-        });
+        }));
         let mut tails = Vec::new();
         for (id, source) in [(5, projected), (6, dual(2, 1))] {
             let mut base = BasePhysicalPlan::with_id(id, "Selection", 0);
             base.set_children(vec![source]);
-            tails.push(PhysicalPlan::Selection(PhysicalSelection {
+            tails.push(PhysicalPlan::Selection(Box::new(PhysicalSelection {
                 base,
                 ..Default::default()
-            }));
+            })));
         }
         let child = union(3, tails);
         let mut base = BasePhysicalPlan::with_id(4, "Shuffle", 0);
         base.set_children(vec![child]);
-        let plan = PhysicalPlan::Shuffle(PhysicalShuffle {
+        let plan = PhysicalPlan::Shuffle(Box::new(PhysicalShuffle {
             base,
             concurrency: 3,
             tails: vec![5, 6],
             data_sources: vec![7, 2],
             by_item_arrays: vec![vec![], vec![]],
             ..Default::default()
-        });
+        }));
         let mut plan = tidb_planner::post_optimize::eliminate_physical_projection(plan);
         let ids = tidb_planner_core_base::PlanIdAllocator::new();
         for _ in 0..7 {
@@ -8978,26 +8978,26 @@ use super::*;
     fn dual(id: i32, rows: usize) -> PhysicalPlan {
         let mut base = BasePhysicalPlan::with_id(id, "TableDual", 0);
         base.base.set_schema(Some(empty_schema()));
-        PhysicalPlan::TableDual(PhysicalTableDual {
+        PhysicalPlan::TableDual(Box::new(PhysicalTableDual {
             base,
             row_count: rows,
-        })
+        }))
     }
 
     fn union(id: i32, children: Vec<PhysicalPlan>) -> PhysicalPlan {
         let mut base = BasePhysicalPlan::with_id(id, "UnionAll", 0);
         base.base.set_schema(Some(empty_schema()));
         base.set_children(children);
-        PhysicalPlan::UnionAll(PhysicalUnionAll { base, mpp: false })
+        PhysicalPlan::UnionAll(Box::new(PhysicalUnionAll { base, mpp: false }))
     }
 
     fn cte_table(id: i32, storage_id: i32) -> PhysicalPlan {
         let mut base = BasePhysicalPlan::with_id(id, "CTETable", 0);
         base.base.set_schema(Some(empty_schema()));
-        PhysicalPlan::CTETable(PhysicalCTETable {
+        PhysicalPlan::CTETable(Box::new(PhysicalCTETable {
             base,
             id_for_storage: storage_id,
-        })
+        }))
     }
 
     fn cte(
@@ -9010,7 +9010,7 @@ use super::*;
     ) -> PhysicalPlan {
         let mut base = BasePhysicalPlan::with_id(id, "CTE", 0);
         base.base.set_schema(Some(empty_schema()));
-        PhysicalPlan::CTE(PhysicalCTE {
+        PhysicalPlan::CTE(Box::new(PhysicalCTE {
             base,
             seed_plan: Box::new(seed),
             recur_plan: recursive.map(Box::new),
@@ -9028,7 +9028,7 @@ use super::*;
                     ..Default::default()
                 },
             )),
-        })
+        }))
     }
 
     fn drain_row_count(mut executor: Box<dyn Executor>) -> Result<usize, crate::ExecError> {
@@ -9081,7 +9081,7 @@ use super::*;
         let mut base = BasePhysicalPlan::with_id(7, "MaxOneRow", 0);
         base.base.set_schema(Some(empty_schema()));
         base.set_children(vec![union]);
-        let max_one = PhysicalPlan::MaxOneRow(PhysicalMaxOneRow { base });
+        let max_one = PhysicalPlan::MaxOneRow(Box::new(PhysicalMaxOneRow { base }));
         let mut max_executor = build(&max_one, &catalog, &ctx).expect("build cached max-one-row");
         max_executor.open().expect("open cached max-one-row");
         let error = max_executor
@@ -9129,7 +9129,7 @@ use super::*;
         let schema = two_long_schema();
         let mut base = BasePhysicalPlan::with_id(id, "TableScan", 0);
         base.base.set_schema(Some(schema.clone()));
-        PhysicalPlan::TableScan(PhysicalTableScan {
+        PhysicalPlan::TableScan(Box::new(PhysicalTableScan {
             base,
             physical_table_id: table_id,
             tbl_cols: std::sync::Arc::new(schema.columns),
@@ -9141,7 +9141,7 @@ use super::*;
                 high_exclude: false,
             }],
             ..PhysicalTableScan::default()
-        })
+        }))
     }
 
 
@@ -9164,7 +9164,7 @@ use super::*;
         ts.table = Some(catalog.kv_table_by_id(table_id).expect("registered").meta().clone());
         let mut base = BasePhysicalPlan::with_id(2, "TableReader", 0);
         base.base.set_schema(scan.schema().cloned());
-        let plan = PhysicalPlan::TableReader(PhysicalTableReader {
+        let plan = PhysicalPlan::TableReader(Box::new(PhysicalTableReader {
             base,
             table_plan: Some(Box::new(scan)),
             store_type: tidb_kv::store_type::StoreType::TiKv,
@@ -9172,7 +9172,7 @@ use super::*;
             read_req_type: tidb_planner_core_operator_physicalop::physical_table_reader::ReadReqType::Cop,
             plan_part_info: None,
             table_scan_and_partition_infos: Vec::new(),
-        });
+        }));
 
         let session = crate::SessionMemory::new(-1, crate::OomAction::Cancel, 7);
         let cancellation = session.begin_query_cancellation();
@@ -9195,7 +9195,7 @@ use super::*;
         let schema = two_long_schema();
         let mut base = BasePhysicalPlan::with_id(id, "IndexScan", 0);
         base.base.set_schema(Some(schema.clone()));
-        PhysicalPlan::IndexScan(PhysicalIndexScan {
+        PhysicalPlan::IndexScan(Box::new(PhysicalIndexScan {
             base,
             physical_table_id: table_id,
             cost_columns: schema.columns,
@@ -9209,7 +9209,7 @@ use super::*;
                 high_exclude: false,
             }],
             ..PhysicalIndexScan::default()
-        })
+        }))
     }
 
     fn table_selection(id: i32, child: PhysicalPlan, minimum_value: i64) -> PhysicalPlan {
@@ -9231,11 +9231,11 @@ use super::*;
         let mut base = BasePhysicalPlan::with_id(id, "Selection", 0);
         base.base.set_schema(Some(schema));
         base.set_children(vec![child]);
-        PhysicalPlan::Selection(PhysicalSelection {
+        PhysicalPlan::Selection(Box::new(PhysicalSelection {
             base,
             conditions: vec![condition],
             from_data_source: true,
-        })
+        }))
     }
 
 

@@ -83,7 +83,7 @@ impl OwnedRewrite for EliminateUnionAllDual<'_, '_> {
                 let schema = node.schema().cloned();
                 let mut base = BaseLogicalPlan::new(self.ctx.allocator, LogicalTableDual::TYPE, 0);
                 base.base.set_schema(schema);
-                *node = LogicalPlan::TableDual(LogicalTableDual::new(base, 0));
+                *node = LogicalPlan::TableDual(Box::new(LogicalTableDual::new(base, 0)));
                 return Descend::Stop(true);
             }
             node.set_children(retained);

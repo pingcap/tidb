@@ -79,7 +79,7 @@ impl ScalarSubQueryExpr {
             hashcode: Vec::new(),
             constant: {
                 let mut constant = Constant::default();
-                constant.ret_type = Some(ret_type);
+                constant.ret_type = Some(tidb_datatype::SharedFieldType::new(ret_type));
                 constant
             },
         }
@@ -121,7 +121,7 @@ impl ScalarSubQueryExpr {
     /// Go `ScalarSubQueryExpr.GetType`.
     #[must_use]
     pub fn ret_type(&self) -> Option<&FieldType> {
-        self.constant.ret_type.as_ref()
+        self.constant.ret_type.as_deref()
     }
 
     /// Go `ScalarSubQueryExpr.String` / `ExplainInfo`.

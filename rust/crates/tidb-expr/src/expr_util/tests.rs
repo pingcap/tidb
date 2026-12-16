@@ -263,7 +263,7 @@ fn go_disable_parse_json_flag_4_expr() {
     let mut column = Column::new(1, int_type());
     column
         .ret_type
-        .as_mut()
+        .as_deref_mut()
         .expect("a typed column")
         .add_flags(FieldTypeFlags::PARSE_TO_JSON);
     let mut expr = Expression::Column(column);
@@ -277,7 +277,7 @@ fn go_disable_parse_json_flag_4_expr() {
     let mut column = Column::new(1, int_type());
     column
         .ret_type
-        .as_mut()
+        .as_deref_mut()
         .expect("a typed column")
         .add_flags(FieldTypeFlags::PARSE_TO_JSON);
     let mut expr = Expression::CorrelatedColumn(CorrelatedColumn {

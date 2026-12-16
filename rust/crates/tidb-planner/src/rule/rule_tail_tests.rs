@@ -85,7 +85,7 @@ fn column(id: i64) -> Column {
     let mut col = Column::default();
     col.unique_id = id;
     col.id = id;
-    col.ret_type = Some(int_type());
+    col.ret_type = Some(tidb_datatype::SharedFieldType::new(int_type()));
     col
 }
 
@@ -105,27 +105,27 @@ fn with_children(mut node: LogicalPlan, children: Vec<LogicalPlan>) -> LogicalPl
 }
 
 fn data_source(allocator: &PlanIdAllocator, ids: &[i64]) -> LogicalPlan {
-    LogicalPlan::DataSource(DataSource::new(
+    LogicalPlan::DataSource(Box::new(DataSource::new(
         base(allocator, DataSource::TYPE, Some(schema_of(ids))),
         1,
         "t",
-    ))
+    )))
 }
 
 fn dual(allocator: &PlanIdAllocator, ids: &[i64], row_count: usize) -> LogicalPlan {
-    LogicalPlan::TableDual(LogicalTableDual::new(
+    LogicalPlan::TableDual(Box::new(LogicalTableDual::new(
         base(allocator, LogicalTableDual::TYPE, Some(schema_of(ids))),
         row_count,
-    ))
+    )))
 }
 
 fn projection(allocator: &PlanIdAllocator, ids: &[i64], child: LogicalPlan) -> LogicalPlan {
     let exprs = ids.iter().copied().map(|id| Expression::Column(column(id)));
     with_children(
-        LogicalPlan::Projection(LogicalProjection::new(
+        LogicalPlan::Projection(Box::new(LogicalProjection::new(
             base(allocator, "Projection", Some(schema_of(ids))),
             exprs.collect(),
-        )),
+        ))),
         vec![child],
     )
 }
@@ -136,30 +136,30 @@ fn selection(
     child: LogicalPlan,
 ) -> LogicalPlan {
     with_children(
-        LogicalPlan::Selection(LogicalSelection::new(
+        LogicalPlan::Selection(Box::new(LogicalSelection::new(
             base(allocator, "Selection", None),
             conditions,
-        )),
+        ))),
         vec![child],
     )
 }
 
 fn sequence(allocator: &PlanIdAllocator, children: Vec<LogicalPlan>) -> LogicalPlan {
     with_children(
-        LogicalPlan::Sequence(LogicalSequence::new(base(
+        LogicalPlan::Sequence(Box::new(LogicalSequence::new(base(
             allocator,
             LogicalSequence::TYPE,
             None,
-        ))),
+        )))),
         children,
     )
 }
 
 fn cte(allocator: &PlanIdAllocator) -> LogicalPlan {
-    LogicalPlan::CTE(LogicalCTE::new(
+    LogicalPlan::CTE(Box::new(LogicalCTE::new(
         base(allocator, LogicalCTE::TYPE, Some(schema_of(&[9]))),
         Arc::new(RwLock::new(CteClass::default())),
-    ))
+    )))
 }
 
 /// `col(id) <= value`, the shape `expression.FindUpperBound` recognises.
@@ -290,10 +290,10 @@ fn a_sequence_refuses_to_cross_a_multi_child_operator() {
     let allocator = PlanIdAllocator::default();
     let ctx = test_context(&allocator);
     let join = with_children(
-        LogicalPlan::Join(LogicalJoin::new(
+        LogicalPlan::Join(Box::new(LogicalJoin::new(
             base(&allocator, "Join", Some(schema_of(&[1, 2]))),
             LogicalJoinType::Inner,
-        )),
+        ))),
         vec![data_source(&allocator, &[1]), data_source(&allocator, &[2])],
     );
     let plan = sequence(&allocator, vec![cte(&allocator), join]);
@@ -343,11 +343,11 @@ fn an_empty_union_branch_is_dropped_in_both_of_gos_shapes() {
     let allocator = PlanIdAllocator::default();
     let ctx = test_context(&allocator);
     let plan = with_children(
-        LogicalPlan::UnionAll(LogicalUnionAll::new(base(
+        LogicalPlan::UnionAll(Box::new(LogicalUnionAll::new(base(
             &allocator,
             "UnionAll",
             Some(schema_of(&[1])),
-        ))),
+        )))),
         vec![
             dual(&allocator, &[1], 0),
             data_source(&allocator, &[1]),
@@ -372,11 +372,11 @@ fn a_union_of_only_empty_branches_becomes_a_dual_that_keeps_the_schema() {
     let allocator = PlanIdAllocator::default();
     let ctx = test_context(&allocator);
     let plan = with_children(
-        LogicalPlan::UnionAll(LogicalUnionAll::new(base(
+        LogicalPlan::UnionAll(Box::new(LogicalUnionAll::new(base(
             &allocator,
             "UnionAll",
             Some(schema_of(&[1, 2])),
-        ))),
+        )))),
         vec![dual(&allocator, &[1, 2], 0), dual(&allocator, &[1, 2], 0)],
     );
 
@@ -401,11 +401,11 @@ fn a_non_empty_dual_branch_is_kept() {
     let allocator = PlanIdAllocator::default();
     let ctx = test_context(&allocator);
     let plan = with_children(
-        LogicalPlan::UnionAll(LogicalUnionAll::new(base(
+        LogicalPlan::UnionAll(Box::new(LogicalUnionAll::new(base(
             &allocator,
             "UnionAll",
             Some(schema_of(&[1])),
-        ))),
+        )))),
         vec![dual(&allocator, &[1], 1), data_source(&allocator, &[1])],
     );
 
@@ -423,11 +423,11 @@ fn a_union_deep_under_a_chain_is_still_reached() {
     let allocator = PlanIdAllocator::default();
     let ctx = test_context(&allocator);
     let union = with_children(
-        LogicalPlan::UnionAll(LogicalUnionAll::new(base(
+        LogicalPlan::UnionAll(Box::new(LogicalUnionAll::new(base(
             &allocator,
             "UnionAll",
             Some(schema_of(&[1])),
-        ))),
+        )))),
         vec![dual(&allocator, &[1], 0), dual(&allocator, &[1], 0)],
     );
     let plan = deep_projection_chain(&allocator, DEEP, union);
@@ -547,7 +547,7 @@ fn expand_with_two_sets(allocator: &PlanIdAllocator, schema: Schema) -> LogicalP
         grouping_set(&[]),
     ]);
     with_children(
-        LogicalPlan::Expand(expand),
+        LogicalPlan::Expand(Box::new(expand)),
         vec![data_source(allocator, &[1])],
     )
 }
@@ -627,10 +627,10 @@ fn resolve_expand_reaches_an_expand_at_depth() {
 fn sort_over(allocator: &PlanIdAllocator, by: Vec<ByItems>, child: LogicalPlan) -> LogicalPlan {
     let schema = child.schema().cloned();
     with_children(
-        LogicalPlan::Sort(LogicalSort::new(
+        LogicalPlan::Sort(Box::new(LogicalSort::new(
             base(allocator, LogicalSort::TYPE, schema),
             by,
-        )),
+        ))),
         vec![child],
     )
 }
@@ -671,11 +671,11 @@ fn a_sort_is_injected_above_the_first_non_keeper() {
         &allocator,
         vec![le_const(1, 5)],
         with_children(
-            LogicalPlan::UnionAll(LogicalUnionAll::new(base(
+            LogicalPlan::UnionAll(Box::new(LogicalUnionAll::new(base(
                 &allocator,
                 "UnionAll",
                 Some(schema_of(&[1, 2])),
-            ))),
+            )))),
             vec![data_source(&allocator, &[1, 2])],
         ),
     );
@@ -718,11 +718,11 @@ fn the_spine_walk_survives_a_deep_keeper_chain() {
         &allocator,
         DEEP,
         with_children(
-            LogicalPlan::UnionAll(LogicalUnionAll::new(base(
+            LogicalPlan::UnionAll(Box::new(LogicalUnionAll::new(base(
                 &allocator,
                 "UnionAll",
                 Some(schema_of(&[1])),
-            ))),
+            )))),
             vec![data_source(&allocator, &[1])],
         ),
     );
@@ -766,7 +766,7 @@ fn row_number_window(allocator: &PlanIdAllocator, name: &str, child: LogicalPlan
             ..FrameBound::default()
         }),
     });
-    with_children(LogicalPlan::Window(window), vec![child])
+    with_children(LogicalPlan::Window(Box::new(window)), vec![child])
 }
 
 #[test]
@@ -928,15 +928,15 @@ fn a_projection_branch_without_children_panics_like_gos_direct_index() {
     let allocator = PlanIdAllocator::default();
     let ctx = test_context(&allocator);
     let plan = with_children(
-        LogicalPlan::UnionAll(LogicalUnionAll::new(base(
+        LogicalPlan::UnionAll(Box::new(LogicalUnionAll::new(base(
             &allocator,
             "UnionAll",
             Some(schema_of(&[1])),
-        ))),
-        vec![LogicalPlan::Projection(LogicalProjection::new(
+        )))),
+        vec![LogicalPlan::Projection(Box::new(LogicalProjection::new(
             base(&allocator, "Projection", Some(schema_of(&[1]))),
             Vec::new(),
-        ))],
+        )))],
     );
 
     // Go: `proj.Children()[0].(*logicalop.LogicalTableDual)`.
@@ -950,10 +950,10 @@ fn a_projection_branch_without_children_panics_like_gos_direct_index() {
 fn a_childless_selection_panics_when_derive_topn_probes_it_like_go() {
     let allocator = PlanIdAllocator::default();
     let ctx = test_context(&allocator);
-    let plan = LogicalPlan::Selection(LogicalSelection::new(
+    let plan = LogicalPlan::Selection(Box::new(LogicalSelection::new(
         base(&allocator, "Selection", None),
         vec![le_const(2, 5)],
-    ));
+    )));
 
     // Go `windowIsTopN` reads `p.Children()[0]` unconditionally.
     assert!(
@@ -992,11 +992,11 @@ fn a_max_min_aggregation_without_a_child_panics_like_gos_direct_index() {
         order_by_items: Vec::new(),
         grouping_id: 0,
     };
-    let plan = LogicalPlan::Aggregation(LogicalAggregation::new(
+    let plan = LogicalPlan::Aggregation(Box::new(LogicalAggregation::new(
         base(&allocator, "Aggregation", Some(schema_of(&[9]))),
         vec![max],
         Vec::new(),
-    ));
+    )));
 
     // Go: `f := agg.AggFuncs[0]`, `f.Args[0]`, `child := agg.Children()[0]`.
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1020,20 +1020,20 @@ fn is_null_const(id: i64) -> Expression {
 }
 
 fn bare_dual(allocator: &PlanIdAllocator, row_count: usize) -> LogicalPlan {
-    LogicalPlan::TableDual(LogicalTableDual {
+    LogicalPlan::TableDual(Box::new(LogicalTableDual {
         base: base(allocator, "TableDual", None),
         row_count,
-    })
+    }))
 }
 
 #[test]
 fn a_childless_join_panics_when_eliminating_outer_joins_like_go() {
     let allocator = PlanIdAllocator::default();
     let ctx = test_context(&allocator);
-    let plan = LogicalPlan::Join(LogicalJoin::new(
+    let plan = LogicalPlan::Join(Box::new(LogicalJoin::new(
         base(&allocator, "Join", Some(schema_of(&[1]))),
         LogicalJoinType::LeftOuter,
-    ));
+    )));
 
     // Go `tryToEliminateOuterJoin` indexes `Children()[1^innerChildIdx]` and
     // `Children()[innerChildIdx]` (`rule_join_elimination.go:99-100`).
@@ -1047,10 +1047,10 @@ fn a_childless_join_panics_when_eliminating_outer_joins_like_go() {
 fn a_childless_selection_panics_in_outer_join_to_semi_like_go() {
     let allocator = PlanIdAllocator::default();
     let ctx = test_context(&allocator);
-    let plan = LogicalPlan::Selection(LogicalSelection::new(
+    let plan = LogicalPlan::Selection(Box::new(LogicalSelection::new(
         base(&allocator, "Selection", None),
         vec![is_null_const(1)],
-    ));
+    )));
 
     // Go `sel.Schema()`/`sel.OutputNames()` index `children[0]`.
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1075,7 +1075,7 @@ fn a_selection_over_a_childless_outer_join_panics_when_converting_like_go() {
         int_type(),
         vec![Expression::Column(column(1)), Expression::Column(column(2))],
     ).unwrap().into_scalar_function().unwrap()];
-    let plan = selection(&allocator, vec![is_null_const(1)], LogicalPlan::Join(join));
+    let plan = selection(&allocator, vec![is_null_const(1)], LogicalPlan::Join(Box::new(join)));
 
     // Go `canConvertAntiJoin` indexes `p.Children()[outerChildIdx]`.
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1091,10 +1091,10 @@ fn a_schemaless_left_child_panics_when_rewriting_semi_join_like_go() {
         enable_semi_join_rewrite: true,
         ..test_context(&allocator)
     };
-    let plan = LogicalPlan::Join(LogicalJoin::new(
+    let plan = LogicalPlan::Join(Box::new(LogicalJoin::new(
         base(&allocator, "Join", None),
         LogicalJoinType::Semi,
-    ));
+    )));
     let join = with_children(
         plan,
         vec![bare_dual(&allocator, 0), data_source(&allocator, &[1])],
@@ -1115,11 +1115,11 @@ fn a_schemaless_left_child_panics_when_rewriting_semi_join_like_go() {
 fn a_childless_limit_panics_when_pruning_columns_like_go() {
     let allocator = PlanIdAllocator::default();
     let ctx = test_context(&allocator);
-    let plan = LogicalPlan::Limit(LogicalLimit::new(
+    let plan = LogicalPlan::Limit(Box::new(LogicalLimit::new(
         base(&allocator, "Limit", Some(schema_of(&[9]))),
         0,
         1,
-    ));
+    )));
 
     // Go `LogicalLimit.PruneColumns` indexes `p.Children()[0]`.
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1131,10 +1131,10 @@ fn a_childless_limit_panics_when_pruning_columns_like_go() {
 #[test]
 fn a_topn_over_a_schemaless_projection_panics_when_pushing_down_like_go() {
     let allocator = PlanIdAllocator::default();
-    let projection = LogicalPlan::Projection(LogicalProjection::new(
+    let projection = LogicalPlan::Projection(Box::new(LogicalProjection::new(
         base(&allocator, "Projection", None),
         Vec::new(),
-    ));
+    )));
     let topn = LogicalTopN::new(
         base(&allocator, "TopN", Some(schema_of(&[1]))),
         vec![ByItems::new(Expression::Column(column(1)), false)],
@@ -1171,11 +1171,11 @@ fn distinct_count_column(id: i64) -> tidb_expression_aggregation::AggFuncDesc {
 fn a_childless_distinct_aggregation_panics_when_eliminating_like_go() {
     let allocator = PlanIdAllocator::default();
     let ctx = test_context(&allocator);
-    let plan = LogicalPlan::Aggregation(LogicalAggregation::new(
+    let plan = LogicalPlan::Aggregation(Box::new(LogicalAggregation::new(
         base(&allocator, "Aggregation", Some(schema_of(&[9]))),
         vec![distinct_count_column(1)],
         Vec::new(),
-    ));
+    )));
 
     // Go `tryToEliminateDistinct` indexes `agg.Children()[0].Schema()` inside
     // the all-column-args branch (`rule_aggregation_elimination.go:111`).
@@ -1189,7 +1189,7 @@ fn a_childless_distinct_aggregation_panics_when_eliminating_like_go() {
 fn a_childless_grouped_aggregation_panics_at_the_covered_check_like_go() {
     let allocator = PlanIdAllocator::default();
     let ctx = test_context(&allocator);
-    let plan = LogicalPlan::Aggregation(LogicalAggregation::new(
+    let plan = LogicalPlan::Aggregation(Box::new(LogicalAggregation::new(
         base(&allocator, "Aggregation", Some(schema_of(&[9]))),
         vec![tidb_expression_aggregation::AggFuncDesc {
             base: tidb_expression_aggregation::BaseFuncDesc {
@@ -1203,7 +1203,7 @@ fn a_childless_grouped_aggregation_panics_at_the_covered_check_like_go() {
             grouping_id: 0,
         }],
         vec![Expression::Column(column(2))],
-    ));
+    )));
 
     // Go `tryToEliminateAggregation` indexes `agg.Children()[0].Schema()`
     // for the PKOrUK coverage check (`rule_aggregation_elimination.go:69`).
@@ -1218,14 +1218,14 @@ fn a_tested_childless_empty_selection_panics_when_eliminated_like_go() {
     let allocator = PlanIdAllocator::default();
     // Go only tests selections reached as CHILDREN; plant this one under a
     // projection so the walk marks it tested.
-    let selection = LogicalPlan::Selection(LogicalSelection::new(
+    let selection = LogicalPlan::Selection(Box::new(LogicalSelection::new(
         base(&allocator, "Selection", None),
         Vec::new(),
-    ));
-    let projection = LogicalPlan::Projection(LogicalProjection::new(
+    )));
+    let projection = LogicalPlan::Projection(Box::new(LogicalProjection::new(
         base(&allocator, "Projection", None),
         Vec::new(),
-    ));
+    )));
     let plan = with_children(projection, vec![selection]);
 
     // Go `p.SetChild(idx, sel.Children()[0])` indexes directly.
@@ -1239,11 +1239,11 @@ fn a_tested_childless_empty_selection_panics_when_eliminated_like_go() {
 fn a_childless_sequence_panics_when_collapsing_like_go() {
     let allocator = PlanIdAllocator::default();
     let ctx = test_context(&allocator);
-    let plan = LogicalPlan::Sequence(LogicalSequence::new(base(
+    let plan = LogicalPlan::Sequence(Box::new(LogicalSequence::new(base(
         &allocator,
         LogicalSequence::TYPE,
         None,
-    )));
+    ))));
 
     // Go reads the sequence's LAST child — `Children()[ChildLen()-1]`.
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

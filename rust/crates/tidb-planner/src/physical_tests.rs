@@ -40,7 +40,7 @@ fn scan(id: i32, columns: &[i64]) -> PhysicalPlan {
             .map(|&unique_id| Column::new(unique_id, FieldType::new(FieldTypeCode::LongLong)))
             .collect(),
     )));
-    PhysicalPlan::TableScan(PhysicalTableScan {
+    PhysicalPlan::TableScan(Box::new(PhysicalTableScan {
         base,
         physical_table_id: i64::from(id),
         table_as_name: None,
@@ -54,27 +54,27 @@ fn scan(id: i32, columns: &[i64]) -> PhysicalPlan {
         tikv_pushdown: None,
         resolved_descriptor: None,
         ..Default::default()
-    })
+    }))
 }
 
 fn selection(id: i32, child: PhysicalPlan) -> PhysicalPlan {
     let mut base = BasePhysicalPlan::with_id(id, "Selection", 0);
     base.set_children(vec![child]);
-    PhysicalPlan::Selection(PhysicalSelection {
+    PhysicalPlan::Selection(Box::new(PhysicalSelection {
         base,
         ..PhysicalSelection::default()
-    })
+    }))
 }
 
 fn hash_join(id: i32, left: PhysicalPlan, right: PhysicalPlan) -> PhysicalPlan {
     let mut base = BasePhysicalPlan::with_id(id, "HashJoin", 0);
     base.set_children(vec![left, right]);
-    PhysicalPlan::HashJoin(PhysicalHashJoin {
+    PhysicalPlan::HashJoin(Box::new(PhysicalHashJoin {
         base,
         store_tp: Default::default(),
         mpp_shuffle_join: false,
         ..PhysicalHashJoin::default()
-    })
+    }))
 }
 
 /// The values the templates are built under; each rebuild supplies its own.
@@ -172,14 +172,14 @@ fn cached_plan_rebuilds_normal_and_reader_scan_trees_without_mutating_template()
         parameter_condition("ge", handle.clone(), 0),
         parameter_condition("le", handle, 1),
     ];
-    let table_reader = PhysicalPlan::TableReader(PhysicalTableReader {
+    let table_reader = PhysicalPlan::TableReader(Box::new(PhysicalTableReader {
         base: BasePhysicalPlan::with_id(2, "TableReader", 0),
         table_plan: Some(Box::new(table_scan)),
         ..PhysicalTableReader::default()
-    });
+    }));
 
     let index_column = Column::new(2, int_type.clone());
-    let mut index_scan = PhysicalPlan::IndexScan(PhysicalIndexScan {
+    let mut index_scan = PhysicalPlan::IndexScan(Box::new(PhysicalIndexScan {
         data_source_schema: None,
         base: BasePhysicalPlan::with_id(3, "IndexRangeScan", 0),
         physical_table_id: 1,
@@ -194,18 +194,18 @@ fn cached_plan_rebuilds_normal_and_reader_scan_trees_without_mutating_template()
         covering_ranges: Vec::new(),
         tikv_pushdown: None,
         ..Default::default()
-    });
+    }));
     let PhysicalPlan::IndexScan(scan) = &mut index_scan else {
         unreachable!();
     };
     scan.access_condition = vec![parameter_condition("eq", index_column.clone(), 2)];
     scan.idx_cols = vec![index_column];
     scan.idx_col_lens = vec![tidb_datatype::UNSPECIFIED_LENGTH];
-    let index_reader = PhysicalPlan::IndexLookUpReader(PhysicalIndexLookUpReader {
+    let index_reader = PhysicalPlan::IndexLookUpReader(Box::new(PhysicalIndexLookUpReader {
         base: BasePhysicalPlan::with_id(4, "IndexLookUp", 0),
         index_plan: Some(Box::new(index_scan)),
         ..PhysicalIndexLookUpReader::default()
-    });
+    }));
 
     let template = hash_join(5, table_reader, index_reader);
     let rebuilt = template
@@ -261,16 +261,16 @@ fn cached_index_lookup_rebuilds_only_gos_index_plan() {
 
     // No `ts.Table`: Go's buildRangeForTableScan would fail on it, so the
     // rebuild must not reach the table side.
-    let invalid_table_side = PhysicalPlan::TableScan(PhysicalTableScan {
+    let invalid_table_side = PhysicalPlan::TableScan(Box::new(PhysicalTableScan {
         base: BasePhysicalPlan::with_id(901, "TableRowIDScan", 0),
         ..PhysicalTableScan::default()
-    });
-    let lookup = PhysicalPlan::IndexLookUpReader(PhysicalIndexLookUpReader {
+    }));
+    let lookup = PhysicalPlan::IndexLookUpReader(Box::new(PhysicalIndexLookUpReader {
         base: BasePhysicalPlan::with_id(900, "IndexLookUp", 0),
         index_plan: None,
         table_plan: Some(Box::new(invalid_table_side)),
         ..PhysicalIndexLookUpReader::default()
-    });
+    }));
 
     lookup
         .rebuild_plan_for_cache(&CachedPlanRebuildContext::new(&[]))
@@ -286,34 +286,34 @@ fn physical_plan_cache_admission_matches_go_refusals() {
         enable_generated_columns: false,
         max_plan_size: 0,
     };
-    let dual = PhysicalPlan::TableDual(PhysicalTableDual {
+    let dual = PhysicalPlan::TableDual(Box::new(PhysicalTableDual {
         base: BasePhysicalPlan::with_id(910, "TableDual", 0),
         row_count: 0,
-    });
+    }));
     assert_eq!(
         is_plan_cacheable(&dual, context),
         Err("get a TableDual plan".to_owned())
     );
 
-    let tiflash = PhysicalPlan::TableReader(PhysicalTableReader {
+    let tiflash = PhysicalPlan::TableReader(Box::new(PhysicalTableReader {
         base: BasePhysicalPlan::with_id(911, "TableReader", 0),
         store_type: tidb_kv::store_type::StoreType::TiFlash,
         ..PhysicalTableReader::default()
-    });
+    }));
     assert_eq!(
         is_plan_cacheable(&tiflash, context),
         Err("TiFlash plan is un-cacheable".to_owned())
     );
 
-    let full_scan = PhysicalPlan::IndexScan(PhysicalIndexScan {
+    let full_scan = PhysicalPlan::IndexScan(Box::new(PhysicalIndexScan {
         base: BasePhysicalPlan::with_id(913, "IndexFullScan", 0),
         ..PhysicalIndexScan::default()
-    });
-    let index_merge = PhysicalPlan::IndexMergeReader(PhysicalIndexMergeReader {
+    }));
+    let index_merge = PhysicalPlan::IndexMergeReader(Box::new(PhysicalIndexMergeReader {
         base: BasePhysicalPlan::with_id(912, "IndexMerge", 0),
         partial_plans_raw: vec![full_scan],
         ..PhysicalIndexMergeReader::default()
-    });
+    }));
     assert_eq!(
         is_plan_cacheable(&index_merge, context),
         Err("IndexMerge plan with full-scan is un-cacheable".to_owned())
@@ -391,7 +391,7 @@ fn cached_plan_rebuilds_point_batch_index_merge_and_dml_owned_trees() {
 
     let int_type = FieldType::new(FieldTypeCode::LongLong);
     let handle = Column::new(1, int_type.clone());
-    let point = PhysicalPlan::PointGet(PointGetPlan {
+    let point = PhysicalPlan::PointGet(Box::new(PointGetPlan {
         masking_exprs: None,
         lock: false,
         base: BasePhysicalPlan::with_id(11, "PointGet", 0),
@@ -408,10 +408,10 @@ fn cached_plan_rebuilds_point_batch_index_merge_and_dml_owned_trees() {
         ))),
         select_lock: None,
         exec_memo: Default::default(),
-    });
+    }));
 
     let index_column = Column::new(2, int_type);
-    let batch = PhysicalPlan::BatchPointGet(BatchPointGetPlan {
+    let batch = PhysicalPlan::BatchPointGet(Box::new(BatchPointGetPlan {
         masking_exprs: None,
         base: BasePhysicalPlan::with_id(12, "BatchPointGet", 0),
         table_id: 1,
@@ -430,14 +430,14 @@ fn cached_plan_rebuilds_point_batch_index_merge_and_dml_owned_trees() {
         desc: false,
         select_lock: None,
         lock: false,
-});
-    let index_merge = PhysicalPlan::IndexMergeReader(PhysicalIndexMergeReader {
+}));
+    let index_merge = PhysicalPlan::IndexMergeReader(Box::new(PhysicalIndexMergeReader {
         base: BasePhysicalPlan::with_id(13, "IndexMerge", 0),
         partial_plans_raw: vec![point, batch],
         table_plan: None,
         ..PhysicalIndexMergeReader::default()
-    });
-    let template = PhysicalPlan::Dml(PhysicalDmlRoot {
+    }));
+    let template = PhysicalPlan::Dml(Box::new(PhysicalDmlRoot {
         fk_triggers: Vec::new(),
         delete_col_pos: None,
         delete_tables: Vec::new(),
@@ -454,7 +454,7 @@ fn cached_plan_rebuilds_point_batch_index_merge_and_dml_owned_trees() {
         update_expressions: Vec::new(),
         plan_id: 14,
         exec_memo: Default::default(),
-    });
+    }));
 
     let rebuilt = template
         .rebuild_plan_for_cache(&CachedPlanRebuildContext::new(&[
@@ -507,7 +507,7 @@ fn cached_point_plan_rebuilds_composite_equalities_as_one_closed_point() {
             parameter_condition("eq", first.clone(), 0),
         ]
     };
-    let common_handle = PhysicalPlan::PointGet(PointGetPlan {
+    let common_handle = PhysicalPlan::PointGet(Box::new(PointGetPlan {
         masking_exprs: None,
         lock: false,
         base: BasePhysicalPlan::with_id(31, "PointGet", 0),
@@ -524,8 +524,8 @@ fn cached_point_plan_rebuilds_composite_equalities_as_one_closed_point() {
         ))),
         select_lock: None,
         exec_memo: Default::default(),
-    });
-    let unique_index = PhysicalPlan::PointGet(PointGetPlan {
+    }));
+    let unique_index = PhysicalPlan::PointGet(Box::new(PointGetPlan {
         masking_exprs: None,
         lock: false,
         base: BasePhysicalPlan::with_id(32, "PointGet", 0),
@@ -542,7 +542,7 @@ fn cached_point_plan_rebuilds_composite_equalities_as_one_closed_point() {
         ))),
         select_lock: None,
         exec_memo: Default::default(),
-    });
+    }));
 
     for template in [common_handle, unique_index] {
         for parameters in [
@@ -604,7 +604,7 @@ fn cached_point_plan_rebuilds_a_collated_string_key_as_its_sort_key() {
         low_exclude: false,
         high_exclude: false,
     };
-    let point = PhysicalPlan::PointGet(PointGetPlan {
+    let point = PhysicalPlan::PointGet(Box::new(PointGetPlan {
         masking_exprs: None,
         lock: false,
         base: BasePhysicalPlan::with_id(34, "PointGet", 0),
@@ -621,7 +621,7 @@ fn cached_point_plan_rebuilds_a_collated_string_key_as_its_sort_key() {
         ))),
         select_lock: None,
         exec_memo: Default::default(),
-    });
+    }));
 
     let value = Datum::String(tidb_datatype::StringDatum::new(
         b"Abc ".to_vec(),
@@ -683,7 +683,7 @@ fn cached_batch_point_plan_rebuilds_dnf_equalities_as_unioned_points() {
         low_exclude: false,
         high_exclude: false,
     };
-    let batch = PhysicalPlan::BatchPointGet(BatchPointGetPlan {
+    let batch = PhysicalPlan::BatchPointGet(Box::new(BatchPointGetPlan {
         masking_exprs: None,
         base: BasePhysicalPlan::with_id(33, "BatchPointGet", 0),
         table_id: 1,
@@ -702,7 +702,7 @@ fn cached_batch_point_plan_rebuilds_dnf_equalities_as_unioned_points() {
         desc: false,
         select_lock: None,
         lock: false,
-});
+}));
 
     let rebuilt = batch
         .rebuild_plan_for_cache(&CachedPlanRebuildContext::new(&[
@@ -739,7 +739,7 @@ fn cached_plan_rebuilds_index_join_range_and_updates_inner_reader() {
     use tidb_planner_core_operator_physicalop::range_rebuild::{IndexRangeRebuild, PointRangeRebuild};
 
     let index_column = Column::new(2, FieldType::new(FieldTypeCode::LongLong));
-    let inner_scan = PhysicalPlan::IndexScan(PhysicalIndexScan {
+    let inner_scan = PhysicalPlan::IndexScan(Box::new(PhysicalIndexScan {
         base: BasePhysicalPlan::with_id(21, "IndexRangeScan", 0),
         physical_table_id: 2,
         index_id: 3,
@@ -748,22 +748,22 @@ fn cached_plan_rebuilds_index_join_range_and_updates_inner_reader() {
         idx_cols: vec![index_column.clone()],
         idx_col_lens: vec![tidb_datatype::UNSPECIFIED_LENGTH],
         ..PhysicalIndexScan::default()
-    });
-    let inner_reader = PhysicalPlan::IndexReader(PhysicalIndexReader {
+    }));
+    let inner_reader = PhysicalPlan::IndexReader(Box::new(PhysicalIndexReader {
         base: BasePhysicalPlan::with_id(22, "IndexReader", 0),
         index_plan: Some(Box::new(inner_scan)),
         output_columns: Vec::new(),
         ..Default::default()
-    });
+    }));
     let mut base = BasePhysicalPlan::with_id(23, "IndexJoin", 0);
     base.set_children(vec![
-        PhysicalPlan::TableDual(PhysicalTableDual {
+        PhysicalPlan::TableDual(Box::new(PhysicalTableDual {
             base: BasePhysicalPlan::with_id(20, "TableDual", 0),
             row_count: 1,
-        }),
+        })),
         inner_reader,
     ]);
-    let template = PhysicalPlan::IndexJoin(PhysicalIndexJoin {
+    let template = PhysicalPlan::IndexJoin(Box::new(PhysicalIndexJoin {
         base,
         join_type: LogicalJoinType::Inner,
         inner_child_idx: 1,
@@ -774,7 +774,7 @@ fn cached_plan_rebuilds_index_join_range_and_updates_inner_reader() {
             vec![tidb_datatype::UNSPECIFIED_LENGTH],
         ))),
         ..PhysicalIndexJoin::default()
-    });
+    }));
 
     let rebuilt = template
         .rebuild_plan_for_cache(&CachedPlanRebuildContext::new(&[Datum::Int(42)]))
@@ -839,10 +839,10 @@ fn schema_falls_through_to_the_first_child() {
     let schema = tree.schema().expect("inherited from the scan");
     assert_eq!(schema.columns.len(), 2);
 
-    let bare = PhysicalPlan::TableDual(PhysicalTableDual {
+    let bare = PhysicalPlan::TableDual(Box::new(PhysicalTableDual {
         base: BasePhysicalPlan::with_id(1, "TableDual", 0),
         row_count: 1,
-    });
+    }));
     assert!(bare.schema().is_none());
     tree.dismantle();
 }
@@ -851,7 +851,7 @@ fn schema_falls_through_to_the_first_child() {
 fn sequence_schema_uses_the_last_main_query_child_like_go() {
     let mut base = BasePhysicalPlan::with_id(3, "Sequence", 0);
     base.set_children(vec![scan(1, &[11]), scan(2, &[22, 23])]);
-    let sequence = PhysicalPlan::Sequence(PhysicalSequence { base });
+    let sequence = PhysicalPlan::Sequence(Box::new(PhysicalSequence { base }));
     let schema = sequence.schema().expect("main query child schema");
     assert_eq!(
         schema
@@ -871,7 +871,7 @@ fn childless_sequence_schema_uses_its_stamped_build_schema() {
         31,
         FieldType::new(FieldTypeCode::LongLong),
     )])));
-    let sequence = PhysicalPlan::Sequence(PhysicalSequence { base });
+    let sequence = PhysicalPlan::Sequence(Box::new(PhysicalSequence { base }));
     assert_eq!(
         sequence.schema().expect("stamped schema").columns[0].unique_id,
         31
@@ -948,10 +948,10 @@ fn child_req_prop_setter_panics_on_an_out_of_range_index_like_go() {
 #[test]
 fn to_pb_refuses_exactly_as_the_go_base_body_does() {
     // Go's `PhysicalTableDual` has no `ToPB` of its own.
-    let tree = PhysicalPlan::TableDual(PhysicalTableDual {
+    let tree = PhysicalPlan::TableDual(Box::new(PhysicalTableDual {
         base: BasePhysicalPlan::with_id(4, "TableDual", 0),
         ..PhysicalTableDual::default()
-    });
+    }));
     let eval_ctx = tidb_exprctx::ZonedNoColumns(tidb_datatype::SessionTimeZone::utc());
     let ctx = tidb_planner_core_operator_physicalop::to_pb::BuildPbContext {
         expr_ctx: &eval_ctx,
@@ -1084,12 +1084,12 @@ fn index_merge_resolve_indices_binds_virtual_columns_with_and_without_table_plan
                 .set_schema(Some(Schema::new(vec![dependency, generated])));
             Box::new(table)
         });
-        let mut reader = PhysicalPlan::IndexMergeReader(PhysicalIndexMergeReader {
+        let mut reader = PhysicalPlan::IndexMergeReader(Box::new(PhysicalIndexMergeReader {
             base,
             table_plan,
             partial_plans_raw: vec![scan(2, &[11])],
             ..Default::default()
-        });
+        }));
         reader.resolve_indices().unwrap();
         let PhysicalPlan::IndexMergeReader(reader) = &reader else {
             unreachable!();
@@ -1125,12 +1125,12 @@ fn index_merge_resolve_indices_stops_before_partial_plans_on_table_error() {
     partial.base_mut().base.set_schema(Some(schema));
     let mut base = BasePhysicalPlan::with_id(4, "IndexMerge", 0);
     base.base.set_schema_shared(table.schema_shared().cloned());
-    let mut reader = PhysicalPlan::IndexMergeReader(PhysicalIndexMergeReader {
+    let mut reader = PhysicalPlan::IndexMergeReader(Box::new(PhysicalIndexMergeReader {
         base,
         table_plan: Some(Box::new(table)),
         partial_plans_raw: vec![partial],
         ..Default::default()
-    });
+    }));
     assert!(reader.resolve_indices().is_err());
     let PhysicalPlan::IndexMergeReader(reader) = &reader else {
         unreachable!();
@@ -1144,23 +1144,23 @@ fn index_merge_resolve_indices_stops_before_partial_plans_on_table_error() {
 #[test]
 fn flatten_list_push_down_plan_reverses_a_unary_chain() {
     let reader_base = BasePhysicalPlan::with_id(4, "TableReader", 0);
-    let reader = PhysicalPlan::TableReader(PhysicalTableReader {
+    let reader = PhysicalPlan::TableReader(Box::new(PhysicalTableReader {
         base: reader_base,
         ..PhysicalTableReader::default()
-    });
+    }));
     let mut projection_base = BasePhysicalPlan::with_id(3, "Projection", 0);
     projection_base.set_children(vec![reader]);
-    let projection = PhysicalPlan::Projection(PhysicalProjection {
+    let projection = PhysicalPlan::Projection(Box::new(PhysicalProjection {
         base: projection_base,
         ..PhysicalProjection::default()
-    });
+    }));
     let selection = selection(2, projection);
     let mut limit_base = BasePhysicalPlan::with_id(1, "Limit", 0);
     limit_base.set_children(vec![selection]);
-    let limit = PhysicalPlan::Limit(PhysicalLimit {
+    let limit = PhysicalPlan::Limit(Box::new(PhysicalLimit {
         base: limit_base,
         ..PhysicalLimit::default()
-    });
+    }));
 
     let flattened = flatten_list_push_down_plan(&limit);
     assert_eq!(
@@ -1174,44 +1174,44 @@ fn flatten_tree_push_down_plan_records_non_adjacent_parents() {
     fn local(id: i32, left: PhysicalPlan, right: PhysicalPlan) -> PhysicalPlan {
         let mut base = BasePhysicalPlan::with_id(id, "LocalIndexLookUp", 0);
         base.set_children(vec![left, right]);
-        PhysicalPlan::LocalIndexLookUp(PhysicalLocalIndexLookUp {
+        PhysicalPlan::LocalIndexLookUp(Box::new(PhysicalLocalIndexLookUp {
             base,
             index_handle_offsets: Vec::new(),
-        })
+        }))
     }
 
-    let index_scan_1 = PhysicalPlan::IndexScan(PhysicalIndexScan {
+    let index_scan_1 = PhysicalPlan::IndexScan(Box::new(PhysicalIndexScan {
         base: BasePhysicalPlan::with_id(1, "IndexScan", 0),
         ..PhysicalIndexScan::default()
-    });
+    }));
     let mut projection_base = BasePhysicalPlan::with_id(2, "Projection", 0);
     projection_base.set_children(vec![index_scan_1]);
-    let projection = PhysicalPlan::Projection(PhysicalProjection {
+    let projection = PhysicalPlan::Projection(Box::new(PhysicalProjection {
         base: projection_base,
         ..PhysicalProjection::default()
-    });
+    }));
     let mut limit_2_base = BasePhysicalPlan::with_id(3, "Limit", 0);
     limit_2_base.set_children(vec![projection]);
-    let limit_2 = PhysicalPlan::Limit(PhysicalLimit {
+    let limit_2 = PhysicalPlan::Limit(Box::new(PhysicalLimit {
         base: limit_2_base,
         ..PhysicalLimit::default()
-    });
-    let index_scan_2 = PhysicalPlan::IndexScan(PhysicalIndexScan {
+    }));
+    let index_scan_2 = PhysicalPlan::IndexScan(Box::new(PhysicalIndexScan {
         base: BasePhysicalPlan::with_id(4, "IndexScan", 0),
         ..PhysicalIndexScan::default()
-    });
-    let table_scan = PhysicalPlan::TableScan(PhysicalTableScan {
+    }));
+    let table_scan = PhysicalPlan::TableScan(Box::new(PhysicalTableScan {
         base: BasePhysicalPlan::with_id(5, "TableScan", 0),
         ..PhysicalTableScan::default()
-    });
+    }));
     let lookup_2 = local(6, index_scan_2, table_scan);
     let lookup_1 = local(7, limit_2, lookup_2);
     let mut limit_1_base = BasePhysicalPlan::with_id(8, "Limit", 0);
     limit_1_base.set_children(vec![lookup_1]);
-    let limit_1 = PhysicalPlan::Limit(PhysicalLimit {
+    let limit_1 = PhysicalPlan::Limit(Box::new(PhysicalLimit {
         base: limit_1_base,
         ..PhysicalLimit::default()
-    });
+    }));
 
     let (flattened, parents) = flatten_tree_push_down_plan(&limit_1);
     assert_eq!(
@@ -1936,10 +1936,10 @@ fn a_union_all_fans_one_child_property_per_child() {
 
     let allocator = PlanIdAllocator::new();
     let child = |offset| {
-        LogicalPlan::TableDual(LogicalTableDual::new(
+        LogicalPlan::TableDual(Box::new(LogicalTableDual::new(
             BaseLogicalPlan::new(&allocator, LogicalTableDual::TYPE, offset),
             1,
-        ))
+        )))
     };
     let mut base = BaseLogicalPlan::new(&allocator, LogicalUnionAll::TYPE, 0);
     base.set_children(vec![child(0), child(0)]);
@@ -1991,10 +1991,10 @@ fn a_sequence_plans_producers_at_root_and_stamps_some_cte_failed_mpp() {
 
     let allocator = PlanIdAllocator::new();
     let child = || {
-        LogicalPlan::TableDual(LogicalTableDual::new(
+        LogicalPlan::TableDual(Box::new(LogicalTableDual::new(
             BaseLogicalPlan::new(&allocator, LogicalTableDual::TYPE, 0),
             1,
-        ))
+        )))
     };
     let mut base = BaseLogicalPlan::new(&allocator, LogicalSequence::TYPE, 0);
     base.set_children(vec![child(), child(), child()]);
@@ -2038,14 +2038,14 @@ fn an_apply_copies_all_its_own_fields() {
     // the copy.
     use tidb_expr::expression::CorrelatedColumn;
 
-    let apply = PhysicalPlan::Apply(PhysicalApply {
+    let apply = PhysicalPlan::Apply(Box::new(PhysicalApply {
         hash_join: PhysicalHashJoin::default(),
         can_use_cache: true,
         concurrency: 4,
         keep_order: true,
         outer_schema: vec![CorrelatedColumn::default()],
         no_decorrelate: true,
-    });
+    }));
     let copied = apply.clone_shallow();
     let PhysicalPlan::Apply(copy) = &copied else {
         panic!("an Apply, got {copied:?}");
@@ -2075,11 +2075,11 @@ fn physical_correlated_rebind_reaches_readers_and_shares_one_outer_cell() {
         Expression::CorrelatedColumn(CorrelatedColumn::new(outer_column.clone())),
         Expression::CorrelatedColumn(CorrelatedColumn::new(outer_column.clone())),
     ];
-    let mut inner = PhysicalPlan::TableReader(PhysicalTableReader {
+    let mut inner = PhysicalPlan::TableReader(Box::new(PhysicalTableReader {
         base: BasePhysicalPlan::with_id(1203, "TableReader", 0),
         table_plan: Some(Box::new(inner_selection)),
         ..PhysicalTableReader::default()
-    });
+    }));
 
     let outer_schema = Schema::new(vec![outer_column]);
     let rebound = extract_cor_columns_by_schema_4_physical_plan(&mut inner, &outer_schema);
@@ -2104,12 +2104,12 @@ fn physical_correlated_rebind_reaches_readers_and_shares_one_outer_cell() {
 
 #[test]
 fn a_childless_physical_join_panics_when_building_its_schema_like_go() {
-    let join = PhysicalPlan::HashJoin(PhysicalHashJoin {
+    let join = PhysicalPlan::HashJoin(Box::new(PhysicalHashJoin {
         base: BasePhysicalPlan::with_id(1, "HashJoin", 0),
         store_tp: Default::default(),
         mpp_shuffle_join: false,
         ..PhysicalHashJoin::default()
-    });
+    }));
     // Go `BuildPhysicalJoinSchema` indexes `join.Children()[0]`.
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         build_physical_join_schema(LogicalJoinType::Inner, &join)
@@ -2119,12 +2119,12 @@ fn a_childless_physical_join_panics_when_building_its_schema_like_go() {
 
 #[test]
 fn a_single_child_physical_join_panics_on_the_missing_right_child_like_go() {
-    let join = PhysicalPlan::HashJoin(PhysicalHashJoin {
+    let join = PhysicalPlan::HashJoin(Box::new(PhysicalHashJoin {
         base: BasePhysicalPlan::with_id(1, "HashJoin", 0),
         store_tp: Default::default(),
         mpp_shuffle_join: false,
         ..PhysicalHashJoin::default()
-    });
+    }));
     let mut join = join;
     join.base_mut().set_children(vec![scan(1, &[11])]);
     // Go indexes `join.Children()[1]` in the merge arm.
@@ -2136,10 +2136,10 @@ fn a_single_child_physical_join_panics_on_the_missing_right_child_like_go() {
 
 #[test]
 fn a_childless_projection_panics_when_post_eliminating_like_go() {
-    let projection = PhysicalPlan::Projection(PhysicalProjection {
+    let projection = PhysicalPlan::Projection(Box::new(PhysicalProjection {
         base: BasePhysicalPlan::with_id(2, "Projection", 0),
         ..PhysicalProjection::default()
-    });
+    }));
     // Go `canProjectionBeEliminatedStrict` indexes `p.Children()[0]`.
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         eliminate_physical_projection(projection)
@@ -2195,7 +2195,7 @@ fn index_join_compare_filters_weigh_what_gos_manager_allocates() {
         ],
     };
     let mut tmp_constant = tidb_expr::constant::Constant::default();
-    tmp_constant.ret_type = Some(long());
+    tmp_constant.ret_type = Some(tidb_datatype::SharedFieldType::new(long()));
     let expected = GO_EMPTY_COL_WITH_CMP_FUNC_MANAGER_SIZE
         + SIZE_OF_FUNC
         + target_col.memory_usage()
@@ -2215,21 +2215,21 @@ fn shuffle_resolves_partition_keys_against_source_not_worker_output() {
         .base
         .set_schema(Some(Schema::new(vec![key.clone()])));
     projection_base.set_children(vec![source]);
-    let projection = PhysicalPlan::Projection(PhysicalProjection {
+    let projection = PhysicalPlan::Projection(Box::new(PhysicalProjection {
         base: projection_base,
         exprs: vec![Expression::Column(key.clone())],
         ..Default::default()
-    });
+    }));
     let mut base = BasePhysicalPlan::with_id(102, "Shuffle", 0);
     base.set_children(vec![projection]);
-    let mut plan = PhysicalPlan::Shuffle(PhysicalShuffle {
+    let mut plan = PhysicalPlan::Shuffle(Box::new(PhysicalShuffle {
         base,
         concurrency: 2,
         tails: vec![101],
         data_sources: vec![100],
         by_item_arrays: vec![vec![Expression::Column(key)]],
         ..Default::default()
-    });
+    }));
     plan.resolve_indices().unwrap();
     let PhysicalPlan::Shuffle(shuffle) = &plan else {
         unreachable!()
@@ -2272,7 +2272,7 @@ fn shuffle_keeps_source_projection_alive_across_post_optimization() {
     let mut base = BasePhysicalPlan::with_id(101, "Projection", 0);
     base.base.set_schema(Some(schema.clone()));
     base.set_children(vec![source]);
-    let projection = PhysicalPlan::Projection(PhysicalProjection {
+    let projection = PhysicalPlan::Projection(Box::new(PhysicalProjection {
         base,
         exprs: schema
             .columns
@@ -2281,23 +2281,23 @@ fn shuffle_keeps_source_projection_alive_across_post_optimization() {
             .map(Expression::Column)
             .collect(),
         ..Default::default()
-    });
+    }));
     let mut base = BasePhysicalPlan::with_id(102, "Sort", 0);
     base.set_children(vec![projection]);
-    let sort = PhysicalPlan::Sort(PhysicalSort {
+    let sort = PhysicalPlan::Sort(Box::new(PhysicalSort {
         base,
         ..Default::default()
-    });
+    }));
     let mut base = BasePhysicalPlan::with_id(103, "Shuffle", 0);
     base.set_children(vec![sort]);
-    let plan = PhysicalPlan::Shuffle(PhysicalShuffle {
+    let plan = PhysicalPlan::Shuffle(Box::new(PhysicalShuffle {
         base,
         concurrency: 2,
         tails: vec![102],
         data_sources: vec![101],
         by_item_arrays: vec![vec![]],
         ..Default::default()
-    });
+    }));
     let mut plan = eliminate_physical_projection(plan);
     let ids = PlanIdAllocator::new();
     for _ in 0..103 {
@@ -2419,14 +2419,14 @@ fn apply_worker_clone_isolates_nested_owner_cells_and_preserves_internal_aliases
     let mut base = BasePhysicalPlan::with_id(1, "Apply", 0);
     base.set_children(vec![
         PhysicalPlan::TableDual(Default::default()),
-        PhysicalPlan::Projection(PhysicalProjection {
+        PhysicalPlan::Projection(Box::new(PhysicalProjection {
             exprs: vec![tidb_expr::expression::Expression::CorrelatedColumn(
                 correlation.clone(),
             )],
             ..Default::default()
-        }),
+        })),
     ]);
-    let source = PhysicalPlan::Apply(PhysicalApply {
+    let source = PhysicalPlan::Apply(Box::new(PhysicalApply {
         hash_join: PhysicalHashJoin {
             base,
             store_tp: Default::default(),
@@ -2435,7 +2435,7 @@ fn apply_worker_clone_isolates_nested_owner_cells_and_preserves_internal_aliases
         },
         outer_schema: vec![correlation.clone()],
         ..Default::default()
-    });
+    }));
     let cloned = clone_for_apply_worker(&source);
     let PhysicalPlan::Apply(apply) = &cloned else {
         panic!("Apply");
@@ -2472,12 +2472,12 @@ fn apply_window_arguments_and_frame_bounds_rebind_to_worker_owned_cells() {
     let correlation =
         tidb_expr::column::CorrelatedColumn::with_value(column.clone(), Datum::Int(7));
     let expression = Expression::CorrelatedColumn(correlation.clone());
-    let source = PhysicalPlan::Window(PhysicalWindow {
+    let source = PhysicalPlan::Window(Box::new(PhysicalWindow {
         window_func_descs: vec![tidb_expression_aggregation::WindowFuncDesc {
             base: tidb_expression_aggregation::BaseFuncDesc {
                 name: "sum".to_owned(),
                 args: vec![expression.clone()],
-                ret_type: column.ret_type.clone().unwrap(),
+                ret_type: column.ret_type.clone().unwrap().into_inner(),
             },
         }],
         frame: Some(tidb_planner_core_operator_logicalop::window::WindowFrame {
@@ -2488,7 +2488,7 @@ fn apply_window_arguments_and_frame_bounds_rebind_to_worker_owned_cells() {
             ..Default::default()
         }),
         ..Default::default()
-    });
+    }));
     assert_eq!(source.extract_correlated_cols().len(), 2);
     let mut worker = clone_for_apply_worker(&source);
     let bindings = extract_cor_columns_by_schema_4_physical_plan(
@@ -2580,19 +2580,19 @@ fn snapshot_read_policy_point_sizes_follow_go_fast_and_optimizer_plans() {
                     29.0
                 };
                 let plan = if batch {
-                    PhysicalPlan::BatchPointGet(BatchPointGetPlan {
+                    PhysicalPlan::BatchPointGet(Box::new(BatchPointGetPlan {
                         masking_exprs: None,
                         access_cols: access.map(std::sync::Arc::new),
                         index_id: index,
                         ..Default::default()
-                    })
+                    }))
                 } else {
-                    PhysicalPlan::PointGet(PointGetPlan {
+                    PhysicalPlan::PointGet(Box::new(PointGetPlan {
                         masking_exprs: None,
                         access_cols: access.map(std::sync::Arc::new),
                         index_id: index,
                         ..Default::default()
-                    })
+                    }))
                 };
                 // Go pseudo width: two 8-byte columns + two flags, plus the
                 // 19-byte key; table rows subtract the encoded 8-byte handle.
@@ -2606,18 +2606,18 @@ fn snapshot_read_policy_point_sizes_follow_go_fast_and_optimizer_plans() {
 fn union_scan(id: i32, child: PhysicalPlan) -> PhysicalPlan {
     let mut base = BasePhysicalPlan::with_id(id, "UnionScan", 0);
     base.set_children(vec![child]);
-    PhysicalPlan::UnionScan(PhysicalUnionScan {
+    PhysicalPlan::UnionScan(Box::new(PhysicalUnionScan {
         base,
         ..PhysicalUnionScan::default()
-    })
+    }))
 }
 
 fn point_get(id: i32) -> PhysicalPlan {
-    PhysicalPlan::PointGet(PointGetPlan {
+    PhysicalPlan::PointGet(Box::new(PointGetPlan {
         masking_exprs: None,
         base: BasePhysicalPlan::with_id(id, "Point_Get", 0),
         ..PointGetPlan::default()
-    })
+    }))
 }
 
 #[test]
@@ -2661,24 +2661,24 @@ fn remove_union_scans_replaces_each_by_its_child() {
 fn shallow_clone_keeps_the_lock_a_locking_point_read_takes() {
     use tidb_planner_core_operator_logicalop::SelectLockType;
     let lock = Some((SelectLockType::ForUpdateNoWait, 0));
-    let point = PhysicalPlan::PointGet(PointGetPlan {
+    let point = PhysicalPlan::PointGet(Box::new(PointGetPlan {
         masking_exprs: None,
         base: BasePhysicalPlan::with_id(31, "Point_Get", 0),
         lock: true,
         select_lock: lock,
         ..Default::default()
-    });
+    }));
     let PhysicalPlan::PointGet(copy) = point.clone_shallow() else {
         unreachable!("a shallow clone keeps the operator");
     };
     assert!(copy.lock && copy.select_lock == lock);
-    let batch = PhysicalPlan::BatchPointGet(BatchPointGetPlan {
+    let batch = PhysicalPlan::BatchPointGet(Box::new(BatchPointGetPlan {
         masking_exprs: None,
         base: BasePhysicalPlan::with_id(32, "Batch_Point_Get", 0),
         lock: true,
         select_lock: lock,
         ..Default::default()
-    });
+    }));
     let PhysicalPlan::BatchPointGet(copy) = batch.clone_shallow() else {
         unreachable!("a shallow clone keeps the operator");
     };
@@ -2688,12 +2688,12 @@ fn shallow_clone_keeps_the_lock_a_locking_point_read_takes() {
 fn lock_over(id: i32, child: PhysicalPlan, lock_type: tidb_planner_core_operator_logicalop::SelectLockType) -> PhysicalPlan {
     let mut base = BasePhysicalPlan::with_id(id, "SelectLock", 0);
     base.set_children(vec![child]);
-    PhysicalPlan::Lock(PhysicalLock {
+    PhysicalPlan::Lock(Box::new(PhysicalLock {
         base,
         lock: tidb_planner_core_operator_logicalop::lock::SelectLockInfo { lock_type, ..Default::default() },
         tbl_id2_handle: Default::default(),
         tbl_id2_phys_tbl_id_col: Default::default(),
-    })
+    }))
 }
 
 #[test]

@@ -147,14 +147,14 @@ pub(crate) fn optimize_by_shuffle_in(
     let mut base = BasePhysicalPlan::new(allocator, "Shuffle", plan.query_block_offset());
     base.base.set_stats(plan.stats_info().cloned());
     base.set_children_req_props(vec![Some(PhysicalProperty::default())]);
-    let shuffle = PhysicalPlan::Shuffle(PhysicalShuffle {
+    let shuffle = PhysicalPlan::Shuffle(Box::new(PhysicalShuffle {
         base,
         concurrency,
         tails,
         data_sources: sources,
         by_item_arrays: arrays,
         ..Default::default()
-    });
+    }));
     Ok(attach_plan_2_task(
         shuffle,
         task.into_root_task_in(allocator, evaluate)?,
@@ -181,16 +181,16 @@ mod tests {
         let mut base = BasePhysicalPlan::with_id(id, "TableDual", 0);
         base.base.set_schema(Some(Schema::new(vec![column()])));
         base.base.set_stats(Some(StatsInfo::new(100.0, [(1, ndv)])));
-        let source = PhysicalPlan::TableDual(PhysicalTableDual { base, row_count: 1 });
+        let source = PhysicalPlan::TableDual(Box::new(PhysicalTableDual { base, row_count: 1 }));
         if !sorted {
             return source;
         }
         let mut base = BasePhysicalPlan::with_id(id + 1, "Sort", 0);
         base.set_children(vec![source]);
-        PhysicalPlan::Sort(PhysicalSort {
+        PhysicalPlan::Sort(Box::new(PhysicalSort {
             base,
             ..Default::default()
-        })
+        }))
     }
 
     #[test]
@@ -211,27 +211,27 @@ mod tests {
                 let mut base = BasePhysicalPlan::with_id(50, kind, 0);
                 base.set_children(vec![input(10, ndv, sorted)]);
                 let plan = match kind {
-                    "window" => PhysicalPlan::Window(PhysicalWindow {
+                    "window" => PhysicalPlan::Window(Box::new(PhysicalWindow {
                         base,
                         partition_by: vec![ColumnSortItem {
                             col: column(),
                             desc: false,
                         }],
                         ..Default::default()
-                    }),
-                    "stream" => PhysicalPlan::StreamAgg(PhysicalStreamAgg {
+                    })),
+                    "stream" => PhysicalPlan::StreamAgg(Box::new(PhysicalStreamAgg {
                         base,
                         group_by_items: vec![Expression::Column(column())],
                         ..Default::default()
-                    }),
+                    })),
                     _ => {
                         base.set_children(vec![input(10, ndv, sorted), input(20, ndv, sorted)]);
-                        PhysicalPlan::MergeJoin(PhysicalMergeJoin {
+                        PhysicalPlan::MergeJoin(Box::new(PhysicalMergeJoin {
                             base,
                             left_join_keys: vec![column()],
                             right_join_keys: vec![column()],
                             ..Default::default()
-                        })
+                        }))
                     }
                 };
                 let mut root = RootTask::default();

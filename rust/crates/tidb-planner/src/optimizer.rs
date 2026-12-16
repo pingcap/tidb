@@ -1190,7 +1190,7 @@ impl StatementCteOptimizer<'_> {
                 conditions,
             );
             selection.base.set_children(vec![seed]);
-            seed = LogicalPlan::Selection(selection);
+            seed = LogicalPlan::Selection(Box::new(selection));
             opt_flag = tidb_planner_core_rule::set_predicate_push_down_flag(opt_flag);
             class.write().unwrap().opt_flag = opt_flag;
         }
@@ -1618,7 +1618,7 @@ mod statistics_initialization_tests {
             context: &context,
             record_used_stats: true,
         };
-        let (plan, ()) = fold_owned(&mut initializer, LogicalPlan::DataSource(source), ());
+        let (plan, ()) = fold_owned(&mut initializer, LogicalPlan::DataSource(Box::new(source)), ());
         let LogicalPlan::DataSource(returned) = plan else {
             panic!("lost datasource");
         };
@@ -1840,7 +1840,7 @@ mod statistics_initialization_tests {
             };
             let (plan, ()) = fold_owned(
                 &mut initializer,
-                LogicalPlan::DataSource(source.clone()),
+                LogicalPlan::DataSource(Box::new(source.clone())),
                 (),
             );
             assert!(initializer.error.is_none(), "{:?}", initializer.error);
@@ -2069,7 +2069,7 @@ mod statistics_initialization_tests {
                 let plan_ids = PlanIdAllocator::new();
                 let column_ids = ColumnIdAllocator::new();
                 let optimized = optimize_built_logical(
-                    LogicalPlan::DataSource(source.clone()),
+                    LogicalPlan::DataSource(Box::new(source.clone())),
                     0,
                     &catalog,
                     &context,

@@ -116,10 +116,10 @@ fn ft_flags(code: FieldTypeCode, flags: u32) -> FieldType {
 fn agg_desc(name: &str, args: Vec<Expression>) -> AggFuncDesc {
     let ret_type = match name {
         names::COUNT => ft(FieldTypeCode::LongLong),
-        _ => match args.first() {
-            Some(Expression::Column(column)) => column.ret_type.clone().unwrap_or_else(|| ft(FieldTypeCode::LongLong)),
-            _ => ft(FieldTypeCode::LongLong),
-        },
+        _ => (match args.first() {
+            Some(Expression::Column(column)) => column.ret_type.clone().unwrap_or_else(|| tidb_datatype::SharedFieldType::new(ft(FieldTypeCode::LongLong))),
+            _ => tidb_datatype::SharedFieldType::new(ft(FieldTypeCode::LongLong)),
+        }).into_inner(),
     };
     AggFuncDesc {
         base: BaseFuncDesc { name: name.to_owned(), args, ret_type },

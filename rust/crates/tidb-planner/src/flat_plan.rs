@@ -1406,7 +1406,7 @@ fn physical_operator_own_info(
             &join.right_conditions,
             &join.other_conditions,
         ),
-        PhysicalPlan::IndexJoin(join) | PhysicalPlan::IndexHashJoin(tidb_planner_core_operator_physicalop::PhysicalIndexHashJoin { physical_index_join: join, .. }) => {
+        index_join_node @ (PhysicalPlan::IndexJoin(_) | PhysicalPlan::IndexHashJoin(_)) => { let Some(join) = index_join_node.index_join() else { unreachable!("an index join arm") };
             let mut parts = vec![join_type_text(join.join_type).to_owned()];
             // Go `PhysicalIndexJoin.ExplainInfoInternal`
             // (`physical_index_join.go:159-165`): the `inner:` field comes
@@ -2179,8 +2179,13 @@ fn physical_explain_operator(
     if let PhysicalPlan::CTEStorage(storage) = plan {
         operator = operator.with_fixed_id(storage.explain_id());
     }
-    if let Some(access_object) = physical_access(plan, catalog, statement_context.hypo_indexes()) {
-        operator = operator.with_access_object(access_object);
+    // The brief binary pass contributes only names and six operators' info
+    // (Go `binaryOpTreeFromFlatOps`' second phase); the access object comes
+    // from the full pass.
+    if !brief_binary {
+        if let Some(access_object) = physical_access(plan, catalog, statement_context.hypo_indexes()) {
+            operator = operator.with_access_object(access_object);
+        }
     }
     operator.estimated_cost = estimated_cost;
     operator.cost_formula = cost_formula;
@@ -2420,13 +2425,7 @@ fn build_child_index(plan: &PhysicalPlan) -> Option<usize> {
             join.inner_child_idx
         }),
         PhysicalPlan::Apply(apply) => Some(1usize.saturating_sub(apply.hash_join.inner_child_idx)),
-        PhysicalPlan::IndexJoin(join)
-        | PhysicalPlan::IndexHashJoin(
-            tidb_planner_core_operator_physicalop::PhysicalIndexHashJoin {
-                physical_index_join: join,
-                ..
-            },
-        ) => Some(1usize.saturating_sub(join.inner_child_idx)),
+        index_join_node @ (PhysicalPlan::IndexJoin(_) | PhysicalPlan::IndexHashJoin(_)) => { let Some(join) = index_join_node.index_join() else { unreachable!("an index join arm") }; Some(1usize.saturating_sub(join.inner_child_idx)) },
         PhysicalPlan::MergeJoin(join) => Some(
             if join.join_type == tidb_planner_core_base::LogicalJoinType::RightOuter {
                 0
@@ -3279,13 +3278,7 @@ fn physical_normalized_info(
             hash_join_normalized_info(statement_context, &apply.hash_join)
         }
         PhysicalPlan::MergeJoin(join) => merge_join_normalized_info(eval_ctx, join),
-        PhysicalPlan::IndexJoin(join)
-        | PhysicalPlan::IndexHashJoin(
-            tidb_planner_core_operator_physicalop::PhysicalIndexHashJoin {
-                physical_index_join: join,
-                ..
-            },
-        ) => index_join_normalized_info(eval_ctx, join),
+        index_join_node @ (PhysicalPlan::IndexJoin(_) | PhysicalPlan::IndexHashJoin(_)) => { let Some(join) = index_join_node.index_join() else { unreachable!("an index join arm") }; index_join_normalized_info(eval_ctx, join) },
         PhysicalPlan::IndexReader(reader) => format!(
             "index:{}",
             reader
@@ -3703,33 +3696,33 @@ mod tests {
                 partitions: names,
                 error: String::new(),
             };
-            let table = PhysicalPlan::TableScan(PhysicalTableScan {
+            let table = PhysicalPlan::TableScan(Box::new(PhysicalTableScan {
                 dynamic_partition_access: Some(access.clone()),
                 ..Default::default()
-            });
-            let index = PhysicalPlan::IndexScan(PhysicalIndexScan {
+            }));
+            let index = PhysicalPlan::IndexScan(Box::new(PhysicalIndexScan {
                 dynamic_partition_access: Some(access),
                 ..Default::default()
-            });
+            }));
             let readers = [
-                PhysicalPlan::TableReader(PhysicalTableReader {
+                PhysicalPlan::TableReader(Box::new(PhysicalTableReader {
                     table_plan: Some(Box::new(table.clone())),
                     ..Default::default()
-                }),
-                PhysicalPlan::IndexReader(PhysicalIndexReader {
+                })),
+                PhysicalPlan::IndexReader(Box::new(PhysicalIndexReader {
                     index_plan: Some(Box::new(index.clone())),
                     ..Default::default()
-                }),
-                PhysicalPlan::IndexLookUpReader(PhysicalIndexLookUpReader {
+                })),
+                PhysicalPlan::IndexLookUpReader(Box::new(PhysicalIndexLookUpReader {
                     index_plan: Some(Box::new(index.clone())),
                     table_plan: Some(Box::new(table.clone())),
                     ..Default::default()
-                }),
-                PhysicalPlan::IndexMergeReader(PhysicalIndexMergeReader {
+                })),
+                PhysicalPlan::IndexMergeReader(Box::new(PhysicalIndexMergeReader {
                     partial_plans_raw: vec![index.clone()],
                     table_plan: Some(Box::new(table.clone())),
                     ..Default::default()
-                }),
+                })),
             ];
             for reader in readers {
                 assert_eq!(
@@ -3788,22 +3781,22 @@ mod tests {
         let mut inner_base = BasePhysicalPlan::default();
         inner_base.base = BasePlan::with_id(7, "Join", 0);
         let inner =
-            PhysicalPlan::HashJoin(tidb_planner_core_operator_physicalop::PhysicalHashJoin {
+            PhysicalPlan::HashJoin(Box::new(tidb_planner_core_operator_physicalop::PhysicalHashJoin {
                 base: inner_base,
                 store_tp: Default::default(),
                 mpp_shuffle_join: false,
                 ..Default::default()
-            });
+            }));
 
         let mut index_base = BasePhysicalPlan::default();
         index_base.base = BasePlan::with_id(9, "IndexJoin", 0);
         index_base.set_children(vec![PhysicalPlan::TableReader(Default::default()), inner]);
-        let index_join = PhysicalPlan::IndexJoin(PhysicalIndexJoin {
+        let index_join = PhysicalPlan::IndexJoin(Box::new(PhysicalIndexJoin {
             base: index_base,
             inner_child_idx: 1,
             join_type: tidb_planner_core_base::LogicalJoinType::Inner,
             ..Default::default()
-        });
+        }));
 
         let info = physical_operator_info(
             &StmtContext::default(),
@@ -3836,7 +3829,7 @@ mod tests {
         let info = physical_operator_info(
             &StmtContext::default(),
             &StmtContext::default(),
-            &PhysicalPlan::IndexJoin(index),
+            &PhysicalPlan::IndexJoin(Box::new(index)),
             &tidb_infoschema_perfschema::mock_catalog(),
             false,
         );
@@ -3872,7 +3865,7 @@ mod tests {
         let info = physical_operator_info(
             &StmtContext::default(),
             &StmtContext::default(),
-            &PhysicalPlan::MergeJoin(merge),
+            &PhysicalPlan::MergeJoin(Box::new(merge)),
             &tidb_infoschema_perfschema::mock_catalog(),
             true,
         );
@@ -3890,7 +3883,7 @@ mod tests {
             |id| tidb_expr::column::Column::new(id, FieldType::new(FieldTypeCode::LongLong));
         let child = || {
             PhysicalPlan::HashJoin(
-                tidb_planner_core_operator_physicalop::PhysicalHashJoin::default(),
+                Box::new(tidb_planner_core_operator_physicalop::PhysicalHashJoin::default()),
             )
         };
 
@@ -3902,7 +3895,7 @@ mod tests {
         let info = physical_operator_info(
             &StmtContext::default(),
             &StmtContext::default(),
-            &PhysicalPlan::HashJoin(outer),
+            &PhysicalPlan::HashJoin(Box::new(outer)),
             &tidb_infoschema_perfschema::mock_catalog(),
             true,
         );
@@ -3922,7 +3915,7 @@ mod tests {
         let info = physical_operator_info(
             &StmtContext::default(),
             &StmtContext::default(),
-            &PhysicalPlan::HashJoin(inner),
+            &PhysicalPlan::HashJoin(Box::new(inner)),
             &tidb_infoschema_perfschema::mock_catalog(),
             true,
         );
@@ -3940,7 +3933,7 @@ mod tests {
             physical_operator_info(
                 &StmtContext::default(),
                 &StmtContext::default(),
-                &PhysicalPlan::HashJoin(join),
+                &PhysicalPlan::HashJoin(Box::new(join)),
                 &tidb_infoschema_perfschema::mock_catalog(),
                 true,
             ),
@@ -3958,12 +3951,12 @@ mod tests {
         join.right_join_keys = vec![column(3), column(4)];
         join.is_null_eq = vec![true, false];
         join.base.set_children(vec![PhysicalPlan::HashJoin(
-            tidb_planner_core_operator_physicalop::PhysicalHashJoin::default(),
+            Box::new(tidb_planner_core_operator_physicalop::PhysicalHashJoin::default()),
         )]);
         let info = physical_operator_info(
             &StmtContext::default(),
             &StmtContext::default(),
-            &PhysicalPlan::HashJoin(join),
+            &PhysicalPlan::HashJoin(Box::new(join)),
             &tidb_infoschema_perfschema::mock_catalog(),
             true,
         );
@@ -3982,10 +3975,10 @@ mod tests {
         );
         parameter.param_marker = Some(tidb_expr::constant::ParamMarker { order: 0 });
         let plan =
-            PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PhysicalSelection {
+            PhysicalPlan::Selection(Box::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
                 conditions: vec![tidb_expr::expression::Expression::Constant(parameter)],
                 ..Default::default()
-            });
+            }));
         assert!(
             !super::brief_binary_plan(&ctx, &plan, &tidb_infoschema_perfschema::mock_catalog())
                 .is_empty()

@@ -320,7 +320,7 @@ fn substitute_cast_or_grouping(
     // because cast construction recomputes flags from the new argument.
     let mut original_flags = function
         .ret_type
-        .as_ref()
+        .as_deref()
         .map(tidb_datatype::FieldType::flags);
     let is_cast = is_cast_name(function.func_name.lowercase());
     // Go (ff28966df44): "A substituted argument can become nullable (for
@@ -347,7 +347,7 @@ fn substitute_cast_or_grouping(
         }
         opts.builder.build_cast(
             new_arg,
-            function.ret_type.clone(),
+            function.ret_type.clone().map(tidb_datatype::SharedFieldType::into_inner),
             function.collation.is_explicit_charset(),
         )
     } else {
@@ -398,7 +398,7 @@ fn substitute_function_args(
         return unchanged(expr);
     };
     let name = function.func_name.lowercase().to_owned();
-    let eval_type = function.ret_type.as_ref().map_or(
+    let eval_type = function.ret_type.as_deref().map_or(
         tidb_datatype::EvalType::Int,
         tidb_datatype::FieldType::eval_type,
     );
@@ -500,7 +500,7 @@ fn substitute_function_args(
 
     match opts
         .builder
-        .new_function(&name, function.ret_type.clone(), args)
+        .new_function(&name, function.ret_type.clone().map(tidb_datatype::SharedFieldType::into_inner), args)
     {
         Ok(new_func) => SubstituteOutcome {
             substituted: true,
@@ -548,14 +548,14 @@ pub fn substitute_cor_col_2_constant(
                     value,
                     expr.static_type().cloned().unwrap_or_else(tiny_int_type),
                 );
-                constant.ret_type = expr.static_type().cloned();
+                constant.ret_type = expr.static_type().cloned().map(tidb_datatype::SharedFieldType::new);
                 return Ok(Expression::Constant(constant));
             }
             let name = function.func_name.lowercase();
             if is_cast_name(name) {
                 return Ok(opts.builder.build_cast(
                     new_args.swap_remove(0),
-                    function.ret_type.clone(),
+                    function.ret_type.clone().map(tidb_datatype::SharedFieldType::into_inner),
                     false,
                 )?);
             }
@@ -570,7 +570,7 @@ pub fn substitute_cor_col_2_constant(
             }
             Ok(opts
                 .builder
-                .new_function(name, function.ret_type.clone(), new_args)?)
+                .new_function(name, function.ret_type.clone().map(tidb_datatype::SharedFieldType::into_inner), new_args)?)
         }
         Expression::CorrelatedColumn(cor) => {
             // Go dereferences `*x.Data` unguarded: a correlated column reached
@@ -584,7 +584,7 @@ pub fn substitute_cor_col_2_constant(
                     .cloned()
                     .unwrap_or_else(tiny_int_type),
             );
-            constant.ret_type = cor.column.get_static_type().cloned();
+            constant.ret_type = cor.column.get_static_type().cloned().map(tidb_datatype::SharedFieldType::new);
             Ok(Expression::Constant(constant))
         }
         Expression::Constant(constant) if constant.deferred_expr.is_some() => {
@@ -593,7 +593,7 @@ pub fn substitute_cor_col_2_constant(
             let value = super::fold::fold_constant_value(expr, ctx)?;
             let mut folded = Constant::new(
                 value,
-                constant.ret_type.clone().unwrap_or_else(tiny_int_type),
+                constant.ret_type.clone().map_or_else(tiny_int_type, tidb_datatype::SharedFieldType::into_inner),
             );
             folded.ret_type = constant.ret_type.clone();
             Ok(Expression::Constant(folded))
@@ -653,7 +653,7 @@ fn evaluate_expr_with_null_plain(
             }
             Ok(opts.builder.new_function(
                 function.func_name.lowercase(),
-                function.ret_type.clone(),
+                function.ret_type.clone().map(tidb_datatype::SharedFieldType::into_inner),
                 args,
             )?)
         }
@@ -725,7 +725,7 @@ fn evaluate_expr_with_null_in_null_reject_check(
 
             let built = opts
                 .builder
-                .new_function(&name, function.ret_type.clone(), args)?;
+                .new_function(&name, function.ret_type.clone().map(tidb_datatype::SharedFieldType::into_inner), args)?;
             let result_null_from_set = matches!(&built, Expression::Constant(c) if c.value.is_null())
                 && all_args_null_from_set;
             Ok((built, result_null_from_set))
@@ -778,7 +778,7 @@ pub fn pop_row_first_arg(
     let rest = args[1..].to_vec();
     Ok(Some(opts.builder.new_function(
         "row",
-        function.ret_type.clone(),
+        function.ret_type.clone().map(tidb_datatype::SharedFieldType::into_inner),
         rest,
     )?))
 }
@@ -861,11 +861,11 @@ fn collation_info_of_mut(
 /// The mutable result type of any node kind, for the `SetFlag` calls Go makes.
 fn static_type_mut(expr: &mut Expression) -> Option<&mut FieldType> {
     match expr {
-        Expression::Column(c) => c.ret_type.as_mut(),
-        Expression::Constant(c) => c.ret_type.as_mut(),
-        Expression::CorrelatedColumn(c) => c.column.ret_type.as_mut(),
-        Expression::ScalarFunction(c) => c.ret_type.as_mut(),
-        Expression::ScalarSubQuery(c) => c.constant.ret_type.as_mut(),
+        Expression::Column(c) => c.ret_type.as_deref_mut(),
+        Expression::Constant(c) => c.ret_type.as_deref_mut(),
+        Expression::CorrelatedColumn(c) => c.column.ret_type.as_deref_mut(),
+        Expression::ScalarFunction(c) => c.ret_type.as_deref_mut(),
+        Expression::ScalarSubQuery(c) => c.constant.ret_type.as_deref_mut(),
     }
 }
 
@@ -1008,7 +1008,7 @@ mod native_cast_tests {
             rebuilt.collation.repertoire(),
             crate::expr_collation::Repertoire::ASCII
         );
-        assert_eq!(rebuilt.ret_type.as_ref().unwrap().charset_name(), "ascii");
+        assert_eq!(rebuilt.ret_type.as_deref().unwrap().charset_name(), "ascii");
         assert_eq!(
             rebuilt.collation.charset_and_collation(),
             ("utf8mb4", "utf8mb4_bin")

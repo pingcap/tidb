@@ -202,7 +202,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 return;
             }
             if grouping_ids_slice.iter().any(|one_set_ids| !one_set_ids.has(column.unique_id)) {
-                if let Some(ret_type) = column.ret_type.as_mut() {
+                if let Some(ret_type) = column.ret_type.as_deref_mut() {
                     ret_type.set_flag(ret_type.flags() & !FieldTypeFlags::NOT_NULL);
                 }
             }
@@ -263,7 +263,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
 
         expand
             .base
-            .set_children(vec![LogicalPlan::Projection(projection)]);
+            .set_children(vec![LogicalPlan::Projection(Box::new(projection))]);
         expand
             .base
             .base
@@ -285,7 +285,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             distinct_group_by_names: distinct_gby_field_names,
             distinct_group_by_exprs: distinct_gby_exprs_for_block,
         });
-        Ok((LogicalPlan::Expand(expand), new_gby_items))
+        Ok((LogicalPlan::Expand(Box::new(expand)), new_gby_items))
     }
 
     /// Go `replaceGroupingFunc(expr)` (`logical_plan_builder.go:1723`), over

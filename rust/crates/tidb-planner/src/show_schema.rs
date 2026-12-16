@@ -768,11 +768,11 @@ mod tests {
     fn show_collation_types_follow_go_defaults_and_flags() {
         let (schema, names) = build_show_schema(&ShowStmt::new(ShowStmtType::Collation), false, false);
         assert_eq!(names.len(), 7);
-        let id = schema.columns[2].ret_type.as_ref().unwrap();
+        let id = schema.columns[2].ret_type.as_deref().unwrap();
         assert_eq!(id.code(), FieldTypeCode::LongLong);
         assert_eq!(id.flen(), 20);
         assert_eq!(id.flags(), FieldTypeFlags::UNSIGNED | FieldTypeFlags::NOT_NULL);
-        let name = schema.columns[0].ret_type.as_ref().unwrap();
+        let name = schema.columns[0].ret_type.as_deref().unwrap();
         assert_eq!(name.code(), FieldTypeCode::Varchar);
         assert_eq!(name.collation(), Collation::Utf8Mb4Bin);
     }
@@ -783,7 +783,7 @@ mod tests {
         let mut show = ShowStmt::new(ShowStmtType::Warnings);
         let (schema, names) = build_show_schema(&show, false, false);
         assert_eq!(column_names(&names), ["Level", "Code", "Message"]);
-        let code = schema.columns[1].ret_type.as_ref().unwrap();
+        let code = schema.columns[1].ret_type.as_deref().unwrap();
         assert_eq!((code.code(), code.flen(), code.flags()), (FieldTypeCode::Long, 19, FieldTypeFlags::UNSIGNED));
         assert_eq!(names[0].names.table.original, "WARNINGS");
         show.count_warnings_or_errors = true;

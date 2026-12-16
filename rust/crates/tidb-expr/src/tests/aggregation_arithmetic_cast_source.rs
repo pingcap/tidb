@@ -1950,7 +1950,7 @@ fn test_wrap_with_cast_as_json_passes_json_columns_through() {
     let mut json_col = crate::column::Column::new(1, FieldType::new(C::Json));
     json_col
         .ret_type
-        .as_mut()
+        .as_deref_mut()
         .unwrap()
         .set_flag(FieldTypeFlags::NOT_NULL);
     let original = Expression::Column(json_col.clone());

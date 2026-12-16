@@ -485,11 +485,11 @@ fn moving_aggregates_nulls_empty_frames_chunks_and_partitions() {
             decimal.set_decimal(4);
             let mut output_schema = schema(9);
             for column in &mut output_schema.columns[4..6] {
-                column.ret_type = Some(decimal.clone());
+                column.ret_type = Some(tidb_datatype::SharedFieldType::new(decimal.clone()));
             }
             let mut unsigned = long();
             unsigned.add_flags(tidb_datatype::FieldTypeFlags::UNSIGNED);
-            output_schema.columns[8].ret_type = Some(unsigned.clone());
+            output_schema.columns[8].ret_type = Some(tidb_datatype::SharedFieldType::new(unsigned.clone()));
             let descs = vec![
                 desc("count", vec![column(1)]),
                 desc("count", vec![int(1)]),
@@ -814,9 +814,9 @@ fn partition_update_error_precedes_aggregate_finalization_error() {
             )))]],
         );
         let mut output_schema = schema(3);
-        output_schema.columns[0].ret_type = Some(ty.clone());
+        output_schema.columns[0].ret_type = Some(tidb_datatype::SharedFieldType::new(ty.clone()));
         let avg = desc("avg", vec![Expression::Column(input.clone())]);
-        output_schema.columns[1].ret_type = Some(avg.base.ret_type.clone());
+        output_schema.columns[1].ret_type = Some(tidb_datatype::SharedFieldType::new(avg.base.ret_type.clone()));
         let mut executor = window(
             ExecutorMeta::new(output_schema, 2, 1, 1),
             FailingParameter,
@@ -868,7 +868,7 @@ fn go_window_leaf_vectors_use_the_live_chunk_executor() {
                     fail_after: None,
                 };
                 let mut output_schema = schema(2);
-                output_schema.columns[1].ret_type = Some(function.base.ret_type.clone());
+                output_schema.columns[1].ret_type = Some(tidb_datatype::SharedFieldType::new(function.base.ret_type.clone()));
                 let mut executor = window(
                     ExecutorMeta::new(output_schema, 2, chunk_size, chunk_size),
                     NoColumns,

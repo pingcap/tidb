@@ -87,7 +87,7 @@ fn push_not_across_expr(
                         opposite_op(name).expect("every comparison above is in the table");
                     let built = builder.new_function(
                         opposite,
-                        function.ret_type.clone(),
+                        function.ret_type.clone().map(tidb_datatype::SharedFieldType::into_inner),
                         function.get_args().to_vec(),
                     );
                     return match built {
@@ -99,7 +99,7 @@ fn push_not_across_expr(
                 if !changed {
                     return (expr.clone(), false);
                 }
-                let built = builder.new_function(name, function.ret_type.clone(), new_args);
+                let built = builder.new_function(name, function.ret_type.clone().map(tidb_datatype::SharedFieldType::into_inner), new_args);
                 return match built {
                     Ok(built) => (built, true),
                     Err(_) => (expr.clone(), false),
@@ -120,7 +120,7 @@ fn push_not_across_expr(
                 if !changed {
                     return (expr.clone(), false);
                 }
-                let built = builder.new_function(func_name, function.ret_type.clone(), new_args);
+                let built = builder.new_function(func_name, function.ret_type.clone().map(tidb_datatype::SharedFieldType::into_inner), new_args);
                 return match built {
                     Ok(built) => (built, true),
                     Err(_) => (expr.clone(), false),
@@ -208,7 +208,7 @@ fn unwrap_cast(
     if !is_lossless_cast_candidate(cast) {
         return None;
     }
-    let cast_type = cast.ret_type.as_ref()?;
+    let cast_type = cast.ret_type.as_deref()?;
     // An incompatible collation means the condition cannot build a range even
     // once the cast is gone, so removing it buys nothing and risks changing
     // the comparison.
@@ -226,7 +226,7 @@ fn unwrap_cast(
     let Some(Expression::Column(column)) = cast.get_args().first() else {
         return None;
     };
-    let column_type = column.ret_type.as_ref()?;
+    let column_type = column.ret_type.as_deref()?;
     if !no_precision_loss_cast_compatible(cast_type, column_type) {
         return None;
     }
@@ -239,7 +239,7 @@ fn unwrap_cast(
     builder
         .new_function(
             parent.func_name.lowercase(),
-            parent.ret_type.clone(),
+            parent.ret_type.clone().map(tidb_datatype::SharedFieldType::into_inner),
             new_args,
         )
         .ok()
@@ -306,7 +306,7 @@ fn eliminate_cast_function(expr: &Expression, builder: &dyn FunctionBuilder) -> 
             if !is_lossless_cast_candidate(cast) {
                 return (expr.clone(), false);
             }
-            let Some(cast_type) = cast.ret_type.as_ref() else {
+            let Some(cast_type) = cast.ret_type.as_deref() else {
                 return (expr.clone(), false);
             };
             if cast_type.eval_type() == tidb_datatype::EvalType::String
@@ -323,7 +323,7 @@ fn eliminate_cast_function(expr: &Expression, builder: &dyn FunctionBuilder) -> 
             let Some(Expression::Column(column)) = cast.get_args().first() else {
                 return (expr.clone(), false);
             };
-            let Some(column_type) = column.ret_type.as_ref() else {
+            let Some(column_type) = column.ret_type.as_deref() else {
                 return (expr.clone(), false);
             };
             if !no_precision_loss_cast_compatible(cast_type, column_type) {
@@ -331,7 +331,7 @@ fn eliminate_cast_function(expr: &Expression, builder: &dyn FunctionBuilder) -> 
             }
             let mut new_args = vec![Expression::Column(column.clone())];
             new_args.extend_from_slice(&args[1..]);
-            match builder.new_function("in", function.ret_type.clone(), new_args) {
+            match builder.new_function("in", function.ret_type.clone().map(tidb_datatype::SharedFieldType::into_inner), new_args) {
                 Ok(built) => (built, true),
                 Err(_) => (expr.clone(), false),
             }

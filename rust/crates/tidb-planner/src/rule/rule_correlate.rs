@@ -114,7 +114,7 @@ impl CorrelateSolver {
         );
         sel.base.set_children(vec![cloned_inner]);
 
-        let Ok((_, mut inner_plan)) = LogicalPlan::Selection(sel).predicate_push_down(ctx, Vec::new())
+        let Ok((_, mut inner_plan)) = LogicalPlan::Selection(Box::new(sel)).predicate_push_down(ctx, Vec::new())
         else {
             return Ok((p, plan_changed));
         };
@@ -128,7 +128,7 @@ impl CorrelateSolver {
                 1,
             );
             limit.base.set_children(vec![inner_plan]);
-            inner_plan = LogicalPlan::Limit(limit);
+            inner_plan = LogicalPlan::Limit(Box::new(limit));
         }
 
         let LogicalPlan::Join(mut join) = p else {
@@ -154,7 +154,7 @@ impl CorrelateSolver {
             cor_cols,
             ..LogicalApply::default()
         };
-        Ok((LogicalPlan::Apply(ap), true))
+        Ok((LogicalPlan::Apply(Box::new(ap)), true))
     }
 
     /// Go `(*CorrelateSolver).buildCorrelatedCond`: `rightCol <op>
@@ -198,7 +198,7 @@ const fn is_semi_join(join_type: LogicalJoinType) -> bool {
 fn has_not_null_flag(column: &Column) -> bool {
     column
         .ret_type
-        .as_ref()
+        .as_deref()
         .is_some_and(|field_type| field_type.has_flag(FieldTypeFlags::NOT_NULL))
 }
 
@@ -287,7 +287,7 @@ fn lift_data_source_conds(ctx: &RuleContext<'_>, mut p: LogicalPlan) -> LogicalP
         conditions,
     );
     sel.base.set_children(vec![p]);
-    LogicalPlan::Selection(sel)
+    LogicalPlan::Selection(Box::new(sel))
 }
 
 /// Go `resetStatsForCorrelatedDS`: a DataSource that now filters on a

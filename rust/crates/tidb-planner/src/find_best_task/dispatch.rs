@@ -1421,7 +1421,7 @@ fn exhaust_physical_plans(
                 base.set_children_req_props(child_props.into_iter().map(Some).collect());
                 let physical = match strategy {
                     JoinStrategy::Hash(shape) => {
-                        PhysicalPlan::HashJoin(tidb_planner_core_operator_physicalop::PhysicalHashJoin {
+                        PhysicalPlan::HashJoin(Box::new(tidb_planner_core_operator_physicalop::PhysicalHashJoin {
                             base: {
                                 let mut base = base;
                                 // Go's `Init` stores the physical join's own TP.
@@ -1443,7 +1443,7 @@ fn exhaust_physical_plans(
                             default_values: op.default_values.clone(),
                             store_tp: Default::default(),
                             mpp_shuffle_join: false,
-                        })
+                        }))
                     }
                     JoinStrategy::Merge {
                         left_keys,
@@ -1495,7 +1495,7 @@ fn exhaust_physical_plans(
                             compare_funcs: Vec::new(),
                         };
                         merge_join.init_compare_funcs();
-                        PhysicalPlan::MergeJoin(merge_join)
+                        PhysicalPlan::MergeJoin(Box::new(merge_join))
                     }
                     JoinStrategy::Index {
                         outer_idx,
@@ -1544,13 +1544,13 @@ fn exhaust_physical_plans(
                         // Go `constructIndexJoin` / `constructIndexHashJoin`.
                         match kind {
                             tidb_planner_core_operator_physicalop::IndexJoinKind::IndexJoin => {
-                                PhysicalPlan::IndexJoin(physical_index_join)
+                                PhysicalPlan::IndexJoin(Box::new(physical_index_join))
                             }
                             tidb_planner_core_operator_physicalop::IndexJoinKind::IndexHashJoin => {
-                                PhysicalPlan::IndexHashJoin(tidb_planner_core_operator_physicalop::PhysicalIndexHashJoin {
+                                PhysicalPlan::IndexHashJoin(Box::new(tidb_planner_core_operator_physicalop::PhysicalIndexHashJoin {
                                     physical_index_join,
                                     keep_outer_order,
-                                })
+                                }))
                             }
                         }
                     }
@@ -1737,7 +1737,7 @@ fn exhaust_physical_plans(
                 outer_schema: op.cor_cols.clone(),
                 no_decorrelate: op.no_decorrelate,
             };
-            Ok(one(vec![PhysicalPlan::Apply(apply)]))
+            Ok(one(vec![PhysicalPlan::Apply(Box::new(apply))]))
         }
         other => Err(PlanError::internal(format!(
             "exhaustPhysicalPlans over {} is not ported to the dispatcher",
@@ -2218,14 +2218,14 @@ fn find_best_task_4_logical_mem_table(
     // synthetic `Column#N` headers instead of their declared columns.
     base.base
         .set_output_names_shared(mem_table.base.base.output_names_shared().cloned());
-    let physical = PhysicalPlan::MemTable(tidb_planner_core_operator_physicalop::PhysicalMemTable {
+    let physical = PhysicalPlan::MemTable(Box::new(tidb_planner_core_operator_physicalop::PhysicalMemTable {
         base,
         db_name: mem_table.db_name.clone(),
         table: mem_table.table_info.clone(),
         columns: mem_table.columns.clone(),
         query_time_range: mem_table.query_time_range.clone(),
         extractor: mem_table.extractor.clone(),
-    });
+    }));
     let mut root = tidb_planner_core_operator_physicalop::task::RootTask::default();
     root.set_plan(physical);
     Ok(Task::Root(root))
@@ -2272,7 +2272,7 @@ fn empty_range_dual_task(ds: &tidb_planner_core_operator_logicalop::DataSource, 
     );
     base.base.set_stats(ds.base.base.stats_info().cloned());
     base.base.set_schema_shared(ds.base.base.schema_shared().cloned());
-    let dual = PhysicalPlan::TableDual(tidb_planner_core_operator_physicalop::PhysicalTableDual { base, row_count: 0 });
+    let dual = PhysicalPlan::TableDual(Box::new(tidb_planner_core_operator_physicalop::PhysicalTableDual { base, row_count: 0 }));
     let mut root = tidb_planner_core_operator_physicalop::task::RootTask::default();
     root.set_plan(dual);
     Task::Root(root)
@@ -2409,7 +2409,7 @@ pub(super) fn sort_item_matches_index_column(
     let not_null = |column: &tidb_expr::column::Column| {
         column
             .ret_type
-            .as_ref()
+            .as_deref()
             .is_some_and(|field_type| field_type.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL))
     };
     sort_col.unique_id == index_col.unique_id
@@ -2776,7 +2776,7 @@ pub(super) fn match_partial_order_property(
         // Go IndexInfo2FullCols normalizes a declared full-length prefix.
         let length = if column
             .ret_type
-            .as_ref()
+            .as_deref()
             .is_some_and(|field_type| field_type.flen() == index_column.read().length)
         {
             tidb_datatype::UNSPECIFIED_LENGTH
@@ -3894,13 +3894,13 @@ fn find_best_task_4_logical_data_source_paths(
             .set_stats(Some(tidb_planner_property::stats_info::StatsInfo::new(1.0, [])));
         let mut root = tidb_planner_core_operator_physicalop::task::RootTask::default();
         root.set_plan(PhysicalPlan::TableSample(
-            tidb_planner_core_operator_physicalop::PhysicalTableSample {
+            Box::new(tidb_planner_core_operator_physicalop::PhysicalTableSample {
                 base,
                 table_sample_info: sample_info.clone(),
                 table_info: ds.table_info.clone(),
                 physical_table_id: ds.physical_table_id,
                 desc: false,
-            },
+            }),
         ));
         return Ok(Task::Root(root));
     }
@@ -4353,7 +4353,7 @@ fn find_best_task_4_logical_data_source_paths(
                         && ds.physical_table_id == ds.table_id()
                         && (ds.pk_is_handle() || common_handle.is_some() || explicit_physical_id.is_some());
                     let mut point = if ranges.len() == 1 {
-                        PhysicalPlan::PointGet(tidb_planner_core_operator_physicalop::PointGetPlan {
+                        PhysicalPlan::PointGet(Box::new(tidb_planner_core_operator_physicalop::PointGetPlan {
                             masking_exprs: None,
                             base: point_base,
                             tbl_info: ds.table_info.clone(),
@@ -4372,9 +4372,9 @@ fn find_best_task_4_logical_data_source_paths(
                             lock: false,
                             select_lock: None,
                             exec_memo: Default::default(),
-                        })
+                        }))
                     } else {
-                        PhysicalPlan::BatchPointGet(tidb_planner_core_operator_physicalop::BatchPointGetPlan {
+                        PhysicalPlan::BatchPointGet(Box::new(tidb_planner_core_operator_physicalop::BatchPointGetPlan {
                             masking_exprs: None,
                             base: point_base,
                             table_id: explicit_physical_id.unwrap_or(ds.physical_table_id),
@@ -4391,7 +4391,7 @@ fn find_best_task_4_logical_data_source_paths(
                             desc,
                             select_lock: None,
                             lock: false,
-                        })
+                        }))
                     };
                     if !table_filters.is_empty() {
                         let mut selection_base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
@@ -4409,12 +4409,12 @@ fn find_best_task_4_logical_data_source_paths(
                             }),
                         );
                         selection_base.set_children(vec![point]);
-                        point = PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PhysicalSelection {
+                        point = PhysicalPlan::Selection(Box::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
                             base: selection_base,
                             conditions: table_filters,
                             // Go sets `FromDataSource` only on `RootTaskConds`' selection.
                             from_data_source: false,
-                        });
+                        }));
                     }
                     let mut root = tidb_planner_core_operator_physicalop::task::RootTask::default();
                     root.set_plan(point);
@@ -4470,7 +4470,7 @@ fn find_best_task_4_logical_data_source_paths(
                     }),
                     None => None,
                 };
-                let scan = PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PhysicalTableScan {
+                let scan = PhysicalPlan::TableScan(Box::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
                     // Go `UsedStatsInfo = GetUsedStatsInfo(false).GetUsedInfo(id)`.
                     used_stats_info: ctx.used_stats_recorder.and_then(|recorder| recorder.used_info(ds.physical_table_id)),
                     handle_idx: Vec::new(),
@@ -4549,7 +4549,7 @@ fn find_best_task_4_logical_data_source_paths(
                     )),
                     skip_scan: false,
                     skip_scan_prefix_column_count: 0,
-                });
+                }));
                 let table_plan = if table_filters.is_empty() {
                     scan
                 } else {
@@ -4584,12 +4584,12 @@ fn find_best_task_4_logical_data_source_paths(
                             })
                         });
                     selection_base.set_children(vec![scan]);
-                    PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PhysicalSelection {
+                    PhysicalPlan::Selection(Box::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
                         base: selection_base,
                         conditions: table_filters,
                         // Go sets `FromDataSource` only on `RootTaskConds`' selection.
                         from_data_source: false,
-                    })
+                    }))
                 };
                 Task::Cop(tidb_planner_core_operator_physicalop::task::CopTask {
                     phys_plan_part_info: Some(std::sync::Arc::clone(&phys_plan_part_info)),
@@ -4827,7 +4827,7 @@ fn find_best_task_4_logical_data_source_paths(
                     );
                     tidb_planner_core_operator_physicalop::tiflash_predicate_push_down::conditions_after_late_materialization(&scan)
                 };
-                let scan = PhysicalPlan::TableScan(scan);
+                let scan = PhysicalPlan::TableScan(Box::new(scan));
                 let table_plan = if table_filters.is_empty() {
                     scan
                 } else {
@@ -4851,12 +4851,12 @@ fn find_best_task_4_logical_data_source_paths(
                         }) },
                     );
                     selection_base.set_children(vec![scan]);
-                    PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PhysicalSelection {
+                    PhysicalPlan::Selection(Box::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
                         base: selection_base,
                         conditions: table_filters,
                         // Go sets `FromDataSource` only on `RootTaskConds`' selection.
                         from_data_source: false,
-                    })
+                    }))
                 };
                 if use_mpp {
                     // Go `NewMppTask(ts, AnyType, ...)` and
@@ -5251,7 +5251,7 @@ fn find_best_task_4_logical_data_source_paths(
                         ranges.len(),
                     );
                     let mut point = if ranges.len() == 1 {
-                        PhysicalPlan::PointGet(tidb_planner_core_operator_physicalop::PointGetPlan {
+                        PhysicalPlan::PointGet(Box::new(tidb_planner_core_operator_physicalop::PointGetPlan {
                             masking_exprs: None,
                             base: point_base,
                             tbl_info: ds.table_info.clone(),
@@ -5278,9 +5278,9 @@ fn find_best_task_4_logical_data_source_paths(
                             lock: false,
                             select_lock: None,
                             exec_memo: Default::default(),
-                        })
+                        }))
                     } else {
-                        PhysicalPlan::BatchPointGet(tidb_planner_core_operator_physicalop::BatchPointGetPlan {
+                        PhysicalPlan::BatchPointGet(Box::new(tidb_planner_core_operator_physicalop::BatchPointGetPlan {
                             masking_exprs: None,
                             base: point_base,
                             table_id: ds.physical_table_id,
@@ -5301,7 +5301,7 @@ fn find_best_task_4_logical_data_source_paths(
                             desc,
                             select_lock: None,
                             lock: false,
-                        })
+                        }))
                     };
                     if !remained_conds.is_empty() {
                         let mut selection_base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
@@ -5317,12 +5317,12 @@ fn find_best_task_4_logical_data_source_paths(
                                 stats.scale_by_expect_cnt(prop.expected_cnt, ctx.skew_ratio)
                             }));
                         selection_base.set_children(vec![point]);
-                        point = PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PhysicalSelection {
+                        point = PhysicalPlan::Selection(Box::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
                             base: selection_base,
                             conditions: remained_conds,
                             // Go sets `FromDataSource` only on `RootTaskConds`' selection.
                             from_data_source: false,
-                        });
+                        }));
                     }
                     let mut root = tidb_planner_core_operator_physicalop::task::RootTask::default();
                     root.set_plan(point);
@@ -5552,7 +5552,7 @@ fn find_best_task_4_logical_data_source_paths(
                     .schema()
                     .map(|schema| schema.columns.clone())
                     .unwrap_or_default();
-                let scan = PhysicalPlan::IndexScan(tidb_planner_core_operator_physicalop::PhysicalIndexScan {
+                let scan = PhysicalPlan::IndexScan(Box::new(tidb_planner_core_operator_physicalop::PhysicalIndexScan {
                     // Go `UsedStatsInfo = GetUsedStatsInfo(false).GetUsedInfo(id)`.
                     used_stats_info: ctx.used_stats_recorder.and_then(|recorder| recorder.used_info(ds.physical_table_id)),
                     base,
@@ -5624,7 +5624,7 @@ fn find_best_task_4_logical_data_source_paths(
                     pk_is_handle_col: ds.pk_is_handle().then(|| ds.handle_cols.first().cloned()).flatten(),
                     skip_scan: false,
                     skip_scan_prefix_column_count: 0,
-                });
+                }));
                 let (table_filters, mut virtual_table_filters) =
                     tidb_planner_core_operator_physicalop::pushdown::split_virtual_column_filters(table_filters);
                 // Go `addPushedDownSelection4PhysicalIndexScan` splits only the
@@ -5705,7 +5705,7 @@ fn find_best_task_4_logical_data_source_paths(
                                 })
                             }));
                         table_base.base.set_schema_shared(ds.base.base.schema_shared().cloned());
-                        let table_scan = PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PhysicalTableScan {
+                        let table_scan = PhysicalPlan::TableScan(Box::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
                             // Go `UsedStatsInfo = GetUsedStatsInfo(false).GetUsedInfo(id)`.
                             used_stats_info: ctx.used_stats_recorder.and_then(|recorder| recorder.used_info(ds.physical_table_id)),
                             handle_idx: Vec::new(),
@@ -5752,7 +5752,7 @@ fn find_best_task_4_logical_data_source_paths(
                             ),
                             skip_scan: false,
                             skip_scan_prefix_column_count: 0,
-                        });
+                        }));
                         (Some(Box::new(table_scan)), rejected_table_filters)
                     }
                 };
@@ -5828,7 +5828,7 @@ fn find_best_task_4_logical_data_source_paths(
                         },
                     );
                     selection_base.set_children(vec![scan]);
-                    PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PhysicalSelection {
+                    PhysicalPlan::Selection(Box::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
                         base: selection_base,
                         conditions: index_filters
                             .into_iter()
@@ -5836,7 +5836,7 @@ fn find_best_task_4_logical_data_source_paths(
                             .collect(),
                         // Go sets `FromDataSource` only on `RootTaskConds`' selection.
                         from_data_source: false,
-                    })
+                    }))
                 };
                 // Go `convertToIndexScan` (`find_best_task.go:2652`): on a
                 // double read over a common-handle table, every handle
@@ -5967,12 +5967,12 @@ fn find_best_task_4_logical_data_source_paths(
                     });
                     selection_base.set_children(vec![*table_scan]);
                     cop.table_plan = Some(Box::new(PhysicalPlan::Selection(
-                        tidb_planner_core_operator_physicalop::PhysicalSelection {
+                        Box::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
                             base: selection_base,
                             conditions: table_filters,
                             // Go sets `FromDataSource` only on `RootTaskConds`' selection.
                             from_data_source: false,
-                        },
+                        }),
                     )));
                 }
                 Task::Cop(cop)
@@ -6735,7 +6735,7 @@ mod tests {
         let mut ctx = DispatchContext::new(&allocator, &coster, 1.0);
         let mut dual_base = BaseLogicalPlan::new(&allocator, LogicalTableDual::TYPE, 0);
         dual_base.base.set_stats(Some(StatsInfo::new(0.0, [])));
-        let logical = LogicalPlan::TableDual(LogicalTableDual::new(dual_base, 0));
+        let logical = LogicalPlan::TableDual(Box::new(LogicalTableDual::new(dual_base, 0)));
         let prop = PhysicalProperty::default();
         let mut ids = Vec::new();
         for _ in 0..3 {
@@ -6758,7 +6758,7 @@ mod tests {
         let mut ctx = DispatchContext::new(&allocator, &coster, 1.0).with_mpp_warning_sink(&sink);
         let mut base = BaseLogicalPlan::new(&allocator, LogicalLock::TYPE, 0);
         base.base.set_stats(Some(StatsInfo::new(1.0, [])));
-        let logical = LogicalPlan::Lock(LogicalLock::new(base, tidb_planner_core_operator_logicalop::lock::SelectLockInfo { lock_type: SelectLockType::ForUpdate, ..Default::default() }));
+        let logical = LogicalPlan::Lock(Box::new(LogicalLock::new(base, tidb_planner_core_operator_logicalop::lock::SelectLockInfo { lock_type: SelectLockType::ForUpdate, ..Default::default() })));
         let mpp = PhysicalProperty {
             task_tp: TaskType::Mpp,
             ..PhysicalProperty::default()
@@ -6779,10 +6779,10 @@ mod tests {
         let mut base = BaseLogicalPlan::new(&allocator, LogicalMaxOneRow::TYPE, 0);
         let mut dual_base = BaseLogicalPlan::new(&allocator, LogicalTableDual::TYPE, 0);
         dual_base.base.set_stats(Some(StatsInfo::new(1.0, [])));
-        base.set_children(vec![LogicalPlan::TableDual(LogicalTableDual::new(
+        base.set_children(vec![LogicalPlan::TableDual(Box::new(LogicalTableDual::new(
             dual_base, 1,
-        ))]);
-        let logical = LogicalPlan::MaxOneRow(LogicalMaxOneRow::new(base));
+        )))]);
+        let logical = LogicalPlan::MaxOneRow(Box::new(LogicalMaxOneRow::new(base)));
 
         let ordered = PhysicalProperty::new(TaskType::Root, &tidb_planner_property::columns_with_unique_ids(&[1]), false, f64::MAX, false);
         assert!(
@@ -6826,7 +6826,7 @@ mod tests {
     fn dual(allocator: &PlanIdAllocator, rows: f64) -> LogicalPlan {
         let mut base = BaseLogicalPlan::new(allocator, LogicalTableDual::TYPE, 0);
         base.base.set_stats(Some(StatsInfo::new(rows, [])));
-        LogicalPlan::TableDual(LogicalTableDual::new(base, 1))
+        LogicalPlan::TableDual(Box::new(LogicalTableDual::new(base, 1)))
     }
 
     #[test]
@@ -6870,7 +6870,7 @@ mod tests {
                 name: "TABLE_SCHEMA".to_owned(),
             },
         ];
-        let logical = LogicalPlan::MemTable(mem);
+        let logical = LogicalPlan::MemTable(Box::new(mem));
 
         let task = find_best_task(&logical, &PhysicalProperty::default(), &mut ctx).expect("plans");
         let Some(PhysicalPlan::MemTable(physical)) = task.plan() else {
@@ -6890,7 +6890,7 @@ mod tests {
         let mut base = BaseLogicalPlan::new(&allocator, LogicalSelection::TYPE, 0);
         base.base.set_stats(Some(StatsInfo::new(10.0, [])));
         base.set_children(vec![dual(&allocator, 10.0)]);
-        let selection = LogicalPlan::Selection(LogicalSelection::new(base, vec![tidb_expr::expression::Expression::Constant(tidb_expr::constant::Constant::new(tidb_datatype::Datum::Int(1), tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)))]));
+        let selection = LogicalPlan::Selection(Box::new(LogicalSelection::new(base, vec![tidb_expr::expression::Expression::Constant(tidb_expr::constant::Constant::new(tidb_datatype::Datum::Int(1), tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)))])));
 
         let task =
             find_best_task(&selection, &PhysicalProperty::default(), &mut ctx).expect("plans");
@@ -6915,7 +6915,7 @@ mod tests {
         let mut base = BaseLogicalPlan::new(&allocator, LogicalSelection::TYPE, 0);
         base.base.set_stats(Some(StatsInfo::new(10.0, [])));
         base.set_children(vec![dual(&allocator, 1.0)]);
-        let selection = LogicalPlan::Selection(LogicalSelection::new(base, vec![tidb_expr::expression::Expression::Constant(tidb_expr::constant::Constant::new(tidb_datatype::Datum::Int(1), tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)))]));
+        let selection = LogicalPlan::Selection(Box::new(LogicalSelection::new(base, vec![tidb_expr::expression::Expression::Constant(tidb_expr::constant::Constant::new(tidb_datatype::Datum::Int(1), tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)))])));
 
         let prop = PhysicalProperty {
             sort_items: vec![SortItem::from_unique_id(7, false)],
@@ -6943,18 +6943,18 @@ mod tests {
         let cte = {
             let mut base = BaseLogicalPlan::new(&allocator, LogicalCTETable::TYPE, 0);
             base.base.set_stats(Some(StatsInfo::new(4.0, [])));
-            LogicalPlan::CTETable(LogicalCTETable {
+            LogicalPlan::CTETable(Box::new(LogicalCTETable {
                 base,
                 seed_stat: None,
                 name: "c".to_owned(),
                 id_for_storage: 1,
                 seed_schema: None,
-            })
+            }))
         };
         let mut base = BaseLogicalPlan::new(&allocator, LogicalSelection::TYPE, 0);
         base.base.set_stats(Some(StatsInfo::new(4.0, [])));
         base.set_children(vec![cte]);
-        let selection = LogicalPlan::Selection(LogicalSelection::new(base, vec![tidb_expr::expression::Expression::Constant(tidb_expr::constant::Constant::new(tidb_datatype::Datum::Int(1), tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)))]));
+        let selection = LogicalPlan::Selection(Box::new(LogicalSelection::new(base, vec![tidb_expr::expression::Expression::Constant(tidb_expr::constant::Constant::new(tidb_datatype::Datum::Int(1), tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)))])));
 
         let prop = PhysicalProperty {
             sort_items: vec![SortItem::from_unique_id(7, false)],
@@ -6993,17 +6993,17 @@ mod tests {
             base.base.set_stats(Some(StatsInfo::new(50.0, [])));
             base.base
                 .set_schema(Some(tidb_expr::schema::Schema::default()));
-            LogicalPlan::DataSource(DataSource {
+            LogicalPlan::DataSource(Box::new(DataSource {
                 base,
                 physical_table_id: 42,
                 all_possible_access_paths: vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None)],
                 ..DataSource::default()
-            })
+            }))
         };
         let mut base = BaseLogicalPlan::new(&allocator, LogicalSelection::TYPE, 0);
         base.base.set_stats(Some(StatsInfo::new(10.0, [])));
         base.set_children(vec![source]);
-        let selection = LogicalPlan::Selection(LogicalSelection::new(base, vec![tidb_expr::expression::Expression::Constant(tidb_expr::constant::Constant::new(tidb_datatype::Datum::Int(1), tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)))]));
+        let selection = LogicalPlan::Selection(Box::new(LogicalSelection::new(base, vec![tidb_expr::expression::Expression::Constant(tidb_expr::constant::Constant::new(tidb_datatype::Datum::Int(1), tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)))])));
 
         let task =
             find_best_task(&selection, &PhysicalProperty::default(), &mut ctx).expect("plans");
@@ -7049,9 +7049,9 @@ mod tests {
             sort_items: if ordered { vec![SortItem::from_unique_id(1, false)] } else { vec![] },
             ..Default::default()
         };
-        let (mut candidates, _) = exhaust_physical_plans(&LogicalPlan::Apply(apply), &prop, &ctx).unwrap();
+        let (mut candidates, _) = exhaust_physical_plans(&LogicalPlan::Apply(Box::new(apply)), &prop, &ctx).unwrap();
         let PhysicalPlan::Apply(apply) = candidates.remove(0).remove(0) else { panic!("Apply candidate") };
-        apply
+        *apply
     }
 
     #[test]
@@ -7082,10 +7082,10 @@ mod tests {
         let mut base = BaseLogicalPlan::new(&allocator, LogicalJoin::TYPE, 0);
         base.base.set_stats(Some(StatsInfo::new(5.0, [])));
         base.set_children(vec![dual(&allocator, 10.0), dual(&allocator, 20.0)]);
-        let join = LogicalPlan::Join(LogicalJoin {
+        let join = LogicalPlan::Join(Box::new(LogicalJoin {
             base,
             ..LogicalJoin::default()
-        });
+        }));
 
         let task = find_best_task(&join, &PhysicalProperty::default(), &mut ctx).expect("plans");
         let Some(PhysicalPlan::HashJoin(hash_join)) = task.plan() else {
@@ -7124,7 +7124,7 @@ mod tests {
             let mut base = BaseLogicalPlan::new(&allocator, LogicalJoin::TYPE, 0);
             base.base.set_stats(Some(StatsInfo::new(0.8, [])));
             base.set_children(vec![outer, inner]);
-            let join = LogicalPlan::Join(LogicalJoin {
+            let join = LogicalPlan::Join(Box::new(LogicalJoin {
                 base,
                 equal_cond_out_cnt: 0.8,
                 left_properties: vec![vec![left.clone()]],
@@ -7139,7 +7139,7 @@ mod tests {
                     ],
                 ).unwrap().into_scalar_function().unwrap()],
                 ..LogicalJoin::default()
-            });
+            }));
             let (candidates, _) =
                 exhaust_physical_plans(&join, &PhysicalProperty::default(), &ctx).unwrap();
             let mut checked = 0;
@@ -7176,14 +7176,14 @@ mod tests {
         let source = {
             let mut base = BaseLogicalPlan::new(&allocator, "DataSource", 0);
             base.base.set_stats(Some(StatsInfo::new(50.0, [])));
-            LogicalPlan::DataSource(DataSource {
+            LogicalPlan::DataSource(Box::new(DataSource {
                 base,
                 pushed_down_conds: vec![Expression::Constant(Constant::new(
                     Datum::Int(0),
                     tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
                 ))],
                 ..DataSource::default()
-            })
+            }))
         };
         let task =
             find_best_task(&source, &PhysicalProperty::default(), &mut ctx).expect("answers");
@@ -7211,14 +7211,14 @@ mod tests {
         let source = |ctx_alloc: &PlanIdAllocator| {
             let mut base = BaseLogicalPlan::new(ctx_alloc, "DataSource", 0);
             base.base.set_stats(Some(StatsInfo::new(50.0, [])));
-            LogicalPlan::DataSource(DataSource {
+            LogicalPlan::DataSource(Box::new(DataSource {
             table_info: Some(tidb_model::GoShared::new(tidb_model::TableInfo { pk_is_handle: true, ..tidb_model::TableInfo::default() })),
                 base,
                 handle_is_int: true,
                 handle_cols: vec![Column::new(9, FieldType::new(FieldTypeCode::LongLong))],
                 all_possible_access_paths: vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None)],
                 ..DataSource::default()
-            })
+            }))
         };
 
         // ORDER BY pk DESC: admitted, KeepOrder + Desc.
@@ -7269,7 +7269,7 @@ mod tests {
             available: true,
             ..Default::default()
         }));
-        let source = LogicalPlan::DataSource(ds);
+        let source = LogicalPlan::DataSource(Box::new(ds));
 
         let task = find_best_task(&source, &PhysicalProperty::default(), &mut ctx).expect("plans");
         let Some(PhysicalPlan::TableReader(reader)) = task.plan() else {
@@ -7347,7 +7347,7 @@ mod tests {
             let mut schema = Schema::default();
             schema.columns = vec![pk.clone(), b.clone()];
             base.base.set_schema(Some(schema));
-            LogicalPlan::DataSource(DataSource {
+            LogicalPlan::DataSource(Box::new(DataSource {
             table_info: Some(tidb_model::GoShared::new(tidb_model::TableInfo { pk_is_handle: true, indices: tidb_model::GoSharedPointerSlice::from_handles((vec![tidb_model::GoShared::new(tidb_model::IndexInfo {
                     id: 3,
                     name: tidb_ast::CiString::new("ib"),
@@ -7386,7 +7386,7 @@ mod tests {
                 pushed_down_conds: conds,
                 all_possible_access_paths: paths,
                 ..DataSource::default()
-            })
+            }))
         };
 
         // Table path with pk > 5.
@@ -7642,7 +7642,7 @@ mod tests {
             pushed_down_conds: vec![cond],
             all_possible_access_paths: vec![tidb_planner_util::path::AccessPath::index_path(index_0.clone())],
             ..DataSource::default()
-        }; fixture.set_table_id(7); fixture });
+        }; fixture.set_table_id(7); Box::new(fixture) });
         let task = find_best_task(&source, &PhysicalProperty::default(), &mut ctx).expect("plans");
 
         let index_plan = match task.plan().expect("physical plan") {
@@ -7763,7 +7763,7 @@ mod tests {
         ds.all_possible_access_paths = vec![tidb_planner_util::path::AccessPath::index_path(index.clone())];
         ds.set_table_indices(vec![index]);
         ds.table_stats = Some(StatsInfo::new(10.0, []));
-        let mut plan = LogicalPlan::DataSource(ds);
+        let mut plan = LogicalPlan::DataSource(Box::new(ds));
         let context = crate::rule::rule_tests::test_context(&allocator);
         plan.recursive_derive_stats_with_context(&[], &context)
             .unwrap();
@@ -7868,7 +7868,7 @@ mod tests {
                 Column::new(12, FieldType::new(FieldTypeCode::LongLong)),
             ];
             base.base.set_schema(Some(schema));
-            LogicalPlan::DataSource(DataSource {
+            LogicalPlan::DataSource(Box::new(DataSource {
             table_info: Some(tidb_model::GoShared::new(tidb_model::TableInfo { indices: tidb_model::GoSharedPointerSlice::from_handles((vec![index_0.clone()]).into_iter().map(Some).collect()), ..tidb_model::TableInfo::default() })),
                 base,
                 physical_table_id: 7,
@@ -7897,7 +7897,7 @@ mod tests {
                     tidb_planner_util::path::AccessPath::index_path(index_0.clone()),
                 ],
                 ..DataSource::default()
-            })
+            }))
         };
         let order_by_b = PhysicalProperty::new(TaskType::Root, &tidb_planner_property::columns_with_unique_ids(&[12]), false, f64::MAX, false);
 
@@ -8192,7 +8192,7 @@ mod tests {
         ).unwrap().into_scalar_function().unwrap();
         equality.collation.set_charset_and_collation(
             "utf8mb4",
-            filter_column.ret_type.as_ref().unwrap().collation_name(),
+            filter_column.ret_type.as_deref().unwrap().collation_name(),
         );
         source.pushed_down_conds =
             vec![tidb_expr::expression::Expression::ScalarFunction(equality)];
@@ -8350,17 +8350,17 @@ mod tests {
             base.base.set_stats(Some(StatsInfo::new(100.0, [])));
             base.base
                 .set_schema(Some(tidb_expr::schema::Schema::default()));
-            LogicalPlan::DataSource(DataSource {
+            LogicalPlan::DataSource(Box::new(DataSource {
                 base,
                 physical_table_id: 5,
                 all_possible_access_paths: vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None)],
                 ..DataSource::default()
-            })
+            }))
         };
         let mut base = BaseLogicalPlan::new(&allocator, LogicalLimit::TYPE, 0);
         base.base.set_stats(Some(StatsInfo::new(7.0, [])));
         base.set_children(vec![source]);
-        let limit = LogicalPlan::Limit(LogicalLimit::new(base, 2, 5));
+        let limit = LogicalPlan::Limit(Box::new(LogicalLimit::new(base, 2, 5)));
 
         let task = find_best_task(&limit, &PhysicalProperty::default(), &mut ctx).expect("plans");
         let plan = task.plan().expect("a plan");
@@ -8413,7 +8413,7 @@ mod tests {
             base.base.set_stats(Some(StatsInfo::new(100.0, [])));
             base.base
                 .set_schema(Some(tidb_expr::schema::Schema::default()));
-            LogicalPlan::DataSource(DataSource {
+            LogicalPlan::DataSource(Box::new(DataSource {
             table_info: Some(tidb_model::GoShared::new(tidb_model::TableInfo { pk_is_handle: true, ..tidb_model::TableInfo::default() })),
                 base,
                 physical_table_id: 5,
@@ -8421,12 +8421,12 @@ mod tests {
                 handle_cols: vec![Column::new(9, FieldType::new(FieldTypeCode::LongLong))],
                 all_possible_access_paths: vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None)],
                 ..DataSource::default()
-            })
+            }))
         };
         let mut base = BaseLogicalPlan::new(&allocator, LogicalTopN::TYPE, 0);
         base.base.set_stats(Some(StatsInfo::new(3.0, [])));
         base.set_children(vec![source]);
-        let topn = LogicalPlan::TopN(LogicalTopN {
+        let topn = LogicalPlan::TopN(Box::new(LogicalTopN {
             base,
             by_items: vec![ByItems::new(
                 Expression::Column(Column::new(9, FieldType::new(FieldTypeCode::LongLong))),
@@ -8435,7 +8435,7 @@ mod tests {
             offset: 1,
             count: 2,
             ..LogicalTopN::default()
-        });
+        }));
 
         let task = find_best_task(&topn, &PhysicalProperty::default(), &mut ctx).expect("plans");
         let plan = task.plan().expect("a plan");
@@ -8479,17 +8479,17 @@ mod tests {
             base.base.set_stats(Some(StatsInfo::new(100.0, [])));
             base.base
                 .set_schema(Some(tidb_expr::schema::Schema::default()));
-            LogicalPlan::DataSource(DataSource {
+            LogicalPlan::DataSource(Box::new(DataSource {
                 base,
                 physical_table_id: 5,
                 all_possible_access_paths: vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None)],
                 ..DataSource::default()
-            })
+            }))
         };
         let mut base = BaseLogicalPlan::new(&allocator, LogicalTopN::TYPE, 0);
         base.base.set_stats(Some(StatsInfo::new(4.0, [])));
         base.set_children(vec![source]);
-        let topn = LogicalPlan::TopN(LogicalTopN {
+        let topn = LogicalPlan::TopN(Box::new(LogicalTopN {
             base,
             by_items: vec![ByItems::new(
                 Expression::Column(Column::new(77, FieldType::new(FieldTypeCode::LongLong))),
@@ -8498,7 +8498,7 @@ mod tests {
             offset: 1,
             count: 3,
             ..LogicalTopN::default()
-        });
+        }));
 
         let task = find_best_task(&topn, &PhysicalProperty::default(), &mut ctx).expect("plans");
         let plan = task.plan().expect("a plan");
@@ -8537,20 +8537,20 @@ mod tests {
             base.base.set_stats(Some(StatsInfo::new(100.0, [])));
             base.base
                 .set_schema(Some(tidb_expr::schema::Schema::default()));
-            LogicalPlan::DataSource(DataSource {
+            LogicalPlan::DataSource(Box::new(DataSource {
                 base,
                 physical_table_id: 5,
                 all_possible_access_paths: vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None)],
                 ..DataSource::default()
-            })
+            }))
         };
         let mut base = BaseLogicalPlan::new(&allocator, "HashAgg", 0);
         base.base.set_stats(Some(StatsInfo::new(10.0, [])));
         base.set_children(vec![source]);
-        let agg = LogicalPlan::Aggregation(LogicalAggregation {
+        let agg = LogicalPlan::Aggregation(Box::new(LogicalAggregation {
             base,
             ..LogicalAggregation::default()
-        });
+        }));
 
         let task = find_best_task(&agg, &PhysicalProperty::default(), &mut ctx).expect("plans");
         let plan = task.plan().expect("a plan");
@@ -8613,17 +8613,17 @@ mod tests {
             base.base.set_stats(Some(StatsInfo::new(250.0, [])));
             base.base
                 .set_schema(Some(tidb_expr::schema::Schema::default()));
-            LogicalPlan::DataSource(DataSource {
+            LogicalPlan::DataSource(Box::new(DataSource {
                 base,
                 physical_table_id: 5,
                 all_possible_access_paths: vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None)],
                 ..DataSource::default()
-            })
+            }))
         };
         let mut base = BaseLogicalPlan::new(&allocator, "Aggregation", 0);
         base.base.set_stats(Some(StatsInfo::new(1.0, [])));
         base.set_children(vec![source]);
-        let agg = LogicalPlan::Aggregation(LogicalAggregation {
+        let agg = LogicalPlan::Aggregation(Box::new(LogicalAggregation {
             base,
             input_count: 250.0,
             possible_properties: PossiblePropertiesInfo {
@@ -8631,7 +8631,7 @@ mod tests {
                 has_tiflash: false,
             },
             ..LogicalAggregation::default()
-        });
+        }));
 
         let task = find_best_task(&agg, &PhysicalProperty::default(), &mut ctx).expect("plans");
         let plan = task.plan().expect("a plan");
@@ -8664,7 +8664,7 @@ mod tests {
         let selection = {
             let mut base = BaseLogicalPlan::new(&allocator, LogicalSelection::TYPE, 0);
             base.set_children(vec![dual(&allocator, 1.0)]);
-            LogicalPlan::Selection(LogicalSelection::new(base, Vec::new()))
+            LogicalPlan::Selection(Box::new(LogicalSelection::new(base, Vec::new())))
         };
         let prop = PhysicalProperty {
             task_tp: tidb_planner_property::task_type::TaskType::CopSingleRead,
@@ -8687,7 +8687,7 @@ mod tests {
             let mut base = BaseLogicalPlan::new(&allocator, LogicalSelection::TYPE, 0);
             base.base.set_stats(Some(StatsInfo::new(10.0, [])));
             base.set_children(vec![dual(&allocator, 1.0)]);
-            LogicalPlan::Selection(LogicalSelection::new(base, Vec::new()))
+            LogicalPlan::Selection(Box::new(LogicalSelection::new(base, Vec::new())))
         };
         let first =
             find_best_task(&selection, &PhysicalProperty::default(), &mut ctx).expect("plans");
@@ -8713,7 +8713,7 @@ mod tests {
         let make_dual = |rows: usize| {
             let mut base = BaseLogicalPlan::with_id(77, LogicalTableDual::TYPE, 0);
             base.base.set_stats(Some(StatsInfo::new(rows as f64, [])));
-            LogicalPlan::TableDual(LogicalTableDual::new(base, rows))
+            LogicalPlan::TableDual(Box::new(LogicalTableDual::new(base, rows)))
         };
         let first = make_dual(1);
         let second = make_dual(3);
@@ -8766,10 +8766,10 @@ mod tests {
         // when it prefers a TiFlash read.
         let mut ds_base = BaseLogicalPlan::new(&allocator, "DataSource", 0);
         ds_base.base.set_schema(Some(Schema::new(vec![col(1)])));
-        let plain_ds = LogicalPlan::DataSource(DataSource {
+        let plain_ds = LogicalPlan::DataSource(Box::new(DataSource {
             base: ds_base.clone(),
             ..Default::default()
-        });
+        }));
         let prop = runtime_prop(vec![col(1)]);
         assert!(admits_index_join_inner_child_pattern(
             &plain_ds, &prop, false
@@ -8777,11 +8777,11 @@ mod tests {
         assert!(admits_index_join_inner_child_pattern(
             &plain_ds, &prop, true
         ));
-        let tiflash_ds = LogicalPlan::DataSource(DataSource {
+        let tiflash_ds = LogicalPlan::DataSource(Box::new(DataSource {
             base: ds_base,
             prefer_store_type: PREFER_TIFLASH,
             ..Default::default()
-        });
+        }));
         assert!(!admits_index_join_inner_child_pattern(
             &tiflash_ds,
             &prop,
@@ -8791,7 +8791,7 @@ mod tests {
         // Selection / Projection: gated on `multi_pattern` alone.
         let mut sel_base = BaseLogicalPlan::new(&allocator, LogicalSelection::TYPE, 0);
         sel_base.set_children(vec![plain_ds.clone()]);
-        let selection = LogicalPlan::Selection(LogicalSelection::new(sel_base, Vec::new()));
+        let selection = LogicalPlan::Selection(Box::new(LogicalSelection::new(sel_base, Vec::new())));
         assert!(!admits_index_join_inner_child_pattern(
             &selection, &prop, false
         ));
@@ -8803,7 +8803,7 @@ mod tests {
         let mut inner_join_base = BaseLogicalPlan::new(&allocator, LogicalJoin::TYPE, 0);
         inner_join_base.set_children(vec![plain_ds.clone(), plain_ds.clone()]);
         let inner_join =
-            LogicalPlan::Join(LogicalJoin::new(inner_join_base, LogicalJoinType::Inner));
+            LogicalPlan::Join(Box::new(LogicalJoin::new(inner_join_base, LogicalJoinType::Inner)));
         assert!(!admits_index_join_inner_child_pattern(
             &inner_join,
             &prop,
@@ -8817,10 +8817,10 @@ mod tests {
 
         let mut outer_join_base = BaseLogicalPlan::new(&allocator, LogicalJoin::TYPE, 0);
         outer_join_base.set_children(vec![plain_ds.clone(), plain_ds.clone()]);
-        let outer_join = LogicalPlan::Join(LogicalJoin::new(
+        let outer_join = LogicalPlan::Join(Box::new(LogicalJoin::new(
             outer_join_base,
             LogicalJoinType::LeftOuter,
-        ));
+        )));
         assert!(
             !admits_index_join_inner_child_pattern(&outer_join, &prop, true),
             "a non-inner join is refused even with multi_pattern on -- Go's \
@@ -8831,11 +8831,11 @@ mod tests {
         // that reaches the DataSource must be a bare GROUP BY column.
         let mut agg_base = BaseLogicalPlan::new(&allocator, LogicalAggregation::TYPE, 0);
         agg_base.set_children(vec![plain_ds.clone()]);
-        let matching_agg = LogicalPlan::Aggregation(LogicalAggregation::new(
+        let matching_agg = LogicalPlan::Aggregation(Box::new(LogicalAggregation::new(
             agg_base,
             Vec::new(),
             vec![Expression::Column(col(1))],
-        ));
+        )));
         assert!(!admits_index_join_inner_child_pattern(
             &matching_agg,
             &prop,
@@ -8849,11 +8849,11 @@ mod tests {
 
         let mut mismatched_agg_base = BaseLogicalPlan::new(&allocator, LogicalAggregation::TYPE, 0);
         mismatched_agg_base.set_children(vec![plain_ds.clone()]);
-        let mismatched_agg = LogicalPlan::Aggregation(LogicalAggregation::new(
+        let mismatched_agg = LogicalPlan::Aggregation(Box::new(LogicalAggregation::new(
             mismatched_agg_base,
             Vec::new(),
             vec![Expression::Column(col(2))],
-        ));
+        )));
         assert!(
             !admits_index_join_inner_child_pattern(&mismatched_agg, &prop, true),
             "the inner join key is not a GROUP BY column, so grouping may \
@@ -8880,7 +8880,7 @@ mod tests {
         // UnionScan: unconditionally admitted.
         let mut union_scan_base = BaseLogicalPlan::new(&allocator, LogicalUnionScan::TYPE, 0);
         union_scan_base.set_children(vec![plain_ds.clone()]);
-        let union_scan = LogicalPlan::UnionScan(LogicalUnionScan::new(union_scan_base, Vec::new()));
+        let union_scan = LogicalPlan::UnionScan(Box::new(LogicalUnionScan::new(union_scan_base, Vec::new())));
         assert!(admits_index_join_inner_child_pattern(
             &union_scan,
             &prop,
@@ -8892,10 +8892,10 @@ mod tests {
         // even with multi_pattern on.
         let mut sort_base = BaseLogicalPlan::new(&allocator, "Sort", 0);
         sort_base.set_children(vec![plain_ds]);
-        let sort = LogicalPlan::Sort(LogicalSort {
+        let sort = LogicalPlan::Sort(Box::new(LogicalSort {
             base: sort_base,
             by_items: Vec::new(),
-        });
+        }));
         assert!(!admits_index_join_inner_child_pattern(&sort, &prop, true));
     }
 }

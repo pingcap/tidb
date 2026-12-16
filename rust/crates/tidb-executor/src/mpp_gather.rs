@@ -104,8 +104,8 @@ pub(crate) fn build_virtual_column_info(
         .map(|idx| {
             schema.columns[*idx]
                 .ret_type
-                .clone()
-                .unwrap_or_else(|| FieldType::new(tidb_datatype::FieldTypeCode::Null))
+                .as_deref()
+                .map_or_else(|| FieldType::new(tidb_datatype::FieldTypeCode::Null), tidb_datatype::FieldType::clone)
         })
         .collect();
     (virtual_column_index, ret_types)

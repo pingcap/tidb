@@ -232,7 +232,7 @@ impl Executor for CheckIndexRangeExec {
         let mut handle = ColumnInfo::default();
         handle.id = tidb_model::column::EXTRA_HANDLE_ID;
         handle.name = ColumnInfo::new_extra_handle_col_info().name;
-        handle.field_type = col_type_for_handle;
+        handle.field_type = col_type_for_handle.into_inner();
         self.cols.push(GoShared::new(handle));
 
         self.src_chunk = Some(self.meta.new_chunk());

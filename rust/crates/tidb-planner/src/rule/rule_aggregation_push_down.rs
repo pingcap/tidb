@@ -253,7 +253,7 @@ fn decompose(
         let mut arg_type = ret_type;
         arg_type.del_flag(FieldTypeFlags::NOT_NULL);
         let mut arg = output;
-        arg.ret_type = Some(arg_type);
+        arg.ret_type = Some(tidb_datatype::SharedFieldType::new(arg_type));
         arg
     } else {
         output
@@ -310,7 +310,7 @@ fn make_new_agg(
         )
         .map_err(|error| PlanError::internal(error.to_string()))?;
         let mut new_col = gby_col.clone();
-        new_col.ret_type = Some(first_row.ret_type().clone());
+        new_col.ret_type = Some(tidb_datatype::SharedFieldType::new(first_row.ret_type().clone()));
         new_agg_func_descs.push(first_row);
         schema.append(std::iter::once(new_col));
     }
@@ -385,7 +385,7 @@ fn try_to_push_down_agg(
         block_offset,
         null_generating,
     )?;
-    let mut pushed = LogicalPlan::Aggregation(agg);
+    let mut pushed = LogicalPlan::Aggregation(Box::new(agg));
     pushed.set_children(vec![child.clone()]);
     // If agg has no group-by item, it will return a default value, which may
     // cause some bugs. So here we add a group-by item forcely.
@@ -521,16 +521,16 @@ fn push_agg_cross_union(
                     .base
                     .set_output_names_shared(new_agg.base.base.output_names_shared().cloned());
                 proj_base.set_children(vec![union_child]);
-                return Ok(LogicalPlan::Projection(LogicalProjection::new(
+                return Ok(LogicalPlan::Projection(Box::new(LogicalProjection::new(
                     proj_base,
                     expressions,
-                )));
+                ))));
             }
             break;
         }
     }
     new_agg.base.set_children(vec![union_child]);
-    Ok(LogicalPlan::Aggregation(new_agg))
+    Ok(LogicalPlan::Aggregation(Box::new(new_agg)))
 }
 
 /// Go `tryAggPushDownForUnion` (`rule_aggregation_push_down.go:446`). The
@@ -670,7 +670,7 @@ fn elimination_projection(
     base.base
         .set_output_names_shared(agg.base.base.output_names_shared().cloned());
     base.set_children(vec![child]);
-    LogicalPlan::Projection(LogicalProjection::new(base, expressions))
+    LogicalPlan::Projection(Box::new(LogicalProjection::new(base, expressions)))
 }
 
 /// The expression's evaluation type, Go `expr.GetType(ectx).EvalType()`. An
@@ -870,8 +870,8 @@ fn push_down_over_join(
         // Go: splitAggFuncsAndGbyCols not valid — nothing happens.
         agg.agg_funcs = funcs;
         join.base.set_children(vec![l_child, r_child]);
-        agg.base.set_children(vec![LogicalPlan::Join(join)]);
-        return Ok(LogicalPlan::Aggregation(agg));
+        agg.base.set_children(vec![LogicalPlan::Join(Box::new(join))]);
+        return Ok(LogicalPlan::Aggregation(Box::new(agg)));
     };
     let (left_gby, right_gby) = collect_gby_cols(&agg, &l_schema, &join);
     let block_offset = agg.base.base.query_block_offset();
@@ -946,7 +946,7 @@ fn push_down_over_join(
     // lets the join keep the other side's key, and with it the outer
     // aggregation's elimination below.
     let mut join_plan = tidb_planner_core_operator_logicalop::rewrite::build_key_info_portal_with_allocator(
-        LogicalPlan::Join(join),
+        LogicalPlan::Join(Box::new(join)),
         ctx.column_allocator,
     );
 
@@ -1000,7 +1000,7 @@ fn push_down_over_join(
         Ok(elimination_projection(ctx, &agg, expressions, join_plan))
     } else {
         agg.base.set_children(vec![join_plan]);
-        Ok(LogicalPlan::Aggregation(agg))
+        Ok(LogicalPlan::Aggregation(Box::new(agg)))
     }
 }
 
@@ -1031,7 +1031,7 @@ fn agg_push_down(ctx: &RuleContext<'_>, plan: LogicalPlan) -> Result<LogicalPlan
                 .ok_or_else(|| PlanError::internal("aggregation has no child"))?;
             plan = match child {
                 LogicalPlan::Join(join) if check_valid_join(&join) && ctx.allow_agg_push_down => {
-                    push_down_over_join(ctx, agg, join)?
+                    push_down_over_join(ctx, *agg, *join)?
                 }
                 child => {
                     let mut agg = agg;
@@ -1042,17 +1042,17 @@ fn agg_push_down(ctx: &RuleContext<'_>, plan: LogicalPlan) -> Result<LogicalPlan
                     // runs on whatever child the projection merge leaves.
                     let child = match child {
                         LogicalPlan::Projection(projection) => {
-                            match cross_projection(ctx, &mut agg, projection)? {
+                            match cross_projection(ctx, &mut agg, *projection)? {
                                 CrossOutcome::Crossed(new_child) => new_child,
-                                CrossOutcome::Kept(projection) => LogicalPlan::Projection(projection),
+                                CrossOutcome::Kept(projection) => LogicalPlan::Projection(Box::new(projection)),
                             }
                         }
                         other => other,
                     };
                     let child = match child {
                         LogicalPlan::UnionAll(union) if ctx.allow_agg_push_down => {
-                            let (union, _) = try_agg_push_down_for_union(ctx, &mut agg, union)?;
-                            LogicalPlan::UnionAll(union)
+                            let (union, _) = try_agg_push_down_for_union(ctx, &mut agg, *union)?;
+                            LogicalPlan::UnionAll(Box::new(union))
                         }
                         LogicalPlan::PartitionUnionAll(mut partition_union) => {
                             let (union, _) =
@@ -1143,7 +1143,7 @@ mod tests {
             .set_stats(Some(StatsInfo::new(rows, [(id, rows)])));
         let mut source = DataSource::new(base, id, table);
         source.table_stats = Some(StatsInfo::new(rows, [(id, rows)]));
-        LogicalPlan::DataSource(source)
+        LogicalPlan::DataSource(Box::new(source))
     }
 
     fn agg_func(name: &str, arg: Column) -> AggFuncDesc {
@@ -1171,7 +1171,7 @@ mod tests {
             .collect::<Vec<Column>>();
         let mut base = BaseLogicalPlan::new(allocator, LogicalAggregation::TYPE, 1);
         base.base.set_schema(Some(Schema::new(outputs)));
-        let mut plan = LogicalPlan::Aggregation(LogicalAggregation::new(base, funcs, gby));
+        let mut plan = LogicalPlan::Aggregation(Box::new(LogicalAggregation::new(base, funcs, gby)));
         plan.set_children(vec![child]);
         plan
     }
@@ -1197,7 +1197,7 @@ mod tests {
             ).unwrap().into_scalar_function().unwrap());
         }
         join.base.set_children(vec![left, right]);
-        LogicalPlan::Join(join)
+        LogicalPlan::Join(Box::new(join))
     }
 
     fn union_node(
@@ -1219,9 +1219,9 @@ mod tests {
         let mut union_all = LogicalUnionAll::new(base);
         union_all.base.set_children(children);
         if partitioned {
-            LogicalPlan::PartitionUnionAll(LogicalPartitionUnionAll { union_all })
+            LogicalPlan::PartitionUnionAll(Box::new(LogicalPartitionUnionAll { union_all }))
         } else {
-            LogicalPlan::UnionAll(union_all)
+            LogicalPlan::UnionAll(Box::new(union_all))
         }
     }
 
@@ -1235,7 +1235,7 @@ mod tests {
         base.base.set_output_names(vec![field_name("p")]);
         let mut projection = LogicalProjection::new(base, vec![expression]);
         projection.base.set_children(vec![child]);
-        LogicalPlan::Projection(projection)
+        LogicalPlan::Projection(Box::new(projection))
     }
 
     fn shape(plan: &LogicalPlan) -> String {
@@ -1422,7 +1422,7 @@ mod tests {
         let arg = agg.agg_funcs[0].args()[0].as_column().unwrap();
         assert!(!arg
             .ret_type
-            .as_ref()
+            .as_deref()
             .is_some_and(|ft| ft.has_flag(FieldTypeFlags::NOT_NULL)));
         let LogicalPlan::Join(join) = &agg.base.children()[0] else {
             panic!("aggregation must sit on the join");

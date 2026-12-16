@@ -654,7 +654,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 .iter()
                 .map(|(_, field_type)| {
                     let mut column = tidb_expr::column::Column::default();
-                    column.ret_type = Some(field_type.clone());
+                    column.ret_type = Some(tidb_datatype::SharedFieldType::new(field_type.clone()));
                     column
                 })
                 .collect(),

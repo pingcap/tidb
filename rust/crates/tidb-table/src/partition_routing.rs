@@ -331,7 +331,7 @@ impl PartitionExpr {
             return Ok(None);
         };
         if column.index != 0
-            || !column.ret_type.as_ref().is_some_and(|field_type| {
+            || !column.ret_type.as_deref().is_some_and(|field_type| {
                 matches!(
                     field_type.code(),
                     FieldTypeCode::Tiny
@@ -362,7 +362,7 @@ fn update_expression_dependency_type(
 ) {
     match expression {
         Expression::Column(column) if column.index == index as i64 => {
-            column.ret_type = Some(field_type.clone());
+            column.ret_type = Some(tidb_datatype::SharedFieldType::new(field_type.clone()));
         }
         Expression::ScalarFunction(function) => {
             for argument in &mut function.args {

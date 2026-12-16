@@ -392,7 +392,7 @@ fn test_a_union_joins_its_branches_types_and_casts_the_odd_branch() {
     assert_eq!(schema.columns.len(), 1);
     let joined = schema.columns[0]
         .ret_type
-        .as_ref()
+        .as_deref()
         .expect("a union column has a type");
     // BIGINT joined with VARCHAR is a string type, per `AggFieldType`'s table.
     assert_eq!(joined.eval_type(), tidb_datatype::EvalType::String);
@@ -631,7 +631,7 @@ fn test_the_recursive_parts_columns_are_nullable_and_freshly_identified() {
     };
     let schema = cte.base.base.schema().expect("the reference has a schema");
     for column in &schema.columns {
-        let ret_type = column.ret_type.as_ref().expect("a type");
+        let ret_type = column.ret_type.as_deref().expect("a type");
         assert_eq!(
             ret_type.flags() & FieldTypeFlags::NOT_NULL,
             0,
@@ -773,7 +773,7 @@ fn union_unsigned_widening_uses_the_in_union_cast_signature() {
     let [tidb_expr::expression::Expression::Column(source)] = cast.get_args() else {
         panic!("the widening cast must retain its source column");
     };
-    assert_eq!(source.ret_type.as_ref().unwrap().flen(), 5);
+    assert_eq!(source.ret_type.as_deref().unwrap().flen(), 5);
 }
 
 #[test]
@@ -808,7 +808,7 @@ fn union_cols_first_code(plan: &LogicalPlan) -> Option<FieldTypeCode> {
             schema
                 .columns
                 .first()
-                .map(|column| column.ret_type.as_ref().unwrap().code())
+                .map(|column| column.ret_type.as_deref().unwrap().code())
         })
         .unwrap_or(None)
 }

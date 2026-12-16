@@ -190,7 +190,7 @@ fn plan_columns(
         .map(|(name, column)| {
             (
                 name.names.column.original.to_string(),
-                column.ret_type.clone().unwrap_or_else(|| tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Varchar)),
+                column.ret_type.as_deref().map_or_else(|| tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Varchar), tidb_datatype::FieldType::clone),
             )
         })
         .collect()

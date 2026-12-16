@@ -41,25 +41,25 @@ fn source(id: i32, columns: &[i64]) -> LogicalPlan {
     LogicalPlan::DataSource({ let mut fixture = DataSource {
         base,
         ..DataSource::default()
-    }; fixture.set_table_id(i64::from(id)); fixture })
+    }; fixture.set_table_id(i64::from(id)); Box::new(fixture) })
 }
 
 fn selection(id: i32, child: LogicalPlan) -> LogicalPlan {
     let mut base = BaseLogicalPlan::with_id(id, "Selection", 0);
     base.set_children(vec![child]);
-    LogicalPlan::Selection(LogicalSelection {
+    LogicalPlan::Selection(Box::new(LogicalSelection {
         base,
         conditions: Vec::new(),
-    })
+    }))
 }
 
 fn join(id: i32, left: LogicalPlan, right: LogicalPlan) -> LogicalPlan {
     let mut base = BaseLogicalPlan::with_id(id, "Join", 0);
     base.set_children(vec![left, right]);
-    LogicalPlan::Join(LogicalJoin {
+    LogicalPlan::Join(Box::new(LogicalJoin {
         base,
         ..LogicalJoin::default()
-    })
+    }))
 }
 
 /// A left-deep chain of `depth` selections over one data source.
@@ -138,10 +138,10 @@ fn schema_falls_through_to_the_first_child() {
         vec![11, 12]
     );
     // A schema-producing leaf may have no materialized schema yet.
-    let bare = LogicalPlan::TableDual(LogicalTableDual {
+    let bare = LogicalPlan::TableDual(Box::new(LogicalTableDual {
         base: BaseLogicalPlan::with_id(1, "TableDual", 0),
         row_count: 1,
-    });
+    }));
     assert!(bare.schema().is_none());
     tree.dismantle();
 }
@@ -150,7 +150,7 @@ fn schema_falls_through_to_the_first_child() {
 fn sequence_schema_uses_the_last_main_query_child_like_go() {
     let mut base = BaseLogicalPlan::with_id(3, LogicalSequence::TYPE, 0);
     base.set_children(vec![source(1, &[11]), source(2, &[22, 23])]);
-    let sequence = LogicalPlan::Sequence(LogicalSequence::new(base));
+    let sequence = LogicalPlan::Sequence(Box::new(LogicalSequence::new(base)));
     let schema = sequence.schema().expect("main query child schema");
     assert_eq!(
         schema
@@ -165,10 +165,10 @@ fn sequence_schema_uses_the_last_main_query_child_like_go() {
 
 #[test]
 fn schema_producer_leaf_keeps_output_names_locally() {
-    let mut bare = LogicalPlan::TableDual(LogicalTableDual {
+    let mut bare = LogicalPlan::TableDual(Box::new(LogicalTableDual {
         base: BaseLogicalPlan::with_id(1, "TableDual", 0),
         row_count: 1,
-    });
+    }));
     let names = vec![tidb_datatype::FieldName::default()];
     bare.set_output_names(names.clone());
     assert_eq!(bare.output_names(), names.as_slice());
@@ -176,10 +176,10 @@ fn schema_producer_leaf_keeps_output_names_locally() {
 
 #[test]
 fn schema_producer_leaf_without_names_returns_empty_output_names() {
-    let bare = LogicalPlan::TableDual(LogicalTableDual {
+    let bare = LogicalPlan::TableDual(Box::new(LogicalTableDual {
         base: BaseLogicalPlan::with_id(1, "TableDual", 0),
         row_count: 1,
-    });
+    }));
     assert!(bare.output_names().is_empty());
 }
 
@@ -187,10 +187,10 @@ fn schema_producer_leaf_without_names_returns_empty_output_names() {
 fn schema_producer_parent_keeps_output_names_off_its_child() {
     let mut base = BaseLogicalPlan::with_id(2, "Projection", 0);
     base.set_children(vec![source(1, &[11])]);
-    let mut projection = LogicalPlan::Projection(LogicalProjection {
+    let mut projection = LogicalPlan::Projection(Box::new(LogicalProjection {
         base,
         ..LogicalProjection::default()
-    });
+    }));
     let names = vec![tidb_datatype::FieldName::default()];
     projection.set_output_names(names.clone());
     assert_eq!(projection.output_names(), names.as_slice());
@@ -417,10 +417,10 @@ fn clone_shallow_keeps_the_node_and_drops_the_children() {
 
 #[test]
 fn a_childless_outer_join_panics_when_extracting_fd_like_go() {
-    let join = LogicalPlan::Join(LogicalJoin::new(
+    let join = LogicalPlan::Join(Box::new(LogicalJoin::new(
         BaseLogicalPlan::with_id(1, LogicalJoin::TYPE, 0),
         LogicalJoinType::LeftOuter,
-    ));
+    )));
     // Go `ExtractFDForOuterJoin` reads `p.Children()[0]` and `[1]`.
     assert!(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { join.extract_fd() })).is_err()
@@ -431,7 +431,7 @@ fn a_childless_outer_join_panics_when_extracting_fd_like_go() {
 fn a_single_child_inner_join_panics_when_extracting_fd_like_go() {
     let mut base = BaseLogicalPlan::with_id(1, LogicalJoin::TYPE, 0);
     base.set_children(vec![source(1, &[11])]);
-    let join = LogicalPlan::Join(LogicalJoin::new(base, LogicalJoinType::Inner));
+    let join = LogicalPlan::Join(Box::new(LogicalJoin::new(base, LogicalJoinType::Inner)));
     // Go `ExtractFDForInnerJoin` reads `child[1]` before `child[0]`.
     assert!(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { join.extract_fd() })).is_err()
@@ -441,10 +441,10 @@ fn a_single_child_inner_join_panics_when_extracting_fd_like_go() {
 
 #[test]
 fn a_default_join_type_answers_an_empty_fdset_without_touching_children_like_go() {
-    let join = LogicalPlan::Join(LogicalJoin::new(
+    let join = LogicalPlan::Join(Box::new(LogicalJoin::new(
         BaseLogicalPlan::with_id(1, LogicalJoin::TYPE, 0),
         LogicalJoinType::LeftOuterSemi,
-    ));
+    )));
     // Go's switch default returns the empty set before any child access.
     let fd = join.extract_fd();
     assert!(fd.not_null_cols.is_empty());
@@ -453,10 +453,10 @@ fn a_default_join_type_answers_an_empty_fdset_without_touching_children_like_go(
 
 #[test]
 fn a_childless_apply_panics_when_extracting_fd_like_go() {
-    let apply = LogicalPlan::Apply(LogicalApply::new(
+    let apply = LogicalPlan::Apply(Box::new(LogicalApply::new(
         BaseLogicalPlan::with_id(1, LogicalApply::TYPE, 0),
         LogicalJoinType::LeftOuter,
-    ));
+    )));
     // Go indexes `la.Children()[1]` before its join-type switch.
     assert!(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { apply.extract_fd() })).is_err()
@@ -465,10 +465,10 @@ fn a_childless_apply_panics_when_extracting_fd_like_go() {
 
 #[test]
 fn a_childless_selection_panics_when_extracting_fd_like_go() {
-    let selection = LogicalPlan::Selection(LogicalSelection::new(
+    let selection = LogicalPlan::Selection(Box::new(LogicalSelection::new(
         BaseLogicalPlan::with_id(1, LogicalSelection::TYPE, 0),
         Vec::new(),
-    ));
+    )));
     // Go indexes `p.Children()[0]` before the `*LogicalJoin` assertion.
     assert!(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { selection.extract_fd() }))

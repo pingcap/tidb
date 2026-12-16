@@ -119,7 +119,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // The mocked plan needs one output row for the complex cases.
         let dual = LogicalTableDual::new(self.base(LogicalTableDual::TYPE), 1);
         let (possible_plan, _) =
-            self.lower_scalar_subqueries(LogicalPlan::TableDual(dual), &mut value)?;
+            self.lower_scalar_subqueries(LogicalPlan::TableDual(Box::new(dual)), &mut value)?;
         let expr = self.rewrite_scalar_with_plan(
             &value,
             &possible_plan,

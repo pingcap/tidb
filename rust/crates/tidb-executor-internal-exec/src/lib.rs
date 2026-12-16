@@ -227,9 +227,11 @@ impl ExecutorMeta {
             .columns
             .iter()
             .map(|c| {
-                c.ret_type
-                    .clone()
-                    .expect("executor schema column must have a result type")
+                FieldType::clone(
+                    c.ret_type
+                        .as_deref()
+                        .expect("executor schema column must have a result type"),
+                )
             })
             .collect();
         ExecutorMeta {

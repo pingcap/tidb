@@ -1906,7 +1906,7 @@ fn alter_ddl_job_constant(opt: &AlterDdlJobOpt) -> &tidb_expr::constant::Constan
 
 /// Go `Constant.RetType.EvalType()`.
 fn constant_eval_type(constant: &tidb_expr::constant::Constant) -> tidb_parser_types::EvalType {
-    constant.ret_type.as_ref().map_or(tidb_parser_types::EvalType::String, |tp| tp.eval_type())
+    constant.ret_type.as_deref().map_or(tidb_parser_types::EvalType::String, |tp| tp.eval_type())
 }
 
 /// Go `checkAlterDDLJobOptValue`.

@@ -666,7 +666,7 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
         BuildVisits::Collect(collected) => collected.extend(statement_visits),
         BuildVisits::Check | BuildVisits::Cached | BuildVisits::Discard => {}
     }
-    let mut plan = PhysicalPlan::Dml(PhysicalDmlRoot {
+    let mut plan = PhysicalPlan::Dml(Box::new(PhysicalDmlRoot {
         base,
         go_operator: operator.to_owned(),
         explain_info: None,
@@ -683,7 +683,7 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
         insert_expressions: None,
         plan_id: plan_ids.current(),
         exec_memo: Default::default(),
-    });
+    }));
     hooks.prepare_plan(&mut plan, ctx)?;
     Ok((plan, scalar_subqueries))
 }

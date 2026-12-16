@@ -128,7 +128,7 @@ fn union_first_output_type(sql: &str) -> FieldType {
         LogicalPlan::UnionAll(_) => {}
         other => panic!("{sql} should build a UnionAll, got {}", other.tp()),
     }
-    plan.schema()
+    (plan.schema()
         .expect("a UnionAll produces its own schema")
         .columns
         .first()
@@ -138,7 +138,7 @@ fn union_first_output_type(sql: &str) -> FieldType {
                 .clone()
                 .expect("a union output column carries its result type")
         })
-        .expect("the union has one output column")
+        .expect("the union has one output column")).into_inner()
 }
 
 /// GO PORT of `pkg/planner/core/casetest/logicalplan/

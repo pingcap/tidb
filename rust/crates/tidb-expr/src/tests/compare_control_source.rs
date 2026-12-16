@@ -142,7 +142,7 @@ pub(crate) fn shape(expr: &Expression) -> String {
     match expr {
         Expression::Constant(constant) => format!("Const:{}", constant.value.label()),
         Expression::Column(column) => {
-            format!("col({:?})", column.ret_type.as_ref().map(|ft| ft.code()))
+            format!("col({:?})", column.ret_type.as_deref().map(|ft| ft.code()))
         }
         Expression::ScalarFunction(function) => {
             let args: Vec<String> = function.args.iter().map(shape).collect();

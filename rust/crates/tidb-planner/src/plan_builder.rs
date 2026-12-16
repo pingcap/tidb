@@ -1617,7 +1617,7 @@ impl ColumnResolver for PlanScopeResolver<'_> {
         if let Some((target_len, schema, names)) = self.values_scope {
             let index = find_field_name(&names[..target_len.min(names.len())], path)?;
             let field_type = schema.columns.get(index)?.ret_type.clone()?;
-            return Some((index, field_type));
+            return Some((index, field_type.into_inner()));
         }
         let (index, field_type, _) = self.resolve(path)?;
         Some((index, field_type))
@@ -1768,7 +1768,7 @@ impl ColumnResolver for PlanScopeResolver<'_> {
         let column = self.resolve_column(path)?;
         Some((
             usize::try_from(column.index).unwrap_or(0),
-            column.ret_type.clone()?,
+            column.ret_type.as_deref()?.clone(),
             column.unique_id,
         ))
     }
@@ -2689,9 +2689,9 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
                     (SubqueryKind::Scalar, Some(schema)) if schema.len() == 1 => {
                         Expression::Constant(Constant::new(
                             tidb_datatype::Datum::Null,
-                            schema.columns[0].ret_type.clone().unwrap_or_else(|| {
-                                tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Null)
-                            }),
+                            (schema.columns[0].ret_type.clone().unwrap_or_else(|| {
+                                tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Null))
+                            })).into_inner(),
                         ))
                     }
                     _ => Expression::Constant(Constant::new(
@@ -2750,9 +2750,9 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
                 {
                     let mut constant = Constant::new(
                         value,
-                        column.ret_type.clone().unwrap_or_else(|| {
-                            tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)
-                        }),
+                        (column.ret_type.clone().unwrap_or_else(|| {
+                            tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong))
+                        })).into_inner(),
                     );
                     constant.subquery_ref_id = id;
                     // Go `constant.SetCoercibility(np.Schema().Columns[i].Coercibility())`:
@@ -2798,14 +2798,14 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             let subquery = tidb_expr::expression::ScalarSubQueryExpr::new(
                 id,
                 std::sync::Arc::clone(&evaluated.eval_ctx),
-                column.ret_type.clone().unwrap_or_else(|| {
-                    tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)
-                }),
+                (column.ret_type.clone().unwrap_or_else(|| {
+                    tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong))
+                })).into_inner(),
             );
             subquery.constant.collation.set_coercibility(
                 tidb_expr::collation_derive::coercibility_of(&Expression::Column(column.clone())),
             );
-            Expression::ScalarSubQuery(subquery)
+            Expression::ScalarSubQuery(Box::new(subquery))
         };
         match kind {
             SubqueryKind::Exists => {
@@ -3238,7 +3238,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         dual.base.base.set_output_names(names);
         let saved_clause = self.cur_clause;
         self.cur_clause = ClauseCode::FieldList;
-        let lowered = self.lower_scalar_subqueries(LogicalPlan::TableDual(dual), expr);
+        let lowered = self.lower_scalar_subqueries(LogicalPlan::TableDual(Box::new(dual)), expr);
         self.cur_clause = saved_clause;
         let (plan, _) = lowered?;
         Ok(matches!(plan, LogicalPlan::TableDual(_)))
@@ -3254,7 +3254,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         self.cur_clause = ClauseCode::Expression;
         let mut expr = expr.clone();
         let rewritten = self
-            .lower_scalar_subqueries(LogicalPlan::TableDual(dual), &mut expr)
+            .lower_scalar_subqueries(LogicalPlan::TableDual(Box::new(dual)), &mut expr)
             .and_then(|(plan, _)| self.rewrite_scalar_with_plan(&expr, &plan, &BTreeMap::new()));
         self.cur_clause = saved_clause;
         rewritten
@@ -3463,7 +3463,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mut dual = LogicalTableDual::new(self.base(LogicalTableDual::TYPE), 1);
         // Go's LogicalSchemaProducer.Schema initializes an empty leaf schema.
         dual.base.base.set_schema(Some(Schema::new(Vec::new())));
-        LogicalPlan::TableDual(dual)
+        LogicalPlan::TableDual(Box::new(dual))
     }
 
     /// Go `buildDataSource`'s `tableInfo.IsSequence()` arm: "When the source
@@ -4377,10 +4377,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         table_ids.extend(table.partition_definition_ids().iter().copied());
         let dirty = self.source.table_has_dirty_content(&table_ids);
         if !(dirty || table.is_local_temporary() || table.is_cache_enabled()) {
-            return Ok(LogicalPlan::DataSource(data_source));
+            return Ok(LogicalPlan::DataSource(Box::new(data_source)));
         }
         let handle_cols = data_source.handle_cols.clone();
-        let mut child = LogicalPlan::DataSource(data_source);
+        let mut child = LogicalPlan::DataSource(Box::new(data_source));
         // Go `buildDataSource`: "Adding ExtraPhysTblIDCol for UnionScan
         // (transaction buffer handling)" -- one TableReader serves every
         // partition, so the rows carry the partition id the buffer is keyed by.
@@ -4399,7 +4399,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .base
             .set_schema_shared(child.schema_shared().cloned());
         union_scan.base.set_children(vec![child]);
-        Ok(LogicalPlan::UnionScan(union_scan))
+        Ok(LogicalPlan::UnionScan(Box::new(union_scan)))
     }
 
     /// Go `setPreferredStoreType(ds, b.TableHints())`.
@@ -4673,7 +4673,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     // "If there is condition which is always false, return
                     // dual plan directly." (`:1381`)
                     Some(true) => {
-                        return Ok(LogicalPlan::TableDual(self.always_false_dual(&plan)));
+                        return Ok(LogicalPlan::TableDual(Box::new(self.always_false_dual(&plan))));
                     }
                     // An always-true conjunct is dropped.
                     Some(false) => continue,
@@ -4715,7 +4715,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .collect::<Vec<_>>();
         let mut selection = LogicalSelection::new(selection_base, kept);
         selection.base.set_children(vec![plan]);
-        Ok(LogicalPlan::Selection(selection))
+        Ok(LogicalPlan::Selection(Box::new(selection)))
     }
 
     /// Go `unfoldWildStar(field, outputName, column)`
@@ -5405,7 +5405,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         if !self.is_create_view && self.new_only_full_group_by_check && self.only_full_group_by {
             projection_group_check::check(&mut projection, fields, order_by_range)?;
         }
-        Ok((LogicalPlan::Projection(projection), exprs))
+        Ok((LogicalPlan::Projection(Box::new(projection)), exprs))
     }
 
     /// Go `buildProjection(..., considerWindow = true)`
@@ -5525,7 +5525,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         if !self.is_create_view && self.new_only_full_group_by_check && self.only_full_group_by {
             projection_group_check::check(&mut projection, fields, None)?;
         }
-        Ok(LogicalPlan::Projection(projection))
+        Ok(LogicalPlan::Projection(Box::new(projection)))
     }
 
     /// Go `buildSelect`'s trailing projection (`logical_plan_builder.go:4640`):
@@ -5563,7 +5563,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .base
             .set_schema(Some(Schema::new(kept_columns)));
         projection.base.base.set_output_names(kept_names);
-        LogicalPlan::Projection(projection)
+        LogicalPlan::Projection(Box::new(projection))
     }
 
     /// Go `buildSort(ctx, p, byItems, aggMapper, windowMapper)`
@@ -5720,7 +5720,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
 
         let mut sort = LogicalSort::new(self.base(LogicalSort::TYPE), by_items);
         sort.base.set_children(vec![plan]);
-        Ok(LogicalPlan::Sort(sort))
+        Ok(LogicalPlan::Sort(Box::new(sort)))
     }
 
     /// Go `itemTransformer.Leave` (`logical_plan_builder.go:2380`): a bare
@@ -5813,7 +5813,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     tidb_expr::expression::Expression::Column(column) => {
                         let by_collation = column
                             .ret_type
-                            .as_ref()
+                            .as_deref()
                             .map(|ft| ft.collation_name().to_ascii_lowercase());
                         let child_collation = child
                             .schema()
@@ -5853,13 +5853,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             let mut dual = LogicalTableDual::new(self.base(LogicalTableDual::TYPE), 0);
             dual.base.base.set_schema_shared(Some(schema));
             dual.base.base.set_output_names_shared(Some(names));
-            return Ok(LogicalPlan::TableDual(dual));
+            return Ok(LogicalPlan::TableDual(Box::new(dual)));
         }
         let mut logical_limit = LogicalLimit::new(self.base(LogicalLimit::TYPE), offset, count);
         // Go: `if hint := b.TableHints(); hint != nil { li.PreferLimitToCop = ... }`.
         logical_limit.prefer_limit_to_cop = self.hints.prefer_limit_to_cop;
         logical_limit.base.set_children(vec![plan]);
-        Ok(LogicalPlan::Limit(logical_limit))
+        Ok(LogicalPlan::Limit(Box::new(logical_limit)))
     }
 
     fn limit_value(expr: &Expr) -> Result<u64, PlanError> {
@@ -6088,7 +6088,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .base
             .set_schema(Some(Schema::new(output_columns)));
         projection.base.base.set_output_names(output_names);
-        Ok((LogicalPlan::Projection(projection), self.get_opt_flag()))
+        Ok((LogicalPlan::Projection(Box::new(projection)), self.get_opt_flag()))
     }
 
     /// Go `buildUpdateLists`: rewrite every SET expression against the

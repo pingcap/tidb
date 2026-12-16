@@ -77,7 +77,7 @@ fn index_info_2_cols_impl(
         // In other words, `length` is only used for indexed columns with a prefix length
         // (as long as it is less than the full length).
         let mut length = c.length;
-        if length != UNSPECIFIED_LENGTH && Some(length) == col.ret_type.as_ref().map(|ty| ty.flen()) {
+        if length != UNSPECIFIED_LENGTH && Some(length) == col.ret_type.as_deref().map(|ty| ty.flen()) {
             length = UNSPECIFIED_LENGTH;
         }
         if flags.extract_prefix_cols && !prefix_complete {

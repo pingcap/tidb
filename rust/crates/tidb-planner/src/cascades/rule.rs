@@ -491,7 +491,7 @@ impl Rule for XFDeCorrelateSimpleApply {
             cloned_join.base.base.set_tp(tidb_plancodec::TYPE_JOIN);
             return Ok((
                 vec![CopyInPlan::Owned {
-                    plan: Box::new(LogicalPlan::Join(cloned_join)),
+                    plan: Box::new(LogicalPlan::Join(Box::new(cloned_join))),
                     inputs: vec![
                         CopyInChild::GroupExpression(outer.ge),
                         CopyInChild::GroupExpression(inner.ge),

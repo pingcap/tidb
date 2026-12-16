@@ -79,7 +79,7 @@ pub fn is_null_rejected_by(predicate: &Expression, nullified: &[i64]) -> bool {
 pub fn reset_not_null_flag(schema: &mut tidb_expr::schema::Schema, start: usize, end: usize) {
     let end = end.min(schema.columns.len());
     for column in schema.columns.iter_mut().take(end).skip(start) {
-        if let Some(ret_type) = column.ret_type.as_mut() {
+        if let Some(ret_type) = column.ret_type.as_deref_mut() {
             if ret_type.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL) {
                 // Go clones the type before clearing so the SOURCE column's
                 // type is untouched; `ret_type` is already owned here.

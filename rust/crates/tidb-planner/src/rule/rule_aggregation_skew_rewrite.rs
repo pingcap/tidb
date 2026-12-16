@@ -197,7 +197,7 @@ fn prepare_rewrite(
             {
                 expressions[index] = context
                     .builder
-                    .build_cast(expressions[index].clone(), Some(target), false)
+                    .build_cast(expressions[index].clone(), Some(target.into_inner()), false)
                     .ok()?;
             }
         }
@@ -246,13 +246,13 @@ fn commit_rewrite(
     );
     top.prefer_agg_to_cop = aggregation.prefer_agg_to_cop;
     top.base
-        .set_children(vec![LogicalPlan::Aggregation(bottom)]);
+        .set_children(vec![LogicalPlan::Aggregation(Box::new(bottom))]);
     top.base
         .base
         .set_schema(Some(prepared.rewritten_top_schema));
 
     let Some(projection_expressions) = prepared.projection_expressions else {
-        return LogicalPlan::Aggregation(top);
+        return LogicalPlan::Aggregation(Box::new(top));
     };
     let mut projection = LogicalProjection::new(
         BaseLogicalPlan::new(
@@ -264,12 +264,12 @@ fn commit_rewrite(
     );
     projection
         .base
-        .set_children(vec![LogicalPlan::Aggregation(top)]);
+        .set_children(vec![LogicalPlan::Aggregation(Box::new(top))]);
     projection
         .base
         .base
         .set_schema(Some(prepared.original_top_schema));
-    LogicalPlan::Projection(projection)
+    LogicalPlan::Projection(Box::new(projection))
 }
 
 fn rewrite(context: &RuleContext<'_>, mut plan: LogicalPlan) -> LogicalPlan {
@@ -282,7 +282,7 @@ fn rewrite(context: &RuleContext<'_>, mut plan: LogicalPlan) -> LogicalPlan {
     plan.base_mut().set_children(children);
     match plan {
         LogicalPlan::Aggregation(aggregation) => match prepare_rewrite(context, &aggregation) {
-            Some(prepared) => commit_rewrite(context, aggregation, prepared),
+            Some(prepared) => commit_rewrite(context, *aggregation, prepared),
             None => LogicalPlan::Aggregation(aggregation),
         },
         other => other,
@@ -341,12 +341,12 @@ mod tests {
         child_base
             .base
             .set_schema(Some(Schema::new(vec![column(1), column(2)])));
-        let child = LogicalPlan::TableDual(LogicalTableDual::new(child_base, 1));
+        let child = LogicalPlan::TableDual(Box::new(LogicalTableDual::new(child_base, 1)));
         let mut base = BaseLogicalPlan::new(allocator, LogicalAggregation::TYPE, 0);
         base.base.set_schema(Some(schema));
         let mut aggregation = LogicalAggregation::new(base, functions, group_by);
         aggregation.base.set_children(vec![child]);
-        LogicalPlan::Aggregation(aggregation)
+        LogicalPlan::Aggregation(Box::new(aggregation))
     }
 
     #[test]

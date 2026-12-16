@@ -57,7 +57,7 @@ fn assert_function(case: &str, built: &Expression, want: Pin) {
     let Expression::ScalarFunction(function) = built else {
         panic!("{case}: a function is built");
     };
-    let rt = function.ret_type.as_ref().unwrap();
+    let rt = function.ret_type.as_deref().unwrap();
     let (charset, collation) = function.collation.charset_and_collation();
     let got = (
         function.func_name.lowercase(),
@@ -81,7 +81,7 @@ fn assert_constant(case: &str, built: &Expression, bytes: &[u8], want: (C, i64, 
     let Expression::Constant(constant) = built else {
         panic!("{case}: the constant argument folds");
     };
-    let rt = constant.ret_type.as_ref().unwrap();
+    let rt = constant.ret_type.as_deref().unwrap();
     let value = match &constant.value {
         Datum::String(value) => value.bytes(),
         Datum::Bytes(value) => value.as_slice(),

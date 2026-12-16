@@ -174,7 +174,7 @@ impl BaseAggFunc {
         let Expression::Column(column) = self.args.first()? else {
             return None;
         };
-        match column.ret_type.as_ref()?.code() {
+        match column.ret_type.as_deref()?.code() {
             FieldTypeCode::Tiny | FieldTypeCode::Short | FieldTypeCode::Int24
             | FieldTypeCode::Long | FieldTypeCode::LongLong | FieldTypeCode::Year => {
                 usize::try_from(column.index).ok()
@@ -188,7 +188,7 @@ impl BaseAggFunc {
         let Expression::Column(column) = self.args.first()? else {
             return None;
         };
-        match column.ret_type.as_ref()?.code() {
+        match column.ret_type.as_deref()?.code() {
             FieldTypeCode::String
             | FieldTypeCode::VarString
             | FieldTypeCode::Varchar

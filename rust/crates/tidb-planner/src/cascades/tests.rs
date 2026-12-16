@@ -49,21 +49,21 @@ fn column(unique_id: i64) -> Column {
 fn data_source(id: i32, unique_id: i64, alias: Option<&str>) -> LogicalPlan {
     let mut base = BaseLogicalPlan::with_id(id, DataSource::TYPE, 0);
     base.base.set_schema(Some(Schema::new(vec![column(unique_id)])));
-    LogicalPlan::DataSource(DataSource {
+    LogicalPlan::DataSource(Box::new(DataSource {
         base,
         table_as_name: alias.map(str::to_owned),
         ..DataSource::default()
-    })
+    }))
 }
 
 fn join(id: i32, children: Vec<LogicalPlan>) -> LogicalPlan {
     let mut base = BaseLogicalPlan::with_id(id, LogicalJoin::TYPE, 0);
     base.set_children(children);
-    LogicalPlan::Join(LogicalJoin::new(base, LogicalJoinType::Inner))
+    LogicalPlan::Join(Box::new(LogicalJoin::new(base, LogicalJoinType::Inner)))
 }
 
 fn sort(by_items: usize) -> LogicalPlan {
-    LogicalPlan::Sort(LogicalSort::new(
+    LogicalPlan::Sort(Box::new(LogicalSort::new(
         BaseLogicalPlan::with_id(0, LogicalSort::TYPE, 0),
         vec![
             ByItems {
@@ -72,18 +72,18 @@ fn sort(by_items: usize) -> LogicalPlan {
             };
             by_items
         ],
-    ))
+    )))
 }
 
 fn limit(id: i32, offset: u64) -> LogicalPlan {
-    LogicalPlan::Limit(LogicalLimit::new(BaseLogicalPlan::with_id(id, LogicalLimit::TYPE, 0), offset, 0))
+    LogicalPlan::Limit(Box::new(LogicalLimit::new(BaseLogicalPlan::with_id(id, LogicalLimit::TYPE, 0), offset, 0)))
 }
 
 fn projection_one() -> LogicalPlan {
-    LogicalPlan::Projection(LogicalProjection::new(
+    LogicalPlan::Projection(Box::new(LogicalProjection::new(
         BaseLogicalPlan::with_id(0, LogicalProjection::TYPE, 0),
         vec![Expression::Constant(Constant::new_one())],
-    ))
+    )))
 }
 
 fn alias(memo: &Memo<'_>, ge: usize) -> String {
@@ -340,10 +340,10 @@ fn binder_fail() {
 
     let mut limit_base = BaseLogicalPlan::with_id(4, LogicalLimit::TYPE, 0);
     limit_base.set_children(vec![data_source(1, 1, None)]);
-    let s1 = LogicalPlan::Limit(LogicalLimit::new(limit_base, 0, 0));
+    let s1 = LogicalPlan::Limit(Box::new(LogicalLimit::new(limit_base, 0, 0)));
     let mut proj_base = BaseLogicalPlan::with_id(5, LogicalProjection::TYPE, 0);
     proj_base.set_children(vec![s1]);
-    let p1 = LogicalPlan::Projection(LogicalProjection::new(proj_base, Vec::new()));
+    let p1 = LogicalPlan::Projection(Box::new(LogicalProjection::new(proj_base, Vec::new())));
     let mut mm = Memo::new();
     mm.init(&p1).unwrap();
     let root_ge = *mm.group(mm.get_root_group().unwrap()).get_logical_expressions().last().unwrap();

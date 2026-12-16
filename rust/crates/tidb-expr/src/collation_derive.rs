@@ -101,11 +101,11 @@ fn collation_info_mut(expr: &mut Expression) -> &mut CollationInfo {
 /// The result type of any expression node, mutably.
 fn ret_type_mut(expr: &mut Expression) -> Option<&mut FieldType> {
     match expr {
-        Expression::Column(c) => c.ret_type.as_mut(),
-        Expression::Constant(c) => c.ret_type.as_mut(),
-        Expression::CorrelatedColumn(c) => c.column.ret_type.as_mut(),
-        Expression::ScalarFunction(f) => f.ret_type.as_mut(),
-        Expression::ScalarSubQuery(s) => s.constant.ret_type.as_mut(),
+        Expression::Column(c) => c.ret_type.as_deref_mut(),
+        Expression::Constant(c) => c.ret_type.as_deref_mut(),
+        Expression::CorrelatedColumn(c) => c.column.ret_type.as_deref_mut(),
+        Expression::ScalarFunction(f) => f.ret_type.as_deref_mut(),
+        Expression::ScalarSubQuery(s) => s.constant.ret_type.as_deref_mut(),
     }
 }
 
@@ -169,7 +169,7 @@ pub(crate) fn info_metadata_value(name: &str, arg: &Expression) -> Option<Datum>
 /// a literal is ASCII unless it is a string holding a byte >= 0x80.
 pub fn init_constant_repertoire(c: &mut crate::constant::Constant) {
     c.collation.set_repertoire(Repertoire::ASCII);
-    if c.ret_type.as_ref().is_some_and(|tp| tp.eval_type() == EvalType::String)
+    if c.ret_type.as_deref().is_some_and(|tp| tp.eval_type() == EvalType::String)
         && c.value.go_bytes().iter().any(|b| *b >= 0x80)
     {
         c.collation.set_repertoire(Repertoire::UNICODE);

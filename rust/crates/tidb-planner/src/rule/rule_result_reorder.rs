@@ -229,9 +229,9 @@ impl OwnedRewrite for ResultReorderRewrite<'_, '_> {
                     .collect();
                 let base =
                     BaseLogicalPlan::new(self.ctx.allocator, LogicalSort::TYPE, query_block_offset);
-                let placeholder = LogicalPlan::Sort(LogicalSort::new(base.clone(), Vec::new()));
+                let placeholder = LogicalPlan::Sort(Box::new(LogicalSort::new(base.clone(), Vec::new())));
                 let child = std::mem::replace(node, placeholder);
-                let mut sort = LogicalPlan::Sort(LogicalSort::new(base, by_items));
+                let mut sort = LogicalPlan::Sort(Box::new(LogicalSort::new(base, by_items)));
                 sort.set_children(vec![child]);
                 *node = sort;
                 Descend::Stop(())

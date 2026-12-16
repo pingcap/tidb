@@ -449,7 +449,7 @@ fn bind_plan_expressions(
     plan: &mut PhysicalPlan,
     context: &CachedPlanRebuildContext<'_>,
 ) -> Result<(), PlanCacheRebuildError> {
-    match plan {
+    match &mut *plan {
         PhysicalPlan::ShuffleReceiver(_) => {}
         PhysicalPlan::ExchangeReceiver(_) => {}
         PhysicalPlan::Shuffle(shuffle) => {
@@ -491,13 +491,7 @@ fn bind_plan_expressions(
                 bind_conditions(level, context)?;
             }
         }
-        PhysicalPlan::IndexJoin(join)
-        | PhysicalPlan::IndexHashJoin(
-            tidb_planner_core_operator_physicalop::PhysicalIndexHashJoin {
-                physical_index_join: join,
-                ..
-            },
-        ) => {
+        index_join_node @ (PhysicalPlan::IndexJoin(_) | PhysicalPlan::IndexHashJoin(_)) => { let Some(join) = index_join_node.index_join_mut() else { unreachable!("an index join arm") };
             bind_conditions(&mut join.left_conditions, context)?;
             bind_conditions(&mut join.right_conditions, context)?;
             bind_conditions(&mut join.other_conditions, context)?;
@@ -642,7 +636,7 @@ fn rebuild_table_scan(
                 // In 'hasPrefix' function from 'util/ranger/ranger.go' file,
                 // we use 'columnLength == types.UnspecifiedLength' to check whether we have prefix index.
                 if col_info.length != tidb_datatype::UNSPECIFIED_LENGTH
-                    && Some(col_info.length) == pk_col.ret_type.as_ref().map(|ty| ty.flen())
+                    && Some(col_info.length) == pk_col.ret_type.as_deref().map(|ty| ty.flen())
                 {
                     pk_cols_len.push(tidb_datatype::UNSPECIFIED_LENGTH);
                 } else {
@@ -1018,7 +1012,7 @@ pub fn rebuild_ranges_for_cached_plan(
     context: &CachedPlanRebuildContext<'_>,
 ) -> Result<(), PlanCacheRebuildError> {
     bind_plan_expressions(plan, context)?;
-    match plan {
+    match &mut *plan {
         PhysicalPlan::CTE(cte) => {
             rebuild_ranges_for_cached_plan(cte.seed_plan.as_mut(), context)?;
             if let Some(recursive) = cte.recur_plan.as_deref_mut() {
@@ -1048,13 +1042,7 @@ pub fn rebuild_ranges_for_cached_plan(
                 bind_subtree_expressions(table_plan, context)?;
             }
         }
-        PhysicalPlan::IndexJoin(join)
-        | PhysicalPlan::IndexHashJoin(
-            tidb_planner_core_operator_physicalop::PhysicalIndexHashJoin {
-                physical_index_join: join,
-                ..
-            },
-        ) => {
+        index_join_node @ (PhysicalPlan::IndexJoin(_) | PhysicalPlan::IndexHashJoin(_)) => { let Some(join) = index_join_node.index_join_mut() else { unreachable!("an index join arm") };
             let plan_id = join.base.base.id();
             if let Some(rebuild) = join.range_rebuild.as_mut() {
                 // Go `rebuildRange`: `updateRange(innerPlan, x.Ranges.Range(),

@@ -226,7 +226,7 @@ pub fn selectivity(
         // stats:partial[<json col>:...]."
         if column
             .ret_type
-            .as_ref()
+            .as_deref()
             .is_some_and(|ft| ft.eval_type() == tidb_datatype::EvalType::Json)
         {
             continue;
@@ -250,7 +250,7 @@ pub fn selectivity(
             }
             continue;
         }
-        let Some(field_type) = column.ret_type.as_ref() else {
+        let Some(field_type) = column.ret_type.as_deref() else {
             continue;
         };
         let (mask, ranges) = column_mask_and_ranges(ctx, &remained, column, field_type)?;
@@ -764,7 +764,7 @@ fn covered_mask(exprs: &[Expression], access: &[Expression]) -> i64 {
 /// Go `planutil.IndexColumnLength`: the prefix length for range building; an
 /// explicit length covering the entire column is an unspecified length.
 fn index_column_length(length: i64, column: &Column) -> i64 {
-    let full = column.ret_type.as_ref().map(|ty| i64::from(ty.flen()));
+    let full = column.ret_type.as_deref().map(|ty| i64::from(ty.flen()));
     if length != tidb_ranger::checker::UNSPECIFIED_LENGTH && Some(length) == full {
         return tidb_ranger::checker::UNSPECIFIED_LENGTH;
     }
@@ -915,7 +915,7 @@ pub fn adjust_row_count_for_appended_handle_columns(
             })
             .collect::<Vec<_>>();
         // Go reads the collator each range carries for the dimension.
-        let Some(collation) = ranges[0].collators.get(dim).cloned().or_else(|| col.ret_type.as_ref().map(|ft| ft.collation())) else {
+        let Some(collation) = ranges[0].collators.get(dim).cloned().or_else(|| col.ret_type.as_deref().map(|ft| ft.collation())) else {
             continue;
         };
         let is_handle = coll.column(col.unique_id).is_some_and(|stats| stats.is_handle);
@@ -995,7 +995,7 @@ pub fn get_selectivity_by_filter(
     let [column] = columns.as_slice() else {
         return Ok(None);
     };
-    let Some(field_type) = column.ret_type.as_ref() else {
+    let Some(field_type) = column.ret_type.as_deref() else {
         return Ok(None);
     };
     // For a "new collation" string column the stats hold sort keys, so the
@@ -1149,7 +1149,7 @@ fn new_sort_key_like_matcher(
         Expression::Column(arg) if arg.unique_id == column.unique_id => {}
         _ => return None,
     }
-    let column_collation = column.ret_type.as_ref()?.collation_name();
+    let column_collation = column.ret_type.as_deref()?.collation_name();
     if function.collation.charset_and_collation().1 != column_collation {
         return None;
     }

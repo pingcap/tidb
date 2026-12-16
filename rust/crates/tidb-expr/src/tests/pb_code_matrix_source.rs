@@ -179,7 +179,7 @@ pub(crate) fn signature_arg_types() -> Vec<(tidb_proto::tipb::ScalarFuncSig, Vec
 
 fn column(index: usize, label: char) -> Expression {
     let mut column = Column::default();
-    column.ret_type = Some(field_type(label));
+    column.ret_type = Some(tidb_datatype::SharedFieldType::new(field_type(label)));
     column.id = index as i64 + 1;
     column.unique_id = index as i64 + 1;
     column.index = index as i64;
@@ -354,7 +354,7 @@ fn rand_reads_its_seed_before_the_cast() {
         Expression::Constant(crate::constant::Constant::new(value, FieldType::new(code)))
     };
     let mut column = Column::default();
-    column.ret_type = Some(field_type('s'));
+    column.ret_type = Some(tidb_datatype::SharedFieldType::new(field_type('s')));
     column.id = 1;
     column.unique_id = 1;
     let seeds = [
@@ -394,7 +394,7 @@ fn round_truncate_and_floor_size_their_decimal_result_as_go_does() {
         tp.set_flen(flen);
         tp.set_decimal(decimal);
         let mut column = Column::default();
-        column.ret_type = Some(tp);
+        column.ret_type = Some(tidb_datatype::SharedFieldType::new(tp));
         column.id = 1;
         column.unique_id = 1;
         Expression::Column(column)

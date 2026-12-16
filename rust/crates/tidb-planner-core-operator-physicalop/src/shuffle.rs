@@ -194,11 +194,11 @@ pub fn install_receivers(
         base.base.set_stats(source.stats_info().cloned());
         base.set_children_req_props(vec![None]);
         tail.set_children(vec![PhysicalPlan::ShuffleReceiver(
-            PhysicalShuffleReceiverStub {
+            Box::new(PhysicalShuffleReceiverStub {
                 base,
                 data_source: Box::new(source),
                 receiver: Default::default(),
-            },
+            }),
         )]);
     }
     Ok(())

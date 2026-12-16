@@ -306,7 +306,7 @@ fn dml_execution_parts<'a>(
         delete_tables,
         plan_id,
         ..
-    } = root;
+    } = &mut **root;
     Ok((
         select_plan.as_deref_mut(),
         FkTriggerSite {
@@ -806,9 +806,7 @@ fn run_insert_rows(
                     .iter()
                     .skip(actual)
                     .map(|column| {
-                        column.ret_type.clone().unwrap_or_else(|| {
-                            FieldType::new(tidb_datatype::FieldTypeCode::Null)
-                        })
+                        column.ret_type.as_deref().map_or_else(|| FieldType::new(tidb_datatype::FieldTypeCode::Null), tidb_datatype::FieldType::clone)
                     })
                     .collect()
             })
@@ -3837,7 +3835,7 @@ impl PhysicalWriteShape {
             .columns
             .iter()
             .map(|column| {
-                column.ret_type.clone().ok_or_else(|| {
+                column.ret_type.as_deref().cloned().ok_or_else(|| {
                     DriverError::unsupported("a physical write child has an untyped column")
                 })
             })

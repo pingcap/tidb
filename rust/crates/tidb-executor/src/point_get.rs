@@ -164,7 +164,7 @@ pub(crate) fn apply_masking_exprs(
     let field_types: Vec<tidb_datatype::FieldType> = schema
         .columns
         .iter()
-        .map(|col| col.ret_type.clone().unwrap_or_else(|| tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Null)))
+        .map(|col| col.ret_type.as_deref().map_or_else(|| tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Null), tidb_datatype::FieldType::clone))
         .collect();
     let mut masked = Chunk::new_chunk_with_capacity(&field_types, req.num_rows());
     for row_idx in 0..req.num_rows() {

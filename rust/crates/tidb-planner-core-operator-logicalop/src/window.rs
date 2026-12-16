@@ -623,7 +623,7 @@ impl LogicalWindow {
         let Some(order_by) = self.order_by.first() else {
             return true;
         };
-        let Some(order_type) = order_by.col.ret_type.as_ref().map(|ty| ty.eval_type()) else {
+        let Some(order_type) = order_by.col.ret_type.as_deref().map(|ty| ty.eval_type()) else {
             return true;
         };
         let Some(calc_type) = frame_bound

@@ -1406,25 +1406,25 @@ mod tests {
     }
 
     fn reader(table_plan_id: i32) -> PhysicalPlan {
-        PhysicalPlan::TableReader(PhysicalTableReader {
+        PhysicalPlan::TableReader(Box::new(PhysicalTableReader {
             base: base(10, Vec::new()),
             table_plan: Some(Box::new(selection(table_plan_id, Vec::new()))),
             ..PhysicalTableReader::default()
-        })
+        }))
     }
 
     fn selection(id: i32, children: Vec<PhysicalPlan>) -> PhysicalPlan {
-        PhysicalPlan::Selection(PhysicalSelection {
+        PhysicalPlan::Selection(Box::new(PhysicalSelection {
             base: base(id, children),
             ..PhysicalSelection::default()
-        })
+        }))
     }
 
     fn limit(child: PhysicalPlan) -> PhysicalPlan {
-        PhysicalPlan::Limit(PhysicalLimit {
+        PhysicalPlan::Limit(Box::new(PhysicalLimit {
             base: base(20, vec![child]),
             ..PhysicalLimit::default()
-        })
+        }))
     }
 
     /// Go `needReportExecutionSummary`: true if there is a limit operator in

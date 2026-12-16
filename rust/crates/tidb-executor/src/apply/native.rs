@@ -153,7 +153,7 @@ impl NestedLoopApplyExec {
             let ty = col
                 .column
                 .ret_type
-                .as_ref()
+                .as_deref()
                 .ok_or_else(|| ExecError::internal("Apply correlation has no type"))?;
             let index = usize::try_from(col.column.index)
                 .ok()

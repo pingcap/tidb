@@ -44,7 +44,7 @@ pub struct Constant {
     pub value: Datum,
 
     /// Go `RetType` (a `*types.FieldType`; `None` mirrors a nil pointer).
-    pub ret_type: Option<FieldType>,
+    pub ret_type: Option<tidb_datatype::SharedFieldType>,
 
     /// Go `DeferredExpr`: a deferred non-deterministic function, evaluated
     /// lazily when a plan-cache entry is reused.
@@ -75,7 +75,7 @@ impl Constant {
     pub fn new(value: Datum, ret_type: FieldType) -> Self {
         Constant {
             value,
-            ret_type: Some(ret_type),
+            ret_type: Some(tidb_datatype::SharedFieldType::new(ret_type)),
             ..Default::default()
         }
     }
@@ -117,7 +117,7 @@ impl Constant {
     /// The context-dependent `GetType` param-type inference is deferred.
     #[must_use]
     pub fn get_static_type(&self) -> Option<&FieldType> {
-        self.ret_type.as_ref()
+        self.ret_type.as_deref()
     }
 
     /// Go `Constant.GetType`: parameters derive their type from this execution.
@@ -133,7 +133,7 @@ impl Constant {
             ));
         }
         self.ret_type
-            .as_ref()
+            .as_deref()
             .map(std::borrow::Cow::Borrowed)
             .ok_or(EvalError::Unsupported("constant has no result type"))
     }
@@ -338,7 +338,7 @@ impl Constant {
             // Go `Constant.EvalDecimal` runs `adjustDecimal` on every
             // constant: a folded value whose fraction is shorter than its
             // result type's scale is padded to it.
-            if let (Datum::Decimal(value), Some(target)) = (&self.value, self.ret_type.as_ref()) {
+            if let (Datum::Decimal(value), Some(target)) = (&self.value, self.ret_type.as_deref()) {
                 if target.code() == tidb_datatype::FieldTypeCode::NewDecimal
                     && i64::from(value.precision_and_frac().1) < target.decimal()
                 {
@@ -352,7 +352,7 @@ impl Constant {
         if self.deferred_expr.is_none() || value.is_null() {
             return Ok(value);
         }
-        let target = self.ret_type.as_ref().ok_or_else(|| {
+        let target = self.ret_type.as_deref().ok_or_else(|| {
             (
                 value.clone(),
                 EvalError::Unsupported("deferred constant has no result type"),
@@ -525,7 +525,7 @@ impl Hasher for Fnv64 {
 }
 
 fn hash_constant(constant: &Constant, hasher: &mut Fnv64) {
-    hash_optional_field_type(constant.ret_type.as_ref(), hasher);
+    hash_optional_field_type(constant.ret_type.as_deref(), hasher);
     hash_collation(&constant.collation, hasher);
     if let Some(deferred) = &constant.deferred_expr {
         1_u8.hash(hasher);
@@ -556,7 +556,7 @@ fn hash_expression(expression: &Expression, hasher: &mut Fnv64) {
         Expression::ScalarFunction(function) => {
             3_u8.hash(hasher);
             function.func_name.lowercase().hash(hasher);
-            hash_optional_field_type(function.ret_type.as_ref(), hasher);
+            hash_optional_field_type(function.ret_type.as_deref(), hasher);
             function.args.len().hash(hasher);
             for argument in &function.args {
                 hash_expression(argument, hasher);
@@ -570,7 +570,7 @@ fn hash_expression(expression: &Expression, hasher: &mut Fnv64) {
 }
 
 fn hash_column(column: &crate::column::Column, hasher: &mut Fnv64) {
-    hash_optional_field_type(column.ret_type.as_ref(), hasher);
+    hash_optional_field_type(column.ret_type.as_deref(), hasher);
     column.id.hash(hasher);
     column.unique_id.hash(hasher);
     column.index.hash(hasher);
@@ -783,7 +783,7 @@ mod tests {
             constant.eval_in(&context).unwrap().sql_string().unwrap(),
             "12.345",
         );
-        constant.ret_type.as_mut().unwrap().set_decimal(5);
+        constant.ret_type.as_deref_mut().unwrap().set_decimal(5);
         let Datum::Decimal(value) = constant.eval_in(&context).unwrap() else {
             panic!("deferred decimal lost its datum kind");
         };
@@ -1028,7 +1028,7 @@ mod tests {
         assert!(!cst1.equals(&cst2));
 
         cst2.value = Datum::Int(2333);
-        cst2.ret_type = Some(FieldType::new(FieldTypeCode::VarString));
+        cst2.ret_type = Some(tidb_datatype::SharedFieldType::new(FieldType::new(FieldTypeCode::VarString)));
         assert_ne!(cst1.hash64(), cst2.hash64());
         assert!(!cst1.equals(&cst2));
     }

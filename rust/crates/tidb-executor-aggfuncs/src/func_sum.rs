@@ -107,7 +107,7 @@ pub(crate) fn eval_my_decimal(
     if let tidb_expr::expression::Expression::Column(column) = &base.args[0] {
         if column
             .ret_type
-            .as_ref()
+            .as_deref()
             .is_some_and(|ty| ty.code() == tidb_datatype::FieldTypeCode::NewDecimal)
         {
             if let (Some(chunk), Ok(index)) = (row.chunk(), usize::try_from(column.index)) {

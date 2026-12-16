@@ -622,7 +622,7 @@ impl DataSource {
                 && self
                     .handle_cols
                     .first()
-                    .and_then(|column| column.ret_type.as_ref())
+                    .and_then(|column| column.ret_type.as_deref())
                     .is_some_and(tidb_datatype::FieldType::is_unsigned),
         }
     }
@@ -809,7 +809,7 @@ impl DataSource {
             return false;
         }
         self.common_handle_cols.iter().any(|column| {
-            column.ret_type.as_ref().is_some_and(|ty| {
+            column.ret_type.as_deref().is_some_and(|ty| {
                 ty.eval_type() == tidb_datatype::EvalType::String
                     && !ty.has_flag(tidb_datatype::FieldTypeFlags::BINARY)
             })
@@ -872,7 +872,7 @@ impl DataSource {
         else {
             return Vec::new();
         };
-        if handle.ret_type.as_ref().is_some_and(|ty| ty.is_unsigned())
+        if handle.ret_type.as_deref().is_some_and(|ty| ty.is_unsigned())
             || declared.iter().any(|(column, _)| {
                 column.id == EXTRA_HANDLE_ID || column.unique_id == handle.unique_id
             })
@@ -1230,7 +1230,7 @@ impl DataSource {
                     .iter()
                     .flatten()
                     .find(|(key, _)| output.equal_column(&Expression::Column(key.clone())))?;
-                let flen = output.ret_type.as_ref().map(tidb_datatype::FieldType::flen);
+                let flen = output.ret_type.as_deref().map(tidb_datatype::FieldType::flen);
                 if key.1 != tidb_datatype::UNSPECIFIED_LENGTH && Some(key.1) != flen {
                     return None;
                 }
@@ -1334,7 +1334,7 @@ impl DataSource {
                 .or_else(|| {
                     self.pk_is_handle().then(|| {
                         self.table_columns.iter().find(|column| {
-                            column.ret_type.as_ref().is_some_and(|field_type| {
+                            column.ret_type.as_deref().is_some_and(|field_type| {
                                 field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY)
                             })
                         })
@@ -1797,7 +1797,7 @@ fn index_covers_column(
         .base
         .schema()
         .and_then(|schema| schema.columns.get(position));
-    let field_type = schema_column.and_then(|column| column.ret_type.as_ref());
+    let field_type = schema_column.and_then(|column| column.ret_type.as_deref());
     let full_length = |length: i64| {
         ignore_len
             || length == tidb_datatype::UNSPECIFIED_LENGTH

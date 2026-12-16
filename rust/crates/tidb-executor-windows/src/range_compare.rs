@@ -182,7 +182,7 @@ impl IntegerOperand {
         let Expression::Column(column) = expression else {
             return None;
         };
-        let ty = column.ret_type.as_ref()?;
+        let ty = column.ret_type.as_deref()?;
         let unsigned = match ty.code() {
             FieldTypeCode::Tiny
             | FieldTypeCode::Short
@@ -209,7 +209,7 @@ impl IntegerOperand {
         if literal.deferred_expr.is_some() || literal.param_marker.is_some() {
             return None;
         }
-        let ty = literal.ret_type.as_ref()?;
+        let ty = literal.ret_type.as_deref()?;
         if ty.code() != FieldTypeCode::LongLong || ty.is_unsigned() {
             return None;
         }
@@ -223,7 +223,7 @@ impl IntegerOperand {
         if column.static_type()?.code() != FieldTypeCode::LongLong {
             return None;
         }
-        let result = function.ret_type.as_ref()?;
+        let result = function.ret_type.as_deref()?;
         if result.code() != FieldTypeCode::LongLong || result.is_unsigned() != operand.unsigned {
             return None;
         }
@@ -279,7 +279,7 @@ fn column_index(
     let Expression::Column(column) = expression else {
         return None;
     };
-    if !supported(column.ret_type.as_ref()?.code()) {
+    if !supported(column.ret_type.as_deref()?.code()) {
         return None;
     }
     usize::try_from(column.index).ok()
@@ -320,11 +320,11 @@ impl DecimalOperand {
         let [column, literal] = function.args.as_slice() else {
             return None;
         };
-        if !decimal(function.ret_type.as_ref()?.code()) {
+        if !decimal(function.ret_type.as_deref()?.code()) {
             return None;
         }
         let literal = fixed_literal(literal)?;
-        let literal_type = literal.ret_type.as_ref()?;
+        let literal_type = literal.ret_type.as_deref()?;
         let offset = match &literal.value {
             Datum::Int(n)
                 if literal_type.code() == FieldTypeCode::LongLong
@@ -423,7 +423,7 @@ impl TimeOperand {
             return None;
         }
         let amount = fixed_literal(amount)?;
-        let amount_type = amount.ret_type.as_ref()?;
+        let amount_type = amount.ret_type.as_deref()?;
         if amount_type.code() != FieldTypeCode::LongLong || amount_type.is_unsigned() {
             return None;
         }
@@ -439,7 +439,7 @@ impl TimeOperand {
             "SubDateDatetimeInt" => -seconds,
             _ => return None,
         };
-        let ty = function.ret_type.as_ref()?;
+        let ty = function.ret_type.as_deref()?;
         let fsp = ty.decimal();
         if ty.code() != FieldTypeCode::Datetime || !(0..=6).contains(&fsp) {
             return None;

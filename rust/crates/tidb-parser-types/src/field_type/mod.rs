@@ -2212,3 +2212,69 @@ mod tests {
         assert!(FieldType::from_json(br#"{"Flag":"not-a-number"}"#).is_err());
     }
 }
+
+/// Go's `*types.FieldType` as an expression's `RetType` holds it: one value
+/// every clone of the expression shares, copied on its first write (Go
+/// clones a shared type before it mutates it). Reads deref to [`FieldType`];
+/// [`std::ops::DerefMut`] is copy-on-write, so the value semantics of an
+/// owned `FieldType` are unchanged while a clone costs a reference count.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct SharedFieldType(std::sync::Arc<FieldType>);
+
+impl SharedFieldType {
+    /// Shares `field_type`.
+    #[must_use]
+    pub fn new(field_type: FieldType) -> Self {
+        Self(std::sync::Arc::new(field_type))
+    }
+
+    /// The owned type: moved out when unshared, copied otherwise.
+    #[must_use]
+    pub fn into_inner(self) -> FieldType {
+        std::sync::Arc::unwrap_or_clone(self.0)
+    }
+}
+
+impl From<FieldType> for SharedFieldType {
+    fn from(field_type: FieldType) -> Self {
+        Self::new(field_type)
+    }
+}
+
+impl std::ops::Deref for SharedFieldType {
+    type Target = FieldType;
+
+    fn deref(&self) -> &FieldType {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for SharedFieldType {
+    fn deref_mut(&mut self) -> &mut FieldType {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+
+impl AsRef<FieldType> for SharedFieldType {
+    fn as_ref(&self) -> &FieldType {
+        &self.0
+    }
+}
+
+impl std::borrow::Borrow<FieldType> for SharedFieldType {
+    fn borrow(&self) -> &FieldType {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SharedFieldType {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&*self.0, formatter)
+    }
+}
+
+impl PartialEq<FieldType> for SharedFieldType {
+    fn eq(&self, other: &FieldType) -> bool {
+        *self.0 == *other
+    }
+}

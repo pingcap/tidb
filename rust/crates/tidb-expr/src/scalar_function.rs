@@ -398,7 +398,7 @@ pub struct ScalarFunction {
     /// Go `FuncName` (an `ast.CIStr`): the function's name.
     pub func_name: CiString,
     /// Go `RetType` (a `*types.FieldType`; `None` mirrors a nil pointer).
-    pub ret_type: Option<FieldType>,
+    pub ret_type: Option<tidb_datatype::SharedFieldType>,
     /// The function arguments. In Go these live inside `Function.getArgs()`.
     pub args: Vec<Expression>,
     /// Go `Function`: the builtin signature a function class's `getFunction`
@@ -719,7 +719,7 @@ impl ScalarFunction {
         }
         Self {
             func_name,
-            ret_type: Some(ret_type),
+            ret_type: Some(tidb_datatype::SharedFieldType::new(ret_type)),
             args,
             pb_builtin,
             hashcode: Vec::new(),
@@ -878,7 +878,7 @@ impl ScalarFunction {
     /// Go `GetStaticType` / `GetType` (which ignores its `EvalContext`).
     #[must_use]
     pub fn get_static_type(&self) -> Option<&FieldType> {
-        self.ret_type.as_ref()
+        self.ret_type.as_deref()
     }
 
     /// Go `GetArgs`.
@@ -1296,7 +1296,7 @@ impl ScalarFunction {
         tidb_charset::Collation::from_name(derived)
             .or_else(|| {
                 self.ret_type
-                    .as_ref()
+                    .as_deref()
                     .and_then(|ft| tidb_charset::Collation::from_name(ft.collation_name()))
             })
             .unwrap_or(crate::ops::DERIVATION_FREE_COLLATION)

@@ -216,10 +216,10 @@ fn wrong_number_of_columns() -> PlanError {
 /// Go `*expression.Column.RetType`, which is never nil for a column a builder
 /// produced. The `Unspecified` fallback is Go's zero `types.FieldType`.
 fn ret_type_of(column: &Column) -> FieldType {
-    column
+    (column
         .ret_type
         .clone()
-        .unwrap_or_else(|| FieldType::new(FieldTypeCode::Unspecified))
+        .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(FieldType::new(FieldTypeCode::Unspecified)))).into_inner()
 }
 
 fn schema_len(plan: &LogicalPlan) -> usize {
@@ -335,7 +335,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         tidb_expr::wrap_cast::build_cast_function_4_union(
                             &tidb_expr::wrap_cast::ColumnsBuildContext(self.ctx),
                             Expression::Column(src_col.clone()),
-                            dst_type,
+                            dst_type.into_inner(),
                         )
                         .map_err(|error| PlanError::internal(format!("{error:?}")))?,
                     );
@@ -348,7 +348,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // nullable joined type.
             let mut proj_columns = union_cols.clone();
             for (column, expr) in proj_columns.iter_mut().zip(&exprs) {
-                column.ret_type = expr.static_type().cloned();
+                column.ret_type = expr.static_type().cloned().map(tidb_datatype::SharedFieldType::new);
             }
             let mut projection = LogicalProjection::new(self.base(LogicalProjection::TYPE), exprs);
             projection.base.set_children(vec![child]);
@@ -356,7 +356,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 .base
                 .base
                 .set_schema(Some(Schema::new(proj_columns)));
-            projected.push(LogicalPlan::Projection(projection));
+            projected.push(LogicalPlan::Projection(Box::new(projection)));
         }
 
         Ok((projected, Schema::new(union_cols), names))
@@ -383,7 +383,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         union.base.set_children(children);
         union.base.base.set_schema(Some(schema));
         union.base.base.set_output_names(names);
-        Ok(Some(LogicalPlan::UnionAll(union)))
+        Ok(Some(LogicalPlan::UnionAll(Box::new(union))))
     }
 
     /// Go `buildUnion(ctx, selects, afterSetOpts)`
@@ -490,9 +490,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             };
             let same_code = left_col
                 .ret_type
-                .as_ref()
+                .as_deref()
                 .map(FieldType::code)
-                .zip(right_col.ret_type.as_ref().map(FieldType::code))
+                .zip(right_col.ret_type.as_deref().map(FieldType::code))
                 .is_some_and(|(left, right)| left == right);
             if !same_code || is_col_op_col(&sf).is_none() {
                 join.other_conditions.push(Expression::ScalarFunction(sf));
@@ -504,7 +504,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         join.base.set_children(vec![left_plan, right_plan]);
         join.base.base.set_schema_shared(Some(left_schema));
         join.base.base.set_output_names_shared(Some(left_names));
-        Ok(LogicalPlan::Join(join))
+        Ok(LogicalPlan::Join(Box::new(join)))
     }
 
     /// Go `buildIntersect(ctx, selects)` (`logical_plan_builder.go:2234`):
@@ -776,7 +776,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .base
             .set_schema(Some(Schema::new(kept_columns)));
         projection.base.base.set_output_names(kept_names);
-        LogicalPlan::Projection(projection)
+        LogicalPlan::Projection(Box::new(projection))
     }
 }
 

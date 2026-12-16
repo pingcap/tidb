@@ -313,7 +313,7 @@ impl Ver2Coster {
     ) -> f64 {
         let columns = columns
             .map(|column| {
-                let width = column.ret_type.as_ref().map_or(0.0, |field_type| {
+                let width = column.ret_type.as_deref().map_or(0.0, |field_type| {
                     tidb_chunk::codec::estimate_type_width(field_type) as f64
                 });
                 RowSizeColumn {
@@ -1259,7 +1259,7 @@ mod tests {
         let column = Column::new(id.into(), FieldType::new(FieldTypeCode::LongLong));
         base.base
             .set_schema(Some(Schema::new(vec![column.clone()])));
-        PhysicalPlan::PointGet(PointGetPlan {
+        PhysicalPlan::PointGet(Box::new(PointGetPlan {
             masking_exprs: None,
             base,
             lock: false,
@@ -1272,7 +1272,7 @@ mod tests {
             range_rebuild: None,
             select_lock: None,
             exec_memo: Default::default(),
-        })
+        }))
     }
 
     fn root(plan: PhysicalPlan) -> Task {
@@ -1288,14 +1288,14 @@ mod tests {
         base.base.set_schema(Some(Schema::new(vec![Column::new(
             1, FieldType::new(FieldTypeCode::LongLong),
         )])));
-        let scan = PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PhysicalTableScan {
+        let scan = PhysicalPlan::TableScan(Box::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
             base,
             ..Default::default()
-        });
-        let plan = PhysicalPlan::TableReader(tidb_planner_core_operator_physicalop::PhysicalTableReader {
+        }));
+        let plan = PhysicalPlan::TableReader(Box::new(tidb_planner_core_operator_physicalop::PhysicalTableReader {
             table_plan: Some(Box::new(scan)),
             ..Default::default()
-        });
+        }));
         let coster = Ver2Coster::default().with_explain_cache();
         let root_cost = coster.plan_cost(&plan, TaskType::Root, false).value();
         let PhysicalPlan::TableReader(reader) = &plan else { unreachable!() };
@@ -1312,10 +1312,10 @@ mod tests {
         let allocator = PlanIdAllocator::new();
         let mut union_base = BasePhysicalPlan::new(&allocator, "Union", 0);
         union_base.set_children(vec![point(3, true), point(4, true)]);
-        let mut union = PhysicalPlan::UnionAll(PhysicalUnionAll {
+        let mut union = PhysicalPlan::UnionAll(Box::new(PhysicalUnionAll {
             base: union_base,
             mpp: false,
-        });
+        }));
         let coster = Ver2Coster::default();
         let priced = coster.plan_cost(&union, TaskType::Root, false).value();
         let recorded = union.base().plan_cost_ver2.get().expect("recorded cost").value();
@@ -1350,17 +1350,17 @@ mod tests {
             topn_base.base.set_stats(Some(StatsInfo::new(10.0, [])));
             topn_base.base.set_schema_shared(base.base.schema_shared().cloned());
             topn_base.set_children(vec![PhysicalPlan::TableScan(
-                tidb_planner_core_operator_physicalop::PhysicalTableScan {
+                Box::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
                     base: base.clone(),
                     store_type: tidb_kv::store_type::StoreType::TiFlash,
                     ..Default::default()
-                },
+                }),
             )]);
-            PhysicalPlan::TopN(tidb_planner_core_operator_physicalop::PhysicalTopN {
+            PhysicalPlan::TopN(Box::new(tidb_planner_core_operator_physicalop::PhysicalTopN {
                 base: topn_base,
                 count: 10,
                 ..Default::default()
-            })
+            }))
         };
         let coster = Ver2Coster::default();
         let cop = Task::Cop(tidb_planner_core_operator_physicalop::task::CopTask {
@@ -1386,23 +1386,23 @@ mod tests {
                 1, FieldType::new(FieldTypeCode::LongLong),
             )])));
             if index {
-                PhysicalPlan::IndexScan(tidb_planner_core_operator_physicalop::PhysicalIndexScan {
+                PhysicalPlan::IndexScan(Box::new(tidb_planner_core_operator_physicalop::PhysicalIndexScan {
                     base,
                     ..Default::default()
-                })
+                }))
             } else {
-                PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PhysicalTableScan {
+                PhysicalPlan::TableScan(Box::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
                     base,
                     ..Default::default()
-                })
+                }))
             }
         }
         fn reader(index: PhysicalPlan, table: PhysicalPlan) -> PhysicalPlan {
-            PhysicalPlan::IndexLookUpReader(tidb_planner_core_operator_physicalop::PhysicalIndexLookUpReader {
+            PhysicalPlan::IndexLookUpReader(Box::new(tidb_planner_core_operator_physicalop::PhysicalIndexLookUpReader {
                 index_plan: Some(Box::new(index)),
                 table_plan: Some(Box::new(table)),
                 ..Default::default()
-            })
+            }))
         }
         let coster = Ver2Coster::default();
         let cop = Task::Cop(tidb_planner_core_operator_physicalop::task::CopTask {
@@ -1470,10 +1470,10 @@ mod tests {
         let allocator = PlanIdAllocator::new();
         let mut union_base = BasePhysicalPlan::new(&allocator, "Union", 0);
         union_base.set_children(vec![point(3, true), point(4, true)]);
-        let union = PhysicalPlan::UnionAll(PhysicalUnionAll {
+        let union = PhysicalPlan::UnionAll(Box::new(PhysicalUnionAll {
             base: union_base,
             mpp: false,
-        });
+        }));
         let union_cost = coster.task_cost(&root(union)).expect("union-all cost");
         assert!((union_cost - point_cost * 2.0 / 5.0).abs() < 1e-9);
 
@@ -1483,12 +1483,12 @@ mod tests {
             10,
             FieldType::new(FieldTypeCode::LongLong),
         )])));
-        let cte = PhysicalPlan::CTE(PhysicalCTE {
+        let cte = PhysicalPlan::CTE(Box::new(PhysicalCTE {
             base: cte_base,
-            seed_plan: Box::new(PhysicalPlan::TableDual(PhysicalTableDual {
+            seed_plan: Box::new(PhysicalPlan::TableDual(Box::new(PhysicalTableDual {
                 base: BasePhysicalPlan::new(&allocator, "TableDual", 0),
                 row_count: 0,
-            })),
+            }))),
             recur_plan: None,
 
             cte_as_name: String::new(),
@@ -1504,7 +1504,7 @@ mod tests {
                     ..Default::default()
                 },
             )),
-        });
+        }));
         let cte_cost = coster.task_cost(&root(cte)).expect("cte cost");
         assert!(cte_cost > 0.0);
 
@@ -1523,21 +1523,21 @@ mod tests {
         let child = point(6, true);
         let mut sender_base = BasePhysicalPlan::new(&allocator, "ExchangeSender", 0);
         sender_base.set_children(vec![child]);
-        let sender = PhysicalPlan::ExchangeSender(tidb_planner_core_operator_physicalop::PhysicalExchangeSender {
+        let sender = PhysicalPlan::ExchangeSender(Box::new(tidb_planner_core_operator_physicalop::PhysicalExchangeSender {
             base: sender_base,
             exchange_type: tidb_planner_core_operator_physicalop::ExchangeType::Broadcast,
             hash_cols: Vec::new(),
             compression_mode: Default::default(),
             target_tasks: Vec::new(),
             tasks: Vec::new(),
-        });
+        }));
         let mut receiver_base = BasePhysicalPlan::new(&allocator, "ExchangeReceiver", 0);
         receiver_base.base.set_stats(Some(StatsInfo::new(5.0, [])));
         receiver_base.set_children(vec![sender]);
-        let receiver = PhysicalPlan::ExchangeReceiver(tidb_planner_core_operator_physicalop::PhysicalExchangeReceiver {
+        let receiver = PhysicalPlan::ExchangeReceiver(Box::new(tidb_planner_core_operator_physicalop::PhysicalExchangeReceiver {
             base: receiver_base,
             tasks: Vec::new(),
-        });
+        }));
 
         let coster = Ver2Coster::default();
         let actual = coster.price(&receiver, TaskType::Mpp);

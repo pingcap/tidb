@@ -31,17 +31,17 @@ fn node(id: i32, tp: &str) -> BasePhysicalPlan {
 }
 
 pub(super) fn table_reader(reader_id: i32, scan_id: i32) -> PhysicalPlan {
-    PhysicalPlan::TableReader(PhysicalTableReader {
+    PhysicalPlan::TableReader(Box::new(PhysicalTableReader {
         base: node(reader_id, "TableReader"),
-        table_plan: Some(Box::new(PhysicalPlan::TableScan(PhysicalTableScan {
+        table_plan: Some(Box::new(PhysicalPlan::TableScan(Box::new(PhysicalTableScan {
             base: node(scan_id, "TableFullScan"),
             store_type: StoreType::TiKv,
             ..Default::default()
-        }))),
+        })))),
         store_type: StoreType::TiKv,
         read_req_type: ReadReqType::Cop,
         ..Default::default()
-    })
+    }))
 }
 
 /// Go's `statementRUPointResponseStatsForTest`: a group that provides point
@@ -107,12 +107,12 @@ fn test_statement_ru_result_value_contracts_write_units() {
     );
     assert_eq!(units.add(units).sub(units), units);
 
-    let plan = PhysicalPlan::Dml(PhysicalDmlRoot {
+    let plan = PhysicalPlan::Dml(Box::new(PhysicalDmlRoot {
         base: node(9, "Insert"),
         go_operator: "Insert".to_owned(),
         plan_id: 9,
         ..Default::default()
-    });
+    }));
     let coll = RuntimeStatsColl::new(None);
     coll.register_stats(9, Box::new(WriteRuntimeStats::default()));
     let flat = flatten_physical_plan(&plan, false, &[]);
@@ -149,7 +149,7 @@ fn test_statement_ru_backend_scan_bytes() {
         for point in [false, true] {
             let coll = RuntimeStatsColl::new(None);
             let plan = if point {
-                let plan = PhysicalPlan::PointGet(PointGetPlan { base: node(5, "Point_Get"), ..Default::default() });
+                let plan = PhysicalPlan::PointGet(Box::new(PointGetPlan { base: node(5, "Point_Get"), ..Default::default() }));
                 let mut stats = tikv_client::PointResponseStats::default();
                 stats.record_response(
                     Some(&tikv_client::proto::kvrpcpb::ScanDetailV2 {

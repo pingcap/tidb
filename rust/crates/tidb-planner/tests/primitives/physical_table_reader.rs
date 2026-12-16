@@ -54,7 +54,7 @@ fn table_reader_clone_rebuilds_the_owned_physical_tree() {
     reader.store_type = StoreType::TiFlash;
     reader.read_req_type = ReadReqType::Cop;
     reader.is_common_handle = true;
-    let plan = PhysicalPlan::TableReader(reader);
+    let plan = PhysicalPlan::TableReader(Box::new(reader));
     let cloned = plan.clone_plan();
     assert_eq!(cloned.memory_usage(), plan.memory_usage());
 
@@ -79,15 +79,15 @@ fn table_reader_clone_rebuilds_the_owned_physical_tree() {
 fn multi_scan_reader_reports_the_real_tree_cardinality() {
     let mut join_base = BasePhysicalPlan::with_id(7, "HashJoin", 0);
     join_base.set_children(vec![
-        PhysicalPlan::TableScan(table_scan(1)),
-        PhysicalPlan::TableScan(table_scan(2)),
+        PhysicalPlan::TableScan(Box::new(table_scan(1))),
+        PhysicalPlan::TableScan(Box::new(table_scan(2))),
     ]);
-    let table_plan = PhysicalPlan::HashJoin(PhysicalHashJoin {
+    let table_plan = PhysicalPlan::HashJoin(Box::new(PhysicalHashJoin {
         base: join_base,
         store_tp: Default::default(),
         mpp_shuffle_join: false,
         ..PhysicalHashJoin::default()
-    });
+    }));
     let reader = PhysicalTableReader {
         base: BasePhysicalPlan::with_id(8, "TableReader", 0),
         table_plan: Some(Box::new(table_plan)),

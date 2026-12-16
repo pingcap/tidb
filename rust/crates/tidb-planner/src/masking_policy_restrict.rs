@@ -150,7 +150,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     empty.set_num_virtual_rows(1);
                     let value = deferred.eval(self.ctx, empty.get_row(0)).map_err(PlanError::eval)?;
                     let ret_type = constant.ret_type.clone().expect("a deferred constant is typed");
-                    *expr = Expression::Constant(tidb_expr::constant::Constant::new(value, ret_type));
+                    *expr = Expression::Constant(tidb_expr::constant::Constant::new(value, ret_type.into_inner()));
                 }
             }
             Expression::ScalarFunction(function) => {

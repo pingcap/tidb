@@ -426,48 +426,48 @@ mod tests {
     /// -> Projection -> Window -> Sort(partial) -> ExchangeReceiver ->
     /// ExchangeSender(Hash) -> TableScan`.
     fn mpp_window_plan(partial_sort: bool) -> PhysicalPlan {
-        let scan = PhysicalPlan::TableScan(PhysicalTableScan {
+        let scan = PhysicalPlan::TableScan(Box::new(PhysicalTableScan {
             base: node(1, "TableFullScan", Vec::new()),
             ..Default::default()
-        });
-        let hash_sender = PhysicalPlan::ExchangeSender(PhysicalExchangeSender {
+        }));
+        let hash_sender = PhysicalPlan::ExchangeSender(Box::new(PhysicalExchangeSender {
             base: node(2, "ExchangeSender", vec![scan]),
             exchange_type: ExchangeType::Hash,
             hash_cols: Vec::new(),
             compression_mode: Default::default(),
             target_tasks: Vec::new(),
             tasks: Vec::new(),
-        });
-        let receiver = PhysicalPlan::ExchangeReceiver(PhysicalExchangeReceiver {
+        }));
+        let receiver = PhysicalPlan::ExchangeReceiver(Box::new(PhysicalExchangeReceiver {
             base: node(3, "ExchangeReceiver", vec![hash_sender]),
             ..Default::default()
-        });
-        let sort = PhysicalPlan::Sort(PhysicalSort {
+        }));
+        let sort = PhysicalPlan::Sort(Box::new(PhysicalSort {
             base: node(4, "Sort", vec![receiver]),
             is_partial_sort: partial_sort,
             ..Default::default()
-        });
-        let window = PhysicalPlan::Window(PhysicalWindow {
+        }));
+        let window = PhysicalPlan::Window(Box::new(PhysicalWindow {
             base: node(5, "Window", vec![sort]),
             ..Default::default()
-        });
-        let projection = PhysicalPlan::Projection(PhysicalProjection {
+        }));
+        let projection = PhysicalPlan::Projection(Box::new(PhysicalProjection {
             base: node(6, "Projection", vec![window]),
             ..Default::default()
-        });
-        let pass_through = PhysicalPlan::ExchangeSender(PhysicalExchangeSender {
+        }));
+        let pass_through = PhysicalPlan::ExchangeSender(Box::new(PhysicalExchangeSender {
             base: node(7, "ExchangeSender", vec![projection]),
             exchange_type: ExchangeType::PassThrough,
             hash_cols: Vec::new(),
             compression_mode: Default::default(),
             target_tasks: Vec::new(),
             tasks: Vec::new(),
-        });
-        PhysicalPlan::TableReader(PhysicalTableReader {
+        }));
+        PhysicalPlan::TableReader(Box::new(PhysicalTableReader {
             base: node(8, "TableReader", Vec::new()),
             table_plan: Some(Box::new(pass_through)),
             ..Default::default()
-        })
+        }))
     }
 
     /// Each plan's stream count, from the reader's table plan down.

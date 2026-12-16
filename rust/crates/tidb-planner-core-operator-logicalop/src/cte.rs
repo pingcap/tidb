@@ -247,7 +247,7 @@ impl LogicalCTE {
         allocator: &tidb_planner_core_base::PlanIdAllocator,
         topn: Option<crate::LogicalTopN>,
     ) -> LogicalPlan {
-        let plan = LogicalPlan::CTE(self);
+        let plan = LogicalPlan::CTE(Box::new(self));
         match topn {
             Some(topn) => topn.attach_child(plan, allocator),
             None => plan,

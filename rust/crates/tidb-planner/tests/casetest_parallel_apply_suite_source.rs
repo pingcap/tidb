@@ -35,7 +35,7 @@ fn apply(outer: PhysicalPlan, inner: PhysicalPlan, ordered: bool) -> PhysicalPla
         ..Default::default()
     };
     base.set_children_req_props(vec![Some(outer_prop), None]);
-    PhysicalPlan::Apply(PhysicalApply {
+    PhysicalPlan::Apply(Box::new(PhysicalApply {
         hash_join: PhysicalHashJoin {
             base,
             inner_child_idx: 1,
@@ -44,7 +44,7 @@ fn apply(outer: PhysicalPlan, inner: PhysicalPlan, ordered: bool) -> PhysicalPla
             ..Default::default()
         },
         ..Default::default()
-    })
+    }))
 }
 fn concurrency(plan: &PhysicalPlan) -> usize {
     let PhysicalPlan::Apply(apply) = plan else {

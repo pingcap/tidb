@@ -84,7 +84,7 @@ fn discounted_handle_prefix(source: &DataSource, interesting: &HashSet<i64>) -> 
     if source.pk_is_handle() {
         if let Some(col) = source.table_columns.iter().find(|col| {
             col.ret_type
-                .as_ref()
+                .as_deref()
                 .is_some_and(|ty| ty.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY))
         }) {
             key.push(col.id);
@@ -645,7 +645,7 @@ mod tests {
             .collect();
         std::sync::Arc::make_mut(&mut source.table_columns)[2]
             .ret_type
-            .as_mut()
+            .as_deref_mut()
             .unwrap()
             .add_flags(tidb_datatype::FieldTypeFlags::PRI_KEY);
         source
