@@ -110,7 +110,7 @@ fn extract<'a>(
     fn visit<'a>(
         expression: &Expression,
         columns: impl Iterator<Item = &'a (tidb_expr::column::Column, i64)> + Clone,
-        result: &mut std::collections::BTreeMap<i64, i64>,
+        result: &mut Col2Len,
     ) {
         match expression {
             Expression::Column(column) => {
@@ -130,11 +130,11 @@ fn extract<'a>(
             _ => {}
         }
     }
-    let mut result = std::collections::BTreeMap::new();
+    let mut result = Col2Len::default();
     for condition in conditions {
         visit(condition, columns.clone(), &mut result);
     }
-    Col2Len::from_pairs(result)
+    result
 }
 
 /// Go `AccessPath.GetCol2LenFromAccessConds`: a table path's access columns

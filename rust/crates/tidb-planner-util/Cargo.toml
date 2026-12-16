@@ -11,6 +11,7 @@ description = "Go `pkg/planner/util`: ORDER BY items, index-column helpers, null
 workspace = true
 
 [dependencies]
+smallvec = { workspace = true }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-planner-cascades-base = { path = "../tidb-planner-cascades-base" }
 tidb-ast = { path = "../tidb-ast" }

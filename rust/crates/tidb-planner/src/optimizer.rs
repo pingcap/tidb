@@ -673,6 +673,11 @@ pub fn physical_optimize<C: OptimizeContext>(
         let note = matches!(warning.level, tidb_context::WarningLevel::Note);
         ctx.append_task_warning(note, 1815, &warning.message);
     }
+    // The search's memo and the task still share the chosen operators;
+    // release them so the binding below writes the plan in place (Go's
+    // pointers) instead of copying every shared operator.
+    drop(task);
+    drop(dispatch);
     // Go physicalOptimize binds positions before postOptimize removes aliases.
     let resolved = physical.resolve_indices();
     if !cascades {

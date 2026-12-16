@@ -13085,6 +13085,7 @@ dependencies = [
 name = "tidb-planner-util"
 version = "0.0.0"
 dependencies = [
+ "smallvec",
  "tidb-allocator-stats",
  "tidb-ast",
  "tidb-cgroup",

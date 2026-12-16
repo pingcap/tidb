@@ -104,7 +104,7 @@ pub struct PublishedPlan {
     /// The statement memory whose trackers the plan's operators charged.
     pub statement_memory: Option<tidb_stmtctx::StoredPlan>,
     /// Go `ProcessInfo.BriefBinaryPlan`.
-    pub brief_binary_plan: String,
+    pub brief_binary_plan: tidb_stmtctx::process_plan::BriefPlan,
     /// The plan is Go's `Execute` plan (a text `EXECUTE`).
     pub in_execute: bool,
 }

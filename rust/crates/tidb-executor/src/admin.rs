@@ -1490,7 +1490,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         // renders from the brief binary plan its process info recorded.
         if !brief_binary_plan.is_empty() && (runtime_stats_coll.is_none() || in_execute) {
             return crate::explain_connection_brief_plan(
-                &brief_binary_plan,
+                &brief_binary_plan.get(),
                 explain_format,
                 runtime_stats_coll.is_some(),
             )

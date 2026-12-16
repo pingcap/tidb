@@ -1835,7 +1835,55 @@ fn has_own_unmemoized_find_best_task(plan: &LogicalPlan) -> bool {
 /// Go's lookup-reader cost functions set `PhysicalIndexLookUpReader.Paging`
 /// on the winning physical tree. The Rust coster is deliberately read-only,
 /// so apply that same cost side effect before memoizing the selected task.
+/// Whether [`apply_reader_cost_side_effects`] would change anything under
+/// `plan`: only an index lookup's paging flag changes, so a subtree without
+/// one is left untouched (a write would copy operators the search's other
+/// candidates still share).
+fn reader_cost_side_effects_pending(plan: &PhysicalPlan, enable_paging: bool) -> bool {
+    let pending = match plan {
+        PhysicalPlan::TableReader(reader) => reader
+            .table_plan
+            .as_deref()
+            .is_some_and(|child| reader_cost_side_effects_pending(child, enable_paging)),
+        PhysicalPlan::IndexReader(reader) => reader
+            .index_plan
+            .as_deref()
+            .is_some_and(|child| reader_cost_side_effects_pending(child, enable_paging)),
+        PhysicalPlan::IndexLookUpReader(reader) => {
+            reader.paging
+                != (enable_paging && reader.expected_cnt > 0 && reader.expected_cnt <= tidb_paging::THRESHOLD)
+                || reader
+                    .index_plan
+                    .as_deref()
+                    .is_some_and(|child| reader_cost_side_effects_pending(child, enable_paging))
+                || reader
+                    .table_plan
+                    .as_deref()
+                    .is_some_and(|child| reader_cost_side_effects_pending(child, enable_paging))
+        }
+        PhysicalPlan::IndexMergeReader(reader) => {
+            reader
+                .partial_plans_raw
+                .iter()
+                .any(|child| reader_cost_side_effects_pending(child, enable_paging))
+                || reader
+                    .table_plan
+                    .as_deref()
+                    .is_some_and(|child| reader_cost_side_effects_pending(child, enable_paging))
+        }
+        _ => false,
+    };
+    pending
+        || plan
+            .children()
+            .iter()
+            .any(|child| reader_cost_side_effects_pending(child, enable_paging))
+}
+
 fn apply_reader_cost_side_effects(plan: &mut PhysicalPlan, enable_paging: bool) {
+    if !reader_cost_side_effects_pending(plan, enable_paging) {
+        return;
+    }
     match plan {
         PhysicalPlan::TableReader(reader) => {
             if let Some(child) = reader.table_plan.as_deref_mut() {

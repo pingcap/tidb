@@ -96,6 +96,89 @@ impl PartialEq for BriefPlanSource {
     }
 }
 
+/// Go `ProcessInfo.BriefBinaryPlan`: the encoded text, or -- for the
+/// re-encoding Go's `SetProcessInfo(..., ComSleep, ...)` makes when a
+/// statement ends -- the render itself, run (once) by the first reader. A
+/// finished statement's plan and runtime stats no longer change, so the text
+/// a reader gets is the one Go stored.
+#[derive(Clone, Default)]
+pub struct BriefPlan(BriefPlanState);
+
+#[derive(Clone, Default)]
+enum BriefPlanState {
+    #[default]
+    Empty,
+    Text(Arc<str>),
+    Pending(Arc<(BriefPlanSource, std::sync::OnceLock<Arc<str>>)>),
+}
+
+impl BriefPlan {
+    /// The encoded text.
+    #[must_use]
+    pub fn text(text: String) -> Self {
+        if text.is_empty() {
+            return Self::default();
+        }
+        Self(BriefPlanState::Text(text.into()))
+    }
+
+    /// The re-encoding `source` makes when first read, replacing `self`
+    /// (the text published when the statement started). Both encode the
+    /// same plan -- the runtime stats only add to it -- so an empty start
+    /// text stays empty, and a pending one is non-empty without rendering:
+    /// [`Self::is_empty`] never encodes (callers ask it under the process
+    /// plan lock).
+    #[must_use]
+    pub fn re_encoded(&self, source: BriefPlanSource) -> Self {
+        if self.is_empty() {
+            return Self::default();
+        }
+        Self(BriefPlanState::Pending(Arc::new((source, std::sync::OnceLock::new()))))
+    }
+
+    /// The encoded text, rendering a pending one now (call it outside any
+    /// lock its owner shares with the statement).
+    #[must_use]
+    pub fn get(&self) -> Arc<str> {
+        match &self.0 {
+            BriefPlanState::Empty => Arc::from(""),
+            BriefPlanState::Text(text) => Arc::clone(text),
+            BriefPlanState::Pending(pending) => Arc::clone(pending.1.get_or_init(|| (pending.0 .0)().into())),
+        }
+    }
+
+    /// Whether the encoded text is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        match &self.0 {
+            BriefPlanState::Empty => true,
+            BriefPlanState::Text(text) => text.is_empty(),
+            BriefPlanState::Pending(pending) => pending.1.get().is_some_and(|text| text.is_empty()),
+        }
+    }
+}
+
+impl std::fmt::Debug for BriefPlan {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            BriefPlanState::Pending(pending) if pending.1.get().is_none() => formatter.write_str("BriefPlan(pending)"),
+            _ => formatter.debug_tuple("BriefPlan").field(&self.get()).finish(),
+        }
+    }
+}
+
+impl PartialEq for BriefPlan {
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+
+impl PartialEq<&str> for BriefPlan {
+    fn eq(&self, other: &&str) -> bool {
+        &*self.get() == *other
+    }
+}
+
 /// Go `GenHintsFromFlatPlan` over a statement's retained plan, run when the
 /// statement summary samples the plan (Go `getEncodedPlan` through
 /// `LazyInfo`), not as every statement starts.
@@ -119,11 +202,11 @@ impl PartialEq for PlanHintsSource {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProcessPlanInfo {
     /// Go `ProcessInfo.BriefBinaryPlan`.
-    pub brief_binary_plan: String,
+    pub brief_binary_plan: BriefPlan,
     /// Re-encodes [`Self::brief_binary_plan`] when the statement ends.
     pub brief_plan_source: Option<BriefPlanSource>,
     /// [`Self::brief_binary_plan`] of the previous statement.
-    pub previous_brief_binary_plan: String,
+    pub previous_brief_binary_plan: BriefPlan,
     /// Go's `ProcessInfo.Plan` is an `Execute` plan: the statement is a text
     /// `EXECUTE`.
     pub in_execute: bool,

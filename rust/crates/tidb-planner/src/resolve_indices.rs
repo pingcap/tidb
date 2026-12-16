@@ -353,7 +353,9 @@ impl ResolveIndices for PhysicalPlan {
     fn resolve_indices(&mut self) -> Result<(), PlanError> {
         enum Step {
             Enter(PhysicalPlan),
-            Exit(PhysicalPlan, usize),
+            // The node, its child count, and its emptied child list kept to
+            // hold the resolved children again.
+            Exit(PhysicalPlan, usize, Vec<PhysicalPlan>),
         }
         let root = std::mem::replace(self, PhysicalPlan::TableDual(Default::default()));
         let mut work = vec![Step::Enter(root)];
@@ -362,12 +364,18 @@ impl ResolveIndices for PhysicalPlan {
         while let Some(step) = work.pop() {
             match step {
                 Step::Enter(mut node) => {
-                    let children = node.base_mut().take_children();
-                    work.push(Step::Exit(node, children.len()));
-                    work.extend(children.into_iter().rev().map(Step::Enter));
+                    let mut children = node.base_mut().take_children();
+                    let child_count = children.len();
+                    let exit = work.len();
+                    work.push(Step::Exit(node, child_count, Vec::new()));
+                    work.extend(children.drain(..).rev().map(Step::Enter));
+                    if let Step::Exit(_, _, buffer) = &mut work[exit] {
+                        *buffer = children;
+                    }
                 }
-                Step::Exit(mut node, child_count) => {
-                    node.set_children(resolved.split_off(resolved.len() - child_count));
+                Step::Exit(mut node, child_count, mut children) => {
+                    children.extend(resolved.drain(resolved.len() - child_count..));
+                    node.set_children(children);
                     // Reassemble every node after an error without binding later siblings.
                     if result.is_ok() {
                         result = node.resolve_indices_itself();

@@ -2460,11 +2460,13 @@ impl Session {
             .brief_plan_source
             .take();
         if let Some(source) = source {
-            let plan = (source.0)();
-            self.process_plan_info
+            // Rendered by its first reader, outside the lock: the finished
+            // statement's plan and runtime stats no longer change.
+            let mut cell = self
+                .process_plan_info
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .brief_binary_plan = plan;
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cell.brief_binary_plan = cell.brief_binary_plan.re_encoded(source);
         }
     }
 
