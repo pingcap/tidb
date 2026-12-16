@@ -2123,7 +2123,10 @@ pub struct Transaction<PdC: PdClient = PdRpcClient> {
     for_update_ts_constraints: BTreeMap<Vec<u8>, u64>,
     /// Cancels background pipelined flush retries when the transaction is
     /// committed, rolled back, or dropped.
-    pipelined_cancellation: crate::async_util::Cancellation,
+    /// The pipelined flush's cancellation, made when the transaction first
+    /// configures a pipelined MemDB; a transaction that is not pipelined
+    /// never needs one.
+    pipelined_cancellation: Option<crate::async_util::Cancellation>,
     pipelined_heartbeat_started: FlagRef,
     pipelined_heartbeat_failed: FlagRef,
     pipelined_state: PipelinedTransactionState,
@@ -2276,7 +2279,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             aggressive_locking: None,
             aggressive_locking_dirty: false,
             for_update_ts_constraints: BTreeMap::new(),
-            pipelined_cancellation: crate::async_util::Cancellation::default(),
+            pipelined_cancellation: None,
             pipelined_heartbeat_started: FlagRef(Arc::clone(&flags), |flags| &flags.pipelined_heartbeat_started),
             pipelined_heartbeat_failed: FlagRef(flags, |flags| &flags.pipelined_heartbeat_failed),
             pipelined_state: PipelinedTransactionState::default(),
@@ -2537,7 +2540,10 @@ impl<PdC: PdClient> Transaction<PdC> {
         let ru_details = self.ru_details.clone();
         let lock_resolver_context = self.lock_resolver_context.clone();
         let pipelined_state = self.pipelined_state.clone();
-        let pipelined_cancellation = self.pipelined_cancellation.clone();
+        let pipelined_cancellation = self
+            .pipelined_cancellation
+            .get_or_insert_with(crate::async_util::Cancellation::default)
+            .clone();
         let pipelined_heartbeat_started = self.pipelined_heartbeat_started.clone();
         let pipelined_heartbeat_failed = self.pipelined_heartbeat_failed.clone();
         let start_instant = self.start_instant;
@@ -4670,14 +4676,14 @@ impl<PdC: PdClient> Transaction<PdC> {
         if self.is_pipelined() {
             self.configure_pipelined_memdb();
             if let Err(error) = self.buffer.mem_buffer().flush(true).map_err(Error::from) {
-                self.pipelined_cancellation.cancel();
+                if let Some(cancellation) = &self.pipelined_cancellation { cancellation.cancel(); }
                 return Err(error);
             }
             if let Err(error) = self.buffer.mem_buffer().flush_wait().map_err(Error::from) {
-                self.pipelined_cancellation.cancel();
+                if let Some(cancellation) = &self.pipelined_cancellation { cancellation.cancel(); }
                 return Err(error);
             }
-            self.pipelined_cancellation.cancel();
+            if let Some(cancellation) = &self.pipelined_cancellation { cancellation.cancel(); }
             self.sync_pipelined_state_from_memdb();
             if self.pipelined_state.range_start.is_none()
                 || self.pipelined_state.range_end.is_none()
@@ -5060,7 +5066,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         }
         if self.is_pipelined() {
             self.configure_pipelined_memdb();
-            self.pipelined_cancellation.cancel();
+            if let Some(cancellation) = &self.pipelined_cancellation { cancellation.cancel(); }
             // client-go ignores FlushWait's error before rolling back.
             let _ = self.buffer.mem_buffer().flush_wait();
             self.sync_pipelined_state_from_memdb();
@@ -7000,7 +7006,7 @@ impl<PdC: PdClient> std::fmt::Display for Transaction<PdC> {
 
 impl<PdC: PdClient> Drop for Transaction<PdC> {
     fn drop(&mut self) {
-        self.pipelined_cancellation.cancel();
+        if let Some(cancellation) = &self.pipelined_cancellation { cancellation.cancel(); }
         if std::thread::panicking() {
             self.set_status(TransactionStatus::Dropped);
             return;
@@ -19846,7 +19852,7 @@ mod tests {
         assert!(error
             .to_string()
             .contains("shared lock is not supported in pipelined transaction"));
-        pipelined.pipelined_cancellation.cancel();
+        if let Some(cancellation) = &pipelined.pipelined_cancellation { cancellation.cancel(); }
 
         pessimistic.start_aggressive_locking();
         let error = pessimistic
@@ -22115,7 +22121,7 @@ mod tests {
         let flush_min_commit_ts = flush_min_commit_ts.lock().unwrap().clone();
         assert_eq!(flush_min_commit_ts[0], (1, 2));
         assert_eq!(flush_min_commit_ts[1], (2, 2));
-        transaction.pipelined_cancellation.cancel();
+        if let Some(cancellation) = &transaction.pipelined_cancellation { cancellation.cancel(); }
         assert!(heartbeat
             .4
             .expect("TTL manager must carry its own lifetime")
@@ -22188,7 +22194,7 @@ mod tests {
             "ttl manager is closed"
         );
         assert_eq!(flushes.load(Ordering::SeqCst), 1);
-        transaction.pipelined_cancellation.cancel();
+        if let Some(cancellation) = &transaction.pipelined_cancellation { cancellation.cancel(); }
     }
 
     #[cfg(not(feature = "nextgen"))]
@@ -22254,7 +22260,7 @@ mod tests {
             "ttl manager is closed"
         );
         assert_eq!(flushes.load(Ordering::SeqCst), 1);
-        transaction.pipelined_cancellation.cancel();
+        if let Some(cancellation) = &transaction.pipelined_cancellation { cancellation.cancel(); }
     }
 
     #[tokio::test]

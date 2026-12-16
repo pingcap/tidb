@@ -172,7 +172,13 @@ impl<S: PdClient> TikvTxn<S> {
         chain.link(calls.interceptor());
         snapshot.set_rpc_interceptor_chain(Some(chain));
         Self::apply_snapshot_read_options(&mut snapshot, options);
-        let stats = Arc::new(tikv_client::SnapshotRuntimeStats::default());
+        // The statement's own statistics when it collects them (Go sets
+        // `kv.CollectRuntimeStats` to them); a snapshot of its own otherwise.
+        // This snapshot serves one read, so it needs no others.
+        let reader_stats = options.runtime_stats.as_ref().map(|stats| Arc::clone(&stats.0));
+        let stats = reader_stats
+            .clone()
+            .unwrap_or_else(|| Arc::new(tikv_client::SnapshotRuntimeStats::default()));
         snapshot.set_snapshot_runtime_stats(Some(Arc::clone(&stats)));
         if let Some(name) = resource_group_name {
             snapshot.set_resource_group_name(name);
@@ -193,11 +199,8 @@ impl<S: PdClient> TikvTxn<S> {
                 state.rpc_interceptor = Some(options.rpc_interceptor.clone());
             }
         }
-        if let Some(active) =
-            reader.set_reader_stats(options.runtime_stats.as_ref().map(|stats| Arc::clone(&stats.0)))
-        {
-            reader.kv_snapshot().set_snapshot_runtime_stats(Some(active));
-        }
+        // Already collecting into them: installing them changes nothing.
+        let _ = reader.set_reader_stats(reader_stats);
         reader
     }
 
