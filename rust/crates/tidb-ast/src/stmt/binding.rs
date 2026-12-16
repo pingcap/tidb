@@ -234,10 +234,36 @@ impl crate::Visitable for BindingScope {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Global => {}
+            Self::Session => {}
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for BindingValue {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::String(field_0) => {
+                let _ = field_0;
+            }
+            Self::UserVar(field_0) => {
+                let _ = field_0;
+            }
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -271,6 +297,24 @@ impl crate::Visitable for BindingStatementTarget {
         let _ = hinted;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { origin, hinted } = self;
+        if !crate::Visitable::accept_ref(origin.as_ref(), visitor) {
+            return false;
+        }
+        if let Some(value) = hinted.as_ref() {
+            if !crate::Visitable::accept_ref(value.as_ref(), visitor) {
+                return false;
+            }
+        }
+        let _ = origin;
+        let _ = hinted;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for CreateBindingSource {
@@ -296,6 +340,29 @@ impl crate::Visitable for CreateBindingSource {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Statement { target } => {
+                if !crate::Visitable::accept_ref(target, visitor) {
+                    return false;
+                }
+                let _ = target;
+            }
+            Self::History { plan_digests } => {
+                for value in plan_digests.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = plan_digests;
+            }
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for CreateBindingStmt {
@@ -308,6 +375,22 @@ impl crate::Visitable for CreateBindingStmt {
             return false;
         }
         if !crate::Visitable::accept(source, visitor) {
+            return false;
+        }
+        let _ = scope;
+        let _ = source;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { scope, source } = self;
+        if !crate::Visitable::accept_ref(scope, visitor) {
+            return false;
+        }
+        if !crate::Visitable::accept_ref(source, visitor) {
             return false;
         }
         let _ = scope;
@@ -339,6 +422,29 @@ impl crate::Visitable for DropBindingTarget {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Statement(field_0) => {
+                if !crate::Visitable::accept_ref(field_0, visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::SqlDigests(field_0) => {
+                for value in field_0.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = field_0;
+            }
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for DropBindingStmt {
@@ -357,10 +463,37 @@ impl crate::Visitable for DropBindingStmt {
         let _ = target;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { scope, target } = self;
+        if !crate::Visitable::accept_ref(scope, visitor) {
+            return false;
+        }
+        if !crate::Visitable::accept_ref(target, visitor) {
+            return false;
+        }
+        let _ = scope;
+        let _ = target;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for BindingStatus {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Enabled => {}
+            Self::Disabled => {}
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -390,6 +523,24 @@ impl crate::Visitable for SetBindingTarget {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Statement(field_0) => {
+                if !crate::Visitable::accept_ref(field_0, visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::SqlDigest(field_0) => {
+                let _ = field_0;
+            }
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for SetBindingStmt {
@@ -402,6 +553,22 @@ impl crate::Visitable for SetBindingStmt {
             return false;
         }
         if !crate::Visitable::accept(target, visitor) {
+            return false;
+        }
+        let _ = status;
+        let _ = target;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { status, target } = self;
+        if !crate::Visitable::accept_ref(status, visitor) {
+            return false;
+        }
+        if !crate::Visitable::accept_ref(target, visitor) {
             return false;
         }
         let _ = status;

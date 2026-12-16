@@ -1343,7 +1343,7 @@ fn rewrite_leaf_literal(
                     "character introducer requires a literal",
                 ));
             };
-            let field_type = constant.ret_type.as_mut().ok_or(EvalError::Unsupported(
+            let field_type = constant.ret_type.as_deref_mut().ok_or(EvalError::Unsupported(
                 "character-introduced literal has no type",
             ))?;
             field_type.set_charset_name(lower);
@@ -1655,11 +1655,11 @@ fn rewrite_leaf_compound(
 /// owns a clone, so a shared column definition is not touched).
 fn set_expression_ret_type(expression: &mut Expression, ret_type: FieldType) {
     match expression {
-        Expression::Column(column) => column.ret_type = Some(ret_type),
-        Expression::CorrelatedColumn(column) => column.column.ret_type = Some(ret_type),
-        Expression::Constant(constant) => constant.ret_type = Some(ret_type),
-        Expression::ScalarFunction(function) => function.ret_type = Some(ret_type),
-        Expression::ScalarSubQuery(subquery) => subquery.constant.ret_type = Some(ret_type),
+        Expression::Column(column) => column.ret_type = Some(tidb_datatype::SharedFieldType::new(ret_type)),
+        Expression::CorrelatedColumn(column) => column.column.ret_type = Some(tidb_datatype::SharedFieldType::new(ret_type)),
+        Expression::Constant(constant) => constant.ret_type = Some(tidb_datatype::SharedFieldType::new(ret_type)),
+        Expression::ScalarFunction(function) => function.ret_type = Some(tidb_datatype::SharedFieldType::new(ret_type)),
+        Expression::ScalarSubQuery(subquery) => subquery.constant.ret_type = Some(tidb_datatype::SharedFieldType::new(ret_type)),
     }
 }
 
@@ -2869,7 +2869,7 @@ mod tests {
             panic!("integer multiplication operand was not cast to DECIMAL");
         };
         assert_eq!(cast.func_name.lowercase(), "cast");
-        let target = cast.ret_type.as_ref().unwrap();
+        let target = cast.ret_type.as_deref().unwrap();
         assert_eq!(target.code(), FieldTypeCode::NewDecimal);
         assert_eq!(target.flen(), 10);
         assert_eq!(target.decimal(), 0);
@@ -2929,7 +2929,7 @@ mod tests {
         let Expression::ScalarFunction(f) = &lt else {
             panic!("expected a scalar function");
         };
-        let ret = f.ret_type.as_ref().unwrap();
+        let ret = f.ret_type.as_deref().unwrap();
         assert_eq!(ret.code(), FieldTypeCode::LongLong);
         assert_eq!(ret.flen(), 1);
         assert_ne!(ret.flags() & FieldTypeFlags::IS_BOOLEAN, 0);
@@ -2939,27 +2939,27 @@ mod tests {
         let Expression::ScalarFunction(f) = &and else {
             panic!("expected a scalar function");
         };
-        assert_eq!(f.ret_type.as_ref().unwrap().flen(), 1);
+        assert_eq!(f.ret_type.as_deref().unwrap().flen(), 1);
 
         // 1 & 2: bit ops are unsigned LongLong.
         let band = rewrite_expr(&Expr::Binary(BinaryOp::BitAnd, one(), two())).unwrap();
         let Expression::ScalarFunction(f) = &band else {
             panic!("expected a scalar function");
         };
-        assert!(f.ret_type.as_ref().unwrap().is_unsigned());
+        assert!(f.ret_type.as_deref().unwrap().is_unsigned());
 
         // NOT 1: flen 1; ~1: unsigned.
         let not = rewrite_expr(&Expr::Unary(UnaryOp::Not, one())).unwrap();
         let Expression::ScalarFunction(f) = &not else {
             panic!("expected a scalar function");
         };
-        assert_eq!(f.ret_type.as_ref().unwrap().flen(), 1);
+        assert_eq!(f.ret_type.as_deref().unwrap().flen(), 1);
 
         let neg = rewrite_expr(&Expr::Unary(UnaryOp::BitNeg, one())).unwrap();
         let Expression::ScalarFunction(f) = &neg else {
             panic!("expected a scalar function");
         };
-        assert!(f.ret_type.as_ref().unwrap().is_unsigned());
+        assert!(f.ret_type.as_deref().unwrap().is_unsigned());
     }
 
     #[test]
@@ -3035,7 +3035,7 @@ mod literal_tests {
         };
         (
             &constant.value,
-            constant.ret_type.as_ref().expect("a literal has a type"),
+            constant.ret_type.as_deref().expect("a literal has a type"),
         )
     }
 
@@ -3284,7 +3284,7 @@ mod builtin_type_tests {
 
     fn ret_type(sql_expr: &str) -> FieldType {
         match rewrite(sql_expr) {
-            Expression::ScalarFunction(f) => f.ret_type.expect("a builtin call has a result type"),
+            Expression::ScalarFunction(f) => (f.ret_type.expect("a builtin call has a result type")).into_inner(),
             other => panic!("expected a scalar function for {sql_expr}, got {other:?}"),
         }
     }

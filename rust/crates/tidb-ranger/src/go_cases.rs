@@ -58,8 +58,8 @@ impl ColumnResolver for TestTable {
     fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
         let name = path.last()?;
         match name.to_ascii_lowercase().as_str() {
-            "a" => Some((0, self.a.ret_type.clone().expect("typed"), 1)),
-            "b" => Some((1, self.b.ret_type.clone().expect("typed"), 2)),
+            "a" => Some((0, (self.a.ret_type.clone().expect("typed")).into_inner(), 1)),
+            "b" => Some((1, (self.b.ret_type.clone().expect("typed")).into_inner(), 2)),
             _ => None,
         }
     }
@@ -177,7 +177,7 @@ fn retained_conditions_rebuild_current_ranges_without_rewriting() {
         let evaluate =
             |expression: &Expression| expression.eval(&ctx, tidb_chunk::row::Row::empty());
         let conditions = std::slice::from_ref(&predicate);
-        let tp = cols[0].ret_type.as_ref().unwrap();
+        let tp = cols[0].ret_type.as_deref().unwrap();
         let table = super::ranger::build_table_range_in(conditions, tp, 0, &evaluate).unwrap();
         assert_eq!(
             ranges_to_go_string(&table.ranges),
@@ -263,7 +263,7 @@ fn build_ranges_for(expr_text: &str) -> Result<String, String> {
         .map(|cond| push_down_not(cond, &builder))
         .collect();
     let (access, _filters) = detach_conds_for_column(&conds, &table.a, true);
-    let result = build_table_range(&access, table.a.ret_type.as_ref().expect("typed"), 0)
+    let result = build_table_range(&access, table.a.ret_type.as_deref().expect("typed"), 0)
         .map_err(|error| format!("build: {error:?}"))?;
     Ok(ranges_to_go_string(&result.ranges))
 }
@@ -382,7 +382,7 @@ impl ColumnResolver for ColumnRangeTable {
         let column = self.by_name(&name.to_ascii_lowercase())?;
         Some((
             (column.unique_id - 1) as usize,
-            column.ret_type.clone().expect("typed"),
+            (column.ret_type.clone().expect("typed")).into_inner(),
             column.unique_id,
         ))
     }
@@ -426,7 +426,7 @@ fn build_column_ranges_for(expr_text: &str, col_pos: usize, length: i64) -> Resu
     let access = super::detacher::extract_access_conditions_for_column(&conds, col, true);
     let result = super::ranger::build_column_range(
         &access,
-        col.ret_type.as_ref().expect("typed"),
+        col.ret_type.as_deref().expect("typed"),
         length,
         0,
     )
@@ -581,7 +581,7 @@ impl ColumnResolver for UnsignedTable {
         let column = &self.columns[offset];
         Some((
             offset,
-            column.ret_type.clone().expect("typed"),
+            (column.ret_type.clone().expect("typed")).into_inner(),
             column.unique_id,
         ))
     }
@@ -627,7 +627,7 @@ fn planner_rewriter_stage(expr: &Expression) -> Expression {
                 let string_column_numeric_members = matches!(
                     rewritten.args.first(),
                     Some(Expression::Column(column))
-                        if column.ret_type.as_ref().is_some_and(|ft| {
+                        if column.ret_type.as_deref().is_some_and(|ft| {
                             ft.eval_type() == tidb_datatype::EvalType::String
                         })
                 ) && rewritten.args[1..].iter().any(|member| {
@@ -657,7 +657,7 @@ fn planner_rewriter_stage(expr: &Expression) -> Expression {
                 if let Some(Expression::Column(column)) = rewritten.args.first() {
                     let eval_type = column
                         .ret_type
-                        .as_ref()
+                        .as_deref()
                         .map(tidb_datatype::FieldType::eval_type);
                     let mut seen = Vec::new();
                     let mut members = vec![rewritten.args[0].clone()];
@@ -683,7 +683,7 @@ fn planner_rewriter_stage(expr: &Expression) -> Expression {
                 refine_integer_string_comparison(&mut rewritten.args);
                 let real_column = rewritten.args.iter().any(|arg| {
                     matches!(arg, Expression::Column(col)
-                    if col.ret_type.as_ref().is_some_and(|ft| {
+                    if col.ret_type.as_deref().is_some_and(|ft| {
                         ft.eval_type() == tidb_datatype::EvalType::Real
                     }))
                 });
@@ -723,7 +723,7 @@ fn refine_integer_string_comparison(args: &mut [Expression]) {
         let Expression::Column(column) = &cast.args[0] else {
             continue;
         };
-        let Some(field_type) = column.ret_type.as_ref() else {
+        let Some(field_type) = column.ret_type.as_deref() else {
             continue;
         };
         if field_type.eval_type() != tidb_datatype::EvalType::Int {
@@ -753,7 +753,7 @@ fn refine_integer_string_comparison(args: &mut [Expression]) {
         let column = column.clone();
         let mut constant = constant.clone();
         constant.value = refined;
-        constant.ret_type = Some(field_type.clone());
+        constant.ret_type = Some(tidb_datatype::SharedFieldType::new(field_type.clone()));
         args[column_index] = Expression::Column(column);
         args[constant_index] = Expression::Constant(constant);
         return;
@@ -886,7 +886,7 @@ impl ColumnResolver for YearTable {
     fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
         let name = path.last()?;
         if name.eq_ignore_ascii_case("a") {
-            return Some((0, self.a.ret_type.clone().expect("typed"), 1));
+            return Some((0, (self.a.ret_type.clone().expect("typed")).into_inner(), 1));
         }
         None
     }
@@ -996,10 +996,10 @@ impl ColumnResolver for PrefixScanTable {
     fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
         let name = path.last()?;
         if name.eq_ignore_ascii_case("a") {
-            return Some((0, self.a.ret_type.clone().expect("typed"), 1));
+            return Some((0, (self.a.ret_type.clone().expect("typed")).into_inner(), 1));
         }
         if name.eq_ignore_ascii_case("b") {
-            return Some((1, self.b.ret_type.clone().expect("typed"), 2));
+            return Some((1, (self.b.ret_type.clone().expect("typed")).into_inner(), 2));
         }
         None
     }
@@ -1251,7 +1251,7 @@ impl ColumnResolver for IndexRangeTable {
         let column = &self.columns[offset];
         Some((
             offset,
-            column.ret_type.clone().expect("typed"),
+            (column.ret_type.clone().expect("typed")).into_inner(),
             column.unique_id,
         ))
     }
@@ -1697,7 +1697,7 @@ impl ColumnResolver for Issue40997Table {
         let column = &self.columns[offset];
         Some((
             offset,
-            column.ret_type.clone().expect("typed"),
+            (column.ret_type.clone().expect("typed")).into_inner(),
             column.unique_id,
         ))
     }
@@ -1799,7 +1799,7 @@ impl ColumnResolver for MinAccessTable {
         let column = &self.columns[offset];
         Some((
             offset,
-            column.ret_type.clone().expect("typed"),
+            (column.ret_type.clone().expect("typed")).into_inner(),
             column.unique_id,
         ))
     }
@@ -2517,7 +2517,7 @@ impl ColumnResolver for PrefixNullTable {
         let column = &self.columns[offset];
         Some((
             offset,
-            column.ret_type.clone().expect("typed"),
+            (column.ret_type.clone().expect("typed")).into_inner(),
             column.unique_id,
         ))
     }
@@ -2775,7 +2775,7 @@ fn taobench_edge_dnf_index_ranges_match_go() {
             let columns = Self::columns();
             Some((
                 offset,
-                columns[offset].ret_type.clone().expect("typed"),
+                (columns[offset].ret_type.clone().expect("typed")).into_inner(),
                 columns[offset].unique_id,
             ))
         }

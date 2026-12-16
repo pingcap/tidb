@@ -427,7 +427,7 @@ pub fn conds_to_table_dual(
     let make_dual = || {
         let mut base = BaseLogicalPlan::new(ctx.allocator, "TableDual", query_block_offset);
         base.base.set_schema(schema.cloned());
-        Some(LogicalPlan::TableDual(LogicalTableDual::new(base, 0)))
+        Some(LogicalPlan::TableDual(Box::new(LogicalTableDual::new(base, 0))))
     };
     if conds.iter().any(is_const_null) {
         return if over_optimized { None } else { make_dual() };
@@ -477,7 +477,7 @@ pub fn add_selection(
         return dual;
     }
     let base = BaseLogicalPlan::new(ctx.allocator, "Selection", query_block_offset);
-    let mut selection = LogicalPlan::Selection(LogicalSelection::new(base, conditions));
+    let mut selection = LogicalPlan::Selection(Box::new(LogicalSelection::new(base, conditions)));
     selection.set_children(vec![child]);
     selection
 }

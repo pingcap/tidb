@@ -653,8 +653,8 @@ fn column_pair_key(
         _ => return None,
     };
     let class = KeyClass::of(
-        left_col.ret_type.as_ref()?,
-        right_col.ret_type.as_ref()?,
+        left_col.ret_type.as_deref()?,
+        right_col.ret_type.as_deref()?,
         f.derived_collation(),
     )?;
     Some(EquiKey {

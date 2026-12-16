@@ -96,7 +96,7 @@ pub(crate) fn unwrap_array_column(mut column: Column) -> Column {
     {
         element.set_charset_name("binary");
         element.set_collation_name("binary");
-        column.ret_type = Some(element);
+        column.ret_type = Some(tidb_datatype::SharedFieldType::new(element));
     }
     column
 }
@@ -300,7 +300,7 @@ fn is_prefix_idx_col(declared_lengths: Option<&[i64]>, i: usize, col: &Column) -
         return false;
     };
     length != i64::from(tidb_datatype::UNSPECIFIED_LENGTH)
-        && length != col.ret_type.as_ref().map_or(i64::from(tidb_datatype::UNSPECIFIED_LENGTH), |tp| i64::from(tp.flen()))
+        && length != col.ret_type.as_deref().map_or(i64::from(tidb_datatype::UNSPECIFIED_LENGTH), |tp| i64::from(tp.flen()))
 }
 
 /// Go `collectFilters4MVIndex`: for `idx(x, cast(a as array), z)`, the

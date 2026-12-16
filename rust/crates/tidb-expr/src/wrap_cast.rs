@@ -122,11 +122,11 @@ pub(crate) fn type_in(ctx: &dyn BuildContext, expr: &Expression) -> FieldType {
 /// mutates `expr.GetType(ctx).AddFlag(...)`.
 pub(crate) fn ret_type_mut(expr: &mut Expression) -> Option<&mut FieldType> {
     match expr {
-        Expression::Column(c) => c.ret_type.as_mut(),
-        Expression::Constant(c) => c.ret_type.as_mut(),
-        Expression::CorrelatedColumn(c) => c.column.ret_type.as_mut(),
-        Expression::ScalarFunction(f) => f.ret_type.as_mut(),
-        Expression::ScalarSubQuery(s) => s.constant.ret_type.as_mut(),
+        Expression::Column(c) => c.ret_type.as_deref_mut(),
+        Expression::Constant(c) => c.ret_type.as_deref_mut(),
+        Expression::CorrelatedColumn(c) => c.column.ret_type.as_deref_mut(),
+        Expression::ScalarFunction(f) => f.ret_type.as_deref_mut(),
+        Expression::ScalarSubQuery(s) => s.constant.ret_type.as_deref_mut(),
     }
 }
 

@@ -716,7 +716,7 @@ fn test_rollup_makes_the_grouping_columns_nullable() {
         .expect("the grouping column is in the Expand's schema");
     let flags = grouping_column
         .ret_type
-        .as_ref()
+        .as_deref()
         .expect("the column is typed")
         .flags();
     assert_eq!(
@@ -1854,7 +1854,7 @@ fn test_get_insert_col_expr_deep_copies_value_expr_field_type() {
     let Expression::Constant(constant) = expressions.lists[0][0].as_mut().unwrap() else {
         panic!("literal expression");
     };
-    *constant.ret_type.as_mut().unwrap() = FieldType::new(FieldTypeCode::String);
+    *constant.ret_type.as_deref_mut().unwrap() = FieldType::new(FieldTypeCode::String);
     let Expr::Value(value) = &insert.rows[0][0] else {
         panic!("original ValueExpr");
     };

@@ -790,8 +790,9 @@ pub fn record_goroutine_profile_for_benchmark(record_dir: &Path) -> io::Result<(
 
 /// Go `getPlanString`.
 fn get_plan_string(info: &ProcessInfo) -> String {
+    let brief_binary_plan = info.brief_binary_plan.get();
     let rows = decode_binary_plan_for_connection(
-        info.brief_binary_plan.as_bytes(),
+        brief_binary_plan.as_bytes(),
         EXPLAIN_FORMAT_ROW,
         true,
     )

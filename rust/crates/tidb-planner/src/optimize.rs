@@ -747,12 +747,13 @@ pub fn build_logical_plan(
 ) -> Result<(LogicalPlan, Option<LogicalPlan>, u64, Vec<VisitInfo>, Vec<(String, tidb_model::TableMode)>), PlanError> {
     let ctx = parts.ctx;
     parts.build(Some(query), building_view, |builder| {
-        let node = tidb_resolve::NodeW::new(query.clone());
+        // The statement's AST, borrowed: Go's builder reads the node in place.
+        let node = tidb_resolve::NodeW::new(query);
         // Go `PlanBuilder.Build`: SQL_CALC_FOUND_ROWS in views created before
         // native support was ignored; keep ignoring it there, otherwise a
         // view's count can replace the outer query's total.
         builder.found_rows_stmt_ctx = Some(ctx.clone());
-        let plan = match &node.node {
+        let plan = match node.node {
             tidb_ast::QueryStmt::Select(select)
                 if builder.should_calc_found_rows(select) && builder.building_view_stack.is_empty() =>
             {
@@ -1046,8 +1047,10 @@ pub fn optimize_query_stmt(
     // Go `optimize` -> `buildLogicalPlan` -> `PlanBuilder.Build`, past
     // `TryFastPlan`: the statement's one build, whose visit infos
     // `CheckPrivilege` reads before the optimizer runs.
-    let (_, physical) = optimize_query(parts, query, BuildVisits::Check, QueryBuild::Statement)
+    let (logical, physical) = optimize_query(parts, query, BuildVisits::Check, QueryBuild::Statement)
         .map_err(planner_error_to_driver)?;
+    // Go's collector frees the logical plan after the response is written.
+    tidb_goruntime::deferred_drop::defer_drop(logical);
     // Go `buildSelectInto` optimizes the target query (whose own
     // `CheckPrivilege` ran above) and only then appends FILE, which the
     // statement's `CheckPrivilege` checks.

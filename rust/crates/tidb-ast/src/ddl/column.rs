@@ -514,6 +514,31 @@ impl crate::Visitable for ColumnDef {
         let _ = options;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            qualifier,
+            name,
+            ty,
+            options,
+        } = self;
+        if !crate::Visitable::accept_ref(ty, visitor) {
+            return false;
+        }
+        for value in options.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        let _ = qualifier;
+        let _ = name;
+        let _ = ty;
+        let _ = options;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for ColumnOption {
@@ -596,10 +621,102 @@ impl crate::Visitable for ColumnOption {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::InlineKey(field_0) => {
+                if !crate::Visitable::accept_ref(field_0, visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::NotNull => {}
+            Self::Null => {}
+            Self::AutoIncrement => {}
+            Self::Default(field_0) => {
+                if !crate::Visitable::accept_ref(field_0, visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::Generated {
+                expression, stored, ..
+            } => {
+                if !crate::Visitable::accept_ref(expression, visitor) {
+                    return false;
+                }
+                let _ = expression;
+                let _ = stored;
+            }
+            Self::OnUpdate(field_0) => {
+                if !crate::Visitable::accept_ref(field_0, visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::Comment(field_0) => {
+                let _ = field_0;
+            }
+            Self::Collate(field_0) => {
+                let _ = field_0;
+            }
+            Self::Check(field_0) => {
+                if !crate::Visitable::accept_ref(field_0, visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::Reference(field_0) => {
+                if !crate::Visitable::accept_ref(field_0, visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::ColumnFormat(field_0) => {
+                if !crate::Visitable::accept_ref(field_0, visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::Storage(field_0) => {
+                if !crate::Visitable::accept_ref(field_0, visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::AutoRandom(field_0) => {
+                if !crate::Visitable::accept_ref(field_0, visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::SecondaryEngineAttribute(field_0) => {
+                let _ = field_0;
+            }
+            Self::MariaDbRowStart => {}
+            Self::MariaDbRowEnd => {}
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for ColumnFormat {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Default => {}
+            Self::Fixed => {}
+            Self::Dynamic => {}
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -624,10 +741,35 @@ impl crate::Visitable for ColumnStorage {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Default => {}
+            Self::Disk => {}
+            Self::Memory => {}
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for AutoRandomOption {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            shard_bits,
+            range_bits,
+        } = self;
+        let _ = shard_bits;
+        let _ = range_bits;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -659,6 +801,24 @@ impl crate::Visitable for InlineKeyKind {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Primary { storage } => {
+                if let Some(value) = storage.as_ref() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = storage;
+            }
+            Self::Unique => {}
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for InlineKeyOption {
@@ -668,6 +828,19 @@ impl crate::Visitable for InlineKeyOption {
         }
         let Self { kind, global } = self;
         if !crate::Visitable::accept(kind, visitor) {
+            return false;
+        }
+        let _ = kind;
+        let _ = global;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { kind, global } = self;
+        if !crate::Visitable::accept_ref(kind, visitor) {
             return false;
         }
         let _ = kind;

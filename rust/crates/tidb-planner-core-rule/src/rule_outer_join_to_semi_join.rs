@@ -98,7 +98,7 @@ fn rewrite_selection(
         LogicalPlan::Join(join) => {
             match convert(
                 ctx,
-                join.clone(),
+                *(join.clone()),
                 &selection.conditions,
                 parent_schema.as_ref(),
                 parent_names,
@@ -136,7 +136,7 @@ fn rewrite_selection(
             if let LogicalPlan::Join(join) = projection_child {
                 match convert(
                     ctx,
-                    join.clone(),
+                    *(join.clone()),
                     &selection.conditions,
                     parent_schema.as_ref(),
                     parent_names,
@@ -293,7 +293,7 @@ fn convert(
                 .builder
                 .new_function(
                     condition.func_name.lowercase(),
-                    condition.ret_type.clone(),
+                    condition.ret_type.clone().map(tidb_datatype::SharedFieldType::into_inner),
                     vec![args[1].clone(), args[0].clone()],
                 )
                 .map_err(|error| PlanError::internal(error.to_string()))?;
@@ -317,7 +317,7 @@ fn convert(
     // Go's base `OutputNames()` propagates from `children[0]`.
     let outer_names = join.base.children()[0].output_names().to_vec();
     join.base.base.set_output_names(outer_names);
-    let join = LogicalPlan::Join(join);
+    let join = LogicalPlan::Join(Box::new(join));
 
     let Some(parent_schema) = parent_schema else {
         return Ok(Some(join));
@@ -351,7 +351,7 @@ fn convert(
     );
     base.base.set_schema(Some(parent_schema.clone()));
     base.base.set_output_names(parent_names);
-    let mut projection = LogicalPlan::Projection(LogicalProjection::new(base, expressions));
+    let mut projection = LogicalPlan::Projection(Box::new(LogicalProjection::new(base, expressions)));
     projection.set_children(vec![join]);
     Ok(Some(projection))
 }

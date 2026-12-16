@@ -73,8 +73,8 @@ impl PlanCacheStmtInfo {
     pub fn of(stmt: &tidb_ast::Stmt) -> Self {
         struct Processor(PlanCacheStmtInfo);
 
-        impl tidb_ast::Visitor for Processor {
-            fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
+        impl tidb_ast::VisitorRef for Processor {
+            fn enter(&mut self, node: &dyn std::any::Any) -> bool {
                 if node.is::<tidb_ast::Limit>() {
                     self.0.has_limit = true;
                 } else if let Some(expr) = node.downcast_ref::<tidb_ast::Expr>() {
@@ -91,14 +91,14 @@ impl PlanCacheStmtInfo {
                 false
             }
 
-            fn leave(&mut self, _node: &mut dyn std::any::Any) -> bool {
+            fn leave(&mut self, _node: &dyn std::any::Any) -> bool {
                 true
             }
         }
 
-        let mut statement = stmt.clone();
+        
         let mut processor = Processor(Self::default());
-        tidb_ast::Visitable::accept(&mut statement, &mut processor);
+        tidb_ast::Visitable::accept_ref(stmt, &mut processor);
         processor.0
     }
 }
@@ -976,9 +976,9 @@ pub fn statement_contains_sequence_functions(stmt: &tidb_ast::Stmt) -> bool {
         found: bool,
     }
 
-    impl tidb_ast::Visitor for SequenceFunctionMarker {
-        fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
-            let Some(expr) = node.downcast_mut::<tidb_ast::Expr>() else {
+    impl tidb_ast::VisitorRef for SequenceFunctionMarker {
+        fn enter(&mut self, node: &dyn std::any::Any) -> bool {
+            let Some(expr) = node.downcast_ref::<tidb_ast::Expr>() else {
                 return self.found;
             };
             let (tidb_ast::Expr::Func { name, .. } | tidb_ast::Expr::GenericFuncCall { name, .. }) =
@@ -993,14 +993,14 @@ pub fn statement_contains_sequence_functions(stmt: &tidb_ast::Stmt) -> bool {
             self.found
         }
 
-        fn leave(&mut self, _node: &mut dyn std::any::Any) -> bool {
+        fn leave(&mut self, _node: &dyn std::any::Any) -> bool {
             true
         }
     }
 
     let mut marker = SequenceFunctionMarker { found: false };
-    let mut statement = stmt.clone();
-    tidb_ast::Visitable::accept(&mut statement, &mut marker);
+    
+    tidb_ast::Visitable::accept_ref(stmt, &mut marker);
     marker.found
 }
 
@@ -1011,8 +1011,8 @@ pub fn prepared_limit_parameter_orders(stmt: &tidb_ast::Stmt) -> Vec<usize> {
         orders: Vec<usize>,
     }
 
-    impl tidb_ast::Visitor for LimitMarkerCollector {
-        fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
+    impl tidb_ast::VisitorRef for LimitMarkerCollector {
+        fn enter(&mut self, node: &dyn std::any::Any) -> bool {
             let Some(limit) = node.downcast_ref::<tidb_ast::Limit>() else {
                 return false;
             };
@@ -1024,14 +1024,14 @@ pub fn prepared_limit_parameter_orders(stmt: &tidb_ast::Stmt) -> Vec<usize> {
             false
         }
 
-        fn leave(&mut self, _node: &mut dyn std::any::Any) -> bool {
+        fn leave(&mut self, _node: &dyn std::any::Any) -> bool {
             true
         }
     }
 
-    let mut statement = stmt.clone();
+    
     let mut collector = LimitMarkerCollector { orders: Vec::new() };
-    tidb_ast::Visitable::accept(&mut statement, &mut collector);
+    tidb_ast::Visitable::accept_ref(stmt, &mut collector);
     collector.orders.sort_unstable();
     collector.orders.dedup();
     collector.orders

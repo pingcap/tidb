@@ -27,11 +27,11 @@ use tidb_format_textrow::TYPE_NEW_DECIMAL;
 
 fn column() -> ColumnInfo {
     ColumnInfo {
-        schema: "test".to_owned(),
-        table: "t".to_owned(),
-        org_table: "t".to_owned(),
-        name: "a".to_owned(),
-        org_name: "a".to_owned(),
+        schema: "test".into(),
+        table: "t".into(),
+        org_table: "t".into(),
+        name: "a".into(),
+        org_name: "a".into(),
         column_length: 32,
         charset: 46,
         flag: 0,

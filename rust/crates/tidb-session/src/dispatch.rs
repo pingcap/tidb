@@ -89,22 +89,21 @@ pub(crate) fn query_has_lock(stmt: &Stmt) -> bool {
     struct LockFinder {
         found: bool,
     }
-    impl tidb_ast::Visitor for LockFinder {
-        fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
+    impl tidb_ast::VisitorRef for LockFinder {
+        fn enter(&mut self, node: &dyn std::any::Any) -> bool {
             if node.is::<tidb_ast::SelectLock>() {
                 self.found = true;
             }
             self.found
         }
 
-        fn leave(&mut self, _node: &mut dyn std::any::Any) -> bool {
+        fn leave(&mut self, _node: &dyn std::any::Any) -> bool {
             true
         }
     }
 
-    let mut statement = stmt.clone();
     let mut finder = LockFinder { found: false };
-    tidb_ast::Visitable::accept(&mut statement, &mut finder);
+    tidb_ast::Visitable::accept_ref(stmt, &mut finder);
     finder.found
 }
 

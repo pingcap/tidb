@@ -255,7 +255,7 @@ fn make_children(
             resolve_storage_hints_for_partition(ctx, &mut child, partition_name);
             used_partition_names.insert(tidb_mysql::to_lowercase(partition_name));
         }
-        children.push(LogicalPlan::DataSource(child));
+        children.push(LogicalPlan::DataSource(Box::new(child)));
     }
     warn_for_unknown_index_partitions(ctx, &source, &used_partition_names);
     warn_for_unknown_index_merge_partitions(ctx, &source, &used_partition_names);
@@ -271,7 +271,7 @@ fn make_children(
                 0,
             );
             dual.base.base.set_schema(schema);
-            LogicalPlan::TableDual(dual)
+            LogicalPlan::TableDual(Box::new(dual))
         }
         1 => children.pop().expect("one partition child"),
         _ => {
@@ -282,18 +282,19 @@ fn make_children(
             ));
             union.union_all.base.base.set_schema(schema);
             union.union_all.base.set_children(children);
-            LogicalPlan::PartitionUnionAll(union)
+            LogicalPlan::PartitionUnionAll(Box::new(union))
         }
     })
 }
 
 fn prune_data_source(
     ctx: &RuleContext<'_>,
-    mut source: DataSource,
+    source: Box<DataSource>,
 ) -> Result<LogicalPlan, PlanError> {
     if source.partition_definition_ids().is_empty() {
         return Ok(LogicalPlan::DataSource(source));
     }
+    let mut source = *source;
     source.possible_access_paths = None;
     source.pushed_down_conds =
         apply_predicate_simplification(ctx, source.pushed_down_conds, false, None);
@@ -349,7 +350,7 @@ fn rewrite(ctx: &RuleContext<'_>, mut plan: LogicalPlan) -> Result<LogicalPlan, 
                     );
                     branch.conditions.clone_from(&union_scan.conditions);
                     branch.base.set_children(vec![child]);
-                    LogicalPlan::UnionScan(branch)
+                    LogicalPlan::UnionScan(Box::new(branch))
                 })
                 .collect();
             partition_union.union_all.base.set_children(children);

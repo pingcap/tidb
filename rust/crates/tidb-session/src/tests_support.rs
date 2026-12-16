@@ -242,7 +242,7 @@ pub(crate) fn query_rows(session: &mut Session, sql: &str) -> (Vec<String>, Vec<
         .fields()
         .unwrap()
         .into_iter()
-        .map(|field| field.name)
+        .map(|field| field.name.to_string())
         .collect();
     let mut rows = Vec::new();
     loop {
@@ -287,7 +287,7 @@ pub(crate) fn execute_binary(
                 .unwrap()
                 .into_iter()
                 .zip(source.field_types().to_vec())
-                .map(|(field, field_type)| (field.name, field_type))
+                .map(|(field, field_type)| (field.name.to_string(), field_type))
                 .collect();
             let mut rows = Vec::new();
             loop {

@@ -1255,6 +1255,18 @@ impl crate::Visitable for SysVarScope {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Global => {}
+            Self::Session => {}
+            Self::Instance => {}
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for Expr {
@@ -1745,6 +1757,494 @@ impl crate::Visitable for Expr {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Column(field_0) => {
+                let _ = field_0;
+            }
+            Self::ParamMarker {
+                offset,
+                order,
+                in_execute,
+                value,
+                projection_offset,
+            } => {
+                let _ = (offset, order, in_execute, value, projection_offset);
+            }
+            Self::Int(field_0) => {
+                let _ = field_0;
+            }
+            Self::Value(field_0) => {
+                let _ = field_0;
+            }
+            Self::Decimal(field_0) => {
+                let _ = field_0;
+            }
+            Self::Float(field_0) => {
+                let _ = field_0;
+            }
+            Self::Hex(field_0) => {
+                let _ = field_0;
+            }
+            Self::Bit(field_0) => {
+                let _ = field_0;
+            }
+            Self::String(field_0) => {
+                let _ = field_0;
+            }
+            Self::RawString(field_0) => {
+                let _ = field_0;
+            }
+            Self::CharsetString { charset, value } => {
+                let _ = charset;
+                let _ = value;
+            }
+            Self::CharsetBinary { charset, value } => {
+                let _ = charset;
+                if !value.accept_ref(visitor) {
+                    return false;
+                }
+            }
+            Self::Null => {}
+            Self::Bool(field_0) => {
+                let _ = field_0;
+            }
+            Self::Default(field_0) => {
+                let _ = field_0;
+            }
+            Self::UserVar(field_0) => {
+                let _ = field_0;
+            }
+            Self::SysVar { scope, name } => {
+                if let Some(value) = scope.as_ref() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = scope;
+                let _ = name;
+            }
+            Self::Assign { name, value } => {
+                if !crate::Visitable::accept_ref(value.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = name;
+                let _ = value;
+            }
+            Self::Unary(field_0, field_1) => {
+                if !crate::Visitable::accept_ref(field_0, visitor) {
+                    return false;
+                }
+                if !crate::Visitable::accept_ref(field_1.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+                let _ = field_1;
+            }
+            Self::Binary(field_0, field_1, field_2) => {
+                if !crate::Visitable::accept_ref(field_0, visitor) {
+                    return false;
+                }
+                if !crate::Visitable::accept_ref(field_1.as_ref(), visitor) {
+                    return false;
+                }
+                if !crate::Visitable::accept_ref(field_2.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+                let _ = field_1;
+                let _ = field_2;
+            }
+            Self::Paren(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::Row(field_0) => {
+                for value in field_0.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = field_0;
+            }
+            Self::Func { name, args, .. } => {
+                for value in args.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = name;
+                let _ = args;
+            }
+            Self::GenericFuncCall {
+                schema, name, args, ..
+            } => {
+                for value in args.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = schema;
+                let _ = name;
+                let _ = args;
+            }
+            Self::Aggregate {
+                name,
+                written: _,
+                distinct,
+                args,
+            } => {
+                for value in args.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = name;
+                let _ = distinct;
+                let _ = args;
+            }
+            Self::GroupConcat {
+                written: _,
+                distinct,
+                args,
+                order_by,
+                separator,
+            } => {
+                for value in args.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                for value in order_by.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = distinct;
+                let _ = args;
+                let _ = order_by;
+                let _ = separator;
+            }
+            Self::Window {
+                name,
+                args,
+                distinct,
+                ignore_nulls,
+                from_last,
+                over,
+            } => {
+                for value in args.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                if !crate::Visitable::accept_ref(over, visitor) {
+                    return false;
+                }
+                let _ = name;
+                let _ = args;
+                let _ = distinct;
+                let _ = ignore_nulls;
+                let _ = from_last;
+                let _ = over;
+            }
+            Self::Interval { value, unit } => {
+                if !crate::Visitable::accept_ref(value.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = value;
+                let _ = unit;
+            }
+            Self::Extract { unit, value } => {
+                if !crate::Visitable::accept_ref(value.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = unit;
+                let _ = value;
+            }
+            Self::Position { substr, str } => {
+                if !crate::Visitable::accept_ref(substr.as_ref(), visitor) {
+                    return false;
+                }
+                if !crate::Visitable::accept_ref(str.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = substr;
+                let _ = str;
+            }
+            Self::WeightString { expr, as_type } => {
+                if !crate::Visitable::accept_ref(expr.as_ref(), visitor) {
+                    return false;
+                }
+                if let Some(value) = as_type.as_ref() {
+                    if !crate::Visitable::accept_ref(&value.0, visitor) {
+                        return false;
+                    }
+                }
+                let _ = expr;
+                let _ = as_type;
+            }
+            Self::Trim {
+                expr,
+                remstr,
+                direction,
+            } => {
+                if !crate::Visitable::accept_ref(expr.as_ref(), visitor) {
+                    return false;
+                }
+                if let Some(value) = remstr.as_ref() {
+                    if !crate::Visitable::accept_ref(value.as_ref(), visitor) {
+                        return false;
+                    }
+                }
+                if let Some(value) = direction.as_ref() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = expr;
+                let _ = remstr;
+                let _ = direction;
+            }
+            Self::TimestampAdd {
+                unit,
+                interval,
+                expr,
+            } => {
+                if !crate::Visitable::accept_ref(interval.as_ref(), visitor) {
+                    return false;
+                }
+                if !crate::Visitable::accept_ref(expr.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = unit;
+                let _ = interval;
+                let _ = expr;
+            }
+            Self::TimestampDiff { unit, expr1, expr2 } => {
+                if !crate::Visitable::accept_ref(expr1.as_ref(), visitor) {
+                    return false;
+                }
+                if !crate::Visitable::accept_ref(expr2.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = unit;
+                let _ = expr1;
+                let _ = expr2;
+            }
+            Self::GetFormat { selector, expr } => {
+                if !crate::Visitable::accept_ref(selector, visitor) {
+                    return false;
+                }
+                if !crate::Visitable::accept_ref(expr.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = selector;
+                let _ = expr;
+            }
+            Self::In { expr, list, not } => {
+                if !crate::Visitable::accept_ref(expr.as_ref(), visitor) {
+                    return false;
+                }
+                for value in list.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = expr;
+                let _ = list;
+                let _ = not;
+            }
+            Self::Between {
+                expr,
+                low,
+                high,
+                not,
+            } => {
+                if !crate::Visitable::accept_ref(expr.as_ref(), visitor) {
+                    return false;
+                }
+                if !crate::Visitable::accept_ref(low.as_ref(), visitor) {
+                    return false;
+                }
+                if !crate::Visitable::accept_ref(high.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = expr;
+                let _ = low;
+                let _ = high;
+                let _ = not;
+            }
+            Self::Like {
+                expr,
+                pattern,
+                not,
+                ilike,
+                escape,
+            } => {
+                if !crate::Visitable::accept_ref(expr.as_ref(), visitor) {
+                    return false;
+                }
+                if !crate::Visitable::accept_ref(pattern.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = expr;
+                let _ = pattern;
+                let _ = not;
+                let _ = ilike;
+                let _ = escape;
+            }
+            Self::Regexp { expr, pattern, not } => {
+                if !crate::Visitable::accept_ref(expr.as_ref(), visitor) {
+                    return false;
+                }
+                if !crate::Visitable::accept_ref(pattern.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = expr;
+                let _ = pattern;
+                let _ = not;
+            }
+            Self::Is { expr, target, not } => {
+                if !crate::Visitable::accept_ref(expr.as_ref(), visitor) {
+                    return false;
+                }
+                if !crate::Visitable::accept_ref(target, visitor) {
+                    return false;
+                }
+                let _ = expr;
+                let _ = target;
+                let _ = not;
+            }
+            Self::Subquery(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::Exists { subquery, not } => {
+                if !crate::Visitable::accept_ref(subquery.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = subquery;
+                let _ = not;
+            }
+            Self::InSubquery {
+                expr,
+                subquery,
+                not,
+            } => {
+                if !crate::Visitable::accept_ref(expr.as_ref(), visitor) {
+                    return false;
+                }
+                if !crate::Visitable::accept_ref(subquery.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = expr;
+                let _ = subquery;
+                let _ = not;
+            }
+            Self::CompareSubquery {
+                op,
+                left,
+                all,
+                subquery,
+            } => {
+                if !crate::Visitable::accept_ref(op, visitor) {
+                    return false;
+                }
+                if !crate::Visitable::accept_ref(left.as_ref(), visitor) {
+                    return false;
+                }
+                if !crate::Visitable::accept_ref(subquery.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = op;
+                let _ = left;
+                let _ = all;
+                let _ = subquery;
+            }
+            Self::Case {
+                value,
+                when_clauses,
+                else_clause,
+            } => {
+                if let Some(value) = value.as_ref() {
+                    if !crate::Visitable::accept_ref(value.as_ref(), visitor) {
+                        return false;
+                    }
+                }
+                for value in when_clauses.iter() {
+                    if !crate::Visitable::accept_ref(&value.0, visitor) {
+                        return false;
+                    }
+                    if !crate::Visitable::accept_ref(&value.1, visitor) {
+                        return false;
+                    }
+                }
+                if let Some(value) = else_clause.as_ref() {
+                    if !crate::Visitable::accept_ref(value.as_ref(), visitor) {
+                        return false;
+                    }
+                }
+                let _ = value;
+                let _ = when_clauses;
+                let _ = else_clause;
+            }
+            Self::Cast(field_0) => {
+                if !crate::Visitable::accept_ref(field_0, visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::ConvertUsing { expr, charset } => {
+                if !crate::Visitable::accept_ref(expr.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = expr;
+                let _ = charset;
+            }
+            Self::Collate { expr, collation } => {
+                if !crate::Visitable::accept_ref(expr.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = expr;
+                let _ = collation;
+            }
+            Self::MatchAgainst {
+                columns,
+                against,
+                modifier,
+            } => {
+                if !crate::Visitable::accept_ref(against.as_ref(), visitor) {
+                    return false;
+                }
+                if !crate::Visitable::accept_ref(modifier, visitor) {
+                    return false;
+                }
+                let _ = columns;
+                let _ = against;
+                let _ = modifier;
+            }
+            Self::MemberOf { expr, array } => {
+                if !crate::Visitable::accept_ref(expr.as_ref(), visitor) {
+                    return false;
+                }
+                if !crate::Visitable::accept_ref(array.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = expr;
+                let _ = array;
+            }
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for MatchModifier {
@@ -1759,10 +2259,34 @@ impl crate::Visitable for MatchModifier {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::None => {}
+            Self::BooleanMode => {}
+            Self::QueryExpansion => {}
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for GetFormatSelector {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Date => {}
+            Self::Time => {}
+            Self::Datetime => {}
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }

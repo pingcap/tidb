@@ -261,8 +261,8 @@ pub fn show_next_row_id_exec<S: BuildSession>(
                 name.names.column.original.to_string(),
                 column
                     .ret_type
-                    .clone()
-                    .unwrap_or_else(|| tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Varchar)),
+                    .as_deref()
+                    .map_or_else(|| tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Varchar), tidb_datatype::FieldType::clone),
             )
         })
         .collect();

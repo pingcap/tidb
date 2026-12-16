@@ -269,11 +269,11 @@ fn apply_schema(plan: &LogicalPlan, join_type: LogicalJoinType) -> Option<Schema
 
 fn expression_type_mut(expression: &mut Expression) -> Option<&mut tidb_datatype::FieldType> {
     match expression {
-        Expression::Column(column) => column.ret_type.as_mut(),
-        Expression::Constant(constant) => constant.ret_type.as_mut(),
-        Expression::CorrelatedColumn(correlated) => correlated.column.ret_type.as_mut(),
-        Expression::ScalarFunction(function) => function.ret_type.as_mut(),
-        Expression::ScalarSubQuery(subquery) => subquery.constant.ret_type.as_mut(),
+        Expression::Column(column) => column.ret_type.as_deref_mut(),
+        Expression::Constant(constant) => constant.ret_type.as_deref_mut(),
+        Expression::CorrelatedColumn(correlated) => correlated.column.ret_type.as_deref_mut(),
+        Expression::ScalarFunction(function) => function.ret_type.as_deref_mut(),
+        Expression::ScalarSubQuery(subquery) => subquery.constant.ret_type.as_deref_mut(),
     }
 }
 
@@ -396,7 +396,7 @@ impl OwnedRewrite for ProjectionRewrite<'_> {
         replace_operator_expressions(&mut node, &self.replace);
 
         if let LogicalPlan::Projection(projection) = node {
-            let mut projection = merge_adjacent_projections(projection, self.builder);
+            let mut projection = merge_adjacent_projections(*projection, self.builder);
             if can_eliminate && projection.can_be_eliminated_loose() {
                 if let Some(schema) = projection.base.base.schema() {
                     for (column, expression) in schema.columns.iter().zip(projection.exprs.iter()) {
@@ -410,7 +410,7 @@ impl OwnedRewrite for ProjectionRewrite<'_> {
                     return (child, ());
                 }
             }
-            return (LogicalPlan::Projection(projection), ());
+            return (LogicalPlan::Projection(Box::new(projection)), ());
         }
         (node, ())
     }
@@ -477,16 +477,16 @@ mod tests {
     }
 
     fn dual(id: i32, output: i64) -> LogicalPlan {
-        LogicalPlan::TableDual(LogicalTableDual::new(
+        LogicalPlan::TableDual(Box::new(LogicalTableDual::new(
             base(id, LogicalTableDual::TYPE, &[output]),
             1,
-        ))
+        )))
     }
 
     fn projection(id: i32, output: i64, expression: Expression, child: LogicalPlan) -> LogicalPlan {
         let mut base = base(id, LogicalProjection::TYPE, &[output]);
         base.set_children(vec![child]);
-        LogicalPlan::Projection(LogicalProjection::new(base, vec![expression]))
+        LogicalPlan::Projection(Box::new(LogicalProjection::new(base, vec![expression])))
     }
 
     #[test]
@@ -494,11 +494,11 @@ mod tests {
         let child = projection(2, 2, Expression::Column(column(1)), dual(1, 1));
         let mut aggregate_base = base(3, LogicalAggregation::TYPE, &[2]);
         aggregate_base.set_children(vec![child]);
-        let aggregate = LogicalPlan::Aggregation(LogicalAggregation::new(
+        let aggregate = LogicalPlan::Aggregation(Box::new(LogicalAggregation::new(
             aggregate_base,
             Vec::new(),
             vec![Expression::Column(column(2))],
-        ));
+        )));
 
         let LogicalPlan::Aggregation(aggregate) =
             eliminate_projections(aggregate, &crate::rule::rule_tests::TEST_BUILDER)
@@ -524,7 +524,7 @@ mod tests {
         let child = projection(2, 2, Expression::Column(column(1)), dual(1, 1));
         let mut union_base = base(3, LogicalUnionAll::TYPE, &[2]);
         union_base.set_children(vec![child]);
-        let union = LogicalPlan::UnionAll(LogicalUnionAll::new(union_base));
+        let union = LogicalPlan::UnionAll(Box::new(LogicalUnionAll::new(union_base)));
 
         let LogicalPlan::UnionAll(union) =
             eliminate_projections(union, &crate::rule::rule_tests::TEST_BUILDER)
@@ -580,10 +580,10 @@ mod apply_schema_tests {
     use super::apply_schema;
 
     fn childless_join(join_type: LogicalJoinType) -> LogicalPlan {
-        LogicalPlan::Join(LogicalJoin::new(
+        LogicalPlan::Join(Box::new(LogicalJoin::new(
             BaseLogicalPlan::with_id(1, "Join", 0),
             join_type,
-        ))
+        )))
     }
 
     #[test]
@@ -600,16 +600,16 @@ mod apply_schema_tests {
     fn two_schemaless_children_merge_to_no_schema_like_go() {
         let mut base = BaseLogicalPlan::with_id(1, "Join", 0);
         base.set_children(vec![
-            LogicalPlan::TableDual(LogicalTableDual {
+            LogicalPlan::TableDual(Box::new(LogicalTableDual {
                 base: BaseLogicalPlan::with_id(2, "TableDual", 0),
                 row_count: 0,
-            }),
-            LogicalPlan::TableDual(LogicalTableDual {
+            })),
+            LogicalPlan::TableDual(Box::new(LogicalTableDual {
                 base: BaseLogicalPlan::with_id(3, "TableDual", 0),
                 row_count: 0,
-            }),
+            })),
         ]);
-        let plan = LogicalPlan::Join(LogicalJoin::new(base, LogicalJoinType::Inner));
+        let plan = LogicalPlan::Join(Box::new(LogicalJoin::new(base, LogicalJoinType::Inner)));
         // Go indexes both children, then `MergeSchema(nil, nil)` returns nil.
         assert!(apply_schema(&plan, LogicalJoinType::Inner).is_none());
     }

@@ -48,7 +48,7 @@ fn col_typed(unique_id: i64, ft: FieldType) -> Expression {
 fn int_const(value: i64) -> Expression {
     let mut constant = Constant::default();
     constant.value = Datum::new_int(value);
-    constant.ret_type = Some(FieldType::new(FieldTypeCode::LongLong));
+    constant.ret_type = Some(tidb_datatype::SharedFieldType::new(FieldType::new(FieldTypeCode::LongLong)));
     Expression::Constant(constant)
 }
 
@@ -58,7 +58,7 @@ fn string_const(value: &str) -> Expression {
     let mut ft = FieldType::new(FieldTypeCode::VarString);
     ft.set_charset_name("utf8mb4");
     ft.set_collation_name("utf8mb4_bin");
-    constant.ret_type = Some(ft);
+    constant.ret_type = Some(tidb_datatype::SharedFieldType::new(ft));
     Expression::Constant(constant)
 }
 
@@ -116,7 +116,7 @@ fn group_concat_keeps_a_non_binary_input_collation() {
     sep_type.del_flag(FieldTypeFlags::BINARY);
     let mut separator = Constant::default();
     separator.value = Datum::new_string_datum(" ");
-    separator.ret_type = Some(sep_type);
+    separator.ret_type = Some(tidb_datatype::SharedFieldType::new(sep_type));
 
     let d = BaseFuncDesc::new(
         &NoColumns,
@@ -162,7 +162,7 @@ fn group_concat_keeps_input_collation_with_empty_separator_metadata() {
     let empty_sep = FieldType::new(FieldTypeCode::VarString);
     let mut separator = Constant::default();
     separator.value = Datum::new_string_datum("|");
-    separator.ret_type = Some(empty_sep);
+    separator.ret_type = Some(tidb_datatype::SharedFieldType::new(empty_sep));
 
     let d = BaseFuncDesc::new(
         &NoColumns,
@@ -1234,7 +1234,7 @@ fn window_func_desc_applies_the_not_null_fixups() {
             .is_none()
     );
     let mut null_const = Constant::default();
-    null_const.ret_type = Some(FieldType::new(FieldTypeCode::LongLong));
+    null_const.ret_type = Some(tidb_datatype::SharedFieldType::new(FieldType::new(FieldTypeCode::LongLong)));
     assert!(WindowFuncDesc::new(
         &NoColumns,
         names::LEAD,

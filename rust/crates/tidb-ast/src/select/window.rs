@@ -312,6 +312,36 @@ impl crate::Visitable for WindowSpec {
         let _ = frame;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            partition_by,
+            order_by,
+            frame,
+        } = self;
+        for value in partition_by.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        for value in order_by.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        if let Some(value) = frame.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        let _ = partition_by;
+        let _ = order_by;
+        let _ = frame;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for WindowDef {
@@ -321,6 +351,19 @@ impl crate::Visitable for WindowDef {
         }
         let Self { base, spec } = self;
         if !crate::Visitable::accept(spec, visitor) {
+            return false;
+        }
+        let _ = base;
+        let _ = spec;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { base, spec } = self;
+        if !crate::Visitable::accept_ref(spec, visitor) {
             return false;
         }
         let _ = base;
@@ -340,6 +383,24 @@ impl crate::Visitable for WindowOver {
             }
             Self::Def(field_0) => {
                 if !crate::Visitable::accept(&mut **field_0, visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Name(field_0) => {
+                let _ = field_0;
+            }
+            Self::Def(field_0) => {
+                if !crate::Visitable::accept_ref(&**field_0, visitor) {
                     return false;
                 }
                 let _ = field_0;
@@ -369,10 +430,42 @@ impl crate::Visitable for WindowFrame {
         let _ = end;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { kind, start, end } = self;
+        if !crate::Visitable::accept_ref(kind, visitor) {
+            return false;
+        }
+        if !crate::Visitable::accept_ref(start, visitor) {
+            return false;
+        }
+        if !crate::Visitable::accept_ref(end, visitor) {
+            return false;
+        }
+        let _ = kind;
+        let _ = start;
+        let _ = end;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for FrameKind {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Rows => {}
+            Self::Range => {}
+            Self::Groups => {}
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -401,6 +494,30 @@ impl crate::Visitable for FrameBound {
             Self::CurrentRow => {}
             Self::Following(field_0) => {
                 if !crate::Visitable::accept(field_0.as_mut(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::UnboundedFollowing => {}
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::UnboundedPreceding => {}
+            Self::Preceding(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::CurrentRow => {}
+            Self::Following(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
                     return false;
                 }
                 let _ = field_0;

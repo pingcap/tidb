@@ -30,24 +30,21 @@ pub const COST_FLAG_TRACE: u64 = 1 << 2;
 /// A factor name and its source cost-model value.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CostVer2Factor {
-    name: String,
+    name: &'static str,
     value: f64,
 }
 
 impl CostVer2Factor {
-    /// Creates a factor with a caller-owned name and value.
+    /// Creates a factor with its (Go-constant) name and value.
     #[must_use]
-    pub fn new(name: impl Into<String>, value: f64) -> Self {
-        Self {
-            name: name.into(),
-            value,
-        }
+    pub const fn new(name: &'static str, value: f64) -> Self {
+        Self { name, value }
     }
 
     /// Returns the factor name.
     #[must_use]
-    pub fn name(&self) -> &str {
-        &self.name
+    pub const fn name(&self) -> &'static str {
+        self.name
     }
 
     /// Returns the factor value.
@@ -71,7 +68,7 @@ impl std::fmt::Display for CostVer2Factor {
 /// The trace accumulated by one cost expression.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CostTrace {
-    factor_costs: HashMap<String, f64>,
+    factor_costs: HashMap<&'static str, f64>,
     formula: String,
 }
 
@@ -89,7 +86,7 @@ impl CostTrace {
     }
 
     /// Returns factor costs keyed by source factor name.
-    pub const fn factor_costs(&self) -> &HashMap<String, f64> {
+    pub const fn factor_costs(&self) -> &HashMap<&'static str, f64> {
         &self.factor_costs
     }
 }
@@ -182,7 +179,7 @@ where
 {
     let trace = trace_cost(options).then(|| {
         let mut trace = CostTrace::new();
-        trace.factor_costs.insert(factor.name.clone(), cost);
+        trace.factor_costs.insert(factor.name, cost);
         trace.formula = lazy_formula();
         trace
     });

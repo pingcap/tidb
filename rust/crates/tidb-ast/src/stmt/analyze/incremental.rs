@@ -81,5 +81,32 @@ impl crate::Visitable for AnalyzeIncrementalStmt {
         let _ = options;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            no_write_to_binlog,
+            tables,
+            partitions,
+            target,
+            options,
+        } = self;
+        let _ = no_write_to_binlog;
+        let _ = tables;
+        let _ = partitions;
+        if !crate::Visitable::accept_ref(target, visitor) {
+            return false;
+        }
+        let _ = target;
+        for value in options.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        let _ = options;
+        visitor.leave(self)
+    }
 }
 // END GENERATED AST VISITOR IMPLEMENTATIONS

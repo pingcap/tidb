@@ -569,6 +569,22 @@ impl crate::Visitable for RenameUserPair {
         let _ = new_user;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { old_user, new_user } = self;
+        if !crate::Visitable::accept_ref(old_user, visitor) {
+            return false;
+        }
+        if !crate::Visitable::accept_ref(new_user, visitor) {
+            return false;
+        }
+        let _ = old_user;
+        let _ = new_user;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for FlashbackDatabaseStmt {
@@ -581,10 +597,35 @@ impl crate::Visitable for FlashbackDatabaseStmt {
         let _ = new_name;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { name, new_name } = self;
+        let _ = name;
+        let _ = new_name;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for RecoverTableStmt {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            job_id,
+            table,
+            job_num,
+        } = self;
+        let _ = job_id;
+        let _ = table;
+        let _ = job_num;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -624,6 +665,30 @@ impl crate::Visitable for FlashbackToTimestampStmt {
         let _ = database_name;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            flashback_ts,
+            flashback_tso,
+            tables,
+            database_name,
+        } = self;
+        if *flashback_tso == 0 {
+            if let Some(expression) = flashback_ts.as_ref() {
+                if !crate::Visitable::accept_ref(expression, visitor) {
+                    return false;
+                }
+            }
+        }
+        let _ = flashback_ts;
+        let _ = flashback_tso;
+        let _ = tables;
+        let _ = database_name;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for FlashbackTableStmt {
@@ -636,10 +701,33 @@ impl crate::Visitable for FlashbackTableStmt {
         let _ = new_name;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { table, new_name } = self;
+        let _ = table;
+        let _ = new_name;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for OptimizeTableStmt {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            no_write_to_binlog,
+            tables,
+        } = self;
+        let _ = no_write_to_binlog;
+        let _ = tables;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -666,6 +754,19 @@ impl crate::Visitable for RepairTableStmt {
         let _ = create;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { table, create } = self;
+        if !crate::Visitable::accept_ref(create, visitor) {
+            return false;
+        }
+        let _ = table;
+        let _ = create;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for TableLock {
@@ -681,10 +782,51 @@ impl crate::Visitable for TableLock {
         let _ = lock_type;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { table, lock_type } = self;
+        if !crate::Visitable::accept_ref(lock_type, visitor) {
+            return false;
+        }
+        let _ = table;
+        let _ = lock_type;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for DatabaseOption {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::CharacterSet(field_0) => {
+                let _ = field_0;
+            }
+            Self::Collate(field_0) => {
+                let _ = field_0;
+            }
+            Self::Encryption(field_0) => {
+                let _ = field_0;
+            }
+            Self::PlacementPolicy(field_0) => {
+                let _ = field_0;
+            }
+            Self::ReadOnly(field_0) => {
+                let _ = field_0;
+            }
+            Self::SetTiFlashReplica { count, labels } => {
+                let _ = count;
+                let _ = labels;
+            }
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -938,6 +1080,238 @@ impl crate::Visitable for DdlStmt {
             }
             Self::CleanupTableLock(field_0) => {
                 if !crate::Visitable::accept(field_0.as_mut(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::CreateTable(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::AlterView(view) => {
+                if !crate::Visitable::accept_ref(view.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = view;
+            }
+            Self::CreateView(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::CreateIndex(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::DropIndex(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::CreateDatabase {
+                if_not_exists,
+                name,
+                options,
+            } => {
+                for value in options.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = if_not_exists;
+                let _ = name;
+                let _ = options;
+            }
+            Self::AlterDatabase { name, options } => {
+                for value in options.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = name;
+                let _ = options;
+            }
+            Self::CreatePlacementPolicy(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::AlterPlacementPolicy(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::AlterTable(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::RenameTable(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::LockTables(field_0) => {
+                for value in field_0.as_ref().iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = field_0;
+            }
+            Self::UnlockTables => {}
+            Self::DropTable(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::DropView { if_exists, names } => {
+                let _ = if_exists;
+                let _ = names;
+            }
+            Self::DropDatabase { if_exists, name } => {
+                let _ = if_exists;
+                let _ = name;
+            }
+            Self::DropPlacementPolicy(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::DropResourceGroup(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::CreateResourceGroup(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::AlterResourceGroup(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::CreateMaskingPolicy(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::CreateMaterializedView(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+            }
+            Self::CreateMaterializedViewLog(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+            }
+            Self::AlterMaterializedView(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+            }
+            Self::AlterMaterializedViewLog(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+            }
+            Self::DropMaterializedView(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+            }
+            Self::DropMaterializedViewLog(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+            }
+            Self::TruncateTable(field_0) => {
+                let _ = field_0;
+            }
+            Self::CreateSequence(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::AlterSequence(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::DropSequence(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::FlashbackDatabase(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::RecoverTable(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::FlashbackToTimestamp(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::FlashbackTable(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::OptimizeTable(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::RepairTable(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::CleanupTableLock(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
                     return false;
                 }
                 let _ = field_0;

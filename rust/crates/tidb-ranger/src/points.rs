@@ -780,7 +780,7 @@ impl<'a> Builder<'a> {
             } else {
                 return Vec::new();
             };
-        let Some(ft) = column.ret_type.as_ref() else {
+        let Some(ft) = column.ret_type.as_deref() else {
             return Vec::new();
         };
         // Go evaluates either non-column operand using the current statement
@@ -1360,7 +1360,7 @@ impl<'a> Builder<'a> {
                 // Negative members are unreachable for an unsigned int
                 // column: drop them before inverting.
                 if let Expression::Column(column) = &scalar.args[0] {
-                    let is_unsigned_int_col = column.ret_type.as_ref().is_some_and(|ret| {
+                    let is_unsigned_int_col = column.ret_type.as_deref().is_some_and(|ret| {
                         ret.flags() & tidb_datatype::FieldTypeFlags::UNSIGNED != 0
                             && matches!(
                                 ret.code(),

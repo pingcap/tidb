@@ -307,7 +307,7 @@ fn truncate_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Column
     crate::math_fn::round_or_truncate_with_result_decimal(
         values,
         false,
-        function.ret_type.as_ref().map(FieldType::decimal),
+        function.ret_type.as_deref().map(FieldType::decimal),
         ctx,
     )
 }
@@ -1604,7 +1604,7 @@ impl PbBuiltin {
                     Kernel::Round => crate::math_fn::round_or_truncate_with_result_decimal(
                         &values,
                         true,
-                        function.ret_type.as_ref().map(FieldType::decimal),
+                        function.ret_type.as_deref().map(FieldType::decimal),
                         ctx,
                     ),
                     Kernel::String { operation, binary } => {

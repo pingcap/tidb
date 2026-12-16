@@ -420,10 +420,10 @@ impl CommonHandleCols {
     }
 
     fn ret_type(&self, i: usize) -> tidb_datatype::FieldType {
-        self.columns[i]
+        (self.columns[i]
             .ret_type
             .clone()
-            .unwrap_or_else(|| tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Null))
+            .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Null)))).into_inner()
     }
 }
 

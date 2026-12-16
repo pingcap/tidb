@@ -89,11 +89,11 @@ pub fn select_fields(columns: &[(String, FieldType)]) -> Vec<ResultFieldMetadata
     columns
         .iter()
         .map(|(name, field_type)| ResultFieldMetadata {
-            schema: String::new(),
-            table: String::new(),
-            org_table: String::new(),
-            name: name.clone(),
-            org_name: name.clone(),
+            schema: Default::default(),
+            table: Default::default(),
+            org_table: Default::default(),
+            name: name.as_str().into(),
+            org_name: name.as_str().into(),
             empty_org_name: false,
             field_type: result_field_type(field_type),
         })

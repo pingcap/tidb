@@ -87,7 +87,7 @@ pub struct ProcessInfo {
     /// Go `SessionAlias`.
     pub session_alias: String,
     /// Go `BriefBinaryPlan`.
-    pub brief_binary_plan: String,
+    pub brief_binary_plan: tidb_stmtctx::process_plan::BriefPlan,
     /// Go `TableIDs`.
     pub table_ids: Vec<i64>,
     /// Go `IndexNames`.
@@ -142,7 +142,7 @@ impl Default for ProcessInfo {
             is_ddl_job_in_queue: false,
             resource_group_name: String::new(),
             session_alias: String::new(),
-            brief_binary_plan: String::new(),
+            brief_binary_plan: Default::default(),
             table_ids: Vec::new(),
             index_names: Vec::new(),
             stats_info: HashMap::new(),

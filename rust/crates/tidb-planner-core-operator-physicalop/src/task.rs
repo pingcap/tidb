@@ -420,14 +420,14 @@ impl MppTask {
         // MPP (`setMppOrBatchCopForTableScan`).
         crate::set_mpp_or_batch_cop_for_table_scan(&mut plan);
         sender_base.set_children(vec![plan]);
-        let sender = PhysicalPlan::ExchangeSender(crate::PhysicalExchangeSender {
+        let sender = PhysicalPlan::ExchangeSender(crate::PlanBox::new(crate::PhysicalExchangeSender {
             base: sender_base,
             exchange_type: crate::ExchangeType::PassThrough,
             hash_cols: Vec::new(),
             compression_mode: Default::default(),
             target_tasks: Vec::new(),
             tasks: Vec::new(),
-        });
+        }));
 
         // Go `collectPartitionInfosFromMPPPlan`, and "Preserve partition
         // pruning metadata for single-table readers".
@@ -451,7 +451,7 @@ impl MppTask {
         );
         reader_base.base.set_stats(sender.stats_info().cloned());
         reader_base.base.set_schema_shared(sender.schema_shared().cloned());
-        let reader = PhysicalPlan::TableReader(crate::PhysicalTableReader {
+        let reader = PhysicalPlan::TableReader(crate::PlanBox::new(crate::PhysicalTableReader {
             base: reader_base,
             table_plan: Some(Box::new(sender)),
             store_type: StoreType::TiFlash,
@@ -459,7 +459,7 @@ impl MppTask {
             read_req_type: ReadReqType::Mpp,
             plan_part_info,
             table_scan_and_partition_infos,
-        });
+        }));
 
         let mut root = RootTask::default();
         root.set_plan(reader);
@@ -719,11 +719,11 @@ impl CopTask {
         );
         base.base.set_schema_shared(plan.schema_shared().cloned());
         base.set_children(vec![plan]);
-        let selection = PhysicalPlan::Selection(crate::PhysicalSelection {
+        let selection = PhysicalPlan::Selection(crate::PlanBox::new(crate::PhysicalSelection {
             base,
             conditions: conds,
             from_data_source: true,
-        });
+        }));
         root.set_plan(selection);
         root
     }
@@ -801,10 +801,10 @@ impl CopTask {
                     base.base.set_schema(schema);
                     base.set_children(vec![index_subtree, table_subtree]);
                     return Ok(PhysicalPlan::LocalIndexLookUp(
-                        crate::PhysicalLocalIndexLookUp {
+                        crate::PlanBox::new(crate::PhysicalLocalIndexLookUp {
                             base,
                             index_handle_offsets,
-                        },
+                        }),
                     ));
                 }
                 if table_subtree.children().len() != 1 {
@@ -875,7 +875,7 @@ impl CopTask {
                 index_look_up_push_down = false;
             }
         }
-        let reader = PhysicalPlan::IndexLookUpReader(crate::PhysicalIndexLookUpReader {
+        let reader = PhysicalPlan::IndexLookUpReader(crate::PlanBox::new(crate::PhysicalIndexLookUpReader {
             base,
             index_plan: Some(index_plan),
             table_plan: Some(table_plan),
@@ -887,7 +887,7 @@ impl CopTask {
             paging: false,
             pushed_limit: None,
             plan_part_info: self.phys_plan_part_info.clone(),
-        });
+        }));
         let reader = if self.need_extra_proj && !agg_pushed_down {
             Self::project_origin_schema(reader, self.origin_schema.take(), allocator)?
         } else {
@@ -961,12 +961,12 @@ impl CopTask {
         base.base.set_schema(Some(schema.clone()));
         base.set_children(vec![plan]);
         Ok(PhysicalPlan::Projection(
-            crate::PhysicalProjection {
+            crate::PlanBox::new(crate::PhysicalProjection {
                 base,
                 exprs: schema.columns.into_iter().map(Expression::Column).collect(),
                 calculate_no_delay: false,
                 avoid_column_evaluator: false,
-            },
+            }),
         ))
     }
 
@@ -1017,7 +1017,7 @@ impl CopTask {
                 base.base.set_schema(schema);
             }
             let reader =
-                PhysicalPlan::IndexMergeReader(crate::PhysicalIndexMergeReader {
+                PhysicalPlan::IndexMergeReader(crate::PlanBox::new(crate::PhysicalIndexMergeReader {
                     base,
                     partial_plans_raw,
                     table_plan,
@@ -1034,7 +1034,7 @@ impl CopTask {
                     keep_order: self.keep_order,
                     plan_part_info: self.phys_plan_part_info.clone(),
                     handle_cols,
-                });
+                }));
             let reader = if self.need_extra_proj {
                 Self::project_origin_schema(reader, self.origin_schema.take(), allocator)?
             } else {
@@ -1110,12 +1110,12 @@ impl CopTask {
             let output_columns = output_schema
                 .map(|schema| schema.columns.clone())
                 .unwrap_or_default();
-            let reader = PhysicalPlan::IndexReader(crate::PhysicalIndexReader {
+            let reader = PhysicalPlan::IndexReader(crate::PlanBox::new(crate::PhysicalIndexReader {
                 base,
                 index_plan: Some(index_plan),
                 output_columns,
                 plan_part_info: self.phys_plan_part_info.clone(),
-            });
+            }));
             let mut root = RootTask::default();
             root.set_plan(reader);
             root.index_join_info = self.index_join_info.take();
@@ -1206,7 +1206,7 @@ impl CopTask {
         );
         base.base.set_stats(table_plan.stats_info().cloned());
         base.base.set_schema_shared(table_plan.schema_shared().cloned());
-        let reader = PhysicalPlan::TableReader(crate::PhysicalTableReader {
+        let reader = PhysicalPlan::TableReader(crate::PlanBox::new(crate::PhysicalTableReader {
             base,
             table_plan: Some(table_plan),
             store_type,
@@ -1214,7 +1214,7 @@ impl CopTask {
             read_req_type,
             plan_part_info: self.phys_plan_part_info.clone(),
             table_scan_and_partition_infos: Vec::new(),
-        });
+        }));
         let reader = if self.need_extra_proj && !agg_pushed_down {
             let mut projection =
                 Self::project_origin_schema(reader, self.origin_schema.take(), allocator)?;

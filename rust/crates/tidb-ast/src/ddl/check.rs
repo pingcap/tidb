@@ -73,5 +73,23 @@ impl crate::Visitable for CheckConstraintDefinition {
         let _ = enforced;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            name,
+            expression,
+            enforced,
+        } = self;
+        if !crate::Visitable::accept_ref(expression, visitor) {
+            return false;
+        }
+        let _ = name;
+        let _ = expression;
+        let _ = enforced;
+        visitor.leave(self)
+    }
 }
 // END GENERATED AST VISITOR IMPLEMENTATIONS

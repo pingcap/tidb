@@ -33,3 +33,4 @@ mod parser_run_test_source;
 mod parser_util_consumer_source;
 mod reserved_words_mysql_source;
 mod util_parser_package_source;
+mod visitor_ref_source;

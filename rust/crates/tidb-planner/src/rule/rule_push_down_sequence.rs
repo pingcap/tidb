@@ -83,7 +83,7 @@ impl PushedSequence {
     fn emit(self, main_query: LogicalPlan) -> LogicalPlan {
         let mut children = self.ctes;
         children.push(main_query);
-        let mut sequence = LogicalPlan::Sequence(LogicalSequence::new(self.base));
+        let mut sequence = LogicalPlan::Sequence(Box::new(LogicalSequence::new(self.base)));
         sequence.set_children(children);
         sequence
     }
@@ -196,7 +196,7 @@ impl OwnedRewrite for PushDownSequence<'_, '_> {
                     Descend::Children(vec![Some(pushed)])
                 } else {
                     let taken =
-                        std::mem::replace(node, LogicalPlan::Sequence(LogicalSequence::default()));
+                        std::mem::replace(node, LogicalPlan::Sequence(Box::new(LogicalSequence::default())));
                     *node = pushed.emit(taken);
                     Descend::Stop(())
                 }

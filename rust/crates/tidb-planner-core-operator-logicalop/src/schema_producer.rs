@@ -116,7 +116,7 @@ pub fn inline_projection(schema: &mut Schema, parent_used_cols: &[Column]) -> Ve
         let mut min_col_len = i64::MAX;
         let mut chosen_pos = 0;
         for (i, column) in schema.columns.iter().enumerate() {
-            let flen = column.ret_type.as_ref().map_or(i64::MAX, |ty| ty.flen());
+            let flen = column.ret_type.as_deref().map_or(i64::MAX, |ty| ty.flen());
             if flen < min_col_len {
                 chosen_pos = i;
                 min_col_len = flen;

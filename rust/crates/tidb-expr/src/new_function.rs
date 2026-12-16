@@ -106,7 +106,7 @@ fn is_untyped_null(expr: &Expression) -> bool {
     constant.value.is_null()
         && constant
             .ret_type
-            .as_ref()
+            .as_deref()
             .is_some_and(|ret_type| ret_type.code() == FieldTypeCode::Null)
 }
 
@@ -167,7 +167,7 @@ pub fn type_infer_for_null(args: &mut [Expression]) {
         }
         let mut inferred = ret_field_type.clone();
         inferred.del_flag(FieldTypeFlags::NOT_NULL);
-        constant.ret_type = Some(inferred);
+        constant.ret_type = Some(tidb_datatype::SharedFieldType::new(inferred));
     }
 }
 
@@ -631,7 +631,7 @@ mod tests {
                         "{kind} {mode:?}"
                     );
                     assert_eq!(
-                        right.ret_type.as_ref().unwrap().eval_type(),
+                        right.ret_type.as_deref().unwrap().eval_type(),
                         tidb_datatype::EvalType::Int
                     );
                     assert_eq!(ctx.warning_count(), if kind == "truncated" { 2 } else { 0 });
@@ -683,7 +683,7 @@ mod tests {
         .unwrap();
         let expected = replacement.static_type().unwrap().clone();
         let callback = |function: ScalarFunction| {
-            let field = function.ret_type.as_ref().unwrap();
+            let field = function.ret_type.as_deref().unwrap();
             assert_eq!(field.charset_name(), "utf8mb4");
             assert_eq!(field.collation_name(), "utf8mb4_bin");
             let Expression::ScalarFunction(function) = replacement.clone() else {
@@ -734,7 +734,7 @@ mod tests {
         assert_eq!(
             as_func(&sum)
                 .ret_type
-                .as_ref()
+                .as_deref()
                 .expect("plus has a result type")
                 .code(),
             FieldTypeCode::LongLong
@@ -817,7 +817,7 @@ mod tests {
                 vec![Expression::Constant(null), int_constant(11)],
             )
             .expect("plus over a NULL builds");
-            assert_eq!(as_func(&sum).ret_type.as_ref().unwrap().code(), expected);
+            assert_eq!(as_func(&sum).ret_type.as_deref().unwrap().code(), expected);
         }
     }
 

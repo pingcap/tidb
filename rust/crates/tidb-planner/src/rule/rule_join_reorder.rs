@@ -650,7 +650,7 @@ fn restore_schema_if_changed(
         .base
         .set_output_names(original_names.to_vec());
     projection.base.set_children(vec![plan]);
-    Ok(LogicalPlan::Projection(projection))
+    Ok(LogicalPlan::Projection(Box::new(projection)))
 }
 
 fn set_hint_warning(context: &RuleContext<'_>, message: &str) {
@@ -1372,10 +1372,10 @@ impl<'a, 'ctx> LegacyGroupSolver<'a, 'ctx> {
                 selection.base.base.set_schema(schema);
                 selection.base.base.set_output_names(names);
                 selection.base.set_children(vec![child]);
-                join.base.children_mut()[side] = LogicalPlan::Selection(selection);
+                join.base.children_mut()[side] = LogicalPlan::Selection(Box::new(selection));
             }
         }
-        Ok(LogicalPlan::Join(join))
+        Ok(LogicalPlan::Join(Box::new(join)))
     }
 
     fn derive_join(&self, plan: LogicalPlan) -> Result<LogicalPlan, PlanError> {
@@ -1438,7 +1438,7 @@ impl<'a, 'ctx> LegacyGroupSolver<'a, 'ctx> {
                         true
                     }
                 });
-                next.push(LogicalPlan::Join(join));
+                next.push(LogicalPlan::Join(Box::new(join)));
             }
             plans = next;
         }
@@ -1454,7 +1454,7 @@ impl<'a, 'ctx> LegacyGroupSolver<'a, 'ctx> {
             selection.base.base.set_schema(schema);
             selection.base.base.set_output_names(names);
             selection.base.set_children(vec![result]);
-            result = LogicalPlan::Selection(selection);
+            result = LogicalPlan::Selection(Box::new(selection));
         }
         Ok(result)
     }
@@ -1561,7 +1561,7 @@ mod tests {
             .set_stats(Some(StatsInfo::new(rows, [(id, rows)])));
         let mut source = DataSource::new(base, id, table);
         source.table_stats = Some(StatsInfo::new(rows, [(id, rows)]));
-        LogicalPlan::DataSource(source)
+        LogicalPlan::DataSource(Box::new(source))
     }
 
     fn inner_join(
@@ -1584,7 +1584,7 @@ mod tests {
                 ],
             ).unwrap().into_scalar_function().unwrap());
         }
-        LogicalPlan::Join(join)
+        LogicalPlan::Join(Box::new(join))
     }
 
     fn shape(plan: &LogicalPlan) -> String {

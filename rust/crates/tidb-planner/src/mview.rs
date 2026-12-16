@@ -676,7 +676,7 @@ fn build_from_local(
 fn handle_column(id: i64, ret_type: &tidb_datatype::FieldType, index: usize) -> tidb_expr::column::Column {
     let mut col = tidb_expr::column::Column::default();
     col.id = id;
-    col.ret_type = Some(ret_type.clone());
+    col.ret_type = Some(tidb_datatype::SharedFieldType::new(ret_type.clone()));
     col.index = index as i64;
     col
 }

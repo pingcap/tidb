@@ -258,6 +258,61 @@ impl crate::Visitable for SetOprStmt {
         let _ = outer_limit;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            with,
+            is_in_braces,
+            with_before_braces,
+            terms,
+            order_by,
+            limit,
+            outer_order_by,
+            outer_limit,
+        } = self;
+        if let Some(value) = with.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        for value in terms.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        for value in order_by.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        if let Some(value) = limit.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        for value in outer_order_by.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        if let Some(value) = outer_limit.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        let _ = with;
+        let _ = is_in_braces;
+        let _ = with_before_braces;
+        let _ = terms;
+        let _ = order_by;
+        let _ = limit;
+        let _ = outer_order_by;
+        let _ = outer_limit;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for SetOprTerm {
@@ -276,6 +331,29 @@ impl crate::Visitable for SetOprTerm {
             }
         }
         if !crate::Visitable::accept(body, visitor) {
+            return false;
+        }
+        let _ = op;
+        let _ = in_braces;
+        let _ = body;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            op,
+            in_braces,
+            body,
+        } = self;
+        if let Some(value) = op.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        if !crate::Visitable::accept_ref(body, visitor) {
             return false;
         }
         let _ = op;
@@ -306,10 +384,49 @@ impl crate::Visitable for SetOprTermBody {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Select(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::Nested(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for SetOp {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Union { all } => {
+                let _ = all;
+            }
+            Self::Except { all } => {
+                let _ = all;
+            }
+            Self::Intersect { all } => {
+                let _ = all;
+            }
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }

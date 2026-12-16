@@ -384,7 +384,7 @@ impl ColumnResolver for SchemaNameResolver<'_> {
         let column = self.resolve_column(path)?;
         Some((
             usize::try_from(column.index).ok()?,
-            column.ret_type.clone()?,
+            column.ret_type.as_deref()?.clone(),
             column.unique_id,
         ))
     }
@@ -584,7 +584,7 @@ fn defer_functions(expr: &mut Expression, functions: &[&'static str]) {
         functions.contains(&function.func_name.lowercase()),
         function.ret_type.clone(),
     ) {
-        let call = std::mem::replace(expr, Expression::Constant(crate::expression::Constant::new(tidb_datatype::Datum::Null, ret_type)));
+        let call = std::mem::replace(expr, Expression::Constant(crate::expression::Constant::new(tidb_datatype::Datum::Null, ret_type.into_inner())));
         if let Expression::Constant(constant) = expr {
             constant.deferred_expr = Some(Box::new(call));
         }
@@ -1100,7 +1100,7 @@ mod tests {
         let Expression::ScalarFunction(nullable_cast) = nullable else {
             panic!("nullable source should build a cast function")
         };
-        let nullable_type = nullable_cast.ret_type.as_ref().expect("cast type");
+        let nullable_type = nullable_cast.ret_type.as_deref().expect("cast type");
         assert_eq!(nullable_type.code(), FieldTypeCode::LongLong);
         assert!(!nullable_type.has_flag(FieldTypeFlags::NOT_NULL));
 
@@ -1113,7 +1113,7 @@ mod tests {
         let Expression::ScalarFunction(nonnull_cast) = nonnull else {
             panic!("non-null source should build a cast function")
         };
-        let nonnull_type = nonnull_cast.ret_type.as_ref().expect("cast type");
+        let nonnull_type = nonnull_cast.ret_type.as_deref().expect("cast type");
         assert!(nonnull_type.has_flag(FieldTypeFlags::NOT_NULL));
         assert!(target.has_flag(FieldTypeFlags::NOT_NULL));
     }
@@ -1294,7 +1294,7 @@ mod tests {
             let Expression::ScalarFunction(cast) = built else {
                 panic!("{name}: expected a cast function")
             };
-            let ret_type = cast.ret_type.as_ref().expect("cast type");
+            let ret_type = cast.ret_type.as_deref().expect("cast type");
             assert_eq!(ret_type.flen(), want_flen, "{name}");
             assert_eq!(ret_type.code(), want_code, "{name}");
         }
@@ -1368,7 +1368,7 @@ mod tests {
                 panic!("expected a cast branch, got {:?}", inner_if.args[1])
             };
             assert_eq!(branch.func_name.lowercase(), branch_name);
-            let branch_type = branch.ret_type.as_ref().expect("cast type");
+            let branch_type = branch.ret_type.as_deref().expect("cast type");
             assert_eq!(branch_type.code(), branch_code);
             assert_eq!(branch_type.flen(), branch_flen);
 

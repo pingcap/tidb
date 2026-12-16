@@ -964,6 +964,18 @@ impl crate::Visitable for SelectStatementKind {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Select => {}
+            Self::Table => {}
+            Self::Values => {}
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for SelectStmt {
@@ -1102,6 +1114,142 @@ impl crate::Visitable for SelectStmt {
         let _ = into_outfile;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            kind,
+            is_in_braces,
+            with_before_braces,
+            with,
+            hints,
+            priority,
+            sql_small_result,
+            sql_big_result,
+            sql_buffer_result,
+            sql_no_cache,
+            straight_join,
+            calc_found_rows,
+            distinct,
+            all,
+            fields,
+            values,
+            from,
+            where_clause,
+            group_by,
+            rollup,
+            having,
+            windows,
+            order_by,
+            limit,
+            lock,
+            into_outfile,
+            query_block_offset: _,
+            as_view_schema: _,
+        } = self;
+        if !crate::Visitable::accept_ref(kind, visitor) {
+            return false;
+        }
+        if let Some(value) = with.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        for value in hints.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        if !crate::Visitable::accept_ref(priority, visitor) {
+            return false;
+        }
+        for value in fields.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        for value in values.iter() {
+            for value in value.iter() {
+                if !crate::Visitable::accept_ref(value, visitor) {
+                    return false;
+                }
+            }
+        }
+        if let Some(value) = from.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        if let Some(value) = where_clause.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        for value in group_by.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        if let Some(value) = having.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        for value in windows.iter() {
+            if !crate::Visitable::accept_ref(&value.1, visitor) {
+                return false;
+            }
+        }
+        for value in order_by.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        if let Some(value) = limit.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        if let Some(value) = lock.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        if let Some(value) = into_outfile.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        let _ = kind;
+        let _ = is_in_braces;
+        let _ = with_before_braces;
+        let _ = with;
+        let _ = hints;
+        let _ = priority;
+        let _ = sql_small_result;
+        let _ = sql_big_result;
+        let _ = sql_buffer_result;
+        let _ = sql_no_cache;
+        let _ = straight_join;
+        let _ = calc_found_rows;
+        let _ = distinct;
+        let _ = all;
+        let _ = fields;
+        let _ = values;
+        let _ = from;
+        let _ = where_clause;
+        let _ = group_by;
+        let _ = rollup;
+        let _ = having;
+        let _ = windows;
+        let _ = order_by;
+        let _ = limit;
+        let _ = lock;
+        let _ = into_outfile;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for SelectIntoOption {
@@ -1118,6 +1266,27 @@ impl crate::Visitable for SelectIntoOption {
             return false;
         }
         if !crate::Visitable::accept(lines, visitor) {
+            return false;
+        }
+        let _ = file_name;
+        let _ = fields;
+        let _ = lines;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            file_name,
+            fields,
+            lines,
+        } = self;
+        if !crate::Visitable::accept_ref(fields, visitor) {
+            return false;
+        }
+        if !crate::Visitable::accept_ref(lines, visitor) {
             return false;
         }
         let _ = file_name;
@@ -1144,6 +1313,23 @@ impl crate::Visitable for SelectLock {
         let _ = wait;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { kind, of, wait } = self;
+        if !crate::Visitable::accept_ref(kind, visitor) {
+            return false;
+        }
+        if !crate::Visitable::accept_ref(wait, visitor) {
+            return false;
+        }
+        let _ = kind;
+        let _ = of;
+        let _ = wait;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for LockKind {
@@ -1157,10 +1343,34 @@ impl crate::Visitable for LockKind {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Update => {}
+            Self::Share => {}
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for LockWait {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Default => {}
+            Self::NoWait => {}
+            Self::SkipLocked => {}
+            Self::Wait(_) => {}
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -1189,6 +1399,21 @@ impl crate::Visitable for WithClause {
         let _ = ctes;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { recursive, ctes } = self;
+        for value in ctes.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        let _ = recursive;
+        let _ = ctes;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for Cte {
@@ -1202,6 +1427,24 @@ impl crate::Visitable for Cte {
             query,
         } = self;
         if !crate::Visitable::accept(query.as_mut(), visitor) {
+            return false;
+        }
+        let _ = name;
+        let _ = columns;
+        let _ = query;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            name,
+            columns,
+            query,
+        } = self;
+        if !crate::Visitable::accept_ref(query.as_ref(), visitor) {
             return false;
         }
         let _ = name;
@@ -1224,6 +1467,19 @@ impl crate::Visitable for OrderItem {
         let _ = desc;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { expr, desc } = self;
+        if !crate::Visitable::accept_ref(expr, visitor) {
+            return false;
+        }
+        let _ = expr;
+        let _ = desc;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for GroupByItem {
@@ -1233,6 +1489,19 @@ impl crate::Visitable for GroupByItem {
         }
         let Self { expr, desc } = self;
         if !crate::Visitable::accept(expr, visitor) {
+            return false;
+        }
+        let _ = expr;
+        let _ = desc;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { expr, desc } = self;
+        if !crate::Visitable::accept_ref(expr, visitor) {
             return false;
         }
         let _ = expr;
@@ -1259,6 +1528,24 @@ impl crate::Visitable for Limit {
         let _ = count;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { offset, count } = self;
+        if let Some(value) = offset.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        if !crate::Visitable::accept_ref(count, visitor) {
+            return false;
+        }
+        let _ = offset;
+        let _ = count;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for SelectField {
@@ -1272,6 +1559,25 @@ impl crate::Visitable for SelectField {
             }
             Self::Expr { expr, alias } => {
                 if !crate::Visitable::accept(expr, visitor) {
+                    return false;
+                }
+                let _ = expr;
+                let _ = alias;
+            }
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Wildcard(field_0) => {
+                let _ = field_0;
+            }
+            Self::Expr { expr, alias } => {
+                if !crate::Visitable::accept_ref(expr, visitor) {
                     return false;
                 }
                 let _ = expr;

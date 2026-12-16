@@ -578,7 +578,7 @@ impl PhysicalExchangeSender {
         let mut hash_col_types = Vec::with_capacity(self.hash_cols.len());
         for col in &self.hash_cols {
             hash_cols.push(Expression::Column(col.col.clone()));
-            let ret_type = col.col.ret_type.as_ref().ok_or_else(|| PlanError::internal("a hash column has no type"))?;
+            let ret_type = col.col.ret_type.as_deref().ok_or_else(|| PlanError::internal("a hash column has no type"))?;
             let mut tp = to_pb_field_type_with_check(ret_type, store_type)?;
             tp.collate = Some(col.collate_id);
             hash_col_types.push(tp);
@@ -586,7 +586,7 @@ impl PhysicalExchangeSender {
         let schema = plan.schema().ok_or_else(|| PlanError::internal("an exchange sender has no schema"))?;
         let mut all_field_types = Vec::with_capacity(schema.columns.len());
         for column in &schema.columns {
-            let ret_type = column.ret_type.as_ref().ok_or_else(|| PlanError::internal("a sender column has no type"))?;
+            let ret_type = column.ret_type.as_deref().ok_or_else(|| PlanError::internal("a sender column has no type"))?;
             all_field_types.push(to_pb_field_type_with_check(ret_type, store_type)?);
         }
         let hash_col_pb = expressions_to_pb_list(ctx, &hash_cols, input)?;
@@ -625,7 +625,7 @@ fn schema_field_types(plan: &PhysicalPlan, store_type: StoreType) -> Result<Vec<
         .columns
         .iter()
         .map(|column| {
-            let ret_type = column.ret_type.as_ref().ok_or_else(|| PlanError::internal("a column has no type"))?;
+            let ret_type = column.ret_type.as_deref().ok_or_else(|| PlanError::internal("a column has no type"))?;
             to_pb_field_type_with_check(ret_type, store_type)
         })
         .collect()
@@ -676,7 +676,7 @@ impl PhysicalExchangeReceiver {
         let schema = plan.schema().ok_or_else(|| PlanError::internal("an exchange receiver has no schema"))?;
         let mut field_types = Vec::with_capacity(schema.columns.len());
         for column in &schema.columns {
-            let ret_type = column.ret_type.as_ref().ok_or_else(|| PlanError::internal("a receiver column has no type"))?;
+            let ret_type = column.ret_type.as_deref().ok_or_else(|| PlanError::internal("a receiver column has no type"))?;
             field_types.push(to_pb_field_type_with_check(ret_type, StoreType::TiFlash)?);
         }
         let ec_exec = tipb::ExchangeReceiver { encoded_task_meta: encoded_task, field_types, ..tipb::ExchangeReceiver::default() };

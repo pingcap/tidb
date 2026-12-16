@@ -452,6 +452,18 @@ impl crate::Visitable for ProcedureParameterMode {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::In => {}
+            Self::Out => {}
+            Self::InOut => {}
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for ProcedureParameter {
@@ -464,6 +476,23 @@ impl crate::Visitable for ProcedureParameter {
             return false;
         }
         if !crate::Visitable::accept(ty, visitor) {
+            return false;
+        }
+        let _ = mode;
+        let _ = name;
+        let _ = ty;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { mode, name, ty } = self;
+        if !crate::Visitable::accept_ref(mode, visitor) {
+            return false;
+        }
+        if !crate::Visitable::accept_ref(ty, visitor) {
             return false;
         }
         let _ = mode;
@@ -484,10 +513,39 @@ impl crate::Visitable for ProcedureHandlerAction {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Continue => {}
+            Self::Exit => {}
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for ProcedureHandlerCondition {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::ErrorCode(field_0) => {
+                let _ = field_0;
+            }
+            Self::SqlState(field_0) => {
+                let _ = field_0;
+            }
+            Self::SqlWarning => {}
+            Self::NotFound => {}
+            Self::SqlException => {}
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -555,6 +613,55 @@ impl crate::Visitable for ProcedureDeclaration {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Variable { names, ty, default } => {
+                if !crate::Visitable::accept_ref(ty, visitor) {
+                    return false;
+                }
+                if let Some(value) = default.as_ref() {
+                    if !crate::Visitable::accept_ref(value.as_ref(), visitor) {
+                        return false;
+                    }
+                }
+                let _ = names;
+                let _ = ty;
+                let _ = default;
+            }
+            Self::Cursor { name, query } => {
+                if !crate::Visitable::accept_ref(query.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = name;
+                let _ = query;
+            }
+            Self::Handler {
+                action,
+                conditions,
+                body,
+            } => {
+                if !crate::Visitable::accept_ref(action, visitor) {
+                    return false;
+                }
+                for value in conditions.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                if !crate::Visitable::accept_ref(body.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = action;
+                let _ = conditions;
+                let _ = body;
+            }
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for ProcedureWhen {
@@ -571,6 +678,27 @@ impl crate::Visitable for ProcedureWhen {
         }
         for value in statements.iter_mut() {
             if !crate::Visitable::accept(value, visitor) {
+                return false;
+            }
+        }
+        let _ = expression;
+        let _ = statements;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            expression,
+            statements,
+        } = self;
+        if !crate::Visitable::accept_ref(expression, visitor) {
+            return false;
+        }
+        for value in statements.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
                 return false;
             }
         }
@@ -718,6 +846,144 @@ impl crate::Visitable for ProcedureStatement {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Block {
+                declarations,
+                statements,
+            } => {
+                for value in declarations.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                for value in statements.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = declarations;
+                let _ = statements;
+            }
+            Self::If {
+                branches,
+                else_statements,
+            } => {
+                for value in branches.iter() {
+                    if !crate::Visitable::accept_ref(&value.0, visitor) {
+                        return false;
+                    }
+                    for value in value.1.iter() {
+                        if !crate::Visitable::accept_ref(value, visitor) {
+                            return false;
+                        }
+                    }
+                }
+                for value in else_statements.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = branches;
+                let _ = else_statements;
+            }
+            Self::SimpleCase {
+                value,
+                when,
+                else_statements,
+            } => {
+                if !crate::Visitable::accept_ref(value, visitor) {
+                    return false;
+                }
+                for value in when.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                for value in else_statements.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = value;
+                let _ = when;
+                let _ = else_statements;
+            }
+            Self::SearchedCase {
+                when,
+                else_statements,
+            } => {
+                for value in when.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                for value in else_statements.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = when;
+                let _ = else_statements;
+            }
+            Self::Repeat { body, condition } => {
+                for value in body.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                if !crate::Visitable::accept_ref(condition, visitor) {
+                    return false;
+                }
+                let _ = body;
+                let _ = condition;
+            }
+            Self::While { condition, body } => {
+                if !crate::Visitable::accept_ref(condition, visitor) {
+                    return false;
+                }
+                for value in body.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = condition;
+                let _ = body;
+            }
+            Self::OpenCursor(field_0) => {
+                let _ = field_0;
+            }
+            Self::CloseCursor(field_0) => {
+                let _ = field_0;
+            }
+            Self::FetchInto { cursor, variables } => {
+                let _ = cursor;
+                let _ = variables;
+            }
+            Self::Label { name, statement } => {
+                if !crate::Visitable::accept_ref(statement.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = name;
+                let _ = statement;
+            }
+            Self::Jump { leave, name } => {
+                let _ = leave;
+                let _ = name;
+            }
+            Self::Sql(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for CreateProcedureStmt {
@@ -745,10 +1011,45 @@ impl crate::Visitable for CreateProcedureStmt {
         let _ = body;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            if_not_exists,
+            name,
+            parameters,
+            body,
+        } = self;
+        for value in parameters.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        if !crate::Visitable::accept_ref(body.as_ref(), visitor) {
+            return false;
+        }
+        let _ = if_not_exists;
+        let _ = name;
+        let _ = parameters;
+        let _ = body;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for DropProcedureStmt {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { if_exists, name } = self;
+        let _ = if_exists;
+        let _ = name;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }

@@ -265,7 +265,7 @@ fn refresh_steps_output(rows: Vec<String>) -> StmtOutput {
         .map(|(column, name)| {
             (
                 name.names.column.original.to_string(),
-                column.ret_type.clone().unwrap_or_else(|| FieldType::new(tidb_datatype::FieldTypeCode::String)),
+                column.ret_type.as_deref().map_or_else(|| FieldType::new(tidb_datatype::FieldTypeCode::String), tidb_datatype::FieldType::clone),
             )
         })
         .collect();

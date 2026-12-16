@@ -251,6 +251,29 @@ impl crate::Visitable for BrieKind {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Backup => {}
+            Self::CancelJob => {}
+            Self::StreamStart => {}
+            Self::StreamMetadata => {}
+            Self::StreamStatus => {}
+            Self::StreamPause => {}
+            Self::StreamResume => {}
+            Self::StreamStop => {}
+            Self::StreamPurge => {}
+            Self::Restore => {}
+            Self::RestorePoint => {}
+            Self::ShowJob => {}
+            Self::ShowQuery => {}
+            Self::ShowBackupMetadata => {}
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for BrieOption {
@@ -260,6 +283,19 @@ impl crate::Visitable for BrieOption {
         }
         let Self { name, value } = self;
         if !crate::Visitable::accept(value, visitor) {
+            return false;
+        }
+        let _ = name;
+        let _ = value;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { name, value } = self;
+        if !crate::Visitable::accept_ref(value, visitor) {
             return false;
         }
         let _ = name;
@@ -296,10 +332,53 @@ impl crate::Visitable for BrieOptionValue {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::String(field_0) => {
+                let _ = field_0;
+            }
+            Self::Unsigned(field_0) => {
+                let _ = field_0;
+            }
+            Self::Level(field_0) => {
+                if !crate::Visitable::accept_ref(field_0, visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::RateLimitBytes(field_0) => {
+                let _ = field_0;
+            }
+            Self::MicrosecondsAgo(field_0) => {
+                let _ = field_0;
+            }
+            Self::CsvHeaderColumns => {}
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for BrieOptionLevel {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Off => {}
+            Self::Required => {}
+            Self::Optional => {}
+            Self::Other(field_0) => {
+                let _ = field_0;
+            }
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -333,6 +412,35 @@ impl crate::Visitable for BrieStmt {
         }
         for value in options.iter_mut() {
             if !crate::Visitable::accept(value, visitor) {
+                return false;
+            }
+        }
+        let _ = kind;
+        let _ = schemas;
+        let _ = tables;
+        let _ = storage;
+        let _ = job_id;
+        let _ = options;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            kind,
+            schemas,
+            tables,
+            storage,
+            job_id,
+            options,
+        } = self;
+        if !crate::Visitable::accept_ref(kind, visitor) {
+            return false;
+        }
+        for value in options.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
                 return false;
             }
         }

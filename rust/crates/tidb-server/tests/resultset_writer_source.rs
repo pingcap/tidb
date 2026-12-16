@@ -181,11 +181,11 @@ impl ResultSetSink for Sink {
 
 fn column() -> ResultFieldMetadata {
     ResultFieldMetadata {
-        schema: String::new(),
-        table: String::new(),
-        org_table: String::new(),
-        name: "a".to_owned(),
-        org_name: String::new(),
+        schema: Default::default(),
+        table: Default::default(),
+        org_table: Default::default(),
+        name: "a".into(),
+        org_name: Default::default(),
         empty_org_name: true,
         field_type: ResultFieldTypeMetadata {
             code: tidb_datatype::FieldTypeCode::Long,
@@ -672,7 +672,7 @@ fn metadata_headers_reuse_one_scratch_buffer_across_columns_in_text_and_binary()
     let columns: Vec<ResultFieldMetadata> = (0..8)
         .map(|index| {
             let mut field = column();
-            field.name = format!("c{index:02}");
+            field.name = format!("c{index:02}").into();
             field
         })
         .collect();
@@ -742,7 +742,7 @@ fn metadata_partial_write_failure_reports_bytes_escaped_after_first_header_frame
     let columns: Vec<ResultFieldMetadata> = (0..4)
         .map(|index| {
             let mut field = column();
-            field.name = format!("c{index:02}");
+            field.name = format!("c{index:02}").into();
             field
         })
         .collect();

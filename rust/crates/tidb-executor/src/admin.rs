@@ -661,7 +661,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 .iter()
                 .map(|(_, field_type)| {
                     let mut column = tidb_expr::column::Column::default();
-                    column.ret_type = Some(field_type.clone());
+                    column.ret_type = Some(tidb_datatype::SharedFieldType::new(field_type.clone()));
                     column
                 })
                 .collect(),
@@ -1499,7 +1499,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         // renders from the brief binary plan its process info recorded.
         if !brief_binary_plan.is_empty() && (runtime_stats_coll.is_none() || in_execute) {
             return crate::explain_connection_brief_plan(
-                &brief_binary_plan,
+                &brief_binary_plan.get(),
                 explain_format,
                 runtime_stats_coll.is_some(),
             )

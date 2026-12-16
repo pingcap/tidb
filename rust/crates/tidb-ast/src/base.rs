@@ -143,6 +143,10 @@ impl<T: crate::Visitable> crate::Visitable for NodeBox<T> {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
         self.inner.value.accept(visitor)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        self.inner.value.accept_ref(visitor)
+    }
 }
 
 impl<T> AsRef<T> for NodeBox<T> {

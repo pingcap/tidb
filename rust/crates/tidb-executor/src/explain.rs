@@ -309,9 +309,9 @@ fn process_plan_info_over(
         // The process list reads the brief binary plan while the statement
         // runs (Go `SetProcessInfo` before `ExecStmt.Exec`).
         brief_binary_plan: if with_brief {
-            brief_binary_plan(statement_context, physical, catalog)
+            tidb_stmtctx::process_plan::BriefPlan::text(brief_binary_plan(statement_context, physical, catalog))
         } else {
-            String::new()
+            Default::default()
         },
         brief_plan_source: with_brief.then(|| {
             let ctx = statement_context.clone().without_process_plan_info();

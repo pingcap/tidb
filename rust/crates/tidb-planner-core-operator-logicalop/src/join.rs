@@ -1385,7 +1385,7 @@ fn derive_not_null(
     }
     let already_not_null = column
         .ret_type
-        .as_ref()
+        .as_deref()
         .is_some_and(|ty| ty.flags() & FieldTypeFlags::NOT_NULL != 0);
     if already_not_null {
         return None;

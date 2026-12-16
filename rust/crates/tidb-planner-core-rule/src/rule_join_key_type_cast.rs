@@ -51,7 +51,7 @@ fn projection_cast(projection: &LogicalProjection, output: &Column) -> Option<Pr
         return None;
     };
     if !cast.is_cast()
-        || cast.ret_type.as_ref()?.eval_type() != EvalType::Real
+        || cast.ret_type.as_deref()?.eval_type() != EvalType::Real
         || cast.args.len() != 1
     {
         return None;
@@ -65,7 +65,7 @@ fn projection_cast(projection: &LogicalProjection, output: &Column) -> Option<Pr
 }
 
 fn is_signed_non_bigint(column: &Column) -> bool {
-    column.ret_type.as_ref().is_some_and(|field_type| {
+    column.ret_type.as_deref().is_some_and(|field_type| {
         field_type.eval_type() == EvalType::Int
             && !field_type.has_flag(FieldTypeFlags::UNSIGNED)
             && field_type.code() != FieldTypeCode::LongLong
@@ -75,7 +75,7 @@ fn is_signed_non_bigint(column: &Column) -> bool {
 fn is_string(column: &Column) -> bool {
     column
         .ret_type
-        .as_ref()
+        .as_deref()
         .is_some_and(|field_type| field_type.eval_type().is_string_kind())
 }
 
@@ -110,10 +110,10 @@ fn install_guard(
             PlanError::internal("join-key type-cast projection has the wrong child count")
         },
     )?;
-    let mut selection = LogicalPlan::Selection(LogicalSelection::new(
+    let mut selection = LogicalPlan::Selection(Box::new(LogicalSelection::new(
         BaseLogicalPlan::new(ctx.allocator, "Selection", query_block_offset),
         conditions,
-    ));
+    )));
     selection.set_children(vec![child]);
     projection.base.set_children(vec![selection]);
     Ok(())
@@ -158,11 +158,11 @@ fn rewrite_join(ctx: &RuleContext<'_>, plan: &mut LogicalPlan) -> Result<bool, P
         };
         if left_key
             .ret_type
-            .as_ref()
+            .as_deref()
             .is_none_or(|field_type| field_type.eval_type() != EvalType::Real)
             || right_key
                 .ret_type
-                .as_ref()
+                .as_deref()
                 .is_none_or(|field_type| field_type.eval_type() != EvalType::Real)
         {
             continue;
@@ -190,7 +190,7 @@ fn rewrite_join(ctx: &RuleContext<'_>, plan: &mut LogicalPlan) -> Result<bool, P
                 PlanError::internal("join-key type-cast integer column has no type")
             })?;
         let build = tidb_expr::wrap_cast::ColumnsBuildContext(ctx.eval_context);
-        let integer_output = Column::new(integer_cast.original.unique_id, integer_type.clone());
+        let integer_output = Column::new(integer_cast.original.unique_id, integer_type.clone().into_inner());
         let string_as_int = wrap_with_cast_as_int(
             &build,
             Expression::Column(string_cast.original.clone()),

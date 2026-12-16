@@ -188,13 +188,13 @@ pub fn plan_mview_complete_delta_apply(
 ) -> Result<tidb_planner_core_operator_physicalop::PhysicalPlan, DriverError> {
     let source = diff_source_physical_plan(plan, catalog, current_db, ctx)?;
     let plan_ids = tidb_planner_core_base::PlanIdAllocator::new();
-    Ok(tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(tidb_planner_core_operator_physicalop::PhysicalDmlRoot {
+    Ok(tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalDmlRoot {
         base: tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(&plan_ids, "MViewCompleteDeltaApply", 0),
         go_operator: "MViewCompleteDeltaApply".to_owned(),
         explain_info: Some(explain_info(&plan.diff)),
         select_plan: Some(Box::new(source)),
         ..Default::default()
-    }))
+    })))
 }
 
 /// Go master `buildRefreshMaterializedViewImplement`'s COMPLETE DELTA APPLY

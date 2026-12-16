@@ -293,7 +293,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // Go `ts.Columns = ExpandVirtualColumn(ts.Columns, ts.Schema(),
         // ts.Table.Columns)`, before the handle is appended, so the
         // cop-to-root conversion finds nothing more to expand.
-        let mut plan = PhysicalPlan::TableScan(ts);
+        let mut plan = PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PlanBox::new(ts));
         tidb_planner_core_operator_physicalop::task::expand_virtual_column(&mut plan)?;
         let PhysicalPlan::TableScan(mut ts) = plan else {
             return Err(PlanError::internal("virtual column expansion keeps the table scan"));
@@ -341,7 +341,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let extra_handle_col = extra.map(|(_, column)| column);
         let common_handle_cols = common.map(|(_, cols)| cols).unwrap_or_default();
         let cop = CopTask {
-            index_plan: Some(Box::new(PhysicalPlan::IndexScan(is))),
+            index_plan: Some(Box::new(PhysicalPlan::IndexScan(tidb_planner_core_operator_physicalop::PlanBox::new(is)))),
             table_plan: Some(Box::new(PhysicalPlan::TableScan(ts))),
             extra_handle_col,
             common_handle_cols,

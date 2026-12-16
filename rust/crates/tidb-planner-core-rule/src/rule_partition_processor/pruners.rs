@@ -1199,11 +1199,11 @@ mod tests {
         // cast leaves it.
         let value_type = match &value {
             Datum::Time(_) => column.ret_type.clone().expect("a typed column"),
-            _ => tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
+            _ => tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)),
         };
         let mut args = vec![
             Expression::Column(column.clone()),
-            Expression::Constant(tidb_expr::constant::Constant::new(value, value_type)),
+            Expression::Constant(tidb_expr::constant::Constant::new(value, value_type.into_inner())),
         ];
         if flipped {
             args.reverse();
@@ -1438,7 +1438,7 @@ mod tests {
         let mut timestamp_type = FieldType::new(FieldTypeCode::Timestamp);
         timestamp_type.set_decimal(0);
         let mut timestamp_column = part_column(FieldTypeCode::Timestamp);
-        timestamp_column.ret_type = Some(timestamp_type);
+        timestamp_column.ret_type = Some(tidb_datatype::SharedFieldType::new(timestamp_type));
         let mut timestamp_spec = range_table_with_bounds(vec![
             RangeBound::Value(1_199_145_600),
             RangeBound::Value(1_207_008_000),
@@ -1649,7 +1649,7 @@ use tidb_charset::Collation;
         let column_type =
             FieldType::new(FieldTypeCode::Varchar).with_collation(Collation::Utf8Mb4GeneralCi);
         let mut column = part_column(FieldTypeCode::Varchar);
-        column.ret_type = Some(column_type.clone());
+        column.ret_type = Some(tidb_datatype::SharedFieldType::new(column_type.clone()));
         let less_than = vec![
             vec![Value(string("b", Collation::Utf8Mb4GeneralCi))],
             vec![Value(string("d", Collation::Utf8Mb4GeneralCi))],
@@ -2283,7 +2283,7 @@ where
         let column_collation = self
             .column
             .ret_type
-            .as_ref()
+            .as_deref()
             .map_or("", tidb_datatype::FieldType::collation_name);
         if expr_collation != column_collation
             && (op_name != "eq" || !tidb_datatype::is_bin_collation(expr_collation))
@@ -2326,7 +2326,7 @@ where
                 failed = true;
                 return true;
             };
-            if let Some(column_type) = self.column.ret_type.as_ref() {
+            if let Some(column_type) = self.column.ret_type.as_deref() {
                 function
                     .collation
                     .set_charset_and_collation(column_type.charset_name(), column_type.collation_name());
@@ -2769,7 +2769,7 @@ pub fn scalar_range_pruned_ids(
         less_than,
         unsigned: column
             .ret_type
-            .as_ref()
+            .as_deref()
             .is_some_and(tidb_datatype::FieldType::is_unsigned),
         column,
         part_fn,

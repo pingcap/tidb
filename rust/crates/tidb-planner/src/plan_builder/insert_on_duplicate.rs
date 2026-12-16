@@ -249,7 +249,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     continue;
                 };
                 let mut column = column.clone();
-                column.ret_type = Some(target.columns[offset].1.clone());
+                column.ret_type = Some(tidb_datatype::SharedFieldType::new(target.columns[offset].1.clone()));
                 *slot = Some((
                     column,
                     output.names.get(position).cloned().unwrap_or_default(),
@@ -391,7 +391,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             dual.base.base.set_output_names(names.to_vec());
             let mut scratch = Self::clause_scratch(value);
             let (plan, _) =
-                self.lower_scalar_subqueries(LogicalPlan::TableDual(dual), &mut scratch)?;
+                self.lower_scalar_subqueries(LogicalPlan::TableDual(Box::new(dual)), &mut scratch)?;
             if !matches!(plan, LogicalPlan::TableDual(_)) {
                 return Err(PlanError::internal(
                     "Insert's SET operation or VALUES_LIST doesn't support complex subqueries now",

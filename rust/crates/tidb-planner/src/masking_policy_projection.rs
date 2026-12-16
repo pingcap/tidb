@@ -521,7 +521,7 @@ impl<S: TableSource, C: Columns> MaskingResultBuilder<'_, '_, '_, S, C> {
         } else {
             let one = Constant::new_one();
             let one_type = one.ret_type.clone().expect("NewOne has a type");
-            let col = Column::new(self.b.column_ids.alloc(), one_type);
+            let col = Column::new(self.b.column_ids.alloc(), one_type.into_inner());
             let query_block_offset = self.with_plan(p, |plan| plan.base().base.query_block_offset());
             let base = tidb_planner_core_operator_logicalop::BaseLogicalPlan::new(
                 self.b.plan_ids,
@@ -544,7 +544,7 @@ impl<S: TableSource, C: Columns> MaskingResultBuilder<'_, '_, '_, S, C> {
                 proj.base.base.set_schema(Some(schema));
                 proj.base.base.set_output_names(names);
                 proj.base.set_children(vec![child]);
-                children.insert(child_idx, LogicalPlan::Projection(proj));
+                children.insert(child_idx, LogicalPlan::Projection(Box::new(proj)));
                 plan.base_mut().set_children(children);
             });
             let mut marker = col;
@@ -788,7 +788,7 @@ impl<S: TableSource, C: Columns> MaskingResultBuilder<'_, '_, '_, S, C> {
             let mut output = col.clone();
             output.unique_id = self.b.column_ids.alloc();
             output.clean_hash_code();
-            output.ret_type = Some(agg.base.ret_type.clone());
+            output.ret_type = Some(tidb_datatype::SharedFieldType::new(agg.base.ret_type.clone()));
             let appended = output.clone();
             self.with_plan_mut(p, move |plan| {
                 let LogicalPlan::Aggregation(aggregation) = plan else {
@@ -1226,10 +1226,10 @@ impl<S: TableSource, C: Columns> MaskingResultBuilder<'_, '_, '_, S, C> {
         if null_gid_values.is_empty() {
             return Ok(result);
         }
-        let gid_type = gid.ret_type.clone().unwrap_or_else(|| FieldType::new(FieldTypeCode::LongLong));
+        let gid_type = gid.ret_type.clone().unwrap_or_else(|| tidb_datatype::SharedFieldType::new(FieldType::new(FieldTypeCode::LongLong)));
         let mut null_gids = vec![Expression::Column(gid)];
         for value in null_gid_values {
-            null_gids.push(Expression::Constant(Constant::new(Datum::new_uint(value), gid_type.clone())));
+            null_gids.push(Expression::Constant(Constant::new(Datum::new_uint(value), gid_type.clone().into_inner())));
         }
         let is_rollup_null = self
             .new_function("in", FieldType::new(FieldTypeCode::LongLong), null_gids)
@@ -1561,7 +1561,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             let ret_type = expr
                 .static_type()
                 .cloned()
-                .or_else(|| col.ret_type.clone())
+                .or_else(|| col.ret_type.clone().map(tidb_datatype::SharedFieldType::into_inner))
                 .unwrap_or_else(|| FieldType::new(FieldTypeCode::Null));
             let mut new_col = Column::new(self.column_ids.alloc(), ret_type);
             new_col.id = col.id;
@@ -1580,6 +1580,6 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         proj.base.base.set_output_names(names);
         proj.base.set_children(vec![plan]);
         self.masking_source_plans.insert(proj.base.base.id());
-        Ok(LogicalPlan::Projection(proj))
+        Ok(LogicalPlan::Projection(Box::new(proj)))
     }
 }

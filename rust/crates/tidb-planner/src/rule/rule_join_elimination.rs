@@ -79,7 +79,7 @@ fn null_extended_projection(
                     .clone()
                     .expect("logical schema column has RetType");
                 field_type.del_flag(FieldTypeFlags::NOT_NULL);
-                Expression::Constant(Constant::new(Datum::Null, field_type))
+                Expression::Constant(Constant::new(Datum::Null, field_type.into_inner()))
             }
         })
         .collect();
@@ -95,7 +95,7 @@ fn null_extended_projection(
     base.base
         .set_output_names_shared(join.base.base.output_names_shared().cloned());
     base.set_children(vec![outer]);
-    LogicalPlan::Projection(LogicalProjection::new(base, expressions))
+    LogicalPlan::Projection(Box::new(LogicalProjection::new(base, expressions)))
 }
 
 fn extract_inner_join_keys(join: &LogicalJoin, inner_index: usize) -> (Schema, HashSet<i64>) {
@@ -249,7 +249,7 @@ fn join_keys_contain_unique_index(
                 join_keys.contains(column)
                     && (column
                         .ret_type
-                        .as_ref()
+                        .as_deref()
                         .is_some_and(|field_type| field_type.has_flag(FieldTypeFlags::NOT_NULL))
                         || !null_eq.contains(&column.unique_id))
             })
@@ -265,7 +265,7 @@ fn try_eliminate(
     let inner_index = match join.join_type {
         LogicalJoinType::LeftOuter => 1,
         LogicalJoinType::RightOuter => 0,
-        _ => return (LogicalPlan::Join(join), false),
+        _ => return (LogicalPlan::Join(Box::new(join)), false),
     };
     let outer_index = 1 ^ inner_index;
     let children = join.base.children();
@@ -288,7 +288,7 @@ fn try_eliminate(
             .iter()
             .any(|column| !outer_schema.contains(column))
         {
-            return (LogicalPlan::Join(join), false);
+            return (LogicalPlan::Join(Box::new(join)), false);
         }
     }
     if !agg_columns.is_empty() {
@@ -310,7 +310,7 @@ fn try_eliminate(
         let mut children = join.base.take_children();
         return (children.swap_remove(outer_index), true);
     }
-    (LogicalPlan::Join(join), false)
+    (LogicalPlan::Join(Box::new(join)), false)
 }
 
 fn duplicate_agnostic_columns(aggregation: &LogicalAggregation) -> Vec<Column> {
@@ -434,7 +434,7 @@ fn optimize_recursive(
         let LogicalPlan::Join(join) = plan else {
             break;
         };
-        let (rewritten, eliminated) = try_eliminate(context, join, &agg_columns, &parent_columns);
+        let (rewritten, eliminated) = try_eliminate(context, *join, &agg_columns, &parent_columns);
         plan = rewritten;
         if !eliminated {
             break;

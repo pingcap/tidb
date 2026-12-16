@@ -1610,7 +1610,7 @@ fn plan_scope_resolver_uses_no_unsigned_subtraction_mode() {
     };
     assert!(!function
         .ret_type
-        .as_ref()
+        .as_deref()
         .expect("subtraction return type")
         .is_unsigned());
 }

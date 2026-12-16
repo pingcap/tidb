@@ -173,10 +173,25 @@ pub fn visit_exprs(expr: &mut Expr, f: &mut impl FnMut(&mut Expr) -> bool) {
     tidb_ast::Visitable::accept(expr, &mut walker);
 }
 
-/// [`visit_exprs`] without the mutation, over a scratch clone.
+/// [`visit_exprs`] without the mutation, over the expression in place.
 pub fn walk_exprs(expr: &Expr, f: &mut impl FnMut(&Expr) -> bool) {
-    let mut owned = expr.clone();
-    visit_exprs(&mut owned, &mut |node| f(node));
+    struct Walker<'f, F> {
+        f: &'f mut F,
+    }
+    impl<F: FnMut(&Expr) -> bool> tidb_ast::VisitorRef for Walker<'_, F> {
+        fn enter(&mut self, node: &dyn std::any::Any) -> bool {
+            // As `visit_exprs`: stop at the QueryStmt boundary.
+            if node.is::<tidb_ast::QueryStmt>() {
+                return true;
+            }
+            node.downcast_ref::<Expr>().is_some_and(|expr| (self.f)(expr))
+        }
+        fn leave(&mut self, _node: &dyn std::any::Any) -> bool {
+            true
+        }
+    }
+    let mut walker = Walker { f };
+    tidb_ast::Visitable::accept_ref(expr, &mut walker);
 }
 
 /// Whether `expr` IS an aggregate call — Go's `*ast.AggregateFuncExpr` test.
@@ -1315,9 +1330,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .then(|| self.current_block_expand.clone())
             .flatten();
 
-        let mut descriptors: Vec<AggFuncDesc> = Vec::with_capacity(agg_funcs.len());
-        let mut schema_columns: Vec<Column> = Vec::with_capacity(agg_funcs.len());
-        let mut output_names: Vec<FieldName> = Vec::with_capacity(agg_funcs.len());
+        // The aggregates, then one `firstrow()` per child column (`:366`).
+        let outputs = agg_funcs.len() + schema.columns.len();
+        let mut descriptors: Vec<AggFuncDesc> = Vec::with_capacity(outputs);
+        let mut schema_columns: Vec<Column> = Vec::with_capacity(outputs);
+        let mut output_names: Vec<FieldName> = Vec::with_capacity(outputs);
         let mut agg_index_map: Vec<usize> = Vec::with_capacity(agg_funcs.len());
         let mut all_aggs_first_row = true;
 
@@ -1428,7 +1445,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             )
             .map_err(|error| PlanError::internal(format!("{error}")))?;
             let mut output = column.clone();
-            output.ret_type = Some(descriptor.ret_type().clone());
+            output.ret_type = Some(tidb_datatype::SharedFieldType::new(descriptor.ret_type().clone()));
             output.index = schema_columns.len() as i64;
             schema_columns.push(output);
             output_names.push(names.get(index).cloned().unwrap_or_default());
@@ -1451,7 +1468,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 )
                 .map_err(|error| PlanError::internal(format!("{error}")))?;
                 let mut output = column.clone();
-                output.ret_type = Some(descriptor.ret_type().clone());
+                output.ret_type = Some(tidb_datatype::SharedFieldType::new(descriptor.ret_type().clone()));
                 output.index = schema_columns.len() as i64;
                 schema_columns.push(output);
                 output_names.push(full_names.get(index).cloned().unwrap_or_default());
@@ -1468,7 +1485,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 .update_not_null_flag_4_ret_type(has_group_by, all_aggs_first_row)
                 .map_err(|error| PlanError::internal(format!("{error}")))?;
             if let Some(column) = schema_columns.get_mut(index) {
-                column.ret_type = Some(descriptor.ret_type().clone());
+                column.ret_type = Some(tidb_datatype::SharedFieldType::new(descriptor.ret_type().clone()));
             }
         }
 
@@ -1497,7 +1514,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .base
             .set_schema(Some(Schema::new(schema_columns)));
         aggregation.base.base.set_output_names(output_names);
-        Ok((LogicalPlan::Aggregation(aggregation), agg_index_map))
+        Ok((LogicalPlan::Aggregation(Box::new(aggregation)), agg_index_map))
     }
 
     /// Go `buildDistinct(child, length)` (`logical_plan_builder.go:1966`): a
@@ -1547,7 +1564,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // since the return type of first_row is not always the same as the
             // column arg of first_row." (`:1994`)
             let mut output = column.clone();
-            output.ret_type = Some(descriptor.ret_type().clone());
+            output.ret_type = Some(tidb_datatype::SharedFieldType::new(descriptor.ret_type().clone()));
             columns.push(output);
             descriptors.push(descriptor);
         }
@@ -1562,7 +1579,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         aggregation.base.set_children(vec![child]);
         aggregation.base.base.set_schema(Some(Schema::new(columns)));
         aggregation.base.base.set_output_names_shared(Some(names));
-        Ok(LogicalPlan::Aggregation(aggregation))
+        Ok(LogicalPlan::Aggregation(Box::new(aggregation)))
     }
 
     /// Go `buildSortWithCheck(ctx, p, byItems, aggMapper, windowMapper,

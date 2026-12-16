@@ -447,14 +447,14 @@ pub fn interpret_vector_search_expr(expr: &tidb_expr::expression::Expression) ->
     for arg in function.get_args() {
         match arg {
             Expression::Column(value) => {
-                if !is_vector(value.ret_type.as_ref()) {
+                if !is_vector(value.ret_type.as_deref()) {
                     return None;
                 }
                 column = Some(value);
                 columns += 1;
             }
             Expression::Constant(value) => {
-                if !is_vector(value.ret_type.as_ref()) {
+                if !is_vector(value.ret_type.as_deref()) {
                     return None;
                 }
                 constant = Some(value);

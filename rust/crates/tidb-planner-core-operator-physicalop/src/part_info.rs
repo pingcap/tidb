@@ -37,8 +37,12 @@ const GO_EMPTY_PARTITION_INFO_SIZE: i64 = 96;
 /// Go `PhysPlanPartInfo`.
 #[derive(Clone, Debug, Default)]
 pub struct PhysPlanPartInfo {
-    /// Go `PruningConds`.
+    /// Go `PruningConds`: kept for a partitioned table, the only reader
+    /// (the executor's partition pruning).
     pub pruning_conds: Vec<Expression>,
+    /// `MemoryUsage` of Go's `PruningConds`, which the plan cache charges for
+    /// every table, partitioned or not.
+    pub pruning_conds_memory: i64,
     /// Go `PartitionNames`.
     pub partition_names: Vec<IdentifierMetadata>,
     /// Go `Columns`.
@@ -56,8 +60,13 @@ impl PhysPlanPartInfo {
     /// commit-ts columns under their internal names.
     #[must_use]
     pub fn from_data_source(ds: &DataSource) -> Arc<Self> {
+        let partitioned = ds
+            .table_info
+            .as_ref()
+            .is_some_and(|info| info.read().get_partition_info().is_some());
         Arc::new(Self {
-            pruning_conds: ds.all_conds.clone(),
+            pruning_conds: if partitioned { ds.all_conds.clone() } else { Vec::new() },
+            pruning_conds_memory: ds.all_conds.iter().map(Expression::memory_usage).sum(),
             partition_names: ds
                 .partition_names
                 .iter()
@@ -72,11 +81,7 @@ impl PhysPlanPartInfo {
     #[must_use]
     pub fn memory_usage(&self) -> i64 {
         GO_EMPTY_PARTITION_INFO_SIZE
-            + self
-                .pruning_conds
-                .iter()
-                .map(Expression::memory_usage)
-                .sum::<i64>()
+            + self.pruning_conds_memory
             + self
                 .partition_names
                 .iter()
@@ -106,18 +111,24 @@ fn reconstructed_names_memory(ds: &DataSource) -> i64 {
         .as_ref()
         .map_or(CI_STR, |info| cistr(info.name.original(), info.name.lowercase()));
     let database = lowered(&ds.db_name);
-    let columns: std::collections::HashMap<i64, i64> = table_info
-        .as_ref()
-        .map(|info| {
-            info.columns
-                .iter_deref()
-                .map(|column| {
-                    let column = column.read();
-                    (column.id, cistr(column.name.original(), column.name.lowercase()))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    // The table's columns in stored order: `TblCols` follows it, so a cursor
+    // finds each name without building a map.
+    let infos = table_info.as_ref().map(|info| &info.columns);
+    let mut cursor = 0;
+    let mut column_name = |id: i64| -> Option<i64> {
+        let infos = infos?;
+        let count = infos.len();
+        for step in 0..count {
+            let position = (cursor + step) % count;
+            let column = infos.get(position)?;
+            let column = column.read();
+            if column.id == id {
+                cursor = position + 1;
+                return Some(cistr(column.name.original(), column.name.lowercase()));
+            }
+        }
+        None
+    };
     let mut sum = 0;
     for column in ds.table_columns.iter() {
         let extra = match column.id {
@@ -128,7 +139,7 @@ fn reconstructed_names_memory(ds: &DataSource) -> i64 {
         };
         sum += match extra {
             Some(name) => CI_STR + 2 * lowered(name) + database + table + FLAGS,
-            None => match columns.get(&column.id) {
+            None => match column_name(column.id) {
                 Some(name) => 2 * name + database + 2 * table + FLAGS,
                 None => {
                     return ds

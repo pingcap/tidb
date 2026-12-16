@@ -85,18 +85,22 @@ pub enum ColumnDefault {
 }
 
 /// The serialization-relevant fields of a text-protocol column definition.
+///
+/// The names are shared strings (Go's are immutable string views): a short
+/// name is stored inline and a long one by reference count, so building the
+/// column definitions of a result allocates nothing per column.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ColumnInfo {
     /// Database/schema name.
-    pub schema: String,
+    pub schema: smol_str::SmolStr,
     /// Display table name.
-    pub table: String,
+    pub table: smol_str::SmolStr,
     /// Original table name.
-    pub org_table: String,
+    pub org_table: smol_str::SmolStr,
     /// Display column name.
-    pub name: String,
+    pub name: smol_str::SmolStr,
     /// Original column name.
-    pub org_name: String,
+    pub org_name: smol_str::SmolStr,
     /// Maximum field width advertised to the client.
     pub column_length: u32,
     /// Column charset/collation identifier.

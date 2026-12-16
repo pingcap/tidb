@@ -379,8 +379,8 @@ pub(crate) fn table_path_handle(source: &DataSource) -> (Option<Column>, tidb_da
     let handle_type = handle_column
         .as_ref()
         .and_then(|column| column.ret_type.clone())
-        .unwrap_or_else(|| tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong));
-    (handle_column, handle_type)
+        .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)));
+    (handle_column, handle_type.into_inner())
 }
 
 /// Derive a table alternative from its own conditions without applying the

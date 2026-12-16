@@ -374,7 +374,7 @@ fn resolve_projection(root: &mut LogicalPlan, path: &[usize]) -> Result<bool, Pl
     let mut schema = plan_projection.base.base.schema().cloned().unwrap_or_default();
     for idx in matched_projections {
         plan_projection.exprs[idx] = Expression::Column(score_column.clone());
-        schema.columns[idx].ret_type = Some(fts_score_type());
+        schema.columns[idx].ret_type = Some(tidb_datatype::SharedFieldType::new(fts_score_type()));
     }
     plan_projection.base.base.set_schema(Some(schema));
     if let Some(FtsPushDown { query_info, .. }) = &mut data_source_at(root, path).fts_push_down {

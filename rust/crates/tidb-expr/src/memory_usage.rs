@@ -120,7 +120,7 @@ impl Constant {
             + self.hashcode_capacity() as i64
             + self
                 .ret_type
-                .as_ref()
+                .as_deref()
                 .map_or(0, |ret_type| ret_type.memory_usage() as i64)
     }
 }
@@ -134,7 +134,7 @@ impl ScalarFunction {
     pub fn memory_usage(&self) -> i64 {
         let ret_type = self
             .ret_type
-            .as_ref()
+            .as_deref()
             .map_or(0, |ret_type| ret_type.memory_usage() as i64);
         let (charset, collation) = self.collation.charset_and_collation();
         GO_EMPTY_SCALAR_FUNCTION_SIZE

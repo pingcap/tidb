@@ -66,7 +66,7 @@ fn data_source_orders(source: &super::DataSource, inherited_fixed: &[i64]) -> Ve
             if let Some(handle) = source.handle_cols.first().filter(|_| source.pk_is_handle()) {
                 let unsigned = handle
                     .ret_type
-                    .as_ref()
+                    .as_deref()
                     .is_some_and(|field_type| {
                         field_type.has_flag(tidb_datatype::FieldTypeFlags::UNSIGNED)
                     });

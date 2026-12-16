@@ -262,6 +262,41 @@ impl crate::Visitable for RevokeStmt {
         let _ = users;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            privileges,
+            object_type,
+            level,
+            users,
+        } = self;
+        for value in privileges.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        if let Some(value) = object_type.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        if !crate::Visitable::accept_ref(level, visitor) {
+            return false;
+        }
+        for value in users.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        let _ = privileges;
+        let _ = object_type;
+        let _ = level;
+        let _ = users;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for GrantStmt {
@@ -308,6 +343,50 @@ impl crate::Visitable for GrantStmt {
         let _ = with_grant;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            privileges,
+            object_type,
+            level,
+            users,
+            tls_options,
+            with_grant,
+        } = self;
+        for value in privileges.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        if let Some(value) = object_type.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        if !crate::Visitable::accept_ref(level, visitor) {
+            return false;
+        }
+        for value in users.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        for value in tls_options.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        let _ = privileges;
+        let _ = object_type;
+        let _ = level;
+        let _ = users;
+        let _ = tls_options;
+        let _ = with_grant;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for GrantProxyStmt {
@@ -333,10 +412,48 @@ impl crate::Visitable for GrantProxyStmt {
         let _ = with_grant;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            local_user,
+            external_users,
+            with_grant,
+        } = self;
+        if !crate::Visitable::accept_ref(local_user, visitor) {
+            return false;
+        }
+        for value in external_users.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        let _ = local_user;
+        let _ = external_users;
+        let _ = with_grant;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for GrantPrivilege {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            name,
+            columns,
+            dynamic,
+        } = self;
+        let _ = name;
+        let _ = columns;
+        let _ = dynamic;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -364,10 +481,39 @@ impl crate::Visitable for ObjectTypeType {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Table => {}
+            Self::Function => {}
+            Self::Procedure => {}
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for GrantLevel {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Global => {}
+            Self::Database(field_0) => {
+                let _ = field_0;
+            }
+            Self::Table { database, table } => {
+                let _ = database;
+                let _ = table;
+            }
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }

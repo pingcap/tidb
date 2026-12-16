@@ -374,7 +374,7 @@ mod tests {
                 ..tidb_model::IndexInfo::default()
             })]);
         }
-        LogicalPlan::DataSource(source)
+        LogicalPlan::DataSource(Box::new(source))
     }
 
     #[test]
@@ -408,19 +408,19 @@ mod tests {
             .base
             .set_output_names(vec![field_name("t1", "a"), field_name("t2", "a")]);
         join_base.set_children(vec![left, right]);
-        let join = LogicalPlan::Join(LogicalJoin::new(join_base, LogicalJoinType::Inner));
+        let join = LogicalPlan::Join(Box::new(LogicalJoin::new(join_base, LogicalJoinType::Inner)));
 
         let mut topn_base = BaseLogicalPlan::new(&allocator, LogicalTopN::TYPE, 1);
         topn_base
             .base
             .set_schema(Some(Schema::new(vec![column(1), column(2)])));
         topn_base.set_children(vec![join]);
-        let topn = LogicalPlan::TopN(LogicalTopN::new(
+        let topn = LogicalPlan::TopN(Box::new(LogicalTopN::new(
             topn_base,
             vec![ByItems::new(Expression::Column(column(1)), false)],
             0,
             1,
-        ));
+        )));
 
         let mut context = crate::test_support::test_context(&allocator);
         context.join_reorder_threshold = 0;

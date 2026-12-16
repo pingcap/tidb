@@ -178,6 +178,18 @@ impl crate::Visitable for SetStmt {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        for variable in &self.variables {
+            if !crate::Visitable::accept_ref(variable, visitor) {
+                return false;
+            }
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for VariableAssignment {
@@ -187,6 +199,17 @@ impl crate::Visitable for VariableAssignment {
         }
         // Go `VariableAssignment.Accept` visits `Value` only.
         if !crate::Visitable::accept(&mut self.value, visitor) {
+            return false;
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        // Go `VariableAssignment.Accept` visits `Value` only.
+        if !crate::Visitable::accept_ref(&self.value, visitor) {
             return false;
         }
         visitor.leave(self)
@@ -202,10 +225,28 @@ impl crate::Visitable for SetResourceGroupStmt {
         let _ = name;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { name } = self;
+        let _ = name;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for SetSessionStatesStmt {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { session_states } = self;
+        let _ = session_states;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }

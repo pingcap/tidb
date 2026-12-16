@@ -435,7 +435,7 @@ impl LogicalAggregation {
                 base: tidb_expression_aggregation::BaseFuncDesc {
                     name: name.to_owned(),
                     args: vec![Expression::Constant(one)],
-                    ret_type: ret_type.clone(),
+                    ret_type: ret_type.clone().into_inner(),
                 },
                 mode: AggFunctionMode::Complete,
                 has_distinct: false,

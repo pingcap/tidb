@@ -336,6 +336,35 @@ impl crate::Visitable for TrafficStmt {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Capture { dir, options } => {
+                for value in options.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = dir;
+                let _ = options;
+            }
+            Self::Replay { dir, options } => {
+                for value in options.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = dir;
+                let _ = options;
+            }
+            Self::ShowJobs => {}
+            Self::CancelJobs => {}
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for TrafficCaptureOption {
@@ -356,10 +385,49 @@ impl crate::Visitable for TrafficCaptureOption {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Duration(field_0) => {
+                let _ = field_0;
+            }
+            Self::EncryptionMethod(field_0) => {
+                let _ = field_0;
+            }
+            Self::Compress(field_0) => {
+                let _ = field_0;
+            }
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for TrafficReplayOption {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::User(field_0) => {
+                let _ = field_0;
+            }
+            Self::Password(field_0) => {
+                let _ = field_0;
+            }
+            Self::Speed(field_0) => {
+                let _ = field_0;
+            }
+            Self::ReadOnly(field_0) => {
+                let _ = field_0;
+            }
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -406,6 +474,31 @@ impl crate::Visitable for RefreshStatsStmt {
         let _ = cluster_wide;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            objects,
+            mode,
+            cluster_wide,
+        } = self;
+        for value in objects.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        if let Some(value) = mode.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        let _ = objects;
+        let _ = mode;
+        let _ = cluster_wide;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for RefreshStatsMode {
@@ -419,10 +512,38 @@ impl crate::Visitable for RefreshStatsMode {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Lite => {}
+            Self::Full => {}
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for StatsObject {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Table { database, table } => {
+                let _ = database;
+                let _ = table;
+            }
+            Self::Database(field_0) => {
+                let _ = field_0;
+            }
+            Self::Global => {}
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }

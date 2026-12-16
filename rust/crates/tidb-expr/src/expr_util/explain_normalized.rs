@@ -97,7 +97,7 @@ pub fn scalar_func_explain_normalized_info(function: &ScalarFunction) -> String 
         for arg in args {
             buffer.push_str(&explain_normalized_info(arg));
             buffer.push_str(", ");
-            if let Some(ret_type) = function.ret_type.as_ref() {
+            if let Some(ret_type) = function.ret_type.as_deref() {
                 buffer.push_str(&ret_type.source_string());
             }
         }
@@ -143,7 +143,7 @@ pub fn explain_normalized_info4_in_list(function: &ScalarFunction) -> String {
             for arg in args {
                 buffer.push_str(&explain_normalized_info_4_in_list(arg));
                 buffer.push_str(", ");
-                if let Some(ret_type) = function.ret_type.as_ref() {
+                if let Some(ret_type) = function.ret_type.as_deref() {
                     buffer.push_str(&ret_type.source_string());
                 }
             }

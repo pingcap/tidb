@@ -74,7 +74,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .and_then(PhysicalPlan::schema)
             .zip(insert_select.as_ref());
         let expressions = self.build_insert_expressions(insert, &target, select)?;
-        Ok(PhysicalPlan::Dml(PhysicalDmlRoot {
+        Ok(PhysicalPlan::Dml(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalDmlRoot {
             base,
             go_operator: "Insert".to_owned(),
             select_plan,
@@ -83,7 +83,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             insert_expressions: Some(expressions),
             plan_id,
             ..Default::default()
-        }))
+        })))
     }
 
     /// Go `PlanBuilder.buildSelectPlanOfInsert`: extend the AST temporarily,

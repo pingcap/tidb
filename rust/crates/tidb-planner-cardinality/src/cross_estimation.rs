@@ -190,7 +190,7 @@ pub fn cross_estimate_row_count(
     expression_evaluator: &tidb_ranger::points::ExpressionEvaluator<'_>,
     estimator_options: EstimatorOptions,
 ) -> (f64, bool, f64) {
-    let Some(field_type) = column.ret_type.as_ref() else {
+    let Some(field_type) = column.ret_type.as_deref() else {
         return (0.0, false, correlation);
     };
     let (access_conditions, remained_conditions) =

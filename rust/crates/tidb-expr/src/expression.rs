@@ -82,7 +82,7 @@ pub enum Expression {
     ScalarFunction(ScalarFunction),
     /// Plain EXPLAIN's unevaluated subquery output (Go
     /// `*core.ScalarSubQueryExpr`).
-    ScalarSubQuery(ScalarSubQueryExpr),
+    ScalarSubQuery(Box<ScalarSubQueryExpr>),
 }
 
 /// Go `ExpressionsSemanticEqual`: compare expression trees using their
@@ -555,11 +555,11 @@ fn proof_from_constant(constant: &Constant) -> NullRejectProof {
 /// propagation.
 fn ret_type_mut(expr: &mut Expression) -> Option<&mut FieldType> {
     match expr {
-        Expression::Column(column) => column.ret_type.as_mut(),
-        Expression::Constant(constant) => constant.ret_type.as_mut(),
-        Expression::CorrelatedColumn(column) => column.column.ret_type.as_mut(),
-        Expression::ScalarFunction(function) => function.ret_type.as_mut(),
-        Expression::ScalarSubQuery(subquery) => subquery.constant.ret_type.as_mut(),
+        Expression::Column(column) => column.ret_type.as_deref_mut(),
+        Expression::Constant(constant) => constant.ret_type.as_deref_mut(),
+        Expression::CorrelatedColumn(column) => column.column.ret_type.as_deref_mut(),
+        Expression::ScalarFunction(function) => function.ret_type.as_deref_mut(),
+        Expression::ScalarSubQuery(subquery) => subquery.constant.ret_type.as_deref_mut(),
     }
 }
 

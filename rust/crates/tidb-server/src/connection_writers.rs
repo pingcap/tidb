@@ -139,11 +139,11 @@ pub(crate) fn prepared_statement_id(payload: &[u8]) -> Result<u32, &'static str>
 
 pub(crate) fn prepared_parameter_column() -> ColumnInfo {
     ColumnInfo {
-        schema: String::new(),
-        table: String::new(),
-        org_table: String::new(),
-        name: "?".to_owned(),
-        org_name: String::new(),
+        schema: Default::default(),
+        table: Default::default(),
+        org_table: Default::default(),
+        name: "?".into(),
+        org_name: Default::default(),
         column_length: 20,
         charset: BINARY_DEFAULT_COLLATION_ID,
         flag: 0,

@@ -210,7 +210,7 @@ impl OwnedRewrite for DeriveTopN<'_, '_> {
                 desc: item.desc,
             })
             .collect();
-        let mut topn = LogicalPlan::TopN(derived);
+        let mut topn = LogicalPlan::TopN(Box::new(derived));
         topn.set_children(vec![grand_child]);
         window_node.set_children(vec![topn]);
         node.set_children(vec![window_node]);

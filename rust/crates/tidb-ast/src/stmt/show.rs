@@ -588,6 +588,23 @@ impl crate::Visitable for ShowStmt {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        if let Some(pattern) = self.pattern.as_ref() {
+            if !crate::Visitable::accept_ref(pattern, visitor) {
+                return false;
+            }
+        }
+        if let Some(r#where) = self.r#where.as_ref() {
+            if !crate::Visitable::accept_ref(r#where, visitor) {
+                return false;
+            }
+        }
+        visitor.leave(self)
+    }
 }
 
 /// Go `ast.ProfileType*`: one `SHOW PROFILE` metric selector.
@@ -631,6 +648,24 @@ impl ShowProfileType {
 
 impl crate::Visitable for ShowProfileType {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Cpu => {}
+            Self::Memory => {}
+            Self::BlockIo => {}
+            Self::ContextSwitches => {}
+            Self::PageFaults => {}
+            Self::Ipc => {}
+            Self::Swaps => {}
+            Self::Source => {}
+            Self::All => {}
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }

@@ -180,8 +180,9 @@ enum Task<D> {
     /// A node that has not been descended into, with what its parent asked.
     Enter(LogicalPlan, D),
     /// A node whose children have been MOVED OUT and which is waiting for
-    /// `usize` results to appear on the `done` stack.
-    Exit(LogicalPlan, usize),
+    /// `usize` results to appear on the `done` stack; the vector is its
+    /// emptied child list, kept to hold the rewritten children again.
+    Exit(LogicalPlan, usize, Vec<LogicalPlan>),
 }
 
 /// Rewrites `root` bottom-up with `rewrite`, without recursion.
@@ -196,8 +197,9 @@ where
     R: OwnedRewrite,
     R::Down: Default,
 {
-    let mut work: Vec<Task<R::Down>> = vec![Task::Enter(root, down)];
-    let mut done: Vec<(LogicalPlan, R::Up)> = Vec::new();
+    let mut work: Vec<Task<R::Down>> = Vec::with_capacity(16);
+    work.push(Task::Enter(root, down));
+    let mut done: Vec<(LogicalPlan, R::Up)> = Vec::with_capacity(16);
 
     while let Some(task) = work.pop() {
         match task {
@@ -209,21 +211,22 @@ where
                         // Park the parent WITHOUT its children; the children
                         // are pushed as their own work items. This is the step
                         // a read-only visitor never has to take.
-                        let children = node.base_mut().take_children();
+                        let mut children = node.base_mut().take_children();
                         let child_count = children.len();
                         downs.resize_with(child_count, R::Down::default);
-                        work.push(Task::Exit(node, child_count));
-                        for (child, child_down) in children.into_iter().zip(downs).rev() {
-                            work.push(Task::Enter(child, child_down));
+                        let enters = children.drain(..).zip(downs).rev().map(|(child, down)| Task::Enter(child, down));
+                        let exit = work.len();
+                        work.push(Task::Exit(node, child_count, Vec::new()));
+                        work.extend(enters);
+                        if let Task::Exit(_, _, buffer) = &mut work[exit] {
+                            *buffer = children;
                         }
                     }
                 }
             }
-            Task::Exit(mut node, child_count) => {
-                let finished = done.split_off(done.len() - child_count);
-                let mut children = Vec::with_capacity(child_count);
+            Task::Exit(mut node, child_count, mut children) => {
                 let mut ups = Vec::with_capacity(child_count);
-                for (child, up) in finished {
+                for (child, up) in done.drain(done.len() - child_count..) {
                     children.push(child);
                     ups.push(up);
                 }

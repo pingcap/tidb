@@ -205,7 +205,7 @@ fn the_second_execute_of_a_cacheable_statement_reports_a_hit() {
         let info =
             tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 41).unwrap();
         let plan = tidb_plancodec::decode_binary_plan_for_connection(
-            info.brief_binary_plan.clone(),
+            info.brief_binary_plan.get().to_string(),
             "row",
             true,
         )

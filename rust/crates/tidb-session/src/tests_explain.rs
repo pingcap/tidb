@@ -365,12 +365,32 @@ fn the_brief_plan_is_encoded_outside_the_process_plan_lock() {
     let session = Session::new();
     let cell = Arc::clone(&session.process_plan_info);
     let probe = Arc::clone(&cell);
-    cell.lock().unwrap().brief_plan_source = Some(tidb_stmtctx::BriefPlanSource(Arc::new(move || {
-        assert!(probe.try_lock().is_ok(), "the process plan cell is locked while the brief plan encodes");
-        "plan".to_owned()
-    })));
+    let encodings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&encodings);
+    {
+        let mut locked = cell.lock().unwrap();
+        locked.brief_binary_plan = tidb_stmtctx::process_plan::BriefPlan::text("start".to_owned());
+        locked.brief_plan_source = Some(tidb_stmtctx::BriefPlanSource(Arc::new(move || {
+            assert!(probe.try_lock().is_ok(), "the process plan cell is locked while the brief plan encodes");
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            "plan".to_owned()
+        })));
+    }
     session.materialize_brief_binary_plan_if_pending();
-    assert_eq!(cell.lock().unwrap().brief_binary_plan, "plan");
+    // Go `SetProcessInfo`'s retention check asks for emptiness under the
+    // lock: it must not encode.
+    assert!(!cell.lock().unwrap().brief_binary_plan.is_empty());
+    let published = cell.lock().unwrap().brief_binary_plan.clone();
+    assert_eq!(&*published.get(), "plan");
+    assert_eq!(&*published.get(), "plan");
+    assert_eq!(encodings.load(std::sync::atomic::Ordering::Relaxed), 1, "encoded once, by the first reader");
+
+    // An empty start text stays empty: the re-encoding never runs.
+    let session = Session::new();
+    session.process_plan_info.lock().unwrap().brief_plan_source =
+        Some(tidb_stmtctx::BriefPlanSource(Arc::new(|| panic!("an empty brief plan must not re-encode"))));
+    session.materialize_brief_binary_plan_if_pending();
+    assert!(session.process_plan_info.lock().unwrap().brief_binary_plan.is_empty());
 }
 
 #[test]
@@ -394,7 +414,7 @@ fn ordinary_execution_publishes_the_brief_binary_plan() {
     session.run("SELECT * FROM src USE INDEX ()").unwrap();
     let select_info = tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 41)
         .expect("registered process");
-    let select_plan = select_info.brief_binary_plan.clone();
+    let select_plan = select_info.brief_binary_plan.get().to_string();
     let select_rows =
         tidb_plancodec::decode_binary_plan_for_connection(select_plan, "row", true).unwrap();
     assert!(
@@ -418,7 +438,8 @@ fn ordinary_execution_publishes_the_brief_binary_plan() {
     let insert_plan = tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 41)
         .expect("registered process")
         .brief_binary_plan
-        .clone();
+        .get()
+        .to_string();
     let insert_rows =
         tidb_plancodec::decode_binary_plan_for_connection(insert_plan, "row", true).unwrap();
     assert!(
@@ -5982,7 +6003,7 @@ fn binary_prepared_execution_keeps_plan_detail_out_of_the_process_list() {
         .unwrap();
     let info = tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 42)
         .expect("registered process");
-    let kept = tidb_plancodec::decode_binary_plan_for_connection(info.brief_binary_plan.clone(), "row", false)
+    let kept = tidb_plancodec::decode_binary_plan_for_connection(info.brief_binary_plan.get().to_string(), "row", false)
         .unwrap();
     assert_eq!(kept[0][0], "Insert_1", "{kept:?}");
     assert_eq!(info.index_names, ["src:ia"]);
@@ -6010,7 +6031,7 @@ fn the_brief_plan_carries_the_commit_stats_of_an_autocommit_write() {
     session.run("UPDATE brief_commit SET b = 1 WHERE a = 1").unwrap();
     let info = tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 44).unwrap();
     let rows =
-        tidb_plancodec::decode_binary_plan_for_connection(info.brief_binary_plan.clone(), "row", false)
+        tidb_plancodec::decode_binary_plan_for_connection(info.brief_binary_plan.get().to_string(), "row", false)
             .unwrap();
     let root = rows.iter().find(|row| row[0].starts_with("Update")).unwrap();
     assert!(root[5].contains(", commit_txn: {prewrite:"), "{root:?}");
@@ -6058,7 +6079,7 @@ fn prepared_explain_constants_follow_current_parameters() {
             let info = tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 43)
                 .unwrap();
             let rows = tidb_plancodec::decode_binary_plan_for_connection(
-                info.brief_binary_plan.clone(),
+                info.brief_binary_plan.get().to_string(),
                 "row",
                 false,
             )
@@ -6139,7 +6160,7 @@ fn prepared_explain_index_probe_strings_match_go() {
             let info = tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 44)
                 .unwrap();
             let rows = tidb_plancodec::decode_binary_plan_for_connection(
-                info.brief_binary_plan.clone(),
+                info.brief_binary_plan.get().to_string(),
                 "row",
                 false,
             )

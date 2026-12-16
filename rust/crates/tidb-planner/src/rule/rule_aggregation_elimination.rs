@@ -345,7 +345,7 @@ impl OwnedRewrite for AggregationEliminate<'_, '_> {
         base.base.set_output_names(output_names);
         base.set_children(children);
         (
-            LogicalPlan::Projection(LogicalProjection::new(base, expressions)),
+            LogicalPlan::Projection(Box::new(LogicalProjection::new(base, expressions))),
             // Go returns the children's `planChanged` value here; replacing
             // the aggregation itself does not set it.
             child_changed,

@@ -133,19 +133,19 @@ impl TableNameCollector {
     }
 }
 
-impl Visitor for TableNameCollector {
-    fn enter(&mut self, node: &mut dyn Any) -> bool {
-        if let Some(table_ref) = node.downcast_mut::<tidb_ast::TableRef>() {
+impl tidb_ast::VisitorRef for TableNameCollector {
+    fn enter(&mut self, node: &dyn Any) -> bool {
+        if let Some(table_ref) = node.downcast_ref::<tidb_ast::TableRef>() {
             let path = table_ref.name.clone();
             self.push(&path);
         }
         false
     }
 
-    fn leave(&mut self, node: &mut dyn Any) -> bool {
+    fn leave(&mut self, node: &dyn Any) -> bool {
         // Go `InsertStmt.Accept` visits the SELECT source, then the target
         // `TableName`, which this AST keeps as a bare path.
-        if let Some(insert) = node.downcast_mut::<tidb_ast::InsertStmt>() {
+        if let Some(insert) = node.downcast_ref::<tidb_ast::InsertStmt>() {
             let path = insert.table.clone();
             self.push(&path);
         }
@@ -155,9 +155,9 @@ impl Visitor for TableNameCollector {
 
 /// Go `bindinfo.CollectTableNames`.
 pub fn collect_table_names(stmt: &Stmt) -> Vec<(String, String)> {
-    let mut stmt = stmt.clone();
+    
     let mut collector = TableNameCollector { names: Vec::new() };
-    stmt.accept(&mut collector);
+    tidb_ast::Visitable::accept_ref(stmt, &mut collector);
     collector.names
 }
 

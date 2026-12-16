@@ -177,7 +177,7 @@ pub fn get_proj(
         .collect();
     let output_names = child.output_names_shared().cloned();
     let query_block_offset = child.base().base.query_block_offset();
-    let owned = std::mem::replace(child, LogicalPlan::TableDual(LogicalTableDual::default()));
+    let owned = std::mem::replace(child, LogicalPlan::TableDual(Box::new(LogicalTableDual::default())));
     let mut projection = LogicalProjection::new(
         BaseLogicalPlan::new(ctx.allocator, "Projection", query_block_offset),
         expressions,
@@ -185,7 +185,7 @@ pub fn get_proj(
     projection.base.base.set_schema_shared(Some(schema));
     projection.base.base.set_output_names_shared(output_names);
     projection.base.set_children(vec![owned]);
-    *child = LogicalPlan::Projection(projection);
+    *child = LogicalPlan::Projection(Box::new(projection));
     Ok(())
 }
 
@@ -1445,7 +1445,7 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
                         );
                         projection.base.base.set_schema(Some(schema.clone()));
                         projection.base.set_children(vec![child]);
-                        LogicalPlan::Projection(projection)
+                        LogicalPlan::Projection(Box::new(projection))
                     })
                     .collect();
                 node.set_children(children);
@@ -1853,7 +1853,7 @@ impl OwnedRewrite for PushDownTopN<'_> {
                     by_items,
                 );
                 sort.base.set_children(vec![node]);
-                (LogicalPlan::Sort(sort), ())
+                (LogicalPlan::Sort(Box::new(sort)), ())
             }
             // Go bodies that return the child: swap this operator out for its
             // single child, optionally with a TopN re-attached above it.

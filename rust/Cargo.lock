@@ -13145,6 +13145,7 @@ dependencies = [
 name = "tidb-planner-util"
 version = "0.0.0"
 dependencies = [
+ "smallvec",
  "tidb-allocator-stats",
  "tidb-ast",
  "tidb-cgroup",
@@ -14316,6 +14317,7 @@ dependencies = [
 name = "tidb-server-internal-column"
 version = "0.0.0"
 dependencies = [
+ "smol_str",
  "tidb-allocator-stats",
  "tidb-cgroup",
  "tidb-dev-unify",
