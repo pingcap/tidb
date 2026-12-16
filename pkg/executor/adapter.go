@@ -2933,6 +2933,9 @@ func (a *ExecStmt) prepareRunaway(ctx context.Context, rm *runaway.Manager) (con
 		ru = util.NewRUDetails()
 	}
 	w := checker.NewWriteChecker(ctx, ru, func() {
+		// The background monitor runs in a separate goroutine, so it cannot
+		// return an error to the executor. Context cancellation alone won't
+		// interrupt SLEEP(), which polls SQLKiller.
 		vars.SQLKiller.SendKillSignal(sqlkiller.RunawayQueryExceeded)
 	}, switchGroup)
 	a.writeRunaway, sc.RunawayChecker = w, w

@@ -39,7 +39,7 @@ type Checker struct {
 	manager           *Manager
 	resourceGroupName string
 	originalSQL       string
-	sampleSQL         string
+	sampleSQL         string // Normalized for writes to keep SQL literals out of runaway event records.
 	sqlDigest         string
 	planDigest        string
 
