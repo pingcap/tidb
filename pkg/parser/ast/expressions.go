@@ -1735,11 +1735,20 @@ func (n *SetCollationExpr) Accept(v Visitor) (Node, bool) {
 }
 
 type exprCleaner struct {
-	// for Text Position clean.
-	oldTextPos []int
-	restore    bool
+	// Source-text state (position, text and its encoding cache) of each node, cleared for the comparison.
+	oldText []node
+	restore bool
 	// for Name.O clean, ast.FuncCallExpr should be case-insensitive.
 	oldOriginFuncName []string
+}
+
+// textHolder is implemented by every Node that embeds node.
+type textHolder interface {
+	textState() *node
+}
+
+func (n *node) textState() *node {
+	return n
 }
 
 func (e *exprCleaner) BeginRestore() {
@@ -1748,16 +1757,29 @@ func (e *exprCleaner) BeginRestore() {
 
 func (e *exprCleaner) Enter(n Node) bool {
 	if e.restore {
-		n.SetOriginTextPosition(e.oldTextPos[0])
-		e.oldTextPos = e.oldTextPos[1:]
+		if h, ok := n.(textHolder); ok {
+			*h.textState() = e.oldText[0]
+		} else {
+			n.SetOriginTextPosition(e.oldText[0].offset)
+		}
+		e.oldText = e.oldText[1:]
 		if f, ok := n.(*FuncCallExpr); ok {
 			f.FnName.O = e.oldOriginFuncName[0]
 			e.oldOriginFuncName = e.oldOriginFuncName[1:]
 		}
 		return false
 	}
-	e.oldTextPos = append(e.oldTextPos, n.OriginTextPosition())
-	n.SetOriginTextPosition(0)
+	// The source text and its position say how an expression was written, not
+	// what it is: `a+1` in a select list carries no text, while the same `a+1`
+	// inside `GROUP BY (a+1)` keeps "a+1" from the parentheses rule.
+	if h, ok := n.(textHolder); ok {
+		state := h.textState()
+		e.oldText = append(e.oldText, *state)
+		*state = node{}
+	} else {
+		e.oldText = append(e.oldText, node{offset: n.OriginTextPosition()})
+		n.SetOriginTextPosition(0)
+	}
 	if f, ok := n.(*FuncCallExpr); ok {
 		e.oldOriginFuncName = append(e.oldOriginFuncName, f.FnName.O)
 		f.FnName.O = f.FnName.L
