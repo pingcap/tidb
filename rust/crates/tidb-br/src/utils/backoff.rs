@@ -108,7 +108,7 @@ impl RetryState {
             self.retry_times = self.max_retry;
         }
         let backoff = self.next_backoff;
-        self.next_backoff = (self.next_backoff * 2).min(self.max_backoff);
+        self.next_backoff = self.next_backoff.saturating_mul(2).min(self.max_backoff);
         backoff
     }
     /// Go `GiveUp`.
@@ -491,7 +491,7 @@ impl BackoffStrategy for BackoffStrategyImpl {
 
 impl BackoffStrategyImpl {
     fn do_backoff(&mut self) {
-        self.delay_time *= 2;
+        self.delay_time = self.delay_time.saturating_mul(2);
         self.remaining_attempts -= 1;
     }
 
