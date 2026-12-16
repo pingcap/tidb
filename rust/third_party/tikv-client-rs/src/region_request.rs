@@ -1792,4 +1792,49 @@ mod send_req_tests {
         assert_eq!(target, None, "short-circuiting interceptor did not reach transport");
         assert_eq!(sent.load(AtomicOrdering::SeqCst), 0);
     }
+
+    #[tokio::test]
+    async fn the_sender_retries_batch_connection_errors() {
+        for message in [
+            "no available connections",
+            "batch client closed",
+            "BatchCommands stream request channel closed",
+            "BatchCommands response stream closed",
+        ] {
+            let sent = Arc::new(AtomicUsize::new(0));
+            let counter = sent.clone();
+            let pd = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+                move |_request: &dyn Any| {
+                    let attempt = counter.fetch_add(1, AtomicOrdering::SeqCst);
+                    if attempt == 0 {
+                        Err(crate::Error::Connection {
+                            source: Box::new(crate::Error::StringError(message.to_owned())),
+                            address: "store-1:20160".to_owned(),
+                            version: 1,
+                        })
+                    } else {
+                        Ok(Box::new(coprocessor::Response {
+                            data: b"recovered".to_vec().into(),
+                            ..Default::default()
+                        }) as Box<dyn Any>)
+                    }
+                },
+            )));
+            let backoffer = Arc::new(tokio::sync::Mutex::new(
+                crate::retry::RetryBackoffer::new(crate::async_util::Cancellation::default(), 1_000),
+            ));
+            let response = send_req(
+                pd,
+                Keyspace::Disable,
+                request_to_region1(0),
+                Arc::clone(&backoffer),
+                std::time::Duration::from_secs(1),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("expected retry on {message:?}, got {err}"));
+            assert_eq!(&response.data[..], b"recovered", "{message}");
+            assert_eq!(sent.load(AtomicOrdering::SeqCst), 2, "{message}");
+            assert!(backoffer.lock().await.total_sleep_ms() > 0, "{message}");
+        }
+    }
 }

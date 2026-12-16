@@ -461,7 +461,7 @@ fn is_transaction_transport_error(error: &Error) -> bool {
             errors.iter().any(is_transaction_transport_error)
         }
         Error::PessimisticLockError { inner, .. } => is_transaction_transport_error(inner),
-        _ => false,
+        other => crate::request::plan::is_batch_transport_error(other),
     }
 }
 

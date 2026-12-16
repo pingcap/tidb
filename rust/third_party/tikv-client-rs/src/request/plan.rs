@@ -1070,8 +1070,24 @@ impl<Req: KvRequest + StoreRequest> StoreRequest for Dispatch<Req> {
 pub(crate) const MULTI_REGION_CONCURRENCY: usize = 16;
 const MULTI_STORES_CONCURRENCY: usize = 16;
 
+pub(crate) fn is_batch_transport_error(e: &Error) -> bool {
+    match e {
+        Error::StringError(message) => matches!(
+            message.as_str(),
+            "no available connections"
+                | "batch client closed"
+                | "batchConn closed"
+                | "BatchCommands stream request channel closed"
+                | "BatchCommands response stream closed"
+        ),
+        Error::Connection { source, .. } => is_batch_transport_error(source),
+        _ => false,
+    }
+}
+
 pub(crate) fn is_grpc_error(e: &Error) -> bool {
     matches!(e, Error::GrpcAPI(_) | Error::Grpc(_))
+        || is_batch_transport_error(e)
         || matches!(e, Error::Connection { source, .. } if is_grpc_error(source))
 }
 
