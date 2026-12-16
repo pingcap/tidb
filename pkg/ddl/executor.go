@@ -23,6 +23,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -3546,12 +3547,15 @@ func (e *executor) DropTablePartition(ctx sessionctx.Context, ident ast.Ident, s
 }
 
 func checkFieldTypeCompatible(ft *types.FieldType, other *types.FieldType) bool {
-	// int(1) could match the type with int(8)
+	// Integer display widths may differ. A BIT length must match for either
+	// validation mode, even when both lengths fit in the same number of bytes.
+	lengthCompatible := ft.GetFlen() == other.GetFlen() ||
+		(ft.GetType() != mysql.TypeBit && ft.StorageLength() != types.VarStorageLen)
 	partialEqual := ft.GetType() == other.GetType() &&
 		ft.GetDecimal() == other.GetDecimal() &&
 		ft.GetCharset() == other.GetCharset() &&
 		ft.GetCollate() == other.GetCollate() &&
-		(ft.GetFlen() == other.GetFlen() || ft.StorageLength() != types.VarStorageLen) &&
+		lengthCompatible &&
 		mysql.HasUnsignedFlag(ft.GetFlag()) == mysql.HasUnsignedFlag(other.GetFlag()) &&
 		mysql.HasAutoIncrementFlag(ft.GetFlag()) == mysql.HasAutoIncrementFlag(other.GetFlag()) &&
 		mysql.HasNotNullFlag(ft.GetFlag()) == mysql.HasNotNullFlag(other.GetFlag()) &&
@@ -3588,7 +3592,7 @@ func checkTiFlashReplicaCompatible(source *model.TiFlashReplicaInfo, target *mod
 	return true
 }
 
-func checkTableDefCompatible(source *model.TableInfo, target *model.TableInfo) error {
+func checkTableDefCompatible(source, target *model.TableInfo, withValidation bool) error {
 	// check temp table
 	if target.TempTableType != model.TempTableNone {
 		return errors.Trace(dbterror.ErrPartitionExchangeTempTable.FastGenByArgs(target.Name))
@@ -3606,12 +3610,13 @@ func checkTableDefCompatible(source *model.TableInfo, target *model.TableInfo) e
 		!checkTiFlashReplicaCompatible(source.TiFlashReplica, target.TiFlashReplica) {
 		return errors.Trace(dbterror.ErrTablesDifferentMetadata)
 	}
-	if len(source.Cols()) != len(target.Cols()) {
+	sourceCols, targetCols := source.Cols(), target.Cols()
+	if len(sourceCols) != len(targetCols) {
 		return errors.Trace(dbterror.ErrTablesDifferentMetadata)
 	}
 	// Col compatible check
-	for i, sourceCol := range source.Cols() {
-		targetCol := target.Cols()[i]
+	for i, sourceCol := range sourceCols {
+		targetCol := targetCols[i]
 		if sourceCol.IsVirtualGenerated() != targetCol.IsVirtualGenerated() {
 			return dbterror.ErrUnsupportedOnGeneratedColumn.GenWithStackByArgs("Exchanging partitions for non-generated columns")
 		}
@@ -3620,6 +3625,13 @@ func checkTableDefCompatible(source *model.TableInfo, target *model.TableInfo) e
 			sourceCol.Hidden != targetCol.Hidden ||
 			!checkFieldTypeCompatible(&sourceCol.FieldType, &targetCol.FieldType) ||
 			sourceCol.GeneratedExprString != targetCol.GeneratedExprString {
+			return errors.Trace(dbterror.ErrTablesDifferentMetadata)
+		}
+		// Rows written before ADD COLUMN can omit the value. Even a
+		// non-key column can change on exchange if the receiving table
+		// decodes those rows with a different origin default.
+		if withValidation && source.Partition.Type == ast.PartitionTypeHash &&
+			!reflect.DeepEqual(sourceCol.GetOriginDefaultValue(), targetCol.GetOriginDefaultValue()) {
 			return errors.Trace(dbterror.ErrTablesDifferentMetadata)
 		}
 		if sourceCol.State != model.StatePublic ||
@@ -3755,7 +3767,7 @@ func (e *executor) ExchangeTablePartition(ctx sessionctx.Context, ident ast.Iden
 		return errors.Trace(err)
 	}
 
-	err = checkTableDefCompatible(ptMeta, ntMeta)
+	err = checkTableDefCompatible(ptMeta, ntMeta, spec.WithValidation)
 	if err != nil {
 		return errors.Trace(err)
 	}

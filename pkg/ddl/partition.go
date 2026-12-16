@@ -3027,7 +3027,7 @@ func (w *worker) onExchangeTablePartition(jobCtx *jobContext, job *model.Job) (v
 			return ver, errors.Trace(err)
 		}
 
-		err = checkTableDefCompatible(pt, nt)
+		err = checkTableDefCompatible(pt, nt, args.WithValidation)
 		if err != nil {
 			job.State = model.JobStateCancelled
 			return ver, errors.Trace(err)
@@ -4574,20 +4574,21 @@ func checkExchangePartitionRecordValidation(
 	ptbl, ntbl table.Table,
 	pschemaName, nschemaName, partitionName string,
 ) error {
+	pt, nt := ptbl.Meta(), ntbl.Meta()
 	verifyFunc := func(sql string, params ...any) error {
-		failpoint.InjectCall("beforeExchangePartitionValidationQuery", sql, params)
 		sctx, err := w.sessPool.Get()
 		if err != nil {
 			return errors.Trace(err)
 		}
 		defer w.sessPool.Put(sctx)
 
-		rows, _, err := sctx.GetRestrictedSQLExecutor().ExecRestrictedSQL(
-			ctx,
-			nil,
-			sql,
-			params...,
-		)
+		exec := sctx.GetRestrictedSQLExecutor()
+		stmt, err := exec.ParseWithParams(ctx, sql, params...)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		failpoint.InjectCall("beforeExchangePartitionValidationQuery", stmt)
+		rows, _, err := exec.ExecRestrictedStmt(ctx, stmt)
 		if err != nil {
 			return errors.Trace(err)
 		}
@@ -4615,7 +4616,6 @@ func checkExchangePartitionRecordValidation(
 		WritableConstraint() []*table.Constraint
 	}
 
-	pt, nt := ptbl.Meta(), ntbl.Meta()
 	index, _, err := getPartitionDef(pt, partitionName)
 	if err != nil {
 		return errors.Trace(err)
@@ -4636,79 +4636,25 @@ func checkExchangePartitionRecordValidation(
 			return errors.New("missing HASH partition expression during exchange validation")
 		}
 		col, ok := hashTable.PartitionExpr().Expr.(*expression.Column)
-		bareBit := ok && col.RetType.GetType() == mysql.TypeBit
-		var narrowBitBytes int
-		if bareBit {
-			// Routing sees BIT values materialized to their declared byte width,
-			// while pushed-down validation can see the full legacy payload.
-			width := col.RetType.GetFlen()
-			if width <= 56 {
-				narrowBitBytes = (width + 7) / 8
-			}
-		} else if pi.Num > 1 {
-			// For HASH expressions, normalize BIT operands before evaluating the
-			// expression. TiKV can otherwise evaluate the old, untruncated payload.
-			var source strings.Builder
-			var sourceParams []any
-			var needsDecodedSource bool
-			for i, column := range pt.Columns {
-				if i > 0 {
-					source.WriteString(", ")
-				}
-				if column.GetType() == mysql.TypeBit && column.GetFlen() <= 56 {
-					byteSize := (column.GetFlen() + 7) / 8
-					mask := uint64(1)<<(8*byteSize) - 1
-					source.WriteString("(%n & %?) as %n")
-					sourceParams = append(sourceParams, column.Name.L, mask, column.Name.L)
-					needsDecodedSource = true
-				} else {
-					source.WriteString("%n")
-					sourceParams = append(sourceParams, column.Name.L)
-				}
-			}
-			if needsDecodedSource {
-				buf.Reset()
-				buf.WriteString("select 1 from (select ")
-				buf.WriteString(source.String())
-				buf.WriteString(" from %n.%n) as decoded where ")
-				paramList = append(sourceParams, nschemaName, nt.Name.L)
-			}
-		}
-		if pi.Num == 1 {
-			checkNt = false
-		} else {
-			// HASH routing interprets the expression as int64, even for unsigned
-			// values, and takes the absolute value after computing the remainder.
-			buf.WriteString("abs(mod(cast(")
-			if narrowBitBytes > 0 {
-				buf.WriteString("(%n & %?)")
-				mask := uint64(1)<<(8*narrowBitBytes) - 1
-				paramList = append(paramList, pt.Columns[col.Index].Name.L, mask)
-			} else {
-				buf.WriteString(pi.Expr)
-			}
-			buf.WriteString(" as signed), %?)) != %?")
-			paramList = append(paramList, pi.Num, index)
-			if index != 0 {
-				// TODO: if hash result can't be NULL, we can remove the check part.
-				// For example hash(id), but id is defined not NULL.
-				buf.WriteString(" or (")
-				buf.WriteString(pi.Expr)
-				buf.WriteString(") is null")
-			}
-		}
-		// A target BIT value decoded to at most seven bytes cannot overflow int64.
-		if !bareBit || narrowBitBytes > 0 {
-			break
-		}
-		// Bare-column routing converts BIT to a signed datum with an overflow
-		// check. A negative SQL cast result indicates that the high bit is set.
+		checkNt = pi.Num > 1
 		if checkNt {
-			buf.WriteString(" or ")
+			// HASH routing uses a signed remainder, including for unsigned
+			// operands, and routes NULL to p0. Take ABS after MOD for MinInt64.
+			buf.WriteString("ifnull(abs(mod(cast(")
+			buf.WriteString(pi.Expr)
+			buf.WriteString(" as signed), %?)), 0) != %?")
+			paramList = append(paramList, pi.Num, index)
 		}
-		buf.WriteString("cast(%n as signed) < 0")
-		paramList = append(paramList, pt.Columns[col.Index].Name.L)
-		checkNt = true
+		// Only a bare BIT column uses the checked datum conversion to int64.
+		// Only BIT(64) can store a value greater than MaxInt64.
+		if ok && col.RetType.GetType() == mysql.TypeBit && col.RetType.GetFlen() == mysql.MaxBitDisplayWidth {
+			if checkNt {
+				buf.WriteString(" or ")
+			}
+			buf.WriteString("cast(%n as signed) < 0")
+			paramList = append(paramList, pt.Columns[col.Index].Name.L)
+			checkNt = true
+		}
 	case ast.PartitionTypeRange:
 		// Table has only one partition and has the maximum value
 		if len(pi.Definitions) == 1 && strings.EqualFold(pi.Definitions[index].LessThan[0], partitionMaxValue) {
