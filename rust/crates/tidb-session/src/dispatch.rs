@@ -1127,6 +1127,8 @@ impl Session {
         let mut stats_update: Option<(String, String, i64)> = None;
         // Taken before `with_plan`, which holds the entry's plan lock.
         let plan_digest = execution.plan_digest_cell();
+        let preprocessed = execution.preprocessed();
+        let parameters = execution.parameters();
         let output = execution
             .with_plan(|statement, physical| {
                 self.begin_prepared_statement_boundary(statement, Some(execution.parameters()));
@@ -1136,12 +1138,18 @@ impl Session {
                 for warning in execution.take_planning_warnings() {
                     self.append_sql_warning(warning);
                 }
+                if let Some(slot) = &preprocessed {
+                    self.stage_cached_dml_preprocess(slot, statement, &parameters);
+                }
                 let output = self.execute_parsed_statement_with_dml_plan(
                     sql,
                     statement.clone(),
                     Some(privilege_requests),
                     physical,
-                )?;
+                );
+                // Staged for this execution only, taken or not.
+                self.statement_handles.cached_preprocess = None;
+                let output = output?;
                 if let (StmtOutput::Affected(count), tidb_ast::Stmt::Dml(dml)) =
                     (&output, statement)
                 {
@@ -1173,6 +1181,61 @@ impl Session {
         }
         self.vars.found_in_plan_cache = execution.cache_hit();
         Ok(output)
+    }
+
+    /// Go preprocesses a prepared statement once (at PREPARE, and again
+    /// only after a schema change, `planCachePreprocess`), not at every
+    /// EXECUTE. A cached DML plan keeps its statement as the preprocessor
+    /// walked it, with what the walk returned, and stages a copy bound to
+    /// this execution's parameters for the compile funnel instead of walking
+    /// it again. The kept walk is reused only under the variable table and
+    /// current database it was made under; a walk that warned is not kept.
+    fn stage_cached_dml_preprocess(
+        &mut self,
+        slot: &tidb_planner_core_operator_physicalop::ExecMemo,
+        statement: &Stmt,
+        parameters: &[tidb_datatype::Datum],
+    ) {
+        let generation = self.vars.generation();
+        if let Some(kept) = slot.get::<CachedDmlPreprocess>() {
+            if kept.generation == generation && kept.current_db == self.vars.current_db {
+                let mut walked = kept.walked.clone();
+                if tidb_planner::plan_cache::bind_prepared_statement_in_place(&mut walked, parameters).is_ok() {
+                    self.statement_handles.cached_preprocess = Some((
+                        walked,
+                        tidb_planner::preprocess::PreprocessorReturn {
+                            table_names: kept.table_names.clone(),
+                            has_as_of: kept.has_as_of,
+                            ignore_calc_found_rows: kept.ignore_calc_found_rows,
+                            ..Default::default()
+                        },
+                    ));
+                }
+                return;
+            }
+        }
+        // The funnel's own steps before its walk, so the kept statement is
+        // the one it would have walked.
+        let mut walked = statement.clone();
+        let _ = tidb_planner::optimize::filter_sem_restricted_hints(&mut walked);
+        let Ok(scan) = tidb_planner::preprocess::preprocess(&mut walked, &*self) else {
+            // The funnel walks it again and reports the error.
+            return;
+        };
+        if scan.noop_warnings.is_empty() && scan.readonly_user_vars.is_empty() {
+            let mut rebound = walked.clone();
+            if tidb_planner::plan_cache::bind_prepared_statement_in_place(&mut rebound, parameters).is_ok() {
+                slot.set(std::sync::Arc::new(CachedDmlPreprocess {
+                    generation,
+                    current_db: self.vars.current_db.clone(),
+                    walked: walked.clone(),
+                    table_names: scan.table_names.clone(),
+                    has_as_of: scan.has_as_of,
+                    ignore_calc_found_rows: scan.ignore_calc_found_rows,
+                }));
+            }
+        }
+        self.statement_handles.cached_preprocess = Some((walked, scan));
     }
 
     /// Records one cached point read's table on the transaction's metadata-
@@ -1735,7 +1798,12 @@ impl Session {
         // A statement the node compiled ([`Self::compile_statement`]) was
         // walked there: its preprocessed statement and the walk's answers
         // continue here, as Go's one `Compile` carries them to `Optimize`.
-        let mut scan = match self.take_precompiled_preprocess(&stmt) {
+        let staged = self
+            .statement_handles
+            .cached_preprocess
+            .take()
+            .or_else(|| self.take_precompiled_preprocess(&stmt));
+        let mut scan = match staged {
             Some((walked, scan)) => {
                 stmt = walked;
                 scan
@@ -3468,4 +3536,17 @@ fn preserve_found_rows(stmt: &Stmt) -> bool {
         },
         _ => false,
     }
+}
+
+
+/// A cached DML plan's statement as the preprocessor walked it, and what the
+/// walk returned ([`Session::stage_cached_dml_preprocess`]).
+struct CachedDmlPreprocess {
+    /// The variable table and current database the walk ran under.
+    generation: u64,
+    current_db: String,
+    walked: Stmt,
+    table_names: Vec<(String, String)>,
+    has_as_of: bool,
+    ignore_calc_found_rows: bool,
 }

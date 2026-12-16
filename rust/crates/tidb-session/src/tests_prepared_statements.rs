@@ -999,6 +999,31 @@ fn a_cached_update_derives_its_table_metadata_once() {
     tk.must_query("select id, k, c from t order by id").check(["1 4 7", "2 4 7"]);
 }
 
+/// Go preprocesses a prepared statement once, not at every EXECUTE: a
+/// cached UPDATE reuses its walked statement, bound to each execution's own
+/// parameters.
+#[test]
+fn a_cached_update_walks_its_statement_once() {
+    use tidb_param::PreparedValue::SignedLongLong;
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("create table t (id int primary key, k int)");
+    tk.must_exec("insert into t values (1, 1), (2, 2), (3, 3)");
+    let (id, _, _, err) = tk.prepare_stmt("update t set k=k+? where id=?");
+    assert!(err.is_none());
+    for _ in 0..2 {
+        let (_, err) = tk.execute_prepared_stmt(id, &[SignedLongLong(10), SignedLongLong(1)]);
+        assert!(err.is_none());
+    }
+    let walks = tidb_planner::preprocess::preprocess_walks();
+    let (_, err) = tk.execute_prepared_stmt(id, &[SignedLongLong(100), SignedLongLong(2)]);
+    assert!(err.is_none());
+    let (_, err) = tk.execute_prepared_stmt(id, &[SignedLongLong(1000), SignedLongLong(3)]);
+    assert!(err.is_none());
+    assert_eq!(tidb_planner::preprocess::preprocess_walks() - walks, 0, "walks by cached UPDATEs");
+    tk.must_query("select @@last_plan_from_cache").check(["1"]);
+    tk.must_query("select id, k from t order by id").check(["1 21", "2 102", "3 1003"]);
+}
+
 #[test]
 fn a_repeated_point_update_with_a_cast_assignment_hits_the_plan_cache() {
     use tidb_param::PreparedValue::{SignedLongLong, String as Text};

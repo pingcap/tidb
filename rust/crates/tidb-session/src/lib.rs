@@ -4548,6 +4548,10 @@ pub(crate) struct StatementHandles {
     /// The variable-table generation and inspection cache the restricted SQL
     /// issuer last copied ([`Session::restricted_sql_issuer`]).
     pub(crate) restricted_sql_issuer_refreshed: std::cell::Cell<Option<(u64, usize)>>,
+    /// A cached DML plan's preprocessed statement and walk results, staged
+    /// for the execution about to enter the compile funnel
+    /// ([`Session::stage_cached_dml_preprocess`]); taken there or cleared.
+    pub(crate) cached_preprocess: Option<(tidb_ast::Stmt, tidb_planner::preprocess::PreprocessorReturn)>,
     /// The metadata-lock recorder of the last statement that locks, with its
     /// mode and the identities of what it records into.
     pub(crate) mdl_recorder:
@@ -4577,6 +4581,7 @@ impl Default for StatementHandles {
             current_db: std::cell::RefCell::new(None),
             session_handles: std::cell::RefCell::new(None),
             mdl_recorder: std::cell::RefCell::new(None),
+            cached_preprocess: None,
             restricted_sql_issuer_refreshed: std::cell::Cell::new(None),
         }
     }

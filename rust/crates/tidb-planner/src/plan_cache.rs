@@ -484,6 +484,11 @@ pub struct CachedPlan {
     /// execution and reused by every later one of this entry. A new plan
     /// (Go clears it on a schema change) starts empty.
     column_infos: std::sync::Arc<tidb_planner_core_operator_physicalop::ExecMemo>,
+    /// The statement as the preprocessor walked it, with what the walk
+    /// returned, for an execution to reuse instead of walking it again (Go
+    /// preprocesses a prepared statement once, and again only when the
+    /// schema changed). A new plan starts empty.
+    preprocessed: std::sync::Arc<tidb_planner_core_operator_physicalop::ExecMemo>,
 }
 
 impl CachedPlan {
@@ -496,6 +501,7 @@ impl CachedPlan {
             generation: 0,
             digest: std::sync::Arc::default(),
             column_infos: std::sync::Arc::default(),
+            preprocessed: std::sync::Arc::default(),
         }
     }
 
@@ -512,6 +518,7 @@ impl CachedPlan {
             generation: self.generation,
             digest: std::sync::Arc::clone(&self.digest),
             column_infos: std::sync::Arc::clone(&self.column_infos),
+            preprocessed: std::sync::Arc::clone(&self.preprocessed),
         }
     }
 
@@ -558,6 +565,11 @@ impl CachedPlan {
         Ok(self.generation)
     }
 
+    /// The preprocessed statement's slot ([`Self::preprocessed`]).
+    pub fn preprocessed(&self) -> std::sync::Arc<tidb_planner_core_operator_physicalop::ExecMemo> {
+        std::sync::Arc::clone(&self.preprocessed)
+    }
+
     /// Go `PlanCacheStmt.PointGet.ColumnInfos`' slot.
     pub fn column_infos(&self) -> std::sync::Arc<tidb_planner_core_operator_physicalop::ExecMemo> {
         std::sync::Arc::clone(&self.column_infos)
@@ -600,6 +612,7 @@ pub fn cached_query_plan(
             generation: 0,
             digest: std::sync::Arc::default(),
             column_infos: std::sync::Arc::default(),
+            preprocessed: std::sync::Arc::default(),
         },
         cacheable,
     )))
@@ -2055,6 +2068,12 @@ impl PlanCacheExecution {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
+    }
+
+    /// The preprocessed statement's slot of this execution's entry.
+    #[must_use]
+    pub fn preprocessed(&self) -> Option<std::sync::Arc<tidb_planner_core_operator_physicalop::ExecMemo>> {
+        self.cached_plan.lock().ok().map(|cached| cached.preprocessed())
     }
 
     /// Go `PlanCacheStmt.PointGet.ColumnInfos`' slot of this execution's
