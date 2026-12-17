@@ -83,6 +83,20 @@ func GetMergeJoin(p *logicalop.LogicalJoin, prop *property.PhysicalProperty, sch
 	if hasNullEQ {
 		return nil
 	}
+	// The FDs of a semi join do not keep the inner side, so its constant columns
+	// have to be read from the child.
+	var sideConstantCols intset.FastIntSet
+	sideConstantColsReady := false
+	getSideConstantCols := func() intset.FastIntSet {
+		if !sideConstantColsReady {
+			sideConstantCols = getConstantCols().Copy()
+			for _, child := range p.Children() {
+				sideConstantCols.UnionWith(child.ExtractFD().ConstantCols())
+			}
+			sideConstantColsReady = true
+		}
+		return sideConstantCols
+	}
 	tryChildProperty := func(lhsChildProperty []*expression.Column, allowConstantRest bool) {
 		offsets := util.GetMaxSortPrefix(lhsChildProperty, leftJoinKeys)
 		// If not all equal conditions hit properties. We ban merge join heuristically. Because in this case, merge join
@@ -92,7 +106,7 @@ func GetMergeJoin(p *logicalop.LogicalJoin, prop *property.PhysicalProperty, sch
 			return
 		}
 		if len(offsets) < len(leftJoinKeys) &&
-			(!allowConstantRest || !joinKeysConstantExcept(leftJoinKeys, rightJoinKeys, offsets, getConstantCols())) {
+			(!allowConstantRest || !joinKeysConstantExcept(leftJoinKeys, rightJoinKeys, offsets, getSideConstantCols())) {
 			return
 		}
 
