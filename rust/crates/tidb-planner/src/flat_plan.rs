@@ -327,7 +327,7 @@ fn plan_explain_id(plan: &PhysicalPlan, ignore_suffix: bool) -> String {
     }
     let name = physical_operator_name(plan);
     if ignore_suffix {
-        name
+        name.to_owned()
     } else {
         format!("{}_{}", name, plan.base().base.id())
     }
@@ -884,22 +884,22 @@ fn correlated_decided_by_text(
     )
 }
 
-fn physical_operator_name(plan: &PhysicalPlan) -> String {
+fn physical_operator_name(plan: &PhysicalPlan) -> &str {
     match plan {
         // Go `PhysicalTableScan.TP`: a cluster table's scan is a memory
         // table scan whatever its ranges.
         PhysicalPlan::TableScan(scan)
             if scan.store_type == tidb_kv::store_type::StoreType::TiDb =>
         {
-            "MemTableScan".to_owned()
+            "MemTableScan"
         }
         PhysicalPlan::TableScan(scan) => {
             if !scan.range_info.is_empty() || correlated_access_conditions(plan).is_some() {
-                "TableRangeScan".to_owned()
+                "TableRangeScan"
             } else {
                 scan.scan_kind().map_or_else(
-                    || "TableScan".to_owned(),
-                    |kind| kind.plan_type().to_owned(),
+                    || "TableScan",
+                    |kind| kind.plan_type(),
                 )
             }
         }
@@ -915,20 +915,20 @@ fn physical_operator_name(plan: &PhysicalPlan) -> String {
                 || !scan.range_info.is_empty()
                 || correlated_access_conditions(plan).is_some()
             {
-                "IndexRangeScan".to_owned()
+                "IndexRangeScan"
             } else {
-                "IndexFullScan".to_owned()
+                "IndexFullScan"
             }
         }
-        PhysicalPlan::PointGet(_) => "Point_Get".to_owned(),
-        PhysicalPlan::BatchPointGet(_) => "Batch_Point_Get".to_owned(),
+        PhysicalPlan::PointGet(_) => "Point_Get",
+        PhysicalPlan::BatchPointGet(_) => "Batch_Point_Get",
         // Join physical operators share the logical `Join` base type, but
         // Go's plancodec names each executor family distinctly.
-        PhysicalPlan::HashJoin(_) => "HashJoin".to_owned(),
-        PhysicalPlan::MergeJoin(_) => "MergeJoin".to_owned(),
-        PhysicalPlan::IndexJoin(_) => "IndexJoin".to_owned(),
-        PhysicalPlan::IndexHashJoin(_) => "IndexHashJoin".to_owned(),
-        _ => plan.tp().to_owned(),
+        PhysicalPlan::HashJoin(_) => "HashJoin",
+        PhysicalPlan::MergeJoin(_) => "MergeJoin",
+        PhysicalPlan::IndexJoin(_) => "IndexJoin",
+        PhysicalPlan::IndexHashJoin(_) => "IndexHashJoin",
+        _ => plan.tp(),
     }
 }
 
@@ -1655,7 +1655,7 @@ fn physical_operator_own_info(
                     PhysicalPlan::IndexScan(_) => {
                         let name = physical_operator_name(plan);
                         if ignore_explain_id_suffix {
-                            name
+                            name.to_owned()
                         } else {
                             format!("{name}_{}", plan.base().base.id())
                         }
@@ -3284,7 +3284,7 @@ fn physical_normalized_info(
             reader
                 .index_plan
                 .as_deref()
-                .map_or_else(String::new, physical_operator_name)
+                .map_or("", physical_operator_name)
         ),
         PhysicalPlan::TableScan(scan) => {
             let ranges = scan_ranges(!scan.range_info.is_empty(), !scan.ranges.is_empty());
@@ -3391,7 +3391,7 @@ pub fn normalize_flat_plan(
             let mut name = physical_operator_name(plan);
             // Go `PhysicalTableScan.TP(isChildOfIndexLookUp)`.
             if in_probe && matches!(plan, PhysicalPlan::TableScan(_)) && name.starts_with("Table") {
-                name = "TableRowIDScan".to_owned();
+                name = "TableRowIDScan";
             }
             let info = physical_normalized_info(
                 self.statement_context,

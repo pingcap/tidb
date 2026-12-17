@@ -1445,7 +1445,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             )
             .map_err(|error| PlanError::internal(format!("{error}")))?;
             let mut output = column.clone();
-            output.ret_type = Some(tidb_datatype::SharedFieldType::new(descriptor.ret_type().clone()));
+            // `firstrow` answers its argument's type: the column's own shared
+            // type, as Go's `RetTp` is the argument's `GetType()`.
+            set_ret_type(&mut output, descriptor.ret_type());
             output.index = schema_columns.len() as i64;
             schema_columns.push(output);
             output_names.push(names.get(index).cloned().unwrap_or_default());
@@ -1485,7 +1487,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 .update_not_null_flag_4_ret_type(has_group_by, all_aggs_first_row)
                 .map_err(|error| PlanError::internal(format!("{error}")))?;
             if let Some(column) = schema_columns.get_mut(index) {
-                column.ret_type = Some(tidb_datatype::SharedFieldType::new(descriptor.ret_type().clone()));
+                set_ret_type(column, descriptor.ret_type());
             }
         }
 
@@ -1672,5 +1674,13 @@ fn agg_desc_error(error: tidb_expression_aggregation::AggDescError) -> PlanError
     match error {
         tidb_expression_aggregation::AggDescError::Expr(eval) => PlanError::eval(eval),
         other => PlanError::from(tidb_terror::MysqlError::unknown(other.to_string())),
+    }
+}
+
+/// Sets `column`'s type to `ret_type`, keeping the shared handle it already
+/// holds when the type is the same (Go shares the `*FieldType`).
+fn set_ret_type(column: &mut Column, ret_type: &tidb_datatype::FieldType) {
+    if column.ret_type.as_deref() != Some(ret_type) {
+        column.ret_type = Some(tidb_datatype::SharedFieldType::new(ret_type.clone()));
     }
 }
