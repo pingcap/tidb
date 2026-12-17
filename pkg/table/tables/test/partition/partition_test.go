@@ -3298,15 +3298,15 @@ func TestPartitionCoverage(t *testing.T) {
 	query = `select * from t where a = 1 and b in (1,2)`
 	tk.MustExec(`set tidb_partition_prune_mode = 'static'`)
 	tk.MustQuery(`explain format='brief' ` + query).Check(testkit.Rows(""+
-		"PartitionUnion 2.00 root  ",
+		"PartitionUnion 4.00 root  ",
 		"├─Batch_Point_Get 2.00 root table:t, partition:p1, clustered index:PRIMARY(a, b) keep order:false, desc:false",
 		"└─Batch_Point_Get 2.00 root table:t, partition:p2, clustered index:PRIMARY(a, b) keep order:false, desc:false"))
 
 	tk.MustQuery(query).Sort().Check(testkit.Rows("1 1", "1 2"))
 	tk.MustExec(`set tidb_partition_prune_mode = 'dynamic'`)
 	tk.MustQuery(`explain format='brief' ` + query).Check(testkit.Rows(""+
-		"TableReader 3.00 root partition:p1,p2 data:TableRangeScan",
-		"└─TableRangeScan 3.00 cop[tikv] table:t range:[1 1,1 1], [1 2,1 2], keep order:false"))
+		"TableReader 2.00 root partition:p1,p2 data:TableRangeScan",
+		"└─TableRangeScan 2.00 cop[tikv] table:t range:[1 1,1 1], [1 2,1 2], keep order:false"))
 	tk.MustQuery(query).Sort().Check(testkit.Rows("1 1", "1 2"))
 	tk.MustExec(`drop table t`)
 

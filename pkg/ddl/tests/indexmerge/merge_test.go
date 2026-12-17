@@ -15,6 +15,8 @@
 package indexmergetest
 
 import (
+	"errors"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -22,6 +24,7 @@ import (
 	"time"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/ddl/ingest"
@@ -430,31 +433,33 @@ func TestAddIndexMergeConflictWithPessimistic(t *testing.T) {
 	ingest.LitInitialized = false
 	tk.MustExec("set @@global.tidb_enable_metadata_lock = 0;")
 
+	wroteTempIdx := false
 	runPessimisticTxn := false
 	afterPessDML := make(chan struct{}, 1)
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
 		if t.Failed() {
 			return
 		}
-		if job.SchemaState == model.StateWriteOnly {
-			// Write a record to the temp index.
-			_, err := tk2.Exec("update t set a = 2 where id = 1;")
-			assert.NoError(t, err)
-		}
-		if !runPessimisticTxn && job.SchemaState == model.StateWriteReorganization {
+		if job.SchemaState == model.StateWriteReorganization {
 			idx := testutil.FindIdxInfo(dom, "test", "t", "idx")
 			if idx == nil {
 				return
 			}
-			if idx.BackfillState != model.BackfillStateReadyToMerge {
+			if !wroteTempIdx && idx.BackfillState == model.BackfillStateRunning {
+				wroteTempIdx = true
+				// Write a replayable record to the temp index.
+				_, err := tk2.Exec("update t set a = 2 where id = 1;")
+				assert.NoError(t, err)
 				return
 			}
-			runPessimisticTxn = true
-			_, err := tk2.Exec("begin pessimistic;")
-			assert.NoError(t, err)
-			_, err = tk2.Exec("update t set a = 3 where id = 1;")
-			assert.NoError(t, err)
-			afterPessDML <- struct{}{}
+			if !runPessimisticTxn && idx.BackfillState == model.BackfillStateReadyToMerge {
+				runPessimisticTxn = true
+				_, err := tk2.Exec("begin pessimistic;")
+				assert.NoError(t, err)
+				_, err = tk2.Exec("update t set a = 3 where id = 1;")
+				assert.NoError(t, err)
+				afterPessDML <- struct{}{}
+			}
 		}
 	})
 	afterCommit := make(chan struct{}, 1)
@@ -990,4 +995,282 @@ func TestAddIndexInsertAfterReorgSkipCheck(t *testing.T) {
 	tk.MustExec("alter table t add index idx2(a);")
 	tk.MustQuery("select * from t;").Check(testkit.Rows("2"))
 	tk.MustExec("admin check table t;")
+}
+
+func TestAddIndexDeleteOnlyReinsertAfterWriteOnlyDelete(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+
+	execSQL := func(tk *testkit.TestKit, sql string) error {
+		rs, err := tk.Exec(sql)
+		if rs != nil {
+			if closeErr := rs.Close(); err == nil {
+				err = closeErr
+			}
+		}
+		return err
+	}
+
+	runRace := func(
+		t *testing.T,
+		addIndexSQL, writeOnlySQL, deleteOnlySQL string,
+		expectErrCode int,
+		onWriteReorg func(job *model.Job, tkX *testkit.TestKit) error,
+	) *testkit.TestKit {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tkX := testkit.NewTestKit(t, store)
+		tkX.MustExec("use test")
+		tkY := testkit.NewTestKit(t, store)
+		tkY.MustExec("use test")
+
+		tk.MustExec("drop table if exists t")
+		tk.MustExec("create table t(a int primary key, b int)")
+		tk.MustExec("insert into t values (1, 1), (2, 2)")
+
+		var (
+			mu          sync.Mutex
+			callbackErr error
+			raced       bool
+			tkYOpen     bool
+		)
+		recordErr := func(err error) {
+			if err == nil {
+				return
+			}
+			mu.Lock()
+			if callbackErr == nil {
+				callbackErr = err
+			}
+			mu.Unlock()
+		}
+		rollbackY := func() {
+			if tkYOpen {
+				_ = execSQL(tkY, "rollback")
+				tkYOpen = false
+			}
+		}
+
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
+			if job.SchemaState == model.StateDeleteOnly && !raced {
+				if err := execSQL(tkY, "begin pessimistic"); err != nil {
+					recordErr(err)
+					return
+				}
+				tkYOpen = true
+				if err := execSQL(tkY, "select * from t"); err != nil {
+					rollbackY()
+					recordErr(err)
+				}
+				return
+			}
+			if job.SchemaState == model.StateWriteReorganization && onWriteReorg != nil {
+				recordErr(onWriteReorg(job, tkX))
+			}
+		})
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced", func(job *model.Job, _ int64) {
+			if job.SchemaState == model.StateWriteOnly && !raced {
+				raced = true
+				defer rollbackY()
+				if err := dom.Reload(); err != nil {
+					recordErr(err)
+					return
+				}
+				if err := execSQL(tkX, writeOnlySQL); err != nil {
+					recordErr(err)
+					return
+				}
+				if err := execSQL(tkY, deleteOnlySQL); err != nil {
+					recordErr(err)
+					return
+				}
+				if err := execSQL(tkY, "commit"); err != nil {
+					recordErr(err)
+					return
+				}
+				tkYOpen = false
+			}
+		})
+
+		if expectErrCode == 0 {
+			tk.MustExec(addIndexSQL)
+		} else {
+			tk.MustGetErrCode(addIndexSQL, expectErrCode)
+		}
+		mu.Lock()
+		err := callbackErr
+		mu.Unlock()
+		require.NoError(t, err)
+		require.True(t, raced)
+		return tk
+	}
+
+	const (
+		writeOnlyDelete = "delete from t where a = 1"
+		deleteOnlyIns   = "insert into t values (1, 1)"
+		writeOnlyUpdate = "update t set b = 9 where a = 1"
+		deleteOnlyUpd   = "update t set b = 1 where a = 1"
+	)
+
+	t.Run("non-unique-delete-insert", func(t *testing.T) {
+		tk := runRace(t, "alter table t add index idx(b)", writeOnlyDelete, deleteOnlyIns, 0, nil)
+		tk.MustQuery("select b from t use index (idx) order by b").Check(testkit.Rows("1", "2"))
+		tk.MustExec("admin check table t")
+	})
+	t.Run("unique-delete-insert", func(t *testing.T) {
+		tk := runRace(t, "alter table t add unique index idx(b)", writeOnlyDelete, deleteOnlyIns, 0, nil)
+		tk.MustQuery("select b from t use index (idx) order by b").Check(testkit.Rows("1", "2"))
+		tk.MustExec("admin check table t")
+	})
+	t.Run("non-unique-update-update", func(t *testing.T) {
+		tk := runRace(t, "alter table t add index idx(b)", writeOnlyUpdate, deleteOnlyUpd, 0, nil)
+		tk.MustQuery("select b from t use index (idx) order by b").Check(testkit.Rows("1", "2"))
+		tk.MustExec("admin check table t")
+	})
+	t.Run("unique-update-update", func(t *testing.T) {
+		tk := runRace(t, "alter table t add unique index idx(b)", writeOnlyUpdate, deleteOnlyUpd, 0, nil)
+		tk.MustQuery("select b from t use index (idx) order by b").Check(testkit.Rows("1", "2"))
+		tk.MustExec("admin check table t")
+	})
+	t.Run("unique-concurrent-dup-insert", func(t *testing.T) {
+		var insertedDup atomic.Bool
+		tk := runRace(t, "alter table t add unique index idx(b)", writeOnlyDelete, deleteOnlyIns, errno.ErrDupEntry, func(job *model.Job, tkX *testkit.TestKit) error {
+			if insertedDup.Load() {
+				return nil
+			}
+			idx := testutil.FindIdxInfo(dom, "test", "t", "idx")
+			if idx != nil && idx.BackfillState == model.BackfillStateRunning && job.SnapshotVer != 0 {
+				insertedDup.Store(true)
+				return execSQL(tkX, "insert into t values (3, 1)")
+			}
+			return nil
+		})
+		require.True(t, insertedDup.Load())
+		tk.MustExec("admin check table t")
+	})
+	t.Run("mdl-off-write-only-insert-on-empty-table", func(t *testing.T) {
+		if kerneltype.IsNextGen() {
+			t.Skip("setting tidb_enable_metadata_lock is not supported in next-gen")
+		}
+		restoreCfg := config.RestoreFunc()
+		defer restoreCfg()
+		config.UpdateGlobal(func(conf *config.Config) {
+			conf.TiKVClient.AsyncCommit.SafeWindow = time.Second
+		})
+
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tkX := testkit.NewTestKit(t, store)
+		tkX.MustExec("use test")
+		tkX.MustExec("set @@tidb_enable_async_commit = 1")
+		tkX.MustExec("set @@tidb_enable_1pc = 1")
+		tk.MustExec("set @@global.tidb_enable_metadata_lock = 0")
+		defer tk.MustExec("set @@global.tidb_enable_metadata_lock = 1")
+
+		tk.MustExec("drop table if exists t")
+		tk.MustExec("create table t(a int primary key, b int)")
+		tblID, err := strconv.ParseInt(
+			tk.MustQuery("select tidb_table_id from information_schema.tables where table_schema = 'test' and table_name = 't'").Rows()[0][0].(string),
+			10, 64,
+		)
+		require.NoError(t, err)
+
+		var (
+			mu                sync.Mutex
+			callbackErr       error
+			started           atomic.Bool
+			commitStarted     atomic.Bool
+			released          atomic.Bool
+			skipped           atomic.Bool
+			schemaCheckedOnce sync.Once
+			schemaChecked     = make(chan struct{})
+			commitDone        = make(chan error, 1)
+		)
+		setErr := func(err error) {
+			if err == nil {
+				return
+			}
+			mu.Lock()
+			if callbackErr == nil {
+				callbackErr = err
+			}
+			mu.Unlock()
+		}
+		defer func() {
+			_ = failpoint.Disable("tikvclient/beforePrewrite")
+			if commitStarted.Load() && !released.Load() {
+				select {
+				case <-commitDone:
+				case <-time.After(10 * time.Second):
+				}
+			}
+		}()
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterCheckTableReorgCanSkip", func() {
+			skipped.Store(true)
+		})
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/domain/afterSchemaCheckSucc", func(tableIDs []int64) {
+			if commitStarted.Load() && slices.Contains(tableIDs, tblID) {
+				schemaCheckedOnce.Do(func() {
+					close(schemaChecked)
+				})
+			}
+		})
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced", func(job *model.Job, _ int64) {
+			if job.SchemaState != model.StateWriteOnly || started.Swap(true) {
+				return
+			}
+			if err := dom.Reload(); err != nil {
+				setErr(err)
+				return
+			}
+			if err := execSQL(tkX, "begin"); err != nil {
+				setErr(err)
+				return
+			}
+			if err := execSQL(tkX, "insert into t values (1, 1)"); err != nil {
+				setErr(err)
+				return
+			}
+			if err := failpoint.Enable("tikvclient/beforePrewrite", "pause"); err != nil {
+				setErr(err)
+				return
+			}
+			commitStarted.Store(true)
+			go func() {
+				commitDone <- execSQL(tkX, "commit")
+			}()
+			select {
+			case <-schemaChecked:
+			case <-time.After(10 * time.Second):
+				setErr(errors.New("timed out waiting for WriteOnly commit schema check"))
+			}
+		})
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeDelayForAsyncCommitInSkipCheck", func() {
+			if released.Swap(true) {
+				return
+			}
+			// Release and finish the in-flight WriteOnly commit only after the first
+			// empty-table probe has returned empty, so the second probe after
+			// delayForAsyncCommit() is required to observe the row.
+			if err := failpoint.Disable("tikvclient/beforePrewrite"); err != nil {
+				setErr(err)
+				return
+			}
+			select {
+			case err := <-commitDone:
+				setErr(err)
+			case <-time.After(10 * time.Second):
+				setErr(errors.New("timed out waiting for WriteOnly commit"))
+			}
+		})
+		tk.MustExec("alter table t add index idx(b)")
+		mu.Lock()
+		err = callbackErr
+		mu.Unlock()
+		require.NoError(t, err)
+		require.True(t, commitStarted.Load())
+		require.True(t, released.Load())
+		require.False(t, skipped.Load())
+		tk.MustQuery("select b from t use index (idx)").Check(testkit.Rows("1"))
+		tk.MustExec("admin check table t")
+	})
 }

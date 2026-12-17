@@ -64,6 +64,7 @@ import (
 
 func TestJobStepStateRestore(t *testing.T) {
 	job := &model.Job{
+		Version:     model.JobVersion2,
 		SchemaState: model.StateWriteReorganization,
 		BinlogInfo:  &model.HistoryInfo{SchemaVersion: 1},
 		ResumeReason: &model.JobResumeReason{
@@ -74,7 +75,8 @@ func TestJobStepStateRestore(t *testing.T) {
 		}}},
 		ReorgMeta: &model.DDLReorgMeta{},
 	}
-	restoreAll, _ := snapshotJobStepState(job)
+	sp, err := captureStepSavepoint(sess.NewSession(mock.NewContext()), nil, model.NewJobW(job, nil))
+	require.NoError(t, err)
 	job.SchemaState = model.StatePublic
 	job.BinlogInfo.SchemaVersion = 2
 	job.BinlogInfo.TableInfo = &model.TableInfo{ID: 99}
@@ -86,18 +88,19 @@ func TestJobStepStateRestore(t *testing.T) {
 	job.Error = toTError(dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("retry"))
 	job.ErrorCount = 1
 	job.ReorgMeta.UseCloudStorage = true
-	restoreAll(job.Error)
-	require.Equal(t, model.StateWriteReorganization, job.SchemaState)
-	require.EqualValues(t, 1, job.BinlogInfo.SchemaVersion)
-	require.Nil(t, job.BinlogInfo.TableInfo)
-	require.True(t, job.HasResumeReason(model.JobResumeReasonKVDiskFull))
-	require.Zero(t, job.LastSchemaVersion)
-	require.Equal(t, model.JobStateRunning, job.MultiSchemaInfo.SubJobs[0].State)
-	require.Equal(t, model.StateWriteReorganization, job.MultiSchemaInfo.SubJobs[0].SchemaState)
-	require.Equal(t, model.JobStateCancelling, job.State)
-	require.ErrorContains(t, job.Error, "retry")
-	require.EqualValues(t, 1, job.ErrorCount)
-	require.True(t, job.ReorgMeta.UseCloudStorage)
+	restored, err := sp.restoreJob(&jobContext{}, job, job.Error, false, nil)
+	require.NoError(t, err)
+	require.Equal(t, model.StateWriteReorganization, restored.SchemaState)
+	require.EqualValues(t, 1, restored.BinlogInfo.SchemaVersion)
+	require.Nil(t, restored.BinlogInfo.TableInfo)
+	require.True(t, restored.HasResumeReason(model.JobResumeReasonKVDiskFull))
+	require.Zero(t, restored.LastSchemaVersion)
+	require.Equal(t, model.JobStateRunning, restored.MultiSchemaInfo.SubJobs[0].State)
+	require.Equal(t, model.StateWriteReorganization, restored.MultiSchemaInfo.SubJobs[0].SchemaState)
+	require.Equal(t, model.JobStateCancelling, restored.State)
+	require.ErrorContains(t, restored.Error, "retry")
+	require.EqualValues(t, 1, restored.ErrorCount)
+	require.True(t, restored.ReorgMeta.UseCloudStorage)
 }
 
 func TestDiagnosticModeDisallowsSwitchMDL(t *testing.T) {

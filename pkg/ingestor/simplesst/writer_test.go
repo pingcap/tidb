@@ -1033,8 +1033,7 @@ func TestWriterSort(t *testing.T) {
 	copy(kvs2, kvs)
 
 	ts := time.Now()
-	sorty.MaxGor = 8
-	sorty.Sort(len(kvs), func(i, j, r, s int) bool {
+	sorty.SortMG(len(kvs), func(i, j, r, s int) bool {
 		if bytes.Compare(kvs[i].Key, kvs[j].Key) < 0 { // strict comparator like < or >
 			if r != s {
 				kvs[r], kvs[s] = kvs[s], kvs[r]
@@ -1042,7 +1041,7 @@ func TestWriterSort(t *testing.T) {
 			return true
 		}
 		return false
-	})
+	}, 8)
 	t.Log("thread quick sort", time.Since(ts).String())
 
 	ts = time.Now()
