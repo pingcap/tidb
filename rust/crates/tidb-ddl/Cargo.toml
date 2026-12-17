@@ -129,7 +129,7 @@ tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-go-rand = { path = "../tidb-go-rand" }
 [dev-dependencies]
 tidb-store-driver-txn = { path = "../tidb-store-driver-txn", features = ["test-util"] }
-tidb-jemalloc = { path = "../tidb-jemalloc" }
+tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-planner-init = { path = "../tidb-planner-init" }
 tidb-session = { path = "../tidb-session", features = ["failpoints", "testkit"] }
 tidb-planner = { path = "../tidb-planner", features = ["test-util"] }

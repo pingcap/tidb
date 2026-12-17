@@ -6241,7 +6241,7 @@ fn unknown_value_estimates_follow_analyze_and_truncate_lifecycle() {
         };
         let stats = catalog.table_statistics_in(&shared.stats_handle(), table_id).unwrap();
         let column = stats.hist_coll.get_column(column_id);
-        let column = column.as_ref().map(|column| column.read().unwrap());
+        let column = column.as_deref();
         tidb_planner_cardinality::row_count_estimator::get_row_count_by_column_ranges(
             column.as_deref(),
             &[
@@ -6345,7 +6345,7 @@ fn unknown_value_estimates_follow_modify_delta_lifecycle() {
         };
         let stats = catalog.table_statistics_in(&shared.stats_handle(), table_id).unwrap();
         let column = stats.hist_coll.get_column(column_id);
-        let column = column.as_ref().map(|column| column.read().unwrap());
+        let column = column.as_deref();
         tidb_planner_cardinality::row_count_estimator::get_row_count_by_column_ranges(
             column.as_deref(),
             &[
@@ -7712,23 +7712,18 @@ fn set_index_status(
     index_id: i64,
     status: tidb_stats::StatsLoadedStatus,
 ) {
-    statistics
-        .hist_coll
-        .get_index(index_id)
-        .expect("index statistics")
-        .write()
-        .unwrap()
-        .stats_loaded_status = status;
+    assert!(
+        statistics
+            .hist_coll
+            .update_index(index_id, |index| index.stats_loaded_status = status),
+        "index statistics"
+    );
 }
 
 /// Evicts every column and index payload status, as Go's eviction marks them.
 fn evict_all(statistics: &tidb_stats::Table) {
-    for column in statistics.hist_coll.stable_columns() {
-        column.write().unwrap().stats_loaded_status = tidb_stats::StatsLoadedStatus::all_evicted();
-    }
-    for index in statistics.hist_coll.stable_indices() {
-        index.write().unwrap().stats_loaded_status = tidb_stats::StatsLoadedStatus::all_evicted();
-    }
+    statistics.hist_coll.update_columns(|column| column.stats_loaded_status = tidb_stats::StatsLoadedStatus::all_evicted());
+    statistics.hist_coll.update_indices(|index| index.stats_loaded_status = tidb_stats::StatsLoadedStatus::all_evicted());
 }
 
 /// Go `cteProducer.deduplicate`: a `UNION DISTINCT` recursion keeps each
@@ -12121,6 +12116,41 @@ fn table_sample_has_no_access_object() {
         [
             ["Projection", "10000.00", "root", "", "test.ts1.a, test.ts1.b"],
             ["└─TableSample", "1.00", "root", "", ""],
+        ]
+    );
+}
+
+/// Go `rewriteFuncCall`'s `ast.Ifnull` arm: `IFNULL(col, x)` over a NOT NULL
+/// column is the column itself when the IFNULL would have the column's own
+/// type, and stays an IFNULL otherwise. Oracle: Go master 77d801c00b.
+#[test]
+fn ifnull_of_not_null_column_is_the_column() {
+    let mut session = Session::new();
+    session.run("create table t(a int not null, b int)").unwrap();
+    session.run("insert into t values (1, null), (2, 5)").unwrap();
+    assert_eq!(
+        row_text(session.run("explain format='brief' select ifnull(a, null) from t")),
+        [
+            ["TableReader", "10000.00", "root", "", "data:TableFullScan"],
+            ["└─TableFullScan", "10000.00", "cop[tikv]", "table:t", "keep order:false, stats:pseudo"],
+        ]
+    );
+    assert_eq!(
+        row_text(session.run("explain format='brief' select * from t where ifnull(a, null) > 1")),
+        [
+            ["TableReader", "3333.33", "root", "", "data:Selection"],
+            ["└─Selection", "3333.33", "cop[tikv]", "", "gt(test.t.a, 1)"],
+            ["  └─TableFullScan", "10000.00", "cop[tikv]", "table:t", "keep order:false, stats:pseudo"],
+        ]
+    );
+    assert_eq!(row_text(session.run("select ifnull(a, null) from t order by a")), [["1"], ["2"]]);
+    // The IFNULL's type differs from `a`'s: it stays.
+    assert_eq!(
+        row_text(session.run("explain format='brief' select ifnull(a, b) from t")),
+        [
+            ["Projection", "10000.00", "root", "", "ifnull(test.t.a, test.t.b)->Column#5"],
+            ["└─TableReader", "10000.00", "root", "", "data:TableFullScan"],
+            ["  └─TableFullScan", "10000.00", "cop[tikv]", "table:t", "keep order:false, stats:pseudo"],
         ]
     );
 }

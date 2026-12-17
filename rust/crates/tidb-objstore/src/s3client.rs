@@ -24,19 +24,9 @@ use tidb_proto::backup::S3;
 use crate::error::{Error, Result};
 use crate::storeapi::Options;
 
-/// The AWS credentials an S3 storage signs with; `None` is anonymous.
-pub(crate) type Credentials = Option<Arc<dyn reqsign::AwsCredentialLoad>>;
-
-/// One credential loader handed to `opendal` and to [`S3Client`], so both
-/// sign with the same, once-loaded, credentials.
-pub(crate) struct SharedCredentials(pub Arc<dyn reqsign::AwsCredentialLoad>);
-
-#[async_trait::async_trait]
-impl reqsign::AwsCredentialLoad for SharedCredentials {
-    async fn load_credential(&self, client: reqwest12::Client) -> anyhow::Result<Option<reqsign::AwsCredential>> {
-        self.0.load_credential(client).await
-    }
-}
+/// The AWS credentials an S3 storage signs with, one source shared by
+/// `opendal` and [`S3Client`]; `None` is anonymous.
+pub(crate) type Credentials = Option<tidb_aws_sdk::SharedAwsCredentials>;
 
 /// The client every S3 request is sent with.
 ///
@@ -44,17 +34,17 @@ impl reqsign::AwsCredentialLoad for SharedCredentials {
 /// `HTTPS_PROXY` minus `NO_PROXY`, never for a loopback host, and never the
 /// operating system's proxy settings (which reqwest's `system-proxy`
 /// feature, enabled elsewhere in the build, would otherwise read).
-pub(crate) fn http_client() -> Result<reqwest12::Client> {
+pub(crate) fn http_client() -> Result<reqwest::Client> {
     let env = |upper: &str, lower: &str| {
         std::env::var(upper).ok().filter(|v| !v.is_empty()).or_else(|| std::env::var(lower).ok().filter(|v| !v.is_empty()))
     };
-    let mut builder = reqwest12::Client::builder().no_proxy();
+    let mut builder = reqwest::Client::builder().no_proxy();
     for (scheme, proxy) in [("http", env("HTTP_PROXY", "http_proxy")), ("https", env("HTTPS_PROXY", "https_proxy"))] {
         let Some(proxy) = proxy else { continue };
-        let proxy = reqwest12::Url::parse(&proxy)
-            .or_else(|_| reqwest12::Url::parse(&format!("http://{proxy}")))
+        let proxy = reqwest::Url::parse(&proxy)
+            .or_else(|_| reqwest::Url::parse(&format!("http://{proxy}")))
             .map_err(|_| Error::other("invalid proxy URL"))?;
-        let custom = reqwest12::Proxy::custom(move |url| {
+        let custom = reqwest::Proxy::custom(move |url| {
             let loopback = match url.host() {
                 Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
                 Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
@@ -63,7 +53,7 @@ pub(crate) fn http_client() -> Result<reqwest12::Client> {
             };
             (url.scheme() == scheme && !loopback).then(|| proxy.clone())
         });
-        builder = builder.proxy(custom.no_proxy(reqwest12::NoProxy::from_env()));
+        builder = builder.proxy(custom.no_proxy(reqwest::NoProxy::from_env()));
     }
     builder.build().map_err(|_| Error::other("cannot create the S3 HTTP client"))
 }
@@ -74,58 +64,69 @@ pub(crate) fn http_client() -> Result<reqwest12::Client> {
 /// process, web identity, instance metadata). A role ARN assumes the role
 /// with those as its source. KS3 (`NewKS3Storage`) reads the static keys,
 /// the environment and the shared profile only.
-pub(crate) fn credentials(s3: &S3, region: &str, opts: &Options, http: &reqwest12::Client, ks3: bool) -> Result<Credentials> {
+pub(crate) fn credentials(s3: &S3, region: &str, opts: &Options, http: &reqwest::Client, ks3: bool) -> Result<Credentials> {
     if opts.no_credentials {
         return Ok(None);
     }
     let static_keys = !s3.access_key.is_empty() && !s3.secret_access_key.is_empty();
-    let mut cfg = reqsign::AwsConfig::default().from_profile().from_env();
-    cfg.region = Some(region.to_owned());
-    if static_keys {
-        cfg.access_key_id = Some(s3.access_key.clone());
-        cfg.secret_access_key = Some(s3.secret_access_key.clone());
-        cfg.session_token = (!s3.session_token.is_empty()).then(|| s3.session_token.clone());
-    }
-    let base: Arc<dyn reqsign::AwsCredentialLoad> = if !s3.profile.is_empty() {
+    let base: tidb_aws_sdk::SharedAwsCredentials = if !s3.profile.is_empty() {
         Arc::new(tidb_aws_sdk::ProfileCredentials::new(&s3.profile, region))
-    } else if static_keys || ks3 {
-        Arc::new(reqsign::AwsDefaultLoader::new(http.clone(), cfg.clone()))
+    } else if static_keys {
+        let mut keys = reqsign_aws_v4::StaticCredentialProvider::new(&s3.access_key, &s3.secret_access_key);
+        if !s3.session_token.is_empty() {
+            keys = keys.with_session_token(&s3.session_token);
+        }
+        Arc::new(keys)
+    } else if ks3 {
+        // KS3: the environment, then the shared profile.
+        Arc::new(
+            reqsign_core::ProvideCredentialChain::new()
+                .push(reqsign_aws_v4::EnvCredentialProvider::new())
+                .push(reqsign_aws_v4::ProfileCredentialProvider::new()),
+        )
     } else {
         Arc::new(crate::cloud::RUNTIME.go_block_on(tidb_aws_sdk::ProfileCredentials::default_chain(region)))
     };
     if s3.role_arn.is_empty() {
         return Ok(Some(base));
     }
-    let assume_role = reqsign::AwsConfig {
-        region: Some(region.to_owned()),
-        role_arn: Some(s3.role_arn.clone()),
-        external_id: (!s3.external_id.is_empty()).then(|| s3.external_id.clone()),
-        sts_regional_endpoints: "regional".to_owned(),
-        ..reqsign::AwsConfig::default()
-    };
-    let loader = reqsign::AwsAssumeRoleLoader::new(http.clone(), assume_role, Box::new(SharedCredentials(base)))
-        .map_err(|_| Error::other("the S3 assume-role credentials are misconfigured"))?;
-    Ok(Some(Arc::new(loader)))
+    let sts = reqsign_core::Signer::new(
+        tidb_aws_sdk::signing_context(http.clone()),
+        base,
+        reqsign_aws_v4::RequestSigner::new("sts", region),
+    );
+    let mut assume_role = reqsign_aws_v4::AssumeRoleCredentialProvider::new(s3.role_arn.clone(), sts)
+        .with_region(region.to_owned())
+        .with_regional_sts_endpoint();
+    if !s3.external_id.is_empty() {
+        assume_role = assume_role.with_external_id(s3.external_id.clone());
+    }
+    Ok(Some(Arc::new(assume_role)))
 }
 
-/// `opendal`'s S3 `build_endpoint`: the bucket's URL from the configured
-/// endpoint (else the environment's, else AWS's regional one), in virtual
-/// host or path style.
-pub(crate) fn bucket_endpoint(s3: &S3, region: &str, opts: &Options) -> String {
-    let configured = if !s3.endpoint.is_empty() {
+/// The storage's endpoint: the configured one, else (with credentials) the
+/// environment's or the shared profile's.
+pub(crate) fn configured_endpoint(s3: &S3, opts: &Options) -> Option<String> {
+    if !s3.endpoint.is_empty() {
         Some(s3.endpoint.clone())
     } else if opts.no_credentials {
         None
     } else {
-        reqsign::AwsConfig::default().from_profile().from_env().endpoint_url
-    };
+        crate::cloud::RUNTIME.go_block_on(tidb_aws_sdk::configured_endpoint_url())
+    }
+}
+
+/// `opendal`'s S3 `build_endpoint`: the bucket's URL from the
+/// [`configured_endpoint`] (else AWS's regional one), in virtual host or
+/// path style.
+pub(crate) fn bucket_endpoint(s3: &S3, region: &str, configured: Option<&str>) -> String {
     let mut endpoint = match configured {
-        Some(endpoint) if endpoint.starts_with("http") => endpoint,
+        Some(endpoint) if endpoint.starts_with("http") => endpoint.to_owned(),
         Some(endpoint) => format!("https://{endpoint}"),
         None => "https://s3.amazonaws.com".to_owned(),
     };
     endpoint = endpoint.replace(&format!("//{}.", s3.bucket), "//");
-    if let Ok(url) = reqwest12::Url::parse(&endpoint) {
+    if let Ok(url) = reqwest::Url::parse(&endpoint) {
         endpoint = url.to_string().trim_end_matches('/').to_owned();
     }
     if endpoint == "https://s3.amazonaws.com" {
@@ -140,7 +141,9 @@ pub(crate) fn bucket_endpoint(s3: &S3, region: &str, opts: &Options) -> String {
 
 /// Go `s3Client`: what its `CopyObject` sends.
 pub(crate) struct S3Client {
-    pub http: reqwest12::Client,
+    pub http: reqwest::Client,
+    /// What credentials load and requests sign through.
+    pub ctx: reqsign_core::Context,
     pub credentials: Credentials,
     pub region: String,
     /// The bucket's URL ([`bucket_endpoint`]).
@@ -160,19 +163,22 @@ const NO_SUCH_KEY: &str = "NoSuchKey";
 
 impl S3Client {
     /// One signed request of a permission check: its status and body.
-    async fn send_check(&self, method: reqwest12::Method, url: reqwest12::Url) -> Result<(u16, Vec<u8>)> {
-        let mut request = self.http.request(method, url).build().map_err(|_| Error::other("invalid request"))?;
+    async fn send_check(&self, method: reqwest::Method, url: reqwest::Url) -> Result<(u16, Vec<u8>)> {
+        use reqsign_core::ProvideCredential as _;
+        let mut request = http::Request::builder()
+            .method(method.as_str())
+            .uri(url.as_str())
+            .body(Vec::<u8>::new())
+            .map_err(|_| Error::other("invalid request"))?;
         if let Some(loader) = &self.credentials {
             let credential = loader
-                .load_credential(self.http.clone())
+                .provide_credential(&self.ctx)
                 .await
                 .map_err(|_| Error::other("cannot load S3 credentials"))?
                 .ok_or_else(|| Error::other("S3 credentials not found"))?;
             if self.ks3 {
-                let url = request.url().clone();
-                let method = request.method().as_str().to_owned();
                 crate::s3_transport::sign_v2(
-                    &method,
+                    method.as_str(),
                     &url,
                     request.headers_mut(),
                     &self.bucket,
@@ -182,11 +188,12 @@ impl S3Client {
                 )
                 .map_err(|()| Error::other("signing failed"))?;
             } else {
-                reqsign::AwsV4Signer::new("s3", &self.region)
-                    .sign(&mut request, &credential)
-                    .map_err(|_| Error::other("signing failed"))?;
+                request = crate::s3_transport::sign_v4(&self.ctx, &self.region, request, &credential)
+                    .await
+                    .map_err(|()| Error::other("signing failed"))?;
             }
         }
+        let request = reqwest::Request::try_from(request).map_err(|_| Error::other("invalid request"))?;
         let response = self.http.execute(request).await.map_err(|_| Error::other("HTTP request failed"))?;
         let status = response.status().as_u16();
         let body = response.bytes().await.map_err(|_| Error::other("HTTP response failed"))?.to_vec();
@@ -212,23 +219,23 @@ impl S3Client {
             let delete = crate::cloud::run(ctx, op.delete(&key));
             return put.and(delete);
         }
-        let bucket = reqwest12::Url::parse(&self.endpoint).map_err(|_| Error::other("invalid S3 bucket URL"))?;
+        let bucket = reqwest::Url::parse(&self.endpoint).map_err(|_| Error::other("invalid S3 bucket URL"))?;
         let (method, url) = match perm {
-            P::AccessBuckets => (reqwest12::Method::HEAD, bucket),
+            P::AccessBuckets => (reqwest::Method::HEAD, bucket),
             P::ListObjects => {
                 let mut url = bucket;
                 if !self.ks3 {
                     url.query_pairs_mut().append_pair("list-type", "2");
                 }
                 url.query_pairs_mut().append_pair("max-keys", "1").append_pair("prefix", prefix.prefix_str());
-                (reqwest12::Method::GET, url)
+                (reqwest::Method::GET, url)
             }
             _ => {
                 let mut url = bucket;
                 let key = prefix.object_key(&format!("perm-check/{}", uuid::Uuid::new_v4()));
                 let path = format!("{}/{}", url.path().trim_end_matches('/'), opendal::raw::percent_encode_path(&key));
                 url.set_path(&path);
-                (reqwest12::Method::GET, url)
+                (reqwest::Method::GET, url)
             }
         };
         let check = self.send_check(method, url);
@@ -277,17 +284,18 @@ impl S3Client {
         }
         let mut req = req.body(Vec::new()).map_err(|_| invalid("request"))?;
         if let Some(credentials) = &self.credentials {
+            use reqsign_core::ProvideCredential as _;
             let credential = credentials
-                .load_credential(self.http.clone())
+                .provide_credential(&self.ctx)
                 .await
                 .map_err(|_| Error::other("cannot load the S3 credentials"))?;
             if let Some(credential) = credential {
-                reqsign::AwsV4Signer::new("s3", &self.region)
-                    .sign(&mut req, &credential)
-                    .map_err(|_| Error::other("cannot sign the S3 request"))?;
+                req = crate::s3_transport::sign_v4(&self.ctx, &self.region, req, &credential)
+                    .await
+                    .map_err(|()| Error::other("cannot sign the S3 request"))?;
             }
         }
-        let req = reqwest12::Request::try_from(req).map_err(|_| invalid("request"))?;
+        let req = reqwest::Request::try_from(req).map_err(|_| invalid("request"))?;
         let resp = self.http.execute(req).await.map_err(|e| Error::other(format!("S3 CopyObject: {}", e.without_url())))?;
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
@@ -312,16 +320,19 @@ mod tests {
     #[test]
     fn bucket_endpoint_follows_opendal() {
         let opts = Options { no_credentials: true, ..Options::default() };
+        let bucket_endpoint_of = |s3: &S3, region: &str, opts: &Options| {
+            bucket_endpoint(s3, region, configured_endpoint(s3, opts).as_deref())
+        };
         let s3 = |endpoint: &str, path_style: bool| S3 {
             bucket: "bkt".into(),
             endpoint: endpoint.into(),
             force_path_style: path_style,
             ..S3::default()
         };
-        assert_eq!(bucket_endpoint(&s3("", false), "us-west-2", &opts), "https://bkt.s3.us-west-2.amazonaws.com");
-        assert_eq!(bucket_endpoint(&s3("", true), "us-west-2", &opts), "https://s3.us-west-2.amazonaws.com/bkt");
-        assert_eq!(bucket_endpoint(&s3("http://127.0.0.1:9000/", true), "r", &opts), "http://127.0.0.1:9000/bkt");
-        assert_eq!(bucket_endpoint(&s3("minio.local:443", true), "r", &opts), "https://minio.local/bkt");
-        assert_eq!(bucket_endpoint(&s3("https://bkt.oss.example.com", false), "r", &opts), "https://bkt.oss.example.com");
+        assert_eq!(bucket_endpoint_of(&s3("", false), "us-west-2", &opts), "https://bkt.s3.us-west-2.amazonaws.com");
+        assert_eq!(bucket_endpoint_of(&s3("", true), "us-west-2", &opts), "https://s3.us-west-2.amazonaws.com/bkt");
+        assert_eq!(bucket_endpoint_of(&s3("http://127.0.0.1:9000/", true), "r", &opts), "http://127.0.0.1:9000/bkt");
+        assert_eq!(bucket_endpoint_of(&s3("minio.local:443", true), "r", &opts), "https://minio.local/bkt");
+        assert_eq!(bucket_endpoint_of(&s3("https://bkt.oss.example.com", false), "r", &opts), "https://bkt.oss.example.com");
     }
 }

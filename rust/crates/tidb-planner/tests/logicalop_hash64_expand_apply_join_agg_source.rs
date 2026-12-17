@@ -300,7 +300,7 @@ fn join_hash64_equals_tracks_join_type_condition_order_and_other_conditions() {
 fn aggregation_hash64_equals_tracks_group_by_items() {
     let agg_desc = || AggFuncDesc {
         base: BaseFuncDesc {
-            name: "avg".to_owned(),
+            name: "avg".into(),
             args: vec![col_expr(10, 0)],
             ret_type: FieldType::new(FieldTypeCode::LongLong),
         },
@@ -347,7 +347,7 @@ fn aggregation_hash64_equals_tracks_group_by_items() {
 fn aggregation_possible_properties_orders_belong_to_the_identity_excluding_has_tiflash() {
     let agg_desc = || AggFuncDesc {
         base: BaseFuncDesc {
-            name: "avg".to_owned(),
+            name: "avg".into(),
             args: vec![col_expr(10, 0)],
             ret_type: FieldType::new(FieldTypeCode::LongLong),
         },

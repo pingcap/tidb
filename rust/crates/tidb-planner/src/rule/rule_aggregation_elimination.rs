@@ -284,7 +284,7 @@ impl OwnedRewrite for AggregationEliminate<'_, '_> {
         }
     }
 
-    fn ascend(&mut self, mut node: LogicalPlan, child_ups: Vec<bool>) -> (LogicalPlan, bool) {
+    fn ascend(&mut self, mut node: LogicalPlan, child_ups: tidb_planner_core_operator_logicalop::fold::Ups<bool>) -> (LogicalPlan, bool) {
         let child_changed = child_ups.into_iter().any(|changed| changed);
 
         if let LogicalPlan::Apply(apply) = &mut node {

@@ -37,7 +37,7 @@ tidb-kv = { path = "../tidb-kv" }
 tidb-vardef = { path = "../tidb-vardef" }
 
 [dev-dependencies]
-tidb-jemalloc = { path = "../tidb-jemalloc" }
+tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-ast = { path = "../tidb-ast" }
 tidb-stats-handle-globalstats = { path = "../tidb-stats-handle-globalstats" }

@@ -1438,9 +1438,9 @@ pub fn get_index_row_count(
         };
         if position < range.low_val.len() {
             let suffix = Range {
-                low_val: vec![range.low_val[position].clone()].into(),
-                high_val: vec![range.high_val[position].clone()].into(),
-                collators: vec![range.collators[position]],
+                low_val: tidb_ranger::types::RangeBound::one(range.low_val[position].clone()),
+                high_val: tidb_ranger::types::RangeBound::one(range.high_val[position].clone()),
+                collators: tidb_ranger::types::Collators::from_iter([range.collators[position]]),
                 low_exclude: range.low_exclude,
                 high_exclude: range.high_exclude,
             };
@@ -1558,9 +1558,9 @@ pub fn exp_backoff_estimation_by_col_ids(
             if range.low_val.len() > 1 {
                 if let Some(candidates) = recursive_indexes.get(position) {
                     let one_column_range = Range {
-                        collators: vec![range.collators[0]],
-                        low_val: vec![range.low_val[position].clone()].into(),
-                        high_val: vec![range.high_val[position].clone()].into(),
+                        collators: tidb_ranger::types::Collators::from_iter([range.collators[0]]),
+                        low_val: tidb_ranger::types::RangeBound::one(range.low_val[position].clone()),
+                        high_val: tidb_ranger::types::RangeBound::one(range.high_val[position].clone()),
                         low_exclude: last && range.low_exclude,
                         high_exclude: last && range.high_exclude,
                     };
@@ -2137,7 +2137,7 @@ mod recursive_index_estimation_tests {
             Vec::new(),
         ];
         let range = Range {
-            collators: vec![tidb_charset::Collation::Binary; 2],
+            collators: tidb_ranger::types::Collators::from_elem(tidb_charset::Collation::Binary, 2),
             low_val: vec![Datum::Int(1), Datum::Int(5)].into(),
             high_val: vec![Datum::Int(1), Datum::Int(9)].into(),
             low_exclude: false,
@@ -2183,7 +2183,7 @@ mod recursive_index_estimation_tests {
         };
         let columns = vec![Some(&column), None];
         let range = Range {
-            collators: vec![tidb_charset::Collation::Binary; 2],
+            collators: tidb_ranger::types::Collators::from_elem(tidb_charset::Collation::Binary, 2),
             low_val: vec![Datum::Int(1), Datum::Int(5)].into(),
             high_val: vec![Datum::Int(1), Datum::Int(9)].into(),
             low_exclude: false,
@@ -2254,7 +2254,7 @@ mod recursive_index_estimation_tests {
             vec![RecursiveIndexStats::new(Some(&candidate), vec![None], IndexRowCounts::unscaled(100, 0))],
         ];
         let range = Range {
-            collators: vec![tidb_charset::Collation::Binary; 2],
+            collators: tidb_ranger::types::Collators::from_elem(tidb_charset::Collation::Binary, 2),
             low_val: vec![Datum::Int(1), Datum::Raw(vec![1])].into(),
             high_val: vec![Datum::Int(1), Datum::Raw(vec![1])].into(),
             low_exclude: false,
@@ -2319,7 +2319,7 @@ mod recursive_index_estimation_tests {
             Vec::new(),
         ];
         let range = Range {
-            collators: vec![tidb_charset::Collation::Binary; 2],
+            collators: tidb_ranger::types::Collators::from_elem(tidb_charset::Collation::Binary, 2),
             low_val: vec![Datum::Int(1), Datum::Int(5)].into(),
             high_val: vec![Datum::Int(1), Datum::Int(9)].into(),
             low_exclude: false,
@@ -2351,9 +2351,9 @@ mod recursive_index_estimation_tests {
             (Datum::Raw(vec![1]), Datum::Raw(vec![1])),
         ] {
             let range = Range {
-                collators: vec![tidb_charset::Collation::Binary; 1],
-                low_val: vec![low].into(),
-                high_val: vec![high].into(),
+                collators: tidb_ranger::types::Collators::from_elem(tidb_charset::Collation::Binary, 1),
+                low_val: tidb_ranger::types::RangeBound::one(low),
+                high_val: tidb_ranger::types::RangeBound::one(high),
                 low_exclude: false,
                 high_exclude: false,
             };
@@ -2389,11 +2389,11 @@ mod recursive_index_estimation_tests {
             ..Default::default()
         };
         let range = Range {
-            collators: vec![tidb_charset::Collation::Binary; 1],
-            low_val: vec![Datum::Int(1)].into(),
-            high_val: vec![Datum::VectorFloat32(
+            collators: tidb_ranger::types::Collators::from_elem(tidb_charset::Collation::Binary, 1),
+            low_val: tidb_ranger::types::RangeBound::one(Datum::Int(1)),
+            high_val: tidb_ranger::types::RangeBound::one(Datum::VectorFloat32(
                 tidb_datatype::VectorFloat32::must_create(vec![1.0]),
-            )].into(),
+            )),
             low_exclude: false,
             high_exclude: false,
         };
@@ -2424,7 +2424,7 @@ mod recursive_index_estimation_tests {
             })
             .collect::<Vec<_>>();
         let range = Range {
-            collators: vec![tidb_charset::Collation::Binary; 2],
+            collators: tidb_ranger::types::Collators::from_elem(tidb_charset::Collation::Binary, 2),
             low_val: vec![Datum::Raw(vec![1]), Datum::Int(1)].into(),
             high_val: vec![Datum::Raw(vec![1]), Datum::Int(1)].into(),
             low_exclude: false,
@@ -2588,9 +2588,9 @@ mod version_one_value_tests {
                     }
                     for (low, high, expected) in [(2, 2, 7.0), (1, 3, 22.0)] {
                         let range = Range {
-                            low_val: vec![values[low].clone()].into(),
-                            high_val: vec![values[high].clone()].into(),
-                            collators: vec![Collation::Binary],
+                            low_val: tidb_ranger::types::RangeBound::one(values[low].clone()),
+                            high_val: tidb_ranger::types::RangeBound::one(values[high].clone()),
+                            collators: tidb_ranger::types::Collators::from_iter([Collation::Binary]),
                             low_exclude: false,
                             high_exclude: false,
                         };
@@ -2850,9 +2850,9 @@ mod version_one_index_dispatch_tests {
     fn version_one_index_enumeration_uses_cms_without_v2_growth_scaling() {
         let index = index();
         let range = Range {
-            low_val: vec![Datum::Int(1)].into(),
-            high_val: vec![Datum::Int(3)].into(),
-            collators: vec![Collation::Binary],
+            low_val: tidb_ranger::types::RangeBound::one(Datum::Int(1)),
+            high_val: tidb_ranger::types::RangeBound::one(Datum::Int(3)),
+            collators: tidb_ranger::types::Collators::from_iter([Collation::Binary]),
             low_exclude: false,
             high_exclude: false,
         };
@@ -2865,7 +2865,7 @@ mod version_one_index_dispatch_tests {
 
     fn range(low: Vec<Datum>, high: Vec<Datum>) -> Range {
         Range {
-            collators: vec![Collation::Binary; low.len()],
+            collators: tidb_ranger::types::Collators::from_elem(Collation::Binary, low.len()),
             low_val: low.into(),
             high_val: high.into(),
             low_exclude: false,
@@ -3036,7 +3036,7 @@ mod version_one_index_dispatch_tests {
             vec![Datum::Int(1), Datum::new_string_datum("A")],
             vec![Datum::Int(1), Datum::new_string_datum("a")],
         );
-        range.collators = vec![Collation::Utf8Mb4GeneralCi, Collation::Binary];
+        range.collators = tidb_ranger::types::Collators::from_iter([Collation::Utf8Mb4GeneralCi, Collation::Binary]);
         let recursive = [Vec::new(), vec![context]];
         let mut main = index();
         main.stats_version = VERSION2;
@@ -3117,8 +3117,8 @@ impl IndexEstimationPins {
         index_id: i64,
         valid_columns: Option<&[i64]>,
     ) -> usize {
-        let declared = coll.index_columns(index_id).to_vec();
-        let valid_ids = valid_columns.map_or_else(|| declared.clone(), <[i64]>::to_vec);
+        let declared = coll.index_columns(index_id);
+        let valid_ids: &[i64] = valid_columns.unwrap_or(declared);
         let valid_columns = valid_ids
             .iter()
             .map(|id| {
@@ -3150,22 +3150,17 @@ impl IndexEstimationPins {
         self.plans.len() - 1
     }
 
-    /// Read-locks every pinned object once.
+    /// A view of the pinned statistics; published statistics are immutable,
+    /// so reading them takes no lock.
     #[must_use]
     pub fn read(&self) -> IndexEstimationGuards<'_> {
-        IndexEstimationGuards {
-            pins: self,
-            indexes: self.indexes.iter().map(|index| crate::read(index)).collect(),
-            columns: self.columns.iter().map(|column| crate::read(column)).collect(),
-        }
+        IndexEstimationGuards { pins: self }
     }
 }
 
-/// The read guards of [`IndexEstimationPins`].
+/// A view of [`IndexEstimationPins`].
 pub struct IndexEstimationGuards<'a> {
     pins: &'a IndexEstimationPins,
-    indexes: Vec<tidb_goruntime::sync::RwLockReadGuard<'a, tidb_stats::index::Index>>,
-    columns: Vec<tidb_goruntime::sync::RwLockReadGuard<'a, tidb_stats::column::Column>>,
 }
 
 impl IndexEstimationGuards<'_> {
@@ -3173,9 +3168,10 @@ impl IndexEstimationGuards<'_> {
     #[must_use]
     pub fn stats(&self, handle: usize) -> IndexEstimationStats<'_> {
         let plan = &self.pins.plans[handle];
-        let column = |position: &Option<usize>| position.map(|position| &*self.columns[position]);
+        let pins = self.pins;
+        let column = |position: &Option<usize>| position.map(|position| &*pins.columns[position]);
         let mut stats = IndexEstimationStats::new(
-            plan.index.map(|position| &*self.indexes[position]),
+            plan.index.map(|position| &*pins.indexes[position]),
             plan.valid_columns.iter().map(column).collect(),
             plan.row_counts,
         );

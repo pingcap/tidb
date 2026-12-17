@@ -35,7 +35,7 @@ tidb-timer = { path = "../tidb-timer" }
 tidb-vardef = { path = "../tidb-vardef" }
 
 [dev-dependencies]
-tidb-jemalloc = { path = "../tidb-jemalloc" }
+tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 serde_json = { workspace = true }
 tidb-resolve = { path = "../tidb-resolve" }
 tidb-syssession = { path = "../tidb-syssession" }

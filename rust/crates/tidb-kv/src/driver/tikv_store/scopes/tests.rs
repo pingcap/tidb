@@ -92,7 +92,7 @@ fn check_handoff(nested: bool) {
 
 #[test]
 fn parked_client_scopes_stay_with_their_goroutine() {
-    super::super::install_goroutine_waits();
+    super::super::store_runtime().unwrap();
     proc::spawn(STACK, || {
         for _ in 0..16 {
             check_handoff(false);
@@ -106,7 +106,7 @@ fn parked_client_scopes_stay_with_their_goroutine() {
 
 #[test]
 fn plain_thread_keeps_poll_local_behavior() {
-    super::super::install_goroutine_waits();
+    super::super::store_runtime().unwrap();
     assert!(!proc::is_goroutine());
     with_trace_context_sync(context_with_txn_start_ts(&TraceContext::new(), 19), || {
         assert_eq!(
@@ -119,7 +119,7 @@ fn plain_thread_keeps_poll_local_behavior() {
 
 #[test]
 fn repeated_handoffs_release_completed_requests() {
-    super::super::install_goroutine_waits();
+    super::super::store_runtime().unwrap();
     proc::spawn(STACK, || {
         let mut completed = Vec::new();
         for _ in 0..32 {

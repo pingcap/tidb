@@ -1068,10 +1068,9 @@ impl LogicalOptRule for DecorrelateSolver {
         ctx: &RuleContext<'_>,
         plan: LogicalPlan,
     ) -> Result<(LogicalPlan, bool), (LogicalPlan, PlanError)> {
-        let recovery = plan.clone();
         Self::optimize(ctx, plan, &mut BTreeSet::new())
             .map(|plan| (plan, false))
-            .map_err(|error| (recovery, error))
+            .map_err(|error| (LogicalPlan::rule_error_placeholder(), error))
     }
 
     fn name(&self) -> &'static str {

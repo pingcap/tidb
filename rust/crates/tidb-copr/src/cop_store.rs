@@ -189,12 +189,15 @@ pub async fn with_statement_kv_context<'a, F>(
 where
     F: std::future::Future + Send + 'a,
 {
-    // Erased, so the ctx scope does not hold the caller's (possibly large)
-    // future inline on the blocking caller's stack.
-    let future: std::pin::Pin<Box<dyn std::future::Future<Output = F::Output> + Send + 'a>> =
-        Box::pin(future);
     match kv_context.trace_context() {
-        Some(context) => tikv_client::trace::with_trace_context(context, future).await,
+        // Erased, so the ctx scope does not hold the caller's (possibly
+        // large) future inline on the blocking caller's stack.
+        Some(context) => {
+            let future: std::pin::Pin<Box<dyn std::future::Future<Output = F::Output> + Send + 'a>> =
+                Box::pin(future);
+            tikv_client::trace::with_trace_context(context, future).await
+        }
+        // No scope: the future is already part of this one.
         None => future.await,
     }
 }

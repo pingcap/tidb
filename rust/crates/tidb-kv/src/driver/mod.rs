@@ -16,6 +16,7 @@
 //! arguments its errors carry (`transaction_error`).
 
 pub mod tikv_store;
+mod transport;
 pub mod transaction_error;
 
 #[cfg(test)]

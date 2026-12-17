@@ -116,15 +116,22 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             Expr::Column(path) if path.len() == 1 => Expr::String(path[0].to_string()),
             other => other.clone(),
         };
-        // The mocked plan needs one output row for the complex cases.
-        let dual = LogicalTableDual::new(self.base(LogicalTableDual::TYPE), 1);
-        let (possible_plan, _) =
+        // The mocked plan needs one output row for the complex cases. Go's
+        // `Init` gives it an empty schema, which an EXISTS or IN lowered
+        // over it joins with.
+        let mut dual = LogicalTableDual::new(self.base(LogicalTableDual::TYPE), 1);
+        dual.base.base.set_schema(Some(tidb_expr::schema::Schema::default()));
+        let (possible_plan, lowered) =
             self.lower_scalar_subqueries(LogicalPlan::TableDual(Box::new(dual)), &mut value)?;
-        let expr = self.rewrite_scalar_with_plan(
-            &value,
-            &possible_plan,
-            &std::collections::BTreeMap::new(),
-        )?;
+        // A lowered subquery's result is a column marker of the plan it left.
+        let mut markers = std::collections::BTreeMap::new();
+        if lowered {
+            markers.insert(
+                super::MarkerKind::Column,
+                possible_plan.schema().map(|schema| schema.columns.clone()).unwrap_or_default(),
+            );
+        }
+        let expr = self.rewrite_scalar_with_plan(&value, &possible_plan, &markers)?;
         if matches!(possible_plan, LogicalPlan::TableDual(_)) {
             return Ok(expr);
         }

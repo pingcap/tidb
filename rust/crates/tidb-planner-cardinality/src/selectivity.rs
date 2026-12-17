@@ -198,7 +198,7 @@ pub fn selectivity(
         };
         let ndv = coll
             .histogram_for_estimation(column.unique_id)
-            .map_or(0, |stats| crate::read(&stats).histogram.ndv);
+            .map_or(0, |stats| stats.histogram.ndv);
         ret *= if ndv > 0 {
             1.0 / ndv as f64
         } else {
@@ -257,7 +257,7 @@ pub fn selectivity(
         ctx.record_used_item(column.id, false);
         let is_handle = column_is_handle(coll, column);
         let column_stats = coll.histogram_for_estimation(column.unique_id);
-        let column_stats = column_stats.as_ref().map(|stats| crate::read(stats));
+        let column_stats = column_stats.as_ref().map(|stats| &**stats);
         let estimate = get_row_count_by_column_ranges(
             column_stats.as_deref(),
             &ranges,
@@ -327,7 +327,7 @@ pub fn selectivity(
             && (coll.pseudo
                 || coll
                     .index_histogram(index_id)
-                    .is_none_or(|index| crate::read(&index).total_row_count() == 0.0))
+                    .is_none_or(|index| index.total_row_count() == 0.0))
         {
             continue;
         }
@@ -819,7 +819,7 @@ pub fn get_row_count_by_index_ranges(
     let valid_columns = index_columns
         .iter()
         .map(|column| column.unique_id)
-        .collect::<Vec<_>>();
+        .collect::<smallvec::SmallVec<[_; 4]>>();
     let main = pins.pin(coll, index_id, Some(&valid_columns));
     let mut recursive_handles = Vec::new();
     for id in coll.index_columns(index_id) {
@@ -843,7 +843,7 @@ pub fn get_row_count_by_index_ranges(
     let virtual_columns = index_columns
         .iter()
         .map(|column| column.virtual_expr.is_some())
-        .collect::<Vec<_>>();
+        .collect::<smallvec::SmallVec<[_; 4]>>();
     let record_position = |position: usize| {
         if let Some(column) = index_columns.get(position) {
             record_column(column.id);
@@ -890,8 +890,8 @@ pub fn adjust_row_count_for_appended_handle_columns(
                 break;
             }
             col_ranges.push(Range {
-                low_val: vec![ran.low_val[dim].clone()].into(),
-                high_val: vec![ran.high_val[dim].clone()].into(),
+                low_val: tidb_ranger::types::RangeBound::one(ran.low_val[dim].clone()),
+                high_val: tidb_ranger::types::RangeBound::one(ran.high_val[dim].clone()),
                 collators: ran.collators.get(dim).cloned().into_iter().collect(),
                 // The exclusion flags of a multi-column range apply to its
                 // last dimension.
@@ -919,7 +919,7 @@ pub fn adjust_row_count_for_appended_handle_columns(
             continue;
         };
         let is_handle = coll.column(col.unique_id).is_some_and(|stats| stats.is_handle);
-        let stats = crate::read(&column_stats);
+        let stats = &*column_stats;
         let Ok(count) = get_row_count_by_column_ranges(
             Some(&stats),
             &column_ranges,
@@ -1253,8 +1253,8 @@ enum AvailableStats {
 
 /// [`AvailableStats`] read-locked.
 enum AvailableStatsGuard<'a> {
-    Column(tidb_goruntime::sync::RwLockReadGuard<'a, tidb_stats::column::Column>),
-    Index(tidb_goruntime::sync::RwLockReadGuard<'a, tidb_stats::index::Index>),
+    Column(&'a tidb_stats::column::Column),
+    Index(&'a tidb_stats::index::Index),
 }
 
 /// The parts of the available statistics a filter selectivity reads.
@@ -1267,8 +1267,8 @@ struct FilterStats<'a> {
 impl AvailableStats {
     fn read(&self) -> AvailableStatsGuard<'_> {
         match self {
-            Self::Column(column) => AvailableStatsGuard::Column(crate::read(column)),
-            Self::Index(index) => AvailableStatsGuard::Index(crate::read(index)),
+            Self::Column(column) => AvailableStatsGuard::Column(&**column),
+            Self::Index(index) => AvailableStatsGuard::Index(&**index),
         }
     }
 }
@@ -1318,7 +1318,7 @@ fn find_available_stats_for_col(coll: &HistColl, unique_id: i64) -> Option<Avail
         }
         let index = coll
             .index_histogram(index_id)
-            .filter(|index| crate::read(index).total_row_count() != 0.0)?;
+            .filter(|index| index.total_row_count() != 0.0)?;
         Some(AvailableStats::Index(index))
     })
 }
@@ -1369,7 +1369,7 @@ use tidb_charset::Collation;
 
     fn range(low: Vec<Datum>, high: Vec<Datum>) -> Range {
         Range {
-            collators: vec![Collation::Binary; low.len()],
+            collators: tidb_ranger::types::Collators::from_elem(Collation::Binary, low.len()),
             low_val: low.into(),
             high_val: high.into(),
             low_exclude: false,

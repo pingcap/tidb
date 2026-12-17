@@ -325,7 +325,34 @@ fn update_schema_if_necessary(
         }
     }
     catalog.update_table_info(db, table, entry);
+    // Go `tryLockMDLAndUpdateSchemaIfNecessary`: "The table was replaced
+    // under a new ID, for example by TRUNCATE TABLE or EXCHANGE PARTITION, or
+    // has a column under an ID the transaction's schema does not have [...].
+    // The DDL moved the masking policies to the new IDs, which the
+    // transaction's schema has no policy for, so resolve the policies of the
+    // table in the schema it was taken from."
+    if new_id != old_id || has_new_column_id(&old_info.read(), &new_info.read()) {
+        catalog.set_masking_policy_schema(old_id, new_id, &latest_is);
+    }
     Ok((new_id, domain_schema_ver, true))
+}
+
+/// Go `hasNewColumnID`: a public column of `new` under an ID `old` has no
+/// public column for.
+fn has_new_column_id(old: &tidb_model::TableInfo, new: &tidb_model::TableInfo) -> bool {
+    if std::ptr::eq(old, new) || old.update_ts == new.update_ts {
+        return false;
+    }
+    let public = |info: &tidb_model::TableInfo, id: i64| {
+        info.columns.iter_deref().any(|col| {
+            let col = col.read();
+            col.state == tidb_model::SchemaState::PUBLIC && col.id == id
+        })
+    };
+    new.columns.iter_deref().any(|col| {
+        let col = col.read();
+        col.state == tidb_model::SchemaState::PUBLIC && !public(old, col.id)
+    })
 }
 
 /// Go preprocessor's `stmtTp == TypeSelect` when it reaches the statement's
@@ -1038,6 +1065,9 @@ impl Session {
                 // Go `GetPlanFromPlanCache`: `stmtCtx.SetPlanDigest` with the
                 // cache entry's digest, once the statement's context is reset.
                 self.stmt_ctx_shared.set_plan_digest(plan_digest);
+                if execution.reads_masked_column() {
+                    self.stmt_ctx_shared.set_redact_diagnostics();
+                }
                 for warning in execution.take_planning_warnings() {
                     self.append_sql_warning(warning);
                 }
@@ -1905,7 +1935,9 @@ impl Session {
                         .unwrap_or_else(|| ctx.given_insert_id());
                 }
                 self.statement_message = ctx.message();
-                return Err(error);
+                // Go `ExecuteStmt`: "Compiling evaluates the subqueries and
+                // constants of the statement" -- `RedactExecError(err)`.
+                return Err(tidb_executor::adapter::redact_exec_error(&ctx, error));
             }
         };
         let stmt_hints = self.stmt_hints.clone();
@@ -1988,7 +2020,9 @@ impl Session {
         if CompileDepth::depth() <= 1 {
             self.exec_stmt = Some(Box::new(ExecStmt::Dml(compiled)));
         }
-        output
+        // Go `ExecStmt.Exec`: `handleNoDelay`'s error is
+        // `StmtCtx.RedactExecError(err)`.
+        output.map_err(|error| tidb_executor::adapter::redact_exec_error(&ctx, error))
     }
 
     /// Go `Compiler.Compile` for a locking SELECT (Go
@@ -2130,6 +2164,19 @@ impl Session {
     /// ([`Self::with_catalog_retrieving`]); the execution's rerun reuses the
     /// compiled plan, as Go's `ExecStmt` keeps its `Plan`.
     fn compile_and_open_query(
+        &mut self,
+        query: &tidb_ast::QueryStmt,
+        select_plan: &mut Option<RetainedSelectPlan<'_>>,
+        current_db: &str,
+        ctx: &tidb_sessionctx::StmtContext,
+    ) -> Result<tidb_executor::driver::RecordSet, DriverError> {
+        // Go `ExecuteStmt`: the compile's and the run's errors are
+        // `StmtCtx.RedactExecError(err)`.
+        self.compile_and_open_query_inner(query, select_plan, current_db, ctx)
+            .map_err(|error| tidb_executor::adapter::redact_exec_error(ctx, error))
+    }
+
+    fn compile_and_open_query_inner(
         &mut self,
         query: &tidb_ast::QueryStmt,
         select_plan: &mut Option<RetainedSelectPlan<'_>>,
@@ -2665,7 +2712,9 @@ impl Session {
                             .unwrap_or_else(|| ctx.given_insert_id());
                         // Go `InsertExec.setMessage`'s `Records: ...` text.
                         self.statement_message = ctx.message();
-                        let (affected, _) = result?;
+                        // Go `ExecStmt.Exec`: `RedactExecError`.
+                        let (affected, _) =
+                            result.map_err(|error| tidb_executor::adapter::redact_exec_error(&ctx, error))?;
                         Ok(StmtOutput::Affected(affected))
                     }
                     DmlStmt::Update(update) => {
@@ -2727,7 +2776,8 @@ impl Session {
                         };
                         self.drain_eval_warnings(&ctx);
                         self.statement_message = ctx.message();
-                        output
+                        // Go `ExecStmt.Exec`: `RedactExecError`.
+                        output.map_err(|error| tidb_executor::adapter::redact_exec_error(&ctx, error))
                     }
                     DmlStmt::Delete(delete) => {
                         let physical_plan = cached_dml_plan(dml_plan, "Delete")?
@@ -2777,7 +2827,8 @@ impl Session {
                         // a DELETE's foreign-key cascade `UPDATE` sets
                         // (`UpdateExec.setMessage` from its `Close`).
                         self.statement_message = ctx.message();
-                        output
+                        // Go `ExecStmt.Exec`: `RedactExecError`.
+                        output.map_err(|error| tidb_executor::adapter::redact_exec_error(&ctx, error))
                     }
                     DmlStmt::ImportInto(import) => {
                         // Go `PlanBuilder.buildImportInto` checks assignments

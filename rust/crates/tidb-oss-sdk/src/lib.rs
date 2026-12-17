@@ -8,12 +8,12 @@ mod assume_role;
 pub mod credentials;
 mod default_provider;
 pub mod signer;
-use opendal::raw::{HttpBody, HttpClient, HttpFetch};
+use opendal::{HttpBody, HttpTransport};
 use std::sync::Arc;
 /// Go OSS SDK HTTP transport: every request is signed with OSS V4 credentials.
 pub struct Transport {
     /// Go `Config.HTTPClient`.
-    pub client: reqwest12::Client,
+    pub sender: opendal_http_transport_reqwest::ReqwestTransport,
     /// Go `Config.CredentialsProvider`.
     pub credentials: Arc<credentials::Credentials>,
     /// Go `Config.Region`.
@@ -23,7 +23,7 @@ pub struct Transport {
     /// Go SDK IP endpoint addressing.
     pub path_style: bool,
 }
-impl HttpFetch for Transport {
+impl HttpTransport for Transport {
     /// Go `SignerV4.Sign` at the final request boundary.
     async fn fetch(
         &self,
@@ -63,6 +63,6 @@ impl HttpFetch for Transport {
         )
         .map_err(|_| error())?;
         *request.uri_mut() = url.as_str().parse().map_err(|_| error())?;
-        HttpClient::with(self.client.clone()).fetch(request).await
+        self.sender.fetch(request).await
     }
 }

@@ -260,9 +260,9 @@ mod tests {
 
     fn range(low: Datum, high: Datum) -> Range {
         Range {
-            collators: vec![tidb_charset::Collation::Binary; 1],
-            low_val: vec![low].into(),
-            high_val: vec![high].into(),
+            collators: tidb_ranger::types::Collators::from_elem(tidb_charset::Collation::Binary, 1),
+            low_val: tidb_ranger::types::RangeBound::one(low),
+            high_val: tidb_ranger::types::RangeBound::one(high),
             low_exclude: false,
             high_exclude: false,
         }

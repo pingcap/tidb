@@ -25,7 +25,7 @@ tidb-variable = { path = "../tidb-variable" }
 tracing = "0.1"
 
 [dev-dependencies]
-tidb-jemalloc = { path = "../tidb-jemalloc" }
+tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-ast = { path = "../tidb-ast" }
 tidb-model = { path = "../tidb-model" }
 tidb-resolve = { path = "../tidb-resolve" }

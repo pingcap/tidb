@@ -267,7 +267,6 @@ impl fmt::Display for StepResource {
 
 #[cfg(test)]
 mod tests {
-    use rand::Rng;
     use std::sync::Arc;
 
     use super::*;
@@ -313,9 +312,8 @@ mod tests {
         for _ in 0..10 {
             let allocatable = Arc::clone(&allocatable);
             handles.push(std::thread::spawn(move || {
-                let mut random = rand::thread_rng();
                 for _ in 0..10_000 {
-                    let n = random.gen_range(0..1000);
+                    let n = rand::random_range(0..1000);
                     if allocatable.alloc(n) {
                         allocatable.free(n);
                     }

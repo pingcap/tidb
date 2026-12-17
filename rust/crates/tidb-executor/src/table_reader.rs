@@ -615,7 +615,7 @@ impl TableReaderExecutor {
             plan_ids,
             physical_table_id: ts.physical_table_id,
             is_common_handle: table.is_common_handle,
-            ranges: ts.ranges.clone(),
+            ranges: ts.ranges.to_vec(),
             range_rebuild: crate::driver::physical_builder::correlated_table_range_rebuilder(ts, ctx),
             partitions: None,
             keep_order: ts.keep_order,

@@ -83,7 +83,9 @@ mod joins;
 mod lockstats;
 mod masking_policy;
 mod masking_policy_ddl;
+mod masking_policy_diagnostics;
 mod masking_policy_projection;
+mod masking_policy_restrict;
 mod materialized_view;
 mod mem_quota;
 mod mpp_execution;
@@ -6294,7 +6296,6 @@ fn the_async_load_drains_the_demand_on_the_domains_sessions_as_go() {
     assert!(needed.async_load_items().iter().all(|requested| requested.table_item_id != item));
     let table = stats.get(table_id).unwrap();
     let column = table.hist_coll.get_column(v_column).unwrap();
-    let column = column.read().unwrap();
     assert!(column.stats_loaded_status.is_full_load());
     assert_eq!(column.top_n.as_ref().map(|top_n| top_n.num()), Some(3));
 }

@@ -5207,11 +5207,11 @@ fn build_partial_index_worker(
     // Go `getRetTpsForIndexScan`.
     ret_types.extend(handle_cols.get_fields_types());
     if need_partition_handle {
-        ret_types.push(tidb_datatype::SharedFieldType::new(FieldType::new(tidb_datatype::FieldTypeCode::LongLong)).into_inner());
+        ret_types.push(FieldType::new(tidb_datatype::FieldTypeCode::LongLong));
     }
     // Go `buildPartialWorkerKVRanges`: each range group over each table.
     let grouped_ranges = if scan.grouped_ranges.is_empty() {
-        vec![scan.ranges.clone()]
+        vec![scan.ranges.to_vec()]
     } else {
         scan.grouped_ranges.clone()
     };
@@ -7087,7 +7087,7 @@ fn build_partial_worker_kv_ranges(
             let mut partial_ranges = Vec::new();
             if let Some(scan) = embedded_index_scan(partial) {
                 let grouped_ranges =
-                    if scan.grouped_ranges.is_empty() { vec![scan.ranges.clone()] } else { scan.grouped_ranges.clone() };
+                    if scan.grouped_ranges.is_empty() { vec![scan.ranges.to_vec()] } else { scan.grouped_ranges.clone() };
                 let global = table_info
                     .indices
                     .iter_deref()
@@ -7108,7 +7108,7 @@ fn build_partial_worker_kv_ranges(
                 let scan = embedded_table_scan(partial)
                     .ok_or_else(|| DriverError::unsupported("an index-merge partial has no scan"))?;
                 let grouped_ranges =
-                    if scan.grouped_ranges.is_empty() { vec![scan.ranges.clone()] } else { scan.grouped_ranges.clone() };
+                    if scan.grouped_ranges.is_empty() { vec![scan.ranges.to_vec()] } else { scan.grouped_ranges.clone() };
                 let tables = pruned_partitions.map_or_else(|| vec![scan.physical_table_id], <[i64]>::to_vec);
                 for ranges in &grouped_ranges {
                     for &pid in &tables {
@@ -8251,7 +8251,9 @@ pub(crate) fn eval_subquery_first_row(
         Ok((req.get_row(0).get_datum_row(&types), true))
     })();
     let close_result = root.close().map_err(DriverError::from);
-    let row = result?;
+    // Go `EvalSubqueryFirstRow`: an Open or Next error is
+    // `StmtCtx.RedactExecError(err)`.
+    let row = result.map_err(|error| crate::adapter::redact_exec_error(ctx, error))?;
     close_result?;
     Ok(row)
 }
@@ -8984,6 +8986,27 @@ use super::*;
         Schema::new(Vec::new())
     }
 
+    /// Go `SetProcessInfo` encodes the brief binary plan before any executor
+    /// runs, so the process list never shows runtime statistics in it; the
+    /// deferred encoding renders that start-time text even when read after
+    /// executors recorded statistics.
+    #[test]
+    fn the_start_brief_plan_has_no_runtime_stats_whenever_it_is_read() {
+        let plan = dual(7, 1);
+        let catalog = tidb_infoschema_perfschema::mock_catalog();
+        let coll = Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
+        let ctx = crate::StmtContext::default().with_executor_runtime_stats_source(Some(coll.clone()));
+        let start = tidb_planner::flat_plan::brief_binary_plan(&ctx, &plan, &catalog);
+        let info = crate::explain::process_plan_info_with_brief(&ctx, &plan, &catalog, true);
+        // An executor runs before the process list reads the plan.
+        coll.get_basic_runtime_stats(7, true)
+            .unwrap()
+            .record(Duration::from_millis(3), 1);
+        let with_stats = tidb_planner::flat_plan::brief_binary_plan(&ctx, &plan, &catalog);
+        assert_ne!(start, with_stats, "the recorded statistics change an encoding made now");
+        assert_eq!(&*info.brief_binary_plan.get(), start.as_str());
+    }
+
     fn dual(id: i32, rows: usize) -> PhysicalPlan {
         let mut base = BasePhysicalPlan::with_id(id, "TableDual", 0);
         base.base.set_schema(Some(empty_schema()));
@@ -9143,12 +9166,12 @@ use super::*;
             physical_table_id: table_id,
             tbl_cols: std::sync::Arc::new(schema.columns),
             ranges: vec![tidb_ranger::types::Range {
-                low_val: vec![tidb_datatype::Datum::Int(low)].into(),
-                high_val: vec![tidb_datatype::Datum::Int(high)].into(),
-                collators: vec![tidb_charset::Collation::Binary],
+                low_val: tidb_ranger::types::RangeBound::one(tidb_datatype::Datum::Int(low)),
+                high_val: tidb_ranger::types::RangeBound::one(tidb_datatype::Datum::Int(high)),
+                collators: tidb_ranger::types::Collators::from_iter([tidb_charset::Collation::Binary]),
                 low_exclude: false,
                 high_exclude: false,
-            }],
+            }].into(),
             ..PhysicalTableScan::default()
         }))
     }
@@ -9211,12 +9234,12 @@ use super::*;
             index_id,
             index_name: "value_idx".to_owned(),
             ranges: vec![tidb_ranger::types::Range {
-                low_val: vec![tidb_datatype::Datum::Int(low)].into(),
-                high_val: vec![tidb_datatype::Datum::Int(high)].into(),
-                collators: vec![tidb_charset::Collation::Binary],
+                low_val: tidb_ranger::types::RangeBound::one(tidb_datatype::Datum::Int(low)),
+                high_val: tidb_ranger::types::RangeBound::one(tidb_datatype::Datum::Int(high)),
+                collators: tidb_ranger::types::Collators::from_iter([tidb_charset::Collation::Binary]),
                 low_exclude: false,
                 high_exclude: false,
-            }],
+            }].into(),
             ..PhysicalIndexScan::default()
         }))
     }

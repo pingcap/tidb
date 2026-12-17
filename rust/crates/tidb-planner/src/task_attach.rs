@@ -496,7 +496,7 @@ fn finish_scalar_aggregate_output(
         .ok_or_else(|| PlanError::internal("scalar MPP aggregate has no final plan"))?;
     let mut base =
         tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(allocator, "Projection", child.query_block_offset());
-    base.base.set_stats(child.stats_info().cloned());
+    base.base.set_stats_shared(child.stats_shared().cloned());
     base.base.set_schema(Some(schema.clone()));
     base.set_children_req_props(vec![Some(
         tidb_planner_property::PhysicalProperty::default(),
@@ -693,7 +693,7 @@ fn sink_into_index_merge(
                 "Projection",
                 limit.base.base.query_block_offset(),
             );
-            base.base.set_stats(limit.base.base.stats_info().cloned());
+            base.base.set_stats_shared(limit.base.base.stats_shared().cloned());
             base.base.set_schema(output.cloned());
             let exprs = output
                 .into_iter()
@@ -1549,7 +1549,7 @@ pub(crate) fn attach2_task_in(
                         "Selection",
                         selection.base.base.query_block_offset(),
                     );
-                    base.base.set_stats(selection.base.base.stats_info().cloned());
+                    base.base.set_stats_shared(selection.base.base.stats_shared().cloned());
                     base.base.set_schema_shared(selection.base.base.schema_shared().cloned());
                     tidb_planner_core_operator_physicalop::PhysicalSelection {
                         base,
@@ -3694,7 +3694,7 @@ mod attach_tests {
                 store_type: tidb_kv::store_type::StoreType::TiKv,
                 keep_order: false,
                 desc: false,
-                ranges: tidb_ranger::types::Ranges::new(),
+                ranges: tidb_ranger::types::Ranges::new().into(),
                 ..Default::default()
             }))
         };
@@ -4063,7 +4063,7 @@ mod task_tests {
             store_type: tidb_kv::store_type::StoreType::TiKv,
             keep_order: false,
             desc: false,
-            ranges: tidb_ranger::types::Ranges::new(),
+            ranges: tidb_ranger::types::Ranges::new().into(),
             ..Default::default()
         }))
     }
@@ -4365,7 +4365,7 @@ mod task_tests {
             store_type: tidb_kv::store_type::StoreType::TiKv,
             keep_order: false,
             desc: false,
-            ranges: tidb_ranger::types::Ranges::new(),
+            ranges: tidb_ranger::types::Ranges::new().into(),
             ..Default::default()
         }));
         let mut cop = CopTask {
@@ -5237,7 +5237,7 @@ fn negotiate_mpp_join_key_type(
 fn identity_projection(plan: PhysicalPlan, allocator: &tidb_planner_core_base::PlanIdAllocator) -> tidb_planner_core_operator_physicalop::PhysicalProjection {
     let schema = plan.schema().cloned().unwrap_or_default();
     let mut base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(allocator, "Projection", plan.query_block_offset());
-    base.base.set_stats(plan.stats_info().cloned());
+    base.base.set_stats_shared(plan.stats_shared().cloned());
     base.base.set_schema(Some(schema.clone()));
     base.set_children(vec![plan]);
     tidb_planner_core_operator_physicalop::PhysicalProjection {

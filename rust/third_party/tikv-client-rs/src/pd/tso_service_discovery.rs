@@ -414,9 +414,9 @@ impl TsoServiceDiscovery {
                 if urls.is_empty() {
                     return result;
                 }
-                use rand::seq::SliceRandom;
+                use rand::seq::IndexedRandom;
                 let url = urls
-                    .choose(&mut rand::thread_rng())
+                    .choose(&mut rand::rng())
                     .cloned()
                     .unwrap_or_default();
                 return self.update_member_inner(&url).await;

@@ -498,6 +498,7 @@ pub fn is_planned_show(tp: tidb_ast::ShowStmtType) -> bool {
             | T::Config
             | T::Affinity
             | T::ReplicaStatus
+            | T::MaskingPolicies
             | T::Placement
             | T::PlacementLabels
             | T::PlacementForDatabase

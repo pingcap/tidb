@@ -212,6 +212,8 @@ pub struct OptimizeServices<'a> {
     pub used_stats_recorder: &'a dyn UsedStatsRecorder,
     /// Go `LogicalCTE.DeriveStats`'s `DoOptimize`.
     pub cte_optimizer: &'a dyn CteOptimizer,
+    /// Go `recordMaskingPolicyReads`, run on the logically optimized plan.
+    pub masking_reads: &'a dyn Fn(&LogicalPlan) -> Result<(), PlanError>,
 }
 
 /// Go `adjustOptimizationFlags` (`VolcanoOptimize`, run for the statement
@@ -357,6 +359,9 @@ pub fn optimize_logical<C: OptimizeContext>(
         ctx.set_logical_opt(begin_logical_opt.elapsed());
         logical_result.map_err(|(_, error)| error)?.plan
     };
+    // Go `VolcanoOptimize` / `CascadesOptimize`: `recordMaskingPolicyReads`
+    // right after the logical optimization.
+    (services.masking_reads)(&optimized)?;
     // SyncWaitStatsLoadPoint has initialized ordinary and statically pruned
     // sources from the loaded snapshot before join reorder.
     optimized = check_partial_index_paths(optimized, ctx, use_plan_cache);
@@ -434,10 +439,10 @@ pub fn check_partial_index_paths<C: OptimizeContext>(
                     self.opt_prefix_index_single_scan,
                 );
             }
-            Descend::Children(vec![(); node.children().len()])
+            Descend::Children(tidb_planner_core_operator_logicalop::fold::Downs::from_elem((), node.children().len()))
         }
 
-        fn ascend(&mut self, node: LogicalPlan, _child_ups: Vec<()>) -> (LogicalPlan, ()) {
+        fn ascend(&mut self, node: LogicalPlan, _child_ups: tidb_planner_core_operator_logicalop::fold::Ups<()>) -> (LogicalPlan, ()) {
             (node, ())
         }
     }
@@ -802,12 +807,12 @@ pub fn record_used_item_stats_status(
         statistics
             .hist_coll
             .get_index(item_id)
-            .map(|index| read(&index).stats_loaded_status)
+            .map(|index| index.stats_loaded_status)
     } else {
         statistics
             .hist_coll
             .get_column(item_id)
-            .map(|column| read(&column).stats_loaded_status)
+            .map(|column| column.stats_loaded_status)
     };
     let analyzed = statistics
         .existence_map
@@ -882,12 +887,12 @@ impl InitStats<'_> {
         columns.retain(|id| {
             statistics
                 .and_then(|statistics| statistics.hist_coll.get_column(*id))
-                .is_some_and(|column| read(&column).is_full_load())
+                .is_some_and(|column| column.is_full_load())
         });
         indexes.retain(|id| {
             statistics
                 .and_then(|statistics| statistics.hist_coll.get_index(*id))
-                .is_some_and(|index| read(&index).is_full_load())
+                .is_some_and(|index| index.is_full_load())
         });
         if columns.is_empty() {
             return None;
@@ -902,7 +907,7 @@ impl InitStats<'_> {
         node: &mut LogicalPlan,
     ) -> Result<Descend<(), ()>, tidb_planner_core_base::PlanError> {
         let LogicalPlan::DataSource(source) = node else {
-            return Ok(Descend::Children(vec![(); node.children().len()]));
+            return Ok(Descend::Children(tidb_planner_core_operator_logicalop::fold::Downs::from_elem((), node.children().len())));
         };
         source.base.base.set_stats(None);
         source.possible_access_paths = None;
@@ -1022,7 +1027,7 @@ impl OwnedRewrite for InitStats<'_> {
     fn ascend(
         &mut self,
         mut node: LogicalPlan,
-        _children: Vec<Self::Up>,
+        _children: tidb_planner_core_operator_logicalop::fold::Ups<Self::Up>,
     ) -> (LogicalPlan, Self::Up) {
         // Clear EVERY node's cached derived statistics, DataSources included.
         // The sources' cached `stats_info` was derived from whatever histogram
@@ -1135,6 +1140,8 @@ struct StatementCteOptimizer<'a> {
     ctx: &'a StmtContext,
     plan_ids: &'a PlanIdAllocator,
     column_ids: &'a ColumnIdAllocator,
+    /// The session time zone the masking policy expressions build in.
+    session_zone: tidb_datatype::SessionTimeZone,
     /// Classes being optimized right now; a class reaching itself is a cycle.
     visiting: RefCell<HashSet<usize>>,
     parallel_apply_allowed: std::cell::Cell<bool>,
@@ -1279,6 +1286,13 @@ impl StatementCteOptimizer<'_> {
                 .set_logical_opt(begin_logical_opt.elapsed());
             logical_result.map_err(|(_, error)| error)?.plan
         };
+        crate::masking_policy_restrict::record_masking_policy_reads(
+            self.catalog,
+            ctx,
+            self.column_ids,
+            &self.session_zone,
+            &optimized,
+        )?;
         let mut optimized = crate::optimizer::check_partial_index_paths(
             optimized,
             ctx,
@@ -1314,7 +1328,7 @@ pub fn optimize_built_logical(
     use_plan_cache: bool,
     plan_ids: &PlanIdAllocator,
     column_ids: &ColumnIdAllocator,
-    _session_zone: &tidb_datatype::SessionTimeZone,
+    session_zone: &tidb_datatype::SessionTimeZone,
 ) -> Result<LogicalPlan, tidb_planner_core_base::PlanError> {
     struct PlannerStatisticsLoad<'a> {
         catalog: &'a SessionExtendedInfoSchema,
@@ -1436,6 +1450,7 @@ pub fn optimize_built_logical(
         ctx,
         plan_ids,
         column_ids,
+        session_zone: session_zone.clone(),
         visiting: RefCell::new(HashSet::new()),
         parallel_apply_allowed: std::cell::Cell::new(ctx.enable_parallel_apply()),
     };
@@ -1451,11 +1466,15 @@ pub fn optimize_built_logical(
         statistics_load.record_used_stats.set(true);
         initialized
     };
+    let masking_reads = |plan: &LogicalPlan| {
+        crate::masking_policy_restrict::record_masking_policy_reads(catalog, ctx, column_ids, session_zone, plan)
+    };
     let services = crate::optimizer::OptimizeServices {
         statistics_load: &statistics_load,
         initialize_statistics: &initialize_statistics,
         used_stats_recorder: &statistics_load,
         cte_optimizer: &cte_optimizer,
+        masking_reads: &masking_reads,
     };
     crate::optimizer::optimize_logical(
         plan,
@@ -1742,7 +1761,7 @@ mod statistics_initialization_tests {
             index.write().id = id;
             index.write().name = tidb_ast::CiString::new(format!("ia_{id}"));
             {
-                let mut indexes = source.table_indices();
+                let mut indexes = source.table_indices().to_vec();
                 indexes.push(index);
                 source.set_table_indices(indexes);
             }
@@ -1795,26 +1814,14 @@ mod statistics_initialization_tests {
         let evicted = tidb_stats::StatsLoadedStatus::all_evicted();
         statistics
             .hist_coll
-            .get_column(1)
-            .unwrap()
-            .write()
-            .unwrap()
-            .stats_loaded_status = evicted;
+            .update_column(1, |column| column.stats_loaded_status = evicted);
         statistics
             .hist_coll
-            .get_index(9)
-            .unwrap()
-            .write()
-            .unwrap()
-            .stats_loaded_status = evicted;
+            .update_index(9, |index| index.stats_loaded_status = evicted);
         // Index 11 is an unloaded placeholder that storage never recorded.
         statistics
             .hist_coll
-            .get_index(11)
-            .unwrap()
-            .write()
-            .unwrap()
-            .stats_loaded_status = tidb_stats::StatsLoadedStatus::default();
+            .update_index(11, |index| index.stats_loaded_status = tidb_stats::StatsLoadedStatus::default());
         statistics
             .col_and_idx_existence_map()
             .write()
@@ -1822,10 +1829,9 @@ mod statistics_initialization_tests {
             .delete_index_not_found(11);
         for ndv in [2, 0] {
             let published = statistics.copy_as(tidb_stats::CopyIntent::AllDataWritable);
+            published.hist_coll.update_column(1, |column| column.histogram.ndv = ndv);
             let cache_usable = {
                 let column = published.hist_coll.get_column(1).unwrap();
-                let mut column = column.write().unwrap();
-                column.histogram.ndv = ndv;
                 // Go `ColumnStatsIsInvalid`'s estimation gate.
                 let essential = column.stats_loaded_status.is_essential_stats_loaded();
                 column.is_valid_for_estimation(published.hist_coll.pseudo, essential)
@@ -1858,8 +1864,6 @@ mod statistics_initialization_tests {
             assert_eq!(
                 hist.index_histogram(11)
                     .unwrap()
-                    .read()
-                    .unwrap()
                     .total_row_count(),
                 0.0
             );
@@ -1879,8 +1883,7 @@ mod statistics_initialization_tests {
             let estimate =
                 tidb_planner_cardinality::row_count_estimator::get_row_count_by_column_ranges(
                     hist.histogram_for_estimation(column.unique_id)
-                        .as_ref()
-                        .map(|column| column.read().unwrap())
+                        .as_deref()
                         .as_deref(),
                     &[
                         tidb_planner_cardinality::row_count_estimator::ColumnRange::point(

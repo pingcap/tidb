@@ -530,7 +530,7 @@ fn base_row_count(
     ranges: &[ColumnRange],
 ) -> Result<f64, EstimationError> {
     let stats = coll.histogram_for_estimation(base.unique_id);
-    let stats = stats.as_ref().map(|stats| crate::read(stats));
+    let stats = stats.as_ref().map(|stats| &**stats);
     let estimate = crate::row_count_estimator::get_row_count_by_column_ranges(
         stats.as_deref(),
         ranges,
@@ -673,7 +673,7 @@ fn virtual_column_leads_index_with_stats(coll: &HistColl, unique_id: i64) -> boo
             && !coll.pseudo
             && coll
                 .index_histogram(index_id)
-                .is_some_and(|index| crate::read(&index).total_row_count() != 0.0)
+                .is_some_and(|index| index.total_row_count() != 0.0)
     })
 }
 

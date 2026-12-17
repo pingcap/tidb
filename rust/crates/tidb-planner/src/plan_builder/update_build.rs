@@ -158,7 +158,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                             tidb_plannererrors::ERR_BAD_GENERATED_COLUMN
                                 .gen_with_stack_by_args(&[
                                     (table.columns[offset].read().name.original().to_owned()).into(),
-                                    (table.table_name()).into(),
+                                    table.table_name().as_str().into(),
                                 ]),
                         ));
                     }
@@ -184,13 +184,27 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         value => value.clone(),
                     };
                     let mut scratch = Self::clause_scratch(&value);
-                    let (next_plan, _) = builder.lower_scalar_subqueries(plan, &mut scratch)?;
+                    // Go `buildUpdateLists`' `enterMaskedValueContext`: an
+                    // assignment stores its value.
+                    builder.mask_scalar_subquery_value += 1;
+                    let lowered = builder.lower_scalar_subqueries(plan, &mut scratch);
+                    builder.mask_scalar_subquery_value -= 1;
+                    let (next_plan, _) = lowered?;
                     plan = next_plan;
                     let (schema, names) = snapshot_schema_and_names(&plan);
                     let mut markers = BTreeMap::new();
                     markers.insert(MarkerKind::Column, schema.columns.clone());
                     let rewritten = builder.rewrite_scalar(&scratch, &schema, &names, &markers)?;
+                    builder.check_masking_state_writes(&plan, None)?;
                     check_not_multi_column_row(&rewritten)?;
+                    // Go `checkMaskingPolicyRestrictOnAssignment`: "Assigning
+                    // a column to itself writes nothing new."
+                    let target = frozen_schema.columns[assigned.position].unique_id;
+                    builder.check_masking_policy_restrict_on_assignment(
+                        &plan,
+                        &|col| col.unique_id == target,
+                        &rewritten,
+                    )?;
                     expressions.push(Some(rewritten));
                 }
                 let written: Vec<&ResolvedAssignment> = resolved
@@ -314,7 +328,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     tables.push(UpdateTablePos {
                         table_id: table.table_id(),
                         database: table.db_name.clone(),
-                        table: table.table_name(),
+                        table: table.table_name().to_string(),
                         visible: frozen_names[run[0]].names.table.original.to_string(),
                         stored_width: table.columns.len(),
                         columns,

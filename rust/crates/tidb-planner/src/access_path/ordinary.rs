@@ -70,7 +70,8 @@ pub(crate) fn fill_index_path(
             ..Default::default()
         }
     } else {
-        let (cols, lengths): (Vec<_>, Vec<_>) = columns.iter().cloned().unzip();
+        // Inline for an index's few columns: the detach reads them as slices.
+        let (cols, lengths): (smallvec::SmallVec<[_; 4]>, smallvec::SmallVec<[_; 4]>) = columns.iter().cloned().unzip();
         context
             .detach_index_range(conditions, &cols, &lengths)
             .map_err(|error| match error {
@@ -93,7 +94,7 @@ pub(crate) fn fill_index_path(
     };
     path.full_idx_cols = Some(full_columns);
     path.idx_cols = columns;
-    path.ranges = detached.ranges;
+    path.ranges = detached.ranges.into();
     path.access_conds = detached.access_conds;
     path.eq_cond_count = detached.eq_cond_count;
     path.eq_or_in_cond_count = detached.eq_or_in_count;
@@ -506,7 +507,7 @@ pub(crate) fn detach_table_path(
         Vec::new()
     };
     path.idx_cols = common_columns;
-    path.ranges = detached.ranges;
+    path.ranges = detached.ranges.into();
     path.access_conds = detached.access_conds;
     path.eq_cond_count = detached.eq_cond_count;
     path.eq_or_in_cond_count = detached.eq_or_in_count;
@@ -556,7 +557,7 @@ pub(crate) fn prune_estimate_range(
             tidb_ranger::Range {
                 low_val: range.low_val[..width].to_vec().into(),
                 high_val: range.high_val[..width].to_vec().into(),
-                collators: range.collators[..width.min(range.collators.len())].to_vec(),
+                collators: tidb_ranger::types::Collators::from_slice(&range.collators[..width.min(range.collators.len())]),
                 low_exclude: range.low_exclude && range.low_val.len() <= keep_columns,
                 high_exclude: range.high_exclude && range.high_val.len() <= keep_columns,
             }
@@ -676,11 +677,6 @@ pub(crate) fn estimate_int_table_path(
     let column = handle_column
         .as_ref()
         .and_then(|column| hist?.histogram_for_estimation(column.unique_id));
-    let column = column.as_ref().map(|column| {
-        column
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    });
     let ranges = path
         .ranges
         .iter()

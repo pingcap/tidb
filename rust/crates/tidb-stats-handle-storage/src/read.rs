@@ -601,9 +601,7 @@ fn index_stats_from_storage<C: StatsSessionContext + ?Sized>(
     let stats_ver = datum_i64(row.get(7));
     let physical_id = table.hist_coll.physical_id;
     let mut idx = table.hist_coll.get_index(hist_id).map(|idx| {
-        idx.read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        tidb_stats::Index::clone(&idx)
     });
 
     // All the objects in the table share the same stats version. Update here
@@ -729,9 +727,7 @@ fn column_stats_from_storage<C: StatsSessionContext + ?Sized>(
     let correlation = datum_f64(row.get(8));
     let physical_id = table.hist_coll.physical_id;
     let mut col = table.hist_coll.get_column(hist_id).map(|col| {
-        col.read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        tidb_stats::Column::clone(&col)
     });
 
     // All the objects in the table share the same stats version. Update here

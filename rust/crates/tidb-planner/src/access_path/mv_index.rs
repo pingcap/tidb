@@ -465,7 +465,7 @@ fn build_partial_path_for_mv_index(
     let mut path = AccessPath {
         full_idx_cols: Some(full_idx_cols),
         idx_cols: columns,
-        ranges: detached.ranges,
+        ranges: detached.ranges.into(),
         access_conds: detached.access_conds,
         eq_cond_count: detached.eq_cond_count,
         eq_or_in_cond_count: detached.eq_or_in_count,

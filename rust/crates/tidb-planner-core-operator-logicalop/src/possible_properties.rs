@@ -175,13 +175,13 @@ impl OwnedRewrite for Prepare {
             // it cannot fix a column in the input namespace.
             fixed.clear();
         }
-        Descend::Children(vec![fixed; node.children().len()])
+        Descend::Children(crate::fold::Downs::from_elem(fixed, node.children().len()))
     }
 
     fn ascend(
         &mut self,
         mut node: LogicalPlan,
-        children: Vec<Self::Up>,
+        children: crate::fold::Ups<Self::Up>,
     ) -> (LogicalPlan, Self::Up) {
         let first = children.first();
         let info = match &mut node {

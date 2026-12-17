@@ -122,6 +122,7 @@ fn show_restored_create_table(
         &common,
         vars,
         false,
+        &[],
     )
     .map_err(|e| query_error(e.to_string()))?;
     Ok(format!("{br_comment}{text}"))

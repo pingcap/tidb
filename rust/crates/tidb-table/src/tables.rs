@@ -480,6 +480,21 @@ impl std::ops::DerefMut for TableAllocator {
     }
 }
 
+/// A loaded table's per-version derived data that statements read on every
+/// plan: each field is built from the table's columns on first use, so a
+/// statement shares it instead of rebuilding it. The whole struct is dropped
+/// by [`TableCommon::reset_columns_cache`], the one point every column change
+/// passes, so no field can go stale on its own. New per-table data a
+/// statement derives from the columns belongs here.
+#[derive(Clone, Debug, Default)]
+struct TableDerived {
+    /// The visible columns as `(name, type)` (a point read's scope).
+    visible_column_list: OnceLock<Arc<[(String, tidb_datatype::FieldType)]>>,
+    /// The public columns' types as shared handles (a plan column's type,
+    /// Go `Column.RetType` = `&col.FieldType`).
+    public_column_types: OnceLock<Arc<[tidb_datatype::SharedFieldType]>>,
+}
+
 /// A table whose rows live as TiKV-format bytes in a sorted key/value map.
 #[derive(Clone, Debug)]
 pub struct TableCommon {
@@ -534,6 +549,10 @@ pub struct TableCommon {
     /// [`Self::public_columns`] of the columns that are not hidden, rebuilt
     /// by [`Self::reset_columns_cache`].
     visible_offsets: std::borrow::Cow<'static, [usize]>,
+    /// What every statement reads off this table, built once on first use
+    /// and dropped whole by [`Self::reset_columns_cache`] (see
+    /// [`TableDerived`]).
+    derived: TableDerived,
     /// Go `writableColumns`, the `WritableCols()` cache: the offsets in
     /// [`Self::columns`] of the columns DML writes (every state but
     /// delete-only and delete-reorganization), rebuilt by
@@ -1008,6 +1027,7 @@ impl TableCommon {
     /// Go `ResetColumnsCache`: the column lists derived from
     /// [`Self::columns`].
     pub fn reset_columns_cache(&mut self) {
+        self.derived = TableDerived::default();
         self.hidden_offsets.clear();
         let visible_offsets = reset_offsets(&mut self.visible_offsets, self.columns.len());
         let writable_offsets = reset_offsets(&mut self.writable_offsets, self.columns.len());
@@ -1202,6 +1222,7 @@ impl TableCommon {
             std::borrow::Cow::Borrowed,
         );
         table.visible_offsets = offsets.clone();
+        table.derived = TableDerived::default();
         table.writable_offsets = offsets;
         table.pk_handle_offset = pk_handle_offset;
         table
@@ -1251,6 +1272,7 @@ impl TableCommon {
             columns,
             hidden_offsets: Vec::new(),
             visible_offsets: std::borrow::Cow::Borrowed(&[]),
+            derived: TableDerived::default(),
             writable_offsets: std::borrow::Cow::Borrowed(&[]),
             mv_key_part_sources: std::collections::BTreeMap::new(),
             keys_read: None,
@@ -2848,6 +2870,30 @@ impl TableCommon {
     #[must_use]
     pub fn visible_columns(&self) -> Vec<(usize, &crate::column::Column)> {
         self.visible_offsets.iter().map(|offset| (*offset, &self.public_columns[*offset])).collect()
+    }
+
+    /// [`Self::visible_columns`] as shared `(name, type)` pairs.
+    pub fn visible_column_list(&self) -> Arc<[(String, tidb_datatype::FieldType)]> {
+        Arc::clone(self.derived.visible_column_list.get_or_init(|| {
+            self.visible_offsets
+                .iter()
+                .map(|offset| {
+                    let column = self.public_columns[*offset].read();
+                    (column.name.original().to_owned(), column.field_type.clone())
+                })
+                .collect()
+        }))
+    }
+
+    /// The public columns' types as shared handles, in
+    /// [`Self::shared_columns`] order.
+    pub fn public_column_types(&self) -> Arc<[tidb_datatype::SharedFieldType]> {
+        Arc::clone(self.derived.public_column_types.get_or_init(|| {
+            self.public_columns
+                .iter()
+                .map(|column| tidb_datatype::SharedFieldType::new(column.read().field_type.clone()))
+                .collect()
+        }))
     }
 
     /// The offsets of [`Self::visible_columns`].

@@ -271,6 +271,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 }
             }
         }
+        // Go `insertPlan.TableSchema`: the assignments read the existing
+        // row's columns, which `checkMaskingPolicyStateWrite` checks.
+        let existing_row = if insert.on_duplicate.is_empty() {
+            None
+        } else {
+            self.insert_target_columns(target, &table_schema)?
+        };
         let mut assigns = Vec::with_capacity(insert.on_duplicate.len());
         for assignment in &insert.on_duplicate {
             let Some(offset) =
@@ -284,7 +291,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 value => value.clone(),
             };
             let (expr, lazy_error) =
-                match self.rewrite_on_duplicate_value(&value, &schema, &names, target_len) {
+                match self.rewrite_on_duplicate_value(&value, &schema, &names, target_len, existing_row.as_ref()) {
                     Ok(expr) => (expr, None),
                     // Go: only ErrSubqueryMoreThan1Row is kept for the row
                     // that meets a duplicate (issue 29260).
@@ -303,6 +310,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 lazy_error,
             });
         }
+        let assigned: Vec<(i64, &Expression)> = assigns
+            .iter()
+            .map(|assign| (table_schema.columns[assign.offset].unique_id, &assign.expr))
+            .collect();
+        self.check_masking_policy_restrict_on_duplicate(&assigned, existing_row.as_ref())?;
         Ok(assigns)
     }
 
@@ -360,12 +372,49 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         schema: &Schema,
         names: &[FieldName],
         target_len: usize,
+        existing_row: Option<&crate::masking_policy_restrict::InsertTargetColumns>,
     ) -> Result<Expression, PlanError> {
         // Go `rewriteInsertOnDuplicateUpdate`'s `enterMaskedValueContext`.
         self.mask_scalar_subquery_value += 1;
-        let rewritten = self.rewrite_on_duplicate_value_in_context(value, schema, names, target_len);
+        let rewritten = self.rewrite_on_duplicate_value_in_context(value, schema, names, target_len, existing_row);
         self.mask_scalar_subquery_value -= 1;
         rewritten
+    }
+
+    /// The existing row's columns of `target` (Go `insertPlan.TableSchema`
+    /// over `insertPlan.Table.Meta()`); `None` for a temporary table, which
+    /// has no masking policies.
+    fn insert_target_columns(
+        &self,
+        target: &InsertTarget,
+        table_schema: &Schema,
+    ) -> Result<Option<crate::masking_policy_restrict::InsertTargetColumns>, PlanError> {
+        let Some(tbl_info) = self
+            .source
+            .try_find_table(&target.database, &target.table)
+            .map_err(PlanError::from)?
+            .and_then(|table| table.table_info.clone())
+        else {
+            return Ok(None);
+        };
+        let columns = {
+            let info = tbl_info.read();
+            if info.temp_table_type != tidb_model::TempTableType::NONE {
+                return Ok(None);
+            }
+            target
+                .columns
+                .iter()
+                .zip(&table_schema.columns)
+                .filter_map(|((name, _), column)| {
+                    info.columns
+                        .iter_deref()
+                        .find(|col| col.read().name.lowercase() == tidb_hack::go_to_lower_cow(name))
+                        .map(|col_info| (column.unique_id, col_info.clone()))
+                })
+                .collect()
+        };
+        Ok(Some(crate::masking_policy_restrict::InsertTargetColumns { tbl_info, columns }))
     }
 
     fn rewrite_on_duplicate_value_in_context(
@@ -374,6 +423,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         schema: &Schema,
         names: &[FieldName],
         target_len: usize,
+        existing_row: Option<&crate::masking_policy_restrict::InsertTargetColumns>,
     ) -> Result<Expression, PlanError> {
         // `VALUES(col)` names a target column.
         let mut references = References::default();
@@ -404,6 +454,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             let rewritten = self.rewrite_scalar(&scratch, &plan_schema, &plan_names, &markers);
             self.values_scope = None;
             let rewritten = rewritten?;
+            self.check_masking_state_writes(&plan, existing_row)?;
             super::check_not_multi_column_row(&rewritten)?;
             Ok(rewritten)
         })();

@@ -113,14 +113,8 @@
                 )
             }),
         );
-        for column in statistics.hist_coll.stable_columns() {
-            column.write().unwrap().stats_loaded_status =
-                tidb_stats::StatsLoadedStatus::all_evicted();
-        }
-        for index in statistics.hist_coll.stable_indices() {
-            index.write().unwrap().stats_loaded_status =
-                tidb_stats::StatsLoadedStatus::all_evicted();
-        }
+        statistics.hist_coll.update_columns(|column| column.stats_loaded_status = tidb_stats::StatsLoadedStatus::all_evicted());
+        statistics.hist_coll.update_indices(|index| index.stats_loaded_status = tidb_stats::StatsLoadedStatus::all_evicted());
         statistics
     }
 

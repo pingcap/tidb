@@ -327,7 +327,7 @@ fn plan_explain_id(plan: &PhysicalPlan, ignore_suffix: bool) -> String {
     }
     let name = physical_operator_name(plan);
     if ignore_suffix {
-        name
+        name.to_owned()
     } else {
         format!("{}_{}", name, plan.base().base.id())
     }
@@ -884,22 +884,22 @@ fn correlated_decided_by_text(
     )
 }
 
-fn physical_operator_name(plan: &PhysicalPlan) -> String {
+fn physical_operator_name(plan: &PhysicalPlan) -> &str {
     match plan {
         // Go `PhysicalTableScan.TP`: a cluster table's scan is a memory
         // table scan whatever its ranges.
         PhysicalPlan::TableScan(scan)
             if scan.store_type == tidb_kv::store_type::StoreType::TiDb =>
         {
-            "MemTableScan".to_owned()
+            "MemTableScan"
         }
         PhysicalPlan::TableScan(scan) => {
             if !scan.range_info.is_empty() || correlated_access_conditions(plan).is_some() {
-                "TableRangeScan".to_owned()
+                "TableRangeScan"
             } else {
                 scan.scan_kind().map_or_else(
-                    || "TableScan".to_owned(),
-                    |kind| kind.plan_type().to_owned(),
+                    || "TableScan",
+                    |kind| kind.plan_type(),
                 )
             }
         }
@@ -915,20 +915,20 @@ fn physical_operator_name(plan: &PhysicalPlan) -> String {
                 || !scan.range_info.is_empty()
                 || correlated_access_conditions(plan).is_some()
             {
-                "IndexRangeScan".to_owned()
+                "IndexRangeScan"
             } else {
-                "IndexFullScan".to_owned()
+                "IndexFullScan"
             }
         }
-        PhysicalPlan::PointGet(_) => "Point_Get".to_owned(),
-        PhysicalPlan::BatchPointGet(_) => "Batch_Point_Get".to_owned(),
+        PhysicalPlan::PointGet(_) => "Point_Get",
+        PhysicalPlan::BatchPointGet(_) => "Batch_Point_Get",
         // Join physical operators share the logical `Join` base type, but
         // Go's plancodec names each executor family distinctly.
-        PhysicalPlan::HashJoin(_) => "HashJoin".to_owned(),
-        PhysicalPlan::MergeJoin(_) => "MergeJoin".to_owned(),
-        PhysicalPlan::IndexJoin(_) => "IndexJoin".to_owned(),
-        PhysicalPlan::IndexHashJoin(_) => "IndexHashJoin".to_owned(),
-        _ => plan.tp().to_owned(),
+        PhysicalPlan::HashJoin(_) => "HashJoin",
+        PhysicalPlan::MergeJoin(_) => "MergeJoin",
+        PhysicalPlan::IndexJoin(_) => "IndexJoin",
+        PhysicalPlan::IndexHashJoin(_) => "IndexHashJoin",
+        _ => plan.tp(),
     }
 }
 
@@ -1655,7 +1655,7 @@ fn physical_operator_own_info(
                     PhysicalPlan::IndexScan(_) => {
                         let name = physical_operator_name(plan);
                         if ignore_explain_id_suffix {
-                            name
+                            name.to_owned()
                         } else {
                             format!("{name}_{}", plan.base().base.id())
                         }
@@ -1858,7 +1858,7 @@ fn physical_explain_operator(
     plan: &PhysicalPlan,
     catalog: &SessionExtendedInfoSchema,
     task: ExplainTask,
-    label: &str,
+    label: &'static str,
     runtime: bool,
     ignore_explain_id_suffix: bool,
     // Go `GetEstimatedProbeCntFromProbeParents`: the product of the outer
@@ -1910,12 +1910,12 @@ fn physical_explain_operator(
                 // ExchangeSender, `adjustReadReqType`), `batchCop[tiflash]`
                 // for a TiFlash batch request, `cop[...]` otherwise.
                 let task = ExplainTask::Cop {
-                    request: reader.read_req_type.name().to_owned(),
+                    request: reader.read_req_type.name(),
                     store: match reader.store_type {
-                        tidb_kv::store_type::StoreType::TiFlash => "tiflash".to_owned(),
-                        tidb_kv::store_type::StoreType::TiDb => "tidb".to_owned(),
+                        tidb_kv::store_type::StoreType::TiFlash => "tiflash",
+                        tidb_kv::store_type::StoreType::TiDb => "tidb",
                         tidb_kv::store_type::StoreType::TiKv
-                        | tidb_kv::store_type::StoreType::Unspecified => "tikv".to_owned(),
+                        | tidb_kv::store_type::StoreType::Unspecified => "tikv",
                     },
                 };
                 vec![physical_explain_operator(
@@ -1945,8 +1945,8 @@ fn physical_explain_operator(
                     child,
                     catalog,
                     ExplainTask::Cop {
-                        request: "cop".to_owned(),
-                        store: "tikv".to_owned(),
+                        request: "cop",
+                        store: "tikv",
                     },
                     "",
                     runtime,
@@ -1970,8 +1970,8 @@ fn physical_explain_operator(
                 child,
                 catalog,
                 ExplainTask::Cop {
-                    request: "cop".to_owned(),
-                    store: "tikv".to_owned(),
+                    request: "cop",
+                    store: "tikv",
                 },
                 label,
                 runtime,
@@ -1994,8 +1994,8 @@ fn physical_explain_operator(
                     child,
                     catalog,
                     ExplainTask::Cop {
-                        request: "cop".to_owned(),
-                        store: "tikv".to_owned(),
+                        request: "cop",
+                        store: "tikv",
                     },
                     label,
                     runtime,
@@ -2084,7 +2084,7 @@ fn physical_explain_operator(
                 children.push(ExplainOperator {
                     operator: trigger.operator.to_owned(),
                     id: trigger.id,
-                    label: String::new(),
+                    label: "",
                     estimated_rows: Some(0.0),
                     estimated_cost: None,
                     cost_formula: None,
@@ -2151,8 +2151,8 @@ fn physical_explain_operator(
     let labels = build_child_index(plan);
     let mut build_side_swapped = false;
     if let Some(build) = labels.filter(|_| children.len() == 2) {
-        children[build].label = "(Build)".to_owned();
-        children[1 - build].label = "(Probe)".to_owned();
+        children[build].label = "(Build)";
+        children[1 - build].label = "(Probe)";
         if build == 1 {
             children.swap(0, 1);
             build_side_swapped = true;
@@ -2189,7 +2189,7 @@ fn physical_explain_operator(
     }
     operator.estimated_cost = estimated_cost;
     operator.cost_formula = cost_formula;
-    operator.label = label.to_owned();
+    operator.label = label;
     operator.build_side_swapped = build_side_swapped;
     if let Some(rows) = plan
         .stats_info()
@@ -2552,7 +2552,7 @@ fn binary_operator(
     full: ExplainOperator,
     brief: ExplainOperator,
 ) -> PbExplainOperator {
-    let labels = match full.label.as_str() {
+    let labels = match full.label {
         "(Build)" => vec![OperatorLabel::BuildSide as i32],
         "(Probe)" => vec![OperatorLabel::ProbeSide as i32],
         "(Seed Part)" => vec![OperatorLabel::SeedPart as i32],
@@ -2909,7 +2909,7 @@ pub fn encode_observed_operator(operator: &ExplainOperator, depth: isize, output
         ExplainTask::Root => tidb_plancodec::encode_task_type(true, 0),
         ExplainTask::Cop { store, .. } => tidb_plancodec::encode_task_type(
             false,
-            match store.as_str() {
+            match *store {
                 "tiflash" => 1,
                 "tidb" => 2,
                 _ => 0,
@@ -3284,7 +3284,7 @@ fn physical_normalized_info(
             reader
                 .index_plan
                 .as_deref()
-                .map_or_else(String::new, physical_operator_name)
+                .map_or("", physical_operator_name)
         ),
         PhysicalPlan::TableScan(scan) => {
             let ranges = scan_ranges(!scan.range_info.is_empty(), !scan.ranges.is_empty());
@@ -3391,7 +3391,7 @@ pub fn normalize_flat_plan(
             let mut name = physical_operator_name(plan);
             // Go `PhysicalTableScan.TP(isChildOfIndexLookUp)`.
             if in_probe && matches!(plan, PhysicalPlan::TableScan(_)) && name.starts_with("Table") {
-                name = "TableRowIDScan".to_owned();
+                name = "TableRowIDScan";
             }
             let info = physical_normalized_info(
                 self.statement_context,
@@ -3998,7 +3998,7 @@ mod expression_list_tests {
 
         let column = |name: &str| {
             let mut column = Column::default();
-            column.orig_name = name.to_owned().into();
+            column.orig_name = name.into();
             column
         };
         let value = Expression::Constant(Constant::new(

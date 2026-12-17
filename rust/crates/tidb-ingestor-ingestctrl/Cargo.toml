@@ -57,7 +57,7 @@ tidb-lightning-backend = { path = "../tidb-lightning-backend" }
 
 [dev-dependencies]
 flate2.workspace = true
-tidb-jemalloc = { path = "../tidb-jemalloc" }
+tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tempfile.workspace = true
 tidb-objstore = { path = "../tidb-objstore" }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }

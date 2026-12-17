@@ -48,6 +48,9 @@ pub struct PlannerCatalog {
     related_table_ids: Option<MdlRelatedTableRecorder>,
     /// Go `infoSchema`'s masking policy cache, shared with the schema.
     masking_policies: Option<Arc<crate::masking_policy::MaskingPolicyCache>>,
+    /// Go `SessionExtendedInfoSchema.mdlPolicySchemas`: the policy caches of
+    /// the tables a transaction took from a newer schema, by table ID.
+    mdl_policy_schemas: Vec<(i64, Arc<crate::masking_policy::MaskingPolicyCache>)>,
 }
 
 /// [`crate::table_source::PrivilegeVerifier`] over the
@@ -252,6 +255,13 @@ impl PlannerSchemaImage {
         self.tables.get(key).or_else(|| self.memory.get(key))
     }
 
+    /// [`Self::table`] probed with borrowed lower-case names.
+    #[must_use]
+    pub fn table_by(&self, database: &str, table: &str) -> Option<&crate::table_source::SourceTable> {
+        let key = &(database, table) as &dyn crate::CatalogTableKeyRef;
+        self.tables.get(key).or_else(|| self.memory.get(key))
+    }
+
     /// How many tables the image holds eagerly, memory tables included.
     #[must_use]
     pub fn table_count(&self) -> usize {
@@ -408,14 +418,11 @@ impl PlannerSchemaView {
         let db_l = Self::lower_cow(db);
         let tbl_l = Self::lower_cow(table);
         if !image.is_empty() {
-            let key = CatalogTableKey {
-                database: db_l.as_ref().to_owned(),
-                table: tbl_l.as_ref().to_owned(),
-            };
-            if let Some(t) = image.table(&key) {
+            let key = &(db_l.as_ref(), tbl_l.as_ref()) as &dyn crate::CatalogTableKeyRef;
+            if let Some(t) = image.table_by(&db_l, &tbl_l) {
                 return Ok(Some(t));
             }
-            if image.views.contains_key(&key) || image.sequences.contains_key(&key) {
+            if image.views.contains_key(key) || image.sequences.contains_key(key) {
                 return Ok(None);
             }
         }
@@ -439,14 +446,11 @@ impl PlannerSchemaView {
         let db_l = Self::lower_cow(db);
         let tbl_l = Self::lower_cow(table);
         if !image.is_empty() {
-            let key = CatalogTableKey {
-                database: db_l.as_ref().to_owned(),
-                table: tbl_l.as_ref().to_owned(),
-            };
-            if let Some(v) = image.views.get(&key) {
+            let key = &(db_l.as_ref(), tbl_l.as_ref()) as &dyn crate::CatalogTableKeyRef;
+            if let Some(v) = image.views.get(key) {
                 return Ok(Some(v));
             }
-            if image.table(&key).is_some() || image.sequences.contains_key(&key) {
+            if image.table_by(&db_l, &tbl_l).is_some() || image.sequences.contains_key(key) {
                 return Ok(None);
             }
         }
@@ -517,8 +521,12 @@ impl crate::table_source::TableSource for PlannerCatalog {
         table_id: i64,
         column_id: i64,
     ) -> Result<Option<tidb_model::MaskingPolicyInfo>, tidb_terror::MysqlError> {
-        let Some(cache) = &self.masking_policies else {
-            return Ok(None);
+        let cache = match self.mdl_policy_schemas.iter().find(|(id, _)| *id == table_id) {
+            Some((_, source)) => source,
+            None => match &self.masking_policies {
+                Some(cache) => cache,
+                None => return Ok(None),
+            },
         };
         cache.masking_policy_by_table_column(&tidb_gocontext::Context::background(), table_id, column_id)
     }
@@ -649,6 +657,7 @@ impl SessionExtendedInfoSchema {
             mdl_related_table: None,
             related_table_ids: None,
             masking_policies: Some(Arc::clone(&self.schema.masking_policies)),
+            mdl_policy_schemas: self.mdl_policy_sources(),
         }
     }
 

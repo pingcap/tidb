@@ -18,7 +18,6 @@ use super::snapshot::TikvSnapshot;
 use super::CommitProtocol;
 use tidb_kv::transaction::*;
 use tidb_kv::driver::tikv_store::TikvStore;
-use crate::session_commit_protocol::TiDBKVFilter;
 use std::sync::Arc;
 use std::time::Duration;
 use tikv_client::{PdClient, Timestamp, TimestampExt, TransactionOptions};
@@ -175,7 +174,7 @@ impl<S: PdClient> TikvTxn<S> {
     pub fn new_tikv_txn(store: &TikvStore<S>, mut transaction: tikv_client::Transaction<S>) -> Self {
         let calls = CallSlot::default();
         transaction.add_rpc_interceptor(calls.interceptor());
-        transaction.set_kv_filter(Arc::new(TiDBKVFilter));
+        transaction.set_kv_filter(crate::session_commit_protocol::default_tidb_kv_filter());
         Self::from_kv_txn(store, transaction, false, 0, calls)
     }
 
@@ -257,7 +256,7 @@ impl<S: PdClient> TikvTxn<S> {
             .map_err(Self::client_read_error)?;
         transaction.add_rpc_interceptor(calls.interceptor());
         // Go `newTiKVTxn` -> `txn.SetKVFilter(TiDBKVFilter{})`.
-        transaction.set_kv_filter(Arc::new(TiDBKVFilter));
+        transaction.set_kv_filter(crate::session_commit_protocol::default_tidb_kv_filter());
         Ok(transaction)
     }
 }
@@ -424,17 +423,17 @@ impl<S: PdClient> TikvTxn<S> {
         txn_file_min_mutation_size: u64,
         kill_signal: Option<&crate::session_commit_protocol::KvKillSignal>,
     ) {
-        let mut variables = tikv_client::kv::Variables {
-            backoff_lock_fast,
-            backoff_weight,
-            disable_txn_file,
-            txn_file_min_mutation_size,
-            ..tikv_client::kv::Variables::default()
-        };
-        if let Some(kill_signal) = kill_signal {
-            variables.killed = Arc::clone(&kill_signal.killed);
-            variables.kill_signal_handler = Some(Arc::clone(&kill_signal.handler));
-        }
+        // The session's kill flag when it has one, else a flag of the
+        // transaction's own (`Variables::default`'s).
+        let mut variables = tikv_client::kv::Variables::new(kill_signal.map_or_else(
+            || Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            |kill_signal| Arc::clone(&kill_signal.killed),
+        ));
+        variables.backoff_lock_fast = backoff_lock_fast;
+        variables.backoff_weight = backoff_weight;
+        variables.disable_txn_file = disable_txn_file;
+        variables.txn_file_min_mutation_size = txn_file_min_mutation_size;
+        variables.kill_signal_handler = kill_signal.map(|kill_signal| Arc::clone(&kill_signal.handler));
         self.kv_txn
             .inner_mut()
             .set_variables(std::sync::Arc::new(variables));

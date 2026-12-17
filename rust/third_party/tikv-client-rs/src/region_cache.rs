@@ -16,7 +16,7 @@ use futures::{
     future::{BoxFuture, Shared},
     FutureExt,
 };
-use rand::Rng;
+use rand::RngExt;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -477,7 +477,7 @@ fn next_region_cache_ttl(now: i64) -> i64 {
     let base = region_cache_ttl_secs();
     let jitter_bound = REGION_CACHE_TTL_JITTER.load(Ordering::Acquire);
     let jitter = if jitter_bound > 0 {
-        rand::thread_rng().gen_range(0..jitter_bound)
+        rand::rng().random_range(0..jitter_bound)
     } else {
         0
     };

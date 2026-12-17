@@ -93,6 +93,28 @@ impl Session {
     /// `ErrTableaccessDenied` naming INSERT or SELECT), and only the caller
     /// knows which privilege it was asking about.
     #[must_use]
+    /// Go `pm.RequestVerification(activeRoles, db, table, column, priv)`
+    /// for one column: a column-level grant is enough.
+    pub(crate) fn has_column_privilege(
+        &self,
+        database: &str,
+        table: &str,
+        column: &str,
+        privilege: tidb_mysql::PrivilegeType,
+    ) -> bool {
+        let Some((registry, user, host)) = self.privilege_context() else {
+            return true;
+        };
+        tidb_privilege::UserPrivileges {
+            user,
+            host,
+            handle: registry,
+            extension_access_check_funcs: &self.privilege_extras.access_checks,
+            auth_plugin: self.privilege_extras.auth_plugin.as_ref(),
+        }
+        .request_verification(self.active_roles(), database, table, column, privilege)
+    }
+
     pub fn has_scoped_privilege(
         &self,
         database: &str,

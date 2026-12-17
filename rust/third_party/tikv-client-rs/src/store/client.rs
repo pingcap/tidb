@@ -11,7 +11,7 @@ use futures::Stream;
 use tokio::sync::Notify;
 use tonic::codec::CompressionEncoding;
 use tonic::metadata::MetadataValue;
-use tonic::transport::Channel;
+use crate::go::transport::Channel;
 use tonic::IntoRequest;
 use tonic::Request as TonicRequest;
 
@@ -194,36 +194,46 @@ impl TikvConnect {
         let mut debug_clients = Vec::with_capacity(connection_count);
         let mut channels = Vec::with_capacity(connection_count);
         for _ in 0..connection_count {
-            let (client, debug_client, channel) = self
-                .security_mgr
-                .connect_with_http2_settings_and_timeout(
-                    address,
-                    self.grpc_keepalive_time,
-                    self.grpc_keepalive_timeout,
-                    self.grpc_initial_stream_window_size,
-                    self.grpc_initial_connection_window_size,
-                    Some(self.dial_timeout),
-                    |channel| {
-                        let debug_client = DebugClient::new(channel.clone())
-                            .max_decoding_message_size(self.grpc_max_decoding_message_size)
-                            .accept_compressed(CompressionEncoding::Gzip);
-                        let debug_client = if self.send_gzip_requests {
-                            debug_client.send_compressed(CompressionEncoding::Gzip)
-                        } else {
-                            debug_client
-                        };
-                        let client = TikvClient::new(channel.clone())
-                            .max_decoding_message_size(self.grpc_max_decoding_message_size)
-                            .accept_compressed(CompressionEncoding::Gzip);
-                        let client = if self.send_gzip_requests {
-                            client.send_compressed(CompressionEncoding::Gzip)
-                        } else {
-                            client
-                        };
-                        (client, debug_client, channel)
-                    },
-                )
-                .await?;
+            let channel = if let Some(transport) = crate::go::transport::shared() {
+                let (origin, tls) = self.security_mgr.store_origin(address).await?;
+                (transport.connect)(crate::go::transport::Settings {
+                    origin,
+                    tls,
+                    keepalive: self.grpc_keepalive_time,
+                    keepalive_timeout: self.grpc_keepalive_timeout,
+                    stream_window: self.grpc_initial_stream_window_size,
+                    connection_window: self.grpc_initial_connection_window_size,
+                    dial_timeout: self.dial_timeout,
+                }).await?
+            } else {
+                self.security_mgr
+                    .connect_with_http2_settings_and_timeout(
+                        address,
+                        self.grpc_keepalive_time,
+                        self.grpc_keepalive_timeout,
+                        self.grpc_initial_stream_window_size,
+                        self.grpc_initial_connection_window_size,
+                        Some(self.dial_timeout),
+                        Channel::from,
+                    )
+                    .await?
+            };
+            let debug_client = DebugClient::new(channel.clone())
+                .max_decoding_message_size(self.grpc_max_decoding_message_size)
+                .accept_compressed(CompressionEncoding::Gzip);
+            let debug_client = if self.send_gzip_requests {
+                debug_client.send_compressed(CompressionEncoding::Gzip)
+            } else {
+                debug_client
+            };
+            let client = TikvClient::new(channel.clone())
+                .max_decoding_message_size(self.grpc_max_decoding_message_size)
+                .accept_compressed(CompressionEncoding::Gzip);
+            let client = if self.send_gzip_requests {
+                client.send_compressed(CompressionEncoding::Gzip)
+            } else {
+                client
+            };
             clients.push(client);
             debug_clients.push(debug_client);
             channels.push(channel);
@@ -362,6 +372,11 @@ impl KvConnect for TikvConnect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tonic::transport::Channel;
+
+    async fn test_client(uri: String) -> TikvClient<crate::go::transport::Channel> {
+        TikvClient::new(Channel::from_shared(uri).unwrap().connect().await.unwrap().into())
+    }
     use serial_test::serial;
     use std::convert::Infallible;
     use std::sync::atomic::AtomicUsize;
@@ -506,7 +521,7 @@ mod tests {
     async fn a_pool_resolves_a_stores_metrics_once() {
         let client = KvRpcClient::new(
             vec![TikvClient::new(
-                Channel::from_static("http://127.0.0.1:1").connect_lazy(),
+                Channel::from_static("http://127.0.0.1:1").connect_lazy().into(),
             )],
             Duration::from_secs(1),
         );
@@ -551,7 +566,7 @@ mod tests {
             .connect()
             .await
             .unwrap();
-        let client = KvRpcClient::new(vec![TikvClient::new(channel)], Duration::from_secs(1))
+        let client = KvRpcClient::new(vec![TikvClient::new(channel.into())], Duration::from_secs(1))
             .with_open_tracing(true);
 
         client
@@ -688,9 +703,7 @@ mod tests {
             Ok(())
         })));
         let rpc = KvRpcClient::new(
-            vec![TikvClient::connect(format!("http://{address}"))
-                .await
-                .unwrap()],
+            vec![test_client(format!("http://{address}")).await],
             Duration::from_secs(1),
         );
         rpc.dispatch_with_forwarded_host(
@@ -728,9 +741,7 @@ mod tests {
         })));
         let client = KvClient::with_connection_info(
             KvRpcClient::new(
-                vec![TikvClient::connect(format!("http://{address}"))
-                    .await
-                    .unwrap()],
+                vec![test_client(format!("http://{address}")).await],
                 Duration::from_secs(1),
             ),
             "store-stream".to_owned(),
@@ -810,9 +821,7 @@ mod tests {
         })));
         let rpc = KvClient::with_connection_info(
             KvRpcClient::new(
-                vec![TikvClient::connect(format!("http://{address}"))
-                    .await
-                    .unwrap()],
+                vec![test_client(format!("http://{address}")).await],
                 Duration::from_secs(1),
             ),
             "store-a".to_owned(),
@@ -868,7 +877,7 @@ mod tests {
     async fn source_worker_clones_share_connection_identity_assigned_after_creation() {
         let client = KvRpcClient::new(
             vec![TikvClient::new(
-                Channel::from_static("http://127.0.0.1:1").connect_lazy(),
+                Channel::from_static("http://127.0.0.1:1").connect_lazy().into(),
             )],
             Duration::from_secs(1),
         );
@@ -897,7 +906,7 @@ mod tests {
         for batch in [false, true] {
             let client = KvRpcClient::new(
                 vec![TikvClient::new(
-                    Channel::from_static("http://127.0.0.1:1").connect_lazy(),
+                    Channel::from_static("http://127.0.0.1:1").connect_lazy().into(),
                 )],
                 Duration::from_secs(1),
             );
@@ -958,9 +967,7 @@ mod tests {
         })));
         let client = KvRpcClient::new(
             vec![
-                TikvClient::connect(format!("http://{}", server.addr().unwrap()))
-                    .await
-                    .unwrap(),
+                test_client(format!("http://{}", server.addr().unwrap())).await,
             ],
             Duration::from_secs(5),
         )
@@ -991,7 +998,7 @@ mod tests {
     #[tokio::test]
     async fn source_test_conn() {
         let clients = (0..3)
-            .map(|_| TikvClient::new(Channel::from_static("http://127.0.0.1:1").connect_lazy()))
+            .map(|_| TikvClient::new(Channel::from_static("http://127.0.0.1:1").connect_lazy().into()))
             .collect();
         let client = KvRpcClient::new(clients, Duration::from_secs(2));
         assert_eq!(
@@ -1034,16 +1041,12 @@ mod tests {
         let mut config = crate::config::TiKvClient::default();
         config.max_batch_size = 8;
         let client = KvRpcClient::new(
-            vec![TikvClient::connect(format!("http://{address}"))
-                .await
-                .unwrap()],
+            vec![test_client(format!("http://{address}")).await],
             Duration::from_secs(1),
         )
         .with_batch_worker(&config);
         let other_client = KvRpcClient::new(
-            vec![TikvClient::connect(format!("http://{address}"))
-                .await
-                .unwrap()],
+            vec![test_client(format!("http://{address}")).await],
             Duration::from_secs(1),
         )
         .with_batch_worker(&config);
@@ -1178,9 +1181,7 @@ mod tests {
         })));
         let address = server.addr().unwrap();
         let client = KvRpcClient::new(
-            vec![TikvClient::connect(format!("http://{address}"))
-                .await
-                .unwrap()],
+            vec![test_client(format!("http://{address}")).await],
             Duration::from_secs(1),
         )
         .with_batch_worker(&crate::config::TiKvClient::default());
@@ -1244,9 +1245,7 @@ mod tests {
         })));
         let address = server.addr().unwrap();
         let client = KvRpcClient::new(
-            vec![TikvClient::connect(format!("http://{address}"))
-                .await
-                .unwrap()],
+            vec![test_client(format!("http://{address}")).await],
             Duration::from_secs(1),
         )
         .with_batch_worker(&crate::config::TiKvClient::default());
@@ -1364,8 +1363,8 @@ mod tests {
             .await
             .unwrap();
         let client = KvRpcClient::new_with_debug_clients(
-            vec![TikvClient::new(channel.clone())],
-            vec![DebugClient::new(channel)],
+            vec![TikvClient::new(channel.clone().into())],
+            vec![DebugClient::new(channel.into())],
             Duration::from_secs(1),
         );
 
@@ -2002,7 +2001,7 @@ impl KvRpcClient {
             let forwarded_host = forwarded_host.to_owned();
             let collapser = RESOLVE_LOCK_COLLAPSER.clone();
             let spawned_flight = flight.clone();
-            tokio::spawn(async move {
+            crate::go::transport::spawn(async move {
                 let result = client
                     .dispatch_uncollapsed(&request, None, Some(READ_TIMEOUT_SHORT), &forwarded_host)
                     .await
@@ -2029,7 +2028,7 @@ impl KvRpcClient {
             });
         }
 
-        let result = tokio::time::timeout(caller_timeout, flight.wait())
+        let result = crate::go::transport::timeout(caller_timeout, flight.wait())
             .await
             .map_err(|_| {
                 crate::Error::GrpcAPI(tonic::Status::deadline_exceeded(

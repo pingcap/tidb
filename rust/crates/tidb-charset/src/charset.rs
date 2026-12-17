@@ -105,6 +105,24 @@ impl PartialEq for CharsetName {
 
 impl Eq for CharsetName {}
 
+impl PartialEq<str> for CharsetName {
+    fn eq(&self, other: &str) -> bool {
+        &**self == other
+    }
+}
+
+impl PartialEq<&str> for CharsetName {
+    fn eq(&self, other: &&str) -> bool {
+        &**self == *other
+    }
+}
+
+impl PartialEq<String> for CharsetName {
+    fn eq(&self, other: &String) -> bool {
+        &**self == other.as_str()
+    }
+}
+
 impl std::hash::Hash for CharsetName {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         std::hash::Hash::hash(self.as_ref(), state);

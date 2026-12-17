@@ -295,8 +295,10 @@ pub struct OuterCte {
     /// Go `cteInfo.def.ColNameList`.
     pub col_name_list: Vec<String>,
     /// Go `cteInfo.def.Query.Query`, kept because an INLINED CTE is rebuilt
-    /// from its AST at the reference site.
-    pub definition: Option<tidb_ast::QueryStmt>,
+    /// from its AST at the reference site. Every build of the CTE reads this
+    /// one tree, as Go's read `cte.def`: what a build records by AST node
+    /// (Go `SubstituteSources.Defer`'s key) is shared between them.
+    pub definition: Option<std::sync::Arc<tidb_ast::QueryStmt>>,
     /// The query-block counter before the body's first build. Go rebuilds
     /// an inlined CTE from the same AST nodes, whose `QueryBlockOffset` the
     /// statement's walk fixed, so a rebuild replays these offsets.
@@ -778,10 +780,26 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     /// Go `maskingSourcePlans`: the masking projections built, whose source
     /// plan (their child) RESTRICT ON checks walk through.
     pub(crate) masking_source_plans: std::collections::HashSet<i32>,
+    /// The values the rewrites of the query block being built keep in
+    /// observable state (Go `checkMaskingStateWrite`), checked against the
+    /// block's plan when it is complete
+    /// ([`PlanBuilder::check_masking_state_writes`]).
+    pub(crate) pending_state_writes: std::cell::RefCell<Vec<crate::masking_policy_restrict::PendingStateWrite>>,
+    /// Go `maskingOuterPlans`: the outer plans of the subqueries and the left
+    /// sides of the LATERAL joins being built, the sources of their
+    /// correlated columns. A plan that reads no table with a masking policy
+    /// adds nothing to what they decide, so it is kept as `None` rather than
+    /// copied.
+    pub(crate) masking_outer_plans: Vec<Option<LogicalPlan>>,
     /// Go `maskScalarSubqueryValue`: positive while building expressions
     /// whose values are stored or returned without a final SELECT projection
     /// (SET, DO, UPDATE assignments, INSERT values).
     pub(crate) mask_scalar_subquery_value: usize,
+    /// Go `scalarSubqueryClause`: "set while an expression is rewritten
+    /// outside the clause that uses its value, such as the arguments of
+    /// aggregate and window functions"; scalar subqueries are classified by
+    /// it instead of `cur_clause`.
+    pub(crate) scalar_subquery_clause: Option<ClauseCode>,
     /// Go `comparedSubquery`: the fields of the subquery being built are only
     /// compared by an UPDATE or DELETE, not displayed.
     pub(crate) compared_subquery: bool,
@@ -829,6 +847,8 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     /// Go `inDeleteStmt`: a DELETE's read is over `DeletableCols()`, an
     /// UPDATE's over `WritableCols()` (`buildDataSource`).
     pub in_delete_stmt: bool,
+    /// Go `StmtCtx.InInsertStmt`: the statement is an INSERT or REPLACE.
+    pub in_insert_stmt: bool,
     /// The columns a DML read keeps, as `(table or alias, column)` pairs in
     /// lower case (Go `pruneAndBuildColPositionInfoForDelete` for DELETE; the
     /// `used` set of `buildUpdate` for a multi-table UPDATE): everything
@@ -1139,6 +1159,9 @@ pub struct PlanScopeResolver<'a> {
     ambiguous_column: std::cell::RefCell<Option<String>>,
     /// Go `preserveMaskingDependencies` with `b.maskingSources`.
     masking_sources: Option<&'a tidb_expr::substitute_source::SubstituteSources>,
+    /// The builder's [`PlanBuilder::pending_state_writes`], which
+    /// [`ColumnResolver::record_masking_state_write`] fills.
+    state_writes: Option<&'a std::cell::RefCell<Vec<crate::masking_policy_restrict::PendingStateWrite>>>,
     /// Go `expressionRewriter.allowBuildCastArray`: only the rebuild of a
     /// virtual generated column may contain `CAST(... AS ... ARRAY)`.
     allow_build_cast_array: bool,
@@ -1247,6 +1270,7 @@ impl<'a> PlanScopeResolver<'a> {
             over_union_all: false,
             ambiguous_column: std::cell::RefCell::new(None),
             masking_sources: None,
+            state_writes: None,
             allow_build_cast_array: false,
             default_lookup: None,
             values_scope: None,
@@ -1290,6 +1314,7 @@ impl<'a> PlanScopeResolver<'a> {
             over_union_all: false,
             ambiguous_column: std::cell::RefCell::new(None),
             masking_sources: None,
+            state_writes: None,
             allow_build_cast_array: false,
             default_lookup: None,
             values_scope: None,
@@ -1332,6 +1357,15 @@ impl<'a> PlanScopeResolver<'a> {
     #[must_use]
     pub fn with_masking_sources(mut self, sources: Option<&'a tidb_expr::substitute_source::SubstituteSources>) -> Self {
         self.masking_sources = sources;
+        self
+    }
+
+    /// Where [`ColumnResolver::record_masking_state_write`] records.
+    pub(crate) fn with_state_writes(
+        mut self,
+        state_writes: &'a std::cell::RefCell<Vec<crate::masking_policy_restrict::PendingStateWrite>>,
+    ) -> Self {
+        self.state_writes = Some(state_writes);
         self
     }
 
@@ -1611,6 +1645,14 @@ pub(crate) fn field_name_ambiguity(names: &[FieldName], path: &[tidb_ast::Name])
 impl ColumnResolver for PlanScopeResolver<'_> {
     fn masking_sources(&self) -> Option<&tidb_expr::substitute_source::SubstituteSources> {
         self.masking_sources
+    }
+
+    fn record_masking_state_write(&self, stored: &Expression, shape: &'static str) {
+        if let Some(state_writes) = self.state_writes {
+            if let Some(write) = crate::masking_policy_restrict::PendingStateWrite::of(stored, shape) {
+                state_writes.borrow_mut().push(write);
+            }
+        }
     }
 
     fn resolve_values(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType)> {
@@ -1956,7 +1998,10 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             masking_sources: None,
             preserve_masking_dependencies: std::cell::Cell::new(false),
             mask_scalar_subquery_value: 0,
+            scalar_subquery_clause: None,
             masking_source_plans: std::collections::HashSet::new(),
+            pending_state_writes: std::cell::RefCell::new(Vec::new()),
+            masking_outer_plans: Vec::new(),
             compared_subquery: false,
             is_cte: false,
             building_recursive_part_for_cte: false,
@@ -1974,6 +2019,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             is_for_update_read: false,
             in_update_or_delete_stmt: false,
             in_delete_stmt: false,
+            in_insert_stmt: false,
             dml_keep: None,
             update_commit_ts_refs: BTreeSet::new(),
             allocate_delete_root: false,
@@ -2587,7 +2633,8 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             self.masking_sources
                 .as_ref()
                 .filter(|_| self.preserve_masking_dependencies.get()),
-        );
+        )
+        .with_state_writes(&self.pending_state_writes);
         resolver.block_expand = self.current_block_expand.as_ref();
         let default_lookup = |path: &[tidb_ast::Name]| self.eval_default_expr(path, names);
         let mut resolver = resolver.with_default_lookup(&default_lookup);
@@ -2878,8 +2925,10 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             error: Option<PlanError>,
             changed: bool,
             /// Go `er.astNodeStack`, reduced to whether each expression on
-            /// the way down is a parenthesis or an `AND`/`OR`.
-            connectives: Vec<bool>,
+            /// the way down is a parenthesis or an `AND`/`OR` (`.0`), and
+            /// whether it keeps its argument in observable state (`.1`, Go
+            /// `enterMaskingStateWrite`).
+            connectives: Vec<(bool, bool)>,
         }
 
         impl<S: TableSource, C: Columns> tidb_ast::Visitor for Lowerer<'_, '_, S, C> {
@@ -2890,10 +2939,25 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
                 let Some(expr) = node.downcast_mut::<Expr>() else {
                     return false;
                 };
-                self.connectives.push(matches!(
+                let connective = matches!(
                     expr,
                     Expr::Paren(_) | Expr::Binary(tidb_ast::BinaryOp::LogicAnd | tidb_ast::BinaryOp::LogicOr, ..)
-                ));
+                );
+                // Go `enterMaskingStateWrite`: "A scalar subquery in the
+                // argument is a stored value and masks its own result, as in
+                // SET and DO."
+                let state_write = match expr {
+                    Expr::Assign { .. } => true,
+                    Expr::Func { name, args, .. } => {
+                        !args.is_empty()
+                            && crate::expression_rewriter::leave::masking_state_write_func_args(name).is_some()
+                    }
+                    _ => false,
+                };
+                if state_write {
+                    self.builder.mask_scalar_subquery_value += 1;
+                }
+                self.connectives.push((connective, state_write));
                 // Go's `expressionRewriter` lowers a direct subquery, a
                 // quantified comparison, an IN, and an EXISTS into an Apply or
                 // semi-join. A SELECT field reaches all four here; the filter
@@ -3077,7 +3141,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
                         ) && self
                             .connectives
                             .split_last()
-                            .is_some_and(|(_, ancestors)| ancestors.iter().all(|c| *c));
+                            .is_some_and(|(_, ancestors)| ancestors.iter().all(|c| c.0));
                         match rewriter.handle_in_subquery(
                             outer,
                             &left,
@@ -3192,7 +3256,9 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
 
             fn leave(&mut self, node: &mut dyn std::any::Any) -> bool {
                 if node.is::<Expr>() {
-                    self.connectives.pop();
+                    if self.connectives.pop().is_some_and(|(_, state_write)| state_write) {
+                        self.builder.mask_scalar_subquery_value -= 1;
+                    }
                 }
                 true
             }
@@ -3205,8 +3271,11 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             changed: false,
             connectives: Vec::with_capacity(16),
         };
+        let value_ctx = lowerer.builder.mask_scalar_subquery_value;
         use tidb_ast::Visitable as _;
         expr.accept(&mut lowerer);
+        // A failed lowering stops entering expressions it still leaves.
+        lowerer.builder.mask_scalar_subquery_value = value_ctx;
         if let Some(error) = lowerer.error {
             return Err(error);
         }
@@ -3312,18 +3381,43 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         // of the outer statement" and "UPDATE and DELETE only compare or sort
         // by the subqueries outside their assignments".
         let saved_value_ctx = std::mem::replace(&mut self.mask_scalar_subquery_value, 0);
+        // Go: `useClause` is `scalarSubqueryClause` when set; the inner
+        // block classifies its own subqueries (`enterScalarSubqueryClause(
+        // unknowClause)`).
+        let use_clause = self.scalar_subquery_clause.unwrap_or(parent_clause);
+        let saved_scalar_clause = self.scalar_subquery_clause.take();
         let saved_compared_subquery = self.compared_subquery;
         self.compared_subquery = self.in_update_or_delete_stmt
             && saved_value_ctx == 0
-            && (parent_clause != ClauseCode::FieldList || saved_compared_subquery);
+            && (use_clause != ClauseCode::FieldList || saved_compared_subquery);
         // Go `buildSubquery` builds the query through `buildResultSetNode`.
         let saved_building_result_set_node = std::mem::replace(&mut self.building_result_set_node, true);
-        let inner = self.build_query_stmt(query, false);
+        // The subquery's blocks check their own state writes; what they
+        // leave (reads of this query's columns) joins this block's.
+        let outer_state_writes = std::mem::take(&mut *self.pending_state_writes.borrow_mut());
+        // Go `buildSubquery`: `b.maskingOuterPlans = append(...,
+        // planCtx.plan)`.
+        let inner = self
+            .push_masking_outer_plan(outer)
+            .and_then(|()| {
+                let inner = self.build_query_stmt(query, false);
+                self.masking_outer_plans.pop();
+                inner
+            });
+        {
+            let mut pending = self.pending_state_writes.borrow_mut();
+            if pending.is_empty() {
+                *pending = outer_state_writes;
+            } else {
+                pending.splice(0..0, outer_state_writes);
+            }
+        }
         self.building_result_set_node = saved_building_result_set_node;
         let hint_flags = self.sub_query_hint_flags;
         self.sub_query_hint_flags = old_hint_flags;
         self.sub_query_ctx = old_sub_query_ctx;
         self.mask_scalar_subquery_value = saved_value_ctx;
+        self.scalar_subquery_clause = saved_scalar_clause;
         self.compared_subquery = saved_compared_subquery;
         self.reset_cte_check_for_subquery(&modified_ctes);
         self.outer_schemas.pop();
@@ -3885,7 +3979,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         tidb_table::table_errors::ERR_UNKNOWN_PARTITION
                             .gen_with_stack_by_args(&[
                                 tidb_mysql::to_lowercase(&(partition)).into(),
-                                (&table.table_name()).into(),
+                                table.table_name().as_str().into(),
                             ]),
                     ));
                 }
@@ -3914,7 +4008,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             self.opt_flag |= flags::GC_SUBSTITUTE;
         }
         let as_name = table_ref.alias.clone();
-        let visible_table = as_name.as_deref().map(str::to_owned).unwrap_or_else(|| table.table_name());
+        let visible_table = as_name.as_deref().map(str::to_owned).unwrap_or_else(|| table.table_name().to_string());
         let mut force_no_index_lookup_push_down = false;
         for hint in &mut self.no_index_lookup_push_down_hints {
             let hint_db = hint
@@ -3997,7 +4091,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let database_ident = IdentifierMetadata::new(&db_name);
         let original_table_ident = IdentifierMetadata::new(&table_name);
         let visible_table_ident = IdentifierMetadata::new(&visible_table);
-        for source_column in table.columns.iter() {
+        // The loaded table's shared column types, when this source lists
+        // exactly its public columns (Go's columns point at them).
+        let shared_types = table
+            .table
+            .as_ref()
+            .filter(|loaded| std::sync::Arc::ptr_eq(&loaded.shared_columns(), &table.columns))
+            .map(|loaded| loaded.public_column_types());
+        for (position, source_column) in table.columns.iter().enumerate() {
             let info = source_column.read();
             // Go `ColName: col.Name, OrigColName: col.Name`: the model's own
             // `CIStr`, shared rather than lowered again.
@@ -4017,7 +4118,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 not_explicit_usable: info.state != tidb_model::SchemaState::PUBLIC,
                 redundant: false,
             };
-            let mut column = Column::new(self.column_ids.alloc(), info.field_type.clone());
+            let mut column = match shared_types.as_ref().and_then(|types| types.get(position)) {
+                Some(shared) => Column::new_shared(self.column_ids.alloc(), shared.clone()),
+                None => Column::new(self.column_ids.alloc(), info.field_type.clone()),
+            };
             column.id = info.id;
             // Go `buildDataSource` sets `Column.OrigName` from the PRE-alias
             // `FieldName` (`logical_plan_builder.go:5259`) and
@@ -4411,6 +4515,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let Some(plan_hints) = &self.plan_hints else {
             return;
         };
+        // No READ_FROM_STORAGE hint: nothing below can match.
+        {
+            let hints = plan_hints.read().unwrap();
+            if hints.tikv_tables.is_empty() && hints.tiflash_tables.is_empty() {
+                return;
+            }
+        }
         let visible_table = data_source
             .table_as_name
             .clone()
@@ -4562,24 +4673,52 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     }
 
     fn build_result_set_node_inner(&mut self, node: &JoinNode) -> Result<LogicalPlan, PlanError> {
-        match node {
-            JoinNode::Table(table_ref) => self.build_data_source(table_ref),
+        let (plan, is_table_name) = match node {
+            JoinNode::Table(table_ref) => (self.build_data_source(table_ref)?, true),
             // Both the single-table wrapper (`Join{Right: nil}`) and a real
             // join go to `buildJoin` (`:736`), which unwraps the former
             // itself.
-            JoinNode::Join(join) => self.build_join(join),
+            JoinNode::Join(join) => return self.build_join(join),
             JoinNode::Derived {
                 subquery,
                 alias,
                 lateral,
                 column_names,
-            } => self.build_derived_source(
-                subquery.as_ref(),
-                alias.as_deref(),
-                *lateral,
-                column_names,
+            } => (
+                self.build_derived_source(subquery.as_ref(), alias.as_deref(), *lateral, column_names)?,
+                false,
             ),
+        };
+        self.check_masking_policy_restrict_on_write_source(&plan, is_table_name)?;
+        Ok(plan)
+    }
+
+    /// Go `buildResultSetNode`'s `*ast.TableSource` arm: "Derived tables,
+    /// views and CTEs are SELECT sources of write statements. Plain
+    /// target-table reads keep their ordinary write semantics. A table that
+    /// is dirty in the transaction, or a cached table, is read through a
+    /// LogicalUnionScan over its DataSource: still a base table."
+    fn check_masking_policy_restrict_on_write_source(
+        &mut self,
+        plan: &LogicalPlan,
+        is_table_name: bool,
+    ) -> Result<(), PlanError> {
+        if !self.in_update_or_delete_stmt {
+            return Ok(());
         }
+        let source = match plan {
+            LogicalPlan::UnionScan(union_scan) if union_scan.base.children().len() == 1 => &union_scan.base.children()[0],
+            other => other,
+        };
+        if is_table_name && matches!(source, LogicalPlan::DataSource(_)) {
+            return Ok(());
+        }
+        let op = if self.in_delete_stmt {
+            tidb_ast::MaskingPolicyRestrictOps::OP_DELETE_SELECT
+        } else {
+            tidb_ast::MaskingPolicyRestrictOps::OP_UPDATE_SELECT
+        };
+        self.check_masking_policy_restrict_on_select_plan(plan, op)
     }
 
     /// Go `buildSelection(ctx, p, where, aggMapper)`
@@ -6010,6 +6149,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         if let Some(limit) = &select.limit {
             plan = self.build_limit(plan, limit)?;
         }
+        // Go's `checkMaskingStateWrite` of the WHERE and ORDER BY rewrites.
+        self.check_masking_state_writes(&plan, None)?;
 
         if self.allocate_delete_root {
             self.dml_root = Some(tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(self.plan_ids, "Delete", 0));
@@ -6140,9 +6281,16 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     let mut markers = BTreeMap::new();
                     markers.insert(MarkerKind::Column, schema.columns.clone());
                     let rewritten = builder.rewrite_scalar(&scratch, &schema, &names, &markers)?;
+                    builder.check_masking_state_writes(&plan, None)?;
                     check_not_multi_column_row(&rewritten)?;
+                    // The single target table is read once: its column id
+                    // names the target's plan column.
                     let target_column_id = builder.single_update_target_column_id(update, assignment.column);
-                    builder.check_masking_policy_restrict_on_assignment(&plan, target_column_id, &rewritten)?;
+                    builder.check_masking_policy_restrict_on_assignment(
+                        &plan,
+                        &|col| Some(col.id) == target_column_id,
+                        &rewritten,
+                    )?;
                     expressions.push(Some(rewritten));
                 }
                 Ok((plan, expressions, assignments, builder.get_opt_flag()))
@@ -6619,8 +6767,40 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 plan = expanded;
                 group_by_items = new_items;
             }
+            // Go `havingMap` / `orderMap`: an aggregate only HAVING uses, or
+            // only an ORDER BY auxiliary field holds, takes its arguments as
+            // that clause does; any other is a result. Only a scalar subquery
+            // in an argument reads the clause, so a statement without one
+            // computes none.
+            let arg_clauses: Vec<ClauseCode> = if agg_funcs
+                .iter()
+                .any(|agg| agg.flags() & tidb_ast::FLAG_HAS_SUBQUERY != 0)
+            {
+                let mut seen = vec![(false, false); having_offset];
+                for (position, field) in fields.iter_mut().enumerate().take(having_field_base) {
+                    let in_order = (order_by_from..order_by_to).contains(&position);
+                    aggregation::visit_exprs(&mut field.expr, &mut |node| {
+                        if let Some(index) = PlanMarker::index_of_kind(node, MarkerKind::Agg) {
+                            if let Some(seen) = seen.get_mut(index) {
+                                if in_order {
+                                    seen.0 = true;
+                                } else {
+                                    seen.1 = true;
+                                }
+                            }
+                        }
+                        false
+                    });
+                }
+                seen.into_iter()
+                    .map(|(in_order, elsewhere)| if in_order && !elsewhere { ClauseCode::OrderBy } else { ClauseCode::FieldList })
+                    .chain(std::iter::repeat_n(ClauseCode::Having, agg_funcs.len() - having_offset))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let (aggregated, agg_index_map) =
-                self.build_aggregation(plan, &agg_funcs, group_by_items, &markers)?;
+                self.build_aggregation(plan, &agg_funcs, group_by_items, &markers, &arg_clauses)?;
             plan = aggregated;
 
             // `:4514` the remap, as [`aggregation::agg_marker_columns`]'s own
@@ -6767,6 +6947,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             plan = self.build_trim_projection(plan, old_len);
         }
         self.all_names.pop();
+        // Go's `checkMaskingStateWrite` of every rewrite of this block.
+        self.check_masking_state_writes(&plan, None)?;
         // Go: "Apply masking at the final result stage (AT RESULT semantics).
         // This ensures HAVING, ORDER BY, set operators, etc. all used original
         // values. For CTEs, we skip masking here."
@@ -6775,7 +6957,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             && !self.building_cte
             && !self.building_result_set_node
         {
-            plan = self.build_final_projection_with_masking(plan, old_len)?;
+            plan = self.build_final_projection_with_masking(plan, old_len, None)?;
         }
         Ok((plan, self.get_opt_flag()))
     }

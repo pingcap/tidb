@@ -19,6 +19,7 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
+pub mod masking_diagnostics;
 pub mod process_plan;
 pub mod used_stats;
 

@@ -479,7 +479,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 name: go_to_lower(&cte.name),
                 name_original: cte.name.clone(),
                 col_name_list: cte.columns.clone(),
-                definition: Some((*cte.query).clone()),
+                definition: Some(Arc::new((*cte.query).clone())),
                 qb_offset_start: self.next_qb_offset,
                 non_recursive: !with.recursive,
                 is_building: true,
@@ -522,6 +522,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     fn build_cte(&mut self, cte: &Cte, is_recursive: bool, index: usize) -> Result<(), PlanError> {
         let save_building_cte = self.building_cte;
         self.building_cte = true;
+        // Go: "Building the CTE body marks b.isCTE. A body without a FROM
+        // clause never resets it, so the enclosing query would skip AT
+        // RESULT masking."
+        let save_is_cte = self.is_cte;
         let result = if is_recursive {
             // "buildingRecursivePartForCTE likes a stack. ... We need a stack
             // because we need to handle the nested recursive CTE, and
@@ -532,7 +536,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             self.building_recursive_part_for_cte = save_check;
             result
         } else {
-            self.build_query_stmt(&cte.query, true)
+            let definition = self.outer_ctes[index].definition.clone();
+            self.build_query_stmt(definition.as_deref().unwrap_or(&cte.query), true)
                 .and_then(|mut plan| {
                     self.adjust_cte_plan_output_name(&mut plan, index)?;
                     self.outer_ctes[index].seed_lp = Some(Box::new(plan));
@@ -540,6 +545,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 })
         };
         self.building_cte = save_building_cte;
+        self.is_cte = save_is_cte;
         result
     }
 
@@ -843,10 +849,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // the rebuild below is that call.
             let mut fresh = Column::new(
                 column.unique_id,
-                (column
-                    .ret_type
-                    .clone()
-                    .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(FieldType::new(FieldTypeCode::Unspecified)))).into_inner(),
+                column.ret_type.as_deref().map_or_else(|| FieldType::new(FieldTypeCode::Unspecified), tidb_datatype::FieldType::clone),
             );
             fresh.id = column.id;
             fresh.index = column.index;
@@ -1217,10 +1220,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     ) -> Result<LogicalPlan, PlanError> {
         let query = cte
             .definition
-            .as_ref()
+            .as_deref()
             .ok_or_else(|| PlanError::internal("an inlined CTE has no recorded body"))?;
         let outer_next_qb_offset = std::mem::replace(&mut self.next_qb_offset, cte.qb_offset_start);
+        // Go: `oldIsCTE := b.isCTE; b.isCTE = true; defer` -- the body
+        // skips masking, and the reference's enclosing query must not.
+        let old_is_cte = std::mem::replace(&mut self.is_cte, true);
         let built = self.build_query_stmt(query, true);
+        self.is_cte = old_is_cte;
         self.next_qb_offset = outer_next_qb_offset;
         let mut plan = built?;
         self.handle_helper.pop_map();

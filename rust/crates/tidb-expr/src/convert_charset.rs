@@ -237,7 +237,7 @@ pub(crate) fn handle_binary_literal(
     explicit_cast: bool,
 ) -> Expression {
     let arg_tp = crate::wrap_cast::type_of(&expr);
-    let (arg_chs, dst_chs) = (arg_tp.charset_name(), ec.charset.as_str());
+    let (arg_chs, dst_chs) = (arg_tp.charset_name(), &*ec.charset);
     match func_prop(func_name) {
         FuncProp::None => expr,
         FuncProp::BinAware => {

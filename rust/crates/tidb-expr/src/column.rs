@@ -90,9 +90,16 @@ impl Column {
     /// struct literals.)
     #[must_use]
     pub fn new(unique_id: i64, ret_type: FieldType) -> Self {
+        Self::new_shared(unique_id, tidb_datatype::SharedFieldType::new(ret_type))
+    }
+
+    /// [`Self::new`] over a type another holder shares (Go points
+    /// `RetType` at the table column's `FieldType`).
+    #[must_use]
+    pub fn new_shared(unique_id: i64, ret_type: tidb_datatype::SharedFieldType) -> Self {
         Column {
             unique_id,
-            ret_type: Some(tidb_datatype::SharedFieldType::new(ret_type)),
+            ret_type: Some(ret_type),
             ..Default::default()
         }
     }
@@ -190,6 +197,19 @@ impl Column {
         out.reserve(9);
         out.push(COLUMN_FLAG);
         encode_int(out, self.unique_id);
+    }
+
+    /// The bytes of [`Self::hash_code`] without `&mut self` or an
+    /// allocation: the cached code (Go `col.hashcode`, kept even after the
+    /// unique id changes), else the code written into `buffer`.
+    #[must_use]
+    pub fn hash_code_in<'a>(&'a self, buffer: &'a mut [u8; 9]) -> &'a [u8] {
+        if !self.hashcode.is_empty() {
+            return &self.hashcode;
+        }
+        buffer[0] = COLUMN_FLAG;
+        buffer[1..].copy_from_slice(&tidb_codec::encode_int_to_cmp_uint(self.unique_id).to_be_bytes());
+        buffer
     }
 
     /// Returns the exact same bytes as [`Self::hash_code`] without cloning `self`.

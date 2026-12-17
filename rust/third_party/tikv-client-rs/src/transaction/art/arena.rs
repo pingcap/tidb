@@ -44,11 +44,19 @@ pub(crate) struct ArtAllocator {
 }
 
 impl ArtAllocator {
-    /// Go `artAllocator.init`.
-    pub(crate) fn init(&mut self) {
-        self.node_allocator.free_node4 = Vec::with_capacity(1 << 4);
-        self.node_allocator.free_node16 = Vec::with_capacity(1 << 3);
-        self.node_allocator.free_node48 = Vec::with_capacity(1 << 2);
+    /// Go `artAllocator.init`. Go makes the free lists with their initial
+    /// capacities here; they are reserved at the first free instead
+    /// ([`Self::free_node`]), since only a write frees a node and a
+    /// read-only transaction's MemDB never does.
+    pub(crate) fn init(&mut self) {}
+
+    /// Go `artAllocator.init`'s initial capacity of `kind`'s free list.
+    fn free_list_capacity(kind: NodeKind) -> usize {
+        match kind {
+            NodeKind::Node4 => 1 << 4,
+            NodeKind::Node16 => 1 << 3,
+            _ => 1 << 2,
+        }
     }
 
     /// Go `ART.Mem`: the capacity of both arenas.
@@ -143,6 +151,9 @@ impl ArtAllocator {
             (NodeKind::Node48, true) => &mut self.node_allocator.unused_node48,
             _ => panic!("node kind is never freed"),
         };
+        if list.capacity() == 0 {
+            list.reserve_exact(Self::free_list_capacity(kind));
+        }
         list.push(addr);
     }
 

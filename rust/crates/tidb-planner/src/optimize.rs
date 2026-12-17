@@ -480,7 +480,14 @@ impl BuilderParts<'_> {
                 tidb_mysql::to_lowercase(view),
             ));
         }
-        build(&mut builder)
+        let built = build(&mut builder)?;
+        // Go `PlanBuilder.Build`: "An expression that is invalid for its
+        // original column, and was not built for the value of a masking
+        // policy instead."
+        if let Some(pending) = builder.masking_sources.as_ref().and_then(|sources| sources.pending_error()) {
+            return Err(PlanError::from(pending));
+        }
+        Ok(built)
     }
 }
 
@@ -1036,7 +1043,18 @@ pub fn optimize_query_stmt(
                 &fast_plan_privilege,
             )?,
         };
-        if let Some(plan) = fast {
+        // Go `Optimize`: `core.RecordFastPlanMaskingPolicyReads`; a plan it
+        // refuses takes the normal planning.
+        if let Some(plan) = fast.filter(|plan| {
+            crate::masking_policy_restrict::record_fast_plan_masking_policy_reads(
+                catalog,
+                ctx,
+                parts.column_ids,
+                &ctx.session_zone(),
+                plan,
+                &[],
+            )
+        }) {
             return Ok(plan);
         }
     }

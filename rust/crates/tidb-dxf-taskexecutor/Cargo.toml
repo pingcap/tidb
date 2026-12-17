@@ -41,7 +41,7 @@ tidb-metrics = { path = "../tidb-metrics" }
 tidb-vardef = { path = "../tidb-vardef" }
 
 [dev-dependencies]
-tidb-jemalloc = { path = "../tidb-jemalloc" }
+tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-domain-sqlsvrapi = { path = "../tidb-domain-sqlsvrapi" }
 tidb-gomock = { path = "../tidb-gomock" }

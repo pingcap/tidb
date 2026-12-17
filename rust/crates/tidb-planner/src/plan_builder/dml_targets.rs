@@ -184,7 +184,7 @@ impl<S: TableSource, C: tidb_exprctx::Columns> PlanBuilder<'_, S, C> {
             }
             let target = DeleteTarget {
                 database: meta.db_name.clone(),
-                table: meta.table_name(),
+                table: meta.table_name().to_string(),
                 visible: name,
             };
             if !resolved.iter().any(|existing| {

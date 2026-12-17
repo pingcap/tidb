@@ -79,7 +79,7 @@ impl AggFuncDesc {
     /// Go `AggFuncDesc.StringWithCtx`.
     #[must_use]
     pub fn string_with_ctx(&self, ctx: &dyn PushDownContext) -> String {
-        let mut buffer = self.base.name.clone();
+        let mut buffer = self.base.name.to_string();
         buffer.push('(');
         if self.has_distinct {
             buffer.push_str("distinct ");

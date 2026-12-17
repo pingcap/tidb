@@ -11,9 +11,6 @@ use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
 
 use futures::stream::{self, StreamExt, TryStreamExt};
-use openssl::pkcs12::Pkcs12;
-use openssl::pkey::PKey;
-use openssl::x509::X509;
 use reqwest::{Certificate, Client, Identity, StatusCode};
 use serde_derive::Deserialize;
 
@@ -324,25 +321,13 @@ fn build_http_client() -> Result<Client> {
         {
             let certificate = fs::read(&config.security.cluster_ssl_cert)?;
             let key = fs::read(&config.security.cluster_ssl_key)?;
-            let certificate = X509::from_pem(&certificate).map_err(|error| {
-                Error::StringError(format!("could not load client certificate: {error}"))
-            })?;
-            let key = PKey::private_key_from_pem(&key).map_err(|error| {
-                Error::StringError(format!("could not load client private key: {error}"))
-            })?;
-            let identity = Pkcs12::builder()
-                .name("")
-                .pkey(&key)
-                .cert(&certificate)
-                .build2("")
-                .and_then(|identity| identity.to_der())
-                .map_err(|error| {
-                    Error::StringError(format!("could not build client identity: {error}"))
-                })?;
-            builder =
-                builder.identity(Identity::from_pkcs12_der(&identity, "").map_err(|error| {
-                    Error::StringError(format!("could not load client key pair: {error}"))
-                })?);
+            // rustls reads the PEM certificate chain and key directly.
+            let mut pem = certificate;
+            pem.push(b'\n');
+            pem.extend_from_slice(&key);
+            builder = builder.identity(Identity::from_pem(&pem).map_err(|error| {
+                Error::StringError(format!("could not load client key pair: {error}"))
+            })?);
         }
     }
     builder
@@ -531,7 +516,7 @@ pub(crate) async fn build_txn_chunks(
 mod tests {
     use super::*;
     use rand::rngs::StdRng;
-    use rand::{Rng, SeedableRng};
+    use rand::{RngExt, SeedableRng};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -598,9 +583,9 @@ mod tests {
     fn source_go_txnkv_transaction_TestChunkSliceSortAndDedup() {
         let mut random = StdRng::seed_from_u64(1);
         for _ in 0..100 {
-            let len = random.gen_range(0..10);
+            let len = random.random_range(0..10);
             let ids = (0..len)
-                .map(|_| random.gen_range(0..(len + len / 2 + 1)) as u64)
+                .map(|_| random.random_range(0..(len + len / 2 + 1)) as u64)
                 .collect::<Vec<_>>();
             let mut expected = ids.clone();
             expected.sort_unstable();

@@ -11,7 +11,7 @@ rust-version = "1.93.0"
 
 [features]
 default = ["prometheus"]
-prometheus = ["prometheus/push", "prometheus/process"]
+prometheus = []
 # Enable integration tests with a running TiKV and PD instance.
 # Use $PD_ADDRS, comma separated, to set the addresses the tests use.
 integration-tests = []
@@ -38,29 +38,29 @@ members = [
 [dependencies]
 arc-swap = "1.9.2"
 crossbeam-utils = "0.8"
-async-recursion = "0.3"
+async-recursion = "1"
 async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 chrono-tz = "0.10"
 iana-time-zone = "0.1"
-derive-new = "0.5"
+derive-new = "0.7"
 either = "1.6"
-fail = "0.4"
+fail = "0.5"
 futures = { version = "0.3" }
 lazy_static = "1"
 log = { version = "0.4", features = ["kv_std", "kv_serde"] }
 openssl = "0.10"
 parking_lot = "0.12"
 pin-project = "1"
-prometheus = { version = "0.13", default-features = false }
+prometheus = { version = "0.14", default-features = false }
 prost = "0.14"
-prost-reflect = "=0.15.3"
+prost-reflect = "0.16"
 prost-types = "0.14"
-rand = "0.8"
+rand = "0.10"
 regex = "1"
 crc32fast = "1"
 farmhash = "1"
-reqwest = { version = "0.11", features = ["json", "native-tls-vendored"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pemfile = "2"
 semver = "1.0"
@@ -68,7 +68,7 @@ serde = "1.0"
 serde_derive = "1.0"
 serde_json = "1"
 take_mut = "0.2.2"
-thiserror = "1"
+thiserror = "2"
 tikv-client-kvproto = { path = "kvproto" }
 unistore = { path = "unistore" }
 tokio = { version = "1.21", features = ["sync", "rt-multi-thread", "macros", "time", "net", "io-util"] }
@@ -82,7 +82,7 @@ libc = "0.2"
 tikv-jemallocator = "0.7"
 clap = "2"
 env_logger = "0.10"
-fail = { version = "0.4", features = ["failpoints"] }
+fail = { version = "0.5", features = ["failpoints"] }
 proptest = "1"
 proptest-derive = "0.5.1"
 rstest = "0.18.2"

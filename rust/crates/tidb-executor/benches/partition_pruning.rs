@@ -73,9 +73,9 @@ fn benchmark_spec(parts: usize) -> (PartitionExpr, PartitionInfo) {
 
 fn benchmark_range() -> Range {
     Range {
-        low_val: vec![Datum::UInt(11_000)].into(),
-        high_val: vec![Datum::MaxValue].into(),
-        collators: vec![Collation::Binary],
+        low_val: tidb_ranger::types::RangeBound::one(Datum::UInt(11_000)),
+        high_val: tidb_ranger::types::RangeBound::one(Datum::MaxValue),
+        collators: tidb_ranger::types::Collators::from_iter([Collation::Binary]),
         low_exclude: true,
         high_exclude: false,
     }

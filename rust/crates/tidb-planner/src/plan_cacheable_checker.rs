@@ -52,6 +52,12 @@ const UNCACHEABLE_FUNCTIONS: &[&str] = &[
     "row_count",
     "version",
     "like",
+    // Go: "SETVAR called by name is a user variable assignment, which is not
+    // cached either. Its masking policy check depends on the session
+    // planning it, and so do those of GET_LOCK and SETVAL."
+    "setvar",
+    "get_lock",
+    "setval",
     "json_object",
     "json_array",
     "coalesce",

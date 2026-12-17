@@ -761,7 +761,7 @@ impl MppTaskGenerator<'_> {
         let ranges = if ts.have_cor_col() {
             self.ctx.resolve_correlated_columns(ts)?
         } else {
-            ts.ranges.clone()
+            ts.ranges.to_vec()
         };
         let table = ts.table.as_ref().ok_or_else(|| PlanError::internal("an MPP table scan has no table"))?.read().clone();
         let (splited_ranges, _) =
@@ -984,7 +984,7 @@ mod tests {
             &self,
             ts: &crate::PhysicalTableScan,
         ) -> Result<Vec<tidb_ranger::types::Range>, tidb_planner_core_base::PlanError> {
-            Ok(ts.ranges.clone())
+            Ok(ts.ranges.to_vec())
         }
     }
 

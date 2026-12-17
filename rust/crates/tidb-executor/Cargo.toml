@@ -198,6 +198,7 @@ tidb-expr = { path = "../tidb-expr" }
 tidb-expropt = { path = "../tidb-expropt" }
 tidb-metadef = { path = "../tidb-metadef" }
 tidb-model = { path = "../tidb-model" }
+tidb-meta-masking = { path = "../tidb-meta-masking" }
 tidb-util-regionsplit = { path = "../tidb-util-regionsplit" }
 tidb-mysql = { path = "../tidb-mysql" }
 tidb-parser = { path = "../tidb-parser" }
@@ -221,7 +222,7 @@ tidb-vardef = { path = "../tidb-vardef" }
 tracing = "0.1"
 
 [dev-dependencies]
-tidb-jemalloc = { path = "../tidb-jemalloc" }
+tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-planner-init = { path = "../tidb-planner-init" }
 # The integration tests build their tables with the test-only in-process
 # CREATE TABLE (`run_create_table_on`), which `test-util` exposes.

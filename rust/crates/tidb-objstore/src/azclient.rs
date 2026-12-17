@@ -30,7 +30,7 @@ const API_VERSION: &str = "2023-11-03";
 /// Go `AzureBlobStorage`'s container client: the storage's endpoint,
 /// container and credential, as `opendal`'s `Azblob` service holds them.
 pub(crate) struct AzureClient {
-    pub http: reqwest12::Client,
+    pub http: reqwest::Client,
     /// Go `resolvedServiceEndpoint`.
     pub endpoint: String,
     pub container: String,
@@ -45,17 +45,17 @@ pub(crate) struct AzureClient {
 /// (`CPKScopeInfo`); every request is signed with the storage's shared key
 /// or bearer token, or carries its SAS.
 pub(crate) struct Transport {
-    pub client: reqwest12::Client,
+    pub sender: opendal_http_transport_reqwest::ReqwestTransport,
     pub credentials: Option<std::sync::Arc<tidb_azure_sdk::Credentials>>,
     pub tier: String,
     pub scope: String,
 }
 
-impl opendal::raw::HttpFetch for Transport {
+impl opendal::HttpTransport for Transport {
     async fn fetch(
         &self,
         mut req: http::Request<opendal::Buffer>,
-    ) -> opendal::Result<http::Response<opendal::raw::HttpBody>> {
+    ) -> opendal::Result<http::Response<opendal::HttpBody>> {
         let error = || opendal::Error::new(opendal::ErrorKind::Unexpected, "Azure request signing failed");
         let upload = req.method() == http::Method::PUT
             && !req.uri().query().is_some_and(|q| q.split('&').any(|p| p == "comp=block"));
@@ -66,7 +66,7 @@ impl opendal::raw::HttpFetch for Transport {
             req.headers_mut().insert("x-ms-encryption-scope", self.scope.parse().map_err(|_| error())?);
         }
         let Some(credentials) = &self.credentials else {
-            return opendal::raw::HttpClient::with(self.client.clone()).fetch(req).await;
+            return self.sender.fetch(req).await;
         };
         if credentials.is_bearer() && req.uri().scheme_str() != Some("https") {
             return Err(opendal::Error::new(opendal::ErrorKind::ConfigInvalid, "Azure bearer credentials require HTTPS"));
@@ -74,8 +74,8 @@ impl opendal::raw::HttpFetch for Transport {
         let cred = credentials.load().await.map_err(|_| error())?;
         req.headers_mut().remove(http::header::AUTHORIZATION);
         // Go's SAS client: the token is the request URL's query.
-        reqsign::AzureStorageSigner::new().sign(&mut req, &cred).map_err(|_| error())?;
-        let response = opendal::raw::HttpClient::with(self.client.clone()).fetch(req).await?;
+        let req = cred.sign(req).await.map_err(|()| error())?;
+        let response = self.sender.fetch(req).await?;
         if response.status() == http::StatusCode::UNAUTHORIZED {
             credentials.expire();
         }
@@ -86,7 +86,7 @@ impl opendal::raw::HttpFetch for Transport {
 /// Go `urlOfObjectByEndpoint`: `path.Join(endpoint's path, container,
 /// object)` on the endpoint.
 pub(crate) fn url_of_object_by_endpoint(endpoint: &str, container: &str, object: &str) -> Result<String> {
-    let mut url = reqwest12::Url::parse(endpoint).map_err(|_| Error::other(format!("{endpoint} isn't a valid url")))?;
+    let mut url = reqwest::Url::parse(endpoint).map_err(|_| Error::other(format!("{endpoint} isn't a valid url")))?;
     let path = crate::gopath::join(&[url.path(), container, object]);
     url.set_path(&path);
     Ok(url.to_string())
@@ -102,27 +102,28 @@ fn progress(text: &str) -> Result<(u64, u64)> {
 }
 
 impl AzureClient {
-    async fn send(&self, mut req: http::Request<Vec<u8>>) -> Result<reqwest12::Response> {
+    async fn send(&self, mut req: http::Request<Vec<u8>>) -> Result<reqwest::Response> {
         let now = chrono::Utc::now().format("%a, %d %b %Y %H:%M:%S GMT").to_string();
         let headers = req.headers_mut();
         headers.insert("x-ms-version", http::HeaderValue::from_static(API_VERSION));
         headers.insert("x-ms-date", now.parse().map_err(|_| Error::other("invalid Azure request date"))?);
         if let Some(credentials) = &self.credentials {
             let credential = credentials.load().await.map_err(|_| Error::other("cannot load the Azure credential"))?;
-            reqsign::AzureStorageSigner::new()
-                .sign(&mut req, &credential)
-                .map_err(|_| Error::other("cannot sign the Azure request"))?;
+            req = credential
+                .sign(req)
+                .await
+                .map_err(|()| Error::other("cannot sign the Azure request"))?;
         }
-        let req = reqwest12::Request::try_from(req).map_err(|_| Error::other("invalid Azure request"))?;
+        let req = reqwest::Request::try_from(req).map_err(|_| Error::other("invalid Azure request"))?;
         self.http.execute(req).await.map_err(|e| Error::other(format!("Azure: {}", e.without_url())))
     }
 
-    fn header(resp: &reqwest12::Response, name: &str) -> String {
+    fn header(resp: &reqwest::Response, name: &str) -> String {
         resp.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned()
     }
 
     /// The service's error code of a failed response.
-    async fn failure(resp: reqwest12::Response) -> Error {
+    async fn failure(resp: reqwest::Response) -> Error {
         let status = resp.status().as_u16();
         let code = Self::header(&resp, "x-ms-error-code");
         Error::other(format!("Azure: status {status}, code {code}"))

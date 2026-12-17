@@ -575,7 +575,7 @@ fn try_to_get_mpp_hash_join(
     let mut base = BasePhysicalPlan::new(ctx.allocator, "HashJoin", op.base.base.query_block_offset());
     // An MPP join's cost is heavy; a limit above cannot stop it in time, so
     // the count is not scaled.
-    base.base.set_stats(op.base.base.stats_info().cloned());
+    base.base.set_stats_shared(op.base.base.stats_shared().cloned());
     base.base.set_schema_shared(op.base.base.schema_shared().cloned());
     base.set_children_req_props(children_props.into_iter().collect());
     vec![PhysicalPlan::HashJoin(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalHashJoin {

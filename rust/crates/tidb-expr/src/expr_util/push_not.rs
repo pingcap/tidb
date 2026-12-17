@@ -63,6 +63,11 @@ fn push_not_across_expr(
     not: bool,
     builder: &dyn FunctionBuilder,
 ) -> (Expression, bool) {
+    // Nothing to push and no `NOT` reachable through the nodes this walk
+    // descends: the expression comes back unchanged, so skip rebuilding it.
+    if !not && !reaches_not(expr) {
+        return (expr.clone(), false);
+    }
     if let Expression::ScalarFunction(function) = expr {
         let name = function.func_name.lowercase();
         match name {
@@ -138,6 +143,20 @@ fn push_not_across_expr(
         };
     }
     (expr.clone(), false)
+}
+
+/// Whether [`push_not_across_expr`] can change `expr` with no `NOT` pending:
+/// only a `not` reachable through the comparisons and connectives it
+/// descends into is rewritten.
+fn reaches_not(expr: &Expression) -> bool {
+    let Expression::ScalarFunction(function) = expr else {
+        return false;
+    };
+    match function.func_name.lowercase() {
+        "not" => true,
+        "lt" | "ge" | "gt" | "le" | "eq" | "ne" | "and" | "or" => function.get_args().iter().any(reaches_not),
+        _ => false,
+    }
 }
 
 /// Go `PushDownNot` (`util.go:1142`): pushes every `NOT` down to the leaves.
@@ -250,8 +269,12 @@ fn eliminate_cast_function(expr: &Expression, builder: &dyn FunctionBuilder) -> 
     let Expression::ScalarFunction(function) = expr else {
         return (expr.clone(), false);
     };
+    // Only a cast directly under a comparison or IN, through AND/OR, can be
+    // removed: without one the expression comes back unchanged.
+    if !reaches_removable_cast(function) {
+        return (expr.clone(), false);
+    }
     let (_, collation) = function.collation.charset_and_collation();
-    let collation = collation.to_owned();
 
     match function.func_name.lowercase() {
         "or" => {
@@ -310,7 +333,7 @@ fn eliminate_cast_function(expr: &Expression, builder: &dyn FunctionBuilder) -> 
                 return (expr.clone(), false);
             };
             if cast_type.eval_type() == tidb_datatype::EvalType::String
-                && !tidb_datatype::compatible_collate(cast_type.collation_name(), &collation)
+                && !tidb_datatype::compatible_collate(cast_type.collation_name(), collation)
             {
                 return (expr.clone(), false);
             }
@@ -337,6 +360,24 @@ fn eliminate_cast_function(expr: &Expression, builder: &dyn FunctionBuilder) -> 
             }
         }
         _ => (expr.clone(), false),
+    }
+}
+
+/// Whether [`eliminate_cast_function`] has a cast it could remove.
+fn reaches_removable_cast(function: &ScalarFunction) -> bool {
+    let has_cast_arg = || {
+        function
+            .get_args()
+            .iter()
+            .any(|arg| matches!(arg, Expression::ScalarFunction(arg) if is_lossless_cast_candidate(arg)))
+    };
+    match function.func_name.lowercase() {
+        "or" | "and" => function
+            .get_args()
+            .iter()
+            .any(|arg| matches!(arg, Expression::ScalarFunction(arg) if reaches_removable_cast(arg))),
+        "eq" | "nulleq" | "le" | "ge" | "lt" | "gt" | "in" => has_cast_arg(),
+        _ => false,
     }
 }
 

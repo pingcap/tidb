@@ -94,3 +94,16 @@ fn show_grants_restore_optional_user_and_roles() {
     );
     assert!(parse("show grants using r1").is_err());
 }
+
+/// Go master `RoleOrPrivElem`'s `CREATE | ALTER | DROP MASKING POLICY`.
+#[test]
+fn masking_policy_privileges_grant_and_revoke() {
+    assert_eq!(
+        r("grant create masking policy, alter masking policy, drop masking policy on *.* to u"),
+        "GRANT CREATE MASKING POLICY, ALTER MASKING POLICY, DROP MASKING POLICY ON *.* TO `u`@`%`"
+    );
+    assert_eq!(
+        r("revoke create masking policy on *.* from u"),
+        "REVOKE CREATE MASKING POLICY ON *.* FROM `u`@`%`"
+    );
+}

@@ -231,6 +231,10 @@ pub struct ValueExpr {
 pub enum Expr {
     /// A qualified column reference, e.g. `["t", "a"]`.
     Column(crate::NamePath),
+    /// Go `ast.TableNameExpr`: the sequence a keyword `NEXTVAL(s)`,
+    /// `LASTVAL(s)`, `SETVAL(s, n)` or `NEXT VALUE FOR s` names. A quoted
+    /// `` `lastval`(c) `` is an ordinary call whose argument is evaluated.
+    TableName(crate::NamePath),
     /// A prepared-statement parameter marker (`?`).
     ///
     /// The parser assigns positions from zero in left-to-right source order
@@ -1050,6 +1054,8 @@ impl Expr {
         };
         match self {
             Self::Column(_) => FLAG_HAS_REFERENCE,
+            // Go's flag setter has no case for `TableNameExpr`.
+            Self::TableName(_) => FLAG_CONSTANT,
             Self::ParamMarker { .. } => FLAG_HAS_PARAM_MARKER,
             Self::Default(_) => FLAG_HAS_DEFAULT,
             Self::UserVar(_) | Self::SysVar { .. } => FLAG_HAS_VARIABLE,
@@ -1276,6 +1282,9 @@ impl crate::Visitable for Expr {
         }
         match self {
             Self::Column(field_0) => {
+                let _ = field_0;
+            }
+            Self::TableName(field_0) => {
                 let _ = field_0;
             }
             Self::ParamMarker {
@@ -1764,6 +1773,9 @@ impl crate::Visitable for Expr {
         }
         match self {
             Self::Column(field_0) => {
+                let _ = field_0;
+            }
+            Self::TableName(field_0) => {
                 let _ = field_0;
             }
             Self::ParamMarker {

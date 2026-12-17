@@ -17,33 +17,28 @@
 //! (`options.Acl`), and `s3store.NewKS3Storage`'s KS3 SDK V2 signature in
 //! place of SigV4.
 use base64::Engine;
-use hmac::Mac;
+use hmac::{KeyInit as _, Mac};
 use http::{HeaderMap, Request, Response};
-use opendal::raw::{HttpBody, HttpClient, HttpFetch};
-use std::sync::Arc;
+use reqsign_core::{ProvideCredential as _, SignRequest as _};
 
 pub(crate) struct Transport {
-    pub client: reqwest12::Client,
+    /// Sends the signed request.
+    pub sender: opendal_http_transport_reqwest::ReqwestTransport,
+    /// What credentials load and requests sign through.
+    pub ctx: reqsign_core::Context,
     /// `None` sends the request anonymously (Go `NoCredentials`).
-    pub credentials: Option<Arc<dyn reqsign::AwsCredentialLoad>>,
+    pub credentials: Option<tidb_aws_sdk::SharedAwsCredentials>,
     pub region: String,
     pub bucket: String,
     pub path_style: bool,
     pub ks3: bool,
     pub acl: String,
 }
-impl HttpFetch for Transport {
+
+impl opendal::HttpTransport for Transport {
     /// Go `client.PutObject` / KS3 SDK `v2.Sign` before sending a request.
-    async fn fetch(
-        &self,
-        mut req: Request<opendal::Buffer>,
-    ) -> opendal::Result<Response<HttpBody>> {
-        let error = || {
-            opendal::Error::new(
-                opendal::ErrorKind::Unexpected,
-                "object storage signing failed",
-            )
-        };
+    async fn fetch(&self, mut req: Request<opendal::Buffer>) -> opendal::Result<Response<opendal::HttpBody>> {
+        let error = || opendal::Error::new(opendal::ErrorKind::Unexpected, "object storage signing failed");
         if !self.acl.is_empty()
             && (req.method() == http::Method::PUT
                 || req.method() == http::Method::POST
@@ -56,10 +51,10 @@ impl HttpFetch for Transport {
                 .insert("x-amz-acl", self.acl.parse().map_err(|_| error())?);
         }
         let Some(credentials) = &self.credentials else {
-            return HttpClient::with(self.client.clone()).fetch(req).await;
+            return self.sender.fetch(req).await;
         };
         let cred = credentials
-            .load_credential(self.client.clone())
+            .provide_credential(&self.ctx)
             .await
             .map_err(|_| error())?
             .ok_or_else(error)?;
@@ -80,13 +75,27 @@ impl HttpFetch for Transport {
             )
             .map_err(|_| error())?;
         } else {
-            reqsign::AwsV4Signer::new("s3", &self.region)
-                .sign(&mut req, &cred)
-                .map_err(|_| error())?;
+            req = sign_v4(&self.ctx, &self.region, req, &cred).await.map_err(|()| error())?;
         }
-        HttpClient::with(self.client.clone()).fetch(req).await
+        self.sender.fetch(req).await
     }
 }
+
+/// SigV4-signs `req` for S3 in `region` with `cred` (`aws-sdk`'s signer).
+pub(crate) async fn sign_v4<B>(
+    ctx: &reqsign_core::Context,
+    region: &str,
+    req: Request<B>,
+    cred: &tidb_aws_sdk::AwsCredential,
+) -> Result<Request<B>, ()> {
+    let (mut parts, body) = req.into_parts();
+    reqsign_aws_v4::RequestSigner::new("s3", region)
+        .sign_request(ctx, &mut parts, Some(cred), None)
+        .await
+        .map_err(|_| ())?;
+    Ok(Request::from_parts(parts, body))
+}
+
 /// Go KS3 SDK `v2.signer.build`: canonical headers/resource and HMAC-SHA1.
 pub(crate) fn sign_v2(
     method: &str,
@@ -94,7 +103,7 @@ pub(crate) fn sign_v2(
     headers: &mut HeaderMap,
     bucket: &str,
     path_style: bool,
-    cred: &reqsign::AwsCredential,
+    cred: &tidb_aws_sdk::AwsCredential,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<(), ()> {
     let date = now.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
@@ -223,7 +232,7 @@ mod tests {
         let url = url::Url::parse("http://127.0.0.1:1234/bucket/base/tenant/file").unwrap();
         let mut headers = HeaderMap::new();
         headers.insert("x-amz-acl", "private".parse().unwrap());
-        let mut cred = reqsign::AwsCredential {
+        let mut cred = tidb_aws_sdk::AwsCredential {
             access_key_id: "fixture".into(),
             secret_access_key: "fixture".into(),
             session_token: None,

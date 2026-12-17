@@ -23,6 +23,12 @@ fn column(path: &[&str]) -> Expr {
     Expr::Column(path.iter().map(|name| name.to_string()).collect())
 }
 
+/// Go `TableNameExpr`, the sequence argument the parser gives the keyword
+/// `NEXTVAL`/`LASTVAL`/`SETVAL`.
+fn table_name(path: &[&str]) -> Expr {
+    Expr::TableName(path.iter().map(|name| name.to_string()).collect())
+}
+
 fn int(value: &str) -> Expr {
     Expr::Int(tidb_ast::ToSmolStr::to_smolstr(&value))
 }
@@ -336,40 +342,40 @@ fn func_call_expr_restore() {
             agg("BIT_AND", false, vec![column(&["c1"])]),
             "BIT_AND(`c1`)",
         ),
-        (func("NEXTVAL", vec![column(&["seq"])]), "NEXTVAL(`seq`)"),
+        (func("NEXTVAL", vec![table_name(&["seq"])]), "NEXTVAL(`seq`)"),
         (
-            func("NEXTVAL", vec![column(&["test", "seq"])]),
+            func("NEXTVAL", vec![table_name(&["test", "seq"])]),
             "NEXTVAL(`test`.`seq`)",
         ),
-        (func("LASTVAL", vec![column(&["seq"])]), "LASTVAL(`seq`)"),
+        (func("LASTVAL", vec![table_name(&["seq"])]), "LASTVAL(`seq`)"),
         (
-            func("LASTVAL", vec![column(&["test", "seq"])]),
+            func("LASTVAL", vec![table_name(&["test", "seq"])]),
             "LASTVAL(`test`.`seq`)",
         ),
         (
-            func("SETVAL", vec![column(&["seq"]), int("100")]),
+            func("SETVAL", vec![table_name(&["seq"]), int("100")]),
             "SETVAL(`seq`, 100)",
         ),
         (
-            func("SETVAL", vec![column(&["test", "seq"]), int("100")]),
+            func("SETVAL", vec![table_name(&["test", "seq"]), int("100")]),
             "SETVAL(`test`.`seq`, 100)",
         ),
         // `next value for seq` parses into the NEXTVAL function call.
-        (func("NEXTVAL", vec![column(&["seq"])]), "NEXTVAL(`seq`)"),
+        (func("NEXTVAL", vec![table_name(&["seq"])]), "NEXTVAL(`seq`)"),
         (
-            func("NEXTVAL", vec![column(&["test", "seq"])]),
+            func("NEXTVAL", vec![table_name(&["test", "seq"])]),
             "NEXTVAL(`test`.`seq`)",
         ),
         (
-            func("NEXTVAL", vec![column(&["sequence"])]),
+            func("NEXTVAL", vec![table_name(&["sequence"])]),
             "NEXTVAL(`sequence`)",
         ),
         (
-            func("NEXTVAL", vec![column(&["seQuEncE2"])]),
+            func("NEXTVAL", vec![table_name(&["seQuEncE2"])]),
             "NEXTVAL(`seQuEncE2`)",
         ),
         (
-            func("NEXTVAL", vec![column(&["test", "seQuEncE2"])]),
+            func("NEXTVAL", vec![table_name(&["test", "seQuEncE2"])]),
             "NEXTVAL(`test`.`seQuEncE2`)",
         ),
         (

@@ -418,7 +418,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, UNIX_EPOCH};
 
-    use rand::Rng;
+    use rand::RngExt;
 
     use super::*;
     use crate::oracle::go_time_to_ts;
@@ -520,7 +520,7 @@ mod tests {
             }));
         }
         let transactions = {
-            let mut rng = rand::thread_rng();
+            let mut rng = rand::rng();
             (0..999)
                 .map(|_| source_generate(&mut rng))
                 .collect::<Vec<_>>()
@@ -535,12 +535,12 @@ mod tests {
         scheduler.close();
     }
 
-    fn source_generate(rng: &mut impl Rng) -> Vec<Vec<u8>> {
+    fn source_generate(rng: &mut impl rand::Rng) -> Vec<Vec<u8>> {
         let table = b"abcdefgh";
         let mut result = Vec::with_capacity(5);
         for chance in [100, 60, 40, 20] {
-            if rng.gen_range(0..100) < chance {
-                let key = vec![table[rng.gen_range(0..table.len())]];
+            if rng.random_range(0..100) < chance {
+                let key = vec![table[rng.random_range(0..table.len())]];
                 if !result.contains(&key) {
                     result.push(key);
                 }

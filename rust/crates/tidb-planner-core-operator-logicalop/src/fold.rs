@@ -98,6 +98,13 @@ use tidb_planner_core_base::PlanError;
 
 use super::LogicalPlan;
 
+/// One `Down` per child, inline for the one or two children almost every
+/// node has (a heap vector per node per rule pass otherwise).
+pub type Downs<D> = smallvec::SmallVec<[D; 2]>;
+
+/// One `Up` per child, in child order; inline like [`Downs`].
+pub type Ups<U> = smallvec::SmallVec<[U; 2]>;
+
 /// What [`OwnedRewrite::descend`] decided about a node's children.
 #[derive(Debug)]
 pub enum Descend<D, U> {
@@ -105,7 +112,7 @@ pub enum Descend<D, U> {
     /// order; a shorter vector leaves the trailing children un-rewritten with
     /// no `Down` at all, which is a rule bug, so [`fold_owned`] requires the
     /// lengths to match and pads with a clone-free `Default` otherwise.
-    Children(Vec<D>),
+    Children(Downs<D>),
     /// Answer without touching the children at all. Go's `DataSource`,
     /// `LogicalCTE` and `LogicalTableDual` bodies do this.
     Stop(U),
@@ -142,7 +149,7 @@ pub trait OwnedRewrite {
     /// this node's replacement plus what it reports upward.
     ///
     /// `child_ups` is in child order and has one entry per child.
-    fn ascend(&mut self, node: LogicalPlan, child_ups: Vec<Self::Up>) -> (LogicalPlan, Self::Up);
+    fn ascend(&mut self, node: LogicalPlan, child_ups: Ups<Self::Up>) -> (LogicalPlan, Self::Up);
 }
 
 /// A first-failure slot, the by-value replacement for Go's `error` return.
@@ -197,9 +204,11 @@ where
     R: OwnedRewrite,
     R::Down: Default,
 {
-    let mut work: Vec<Task<R::Down>> = Vec::with_capacity(16);
+    // Inline for the plans most statements have: every rule pass folds the
+    // tree, and a heap stack per pass was two allocations each.
+    let mut work: smallvec::SmallVec<[Task<R::Down>; 8]> = smallvec::SmallVec::new();
     work.push(Task::Enter(root, down));
-    let mut done: Vec<(LogicalPlan, R::Up)> = Vec::with_capacity(16);
+    let mut done: smallvec::SmallVec<[(LogicalPlan, R::Up); 8]> = smallvec::SmallVec::new();
 
     while let Some(task) = work.pop() {
         match task {
@@ -225,7 +234,7 @@ where
                 }
             }
             Task::Exit(mut node, child_count, mut children) => {
-                let mut ups = Vec::with_capacity(child_count);
+                let mut ups = Ups::with_capacity(child_count);
                 for (child, up) in done.drain(done.len() - child_count..) {
                     children.push(child);
                     ups.push(up);

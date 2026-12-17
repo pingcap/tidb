@@ -2708,7 +2708,7 @@ fn init_stats_matches_go_table_scope_and_payload_shapes() {
         assert!(table
             .hist_coll
             .get_column(a_column)
-            .is_none_or(|column| !column.read().unwrap().stats_loaded_status.is_full_load()));
+            .is_none_or(|column| !column.stats_loaded_status.is_full_load()));
         assert!(table.hist_coll.get_index(index).is_none());
         let existence = table.existence_map.as_ref().unwrap().read().unwrap();
         assert!(existence.has_analyzed(a_column, false));
@@ -2719,9 +2719,8 @@ fn init_stats_matches_go_table_scope_and_payload_shapes() {
     for id in &ids {
         let table = full[id].loaded().expect("an analyzed table loads");
         let column = table.hist_coll.get_column(a_column).expect("column metadata loads");
-        assert!(column.read().unwrap().stats_loaded_status.is_all_evicted());
+        assert!(column.stats_loaded_status.is_all_evicted());
         let index = table.hist_coll.get_index(index).expect("the index loads");
-        let index = index.read().unwrap();
         assert!(index.stats_loaded_status.is_full_load());
         assert_eq!(index.histogram.buckets.len(), 10);
     }
@@ -2744,7 +2743,6 @@ fn init_stats_loads_topn_only_indexes_and_stops_at_the_cache_quota_as_go() {
     let full = init_stats_on(&stack, &[], InitialStatsLoad::IndexFull);
     let table = full[&id].loaded().expect("the analyzed table loads");
     let loaded = table.hist_coll.get_index(index).expect("the index loads");
-    let loaded = loaded.read().unwrap();
     assert!(loaded.stats_loaded_status.is_full_load());
     assert!(loaded.histogram.buckets.is_empty());
     assert_eq!(loaded.top_n.as_ref().map(tidb_stats::TopN::total_count), Some(6));
@@ -2755,7 +2753,6 @@ fn init_stats_loads_topn_only_indexes_and_stops_at_the_cache_quota_as_go() {
     tidb_vardef::STATS_CACHE_MEM_QUOTA.store(quota, std::sync::atomic::Ordering::SeqCst);
     let table = limited[&id].loaded().expect("the analyzed table loads");
     let limited = table.hist_coll.get_index(index).expect("index metadata loads");
-    let limited = limited.read().unwrap();
     assert!(!limited.stats_loaded_status.is_full_load());
     assert!(limited.top_n.is_none());
 }

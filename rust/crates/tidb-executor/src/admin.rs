@@ -1441,6 +1441,33 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         if matches!(plan, tidb_sessmgr::ProcessPlan::None) {
             return Ok(Some(StmtOutput::Affected(0)));
         }
+        // Go `buildExplainFor`: the plan holds original values of a masked
+        // column and belongs to a session that keeps running. Show the rows
+        // that session rendered without them, as a snapshot; the formats
+        // that need the plan itself are not available (checked before the
+        // format is, as Go builds the plan before it renders it).
+        if let tidb_sessmgr::ProcessPlan::Plan(published) = &plan {
+            if published.redact_plan_values {
+                let rows = published
+                    .plan_explain_rows
+                    .clone()
+                    .filter(|rows| matches!(format.as_str(), "" | "row") && !rows.is_empty())
+                    .ok_or_else(|| {
+                        DriverError::from(tidb_plannererrors::ERR_NOT_SUPPORTED_YET.gen_with_stack_by_args(&[
+                            "EXPLAIN FOR CONNECTION in this format for a statement that reads a masked column".into(),
+                        ]))
+                    })?;
+                let (columns, _) =
+                    crate::explain::explain_ddl_plan(&self.statement_context(false), crate::ExplainFormat::Row, false)?;
+                return Ok(Some(StmtOutput::Rows {
+                    columns,
+                    rows: rows
+                        .iter()
+                        .map(|row| row.iter().map(|value| tidb_datatype::Datum::Bytes(value.as_bytes().to_vec())).collect())
+                        .collect(),
+                }));
+            }
+        }
         let explain_format = match format.as_str() {
             "" | "row" => crate::ExplainFormat::Row,
             "brief" => crate::ExplainFormat::Brief,
@@ -1457,6 +1484,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             statement_memory,
             brief_binary_plan,
             in_execute,
+            ..
         } = match plan {
             tidb_sessmgr::ProcessPlan::Plan(published) => published,
             // An `Explain` plan renders nothing, under the analyze

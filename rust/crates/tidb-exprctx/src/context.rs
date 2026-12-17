@@ -565,6 +565,10 @@ pub trait Columns {
     /// statement owner ignores it unless the statement uses the plan cache.
     fn set_skip_plan_cache(&self, _reason: &str) {}
 
+    /// Go `StmtCtx.SetForcePlanCache`: a forced plan cache (fix control
+    /// 49736) ignores [`Columns::set_skip_plan_cache`] reasons.
+    fn set_force_plan_cache(&self, _force: bool) {}
+
     /// Go `SessionVars.EnableAlternativeLogicalPlans`.
     fn enable_alternative_logical_plans(&self) -> bool {
         false
@@ -772,6 +776,27 @@ pub trait Columns {
     /// Records a statement warning, which Go appends to `StmtCtx.warnings`.
     fn append_warning(&self, code: u16, message: &str) {
         let _ = (code, message);
+    }
+
+    /// Records the planner's own advice, which Go appends with
+    /// `StmtCtx.AppendWarning` rather than through the evaluation context's
+    /// `EvalWarnAppender` (the difference matters to the redaction of a
+    /// statement that reads a masked column).
+    fn append_advice_warning(&self, code: u16, message: &str) {
+        self.append_warning(code, message);
+    }
+
+    /// Go `StmtCtx.MaskingPolicyChecks = append(...)`: a masking policy that
+    /// a plan built in this context depends on, to be checked again when a
+    /// plan cache reuses the plan. A context that builds no cached plans
+    /// keeps none.
+    fn record_masking_policy_check(
+        &self,
+        _policy_id: i64,
+        _table_id: i64,
+        _column_id: i64,
+        _operation: tidb_ast::MaskingPolicyRestrictOps,
+    ) {
     }
 
     /// Go `StatementContext.AppendWarning` / `AppendNote` / `AppendError` of a whole

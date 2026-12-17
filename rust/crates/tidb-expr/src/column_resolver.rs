@@ -110,6 +110,13 @@ pub trait ColumnResolver {
         None
     }
 
+    /// Go `expressionRewriter.checkMaskingStateWrite`: `stored` is kept in
+    /// observable state (a user variable, a sequence, a lock name), named
+    /// `shape` in the error. A plan builder's resolver records it, to check
+    /// the masking policies of the columns it reads against the plan the
+    /// rewrite belongs to.
+    fn record_masking_state_write(&self, _stored: &Expression, _shape: &'static str) {}
+
     /// Go `planCtx.rollExpand` as the rewriter's `ast.Grouping` arm reads it
     /// for the rewritten GROUPING arguments `args`. Outside a ROLLUP block it
     /// is nil, which is `ErrInvalidGroupFuncUse`.
@@ -357,6 +364,9 @@ impl<T: ColumnResolver + ?Sized> ColumnResolver for &T {
     }
     fn masking_sources(&self) -> Option<&crate::substitute_source::SubstituteSources> {
         (**self).masking_sources()
+    }
+    fn record_masking_state_write(&self, stored: &Expression, shape: &'static str) {
+        (**self).record_masking_state_write(stored, shape);
     }
     fn comparison_context(&self) -> Option<&dyn tidb_exprctx::context::Columns> {
         (**self).comparison_context()

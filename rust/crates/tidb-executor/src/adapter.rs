@@ -840,3 +840,32 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
         result
     }
 }
+
+/// Go `StatementContext.RedactExecError` (`masking_diagnostics.go`) at the
+/// places Go calls it (`recordSet.Next`, `handleNoDelay`, a subquery the
+/// planner evaluates): an error the statement's execution raised, with the
+/// data values a statement that reads a masked column must not disclose
+/// replaced.
+#[must_use]
+pub fn redact_exec_error(ctx: &crate::StmtContext, error: tidb_driver_error::DriverError) -> tidb_driver_error::DriverError {
+    use tidb_stmtctx::masking_diagnostics::{Redacted, MASKING_DIAGNOSTIC_HIDDEN};
+    if !ctx.redact_diagnostics() {
+        return error;
+    }
+    let reported = error.clone().to_mysql_error();
+    // The terror's own code; Rust keeps a classless coded error where Go
+    // keeps the terror.
+    let code = reported
+        .identity
+        .and_then(|identity| u16::try_from(identity.code().value()).ok())
+        .or((reported.code != tidb_errno::errcode::ErrUnknown).then_some(reported.code));
+    match ctx.redact_exec_error(code, &reported.message) {
+        Redacted::Keep => error,
+        Redacted::Message(message) => {
+            let mut redacted = reported;
+            redacted.message = message;
+            tidb_driver_error::DriverError::Mysql(redacted)
+        }
+        Redacted::Hidden => tidb_driver_error::DriverError::Mysql(crate::MysqlError::unknown(MASKING_DIAGNOSTIC_HIDDEN)),
+    }
+}

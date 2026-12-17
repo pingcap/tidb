@@ -1,0 +1,823 @@
+diff --git a/src/common/security.rs b/src/common/security.rs
+index 9c053f1..492d955 100644
+--- a/src/common/security.rs
++++ b/src/common/security.rs
+@@ -95,6 +95,22 @@ impl SecurityManager {
+         )
+     }
+
++    pub(crate) async fn store_origin(
++        &self,
++        address: &str,
++    ) -> Result<(tonic::codegen::http::Uri, Option<crate::go::transport::Tls>)> {
++        let address = SCHEME_REG.replace(address, "");
++        if self.tls_configured() {
++            let (ca, identity) = self.load_tls_materials().await?;
++            Ok((
++                format!("https://{address}").parse()?,
++                Some(crate::go::transport::Tls { ca, identity }),
++            ))
++        } else {
++            Ok((format!("http://{address}").parse()?, None))
++        }
++    }
++
+     /// Connect to gRPC server using TLS connection. If TLS is not configured, use normal connection.
+     pub async fn connect<Factory, Client>(
+         &self,
+@@ -262,7 +278,11 @@ impl SecurityManager {
+         let cert_path = self.cert_path.clone();
+         let key_path = self.key_path.clone();
+
+-        let materials = tokio::task::spawn_blocking(move || -> Result<_> {
++        let runtime = match crate::go::transport::shared() {
++            Some(transport) => (transport.background)()?,
++            None => tokio::runtime::Handle::current(),
++        };
++        let materials = runtime.spawn_blocking(move || -> Result<_> {
+             let identity = match (cert_path, key_path) {
+                 (Some(cert), Some(key)) => Some((
+                     load_pem_file("certificate", &cert)?,
+diff --git a/src/go.rs b/src/go.rs
+index 5be9b58..bd421df 100644
+--- a/src/go.rs
++++ b/src/go.rs
+@@ -9,6 +9,7 @@
+ //! the embedder's callbacks take park a goroutine, not a thread.
+
+ pub mod timer;
++pub mod transport;
+
+ use std::future::Future;
+ use std::pin::Pin;
+@@ -72,13 +73,30 @@ pub(crate) fn go_local<F>(future: F) -> std::result::Result<LocalGoroutine, F>
+ where
+     F: Future<Output = ()> + Send + 'static,
+ {
+-    let Some(spawner) = spawner() else {
+-        return Err(future);
+-    };
++    spawn_loop(future, spawner().map(|s| s.spawn_local))
++}
++
++/// A batch send or receive loop can move with the embedded transport.
++/// PD and other local clients keep their own scheduling policy.
++pub(crate) fn go_transport<F>(future: F) -> std::result::Result<LocalGoroutine, F>
++where
++    F: Future<Output = ()> + Send + 'static,
++{
++    match transport::shared() {
++        Some(transport) => spawn_loop(future, Some(transport.spawn)),
++        None => go_local(future),
++    }
++}
++
++fn spawn_loop<F>(future: F, spawn: Option<fn(Job)>) -> std::result::Result<LocalGoroutine, F>
++where
++    F: Future<Output = ()> + Send + 'static,
++{
++    let Some(spawn) = spawn else { return Err(future) };
+     let (abort, registration) = AbortHandle::new_pair();
+     let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+     let done = std::sync::Arc::clone(&finished);
+-    (spawner.spawn_local)(Box::pin(async move {
++    spawn(Box::pin(async move {
+         let _ = Abortable::new(future, registration).await;
+         done.store(true, std::sync::atomic::Ordering::Release);
+     }));
+@@ -102,6 +120,9 @@ pub(crate) async fn gosched() {
+ /// timer thread (which fires through a thread wake, ~20 us late on a loaded
+ /// host).
+ pub(crate) fn sleep(wait: std::time::Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
++    if let Some(transport) = transport::shared() {
++        return (transport.sleep)(wait);
++    }
+     match spawner() {
+         Some(spawner) => (spawner.sleep)(wait),
+         None => Box::pin(timer::sleep_until(crate::util::monotonic::Instant::now() + wait)),
+diff --git a/src/go/timer.rs b/src/go/timer.rs
+index 9d090ee..e3af4ed 100644
+--- a/src/go/timer.rs
++++ b/src/go/timer.rs
+@@ -152,6 +152,13 @@ fn armed_len() -> usize {
+ /// output, or `None` once `deadline` passes first. The timer is stopped as
+ /// the result arrives.
+ pub async fn timeout_at<F: Future>(deadline: Instant, future: F) -> Option<F::Output> {
++    if let Some(transport) = super::transport::shared() {
++        return tokio::select! {
++            biased;
++            output = future => Some(output),
++            () = (transport.sleep)(deadline.saturating_duration_since(Instant::now())) => None,
++        };
++    }
+     let mut future = std::pin::pin!(future);
+     let mut sleep = std::pin::pin!(sleep_until(deadline));
+     std::future::poll_fn(|cx| {
+diff --git a/src/go/transport.rs b/src/go/transport.rs
+new file mode 100644
+index 0000000..dfd254a
+--- /dev/null
++++ b/src/go/transport.rs
+@@ -0,0 +1,121 @@
++// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
++
++//! The store's HTTP service boundary. Tonic still owns the gRPC codec,
++//! metadata, compression, framing and streaming. A server embedding this
++//! client can supply a different HTTP/2 connection driver.
++
++use std::sync::{Arc, OnceLock};
++use std::task::{Context, Poll};
++use std::time::Duration;
++
++use futures::future::BoxFuture;
++use tonic::body::Body;
++use tonic::codegen::{http, Service, StdError};
++
++use super::Job;
++
++/// All settings for one pool slot. TLS material is never logged.
++pub struct Settings {
++    pub origin: http::Uri,
++    pub tls: Option<Tls>,
++    pub keepalive: Duration,
++    pub keepalive_timeout: Duration,
++    pub stream_window: Option<u32>,
++    pub connection_window: Option<u32>,
++    pub dial_timeout: Duration,
++}
++
++/// PEM-encoded CA and optional client certificate and key.
++pub struct Tls {
++    pub ca: Vec<u8>,
++    pub identity: Option<(Vec<u8>, Vec<u8>)>,
++}
++
++pub struct Transport {
++    pub connect: fn(Settings) -> BoxFuture<'static, crate::Result<Channel>>,
++    pub spawn: fn(Job),
++    /// Only for blocking file reads when loading a TLS identity.
++    pub background: fn() -> crate::Result<tokio::runtime::Handle>,
++    pub sleep: fn(Duration) -> Job,
++}
++
++static TRANSPORT: OnceLock<Transport> = OnceLock::new();
++
++/// Install once, before opening the first store.
++pub fn install(transport: Transport) {
++    let _ = TRANSPORT.set(transport);
++}
++
++pub(crate) fn shared() -> Option<&'static Transport> {
++    TRANSPORT.get()
++}
++
++pub(crate) fn spawn(future: impl std::future::Future<Output = ()> + Send + 'static) {
++    match shared() {
++        Some(transport) => (transport.spawn)(Box::pin(future)),
++        None => drop(tokio::spawn(future)),
++    }
++}
++
++pub type Response = BoxFuture<'static, Result<http::Response<Body>, StdError>>;
++
++/// A clonable HTTP service for the generated TiKV and debug stubs.
++#[derive(Clone)]
++pub enum Channel {
++    Tonic(tonic::transport::Channel),
++    Shared(Arc<dyn Fn(http::Request<Body>) -> Response + Send + Sync>),
++}
++
++impl From<tonic::transport::Channel> for Channel {
++    fn from(channel: tonic::transport::Channel) -> Self {
++        Self::Tonic(channel)
++    }
++}
++
++impl Service<http::Request<Body>> for Channel {
++    type Response = http::Response<Body>;
++    type Error = StdError;
++    type Future = Response;
++
++    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StdError>> {
++        match self {
++            Self::Tonic(channel) => channel.poll_ready(cx).map_err(Into::into),
++            Self::Shared(_) => Poll::Ready(Ok(())),
++        }
++    }
++
++    fn call(&mut self, req: http::Request<Body>) -> Response {
++        match self {
++            Self::Tonic(channel) => {
++                let response = channel.call(req);
++                Box::pin(async move { response.await.map_err(Into::into) })
++            }
++            Self::Shared(send) => send(req),
++        }
++    }
++}
++
++/// The standalone client continues to use Tokio's clock, including in
++/// tests with paused time.
++pub(crate) fn sleep_until(at: tokio::time::Instant) -> Job {
++    match shared() {
++        Some(transport) => {
++            (transport.sleep)(at.saturating_duration_since(tokio::time::Instant::now()))
++        }
++        None => Box::pin(tokio::time::sleep_until(at)),
++    }
++}
++
++pub(crate) async fn timeout<F: std::future::Future>(
++    duration: Duration,
++    future: F,
++) -> Result<F::Output, ()> {
++    match shared() {
++        Some(transport) => tokio::select! {
++            biased;
++            output = future => Ok(output),
++            () = (transport.sleep)(duration) => Err(()),
++        },
++        None => tokio::time::timeout(duration, future).await.map_err(|_| ()),
++    }
++}
+diff --git a/src/interceptor.rs b/src/interceptor.rs
+index 608c875..b38ae0b 100644
+--- a/src/interceptor.rs
++++ b/src/interceptor.rs
+@@ -469,7 +469,7 @@ mod tests {
+     impl Request for TestRequest {
+         async fn dispatch(
+             &self,
+-            _: &crate::proto::tikvpb::tikv_client::TikvClient<tonic::transport::Channel>,
++            _: &crate::proto::tikvpb::tikv_client::TikvClient<crate::go::transport::Channel>,
+             _: std::time::Duration,
+         ) -> Result<Box<dyn Any>> {
+             unreachable!("interceptor unit test does not use transport dispatch")
+diff --git a/src/pd/service_discovery.rs b/src/pd/service_discovery.rs
+index e4410c1..a1c5191 100644
+--- a/src/pd/service_discovery.rs
++++ b/src/pd/service_discovery.rs
+@@ -24,9 +24,9 @@ struct HealthCheckResponse {
+ /// Shared wire exchange for PD and TiKV health. Callers retain their distinct
+ /// status policy: PD accepts only SERVING; TiKV also models UNKNOWN separately.
+ /// Readiness, response and server metadata all consume the same caller budget.
+-pub async fn health_check(channel: Channel, timeout: Duration) -> Result<i32, Status> {
+-    tokio::time::timeout(timeout, async {
+-        let mut client = tonic::client::Grpc::new(channel);
++pub async fn health_check(channel: impl Into<crate::go::transport::Channel>, timeout: Duration) -> Result<i32, Status> {
++    crate::go::transport::timeout(timeout, async {
++        let mut client = tonic::client::Grpc::new(channel.into());
+         client
+             .ready()
+             .await
+diff --git a/src/raw/requests.rs b/src/raw/requests.rs
+index 69c7616..5df5c8e 100644
+--- a/src/raw/requests.rs
++++ b/src/raw/requests.rs
+@@ -41,7 +41,7 @@ use std::any::Any;
+ use std::ops::Range;
+ use std::sync::Arc;
+ use std::time::Duration;
+-use tonic::transport::Channel;
++use crate::go::transport::Channel;
+
+ const RAW_KV_REQUEST_BATCH_SIZE: u64 = super::RAW_BATCH_PUT_SIZE;
+ const RAW_KV_REQUEST_KEY_BATCH_LIMIT: isize = 512;
+diff --git a/src/request/mod.rs b/src/request/mod.rs
+index d224ce0..f90ecaa 100644
+--- a/src/request/mod.rs
++++ b/src/request/mod.rs
+@@ -160,7 +160,7 @@ mod test {
+     use std::time::Duration;
+
+     use async_trait::async_trait;
+-    use tonic::transport::Channel;
++    use crate::go::transport::Channel;
+
+     use super::*;
+     use crate::mock::MockKvClient;
+diff --git a/src/store/batch.rs b/src/store/batch.rs
+index 58e06c6..510e7ae 100644
+--- a/src/store/batch.rs
++++ b/src/store/batch.rs
+@@ -1347,7 +1347,9 @@ impl BatchCommandsWorker {
+                 entry.fail(|| Error::StringError("batch client closed".to_owned()));
+                 return Ok(submission);
+             }
+-            reservation = tokio::time::timeout_at(deadline, self.sender.reserve()) => reservation,
++            reservation = crate::go::transport::timeout(
++                deadline.saturating_duration_since(tokio::time::Instant::now()), self.sender.reserve()
++            ) => reservation,
+         };
+         match reservation {
+             Ok(Ok(permit)) => permit.send(entry),
+@@ -1911,7 +1913,7 @@ impl BatchCommandsStream {
+             event_listener,
+             responses,
+         );
+-        let supervisor = match crate::go::go_local(supervise) {
++        let supervisor = match crate::go::go_transport(supervise) {
+             Ok(task) => LoopTask::Go(task),
+             Err(supervise) => LoopTask::Tokio(tokio::spawn(supervise)),
+         };
+@@ -2265,8 +2267,7 @@ impl BatchCommandsDispatcher {
+                         ),
+                     );
+                     let mut last_pending_inspect_at = Instant::now() - initial_inspect_age;
+-                    let idle_sleep = tokio::time::sleep_until(idle_deadline);
+-                    tokio::pin!(idle_sleep);
++                    let mut idle_sleep = crate::go::transport::sleep_until(idle_deadline);
+                     loop {
+                         collected.reset();
+                         let send_loop_started = Instant::now();
+@@ -2299,7 +2300,7 @@ impl BatchCommandsDispatcher {
+                                 _ = dispatcher.cancellation.cancelled() => None,
+                                 _ = &mut idle_sleep => {
+                                     if tokio::time::Instant::now() < idle_deadline {
+-                                        idle_sleep.as_mut().reset(idle_deadline);
++                                        idle_sleep = crate::go::transport::sleep_until(idle_deadline);
+                                         continue;
+                                     }
+                                     idle = true;
+@@ -2397,8 +2398,8 @@ impl BatchCommandsDispatcher {
+                 crate::stats::increment_batch_send_loop_panic();
+             }
+         };
+-        let task = if local {
+-            match crate::go::go_local(send_loop) {
++        let task = if local || crate::go::transport::shared().is_some() {
++            match crate::go::go_transport(send_loop) {
+                 Ok(task) => LoopTask::Go(task),
+                 Err(send_loop) => LoopTask::Tokio(tokio::spawn(send_loop)),
+             }
+@@ -3448,8 +3449,8 @@ mod tests {
+     async fn slow_pending_request_lines_are_per_connection_with_progress() {
+         crate::logutil::test_capture::install();
+         let clients = vec![
+-            TikvClient::new(Channel::from_static("http://127.0.0.1:1").connect_lazy()),
+-            TikvClient::new(Channel::from_static("http://127.0.0.1:2").connect_lazy()),
++            TikvClient::new(Channel::from_static("http://127.0.0.1:1").connect_lazy().into()),
++            TikvClient::new(Channel::from_static("http://127.0.0.1:2").connect_lazy().into()),
+         ];
+         let dispatcher = BatchCommandsDispatcher::new_with_concurrency(
+             KvRpcClient::new(clients, Duration::from_secs(1)),
+@@ -3519,8 +3520,8 @@ mod tests {
+     #[tokio::test]
+     async fn source_test_limit_concurrency() {
+         let clients = vec![
+-            TikvClient::new(Channel::from_static("http://127.0.0.1:1").connect_lazy()),
+-            TikvClient::new(Channel::from_static("http://127.0.0.1:2").connect_lazy()),
++            TikvClient::new(Channel::from_static("http://127.0.0.1:1").connect_lazy().into()),
++            TikvClient::new(Channel::from_static("http://127.0.0.1:2").connect_lazy().into()),
+         ];
+         let dispatcher = BatchCommandsDispatcher::new_with_concurrency(
+             KvRpcClient::new(clients, Duration::from_secs(1)),
+@@ -3573,8 +3574,8 @@ mod tests {
+     #[tokio::test]
+     async fn source_test_send_when_reconnect() {
+         let clients = vec![
+-            TikvClient::new(Channel::from_static("http://127.0.0.1:1").connect_lazy()),
+-            TikvClient::new(Channel::from_static("http://127.0.0.1:2").connect_lazy()),
++            TikvClient::new(Channel::from_static("http://127.0.0.1:1").connect_lazy().into()),
++            TikvClient::new(Channel::from_static("http://127.0.0.1:2").connect_lazy().into()),
+         ];
+         let dispatcher = BatchCommandsDispatcher::new_with_concurrency(
+             KvRpcClient::new(clients, Duration::from_secs(1)),
+@@ -3670,7 +3671,7 @@ mod tests {
+     async fn source_request_deadline_includes_waiting_for_queue_capacity() {
+         let client = KvRpcClient::new(
+             vec![TikvClient::new(
+-                Channel::from_static("http://127.0.0.1:1").connect_lazy(),
++                Channel::from_static("http://127.0.0.1:1").connect_lazy().into(),
+             )],
+             Duration::from_secs(1),
+         );
+@@ -3712,7 +3713,7 @@ mod tests {
+     async fn source_close_interrupts_waiting_for_queue_capacity() {
+         let client = KvRpcClient::new(
+             vec![TikvClient::new(
+-                Channel::from_static("http://127.0.0.1:1").connect_lazy(),
++                Channel::from_static("http://127.0.0.1:1").connect_lazy().into(),
+             )],
+             Duration::from_secs(1),
+         );
+@@ -3924,7 +3925,7 @@ mod tests {
+     #[tokio::test]
+     async fn source_batch_dispatcher_construction_uses_client_configuration() {
+         let clients = vec![TikvClient::new(
+-            Channel::from_static("http://127.0.0.1:1").connect_lazy(),
++            Channel::from_static("http://127.0.0.1:1").connect_lazy().into(),
+         )];
+         let client = KvRpcClient::new(clients, Duration::from_secs(1));
+         let mut config = crate::config::TiKvClient::default();
+@@ -3943,7 +3944,7 @@ mod tests {
+     async fn source_epoch_retires_only_the_recovery_leader_when_reopen_cannot_finish() {
+         let client = KvRpcClient::new(
+             vec![TikvClient::new(
+-                Channel::from_static("http://127.0.0.1:1").connect_lazy(),
++                Channel::from_static("http://127.0.0.1:1").connect_lazy().into(),
+             )],
+             Duration::from_secs(1),
+         );
+@@ -4322,7 +4323,7 @@ mod tests {
+     async fn source_test_send_request_async_and_close_client_on_handle() {
+         let client = KvRpcClient::new(
+             vec![TikvClient::new(
+-                Channel::from_static("http://127.0.0.1:1").connect_lazy(),
++                Channel::from_static("http://127.0.0.1:1").connect_lazy().into(),
+             )],
+             Duration::from_secs(1),
+         );
+@@ -4349,7 +4350,7 @@ mod tests {
+     async fn source_idle_batch_worker_retires_its_pool_before_the_next_submission() {
+         let client = KvRpcClient::new(
+             vec![TikvClient::new(
+-                Channel::from_static("http://127.0.0.1:1").connect_lazy(),
++                Channel::from_static("http://127.0.0.1:1").connect_lazy().into(),
+             )],
+             Duration::from_secs(1),
+         )
+@@ -4379,7 +4380,7 @@ mod tests {
+     async fn the_homes_of_a_store_serve_one_queue() {
+         let pool = || {
+             KvRpcClient::new(
+-                vec![TikvClient::new(Channel::from_static("http://127.0.0.1:1").connect_lazy())],
++                vec![TikvClient::new(Channel::from_static("http://127.0.0.1:1").connect_lazy().into())],
+                 Duration::from_secs(1),
+             )
+             .with_connection_info("127.0.0.1:1".to_owned(), 1)
+@@ -4431,7 +4432,7 @@ mod tests {
+         let dispatcher = Arc::new(BatchCommandsDispatcher::new(
+             KvRpcClient::new(
+                 vec![TikvClient::new(
+-                    Channel::from_static("http://127.0.0.1:1").connect_lazy(),
++                    Channel::from_static("http://127.0.0.1:1").connect_lazy().into(),
+                 )],
+                 Duration::from_secs(1),
+             ),
+@@ -4821,7 +4822,7 @@ mod tests {
+     async fn source_send_loop_recovers_panics_and_keeps_collecting() {
+         let client = KvRpcClient::new(
+             vec![TikvClient::new(
+-                Channel::from_static("http://127.0.0.1:1").connect_lazy(),
++                Channel::from_static("http://127.0.0.1:1").connect_lazy().into(),
+             )],
+             Duration::from_secs(1),
+         );
+@@ -4871,7 +4872,7 @@ mod tests {
+             .await
+             .unwrap();
+         let dispatcher = Arc::new(BatchCommandsDispatcher::new(
+-            KvRpcClient::new(vec![TikvClient::new(channel)], Duration::from_secs(1)),
++            KvRpcClient::new(vec![TikvClient::new(channel.into())], Duration::from_secs(1)),
+             4,
+         ));
+         let worker = dispatcher.clone().spawn_worker(&crate::config::TiKvClient::default());
+@@ -4899,7 +4900,7 @@ mod tests {
+             .await
+             .unwrap();
+         let dispatcher = Arc::new(BatchCommandsDispatcher::new(
+-            KvRpcClient::new(vec![TikvClient::new(channel)], Duration::from_secs(1)),
++            KvRpcClient::new(vec![TikvClient::new(channel.into())], Duration::from_secs(1)),
+             4,
+         ));
+         dispatcher
+@@ -4965,7 +4966,7 @@ mod tests {
+     async fn source_go_integration_tests_health_feedback_test_TestGetHealthFeedback() {
+         let client = KvRpcClient::new(
+             vec![TikvClient::new(
+-                Channel::from_static("http://127.0.0.1:1").connect_lazy(),
++                Channel::from_static("http://127.0.0.1:1").connect_lazy().into(),
+             )],
+             Duration::from_secs(1),
+         );
+@@ -5090,8 +5091,8 @@ mod tests {
+
+         let client = KvRpcClient::new(
+             vec![
+-                TikvClient::new(channel.clone()),
+-                TikvClient::new(channel.clone()),
++                TikvClient::new(channel.clone().into()),
++                TikvClient::new(channel.clone().into()),
+             ],
+             Duration::from_secs(1),
+         );
+@@ -5142,7 +5143,7 @@ mod tests {
+         );
+
+         let direct_client = KvRpcClient::new(
+-            vec![TikvClient::new(channel.clone())],
++            vec![TikvClient::new(channel.clone().into())],
+             Duration::from_secs(1),
+         )
+         .with_batch_worker(&config);
+diff --git a/src/store/client.rs b/src/store/client.rs
+index 132bcb9..f915f25 100644
+--- a/src/store/client.rs
++++ b/src/store/client.rs
+@@ -11,7 +11,7 @@ use futures::Stream;
+ use tokio::sync::Notify;
+ use tonic::codec::CompressionEncoding;
+ use tonic::metadata::MetadataValue;
+-use tonic::transport::Channel;
++use crate::go::transport::Channel;
+ use tonic::IntoRequest;
+ use tonic::Request as TonicRequest;
+
+@@ -194,36 +194,46 @@ impl TikvConnect {
+         let mut debug_clients = Vec::with_capacity(connection_count);
+         let mut channels = Vec::with_capacity(connection_count);
+         for _ in 0..connection_count {
+-            let (client, debug_client, channel) = self
+-                .security_mgr
+-                .connect_with_http2_settings_and_timeout(
+-                    address,
+-                    self.grpc_keepalive_time,
+-                    self.grpc_keepalive_timeout,
+-                    self.grpc_initial_stream_window_size,
+-                    self.grpc_initial_connection_window_size,
+-                    Some(self.dial_timeout),
+-                    |channel| {
+-                        let debug_client = DebugClient::new(channel.clone())
+-                            .max_decoding_message_size(self.grpc_max_decoding_message_size)
+-                            .accept_compressed(CompressionEncoding::Gzip);
+-                        let debug_client = if self.send_gzip_requests {
+-                            debug_client.send_compressed(CompressionEncoding::Gzip)
+-                        } else {
+-                            debug_client
+-                        };
+-                        let client = TikvClient::new(channel.clone())
+-                            .max_decoding_message_size(self.grpc_max_decoding_message_size)
+-                            .accept_compressed(CompressionEncoding::Gzip);
+-                        let client = if self.send_gzip_requests {
+-                            client.send_compressed(CompressionEncoding::Gzip)
+-                        } else {
+-                            client
+-                        };
+-                        (client, debug_client, channel)
+-                    },
+-                )
+-                .await?;
++            let channel = if let Some(transport) = crate::go::transport::shared() {
++                let (origin, tls) = self.security_mgr.store_origin(address).await?;
++                (transport.connect)(crate::go::transport::Settings {
++                    origin,
++                    tls,
++                    keepalive: self.grpc_keepalive_time,
++                    keepalive_timeout: self.grpc_keepalive_timeout,
++                    stream_window: self.grpc_initial_stream_window_size,
++                    connection_window: self.grpc_initial_connection_window_size,
++                    dial_timeout: self.dial_timeout,
++                }).await?
++            } else {
++                self.security_mgr
++                    .connect_with_http2_settings_and_timeout(
++                        address,
++                        self.grpc_keepalive_time,
++                        self.grpc_keepalive_timeout,
++                        self.grpc_initial_stream_window_size,
++                        self.grpc_initial_connection_window_size,
++                        Some(self.dial_timeout),
++                        Channel::from,
++                    )
++                    .await?
++            };
++            let debug_client = DebugClient::new(channel.clone())
++                .max_decoding_message_size(self.grpc_max_decoding_message_size)
++                .accept_compressed(CompressionEncoding::Gzip);
++            let debug_client = if self.send_gzip_requests {
++                debug_client.send_compressed(CompressionEncoding::Gzip)
++            } else {
++                debug_client
++            };
++            let client = TikvClient::new(channel.clone())
++                .max_decoding_message_size(self.grpc_max_decoding_message_size)
++                .accept_compressed(CompressionEncoding::Gzip);
++            let client = if self.send_gzip_requests {
++                client.send_compressed(CompressionEncoding::Gzip)
++            } else {
++                client
++            };
+             clients.push(client);
+             debug_clients.push(debug_client);
+             channels.push(channel);
+@@ -362,6 +372,11 @@ impl KvConnect for TikvConnect {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use tonic::transport::Channel;
++
++    async fn test_client(uri: String) -> TikvClient<crate::go::transport::Channel> {
++        TikvClient::new(Channel::from_shared(uri).unwrap().connect().await.unwrap().into())
++    }
+     use serial_test::serial;
+     use std::convert::Infallible;
+     use std::sync::atomic::AtomicUsize;
+@@ -506,7 +521,7 @@ mod tests {
+     async fn a_pool_resolves_a_stores_metrics_once() {
+         let client = KvRpcClient::new(
+             vec![TikvClient::new(
+-                Channel::from_static("http://127.0.0.1:1").connect_lazy(),
++                Channel::from_static("http://127.0.0.1:1").connect_lazy().into(),
+             )],
+             Duration::from_secs(1),
+         );
+@@ -551,7 +566,7 @@ mod tests {
+             .connect()
+             .await
+             .unwrap();
+-        let client = KvRpcClient::new(vec![TikvClient::new(channel)], Duration::from_secs(1))
++        let client = KvRpcClient::new(vec![TikvClient::new(channel.into())], Duration::from_secs(1))
+             .with_open_tracing(true);
+
+         client
+@@ -688,9 +703,7 @@ mod tests {
+             Ok(())
+         })));
+         let rpc = KvRpcClient::new(
+-            vec![TikvClient::connect(format!("http://{address}"))
+-                .await
+-                .unwrap()],
++            vec![test_client(format!("http://{address}")).await],
+             Duration::from_secs(1),
+         );
+         rpc.dispatch_with_forwarded_host(
+@@ -728,9 +741,7 @@ mod tests {
+         })));
+         let client = KvClient::with_connection_info(
+             KvRpcClient::new(
+-                vec![TikvClient::connect(format!("http://{address}"))
+-                    .await
+-                    .unwrap()],
++                vec![test_client(format!("http://{address}")).await],
+                 Duration::from_secs(1),
+             ),
+             "store-stream".to_owned(),
+@@ -810,9 +821,7 @@ mod tests {
+         })));
+         let rpc = KvClient::with_connection_info(
+             KvRpcClient::new(
+-                vec![TikvClient::connect(format!("http://{address}"))
+-                    .await
+-                    .unwrap()],
++                vec![test_client(format!("http://{address}")).await],
+                 Duration::from_secs(1),
+             ),
+             "store-a".to_owned(),
+@@ -868,7 +877,7 @@ mod tests {
+     async fn source_worker_clones_share_connection_identity_assigned_after_creation() {
+         let client = KvRpcClient::new(
+             vec![TikvClient::new(
+-                Channel::from_static("http://127.0.0.1:1").connect_lazy(),
++                Channel::from_static("http://127.0.0.1:1").connect_lazy().into(),
+             )],
+             Duration::from_secs(1),
+         );
+@@ -897,7 +906,7 @@ mod tests {
+         for batch in [false, true] {
+             let client = KvRpcClient::new(
+                 vec![TikvClient::new(
+-                    Channel::from_static("http://127.0.0.1:1").connect_lazy(),
++                    Channel::from_static("http://127.0.0.1:1").connect_lazy().into(),
+                 )],
+                 Duration::from_secs(1),
+             );
+@@ -958,9 +967,7 @@ mod tests {
+         })));
+         let client = KvRpcClient::new(
+             vec![
+-                TikvClient::connect(format!("http://{}", server.addr().unwrap()))
+-                    .await
+-                    .unwrap(),
++                test_client(format!("http://{}", server.addr().unwrap())).await,
+             ],
+             Duration::from_secs(5),
+         )
+@@ -991,7 +998,7 @@ mod tests {
+     #[tokio::test]
+     async fn source_test_conn() {
+         let clients = (0..3)
+-            .map(|_| TikvClient::new(Channel::from_static("http://127.0.0.1:1").connect_lazy()))
++            .map(|_| TikvClient::new(Channel::from_static("http://127.0.0.1:1").connect_lazy().into()))
+             .collect();
+         let client = KvRpcClient::new(clients, Duration::from_secs(2));
+         assert_eq!(
+@@ -1034,16 +1041,12 @@ mod tests {
+         let mut config = crate::config::TiKvClient::default();
+         config.max_batch_size = 8;
+         let client = KvRpcClient::new(
+-            vec![TikvClient::connect(format!("http://{address}"))
+-                .await
+-                .unwrap()],
++            vec![test_client(format!("http://{address}")).await],
+             Duration::from_secs(1),
+         )
+         .with_batch_worker(&config);
+         let other_client = KvRpcClient::new(
+-            vec![TikvClient::connect(format!("http://{address}"))
+-                .await
+-                .unwrap()],
++            vec![test_client(format!("http://{address}")).await],
+             Duration::from_secs(1),
+         )
+         .with_batch_worker(&config);
+@@ -1178,9 +1181,7 @@ mod tests {
+         })));
+         let address = server.addr().unwrap();
+         let client = KvRpcClient::new(
+-            vec![TikvClient::connect(format!("http://{address}"))
+-                .await
+-                .unwrap()],
++            vec![test_client(format!("http://{address}")).await],
+             Duration::from_secs(1),
+         )
+         .with_batch_worker(&crate::config::TiKvClient::default());
+@@ -1244,9 +1245,7 @@ mod tests {
+         })));
+         let address = server.addr().unwrap();
+         let client = KvRpcClient::new(
+-            vec![TikvClient::connect(format!("http://{address}"))
+-                .await
+-                .unwrap()],
++            vec![test_client(format!("http://{address}")).await],
+             Duration::from_secs(1),
+         )
+         .with_batch_worker(&crate::config::TiKvClient::default());
+@@ -1364,8 +1363,8 @@ mod tests {
+             .await
+             .unwrap();
+         let client = KvRpcClient::new_with_debug_clients(
+-            vec![TikvClient::new(channel.clone())],
+-            vec![DebugClient::new(channel)],
++            vec![TikvClient::new(channel.clone().into())],
++            vec![DebugClient::new(channel.into())],
+             Duration::from_secs(1),
+         );
+
+@@ -2002,7 +2001,7 @@ impl KvRpcClient {
+             let forwarded_host = forwarded_host.to_owned();
+             let collapser = RESOLVE_LOCK_COLLAPSER.clone();
+             let spawned_flight = flight.clone();
+-            tokio::spawn(async move {
++            crate::go::transport::spawn(async move {
+                 let result = client
+                     .dispatch_uncollapsed(&request, None, Some(READ_TIMEOUT_SHORT), &forwarded_host)
+                     .await
+@@ -2029,7 +2028,7 @@ impl KvRpcClient {
+             });
+         }
+
+-        let result = tokio::time::timeout(caller_timeout, flight.wait())
++        let result = crate::go::transport::timeout(caller_timeout, flight.wait())
+             .await
+             .map_err(|_| {
+                 crate::Error::GrpcAPI(tonic::Status::deadline_exceeded(
+diff --git a/src/store/request.rs b/src/store/request.rs
+index f61fb82..ab32f84 100644
+--- a/src/store/request.rs
++++ b/src/store/request.rs
+@@ -8,7 +8,7 @@ use std::time::Duration;
+ use async_trait::async_trait;
+ use prost::Message;
+ use tonic::metadata::MetadataValue;
+-use tonic::transport::Channel;
++use crate::go::transport::Channel;
+ use tonic::IntoRequest;
+
+ use crate::proto::coprocessor;
+@@ -114,7 +114,7 @@ macro_rules! streaming_response {
+                 let Some(stream) = self.stream.as_mut() else {
+                     return Ok(None);
+                 };
+-                let mut response = tokio::time::timeout(self.timeout, stream.message())
++                let mut response = crate::go::transport::timeout(self.timeout, stream.message())
+                     .await
+                     .map_err(|_| {
+                         Error::GrpcAPI(tonic::Status::deadline_exceeded(
+@@ -1744,7 +1744,7 @@ impl Request for CoprocessorStreamRequest {
+             .await
+             .map_err(Error::from)?
+             .into_inner();
+-        let first = tokio::time::timeout(timeout, stream.message())
++        let first = crate::go::transport::timeout(timeout, stream.message())
+             .await
+             .map_err(|_| {
+                 Error::GrpcAPI(tonic::Status::deadline_exceeded(
+@@ -1903,7 +1903,7 @@ impl Request for BatchCoprocessorStreamRequest {
+             .await
+             .map_err(Error::from)?
+             .into_inner();
+-        let first = tokio::time::timeout(timeout, stream.message())
++        let first = crate::go::transport::timeout(timeout, stream.message())
+             .await
+             .map_err(|_| {
+                 Error::GrpcAPI(tonic::Status::deadline_exceeded(
+@@ -2050,7 +2050,7 @@ impl Request for MppStreamRequest {
+             .await
+             .map_err(Error::from)?
+             .into_inner();
+-        let first = tokio::time::timeout(timeout, stream.message())
++        let first = crate::go::transport::timeout(timeout, stream.message())
+             .await
+             .map_err(|_| {
+                 Error::GrpcAPI(tonic::Status::deadline_exceeded(

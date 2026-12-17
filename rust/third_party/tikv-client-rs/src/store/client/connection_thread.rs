@@ -1,17 +1,11 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-//! client-go's batch connection per store address (`batchConn`) for an
-//! embedder that runs its callers on threads with a reactor each: a pool is
-//! homed on the thread of the caller that dialed it. That thread's reactor
-//! drives its connections, and its batch send loop, HTTP/2 connections and
-//! receive loops are goroutines there ([`crate::go::go_local`],
-//! [`crate::go::LocalExecutor`]), so the callers that share a pool batch
-//! together, while a request crosses threads only as goroutine wakes. Each
-//! pool has its own request queue. A store's connections are split over
-//! [`set_homes`] pools that threads take in turn, or, with
-//! [`set_pool_per_thread`], every calling thread has its own: a request and
-//! its response then never leave the caller's thread, as Go's scheduler
-//! runs the goroutine a response readies on the P that readied it.
+//! client-go's batch connection per store address (`batchConn`). A pool
+//! groups requests from the same callers. With a local reactor its thread
+//! drives the connection. With a shared transport the embedder schedules
+//! the batch loops and socket I/O, and callers still batch by worker.
+//! [`set_homes`] divides a store's connections between a fixed number of
+//! pools. [`set_pool_per_thread`] gives each calling worker its own pool.
 
 use std::any::Any;
 use std::future::{poll_fn, Future};
@@ -71,6 +65,30 @@ static POOL_PER_THREAD: OnceLock<usize> = OnceLock::new();
 /// [`set_homes`].
 pub fn set_pool_per_thread(connections: usize) {
     let _ = POOL_PER_THREAD.set(connections.max(1));
+}
+
+/// The embedder's switch for per-worker pools without a local reactor
+/// ([`set_worker_pools_gate`]).
+static WORKER_POOLS_GATE: OnceLock<fn() -> bool> = OnceLock::new();
+
+/// Installs a check that runs before a caller without a local reactor
+/// selects (looks up or dials) its worker's pool. When it answers false, the
+/// request takes the store's shared pool. The first installation wins.
+///
+/// TEMPORARY, for the 2026-12-17 sync of the multi-keyspace fork only: TiDB
+/// turns per-worker pools off in a multi-keyspace process, the policy it had
+/// before this client chose worker pools without a local reactor.
+/// [`homed_client`] keys a pool on the store identity (`Arc::ptr_eq`) and
+/// the worker, so two keyspaces with separate store identities would open
+/// two pools on one worker, even to the same address. Multi-keyspace step 3
+/// revisits this; its check is that the connection count stays flat as
+/// compatible keyspaces open and close.
+pub fn set_worker_pools_gate(allowed: fn() -> bool) {
+    let _ = WORKER_POOLS_GATE.set(allowed);
+}
+
+fn worker_pools_allowed() -> bool {
+    WORKER_POOLS_GATE.get().map_or(true, |allowed| allowed())
 }
 
 /// The pool the calling thread uses: its own with [`set_pool_per_thread`],
@@ -138,7 +156,17 @@ pub(super) fn dispatch_connection_read<'a>(
     timeout: Option<Duration>,
     forwarded_host: &'a str,
 ) -> Option<BoxFuture<'a, Result<Box<dyn Any>>>> {
-    let reactor = local_reactor()?;
+    let reactor = local_reactor();
+    // The gate comes first: a gated caller neither looks up nor dials a
+    // worker pool (see `set_worker_pools_gate`, temporary).
+    if reactor.is_none()
+        && !(POOL_PER_THREAD.get().is_some()
+            && crate::go::transport::shared().is_some()
+            && crate::go::spawner().is_some()
+            && worker_pools_allowed())
+    {
+        return None;
+    }
     let any = request.as_any();
     if !any.is::<kvrpcpb::GetRequest>()
         && !any.is::<kvrpcpb::BatchGetRequest>()
@@ -170,7 +198,11 @@ pub(super) fn dispatch_connection_read<'a>(
     }
     Some(Box::pin(async move {
         let started = Instant::now();
-        let client = on_runtime(&reactor, dial(shared, connector, &identity, home, timeout)).await?;
+        let connecting = dial(shared, connector, &identity, home, timeout);
+        let client = match reactor {
+            Some(handle) => on_runtime(&handle, connecting).await?,
+            None => connecting.await?,
+        };
         client
             .dispatch_uncollapsed(
                 request,
@@ -193,7 +225,7 @@ async fn dial(
     timeout: Duration,
 ) -> Result<Arc<KvRpcClient>> {
     let connections = pool_connections(connector.grpc_connection_count);
-    let mut client = tokio::time::timeout(
+    let mut client = crate::go::transport::timeout(
         timeout,
         connector.connect_channels_with_count(&identity.address, connections),
     )

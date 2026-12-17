@@ -121,7 +121,6 @@ fn first_analyze_without_cached_statistics_collects_small_table_distribution() {
                 .table_statistics_in(&stats_handle, table.table_id())
                 .unwrap();
             let column = stats.hist_coll.stable_columns().remove(0);
-            let column = column.read().unwrap();
             assert_eq!(column.total_row_count(), 3.0);
             assert_eq!(column.histogram.ndv, 2);
             Ok(())
@@ -1389,24 +1388,27 @@ fn physical_statistics_loads_become_shared_at_the_next_statement_boundary() {
                     }};
                 }
 
-                        for column in statistics.hist_coll.stable_columns() {
-                            let mut column = column.write().unwrap();
+                        statistics.hist_coll.update_columns(|column| {
                             let column_id = column.histogram.id;
                             scale_histogram!(&mut column.histogram, column_ndvs[&column_id]);
-                        }
+                        });
                         if table_name == "customer" {
-                            let columns = statistics.hist_coll.stable_columns();
-                            let mut column = columns
+                            let id = statistics
+                                .hist_coll
+                                .stable_columns()
                                 .iter()
-                                .map(|column| column.write().unwrap())
                                 .find(|column| column.histogram.ndv == 5)
-                                .expect("customer.c_mktsegment histogram");
-                            column
-                                .histogram
-                                .buckets
-                                .last_mut()
                                 .expect("customer.c_mktsegment histogram")
-                                .count = 149_998;
+                                .histogram
+                                .id;
+                            statistics.hist_coll.update_column(id, |column| {
+                                column
+                                    .histogram
+                                    .buckets
+                                    .last_mut()
+                                    .expect("customer.c_mktsegment histogram")
+                                    .count = 149_998;
+                            });
                         }
                         for (index_id, index_columns) in indexes {
                             let index_ndv = index_columns
@@ -1417,8 +1419,9 @@ fn physical_statistics_loads_become_shared_at_the_next_statement_boundary() {
                                 .unwrap_or(row_count)
                                 .min(row_count)
                                 .max(1);
-                            let index = statistics.hist_coll.get_index(index_id).unwrap();
-                            scale_histogram!(&mut index.write().unwrap().histogram, index_ndv);
+                            assert!(statistics.hist_coll.update_index(index_id, |index| {
+                                scale_histogram!(&mut index.histogram, index_ndv);
+                            }));
                         }
                         statistics.hist_coll.realtime_count = row_count;
                         published.push((table_id, statistics));

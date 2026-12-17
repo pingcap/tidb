@@ -24,9 +24,9 @@ struct HealthCheckResponse {
 /// Shared wire exchange for PD and TiKV health. Callers retain their distinct
 /// status policy: PD accepts only SERVING; TiKV also models UNKNOWN separately.
 /// Readiness, response and server metadata all consume the same caller budget.
-pub async fn health_check(channel: Channel, timeout: Duration) -> Result<i32, Status> {
-    tokio::time::timeout(timeout, async {
-        let mut client = tonic::client::Grpc::new(channel);
+pub async fn health_check(channel: impl Into<crate::go::transport::Channel>, timeout: Duration) -> Result<i32, Status> {
+    crate::go::transport::timeout(timeout, async {
+        let mut client = tonic::client::Grpc::new(channel.into());
         client
             .ready()
             .await

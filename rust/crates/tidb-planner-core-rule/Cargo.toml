@@ -41,7 +41,7 @@ tidb-table = { path = "../tidb-table" }
 tidb-context = { path = "../tidb-context" }
 
 [dev-dependencies]
-tidb-jemalloc = { path = "../tidb-jemalloc" }
+tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-kv = { path = "../tidb-kv", features = ["failpoints"] }
 tidb-planner-core-cost = { path = "../tidb-planner-core-cost" }
 tidb-plannererrors = { path = "../tidb-plannererrors" }

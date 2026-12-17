@@ -489,9 +489,22 @@ pub struct CachedPlan {
     /// preprocesses a prepared statement once, and again only when the
     /// schema changed). A new plan starts empty.
     preprocessed: std::sync::Arc<tidb_planner_core_operator_physicalop::ExecMemo>,
+    /// Go `PlanCacheValue.maskingPolicyChecks`: the planning statement's
+    /// `StmtCtx.MaskingPolicyChecks`, checked again by each reuse.
+    masking_policy_checks: std::sync::Arc<[tidb_stmtctx::masking_diagnostics::MaskingPolicyCheck]>,
 }
 
 impl CachedPlan {
+    /// Go `NewPlanCacheValue`'s `slices.Clone(StmtCtx.MaskingPolicyChecks)`.
+    #[must_use]
+    pub fn with_masking_policy_checks(
+        mut self,
+        checks: Vec<tidb_stmtctx::masking_diagnostics::MaskingPolicyCheck>,
+    ) -> Self {
+        self.masking_policy_checks = checks.into();
+        self
+    }
+
     /// An entry `generateNewPlan` just planned, not yet rebuilt.
     #[must_use]
     pub fn new(statement: tidb_ast::Stmt, physical: PhysicalPlan) -> Self {
@@ -502,6 +515,7 @@ impl CachedPlan {
             digest: std::sync::Arc::default(),
             column_infos: std::sync::Arc::default(),
             preprocessed: std::sync::Arc::default(),
+            masking_policy_checks: std::sync::Arc::from([]),
         }
     }
 
@@ -519,6 +533,7 @@ impl CachedPlan {
             digest: std::sync::Arc::clone(&self.digest),
             column_infos: std::sync::Arc::clone(&self.column_infos),
             preprocessed: std::sync::Arc::clone(&self.preprocessed),
+            masking_policy_checks: std::sync::Arc::clone(&self.masking_policy_checks),
         }
     }
 
@@ -613,6 +628,7 @@ pub fn cached_query_plan(
             digest: std::sync::Arc::default(),
             column_infos: std::sync::Arc::default(),
             preprocessed: std::sync::Arc::default(),
+            masking_policy_checks: std::sync::Arc::from([]),
         },
         cacheable,
     )))
@@ -1272,7 +1288,7 @@ pub fn plan_cache_snapshot_versions(
     catalog: &tidb_infoschema::SessionExtendedInfoSchema,
     keys: &[tidb_infoschema::CatalogTableKey],
 ) -> Option<Vec<(i64, u64)>> {
-    if keys.is_empty() {
+    if keys.is_empty() || !masking_policies_absent(catalog) {
         return None;
     }
     let mut versions = Vec::with_capacity(keys.len());
@@ -1290,6 +1306,15 @@ pub fn plan_cache_snapshot_versions(
     versions.sort_unstable();
     versions.dedup();
     Some(versions)
+}
+
+/// Go `planCacheSnapshotVersions`: "Policy DDL changes the global schema
+/// version without changing the table revision. Keep that version in the key
+/// when policies exist. Deriving a cache key must not load policy metadata,
+/// so cold policy state also falls back to the global version."
+fn masking_policies_absent(catalog: &tidb_infoschema::SessionExtendedInfoSchema) -> bool {
+    catalog.masking_policies_loaded()
+        && matches!(catalog.has_masking_policies(&tidb_gocontext::Context::background()), Ok(false))
 }
 
 /// Go `planCachePreprocess`'s temporary-table refusal: no table is temporary.
@@ -1354,6 +1379,10 @@ pub struct PlanFromCache {
     pub schema_version: u64,
     /// The warnings a cache miss's planning raised.
     pub planning_warnings: Vec<tidb_context::SqlWarn>,
+    /// Go `StmtCtx.ReadsMaskedColumn` as the lookup's planning or
+    /// `checkCachedMaskingPolicyAccess` left it, for the statement context
+    /// the execution resets (Go plans and runs under one `StmtCtx`).
+    pub reads_masked_column: bool,
 }
 
 impl PlanCacheStmt {
@@ -1605,7 +1634,7 @@ impl PlanCacheStmt {
         // Go `planCachePreprocess` (40c5806c3f6): a read-only statement at
         // repeatable read keys its entry by its tables' revisions.
         let snapshot_version: Option<&[(i64, u64)]> =
-            (environment.repeatable_read() && self.read_only && all_kv_tables)
+            (environment.repeatable_read() && self.read_only && all_kv_tables && masking_policies_absent(catalog))
                 .then_some(relate_version);
         // The execution checks the catalog it planned against; only the key
         // drops the schema version.
@@ -1664,6 +1693,15 @@ impl PlanCacheStmt {
                 if let PhysicalPlan::Dml(root) = guard.physical_mut() {
                     root.insert_expressions = None;
                 }
+                // Go `adjustCachedPlan`: `checkCachedMaskingPolicyAccess`.
+                let checks = std::sync::Arc::clone(&guard.masking_policy_checks);
+                if !checks.is_empty() {
+                    let Some(ctx) = ctx else {
+                        return Ok(None);
+                    };
+                    crate::masking_policy_restrict::check_cached_masking_policy_access(catalog, ctx, &checks)
+                        .map_err(crate::optimize::planner_error_to_driver)?;
+                }
                 let generation = guard.bind(values, ctx);
                 drop(guard);
                 match generation {
@@ -1689,9 +1727,10 @@ impl PlanCacheStmt {
                 let Ok(bound) = bind_prepared_statement(statement, values) else {
                     return Ok(None);
                 };
-                let Some((mut plan, cacheable)) = generate_new_plan(bound, &ctx)? else {
+                let Some((plan, cacheable)) = generate_new_plan(bound, &ctx)? else {
                     return Ok(None);
                 };
+                let mut plan = plan.with_masking_policy_checks(ctx.masking_policy_checks());
                 // A rejected cache candidate still executes its plan once;
                 // a view expanded while planning can fall back to the noop.
                 let cacheable = cacheable && admitted && !ctx.ignore_calc_found_rows();
@@ -1726,6 +1765,7 @@ impl PlanCacheStmt {
             } else {
                 ctx.map_or_else(Vec::new, StmtContext::take_warnings)
             },
+            reads_masked_column: ctx.is_some_and(StmtContext::reads_masked_column),
         }))
     }
 }
@@ -1851,6 +1891,8 @@ pub struct PlanCacheExecution {
     cached_plan: Arc<tidb_goruntime::sync::Mutex<CachedPlan>>,
     generation: u64,
     planning_warnings: tidb_goruntime::sync::Mutex<Vec<tidb_context::SqlWarn>>,
+    /// See [`PlanFromCache::reads_masked_column`].
+    reads_masked_column: bool,
 }
 
 impl PlanCacheStmt {
@@ -2055,6 +2097,7 @@ impl PlanCacheStmt {
             cached_plan: found.cached_plan,
             generation: found.generation,
             planning_warnings: tidb_goruntime::sync::Mutex::new(found.planning_warnings),
+            reads_masked_column: found.reads_masked_column,
         }))
     }
 }
@@ -2067,6 +2110,12 @@ impl PlanCacheExecution {
     }
 
     /// Takes warnings produced by this execution's cache-miss planning once.
+    /// See [`PlanFromCache::reads_masked_column`].
+    #[must_use]
+    pub fn reads_masked_column(&self) -> bool {
+        self.reads_masked_column
+    }
+
     pub fn take_planning_warnings(&self) -> Vec<tidb_context::SqlWarn> {
         std::mem::take(
             &mut *self

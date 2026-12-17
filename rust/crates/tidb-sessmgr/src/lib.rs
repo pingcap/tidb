@@ -107,6 +107,10 @@ pub struct PublishedPlan {
     pub brief_binary_plan: tidb_stmtctx::process_plan::BriefPlan,
     /// The plan is Go's `Execute` plan (a text `EXECUTE`).
     pub in_execute: bool,
+    /// Go `ProcessInfo.RedactPlanValues`.
+    pub redact_plan_values: bool,
+    /// Go `ProcessInfo.PlanExplainRows`.
+    pub plan_explain_rows: Option<Arc<Vec<Vec<String>>>>,
 }
 
 /// One snapshot shared by SHOW and information_schema.PROCESSLIST.
@@ -1071,6 +1075,8 @@ impl ProcessRegistry {
                         statement_memory: cell.statement_memory.clone(),
                         brief_binary_plan: cell.brief_binary_plan.clone(),
                         in_execute: cell.in_execute,
+                        redact_plan_values: cell.redact_plan_values,
+                        plan_explain_rows: cell.plan_explain_rows.clone(),
                     });
                     let previous = || {
                         cell.previous_plan.clone().map(|plan| PublishedPlan {
@@ -1082,6 +1088,8 @@ impl ProcessRegistry {
                             statement_memory: cell.statement_memory.clone(),
                             brief_binary_plan: cell.previous_brief_binary_plan.clone(),
                             in_execute: cell.previous_in_execute,
+                            redact_plan_values: cell.previous_redact_plan_values,
+                            plan_explain_rows: cell.previous_plan_explain_rows.clone(),
                         })
                     };
                     if current.is_none() && cell.explain_marker {

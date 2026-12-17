@@ -761,12 +761,8 @@ fn ddl_after_loaded_statistics_matches_go() {
         let mut snapshot = (*stack.factory.stats().load()).clone();
         let table = snapshot.get(&table_id).unwrap().loaded().unwrap();
         let table = table.copy_as(tidb_stats::CopyIntent::AllDataWritable);
-        for column in table.hist_coll.stable_columns() {
-            column.write().unwrap().drop_unnecessary_data();
-        }
-        for index in table.hist_coll.stable_indices() {
-            index.write().unwrap().evict_all_stats();
-        }
+        table.hist_coll.update_columns(|column| column.drop_unnecessary_data());
+        table.hist_coll.update_indices(|index| index.evict_all_stats());
         snapshot.insert(
             table_id,
             tidb_stats_handle_syncload::stats_watch::TableStatsState::Loaded(Arc::new(table)),
@@ -794,8 +790,6 @@ fn ddl_after_loaded_statistics_matches_go() {
                 .hist_coll
                 .get_column(1)
                 .unwrap()
-                .read()
-                .unwrap()
                 .stats_loaded_status
                 .is_full_load(),
             "column payload must reload after catalog refresh"
@@ -804,8 +798,6 @@ fn ddl_after_loaded_statistics_matches_go() {
             table
                 .hist_coll
                 .get_index(1)
-                .unwrap()
-                .read()
                 .unwrap()
                 .stats_loaded_status
                 .is_full_load(),
@@ -6388,7 +6380,6 @@ fn a_sync_load_reads_an_evicted_column_on_the_domains_sessions_as_go() {
     let table = stats.get(table_id).unwrap();
     assert!(!table.column_load_needed(v_column, true).1);
     let column = table.hist_coll.get_column(v_column).unwrap();
-    let column = column.read().unwrap();
     assert!(column.stats_loaded_status.is_full_load());
     // ANALYZE v2 keeps the three values in the TopN, no bucket left over.
     assert_eq!(column.top_n.as_ref().map(|top_n| top_n.num()), Some(3));
@@ -6455,7 +6446,6 @@ fn a_sync_load_fails_under_the_read_failpoints_then_loads() {
         let table = stats.get(table_id).unwrap();
         assert!(!table.column_load_needed(c_column, true).1, "{path}");
         let column = table.hist_coll.get_column(c_column).unwrap();
-        let column = column.read().unwrap();
         assert!(column.histogram.len() + column.top_n.as_ref().map_or(0, |top_n| top_n.num()) > 0);
     }
 }

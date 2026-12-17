@@ -216,10 +216,7 @@ fn wrong_number_of_columns() -> PlanError {
 /// Go `*expression.Column.RetType`, which is never nil for a column a builder
 /// produced. The `Unspecified` fallback is Go's zero `types.FieldType`.
 fn ret_type_of(column: &Column) -> FieldType {
-    (column
-        .ret_type
-        .clone()
-        .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(FieldType::new(FieldTypeCode::Unspecified)))).into_inner()
+    column.ret_type.as_deref().map_or_else(|| FieldType::new(FieldTypeCode::Unspecified), tidb_datatype::FieldType::clone)
 }
 
 fn schema_len(plan: &LogicalPlan) -> usize {
@@ -733,6 +730,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         if old_len != schema_len(&set_opr_plan) {
             set_opr_plan = self.build_set_opr_trim_projection(set_opr_plan, old_len);
         }
+        // Go's `checkMaskingStateWrite` of the set operation's own clauses.
+        self.check_masking_state_writes(&set_opr_plan, None)?;
         if self.building_set_opr_operands == 1
             && !self.is_cte
             && !self.building_cte
@@ -743,7 +742,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // use original values. For CTEs and derived tables, we skip
             // masking here because they should preserve original values for
             // correct outer filtering/joining."
-            set_opr_plan = self.build_final_projection_with_masking(set_opr_plan, old_len)?;
+            set_opr_plan = self.build_final_projection_with_masking(set_opr_plan, old_len, None)?;
         }
         Ok(self.try_to_build_sequence(current_layer_ctes, set_opr_plan))
     }

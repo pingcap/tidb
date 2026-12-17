@@ -2,6 +2,8 @@
 //! Go `ossstore.NewOSSStorage`: static credentials or the Aliyun default chain.
 use reqsign_aliyun_oss as native;
 use reqsign_core::{Context, OsEnv, ProvideCredential};
+/// An OSS access key, its secret and session token.
+pub use reqsign_aliyun_oss::Credential;
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
@@ -114,7 +116,7 @@ impl Credentials {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((cancel, worker));
     }
     /// Go `credentialRefresher.GetCredentials`: background mode returns the last snapshot.
-    pub async fn load(&self) -> Result<Option<reqsign::AliyunCredential>, ()> {
+    pub async fn load(&self) -> Result<Option<Credential>, ()> {
         let credential = if self.background_active.load(Ordering::Acquire) {
             self.cached
                 .lock()
@@ -123,12 +125,7 @@ impl Credentials {
         } else {
             self.refresh_once().await?
         };
-        Ok(credential.map(|cred| reqsign::AliyunCredential {
-            access_key_id: cred.access_key_id,
-            access_key_secret: cred.access_key_secret,
-            security_token: cred.security_token,
-            expires_in: None,
-        }))
+        Ok(credential.map(|cred| Credential { expires_in: None, ..cred }))
     }
     /// Go Meter `CredentialCache.needsRefresh` and credentials-go's expiration window.
     fn needs_refresh(&self, expiration: reqsign_core::time::Timestamp) -> bool {

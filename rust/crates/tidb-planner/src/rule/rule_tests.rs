@@ -246,10 +246,10 @@ impl OwnedRewrite for CountingRewrite {
     type Up = usize;
 
     fn descend(&mut self, node: &mut LogicalPlan, depth: usize) -> Descend<usize, usize> {
-        Descend::Children(vec![depth + 1; node.children().len()])
+        Descend::Children(tidb_planner_core_operator_logicalop::fold::Downs::from_elem(depth + 1, node.children().len()))
     }
 
-    fn ascend(&mut self, node: LogicalPlan, child_ups: Vec<usize>) -> (LogicalPlan, usize) {
+    fn ascend(&mut self, node: LogicalPlan, child_ups: tidb_planner_core_operator_logicalop::fold::Ups<usize>) -> (LogicalPlan, usize) {
         self.seen += 1;
         let deepest = child_ups.into_iter().max().unwrap_or(0);
         (node, deepest + 1)
@@ -266,10 +266,10 @@ impl OwnedRewrite for DropSelections {
     type Up = ();
 
     fn descend(&mut self, node: &mut LogicalPlan, (): ()) -> Descend<(), ()> {
-        Descend::Children(vec![(); node.children().len()])
+        Descend::Children(tidb_planner_core_operator_logicalop::fold::Downs::from_elem((), node.children().len()))
     }
 
-    fn ascend(&mut self, mut node: LogicalPlan, _ups: Vec<()>) -> (LogicalPlan, ()) {
+    fn ascend(&mut self, mut node: LogicalPlan, _ups: tidb_planner_core_operator_logicalop::fold::Ups<()>) -> (LogicalPlan, ()) {
         if matches!(node, LogicalPlan::Selection(_)) {
             let mut children = node.base_mut().take_children();
             if !children.is_empty() {
@@ -333,7 +333,7 @@ fn fold_owned_stop_leaves_the_children_untouched() {
         fn descend(&mut self, _node: &mut LogicalPlan, (): ()) -> Descend<(), usize> {
             Descend::Stop(99)
         }
-        fn ascend(&mut self, node: LogicalPlan, _ups: Vec<usize>) -> (LogicalPlan, usize) {
+        fn ascend(&mut self, node: LogicalPlan, _ups: tidb_planner_core_operator_logicalop::fold::Ups<usize>) -> (LogicalPlan, usize) {
             (node, 0)
         }
     }
@@ -465,7 +465,7 @@ fn aggregation_elimination_requires_the_complete_strong_unique_key() {
     )));
     let count = tidb_expression_aggregation::AggFuncDesc {
         base: tidb_expression_aggregation::BaseFuncDesc {
-            name: AGG_FUNC_COUNT.to_owned(),
+            name: AGG_FUNC_COUNT.into(),
             args: vec![col_expr(3)],
             ret_type: int_type(),
         },
@@ -495,7 +495,7 @@ fn aggregation_elimination_requires_the_complete_strong_unique_key() {
     )));
     let count = tidb_expression_aggregation::AggFuncDesc {
         base: tidb_expression_aggregation::BaseFuncDesc {
-            name: AGG_FUNC_COUNT.to_owned(),
+            name: AGG_FUNC_COUNT.into(),
             args: vec![col_expr(3)],
             ret_type: int_type(),
         },
@@ -1180,7 +1180,7 @@ fn predicate_push_down_keeps_an_aggregate_filter_above_a_non_group_by_column() {
     // `first_row(a)` for the group-by column and `count(b)` for column 9.
     let desc = |name: &str, arg: i64| tidb_expression_aggregation::AggFuncDesc {
         base: tidb_expression_aggregation::BaseFuncDesc {
-            name: name.to_owned(),
+            name: name.into(),
             args: vec![col_expr(arg)],
             ret_type: int_type(),
         },
@@ -1227,7 +1227,7 @@ fn logical_fn(name: &str, args: Vec<Expression>) -> Expression {
 fn grouped_count_over_source(allocator: &PlanIdAllocator) -> LogicalPlan {
     let desc = |name: &str, arg: i64| tidb_expression_aggregation::AggFuncDesc {
         base: tidb_expression_aggregation::BaseFuncDesc {
-            name: name.to_owned(),
+            name: name.into(),
             args: vec![col_expr(arg)],
             ret_type: int_type(),
         },
@@ -1604,7 +1604,7 @@ fn column_pruning_repairs_an_aggregate_that_lost_every_function() {
     let source = data_source(&allocator, &[1, 2]);
     let count_desc = tidb_expression_aggregation::AggFuncDesc {
         base: tidb_expression_aggregation::BaseFuncDesc {
-            name: AGG_FUNC_COUNT.to_owned(),
+            name: AGG_FUNC_COUNT.into(),
             args: vec![col_expr(2)],
             ret_type: int_type(),
         },

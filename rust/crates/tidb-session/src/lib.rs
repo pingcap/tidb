@@ -2422,10 +2422,14 @@ impl Session {
                 previous.previous_explain = previous.explain_marker;
                 previous.previous_brief_binary_plan = std::mem::take(&mut previous.brief_binary_plan);
                 previous.previous_in_execute = previous.in_execute;
+                previous.previous_redact_plan_values = previous.redact_plan_values;
+                previous.previous_plan_explain_rows = previous.plan_explain_rows.take();
             }
             cell.previous_plan = previous.previous_plan.take();
             cell.previous_brief_binary_plan = std::mem::take(&mut previous.previous_brief_binary_plan);
             cell.previous_in_execute = previous.previous_in_execute;
+            cell.previous_redact_plan_values = previous.previous_redact_plan_values;
+            cell.previous_plan_explain_rows = previous.previous_plan_explain_rows.take();
             cell.previous_runtime_stats_coll = previous.previous_runtime_stats_coll.take();
             cell.previous_explain = previous.previous_explain;
             drop(cell);
@@ -3185,20 +3189,18 @@ impl Session {
             .map(|offset| table.columns()[offset].read().id);
         for column in meta.columns.iter_deref() {
             let id = column.read().id;
-            if let Some(item) = published.hist_coll.get_column(id) {
-                let mut item = item.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            published.hist_coll.update_column(id, |item| {
                 item.info = Some(column);
                 item.physical_id = physical_id;
                 item.is_handle = handle_id == Some(id);
-            }
+            });
         }
         for index in meta.indices.iter_deref() {
             let id = index.read().id;
-            if let Some(item) = published.hist_coll.get_index(id) {
-                let mut item = item.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            published.hist_coll.update_index(id, |item| {
                 item.info = Some(index);
                 item.physical_id = physical_id;
-            }
+            });
         }
         self.update_stats_cache_with(vec![Arc::new(published)]);
     }

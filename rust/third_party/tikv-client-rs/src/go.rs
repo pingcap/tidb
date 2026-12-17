@@ -9,6 +9,7 @@
 //! the embedder's callbacks take park a goroutine, not a thread.
 
 pub mod timer;
+pub mod transport;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -50,7 +51,7 @@ pub fn set_spawner(spawner: Spawner) {
     let _ = SPAWNER.set(spawner);
 }
 
-fn spawner() -> Option<&'static Spawner> {
+pub(crate) fn spawner() -> Option<&'static Spawner> {
     SPAWNER.get().filter(|spawner| (spawner.applies)())
 }
 
@@ -72,13 +73,30 @@ pub(crate) fn go_local<F>(future: F) -> std::result::Result<LocalGoroutine, F>
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let Some(spawner) = spawner() else {
-        return Err(future);
-    };
+    spawn_loop(future, spawner().map(|s| s.spawn_local))
+}
+
+/// A batch send or receive loop can move with the embedded transport.
+/// PD and other local clients keep their own scheduling policy.
+pub(crate) fn go_transport<F>(future: F) -> std::result::Result<LocalGoroutine, F>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    match transport::shared() {
+        Some(transport) => spawn_loop(future, Some(transport.spawn)),
+        None => go_local(future),
+    }
+}
+
+fn spawn_loop<F>(future: F, spawn: Option<fn(Job)>) -> std::result::Result<LocalGoroutine, F>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let Some(spawn) = spawn else { return Err(future) };
     let (abort, registration) = AbortHandle::new_pair();
     let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let done = std::sync::Arc::clone(&finished);
-    (spawner.spawn_local)(Box::pin(async move {
+    spawn(Box::pin(async move {
         let _ = Abortable::new(future, registration).await;
         done.store(true, std::sync::atomic::Ordering::Release);
     }));
@@ -102,6 +120,9 @@ pub(crate) async fn gosched() {
 /// timer thread (which fires through a thread wake, ~20 us late on a loaded
 /// host).
 pub(crate) fn sleep(wait: std::time::Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    if let Some(transport) = transport::shared() {
+        return (transport.sleep)(wait);
+    }
     match spawner() {
         Some(spawner) => (spawner.sleep)(wait),
         None => Box::pin(timer::sleep_until(crate::util::monotonic::Instant::now() + wait)),

@@ -122,6 +122,13 @@ impl BriefPlan {
         Self(BriefPlanState::Text(text.into()))
     }
 
+    /// The text `source` encodes, rendered when first read. `source` must
+    /// encode a non-empty text: [`Self::is_empty`] never renders it.
+    #[must_use]
+    pub fn pending(source: BriefPlanSource) -> Self {
+        Self(BriefPlanState::Pending(Arc::new((source, std::sync::OnceLock::new()))))
+    }
+
     /// The re-encoding `source` makes when first read, replacing `self`
     /// (the text published when the statement started). Both encode the
     /// same plan -- the runtime stats only add to it -- so an empty start
@@ -197,6 +204,50 @@ impl PartialEq for PlanHintsSource {
     }
 }
 
+/// Go `StatementContext.GetUsedStatsInfo(false)` as the slow log reads it
+/// after the statement ran: the statement's own map, shared rather than
+/// copied when the process info is published (only a slow statement's log
+/// reads it).
+#[derive(Clone, Default)]
+pub struct UsedStatsSource(
+    Option<std::sync::Arc<tidb_goruntime::sync::Mutex<BTreeMap<i64, crate::used_stats::SharedUsedStatsInfo>>>>,
+);
+
+impl UsedStatsSource {
+    /// The statement's used-statistics map.
+    #[must_use]
+    pub fn new(
+        map: std::sync::Arc<tidb_goruntime::sync::Mutex<BTreeMap<i64, crate::used_stats::SharedUsedStatsInfo>>>,
+    ) -> Self {
+        Self(Some(map))
+    }
+
+    /// The entries as they stand, keyed by physical table id.
+    #[must_use]
+    pub fn snapshot(&self) -> BTreeMap<i64, crate::used_stats::UsedStatsInfoForTable> {
+        let Some(map) = &self.0 else {
+            return BTreeMap::new();
+        };
+        map.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(id, entry)| (*id, entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()))
+            .collect()
+    }
+}
+
+impl std::fmt::Debug for UsedStatsSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.snapshot().fmt(formatter)
+    }
+}
+
+impl PartialEq for UsedStatsSource {
+    fn eq(&self, other: &Self) -> bool {
+        self.snapshot() == other.snapshot()
+    }
+}
+
 /// The plan facts a statement publishes for its process-list row and its
 /// statement-summary entry.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -207,6 +258,17 @@ pub struct ProcessPlanInfo {
     pub brief_plan_source: Option<BriefPlanSource>,
     /// [`Self::brief_binary_plan`] of the previous statement.
     pub previous_brief_binary_plan: BriefPlan,
+    /// Go `ProcessInfo.RedactPlanValues`: the plan reads a masked column, so
+    /// it holds original values; `EXPLAIN FOR CONNECTION` shows
+    /// [`Self::plan_explain_rows`] instead of rendering it.
+    pub redact_plan_values: bool,
+    /// Go `ProcessInfo.PlanExplainRows`: the row-format rows the owning
+    /// session rendered without those values.
+    pub plan_explain_rows: Option<std::sync::Arc<Vec<Vec<String>>>>,
+    /// [`Self::redact_plan_values`] of the previous statement.
+    pub previous_redact_plan_values: bool,
+    /// [`Self::plan_explain_rows`] of the previous statement.
+    pub previous_plan_explain_rows: Option<std::sync::Arc<Vec<Vec<String>>>>,
     /// Go's `ProcessInfo.Plan` is an `Execute` plan: the statement is a text
     /// `EXECUTE`.
     pub in_execute: bool,
@@ -274,7 +336,7 @@ pub struct ProcessPlanInfo {
     pub previous_explain: bool,
     /// Go `StatementContext.GetUsedStatsInfo(false)`: the statistics planning used,
     /// keyed by physical table id, for the slow log's `Stats`.
-    pub used_stats: BTreeMap<i64, crate::used_stats::UsedStatsInfoForTable>,
+    pub used_stats: UsedStatsSource,
     /// Go `StmtCtx.IsSyncStatsFailed`.
     pub is_sync_stats_failed: bool,
     /// Go `StmtCtx.IsTiFlash` as the planner set it (`buildDataSource`);

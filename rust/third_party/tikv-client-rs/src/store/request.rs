@@ -8,7 +8,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use prost::Message;
 use tonic::metadata::MetadataValue;
-use tonic::transport::Channel;
+use crate::go::transport::Channel;
 use tonic::IntoRequest;
 
 use crate::proto::coprocessor;
@@ -114,7 +114,7 @@ macro_rules! streaming_response {
                 let Some(stream) = self.stream.as_mut() else {
                     return Ok(None);
                 };
-                let mut response = tokio::time::timeout(self.timeout, stream.message())
+                let mut response = crate::go::transport::timeout(self.timeout, stream.message())
                     .await
                     .map_err(|_| {
                         Error::GrpcAPI(tonic::Status::deadline_exceeded(
@@ -1744,7 +1744,7 @@ impl Request for CoprocessorStreamRequest {
             .await
             .map_err(Error::from)?
             .into_inner();
-        let first = tokio::time::timeout(timeout, stream.message())
+        let first = crate::go::transport::timeout(timeout, stream.message())
             .await
             .map_err(|_| {
                 Error::GrpcAPI(tonic::Status::deadline_exceeded(
@@ -1903,7 +1903,7 @@ impl Request for BatchCoprocessorStreamRequest {
             .await
             .map_err(Error::from)?
             .into_inner();
-        let first = tokio::time::timeout(timeout, stream.message())
+        let first = crate::go::transport::timeout(timeout, stream.message())
             .await
             .map_err(|_| {
                 Error::GrpcAPI(tonic::Status::deadline_exceeded(
@@ -2050,7 +2050,7 @@ impl Request for MppStreamRequest {
             .await
             .map_err(Error::from)?
             .into_inner();
-        let first = tokio::time::timeout(timeout, stream.message())
+        let first = crate::go::transport::timeout(timeout, stream.message())
             .await
             .map_err(|_| {
                 Error::GrpcAPI(tonic::Status::deadline_exceeded(

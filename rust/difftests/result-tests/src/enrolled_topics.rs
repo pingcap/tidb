@@ -116,6 +116,7 @@ pub const TOPICS: &[&str] = &[
     "planner/core/rule_constant_propagation",
     "planner/core/rule_result_reorder",
     "session/privileges",
+    "privilege/column_masking_policy",
     "table/index",
     "topn_push_down",
     "window_function",

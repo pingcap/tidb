@@ -38,17 +38,27 @@ pub struct RangeBound(BoundValues);
 
 #[derive(Clone)]
 enum BoundValues {
-    Owned(Vec<Datum>),
-    Shared(Arc<Vec<Datum>>),
+    Owned(BoundDatums),
+    Shared(Arc<BoundDatums>),
 }
+
+/// A bound's values, inline for a single-column bound (most ranges).
+pub type BoundDatums = smallvec::SmallVec<[Datum; 1]>;
 
 impl Default for RangeBound {
     fn default() -> Self {
-        Self(BoundValues::Owned(Vec::new()))
+        Self(BoundValues::Owned(BoundDatums::new()))
     }
 }
 
 impl RangeBound {
+    /// A single-column bound, held inline.
+    #[must_use]
+    pub fn one(value: Datum) -> Self {
+        // Through `From`: a wide value is shared, as every bound is.
+        BoundDatums::from_buf([value]).into()
+    }
+
     fn share(&mut self) {
         if let BoundValues::Owned(values) = &mut self.0 {
             self.0 = BoundValues::Shared(Arc::new(std::mem::take(values)));
@@ -67,6 +77,12 @@ impl RangeBound {
 
 impl From<Vec<Datum>> for RangeBound {
     fn from(values: Vec<Datum>) -> Self {
+        BoundDatums::from_vec(values).into()
+    }
+}
+
+impl From<BoundDatums> for RangeBound {
+    fn from(values: BoundDatums) -> Self {
         // Keep scalar bounds in their existing allocation. Wide byte and
         // string bounds can repay the shared header on their first copy.
         const MIN_SHARED_BYTES: usize = 256;
@@ -85,12 +101,12 @@ impl From<Vec<Datum>> for RangeBound {
 
 impl FromIterator<Datum> for RangeBound {
     fn from_iter<I: IntoIterator<Item = Datum>>(values: I) -> Self {
-        values.into_iter().collect::<Vec<_>>().into()
+        values.into_iter().collect::<BoundDatums>().into()
     }
 }
 
 impl Deref for RangeBound {
-    type Target = Vec<Datum>;
+    type Target = BoundDatums;
 
     fn deref(&self) -> &Self::Target {
         match &self.0 {
@@ -123,7 +139,7 @@ impl PartialEq for RangeBound {
 
 impl PartialEq<Vec<Datum>> for RangeBound {
     fn eq(&self, other: &Vec<Datum>) -> bool {
-        self.deref() == other
+        self.as_slice() == other.as_slice()
     }
 }
 
@@ -135,7 +151,7 @@ impl<const N: usize> PartialEq<[Datum; N]> for RangeBound {
 
 impl IntoIterator for RangeBound {
     type Item = Datum;
-    type IntoIter = std::vec::IntoIter<Datum>;
+    type IntoIter = smallvec::IntoIter<[Datum; 1]>;
 
     fn into_iter(self) -> Self::IntoIter {
         let values = match self.0 {
@@ -162,8 +178,9 @@ pub struct Range {
     pub low_val: RangeBound,
     /// Go `HighVal`.
     pub high_val: RangeBound,
-    /// Go `Collators`, one per column.
-    pub collators: Vec<Collation>,
+    /// Go `Collators`, one per column (inline: a range spans a few
+    /// columns, and building or copying one allocated for this list).
+    pub collators: Collators,
     /// Go `LowExclude`.
     pub low_exclude: bool,
     /// Go `HighExclude`.
@@ -179,6 +196,14 @@ impl std::fmt::Display for Range {
 
 /// Go `Ranges` (`[]*Range`).
 pub type Ranges = Vec<Range>;
+
+/// A range list shared between an access path and the scans built from it
+/// (Go assigns `path.Ranges` to the scan): cloning copies a pointer, and a
+/// writer gets its own copy on its first write.
+pub type SharedRanges = tidb_hack::shared::Shared<Ranges>;
+
+/// A range's per-column collations, inline for up to eight columns.
+pub type Collators = smallvec::SmallVec<[Collation; 8]>;
 
 impl Range {
     /// Go `Width`.
@@ -661,7 +686,7 @@ fn move_intersection(
     bounds: IntersectionSources,
     result: usize,
 ) -> Range {
-    fn take_or_clone<T: Clone>(value: &mut Vec<T>, last_use: usize, result: usize) -> Vec<T> {
+    fn take_or_clone<T: Clone + Default>(value: &mut T, last_use: usize, result: usize) -> T {
         if last_use == result {
             std::mem::take(value)
         } else {
@@ -965,9 +990,9 @@ mod tests {
         Datum::Int(v)
     }
 
-    fn collators(n: usize) -> Vec<Collation> {
+    fn collators(n: usize) -> Collators {
         // Go `collate.GetBinaryCollatorSlice(n)`.
-        vec![Collation::Binary; n]
+        Collators::from_elem(Collation::Binary, n)
     }
 
     /// Go `buildRange`: MinInt64/MaxInt64 spell the sentinels.
@@ -1004,8 +1029,8 @@ mod tests {
             (build_range(&[1], &[2], true, true), "(1,2)"),
             (
                 Range {
-                    low_val: vec![Datum::Real(1.1)].into(),
-                    high_val: vec![Datum::Real(1.9)].into(),
+                    low_val: crate::types::RangeBound::one(Datum::Real(1.1)),
+                    high_val: crate::types::RangeBound::one(Datum::Real(1.9)),
                     collators: collators(1),
                     low_exclude: false,
                     high_exclude: true,
@@ -1014,8 +1039,8 @@ mod tests {
             ),
             (
                 Range {
-                    low_val: vec![Datum::MinNotNull].into(),
-                    high_val: vec![int(1)].into(),
+                    low_val: crate::types::RangeBound::one(Datum::MinNotNull),
+                    high_val: crate::types::RangeBound::one(int(1)),
                     collators: collators(1),
                     low_exclude: false,
                     high_exclude: true,
@@ -1037,8 +1062,8 @@ mod tests {
             (build_range(&[1], &[1], false, false), true),
             (
                 Range {
-                    low_val: vec![string_datum("abc")].into(),
-                    high_val: vec![string_datum("abc")].into(),
+                    low_val: crate::types::RangeBound::one(string_datum("abc")),
+                    high_val: crate::types::RangeBound::one(string_datum("abc")),
                     collators: collators(1),
                     low_exclude: false,
                     high_exclude: false,
@@ -1047,7 +1072,7 @@ mod tests {
             ),
             (
                 Range {
-                    low_val: vec![int(1)].into(),
+                    low_val: crate::types::RangeBound::one(int(1)),
                     high_val: vec![int(1), int(1)].into(),
                     collators: collators(1),
                     low_exclude: false,
@@ -1076,8 +1101,8 @@ mod tests {
         let rows = [
             (
                 Range {
-                    low_val: vec![Datum::MinNotNull].into(),
-                    high_val: vec![Datum::MaxValue].into(),
+                    low_val: crate::types::RangeBound::one(Datum::MinNotNull),
+                    high_val: crate::types::RangeBound::one(Datum::MaxValue),
                     collators: collators(1),
                     ..Range::default()
                 },
@@ -1086,8 +1111,8 @@ mod tests {
             ),
             (
                 Range {
-                    low_val: vec![Datum::MaxValue].into(),
-                    high_val: vec![Datum::MinNotNull].into(),
+                    low_val: crate::types::RangeBound::one(Datum::MaxValue),
+                    high_val: crate::types::RangeBound::one(Datum::MinNotNull),
                     collators: collators(1),
                     ..Range::default()
                 },
@@ -1096,8 +1121,8 @@ mod tests {
             ),
             (
                 Range {
-                    low_val: vec![int(1)].into(),
-                    high_val: vec![Datum::UInt(u64::MAX)].into(),
+                    low_val: crate::types::RangeBound::one(int(1)),
+                    high_val: crate::types::RangeBound::one(Datum::UInt(u64::MAX)),
                     collators: collators(1),
                     ..Range::default()
                 },
@@ -1107,8 +1132,8 @@ mod tests {
             // Go builds `nullDatum` by SetNull on a sentinel: a plain NULL.
             (
                 Range {
-                    low_val: vec![Datum::Null].into(),
-                    high_val: vec![Datum::UInt(u64::MAX)].into(),
+                    low_val: crate::types::RangeBound::one(Datum::Null),
+                    high_val: crate::types::RangeBound::one(Datum::UInt(u64::MAX)),
                     collators: collators(1),
                     ..Range::default()
                 },
@@ -1117,8 +1142,8 @@ mod tests {
             ),
             (
                 Range {
-                    low_val: vec![Datum::Null].into(),
-                    high_val: vec![Datum::Null].into(),
+                    low_val: crate::types::RangeBound::one(Datum::Null),
+                    high_val: crate::types::RangeBound::one(Datum::Null),
                     collators: collators(1),
                     ..Range::default()
                 },
@@ -1127,8 +1152,8 @@ mod tests {
             ),
             (
                 Range {
-                    low_val: vec![Datum::UInt(0)].into(),
-                    high_val: vec![Datum::UInt(u64::MAX)].into(),
+                    low_val: crate::types::RangeBound::one(Datum::UInt(0)),
+                    high_val: crate::types::RangeBound::one(Datum::UInt(u64::MAX)),
                     collators: collators(1),
                     ..Range::default()
                 },
@@ -1169,8 +1194,8 @@ mod tests {
     #[test]
     fn owned_intersection_moves_the_last_copy_of_a_shared_bound() {
         let bytes_range = |low: &[u8], high: &[u8]| Range {
-            low_val: vec![Datum::Bytes(low.to_vec())].into(),
-            high_val: vec![Datum::Bytes(high.to_vec())].into(),
+            low_val: crate::types::RangeBound::one(Datum::Bytes(low.to_vec())),
+            high_val: crate::types::RangeBound::one(Datum::Bytes(high.to_vec())),
             collators: collators(1),
             ..Range::default()
         };
@@ -1206,8 +1231,8 @@ mod tests {
     #[test]
     fn borrowed_intersection_shares_wide_bounds_until_mutation() {
         let range = |low, high| Range {
-            low_val: vec![Datum::Bytes(vec![low; 1024])].into(),
-            high_val: vec![Datum::Bytes(vec![high; 1024])].into(),
+            low_val: crate::types::RangeBound::one(Datum::Bytes(vec![low; 1024])),
+            high_val: crate::types::RangeBound::one(Datum::Bytes(vec![high; 1024])),
             collators: collators(1),
             ..Range::default()
         };

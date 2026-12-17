@@ -794,7 +794,6 @@ pub(crate) fn index_join_path_count_after_access_4_compare(
         return (count_after_access, false);
     };
     let ndv = hist_coll.get_column(join_key.unique_id).and_then(|column| {
-        let column = column.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         (column.is_stats_initialized() && column.histogram.ndv > 0).then_some(column.histogram.ndv)
     });
     match ndv {

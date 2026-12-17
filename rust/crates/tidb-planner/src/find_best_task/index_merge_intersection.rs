@@ -155,7 +155,7 @@ pub(super) fn build_prepared_index_merge_task(
         store_type: tidb_kv::store_type::StoreType::TiKv,
         keep_order: false,
         desc: false,
-        ranges: tidb_ranger::types::Ranges::new(),
+        ranges: tidb_ranger::types::Ranges::new().into(),
         access_condition: Vec::new(),
         table_scan_penalty: ds.table_scan_penalty_input(),
         tikv_pushdown: None,

@@ -257,7 +257,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             idx_cols,
             idx_col_lens,
             data_source_schema: Some(Box::new(idx_col_schema.clone())),
-            ranges: tidb_ranger::points::full_range(),
+            ranges: tidb_ranger::points::full_range().into(),
             physical_table_id: physical_id,
             is_partition,
             tbl_col_hists: Some(std::sync::Arc::clone(&pseudo_hist_coll)),

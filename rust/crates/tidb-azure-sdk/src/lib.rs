@@ -220,7 +220,7 @@ impl Source {
                 user_assigned,
             } => {
                 if probe.load(Ordering::Acquire) {
-                    reqwest12::Client::new()
+                    reqwest::Client::new()
                         .get("http://169.254.169.254/metadata/identity/oauth2/token")
                         .timeout(std::time::Duration::from_secs(1))
                         .send()
@@ -367,9 +367,114 @@ async fn developer_token(tool: Developer) -> Result<Token, ()> {
     })
 }
 
+/// The Azure storage credentials a request is authorized with.
+#[derive(Clone)]
+pub enum AzureStorageCredential {
+    /// Shared key: account name and base64 key.
+    SharedKey(String, String),
+    /// A SAS query string.
+    SharedAccessSignature(String),
+    /// An OAuth bearer token and its expiry.
+    BearerToken(String, chrono::DateTime<Utc>),
+}
+
+impl AzureStorageCredential {
+    /// The same credential as reqsign's signer takes it.
+    #[must_use]
+    pub fn to_reqsign(&self) -> reqsign_azure_storage::Credential {
+        match self {
+            Self::SharedKey(account_name, account_key) => reqsign_azure_storage::Credential::SharedKey {
+                account_name: account_name.clone(),
+                account_key: account_key.clone(),
+            },
+            Self::SharedAccessSignature(token) => {
+                reqsign_azure_storage::Credential::SasToken { token: token.clone(), expires_at: None }
+            }
+            // Validity is [`Credentials::load`]'s (Go `BearerTokenPolicy`),
+            // not the signer's.
+            Self::BearerToken(token, _) => {
+                reqsign_azure_storage::Credential::BearerToken { token: token.clone(), expires_in: None }
+            }
+        }
+    }
+
+    /// Signs `request` with this credential: a shared-key or bearer
+    /// `Authorization`, or the SAS appended to the query.
+    pub async fn sign<B>(&self, request: http::Request<B>) -> Result<http::Request<B>, ()> {
+        use reqsign_core::SignRequest as _;
+        // Signing needs only the shared key's HMAC.
+        static CTX: std::sync::LazyLock<reqsign_core::Context> = std::sync::LazyLock::new(|| {
+            reqsign_core::Context::new().with_crypto(reqsign_crypto_rustcrypto::RustCryptoProvider::new())
+        });
+        let (mut parts, body) = request.into_parts();
+        reqsign_azure_storage::RequestSigner::new()
+            .sign_request(&CTX, &mut parts, Some(&self.to_reqsign()), None)
+            .await
+            .map_err(|_| ())?;
+        Ok(http::Request::from_parts(parts, body))
+    }
+}
+
+/// The Azure storage settings of the environment (`AZBLOB_*`, `AZURE_*`).
+#[derive(Clone, Debug, Default)]
+pub struct AzureConfig {
+    /// `AZBLOB_ACCOUNT_NAME`.
+    pub account_name: Option<String>,
+    /// `AZBLOB_ACCOUNT_KEY`, base64.
+    pub account_key: Option<String>,
+    /// A SAS query string.
+    pub sas_token: Option<String>,
+    /// `AZURE_CLIENT_ID`.
+    pub client_id: Option<String>,
+    /// `AZURE_TENANT_ID`.
+    pub tenant_id: Option<String>,
+    /// `AZURE_CLIENT_SECRET`.
+    pub client_secret: Option<String>,
+    /// `AZBLOB_ENDPOINT`.
+    pub endpoint: Option<String>,
+    /// `AZURE_AUTHORITY_HOST`.
+    pub authority_host: Option<String>,
+    /// `AZURE_FEDERATED_TOKEN_FILE`.
+    pub federated_token_file: Option<String>,
+}
+
+impl AzureConfig {
+    /// Reads `AZURE_FEDERATED_TOKEN_FILE`, `AZURE_TENANT_ID`,
+    /// `AZURE_CLIENT_ID`, `AZBLOB_ENDPOINT`, `AZBLOB_ACCOUNT_KEY`,
+    /// `AZBLOB_ACCOUNT_NAME`, `AZURE_AUTHORITY_HOST` (the public cloud by
+    /// default) and `AZURE_CLIENT_SECRET`.
+    #[must_use]
+    pub fn from_env(mut self) -> Self {
+        let var = |name: &str| std::env::var(name).ok();
+        if let Some(v) = var("AZURE_FEDERATED_TOKEN_FILE") {
+            self.federated_token_file = Some(v);
+        }
+        if let Some(v) = var("AZURE_TENANT_ID") {
+            self.tenant_id = Some(v);
+        }
+        if let Some(v) = var("AZURE_CLIENT_ID") {
+            self.client_id = Some(v);
+        }
+        if let Some(v) = var("AZBLOB_ENDPOINT") {
+            self.endpoint = Some(v);
+        }
+        if let Some(v) = var("AZBLOB_ACCOUNT_KEY") {
+            self.account_key = Some(v);
+        }
+        if let Some(v) = var("AZBLOB_ACCOUNT_NAME") {
+            self.account_name = Some(v);
+        }
+        self.authority_host = Some(var("AZURE_AUTHORITY_HOST").unwrap_or_else(|| "https://login.microsoftonline.com".to_owned()));
+        if let Some(v) = var("AZURE_CLIENT_SECRET") {
+            self.client_secret = Some(v);
+        }
+        self
+    }
+}
+
 /// Go Azure shared-key/SAS or identity credential used by a storage client.
 pub struct Credentials {
-    static_credential: Option<reqsign::AzureStorageCredential>,
+    static_credential: Option<AzureStorageCredential>,
     identity: Option<DefaultAzureCredential>,
     direct: Option<Arc<dyn TokenCredential>>,
     cached: tidb_goruntime::sync::Mutex<Cache>,
@@ -377,13 +482,13 @@ pub struct Credentials {
 }
 #[derive(Default)]
 struct Cache {
-    credential: Option<reqsign::AzureStorageCredential>,
+    credential: Option<AzureStorageCredential>,
     last_attempt: Option<chrono::DateTime<Utc>>,
 }
 impl Credentials {
     /// Go Azure credential selection performed by the caller's client builder.
     pub fn new(
-        config: reqsign::AzureStorageConfig,
+        config: AzureConfig,
         service_principal: bool,
     ) -> Result<Self, String> {
         let mut result = Self {
@@ -395,14 +500,14 @@ impl Credentials {
         };
         if let Some(token) = config.sas_token {
             result.static_credential = Some(
-                reqsign::AzureStorageCredential::SharedAccessSignature(token),
+                AzureStorageCredential::SharedAccessSignature(token),
             );
         } else if let (Some(name), Some(key)) = (config.account_name, config.account_key) {
             use base64::Engine;
             base64::engine::general_purpose::STANDARD
                 .decode(&key)
                 .map_err(|_| "invalid Azure shared key".to_owned())?;
-            result.static_credential = Some(reqsign::AzureStorageCredential::SharedKey(name, key));
+            result.static_credential = Some(AzureStorageCredential::SharedKey(name, key));
         } else if service_principal {
             result.direct = Some(
                 azure_identity::ClientSecretCredential::new(
@@ -427,7 +532,7 @@ impl Credentials {
         self.cached.lock().unwrap().credential = None;
     }
     /// Go `temporal.Resource.Get` and `BearerTokenPolicy.shouldRefresh`.
-    pub async fn load(&self) -> Result<reqsign::AzureStorageCredential, String> {
+    pub async fn load(&self) -> Result<AzureStorageCredential, String> {
         if let Some(credential) = &self.static_credential {
             return Ok(credential.clone());
         }
@@ -435,7 +540,7 @@ impl Credentials {
         let valid = {
             let cache = self.cached.lock().unwrap();
             match &cache.credential {
-                Some(reqsign::AzureStorageCredential::BearerToken(_, expires))
+                Some(AzureStorageCredential::BearerToken(_, expires))
                     if *expires >= now =>
                 {
                     if *expires >= now + chrono::Duration::minutes(5)
@@ -461,7 +566,7 @@ impl Credentials {
         let old = {
             let mut cache = self.cached.lock().unwrap();
             // Another caller may have refreshed while we awaited the lock.
-            if let Some(reqsign::AzureStorageCredential::BearerToken(_, expires)) =
+            if let Some(AzureStorageCredential::BearerToken(_, expires)) =
                 &cache.credential
             {
                 if *expires >= now
@@ -486,14 +591,14 @@ impl Credentials {
         match token {
             Ok(token) => {
                 let credential =
-                    reqsign::AzureStorageCredential::BearerToken(token.token, token.expires);
+                    AzureStorageCredential::BearerToken(token.token, token.expires);
                 self.cached.lock().unwrap().credential = Some(credential.clone());
                 Ok(credential)
             }
             Err(error) => {
                 // Go temporal.Resource.Get ignores eager refresh errors while
                 // the previous token remains valid, but never serves it expired.
-                if let Some(reqsign::AzureStorageCredential::BearerToken(_, expires)) = &old {
+                if let Some(AzureStorageCredential::BearerToken(_, expires)) = &old {
                     if *expires >= now {
                         return Ok(old.unwrap());
                     }
@@ -505,15 +610,17 @@ impl Credentials {
 }
 /// Go Azure storage pipeline authorization at the final HTTP request boundary.
 pub struct Transport {
-    pub client: reqwest12::Client,
+    /// Go `Options.Transport`: what sends the signed requests.
+    pub sender: opendal_http_transport_reqwest::ReqwestTransport,
+    /// The storage's credential.
     pub credentials: Arc<Credentials>,
 }
-impl opendal::raw::HttpFetch for Transport {
+impl opendal::HttpTransport for Transport {
     /// Go `sharedKeyPolicy.Do` / `BearerTokenPolicy.Do`: authenticate each request.
     async fn fetch(
         &self,
-        mut request: http::Request<opendal::Buffer>,
-    ) -> opendal::Result<http::Response<opendal::raw::HttpBody>> {
+        request: http::Request<opendal::Buffer>,
+    ) -> opendal::Result<http::Response<opendal::HttpBody>> {
         let error = || {
             opendal::Error::new(
                 opendal::ErrorKind::Unexpected,
@@ -527,18 +634,11 @@ impl opendal::raw::HttpFetch for Transport {
             ));
         }
         let credential = self.credentials.load().await.map_err(|_| error())?;
+        let mut request = request;
         request.headers_mut().remove(http::header::AUTHORIZATION);
-        if !matches!(
-            credential,
-            reqsign::AzureStorageCredential::SharedAccessSignature(..)
-        ) {
-            reqsign::AzureStorageSigner::new()
-                .sign(&mut request, &credential)
-                .map_err(|_| error())?;
-        }
-        let response = opendal::raw::HttpClient::with(self.client.clone())
-            .fetch(request)
-            .await?;
+        // Go's SAS client: the token is the request URL's query.
+        let request = credential.sign(request).await.map_err(|()| error())?;
+        let response = self.sender.fetch(request).await?;
         if response.status() == http::StatusCode::UNAUTHORIZED {
             self.credentials.expire();
         }
@@ -701,8 +801,8 @@ mod cache_tests {
             refreshing: tokio::sync::Mutex::new(()),
         };
         tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let check = |value: reqsign::AzureStorageCredential| {
-                if let reqsign::AzureStorageCredential::BearerToken(token, _) = value {
+            let check = |value: AzureStorageCredential| {
+                if let AzureStorageCredential::BearerToken(token, _) = value {
                     assert_eq!(token, "fixture");
                 } else {
                     panic!("not a bearer token");
@@ -715,7 +815,7 @@ mod cache_tests {
                 check(credential.load().await.unwrap());
                 assert_eq!(native.0.load(Ordering::SeqCst), 2);
             }
-            if let Some(reqsign::AzureStorageCredential::BearerToken(_, expires)) =
+            if let Some(AzureStorageCredential::BearerToken(_, expires)) =
                 &mut credential.cached.lock().unwrap().credential
             {
                 *expires = Utc::now() - chrono::Duration::hours(1);
@@ -775,7 +875,7 @@ mod transport_tests {
     /// Go `TestBearerTokenPolicy_RequiresHTTPS` and `TestBearerTokenPolicy_TokenExpired`.
     #[test]
     fn test_bearer_token_policy_requires_https() {
-        use opendal::raw::HttpFetch;
+        use opendal::HttpTransport as _;
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let native = Arc::new(CountingToken(AtomicUsize::new(0)));
             let credentials = Arc::new(Credentials {
@@ -786,7 +886,7 @@ mod transport_tests {
                 refreshing: tokio::sync::Mutex::new(()),
             });
             let transport = Transport {
-                client: reqwest12::Client::new(),
+                sender: opendal_http_transport_reqwest::ReqwestTransport::new(reqwest::Client::new()),
                 credentials: credentials.clone(),
             };
             let request = http::Request::get("http://127.0.0.1:1/container/blob")

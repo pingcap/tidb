@@ -368,6 +368,15 @@ impl<'a> SchemaNameResolver<'a> {
 }
 
 impl ColumnResolver for SchemaNameResolver<'_> {
+    /// The caller's session context: a function built here reads it as one
+    /// built by the caller does (Go builds the expression with the caller's
+    /// `BuildContext`; AES_ENCRYPT takes its `block_encryption_mode`).
+    fn comparison_context(&self) -> Option<&dyn tidb_exprctx::context::Columns> {
+        self.base.comparison_context()
+    }
+    fn default_collation_for_utf8mb4(&self) -> String {
+        self.base.default_collation_for_utf8mb4()
+    }
     fn masking_sources(&self) -> Option<&crate::substitute_source::SubstituteSources> {
         self.base.masking_sources()
     }
@@ -614,7 +623,7 @@ pub fn build_cast_collation_function(
         return Ok(None);
     };
     if source.eval_type() != tidb_datatype::EvalType::String
-        || source.collation_name() == ec.collation
+        || ec.collation == source.collation_name()
     {
         return Ok(None);
     }
@@ -676,15 +685,15 @@ pub fn compose_dnf_condition(conditions: Vec<Expression>) -> Option<Expression> 
 
 /// Go `extractColumns` (`util.go:263`): the private walk both public
 /// extractors share.
-fn extract_columns_into(
-    result: &mut BTreeMap<i64, Column>,
-    expr: &Expression,
+fn extract_columns_into<'a>(
+    result: &mut ColumnRefs<'a>,
+    expr: &'a Expression,
     filter: Option<&dyn Fn(&Column) -> bool>,
 ) {
     match expr {
         Expression::Column(column) => {
             if filter.is_none_or(|keep| keep(column)) {
-                result.insert(column.unique_id, column.clone());
+                result.push(column);
             }
         }
         Expression::ScalarFunction(function) => {
@@ -717,9 +726,29 @@ pub fn has_any_column(expr: &Expression) -> bool {
 /// order without the sort.
 #[must_use]
 pub fn extract_columns(expr: &Expression) -> Vec<Column> {
-    let mut result = BTreeMap::new();
+    let mut result = ColumnRefs::new();
     extract_columns_into(&mut result, expr, None);
-    result.into_values().collect()
+    distinct_by_unique_id(result)
+}
+
+/// The columns a walk found, borrowed; inline for an expression's few.
+type ColumnRefs<'a> = smallvec::SmallVec<[&'a Column; 8]>;
+
+/// Go's `map[UniqueID]*Column` then sort by `UniqueID`: one column per
+/// unique ID -- the last one found, as the map's overwrite keeps -- in ID
+/// order, cloned once into an exactly sized result.
+fn distinct_by_unique_id(mut found: ColumnRefs<'_>) -> Vec<Column> {
+    // Stable: equal IDs stay in walk order, so the last of a run is the
+    // last found.
+    found.sort_by_key(|column| column.unique_id);
+    let mut result = Vec::with_capacity(found.len());
+    for (index, column) in found.iter().enumerate() {
+        if found.get(index + 1).is_some_and(|next| next.unique_id == column.unique_id) {
+            continue;
+        }
+        result.push((*column).clone());
+    }
+    result
 }
 
 /// Go `ExtractColumnsFromExpressions` (`util.go:164`): [`extract_columns`]
@@ -733,11 +762,11 @@ pub fn extract_columns_from_expressions(
     if exprs.is_empty() {
         return Vec::new();
     }
-    let mut result = BTreeMap::new();
+    let mut result = ColumnRefs::new();
     for expr in exprs {
         extract_columns_into(&mut result, expr, filter);
     }
-    result.into_values().collect()
+    distinct_by_unique_id(result)
 }
 
 /// Go `ExtractCorColumns` (`util.go:140`): the correlated columns under
@@ -1713,6 +1742,32 @@ mod tests {
             panic!("expected a scalar function")
         };
         assert_eq!(root.func_name.lowercase(), "or");
+    }
+
+    /// Go `ExtractColumns` keys a map by `UniqueID` (a later column
+    /// overwrites an earlier one) and sorts by it: one column per ID, the
+    /// last found, in ID order.
+    #[test]
+    fn extract_columns_keeps_the_last_of_each_unique_id_in_id_order() {
+        let with_index = |unique_id: i64, index: i64| {
+            let mut column = Column::new(unique_id, FieldType::new(FieldTypeCode::LongLong));
+            column.index = index;
+            Expression::Column(column)
+        };
+        let expr = eq(
+            eq(with_index(7, 1), with_index(3, 2)),
+            eq(with_index(7, 3), with_index(5, 4)),
+        );
+        let found = extract_columns(&expr)
+            .iter()
+            .map(|column| (column.unique_id, column.index))
+            .collect::<Vec<_>>();
+        assert_eq!(found, [(3, 2), (5, 4), (7, 3)]);
+        let batch = extract_columns_from_expressions(&[with_index(5, 9), expr], None)
+            .iter()
+            .map(|column| (column.unique_id, column.index))
+            .collect::<Vec<_>>();
+        assert_eq!(batch, [(3, 2), (5, 4), (7, 3)]);
     }
 
     /// Go `ExtractCorColumns` appends without deduplicating, so a correlated

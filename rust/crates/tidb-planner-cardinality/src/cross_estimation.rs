@@ -151,14 +151,14 @@ pub fn convert_range_from_expected_cnt(
     let converted_range = if descending {
         Range {
             low_val: source.high_val.clone(),
-            high_val: vec![Datum::MaxValue].into(),
+            high_val: tidb_ranger::types::RangeBound::one(Datum::MaxValue),
             collators: source.collators.clone(),
             low_exclude: !source.high_exclude,
             high_exclude: false,
         }
     } else {
         Range {
-            low_val: vec![Datum::Null].into(),
+            low_val: tidb_ranger::types::RangeBound::one(Datum::Null),
             high_val: source.low_val.clone(),
             collators: source.collators.clone(),
             low_exclude: false,
@@ -272,7 +272,7 @@ fn estimate_correlation_range(
 ) -> Option<f64> {
     if let Some(index_id) = index_id {
         let index = stats.index_histogram(index_id)?;
-        if stats.pseudo || crate::read(&index).total_row_count() == 0.0 {
+        if stats.pseudo || index.total_row_count() == 0.0 {
             return None;
         }
         let mut pins = IndexEstimationPins::default();
@@ -286,7 +286,7 @@ fn estimate_correlation_range(
     let low = range.low_val.first()?.clone();
     let high = range.high_val.first()?.clone();
     let column = stats.histogram_for_estimation(column_id)?;
-    let column = crate::read(&column);
+    let column = &*column;
     if stats.pseudo || column.total_row_count() == 0.0 {
         return None;
     }
@@ -355,9 +355,9 @@ use tidb_charset::Collation;
     ) -> CountedRange {
         CountedRange::new(
             Range {
-                low_val: vec![Datum::Int(low)].into(),
-                high_val: vec![Datum::Int(high)].into(),
-                collators: vec![Collation::Binary],
+                low_val: tidb_ranger::types::RangeBound::one(Datum::Int(low)),
+                high_val: tidb_ranger::types::RangeBound::one(Datum::Int(high)),
+                collators: tidb_ranger::types::Collators::from_iter([Collation::Binary]),
                 low_exclude,
                 high_exclude,
             },
@@ -382,7 +382,7 @@ use tidb_charset::Collation;
         assert_eq!(range.high_val, [Datum::Int(30)]);
         assert!(!range.low_exclude);
         assert!(!range.high_exclude);
-        assert_eq!(range.collators, [Collation::Binary]);
+        assert_eq!(range.collators.as_slice(), [Collation::Binary]);
     }
 
     #[test]
@@ -402,7 +402,7 @@ use tidb_charset::Collation;
         assert_eq!(range.high_val, [Datum::MaxValue]);
         assert!(range.low_exclude);
         assert!(!range.high_exclude);
-        assert_eq!(range.collators, [Collation::Binary]);
+        assert_eq!(range.collators.as_slice(), [Collation::Binary]);
     }
 
     #[test]
@@ -595,7 +595,7 @@ use tidb_charset::Collation;
         // Go uses the first ID in ColUniqueID2IdxIDs. If it is absent or
         // unusable, it falls back to the correlation heuristic; it does not
         // try a later index or switch to the column histogram.
-        let payload = column_stats.get_column(7).unwrap().read().unwrap().clone();
+        let payload = tidb_stats::Column::clone(&column_stats.get_column(7).unwrap());
         let table_stats =
             loaded_hist_coll_for_test(false, 100, 0, [(7, payload)], [(11, later_index, vec![7])]);
 

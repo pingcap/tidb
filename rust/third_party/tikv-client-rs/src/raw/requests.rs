@@ -41,7 +41,7 @@ use std::any::Any;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
-use tonic::transport::Channel;
+use crate::go::transport::Channel;
 
 const RAW_KV_REQUEST_BATCH_SIZE: u64 = super::RAW_BATCH_PUT_SIZE;
 const RAW_KV_REQUEST_KEY_BATCH_LIMIT: isize = 512;

@@ -254,3 +254,63 @@ fn s3_storage_round_trip() {
     assert!(!store.file_exists(&ctx, "dir/a.csv").unwrap());
     assert!(store.open(&ctx, "missing", None).is_err());
 }
+
+/// Go `config.LoadDefaultConfig`'s `BaseEndpoint`: without an `endpoint`
+/// option, an S3 storage with credentials sends to the shared profile's
+/// `endpoint_url` (after `AWS_ENDPOINT_URL`), signed with its keys.
+#[test]
+fn s3_storage_follows_profile_endpoint_url() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let log = std::sync::Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let log = std::sync::Arc::clone(&log);
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let (mut len, mut auth) = (0usize, String::new());
+                    loop {
+                        let mut header = String::new();
+                        reader.read_line(&mut header).unwrap();
+                        if header.trim().is_empty() {
+                            break;
+                        }
+                        let (k, v) = header.split_once(':').unwrap();
+                        if k.eq_ignore_ascii_case("content-length") {
+                            len = v.trim().parse().unwrap();
+                        } else if k.eq_ignore_ascii_case("authorization") {
+                            auth = v.trim().to_owned();
+                        }
+                    }
+                    let mut body = vec![0; len];
+                    reader.read_exact(&mut body).unwrap();
+                    log.lock().unwrap().push((line.trim().to_owned(), auth));
+                    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nETag: \"e\"\r\n\r\n").unwrap();
+                }
+            });
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config");
+    std::fs::write(&config, format!("[default]\nendpoint_url = http://{addr}\n")).unwrap();
+    std::env::remove_var("AWS_ENDPOINT_URL");
+    std::env::set_var("AWS_CONFIG_FILE", &config);
+    let ctx = Context::background();
+    let store =
+        crate::new_from_url(&ctx, "s3://bkt/p?access-key=ak&secret-access-key=sk&region=us-east-1&force-path-style=true")
+            .unwrap();
+    store.write_file(&ctx, "x", b"1").unwrap();
+    std::env::remove_var("AWS_CONFIG_FILE");
+    let seen = seen.lock().unwrap();
+    let (line, auth) = seen.iter().find(|(line, _)| line.starts_with("PUT ")).expect("a PUT reached the profile's endpoint_url");
+    assert_eq!(line, "PUT /bkt/p/x HTTP/1.1");
+    assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=ak/"), "{auth}");
+}

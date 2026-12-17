@@ -811,13 +811,23 @@ impl<'sql> Parser<'sql> {
             return self.parse_datetime_precision_func();
         }
         let origin_position = self.peek().offset;
+        // Go master's grammar gives the keyword `NEXTVAL`/`LASTVAL`/`SETVAL`
+        // a `TableName` argument (`TableNameExpr`); a quoted
+        // `` `lastval` `` is an identifier and an ordinary call, as is an
+        // empty `lastval()` (Go's generic call, refused by its arity, 1582).
+        let sequence_call = self.peek().kind == TokenKind::Keyword
+            && matches!(upper.as_bytes(), b"LASTVAL" | b"NEXTVAL" | b"SETVAL");
         let name = self.bump().text;
         self.expect_op("(")?;
         let mut args = Vec::new();
-        if !self.is_op(")") {
+        if sequence_call && !self.is_op(")") {
+            args.push(Expr::TableName(self.parse_table_name()?));
+        } else if !self.is_op(")") {
             args.push(self.parse_expr(prec::NONE)?);
+        }
+        if !args.is_empty() {
             // A sequence call rejects a second argument at the comma.
-            if matches!(upper.as_bytes(), b"LASTVAL" | b"NEXTVAL") && self.is_op(",") {
+            if sequence_call && matches!(upper.as_bytes(), b"LASTVAL" | b"NEXTVAL") && self.is_op(",") {
                 return Err(self.err_here("sequence function takes one sequence name"));
             }
             let requires_interval = matches!(upper.as_bytes(), b"DATE_ADD" | b"DATE_SUB");

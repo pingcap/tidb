@@ -764,6 +764,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 }
                 None => snapshot_schema_and_names(&left_plan),
             };
+            // Go: "The left side is also the source of the right side's
+            // correlated columns for masking, like the outer plan of a
+            // subquery."
+            self.push_masking_outer_plan(&left_plan)?;
             self.outer_schemas.push(outer_schema);
             self.outer_names.push(outer_names);
             self.lateral_outer_count += 1;
@@ -777,6 +781,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // Go's single `defer`: popped on the error path too.
             self.outer_schemas.pop();
             self.outer_names.pop();
+            self.masking_outer_plans.pop();
             self.lateral_outer_count -= 1;
         }
         let mut right_plan = right_built?;
@@ -1829,10 +1834,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             projected.index = i as i64;
             proj_schema.push(Column::new(
                 column.unique_id,
-                (column
-                    .ret_type
-                    .clone()
-                    .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(FieldType::new(FieldTypeCode::Unspecified)))).into_inner(),
+                column.ret_type.as_deref().map_or_else(|| FieldType::new(FieldTypeCode::Unspecified), tidb_datatype::FieldType::clone),
             ));
             proj_exprs.push(Expression::Column(column.clone()));
         }

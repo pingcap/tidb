@@ -224,6 +224,8 @@ impl StatementRecordSet {
         } else {
             self.query.record_set.next(req)
         };
+        // Go `recordSet.Next`: `StmtCtx.RedactExecError(err)`.
+        let result = result.map_err(|error| crate::adapter::redact_exec_error(&self.query.context, error));
         session.drain_eval_warnings(&self.query.context);
         match &result {
             // Go chunkRowRecordSet does not update LastFoundRows while replaying retained rows.

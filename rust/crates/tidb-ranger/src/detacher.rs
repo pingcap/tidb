@@ -678,13 +678,15 @@ pub fn extract_eq_and_in_condition_in<'a, C: std::borrow::Borrow<Expression>>(
     // Go keeps the original expression pointer until intersection synthesizes
     // an EQ/IN. Boxing the rare Owned variant keeps `Option<BoxedExprRef>` at
     // 16 bytes instead of `size_of::<Expression>()` per column slot.
-    let mut accesses: Vec<Option<BoxedExprRef<'a>>> = Vec::with_capacity(cols.len());
+    // Per-call scratch, inline for the few columns and conditions an index
+    // detach sees.
+    let mut accesses: smallvec::SmallVec<[Option<BoxedExprRef<'a>>; 4]> = smallvec::SmallVec::new();
     accesses.resize_with(cols.len(), || None);
-    let mut points: Vec<Vec<Point>> = vec![Vec::new(); cols.len()];
-    let mut merged: Vec<bool> = vec![false; cols.len()];
+    let mut points: smallvec::SmallVec<[Vec<Point>; 4]> = smallvec::SmallVec::from_elem(Vec::new(), cols.len());
+    let mut merged: smallvec::SmallVec<[bool; 4]> = smallvec::SmallVec::from_elem(false, cols.len());
     let mut new_conditions = Vec::with_capacity(conditions.len());
     let mut column_values: Vec<Option<ValueInfo>> = vec![None; cols.len()];
-    let mut offsets = vec![-1_i64; conditions.len()];
+    let mut offsets: smallvec::SmallVec<[i64; 4]> = smallvec::SmallVec::from_elem(-1_i64, conditions.len());
     for (i, cond) in conditions.iter().enumerate() {
         let offset = get_potential_eq_or_in_col_offset_in(
             cond.borrow(),
@@ -1093,17 +1095,19 @@ impl RangeDetacher<'_> {
         // tail ranges to. Copying after the merge appended `col3 != v` to a
         // fused `col2 in (72, 73)` as `[72 -inf, 73 v), (72 v, 73 +inf]`,
         // two overlapping ranges that read a row twice.
+        // Only the DNF branch reads the copy; it is made there unless the
+        // merge below changes `ranges` first.
         let point_ranges = if super::ranger::has_prefix(self.lengths) {
             if self.merge_consecutive {
                 let point_ranges = super::ranger::union_ranges(ranges.clone(), false)?;
                 ranges = super::ranger::union_ranges(ranges, true)?;
-                point_ranges
+                Some(point_ranges)
             } else {
                 ranges = super::ranger::union_ranges(ranges, false)?;
-                ranges.clone()
+                None
             }
         } else {
-            ranges.clone()
+            None
         };
         res.column_values = extraction.column_values;
         if eq_or_in_count == self.cols.len() || new_conditions.is_empty() {
@@ -1115,6 +1119,7 @@ impl RangeDetacher<'_> {
             return Ok(res);
         }
         if consider_dnf {
+            let point_ranges = point_ranges.unwrap_or_else(|| ranges.clone());
             return self.detach_cnf_consider_dnf(
                 conditions,
                 res,
@@ -2183,9 +2188,9 @@ mod tests {
             get_cnf_item_range_result(
                 DetachRangeResult {
                     ranges: vec![Range {
-                        low_val: vec![Datum::Bytes(low.to_vec())].into(),
-                        high_val: vec![Datum::Bytes(high.to_vec())].into(),
-                        collators: vec![Collation::Binary],
+                        low_val: crate::types::RangeBound::one(Datum::Bytes(low.to_vec())),
+                        high_val: crate::types::RangeBound::one(Datum::Bytes(high.to_vec())),
+                        collators: crate::types::Collators::from_iter([Collation::Binary]),
                         ..Range::default()
                     }],
                     ..DetachRangeResult::default()

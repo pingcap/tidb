@@ -126,17 +126,10 @@ impl HttpClient {
                 if !req.body.is_empty() {
                     builder = builder.body(req.body.clone());
                 }
-                let resp = builder
-                    .send()
-                    .await
-                    .map_err(|error| Error::StringError(error.to_string()))?;
+                let resp = builder.send().await.map_err(transport_error)?;
                 let status = resp.status();
                 let headers = resp.headers().clone();
-                let body = resp
-                    .bytes()
-                    .await
-                    .map_err(|error| Error::StringError(error.to_string()))?
-                    .to_vec();
+                let body = resp.bytes().await.map_err(transport_error)?.to_vec();
                 Ok(HttpResponse {
                     status_code: status.as_u16(),
                     status: status.to_string(),
@@ -634,29 +627,15 @@ fn build_default_http_client(tls_conf: Option<&SecurityManager>) -> Result<reqwe
         let ca = std::fs::read(ca_path)?;
         let certificates = reqwest::Certificate::from_pem_bundle(&ca)
             .map_err(|error| Error::StringError(format!("failed to append ca certs: {error}")))?;
-        builder = builder.tls_built_in_root_certs(false);
-        for certificate in certificates {
-            builder = builder.add_root_certificate(certificate);
-        }
+        builder = builder.tls_certs_only(certificates);
         if let (Some(cert_path), Some(key_path)) = (cert_path, key_path) {
             let certificate = std::fs::read(cert_path)?;
             let key = std::fs::read(key_path)?;
-            let certificate = openssl::x509::X509::from_pem(&certificate).map_err(|error| {
-                Error::StringError(format!("could not load client certificate: {error}"))
-            })?;
-            let key = openssl::pkey::PKey::private_key_from_pem(&key).map_err(|error| {
-                Error::StringError(format!("could not load client private key: {error}"))
-            })?;
-            let identity = openssl::pkcs12::Pkcs12::builder()
-                .name("")
-                .pkey(&key)
-                .cert(&certificate)
-                .build2("")
-                .and_then(|identity| identity.to_der())
-                .map_err(|error| {
-                    Error::StringError(format!("could not build client identity: {error}"))
-                })?;
-            let identity = reqwest::Identity::from_pkcs12_der(&identity, "").map_err(|error| {
+            // rustls reads the PEM certificate chain and key directly.
+            let mut pem = certificate;
+            pem.push(b'\n');
+            pem.extend_from_slice(&key);
+            let identity = reqwest::Identity::from_pem(&pem).map_err(|error| {
                 Error::StringError(format!("could not load client key pair: {error}"))
             })?;
             builder = builder.identity(identity);
@@ -835,6 +814,20 @@ impl Client {
             .await
             .map(|_| ())
     }
+}
+
+
+/// Go `*url.Error`: the request error with its causes (`dial tcp ...:
+/// connect: connection refused`), which reqwest's own message leaves out.
+fn transport_error(error: reqwest::Error) -> Error {
+    let mut message = error.to_string();
+    let mut source = std::error::Error::source(&error);
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    Error::StringError(message)
 }
 
 #[cfg(test)]

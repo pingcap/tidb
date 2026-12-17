@@ -159,7 +159,9 @@ impl<'a> From<&'a TableHandle> for PreparedHandleRef<'a> {
 #[derive(Clone, Debug)]
 pub struct PreparedPointGetRowDecoder {
     columns: Vec<PreparedPointGetColumn>,
-    stored_column_types: BTreeMap<i64, FieldType>,
+    /// The stored columns' types by id, read only by a Row V1 value: built
+    /// by the first such row (Row V2 values decode from [`Self::v2_columns`]).
+    stored_column_types: std::sync::OnceLock<BTreeMap<i64, FieldType>>,
     common_handle_parts: Vec<usize>,
     single_handle_projection: Option<SingleHandleProjection>,
     /// Whether the projection contains a column supplied by the clustered
@@ -235,29 +237,25 @@ impl PreparedPointGetRowDecoder {
             .iter()
             .filter_map(|part| columns.get(common_handle_offsets[*part]).map(|column| column.read().id))
             .collect();
-        let mut projected = output_offsets
-            .iter()
-            .map(|offset| {
-                let column = columns.get(*offset).cloned().ok_or_else(|| {
-                    KvTableError::Decode(
-                        "prepared point-get projection is outside the table schema".to_owned(),
-                    )
-                })?;
-                if column.generated.is_some() {
-                    return Err(KvTableError::Decode(
-                        "prepared point-get projection contains a generated column".to_owned(),
-                    ));
-                }
-                Ok(PreparedPointGetColumn {
-                    column,
-                    from_handle: pk_handle_offset == Some(*offset),
-                    common_handle_part: common_handle_offsets
-                        .iter()
-                        .position(|handle_offset| *handle_offset == *offset),
-                    take_stored: false,
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut projected = Vec::with_capacity(output_offsets.len());
+        for offset in output_offsets {
+            let column = columns.get(*offset).cloned().ok_or_else(|| {
+                KvTableError::Decode("prepared point-get projection is outside the table schema".to_owned())
+            })?;
+            if column.generated.is_some() {
+                return Err(KvTableError::Decode(
+                    "prepared point-get projection contains a generated column".to_owned(),
+                ));
+            }
+            projected.push(PreparedPointGetColumn {
+                column,
+                from_handle: pk_handle_offset == Some(*offset),
+                common_handle_part: common_handle_offsets
+                    .iter()
+                    .position(|handle_offset| *handle_offset == *offset),
+                take_stored: false,
+            });
+        }
         let mut seen = BTreeSet::new();
         for output in projected.iter_mut().rev() {
             if output.common_handle_part.is_some_and(|part| {
@@ -269,11 +267,6 @@ impl PreparedPointGetRowDecoder {
                 output.take_stored = seen.insert(output.column.read().id);
             }
         }
-        let stored_column_types = projected
-            .iter()
-            .filter(|column| !column.from_handle)
-            .map(|column| (column.column.read().id, column.column.read().field_type.clone()))
-            .collect();
         let v2_columns: Vec<_> = projected
             .iter()
             .map(|output| tidb_rowcodec::ColumnInfo {
@@ -340,7 +333,7 @@ impl PreparedPointGetRowDecoder {
         };
         Ok(Self {
             columns: projected,
-            stored_column_types,
+            stored_column_types: std::sync::OnceLock::new(),
             common_handle_parts,
             single_handle_projection,
             needs_handle,
@@ -526,14 +519,19 @@ impl PreparedPointGetRowDecoder {
             .map(|row| row.values)
             .map_err(|error| KvTableError::Decode(format!("{error:?}")));
         }
+        let stored_column_types = self.stored_column_types.get_or_init(|| {
+            self.columns
+                .iter()
+                .filter(|column| !column.from_handle)
+                .map(|column| (column.column.read().id, column.column.read().field_type.clone()))
+                .collect()
+        });
         let mut decoded = match value {
-            Cow::Borrowed(bytes) => {
-                decode_table_row_to_map(bytes, &self.stored_column_types, Some(context.zone()))
-            }
+            Cow::Borrowed(bytes) => decode_table_row_to_map(bytes, stored_column_types, Some(context.zone())),
             Cow::Owned(bytes) => {
                 tidb_tablecodec::decode_owned_table_row_to_map(
                     bytes,
-                    &self.stored_column_types,
+                    stored_column_types,
                     Some(context.zone()),
                 )
             }

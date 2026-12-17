@@ -103,19 +103,13 @@ impl FromScope {
 
     /// Every column an unqualified `*` expands to, in display order (Go's
     /// `unfoldWildStar` over the join's own output names).
-    pub fn star_columns(&self) -> Vec<(usize, String, FieldType)> {
-        let offsets: Vec<usize> = if self.star.is_empty() {
-            (0..self.width()).collect()
-        } else {
-            self.star.clone()
-        };
-        offsets
+    pub fn star_columns(&self) -> impl Iterator<Item = (usize, &String, &FieldType)> + '_ {
+        let ordered = self.star.is_empty().then(|| 0..self.width());
+        ordered
             .into_iter()
-            .filter_map(|offset| {
-                self.column_at(offset)
-                    .map(|(name, ft)| (offset, name.clone(), ft.clone()))
-            })
-            .collect()
+            .flatten()
+            .chain(self.star.iter().copied())
+            .filter_map(|offset| self.column_at(offset).map(|(name, field_type)| (offset, name, field_type)))
     }
 }
 
@@ -123,7 +117,7 @@ impl FromScope {
 pub fn single_table_scope(
     visible: &str,
     database: Option<String>,
-    columns: Vec<(String, FieldType)>,
+    columns: std::sync::Arc<[(String, FieldType)]>,
 ) -> FromScope {
     FromScope {
         tables: vec![FromTable {
@@ -373,6 +367,6 @@ pub struct FromTable {
     /// it. `None` for a source that cannot be schema-qualified: an aliased
     /// table (MySQL's alias replaces the whole path) or a synthetic scope.
     pub database: Option<String>,
-    pub columns: Vec<(String, FieldType)>,
+    pub columns: std::sync::Arc<[(String, FieldType)]>,
     pub offset: usize,
 }

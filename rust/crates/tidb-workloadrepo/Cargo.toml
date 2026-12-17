@@ -30,7 +30,7 @@ tidb-stmtsummary = { path = "../tidb-stmtsummary" }
 
 [dev-dependencies]
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
-tidb-jemalloc = { path = "../tidb-jemalloc" }
+tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-planner-init = { path = "../tidb-planner-init" }
 tidb-config = { path = "../tidb-config" }
 chrono-tz.workspace = true

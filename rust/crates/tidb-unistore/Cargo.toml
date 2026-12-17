@@ -38,7 +38,7 @@ async-trait.workspace = true
 
 [dev-dependencies]
 tidb-gocontext = { path = "../tidb-gocontext" }
-tidb-jemalloc = { path = "../tidb-jemalloc" }
+tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-copr = { path = "../tidb-copr", features = ["test-util"] }
 tidb-store-driver-txn = { path = "../tidb-store-driver-txn", features = ["test-util"] }
 tidb-terror = { path = "../tidb-terror" }

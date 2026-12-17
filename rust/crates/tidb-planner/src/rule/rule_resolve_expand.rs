@@ -41,7 +41,7 @@ impl OwnedRewrite for GenExpand {
         Descend::Children((0..node.children().len()).map(|_| ()).collect())
     }
 
-    fn ascend(&mut self, mut node: LogicalPlan, _child_ups: Vec<()>) -> (LogicalPlan, ()) {
+    fn ascend(&mut self, mut node: LogicalPlan, _child_ups: tidb_planner_core_operator_logicalop::fold::Ups<()>) -> (LogicalPlan, ()) {
         // Go: `if expand, ok := p.(*logicalop.LogicalExpand); ok {
         // expand.GenLevelProjections() }`, AFTER the children are done.
         if matches!(node, LogicalPlan::Expand(_)) {

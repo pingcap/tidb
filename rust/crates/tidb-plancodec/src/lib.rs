@@ -73,7 +73,7 @@ impl fmt::Display for PlanCodecError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Base64(base64::DecodeError::InvalidByte(offset, _))
-            | Self::Base64(base64::DecodeError::InvalidLastSymbol(offset, _)) => {
+            | Self::Base64(base64::DecodeError::InvalidLastSymbol { offset, .. }) => {
                 write!(f, "illegal base64 data at input byte {offset}")
             }
             Self::Base64(base64::DecodeError::InvalidLength(length)) => {
