@@ -921,6 +921,10 @@ struct Shared {
     /// When `busy_permille` was last measured ([`clock_ms`]); an older
     /// measurement means the worker has been idle since.
     measured_at: std::sync::atomic::AtomicU64,
+    /// Goroutines the worker picked, and how many others were runnable
+    /// behind each ([`LocalSched::note_pick`], for [`saturated`]).
+    picks: AtomicU64,
+    picks_waiting: AtomicU64,
     /// Go `p.schedtick`: bumped as a goroutine poll starts (odd) and ends
     /// (even).
     schedtick: AtomicU64,
@@ -1220,6 +1224,7 @@ fn run_worker(shared: Arc<Shared>) {
             picks: Cell::new(0),
             polling: Cell::new(false),
             goroutines_first: Cell::new(0),
+            backlog: Cell::new((0, 0)),
             idle_since: Cell::new(0),
             inject_spare: RefCell::new(VecDeque::new()),
             shared,
@@ -1588,6 +1593,9 @@ struct LocalSched {
     /// readied the worker's transport ([`Self::transport_readied`]): they
     /// run before it.
     goroutines_first: Cell<usize>,
+    /// Picks, and the goroutines left runnable behind them, not yet
+    /// published ([`Self::note_pick`]).
+    backlog: Cell<(u32, u32)>,
     /// When the worker last ran out of goroutines ([`nanotime`]), while it
     /// spins for more; zero once it runs one again.
     idle_since: Cell<u64>,
@@ -1651,12 +1659,30 @@ impl LocalSched {
         if !self.polling.get() {
             return;
         }
-        // SAFETY: owner-only; leaf reads.
-        let runnable = self.queues().iter().map(VecDeque::len).sum::<usize>()
-            + usize::from(unsafe { (*self.runnext.get()).is_some() });
+        let runnable = self.runnable();
         if runnable >= BATCHING_BACKLOG {
             self.goroutines_first.set(self.goroutines_first.get().max(runnable));
         }
+    }
+
+    /// The goroutines runnable on this worker.
+    fn runnable(&self) -> usize {
+        // SAFETY: owner-only; leaf reads.
+        self.queues().iter().map(VecDeque::len).sum::<usize>() + usize::from(unsafe { (*self.runnext.get()).is_some() })
+    }
+
+    /// Counts a pick and the goroutines left runnable behind it, published
+    /// every [`BACKLOG_PICKS`] picks: what [`saturated`] is measured from.
+    fn note_pick(&self) {
+        let (picks, waiting) = self.backlog.get();
+        let (picks, waiting) = (picks + 1, waiting.saturating_add(u32::try_from(self.runnable()).unwrap_or(u32::MAX)));
+        if picks < BACKLOG_PICKS {
+            self.backlog.set((picks, waiting));
+            return;
+        }
+        self.backlog.set((0, 0));
+        self.shared.picks.fetch_add(u64::from(picks), Ordering::Relaxed);
+        self.shared.picks_waiting.fetch_add(u64::from(waiting), Ordering::Relaxed);
     }
 
     /// Go `runqget`: `runnext` unless a higher class waits, else the highest
@@ -1959,6 +1985,7 @@ fn schedule(sched: &LocalSched, current: &Cell<*const Running>) {
             sched.idle_since.set(0);
             io_turn = g.is_some();
             if let Some(g) = g {
+                sched.note_pick();
                 run_g(sched, g, current);
             } else if let Some(task) = runnable {
                 reconcile_entered(&[]);
@@ -2299,6 +2326,8 @@ fn workers() -> &'static Workers {
                     busy_permille: AtomicU32::new(0),
                     spun_ns: AtomicU64::new(0),
                     measured_at: AtomicU64::new(0),
+                    picks: AtomicU64::new(0),
+                    picks_waiting: AtomicU64::new(0),
                     schedtick: AtomicU64::new(0),
                     preempt: AtomicBool::new(false),
                     running_at: AtomicPtr::new(std::ptr::null_mut()),
@@ -2456,6 +2485,29 @@ const BLOCKED_ABORT: std::time::Duration = std::time::Duration::from_secs(20);
 ///   goroutines on the worker were woken means a goroutine blocked its
 ///   worker in the OS (a thread-blocking wait the port must not use, see
 ///   scripts/go-blocking-audit.py): reported with where it was started.
+/// Whether goroutines wait for workers ([`saturated`]).
+static SATURATED: AtomicBool = AtomicBool::new(false);
+/// The workers count as saturated from this many goroutines left waiting
+/// behind the one a worker picks, on average (in thousandths)...
+const SATURATED_FROM: u64 = 1500;
+/// ...until the average falls to this.
+const SATURATED_UNTIL: u64 = 750;
+/// A worker publishes its backlog every this many picks
+/// ([`LocalSched::note_pick`]).
+const BACKLOG_PICKS: u32 = 64;
+
+/// Whether goroutines are waiting for workers: over the last ~100 ms a
+/// worker that picked a goroutine left more than one other runnable behind
+/// it, on average. The workers then never go idle, so a hand-off between
+/// two of them costs no thread wake, and work that saves CPU at that price
+/// pays (one batch queue per store for all workers: 256 sysbench threads
+/// 89k -> 101k QPS). A worker's CPU share does not tell this: at 64 threads
+/// the workers are 90% busy and still idle between requests, where the same
+/// hand-offs cost 9%.
+pub fn saturated() -> bool {
+    SATURATED.load(Ordering::Relaxed)
+}
+
 fn sysmon(workers: &[Arc<Shared>]) {
     struct Seen {
         tick: u64,
@@ -2470,9 +2522,12 @@ fn sysmon(workers: &[Arc<Shared>]) {
         .map(|_| Seen { tick: 0, cpu: None, spun: 0, at: std::time::Instant::now(), blocked: std::time::Duration::ZERO, reported: false })
         .collect();
     let mut ticks = 0u64;
+    let mut backlog = 0u64;
+    let (mut seen_picks, mut seen_waiting) = (0u64, 0u64);
     loop {
         std::thread::sleep(SYSMON_PERIOD);
         ticks += 1;
+        let (mut picks, mut waiting) = (0u64, 0u64);
         if ticks % 1000 == 0 {
             crate::block_profile::dump();
             crate::sched_latency::dump();
@@ -2493,6 +2548,8 @@ fn sysmon(workers: &[Arc<Shared>]) {
                 shared.busy_permille.store(u32::try_from(permille).unwrap_or(1000), Ordering::Relaxed);
                 shared.measured_at.store(clock_ms(), Ordering::Relaxed);
             }
+            picks += shared.picks.load(Ordering::Relaxed);
+            waiting += shared.picks_waiting.load(Ordering::Relaxed);
             let same_poll = tick % 2 == 1 && tick == seen.tick;
             if same_poll {
                 shared.preempt.store(true, Ordering::Relaxed);
@@ -2533,6 +2590,18 @@ fn sysmon(workers: &[Arc<Shared>]) {
             seen.cpu = cpu;
             seen.spun = spun;
             seen.at = now;
+        }
+        // Smoothed over ~8 periods, with hysteresis: what a request path
+        // picks from it should not flap. Idle workers pick nothing, which
+        // counts as nobody waiting.
+        let (new_picks, new_waiting) = (picks.saturating_sub(seen_picks), waiting.saturating_sub(seen_waiting));
+        (seen_picks, seen_waiting) = (picks, waiting);
+        let sample = if new_picks == 0 { 0 } else { new_waiting * 1000 / new_picks };
+        backlog = (backlog * 7 + sample) / 8;
+        if backlog >= SATURATED_FROM {
+            SATURATED.store(true, Ordering::Relaxed);
+        } else if backlog <= SATURATED_UNTIL {
+            SATURATED.store(false, Ordering::Relaxed);
         }
     }
 }

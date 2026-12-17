@@ -194,6 +194,9 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
             // Batch requests from the same SQL worker together. The pool
             // is local to the caller, while all sockets share one poller.
             tikv_client::connection_thread::set_pool_per_thread(1);
+            // While the workers are saturated their requests share one
+            // batch queue per store, as Go's goroutines always do.
+            tikv_client::connection_thread::set_saturation_signal(tidb_goruntime::proc::saturated);
             // Keep session callbacks on goroutine stacks. Only Send transport
             // futures are eligible for stealing after their first poll.
             tikv_client::go::set_spawner(tikv_client::go::Spawner {

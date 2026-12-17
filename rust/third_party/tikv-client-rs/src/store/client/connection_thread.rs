@@ -67,19 +67,43 @@ pub fn set_pool_per_thread(connections: usize) {
     let _ = POOL_PER_THREAD.set(connections.max(1));
 }
 
-/// The pool the calling thread uses: its own with [`set_pool_per_thread`],
-/// else threads take the homes in turn, so the callers split evenly.
+/// The embedder's load signal ([`set_saturation_signal`]).
+static SATURATED: OnceLock<fn() -> bool> = OnceLock::new();
+
+/// With [`set_pool_per_thread`]: while `saturated()` holds, every thread
+/// sends through the store's one shared pool (all of the store's
+/// connections behind one batch queue, client-go's `batchConn`), so
+/// requests of different threads share a message; otherwise each thread
+/// uses its own pool, where its reply wakes it directly. The first
+/// installation wins.
+pub fn set_saturation_signal(saturated: fn() -> bool) {
+    let _ = SATURATED.set(saturated);
+}
+
+/// The home of a store's shared pool ([`set_saturation_signal`]).
+const SHARED_HOME: usize = usize::MAX;
+
+/// The pool the calling thread uses: its own with [`set_pool_per_thread`]
+/// (the shared one while the embedder reports saturation), else threads
+/// take the homes in turn, so the callers split evenly.
 fn home_of_current_thread() -> usize {
     use std::sync::atomic::AtomicUsize;
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     thread_local! {
         static HOME: usize = NEXT.fetch_add(1, Ordering::Relaxed);
     }
-    HOME.with(|home| if POOL_PER_THREAD.get().is_some() { *home } else { *home % homes() })
+    HOME.with(|home| match POOL_PER_THREAD.get() {
+        Some(_) if SATURATED.get().is_some_and(|saturated| saturated()) => SHARED_HOME,
+        Some(_) => *home,
+        None => *home % homes(),
+    })
 }
 
-/// The connections a pool dials of `count` per store.
-fn pool_connections(count: usize) -> usize {
+/// The connections the pool of `home` dials of `count` per store.
+fn pool_connections(count: usize, home: usize) -> usize {
+    if home == SHARED_HOME {
+        return count.max(1);
+    }
     POOL_PER_THREAD.get().copied().unwrap_or_else(|| (count / homes()).max(1))
 }
 
@@ -197,7 +221,7 @@ async fn dial(
     home: usize,
     timeout: Duration,
 ) -> Result<Arc<KvRpcClient>> {
-    let connections = pool_connections(connector.grpc_connection_count);
+    let connections = pool_connections(connector.grpc_connection_count, home);
     let mut client = crate::go::transport::timeout(
         timeout,
         connector.connect_channels_with_count(&identity.address, connections),
@@ -278,6 +302,31 @@ mod tests {
         let result = f(&runtime);
         LOCAL.with(|local| *local.borrow_mut() = None);
         result
+    }
+
+    /// With a pool per thread, a saturated embedder's threads all send
+    /// through the store's shared pool, which dials all of the store's
+    /// connections; otherwise each thread keeps its own pool of one.
+    #[test]
+    fn a_saturated_embedder_sends_through_the_shared_pool() {
+        use std::sync::atomic::AtomicBool;
+        static SATURATED_NOW: AtomicBool = AtomicBool::new(false);
+        set_pool_per_thread(1);
+        set_saturation_signal(|| SATURATED_NOW.load(Ordering::Relaxed));
+        let homes = || {
+            let here = home_of_current_thread();
+            let there = thread::scope(|scope| scope.spawn(home_of_current_thread).join().unwrap());
+            (here, there)
+        };
+        let (here, there) = homes();
+        assert_ne!(here, there);
+        assert!(here != SHARED_HOME && there != SHARED_HOME);
+        assert_eq!(pool_connections(4, here), 1);
+        SATURATED_NOW.store(true, Ordering::Relaxed);
+        assert_eq!(homes(), (SHARED_HOME, SHARED_HOME));
+        assert_eq!(pool_connections(4, SHARED_HOME), 4);
+        SATURATED_NOW.store(false, Ordering::Relaxed);
+        assert_eq!(homes().0, here);
     }
 
     /// The hook names the reactor of the calling thread only.

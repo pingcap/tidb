@@ -775,6 +775,44 @@ mod tests {
         assert_eq!(order_of_goroutines_and_their_transport(2), ["goroutine", "transport", "goroutine"]);
     }
 
+    /// `saturated` follows the run queues: true while goroutines wait behind
+    /// the one their worker runs, false again once the workers idle.
+    #[test]
+    fn the_runtime_is_saturated_while_goroutines_wait_for_a_worker() {
+        use std::sync::atomic::AtomicBool;
+        let until = |want: bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while crate::proc::saturated() != want && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            crate::proc::saturated()
+        };
+        assert!(!until(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (done, finished) = mpsc::channel();
+        let running = Arc::clone(&stop);
+        spawn_io(async move {
+            let owner = super::super::WORKER.with(|w| Arc::clone(&w.get().unwrap().shared));
+            // Six goroutines taking turns on one worker: five wait at each pick.
+            for _ in 0..6 {
+                let (running, done) = (Arc::clone(&running), done.clone());
+                spawn_on(Arc::clone(&owner), 1 << 20, move || {
+                    while !running.load(Ordering::Relaxed) {
+                        crate::proc::yield_now();
+                    }
+                    done.send(()).unwrap();
+                })
+                .unwrap();
+            }
+        });
+        assert!(until(true), "goroutines waited for their worker");
+        stop.store(true, Ordering::Relaxed);
+        for _ in 0..6 {
+            finished.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
+        assert!(!until(false), "the workers are idle again");
+    }
+
     #[test]
     fn a_transport_timer_survives_a_busy_worker() {
         if gomaxprocs() < 2 {
