@@ -347,6 +347,10 @@ impl Data {
             .entry(name)
             .or_insert((db, tables));
     }
+    /// Whether `add_special_db` has already registered `name` (lowercased).
+    pub(crate) fn has_special_db(&self, name: &str) -> bool {
+        self.indexes.read().unwrap().specials.contains_key(name)
+    }
     /// Go `Data.addTableItem` for ordinary names during a V2 full load.
     pub fn add_table_item(&self, item: TableItem) {
         let mut idx = self.indexes.write().unwrap();

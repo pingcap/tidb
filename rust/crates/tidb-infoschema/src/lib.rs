@@ -547,6 +547,10 @@ impl SessionExtendedInfoSchema {
             }
         }
         for database in self.schema.databases.values().filter(|db| infoschema_v2::is_special_db(&db.name().go_to_lower())) {
+            let db_lower = database.name().go_to_lower();
+            if origin.is_some() && data.has_special_db(&db_lower) {
+                continue;
+            }
             let mut tables = HashMap::new();
             for (name, entry) in &database.tables {
                 if let TableEntry::Kv(table) = entry.as_ref() {

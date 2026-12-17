@@ -942,6 +942,62 @@ fn v2_diff_images_keep_each_table_change_version() {
     assert!(historical.table_item_by_name("testDB", "renamed").is_some());
 }
 
+/// Go `Builder.ApplyDiff` never re-runs `initVirtualTables`: diff reloads must
+/// not insert fresh copies of `information_schema`/`performance_schema`/
+/// `metrics_schema` virtual tables into `Data.by_name`/`Data.by_id` on every
+/// schema version (which otherwise leaks ~1,800 BTree entries per DDL).
+#[test]
+fn v2_diff_does_not_reinsert_special_db_tables_per_version() {
+    let data = Arc::new(Data::new());
+    let store = Arc::new(Store::default());
+    let tbl = table(10, "t1");
+    store.tables.lock().unwrap().insert((1, 10), tbl.clone());
+    let mut current = build_catalog(data.clone(), store.clone(), 2, vec![tbl.info.clone()], vec![]);
+
+    let special_table_id = current
+        .v2()
+        .unwrap()
+        .table_by_name("information_schema", "tables", None)
+        .expect("information_schema.tables present after full load")
+        .info
+        .read()
+        .id;
+    let (before_by_name, before_by_id) = {
+        let idx = data.indexes.read().unwrap();
+        assert!(
+            idx.specials.contains_key("information_schema"),
+            "special DB must be registered on full load"
+        );
+        (idx.by_name.0.len(), idx.by_id.0.len())
+    };
+
+    for ver in 3..=7 {
+        let mut staged = current
+            .metadata_copy_for_diff(Some((&Default::default(), &Default::default())))
+            .unwrap();
+        staged.set_schema_meta_version(ver);
+        staged.init_with_db_infos_v2(data.clone(), store.clone(), 1024);
+        current = staged;
+    }
+
+    let (after_by_name, after_by_id) = {
+        let idx = data.indexes.read().unwrap();
+        (idx.by_name.0.len(), idx.by_id.0.len())
+    };
+    assert_eq!(
+        after_by_name, before_by_name,
+        "diff reloads must not add duplicate special DB entries to by_name"
+    );
+    assert_eq!(
+        after_by_id, before_by_id,
+        "diff reloads must not add duplicate special DB entries to by_id"
+    );
+
+    let reader = current.v2().unwrap();
+    assert!(reader.table_by_name("information_schema", "tables", None).is_ok());
+    assert!(reader.table_by_id(special_table_id, None).is_some());
+}
+
 /// Go `internal.Sizeof`: unused slice capacity and shared pointee identity
 /// affect entry charges; serialized field names do not describe allocations.
 #[test]
