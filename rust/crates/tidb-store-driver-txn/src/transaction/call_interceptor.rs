@@ -186,8 +186,13 @@ impl RpcInterceptor for CallInterceptor {
             let result = match call {
                 None => next().await,
                 Some(call) => {
-                    if call.err().is_some() {
-                        return Err(tikv_client::Error::ContextCanceled);
+                    if let Some(err) = call.err() {
+                        return Err(match err {
+                            tidb_gocontext::CtxError::DeadlineExceeded => deadline_exceeded(),
+                            tidb_gocontext::CtxError::Canceled => {
+                                tikv_client::Error::ContextCanceled
+                            }
+                        });
                     }
                     let remaining = tidb_kv::rpc::time_until_deadline(&call);
                     if remaining.is_zero() {
@@ -294,5 +299,48 @@ mod tests {
         assert!(!interceptor.is_passthrough());
         let _ = slot.capture_scan_pages(false);
         assert!(interceptor.is_passthrough());
+    }
+
+    #[test]
+    fn call_interceptor_distinguishes_deadline_exceeded_from_cancel() {
+        let slot = CallSlot::default();
+        let interceptor = slot.interceptor();
+        let req = kvrpcpb::GetRequest::default();
+        let next: RpcNext<'_> = Arc::new(|| {
+            Box::pin(async {
+                Err(tikv_client::Error::StringError(
+                    "next should not run when context is already done".to_owned(),
+                ))
+            })
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("build tokio runtime");
+
+        // An expired timeout context must report "context deadline exceeded",
+        // not "context canceled".
+        let (expired_ctx, _cancel_expired) = tidb_gocontext::Context::with_timeout(
+            &tidb_gocontext::Context::background(),
+            Duration::from_millis(1),
+        );
+        std::thread::sleep(Duration::from_millis(10));
+        assert_eq!(expired_ctx.err(), Some(tidb_gocontext::CtxError::DeadlineExceeded));
+        slot.set(&expired_ctx);
+        let err = rt
+            .block_on(interceptor.wrap("tikv:20160", &req, next.clone()))
+            .expect_err("expired timeout must fail");
+        assert_eq!(err.to_string(), "context deadline exceeded");
+
+        // An explicitly canceled context must still report Error::ContextCanceled.
+        let (canceled_ctx, cancel) =
+            tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
+        cancel.cancel();
+        slot.set(&canceled_ctx);
+        let err = rt
+            .block_on(interceptor.wrap("tikv:20160", &req, next))
+            .expect_err("canceled context must fail");
+        assert!(matches!(err, tikv_client::Error::ContextCanceled), "{err:?}");
     }
 }

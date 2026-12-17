@@ -922,7 +922,7 @@ fn new_cluster_domain(
     let node_auto_ids: Arc<dyn tidb_table::table_from_meta::TableAutoIds> = Arc::new(
         tidb_domain_core::cluster_auto_id_seam::ClusterTableAutoIds::new(
             authority.transaction_opener(),
-            CONTROL_PLANE_TIMEOUT,
+            TRANSACTION_RPC_TIMEOUT,
         )
         .with_service(auto_id_service.clone()),
     );
@@ -1137,11 +1137,16 @@ fn new_cluster_domain(
         }
     };
     let schema_version_syncer = Some(schema_sync_ack.syncer());
+    // DDL job submission (`lock_keys` on `mNextGlobalID`, `INSERT INTO
+    // mysql.tidb_ddl_job`), state transitions, and index backfill run real
+    // TiKV transactions that Go executes under `context.Background()` with
+    // client-go backoff (20s-40s). Using the 5s `CONTROL_PLANE_TIMEOUT` here
+    // aborts user DDLs during brief TiKV restarts or lock contention.
     let cluster_ddl = Arc::new(
         RealClusterDdl::new_with_min_job_id_refresher(
             authority.transaction_opener(),
             Arc::clone(&catalog),
-            CONTROL_PLANE_TIMEOUT,
+            TRANSACTION_RPC_TIMEOUT,
             etcd.clone(),
             Arc::clone(&server_info),
             schema_version_syncer,
@@ -1248,7 +1253,7 @@ fn new_cluster_domain(
         Arc::new(RealClusterSysvarWriter::new(
             Arc::new(authority.transaction_opener()),
             users.global_vars(),
-            CONTROL_PLANE_TIMEOUT,
+            TRANSACTION_RPC_TIMEOUT,
             etcd.clone(),
             sysvar_publication_fence.clone(),
             Arc::clone(&ddl_session_pool) as _,
