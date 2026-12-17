@@ -2097,3 +2097,45 @@ fn multi_table_delete_and_update_on_partitioned_tables_skip_extra_phys_tbl_id() 
         session.run("admin check table mp2").unwrap();
     }
 }
+
+/// Go `updateRecord` (`pkg/executor/write.go:126-152`) compares every column
+/// under binary collation and treats any common-handle column change as a
+/// handle change even when collation-encoded handle bytes match (e.g. `'ABC'`
+/// -> `'abc'` under `_ci` collations), because secondary index values embed
+/// restored common-handle data. Skipping untouched secondary indexes leaves
+/// stale restored handle bytes and causes `ADMIN CHECK TABLE` to fail with
+/// `Error 8223: data inconsistency`.
+#[test]
+fn clustered_common_handle_case_only_update_rewrites_secondary_index_restored_handle() {
+    let mut session = Session::new();
+    session
+        .run("set @@session.tidb_enable_clustered_index = 1")
+        .unwrap();
+    session
+        .run(
+            "create table t_ci_pk ( \
+               c_int int, \
+               c_u int, \
+               c_str varchar(40) collate utf8_unicode_ci, \
+               primary key (c_str), \
+               key idx_int (c_int), \
+               unique key idx_u (c_u) \
+             )",
+        )
+        .unwrap();
+    session
+        .run("insert into t_ci_pk values (1, 100, 'ABC'), (2, 200, 'XYZ')")
+        .unwrap();
+    session
+        .run("update t_ci_pk set c_str = 'abc' where c_int = 1")
+        .unwrap();
+    session.run("admin check table t_ci_pk").unwrap();
+    assert_eq!(
+        column(&mut session, "select c_int, c_str from t_ci_pk use index (idx_int) order by c_int"),
+        ["1|abc", "2|XYZ"]
+    );
+    assert_eq!(
+        column(&mut session, "select c_u, c_str from t_ci_pk use index (idx_u) order by c_u"),
+        ["100|abc", "200|XYZ"]
+    );
+}

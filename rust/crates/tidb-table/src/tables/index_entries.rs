@@ -1309,6 +1309,15 @@ impl TableCommon {
             pessimistic,
             check_in_prewrite,
         )?;
+        // Under case-insensitive or PAD SPACE collations a common-handle column
+        // can change its raw bytes (`'ABC'` -> `'abc'`) while keeping the exact
+        // same collation-encoded `TableHandle`. Secondary index values embed
+        // the restored common-handle columns, so we cannot skip untouched
+        // indexes when any common-handle column changed.
+        let common_handle_unchanged = self
+            .common_handle_offsets
+            .iter()
+            .all(|offset| old_row.get(*offset) == new_row.get(*offset));
         for index in indexes.iter() {
             // A clustered PRIMARY's key IS the record handle; updating the row
             // already rewrote it.
@@ -1338,15 +1347,16 @@ impl TableCommon {
                 }
                 (true, true) => {}
             }
-            // If none of the indexed columns changed, the entry key and its
-            // payload (which only carries indexed/restored values plus the
-            // unchanged handle) cannot change either.  Avoid encoding both
+            // If none of the indexed columns (nor any common-handle column
+            // embedded in the index payload's restored handle) changed, the
+            // entry key and payload cannot change either. Avoid encoding both
             // keys and values in this common non-index UPDATE path; Go's
             // `SkipWriteUntouchedIndices` makes the same early decision.
-            if index
-                .column_offsets
-                .iter()
-                .all(|offset| old_row.get(*offset) == new_row.get(*offset))
+            if common_handle_unchanged
+                && index
+                    .column_offsets
+                    .iter()
+                    .all(|offset| old_row.get(*offset) == new_row.get(*offset))
             {
                 // Inside a transaction Go writes the untouched entry
                 // (`rebuildUpdateRecordIndices` without
