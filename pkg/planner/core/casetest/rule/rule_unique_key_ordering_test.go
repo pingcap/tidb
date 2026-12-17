@@ -238,6 +238,16 @@ func TestOrderByTrimmedAfterUniqueKey(t *testing.T) {
 		tk.MustQuery("select ts, c1 from t_ts order by ts, c1 limit 1").Check(testkit.Rows("2026-11-01 01:30:00 10"))
 		tk.MustExec("set @@time_zone = default")
 
+		// ORDER BY k + 1 is planned as a sort on k, but FLOAT/DOUBLE addition rounds: 1e-20 + 1 = 2e-20 + 1,
+		// so a unique float key doesn't break ties and c1 still orders those rows.
+		tk.MustExec("drop table if exists t_dbl, t_flt")
+		tk.MustExec("create table t_dbl (k double not null, c1 int not null, primary key (k) clustered)")
+		tk.MustExec("create table t_flt (k float not null, c1 int not null, unique key (k))")
+		for _, tbl := range []string{"t_dbl", "t_flt"} {
+			tk.MustExec("insert into " + tbl + " values (1e-20, 30), (2e-20, 20), (3, 10)")
+			tk.MustQuery("select c1 from " + tbl + " where k < 5 order by k + 1, c1").Check(testkit.Rows("20", "30", "10"))
+		}
+
 		// Fix-control 72585 turns the trim off (plans built after it is set), and EXPLAIN FORMAT = 'vars' lists it
 		// only for a statement where the trim applies.
 		trimSQL := "select * from t_int order by c0, c1 limit 1"

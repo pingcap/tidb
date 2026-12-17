@@ -2721,9 +2721,11 @@ func findBestTask4LogicalDataSource(super base.LogicalPlan, prop *property.Physi
 		prop.SkipScanInfo == nil && prop.VectorProp.VSInfo == nil {
 		// An index orders a TIMESTAMP by UTC and a virtual column by its write-time value, while a Sort compares the
 		// session-time-zone value and the read-time value, so a kept item of either type blocks the trim.
+		// A FLOAT/DOUBLE item may stand for ORDER BY k + const, where rounding makes distinct keys tie.
 		n := uniqueKeyPrefixLen(prop.SortItems, uniqueKeysForOrder(ds))
 		if n < len(prop.SortItems) && !slices.ContainsFunc(prop.SortItems[:n], func(item property.SortItem) bool {
-			return item.Col.RetType.GetType() == mysql.TypeTimestamp || item.Col.VirtualExpr != nil
+			tp := item.Col.RetType.GetType()
+			return tp == mysql.TypeTimestamp || tp == mysql.TypeFloat || tp == mysql.TypeDouble || item.Col.VirtualExpr != nil
 		}) && orderByTrimEnabled(ds.SCtx()) {
 			trimmed := prop.CloneEssentialFields() // a struct copy would keep prop's cached hash code
 			trimmed.SortItems = prop.SortItems[:n:n]
