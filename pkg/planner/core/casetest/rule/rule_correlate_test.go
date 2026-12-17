@@ -174,16 +174,34 @@ func TestCorrelateNotInEligibility(t *testing.T) {
 		require.False(t, tk.Session().GetSessionVars().StmtCtx.AlternativeLogicalPlanPreferCorrelate, sql)
 	}
 
+	// Only NOT IN requests the correlate round. Probing the sampled IN for
+	// key 1 would exhaust the sampler before it can match key 2.
+	tk.MustExec("set tidb_enable_parallel_apply = off")
+	tk.MustExec("set tidb_opt_insubq_to_join_and_agg = off")
+	const sampledIn = `select a from t
+		where a in (select a from s tablesample regions())
+		and a not in (select a from t where a > 2)
+		and a <= 3`
+	tk.MustExec("set tidb_opt_enable_alternative_logical_plans = off")
+	tk.MustQuery(sampledIn).Check(testkit.Rows("2"))
+	tk.MustExec("set tidb_opt_enable_alternative_logical_plans = on")
+	tk.MustHavePlan(sampledIn, "TableSample")
+	tk.MustQuery(sampledIn).Check(testkit.Rows("2"))
+	require.True(t, tk.Session().GetSessionVars().StmtCtx.AlternativeLogicalPlanPreferCorrelate)
+	tk.MustExec("set tidb_opt_insubq_to_join_and_agg = default")
+
 	// Favor Apply for the second NOT IN. Probing the sample for key 1 would
 	// exhaust it before key 2 is checked, incorrectly returning both keys.
-	tk.MustExec("set tidb_enable_parallel_apply = off")
 	tk.MustExec("set tidb_opt_hash_join_cost_factor = 1000")
 	tk.MustExec("set tidb_opt_merge_join_cost_factor = 1000")
 	tk.MustExec("set tidb_opt_index_join_cost_factor = 1000")
 	const query = `select a from t
 		where a not in (select a from s tablesample regions())
 		and a not in (select a from t where a = 3)`
-	tk.MustHavePlan(query, "TableSample")
+	// A sample in the outer child must not block the other NOT IN.
+	plan := tk.MustQuery("explain format='brief' " + query).String()
+	require.Contains(t, plan, "TableSample")
+	require.Regexp(t, `Apply .*anti semi join`, plan)
 	tk.MustQuery(query).Check(testkit.Rows("1"))
 	require.True(t, tk.Session().GetSessionVars().StmtCtx.AlternativeLogicalPlanPreferCorrelate)
 }
