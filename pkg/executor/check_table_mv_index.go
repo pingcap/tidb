@@ -87,18 +87,8 @@ type mvCheckTarget struct {
 // mvIndexEntryHash computes a non-linear 128-bit digest of (idxKey, handle[, phyID])
 // so that XOR aggregation cannot suffer algebraic cancellation (e.g. swapped index entries
 // between two rows that CRC64 would cancel out due to GF(2) linearity).
-func mvIndexEntryHash(key, handleEncoded []byte, phyID int64, isGlobal bool) (lo, hi uint64) {
-	need := 4 + len(key) + 4 + len(handleEncoded)
-	if isGlobal {
-		need += 8
-	}
-	var stackBuf [256]byte
-	var buf []byte
-	if need <= len(stackBuf) {
-		buf = stackBuf[:0]
-	} else {
-		buf = make([]byte, 0, need)
-	}
+func mvIndexEntryHash(buf, key, handleEncoded []byte, phyID int64, isGlobal bool) (lo, hi uint64, outBuf []byte) {
+	buf = buf[:0]
 	buf = binary.BigEndian.AppendUint32(buf, uint32(len(key)))
 	buf = append(buf, key...)
 	buf = binary.BigEndian.AppendUint32(buf, uint32(len(handleEncoded)))
@@ -106,26 +96,17 @@ func mvIndexEntryHash(key, handleEncoded []byte, phyID int64, isGlobal bool) (lo
 	if isGlobal {
 		buf = binary.BigEndian.AppendUint64(buf, uint64(phyID))
 	}
-	return murmur3.Sum128(buf)
+	lo, hi = murmur3.Sum128(buf)
+	return lo, hi, buf
 }
 
-func mvIndexHandleHash(handleEncoded []byte, phyID int64, isGlobal bool) uint64 {
-	need := len(handleEncoded)
-	if isGlobal {
-		need += 8
-	}
-	var stackBuf [128]byte
-	var buf []byte
-	if need <= len(stackBuf) {
-		buf = stackBuf[:0]
-	} else {
-		buf = make([]byte, 0, need)
-	}
+func mvIndexHandleHash(buf, handleEncoded []byte, phyID int64, isGlobal bool) (uint64, []byte) {
+	buf = buf[:0]
 	buf = append(buf, handleEncoded...)
 	if isGlobal {
 		buf = binary.BigEndian.AppendUint64(buf, uint64(phyID))
 	}
-	return murmur3.Sum64(buf)
+	return murmur3.Sum64(buf), buf
 }
 
 func findTableIndexByID(t table.Table, idxID int64) table.Index {
@@ -241,6 +222,7 @@ type mvScanResult struct {
 	collectEntries bool
 	buckets        []mvCheckBucket
 	entries        map[string]*mvHandleEntries
+	hashBuf        []byte
 }
 
 func newMVBucketResult(bucketCount int) *mvScanResult {
@@ -279,7 +261,8 @@ func (r *mvScanResult) add(bucket uint64, handle kv.Handle, key []byte, vals []t
 		recordMVEntry(r.entries, handle, key, vals)
 		return
 	}
-	lo, hi := mvIndexEntryHash(key, handle.Encoded(), phyID, global)
+	var lo, hi uint64
+	lo, hi, r.hashBuf = mvIndexEntryHash(r.hashBuf, key, handle.Encoded(), phyID, global)
 	r.buckets[bucket].add(lo, hi)
 }
 
@@ -888,6 +871,7 @@ type mvChunkWorker struct {
 	handleCols plannerutil.HandleCols
 	idxVals    []types.Datum
 	keyBuf     []byte
+	hashBuf    []byte
 }
 
 func (w *mvChunkWorker) bucket(row chunk.Row, handle kv.Handle, phyID int64) (uint64, bool) {
@@ -898,7 +882,7 @@ func (w *mvChunkWorker) bucket(row chunk.Row, handle kv.Handle, phyID int64) (ui
 	if w.pass.hashPushed {
 		hash = row.GetUint64(row.Len() - 1)
 	} else {
-		hash = mvIndexHandleHash(handle.Encoded(), phyID, w.global)
+		hash, w.hashBuf = mvIndexHandleHash(w.hashBuf, handle.Encoded(), phyID, w.global)
 		if hash%w.pass.mod != w.pass.offset {
 			return 0, false
 		}

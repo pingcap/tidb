@@ -88,6 +88,20 @@ func (*oversizedChunkSelectResult) IntoIter([][]*types.FieldType) (distsql.Selec
 }
 
 func TestMVScanParallelChunkMemory(t *testing.T) {
+	t.Run("hash_zero_alloc", func(t *testing.T) {
+		// Exceed the former fixed buffers even on builds that kept them on the stack.
+		key, handle := make([]byte, 256), make([]byte, 129)
+		_, _, entryBuf := mvIndexEntryHash(nil, key, handle, 42, true)
+		require.Zero(t, testing.AllocsPerRun(100, func() {
+			_, _, entryBuf = mvIndexEntryHash(entryBuf, key, handle, 42, true)
+		}))
+
+		_, handleBuf := mvIndexHandleHash(nil, handle, 42, true)
+		require.Zero(t, testing.AllocsPerRun(100, func() {
+			_, handleBuf = mvIndexHandleHash(handleBuf, handle, 42, true)
+		}))
+	})
+
 	t.Run("concurrency", func(t *testing.T) {
 		se := mock.NewContext()
 		se.GetSessionVars().ExecutorConcurrency = 5
