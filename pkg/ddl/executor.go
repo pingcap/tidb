@@ -4091,7 +4091,7 @@ func (e *executor) RenameColumn(ctx sessionctx.Context, ident ast.Ident, spec *a
 		return err
 	}
 
-	if oldColName.L == newColName.L {
+	if oldColName.O == newColName.O {
 		return nil
 	}
 	if newColName.L == model.ExtraHandleName.L {
@@ -4099,9 +4099,11 @@ func (e *executor) RenameColumn(ctx sessionctx.Context, ident ast.Ident, spec *a
 	}
 
 	allCols := tbl.Cols()
-	colWithNewNameAlreadyExist := table.FindCol(allCols, newColName.L) != nil
-	if colWithNewNameAlreadyExist {
-		return infoschema.ErrColumnExists.GenWithStackByArgs(newColName)
+	if oldColName.L != newColName.L {
+		colWithNewNameAlreadyExist := table.FindCol(allCols, newColName.L) != nil
+		if colWithNewNameAlreadyExist {
+			return infoschema.ErrColumnExists.GenWithStackByArgs(newColName)
+		}
 	}
 
 	// Check generated expression.

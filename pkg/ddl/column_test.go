@@ -943,3 +943,20 @@ func TestModifyColumnWithIndex(t *testing.T) {
 	tk.MustExec("alter table t modify column a varchar(2), modify column b int")
 	require.Equal(t, 18, cnt)
 }
+
+func TestRenameColumnCaseOnly(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+
+	tk.MustExec("create table t1 (id int primary key, field int not null)")
+
+	tk.MustExec("alter table t1 rename column field to FiElD")
+
+	tk.MustQuery("show columns from t1").Check(testkit.Rows(
+		"id int(11) NO PRI <nil> ",
+		"FiElD int(11) NO  <nil> ",
+	))
+
+	tk.MustExec("alter table t1 rename column FiElD to FiElD")
+}
