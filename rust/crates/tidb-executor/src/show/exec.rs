@@ -495,8 +495,24 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                         name if name.is_empty() => table_name.clone(),
                         name => name,
                     };
+                    // Go `ConstructResultOfShowCreateTable`: the policies
+                    // of a non-temporary table.
+                    let masking_policies = if table.temp_table_type() == tidb_model::TempTableType::NONE {
+                        catalog
+                            .all_masking_policies(&tidb_gocontext::Context::background())
+                            .map_err(DriverError::Mysql)?
+                    } else {
+                        Vec::new()
+                    };
                     Ok((
-                        crate::show::create::construct_result_of_show_create_table(&database, &stored, table, &ctx, true)?,
+                        crate::show::create::construct_result_of_show_create_table(
+                            &database,
+                            &stored,
+                            table,
+                            &ctx,
+                            true,
+                            &masking_policies,
+                        )?,
                         stored,
                         None,
                     ))
@@ -766,6 +782,10 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             // Comment empty, as Go writes them; Expression is NULL when no
             // expression key part exists; Global is the stored
             // `IndexInfo.Global` flag.
+            T::MaskingPolicies => self.show_masking_policies_rows(
+                &contents.db_name,
+                contents.table_name.as_deref().unwrap_or_default(),
+            )?,
             T::Index => {
                 let database = contents.db_name.clone();
                 let table_name = contents.table_name.clone().unwrap_or_default();
@@ -1724,6 +1744,62 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             }
             tp => unreachable!("placement_rows called for {tp:?}"),
         }
+    }
+
+    /// Go `ShowExec.fetchShowMaskingPolicies`: the table's policies by
+    /// column, then by name, to a user with any of INSERT, SELECT, UPDATE
+    /// or REFERENCES on it.
+    fn show_masking_policies_rows(&mut self, database: &str, table_name: &str) -> Result<Vec<Vec<Datum>>, DriverError> {
+        let (table_id, stored_name) = {
+            let catalog = self.lock_catalog()?;
+            match catalog.table_in(database, table_name) {
+                Some(crate::TableEntry::Kv(table)) => (table.table_id(), table.name().to_owned()),
+                _ => {
+                    return Err(DriverError::from(
+                        tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
+                            .gen_with_stack_by_args(&[database.into(), table_name.into()]),
+                    ))
+                }
+            }
+        };
+        if let Some((_, user, host)) = self.privilege_context() {
+            let privileges = tidb_mysql::InsertPriv.0
+                | tidb_mysql::SelectPriv.0
+                | tidb_mysql::UpdatePriv.0
+                | tidb_mysql::ReferencesPriv.0;
+            if !self.has_any_scoped_privilege(database, table_name, privileges) {
+                return Err(DriverError::from(tidb_plannererrors::ERR_TABLEACCESS_DENIED.gen_with_stack_by_args(&[
+                    "SELECT".into(),
+                    user.to_owned().into(),
+                    host.to_owned().into(),
+                    stored_name.into(),
+                ])));
+            }
+        }
+        let mut policies = self
+            .lock_catalog()?
+            .all_masking_policies(&tidb_gocontext::Context::background())
+            .map_err(DriverError::Mysql)?;
+        policies.retain(|policy| policy.table_id == table_id);
+        policies.sort_by(|a, b| {
+            a.column_name
+                .lowercase()
+                .cmp(b.column_name.lowercase())
+                .then_with(|| a.name.lowercase().cmp(b.name.lowercase()))
+        });
+        Ok(policies
+            .into_iter()
+            .map(|policy| {
+                vec![
+                    Datum::new_string_datum(policy.name.original()),
+                    Datum::new_string_datum(policy.column_name.original()),
+                    Datum::new_string_datum(policy.expression),
+                    Datum::new_string_datum(policy.status.to_string()),
+                    Datum::new_string_datum(policy.masking_type.as_str()),
+                    Datum::new_string_datum(tidb_meta_masking::restrict_ops_to_string(policy.restrict_ops)),
+                ]
+            })
+            .collect())
     }
 
     /// The `(schema, table)` a placement SHOW names, the schema defaulting

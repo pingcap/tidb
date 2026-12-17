@@ -730,10 +730,17 @@ pub fn build_show_schema(s: &ShowStmt, is_view: bool, is_sequence: bool) -> (Sch
             ("Balance_policy", Varchar),
         ]),
         // Go's switch has no case for these; its `names` stay empty.
+        T::MaskingPolicies => untyped(&[
+            "Policy_name",
+            "Column_name",
+            "Expression",
+            "Status",
+            "Function_type",
+            "Restrict_on",
+        ]),
         T::None
         | T::CreateImport
         | T::CreateProcedure
-        | T::MaskingPolicies
         | T::Profile
         | T::TableNextRowId
         | T::ReplicaStatus

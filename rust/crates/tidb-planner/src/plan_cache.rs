@@ -1288,7 +1288,7 @@ pub fn plan_cache_snapshot_versions(
     catalog: &tidb_infoschema::SessionExtendedInfoSchema,
     keys: &[tidb_infoschema::CatalogTableKey],
 ) -> Option<Vec<(i64, u64)>> {
-    if keys.is_empty() {
+    if keys.is_empty() || !masking_policies_absent(catalog) {
         return None;
     }
     let mut versions = Vec::with_capacity(keys.len());
@@ -1306,6 +1306,15 @@ pub fn plan_cache_snapshot_versions(
     versions.sort_unstable();
     versions.dedup();
     Some(versions)
+}
+
+/// Go `planCacheSnapshotVersions`: "Policy DDL changes the global schema
+/// version without changing the table revision. Keep that version in the key
+/// when policies exist. Deriving a cache key must not load policy metadata,
+/// so cold policy state also falls back to the global version."
+fn masking_policies_absent(catalog: &tidb_infoschema::SessionExtendedInfoSchema) -> bool {
+    catalog.masking_policies_loaded()
+        && matches!(catalog.has_masking_policies(&tidb_gocontext::Context::background()), Ok(false))
 }
 
 /// Go `planCachePreprocess`'s temporary-table refusal: no table is temporary.
@@ -1625,7 +1634,7 @@ impl PlanCacheStmt {
         // Go `planCachePreprocess` (40c5806c3f6): a read-only statement at
         // repeatable read keys its entry by its tables' revisions.
         let snapshot_version: Option<&[(i64, u64)]> =
-            (environment.repeatable_read() && self.read_only && all_kv_tables)
+            (environment.repeatable_read() && self.read_only && all_kv_tables && masking_policies_absent(catalog))
                 .then_some(relate_version);
         // The execution checks the catalog it planned against; only the key
         // drops the schema version.

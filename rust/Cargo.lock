@@ -8760,6 +8760,7 @@ dependencies = [
  "tidb-memory",
  "tidb-memoryusagealarm",
  "tidb-meta",
+ "tidb-meta-masking",
  "tidb-metabuild",
  "tidb-metadef",
  "tidb-metrics",

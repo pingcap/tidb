@@ -1557,3 +1557,52 @@ fn non_transactional_dml_with_masked_shard_column() {
         check(&mut masked, &mut root, dml);
     }
 }
+
+/// Go master `tests/integrationtest/t/privilege/column_masking_policy.test`'s
+/// prepared-statement cases: a policy changed after PREPARE applies to the
+/// next EXECUTE.
+#[test]
+fn a_changed_masking_policy_applies_to_a_prepared_statement() {
+    let (stack, users) = cop_backed_stack();
+    let mut root = root_session(&stack, 2131);
+    run(&mut root, "create table t_prep(id int primary key, c varchar(20))");
+    run(&mut root, "insert into t_prep values (1, 'sierra'), (2, 'tango')");
+    run(&mut root, "create user cmp_prepare identified by 'pw'");
+    run(&mut root, "grant select on test.t_prep to cmp_prepare");
+    run(&mut root, "create masking policy p_prep on t_prep(c) as case when current_user() = 'root@%' then c else mask_full(c) end enable");
+    let mut user = login(&stack, &users, "cmp_prepare", 2132);
+    run(&mut user, "prepare st from 'select c from t_prep where c = ? order by id'");
+    run(&mut user, "set @pval = 'sierra'");
+    assert_eq!(text(&mut user, "execute st using @pval"), ["XXXXXX"]);
+    run(&mut root, "alter table t_prep modify masking policy p_prep set expression = c");
+    assert_eq!(text(&mut user, "execute st using @pval"), ["sierra"]);
+    run(&mut root, "alter table t_prep disable masking policy p_prep");
+    run(&mut root, "alter table t_prep modify masking policy p_prep set expression = mask_full(c)");
+    assert_eq!(text(&mut user, "execute st using @pval"), ["sierra"]);
+    run(&mut root, "alter table t_prep enable masking policy p_prep");
+    assert_eq!(text(&mut user, "execute st using @pval"), ["XXXXXX"]);
+    run(&mut root, "alter table t_prep drop masking policy p_prep");
+    assert_eq!(text(&mut user, "execute st using @pval"), ["sierra"]);
+    run(&mut root, "create masking policy p_prep on t_prep(c) as mask_partial(c, 1, 1, '*') enable");
+    assert_eq!(text(&mut user, "execute st using @pval"), ["s****a"]);
+}
+
+/// Go master `pkg/executor`'s `TestShowMaskingPolicies`.
+#[test]
+fn show_masking_policies() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = root_session(&stack, 2131);
+    run(&mut tk, "create table t (id int, c char(120))");
+    run(&mut tk, "create masking policy p on t(c) as c");
+    // Go: "Initial state: expression is bare column reference, so CUSTOM
+    // type, no restrict".
+    assert_eq!(text(&mut tk, "show masking policies for t"), ["p c `c` ENABLED CUSTOM NONE"]);
+    assert_eq!(
+        text(&mut tk, "show masking policies for t where column_name = 'c'"),
+        ["p c `c` ENABLED CUSTOM NONE"]
+    );
+    assert!(text(&mut tk, "show masking policies for t where column_name = 'missing'").is_empty());
+    let create = text(&mut tk, "show create table t");
+    assert_eq!(create.len(), 1);
+    assert!(create[0].contains("/* MASKING POLICY `p` ENABLED */"), "{create:?}");
+}

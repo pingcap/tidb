@@ -308,7 +308,17 @@ impl<'sql> Parser<'sql> {
             && ((self.is_kw(kw::LOAD) && self.is_kw_at(1, kw::FROM))
                 || (self.is_kw(kw::SELECT) && self.is_kw_at(1, kw::INTO))
                 || self.is_kw("INVOKE"));
-        let (name, dynamic) = if known_multiword_dynamic {
+        // Go master `RoleOrPrivElem`: `"CREATE" | "ALTER" | "DROP"
+        // "MASKING" "POLICY"`, a dynamic privilege of three words.
+        let masking_policy = (self.is_kw(kw::CREATE) || self.is_kw(kw::ALTER) || self.is_kw(kw::DROP))
+            && self.is_kw_at(1, "MASKING")
+            && self.is_kw_at(2, "POLICY");
+        let (name, dynamic) = if masking_policy {
+            let verb = tidb_mysql::to_uppercase(&self.bump().text);
+            self.advance();
+            self.advance();
+            (format!("{verb} MASKING POLICY"), true)
+        } else if known_multiword_dynamic {
             let mut words = Vec::new();
             while matches!(self.peek().kind, TokenKind::Ident | TokenKind::Keyword)
                 && !self.is_kw(kw::ON)

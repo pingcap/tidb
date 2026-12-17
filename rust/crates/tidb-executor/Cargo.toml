@@ -196,6 +196,7 @@ tidb-expr = { path = "../tidb-expr" }
 tidb-expropt = { path = "../tidb-expropt" }
 tidb-metadef = { path = "../tidb-metadef" }
 tidb-model = { path = "../tidb-model" }
+tidb-meta-masking = { path = "../tidb-meta-masking" }
 tidb-util-regionsplit = { path = "../tidb-util-regionsplit" }
 tidb-mysql = { path = "../tidb-mysql" }
 tidb-parser = { path = "../tidb-parser" }
