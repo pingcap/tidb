@@ -23,15 +23,6 @@ import (
 	"golang.org/x/text/encoding"
 )
 
-// Each of these runes is 3 bytes in utf8. But since some characters is translated in customGB18030Encoder,
-// when we meet these runes, we should use 4 bytes to represent them.
-var fourBytesRune = map[rune]struct{}{
-	'\ue78d': {}, '\ue78e': {}, '\ue78f': {}, '\ue790': {}, '\ue791': {}, '\ue792': {},
-	'\ue793': {}, '\ue794': {}, '\ue795': {}, '\ue796': {}, '\ue7c7': {}, '\ue81e': {},
-	'\ue826': {}, '\ue82b': {}, '\ue82c': {}, '\ue832': {}, '\ue843': {}, '\ue854': {},
-	'\ue864': {},
-}
-
 // gb18030BinCollator is collator for gb18030_bin.
 type gb18030BinCollator struct {
 	e *encoding.Encoder
@@ -87,15 +78,7 @@ func (g *gb18030BinCollator) KeyWithoutTrimRightSpace(str string) []byte {
 	buf := make([]byte, 0, len(str))
 	for len(str) > 0 {
 		l := min(len(str), runeLen(str[0]))
-		r, _ := utf8.DecodeRuneInString(str[:l])
-		var buf1 []byte
-		if _, ok := fourBytesRune[r]; ok {
-			buf1 = make([]byte, 4)
-		} else {
-			buf1 = make([]byte, l)
-		}
-		copy(buf1, str[:l])
-		gb18030, err := g.e.Bytes(buf1)
+		gb18030, err := g.e.Bytes(hack.Slice(str[:l]))
 		if err != nil {
 			buf = append(buf, byte('?'))
 		} else {
