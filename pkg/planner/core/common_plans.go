@@ -600,14 +600,13 @@ type AnalyzeInfo struct {
 	PartitionName string
 	TableID       statistics.AnalyzeTableID
 	StatsVersion  int
-	V2Options     *V2AnalyzeOptions
 }
 
 // V2AnalyzeOptions is used to hold analyze options information.
 type V2AnalyzeOptions struct {
 	PhyTableID  int64
 	RawOpts     map[ast.AnalyzeOptionType]uint64
-	FilledOpts  map[ast.AnalyzeOptionType]uint64
+	FilledOpts  statistics.AnalyzeOptions
 	ResetOpts   map[ast.AnalyzeOptionType]struct{}
 	ColChoice   ast.ColumnChoice
 	ColumnList  []*model.ColumnInfo
@@ -636,9 +635,10 @@ type AnalyzeIndexTask struct {
 type Analyze struct {
 	physicalop.SimpleSchemaProducer
 
-	ColTasks []AnalyzeColumnsTask
-	IdxTasks []AnalyzeIndexTask
-	Opts     map[ast.AnalyzeOptionType]uint64
+	ColTasks            []AnalyzeColumnsTask
+	IdxTasks            []AnalyzeIndexTask
+	Opts                statistics.AnalyzeOptions
+	SampledNDVThreshold int64
 	// OptionsMap is used to store the options for each partition.
 	OptionsMap map[int64]V2AnalyzeOptions
 }
