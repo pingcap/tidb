@@ -97,13 +97,41 @@ impl StmtNodeCount {
                         .inc();
                 }
             }
-            None => {
-                tidb_metrics::executor::STATEMENT_TOTAL
-                    .with_label_values(&["", &self.resource_group, self.type_label])
-                    .inc();
-            }
+            None => inc_statement_total_without_db(&self.resource_group, self.type_label),
         }
     }
+}
+
+/// `STATEMENT_TOTAL.with_label_values(&["", resource_group, type_label]).inc()`,
+/// the child remembered per thread: the child a label set resolves to never changes
+/// (nothing removes this vector's children), and a connection charges the
+/// same few (group, type) pairs statement after statement.
+fn inc_statement_total_without_db(resource_group: &str, type_label: &'static str) {
+    const CAPACITY: usize = 16;
+    thread_local! {
+        static CHILDREN: std::cell::RefCell<Vec<(Box<str>, &'static str, tidb_metrics::Counter)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let resolve = || tidb_metrics::executor::STATEMENT_TOTAL.with_label_values(&["", resource_group, type_label]);
+    CHILDREN
+        .try_with(|children| {
+            let Ok(mut children) = children.try_borrow_mut() else {
+                return resolve().inc();
+            };
+            if let Some((_, _, counter)) = children
+                .iter()
+                .find(|(group, label, _)| *label == type_label && &**group == resource_group)
+            {
+                return counter.inc();
+            }
+            let counter = resolve();
+            counter.inc();
+            if children.len() == CAPACITY {
+                children.clear();
+            }
+            children.push((resource_group.into(), type_label, counter));
+        })
+        .unwrap_or_else(|_| resolve().inc());
 }
 
 /// How the preprocessor left a statement's table names.
