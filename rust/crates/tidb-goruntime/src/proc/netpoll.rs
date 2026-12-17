@@ -12,9 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go runtime/netpoll.go. One edge-triggered selector, one blocking poll at
-//! a time, no dedicated I/O thread. A registration belongs to a socket, never
-//! to the worker that first used it.
+//! Go runtime/netpoll.go, one edge-triggered selector per worker and no
+//! dedicated I/O thread. A socket registers with the worker that first waits
+//! on it (a goroutine never leaves its worker), and an idle worker blocks in
+//! its own selector: the kernel wakes the thread that will run the waiter.
+//! With one shared selector the polling worker had to wake the owner, two
+//! thread wakes for every socket event where Go has one (its polling M runs
+//! the goroutine itself). A selector whose worker is held by a goroutine is
+//! polled by sysmon, as Go's sysmon polls the network after 10 ms.
 
 use std::collections::HashMap;
 use std::future::{poll_fn, Future};
@@ -53,15 +58,30 @@ pub(super) struct Netpoll {
     interrupt: mio::Waker,
     entries: Mutex<HashMap<Token, Arc<Entry>>>,
     next: AtomicUsize,
+    // Go's netpollWaiters. Count directions waiting for an edge, not open
+    // sockets. Only the first listener arms a direction. Dispatch disarms it
+    // before waking its listeners, even when the edge races registration.
+    waiting: AtomicUsize,
+    /// When the selector was last polled ([`super::nanotime`]).
+    polled_at: std::sync::atomic::AtomicU64,
 }
 
-pub(super) fn netpoll() -> &'static Netpoll {
-    static NET: OnceLock<Netpoll> = OnceLock::new();
-    NET.get_or_init(|| Netpoll::new().expect("initialize the shared netpoller"))
+/// Worker `owner`'s selector.
+fn netpoll(owner: usize) -> &'static Netpoll {
+    &super::workers().shared[owner].net
+}
+
+/// The worker a new registration belongs to: the one registering, or one
+/// in turn for a thread outside the scheduler.
+fn registering_worker() -> usize {
+    super::WORKER.with(|worker| worker.get().map(|local| local.shared.index)).unwrap_or_else(|| {
+        let pool = super::workers();
+        pool.next_io.fetch_add(1, Ordering::Relaxed) % pool.shared.len()
+    })
 }
 
 impl Netpoll {
-    fn new() -> io::Result<Self> {
+    pub(super) fn new() -> io::Result<Self> {
         let poll = mio::Poll::new()?;
         let registry = poll.registry().try_clone()?;
         let interrupt = mio::Waker::new(&registry, BREAK)?;
@@ -84,6 +104,8 @@ impl Netpoll {
             interrupt,
             entries: Mutex::default(),
             next: AtomicUsize::new(2),
+            waiting: AtomicUsize::new(0),
+            polled_at: std::sync::atomic::AtomicU64::new(0),
             driver: Mutex::new(Driver {
                 poll,
                 events: Events::with_capacity(256),
@@ -93,8 +115,21 @@ impl Netpoll {
         })
     }
 
-    pub(super) fn is_polling(&self) -> bool {
-        self.driver.is_locked()
+    /// Whether a direction of one of its sockets waits for an edge.
+    pub(super) fn waiting(&self) -> bool {
+        self.waiting.load(Ordering::SeqCst) != 0
+    }
+
+    /// Go sysmon's `netpoll(0)`: a zero-time poll on behalf of a worker
+    /// that has not polled for `overdue_ns` (a goroutine holds it). Skipped
+    /// while the worker itself is in the selector.
+    pub(super) fn poll_overdue(&self, now: u64, overdue_ns: u64) {
+        if !self.waiting() || now.saturating_sub(self.polled_at.load(Ordering::Relaxed)) < overdue_ns {
+            return;
+        }
+        if let Some(mut driver) = self.driver.try_lock() {
+            self.dispatch(&mut driver, Some(Duration::ZERO));
+        }
     }
 
     pub(super) fn interrupt(&self) {
@@ -108,24 +143,34 @@ impl Netpoll {
         }
     }
 
-    /// Try to become the one poller. Publish the wait and recheck pending
-    /// work *after* acquiring the driver so a wake cannot go to the wrong
+    /// The owning worker's poll. Publish the wait and recheck pending work
+    /// *after* acquiring the driver so a wake cannot go to the wrong
     /// parking primitive. A busy worker only ever takes a zero-time turn.
+    /// (The lock is contended only by sysmon's zero-time poll.)
     pub(super) fn poll(&self, wait: Option<Duration>, parking: &super::Parking) -> bool {
-        let Some(mut driver) = self.driver.try_lock() else {
-            return false;
-        };
+        let mut driver = self.driver.lock();
         let blocking = wait != Some(Duration::ZERO);
         if blocking {
             parking.state.store(super::POLLING, Ordering::SeqCst);
         }
         if !blocking || !parking.pending.load(Ordering::SeqCst) {
+            self.dispatch(&mut driver, wait);
+        }
+        if blocking {
+            parking.state.store(super::RUNNING_WORKER, Ordering::SeqCst);
+        }
+        true
+    }
+
+    /// One `poll` of the selector, signalling the directions it reports.
+    fn dispatch(&self, driver: &mut Driver, wait: Option<Duration>) {
+        {
             let Driver {
                 poll,
                 events,
                 #[cfg(target_os = "linux")]
                 timer,
-            } = &mut *driver;
+            } = driver;
             #[cfg(target_os = "linux")]
             if let Some(duration) = wait.filter(|d| {
                 !d.is_zero() && d.subsec_nanos() % 1_000_000 != 0 && *d < Duration::from_millis(10)
@@ -176,34 +221,28 @@ impl Netpoll {
                 Err(err) => panic!("netpoll: {err}"),
             }
         }
-        if blocking {
-            parking.state.store(super::RUNNING_WORKER, Ordering::SeqCst);
-        }
-        true
+        self.polled_at.store(super::nanotime(), Ordering::Relaxed);
     }
 }
 
-#[derive(Default)]
 struct Entry {
     read: Direction,
     write: Direction,
 }
 
-// Go's netpollWaiters. Count directions waiting for an edge, not open
-// sockets. Only the first listener arms a direction. Dispatch disarms it
-// before waking its listeners, even when the edge races registration.
-static WAITING: AtomicUsize = AtomicUsize::new(0);
-
-pub(super) fn waiting() -> bool {
-    WAITING.load(Ordering::SeqCst) != 0
+impl Entry {
+    fn new(owner: usize) -> Self {
+        Self { read: Direction::new(owner), write: Direction::new(owner) }
+    }
 }
 
 const EMPTY: u8 = 0;
 const ARMED: u8 = 1;
 const READY: u8 = 2;
 
-#[derive(Default)]
 struct Direction {
+    /// The worker whose selector reports this direction.
+    owner: usize,
     state: AtomicU8,
     closed: AtomicBool,
     changed: Event,
@@ -212,35 +251,39 @@ struct Direction {
 impl Drop for Direction {
     fn drop(&mut self) {
         if *self.state.get_mut() == ARMED {
-            WAITING.fetch_sub(1, Ordering::SeqCst);
+            netpoll(self.owner).waiting.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
 
 impl Direction {
+    fn new(owner: usize) -> Self {
+        Self { owner, state: AtomicU8::new(EMPTY), closed: AtomicBool::new(false), changed: Event::new() }
+    }
+
     fn arm(&self) {
         if self.state.load(Ordering::Acquire) != EMPTY {
             return;
         }
+        let waiting = &netpoll(self.owner).waiting;
         // Publish the count first so a simultaneous dispatch can consume it.
-        WAITING.fetch_add(1, Ordering::SeqCst);
+        waiting.fetch_add(1, Ordering::SeqCst);
         if self
             .state
             .compare_exchange(EMPTY, ARMED, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            WAITING.fetch_sub(1, Ordering::SeqCst);
+            waiting.fetch_sub(1, Ordering::SeqCst);
             return;
         }
-        super::SCHED.with(|sched| {
-            if let Some(sched) = sched.get() {
-                sched.armed_io.set(true);
-            } else if !netpoll().is_polling() {
-                // A dial from outside the scheduler has no local worker
-                // to enter the selector on its next turn.
-                super::workers().wake_idle();
-            }
-        });
+        // The owner enters its selector at its next idle turn. Armed from
+        // another thread (a transport task an idle worker took, a dial from
+        // outside the scheduler), it may be parked with no socket to wait
+        // for: wake it so that turn comes.
+        let owner = &super::workers().shared[self.owner];
+        if !super::WORKER.with(|worker| worker.get().is_some_and(|local| Arc::ptr_eq(&local.shared, owner))) {
+            owner.wake_worker();
+        }
     }
 
     fn signal(&self, closed: bool) {
@@ -248,7 +291,7 @@ impl Direction {
             self.closed.store(true, Ordering::Release);
         }
         if self.state.swap(READY, Ordering::AcqRel) == ARMED {
-            WAITING.fetch_sub(1, Ordering::SeqCst);
+            netpoll(self.owner).waiting.fetch_sub(1, Ordering::SeqCst);
             self.changed.notify(usize::MAX);
         }
     }
@@ -303,9 +346,10 @@ struct Registration {
 
 impl Registration {
     fn new(raw: RawFd) -> io::Result<Self> {
-        let net = netpoll();
+        let owner = registering_worker();
+        let net = netpoll(owner);
         let token = Token(net.next.fetch_add(1, Ordering::Relaxed));
-        let entry = Arc::new(Entry::default());
+        let entry = Arc::new(Entry::new(owner));
         net.entries.lock().insert(token, Arc::clone(&entry));
         let both = mio::Interest::READABLE | mio::Interest::WRITABLE;
         if let Err(error) = net.registry.register(&mut SourceFd(&raw), token, both) {
@@ -318,7 +362,7 @@ impl Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        let net = netpoll();
+        let net = netpoll(self.entry.read.owner);
         net.entries.lock().remove(&self.token);
         let _ = net.registry.deregister(&mut SourceFd(&self.raw));
     }
@@ -416,7 +460,7 @@ pub struct TcpStream {
 }
 
 impl TcpStream {
-    /// Start a nonblocking connection and wait for completion on the shared selector.
+    /// Start a nonblocking connection and wait for completion on this worker's selector.
     pub async fn connect(addr: SocketAddr) -> io::Result<Self> {
         // The first dial can come from outside the goroutine scheduler.
         super::workers();
@@ -570,15 +614,43 @@ mod tests {
         .unwrap();
     }
 
+    /// A goroutine's socket belongs to its own worker's selector, so the
+    /// kernel wakes the thread that runs the waiter (one wake for a socket
+    /// edge, where a shared selector's poller had to wake the owner too).
+    #[test]
+    fn a_goroutine_socket_registers_with_its_own_worker() {
+        let (mut writer, mut reader) = UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            writer.write_all(b"x").unwrap();
+            writer
+        });
+        let (worker, owner) = spawn(1 << 20, move || {
+            let fd = Fd::new(reader.as_raw_fd());
+            let mut buf = [0; 8];
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let n = fd.wait_read(Some(deadline), None, buf.len(), || reader.read(&mut buf)).unwrap();
+            assert_eq!(n, 1);
+            let worker = super::super::WORKER.with(|w| w.get().unwrap().shared.index);
+            (worker, fd.registration.get().unwrap().entry.read.owner)
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        assert_eq!(owner, worker);
+        drop(late.join().unwrap());
+    }
+
     #[test]
     fn a_dropped_registration_cannot_wake_a_reused_descriptor() {
         let (reader, _writer) = UnixStream::pair().unwrap();
         let old = Registration::new(reader.as_raw_fd()).unwrap();
-        let stale = old.token;
+        let (stale, owner) = (old.token, old.entry.read.owner);
         drop(old);
+        assert!(!netpoll(owner).entries.lock().contains_key(&stale));
         let new = Registration::new(reader.as_raw_fd()).unwrap();
-        let entries = netpoll().entries.lock();
-        assert!(!entries.contains_key(&stale));
+        let entries = netpoll(new.entry.read.owner).entries.lock();
         assert!(Arc::ptr_eq(entries.get(&new.token).unwrap(), &new.entry));
     }
 

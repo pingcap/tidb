@@ -758,7 +758,6 @@ pub enum Interest {
 
 mod netpoll;
 pub use netpoll::{Fd, TcpStream};
-use netpoll::netpoll;
 
 /// A started goroutine: [`JoinHandle::join`] waits for it (suspending a
 /// goroutine caller). Dropping it detaches the goroutine, as Go's `go` does.
@@ -889,6 +888,11 @@ where
 
 /// One worker's state that spawners on other threads reach.
 struct Shared {
+    /// The worker's position among [`Workers::shared`].
+    index: usize,
+    /// The worker's socket selector: it blocks here while idle with a
+    /// socket to wait for (see [`netpoll`]).
+    net: netpoll::Netpoll,
     /// Send futures prefer this worker, even when woken by another poller.
     io: IoQueue,
     timers: Arc<Timers>,
@@ -1186,10 +1190,11 @@ struct Parking {
 }
 
 impl Parking {
-    fn wake(&self) {
+    /// `net` is the worker's own selector, where it sleeps while `POLLING`.
+    fn wake(&self, net: &netpoll::Netpoll) {
         if !self.pending.swap(true, Ordering::SeqCst) {
             match self.state.load(Ordering::SeqCst) {
-                POLLING => netpoll().interrupt(),
+                POLLING => net.interrupt(),
                 PARKED => self.thread.unpark(),
                 _ => {}
             }
@@ -1214,7 +1219,6 @@ fn run_worker(shared: Arc<Shared>) {
             spare: Cell::new(None),
             picks: Cell::new(0),
             polling: Cell::new(false),
-            armed_io: Cell::new(false),
             idle_since: Cell::new(0),
             inject_spare: RefCell::new(VecDeque::new()),
             shared,
@@ -1559,7 +1563,7 @@ impl Shared {
     /// started yet drains its queue as it starts).
     fn wake_worker(&self) {
         if let Some(thread) = self.thread.get() {
-            thread.parking.wake();
+            thread.parking.wake(&self.net);
         }
     }
 }
@@ -1576,8 +1580,6 @@ struct LocalSched {
     picks: Cell<u32>,
     /// A goroutine is being polled.
     polling: Cell<bool>,
-    /// This worker just suspended a socket operation.
-    armed_io: Cell<bool>,
     /// When the worker last ran out of goroutines ([`nanotime`]), while it
     /// spins for more; zero once it runs one again.
     idle_since: Cell<u64>,
@@ -1878,32 +1880,16 @@ impl Workers {
             .filter(|other| !Arc::ptr_eq(other, owner) && other.io.stealable(now))
             .find_map(|other| other.io.take(Some(now)))
     }
-
-    fn wake_idle(&self) {
-        // The polling worker is still marked idle while dispatching
-        // readiness. Waking itself would write to its own eventfd.
-        let current = WORKER.with(|w| w.get().map(|local| Arc::as_ptr(&local.shared)));
-        for worker in &self.shared {
-            if worker.idle.load(Ordering::SeqCst)
-                && current != Some(Arc::as_ptr(worker))
-                && worker.idle.swap(false, Ordering::SeqCst)
-            {
-                worker.wake_worker();
-                break;
-            }
-        }
-    }
 }
 
-/// Go findRunnable. Publish idle before the final queue check. Exactly one
-/// idle worker can block in the selector, the others sleep on a thread
-/// permit until a remote wake, a timer or a handoff from the poller.
+/// Go findRunnable. Publish idle before the final queue check. An idle
+/// worker with a socket to wait for blocks in its own selector, another
+/// sleeps on a thread permit, until a socket edge, a remote wake or a timer.
 fn schedule(sched: &LocalSched, current: &Cell<*const Running>) {
     let workers = workers();
     let shared = &sched.shared;
     let parking = &shared.thread.get().unwrap().parking;
     let mut last_poll = nanotime();
-    let mut polled = false;
     let mut io_turn = true;
     loop {
         if parking.pending.load(Ordering::Relaxed) {
@@ -1912,10 +1898,10 @@ fn schedule(sched: &LocalSched, current: &Cell<*const Running>) {
         }
         sched.drain_inject();
         shared.timers.fire();
-        if netpoll::waiting() {
+        if shared.net.waiting() {
             let now = nanotime();
             if now.saturating_sub(last_poll) >= RUN_SLICE_NS {
-                polled |= netpoll().poll(Some(std::time::Duration::ZERO), parking);
+                shared.net.poll(Some(std::time::Duration::ZERO), parking);
                 last_poll = now;
             }
         }
@@ -1931,14 +1917,6 @@ fn schedule(sched: &LocalSched, current: &Cell<*const Running>) {
             runnable = shared.io.take(None).or_else(|| workers.steal_io(shared));
         }
         if g.is_some() || runnable.is_some() {
-            if sched.armed_io.replace(false) || polled {
-                polled = false;
-                // Do not leave all the other workers asleep outside the
-                // selector when the poller goes off to execute user code.
-                if netpoll::waiting() && !netpoll().is_polling() {
-                    workers.wake_idle();
-                }
-            }
             sched.idle_since.set(0);
             io_turn = g.is_some();
             if let Some(g) = g {
@@ -1955,7 +1933,9 @@ fn schedule(sched: &LocalSched, current: &Cell<*const Running>) {
         match sched.spin_for_work() {
             Spin::Found => continue,
             Spin::Yield => {
-                polled |= netpoll::waiting() && netpoll().poll(Some(std::time::Duration::ZERO), parking);
+                if shared.net.waiting() {
+                    shared.net.poll(Some(std::time::Duration::ZERO), parking);
+                }
                 last_poll = nanotime();
                 continue;
             }
@@ -1968,10 +1948,9 @@ fn schedule(sched: &LocalSched, current: &Cell<*const Running>) {
             && !workers.shared.iter().any(|victim| victim.starving(nanotime(), steal_after_ns()))
         {
             let wait = shared.timers.remaining();
-            // With no descriptor waiting, leave the next poll to the
-            // worker that actually suspends on I/O. In particular a
-            // lone SQL connection can poll and resume on the same CPU.
-            polled = netpoll::waiting() && netpoll().poll(wait, parking);
+            // With a socket to wait for, sleep in the selector: the kernel
+            // wakes this thread for its own sockets. Without one, park.
+            let polled = shared.net.waiting() && shared.net.poll(wait, parking);
             if !polled && !parking.pending.load(Ordering::SeqCst) {
                 match wait {
                     Some(wait) => std::thread::park_timeout(wait),
@@ -2269,6 +2248,8 @@ fn workers() -> &'static Workers {
         let shared = (0..gomaxprocs())
             .map(|index| {
                 let shared = Arc::new(Shared {
+                    index,
+                    net: netpoll::Netpoll::new().expect("a worker's socket selector"),
                     io: IoQueue::default(),
                     timers: Arc::default(),
                     inject: Mutex::new(VecDeque::new()),
@@ -2481,9 +2462,14 @@ fn sysmon(workers: &[Arc<Shared>]) {
                 // processed elsewhere, even if this worker cannot yield.
                 shared.timers.fire();
             }
+            // Go sysmon: "poll network if not polled for more than 10ms".
+            // A worker held by one long poll does not reach its selector;
+            // the transport tasks this readies can run on an idle worker.
+            let now_ns = nanotime();
+            shared.net.poll_overdue(now_ns, u64::try_from(SYSMON_PERIOD.as_nanos()).unwrap_or(u64::MAX));
             // A worker held by one long poll cannot wake a thief for the
             // goroutines and transport tasks queued behind it.
-            shared.wake_thief(nanotime());
+            shared.wake_thief(now_ns);
             // A deferred wake (`defer_remote_wakes`) waits at most a period.
             if shared.has_injected() && !deferred_wakes_held() {
                 shared.wake_worker();
@@ -3579,8 +3565,9 @@ mod tests {
             pending: AtomicBool::new(false),
             thread: std::thread::current(),
         };
-        parking.wake();
-        parking.wake();
+        let net = netpoll::Netpoll::new().unwrap();
+        parking.wake(&net);
+        parking.wake(&net);
         parking.state.store(PARKED, Ordering::SeqCst);
         assert!(parking.pending.swap(false, Ordering::SeqCst));
         assert!(!parking.pending.load(Ordering::SeqCst));
