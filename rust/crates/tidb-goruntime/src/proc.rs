@@ -905,6 +905,8 @@ struct Shared {
     wakes: AtomicPtr<G>,
     /// Live goroutines [`spawn`] placed here.
     placed: AtomicUsize,
+    /// Live client connections [`spawn_connection`] placed here.
+    connections: AtomicUsize,
     /// The share of the last ~10 ms the worker spent running goroutines, in
     /// thousandths.
     busy_permille: std::sync::atomic::AtomicU32,
@@ -2244,6 +2246,7 @@ fn workers() -> &'static Workers {
                     injected: AtomicBool::new(false),
                     wakes: AtomicPtr::new(std::ptr::null_mut()),
                     placed: AtomicUsize::new(0),
+                    connections: AtomicUsize::new(0),
                     busy_permille: AtomicU32::new(0),
                     spun_ns: AtomicU64::new(0),
                     measured_at: AtomicU64::new(0),
@@ -2529,22 +2532,17 @@ where
     Ok(handle)
 }
 
-/// How many workers host client connections ([`spawn_connection`]): one per
-/// four workers.
-fn connection_workers() -> usize {
-    (gomaxprocs() / 4).max(1)
-}
-
-/// A connection worker this busy (per mille) takes no new connection while
-/// another worker is less busy.
-const CONNECTION_WORKER_BUSY_PERMILLE: u32 = 900;
-
-/// Go `go s.onConn(conn)`: a client connection's goroutine, placed on one of
-/// the [`connection_workers`] (fewest connections, then lowest load).
-/// Keep the connection handler and its read loop together. All workers
-/// share the TiKV pool and may pick up its HTTP/2 driver on a wake.
-/// Once every connection worker is busy, a new connection is placed
-/// as [`spawn`] places goroutines.
+/// Go `go s.onConn(conn)`: a client connection's goroutine, placed on the
+/// worker that hosts the fewest connections (the less busy one among
+/// those). Go never leaves a runnable goroutine waiting while a P is idle;
+/// a goroutine here cannot move once it runs, so connections spread one to
+/// a worker before any worker takes a second. Packed four to a worker, a
+/// connection whose reply had arrived waited behind the worker's other
+/// statements wherever a statement costs more CPU than a quarter of its
+/// round trip (16 sysbench point-select connections on a 16-vCPU Xeon: the
+/// caller resumed 125 us after TiKV's reply was in, Go 4.5 us; 0.68 ms a
+/// query against 0.47 ms at one connection per worker).
+/// The connection handler and its read loop stay together.
 ///
 /// # Errors
 ///
@@ -2564,45 +2562,26 @@ where
             shared.busy_permille.load(Ordering::Relaxed)
         }
     };
-    let live = LIVE_CONNECTIONS.fetch_add(1, Ordering::Relaxed) + 1;
-    let shared = workers.shared[..connection_pool(live).min(workers.shared.len())]
+    let shared = workers
+        .shared
         .iter()
-        .filter(|shared| load(shared) < CONNECTION_WORKER_BUSY_PERMILLE)
-        .min_by_key(|shared| (shared.placed.load(Ordering::Relaxed), load(shared)))
-        .unwrap_or_else(|| place(workers));
-    // Reserve a worker only once it actually hosts a connection.
+        .min_by_key(|shared| (shared.connections.load(Ordering::Relaxed), load(shared)))
+        .expect("at least one worker");
+    shared.connections.fetch_add(1, Ordering::Relaxed);
+    // Other placed goroutines prefer the workers without connections.
     shared.netpoll.store(true, Ordering::Relaxed);
     /// Counts the connection out when its goroutine ends, however it ends.
-    struct Live;
+    struct Live(Arc<Shared>);
     impl Drop for Live {
         fn drop(&mut self) {
-            LIVE_CONNECTIONS.fetch_sub(1, Ordering::Relaxed);
+            self.0.connections.fetch_sub(1, Ordering::Relaxed);
         }
     }
-    let live = Live;
+    let live = Live(Arc::clone(shared));
     spawn_on(Arc::clone(shared), stack_bytes, move || {
         let _live = live;
         f()
     })
-}
-
-/// How many connections share a connection worker before the pool grows:
-/// the four a worker's statements batch their TiKV requests well with
-/// (16 sysbench point-select connections, packed four per worker: 59.4k
-/// QPS at 62 us of CPU a query, against 50.6k at 98 us spread one per
-/// worker).
-const CONNECTIONS_PER_WORKER: usize = 4;
-
-/// Live client connections ([`spawn_connection`]).
-static LIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
-
-/// The workers `live` connections are spread over: [`connection_workers`]
-/// at least, then one more per [`CONNECTIONS_PER_WORKER`] connections, up
-/// to every worker. A fixed quarter of the workers capped a server at a
-/// quarter of its cores once connections outnumbered them four to one
-/// (64 sysbench connections on 32 workers: 8 workers saturated, 21 idle).
-fn connection_pool(live: usize) -> usize {
-    live.div_ceil(CONNECTIONS_PER_WORKER).clamp(connection_workers(), gomaxprocs())
 }
 
 /// Go `go f()` for a goroutine's helper that may run anywhere (an executor's
@@ -3225,15 +3204,13 @@ mod tests {
         Waker::from(Arc::new(Noop))
     }
 
-    /// Connections go to the connection workers (spread over them), and
-    /// other placed goroutines go elsewhere while another worker is left.
+    /// Connections spread one to a worker before any worker takes a
+    /// second, and other placed goroutines go to the workers without one.
     #[test]
-    fn connections_are_packed_on_the_connection_workers() {
-        if gomaxprocs() < 2 {
+    fn connections_spread_one_to_a_worker_before_any_shares() {
+        if gomaxprocs() < 4 {
             return;
         }
-        let connection_names: Vec<String> =
-            (0..connection_workers()).map(|index| format!("goroutine-worker-{index}")).collect();
         let (release, released) = tokio::sync::watch::channel(false);
         let park = |released: tokio::sync::watch::Receiver<bool>| {
             move || {
@@ -3248,58 +3225,32 @@ mod tests {
                 std::thread::current().name().map(str::to_owned).unwrap()
             }
         };
-        let connections: Vec<_> = (0..2 * connection_workers())
+        let half = gomaxprocs() / 2;
+        let first: Vec<_> = (0..half).map(|_| spawn_connection(STACK, park(released.clone())).unwrap()).collect();
+        let others: Vec<_> = (0..gomaxprocs() - half).map(|_| spawn(STACK, park(released.clone())).unwrap()).collect();
+        // The rest of the workers get one each, then every worker a second.
+        let rest: Vec<_> = (0..gomaxprocs() - half + gomaxprocs())
             .map(|_| spawn_connection(STACK, park(released.clone())).unwrap())
             .collect();
-        let others: Vec<_> = (0..gomaxprocs() - connection_workers())
-            .map(|_| spawn(STACK, park(released.clone())).unwrap())
-            .collect();
         release.send(true).unwrap();
+        let first: Vec<String> = first.into_iter().map(|c| c.join().unwrap()).collect();
         let mut per_worker = std::collections::HashMap::<String, usize>::new();
-        for name in connections.into_iter().map(|c| c.join().unwrap()) {
-            assert!(connection_names.contains(&name), "a connection on {name}");
-            *per_worker.entry(name).or_default() += 1;
+        for name in &first {
+            *per_worker.entry(name.clone()).or_default() += 1;
         }
-        assert!(per_worker.values().all(|count| *count == 2), "spread: {per_worker:?}");
-        for name in others.into_iter().map(|g| g.join().unwrap()) {
-            assert!(!connection_names.contains(&name), "a goroutine on connection worker {name}");
-        }
-    }
-
-    /// Connections beyond four per connection worker spread onto more
-    /// workers, four to a worker, instead of piling onto the first quarter.
-    #[test]
-    fn connections_beyond_the_pool_spread_four_to_a_worker() {
-        if gomaxprocs() < 2 {
-            return;
-        }
-        let workers_wanted = connection_workers() + 1;
-        let (release, released) = tokio::sync::watch::channel(false);
-        let connections: Vec<_> = (0..CONNECTIONS_PER_WORKER * workers_wanted)
-            .map(|_| {
-                let mut released = released.clone();
-                spawn_connection(STACK, move || {
-                    block_on(async move {
-                        while !*released.borrow() {
-                            if released.changed().await.is_err() {
-                                break;
-                            }
-                        }
-                    });
-                    std::thread::current().name().map(str::to_owned).unwrap()
-                })
-                .unwrap()
-            })
-            .collect();
-        release.send(true).unwrap();
-        let mut per_worker = std::collections::HashMap::<String, usize>::new();
-        for name in connections.into_iter().map(|c| c.join().unwrap()) {
-            *per_worker.entry(name).or_default() += 1;
-        }
-        assert_eq!(per_worker.len(), workers_wanted, "connections per worker: {per_worker:?}");
         assert!(
-            per_worker.values().all(|count| *count == CONNECTIONS_PER_WORKER),
-            "connections per worker: {per_worker:?}"
+            per_worker.len() == half && per_worker.values().all(|count| *count == 1),
+            "the first connections, one to a worker: {per_worker:?}"
+        );
+        for name in others.into_iter().map(|g| g.join().unwrap()) {
+            assert!(!first.contains(&name), "a goroutine on connection worker {name}");
+        }
+        for name in rest.into_iter().map(|c| c.join().unwrap()) {
+            *per_worker.entry(name).or_default() += 1;
+        }
+        assert!(
+            per_worker.len() == gomaxprocs() && per_worker.values().all(|count| *count == 2),
+            "two to every worker: {per_worker:?}"
         );
     }
 
