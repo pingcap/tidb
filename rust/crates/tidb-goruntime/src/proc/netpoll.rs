@@ -697,6 +697,84 @@ mod tests {
         assert_eq!(&byte, b"x");
     }
 
+    /// The order in which `goroutines` goroutines, made runnable together on
+    /// one worker, and the transport the first of them readies get to run.
+    /// The transport is spawned from that worker, so it is homed there (one
+    /// spawned from the test's thread is homed on a worker of the runtime's
+    /// choosing, and runs beside the goroutines when that is another one).
+    fn order_of_goroutines_and_their_transport(goroutines: usize) -> Vec<&'static str> {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (done, finished) = mpsc::channel();
+        let log = Arc::clone(&order);
+        spawn(1 << 20, move || {
+            let owner = super::super::WORKER.with(|w| Arc::clone(&w.get().unwrap().shared));
+            let kick = Arc::new(tokio::sync::Notify::new());
+            let (transport_kick, transport_log, transport_done) = (Arc::clone(&kick), Arc::clone(&log), done.clone());
+            spawn_io(async move {
+                transport_kick.notified().await;
+                transport_log.lock().unwrap().push("transport");
+                transport_done.send(()).unwrap();
+            });
+            let kicked = Arc::new(AtomicBool::new(false));
+            let parked = Arc::new(AtomicUsize::new(0));
+            let mut resume = Vec::new();
+            for _ in 0..goroutines {
+                let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+                resume.push(tx);
+                let (kick, kicked, parked, log, done) =
+                    (Arc::clone(&kick), Arc::clone(&kicked), Arc::clone(&parked), Arc::clone(&log), done.clone());
+                spawn_on(Arc::clone(&owner), 1 << 20, move || {
+                    parked.fetch_add(1, Ordering::Relaxed);
+                    crate::proc::block_on(rx).unwrap();
+                    // The first to run hands the transport its work.
+                    if !kicked.swap(true, Ordering::Relaxed) {
+                        kick.notify_one();
+                    }
+                    log.lock().unwrap().push("goroutine");
+                    done.send(()).unwrap();
+                })
+                .unwrap();
+            }
+            // Readies them in one run, once each is parked.
+            spawn_on(owner, 1 << 20, move || {
+                while parked.load(Ordering::Relaxed) < goroutines {
+                    crate::proc::yield_now();
+                }
+                for tx in resume {
+                    tx.send(()).unwrap();
+                }
+            })
+            .unwrap();
+        })
+        .unwrap();
+        for _ in 0..=goroutines {
+            finished.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
+        let order = order.lock().unwrap().clone();
+        order
+    }
+
+    /// On a saturated worker a request joins the batch of the requests its
+    /// other runnable goroutines send: the transport one of them readies
+    /// runs after them, not between them.
+    #[test]
+    fn a_saturated_workers_transport_runs_after_its_runnable_goroutines() {
+        assert_eq!(order_of_goroutines_and_their_transport(3), ["goroutine", "goroutine", "goroutine", "transport"]);
+        assert_eq!(
+            order_of_goroutines_and_their_transport(5),
+            ["goroutine", "goroutine", "goroutine", "goroutine", "goroutine", "transport"]
+        );
+    }
+
+    /// With a single other goroutine waiting, the transport runs at once:
+    /// that goroutine's request is not worth the first one's wait.
+    #[test]
+    fn a_transport_does_not_wait_for_a_single_runnable_goroutine() {
+        assert_eq!(order_of_goroutines_and_their_transport(1), ["goroutine", "transport"]);
+        assert_eq!(order_of_goroutines_and_their_transport(2), ["goroutine", "transport", "goroutine"]);
+    }
+
     #[test]
     fn a_transport_timer_survives_a_busy_worker() {
         if gomaxprocs() < 2 {

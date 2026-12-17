@@ -1219,6 +1219,7 @@ fn run_worker(shared: Arc<Shared>) {
             spare: Cell::new(None),
             picks: Cell::new(0),
             polling: Cell::new(false),
+            goroutines_first: Cell::new(0),
             idle_since: Cell::new(0),
             inject_spare: RefCell::new(VecDeque::new()),
             shared,
@@ -1279,6 +1280,9 @@ const IDLE_SPIN_NS: u64 = 50_000;
 /// One spin between the runtime's turns: its tasks and I/O wait at most
 /// this long behind a spinning worker.
 const SPIN_CHUNK_NS: u64 = 10_000;
+/// How many goroutines must already be runnable on a worker for a transport
+/// one of them readied to wait for them ([`LocalSched::transport_readied`]).
+const BATCHING_BACKLOG: usize = 2;
 
 fn idle_spin_ns() -> u64 {
     static SPIN: OnceLock<u64> = OnceLock::new();
@@ -1580,6 +1584,10 @@ struct LocalSched {
     picks: Cell<u32>,
     /// A goroutine is being polled.
     polling: Cell<bool>,
+    /// The goroutines that were already runnable here when a running one
+    /// readied the worker's transport ([`Self::transport_readied`]): they
+    /// run before it.
+    goroutines_first: Cell<usize>,
     /// When the worker last ran out of goroutines ([`nanotime`]), while it
     /// spins for more; zero once it runs one again.
     idle_since: Cell<u64>,
@@ -1625,6 +1633,29 @@ impl LocalSched {
             }
         } else {
             self.push(g);
+        }
+    }
+
+    /// A running goroutine handed work to this worker's transport (a request
+    /// for its batch). On a saturated worker (at least
+    /// [`BATCHING_BACKLOG`] other goroutines already runnable) those run
+    /// first, so what they send joins the same batch and the same write;
+    /// gRPC-go's loopy writer yields before it flushes a small buffer for
+    /// the same reason. Otherwise the transport runs at once: a worker with
+    /// one waiter would only trade that waiter's time for a batch of two,
+    /// and its connections, answered together, would start arriving
+    /// together. (256 sysbench point-select threads on 15 workers: 1.12 ->
+    /// ~2 requests a message, 79.9k -> 89.2k QPS; 16 and 64 threads within
+    /// the run-to-run spread.)
+    fn transport_readied(&self) {
+        if !self.polling.get() {
+            return;
+        }
+        // SAFETY: owner-only; leaf reads.
+        let runnable = self.queues().iter().map(VecDeque::len).sum::<usize>()
+            + usize::from(unsafe { (*self.runnext.get()).is_some() });
+        if runnable >= BATCHING_BACKLOG {
+            self.goroutines_first.set(self.goroutines_first.get().max(runnable));
         }
     }
 
@@ -1864,8 +1895,10 @@ pub fn spawn_io(future: impl Future<Output = ()> + Send + 'static) {
         move |()| future,
         move |runnable| {
             home.io.push(runnable);
-            if !WORKER.with(|w| w.get().is_some_and(|local| Arc::ptr_eq(&local.shared, &home))) {
-                home.wake_worker();
+            // SAFETY: this worker's scheduler, read on its own thread.
+            match unsafe { local_sched().as_ref() } {
+                Some(sched) if Arc::ptr_eq(&sched.shared, &home) => sched.transport_readied(),
+                _ => home.wake_worker(),
             }
         },
     );
@@ -1907,9 +1940,15 @@ fn schedule(sched: &LocalSched, current: &Cell<*const Running>) {
         }
 
         // Alternate under load so neither a hot transport nor an always
-        // runnable statement can starve the other.
-        let mut runnable = if io_turn { shared.io.take(None) } else { None };
+        // runnable statement can starve the other; the goroutines that were
+        // runnable before one of them readied the transport go first
+        // ([`LocalSched::transport_readied`]).
+        let first = sched.goroutines_first.get();
+        let mut runnable = if io_turn && first == 0 { shared.io.take(None) } else { None };
         let g = if runnable.is_none() { sched.pick() } else { None };
+        if first != 0 {
+            sched.goroutines_first.set(if g.is_some() { first - 1 } else { 0 });
+        }
         if g.is_none() && runnable.is_none() {
             if sched.start_unstarted() {
                 continue;
