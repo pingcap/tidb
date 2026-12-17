@@ -56,7 +56,7 @@
 //! than the sort still accounts nothing, so a `SELECT` under a small quota
 //! runs to completion here where TiDB cancels it.
 
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::Acquire, Ordering::Relaxed, Ordering::Release, Ordering::SeqCst};
 use std::sync::{Arc, OnceLock};
 use tidb_goruntime::sync::Mutex;
 
@@ -79,9 +79,18 @@ pub use tidb_memory::KillStop;
 struct CancelOnExceed {
     base: BaseOomAction,
     killer: Arc<SqlKiller>,
-    conn_id: u64,
+    conn_id: AtomicU64,
     log_hook: Option<OomLogHook>,
     acted: AtomicBool,
+}
+
+impl CancelOnExceed {
+    #[inline]
+    fn reset(&self, conn_id: u64) {
+        self.base.reset();
+        self.conn_id.store(conn_id, Relaxed);
+        self.acted.store(false, SeqCst);
+    }
 }
 
 /// Go `memory.LogOnExceed.SetLogHook`'s hook: the domain's
@@ -94,7 +103,7 @@ impl ActionOnExceed for CancelOnExceed {
         // Go `PanicOnExceed.Action`: the hook, or Go's log line.
         if !self.acted.swap(true, SeqCst) {
             match &self.log_hook {
-                Some(hook) => hook(self.conn_id),
+                Some(hook) => hook(self.conn_id.load(Relaxed)),
                 None => tidb_logutil::bg_logger().warn(
                     "memory exceeds quota",
                     &[
@@ -146,6 +155,14 @@ fn fallback_spill_storage() -> Arc<SpillStorage> {
     }))
 }
 
+#[inline]
+fn encode_oom_action(action: OomAction) -> u8 {
+    match action {
+        OomAction::Cancel => 0,
+        OomAction::Log => 1,
+    }
+}
+
 /// Go `ResetContextOfStmt`'s OOM action for the session tracker:
 /// `PanicOnExceed` (here [`CancelOnExceed`]) or `LogOnExceed`, each with
 /// `SetLogHook(logOnQueryExceedMemQuota)`.
@@ -154,19 +171,25 @@ fn install_oom_action(
     oom_action: OomAction,
     connection_id: u64,
     log_hook: Option<&OomLogHook>,
+    cached_cancel: Option<&(Arc<CancelOnExceed>, ArcAction)>,
 ) -> Arc<SqlKiller> {
     let killer = Arc::clone(&session.killer);
     killer.reset();
     killer.conn_id.store(connection_id, SeqCst);
     match oom_action {
         OomAction::Cancel => {
-            session.set_action_on_exceed(Some(Arc::new(CancelOnExceed {
-                base: BaseOomAction::default(),
-                killer: Arc::clone(&killer),
-                conn_id: connection_id,
-                log_hook: log_hook.cloned(),
-                acted: AtomicBool::new(false),
-            })));
+            if let Some((cancel, action)) = cached_cancel {
+                cancel.reset(connection_id);
+                session.set_action_on_exceed_reuse(action);
+            } else {
+                session.set_action_on_exceed(Some(Arc::new(CancelOnExceed {
+                    base: BaseOomAction::default(),
+                    killer: Arc::clone(&killer),
+                    conn_id: AtomicU64::new(connection_id),
+                    log_hook: log_hook.cloned(),
+                    acted: AtomicBool::new(false),
+                })));
+            }
         }
         OomAction::Log => {
             let mut action = LogOnExceed::default();
@@ -206,7 +229,14 @@ pub struct SessionMemory {
     session: Arc<Tracker>,
     disk_session: Arc<Tracker>,
     config: Arc<Mutex<SessionMemoryConfig>>,
+    flags: Arc<SessionMemoryFlags>,
     query_cancellation: tidb_sqlkiller::QueryCancellation,
+}
+
+struct SessionMemoryFlags {
+    oom_action: AtomicU8,
+    tmp_storage_on_oom: AtomicBool,
+    has_arbitrator: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -216,6 +246,7 @@ struct SessionMemoryConfig {
     arbitrator: Option<Arc<tidb_memory::MemArbitrator>>,
     tmp_storage_on_oom: bool,
     oom_action: OomAction,
+    cached_cancel_action: Option<(Arc<CancelOnExceed>, ArcAction)>,
 }
 
 pub struct StatementLifetime {
@@ -264,7 +295,13 @@ impl SessionMemory {
                 arbitrator: None,
                 tmp_storage_on_oom: true,
                 oom_action,
+                cached_cancel_action: None,
             })),
+            flags: Arc::new(SessionMemoryFlags {
+                oom_action: AtomicU8::new(encode_oom_action(oom_action)),
+                tmp_storage_on_oom: AtomicBool::new(true),
+                has_arbitrator: AtomicBool::new(false),
+            }),
             query_cancellation: tidb_sqlkiller::QueryCancellation::default(),
         }
     }
@@ -272,7 +309,9 @@ impl SessionMemory {
     /// Installs the OOM actions' log hook (Go `ResetContextOfStmt`'s
     /// `sessDom.ExpensiveQueryHandle().LogOnQueryExceedMemQuota`).
     pub fn set_log_hook(&self, hook: OomLogHook) {
-        self.config.lock().unwrap().log_hook = Some(hook);
+        let mut config = self.config.lock().unwrap();
+        config.log_hook = Some(hook);
+        config.cached_cancel_action = None;
     }
 
     /// The session's SQL killer (Go `SessionVars.SQLKiller`), shared by every
@@ -321,10 +360,18 @@ impl SessionMemory {
     /// outside the current connection's accounting tree.
     pub fn configure(&self, quota: i64, oom_action: OomAction, tmp_storage_on_oom: bool) {
         self.session.set_bytes_limit(quota);
+        let encoded_action = encode_oom_action(oom_action);
+        if self.flags.oom_action.load(Acquire) == encoded_action
+            && self.flags.tmp_storage_on_oom.load(Acquire) == tmp_storage_on_oom
+        {
+            return;
+        }
         let mut config = self.config.lock().unwrap();
         config.oom_action = oom_action;
+        self.flags.oom_action.store(encoded_action, Release);
         let refresh_disk = config.tmp_storage_on_oom != tmp_storage_on_oom;
         config.tmp_storage_on_oom = tmp_storage_on_oom;
+        self.flags.tmp_storage_on_oom.store(tmp_storage_on_oom, Release);
         let storage = config.spill_storage.as_ref().map(Arc::clone);
         drop(config);
         if refresh_disk {
@@ -359,12 +406,14 @@ impl SessionMemory {
     /// moving this connection's persistent tracker roots.
     pub fn set_mem_arbitrator(&self, arbitrator: Arc<tidb_memory::MemArbitrator>) {
         self.config.lock().unwrap().arbitrator = Some(arbitrator);
+        self.flags.has_arbitrator.store(true, Release);
     }
 
     /// Updates only the future-statement spill decision.
     pub fn set_tmp_storage_on_oom(&self, enabled: bool) {
         let mut config = self.config.lock().unwrap();
         config.tmp_storage_on_oom = enabled;
+        self.flags.tmp_storage_on_oom.store(enabled, Release);
         let storage = config.spill_storage.as_ref().map(Arc::clone);
         drop(config);
         refresh_global_disk_attachment(&self.disk_session, enabled, storage.as_ref());
@@ -383,6 +432,9 @@ impl SessionMemory {
     /// Whether statements register with the process memory arbitrator
     /// (Go: `GlobalMemArbitrator() != nil && mode != disable`).
     pub fn arbitrator_enabled(&self) -> bool {
+        if !self.flags.has_arbitrator.load(Acquire) {
+            return false;
+        }
         self.config
             .lock()
             .unwrap()
@@ -422,14 +474,38 @@ impl SessionMemory {
         digest_key: &str,
     ) -> StatementMemory {
         let connection_id = self.session.session_id.load(SeqCst);
-        let (oom_action, tmp_storage_on_oom, log_hook, spill_storage, arbitrator) = {
-            let config = self.config.lock().unwrap();
+        let (oom_action, tmp_storage_on_oom, log_hook, spill_storage, arbitrator, cached_cancel) = {
+            let mut config_guard = self.config.lock().unwrap();
+            let config = &mut *config_guard;
+            let cached_cancel = if config.oom_action == OomAction::Cancel {
+                let log_hook_ref = &config.log_hook;
+                let entry = config.cached_cancel_action.get_or_insert_with(|| {
+                    let cancel = Arc::new(CancelOnExceed {
+                        base: BaseOomAction::default(),
+                        killer: Arc::clone(&self.session.killer),
+                        conn_id: AtomicU64::new(connection_id),
+                        log_hook: log_hook_ref.clone(),
+                        acted: AtomicBool::new(false),
+                    });
+                    let action: ArcAction = Arc::clone(&cancel) as ArcAction;
+                    (cancel, action)
+                });
+                Some((Arc::clone(&entry.0), Arc::clone(&entry.1)))
+            } else {
+                None
+            };
+            let log_hook = if cached_cancel.is_some() {
+                None
+            } else {
+                config.log_hook.clone()
+            };
             (
                 config.oom_action,
                 config.tmp_storage_on_oom,
-                config.log_hook.clone(),
+                log_hook,
                 config.spill_storage.clone(),
                 wait_averse.and_then(|_| config.arbitrator.clone()),
+                cached_cancel,
             )
         };
         let killer = install_oom_action(
@@ -437,6 +513,7 @@ impl SessionMemory {
             oom_action,
             connection_id,
             log_hook.as_ref(),
+            cached_cancel.as_ref(),
         );
         if self.query_cancellation.requested() {
             killer.send_kill_signal(KillSignal::QueryInterrupted);

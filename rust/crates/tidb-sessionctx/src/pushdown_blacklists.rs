@@ -72,6 +72,8 @@ impl PushdownBlacklists {
 
     pub fn publish_rules(&self, loaded: HashSet<String>) {
         *self.rules.lock().expect("blacklist mutex") = Arc::new(loaded);
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

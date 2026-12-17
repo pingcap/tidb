@@ -459,11 +459,32 @@ pub(crate) fn is_ddl_system_table_id(table_id: i64) -> bool {
     )
 }
 
+fn build_cached_chunk_allocator(
+    chunk_alloc: &tidb_chunk::alloc::ChunkAllocator,
+    use_chunk_alloc: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::sync::Arc<dyn tidb_chunk::alloc::Allocator> {
+    let allocator = tidb_chunk::alloc::new_sync_allocator(chunk_alloc.clone());
+    let flag = std::sync::Arc::clone(use_chunk_alloc);
+    std::sync::Arc::new(tidb_chunk::alloc::new_reuse_hook_allocator(
+        allocator,
+        move || {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        },
+    ))
+}
+
 pub struct Session {
     /// Go `clientConn.chunkAlloc`: the reusable chunk allocator the session's
     /// statements draw from under `tidb_enable_reuse_chunk`, reset after
     /// each statement (`chunkAlloc.Reset()`).
     chunk_alloc: tidb_chunk::alloc::ChunkAllocator,
+    /// Pre-wrapped `SyncAllocator` + `ReuseHookAllocator` for `chunk_alloc`,
+    /// reused across statements instead of allocating a fresh `Arc` per query.
+    cached_chunk_allocator: std::sync::Arc<dyn tidb_chunk::alloc::Allocator>,
+    /// Cached `SequenceSnapshot` keyed by `(schema_version, current_db)` when
+    /// no local temporary tables or stale catalog are active.
+    cached_sequence_snapshot:
+        std::cell::RefCell<Option<(u64, String, std::sync::Arc<tidb_infoschema::SequenceSnapshot>)>>,
     /// Go `StmtCtx.useChunkAlloc`: set by the reuse hook `SetAlloc` wraps the
     /// statement's allocator in, the first time an executor draws from it
     /// while it can still reuse columns.
@@ -1171,9 +1192,15 @@ impl Session {
                 commit_hook,
             }
         };
+        let chunk_alloc = tidb_chunk::alloc::ChunkAllocator::new();
+        let use_chunk_alloc: std::sync::Arc<std::sync::atomic::AtomicBool> =
+            std::sync::Arc::default();
+        let cached_chunk_allocator = build_cached_chunk_allocator(&chunk_alloc, &use_chunk_alloc);
         Session {
-            chunk_alloc: tidb_chunk::alloc::ChunkAllocator::new(),
-            use_chunk_alloc: std::sync::Arc::default(),
+            chunk_alloc,
+            cached_chunk_allocator,
+            cached_sequence_snapshot: std::cell::RefCell::new(None),
+            use_chunk_alloc,
             statement_chunk_pool: std::sync::Arc::default(),
             chunk_pool_valid: std::sync::Arc::default(),
             result_write_chunk: std::sync::Arc::default(),
@@ -3410,21 +3437,30 @@ impl Session {
             return;
         }
         // Go `conn.handleQuery`'s `SetAlloc(cc.chunkAlloc)` for this statement.
-        self.chunk_pool_valid.store(
-            self.vars
-                .system_value(tidb_vardef::tidb_vars::TIDB_ENABLE_REUSECHUNK)
-                .is_ok_and(|value| value.eq_ignore_ascii_case("ON") || value == "1"),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        static IDX_ENABLE_REUSECHUNK: tidb_variable::sysvar::StaticSysVarIndex =
+            tidb_variable::sysvar::StaticSysVarIndex::new(
+                tidb_vardef::tidb_vars::TIDB_ENABLE_REUSECHUNK,
+            );
+        let reuse_chunk = self
+            .vars
+            .system_value_at(IDX_ENABLE_REUSECHUNK.get())
+            .is_ok_and(|value| value.eq_ignore_ascii_case("ON") || value == "1");
+        self.chunk_pool_valid
+            .store(reuse_chunk, std::sync::atomic::Ordering::Relaxed);
         // Go `clientConn.dispatch`'s tail for the previous statement:
         // `ClearAlloc(&cc.chunkAlloc, err != nil)` (a failed statement's
         // allocator is replaced) then `cc.chunkAlloc.Reset()`, which hands
         // the columns its chunks held back to the pool for this statement.
         self.take_result_write_chunk();
-        if std::mem::take(&mut self.chunk_alloc_failed) {
+        let failed = std::mem::take(&mut self.chunk_alloc_failed);
+        if failed {
             self.chunk_alloc = tidb_chunk::alloc::ChunkAllocator::new();
+            self.cached_chunk_allocator =
+                build_cached_chunk_allocator(&self.chunk_alloc, &self.use_chunk_alloc);
         }
-        tidb_chunk::alloc::Allocator::reset(&self.chunk_alloc);
+        if !failed {
+            tidb_chunk::alloc::Allocator::reset(&self.chunk_alloc);
+        }
     }
 
     // Go resets statement state before executor construction. Keep this
