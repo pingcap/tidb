@@ -612,6 +612,15 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         handle_ranges: &[tidb_ast::AdminCheckHandleRange],
     ) -> Result<StmtOutput, DriverError> {
         let table_info = self.with_catalog_mut(|catalog| {
+            if matches!(
+                catalog.table_in(database, name),
+                Some(crate::TableEntry::View(_) | crate::TableEntry::Sequence(_))
+            ) {
+                return Err(DriverError::Mysql(crate::MysqlError::unknown(format!(
+                    "index {} not found",
+                    index_name.to_lowercase()
+                ))));
+            }
             let table = admin_check_table_mut(catalog, database, name, "admin check index")?;
             Ok(table.meta().read().clone())
         })?;
@@ -789,9 +798,25 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         // multi-valued, columnar or over a column prefix.
         let fast_check = self.session_vars().system_bool("tidb_enable_fast_table_check", true);
         let plan = self.with_catalog_mut(|catalog| {
+            if matches!(
+                catalog.table_in(&database, &name),
+                Some(crate::TableEntry::View(_) | crate::TableEntry::Sequence(_))
+            ) {
+                return match only_index.as_deref() {
+                    Some(index) => Err(DriverError::Mysql(crate::MysqlError::unknown(format!(
+                        "secondary index {index} does not exist"
+                    )))),
+                    None => Ok(None),
+                };
+            }
             let table = admin_check_table_mut(catalog, &database, &name, statement)?;
-            Ok(fast_check_plan(&table.meta().read(), only_index.as_deref()))
+            Ok(Some(fast_check_plan(&table.meta().read(), only_index.as_deref())))
         })?;
+        // Go `buildAdminCheckTable`: views and sequences have no secondary
+        // indexes (`tbl.Indices()` is empty), so `ADMIN CHECK TABLE` is a no-op.
+        let Some(plan) = plan else {
+            return Ok(0);
+        };
         if let Some((table_info, index_infos)) = plan.filter(|_| fast_check) {
             let vars = crate::fast_check_table::FastCheckSessionVars {
                 copied: crate::fast_check_table::FAST_CHECK_COPIED_VARS

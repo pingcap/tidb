@@ -1967,3 +1967,41 @@ fn an_update_reports_its_read_before_its_set_list_like_go() {
         (1288, "The target table v of the UPDATE is not updatable".to_owned())
     );
 }
+
+/// Go `buildAdminCheckTable` (`pkg/planner/core/planbuilder.go:2024`):
+/// views and sequences have no secondary indexes (`tbl.Indices()` is empty),
+/// so `ADMIN CHECK TABLE <view|seq>` succeeds as a no-op while
+/// `ADMIN CHECK INDEX <view|seq> <idx>` reports `secondary index <idx> does not exist`.
+#[test]
+fn admin_check_table_on_view_and_sequence_matches_go() {
+    let mut session = Session::new();
+    session.run("create table t_chk (a int primary key, b int)").unwrap();
+    session.run("insert into t_chk values (1, 10)").unwrap();
+    session.run("create view v_chk as select * from t_chk").unwrap();
+    session.run("create sequence seq_chk").unwrap();
+
+    session.run("admin check table v_chk").unwrap();
+    session.run("admin check table seq_chk").unwrap();
+
+    let err = session
+        .run("admin check index v_chk idx_missing")
+        .unwrap_err()
+        .to_mysql_error();
+    assert_eq!(err.code, 1105);
+    assert_eq!(err.message, "secondary index idx_missing does not exist");
+
+    let err = session
+        .run("admin check index seq_chk idx_missing")
+        .unwrap_err()
+        .to_mysql_error();
+    assert_eq!(err.code, 1105);
+    assert_eq!(err.message, "secondary index idx_missing does not exist");
+
+    // Range form (`buildCheckIndexSchema`): reports `index <lower> not found`.
+    let err = session
+        .run("admin check index v_chk idx_missing (1, 10)")
+        .unwrap_err()
+        .to_mysql_error();
+    assert_eq!(err.code, 1105);
+    assert_eq!(err.message, "index idx_missing not found");
+}
