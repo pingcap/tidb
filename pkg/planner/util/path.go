@@ -206,15 +206,8 @@ func (path *AccessPath) Clone() *AccessPath {
 		IndexLookUpPushDownBy:        path.IndexLookUpPushDownBy,
 		GroupedRanges:                make([][]*ranger.Range, 0, len(path.GroupedRanges)),
 		GroupByColIdxs:               slices.Clone(path.GroupByColIdxs),
-<<<<<<< HEAD
 		PartIdxCondNotAlwaysValid:    path.PartIdxCondNotAlwaysValid,
-=======
 		NullsHighColIdxs:             slices.Clone(path.NullsHighColIdxs),
-		NoncacheableReason:           path.NoncacheableReason,
-	}
-	if path.FTSQueryInfo != nil {
-		ret.FTSQueryInfo = tidbutil.ProtoV1Clone(path.FTSQueryInfo)
->>>>>>> 36e8a30ec43 (planner, executor: avoid the sort for ORDER BY col IS NULL, col and CASE WHEN col IS NULL with an index (#72700))
 	}
 	if path.NotNullPredicate != nil {
 		ret.NotNullPredicate = path.NotNullPredicate.Clone()

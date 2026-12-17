@@ -64,7 +64,13 @@ var PlanCounterDisabled base.PlanCounterTp = -1
 // consider the case that all expression are columns.
 func GetPropByOrderByItems(items []*util.ByItems) (*property.PhysicalProperty, bool) {
 	propItems := make([]property.SortItem, 0, len(items))
-	for _, item := range items {
+	for i := 0; i < len(items); i++ {
+		item := items[i]
+		if col, nullsHigh, ok := matchIsNullPair(items, i); ok {
+			propItems = append(propItems, property.SortItem{Col: col, Desc: items[i+1].Desc, NullsHigh: nullsHigh})
+			i++
+			continue
+		}
 		col, ok := item.Expr.(*expression.Column)
 		if !ok {
 			return nil, false
@@ -79,7 +85,13 @@ func GetPropByOrderByItems(items []*util.ByItems) (*property.PhysicalProperty, b
 func GetPropByOrderByItemsContainScalarFunc(items []*util.ByItems) (*property.PhysicalProperty, bool, bool) {
 	propItems := make([]property.SortItem, 0, len(items))
 	onlyColumn := true
-	for _, item := range items {
+	for i := 0; i < len(items); i++ {
+		item := items[i]
+		if col, nullsHigh, ok := matchIsNullPair(items, i); ok {
+			propItems = append(propItems, property.SortItem{Col: col, Desc: items[i+1].Desc, NullsHigh: nullsHigh})
+			i++
+			continue
+		}
 		switch expr := item.Expr.(type) {
 		case *expression.Column:
 			propItems = append(propItems, property.SortItem{Col: expr, Desc: item.Desc})
@@ -100,6 +112,132 @@ func GetPropByOrderByItemsContainScalarFunc(items []*util.ByItems) (*property.Ph
 		}
 	}
 	return &property.PhysicalProperty{SortItems: propItems}, true, onlyColumn
+}
+
+// matchIsNullPair checks whether items[i] and items[i+1] are a NULL indicator
+// of col followed by col, such as `ISNULL(col), col` or
+// `CASE WHEN col IS NULL THEN 1 ELSE 0 END, col`, the usual ways to write
+// NULLS LAST in MySQL (see nullIndicator). The pair
+// orders exactly like col alone, except that NULLs sort high when the indicator
+// puts NULLs in the same place as a NULLs-high order of col would.
+func matchIsNullPair(items []*util.ByItems, i int) (col *expression.Column, nullsHigh, ok bool) {
+	if i+1 >= len(items) {
+		return nil, false, false
+	}
+	col, highForNull, ok := nullIndicator(items[i].Expr)
+	if !ok || !col.EqualColumn(items[i+1].Expr) {
+		return nil, false, false
+	}
+	// NULLs come last iff the indicator gives them the higher key in an ASC item,
+	// or the lower key in a DESC item. A NULLs-high order of col puts NULLs last
+	// iff col is ASC.
+	nullsLast := highForNull != items[i].Desc
+	return col, nullsLast != items[i+1].Desc, true
+}
+
+// nullIndicator checks whether expr takes exactly two distinct values, one for
+// the rows where col is NULL and another for the rest. highForNull reports
+// whether the value for NULL rows is the higher one in sort order. It accepts:
+//   - ISNULL(col) and NOT(ISNULL(col)), that is col IS [NOT] NULL;
+//   - CASE WHEN c THEN x [ELSE y] END and IF(c, x, y), where c is one of the
+//     above and x, y are distinct literals. A missing ELSE is NULL, which sorts
+//     lowest.
+func nullIndicator(expr expression.Expression) (col *expression.Column, highForNull, ok bool) {
+	if col, trueForNull, ok := nullTest(expr); ok {
+		// TRUE (1) sorts higher than FALSE (0).
+		return col, trueForNull, true
+	}
+	sf, isFunc := expr.(*expression.ScalarFunction)
+	if !isFunc || (sf.FuncName.L != ast.Case && sf.FuncName.L != ast.If) {
+		return nil, false, false
+	}
+	args := sf.GetArgs()
+	if len(args) != 3 && (sf.FuncName.L == ast.If || len(args) != 2) {
+		return nil, false, false
+	}
+	col, condTrueForNull, ok := nullTest(args[0])
+	if !ok {
+		return nil, false, false
+	}
+	thenVal, ok := literalForOrder(args[1], sf.RetType)
+	if !ok {
+		return nil, false, false
+	}
+	var elseVal types.Datum // NULL when there is no ELSE.
+	if len(args) == 3 {
+		if elseVal, ok = literalForOrder(args[2], sf.RetType); !ok {
+			return nil, false, false
+		}
+	}
+	cmp, err := thenVal.Compare(types.DefaultStmtNoWarningContext, &elseVal, collate.GetCollator(sf.RetType.GetCollate()))
+	if err != nil || cmp == 0 {
+		return nil, false, false
+	}
+	// The NULL rows get the THEN value when the condition is true for them.
+	return col, (cmp > 0) == condTrueForNull, true
+}
+
+// nullTest checks whether expr is `col IS NULL` or `col IS NOT NULL`, and
+// reports whether it is true for the rows where col is NULL.
+func nullTest(expr expression.Expression) (col *expression.Column, trueForNull, ok bool) {
+	sf, isFunc := expr.(*expression.ScalarFunction)
+	if !isFunc {
+		return nil, false, false
+	}
+	trueForNull = true
+	if sf.FuncName.L == ast.UnaryNot {
+		if sf, isFunc = sf.GetArgs()[0].(*expression.ScalarFunction); !isFunc {
+			return nil, false, false
+		}
+		trueForNull = false
+	}
+	if sf.FuncName.L != ast.IsNull {
+		return nil, false, false
+	}
+	col, ok = sf.GetArgs()[0].(*expression.Column)
+	return col, trueForNull, ok
+}
+
+// literalForOrder returns the value of expr when it is a literal of the same
+// evaluation type as the CASE/IF result, so that comparing the two branch
+// values gives the order the result is sorted in. Parameters of prepared
+// statements are rejected, so a cached plan does not depend on their values.
+func literalForOrder(expr expression.Expression, retType *types.FieldType) (types.Datum, bool) {
+	c, ok := expr.(*expression.Constant)
+	if !ok || c.ParamMarker != nil || c.DeferredExpr != nil {
+		return types.Datum{}, false
+	}
+	if c.Value.IsNull() {
+		return c.Value, true
+	}
+	switch et := retType.EvalType(); et {
+	case types.ETInt, types.ETDecimal:
+		return c.Value, c.RetType.EvalType() == et
+	case types.ETString:
+		if c.RetType.EvalType() != et {
+			return types.Datum{}, false
+		}
+		if k := c.Value.Kind(); k == types.KindBinaryLiteral || k == types.KindMysqlBit {
+			// Hex and bit literals compare as numbers, ignoring leading zero bytes,
+			// but CASE/IF evaluates them as strings that keep those bytes.
+			return types.NewBytesDatum(c.Value.GetBytes()), true
+		}
+		return c.Value, true
+	case types.ETReal:
+		if c.RetType.EvalType() != et {
+			return types.Datum{}, false
+		}
+		if retType.GetType() == mysql.TypeFloat {
+			// A FLOAT result is materialized as float32, which can make distinct
+			// float64 literals equal. Rounding preserves order, so comparing the
+			// rounded values is conservative.
+			var d types.Datum
+			d.SetFloat64(float64(float32(c.Value.GetFloat64())))
+			return d, true
+		}
+		return c.Value, true
+	}
+	return types.Datum{}, false
 }
 
 func findBestTask4LogicalTableDual(lp base.LogicalPlan, prop *property.PhysicalProperty, planCounter *base.PlanCounterTp, opt *optimizetrace.PhysicalOptimizeOp) (base.Task, int64, error) {
@@ -541,26 +679,15 @@ func findBestTask(lp base.LogicalPlan, prop *property.PhysicalProperty, planCoun
 	var hintWorksWithProp bool
 	// Maybe the plan can satisfy the required property,
 	// so we try to get the task without the enforced sort first.
-<<<<<<< HEAD
-	plansFitsProp, hintWorksWithProp, err = p.Self().ExhaustPhysicalPlans(newProp)
-	if err != nil {
-		return nil, 0, err
-=======
-	exhaustObj := self
-	if ge != nil {
-		exhaustObj = ge
-	}
-	if newProp.HasNullsHigh() && !canPassNullsHighProp(self) {
+	if newProp.HasNullsHigh() && !canPassNullsHighProp(p.Self()) {
 		// Only a DataSource can provide NULLs-high order without a Sort, through
 		// the operators that canPassNullsHighProp allows in between.
 		hintWorksWithProp = true
 	} else {
-		// make sure call ExhaustPhysicalPlans over GE or Self, rather than the BaseLogicalPlan.
-		plansFitsProp, hintWorksWithProp, err = exhaustPhysicalPlans(exhaustObj, newProp)
+		plansFitsProp, hintWorksWithProp, err = p.Self().ExhaustPhysicalPlans(newProp)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
->>>>>>> 36e8a30ec43 (planner, executor: avoid the sort for ORDER BY col IS NULL, col and CASE WHEN col IS NULL with an index (#72700))
 	}
 	if !hintWorksWithProp && !newProp.IsSortItemEmpty() {
 		// If there is a hint in the plan and the hint cannot satisfy the property,
@@ -1184,14 +1311,7 @@ func matchProperty(ds *logicalop.DataSource, path *util.AccessPath, prop *proper
 			return property.PropNotMatched, nil
 		}
 	}
-<<<<<<< HEAD
-	if len(groupByColIdxs) > 0 {
-		groups, err := GroupRangesByCols(path.Ranges, groupByColIdxs)
-=======
 	if len(groupByColIdxs) > 0 || len(nullsHighColIdxs) > 0 {
-		if prop.SkipScanInfo != nil {
-			return property.PropNotMatched, nil
-		}
 		// Ranges on correlated columns are placeholders here and are not single values yet. They are rebuilt
 		// from the outer row, and checked by GroupRangesByCols, when the executor opens the scan.
 		checkPoints := true
@@ -1214,7 +1334,6 @@ func matchProperty(ds *logicalop.DataSource, path *util.AccessPath, prop *proper
 			}
 		}
 		groups, err := groupRangesByCols(path.Ranges, groupByColIdxs, nullsHighColIdxs, checkPoints)
->>>>>>> 36e8a30ec43 (planner, executor: avoid the sort for ORDER BY col IS NULL, col and CASE WHEN col IS NULL with an index (#72700))
 		if err != nil {
 			return property.PropNotMatched, nil
 		}

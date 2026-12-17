@@ -1024,15 +1024,9 @@ func adaptiveLimitIndexLookupMayNeedMergeSort(indexLookup *IndexLookUpExecutor) 
 	if len(indexLookup.idxPlans) == 0 {
 		return true
 	}
-<<<<<<< HEAD
-	// Correlated access can rebuild groupedRanges from GroupByColIdxs in Open.
-	indexScan, ok := indexLookup.idxPlans[0].(*plannercore.PhysicalIndexScan)
-	return !ok || len(indexScan.GroupByColIdxs) > 0
-=======
 	// Correlated access can rebuild groupedRanges from GroupByColIdxs and NullsHighColIdxs in Open.
-	indexScan, ok := indexLookup.idxPlans[0].(*physicalop.PhysicalIndexScan)
+	indexScan, ok := indexLookup.idxPlans[0].(*plannercore.PhysicalIndexScan)
 	return !ok || len(indexScan.GroupByColIdxs) > 0 || len(indexScan.NullsHighColIdxs) > 0
->>>>>>> 36e8a30ec43 (planner, executor: avoid the sort for ORDER BY col IS NULL, col and CASE WHEN col IS NULL with an index (#72700))
 }
 
 func (b *executorBuilder) buildPrepare(v *plannercore.Prepare) exec.Executor {

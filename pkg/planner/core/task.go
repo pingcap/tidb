@@ -1020,15 +1020,7 @@ func (p *PhysicalTopN) pushLimitDownToTiDBCop(copTsk *CopTask) (base.Task, bool)
 	if !ok {
 		return nil, false
 	}
-<<<<<<< HEAD
-	if len(colsProp.SortItems) != 1 || !colsProp.SortItems[0].Col.Equal(p.SCtx().GetExprCtx().GetEvalCtx(), tblScan.HandleCols.GetCol(0)) {
-=======
-	// For cluster tables, HandleCols may be nil. Skip this optimization if HandleCols is not available.
-	if tblScan.HandleCols == nil {
-		return nil, false
-	}
 	if len(colsProp.SortItems) != 1 || colsProp.SortItems[0].NullsHigh || !colsProp.SortItems[0].Col.Equal(p.SCtx().GetExprCtx().GetEvalCtx(), tblScan.HandleCols.GetCol(0)) {
->>>>>>> 36e8a30ec43 (planner, executor: avoid the sort for ORDER BY col IS NULL, col and CASE WHEN col IS NULL with an index (#72700))
 		return nil, false
 	}
 	if selOnTblScan != nil && tblScan.StatsInfo().RowCount > 0 {
