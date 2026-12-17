@@ -16,7 +16,7 @@ use std::time::SystemTime;
 
 use crate::proto::tikvpb;
 use futures::FutureExt;
-use rand::Rng;
+use rand::RngExt;
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 
@@ -2261,7 +2261,7 @@ impl BatchCommandsDispatcher {
                     }
                     let mut policy = BatchCollectionPolicy::from_config(&config);
                     let initial_inspect_age = Duration::from_nanos(
-                        rand::thread_rng().gen_range(
+                        rand::rng().random_range(
                             0..u64::try_from(BATCH_REQUEST_INSPECT_INTERVAL.as_nanos())
                                 .expect("batch inspection interval fits u64 nanoseconds"),
                         ),

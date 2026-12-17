@@ -21,8 +21,8 @@ tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-objstore-recording = { path = "../tidb-objstore-recording" }
 tidb-oss-sdk = { path = "../tidb-oss-sdk" }
 tidb-azure-sdk = { path = "../tidb-azure-sdk" }
-hmac = "0.12"
-sha1 = "0.10"
+hmac = "0.13"
+sha1 = { workspace = true }
 quick-xml = { version = "0.38", features = ["serialize"] }
 url = "2"
 percent-encoding = "2"

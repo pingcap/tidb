@@ -17,7 +17,7 @@ failpoints = []
 
 [dependencies]
 tidb-goruntime = { path = "../tidb-goruntime" }
-fail = "0.4"
+fail = "0.5"
 tidb-go-strconv = { path = "../tidb-go-strconv" }
 
 [dev-dependencies]

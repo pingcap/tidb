@@ -15,7 +15,7 @@ tidb-goruntime = { path = "../tidb-goruntime" }
 pprof = "0.15"
 prost.workspace = true
 flate2 = "1"
-nix = { version = "0.26", default-features = false, features = ["pthread"] }
+nix = { workspace = true, features = ["pthread"] }
 tidb-proto = { path = "../tidb-proto" }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-metrics = { path = "../tidb-metrics" }

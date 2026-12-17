@@ -1,6 +1,6 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go OSS SDK `signer.SignerV4`, used by `ossstore.NewOSSStorage`.
-use hmac::Mac;
+use hmac::{KeyInit as _, Mac};
 use sha2::Digest;
 /// Go `signer.escapePath`: URI encoding retains separators; query encoding does not.
 fn escape(value: &str, separator: bool) -> String {

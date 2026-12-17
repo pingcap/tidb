@@ -120,7 +120,8 @@ errno = { version = "=0.3.14", features = ["std"] }
 etcd-client = { version = "=0.19.0", default-features = false, features = ["tls"] }
 event-listener = { version = "=5.4.2", features = ["parking", "std"] }
 event-listener-strategy = { version = "=0.5.4", default-features = false, features = ["std"] }
-fail = { version = "=0.4.0", default-features = false, features = ["failpoints"] }
+fail-0_4_0 = { version = "=0.4.0", default-features = false, features = ["failpoints"], package = "fail" }
+fail-0_5_1 = { version = "=0.5.1", default-features = false, features = ["failpoints"], package = "fail" }
 fancy-regex = { version = "=0.19.0", features = ["perf", "std", "unicode", "variable-lookbehinds"] }
 farmhash = { version = "=1.1.5", default-features = false }
 findshlibs = { version = "=0.10.2", default-features = false }
@@ -205,7 +206,8 @@ lock_api = { version = "=0.4.14", features = ["atomic_usize"] }
 log = { version = "=0.4.33", default-features = false, features = ["kv", "kv_serde", "kv_std", "serde", "serde_core", "std", "value-bag"] }
 lz4_flex = { version = "=0.13.2", default-features = false, features = ["frame", "std"] }
 matchit = { version = "=0.8.4" }
-md-5 = { version = "=0.10.6", features = ["std"] }
+md-5-0_10_6 = { version = "=0.10.6", features = ["std"], package = "md-5" }
+md-5-0_11_0 = { version = "=0.11.0", features = ["alloc", "oid"], package = "md-5" }
 memmap2 = { version = "=0.9.12", default-features = false }
 memoffset = { version = "=0.9.1" }
 micromap = { version = "=0.3.0" }
@@ -214,7 +216,7 @@ miniz_oxide = { version = "=0.9.1", features = ["simd", "simd-adler32", "with-al
 mio = { version = "=1.2.2", default-features = false, features = ["net", "os-ext", "os-poll"] }
 native-tls = { version = "=0.2.18", features = ["vendored"] }
 nix-0_26_4 = { version = "=0.26.4", default-features = false, features = ["fs", "process", "pthread", "signal"], package = "nix" }
-nix-0_31_3 = { version = "=0.31.3", features = ["feature", "fs", "memoffset", "net", "process", "resource", "sched", "signal", "socket", "user"], package = "nix" }
+nix-0_31_3 = { version = "=0.31.3", features = ["feature", "fs", "memoffset", "net", "process", "pthread", "resource", "sched", "signal", "socket", "user"], package = "nix" }
 nom = { version = "=7.1.3", features = ["alloc", "std"] }
 num = { version = "=0.4.3", default-features = false, features = ["num-bigint", "std"] }
 num-bigint = { version = "=0.4.8", features = ["std"] }
@@ -257,7 +259,8 @@ prometheus-0_13_4 = { version = "=0.13.4", default-features = false, features = 
 prometheus-0_14_0 = { version = "=0.14.0", default-features = false, package = "prometheus" }
 prost-0_13_5 = { version = "=0.13.5", features = ["derive", "prost-derive", "std"], package = "prost" }
 prost-0_14_4 = { version = "=0.14.4", features = ["derive", "std"], package = "prost" }
-prost-reflect = { version = "=0.15.3", default-features = false }
+prost-reflect-0_15_3 = { version = "=0.15.3", default-features = false, package = "prost-reflect" }
+prost-reflect-0_16_5 = { version = "=0.16.5", default-features = false, package = "prost-reflect" }
 prost-types-0_13_5 = { version = "=0.13.5", features = ["std"], package = "prost-types" }
 prost-types-0_14_4 = { version = "=0.14.4", features = ["std"], package = "prost-types" }
 protobuf = { version = "=2.28.0", default-features = false }

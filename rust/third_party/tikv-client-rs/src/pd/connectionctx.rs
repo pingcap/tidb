@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use rand::Rng;
+use rand::RngExt;
 
 use crate::async_util::Cancellation;
 
@@ -183,10 +183,10 @@ impl<T> Manager<T> {
             .connections
             .read()
             .expect("PD connection manager poisoned");
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let mut selected = None;
         for (index, connection) in connections.values().enumerate() {
-            if rng.gen_range(0..=index) == 0 {
+            if rng.random_range(0..=index) == 0 {
                 selected = Some(connection);
             }
         }

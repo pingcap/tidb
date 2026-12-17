@@ -464,13 +464,13 @@ etcd-client = { version = "0.19", features = ["tls"] }
 # calls Go's crypto/md5, crypto/sha1, crypto/sha256): the RustCrypto
 # crates are the standard, audited implementations of the SAME algorithms
 # — hand-rolling cryptographic hashes would be the higher-risk choice.
-md-5 = "0.10"
-sha1 = "0.10"
-sha2 = "0.10"
+md-5 = "0.11"
+sha1 = "0.11"
+sha2 = "0.11"
 # Authentication compares password-equivalent hashes in constant time and
 # obtains handshake entropy directly from the operating system.
 subtle = "2.6"
-getrandom = "0.3"
+getrandom = "0.4"
 # Safe process signal delivery for bounded SQL-node graceful shutdown.
 ctrlc = { version = "3.4", features = ["termination"] }
 signal-hook = { version = "0.3" }
@@ -538,15 +538,16 @@ num-traits = "0.2"
 # ownership model in the Rust value layer while retaining heap fallback for
 # the full DECIMAL precision range.
 smallvec = { version = "1", features = ["union"] }
-# `pkg/util/hack` reaches into Go's private Swiss-map ABI to account for the
-# allocation behind a map. Rust's standard HashMap deliberately hides that
-# layout. Pin hashbrown, the table implementation, so the Rust transcreation
-# can account for its allocation without guessing at std internals.
-hashbrown = "=0.15.5"
+# The table behind std's HashMap, used directly for what std does not expose:
+# `HashTable` (sets and maps keyed by stored values) and raw entries (look up
+# by a borrowed key and insert on a miss with one hash). The version is the one
+# `indexmap` already links, so the binary carries a single copy. `pkg/util/hack`'s
+# map accounting models Go's Swiss-map geometry and reads no hashbrown layout.
+hashbrown = "0.17"
 # Hashbrown's own seedable builder lets `MockSeedForTest` alter the real hash
 # distribution, rather than storing a test-only marker disconnected from map
 # behavior.
-foldhash = "=0.1.5"
+foldhash = "0.2"
 # Inbound TLS on the MySQL port (Go's `pkg/server`: `crypto/tls` +
 # `tls.LoadX509KeyPair`, with a self-signed pair generated under `auto-tls`).
 # rustls is already in this lockfile through the TiKV client's gRPC transport,

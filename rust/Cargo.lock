@@ -222,12 +222,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "async-task"
-version = "4.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba73fde82d895a41b0f864a3657264424d9804474e343edc5ca2a4a804218736"
-
-[[package]]
 name = "async-trait"
 version = "0.1.89"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1620,6 +1614,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fail"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe5e43d0f78a42ad591453aedb1d7ae631ce7ee445c7643691055a9ed8d3b01c"
+dependencies = [
+ "log",
+ "once_cell",
+ "rand 0.8.7",
+]
+
+[[package]]
 name = "fancy-regex"
 version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2738,6 +2743,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "md-5"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
+dependencies = [
+ "cfg-if",
+ "digest 0.11.3",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3023,7 +3038,7 @@ dependencies = [
  "http-body 1.1.0",
  "jiff",
  "log",
- "md-5",
+ "md-5 0.10.6",
  "percent-encoding",
  "quick-xml 0.38.4",
  "reqsign",
@@ -3517,6 +3532,16 @@ checksum = "37587d5a8a1b3dc9863403d084fc2254b91ab75a702207098837950767e2260b"
 dependencies = [
  "prost 0.13.5",
  "prost-types 0.13.5",
+]
+
+[[package]]
+name = "prost-reflect"
+version = "0.16.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01b80ea363c31af2de2b92e3c07ed1156628f7838c4afb4df75ee78a37fedbd1"
+dependencies = [
+ "prost 0.14.4",
+ "prost-types 0.14.4",
 ]
 
 [[package]]
@@ -5283,7 +5308,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "chrono",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "hex",
  "memchr",
  "prost 0.14.4",
@@ -5291,7 +5316,7 @@ dependencies = [
  "reqwest 0.13.4",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "tempfile",
  "tidb-allocator-stats",
  "tidb-ast",
@@ -5810,7 +5835,7 @@ name = "tidb-cpuprofile"
 version = "0.0.0"
 dependencies = [
  "flate2",
- "nix 0.26.4",
+ "nix 0.31.3",
  "pprof",
  "prost 0.14.4",
  "tidb-dev-unify",
@@ -5871,7 +5896,7 @@ dependencies = [
  "ryu",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "simdutf8",
  "smallvec",
  "smol_str",
@@ -6657,7 +6682,6 @@ dependencies = [
  "async-recursion",
  "async-stream",
  "async-stream-impl",
- "async-task",
  "async-trait",
  "asyncband",
  "atomic-waker",
@@ -6773,7 +6797,7 @@ dependencies = [
  "etcd-client",
  "event-listener",
  "event-listener-strategy",
- "fail",
+ "fail 0.4.0",
  "fancy-regex",
  "farmhash",
  "fastrand",
@@ -6870,7 +6894,7 @@ dependencies = [
  "log",
  "lz4_flex",
  "matchit",
- "md-5",
+ "md-5 0.10.6",
  "memchr",
  "memmap2",
  "memoffset",
@@ -6939,7 +6963,7 @@ dependencies = [
  "prost-build",
  "prost-derive 0.13.5",
  "prost-derive 0.14.4",
- "prost-reflect",
+ "prost-reflect 0.15.3",
  "prost-types 0.13.5",
  "prost-types 0.14.4",
  "protobuf",
@@ -7137,8 +7161,8 @@ dependencies = [
 name = "tidb-disjointset"
 version = "0.0.0"
 dependencies = [
- "foldhash 0.1.5",
- "hashbrown 0.15.5",
+ "foldhash 0.2.0",
+ "hashbrown 0.17.1",
  "tidb-dev-unify",
  "tidb-jemalloc",
  "version_check",
@@ -7228,7 +7252,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "chrono-tz",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "prometheus 0.14.0",
  "reqwest 0.13.4",
  "serde",
@@ -7562,7 +7586,7 @@ name = "tidb-domain-serverinfo"
 version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "security-framework",
  "serde",
  "serde_json",
@@ -7721,7 +7745,7 @@ name = "tidb-dxf"
 version = "0.0.0"
 dependencies = [
  "chrono",
- "rand 0.8.7",
+ "rand 0.10.2",
  "serde",
  "serde_json",
  "tidb-dev-unify",
@@ -8211,7 +8235,7 @@ name = "tidb-dxf-metering"
 version = "0.0.0"
 dependencies = [
  "flate2",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "serde_json",
  "tempfile",
  "tidb-config-configtypes",
@@ -8579,7 +8603,7 @@ name = "tidb-encrypt"
 version = "0.0.0"
 dependencies = [
  "aes 0.9.1",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "tidb-checksum",
  "tidb-dev-unify",
  "tidb-encrypt",
@@ -8661,7 +8685,7 @@ dependencies = [
  "reqwest 0.13.4",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "signal-hook",
  "smallvec",
  "snap",
@@ -8760,7 +8784,6 @@ dependencies = [
  "tidb-memory",
  "tidb-memoryusagealarm",
  "tidb-meta",
- "tidb-meta-masking",
  "tidb-metabuild",
  "tidb-metadef",
  "tidb-metrics",
@@ -9606,10 +9629,10 @@ dependencies = [
  "chrono-tz",
  "crc32fast",
  "flate2",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "jiff",
  "jsonschema",
- "md-5",
+ "md-5 0.11.0",
  "memchr",
  "prost 0.14.4",
  "regex",
@@ -9911,7 +9934,7 @@ dependencies = [
 name = "tidb-failpoint"
 version = "0.0.0"
 dependencies = [
- "fail",
+ "fail 0.5.1",
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-go-strconv",
@@ -9924,7 +9947,7 @@ name = "tidb-fastrand"
 version = "0.0.0"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "tidb-dev-unify",
  "tidb-jemalloc",
 ]
@@ -10052,7 +10075,7 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "chrono",
- "fail",
+ "fail 0.5.1",
  "serde_json",
  "tidb-allocator-stats",
  "tidb-breakpoint",
@@ -10263,7 +10286,6 @@ dependencies = [
 name = "tidb-goruntime"
 version = "0.0.0"
 dependencies = [
- "async-task",
  "bytes",
  "corosensei",
  "crossbeam-channel",
@@ -10271,9 +10293,7 @@ dependencies = [
  "itoa",
  "libc",
  "lock_api",
- "mio",
  "parking_lot",
- "rustix 1.1.4",
  "serde",
  "serde_json",
  "simdutf8",
@@ -10288,8 +10308,8 @@ dependencies = [
 name = "tidb-hack"
 version = "0.0.0"
 dependencies = [
- "foldhash 0.1.5",
- "hashbrown 0.15.5",
+ "foldhash 0.2.0",
+ "hashbrown 0.17.1",
  "memchr",
  "tidb-dev-unify",
  "tidb-jemalloc",
@@ -10326,7 +10346,7 @@ dependencies = [
 name = "tidb-infoschema"
 version = "0.0.0"
 dependencies = [
- "foldhash 0.1.5",
+ "foldhash 0.2.0",
  "indexmap",
  "serde_json",
  "tidb-allocator-stats",
@@ -10902,13 +10922,9 @@ dependencies = [
  "bytes",
  "chrono",
  "futures",
- "hashbrown 0.15.5",
- "hyper 1.10.1",
- "hyper-util",
+ "hashbrown 0.17.1",
  "prost 0.14.4",
  "reqwest 0.13.4",
- "rustls",
- "rustls-pemfile 2.2.0",
  "serde",
  "serde_json",
  "smallvec",
@@ -10952,9 +10968,7 @@ dependencies = [
  "tidb-vardef",
  "tikv-client",
  "tokio",
- "tokio-rustls",
  "tonic",
- "tonic-prost",
 ]
 
 [[package]]
@@ -10962,7 +10976,7 @@ name = "tidb-kvcache"
 version = "0.0.0"
 dependencies = [
  "foldhash 0.2.0",
- "hashbrown 0.15.5",
+ "hashbrown 0.17.1",
  "tidb-allocator-stats",
  "tidb-cgroup",
  "tidb-dev-unify",
@@ -11210,7 +11224,7 @@ name = "tidb-lightning-membuf"
 version = "0.0.0"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "tidb-dev-unify",
  "tidb-goruntime",
  "tidb-jemalloc",
@@ -11395,7 +11409,7 @@ name = "tidb-master-key"
 version = "0.0.0"
 dependencies = [
  "aes 0.9.1",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "tempfile",
  "tidb-dev-unify",
  "tidb-goruntime",
@@ -11652,7 +11666,6 @@ dependencies = [
 name = "tidb-metrics"
 version = "0.0.0"
 dependencies = [
- "prometheus 0.13.4",
  "prometheus 0.14.0",
  "serde",
  "serde_json",
@@ -11668,7 +11681,7 @@ version = "0.0.0"
 dependencies = [
  "chrono",
  "chrono-tz",
- "foldhash 0.1.5",
+ "foldhash 0.2.0",
  "memchr",
  "serde",
  "serde_json",
@@ -11850,7 +11863,7 @@ dependencies = [
  "chrono",
  "flate2",
  "hex",
- "hmac 0.12.1",
+ "hmac 0.13.0",
  "http 1.4.2",
  "opendal",
  "percent-encoding",
@@ -11861,8 +11874,8 @@ dependencies = [
  "rustix 1.1.4",
  "serde",
  "serde_json",
- "sha1 0.10.7",
- "sha2 0.10.9",
+ "sha1 0.11.0",
+ "sha2 0.11.1",
  "snap",
  "tempfile",
  "tidb-ast",
@@ -11911,7 +11924,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "hex",
- "hmac 0.12.1",
+ "hmac 0.13.0",
  "http 1.4.2",
  "opendal",
  "percent-encoding",
@@ -11923,8 +11936,8 @@ dependencies = [
  "reqwest 0.12.28",
  "reqwest 0.13.4",
  "serde_json",
- "sha1 0.10.7",
- "sha2 0.10.9",
+ "sha1 0.11.0",
+ "sha2 0.11.1",
  "tidb-dev-unify",
  "tidb-goruntime",
  "tidb-jemalloc",
@@ -11978,8 +11991,8 @@ name = "tidb-parser"
 version = "0.0.0"
 dependencies = [
  "encoding_rs",
- "getrandom 0.3.4",
- "sha1 0.10.7",
+ "getrandom 0.4.3",
+ "sha1 0.11.0",
  "sha2 0.11.1",
  "subtle",
  "tidb-ast",
@@ -12132,7 +12145,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "tidb-allocator-stats",
  "tidb-ast",
  "tidb-cgroup",
@@ -13536,7 +13549,7 @@ dependencies = [
  "base64 0.22.1",
  "crc32fast",
  "flate2",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-gocontext",
@@ -13638,7 +13651,7 @@ dependencies = [
 name = "tidb-resourcemanager"
 version = "0.0.0"
 dependencies = [
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "prometheus 0.14.0",
  "tidb-allocator-stats",
  "tidb-breakpoint",
@@ -13712,7 +13725,7 @@ dependencies = [
 name = "tidb-resourcemanager-pool-workerpool"
 version = "0.0.0"
 dependencies = [
- "rand 0.8.7",
+ "rand 0.10.2",
  "tidb-allocator-stats",
  "tidb-breakpoint",
  "tidb-build-tags",
@@ -13790,7 +13803,7 @@ name = "tidb-ristretto"
 version = "0.0.0"
 dependencies = [
  "arc-swap",
- "foldhash 0.1.5",
+ "foldhash 0.2.0",
  "parking_lot",
  "rand 0.10.2",
  "tidb-dev-unify",
@@ -14070,8 +14083,8 @@ dependencies = [
  "rustls-pemfile 2.2.0",
  "serde",
  "serde_json",
- "sha1 0.10.7",
- "sha2 0.10.9",
+ "sha1 0.11.0",
+ "sha2 0.11.1",
  "signal-hook",
  "tempfile",
  "tidb-allocator-stats",
@@ -14355,8 +14368,8 @@ dependencies = [
  "rustix 1.1.4",
  "serde",
  "serde_json",
- "sha1 0.10.7",
- "sha2 0.10.9",
+ "sha1 0.11.0",
+ "sha2 0.11.1",
  "subtle",
  "tempfile",
  "tidb-allocator-stats",
@@ -14855,8 +14868,8 @@ dependencies = [
 name = "tidb-set"
 version = "0.0.0"
 dependencies = [
- "foldhash 0.1.5",
- "hashbrown 0.15.5",
+ "foldhash 0.2.0",
+ "hashbrown 0.17.1",
  "tidb-allocator-stats",
  "tidb-cgroup",
  "tidb-datatype",
@@ -15040,7 +15053,7 @@ version = "0.0.0"
 dependencies = [
  "chrono",
  "chrono-tz",
- "hashbrown 0.15.5",
+ "hashbrown 0.17.1",
  "tidb-allocator-stats",
  "tidb-ast",
  "tidb-breakpoint",
@@ -15295,7 +15308,7 @@ name = "tidb-stats-handle-autoanalyze-priorityqueue"
 version = "0.0.0"
 dependencies = [
  "chrono",
- "hashbrown 0.15.5",
+ "hashbrown 0.17.1",
  "serde",
  "serde_json",
  "tidb-allocator-stats",
@@ -15445,7 +15458,7 @@ dependencies = [
 name = "tidb-stats-handle-cache-internal-lfu"
 version = "0.0.0"
 dependencies = [
- "foldhash 0.1.5",
+ "foldhash 0.2.0",
  "rand 0.10.2",
  "tidb-allocator-stats",
  "tidb-cgroup",
@@ -16166,7 +16179,6 @@ dependencies = [
  "chrono",
  "tidb-ast",
  "tidb-dev-unify",
- "tidb-errno",
  "tidb-failpoint",
  "tidb-goruntime",
  "tidb-jemalloc",
@@ -16617,7 +16629,7 @@ dependencies = [
 name = "tidb-table-filter"
 version = "0.0.0"
 dependencies = [
- "hashbrown 0.15.5",
+ "hashbrown 0.17.1",
  "regex",
  "serde",
  "serde_json",
@@ -16871,7 +16883,7 @@ dependencies = [
 name = "tidb-terror-identity"
 version = "0.0.0"
 dependencies = [
- "foldhash 0.1.5",
+ "foldhash 0.2.0",
  "memchr",
  "tidb-dev-unify",
  "tidb-jemalloc",
@@ -16961,7 +16973,7 @@ version = "0.0.0"
 dependencies = [
  "chrono",
  "chrono-tz",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "tidb-allocator-stats",
  "tidb-cgroup",
  "tidb-copr",
@@ -17251,7 +17263,7 @@ dependencies = [
 name = "tidb-tracing"
 version = "0.0.0"
 dependencies = [
- "foldhash 0.1.5",
+ "foldhash 0.2.0",
  "serde",
  "tidb-config-kerneltype",
  "tidb-dev-unify",
@@ -18096,7 +18108,7 @@ dependencies = [
  "crossbeam-utils",
  "derive-new",
  "either",
- "fail",
+ "fail 0.5.1",
  "farmhash",
  "futures",
  "hyper 1.10.1",
@@ -18106,13 +18118,13 @@ dependencies = [
  "openssl",
  "parking_lot",
  "pin-project",
- "prometheus 0.13.4",
+ "prometheus 0.14.0",
  "prost 0.14.4",
- "prost-reflect",
+ "prost-reflect 0.16.5",
  "prost-types 0.14.4",
- "rand 0.8.7",
+ "rand 0.10.2",
  "regex",
- "reqwest 0.11.27",
+ "reqwest 0.13.4",
  "rustls",
  "rustls-pemfile 2.2.0",
  "semver",
@@ -18120,7 +18132,7 @@ dependencies = [
  "serde_derive",
  "serde_json",
  "take_mut",
- "thiserror 1.0.69",
+ "thiserror 2.0.19",
  "tikv-client-kvproto",
  "tokio",
  "tonic",

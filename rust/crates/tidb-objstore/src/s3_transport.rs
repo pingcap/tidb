@@ -17,7 +17,7 @@
 //! (`options.Acl`), and `s3store.NewKS3Storage`'s KS3 SDK V2 signature in
 //! place of SigV4.
 use base64::Engine;
-use hmac::Mac;
+use hmac::{KeyInit as _, Mac};
 use http::{HeaderMap, Request, Response};
 use opendal::raw::{HttpBody, HttpClient, HttpFetch};
 use std::sync::Arc;

@@ -21,9 +21,9 @@ reqwest.workspace = true
 reqwest12 = { package = "reqwest", version = "0.12.24", default-features = false, features = ["rustls-tls"] }
 opendal = { version = "=0.55.0", features = ["services-oss"] }
 http = "1"
-hmac = "0.12"
-sha2 = "0.10"
-sha1 = "0.10"
+hmac = "0.13"
+sha2 = { workspace = true }
+sha1 = { workspace = true }
 base64 = "0.22"
 serde_json.workspace = true
 uuid = { version = "1", features = ["v4"] }

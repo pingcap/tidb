@@ -16,7 +16,7 @@ use arc_swap::ArcSwapOption;
 use crate::retry::RetryConfig;
 
 use crate::kv::ReplicaReadType;
-use rand::seq::SliceRandom;
+use rand::seq::IndexedRandom;
 
 pub(crate) const SLOW_SCORE_THRESHOLD: u64 = 80;
 const SLOW_SCORE_INITIAL: u64 = 1;
@@ -868,7 +868,7 @@ impl MixedReplicaSelection {
     /// deliberately randomizes only candidates with the same highest score.
     pub fn choose(self, replicas: &[ReplicaCandidate]) -> Option<ReplicaCandidate> {
         let (_, tied) = self.highest_scored(replicas);
-        tied.choose(&mut rand::thread_rng()).copied().copied()
+        tied.choose(&mut rand::rng()).copied().copied()
     }
 
     fn score(self, replica: &ReplicaCandidate) -> Option<u8> {

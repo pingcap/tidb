@@ -9,7 +9,7 @@
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use async_trait::async_trait;
-use rand::Rng;
+use rand::RngExt;
 
 use super::dispatcher::{TsoDispatcher, TsoServiceProvider};
 use super::request::Request;
@@ -408,7 +408,7 @@ impl CliCore {
             return None;
         }
         for _ in 0..urls.len() {
-            let url = urls[rand::thread_rng().gen_range(0..urls.len())].clone();
+            let url = urls[rand::rng().random_range(0..urls.len())].clone();
             let Ok(channel) = self.svc_discovery.get_or_create_grpc_conn(&url).await else {
                 continue;
             };

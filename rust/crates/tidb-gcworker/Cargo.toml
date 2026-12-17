@@ -57,7 +57,7 @@ tidb-kv = { path = "../tidb-kv" }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-planner-init = { path = "../tidb-planner-init" }
-fail = { version = "0.4", features = ["failpoints"] }
+fail = { version = "0.5", features = ["failpoints"] }
 # Go's `tikvclient/...` failpoints, which the GC tests enable.
 tikv-client = { workspace = true, features = ["failpoints"] }
 tidb-unistore = { path = "../tidb-unistore", features = ["test-util"] }

@@ -71,8 +71,8 @@ chrono = { workspace = true }
 chrono-tz = { workspace = true }
 jiff = { version = "0.2", features = ["tzdb-bundle-always"] }
 regex = { workspace = true }
-sha1 = "0.11"
-sha2 = "0.11"
+sha1 = { workspace = true }
+sha2 = { workspace = true }
 serde_json = { workspace = true }
 jsonschema = { workspace = true }
 reqwest = { workspace = true }

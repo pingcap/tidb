@@ -15,7 +15,7 @@ use crate::async_util::Cancellation;
 use crate::error::{QueryInterruptedWithSignalError, StaticError, MISMATCH_CLUSTER_ID};
 use crate::kv::Variables;
 use crate::proto::errorpb;
-use rand::{thread_rng, Rng};
+use rand::RngExt;
 
 /// Maximum number of recent retry errors retained for exhaustion diagnostics.
 pub const MAX_RECORD_BACKOFF_ERR_COUNT: usize = 3;
@@ -930,13 +930,13 @@ impl RetryBackoffer {
         let exponential = base
             .saturating_mul(2u64.saturating_pow(state.attempts))
             .min(config.cap_ms);
-        let mut rng = thread_rng();
+        let mut rng = rand::rng();
         match config.jitter {
             Jitter::No => exponential,
-            Jitter::Full => rng.gen_range(0..exponential),
-            Jitter::Equal => exponential / 2 + rng.gen_range(0..(exponential / 2).max(1)),
+            Jitter::Full => rng.random_range(0..exponential),
+            Jitter::Equal => exponential / 2 + rng.random_range(0..(exponential / 2).max(1)),
             Jitter::Decorrelated => rng
-                .gen_range(base..state.last_sleep_ms.saturating_mul(3).max(base + 1))
+                .random_range(base..state.last_sleep_ms.saturating_mul(3).max(base + 1))
                 .min(config.cap_ms),
         }
     }
