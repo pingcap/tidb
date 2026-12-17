@@ -44,6 +44,32 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestCreateMaterializedViewSumRequiresStrictMode(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int not null, b int not null)")
+	tk.MustExec("create materialized view log on t (a,b)")
+	for _, mode := range []string{"STRICT_TRANS_TABLES", "STRICT_ALL_TABLES"} {
+		tk.MustExec("set sql_mode = '" + mode + "'")
+		tk.MustExec("create materialized view mv_strict_sum (a, s, cnt) as select a, sum(b), count(*) from t group by a")
+		tk.MustQuery("show warnings").Check(testkit.Rows())
+		tk.MustExec("drop materialized view mv_strict_sum")
+	}
+
+	tk.MustExec("set sql_mode = ''")
+	tk.MustExec("create materialized view mv_no_sum (a, cnt) as select a, count(*) from t group by a")
+	tk.MustQuery("show warnings").Check(testkit.Rows())
+
+	require.ErrorContains(t, tk.ExecToErr("create materialized view mv_sum (a, s, cnt) as select a, sum(b), count(*) from t group by a"), "SUM requires strict SQL mode")
+
+	tk.MustExec("set sql_mode = 'NO_UNSIGNED_SUBTRACTION'")
+	const createMV = "create materialized view mv_multi_sum (a, sa, sb, cnt) as select a, SUM(a), sum(b), count(*) from t group by a"
+	require.ErrorContains(t, tk.ExecToErr(createMV), "SUM requires strict SQL mode")
+	tk.MustExec("set sql_mode = 'STRICT_TRANS_TABLES'")
+	tk.MustExec(createMV)
+}
+
 func TestCreateMaterializedViewIfNotExists(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := testkit.NewTestKit(t, store)

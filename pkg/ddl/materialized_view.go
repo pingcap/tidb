@@ -353,6 +353,11 @@ func (e *executor) CreateMaterializedView(ctx sessionctx.Context, s *ast.CreateM
 	if err != nil {
 		return err
 	}
+	// FAST refresh uses the stored SUM as its starting point. Clipping it on overflow
+	// would lose information needed by subsequent refreshes.
+	if queryAnalysis.HasSum && !sessionVars.SQLMode.HasStrictMode() {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW with SUM requires strict SQL mode (STRICT_TRANS_TABLES or STRICT_ALL_TABLES)")
+	}
 	groupByInfos := queryAnalysis.GroupByInfos
 	normalizeMVDefinitionHintDBNames(s.Select, schemaName)
 
@@ -1863,6 +1868,7 @@ type mviewGroupByInfo struct {
 type mviewQueryAnalysis struct {
 	GroupByInfos []mviewGroupByInfo
 	GroupByCols  []string
+	HasSum       bool
 	HasMinOrMax  bool
 }
 
@@ -1966,6 +1972,7 @@ func validateCreateMaterializedViewQuery(
 
 	selectColIdx := make(map[string]int, len(sel.Fields.Fields))
 	hasCountStarOrOne := false
+	hasSum := false
 	hasMinOrMax := false
 	for i, f := range sel.Fields.Fields {
 		if f.WildCard != nil {
@@ -2029,6 +2036,7 @@ func validateCreateMaterializedViewQuery(
 					return nil, err
 				}
 				if aggFunc == ast.AggFuncSum {
+					hasSum = true
 					tp := baseColMap[colName].GetType()
 					if types.IsTypeTime(tp) || tp == mysql.TypeDuration {
 						return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW does not support SUM on DATE/DATETIME/TIMESTAMP/TIME column")
@@ -2086,6 +2094,7 @@ func validateCreateMaterializedViewQuery(
 	return &mviewQueryAnalysis{
 		GroupByInfos: groupByInfos,
 		GroupByCols:  groupByCols,
+		HasSum:       hasSum,
 		HasMinOrMax:  hasMinOrMax,
 	}, nil
 }

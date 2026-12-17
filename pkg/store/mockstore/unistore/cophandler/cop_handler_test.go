@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/pingcap/badger"
 	"github.com/pingcap/badger/y"
@@ -35,6 +36,7 @@ import (
 	"github.com/pingcap/tidb/pkg/store/mockstore/unistore/tikv/mvcc"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/codec"
 	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/rowcodec"
@@ -386,6 +388,26 @@ func TestClosureExecutor(t *testing.T) {
 	_, rowCount, err := buildExecutorsAndExecute(dagCtx, dagRequest)
 	require.NoError(t, err)
 	require.Equal(t, 0, rowCount)
+}
+
+func TestDefaultEncodingWideDecimal(t *testing.T) {
+	ft := types.NewFieldType(mysql.TypeNewDecimal)
+	ft.SetFlen(65)
+	ft.SetDecimal(30)
+	fields := []*types.FieldType{ft}
+	chk := chunk.NewChunkWithCapacity(fields, 1)
+	// A partial SUM may exceed its declared width before final aggregation.
+	sum := types.NewDecFromStringForTest("140000000000000000000000000000000000.000000000000000000000000000000")
+	chk.AppendMyDecimal(0, sum)
+	ctx := &dagContext{evalContext: &evalContext{sctx: flagsAndTzToSessionContext(0, time.UTC)}}
+	for _, offsets := range [][]uint32{nil, {0}} {
+		chunks, err := useDefaultEncoding(chk, ctx, &tipb.DAGRequest{OutputOffsets: offsets}, fields, nil)
+		require.NoError(t, err)
+		require.Len(t, chunks, 1)
+		_, got, err := codec.DecodeOne(chunks[0].RowsData)
+		require.NoError(t, err)
+		require.Zero(t, sum.Compare(got.GetMysqlDecimal()))
+	}
 }
 
 func TestMppExecutor(t *testing.T) {

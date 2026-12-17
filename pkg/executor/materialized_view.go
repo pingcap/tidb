@@ -787,6 +787,7 @@ type MViewCompleteDeltaApplyExec struct {
 	CurrentCompareInputColIDs    []int
 	RecomputedCompareInputColIDs []int
 
+	caster             executil.MViewRowCaster
 	writableFieldTypes []*types.FieldType
 	compareColumns     []mviewCompleteDeltaCompareColumn
 	oldRow             []types.Datum
@@ -997,6 +998,7 @@ func (e *MViewCompleteDeltaApplyExec) Open(ctx context.Context) error {
 	}
 
 	writableCols := e.TargetTable.WritableCols()
+	e.caster = executil.NewMViewRowCaster(e.Ctx().GetExprCtx(), writableCols)
 	e.writableFieldTypes = make([]*types.FieldType, len(writableCols))
 	for i := range writableCols {
 		e.writableFieldTypes[i] = &writableCols[i].FieldType
@@ -1076,6 +1078,7 @@ func (e *MViewCompleteDeltaApplyExec) Next(ctx context.Context, req *chunk.Chunk
 
 // Close implements the Executor interface.
 func (e *MViewCompleteDeltaApplyExec) Close() error {
+	e.caster = executil.MViewRowCaster{}
 	e.writableFieldTypes = nil
 	e.compareColumns = nil
 	e.oldRow = nil
@@ -1129,6 +1132,9 @@ func (e *MViewCompleteDeltaApplyExec) applyChunk(
 		case mviewCompleteDeltaDiffOpInsert:
 			writerStatsDelta.insertRows++
 			e.buildInsertRow(row)
+			if err := e.caster.CastInsert(e.newRow); err != nil {
+				return err
+			}
 
 			sizeHint := 0
 			if insertOrdinal%insertSizeHintStep == 0 {
@@ -1162,18 +1168,26 @@ func (e *MViewCompleteDeltaApplyExec) applyChunk(
 			}
 		case mviewCompleteDeltaDiffOpUpdate:
 			changed := e.buildTouchedFromBitmap(updateOrdinal)
-			if changed {
-				writerStatsDelta.updateRows++
-				e.buildUpdateRows(row)
-				handle, err := e.TargetHandleCols.BuildHandle(stmtCtx, row)
-				if err != nil {
-					return err
-				}
-				if err := e.TargetTable.UpdateRecord(tableCtx, txn, handle, e.oldRow, e.newRow, e.touched); err != nil {
-					return err
-				}
-			}
 			updateOrdinal++
+			if !changed {
+				continue
+			}
+			e.buildUpdateRows(row)
+			changed, err := e.caster.CastUpdate(e.oldRow, e.newRow, e.touched)
+			if err != nil {
+				return err
+			}
+			if !changed {
+				continue
+			}
+			writerStatsDelta.updateRows++
+			handle, err := e.TargetHandleCols.BuildHandle(stmtCtx, row)
+			if err != nil {
+				return err
+			}
+			if err := e.TargetTable.UpdateRecord(tableCtx, txn, handle, e.oldRow, e.newRow, e.touched); err != nil {
+				return err
+			}
 		default:
 			return errors.Errorf("MViewCompleteDeltaApply invalid diff op %d at row %d", op, rowIdx)
 		}
