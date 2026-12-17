@@ -3428,3 +3428,40 @@ fn prepared_plan_cache_invalidates_on_dirty_subquery_table() {
     assert_eq!(cache_flag(&mut session), "0");
     session.run("rollback").unwrap();
 }
+
+/// When a prepared statement reads through a VIEW, `PlanCacheStmt.table_keys`
+/// holds the view itself rather than its underlying table(s). Modifying an
+/// underlying table inside an open transaction must still invalidate the clean
+/// cached plan so `UnionScan` reads the transaction-local rows.
+#[test]
+fn prepared_plan_cache_invalidates_on_dirty_view_underlying_table() {
+    let mut session = Session::new();
+    for sql in [
+        "set tidb_enable_prepared_plan_cache = 1",
+        "create table view_base_t (c_int int, c_k int, c_str varchar(20), primary key (c_int, c_k))",
+        "create view view_over_t as select * from view_base_t",
+        "insert into view_base_t values (1, 1, 'a'), (2, 2, 'b')",
+        "prepare s from 'select c_int, c_str from view_over_t where c_int in (?, ?) order by c_int'",
+        "set @a = 1, @b = 21",
+    ] {
+        session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+    }
+
+    // Warm the cache inside an open transaction so `in_txn` matches after the
+    // subsequent write to the underlying table.
+    session.run("begin").unwrap();
+    assert_eq!(row_text(session.run("execute s using @a, @b")), [["1", "a"]]);
+    assert_eq!(cache_flag(&mut session), "0");
+    assert_eq!(row_text(session.run("execute s using @a, @b")), [["1", "a"]]);
+    assert_eq!(cache_flag(&mut session), "1");
+
+    // Modify the underlying table inside the same transaction: the cached clean
+    // plan (without UnionScan) must miss so the staged row (21) is visible.
+    session.run("insert into view_base_t values (21, 21, 'new_row')").unwrap();
+    assert_eq!(
+        row_text(session.run("execute s using @a, @b")),
+        [["1", "a"], ["21", "new_row"]]
+    );
+    assert_eq!(cache_flag(&mut session), "0");
+    session.run("rollback").unwrap();
+}

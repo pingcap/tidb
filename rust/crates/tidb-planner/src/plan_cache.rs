@@ -1484,6 +1484,7 @@ impl PlanCacheStmt {
         let want_stats_ids =
             environment.hashes_fresh_statistics() && self.stats_table_keys == self.table_keys;
         let mut all_kv_tables = !self.table_keys.is_empty();
+        let mut has_view = false;
 
         for key in &self.table_keys {
             match catalog.get_by_key(key) {
@@ -1495,6 +1496,7 @@ impl PlanCacheStmt {
                     let info = info.read();
                     if info.is_view() {
                         all_kv_tables = false;
+                        has_view = true;
                     }
                     let table_id = table.table_id();
                     let pair = (info.id, info.revision);
@@ -1540,10 +1542,25 @@ impl PlanCacheStmt {
                         }
                     }
                 }
+                Some(tidb_infoschema::TableEntry::View(_)) => {
+                    all_kv_tables = false;
+                    has_view = true;
+                }
                 _ => {
                     all_kv_tables = false;
                 }
             }
+        }
+
+        // A view's own table ID never appears in `dirty_ids` because writes
+        // target its underlying base table(s). Include the transaction's dirty
+        // table IDs in the cache key so clean cached plans miss once any base
+        // table becomes dirty and UnionScan is planned.
+        if has_view && !dirty_ids.is_empty() {
+            if dirty_heap.is_empty() {
+                dirty_heap.extend_from_slice(&dirty_stack[..dirty_len]);
+            }
+            dirty_heap.extend_from_slice(dirty_ids);
         }
 
         let relate_version: &[(i64, u64)] = if relate_heap.is_empty() {
