@@ -2757,3 +2757,51 @@ fn index_merge_advisory_topn_dynamic_partition_common_handle() {
     )
     .check(["2"]);
 }
+
+/// Regression test for `PointGet` partition routing on a dynamically pruned
+/// partitioned common-handle table when DNF range detachment collapses to a
+/// single `AND(...)` access condition: binary-collated keys use `point.ranges`
+/// directly (matching Go's `PointGetPlan.PrunePartitions`), and non-binary
+/// collations flatten CNF items before calling
+/// `detach_cond_and_build_range_for_partition_in`.
+#[test]
+fn point_get_partition_route_collapsed_dnf_common_handle() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("set @@tidb_partition_prune_mode = 'dynamic'");
+    tk.must_exec("set @@tidb_enable_list_partition = ON");
+
+    for (tbl, collate) in [
+        ("pg_dnf_bin", "utf8_bin"),
+        ("pg_dnf_ci", "utf8_unicode_ci"),
+    ] {
+        tk.must_exec(&format!("drop table if exists {tbl}"));
+        tk.must_exec(&format!(
+            "create table {tbl} (
+                c_int int,
+                c_str varchar(40) character set utf8 collate {collate},
+                primary key (c_int, c_str),
+                key(c_str(23))
+            ) partition by list (c_int) (
+                partition p0 values in (1, 5, 9),
+                partition p1 values in (2, 6, 10)
+            )"
+        ));
+        tk.must_exec(&format!(
+            "insert into {tbl} values (9, 'youthful lumiere'), (1, 'happy hermann')"
+        ));
+        tk.must_query(&format!(
+            "select c_int, c_str from {tbl}
+             where c_int = 9 and c_str = 'youthful lumiere'
+                or c_str = 'epic greider' and c_str in ('tender grothendieck', 'tender haibt')"
+        ))
+        .check(["9 youthful lumiere"]);
+        // Also verify non-matching key routes cleanly without error.
+        tk.must_query(&format!(
+            "select c_int, c_str from {tbl}
+             where c_int = 9 and c_str = 'absent'
+                or c_str = 'epic greider' and c_str in ('tender grothendieck', 'tender haibt')"
+        ))
+        .check(Vec::<&str>::new());
+    }
+}
