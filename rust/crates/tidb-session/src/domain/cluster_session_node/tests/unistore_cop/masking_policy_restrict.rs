@@ -1783,3 +1783,139 @@ fn masking_policy_identity_plan_cache() {
         }
     }
 }
+
+/// Go `TestMaskingPolicyNestedScalarSubqueryInWrites`.
+#[test]
+fn masking_policy_nested_scalar_subquery_in_writes() {
+    let (stack, users) = cop_backed_stack();
+    let mut root = root_session(&stack, 2131);
+    run(&mut root, "create table t_w(id int primary key, c varchar(20))");
+    run(&mut root, "create table t_wr(id int primary key, c varchar(20))");
+    run(&mut root, "create table t_w_plain(id int primary key, c varchar(20))");
+    run(&mut root, "create table t_w_dst(id int primary key, c varchar(20))");
+    run(&mut root, "create table t_w_other(id int primary key)");
+    for tbl in ["t_w", "t_wr", "t_w_plain"] {
+        run(&mut root, &format!("insert into {tbl} values (1,'secret'),(2,'hidden')"));
+    }
+    run(&mut root, "insert into t_w_dst values (1,'x')");
+    run(&mut root, "insert into t_w_other values (1)");
+    run(&mut root, "create masking policy p on t_w(c) as case when current_user()='root@%' then c else mask_full(c) end enable");
+    run(&mut root, "create masking policy pr on t_wr(c) as case when current_user()='root@%' then c else mask_full(c) end restrict on (insert_into_select, update_select, delete_select) enable");
+    run(&mut root, "create user u_w identified by 'pw'");
+    run(&mut root, "grant select, insert, update, delete on test.* to u_w");
+    let mut tk = login(&stack, &users, "u_w", 2132);
+    let unchanged = |root: &mut Session, sql: &str| {
+        assert_eq!(text(root, "select id, c from t_w_dst"), ["1 x"], "{sql}");
+    };
+    // Go: "The fields of a query block nested in a write are results, as in
+    // SELECT: a protected scalar subquery among them is rejected in every
+    // statement."
+    const NOT_PRESERVED_SUBQUERY: &str = "masking policy cannot be preserved through scalar subquery";
+    for tbl in ["t_w", "t_wr"] {
+        for sub in [
+            format!("(select max(i.c) from {tbl} i)"),
+            format!("(select i.c from {tbl} i order by i.id limit 1)"),
+            format!("(select max(i.c) from {tbl} i where i.id = d.id)"),
+        ] {
+            let correlated = sub.contains("d.id");
+            for sql in [
+                format!("update t_w_dst d set c = (select {sub})"),
+                format!("update t_w_dst d set c = (select (select {sub}))"),
+                format!("update t_w_dst d set c = (select {sub} from t_w_other)"),
+                format!("update t_w_dst d set c = concat((select {sub}), '!')"),
+                format!("update t_w_dst d, t_w_other o set d.c = (select {sub}) where d.id = o.id"),
+                format!("update t_w_dst d, (select {sub} m) s set d.c = s.m"),
+                format!("update t_w_dst d, (select (select {sub}) m) s set d.c = s.m"),
+                format!("with s as (select {sub} m) update t_w_dst d, s set d.c = s.m"),
+                format!("update t_w_dst d set c = (select 1 from (select {sub} m) s where s.m = 'secret')"),
+                format!("insert into t_w_dst values (5, (select {sub}))"),
+                format!("insert into t_w_dst select 5, {sub}"),
+                format!("insert into t_w_dst select 5, (select {sub}) from t_w_other"),
+                format!("insert into t_w_dst select 5, m from (select {sub} m) s"),
+                format!("insert into t_w_dst set id = 5, c = (select {sub})"),
+                format!("replace into t_w_dst values (1, (select {sub}))"),
+                format!("replace into t_w_dst select 1, {sub}"),
+                format!("insert into t_w_dst values (1, 'z') on duplicate key update c = (select {sub})"),
+                format!("set @v = (select {sub})"),
+                format!("do (@v := (select {sub}))"),
+            ] {
+                if correlated && (sql.contains(" s set ") || !sql.contains("t_w_dst d")) {
+                    continue;
+                }
+                let error = refused(&mut tk, &sql);
+                // Go: "RESTRICT ON is checked first for the subqueries of
+                // UPDATE."
+                if tbl == "t_wr" && (sql.starts_with("update") || sql.starts_with("with")) {
+                    assert!(error.starts_with(MASKED_COLUMN_DENIED), "{sql}: {error}");
+                } else {
+                    assert!(error.contains(NOT_PRESERVED_SUBQUERY), "{sql}: {error}");
+                }
+                unchanged(&mut root, &sql);
+            }
+        }
+    }
+    assert_eq!(text(&mut tk, "select @v"), ["NULL"]);
+    refused_with(
+        &mut tk,
+        "prepare s from 'update t_w_dst set c = (select (select max(i.c) from t_w i)) where id > ?'",
+        NOT_PRESERVED_SUBQUERY,
+    );
+    // Go: "Without RESTRICT ON the same shapes are still rejected."
+    run(&mut root, "alter table t_wr modify masking policy pr set restrict on none");
+    refused_with(&mut tk, "update t_w_dst set c = (select (select max(i.c) from t_wr i))", NOT_PRESERVED_SUBQUERY);
+    refused_with(&mut tk, "update t_w_dst, (select (select max(i.c) from t_wr i) m) s set c = s.m", NOT_PRESERVED_SUBQUERY);
+    unchanged(&mut root, "restrict on none");
+    // Go: "A scalar subquery in the assignment itself stores its masked
+    // value."
+    for sub in [
+        "(select max(i.c) from t_w i)",
+        "(select i.c from t_w i order by i.id limit 1)",
+        "(select i.c from t_w i where i.id = t_w_dst.id)",
+    ] {
+        run(&mut tk, &format!("update t_w_dst set c = {sub}"));
+        assert_eq!(text(&mut root, "select id, c from t_w_dst"), ["1 XXXXXX"], "{sub}");
+        run(&mut root, "update t_w_dst set c = 'x'");
+    }
+    // Go: "Predicates keep comparing masked values, and MIN/MAX of a
+    // subquery as original, in the statement and in the query blocks nested
+    // in it. A subquery that is only compared does not make its fields
+    // results."
+    for (cond, rows) in [
+        ("(select max(i.c) from t_w i) = 'secret'", "1 hit"),
+        ("(select max(i.c) from t_w i) = 'XXXXXX'", "1 x"),
+        ("(select i.c from t_w i where i.id = d.id) = 'secret'", "1 x"),
+        ("(select i.c from t_w i where i.id = d.id) = 'XXXXXX'", "1 hit"),
+    ] {
+        for where_clause in [
+            cond.to_owned(),
+            format!("(select {cond})"),
+            format!("(select (select {cond}))"),
+            format!("(select m from (select {cond} m) s)"),
+            format!("d.id in (select d.id from t_w_other where {cond})"),
+            format!("exists (select 1 from t_w_other having {cond})"),
+        ] {
+            run(&mut tk, &format!("update t_w_dst d set c = 'hit' where {where_clause}"));
+            assert_eq!(text(&mut root, "select id, c from t_w_dst"), [rows], "{where_clause}");
+            run(&mut root, "update t_w_dst set c = 'x'");
+            run(&mut tk, &format!("delete d from t_w_dst d where {where_clause}"));
+            if rows == "1 hit" {
+                assert!(text(&mut root, "select id, c from t_w_dst").is_empty(), "{where_clause}");
+                run(&mut root, "insert into t_w_dst values (1,'x')");
+            }
+            unchanged(&mut root, &where_clause);
+        }
+    }
+    // Go: "Tables without a policy are not affected."
+    run(&mut tk, "update t_w_dst set c = (select (select max(i.c) from t_w_plain i))");
+    assert_eq!(text(&mut root, "select id, c from t_w_dst"), ["1 secret"]);
+    run(&mut root, "update t_w_dst set c = 'x'");
+    run(&mut tk, "prepare s from 'update t_w_dst set c = (select (select max(i.c) from t_w_plain i)) where id > ?'");
+    run(&mut tk, "set @a = 0");
+    run(&mut tk, "execute s using @a");
+    assert_eq!(text(&mut root, "select id, c from t_w_dst"), ["1 secret"]);
+    run(&mut root, "update t_w_dst set c = 'x'");
+    // Go: "The shape is unsupported whoever runs it."
+    refused_with(&mut root, "update t_w_dst set c = (select (select max(i.c) from t_w i))", NOT_PRESERVED_SUBQUERY);
+    run(&mut root, "update t_w_dst set c = (select max(i.c) from t_w i)");
+    assert_eq!(text(&mut root, "select id, c from t_w_dst"), ["1 secret"]);
+}

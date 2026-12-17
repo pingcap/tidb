@@ -2178,3 +2178,459 @@ fn masking_policy_predicate_subquery_results() {
     run(&mut tk, "alter table t_pred_src disable masking policy p");
     assert_eq!(text(&mut tk, "select id from t_pred_dst where c = (select c from t_pred_src)"), ["1"]);
 }
+
+/// Go `TestMaskingPolicyComparisonOnNotNullColumn` (without its check that
+/// the result fields carry no NOT NULL flag).
+#[test]
+fn masking_policy_comparison_on_not_null_column() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "set tidb_enable_non_prepared_plan_cache = 0");
+    // Go: "Each comparison is constant for the original NOT NULL column, so
+    // its raw result is known without reading the row."
+    let cases = [
+        ("u < 0", "0"), ("u >= 0", "1"), ("u = -1", "0"), ("u <> -1", "1"), ("-1 < u", "1"),
+        ("u > -1", "1"), ("u <= -1", "0"), ("0 > u", "0"), ("not (u < 0)", "1"),
+        ("u between -5 and -1", "0"), ("u not between -5 and -1", "1"), ("u in (-1)", "0"),
+        ("(u, ti) = (-1, 1)", "0"),
+        ("ti < 1000.5", "1"), ("1000.5 > ti", "1"), ("ti > -1000.5", "1"), ("ti = 1.5", "0"),
+        ("ti in (1.5)", "0"), ("ti in (1.5, 2.5)", "0"),
+        ("b = 18446744073709551615", "0"),
+    ];
+    let derived = [
+        ("u < 0 or u is null", "0", "1"),
+        ("(u < 0) is null", "0", "1"),
+        ("coalesce(u < 0, 9)", "0", "9"),
+        ("if(u >= 0, 'yes', 'no')", "yes", "no"),
+        ("u <=> -1", "0", "0"),
+    ];
+    for declaration in ["not null", "null"] {
+        run(&mut tk, &format!("create table cmp_source(id int primary key, u int unsigned {declaration}, ti tinyint {declaration}, b bigint {declaration}, tm time {declaration}, key(u))"));
+        run(&mut tk, "insert into cmp_source values (1, 1, 1, 1, '12:34:56')");
+        for (expr, raw) in cases {
+            assert_eq!(text(&mut tk, &format!("select {expr} from cmp_source")), [raw], "{expr} {declaration}");
+        }
+        for (expr, raw, _) in derived {
+            assert_eq!(text(&mut tk, &format!("select {expr} from cmp_source")), [raw], "{expr} {declaration}");
+        }
+        for col in ["u", "ti", "b", "tm"] {
+            run(&mut tk, &format!("create masking policy p_{col} on cmp_source({col}) as mask_null({col})"));
+        }
+        for (expr, raw) in cases {
+            assert_eq!(text(&mut tk, &format!("select {expr} from cmp_source")), ["NULL"], "{expr} {declaration}");
+            assert_eq!(text(&mut tk, &format!("select x from (select {expr} as x from cmp_source) s")), ["NULL"], "{expr}");
+            assert_eq!(text(&mut tk, &format!("select x is null from (select {expr} as x from cmp_source) s")), ["1"], "{expr}");
+            assert_eq!(text(&mut tk, &format!("select {expr}, count(*) from cmp_source group by u, ti, b")), ["NULL 1"], "{expr}");
+            // Go: "Predicates keep comparing the original values."
+            assert_eq!(text(&mut tk, &format!("select count(*) from cmp_source where {expr}")), [raw], "{expr}");
+        }
+        assert_eq!(text(&mut tk, "select count(*) from cmp_source s join cmp_source r on s.u >= 0 and r.u < 0"), ["0"]);
+        assert_eq!(text(&mut tk, "select count(*) from cmp_source s join cmp_source r on s.u >= 0 and r.u > -1"), ["1"]);
+        for (expr, _, masked) in derived {
+            assert_eq!(text(&mut tk, &format!("select {expr} from cmp_source")), [masked], "{expr} {declaration}");
+            assert_eq!(text(&mut tk, &format!("select x from (select {expr} as x from cmp_source) s")), [masked], "{expr}");
+        }
+        assert_eq!(text(&mut tk, "select u < 0, u from cmp_source where u >= 0 and not (u < 0)"), ["NULL NULL"]);
+        // Go: "A cached plan must not keep a result folded for one parameter
+        // value."
+        run(&mut tk, "prepare cmp_int from 'select u < ?, u >= ? from cmp_source'");
+        run(&mut tk, "prepare cmp_where from 'select count(*) from cmp_source where u >= ?'");
+        for (i, param) in ["0", "-1", "0", "2"].into_iter().enumerate() {
+            run(&mut tk, &format!("set @p = {param}"));
+            assert_eq!(text(&mut tk, "execute cmp_int using @p, @p"), ["NULL NULL"], "{param}");
+            if i > 0 {
+                assert_eq!(text(&mut tk, "select @@last_plan_from_cache"), ["1"], "{param}");
+            }
+            let want = if param == "2" { "0" } else { "1" };
+            assert_eq!(text(&mut tk, "execute cmp_where using @p"), [want], "{param}");
+        }
+        run(&mut tk, "prepare cmp_decimal from 'select ti < ?, ti = ? from cmp_source'");
+        for param in ["1000.5", "1.5", "-1000.5"] {
+            run(&mut tk, &format!("set @p = {param}"));
+            assert_eq!(text(&mut tk, "execute cmp_decimal using @p, @p"), ["NULL NULL"], "{param}");
+        }
+        // Go: "NULL-safe comparisons must follow the policy's unsigned type
+        // instead of folding to false using the original signed column's
+        // range."
+        run(&mut tk, "alter table cmp_source modify masking policy p_b set expression = 18446744073709551615");
+        for expr in [
+            "b <=> 18446744073709551615",
+            "18446744073709551615 <=> b",
+            "if(b <=> 18446744073709551615, 1, 0)",
+            "case when b <=> 18446744073709551615 then 1 else 0 end",
+        ] {
+            assert_eq!(text(&mut tk, &format!("select b, {expr} from cmp_source")), ["18446744073709551615 1"], "{expr}");
+            assert_eq!(text(&mut tk, &format!("select x from (select {expr} as x from cmp_source) s")), ["1"], "{expr}");
+        }
+        assert!(text(&mut tk, "select b from cmp_source where b <=> 18446744073709551615").is_empty());
+        run(&mut tk, "alter table cmp_source disable masking policy p_b");
+        assert_eq!(
+            text(&mut tk, "select b, b <=> 18446744073709551615, 18446744073709551615 <=> b from cmp_source"),
+            ["1 0 0"]
+        );
+        // Go: "An invalid TIME literal can match a policy's string result.
+        // Keep the original comparison until the policy has been
+        // substituted."
+        run(&mut tk, "alter table cmp_source modify masking policy p_tm set expression = 'not-a-time'");
+        for expr in [
+            "tm <=> 'not-a-time'",
+            "'not-a-time' <=> tm",
+            "if(tm <=> 'not-a-time', 1, 0)",
+            "case when tm <=> 'not-a-time' then 1 else 0 end",
+        ] {
+            assert_eq!(text(&mut tk, &format!("select tm, {expr} from cmp_source")), ["not-a-time 1"], "{expr}");
+            assert_eq!(text(&mut tk, &format!("select x from (select {expr} as x from cmp_source) s")), ["1"], "{expr}");
+        }
+        if declaration == "null" {
+            run(&mut tk, "insert into cmp_source values (2, 2, 2, 2, null)");
+            assert_eq!(
+                text(&mut tk, "select tm, tm <=> 'not-a-time', 'not-a-time' <=> tm from cmp_source where id = 2"),
+                ["not-a-time 1 1"]
+            );
+        }
+        assert!(text(&mut tk, "select tm from cmp_source where tm <=> 'not-a-time'").is_empty());
+        run(&mut tk, "alter table cmp_source disable masking policy p_tm");
+        assert_eq!(
+            text(&mut tk, "select tm, tm <=> 'not-a-time', 'not-a-time' <=> tm from cmp_source where id = 1"),
+            ["12:34:56 0 0"]
+        );
+        if declaration == "null" {
+            // Go: "Other columns still have policies, but an unmasked NULL
+            // TIME must not match the invalid literal's failed cast."
+            assert_eq!(
+                text(&mut tk, "select tm, tm <=> 'not-a-time', 'not-a-time' <=> tm from cmp_source where id = 2"),
+                ["NULL 0 0"]
+            );
+        }
+        run(&mut tk, "drop table cmp_source");
+    }
+}
+
+/// Go `TestMaskingPolicyExplainForConnectionInTxn`.
+#[test]
+fn masking_policy_explain_for_connection_in_txn() {
+    let (stack, users) = cop_backed_stack();
+    let mut root = stack.factory.open_session(session_context(2131)).unwrap();
+    rows(&mut root, "CREATE DATABASE IF NOT EXISTS test");
+    rows(&mut root, "USE test");
+    run(&mut root, "create table t_ef(id int primary key, c varchar(20), b varchar(20), key(c), key(b))");
+    run(&mut root, "insert into t_ef values (1, 'secret', 'plainvalue')");
+    run(&mut root, "create table t_empty(id int primary key, c varchar(20))");
+    run(
+        &mut root,
+        "create masking policy p on t_ef(c) as case when current_user()='root@%' then c else mask_full(c) end restrict on (insert_into_select, update_select, delete_select, ctas) enable",
+    );
+    run(&mut root, "create masking policy pe on t_empty(c) as mask_full(c) enable");
+    run(&mut root, "create user if not exists 'u_ef'@'%' identified by 'pw'");
+    run(&mut root, "grant select on test.* to 'u_ef'@'%'");
+    let mut target = login(&stack, &users, "u_ef", 2132);
+    let mut viewer = login(&stack, &users, "u_ef", 2133);
+    for session in [&mut target, &mut viewer] {
+        run(session, "set session tidb_opt_enable_non_eval_scalar_subquery = OFF");
+    }
+    let explain_for = |who: &mut Session, format: &str| -> Result<String, String> {
+        use crate::domain::resultset_source::ResultSetSource;
+        let sql = format!("explain {format} for connection 2132");
+        let mut result = who.node_conn().execute(&sql).map_err(|error| format!("{}|{}", error.code, error.message))?;
+        let source = result.source();
+        let mut out = String::new();
+        loop {
+            let batch = source.next_batch(64).map_err(|error| format!("{}|{}", error.code, error.message))?;
+            if batch.is_empty() {
+                break;
+            }
+            for row in displayed(batch) {
+                out.push_str(&row.join(" "));
+                out.push('\n');
+            }
+        }
+        source.finish().map_err(|error| format!("{}|{}", error.code, error.message))?;
+        source.close().map_err(|error| format!("{}|{}", error.code, error.message))?;
+        Ok(out)
+    };
+    let formats = ["", "format='brief'", "format='dot'"];
+    let plain = "select count(*) from t_ef where b = (select max(b) from t_ef)";
+    for read in ["select c from t_empty", "select count(*) from t_ef where c = (select min(c) from t_ef)"] {
+        run(&mut target, "begin");
+        run(&mut target, read);
+        assert_eq!(text(&mut target, plain), ["1"]);
+        for format in formats {
+            let result = explain_for(&mut viewer, format);
+            if format == "format='dot'" {
+                let error = result.expect_err(format);
+                assert!(error.contains("for connection is not supported now"), "{error}");
+                continue;
+            }
+            let out = result.unwrap_or_else(|error| panic!("{read} {format}: {error}"));
+            assert!(out.contains("plainvalue"), "{read} {format}: {out}");
+        }
+        // Go: "The diagnostics of the statement are still redacted."
+        assert!(text(&mut target, "select 1 from t_ef where cast(b as signed) > 0").is_empty());
+        assert_eq!(text(&mut target, "show warnings"), ["Warning 1292 Truncated incorrect INTEGER value: '?'"], "{read}");
+        // Go: "A statement of the transaction that reads a masked column
+        // keeps its plan as before."
+        assert_eq!(text(&mut target, "select count(*) from t_ef where c = (select min(c) from t_ef)"), ["1"]);
+        for format in formats {
+            let result = explain_for(&mut viewer, format);
+            match (format, result) {
+                ("", Ok(out)) => assert!(!out.contains("secret"), "{read}: {out}"),
+                ("", Err(error)) => panic!("{read}: {error}"),
+                (_, Ok(out)) => panic!("{read} {format} answered {out}"),
+                (_, Err(error)) => {
+                    assert!(error.contains("statement that reads a masked column"), "{read} {format}: {error}");
+                    assert!(!error.contains("secret"), "{error}");
+                }
+            }
+        }
+        run(&mut target, "commit");
+    }
+}
+
+/// Go `TestMaskingPolicyMDLReplacementExprCache`.
+#[test]
+fn masking_policy_mdl_replacement_expr_cache() {
+    let (stack, users) = cop_backed_stack();
+    let mut root = stack.factory.open_session(session_context(2131)).unwrap();
+    rows(&mut root, "CREATE DATABASE IF NOT EXISTS test");
+    rows(&mut root, "USE test");
+    run(&mut root, "create table mdl_cache_pt(id int primary key,c varchar(20)) partition by range(id) (partition p0 values less than (10))");
+    run(&mut root, "create table mdl_cache_nt(id int primary key,c varchar(20))");
+    run(&mut root, "insert into mdl_cache_pt values(1,'secret')");
+    run(&mut root, "insert into mdl_cache_nt values(1,'public')");
+    run(&mut root, "create masking policy p on mdl_cache_nt(c) as c enable");
+    run(&mut root, "create user mdl_cache_reader identified by 'pw'");
+    run(&mut root, "grant select on test.mdl_cache_nt to mdl_cache_reader");
+    let mut reader = login(&stack, &users, "mdl_cache_reader", 2132);
+    run(&mut reader, "set tidb_enable_non_prepared_plan_cache = off");
+    run(&mut reader, "set transaction_isolation = 'REPEATABLE-READ'");
+    // Go: "Warm the policy expression `c` at the schema the transaction
+    // keeps."
+    assert_eq!(text(&mut reader, "select c from mdl_cache_nt where id+0=1"), ["public"]);
+    run(&mut reader, "begin pessimistic");
+    // Go: "The policy keeps its ID; the table it belongs to takes the
+    // partition's ID."
+    run(&mut root, "alter table mdl_cache_nt modify masking policy p set expression = mask_full(c)");
+    run(&mut root, "alter table mdl_cache_pt exchange partition p0 with table mdl_cache_nt");
+    // Go: "The first read in the transaction takes the replaced table, whose
+    // policy now masks the column; the cached `c` must not be reused."
+    assert_eq!(text(&mut reader, "select c from mdl_cache_nt where id+0=1"), ["XXXXXX"]);
+    assert_eq!(text(&mut reader, "select c from mdl_cache_nt where id=1"), ["XXXXXX"]);
+    run(&mut reader, "rollback");
+    assert_eq!(text(&mut reader, "select c from mdl_cache_nt where id+0=1"), ["XXXXXX"]);
+}
+
+/// Go `TestMaskingPolicyMDLColumnIDReplacement`.
+#[test]
+fn masking_policy_mdl_column_id_replacement() {
+    let (stack, users) = cop_backed_stack();
+    let mut root = stack.factory.open_session(session_context(2131)).unwrap();
+    rows(&mut root, "CREATE DATABASE IF NOT EXISTS test");
+    rows(&mut root, "USE test");
+    run(&mut root, "create table mdl_col(id int primary key, c decimal(10,2))");
+    run(&mut root, "create table mdl_col_dst(c decimal(10,2))");
+    run(&mut root, "insert into mdl_col values(1, 123.45)");
+    run(&mut root, "create masking policy p on mdl_col(c) as mask_full(c) restrict on (insert_into_select)");
+    run(&mut root, "create user mdl_col_reader identified by 'pw'");
+    run(&mut root, "grant select on test.mdl_col to mdl_col_reader");
+    run(&mut root, "grant select, insert on test.mdl_col_dst to mdl_col_reader");
+    let mut next_id = 2140;
+    let mut new_reader = || {
+        next_id += 1;
+        let mut reader = login(&stack, &users, "mdl_col_reader", next_id);
+        run(&mut reader, "set tidb_enable_non_prepared_plan_cache = off");
+        run(&mut reader, "set transaction_isolation = 'READ-COMMITTED'");
+        run(&mut reader, "set @id = 1");
+        reader
+    };
+    let mut unsigned = false;
+    for case in ["scan", "point get", "plan cache", "restrict", "show"] {
+        let mut reader = new_reader();
+        run(&mut reader, "prepare st_scan from 'select c from mdl_col where id>=? and id<2'");
+        run(&mut reader, "prepare st_point from 'select c from mdl_col where id=?'");
+        // Go: "Warm the policy, expression and plan caches before the column
+        // is replaced."
+        assert_eq!(text(&mut reader, "select c from mdl_col where id+0=1"), ["0"]);
+        for _ in 0..2 {
+            assert_eq!(text(&mut reader, "execute st_scan using @id"), ["0"]);
+            assert_eq!(text(&mut reader, "execute st_point using @id"), ["0"]);
+        }
+        run(&mut reader, "begin pessimistic");
+        // Go: "A same-precision signedness change replaces the column ID but
+        // keeps the table ID."
+        if unsigned {
+            run(&mut root, "alter table mdl_col modify column c decimal(10,2)");
+        } else {
+            run(&mut root, "alter table mdl_col modify column c decimal(10,2) unsigned");
+        }
+        unsigned = !unsigned;
+        // Go: "A fresh session reads the column under its new ID with the
+        // moved policy."
+        let masked = text(&mut new_reader(), "select c from mdl_col where id+0=1");
+        assert_ne!(masked, ["123.45"], "{case}");
+        // Go: "The first read in the transaction takes the replaced column."
+        match case {
+            "scan" => assert_eq!(text(&mut reader, "select c from mdl_col where id+0=1"), masked, "{case}"),
+            "point get" => assert_eq!(text(&mut reader, "select c from mdl_col where id=1"), masked, "{case}"),
+            "plan cache" => {
+                for _ in 0..3 {
+                    assert_eq!(text(&mut reader, "execute st_scan using @id"), masked, "{case}");
+                    assert_eq!(text(&mut reader, "execute st_point using @id"), masked, "{case}");
+                }
+            }
+            "restrict" => {
+                let error = refused(&mut reader, "insert into mdl_col_dst select c from mdl_col");
+                assert!(error.starts_with("8278|"), "{error}");
+            }
+            _ => {
+                text(&mut reader, "select c from mdl_col where id+0=1");
+                for sql in ["show masking policies for mdl_col", "show create table mdl_col"] {
+                    assert_eq!(text(&mut reader, sql), text(&mut root, sql), "{sql}");
+                }
+            }
+        }
+        assert_eq!(text(&mut reader, "select c from mdl_col where id+0=1"), masked, "{case}");
+        run(&mut reader, "rollback");
+        assert_eq!(text(&mut root, "select count(*) from mdl_col_dst"), ["0"]);
+    }
+}
+
+/// Go `TestMaskingPolicyMDLTableIDReplacement`.
+#[test]
+fn masking_policy_mdl_table_id_replacement() {
+    let (stack, users) = cop_backed_stack();
+    let mut root = stack.factory.open_session(session_context(2131)).unwrap();
+    rows(&mut root, "CREATE DATABASE IF NOT EXISTS test");
+    rows(&mut root, "USE test");
+    for sql in [
+        "create table mdl_pt(id int primary key,c varchar(20)) partition by range(id) (partition p0 values less than (10))",
+        "create table mdl_nt(id int primary key,c varchar(20))",
+        "create table mdl_plain_pt(id int primary key,c varchar(20)) partition by range(id) (partition p0 values less than (10))",
+        "create table mdl_plain_nt(id int primary key,c varchar(20))",
+        "create table mdl_kept(id int primary key,c varchar(20))",
+        "create table mdl_dst(c varchar(20))",
+        "insert into mdl_pt values(1,'secret'),(2,'hidden')",
+        "insert into mdl_nt values(1,'public'),(2,'closed')",
+        "insert into mdl_plain_pt values(1,'plain1')",
+        "insert into mdl_plain_nt values(1,'plain2')",
+        "insert into mdl_kept values(1,'secret')",
+        "create masking policy p on mdl_pt(c) as mask_full(c) restrict on (insert_into_select, update_select)",
+        "create masking policy p on mdl_nt(c) as mask_full(c) restrict on (insert_into_select, update_select)",
+        "create masking policy p on mdl_kept(c) as mask_full(c)",
+        "create user mdl_reader identified by 'pw'",
+        "grant select, insert, update on test.* to mdl_reader",
+    ] {
+        run(&mut root, sql);
+    }
+    let masked = ["XXXXXX"];
+    let mut next_id = 2140;
+    let mut new_reader = || {
+        next_id += 1;
+        let mut reader = login(&stack, &users, "mdl_reader", next_id);
+        run(&mut reader, "set @id=1");
+        reader
+    };
+    let check_show_policies = |root: &mut Session, reader: &mut Session, table: &str| {
+        let sql = format!("show masking policies for {table}");
+        let policies = text(root, &sql);
+        assert_eq!(policies.len(), 1, "{policies:?}");
+        assert_eq!(text(reader, &sql), policies, "{sql}");
+        let sql = format!("show create table {table}");
+        let create_table = text(root, &sql);
+        assert!(create_table[0].contains("MASKING POLICY `p` ENABLED"), "{create_table:?}");
+        assert_eq!(text(reader, &sql), create_table, "{sql}");
+    };
+    let cases = [
+        "scan",
+        "point get",
+        "batch point get",
+        "session plan cache",
+        "instance plan cache",
+        "show first",
+        "restrict",
+    ];
+    for case in cases {
+        let instance = case == "instance plan cache";
+        run(&mut root, &format!("set global tidb_enable_instance_plan_cache={}", u8::from(instance)));
+        let mut reader = new_reader();
+        run(&mut reader, "prepare st_scan from 'select c from mdl_nt where id>=? and id<2'");
+        run(&mut reader, "prepare st_point from 'select c from mdl_nt where id=?'");
+        // Go: "Warm the policy cache and the plan caches before the table is
+        // replaced."
+        assert_eq!(text(&mut reader, "select c from mdl_nt where id=1"), masked);
+        for _ in 0..2 {
+            assert_eq!(text(&mut reader, "execute st_scan using @id"), masked);
+            assert_eq!(text(&mut reader, "execute st_point using @id"), masked);
+        }
+        run(&mut reader, "begin pessimistic");
+        // Go: "The exchanged table keeps its name and its policy but gets the
+        // ID of the partition, and with it the rows the transaction can still
+        // read."
+        run(&mut root, "alter table mdl_pt exchange partition p0 with table mdl_nt");
+        run(&mut root, "alter table mdl_plain_pt exchange partition p0 with table mdl_plain_nt");
+        // Go: "The first read in the transaction takes the replaced table."
+        match case {
+            "scan" => {
+                assert_eq!(text(&mut reader, "select c from mdl_nt where id+0=1"), masked, "{case}");
+                assert_eq!(text(&mut reader, "select concat(c,'') from mdl_nt order by id"), ["XXXXXX", "XXXXXX"], "{case}");
+            }
+            "point get" => assert_eq!(text(&mut reader, "select c from mdl_nt where id=1"), masked, "{case}"),
+            "batch point get" => {
+                assert_eq!(text(&mut reader, "select c from mdl_nt where id in (1,2)"), ["XXXXXX", "XXXXXX"], "{case}");
+            }
+            "session plan cache" | "instance plan cache" => {
+                for st in ["st_scan", "st_point"] {
+                    for _ in 0..3 {
+                        assert_eq!(text(&mut reader, &format!("execute {st} using @id")), masked, "{case} {st}");
+                    }
+                }
+            }
+            "show first" => {
+                // Go: "SHOW does not take a metadata lock, so it still sees
+                // the table of the transaction's schema. Its policies are
+                // listed either way."
+                check_show_policies(&mut root, &mut reader, "mdl_nt");
+                assert_eq!(text(&mut reader, "select c from mdl_nt where id+0=1"), masked, "{case}");
+            }
+            _ => {
+                for sql in [
+                    "insert into mdl_dst select c from mdl_nt",
+                    "update mdl_nt set c=concat(c,'x') where id+0=1",
+                    "update mdl_nt set c=concat(c,'x') where id=1",
+                    "insert into mdl_nt values(1,'a') on duplicate key update c=concat(c,'x')",
+                ] {
+                    let error = refused(&mut reader, sql);
+                    assert!(error.starts_with("8278|"), "{sql}: {error}");
+                }
+            }
+        }
+        // Go: "SHOW lists the policies of the replaced table as another
+        // session that reads the latest schema does."
+        check_show_policies(&mut root, &mut reader, "mdl_nt");
+        assert_eq!(text(&mut reader, "select c from mdl_kept where id=1"), masked, "{case}");
+        assert_eq!(text(&mut reader, "select c from mdl_kept where id+0=1"), masked, "{case}");
+        assert_eq!(text(&mut reader, "select c from mdl_pt where id+0=1"), masked, "{case}");
+        assert_eq!(text(&mut reader, "select count(*) from mdl_plain_nt where c like 'plain%'"), ["1"], "{case}");
+        assert_eq!(text(&mut reader, "select count(*) from mdl_plain_pt where c like 'plain%'"), ["1"], "{case}");
+        run(&mut reader, "rollback");
+        // Go: "A new transaction reads the replaced table with its moved
+        // policy."
+        assert_eq!(text(&mut reader, "select c from mdl_nt where id=1"), masked, "{case}");
+        assert_eq!(text(&mut root, "select count(*) from mdl_dst"), ["0"], "{case}");
+    }
+    run(&mut root, "set global tidb_enable_instance_plan_cache=0");
+    // Go: "TRUNCATE TABLE gives the table a new ID. A read-committed
+    // transaction that started earlier reads the rows written to the new
+    // table."
+    let mut reader = new_reader();
+    run(&mut reader, "set transaction_isolation='READ-COMMITTED'");
+    assert_eq!(text(&mut reader, "select c from mdl_kept where id=1"), masked);
+    run(&mut reader, "begin pessimistic");
+    run(&mut root, "truncate table mdl_kept");
+    run(&mut root, "insert into mdl_kept values(1,'secret')");
+    run(&mut root, "truncate table mdl_plain_nt");
+    run(&mut root, "insert into mdl_plain_nt values(1,'plain3')");
+    assert_eq!(text(&mut reader, "select c from mdl_kept where id+0=1"), masked);
+    assert_eq!(text(&mut reader, "select c from mdl_kept where id=1"), masked);
+    assert_eq!(text(&mut reader, "select c from mdl_plain_nt"), ["plain3"]);
+    check_show_policies(&mut root, &mut reader, "mdl_kept");
+    run(&mut reader, "rollback");
+}

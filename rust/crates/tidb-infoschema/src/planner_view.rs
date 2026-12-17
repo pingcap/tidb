@@ -48,6 +48,9 @@ pub struct PlannerCatalog {
     related_table_ids: Option<MdlRelatedTableRecorder>,
     /// Go `infoSchema`'s masking policy cache, shared with the schema.
     masking_policies: Option<Arc<crate::masking_policy::MaskingPolicyCache>>,
+    /// Go `SessionExtendedInfoSchema.mdlPolicySchemas`: the policy caches of
+    /// the tables a transaction took from a newer schema, by table ID.
+    mdl_policy_schemas: Vec<(i64, Arc<crate::masking_policy::MaskingPolicyCache>)>,
 }
 
 /// [`crate::table_source::PrivilegeVerifier`] over the
@@ -518,8 +521,12 @@ impl crate::table_source::TableSource for PlannerCatalog {
         table_id: i64,
         column_id: i64,
     ) -> Result<Option<tidb_model::MaskingPolicyInfo>, tidb_terror::MysqlError> {
-        let Some(cache) = &self.masking_policies else {
-            return Ok(None);
+        let cache = match self.mdl_policy_schemas.iter().find(|(id, _)| *id == table_id) {
+            Some((_, source)) => source,
+            None => match &self.masking_policies {
+                Some(cache) => cache,
+                None => return Ok(None),
+            },
         };
         cache.masking_policy_by_table_column(&tidb_gocontext::Context::background(), table_id, column_id)
     }
@@ -650,6 +657,7 @@ impl SessionExtendedInfoSchema {
             mdl_related_table: None,
             related_table_ids: None,
             masking_policies: Some(Arc::clone(&self.schema.masking_policies)),
+            mdl_policy_schemas: self.mdl_policy_sources(),
         }
     }
 

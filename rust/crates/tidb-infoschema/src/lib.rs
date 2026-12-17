@@ -479,6 +479,17 @@ pub struct SessionExtendedInfoSchema {
     /// partition id; the statistics themselves live in the domain's
     /// `StatsHandle`, not in this image.
     statistics_schemas: Arc<std::sync::OnceLock<HashMap<i64, Arc<tidb_stats::PseudoStatsTable>>>>,
+    /// Go `mdlPolicySchemas`: for a table a transaction's image took from a
+    /// newer schema under a new table or column ID (`UpdateTableInfo` after
+    /// TRUNCATE TABLE, EXCHANGE PARTITION or a column-rewriting MODIFY
+    /// COLUMN), its ID, the ID this image has it under, and the policies of
+    /// the schema it was taken from: the DDL moved its masking policies to
+    /// the new IDs, which only that schema has.
+    mdl_policy_schemas: Vec<(i64, i64, Arc<masking_policy::MaskingPolicyCache>)>,
+    /// Go `SessionExtendedInfoSchema.MdlTables`: the tables
+    /// [`Self::update_table_info`] took from a newer schema, with their
+    /// folded database. `TableByID` reads them before the shared schema.
+    mdl_tables: Vec<(CatalogTableKey, Arc<TableEntry>)>,
 }
 
 impl SessionExtendedInfoSchema {
@@ -723,6 +734,9 @@ impl SessionExtendedInfoSchema {
 
     /// Go `InfoSchema.TableInfoByID` (storage failures return not found).
     pub fn table_info_by_id(&self, id: i64) -> Option<tidb_model::GoShared<tidb_model::TableInfo>> {
+        if let Some((_, table)) = self.mdl_table_by_id(id) {
+            return Some(table.meta());
+        }
         if let Some(v2) = self.v2() { return v2.table_by_id(id, None).map(|t| t.info.clone()); }
         if let Some(metadata) = &self.schema.v1_metadata_by_id {
             return metadata.tables.get(&id).map(|(_, table)| table.clone());
@@ -971,6 +985,8 @@ impl SessionExtendedInfoSchema {
             local_temporary: Vec::new(),
             overlay_versions: None,
             statistics_schemas: Arc::default(),
+            mdl_policy_schemas: Vec::new(),
+            mdl_tables: Vec::new(),
         };
         catalog
     }
@@ -1802,9 +1818,44 @@ impl SessionExtendedInfoSchema {
         table_id: i64,
         column_id: i64,
     ) -> Result<Option<tidb_model::MaskingPolicyInfo>, tidb_terror::MysqlError> {
+        // Go `SessionExtendedInfoSchema.MaskingPolicyByTableColumn`: "The
+        // policies of a table recorded by SetMaskingPolicySchema are looked
+        // up in the schema its definition was taken from."
+        if let Some((_, _, source)) = self.mdl_policy_schemas.iter().find(|(id, ..)| *id == table_id) {
+            return source.masking_policy_by_table_column(ctx, table_id, column_id);
+        }
         self.schema
             .masking_policies
             .masking_policy_by_table_column(ctx, table_id, column_id)
+    }
+
+    /// Go `MdlTables.TableByID`.
+    fn mdl_table_by_id(&self, id: i64) -> Option<(&str, &Arc<crate::TableCommon>)> {
+        self.mdl_tables.iter().find_map(|(key, entry)| match entry.as_ref() {
+            TableEntry::Kv(table) if table.table_id() == id => Some((key.database.as_str(), table)),
+            _ => None,
+        })
+    }
+
+    /// Go `SessionExtendedInfoSchema.SetMaskingPolicySchema`: "records that
+    /// the table in MdlTables with ID tableID was taken from src, while
+    /// InfoSchema has it under oldID".
+    pub fn set_masking_policy_schema(&mut self, old_id: i64, table_id: i64, source: &SessionExtendedInfoSchema) {
+        let entry = (table_id, old_id, Arc::clone(&source.schema.masking_policies));
+        match self.mdl_policy_schemas.iter_mut().find(|(id, ..)| *id == table_id) {
+            Some(existing) => *existing = entry,
+            None => self.mdl_policy_schemas.push(entry),
+        }
+        // The planner's view reads the policies through these sources.
+        self.planner_view = Arc::default();
+    }
+
+    /// [`Self::set_masking_policy_schema`]'s sources, by table ID.
+    pub(crate) fn mdl_policy_sources(&self) -> Vec<(i64, Arc<masking_policy::MaskingPolicyCache>)> {
+        self.mdl_policy_schemas
+            .iter()
+            .map(|(table_id, _, source)| (*table_id, Arc::clone(source)))
+            .collect()
     }
 
     /// Go `infoSchema.MaskingPolicyByID`.
@@ -1822,7 +1873,14 @@ impl SessionExtendedInfoSchema {
         ctx: &tidb_gocontext::Context,
         name: &tidb_ast::CiString,
     ) -> Result<Option<tidb_model::MaskingPolicyInfo>, tidb_terror::MysqlError> {
-        self.schema.masking_policies.masking_policy_by_name(ctx, name)
+        if self.mdl_policy_schemas.is_empty() {
+            return self.schema.masking_policies.masking_policy_by_name(ctx, name);
+        }
+        // Go: "over the policies returned by AllMaskingPolicies".
+        Ok(self
+            .all_masking_policies(ctx)?
+            .into_iter()
+            .find(|policy| policy.name.lowercase() == name.lowercase()))
     }
 
     /// Go `infoSchema.AllMaskingPolicies`.
@@ -1834,7 +1892,29 @@ impl SessionExtendedInfoSchema {
         &self,
         ctx: &tidb_gocontext::Context,
     ) -> Result<Vec<tidb_model::MaskingPolicyInfo>, tidb_terror::MysqlError> {
-        self.schema.masking_policies.all_masking_policies(ctx)
+        let policies = self.schema.masking_policies.all_masking_policies(ctx)?;
+        if self.mdl_policy_schemas.is_empty() {
+            return Ok(policies);
+        }
+        // Go: "The policies of a table recorded by SetMaskingPolicySchema are
+        // taken from the schema its definition was taken from, in place of
+        // those InfoSchema has under its old ID."
+        let replaced = |table_id: i64| {
+            self.mdl_policy_schemas
+                .iter()
+                .any(|(id, old_id, _)| *id == table_id || *old_id == table_id)
+        };
+        let mut merged: Vec<_> = policies.into_iter().filter(|policy| !replaced(policy.table_id)).collect();
+        for (table_id, _, source) in &self.mdl_policy_schemas {
+            merged.extend(
+                source
+                    .all_masking_policies(ctx)?
+                    .into_iter()
+                    .filter(|policy| policy.table_id == *table_id),
+            );
+        }
+        masking_policy::sort_masking_policies(&mut merged);
+        Ok(merged)
     }
 
     /// Go `infoSchema.HasMaskingPolicies`.
@@ -2394,7 +2474,7 @@ impl SessionExtendedInfoSchema {
             }
             _ => None,
         });
-        local.or_else(|| {
+        local.or_else(|| self.mdl_table_by_id(physical_id)).or_else(|| {
             if let Some(v2) = self.v2() {
                 let Some(item) = v2.table_item_by_partition_id(physical_id).or_else(|| v2.table_item_by_id(physical_id)) else {
                     // Go `SessionExtendedInfoSchema.TableByID` reads `MdlTables`
@@ -2598,7 +2678,10 @@ impl SessionExtendedInfoSchema {
         let Some(db) = self.database_mut(&key.database) else {
             return false;
         };
-        db.tables.insert(key.table, entry);
+        db.tables.insert(key.table.clone(), Arc::clone(&entry));
+        // Go `MdlTables.AddTable`: one table per name.
+        self.mdl_tables.retain(|(kept, _)| kept.database != key.database || kept.table != key.table);
+        self.mdl_tables.push((key, entry));
         self.schema_mut().latest_index_schema.take();
         self.planner_view = Arc::default();
         self.statistics_schemas = Arc::default();

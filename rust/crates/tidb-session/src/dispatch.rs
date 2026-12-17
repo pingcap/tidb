@@ -410,7 +410,34 @@ fn update_schema_if_necessary(
         }
     }
     catalog.update_table_info(db, table, entry);
+    // Go `tryLockMDLAndUpdateSchemaIfNecessary`: "The table was replaced
+    // under a new ID, for example by TRUNCATE TABLE or EXCHANGE PARTITION, or
+    // has a column under an ID the transaction's schema does not have [...].
+    // The DDL moved the masking policies to the new IDs, which the
+    // transaction's schema has no policy for, so resolve the policies of the
+    // table in the schema it was taken from."
+    if new_id != old_id || has_new_column_id(&old_info.read(), &new_info.read()) {
+        catalog.set_masking_policy_schema(old_id, new_id, &latest_is);
+    }
     Ok((new_id, domain_schema_ver, true))
+}
+
+/// Go `hasNewColumnID`: a public column of `new` under an ID `old` has no
+/// public column for.
+fn has_new_column_id(old: &tidb_model::TableInfo, new: &tidb_model::TableInfo) -> bool {
+    if std::ptr::eq(old, new) || old.update_ts == new.update_ts {
+        return false;
+    }
+    let public = |info: &tidb_model::TableInfo, id: i64| {
+        info.columns.iter_deref().any(|col| {
+            let col = col.read();
+            col.state == tidb_model::SchemaState::PUBLIC && col.id == id
+        })
+    };
+    new.columns.iter_deref().any(|col| {
+        let col = col.read();
+        col.state == tidb_model::SchemaState::PUBLIC && !public(old, col.id)
+    })
 }
 
 /// Go preprocessor's `stmtTp == TypeSelect` when it reaches the statement's
