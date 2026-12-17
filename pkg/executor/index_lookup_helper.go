@@ -72,9 +72,14 @@ type indexLookUpHelper struct {
 	sortDesc    []bool
 	expectedCnt float64
 	indexRows   float64
+	// startAfter is the number of consumed ordered index entries at which the helper scan
+	// is started; 0 starts it with the walk.
+	startAfter float64
 
 	// Per Open/Close cycle.
 	wg sync.WaitGroup
+	// launch starts the helper scan; it is nil once that has happened. Only Next uses it.
+	launch func()
 	// handles is published once, when the helper has read its whole range.
 	handles atomic.Pointer[kv.HandleMap]
 	// ready is closed after handles is published, to wake a Next that waits for the walk.
@@ -112,6 +117,8 @@ type indexLookUpHelper struct {
 	fallbackCursor int
 }
 
+// startHelper resets the helper state for a new run of the walk. The helper scan itself is
+// started here or, when the plan expects the walk to end first, by taskConsumed.
 func (e *IndexLookUpExecutor) startHelper(ctx context.Context) {
 	h := e.helper
 	h.ready = make(chan struct{})
@@ -129,8 +136,14 @@ func (e *IndexLookUpExecutor) startHelper(ctx context.Context) {
 	h.filterFound.Store(0)
 	h.tick = make(chan struct{}, 1)
 	h.fallbackActive, h.fallbackRows, h.fallbackCursor = false, nil, 0
-	h.wg.Add(1)
-	go e.runHelper(ctx)
+	h.launch = func() {
+		h.launch = nil
+		h.wg.Add(1)
+		go e.runHelper(ctx)
+	}
+	if h.startAfter <= 0 {
+		h.launch()
+	}
 }
 
 // loadHelperHandles returns the complete helper result, or nil while there is none.
@@ -243,6 +256,10 @@ func (h *indexLookUpHelper) taskConsumed(task *lookupTableTask) {
 	}
 	task.helperAccounted = true
 	h.consumedEntries += int64(task.scannedEntries)
+	if h.launch != nil && float64(h.consumedEntries) >= h.startAfter {
+		// The walk has gone on for longer than the plan expected.
+		h.launch()
+	}
 	if task.helperFiltered {
 		h.filteredConsumed.Add(int64(len(task.handles)))
 		select {

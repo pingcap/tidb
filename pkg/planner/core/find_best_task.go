@@ -3462,7 +3462,7 @@ func convertToIndexScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 		}
 		cop.TablePlan = ts
 		cop.IndexLookUpPushDownBy = candidate.path.IndexLookUpPushDownBy
-		cop.IndexLookUpHelper = buildIndexLookUpHelper(ds, prop, candidate)
+		cop.IndexLookUpHelper = buildIndexLookUpHelper(ds, prop, candidate, is.StatsInfo().RowCount)
 	}
 	task = cop
 	if cop.TablePlan != nil && ds.TableInfo.IsCommonHandle {
@@ -3558,7 +3558,8 @@ func convertToIndexScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 // the fewest rows. Those conditions are conjuncts of the DataSource's filters, so a row
 // whose handle is not in the helper range cannot pass the table filters. The helper is only
 // attached when tidb_enable_adaptive_plan is on.
-func buildIndexLookUpHelper(ds *logicalop.DataSource, prop *property.PhysicalProperty, candidate *candidatePath) *physicalop.IndexLookUpHelper {
+// walkRows is the number of ordered index entries the walk is estimated to read.
+func buildIndexLookUpHelper(ds *logicalop.DataSource, prop *property.PhysicalProperty, candidate *candidatePath, walkRows float64) *physicalop.IndexLookUpHelper {
 	path := candidate.path
 	ds.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBEnableAdaptivePlan)
 	if !ds.SCtx().GetSessionVars().EnableAdaptivePlan {
@@ -3619,6 +3620,13 @@ func buildIndexLookUpHelper(ds *logicalop.DataSource, prop *property.PhysicalPro
 		IndexName:   helperPath.Index.Name.O,
 		ExpectedCnt: prop.ExpectedCnt,
 		IndexRows:   path.CountAfterAccess,
+	}
+	// When the helper is estimated to read no more entries than the walk, it starts with the
+	// walk. Otherwise the plan expects the walk to end first, and a helper would only add
+	// load: it starts once the walk has consumed twice its estimate, or as many entries as
+	// the helper is estimated to read, whichever comes first.
+	if helperPath.CountAfterAccess > walkRows {
+		helper.StartAfter = min(2*walkRows, helperPath.CountAfterAccess)
 	}
 	for _, item := range prop.SortItems {
 		helper.SortCols = append(helper.SortCols, item.Col)
