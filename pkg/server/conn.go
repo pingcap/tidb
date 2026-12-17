@@ -839,7 +839,7 @@ func (cc *clientConn) cachingSha2FastAuth(ctx context.Context, scramble []byte) 
 	// At the connection limit the login is refused before the password is checked, so
 	// answer like a cache miss, as VerifyCachingSha2FastAuth does for an unmet TLS requirement.
 	// The refusal is logged when openSessionAndDoAuth checks the limit, not here.
-	if _, limit, err := cc.userConnectionLimitReached(host); err != nil || limit != 0 {
+	if cc.checkUserConnectionLimit(host, false) != nil {
 		return false
 	}
 	return tctx.VerifyCachingSha2FastAuth(ctx, &auth.UserIdentity{Username: cc.user, Hostname: host}, cc.salt, scramble)

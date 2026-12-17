@@ -99,36 +99,40 @@ func (cc *clientConn) getUserConnectionCount(user *auth.UserIdentity) int {
 	return 0
 }
 
-// userConnectionLimitReached returns the account matched for the login and the connection
-// limit it has reached, or 0 if it can open another connection.
-func (cc *clientConn) userConnectionLimitReached(host string) (*auth.UserIdentity, uint32, error) {
+// checkUserConnectionCount checks whether the count of connections exceeds the limits.
+func (cc *clientConn) checkUserConnectionCount(host string) error {
+	return cc.checkUserConnectionLimit(host, true)
+}
+
+// checkUserConnectionLimit is checkUserConnectionCount, but it logs the refusal only if
+// logRefusal is set.
+func (cc *clientConn) checkUserConnectionLimit(host string, logRefusal bool) error {
 	authUser, err := cc.ctx.MatchIdentity(context.Background(), cc.user, host)
 	if err != nil {
-		return nil, 0, err
+		return err
 	}
 
 	pm := privilege.GetPrivilegeManager(cc.ctx.Session)
 	userLimit, err := pm.GetUserResources(authUser.Username, authUser.Hostname)
 	if err != nil {
-		return nil, 0, err
+		return err
 	}
 
 	limit := calculateConnectionLimit(vardef.MaxUserConnectionsValue.Load(), uint32(userLimit))
-	if limit == 0 || cc.getUserConnectionCount(authUser) < int(limit) {
-		return authUser, 0, nil
+	if limit == 0 {
+		return nil
 	}
-	return authUser, limit, nil
-}
 
-// checkUserConnectionCount checks whether the count of connections exceeds the limits.
-func (cc *clientConn) checkUserConnectionCount(host string) error {
-	authUser, limit, err := cc.userConnectionLimitReached(host)
-	if err != nil || limit == 0 {
-		return err
+	conns := cc.getUserConnectionCount(authUser)
+	if conns >= int(limit) && !logRefusal {
+		return servererr.ErrTooManyUserConnections.GenWithStackByArgs(authUser.LoginString())
 	}
-	logutil.BgLogger().Error(("the maximum allowed connections exceeded"),
-		zap.String("user", authUser.LoginString()),
-		zap.Uint32("max-user-connections", limit),
-		zap.Error(servererr.ErrConCount))
-	return servererr.ErrTooManyUserConnections.GenWithStackByArgs(authUser.LoginString())
+	if conns >= int(limit) {
+		logutil.BgLogger().Error(("the maximum allowed connections exceeded"),
+			zap.String("user", authUser.LoginString()),
+			zap.Uint32("max-user-connections", limit),
+			zap.Error(servererr.ErrConCount))
+		return servererr.ErrTooManyUserConnections.GenWithStackByArgs(authUser.LoginString())
+	}
+	return nil
 }
