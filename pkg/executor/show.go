@@ -1280,7 +1280,8 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 			if mysql.HasNotNullFlag(col.GetFlag()) {
 				buf.WriteString(" NOT NULL")
 			}
-			// MySQL prints the SRID attribute here, after NOT NULL and before DEFAULT.
+			// MySQL prints SRID here, after NOT NULL and before DEFAULT, as /*!80003 SRID n */.
+			// TiDB leaves out the version comment, which only hides SRID from MySQL before 8.0.3.
 			if col.HasSRID {
 				fmt.Fprintf(buf, " SRID %d", col.SRID)
 			}
@@ -3369,7 +3370,7 @@ func runWithSystemSession(ctx context.Context, sctx sessionctx.Context, fn func(
 	}
 	defer b.ReleaseSysSession(ctx, sysCtx)
 
-	if err = loadSnapshotInfoSchemaIfNeeded(sysCtx, sctx.GetSessionVars().SnapshotTS); err != nil {
+	if err = LoadSnapshotInfoSchemaIfNeeded(sysCtx, sctx.GetSessionVars().SnapshotTS); err != nil {
 		return err
 	}
 	// `fn` may use KV transaction, so initialize the txn here

@@ -348,3 +348,58 @@ func TestPlanGeneration(t *testing.T) {
 		}
 	}
 }
+
+// runExplainVars runs an EXPLAIN FORMAT='vars' statement and returns "type:name" -> [value, default].
+func runExplainVars(tk *testkit.TestKit, explainSQL string) map[string][]any {
+	rows := tk.MustQuery(explainSQL).Rows()
+	got := make(map[string][]any, len(rows))
+	for _, row := range rows {
+		got[row[0].(string)+":"+row[1].(string)] = row[2:]
+	}
+	return got
+}
+
+func TestExplainFormatVars(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec(`create table t1 (a int, b int, c int, key(a), key(b))`)
+	tk.MustExec(`create table t2 (a int, b int, c int, key(a), key(b))`)
+	tk.MustExec("set tidb_opt_hash_join_cost_factor = 2.5")
+	tk.MustExec("set tidb_opt_fix_control = '44855:ON'")
+
+	explainVars := func(sql string) map[string][]any {
+		return runExplainVars(tk, "explain format='vars' "+sql)
+	}
+
+	got := explainVars("select * from t1 join t2 on t1.a = t2.a where t1.b = 1")
+	require.Equal(t, []any{"2.5", "1"}, got["variable:"+vardef.TiDBOptHashJoinCostFactor])
+	require.Equal(t, []any{"ON", "ON"}, got["variable:"+vardef.TiDBOptPreferRangeScan])
+	// A fix control has no registered default, so the default is the one the optimizer read it with.
+	require.Equal(t, []any{"ON", "OFF"}, got["fix_control:44855"])
+	// A fix control that is not set runs at its default.
+	require.Equal(t, []any{"ON", "ON"}, got["fix_control:52869"])
+	require.NotContains(t, got, "variable:"+vardef.TiDBOptSortCostFactor)
+
+	// Variables are relevant per statement, and recording stops once the statement is explained.
+	got = explainVars("select * from t1 order by c")
+	require.Contains(t, got, "variable:"+vardef.TiDBOptSortCostFactor)
+	require.NotContains(t, got, "variable:"+vardef.TiDBOptHashJoinCostFactor)
+	require.False(t, tk.Session().GetSessionVars().RecordRelevantOptVarsAndFixes)
+
+	// The format name is case-insensitive and can be written without quotes.
+	for _, format := range []string{"'VARS'", "VARS", "vars"} {
+		require.Equal(t, got, runExplainVars(tk, "explain format="+format+" select * from t1 order by c"))
+	}
+
+	// 44855 is read with a different default when an index join probes only part of the join
+	// keys. Both defaults are listed, and so is the value while the fix control is not set.
+	tk.MustExec("set tidb_opt_fix_control = ''")
+	tk.MustExec("insert into t1 values (1,1,1), (2,2,2), (3,3,3), (4,4,4)")
+	tk.MustExec("insert into t2 values (1,1,1), (2,2,2), (3,3,3), (4,4,4)")
+	tk.MustExec("analyze table t1, t2 all columns")
+	got = explainVars("select * from t1 join t2 on t1.a = t2.a and t1.c = t2.c where t1.b = 1")
+	require.Equal(t, []any{"OFF,ON", "OFF,ON"}, got["fix_control:44855"])
+	tk.MustGetErrMsg("explain analyze format='vars' select * from t1",
+		"'explain format=vars' only works on a statement, without 'analyze' or 'explore'")
+}

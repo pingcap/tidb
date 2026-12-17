@@ -165,6 +165,23 @@ func TestNextKey(t *testing.T) {
 // The first half of this test is same as the test in tikv:
 // https://github.com/tikv/tikv/blob/dbfe7730dd0fddb34cb8c3a7f8a079a1349d2d41/components/engine_rocks/src/properties.rs#L572
 func TestRangeProperties(t *testing.T) {
+	t.Run("encoded format", func(t *testing.T) {
+		props := rangeProperties{
+			{Key: []byte("a"), rangeOffsets: rangeOffsets{Size: 0x0102030405060708, Keys: 9}},
+			{Key: []byte("bc"), rangeOffsets: rangeOffsets{Size: 10, Keys: 11}},
+		}
+		// The persisted format is key length (uint32), key, size and keys (uint64).
+		require.Equal(t, []byte{
+			0, 0, 0, 1, 'a',
+			1, 2, 3, 4, 5, 6, 7, 8,
+			0, 0, 0, 0, 0, 0, 0, 9,
+			0, 0, 0, 2, 'b', 'c',
+			0, 0, 0, 0, 0, 0, 0, 10,
+			0, 0, 0, 0, 0, 0, 0, 11,
+		}, props.Encode())
+		require.Empty(t, rangeProperties(nil).Encode())
+	})
+
 	type testCase struct {
 		key   []byte
 		vLen  int
