@@ -899,6 +899,17 @@ func TestInfoSchemaDDLJobs(t *testing.T) {
 	tk.MustQuery(renameJobs + " and table_name = 't2'").Check(testkit.Rows("t2"))
 	tk.MustQuery(renameJobs + " and table_name = 't1'").Check(testkit.Rows())
 
+	// A newer rename hidden by privileges fills the first history batch.
+	tk.MustExec("create table test2.other (id int)")
+	tk.MustExec("rename table test2.other to test2.hidden")
+	tk.MustExec("create user ddl_reader")
+	tk.MustExec("grant select on test2.t2 to ddl_reader")
+	reader := testkit.NewTestKit(t, store)
+	require.NoError(t, reader.Session().Auth(&auth.UserIdentity{Username: "ddl_reader", Hostname: "localhost"}, nil, nil, nil))
+	reader.MustExec("set tidb_init_chunk_size = 1")
+	reader.MustQuery(renameJobs + " and table_name = 't2'").Check(testkit.Rows("t2"))
+	reader.MustQuery(renameJobs).Check(testkit.Rows("t2"))
+
 	// Test explain output, since the output may change in future.
 	tk.MustQuery(`EXPLAIN FORMAT='brief' SELECT * FROM information_schema.ddl_jobs where db_name = "test2" limit 10;`).Check(testkit.Rows(
 		`Limit 10.00 root  offset:0, count:10`,

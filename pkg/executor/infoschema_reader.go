@@ -1809,25 +1809,24 @@ func (e *DDLJobsReaderExec) Open(ctx context.Context) error {
 }
 
 // Next implements the Executor Next interface.
-func (e *DDLJobsReaderExec) Next(_ context.Context, req *chunk.Chunk) error {
+func (e *DDLJobsReaderExec) Next(ctx context.Context, req *chunk.Chunk) error {
 	req.GrowAndReset(e.MaxChunkSize())
 	checker := privilege.GetPrivilegeManager(e.Ctx())
-	count := 0
 
 	// Append running DDL jobs.
-	if e.cursor < len(e.runningJobs) {
-		num := min(req.Capacity(), len(e.runningJobs)-e.cursor)
-		for i := e.cursor; i < e.cursor+num; i++ {
-			e.appendJobToChunk(req, e.runningJobs[i], checker, false)
-		}
-		e.cursor += num
-		count += num
+	for e.cursor < len(e.runningJobs) && req.NumRows() < req.Capacity() {
+		e.appendJobToChunk(req, e.runningJobs[e.cursor], checker, false)
+		e.cursor++
 	}
-	var err error
 
-	// Append history DDL jobs.
-	if count < req.Capacity() && e.historyJobIter != nil {
-		e.cacheJobs, err = e.historyJobIter.GetLastJobs(req.Capacity()-count, e.cacheJobs)
+	// Privilege checks can hide an entire batch. An empty chunk signals EOF,
+	// so keep reading until we have a visible row or exhaust the history.
+	for e.historyJobIter != nil && req.NumRows() < req.Capacity() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var err error
+		e.cacheJobs, err = e.historyJobIter.GetLastJobs(req.Capacity()-req.NumRows(), e.cacheJobs)
 		if err != nil {
 			return err
 		}
@@ -1835,6 +1834,9 @@ func (e *DDLJobsReaderExec) Next(_ context.Context, req *chunk.Chunk) error {
 			e.appendJobToChunk(req, job, checker, false)
 		}
 		e.cursor += len(e.cacheJobs)
+		if req.NumRows() > 0 || len(e.cacheJobs) == 0 {
+			break
+		}
 	}
 	return nil
 }
