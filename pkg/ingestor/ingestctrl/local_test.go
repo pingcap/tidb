@@ -383,7 +383,11 @@ func testLocalWriter(t *testing.T, needSort bool, partitialSort bool) {
 	}
 	f.TS = oracle.GoTimeToTS(time.Now())
 	f.db.Store(db)
-	f.sstIngester = dbSSTIngester{e: f}
+	f.sstIngester = dbSSTIngester{
+		db:              &f.db,
+		logger:          f.logger,
+		pendingFileSize: &f.pendingFileSize,
+	}
 	f.wg.Add(1)
 	go f.ingestSSTLoop()
 	sorted := needSort && !partitialSort
@@ -634,7 +638,11 @@ func testMergeSSTs(t *testing.T, kvs [][]common.KvPair, meta *sstMeta) {
 		metas = append(metas, w.sstMeta)
 	}
 
-	i := dbSSTIngester{e: f}
+	i := dbSSTIngester{
+		db:              &f.db,
+		logger:          f.logger,
+		pendingFileSize: &f.pendingFileSize,
+	}
 	newMeta, err := i.mergeSSTs(metas, tmpPath, 16*1024)
 	require.NoError(t, err)
 
