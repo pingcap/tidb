@@ -147,7 +147,7 @@ func (r *queryChunkEncodeReader) readRow(ctx context.Context, row []types.Datum)
 		}
 		var bare []byte
 		if bare, err = geocodec.StoredToBare(row[i].GetBytes()); err != nil {
-			err = errors.Trace(err)
+			err = types.ErrCantCreateGeometryObject.GenWithStackByArgs()
 			return
 		}
 		row[i].SetBytes(bare)

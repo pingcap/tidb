@@ -575,6 +575,28 @@ func TestProcessChunkWith(t *testing.T) {
 		require.Equal(t, stored4326, p.GetBytes())
 		require.Equal(t, point4326, b.GetBytes())
 	})
+
+	t.Run("query chunk with a corrupt geometry", func(t *testing.T) {
+		tk.MustExec("create table tgc(g geometry)")
+		ti := getTableImporter(ctx, t, store, "tgc", "", importer.DataFormatCSV, nil)
+		defer func() {
+			ti.LoadDataController.Close()
+			ti.Backend().CloseEngineMgr()
+		}()
+		// An unknown version byte.
+		fields := []*types.FieldType{types.NewFieldType(mysql.TypeGeometry)}
+		chk := chunk.New(fields, 1, 1)
+		chk.AppendBytes(0, []byte{0x02, 0, 0, 0, 0})
+		chkCh := make(chan importer.QueryChunk, 1)
+		chkCh <- importer.QueryChunk{Fields: fields, Chk: chk}
+		close(chkCh)
+		ti.SetSelectedChunkCh(chkCh)
+		kvWriter := mock.NewMockEngineWriter(ctrl)
+		kvWriter.EXPECT().AppendRows(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+		checksum := verify.NewKVGroupChecksumWithKeyspace(keyspace)
+		err := importer.ProcessChunkWithWriter(ctx, &importer.Chunk{RowIDMax: 10000}, ti, kvWriter, kvWriter, zap.NewExample(), checksum, nil)
+		require.True(t, types.ErrCantCreateGeometryObject.Equal(err), "%v", err)
+	})
 }
 
 func TestPopulateChunks(t *testing.T) {
