@@ -11,7 +11,7 @@ same change.
 | crc-fast | 1.10.0 | digest 0.10 -> 0.11 (`DynDigest` is unchanged) |
 | tonic | 0.14.6 | base64 0.22 -> 0.23 |
 | aws-config | 1.13.0 | sha1 0.10 -> 0.11 (SSO token cache file name) |
-| pprof | 0.15.0 | nix 0.26 -> 0.31 (pipe ends kept as raw fds, borrowed per call) |
+| pprof | 0.15.0 | nix 0.26 -> 0.31; `addr_validate` reads/writes its pipe with plain libc calls, so the first check (fd -1) fails with EBADF as before instead of asserting in a signal handler |
 | ring | 0.17.14 | getrandom 0.2 -> 0.4 (`getrandom::fill`) |
 | typespec | 1.1.0 | base64 0.22 -> 0.23 |
 | typespec_client_core | 1.1.0 | base64 0.22 -> 0.23 |

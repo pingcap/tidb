@@ -3,18 +3,23 @@ use std::{
     sync::atomic::{AtomicI32, Ordering},
 };
 
-use std::os::fd::{BorrowedFd, IntoRawFd, RawFd};
+use std::os::fd::{IntoRawFd, RawFd};
 
-use nix::{
-    errno::Errno,
-    unistd::{close, read, write},
-};
+use nix::errno::Errno;
 
-/// The pipe's ends live as raw fds in atomics (read from a signal handler).
-fn borrow(fd: RawFd) -> BorrowedFd<'static> {
-    // SAFETY: the fd is one of the validation pipe's, which only `open_pipe`
-    // closes (when replacing it); an fd of -1 makes the call fail with EBADF.
-    unsafe { BorrowedFd::borrow_raw(fd) }
+// The pipe's ends live as raw fds in atomics and are used from a signal
+// handler, before the pipe exists too (fd -1): plain read(2)/write(2)/close(2)
+// as nix 0.26 made them, failing with EBADF rather than asserting.
+fn read(fd: RawFd, buf: &mut [u8]) -> nix::Result<usize> {
+    Errno::result(unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) }).map(|n| n as usize)
+}
+
+fn write(fd: RawFd, buf: &[u8]) -> nix::Result<usize> {
+    Errno::result(unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) }).map(|n| n as usize)
+}
+
+fn close(fd: RawFd) -> nix::Result<()> {
+    Errno::result(unsafe { libc::close(fd) }).map(drop)
 }
 
 struct Pipes {
@@ -44,7 +49,8 @@ fn create_pipe() -> nix::Result<(i32, i32)> {
     use nix::unistd::pipe;
 
     fn set_flags(fd: RawFd) -> nix::Result<()> {
-        let fd = borrow(fd);
+        // SAFETY: `fd` is a pipe end just created and not yet published.
+        let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
         let mut flags = FdFlag::from_bits(fcntl(fd, FcntlArg::F_GETFD)?).unwrap();
         flags |= FdFlag::FD_CLOEXEC;
         fcntl(fd, FcntlArg::F_SETFD(flags))?;
@@ -93,7 +99,7 @@ pub fn validate(addr: *const libc::c_void) -> bool {
     let valid_read = loop {
         let mut buf = [0u8; CHECK_LENGTH];
 
-        match read(borrow(read_fd), &mut buf) {
+        match read(read_fd, &mut buf) {
             Ok(bytes) => break bytes > 0,
             Err(_err @ Errno::EINTR) => continue,
             Err(_err @ Errno::EAGAIN) => break true,
@@ -109,7 +115,7 @@ pub fn validate(addr: *const libc::c_void) -> bool {
     loop {
         let buf = unsafe { std::slice::from_raw_parts(addr as *const u8, CHECK_LENGTH) };
 
-        match write(borrow(write_fd), buf) {
+        match write(write_fd, buf) {
             Ok(bytes) => break bytes > 0,
             Err(_err @ Errno::EINTR) => continue,
             Err(_) => break false,

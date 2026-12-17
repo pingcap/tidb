@@ -236,7 +236,7 @@ pkcs8 = { version = "=0.11.0", default-features = false, features = ["alloc", "p
 polyval = { version = "=0.7.3", default-features = false, features = ["hazmat"] }
 potential_utf = { version = "=0.1.6", default-features = false, features = ["zerovec"] }
 powerfmt = { version = "=0.2.0", default-features = false }
-pprof = { path = "../../third_party/patched/pprof", features = ["cpp"] }
+pprof = { path = "../../third_party/patched/pprof", features = ["cpp", "frame-pointer"] }
 primefield = { version = "=0.14.0", default-features = false }
 primeorder = { version = "=0.14.0", default-features = false }
 prometheus = { version = "=0.14.0", default-features = false }

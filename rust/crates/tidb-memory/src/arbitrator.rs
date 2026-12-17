@@ -293,8 +293,10 @@ impl CancelChannel {
 /// `ArbitrationContext`).
 pub struct ArbitrationContext {
     /// Go `arbitrateHelper`: set at construction; Go's tests overwrite it
-    /// in place, which an atomic pointer serves without a lock.
-    pub(crate) arbitrate_helper: arc_swap::ArcSwapOption<Arc<dyn ArbitrateHelper>>,
+    /// in place. Read only while arbitrating, so a lock of its own costs
+    /// nothing per statement (an `ArcSwap` paid a walk of every thread's
+    /// reader list each time a statement's context was dropped).
+    pub(crate) arbitrate_helper: Mutex<Option<Arc<dyn ArbitrateHelper>>>,
     pub(crate) cancel_ch: Option<CancelChannel>,
     pub(crate) mem_priority: ArbitrationPriority,
     pub(crate) stopped: AtomicBool,
@@ -312,7 +314,7 @@ impl ArbitrationContext {
         prefer_privilege: bool,
     ) -> Arc<ArbitrationContext> {
         Arc::new(ArbitrationContext {
-            arbitrate_helper: arc_swap::ArcSwapOption::new(arbitrate_helper.map(Arc::new)),
+            arbitrate_helper: Mutex::new(arbitrate_helper),
             cancel_ch,
             mem_priority,
             stopped: AtomicBool::new(false),
@@ -322,13 +324,13 @@ impl ArbitrationContext {
     }
 
     pub(crate) fn helper(&self) -> Option<Arc<dyn ArbitrateHelper>> {
-        self.arbitrate_helper.load().as_deref().cloned()
+        self.arbitrate_helper.lock().unwrap().clone()
     }
 
     /// Go's tests writing `arbitrateHelper` directly.
     #[cfg(test)]
     pub(crate) fn set_helper(&self, h: Option<Arc<dyn ArbitrateHelper>>) {
-        self.arbitrate_helper.store(h.map(Arc::new));
+        *self.arbitrate_helper.lock().unwrap() = h;
     }
 
     /// Whether the context can be acted on (Go `available`).
