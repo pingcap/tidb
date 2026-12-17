@@ -45,7 +45,10 @@ use tidb_kv::storage::StorageError;
 use tidb_kv::transaction::SchemaLeaseChecker;
 use tidb_kv::Key;
 
-use tidb_domain_core::cluster_transactions::{OpenClusterTransaction, TxnFuturePreparer};
+use tidb_domain_core::cluster_transactions::{
+    ClusterTransactions, MaxTsReadTransaction, OpenClusterTransaction, StatementReadTs,
+    TxnFuturePreparer,
+};
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
 /// Opens the store transaction from the options in force at the activation
@@ -64,13 +67,31 @@ pub type OracleFuture =
 /// `ts` without a timestamp request.
 pub type ConstantFuture = Box<dyn FnOnce(u64) -> TransactionOpener + Send>;
 
+/// Concrete specification for an unprepared autocommit implicit transaction.
+/// Storing this directly avoids allocating boxed `OracleFuture` / `ConstantFuture`
+/// / `TransactionOpener` closures and avoids cloning `SessionTransactionOptions`
+/// on every autocommit point read.
+pub struct ImplicitTxSpec {
+    pub transactions: Arc<dyn ClusterTransactions>,
+    pub resource_group: std::borrow::Cow<'static, str>,
+    pub pessimistic: bool,
+    pub low_resolution: bool,
+    pub read_ts: StatementReadTs,
+    pub tso_counters: Arc<tidb_sessiontxn::failpoint::TsoCounters>,
+    pub last_commit_ts: Arc<std::sync::atomic::AtomicU64>,
+    pub internal: bool,
+}
+
 struct Pending {
     /// The prepared future (Go `isTxnPrepared`); `None` until `prepareTxn`
     /// or `forcePrepareConstStartTS` for a transaction entered unprepared.
     opener: Option<TransactionOpener>,
+    prepared_opener: Option<Box<dyn FnOnce() -> Result<Box<dyn OpenClusterTransaction>, String> + Send>>,
     oracle_future: Option<OracleFuture>,
     constant_future: Option<ConstantFuture>,
-    options: SessionTransactionOptions,
+    implicit_spec: Option<ImplicitTxSpec>,
+    const_start_ts: Option<u64>,
+    options: Option<SessionTransactionOptions>,
     resource_group: Option<String>,
     assertion_level: Option<tidb_proto::KvrpcAssertionLevel>,
     /// The session's SQL buffer, which the activation binds to the store
@@ -93,6 +114,7 @@ struct Shared {
     pessimistic: bool,
     created_at: Instant,
     statements: std::sync::atomic::AtomicU64,
+    opened: std::sync::atomic::AtomicBool,
     state: Mutex<Pending>,
 }
 
@@ -105,7 +127,7 @@ impl Shared {
 
     /// Go `ActivateTxn`: opens the store transaction the first time it is
     /// needed and replays what the session set while it was pending.
-    fn activate_in(state: &mut Pending) -> Result<(), String> {
+    fn activate_in(&self, state: &mut Pending) -> Result<(), String> {
         if state.open.is_some() {
             return Ok(());
         }
@@ -114,15 +136,40 @@ impl Shared {
         }
         // Go `ActivateTxn` -> `prepareTxn`.
         Self::prepare_in(state, &mut || None);
-        let Some(opener) = state.opener.take() else {
-            return Err("the pending transaction was already consumed".to_owned());
+        // Fast path: autocommit optimistic PointGet prepared with `MaxUint64`.
+        let opened_result = if let Some(ts) = state.const_start_ts.take() {
+            let Some(spec) = state.implicit_spec.take() else {
+                return Err("the pending transaction was already consumed".to_owned());
+            };
+            // Go `ActivateTxn`: "Inject delay before TSO wait for testing
+            // maxExecutionTime".
+            if let Some(delay) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/injectTSOWaitDelay") {
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(u64::try_from(delay.int()).unwrap_or(0)));
+            }
+            debug_assert_eq!(ts, u64::MAX, "the only constant start ts is the point get's MaxUint64");
+            spec.read_ts.activate_const_start_ts(ts);
+            Ok(Box::new(MaxTsReadTransaction::new(spec.transactions, &spec.resource_group))
+                as Box<dyn OpenClusterTransaction>)
+        } else if let Some(prepared) = state.prepared_opener.take() {
+            if let Some(delay) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/injectTSOWaitDelay") {
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(u64::try_from(delay.int()).unwrap_or(0)));
+            }
+            prepared()
+        } else {
+            let Some(opener) = state.opener.take() else {
+                return Err("the pending transaction was already consumed".to_owned());
+            };
+            // Go `ActivateTxn`: "Inject delay before TSO wait for testing
+            // maxExecutionTime".
+            if let Some(delay) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/injectTSOWaitDelay") {
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(u64::try_from(delay.int()).unwrap_or(0)));
+            }
+            let Some(options) = state.options.take() else {
+                return Err("the pending transaction options were already consumed".to_owned());
+            };
+            opener(options)
         };
-        // Go `ActivateTxn`: "Inject delay before TSO wait for testing
-        // maxExecutionTime".
-        if let Some(delay) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/injectTSOWaitDelay") {
-            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(u64::try_from(delay.int()).unwrap_or(0)));
-        }
-        match opener(state.options.clone()) {
+        match opened_result {
             Ok(transaction) => {
                 if let Some(buffer) = &state.buffer {
                     transaction.bind_mutation_buffer(buffer);
@@ -135,10 +182,12 @@ impl Shared {
                     transaction.set_schema_lease_checker(Arc::clone(checker));
                     Self::replay_statement_settings(state, transaction.as_ref())?;
                     state.open = Some(transaction);
+                    self.opened.store(true, std::sync::atomic::Ordering::Release);
                     return Ok(());
                 }
                 Self::replay_statement_settings(state, transaction.as_ref())?;
                 state.open = Some(transaction);
+                self.opened.store(true, std::sync::atomic::Ordering::Release);
                 Ok(())
             }
             Err(error) => {
@@ -168,7 +217,41 @@ impl Shared {
         state: &mut Pending,
         pipelined: &mut dyn FnMut() -> Option<tikv_client::PipelinedTxnOptions>,
     ) {
-        if state.open.is_some() || state.opener.is_some() {
+        if state.open.is_some()
+            || state.opener.is_some()
+            || state.prepared_opener.is_some()
+            || state.const_start_ts.is_some()
+        {
+            return;
+        }
+        if let Some(spec) = &state.implicit_spec {
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/mockGetTSFail").is_some() {
+                state.prepared_opener = Some(Box::new(|| Err("mock get timestamp fail".to_owned())));
+                return;
+            }
+            crate::txn_manager::assert_tso_not_request(spec.internal);
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/requestTsoFromPD").is_some() {
+                spec.tso_counters.tso_request_count_inc();
+            }
+            let Some(options) = state.options.take() else {
+                state.prepared_opener = Some(Box::new(|| {
+                    Err("the pending transaction options were already consumed".to_owned())
+                }));
+                return;
+            };
+            let pending = spec.transactions.prepare_autocommit_txn(
+                &spec.resource_group,
+                spec.pessimistic,
+                false,
+                spec.low_resolution,
+                pipelined(),
+                options,
+            );
+            state.prepared_opener = Some(crate::txn_manager::oracle_opener_no_options(
+                pending,
+                spec.read_ts.clone(),
+                Arc::clone(&spec.last_commit_ts),
+            ));
             return;
         }
         if let Some(oracle) = state.oracle_future.take() {
@@ -188,7 +271,7 @@ impl Shared {
         use_open: impl FnOnce(&dyn OpenClusterTransaction) -> Result<T, String>,
     ) -> Result<T, String> {
         let mut state = self.state();
-        Self::activate_in(&mut state)?;
+        self.activate_in(&mut state)?;
         use_open(state.open.as_deref().expect("just activated"))
     }
 }
@@ -209,13 +292,24 @@ impl TxnFuturePreparer for Shared {
 
     fn is_txn_prepared(&self) -> bool {
         let state = self.state();
-        state.open.is_some() || state.opener.is_some()
+        state.open.is_some()
+            || state.opener.is_some()
+            || state.prepared_opener.is_some()
+            || state.const_start_ts.is_some()
     }
 
     fn force_prepare_const_start_ts(&self, ts: u64) -> Result<(), String> {
         let mut state = self.state();
         if state.open.is_some() {
             return Err("cannot force prepare const start ts because txn is active".to_owned());
+        }
+        if let Some(spec) = &state.implicit_spec {
+            if spec.pessimistic {
+                return Err("the transaction's start timestamp cannot be a constant".to_owned());
+            }
+            state.prepared_opener = None;
+            state.const_start_ts = Some(ts);
+            return Ok(());
         }
         let Some(constant) = state.constant_future.take() else {
             return Err("the transaction's start timestamp cannot be a constant".to_owned());
@@ -224,12 +318,6 @@ impl TxnFuturePreparer for Shared {
         state.opener = Some(constant(ts));
         Ok(())
     }
-}
-
-/// The opener slot of a transaction entered unprepared, replaced before
-/// any activation (`Shared::prepare_in`).
-fn unprepared_opener() -> TransactionOpener {
-    Box::new(|_| Err("the unprepared transaction has no opener".to_owned()))
 }
 
 /// A transaction that has entered but not yet activated; see the module
@@ -245,24 +333,35 @@ impl LazyClusterTransaction {
         buffer: MutationBuffer,
         opener: TransactionOpener,
     ) -> Self {
+        Self::from_pending(
+            pessimistic,
+            Pending {
+                opener: Some(opener),
+                prepared_opener: None,
+                oracle_future: None,
+                constant_future: None,
+                implicit_spec: None,
+                const_start_ts: None,
+                options: Some(options),
+                resource_group: None,
+                assertion_level: None,
+                buffer: Some(buffer),
+                checker: None,
+                fair_locking_on_valid: None,
+                failed: None,
+                open: None,
+            },
+        )
+    }
+
+    fn from_pending(pessimistic: bool, pending: Pending) -> Self {
         Self {
             shared: Arc::new(Shared {
                 pessimistic,
                 created_at: Instant::now(),
                 statements: std::sync::atomic::AtomicU64::new(0),
-                state: Mutex::new(Pending {
-                    opener: Some(opener),
-                    oracle_future: None,
-                    constant_future: None,
-                    options,
-                    resource_group: None,
-                    assertion_level: None,
-                    buffer: Some(buffer),
-                    checker: None,
-                    fair_locking_on_valid: None,
-                    failed: None,
-                    open: None,
-                }),
+                opened: std::sync::atomic::AtomicBool::new(false),
+                state: Mutex::new(pending),
             }),
         }
     }
@@ -270,10 +369,56 @@ impl LazyClusterTransaction {
     /// An autocommit read's implicit transaction: it never takes the SQL
     /// buffer over (a read stages nothing; a commit is handed the buffer).
     #[must_use]
-    pub fn new_implicit_read(options: SessionTransactionOptions, buffer: MutationBuffer, opener: TransactionOpener) -> Self {
-        let transaction = Self::new(false, options, buffer, opener);
-        transaction.shared.state().buffer = None;
-        transaction
+    pub fn new_implicit_read(options: SessionTransactionOptions, _buffer: MutationBuffer, opener: TransactionOpener) -> Self {
+        Self::from_pending(
+            false,
+            Pending {
+                opener: Some(opener),
+                prepared_opener: None,
+                oracle_future: None,
+                constant_future: None,
+                implicit_spec: None,
+                const_start_ts: None,
+                options: Some(options),
+                resource_group: None,
+                assertion_level: None,
+                buffer: None,
+                checker: None,
+                fair_locking_on_valid: None,
+                failed: None,
+                open: None,
+            },
+        )
+    }
+
+    /// Go `EnterNewTxnBeforeStmt`: an autocommit statement's implicit
+    /// transaction entered UNPREPARED (no timestamp requested) directly from
+    /// its concrete [`ImplicitTxSpec`], avoiding closure boxing and option cloning.
+    #[must_use]
+    pub fn new_unprepared_implicit_spec(
+        options: SessionTransactionOptions,
+        buffer: MutationBuffer,
+        spec: ImplicitTxSpec,
+    ) -> Self {
+        Self::from_pending(
+            spec.pessimistic,
+            Pending {
+                opener: None,
+                prepared_opener: None,
+                oracle_future: None,
+                constant_future: None,
+                implicit_spec: Some(spec),
+                const_start_ts: None,
+                options: Some(options),
+                resource_group: None,
+                assertion_level: None,
+                buffer: Some(buffer),
+                checker: None,
+                fair_locking_on_valid: None,
+                failed: None,
+                open: None,
+            },
+        )
     }
 
     /// Go `EnterNewTxnBeforeStmt`: an autocommit statement's implicit
@@ -289,7 +434,25 @@ impl LazyClusterTransaction {
         oracle: OracleFuture,
         constant: Option<ConstantFuture>,
     ) -> Self {
-        Self::new(pessimistic, options, buffer, unprepared_opener()).unprepared(oracle, constant)
+        Self::from_pending(
+            pessimistic,
+            Pending {
+                opener: None,
+                prepared_opener: None,
+                oracle_future: Some(oracle),
+                constant_future: constant,
+                implicit_spec: None,
+                const_start_ts: None,
+                options: Some(options),
+                resource_group: None,
+                assertion_level: None,
+                buffer: Some(buffer),
+                checker: None,
+                fair_locking_on_valid: None,
+                failed: None,
+                open: None,
+            },
+        )
     }
 
     /// Go `EnterNewTxn(EnterNewTxnBeforeStmt)` for an `autocommit = 0`
@@ -302,17 +465,7 @@ impl LazyClusterTransaction {
         buffer: MutationBuffer,
         oracle: OracleFuture,
     ) -> Self {
-        Self::new(pessimistic, options, buffer, unprepared_opener()).unprepared(oracle, None)
-    }
-
-    fn unprepared(self, oracle: OracleFuture, constant: Option<ConstantFuture>) -> Self {
-        {
-            let mut state = self.shared.state();
-            state.opener = None;
-            state.oracle_future = Some(oracle);
-            state.constant_future = constant;
-        }
-        self
+        Self::new_unprepared_implicit(pessimistic, options, buffer, oracle, None)
     }
 
     /// A snapshot that opens the transaction at its first read and is then
@@ -393,10 +546,17 @@ impl OpenClusterTransaction for LazyClusterTransaction {
         self.shared.with_open(|_| Ok(()))
     }
 
+    fn needs_activation_options(&self) -> bool {
+        !self.shared.opened.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     fn set_activation_options(&self, options: SessionTransactionOptions) {
+        if self.shared.opened.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         let mut state = self.shared.state();
         if state.open.is_none() {
-            state.options = options;
+            state.options = Some(options);
         }
     }
 
@@ -417,6 +577,9 @@ impl OpenClusterTransaction for LazyClusterTransaction {
     }
 
     fn set_activation_resource_group(&self, name: &str) -> Result<(), String> {
+        if self.shared.opened.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
+        }
         let mut state = self.shared.state();
         if state.open.is_none() {
             state.resource_group = Some(name.to_owned());
@@ -491,7 +654,7 @@ impl OpenClusterTransaction for LazyClusterTransaction {
         }
         let transaction = {
             let mut state = self.shared.state();
-            Shared::activate_in(&mut state).map_err(SqlQueryError::unknown)?;
+            self.shared.activate_in(&mut state).map_err(SqlQueryError::unknown)?;
             state.open.take().expect("just activated")
         };
         transaction.commit(buffer)
@@ -527,7 +690,7 @@ impl OpenClusterTransaction for LazyClusterTransaction {
 
     fn set_for_update_ts(&self, timestamp: u64) -> Result<(), String> {
         let mut state = self.shared.state();
-        Shared::activate_in(&mut state)?;
+        self.shared.activate_in(&mut state)?;
         state.open.as_ref().expect("just activated").set_for_update_ts(timestamp)
     }
 

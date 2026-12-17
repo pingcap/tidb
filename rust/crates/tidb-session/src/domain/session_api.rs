@@ -631,6 +631,9 @@ impl ResultSetSource for ProcessTrackedResultSet<'_> {
     ) -> Result<(), tidb_terror::MysqlError> {
         self.inner.next_chunk(chunk)
     }
+    fn is_exhausted(&self) -> bool {
+        self.inner.is_exhausted()
+    }
     fn field_types(&self) -> &[tidb_datatype::FieldType] {
         self.inner.field_types()
     }
@@ -697,6 +700,9 @@ impl ResultSetSource for BoxedResultSetSource<'_> {
         chunk: &mut tidb_chunk::chunk::Chunk,
     ) -> Result<(), tidb_terror::MysqlError> {
         self.inner.next_chunk(chunk)
+    }
+    fn is_exhausted(&self) -> bool {
+        self.inner.is_exhausted()
     }
     fn field_types(&self) -> &[tidb_datatype::FieldType] {
         self.inner.field_types()

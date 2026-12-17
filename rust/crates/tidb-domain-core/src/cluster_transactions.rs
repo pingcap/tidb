@@ -399,6 +399,13 @@ pub trait OpenClusterTransaction: Send {
     /// refreshes them at every statement until then.
     fn set_activation_options(&self, _options: SessionTransactionOptions) {}
 
+    /// Whether [`Self::set_activation_options`] would actually store options
+    /// (i.e., a lazy transaction that has not yet been activated). Callers
+    /// skip building `SessionTransactionOptions` when `false`.
+    fn needs_activation_options(&self) -> bool {
+        false
+    }
+
     /// The wall clock this transaction began at (Go's
     /// `tidb_session_transaction_duration_seconds` start point).
     fn opened_at(&self) -> std::time::Instant;

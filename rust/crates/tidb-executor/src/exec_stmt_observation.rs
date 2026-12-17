@@ -22,7 +22,6 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
-use tidb_hack::GoToLower;
 use tidb_stmtsummary::statement_summary::{
     EncodedPlanError, StmtExecInfo, StmtExecLazyInfo, StmtSummaryStmtCtx,
 };
@@ -260,6 +259,10 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
     fn sql_tikv_cpu_time(&self) -> i64;
     /// Go `StmtCtx.PlanCacheUnqualified()`.
     fn plan_cache_unqualified(&self) -> String;
+    /// Borrowed variant of [`Self::plan_cache_unqualified`] to avoid per-statement allocation.
+    fn plan_cache_unqualified_str(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::Owned(self.plan_cache_unqualified())
+    }
     /// Go `SQLCPUUsages.GetCPUUsages().TidbCPUTime`: what the Top SQL
     /// profiler attributed to the statement so far, in nanoseconds.
     fn sql_tidb_cpu_time(&self) -> i64;
@@ -268,7 +271,9 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
     /// Go `PlanCacheParams`: the prepared execution's arguments.
     fn prepared_params(&self) -> Option<&[tidb_datatype::Datum]>;
     /// Go `SessionVars.PrevStmt` / `PrevStmtDigest` as the summary keeps them.
-    fn previous_summary_statement(&mut self) -> &mut Option<(String, tidb_parser::Digest)>;
+    fn previous_summary_statement(
+        &mut self,
+    ) -> &mut Option<(tidb_variable::vars::PrevStmtText, tidb_parser::Digest)>;
     /// [`Self::prepared_params`] as the session shares them.
     fn prepared_params_shared(&self) -> Option<Arc<[tidb_datatype::Datum]>>;
     /// The user the statement summary records.
@@ -362,6 +367,31 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         phases: &StatementPhases,
         statement_ru_total: f64,
     ) {
+        let cfg = tidb_config::config_tree::config::get_global_config();
+        self.log_slow_query_with_config(
+            observation,
+            elapsed,
+            succeeded,
+            result_rows,
+            plan,
+            phases,
+            statement_ru_total,
+            &cfg,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn log_slow_query_with_config(
+        &mut self,
+        observation: &StatementObservation,
+        elapsed: Duration,
+        succeeded: bool,
+        result_rows: i64,
+        plan: &crate::ProcessPlanInfo,
+        phases: &StatementPhases,
+        statement_ru_total: f64,
+        cfg: &tidb_config::config_tree::Config,
+    ) {
         let conn_id = self.observed_connection_id();
         // Go's triggers, decided before any entry field is gathered: the
         // `write_slow_log` hint writes the entry without selecting it.
@@ -373,33 +403,33 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             // has no runtime tracer.
             force = tidb_logutil::get_level() <= tidb_log::Level::Debug;
             // Go `cfg := config.GetGlobalConfig()`: `cfg.Instance.EnableSlowLog.Load()`.
-            let cfg = tidb_config::config_tree::config::get_global_config();
             if !cfg.instance.enable_slow_log.load() && !force {
                 return;
             }
-            // No rules anywhere is the common case: nothing to parse.
+            // No rules anywhere is the common case: check threshold directly
+            // without constructing an `EffectiveSlowLogRules`.
             let session_rules = self.session_vars().slow_log_rules();
-            let effective = if session_rules.is_empty()
+            if session_rules.is_empty()
                 && !tidb_variable::slow_log_rules::has_global_slow_log_rules()
             {
-                tidb_variable::slow_log_rules::EffectiveSlowLogRules::new("", "", conn_id)
-            } else {
-                tidb_variable::slow_log_rules::EffectiveSlowLogRules::new(
-                    &session_rules.to_owned(),
-                    &tidb_variable::slow_log_rules::global_slow_log_rules(),
-                    conn_id,
-                )
-            };
-            if effective.is_empty() {
-                // Go `cfg.Instance.SlowThreshold`, stored as
-                // `uint64(TidbOptInt64(..))`: a negative one never selects a
-                // statement.
                 match_rules = elapsed >= Duration::from_millis(cfg.instance.slow_threshold);
                 if !match_rules && !force {
                     return;
                 }
             } else {
-                rules = Some(effective);
+                let effective = tidb_variable::slow_log_rules::EffectiveSlowLogRules::new(
+                    &session_rules.to_owned(),
+                    &tidb_variable::slow_log_rules::global_slow_log_rules(),
+                    conn_id,
+                );
+                if effective.is_empty() {
+                    match_rules = elapsed >= Duration::from_millis(cfg.instance.slow_threshold);
+                    if !match_rules && !force {
+                        return;
+                    }
+                } else {
+                    rules = Some(effective);
+                }
             }
         }
         let session_alias = self
@@ -740,8 +770,27 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
     /// Go `ExecStmt.updatePrevStmt`: the statement text a later slow
     /// `COMMIT` prints as `Prev_stmt` (`FormatSQL(GetTextToLog(false))`).
     fn update_prev_stmt(&mut self, observation: &StatementObservation) {
-        let text = self.text_to_log(observation, false);
-        self.session_vars_mut().prev_stmt_text.set_ready(Some(text));
+        let mode = self.redact_log_mode();
+        if mode == "ON" {
+            self.session_vars_mut().prev_stmt_text.set_lazy_arc(
+                Arc::clone(&observation.normalized),
+                "OFF",
+                None,
+                render_identity_stmt_text,
+            );
+        } else if let Some(secure_text) = &observation.secure_text {
+            self.session_vars_mut()
+                .prev_stmt_text
+                .set_ready(Some(secure_text.clone()));
+        } else {
+            let params = self.prepared_params_shared();
+            self.session_vars_mut().prev_stmt_text.set_lazy_arc(
+                Arc::clone(&observation.text),
+                mode,
+                params,
+                render_prev_stmt_text,
+            );
+        }
     }
 
     /// Go `ExecStmt.recordLastQueryInfo`: after a `SHOW` (but not `SHOW
@@ -761,16 +810,21 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockRUConsumption").is_some() {
             last_ru_consumption = observation.text.len() as f64;
         }
-        self.session_vars_mut().last_query_info = tidb_sessionstates::QueryInfo {
-            txn_scope: "global".to_owned(),
-            start_ts,
-            for_update_ts,
-            ru_consumption: last_ru_consumption,
-            // Go `statementRUTotal`: `finishStatementRU`'s total, which the
-            // classic kernel leaves 0 (statement RU is NextGen's).
-            ru_v2_consumption: statement_ru_total,
-            err_msg: error.unwrap_or_default(),
-        };
+        let info = &mut self.session_vars_mut().last_query_info;
+        if info.txn_scope != "global" {
+            info.txn_scope.clear();
+            info.txn_scope.push_str("global");
+        }
+        info.start_ts = start_ts;
+        info.for_update_ts = for_update_ts;
+        info.ru_consumption = last_ru_consumption;
+        // Go `statementRUTotal`: `finishStatementRU`'s total, which the
+        // classic kernel leaves 0 (statement RU is NextGen's).
+        info.ru_v2_consumption = statement_ru_total;
+        match error {
+            Some(msg) => info.err_msg = msg,
+            None => info.err_msg.clear(),
+        }
     }
 
 
@@ -786,6 +840,30 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         result_rows: i64,
         statement_ru_total: f64,
     ) {
+        self.summary_stmt_with_plan(
+            observation,
+            phases,
+            elapsed,
+            succeeded,
+            affected_rows,
+            result_rows,
+            statement_ru_total,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn summary_stmt_with_plan(
+        &mut self,
+        observation: &StatementObservation,
+        phases: &StatementPhases,
+        elapsed: Duration,
+        succeeded: bool,
+        affected_rows: u64,
+        result_rows: i64,
+        statement_ru_total: f64,
+        locked_plan: Option<&tidb_stmtctx::ProcessPlanInfo>,
+    ) {
         use crate::adapter::{
             decide_summary_stmt, SummaryAction, SummaryGate, SummaryStmtKind,
         };
@@ -796,11 +874,6 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         }
         let in_restricted_sql = self.session_vars().restricted_sql;
         let summary_internal_enabled = tidb_stmtsummary::v2::stmtsummary::enabled_internal();
-        let user_cow = self.summary_user_str();
-        if (in_restricted_sql || user_cow.is_empty()) && !summary_internal_enabled {
-            *self.previous_summary_statement() = None;
-            return;
-        }
         let stmt_kind = match &*observation.label {
             "Prepare" => SummaryStmtKind::Prepare,
             "Commit" => SummaryStmtKind::Commit,
@@ -809,7 +882,6 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         if stmt_kind == SummaryStmtKind::Prepare {
             return;
         }
-        let user = user_cow.into_owned();
         let prev_stmt_digest = if stmt_kind == SummaryStmtKind::Commit {
             self.previous_summary_statement()
                 .as_ref()
@@ -817,17 +889,24 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         } else {
             None
         };
+        let user_cow = self.summary_user_str();
+        if (in_restricted_sql || user_cow.is_empty()) && !summary_internal_enabled {
+            drop(user_cow);
+            *self.previous_summary_statement() = None;
+            return;
+        }
         let action = decide_summary_stmt(&SummaryGate {
             // Go `sessVars.InRestrictedSQL`: an internal session's statements
             // are internal. EXPLAIN EXPLORE has no runtime consumer here yet.
             in_restricted_sql,
-            user_name: &user,
+            user_name: &user_cow,
             in_explain_explore: false,
             summary_enabled,
             summary_internal_enabled,
             stmt_kind,
             prev_stmt_digest: prev_stmt_digest.as_ref().map_or("", tidb_parser::Digest::as_str),
         });
+        drop(user_cow);
         let (internal, attributed_prev_digest) = match action {
             SummaryAction::ClearPrevDigestAndSkip => {
                 *self.previous_summary_statement() = None;
@@ -839,145 +918,248 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
                 attributed_prev_digest,
             } => (is_internal, attributed_prev_digest),
         };
-        let prev_sql = if attributed_prev_digest.is_some() {
+        let prev_sql_for_commit = if attributed_prev_digest.is_some() {
             self.previous_summary_statement()
                 .as_ref()
-                .map_or_else(String::new, |(sql, _)| sql.clone())
+                .and_then(|(sql, _)| sql.as_deref())
+                .unwrap_or("")
+                .to_owned()
         } else {
             String::new()
         };
         let prev_sql_digest = attributed_prev_digest.unwrap_or_default();
-        // Go `ExecStmt.getLazyStmtText` (`GetOriginalSQL`, v1's sample) and
-        // `updatePrevStmt` (`PrevStmt`, formatted by `formatSQL`): the text a
-        // log may carry under `tidb_redact_log`.
-        let summary_sql = self.text_to_log(observation, false);
-        *self.previous_summary_statement() = Some((
-            tidb_variable::slow_log::format_sql(&summary_sql, self.query_log_max_len()),
-            observation.digest.clone(),
-        ));
-        // Go `SummaryStmt`: `SampleParams = sessVars.PlanCacheParams`, the
-        // v2 record's unredacted sample suffix.
-        let sample_params = self
-            .prepared_params_shared()
-            .filter(|params| !params.is_empty())
-            .map(|params| Arc::new(PlanCacheParams(params)) as Arc<dyn std::fmt::Display + Send + Sync>);
-        // The four plan facts the summary keeps, not a copy of the whole
-        // process-row plan (its rendered texts and stats among them).
-        let (index_names, plan_hints, plan_digest, plan_source) = {
-            let cell = self.process_plan_info_cell();
-            let plan = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            (
-                if observation.routed { Vec::new() } else { plan.index_names.clone() },
-                if observation.routed { None } else { plan.plan_hints.clone() },
-                if observation.routed { String::new() } else { plan.plan_digest.clone() },
-                if observation.routed { None } else { plan.plan_source.clone() },
-            )
+        // Record lazy previous statement text for a potential subsequent COMMIT
+        // without formatting or allocating a String on every statement.
+        {
+            let mode = self.redact_log_mode();
+            let params = self.prepared_params_shared();
+            let slot = self.previous_summary_statement();
+            let prev_text = match slot {
+                Some((text, dig)) => {
+                    *dig = observation.digest.clone();
+                    text
+                }
+                None => {
+                    let (text, _) = slot.insert((
+                        tidb_variable::vars::PrevStmtText::default(),
+                        observation.digest.clone(),
+                    ));
+                    text
+                }
+            };
+            if mode == "ON" {
+                prev_text.set_lazy_arc(
+                    Arc::clone(&observation.normalized),
+                    "OFF",
+                    None,
+                    render_summary_prev_sql_identity,
+                );
+            } else if let Some(secure_text) = &observation.secure_text {
+                prev_text.set_ready(Some(tidb_variable::slow_log::format_sql(
+                    secure_text,
+                    tidb_vardef::QUERY_LOG_MAX_LEN.load(std::sync::atomic::Ordering::Relaxed),
+                )));
+            } else {
+                prev_text.set_lazy_arc(
+                    Arc::clone(&observation.text),
+                    mode,
+                    params,
+                    render_summary_prev_sql,
+                );
+            }
+        }
+        // Snapshot the lightweight fields needed by `add_lazy` (borrowing
+        // `plan_digest` without cloning on the fast path).
+        let plan_cell;
+        let plan_guard;
+        let plan_ref = if let Some(plan) = locked_plan {
+            Some(plan)
+        } else if observation.routed {
+            None
+        } else {
+            plan_cell = self.process_plan_info_cell();
+            plan_guard = plan_cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Some(&*plan_guard)
         };
-        let mut ctx = StmtSummaryStmtCtx::default();
-        ctx.original_sql = std::sync::Arc::clone(&observation.text);
-        ctx.stmt_type = observation.label.clone();
-        ctx.tables = phases.tables.clone();
-        ctx.index_names = index_names;
-        ctx.add_affected_rows(affected_rows);
-        ctx.set_warning_count(u32::try_from(self.statement_warning_count()).unwrap_or(u32::MAX));
-        // One copy of the statement's details, for the summary that keeps it;
-        // the TiKV time below reads it.
-        let exec_detail = observation.cop_stats.exec_details();
-        let cop_process_time = exec_detail.cop_exec_details.time_detail.process_time;
-        tidb_stmtsummary::v2::stmtsummary::add(&StmtExecInfo {
-            // The record borrows the statement's text; a summary entry
-            // copies what it keeps only when its digest is first seen.
-            schema_name: tidb_hack::go_to_lower_cow(&self.session_vars().current_db),
-            charset: self
-                .session_vars()
-                .system_value("character_set_connection")
-                .unwrap_or_default()
-                .into(),
-            collation: self
-                .session_vars()
-                .system_value("collation_connection")
-                .unwrap_or_default()
-                .into(),
-            normalized_sql: (&*observation.normalized).into(),
-            sensitive_stmt: observation.secure_text.as_deref().map(Into::into),
-            sample_params,
-            digest: observation.digest.as_str().into(),
-            prev_sql: prev_sql.into(),
-            prev_sql_digest: prev_sql_digest.into(),
-            plan_digest: plan_digest.as_str().into(),
-            user: user.into(),
-            total_latency: elapsed,
-            parse_latency: phases.parse,
-            compile_latency: phases.compile,
-            stmt_ctx: Arc::new(ctx),
-            cop_tasks: observation.cop_stats.cop_tasks_summary(),
-            exec_detail,
-            mem_max: self.statement_mem_max(),
-            mem_arbitration: self.statement_mem_arbitration(),
-            disk_max: self.statement_disk_max(),
-            start_time: observation.start_time,
-            is_internal: internal,
-            succeed: succeeded,
-            plan_in_cache: !observation.routed && self.session_vars().found_in_plan_cache,
-            plan_in_binding: !observation.routed && self.session_vars().found_in_binding,
-            exec_retry_count: phases.exec_retry_count,
-            exec_retry_time: phases.exec_retry_time(elapsed),
-            write_sql_resp_duration: phases.write_sql_resp,
-            result_rows,
-            tikv_exec_details: Some(tidb_variable::slow_log::load_tikv_exec_details(
-                &observation.exec_details,
-            )),
-            prepared: observation.prepared,
-            keyspace_name: tidb_config::config_tree::config::get_global_config()
-                .keyspace_name
-                .clone()
-                .into(),
-            keyspace_id: self.observed_keyspace_id(),
-            resource_group_name: self.observed_resource_group().into(),
-            ru_detail: Some(ru_details_for_statement_log(&observation.ru_details, &observation.label, statement_ru_total)),
-            // Go `SQLCPUUsages.GetCPUUsages()`, whose TiKV time this node
-            // keeps as the coprocessor responses' plus the point readers'.
-            cpu_usages: tidb_ppcpuusage::CpuUsages {
+        let plan_digest_str: &str = match plan_ref {
+            Some(plan) if !observation.routed => plan.plan_digest.as_str(),
+            _ => "",
+        };
+        let schema_name = tidb_hack::go_to_lower_cow(&self.session_vars().current_db);
+        let resource_group_name = self.observed_resource_group_str();
+        let plan_cache_unqualified = self.plan_cache_unqualified_str();
+        let user_cow = self.summary_user_str();
+        let tikv_exec_details = tidb_variable::slow_log::load_tikv_exec_details(&observation.exec_details);
+        let ru_detail = ru_details_for_statement_log(
+            &observation.ru_details,
+            &observation.label,
+            statement_ru_total,
+        );
+        let warning_count = i64::try_from(self.statement_warning_count()).unwrap_or(i64::MAX);
+        let mem_max = self.statement_mem_max();
+        let mem_arbitration = self.statement_mem_arbitration();
+        let disk_max = self.statement_disk_max();
+        let plan_in_cache = !observation.routed && self.session_vars().found_in_plan_cache;
+        let plan_in_binding = !observation.routed && self.session_vars().found_in_binding;
+        let exec_retry_time = phases.exec_retry_time(elapsed);
+        let sql_tikv_cpu_time = self.sql_tikv_cpu_time();
+        let sql_tidb_cpu_time = self.sql_tidb_cpu_time();
+        static DEFAULT_EXEC_DETAILS: std::sync::OnceLock<tidb_execdetails::exec_details::ExecDetails> =
+            std::sync::OnceLock::new();
+        observation.cop_stats.with_exec_details_and_cop_summary(|exec_detail_opt, cop_tasks| {
+            let exec_detail = exec_detail_opt.unwrap_or_else(|| {
+                DEFAULT_EXEC_DETAILS.get_or_init(tidb_execdetails::exec_details::ExecDetails::default)
+            });
+            let cop_process_time = exec_detail.cop_exec_details.time_detail.process_time;
+            let cpu_usages = tidb_ppcpuusage::CpuUsages {
                 tikv_cpu_time: i64::try_from(cop_process_time.as_nanos())
-                .unwrap_or(i64::MAX)
-                .wrapping_add(self.sql_tikv_cpu_time()),
-                tidb_cpu_time: self.sql_tidb_cpu_time(),
-            },
-            plan_cache_unqualified: self.plan_cache_unqualified().into(),
-            lazy_info: Arc::new(LazyStatement {
-                plan_hints: (!observation.routed && !internal).then_some(plan_hints),
-                // Go `getEncodedPlan`: the statement's own hints of these kinds.
-                statement_hints: if observation.routed || internal {
-                    Vec::new()
-                } else {
-                    observation
-                        .original_table_hints
-                        .iter()
-                        .filter(|hint| {
-                            matches!(
-                                hint.lower_name().as_str(),
-                                "memory_quota"
-                                    | "use_toja"
-                                    | "no_index_merge"
-                                    | "max_execution_time"
-                                    | "ignore_index"
-                                    | "read_from_storage"
-                                    | "merge"
-                                    | "semi_join_rewrite"
-                                    | "no_decorrelate"
-                            )
-                        })
-                        .cloned()
-                        .collect()
-                },
-                rendered_plan_hint: std::sync::OnceLock::new(),
-                binding: observation.binding.clone(),
-                sql: summary_sql,
-                plan_digest: plan_digest.clone(),
-                binary_plan_enabled: !observation.routed && tidb_variable::sysvar::generate_binary_plan(),
-                plan_source,
-                rendered_plan: std::sync::OnceLock::new(),
-            }),
+                    .unwrap_or(i64::MAX)
+                    .wrapping_add(sql_tikv_cpu_time),
+                tidb_cpu_time: sql_tidb_cpu_time,
+            };
+            let fast = tidb_stmtsummary::statement_summary::StmtExecFastUpdate {
+                schema_name: schema_name.as_ref(),
+                digest: observation.digest.as_str(),
+                prev_sql_digest: prev_sql_digest.as_str(),
+                plan_digest: plan_digest_str,
+                resource_group_name: resource_group_name.as_ref(),
+                user: user_cow.as_ref(),
+                is_internal: internal,
+                succeed: succeeded,
+                warning_count,
+                affected_rows,
+                total_latency: elapsed,
+                parse_latency: phases.parse,
+                compile_latency: phases.compile,
+                cop_tasks: cop_tasks.as_ref(),
+                exec_detail,
+                plan_in_cache,
+                plan_cache_unqualified: plan_cache_unqualified.as_ref(),
+                plan_in_binding,
+                mem_max,
+                mem_arbitration,
+                disk_max,
+                start_time: observation.start_time,
+                exec_retry_count: phases.exec_retry_count,
+                exec_retry_time,
+                result_rows,
+                tikv_exec_details: Some(&tikv_exec_details),
+                write_sql_resp_duration: phases.write_sql_resp,
+                cpu_usages,
+                ru_detail: Some(&ru_detail),
+                storage_kv: false,
+                storage_mpp: false,
+            };
+            tidb_stmtsummary::v2::stmtsummary::add_lazy(&fast, || {
+                let summary_sql = self.text_to_log(observation, false);
+                let sample_params = self
+                    .prepared_params_shared()
+                    .filter(|params| !params.is_empty())
+                    .map(|params| Arc::new(PlanCacheParams(params)) as Arc<dyn std::fmt::Display + Send + Sync>);
+                let (index_names, plan_hints, plan_digest, plan_source) = match plan_ref {
+                    Some(plan) if !observation.routed => (
+                        plan.index_names.clone(),
+                        plan.plan_hints.clone(),
+                        plan.plan_digest.clone(),
+                        plan.plan_source.clone(),
+                    ),
+                    _ => (Vec::new(), None, String::new(), None),
+                };
+                let mut ctx = StmtSummaryStmtCtx::default();
+                ctx.original_sql = std::sync::Arc::clone(&observation.text);
+                ctx.stmt_type = observation.label.clone();
+                ctx.tables = phases.tables.clone();
+                ctx.index_names = index_names;
+                ctx.add_affected_rows(affected_rows);
+                ctx.set_warning_count(u32::try_from(self.statement_warning_count()).unwrap_or(u32::MAX));
+                StmtExecInfo {
+                    schema_name: schema_name.as_ref().to_owned().into(),
+                    charset: self
+                        .session_vars()
+                        .system_value("character_set_connection")
+                        .unwrap_or_default()
+                        .into_owned()
+                        .into(),
+                    collation: self
+                        .session_vars()
+                        .system_value("collation_connection")
+                        .unwrap_or_default()
+                        .into_owned()
+                        .into(),
+                    normalized_sql: observation.normalized.as_ref().to_owned().into(),
+                    sensitive_stmt: observation.secure_text.clone().map(Into::into),
+                    sample_params,
+                    digest: observation.digest.as_str().to_owned().into(),
+                    prev_sql: prev_sql_for_commit.clone().into(),
+                    prev_sql_digest: prev_sql_digest.clone().into(),
+                    plan_digest: plan_digest.clone().into(),
+                    user: user_cow.as_ref().to_owned().into(),
+                    total_latency: elapsed,
+                    parse_latency: phases.parse,
+                    compile_latency: phases.compile,
+                    stmt_ctx: Arc::new(ctx),
+                    cop_tasks: cop_tasks.clone(),
+                    exec_detail: exec_detail.clone(),
+                    mem_max,
+                    mem_arbitration,
+                    disk_max,
+                    start_time: observation.start_time,
+                    is_internal: internal,
+                    succeed: succeeded,
+                    plan_in_cache,
+                    plan_in_binding,
+                    exec_retry_count: phases.exec_retry_count,
+                    exec_retry_time,
+                    write_sql_resp_duration: phases.write_sql_resp,
+                    result_rows,
+                    tikv_exec_details: Some(tikv_exec_details.clone()),
+                    prepared: observation.prepared,
+                    keyspace_name: tidb_config::config_tree::config::get_global_config()
+                        .keyspace_name
+                        .clone()
+                        .into(),
+                    keyspace_id: self.observed_keyspace_id(),
+                    resource_group_name: resource_group_name.as_ref().to_owned().into(),
+                    ru_detail: Some(ru_detail.clone()),
+                    cpu_usages,
+                    plan_cache_unqualified: plan_cache_unqualified.as_ref().to_owned().into(),
+                    lazy_info: Arc::new(LazyStatement {
+                        plan_hints: (!observation.routed && !internal).then_some(plan_hints),
+                        statement_hints: if observation.routed || internal {
+                            Vec::new()
+                        } else {
+                            observation
+                                .original_table_hints
+                                .iter()
+                                .filter(|hint| {
+                                    matches!(
+                                        hint.lower_name().as_str(),
+                                        "memory_quota"
+                                            | "use_toja"
+                                            | "no_index_merge"
+                                            | "max_execution_time"
+                                            | "ignore_index"
+                                            | "read_from_storage"
+                                            | "merge"
+                                            | "semi_join_rewrite"
+                                            | "no_decorrelate"
+                                    )
+                                })
+                                .cloned()
+                                .collect()
+                        },
+                        rendered_plan_hint: std::sync::OnceLock::new(),
+                        binding: observation.binding.clone(),
+                        sql: summary_sql,
+                        plan_digest,
+                        binary_plan_enabled: !observation.routed && tidb_variable::sysvar::generate_binary_plan(),
+                        plan_source,
+                        rendered_plan: std::sync::OnceLock::new(),
+                    }),
+                }
+            });
         });
     }
 }
@@ -1042,6 +1224,10 @@ const PLAN_REPLAYER_SESSION_FINISHED_TASK_KEY_LEN: usize = 128;
 /// What Go `ExecStmt.checkPlanReplayerCapture` reaches through `sctx` and
 /// its domain's `PlanReplayerHandle`.
 pub trait PlanReplayerCapture: crate::sessionctx::SessionContext + crate::plan_replayer::PlanReplayerSession {
+    /// Fast lock-free check for whether any capture task is currently queued.
+    fn has_plan_replayer_capture_tasks(&self) -> bool {
+        true
+    }
     /// Go `GetPlanReplayerHandle().GetTasks()`; `None` without a handle.
     fn plan_replayer_capture_tasks(&self) -> Option<Vec<tidb_replayer::PlanReplayerTaskKey>>;
     /// Go `GetPlanReplayerHandle().SendTask(dumpTask)`.
@@ -1062,23 +1248,28 @@ pub trait PlanReplayerCapture: crate::sessionctx::SessionContext + crate::plan_r
         // Go also skips the statistics request sources; this node's
         // statistics statements all run on restricted sessions.
         let vars = self.session_vars();
-        let continues = vars.enable_plan_replayed_continues_capture();
-        // Go `IsPlanReplayerCaptureEnabled`.
-        if vars.restricted_sql || !(vars.enable_plan_replayer_capture() || continues) {
+        if vars.restricted_sql {
             return;
         }
-        let Some(tasks) = self.plan_replayer_capture_tasks() else {
-            return;
-        };
-        let key = tidb_replayer::PlanReplayerTaskKey {
-            sql_digest: observation.digest.as_str().to_owned(),
-            plan_digest: plan.plan_digest.clone(),
-        };
+        let continues = vars.enable_plan_replayed_continues_capture();
+        if !continues {
+            if !self.has_plan_replayer_capture_tasks() || !vars.enable_plan_replayer_capture() {
+                return;
+            }
+        }
         if continues {
+            if !observation.plan_replayer_continues_capture_valid {
+                return;
+            }
+            if self.plan_replayer_capture_tasks().is_none() {
+                return;
+            }
+            let key = tidb_replayer::PlanReplayerTaskKey {
+                sql_digest: observation.digest.as_str().to_owned(),
+                plan_digest: plan.plan_digest.clone(),
+            };
             // Go `checkPlanReplayerContinuesCapture`.
-            if !observation.plan_replayer_continues_capture_valid
-                || self.session_vars().plan_replayer_finished_task_key.contains(&key)
-            {
+            if self.session_vars().plan_replayer_finished_task_key.contains(&key) {
                 return;
             }
             self.send_plan_replayer_dump_task(key.clone(), observation, plan, txn_ts, true);
@@ -1090,14 +1281,26 @@ pub trait PlanReplayerCapture: crate::sessionctx::SessionContext + crate::plan_r
             finished.insert(key);
             return;
         }
-        // Go `checkPlanReplayerCaptureTask`.
-        if tasks.is_empty() || key.sql_digest.is_empty() || key.plan_digest.is_empty() {
+        if observation.digest.as_str().is_empty() || plan.plan_digest.is_empty() {
             return;
         }
+        let Some(tasks) = self.plan_replayer_capture_tasks() else {
+            return;
+        };
+        // Go `checkPlanReplayerCaptureTask`.
+        if tasks.is_empty() {
+            return;
+        }
+        let sql_digest = observation.digest.as_str();
+        let plan_digest = plan.plan_digest.as_str();
         if tasks
             .iter()
-            .any(|task| task.sql_digest == key.sql_digest && (task.plan_digest == "*" || task.plan_digest == key.plan_digest))
+            .any(|task| task.sql_digest == sql_digest && (task.plan_digest == "*" || task.plan_digest == plan_digest))
         {
+            let key = tidb_replayer::PlanReplayerTaskKey {
+                sql_digest: sql_digest.to_owned(),
+                plan_digest: plan_digest.to_owned(),
+            };
             self.send_plan_replayer_dump_task(key, observation, plan, txn_ts, false);
         }
     }
@@ -1278,8 +1481,10 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
             let plan = plan_info.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let (txn_ts, _) = self.txn_start_and_for_update_ts();
             self.check_plan_replayer_capture(observation, &plan, txn_ts);
-            self.log_slow_query(observation, elapsed, succeeded, result_rows, &plan, phases, statement_ru_total);
-            drop(plan);
+            let record_db_label = tidb_config::config_tree::config::with_global_config(|cfg| {
+                self.log_slow_query_with_config(observation, elapsed, succeeded, result_rows, &plan, phases, statement_ru_total, cfg);
+                cfg.status.record_db_label
+            });
             self.update_prev_stmt(observation);
             self.record_last_query_info(observation, error, statement_ru_total);
             self.record_affected_rows_2_metrics(&observation.label, affected_rows);
@@ -1292,21 +1497,44 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
                 } else {
                     &*observation.label
                 };
-                let record_db_label =
-                    tidb_config::config_tree::config::get_global_config().status.record_db_label;
-                let resource_group = self.observed_resource_group();
-                for db in tidb_metrics::metricsutil::get_db_names(
-                    record_db_label,
-                    phases.tables.iter().map(|table| table.db.as_str()),
-                    &self.session_vars().current_db,
-                ) {
-                    tidb_metrics::server::QUERY_DURATION_HISTOGRAM
-                        .with_label_values(&[sql_type, &db, &resource_group])
-                        .observe(elapsed.as_secs_f64());
+                let resource_group = self.observed_resource_group_str();
+                if !record_db_label {
+                    observe_query_duration_no_db(sql_type, resource_group.as_ref(), elapsed.as_secs_f64());
+                } else {
+                    for db in tidb_metrics::metricsutil::get_db_names(
+                        record_db_label,
+                        phases.tables.iter().map(|table| table.db.as_str()),
+                        &self.session_vars().current_db,
+                    ) {
+                        tidb_metrics::server::QUERY_DURATION_HISTOGRAM
+                            .with_label_values(&[sql_type, &db, resource_group.as_ref()])
+                            .observe(elapsed.as_secs_f64());
+                    }
                 }
             }
+            self.summary_stmt_with_plan(
+                observation,
+                phases,
+                elapsed,
+                succeeded,
+                affected_rows,
+                result_rows,
+                statement_ru_total,
+                Some(&plan),
+            );
+            drop(plan);
+        } else {
+            self.summary_stmt_with_plan(
+                observation,
+                phases,
+                elapsed,
+                succeeded,
+                affected_rows,
+                result_rows,
+                statement_ru_total,
+                None,
+            );
         }
-        self.summary_stmt(observation, phases, elapsed, succeeded, affected_rows, result_rows, statement_ru_total);
     }
 
     /// Go `ExecStmt.finishStatementRU` over this statement's evidence.
@@ -1489,4 +1717,85 @@ pub fn top_profiling_begin_info(
         );
     }
     info
+}
+
+fn render_identity_stmt_text(
+    text: &str,
+    _mode: &str,
+    _params: Option<&[tidb_datatype::Datum]>,
+) -> String {
+    text.to_owned()
+}
+
+fn render_prev_stmt_text(
+    text: &str,
+    mode: &str,
+    params: Option<&[tidb_datatype::Datum]>,
+) -> String {
+    match params {
+        Some(params) if !params.is_empty() => tidb_redact::string_cow(
+            mode,
+            format!(
+                "{text} [arguments: {}]",
+                tidb_datatype::datums_to_str_no_err_smart(params)
+            ),
+        )
+        .into_owned(),
+        _ => tidb_redact::string_cow(mode, text).into_owned(),
+    }
+}
+
+fn render_summary_prev_sql_identity(
+    text: &str,
+    _mode: &str,
+    _params: Option<&[tidb_datatype::Datum]>,
+) -> String {
+    let max_len = tidb_vardef::QUERY_LOG_MAX_LEN.load(std::sync::atomic::Ordering::Relaxed);
+    tidb_variable::slow_log::format_sql(text, max_len)
+}
+
+fn render_summary_prev_sql(
+    text: &str,
+    mode: &str,
+    params: Option<&[tidb_datatype::Datum]>,
+) -> String {
+    let max_len = tidb_vardef::QUERY_LOG_MAX_LEN.load(std::sync::atomic::Ordering::Relaxed);
+    let rendered = render_prev_stmt_text(text, mode, params);
+    tidb_variable::slow_log::format_sql(&rendered, max_len)
+}
+
+fn observe_query_duration_no_db(sql_type: &str, resource_group: &str, seconds: f64) {
+    thread_local! {
+        static CACHE: std::cell::RefCell<Vec<(String, String, tidb_metrics::Histogram)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let observed = CACHE.with(|cell| {
+        if let Ok(cache) = cell.try_borrow() {
+            if let Some((_, _, hist)) = cache
+                .iter()
+                .find(|(st, rg, _)| st == sql_type && rg == resource_group)
+            {
+                hist.observe(seconds);
+                return true;
+            }
+        }
+        false
+    });
+    if observed {
+        return;
+    }
+    let hist = tidb_metrics::server::QUERY_DURATION_HISTOGRAM
+        .with_label_values(&[sql_type, "", resource_group]);
+    hist.observe(seconds);
+    CACHE.with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            if cache.len() < 64
+                && !cache
+                    .iter()
+                    .any(|(st, rg, _)| st == sql_type && rg == resource_group)
+            {
+                cache.push((sql_type.to_owned(), resource_group.to_owned(), hist));
+            }
+        }
+    });
 }

@@ -1216,6 +1216,41 @@ impl BinaryResultSetStream {
         Ok(Ok(()))
     }
 
+    /// Emits pre-encoded column-count and column-definition frames (followed by
+    /// the legacy metadata EOF when `!deprecate_eof`), advancing stream state
+    /// identically to [`Self::write_metadata_into`].
+    pub fn write_preencoded_metadata_into<E>(
+        &mut self,
+        col_count_frame: &[u8],
+        col_def_frames: &[Vec<u8>],
+        payload: &mut Vec<u8>,
+        mut emit: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<Result<(), E>, PreparedStatementError> {
+        if self.state != BinaryResultSetState::Initial {
+            return Err(PreparedStatementError::InvalidField {
+                field: "binary result-set state",
+                value: self.state as u8,
+            });
+        }
+        self.state = BinaryResultSetState::Rows;
+        if let Err(error) = emit(col_count_frame) {
+            return Ok(Err(error));
+        }
+        for frame in col_def_frames {
+            if let Err(error) = emit(frame) {
+                return Ok(Err(error));
+            }
+        }
+        if !self.options.deprecate_eof {
+            payload.clear();
+            crate::resultset::append_eof_packet_from_options(payload, &self.options);
+            if let Err(error) = emit(payload) {
+                return Ok(Err(error));
+            }
+        }
+        Ok(Ok(()))
+    }
+
     /// Emits column count, result definitions, and legacy metadata EOF.
     pub fn metadata_packets(&mut self) -> Result<Vec<Vec<u8>>, PreparedStatementError> {
         if self.state != BinaryResultSetState::Initial {

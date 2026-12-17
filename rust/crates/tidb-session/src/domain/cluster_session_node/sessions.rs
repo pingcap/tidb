@@ -1720,6 +1720,10 @@ impl crate::LatestInfoSchema for NodeLatestInfoSchema {
         self.catalog.get_latest()
     }
 
+    fn latest_schema_meta_version(&self) -> Option<i64> {
+        Some(self.catalog.latest_schema_meta_version())
+    }
+
     fn table_from_meta(
         &self,
         info: &tidb_model::TableInfo,

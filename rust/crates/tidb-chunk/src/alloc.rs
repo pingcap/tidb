@@ -27,7 +27,7 @@ use crate::column::{get_fixed_len, Column, VAR_ELEM_LEN};
 use crate::column_slot::ColumnSlot;
 use parking_lot::Mutex as StateMutex;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Once, PoisonError, Weak};
 use tidb_goruntime::sync::Mutex;
 use tidb_datatype::FieldType;
@@ -480,6 +480,7 @@ pub trait Allocator: Send + Sync {
 #[derive(Clone, Debug)]
 pub struct ChunkAllocator {
     state: Arc<StateMutex<AllocatorState>>,
+    dirty: Arc<AtomicBool>,
     reuse_enabled: bool,
 }
 
@@ -490,6 +491,7 @@ impl ChunkAllocator {
         let free_columns_per_type = MAX_FREE_COLUMNS_PER_TYPE.load(Ordering::Relaxed);
         Self {
             reuse_enabled: free_chunk_limit > 0 || free_columns_per_type > 0,
+            dirty: Arc::new(AtomicBool::new(false)),
             state: Arc::new(StateMutex::new(AllocatorState {
                 pending_chunks: Vec::new(),
                 free_chunks: Vec::new(),
@@ -537,6 +539,7 @@ impl Allocator for ChunkAllocator {
         capacity: usize,
         max_chunk_size: usize,
     ) -> AllocatedChunk {
+        self.dirty.store(true, Ordering::Relaxed);
         // The caller owns the chunk outside the lock, so an unwind releases
         // the state lock before dropping any already registered columns.
         let mut chunk;
@@ -558,6 +561,9 @@ impl Allocator for ChunkAllocator {
     }
 
     fn reset(&self) {
+        if !self.dirty.swap(false, Ordering::AcqRel) {
+            return;
+        }
         self.state.lock().reset();
     }
 }

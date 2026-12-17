@@ -178,10 +178,16 @@ impl RecordSet {
         })?;
         executor.next(req)?;
         self.memory.check()?;
-        if req.num_rows() == 0 {
+        if req.num_rows() == 0 || executor.is_exhausted() {
             self.found_rows = executor.found_rows();
         }
         Ok(())
+    }
+
+    /// Whether the underlying executor is already exhausted after returning a chunk.
+    #[must_use]
+    pub fn is_exhausted(&self) -> bool {
+        self.executor.as_ref().is_some_and(|e| e.is_exhausted())
     }
 
     /// Go `recordSet.Next`'s `e.FoundRows()` after a successful EOF: the

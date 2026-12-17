@@ -46,15 +46,16 @@ pub(crate) struct StoreTxnOps<'a, F: CatalogFollowing> {
     pub(crate) txn: &'a mut TxnManager,
     pub(crate) slot: &'a SnapshotSlot,
     pub(crate) follower: &'a mut F,
-    pub(crate) hooks: Box<dyn CommitHooks>,
+    pub(crate) hooks: &'a CommitHooksFactory,
 }
 
 impl<F: CatalogFollowing> TxnManagerOps for StoreTxnOps<'_, F> {
     fn commit_txn(&mut self, session: &mut Session) -> Result<(), DriverError> {
         let _commit_txn = CommitTxnRegions::begin(true);
         finish_snapshot(self.slot).map_err(driver_error_of)?;
+        let hooks = (self.hooks)(session, self.follower.schema_version());
         self.txn
-            .commit(session, self.hooks.as_ref())
+            .commit(session, hooks.as_ref())
             .map_err(driver_error_of)
     }
 

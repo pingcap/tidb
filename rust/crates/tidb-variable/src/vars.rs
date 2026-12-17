@@ -400,6 +400,7 @@ impl LastTxnInfo {
 pub struct PrevStmtText {
     present: bool,
     text: String,
+    arc_text: Option<std::sync::Arc<str>>,
     redact_mode: String,
     params: Option<std::sync::Arc<[tidb_datatype::Datum]>>,
     render: Option<fn(&str, &str, Option<&[tidb_datatype::Datum]>) -> String>,
@@ -415,6 +416,7 @@ impl Clone for PrevStmtText {
         Self {
             present: self.present,
             text: self.text.clone(),
+            arc_text: self.arc_text.clone(),
             redact_mode: self.redact_mode.clone(),
             params: self.params.clone(),
             render: self.render,
@@ -427,6 +429,7 @@ impl PrevStmtText {
     /// Stores an already-formatted previous statement text (or clears it).
     pub fn set_ready(&mut self, value: Option<String>) {
         self.rendered = std::sync::OnceLock::new();
+        self.arc_text = None;
         self.params = None;
         self.render = None;
         self.redact_mode.clear();
@@ -442,19 +445,42 @@ impl PrevStmtText {
         }
     }
 
+    /// Stores a lazily-rendered previous statement backed by shared `Arc<str>`
+    /// and parameter slice, avoiding any per-statement String allocation when
+    /// the previous statement text is never read.
+    pub fn set_lazy_arc(
+        &mut self,
+        text: std::sync::Arc<str>,
+        redact_mode: &str,
+        params: Option<std::sync::Arc<[tidb_datatype::Datum]>>,
+        render: fn(&str, &str, Option<&[tidb_datatype::Datum]>) -> String,
+    ) {
+        self.rendered = std::sync::OnceLock::new();
+        self.text.clear();
+        self.arc_text = Some(text);
+        if self.redact_mode.as_str() != redact_mode {
+            self.redact_mode.clear();
+            self.redact_mode.push_str(redact_mode);
+        }
+        self.params = params;
+        self.render = Some(render);
+        self.present = true;
+    }
+
     /// Returns the rendered previous statement text, formatting lazily on first read.
     #[must_use]
     pub fn as_deref(&self) -> Option<&str> {
         if !self.present {
             return None;
         }
+        let raw = self.arc_text.as_deref().unwrap_or(self.text.as_str());
         if let Some(render) = self.render {
             let rendered = self
                 .rendered
-                .get_or_init(|| render(&self.text, &self.redact_mode, self.params.as_deref()));
+                .get_or_init(|| render(raw, &self.redact_mode, self.params.as_deref()));
             Some(rendered.as_str())
         } else {
-            Some(self.text.as_str())
+            Some(raw)
         }
     }
 }

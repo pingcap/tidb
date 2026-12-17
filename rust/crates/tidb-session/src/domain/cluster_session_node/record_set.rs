@@ -231,6 +231,9 @@ impl ResultSetSource for ClusterRecordSet<'_> {
         self.failed |= result.is_err();
         result.map_err(|error| error.to_mysql_error())
     }
+    fn is_exhausted(&self) -> bool {
+        self.state.is_exhausted()
+    }
     fn next_batch(
         &mut self,
         max_rows: usize,

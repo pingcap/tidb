@@ -149,6 +149,37 @@ fn wildcard_match(value: &[u8], pattern: &[u8]) -> bool {
 }
 
 impl PrivilegeRegistry {
+    /// Monotonic version bumped after every mutation or reload of user
+    /// accounts / global privileges.
+    #[inline]
+    #[must_use]
+    pub fn priv_version(&self) -> u64 {
+        self.priv_version.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn bump_priv_version(&self) {
+        self.priv_version.fetch_add(1, Ordering::Release);
+    }
+
+    /// Reads the account's global privilege bitmask together with a
+    /// [`Self::priv_version`] observed before locking `users`.
+    ///
+    /// Because every mutation of `users` updates the map before bumping
+    /// `priv_version` (`Release`), caching `(version, mask)` and checking
+    /// `self.priv_version() == version` (`Acquire`) is linearizable: any
+    /// later mutation invalidates the cached mask immediately.
+    #[must_use]
+    pub fn global_priv_mask_with_version(&self, user: &str, host: &str) -> (u64, u64) {
+        let version = self.priv_version();
+        let _view = self.read_view();
+        let mask = self
+            .lock()
+            .get(&(user, host) as &dyn AccountRef)
+            .map_or(0, |record| record.privs);
+        (version, mask)
+    }
+
     /// One consistent image for a reader that combines tables: a reload
     /// cannot swap any table while the view lives. Re-entrant per thread
     /// (a nested reader reuses the outer view), so std's `RwLock`, which may
@@ -419,6 +450,8 @@ impl PrivilegeRegistry {
                 auth_token_issuer: String::new(),
             },
         );
+        drop(guard);
+        self.bump_priv_version();
         true
     }
 
@@ -560,6 +593,7 @@ impl PrivilegeRegistry {
         *self.lock_dynamic() = std::mem::take(&mut *fresh.lock_dynamic());
         *self.lock_role_edges() = std::mem::take(&mut *fresh.lock_role_edges());
         *self.lock_default_roles() = std::mem::take(&mut *fresh.lock_default_roles());
+        self.bump_priv_version();
     }
 
     /// Go `RENAME USER`: moves the account row and every DB/TABLE grant row
@@ -592,6 +626,7 @@ impl PrivilegeRegistry {
             }
             guard.insert(new_key, record);
         }
+        self.bump_priv_version();
         let mut db_guard = self.lock_db();
         *db_guard = db_guard
             .drain()
@@ -861,6 +896,9 @@ impl PrivilegeRegistry {
                 .retain(|row| row.user != user || row.host != host);
             removed
         };
+        if removed {
+            self.bump_priv_version();
+        }
         // Go deletes the account's `mysql.db`/`mysql.tables_priv` rows in the
         // same transaction (captured: after `DROP USER`, `mysql.db` has no
         // row left for the account), so a later account recreated under the
@@ -1010,8 +1048,11 @@ impl PrivilegeRegistry {
     /// Sets every bit in `mask`, on an account the caller has already
     /// confirmed exists (see [`Self::user_exists`]).
     pub(crate) fn grant(&self, user: &str, host: &str, mask: u64) {
-        if let Some(record) = self.lock().get_mut(&(user, host) as &dyn AccountRef) {
+        let mut guard = self.lock();
+        if let Some(record) = guard.get_mut(&(user, host) as &dyn AccountRef) {
             record.privs |= mask;
+            drop(guard);
+            self.bump_priv_version();
         }
     }
 
@@ -1019,8 +1060,11 @@ impl PrivilegeRegistry {
     /// never had is a silent no-op, not an error.
     #[cfg(test)]
     pub(crate) fn revoke(&self, user: &str, host: &str, mask: u64) {
-        if let Some(record) = self.lock().get_mut(&(user, host) as &dyn AccountRef) {
+        let mut guard = self.lock();
+        if let Some(record) = guard.get_mut(&(user, host) as &dyn AccountRef) {
             record.privs &= !mask;
+            drop(guard);
+            self.bump_priv_version();
         }
     }
 

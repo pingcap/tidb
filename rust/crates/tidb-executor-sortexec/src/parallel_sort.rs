@@ -476,6 +476,12 @@ where
 
     let worker_results: Vec<Result<SortPartition, ExecError>> = if active.is_empty() {
         Vec::new()
+    } else if active.len() == 1 {
+        let mut worker = active.into_iter().next().expect("checked len == 1");
+        vec![recover_worker_panic(|| {
+            worker.inject_fail_point_for_parallel_sort_worker(100);
+            worker.sort_local_rows(keys)
+        })]
     } else {
         tidb_goruntime::worker_pool::map(
             active.into_iter().map(|mut worker| {
@@ -591,7 +597,17 @@ fn fetch_chunks_from_child<C: Columns + Send + Sync + 'static>(
             chunk.memory_usage() + tidb_chunk::row::ROW_SIZE * i64::try_from(row_count).unwrap_or(i64::MAX);
         sort.tracker.consume(memory_usage)?;
 
-        let mut worker = if *created < concurrency {
+        // Coalesce small initial chunks (e.g. init_chunk_size=32, 64, ... while
+        // total rows < max_chunk_size) into the first worker instead of fanning
+        // a 100-row sort out to multiple workers + a multi-way heap merge.
+        let mut worker = if *created == 1
+            && *in_flight == 0
+            && idle
+                .back()
+                .is_some_and(|w| w.batch.num_rows() + row_count < sort.max_chunk_size)
+        {
+            idle.pop_back().expect("checked back")
+        } else if *created < concurrency {
             let id = *created;
             *created += 1;
             ParallelSortWorker::new(id, keys, sort.max_chunk_size)

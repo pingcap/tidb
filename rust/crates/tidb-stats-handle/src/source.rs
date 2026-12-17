@@ -36,6 +36,17 @@ pub trait StatisticsSource: Send + Sync {
         self.table(physical_id)
     }
 
+    /// Fast lookup of Go `getLatestVersionFromStatsTable` for a loaded table
+    /// without cloning `Arc<Table>` or scanning column/index histogram locks.
+    /// Returns `None` when not handled directly (fallback to `get_physical_table_stats`).
+    fn table_latest_stats_version(
+        &self,
+        _physical_id: i64,
+        _opt_objective_determinate: bool,
+    ) -> Option<u64> {
+        None
+    }
+
     /// The `PseudoTable` a [`Self::get_physical_table_stats`] miss cached,
     /// while it is still pseudo (Go returns that same object to every later
     /// statement); `None` when nothing is cached.
@@ -73,6 +84,17 @@ impl StatisticsView {
     ) -> Option<Arc<tidb_stats::Table>> {
         self.source
             .get_physical_table_stats(physical_id, schema)
+    }
+
+    /// [`StatisticsSource::table_latest_stats_version`].
+    #[must_use]
+    pub fn table_latest_stats_version(
+        &self,
+        physical_id: i64,
+        opt_objective_determinate: bool,
+    ) -> Option<u64> {
+        self.source
+            .table_latest_stats_version(physical_id, opt_objective_determinate)
     }
 
     /// [`StatisticsSource::cached_pseudo_table`].

@@ -110,13 +110,23 @@ impl ActionOnExceed for ActionWithPriority {
 #[derive(Default)]
 pub struct BaseOomAction {
     fallback: Mutex<Option<ArcAction>>,
+    has_fallback: AtomicBool,
     finished: AtomicBool,
 }
 
 impl BaseOomAction {
     /// Go `SetFallback`.
     pub fn set_fallback(&self, a: Option<ArcAction>) {
+        self.has_fallback.store(a.is_some(), SeqCst);
         *lock_unpoison(&self.fallback) = a;
+    }
+
+    /// Resets a reusable root OOM action for the next statement.
+    pub fn reset(&self) {
+        self.finished.store(false, SeqCst);
+        if self.has_fallback.swap(false, SeqCst) {
+            *lock_unpoison(&self.fallback) = None;
+        }
     }
 
     /// Go `SetFinished`.

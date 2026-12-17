@@ -273,6 +273,10 @@ impl Executor for PointIndexUsageExec {
         Ok(())
     }
 
+    fn is_exhausted(&self) -> bool {
+        self.child.is_exhausted()
+    }
+
     fn close(&mut self) -> Result<(), ExecError> {
         let result = self.child.close();
         if let Some(snapshot) = &mut self.snapshot_stats {

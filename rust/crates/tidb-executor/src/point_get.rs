@@ -477,6 +477,10 @@ impl Executor for PointGetExecutor {
         Ok(())
     }
 
+    fn is_exhausted(&self) -> bool {
+        self.done
+    }
+
     fn close(&mut self) -> Result<(), ExecError> {
         self.done = true;
         Ok(())

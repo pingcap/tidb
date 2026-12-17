@@ -36,6 +36,14 @@ impl StoredPlan {
     pub fn get<T: std::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
         Arc::clone(&self.0).downcast::<T>().ok()
     }
+
+    /// Whether another owner (such as the session plan cache) still holds a
+    /// strong reference to the underlying plan, so dropping this handle only
+    /// decrements a refcount without deallocating the plan.
+    #[must_use]
+    pub fn is_shared(&self) -> bool {
+        Arc::strong_count(&self.0) > 1
+    }
 }
 
 impl std::fmt::Debug for StoredPlan {

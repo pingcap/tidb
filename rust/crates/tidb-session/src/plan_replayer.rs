@@ -29,7 +29,7 @@ use tidb_infoschema::SessionExtendedInfoSchema;
 use crate::Session;
 
 /// Go `domain.planReplayerHandle` over the domain's internal sessions.
-type PlanReplayerHandle =
+pub(crate) type PlanReplayerHandle =
     replayer::PlanReplayerHandle<tidb_domain_core::domain::plan_replayer_owner::PooledSql>;
 
 /// Go `planReplayerSessionFinishedTaskKeyLen`.
@@ -564,8 +564,27 @@ impl tidb_executor::plan_replayer::PlanReplayerSession for Session {
 }
 
 impl tidb_executor::exec_stmt_observation::PlanReplayerCapture for Session {
+    fn has_plan_replayer_capture_tasks(&self) -> bool {
+        if let Some(check) = self.cached_plan_replayer_has_tasks.borrow().as_ref() {
+            return check();
+        }
+        let Some(handle) = self.plan_replayer_handle() else {
+            return false;
+        };
+        let has = handle.collector.has_tasks();
+        *self.cached_plan_replayer_has_tasks.borrow_mut() =
+            Some(Box::new(move || handle.collector.has_tasks()));
+        has
+    }
+
     fn plan_replayer_capture_tasks(&self) -> Option<Vec<tidb_replayer::PlanReplayerTaskKey>> {
-        self.plan_replayer_handle().map(|handle| handle.collector.get_tasks())
+        self.plan_replayer_handle().map(|handle| {
+            if !handle.collector.has_tasks() {
+                Vec::new()
+            } else {
+                handle.collector.get_tasks()
+            }
+        })
     }
 
     fn send_plan_replayer_task(&self, task: replayer::PlanReplayerDumpTask) {

@@ -1703,47 +1703,152 @@ impl StmtSummaryByDigestMap {
         } else {
             0
         };
-        thread_local! {
-            static REUSABLE_DIGEST_KEY: std::cell::RefCell<StmtDigestKey> =
-                std::cell::RefCell::new(StmtDigestKey::new());
+        struct StackDigestKey {
+            inline: [u8; 256],
+            len: usize,
+            overflow: Vec<u8>,
         }
-        let updated = REUSABLE_DIGEST_KEY.with(|cell| {
-            let mut key = cell.borrow_mut();
-            let mut inner = self.inner.write().unwrap();
-            let user_for_key = if self.opt_group_by_user.load(Ordering::SeqCst) {
-                fast.user
-            } else {
-                ""
-            };
-            key.init(
-                fast.schema_name,
-                fast.digest,
-                fast.prev_sql_digest,
-                fast.plan_digest,
-                fast.resource_group_name,
-                user_for_key,
-            );
-            if !self.enabled() || (fast.is_internal && !self.enabled_internal()) {
-                return true;
+        impl StackDigestKey {
+            fn build(
+                schema_name: &str,
+                digest: &str,
+                prev_digest: &str,
+                plan_digest: &str,
+                resource_group_name: &str,
+                user: &str,
+            ) -> Self {
+                let mut total = schema_name.len()
+                    + digest.len()
+                    + prev_digest.len()
+                    + plan_digest.len()
+                    + resource_group_name.len()
+                    + user.len();
+                if !user.is_empty() {
+                    total += 4;
+                }
+                if total <= 256 {
+                    let mut inline = [0u8; 256];
+                    let mut pos = 0;
+                    for s in [digest, schema_name, prev_digest, plan_digest, resource_group_name] {
+                        let b = s.as_bytes();
+                        inline[pos..pos + b.len()].copy_from_slice(b);
+                        pos += b.len();
+                    }
+                    if !user.is_empty() {
+                        let ulen = u32::try_from(user.len()).unwrap_or(u32::MAX).to_be_bytes();
+                        inline[pos..pos + 4].copy_from_slice(&ulen);
+                        pos += 4;
+                        let ub = user.as_bytes();
+                        inline[pos..pos + ub.len()].copy_from_slice(ub);
+                        pos += ub.len();
+                    }
+                    Self {
+                        inline,
+                        len: pos,
+                        overflow: Vec::new(),
+                    }
+                } else {
+                    let mut key = StmtDigestKey::new();
+                    key.init(
+                        schema_name,
+                        digest,
+                        prev_digest,
+                        plan_digest,
+                        resource_group_name,
+                        user,
+                    );
+                    Self {
+                        inline: [0u8; 256],
+                        len: 0,
+                        overflow: key.hash,
+                    }
+                }
             }
-            if inner.begin_time_for_cur_interval + interval_seconds <= now {
-                inner.begin_time_for_cur_interval = now / interval_seconds * interval_seconds;
-                self.current_window_evicted_count.store(0, Ordering::SeqCst);
+        }
+        impl CacheKey for StackDigestKey {
+            fn hash_bytes(&self) -> &[u8] {
+                if self.overflow.is_empty() {
+                    &self.inline[..self.len]
+                } else {
+                    &self.overflow
+                }
             }
-            let begin_time = inner.begin_time_for_cur_interval;
-            let Some(summary) = inner.summary_map.get(&*key).map(Arc::clone) else {
-                return false;
+        }
+
+        let max_stmt_count = self.opt_max_stmt_count.load(Ordering::Relaxed) as usize;
+        let updated = 'fast: {
+            // Fast path: shared read lock when the interval is current and the
+            // cache is below capacity (so LRU eviction order cannot differ).
+            let summary_opt = {
+                let inner = self.inner.read().unwrap();
+                if !self.enabled() || (fast.is_internal && !self.enabled_internal()) {
+                    break 'fast true;
+                }
+                if inner.begin_time_for_cur_interval + interval_seconds > now
+                    && inner.summary_map.size() < max_stmt_count
+                {
+                    let user_for_key = if self.opt_group_by_user.load(Ordering::Relaxed) {
+                        fast.user
+                    } else {
+                        ""
+                    };
+                    let key = StackDigestKey::build(
+                        fast.schema_name,
+                        fast.digest,
+                        fast.prev_sql_digest,
+                        fast.plan_digest,
+                        fast.resource_group_name,
+                        user_for_key,
+                    );
+                    match inner.summary_map.peek(&key).map(Arc::clone) {
+                        Some(summary) => Some((summary, inner.begin_time_for_cur_interval)),
+                        None => break 'fast false,
+                    }
+                } else {
+                    None
+                }
             };
-            if !summary
+            if let Some((summary, begin_time)) = summary_opt {
+                let ok = summary
+                    .lock()
+                    .unwrap()
+                    .try_add_fast(fast, begin_time, interval_seconds, history_size);
+                break 'fast ok;
+            }
+            let (summary, begin_time) = {
+                let mut inner = self.inner.write().unwrap();
+                let user_for_key = if self.opt_group_by_user.load(Ordering::SeqCst) {
+                    fast.user
+                } else {
+                    ""
+                };
+                let key = StackDigestKey::build(
+                    fast.schema_name,
+                    fast.digest,
+                    fast.prev_sql_digest,
+                    fast.plan_digest,
+                    fast.resource_group_name,
+                    user_for_key,
+                );
+                if !self.enabled() || (fast.is_internal && !self.enabled_internal()) {
+                    break 'fast true;
+                }
+                if inner.begin_time_for_cur_interval + interval_seconds <= now {
+                    inner.begin_time_for_cur_interval = now / interval_seconds * interval_seconds;
+                    self.current_window_evicted_count.store(0, Ordering::SeqCst);
+                }
+                let begin_time = inner.begin_time_for_cur_interval;
+                let Some(summary) = inner.summary_map.get(&key).map(Arc::clone) else {
+                    break 'fast false;
+                };
+                (summary, begin_time)
+            };
+            let ok = summary
                 .lock()
                 .unwrap()
-                .try_add_fast(fast, begin_time, interval_seconds, history_size)
-            {
-                return false;
-            }
-            self.update_metrics_locked(&inner);
-            true
-        });
+                .try_add_fast(fast, begin_time, interval_seconds, history_size);
+            ok
+        };
         if !updated {
             self.add_statement(&build_full());
         }

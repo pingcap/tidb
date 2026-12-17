@@ -283,6 +283,10 @@ pub struct RegistryTables {
     reload_gate: Arc<tidb_goruntime::sync::RwLock<()>>,
     /// Go `Handle`: what the published tables were loaded from.
     handle: Arc<crate::handle::HandleState>,
+    /// Monotonic version bumped after every mutation or reload of user
+    /// accounts / global privilege masks so sessions can validate cached
+    /// global privilege masks with a single Acquire load.
+    priv_version: std::sync::atomic::AtomicU64,
 }
 
 impl std::ops::Deref for PrivilegeRegistry {
@@ -388,6 +392,7 @@ impl PrivilegeRegistry {
             clock,
             reload_gate: Arc::new(tidb_goruntime::sync::RwLock::new(())),
             handle: Arc::default(),
+            priv_version: std::sync::atomic::AtomicU64::new(1),
         }))
     }
 }

@@ -753,14 +753,13 @@ impl<'s> ClusterServerSession<'s> {
     }
 
     pub fn lifecycle(&mut self) -> StatementLifecycle<'_> {
-        let hooks = self.commit_hooks();
         let node = &mut *self.node;
         StatementLifecycle {
             session: &mut self.session,
             txn: &mut node.txn,
             slot: &node.slot,
             follower: &mut node.follower,
-            hooks,
+            hooks: crate::statement_lifecycle::StatementCommitHooks::Factory(&node.commit_hooks),
         }
     }
 
@@ -769,13 +768,12 @@ impl<'s> ClusterServerSession<'s> {
     /// transaction manager: [`tidb_executor::simple::txn_control::TxnControlExec`] with the
     /// store half through [`StoreTxnOps`].
     pub fn control_transaction_stmt(&mut self, stmt: &Stmt) -> Result<Option<bool>, SqlQueryError> {
-        let hooks = self.commit_hooks();
         let node = &mut *self.node;
         let mut ops = StoreTxnOps {
             txn: &mut node.txn,
             slot: &node.slot,
             follower: &mut node.follower,
-            hooks,
+            hooks: &node.commit_hooks,
         };
         tidb_executor::simple::txn_control::TxnControlExec::control_transaction_stmt(&mut *self.session, stmt, &mut ops)
             .map_err(sql_query_error)
@@ -847,13 +845,12 @@ impl<'s> ClusterServerSession<'s> {
         if self.node.txn.explicit().is_none() && !self.session.in_transaction() {
             return Ok(());
         }
-        let hooks = self.commit_hooks();
         let node = &mut *self.node;
         let mut ops = StoreTxnOps {
             txn: &mut node.txn,
             slot: &node.slot,
             follower: &mut node.follower,
-            hooks,
+            hooks: &node.commit_hooks,
         };
         self.session
             .new_txn_in_stmt(&mut ops)
@@ -884,10 +881,12 @@ impl<'s> ClusterServerSession<'s> {
             .map_err(map_error)?;
         self.rebuild_catalog_if_stale();
         if read_only && self.node.txn.explicit().is_none() && !self.session.in_transaction() {
+            static READ_STALENESS_IDX: tidb_variable::sysvar::StaticSysVarIndex =
+                tidb_variable::sysvar::StaticSysVarIndex::new("tidb_read_staleness");
             let vars = self.session.vars();
             if vars.snapshot_ts() != 0
                 || vars
-                    .system_value("tidb_read_staleness")
+                    .system_value_at(READ_STALENESS_IDX.get())
                     .is_ok_and(|v| v.parse::<i64>().is_ok_and(|v| v != 0))
             {
                 return Ok(());
@@ -902,8 +901,10 @@ impl<'s> ClusterServerSession<'s> {
         // Go `SetOptionsOnTxnActive` reads the session values when the
         // transaction activates, so a pending one follows each statement's.
         if let Some(transaction) = self.node.txn.explicit() {
-            transaction
-                .set_activation_options(TxnManager::statement_transaction_options(&self.session));
+            if transaction.needs_activation_options() {
+                transaction
+                    .set_activation_options(TxnManager::statement_transaction_options(&self.session));
+            }
         }
         Ok(())
     }
@@ -2273,12 +2274,6 @@ impl<'s> ClusterServerSession<'s> {
             (Some(effective), binding_sql)
         });
         let effective = effective_template.as_deref();
-        // Go `Compile` of the EXECUTE counts the prepared statement once its
-        // `Optimize` planned it: a cached plan when it binds, a rebuilt one
-        // when the compile boundary succeeds (counted once, however many
-        // attempts the statement takes).
-        let mut stmt_node_count =
-            effective.and_then(|template| self.session.stmt_node_count(template));
         let compiles = self.session.successful_compiles();
         // Plan-cache validation must see the current schema before the read
         // policy is declared. Rebuilding only inside the statement lifecycle
@@ -2297,6 +2292,12 @@ impl<'s> ClusterServerSession<'s> {
                 .statement_resource_group_sql(statement.sql())
                 .map_err(map_error)?,
         };
+        // Go `Compile` of the EXECUTE counts the prepared statement once its
+        // `Optimize` planned it: a cached plan when it binds, a rebuilt one
+        // when the compile boundary succeeds (counted once, however many
+        // attempts the statement takes).
+        let mut stmt_node_count = effective
+            .and_then(|template| self.session.stmt_node_count_with_group(template, &resource_group));
         self.prepare_statement_context(
             &resource_group,
             effective.is_some_and(|stmt| matches!(stmt, Stmt::Query(_))),

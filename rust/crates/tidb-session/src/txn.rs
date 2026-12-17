@@ -446,18 +446,22 @@ impl Session {
     /// (`isDMLStatement`). The answer stands until the next statement, as
     /// Go's `TxnCtx` does.
     pub(crate) fn decide_autocommit_statement_txn_mode(&mut self, stmt: &Stmt) {
+        static TXN_MODE_IDX: tidb_variable::sysvar::StaticSysVarIndex =
+            tidb_variable::sysvar::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_TXN_MODE);
         let pessimistic = !self.in_transaction()
             && self.is_autocommit()
             && !self.vars.restricted_sql
+            && !self.vars.bulk_dml_enabled()
+            && self.is_pessimistic_auto_commit_dml(stmt)
             && crate::txn_mode::decide_txn_mode(crate::txn_mode::StatementTxnModeInputs {
-                txn_mode_var: &self.vars.system_value("tidb_txn_mode").unwrap_or_default(),
+                txn_mode_var: &self.vars.system_value_at(TXN_MODE_IDX.get()).unwrap_or_default(),
                 retrying: false,
                 autocommit: true,
                 pessimistic_auto_commit: tidb_config::config_tree::config::get_global_config()
                     .pessimistic_txn
                     .pessimistic_auto_commit
                     .load(),
-                is_dml: !self.vars.bulk_dml_enabled() && self.is_pessimistic_auto_commit_dml(stmt),
+                is_dml: true,
             })
             .is_pessimistic();
         self.autocommit_pessimistic_statement = pessimistic;

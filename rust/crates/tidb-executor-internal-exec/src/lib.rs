@@ -54,6 +54,12 @@ pub trait Executor: Send {
     /// first). An empty `req` on return means the operator is exhausted.
     fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError>;
 
+    /// Whether the operator is known to have no further rows after the chunk
+    /// already produced, allowing streaming writers to skip a redundant EOF pull.
+    fn is_exhausted(&self) -> bool {
+        self.transparent_child_ref().is_some_and(Executor::is_exhausted)
+    }
+
     /// Go `Close`: release resources.
     fn close(&mut self) -> Result<(), ExecError>;
 

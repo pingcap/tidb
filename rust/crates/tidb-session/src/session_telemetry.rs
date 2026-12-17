@@ -112,8 +112,12 @@ impl Session {
 
     /// Go `SessionVars.StoreBatchSize`.
     fn store_batch_size(&self) -> i64 {
+        static IDX: tidb_variable::sysvar::StaticSysVarIndex =
+            tidb_variable::sysvar::StaticSysVarIndex::new(
+                tidb_vardef::tidb_vars::TIDB_STORE_BATCH_SIZE,
+            );
         self.vars
-            .system_value(tidb_vardef::tidb_vars::TIDB_STORE_BATCH_SIZE)
+            .system_value_at(IDX.get())
             .ok()
             .and_then(|value| value.parse::<i64>().ok())
             .unwrap_or(0)
@@ -193,6 +197,15 @@ impl Session {
         &self,
         stmt: &tidb_ast::Stmt,
     ) -> Option<tidb_executor::compiler::count_stmt_node::StmtNodeCount> {
+        let resource_group = self.statement_resource_group(stmt);
+        self.stmt_node_count_with_group(stmt, &resource_group)
+    }
+
+    pub(crate) fn stmt_node_count_with_group(
+        &self,
+        stmt: &tidb_ast::Stmt,
+        resource_group: &str,
+    ) -> Option<tidb_executor::compiler::count_stmt_node::StmtNodeCount> {
         let counted = match stmt {
             tidb_ast::Stmt::Session(session) => match &**session {
                 tidb_ast::SessionStmt::Execute { name, .. } => {
@@ -210,7 +223,7 @@ impl Session {
             counted,
             &self.vars.current_db,
             self.vars.restricted_sql,
-            &self.statement_resource_group(stmt),
+            resource_group,
             &|schema, table| {
                 tidb_telemetry::Session::info_schema(self)
                     .table_info_by_name(schema, table)

@@ -244,13 +244,23 @@ fn write_binary_result_set_tracked<S: ResultSetSource, W: ResultSetSink>(
         crate::resultset_writer::apply_statement_status(&status, &mut options);
     }
     // Go `tidbResultSet.Columns`: a cached prepared plan's column
-    // descriptions are converted by its first execution and reused after.
+    // descriptions (and pre-encoded metadata frames for the connection's
+    // result encoder) are built once and reused across executions.
+    struct CachedBinaryColumns {
+        columns: std::sync::Arc<Vec<tidb_server_internal_column::ColumnInfo>>,
+        encoder: tidb_format_textrow::result_encoder::ResultEncoder,
+        col_count_frame: Vec<u8>,
+        col_def_frames: Vec<Vec<u8>>,
+    }
     let slot = source.column_infos();
-    let cached = slot
+    let cached_entry = slot
         .as_ref()
-        .and_then(|slot| slot.get::<Vec<tidb_server_internal_column::ColumnInfo>>());
-    let columns = match cached {
-        Some(columns) => columns,
+        .and_then(|slot| slot.get::<CachedBinaryColumns>());
+    let (columns, preencoded_meta) = match cached_entry {
+        Some(entry) if entry.encoder == options.result_encoder => {
+            (std::sync::Arc::clone(&entry.columns), Some(entry))
+        }
+        Some(entry) => (std::sync::Arc::clone(&entry.columns), None),
         None => {
             let columns = std::sync::Arc::new(
                 source
@@ -258,10 +268,30 @@ fn write_binary_result_set_tracked<S: ResultSetSource, W: ResultSetSink>(
                     .map(crate::column_convert::convert_column_infos_owned)
                     .map_err(|message| binary_failure(message, sink, false))?,
             );
-            if let Some(slot) = &slot {
-                slot.set(std::sync::Arc::clone(&columns));
-            }
-            columns
+            let preencoded = if let Some(slot) = &slot {
+                let mut col_count_frame = Vec::with_capacity(9);
+                tidb_server_internal_dump::append_length_encoded_int(
+                    &mut col_count_frame,
+                    columns.len() as u64,
+                );
+                let mut col_def_frames = Vec::with_capacity(columns.len());
+                for col in columns.iter() {
+                    let mut buf = Vec::with_capacity(64);
+                    col.dump(&mut buf, &options.result_encoder);
+                    col_def_frames.push(buf);
+                }
+                let entry = std::sync::Arc::new(CachedBinaryColumns {
+                    columns: std::sync::Arc::clone(&columns),
+                    encoder: options.result_encoder,
+                    col_count_frame,
+                    col_def_frames,
+                });
+                slot.set(std::sync::Arc::clone(&entry));
+                Some(entry)
+            } else {
+                None
+            };
+            (columns, preencoded)
         }
     };
     let mut stream = BinaryResultSetStream::new(columns, options)
@@ -312,11 +342,22 @@ fn write_binary_result_set_tracked<S: ResultSetSource, W: ResultSetSink>(
             .unwrap_or_else(|_| Vec::with_capacity(1024)),
     );
     let payload = &mut payload_guard.0;
-    stream
-        .write_metadata_into(payload, |frame| {
-            write_binary_payload(sink, frame, false)
-        })
-        .map_err(|error| binary_failure(error.to_string(), sink, false))??;
+    if let Some(meta) = preencoded_meta {
+        stream
+            .write_preencoded_metadata_into(
+                &meta.col_count_frame,
+                &meta.col_def_frames,
+                payload,
+                |frame| write_binary_payload(sink, frame, false),
+            )
+            .map_err(|error| binary_failure(error.to_string(), sink, false))??;
+    } else {
+        stream
+            .write_metadata_into(payload, |frame| {
+                write_binary_payload(sink, frame, false)
+            })
+            .map_err(|error| binary_failure(error.to_string(), sink, false))??;
+    }
 
     let mut rows_written = 0;
     loop {
@@ -330,6 +371,9 @@ fn write_binary_result_set_tracked<S: ResultSetSource, W: ResultSetSink>(
                     .map_err(|error| binary_failure(error.to_string(), sink, false))?;
                 write_binary_payload(sink, payload, false)?;
                 rows_written += 1;
+            }
+            if source.is_exhausted() {
+                break;
             }
             source
                 .next_chunk(chunk)

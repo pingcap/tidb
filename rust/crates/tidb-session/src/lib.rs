@@ -459,11 +459,39 @@ pub(crate) fn is_ddl_system_table_id(table_id: i64) -> bool {
     )
 }
 
+fn build_cached_chunk_allocator(
+    chunk_alloc: &tidb_chunk::alloc::ChunkAllocator,
+    use_chunk_alloc: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::sync::Arc<dyn tidb_chunk::alloc::Allocator> {
+    let allocator = tidb_chunk::alloc::new_sync_allocator(chunk_alloc.clone());
+    let flag = std::sync::Arc::clone(use_chunk_alloc);
+    std::sync::Arc::new(tidb_chunk::alloc::new_reuse_hook_allocator(
+        allocator,
+        move || {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        },
+    ))
+}
+
 pub struct Session {
     /// Go `clientConn.chunkAlloc`: the reusable chunk allocator the session's
     /// statements draw from under `tidb_enable_reuse_chunk`, reset after
     /// each statement (`chunkAlloc.Reset()`).
     chunk_alloc: tidb_chunk::alloc::ChunkAllocator,
+    /// Pre-wrapped `SyncAllocator` + `ReuseHookAllocator` for `chunk_alloc`,
+    /// reused across statements instead of allocating a fresh `Arc` per query.
+    cached_chunk_allocator: std::sync::Arc<dyn tidb_chunk::alloc::Allocator>,
+    /// Cached `SequenceSnapshot` keyed by `(schema_version, current_db)` when
+    /// no local temporary tables or stale catalog are active.
+    cached_sequence_snapshot:
+        std::cell::RefCell<Option<(u64, String, std::sync::Arc<tidb_infoschema::SequenceSnapshot>)>>,
+    /// Last `(keys, bytes)` published to `ProcessGuard::transaction_buffer_metrics`
+    /// so read-only queries with unchanged `(0, 0)` skip locking the process registry.
+    last_published_txn_buffer: std::cell::Cell<(usize, u64)>,
+    /// 2-slot pool of statement observation `Arc`s (`RuDetails`, `ExecDetails`,
+    /// `RUV2Metrics`, `StatementCopStats`, `StatementPhases`) recycled in place.
+    reusable_observation_cells: [Option<observation::ReusableObservationCells>; 2],
+    reusable_observation_slot: usize,
     /// Go `StmtCtx.useChunkAlloc`: set by the reuse hook `SetAlloc` wraps the
     /// statement's allocator in, the first time an executor draws from it
     /// while it can still reuse columns.
@@ -513,6 +541,17 @@ pub struct Session {
     /// What the session's executors reach through Go's `Domain`; `None` for
     /// an in-process session.
     domain_services: Option<crate::domain_services::DomainServices>,
+    /// Cached closure reading `PlanReplayerHandle::collector.has_tasks()` (populated
+    /// once on first check and cleared on `install_domain_services`), avoiding
+    /// per-statement `Weak<Domain>::upgrade()` without introducing a recursive
+    /// type reference from `Session` to `PlanReplayerHandle<PooledSql>`.
+    cached_plan_replayer_has_tasks:
+        std::cell::RefCell<Option<Box<dyn Fn() -> bool + Send>>>,
+    /// Cached domain runaway `Manager` (populated once on first check and
+    /// cleared on `install_domain_services`), avoiding per-statement
+    /// `Weak<Domain>::upgrade()` in `begin_statement_observation`.
+    cached_runaway_manager:
+        std::cell::RefCell<Option<std::sync::Arc<tidb_resourcegroup_runaway::Manager>>>,
     /// Go `Domain.NotifyUpdateAllUsersPrivilege`: the domain's reload of
     /// every user and its announcement to every node of the cluster after
     /// FLUSH PRIVILEGES. `None` for a session with no domain, which reloads
@@ -585,7 +624,7 @@ pub struct Session {
     /// `ROW_COUNT()` promotion that a routed statement does not reach
     /// through the executor's own boundary.
     routed_statement_kind: Option<crate::classify::StatementKind>,
-    previous_summary_statement: Option<(String, tidb_parser::Digest)>,
+    previous_summary_statement: Option<(tidb_variable::vars::PrevStmtText, tidb_parser::Digest)>,
     statement_stats: Arc<tidb_topsql_stmtstats::StatementStats>,
     /// Go's statement ctx values (`RUDetails`, resource-group taggers) of the
     /// statement that runs, shared with its transactions and requests.
@@ -1171,9 +1210,18 @@ impl Session {
                 commit_hook,
             }
         };
+        let chunk_alloc = tidb_chunk::alloc::ChunkAllocator::new();
+        let use_chunk_alloc: std::sync::Arc<std::sync::atomic::AtomicBool> =
+            std::sync::Arc::default();
+        let cached_chunk_allocator = build_cached_chunk_allocator(&chunk_alloc, &use_chunk_alloc);
         Session {
-            chunk_alloc: tidb_chunk::alloc::ChunkAllocator::new(),
-            use_chunk_alloc: std::sync::Arc::default(),
+            chunk_alloc,
+            cached_chunk_allocator,
+            cached_sequence_snapshot: std::cell::RefCell::new(None),
+            last_published_txn_buffer: std::cell::Cell::new((0, 0)),
+            reusable_observation_cells: [None, None],
+            reusable_observation_slot: 0,
+            use_chunk_alloc,
             statement_chunk_pool: std::sync::Arc::default(),
             chunk_pool_valid: std::sync::Arc::default(),
             result_write_chunk: std::sync::Arc::default(),
@@ -1188,6 +1236,8 @@ impl Session {
             in_prepare: false,
             from_remote: false,
             domain_services: None,
+            cached_plan_replayer_has_tasks: std::cell::RefCell::new(None),
+            cached_runaway_manager: std::cell::RefCell::new(None),
             privilege_change_notifier: None,
             pending_privilege_users: None,
             context_values: HashMap::new(),
@@ -1597,6 +1647,13 @@ pub use vars::{SessionVars, VarError};
 pub trait LatestInfoSchema: Send + Sync {
     /// Go `GetLatestISWithoutSessExt`.
     fn latest(&self) -> Arc<SessionExtendedInfoSchema>;
+    /// Optional lock-free schema meta version of [`Self::latest`], allowing
+    /// `update_schema_if_necessary` to skip cloning `Arc<SessionExtendedInfoSchema>`
+    /// and looking up table metadata when the transaction catalog is already
+    /// at the latest published version.
+    fn latest_schema_meta_version(&self) -> Option<i64> {
+        None
+    }
     /// Go `table.TableFromMeta(autoid.NewAllocatorsFromTblInfo(.., dbID, info), info)`.
     ///
     /// # Errors
@@ -1712,9 +1769,13 @@ impl Session {
     /// Updates the live `TIDB_TRX` row from the cluster transaction's native
     /// MemBuffer authority.
     pub fn publish_transaction_buffer_metrics(&self, keys: usize, bytes: u64) {
+        if self.last_published_txn_buffer.get() == (keys, bytes) {
+            return;
+        }
         let Some(process) = self.process.as_ref() else {
             return;
         };
+        self.last_published_txn_buffer.set((keys, bytes));
         process.transaction_buffer_metrics(
             u64::try_from(keys).unwrap_or(u64::MAX),
             i64::try_from(bytes).unwrap_or(i64::MAX),
@@ -1905,9 +1966,13 @@ impl Session {
         Some(std::sync::Arc::new(move |table_id: i64| {
             // Go `tryLockMDLAndUpdateSchemaIfNecessary`'s internal-session
             // skips (fd418040e3b); the DDL framework tables have reserved IDs.
-            if mode.skips_lock(is_ddl_system_table_id(table_id), sink.related_table(table_id).is_some(), |read_only| {
+            let already_recorded = sink.related_table(table_id).is_some();
+            if mode.skips_lock(is_ddl_system_table_id(table_id), already_recorded, |read_only| {
                 sink.record_skipped(table_id, read_only);
             }) {
+                return;
+            }
+            if already_recorded {
                 return;
             }
             if !locked.lock().is_ok_and(|mut locked| locked.insert(table_id)) {
@@ -2413,6 +2478,22 @@ impl Session {
             cell.previous_runtime_stats_coll = previous.previous_runtime_stats_coll.take();
             cell.previous_explain = previous.previous_explain;
             drop(cell);
+            // Release shared plan handles (e.g. cached plans held in the
+            // session plan cache) immediately: decrementing a refcount > 1 does
+            // no deallocation, and lets `CachedPlan::bind` see `strong_count == 1`
+            // so `PhysicalPlan::make_unique` updates ranges in place instead of
+            // deep-cloning the plan tree on every prepared execution.
+            previous.plan_source = None;
+            previous.plan_hints = None;
+            if previous.stmt_plan.as_ref().is_some_and(tidb_stmtctx::process_plan::StoredPlan::is_shared) {
+                previous.stmt_plan = None;
+            }
+            if previous.plan.as_ref().is_some_and(tidb_stmtctx::process_plan::StoredPlan::is_shared) {
+                previous.plan = None;
+            }
+            if evicted.previous_plan.as_ref().is_some_and(tidb_stmtctx::process_plan::StoredPlan::is_shared) {
+                evicted.previous_plan = None;
+            }
             // A session no connection drives (an internal one) never
             // releases: what the previous statement left goes now.
             self.statement_handles.deferred_drops.clear();
@@ -3408,21 +3489,30 @@ impl Session {
             return;
         }
         // Go `conn.handleQuery`'s `SetAlloc(cc.chunkAlloc)` for this statement.
-        self.chunk_pool_valid.store(
-            self.vars
-                .system_value(tidb_vardef::tidb_vars::TIDB_ENABLE_REUSECHUNK)
-                .is_ok_and(|value| value.eq_ignore_ascii_case("ON") || value == "1"),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        static IDX_ENABLE_REUSECHUNK: tidb_variable::sysvar::StaticSysVarIndex =
+            tidb_variable::sysvar::StaticSysVarIndex::new(
+                tidb_vardef::tidb_vars::TIDB_ENABLE_REUSECHUNK,
+            );
+        let reuse_chunk = self
+            .vars
+            .system_value_at(IDX_ENABLE_REUSECHUNK.get())
+            .is_ok_and(|value| value.eq_ignore_ascii_case("ON") || value == "1");
+        self.chunk_pool_valid
+            .store(reuse_chunk, std::sync::atomic::Ordering::Relaxed);
         // Go `clientConn.dispatch`'s tail for the previous statement:
         // `ClearAlloc(&cc.chunkAlloc, err != nil)` (a failed statement's
         // allocator is replaced) then `cc.chunkAlloc.Reset()`, which hands
         // the columns its chunks held back to the pool for this statement.
         self.take_result_write_chunk();
-        if std::mem::take(&mut self.chunk_alloc_failed) {
+        let failed = std::mem::take(&mut self.chunk_alloc_failed);
+        if failed {
             self.chunk_alloc = tidb_chunk::alloc::ChunkAllocator::new();
+            self.cached_chunk_allocator =
+                build_cached_chunk_allocator(&self.chunk_alloc, &self.use_chunk_alloc);
         }
-        tidb_chunk::alloc::Allocator::reset(&self.chunk_alloc);
+        if !failed {
+            tidb_chunk::alloc::Allocator::reset(&self.chunk_alloc);
+        }
     }
 
     // Go resets statement state before executor construction. Keep this

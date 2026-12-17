@@ -32,6 +32,9 @@ pub fn get_latest_version_from_stats_table(
     table_id: i64,
     opt_objective_determinate: bool,
 ) -> u64 {
+    if let Some(version) = handle.table_latest_stats_version(table_id, opt_objective_determinate) {
+        return version;
+    }
     let Some(statistics) =
         handle.table_statistics(table_id, || catalog.statistics_schema(table_id))
     else {

@@ -107,7 +107,34 @@ pub fn new_sample(
     }
 }
 
-type IndexUsage = HashMap<GlobalIndexId, Sample>;
+/// Fast non-cryptographic hasher for integer `GlobalIndexId` keys, avoiding
+/// SipHash-1-3 on every point-get index-usage update.
+#[derive(Default)]
+struct GlobalIndexIdHasher(u64);
+
+impl std::hash::Hasher for GlobalIndexIdHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(b);
+        }
+    }
+
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.0 = self.0.rotate_left(5) ^ (i as u64);
+        self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type GlobalIndexIdBuildHasher = std::hash::BuildHasherDefault<GlobalIndexIdHasher>;
+
+type IndexUsage = HashMap<GlobalIndexId, Sample, GlobalIndexIdBuildHasher>;
 
 fn index_usage_pool() -> &'static Mutex<Vec<IndexUsage>> {
     static POOL: OnceLock<Mutex<Vec<IndexUsage>>> = OnceLock::new();
@@ -265,28 +292,70 @@ impl SessionIndexUsageCollector {
     }
 }
 
+#[derive(Default)]
+struct RecordedIndices {
+    first: Option<GlobalIndexId>,
+    rest: Option<HashSet<GlobalIndexId, GlobalIndexIdBuildHasher>>,
+}
+
+impl RecordedIndices {
+    #[inline]
+    fn insert(&mut self, id: GlobalIndexId) -> bool {
+        match self.first {
+            None => {
+                self.first = Some(id);
+                true
+            }
+            Some(first) if first == id => false,
+            Some(_) => self
+                .rest
+                .get_or_insert_with(|| HashSet::with_hasher(GlobalIndexIdBuildHasher::default()))
+                .insert(id),
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.first = None;
+        if let Some(rest) = &mut self.rest {
+            rest.clear();
+        }
+    }
+}
+
 /// Go `StmtIndexUsageCollector`.
 pub struct StmtIndexUsageCollector {
-    recorded_index: Mutex<HashSet<GlobalIndexId>>,
+    recorded_index: Mutex<RecordedIndices>,
     session_collector: Arc<Mutex<SessionIndexUsageCollector>>,
+    dirty: std::sync::atomic::AtomicBool,
 }
 
 impl StmtIndexUsageCollector {
     /// Go `NewStmtIndexUsageCollector`.
     pub fn new(session_collector: Arc<Mutex<SessionIndexUsageCollector>>) -> Self {
         Self {
-            recorded_index: Mutex::new(HashSet::new()),
+            recorded_index: Mutex::new(RecordedIndices::default()),
             session_collector,
+            dirty: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Returns whether this statement collector targets the same session
+    /// collector `Arc` (so a pooled collector can be reused across statements).
+    #[inline]
+    pub fn shares_session(&self, other: &Arc<Mutex<SessionIndexUsageCollector>>) -> bool {
+        Arc::ptr_eq(&self.session_collector, other)
     }
 
     /// Go `StmtIndexUsageCollector.Update`.
     pub fn update(&self, table_id: i64, index_id: i64, mut sample: Sample) {
-        let mut recorded_index = self
+        self.dirty.store(true, std::sync::atomic::Ordering::Release);
+        let inserted = self
             .recorded_index
             .lock()
-            .expect("statement index usage lock poisoned");
-        sample.query_total = u64::from(recorded_index.insert(GlobalIndexId { table_id, index_id }));
+            .expect("statement index usage lock poisoned")
+            .insert(GlobalIndexId { table_id, index_id });
+        sample.query_total = u64::from(inserted);
         self.session_collector
             .lock()
             .expect("session index usage lock poisoned")
@@ -295,6 +364,9 @@ impl StmtIndexUsageCollector {
 
     /// Go `StmtIndexUsageCollector.Reset`.
     pub fn reset(&self) {
+        if !self.dirty.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
         self.recorded_index
             .lock()
             .expect("statement index usage lock poisoned")

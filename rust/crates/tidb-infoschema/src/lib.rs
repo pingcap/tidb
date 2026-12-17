@@ -2002,6 +2002,14 @@ impl SessionExtendedInfoSchema {
             .map(|(_, entry)| entry)
     }
 
+    /// Whether this session-extended catalog carries any session-local
+    /// temporary tables.
+    #[inline]
+    #[must_use]
+    pub fn has_local_temporary_tables(&self) -> bool {
+        !self.local_temporary.is_empty()
+    }
+
     fn get(&self, name: &str) -> Option<&TableEntry> {
         self.get_in(DEFAULT_DATABASE, name)
     }

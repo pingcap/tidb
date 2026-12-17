@@ -244,7 +244,22 @@ impl StatementRecordSet {
                 }
                 session.set_found_rows(self.found_rows);
             }
-            Ok(()) => self.found_rows += req.num_rows() as u64,
+            Ok(()) => {
+                self.found_rows += req.num_rows() as u64;
+                if self.query.record_set.is_exhausted() {
+                    self.exhausted = true;
+                    self.query.context.record_statement_ru_root_eof();
+                    if let Some(total) = self
+                        .query
+                        .record_set
+                        .found_rows()
+                        .or_else(|| self.query.context.found_rows())
+                    {
+                        self.found_rows = total;
+                    }
+                    session.set_found_rows(self.found_rows);
+                }
+            }
             Err(error) => {
                 self.last_error.get_or_insert_with(|| error.clone());
             }
@@ -278,6 +293,12 @@ impl StatementRecordSet {
         result?;
         self.retained = Some(chunks);
         Ok(())
+    }
+
+    /// Whether the statement has already reached EOF after returning rows.
+    #[must_use]
+    pub const fn is_exhausted(&self) -> bool {
+        self.exhausted
     }
 
     /// Finishes execution before the writer emits its terminal packet.

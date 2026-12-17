@@ -24,10 +24,17 @@ use crate::PrivilegeTypeExt;
 /// Go `metadef.IsMemDB`: the three virtual schemas whose privilege answers
 /// are decided by `UserPrivileges.RequestVerification`'s own early arms
 /// (`privileges.go` around line 194) rather than by any stored grant.
-fn is_mem_db(database: &str) -> bool {
-    database.go_lower_eq("information_schema")
-        || database.go_lower_eq("performance_schema")
-        || database.go_lower_eq("metrics_schema")
+#[inline]
+#[must_use]
+pub fn is_mem_db(database: &str) -> bool {
+    // Fast-path reject on first ASCII byte before case folding: all three
+    // virtual schemas start with 'i', 'p', or 'm'.
+    match database.as_bytes().first().map(u8::to_ascii_lowercase) {
+        Some(b'i') => database.go_lower_eq("information_schema"),
+        Some(b'p') => database.go_lower_eq("performance_schema"),
+        Some(b'm') => database.go_lower_eq("metrics_schema"),
+        _ => false,
+    }
 }
 
 fn is_mem_or_sys_db(database: &str) -> bool {

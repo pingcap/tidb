@@ -102,6 +102,9 @@ impl Session {
         let Some((registry, user, host)) = self.privilege_context() else {
             return true;
         };
+        if self.fast_has_global_privilege(registry, user, host, database, global_priv) {
+            return true;
+        }
         scoped_privilege(
             registry,
             user,
@@ -113,6 +116,59 @@ impl Session {
             table,
             global_priv,
         )
+    }
+
+    /// Lock-free fast path for [`Self::has_scoped_privilege`]: when SEM,
+    /// extension access checks, auth-plugin verification, and virtual-schema
+    /// rules do not apply, a global privilege bit held directly by the
+    /// session's account satisfies any scope without taking `reload_gate` or
+    /// `users` locks.
+    #[inline]
+    fn fast_has_global_privilege(
+        &self,
+        registry: &tidb_privilege::PrivilegeRegistry,
+        user: &str,
+        host: &str,
+        database: &str,
+        global_priv: tidb_mysql::PrivilegeType,
+    ) -> bool {
+        let bit = global_priv.bit();
+        if bit == 0
+            || !self.privilege_extras.access_checks.is_empty()
+            || self.privilege_extras.auth_plugin.is_some()
+            || tidb_sem_compat::is_enabled()
+            || tidb_privilege::verification::is_mem_db(database)
+        {
+            return false;
+        }
+        let Some(current_user) = self.vars.current_user.as_ref() else {
+            return false;
+        };
+        let current_version = registry.priv_version();
+        let cached_mask = {
+            let cache = self.privilege_extras.global_priv_cache.borrow();
+            cache.as_ref().and_then(|entry| {
+                (entry.version == current_version
+                    && entry.registry.same_tables(registry)
+                    && Arc::ptr_eq(&entry.identity, current_user))
+                .then_some(entry.mask)
+            })
+        };
+        let mask = match cached_mask {
+            Some(mask) => mask,
+            None => {
+                // Compute outside the RefCell borrow (acquires goruntime locks).
+                let (version, mask) = registry.global_priv_mask_with_version(user, host);
+                *self.privilege_extras.global_priv_cache.borrow_mut() = Some(CachedGlobalPriv {
+                    registry: registry.clone(),
+                    identity: Arc::clone(current_user),
+                    version,
+                    mask,
+                });
+                mask
+            }
+        };
+        mask & bit != 0
     }
 
     /// Go `privilege.HasExplicitReplicaWriterAdmin` (bf712cf67f6): an
@@ -158,6 +214,8 @@ impl Session {
     fn statement_account(&self) -> Option<Arc<StatementAccount>> {
         let (user, host) = self.current_identity()?;
         let registry = self.privileges.as_ref()?;
+        let (cached_priv_version, cached_global_mask) =
+            registry.global_priv_mask_with_version(user, host);
         Some(Arc::new(StatementAccount {
             registry: registry.clone(),
             user: user.to_owned(),
@@ -165,36 +223,45 @@ impl Session {
             roles: self.active_roles().to_vec(),
             access_checks: self.privilege_extras.access_checks.clone(),
             auth_plugin: self.privilege_extras.auth_plugin.clone(),
+            cached_priv_version,
+            cached_global_mask,
         }))
     }
 
-    /// The statement context's privilege checks, over one
-    /// [`StatementAccount`]. A bypassed session enforces none of them but the
-    /// read-only-schema check, which reports it as an admin.
-    ///
-    /// Go's `StmtCtx` reaches the session's privilege manager; here the
-    /// checks are closures over a snapshot of its inputs, so the session
-    /// keeps the last statement's and hands them out again while every input
-    /// they captured is unchanged: the identity, the registry handle (whose
-    /// tables they read live), the active roles and the bypass flag, plus the
-    /// [`PrivilegeExtras`] fields, whose setters drop them.
-    pub(crate) fn statement_privilege_checks(&self) -> tidb_executor::stmt_ctx_build::StatementPrivilegeChecks {
+    /// Returns the cached [`StatementAccount`] + [`StatementPrivilegeChecks`]
+    /// bundle, rebuilding only when session identity, roles, bypass flag,
+    /// registry handle, or privilege version changes.
+    fn cached_statement_privilege_bundle(
+        &self,
+    ) -> (
+        Option<Arc<StatementAccount>>,
+        tidb_executor::stmt_ctx_build::StatementPrivilegeChecks,
+    ) {
         let identity = self.vars.current_user.as_deref();
         let roles = self.active_roles();
-        let mut cached = self.privilege_extras.checks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(cached) = cached.as_ref().filter(|cached| {
-            cached.identity.as_deref() == identity
-                && cached.bypassed == self.privilege_bypassed
-                && cached.roles == roles
-                && match (&cached.registry, &self.privileges) {
-                    (Some(kept), Some(current)) => kept.same_tables(current),
-                    (None, None) => true,
-                    _ => false,
-                }
-        }) {
-            return cached.checks.clone();
+        let current_priv_version = self.privileges.as_ref().map(|r| r.priv_version());
+        {
+            let cached = self.privilege_extras.checks.borrow();
+            if let Some(cached) = cached.as_ref().filter(|cached| {
+                cached.identity.as_deref() == identity
+                    && cached.bypassed == self.privilege_bypassed
+                    && cached.roles == roles
+                    && cached.priv_version == current_priv_version
+                    && match (&cached.registry, &self.privileges) {
+                        (Some(kept), Some(current)) => kept.same_tables(current),
+                        (None, None) => true,
+                        _ => false,
+                    }
+            }) {
+                return (cached.account.clone(), cached.checks.clone());
+            }
         }
+        // Build outside the RefCell borrow (statement_account acquires goruntime locks).
         let account = self.statement_account();
+        let priv_version = account
+            .as_ref()
+            .map(|a| a.cached_priv_version)
+            .or(current_priv_version);
         let enforced = account.as_ref().filter(|_| !self.privilege_bypassed);
         let checks = tidb_executor::stmt_ctx_build::StatementPrivilegeChecks {
             schema_read_only_write: self.schema_read_only_write_check_over(account.clone()),
@@ -202,14 +269,20 @@ impl Session {
             view_definer: enforced.map(view_definer_privilege_check_over),
             session: enforced.map(session_privilege_check_over),
         };
-        *cached = Some(CachedPrivilegeChecks {
+        *self.privilege_extras.checks.borrow_mut() = Some(CachedPrivilegeChecks {
             identity: identity.map(str::to_owned),
             registry: self.privileges.clone(),
             roles: roles.to_vec(),
             bypassed: self.privilege_bypassed,
+            priv_version,
+            account: account.clone(),
             checks: checks.clone(),
         });
-        checks
+        (account, checks)
+    }
+
+    pub(crate) fn statement_privilege_checks(&self) -> tidb_executor::stmt_ctx_build::StatementPrivilegeChecks {
+        self.cached_statement_privilege_bundle().1
     }
 
     /// An owned [`Self::has_explicit_replica_writer_admin`] (asked with
@@ -982,25 +1055,22 @@ impl Session {
     /// ([`tidb_executor::table_privilege::check_plan_privilege`]), and filing
     /// the tables it checked with the statement's observation.
     pub(crate) fn plan_privilege_check(&self) -> tidb_executor::table_privilege::PlanPrivilegeCheck {
-        let account = self.privilege_context().map(|(registry, user, host)| {
-            (
-                registry.clone(),
-                user.to_owned(),
-                host.to_owned(),
-                self.active_roles().to_vec(),
-            )
-        });
-        let access_checks = self.privilege_extras.access_checks.clone();
-        let auth_plugin = self.privilege_extras.auth_plugin.clone();
+        let account = (!self.privilege_bypassed)
+            .then(|| self.cached_statement_privilege_bundle().0)
+            .flatten();
         let phases = self
             .statement_observation
             .as_ref()
             .map(|observation| Arc::clone(&observation.phases));
-        let local_temporary_tables: Vec<(String, String)> = self
-            .local_temporary_tables
-            .iter()
-            .map(|(database, table, _)| (database.clone(), table.clone()))
-            .collect();
+        let local_temporary_tables: Vec<(String, String)> = if self.local_temporary_tables.is_empty()
+        {
+            Vec::new()
+        } else {
+            self.local_temporary_tables
+                .iter()
+                .map(|(database, table, _)| (database.clone(), table.clone()))
+                .collect()
+        };
         Arc::new(
             move |requests: &[tidb_executor::table_privilege::TablePrivilegeRequest]| {
                 if let Some(phases) = &phases {
@@ -1011,38 +1081,31 @@ impl Session {
                             .map(|request| (request.database.as_str(), request.table.as_str())),
                     );
                 }
-                let Some((registry, user, host, roles)) = &account else {
+                let Some(account) = &account else {
                     return Ok(());
                 };
                 check_privilege_requests(
                     requests,
-                    user,
-                    host,
+                    &account.user,
+                    &account.host,
                     |name, with_grant| {
                         dynamic_privilege(
-                            registry,
-                            user,
-                            host,
-                            roles,
-                            auth_plugin.as_ref(),
+                            &account.registry,
+                            &account.user,
+                            &account.host,
+                            &account.roles,
+                            account.auth_plugin.as_ref(),
                             name,
                             with_grant,
                         )
                     },
                     |database, table, privilege| {
-                        scoped_privilege(
-                            registry,
-                            user,
-                            host,
-                            &access_checks,
-                            auth_plugin.as_ref(),
-                            roles,
-                            database,
-                            table,
-                            privilege,
-                        )
+                        account.has_scoped_privilege(database, table, privilege)
                     },
                     |database, table| {
+                        if local_temporary_tables.is_empty() {
+                            return false;
+                        }
                         let (database, table) = (go_to_lower(database), go_to_lower(table));
                         local_temporary_tables
                             .iter()
@@ -1936,19 +1999,29 @@ pub(crate) struct PrivilegeExtras {
     /// databases a trusted internal operation may write while read-only
     /// (`WithInternalSchemaReadOnlyBypass`).
     pub(crate) schema_read_only_bypass: Vec<String>,
-    checks: tidb_goruntime::sync::Mutex<Option<CachedPrivilegeChecks>>,
+    checks: std::cell::RefCell<Option<CachedPrivilegeChecks>>,
+    global_priv_cache: std::cell::RefCell<Option<CachedGlobalPriv>>,
 }
 
 impl PrivilegeExtras {
     pub(crate) fn set_access_checks(&mut self, checks: Vec<tidb_extension::AccessCheckFunc>) {
         self.access_checks = checks;
-        *self.checks.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self.checks.get_mut() = None;
+        *self.global_priv_cache.get_mut() = None;
     }
 
     pub(crate) fn set_auth_plugin(&mut self, plugin: Option<tidb_privilege::AuthPluginVerification>) {
         self.auth_plugin = plugin;
-        *self.checks.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self.checks.get_mut() = None;
+        *self.global_priv_cache.get_mut() = None;
     }
+}
+
+struct CachedGlobalPriv {
+    registry: tidb_privilege::PrivilegeRegistry,
+    identity: Arc<str>,
+    version: u64,
+    mask: u64,
 }
 
 /// The statement privilege checks and the session inputs they captured.
@@ -1957,6 +2030,8 @@ struct CachedPrivilegeChecks {
     registry: Option<tidb_privilege::PrivilegeRegistry>,
     roles: Vec<tidb_privilege::Account>,
     bypassed: bool,
+    priv_version: Option<u64>,
+    account: Option<Arc<StatementAccount>>,
     checks: tidb_executor::stmt_ctx_build::StatementPrivilegeChecks,
 }
 
@@ -1967,6 +2042,41 @@ pub(crate) struct StatementAccount {
     roles: Vec<tidb_privilege::Account>,
     access_checks: Vec<tidb_extension::AccessCheckFunc>,
     auth_plugin: Option<tidb_privilege::AuthPluginVerification>,
+    cached_priv_version: u64,
+    cached_global_mask: u64,
+}
+
+impl StatementAccount {
+    #[inline]
+    fn has_scoped_privilege(
+        &self,
+        database: &str,
+        table: &str,
+        global_priv: tidb_mysql::PrivilegeType,
+    ) -> bool {
+        let bit = global_priv.bit();
+        if bit != 0
+            && self.access_checks.is_empty()
+            && self.auth_plugin.is_none()
+            && !tidb_sem_compat::is_enabled()
+            && !tidb_privilege::verification::is_mem_db(database)
+            && self.registry.priv_version() == self.cached_priv_version
+            && (self.cached_global_mask & bit) != 0
+        {
+            return true;
+        }
+        scoped_privilege(
+            &self.registry,
+            &self.user,
+            &self.host,
+            &self.access_checks,
+            self.auth_plugin.as_ref(),
+            &self.roles,
+            database,
+            table,
+            global_priv,
+        )
+    }
 }
 
 fn dynamic_privilege_check_over(account: &Arc<StatementAccount>) -> tidb_sessionctx::DynamicPrivilegeCheck {
@@ -1990,19 +2100,7 @@ fn session_privilege_check_over(account: &Arc<StatementAccount>) -> tidb_session
         move |database: &str, table: &str, _column: &str, privilege: tidb_mysql::PrivilegeType| {
             tidb_executor::table_privilege::global_privileges_of(privilege)
                 .into_iter()
-                .any(|global| {
-                    scoped_privilege(
-                        &account.registry,
-                        &account.user,
-                        &account.host,
-                        &account.access_checks,
-                        account.auth_plugin.as_ref(),
-                        &account.roles,
-                        database,
-                        table,
-                        global,
-                    )
-                })
+                .any(|global| account.has_scoped_privilege(database, table, global))
         },
     )
 }

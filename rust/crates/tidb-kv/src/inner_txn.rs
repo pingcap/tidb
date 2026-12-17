@@ -94,17 +94,36 @@ impl InnerTxnStartTsBox {
     }
 }
 
+const ACTIVE_START_TS_SHARDS: usize = 64;
+
+#[inline]
+fn active_start_ts_shard(start_ts: u64) -> usize {
+    // Mix the logical + physical bits of TSO before masking so concurrent
+    // monotonic TSOs spread evenly across shards.
+    let mixed = start_ts.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    ((mixed ^ (mixed >> 32)) as usize) & (ACTIVE_START_TS_SHARDS - 1)
+}
+
 /// Physical transactions and retained cursor snapshots that still own reads.
 /// Reference counts preserve overlapping snapshots opened at the same TSO.
-#[derive(Debug, Default)]
+/// Sharded across 64 buckets to avoid cross-core contention on high-QPS workloads.
+#[derive(Debug)]
 pub struct ActiveStartTs {
-    timestamps: Arc<Mutex<BTreeMap<u64, usize>>>,
+    shards: Arc<[Mutex<BTreeMap<u64, usize>>; ACTIVE_START_TS_SHARDS]>,
+}
+
+impl Default for ActiveStartTs {
+    fn default() -> Self {
+        Self {
+            shards: Arc::new(std::array::from_fn(|_| Mutex::new(BTreeMap::new()))),
+        }
+    }
 }
 
 /// Removes a timestamp only when its last actual owner retires.
 #[derive(Debug)]
 pub struct StartTsGuard {
-    timestamps: Arc<Mutex<BTreeMap<u64, usize>>>,
+    shards: Option<Arc<[Mutex<BTreeMap<u64, usize>>; ACTIVE_START_TS_SHARDS]>>,
     start_ts: u64,
 }
 
@@ -112,16 +131,19 @@ impl ActiveStartTs {
     /// Pins an actual transaction or cursor snapshot until the returned guard drops.
     #[must_use]
     pub fn hold(&self, start_ts: u64) -> StartTsGuard {
-        if start_ts != 0 && start_ts != u64::MAX {
-            *self
-                .timestamps
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .entry(start_ts)
-                .or_default() += 1;
+        if start_ts == 0 || start_ts == u64::MAX {
+            return StartTsGuard {
+                shards: None,
+                start_ts,
+            };
         }
+        *self.shards[active_start_ts_shard(start_ts)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(start_ts)
+            .or_default() += 1;
         StartTsGuard {
-            timestamps: Arc::clone(&self.timestamps),
+            shards: Some(Arc::clone(&self.shards)),
             start_ts,
         }
     }
@@ -129,18 +151,24 @@ impl ActiveStartTs {
     /// Snapshot before requesting the current PD version, as in ReportMinStartTS.
     #[must_use]
     pub fn snapshot(&self) -> Vec<u64> {
-        self.timestamps
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .copied()
-            .collect()
+        let mut out = Vec::new();
+        for shard in self.shards.iter() {
+            let guard = shard.lock().unwrap_or_else(|e| e.into_inner());
+            out.extend(guard.keys().copied());
+        }
+        out.sort_unstable();
+        out
     }
 }
 
 impl Drop for StartTsGuard {
     fn drop(&mut self) {
-        let mut timestamps = self.timestamps.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(shards) = &self.shards else {
+            return;
+        };
+        let mut timestamps = shards[active_start_ts_shard(self.start_ts)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(count) = timestamps.get_mut(&self.start_ts) {
             *count -= 1;
             if *count == 0 {

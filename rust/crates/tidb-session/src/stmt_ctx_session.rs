@@ -33,6 +33,31 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         Some(self.chunk_alloc.clone())
     }
 
+    fn cached_chunk_allocator(&self) -> Option<std::sync::Arc<dyn tidb_chunk::alloc::Allocator>> {
+        Some(std::sync::Arc::clone(&self.cached_chunk_allocator))
+    }
+
+    fn cached_sequence_snapshot(&self) -> Option<std::sync::Arc<tidb_infoschema::SequenceSnapshot>> {
+        if !self.local_temporary_tables.is_empty() || self.txn_ctx_stale_catalog().is_some() {
+            return None;
+        }
+        let catalog = self.lock_catalog().ok()?;
+        let version = catalog.schema_version();
+        let current_db = self.vars.current_db.as_str();
+        if let Ok(cache) = self.cached_sequence_snapshot.try_borrow() {
+            if let Some((cached_ver, cached_db, snapshot)) = cache.as_ref() {
+                if *cached_ver == version && cached_db == current_db {
+                    return Some(std::sync::Arc::clone(snapshot));
+                }
+            }
+        }
+        let snapshot = std::sync::Arc::new(tidb_infoschema::SequenceSnapshot::new(&catalog, current_db));
+        if let Ok(mut cache) = self.cached_sequence_snapshot.try_borrow_mut() {
+            *cache = Some((version, current_db.to_owned(), std::sync::Arc::clone(&snapshot)));
+        }
+        Some(snapshot)
+    }
+
     fn chunk_pool_valid(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
         Some(std::sync::Arc::clone(&self.chunk_pool_valid))
     }

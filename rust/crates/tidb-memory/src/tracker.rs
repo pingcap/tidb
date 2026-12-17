@@ -883,6 +883,18 @@ impl Tracker {
         *lock_unpoison(&self.action_for_hard_limit.action) = SlotAction::Explicit(a);
     }
 
+    /// Ensures `a` is installed as the hard-limit action, skipping cloning and
+    /// dropping the `Arc` when the identical action object is already installed.
+    pub fn set_action_on_exceed_reuse(&self, a: &ArcAction) {
+        let mut guard = lock_unpoison(&self.action_for_hard_limit.action);
+        if let SlotAction::Explicit(Some(current)) = &*guard {
+            if Arc::ptr_eq(current, a) {
+                return;
+            }
+        }
+        *guard = SlotAction::Explicit(Some(Arc::clone(a)));
+    }
+
     /// Sets a new hard-limit action with the old one as fallback, merged by
     /// priority (Go `FallbackOldAndSetNewAction`).
     pub fn fallback_old_and_set_new_action(&self, a: ArcAction) {
