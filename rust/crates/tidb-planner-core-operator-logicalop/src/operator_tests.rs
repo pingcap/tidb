@@ -115,7 +115,7 @@ fn one() -> Expression {
 fn agg(name: &str, args: Vec<Expression>) -> AggFuncDesc {
     AggFuncDesc {
         base: BaseFuncDesc {
-            name: name.to_owned(),
+            name: name.into(),
             args,
             ret_type: tiny(),
         },
@@ -2292,7 +2292,7 @@ fn apply_widens_the_outer_used_set_by_its_correlated_cols() {
 fn window_desc(args: Vec<Expression>) -> tidb_expression_aggregation::WindowFuncDesc {
     tidb_expression_aggregation::WindowFuncDesc {
         base: BaseFuncDesc {
-            name: "row_number".to_owned(),
+            name: "row_number".into(),
             args,
             ret_type: tiny(),
         },

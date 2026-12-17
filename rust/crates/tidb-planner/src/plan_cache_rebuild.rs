@@ -1221,7 +1221,7 @@ fn rebuild_point_constants(
     Ok(keys
         .into_iter()
         .map(|values| tidb_ranger::types::Range {
-            collators: vec![tidb_charset::Collation::Binary; values.len()],
+            collators: tidb_ranger::types::Collators::from_elem(tidb_charset::Collation::Binary, values.len()),
             low_val: values.clone().into(),
             high_val: values.into(),
             low_exclude: false,

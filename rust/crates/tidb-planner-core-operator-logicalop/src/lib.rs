@@ -486,6 +486,15 @@ pub enum LogicalPlan {
 }
 
 impl LogicalPlan {
+    /// The plan a rule hands back with its error when its body consumed the
+    /// tree (see [`crate::plan_context::LogicalOptRule`]): Go returns `nil`.
+    #[must_use]
+    pub fn rule_error_placeholder() -> Self {
+        Self::TableDual(Box::new(LogicalTableDual::default()))
+    }
+}
+
+impl LogicalPlan {
     /// The shared logical base of whichever operator this is.
     #[must_use]
     pub const fn base(&self) -> &BaseLogicalPlan {

@@ -103,7 +103,7 @@ pub fn check_table_mode_is_normal(
         return Ok(());
     }
     Err(infoschema_errors::ERR_PROTECTED_TABLE_MODE
-        .fast_gen_by_args(&[table_name.to_owned().into(), mode.to_string().into()]))
+        .fast_gen_by_args(&[table_name.into(), mode.to_string().into()]))
 }
 
 fn table_flags(entry: &TableEntry) -> (bool, bool, bool) {
@@ -400,8 +400,10 @@ pub struct SessionExtendedInfoSchema {
     schema: Arc<InfoSchema>,
     /// The planner's view of this catalog image, shared by clones like the
     /// index view and dropped by every mutator that moves [`Self::version`]
-    /// or the metadata epoch.
-    planner_view: std::sync::OnceLock<Arc<PlannerSchemaView>>,
+    /// or the metadata epoch. The cell itself is shared, so the per-statement
+    /// clones of one image build the view once between them; a mutator
+    /// gives its catalog a fresh cell.
+    planner_view: Arc<std::sync::OnceLock<Arc<PlannerSchemaView>>>,
     /// Go InfoSchema's table-ID index. Positions resolve against this image's
     /// current entries without retaining a second copy of table storage.
     pub table_id_names: Arc<std::sync::OnceLock<V1TableNameIndex>>,
@@ -496,7 +498,7 @@ impl SessionExtendedInfoSchema {
         }
         self.schema_mut().v2 = Some(v2);
         self.update_info_schema_bundles_v2();
-        self.planner_view.take();
+        self.planner_view = Arc::default();
         self.table_id_names = Default::default();
         self.schema_mut().v1_metadata_by_id = None;
         self.schema_mut().latest_index_schema.take();
@@ -910,7 +912,7 @@ impl SessionExtendedInfoSchema {
                 table_modes_present: false,
                 skipped: Arc::from(Vec::new()),
             }),
-            planner_view: std::sync::OnceLock::new(),
+            planner_view: Arc::default(),
             table_id_names: Arc::default(),
             local_temporary: Vec::new(),
             overlay_versions: None,
@@ -1050,6 +1052,16 @@ impl TableEntry {
     /// a stored-row offset when the table has a hidden column.
     pub fn columns(&self) -> impl Iterator<Item = (String, FieldType)> {
         self.column_list().into_iter()
+    }
+
+    /// [`Self::column_list`] shared: a base table builds it once per loaded
+    /// version, so a per-statement reader (a point read's scope) copies no
+    /// column.
+    pub fn shared_column_list(&self) -> std::sync::Arc<[(String, FieldType)]> {
+        match self {
+            TableEntry::Kv(kv) => kv.visible_column_list(),
+            _ => self.column_list().into(),
+        }
     }
 
     /// An owned schema for consumers that retain or modify column types:
@@ -2176,7 +2188,7 @@ impl SessionExtendedInfoSchema {
     /// changing nothing still bumps it. That can refuse a commit Go would
     /// allow, never the reverse.
     pub fn get_mut_in(&mut self, database: &str, name: &str) -> Option<&mut TableEntry> {
-        self.planner_view.take();
+        self.planner_view = Arc::default();
         self.get_rows_mut_in(database, name)
     }
 
@@ -2248,14 +2260,14 @@ impl SessionExtendedInfoSchema {
     /// table's id or its key, so it does not owe this cache a rebuild.
     fn bump_version(&mut self) {
         self.schema_mut().version += 1;
-        self.planner_view.take();
+        self.planner_view = Arc::default();
     }
 
     fn bump_metadata_version(&mut self) {
         self.schema_mut().metadata_version = next_metadata_version();
         self.schema_mut().latest_index_schema.take();
         self.schema_mut().v1_metadata_by_id = None;
-        self.planner_view.take();
+        self.planner_view = Arc::default();
         self.statistics_schemas = Arc::default();
         self.invalidate_table_id_names();
     }
@@ -2534,7 +2546,7 @@ impl SessionExtendedInfoSchema {
         };
         db.tables.insert(key.table, entry);
         self.schema_mut().latest_index_schema.take();
-        self.planner_view.take();
+        self.planner_view = Arc::default();
         self.statistics_schemas = Arc::default();
         self.invalidate_table_id_names();
         true

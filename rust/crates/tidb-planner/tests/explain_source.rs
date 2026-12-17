@@ -50,8 +50,8 @@ fn explain_format_schema_and_context_leaf() {
 #[test]
 fn plan_tree_renderer_leaf() {
     let task = ExplainTask::Cop {
-        request: "cop".to_owned(),
-        store: "tikv".to_owned(),
+        request: "cop",
+        store: "tikv",
     };
     let mut build = ExplainOperator::new("IndexRangeScan", 2)
         .with_task(task.clone())
@@ -66,7 +66,7 @@ fn plan_tree_renderer_leaf() {
         }))
         .with_operator_info("range:[5,5], keep order:false, stats:pseudo")
         .with_children([ExplainOperator::new("IndexScan", 4)]);
-    build.label = "(Build)".to_owned();
+    build.label = "(Build)";
     let mut probe = ExplainOperator::new("TableRowIDScan", 3)
         .with_task(task)
         .with_access_object(AccessObject::Scan(ScanAccessObject {
@@ -74,7 +74,7 @@ fn plan_tree_renderer_leaf() {
             ..ScanAccessObject::default()
         }))
         .with_operator_info("keep order:false, stats:pseudo");
-    probe.label = "(Probe)".to_owned();
+    probe.label = "(Probe)";
     let root = ExplainOperator::new("IndexLookUp", 1).with_children([build, probe]);
     let mut explain = Explain::new(ExplainFormat::PlanTree, false, root);
     let rows = explain

@@ -465,7 +465,7 @@ fn aggregation_elimination_requires_the_complete_strong_unique_key() {
     )));
     let count = tidb_expression_aggregation::AggFuncDesc {
         base: tidb_expression_aggregation::BaseFuncDesc {
-            name: AGG_FUNC_COUNT.to_owned(),
+            name: AGG_FUNC_COUNT.into(),
             args: vec![col_expr(3)],
             ret_type: int_type(),
         },
@@ -495,7 +495,7 @@ fn aggregation_elimination_requires_the_complete_strong_unique_key() {
     )));
     let count = tidb_expression_aggregation::AggFuncDesc {
         base: tidb_expression_aggregation::BaseFuncDesc {
-            name: AGG_FUNC_COUNT.to_owned(),
+            name: AGG_FUNC_COUNT.into(),
             args: vec![col_expr(3)],
             ret_type: int_type(),
         },
@@ -1180,7 +1180,7 @@ fn predicate_push_down_keeps_an_aggregate_filter_above_a_non_group_by_column() {
     // `first_row(a)` for the group-by column and `count(b)` for column 9.
     let desc = |name: &str, arg: i64| tidb_expression_aggregation::AggFuncDesc {
         base: tidb_expression_aggregation::BaseFuncDesc {
-            name: name.to_owned(),
+            name: name.into(),
             args: vec![col_expr(arg)],
             ret_type: int_type(),
         },
@@ -1227,7 +1227,7 @@ fn logical_fn(name: &str, args: Vec<Expression>) -> Expression {
 fn grouped_count_over_source(allocator: &PlanIdAllocator) -> LogicalPlan {
     let desc = |name: &str, arg: i64| tidb_expression_aggregation::AggFuncDesc {
         base: tidb_expression_aggregation::BaseFuncDesc {
-            name: name.to_owned(),
+            name: name.into(),
             args: vec![col_expr(arg)],
             ret_type: int_type(),
         },
@@ -1604,7 +1604,7 @@ fn column_pruning_repairs_an_aggregate_that_lost_every_function() {
     let source = data_source(&allocator, &[1, 2]);
     let count_desc = tidb_expression_aggregation::AggFuncDesc {
         base: tidb_expression_aggregation::BaseFuncDesc {
-            name: AGG_FUNC_COUNT.to_owned(),
+            name: AGG_FUNC_COUNT.into(),
             args: vec![col_expr(2)],
             ret_type: int_type(),
         },

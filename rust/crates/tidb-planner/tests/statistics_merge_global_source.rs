@@ -373,9 +373,9 @@ impl Estimator<'_> {
                 &[],
                 &[],
                 &[Range {
-                    collators: vec![Collation::Binary; 1],
-                    low_val: vec![Datum::Int(lo)].into(),
-                    high_val: vec![Datum::Int(hi)].into(),
+                    collators: tidb_ranger::types::Collators::from_elem(Collation::Binary, 1),
+                    low_val: tidb_ranger::types::RangeBound::one(Datum::Int(lo)),
+                    high_val: tidb_ranger::types::RangeBound::one(Datum::Int(hi)),
                     low_exclude: false,
                     high_exclude: false,
                 }],

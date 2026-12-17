@@ -197,9 +197,11 @@ where
     R: OwnedRewrite,
     R::Down: Default,
 {
-    let mut work: Vec<Task<R::Down>> = Vec::with_capacity(16);
+    // Inline for the plans most statements have: every rule pass folds the
+    // tree, and a heap stack per pass was two allocations each.
+    let mut work: smallvec::SmallVec<[Task<R::Down>; 8]> = smallvec::SmallVec::new();
     work.push(Task::Enter(root, down));
-    let mut done: Vec<(LogicalPlan, R::Up)> = Vec::with_capacity(16);
+    let mut done: smallvec::SmallVec<[(LogicalPlan, R::Up); 8]> = smallvec::SmallVec::new();
 
     while let Some(task) = work.pop() {
         match task {

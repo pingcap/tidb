@@ -319,6 +319,11 @@ pub trait UsedStatsRecorder {
 /// PlanError))` is the by-value form of the same guarantee, and rules are
 /// required to return a STRUCTURALLY VALID plan on that arm — the tree as it
 /// stood when the failure was recorded, fully rebuilt, never a fragment.
+///
+/// Go's `logicalOptimize` itself returns `nil, err` on a rule error, and so
+/// do its callers here: a rule whose body consumes the tree may hand back
+/// [`LogicalPlan::rule_error_placeholder`] instead of copying the whole plan
+/// up front to have something to return.
 pub trait LogicalOptRule {
     /// Go `Optimize(ctx, lp) (base.LogicalPlan, bool, error)`. The `bool` is
     /// Go's `planChanged`.

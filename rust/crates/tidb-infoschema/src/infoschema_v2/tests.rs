@@ -1275,6 +1275,37 @@ fn v2_statements_share_the_planner_image_and_resolve_stored_tables_lazily() {
     }
 }
 
+/// Clones taken before the planner image is built share its cell: the
+/// image is built once for all of them (a statement plans against its own
+/// clone of the catalog). A clone that changes a table drops the shared cell
+/// and builds its own image; the others keep theirs.
+#[test]
+fn clones_build_the_planner_image_once_and_a_mutated_clone_rebuilds_it() {
+    let store = Arc::new(Store::default());
+    store
+        .tables
+        .lock()
+        .unwrap()
+        .insert((1, 10), table(10, "test"));
+    let mut db = database(1, "testDB");
+    db.table_name2id = Some(GoShared::new(BTreeMap::from([("test".to_owned(), 10)])));
+    let mut schema = crate::SessionExtendedInfoSchema::init_with_db_infos(
+        vec![GoShared::new(db)],
+        vec![],
+        vec![],
+        2,
+    );
+    schema.set_schema_ts(42);
+    schema.init_with_db_infos_v2(Arc::new(Data::new()), store, 1 << 20);
+    let statement = schema.clone();
+    let mut writer = schema.clone();
+    let built = statement.planner_schema_view();
+    assert!(schema.planner_schema_view().shares_image_with(&built), "a cold clone shares the image it built");
+    assert!(writer.get_mut_in("testDB", "test").is_some());
+    assert!(!writer.planner_schema_view().shares_image_with(&built), "a mutated clone rebuilds");
+    assert!(statement.planner_schema_view().shares_image_with(&built));
+}
+
 /// Go hands every reader the same `InfoSchema`: a reader's handle shares the
 /// image (its own table pins aside), and a mutation of one handle copies the
 /// image first, leaving the others as they were.

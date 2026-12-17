@@ -615,7 +615,7 @@ fn index_range(
     high_exclude: bool,
 ) -> Range {
     Range {
-        collators: vec![tidb_charset::Collation::Binary; low.len()],
+        collators: tidb_ranger::types::Collators::from_elem(tidb_charset::Collation::Binary, low.len()),
         low_val: low.iter().map(|v| Datum::Int(*v)).collect::<Vec<_>>().into(),
         high_val: high.iter().map(|v| Datum::Int(*v)).collect::<Vec<_>>().into(),
         low_exclude,

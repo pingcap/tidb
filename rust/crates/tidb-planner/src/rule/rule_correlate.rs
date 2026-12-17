@@ -354,8 +354,7 @@ impl LogicalOptRule for CorrelateSolver {
         ctx: &RuleContext<'_>,
         plan: LogicalPlan,
     ) -> Result<(LogicalPlan, bool), (LogicalPlan, PlanError)> {
-        let recovery = plan.clone();
-        Self::correlate(ctx, plan).map_err(|error| (recovery, error))
+        Self::correlate(ctx, plan).map_err(|error| (LogicalPlan::rule_error_placeholder(), error))
     }
 
     fn name(&self) -> &'static str {

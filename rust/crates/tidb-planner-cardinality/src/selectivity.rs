@@ -890,8 +890,8 @@ pub fn adjust_row_count_for_appended_handle_columns(
                 break;
             }
             col_ranges.push(Range {
-                low_val: vec![ran.low_val[dim].clone()].into(),
-                high_val: vec![ran.high_val[dim].clone()].into(),
+                low_val: tidb_ranger::types::RangeBound::one(ran.low_val[dim].clone()),
+                high_val: tidb_ranger::types::RangeBound::one(ran.high_val[dim].clone()),
                 collators: ran.collators.get(dim).cloned().into_iter().collect(),
                 // The exclusion flags of a multi-column range apply to its
                 // last dimension.
@@ -1369,7 +1369,7 @@ use tidb_charset::Collation;
 
     fn range(low: Vec<Datum>, high: Vec<Datum>) -> Range {
         Range {
-            collators: vec![Collation::Binary; low.len()],
+            collators: tidb_ranger::types::Collators::from_elem(Collation::Binary, low.len()),
             low_val: low.into(),
             high_val: high.into(),
             low_exclude: false,

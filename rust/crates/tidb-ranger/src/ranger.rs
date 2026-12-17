@@ -257,11 +257,11 @@ pub fn points_2_ranges(
     let mut iter = range_points.into_iter();
     while let (Some(low), Some(high)) = (iter.next(), iter.next()) {
         ranges.push(Range {
-            low_val: vec![low.value].into(),
+            low_val: crate::types::RangeBound::one(low.value),
             low_exclude: low.excl,
-            high_val: vec![high.value].into(),
+            high_val: crate::types::RangeBound::one(high.value),
             high_exclude: high.excl,
-            collators: vec![collator],
+            collators: smallvec::smallvec![collator],
         });
     }
     Ok((ranges, RangeFallback::None))
@@ -293,11 +293,11 @@ pub fn points_2_table_ranges(
     let mut iter = range_points.into_iter();
     while let (Some(low), Some(high)) = (iter.next(), iter.next()) {
         ranges.push(Range {
-            low_val: vec![low.value].into(),
+            low_val: crate::types::RangeBound::one(low.value),
             low_exclude: low.excl,
-            high_val: vec![high.value].into(),
+            high_val: crate::types::RangeBound::one(high.value),
             high_exclude: high.excl,
-            collators: vec![collator],
+            collators: smallvec::smallvec![collator],
         });
     }
     Ok((ranges, RangeFallback::None))
@@ -1039,7 +1039,7 @@ mod tests {
         let composite = Range {
             low_val: vec![Datum::Int(1), Datum::Int(2)].into(),
             high_val: vec![Datum::Int(1), Datum::Int(5)].into(),
-            collators: vec![binary, binary],
+            collators: smallvec::smallvec![binary, binary],
             low_exclude: false,
             high_exclude: true,
         };
@@ -1049,9 +1049,9 @@ mod tests {
         );
 
         let full = Range {
-            low_val: vec![Datum::Null].into(),
-            high_val: vec![Datum::MaxValue].into(),
-            collators: vec![binary],
+            low_val: crate::types::RangeBound::one(Datum::Null),
+            high_val: crate::types::RangeBound::one(Datum::MaxValue),
+            collators: smallvec::smallvec![binary],
             ..Range::default()
         };
         assert_eq!(ranges_to_string(&[full], &["a"]).unwrap(), "true");
@@ -1061,9 +1061,9 @@ mod tests {
     fn ranges_to_string_rejects_malformed_composite_ranges() {
         let binary = tidb_charset::Collation::Binary;
         let mismatched = Range {
-            low_val: vec![Datum::Int(1)].into(),
+            low_val: crate::types::RangeBound::one(Datum::Int(1)),
             high_val: vec![].into(),
-            collators: vec![binary],
+            collators: smallvec::smallvec![binary],
             ..Range::default()
         };
         assert_eq!(
@@ -1074,7 +1074,7 @@ mod tests {
         let unexpected = Range {
             low_val: vec![Datum::Int(1), Datum::Int(2)].into(),
             high_val: vec![Datum::Int(3), Datum::Int(4)].into(),
-            collators: vec![binary, binary],
+            collators: smallvec::smallvec![binary, binary],
             ..Range::default()
         };
         assert_eq!(
@@ -1128,8 +1128,8 @@ mod tests {
         ranges.iter().map(Range::to_display_string).collect::<Vec<_>>().join(" ")
     }
 
-    fn binary(n: usize) -> Vec<tidb_charset::Collation> {
-        vec![tidb_charset::Collation::Binary; n]
+    fn binary(n: usize) -> crate::types::Collators {
+        crate::types::Collators::from_elem(tidb_charset::Collation::Binary, n)
     }
 
     fn point(bound: Vec<Datum>) -> Range {
@@ -1145,8 +1145,8 @@ mod tests {
         for exclude in [false, true] {
             for lower in [false, true] {
                 let mut prefix = Range {
-                    low_val: vec![Datum::Int(0)].into(),
-                    high_val: vec![Datum::Int(2)].into(),
+                    low_val: crate::types::RangeBound::one(Datum::Int(0)),
+                    high_val: crate::types::RangeBound::one(Datum::Int(2)),
                     collators: binary(1),
                     low_exclude: false,
                     high_exclude: false,
@@ -1251,8 +1251,8 @@ mod tests {
                 let datum = if mysql_bit { Datum::Bit(literal) } else { Datum::BinaryLiteral(literal) };
                 let one = point(vec![datum]);
                 let wide = Range {
-                    low_val: vec![Datum::MinNotNull].into(),
-                    high_val: vec![Datum::UInt(512)].into(),
+                    low_val: crate::types::RangeBound::one(Datum::MinNotNull),
+                    high_val: crate::types::RangeBound::one(Datum::UInt(512)),
                     collators: binary(1),
                     low_exclude: false,
                     high_exclude: true,
@@ -1278,8 +1278,8 @@ mod tests {
             let mut right = Ranges::new();
             for i in 0..32_i64 {
                 left.push(Range {
-                    low_val: vec![Datum::Int(i * 3)].into(),
-                    high_val: vec![Datum::Int(i * 3 + 1)].into(),
+                    low_val: crate::types::RangeBound::one(Datum::Int(i * 3)),
+                    high_val: crate::types::RangeBound::one(Datum::Int(i * 3 + 1)),
                     collators: binary(1),
                     low_exclude: open,
                     high_exclude: false,
@@ -1306,8 +1306,8 @@ mod tests {
         }
 
         let make_range = |low: i64, high: i64| Range {
-            low_val: vec![Datum::Int(low)].into(),
-            high_val: vec![Datum::Int(high)].into(),
+            low_val: crate::types::RangeBound::one(Datum::Int(low)),
+            high_val: crate::types::RangeBound::one(Datum::Int(high)),
             collators: binary(1),
             low_exclude: false,
             high_exclude: false,
@@ -1338,9 +1338,9 @@ mod tests {
     #[test]
     fn union_ranges_merges_by_encoded_order() {
         let int_range = |low: i64, high: i64, high_exclude: bool| Range {
-            low_val: vec![Datum::Int(low)].into(),
-            high_val: vec![Datum::Int(high)].into(),
-            collators: vec![tidb_charset::Collation::Binary],
+            low_val: crate::types::RangeBound::one(Datum::Int(low)),
+            high_val: crate::types::RangeBound::one(Datum::Int(high)),
+            collators: smallvec::smallvec![tidb_charset::Collation::Binary],
             low_exclude: false,
             high_exclude,
         };
@@ -1369,9 +1369,9 @@ mod tests {
             for merge_consecutive in [false, true] {
                 let result = union_ranges(
                     vec![Range {
-                        low_val: vec![low.clone()].into(),
-                        high_val: vec![high.clone()].into(),
-                        collators: vec![tidb_charset::Collation::Binary],
+                        low_val: crate::types::RangeBound::one(low.clone()),
+                        high_val: crate::types::RangeBound::one(high.clone()),
+                        collators: smallvec::smallvec![tidb_charset::Collation::Binary],
                         low_exclude: false,
                         high_exclude: false,
                     }],

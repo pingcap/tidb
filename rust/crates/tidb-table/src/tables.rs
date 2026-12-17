@@ -534,6 +534,11 @@ pub struct TableCommon {
     /// [`Self::public_columns`] of the columns that are not hidden, rebuilt
     /// by [`Self::reset_columns_cache`].
     visible_offsets: std::borrow::Cow<'static, [usize]>,
+    /// The visible columns as `(name, type)`, shared by every statement that
+    /// resolves names against this table (a point read's scope): built from
+    /// [`Self::visible_columns`] on first use, dropped by
+    /// [`Self::reset_columns_cache`].
+    visible_column_list: OnceLock<Arc<[(String, tidb_datatype::FieldType)]>>,
     /// Go `writableColumns`, the `WritableCols()` cache: the offsets in
     /// [`Self::columns`] of the columns DML writes (every state but
     /// delete-only and delete-reorganization), rebuilt by
@@ -1008,6 +1013,7 @@ impl TableCommon {
     /// Go `ResetColumnsCache`: the column lists derived from
     /// [`Self::columns`].
     pub fn reset_columns_cache(&mut self) {
+        self.visible_column_list = OnceLock::new();
         self.hidden_offsets.clear();
         let visible_offsets = reset_offsets(&mut self.visible_offsets, self.columns.len());
         let writable_offsets = reset_offsets(&mut self.writable_offsets, self.columns.len());
@@ -1202,6 +1208,7 @@ impl TableCommon {
             std::borrow::Cow::Borrowed,
         );
         table.visible_offsets = offsets.clone();
+        table.visible_column_list = OnceLock::new();
         table.writable_offsets = offsets;
         table.pk_handle_offset = pk_handle_offset;
         table
@@ -1251,6 +1258,7 @@ impl TableCommon {
             columns,
             hidden_offsets: Vec::new(),
             visible_offsets: std::borrow::Cow::Borrowed(&[]),
+            visible_column_list: OnceLock::new(),
             writable_offsets: std::borrow::Cow::Borrowed(&[]),
             mv_key_part_sources: std::collections::BTreeMap::new(),
             keys_read: None,
@@ -2848,6 +2856,19 @@ impl TableCommon {
     #[must_use]
     pub fn visible_columns(&self) -> Vec<(usize, &crate::column::Column)> {
         self.visible_offsets.iter().map(|offset| (*offset, &self.public_columns[*offset])).collect()
+    }
+
+    /// [`Self::visible_columns`] as shared `(name, type)` pairs.
+    pub fn visible_column_list(&self) -> Arc<[(String, tidb_datatype::FieldType)]> {
+        Arc::clone(self.visible_column_list.get_or_init(|| {
+            self.visible_offsets
+                .iter()
+                .map(|offset| {
+                    let column = self.public_columns[*offset].read();
+                    (column.name.original().to_owned(), column.field_type.clone())
+                })
+                .collect()
+        }))
     }
 
     /// The offsets of [`Self::visible_columns`].

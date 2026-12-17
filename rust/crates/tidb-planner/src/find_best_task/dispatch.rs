@@ -35,7 +35,7 @@
 //! * `checkOpSelfSatisfyPropTaskTypeRequirement` and the MPP property
 //!   fields the enforcer branch resets: no TiFlash tier.
 //! * The task map is keyed by the property's ESSENTIAL fields
-//!   ([`prop_key`]) per plan id, standing in for Go's `prop.HashCode()`
+//!   ([`task_key`]) per plan id, standing in for Go's `prop.HashCode()`
 //!   over fields this port does not carry.
 //!
 //! # Operator routing
@@ -255,7 +255,10 @@ pub struct DispatchContext<'a> {
     /// Go `BaseLogicalPlan.taskMap`, keyed by the logical plan object and
     /// property. Numeric plan IDs are explain identities and are deliberately
     /// shared by static-partition DataSource copies.
-    task_map: HashMap<(usize, Vec<u8>), Task>,
+    /// The key is the plan's address followed by the property's hash code.
+    task_map: HashMap<Box<[u8]>, Task>,
+    /// The reused buffer a task-map key is encoded into for the lookup.
+    task_key: Vec<u8>,
     /// Go AccessPath.ForcePartialOrder survives the partial candidate search.
     /// DataSource object identity keeps separate table occurrences independent.
     pub(super) forced_partial_order_paths: HashSet<(usize, i64)>,
@@ -349,6 +352,7 @@ impl<'a> DispatchContext<'a> {
             prefer_index_merge_by_fix_control: false,
             explore_enforced_plan: true,
             task_map: HashMap::new(),
+            task_key: Vec::with_capacity(64),
             forced_partial_order_paths: HashSet::new(),
             hint_reset_aggregations: std::cell::RefCell::new(HashSet::new()),
             column_ids: None,
@@ -852,8 +856,11 @@ impl<'a> DispatchContext<'a> {
 }
 
 /// Go memoizes the complete physical-property hash, not a formatted subset.
-fn prop_key(prop: &PhysicalProperty) -> Vec<u8> {
-    prop.hash_code()
+/// The task-map key of `plan` under `prop`, written over `key`.
+fn task_key(key: &mut Vec<u8>, plan: &LogicalPlan, prop: &PhysicalProperty) {
+    key.clear();
+    key.extend_from_slice(&std::ptr::from_ref(plan).addr().to_ne_bytes());
+    prop.write_hash_code(key);
 }
 
 fn exhaust_physical_plans(
@@ -1755,17 +1762,19 @@ pub fn find_best_task(
     // Operators with their own findBestTask override are routed first, as
     // Go's function-pointer wiring does. They are born in root tasks and
     // are never memoized poorly: the general tail below still stores them.
-    let key = (std::ptr::from_ref(plan).addr(), prop_key(prop));
     let memoized = !has_own_unmemoized_find_best_task(plan);
     if memoized {
-        if let Some(cached) = ctx.task_map.get(&key) {
+        task_key(&mut ctx.task_key, plan, prop);
+        if let Some(cached) = ctx.task_map.get(ctx.task_key.as_slice()) {
             return Ok(cached.copy());
         }
     }
     let best = find_best_task_uncached(plan, prop, ctx, None)?;
     let best = finish_best_task(best, prop, ctx);
     if memoized {
-        ctx.task_map.insert(key, best.copy());
+        // The search above reused the buffer for its children's keys.
+        task_key(&mut ctx.task_key, plan, prop);
+        ctx.task_map.insert(Box::from(ctx.task_key.as_slice()), best.copy());
     }
     Ok(best)
 }
@@ -3979,8 +3988,9 @@ fn find_best_task_4_logical_data_source_paths(
     // (`matchProperty:1082`), the basic prefix arm for an index
     // (`matchProperty:1095`) — and the admitted scan carries
     // `KeepOrder`/`Desc` (`convertToTableScan:2834`).
-    let mut possible_paths = ds.possible_paths_or_all();
-    if ds.is_for_update_read && ctx.txn_is_explicit && ctx.isolation_read.tikv {
+    let for_update_filter = ds.is_for_update_read && ctx.txn_is_explicit && ctx.isolation_read.tikv;
+    let mut possible_paths = if for_update_filter { ds.possible_paths_or_all() } else { Vec::new() };
+    if for_update_filter {
         let has_point_get_path = possible_paths.iter().any(|path| is_point_get_path(path));
         crate::access_path::filter_path_by_isolation_read(
             &mut possible_paths,
@@ -3995,25 +4005,33 @@ fn find_best_task_4_logical_data_source_paths(
             possible_paths.retain(|path| !path.is_tiflash_path());
         }
     }
-    let mut ordinary_paths = possible_paths
-        .into_iter()
-        .filter(|path| path.partial_index_paths.is_empty() && path.partial_alternative_index_paths.is_empty())
-        // Go `skylinePruning`: a skip-scan request keeps the matching paths.
-        .filter(|path| skip_scan_ndv.is_none() || super::skip_scan::matches_skip_scan_path(ds, path, prop))
-        .collect::<Vec<_>>();
+    let ordinary = |path: &&tidb_planner_util::path::AccessPath| {
+        path.partial_index_paths.is_empty() && path.partial_alternative_index_paths.is_empty()
+            // Go `skylinePruning`: a skip-scan request keeps the matching paths.
+            && (skip_scan_ndv.is_none() || super::skip_scan::matches_skip_scan_path(ds, path, prop))
+    };
+    let mut ordinary_paths: Vec<_> = if for_update_filter {
+        possible_paths.into_iter().filter(ordinary).collect()
+    } else {
+        ds.possible_paths_or_all_iter().filter(ordinary).collect()
+    };
     let preparation = super::candidate_preparation::prepare_access_paths(
         ds, &ordinary_paths, prop, ctx, table_pseudo,
     );
     let merge_candidates = preparation.merges;
     let merge_positions = preparation.merge_positions;
     let preparation = preparation.ordinary;
-    let derived = ds.possible_paths();
-    if let (Some(prepared_paths), Some(derived)) = (&preparation, &derived) {
+    if let Some(prepared_paths) = &preparation {
         // Go `getPruningInfo` says nothing for a TableDual's empty range.
-        if !prepared_paths.empty_range {
+        // Only a statement with a note sink reads it (Go appends it to the
+        // statement's notes).
+        if let Some(derived) = ds
+            .possible_paths()
+            .filter(|_| !prepared_paths.empty_range && ctx.mpp_warning_sink.is_some())
+        {
             *pruning_info = pruning_info_message(
                 ds,
-                derived,
+                &derived,
                 &prepared_paths.paths,
                 &merge_candidates,
                 &merge_positions,
@@ -4966,8 +4984,10 @@ fn find_best_task_4_logical_data_source_paths(
                         .filter(|path| path.count_after_index.is_some())
                 }).flatten();
                 let filled_owner = filled_path;
-                let resolved_index_prefix = filled_owner.map_or_else(
-                    || ds.index_range_columns(source_index), |path| path.idx_cols.clone(),
+                // Borrowed from the filled path (Go shares `path.IdxCols`).
+                let resolved_index_prefix: std::borrow::Cow<'_, [(tidb_expr::column::Column, i64)]> = filled_owner.map_or_else(
+                    || std::borrow::Cow::Owned(ds.index_range_columns(source_index)),
+                    |path| std::borrow::Cow::Borrowed(path.idx_cols.as_slice()),
                 );
                 let declared_index_prefix_complete =
                     resolved_index_prefix.len() >= source_index.read().columns.len();
@@ -4976,13 +4996,11 @@ fn find_best_task_4_logical_data_source_paths(
                 // entry holds `'abc'` where the row holds `'abcdef'`, and a
                 // point get has no residual predicate to notice, so a prefix
                 // index must stay an IndexReader/IndexLookUp candidate.
-                let declared_index_has_prefix = tidb_ranger::ranger::has_prefix(
-                    &source_index
-                        .read().columns
-                        .iter_deref()
-                        .map(|column| column.read().length)
-                        .collect::<Vec<_>>(),
-                );
+                let declared_index_has_prefix = source_index
+                    .read()
+                    .columns
+                    .iter_deref()
+                    .any(|column| column.read().length != tidb_ranger::checker::UNSPECIFIED_LENGTH);
                 let index_cols = resolved_index_prefix
                     .iter()
                     .map(|(column, _)| column.clone())
@@ -5193,7 +5211,7 @@ fn find_best_task_4_logical_data_source_paths(
                         full_idx_cols.extend(resolved_index_prefix.iter().skip(source_index.read().columns.len()).cloned().map(Some));
                         unfilled_path = tidb_planner_util::path::AccessPath {
                             index: Some(source_index.clone()),
-                            idx_cols: resolved_index_prefix.clone(),
+                            idx_cols: resolved_index_prefix.to_vec(),
                             full_idx_cols: Some(full_idx_cols),
                             ..Default::default()
                         };
@@ -6147,20 +6165,25 @@ fn pruning_info_message(
     if ordinary.len() + merges.len() == derived.len() {
         return None;
     }
+    use std::fmt::Write as _;
     let table = note_table_name(ds);
-    let path_name = |path: &AccessPath| match path.index_info() {
-        Some(index) => index.read().name.original().to_owned(),
-        None if path.is_tiflash_path() => format!("{table}(tiflash)"),
-        None => table.to_owned(),
+    let write_path = |out: &mut String, path: &AccessPath| match path.index_info() {
+        Some(index) => out.push_str(index.read().name.original()),
+        None if path.is_tiflash_path() => {
+            let _ = write!(out, "{table}(tiflash)");
+        }
+        None => out.push_str(&table),
     };
-    let index_name = |index: &tidb_model::GoShared<tidb_model::IndexInfo>| {
-        index.read().name.original().to_owned()
-    };
-    let mut names = Vec::new();
+    let mut message = String::with_capacity(128);
+    message.push('[');
+    let mut first = true;
     for (position, path) in derived.iter().enumerate() {
         if path.partial_index_paths.is_empty() && path.partial_alternative_index_paths.is_empty() {
             if ordinary.iter().any(|kept| std::ptr::eq(*kept, *path)) {
-                names.push(path_name(path));
+                if !std::mem::take(&mut first) {
+                    message.push(',');
+                }
+                write_path(&mut message, path);
             }
         } else {
             let Some(merge) = merge_positions
@@ -6170,52 +6193,64 @@ fn pruning_info_message(
             else {
                 continue;
             };
-            let partials: Vec<String> = match merge {
-                PreparedMerge::Union(path) => path
-                    .partials()
-                    .iter()
-                    .map(|partial| match partial[0].index_info() {
-                        Some(index) => index_name(index),
-                        None => table.to_owned(),
-                    })
-                    .collect(),
-                PreparedMerge::IndexMerge(path) => path
-                    .partial_index_paths
-                    .iter()
-                    .map(|partial| index_name(partial.index_info().expect("an index merge partial reads an index")))
-                    .collect(),
-            };
-            names.push(format!("IndexMerge{{{}}}", partials.join(",")));
-        }
-    }
-    // Go prints the DataSource's own column, which carries the original name.
-    let items: Vec<String> = prop
-        .sort_items
-        .iter()
-        .map(|item| {
-            let mut item = item.clone();
-            if item.col.orig_name.is_empty() {
-                if let Some(column) = ds
-                    .base
-                    .base
-                    .schema()
-                    .into_iter()
-                    .flat_map(|schema| &schema.columns)
-                    .chain(ds.table_columns.iter())
-                    .find(|column| column.unique_id == item.col.unique_id)
-                {
-                    item.col.orig_name.clone_from(&column.orig_name);
+            if !std::mem::take(&mut first) {
+                message.push(',');
+            }
+            message.push_str("IndexMerge{");
+            match merge {
+                PreparedMerge::Union(path) => {
+                    for (index, partial) in path.partials().iter().enumerate() {
+                        if index > 0 {
+                            message.push(',');
+                        }
+                        match partial[0].index_info() {
+                            Some(info) => message.push_str(info.read().name.original()),
+                            None => message.push_str(&table),
+                        }
+                    }
+                }
+                PreparedMerge::IndexMerge(path) => {
+                    for (index, partial) in path.partial_index_paths.iter().enumerate() {
+                        if index > 0 {
+                            message.push(',');
+                        }
+                        let info = partial.index_info().expect("an index merge partial reads an index");
+                        message.push_str(info.read().name.original());
+                    }
                 }
             }
-            item.to_string()
-        })
-        .collect();
-    Some(format!(
-        "[{}] remain after pruning paths for {table} given Prop{{SortItems: [{}], TaskTp: {}}}",
-        names.join(","),
-        items.join(" "),
-        prop.task_tp.as_str(),
-    ))
+            message.push('}');
+        }
+    }
+    let _ = write!(message, "] remain after pruning paths for {table} given Prop{{SortItems: [");
+    // Go prints the DataSource's own column, which carries the original name.
+    for (index, item) in prop.sort_items.iter().enumerate() {
+        if index > 0 {
+            message.push(' ');
+        }
+        let named;
+        let item = if item.col.orig_name.is_empty() {
+            let mut patched = item.clone();
+            if let Some(column) = ds
+                .base
+                .base
+                .schema()
+                .into_iter()
+                .flat_map(|schema| &schema.columns)
+                .chain(ds.table_columns.iter())
+                .find(|column| column.unique_id == item.col.unique_id)
+            {
+                patched.col.orig_name.clone_from(&column.orig_name);
+            }
+            named = patched;
+            &named
+        } else {
+            item
+        };
+        let _ = write!(message, "{item}");
+    }
+    let _ = write!(message, "], TaskTp: {}}}", prop.task_tp.as_str());
+    Some(message)
 }
 
 #[derive(Default)]

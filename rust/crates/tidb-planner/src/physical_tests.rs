@@ -124,9 +124,9 @@ fn parameter_in_condition(column: Column, orders: &[i64]) -> Expression {
 
 fn point_range(value: i64) -> tidb_ranger::types::Range {
     tidb_ranger::types::Range {
-        low_val: vec![Datum::Int(value)].into(),
-        high_val: vec![Datum::Int(value)].into(),
-        collators: vec![tidb_charset::Collation::DEFAULT],
+        low_val: tidb_ranger::types::RangeBound::one(Datum::Int(value)),
+        high_val: tidb_ranger::types::RangeBound::one(Datum::Int(value)),
+        collators: tidb_ranger::types::Collators::from_iter([tidb_charset::Collation::DEFAULT]),
         low_exclude: false,
         high_exclude: false,
     }
@@ -495,7 +495,7 @@ fn cached_point_plan_rebuilds_composite_equalities_as_one_closed_point() {
     let template_range = tidb_ranger::types::Range {
         low_val: vec![Datum::Int(0), Datum::Int(0)].into(),
         high_val: vec![Datum::Int(0), Datum::Int(0)].into(),
-        collators: vec![tidb_charset::Collation::DEFAULT; 2],
+        collators: tidb_ranger::types::Collators::from_elem(tidb_charset::Collation::DEFAULT, 2),
         low_exclude: false,
         high_exclude: false,
     };
@@ -598,9 +598,9 @@ fn cached_point_plan_rebuilds_a_collated_string_key_as_its_sort_key() {
     eq.collation
         .set_charset_and_collation("utf8mb4", "utf8mb4_general_ci");
     let template_range = tidb_ranger::types::Range {
-        low_val: vec![Datum::Bytes(Vec::new())].into(),
-        high_val: vec![Datum::Bytes(Vec::new())].into(),
-        collators: vec![tidb_charset::Collation::Binary],
+        low_val: tidb_ranger::types::RangeBound::one(Datum::Bytes(Vec::new())),
+        high_val: tidb_ranger::types::RangeBound::one(Datum::Bytes(Vec::new())),
+        collators: tidb_ranger::types::Collators::from_iter([tidb_charset::Collation::Binary]),
         low_exclude: false,
         high_exclude: false,
     };
@@ -642,8 +642,8 @@ fn cached_point_plan_rebuilds_a_collated_string_key_as_its_sort_key() {
     );
     assert_eq!(point.ranges[0].high_val, vec![Datum::Bytes(sort_key)]);
     assert_eq!(
-        point.ranges[0].collators,
-        vec![tidb_charset::Collation::Binary],
+        point.ranges[0].collators.as_slice(),
+        [tidb_charset::Collation::Binary],
         "a sort-key point compares under the binary-collated key type"
     );
 }
@@ -679,7 +679,7 @@ fn cached_batch_point_plan_rebuilds_dnf_equalities_as_unioned_points() {
     let template_range = tidb_ranger::types::Range {
         low_val: vec![Datum::Int(0), Datum::Int(0)].into(),
         high_val: vec![Datum::Int(0), Datum::Int(0)].into(),
-        collators: vec![tidb_charset::Collation::DEFAULT; 2],
+        collators: tidb_ranger::types::Collators::from_elem(tidb_charset::Collation::DEFAULT, 2),
         low_exclude: false,
         high_exclude: false,
     };
@@ -2475,7 +2475,7 @@ fn apply_window_arguments_and_frame_bounds_rebind_to_worker_owned_cells() {
     let source = PhysicalPlan::Window(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalWindow {
         window_func_descs: vec![tidb_expression_aggregation::WindowFuncDesc {
             base: tidb_expression_aggregation::BaseFuncDesc {
-                name: "sum".to_owned(),
+                name: "sum".into(),
                 args: vec![expression.clone()],
                 ret_type: column.ret_type.clone().unwrap().into_inner(),
             },

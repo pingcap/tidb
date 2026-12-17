@@ -4720,7 +4720,7 @@ fn adjust_final_count_for_mpp(agg_funcs: &mut [tidb_expression_aggregation::AggF
             && function.name() == tidb_expression_aggregation::names::COUNT
         {
             let return_type = function.base.ret_type.clone();
-            function.base.name = tidb_expression_aggregation::names::SUM.to_owned();
+            function.base.name = tidb_expression_aggregation::names::SUM.into();
             function.has_distinct = false;
             function.order_by_items.clear();
             function.base.type_infer_4_final_count(&return_type);

@@ -725,7 +725,7 @@ mod tests {
     fn sum(arg: Expression) -> AggFuncDesc {
         AggFuncDesc {
             base: tidb_expression_aggregation::BaseFuncDesc {
-                name: "sum".to_owned(),
+                name: "sum".into(),
                 args: vec![arg],
                 ret_type: FieldType::new(FieldTypeCode::LongLong),
             },

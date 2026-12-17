@@ -131,7 +131,7 @@ fn closed_point_ranges(keys: &[Vec<Datum>]) -> tidb_ranger::types::Ranges {
         .map(|values| tidb_ranger::types::Range {
             low_val: values.clone().into(),
             high_val: values.clone().into(),
-            collators: vec![tidb_charset::Collation::Binary; values.len()],
+            collators: tidb_ranger::types::Collators::from_elem(tidb_charset::Collation::Binary, values.len()),
             low_exclude: false,
             high_exclude: false,
         })
@@ -494,7 +494,7 @@ fn build_fast_point_physical_plan(
     if !table_ref.partitions.is_empty() && table.partition().is_none() {
         return Ok(None);
     }
-    let columns = entry.column_list();
+    let columns = entry.shared_column_list();
     let visible = table_ref.alias.as_deref().unwrap_or(name);
     // Go master `tryPointGetPlan` declines a table `CheckMViewReadable`
     // refuses, and an UPDATE / DELETE target `CheckMViewUpdatable` refuses;
@@ -901,9 +901,16 @@ pub fn point_get_column_path(path: &[tidb_ast::Name]) -> &[tidb_ast::Name] {
 
 pub fn fast_point_output(select: &tidb_ast::SelectStmt, scope: &FromScope) -> Option<FastPointOutput> {
     let resolver = ScopeResolver { scope };
-    let mut offsets = Vec::new();
-    let mut columns = Vec::new();
-    for (field_index, field) in select.fields.fields().iter().enumerate() {
+    let fields = select.fields.fields();
+    let width = fields.len()
+        + fields
+            .iter()
+            .filter(|field| matches!(field, SelectField::Wildcard(_)))
+            .count()
+            * scope.width();
+    let mut offsets = Vec::with_capacity(width);
+    let mut columns = Vec::with_capacity(width);
+    for (field_index, field) in fields.iter().enumerate() {
         match field {
             SelectField::Expr {
                 expr: expr @ tidb_ast::Expr::Column(path),
@@ -939,7 +946,7 @@ pub fn fast_point_output(select: &tidb_ast::SelectStmt, scope: &FromScope) -> Op
                 if qualifier.last().is_none() {
                     for (offset, name, field_type) in scope.star_columns() {
                         offsets.push(offset);
-                        columns.push((name, field_type));
+                        columns.push((name.clone(), field_type.clone()));
                     }
                     continue;
                 }

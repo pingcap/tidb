@@ -548,6 +548,19 @@ impl DataSource {
         )
     }
 
+    /// [`Self::possible_paths_or_all`] without collecting it.
+    pub fn possible_paths_or_all_iter(&self) -> impl Iterator<Item = &tidb_planner_util::path::AccessPath> {
+        let derived = self.possible_access_paths.as_deref();
+        derived
+            .into_iter()
+            .flatten()
+            .map(|path| match path {
+                PossibleAccessPath::Shared(position) => &self.all_possible_access_paths[*position],
+                PossibleAccessPath::IndexMerge(path) => path,
+            })
+            .chain(derived.is_none().then(|| self.all_possible_access_paths.iter()).into_iter().flatten())
+    }
+
     /// Go `PossibleAccessPaths` at any stage: the derived list once
     /// statistics derivation has set it, otherwise `AllPossibleAccessPaths`,
     /// which Go's list equals until `derivePathStatsAndTryHeuristics` prunes

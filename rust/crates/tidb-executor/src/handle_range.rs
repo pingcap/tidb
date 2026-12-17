@@ -147,8 +147,8 @@ fn materialize_open_bounds(range: &Range, unsigned: bool) -> Range {
         }
     };
     Range {
-        low_val: vec![datum(low)].into(),
-        high_val: vec![datum(high)].into(),
+        low_val: tidb_ranger::types::RangeBound::one(datum(low)),
+        high_val: tidb_ranger::types::RangeBound::one(datum(high)),
         collators: range.collators.clone(),
         low_exclude: low_exclusive,
         high_exclude: high_exclusive,

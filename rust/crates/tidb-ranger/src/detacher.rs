@@ -1093,17 +1093,19 @@ impl RangeDetacher<'_> {
         // tail ranges to. Copying after the merge appended `col3 != v` to a
         // fused `col2 in (72, 73)` as `[72 -inf, 73 v), (72 v, 73 +inf]`,
         // two overlapping ranges that read a row twice.
+        // Only the DNF branch reads the copy; it is made there unless the
+        // merge below changes `ranges` first.
         let point_ranges = if super::ranger::has_prefix(self.lengths) {
             if self.merge_consecutive {
                 let point_ranges = super::ranger::union_ranges(ranges.clone(), false)?;
                 ranges = super::ranger::union_ranges(ranges, true)?;
-                point_ranges
+                Some(point_ranges)
             } else {
                 ranges = super::ranger::union_ranges(ranges, false)?;
-                ranges.clone()
+                None
             }
         } else {
-            ranges.clone()
+            None
         };
         res.column_values = extraction.column_values;
         if eq_or_in_count == self.cols.len() || new_conditions.is_empty() {
@@ -1115,6 +1117,7 @@ impl RangeDetacher<'_> {
             return Ok(res);
         }
         if consider_dnf {
+            let point_ranges = point_ranges.unwrap_or_else(|| ranges.clone());
             return self.detach_cnf_consider_dnf(
                 conditions,
                 res,
@@ -2183,9 +2186,9 @@ mod tests {
             get_cnf_item_range_result(
                 DetachRangeResult {
                     ranges: vec![Range {
-                        low_val: vec![Datum::Bytes(low.to_vec())].into(),
-                        high_val: vec![Datum::Bytes(high.to_vec())].into(),
-                        collators: vec![Collation::Binary],
+                        low_val: crate::types::RangeBound::one(Datum::Bytes(low.to_vec())),
+                        high_val: crate::types::RangeBound::one(Datum::Bytes(high.to_vec())),
+                        collators: crate::types::Collators::from_iter([Collation::Binary]),
                         ..Range::default()
                     }],
                     ..DetachRangeResult::default()

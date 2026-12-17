@@ -720,7 +720,7 @@ mod tests {
     fn aggregate(name: &str, args: Vec<Expression>) -> AggFuncDesc {
         AggFuncDesc {
             base: BaseFuncDesc {
-                name: name.to_owned(),
+                name: name.into(),
                 args,
                 ret_type: FieldType::new(FieldTypeCode::LongLong),
             },

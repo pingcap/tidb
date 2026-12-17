@@ -151,14 +151,14 @@ pub fn convert_range_from_expected_cnt(
     let converted_range = if descending {
         Range {
             low_val: source.high_val.clone(),
-            high_val: vec![Datum::MaxValue].into(),
+            high_val: tidb_ranger::types::RangeBound::one(Datum::MaxValue),
             collators: source.collators.clone(),
             low_exclude: !source.high_exclude,
             high_exclude: false,
         }
     } else {
         Range {
-            low_val: vec![Datum::Null].into(),
+            low_val: tidb_ranger::types::RangeBound::one(Datum::Null),
             high_val: source.low_val.clone(),
             collators: source.collators.clone(),
             low_exclude: false,
@@ -355,9 +355,9 @@ use tidb_charset::Collation;
     ) -> CountedRange {
         CountedRange::new(
             Range {
-                low_val: vec![Datum::Int(low)].into(),
-                high_val: vec![Datum::Int(high)].into(),
-                collators: vec![Collation::Binary],
+                low_val: tidb_ranger::types::RangeBound::one(Datum::Int(low)),
+                high_val: tidb_ranger::types::RangeBound::one(Datum::Int(high)),
+                collators: tidb_ranger::types::Collators::from_iter([Collation::Binary]),
                 low_exclude,
                 high_exclude,
             },
@@ -382,7 +382,7 @@ use tidb_charset::Collation;
         assert_eq!(range.high_val, [Datum::Int(30)]);
         assert!(!range.low_exclude);
         assert!(!range.high_exclude);
-        assert_eq!(range.collators, [Collation::Binary]);
+        assert_eq!(range.collators.as_slice(), [Collation::Binary]);
     }
 
     #[test]
@@ -402,7 +402,7 @@ use tidb_charset::Collation;
         assert_eq!(range.high_val, [Datum::MaxValue]);
         assert!(range.low_exclude);
         assert!(!range.high_exclude);
-        assert_eq!(range.collators, [Collation::Binary]);
+        assert_eq!(range.collators.as_slice(), [Collation::Binary]);
     }
 
     #[test]

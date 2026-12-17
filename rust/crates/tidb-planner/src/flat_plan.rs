@@ -1858,7 +1858,7 @@ fn physical_explain_operator(
     plan: &PhysicalPlan,
     catalog: &SessionExtendedInfoSchema,
     task: ExplainTask,
-    label: &str,
+    label: &'static str,
     runtime: bool,
     ignore_explain_id_suffix: bool,
     // Go `GetEstimatedProbeCntFromProbeParents`: the product of the outer
@@ -1910,12 +1910,12 @@ fn physical_explain_operator(
                 // ExchangeSender, `adjustReadReqType`), `batchCop[tiflash]`
                 // for a TiFlash batch request, `cop[...]` otherwise.
                 let task = ExplainTask::Cop {
-                    request: reader.read_req_type.name().to_owned(),
+                    request: reader.read_req_type.name(),
                     store: match reader.store_type {
-                        tidb_kv::store_type::StoreType::TiFlash => "tiflash".to_owned(),
-                        tidb_kv::store_type::StoreType::TiDb => "tidb".to_owned(),
+                        tidb_kv::store_type::StoreType::TiFlash => "tiflash",
+                        tidb_kv::store_type::StoreType::TiDb => "tidb",
                         tidb_kv::store_type::StoreType::TiKv
-                        | tidb_kv::store_type::StoreType::Unspecified => "tikv".to_owned(),
+                        | tidb_kv::store_type::StoreType::Unspecified => "tikv",
                     },
                 };
                 vec![physical_explain_operator(
@@ -1945,8 +1945,8 @@ fn physical_explain_operator(
                     child,
                     catalog,
                     ExplainTask::Cop {
-                        request: "cop".to_owned(),
-                        store: "tikv".to_owned(),
+                        request: "cop",
+                        store: "tikv",
                     },
                     "",
                     runtime,
@@ -1970,8 +1970,8 @@ fn physical_explain_operator(
                 child,
                 catalog,
                 ExplainTask::Cop {
-                    request: "cop".to_owned(),
-                    store: "tikv".to_owned(),
+                    request: "cop",
+                    store: "tikv",
                 },
                 label,
                 runtime,
@@ -1994,8 +1994,8 @@ fn physical_explain_operator(
                     child,
                     catalog,
                     ExplainTask::Cop {
-                        request: "cop".to_owned(),
-                        store: "tikv".to_owned(),
+                        request: "cop",
+                        store: "tikv",
                     },
                     label,
                     runtime,
@@ -2084,7 +2084,7 @@ fn physical_explain_operator(
                 children.push(ExplainOperator {
                     operator: trigger.operator.to_owned(),
                     id: trigger.id,
-                    label: String::new(),
+                    label: "",
                     estimated_rows: Some(0.0),
                     estimated_cost: None,
                     cost_formula: None,
@@ -2151,8 +2151,8 @@ fn physical_explain_operator(
     let labels = build_child_index(plan);
     let mut build_side_swapped = false;
     if let Some(build) = labels.filter(|_| children.len() == 2) {
-        children[build].label = "(Build)".to_owned();
-        children[1 - build].label = "(Probe)".to_owned();
+        children[build].label = "(Build)";
+        children[1 - build].label = "(Probe)";
         if build == 1 {
             children.swap(0, 1);
             build_side_swapped = true;
@@ -2189,7 +2189,7 @@ fn physical_explain_operator(
     }
     operator.estimated_cost = estimated_cost;
     operator.cost_formula = cost_formula;
-    operator.label = label.to_owned();
+    operator.label = label;
     operator.build_side_swapped = build_side_swapped;
     if let Some(rows) = plan
         .stats_info()
@@ -2552,7 +2552,7 @@ fn binary_operator(
     full: ExplainOperator,
     brief: ExplainOperator,
 ) -> PbExplainOperator {
-    let labels = match full.label.as_str() {
+    let labels = match full.label {
         "(Build)" => vec![OperatorLabel::BuildSide as i32],
         "(Probe)" => vec![OperatorLabel::ProbeSide as i32],
         "(Seed Part)" => vec![OperatorLabel::SeedPart as i32],
@@ -2909,7 +2909,7 @@ pub fn encode_observed_operator(operator: &ExplainOperator, depth: isize, output
         ExplainTask::Root => tidb_plancodec::encode_task_type(true, 0),
         ExplainTask::Cop { store, .. } => tidb_plancodec::encode_task_type(
             false,
-            match store.as_str() {
+            match *store {
                 "tiflash" => 1,
                 "tidb" => 2,
                 _ => 0,
@@ -3998,7 +3998,7 @@ mod expression_list_tests {
 
         let column = |name: &str| {
             let mut column = Column::default();
-            column.orig_name = name.to_owned().into();
+            column.orig_name = name.into();
             column
         };
         let value = Expression::Constant(Constant::new(

@@ -335,7 +335,7 @@ pub fn adjust_three_stage_single_distinct(
         if index == distinct_pos {
             // Go's middle distinct result is merged by SUM at the final
             // single-partition stage.
-            function.base.name = names::SUM.to_owned();
+            function.base.name = names::SUM.into();
             function.has_distinct = false;
             function.base.args = vec![Expression::Column(middle_schema.columns[index].clone())];
         } else {
@@ -564,7 +564,7 @@ pub fn adjust_three_stage_multi_distinct_with_group_ndv_skew_ratio(
 
     for (index, function) in final_hash.agg_funcs.iter_mut().enumerate() {
         if function.has_distinct {
-            function.base.name = names::SUM.to_owned();
+            function.base.name = names::SUM.into();
             function.has_distinct = false;
             function.base.args = vec![Expression::Column(middle_schema.columns[index].clone())];
         } else {
@@ -781,14 +781,14 @@ pub fn convert_avg_for_mpp(
         }
 
         let mut count = function.clone();
-        count.base.name = names::COUNT.to_owned();
+        count.base.name = names::COUNT.into();
         if count.base.type_infer(&ctx).is_err() {
             return Ok(None);
         }
         let count_column = Column::new(alloc.alloc(), count.base.ret_type.clone());
 
         let mut sum = function.clone();
-        sum.base.name = names::SUM.to_owned();
+        sum.base.name = names::SUM.into();
         if sum
             .base
             .type_infer_4_avg_sum(&function.base.ret_type)
@@ -1055,11 +1055,44 @@ pub fn build_final_mode_aggregation(
     partial_is_cop: bool,
     is_mpp_task: bool,
 ) -> Option<FinalModeSplit> {
+    build_final_mode_aggregation_of(
+        ctx,
+        alloc,
+        AggInfoRef {
+            agg_funcs: &original.agg_funcs,
+            group_by_items: &original.group_by_items,
+            schema: &original.schema,
+        },
+        partial_is_cop,
+        is_mpp_task,
+    )
+}
+
+/// [`AggInfo`] borrowed from the aggregate being split: Go passes the
+/// operator's own slices.
+#[derive(Clone, Copy)]
+pub struct AggInfoRef<'a> {
+    /// Go `AggFuncs`.
+    pub agg_funcs: &'a [AggFuncDesc],
+    /// Go `GroupByItems`.
+    pub group_by_items: &'a [Expression],
+    /// Go `Schema`.
+    pub schema: &'a Schema,
+}
+
+/// [`build_final_mode_aggregation`] over borrowed parts.
+pub fn build_final_mode_aggregation_of(
+    ctx: &impl Columns,
+    alloc: &ColumnIdAllocator,
+    original: AggInfoRef<'_>,
+    partial_is_cop: bool,
+    is_mpp_task: bool,
+) -> Option<FinalModeSplit> {
     let mut first_row_func_map: HashMap<usize, usize> =
         HashMap::with_capacity(original.agg_funcs.len());
     let mut partial = AggInfo {
         agg_funcs: Vec::with_capacity(original.agg_funcs.len()),
-        group_by_items: original.group_by_items.clone(),
+        group_by_items: original.group_by_items.to_vec(),
         schema: Schema::default(),
     };
     let mut partial_cursor = 0usize;
@@ -1227,7 +1260,7 @@ pub fn build_final_mode_aggregation(
             }
             if agg_func.name() == names::AVG {
                 let mut cnt_agg = agg_func.clone();
-                cnt_agg.base.name = names::COUNT.to_owned();
+                cnt_agg.base.name = names::COUNT.into();
                 if cnt_agg.base.type_infer(ctx).is_err() {
                     // must not happen (Go's comment) — one phase.
                     return None;
@@ -1236,7 +1269,7 @@ pub fn build_final_mode_aggregation(
                     Some(tidb_datatype::SharedFieldType::new(cnt_agg.base.ret_type.clone()));
                 // Deep clone, to avoid sharing the arguments.
                 let mut sum_agg = agg_func.clone();
-                sum_agg.base.name = names::SUM.to_owned();
+                sum_agg.base.name = names::SUM.into();
                 if sum_agg
                     .base
                     .type_infer_4_avg_sum(&agg_func.base.ret_type)
@@ -1285,7 +1318,7 @@ pub fn build_final_mode_aggregation(
 
         final_agg.agg_funcs.push(AggFuncDesc {
             base: tidb_expression_aggregation::BaseFuncDesc {
-                name: final_name,
+                name: final_name.into(),
                 args,
                 ret_type: agg_func.base.ret_type.clone(),
             },
@@ -1606,12 +1639,13 @@ fn new_partial_aggregate_for_store(
     if !can_push {
         return Ok((None, plan));
     }
-    let original = AggInfo {
-        agg_funcs: agg_funcs.clone(),
-        group_by_items: group_by_items.clone(),
-        schema: plan.schema().cloned().unwrap_or_default(),
+    let no_schema = Schema::default();
+    let original = AggInfoRef {
+        agg_funcs,
+        group_by_items,
+        schema: plan.schema().unwrap_or(&no_schema),
     };
-    let Some(mut split) = build_final_mode_aggregation(ctx, alloc, &original, true, is_mpp) else {
+    let Some(mut split) = build_final_mode_aggregation_of(ctx, alloc, original, true, is_mpp) else {
         return Ok((None, plan));
     };
     // A stream aggregate whose split grew the group-by (a pushed distinct
@@ -1642,7 +1676,6 @@ fn new_partial_aggregate_for_store(
     // Go mutates `p` into the partial half (same plan id, same stats) and
     // Init's a NEW final of the same kind above it, with
     // `ExpectedCnt: math.MaxFloat64` and `p`'s stats.
-    let mut partial = plan.clone();
     let mut final_base =
         crate::BasePhysicalPlan::new(plan_ids, plan.tp(), plan.query_block_offset());
     final_base.base.set_stats(plan.stats_info().cloned());
@@ -1664,6 +1697,9 @@ fn new_partial_aggregate_for_store(
         })),
         _ => unreachable!("the aggregate variant was checked above"),
     };
+    // The partial half is `plan` itself (Go mutates `p`): no other handle
+    // shares it, so the writes below do not copy it.
+    let mut partial = plan;
     match (&mut partial, &mut final_plan) {
         (PhysicalPlan::HashAgg(part), PhysicalPlan::HashAgg(fin)) => {
             part.agg_funcs = split.partial.agg_funcs;

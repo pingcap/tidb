@@ -209,7 +209,7 @@ fn type_infer_4_avg_sum_follows_a_division_argument_through() {
 
     // The partial SUM rides the AVG return type: 51 / 8.
     let avg_ret = avg.ret_type.clone();
-    avg.name = names::SUM.to_owned();
+    avg.name = names::SUM.into();
     avg.type_infer_4_avg_sum(&avg_ret).unwrap();
     assert_eq!(avg.ret_type.flen(), 51);
     assert_eq!(avg.ret_type.decimal(), 8);
@@ -229,7 +229,7 @@ fn type_infer_4_avg_sum_widens_a_decimal_column() {
     let avg_ret = avg.ret_type.clone();
 
     // Go mutates the avg descriptor into the partial sum in place.
-    avg.name = names::SUM.to_owned();
+    avg.name = names::SUM.into();
     avg.type_infer_4_avg_sum(&avg_ret).unwrap();
     // A plain column re-runs typeInfer4Sum: flen + 22, scale preserved.
     assert_eq!(avg.ret_type.flen(), 15 + 22);
@@ -276,7 +276,7 @@ fn type_infer_4_avg_scale() {
         assert_eq!(sum.ret_type.decimal(), scale, "{name}");
 
         let avg_ret = avg.ret_type.clone();
-        avg.name = names::SUM.to_owned();
+        avg.name = names::SUM.into();
         avg.type_infer_4_avg_sum(&avg_ret).unwrap();
         assert_eq!(avg.ret_type.flen(), 62, "{name}");
         assert_eq!(avg.ret_type.decimal(), scale, "{name}");
@@ -321,9 +321,9 @@ fn agg_func_desc_hash64_discriminates_every_field() {
     assert_ne!(hash_of(&first), hash_of(&second));
     second.mode = AggFunctionMode::Complete;
 
-    second.base.name = "whatever".to_owned();
+    second.base.name = "whatever".into();
     assert_ne!(hash_of(&first), hash_of(&second));
-    second.base.name = names::SUM.to_owned();
+    second.base.name = names::SUM.into();
 
     second.base.args = Vec::new();
     assert_ne!(hash_of(&first), hash_of(&second));
@@ -359,9 +359,9 @@ fn agg_func_desc_identity_discriminates_every_field() {
     assert!(!first.equals(&second));
     second.mode = AggFunctionMode::Complete;
 
-    second.base.name = "whatever".to_owned();
+    second.base.name = "whatever".into();
     assert!(!first.equals(&second));
-    second.base.name = names::SUM.to_owned();
+    second.base.name = names::SUM.into();
 
     second.base.args = Vec::new();
     assert!(!first.equals(&second));
@@ -1051,7 +1051,7 @@ fn update_not_null_flag_follows_the_group_by_shape() {
     assert_eq!(d.ret_type().flags() & FieldTypeFlags::NOT_NULL, 0);
 
     let mut d = desc(names::SUM, vec![col(0, FieldTypeCode::Long)]);
-    d.base.name = "median".to_owned();
+    d.base.name = "median".into();
     assert!(d.update_not_null_flag_4_ret_type(false, false).is_err());
 }
 

@@ -12536,6 +12536,7 @@ name = "tidb-planner-core-operator-logicalop"
 version = "0.0.0"
 dependencies = [
  "bytes",
+ "smallvec",
  "tidb-allocator-stats",
  "tidb-ast",
  "tidb-cgroup",
@@ -13387,6 +13388,7 @@ name = "tidb-ranger"
 version = "0.0.0"
 dependencies = [
  "chrono",
+ "smallvec",
  "tidb-allocator-stats",
  "tidb-ast",
  "tidb-breakpoint",

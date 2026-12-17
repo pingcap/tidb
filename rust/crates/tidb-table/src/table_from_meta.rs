@@ -1295,10 +1295,20 @@ mod tests {
                 assert!(runtime.info.ptr_eq(&stored));
             }
 
+            // The shared `(name, type)` list is built once, is cloned with
+            // the table, and follows a column change.
+            let names = table.visible_column_list();
+            assert!(Arc::ptr_eq(&names, &table.visible_column_list()));
+            for ((name, _), stored) in names.iter().zip(meta.columns.iter_deref()) {
+                assert_eq!(name, stored.read().name.original());
+            }
             let mut copy = table.clone();
+            assert_eq!(copy.visible_column_list().len(), width);
             copy.columns_mut().pop();
             assert!(copy.visible_offsets().iter().copied().eq(0..width - 1));
             assert_eq!(table.visible_offsets().len(), width);
+            assert_eq!(copy.visible_column_list().len(), width - 1);
+            assert_eq!(table.visible_column_list().len(), width);
         }
     }
 

@@ -348,10 +348,9 @@ impl LogicalOptRule for MaxMinEliminator {
         ctx: &RuleContext<'_>,
         plan: LogicalPlan,
     ) -> Result<(LogicalPlan, bool), (LogicalPlan, PlanError)> {
-        let recovery = plan.clone();
         eliminate(ctx, plan)
             .map(|plan| (plan, false))
-            .map_err(|error| (recovery, error))
+            .map_err(|error| (LogicalPlan::rule_error_placeholder(), error))
     }
 
     fn name(&self) -> &'static str {
@@ -401,7 +400,7 @@ mod tests {
     fn max(column: Column) -> AggFuncDesc {
         AggFuncDesc {
             base: BaseFuncDesc {
-                name: AGG_FUNC_MAX.to_owned(),
+                name: AGG_FUNC_MAX.into(),
                 args: vec![Expression::Column(column)],
                 ret_type: FieldType::new(FieldTypeCode::Long),
             },

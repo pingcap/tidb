@@ -998,7 +998,7 @@ mod tests {
                 let width = range.low_val.len().max(range.high_val.len());
                 Range {
                     collators: field_types.map_or_else(
-                        || vec![tidb_charset::Collation::Binary; width],
+                        || tidb_ranger::types::Collators::from_elem(tidb_charset::Collation::Binary, width),
                         |field_types| {
                             field_types
                                 .iter()
@@ -1116,7 +1116,7 @@ mod tests {
         let explicit = list_column_location_for_ranges(
             // The detacher gives a range its column's collator.
             &[Range {
-                collators: vec![field_type.collation()],
+                collators: tidb_ranger::types::Collators::from_iter([field_type.collation()]),
                 ..interval(
                     Datum::new_string_datum("A"),
                     false,
@@ -1136,7 +1136,7 @@ mod tests {
         let gap = list_column_location_for_ranges(
             // The detacher gives a range its column's collator.
             &[Range {
-                collators: vec![field_type.collation()],
+                collators: tidb_ranger::types::Collators::from_iter([field_type.collation()]),
                 ..interval(
                     Datum::new_string_datum("z"),
                     false,
@@ -1156,10 +1156,10 @@ mod tests {
 
     fn interval(low: Datum, low_exclusive: bool, high: Datum, high_exclusive: bool) -> Range {
         Range {
-            low_val: vec![low].into(),
-            high_val: vec![high].into(),
+            low_val: tidb_ranger::types::RangeBound::one(low),
+            high_val: tidb_ranger::types::RangeBound::one(high),
             // `pruned_ids` gives each test interval its columns' collators.
-            collators: Vec::new(),
+            collators: tidb_ranger::types::Collators::new(),
             low_exclude: low_exclusive,
             high_exclude: high_exclusive,
         }
@@ -1174,7 +1174,7 @@ mod tests {
         Range {
             low_val: low.into(),
             high_val: high.into(),
-            collators: Vec::new(),
+            collators: tidb_ranger::types::Collators::new(),
             low_exclude: low_exclusive,
             high_exclude: high_exclusive,
         }
@@ -1685,9 +1685,9 @@ use tidb_charset::Collation;
         };
         spec.truncate_definitions(2);
         let range = tidb_ranger::types::Range {
-            low_val: vec![Datum::new_string_datum("B")].into(),
-            high_val: vec![Datum::new_string_datum("B")].into(),
-            collators: vec![Collation::Utf8Mb4Bin],
+            low_val: tidb_ranger::types::RangeBound::one(Datum::new_string_datum("B")),
+            high_val: tidb_ranger::types::RangeBound::one(Datum::new_string_datum("B")),
+            collators: tidb_ranger::types::Collators::from_iter([Collation::Utf8Mb4Bin]),
             low_exclude: false,
             high_exclude: false,
         };

@@ -112,7 +112,7 @@ pub(crate) fn build_mview_delta_merge_agg_mappings(
             };
             Ok(Mapping {
                 agg_func: Some(AggFuncDesc {
-                    base: BaseFuncDesc { name: name.to_owned(), args: vec![arg], ret_type },
+                    base: BaseFuncDesc { name: name.into(), args: vec![arg], ret_type },
                     mode: AggFunctionMode::Complete,
                     has_distinct: false,
                     order_by_items: Vec::new(),

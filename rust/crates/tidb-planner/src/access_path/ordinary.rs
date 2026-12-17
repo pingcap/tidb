@@ -556,7 +556,7 @@ pub(crate) fn prune_estimate_range(
             tidb_ranger::Range {
                 low_val: range.low_val[..width].to_vec().into(),
                 high_val: range.high_val[..width].to_vec().into(),
-                collators: range.collators[..width.min(range.collators.len())].to_vec(),
+                collators: tidb_ranger::types::Collators::from_slice(&range.collators[..width.min(range.collators.len())]),
                 low_exclude: range.low_exclude && range.low_val.len() <= keep_columns,
                 high_exclude: range.high_exclude && range.high_val.len() <= keep_columns,
             }

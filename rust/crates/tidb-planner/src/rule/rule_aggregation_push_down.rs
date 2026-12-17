@@ -39,7 +39,7 @@ use tidb_expr::schema::{merge_schema, Schema};
 use tidb_expr::simple_expr::extract_columns;
 use tidb_exprctx::NoColumns;
 
-use tidb_planner_core_operator_physicalop::final_mode_agg::{build_final_mode_aggregation, AggInfo};
+use tidb_planner_core_operator_physicalop::final_mode_agg::{build_final_mode_aggregation_of, AggInfoRef};
 use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_core_base::PlanError;
 
@@ -419,13 +419,18 @@ fn split_partial_agg(
     ctx: &RuleContext<'_>,
     agg: &mut LogicalAggregation,
 ) -> Option<LogicalAggregation> {
-    let original = AggInfo {
-        agg_funcs: agg.agg_funcs.clone(),
-        group_by_items: agg.group_by_items.clone(),
-        schema: agg.base.base.schema().cloned()?,
+    let original = AggInfoRef {
+        agg_funcs: &agg.agg_funcs,
+        group_by_items: &agg.group_by_items,
+        schema: agg.base.base.schema()?,
     };
-    let split =
-        build_final_mode_aggregation(&NoColumns, ctx.column_allocator, &original, false, false)?;
+    let split = build_final_mode_aggregation_of(
+        &NoColumns,
+        ctx.column_allocator,
+        original,
+        false,
+        false,
+    )?;
     let final_agg = split.final_agg;
     agg.base.base.set_schema(Some(final_agg.schema.clone()));
     agg.agg_funcs = final_agg.agg_funcs;
@@ -1091,10 +1096,9 @@ impl LogicalOptRule for AggregationPushDownSolver {
         ctx: &RuleContext<'_>,
         plan: LogicalPlan,
     ) -> Result<(LogicalPlan, bool), (LogicalPlan, PlanError)> {
-        let recovery = plan.clone();
         agg_push_down(ctx, plan)
             .map(|plan| (plan, false))
-            .map_err(|error| (recovery, error))
+            .map_err(|error| (LogicalPlan::rule_error_placeholder(), error))
     }
 
     fn name(&self) -> &'static str {
@@ -1149,7 +1153,7 @@ mod tests {
     fn agg_func(name: &str, arg: Column) -> AggFuncDesc {
         AggFuncDesc {
             base: BaseFuncDesc {
-                name: name.to_owned(),
+                name: name.into(),
                 args: vec![Expression::Column(arg)],
                 ret_type: FieldType::new(FieldTypeCode::LongLong),
             },
