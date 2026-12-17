@@ -54,6 +54,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/disk"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
+	"github.com/pingcap/tidb/pkg/util/generic"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/kvcache"
 	"github.com/pingcap/tidb/pkg/util/logutil"
@@ -1969,6 +1970,10 @@ type SessionVars struct {
 
 	// EnableCachePrepareStmt indicates whether to cache prepare stmt in plan cache.
 	EnableCachePrepareStmt bool
+
+	// QueryDurationObsCache caches QueryDurationHistogram observers per SQL type
+	// under the session's active (dbName, resourceGroup) scope.
+	QueryDurationObsCache generic.ScopedCache[[2]string, string, interface{ Observe(float64) }]
 }
 
 // ResetRelevantOptVarsAndFixes resets the relevant optimizer variables and fixes.
