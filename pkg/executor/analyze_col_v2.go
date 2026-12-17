@@ -942,8 +942,11 @@ workLoop:
 				}
 				if inIndex != nil && sampleNum > 0 {
 					// The rows of the index are the share of the table that the samples
-					// show the condition accepts.
-					collector.Count = int64(float64(collector.Count) * float64(sampleInIndexCnt) / float64(sampleNum))
+					// show the condition accepts. NullCount comes from a scan of the index,
+					// so it already counts the rows of the index only and is not scaled.
+					// The share is an estimate, so the difference may fall below zero.
+					inIndexRows := int64(float64(task.rootRowCollector.Base().Count) * float64(sampleInIndexCnt) / float64(sampleNum))
+					collector.Count = max(inIndexRows-collector.NullCount, 0)
 				}
 			}
 			if task.isColumn && collectors != nil {

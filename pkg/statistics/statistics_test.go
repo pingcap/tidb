@@ -703,3 +703,38 @@ func TestPruneTopN(t *testing.T) {
 	topnOut = pruneTopNItem(topnIn, totalNDV, nullCnt, sampleRows, totalRows)
 	require.Equal(t, topnPruned, topnOut)
 }
+
+func TestScaledRealtimeCountOfPartialIndex(t *testing.T) {
+	newHist := func(id, rows int64) *Histogram {
+		hist := NewHistogram(id, rows, 0, 0, types.NewFieldType(mysql.TypeLonglong), 1, 0)
+		lower, upper := types.NewIntDatum(1), types.NewIntDatum(rows)
+		hist.AppendBucket(&lower, &upper, rows, 1)
+		return hist
+	}
+	// The table had 2000 rows when it was analyzed and has 3000 now. Its partial index had 1000.
+	coll := NewHistColl(1, true, 3000, 600, 1, 1)
+	idx := &Index{
+		Histogram:         *newHist(1, 1000),
+		Info:              &model.IndexInfo{ID: 1, ConditionExprString: "`b` is not null"},
+		StatsVer:          Version2,
+		StatsLoadedStatus: NewStatsFullLoadStatus(),
+	}
+	coll.SetIdx(1, idx)
+
+	// Only the partial index is loaded: there is no row count of the table at analyze
+	// time, and the table's own counts must not be used for the index as they are.
+	realtimeCnt, modifyCnt := coll.GetScaledRealtimeAndModifyCnt(idx)
+	require.Equal(t, int64(1000), realtimeCnt)
+	require.Equal(t, int64(200), modifyCnt)
+
+	// With a column loaded, the growth of the table since it was analyzed is known.
+	coll.SetCol(1, &Column{
+		Histogram:         *newHist(1, 2000),
+		Info:              &model.ColumnInfo{ID: 1},
+		StatsVer:          Version2,
+		StatsLoadedStatus: NewStatsFullLoadStatus(),
+	})
+	realtimeCnt, modifyCnt = coll.GetScaledRealtimeAndModifyCnt(idx)
+	require.Equal(t, int64(1500), realtimeCnt)
+	require.Equal(t, int64(300), modifyCnt)
+}
