@@ -292,11 +292,10 @@ impl CancelChannel {
 /// Context & properties of a root pool that the arbitrator can access (Go
 /// `ArbitrationContext`).
 pub struct ArbitrationContext {
-    /// Go `arbitrateHelper`: set at construction; Go's tests overwrite it
-    /// in place. Read only while arbitrating, so a lock of its own costs
-    /// nothing per statement (an `ArcSwap` paid a walk of every thread's
-    /// reader list each time a statement's context was dropped).
-    pub(crate) arbitrate_helper: Mutex<Option<Arc<dyn ArbitrateHelper>>>,
+    /// Go `arbitrateHelper`: a plain field, set at construction. (Go's
+    /// tests overwrite it in place; here they give the entry a context
+    /// without one, [`RootPoolEntry::clear_helper_for_test`].)
+    pub(crate) arbitrate_helper: Option<Arc<dyn ArbitrateHelper>>,
     pub(crate) cancel_ch: Option<CancelChannel>,
     pub(crate) mem_priority: ArbitrationPriority,
     pub(crate) stopped: AtomicBool,
@@ -314,7 +313,7 @@ impl ArbitrationContext {
         prefer_privilege: bool,
     ) -> Arc<ArbitrationContext> {
         Arc::new(ArbitrationContext {
-            arbitrate_helper: Mutex::new(arbitrate_helper),
+            arbitrate_helper,
             cancel_ch,
             mem_priority,
             stopped: AtomicBool::new(false),
@@ -324,13 +323,7 @@ impl ArbitrationContext {
     }
 
     pub(crate) fn helper(&self) -> Option<Arc<dyn ArbitrateHelper>> {
-        self.arbitrate_helper.lock().unwrap().clone()
-    }
-
-    /// Go's tests writing `arbitrateHelper` directly.
-    #[cfg(test)]
-    pub(crate) fn set_helper(&self, h: Option<Arc<dyn ArbitrateHelper>>) {
-        *self.arbitrate_helper.lock().unwrap() = h;
+        self.arbitrate_helper.clone()
     }
 
     /// Whether the context can be acted on (Go `available`).
@@ -461,6 +454,23 @@ impl RootPoolEntry {
 
     pub(crate) fn load_ctx(&self) -> Option<Arc<ArbitrationContext>> {
         self.ctx.ptr.lock().unwrap().clone()
+    }
+
+    /// Go's tests writing `ctx.arbitrateHelper = nil`: the entry's context
+    /// without its helper.
+    #[cfg(test)]
+    pub(crate) fn clear_helper_for_test(&self) {
+        let mut slot = self.ctx.ptr.lock().unwrap();
+        if let Some(ctx) = slot.take() {
+            *slot = Some(Arc::new(ArbitrationContext {
+                arbitrate_helper: None,
+                cancel_ch: ctx.cancel_ch.clone(),
+                mem_priority: ctx.mem_priority,
+                stopped: AtomicBool::new(ctx.stopped.load(SeqCst)),
+                wait_averse: ctx.wait_averse,
+                prefer_privilege: ctx.prefer_privilege,
+            }));
+        }
     }
 
     pub(crate) fn exec_state(&self) -> EntryExecState {
