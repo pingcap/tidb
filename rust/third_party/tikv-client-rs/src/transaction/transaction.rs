@@ -1224,6 +1224,15 @@ fn statement_trace_context_of(
     Some(context)
 }
 
+/// client-go `Backoffer.CheckKilled`, as `KVSnapshot.get`'s first pass
+/// reads it before its send: the query's kill flag, or its
+/// `KillSignalHandler` reporting a kill. A handler that reports none (every
+/// statement of a TiDB transaction installs one) does not stop the send.
+fn killed_before_send(variables: &Variables) -> bool {
+    variables.killed.load(atomic::Ordering::Acquire) != 0
+        || variables.kill_signal_handler.as_ref().is_some_and(|handler| handler.handle_signal().is_err())
+}
+
 /// What [`PointGet::run_entry_direct`] made of a Get.
 pub(crate) enum DirectGet<PdC: PdClient> {
     /// TiKV answered: the entry, or none for a missing key.
@@ -1562,8 +1571,7 @@ impl<PdC: PdClient> PointGet<PdC> {
         dispatch.set_read_lock_context(resolved_locks, committed_locks);
         // client-go `sendReqState.next` stops a killed query before a send;
         // the plan reports it.
-        let killed = variables.killed.load(atomic::Ordering::Acquire) != 0
-            || variables.kill_signal_handler.is_some();
+        let killed = killed_before_send(variables);
         // Boxed: the future holds the request's plan (about a kilobyte),
         // which the wrappers around it would otherwise copy.
         Box::pin(async move {
@@ -13028,6 +13036,33 @@ mod tests {
                 "secondary work must use the store lifetime"
             );
         }
+    }
+
+    /// A TiDB transaction's statements run with a `KillSignalHandler`
+    /// installed. While it reports no kill, the Get's first pass sends: a
+    /// handler merely being present was taken for a kill, so every Get of a
+    /// transaction went through the request plan.
+    #[test]
+    fn a_kill_handler_that_reports_no_kill_does_not_stop_the_first_send() {
+        struct Handler(bool);
+        impl crate::kv::KillSignalHandler for Handler {
+            fn handle_signal(&self) -> crate::Result<()> {
+                match self.0 {
+                    true => Err(crate::error::ERR_QUERY_INTERRUPTED.into()),
+                    false => Ok(()),
+                }
+            }
+        }
+        use crate::transaction::transaction::killed_before_send;
+        let mut variables = crate::kv::Variables::default();
+        assert!(!killed_before_send(&variables));
+        variables.kill_signal_handler = Some(Arc::new(Handler(false)));
+        assert!(!killed_before_send(&variables));
+        variables.kill_signal_handler = Some(Arc::new(Handler(true)));
+        assert!(killed_before_send(&variables));
+        variables.kill_signal_handler = None;
+        variables.killed.store(1, std::sync::atomic::Ordering::Release);
+        assert!(killed_before_send(&variables));
     }
 
     struct RejectCleanupKillHandler(Arc<AtomicUsize>);
