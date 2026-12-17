@@ -658,7 +658,7 @@ type stmtFile struct {
 }
 
 func openStmtFile(path string) (*stmtFile, error) {
-	file, err := os.OpenFile(path, os.O_RDONLY, os.ModePerm)
+	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
