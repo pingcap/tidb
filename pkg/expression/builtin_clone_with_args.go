@@ -3856,3 +3856,9 @@ func (b *builtinStGeomFromTextSig) CloneWithArgs(args []Expression) builtinFunc 
 	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
 	return newSig
 }
+
+func (b *builtinStAsTextSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinStAsTextSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
