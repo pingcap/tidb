@@ -67,6 +67,8 @@ type PacketIO struct {
 	compressedWriter *compressedWriter
 	compressedReader *compressedReader
 	readTimeout      time.Duration
+	armedTimeout     time.Duration
+	deadlineArmed    bool
 	// maxAllowedPacket is the maximum size of one packet in ReadPacket.
 	maxAllowedPacket uint64
 	// accumulatedLength count the length of totally received 'payload' in ReadPacket.
@@ -80,7 +82,7 @@ type PacketIO struct {
 // New creates a new PacketIO reading from the given *util.BufferedReadConn,
 // with the max allowed packet taken from the global config.
 func New(bufReadConn *util.BufferedReadConn) *PacketIO {
-	p := &PacketIO{sequence: 0, compressionAlgorithm: mysql.CompressionNone, compressedSequence: 0, zstdLevel: 3}
+	p := &PacketIO{sequence: 0, compressionAlgorithm: mysql.CompressionNone, compressedSequence: 0, zstdLevel: 3, armedTimeout: -1}
 	p.SetBufferedReadConn(bufReadConn)
 	p.SetMaxAllowedPacket(config.GetMaxAllowedPacket())
 	return p
@@ -138,6 +140,8 @@ func (p *PacketIO) SetCompressionAlgorithm(ca int) {
 func (p *PacketIO) SetBufferedReadConn(bufReadConn *util.BufferedReadConn) {
 	p.bufReadConn = bufReadConn
 	p.bufWriter = bufio.NewWriterSize(bufReadConn, defaultWriterSize)
+	p.deadlineArmed = false
+	p.armedTimeout = -1
 }
 
 // SetReadTimeout sets the read timeout of PacketIO.
@@ -145,16 +149,35 @@ func (p *PacketIO) SetReadTimeout(timeout time.Duration) {
 	p.readTimeout = timeout
 }
 
+func (p *PacketIO) ensureReadDeadline(needed int) error {
+	if p.compressionAlgorithm == mysql.CompressionNone && p.bufReadConn.Buffered() >= needed {
+		return nil
+	}
+	if p.readTimeout <= 0 {
+		if p.deadlineArmed || p.armedTimeout < 0 {
+			if err := p.bufReadConn.SetReadDeadline(time.Time{}); err != nil {
+				return err
+			}
+			p.deadlineArmed = false
+			p.armedTimeout = 0
+		}
+		return nil
+	}
+	if err := p.bufReadConn.SetReadDeadline(time.Now().Add(p.readTimeout)); err != nil {
+		return err
+	}
+	p.deadlineArmed = true
+	p.armedTimeout = p.readTimeout
+	return nil
+}
+
 func (p *PacketIO) readOnePacket() ([]byte, error) {
 	var header [4]byte
-	r := io.NopCloser(p.bufReadConn)
-	if p.readTimeout > 0 {
-		if err := p.bufReadConn.SetReadDeadline(time.Now().Add(p.readTimeout)); err != nil {
-			return nil, err
-		}
+	if err := p.ensureReadDeadline(4); err != nil {
+		return nil, err
 	}
 	if p.compressionAlgorithm == mysql.CompressionNone {
-		if _, err := io.ReadFull(r, header[:]); err != nil {
+		if _, err := io.ReadFull(p.bufReadConn, header[:]); err != nil {
 			return nil, errors.Trace(err)
 		}
 	} else {
@@ -185,23 +208,17 @@ func (p *PacketIO) readOnePacket() ([]byte, error) {
 	}
 
 	data := make([]byte, length)
-	if p.readTimeout > 0 {
-		if err := p.bufReadConn.SetReadDeadline(time.Now().Add(p.readTimeout)); err != nil {
-			return nil, err
-		}
+	if err := p.ensureReadDeadline(length); err != nil {
+		return nil, err
 	}
 	if p.compressionAlgorithm == mysql.CompressionNone {
-		if _, err := io.ReadFull(r, data); err != nil {
+		if _, err := io.ReadFull(p.bufReadConn, data); err != nil {
 			return nil, errors.Trace(err)
 		}
 	} else {
 		if _, err := io.ReadFull(p.compressedReader, data); err != nil {
 			return nil, errors.Trace(err)
 		}
-	}
-	err := r.Close()
-	if err != nil {
-		return nil, errors.Trace(err)
 	}
 	return data, nil
 }
@@ -223,11 +240,6 @@ func (p *PacketIO) ReadPacket() ([]byte, error) {
 
 func (p *PacketIO) readPacket() ([]byte, error) {
 	p.accumulatedLength = 0
-	if p.readTimeout == 0 {
-		if err := p.bufReadConn.SetReadDeadline(time.Time{}); err != nil {
-			return nil, errors.Trace(err)
-		}
-	}
 	data, err := p.readOnePacket()
 	if err != nil {
 		return nil, errors.Trace(err)

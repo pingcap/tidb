@@ -1857,8 +1857,21 @@ func (a *ExecStmt) FinishExecuteStmt(txnTS uint64, err error, hasMoreResults boo
 		}
 		// Include parsing before DurationParse is reset, and use one duration for all DB labels.
 		cost := sessVars.GetTotalCostDuration().Seconds()
-		for _, dbName := range metricsutil.GetDBNames(sessVars) {
-			metrics.QueryDurationHistogram.WithLabelValues(sqlType, dbName, sessVars.StmtCtx.ResourceGroupName).Observe(cost)
+		rgName := sessVars.StmtCtx.ResourceGroupName
+		dbNames := metricsutil.GetDBNames(sessVars)
+		if len(dbNames) == 1 {
+			dbName := dbNames[0]
+			scope := [2]string{dbName, rgName}
+			obs, ok := sessVars.QueryDurationObsCache.Get(scope, sqlType)
+			if !ok {
+				obs = metrics.QueryDurationHistogram.WithLabelValues(sqlType, dbName, rgName)
+				sessVars.QueryDurationObsCache.Put(scope, sqlType, obs)
+			}
+			obs.Observe(cost)
+		} else {
+			for _, dbName := range dbNames {
+				metrics.QueryDurationHistogram.WithLabelValues(sqlType, dbName, rgName).Observe(cost)
+			}
 		}
 	}
 	// Reset DurationParse due to the next statement may not need to be parsed (not a text protocol query).
