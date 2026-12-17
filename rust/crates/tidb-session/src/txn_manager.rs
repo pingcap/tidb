@@ -1420,7 +1420,7 @@ pub(crate) struct TxnEvents {
 /// Go `event`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TxnEvent {
-    event: String,
+    event: std::borrow::Cow<'static, str>,
     duration: std::time::Duration,
     /// Go `redactMode`: the `tidb_redact_log` mode the event's SQL is
     /// normalized with when logged; empty when it is already final.
@@ -1463,7 +1463,7 @@ impl TxnEvent {
     /// The `event` field Go's `MarshalLogObject` writes.
     pub(crate) fn logged_event(&self) -> String {
         if self.redact_mode.is_empty() {
-            self.event.clone()
+            self.event.clone().into_owned()
         } else {
             normalize_for_redact(&self.event, &self.redact_mode)
         }
@@ -1490,7 +1490,7 @@ impl TxnEvents {
     }
 
     /// Go `recordEvent`.
-    fn record_event(&mut self, name: String) -> &mut TxnEvent {
+    fn record_event(&mut self, name: std::borrow::Cow<'static, str>) -> &mut TxnEvent {
         if self.enter_txn_instant.is_none() {
             self.reset_events();
         }
@@ -1509,7 +1509,7 @@ impl TxnEvents {
     /// Go `EnterNewTxn`'s events.
     pub(crate) fn on_enter_txn(&mut self) {
         self.reset_events();
-        self.record_event("enter txn".to_owned());
+        self.record_event("enter txn".into());
     }
 
     /// Go `OnStmtStart`'s event: the statement's original text, whose
@@ -1520,14 +1520,14 @@ impl TxnEvents {
             return;
         }
         let deferred_sql_bytes = self.deferred_sql_bytes;
-        let event = self.record_event(sql.to_owned());
+        let event = self.record_event(sql.to_owned().into());
         if mode.is_empty() || mode == tidb_vardef::tidb_vars::OFF {
             return;
         }
         if sql.len() > MAX_DEFERRED_SQL_BYTES - deferred_sql_bytes {
             // Normalized eagerly once the budget cannot fit the statement;
             // an empty mode keeps MARKER output from being normalized again.
-            event.event = normalize_for_redact(sql, mode);
+            event.event = normalize_for_redact(sql, mode).into();
         } else {
             event.redact_mode = mode.to_owned();
             self.deferred_sql_bytes += sql.len();
@@ -1541,17 +1541,17 @@ impl TxnEvents {
 
     /// Go `OnStmtEnd`.
     pub(crate) fn on_stmt_end(&mut self) {
-        self.record_event("stmt end".to_owned());
+        self.record_event("stmt end".into());
     }
 
     /// Go `OnStmtCommit`'s event.
     pub(crate) fn on_stmt_commit(&mut self) {
-        self.record_event("stmt commit".to_owned());
+        self.record_event("stmt commit".into());
     }
 
     /// Go `OnStmtRollback`'s event.
     pub(crate) fn on_stmt_rollback(&mut self) {
-        self.record_event("stmt rollback".to_owned());
+        self.record_event("stmt rollback".into());
     }
 
     /// Go `OnTxnEnd`'s events: a transaction that took at least
@@ -1559,7 +1559,7 @@ impl TxnEvents {
     /// for redaction is released.
     pub(crate) fn on_txn_end(&mut self, threshold_ms: u64, conn: u64, start_ts: u64) {
         self.events.push(TxnEvent {
-            event: "txn end".to_owned(),
+            event: "txn end".into(),
             duration: since(self.last_instant),
             redact_mode: String::new(),
         });
