@@ -80,6 +80,9 @@ const (
 	// Fix56318 controls whether to do HeavyFunctionOptimize. The HeavyFunctionOptimize eliminate the usage of
 	// the function in TopN operators
 	Fix56318 uint64 = 56318
+	// Fix72585 controls whether the optimizer drops the ORDER BY items after a prefix that covers a NOT NULL unique key
+	// (see #72585). It is ON by default; when it is OFF, the whole ORDER BY is kept.
+	Fix72585 uint64 = 72585
 )
 
 // GetStr fetches the given key from the fix control map as a string type.

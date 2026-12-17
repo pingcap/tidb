@@ -93,6 +93,10 @@ func TestExplainExploreBasic(t *testing.T) {
 	check(`explain explore      SELECT  a FROM test.t WHERE b= 1`, 2)
 	require.GreaterOrEqual(t, len(tk.MustQuery(`explain explore "23109784b802bcef5398dd81d3b1c5b79200c257c101a5b9f90758206f3d09ed"`).Rows()), 1)
 
+	// A statement the ORDER BY trim applies to records fix-control 72585, which plan generation must support.
+	tk.MustExec(`create table t_trim (id int primary key, c int)`)
+	tk.MustQuery(`explain explore select id from t_trim order by id, c limit 1`)
+
 	check(`explain explore select a from t where b in (1, 2, 3)`, 1)
 	tk.MustExec(`create global binding using select a from t where b in (1, 2, 3)`)
 	check(`explain explore select a from t where b in (1, 2, 3)`, 2)
