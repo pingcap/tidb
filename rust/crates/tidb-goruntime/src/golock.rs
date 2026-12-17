@@ -70,31 +70,78 @@ const UNLOCKED: u32 = 0;
 const LOCKED: u32 = 1;
 /// Held for the waiter an unlock handed the lock to.
 const HANDED_OFF: u32 = 2;
+/// Waiter count lives in bits 2..32 so an uncontended unlock succeeds in a
+/// single `Release` CAS (`LOCKED -> 0`) with no `SeqCst` barrier or separate
+/// waiter-count load.
+const WAITER_INC: u32 = 4;
+const WAITER_MASK: u32 = !3;
 
 /// Go `sync.Mutex`'s state.
 pub struct RawMutex {
     state: AtomicU32,
-    waiters: AtomicU32,
     event: Event,
     last_handoff: AtomicU64,
 }
 
 impl RawMutex {
+    #[inline]
     fn try_acquire(&self) -> bool {
-        self.state.compare_exchange(UNLOCKED, LOCKED, Ordering::Acquire, Ordering::Relaxed).is_ok()
+        if self.state.compare_exchange(UNLOCKED, LOCKED, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            return true;
+        }
+        self.try_acquire_with_waiters()
+    }
+
+    #[inline]
+    fn try_acquire_with_waiters(&self) -> bool {
+        let mut state = self.state.load(Ordering::Relaxed);
+        loop {
+            if state & (LOCKED | HANDED_OFF) != 0 {
+                return false;
+            }
+            match self.state.compare_exchange_weak(
+                state,
+                state | LOCKED,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(current) => state = current,
+            }
+        }
     }
 
     /// A waiter's attempt: a free lock, or one an unlock handed to the
     /// waiters (any waiter may claim it, so no hand-off waits on the one
     /// notification that announced it).
+    #[inline]
     fn try_acquire_waiting(&self) -> bool {
-        self.try_acquire()
-            || self.state.compare_exchange(HANDED_OFF, LOCKED, Ordering::Acquire, Ordering::Relaxed).is_ok()
+        let mut state = self.state.load(Ordering::Relaxed);
+        loop {
+            if state & LOCKED != 0 {
+                return false;
+            }
+            let next = (state & !HANDED_OFF) | LOCKED;
+            match self.state.compare_exchange_weak(state, next, Ordering::Acquire, Ordering::Relaxed) {
+                Ok(_) => return true,
+                Err(current) => state = current,
+            }
+        }
     }
 
     /// Go `Mutex.lockSlow`.
+    #[inline]
     pub(crate) fn lock_at(&self, site: &'static Location<'static>) {
-        if self.try_acquire() {
+        if self.state.compare_exchange(UNLOCKED, LOCKED, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            return;
+        }
+        self.lock_slow(site);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lock_slow(&self, site: &'static Location<'static>) {
+        if self.try_acquire_with_waiters() {
             return;
         }
         SPINS.fetch_add(1, Ordering::Relaxed);
@@ -103,18 +150,42 @@ impl RawMutex {
         }
         PARKS.fetch_add(1, Ordering::Relaxed);
         loop {
-            // Listening before counting: an unlock that sees the count
-            // notifies a listener that already exists.
+            // Listening before incrementing waiters in `state`: any unlock
+            // ordered after this RMW sees `waiters > 0` and notifies the
+            // listener that already exists.
             let listener = self.event.listen();
-            self.waiters.fetch_add(1, Ordering::SeqCst);
+            self.state.fetch_add(WAITER_INC, Ordering::SeqCst);
             if self.try_acquire_waiting() {
-                self.waiters.fetch_sub(1, Ordering::SeqCst);
+                self.state.fetch_sub(WAITER_INC, Ordering::Relaxed);
                 return;
             }
             block_on_at(site, listener);
-            self.waiters.fetch_sub(1, Ordering::SeqCst);
+            self.state.fetch_sub(WAITER_INC, Ordering::Relaxed);
             if self.try_acquire_waiting() || spin_for(|| self.try_acquire_waiting()) {
                 return;
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unlock_slow(&self) {
+        let mut state = self.state.load(Ordering::Relaxed);
+        loop {
+            let has_waiters = (state & WAITER_MASK) != 0;
+            let next = if has_waiters && Self::handoff_due(&self.last_handoff) {
+                (state & !LOCKED) | HANDED_OFF
+            } else {
+                state & !LOCKED
+            };
+            match self.state.compare_exchange_weak(state, next, Ordering::Release, Ordering::Relaxed) {
+                Ok(_) => {
+                    if has_waiters {
+                        self.event.notify_additional(1);
+                    }
+                    return;
+                }
+                Err(current) => state = current,
             }
         }
     }
@@ -133,37 +204,37 @@ unsafe impl lock_api::RawMutex for RawMutex {
     #[allow(clippy::declare_interior_mutable_const)]
     const INIT: Self = Self {
         state: AtomicU32::new(UNLOCKED),
-        waiters: AtomicU32::new(0),
         event: Event::new(),
         last_handoff: AtomicU64::new(0),
     };
 
     type GuardMarker = lock_api::GuardSend;
 
+    #[inline]
     #[track_caller]
     fn lock(&self) {
-        self.lock_at(Location::caller());
+        if self.state.compare_exchange(UNLOCKED, LOCKED, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            return;
+        }
+        self.lock_slow(Location::caller());
     }
 
+    #[inline]
     fn try_lock(&self) -> bool {
         self.try_acquire()
     }
 
+    #[inline]
     unsafe fn unlock(&self) {
-        if self.waiters.load(Ordering::SeqCst) != 0 && Self::handoff_due(&self.last_handoff) {
-            // The oldest listener is notified first and takes it.
-            self.state.store(HANDED_OFF, Ordering::Release);
-            self.event.notify_additional(1);
+        if self.state.compare_exchange(LOCKED, UNLOCKED, Ordering::Release, Ordering::Relaxed).is_ok() {
             return;
         }
-        self.state.store(UNLOCKED, Ordering::SeqCst);
-        if self.waiters.load(Ordering::SeqCst) != 0 {
-            self.event.notify_additional(1);
-        }
+        self.unlock_slow();
     }
 
+    #[inline]
     fn is_locked(&self) -> bool {
-        self.state.load(Ordering::Relaxed) != UNLOCKED
+        self.state.load(Ordering::Relaxed) & LOCKED != 0
     }
 }
 
@@ -205,7 +276,7 @@ impl RawRwLock {
         self.try_exclusive()
             || self
                 .state
-                .fetch_update(Ordering::Acquire, Ordering::Relaxed, |state| {
+                .try_update(Ordering::Acquire, Ordering::Relaxed, |state| {
                     (state & WRITER_HANDED_OFF != 0).then_some((state & !WRITER_HANDED_OFF) | WRITER)
                 })
                 .is_ok()
@@ -225,10 +296,17 @@ impl RawRwLock {
     }
 
     /// Go `RWMutex.RLock`'s wait.
+    #[inline]
     pub(crate) fn lock_shared_at(&self, site: &'static Location<'static>) {
         if self.try_shared() {
             return;
         }
+        self.lock_shared_slow(site);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lock_shared_slow(&self, site: &'static Location<'static>) {
         SPINS.fetch_add(1, Ordering::Relaxed);
         if spin_for(|| self.try_shared()) {
             return;
@@ -250,10 +328,17 @@ impl RawRwLock {
     }
 
     /// Go `RWMutex.Lock`'s wait: new readers wait behind a waiting writer.
+    #[inline]
     pub(crate) fn lock_exclusive_at(&self, site: &'static Location<'static>) {
         if self.try_exclusive() {
             return;
         }
+        self.lock_exclusive_slow(site);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lock_exclusive_slow(&self, site: &'static Location<'static>) {
         SPINS.fetch_add(1, Ordering::Relaxed);
         if spin_for(|| self.try_exclusive()) {
             return;
@@ -336,7 +421,7 @@ unsafe impl lock_api::RawRwLock for RawRwLock {
 
     unsafe fn unlock_exclusive(&self) {
         if self.waiting_writers.load(Ordering::SeqCst) != 0 && RawMutex::handoff_due(&self.last_handoff) {
-            let _ = self.state.fetch_update(Ordering::SeqCst, Ordering::Relaxed, |state| {
+            let _ = self.state.try_update(Ordering::SeqCst, Ordering::Relaxed, |state| {
                 Some((state & !WRITER) | WRITER_HANDED_OFF)
             });
             self.writers.notify_additional(1);
@@ -423,11 +508,11 @@ mod tests {
     fn a_waiter_that_missed_the_handoff_notification_claims_it() {
         let mutex = Arc::new(<RawMutex as lock_api::RawMutex>::INIT);
         mutex.lock();
-        mutex.waiters.store(1, Ordering::SeqCst);
+        mutex.state.fetch_add(WAITER_INC, Ordering::SeqCst);
         // SAFETY: held above.
         unsafe { mutex.unlock() };
-        assert_eq!(mutex.state.load(Ordering::SeqCst), HANDED_OFF);
-        mutex.waiters.store(0, Ordering::SeqCst);
+        assert_eq!(mutex.state.load(Ordering::SeqCst) & !WAITER_MASK, HANDED_OFF);
+        mutex.state.fetch_sub(WAITER_INC, Ordering::SeqCst);
         let waiter = Arc::clone(&mutex);
         returns_soon(move || waiter.lock());
         assert_eq!(mutex.state.load(Ordering::SeqCst), LOCKED);
