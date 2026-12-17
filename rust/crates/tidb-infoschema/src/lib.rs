@@ -324,11 +324,11 @@ impl V1TableNameIndex {
 /// A value derived from one schema image: a copy of the image (a writer's
 /// `Arc::make_mut`) starts without it.
 #[derive(Debug)]
-struct ImageMemo<T>(std::sync::OnceLock<Arc<T>>);
+struct ImageMemo<T>(tidb_goruntime::sync::OnceLock<Arc<T>>);
 
 impl<T> Default for ImageMemo<T> {
     fn default() -> Self {
-        Self(std::sync::OnceLock::new())
+        Self(tidb_goruntime::sync::OnceLock::new())
     }
 }
 
@@ -416,7 +416,7 @@ pub struct InfoSchema {
     schema_meta_version: i64,
     /// The immutable domain index view belongs to this metadata version.
     /// SessionExtendedInfoSchema clones share the view; DDL invalidates only the mutated owner.
-    latest_index_schema: std::sync::OnceLock<Arc<crate::table_source::LatestIndexSchema>>,
+    latest_index_schema: tidb_goruntime::sync::OnceLock<Arc<crate::table_source::LatestIndexSchema>>,
     /// [`SessionExtendedInfoSchema::read_only_stored_schemas`] of this image,
     /// computed once: every statement asks (its sequence check), and the
     /// image is immutable once shared (`schema_mut` clears it).
@@ -457,10 +457,10 @@ pub struct SessionExtendedInfoSchema {
     /// or the metadata epoch. The cell itself is shared, so the per-statement
     /// clones of one image build the view once between them; a mutator
     /// gives its catalog a fresh cell.
-    planner_view: Arc<std::sync::OnceLock<Arc<PlannerSchemaView>>>,
+    planner_view: Arc<tidb_goruntime::sync::OnceLock<Arc<PlannerSchemaView>>>,
     /// Go InfoSchema's table-ID index. Positions resolve against this image's
     /// current entries without retaining a second copy of table storage.
-    pub table_id_names: Arc<std::sync::OnceLock<V1TableNameIndex>>,
+    pub table_id_names: Arc<tidb_goruntime::sync::OnceLock<V1TableNameIndex>>,
     /// Go `SessionExtendedInfoSchema.LocalTemporaryTables`: the LOCAL
     /// temporary tables of the session running a statement, attached for
     /// that statement. A name or an id resolves here before the shared
@@ -478,7 +478,7 @@ pub struct SessionExtendedInfoSchema {
     /// The `TableInfo` facts a statistics cache miss reads, by table /
     /// partition id; the statistics themselves live in the domain's
     /// `StatsHandle`, not in this image.
-    statistics_schemas: Arc<std::sync::OnceLock<HashMap<i64, Arc<tidb_stats::PseudoStatsTable>>>>,
+    statistics_schemas: Arc<tidb_goruntime::sync::OnceLock<HashMap<i64, Arc<tidb_stats::PseudoStatsTable>>>>,
     /// Go `mdlPolicySchemas`: for a table a transaction's image took from a
     /// newer schema under a new table or column ID (`UpdateTableInfo` after
     /// TRUNCATE TABLE, EXCHANGE PARTITION or a column-rewriting MODIFY
@@ -980,7 +980,7 @@ impl SessionExtendedInfoSchema {
                 version: 0,
                 metadata_version: next_metadata_version(),
                 schema_meta_version: 0,
-                latest_index_schema: std::sync::OnceLock::new(),
+                latest_index_schema: tidb_goruntime::sync::OnceLock::new(),
                 read_only_schemas: ImageMemo::default(),
                 temporary_sweep: None,
                 memory_columns: Arc::default(),

@@ -417,6 +417,98 @@ impl fmt::Debug for Barrier {
     }
 }
 
+/// Goroutine-aware `std::sync::OnceLock`.
+///
+/// Fast-path reads (`get`, already-initialized `get_or_init`) delegate directly
+/// to `std::sync::OnceLock::get` without locking. When two goroutines race to
+/// initialize the cell, serialization happens on a goroutine-aware [`Mutex`]
+/// and `f()` runs BEFORE writing to the inner `std::sync::OnceLock`, so a
+/// waiter suspends its goroutine instead of blocking the OS worker thread in a
+/// futex while an initializer suspends on another goroutine-aware lock or I/O.
+pub struct OnceLock<T> {
+    init_lock: Mutex<()>,
+    cell: std::sync::OnceLock<T>,
+}
+
+impl<T> OnceLock<T> {
+    /// Creates a new empty cell.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            init_lock: Mutex::new(()),
+            cell: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Gets the reference to the underlying value if initialized.
+    #[inline]
+    pub fn get(&self) -> Option<&T> {
+        self.cell.get()
+    }
+
+    /// Sets the contents of this cell to `value`, returning `Err(value)` if already full.
+    pub fn set(&self, value: T) -> Result<(), T> {
+        if self.cell.get().is_some() {
+            return Err(value);
+        }
+        let _guard = self.init_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.cell.set(value)
+    }
+
+    /// Gets the contents of the cell, initializing it with `f` if empty.
+    #[inline]
+    pub fn get_or_init<F>(&self, f: F) -> &T
+    where
+        F: FnOnce() -> T,
+    {
+        if let Some(value) = self.cell.get() {
+            return value;
+        }
+        self.get_or_init_slow(f)
+    }
+
+    #[cold]
+    fn get_or_init_slow<F>(&self, f: F) -> &T
+    where
+        F: FnOnce() -> T,
+    {
+        let _guard = self.init_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(value) = self.cell.get() {
+            return value;
+        }
+        let value = f();
+        let _ = self.cell.set(value);
+        self.cell.get().expect("OnceLock initialized under init_lock")
+    }
+
+    /// Takes the value out of this cell, moving it back to an uninitialized state.
+    pub fn take(&mut self) -> Option<T> {
+        self.cell.take()
+    }
+}
+
+impl<T> Default for OnceLock<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: Clone> Clone for OnceLock<T> {
+    fn clone(&self) -> Self {
+        let copy = Self::new();
+        if let Some(value) = self.get() {
+            let _ = copy.cell.set(value.clone());
+        }
+        copy
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for OnceLock<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.cell, f)
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -762,5 +854,43 @@ mod tests {
         assert_eq!(*COUNT.lock().unwrap(), 1);
         assert!(matches!(COUNT.try_lock(), Ok(_)));
         assert_eq!(*TABLE.read().unwrap(), 1);
+    }
+
+    /// A goroutine initializing a [`OnceLock`] may suspend on another
+    /// goroutine-aware lock; a second goroutine on the same worker calling
+    /// `get_or_init` suspends rather than blocking the worker thread.
+    #[test]
+    fn once_lock_suspends_same_worker_waiter_during_init() {
+        let cell = Arc::new(OnceLock::<u64>::new());
+        let gate = Arc::new(Mutex::new(()));
+        let held = gate.lock().unwrap();
+        let (done_tx, done_rx) = crate::chan::bounded(1);
+
+        let c1 = Arc::clone(&cell);
+        let c2 = Arc::clone(&cell);
+        let g = Arc::clone(&gate);
+        let _driver = proc::spawn(STACK, move || {
+            let first = proc::spawn_local(STACK, move || {
+                *c1.get_or_init(|| {
+                    let _g = g.lock().unwrap();
+                    42
+                })
+            })
+            .unwrap();
+            let second = proc::spawn_local(STACK, move || *c2.get_or_init(|| 99)).unwrap();
+            let a = first.join().unwrap();
+            let b = second.join().unwrap();
+            assert_eq!(a, 42);
+            assert_eq!(b, 42);
+            let _ = done_tx.send(());
+        })
+        .unwrap();
+
+        std::thread::sleep(Duration::from_millis(50));
+        drop(held);
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("OnceLock deadlocked same-worker goroutines");
+        assert_eq!(cell.get(), Some(&42));
     }
 }

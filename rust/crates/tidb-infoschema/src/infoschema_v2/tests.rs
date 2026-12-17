@@ -1362,6 +1362,65 @@ fn clones_build_the_planner_image_once_and_a_mutated_clone_rebuilds_it() {
     assert!(statement.planner_schema_view().shares_image_with(&built));
 }
 
+/// Regression test for same-worker goroutine deadlock on `planner_view`:
+/// `build_planner_schema_view` acquires goroutine-aware `memory_planner_part`
+/// (`tidb_goruntime::sync::Mutex`), so a goroutine initializing `planner_view`
+/// can suspend while holding the `OnceLock` initialization slot. If a second
+/// goroutine on the SAME worker calls `planner_schema_view()` concurrently,
+/// `std::sync::OnceLock` blocks the OS worker thread in `futex_wait` and
+/// prevents the first goroutine from ever resuming.
+#[test]
+fn planner_schema_view_does_not_deadlock_same_worker_goroutines() {
+    use std::time::Duration;
+
+    let store = Arc::new(Store::default());
+    store
+        .tables
+        .lock()
+        .unwrap()
+        .insert((1, 10), table(10, "test"));
+    let mut db = database(1, "testDB");
+    db.table_name2id = Some(GoShared::new(BTreeMap::from([("test".to_owned(), 10)])));
+    let mut schema = crate::SessionExtendedInfoSchema::init_with_db_infos(
+        vec![GoShared::new(db)],
+        vec![],
+        vec![],
+        2,
+    );
+    schema.set_schema_ts(42);
+    schema.init_with_db_infos_v2(Arc::new(Data::new()), store, 1 << 20);
+
+    // Hold `memory_planner_part` from an external OS thread so the first
+    // goroutine enters `planner_view.get_or_init` and then suspends on the
+    // goroutine-aware mutex, letting the second goroutine on the SAME worker
+    // contend on `planner_view`.
+    let memory_lock = Arc::clone(&schema.schema.memory_planner_part);
+    let held = memory_lock.lock().unwrap();
+
+    let s1 = schema.clone();
+    let s2 = schema.clone();
+    let (done_tx, done_rx) = tidb_goruntime::chan::bounded(1);
+    let _driver = tidb_goruntime::proc::spawn(8 << 20, move || {
+        let g1 = tidb_goruntime::proc::spawn_local(8 << 20, move || s1.planner_schema_view())
+            .expect("spawn g1");
+        let g2 = tidb_goruntime::proc::spawn_local(8 << 20, move || s2.planner_schema_view())
+            .expect("spawn g2");
+        let v1 = g1.join().expect("g1 join");
+        let v2 = g2.join().expect("g2 join");
+        assert!(v1.shares_image_with(&v2));
+        let _ = done_tx.send(());
+    })
+    .expect("spawn driver");
+
+    // Give both local goroutines time to reach `planner_view` / `memory_planner_part`.
+    std::thread::sleep(Duration::from_millis(100));
+    drop(held);
+
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("same-worker goroutines deadlocked initializing planner_schema_view");
+}
+
 /// Go hands every reader the same `InfoSchema`: a reader's handle shares the
 /// image (its own table pins aside), and a mutation of one handle copies the
 /// image first, leaving the others as they were.
