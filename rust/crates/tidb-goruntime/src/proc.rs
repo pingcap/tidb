@@ -141,18 +141,30 @@ thread_local! {
     /// `THREAD_ENTERED`'s length as [`reconcile_entered`] last left it (the
     /// stack changes nowhere else until the thread exits).
     static THREAD_ENTERED_LEN: Cell<usize> = const { Cell::new(0) };
+    /// `THREAD_ENTERED`'s bottom runtime id when length is non-zero, so a
+    /// steady-state single-runtime resume skips borrowing the stack `RefCell`.
+    static THREAD_ENTERED_FIRST_ID: Cell<Option<tokio::runtime::Id>> = const { Cell::new(None) };
 }
 
 /// Puts the thread in exactly the runtimes `wanted` names, outermost first:
 /// it leaves those past their common prefix, innermost first, and enters the
 /// rest.
+#[inline]
 fn reconcile_entered(wanted: &[Entered]) {
-    // The common resume: neither the goroutine nor the thread is in any
-    // runtime. One `const` thread-local read skips the stack's lazily
-    // initialized `RefCell` and the comparison.
-    if wanted.is_empty() && THREAD_ENTERED_LEN.get() == 0 {
+    let len = THREAD_ENTERED_LEN.get();
+    // The common resumes: neither the goroutine nor the thread is in any
+    // runtime, or both are already in the same single runtime. One `const`
+    // thread-local read skips the stack's lazily initialized `RefCell`.
+    if wanted.is_empty() && len == 0 {
         return;
     }
+    if wanted.len() == 1 && len == 1 && THREAD_ENTERED_FIRST_ID.get() == Some(wanted[0].id) {
+        return;
+    }
+    reconcile_entered_slow(wanted);
+}
+
+fn reconcile_entered_slow(wanted: &[Entered]) {
     THREAD_ENTERED.with(|thread| {
         let thread = &mut *thread.borrow_mut();
         let common =
@@ -172,6 +184,16 @@ fn reconcile_entered(wanted: &[Entered]) {
             thread.entered.push(ThreadEntered { _guard: guard, handle, id: runtime.id });
         }
         THREAD_ENTERED_LEN.set(thread.entered.len());
+        THREAD_ENTERED_FIRST_ID.set(thread.entered.first().map(|e| e.id));
+    });
+}
+
+fn leave_single_entered() {
+    THREAD_ENTERED.with(|thread| {
+        let thread = &mut *thread.borrow_mut();
+        thread.leave_innermost();
+        THREAD_ENTERED_LEN.set(thread.entered.len());
+        THREAD_ENTERED_FIRST_ID.set(thread.entered.first().map(|e| e.id));
     });
 }
 
@@ -827,8 +849,16 @@ pub fn block_on_in<F: Future>(handle: &tokio::runtime::Handle, future: F) -> F::
         fn drop(&mut self) {
             // SAFETY: the goroutine that entered is the one running.
             let entered = unsafe { &(*self.0).entered };
-            drop(entered.borrow_mut().pop());
-            reconcile_entered(&entered.borrow());
+            let remaining = {
+                let mut guard = entered.borrow_mut();
+                drop(guard.pop());
+                guard.len()
+            };
+            if remaining == 0 && THREAD_ENTERED_LEN.get() == 1 {
+                leave_single_entered();
+            } else {
+                reconcile_entered(&entered.borrow());
+            }
         }
     }
     // Already inside this runtime (the innermost one this goroutine entered,
