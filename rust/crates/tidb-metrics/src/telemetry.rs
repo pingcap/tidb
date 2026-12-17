@@ -39,6 +39,15 @@ pub const LBL_ACCOUNT_LOCK: &str = "account_lock";
 /// Go `TelemetrySQLCTECnt`.
 pub static TELEMETRY_SQL_CTE_CNT: LazyLock<CounterVec> =
     LazyLock::new(|| counter_vec("non_recursive_cte_usage", "Counter of usage of CTE", LBL_CTE_TYPE));
+/// Go session metrics' `TelemetryCTEUsageRecurCTE`.
+pub static TELEMETRY_CTE_USAGE_RECUR_CTE: LazyLock<Counter> =
+    LazyLock::new(|| TELEMETRY_SQL_CTE_CNT.with_label_values(&["recurCTE"]));
+/// Go session metrics' `TelemetryCTEUsageNonRecurCTE`.
+pub static TELEMETRY_CTE_USAGE_NON_RECUR_CTE: LazyLock<Counter> =
+    LazyLock::new(|| TELEMETRY_SQL_CTE_CNT.with_label_values(&["nonRecurCTE"]));
+/// Go session metrics' `TelemetryCTEUsageNotCTE`.
+pub static TELEMETRY_CTE_USAGE_NOT_CTE: LazyLock<Counter> =
+    LazyLock::new(|| TELEMETRY_SQL_CTE_CNT.with_label_values(&["notCTE"]));
 /// Go `TelemetryMultiSchemaChangeCnt`.
 pub static TELEMETRY_MULTI_SCHEMA_CHANGE_CNT: LazyLock<Counter> =
     LazyLock::new(|| counter("multi_schema_change_usage", "Counter of usage of multi-schema change"));

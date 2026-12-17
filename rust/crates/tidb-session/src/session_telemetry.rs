@@ -264,14 +264,13 @@ impl StatementTelemetry {
         if self.internal {
             return;
         }
-        let ti = self.info.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let cte = &m::TELEMETRY_SQL_CTE_CNT;
+        let ti = self.info.lock().unwrap_or_else(PoisonError::into_inner);
         if ti.use_recursive {
-            cte.with_label_values(&["recurCTE"]).inc();
+            m::TELEMETRY_CTE_USAGE_RECUR_CTE.inc();
         } else if ti.use_non_recursive {
-            cte.with_label_values(&["nonRecurCTE"]).inc();
+            m::TELEMETRY_CTE_USAGE_NON_RECUR_CTE.inc();
         } else {
-            cte.with_label_values(&["notCTE"]).inc();
+            m::TELEMETRY_CTE_USAGE_NOT_CTE.inc();
         }
         if ti.use_index_merge {
             m::TELEMETRY_INDEX_MERGE_USAGE.inc();
