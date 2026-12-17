@@ -34,6 +34,7 @@ pub mod proc;
 pub mod sync;
 pub mod deferred_drop;
 mod block_profile;
+mod cgroup;
 mod sched_latency;
 #[allow(unsafe_code)]
 mod golock;

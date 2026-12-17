@@ -2230,8 +2230,37 @@ pub fn gomaxprocs() -> usize {
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
             .filter(|procs| *procs > 0)
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get))
+            .unwrap_or_else(default_gomaxprocs)
     })
+}
+
+/// Go `runtime.defaultGOMAXPROCS`: the CPUs the process may run on, lowered
+/// to its cgroup's CPU limit rounded up (at least 2). Rust's
+/// `available_parallelism` rounds the limit down: a pod limited to 14.23
+/// CPUs ran 14 workers where Go runs 15 Ps.
+fn default_gomaxprocs() -> usize {
+    crate::cgroup::adjust_cgroup_gomaxprocs(cpu_count(), crate::cgroup::cpu_limit())
+}
+
+/// Go `getCPUCount`: the CPUs this thread may run on (`sched_getaffinity`).
+fn cpu_count() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: a zeroed `cpu_set_t` is a valid empty set, and the call
+        // writes at most its size.
+        let count = unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) == 0 {
+                libc::CPU_COUNT(&set)
+            } else {
+                0
+            }
+        };
+        if let Ok(count @ 1..) = usize::try_from(count) {
+            return count;
+        }
+    }
+    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
 }
 
 fn workers() -> &'static Workers {
