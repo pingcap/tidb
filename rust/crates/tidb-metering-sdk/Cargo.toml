@@ -12,17 +12,17 @@ workspace = true
 
 [dependencies]
 tidb-goruntime = { path = "../tidb-goruntime" }
-reqsign = { version = "0.16.5", default-features = false, features = ["services-azblob"] }
 tidb-azure-sdk = { path = "../tidb-azure-sdk" }
 tidb-aws-sdk = { path = "../tidb-aws-sdk" }
 tidb-oss-sdk = { path = "../tidb-oss-sdk" }
-reqwest12 = { package = "reqwest", version = "0.12.24", default-features = false, features = ["rustls-tls"] }
+reqwest = { workspace = true }
+opendal-http-transport-reqwest = "0.60"
 serde.workspace = true
 serde_json.workspace = true
 flate2.workspace = true
 url = "2"
 percent-encoding = "2"
-opendal = { version = "=0.55.0", features = ["services-s3", "services-oss", "services-azblob"] }
+opendal = { version = "0.60", features = ["services-s3", "services-oss", "services-azblob"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "time", "macros"] }
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-ast = { path = "../tidb-ast" }
