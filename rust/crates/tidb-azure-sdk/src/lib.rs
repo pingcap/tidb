@@ -406,6 +406,12 @@ impl AzureStorageCredential {
         static CTX: std::sync::LazyLock<reqsign_core::Context> = std::sync::LazyLock::new(|| {
             reqsign_core::Context::new().with_crypto(reqsign_crypto_rustcrypto::RustCryptoProvider::new())
         });
+        // Go's SAS client appends the token to the request URL, and an empty
+        // one (a custom endpoint given without a query) appends nothing; the
+        // signer refuses an empty SAS as an invalid credential.
+        if matches!(self, Self::SharedAccessSignature(token) if token.is_empty()) {
+            return Ok(request);
+        }
         let (mut parts, body) = request.into_parts();
         reqsign_azure_storage::RequestSigner::new()
             .sign_request(&CTX, &mut parts, Some(&self.to_reqsign()), None)
