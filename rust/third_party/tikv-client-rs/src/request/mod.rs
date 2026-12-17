@@ -160,7 +160,7 @@ mod test {
     use std::time::Duration;
 
     use async_trait::async_trait;
-    use tonic::transport::Channel;
+    use crate::go::transport::Channel;
 
     use super::*;
     use crate::mock::MockKvClient;

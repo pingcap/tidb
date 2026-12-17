@@ -1347,7 +1347,9 @@ impl BatchCommandsWorker {
                 entry.fail(|| Error::StringError("batch client closed".to_owned()));
                 return Ok(submission);
             }
-            reservation = tokio::time::timeout_at(deadline, self.sender.reserve()) => reservation,
+            reservation = crate::go::transport::timeout(
+                deadline.saturating_duration_since(tokio::time::Instant::now()), self.sender.reserve()
+            ) => reservation,
         };
         match reservation {
             Ok(Ok(permit)) => permit.send(entry),
@@ -1911,7 +1913,7 @@ impl BatchCommandsStream {
             event_listener,
             responses,
         );
-        let supervisor = match crate::go::go_local(supervise) {
+        let supervisor = match crate::go::go_transport(supervise) {
             Ok(task) => LoopTask::Go(task),
             Err(supervise) => LoopTask::Tokio(tokio::spawn(supervise)),
         };
@@ -2265,8 +2267,7 @@ impl BatchCommandsDispatcher {
                         ),
                     );
                     let mut last_pending_inspect_at = Instant::now() - initial_inspect_age;
-                    let idle_sleep = tokio::time::sleep_until(idle_deadline);
-                    tokio::pin!(idle_sleep);
+                    let mut idle_sleep = crate::go::transport::sleep_until(idle_deadline);
                     loop {
                         collected.reset();
                         let send_loop_started = Instant::now();
@@ -2299,7 +2300,7 @@ impl BatchCommandsDispatcher {
                                 _ = dispatcher.cancellation.cancelled() => None,
                                 _ = &mut idle_sleep => {
                                     if tokio::time::Instant::now() < idle_deadline {
-                                        idle_sleep.as_mut().reset(idle_deadline);
+                                        idle_sleep = crate::go::transport::sleep_until(idle_deadline);
                                         continue;
                                     }
                                     idle = true;
@@ -2397,8 +2398,8 @@ impl BatchCommandsDispatcher {
                 crate::stats::increment_batch_send_loop_panic();
             }
         };
-        let task = if local {
-            match crate::go::go_local(send_loop) {
+        let task = if local || crate::go::transport::shared().is_some() {
+            match crate::go::go_transport(send_loop) {
                 Ok(task) => LoopTask::Go(task),
                 Err(send_loop) => LoopTask::Tokio(tokio::spawn(send_loop)),
             }
@@ -3448,8 +3449,8 @@ mod tests {
     async fn slow_pending_request_lines_are_per_connection_with_progress() {
         crate::logutil::test_capture::install();
         let clients = vec![
-            TikvClient::new(Channel::from_static("http://127.0.0.1:1").connect_lazy()),
-            TikvClient::new(Channel::from_static("http://127.0.0.1:2").connect_lazy()),
+            TikvClient::new(Channel::from_static("http://127.0.0.1:1").connect_lazy().into()),
+            TikvClient::new(Channel::from_static("http://127.0.0.1:2").connect_lazy().into()),
         ];
         let dispatcher = BatchCommandsDispatcher::new_with_concurrency(
             KvRpcClient::new(clients, Duration::from_secs(1)),
@@ -3519,8 +3520,8 @@ mod tests {
     #[tokio::test]
     async fn source_test_limit_concurrency() {
         let clients = vec![
-            TikvClient::new(Channel::from_static("http://127.0.0.1:1").connect_lazy()),
-            TikvClient::new(Channel::from_static("http://127.0.0.1:2").connect_lazy()),
+            TikvClient::new(Channel::from_static("http://127.0.0.1:1").connect_lazy().into()),
+            TikvClient::new(Channel::from_static("http://127.0.0.1:2").connect_lazy().into()),
         ];
         let dispatcher = BatchCommandsDispatcher::new_with_concurrency(
             KvRpcClient::new(clients, Duration::from_secs(1)),
@@ -3573,8 +3574,8 @@ mod tests {
     #[tokio::test]
     async fn source_test_send_when_reconnect() {
         let clients = vec![
-            TikvClient::new(Channel::from_static("http://127.0.0.1:1").connect_lazy()),
-            TikvClient::new(Channel::from_static("http://127.0.0.1:2").connect_lazy()),
+            TikvClient::new(Channel::from_static("http://127.0.0.1:1").connect_lazy().into()),
+            TikvClient::new(Channel::from_static("http://127.0.0.1:2").connect_lazy().into()),
         ];
         let dispatcher = BatchCommandsDispatcher::new_with_concurrency(
             KvRpcClient::new(clients, Duration::from_secs(1)),
@@ -3670,7 +3671,7 @@ mod tests {
     async fn source_request_deadline_includes_waiting_for_queue_capacity() {
         let client = KvRpcClient::new(
             vec![TikvClient::new(
-                Channel::from_static("http://127.0.0.1:1").connect_lazy(),
+                Channel::from_static("http://127.0.0.1:1").connect_lazy().into(),
             )],
             Duration::from_secs(1),
         );
@@ -3712,7 +3713,7 @@ mod tests {
     async fn source_close_interrupts_waiting_for_queue_capacity() {
         let client = KvRpcClient::new(
             vec![TikvClient::new(
-                Channel::from_static("http://127.0.0.1:1").connect_lazy(),
+                Channel::from_static("http://127.0.0.1:1").connect_lazy().into(),
             )],
             Duration::from_secs(1),
         );
@@ -3924,7 +3925,7 @@ mod tests {
     #[tokio::test]
     async fn source_batch_dispatcher_construction_uses_client_configuration() {
         let clients = vec![TikvClient::new(
-            Channel::from_static("http://127.0.0.1:1").connect_lazy(),
+            Channel::from_static("http://127.0.0.1:1").connect_lazy().into(),
         )];
         let client = KvRpcClient::new(clients, Duration::from_secs(1));
         let mut config = crate::config::TiKvClient::default();
@@ -3943,7 +3944,7 @@ mod tests {
     async fn source_epoch_retires_only_the_recovery_leader_when_reopen_cannot_finish() {
         let client = KvRpcClient::new(
             vec![TikvClient::new(
-                Channel::from_static("http://127.0.0.1:1").connect_lazy(),
+                Channel::from_static("http://127.0.0.1:1").connect_lazy().into(),
             )],
             Duration::from_secs(1),
         );
@@ -4322,7 +4323,7 @@ mod tests {
     async fn source_test_send_request_async_and_close_client_on_handle() {
         let client = KvRpcClient::new(
             vec![TikvClient::new(
-                Channel::from_static("http://127.0.0.1:1").connect_lazy(),
+                Channel::from_static("http://127.0.0.1:1").connect_lazy().into(),
             )],
             Duration::from_secs(1),
         );
@@ -4349,7 +4350,7 @@ mod tests {
     async fn source_idle_batch_worker_retires_its_pool_before_the_next_submission() {
         let client = KvRpcClient::new(
             vec![TikvClient::new(
-                Channel::from_static("http://127.0.0.1:1").connect_lazy(),
+                Channel::from_static("http://127.0.0.1:1").connect_lazy().into(),
             )],
             Duration::from_secs(1),
         )
@@ -4379,7 +4380,7 @@ mod tests {
     async fn the_homes_of_a_store_serve_one_queue() {
         let pool = || {
             KvRpcClient::new(
-                vec![TikvClient::new(Channel::from_static("http://127.0.0.1:1").connect_lazy())],
+                vec![TikvClient::new(Channel::from_static("http://127.0.0.1:1").connect_lazy().into())],
                 Duration::from_secs(1),
             )
             .with_connection_info("127.0.0.1:1".to_owned(), 1)
@@ -4431,7 +4432,7 @@ mod tests {
         let dispatcher = Arc::new(BatchCommandsDispatcher::new(
             KvRpcClient::new(
                 vec![TikvClient::new(
-                    Channel::from_static("http://127.0.0.1:1").connect_lazy(),
+                    Channel::from_static("http://127.0.0.1:1").connect_lazy().into(),
                 )],
                 Duration::from_secs(1),
             ),
@@ -4821,7 +4822,7 @@ mod tests {
     async fn source_send_loop_recovers_panics_and_keeps_collecting() {
         let client = KvRpcClient::new(
             vec![TikvClient::new(
-                Channel::from_static("http://127.0.0.1:1").connect_lazy(),
+                Channel::from_static("http://127.0.0.1:1").connect_lazy().into(),
             )],
             Duration::from_secs(1),
         );
@@ -4871,7 +4872,7 @@ mod tests {
             .await
             .unwrap();
         let dispatcher = Arc::new(BatchCommandsDispatcher::new(
-            KvRpcClient::new(vec![TikvClient::new(channel)], Duration::from_secs(1)),
+            KvRpcClient::new(vec![TikvClient::new(channel.into())], Duration::from_secs(1)),
             4,
         ));
         let worker = dispatcher.clone().spawn_worker(&crate::config::TiKvClient::default());
@@ -4899,7 +4900,7 @@ mod tests {
             .await
             .unwrap();
         let dispatcher = Arc::new(BatchCommandsDispatcher::new(
-            KvRpcClient::new(vec![TikvClient::new(channel)], Duration::from_secs(1)),
+            KvRpcClient::new(vec![TikvClient::new(channel.into())], Duration::from_secs(1)),
             4,
         ));
         dispatcher
@@ -4965,7 +4966,7 @@ mod tests {
     async fn source_go_integration_tests_health_feedback_test_TestGetHealthFeedback() {
         let client = KvRpcClient::new(
             vec![TikvClient::new(
-                Channel::from_static("http://127.0.0.1:1").connect_lazy(),
+                Channel::from_static("http://127.0.0.1:1").connect_lazy().into(),
             )],
             Duration::from_secs(1),
         );
@@ -5090,8 +5091,8 @@ mod tests {
 
         let client = KvRpcClient::new(
             vec![
-                TikvClient::new(channel.clone()),
-                TikvClient::new(channel.clone()),
+                TikvClient::new(channel.clone().into()),
+                TikvClient::new(channel.clone().into()),
             ],
             Duration::from_secs(1),
         );
@@ -5142,7 +5143,7 @@ mod tests {
         );
 
         let direct_client = KvRpcClient::new(
-            vec![TikvClient::new(channel.clone())],
+            vec![TikvClient::new(channel.clone().into())],
             Duration::from_secs(1),
         )
         .with_batch_worker(&config);

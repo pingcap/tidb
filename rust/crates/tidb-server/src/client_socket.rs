@@ -25,7 +25,7 @@ use std::time::Duration;
 /// One accepted client connection.
 ///
 /// On a goroutine (`tidb_goruntime::proc`) its blocking reads and writes wait
-/// through the worker's netpoller, as Go's `net.Conn` does, instead of
+/// through the shared netpoller, as Go's `net.Conn` does, instead of
 /// blocking the worker thread; the socket's read and write timeouts still
 /// apply. On a plain thread they block, as std's do.
 pub struct ClientSocket {

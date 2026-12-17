@@ -16,14 +16,11 @@
 //! `GOMAXPROCS` worker threads, so a hand-off between two goroutines is a
 //! user-space switch instead of a kernel park and wake.
 //!
-//! A goroutine is a stackful coroutine run as a task of its worker's tokio
-//! current-thread runtime. Code in it is ordinary synchronous Rust;
-//! [`block_on`] polls a future in place and, while the future is pending,
-//! suspends the goroutine (the task returns pending) so the worker runs
-//! others. Goroutines, their TiKV transports, timers and sockets are tasks
-//! of one runtime, so waking one from another is a local queue push. Code
-//! that would block the thread on a runtime (`Runtime::block_on`) goes
-//! through [`GoBlockOn`] or [`block_on_in`] instead.
+//! A goroutine is a stackful coroutine. [`block_on`] polls a future on its
+//! stack, suspending the goroutine while pending. Workers run those stacks
+//! and stealable Send futures directly. Any idle worker can wait in the
+//! shared netpoller. Tokio is available for background clients through
+//! [`background_runtime`] and [`GoBlockOn`].
 //!
 //! Unlike Go, a goroutine stays on the worker it started on. Rust code holds
 //! `!Send` state across blocking calls (lock guards, thread-local borrows,
@@ -488,12 +485,11 @@ fn park_on<F: Future>(mut future: Pin<&mut F>) -> F::Output {
 pub fn block_on_until<F: Future>(future: F, deadline: std::time::Instant) -> Option<F::Output> {
     let mut future = std::pin::pin!(future);
     if is_goroutine() {
-        let sleep = tokio::time::Instant::from_std(deadline);
-        return block_on_in(&worker_handle(), async {
+        return block_on(async {
             tokio::select! {
                 biased;
                 output = future => Some(output),
-                () = tokio::time::sleep_until(sleep) => None,
+                () = WorkerSleep::until(deadline) => None,
             }
         });
     }
@@ -515,184 +511,61 @@ pub fn block_on_until<F: Future>(future: F, deadline: std::time::Instant) -> Opt
     })
 }
 
-/// Go's `time.NewTimer(wait).C` for a short wait (sub-millisecond, such as
-/// client-go's batch wait): the timer lives on the goroutine's worker, as
-/// Go's lives on its P (`p.timers`): the worker checks it on every turn and
-/// an idle worker parks until it fires (a kernel timer ends the park, as
-/// Go's `netpoll(delay)` does), where tokio's wheel would round the wait up
-/// to a millisecond and a timer thread would fire it through a thread wake
-/// (~20 us late). Off a worker it is a tokio sleep.
+/// Go's `time.NewTimer(wait).C`. The first poll picks a worker's timer
+/// queue. A transport future may subsequently move or be cancelled elsewhere.
 pub fn sleep_on_worker(wait: std::time::Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-    let on_worker = SCHED.with(|sched| sched.get().is_some()) && is_goroutine();
-    if !on_worker {
-        return Box::pin(tokio::time::sleep(wait));
-    }
-    Box::pin(WorkerSleep { deadline: nanotime().saturating_add(u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX)), id: None })
+    Box::pin(WorkerSleep::new(wait))
 }
 
-/// The worker's kernel timer (Go `netpoll`'s timeout): an `EVFILT_TIMER`
-/// kqueue on macOS, a `timerfd` on Linux, registered with the worker's
-/// reactor so its park ends at the earliest short timer.
-mod worker_timer {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-    use std::task::{Context, Poll};
+type TimerKey = (u64, u64);
 
-    pub(super) struct TimerFd {
-        fd: tokio::io::unix::AsyncFd<OwnedFd>,
-        /// The deadline the kernel timer is armed for (0: disarmed).
-        armed: std::cell::Cell<u64>,
+#[derive(Default)]
+struct Timers {
+    queue: parking_lot::Mutex<std::collections::BTreeMap<TimerKey, Waker>>,
+    // Zero for the empty queue. A scheduler turn usually needs just this load.
+    first: AtomicU64,
+}
+
+impl Timers {
+    fn update(&self, queue: &std::collections::BTreeMap<TimerKey, Waker>) {
+        self.first.store(queue.first_key_value().map_or(0, |(key, _)| key.0), Ordering::Release);
     }
 
-    impl TimerFd {
-        /// `None` off macOS and Linux, or when the descriptor cannot be made.
-        pub(super) fn new() -> Option<Self> {
-            let raw = create()?;
-            // SAFETY: `create` returned a fresh descriptor this owns.
-            let owned = unsafe { OwnedFd::from_raw_fd(raw) };
-            let fd = tokio::io::unix::AsyncFd::with_interest(owned, tokio::io::Interest::READABLE).ok()?;
-            Some(Self { fd, armed: std::cell::Cell::new(0) })
-        }
+    fn remaining(&self) -> Option<std::time::Duration> {
+        let first = self.first.load(Ordering::Acquire);
+        (first != 0).then(|| std::time::Duration::from_nanos(first.saturating_sub(nanotime())))
+    }
 
-        pub(super) fn arm(&self, deadline: u64, now: u64) {
-            if self.armed.get() == deadline {
+    fn fire(&self) {
+        while self.remaining() == Some(std::time::Duration::ZERO) {
+            let mut queue = self.queue.lock();
+            if queue.first_key_value().is_none_or(|(key, _)| key.0 > nanotime()) {
                 return;
             }
-            if set(self.fd.get_ref().as_raw_fd(), deadline.saturating_sub(now).max(1)) {
-                self.armed.set(deadline);
-            }
+            let (_, waker) = queue.pop_first().unwrap();
+            self.update(&queue);
+            drop(queue);
+            waker.wake();
         }
-
-        pub(super) fn disarm(&self) {
-            if self.armed.replace(0) != 0 {
-                clear(self.fd.get_ref().as_raw_fd());
-            }
-        }
-
-        /// Whether the armed timer fired; else the readiness wakes `cx`.
-        pub(super) fn poll_fired(&self, cx: &mut Context<'_>) -> bool {
-            loop {
-                let mut guard = match self.fd.poll_read_ready(cx) {
-                    Poll::Ready(Ok(guard)) => guard,
-                    Poll::Ready(Err(_)) => return true,
-                    Poll::Pending => return false,
-                };
-                if drain(self.fd.get_ref().as_raw_fd()) {
-                    self.armed.set(0);
-                    return true;
-                }
-                guard.clear_ready();
-            }
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    fn create() -> Option<RawFd> {
-        // SAFETY: no preconditions.
-        let kq = unsafe { libc::kqueue() };
-        if kq < 0 {
-            return None;
-        }
-        // SAFETY: `kq` is a descriptor this call made.
-        unsafe { libc::fcntl(kq, libc::F_SETFD, libc::FD_CLOEXEC) };
-        Some(kq)
-    }
-
-    #[cfg(target_os = "macos")]
-    fn change(kq: RawFd, flags: u16, nanos: u64) -> bool {
-        let event = libc::kevent {
-            ident: 1,
-            filter: libc::EVFILT_TIMER,
-            flags,
-            // NOTE_CRITICAL: no coalescing, or a 100 us wait takes ~170 us
-            // (Go's timer here takes ~120 us; this one ~120 us).
-            fflags: libc::NOTE_NSECONDS | libc::NOTE_CRITICAL,
-            data: isize::try_from(nanos).unwrap_or(isize::MAX),
-            udata: std::ptr::null_mut(),
-        };
-        // SAFETY: one valid change, no event list.
-        unsafe { libc::kevent(kq, &event, 1, std::ptr::null_mut(), 0, std::ptr::null()) == 0 }
-    }
-
-    #[cfg(target_os = "macos")]
-    fn set(kq: RawFd, nanos: u64) -> bool {
-        change(kq, libc::EV_ADD | libc::EV_ONESHOT, nanos)
-    }
-
-    #[cfg(target_os = "macos")]
-    fn clear(kq: RawFd) {
-        change(kq, libc::EV_DELETE, 0);
-    }
-
-    #[cfg(target_os = "macos")]
-    fn drain(kq: RawFd) -> bool {
-        // SAFETY: a zeroed kevent is a valid output slot.
-        let mut event: libc::kevent = unsafe { std::mem::zeroed() };
-        let zero = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        // SAFETY: one output slot, a zero timeout.
-        unsafe { libc::kevent(kq, std::ptr::null(), 0, &mut event, 1, &zero) > 0 }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn create() -> Option<RawFd> {
-        // SAFETY: no preconditions.
-        let fd = unsafe { libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_NONBLOCK | libc::TFD_CLOEXEC) };
-        (fd >= 0).then_some(fd)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn settime(fd: RawFd, nanos: u64) -> bool {
-        let value = libc::itimerspec {
-            it_interval: libc::timespec { tv_sec: 0, tv_nsec: 0 },
-            it_value: libc::timespec {
-                tv_sec: libc::time_t::try_from(nanos / 1_000_000_000).unwrap_or(libc::time_t::MAX),
-                tv_nsec: libc::c_long::try_from(nanos % 1_000_000_000).unwrap_or(0),
-            },
-        };
-        // SAFETY: a valid timer descriptor and spec.
-        unsafe { libc::timerfd_settime(fd, 0, &value, std::ptr::null_mut()) == 0 }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn set(fd: RawFd, nanos: u64) -> bool {
-        settime(fd, nanos)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn clear(fd: RawFd) {
-        settime(fd, 0);
-    }
-
-    #[cfg(target_os = "linux")]
-    fn drain(fd: RawFd) -> bool {
-        let mut expirations = 0u64;
-        // SAFETY: an 8-byte buffer, as timerfd reads.
-        unsafe { libc::read(fd, std::ptr::from_mut(&mut expirations).cast(), 8) == 8 }
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    fn create() -> Option<RawFd> {
-        None
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    fn set(_: RawFd, _: u64) -> bool {
-        false
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    fn clear(_: RawFd) {}
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    fn drain(_: RawFd) -> bool {
-        false
     }
 }
 
-/// [`sleep_on_worker`]'s timer.
-struct WorkerSleep {
+/// A cancellable scheduler timer for I/O drivers.
+pub struct WorkerSleep {
     deadline: u64,
-    /// The registration in the worker's timers, once polled.
-    id: Option<u64>,
+    registration: Option<(Arc<Timers>, TimerKey)>,
+}
+
+impl WorkerSleep {
+    /// Expire after the given duration.
+    pub fn new(wait: std::time::Duration) -> Self {
+        let nanos = u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX);
+        Self { deadline: nanotime().saturating_add(nanos), registration: None }
+    }
+
+    fn until(at: std::time::Instant) -> Self {
+        Self::new(at.saturating_duration_since(std::time::Instant::now()))
+    }
 }
 
 impl Future for WorkerSleep {
@@ -700,48 +573,44 @@ impl Future for WorkerSleep {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         if nanotime() >= self.deadline {
-            self.as_mut().deregister();
             return Poll::Ready(());
         }
-        let deadline = self.deadline;
-        let id = SCHED.with(|sched| {
-            let sched = sched.get().expect("a goroutine's worker");
-            let mut timers = sched.timers.borrow_mut();
-            match self.id.and_then(|id| timers.iter_mut().find(|timer| timer.0 == id)) {
-                Some(timer) => {
-                    if !timer.2.will_wake(cx.waker()) {
-                        timer.2 = cx.waker().clone();
-                    }
-                    timer.0
-                }
-                None => {
-                    static NEXT_TIMER: AtomicU64 = AtomicU64::new(0);
-                    let id = NEXT_TIMER.fetch_add(1, Ordering::Relaxed);
-                    timers.push((id, deadline, cx.waker().clone()));
-                    id
-                }
+        if let Some((timers, key)) = &self.registration {
+            let mut queue = timers.queue.lock();
+            let Some(waker) = queue.get_mut(key) else { return Poll::Ready(()) };
+            if !waker.will_wake(cx.waker()) {
+                let old = std::mem::replace(waker, cx.waker().clone());
+                drop(queue);
+                drop(old);
             }
-        });
-        self.id = Some(id);
-        Poll::Pending
-    }
-}
-
-impl WorkerSleep {
-    fn deregister(self: Pin<&mut Self>) {
-        if let Some(id) = self.get_mut().id.take() {
-            SCHED.with(|sched| {
-                if let Some(sched) = sched.get() {
-                    sched.timers.borrow_mut().retain(|timer| timer.0 != id);
-                }
-            });
+        } else {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let key = (self.deadline, NEXT.fetch_add(1, Ordering::Relaxed));
+            let shared = WORKER.with(|w| w.get().map(|w| Arc::clone(&w.shared)));
+            let owner = shared.as_ref().unwrap_or_else(|| &workers().shared[0]);
+            let timers = &owner.timers;
+            let mut queue = timers.queue.lock();
+            queue.insert(key, cx.waker().clone());
+            timers.update(&queue);
+            drop(queue);
+            self.registration = Some((Arc::clone(timers), key));
+            if shared.is_none() {
+                owner.wake_worker();
+            }
         }
+        Poll::Pending
     }
 }
 
 impl Drop for WorkerSleep {
     fn drop(&mut self) {
-        Pin::new(self).deregister();
+        if let Some((timers, key)) = self.registration.take() {
+            let mut queue = timers.queue.lock();
+            let removed = queue.remove(&key);
+            timers.update(&queue);
+            drop(queue);
+            drop(removed);
+        }
     }
 }
 
@@ -761,7 +630,7 @@ pub fn yield_now() {
 
 /// Go's preemption of a goroutine that runs past its time slice (10 ms,
 /// `forcePreemptNS`): a goroutine that has run that long since it was last
-/// resumed yields, so the others on its worker (and the worker's netpoller)
+/// resumed yields, so the others on its worker (and the netpoller)
 /// run. Called at operator boundaries; free off a goroutine.
 pub fn preempt_point() {
     let running = running();
@@ -799,8 +668,7 @@ pub fn maybe_grow<R>(red_zone: usize, stack_size: usize, callback: impl FnOnce()
 #[track_caller]
 pub fn sleep(duration: std::time::Duration) {
     if is_goroutine() {
-        let deadline = tokio::time::Instant::now() + duration;
-        block_on_in(&worker_handle(), async move { tokio::time::sleep_until(deadline).await });
+        block_on(WorkerSleep::new(duration));
     } else {
         std::thread::sleep(duration);
     }
@@ -888,160 +756,9 @@ pub enum Interest {
     Write,
 }
 
-/// The reactor of the worker the calling goroutine runs on; `None` off a
-/// goroutine. What a client that keeps per-thread transports uses to keep a
-/// goroutine's requests on its worker.
-#[must_use]
-pub fn worker_reactor() -> Option<tokio::runtime::Handle> {
-    is_goroutine().then(worker_handle)
-}
-
-/// Go's netpoller entry for one descriptor (`runtime.pollDesc`): registered
-/// with the reactor of the worker that first waits on it, deregistered on
-/// drop, which must come before the descriptor closes.
-pub struct Fd {
-    raw: std::os::fd::RawFd,
-    registration: OnceLock<tokio::io::unix::AsyncFd<std::os::fd::RawFd>>,
-    /// The read and write deadline timers (Go `pollDesc.rt`/`wt`), kept
-    /// armed between waits and reset for the next: a timer armed afresh on
-    /// an empty wheel makes tokio wake its own driver (a `kevent` while the
-    /// worker runs, and a spurious wake at its next park), where moving an
-    /// armed one to a later deadline touches nothing.
-    deadline_timers: [Mutex<Option<Pin<Box<tokio::time::Sleep>>>>; 2],
-}
-
-impl Fd {
-    /// An entry for `raw`, registered on first wait.
-    #[must_use]
-    pub fn new(raw: std::os::fd::RawFd) -> Self {
-        Self { raw, registration: OnceLock::new(), deadline_timers: [Mutex::new(None), Mutex::new(None)] }
-    }
-
-    fn registration(&self) -> std::io::Result<&tokio::io::unix::AsyncFd<std::os::fd::RawFd>> {
-        if let Some(registration) = self.registration.get() {
-            return Ok(registration);
-        }
-        let registration = tokio::io::unix::AsyncFd::with_interest(
-            self.raw,
-            tokio::io::Interest::READABLE | tokio::io::Interest::WRITABLE,
-        )?;
-        // A racing first wait registered it already: keep that one.
-        Ok(self.registration.get_or_init(|| registration))
-    }
-
-    /// Go `pollDesc.waitRead`/`waitWrite` around a non-blocking `io`: runs
-    /// `io` whenever the descriptor is ready until it returns anything but
-    /// `WouldBlock`. Ends with `TimedOut` once `deadline` passes and with
-    /// `Interrupted` when `interrupt` is notified; the caller decides
-    /// whether to wait again.
-    ///
-    /// # Errors
-    ///
-    /// `io`'s error, the registration's, `TimedOut` or `Interrupted`.
-    ///
-    /// # Panics
-    ///
-    /// Called off a goroutine.
-    pub fn wait_io<R>(
-        &self,
-        interest: Interest,
-        deadline: Option<std::time::Instant>,
-        interrupt: Option<&tokio::sync::Notify>,
-        io: impl FnMut() -> std::io::Result<R>,
-    ) -> std::io::Result<R> {
-        self.wait_io_drained(interest, deadline, interrupt, io, |_| false)
-    }
-
-    /// [`Self::wait_io`] for a read into `len` bytes. A read that returned
-    /// some bytes but fewer than `len` drained the socket, so its readiness
-    /// is cleared then (tokio's `PollEvented::poll_read` does the same; the
-    /// kqueue/epoll registration is edge-triggered, so bytes arriving later
-    /// raise a new event): the next wait parks on the netpoller at once
-    /// instead of first paying a read that would block.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::wait_io`].
-    ///
-    /// # Panics
-    ///
-    /// Called off a goroutine.
-    pub fn wait_read(
-        &self,
-        deadline: Option<std::time::Instant>,
-        interrupt: Option<&tokio::sync::Notify>,
-        len: usize,
-        io: impl FnMut() -> std::io::Result<usize>,
-    ) -> std::io::Result<usize> {
-        self.wait_io_drained(Interest::Read, deadline, interrupt, io, |read| (1..len).contains(read))
-    }
-
-    fn wait_io_drained<R>(
-        &self,
-        interest: Interest,
-        deadline: Option<std::time::Instant>,
-        interrupt: Option<&tokio::sync::Notify>,
-        mut io: impl FnMut() -> std::io::Result<R>,
-        drained: impl Fn(&R) -> bool,
-    ) -> std::io::Result<R> {
-        assert!(is_goroutine(), "Fd::wait_io outside a goroutine");
-        let handle = worker_handle();
-        let registration = {
-            let _entered = handle.enter();
-            self.registration()?
-        };
-        let timer_slot = &self.deadline_timers[usize::from(matches!(interest, Interest::Write))];
-        let interest = match interest {
-            Interest::Read => tokio::io::Interest::READABLE,
-            Interest::Write => tokio::io::Interest::WRITABLE,
-        };
-        block_on_in(&handle, async {
-            let ready = async {
-                loop {
-                    let mut guard = registration.ready(interest).await?;
-                    // `try_io` clears the readiness when `io` would block.
-                    if let Ok(result) = guard.try_io(|_| io()) {
-                        if result.as_ref().is_ok_and(&drained) {
-                            guard.clear_ready();
-                        }
-                        return result;
-                    }
-                }
-            };
-            let mut timer = deadline.map(|deadline| {
-                match timer_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
-                    Some(mut timer) => {
-                        timer.as_mut().reset(deadline.into());
-                        timer
-                    }
-                    None => Box::pin(tokio::time::sleep_until(deadline.into())),
-                }
-            });
-            let expired = async {
-                match timer.as_mut() {
-                    Some(timer) => timer.as_mut().await,
-                    None => std::future::pending().await,
-                }
-            };
-            let interrupted = async {
-                match interrupt {
-                    Some(interrupt) => interrupt.notified().await,
-                    None => std::future::pending().await,
-                }
-            };
-            let result = tokio::select! {
-                biased;
-                result = ready => result,
-                () = interrupted => Err(std::io::ErrorKind::Interrupted.into()),
-                () = expired => Err(std::io::ErrorKind::TimedOut.into()),
-            };
-            if let Some(timer) = timer {
-                *timer_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(timer);
-            }
-            result
-        })
-    }
-}
+mod netpoll;
+pub use netpoll::{Fd, TcpStream};
+use netpoll::netpoll;
 
 /// A started goroutine: [`JoinHandle::join`] waits for it (suspending a
 /// goroutine caller). Dropping it detaches the goroutine, as Go's `go` does.
@@ -1172,6 +889,7 @@ where
 
 /// One worker's state that spawners on other threads reach.
 struct Shared {
+    timers: Arc<Timers>,
     /// Go's global run queue for this worker: goroutines started ([`spawn`])
     /// or woken from other threads.
     inject: Mutex<VecDeque<Inject>>,
@@ -1253,7 +971,7 @@ fn steal_after_ns() -> u64 {
 /// What sysmon reads of a worker thread.
 struct WorkerThread {
     cpu: ThreadCpu,
-    parking: Arc<Parking>,
+    parking: Parking,
 }
 
 /// Non-zero epoch bias (10 years in nanoseconds) added to [`nanotime`] so
@@ -1428,7 +1146,6 @@ fn clock_ms() -> u64 {
 
 /// The worker thread's own state, for goroutines running on it.
 struct Local {
-    handle: tokio::runtime::Handle,
     shared: Arc<Shared>,
 }
 
@@ -1436,144 +1153,55 @@ thread_local! {
     static WORKER: std::cell::OnceCell<Local> = const { std::cell::OnceCell::new() };
 }
 
-/// The netpoller of the worker the calling goroutine runs on.
-fn worker_handle() -> tokio::runtime::Handle {
-    WORKER.with(|worker| worker.get().expect("goroutine worker").handle.clone())
+/// A small, process-wide runtime for SDKs, blocking DNS lookups and other
+/// background clients. Entering its context never drives it on a worker.
+pub fn background_runtime() -> std::io::Result<Arc<tokio::runtime::Runtime>> {
+    static RUNTIME: OnceLock<Result<Arc<tokio::runtime::Runtime>, String>> = OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(gomaxprocs().min(2))
+            .thread_name("tidb-background")
+            .enable_all()
+            .build()
+            .map(Arc::new)
+            .map_err(|err| err.to_string())
+    }).clone().map_err(std::io::Error::other)
 }
 
-/// Go's `schedule` loop for one worker: its goroutines are tasks of the
-/// worker's current-thread runtime, so a hand-off between a goroutine and
-/// the tasks it waits on (its TiKV transport, a timer, its socket) is a
-/// local queue push, never a kernel wake.
-/// Go `wakep`'s rule for one worker: a goroutine woken from another thread
-/// costs that thread a kernel wake only when it has parked (Go wakes an idle
-/// P, never a running one). tokio's current-thread runtime unparks its
-/// driver on every remote wake of its root future, a kqueue/eventfd syscall
-/// even while the thread is busy running goroutines; the worker's root
-/// future is polled under this waker instead, which records the wake and
-/// passes it to the runtime only while the worker is parked.
-///
-/// The worker publishes `parked` from its `before_park` hook and then
-/// re-checks `pending`; a waker publishes `pending` and then checks
-/// `parked`. Both are sequentially consistent, so at least one side sees
-/// the other: the worker does not sleep through a wake (Go's `spinning`
-/// and `npidle` handshake).
-#[derive(Default)]
+const RUNNING_WORKER: u8 = 0;
+const PARKED: u8 = 1;
+const POLLING: u8 = 2;
+
+/// Publish the sleep primitive before checking pending. The waker publishes
+/// pending before reading state. SeqCst ensures one side sees the other.
+/// A busy worker pays no syscall and repeated wakes coalesce.
 struct Parking {
-    /// From the worker's `before_park` hook until its `after_unpark` hook.
-    parked: AtomicBool,
-    /// A goroutine was woken since the worker last polled them.
+    state: AtomicU8,
     pending: AtomicBool,
-    /// The runtime's latest waker of the worker's root future.
-    root: Mutex<Option<Waker>>,
-    /// The root future gave up its turn with goroutines still runnable: the
-    /// runtime should poll it again without parking.
-    rerun: AtomicBool,
+    thread: std::thread::Thread,
 }
 
 impl Parking {
-    /// The `before_park` hook, on the worker: a wake that arrived while the
-    /// worker was running is passed on now, which on the worker's own
-    /// thread only marks the root future woken, so the runtime polls it
-    /// again instead of parking.
-    fn before_park(&self) {
-        self.parked.store(true, Ordering::SeqCst);
-        if self.pending.load(Ordering::SeqCst) {
-            self.wake_root();
+    fn wake(&self) {
+        if !self.pending.swap(true, Ordering::SeqCst) {
+            match self.state.load(Ordering::SeqCst) {
+                POLLING => netpoll().interrupt(),
+                PARKED => self.thread.unpark(),
+                _ => {}
+            }
         }
     }
-
-    fn wake_root(&self) {
-        if let Some(root) = self.root.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
-            root.wake_by_ref();
-        }
-    }
-
-    /// The `after_unpark` hook.
-    fn after_unpark(&self) {
-        self.parked.store(false, Ordering::SeqCst);
-    }
-}
-
-impl Wake for Parking {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        if self.pending.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        if self.parked.load(Ordering::SeqCst) {
-            self.wake_root();
-        }
-    }
-}
-
-/// A worker's root future under its [`Parking`] waker.
-struct Parked<F> {
-    future: Pin<Box<F>>,
-    parking: Arc<Parking>,
-    waker: Waker,
-    /// The root waker last published to [`Parking::root`]: the worker
-    /// compares against its own copy, so the shared slot, which wakers on
-    /// other threads lock, is locked only when the waker changes.
-    published: Option<Waker>,
-}
-
-impl<F: Future> Future for Parked<F> {
-    type Output = F::Output;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
-        if !self.published.as_ref().is_some_and(|published| published.will_wake(cx.waker())) {
-            let waker = cx.waker().clone();
-            *self.parking.root.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(waker.clone());
-            self.published = Some(waker);
-        }
-        // Cleared before polling: a wake from here on is seen by the next
-        // `before_park`.
-        self.parking.pending.store(false, Ordering::SeqCst);
-        let this = &mut *self;
-        let polled = this.future.as_mut().poll(&mut Context::from_waker(&this.waker));
-        if polled.is_pending() && this.parking.rerun.swap(false, Ordering::Relaxed) {
-            // The runtime's own waker: it runs its tasks and polls I/O
-            // without parking, then polls the root again.
-            cx.waker().wake_by_ref();
-        }
-        polled
-    }
-}
-
-/// A current-thread runtime that wakes by [`Parking`]'s rule.
-fn parked_runtime() -> (tokio::runtime::Runtime, Arc<Parking>) {
-    let parking = Arc::new(Parking::default());
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .on_thread_park({
-            let parking = Arc::clone(&parking);
-            move || parking.before_park()
-        })
-        .on_thread_unpark({
-            let parking = Arc::clone(&parking);
-            move || parking.after_unpark()
-        })
-        .build()
-        .expect("goroutine worker runtime");
-    (runtime, parking)
-}
-
-/// Runs `future` with its spawned local tasks on `runtime`, under `parking`.
-fn run_parked<F: Future>(runtime: &tokio::runtime::Runtime, parking: Arc<Parking>, future: F) -> F::Output {
-    let local = tokio::task::LocalSet::new();
-    let waker = Waker::from(Arc::clone(&parking));
-    runtime.block_on(Parked { future: Box::pin(local.run_until(future)), parking, waker, published: None })
 }
 
 fn run_worker(shared: Arc<Shared>) {
-    let (runtime, parking) = parked_runtime();
-    let _ = shared.thread.set(WorkerThread { cpu: ThreadCpu::current(), parking: Arc::clone(&parking) });
+    let parking = Parking {
+        state: AtomicU8::new(RUNNING_WORKER),
+        pending: AtomicBool::new(false),
+        thread: std::thread::current(),
+    };
+    let _ = shared.thread.set(WorkerThread { cpu: ThreadCpu::current(), parking });
     WORKER.with(|worker| {
-        let _ = worker.set(Local { handle: runtime.handle().clone(), shared: Arc::clone(&shared) });
+        let _ = worker.set(Local { shared: Arc::clone(&shared) });
     });
     SCHED.with(|sched| {
         let _ = sched.set(LocalSched {
@@ -1581,10 +1209,8 @@ fn run_worker(shared: Arc<Shared>) {
             runnext: UnsafeCell::new(None),
             spare: Cell::new(None),
             picks: Cell::new(0),
-            in_run: Cell::new(false),
             polling: Cell::new(false),
-            timers: RefCell::new(Vec::new()),
-            timer_fd: std::cell::OnceCell::new(),
+            armed_io: Cell::new(false),
             idle_since: Cell::new(0),
             inject_spare: RefCell::new(VecDeque::new()),
             shared,
@@ -1600,8 +1226,7 @@ fn run_worker(shared: Arc<Shared>) {
         }
     }
     let _clear = ClearLocalSched;
-    let waker = Waker::from(Arc::clone(&parking));
-    runtime.block_on(Parked { future: Box::pin(Run), parking, waker, published: None });
+    SCHED.with(|sched| RUNNING.with(|current| schedule(sched.get().unwrap(), current)));
 }
 
 /// A goroutine's scheduling state (the part of Go's `g.atomicstatus` the
@@ -1634,15 +1259,7 @@ pub enum Priority {
 const CLASSES: usize = 3;
 /// Every this many picks, a worker scans the classes from the lowest.
 const STARVATION_PICK: u32 = 16;
-/// How long the root future keeps polling goroutines before tokio's own
-/// tasks (the TiKV transport) and its I/O driver get a turn, checked after
-/// every poll. A turn costs a driver poll (`kevent`/`epoll_wait`), so it is
-/// paid by time, not per goroutine poll; Go polls the network only when a
-/// P runs dry, or from sysmon, but there any idle P's netpoll takes a
-/// readied goroutine, while here only the worker's own driver sees its
-/// sockets. Checking only every 32nd poll let one statement-sized poll
-/// (100-400 us on a 2.6 GHz server) stretch the slice 32-fold, and a
-/// response that had arrived waited milliseconds in the kernel.
+/// Poll periodically under saturation even when there is no idle worker.
 const RUN_SLICE_NS: u64 = 100_000;
 
 /// How long an idle worker spins for work before parking, by default
@@ -1826,7 +1443,7 @@ impl Wake for G {
         }
         if !self.notified.swap(true, Ordering::AcqRel) {
             if crate::sched_latency::on() {
-                let parked = self.shared.thread.get().is_some_and(|thread| thread.parking.parked.load(Ordering::SeqCst));
+                let parked = self.shared.thread.get().is_some_and(|thread| thread.parking.state.load(Ordering::SeqCst) != RUNNING_WORKER);
                 self.stamp_woken(if parked {
                     crate::sched_latency::Kind::RemoteParked
                 } else {
@@ -1931,11 +1548,11 @@ impl Shared {
         }
     }
 
-    /// Wakes the worker's root future by [`Parking`]'s rule (a worker not
+    /// Wakes the worker by [`Parking`]'s rule (a worker not
     /// started yet drains its queue as it starts).
     fn wake_worker(&self) {
         if let Some(thread) = self.thread.get() {
-            Wake::wake_by_ref(&thread.parking);
+            thread.parking.wake();
         }
     }
 }
@@ -1950,17 +1567,10 @@ struct LocalSched {
     /// One finished scheduler entry for the next spawn on this worker (Go's gFree).
     spare: Cell<Option<Arc<G>>>,
     picks: Cell<u32>,
-    /// Inside [`Run::poll`].
-    in_run: Cell<bool>,
     /// A goroutine is being polled.
     polling: Cell<bool>,
-    /// Go `p.timers` for short waits ([`sleep_on_worker`]): id, deadline
-    /// ([`nanotime`]) and the waiting goroutine's waker. Owner-only.
-    timers: RefCell<Vec<(u64, u64, Waker)>>,
-    /// The kernel timer that ends the worker's park at its earliest short
-    /// timer (Go `netpoll(delay)`), made on first use; `None` where the
-    /// platform has none (the worker then polls without parking).
-    timer_fd: std::cell::OnceCell<Option<worker_timer::TimerFd>>,
+    /// This worker just suspended a socket operation.
+    armed_io: Cell<bool>,
     /// When the worker last ran out of goroutines ([`nanotime`]), while it
     /// spins for more; zero once it runs one again.
     idle_since: Cell<u64>,
@@ -1996,70 +1606,8 @@ impl LocalSched {
         self.queues()[class].push_back(g);
     }
 
-    /// Go `checkTimers`: wakes the goroutines whose [`sleep_on_worker`]
-    /// deadline passed; whether the worker needs another turn (it woke one,
-    /// or a timer is still pending). Runs on every scheduler turn, so the
-    /// usual case (no short timers) is one inlined length read.
-    #[inline]
-    fn check_timers(&self) -> bool {
-        // SAFETY: owner-only; no borrow of `timers` is live across a
-        // scheduler turn (each user borrows within one call).
-        if unsafe { (*self.timers.as_ptr()).is_empty() } {
-            return false;
-        }
-        self.fire_timers()
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn fire_timers(&self) -> bool {
-        let mut timers = self.timers.borrow_mut();
-        if timers.is_empty() {
-            return false;
-        }
-        let now = nanotime();
-        let mut due = Vec::new();
-        timers.retain(|(_, deadline, waker)| {
-            if *deadline <= now {
-                due.push(waker.clone());
-                false
-            } else {
-                true
-            }
-        });
-        let woke = !due.is_empty();
-        drop(timers);
-        for waker in due {
-            waker.wake();
-        }
-        woke
-    }
-
-    /// Go `netpoll(delay)` for an idle worker: arms the kernel timer at the
-    /// earliest short timer, so the park ends there; whether the worker
-    /// must turn again without parking (the timer is already due, or the
-    /// platform has no kernel timer).
-    fn arm_timer_fd(&self, cx: &mut Context<'_>) -> bool {
-        let earliest = self.timers.borrow().iter().map(|timer| timer.1).min();
-        let Some(timer_fd) = self.timer_fd.get_or_init(worker_timer::TimerFd::new) else {
-            return earliest.is_some();
-        };
-        let Some(deadline) = earliest else {
-            timer_fd.disarm();
-            return false;
-        };
-        let now = nanotime();
-        if deadline <= now {
-            return true;
-        }
-        timer_fd.arm(deadline, now);
-        // The park ends when the timer fires: the readiness wakes the root.
-        timer_fd.poll_fired(cx)
-    }
-
-    /// A goroutine became runnable on this worker: next if the running
-    /// goroutine woke it, else queued; the root future is woken when it is
-    /// not running.
+    /// A goroutine woken by another runs next. Wakes from the poller
+    /// or a timer join the ordinary queue.
     fn ready(&self, g: Arc<G>) {
         if self.polling.get() {
             // SAFETY: owner-only; a leaf access.
@@ -2068,9 +1616,6 @@ impl LocalSched {
             }
         } else {
             self.push(g);
-            if !self.in_run.get() {
-                self.shared.wake_worker();
-            }
         }
     }
 
@@ -2126,9 +1671,7 @@ impl LocalSched {
     /// most half the workers spin at once, as in Go.
     fn spin_for_work(&self) -> Spin {
         let budget = idle_spin_ns();
-        // A short timer arms the kernel timer instead (`arm_timer_fd`).
-        // SAFETY: owner-only, as in `check_timers`.
-        if budget == 0 || unsafe { !(*self.timers.as_ptr()).is_empty() } {
+        if budget == 0 || self.shared.timers.remaining().is_some_and(|d| d.as_nanos() <= u128::from(budget)) {
             return Spin::Park;
         }
         let now = nanotime();
@@ -2161,7 +1704,8 @@ impl LocalSched {
         let chunk_end = end.min(now.saturating_add(SPIN_CHUNK_NS));
         let mut clock = now;
         let found = loop {
-            if self.shared.has_injected() || self.shared.runq_len.load(Ordering::Relaxed) != 0 {
+            if self.shared.has_injected() || self.shared.runq_len.load(Ordering::Relaxed) != 0
+                || !workers().io_rx.is_empty() {
                 break true;
             }
             clock = nanotime();
@@ -2185,7 +1729,7 @@ impl LocalSched {
     #[inline]
     fn drain_inject(&self) {
         // Acquire, as `injected`'s: on arm64 an acquire load stays after the
-        // root poll's SeqCst clearing of `Parking::pending`, where a relaxed
+        // scheduler's SeqCst clearing of `Parking::pending`, where a relaxed
         // one could be read before it and miss a wake that saw `pending` set.
         if !self.shared.wakes.load(Ordering::Acquire).is_null() {
             self.drain_wakes();
@@ -2253,82 +1797,128 @@ impl LocalSched {
     }
 }
 
-/// Go's `schedule` loop as the worker runtime's root future.
-struct Run;
+/// A Send future has no suspended native stack. Unlike a goroutine it
+/// can be stolen again on every wake, including by the polling worker.
+pub fn spawn_io(future: impl Future<Output = ()> + Send + 'static) {
+    let (runnable, task) = async_task::Builder::new().propagate_panic(true).spawn(
+        move |()| future,
+        |runnable| {
+            let workers = workers();
+            workers.io_tx.send(runnable).expect("process-wide I/O queue");
+            if local_sched().is_null() || workers.io_rx.len() > 1 {
+                workers.wake_idle();
+            }
+        },
+    );
+    task.detach();
+    runnable.schedule();
+}
 
-impl Future for Run {
-    type Output = ();
+impl Workers {
+    fn wake_idle(&self) {
+        // The polling worker is still marked idle while dispatching
+        // readiness. Waking itself would write to its own eventfd.
+        let current = WORKER.with(|w| w.get().map(|local| Arc::as_ptr(&local.shared)));
+        for worker in &self.shared {
+            if worker.idle.load(Ordering::SeqCst)
+                && current != Some(Arc::as_ptr(worker))
+                && worker.idle.swap(false, Ordering::SeqCst)
+            {
+                worker.wake_worker();
+                break;
+            }
+        }
+    }
+}
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let current: *const Cell<*const Running> = RUNNING.with(std::ptr::from_ref);
-        // SAFETY: the worker thread's own thread-local, alive while it runs.
-        let current = unsafe { &*current };
-        SCHED.with(|sched| {
-            let sched = sched.get().expect("a worker's scheduler");
-            sched.in_run.set(true);
-            sched.shared.idle.store(false, Ordering::Release);
-            let started = nanotime();
-            let mut spin_yield = false;
-            let exhausted = loop {
-                sched.drain_inject();
-                sched.check_timers();
-                let g = match sched.pick() {
-                    Some(g) => g,
-                    None if sched.start_unstarted() => continue,
-                    None => match sched.spin_for_work() {
-                        Spin::Found => continue,
-                        Spin::Yield => {
-                            spin_yield = true;
-                            break false;
-                        }
-                        Spin::Park => break false,
-                    },
-                };
-                sched.idle_since.set(0);
+/// Go findRunnable. Publish idle before the final queue check. Exactly one
+/// idle worker can block in the selector, the others sleep on a thread
+/// permit until a remote wake, a timer or a handoff from the poller.
+fn schedule(sched: &LocalSched, current: &Cell<*const Running>) {
+    let workers = workers();
+    let shared = &sched.shared;
+    let parking = &shared.thread.get().unwrap().parking;
+    let mut last_poll = nanotime();
+    let mut polled = false;
+    let mut io_turn = true;
+    loop {
+        if parking.pending.load(Ordering::Relaxed) {
+            // Acquire work from every wake coalesced before this turn.
+            parking.pending.swap(false, Ordering::SeqCst);
+        }
+        sched.drain_inject();
+        shared.timers.fire();
+        if netpoll::waiting() {
+            let now = nanotime();
+            if now.saturating_sub(last_poll) >= RUN_SLICE_NS {
+                polled |= netpoll().poll(Some(std::time::Duration::ZERO), parking);
+                last_poll = now;
+            }
+        }
+
+        // Alternate under load so neither a hot transport nor an always
+        // runnable statement can starve the other.
+        let io = || if workers.io_rx.is_empty() { None } else { workers.io_rx.try_recv().ok() };
+        let mut runnable = if io_turn { io() } else { None };
+        let g = if runnable.is_none() { sched.pick() } else { None };
+        if g.is_none() && runnable.is_none() {
+            if sched.start_unstarted() {
+                continue;
+            }
+            runnable = io();
+        }
+        if g.is_some() || runnable.is_some() {
+            if sched.armed_io.replace(false) || polled {
+                polled = false;
+                // Do not leave all the other workers asleep outside the
+                // selector when the poller goes off to execute user code.
+                if netpoll::waiting() && !netpoll().is_polling() {
+                    workers.wake_idle();
+                }
+            }
+            sched.idle_since.set(0);
+            io_turn = g.is_some();
+            if let Some(g) = g {
                 run_g(sched, g, current);
-                if sched.shared.runq_len.load(Ordering::Relaxed) != 0 {
-                    sched.shared.wake_thief(nanotime());
-                }
-                if nanotime().saturating_sub(started) >= RUN_SLICE_NS {
-                    break true;
-                }
-            };
-            if spin_yield {
-                // Still spinning: the runtime runs its tasks and polls I/O
-                // without parking, then this turn spins on.
-                match sched.shared.thread.get() {
-                    Some(thread) => thread.parking.rerun.store(true, Ordering::Relaxed),
-                    None => cx.waker().wake_by_ref(),
-                }
-            } else if !exhausted && (sched.check_timers() || sched.arm_timer_fd(cx)) {
-                // A timer fired (its goroutine is queued) or is due: turn
-                // again without parking.
-                match sched.shared.thread.get() {
-                    Some(thread) => thread.parking.rerun.store(true, Ordering::Relaxed),
-                    None => cx.waker().wake_by_ref(),
-                }
-            } else if !exhausted {
-                sched.shared.idle.store(true, Ordering::Release);
-                // A goroutine queued on another worker may have aged while
-                // this one checked: Go's `findRunnable` re-checks after
-                // releasing its P.
-                if workers().shared.iter().any(|victim| victim.starving(nanotime(), steal_after_ns())) {
-                    sched.shared.idle.store(false, Ordering::Release);
-                    match sched.shared.thread.get() {
-                        Some(thread) => thread.parking.rerun.store(true, Ordering::Relaxed),
-                        None => cx.waker().wake_by_ref(),
-                    }
+            } else if let Some(task) = runnable {
+                reconcile_entered(&[]);
+                task.run();
+            }
+            if shared.runq_len.load(Ordering::Relaxed) != 0 {
+                shared.wake_thief(nanotime());
+            }
+            continue;
+        }
+        match sched.spin_for_work() {
+            Spin::Found => continue,
+            Spin::Yield => {
+                polled |= netpoll::waiting() && netpoll().poll(Some(std::time::Duration::ZERO), parking);
+                last_poll = nanotime();
+                continue;
+            }
+            Spin::Park => {}
+        }
+        shared.idle.store(true, Ordering::SeqCst);
+        parking.state.store(PARKED, Ordering::SeqCst);
+        if !parking.pending.load(Ordering::SeqCst)
+            && workers.io_rx.is_empty()
+            && !workers.shared.iter().any(|victim| victim.starving(nanotime(), steal_after_ns()))
+        {
+            let wait = shared.timers.remaining();
+            // With no descriptor waiting, leave the next poll to the
+            // worker that actually suspends on I/O. In particular a
+            // lone SQL connection can poll and resume on the same CPU.
+            polled = netpoll::waiting() && netpoll().poll(wait, parking);
+            if !polled && !parking.pending.load(Ordering::SeqCst) {
+                match wait {
+                    Some(wait) => std::thread::park_timeout(wait),
+                    None => std::thread::park(),
                 }
             }
-            sched.in_run.set(false);
-            if exhausted {
-                match sched.shared.thread.get() {
-                    Some(thread) => thread.parking.rerun.store(true, Ordering::Relaxed),
-                    None => cx.waker().wake_by_ref(),
-                }
-            }
-        });
-        Poll::Pending
+            last_poll = nanotime();
+        }
+        parking.state.store(RUNNING_WORKER, Ordering::SeqCst);
+        shared.idle.store(false, Ordering::SeqCst);
     }
 }
 
@@ -2527,7 +2117,7 @@ pub fn set_priority(priority: Priority) {
 pub type DedicatedJob = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// A thread of its own that runs futures as local tasks of a current-thread
-/// runtime, woken by Go's `wakep` rule as a worker is ([`Parking`]). It
+/// runtime for background services. It
 /// hosts a client's long-lived goroutines that hand work to each other
 /// (a dispatcher and its connections): one thread keeps every hand-off a
 /// local queue push, and keeping them off the goroutine workers means a
@@ -2541,8 +2131,8 @@ impl Dedicated {
     pub fn start(name: &str) -> std::io::Result<Self> {
         let (jobs, mut receiver) = tokio::sync::mpsc::unbounded_channel::<DedicatedJob>();
         std::thread::Builder::new().name(name.to_owned()).spawn(move || {
-            let (runtime, parking) = parked_runtime();
-            run_parked(&runtime, parking, async move {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("dedicated runtime");
+            tokio::task::LocalSet::new().block_on(&runtime, async move {
                 while let Some(job) = receiver.recv().await {
                     drop(tokio::task::spawn_local(job));
                 }
@@ -2560,6 +2150,8 @@ impl Dedicated {
 
 /// The workers (Go's Ps), started on first use.
 struct Workers {
+    io_tx: crossbeam_channel::Sender<async_task::Runnable>,
+    io_rx: crossbeam_channel::Receiver<async_task::Runnable>,
     shared: Vec<Arc<Shared>>,
     /// Workers spinning for work now (Go `sched.nmspinning`).
     spinning: AtomicUsize,
@@ -2586,6 +2178,7 @@ fn workers() -> &'static Workers {
         let shared = (0..gomaxprocs())
             .map(|index| {
                 let shared = Arc::new(Shared {
+                    timers: Arc::default(),
                     inject: Mutex::new(VecDeque::new()),
                     injected: AtomicBool::new(false),
                     wakes: AtomicPtr::new(std::ptr::null_mut()),
@@ -2601,7 +2194,7 @@ fn workers() -> &'static Workers {
                     runq_len: AtomicUsize::new(0),
                     idle: AtomicBool::new(false),
                     thief_woken_at: AtomicU64::new(0),
-                    netpoll: AtomicBool::new(index < connection_workers()),
+                    netpoll: AtomicBool::new(false),
                 });
                 let worker = Arc::clone(&shared);
                 std::thread::Builder::new()
@@ -2616,7 +2209,8 @@ fn workers() -> &'static Workers {
             .name("goroutine-sysmon".to_owned())
             .spawn(move || sysmon(&watched))
             .expect("goroutine sysmon thread");
-        Workers { shared, spinning: AtomicUsize::new(0) }
+        let (io_tx, io_rx) = crossbeam_channel::unbounded();
+        Workers { shared, io_tx, io_rx, spinning: AtomicUsize::new(0) }
     })
 }
 
@@ -2644,13 +2238,9 @@ fn place(workers: &Workers) -> &Arc<Shared> {
         .expect("at least one worker")
 }
 
-/// Keeps the calling goroutine's worker for network loops: [`spawn`] places
-/// goroutines on other workers while any is left. Go's netpoller readies the
-/// goroutine a response wakes on any idle P; a pinned port's network loops
-/// (a store's batch send and receive loops) run only on the worker they
-/// were started on, so a connection placed there would make every woken
-/// loop wait until the connection's statement yields (171 us between the
-/// batch send loop's turns, against Go's 28). No-op off a worker.
+/// Prefer other workers for new stackful goroutines when a caller
+/// explicitly requests a worker for a pinned network loop. Shared I/O
+/// tasks are free to run on any worker, including this one.
 pub fn reserve_worker_for_netpoll() {
     SCHED.with(|sched| {
         if let Some(local) = sched.get() {
@@ -2771,6 +2361,11 @@ fn sysmon(workers: &[Arc<Shared>]) {
     loop {
         std::thread::sleep(SYSMON_PERIOD);
         ticks += 1;
+        // A caller may have queued I/O and then stayed in user code.
+        // Let an idle worker take it even if the caller never yielded.
+        if !self::workers().io_rx.is_empty() {
+            self::workers().wake_idle();
+        }
         if ticks % 1000 == 0 {
             crate::block_profile::dump();
             crate::sched_latency::dump();
@@ -2794,6 +2389,10 @@ fn sysmon(workers: &[Arc<Shared>]) {
             let same_poll = tick % 2 == 1 && tick == seen.tick;
             if same_poll {
                 shared.preempt.store(true, Ordering::Relaxed);
+                // A mobile HTTP/2 task may have armed a timer here before
+                // this goroutine occupied the worker. Its wake can be
+                // processed elsewhere, even if this worker cannot yield.
+                shared.timers.fire();
             }
             // A worker held by one long poll cannot wake a thief for the
             // goroutines queued behind it.
@@ -2886,18 +2485,11 @@ fn connection_workers() -> usize {
 const CONNECTION_WORKER_BUSY_PERMILLE: u32 = 900;
 
 /// Go `go s.onConn(conn)`: a client connection's goroutine, placed on one of
-/// the [`connection_workers`] (the fewest placed connections, the less busy
-/// one among those) and kept there. A connection's KV requests go out
-/// through the store pool homed on its own worker, whose send loop,
-/// HTTP/2 connection and receive loop are goroutines there too: a request
-/// and its response pass between them as Go's scheduler passes a goroutine
-/// it readied to the same P (`runnext`), with no thread wake, and the
-/// connections sharing a worker batch their requests. Go's goroutines run
-/// wherever a P is free; spreading one connection per worker instead put a
-/// thread wake on each hand-off (16 sysbench point-select connections:
-/// 50.6k QPS at 98 us of CPU a query spread, 59.4k at 62 us packed four per
-/// worker). Once every connection worker is busy, a new connection is
-/// placed as [`spawn`] places goroutines.
+/// the [`connection_workers`] (fewest connections, then lowest load).
+/// Keep the connection handler and its read loop together. All workers
+/// share the TiKV pool and may pick up its HTTP/2 driver on a wake.
+/// Once every connection worker is busy, a new connection is placed
+/// as [`spawn`] places goroutines.
 ///
 /// # Errors
 ///
@@ -2923,8 +2515,7 @@ where
         .filter(|shared| load(shared) < CONNECTION_WORKER_BUSY_PERMILLE)
         .min_by_key(|shared| (shared.placed.load(Ordering::Relaxed), load(shared)))
         .unwrap_or_else(|| place(workers));
-    // A worker the pool grew into hosts connections from now on: [`place`]
-    // puts other goroutines elsewhere, as for the first ones.
+    // Reserve a worker only once it actually hosts a connection.
     shared.netpoll.store(true, Ordering::Relaxed);
     /// Counts the connection out when its goroutine ends, however it ends.
     struct Live;
@@ -3286,7 +2877,7 @@ mod tests {
         assert_eq!(reader.join().unwrap(), (3, 1, 4, 1));
     }
 
-    /// A goroutine waits on a socket through its worker's reactor: data
+    /// A goroutine waits on a socket through the shared selector: data
     /// ends the wait, a notify interrupts it, a deadline times it out.
     #[test]
     fn a_goroutine_waits_on_a_descriptor() {
@@ -3324,15 +2915,14 @@ mod tests {
         assert_eq!(read, b"hi");
     }
 
-    /// Goroutine code runs inside its worker's runtime: what it wakes there
-    /// (its transport, its timers) is a local hand-off.
+    /// Neither the scheduler nor ordinary timer waits enter Tokio.
     #[test]
-    fn a_goroutine_runs_inside_its_workers_runtime() {
+    fn a_goroutine_needs_no_tokio_runtime() {
         let inside = spawn(STACK, || {
             let before = tokio::runtime::Handle::try_current().ok().map(|handle| handle.id());
             sleep(Duration::from_millis(1));
             let after = tokio::runtime::Handle::try_current().ok().map(|handle| handle.id());
-            before.is_some() && before == after && before == Some(worker_handle().id())
+            before.is_none() && after.is_none()
         })
         .unwrap();
         assert!(inside.join().unwrap());
@@ -3540,9 +3130,9 @@ mod tests {
             let mut sleep = sleep_on_worker(Duration::from_secs(5));
             let waker = futures_noop_waker();
             assert!(sleep.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
-            let registered = SCHED.with(|sched| sched.get().unwrap().timers.borrow().len());
+            let registered = SCHED.with(|sched| sched.get().unwrap().shared.timers.queue.lock().len());
             drop(sleep);
-            (registered, SCHED.with(|sched| sched.get().unwrap().timers.borrow().len()))
+            (registered, SCHED.with(|sched| sched.get().unwrap().shared.timers.queue.lock().len()))
         })
         .unwrap()
         .join()
@@ -3694,11 +3284,10 @@ mod tests {
         assert!(ran.load(Ordering::SeqCst));
     }
 
-    /// A descriptor's deadline timer stays armed between waits (moved to the
-    /// next wait's deadline instead of armed afresh), and a kept timer moved
-    /// earlier still ends its wait.
+    /// Completing a wait cancels its deadline. An earlier deadline on
+    /// the same descriptor must still fire.
     #[test]
-    fn an_fds_deadline_timer_stays_armed_between_waits() {
+    fn a_completed_fd_wait_releases_its_timer() {
         use std::io::{Read, Write};
         use std::os::fd::AsRawFd;
         let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -3714,7 +3303,7 @@ mod tests {
             let far = std::time::Instant::now() + Duration::from_secs(3600);
             let read = fd.wait_io(Interest::Read, Some(far), None, || (&reader).read(&mut byte)).unwrap();
             assert_eq!(read, 1);
-            assert!(fd.deadline_timers[0].lock().unwrap().is_some(), "the read timer was dropped");
+            assert!(WORKER.with(|w| w.get().unwrap().shared.timers.queue.lock().is_empty()));
             let near = std::time::Instant::now() + Duration::from_millis(20);
             let error = fd.wait_io(Interest::Read, Some(near), None, || (&reader).read(&mut byte)).unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
@@ -3863,7 +3452,7 @@ mod tests {
             yield_now();
             // Another goroutine on the thread enters and leaves its own.
             let mine = block_on_in(&other, async { tokio::runtime::Handle::current().id() });
-            let outside = tokio::runtime::Handle::current().id() == worker_handle().id();
+            let outside = tokio::runtime::Handle::try_current().is_err();
             release.send(()).unwrap();
             (inner.join().unwrap() == store.id(), mine == other.id(), outside)
         })
@@ -3925,39 +3514,19 @@ mod tests {
         assert_eq!(spawn(16 << 20, || depth(10_000)).unwrap().join().unwrap(), 10_000);
     }
 
-    /// Go `wakep`: a wake from another thread reaches the worker's runtime
-    /// (its driver unpark, a syscall) only while the worker is parked; a
-    /// wake that lands while it runs is picked up when it next parks.
+    /// A wake before parking leaves a pending permit without a syscall.
     #[test]
-    fn a_worker_is_woken_through_its_runtime_only_while_parked() {
-        struct Count(AtomicUsize);
-        impl Wake for Count {
-            fn wake(self: Arc<Self>) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-        let root = Arc::new(Count(AtomicUsize::new(0)));
-        let parking = Arc::new(Parking::default());
-        *parking.root.lock().unwrap() = Some(Waker::from(Arc::clone(&root)));
-        let waker = Waker::from(Arc::clone(&parking));
-        let roots = || root.0.load(Ordering::SeqCst);
-
-        // Running: recorded, not passed on, once however many wakes.
-        waker.wake_by_ref();
-        waker.wake_by_ref();
-        assert_eq!(roots(), 0);
-        // About to park with a wake pending: passed on, so it does not sleep.
-        parking.before_park();
-        assert_eq!(roots(), 1);
-        parking.after_unpark();
-
-        // Polled (pending cleared), then parked: the next wake goes through.
-        parking.pending.store(false, Ordering::SeqCst);
-        parking.before_park();
-        assert_eq!(roots(), 1);
-        waker.wake_by_ref();
-        assert_eq!(roots(), 2);
-        parking.after_unpark();
+    fn a_running_worker_coalesces_remote_wakes() {
+        let parking = Parking {
+            state: AtomicU8::new(RUNNING_WORKER),
+            pending: AtomicBool::new(false),
+            thread: std::thread::current(),
+        };
+        parking.wake();
+        parking.wake();
+        parking.state.store(PARKED, Ordering::SeqCst);
+        assert!(parking.pending.swap(false, Ordering::SeqCst));
+        assert!(!parking.pending.load(Ordering::SeqCst));
     }
 
     /// No wake is lost between a goroutine and a thread outside the

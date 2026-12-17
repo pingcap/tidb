@@ -95,6 +95,22 @@ impl SecurityManager {
         )
     }
 
+    pub(crate) async fn store_origin(
+        &self,
+        address: &str,
+    ) -> Result<(tonic::codegen::http::Uri, Option<crate::go::transport::Tls>)> {
+        let address = SCHEME_REG.replace(address, "");
+        if self.tls_configured() {
+            let (ca, identity) = self.load_tls_materials().await?;
+            Ok((
+                format!("https://{address}").parse()?,
+                Some(crate::go::transport::Tls { ca, identity }),
+            ))
+        } else {
+            Ok((format!("http://{address}").parse()?, None))
+        }
+    }
+
     /// Connect to gRPC server using TLS connection. If TLS is not configured, use normal connection.
     pub async fn connect<Factory, Client>(
         &self,
@@ -262,7 +278,11 @@ impl SecurityManager {
         let cert_path = self.cert_path.clone();
         let key_path = self.key_path.clone();
 
-        let materials = tokio::task::spawn_blocking(move || -> Result<_> {
+        let runtime = match crate::go::transport::shared() {
+            Some(transport) => (transport.background)()?,
+            None => tokio::runtime::Handle::current(),
+        };
+        let materials = runtime.spawn_blocking(move || -> Result<_> {
             let identity = match (cert_path, key_path) {
                 (Some(cert), Some(key)) => Some((
                     load_pem_file("certificate", &cert)?,

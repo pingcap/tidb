@@ -222,6 +222,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "async-task"
+version = "4.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ba73fde82d895a41b0f864a3657264424d9804474e343edc5ca2a4a804218736"
+
+[[package]]
 name = "async-trait"
 version = "0.1.89"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4175,7 +4181,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.4.15",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -6651,6 +6657,7 @@ dependencies = [
  "async-recursion",
  "async-stream",
  "async-stream-impl",
+ "async-task",
  "async-trait",
  "asyncband",
  "atomic-waker",
@@ -10255,6 +10262,7 @@ dependencies = [
 name = "tidb-goruntime"
 version = "0.0.0"
 dependencies = [
+ "async-task",
  "bytes",
  "corosensei",
  "crossbeam-channel",
@@ -10262,7 +10270,9 @@ dependencies = [
  "itoa",
  "libc",
  "lock_api",
+ "mio",
  "parking_lot",
+ "rustix 1.1.4",
  "serde",
  "serde_json",
  "simdutf8",
@@ -10892,8 +10902,12 @@ dependencies = [
  "chrono",
  "futures",
  "hashbrown 0.15.5",
+ "hyper 1.10.1",
+ "hyper-util",
  "prost 0.14.4",
  "reqwest 0.13.4",
+ "rustls",
+ "rustls-pemfile 2.2.0",
  "serde",
  "serde_json",
  "smallvec",
@@ -10937,7 +10951,9 @@ dependencies = [
  "tidb-vardef",
  "tikv-client",
  "tokio",
+ "tokio-rustls",
  "tonic",
+ "tonic-prost",
 ]
 
 [[package]]

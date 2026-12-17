@@ -469,7 +469,7 @@ mod tests {
     impl Request for TestRequest {
         async fn dispatch(
             &self,
-            _: &crate::proto::tikvpb::tikv_client::TikvClient<tonic::transport::Channel>,
+            _: &crate::proto::tikvpb::tikv_client::TikvClient<crate::go::transport::Channel>,
             _: std::time::Duration,
         ) -> Result<Box<dyn Any>> {
             unreachable!("interceptor unit test does not use transport dispatch")

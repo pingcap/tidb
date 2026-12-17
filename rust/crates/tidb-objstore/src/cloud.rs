@@ -22,13 +22,8 @@ use crate::gopath;
 use crate::objectio::{BufferedWriter, Reader, Writer};
 use crate::storeapi::{self, BucketPrefix, Options, ReaderOption, Storage, WalkOption, WriterOption};
 
-pub(crate) static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
-        .enable_all()
-        .build()
-        .expect("object storage runtime")
-});
+pub(crate) static RUNTIME: LazyLock<Arc<tokio::runtime::Runtime>> =
+    LazyLock::new(|| tidb_goruntime::proc::background_runtime().expect("object storage runtime"));
 
 /// An `opendal` failure without its request details.
 pub(crate) fn native_error(error: &opendal::Error) -> Error {

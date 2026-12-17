@@ -1,0 +1,121 @@
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+
+//! The store's HTTP service boundary. Tonic still owns the gRPC codec,
+//! metadata, compression, framing and streaming. A server embedding this
+//! client can supply a different HTTP/2 connection driver.
+
+use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use futures::future::BoxFuture;
+use tonic::body::Body;
+use tonic::codegen::{http, Service, StdError};
+
+use super::Job;
+
+/// All settings for one pool slot. TLS material is never logged.
+pub struct Settings {
+    pub origin: http::Uri,
+    pub tls: Option<Tls>,
+    pub keepalive: Duration,
+    pub keepalive_timeout: Duration,
+    pub stream_window: Option<u32>,
+    pub connection_window: Option<u32>,
+    pub dial_timeout: Duration,
+}
+
+/// PEM-encoded CA and optional client certificate and key.
+pub struct Tls {
+    pub ca: Vec<u8>,
+    pub identity: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+pub struct Transport {
+    pub connect: fn(Settings) -> BoxFuture<'static, crate::Result<Channel>>,
+    pub spawn: fn(Job),
+    /// Only for blocking file reads when loading a TLS identity.
+    pub background: fn() -> crate::Result<tokio::runtime::Handle>,
+    pub sleep: fn(Duration) -> Job,
+}
+
+static TRANSPORT: OnceLock<Transport> = OnceLock::new();
+
+/// Install once, before opening the first store.
+pub fn install(transport: Transport) {
+    let _ = TRANSPORT.set(transport);
+}
+
+pub(crate) fn shared() -> Option<&'static Transport> {
+    TRANSPORT.get()
+}
+
+pub(crate) fn spawn(future: impl std::future::Future<Output = ()> + Send + 'static) {
+    match shared() {
+        Some(transport) => (transport.spawn)(Box::pin(future)),
+        None => drop(tokio::spawn(future)),
+    }
+}
+
+pub type Response = BoxFuture<'static, Result<http::Response<Body>, StdError>>;
+
+/// A clonable HTTP service for the generated TiKV and debug stubs.
+#[derive(Clone)]
+pub enum Channel {
+    Tonic(tonic::transport::Channel),
+    Shared(Arc<dyn Fn(http::Request<Body>) -> Response + Send + Sync>),
+}
+
+impl From<tonic::transport::Channel> for Channel {
+    fn from(channel: tonic::transport::Channel) -> Self {
+        Self::Tonic(channel)
+    }
+}
+
+impl Service<http::Request<Body>> for Channel {
+    type Response = http::Response<Body>;
+    type Error = StdError;
+    type Future = Response;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StdError>> {
+        match self {
+            Self::Tonic(channel) => channel.poll_ready(cx).map_err(Into::into),
+            Self::Shared(_) => Poll::Ready(Ok(())),
+        }
+    }
+
+    fn call(&mut self, req: http::Request<Body>) -> Response {
+        match self {
+            Self::Tonic(channel) => {
+                let response = channel.call(req);
+                Box::pin(async move { response.await.map_err(Into::into) })
+            }
+            Self::Shared(send) => send(req),
+        }
+    }
+}
+
+/// The standalone client continues to use Tokio's clock, including in
+/// tests with paused time.
+pub(crate) fn sleep_until(at: tokio::time::Instant) -> Job {
+    match shared() {
+        Some(transport) => {
+            (transport.sleep)(at.saturating_duration_since(tokio::time::Instant::now()))
+        }
+        None => Box::pin(tokio::time::sleep_until(at)),
+    }
+}
+
+pub(crate) async fn timeout<F: std::future::Future>(
+    duration: Duration,
+    future: F,
+) -> Result<F::Output, ()> {
+    match shared() {
+        Some(transport) => tokio::select! {
+            biased;
+            output = future => Ok(output),
+            () = (transport.sleep)(duration) => Err(()),
+        },
+        None => tokio::time::timeout(duration, future).await.map_err(|_| ()),
+    }
+}
