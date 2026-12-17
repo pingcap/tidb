@@ -1993,6 +1993,7 @@ fn masking_policy_scalar_subquery_in_function_args() {
     // Go: "The arguments of an aggregate or window function in the select
     // list are results, whichever clause was built before them."
     const NOT_PRESERVED_SUBQUERY: &str = "masking policy cannot be preserved through scalar subquery";
+    const REDACTED_MESSAGE: &str = "the error message is hidden because the statement reads a column masked by a masking policy";
     for sub in [
         "(select max(i.c) from t_arg i)",
         "(select i.c from t_arg i where i.id = o.id)",
@@ -2013,17 +2014,27 @@ fn masking_policy_scalar_subquery_in_function_args() {
             format!("select * from (select max({sub}) m from t_arg o where 1=1) d"),
             format!("with d as (select max({sub}) m from t_arg o where 1=1) select * from d"),
             format!("select max({sub}) from t_arg o where 1=1 union all select 'z'"),
-            // Go's `select sum(length(max(...))) over ()` and its four window
-            // statements are left out: a subquery in a window function's
-            // argument is not planned here (`planCtx is required when
-            // rewriting node: '*ast.SubqueryExpr'`), masked or not.
+            format!("select sum(length(max({sub}))) over () from t_arg o where 1=1"),
             format!("insert into t_arg_dst select 5, max({sub}) from t_arg o where 1=1"),
             format!("update t_arg_dst set c = (select max({sub}) from t_arg o where 1=1)"),
             format!("set @v = (select max({sub}) from t_arg o where 1=1)"),
         ] {
             let error = refused(&mut tk, &sql);
-            assert!(error.contains(NOT_PRESERVED_SUBQUERY), "{sql}: {error}");
+            // Go: "Master can evaluate a window argument while resolving
+            // aggregate dependencies. The later unsupported-shape error is
+            // then redacted."
+            let redacted = sql.starts_with("select sum(length(max(") && error.contains(REDACTED_MESSAGE);
+            assert!(error.contains(NOT_PRESERVED_SUBQUERY) || redacted, "{sql}: {error}");
         }
+    }
+    for sql in [
+        "select max((select max(i.c) from t_arg i)) over () from t_arg o",
+        "select max((select max(i.c) from t_arg i)) over () from t_arg o having 1=1",
+        "select * from (select max((select max(i.c) from t_arg i)) over () m from t_arg o having 1=1) d",
+        "select o.id from t_arg o having 1=1 order by max((select max(i.c) from t_arg i)) over (), o.id",
+    ] {
+        let error = refused(&mut tk, sql);
+        assert!(error.contains(NOT_PRESERVED_SUBQUERY) || error.contains(REDACTED_MESSAGE), "{sql}: {error}");
     }
     assert_eq!(text(&mut tk, "select c from t_arg_dst"), ["x"]);
     // Go: "A statement prepared before the policy existed is rejected as

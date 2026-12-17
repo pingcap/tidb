@@ -51,7 +51,7 @@ M5. RESTRICT ON (INSERT ... SELECT, UPDATE/DELETE sources, assignments, ON
 ## Progress
 
 - [ ] M2: `deferCollation` (a collation invalid for the column's charset but valid for the policy's value, with `SubstituteSources.Defer` and Build's `PendingError`), the IFNULL-to-CAST shortcut guard, and the session-wide masking expression cache.
-- [ ] A subquery in a window function's argument is not planned (`planCtx is required when rewriting node: '*ast.SubqueryExpr'`), masked or not; Go plans it (`buildProjectionForWindow` with `enterScalarSubqueryClause(fieldList)`). `masking_policy_scalar_subquery_in_function_args` leaves its five window statements out.
+- [x] A subquery in a window function's argument is planned: `check_window_func_args` rewrites the arguments with the plan as Go `buildArgs4WindowFunc` does (the Apply it builds is dropped); `masking_policy_scalar_subquery_in_function_args` runs Go's five window statements.
 - [x] Every Go test of `masking_policy_projection_test.go` is ported (`comm` of the Go `func Test` names against the Rust `Go \`Test...\`` doc comments lists none); `masking_policy_collation_for_policy_charset` stays ignored until M2's `deferCollation`. The MDL replacement tests brought Go `SessionExtendedInfoSchema.MdlTables` (`TableByID` reads it first) and `SetMaskingPolicySchema` (policies of a replaced table come from the schema it was taken from).
 - [ ] Parser: Go's `TableNameExpr` (the keyword `LASTVAL(name)` / `SETVAL` / `NEXTVAL` forms) is not in the AST, so `` `lastval`(c) `` takes `c` as the sequence name instead of evaluating it (`masking_policy_diagnostics_lastval_evaluated_name`, ignored).
 

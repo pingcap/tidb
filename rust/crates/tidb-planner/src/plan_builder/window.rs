@@ -1470,6 +1470,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// Any argument's build error.
     pub fn build_args_for_window_func(
         &mut self,
+        plan: &LogicalPlan,
         args: &[Expr],
         schema: &Schema,
         names: &[FieldName],
@@ -1478,7 +1479,18 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         self.opt_flag |= flags::ELIMINATE_PROJECTION;
         let mut built = Vec::with_capacity(args.len());
         for arg in args {
-            let expr = self.rewrite_scalar(arg, schema, names, markers)?;
+            // Go `b.rewrite(ctx, arg, p, aggMap, true)` under
+            // `enterScalarSubqueryClause(fieldList)`: a subquery is planned
+            // against `p`, and the plan it returns is dropped with the rest
+            // of this check.
+            let expr = if has_subquery(arg) {
+                let saved = self.scalar_subquery_clause.replace(ClauseCode::FieldList);
+                let rewritten = self.rewrite_window_operand(plan.clone(), arg, markers);
+                self.scalar_subquery_clause = saved;
+                rewritten?.1
+            } else {
+                self.rewrite_scalar(arg, schema, names, markers)?
+            };
             if matches!(expr, Expression::Column(_) | Expression::Constant(_)) {
                 built.push(expr);
                 continue;
@@ -1506,6 +1518,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// error.
     pub fn check_window_func_args(
         &mut self,
+        plan: &LogicalPlan,
         window_funcs: &[WindowFuncCall],
         schema: &Schema,
         names: &[FieldName],
@@ -1518,7 +1531,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         .gen_with_stack_by_args(&["group_concat as window function".into()]),
                 ));
             }
-            let args = self.build_args_for_window_func(&func.args, schema, names, markers)?;
+            let args = self.build_args_for_window_func(plan, &func.args, schema, names, markers)?;
             let desc = WindowFuncDesc::new(self.ctx, &func.name, args, param_marker_in_prepare(&func.args))
                 .map_err(|error| PlanError::internal(error.to_string()))?;
             if desc.is_none() {
@@ -1887,7 +1900,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let (schema, names) = snapshot_schema_and_names(&plan);
         // `:4550` "we need to check the func args first before we check the
         // window spec".
-        self.check_window_func_args(&window_funcs, &schema, &names, markers)?;
+        self.check_window_func_args(&plan, &window_funcs, &schema, &names, markers)?;
         let (arena, groups) = self.group_window_funcs(&window_funcs)?;
         let (plan, columns) =
             self.build_window_functions(plan, &window_funcs, &arena, &groups, markers)?;
@@ -2038,4 +2051,27 @@ fn param_marker_in_prepare(args: &[Expr]) -> bool {
         });
     }
     in_prepare_stmt
+}
+
+/// Whether `expr` holds a subquery anywhere, which only a rewrite with a plan
+/// (Go `planCtx`) can build.
+fn has_subquery(expr: &Expr) -> bool {
+    struct Finder(bool);
+    impl tidb_ast::VisitorRef for Finder {
+        fn enter(&mut self, node: &dyn std::any::Any) -> bool {
+            if let Some(expr) = node.downcast_ref::<Expr>() {
+                self.0 |= matches!(
+                    expr,
+                    Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } | Expr::CompareSubquery { .. }
+                );
+            }
+            self.0
+        }
+        fn leave(&mut self, _node: &dyn std::any::Any) -> bool {
+            !self.0
+        }
+    }
+    let mut finder = Finder(false);
+    tidb_ast::Visitable::accept_ref(expr, &mut finder);
+    finder.0
 }
