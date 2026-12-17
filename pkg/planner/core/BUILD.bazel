@@ -231,6 +231,14 @@ go_test(
         "lateral_join_test.go",
         "logical_plans_test.go",
         "main_test.go",
+<<<<<<< HEAD
+=======
+        "masking_policy_at_result_test.go",
+        "masking_policy_diagnostics_test.go",
+        "masking_policy_expr_cache_test.go",
+        "masking_policy_projection_test.go",
+        "nulls_order_test.go",
+>>>>>>> 36e8a30ec43 (planner, executor: avoid the sort for ORDER BY col IS NULL, col and CASE WHEN col IS NULL with an index (#72700))
         "optimizer_test.go",
         "panicrisk_regression_test.go",
         "physical_plan_test.go",
