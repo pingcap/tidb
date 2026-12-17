@@ -123,7 +123,7 @@ require (
 	github.com/stretchr/testify v1.11.1
 	github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/common v1.3.142
 	github.com/tiancaiamao/appdash v0.0.0-20181126055449-889f96f722a2
-	github.com/tikv/client-go/v2 v2.0.8-0.20261214064628-4133d52fb393
+	github.com/tikv/client-go/v2 v2.0.8-0.20261217045229-c68ab985e2f5
 	github.com/tikv/pd/client v0.0.0-20261111082856-0157174063fa
 	github.com/timakin/bodyclose v0.0.0-20241222091800-1db5c5ca4d67
 	github.com/twmb/murmur3 v1.1.6
@@ -375,8 +375,6 @@ replace (
 	cloud.google.com/go/storage => cloud.google.com/go/storage v1.39.1
 	github.com/go-ldap/ldap/v3 => github.com/YangKeao/ldap/v3 v3.4.5-0.20230421065457-369a3bab1117
 	github.com/pingcap/tidb/pkg/parser => ./pkg/parser
-	// Pin the head of tikv/client-go#2216 until merged.
-	github.com/tikv/client-go/v2 => github.com/YangKeao/client-go/v2 v2.0.1-0.20261216090140-7b125edeb780
 	// etcd server v3.5 still calls UnaryServerInterceptor, which otelgrpc v0.61 removed.
 	// grpc v1.83 and prometheus v0.311 select v0.61 through cloud.google.com/go/auth.
 	go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc => go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc v0.60.0
