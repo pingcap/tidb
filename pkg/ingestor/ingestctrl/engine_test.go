@@ -178,6 +178,63 @@ func TestSSTIngestDiskHeadroom(t *testing.T) {
 	})
 }
 
+func TestSSTMergeReleasesDiskReservation(t *testing.T) {
+	const storageSize = "github.com/pingcap/tidb/pkg/lightning/common/GetStorageSize"
+	for _, tc := range []struct {
+		name             string
+		removeFirstInput bool
+	}{
+		{name: "successful merge"},
+		{name: "failure after reservation", removeFirstInput: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			metas := make([]*sstMeta, 0, 2)
+			var budget uint64
+			for i, key := range []string{"a", "b"} {
+				path := filepath.Join(dir, fmt.Sprintf("input-%d.sst", i))
+				writer, err := newSSTWriter(path, 16*1024)
+				require.NoError(t, err)
+				sw := &sstWriter{sstMeta: &sstMeta{path: path}, writer: writer}
+				require.NoError(t, sw.writeKVs([]common.KvPair{{Key: []byte(key), Val: []byte("value")}}))
+				meta, err := sw.close()
+				require.NoError(t, err)
+				metas = append(metas, meta)
+				budget += uint64(meta.fileSize)
+			}
+			testfailpoint.Enable(t, storageSize, fmt.Sprintf("return(%d)", 2*budget))
+			e := &Engine{config: backend.LocalEngineConfig{SkipMergeOnLowDisk: true}, logger: log.L()}
+			e.pendingFileSize.Store(int64(budget))
+			if tc.removeFirstInput {
+				require.NoError(t, os.Remove(metas[0].path))
+			}
+			merged, err := (dbSSTIngester{e: e}).mergeSSTs(metas, dir, 16*1024)
+			if tc.removeFirstInput {
+				require.ErrorContains(t, err, "input-0.sst")
+				require.Nil(t, merged)
+			} else {
+				require.NoError(t, err)
+				require.NotNil(t, merged)
+				// Source SST removal runs asynchronously after a successful merge.
+				require.Eventually(t, func() bool {
+					if e.pendingFileSize.Load() != 0 {
+						return false
+					}
+					for _, meta := range metas {
+						if _, err := os.Stat(meta.path); !os.IsNotExist(err) {
+							return false
+						}
+					}
+					return true
+				}, 5*time.Second, 10*time.Millisecond)
+			}
+			reservation, err := reserveSSTMergeDiskSpace(dir, budget, budget)
+			require.NoError(t, err)
+			reservation.release()
+		})
+	}
+}
+
 func TestAppendRowsSortedWithReusedKeyBuffer(t *testing.T) {
 	keyAdapter := common.DupDetectKeyAdapter{}
 	w := &Writer{

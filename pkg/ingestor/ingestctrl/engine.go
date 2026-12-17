@@ -1103,7 +1103,7 @@ func reserveSSTMergeDiskSpace(dir string, outputBytes, totalKVBytes uint64) (*ss
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
-	minFree := sz.Capacity - uint64(float64(sz.Capacity)*0.9)
+	minFree := common.MinFreeDiskBytes(sz.Capacity)
 	requiredFree := minFree + sstMergeDiskReservation.bytes + outputBytes
 	if sz.Available <= requiredFree {
 		return nil, errors.Errorf(

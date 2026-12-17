@@ -148,8 +148,8 @@ func TestDiskRootAggregatesBufferedUsage(t *testing.T) {
 }
 
 func TestRiskOfDiskFull(t *testing.T) {
-	require.Equal(t, uint64(10), minFreeDiskBytes(100))
-	require.Equal(t, uint64(11), minFreeDiskBytes(101))
+	require.Equal(t, uint64(10), common.MinFreeDiskBytes(100))
+	require.Equal(t, uint64(11), common.MinFreeDiskBytes(101))
 	require.False(t, riskOfDiskFull(11, 100))
 	require.False(t, riskOfDiskFull(10, 100))
 	require.True(t, riskOfDiskFull(9, 100))

@@ -51,7 +51,6 @@ type DiskRoot interface {
 }
 
 const (
-	capacityThreshold = 0.9
 	// localSortHeadroomBytesPerSlot is a heuristic admission allowance per runtime
 	// slot, not an estimate of total task growth. TiDB nodes typically have 2 GiB
 	// memory per CPU slot, and local sort flushes a similar-sized batch.
@@ -146,7 +145,7 @@ func (d *diskRootImpl) ShouldImport() bool {
 		return false
 	}
 	// Backend files are already included in filesystem usage; only add pending output.
-	if float64(d.used+d.bcPending) >= float64(d.capacity)*capacityThreshold {
+	if float64(d.used+d.bcPending) >= float64(d.capacity)*lcom.DiskCapacityThreshold {
 		logutil.DDLIngestLogger().Warn("estimated disk usage after flushing buffered data reaches 90%, "+
 			"this may degrade the performance, "+
 			"please make sure the disk available space is larger than @@tidb_ddl_disk_quota before adding index",
@@ -209,13 +208,8 @@ func (d *diskRootImpl) StartupCheck() error {
 	return nil
 }
 
-// minFreeDiskBytes returns the minimum space that must remain free (10% of capacity).
-func minFreeDiskBytes(capacity uint64) uint64 {
-	return capacity - uint64(float64(capacity)*capacityThreshold)
-}
-
 func riskOfDiskFull(available, capacity uint64) bool {
-	return available < minFreeDiskBytes(capacity)
+	return available < lcom.MinFreeDiskBytes(capacity)
 }
 
 // CheckLocalSortDiskSpace performs a best-effort precheck of the current task's
@@ -270,7 +264,7 @@ func checkLocalSortDiskSpace(p localSortDiskSpaceCheck) error {
 		uint64(p.currentTaskRuntimeSlots)*localSortHeadroomBytesPerSlot,
 		vardef.DDLDiskQuota.Load(),
 	)
-	freeThresholdBytes := minFreeDiskBytes(p.totalCapacityBytes) + currentTaskHeadroomBytes
+	freeThresholdBytes := lcom.MinFreeDiskBytes(p.totalCapacityBytes) + currentTaskHeadroomBytes
 	if p.availableBytes > freeThresholdBytes {
 		logutil.DDLIngestLogger().Info("local sort disk space check passed",
 			zap.Uint64("freeDiskThresholdBytes", freeThresholdBytes),
