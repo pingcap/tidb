@@ -375,6 +375,7 @@ pub(super) fn converge_union_index_merge_path<'a>(
         table_filters,
         expected_cnt: prop.expected_cnt,
         by_items: sort_by_items(ds, &prop.sort_items),
+        partial_by_items: sort_by_items(ds, sort_items),
         access_mv_index,
         mv_covered_conds: Vec::new(),
     })
@@ -461,6 +462,7 @@ pub(super) fn converge_finished_index_merge_path<'a>(
         expected_cnt: prop.expected_cnt,
         partial_expected_cnt: partial_scan_expected_cnt(prop, &path.table_filters),
         by_items: sort_by_items(ds, &prop.sort_items),
+        partial_by_items: sort_by_items(ds, sort_items),
         access_mv_index: path.index_merge_access_mv_index,
         mv_covered_conds: path.index_merge_mv_covered_conds.clone(),
     })
@@ -486,7 +488,12 @@ pub(super) struct ConvergedUnionPath<'a> {
     expected_cnt: f64,
     /// Go `partialScanProp.ExpectedCnt`: the partial scans' expected count.
     partial_expected_cnt: f64,
+    /// The reader's order: Go `prop.SortItems`, empty under an advisory
+    /// match (`matchPropResult = PropNotMatched`, so `KeepOrder` is false).
     by_items: Vec<tidb_expression_aggregation::ByItems>,
+    /// A matched partial's order: Go `convertToIndexMergeScan`'s
+    /// `effectiveProp`, the advisory items under an advisory match.
+    partial_by_items: Vec<tidb_expression_aggregation::ByItems>,
     /// Go `IndexMergeAccessMVIndex`.
     access_mv_index: bool,
     /// Go `IndexMergeMVCoveredConds`.
@@ -539,6 +546,7 @@ pub(super) fn build_converged_union_index_merge_task(
         expected_cnt,
         partial_expected_cnt,
         by_items,
+        partial_by_items,
         access_mv_index,
         mv_covered_conds,
     } = path;
@@ -643,7 +651,7 @@ pub(super) fn build_converged_union_index_merge_task(
                     is_mpp_or_batch_cop: false,
                     // Go `convertToPartialTableScan`: `ts.ByItems = byItems`
                     // when the order matches.
-                    by_items: if matched.matched() { by_items.clone() } else { Vec::new() },
+                    by_items: if matched.matched() { partial_by_items.clone() } else { Vec::new() },
                     group_by_col_idxs: groups.clone(),
                     grouped_ranges: super::dispatch::grouped_ranges(ranges, &groups)
                         .map_err(PlanError::internal)?,
@@ -752,7 +760,7 @@ pub(super) fn build_converged_union_index_merge_task(
                     matched.matched(),
                     desc,
                     &[],
-                    by_items,
+                    partial_by_items,
                     &mut partial_plans_raw,
                 )?);
             }
@@ -771,7 +779,7 @@ pub(super) fn build_converged_union_index_merge_task(
                 matched.matched(),
                 desc,
                 groups,
-                by_items,
+                partial_by_items,
                 &mut partial_plans_raw,
             )?);
         }
