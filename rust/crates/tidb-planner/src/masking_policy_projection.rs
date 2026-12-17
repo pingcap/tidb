@@ -1338,7 +1338,18 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 return Ok(true);
             }
         }
-        Ok(false)
+        // Go: `|| slices.ContainsFunc(b.maskingOuterPlans, hasSource)`; only
+        // a plan with a source is kept.
+        Ok(self.masking_outer_plans.iter().any(Option::is_some))
+    }
+
+    /// Go `b.maskingOuterPlans = append(b.maskingOuterPlans, plan)`, which
+    /// the caller pops.
+    pub(crate) fn push_masking_outer_plan(&mut self, plan: &LogicalPlan) -> Result<(), PlanError> {
+        let with_source = !self.ctx.in_restricted_sql()
+            && self.plan_has_masking_source(plan, &mut HashSet::new())?;
+        self.masking_outer_plans.push(with_source.then(|| plan.clone()));
+        Ok(())
     }
 
     /// Go `PlanBuilder.planHasMaskingSource`: local temporary tables cannot

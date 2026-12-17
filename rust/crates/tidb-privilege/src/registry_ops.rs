@@ -1354,6 +1354,42 @@ impl PrivilegeRegistry {
             })
     }
 
+    /// Go `MySQLPrivilege.RequestVerification`'s last step, `MatchColumns`
+    /// over the account and every role it reaches: a `mysql.columns_priv`
+    /// grant on `column` of `database`.`table`. "`SELECT COUNT(*) ...`
+    /// requires a column-level SELECT privilege of any column", which the
+    /// column `*` asks for.
+    #[must_use]
+    pub fn has_column_priv_mask_with_roles(
+        &self,
+        user: &str,
+        host: &str,
+        active_roles: &[Account],
+        database: &str,
+        table: &str,
+        column: &str,
+        mask: u64,
+    ) -> bool {
+        let _view = self.read_view();
+        let matches = |row_user: &str, row_host: &str| {
+            self.lock_column().iter().any(|row| {
+                row.user == row_user
+                    && row.host == row_host
+                    && row.database.go_equal_fold(database)
+                    && row.table.go_equal_fold(table)
+                    && (row.column.go_equal_fold(column)
+                        || column == "*" && row.privs & tidb_mysql::SelectPriv.0 != 0)
+                    && row.privs & mask != 0
+            })
+        };
+        matches(user, host)
+            || self
+                .identities_for_check(user, host, active_roles)
+                .into_iter()
+                .skip(1)
+                .any(|(role_user, role_host)| matches(&role_user, &role_host))
+    }
+
     /// [`Self::has_priv_mask`] over the account and every role it reaches.
     #[must_use]
     pub fn has_priv_mask_with_roles(

@@ -290,6 +290,30 @@ pub fn check_cached_masking_policy_access(
     Ok(())
 }
 
+/// Go `core.CanReadUnmaskedColumn`: "whether the current session reads the
+/// stored values of the column: it has no enabled masking policy, or its
+/// policy leaves the column unmasked for this session."
+///
+/// # Errors
+///
+/// The policy's expression fails to build or evaluate.
+pub fn can_read_unmasked_column(
+    catalog: &tidb_infoschema::SessionExtendedInfoSchema,
+    ctx: &tidb_sessionctx::StmtContext,
+    tbl_info: &tidb_model::GoShared<tidb_model::TableInfo>,
+    col_info: &tidb_model::GoShared<tidb_model::ColumnInfo>,
+) -> Result<bool, PlanError> {
+    let (table_id, column_id) = (tbl_info.read().id, col_info.read().id);
+    let policy = catalog
+        .masking_policy_by_table_column(&tidb_gocontext::Context::background(), table_id, column_id)
+        .map_err(PlanError::from)?;
+    let Some(policy) = policy.filter(|policy| policy.status == tidb_model::MaskingPolicyStatus::ENABLE) else {
+        return Ok(true);
+    };
+    let column_ids = tidb_planner_core_base::ColumnIdAllocator::new();
+    can_current_session_read_unmasked_column(ctx, &column_ids, ctx.session_zone(), &policy, tbl_info, col_info)
+}
+
 /// Go `RecordFastPlanMaskingPolicyReads`: the columns that a plan built by
 /// `TryFastPlan` reads, recorded as the optimizer records the other plans'.
 /// `false` if the plan cannot be used and normal planning is required.
@@ -383,11 +407,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     pub(crate) fn check_masking_policy_restrict_on_assignment(
         &mut self,
         plan: &LogicalPlan,
-        target_column_id: Option<i64>,
+        is_target: &dyn Fn(&Column) -> bool,
         expr: &Expression,
     ) -> Result<(), PlanError> {
-        if let (Expression::Column(col), Some(target)) = (expr, target_column_id) {
-            if col.id == target {
+        if let Expression::Column(col) = expr {
+            if is_target(col) {
                 return Ok(());
             }
         }
@@ -395,6 +419,52 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             return Ok(());
         }
         let sources = self.extract_masking_policy_source_columns(plan, 0, Some(expr));
+        self.check_masking_policy_restrict_on_sources(
+            &sources,
+            MaskingPolicyRestrictOps::OP_UPDATE_SELECT,
+            &mut HashSet::new(),
+        )
+    }
+
+    /// Go `PlanBuilder.checkMaskingPolicyRestrictOnDuplicate`: "RESTRICT ON
+    /// (UPDATE_SELECT) to the assignments of INSERT ... ON DUPLICATE KEY
+    /// UPDATE that read a protected column of the existing row: they update
+    /// that row like an UPDATE assignment. The values of the new row,
+    /// constants and assigning a column to itself are not restricted."
+    /// `assignments` pair each assigned column's unique id with its value.
+    pub(crate) fn check_masking_policy_restrict_on_duplicate(
+        &self,
+        assignments: &[(i64, &Expression)],
+        existing_row: Option<&InsertTargetColumns>,
+    ) -> Result<(), PlanError> {
+        let Some(existing_row) = existing_row else {
+            return Ok(());
+        };
+        if assignments.is_empty() || self.ctx.in_restricted_sql() {
+            return Ok(());
+        }
+        let mut sources = Vec::with_capacity(2);
+        let mut append_source = |col: &Column| {
+            if let Some((_, col_info)) = existing_row.columns.iter().find(|(id, _)| *id == col.unique_id) {
+                if col_info.read().state == tidb_model::SchemaState::PUBLIC {
+                    sources.push(MaskingPolicySourceColumn {
+                        tbl_info: existing_row.tbl_info.clone(),
+                        col_info: col_info.clone(),
+                    });
+                }
+            }
+        };
+        for (target, expr) in assignments {
+            if matches!(expr, Expression::Column(col) if col.unique_id == *target) {
+                continue;
+            }
+            for col in extract_columns(expr) {
+                append_source(&col);
+            }
+            for cor in extract_cor_columns(expr) {
+                append_source(&cor.column);
+            }
+        }
         self.check_masking_policy_restrict_on_sources(
             &sources,
             MaskingPolicyRestrictOps::OP_UPDATE_SELECT,
@@ -471,6 +541,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     ) -> Vec<MaskingPolicySourceColumn> {
         let mut walker = SourceWalker {
             masking_source_plans: &self.masking_source_plans,
+            masking_outer_plans: &self.masking_outer_plans,
             stored: stored.is_some(),
             sources: Vec::new(),
             seen: HashSet::new(),
@@ -592,6 +663,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     fn extract_stored_source_columns(&self, plan: &LogicalPlan, columns: &[Column]) -> Vec<MaskingPolicySourceColumn> {
         let mut walker = SourceWalker {
             masking_source_plans: &self.masking_source_plans,
+            masking_outer_plans: &self.masking_outer_plans,
             stored: true,
             sources: Vec::new(),
             seen: HashSet::new(),
@@ -607,6 +679,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
 
 struct SourceWalker<'w> {
     masking_source_plans: &'w HashSet<i32>,
+    /// Go `b.maskingOuterPlans`.
+    masking_outer_plans: &'w [Option<LogicalPlan>],
     stored: bool,
     sources: Vec<MaskingPolicySourceColumn>,
     seen: HashSet<(i64, i64)>,
@@ -651,6 +725,9 @@ impl SourceWalker<'_> {
             self.walk_by_column(plan, &col);
         }
         for cor in extract_cor_columns(expr) {
+            for outer in self.masking_outer_plans.iter().flatten() {
+                self.walk_by_column(outer, &cor.column);
+            }
             for idx in (0..self.apply_outers.len()).rev() {
                 let outer = self.apply_outers[idx].clone();
                 self.walk_by_column(&outer, &cor.column);

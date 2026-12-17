@@ -82,6 +82,27 @@ fn login_at(
     session
 }
 
+/// A session of `user` with no current database.
+fn login_without_database(
+    stack: &UnistoreClusterStack,
+    users: &ConfiguredUserStore,
+    user: &str,
+    connection_id: u64,
+) -> Session {
+    let identity = users
+        .authenticate_native(
+            user,
+            "127.0.0.1",
+            &super::super::node_fixture::SALT,
+            &super::super::node_fixture::scramble(b"pw", &super::super::node_fixture::SALT),
+        )
+        .unwrap_or_else(|_| panic!("{user} logs in"));
+    stack
+        .factory
+        .open_session(super::super::node_fixture::session_context_with_identity(connection_id, identity))
+        .unwrap()
+}
+
 fn login(stack: &UnistoreClusterStack, users: &ConfiguredUserStore, user: &str, connection_id: u64) -> Session {
     login_at(stack, users, user, "127.0.0.1", connection_id)
 }
@@ -1077,5 +1098,462 @@ fn masking_policy_user_var_set_var_function() {
             execute_twice(tk, "lkplain");
             assert_eq!(text(tk, "select release_all_locks()"), ["2"]);
         }
+    }
+}
+
+// Go master `pkg/planner/core/masking_policy_projection_test.go`'s RESTRICT
+// ON tests.
+
+/// Go `TestMaskingPolicyRestrictPointUpdateAssignment`.
+#[test]
+fn masking_policy_restrict_point_update_assignment() {
+    let (stack, users) = cop_backed_stack();
+    let mut root = root_session(&stack, 2131);
+    run(&mut root, "create table t_pu(id int primary key, c varchar(20), c2 varchar(20))");
+    run(&mut root, "create table t_pu_free(id int primary key, c varchar(20), c2 varchar(20))");
+    run(&mut root, "create masking policy p on t_pu(c) as case when current_user()='root@%' then c else mask_full(c) end restrict on (update_select) enable");
+    run(&mut root, "create masking policy p_free on t_pu_free(c) as case when current_user()='root@%' then c else mask_full(c) end enable");
+    run(&mut root, "create user u_pu identified by 'pw'");
+    run(&mut root, "grant select, insert, update, delete on test.* to u_pu");
+    let mut tk = login(&stack, &users, "u_pu", 2132);
+    let original = ["1 secret a", "2 hidden b"];
+    let reset = |root: &mut Session| {
+        for tbl in ["t_pu", "t_pu_free"] {
+            run(root, &format!("delete from {tbl}"));
+            run(root, &format!("insert into {tbl} values (1,'secret','a'),(2,'hidden','b')"));
+        }
+    };
+    let rows_of = |root: &mut Session, tbl: &str| text(root, &format!("select id, c, c2 from {tbl} order by id"));
+    reset(&mut root);
+    // Go: "Load the policies, as the fast plans are only taken afterwards."
+    assert_eq!(text(&mut tk, "select c from t_pu where id = 1"), ["XXXXXX"]);
+    for sql in [
+        "update t_pu set c2 = c where id = 1",
+        "update t_pu set c2 = c where id in (1, 2)",
+        "update t_pu set c2 = concat(c, '!') where id = 1",
+        "update t_pu set c = upper(c) where id = 1",
+        "update t_pu set c2 = 'k', c = concat(c, 'x') where id in (1, 2)",
+    ] {
+        denied(&mut tk, sql);
+        assert_eq!(rows_of(&mut root, "t_pu"), original, "{sql}");
+    }
+    refused_with(&mut tk, "prepare st from 'update t_pu set c2 = c where id = ?'", "Access to masked column");
+    // Go: "An identity that reads the original value prepares and executes it."
+    run(&mut root, "prepare st from 'update t_pu set c2 = c where id = ?'");
+    run(&mut root, "set @a = 1");
+    run(&mut root, "execute st using @a");
+    assert_eq!(rows_of(&mut root, "t_pu"), ["1 secret secret", "2 hidden b"]);
+    reset(&mut root);
+    // Go: "Not restricted."
+    for (sql, expected) in [
+        ("update t_pu set c = c where id = 1", vec!["1 secret a", "2 hidden b"]),
+        ("update t_pu set c2 = 'w' where id = 1", vec!["1 secret w", "2 hidden b"]),
+        ("update t_pu set c = c2 where id in (1, 2)", vec!["1 a a", "2 b b"]),
+        ("update t_pu set c = 'new' where id = 2", vec!["1 secret a", "2 new b"]),
+    ] {
+        run(&mut tk, sql);
+        assert_eq!(rows_of(&mut root, "t_pu"), expected, "{sql}");
+        reset(&mut root);
+    }
+    run(&mut tk, "update t_pu_free set c2 = c where id = 1");
+    assert_eq!(rows_of(&mut root, "t_pu_free"), ["1 secret secret", "2 hidden b"]);
+    run(&mut root, "update t_pu set c2 = c where id in (1, 2)");
+    assert_eq!(rows_of(&mut root, "t_pu"), ["1 secret secret", "2 hidden hidden"]);
+}
+
+/// Go `TestMaskingPolicyRestrictDirectUpdateAssignment`.
+#[test]
+fn masking_policy_restrict_direct_update_assignment() {
+    let (stack, users) = cop_backed_stack();
+    let mut root = root_session(&stack, 2131);
+    run(&mut root, "create table t_da(id int primary key, c varchar(20), c2 varchar(20))");
+    run(&mut root, "create table t_da_free(id int primary key, c varchar(20), c2 varchar(20))");
+    run(&mut root, "create table t_da_dst(id int primary key, c varchar(20))");
+    run(&mut root, "create masking policy p on t_da(c) as case when current_user()='root@%' then c else mask_full(c) end restrict on (update_select) enable");
+    run(&mut root, "create masking policy p_free on t_da_free(c) as case when current_user()='root@%' then c else mask_full(c) end restrict on (insert_into_select, delete_select) enable");
+    run(&mut root, "create user u_da identified by 'pw'");
+    run(&mut root, "grant select, insert, update, delete on test.* to u_da");
+    let mut tk = login(&stack, &users, "u_da", 2132);
+    let reset = |root: &mut Session| {
+        run(root, "delete from t_da_dst");
+        run(root, "insert into t_da_dst values (1,'x')");
+        for tbl in ["t_da", "t_da_free"] {
+            run(root, &format!("delete from {tbl}"));
+            run(root, &format!("insert into {tbl} values (1,'secret','a'),(2,'hidden','b')"));
+        }
+    };
+    let src = |root: &mut Session, tbl: &str| text(root, &format!("select id, c, c2 from {tbl} order by id"));
+    let original = vec!["1 secret a", "2 hidden b"];
+    reset(&mut root);
+    // Go: "UPDATE_SELECT covers an assignment that reads the protected column
+    // directly and writes it to another column or another row."
+    for sql in [
+        "update t_da_dst d join T s on s.id = d.id set d.c = s.c",
+        "update t_da_dst d, T set d.c = T.c where d.id = T.id",
+        "update t_da_dst d join T s on s.id = d.id set d.c = concat(s.c, '!')",
+        "update t_da_dst d join T s on s.id = d.id set d.c = if(s.c = 'secret', 'y', 'n')",
+        "update t_da_dst d join T s on s.id = d.id set d.c = length(s.c)",
+        "update T set c2 = c",
+        "update T set c2 = c order by id limit 1",
+        "update T set c2 = 'k', c = upper(c)",
+        "update T a join T b on a.id = b.id + 1 set a.c = b.c",
+        "update T a join T b on a.id = b.id set a.c = b.c",
+        "update T set c = concat(c, 'x')",
+        "update t_da_dst d set c = (select s.c from T s where s.id = d.id)",
+    ] {
+        let sql = sql.replace('T', "t_da");
+        denied(&mut tk, &sql);
+        assert_eq!(text(&mut root, "select id, c from t_da_dst"), ["1 x"], "{sql}");
+        assert_eq!(src(&mut root, "t_da"), original, "{sql}");
+    }
+    refused_with(&mut tk, "prepare s from 'update t_da set c2 = c where id > ?'", "Access to masked column");
+    // Go: "Not restricted: the column assigned to itself, other columns of
+    // the table, and comparisons with the protected column."
+    for (sql, dst, source) in [
+        ("update t_da set c = c", vec!["1 x"], original.clone()),
+        ("update t_da a join t_da b on a.id = b.id set a.c = a.c", vec!["1 x"], original.clone()),
+        ("update t_da_dst d join t_da s on s.id = d.id set d.c = s.c2", vec!["1 a"], original.clone()),
+        ("update t_da_dst d join t_da s on s.c = 'secret' set d.c = 'hit'", vec!["1 hit"], original.clone()),
+        ("update t_da set c2 = 'w' where c = 'secret'", vec!["1 x"], vec!["1 secret w", "2 hidden b"]),
+        ("update t_da set c = 'new' where c = 'secret'", vec!["1 x"], vec!["1 new a", "2 hidden b"]),
+        ("update t_da set c = c2", vec!["1 x"], vec!["1 a a", "2 b b"]),
+        ("delete d from t_da_dst d join t_da s on s.id = d.id where s.c = 'secret'", vec![], original.clone()),
+    ] {
+        run(&mut tk, sql);
+        assert_eq!(text(&mut root, "select id, c from t_da_dst"), dst, "{sql}");
+        assert_eq!(src(&mut root, "t_da"), source, "{sql}");
+        reset(&mut root);
+    }
+    // Go: "A policy without UPDATE_SELECT keeps writing original values, and
+    // so does an identity that the policy does not mask."
+    for (who_is_root, tbl) in [(false, "t_da_free"), (true, "t_da")] {
+        let who = if who_is_root { &mut root } else { &mut tk };
+        run(who, &format!("update t_da_dst d join {tbl} s on s.id = d.id set d.c = s.c"));
+        run(who, &format!("update {tbl} set c2 = concat(c, '!')"));
+        assert_eq!(text(&mut root, "select id, c from t_da_dst"), ["1 secret"], "{tbl}");
+        assert_eq!(src(&mut root, tbl), ["1 secret secret!", "2 hidden hidden!"], "{tbl}");
+        reset(&mut root);
+    }
+    run(&mut root, "alter table t_da modify masking policy p set restrict on none");
+    run(&mut tk, "update t_da set c2 = c");
+    assert_eq!(src(&mut root, "t_da"), ["1 secret secret", "2 hidden hidden"]);
+}
+
+/// Go `TestMaskingPolicyRestrictLateralCorrelation`.
+#[test]
+fn masking_policy_restrict_lateral_correlation() {
+    let (stack, users) = cop_backed_stack();
+    let mut root = root_session(&stack, 2131);
+    run(&mut root, "create table t(id int primary key, c varchar(20), copy_c varchar(20))");
+    run(&mut root, "create table t_lat_dst(id int primary key, c varchar(20))");
+    run(&mut root, "create masking policy p on test.t(c) as case when current_user() = 'root@%' then c else mask_full(c) end restrict on (update_select) enable");
+    run(&mut root, "create user 'lateral_reader'@'%' identified by 'pw'");
+    run(&mut root, "grant select, update on test.t to 'lateral_reader'@'%'");
+    run(&mut root, "grant select, insert, update, delete on test.t_lat_dst to 'lateral_reader'@'%'");
+    let mut tk = login(&stack, &users, "lateral_reader", 2132);
+    let reset = |root: &mut Session| {
+        run(root, "delete from t");
+        run(root, "insert into t values (1, 'secret', null)");
+        run(root, "delete from t_lat_dst");
+        run(root, "insert into t_lat_dst values (1, 'x')");
+    };
+    let unchanged = |root: &mut Session, sql: &str| {
+        assert_eq!(text(root, "select id, c, copy_c from t"), ["1 secret NULL"], "{sql}");
+        assert_eq!(text(root, "select id, c from t_lat_dst"), ["1 x"], "{sql}");
+    };
+    reset(&mut root);
+    for sql in [
+        "update test.t as s join lateral (select s.c as v) as d on true set s.copy_c = d.v where s.id = 1",
+        "update t s, lateral (select s.c as v) d set s.copy_c = d.v",
+        "update t s join lateral (select concat(s.c, '!') as v) d on true set s.copy_c = d.v",
+        "update t_lat_dst x join t s on s.id = x.id join lateral (select s.c as v) d on true set x.c = d.v",
+        "update t s join lateral (select y.v from (select 1 as k) x join lateral (select s.c as v) y on true) d on true set s.copy_c = d.v",
+        "update t s join lateral (select v from (select s.c as v) i) d on true set s.copy_c = d.v",
+        "update t s join lateral (select (select s.c) as v) d on true set s.copy_c = d.v",
+    ] {
+        denied(&mut tk, sql);
+        unchanged(&mut root, sql);
+    }
+    // Go: "The same holds for the other restricted operations."
+    run(&mut root, "alter table t modify masking policy p set restrict on (insert_into_select, delete_select)");
+    for sql in [
+        "insert into t_lat_dst select s.id + 1, d.v from t s join lateral (select s.c as v) d on true",
+        "insert into t_lat_dst select s.id + 1, d.v from t s, lateral (select y.v from (select 1) x, lateral (select s.c as v) y) d",
+        "delete x from t_lat_dst x join t s on s.id = x.id join lateral (select s.c as v) d on true where d.v = 'secret'",
+    ] {
+        denied(&mut tk, sql);
+        unchanged(&mut root, sql);
+    }
+    run(&mut root, "alter table t modify masking policy p set restrict on (update_select)");
+    // Go: "A SELECT is not restricted, and it does not return the original
+    // value either: a correlated result of the protected column cannot be
+    // masked."
+    for sql in [
+        "select d.v from t s join lateral (select s.c as v) d on true",
+        "select d.v from t s join lateral (select y.v from (select 1) x join lateral (select s.c as v) y on true) d on true",
+    ] {
+        refused_with(&mut tk, sql, "masking policy cannot be preserved through scalar subquery");
+    }
+    // Go: "Not restricted: LATERAL tables that read only unprotected
+    // columns, and a protected column compared but not returned."
+    assert_eq!(text(&mut tk, "select d.v from t s join lateral (select s.id as v) d on true"), ["1"]);
+    run(&mut tk, "update t s join lateral (select concat(s.id, '!') as v) d on true set s.copy_c = d.v where s.id = 1");
+    assert_eq!(text(&mut root, "select id, c, copy_c from t"), ["1 secret 1!"]);
+    reset(&mut root);
+    run(&mut tk, "update t s join lateral (select 'hit' as v from dual where s.c = 'secret') d on true set s.copy_c = d.v");
+    assert_eq!(text(&mut root, "select id, c, copy_c from t"), ["1 secret hit"]);
+    reset(&mut root);
+    run(&mut tk, "update t_lat_dst x join t s on s.id = x.id join lateral (select s.id * 10 as v) d on true set x.c = d.v");
+    assert_eq!(text(&mut root, "select id, c from t_lat_dst"), ["1 10"]);
+    reset(&mut root);
+    // Go: "An identity that the policy does not mask copies the original
+    // value."
+    run(&mut root, "update test.t as s join lateral (select s.c as v) as d on true set s.copy_c = d.v where s.id = 1");
+    assert_eq!(text(&mut root, "select id, c, copy_c from t"), ["1 secret secret"]);
+}
+
+/// Go `TestMaskingPolicyRestrictOnDuplicateAssignment`.
+#[test]
+fn masking_policy_restrict_on_duplicate_assignment() {
+    let (stack, users) = cop_backed_stack();
+    let mut root = root_session(&stack, 2131);
+    run(&mut root, "create table t_od(id int primary key, c varchar(20), c2 varchar(20))");
+    run(&mut root, "create table t_od_free(id int primary key, c varchar(20), c2 varchar(20))");
+    run(&mut root, "create table t_od_src(id int primary key, v varchar(20))");
+    run(&mut root, "insert into t_od_src values (1, 'from_src')");
+    run(&mut root, "create masking policy p on t_od(c) as case when current_role() != 'NONE' or current_user()='root@%' then c else mask_full(c) end restrict on (update_select) enable");
+    run(&mut root, "create masking policy p_free on t_od_free(c) as case when current_user()='root@%' then c else mask_full(c) end restrict on (insert_into_select, delete_select) enable");
+    run(&mut root, "create user u_od identified by 'pw'");
+    run(&mut root, "create role r_od");
+    run(&mut root, "grant r_od to u_od");
+    run(&mut root, "grant select, insert, update, delete on test.* to u_od");
+    let mut tk = login(&stack, &users, "u_od", 2132);
+    let original = vec!["1 secret a"];
+    let reset = |root: &mut Session| {
+        for tbl in ["t_od", "t_od_free"] {
+            run(root, &format!("delete from {tbl}"));
+            run(root, &format!("insert into {tbl} values (1,'secret','a')"));
+        }
+    };
+    let rows_of = |root: &mut Session, tbl: &str| text(root, &format!("select id, c, c2 from {tbl} order by id"));
+    reset(&mut root);
+    for sql in [
+        "insert into t_od values (1, 'n', 'n') on duplicate key update c2 = c",
+        "insert into t_od values (1, 'n', 'n') on duplicate key update c2 = t_od.c",
+        "insert into t_od values (1, 'n', 'n') on duplicate key update c2 = concat(c, '!')",
+        "insert into t_od values (1, 'n', 'n') on duplicate key update c2 = if(c = 'secret', 'y', 'n')",
+        "insert into t_od values (1, 'n', 'n') on duplicate key update c = upper(c)",
+        "insert into t_od values (1, 'n', 'n') on duplicate key update c2 = 'k', c = concat(c, values(c))",
+        "insert into t_od set id = 1, c = 'n' on duplicate key update c2 = c",
+        "insert into t_od(id, c2) select id, v from t_od_src on duplicate key update c2 = t_od.c",
+        "insert into t_od(id, c2) select id, v from t_od_src on duplicate key update c2 = concat(t_od.c, t_od_src.v)",
+    ] {
+        denied(&mut tk, sql);
+        assert_eq!(rows_of(&mut root, "t_od"), original, "{sql}");
+    }
+    refused_with(
+        &mut tk,
+        "prepare s from 'insert into t_od values (?, ?, ?) on duplicate key update c2 = c'",
+        "Access to masked column",
+    );
+    // Go: "Not restricted: the values of the new row, constants, other
+    // columns and the protected column assigned to itself."
+    for (sql, expected) in [
+        ("insert into t_od values (1, 'n', 'm') on duplicate key update c = values(c), c2 = values(c2)", vec!["1 n m"]),
+        ("insert into t_od values (1, 'n', 'm') on duplicate key update c2 = 'k'", vec!["1 secret k"]),
+        ("insert into t_od values (1, 'n', 'm') on duplicate key update c = c2", vec!["1 a a"]),
+        ("insert into t_od values (1, 'n', 'm') on duplicate key update c = c", original.clone()),
+        ("insert into t_od values (1, 'n', 'm') on duplicate key update c2 = concat(c2, values(c))", vec!["1 secret an"]),
+        ("insert into t_od(id, c2) select id, v from t_od_src on duplicate key update c2 = t_od_src.v", vec!["1 secret from_src"]),
+        ("insert into t_od values (2, 'n', 'm') on duplicate key update c2 = 'k'", vec!["1 secret a", "2 n m"]),
+    ] {
+        run(&mut tk, sql);
+        assert_eq!(rows_of(&mut root, "t_od"), expected, "{sql}");
+        reset(&mut root);
+    }
+    // Go: "A policy without UPDATE_SELECT and an identity that the policy does
+    // not mask keep writing original values."
+    run(&mut tk, "insert into t_od_free values (1, 'n', 'n') on duplicate key update c2 = concat(c, '!')");
+    assert_eq!(rows_of(&mut root, "t_od_free"), ["1 secret secret!"]);
+    run(&mut root, "insert into t_od values (1, 'n', 'n') on duplicate key update c2 = concat(c, '!')");
+    assert_eq!(rows_of(&mut root, "t_od"), ["1 secret secret!"]);
+    reset(&mut root);
+    // Go: "A cached plan is checked again for the identity that runs it."
+    run(&mut tk, "set role all");
+    run(&mut tk, "prepare st from 'insert into t_od values (?, ?, ?) on duplicate key update c2 = c'");
+    run(&mut tk, "set @a = 1, @b = 'n'");
+    run(&mut tk, "execute st using @a, @b, @b");
+    assert_eq!(rows_of(&mut root, "t_od"), ["1 secret secret"]);
+    run(&mut tk, "execute st using @a, @b, @b");
+    reset(&mut root);
+    run(&mut tk, "set role none");
+    refused_with(&mut tk, "execute st using @a, @b, @b", "Access to masked column");
+    assert_eq!(rows_of(&mut root, "t_od"), original);
+    run(&mut tk, "set role all");
+    run(&mut tk, "execute st using @a, @b, @b");
+    assert_eq!(rows_of(&mut root, "t_od"), ["1 secret secret"]);
+    reset(&mut root);
+    run(&mut root, "alter table t_od modify masking policy p set restrict on none");
+    run(&mut tk, "set role none");
+    run(&mut tk, "insert into t_od values (1, 'n', 'n') on duplicate key update c2 = c");
+    assert_eq!(rows_of(&mut root, "t_od"), ["1 secret secret"]);
+}
+
+/// Go `TestMaskingPolicyRestrictDirectUpdateAssignmentPlanCache`, without
+/// its `PlanCacheKeyTestClone` hook.
+#[test]
+fn masking_policy_restrict_direct_update_assignment_plan_cache() {
+    for instance in [false, true] {
+        let (stack, users) = cop_backed_stack();
+        let mut root = root_session(&stack, 2131);
+        run(&mut root, &format!("set global tidb_enable_instance_plan_cache={}", u8::from(instance)));
+        run(&mut root, "create user da_role_user identified by 'pw'");
+        run(&mut root, "create role da_unmask_role");
+        run(&mut root, "grant da_unmask_role to da_role_user");
+        run(&mut root, "grant select,update on test.* to da_role_user");
+        run(&mut root, "create table test.da_src(id int primary key, c varchar(20), c2 varchar(20))");
+        run(&mut root, "create table test.da_dst(id int primary key, c varchar(20))");
+        run(&mut root, "insert into test.da_src values (1, 'secret', 'a')");
+        run(&mut root, "insert into test.da_dst values (1, 'x')");
+        run(&mut root, "create masking policy p on test.da_src(c) as case when current_role() != 'NONE' then c else mask_full(c) end restrict on (update_select)");
+        let mut user = login(&stack, &users, "da_role_user", 2132);
+        let mut other = login(&stack, &users, "da_role_user", 2133);
+        for sql in [
+            "update test.da_src set c2 = c where id > ?",
+            "update test.da_dst d join test.da_src s on s.id = d.id set d.c = s.c where d.id > ?",
+        ] {
+            run(&mut root, "update test.da_src set c2 = 'a'");
+            run(&mut root, "update test.da_dst set c = 'x'");
+            run(&mut user, "set role all");
+            run(&mut user, "set @a = 5");
+            run(&mut user, &format!("prepare st from '{sql}'"));
+            for _ in 0..2 {
+                run(&mut user, "execute st using @a");
+            }
+            assert_eq!(last_plan_from_cache(&mut user), "1", "{sql} instance={instance}");
+            // Go: "The cached plan is checked again for the identity that
+            // runs it."
+            run(&mut user, "set role none");
+            refused_with(&mut user, "execute st using @a", "Access to masked column");
+            if instance {
+                // Go: "So is the plan another session finds in the instance
+                // cache."
+                run(&mut other, "set role all");
+                run(&mut other, "set @a = 0");
+                run(&mut other, &format!("prepare st from '{sql}'"));
+                run(&mut other, "set role none");
+                refused_with(&mut other, "execute st using @a", "Access to masked column");
+                run(&mut other, "deallocate prepare st");
+            }
+            run(&mut user, "set @a = 0");
+            refused_with(&mut user, "execute st using @a", "Access to masked column");
+            assert_eq!(text(&mut root, "select c2 from test.da_src"), ["a"], "{sql}");
+            assert_eq!(text(&mut root, "select c from test.da_dst"), ["x"], "{sql}");
+            run(&mut user, "set role all");
+            run(&mut user, "execute st using @a");
+            assert_eq!(last_plan_from_cache(&mut user), "1", "{sql} instance={instance}");
+            if sql.contains("da_dst") {
+                assert_eq!(text(&mut root, "select c from test.da_dst"), ["secret"]);
+            } else {
+                assert_eq!(text(&mut root, "select c2 from test.da_src"), ["secret"]);
+            }
+            run(&mut user, "deallocate prepare st");
+        }
+    }
+}
+
+/// Go `pkg/session/test/nontransactionaltest`'s
+/// `TestNonTransactionalDMLWithMaskedShardColumn`.
+#[test]
+fn non_transactional_dml_with_masked_shard_column() {
+    let (stack, users) = cop_backed_stack();
+    let mut root = root_session(&stack, 2131);
+    run(&mut root, "create user nt_masked identified by 'pw', nt_unmasked identified by 'pw'");
+    run(&mut root, "grant select, update, delete on test.* to nt_masked, nt_unmasked");
+    let mut masked = login(&stack, &users, "nt_masked", 2132);
+    let mut unmasked = login(&stack, &users, "nt_unmasked", 2133);
+    let reset = |root: &mut Session, policy: &str| {
+        run(root, "drop table if exists t");
+        run(root, "create table t(id int primary key, c varchar(20), v int, key(c))");
+        run(root, "insert into t values (1, 'aa', 0), (2, 'bb', 0), (3, 'cc', 0), (4, null, 0)");
+        if !policy.is_empty() {
+            run(root, &format!("create masking policy p on t(c) as {policy} enable"));
+        }
+    };
+    const MASKED_ERR: &str = "shard column c is masked for the current user";
+    let dmls = ["delete from t", "update t set v = 1"];
+    let check = |tk: &mut Session, root: &mut Session, dml: &str| {
+        assert_eq!(text(tk, &format!("batch on c limit 1 {dml}")), ["4 all succeeded"], "{dml}");
+        if dml.starts_with("delete") {
+            assert_eq!(text(root, "select count(*) from t"), ["0"], "{dml}");
+        } else {
+            assert_eq!(text(root, "select count(*) from t where v = 1"), ["4"], "{dml}");
+        }
+    };
+    // Go: "Shard boundaries read through a mask would match no stored row:
+    // the statement is rejected before any job runs, in every form."
+    for as_root in [true, false] {
+        for dml in dmls {
+            reset(&mut root, "mask_full(c)");
+            let tk = if as_root { &mut root } else { &mut masked };
+            for form in ["", "dry run ", "dry run query "] {
+                refused_with(tk, &format!("batch on c limit 1 {form}{dml}"), MASKED_ERR);
+            }
+            assert_eq!(text(&mut root, "select count(*) from t where v = 0"), ["4"]);
+            // Go: "Another shard column still works on the same table."
+            let tk = if as_root { &mut root } else { &mut masked };
+            assert_eq!(text(tk, &format!("batch on id limit 1 {dml}")), ["4 all succeeded"], "{dml}");
+        }
+    }
+    // Go: "A user who cannot select the shard column gets the errors and
+    // output of a table without policy, so the check does not reveal the
+    // policy."
+    run(&mut root, "create user nt_none identified by 'pw', nt_dml identified by 'pw', nt_other_col identified by 'pw'");
+    let mut connection_id = 2140;
+    for policy in ["mask_full(c)", ""] {
+        reset(&mut root, policy);
+        run(&mut root, "grant update, delete on test.t to nt_dml");
+        run(&mut root, "grant select(id, v), update, delete on test.t to nt_other_col");
+        for user in ["nt_none", "nt_dml", "nt_other_col"] {
+            connection_id += 1;
+            let mut tk = login_without_database(&stack, &users, user, connection_id);
+            let select_err = format!("1142|SELECT command denied to user '{user}'@'%' for table 't'");
+            for dml in ["delete from test.t", "update test.t set v = 1"] {
+                for form in ["", "dry run "] {
+                    assert_eq!(refused(&mut tk, &format!("batch on c limit 1 {form}{dml}")), select_err, "{user} {dml}");
+                }
+                assert_eq!(
+                    text(&mut tk, &format!("batch on c limit 1 dry run query {dml}")),
+                    ["SELECT `c` FROM `test`.`t` WHERE TRUE ORDER BY IF(ISNULL(`c`),0,1),`c`"]
+                );
+            }
+        }
+        assert_eq!(text(&mut root, "select count(*) from t where v = 0"), ["4"]);
+    }
+    // Go: "A column-level SELECT privilege on the shard column is enough to
+    // see the masked values, hence to be told about the mask."
+    reset(&mut root, "mask_full(c)");
+    run(&mut root, "create user nt_shard_col identified by 'pw'");
+    run(&mut root, "grant select(c), update, delete on test.t to nt_shard_col");
+    let mut shard_col = login_without_database(&stack, &users, "nt_shard_col", 2150);
+    for form in ["", "dry run ", "dry run query "] {
+        refused_with(&mut shard_col, &format!("batch on c limit 1 {form}delete from test.t"), MASKED_ERR);
+    }
+    // Go: "A user the policy does not mask reads the stored boundaries."
+    for dml in dmls {
+        reset(&mut root, "case when current_user() = 'nt_unmasked@%' then c else mask_full(c) end");
+        refused_with(&mut masked, &format!("batch on c limit 1 {dml}"), MASKED_ERR);
+        let rows = text(&mut unmasked, &format!("batch on c limit 1 dry run {dml}"));
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows[1].contains("'cc'"), "{rows:?}");
+        check(&mut unmasked, &mut root, dml);
+    }
+    // Go: "A disabled policy and a table without policy are not affected."
+    for dml in dmls {
+        reset(&mut root, "mask_full(c)");
+        run(&mut root, "alter table t disable masking policy p");
+        check(&mut masked, &mut root, dml);
+        reset(&mut root, "");
+        check(&mut masked, &mut root, dml);
     }
 }

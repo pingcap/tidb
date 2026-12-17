@@ -184,7 +184,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         value => value.clone(),
                     };
                     let mut scratch = Self::clause_scratch(&value);
-                    let (next_plan, _) = builder.lower_scalar_subqueries(plan, &mut scratch)?;
+                    // Go `buildUpdateLists`' `enterMaskedValueContext`: an
+                    // assignment stores its value.
+                    builder.mask_scalar_subquery_value += 1;
+                    let lowered = builder.lower_scalar_subqueries(plan, &mut scratch);
+                    builder.mask_scalar_subquery_value -= 1;
+                    let (next_plan, _) = lowered?;
                     plan = next_plan;
                     let (schema, names) = snapshot_schema_and_names(&plan);
                     let mut markers = BTreeMap::new();
@@ -192,6 +197,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     let rewritten = builder.rewrite_scalar(&scratch, &schema, &names, &markers)?;
                     builder.check_masking_state_writes(&plan, None)?;
                     check_not_multi_column_row(&rewritten)?;
+                    // Go `checkMaskingPolicyRestrictOnAssignment`: "Assigning
+                    // a column to itself writes nothing new."
+                    let target = frozen_schema.columns[assigned.position].unique_id;
+                    builder.check_masking_policy_restrict_on_assignment(
+                        &plan,
+                        &|col| col.unique_id == target,
+                        &rewritten,
+                    )?;
                     expressions.push(Some(rewritten));
                 }
                 let written: Vec<&ResolvedAssignment> = resolved

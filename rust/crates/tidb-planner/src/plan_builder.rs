@@ -783,6 +783,12 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     /// block's plan when it is complete
     /// ([`PlanBuilder::check_masking_state_writes`]).
     pub(crate) pending_state_writes: std::cell::RefCell<Vec<crate::masking_policy_restrict::PendingStateWrite>>,
+    /// Go `maskingOuterPlans`: the outer plans of the subqueries and the left
+    /// sides of the LATERAL joins being built, the sources of their
+    /// correlated columns. A plan that reads no table with a masking policy
+    /// adds nothing to what they decide, so it is kept as `None` rather than
+    /// copied.
+    pub(crate) masking_outer_plans: Vec<Option<LogicalPlan>>,
     /// Go `maskScalarSubqueryValue`: positive while building expressions
     /// whose values are stored or returned without a final SELECT projection
     /// (SET, DO, UPDATE assignments, INSERT values).
@@ -1987,6 +1993,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             mask_scalar_subquery_value: 0,
             masking_source_plans: std::collections::HashSet::new(),
             pending_state_writes: std::cell::RefCell::new(Vec::new()),
+            masking_outer_plans: Vec::new(),
             compared_subquery: false,
             is_cte: false,
             building_recursive_part_for_cte: false,
@@ -3375,7 +3382,15 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         // The subquery's blocks check their own state writes; what they
         // leave (reads of this query's columns) joins this block's.
         let outer_state_writes = std::mem::take(&mut *self.pending_state_writes.borrow_mut());
-        let inner = self.build_query_stmt(query, false);
+        // Go `buildSubquery`: `b.maskingOuterPlans = append(...,
+        // planCtx.plan)`.
+        let inner = self
+            .push_masking_outer_plan(outer)
+            .and_then(|()| {
+                let inner = self.build_query_stmt(query, false);
+                self.masking_outer_plans.pop();
+                inner
+            });
         {
             let mut pending = self.pending_state_writes.borrow_mut();
             if pending.is_empty() {
@@ -6254,8 +6269,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     let rewritten = builder.rewrite_scalar(&scratch, &schema, &names, &markers)?;
                     builder.check_masking_state_writes(&plan, None)?;
                     check_not_multi_column_row(&rewritten)?;
+                    // The single target table is read once: its column id
+                    // names the target's plan column.
                     let target_column_id = builder.single_update_target_column_id(update, assignment.column);
-                    builder.check_masking_policy_restrict_on_assignment(&plan, target_column_id, &rewritten)?;
+                    builder.check_masking_policy_restrict_on_assignment(
+                        &plan,
+                        &|col| Some(col.id) == target_column_id,
+                        &rewritten,
+                    )?;
                     expressions.push(Some(rewritten));
                 }
                 Ok((plan, expressions, assignments, builder.get_opt_flag()))

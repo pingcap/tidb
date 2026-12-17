@@ -764,6 +764,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 }
                 None => snapshot_schema_and_names(&left_plan),
             };
+            // Go: "The left side is also the source of the right side's
+            // correlated columns for masking, like the outer plan of a
+            // subquery."
+            self.push_masking_outer_plan(&left_plan)?;
             self.outer_schemas.push(outer_schema);
             self.outer_names.push(outer_names);
             self.lateral_outer_count += 1;
@@ -777,6 +781,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // Go's single `defer`: popped on the error path too.
             self.outer_schemas.pop();
             self.outer_names.pop();
+            self.masking_outer_plans.pop();
             self.lateral_outer_count -= 1;
         }
         let mut right_plan = right_built?;

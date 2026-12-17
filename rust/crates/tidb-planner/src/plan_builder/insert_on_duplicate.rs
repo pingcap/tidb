@@ -310,6 +310,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 lazy_error,
             });
         }
+        let assigned: Vec<(i64, &Expression)> = assigns
+            .iter()
+            .map(|assign| (table_schema.columns[assign.offset].unique_id, &assign.expr))
+            .collect();
+        self.check_masking_policy_restrict_on_duplicate(&assigned, existing_row.as_ref())?;
         Ok(assigns)
     }
 

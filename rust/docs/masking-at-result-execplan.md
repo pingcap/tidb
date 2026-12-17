@@ -51,8 +51,9 @@ M5. RESTRICT ON (INSERT ... SELECT, UPDATE/DELETE sources, assignments, ON
 ## Progress
 
 - [ ] M2: `deferCollation` (a collation invalid for the column's charset but valid for the policy's value, with `SubstituteSources.Defer` and Build's `PendingError`), the IFNULL-to-CAST shortcut guard, and the session-wide masking expression cache.
-- [ ] M3: `maskingOuterPlans` (the outer plan as a correlated source, and LATERAL's left side), `scalarSubqueryClause` for aggregate/window arguments, `rewritingWindowKey`, and DO.
-- [ ] M5: `checkMaskingPolicyRestrictOnDuplicate` (ON DUPLICATE KEY UPDATE RESTRICT ON (UPDATE_SELECT)), `core.CanReadUnmaskedColumn` in non-transactional DML, SHOW.
+- [ ] M3: the result tracer's use of `maskingOuterPlans` (`maskingResultBuilder`; the builder keeps them, and `maskingEnabled` and the RESTRICT walk read them), `scalarSubqueryClause` for aggregate/window arguments, `rewritingWindowKey`, and DO.
+- [ ] M5: SHOW (`show.go`'s masking halves).
+- [ ] Unported Go tests of `masking_policy_projection_test.go` (47 of 66; `comm` of the Go `func Test` names against the Rust `Go \`Test...\`` doc comments lists them): most exercise M2/M3; port them with those milestones.
 - [ ] Parser: Go's `TableNameExpr` (the keyword `LASTVAL(name)` / `SETVAL` / `NEXTVAL` forms) is not in the AST, so `` `lastval`(c) `` takes `c` as the sequence name instead of evaluating it (`masking_policy_diagnostics_lastval_evaluated_name`, ignored).
 
 ## Decisions
