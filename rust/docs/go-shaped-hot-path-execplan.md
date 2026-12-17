@@ -106,7 +106,7 @@ to Go. Measure Rust on `tc-tidb-2` and Go on `tc-tidb-0` back to back with
 `sysbench oltp_point_select --tables=32 --table-size=10000000 --threads=64
 --time=60 --rand-type=uniform` from pod `benchtoolset-0`; report the ratio.
 Profile with `perf record -F 999 -e cpu-clock -g -p 1` inside the pod (frame
-pointers are on for Linux builds since commit ad2e93b67f).
+pointers are on for Linux builds).
 
 ## Plan of Work
 
@@ -192,18 +192,55 @@ opening one per execution (executor build/open ~15 us/q today).
 
 B5. Measure as in A6 and record per-query counts against Go.
 
+### Part C: what the server measurements of 2026-12-18 add
+
+C1. Connections that can move between statements. Placement is decided
+once, at accept, by count, and a started goroutine never moves. The right
+number of connections on a worker depends on the machine and the load: the
+laptop is fastest at four to a worker (statement ~60 us of CPU, round trip
+~100 us: the worker stays hot, nothing sleeps, requests batch; 59.8k QPS
+against 50.7k spread), the server at one (statement ~180 us: four to a
+worker queue; 20.8k against 28.1k). No constant serves both. The scheduler
+already measures what decides it (each worker's busy share and how long a
+ready goroutine waits); what is missing is the move. A stackful goroutine
+cannot change threads (its frames may hold thread-local addresses), so the
+connection has to: its state handed to a goroutine on another worker
+between two commands. That needs `Session` to be `Send` (it is
+deliberately not: thread-local `Rc` caches, `RefCell` state) and the command
+loop to return its state. This is Part B's direction (state owned by the
+session, shared only where Go shares it) plus the hand-over. With it:
+pack while ready goroutines do not wait, spread when they do.
+
+C2. One batch connection per store for all workers at saturation. Each
+worker batches its own requests; Go batches all goroutines' (1.80 against
+1.02 requests a message at 64 threads). A message costs ~45 us of CPU
+(two packets through the pod's network stack, the HTTP/2 and gRPC layers,
+the task hand-offs), so this is Go's remaining advantage wherever a worker
+has few connections. `transport_readied` recovers it where a worker has
+many (256 threads: 1.96 a message). The shared form needs the reply to
+reach the caller's worker without a second thread wake when workers are
+idle (the shared-selector result), so it belongs with C1's load signal.
+
+C3. A transport with fewer hand-offs. A request crosses four tasks each
+way (batch loop, request stream, HTTP/2 pipe, connection) and tonic's,
+hyper's and h2's generic layers: ~15% of user CPU in the tasks and ~9% in
+the caller's send. One connection-owned writer that the caller fills and a
+reader that wakes callers directly would halve it; the HTTP/2 framing for
+one long-lived stream is small, but flow control, pings, TLS and the
+failure paths make it a project of its own.
+
 ## Progress
 
-- [x] A0 baseline (2026-12-17, Mac, ad2e93b67f): `bench_snapshot_get` median 1881 ns
+- [x] A0 baseline (2026-12-17, Mac): `bench_snapshot_get` median 1881 ns
   one thread, 5324 ns per Get at 12 threads sharing a client.
-- [x] A1 the Get's first pass sends its request itself (54fbe924bc,
-  527b9b40c4): one `Dispatch`, located, sent and answered with nothing
-  around it; any other answer continues in the retry layers from that same
+- [x] A1 the Get's first pass sends its request itself: one `Dispatch`,
+  located, sent and answered with nothing around it; any other answer continues in the retry layers from that same
   send (`FirstAttempt`, `RetryableMultiRegion::resume_once`,
   `Plan::resume_attempt`), so nothing is sent twice and client-go's request
   sequences hold. `bench_snapshot_get` 1854 -> 1193 ns; server point select
-  +3%. A transaction's Gets take it too since 527b9b40c4 (its kill handler
-  was read as a kill). Not the shape first planned (a synchronous loop with
+  +3%. A transaction's Gets take it too (its kill handler, installed on
+  every statement, had been read as a kill; sysbench read_only +4% at 64
+  threads). Not the shape first planned (a synchronous loop with
   a `&mut` Backoffer): the first pass is where the time was, and the retry
   layers stay the tested ones.
 - [ ] A2 `&mut` Backoffer.
@@ -218,17 +255,16 @@ B5. Measure as in A6 and record per-query counts against Go.
 - [ ] B4 point-plan short path (reused PointGet executor).
 - [ ] B5 measurements.
 - [x] Runtime, server shape (2026-12-18): connections spread over the
-  workers (c978a6a26b), Go's cgroup worker count (4b4ef33d8e), one socket
-  selector per worker (1c0bcb2e98), the program's code on huge pages
-  (b37283645c).
-- [x] Build (2026-12-18, a8bca19f7c): fat LTO over one codegen unit per
+  workers, Go's cgroup worker count, one socket selector per worker, the
+  program's code on huge pages.
+- [x] Build (2026-12-18): fat LTO over one codegen unit per
   crate.
 
 ## Surprises & Discoveries
 
 - 2026-12-17: the CPU profile endpoint crashed a loaded server (libgcc's
   unwinder in the SIGPROF handler faulted on a goroutine's stack switch).
-  Fixed in ad2e93b67f by walking frame pointers with validated reads; frame
+  Fixed by walking frame pointers with validated reads; frame
   pointers are now on for Linux builds. The endpoint still under-samples
   (one process-wide `setitimer` signal, which the kernel coalesces when
   many threads run; Go uses per-thread timers) and omits the leaf frame.
@@ -240,8 +276,8 @@ B5. Measure as in A6 and record per-query counts against Go.
   where a statement costs ~60 us of CPU; on the Xeon it costs ~200 us, the
   worker saturates, and since goroutines are pinned a ready connection
   waits behind the others (caller resumed 125 us after TiKV's reply was
-  in; Go 4.5 us). Fixed by spreading (c978a6a26b): 20.8k -> 28.1k QPS;
-  Go's worker-count rule (4b4ef33d8e, 15 workers not 14): 28.5k; Go 33.2k.
+  in; Go 4.5 us). Fixed by spreading: 20.8k -> 28.1k QPS;
+  Go's worker-count rule (15 workers not 14): 28.5k; Go 33.2k.
   (2) Two thread wakes per socket event: one shared selector, so the
   polling worker wakes the pinned owner (Go's polling M runs the goroutine
   itself). Probe (`TIDB_GOROUTINE_SCHED_LATENCY`): 1.36 remote goroutine
@@ -273,7 +309,7 @@ B5. Measure as in A6 and record per-query counts against Go.
   slow branch (`read_settings`: an owned `PointGet`, string clones) instead
   of the borrowed fast path in `get_with_options_key`.
 - 2026-12-17: per-statement `ArbitrationContext` dropped an `ArcSwap`
-  (3.4% of CPU, a walk of every thread's reader list); fixed in ad2e93b67f.
+  (3.4% of CPU, a walk of every thread's reader list); fixed (a plain field, as in Go).
 
 - 2026-12-18: where a point select's time is, 16 threads (Go's numbers;
   Rust's are within a few us): 481 us = 93 us sysbench and its network +
@@ -295,15 +331,19 @@ B5. Measure as in A6 and record per-query counts against Go.
   3, scheduler 3.9. No stage has a dominant function. This is why the
   largest single gain was the compiler's (fat LTO, +14% at 64 threads over
   thin LTO with 16 units) and why optimizing for size lost 16%.
-- 2026-12-18: batching KV requests per worker does not pay. With one pool
-  per worker a batch holds 1.02 requests at 64 threads (Go: 1.80, one pool
-  for all goroutines). Deferring the transport behind the worker's runnable
-  goroutines, with a socket poll first, raised it to 1.18 and changed
-  neither QPS nor CPU per statement (207.2 vs 207.4 us); reverted. Go's
-  lower kernel time at 64 threads (42 vs 49 us a statement) is its 0.9
-  fewer packets a statement; reaching it needs connections shared across
-  workers, which costs a second thread wake per reply when workers are idle
-  (the shared-selector result above).
+- 2026-12-18: KV batching is a saturation effect. With one pool per worker
+  a message holds 1.02 requests at 64 threads and 1.12 at 256 (Go, one pool
+  for all goroutines: 1.80 and ~2.6), and a message costs ~45 us of CPU
+  (256 threads: 178 -> 160 us a statement for 0.38 fewer messages).
+  Letting the transport a goroutine readied wait for the goroutines already
+  runnable on its worker gives ~2 a message at 256 threads (79.9k -> 89.2k
+  QPS; Go 85.9k) and +3% at 128. It must not be done on an unsaturated
+  worker: waiting for a single runnable goroutine cost ~1% at 64 threads,
+  and also polling the sockets before the flush ~3% (the worker's
+  connections, answered together, start arriving together, and the worker
+  idles between bursts). Hence the backlog of two.
+  sysbench read_write at 256 threads is where the rest shows: 1.30 requests
+  a message against Go's 2.65, 35.6k against 45.2k QPS (Part C2).
 - 2026-12-18: an idle wake costs ~20 us per socket event in this VM (no
   cpuidle driver: an idle vCPU halts). Spinning 300 us instead of 50 gains
   4% QPS at 16 threads for 15% more CPU; not adopted.
@@ -332,4 +372,39 @@ B5. Measure as in A6 and record per-query counts against Go.
 
 ## Outcomes & Retrospective
 
-(none yet)
+2026-12-18, Azure testbed (16-vCPU Xeon 8573C pods, 14.2-core quota, three
+TiKV), sysbench 4 tables x 100k rows, Rust at the tip of this plan's
+commits against Go master on the neighbouring pod, interleaved runs:
+
+    point select   16 thr   64 thr   128 thr   256 thr
+    Rust           33.9k    76.4k    82.9k     89.2k    QPS
+    Go             32.6k    75.5k    82.3k     85.9k
+
+    read_only      16 thr   64 thr   256 thr      read_write   16 thr   64 thr   256 thr
+    Rust           21.3k    46.3k    47.7k        Rust         16.6k    35.6k    34.4k
+    Go             20.8k    47.1k    52.4k        Go           16.7k    39.4k    45.7k
+
+(update_index is bound by TiKV: 3.8k against 3.5k at 16 threads.) The
+session started at 20.8k QPS for point select at 16 threads, 63% of Go.
+
+What moved it, in order of size: connections spread over the workers
+(+35%), whole-program optimization (+14% at 64 threads), one selector per
+worker (+7%), the code on huge pages (+6%), the Get's first pass sending
+its own request (+3%; +4% on read_only once a transaction's Gets took it),
+batching on saturated workers (+12% at 256 threads).
+
+What it did not reach: a server much faster than Go. Three reasons, each
+measured above. At 16 threads TiDB's own time is a quarter of the latency.
+At saturation the CPU per statement decides, and the statement path is flat:
+1,155 functions and no stage with a dominant one, so the gains left are
+structural (Part B's single-owner state, Part C's transport and batching),
+not local. And the write path is behind: read_write costs 400 us a
+statement against Go's 351 at 64 threads and 417 against 306 at 256, of
+which batching explains about a quarter. Memory went the other way: under
+the 64-thread point-select load the server holds 317 MB (139 MB of it the
+code on huge pages) where Go's holds 2.8 GB.
+
+The laptop lost what the server gained: spread connections run point
+select at 50.7k QPS and 137 us of CPU a statement on the M4, the packed
+build 59.8k and 58 us (Go 50.2k). Part C1 is the change that lets one
+binary do both.
