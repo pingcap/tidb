@@ -2046,9 +2046,9 @@ func TestAnalyzePartialIndex(t *testing.T) {
 		"where h.is_index = 1 and h.hist_id = i.index_id and i.table_name = 't' and i.key_name = 'ia'").Check(testkit.Rows("10 0"))
 	tk.MustQuery("select distinct_count, null_count from mysql.stats_histograms h, information_schema.tidb_indexes i " +
 		"where h.is_index = 1 and h.hist_id = i.index_id and i.table_name = 't' and i.key_name = 'iall'").Check(testkit.Rows("1010 0"))
-	indexStatsRows := func(name string) string {
-		topN := tk.MustQuery("show stats_topn where table_name = 't' and column_name = '" + name + "'").Rows()
-		buckets := tk.MustQuery("show stats_buckets where table_name = 't' and column_name = '" + name + "'").Rows()
+	indexStatsRows := func(table, name string) string {
+		topN := tk.MustQuery("show stats_topn where table_name = '" + table + "' and column_name = '" + name + "'").Rows()
+		buckets := tk.MustQuery("show stats_buckets where table_name = '" + table + "' and column_name = '" + name + "'").Rows()
 		total := 0
 		for _, row := range topN {
 			cnt, err := strconv.Atoi(row[6].(string))
@@ -2062,8 +2062,8 @@ func TestAnalyzePartialIndex(t *testing.T) {
 		}
 		return strconv.Itoa(total)
 	}
-	require.Equal(t, "1000", indexStatsRows("ia"))
-	require.Equal(t, "2000", indexStatsRows("iall"))
+	require.Equal(t, "1000", indexStatsRows("t", "ia"))
+	require.Equal(t, "2000", indexStatsRows("t", "iall"))
 
 	rangeScanRows := func(sql string) string {
 		for _, row := range tk.MustQuery("explain format = 'brief' " + sql).Rows() {
@@ -2077,6 +2077,26 @@ func TestAnalyzePartialIndex(t *testing.T) {
 	require.Equal(t, "1000.00", rangeScanRows("select a from t use index (ia) where a >= 0 and a < 20 and b is not null"))
 	// No row of the partial index has such a value of a: the estimate is the one for a range outside the histogram.
 	require.Equal(t, "20.00", rangeScanRows("select a from t use index (ia) where a > 10000 and a < 13000 and b is not null"))
+
+	// A partial index with NULL keys: 500 NULL and 500 rows of a = 7 among its 1000 rows.
+	// The NULL count comes from the index, so only the other rows are derived from the samples.
+	tk.MustExec("create table tn(id int primary key, a int, b int, index ian(a) where b is not null)")
+	rows = rows[:0]
+	for i := range 2000 {
+		switch {
+		case i%4 == 0:
+			rows = append(rows, fmt.Sprintf("(%d, null, 1)", i))
+		case i%2 == 0:
+			rows = append(rows, fmt.Sprintf("(%d, 7, 1)", i))
+		default:
+			rows = append(rows, fmt.Sprintf("(%d, %d, null)", i, 10000+i))
+		}
+	}
+	tk.MustExec("insert into tn values " + strings.Join(rows, ","))
+	tk.MustExec("analyze table tn with 5 topn, 20 buckets")
+	tk.MustQuery("select distinct_count, null_count from mysql.stats_histograms h, information_schema.tables tb " +
+		"where h.is_index = 1 and h.table_id = tb.tidb_table_id and tb.table_name = 'tn'").Check(testkit.Rows("1 500"))
+	require.Equal(t, "500", indexStatsRows("tn", "ian"))
 }
 
 func TestAnalyzePartitionVerify(t *testing.T) {

@@ -765,6 +765,14 @@ func (coll *HistColl) GetScaledRealtimeAndModifyCnt(idxStats *Index) (realtimeCn
 	}
 	analyzeRowCount := coll.GetAnalyzeRowCount()
 	if analyzeRowCount <= 0 {
+		// No statistics that count every row of the table are loaded yet, for example
+		// when histograms are loaded asynchronously and only this index has arrived.
+		// Returning the table's counts as they are would scale the estimates on this
+		// index by the ratio between the table and the index. Assume the table had
+		// its current row count when it was analyzed, which is off only by its growth.
+		analyzeRowCount = float64(coll.RealtimeCount)
+	}
+	if analyzeRowCount <= 0 {
 		return coll.RealtimeCount, coll.ModifyCount
 	}
 	idxTotalRowCount := idxStats.TotalRowCount()
