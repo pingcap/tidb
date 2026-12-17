@@ -212,7 +212,7 @@ func (e *PointGetExecutor) Init(p *physicalop.PointGetPlan) {
 	e.done = false
 	if e.tblInfo.TempTableType == model.TempTableNone {
 		e.lock = p.Lock
-		e.lockWaitTime = p.LockWaitTime
+		e.lockWaitTime = physicalop.ResolveLockWaitTime(p.LockWaitTime, e.Ctx().GetSessionVars().LockWaitTimeout)
 	} else {
 		// Temporary table should not do any lock operations
 		e.lock = false

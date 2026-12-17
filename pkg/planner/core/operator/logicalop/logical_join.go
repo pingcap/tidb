@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/expression/aggregation"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/cardinality"
@@ -1240,13 +1241,21 @@ func planCanResolveUsedCol(p base.LogicalPlan, col *expression.Column) bool {
 	case *LogicalSelection, *LogicalLimit, *LogicalTopN, *LogicalSort, *LogicalMaxOneRow:
 		return planCanResolveUsedCol(x.Children()[0], col)
 	case *LogicalApply:
-		for _, child := range x.Children() {
-			if planCanResolveUsedCol(child, col) {
-				return true
-			}
+		if col.ID == model.ExtraPhysTblID && x.JoinType.IsSemiJoin() {
+			return planCanResolveUsedCol(x.Children()[0], col)
 		}
 	case *LogicalJoin:
 		if x.FullSchema != nil && x.FullSchema.Contains(col) {
+			return true
+		}
+		if x.JoinType.IsSemiJoin() {
+			return planCanResolveUsedCol(x.Children()[0], col)
+		}
+	default:
+		return false
+	}
+	for _, child := range p.Children() {
+		if planCanResolveUsedCol(child, col) {
 			return true
 		}
 	}

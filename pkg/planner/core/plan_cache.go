@@ -195,6 +195,11 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 		if err := revalidateSQLCalcFoundRows(sctx, stmtAst.Stmt); err != nil {
 			return err
 		}
+		if !isNonPrepared && stmt.hasForShare {
+			if err := checkForShareMode(vars); err != nil {
+				return err
+			}
+		}
 	}
 	// A privilege revocation or SET ROLE does not change the schema version.
 	// Recheck the resolved targets on every execution, including cache misses.
@@ -227,7 +232,7 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 	if isNonPrepared {
 		cacheEnabled = vars.EnableNonPreparedPlanCache
 	}
-	if stmt.StmtCacheable && cacheEnabled && !metadataLockFailed && vars.IsIsolation(ast.RepeatableRead) && !stmt.ForUpdateRead && IsReadOnly(stmtAst.Stmt, vars) {
+	if stmt.StmtCacheable && cacheEnabled && !metadataLockFailed && vars.IsIsolation(ast.RepeatableRead) && !stmt.isForUpdateRead(vars) && IsReadOnly(stmtAst.Stmt, vars) {
 		stmt.snapshotVersion = planCacheSnapshotVersions(ctx, is, stmt)
 	}
 
@@ -366,12 +371,12 @@ func GetPlanFromPlanCache(ctx context.Context, sctx sessionctx.Context,
 
 	paramTypes := parseParamTypes(sctx, params)
 	if stmtCtx.UseCache() {
-		plan, outputCols, stmtHints, lockTableIDs, hit := lookupPlanCache(ctx, sctx, cacheKey, paramTypes)
+		plan, outputCols, stmtHints, hit := lookupPlanCache(ctx, sctx, cacheKey, paramTypes)
 		if hit && instancePlanCacheEnabled(ctx) {
 			plan, hit = clonePlanForInstancePlanCache(ctx, sctx, stmt, plan)
 		}
 		if hit {
-			if plan, ok, err := adjustCachedPlan(ctx, sctx, plan, stmtHints, lockTableIDs, isNonPrepared, binding, is, stmt); err != nil || ok {
+			if plan, ok, err := adjustCachedPlan(ctx, sctx, plan, stmtHints, isNonPrepared, binding, is, stmt); err != nil || ok {
 				return plan, outputCols, err
 			}
 		}
@@ -416,7 +421,7 @@ func instancePlanCacheEnabled(ctx context.Context) bool {
 }
 
 func lookupPlanCache(ctx context.Context, sctx sessionctx.Context, cacheKey string,
-	paramTypes []*types.FieldType) (plan base.Plan, outputCols types.NameSlice, stmtHints *hint.StmtHints, lockTableIDs map[int64]struct{}, hit bool) {
+	paramTypes []*types.FieldType) (plan base.Plan, outputCols types.NameSlice, stmtHints *hint.StmtHints, hit bool) {
 	useInstanceCache := instancePlanCacheEnabled(ctx)
 	defer func(begin time.Time) {
 		if hit {
@@ -430,20 +435,20 @@ func lookupPlanCache(ctx context.Context, sctx sessionctx.Context, cacheKey stri
 		v, hit = sctx.GetSessionPlanCache().Get(cacheKey, paramTypes)
 	}
 	if !hit {
-		return nil, nil, nil, nil, false
+		return nil, nil, nil, false
 	}
 	pcv := v.(*PlanCacheValue)
 	sctx.GetSessionVars().PlanCacheValue = pcv
-	return pcv.Plan, pcv.OutputColumns, pcv.StmtHints, pcv.lockTableIDs, true
+	return pcv.Plan, pcv.OutputColumns, pcv.StmtHints, true
 }
 
 func adjustCachedPlan(ctx context.Context, sctx sessionctx.Context,
-	plan base.Plan, stmtHints *hint.StmtHints, lockTableIDs map[int64]struct{}, isNonPrepared bool,
+	plan base.Plan, stmtHints *hint.StmtHints, isNonPrepared bool,
 	bindSQL string, is infoschema.InfoSchema, stmt *PlanCacheStmt) (
 	base.Plan, bool, error) {
 	sessVars := sctx.GetSessionVars()
 	stmtCtx := sessVars.StmtCtx
-	if err := checkPreparedPriv(ctx, sctx, stmt, is); err != nil {
+	if err := CheckPreparedPriv(ctx, sctx, stmt, is); err != nil {
 		return nil, false, err
 	}
 	if cached, ok := sessVars.PlanCacheValue.(*PlanCacheValue); ok {
@@ -460,14 +465,6 @@ func adjustCachedPlan(ctx context.Context, sctx sessionctx.Context,
 	}
 	if !RebuildPlan4CachedPlan(plan) {
 		return nil, false, nil
-	}
-	// Keep cached metadata immutable when the statement context is cleared for the next execution.
-	clear(stmtCtx.LockTableIDs)
-	if len(lockTableIDs) > 0 && stmtCtx.LockTableIDs == nil {
-		stmtCtx.LockTableIDs = make(map[int64]struct{}, len(lockTableIDs))
-	}
-	for tableID := range lockTableIDs {
-		stmtCtx.LockTableIDs[tableID] = struct{}{}
 	}
 	sessVars.FoundInPlanCache = true
 	if len(bindSQL) > 0 { // We're using binding, set this to true.
@@ -544,16 +541,16 @@ func generateNewPlan(ctx context.Context, sctx sessionctx.Context, isNonPrepared
 	return p, names, err
 }
 
-// checkPreparedPriv checks the privilege of the prepared statement
-func checkPreparedPriv(ctx context.Context, sctx sessionctx.Context, stmt *PlanCacheStmt, is infoschema.InfoSchema) error {
+// CheckPreparedPriv checks the privilege of the prepared statement.
+func CheckPreparedPriv(ctx context.Context, sctx sessionctx.Context, stmt *PlanCacheStmt, is infoschema.InfoSchema) error {
+	visitInfos := effectiveVisitInfos(sctx.GetSessionVars(), stmt.VisitInfos, stmt.PromotedVisitInfos)
 	if pm := privilege.GetPrivilegeManager(sctx); pm != nil {
-		visitInfo := VisitInfo4PrivCheck(ctx, is, stmt.PreparedAst.Stmt, stmt.VisitInfos)
+		visitInfo := VisitInfo4PrivCheck(ctx, is, stmt.PreparedAst.Stmt, visitInfos)
 		if err := CheckPrivilege(sctx.GetSessionVars().ActiveRoles, pm, visitInfo); err != nil {
 			return err
 		}
 	}
-	err := CheckTableLock(sctx, is, stmt.VisitInfos)
-	return err
+	return CheckTableLock(sctx, is, visitInfos)
 }
 
 // IsSafeToReusePointGetExecutor checks whether this is a PointGet Plan and safe to reuse its executor.

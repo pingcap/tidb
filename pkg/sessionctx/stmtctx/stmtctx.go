@@ -87,7 +87,6 @@ type LogicalPlanBuildState struct {
 	disableSkipScan      bool
 	tables               []TableEntry
 	tableStats           map[int64]any
-	lockTableIDs         map[int64]struct{}
 	tblInfo2UnionScan    map[*model.TableInfo]bool
 	useDynamicPruneMode  bool
 	viewDepth            int32
@@ -413,8 +412,7 @@ type StatementContext struct {
 	plan any
 
 	Tables            []TableEntry
-	lockWaitStartTime int64              // LockWaitStartTime stores the pessimistic lock wait start time
-	LockTableIDs      map[int64]struct{} // table IDs need to be locked, empty for lock all tables
+	lockWaitStartTime int64 // LockWaitStartTime stores the pessimistic lock wait start time
 	TblInfo2UnionScan map[*model.TableInfo]bool
 	TaskID            uint64 // unique ID for an execution of a statement
 	TaskMapBakTS      uint64 // counter for
@@ -613,6 +611,10 @@ type StatementContext struct {
 	// tidb_enable_noop_functions is ON or WARN.
 	IgnoreCalcFoundRows bool
 
+	// HasNativeSelectForShare indicates whether the current statement contains a `for share`
+	// clause executing under native `tidb_enable_select_for_share` mode.
+	HasNativeSelectForShare bool
+
 	// OperatorNum is used to record the number of operators in the current logical plan.
 	OperatorNum uint64
 }
@@ -677,7 +679,6 @@ func (sc *StatementContext) Reset() bool {
 	// hits the compiler's zero-assignment path (runtime.wbZero + REP STOSQ
 	// directly on *sc), shrinking Reset's frame to ~344 B and avoiding the copy.
 	cteStorageMap := sc.CTEStorageMap
-	lockTableIDs := sc.LockTableIDs
 	tableStats := sc.TableStats
 	relatedTableIDs := sc.RelatedTableIDs
 	tblInfo2UnionScan := sc.TblInfo2UnionScan
@@ -690,7 +691,6 @@ func (sc *StatementContext) Reset() bool {
 	*sc = StatementContext{}
 	sc.ctxID = contextutil.GenContextID()
 	sc.CTEStorageMap = cteStorageMap
-	sc.LockTableIDs = lockTableIDs
 	sc.TableStats = tableStats
 	sc.RelatedTableIDs = relatedTableIDs
 	sc.TblInfo2UnionScan = tblInfo2UnionScan
@@ -729,7 +729,6 @@ func (sc *StatementContext) SaveLogicalPlanBuildState() LogicalPlanBuildState {
 		disableSkipScan:      sc.DisableSkipScan,
 		tables:               slices.Clone(sc.Tables),
 		tableStats:           maps.Clone(sc.TableStats),
-		lockTableIDs:         maps.Clone(sc.LockTableIDs),
 		tblInfo2UnionScan:    maps.Clone(sc.TblInfo2UnionScan),
 		useDynamicPruneMode:  sc.UseDynamicPruneMode,
 		viewDepth:            sc.ViewDepth,
@@ -752,7 +751,6 @@ func (sc *StatementContext) RestoreLogicalPlanBuildState(state LogicalPlanBuildS
 	sc.SetExtraWarnings(slices.Clone(state.extraWarnings))
 	sc.Tables = slices.Clone(state.tables)
 	sc.TableStats = maps.Clone(state.tableStats)
-	sc.LockTableIDs = maps.Clone(state.lockTableIDs)
 	sc.TblInfo2UnionScan = maps.Clone(state.tblInfo2UnionScan)
 	sc.UseDynamicPruneMode = state.useDynamicPruneMode
 	sc.ViewDepth = state.viewDepth
