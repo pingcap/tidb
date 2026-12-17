@@ -1285,21 +1285,32 @@ impl Session {
         if self.mdl_statement_locks != crate::MdlStatementLocks::Off {
             // Go `handleTableName` binds PURGE MATERIALIZED VIEW LOG's
             // target like any table name the statement writes.
-            let mut names = names.to_vec();
-            if let Stmt::Admin(admin) = stmt {
+            let read_only = match self.mdl_statement_locks {
+                crate::MdlStatementLocks::Lock { read_only, .. } => read_only,
+                crate::MdlStatementLocks::InternalReadOnlySkip => true,
+                crate::MdlStatementLocks::Off => unreachable!(),
+            };
+            let mut owned_names;
+            let effective_names: &[(String, String)] = if let Stmt::Admin(admin) = stmt {
                 if let tidb_ast::AdminStmt::PurgeMaterializedViewLog(purge) = admin.as_ref() {
+                    owned_names = names.to_vec();
                     let (db, table) = match purge.table.as_slice() {
                         [table] => (String::new(), table.to_string()),
                         [db, table] => (db.to_string(), table.to_string()),
                         _ => (String::new(), String::new()),
                     };
-                    names.push((tidb_hack::go_to_lower(&db), tidb_hack::go_to_lower(&table)));
+                    owned_names.push((tidb_hack::go_to_lower(&db), tidb_hack::go_to_lower(&table)));
+                    &owned_names
+                } else {
+                    names
                 }
-            }
-            self.record_mdl_named_tables(&names)?;
+            } else {
+                names
+            };
+            self.record_mdl_named_tables(effective_names)?;
             // Go `!StmtCtx.IsReadOnly` (`plannercore.IsReadOnly`).
-            if !stmt.is_read_only(true) {
-                self.record_mdl_implicit_mlogs(&names)?;
+            if !read_only {
+                self.record_mdl_implicit_mlogs(effective_names)?;
             }
         }
         Ok(())
@@ -1377,11 +1388,17 @@ impl Session {
     /// The preprocessor's half: each name the statement writes, as its own
     /// stored object.
     fn record_mdl_named_tables(&mut self, names: &[(String, String)]) -> Result<bool, DriverError> {
+        if names.is_empty() {
+            return Ok(false);
+        }
         let Some(sink) = self.mdl_related_tables.clone() else {
             return Ok(false);
         };
         let version = self.cluster_schema_version_now();
-        let current_db = self.current_database().to_owned();
+        let current_db_owned = names
+            .iter()
+            .any(|(db, _)| db.is_empty())
+            .then(|| self.current_database().to_owned());
         // Go `tryLockMDLAndUpdateSchemaIfNecessary`'s early returns: no MDL,
         // a `tidb_snapshot` schema, a staleness transaction.
         let latest_info_schema = self
@@ -1397,19 +1414,38 @@ impl Session {
                 return Ok(false);
             }
         };
+        let catalog_meta_version = catalog.schema_meta_version();
+        let catalog_has_local_temp = catalog.has_local_temporary_tables();
         let mut updated = false;
         let mode = self.mdl_statement_locks;
+        let check_ddl_system = !matches!(mode, crate::MdlStatementLocks::Lock { internal: false, .. });
         for (db, table) in names {
-            let db = if db.is_empty() { &current_db } else { db };
+            let db = if db.is_empty() {
+                current_db_owned.as_deref().unwrap_or("")
+            } else {
+                db.as_str()
+            };
             match catalog.related_table_id_for_mdl(db, table) {
                 Some(Some(table_id)) => {
+                    let already_recorded = sink.related_table(table_id).is_some();
                     // Go `tryLockMDLAndUpdateSchemaIfNecessary`'s
                     // internal-session skips (fd418040e3b).
-                    if mode.skips_lock(
-                        crate::is_ddl_system_table(&tidb_hack::go_to_lower_cow(db), &tidb_hack::go_to_lower_cow(table)),
-                        sink.related_table(table_id).is_some(),
-                        |read_only| sink.record_skipped(table_id, read_only),
-                    ) {
+                    if check_ddl_system
+                        && mode.skips_lock(
+                            crate::is_ddl_system_table(
+                                &tidb_hack::go_to_lower_cow(db),
+                                &tidb_hack::go_to_lower_cow(table),
+                            ),
+                            already_recorded,
+                            |read_only| sink.record_skipped(table_id, read_only),
+                        )
+                    {
+                        continue;
+                    }
+                    // Go `tryLockMDLAndUpdateSchemaIfNecessary`: a table already
+                    // bound to this transaction's `RelatedTableForMDL` needs no
+                    // second schema refresh, sink update, or ProcessRegistry lock.
+                    if already_recorded {
                         continue;
                     }
                     if !self
@@ -1420,18 +1456,25 @@ impl Session {
                         continue;
                     }
                     let (table_id, version) = match &latest_info_schema {
-                        Some(latest) if sink.related_table(table_id).is_none() => {
-                            let (id, version, changed) = update_schema_if_necessary(
-                                &mut catalog,
-                                latest.as_ref(),
-                                db,
-                                table,
-                                pessimistic_read_consistency,
-                            )?;
-                            updated |= changed;
-                            (id, version)
+                        Some(latest) => {
+                            if !catalog_has_local_temp
+                                && catalog_meta_version > 0
+                                && latest.latest_schema_meta_version() == Some(catalog_meta_version)
+                            {
+                                (table_id, catalog_meta_version)
+                            } else {
+                                let (id, version, changed) = update_schema_if_necessary(
+                                    &mut catalog,
+                                    latest.as_ref(),
+                                    db,
+                                    table,
+                                    pessimistic_read_consistency,
+                                )?;
+                                updated |= changed;
+                                (id, version)
+                            }
                         }
-                        _ => (table_id, version),
+                        None => (table_id, version),
                     };
                     sink.record_table(table_id, version);
                     if let Some(process) = &self.process {
@@ -3203,8 +3246,12 @@ impl Session {
 
     /// Go `SessionVars.RcWriteCheckTS`, set by `tidb_rc_write_check_ts`.
     pub(crate) fn rc_write_check_ts(&self) -> bool {
+        static IDX: tidb_variable::sysvar::StaticSysVarIndex =
+            tidb_variable::sysvar::StaticSysVarIndex::new(
+                tidb_vardef::tidb_vars::TIDB_RC_WRITE_CHECK_TS,
+            );
         self.vars
-            .system_value(tidb_vardef::tidb_vars::TIDB_RC_WRITE_CHECK_TS)
+            .system_value_at(IDX.get())
             .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value))
     }
 

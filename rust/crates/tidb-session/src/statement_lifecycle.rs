@@ -73,9 +73,8 @@ pub use tidb_executor::adapter::PessimisticStep;
 pub struct ReadStatement {
     _pin: Box<dyn Send>,
     read_ts: transactions::StatementReadTs,
-    savepoint: BufferCheckpoint,
+    savepoint: Option<BufferCheckpoint>,
     autocommit: bool,
-    resource_group: String,
 }
 
 impl ReadStatement {
@@ -84,6 +83,29 @@ impl ReadStatement {
     #[must_use]
     pub fn start_ts(&self) -> u64 {
         self.read_ts.get().unwrap_or_default()
+    }
+}
+
+/// Either a lazy factory for [`CommitHooks`] (constructed only when a commit
+/// actually runs) or pre-built boxed hooks.
+pub enum StatementCommitHooks<'a> {
+    Factory(&'a crate::store_session::CommitHooksFactory),
+    Boxed(Box<dyn CommitHooks>),
+}
+
+impl StatementCommitHooks<'_> {
+    #[inline]
+    pub(crate) fn resolve(
+        &self,
+        session: &Session,
+        schema_version: i64,
+    ) -> crate::txn_manager::ResolvedCommitHooks<'_> {
+        match self {
+            Self::Factory(factory) => {
+                crate::txn_manager::ResolvedCommitHooks::Owned(factory(session, schema_version))
+            }
+            Self::Boxed(hooks) => crate::txn_manager::ResolvedCommitHooks::Borrowed(hooks.as_ref()),
+        }
     }
 }
 
@@ -97,8 +119,8 @@ pub struct StatementLifecycle<'a> {
     pub slot: &'a Arc<SwappableSnapshot>,
     /// The catalog the connection follows.
     pub follower: &'a mut dyn CatalogFollowing,
-    /// What a commit reads off the server.
-    pub hooks: Box<dyn CommitHooks>,
+    /// What a commit reads off the server (built lazily on commit).
+    pub hooks: StatementCommitHooks<'a>,
 }
 
 impl StatementLifecycle<'_> {
@@ -430,10 +452,12 @@ impl StatementLifecycle<'_> {
     /// (`pkg/session/session.go:881-882`). A limit of 0 or less is Go's
     /// `commitRetryLimit > 0` gate.
     pub fn autocommit_retry_budget(&self) -> u32 {
+        static IDX: tidb_variable::sysvar::StaticSysVarIndex =
+            tidb_variable::sysvar::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_RETRY_LIMIT);
         let limit = self
             .session
             .vars()
-            .system_value(tidb_vardef::tidb_vars::TIDB_RETRY_LIMIT)
+            .system_value_at(IDX.get())
             .ok()
             .and_then(|value| value.parse::<i64>().ok())
             .unwrap_or(tidb_vardef::defaults::DEF_TIDB_RETRY_LIMIT);
@@ -704,12 +728,13 @@ impl StatementLifecycle<'_> {
             ));
         }
         let scope = self.begin_statement_scope(true);
+        let savepoint = (shape != StatementReadShape::Unknown || self.txn.explicit().is_some())
+            .then(|| self.txn.buffer().checkpoint());
         let statement = ReadStatement {
             _pin: self.txn.hold_schema_pin(self.follower.schema_version()),
             read_ts: scope.read_ts,
-            savepoint: self.txn.buffer().checkpoint(),
+            savepoint,
             autocommit: scope.autocommit,
-            resource_group: resource_group.to_owned(),
         };
         let setup = self
             .enter_implicit_transaction(false, false, resource_group, &statement.read_ts)
@@ -752,22 +777,35 @@ impl StatementLifecycle<'_> {
                     self.flush_if_autocommit()
                 })
         } else {
-            self.txn.buffer().restore(statement.savepoint);
+            if let Some(savepoint) = statement.savepoint {
+                self.txn.buffer().restore(savepoint);
+            } else {
+                self.txn.buffer().detach_if_finished();
+                if !self.txn.buffer().is_empty() {
+                    self.txn.buffer().reset();
+                }
+            }
             finished
         };
         // Whatever the read did not commit ends with it (Go `RollbackTxn`).
         self.txn.rollback_implicit();
-        self.txn.buffer().release(statement.savepoint);
+        if let Some(savepoint) = statement.savepoint {
+            self.txn.buffer().release(savepoint);
+        } else {
+            self.txn.buffer().detach_if_finished();
+        }
         self.end_statement_scope(&StatementScope {
             read_ts: statement.read_ts.clone(),
             autocommit: statement.autocommit,
         });
         self.session.set_selected_lock_keys(None);
-        self.session
-            .retry_auto_ids()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clean();
+        if !statement.autocommit || self.session.retrying() {
+            self.session
+                .retry_auto_ids()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clean();
+        }
         self.session.publish_transaction_buffer_metrics(
             self.txn.buffer().len(),
             self.txn.buffer().memory_footprint(),
@@ -799,7 +837,11 @@ impl StatementLifecycle<'_> {
     /// Commits the implicit transaction when the session is not inside
     /// `BEGIN`; see [`TxnManager::flush_if_autocommit`].
     pub fn flush_if_autocommit(&mut self) -> Result<(), SqlQueryError> {
-        self.txn.flush_if_autocommit(self.session, self.hooks.as_ref())
+        let schema_version = self.follower.schema_version();
+        let hooks = &self.hooks;
+        self.txn.flush_if_autocommit_with(self.session, |session| {
+            hooks.resolve(session, schema_version)
+        })
     }
 
     /// Ends the explicit transaction by publishing its buffer at its own start
@@ -809,6 +851,9 @@ impl StatementLifecycle<'_> {
     /// active one moves only on the statement's hint or the rebind of a
     /// dropped group (`optimize.go`, `rebindDroppedResourceGroup`).
     fn set_explicit_txn_resource_group(&mut self, resource_group: &str) -> Result<(), SqlQueryError> {
+        if self.txn.explicit().is_none() {
+            return Ok(());
+        }
         // The open transaction moves to Go's `StmtCtx.ResourceGroupName`:
         // the hinted group, or the session's after an unknown hint or a
         // rebind.
@@ -837,7 +882,9 @@ impl StatementLifecycle<'_> {
         let group = self.session.active_resource_group().to_owned();
         self.set_explicit_txn_resource_group(&group)?;
         self.finish_snapshot()?;
-        self.txn.commit(self.session, self.hooks.as_ref())
+        let schema_version = self.follower.schema_version();
+        let hooks = self.hooks.resolve(self.session, schema_version);
+        self.txn.commit(self.session, hooks.as_hooks())
     }
 
     /// Drops the explicit transaction without publishing anything, along with
@@ -867,10 +914,12 @@ impl StatementLifecycle<'_> {
 /// pessimistic under `pessimistic-auto-commit` (bulk DML excepted), or for a
 /// retry.
 pub fn autocommit_dml_is_pessimistic(session: &Session, retrying: bool) -> bool {
+    static IDX: tidb_variable::sysvar::StaticSysVarIndex =
+        tidb_variable::sysvar::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_TXN_MODE);
     let vars = session.vars();
     crate::txn_mode::decide_txn_mode(
         crate::txn_mode::StatementTxnModeInputs {
-            txn_mode_var: &vars.system_value("tidb_txn_mode").unwrap_or_default(),
+            txn_mode_var: &vars.system_value_at(IDX.get()).unwrap_or_default(),
             retrying,
             autocommit: true,
             pessimistic_auto_commit: tidb_config::config_tree::config::get_global_config()

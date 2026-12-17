@@ -464,6 +464,9 @@ pub struct Session {
     /// statements draw from under `tidb_enable_reuse_chunk`, reset after
     /// each statement (`chunkAlloc.Reset()`).
     chunk_alloc: tidb_chunk::alloc::ChunkAllocator,
+    /// Last `(keys, bytes)` published to `ProcessGuard::transaction_buffer_metrics`
+    /// so read-only queries with unchanged `(0, 0)` skip locking the process registry.
+    last_published_txn_buffer: std::cell::Cell<(usize, u64)>,
     /// Go `StmtCtx.useChunkAlloc`: set by the reuse hook `SetAlloc` wraps the
     /// statement's allocator in, the first time an executor draws from it
     /// while it can still reuse columns.
@@ -1173,6 +1176,7 @@ impl Session {
         };
         Session {
             chunk_alloc: tidb_chunk::alloc::ChunkAllocator::new(),
+            last_published_txn_buffer: std::cell::Cell::new((0, 0)),
             use_chunk_alloc: std::sync::Arc::default(),
             statement_chunk_pool: std::sync::Arc::default(),
             chunk_pool_valid: std::sync::Arc::default(),
@@ -1597,6 +1601,13 @@ pub use vars::{SessionVars, VarError};
 pub trait LatestInfoSchema: Send + Sync {
     /// Go `GetLatestISWithoutSessExt`.
     fn latest(&self) -> Arc<SessionExtendedInfoSchema>;
+    /// Optional lock-free schema meta version of [`Self::latest`], allowing
+    /// `update_schema_if_necessary` to skip cloning `Arc<SessionExtendedInfoSchema>`
+    /// and looking up table metadata when the transaction catalog is already
+    /// at the latest published version.
+    fn latest_schema_meta_version(&self) -> Option<i64> {
+        None
+    }
     /// Go `table.TableFromMeta(autoid.NewAllocatorsFromTblInfo(.., dbID, info), info)`.
     ///
     /// # Errors
@@ -1712,9 +1723,13 @@ impl Session {
     /// Updates the live `TIDB_TRX` row from the cluster transaction's native
     /// MemBuffer authority.
     pub fn publish_transaction_buffer_metrics(&self, keys: usize, bytes: u64) {
+        if self.last_published_txn_buffer.get() == (keys, bytes) {
+            return;
+        }
         let Some(process) = self.process.as_ref() else {
             return;
         };
+        self.last_published_txn_buffer.set((keys, bytes));
         process.transaction_buffer_metrics(
             u64::try_from(keys).unwrap_or(u64::MAX),
             i64::try_from(bytes).unwrap_or(i64::MAX),
@@ -1905,9 +1920,13 @@ impl Session {
         Some(std::sync::Arc::new(move |table_id: i64| {
             // Go `tryLockMDLAndUpdateSchemaIfNecessary`'s internal-session
             // skips (fd418040e3b); the DDL framework tables have reserved IDs.
-            if mode.skips_lock(is_ddl_system_table_id(table_id), sink.related_table(table_id).is_some(), |read_only| {
+            let already_recorded = sink.related_table(table_id).is_some();
+            if mode.skips_lock(is_ddl_system_table_id(table_id), already_recorded, |read_only| {
                 sink.record_skipped(table_id, read_only);
             }) {
+                return;
+            }
+            if already_recorded {
                 return;
             }
             if !locked.lock().is_ok_and(|mut locked| locked.insert(table_id)) {

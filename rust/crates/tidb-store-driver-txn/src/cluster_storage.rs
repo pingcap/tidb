@@ -965,6 +965,12 @@ impl MutationBuffer {
         *self.state.write().unwrap_or_else(PoisonError::into_inner) = next;
     }
 
+    /// Drops the binding to a native transaction that has already finished.
+    pub fn detach_if_finished(&self) {
+        let state = self.state();
+        let _ = self.detach_finished(&state);
+    }
+
     /// Drops the binding to a native transaction that has already finished
     /// and reports whether it did. A statement whose lock or write request
     /// fails terminally can end its transaction before the statement's own

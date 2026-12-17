@@ -43,9 +43,9 @@ use tidb_store_driver_txn::cluster_storage::{BufferCheckpoint, MutationBuffer};
 use tidb_kv::transaction::SchemaLeaseChecker;
 
 use tidb_domain_core::cluster_transactions::{
-    ClusterTransactions, MaxTsReadTransaction, OpenClusterTransaction,
+    ClusterTransactions, OpenClusterTransaction,
 };
-use crate::lazy_transaction::{ConstantFuture, LazyClusterTransaction, OracleFuture, TransactionOpener};
+use crate::lazy_transaction::{ImplicitTxSpec, LazyClusterTransaction, OracleFuture, TransactionOpener};
 use crate::Session;
 
 
@@ -81,6 +81,22 @@ pub trait CommitHooks {
     /// Names the tables of a write-conflict error from the transaction's
     /// infoschema.
     fn rewrite_write_conflict(&self, error: SqlQueryError) -> SqlQueryError;
+}
+
+/// Either borrowed commit hooks or freshly materialized owned hooks.
+pub enum ResolvedCommitHooks<'a> {
+    Borrowed(&'a dyn CommitHooks),
+    Owned(Box<dyn CommitHooks>),
+}
+
+impl ResolvedCommitHooks<'_> {
+    #[inline]
+    pub fn as_hooks(&self) -> &dyn CommitHooks {
+        match self {
+            Self::Borrowed(hooks) => *hooks,
+            Self::Owned(hooks) => hooks.as_ref(),
+        }
+    }
 }
 
 /// Go `session.CommitTxn` and, over a valid transaction, the
@@ -131,9 +147,11 @@ impl ProviderSessionVars for SessionTxnContext<'_> {
 
 impl ProviderSessionVars for ActivationVars<'_> {
     fn retry_limit(&self) -> i64 {
+        static IDX: tidb_variable::sysvar::StaticSysVarIndex =
+            tidb_variable::sysvar::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_RETRY_LIMIT);
         self.session
             .vars()
-            .system_value(tidb_vardef::tidb_vars::TIDB_RETRY_LIMIT)
+            .system_value_at(IDX.get())
             .ok()
             .and_then(|value| value.parse::<i64>().ok())
             .unwrap_or(tidb_vardef::defaults::DEF_TIDB_RETRY_LIMIT)
@@ -148,10 +166,16 @@ impl ProviderSessionVars for ActivationVars<'_> {
         self.session.vars().restricted_sql
     }
     fn disable_txn_auto_retry(&self) -> bool {
-        self.session.vars().system_bool(
-            tidb_vardef::tidb_vars::TIDB_DISABLE_TXN_AUTO_RETRY,
-            tidb_vardef::defaults::DEF_TIDB_DISABLE_TXN_AUTO_RETRY,
-        )
+        static IDX: tidb_variable::sysvar::StaticSysVarIndex =
+            tidb_variable::sysvar::StaticSysVarIndex::new(
+                tidb_vardef::tidb_vars::TIDB_DISABLE_TXN_AUTO_RETRY,
+            );
+        self.session
+            .vars()
+            .system_value_at(IDX.get())
+            .map_or(tidb_vardef::defaults::DEF_TIDB_DISABLE_TXN_AUTO_RETRY, |value| {
+                tidb_vardef::option_values::tidb_opt_on(&value)
+            })
     }
 }
 
@@ -195,7 +219,7 @@ struct EnteredTxn {
 
 /// Go `PrepareTSFuture`'s `assertTSONotRequest`: a future that requests a
 /// timestamp (not a `ConstantFuture`) of a user session (not `isInternal`).
-fn assert_tso_not_request(internal: bool) {
+pub(crate) fn assert_tso_not_request(internal: bool) {
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/assertTSONotRequest").is_some() && !internal {
         panic!("tso shouldn't be requested");
     }
@@ -566,47 +590,27 @@ impl TxnManager {
         last_commit_ts: Arc<std::sync::atomic::AtomicU64>,
         internal: bool,
     ) {
-        let oracle: OracleFuture = {
-            let transactions = Arc::clone(&self.transactions);
-            let resource_group = resource_group.to_owned();
-            let options = options.clone();
-            let read_ts = read_ts.clone();
-            Box::new(move |pipelined| {
-                assert_tso_not_request(internal);
-                // Go `prepareTxn`'s `newOracleFuture`.
-                if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/requestTsoFromPD").is_some() {
-                    tso_counters.tso_request_count_inc();
-                }
-                let pending = transactions.prepare_autocommit_txn(
-                    &resource_group,
-                    pessimistic,
-                    false,
-                    low_resolution,
-                    pipelined,
-                    options,
-                );
-                oracle_opener(pending, read_ts, last_commit_ts)
-            })
+        let rg: std::borrow::Cow<'static, str> = if resource_group == "default" {
+            std::borrow::Cow::Borrowed("default")
+        } else {
+            std::borrow::Cow::Owned(resource_group.to_owned())
         };
-        let constant: Option<ConstantFuture> = (!pessimistic).then(|| {
-            let transactions = Arc::clone(&self.transactions);
-            let resource_group = resource_group.to_owned();
-            Box::new(move |ts| {
-                Box::new(move |_options| {
-                    debug_assert_eq!(ts, u64::MAX, "the only constant start ts is the point get's MaxUint64");
-                    read_ts.activate_const_start_ts(ts);
-                    Ok(Box::new(MaxTsReadTransaction::new(transactions, &resource_group))
-                        as Box<dyn OpenClusterTransaction>)
-                }) as TransactionOpener
-            }) as ConstantFuture
-        });
-        let txn: Box<dyn OpenClusterTransaction> = Box::new(LazyClusterTransaction::new_unprepared_implicit(
-            pessimistic,
-            options,
-            self.buffer.clone(),
-            oracle,
-            constant,
-        ));
+        let txn: Box<dyn OpenClusterTransaction> = Box::new(
+            LazyClusterTransaction::new_unprepared_implicit_spec(
+                options,
+                self.buffer.clone(),
+                ImplicitTxSpec {
+                    transactions: Arc::clone(&self.transactions),
+                    resource_group: rg,
+                    pessimistic,
+                    low_resolution,
+                    read_ts,
+                    tso_counters,
+                    last_commit_ts,
+                    internal,
+                },
+            ),
+        );
         debug_assert!(self.txn.is_none(), "a transaction entered over another");
         self.txn = Some(EnteredTxn {
             kind: TxnKind::Implicit,
@@ -701,13 +705,19 @@ impl TxnManager {
     fn is_pessimistic(session: &Session) -> bool {
         match session.txn_mode() {
             Some(mode) => mode.is_pessimistic(),
-            None => tidb_vardef::txn_mode::txn_mode_variable(
-                &session
-                    .vars()
-                    .get_system("tidb_txn_mode")
-                    .unwrap_or_else(|_| "pessimistic".to_owned()),
-            )
-            .is_pessimistic(),
+            None => {
+                static IDX: tidb_variable::sysvar::StaticSysVarIndex =
+                    tidb_variable::sysvar::StaticSysVarIndex::new(
+                        tidb_vardef::tidb_vars::TIDB_TXN_MODE,
+                    );
+                tidb_vardef::txn_mode::txn_mode_variable(
+                    &session
+                        .vars()
+                        .system_value_at(IDX.get())
+                        .unwrap_or(std::borrow::Cow::Borrowed("pessimistic")),
+                )
+                .is_pessimistic()
+            }
         }
     }
 
@@ -994,18 +1004,32 @@ impl TxnManager {
         session: &mut Session,
         hooks: &dyn CommitHooks,
     ) -> Result<(), SqlQueryError> {
+        self.flush_if_autocommit_with(session, |_| ResolvedCommitHooks::Borrowed(hooks))
+    }
+
+    /// Commits the autocommit statement's implicit transaction, materializing
+    /// [`CommitHooks`] lazily only when an actual writable transaction commits.
+    pub fn flush_if_autocommit_with<'a>(
+        &mut self,
+        session: &mut Session,
+        make_hooks: impl FnOnce(&Session) -> ResolvedCommitHooks<'a>,
+    ) -> Result<(), SqlQueryError> {
         if self.explicit().is_some() || session.in_transaction() {
             return Ok(());
         }
         // Go `doCommitWithRetry`'s deferred `OnTxnEnd`.
         let start_ts = session.txn_ctx_start_ts();
-        let outcome = self.commit_autocommit_txn(session, hooks);
+        let outcome = self.commit_autocommit_txn(session, make_hooks);
         self.on_txn_end(session, start_ts);
         outcome
     }
 
     /// Go `CommitTxn` of an autocommit statement's transaction.
-    fn commit_autocommit_txn(&mut self, session: &mut Session, hooks: &dyn CommitHooks) -> Result<(), SqlQueryError> {
+    fn commit_autocommit_txn<'a>(
+        &mut self,
+        session: &mut Session,
+        make_hooks: impl FnOnce(&Session) -> ResolvedCommitHooks<'a>,
+    ) -> Result<(), SqlQueryError> {
         // Go `doCommitWithRetry` returns for `!txn.Valid()` and `doCommit`
         // for `txn.IsReadOnly()`: a lazy transaction no statement activated,
         // or one that cannot write (a point read at MaxTS), commits nothing,
@@ -1016,8 +1040,6 @@ impl TxnManager {
             .filter(|transaction| !transaction.is_read_only() || !self.buffer.is_empty());
         // Go's autocommit `CommitTxn`, which a failed commit has run too.
         session.set_txn_isolation_level_one_shot_state_for_next_txn();
-        let write_details = self.buffer_write_details();
-        self.autocommit_txn_bytes = self.buffer.staged_bytes();
         // Go `autoCommitAfterStmt` -> `LazyTxn.Commit`: the transaction is
         // committing from here on.
         session.publish_transaction_committing();
@@ -1027,9 +1049,14 @@ impl TxnManager {
             // valid: a statement that entered none staged nothing (a write
             // activates the transaction it stages in).
             debug_assert!(self.buffer.is_empty(), "writes staged outside a transaction");
+            self.autocommit_txn_bytes = 0;
             session.finish_txn_fair_locking(true);
             return Ok(());
         };
+        let write_details = self.buffer_write_details();
+        self.autocommit_txn_bytes = self.buffer.staged_bytes();
+        let resolved_hooks = make_hooks(session);
+        let hooks = resolved_hooks.as_hooks();
         let pipelined = self.buffer.is_pipelined();
         if !pipelined {
             let skipped_mdl_table_ids = self.note_skipped_mdl_tables(hooks);
@@ -1365,12 +1392,12 @@ impl Drop for CachedTableRenewLease {
 
 /// The opener of a transaction pending on Go's oracle future: waits for the
 /// timestamp and records the statement's start in `read_ts`.
-fn oracle_opener(
+pub(crate) fn oracle_opener_no_options(
     pending: Result<Box<dyn tidb_domain_core::cluster_transactions::PendingClusterTransaction>, String>,
     read_ts: tidb_domain_core::cluster_transactions::StatementReadTs,
     last_commit_ts: std::sync::Arc<std::sync::atomic::AtomicU64>,
-) -> TransactionOpener {
-    Box::new(move |_options| {
+) -> Box<dyn FnOnce() -> Result<Box<dyn OpenClusterTransaction>, String> + Send> {
+    Box::new(move || {
         let begin = tidb_goruntime::time::Instant::now();
         let transaction = pending.and_then(|pending| pending.wait());
         // Go `txnFuture.wait`.
@@ -1420,7 +1447,7 @@ pub(crate) struct TxnEvents {
 /// Go `event`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TxnEvent {
-    event: String,
+    event: std::borrow::Cow<'static, str>,
     duration: std::time::Duration,
     /// Go `redactMode`: the `tidb_redact_log` mode the event's SQL is
     /// normalized with when logged; empty when it is already final.
@@ -1428,8 +1455,13 @@ pub(crate) struct TxnEvent {
 }
 
 /// Go `time.Since` of a zero `time.Time`: `maxDuration`.
-fn since(instant: Option<tidb_goruntime::time::Instant>) -> std::time::Duration {
-    instant.map_or(std::time::Duration::from_nanos(i64::MAX as u64), |instant| instant.elapsed())
+fn since_at(
+    instant: Option<tidb_goruntime::time::Instant>,
+    now: tidb_goruntime::time::Instant,
+) -> std::time::Duration {
+    instant.map_or(std::time::Duration::from_nanos(i64::MAX as u64), |instant| {
+        now.saturating_duration_since(instant)
+    })
 }
 
 /// Go `parser.Normalize(sql, redact)`: `""` and `OFF` leave the SQL as is,
@@ -1463,7 +1495,7 @@ impl TxnEvent {
     /// The `event` field Go's `MarshalLogObject` writes.
     pub(crate) fn logged_event(&self) -> String {
         if self.redact_mode.is_empty() {
-            self.event.clone()
+            self.event.as_ref().to_owned()
         } else {
             normalize_for_redact(&self.event, &self.redact_mode)
         }
@@ -1472,7 +1504,7 @@ impl TxnEvent {
     /// Go `event.event`, as recorded.
     #[cfg(test)]
     pub(crate) fn event(&self) -> &str {
-        &self.event
+        self.event.as_ref()
     }
 
     /// Go `event.redactMode`.
@@ -1490,26 +1522,32 @@ impl TxnEvents {
     }
 
     /// Go `recordEvent`.
-    fn record_event(&mut self, name: String) -> &mut TxnEvent {
+    fn record_event(&mut self, name: std::borrow::Cow<'static, str>) -> &mut TxnEvent {
+        let now = tidb_goruntime::time::Instant::now();
         if self.enter_txn_instant.is_none() {
-            self.reset_events();
+            self.events.clear();
+            self.deferred_sql_bytes = 0;
+            self.enter_txn_instant = Some(now);
         }
-        self.events.push(TxnEvent { event: name, duration: since(self.last_instant), redact_mode: String::new() });
-        self.last_instant = Some(tidb_goruntime::time::Instant::now());
+        let duration = since_at(self.last_instant, now);
+        self.events.push(TxnEvent { event: name, duration, redact_mode: String::new() });
+        self.last_instant = Some(now);
         self.events.last_mut().expect("just pushed")
-    }
-
-    /// Go `resetEvents`.
-    fn reset_events(&mut self) {
-        self.events.clear();
-        self.deferred_sql_bytes = 0;
-        self.enter_txn_instant = Some(tidb_goruntime::time::Instant::now());
     }
 
     /// Go `EnterNewTxn`'s events.
     pub(crate) fn on_enter_txn(&mut self) {
-        self.reset_events();
-        self.record_event("enter txn".to_owned());
+        let now = tidb_goruntime::time::Instant::now();
+        self.events.clear();
+        self.deferred_sql_bytes = 0;
+        self.enter_txn_instant = Some(now);
+        let duration = since_at(self.last_instant, now);
+        self.events.push(TxnEvent {
+            event: std::borrow::Cow::Borrowed("enter txn"),
+            duration,
+            redact_mode: String::new(),
+        });
+        self.last_instant = Some(now);
     }
 
     /// Go `OnStmtStart`'s event: the statement's original text, whose
@@ -1520,14 +1558,14 @@ impl TxnEvents {
             return;
         }
         let deferred_sql_bytes = self.deferred_sql_bytes;
-        let event = self.record_event(sql.to_owned());
+        let event = self.record_event(std::borrow::Cow::Owned(sql.to_owned()));
         if mode.is_empty() || mode == tidb_vardef::tidb_vars::OFF {
             return;
         }
         if sql.len() > MAX_DEFERRED_SQL_BYTES - deferred_sql_bytes {
             // Normalized eagerly once the budget cannot fit the statement;
             // an empty mode keeps MARKER output from being normalized again.
-            event.event = normalize_for_redact(sql, mode);
+            event.event = std::borrow::Cow::Owned(normalize_for_redact(sql, mode));
         } else {
             event.redact_mode = mode.to_owned();
             self.deferred_sql_bytes += sql.len();
@@ -1541,30 +1579,36 @@ impl TxnEvents {
 
     /// Go `OnStmtEnd`.
     pub(crate) fn on_stmt_end(&mut self) {
-        self.record_event("stmt end".to_owned());
+        self.record_event(std::borrow::Cow::Borrowed("stmt end"));
     }
 
     /// Go `OnStmtCommit`'s event.
     pub(crate) fn on_stmt_commit(&mut self) {
-        self.record_event("stmt commit".to_owned());
+        self.record_event(std::borrow::Cow::Borrowed("stmt commit"));
     }
 
     /// Go `OnStmtRollback`'s event.
     pub(crate) fn on_stmt_rollback(&mut self) {
-        self.record_event("stmt rollback".to_owned());
+        self.record_event(std::borrow::Cow::Borrowed("stmt rollback"));
     }
 
     /// Go `OnTxnEnd`'s events: a transaction that took at least
     /// `threshold_ms` (when set) is logged with them, and the raw SQL kept
     /// for redaction is released.
     pub(crate) fn on_txn_end(&mut self, threshold_ms: u64, conn: u64, start_ts: u64) {
-        self.events.push(TxnEvent {
-            event: "txn end".to_owned(),
-            duration: since(self.last_instant),
-            redact_mode: String::new(),
-        });
-        let duration = since(self.enter_txn_instant);
-        if threshold_ms > 0 && u64::try_from(duration.as_millis()).unwrap_or(u64::MAX) >= threshold_ms {
+        if threshold_ms == 0 {
+            self.events.clear();
+            self.deferred_sql_bytes = 0;
+            return;
+        }
+        let now = tidb_goruntime::time::Instant::now();
+        let duration = since_at(self.enter_txn_instant, now);
+        if u64::try_from(duration.as_millis()).unwrap_or(u64::MAX) >= threshold_ms {
+            self.events.push(TxnEvent {
+                event: std::borrow::Cow::Borrowed("txn end"),
+                duration: since_at(self.last_instant, now),
+                redact_mode: String::new(),
+            });
             tidb_logutil::bg_logger().info(
                 "slow transaction",
                 &[
@@ -1584,6 +1628,6 @@ impl TxnEvents {
         // Go `clear(m.events)`: the raw SQL kept for lazy redaction goes.
         self.events.clear();
         self.deferred_sql_bytes = 0;
-        self.last_instant = Some(tidb_goruntime::time::Instant::now());
+        self.last_instant = Some(now);
     }
 }
