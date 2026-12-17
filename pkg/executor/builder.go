@@ -556,14 +556,16 @@ func buildIndexLookUpChecker(b *executorBuilder, p *physicalop.PhysicalIndexLook
 func (b *executorBuilder) buildCheckTable(v *plannercore.CheckTable) exec.Executor {
 	canUseFastCheck := true
 	for _, idx := range v.IndexInfos {
-		if idx.MVIndex || idx.IsColumnarIndex() {
+		if idx.IsColumnarIndex() {
 			canUseFastCheck = false
 			break
 		}
-		for _, col := range idx.Columns {
-			if col.Length != types.UnspecifiedLength {
-				canUseFastCheck = false
-				break
+		if !idx.MVIndex {
+			for _, col := range idx.Columns {
+				if col.Length != types.UnspecifiedLength {
+					canUseFastCheck = false
+					break
+				}
 			}
 		}
 		if !canUseFastCheck {
@@ -571,7 +573,13 @@ func (b *executorBuilder) buildCheckTable(v *plannercore.CheckTable) exec.Execut
 		}
 	}
 	if b.sctx.GetSessionVars().FastCheckTable && canUseFastCheck {
+		readTS, err := b.getSnapshotTS()
+		if err != nil {
+			b.err = err
+			return nil
+		}
 		e := &FastCheckTableExec{
+			readTS:       readTS,
 			BaseExecutor: exec.NewBaseExecutor(b.sctx, v.Schema(), v.ID()),
 			dbName:       v.DBName,
 			table:        v.Table,
@@ -1119,9 +1127,9 @@ func adaptiveLimitIndexLookupMayNeedMergeSort(indexLookup *IndexLookUpExecutor) 
 	if len(indexLookup.idxPlans) == 0 {
 		return true
 	}
-	// Correlated access can rebuild groupedRanges from GroupByColIdxs in Open.
+	// Correlated access can rebuild groupedRanges from GroupByColIdxs and NullsHighColIdxs in Open.
 	indexScan, ok := indexLookup.idxPlans[0].(*physicalop.PhysicalIndexScan)
-	return !ok || len(indexScan.GroupByColIdxs) > 0
+	return !ok || len(indexScan.GroupByColIdxs) > 0 || len(indexScan.NullsHighColIdxs) > 0
 }
 
 func (b *executorBuilder) buildPrepare(v *plannercore.Prepare) exec.Executor {
@@ -4356,6 +4364,7 @@ func buildNoRangeTableReader(b *executorBuilder, v *physicalop.PhysicalTableRead
 		tablePlan:                  v.GetTablePlan(),
 		storeType:                  v.StoreType,
 		batchCop:                   v.ReadReqType == physicalop.BatchCop,
+		isFTS:                      ts.HasFullTextIndexPushDown(),
 	}
 	e.buildVirtualColumnInfo()
 

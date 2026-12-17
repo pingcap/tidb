@@ -2598,6 +2598,7 @@ func (e *executor) submitMultiSchemaChange(ctx sessionctx.Context, ti ast.Ident,
 	}
 	job.AddSystemVars(vardef.TiDBEnableDDLAnalyze, getEnableDDLAnalyze(ctx))
 	job.AddSystemVars(vardef.TiDBAnalyzeVersion, getAnalyzeVersion(ctx))
+	job.AddSystemVars(vardef.TiDBDistSQLScanConcurrency, strconv.Itoa(ctx.GetSessionVars().DistSQLScanConcurrency()))
 	err = planner.validate(info, e.infoCache.GetLatest(), ctx, schema.Name, t.Meta())
 	if err != nil {
 		return errors.Trace(err)
@@ -3544,12 +3545,15 @@ func (e *executor) DropTablePartition(ctx sessionctx.Context, ident ast.Ident, s
 }
 
 func checkFieldTypeCompatible(ft *types.FieldType, other *types.FieldType) bool {
-	// int(1) could match the type with int(8)
+	// Integer display widths may differ. A BIT length must match for either
+	// validation mode, even when both lengths fit in the same number of bytes.
+	lengthCompatible := ft.GetFlen() == other.GetFlen() ||
+		(ft.GetType() != mysql.TypeBit && ft.StorageLength() != types.VarStorageLen)
 	partialEqual := ft.GetType() == other.GetType() &&
 		ft.GetDecimal() == other.GetDecimal() &&
 		ft.GetCharset() == other.GetCharset() &&
 		ft.GetCollate() == other.GetCollate() &&
-		(ft.GetFlen() == other.GetFlen() || ft.StorageLength() != types.VarStorageLen) &&
+		lengthCompatible &&
 		mysql.HasUnsignedFlag(ft.GetFlag()) == mysql.HasUnsignedFlag(other.GetFlag()) &&
 		mysql.HasAutoIncrementFlag(ft.GetFlag()) == mysql.HasAutoIncrementFlag(other.GetFlag()) &&
 		mysql.HasNotNullFlag(ft.GetFlag()) == mysql.HasNotNullFlag(other.GetFlag()) &&
@@ -3994,6 +3998,7 @@ func (e *executor) changeColumn(ctx context.Context, bctx *multiSchemaBuildCtx, 
 
 	jobW.AddSystemVars(vardef.TiDBEnableDDLAnalyze, getEnableDDLAnalyze(sctx))
 	jobW.AddSystemVars(vardef.TiDBAnalyzeVersion, getAnalyzeVersion(sctx))
+	jobW.AddSystemVars(vardef.TiDBDistSQLScanConcurrency, strconv.Itoa(sctx.GetSessionVars().DistSQLScanConcurrency()))
 
 	failpoint.InjectCall("beforeSubmitModifyColumnJob")
 	err = bctx.submit(e, sctx, jobW)
@@ -4135,6 +4140,7 @@ func (e *executor) modifyColumn(ctx context.Context, bctx *multiSchemaBuildCtx, 
 
 	jobW.AddSystemVars(vardef.TiDBEnableDDLAnalyze, getEnableDDLAnalyze(sctx))
 	jobW.AddSystemVars(vardef.TiDBAnalyzeVersion, getAnalyzeVersion(sctx))
+	jobW.AddSystemVars(vardef.TiDBDistSQLScanConcurrency, strconv.Itoa(sctx.GetSessionVars().DistSQLScanConcurrency()))
 
 	failpoint.InjectCall("beforeSubmitModifyColumnJob")
 	err = bctx.submit(e, sctx, jobW)
@@ -5873,12 +5879,6 @@ func (e *executor) createColumnarIndex(ctx sessionctx.Context, ti ast.Ident, ind
 	default:
 		return dbterror.ErrUnsupportedIndexType.GenWithStackByArgs(indexOption.Tp)
 	}
-	if columnarIndexType == model.ColumnarIndexTypeFulltext {
-		if err := checkFullTextSupportedInStarter(); err != nil {
-			return errors.Trace(err)
-		}
-	}
-
 	if err := checkTableTypeForColumnarIndex(tblInfo); err != nil {
 		return errors.Trace(err)
 	}
@@ -6121,6 +6121,7 @@ func (e *executor) createIndex(bctx *multiSchemaBuildCtx, ctx sessionctx.Context
 	job.CDCWriteSource = ctx.GetSessionVars().CDCWriteSource
 	job.AddSystemVars(vardef.TiDBEnableDDLAnalyze, getEnableDDLAnalyze(ctx))
 	job.AddSystemVars(vardef.TiDBAnalyzeVersion, getAnalyzeVersion(ctx))
+	job.AddSystemVars(vardef.TiDBDistSQLScanConcurrency, strconv.Itoa(ctx.GetSessionVars().DistSQLScanConcurrency()))
 
 	err = initJobReorgMetaFromVariables(e.ctx, job, t, ctx)
 	if err != nil {
