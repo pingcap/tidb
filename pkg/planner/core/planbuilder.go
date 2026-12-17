@@ -3179,6 +3179,12 @@ func (b *PlanBuilder) appendAnalyzeVersionOverwriteWarning() {
 // buildAnalyzeTable constructs analyze tasks for each table.
 func (b *PlanBuilder) buildAnalyzeTable(as *ast.AnalyzeTableStmt, opts analyzeStmtOptions, version int) (base.Plan, error) {
 	p := Analyze{
+		// These options are the fallback used when tidb_persist_analyze_options is
+		// off, so there is no saved value for an option given as DEFAULT to reset and
+		// it just means "use the system default for this run": opts.explicitOpts does
+		// not have it and resolve supplies the default. When persistence is on, the
+		// per-table options built by buildAnalyzeFullSamplingTask take precedence over
+		// these in the executor.
 		Opts:                opts.settings.resolve(opts.explicitOpts),
 		OptionsMap:          make(map[int64]V2AnalyzeOptions),
 		SampledNDVThreshold: opts.settings.sampledNDVThreshold,
@@ -3255,6 +3261,8 @@ var analyzeOptionLimit = map[ast.AnalyzeOptionType]uint64{
 }
 
 // analyzeSettings is a snapshot of the global defaults for one ANALYZE.
+// TopN reduced from 500 to 100 due to concerns over large number of TopN values collected for customers with many tables.
+// 100 is more inline with other databases. 100-256 is also common for NumBuckets with other databases.
 type analyzeSettings struct {
 	defaultNumBuckets   uint64
 	defaultNumTopN      uint64
@@ -3299,8 +3307,7 @@ func (s analyzeSettings) resolve(opts map[ast.AnalyzeOptionType]uint64) statisti
 		Histogram: statistics.HistogramOptions{
 			NumBuckets: buckets,
 			NumTopN:    topN,
-			// A limit other than the active default is a value that the user wants us to honor.
-			// An explicit limit equal to the active default also permits adjustment.
+			// If a numTopN value other than the active analyze default is passed in, we assume it's a value that the user wants us to honor.
 			AllowTopNPruning:     topN == s.defaultNumTopN,
 			AllowBucketReduction: buckets == s.defaultNumBuckets,
 		},

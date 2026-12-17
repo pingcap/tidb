@@ -2045,8 +2045,6 @@ var (
 	// AnalyzeDefaultNumBuckets is the global default number of histogram buckets for analyze operations.
 	AnalyzeDefaultNumBuckets = atomic.NewUint64(DefTiDBAnalyzeDefaultNumBuckets)
 	// AnalyzeDefaultNumTopN is the global default number of TopN entries for analyze operations.
-	// TopN reduced from 500 to 100 due to concerns over large number of TopN values collected for customers with many tables.
-	// 100 is more inline with other databases. 100-256 is also common for NumBuckets with other databases.
 	AnalyzeDefaultNumTopN = atomic.NewUint64(DefTiDBAnalyzeDefaultNumTopN)
 
 	GlobalLogMaxDays               = atomic.NewInt32(int32(config.GetGlobalConfig().Log.File.MaxDays))

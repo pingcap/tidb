@@ -639,8 +639,7 @@ type Analyze struct {
 	IdxTasks            []AnalyzeIndexTask
 	Opts                statistics.AnalyzeOptions
 	SampledNDVThreshold int64
-	// OptionsMap holds the table and partition overrides only when persistence
-	// was enabled at planning time. Otherwise every task uses Opts.
+	// OptionsMap is used to store the options for each partition.
 	OptionsMap map[int64]V2AnalyzeOptions
 }
 

@@ -354,7 +354,7 @@ func (s *session) EnterOperation(caller sessionOwner, threadSafe bool) (SessionC
 			// `s.owner == nil` here indicates the session is closed, but to avoid data race
 			// it did not call `s.destroy` in `doCloseWithoutLock` before.
 			// So when the `inUse` decreased to 0, we need to call `s.destroy` make sure the session is closed.
-			// The argument of `resignOwnerAndCloseSctx` is the owner that should call the hook `resignOwner`,
+			// The first argument `resignOwnerAndCloseSctx` is the owner that should call the hook `resignOwner`,
 			// and we use the `caller` here which is exactly the owner before session closing.
 			if err := s.resignOwnerAndCloseSctx(caller); err != nil {
 				s.reportErrorWithoutLock(

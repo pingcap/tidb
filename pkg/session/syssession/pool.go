@@ -101,7 +101,7 @@ func (p *AdvancedSessionPool) getInternal() (s *session, _ error) {
 	defer func() {
 		if s == nil {
 			// s == nil means the internal session is not successfully created.
-			// destroy it instead.
+			// close it instead.
 			p.destroy(sctx)
 		}
 	}()

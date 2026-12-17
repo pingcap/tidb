@@ -877,8 +877,12 @@ func TestMergePartTopNAndHistToGlobalVirtualHistChunking(t *testing.T) {
 // signal than the histogram + NDV fallback already provides, and the
 // specific singletons that win heap ties are arbitrary. When there are
 // more distinct candidates than numTopN slots the merge may drop those
-// singletons, but only if the planner enabled pruning for the table.
-// This mirrors the policy used by BuildHistAndTopN for individual partitions.
+// singletons, but only for the default TopN size. BuildHistAndTopN
+// (builder.go) disables pruning whenever numTopN differs from the active
+// analyze default (tidb_analyze_default_num_topn), treating an explicit
+// size as a value the user wants honored; the merge mirrors that so a
+// partitioned table's global TopN matches an identical non-partitioned
+// table.
 //
 // Five checks, all of which must preserve total row count across the
 // global TopN + histogram:

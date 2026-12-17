@@ -1812,8 +1812,12 @@ func sumPartitionTotals(hists []*Histogram) (totHistCount, totNull, totColSize i
 // every candidate fit, singletons are the complete distinct-value
 // enumeration and carry exact range information; keep them.
 //
-// Use the same pruning policy as BuildHistAndTopN, but with the table's
-// options rather than those of any particular partition.
+// This pruning is gated on numTopN matching the active analyze
+// default (tidb_analyze_default_num_topn) to mirror per-table analyze:
+// BuildHistAndTopN (builder.go) only prunes when numTopN is that
+// default, treating any explicit size as a value the user wants
+// honored. Without this gate a partitioned table's global TopN would
+// drop singletons that an identical non-partitioned table keeps.
 func selectGlobalTopN(topNHeap *generic.BoundedMinHeap[topNCandidate], opts HistogramOptions, numCandidates int) (*TopN, map[hack.MutableString]struct{}, int64) {
 	topNSlice := topNHeap.ToSortedSlice()
 	if opts.AllowTopNPruning && numCandidates > int(opts.NumTopN) {
