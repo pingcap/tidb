@@ -46,13 +46,13 @@ type planGenerator struct {
 // redactLog is the caller's tidb_redact_log value. Plan text must follow it:
 // pooled sessions otherwise keep the process default, which does not match the
 // session that issued EXPLAIN EXPLORE.
+
 func (g *planGenerator) Generate(defaultSchema, sql, charset, collation, redactLog string) (plans []*BindingPlanInfo, err error) {
 	// TODO: only support SQL starting with SELECT for now, support other types of SQLs later.
 	// TODO: make this check more strict.
-	sql = strings.TrimSpace(sql)
-	prefix := "SELECT"
-	if len(sql) < len(prefix) || strings.ToUpper(sql[:len(prefix)]) != prefix {
-		return nil, nil // not a SELECT statement
+	prefix := "select"
+	if len(sql) < len(prefix) || !strings.EqualFold(sql[:len(prefix)], prefix) {
+		return nil, nil
 	}
 
 	err = callWithSCtx(g.sPool, false, func(sctx sessionctx.Context) error {
@@ -77,7 +77,13 @@ func (g *planGenerator) Generate(defaultSchema, sql, charset, collation, redactL
 				Source:      "generated",
 				PlanDigest:  genedPlan.planDigest,
 			}
-			if err := prepareHints(sctx, binding); err != nil {
+			prevDB := sctx.GetSessionVars().CurrentDB
+			if prevDB == "" && defaultSchema != "" {
+				sctx.GetSessionVars().CurrentDB = defaultSchema
+			}
+			err := prepareHints(sctx, binding)
+			sctx.GetSessionVars().CurrentDB = prevDB
+			if err != nil {
 				return err
 			}
 			plan := &BindingPlanInfo{
@@ -287,7 +293,13 @@ func generatePlanWithSCtx(sctx sessionctx.Context, defaultSchema, sql, charset, 
 	if err != nil {
 		return nil, err
 	}
-	sctx.GetSessionVars().CurrentDB = defaultSchema
+	prevDB := sctx.GetSessionVars().CurrentDB
+	if defaultSchema != "" {
+		sctx.GetSessionVars().CurrentDB = defaultSchema
+	}
+	defer func() {
+		sctx.GetSessionVars().CurrentDB = prevDB
+	}()
 	sctx.GetSessionVars().CostModelVersion = 2 // cost factor only works on cost-model v2
 	vars, fixes, err := RecordRelevantOptVarsAndFixes(sctx, stmt)
 	if err != nil {
@@ -307,7 +319,6 @@ func generatePlanWithSCtx(sctx sessionctx.Context, defaultSchema, sql, charset, 
 	possibleNoDecorrelateQBs := extractNoDecorrelateQBs(stmt)
 	return breadthFirstPlanSearch(sctx, stmt, vars, fixes, possibleLeading2, indexHintOptions, possibleNoDecorrelateQBs)
 }
-
 func breadthFirstPlanSearch(sctx sessionctx.Context, stmt ast.StmtNode,
 	vars []string, fixes []uint64, possibleLeading2 [][2]*tableName, indexHintOptions [][]*indexHint, possibleNoDecorrelateQBs []ast.CIStr) (plans []*genedPlan, err error) {
 	// init BFS structures

@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/bindinfo"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
@@ -71,6 +72,7 @@ func TestGenPlanWithSCtx(t *testing.T) {
 }
 
 func TestExplainExploreBasic(t *testing.T) {
+
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -288,10 +290,10 @@ func TestExplainExploreAnalyze(t *testing.T) {
 	checkExecInfo(`explain explore select count(1) from t where b<10`, false)
 	checkExecInfo(`explain explore analyze select count(1) from t where b<10`, true)
 }
-
 func TestExplainExploreVerifyAndBind(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
+
 	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "%"}, nil, nil, nil))
 	tk.MustExec("use test")
 	tk.MustExec(`create table t (a int, b int, key(a))`)
@@ -299,24 +301,83 @@ func TestExplainExploreVerifyAndBind(t *testing.T) {
 
 	tk.MustQuery(`select * from t`)
 	tk.MustQuery(`select @@last_plan_from_binding`).Check(testkit.Rows("0"))
-	require.Equal(t, 0, len(tk.MustQuery(`show global bindings`).Rows())) // no binding
+	require.Equal(t, 0, len(tk.MustQuery(`show global bindings`).Rows()))
 
 	rs := tk.MustQuery(`explain explore select * from t`).Rows()
-	runStmt := rs[0][12].(string)    // "EXPLAIN ANALYZE <bind_sql>"
-	bindingSQL := rs[0][13].(string) // "CREATE GLOBAL BINDING USING <bind_sql>"
+	runStmt := rs[0][12].(string)
+	bindingSQL := rs[0][13].(string)
 
 	require.True(t, strings.HasPrefix(runStmt, "EXPLAIN ANALYZE"))
 	require.True(t, strings.HasPrefix(bindingSQL, "CREATE GLOBAL BINDING USING"))
-
 	rs = tk.MustQuery(runStmt).Rows()
-	require.True(t, strings.Contains(rs[0][0].(string), "TableReader")) // table scan and no error
+	require.True(t, strings.Contains(rs[0][0].(string), "TableReader"))
 
 	tk.MustExec(bindingSQL)
 	tk.MustQuery(`select * from t`)
 	tk.MustQuery(`select @@last_plan_from_binding`).Check(testkit.Rows("1"))
 	require.Equal(t, 1, len(tk.MustQuery(`show global bindings`).Rows()))
 }
+func TestExplainExploreRestoresCurrentDB(t *testing.T) {
+	originalLease := config.GetGlobalConfig().Performance.BindInfoLease
+	config.UpdateGlobal(func(cfg *config.Config) {
+		cfg.Performance.BindInfoLease = "1h"
+	})
+	defer config.UpdateGlobal(func(cfg *config.Config) {
+		cfg.Performance.BindInfoLease = originalLease
+	})
 
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "%"}, nil, nil, nil))
+	tk.MustExec("create database app")
+	tk.MustExec("create database wrong_db")
+	tk.MustExec("use app")
+	tk.MustExec("create table app.t_control(a int default 7)")
+	tk.MustExec("create table app.t_target(a int default 7)")
+	tk.MustExec("insert into app.t_control values(1)")
+	tk.MustExec("insert into app.t_target values(1)")
+
+	controlSQL := "SELECT DEFAULT(a0) FROM (SELECT a AS a0 FROM app.t_control) AS d"
+	targetSQL := "SELECT DEFAULT(a0) FROM (SELECT a AS a0 FROM app.t_target) AS d"
+
+	// Cycle the internal session pool before creating the control binding.
+	for i := 0; i < 64; i++ {
+		tk.MustQuery("EXPLAIN EXPLORE SELECT * FROM app.t_control")
+	}
+
+	tk.MustExec(`
+        CREATE GLOBAL BINDING
+        FOR SELECT DEFAULT(a0) FROM (SELECT a AS a0 FROM app.t_control) AS d
+        USING SELECT /*+ MAX_EXECUTION_TIME(1000) */ DEFAULT(a0)
+        FROM (SELECT a AS a0 FROM app.t_control) AS d
+    `)
+	tk.MustQuery(controlSQL).Check(testkit.Rows("7"))
+	tk.MustQuery("SELECT @@last_plan_from_binding").Check(testkit.Rows("1"))
+
+	// Leave wrong_db as CurrentDB in the internal session pool.
+	tk.MustExec("use wrong_db")
+	for i := 0; i < 64; i++ {
+		tk.MustQuery("EXPLAIN EXPLORE SELECT * FROM app.t_target")
+	}
+
+	// Use a new client session, as in the issue reproduction.
+	tk2 := testkit.NewTestKit(t, store)
+	require.NoError(t, tk2.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "%"}, nil, nil, nil))
+	tk2.MustExec("use app")
+	tk2.MustExec(`
+        CREATE GLOBAL BINDING
+        FOR SELECT DEFAULT(a0) FROM (SELECT a AS a0 FROM app.t_target) AS d
+        USING SELECT /*+ MAX_EXECUTION_TIME(1000) */ DEFAULT(a0)
+        FROM (SELECT a AS a0 FROM app.t_target) AS d
+    `)
+
+	tk2.MustQuery(targetSQL).Check(testkit.Rows("7"))
+	tk2.MustQuery("SELECT @@last_plan_from_binding").Check(testkit.Rows("1"))
+
+	tk2.MustExec("ADMIN RELOAD BINDINGS")
+	tk2.MustQuery(targetSQL).Check(testkit.Rows("7"))
+	tk2.MustQuery("SELECT @@last_plan_from_binding").Check(testkit.Rows("1"))
+}
 func TestPlanGeneration(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
