@@ -4188,19 +4188,44 @@ func (b *executorBuilder) buildIndexLookUpJoin(v *physicalop.PhysicalIndexJoin) 
 	e.JoinResult = exec.TryNewCacheChunk(e)
 	executor_metrics.ExecutorCounterIndexLookUpJoin.Inc()
 	if v.HelperPlan != nil && v.CompareFilters == nil && !hasPrefixCol {
-		// PROTOTYPE: the helper result replaces the inner rows, so its layout must be the
-		// inner plan's layout.
-		sameLayout := v.HelperPlan.Schema().Len() == innerPlan.Schema().Len()
-		for i := 0; sameLayout && i < innerPlan.Schema().Len(); i++ {
-			sameLayout = v.HelperPlan.Schema().Columns[i].UniqueID == innerPlan.Schema().Columns[i].UniqueID
+		// PROTOTYPE: the helper result replaces the inner rows, so its rows are laid out as the
+		// inner plan's rows. The two plans may read different indexes and so carry different
+		// columns (a covering partial index does not return the column its predicate tests).
+		// An inner column the helper lacks is filled with NULL, which is safe only when the
+		// join does not read it: it was needed below the join, by a filter the helper plan
+		// applies in its own way.
+		usedByJoin := make(map[int64]struct{})
+		for _, col := range v.Schema().Columns {
+			usedByJoin[col.UniqueID] = struct{}{}
 		}
-		if sameLayout {
+		for _, col := range expression.ExtractColumnsFromExpressions(slices.Concat(v.OtherConditions, v.LeftConditions, v.RightConditions), nil) {
+			usedByJoin[col.UniqueID] = struct{}{}
+		}
+		for _, col := range slices.Concat(v.InnerJoinKeys, v.InnerHashKeys) {
+			usedByJoin[col.UniqueID] = struct{}{}
+		}
+		helperSchema := v.HelperPlan.Schema()
+		colMap := make([]int, innerPlan.Schema().Len())
+		sameLayout, usable := helperSchema.Len() == innerPlan.Schema().Len(), true
+		for i, col := range innerPlan.Schema().Columns {
+			colMap[i] = helperSchema.ColumnIndex(col)
+			sameLayout = sameLayout && colMap[i] == i
+			if _, used := usedByJoin[col.UniqueID]; used && colMap[i] < 0 {
+				usable = false
+			}
+		}
+		if usable {
 			e.HelperExec = b.build(v.HelperPlan)
 			e.HelperLazy, e.HelperInnerRows = v.HelperLazy, v.HelperInnerRows
+			e.HelperEmptyEndsJoin = v.JoinType == base.InnerJoin
 			if b.err != nil {
 				return nil
 			}
+			if !sameLayout {
+				e.HelperColMap = colMap
+			}
 		}
+		sameLayout = usable
 		// The fallback output replaces this join's output, so it needs the same layout.
 		if sameLayout && v.FallbackPlan != nil && v.FallbackPlan.Schema().Len() == v.Schema().Len() {
 			sortCols := make([]int, 0, len(v.HelperSortCols))

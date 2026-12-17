@@ -311,8 +311,18 @@ func constructIndexJoinStatic(
 		innerJoinKeys, outerJoinKeys, isNullEQ, _ = p.GetJoinKeys()
 	}
 	chReqProps := make([]*property.PhysicalProperty, 2)
+	outerExpectedCnt := physicalop.CalcChildExpectedCnt(p.SCtx(), prop.ExpectedCnt, !prop.IsSortItemEmpty(), outerStats.RowCount, p.StatsInfo().RowCount)
+	if outerExpectedCnt == math.MaxFloat64 && indexJoinHelperOrdered(prop) && p.SCtx().GetSessionVars().EnableAdaptivePlan {
+		// The join is estimated to return fewer rows than the parent wants, so the outer side
+		// is expected to be read to its end and its requirement loses the early stop. That
+		// estimate is the one the helper exists to guard against: an ordered join below would
+		// not be recognised as running under an early-stopping parent. Keep a finite count
+		// that is no smaller than the outer estimate (so costs do not change) and no smaller
+		// than what the parent needs (a lower bound on what the outer side must return).
+		outerExpectedCnt = max(prop.ExpectedCnt, outerStats.RowCount)
+	}
 	chReqProps[outerIdx] = &property.PhysicalProperty{TaskTp: property.RootTaskType,
-		ExpectedCnt:       physicalop.CalcChildExpectedCnt(p.SCtx(), prop.ExpectedCnt, !prop.IsSortItemEmpty(), outerStats.RowCount, p.StatsInfo().RowCount),
+		ExpectedCnt:       outerExpectedCnt,
 		SortItems:         prop.SortItems,
 		CTEProducerStatus: prop.CTEProducerStatus,
 		NoCopPushDown:     prop.NoCopPushDown,
@@ -353,7 +363,10 @@ func constructIndexJoinStatic(
 	}.Init(p.SCtx(), p.StatsInfo().ScaleByExpectCnt(p.SCtx().GetSessionVars(), prop.ExpectedCnt), p.QueryBlockOffset(), chReqProps...)
 	join.SetSchema(p.Schema())
 	join.HelperPlan = buildIndexJoinHelperPlan(p, prop, outerIdx)
-	if join.HelperPlan != nil && !indexJoinHelperOrdered(prop) {
+	// The eager helper and the fallback rest on the helper rows being an upper bound on the
+	// rows the join returns. That holds for an inner join only: a semi or anti join returns
+	// outer rows whatever the size of its inner side, and so does an outer join.
+	if join.HelperPlan != nil && (!indexJoinHelperOrdered(prop) || joinType != base.InnerJoin) {
 		join.HelperLazy = true
 		join.HelperInnerRows = join.HelperPlan.StatsInfo().RowCount
 	} else if join.HelperPlan != nil {
@@ -415,16 +428,39 @@ func buildIndexJoinFallbackPlan(p *logicalop.LogicalJoin, prop *property.Physica
 	t, err := physicalop.FindBestTask(p, fallbackProp)
 	if err != nil || t == nil || t.Invalid() {
 		// The opposite direction cannot be an index join (e.g. no usable index, or a
-		// conflicting hint). Any unordered plan of the join is a correct fallback.
-		p.PreferJoinType = saved
-		fallbackProp = &property.PhysicalProperty{TaskTp: property.RootTaskType, ExpectedCnt: math.MaxFloat64 / 4,
-			CTEProducerStatus: prop.CTEProducerStatus, NoCopPushDown: prop.NoCopPushDown}
-		t, err = physicalop.FindBestTask(p, fallbackProp)
-		if err != nil || t == nil || t.Invalid() {
-			return nil
-		}
+		// conflicting hint).
+		return nil
 	}
-	return t.ConvertToRootTask(p.SCtx()).Plan()
+	fallback := t.ConvertToRootTask(p.SCtx()).Plan()
+	if !indexJoinFallbackLooksUpByAllKeys(fallback, len(p.EqualConditions)) {
+		return nil
+	}
+	return fallback
+}
+
+// indexJoinFallbackLooksUpByAllKeys reports whether plan is an index join whose lookups use
+// every equal condition of the join. The executor switches to the fallback on the premise
+// that it costs one selective lookup per helper row. An index hint on the ordered side can
+// leave it an index that serves only some of the join keys; each lookup then reads a large
+// part of that index, and the fallback is far more expensive than the scan it replaces.
+func indexJoinFallbackLooksUpByAllKeys(plan base.PhysicalPlan, equalConds int) bool {
+	for {
+		proj, ok := plan.(*physicalop.PhysicalProjection)
+		if !ok {
+			break
+		}
+		plan = proj.Children()[0]
+	}
+	var join *physicalop.PhysicalIndexJoin
+	switch x := plan.(type) {
+	case *physicalop.PhysicalIndexJoin:
+		join = x
+	case *physicalop.PhysicalIndexHashJoin:
+		join = &x.PhysicalIndexJoin
+	case *physicalop.PhysicalIndexMergeJoin:
+		join = &x.PhysicalIndexJoin
+	}
+	return join != nil && len(join.InnerJoinKeys) == equalConds
 }
 
 // completePhysicalIndexJoin

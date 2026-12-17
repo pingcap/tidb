@@ -934,6 +934,20 @@ func getIndexJoinCostVer24PhysicalIndexJoin(pp base.PhysicalPlan, taskType prope
 	// Multiply by cost factor - defaults to 1, but can be increased/decreased to influence the cost model
 	p.PlanCostVer2 = costusage.MulCostVer2(p.PlanCostVer2, p.SCtx().GetSessionVars().IndexJoinCostFactor)
 	p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptIndexJoinCostFactor)
+	// PROTOTYPE: an ordered join with a fallback gives up its ordered scan at run time when
+	// the helper shows that the fallback is cheaper, so it never costs much more than the
+	// helper plus the fallback. Without this bound a wrong inner estimate makes the ordered
+	// scan look hopeless and the plan that sorts every match is chosen instead, which is the
+	// worse choice whenever the estimate was too low.
+	if p.FallbackPlan != nil && p.HelperPlan != nil {
+		fallbackCost, err1 := p.FallbackPlan.GetPlanCostVer2(taskType, option)
+		helperCost, err2 := p.HelperPlan.GetPlanCostVer2(taskType, option)
+		if err1 == nil && err2 == nil {
+			if bound := costusage.SumCostVer2(fallbackCost, helperCost); bound.GetCost() < p.PlanCostVer2.GetCost() {
+				p.PlanCostVer2 = bound
+			}
+		}
+	}
 	return p.PlanCostVer2, nil
 }
 
