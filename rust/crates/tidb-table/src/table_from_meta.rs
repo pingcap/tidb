@@ -1304,11 +1304,16 @@ mod tests {
             }
             let mut copy = table.clone();
             assert_eq!(copy.visible_column_list().len(), width);
+            assert_eq!(copy.public_column_types().len(), width);
             copy.columns_mut().pop();
             assert!(copy.visible_offsets().iter().copied().eq(0..width - 1));
             assert_eq!(table.visible_offsets().len(), width);
             assert_eq!(copy.visible_column_list().len(), width - 1);
             assert_eq!(table.visible_column_list().len(), width);
+            let types = table.public_column_types();
+            assert!(Arc::ptr_eq(&types, &table.public_column_types()));
+            assert_eq!(types.len(), width);
+            assert_eq!(copy.public_column_types().len(), width - 1);
         }
     }
 

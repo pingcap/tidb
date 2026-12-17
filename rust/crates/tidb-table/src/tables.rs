@@ -539,6 +539,11 @@ pub struct TableCommon {
     /// [`Self::visible_columns`] on first use, dropped by
     /// [`Self::reset_columns_cache`].
     visible_column_list: OnceLock<Arc<[(String, tidb_datatype::FieldType)]>>,
+    /// [`Self::public_columns`]' types as shared handles, one per column:
+    /// a plan's columns point at them (Go `Column.RetType` is
+    /// `&col.FieldType`) instead of each statement allocating its own.
+    /// Built on first use, dropped by [`Self::reset_columns_cache`].
+    public_column_types: OnceLock<Arc<[tidb_datatype::SharedFieldType]>>,
     /// Go `writableColumns`, the `WritableCols()` cache: the offsets in
     /// [`Self::columns`] of the columns DML writes (every state but
     /// delete-only and delete-reorganization), rebuilt by
@@ -1014,6 +1019,7 @@ impl TableCommon {
     /// [`Self::columns`].
     pub fn reset_columns_cache(&mut self) {
         self.visible_column_list = OnceLock::new();
+        self.public_column_types = OnceLock::new();
         self.hidden_offsets.clear();
         let visible_offsets = reset_offsets(&mut self.visible_offsets, self.columns.len());
         let writable_offsets = reset_offsets(&mut self.writable_offsets, self.columns.len());
@@ -1209,6 +1215,7 @@ impl TableCommon {
         );
         table.visible_offsets = offsets.clone();
         table.visible_column_list = OnceLock::new();
+        table.public_column_types = OnceLock::new();
         table.writable_offsets = offsets;
         table.pk_handle_offset = pk_handle_offset;
         table
@@ -1259,6 +1266,7 @@ impl TableCommon {
             hidden_offsets: Vec::new(),
             visible_offsets: std::borrow::Cow::Borrowed(&[]),
             visible_column_list: OnceLock::new(),
+            public_column_types: OnceLock::new(),
             writable_offsets: std::borrow::Cow::Borrowed(&[]),
             mv_key_part_sources: std::collections::BTreeMap::new(),
             keys_read: None,
@@ -2867,6 +2875,17 @@ impl TableCommon {
                     let column = self.public_columns[*offset].read();
                     (column.name.original().to_owned(), column.field_type.clone())
                 })
+                .collect()
+        }))
+    }
+
+    /// The public columns' types as shared handles, in
+    /// [`Self::shared_columns`] order.
+    pub fn public_column_types(&self) -> Arc<[tidb_datatype::SharedFieldType]> {
+        Arc::clone(self.public_column_types.get_or_init(|| {
+            self.public_columns
+                .iter()
+                .map(|column| tidb_datatype::SharedFieldType::new(column.read().field_type.clone()))
                 .collect()
         }))
     }

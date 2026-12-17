@@ -90,9 +90,16 @@ impl Column {
     /// struct literals.)
     #[must_use]
     pub fn new(unique_id: i64, ret_type: FieldType) -> Self {
+        Self::new_shared(unique_id, tidb_datatype::SharedFieldType::new(ret_type))
+    }
+
+    /// [`Self::new`] over a type another holder shares (Go points
+    /// `RetType` at the table column's `FieldType`).
+    #[must_use]
+    pub fn new_shared(unique_id: i64, ret_type: tidb_datatype::SharedFieldType) -> Self {
         Column {
             unique_id,
-            ret_type: Some(tidb_datatype::SharedFieldType::new(ret_type)),
+            ret_type: Some(ret_type),
             ..Default::default()
         }
     }

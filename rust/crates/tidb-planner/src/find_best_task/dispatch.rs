@@ -2212,12 +2212,12 @@ fn find_best_task_uncached(
     };
 
     let (best_task, preferred) =
-        enumerate_physical_plans_4_task(plan, &plans_fits_prop, prop, false, ctx, ge)?;
+        enumerate_physical_plans_4_task(plan, plans_fits_prop, prop, false, ctx, ge)?;
     if preferred && !best_task.invalid() {
         return Ok(best_task);
     }
     let (cur_task, preferred) =
-        enumerate_physical_plans_4_task(plan, &plans_need_enforce, prop, true, ctx, ge)?;
+        enumerate_physical_plans_4_task(plan, plans_need_enforce, prop, true, ctx, ge)?;
     if (preferred && !cur_task.invalid()) || compare_task_cost(ctx.coster, &cur_task, &best_task)? {
         return Ok(cur_task);
     }
@@ -6341,7 +6341,7 @@ fn iterate_child_plan_4_logical_sequence(
 /// for pushed TopN/Limit candidates while comparing peers by cost.
 fn enumerate_physical_plans_4_task(
     plan: &LogicalPlan,
-    physical_plans_slice: &[Vec<PhysicalPlan>],
+    physical_plans_slice: Vec<Vec<PhysicalPlan>>,
     prop: &PhysicalProperty,
     add_enforcer: bool,
     ctx: &mut DispatchContext<'_>,
@@ -6362,7 +6362,7 @@ fn enumerate_physical_plans_4_task(
             let child_tasks = if matches!(plan, LogicalPlan::Sequence(_)) {
                 // Go `iterateChildPlan4LogicalSequence` /
                 // `iterateChildPlan4LogicalSequenceGE`.
-                match iterate_child_plan_4_logical_sequence(plan, pp, prop, child_len, ctx, ge)? {
+                match iterate_child_plan_4_logical_sequence(plan, &pp, prop, child_len, ctx, ge)? {
                     Some(child_tasks) => child_tasks,
                     None => continue,
                 }
@@ -6412,7 +6412,7 @@ fn enumerate_physical_plans_4_task(
             let hint_applicable =
                 logical_hint_applies(
                     plan,
-                    pp,
+                    &pp,
                     child_is_cop,
                     child_is_root,
                     child_is_mpp,
@@ -6420,15 +6420,23 @@ fn enumerate_physical_plans_4_task(
                 );
             let normally_preferred = normal_preference_applies(
                 plan,
-                pp,
+                &pp,
                 child_is_cop,
                 child_is_root,
                 child_is_mpp,
                 ctx.limit_push_down_threshold,
                 &mut state,
             );
+            // The candidate itself becomes the task's operator (Go attaches
+            // `pp`); it is fresh from `exhaustPhysicalPlans`, so no other
+            // handle shares it, and it takes its children from the tasks.
+            let is_nominal_sort = matches!(pp, PhysicalPlan::NominalSort(_));
+            let decorrelated_index_join =
+                matches!(&pp, PhysicalPlan::IndexJoin(join) if join.from_decorrelated_apply);
+            let mut pp = pp;
+            drop(pp.base_mut().take_children());
             let mut cur_task = match crate::task_attach::attach2_task_in(
-                pp.clone_shallow(),
+                pp,
                 child_tasks,
                 ctx.column_ids,
                 ctx.allocator,
@@ -6439,16 +6447,14 @@ fn enumerate_physical_plans_4_task(
             ) {
                 Ok(task) => {
                     // Go `indexJoinAttach2Task`.
-                    if let PhysicalPlan::IndexJoin(join) = pp {
-                        if join.from_decorrelated_apply {
-                            if let Some(signals) = ctx
-                                .mpp_warning_sink
-                                .and_then(|sink| sink.get_expr_ctx().alternative_logical_plan_signals())
-                            {
-                                signals
-                                    .same_order_index_join
-                                    .store(true, std::sync::atomic::Ordering::Release);
-                            }
+                    if decorrelated_index_join {
+                        if let Some(signals) = ctx
+                            .mpp_warning_sink
+                            .and_then(|sink| sink.get_expr_ctx().alternative_logical_plan_signals())
+                        {
+                            signals
+                                .same_order_index_join
+                                .store(true, std::sync::atomic::Ordering::Release);
                         }
                     }
                     task
@@ -6477,7 +6483,7 @@ fn enumerate_physical_plans_4_task(
             // A column-only NominalSort returns its ordered child task directly.
             // Rewriting that child here would invalidate the ORDER BY contract
             // whose enforcement the nominal node has just discharged.
-            if !matches!(pp, PhysicalPlan::NominalSort(_))
+            if !is_nominal_sort
                 && !matches!(cur_task, Task::Mpp(_))
                 && prop.is_sort_item_empty()
             {

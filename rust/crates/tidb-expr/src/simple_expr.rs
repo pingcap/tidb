@@ -614,7 +614,7 @@ pub fn build_cast_collation_function(
         return Ok(None);
     };
     if source.eval_type() != tidb_datatype::EvalType::String
-        || source.collation_name() == ec.collation
+        || ec.collation == source.collation_name()
     {
         return Ok(None);
     }

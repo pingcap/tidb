@@ -103,10 +103,11 @@ pub struct ExprCollation {
     pub coer: Coercibility,
     /// The repertoire.
     pub repe: Repertoire,
-    /// The character set name.
-    pub charset: String,
+    /// The character set name (static for every built-in name, as Go's
+    /// are string constants).
+    pub charset: tidb_charset::CharsetName,
     /// The collation name.
-    pub collation: String,
+    pub collation: tidb_charset::CharsetName,
 }
 
 /// Go `collationInfo`: the collation state embedded in every expression node.

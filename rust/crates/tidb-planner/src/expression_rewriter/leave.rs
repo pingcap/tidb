@@ -1057,8 +1057,8 @@ fn rewrite_json_sum_crc32(
         &tidb_expr::expr_collation::ExprCollation {
             coer: tidb_expr::expr_collation::Coercibility::NUMERIC,
             repe: tidb_expr::expr_collation::Repertoire::ASCII,
-            charset: "binary".to_owned(),
-            collation: "binary".to_owned(),
+            charset: tidb_charset::CharsetName::from("binary"),
+            collation: tidb_charset::CharsetName::from("binary"),
         },
     );
     Ok(node)

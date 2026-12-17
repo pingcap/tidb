@@ -500,15 +500,15 @@ impl BaseFuncDesc {
         if ec.charset.is_empty() || ec.collation.is_empty() {
             let (conn_charset, conn_collation) = wrap_cast::connection_charset(ctx);
             if ec.charset.is_empty() {
-                ec.charset.clone_from(&conn_charset);
+                ec.charset = tidb_charset::CharsetName::from(conn_charset.as_str());
             }
             if ec.collation.is_empty() {
                 if ec.charset == conn_charset {
-                    ec.collation = conn_collation;
+                    ec.collation = tidb_charset::CharsetName::from(conn_collation);
                 } else if let Some(coll) = default_collation_for_charset(&ec.charset) {
-                    ec.collation = coll;
+                    ec.collation = tidb_charset::CharsetName::from(coll);
                 } else {
-                    ec.collation = conn_collation;
+                    ec.collation = tidb_charset::CharsetName::from(conn_collation);
                 }
             }
         }

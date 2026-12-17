@@ -3997,7 +3997,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let database_ident = IdentifierMetadata::new(&db_name);
         let original_table_ident = IdentifierMetadata::new(&table_name);
         let visible_table_ident = IdentifierMetadata::new(&visible_table);
-        for source_column in table.columns.iter() {
+        // The loaded table's shared column types, when this source lists
+        // exactly its public columns (Go's columns point at them).
+        let shared_types = table
+            .table
+            .as_ref()
+            .filter(|loaded| std::sync::Arc::ptr_eq(&loaded.shared_columns(), &table.columns))
+            .map(|loaded| loaded.public_column_types());
+        for (position, source_column) in table.columns.iter().enumerate() {
             let info = source_column.read();
             // Go `ColName: col.Name, OrigColName: col.Name`: the model's own
             // `CIStr`, shared rather than lowered again.
@@ -4017,7 +4024,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 not_explicit_usable: info.state != tidb_model::SchemaState::PUBLIC,
                 redundant: false,
             };
-            let mut column = Column::new(self.column_ids.alloc(), info.field_type.clone());
+            let mut column = match shared_types.as_ref().and_then(|types| types.get(position)) {
+                Some(shared) => Column::new_shared(self.column_ids.alloc(), shared.clone()),
+                None => Column::new(self.column_ids.alloc(), info.field_type.clone()),
+            };
             column.id = info.id;
             // Go `buildDataSource` sets `Column.OrigName` from the PRE-alias
             // `FieldName` (`logical_plan_builder.go:5259`) and
