@@ -295,8 +295,10 @@ pub struct OuterCte {
     /// Go `cteInfo.def.ColNameList`.
     pub col_name_list: Vec<String>,
     /// Go `cteInfo.def.Query.Query`, kept because an INLINED CTE is rebuilt
-    /// from its AST at the reference site.
-    pub definition: Option<tidb_ast::QueryStmt>,
+    /// from its AST at the reference site. Every build of the CTE reads this
+    /// one tree, as Go's read `cte.def`: what a build records by AST node
+    /// (Go `SubstituteSources.Defer`'s key) is shared between them.
+    pub definition: Option<std::sync::Arc<tidb_ast::QueryStmt>>,
     /// The query-block counter before the body's first build. Go rebuilds
     /// an inlined CTE from the same AST nodes, whose `QueryBlockOffset` the
     /// statement's walk fixed, so a rebuild replays these offsets.

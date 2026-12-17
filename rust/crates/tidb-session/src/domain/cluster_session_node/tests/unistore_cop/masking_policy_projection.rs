@@ -1891,7 +1891,6 @@ fn masking_policy_scalar_semi_join_multi_output() {
 
 /// Go `TestMaskingPolicyCollationForPolicyCharset`.
 #[test]
-#[ignore = "M2 deferCollation: a collation invalid for the column's charset but valid for its policy's value is refused (rust/docs/masking-at-result-execplan.md)"]
 fn masking_policy_collation_for_policy_charset() {
     let (_stack, mut tk) = open();
     // Go: "d has no policy. The plain tables hold the same d and no masked

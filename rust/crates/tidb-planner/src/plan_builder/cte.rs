@@ -479,7 +479,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 name: go_to_lower(&cte.name),
                 name_original: cte.name.clone(),
                 col_name_list: cte.columns.clone(),
-                definition: Some((*cte.query).clone()),
+                definition: Some(Arc::new((*cte.query).clone())),
                 qb_offset_start: self.next_qb_offset,
                 non_recursive: !with.recursive,
                 is_building: true,
@@ -536,7 +536,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             self.building_recursive_part_for_cte = save_check;
             result
         } else {
-            self.build_query_stmt(&cte.query, true)
+            let definition = self.outer_ctes[index].definition.clone();
+            self.build_query_stmt(definition.as_deref().unwrap_or(&cte.query), true)
                 .and_then(|mut plan| {
                     self.adjust_cte_plan_output_name(&mut plan, index)?;
                     self.outer_ctes[index].seed_lp = Some(Box::new(plan));
@@ -1219,7 +1220,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     ) -> Result<LogicalPlan, PlanError> {
         let query = cte
             .definition
-            .as_ref()
+            .as_deref()
             .ok_or_else(|| PlanError::internal("an inlined CTE has no recorded body"))?;
         let outer_next_qb_offset = std::mem::replace(&mut self.next_qb_offset, cte.qb_offset_start);
         // Go: `oldIsCTE := b.isCTE; b.isCTE = true; defer` -- the body
