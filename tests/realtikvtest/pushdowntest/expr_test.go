@@ -85,13 +85,18 @@ func TestGeometryColumnInTiKV(t *testing.T) {
 	tk.MustQuery("select a.id, b.id from tg a join tg b on a.p = b.p order by a.id, b.id").Check(
 		testkit.Rows("1 1", "1 3", "3 1", "3 3"))
 	// The condition on the geometry column stays in TiDB.
-	for _, row := range tk.MustQuery("explain format = 'brief' select g from tg use index() where a > 15 and g is not null").Rows() {
+	plan := tk.MustQuery("explain format = 'brief' select g from tg use index() where a > 15 and g is not null").Rows()
+	var copScan, rootFilter bool
+	for _, row := range plan {
 		op, task, info := row[0].(string), row[2].(string), row[4].(string)
 		if strings.Contains(op, "TableFullScan") {
-			require.Equal(t, "cop[tikv]", task)
+			require.Equal(t, "cop[tikv]", task, "%v", plan)
+			copScan = true
 		}
 		if strings.Contains(info, "not(isnull(test.tg.g))") {
-			require.Equal(t, "root", task, "%v", row)
+			require.Equal(t, "root", task, "%v", plan)
+			rootFilter = true
 		}
 	}
+	require.True(t, copScan && rootFilter, "%v", plan)
 }
