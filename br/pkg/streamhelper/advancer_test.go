@@ -1581,14 +1581,22 @@ func TestGCCheckpoint(t *testing.T) {
 }
 
 func TestRedactBackend(t *testing.T) {
+	// kvproto also redacts String(), so compare the original message bytes.
+	render := func(t *testing.T, info *backup.StreamBackupTaskInfo) string {
+		t.Helper()
+		before, err := info.Marshal()
+		require.NoError(t, err)
+		output := (redact.TaskInfoRedacted{Info: info}).String()
+		after, err := info.Marshal()
+		require.NoError(t, err)
+		require.Equal(t, before, after, "logging must not change task credentials")
+		return output
+	}
+
 	t.Run("S3 session credentials", func(t *testing.T) {
 		storage := &backup.S3{AccessKey: "FAKE_STREAM_AK", SecretAccessKey: "FAKE_STREAM_SK", SessionToken: "FAKE_STREAM_STS"}
 		info := &backup.StreamBackupTaskInfo{Storage: &backup.StorageBackend{Backend: &backup.StorageBackend_S3{S3: storage}}}
-		original := info.String()
-
-		output := (redact.TaskInfoRedacted{Info: info}).String()
-
-		require.Equal(t, original, info.String(), "logging must not change task credentials")
+		output := render(t, info)
 		for _, secret := range []string{storage.AccessKey, storage.SecretAccessKey, storage.SessionToken} {
 			t.Run(secret, func(t *testing.T) {
 				require.NotContains(t, output, secret)
@@ -1610,9 +1618,7 @@ func TestRedactBackend(t *testing.T) {
 		},
 	}
 
-	redacted := redact.TaskInfoRedacted{Info: info}
-	require.Equal(t, redacted.String(), "storage:<s3:<endpoint:\"http://localhost:9000\" bucket:\"test\" prefix:\"test\" access_key:\"[REDACTED]\" secret_access_key:\"[REDACTED]\" sse_kms_key_id:\"[REDACTED]\" > > name:\"test\" ")
-	require.Equal(t, info.String(), "storage:<s3:<endpoint:\"http://localhost:9000\" bucket:\"test\" prefix:\"test\" access_key:\"12abCD!@#[]{}?/\\\\\" secret_access_key:\"12abCD!@#[]{}?/\\\\\" > > name:\"test\" ")
+	require.Equal(t, render(t, info), "storage:<s3:<endpoint:\"http://localhost:9000\" bucket:\"test\" prefix:\"test\" access_key:\"[REDACTED]\" secret_access_key:\"[REDACTED]\" sse_kms_key_id:\"[REDACTED]\" > > name:\"test\" ")
 
 	info.Storage = &backup.StorageBackend{
 		Backend: &backup.StorageBackend_Gcs{
@@ -1624,9 +1630,7 @@ func TestRedactBackend(t *testing.T) {
 			},
 		},
 	}
-	redacted = redact.TaskInfoRedacted{Info: info}
-	require.Equal(t, redacted.String(), "storage:<gcs:<endpoint:\"http://localhost:9000\" bucket:\"test\" prefix:\"test\" credentials_blob:\"[REDACTED]\" > > name:\"test\" ")
-	require.Equal(t, info.String(), "storage:<gcs:<endpoint:\"http://localhost:9000\" bucket:\"test\" prefix:\"test\" credentials_blob:\"12abCD!@#[]{}?/\\\\\" > > name:\"test\" ")
+	require.Equal(t, render(t, info), "storage:<gcs:<endpoint:\"http://localhost:9000\" bucket:\"test\" prefix:\"test\" credentials_blob:\"[REDACTED]\" > > name:\"test\" ")
 
 	info.Storage = &backup.StorageBackend{
 		Backend: &backup.StorageBackend_AzureBlobStorage{
@@ -1643,7 +1647,5 @@ func TestRedactBackend(t *testing.T) {
 			},
 		},
 	}
-	redacted = redact.TaskInfoRedacted{Info: info}
-	require.Equal(t, redacted.String(), "storage:<azure_blob_storage:<endpoint:\"http://localhost:9000\" bucket:\"test\" prefix:\"test\" shared_key:\"[REDACTED]\" access_sig:\"[REDACTED]\" encryption_key:<encryption_key:\"[REDACTED]\" > > > name:\"test\" ")
-	require.Equal(t, info.String(), "storage:<azure_blob_storage:<endpoint:\"http://localhost:9000\" bucket:\"test\" prefix:\"test\" shared_key:\"12abCD!@#[]{}?/\\\\\" access_sig:\"12abCD!@#[]{}?/\\\\\" encryption_key:<encryption_key:\"12abCD!@#[]{}?/\\\\\" encryption_key_sha256:\"12abCD!@#[]{}?/\\\\\" > > > name:\"test\" ")
+	require.Equal(t, render(t, info), "storage:<azure_blob_storage:<endpoint:\"http://localhost:9000\" bucket:\"test\" prefix:\"test\" shared_key:\"[REDACTED]\" access_sig:\"[REDACTED]\" encryption_key:<encryption_key:\"[REDACTED]\" > > > name:\"test\" ")
 }
