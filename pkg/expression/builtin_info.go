@@ -54,6 +54,7 @@ var (
 	_ functionClass = &connectionIDFunctionClass{}
 	_ functionClass = &lastInsertIDFunctionClass{}
 	_ functionClass = &versionFunctionClass{}
+	_ functionClass = &versionWithUpdateFunctionClass{}
 	_ functionClass = &benchmarkFunctionClass{}
 	_ functionClass = &charsetFunctionClass{}
 	_ functionClass = &coercibilityFunctionClass{}
@@ -84,6 +85,7 @@ var (
 	_ builtinFunc = &builtinLastInsertIDSig{}
 	_ builtinFunc = &builtinLastInsertIDWithIDSig{}
 	_ builtinFunc = &builtinVersionSig{}
+	_ builtinFunc = &builtinVersionWithUpdateSig{}
 	_ builtinFunc = &builtinTiDBVersionSig{}
 	_ builtinFunc = &builtinRowCountSig{}
 	_ builtinFunc = &builtinTiDBMVCCInfoSig{}
@@ -556,6 +558,62 @@ func (b *builtinVersionSig) Clone() builtinFunc {
 // See https://dev.mysql.com/doc/refman/5.7/en/information-functions.html#function_version
 func (b *builtinVersionSig) evalString(ctx EvalContext, row chunk.Row) (string, bool, error) {
 	return mysql.ServerVersion, false, nil
+}
+
+type versionWithUpdateFunctionClass struct {
+	baseFunctionClass
+}
+
+func (c *versionWithUpdateFunctionClass) getFunction(ctx BuildContext, args []Expression) (builtinFunc, error) {
+	if err := c.verifyArgs(args); err != nil {
+		return nil, err
+	}
+	bf, err := newBaseBuiltinFuncWithTp(ctx, c.funcName, args, types.ETString)
+	if err != nil {
+		return nil, err
+	}
+	// VERSION() uses 64; leave room for the extra ".0" update component.
+	bf.tp.SetFlen(66)
+	sig := &builtinVersionWithUpdateSig{bf}
+	return sig, nil
+}
+
+type builtinVersionWithUpdateSig struct {
+	baseBuiltinFunc
+	// NOTE: Any new fields added here must be thread-safe or immutable during execution,
+	// as this expression may be shared across sessions.
+	// If a field does not meet these requirements, set SafeToShareAcrossSession to false.
+}
+
+func (b *builtinVersionWithUpdateSig) Clone() builtinFunc {
+	newSig := &builtinVersionWithUpdateSig{}
+	newSig.cloneFrom(&b.baseBuiltinFunc)
+	return newSig
+}
+
+// evalString evals a builtinVersionWithUpdateSig.
+// See https://dev.mysql.com/doc/refman/8.4/en/information-functions.html#function_version-with-update
+func (b *builtinVersionWithUpdateSig) evalString(ctx EvalContext, row chunk.Row) (string, bool, error) {
+	return versionWithUpdate(mysql.ServerVersion), false, nil
+}
+
+// versionWithUpdate converts a server version such as "8.0.11-TiDB-v9.0.0" into
+// MySQL's MAJOR.MINOR.PATCH.UPDATE form ("8.0.11.0-TiDB-v9.0.0"). TiDB has no
+// update component for its MySQL compatibility version, so it is always 0. Any
+// suffix after the numeric part is kept, matching MySQL. If the numeric part
+// is missing or already has four components (e.g. a custom server-version), the
+// version is returned as is.
+func versionWithUpdate(serverVersion string) string {
+	end := strings.IndexFunc(serverVersion, func(r rune) bool {
+		return r != '.' && (r < '0' || r > '9')
+	})
+	if end < 0 {
+		end = len(serverVersion)
+	}
+	if end == 0 || strings.Count(serverVersion[:end], ".") >= 3 {
+		return serverVersion
+	}
+	return serverVersion[:end] + ".0" + serverVersion[end:]
 }
 
 type tidbVersionFunctionClass struct {

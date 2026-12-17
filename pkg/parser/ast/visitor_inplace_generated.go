@@ -1685,6 +1685,16 @@ func (n *ColumnName) AcceptInPlace(v InPlaceVisitor) bool {
 	return v.Leave(n)
 }
 
+func (n *FTSQueryFieldExpr) AcceptInPlace(v InPlaceVisitor) bool {
+	if skipChildren := v.Enter(n); skipChildren {
+		return v.Leave(n)
+	}
+	if !n.Expr.AcceptInPlace(v) {
+		return false
+	}
+	return v.Leave(n)
+}
+
 func (n *ColumnNameExpr) AcceptInPlace(v InPlaceVisitor) bool {
 	if skipChildren := v.Enter(n); skipChildren {
 		return v.Leave(n)

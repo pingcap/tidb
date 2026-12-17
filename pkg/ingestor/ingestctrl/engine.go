@@ -18,10 +18,8 @@ import (
 	"bytes"
 	"container/heap"
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -33,7 +31,6 @@ import (
 	"github.com/cockroachdb/pebble/objstorage/objstorageprovider"
 	"github.com/cockroachdb/pebble/sstable"
 	"github.com/cockroachdb/pebble/vfs"
-	"github.com/google/btree"
 	"github.com/google/uuid"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
@@ -48,7 +45,6 @@ import (
 	"github.com/pingcap/tidb/pkg/lightning/log"
 	"github.com/pingcap/tidb/pkg/lightning/membuf"
 	"github.com/pingcap/tidb/pkg/meta/model"
-	"github.com/pingcap/tidb/pkg/util/hack"
 	tidblogutil "github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/tikv/client-go/v2/tikv"
 	"go.uber.org/atomic"
@@ -121,7 +117,8 @@ type Engine struct {
 	seqLock sync.Mutex
 	// seq number for incoming sst meta
 	nextSeq int32
-	// max seq of sst metas ingested into pebble
+	// Highest raw SST sequence in the contiguous prefix of ingested batches.
+	// Published only by sstIngestProgress while holding its mutex.
 	finishedMetaSeq atomic.Int32
 
 	config    backend.LocalEngineConfig
@@ -364,206 +361,6 @@ func (e *Engine) getRegionSplitKeys(regionSplitSize, regionSplitKeyCnt int64) ([
 	return keys, nil
 }
 
-type rangeOffsets struct {
-	Size uint64
-	Keys uint64
-}
-
-type rangeProperty struct {
-	Key []byte
-	rangeOffsets
-}
-
-// Less implements btree.Item interface.
-func (r *rangeProperty) Less(than btree.Item) bool {
-	ta := than.(*rangeProperty)
-	return bytes.Compare(r.Key, ta.Key) < 0
-}
-
-var _ btree.Item = &rangeProperty{}
-
-type rangeProperties []rangeProperty
-
-// Encode encodes the range properties into a byte slice.
-func (r rangeProperties) Encode() []byte {
-	b := make([]byte, 0, 1024)
-	idx := 0
-	for _, p := range r {
-		b = append(b, 0, 0, 0, 0)
-		binary.BigEndian.PutUint32(b[idx:], uint32(len(p.Key)))
-		idx += 4
-		b = append(b, p.Key...)
-		idx += len(p.Key)
-
-		b = append(b, 0, 0, 0, 0, 0, 0, 0, 0)
-		binary.BigEndian.PutUint64(b[idx:], p.Size)
-		idx += 8
-
-		b = append(b, 0, 0, 0, 0, 0, 0, 0, 0)
-		binary.BigEndian.PutUint64(b[idx:], p.Keys)
-		idx += 8
-	}
-	return b
-}
-
-// RangePropertiesCollector collects range properties for each range.
-type RangePropertiesCollector struct {
-	props               rangeProperties
-	lastOffsets         rangeOffsets
-	lastKey             []byte
-	currentOffsets      rangeOffsets
-	propSizeIdxDistance uint64
-	propKeysIdxDistance uint64
-}
-
-func newRangePropertiesCollector() pebble.TablePropertyCollector {
-	return &RangePropertiesCollector{
-		props:               make([]rangeProperty, 0, 1024),
-		propSizeIdxDistance: defaultPropSizeIndexDistance,
-		propKeysIdxDistance: defaultPropKeysIndexDistance,
-	}
-}
-
-func (c *RangePropertiesCollector) sizeInLastRange() uint64 {
-	return c.currentOffsets.Size - c.lastOffsets.Size
-}
-
-func (c *RangePropertiesCollector) keysInLastRange() uint64 {
-	return c.currentOffsets.Keys - c.lastOffsets.Keys
-}
-
-func (c *RangePropertiesCollector) insertNewPoint(key []byte) {
-	c.lastOffsets = c.currentOffsets
-	c.props = append(c.props, rangeProperty{Key: slices.Clone(key), rangeOffsets: c.currentOffsets})
-}
-
-// Add implements `pebble.TablePropertyCollector`.
-// Add implements `TablePropertyCollector.Add`.
-func (c *RangePropertiesCollector) Add(key pebble.InternalKey, value []byte) error {
-	if key.Kind() != pebble.InternalKeyKindSet || bytes.Equal(key.UserKey, engineMetaKey) {
-		return nil
-	}
-	c.currentOffsets.Size += uint64(len(value)) + uint64(len(key.UserKey))
-	c.currentOffsets.Keys++
-	if len(c.lastKey) == 0 || c.sizeInLastRange() >= c.propSizeIdxDistance ||
-		c.keysInLastRange() >= c.propKeysIdxDistance {
-		c.insertNewPoint(key.UserKey)
-	}
-	c.lastKey = append(c.lastKey[:0], key.UserKey...)
-	return nil
-}
-
-// Finish implements `pebble.TablePropertyCollector`.
-func (c *RangePropertiesCollector) Finish(userProps map[string]string) error {
-	if c.sizeInLastRange() > 0 || c.keysInLastRange() > 0 {
-		c.insertNewPoint(c.lastKey)
-	}
-
-	userProps[propRangeIndex] = string(c.props.Encode())
-	return nil
-}
-
-// Name implements `pebble.TablePropertyCollector`.
-func (*RangePropertiesCollector) Name() string {
-	return propRangeIndex
-}
-
-type sizeProperties struct {
-	totalSize    uint64
-	indexHandles *btree.BTree
-}
-
-func newSizeProperties() *sizeProperties {
-	return &sizeProperties{indexHandles: btree.New(32)}
-}
-
-func (s *sizeProperties) add(item *rangeProperty) {
-	if old := s.indexHandles.ReplaceOrInsert(item); old != nil {
-		o := old.(*rangeProperty)
-		item.Keys += o.Keys
-		item.Size += o.Size
-	}
-}
-
-func (s *sizeProperties) addAll(props rangeProperties) {
-	prevRange := rangeOffsets{}
-	for _, r := range props {
-		s.add(&rangeProperty{
-			Key:          r.Key,
-			rangeOffsets: rangeOffsets{Keys: r.Keys - prevRange.Keys, Size: r.Size - prevRange.Size},
-		})
-		prevRange = r.rangeOffsets
-	}
-	if len(props) > 0 {
-		s.totalSize += props[len(props)-1].Size
-	}
-}
-
-// iter the tree until f return false
-func (s *sizeProperties) iter(f func(p *rangeProperty) bool) {
-	s.indexHandles.Ascend(func(i btree.Item) bool {
-		prop := i.(*rangeProperty)
-		return f(prop)
-	})
-}
-
-func decodeRangeProperties(data []byte, keyAdapter common.KeyAdapter) (rangeProperties, error) {
-	r := make(rangeProperties, 0, 16)
-	for len(data) > 0 {
-		if len(data) < 4 {
-			return nil, io.ErrUnexpectedEOF
-		}
-		keyLen := int(binary.BigEndian.Uint32(data[:4]))
-		data = data[4:]
-		if len(data) < keyLen+8*2 {
-			return nil, io.ErrUnexpectedEOF
-		}
-		key := data[:keyLen]
-		data = data[keyLen:]
-		size := binary.BigEndian.Uint64(data[:8])
-		keys := binary.BigEndian.Uint64(data[8:])
-		data = data[16:]
-		if !bytes.Equal(key, engineMetaKey) {
-			userKey, err := keyAdapter.Decode(nil, key)
-			if err != nil {
-				return nil, errors.Annotate(err, "failed to decode key with keyAdapter")
-			}
-			r = append(r, rangeProperty{Key: userKey, rangeOffsets: rangeOffsets{Size: size, Keys: keys}})
-		}
-	}
-
-	return r, nil
-}
-
-// getSizePropertiesFn is used to let unit test replace the real function.
-var getSizePropertiesFn = getSizeProperties
-
-func getSizeProperties(logger log.Logger, db *pebble.DB, keyAdapter common.KeyAdapter) (*sizeProperties, error) {
-	sstables, err := db.SSTables(pebble.WithProperties())
-	if err != nil {
-		logger.Warn("get sst table properties failed", log.ShortError(err))
-		return nil, errors.Trace(err)
-	}
-
-	sizeProps := newSizeProperties()
-	for _, level := range sstables {
-		for _, info := range level {
-			if prop, ok := info.Properties.UserProperties[propRangeIndex]; ok {
-				data := hack.Slice(prop)
-				rangeProps, err := decodeRangeProperties(data, keyAdapter)
-				if err != nil {
-					logger.Warn("decodeRangeProperties failed",
-						zap.Stringer("fileNum", info.FileNum), log.ShortError(err))
-					return nil, errors.Trace(err)
-				}
-				sizeProps.addAll(rangeProps)
-			}
-		}
-	}
-
-	return sizeProps, nil
-}
-
 func (e *Engine) getEngineFileSize() backend.EngineFileSize {
 	db := e.getDB()
 
@@ -595,66 +392,13 @@ type metaOrFlush struct {
 	flushCh chan struct{}
 }
 
-type metaSeq struct {
-	// the sequence for this flush message, a flush call can return only if
-	// all the other flush will lower `flushSeq` are done
-	flushSeq int32
-	// the max sstMeta sequence number in this flush, after the flush is done (all SSTs are ingested),
-	// we can save chunks will a lower meta sequence number safely.
-	metaSeq int32
-}
-
-type metaSeqHeap struct {
-	arr []metaSeq
-}
-
-// Len returns the number of items in the priority queue.
-func (h *metaSeqHeap) Len() int {
-	return len(h.arr)
-}
-
-// Less reports whether the item in the priority queue with
-func (h *metaSeqHeap) Less(i, j int) bool {
-	return h.arr[i].flushSeq < h.arr[j].flushSeq
-}
-
-// Swap swaps the items at the passed indices.
-func (h *metaSeqHeap) Swap(i, j int) {
-	h.arr[i], h.arr[j] = h.arr[j], h.arr[i]
-}
-
-// Push pushes the item onto the priority queue.
-func (h *metaSeqHeap) Push(x any) {
-	h.arr = append(h.arr, x.(metaSeq))
-}
-
-// Pop removes the minimum item (according to Less) from the priority queue
-func (h *metaSeqHeap) Pop() any {
-	item := h.arr[len(h.arr)-1]
-	h.arr = h.arr[:len(h.arr)-1]
-	return item
-}
-
 func (e *Engine) ingestSSTLoop() {
 	defer e.wg.Done()
+	progress := newSSTIngestProgress(&e.finishedMetaSeq)
 
-	type flushSeq struct {
-		seq int32
-		ch  chan struct{}
-	}
-
-	seq := atomic.NewInt32(0)
-	finishedSeq := atomic.NewInt32(0)
-	var seqLock sync.Mutex
-	// a flush is finished iff all the compaction&ingest tasks with a lower seq number are finished.
-	flushQueue := make([]flushSeq, 0)
-	// inSyncSeqs is a heap that stores all the finished compaction tasks whose seq is bigger than `finishedSeq + 1`
-	// this mean there are still at lease one compaction task with a lower seq unfinished.
-	inSyncSeqs := &metaSeqHeap{arr: make([]metaSeq, 0)}
-
-	type metaAndSeq struct {
-		metas []*sstMeta
-		seq   int32
+	type sstIngestBatch struct {
+		metas    []*sstMeta
+		batchSeq int32
 	}
 
 	concurrency := e.config.CompactConcurrency
@@ -662,18 +406,13 @@ func (e *Engine) ingestSSTLoop() {
 	if !e.config.Compact {
 		concurrency = 1
 	}
-	metaChan := make(chan metaAndSeq, concurrency)
+	metaChan := make(chan sstIngestBatch, concurrency)
 	for range concurrency {
 		e.wg.Add(1)
 		go func() {
 			defer func() {
 				if e.ingestErr.Get() != nil {
-					seqLock.Lock()
-					for _, f := range flushQueue {
-						f.ch <- struct{}{}
-					}
-					flushQueue = flushQueue[:0]
-					seqLock.Unlock()
+					progress.abort()
 				}
 				e.wg.Done()
 			}()
@@ -681,13 +420,13 @@ func (e *Engine) ingestSSTLoop() {
 				select {
 				case <-e.ctx.Done():
 					return
-				case metas, ok := <-metaChan:
+				case batch, ok := <-metaChan:
 					if !ok {
 						return
 					}
-					ingestMetas := metas.metas
+					ingestMetas := batch.metas
 					if e.config.Compact {
-						newMeta, err := e.sstIngester.mergeSSTs(metas.metas, e.sstDir, e.config.BlockSize)
+						newMeta, err := e.sstIngester.mergeSSTs(batch.metas, e.sstDir, e.config.BlockSize)
 						if err != nil {
 							e.setError(err)
 							return
@@ -695,44 +434,13 @@ func (e *Engine) ingestSSTLoop() {
 						ingestMetas = []*sstMeta{newMeta}
 					}
 					// batchIngestSSTs will change ingestMetas' order, so we record the max seq here
-					metasMaxSeq := ingestMetas[len(ingestMetas)-1].seq
+					maxMetaSeq := ingestMetas[len(ingestMetas)-1].seq
 
 					if err := e.batchIngestSSTs(ingestMetas); err != nil {
 						e.setError(err)
 						return
 					}
-					seqLock.Lock()
-					finSeq := finishedSeq.Load()
-					if metas.seq == finSeq+1 {
-						finSeq = metas.seq
-						finMetaSeq := metasMaxSeq
-						for len(inSyncSeqs.arr) > 0 {
-							if inSyncSeqs.arr[0].flushSeq != finSeq+1 {
-								break
-							}
-							finSeq++
-							finMetaSeq = inSyncSeqs.arr[0].metaSeq
-							heap.Remove(inSyncSeqs, 0)
-						}
-
-						var flushChans []chan struct{}
-						for _, seq := range flushQueue {
-							if seq.seq > finSeq {
-								break
-							}
-							flushChans = append(flushChans, seq.ch)
-						}
-						flushQueue = flushQueue[len(flushChans):]
-						finishedSeq.Store(finSeq)
-						e.finishedMetaSeq.Store(finMetaSeq)
-						seqLock.Unlock()
-						for _, c := range flushChans {
-							c <- struct{}{}
-						}
-					} else {
-						heap.Push(inSyncSeqs, metaSeq{flushSeq: metas.seq, metaSeq: metasMaxSeq})
-						seqLock.Unlock()
-					}
+					progress.completeBatch(batch.batchSeq, maxMetaSeq)
 				}
 			}
 		}()
@@ -740,12 +448,10 @@ func (e *Engine) ingestSSTLoop() {
 
 	compactAndIngestSSTs := func(metas []*sstMeta) {
 		if len(metas) > 0 {
-			seqLock.Lock()
-			metaSeq := seq.Add(1)
-			seqLock.Unlock()
+			batchSeq := progress.allocateBatch()
 			select {
 			case <-e.ctx.Done():
-			case metaChan <- metaAndSeq{metas: metas, seq: metaSeq}:
+			case metaChan <- sstIngestBatch{metas: metas, batchSeq: batchSeq}:
 			}
 		}
 	}
@@ -795,12 +501,10 @@ readMetaLoop:
 					addMetas()
 				}
 				if len(pendingMetas) > 0 {
-					seqLock.Lock()
-					metaSeq := seq.Add(1)
-					flushQueue = append(flushQueue, flushSeq{ch: m.flushCh, seq: metaSeq})
-					seqLock.Unlock()
+					batchSeq := progress.allocateBatch()
+					progress.registerFlush(m.flushCh)
 					select {
-					case metaChan <- metaAndSeq{metas: pendingMetas, seq: metaSeq}:
+					case metaChan <- sstIngestBatch{metas: pendingMetas, batchSeq: batchSeq}:
 					case <-e.ctx.Done():
 						close(metaChan)
 						return
@@ -809,19 +513,7 @@ readMetaLoop:
 					pendingMetas = make([]*sstMeta, 0, len(pendingMetas))
 					totalSize = 0
 				} else {
-					// none remaining metas needed to be ingested
-					seqLock.Lock()
-					curSeq := seq.Load()
-					finSeq := finishedSeq.Load()
-					// if all pending SST files are written, directly do a db.Flush
-					if curSeq == finSeq {
-						seqLock.Unlock()
-						m.flushCh <- struct{}{}
-					} else {
-						// waiting for pending compaction tasks
-						flushQueue = append(flushQueue, flushSeq{ch: m.flushCh, seq: curSeq})
-						seqLock.Unlock()
-					}
+					progress.registerFlush(m.flushCh)
 				}
 				continue readMetaLoop
 			}

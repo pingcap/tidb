@@ -204,14 +204,14 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 	// Jobs on the same table run serially: checking once before the first step
 	// is enough.
 	if job.SchemaState == model.StateNone && !job.IsRollingback() &&
-		isMaskedColumnTypeLengthOrPrecisionChanged(oldCol, args.Column) {
+		isMaskedColumnTypeOrCharsetChanged(oldCol, args.Column) {
 		policy, err := w.getMaskingPolicyByTableColumnFromSysTable(jobCtx.stepCtx, tblInfo.ID, oldCol.ID)
 		if err != nil {
 			return ver, errors.Trace(err)
 		}
 		if policy != nil {
 			job.State = model.JobStateCancelled
-			return ver, errors.Trace(dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("masked column type/length/precision change is forbidden"))
+			return ver, errors.Trace(dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("masked column type/length/precision/charset/collation change is forbidden"))
 		}
 	}
 
@@ -264,6 +264,15 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		case model.ModifyTypeIndexReorg:
 			// For those column-type-change jobs which reorg the index only.
 			return rollbackModifyColumnJobWithIndexReorg(jobCtx, tblInfo, job, oldCol, args)
+		}
+	}
+
+	// Reject invalid positions before migrating the allocator used by the
+	// unchanged AUTO_INCREMENT table.
+	if args.NewShardBits != 0 {
+		if err = validatePosition(tblInfo, oldCol, args.Position); err != nil {
+			job.State = model.JobStateCancelled
+			return ver, errors.Trace(err)
 		}
 	}
 
@@ -2277,8 +2286,8 @@ func GetModifiableColumnJob(
 		if err != nil {
 			return nil, err
 		}
-		if masked && isMaskedColumnTypeLengthOrPrecisionChanged(col.ColumnInfo, newCol.ColumnInfo) {
-			return nil, errors.Trace(dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("masked column type/length/precision change is forbidden"))
+		if masked && isMaskedColumnTypeOrCharsetChanged(col.ColumnInfo, newCol.ColumnInfo) {
+			return nil, errors.Trace(dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("masked column type/length/precision/charset/collation change is forbidden"))
 		}
 	}
 
@@ -2679,7 +2688,7 @@ func checkGeometryModify(from, to *model.ColumnInfo) error {
 	return nil
 }
 
-func isMaskedColumnTypeLengthOrPrecisionChanged(oldCol, newCol *model.ColumnInfo) bool {
+func isMaskedColumnTypeOrCharsetChanged(oldCol, newCol *model.ColumnInfo) bool {
 	if oldCol == nil || newCol == nil {
 		return false
 	}
@@ -2689,7 +2698,10 @@ func isMaskedColumnTypeLengthOrPrecisionChanged(oldCol, newCol *model.ColumnInfo
 	if oldCol.GetFlen() != newCol.GetFlen() {
 		return true
 	}
-	return oldCol.GetDecimal() != newCol.GetDecimal()
+	// The owner may read mixed-case names from stored metadata.
+	return oldCol.GetDecimal() != newCol.GetDecimal() ||
+		!strings.EqualFold(oldCol.GetCharset(), newCol.GetCharset()) ||
+		!strings.EqualFold(oldCol.GetCollate(), newCol.GetCollate())
 }
 
 // ProcessModifyColumnOptions processes column options.
