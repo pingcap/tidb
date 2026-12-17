@@ -5323,17 +5323,19 @@ impl<PdC: PdClient> Transaction<PdC> {
 
     pub fn set_request_source_internal(&mut self, internal: bool) {
         self.commit_settings.request_source.internal = internal;
-        self.snapshot.set_request_source(self.commit_settings.request_source.clone());
+        self.snapshot.set_request_source_internal(internal);
     }
 
     pub fn set_request_source_type(&mut self, source_type: impl Into<String>) {
-        self.commit_settings.request_source.source_type = source_type.into();
-        self.snapshot.set_request_source(self.commit_settings.request_source.clone());
+        let source_type = source_type.into();
+        self.snapshot.set_request_source_type(source_type.clone());
+        self.commit_settings.request_source.source_type = source_type;
     }
 
     pub fn set_explicit_request_source_type(&mut self, source_type: impl Into<String>) {
-        self.commit_settings.request_source.explicit_source_type = source_type.into();
-        self.snapshot.set_request_source(self.commit_settings.request_source.clone());
+        let source_type = source_type.into();
+        self.snapshot.set_explicit_request_source_type(source_type.clone());
+        self.commit_settings.request_source.explicit_source_type = source_type;
     }
 
     pub fn request_source(&self) -> &RequestSource {

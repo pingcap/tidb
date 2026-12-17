@@ -211,7 +211,9 @@ pub fn get_rpc_interceptor_from_ctx(
 /// earlier entry. Linking another chain flattens it.
 #[derive(Clone, Default)]
 pub struct RpcInterceptorChain {
-    interceptors: Vec<RpcInterceptorHandle>,
+    /// Shared by clones (a transaction and its snapshot each hold the
+    /// chain) and copied on a change; `None` is the empty chain.
+    interceptors: Option<Arc<Vec<RpcInterceptorHandle>>>,
     /// A snapshot read's per-RPC accounting, run by the sender around the
     /// transport call (inside every linked interceptor); not an interceptor,
     /// so it neither counts in [`Self::len`] nor stops the chain being a
@@ -229,19 +231,29 @@ impl RpcInterceptorChain {
         Self::default()
     }
 
+    /// The linked interceptors, in link order.
+    fn interceptors(&self) -> &[RpcInterceptorHandle] {
+        self.interceptors.as_deref().map_or(&[], Vec::as_slice)
+    }
+
+    /// The linked interceptors for a change, copied first if shared.
+    fn interceptors_mut(&mut self) -> &mut Vec<RpcInterceptorHandle> {
+        Arc::make_mut(self.interceptors.get_or_insert_with(Default::default))
+    }
+
     /// Number of linked interceptors.
     pub fn len(&self) -> usize {
-        self.interceptors.len()
+        self.interceptors().len()
     }
 
     /// Whether this chain has no interceptors.
     pub fn is_empty(&self) -> bool {
-        self.interceptors.is_empty()
+        self.interceptors().is_empty()
     }
 
     /// Whether every linked interceptor is currently a pass-through no-op.
     pub fn is_passthrough(&self) -> bool {
-        self.interceptors.iter().all(|interceptor| interceptor.is_passthrough())
+        self.interceptors().iter().all(|interceptor| interceptor.is_passthrough())
     }
 
     pub(crate) fn set_snapshot_read(&mut self, hook: crate::transaction::SnapshotReadHook) {
@@ -263,32 +275,32 @@ impl RpcInterceptorChain {
     /// Link an interceptor, replacing a prior interceptor with the same name.
     /// Room for `additional` more interceptors without reallocating.
     pub(crate) fn reserve(&mut self, additional: usize) {
-        self.interceptors.reserve(additional);
+        self.interceptors_mut().reserve(additional);
     }
 
     pub fn link(&mut self, interceptor: RpcInterceptorHandle) -> &mut Self {
         if let Some(chain) = interceptor.as_any().downcast_ref::<RpcInterceptorChain>() {
-            for interceptor in chain.interceptors.iter().cloned() {
+            for interceptor in chain.interceptors().iter().cloned() {
                 self.link(interceptor);
             }
             return self;
         }
-        if let Some(index) = self
-            .interceptors
+        let interceptors = self.interceptors_mut();
+        if let Some(index) = interceptors
             .iter()
             .position(|existing| existing.name() == interceptor.name())
         {
-            self.interceptors.remove(index);
+            interceptors.remove(index);
         }
-        self.interceptors.push(interceptor);
+        interceptors.push(interceptor);
         self
     }
 
     /// Whether every interceptor of `other` is already linked here (the same
     /// handle), so linking `other` would change nothing.
     pub(crate) fn contains_all(&self, other: &Self) -> bool {
-        other.interceptors.iter().all(|wanted| {
-            self.interceptors
+        other.interceptors().iter().all(|wanted| {
+            self.interceptors()
                 .iter()
                 .any(|existing| Arc::ptr_eq(existing, wanted))
         })
@@ -316,7 +328,7 @@ impl RpcInterceptorChain {
         request: &'a dyn Request,
         next: RpcNext<'a>,
     ) -> BoxFuture<'a, RpcDispatchResult> {
-        Self::dispatch_from(&self.interceptors, target, request, next)
+        Self::dispatch_from(self.interceptors(), target, request, next)
     }
 }
 

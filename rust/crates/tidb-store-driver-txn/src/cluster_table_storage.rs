@@ -118,7 +118,7 @@ pub enum StatementLockFailure {
 
 /// Where a statement's lock leaves its [`StatementLockFailure`] for the
 /// statement owner, which takes it back after the executor fails.
-pub type StatementLockFailureSlot = Arc<Mutex<Option<StatementLockFailure>>>;
+pub type StatementLockFailureSlot = Mutex<Option<StatementLockFailure>>;
 
 impl StatementLockFailure {
     /// The statement owner's next move for a lock outcome, `None` when the
@@ -612,7 +612,8 @@ pub struct SessionTransaction<S = tikv_client::PdRpcClient>
 where
     S: StoreClient,
 {
-    state: Arc<Mutex<SessionTransactionState<S>>>,
+    /// The state the transaction and its statement handles share.
+    shared: Arc<TxnShared<S>>,
     start_ts: u64,
     timeout: Duration,
     /// Wall clock of BEGIN, Go's
@@ -625,16 +626,22 @@ where
     /// session's `tidb_txn_mode` at `BEGIN`, Go's `DefTiDBTxnMode`
     /// (pessimistic) being the default.
     pessimistic: bool,
-    /// `@@tidb_pessimistic_txn_fair_locking` as it stood at `BEGIN`; reaches
-    /// the locking transaction when the lazy pessimistic state is promoted
-    /// (Go `OnPessimisticStmtStart` -> `KVTxn.StartFairLocking`).
-    fair_locking: Arc<std::sync::atomic::AtomicBool>,
     /// The session's schema lease checker, carried into the commit together
     /// with the physical tables the commit writes (Go
     /// `SetOptionsBeforeCommit`, `base.go:560-616`).
     schema_lease_checker: Option<Arc<dyn SchemaLeaseChecker>>,
     /// Go `kv.CommitTSUpperBoundCheck` (`SetOptionsBeforeCommit`).
     commit_ts_upper_bound_check: Option<crate::session_commit_protocol::CommitTsUpperBoundCheck>,
+}
+
+/// What a session transaction shares with its statement handles, in one
+/// allocation (Go keeps these on the one `KVTxn` / `TxnCtx` object).
+struct TxnShared<S: StoreClient> {
+    state: Mutex<SessionTransactionState<S>>,
+    /// `@@tidb_pessimistic_txn_fair_locking` as it stood at `BEGIN`; reaches
+    /// the locking transaction when the lazy pessimistic state is promoted
+    /// (Go `OnPessimisticStmtStart` -> `KVTxn.StartFairLocking`).
+    fair_locking: std::sync::atomic::AtomicBool,
     /// The outcome of a lock a statement handle took during execution,
     /// shared with every handle of this transaction and taken by the
     /// statement owner when the statement fails.
@@ -645,7 +652,19 @@ where
     /// The executor buffer bound to this transaction, whose duplicate hints
     /// name a key a statement lock finds already present (Go builds the 1062
     /// text from the key and schema: `ExtractKeyExistsErrFromHandle`).
-    bound_buffer: Arc<Mutex<Option<MutationBuffer>>>,
+    bound_buffer: Mutex<Option<MutationBuffer>>,
+}
+
+impl<S: StoreClient> TxnShared<S> {
+    fn new(state: SessionTransactionState<S>) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(state),
+            fair_locking: std::sync::atomic::AtomicBool::new(false),
+            statement_lock_failure: StatementLockFailureSlot::default(),
+            pessimistic_lock_cache: Arc::default(),
+            bound_buffer: Mutex::new(None),
+        })
+    }
 }
 
 /// Go's provider `getForUpdateTs` as a deferred statement snapshot asks it
@@ -725,7 +744,7 @@ fn lock_pessimistic<S: StoreClient>(
 impl<S: StoreClient> fmt::Debug for SessionTransaction<S> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let state = self
-            .state
+            .shared.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let open = !matches!(&*state, SessionTransactionState::Finished);
@@ -741,18 +760,18 @@ impl<S: StoreClient> SessionTransaction<S> {
     /// Go `TxnCtx`'s pessimistic lock cache of this transaction.
     #[must_use]
     pub fn pessimistic_lock_cache(&self) -> &Arc<tidb_kv::pessimistic_lock_cache::PessimisticLockCache> {
-        &self.pessimistic_lock_cache
+        &self.shared.pessimistic_lock_cache
     }
 
     /// Bind executor staging to the client's own transaction buffer.
     pub fn bind_mutation_buffer(&self, buffer: &MutationBuffer) {
         *self
-            .bound_buffer
+            .shared.bound_buffer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(buffer.clone());
         buffer.bind_native(self.start_ts, |local| {
             let mut state = self
-                .state
+                .shared.state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match &mut *state {
@@ -790,7 +809,7 @@ impl<S: StoreClient> SessionTransaction<S> {
     /// transaction carries `source`.
     pub fn set_request_source(&self, source: &tidb_kv::RequestSource) {
         let mut state = self
-            .state
+            .shared.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let SessionTransactionState::Optimistic(transaction)
@@ -802,7 +821,7 @@ impl<S: StoreClient> SessionTransaction<S> {
 
     pub fn set_resource_group_name(&self, name: &str) -> Result<(), StorageError> {
         let mut state = self
-            .state
+            .shared.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match &mut *state {
@@ -824,7 +843,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         level: tidb_proto::KvrpcAssertionLevel,
     ) -> Result<(), StorageError> {
         let mut state = self
-            .state
+            .shared.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match &mut *state {
@@ -854,16 +873,12 @@ impl<S: StoreClient> SessionTransaction<S> {
         Ok(Self {
             opened_at: std::time::Instant::now(),
             statement_count: std::cell::Cell::new(0),
-            state: Arc::new(Mutex::new(SessionTransactionState::Optimistic(transaction))),
+            shared: TxnShared::new(SessionTransactionState::Optimistic(transaction)),
             start_ts,
             timeout,
             pessimistic: false,
-            fair_locking: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             schema_lease_checker: None,
             commit_ts_upper_bound_check: None,
-            statement_lock_failure: Arc::default(),
-            pessimistic_lock_cache: Arc::default(),
-            bound_buffer: Arc::default(),
         })
     }
 
@@ -903,16 +918,12 @@ impl<S: StoreClient> SessionTransaction<S> {
         Self {
             opened_at: std::time::Instant::now(),
             statement_count: std::cell::Cell::new(0),
-            state: Arc::new(Mutex::new(SessionTransactionState::Optimistic(transaction))),
+            shared: TxnShared::new(SessionTransactionState::Optimistic(transaction)),
             start_ts,
             timeout,
             pessimistic: false,
-            fair_locking: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             schema_lease_checker: None,
             commit_ts_upper_bound_check: None,
-            statement_lock_failure: Arc::default(),
-            pessimistic_lock_cache: Arc::default(),
-            bound_buffer: Arc::default(),
         }
     }
 
@@ -930,16 +941,12 @@ impl<S: StoreClient> SessionTransaction<S> {
         Ok(Self {
             opened_at: std::time::Instant::now(),
             statement_count: std::cell::Cell::new(0),
-            state: Arc::new(Mutex::new(SessionTransactionState::Optimistic(transaction))),
+            shared: TxnShared::new(SessionTransactionState::Optimistic(transaction)),
             start_ts,
             timeout,
             pessimistic: false,
-            fair_locking: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             schema_lease_checker: None,
             commit_ts_upper_bound_check: None,
-            statement_lock_failure: Arc::default(),
-            pessimistic_lock_cache: Arc::default(),
-            bound_buffer: Arc::default(),
         })
     }
 
@@ -957,18 +964,14 @@ impl<S: StoreClient> SessionTransaction<S> {
         Ok(Self {
             opened_at: std::time::Instant::now(),
             statement_count: std::cell::Cell::new(0),
-            state: Arc::new(Mutex::new(SessionTransactionState::Pessimistic {
+            shared: TxnShared::new(SessionTransactionState::Pessimistic {
                 transaction,
-            })),
+            }),
             start_ts,
             timeout,
             pessimistic: true,
-            fair_locking: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             schema_lease_checker: None,
             commit_ts_upper_bound_check: None,
-            statement_lock_failure: Arc::default(),
-            pessimistic_lock_cache: Arc::default(),
-            bound_buffer: Arc::default(),
         })
     }
 
@@ -990,18 +993,14 @@ impl<S: StoreClient> SessionTransaction<S> {
         Ok(Self {
             opened_at: std::time::Instant::now(),
             statement_count: std::cell::Cell::new(0),
-            state: Arc::new(Mutex::new(SessionTransactionState::Pessimistic {
+            shared: TxnShared::new(SessionTransactionState::Pessimistic {
                 transaction,
-            })),
+            }),
             start_ts,
             timeout,
             pessimistic: true,
-            fair_locking: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             schema_lease_checker: None,
             commit_ts_upper_bound_check: None,
-            statement_lock_failure: Arc::default(),
-            pessimistic_lock_cache: Arc::default(),
-            bound_buffer: Arc::default(),
         })
     }
 
@@ -1018,7 +1017,7 @@ impl<S: StoreClient> SessionTransaction<S> {
     #[must_use]
     pub fn for_update_ts(&self) -> u64 {
         let state = self
-            .state
+            .shared.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match &*state {
@@ -1035,7 +1034,7 @@ impl<S: StoreClient> SessionTransaction<S> {
     /// The timestamp does not advance, or the transaction is not pessimistic.
     pub fn set_for_update_ts(&self, timestamp: u64) -> Result<(), StorageError> {
         let mut state = self
-            .state
+            .shared.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match &mut *state {
@@ -1055,7 +1054,7 @@ impl<S: StoreClient> SessionTransaction<S> {
     /// The client could not restart the fair-locking scope.
     pub fn retry_fair_locking(&self) -> Result<(), StorageError> {
         let mut state = self
-            .state
+            .shared.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match &mut *state {
@@ -1070,7 +1069,7 @@ impl<S: StoreClient> SessionTransaction<S> {
     /// pessimistic transaction locks, so only it can lock fairly; the flag
     /// reaches the transaction as each locking statement starts.
     pub fn set_fair_locking(&self, enabled: bool) {
-        self.fair_locking.store(enabled, std::sync::atomic::Ordering::Release);
+        self.shared.fair_locking.store(enabled, std::sync::atomic::Ordering::Release);
     }
 
     /// Whether the locking transaction locks fairly -- Go
@@ -1079,7 +1078,7 @@ impl<S: StoreClient> SessionTransaction<S> {
     #[must_use]
     pub fn is_in_fair_locking_mode(&self) -> bool {
         let state = self
-            .state
+            .shared.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match &*state {
@@ -1102,14 +1101,14 @@ impl<S: StoreClient> SessionTransaction<S> {
         duplicate_hints: TableInfoCache,
     ) -> Result<LockKeysOutcome, StorageError> {
         let mut state = self
-            .state
+            .shared.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let outcome = lock_pessimistic(
             &mut state,
-            self.fair_locking.load(std::sync::atomic::Ordering::Acquire),
+            self.shared.fair_locking.load(std::sync::atomic::Ordering::Acquire),
             self.timeout,
-            &self.pessimistic_lock_cache,
+            &self.shared.pessimistic_lock_cache,
             lock_ctx,
             &keys,
             &duplicate_hints,
@@ -1133,7 +1132,7 @@ impl<S: StoreClient> SessionTransaction<S> {
     /// by the transaction when a statement fails, as Go's StmtRollback does.
     pub fn finish_statement(&self, successful: bool) -> Result<(), StorageError> {
         let mut state = self
-            .state
+            .shared.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let SessionTransactionState::Pessimistic { transaction } = &mut *state {
@@ -1188,7 +1187,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         for_update_ts_source: Option<ForUpdateTsSource>,
     ) -> SessionSnapshot<S> {
         SessionSnapshot {
-            state: Arc::clone(&self.state),
+            shared: Arc::clone(&self.shared),
             cancellation: tidb_gocontext::Context::background(),
             start_ts: self.start_ts,
             timeout: self.timeout,
@@ -1197,17 +1196,13 @@ impl<S: StoreClient> SessionTransaction<S> {
             for_update_ts_source: Mutex::new(for_update_ts_source),
             settings: Default::default(),
             locking: std::sync::atomic::AtomicBool::new(locking),
-            fair_locking: Arc::clone(&self.fair_locking),
-            statement_lock_failure: Arc::clone(&self.statement_lock_failure),
-            pessimistic_lock_cache: Arc::clone(&self.pessimistic_lock_cache),
-            bound_buffer: Arc::clone(&self.bound_buffer),
         }
     }
 
     /// Takes the outcome of a lock this transaction's statement took during
     /// execution and the statement failed on (see [`StatementLockFailure`]).
     pub fn take_statement_lock_failure(&self) -> Option<StatementLockFailure> {
-        self.statement_lock_failure
+        self.shared.statement_lock_failure
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
@@ -1319,7 +1314,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         );
         if buffer.is_empty() && extra.is_empty() {
             let mut state = self
-                .state
+                .shared.state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             finish_session_transaction(&mut state).map_err(storage_sql_error)?;
@@ -1328,7 +1323,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         let mutations = extra;
         let state = {
             let mut state = self
-                .state
+                .shared.state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             std::mem::replace(&mut *state, SessionTransactionState::Finished)
@@ -1374,7 +1369,7 @@ impl<S: StoreClient> SessionTransaction<S> {
     /// Returns the failure of ending the transaction's own read side.
     pub fn rollback(self) -> Result<(), String> {
         let mut state = self
-            .state
+            .shared.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         finish_session_transaction(&mut state).map_err(|error| error.to_string())
@@ -1487,7 +1482,7 @@ fn finish_session_transaction<S: StoreClient>(
 impl<S: StoreClient> Drop for SessionTransaction<S> {
     fn drop(&mut self) {
         let mut state = self
-            .state
+            .shared.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _ = finish_session_transaction(&mut state);
@@ -1499,7 +1494,8 @@ impl<S: StoreClient> Drop for SessionTransaction<S> {
 /// It carries no ownership of the transaction: dropping it is the end of the
 /// statement, and the transaction stays open for the next one.
 struct SessionSnapshot<S: StoreClient> {
-    state: Arc<Mutex<SessionTransactionState<S>>>,
+    /// The transaction's shared state.
+    shared: Arc<TxnShared<S>>,
     /// Reused by all reads in this statement.  The transport does not cancel
     /// this carrier on an ordinary deadline, so sharing it avoids allocating
     /// one watch channel/condvar pair per point Get.
@@ -1523,15 +1519,6 @@ struct SessionSnapshot<S: StoreClient> {
     /// The statement's snapshot settings (Go `SetOption` on the snapshot,
     /// under `KVSnapshot.mu`).
     settings: Mutex<StatementReadSettings>,
-    /// `@@tidb_pessimistic_txn_fair_locking` as the transaction captured it.
-    fair_locking: Arc<std::sync::atomic::AtomicBool>,
-    /// See [`SessionTransaction::take_statement_lock_failure`].
-    statement_lock_failure: StatementLockFailureSlot,
-    /// Go `TxnCtx`'s pessimistic lock cache, shared with the statement
-    /// snapshots that read and fill it.
-    pessimistic_lock_cache: Arc<tidb_kv::pessimistic_lock_cache::PessimisticLockCache>,
-    /// See `SessionTransaction::bound_buffer`.
-    bound_buffer: Arc<Mutex<Option<MutationBuffer>>>,
 }
 
 /// Go `KVTxn.GetSnapshot().Iter` over a committed reader.
@@ -1589,7 +1576,7 @@ impl<S: StoreClient> SessionSnapshot<S> {
         let options = self.settings().read_options.clone();
         let locking = self.locking.load(std::sync::atomic::Ordering::Acquire);
         let mut state = self
-            .state
+            .shared.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.set_snapshot_read_options(&options);
@@ -1605,7 +1592,7 @@ impl<S: StoreClient> SessionSnapshot<S> {
                     cached
                         .iter()
                         .filter_map(|key| {
-                            self.pessimistic_lock_cache
+                            self.shared.pessimistic_lock_cache
                                 .get_key_in_pessimistic_lock_cache(key)
                                 .map(|value| (key.to_vec(), value))
                         })
@@ -1625,7 +1612,7 @@ impl<S: StoreClient> SessionSnapshot<S> {
     ) -> Result<tikv_client::transaction::SyncTransaction<S>, StorageError> {
         let options = self.settings().read_options.clone();
         let mut state = self
-            .state
+            .shared.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.set_snapshot_read_options(&options);
@@ -1655,10 +1642,10 @@ impl<S: StoreClient> SessionSnapshot<S> {
         if let Some(source) = pending.take() {
             let fetched = source().map_err(StorageError::Backend)?;
             let mut state = self
-                .state
+                .shared.state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            arm_fair_locking(&mut state, self.fair_locking.load(std::sync::atomic::Ordering::Acquire));
+            arm_fair_locking(&mut state, self.shared.fair_locking.load(std::sync::atomic::Ordering::Acquire));
             let SessionTransactionState::Pessimistic { transaction, .. } = &mut *state else {
                 return Err(StorageError::Backend(
                     "only a pessimistic transaction advances its locking snapshot".to_owned(),
@@ -1713,7 +1700,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
 
     fn set_statement_kv_context(&self, context: &tidb_kv::StatementKvContextCell) {
         let mut state = self
-            .state
+            .shared.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match &mut *state {
@@ -1727,7 +1714,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
 
     fn point_rpc_counts(&self) -> (u64, u64) {
         let mut state = self
-            .state
+            .shared.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match &mut *state {
@@ -1867,7 +1854,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
         }
         let keys: Vec<Vec<u8>> = keys.iter().map(|key| key.as_bytes().to_vec()).collect();
         let mut state = self
-            .state
+            .shared.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let SessionTransactionState::Optimistic(transaction) = &mut *state {
@@ -1891,7 +1878,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
             self.locking.store(true, std::sync::atomic::Ordering::Release);
         }
         let hints = self
-            .bound_buffer
+            .shared.bound_buffer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
@@ -1899,9 +1886,9 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
             .unwrap_or_default();
         let outcome = lock_pessimistic(
             &mut state,
-            self.fair_locking.load(std::sync::atomic::Ordering::Acquire),
+            self.shared.fair_locking.load(std::sync::atomic::Ordering::Acquire),
             self.timeout,
-            &self.pessimistic_lock_cache,
+            &self.shared.pessimistic_lock_cache,
             lock_ctx,
             &keys,
             &hints,
@@ -1910,7 +1897,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
         drop(state);
         match StatementLockFailure::from_outcome(outcome) {
             None => Ok(()),
-            Some(failure) => Err(failure.record(&self.statement_lock_failure)),
+            Some(failure) => Err(failure.record(&self.shared.statement_lock_failure)),
         }
     }
 }
@@ -2071,7 +2058,7 @@ mod tests {
     #[test]
     fn coprocessor_snapshot_timestamp_follows_the_statement_retry() {
         let mut snapshot = SessionSnapshot::<tikv_client::PdRpcClient> {
-            state: Arc::new(Mutex::new(SessionTransactionState::Finished)),
+            shared: TxnShared::new(SessionTransactionState::Finished),
             cancellation: tidb_gocontext::Context::background(),
             start_ts: 10,
             timeout: Duration::from_secs(1),
@@ -2080,10 +2067,6 @@ mod tests {
             for_update_ts_source: Mutex::new(None),
             settings: Default::default(),
             locking: std::sync::atomic::AtomicBool::new(false),
-            fair_locking: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            statement_lock_failure: Arc::default(),
-            pessimistic_lock_cache: Arc::default(),
-            bound_buffer: Arc::default(),
         };
         assert_eq!(ClusterSnapshot::start_ts(&snapshot), 10);
         snapshot.read_ts = Some(20);
@@ -2212,11 +2195,9 @@ mod tests {
     /// (`handlePessimisticDML` -> `UpdateForUpdateTS`).
     #[test]
     fn a_statement_snapshot_reports_the_timestamp_it_reads_at() {
-        let state = Arc::new(Mutex::new(
-            SessionTransactionState::<tikv_client::PdRpcClient>::Finished,
-        ));
+        let shared = TxnShared::new(SessionTransactionState::<tikv_client::PdRpcClient>::Finished);
         let at_transaction = SessionSnapshot {
-            state: Arc::clone(&state),
+            shared: Arc::clone(&shared),
             cancellation: tidb_gocontext::Context::background(),
             start_ts: 100,
             timeout: Duration::from_secs(1),
@@ -2225,10 +2206,6 @@ mod tests {
             for_update_ts_source: Mutex::new(None),
             settings: Default::default(),
             locking: std::sync::atomic::AtomicBool::new(false),
-            fair_locking: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            statement_lock_failure: Arc::default(),
-            pessimistic_lock_cache: Arc::default(),
-            bound_buffer: Arc::default(),
         };
         assert_eq!(
             at_transaction.start_ts(),
@@ -2237,7 +2214,7 @@ mod tests {
         );
 
         let retried = SessionSnapshot {
-            state,
+            shared,
             cancellation: tidb_gocontext::Context::background(),
             start_ts: 100,
             timeout: Duration::from_secs(1),
@@ -2246,10 +2223,6 @@ mod tests {
             for_update_ts_source: Mutex::new(None),
             settings: Default::default(),
             locking: std::sync::atomic::AtomicBool::new(false),
-            fair_locking: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            statement_lock_failure: Arc::default(),
-            pessimistic_lock_cache: Arc::default(),
-            bound_buffer: Arc::default(),
         };
         assert_eq!(
             retried.start_ts(),

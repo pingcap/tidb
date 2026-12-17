@@ -191,14 +191,11 @@ impl SessionTransactionOptions {
         // Go `NewTiKVTxn`'s `txn.SetKVFilter(TiDBKVFilter{})`, which
         // `session.doCommit` replaces with `temporaryTableKVFilter` for a
         // transaction that may hold temporary rows.
-        static DEFAULT_TIDB_KV_FILTER: std::sync::LazyLock<
-            std::sync::Arc<dyn tikv_client::KvFilter>,
-        > = std::sync::LazyLock::new(|| std::sync::Arc::new(TiDBKVFilter));
         match self.temporary_tables {
             Some(tables) => transaction.set_kv_filter(std::sync::Arc::new(
                 TemporaryTableKVFilter { tables },
             )),
-            None => transaction.set_kv_filter(std::sync::Arc::clone(&DEFAULT_TIDB_KV_FILTER)),
+            None => transaction.set_kv_filter(default_tidb_kv_filter()),
         }
         transaction.set_commit_protocol(self.commit_protocol);
         transaction.set_assertion_level(self.assertion_level);
@@ -509,4 +506,11 @@ mod tests {
             "OFF"
         );
     }
+}
+
+/// Go's stateless `TiDBKVFilter{}`, shared by every transaction.
+pub(crate) fn default_tidb_kv_filter() -> std::sync::Arc<dyn tikv_client::KvFilter> {
+    static DEFAULT_TIDB_KV_FILTER: std::sync::LazyLock<std::sync::Arc<dyn tikv_client::KvFilter>> =
+        std::sync::LazyLock::new(|| std::sync::Arc::new(TiDBKVFilter));
+    std::sync::Arc::clone(&DEFAULT_TIDB_KV_FILTER)
 }
