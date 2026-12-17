@@ -19,6 +19,10 @@
 use crate::*;
 
 impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
+    fn txn_redact_diagnostics(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        self.txn_ctx.as_ref().map(|txn| std::sync::Arc::clone(&txn.redact_diagnostics))
+    }
+
     fn preprocess_context(&self) -> &dyn tidb_planner::preprocess::PreprocessContext {
         self
     }

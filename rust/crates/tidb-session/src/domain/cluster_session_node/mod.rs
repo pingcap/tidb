@@ -1075,7 +1075,18 @@ impl<'s> ClusterServerSession<'s> {
     /// Ends the explicit transaction by publishing its buffer; see
     /// [`StatementLifecycle::commit_explicit`].
     fn commit_explicit(&mut self) -> Result<(), SqlQueryError> {
-        self.lifecycle().commit_explicit()
+        // Go: the statement that ends a transaction which read a masked
+        // column starts with `SetRedactTxnDiagnostics()`, and its execution
+        // error (the commit's) is `RedactExecError`'s. The flag is read
+        // before the commit ends the transaction.
+        let redact = self
+            .session
+            .txn_ctx
+            .as_ref()
+            .is_some_and(|txn| txn.redact_diagnostics.load(std::sync::atomic::Ordering::Acquire));
+        self.lifecycle()
+            .commit_explicit()
+            .map_err(|error| if redact { redact_query_error(error) } else { error })
     }
 
     /// [`StatementLifecycle::may_retry_autocommit_statement`], for the tests
@@ -1177,6 +1188,16 @@ impl<'s> ClusterServerSession<'s> {
         // transaction-scoped state over. A BEGIN does so at its own `NewTxn`,
         // after the checks that may refuse it
         // (`Session::control_transaction_stmt`).
+        // Go `ExecuteStmt`: a statement of a transaction that read a masked
+        // column starts with `SetRedactTxnDiagnostics()`, so its errors --
+        // BEGIN's implicit commit, COMMIT's -- are redacted. Read before the
+        // statement ends the transaction.
+        let txn_redacts = self
+            .session
+            .txn_ctx
+            .as_ref()
+            .is_some_and(|txn| txn.redact_diagnostics.load(std::sync::atomic::Ordering::Acquire));
+        let redact = move |error: SqlQueryError| if txn_redacts { redact_query_error(error) } else { error };
         if matches!(
             control,
             Some(TransactionControl::Commit | TransactionControl::Rollback { .. })
@@ -1196,7 +1217,7 @@ impl<'s> ClusterServerSession<'s> {
                 if self.node.txn.explicit().is_some() && !self.session.in_transaction() {
                     self.discard_explicit()?;
                 }
-                return Err(error);
+                return Err(redact(error));
             }
         };
         let Some(in_transaction) = state else {
@@ -1214,7 +1235,7 @@ impl<'s> ClusterServerSession<'s> {
                 // with the statement before it.
                 let previous = self.session.vars().prev_stmt_text.as_deref().unwrap_or_default().to_owned();
                 self.commit_explicit()
-                    .map_err(|error| error.annotate(&format!("previous statement: {previous}")))?;
+                    .map_err(|error| redact(error).annotate(&format!("previous statement: {previous}")))?;
             }
             Some(TransactionControl::Rollback) => {
                 // Go `executeRollback` rolled the transaction back in the
@@ -1466,9 +1487,19 @@ impl<'s> ClusterServerSession<'s> {
             // Go's DDL returns once this domain has loaded the new schema,
             // so the issuing session sees it at once, not at its next
             // statement.
-            StatementRoute::DdlExec => self
-                .observe_routed_write(sql, stmt, |node| node.run_ddl_exec(sql, stmt))
-                .inspect(|_| self.rebuild_catalog_if_stale()),
+            StatementRoute::DdlExec => {
+                // Go `ExecuteStmt`: a statement of a transaction that read a
+                // masked column (the DDL's implicit commit ends it) starts
+                // with `SetRedactTxnDiagnostics()`.
+                let txn_redacts = self
+                    .session
+                    .txn_ctx
+                    .as_ref()
+                    .is_some_and(|txn| txn.redact_diagnostics.load(std::sync::atomic::Ordering::Acquire));
+                self.observe_routed_write(sql, stmt, |node| node.run_ddl_exec(sql, stmt))
+                    .map_err(|error| if txn_redacts { redact_query_error(error) } else { error })
+                    .inspect(|_| self.rebuild_catalog_if_stale())
+            }
             StatementRoute::SessionDdl => {
                 self.observe_routed_write(sql, stmt, |node| node.run_session_ddl(sql, stmt))
             }
@@ -3877,5 +3908,20 @@ impl tidb_executor::trace::TraceExecSession for ClusterServerSession<'_> {
                 self.reborrow().execute_trace(trace_of(stmt)).map_err(child_error)?,
             )))),
         }
+    }
+}
+
+/// Go `StatementContext.RedactExecError` of a statement that redacts its
+/// diagnostics, over the error the session reports.
+fn redact_query_error(error: SqlQueryError) -> SqlQueryError {
+    use tidb_stmtctx::masking_diagnostics::{redact_masking_diagnostic, Redacted, MASKING_DIAGNOSTIC_HIDDEN};
+    let code = error
+        .identity
+        .and_then(|identity| u16::try_from(identity.code().value()).ok())
+        .or((error.code != 1105).then_some(error.code));
+    match redact_masking_diagnostic(code, &error.message, true) {
+        Redacted::Keep => error,
+        Redacted::Message(message) => SqlQueryError { message, ..error },
+        Redacted::Hidden => SqlQueryError::unknown(MASKING_DIAGNOSTIC_HIDDEN),
     }
 }

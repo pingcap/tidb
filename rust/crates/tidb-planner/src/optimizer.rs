@@ -212,6 +212,8 @@ pub struct OptimizeServices<'a> {
     pub used_stats_recorder: &'a dyn UsedStatsRecorder,
     /// Go `LogicalCTE.DeriveStats`'s `DoOptimize`.
     pub cte_optimizer: &'a dyn CteOptimizer,
+    /// Go `recordMaskingPolicyReads`, run on the logically optimized plan.
+    pub masking_reads: &'a dyn Fn(&LogicalPlan) -> Result<(), PlanError>,
 }
 
 /// Go `adjustOptimizationFlags` (`VolcanoOptimize`, run for the statement
@@ -357,6 +359,9 @@ pub fn optimize_logical<C: OptimizeContext>(
         ctx.set_logical_opt(begin_logical_opt.elapsed());
         logical_result.map_err(|(_, error)| error)?.plan
     };
+    // Go `VolcanoOptimize` / `CascadesOptimize`: `recordMaskingPolicyReads`
+    // right after the logical optimization.
+    (services.masking_reads)(&optimized)?;
     // SyncWaitStatsLoadPoint has initialized ordinary and statically pruned
     // sources from the loaded snapshot before join reorder.
     optimized = check_partial_index_paths(optimized, ctx, use_plan_cache);
@@ -1135,6 +1140,8 @@ struct StatementCteOptimizer<'a> {
     ctx: &'a StmtContext,
     plan_ids: &'a PlanIdAllocator,
     column_ids: &'a ColumnIdAllocator,
+    /// The session time zone the masking policy expressions build in.
+    session_zone: tidb_datatype::SessionTimeZone,
     /// Classes being optimized right now; a class reaching itself is a cycle.
     visiting: RefCell<HashSet<usize>>,
     parallel_apply_allowed: std::cell::Cell<bool>,
@@ -1279,6 +1286,13 @@ impl StatementCteOptimizer<'_> {
                 .set_logical_opt(begin_logical_opt.elapsed());
             logical_result.map_err(|(_, error)| error)?.plan
         };
+        crate::masking_policy_restrict::record_masking_policy_reads(
+            self.catalog,
+            ctx,
+            self.column_ids,
+            &self.session_zone,
+            &optimized,
+        )?;
         let mut optimized = crate::optimizer::check_partial_index_paths(
             optimized,
             ctx,
@@ -1314,7 +1328,7 @@ pub fn optimize_built_logical(
     use_plan_cache: bool,
     plan_ids: &PlanIdAllocator,
     column_ids: &ColumnIdAllocator,
-    _session_zone: &tidb_datatype::SessionTimeZone,
+    session_zone: &tidb_datatype::SessionTimeZone,
 ) -> Result<LogicalPlan, tidb_planner_core_base::PlanError> {
     struct PlannerStatisticsLoad<'a> {
         catalog: &'a SessionExtendedInfoSchema,
@@ -1436,6 +1450,7 @@ pub fn optimize_built_logical(
         ctx,
         plan_ids,
         column_ids,
+        session_zone: session_zone.clone(),
         visiting: RefCell::new(HashSet::new()),
         parallel_apply_allowed: std::cell::Cell::new(ctx.enable_parallel_apply()),
     };
@@ -1451,11 +1466,15 @@ pub fn optimize_built_logical(
         statistics_load.record_used_stats.set(true);
         initialized
     };
+    let masking_reads = |plan: &LogicalPlan| {
+        crate::masking_policy_restrict::record_masking_policy_reads(catalog, ctx, column_ids, session_zone, plan)
+    };
     let services = crate::optimizer::OptimizeServices {
         statistics_load: &statistics_load,
         initialize_statistics: &initialize_statistics,
         used_stats_recorder: &statistics_load,
         cte_optimizer: &cte_optimizer,
+        masking_reads: &masking_reads,
     };
     crate::optimizer::optimize_logical(
         plan,

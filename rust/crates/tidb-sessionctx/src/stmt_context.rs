@@ -1227,9 +1227,31 @@ pub struct StmtCtxShared {
     /// entry's normalized plan and digest cell, so a hit does not normalize
     /// the plan again.
     plan_digest: OnceLock<Arc<OnceLock<(String, String)>>>,
+    /// Go `StmtCtx.ReadsMaskedColumn`: the statement reads a column a
+    /// masking policy masks for the session.
+    reads_masked_column: AtomicBool,
+    /// Go `StmtCtx.RedactDiagnostics`: the data values of the statement's
+    /// warnings and execution errors are redacted.
+    redact_diagnostics: AtomicBool,
+    /// Go `TxnCtx.RedactDiagnostics` of the statement's transaction: a
+    /// statement that reads a masked column marks it, and every later
+    /// statement of the transaction redacts its diagnostics.
+    txn_redact_diagnostics: OnceLock<Arc<AtomicBool>>,
+    /// Go `StmtCtx.MaskingPolicyChecks`.
+    masking_policy_checks: Mutex<Vec<tidb_stmtctx::masking_diagnostics::MaskingPolicyCheck>>,
 }
 
 impl StmtCtxShared {
+    /// Go `SetRedactDiagnostics()` on the statement's shared part, for a
+    /// statement whose plan was looked up before its context was reset.
+    pub fn set_redact_diagnostics(&self) {
+        self.reads_masked_column.store(true, Ordering::Release);
+        self.redact_diagnostics.store(true, Ordering::Release);
+        if let Some(txn) = self.txn_redact_diagnostics.get() {
+            txn.store(true, Ordering::Release);
+        }
+    }
+
     /// Go `GetPlanFromPlanCache`'s `stmtCtx.SetPlanDigest(stmt.NormalizedPlan,
     /// stmt.PlanDigest)`: the statement runs this cached plan.
     pub fn set_plan_digest(&self, digest: Arc<OnceLock<(String, String)>>) {
@@ -1321,7 +1343,18 @@ impl StmtCtxShared {
             preserve_found_rows,
             statement_ru_root_eof,
             plan_digest,
+            reads_masked_column,
+            redact_diagnostics,
+            txn_redact_diagnostics,
+            masking_policy_checks,
         } = self;
+        masking_policy_checks
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        *reads_masked_column.get_mut() = false;
+        *redact_diagnostics.get_mut() = false;
+        txn_redact_diagnostics.take();
         *ignore_calc_found_rows.get_mut() = false;
         *found_rows
             .get_mut()
@@ -6731,6 +6764,101 @@ impl StmtContext {
         self.allow_write_row_id
     }
 
+    /// Go `StatementContext.ReadsMaskedColumn`.
+    #[must_use]
+    pub fn reads_masked_column(&self) -> bool {
+        self.0.shared.reads_masked_column.load(Ordering::Acquire)
+    }
+
+    /// Go `StatementContext.RedactDiagnostics`.
+    #[must_use]
+    pub fn redact_diagnostics(&self) -> bool {
+        self.0.shared.redact_diagnostics.load(Ordering::Acquire)
+    }
+
+    /// Go `SetRedactDiagnostics` (`masking_diagnostics.go`): the statement
+    /// reads a column that a masking policy masks for the current session. It
+    /// evaluates predicates and other internal expressions on the original
+    /// values, so from now on the data values in its warnings and execution
+    /// errors are redacted, and so are those in its plan.
+    pub fn set_redact_diagnostics(&self) {
+        self.0.shared.reads_masked_column.store(true, Ordering::Release);
+        self.set_redact_txn_diagnostics();
+        // Go `ExecuteStmt`: "Mark the transaction before the statement may
+        // end it" (`TxnCtx.RedactDiagnostics = true` once compiled; the flag
+        // is only set while the statement is planned).
+        if let Some(txn) = self.0.shared.txn_redact_diagnostics.get() {
+            txn.store(true, Ordering::Release);
+        }
+    }
+
+    /// Go `StmtCtx.MaskingPolicyChecks = append(...)` of a check not yet
+    /// recorded.
+    pub fn record_masking_policy_check(&self, check: tidb_stmtctx::masking_diagnostics::MaskingPolicyCheck) {
+        let mut checks = self
+            .0
+            .shared
+            .masking_policy_checks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !checks.contains(&check) {
+            checks.push(check);
+        }
+    }
+
+    /// Go `StmtCtx.MaskingPolicyChecks`, which a cached plan keeps.
+    #[must_use]
+    pub fn masking_policy_checks(&self) -> Vec<tidb_stmtctx::masking_diagnostics::MaskingPolicyCheck> {
+        self.0
+            .shared
+            .masking_policy_checks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The statement's transaction's `TxnCtx.RedactDiagnostics`; Go's
+    /// `ExecuteStmt` starts a statement of a transaction that read a masked
+    /// column with `SetRedactTxnDiagnostics()`.
+    pub fn attach_txn_redact_diagnostics(&self, txn: Arc<AtomicBool>) {
+        if txn.load(Ordering::Acquire) {
+            self.set_redact_txn_diagnostics();
+        }
+        if self.reads_masked_column() {
+            txn.store(true, Ordering::Release);
+        }
+        let _ = self.0.shared.txn_redact_diagnostics.set(txn);
+    }
+
+    /// Go `SetRedactTxnDiagnostics`: an earlier statement of the transaction
+    /// reads a masked column, so the data values in this statement's warnings
+    /// and execution errors are redacted (its plan holds none of them). Go
+    /// installs the warning handler's redactor here; the handler of this
+    /// context is [`Self::push_warning`], which reads the flag.
+    pub fn set_redact_txn_diagnostics(&self) {
+        self.0.shared.redact_diagnostics.store(true, Ordering::Release);
+    }
+
+    /// Go `RedactExecError`: the error to report for one the statement's
+    /// execution raised, given its terror `code` (`None` for another error)
+    /// and `message`. Unless the statement reads a masked column, it is kept.
+    #[must_use]
+    pub fn redact_exec_error(&self, code: Option<u16>, message: &str) -> tidb_stmtctx::masking_diagnostics::Redacted {
+        if !self.redact_diagnostics() {
+            return tidb_stmtctx::masking_diagnostics::Redacted::Keep;
+        }
+        tidb_stmtctx::masking_diagnostics::redact_masking_diagnostic(code, message, true)
+    }
+
+    /// Go `StatementContext.EvalWarnAppender()`'s `AppendWarning` /
+    /// `AppendNote`: a warning raised by evaluating or converting values,
+    /// redacted like an execution error when the statement reads a masked
+    /// column.
+    pub fn append_eval_warning(&self, warning: SqlWarn) {
+        let warning = if self.redact_diagnostics() { redact_masking_warning(warning, true) } else { warning };
+        self.push_warning(warning);
+    }
+
     /// Go `StatementContext.SetIndexForce` (`stmtctx.go:1034`): the statement
     /// carries a hint-forced access path somewhere.
     pub fn set_index_force(&self) {
@@ -8497,6 +8625,12 @@ impl StmtContext {
     #[must_use]
     pub fn take_warnings(&self) -> Vec<SqlWarn> {
         let mut warnings = self.take_local_warnings();
+        // Go appends the store's warnings, and those of the expressions it
+        // evaluates, through `ErrCtx` -- `EvalWarnAppender`, which redacts
+        // them as evaluated diagnostics once the statement reads a masked
+        // column.
+        let redact = self.redact_diagnostics();
+        let evaluated = |warning: SqlWarn| if redact { redact_masking_warning(warning, true) } else { warning };
         // The coprocessor-equivalent batch next: these are the warnings a
         // pushed filter raised inside a source, reported TiKV-style (one entry
         // per DISTINCT message; see the field's doc).
@@ -8509,7 +8643,7 @@ impl StmtContext {
             if warnings.len() >= MAX_WARNING_COUNT {
                 break;
             }
-            warnings.push(warning);
+            warnings.push(evaluated(warning));
         }
         for warning in self.cop_warnings.take() {
             if warnings.len() >= MAX_WARNING_COUNT {
@@ -8518,7 +8652,7 @@ impl StmtContext {
             // A TiKV warning without a code is one the region could not name;
             // 1105 (`ErrUnknown`) is what TiDB reports for exactly that.
             let code = u16::try_from(warning.code.unwrap_or(1105)).unwrap_or(1105);
-            warnings.push(match warning.class {
+            warnings.push(evaluated(match warning.class {
                 // Go `selectResult`: `dbterror.ClassTiKV.Synthesize(code, msg)`.
                 tidb_context::WarningClass::TiKv => SqlWarn::new(
                     warning.level,
@@ -8533,7 +8667,7 @@ impl StmtContext {
                 tidb_context::WarningClass::Statement => {
                     SqlWarn::with_code(warning.level, code, warning.message)
                 }
-            });
+            }));
         }
         warnings
     }
@@ -8588,6 +8722,9 @@ impl StmtContext {
     /// The one push onto the buffer, so its retention limit lives in one
     /// place regardless of which level came through.
     fn push_warning(&self, warning: SqlWarn) {
+        // Go `StaticWarnHandler`'s redactor, which `SetRedactTxnDiagnostics`
+        // installs: `redactMaskingWarning`.
+        let warning = if self.redact_diagnostics() { redact_masking_warning(warning, false) } else { warning };
         if self.cop_eval_depth.load(Ordering::Relaxed) > 0 {
             let mut batch = self
                 .cop_batch_warnings
@@ -8870,6 +9007,24 @@ impl tidb_metabuild::EvalContext for StmtContext {
     }
 }
 
+/// Go `redactMaskingDiagnostic` of a warning's error.
+fn redact_masking_warning(warning: SqlWarn, evaluated: bool) -> SqlWarn {
+    use tidb_stmtctx::masking_diagnostics::{redact_masking_diagnostic, Redacted, MASKING_DIAGNOSTIC_HIDDEN};
+    let (code, message) = match &warning.err {
+        tidb_context::WarnErr::Terror(error) => (u16::try_from(error.code().value()).ok(), error.message()),
+        tidb_context::WarnErr::Message(message) => (None, message.as_str()),
+    };
+    let err = match redact_masking_diagnostic(code, message, evaluated) {
+        Redacted::Keep => return warning,
+        Redacted::Hidden => tidb_context::WarnErr::Message(MASKING_DIAGNOSTIC_HIDDEN.to_owned()),
+        Redacted::Message(message) => match &warning.err {
+            tidb_context::WarnErr::Terror(error) => tidb_context::WarnErr::Terror(error.generate(message)),
+            tidb_context::WarnErr::Message(_) => tidb_context::WarnErr::Message(message),
+        },
+    };
+    SqlWarn { level: warning.level, err }
+}
+
 /// The `(code, message)` pair `SHOW WARNINGS` reports for one warning.
 /// The warning Go's `StmtCtx` keeps for `error`.
 pub fn sql_warn_of(level: WarningLevel, error: &tidb_terror::MysqlError) -> SqlWarn {
@@ -8932,11 +9087,19 @@ impl Columns for StmtContext {
         self.txn_is_explicit
     }
 
+    /// Go `SessionVars.PlanRedactLog()`, which every reader of this setting
+    /// (the plan's rendering) uses: the plan of a statement that reads a
+    /// masked column holds original values -- the result of a subquery
+    /// evaluated while planning, the ranges built from it -- so it renders
+    /// as with `tidb_redact_log = ON`, whatever the session has set.
     fn tidb_redact_log(&self) -> String {
-        self.enable_redact_log.to_string()
+        self.tidb_redact_log_ref().into_owned()
     }
 
     fn tidb_redact_log_ref(&self) -> std::borrow::Cow<'_, str> {
+        if self.reads_masked_column() {
+            return std::borrow::Cow::Borrowed("ON");
+        }
         std::borrow::Cow::Borrowed(&self.enable_redact_log)
     }
 
@@ -9185,12 +9348,18 @@ impl Columns for StmtContext {
             ))
     }
 
+    // Go `sessionexpr.EvalContext.AppendWarning` / `AppendNote`: the
+    // statement context's `EvalWarnAppender()`.
     fn append_warning(&self, code: u16, message: &str) {
+        self.append_eval_warning(SqlWarn::with_code(WarningLevel::Warning, code, message));
+    }
+
+    fn append_advice_warning(&self, code: u16, message: &str) {
         self.append_leveled(WarningLevel::Warning, code, message);
     }
 
     fn append_error_warning(&self, error: &tidb_mysql::errors::SqlError) {
-        self.push_warning(SqlWarn::from_error(
+        self.append_eval_warning(SqlWarn::from_error(
             WarningLevel::Warning,
             error.code,
             error.message.clone(),
@@ -9199,15 +9368,15 @@ impl Columns for StmtContext {
     }
 
     fn append_note(&self, code: u16, message: &str) {
-        self.append_leveled(WarningLevel::Note, code, message);
+        self.append_eval_warning(SqlWarn::with_code(WarningLevel::Note, code, message));
     }
 
     fn append_sql_warn(&self, warning: SqlWarn) {
-        self.push_warning(warning);
+        self.append_eval_warning(warning);
     }
 
     fn append_error_note(&self, error: &tidb_mysql::errors::SqlError) {
-        self.push_warning(SqlWarn::from_error(
+        self.append_eval_warning(SqlWarn::from_error(
             WarningLevel::Note,
             error.code,
             error.message.clone(),

@@ -774,6 +774,14 @@ pub trait Columns {
         let _ = (code, message);
     }
 
+    /// Records the planner's own advice, which Go appends with
+    /// `StmtCtx.AppendWarning` rather than through the evaluation context's
+    /// `EvalWarnAppender` (the difference matters to the redaction of a
+    /// statement that reads a masked column).
+    fn append_advice_warning(&self, code: u16, message: &str) {
+        self.append_warning(code, message);
+    }
+
     /// Go `StatementContext.AppendWarning` / `AppendNote` / `AppendError` of a whole
     /// warning; a context that keeps only codes records its level, code and
     /// message.

@@ -1036,7 +1036,18 @@ pub fn optimize_query_stmt(
                 &fast_plan_privilege,
             )?,
         };
-        if let Some(plan) = fast {
+        // Go `Optimize`: `core.RecordFastPlanMaskingPolicyReads`; a plan it
+        // refuses takes the normal planning.
+        if let Some(plan) = fast.filter(|plan| {
+            crate::masking_policy_restrict::record_fast_plan_masking_policy_reads(
+                catalog,
+                ctx,
+                parts.column_ids,
+                &ctx.session_zone(),
+                plan,
+                &[],
+            )
+        }) {
             return Ok(plan);
         }
     }

@@ -52,7 +52,9 @@ M5. RESTRICT ON (INSERT ... SELECT, UPDATE/DELETE sources, assignments, ON
 
 - [ ] M2: `deferCollation` (a collation invalid for the column's charset but valid for the policy's value, with `SubstituteSources.Defer` and Build's `PendingError`), the IFNULL-to-CAST shortcut guard, and the session-wide masking expression cache.
 - [ ] M3: `maskingOuterPlans` (the outer plan as a correlated source, and LATERAL's left side), `scalarSubqueryClause` for aggregate/window arguments, `rewritingWindowKey`, and DO.
-- [ ] M5: ON DUPLICATE KEY UPDATE and derived/view/CTE sources of UPDATE/DELETE, the InInsertStmt ordering in buildFinalProjectionWithMasking, checkMaskingPolicyStateWrite (user variables, SETVAL), StmtCtx.MaskingPolicyChecks and the plan-cache access checks, read recording and diagnostics, EXPLAIN redaction, SHOW.
+- [x] M5 (part, 2026-12-17): read recording (`recordMaskingPolicyReads`, fast plans, ON DUPLICATE row reads), `masking_diagnostics.go` (statement and transaction redaction of warnings and execution, compile and commit errors), `StmtCtx.MaskingPolicyChecks` and the plan-cache access checks, `PlanRedactLog`, the empty brief plan, `RedactPlanValues`/`PlanExplainRows` and EXPLAIN FOR CONNECTION. Go tests: `masking_policy_diagnostics_test.go` (all but LASTVAL), `TestMaskingPolicyExplainRedactsValues`, `TestMaskingPolicyExplainForConnection` (without its race part).
+- [ ] M5: ON DUPLICATE KEY UPDATE RESTRICT (`checkMaskingPolicyRestrictOnDuplicate`) and derived/view/CTE sources of UPDATE/DELETE, the InInsertStmt ordering in buildFinalProjectionWithMasking, checkMaskingPolicyStateWrite (user variables, SETVAL), the RESTRICT checks' `MaskingPolicyChecks` entries, SHOW.
+- [ ] Parser: Go's `TableNameExpr` (the keyword `LASTVAL(name)` / `SETVAL` / `NEXTVAL` forms) is not in the AST, so `` `lastval`(c) `` takes `c` as the sequence name instead of evaluating it (`masking_policy_diagnostics_lastval_evaluated_name`, ignored).
 
 ## Decisions
 
@@ -62,6 +64,14 @@ M5. RESTRICT ON (INSERT ... SELECT, UPDATE/DELETE sources, assignments, ON
 - Go marks the build context with `SkipNotNullFolding`; the Rust builds share
   no one context, so the mark is a scoped thread-local (like the fold's
   suspension).
+- Rust keeps a diagnostic's code and rendered text, not its template and
+  arguments: `tidb_stmtctx::masking_diagnostics` recovers the arguments by
+  matching the text against the error code's catalog template, which gives
+  Go's result whenever the error was raised with that template.
+- Go evaluates a deferred constant where the plan runs (`getLazyDatum`); the
+  executor's expression copy keeps the deferred expression of one no rebuild
+  evaluated (a masking policy's `CURRENT_USER()`), instead of dropping it with
+  the planning-time NULL.
 - Rust logical plans are an owned enum tree, not shared pointers. Go's tracer
   mutates child plans in place by identity (appending raw inputs to child
   schemas); the port walks the owned tree with `&mut` and keys its caches by

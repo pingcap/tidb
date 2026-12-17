@@ -8242,7 +8242,9 @@ pub(crate) fn eval_subquery_first_row(
         Ok((req.get_row(0).get_datum_row(&types), true))
     })();
     let close_result = root.close().map_err(DriverError::from);
-    let row = result?;
+    // Go `EvalSubqueryFirstRow`: an Open or Next error is
+    // `StmtCtx.RedactExecError(err)`.
+    let row = result.map_err(|error| crate::adapter::redact_exec_error(ctx, error))?;
     close_result?;
     Ok(row)
 }

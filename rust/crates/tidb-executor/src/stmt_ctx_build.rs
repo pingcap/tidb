@@ -1669,6 +1669,9 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         }
         ctx = ctx.with_result_write_chunk_slot(self.result_write_chunk_slot());
         ctx = ctx.with_dml_max_execution_time(self.session_vars().dml_max_execution_time(), self.dml_timeout_exempt());
+        if let Some(txn) = self.txn_redact_diagnostics() {
+            ctx.attach_txn_redact_diagnostics(txn);
+        }
         ctx
     }
 
@@ -2582,6 +2585,11 @@ pub type StatementChunkPool = (
 /// builders read: Go's `sctx` and the `SessionVars` fields this tier still
 /// keeps on the session.
 pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
+    /// Go `TxnCtx.RedactDiagnostics` of the open transaction, `None` outside
+    /// one.
+    fn txn_redact_diagnostics(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        None
+    }
     /// The session-lifetime handles every statement context shares
     /// ([`tidb_sessionctx::StmtSessionHandles`]), rebuilt by
     /// [`build_statement_session_handles`] only when one of them changed.

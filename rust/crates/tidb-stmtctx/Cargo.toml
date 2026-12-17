@@ -7,11 +7,8 @@ license.workspace = true
 repository.workspace = true
 description = "TiDB statement context: Go pkg/sessionctx/stmtctx (Rust rewrite)."
 
-[lib]
-# No unit tests: no test harness to compile, link and run (dev-speed-execplan).
-test = false
-
 [dependencies]
+tidb-errno = { path = "../tidb-errno" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 chrono.workspace = true
 tidb-ast = { path = "../tidb-ast" }

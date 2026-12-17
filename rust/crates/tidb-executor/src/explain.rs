@@ -311,7 +311,9 @@ fn process_plan_info_over(
         // is rendered when first read, from a context without runtime
         // statistics: what Go encodes before any executor ran. A physical
         // plan always has a root, so the encoding is never empty.
-        brief_binary_plan: if with_brief {
+        // Go `GetBriefBinaryPlan`: none for a statement that reads a masked
+        // column, whose plan holds original values.
+        brief_binary_plan: if with_brief && !statement_context.reads_masked_column() {
             let ctx = statement_context
                 .clone()
                 .without_process_plan_info()
@@ -367,6 +369,33 @@ fn process_plan_info_over(
         in_execute: statement_context.in_execute(),
         ..crate::ProcessPlanInfo::default()
     };
+    // Go `SetProcessInfo`: `RedactPlanValues`, and `PlanExplainRows =
+    // GetExplainRowsForPlan(p)` -- the row format rendered by this session,
+    // whose plan rendering redacts the values (`PlanRedactLog`).
+    if with_brief && statement_context.reads_masked_column() {
+        info.redact_plan_values = true;
+        let ctx = statement_context
+            .clone()
+            .without_process_plan_info()
+            .with_executor_runtime_stats_source(None);
+        info.plan_explain_rows = explain_connection_plan(physical, catalog, &ctx, ExplainFormat::Row)
+            .ok()
+            .map(|(_, rows)| {
+                std::sync::Arc::new(
+                    rows.iter()
+                        .map(|row| {
+                            row.iter()
+                                .map(|value| match value {
+                                    Datum::Bytes(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+                                    Datum::Null => String::new(),
+                                    other => format!("{other:?}"),
+                                })
+                                .collect()
+                        })
+                        .collect(),
+                )
+            });
+    }
     collect_executor_process_fields(
         physical,
         catalog,

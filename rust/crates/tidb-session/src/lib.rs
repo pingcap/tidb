@@ -2406,10 +2406,14 @@ impl Session {
                 previous.previous_explain = previous.explain_marker;
                 previous.previous_brief_binary_plan = std::mem::take(&mut previous.brief_binary_plan);
                 previous.previous_in_execute = previous.in_execute;
+                previous.previous_redact_plan_values = previous.redact_plan_values;
+                previous.previous_plan_explain_rows = previous.plan_explain_rows.take();
             }
             cell.previous_plan = previous.previous_plan.take();
             cell.previous_brief_binary_plan = std::mem::take(&mut previous.previous_brief_binary_plan);
             cell.previous_in_execute = previous.previous_in_execute;
+            cell.previous_redact_plan_values = previous.previous_redact_plan_values;
+            cell.previous_plan_explain_rows = previous.previous_plan_explain_rows.take();
             cell.previous_runtime_stats_coll = previous.previous_runtime_stats_coll.take();
             cell.previous_explain = previous.previous_explain;
             drop(cell);

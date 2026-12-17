@@ -645,3 +645,153 @@ fn masking_policy_restrict_on_none_toggle() {
     run(&mut user, "insert into dst_toggle select c from src_toggle");
     assert_eq!(text(&mut user, "select c from dst_toggle"), ["XXXXXX"]);
 }
+
+/// The rows of `sql` as one text block, a row per line.
+fn plan_text(session: &mut Session, sql: &str) -> String {
+    displayed(rows(session, sql))
+        .into_iter()
+        .map(|row| row.join(" ") + "\n")
+        .collect()
+}
+
+/// Go `TestMaskingPolicyExplainRedactsValues`.
+#[test]
+fn masking_policy_explain_redacts_values() {
+    let (stack, users) = cop_backed_stack();
+    let mut root = stack.factory.open_session(session_context(2131)).unwrap();
+    rows(&mut root, "CREATE DATABASE IF NOT EXISTS test");
+    rows(&mut root, "USE test");
+    run(&mut root, "create table t_ex(id int primary key, c varchar(20), b varchar(20), key(c))");
+    run(&mut root, "insert into t_ex values (1, 'secret', 'plainvalue')");
+    run(
+        &mut root,
+        "create masking policy p on t_ex(c) as case when current_user()='root@%' then c else mask_full(c) end enable",
+    );
+    run(&mut root, "create user if not exists 'u_ex'@'%' identified by 'pw'");
+    run(&mut root, "grant select on test.* to 'u_ex'@'%'");
+    let mut tk = login(&stack, &users, "u_ex", 2132);
+    for session in [&mut tk, &mut root] {
+        // Go sets `tidb_redact_log` to its default, OFF.
+        run(session, "set session tidb_opt_enable_non_eval_scalar_subquery = OFF");
+    }
+    for format in ["explain ", "explain format='brief' ", "explain analyze ", "explain format='verbose' "] {
+        for sql in [
+            "select count(*) from t_ex where c = (select min(c) from t_ex)",
+            "select count(*) from t_ex where c >= (select max(c) from t_ex)",
+            "select count(*) from t_ex where b = (select max(c) from t_ex)",
+        ] {
+            let statement = format!("{format}{sql}");
+            assert!(!plan_text(&mut tk, &statement).contains("secret"), "{statement}");
+            // An identity that reads the original value keeps its plans.
+            assert!(plan_text(&mut root, &statement).contains("secret"), "{statement}");
+        }
+        // A statement that reads no masked column keeps its values.
+        let statement = format!("{format}select count(*) from t_ex where b = (select max(b) from t_ex)");
+        assert!(plan_text(&mut tk, &statement).contains("plainvalue"), "{statement}");
+    }
+
+    // The plan recorded for the statement itself does not keep them either.
+    // Each identity runs a statement of its own, as a summary is shared.
+    let summary = |marker: &str| {
+        format!(
+            "select plan from information_schema.statements_summary where digest_text like '%{marker}%' \
+             and digest_text not like '%statements_summary%'"
+        )
+    };
+    assert_eq!(text(&mut tk, "select count(*) as masked_reader from t_ex where c = (select min(c) from t_ex)"), ["1"]);
+    assert_eq!(text(&mut root, "select count(*) as exempt_reader from t_ex where c = (select min(c) from t_ex)"), ["1"]);
+    let masked_plan = plan_text(&mut tk, &summary("masked_reader"));
+    assert!(masked_plan.contains("IndexRangeScan"), "{masked_plan}");
+    assert!(!masked_plan.contains("secret"), "{masked_plan}");
+    assert!(plan_text(&mut root, &summary("exempt_reader")).contains("secret"));
+}
+
+/// Go `TestMaskingPolicyExplainForConnection`, without its concurrent part
+/// (the session's plan read while it keeps running).
+#[test]
+fn masking_policy_explain_for_connection() {
+    let (stack, users) = cop_backed_stack();
+    let mut root = stack.factory.open_session(session_context(2131)).unwrap();
+    rows(&mut root, "CREATE DATABASE IF NOT EXISTS test");
+    rows(&mut root, "USE test");
+    run(&mut root, "create table t_ef(id int primary key, c varchar(20), b varchar(20), key(c), key(b))");
+    run(&mut root, "insert into t_ef values (1, 'secret', 'plainvalue')");
+    run(
+        &mut root,
+        "create masking policy p on t_ef(c) as case when current_user()='root@%' then c else mask_full(c) end enable",
+    );
+    run(&mut root, "create user if not exists 'u_ef'@'%' identified by 'pw'");
+    run(&mut root, "grant select on test.* to 'u_ef'@'%'");
+    let mut target = login(&stack, &users, "u_ef", 2132);
+    let mut viewer = login(&stack, &users, "u_ef", 2133);
+    for session in [&mut target, &mut viewer, &mut root] {
+        // Go sets `tidb_redact_log` to its default, OFF.
+        run(session, "set session tidb_opt_enable_non_eval_scalar_subquery = OFF");
+    }
+    // One execution each: explaining a connection's plan is a statement of
+    // that connection's own when it explains itself.
+    let explain_for = |who: &mut Session, id: u64, format: &str| -> Result<String, String> {
+        use crate::domain::resultset_source::ResultSetSource;
+        let sql = format!("explain {format} for connection {id}");
+        let mut result = who.node_conn().execute(&sql).map_err(|error| format!("{}|{}", error.code, error.message))?;
+        let source = result.source();
+        let mut out = String::new();
+        loop {
+            let batch = source.next_batch(64).map_err(|error| format!("{}|{}", error.code, error.message))?;
+            if batch.is_empty() {
+                break;
+            }
+            for row in displayed(batch) {
+                out.push_str(&row.join(" "));
+                out.push('\n');
+            }
+        }
+        source.finish().map_err(|error| format!("{}|{}", error.code, error.message))?;
+        source.close().map_err(|error| format!("{}|{}", error.code, error.message))?;
+        Ok(out)
+    };
+    let masked = "select count(*) from t_ef where c = (select min(c) from t_ef)";
+    let plain = "select count(*) from t_ef where b = (select max(b) from t_ef)";
+
+    assert_eq!(text(&mut target, masked), ["1"]);
+    for after in ["", "set @x = 1", "begin", "rollback"] {
+        if !after.is_empty() {
+            // The session may keep the last plan, or show the one of this
+            // statement.
+            run(&mut target, after);
+        }
+        let out = explain_for(&mut viewer, 2132, "").unwrap_or_else(|error| panic!("{after}: {error}"));
+        assert!(!out.contains("secret"), "{after}: {out}");
+        if after.is_empty() {
+            assert!(out.contains("IndexRangeScan"), "{out}");
+        }
+        for format in ["format='brief'", "format='verbose'", "format='dot'", "format='tidb_json'"] {
+            let result = explain_for(&mut viewer, 2132, format);
+            if after.is_empty() || result.is_err() {
+                let error = result.clone().expect_err(&format!("{format}{after}"));
+                if !after.is_empty()
+                    && (format == "format='dot'" || format == "format='tidb_json'")
+                    && !error.contains("statement that reads a masked column")
+                {
+                    // Master rejects these formats for unmasked connections too.
+                    assert!(error.contains("for connection is not supported now"), "{format}{after}: {error}");
+                } else {
+                    assert!(error.contains("statement that reads a masked column"), "{format}{after}: {error}");
+                }
+            }
+            assert!(!result.unwrap_or_default().contains("secret"), "{format}{after}");
+        }
+    }
+    // The next statement of the session reads no masked column.
+    assert_eq!(text(&mut target, plain), ["1"]);
+    for format in ["", "format='brief'"] {
+        let out = explain_for(&mut viewer, 2132, format).unwrap();
+        assert!(out.contains("plainvalue"), "{format}: {out}");
+    }
+    // An identity that reads the original value keeps its plan.
+    for format in ["", "format='brief'"] {
+        assert_eq!(text(&mut root, masked), ["1"]);
+        let out = explain_for(&mut root, 2131, format).unwrap();
+        assert!(out.contains("secret"), "{format}: {out}");
+    }
+}

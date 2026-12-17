@@ -554,6 +554,18 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
                 }
                 (fast, _) => fast,
             };
+            // Go `Optimize`: `core.RecordFastPlanMaskingPolicyReads`; a plan
+            // it refuses takes the normal planning.
+            let fast = fast.filter(|point| {
+                crate::masking_policy_restrict::record_fast_plan_masking_policy_reads(
+                    catalog,
+                    ctx,
+                    &column_ids,
+                    &ctx.session_zone(),
+                    point,
+                    fast_update_parts.as_ref().map_or(&[][..], |(_, expressions)| &expressions[..]),
+                )
+            });
             if let Some(mut fast) = fast {
                 // Go's `Optimize` returns the fast plan without `optimize`'s
                 // `CheckPrivilege`: `checkFastPlanPrivilege` was its check.

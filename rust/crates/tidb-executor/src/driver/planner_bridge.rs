@@ -105,13 +105,33 @@ pub(crate) fn admin_check_table_plan(
 /// Detaches parameter/deferred markers from an executor-owned expression
 /// after its current value has been materialized. The cache-owned physical
 /// tree keeps its markers and is rebuilt before this executor copy is made.
+/// Whether `expression` reads a prepared statement parameter.
+fn reads_parameter(expression: &Expression) -> bool {
+    match expression {
+        Expression::Constant(constant) => {
+            constant.param_marker.is_some() || constant.deferred_expr.as_deref().is_some_and(reads_parameter)
+        }
+        Expression::ScalarFunction(function) => function.get_args().iter().any(reads_parameter),
+        _ => false,
+    }
+}
+
 pub(super) fn materialize_physical_expression(expression: &mut Expression) {
     match expression {
         Expression::Column(_) | Expression::CorrelatedColumn(_) | Expression::ScalarSubQuery(_) => {
         }
         Expression::Constant(constant) => {
             constant.param_marker = None;
-            constant.deferred_expr = None;
+            // A deferred constant no rebuild has evaluated (a fresh plan's,
+            // such as a masking policy's `CURRENT_USER()`, which Go builds as
+            // `Constant{Value: nil, DeferredExpr: fn}`) keeps its expression:
+            // Go's `getLazyDatum` evaluates it where the plan runs. One that
+            // reads a parameter was evaluated by the cached plan's rebuild.
+            let unevaluated = constant.value.is_null()
+                && constant.deferred_expr.as_deref().is_some_and(|deferred| !reads_parameter(deferred));
+            if !unevaluated {
+                constant.deferred_expr = None;
+            }
         }
         Expression::ScalarFunction(function) => {
             for argument in &mut function.args {

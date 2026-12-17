@@ -415,6 +415,11 @@ fn adjust_key_form(
     for (left_expression, right_expression) in extracted {
         let keep_as_other =
             is_mutable_effects_expr(&left_expression) || is_mutable_effects_expr(&right_expression);
+        if let (Some(left), Some(right)) =
+            (extract_cast_source_column(&left_expression), extract_cast_source_column(&right_expression))
+        {
+            append_implicit_join_key_conversion_warning(ctx, left, right);
+        }
         let mut left_key = if left_projection {
             append_expr(ctx, &mut join.base.children_mut()[0], left_expression)?
         } else {
@@ -433,6 +438,14 @@ fn adjust_key_form(
         };
 
         let mut equality = build_join_equality(ctx, left_key.clone(), right_key.clone())?;
+        // Go `updateEQCond`: an equality the comparison had to cast is not
+        // `col = col`.
+        if tidb_expr::expr_util::extract::is_col_op_col(&equality).is_none()
+            && (is_cast_wrapped_join_key(&equality.args[0], &left_key)
+                || is_cast_wrapped_join_key(&equality.args[1], &right_key))
+        {
+            append_implicit_join_key_conversion_warning(ctx, &left_key, &right_key);
+        }
         if !matches!(equality.args.first(), Some(Expression::Column(_))) {
             if !left_projection {
                 get_proj(ctx, &mut join.base.children_mut()[0])?;
@@ -475,6 +488,52 @@ fn adjust_key_form(
         }
     }
     Ok(())
+}
+
+/// Go `isCastWrappedJoinKey`: `expr` is `cast(original)`.
+fn is_cast_wrapped_join_key(expr: &Expression, original: &tidb_expr::column::Column) -> bool {
+    // Go `Column.EqualColumn`: the same unique ID.
+    extract_cast_source_column(expr).is_some_and(|column| column.unique_id == original.unique_id)
+}
+
+/// Go `extractCastSourceColumn`: the column `cast(column)` converts.
+fn extract_cast_source_column(expr: &Expression) -> Option<&tidb_expr::column::Column> {
+    let Expression::ScalarFunction(function) = expr else {
+        return None;
+    };
+    if function.func_name.lowercase() != "cast" {
+        return None;
+    }
+    match function.get_args().first() {
+        Some(Expression::Column(column)) => Some(column),
+        _ => None,
+    }
+}
+
+/// Go `LogicalJoin.appendImplicitJoinKeyConversionWarning`: the planner's
+/// advice that a converted join key may make indexes unusable.
+fn append_implicit_join_key_conversion_warning(
+    ctx: &RuleContext<'_>,
+    left: &tidb_expr::column::Column,
+    right: &tidb_expr::column::Column,
+) {
+    // Go `Column.StringWithCtx(evalCtx, errors.RedactLogDisable)`.
+    let text = |column: &tidb_expr::column::Column| {
+        if column.orig_name.is_empty() {
+            format!("Column#{}", column.unique_id)
+        } else {
+            column.orig_name.to_string()
+        }
+    };
+    // Go `StmtCtx.AppendWarning`: the planner's advice.
+    ctx.eval_context.append_advice_warning(
+        1105, // Go `errors.NewNoStackErrorf`: ErrUnknown.
+        &format!(
+            "Implicit type or collation conversion on join keys ({} = {}) may make indexes unusable",
+            text(left),
+            text(right)
+        ),
+    );
 }
 
 fn update_join_equal_conditions_in_plan(

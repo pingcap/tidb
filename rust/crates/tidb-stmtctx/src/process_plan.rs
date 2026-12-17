@@ -258,6 +258,17 @@ pub struct ProcessPlanInfo {
     pub brief_plan_source: Option<BriefPlanSource>,
     /// [`Self::brief_binary_plan`] of the previous statement.
     pub previous_brief_binary_plan: BriefPlan,
+    /// Go `ProcessInfo.RedactPlanValues`: the plan reads a masked column, so
+    /// it holds original values; `EXPLAIN FOR CONNECTION` shows
+    /// [`Self::plan_explain_rows`] instead of rendering it.
+    pub redact_plan_values: bool,
+    /// Go `ProcessInfo.PlanExplainRows`: the row-format rows the owning
+    /// session rendered without those values.
+    pub plan_explain_rows: Option<std::sync::Arc<Vec<Vec<String>>>>,
+    /// [`Self::redact_plan_values`] of the previous statement.
+    pub previous_redact_plan_values: bool,
+    /// [`Self::plan_explain_rows`] of the previous statement.
+    pub previous_plan_explain_rows: Option<std::sync::Arc<Vec<Vec<String>>>>,
     /// Go's `ProcessInfo.Plan` is an `Execute` plan: the statement is a text
     /// `EXECUTE`.
     pub in_execute: bool,

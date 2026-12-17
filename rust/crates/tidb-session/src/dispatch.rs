@@ -1120,6 +1120,9 @@ impl Session {
                 // Go `GetPlanFromPlanCache`: `stmtCtx.SetPlanDigest` with the
                 // cache entry's digest, once the statement's context is reset.
                 self.stmt_ctx_shared.set_plan_digest(plan_digest);
+                if execution.reads_masked_column() {
+                    self.stmt_ctx_shared.set_redact_diagnostics();
+                }
                 for warning in execution.take_planning_warnings() {
                     self.append_sql_warning(warning);
                 }
@@ -2008,7 +2011,9 @@ impl Session {
                         .unwrap_or_else(|| ctx.given_insert_id());
                 }
                 self.statement_message = ctx.message();
-                return Err(error);
+                // Go `ExecuteStmt`: "Compiling evaluates the subqueries and
+                // constants of the statement" -- `RedactExecError(err)`.
+                return Err(tidb_executor::adapter::redact_exec_error(&ctx, error));
             }
         };
         let stmt_hints = self.stmt_hints.clone();
@@ -2091,7 +2096,9 @@ impl Session {
         if CompileDepth::depth() <= 1 {
             self.exec_stmt = Some(Box::new(ExecStmt::Dml(compiled)));
         }
-        output
+        // Go `ExecStmt.Exec`: `handleNoDelay`'s error is
+        // `StmtCtx.RedactExecError(err)`.
+        output.map_err(|error| tidb_executor::adapter::redact_exec_error(&ctx, error))
     }
 
     /// Go `Compiler.Compile` for a locking SELECT (Go
@@ -2233,6 +2240,19 @@ impl Session {
     /// ([`Self::with_catalog_retrieving`]); the execution's rerun reuses the
     /// compiled plan, as Go's `ExecStmt` keeps its `Plan`.
     fn compile_and_open_query(
+        &mut self,
+        query: &tidb_ast::QueryStmt,
+        select_plan: &mut Option<RetainedSelectPlan<'_>>,
+        current_db: &str,
+        ctx: &tidb_sessionctx::StmtContext,
+    ) -> Result<tidb_executor::driver::RecordSet, DriverError> {
+        // Go `ExecuteStmt`: the compile's and the run's errors are
+        // `StmtCtx.RedactExecError(err)`.
+        self.compile_and_open_query_inner(query, select_plan, current_db, ctx)
+            .map_err(|error| tidb_executor::adapter::redact_exec_error(ctx, error))
+    }
+
+    fn compile_and_open_query_inner(
         &mut self,
         query: &tidb_ast::QueryStmt,
         select_plan: &mut Option<RetainedSelectPlan<'_>>,
@@ -2768,7 +2788,9 @@ impl Session {
                             .unwrap_or_else(|| ctx.given_insert_id());
                         // Go `InsertExec.setMessage`'s `Records: ...` text.
                         self.statement_message = ctx.message();
-                        let (affected, _) = result?;
+                        // Go `ExecStmt.Exec`: `RedactExecError`.
+                        let (affected, _) =
+                            result.map_err(|error| tidb_executor::adapter::redact_exec_error(&ctx, error))?;
                         Ok(StmtOutput::Affected(affected))
                     }
                     DmlStmt::Update(update) => {
@@ -2830,7 +2852,8 @@ impl Session {
                         };
                         self.drain_eval_warnings(&ctx);
                         self.statement_message = ctx.message();
-                        output
+                        // Go `ExecStmt.Exec`: `RedactExecError`.
+                        output.map_err(|error| tidb_executor::adapter::redact_exec_error(&ctx, error))
                     }
                     DmlStmt::Delete(delete) => {
                         let physical_plan = cached_dml_plan(dml_plan, "Delete")?
@@ -2880,7 +2903,8 @@ impl Session {
                         // a DELETE's foreign-key cascade `UPDATE` sets
                         // (`UpdateExec.setMessage` from its `Close`).
                         self.statement_message = ctx.message();
-                        output
+                        // Go `ExecStmt.Exec`: `RedactExecError`.
+                        output.map_err(|error| tidb_executor::adapter::redact_exec_error(&ctx, error))
                     }
                     DmlStmt::ImportInto(import) => {
                         // Go `PlanBuilder.buildImportInto` checks assignments

@@ -92,6 +92,10 @@ pub(crate) struct TxnCtx {
     /// `READ ONLY AS OF`, `tidb_read_staleness`, `tidb_txn_read_ts`), not a
     /// `tidb_snapshot` read.
     pub(crate) is_staleness: bool,
+    /// Go `TxnCtx.RedactDiagnostics`: a statement of the transaction read a
+    /// masked column, so the data values in the diagnostics of every later
+    /// one are redacted until the transaction ends.
+    pub(crate) redact_diagnostics: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl TxnCtx {
@@ -518,6 +522,7 @@ impl Session {
             savepoints: tidb_variable::savepoints::SavepointStack::default(),
             begin_stmt,
             is_staleness: false,
+            redact_diagnostics: Default::default(),
         });
     }
 
@@ -901,6 +906,7 @@ impl Session {
             savepoints: tidb_variable::savepoints::SavepointStack::default(),
             begin_stmt: Some(false),
             is_staleness,
+            redact_diagnostics: Default::default(),
         });
         self.current_tso().publish(ts);
         if let Some(observer) = self.transaction_observer() {

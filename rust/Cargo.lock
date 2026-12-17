@@ -16149,6 +16149,7 @@ dependencies = [
  "chrono",
  "tidb-ast",
  "tidb-dev-unify",
+ "tidb-errno",
  "tidb-failpoint",
  "tidb-goruntime",
  "tidb-jemalloc",
