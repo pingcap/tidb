@@ -679,6 +679,35 @@ func TestGeometryColumnModify(t *testing.T) {
 	tk.MustQuery("show create table t").CheckContain("`g3` point NOT NULL SRID 4326,")
 }
 
+// A queued MODIFY is checked again on the column it finds when it runs.
+func TestGeometryColumnModifyQueued(t *testing.T) {
+	for _, c := range []struct{ col, modify, replacement, want string }{
+		{"a int", "alter table tq modify column a bigint", "a point", "`a` point DEFAULT NULL"},
+		{"a int", "alter table tq change column a b bigint", "a geometry", "`a` geometry DEFAULT NULL"},
+		{"a point srid 4326", "alter table tq modify column a point srid 4326 comment 'c'", "a point", "`a` point DEFAULT NULL"},
+	} {
+		t.Run(c.modify+" on "+c.replacement, func(t *testing.T) {
+			store := testkit.CreateMockStore(t)
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table tq (id int, " + c.col + ")")
+			other := testkit.NewTestKit(t, store)
+			other.MustExec("use test")
+			prepared, release := make(chan struct{}), make(chan struct{})
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeSubmitModifyColumnJob", func() { close(prepared); <-release })
+			done := make(chan error, 1)
+			go func() { done <- other.ExecToErr(c.modify) }()
+			<-prepared
+			tk.MustExec("alter table tq drop column a")
+			tk.MustExec("alter table tq add column " + c.replacement)
+			close(release)
+			err := <-done
+			require.True(t, dbterror.ErrUnsupportedModifyColumn.Equal(err), "%v", err)
+			tk.MustQuery("show create table tq").CheckContain(c.want)
+		})
+	}
+}
+
 func TestGeometryGeneratedColumnCastAsJSON(t *testing.T) {
 	// No DDL checker: its schema tracker fails on any expression index.
 	store := testkit.CreateMockStore(t)
