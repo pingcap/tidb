@@ -47,12 +47,12 @@ type tableStatsVersionChecker struct {
 }
 
 // AnalyzeVersionMatches implements types.AnalyzeVersionChecker.
-func (c tableStatsVersionChecker) AnalyzeVersionMatches(physicalIDs types.PhysicalIDsOfTable, requestedVersion int) bool {
+func (c tableStatsVersionChecker) AnalyzeVersionMatches(physicalIDs types.PhysicalIDsOfTable, requestedVersion int) (bool, error) {
 	for _, physicalID := range physicalIDs {
 		tblStats, _ := c.getter.GetNonPseudoPhysicalTableStats(physicalID)
 		if !statistics.AnalyzeVersionMatchesForTableStats(tblStats, requestedVersion) {
-			return false
+			return false, nil
 		}
 	}
-	return true
+	return true, nil
 }
