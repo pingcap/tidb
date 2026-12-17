@@ -66,6 +66,60 @@ impl CatalogTableKey {
     }
 }
 
+/// A `(database, table)` key a catalog map is probed with without owning
+/// either string: [`CatalogTableKey`] borrows as one, so
+/// `map.get(&("db", "t") as &dyn CatalogTableKeyRef)` finds its entry. Both
+/// parts must already be lower case, as the map's keys are.
+pub trait CatalogTableKeyRef {
+    /// The lower-case database name.
+    fn database_key(&self) -> &str;
+    /// The lower-case table name.
+    fn table_key(&self) -> &str;
+}
+
+impl CatalogTableKeyRef for CatalogTableKey {
+    fn database_key(&self) -> &str {
+        &self.database
+    }
+
+    fn table_key(&self) -> &str {
+        &self.table
+    }
+}
+
+impl CatalogTableKeyRef for (&str, &str) {
+    fn database_key(&self) -> &str {
+        self.0
+    }
+
+    fn table_key(&self) -> &str {
+        self.1
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn CatalogTableKeyRef + 'a> for CatalogTableKey {
+    fn borrow(&self) -> &(dyn CatalogTableKeyRef + 'a) {
+        self
+    }
+}
+
+// Hashes as the derived `Hash` of `CatalogTableKey` does (each `String`
+// hashes as its `str`), so a borrowed probe finds the owned key.
+impl std::hash::Hash for dyn CatalogTableKeyRef + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.database_key().hash(state);
+        self.table_key().hash(state);
+    }
+}
+
+impl PartialEq for dyn CatalogTableKeyRef + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.database_key() == other.database_key() && self.table_key() == other.table_key()
+    }
+}
+
+impl Eq for dyn CatalogTableKeyRef + '_ {}
+
 pub mod infoschema_errors;
 pub mod masking_policy;
 pub mod sieve;

@@ -742,7 +742,7 @@ pub fn apply_table_index_hints(
                 }
                 return Err(tidb_planner_core_base::PlanError::from(
                     tidb_plannererrors::ERR_KEY_DOES_NOT_EXIST
-                        .gen_with_stack_by_args(&[name.into(), (&table.table_name()).into()]),
+                        .gen_with_stack_by_args(&[name.into(), table.table_name().as_str().into()]),
                 ));
             };
             let path = &mut public_paths[position];

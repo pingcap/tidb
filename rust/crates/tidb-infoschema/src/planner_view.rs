@@ -252,6 +252,13 @@ impl PlannerSchemaImage {
         self.tables.get(key).or_else(|| self.memory.get(key))
     }
 
+    /// [`Self::table`] probed with borrowed lower-case names.
+    #[must_use]
+    pub fn table_by(&self, database: &str, table: &str) -> Option<&crate::table_source::SourceTable> {
+        let key = &(database, table) as &dyn crate::CatalogTableKeyRef;
+        self.tables.get(key).or_else(|| self.memory.get(key))
+    }
+
     /// How many tables the image holds eagerly, memory tables included.
     #[must_use]
     pub fn table_count(&self) -> usize {
@@ -408,14 +415,11 @@ impl PlannerSchemaView {
         let db_l = Self::lower_cow(db);
         let tbl_l = Self::lower_cow(table);
         if !image.is_empty() {
-            let key = CatalogTableKey {
-                database: db_l.as_ref().to_owned(),
-                table: tbl_l.as_ref().to_owned(),
-            };
-            if let Some(t) = image.table(&key) {
+            let key = &(db_l.as_ref(), tbl_l.as_ref()) as &dyn crate::CatalogTableKeyRef;
+            if let Some(t) = image.table_by(&db_l, &tbl_l) {
                 return Ok(Some(t));
             }
-            if image.views.contains_key(&key) || image.sequences.contains_key(&key) {
+            if image.views.contains_key(key) || image.sequences.contains_key(key) {
                 return Ok(None);
             }
         }
@@ -439,14 +443,11 @@ impl PlannerSchemaView {
         let db_l = Self::lower_cow(db);
         let tbl_l = Self::lower_cow(table);
         if !image.is_empty() {
-            let key = CatalogTableKey {
-                database: db_l.as_ref().to_owned(),
-                table: tbl_l.as_ref().to_owned(),
-            };
-            if let Some(v) = image.views.get(&key) {
+            let key = &(db_l.as_ref(), tbl_l.as_ref()) as &dyn crate::CatalogTableKeyRef;
+            if let Some(v) = image.views.get(key) {
                 return Ok(Some(v));
             }
-            if image.table(&key).is_some() || image.sequences.contains_key(&key) {
+            if image.table_by(&db_l, &tbl_l).is_some() || image.sequences.contains_key(key) {
                 return Ok(None);
             }
         }

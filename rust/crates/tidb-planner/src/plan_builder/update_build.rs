@@ -158,7 +158,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                             tidb_plannererrors::ERR_BAD_GENERATED_COLUMN
                                 .gen_with_stack_by_args(&[
                                     (table.columns[offset].read().name.original().to_owned()).into(),
-                                    (table.table_name()).into(),
+                                    table.table_name().as_str().into(),
                                 ]),
                         ));
                     }
@@ -314,7 +314,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     tables.push(UpdateTablePos {
                         table_id: table.table_id(),
                         database: table.db_name.clone(),
-                        table: table.table_name(),
+                        table: table.table_name().to_string(),
                         visible: frozen_names[run[0]].names.table.original.to_string(),
                         stored_width: table.columns.len(),
                         columns,

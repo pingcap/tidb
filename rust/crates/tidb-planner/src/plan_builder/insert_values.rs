@@ -468,7 +468,7 @@ pub fn resolve_insert_target(
     };
     Ok(InsertTarget {
         database: table.db_name.clone(),
-        table: table.table_name(),
+        table: table.table_name().to_string(),
         columns,
         generated,
         offsets,

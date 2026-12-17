@@ -54,8 +54,8 @@ fn statements_stay_within_their_allocation_budgets() {
     let cases: [(&str, u64); 5] = [
         ("select c1 from t where id = 3", 385),
         ("select * from t where id = 3", 438),
-        ("select c1 from t where c2 = 3", 1237),
-        ("select count(*) from t where c2 between 1 and 4", 1903),
+        ("select c1 from t where c2 = 3", 1220),
+        ("select count(*) from t where c2 between 1 and 4", 1886),
         ("select * from w where id = 1", 901),
     ];
     let mut report = String::new();

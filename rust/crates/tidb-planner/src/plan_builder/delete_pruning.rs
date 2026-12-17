@@ -306,7 +306,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             drafts.push(PendingTable {
                 table_id: table.table_id(),
                 database: table.db_name.clone(),
-                table: table.table_name(),
+                table: table.table_name().to_string(),
                 stored_width: table.columns.len(),
                 columns,
                 handle,

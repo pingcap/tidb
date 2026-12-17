@@ -3885,7 +3885,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         tidb_table::table_errors::ERR_UNKNOWN_PARTITION
                             .gen_with_stack_by_args(&[
                                 tidb_mysql::to_lowercase(&(partition)).into(),
-                                (&table.table_name()).into(),
+                                table.table_name().as_str().into(),
                             ]),
                     ));
                 }
@@ -3914,7 +3914,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             self.opt_flag |= flags::GC_SUBSTITUTE;
         }
         let as_name = table_ref.alias.clone();
-        let visible_table = as_name.as_deref().map(str::to_owned).unwrap_or_else(|| table.table_name());
+        let visible_table = as_name.as_deref().map(str::to_owned).unwrap_or_else(|| table.table_name().to_string());
         let mut force_no_index_lookup_push_down = false;
         for hint in &mut self.no_index_lookup_push_down_hints {
             let hint_db = hint
@@ -4421,6 +4421,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let Some(plan_hints) = &self.plan_hints else {
             return;
         };
+        // No READ_FROM_STORAGE hint: nothing below can match.
+        {
+            let hints = plan_hints.read().unwrap();
+            if hints.tikv_tables.is_empty() && hints.tiflash_tables.is_empty() {
+                return;
+            }
+        }
         let visible_table = data_source
             .table_as_name
             .clone()
