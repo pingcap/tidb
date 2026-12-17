@@ -808,11 +808,7 @@ impl<'sql> Parser<'sql> {
                 // `SETVAL` themselves need no dedicated AST shape at all —
                 // they already parse as an ordinary `Expr::Func` via the
                 // ambient function-call path, with the sequence-name
-                // argument an ordinary (possibly schema-qualified)
-                // `Expr::Column` — confirmed via `godump restore` that
-                // this ALREADY restores identically to real TiDB's own
-                // dedicated `TableNameExpr`-based argument, since both
-                // unconditionally back-quote every path segment. `NEXT`/
+                // argument Go's `TableNameExpr` (`Expr::TableName`). `NEXT`/
                 // `VALUE` are both non-reserved (ordinary `GENERAL_KEYWORDS`
                 // entries), so this guard must check the SAME 3-token
                 // sequence real TiDB's own parser does before consuming
@@ -825,7 +821,7 @@ impl<'sql> Parser<'sql> {
                     let path = self.parse_name_path()?;
                     Ok(Expr::Func {
                         name: "NEXTVAL".into(),
-                        args: vec![Expr::Column(tidb_ast::name_path(path))],
+                        args: vec![Expr::TableName(tidb_ast::name_path(path))],
                         origin_position: offset,
                     })
                 }

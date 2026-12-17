@@ -366,7 +366,7 @@ fn func_call_default(
                         .gen_with_stack_by_args(&[column.into()]),
                 ));
             }
-            let [Expr::Column(path)] = args else {
+            let [Expr::TableName(path)] = args else {
                 return Err(MysqlError::from_terror(
                     &tidb_expr::expression_errors::ERR_INCORRECT_PARAMETER_COUNT
                         .gen_with_stack_by_args(&["nextval".into()]),
@@ -388,7 +388,7 @@ fn func_call_default(
             };
             let qualified = Expr::Func {
                 name: name.clone(),
-                args: vec![Expr::Column(path)],
+                args: vec![Expr::TableName(path)],
                 origin_position: *origin_position,
             };
             computed_default(

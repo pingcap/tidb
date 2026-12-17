@@ -55,7 +55,7 @@ M5. RESTRICT ON (INSERT ... SELECT, UPDATE/DELETE sources, assignments, ON
 - [ ] M2: the session-wide masking expression cache (`SessionVars.MaskingPolicyExprCache`); the port builds the policy expression per use, with the same results.
 - [x] A subquery in a window function's argument is planned: `check_window_func_args` rewrites the arguments with the plan as Go `buildArgs4WindowFunc` does (the Apply it builds is dropped); `masking_policy_scalar_subquery_in_function_args` runs Go's five window statements.
 - [x] Every Go test of `masking_policy_projection_test.go` is ported (`comm` of the Go `func Test` names against the Rust `Go \`Test...\`` doc comments lists none). The MDL replacement tests brought Go `SessionExtendedInfoSchema.MdlTables` (`TableByID` reads it first) and `SetMaskingPolicySchema` (policies of a replaced table come from the schema it was taken from).
-- [ ] Parser: Go's `TableNameExpr` (the keyword `LASTVAL(name)` / `SETVAL` / `NEXTVAL` forms) is not in the AST, so `` `lastval`(c) `` takes `c` as the sequence name instead of evaluating it (`masking_policy_diagnostics_lastval_evaluated_name`, ignored).
+- [x] Parser: Go master's `TableNameExpr` is `Expr::TableName`, the argument of the keyword `NEXTVAL`/`LASTVAL`/`SETVAL` and `NEXT VALUE FOR`; a quoted `` `lastval`(c) `` evaluates `c` (Go master; the hand-written Go parser takes `c` as the name, a divergence from master). `masking_policy_diagnostics_lastval_evaluated_name` runs.
 
 ## Decisions
 

@@ -601,7 +601,6 @@ fn a_masking_policy_reads_the_current_user_of_the_reading_session() {
 /// the sequence name, where the keyword `LASTVAL(name)` names the sequence
 /// (Go's grammar gives it a `TableNameExpr`).
 #[test]
-#[ignore = "the AST has no TableNameExpr: the parser cannot tell `lastval`(c) from LASTVAL(c), so the rewriter takes the column as the sequence name"]
 fn masking_policy_diagnostics_lastval_evaluated_name() {
     let (stack, users, mut root, _user) = prepare();
     run(&mut root, "create table ts(c varchar(20))");

@@ -2068,17 +2068,14 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
                 }
             }
             let child_resolver = FoldModeResolver::for_function(resolver, &lowered);
-            // `NEXTVAL(s)` / `LASTVAL(s)` / `SETVAL(s, n)` name a SEQUENCE, but
-            // the grammar has no place for a table name inside an expression,
-            // so the parser produces a COLUMN reference. Go's expression
-            // rewriter special-cases exactly these three
-            // (`pkg/planner/core/expression_rewriter.go` -> `ast.NextVal` and
-            // friends) and reinterprets the reference as a name path; without
-            // that, `select nextval(seq)` fails resolving a column called
-            // `seq`. The path travels as a string constant so the evaluated
+            // The keyword `NEXTVAL(s)` / `LASTVAL(s)` / `SETVAL(s, n)` name a
+            // SEQUENCE (Go `TableNameExpr`, which the rewriter turns into the
+            // name as a string, `case *ast.TableNameExpr`). Any other
+            // argument, as in a quoted `` `lastval`(c) ``, is evaluated to the
+            // name. The path travels as a string constant so the evaluated
             // node needs no resolver of its own.
             if matches!(lowered.as_str(), "nextval" | "lastval" | "setval") {
-                if let Some(Expr::Column(path)) = args.first() {
+                if let Some(Expr::TableName(path)) = args.first() {
                     let mut rewritten = vec![Expression::Constant(tidb_expr::constant::Constant::new(
                         Datum::Bytes(
                             path.join(&tidb_expr::func::SEQUENCE_PATH_SEPARATOR.to_string())

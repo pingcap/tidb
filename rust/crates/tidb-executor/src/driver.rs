@@ -217,7 +217,7 @@ fn validate_query_sequence_names(
             {
                 return self.error.is_some();
             }
-            let Some(tidb_ast::Expr::Column(path)) = args.first() else {
+            let Some(tidb_ast::Expr::TableName(path)) = args.first() else {
                 return self.error.is_some();
             };
             if let Err(error) = self.ctx.validate_sequence_path(path) {

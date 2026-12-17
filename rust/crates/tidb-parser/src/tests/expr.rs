@@ -1872,15 +1872,9 @@ fn current_role() {
     assert_eq!(r("select current_role()"), "SELECT CURRENT_ROLE()");
 }
 
-/// `NEXTVAL`/`LASTVAL`/`SETVAL(seq, value)` already parse and restore
-/// correctly through the ordinary function-call path — no dedicated AST
-/// shape needed at all, unlike real TiDB's own `TableNameExpr`-based
-/// sequence-name argument (`pkg/parser/expr_func_parser.go`'s
-/// `parseSequenceTableArg`): a plain (possibly schema-qualified)
-/// `Expr::Column` restores identically, since both this crate's own
-/// `restore_path` and real TiDB's own `TableNameExpr.Restore`
-/// unconditionally back-quote every path segment (confirmed via `godump
-/// restore`). `NEXT VALUE FOR seq_name` is SQL-standard sugar for
+/// `NEXTVAL`/`LASTVAL`/`SETVAL(seq, value)` take the sequence name as Go's
+/// `TableNameExpr` (`Expr::TableName`), whose restore back-quotes every path
+/// segment (confirmed via `godump restore`). `NEXT VALUE FOR seq_name` is SQL-standard sugar for
 /// `NEXTVAL(seq_name)` — real TiDB desugars it at PARSE time too
 /// (confirmed via `godump restore`: it restores byte-identical to
 /// writing `NEXTVAL(seq_name)` directly) — implemented the same way
@@ -1910,6 +1904,30 @@ fn sequence_functions() {
     );
     assert_eq!(r("select next from t"), "SELECT `next` FROM `t`");
     assert_eq!(r("select value from t"), "SELECT `value` FROM `t`");
+}
+
+/// Go master's grammar: the KEYWORD `NEXTVAL`/`LASTVAL`/`SETVAL` take a
+/// `TableName` (`TableNameExpr`), while a quoted `` `lastval` `` is an
+/// identifier and an ordinary call whose argument is an expression. A SETVAL
+/// whose first argument is no table name restores quoted ("Generic calls
+/// must stay quoted when restoring view definitions"); Go restores the
+/// others with the keyword. Oracle: Go master 77d801c00b view definitions.
+#[test]
+fn sequence_keyword_calls_take_a_table_name() {
+    let mut parser = Parser::new("lastval(c)");
+    let Expr::Func { args, .. } = parser.parse_named_func().unwrap() else {
+        panic!("expected function call");
+    };
+    assert!(matches!(args.as_slice(), [Expr::TableName(_)]), "{args:?}");
+    let mut parser = Parser::new("`lastval`(c)");
+    let Expr::Func { args, .. } = parser.parse_named_func().unwrap() else {
+        panic!("expected function call");
+    };
+    assert!(matches!(args.as_slice(), [Expr::Column(_)]), "{args:?}");
+    assert_eq!(r("select `lastval`(c), setval(s, 5) from t"), "SELECT LASTVAL(`c`),SETVAL(`s`, 5) FROM `t`");
+    assert_eq!(r("select `setval`('test.s', n) from t"), "SELECT `setval`(_UTF8MB4'test.s', `n`) FROM `t`");
+    // The keyword form takes no expression.
+    assert!(parse("select lastval(1)").is_err());
 }
 
 #[test]
