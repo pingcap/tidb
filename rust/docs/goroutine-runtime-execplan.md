@@ -66,6 +66,36 @@ blocks its OS thread) is in the Decision Log and gated by
 
 ## Findings
 
+- 2026-12-17: follow-up to #125 (`4b686a87`). Each worker keeps one
+  finished scheduler entry. Only `Arc::get_mut` permits reuse, so a retained
+  waker or queued wake keeps its original target. `go` borrows the worker
+  while enqueueing, and only thieves need to check a helper's age.
+  With two workers the single spin slot can still belong to the worker
+  just woken. On the first chunk only, try up to eight pause instructions
+  to acquire a released slot. The limit and deadline stay the same.
+  This can cost extra idle CPU under contention. Zero spin skips the retry.
+
+  Medians in ns/op from 11 alternating pairs on x86-64 Linux. Build each
+  revision with `cargo test --locked --release -p tidb-goruntime --no-run`
+  and run each test binary with `GOMAXPROCS=2 ROUNDS=2000000 taskset -c 0,2
+  "$binary" bench_vs_go --ignored --nocapture --test-threads=1`.
+
+  | Operation | #125 | Follow-up |
+  | --- | ---: | ---: |
+  | go + join | 200.7 | 170.9 |
+  | go + WaitGroup | 222.0 | 193.5 |
+  | spawn_local + join | 155.2 | 118.9 |
+  | Cross-worker ping-pong | 735.7 | 319.6 |
+  | Same-worker ping-pong | 152.5 | 149.6 |
+  | Yield pair | 39.8 | 40.1 |
+  | Buffered send + recv | 12.3 | 12.5 |
+  | Contended mutex | 4.6 | 4.5 |
+
+  Cross-worker timings varied widely (262–917 ns before, 262–704 ns
+  after). A separate 31-pair run with the filter `bench_vs_go_cross`
+  gave medians of 722.0 and 608.4 ns (16% lower). Use the larger sample
+  for this comparison and remeasure on the target host.
+
 - 2026-12-17: primitives against Go 1.25 on one machine (2-vCPU x86-64 KVM,
   `cargo test --release -p tidb-goruntime bench_vs_go -- --ignored
   --nocapture --test-threads=1`, and the Go side below run with
