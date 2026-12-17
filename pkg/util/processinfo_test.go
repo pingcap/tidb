@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
 	"github.com/pingcap/tidb/pkg/util/memory"
@@ -64,4 +65,23 @@ func TestProcessInfoShallowCP(t *testing.T) {
 	require.True(t, cp.MemTracker == info.MemTracker)
 	require.True(t, cp.RedactSQL == info.RedactSQL)
 	require.True(t, cp.SessionAlias == info.SessionAlias)
+}
+
+func TestProcessInfoToRowFrozenStmtCtx(t *testing.T) {
+	const affectedRowsIdx = 14
+	var refCount stmtctx.ReferenceCount
+	pi := &ProcessInfo{
+		StmtCtx:           stmtctx.NewStmtCtx(),
+		RefCountOfStmtCtx: &refCount,
+	}
+	pi.StmtCtx.SetAffectedRows(42)
+
+	// InitStatementContext freezes the reference count while resetting the context.
+	require.True(t, refCount.TryFreeze())
+	require.Nil(t, pi.ToRow(time.UTC)[affectedRowsIdx])
+	refCount.UnFreeze()
+
+	require.Equal(t, uint64(42), pi.ToRow(time.UTC)[affectedRowsIdx])
+	require.True(t, refCount.TryFreeze(), "ToRow must release its reference")
+	refCount.UnFreeze()
 }
