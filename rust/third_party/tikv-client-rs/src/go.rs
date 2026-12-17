@@ -51,7 +51,7 @@ pub fn set_spawner(spawner: Spawner) {
     let _ = SPAWNER.set(spawner);
 }
 
-fn spawner() -> Option<&'static Spawner> {
+pub(crate) fn spawner() -> Option<&'static Spawner> {
     SPAWNER.get().filter(|spawner| (spawner.applies)())
 }
 

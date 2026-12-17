@@ -889,6 +889,8 @@ where
 
 /// One worker's state that spawners on other threads reach.
 struct Shared {
+    /// Send futures prefer this worker, even when woken by another poller.
+    io: IoQueue,
     timers: Arc<Timers>,
     /// Go's global run queue for this worker: goroutines started ([`spawn`])
     /// or woken from other threads.
@@ -1519,8 +1521,11 @@ impl Shared {
         taken
     }
 
-    /// Whether the oldest unstarted goroutine waited `wait_ns` as of `now`.
+    /// Work an idle worker can take without moving a suspended stack.
     fn starving(&self, now: u64, wait_ns: u64) -> bool {
+        if self.io.stealable(now) {
+            return true;
+        }
         self.runq_len.load(Ordering::Acquire) != 0
             && self
                 .runq
@@ -1530,10 +1535,10 @@ impl Shared {
                 .is_some_and(|front| now.saturating_sub(front.queued_at) >= wait_ns)
     }
 
-    /// Go `wakep`: an unstarted goroutine here waited [`STEAL_AFTER_NS`], so
+    /// Go `wakep`: an unstarted goroutine or I/O task waited [`STEAL_AFTER_NS`], so
     /// one idle worker is woken to take it (at most once per window).
     fn wake_thief(&self, now: u64) {
-        if now.saturating_sub(self.thief_woken_at.load(Ordering::Relaxed)) < steal_after_ns()
+        if now.saturating_sub(self.thief_woken_at.load(Ordering::Relaxed)) < STEAL_AFTER_NS
             || !self.starving(now, steal_after_ns())
         {
             return;
@@ -1705,7 +1710,7 @@ impl LocalSched {
         let mut clock = now;
         let found = loop {
             if self.shared.has_injected() || self.shared.runq_len.load(Ordering::Relaxed) != 0
-                || !workers().io_rx.is_empty() {
+                || !self.shared.io.is_empty() {
                 break true;
             }
             clock = nanotime();
@@ -1797,16 +1802,66 @@ impl LocalSched {
     }
 }
 
-/// A Send future has no suspended native stack. Unlike a goroutine it
-/// can be stolen again on every wake, including by the polling worker.
+/// A worker's runnable transport futures. The timestamp lets idle workers
+/// skip an empty or still-local queue without contending on its lock.
+#[derive(Default)]
+struct IoQueue {
+    oldest: AtomicU64,
+    ready: parking_lot::Mutex<VecDeque<(u64, async_task::Runnable)>>,
+}
+
+impl IoQueue {
+    fn is_empty(&self) -> bool {
+        self.oldest.load(Ordering::Acquire) == 0
+    }
+
+    fn stealable(&self, now: u64) -> bool {
+        let oldest = self.oldest.load(Ordering::Acquire);
+        oldest != 0 && now.saturating_sub(oldest) >= STEAL_AFTER_NS
+    }
+
+    fn push(&self, task: async_task::Runnable) {
+        let mut ready = self.ready.lock();
+        let now = nanotime();
+        ready.push_back((now, task));
+        if ready.len() == 1 {
+            self.oldest.store(now, Ordering::Release);
+        }
+    }
+
+    fn take(&self, steal_at: Option<u64>) -> Option<async_task::Runnable> {
+        if self.is_empty() {
+            return None;
+        }
+        let mut ready = self.ready.lock();
+        // The owner may have taken the old head since the thief's scan.
+        if let Some(now) = steal_at {
+            if now.saturating_sub(ready.front()?.0) < STEAL_AFTER_NS {
+                return None;
+            }
+        }
+        let (_, task) = ready.pop_front()?;
+        self.oldest.store(ready.front().map_or(0, |entry| entry.0), Ordering::Release);
+        Some(task)
+    }
+}
+
+/// Prefer the creating worker on every wake so related transport tasks
+/// run beside their caller. Unlike a goroutine, a Send future can still
+/// move when its worker is busy, including after its first poll.
 pub fn spawn_io(future: impl Future<Output = ()> + Send + 'static) {
+    let home = WORKER.with(|w| w.get().map(|local| Arc::clone(&local.shared))).unwrap_or_else(|| {
+        // A dial initiated outside the scheduler has no calling worker.
+        let pool = workers();
+        let index = pool.next_io.fetch_add(1, Ordering::Relaxed) % pool.shared.len();
+        Arc::clone(&pool.shared[index])
+    });
     let (runnable, task) = async_task::Builder::new().propagate_panic(true).spawn(
         move |()| future,
-        |runnable| {
-            let workers = workers();
-            workers.io_tx.send(runnable).expect("process-wide I/O queue");
-            if local_sched().is_null() || workers.io_rx.len() > 1 {
-                workers.wake_idle();
+        move |runnable| {
+            home.io.push(runnable);
+            if !WORKER.with(|w| w.get().is_some_and(|local| Arc::ptr_eq(&local.shared, &home))) {
+                home.wake_worker();
             }
         },
     );
@@ -1815,6 +1870,13 @@ pub fn spawn_io(future: impl Future<Output = ()> + Send + 'static) {
 }
 
 impl Workers {
+    fn steal_io(&self, owner: &Arc<Shared>) -> Option<async_task::Runnable> {
+        let now = nanotime();
+        self.shared.iter()
+            .filter(|other| !Arc::ptr_eq(other, owner) && other.io.stealable(now))
+            .find_map(|other| other.io.take(Some(now)))
+    }
+
     fn wake_idle(&self) {
         // The polling worker is still marked idle while dispatching
         // readiness. Waking itself would write to its own eventfd.
@@ -1858,14 +1920,13 @@ fn schedule(sched: &LocalSched, current: &Cell<*const Running>) {
 
         // Alternate under load so neither a hot transport nor an always
         // runnable statement can starve the other.
-        let io = || if workers.io_rx.is_empty() { None } else { workers.io_rx.try_recv().ok() };
-        let mut runnable = if io_turn { io() } else { None };
+        let mut runnable = if io_turn { shared.io.take(None) } else { None };
         let g = if runnable.is_none() { sched.pick() } else { None };
         if g.is_none() && runnable.is_none() {
             if sched.start_unstarted() {
                 continue;
             }
-            runnable = io();
+            runnable = shared.io.take(None).or_else(|| workers.steal_io(shared));
         }
         if g.is_some() || runnable.is_some() {
             if sched.armed_io.replace(false) || polled {
@@ -1884,7 +1945,7 @@ fn schedule(sched: &LocalSched, current: &Cell<*const Running>) {
                 reconcile_entered(&[]);
                 task.run();
             }
-            if shared.runq_len.load(Ordering::Relaxed) != 0 {
+            if shared.runq_len.load(Ordering::Relaxed) != 0 || !shared.io.is_empty() {
                 shared.wake_thief(nanotime());
             }
             continue;
@@ -1901,7 +1962,7 @@ fn schedule(sched: &LocalSched, current: &Cell<*const Running>) {
         shared.idle.store(true, Ordering::SeqCst);
         parking.state.store(PARKED, Ordering::SeqCst);
         if !parking.pending.load(Ordering::SeqCst)
-            && workers.io_rx.is_empty()
+            && shared.io.is_empty()
             && !workers.shared.iter().any(|victim| victim.starving(nanotime(), steal_after_ns()))
         {
             let wait = shared.timers.remaining();
@@ -2150,8 +2211,7 @@ impl Dedicated {
 
 /// The workers (Go's Ps), started on first use.
 struct Workers {
-    io_tx: crossbeam_channel::Sender<async_task::Runnable>,
-    io_rx: crossbeam_channel::Receiver<async_task::Runnable>,
+    next_io: AtomicUsize,
     shared: Vec<Arc<Shared>>,
     /// Workers spinning for work now (Go `sched.nmspinning`).
     spinning: AtomicUsize,
@@ -2178,6 +2238,7 @@ fn workers() -> &'static Workers {
         let shared = (0..gomaxprocs())
             .map(|index| {
                 let shared = Arc::new(Shared {
+                    io: IoQueue::default(),
                     timers: Arc::default(),
                     inject: Mutex::new(VecDeque::new()),
                     injected: AtomicBool::new(false),
@@ -2209,8 +2270,7 @@ fn workers() -> &'static Workers {
             .name("goroutine-sysmon".to_owned())
             .spawn(move || sysmon(&watched))
             .expect("goroutine sysmon thread");
-        let (io_tx, io_rx) = crossbeam_channel::unbounded();
-        Workers { shared, io_tx, io_rx, spinning: AtomicUsize::new(0) }
+        Workers { shared, next_io: AtomicUsize::new(0), spinning: AtomicUsize::new(0) }
     })
 }
 
@@ -2361,11 +2421,6 @@ fn sysmon(workers: &[Arc<Shared>]) {
     loop {
         std::thread::sleep(SYSMON_PERIOD);
         ticks += 1;
-        // A caller may have queued I/O and then stayed in user code.
-        // Let an idle worker take it even if the caller never yielded.
-        if !self::workers().io_rx.is_empty() {
-            self::workers().wake_idle();
-        }
         if ticks % 1000 == 0 {
             crate::block_profile::dump();
             crate::sched_latency::dump();
@@ -2395,7 +2450,7 @@ fn sysmon(workers: &[Arc<Shared>]) {
                 shared.timers.fire();
             }
             // A worker held by one long poll cannot wake a thief for the
-            // goroutines queued behind it.
+            // goroutines and transport tasks queued behind it.
             shared.wake_thief(nanotime());
             // A deferred wake (`defer_remote_wakes`) waits at most a period.
             if shared.has_injected() && !deferred_wakes_held() {
@@ -2615,6 +2670,28 @@ mod tests {
     use super::*;
 
     const STACK: usize = 256 * 1024;
+
+    #[test]
+    fn io_prefers_its_worker_until_the_steal_deadline() {
+        let queue = IoQueue::default();
+        let enqueue = || {
+            let (runnable, task) = async_task::spawn(async {}, |_| unreachable!());
+            task.detach();
+            queue.push(runnable);
+        };
+
+        enqueue();
+        let deadline = queue.oldest.load(Ordering::Acquire) + STEAL_AFTER_NS;
+        assert!(!queue.stealable(deadline - 1));
+        assert!(queue.take(Some(deadline - 1)).is_none());
+        assert!(queue.stealable(deadline));
+        queue.take(Some(deadline)).unwrap().run();
+        assert!(queue.is_empty());
+
+        enqueue();
+        queue.take(None).unwrap().run();
+        assert!(queue.is_empty());
+    }
 
     /// A goroutine's helpers started with [`go`] run on its worker when it
     /// waits for them at once.

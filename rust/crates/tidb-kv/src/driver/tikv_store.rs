@@ -191,6 +191,9 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
                 run: |handle, future| tidb_goruntime::proc::block_on_in(handle, future),
             });
             super::transport::install();
+            // Batch requests from the same SQL worker together. The pool
+            // is local to the caller, while all sockets share one poller.
+            tikv_client::connection_thread::set_pool_per_thread(1);
             // Keep session callbacks on goroutine stacks. Only Send transport
             // futures are eligible for stealing after their first poll.
             tikv_client::go::set_spawner(tikv_client::go::Spawner {

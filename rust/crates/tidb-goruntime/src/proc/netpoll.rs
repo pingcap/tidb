@@ -462,11 +462,12 @@ impl AsyncRead for TcpStream {
             return Poll::Ready(Ok(()));
         }
         let this = self.get_mut();
+        let len = buf.remaining();
         let n = std::task::ready!(this.registration.entry.read.poll_io(
             cx,
             &mut this.reader,
             || (&this.socket).read(buf.initialize_unfilled()),
-            |_| false
+            |n| (1..len).contains(n)
         ))?;
         buf.advance(n);
         Poll::Ready(Ok(()))
@@ -523,6 +524,29 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::sync::mpsc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn short_tcp_read_consumes_the_edge_and_preserves_eof() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        crate::proc::block_on_until(
+            async {
+                let mut stream = TcpStream::connect(addr).await.unwrap();
+                let (mut peer, _) = listener.accept().unwrap();
+                let mut buf = [0; 32];
+                peer.write_all(b"first").unwrap();
+                assert_eq!(stream.read(&mut buf).await.unwrap(), 5);
+                let read = &stream.registration.entry.read;
+                assert_eq!(read.state.load(Ordering::Acquire), EMPTY);
+                peer.write_all(b"end").unwrap();
+                peer.shutdown(Shutdown::Write).unwrap();
+                assert_eq!(stream.read(&mut buf).await.unwrap(), 3);
+                assert_eq!(stream.read(&mut buf).await.unwrap(), 0);
+            },
+            Instant::now() + Duration::from_secs(2),
+        )
+        .expect("stalled after a short TCP read");
+    }
 
     #[test]
     fn short_read_with_fin_does_not_lose_eof() {

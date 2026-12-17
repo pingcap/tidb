@@ -47,15 +47,30 @@ pub(super) fn install() {
     });
 }
 
-#[derive(Clone, Copy)]
-struct Scheduler;
+/// Hyper drives the connection and its request bodies as separate tasks.
+/// Poll them together so the h2 stream lock stays local even if an idle
+/// worker steals the connection. Other connections can run in parallel.
+#[derive(Clone)]
+struct Scheduler(futures::channel::mpsc::UnboundedSender<tikv_client::go::Job>);
+
+impl Scheduler {
+    fn new() -> Self {
+        use futures::StreamExt;
+        let (tx, rx) = futures::channel::mpsc::unbounded::<tikv_client::go::Job>();
+        proc::spawn_io(rx.for_each_concurrent(None, |task| task));
+        Self(tx)
+    }
+}
 
 impl<F> Executor<F> for Scheduler
 where
     F: Future<Output = ()> + Send + 'static,
 {
     fn execute(&self, future: F) {
-        proc::spawn_io(future);
+        // The receiver lives until all executor handles and tasks are gone.
+        self.0
+            .unbounded_send(Box::pin(future))
+            .expect("live HTTP/2 connection executor");
     }
 }
 
@@ -251,9 +266,10 @@ fn grpc_timeout(req: &Request<Body>) -> Option<Duration> {
 }
 
 async fn connect(settings: Settings) -> tikv_client::Result<Channel> {
-    let mut builder = Builder::new(Scheduler);
+    let scheduler = Scheduler::new();
+    let mut builder = Builder::new(scheduler.clone());
     builder
-        .timer(Scheduler)
+        .timer(scheduler)
         .initial_stream_window_size(settings.stream_window)
         .initial_connection_window_size(settings.connection_window)
         .keep_alive_interval(settings.keepalive)
@@ -483,6 +499,75 @@ mod tests {
         )
         .expect("transport stalled");
         peer.join().unwrap();
+    }
+
+    #[test]
+    fn a_worker_reuses_its_batch_connection_without_a_local_reactor() {
+        use tikv_client::tikv::{Client as _, KvConnect as _, TikvConnect};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, mut stopped) = tokio::sync::oneshot::channel();
+        let peer = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                    let mut count = 0;
+                    loop {
+                        tokio::select! {
+                            accepted = listener.accept() => {
+                                count += 1;
+                                tokio::spawn(serve(accepted.unwrap().0, true));
+                            }
+                            _ = &mut stopped => break count,
+                        }
+                    }
+                })
+        });
+
+        super::super::tikv_store::store_runtime().unwrap();
+        proc::spawn(4 << 20, move || {
+            let mut config = tikv_client::Config::default();
+            config.tikv_client.grpc_connection_count = 1;
+            let connector = TikvConnect::from_config(Arc::default(), &config);
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            proc::block_on_until(
+                async {
+                    // The store cache assigns the identity used to look up worker pools.
+                    let address = addr.to_string();
+                    let client = connector
+                        .connect(&address)
+                        .await
+                        .unwrap()
+                        .with_connection_info(address, 1);
+                    for key in [1, 2] {
+                        let get = GetRequest {
+                            key: vec![key],
+                            ..Default::default()
+                        };
+                        let reply = client
+                            .dispatch(&get)
+                            .await
+                            .unwrap()
+                            .downcast::<GetResponse>()
+                            .unwrap();
+                        assert_eq!(reply.value, get.key);
+                    }
+                    client.close();
+                },
+                Instant::now() + Duration::from_secs(8),
+            )
+            .expect("worker batch stalled");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        stop.send(()).unwrap();
+        // One store connection plus one worker connection for both Gets.
+        assert_eq!(peer.join().unwrap(), 2);
     }
 
     #[test]
