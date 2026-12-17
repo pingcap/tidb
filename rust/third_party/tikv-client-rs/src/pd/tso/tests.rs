@@ -4544,3 +4544,66 @@ fn tso_client_goroutines_run_on_the_pd_home() {
     });
     drop(server);
 }
+
+#[tokio::test]
+async fn async_timestamp_poll_during_cluster_write_does_not_deadlock_cluster_lock() {
+    use futures::FutureExt;
+
+    let server = Server::start(Reply::Timestamp).await;
+    let client = Arc::new(
+        RetryClient::connect(
+            &[server.service.endpoint.clone()],
+            Arc::new(SecurityManager::default()),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap(),
+    );
+
+    // Hold cluster.write() as refresh_timestamp_cached / refresh_cluster does.
+    let write_guard = client.lock_cluster_write_for_test().await;
+
+    // Mirror PdOracle::get_timestamp_async: eagerly poll get_timestamp_async once
+    // with Waker::noop() and hold the future without polling it again yet.
+    let mut pending_ts = Box::pin(client.clone().get_timestamp_async());
+    let mut noop_cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let first_poll = pending_ts.poll_unpin(&mut noop_cx);
+
+    // Release the first write guard. If the noop-polled future parked on
+    // cluster.read().await, tokio's RwLock semaphore assigns a read permit to it
+    // and wakes Waker::noop(), holding that permit until pending_ts is polled
+    // again or dropped.
+    drop(write_guard);
+
+    // A subsequent cluster.write() (next periodic discovery tick) must not
+    // deadlock waiting on the unpolled async timestamp future, nor block other
+    // cluster readers / TSO callers behind it.
+    let writer = {
+        let client = Arc::clone(&client);
+        tokio::spawn(async move {
+            let _guard = client.lock_cluster_write_for_test().await;
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(2), writer)
+        .await
+        .expect("subsequent cluster.write() deadlocked behind noop-polled get_timestamp_async")
+        .unwrap();
+
+    let ts_other = tokio::time::timeout(Duration::from_secs(2), client.clone().get_timestamp())
+        .await
+        .expect("subsequent get_timestamp() deadlocked")
+        .unwrap();
+    assert!(ts_other.physical > 0);
+
+    let ts_first = match first_poll {
+        std::task::Poll::Ready(result) => result.unwrap(),
+        std::task::Poll::Pending => tokio::time::timeout(Duration::from_secs(2), pending_ts)
+            .await
+            .expect("original get_timestamp_async() timed out")
+            .unwrap(),
+    };
+    assert!(ts_first.physical > 0);
+
+    client.close().await;
+    drop(server);
+}

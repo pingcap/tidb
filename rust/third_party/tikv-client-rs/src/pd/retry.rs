@@ -397,6 +397,13 @@ struct DiscoveryRefresh {
 pub struct RetryClient<Cl = Cluster> {
     // Tuple is the cluster and the time of the cluster's last reconnect.
     cluster: Arc<RwLock<(Cl, Instant)>>,
+    // Cached handle to `Cluster::tso_slot()` (the `Arc` itself never changes;
+    // updates swap the inner `Option<Arc<TsoClient>>` in place). Keeping it
+    // outside `cluster` matches Go's atomic `getTSOClient()` and ensures
+    // `get_timestamp` / `get_timestamp_async` (including eager `Waker::noop`
+    // first-polls from `PdOracle::get_timestamp_async`) never contend with or
+    // hold read permits on the async `cluster` RwLock.
+    tso_slot: std::sync::OnceLock<super::cluster::TsoSlot>,
     connection: Connection,
     reconnect: Arc<DiscoveryRefresh>,
     discovery_worker: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -423,6 +430,7 @@ impl<Cl> RetryClient<Cl> {
         let connection = Connection::new(security_mgr);
         RetryClient {
             cluster: Arc::new(RwLock::new((cluster, Instant::now()))),
+            tso_slot: std::sync::OnceLock::new(),
             connection,
             reconnect: Arc::new(DiscoveryRefresh::default()),
             discovery_worker: tokio::sync::Mutex::new(None),
@@ -448,7 +456,9 @@ impl RetryClient<Cluster> {
         cluster: Cluster,
     ) -> RetryClient<Cluster> {
         let connection = cluster.connection().clone();
+        let tso_slot = cluster.tso_slot();
         let mut client = Self::new_with_cluster(security_mgr, timeout, cluster);
+        let _ = client.tso_slot.set(tso_slot);
         client.connection = connection;
         client
     }
@@ -600,7 +610,9 @@ impl RetryClient<Cluster> {
             .into_inner()
             .unwrap()
             .expect("successful PD initialization");
+        let tso_slot = cluster.tso_slot();
         let mut client = Self::new_with_cluster(connection.security_manager(), timeout, cluster);
+        let _ = client.tso_slot.set(tso_slot);
         client.connection = connection;
         client.initial_keyspace = initial_keyspace;
         client.start_discovery().await;
@@ -1046,6 +1058,13 @@ impl RetryClient<Cluster> {
         self.cluster.read().await.0.tso_for_test()
     }
 
+    #[cfg(test)]
+    pub(crate) async fn lock_cluster_write_for_test(
+        &self,
+    ) -> tokio::sync::RwLockWriteGuard<'_, (Cluster, Instant)> {
+        self.cluster.write().await
+    }
+
     /// One member update of the current TSO service discovery (what its
     /// check member loop runs), without its retries.
     #[cfg(test)]
@@ -1058,6 +1077,15 @@ impl RetryClient<Cluster> {
             .tso_svc_discovery_for_test()
             .expect("the TSO microservice provides TSO");
         discovery.update_member_for_test().await
+    }
+
+    async fn tso_slot(&self) -> super::cluster::TsoSlot {
+        if let Some(slot) = self.tso_slot.get() {
+            return slot.clone();
+        }
+        let slot = self.cluster.read().await.0.tso_slot();
+        let _ = self.tso_slot.set(slot.clone());
+        slot
     }
 
     pub async fn cluster_id(&self) -> u64 {
@@ -1571,7 +1599,7 @@ impl RetryClientTrait for RetryClient<Cluster> {
     async fn get_timestamp(self: Arc<Self>) -> Result<Timestamp> {
         let started = Instant::now();
         let stats = pd_stats("get_timestamp");
-        let slot = self.cluster.read().await.0.tso_slot();
+        let slot = self.tso_slot().await;
         let request = super::tso_retry::get_ts_with_retry(
             &self.cancellation,
             super::tso_retry::MAX_TSO_RETRY_TIMES,
@@ -1595,7 +1623,7 @@ impl RetryClientTrait for RetryClient<Cluster> {
     async fn get_timestamp_async(self: Arc<Self>) -> Result<Timestamp> {
         let started = Instant::now();
         let stats = pd_stats("get_timestamp");
-        let slot = self.cluster.read().await.0.tso_slot();
+        let slot = self.tso_slot().await;
         let request = async {
             let first_slot = slot.clone();
             let first = super::tso::get_ts_async(move || first_slot.read().unwrap().clone()).await;
