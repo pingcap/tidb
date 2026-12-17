@@ -15,7 +15,6 @@
 package expression
 
 import (
-	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
@@ -119,7 +118,7 @@ func (b *builtinGeometryToBareSig) evalString(ctx EvalContext, row chunk.Row) (s
 	}
 	bare, err := geocodec.StoredToBare(hack.Slice(s))
 	if err != nil {
-		return "", false, errors.Trace(err)
+		return "", false, types.ErrCantCreateGeometryObject.GenWithStackByArgs()
 	}
 	return string(hack.String(bare)), false, nil
 }
@@ -146,7 +145,7 @@ func (b *builtinGeometryToBareSig) vecEvalString(ctx EvalContext, input *chunk.C
 		}
 		bare, err := geocodec.StoredToBare(buf.GetBytes(i))
 		if err != nil {
-			return errors.Trace(err)
+			return types.ErrCantCreateGeometryObject.GenWithStackByArgs()
 		}
 		result.AppendBytes(bare)
 	}
