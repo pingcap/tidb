@@ -16,6 +16,7 @@ package storage_test
 
 import (
 	"context"
+	stderrors "errors"
 	"testing"
 	"time"
 
@@ -399,4 +400,182 @@ func clearAsyncLoadHistogramNeededItems() {
 	for _, item := range asyncload.AsyncLoadHistogramNeededItems.AllItems() {
 		asyncload.AsyncLoadHistogramNeededItems.Delete(item.TableItemID)
 	}
+}
+
+func TestBatchPartitionStatsReaders(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set @@tidb_partition_prune_mode = 'dynamic'")
+	tk.MustExec("set @@tidb_analyze_version = 2")
+	tk.MustExec("create table t_batch_readers (a int, b varchar(32) collate utf8mb4_general_ci, key idx_b(b)) partition by range (a) (" +
+		"partition p0 values less than (10), " +
+		"partition p1 values less than (20), " +
+		"partition p2 values less than (30), " +
+		"partition p3 values less than (40))")
+	// p0: frequent value 'hot' (TopN) + distinct values (buckets)
+	for range 10 {
+		tk.MustExec("insert into t_batch_readers values (1, 'hot')")
+	}
+	tk.MustExec("insert into t_batch_readers values (2, 'b1'), (3, 'b2'), (4, 'z9')")
+	// p1: regular rows
+	tk.MustExec("insert into t_batch_readers values (11, 'c1'), (12, 'c2'), (13, 'c2')")
+	// p2: only NULLs on column b (0 buckets, 0 TopN, non-empty stats_histograms row)
+	tk.MustExec("insert into t_batch_readers values (21, null), (22, null)")
+	// p3 stays empty
+	tk.MustExec("analyze table t_batch_readers all columns with 1 topn, 2 buckets")
+
+	tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_batch_readers"))
+	require.NoError(t, err)
+	tblInfo := tbl.Meta()
+	p0 := tblInfo.Partition.Definitions[0].ID
+	p1 := tblInfo.Partition.Definitions[1].ID
+	p2 := tblInfo.Partition.Definitions[2].ID
+	p3 := tblInfo.Partition.Definitions[3].ID
+	colB := tblInfo.Columns[1].ID
+	idxB := tblInfo.Indices[0].ID
+
+	// No-op limit<=0 guard on SetStatsBatchPartitionLimitForTest.
+	noopRestore := storage.SetStatsBatchPartitionLimitForTest(0)
+	noopRestore()
+	restoreLimit := storage.SetStatsBatchPartitionLimitForTest(2)
+	defer restoreLimit()
+
+	// 1. Empty tableIDs slice returns empty results without executing invalid SQL.
+	cnt, modCnt, err := storage.StatsMetaCountAndModifyCountBatch(util.StatsCtx, tk.Session(), nil)
+	require.NoError(t, err)
+	require.Zero(t, cnt)
+	require.Zero(t, modCnt)
+
+	pres, err := storage.PartitionHistPresenceBatch(util.StatsCtx, tk.Session(), nil, false)
+	require.NoError(t, err)
+	require.Empty(t, pres.HasAny)
+	require.Empty(t, pres.Existing)
+
+	fmChunks := 0
+	require.NoError(t, storage.FMSketchBatchFromStorage(util.StatsCtx, tk.Session(), nil, false, colB,
+		func([]int64, map[int64]*statistics.FMSketch) error {
+			fmChunks++
+			return nil
+		}))
+	require.Zero(t, fmChunks)
+
+	emptyHists, err := storage.LoadHistogramsBatch(util.StatsCtx, tk.Session(), nil, false, colB, tblInfo, 0)
+	require.NoError(t, err)
+	require.Empty(t, emptyHists)
+
+	emptyTopN, err := storage.TopNBatchFromStorage(util.StatsCtx, tk.Session(), nil, false, colB, 0)
+	require.NoError(t, err)
+	require.Empty(t, emptyTopN)
+
+	// 2. Cross-chunk duplicate tableIDs (limit=2, [p0, p1, p0, p2, p1]) must deduplicate cleanly.
+	dupIDs := []int64{p0, p1, p0, p2, p1}
+	uniqueIDs := []int64{p0, p1, p2}
+	uCnt, uMod, err := storage.StatsMetaCountAndModifyCountBatch(util.StatsCtx, tk.Session(), uniqueIDs)
+	require.NoError(t, err)
+	dCnt, dMod, err := storage.StatsMetaCountAndModifyCountBatch(util.StatsCtx, tk.Session(), dupIDs)
+	require.NoError(t, err)
+	require.Equal(t, int64(18), uCnt)
+	require.Equal(t, uCnt, dCnt)
+	require.Equal(t, uMod, dMod)
+
+	hUnique, err := storage.LoadHistogramsBatch(util.StatsCtx, tk.Session(), uniqueIDs, false, colB, tblInfo, 0)
+	require.NoError(t, err)
+	hDup, err := storage.LoadHistogramsBatch(util.StatsCtx, tk.Session(), dupIDs, false, colB, tblInfo, 0)
+	require.NoError(t, err)
+	require.Equal(t, hUnique[p0].Len(), hDup[p0].Len())
+	require.Equal(t, hUnique[p0].Len(), cap(hDup[p0].Buckets)) // pre-allocated exact bucket capacity
+	require.NotNil(t, hDup[p2])
+	require.Zero(t, hDup[p2].Len()) // all-NULL partition still produces an empty Histogram with NullCount=2
+	require.Equal(t, int64(2), hDup[p2].NullCount)
+
+	idxHists, err := storage.LoadHistogramsBatch(util.StatsCtx, tk.Session(), uniqueIDs, true, idxB, tblInfo, 0)
+	require.NoError(t, err)
+	require.NotNil(t, idxHists[p0])
+
+	tUnique, err := storage.TopNBatchFromStorage(util.StatsCtx, tk.Session(), uniqueIDs, false, colB, 0)
+	require.NoError(t, err)
+	tDup, err := storage.TopNBatchFromStorage(util.StatsCtx, tk.Session(), dupIDs, false, colB, 0)
+	require.NoError(t, err)
+	require.True(t, tUnique[p0].Equal(tDup[p0]))
+
+	// 3. Orphan bucket row without a stats_histograms metadata row is skipped safely.
+	const orphanPartID int64 = 99999991
+	tk.MustExec("insert into mysql.stats_buckets (table_id, is_index, hist_id, bucket_id, count, repeats, lower_bound, upper_bound, ndv) values (?, 0, ?, 0, 5, 1, 'a', 'b', 0)", orphanPartID, colB)
+	t.Cleanup(func() {
+		tk.MustExec("delete from mysql.stats_buckets where table_id = ?", orphanPartID)
+	})
+	hWithOrphan, err := storage.LoadHistogramsBatch(util.StatsCtx, tk.Session(), []int64{p0, orphanPartID}, false, colB, tblInfo, 0)
+	require.NoError(t, err)
+	require.Contains(t, hWithOrphan, p0)
+	require.NotContains(t, hWithOrphan, orphanPartID)
+
+	// 4. FMSketchBatchFromStorage: onChunk early error stops chunk iteration, and corrupt sketch returns decode error.
+	stopErr := stderrors.New("stop after first chunk")
+	seenChunks := 0
+	err = storage.FMSketchBatchFromStorage(util.StatsCtx, tk.Session(), []int64{p0, p1, p2, p3}, false, colB,
+		func([]int64, map[int64]*statistics.FMSketch) error {
+			seenChunks++
+			return stopErr
+		})
+	require.ErrorIs(t, err, stopErr)
+	require.Equal(t, 1, seenChunks)
+
+	tk.MustExec("insert into mysql.stats_fm_sketch (table_id, is_index, hist_id, value) values (?, 0, ?, 0x00ff)", orphanPartID, colB)
+	t.Cleanup(func() {
+		tk.MustExec("delete from mysql.stats_fm_sketch where table_id = ?", orphanPartID)
+	})
+	err = storage.FMSketchBatchFromStorage(util.StatsCtx, tk.Session(), []int64{orphanPartID}, false, colB,
+		func([]int64, map[int64]*statistics.FMSketch) error { return nil })
+	require.Error(t, err)
+
+	// 5. MVCC snapshot consistency across LoadHistogramsBatch and TopNBatchFromStorage,
+	// and CurrentStatsSnapshot returning 0 inside an explicit transaction.
+	tk.MustExec("begin")
+	inTxnSnap, err := storage.CurrentStatsSnapshot(util.StatsCtx, tk.Session())
+	require.NoError(t, err)
+	require.Zero(t, inTxnSnap)
+	tk.MustExec("rollback")
+
+	snap, err := storage.CurrentStatsSnapshot(util.StatsCtx, tk.Session())
+	require.NoError(t, err)
+	require.NotZero(t, snap)
+
+	hSnap, err := storage.LoadHistogramsBatch(util.StatsCtx, tk.Session(), []int64{p0, p1}, false, colB, tblInfo, snap)
+	require.NoError(t, err)
+	beforeTopN, err := storage.TopNBatchFromStorage(util.StatsCtx, tk.Session(), []int64{p0, p1}, false, colB, snap)
+	require.NoError(t, err)
+
+	// Another session mutates p0 and re-analyzes p0 after snap, promoting 'z9' into TopN.
+	writerTK := testkit.NewTestKit(t, store)
+	writerTK.MustExec("use test")
+	writerTK.MustExec("delete from t_batch_readers where a = 1")
+	for range 15 {
+		writerTK.MustExec("insert into t_batch_readers values (5, 'z9')")
+	}
+	writerTK.MustExec("analyze table t_batch_readers partition p0 all columns with 1 topn, 2 buckets")
+
+	afterAtSnapTopN, err := storage.TopNBatchFromStorage(util.StatsCtx, tk.Session(), []int64{p0, p1}, false, colB, snap)
+	require.NoError(t, err)
+	require.True(t, beforeTopN[p0].Equal(afterAtSnapTopN[p0]))
+	require.Equal(t, hSnap[p0].LastUpdateVersion, hUnique[p0].LastUpdateVersion)
+
+	latestTopN, err := storage.TopNBatchFromStorage(util.StatsCtx, tk.Session(), []int64{p0, p1}, false, colB, 0)
+	require.NoError(t, err)
+	require.False(t, beforeTopN[p0].Equal(latestTopN[p0]))
+
+	// 6. Canceled context aborts all batch readers promptly.
+	canceledCtx, cancel := context.WithCancel(util.StatsCtx)
+	cancel()
+	_, _, err = storage.StatsMetaCountAndModifyCountBatch(canceledCtx, tk.Session(), uniqueIDs)
+	require.ErrorIs(t, err, context.Canceled)
+	_, err = storage.PartitionHistPresenceBatch(canceledCtx, tk.Session(), uniqueIDs, false)
+	require.ErrorIs(t, err, context.Canceled)
+	err = storage.FMSketchBatchFromStorage(canceledCtx, tk.Session(), uniqueIDs, false, colB,
+		func([]int64, map[int64]*statistics.FMSketch) error { return nil })
+	require.ErrorIs(t, err, context.Canceled)
+	_, err = storage.LoadHistogramsBatch(canceledCtx, tk.Session(), uniqueIDs, false, colB, tblInfo, 0)
+	require.ErrorIs(t, err, context.Canceled)
+	_, err = storage.TopNBatchFromStorage(canceledCtx, tk.Session(), uniqueIDs, false, colB, 0)
+	require.ErrorIs(t, err, context.Canceled)
 }

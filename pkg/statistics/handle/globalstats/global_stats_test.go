@@ -28,9 +28,11 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	statstestutil "github.com/pingcap/tidb/pkg/statistics/handle/ddl/testutil"
 	"github.com/pingcap/tidb/pkg/statistics/handle/globalstats"
+	"github.com/pingcap/tidb/pkg/statistics/handle/storage"
 	"github.com/pingcap/tidb/pkg/statistics/handle/types"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
+	"github.com/pingcap/tidb/pkg/util/sqlkiller"
 	"github.com/pingcap/tipb/go-tipb"
 	"github.com/stretchr/testify/require"
 )
@@ -1318,4 +1320,190 @@ func TestGlobalStatsSampledNDV(t *testing.T) {
 		setSketches(fullSketch(0, 1, 2), sampledSketch(7, 3, 4, 5, 6, 7, 8, 9))
 		checkNDV(t, 9)
 	})
+}
+
+func TestGlobalStatsBatchChunkingAndMissingPartitionStats(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set @@tidb_partition_prune_mode = 'dynamic'")
+	tk.MustExec("create table t_batch (a int, b int, c varchar(32), key idx_b(b)) partition by hash(a) partitions 10")
+	for i := range 80 {
+		tk.MustExec("insert into t_batch values (?, ?, ?)", i, i%7, fmt.Sprintf("v%02d", i%11))
+	}
+
+	// Compare multi-chunk (limit=3 across 10 partitions) vs single-chunk (limit=256).
+	tk.MustExec("set @@tidb_analyze_version = 2")
+	restore := storage.SetStatsBatchPartitionLimitForTest(256)
+	tk.MustExec("analyze table t_batch all columns with 2 topn, 4 buckets")
+	require.NoError(t, dom.StatsHandle().Cache().Update(context.Background(), dom.InfoSchema()))
+	metaSingle := tk.MustQuery("show stats_meta where table_name='t_batch' and partition_name='global'").Rows()
+	histSingle := tk.MustQuery("show stats_histograms where table_name='t_batch' and partition_name='global'").Sort().Rows()
+	topNSingle := tk.MustQuery("show stats_topn where table_name='t_batch' and partition_name='global'").Sort().Rows()
+	bucketsSingle := tk.MustQuery("show stats_buckets where table_name='t_batch' and partition_name='global'").Sort().Rows()
+	restore()
+
+	restoreChunked := storage.SetStatsBatchPartitionLimitForTest(3)
+	defer restoreChunked()
+	tk.MustExec("analyze table t_batch all columns with 2 topn, 4 buckets")
+	require.NoError(t, dom.StatsHandle().Cache().Update(context.Background(), dom.InfoSchema()))
+	metaChunked := tk.MustQuery("show stats_meta where table_name='t_batch' and partition_name='global'").Rows()
+	histChunked := tk.MustQuery("show stats_histograms where table_name='t_batch' and partition_name='global'").Sort().Rows()
+	topNChunked := tk.MustQuery("show stats_topn where table_name='t_batch' and partition_name='global'").Sort().Rows()
+	bucketsChunked := tk.MustQuery("show stats_buckets where table_name='t_batch' and partition_name='global'").Sort().Rows()
+
+	require.Len(t, metaChunked, len(metaSingle))
+	require.Equal(t, metaSingle[0][5], metaChunked[0][5]) // row_count
+	require.Len(t, histChunked, len(histSingle))
+	for i := range histSingle {
+		// Compare column/index name, is_index, distinct_count, null_count, avg_col_size.
+		require.Equal(t, histSingle[i][3], histChunked[i][3])
+		require.Equal(t, histSingle[i][4], histChunked[i][4])
+		require.Equal(t, histSingle[i][6], histChunked[i][6])
+		require.Equal(t, histSingle[i][7], histChunked[i][7])
+		require.Equal(t, histSingle[i][8], histChunked[i][8])
+	}
+	require.Equal(t, topNSingle, topNChunked)
+	require.Equal(t, bucketsSingle, bucketsChunked)
+
+	// Verify tidb_skip_missing_partition_stats ON vs OFF across multi-chunk batches
+	// for both a missing column histogram (p4) and a missing entire partition (p7).
+	tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_batch"))
+	require.NoError(t, err)
+	part4 := tbl.Meta().Partition.Definitions[4].ID
+	part7 := tbl.Meta().Partition.Definitions[7].ID
+	colB := tbl.Meta().Columns[1].ID
+	tk.MustExec("delete from mysql.stats_histograms where table_id = ? and is_index = 0 and hist_id = ?", part4, colB)
+	tk.MustExec("delete from mysql.stats_histograms where table_id = ? and is_index = 0", part7)
+
+	opts := map[ast.AnalyzeOptionType]uint64{ast.AnalyzeOptNumBuckets: 4, ast.AnalyzeOptNumTopN: 2}
+	tk.MustExec("set @@tidb_skip_missing_partition_stats = 0")
+	_, err = globalstats.MergePartitionStats2GlobalStats(tk.Session(), dom.StatsHandle().Pool(), dom.StatsHandle().Tables(), opts, dom.InfoSchema(), tbl.Meta(), false, []int64{colB})
+	require.ErrorContains(t, err, "partition `p4` column `b`")
+	tk.MustExec("analyze table t_batch partition p0")
+	tk.MustQuery("show warnings").CheckContain("missing")
+
+	tk.MustExec("set @@tidb_skip_missing_partition_stats = 1")
+	merged, err := globalstats.MergePartitionStats2GlobalStats(tk.Session(), dom.StatsHandle().Pool(), dom.StatsHandle().Tables(), opts, dom.InfoSchema(), tbl.Meta(), false, []int64{colB})
+	require.NoError(t, err)
+	require.Equal(t, []string{"partition `p4` column `b`", "partition `p7`"}, merged.MissingPartitionStats)
+	require.NotNil(t, merged.Hg[0])
+	tk.MustExec("analyze table t_batch partition p0")
+	tk.MustQuery("show warnings").CheckNotContain("merge global stats failed")
+
+	// Also verify index-level missing partition stats (isIndex=true) and SQLKiller cancellation.
+	idxB := tbl.Meta().Indices[0].ID
+	tk.MustExec("create index idx_a on t_batch(a)")
+	tk.MustExec("analyze table t_batch index idx_a")
+	tbl, err = dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_batch"))
+	require.NoError(t, err)
+	tk.MustExec("delete from mysql.stats_histograms where table_id = ? and is_index = 1 and hist_id = ?", part4, idxB)
+	tk.MustExec("delete from mysql.stats_histograms where table_id = ? and is_index = 1", part7)
+
+	tk.MustExec("set @@tidb_skip_missing_partition_stats = 0")
+	_, err = globalstats.MergePartitionStats2GlobalStats(tk.Session(), dom.StatsHandle().Pool(), dom.StatsHandle().Tables(), opts, dom.InfoSchema(), tbl.Meta(), true, []int64{idxB})
+	require.ErrorContains(t, err, "partition `p4` index `idx_b`")
+
+	tk.MustExec("set @@tidb_skip_missing_partition_stats = 1")
+	mergedIdx, err := globalstats.MergePartitionStats2GlobalStats(tk.Session(), dom.StatsHandle().Pool(), dom.StatsHandle().Tables(), opts, dom.InfoSchema(), tbl.Meta(), true, []int64{idxB})
+	require.NoError(t, err)
+	require.Equal(t, []string{"partition `p4` index `idx_b`", "partition `p7`"}, mergedIdx.MissingPartitionStats)
+	require.NotNil(t, mergedIdx.Hg[0])
+
+	tk.Session().GetSessionVars().SQLKiller.SendKillSignal(sqlkiller.QueryInterrupted)
+	t.Cleanup(func() {
+		tk.Session().GetSessionVars().SQLKiller.Reset()
+	})
+	_, err = globalstats.MergePartitionStats2GlobalStats(tk.Session(), dom.StatsHandle().Pool(), dom.StatsHandle().Tables(), opts, dom.InfoSchema(), tbl.Meta(), true, []int64{idxB})
+	require.ErrorContains(t, err, "Query execution was interrupted")
+	tk.Session().GetSessionVars().SQLKiller.Reset()
+}
+
+func TestGlobalStatsMergeSnapshotIsolation(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	writerTK := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	writerTK.MustExec("use test")
+	tk.MustExec("set @@tidb_partition_prune_mode = 'dynamic'")
+	tk.MustExec("set @@tidb_analyze_version = 2")
+	tk.MustExec("create table t_snap_merge (a int, b int) partition by range (a) (" +
+		"partition p0 values less than (100), " +
+		"partition p1 values less than (200), " +
+		"partition p2 values less than (300))")
+	for range 10 {
+		tk.MustExec("insert into t_snap_merge values (1, 1)")
+	}
+	tk.MustExec("insert into t_snap_merge values (2, 2), (3, 3), (4, 99)")
+	tk.MustExec("insert into t_snap_merge values (101, 50), (102, 51), (201, 60)")
+	tk.MustExec("analyze table t_snap_merge all columns with 1 topn, 2 buckets")
+
+	restoreLimit := storage.SetStatsBatchPartitionLimitForTest(1)
+	defer restoreLimit()
+
+	tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_snap_merge"))
+	require.NoError(t, err)
+	colB := tbl.Meta().Columns[1].ID
+	opts := map[ast.AnalyzeOptionType]uint64{ast.AnalyzeOptNumBuckets: 2, ast.AnalyzeOptNumTopN: 1}
+
+	baseline, err := globalstats.MergePartitionStats2GlobalStats(
+		tk.Session(), dom.StatsHandle().Pool(), dom.StatsHandle().Tables(),
+		opts, dom.InfoSchema(), tbl.Meta(), false, []int64{colB})
+	require.NoError(t, err)
+
+	entered := make(chan struct{})
+	resume := make(chan struct{}, 1)
+	blocked := make(chan struct{}, 1)
+	t.Cleanup(func() {
+		select {
+		case resume <- struct{}{}:
+		default:
+		}
+	})
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/statistics/handle/storage/beforeTopNBatchFromStorage",
+		func(histID int64, isIndex bool, snapshot uint64) {
+			if histID != colB || isIndex {
+				return
+			}
+			require.NotZero(t, snapshot)
+			select {
+			case blocked <- struct{}{}:
+				close(entered)
+				<-resume
+			default:
+			}
+		})
+
+	type mergeRes struct {
+		stats *globalstats.GlobalStats
+		err   error
+	}
+	resCh := make(chan mergeRes, 1)
+	go func() {
+		gs, mergeErr := globalstats.MergePartitionStats2GlobalStats(
+			tk.Session(), dom.StatsHandle().Pool(), dom.StatsHandle().Tables(),
+			opts, dom.InfoSchema(), tbl.Meta(), false, []int64{colB})
+		resCh <- mergeRes{stats: gs, err: mergeErr}
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("globalStatsMerger did not reach TopNBatchFromStorage")
+	}
+
+	// Modify p0 and re-analyze while globalStatsMerger is paused between LoadHistogramsBatch and TopNBatchFromStorage.
+	writerTK.MustExec("delete from t_snap_merge where a = 1")
+	for range 20 {
+		writerTK.MustExec("insert into t_snap_merge values (5, 99)")
+	}
+	writerTK.MustExec("analyze table t_snap_merge partition p0 all columns with 1 topn, 2 buckets")
+
+	resume <- struct{}{}
+	got := <-resCh
+	require.NoError(t, got.err)
+	// Because LoadHistogramsBatch and TopNBatchFromStorage share one MVCC snapshot,
+	// value 99 is NOT double-counted (20+1=21) and value 1 is preserved identically to baseline.
+	require.True(t, baseline.TopN[0].Equal(got.stats.TopN[0]))
+	require.Equal(t, baseline.Hg[0].TotalRowCount(), got.stats.Hg[0].TotalRowCount())
 }
