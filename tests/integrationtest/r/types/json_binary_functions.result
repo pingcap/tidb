@@ -51,4 +51,35 @@ from json_numbers a join json_numbers b on a.k = b.k and a.j = b.j where a.id < 
 id	id
 1	2
 4	5
+select id, json_contains(j, cast('1.0000000000000001e18' as json)) as contains_same
+from json_numbers where id <= 3 order by id;
+id	contains_same
+1	1
+2	1
+3	0
+select json_contains(cast('[1]' as json), cast('1.000000001' as json)) as close_contains,
+json_overlaps(cast('[1]' as json), cast('[1.000000001]' as json)) as close_overlaps,
+1 member of (cast('[1.000000001]' as json)) as close_member;
+close_contains	close_overlaps	close_member
+0	0	0
 drop table json_numbers;
+set @@tidb_max_chunk_size = 32;
+drop table if exists json_pairs, json_digits;
+create table json_digits (d int);
+insert into json_digits values (0),(1),(2),(3),(4),(5),(6),(7),(8),(9),(10);
+create table json_pairs (id int primary key, j json);
+insert into json_pairs values (0, '0');
+insert into json_pairs (id, j)
+select 2 * n - 1, cast(n as json)
+from (select a.d * 121 + b.d * 11 + c.d + 1 as n from json_digits a, json_digits b, json_digits c) t
+union all
+select 2 * n, cast(concat(n, '.0') as json)
+from (select a.d * 121 + b.d * 11 + c.d + 1 as n from json_digits a, json_digits b, json_digits c) t;
+select count(*) from (select /*+ stream_agg() */ j from json_pairs group by j) t;
+count(*)
+1332
+select count(*) from (select count(*) over (partition by j order by id) as c from json_pairs) t where c = 2;
+count(*)
+1331
+set @@tidb_max_chunk_size = default;
+drop table json_pairs, json_digits;

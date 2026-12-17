@@ -480,8 +480,9 @@ func compareMVIndexVal(
 	if _, found := slices.BinarySearchFunc(sorted, idxJSON, types.CompareBinaryJSON); found {
 		return 0, nil
 	}
-	// Confirm a miss with the same per-element comparison used without the cache
-	// before reporting an inconsistency.
+	// CompareBinaryJSON is a strict weak ordering, so the miss is authoritative.
+	// Keep the per-element scan as a guard anyway: a false inconsistency here
+	// fails the write.
 	return CompareIndexAndVal(tc, *rowVal, *idxVal, collate.GetBinaryCollator(), true)
 }
 

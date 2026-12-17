@@ -104,6 +104,12 @@ func preRealloc(b []byte, vals []types.Datum, comparable1 bool) []byte {
 	return reallocBytes(b, size)
 }
 
+// encodingMode selects how encode writes a datum:
+//   - encodeAsValue: compact bytes, not order-preserving (EncodeValue).
+//   - encodeAsKey: order-preserving bytes for index keys and ranges (EncodeKey).
+//   - encodeForEquality: encodeAsKey for every type except JSON, which is
+//     replaced by its equality key so that values comparing equal under
+//     CompareBinaryJSON share the same bytes (EncodeKeyForEquality).
 type encodingMode byte
 
 const (
@@ -112,6 +118,7 @@ const (
 	encodeForEquality
 )
 
+// encode appends the encoded datums to b. See encodingMode for the modes.
 func encode(loc *time.Location, b []byte, vals []types.Datum, mode encodingMode, useNewCollate bool) (_ []byte, err error) {
 	comparable1 := mode != encodeAsValue
 	b = preRealloc(b, vals, comparable1)
@@ -340,8 +347,12 @@ func (enc Encoder) EncodeKey(loc *time.Location, b []byte, v ...types.Datum) ([]
 	return encode(loc, b, v, encodeAsKey, enc.useNewCollate)
 }
 
-// EncodeKeyForEquality works like EncodeKey but normalizes JSON numbers for
-// grouping and joins. Its result must not be persisted, decoded or sorted.
+// EncodeKeyForEquality is EncodeKey for in-memory hash keys such as group keys
+// and join keys. JSON values are encoded with BinaryJSON.HashValue so that
+// values comparing equal under CompareBinaryJSON (INT64 1 and DOUBLE 1.0, for
+// example) share a key, which EncodeKey does not guarantee. The result must not
+// be stored, and it does not preserve the comparison order of JSON values, so
+// do not use it for ranges or sorting.
 func EncodeKeyForEquality(loc *time.Location, b []byte, v ...types.Datum) ([]byte, error) {
 	return encode(loc, b, v, encodeForEquality, collate.NewCollationEnabled())
 }

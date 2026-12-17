@@ -174,6 +174,28 @@ func testMVIndexCompare(t *testing.T) {
 		require.NoError(t, err)
 	})
 
+	t.Run("mv index/integer and double within the former tolerance", func(t *testing.T) {
+		// 1 and 1.000000001 differ by less than the former tolerance of 1e-8,
+		// but they are not equal.
+		row := newJSONRow(`[1]`)
+		err := checkMVIndexWithAndWithoutCache(t, tc, cols, indexInfo, tableInfo,
+			[]types.Datum{types.NewFloat64Datum(1.000000001)}, row)
+		require.Error(t, err)
+		require.True(t, ErrInconsistentIndexedValue.Equal(err))
+	})
+
+	t.Run("mv index/integer and double rounding to it", func(t *testing.T) {
+		// Both integers round to the same DOUBLE. Following MySQL, only the one
+		// named by its shortest decimal matches it.
+		err := checkMVIndexWithAndWithoutCache(t, tc, cols, indexInfo, tableInfo,
+			[]types.Datum{types.NewFloat64Datum(1.0000000000000001e18)}, newJSONRow(`[1000000000000000100]`))
+		require.NoError(t, err)
+		err = checkMVIndexWithAndWithoutCache(t, tc, cols, indexInfo, tableInfo,
+			[]types.Datum{types.NewFloat64Datum(1.0000000000000001e18)}, newJSONRow(`[1000000000000000128]`))
+		require.Error(t, err)
+		require.True(t, ErrInconsistentIndexedValue.Equal(err))
+	})
+
 	t.Run("mv index/null element", func(t *testing.T) {
 		// The write path never stores an array containing JSON null (the array cast rejects null
 		// elements), but if one ever appears, it is just the smallest element to the sorter and

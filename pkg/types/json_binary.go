@@ -607,9 +607,18 @@ func jsonFloat64ToUint64(f float64) (uint64, bool) {
 	return n, err == nil
 }
 
-// HashValue appends a self-delimiting equality key. Encode integral numbers
-// by sign and magnitude, including both signs of zero. Other DOUBLEs can
-// use their original bits because they can only equal another DOUBLE.
+// HashValue appends a self-delimiting equality key. Numbers that compare equal
+// under CompareBinaryJSON share one key, so the key can replace the value in
+// the hash tables used for grouping, DISTINCT and joins. It does not preserve
+// comparison order.
+//
+// INT64, UINT64 and integral DOUBLE values are encoded the same way. The type
+// code only marks the sign (JSONTypeCodeInt64 for negative values,
+// JSONTypeCodeUint64 otherwise) and is followed by the eight-byte magnitude,
+// so -0.0, 0.0 and 0 get the same key. An integral DOUBLE is identified by its
+// shortest round-trip decimal, as in compareFloat64Uint64. Any other DOUBLE
+// keeps its type code and raw bits, which is unambiguous because it can only be
+// equal to another DOUBLE, one with the same bits.
 func (bj BinaryJSON) HashValue(buf []byte) []byte {
 	switch bj.TypeCode {
 	case JSONTypeCodeInt64:
