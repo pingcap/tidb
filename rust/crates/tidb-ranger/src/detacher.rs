@@ -678,13 +678,15 @@ pub fn extract_eq_and_in_condition_in<'a, C: std::borrow::Borrow<Expression>>(
     // Go keeps the original expression pointer until intersection synthesizes
     // an EQ/IN. Boxing the rare Owned variant keeps `Option<BoxedExprRef>` at
     // 16 bytes instead of `size_of::<Expression>()` per column slot.
-    let mut accesses: Vec<Option<BoxedExprRef<'a>>> = Vec::with_capacity(cols.len());
+    // Per-call scratch, inline for the few columns and conditions an index
+    // detach sees.
+    let mut accesses: smallvec::SmallVec<[Option<BoxedExprRef<'a>>; 4]> = smallvec::SmallVec::new();
     accesses.resize_with(cols.len(), || None);
-    let mut points: Vec<Vec<Point>> = vec![Vec::new(); cols.len()];
-    let mut merged: Vec<bool> = vec![false; cols.len()];
+    let mut points: smallvec::SmallVec<[Vec<Point>; 4]> = smallvec::SmallVec::from_elem(Vec::new(), cols.len());
+    let mut merged: smallvec::SmallVec<[bool; 4]> = smallvec::SmallVec::from_elem(false, cols.len());
     let mut new_conditions = Vec::with_capacity(conditions.len());
     let mut column_values: Vec<Option<ValueInfo>> = vec![None; cols.len()];
-    let mut offsets = vec![-1_i64; conditions.len()];
+    let mut offsets: smallvec::SmallVec<[i64; 4]> = smallvec::SmallVec::from_elem(-1_i64, conditions.len());
     for (i, cond) in conditions.iter().enumerate() {
         let offset = get_potential_eq_or_in_col_offset_in(
             cond.borrow(),

@@ -12171,6 +12171,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "smallvec",
  "tidb-allocator-stats",
  "tidb-ast",
  "tidb-autoid",
@@ -12305,6 +12306,7 @@ dependencies = [
 name = "tidb-planner-cardinality"
 version = "0.0.0"
 dependencies = [
+ "smallvec",
  "tidb-allocator-stats",
  "tidb-ast",
  "tidb-cgroup",

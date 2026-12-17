@@ -3117,8 +3117,8 @@ impl IndexEstimationPins {
         index_id: i64,
         valid_columns: Option<&[i64]>,
     ) -> usize {
-        let declared = coll.index_columns(index_id).to_vec();
-        let valid_ids = valid_columns.map_or_else(|| declared.clone(), <[i64]>::to_vec);
+        let declared = coll.index_columns(index_id);
+        let valid_ids: &[i64] = valid_columns.unwrap_or(declared);
         let valid_columns = valid_ids
             .iter()
             .map(|id| {

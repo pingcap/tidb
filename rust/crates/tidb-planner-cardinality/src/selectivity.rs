@@ -819,7 +819,7 @@ pub fn get_row_count_by_index_ranges(
     let valid_columns = index_columns
         .iter()
         .map(|column| column.unique_id)
-        .collect::<Vec<_>>();
+        .collect::<smallvec::SmallVec<[_; 4]>>();
     let main = pins.pin(coll, index_id, Some(&valid_columns));
     let mut recursive_handles = Vec::new();
     for id in coll.index_columns(index_id) {
@@ -843,7 +843,7 @@ pub fn get_row_count_by_index_ranges(
     let virtual_columns = index_columns
         .iter()
         .map(|column| column.virtual_expr.is_some())
-        .collect::<Vec<_>>();
+        .collect::<smallvec::SmallVec<[_; 4]>>();
     let record_position = |position: usize| {
         if let Some(column) = index_columns.get(position) {
             record_column(column.id);

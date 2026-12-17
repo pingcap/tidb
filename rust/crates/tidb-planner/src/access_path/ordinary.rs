@@ -70,7 +70,8 @@ pub(crate) fn fill_index_path(
             ..Default::default()
         }
     } else {
-        let (cols, lengths): (Vec<_>, Vec<_>) = columns.iter().cloned().unzip();
+        // Inline for an index's few columns: the detach reads them as slices.
+        let (cols, lengths): (smallvec::SmallVec<[_; 4]>, smallvec::SmallVec<[_; 4]>) = columns.iter().cloned().unzip();
         context
             .detach_index_range(conditions, &cols, &lengths)
             .map_err(|error| match error {
