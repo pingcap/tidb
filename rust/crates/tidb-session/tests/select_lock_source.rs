@@ -125,3 +125,43 @@ fn union_scan_over_pruned_partition_table_dual_succeeds() {
         tk.must_exec("rollback");
     }
 }
+
+/// In static partition prune mode, a dirty partitioned table is wrapped in
+/// `LogicalUnionScan` before `buildSelectLock` appends `_tidb_tid` to its
+/// underlying `DataSource` schema. Column pruning (`used_column_schema` and
+/// `LogicalUnionScan::prune_columns_local`) must delegate through `UnionScan`
+/// and `Lock` to the child's live schema so a parent `LogicalJoin` does not
+/// drop `_tidb_tid` and fail with `SelectLock requires its physical partition ID`.
+#[test]
+fn select_lock_over_dirty_partitioned_table_in_join_preserves_phys_tbl_id() {
+    let mut tk = TestKit::new();
+    for mode in ["static", "dynamic"] {
+        tk.must_exec(&format!("set @@session.tidb_partition_prune_mode = '{mode}'"));
+        tk.must_exec("drop table if exists tp_lk1, tp_lk2");
+        tk.must_exec(
+            "create table tp_lk1 (c_int int primary key, c_str varchar(40)) \
+             partition by hash (c_int) partitions 4",
+        );
+        tk.must_exec(
+            "create table tp_lk2 (c_int int primary key, c_str varchar(40)) \
+             partition by hash (c_int) partitions 4",
+        );
+        tk.must_exec("insert into tp_lk1 values (1, 'a'), (2, 'b')");
+        tk.must_exec("insert into tp_lk2 values (1, 'x'), (2, 'y')");
+        tk.must_exec("begin pessimistic");
+        // Dirty tp_lk1 so buildDataSource wraps it in LogicalUnionScan.
+        tk.must_exec("insert into tp_lk1 values (5, 'dirty')");
+        tk.must_query(
+            "select tp_lk1.c_int, tp_lk2.c_str \
+             from tp_lk1 join tp_lk2 on tp_lk1.c_int = tp_lk2.c_int \
+             order by tp_lk1.c_int for update",
+        )
+        .check(["1 x", "2 y"]);
+        tk.must_query(
+            "select tp_lk1.c_int, tp_lk1.c_str \
+             from tp_lk1 where tp_lk1.c_int >= 1 order by tp_lk1.c_int for update",
+        )
+        .check(["1 a", "2 b", "5 dirty"]);
+        tk.must_exec("rollback");
+    }
+}

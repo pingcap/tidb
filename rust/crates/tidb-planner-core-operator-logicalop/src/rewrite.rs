@@ -134,7 +134,9 @@ fn used_column_schema(node: &LogicalPlan) -> Option<&Schema> {
         LogicalPlan::Limit(_)
         | LogicalPlan::TopN(_)
         | LogicalPlan::Sort(_)
-        | LogicalPlan::MaxOneRow(_) => node
+        | LogicalPlan::MaxOneRow(_)
+        | LogicalPlan::UnionScan(_)
+        | LogicalPlan::Lock(_) => node
             .children()
             .first()
             .map_or_else(|| node.schema(), used_column_schema),
@@ -1248,8 +1250,17 @@ impl PruneColumns<'_, '_> {
                 Descend::Children(crate::fold::Downs::from_iter([widened]))
             }
             // Go `LogicalUnionScan.PruneColumns` (`logical_union_scan.go:88`).
+            // Go's `LogicalUnionScan.Schema()` dynamically delegates to its
+            // child, so use the child's live schema (which may have gained
+            // `_tidb_tid` from `buildSelectLock` after `UnionScan` was built).
             LogicalPlan::UnionScan(op) => {
-                let child_used = op.prune_columns_local(&parent_used_cols, &**own_schema);
+                let child_schema = op
+                    .base
+                    .children()
+                    .first()
+                    .and_then(used_column_schema)
+                    .unwrap_or(&**own_schema);
+                let child_used = op.prune_columns_local(&parent_used_cols, child_schema);
                 self.stash
                     .push(PendingColumns::RebuildFromChild(parent_used_cols));
                 Descend::Children(crate::fold::Downs::from_iter([child_used]))
