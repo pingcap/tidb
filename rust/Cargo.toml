@@ -478,7 +478,7 @@ rustix = { version = "1.1", features = ["process"] }
 nix = { version = "0.31.3", features = ["resource", "socket"] }
 # Go os.Hostname uses GetComputerNameExW on Windows; SEM restores that value.
 windows-sys = "0.61"
-base64 = "0.22"
+base64 = "0.23"
 snap = "1"
 # Secure, atomic temporary spill-file creation. The random-name algorithm is
 # an OS/library concern; TiDB's contract is uniqueness, privacy, and exclusive
@@ -516,7 +516,7 @@ ryu = "1.0"
 unicode-general-category = "1.1"
 # `JSON_SCHEMA_VALID` follows TiDB's qri-io validator at draft 2019-09,
 # including its file and HTTP(S) retrieval of external `$ref` schemas.
-jsonschema = { version = "0.49.9", default-features = false, features = ["resolve-file", "resolve-http", "tls-ring"] }
+jsonschema = { version = "0.66", default-features = false, features = ["resolve-file", "resolve-http", "tls-ring"] }
 # PD's placement-rule API is HTTP-only -- `pd/client/http` is what Go reaches
 # it through, and neither this tree's gRPC PD client nor `tikv/client-rust`
 # exposes it. Already in the lock as a transitive dependency of `jsonschema`,

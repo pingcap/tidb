@@ -69,7 +69,7 @@ base64-simd = "0.8"
 getrandom = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
-jiff = { version = "0.2", features = ["tzdb-bundle-always"] }
+jiff = { version = "1", features = ["tzdb-bundle-always"] }
 regex = { workspace = true }
 sha1 = { workspace = true }
 sha2 = { workspace = true }

@@ -2149,7 +2149,7 @@ fn value_response(path: &str) -> Option<Result<String, String>> {
 /// The input offset Go's `base64.CorruptInputError` reports.
 fn base64_error_offset(error: &base64::DecodeError) -> usize {
     match error {
-        base64::DecodeError::InvalidByte(offset, _) | base64::DecodeError::InvalidLastSymbol(offset, _) => *offset,
+        base64::DecodeError::InvalidByte(offset, _) | base64::DecodeError::InvalidLastSymbol { offset, .. } => *offset,
         base64::DecodeError::InvalidLength(length) => *length,
         base64::DecodeError::InvalidPadding => 0,
     }

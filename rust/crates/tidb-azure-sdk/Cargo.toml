@@ -19,7 +19,7 @@ azure_core = "=1.0.0"
 async-trait.workspace = true
 chrono.workspace = true
 openssl = "0.10.79"
-base64 = "0.22"
+base64 = { workspace = true }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["process", "rt-multi-thread", "time"] }
 reqsign-core = "4"

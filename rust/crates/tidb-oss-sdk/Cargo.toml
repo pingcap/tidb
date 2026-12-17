@@ -23,7 +23,7 @@ http = "1"
 hmac = "0.13"
 sha2 = { workspace = true }
 sha1 = { workspace = true }
-base64 = "0.22"
+base64 = { workspace = true }
 serde_json.workspace = true
 uuid = { version = "1", features = ["v4"] }
 hex = "0.4"
