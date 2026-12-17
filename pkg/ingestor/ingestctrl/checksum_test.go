@@ -209,7 +209,7 @@ func TestDoChecksumWithTikv(t *testing.T) {
 		require.NotZero(t, checksumTS)
 		require.Equal(t, checksumTS, ts)
 		require.True(t, checksumExec.manager.started.Load())
-		require.Zero(t, checksumExec.manager.currentTS)
+		require.Zero(t, checksumExec.manager.currentTS())
 		require.Equal(t, 0, len(checksumExec.manager.tableGCSafeTS))
 		checksumExec.Close()
 		require.False(t, checksumExec.manager.started.Load())
@@ -414,6 +414,39 @@ func TestGcTTLManagerSingle(t *testing.T) {
 }
 
 func TestGcTTLManagerMulti(t *testing.T) {
+	t.Run("out of order and equal timestamps", func(t *testing.T) {
+		pdClient := &testPDClient{}
+		manager := newGCTTLManager(pdClient, lightningServicePrefix)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		defer manager.close()
+
+		for i, ts := range []uint64{5, 2, 4, 1, 3, 1} {
+			require.NoError(t, manager.addOneJob(ctx, fmt.Sprintf("test%d", i), ts))
+			require.Equal(t, []uint64{5, 2, 2, 1, 1, 1}[i], manager.currentTS())
+		}
+		for _, step := range []struct {
+			table string
+			want  uint64
+		}{
+			{"missing", 1},
+			{"test3", 1}, // Another job still needs the same oldest timestamp.
+			{"test0", 1},
+			{"test5", 2},
+			{"test2", 2},
+			{"test1", 3},
+			{"test4", 0},
+			{"missing", 0},
+		} {
+			manager.removeOneJob(step.table)
+			require.Equal(t, step.want, manager.currentTS(), step.table)
+		}
+		require.Empty(t, manager.tableGCSafeTS)
+		require.True(t, pdClient.isServiceGCSafePointExist(manager.serviceID))
+		manager.close()
+		require.False(t, pdClient.isServiceGCSafePointExist(manager.serviceID))
+	})
+
 	pdClient := &testPDClient{}
 	manager := newGCTTLManager(pdClient, lightningServicePrefix)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -422,23 +455,23 @@ func TestGcTTLManagerMulti(t *testing.T) {
 	for i := uint64(1); i <= 5; i++ {
 		err := manager.addOneJob(ctx, fmt.Sprintf("test%d", i), i)
 		require.NoError(t, err)
-		require.Equal(t, uint64(1), manager.currentTS)
+		require.Equal(t, uint64(1), manager.currentTS())
 	}
 
 	manager.removeOneJob("test2")
-	require.Equal(t, uint64(1), manager.currentTS)
+	require.Equal(t, uint64(1), manager.currentTS())
 
 	manager.removeOneJob("test1")
-	require.Equal(t, uint64(3), manager.currentTS)
+	require.Equal(t, uint64(3), manager.currentTS())
 
 	manager.removeOneJob("test3")
-	require.Equal(t, uint64(4), manager.currentTS)
+	require.Equal(t, uint64(4), manager.currentTS())
 
 	manager.removeOneJob("test4")
-	require.Equal(t, uint64(5), manager.currentTS)
+	require.Equal(t, uint64(5), manager.currentTS())
 
 	manager.removeOneJob("test5")
-	require.Equal(t, uint64(0), manager.currentTS)
+	require.Equal(t, uint64(0), manager.currentTS())
 	require.True(t, pdClient.isServiceGCSafePointExist(manager.serviceID))
 	manager.close()
 	require.False(t, pdClient.isServiceGCSafePointExist(manager.serviceID))

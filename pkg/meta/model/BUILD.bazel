@@ -3,6 +3,7 @@ load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "model",
     srcs = [
+        "action_trait.go",
         "bdr.go",
         "column.go",
         "db.go",
@@ -46,6 +47,7 @@ go_test(
     name = "model_test",
     timeout = "short",
     srcs = [
+        "action_trait_test.go",
         "bdr_test.go",
         "column_test.go",
         "index_test.go",
