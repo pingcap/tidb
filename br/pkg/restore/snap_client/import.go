@@ -484,9 +484,9 @@ func (importer *SnapFileImporter) Import(
 		workerpool := util.NewWorkerPool(uint(workerpoolsize), "restore region")
 		eg, ectx := errgroup.WithContext(ctx)
 		logutil.CL(ctx).Debug("scan regions", logutil.Key("start key", startKey), logutil.Key("end key", endKey), zap.Int("count", len(regionInfos)), zap.Int("pool size", workerpoolsize))
-		start := time.Now()
 		// Try to download and ingest the file in every region
 		for i, regionInfo := range regionInfos {
+			start := time.Now()
 			info := regionInfo
 			// Try to download file.
 			ectx := logutil.ContextWithField(ectx, zap.Int("region#", i), zap.Int("total#", len(regionInfos)))
