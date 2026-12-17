@@ -3826,3 +3826,15 @@ func (b *builtinGeometryToBareSig) CloneWithArgs(args []Expression) builtinFunc 
 	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
 	return newSig
 }
+
+func (b *builtinStAsEWKBSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinStAsEWKBSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinStGeomFromEWKBSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinStGeomFromEWKBSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
