@@ -85,6 +85,7 @@ mod masking_policy;
 mod masking_policy_ddl;
 mod masking_policy_diagnostics;
 mod masking_policy_projection;
+mod masking_policy_restrict;
 mod materialized_view;
 mod mem_quota;
 mod mpp_execution;

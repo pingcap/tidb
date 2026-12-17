@@ -214,6 +214,30 @@ fn class_scalar_function(
     ))
 }
 
+/// Go `maskingStateWriteFuncArgs`: the functions that keep arguments in
+/// observable state, with the number of those leading arguments and the name
+/// Go's error gives them (`strings.ToUpper(v.FnName.L)`). "SETVAR is what a
+/// user variable assignment is rewritten to, and can also be called by name:
+/// it keeps its value under its name, which is evaluated for every row as
+/// well. GET_LOCK keeps the lock name in the session and in the lock it
+/// holds."
+pub(crate) fn masking_state_write_func_args(name: &str) -> Option<(usize, &'static str)> {
+    [("setvar", 2, "SETVAR"), ("last_insert_id", 1, "LAST_INSERT_ID"), ("get_lock", 1, "GET_LOCK"), ("setval", 2, "SETVAL")]
+        .into_iter()
+        .find(|(function, ..)| name.eq_ignore_ascii_case(function))
+        .map(|(_, count, shape)| (count, shape))
+}
+
+/// Go `funcCallToExpression`'s `checkMaskingStateWrite` over the arguments a
+/// function keeps in observable state.
+fn record_masking_state_writes<R: ColumnResolver>(name: &str, args: &[Expression], resolver: &R) {
+    if let Some((count, shape)) = masking_state_write_func_args(name) {
+        for arg in &args[..count.min(args.len())] {
+            resolver.record_masking_state_write(arg, shape);
+        }
+    }
+}
+
 /// Go `maskingSource` / `setMaskingSource(expr, source, maskingRebuilder(...))`
 /// around a rewrite of its own: `build` makes the expression from `args`, and
 /// built again for other arguments it runs as for an ordinary expression over
@@ -1381,6 +1405,7 @@ fn rewrite_leaf_literal(
         Expr::Assign { name, value } => {
             let name = tidb_hack::go_to_lower(name);
             let value = rewrite_expr_resolved(value, resolver)?;
+            resolver.record_masking_state_write(&value, "user variable assignment");
             let declared = value
                 .static_type()
                 .cloned()
@@ -1707,6 +1732,16 @@ fn finish_function_call(
     } else {
         lowered
     };
+    // Go `newFunctionImpl`: `case ast.GetVar: return
+    // BuildGetVarFunction(ctx, args[0], retType)`, before the class is
+    // looked up; a call by name has the call's own zero type.
+    if lowered == "getvar" && rewritten.len() == 1 {
+        return tidb_expr::builtin_other::build_get_var_function(
+            &tidb_expr::builtin::ResolverBuildContext(resolver),
+            rewritten.pop().expect("one argument"),
+            FieldType::new(FieldTypeCode::Unspecified),
+        );
+    }
     let Some(class) = tidb_expr::builtin::funcs_or_extension(&lowered) else {
         return Err(tidb_expr::builtin_registry::unresolved_error(
             &lowered,
@@ -1814,6 +1849,15 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
         // An ordinary builtin call: its function class builds the node.
         Expr::Func { name, args, .. } => {
             let lowered = name.to_ascii_lowercase();
+            if lowered == "setval" {
+                // Go `funcCallToExpression`: "View bodies are expanded after
+                // the AST cache check. SETVAL must be replanned to recheck
+                // masking access, even when plan caching is forced."
+                if let Some(ctx) = resolver.comparison_context() {
+                    ctx.set_force_plan_cache(false);
+                    ctx.set_skip_plan_cache("query has 'setval' is un-cacheable");
+                }
+            }
             if lowered == "values" {
                 if let [Expr::Column(path)] = args.as_slice() {
                     if let Some((offset, ret_tp)) = resolver.resolve_values(path) {
@@ -1897,6 +1941,7 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
                     for arg in &args[1..] {
                         rewritten.push(rewrite_expr_resolved(arg, &child_resolver)?);
                     }
+                    record_masking_state_writes(&lowered, &rewritten, resolver);
                     let class = tidb_expr::builtin::funcs(&lowered).expect("sequence function class");
                     ensure_single_column(&rewritten.iter().collect::<Vec<_>>())?;
                     return class_function(class, &lowered, rewritten, resolver);
@@ -2014,6 +2059,7 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
                 .iter()
                 .map(|arg| rewrite_expr_resolved(arg, &child_resolver))
                 .collect::<Result<_, _>>()?;
+            record_masking_state_writes(&lowered, &rewritten, resolver);
             finish_function_call(&lowered, rewritten, resolver)
         }
         // Go builds one `builtinCast*As*Sig` per target type, so the cast

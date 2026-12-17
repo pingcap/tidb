@@ -435,6 +435,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         .gen_with_stack_by_args(&[column_name.into()]),
                 ));
             }
+            self.ctx.record_masking_policy_check(policy.id, table_id, column_id, op);
             checked.insert(policy.id);
         }
         Ok(())
@@ -479,6 +480,126 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         match stored {
             Some(expr) => walker.walk_expression(plan, expr),
             None => walker.walk_by_index(plan, output_col_idx),
+        }
+        walker.sources
+    }
+}
+
+/// Go `insertPlan.TableSchema` with `insertPlan.Table.Meta()`: the columns of
+/// the existing row that ON DUPLICATE KEY UPDATE reads, by their unique ids
+/// in the assignments' schema. A temporary table has none.
+pub(crate) struct InsertTargetColumns {
+    pub(crate) tbl_info: tidb_model::GoShared<tidb_model::TableInfo>,
+    pub(crate) columns: Vec<(i64, tidb_model::GoShared<tidb_model::ColumnInfo>)>,
+}
+
+/// A value a rewrite keeps in observable state (Go `checkMaskingStateWrite`'s
+/// `stored`), by the columns it reads.
+#[derive(Debug)]
+pub(crate) struct PendingStateWrite {
+    columns: Vec<Column>,
+    /// The outer query's columns, read through correlated columns: they are
+    /// checked against the enclosing block's plan, which reads them.
+    correlated: Vec<Column>,
+    shape: &'static str,
+}
+
+impl PendingStateWrite {
+    /// `None` when `stored` reads no column, which Go does not check.
+    pub(crate) fn of(stored: &Expression, shape: &'static str) -> Option<Self> {
+        let columns = extract_columns(stored);
+        let correlated: Vec<Column> = extract_cor_columns(stored).into_iter().map(|cor| cor.column).collect();
+        (!columns.is_empty() || !correlated.is_empty()).then_some(Self {
+            columns,
+            correlated,
+            shape,
+        })
+    }
+}
+
+impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+    /// Go `PlanBuilder.checkMaskingPolicyStateWrite` for the values the
+    /// rewrites over `plan` recorded: "rejects an expression that keeps the
+    /// value of stored in observable state, such as session state or shared
+    /// sequence state, when stored reads a column that is masked for the
+    /// current session. Masking applies to the statement result only, so a
+    /// later statement could read the original value back from that state.
+    /// In ON DUPLICATE KEY UPDATE, the columns of insertPlan's table are read
+    /// from the existing row rather than from p."
+    ///
+    /// Go checks each value while rewriting it, against the plan being
+    /// rewritten; the Rust rewriter has no plan, so the values are checked
+    /// once the plan they were rewritten over is complete, before the block's
+    /// masking projection is built and before a subquery is evaluated.
+    /// Columns of an outer query are left for the enclosing block.
+    pub(crate) fn check_masking_state_writes(
+        &mut self,
+        plan: &LogicalPlan,
+        insert_target: Option<&InsertTargetColumns>,
+    ) -> Result<(), PlanError> {
+        let pending = std::mem::take(&mut *self.pending_state_writes.borrow_mut());
+        if pending.is_empty() || self.ctx.in_restricted_sql() {
+            return Ok(());
+        }
+        let enabled = self.masking_enabled(&[plan])?;
+        let mut deferred = Vec::new();
+        for write in pending {
+            let mut sources = if enabled {
+                self.extract_stored_source_columns(plan, &write.columns)
+            } else {
+                Vec::new()
+            };
+            if let Some(target) = insert_target {
+                for col in &write.columns {
+                    if let Some((_, col_info)) = target.columns.iter().find(|(id, _)| *id == col.unique_id) {
+                        sources.push(MaskingPolicySourceColumn {
+                            tbl_info: target.tbl_info.clone(),
+                            col_info: col_info.clone(),
+                        });
+                    }
+                }
+            }
+            for source in &sources {
+                let (table_id, column_id) = (source.tbl_info.read().id, source.col_info.read().id);
+                let Some(policy) = self
+                    .source
+                    .masking_policy_by_table_column(table_id, column_id)
+                    .map_err(PlanError::from)?
+                else {
+                    continue;
+                };
+                if policy.status != tidb_model::MaskingPolicyStatus::ENABLE {
+                    continue;
+                }
+                if !self.can_current_session_read_unmasked_column(&policy, &source.tbl_info, &source.col_info)? {
+                    return Err(crate::masking_policy_projection::MaskingError::NotPreserved(write.shape).into_plan_error());
+                }
+            }
+            if !write.correlated.is_empty() {
+                deferred.push(PendingStateWrite {
+                    columns: write.correlated,
+                    correlated: Vec::new(),
+                    shape: write.shape,
+                });
+            }
+        }
+        self.pending_state_writes.borrow_mut().extend(deferred);
+        Ok(())
+    }
+
+    /// Go `extractMaskingPolicySourceColumns(p, -1, stored)` over the
+    /// columns `stored` reads.
+    fn extract_stored_source_columns(&self, plan: &LogicalPlan, columns: &[Column]) -> Vec<MaskingPolicySourceColumn> {
+        let mut walker = SourceWalker {
+            masking_source_plans: &self.masking_source_plans,
+            stored: true,
+            sources: Vec::new(),
+            seen: HashSet::new(),
+            visited: HashSet::new(),
+            apply_outers: Vec::new(),
+        };
+        for column in columns {
+            walker.walk_by_column(plan, column);
         }
         walker.sources
     }

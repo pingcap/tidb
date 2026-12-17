@@ -9079,6 +9079,12 @@ impl Columns for StmtContext {
         }
     }
 
+    fn set_force_plan_cache(&self, force: bool) {
+        if let Some(state) = self.range_fallback.get() {
+            state.tracker.set_force_plan_cache(force);
+        }
+    }
+
     fn enable_alternative_logical_plans(&self) -> bool {
         self.enable_alternative_logical_plans
     }
@@ -9356,6 +9362,24 @@ impl Columns for StmtContext {
 
     fn append_advice_warning(&self, code: u16, message: &str) {
         self.append_leveled(WarningLevel::Warning, code, message);
+    }
+
+    fn record_masking_policy_check(
+        &self,
+        policy_id: i64,
+        table_id: i64,
+        column_id: i64,
+        operation: tidb_ast::MaskingPolicyRestrictOps,
+    ) {
+        StmtContext::record_masking_policy_check(
+            self,
+            tidb_stmtctx::masking_diagnostics::MaskingPolicyCheck {
+                policy_id,
+                table_id,
+                column_id,
+                operation,
+            },
+        );
     }
 
     fn append_error_warning(&self, error: &tidb_mysql::errors::SqlError) {

@@ -546,7 +546,16 @@ pub(super) fn session_context_with_identity(
     connection_id: u64,
     identity: crate::domain::configured_user_store::AuthenticatedIdentity,
 ) -> SessionContext {
-    let peer_addr: SocketAddr = "127.0.0.1:4000".parse().expect("peer address");
+    session_context_with_identity_from(connection_id, identity, "127.0.0.1")
+}
+
+/// [`session_context_with_identity`] of a client connecting from `host`.
+pub(super) fn session_context_with_identity_from(
+    connection_id: u64,
+    identity: crate::domain::configured_user_store::AuthenticatedIdentity,
+    host: &str,
+) -> SessionContext {
+    let peer_addr: SocketAddr = format!("{host}:4000").parse().expect("peer address");
     SessionContext {
         connection_id,
         peer_addr: peer_addr.into(),

@@ -55,17 +55,28 @@ pub(crate) fn ensure_benchmark_eval_type(
 /// SAME `&[String]` the row path hands it straight from the parser.
 pub const SEQUENCE_PATH_SEPARATOR: char = '\0';
 
+///
+/// Any other first argument is evaluated, as Go's `b.args[0].EvalString`:
+/// `getSchemaAndSequence` splits the text at its dots into the database and
+/// the sequence (`SETVAL(CONCAT('db.', name), n)`).
 pub(crate) fn sequence_path(value: &Datum) -> Result<Vec<String>, EvalError> {
-    match value {
-        Datum::Bytes(bytes) => Ok(String::from_utf8(bytes.clone())
-            .map_err(|_| EvalError::Unsupported("a sequence name must be text"))?
-            .split(SEQUENCE_PATH_SEPARATOR)
-            .map(str::to_owned)
-            .collect()),
-        _ => Err(EvalError::Unsupported(
-            "a sequence builtin's first argument must be a name",
-        )),
+    let name = match value {
+        Datum::Bytes(bytes) => String::from_utf8(bytes.clone())
+            .map_err(|_| EvalError::Unsupported("a sequence name must be text"))?,
+        other => other
+            .sql_string()
+            .map_err(|_| EvalError::Unsupported("a sequence name must be text"))?,
+    };
+    if name.contains(SEQUENCE_PATH_SEPARATOR) {
+        return Ok(name.split(SEQUENCE_PATH_SEPARATOR).map(str::to_owned).collect());
     }
+    // Go `getSchemaAndSequence`.
+    let mut parts = name.split('.');
+    let first = parts.next().unwrap_or_default().to_owned();
+    Ok(match parts.next() {
+        None => vec![first],
+        Some(seq) => vec![first, seq.to_owned()],
+    })
 }
 
 #[cfg(test)]

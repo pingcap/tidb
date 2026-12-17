@@ -190,6 +190,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     let mut markers = BTreeMap::new();
                     markers.insert(MarkerKind::Column, schema.columns.clone());
                     let rewritten = builder.rewrite_scalar(&scratch, &schema, &names, &markers)?;
+                    builder.check_masking_state_writes(&plan, None)?;
                     check_not_multi_column_row(&rewritten)?;
                     expressions.push(Some(rewritten));
                 }

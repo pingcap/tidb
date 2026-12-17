@@ -40,6 +40,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             &[String],
         ) -> Result<Vec<FkTriggerNode>, PlanError>,
     ) -> Result<PhysicalPlan, PlanError> {
+        self.in_insert_stmt = true;
         self.add_opt_flag(tidb_planner_core_rule::flags::PRUNE_COLUMNS);
         let target = self.resolve_insert_target(insert)?;
         self.table_info_2_schema_and_names(&target);

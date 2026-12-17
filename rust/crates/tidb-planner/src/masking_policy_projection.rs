@@ -84,9 +84,11 @@ impl MaskingError {
     /// Go `maskingNotPreservedError.Error()`.
     pub(crate) fn into_plan_error(self) -> PlanError {
         match self {
-            Self::NotPreserved(shape) => {
-                PlanError::internal(format!("masking policy cannot be preserved through {shape}"))
-            }
+            // A plain Go error (not `ErrInternal`), which a view's build
+            // turns into `ErrViewInvalid`.
+            Self::NotPreserved(shape) => PlanError::from(tidb_terror::MysqlError::unknown(format!(
+                "masking policy cannot be preserved through {shape}"
+            ))),
             Self::Plan(error) => error,
         }
     }
@@ -1421,6 +1423,15 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         plan: LogicalPlan,
         old_len: usize,
     ) -> Result<LogicalPlan, PlanError> {
+        if self.in_insert_stmt {
+            // Go: "Check original output lineage before rejecting an
+            // unsupported masked result, so INSERT ... SELECT reports its
+            // policy's access restriction."
+            self.check_masking_policy_restrict_on_select_plan(
+                &plan,
+                tidb_ast::MaskingPolicyRestrictOps::OP_INSERT_INTO_SELECT,
+            )?;
+        }
         self.build_masking_projection(plan, old_len, false)
     }
 

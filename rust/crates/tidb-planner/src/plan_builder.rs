@@ -778,6 +778,11 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     /// Go `maskingSourcePlans`: the masking projections built, whose source
     /// plan (their child) RESTRICT ON checks walk through.
     pub(crate) masking_source_plans: std::collections::HashSet<i32>,
+    /// The values the rewrites of the query block being built keep in
+    /// observable state (Go `checkMaskingStateWrite`), checked against the
+    /// block's plan when it is complete
+    /// ([`PlanBuilder::check_masking_state_writes`]).
+    pub(crate) pending_state_writes: std::cell::RefCell<Vec<crate::masking_policy_restrict::PendingStateWrite>>,
     /// Go `maskScalarSubqueryValue`: positive while building expressions
     /// whose values are stored or returned without a final SELECT projection
     /// (SET, DO, UPDATE assignments, INSERT values).
@@ -829,6 +834,8 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     /// Go `inDeleteStmt`: a DELETE's read is over `DeletableCols()`, an
     /// UPDATE's over `WritableCols()` (`buildDataSource`).
     pub in_delete_stmt: bool,
+    /// Go `StmtCtx.InInsertStmt`: the statement is an INSERT or REPLACE.
+    pub in_insert_stmt: bool,
     /// The columns a DML read keeps, as `(table or alias, column)` pairs in
     /// lower case (Go `pruneAndBuildColPositionInfoForDelete` for DELETE; the
     /// `used` set of `buildUpdate` for a multi-table UPDATE): everything
@@ -1139,6 +1146,9 @@ pub struct PlanScopeResolver<'a> {
     ambiguous_column: std::cell::RefCell<Option<String>>,
     /// Go `preserveMaskingDependencies` with `b.maskingSources`.
     masking_sources: Option<&'a tidb_expr::substitute_source::SubstituteSources>,
+    /// The builder's [`PlanBuilder::pending_state_writes`], which
+    /// [`ColumnResolver::record_masking_state_write`] fills.
+    state_writes: Option<&'a std::cell::RefCell<Vec<crate::masking_policy_restrict::PendingStateWrite>>>,
     /// Go `expressionRewriter.allowBuildCastArray`: only the rebuild of a
     /// virtual generated column may contain `CAST(... AS ... ARRAY)`.
     allow_build_cast_array: bool,
@@ -1247,6 +1257,7 @@ impl<'a> PlanScopeResolver<'a> {
             over_union_all: false,
             ambiguous_column: std::cell::RefCell::new(None),
             masking_sources: None,
+            state_writes: None,
             allow_build_cast_array: false,
             default_lookup: None,
             values_scope: None,
@@ -1290,6 +1301,7 @@ impl<'a> PlanScopeResolver<'a> {
             over_union_all: false,
             ambiguous_column: std::cell::RefCell::new(None),
             masking_sources: None,
+            state_writes: None,
             allow_build_cast_array: false,
             default_lookup: None,
             values_scope: None,
@@ -1332,6 +1344,15 @@ impl<'a> PlanScopeResolver<'a> {
     #[must_use]
     pub fn with_masking_sources(mut self, sources: Option<&'a tidb_expr::substitute_source::SubstituteSources>) -> Self {
         self.masking_sources = sources;
+        self
+    }
+
+    /// Where [`ColumnResolver::record_masking_state_write`] records.
+    pub(crate) fn with_state_writes(
+        mut self,
+        state_writes: &'a std::cell::RefCell<Vec<crate::masking_policy_restrict::PendingStateWrite>>,
+    ) -> Self {
+        self.state_writes = Some(state_writes);
         self
     }
 
@@ -1611,6 +1632,14 @@ pub(crate) fn field_name_ambiguity(names: &[FieldName], path: &[tidb_ast::Name])
 impl ColumnResolver for PlanScopeResolver<'_> {
     fn masking_sources(&self) -> Option<&tidb_expr::substitute_source::SubstituteSources> {
         self.masking_sources
+    }
+
+    fn record_masking_state_write(&self, stored: &Expression, shape: &'static str) {
+        if let Some(state_writes) = self.state_writes {
+            if let Some(write) = crate::masking_policy_restrict::PendingStateWrite::of(stored, shape) {
+                state_writes.borrow_mut().push(write);
+            }
+        }
     }
 
     fn resolve_values(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType)> {
@@ -1957,6 +1986,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             preserve_masking_dependencies: std::cell::Cell::new(false),
             mask_scalar_subquery_value: 0,
             masking_source_plans: std::collections::HashSet::new(),
+            pending_state_writes: std::cell::RefCell::new(Vec::new()),
             compared_subquery: false,
             is_cte: false,
             building_recursive_part_for_cte: false,
@@ -1974,6 +2004,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             is_for_update_read: false,
             in_update_or_delete_stmt: false,
             in_delete_stmt: false,
+            in_insert_stmt: false,
             dml_keep: None,
             update_commit_ts_refs: BTreeSet::new(),
             allocate_delete_root: false,
@@ -2587,7 +2618,8 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             self.masking_sources
                 .as_ref()
                 .filter(|_| self.preserve_masking_dependencies.get()),
-        );
+        )
+        .with_state_writes(&self.pending_state_writes);
         resolver.block_expand = self.current_block_expand.as_ref();
         let default_lookup = |path: &[tidb_ast::Name]| self.eval_default_expr(path, names);
         let mut resolver = resolver.with_default_lookup(&default_lookup);
@@ -2878,8 +2910,10 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             error: Option<PlanError>,
             changed: bool,
             /// Go `er.astNodeStack`, reduced to whether each expression on
-            /// the way down is a parenthesis or an `AND`/`OR`.
-            connectives: Vec<bool>,
+            /// the way down is a parenthesis or an `AND`/`OR` (`.0`), and
+            /// whether it keeps its argument in observable state (`.1`, Go
+            /// `enterMaskingStateWrite`).
+            connectives: Vec<(bool, bool)>,
         }
 
         impl<S: TableSource, C: Columns> tidb_ast::Visitor for Lowerer<'_, '_, S, C> {
@@ -2890,10 +2924,25 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
                 let Some(expr) = node.downcast_mut::<Expr>() else {
                     return false;
                 };
-                self.connectives.push(matches!(
+                let connective = matches!(
                     expr,
                     Expr::Paren(_) | Expr::Binary(tidb_ast::BinaryOp::LogicAnd | tidb_ast::BinaryOp::LogicOr, ..)
-                ));
+                );
+                // Go `enterMaskingStateWrite`: "A scalar subquery in the
+                // argument is a stored value and masks its own result, as in
+                // SET and DO."
+                let state_write = match expr {
+                    Expr::Assign { .. } => true,
+                    Expr::Func { name, args, .. } => {
+                        !args.is_empty()
+                            && crate::expression_rewriter::leave::masking_state_write_func_args(name).is_some()
+                    }
+                    _ => false,
+                };
+                if state_write {
+                    self.builder.mask_scalar_subquery_value += 1;
+                }
+                self.connectives.push((connective, state_write));
                 // Go's `expressionRewriter` lowers a direct subquery, a
                 // quantified comparison, an IN, and an EXISTS into an Apply or
                 // semi-join. A SELECT field reaches all four here; the filter
@@ -3077,7 +3126,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
                         ) && self
                             .connectives
                             .split_last()
-                            .is_some_and(|(_, ancestors)| ancestors.iter().all(|c| *c));
+                            .is_some_and(|(_, ancestors)| ancestors.iter().all(|c| c.0));
                         match rewriter.handle_in_subquery(
                             outer,
                             &left,
@@ -3192,7 +3241,9 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
 
             fn leave(&mut self, node: &mut dyn std::any::Any) -> bool {
                 if node.is::<Expr>() {
-                    self.connectives.pop();
+                    if self.connectives.pop().is_some_and(|(_, state_write)| state_write) {
+                        self.builder.mask_scalar_subquery_value -= 1;
+                    }
                 }
                 true
             }
@@ -3205,8 +3256,11 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             changed: false,
             connectives: Vec::with_capacity(16),
         };
+        let value_ctx = lowerer.builder.mask_scalar_subquery_value;
         use tidb_ast::Visitable as _;
         expr.accept(&mut lowerer);
+        // A failed lowering stops entering expressions it still leaves.
+        lowerer.builder.mask_scalar_subquery_value = value_ctx;
         if let Some(error) = lowerer.error {
             return Err(error);
         }
@@ -3318,7 +3372,18 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             && (parent_clause != ClauseCode::FieldList || saved_compared_subquery);
         // Go `buildSubquery` builds the query through `buildResultSetNode`.
         let saved_building_result_set_node = std::mem::replace(&mut self.building_result_set_node, true);
+        // The subquery's blocks check their own state writes; what they
+        // leave (reads of this query's columns) joins this block's.
+        let outer_state_writes = std::mem::take(&mut *self.pending_state_writes.borrow_mut());
         let inner = self.build_query_stmt(query, false);
+        {
+            let mut pending = self.pending_state_writes.borrow_mut();
+            if pending.is_empty() {
+                *pending = outer_state_writes;
+            } else {
+                pending.splice(0..0, outer_state_writes);
+            }
+        }
         self.building_result_set_node = saved_building_result_set_node;
         let hint_flags = self.sub_query_hint_flags;
         self.sub_query_hint_flags = old_hint_flags;
@@ -4579,24 +4644,52 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     }
 
     fn build_result_set_node_inner(&mut self, node: &JoinNode) -> Result<LogicalPlan, PlanError> {
-        match node {
-            JoinNode::Table(table_ref) => self.build_data_source(table_ref),
+        let (plan, is_table_name) = match node {
+            JoinNode::Table(table_ref) => (self.build_data_source(table_ref)?, true),
             // Both the single-table wrapper (`Join{Right: nil}`) and a real
             // join go to `buildJoin` (`:736`), which unwraps the former
             // itself.
-            JoinNode::Join(join) => self.build_join(join),
+            JoinNode::Join(join) => return self.build_join(join),
             JoinNode::Derived {
                 subquery,
                 alias,
                 lateral,
                 column_names,
-            } => self.build_derived_source(
-                subquery.as_ref(),
-                alias.as_deref(),
-                *lateral,
-                column_names,
+            } => (
+                self.build_derived_source(subquery.as_ref(), alias.as_deref(), *lateral, column_names)?,
+                false,
             ),
+        };
+        self.check_masking_policy_restrict_on_write_source(&plan, is_table_name)?;
+        Ok(plan)
+    }
+
+    /// Go `buildResultSetNode`'s `*ast.TableSource` arm: "Derived tables,
+    /// views and CTEs are SELECT sources of write statements. Plain
+    /// target-table reads keep their ordinary write semantics. A table that
+    /// is dirty in the transaction, or a cached table, is read through a
+    /// LogicalUnionScan over its DataSource: still a base table."
+    fn check_masking_policy_restrict_on_write_source(
+        &mut self,
+        plan: &LogicalPlan,
+        is_table_name: bool,
+    ) -> Result<(), PlanError> {
+        if !self.in_update_or_delete_stmt {
+            return Ok(());
         }
+        let source = match plan {
+            LogicalPlan::UnionScan(union_scan) if union_scan.base.children().len() == 1 => &union_scan.base.children()[0],
+            other => other,
+        };
+        if is_table_name && matches!(source, LogicalPlan::DataSource(_)) {
+            return Ok(());
+        }
+        let op = if self.in_delete_stmt {
+            tidb_ast::MaskingPolicyRestrictOps::OP_DELETE_SELECT
+        } else {
+            tidb_ast::MaskingPolicyRestrictOps::OP_UPDATE_SELECT
+        };
+        self.check_masking_policy_restrict_on_select_plan(plan, op)
     }
 
     /// Go `buildSelection(ctx, p, where, aggMapper)`
@@ -6027,6 +6120,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         if let Some(limit) = &select.limit {
             plan = self.build_limit(plan, limit)?;
         }
+        // Go's `checkMaskingStateWrite` of the WHERE and ORDER BY rewrites.
+        self.check_masking_state_writes(&plan, None)?;
 
         if self.allocate_delete_root {
             self.dml_root = Some(tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(self.plan_ids, "Delete", 0));
@@ -6157,6 +6252,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     let mut markers = BTreeMap::new();
                     markers.insert(MarkerKind::Column, schema.columns.clone());
                     let rewritten = builder.rewrite_scalar(&scratch, &schema, &names, &markers)?;
+                    builder.check_masking_state_writes(&plan, None)?;
                     check_not_multi_column_row(&rewritten)?;
                     let target_column_id = builder.single_update_target_column_id(update, assignment.column);
                     builder.check_masking_policy_restrict_on_assignment(&plan, target_column_id, &rewritten)?;
@@ -6784,6 +6880,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             plan = self.build_trim_projection(plan, old_len);
         }
         self.all_names.pop();
+        // Go's `checkMaskingStateWrite` of every rewrite of this block.
+        self.check_masking_state_writes(&plan, None)?;
         // Go: "Apply masking at the final result stage (AT RESULT semantics).
         // This ensures HAVING, ORDER BY, set operators, etc. all used original
         // values. For CTEs, we skip masking here."

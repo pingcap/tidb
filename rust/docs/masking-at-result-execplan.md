@@ -52,12 +52,17 @@ M5. RESTRICT ON (INSERT ... SELECT, UPDATE/DELETE sources, assignments, ON
 
 - [ ] M2: `deferCollation` (a collation invalid for the column's charset but valid for the policy's value, with `SubstituteSources.Defer` and Build's `PendingError`), the IFNULL-to-CAST shortcut guard, and the session-wide masking expression cache.
 - [ ] M3: `maskingOuterPlans` (the outer plan as a correlated source, and LATERAL's left side), `scalarSubqueryClause` for aggregate/window arguments, `rewritingWindowKey`, and DO.
-- [x] M5 (part, 2026-12-17): read recording (`recordMaskingPolicyReads`, fast plans, ON DUPLICATE row reads), `masking_diagnostics.go` (statement and transaction redaction of warnings and execution, compile and commit errors), `StmtCtx.MaskingPolicyChecks` and the plan-cache access checks, `PlanRedactLog`, the empty brief plan, `RedactPlanValues`/`PlanExplainRows` and EXPLAIN FOR CONNECTION. Go tests: `masking_policy_diagnostics_test.go` (all but LASTVAL), `TestMaskingPolicyExplainRedactsValues`, `TestMaskingPolicyExplainForConnection` (without its race part).
-- [ ] M5: ON DUPLICATE KEY UPDATE RESTRICT (`checkMaskingPolicyRestrictOnDuplicate`) and derived/view/CTE sources of UPDATE/DELETE, the InInsertStmt ordering in buildFinalProjectionWithMasking, checkMaskingPolicyStateWrite (user variables, SETVAL), the RESTRICT checks' `MaskingPolicyChecks` entries, SHOW.
+- [ ] M5: `checkMaskingPolicyRestrictOnDuplicate` (ON DUPLICATE KEY UPDATE RESTRICT ON (UPDATE_SELECT)), `core.CanReadUnmaskedColumn` in non-transactional DML, SHOW.
 - [ ] Parser: Go's `TableNameExpr` (the keyword `LASTVAL(name)` / `SETVAL` / `NEXTVAL` forms) is not in the AST, so `` `lastval`(c) `` takes `c` as the sequence name instead of evaluating it (`masking_policy_diagnostics_lastval_evaluated_name`, ignored).
 
 ## Decisions
 
+- State writes (Go `checkMaskingStateWrite`) are checked when the plan they
+  were rewritten over is complete: at the end of each query block, before
+  its masking projection and before a subquery is evaluated, and after each
+  DML assignment and VALUES row. The Rust rewriter has no plan to check
+  against. A subquery's reads of outer columns are checked by the enclosing
+  block. A statement that fails for two reasons may report the other first.
 - The policy cache is preloaded by an `InfoCache` publish hook, right after
   a schema is published, not inside the build (the build's `loading` lock
   deadlocks the preload's snapshot read).
