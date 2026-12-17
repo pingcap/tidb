@@ -588,7 +588,8 @@ const TIMING_DEPENDENT_RECORDINGS: &[&str] = &[
 /// lists SOUNDEX (7844a33138d) in `SHOW BUILTINS`; Go master's
 /// `ddl/column_modify` result (307fb3d6ead) allows converting a binary
 /// column to utf8, utf8mb4 and latin1, leaving it `varchar(10) CHARACTER SET
-/// latin1 COLLATE latin1_bin`; Go master (d152e4b78d3) answers LEFT JOIN
+/// latin1 COLLATE latin1_bin` (its `SHOW CREATE TABLE` now matches the
+/// vendored master recording); Go master (d152e4b78d3) answers LEFT JOIN
 /// LATERAL where the recording has `Error 3809`; Go master (2bb0d68d5da)
 /// answers `SQL_CALC_FOUND_ROWS` natively where the recording has the noop
 /// refusal; Go master (72f98c5258b) makes `tidb_paging_size_bytes`
@@ -604,7 +605,6 @@ const STALE_RECORDINGS: &[&str] = &[
     "[ddl/column_modify] alter table t modify column a varchar(10) charset utf8 collate utf8_bin;",
     "[ddl/column_modify] alter table t modify column a varchar(10) charset utf8mb4 collate utf8mb4_bin;",
     "[ddl/column_modify] alter table t modify column a varchar(10) charset latin1 collate latin1_bin;",
-    "[ddl/column_modify] show create table t;",
     "[planner/core/lateral_join] select * from t1 left join lateral (select b from t2 where t2.a = t1.a limit 1) as lat on true order by t1.a;",
     "[expression/noop_functions] SELECT SQL_CALC_FOUND_ROWS * FROM t1 LIMIT 1;",
     "[sessionctx/setvar] select /*+ set_var(tidb_paging_size_bytes=1048576) */ @@tidb_paging_size_bytes;",
@@ -612,44 +612,6 @@ const STALE_RECORDINGS: &[&str] = &[
     "[sessionctx/setvar] set @@tidb_paging_size_bytes=default;",
     "[sessionctx/setvar] set @@tidb_paging_size_bytes=0;",
     "[sessionctx/setvar] set @@tidb_paging_size_bytes=4194304;",
-    // Go master e510c50c933 re-recorded these: a scalar IN with no other
-    // join key is a null-aware left outer semi hash join; Rust matches
-    // master's recordings of these topics.
-    "[explain_easy] explain format = 'plan_tree' select sum(t1.c1 in (select c1 from t2)) from t1;",
-    "[explain_easy] explain format = 'plan_tree' select 1 in (select c2 from t2) from t1;",
-    "[explain_easy] explain format = 'plan_tree' select sum(6 in (select c2 from t2)) from t1;",
-    "[explain_easy_stats] explain format = 'plan_tree' select 1 in (select c2 from t2) from t1;",
-    "[executor/merge_join] explain format = 'plan_tree' select /*+ TIDB_SMJ(t, s) */ a in (select a from s where s.b >= t.b) from t;",
-    // Go master c4994b2578d re-recorded these: the extracted
-    // information_schema name predicates stay as a Selection for a recheck
-    // under the column's collation, so a differently cased name no longer
-    // matches; Rust matches master's recordings of these topics.
-    "[explain_easy] explain format = 'plan_tree' select * from information_schema.columns where table_name = 'T1';",
-    "[explain_easy] explain format = 'plan_tree' select * from information_schema.columns where table_schema = 'TEST' and table_name = 'T1' and column_name = 'c1';",
-    "[infoschema/infoschema] explain format='plan_tree' SELECT count(*) FROM information_schema.TABLES WHERE (TABLE_SCHEMA= 'mysql' or TABLE_SCHEMA = 'test') and (TABLE_NAME = 't1' or TABLE_NAME = 't2');",
-    "[infoschema/infoschema] explain format='plan_tree' SELECT count(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA in ('mysql', 'test') and TABLE_NAME in ('t1', 't2');",
-    "[infoschema/infoschema] explain format='brief' select engine, tidb_pk_type from information_schema.tables where (table_name ='t4' or table_name = 't5') and table_schema = 'infoschema__infoschema';",
-    "[infoschema/infoschema] explain format='brief' select engine, tidb_pk_type from information_schema.tables where (table_name ='t4' or upper(table_name) = 'T5') and table_schema = 'infoschema__infoschema';",
-    "[infoschema/infoschema] explain format='brief' select engine, tidb_pk_type from information_schema.tables where (table_name ='t4' or lower(table_name) = 't5') and  upper(table_schema) = 'INFOSCHEMA__INFOSCHEMA';",
-    "[infoschema/infoschema] explain format='brief' select engine, tidb_pk_type from information_schema.tables where table_name ='t4' and upper(table_name) ='T4' and table_schema = 'infoschema__infoschema';",
-    "[infoschema/infoschema] explain format='brief' select TABLE_NAME, PARTITION_NAME from information_schema.partitions where table_name like 'pt0' and table_schema = 'infoschema__infoschema';",
-    "[infoschema/infoschema] explain format='brief' select TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME from information_schema.statistics where table_name like '%t2%' and table_schema = 'infoschema__infoschema_2';",
-    "[infoschema/infoschema] select TABLE_SCHEMA, TABLE_NAME, INDEX_NAME from information_schema.tidb_index_usage where INDEX_NAME = 'IDX_3';",
-    "[infoschema/infoschema] select sequence_schema, sequence_name from information_schema.sequences where sequence_schema = 'db1';",
-    "[infoschema/infoschema] select sequence_schema, sequence_name from information_schema.sequences where sequence_schema = 'db1' and sequence_name = 's1';",
-    // Go master 781f73cb132 re-recorded this estimate (5.00 -> 3.00): the
-    // table row count reads the clustered primary key's statistics.
-    "[planner/cardinality/selectivity] explain format = 'brief' select * from ct1 where pk>='1' and pk <='4';",
-    // Go master 507265f23b re-recorded these: an ordered IndexMerge union
-    // under LIMIT estimates its partial scans without the limit.
-    "[globalindex/mem_index_merge] explain format='brief' select /*+ use_index_merge(tpk2, uidx_ac, idx_bc) */ * from tpk2 where a = 1 or b = 4 order by c limit 1;",
-    "[globalindex/mem_index_merge] explain format='brief' select /*+ use_index_merge(tpk2, uidx_ac, idx_bc) */ * from tpk2 where a = 1 or b = 4 order by c desc limit 1;",
-    "[globalindex/mem_index_merge_non_unique] explain format='brief' select /*+ use_index_merge(tpk2, idx_ac, idx_bc) */ * from tpk2 where a = 1 or b = 4 order by c limit 1;",
-    "[globalindex/mem_index_merge_non_unique] explain format='brief' select /*+ use_index_merge(tpk2, idx_ac, idx_bc) */ * from tpk2 where a = 1 or b = 4 order by c desc limit 1;",
-    "[executor/index_merge_reader] explain select /*+ USE_INDEX_MERGE(t, idx1, idx2) */ * from t where a = 1 or b = 1 order by c limit 2;",
-    "[executor/index_merge_reader] explain select /*+ USE_INDEX_MERGE(t, idx1, idx2) */ * from t where a = 1 or b = 1 order by c desc limit 2;",
-    "[planner/core/grouped_ranges_order_by] explain format = 'brief' select /*+ use_index_merge(t_im_in, idx_a_c, idx_b_c) */ id,a,b,c from t_im_in where a = 4 or b in (1, 3, 5) order by c limit 7;",
-    "[planner/core/grouped_ranges_order_by] explain format = 'brief' select /*+ use_index_merge(t_im_table_path, primary, idx_b_c) */ a,b,c,d from t_im_table_path where a in (1, 4) or b in (1, 3, 5) order by c limit 7;",
 ];
 
 /// Whether a divergence `headline` (`--- [topic] statement`) is the stale

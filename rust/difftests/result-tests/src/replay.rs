@@ -161,6 +161,20 @@ pub fn integrationtest_dir() -> PathBuf {
     )
 }
 
+/// The corpus that holds `topic`'s script: [`integrationtest_dir`], or the
+/// vendored Go master corpus for a topic only master has.
+pub fn topic_corpus_dir(topic: &str) -> PathBuf {
+    let dir = integrationtest_dir();
+    if dir.join(format!("t/{topic}.test")).exists() {
+        return dir;
+    }
+    let master = gomaster_recordings_dir();
+    if master.join(format!("t/{topic}.test")).exists() {
+        return master;
+    }
+    dir
+}
+
 /// Runs `replay` once per topic, `INTEGRATION_JOBS` at a time (half the cores
 /// by default), and answers the results in `topics` order.
 ///
@@ -189,7 +203,7 @@ pub fn run_topics_in_parallel<R: Send>(
     let mut order: Vec<usize> = (0..topics.len()).collect();
     order.sort_by_key(|index| {
         std::cmp::Reverse(
-            fs::metadata(dir.join(format!("t/{}.test", topics[*index])))
+            fs::metadata(topic_corpus_dir(topics[*index]).join(format!("t/{}.test", topics[*index])))
                 .map_or(0, |metadata| metadata.len()),
         )
     });
@@ -810,9 +824,11 @@ pub fn run_topic<B: ReplayBackend>(topic: &str) -> Result<TopicReport, String> {
 fn run_topic_on_this_stack<B: ReplayBackend>(topic: &str) -> Result<TopicReport, String> {
     let dir = integrationtest_dir();
     ensure_integration_config(&dir);
-    let script = fs::read_to_string(dir.join(format!("t/{topic}.test")))
+    // A topic only Go master has replays its vendored script and recording.
+    let corpus = topic_corpus_dir(topic);
+    let script = fs::read_to_string(corpus.join(format!("t/{topic}.test")))
         .map_err(|e| format!("read t/{topic}.test: {e}"))?;
-    let recorded_path = recording_path(&dir, topic);
+    let recorded_path = recording_path(&corpus, topic);
     let recorded =
         fs::read(&recorded_path).map_err(|e| format!("read {}: {e}", recorded_path.display()))?;
     let items = parse_test(&script)?;
