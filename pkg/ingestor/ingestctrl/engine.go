@@ -1321,7 +1321,51 @@ var sstMergeDiskReservation struct {
 	bytes uint64
 }
 
-func reserveSSTMergeDiskSpace(dir string, outputBytes uint64) (func(), error) {
+type sstMergeReservation struct {
+	outputBytes      uint64
+	totalKVBytes     uint64
+	processedKVBytes uint64
+	checkedKVBytes   uint64
+	releasedBytes    uint64
+}
+
+const mergeReservationStep = 64 << 20
+
+// advance releases the estimated output space in coarse steps as input KVs are
+// processed. Raw KV bytes are only a progress estimate for the on-disk output.
+func (r *sstMergeReservation) advance(kvBytes uint64) {
+	if r.totalKVBytes == 0 || r.releasedBytes == r.outputBytes {
+		return
+	}
+	r.processedKVBytes += min(kvBytes, r.totalKVBytes-r.processedKVBytes)
+	if r.processedKVBytes-r.checkedKVBytes < mergeReservationStep {
+		return
+	}
+	r.checkedKVBytes = r.processedKVBytes
+	target := uint64(float64(r.outputBytes) * float64(r.processedKVBytes) / float64(r.totalKVBytes))
+	// Keep one step reserved until the writer closes to cover buffered output.
+	if r.outputBytes > mergeReservationStep {
+		target = min(target, r.outputBytes-mergeReservationStep)
+	} else {
+		target = 0
+	}
+	if target <= r.releasedBytes || target-r.releasedBytes < mergeReservationStep {
+		return
+	}
+	sstMergeDiskReservation.Lock()
+	sstMergeDiskReservation.bytes -= target - r.releasedBytes
+	r.releasedBytes = target
+	sstMergeDiskReservation.Unlock()
+}
+
+func (r *sstMergeReservation) release() {
+	sstMergeDiskReservation.Lock()
+	sstMergeDiskReservation.bytes -= r.outputBytes - r.releasedBytes
+	r.releasedBytes = r.outputBytes
+	sstMergeDiskReservation.Unlock()
+}
+
+func reserveSSTMergeDiskSpace(dir string, outputBytes, totalKVBytes uint64) (*sstMergeReservation, error) {
 	sstMergeDiskReservation.Lock()
 	defer sstMergeDiskReservation.Unlock()
 
@@ -1337,11 +1381,7 @@ func reserveSSTMergeDiskSpace(dir string, outputBytes uint64) (func(), error) {
 			sz.Available, outputBytes, sstMergeDiskReservation.bytes, minFree)
 	}
 	sstMergeDiskReservation.bytes += outputBytes
-	return func() {
-		sstMergeDiskReservation.Lock()
-		sstMergeDiskReservation.bytes -= outputBytes
-		sstMergeDiskReservation.Unlock()
-	}, nil
+	return &sstMergeReservation{outputBytes: outputBytes, totalKVBytes: totalKVBytes}, nil
 }
 
 func (i dbSSTIngester) mergeSSTs(metas []*sstMeta, dir string, blockSize int) (*sstMeta, error) {
@@ -1357,21 +1397,27 @@ func (i dbSSTIngester) mergeSSTs(metas []*sstMeta, dir string, blockSize int) (*
 	} else if len(metas) == 1 {
 		return metas[0], nil
 	}
+	var reservation *sstMergeReservation
 	if i.e.config.SkipMergeOnLowDisk {
 		// The merged SST temporarily coexists with its inputs. Use their on-disk
 		// size to estimate the extra space needed before starting the writer.
 		var outputBytes uint64
+		var totalKVBytes uint64
 		for _, m := range metas {
 			if m.fileSize > 0 {
 				outputBytes += uint64(m.fileSize)
 			}
+			if m.totalSize > 0 {
+				totalKVBytes += uint64(m.totalSize)
+			}
 		}
-		release, err := reserveSSTMergeDiskSpace(dir, outputBytes)
+		var err error
+		reservation, err = reserveSSTMergeDiskSpace(dir, outputBytes, totalKVBytes)
 		if err != nil {
 			i.e.logger.Warn("ingest SSTs without merging because disk headroom could not be reserved", zap.Error(err))
 			return nil, nil
 		}
-		defer release()
+		defer reservation.release()
 	}
 
 	start := time.Now()
@@ -1457,6 +1503,9 @@ func (i dbSSTIngester) mergeSSTs(metas []*sstMeta, dir string, blockSize int) (*
 		}
 		lastKey = append(lastKey[:0], key...)
 	nextKey:
+		if reservation != nil {
+			reservation.advance(uint64(len(key) + len(val)))
+		}
 		key, val, err = mergeIter.Next()
 		if err != nil {
 			return nil, err

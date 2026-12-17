@@ -148,11 +148,31 @@ func TestSSTIngestDiskHeadroom(t *testing.T) {
 	t.Run("concurrent reservations preserve headroom", func(t *testing.T) {
 		testfailpoint.Enable(t, storageSize, "return(100)")
 		dir := t.TempDir()
-		release, err := reserveSSTMergeDiskSpace(dir, 45)
+		release, err := reserveSSTMergeDiskSpace(dir, 45, 45)
 		require.NoError(t, err)
-		t.Cleanup(release)
-		_, err = reserveSSTMergeDiskSpace(dir, 45)
+		t.Cleanup(release.release)
+		_, err = reserveSSTMergeDiskSpace(dir, 45, 45)
 		require.ErrorContains(t, err, "insufficient disk space for SST merge")
+	})
+
+	t.Run("processed KV bytes free space for another merge", func(t *testing.T) {
+		const mib = 1 << 20
+		testfailpoint.Enable(t, storageSize, "return(419430400)")
+		dir := t.TempDir()
+		first, err := reserveSSTMergeDiskSpace(dir, 200*mib, 200*mib)
+		require.NoError(t, err)
+		t.Cleanup(first.release)
+		_, err = reserveSSTMergeDiskSpace(dir, 200*mib, 200*mib)
+		require.ErrorContains(t, err, "insufficient disk space for SST merge")
+
+		first.advance(100 * mib)
+		second, err := reserveSSTMergeDiskSpace(dir, 200*mib, 200*mib)
+		require.NoError(t, err)
+		second.release()
+		first.release()
+		third, err := reserveSSTMergeDiskSpace(dir, 300*mib, 300*mib)
+		require.NoError(t, err)
+		third.release()
 	})
 }
 
