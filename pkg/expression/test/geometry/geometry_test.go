@@ -275,6 +275,10 @@ func TestGeometryWKBAxisOrderAndSRID(t *testing.T) {
 		"SELECT ST_GeomFromWKB(" + p12 + ", 3857)": {errno.ErrSRSNotFound, "SR001", "There's no spatial reference system with SRID 3857."},
 		// MySQL checks the SRID before the WKB and the options.
 		"SELECT ST_GeomFromWKB(0x01, 12345, 'axis-order=x')": {errno.ErrSRSNotFound, "SR001", "There's no spatial reference system with SRID 12345."},
+		"SELECT ST_GeomFromWKB(" + p12 + ", 12345, 'axis-order=long-lat,foo=bar')": {
+			errno.ErrSRSNotFound, "SR001", "There's no spatial reference system with SRID 12345."},
+		"SELECT ST_GeomFromWKB(" + p12 + ", 12345, 'axis-order=long-lat,axis-order=lat-long')": {
+			errno.ErrSRSNotFound, "SR001", "There's no spatial reference system with SRID 12345."},
 		// TiDB only, as the basic design says: an SRID outside the catalog goes through WKB
 		// only under long-lat.
 		"SELECT ST_AsBinary(0x39300000010100000000000000000069C0000000000000F03F)": {errno.ErrSRSNotFound, "SR001", "There's no spatial reference system with SRID 12345."},

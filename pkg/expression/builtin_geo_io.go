@@ -128,8 +128,11 @@ func evalGeomFromArgs(ctx EvalContext, fn string, args []Expression, row chunk.R
 		if order, isNull, err = evalAxisOrder(ctx, fn, args[2], row); isNull {
 			return 0, order, true, nil
 		}
-		if err != nil && geosrs.Supported(srid) {
-			return 0, order, false, err
+		if err != nil {
+			if geosrs.Supported(srid) {
+				return 0, order, false, err
+			}
+			return 0, order, false, types.ErrSRSNotFound.GenWithStackByArgs(srid)
 		}
 	}
 	if err := checkPresentationSRID(srid, order); err != nil {
