@@ -15,17 +15,22 @@
 package executor
 
 import (
+	"context"
 	"testing"
 	"time"
 
+	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
 	"github.com/pingcap/tidb/pkg/planner/property"
+	plannerutil "github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/session/sessmgr"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
+	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/stretchr/testify/require"
 )
@@ -258,5 +263,75 @@ func TestMViewDataReaderBuilderSnapshots(t *testing.T) {
 			require.Zero(t, b.dataReaderTS)
 			require.Nil(t, b.stmtCtxLock)
 		})
+	}
+}
+
+type recordingLockTxn struct {
+	kv.Transaction
+	calls [][]kv.Key
+}
+
+func (txn *recordingLockTxn) LockKeys(_ context.Context, _ *kv.LockCtx, keys ...kv.Key) error {
+	txn.calls = append(txn.calls, keys)
+	return nil
+}
+
+type recordingLockContext struct {
+	sessionctx.Context
+	txn recordingLockTxn
+}
+
+func (c *recordingLockContext) Txn(bool) (kv.Transaction, error) { return &c.txn, nil }
+
+func TestSelectLockExecResetsKeys(t *testing.T) {
+	original := sessiontxn.GetTxnManager
+	sessiontxn.GetTxnManager = func(sessionctx.Context) sessiontxn.TxnManager {
+		return lockCtxTxnManager{forUpdateTS: 9527}
+	}
+	t.Cleanup(func() { sessiontxn.GetTxnManager = original })
+
+	ctx, base := context.Background(), mock.NewContext()
+	base.GetSessionVars().EnableSelectForShare = true
+	for _, mode := range []ast.SelectLockType{ast.SelectLockForUpdate, ast.SelectLockForShare} {
+		sctx := &recordingLockContext{Context: base}
+		child := newFoundRowsTestExecutor(base, 1)
+		e := &SelectLockExec{
+			BaseExecutor: exec.NewBaseExecutor(sctx, child.Schema(), 1, child),
+			Lock:         &ast.SelectLockInfo{LockType: mode},
+			tblID2Handle: map[int64][]plannerutil.HandleCols{42: {plannerutil.NewIntHandleCols(child.Schema().Columns[0])}},
+		}
+		chk := exec.NewFirstChunk(e)
+		next := func() {
+			t.Helper()
+			require.NoError(t, e.Next(ctx, chk))
+		}
+
+		require.NoError(t, e.Open(ctx))
+		child.nextErr, child.failAfter = context.Canceled, 1
+		next()
+		require.Len(t, e.keys, 1)
+		require.ErrorIs(t, e.Next(ctx, chk), context.Canceled)
+		require.Empty(t, sctx.txn.calls)
+
+		// Reopen after an interrupted scan. Only the new batches belong to this EOF.
+		child.nextErr, child.values = nil, []int64{2, 3}
+		require.NoError(t, e.Open(ctx))
+		next()
+		next()
+		require.Empty(t, sctx.txn.calls)
+		next()
+		require.Nil(t, e.keys)
+		require.Equal(t, [][]kv.Key{{
+			tablecodec.EncodeRowKeyWithHandle(42, kv.IntHandle(2)),
+			tablecodec.EncodeRowKeyWithHandle(42, kv.IntHandle(3)),
+		}}, sctx.txn.calls)
+		next()
+		require.Len(t, sctx.txn.calls, 2)
+		require.Empty(t, sctx.txn.calls[1])
+
+		require.NoError(t, e.Open(ctx))
+		next()
+		require.NoError(t, e.Close())
+		require.Nil(t, e.keys)
 	}
 }
