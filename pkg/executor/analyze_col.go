@@ -49,8 +49,10 @@ type AnalyzeColumnsExec struct {
 	samplingMergeWg   *util.WaitGroupWrapper
 
 	schemaForVirtualColEval *expression.Schema
-	baseCount               int64
-	baseModifyCnt           int64
+	// partialIndexSamples has an entry for each of indexes, see markPartialIndexSamples.
+	partialIndexSamples [][]bool
+	baseCount           int64
+	baseModifyCnt       int64
 
 	// Resolved on the main goroutine; SessionVars.systems is not safe for
 	// concurrent lookup across partition workers.
