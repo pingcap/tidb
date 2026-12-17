@@ -38,7 +38,6 @@ func TestMultiSchemaPlannerGraph(t *testing.T) {
 	for _, sql := range []string{
 		"add c int not null, add primary key(b,c) nonclustered",
 		"add c int, add unique index u(c) global",
-		"add g int as (b+1) virtual, add index ig(g)",
 		"add c int, add index imix((b+1),c)",
 	} {
 		p := bind(sql)
@@ -59,6 +58,7 @@ func TestMultiSchemaPlannerGraph(t *testing.T) {
 		require.True(t, dbterror.ErrRunMultiSchemaChanges.Equal(p.checkCapabilities()), sql)
 	}
 	for _, tc := range []struct{ sql, action string }{
+		{"add g int as (b+1) virtual, add index ig(g)", "dependent generated column"},
 		{"add c int remove partitioning", "alter table remove partitioning"},
 		{"add c int, set tiflash replica 1", "set tiflash replica"},
 		{"add c int, ttl = b + interval 1 day", "alter table ttl"},

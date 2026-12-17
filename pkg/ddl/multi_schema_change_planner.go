@@ -548,7 +548,7 @@ func (p *multiSchemaPlanner) checkCapabilities() error {
 			// CHANGE and RENAME validate the target against the original table.
 			return infoschema.ErrColumnExists.GenWithStackByArgs(slot.name)
 		case mscEdgeData:
-			if err := checkDependentColumn(from, mscColumnProducer); err != nil {
+			if err := checkDependentColumn(from); err != nil {
 				return err
 			}
 			if err := p.checkColumnConsumer(to, edge.kind); err != nil {
@@ -570,22 +570,15 @@ func (p *multiSchemaPlanner) checkCapabilities() error {
 	return nil
 }
 
-type mscColumnRole uint8
-
-const (
-	mscColumnProducer mscColumnRole = iota
-	mscColumnConsumer
-)
-
-func checkDependentColumn(s *ast.AlterTableSpec, role mscColumnRole) error {
+func checkDependentColumn(s *ast.AlterTableSpec) error {
 	for _, opt := range s.NewColumns[0].Options {
 		switch opt.Tp {
 		case ast.ColumnOptionGenerated:
-			// A generated column that also consumes a new or renamed column
-			// is rejected when we check that dependency.
-			if role != mscColumnProducer || opt.Stored {
-				return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("dependent generated column")
-			}
+			// TODO(joechenrh): Before allowing indexes on new virtual columns, resolveGeneratedColumns
+			// (pkg/planner/core/planbuilder.go) and TableCommon.AddRecord/UpdateRecord (pkg/table/tables/tables.go)
+			// must consistently evaluate non-public generated expressions during online DML so writable
+			// indexes get the computed key instead of OriginDefaultValue (NULL).
+			return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("dependent generated column")
 		case ast.ColumnOptionCheck, ast.ColumnOptionPrimaryKey, ast.ColumnOptionUniqKey, ast.ColumnOptionReference:
 			return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("dependent column option")
 		}
@@ -596,7 +589,7 @@ func checkDependentColumn(s *ast.AlterTableSpec, role mscColumnRole) error {
 func (p *multiSchemaPlanner) checkColumnConsumer(s *ast.AlterTableSpec, kind mscEdgeKind) error {
 	switch s.Tp {
 	case ast.AlterTableAddColumns:
-		return checkDependentColumn(s, mscColumnConsumer)
+		return checkDependentColumn(s)
 	case ast.AlterTableAddConstraint:
 		c := s.Constraint
 		switch c.Tp {
