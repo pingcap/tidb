@@ -1031,8 +1031,10 @@ pub(crate) fn parse_statement_hints_without_catalog(
     stmt: &Stmt,
     current_database: &str,
 ) -> tidb_hint::StmtHints {
-    let empty = tidb_ast::HintList::default();
-    let hints = statement_hints(stmt).unwrap_or(&empty);
+    let Some(hints) = statement_hints(stmt).filter(|hints| !hints.is_empty()) else {
+        // Go `ParseStmtHints` of no hints: the defaults.
+        return tidb_hint::StmtHints::default();
+    };
     let mut set_var_checker = set_var_hint_checker;
     let mut hypo_index_checker = |_database: &str, _table: &str, _column: &str| {
         Err("hypothetical-index metadata is unavailable in this hint consumer".to_owned())
