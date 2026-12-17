@@ -14,17 +14,27 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use parking_lot::{Condvar, Mutex};
 use std::task::{Context, Poll, Waker};
 use crate::util::monotonic::Instant;
 
+/// Deadlines further out than this (all per-RPC timeouts, typically 20-40s)
+/// live in per-thread-sharded coarse tables instead of the single global
+/// microsecond heap, eliminating cross-core lock contention, `Arc<Slot>`
+/// allocations, and heap rebuilds on every RPC.
+const COARSE_THRESHOLD: Duration = Duration::from_millis(200);
+const COARSE_SWEEP_INTERVAL: Duration = Duration::from_millis(50);
+const COARSE_SHARDS: usize = 16;
+
 /// One armed timer: its waker until it fires or its sleep is dropped.
 struct Slot {
     waker: crate::util::sync::Mutex<Option<Waker>>,
     /// Stopped before it fired (Go `Timer.Stop`): its heap entry is dead.
-    stopped: std::sync::atomic::AtomicBool,
+    stopped: AtomicBool,
 }
 
 struct Armed {
@@ -58,16 +68,38 @@ struct Heap {
     sleeping_until: Option<Instant>,
 }
 
+struct CoarseEntry {
+    id: u64,
+    deadline: Instant,
+    waker: Waker,
+}
+
+#[derive(Default)]
+struct CoarseShard {
+    next_id: u64,
+    entries: Vec<CoarseEntry>,
+}
+
 struct Timers {
     heap: Mutex<Heap>,
     wake: Condvar,
     /// Heap entries of stopped timers (Go `p.deletedTimers`).
-    stopped: std::sync::atomic::AtomicUsize,
+    stopped: AtomicUsize,
+    coarse: [Mutex<CoarseShard>; COARSE_SHARDS],
+    coarse_live: AtomicUsize,
 }
 
 /// Go `adjusttimers`' threshold: dead entries are swept once they are a
 /// quarter of the heap (and not merely a few).
 const SWEEP_MIN: usize = 1024;
+
+fn coarse_shard_index() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static SHARD: usize = NEXT.fetch_add(1, Ordering::Relaxed) % COARSE_SHARDS;
+    }
+    SHARD.with(|s| *s)
+}
 
 fn timers() -> &'static Timers {
     static TIMERS: OnceLock<&'static Timers> = OnceLock::new();
@@ -75,7 +107,9 @@ fn timers() -> &'static Timers {
         let timers: &'static Timers = Box::leak(Box::new(Timers {
             heap: Mutex::new(Heap::default()),
             wake: Condvar::new(),
-            stopped: std::sync::atomic::AtomicUsize::new(0),
+            stopped: AtomicUsize::new(0),
+            coarse: std::array::from_fn(|_| Mutex::new(CoarseShard::default())),
+            coarse_live: AtomicUsize::new(0),
         }));
         std::thread::Builder::new()
             .name("go-timers".to_owned())
@@ -86,13 +120,44 @@ fn timers() -> &'static Timers {
 }
 
 impl Timers {
+    fn sweep_coarse(&self, now: Instant) -> Option<Instant> {
+        let mut earliest: Option<Instant> = None;
+        let mut due_wakers: Vec<Waker> = Vec::new();
+        for shard in &self.coarse {
+            let mut guard = shard.lock();
+            if guard.entries.is_empty() {
+                continue;
+            }
+            let mut i = 0;
+            while i < guard.entries.len() {
+                if guard.entries[i].deadline <= now {
+                    let entry = guard.entries.swap_remove(i);
+                    self.coarse_live.fetch_sub(1, Ordering::Relaxed);
+                    due_wakers.push(entry.waker);
+                } else {
+                    let d = guard.entries[i].deadline;
+                    earliest = Some(match earliest {
+                        Some(prev) => prev.min(d),
+                        None => d,
+                    });
+                    i += 1;
+                }
+            }
+        }
+        for waker in due_wakers {
+            waker.wake();
+        }
+        earliest
+    }
+
     fn run(&self) {
+        let mut next_coarse_sweep = Instant::now();
         let mut heap = self.heap.lock();
         loop {
             let now = Instant::now();
             while heap.armed.peek().is_some_and(|top| top.0.deadline <= now) {
                 let Reverse(fired) = heap.armed.pop().expect("peeked");
-                if fired.slot.stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                if fired.slot.stopped.load(Ordering::Relaxed) {
                     self.forget_stopped(1);
                     continue;
                 }
@@ -101,11 +166,33 @@ impl Timers {
                     waker.wake();
                 }
             }
-            let next = heap.armed.peek().map(|top| top.0.deadline);
+            let coarse_next = if self.coarse_live.load(Ordering::Acquire) > 0 {
+                if now >= next_coarse_sweep {
+                    drop(heap);
+                    let earliest = self.sweep_coarse(now);
+                    next_coarse_sweep = Instant::now() + COARSE_SWEEP_INTERVAL;
+                    heap = self.heap.lock();
+                    earliest.map(|e| e.min(next_coarse_sweep)).or(Some(next_coarse_sweep))
+                } else {
+                    Some(next_coarse_sweep)
+                }
+            } else {
+                None
+            };
+            let heap_next = heap.armed.peek().map(|top| top.0.deadline);
+            let next = match (heap_next, coarse_next) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
             heap.sleeping_until = next;
+            let now = Instant::now();
             match next {
                 Some(deadline) => {
-                    self.wake.wait_for(&mut heap, deadline.saturating_duration_since(now));
+                    if deadline > now {
+                        self.wake.wait_for(&mut heap, deadline.saturating_duration_since(now));
+                    }
                 }
                 None => self.wake.wait(&mut heap),
             }
@@ -117,11 +204,11 @@ impl Timers {
         heap.seq += 1;
         let seq = heap.seq;
         heap.armed.push(Reverse(Armed { deadline, seq, slot }));
-        let stopped = self.stopped.load(std::sync::atomic::Ordering::Relaxed);
+        let stopped = self.stopped.load(Ordering::Relaxed);
         if stopped >= SWEEP_MIN && stopped * 4 >= heap.armed.len() {
             let before = heap.armed.len();
             heap.armed
-                .retain(|armed| !armed.0.slot.stopped.load(std::sync::atomic::Ordering::Relaxed));
+                .retain(|armed| !armed.0.slot.stopped.load(Ordering::Relaxed));
             self.forget_stopped(before - heap.armed.len());
         }
         // The thread needs waking only to sleep less.
@@ -130,13 +217,54 @@ impl Timers {
             self.wake.notify_one();
         }
     }
+
+    fn arm_coarse(&self, deadline: Instant, waker: Waker) -> (usize, u64) {
+        let shard_idx = coarse_shard_index();
+        let id = {
+            let mut shard = self.coarse[shard_idx].lock();
+            shard.next_id = shard.next_id.wrapping_add(1);
+            let id = shard.next_id;
+            shard.entries.push(CoarseEntry { id, deadline, waker });
+            id
+        };
+        if self.coarse_live.fetch_add(1, Ordering::Release) == 0 {
+            let heap = self.heap.lock();
+            if heap.sleeping_until.is_none() {
+                self.wake.notify_one();
+            }
+        }
+        (shard_idx, id)
+    }
+
+    fn update_coarse(&self, shard_idx: usize, id: u64, waker: &Waker) -> bool {
+        let mut shard = self.coarse[shard_idx].lock();
+        if let Some(entry) = shard.entries.iter_mut().rev().find(|e| e.id == id) {
+            entry.waker.clone_from(waker);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn cancel_coarse(&self, shard_idx: usize, id: u64) {
+        let mut shard = self.coarse[shard_idx].lock();
+        if shard.entries.last().is_some_and(|e| e.id == id) {
+            shard.entries.pop();
+            self.coarse_live.fetch_sub(1, Ordering::Relaxed);
+            return;
+        }
+        if let Some(pos) = shard.entries.iter().rposition(|e| e.id == id) {
+            shard.entries.swap_remove(pos);
+            self.coarse_live.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Timers {
     fn forget_stopped(&self, count: usize) {
-        let _ = self.stopped.fetch_update(
-            std::sync::atomic::Ordering::Relaxed,
-            std::sync::atomic::Ordering::Relaxed,
+        let _ = self.stopped.try_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
             |stopped| Some(stopped.saturating_sub(count)),
         );
     }
@@ -145,7 +273,7 @@ impl Timers {
 /// The number of entries in the timer heap, live and dead.
 #[cfg(test)]
 fn armed_len() -> usize {
-    timers().heap.lock().armed.len()
+    timers().heap.lock().armed.len() + timers().coarse_live.load(Ordering::Relaxed)
 }
 
 /// Go's `select` on a result and `time.NewTimer(deadline).C`: `future`'s
@@ -165,24 +293,34 @@ pub async fn timeout_at<F: Future>(deadline: Instant, future: F) -> Option<F::Ou
 
 /// Go `time.NewTimer(d).C` received once: ready at `deadline`.
 pub fn sleep_until(deadline: Instant) -> Sleep {
-    Sleep { deadline, slot: None }
+    Sleep {
+        deadline,
+        state: SleepState::Unarmed,
+    }
+}
+
+enum SleepState {
+    Unarmed,
+    Precise(Arc<Slot>),
+    Coarse { shard: usize, id: u64 },
 }
 
 /// The future [`sleep_until`] returns.
 pub struct Sleep {
     deadline: Instant,
-    slot: Option<Arc<Slot>>,
+    state: SleepState,
 }
 
 impl Future for Sleep {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        if Instant::now() >= self.deadline {
+        let now = Instant::now();
+        if now >= self.deadline {
             return Poll::Ready(());
         }
-        match &self.slot {
-            Some(slot) => {
+        match &self.state {
+            SleepState::Precise(slot) => {
                 let mut waker = slot.waker.lock().unwrap_or_else(|never| match never {});
                 match waker.as_mut() {
                     Some(waker) => waker.clone_from(cx.waker()),
@@ -191,13 +329,23 @@ impl Future for Sleep {
                     None => return Poll::Ready(()),
                 }
             }
-            None => {
-                let slot = Arc::new(Slot {
-                    waker: crate::util::sync::Mutex::new(Some(cx.waker().clone())),
-                    stopped: std::sync::atomic::AtomicBool::new(false),
-                });
-                timers().arm(self.deadline, Arc::clone(&slot));
-                self.slot = Some(slot);
+            SleepState::Coarse { shard, id } => {
+                if !timers().update_coarse(*shard, *id, cx.waker()) {
+                    return Poll::Ready(());
+                }
+            }
+            SleepState::Unarmed => {
+                if self.deadline.saturating_duration_since(now) >= COARSE_THRESHOLD {
+                    let (shard, id) = timers().arm_coarse(self.deadline, cx.waker().clone());
+                    self.state = SleepState::Coarse { shard, id };
+                } else {
+                    let slot = Arc::new(Slot {
+                        waker: crate::util::sync::Mutex::new(Some(cx.waker().clone())),
+                        stopped: AtomicBool::new(false),
+                    });
+                    timers().arm(self.deadline, Arc::clone(&slot));
+                    self.state = SleepState::Precise(slot);
+                }
             }
         }
         Poll::Pending
@@ -208,10 +356,16 @@ impl Drop for Sleep {
     // Go `Timer.Stop`: a stopped timer wakes nobody; its heap entry is
     // dead, swept once dead entries are a quarter of the heap.
     fn drop(&mut self) {
-        if let Some(slot) = &self.slot {
-            if slot.waker.lock().unwrap_or_else(|never| match never {}).take().is_some() {
-                slot.stopped.store(true, std::sync::atomic::Ordering::Relaxed);
-                timers().stopped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match &self.state {
+            SleepState::Unarmed => {}
+            SleepState::Precise(slot) => {
+                if slot.waker.lock().unwrap_or_else(|never| match never {}).take().is_some() {
+                    slot.stopped.store(true, Ordering::Relaxed);
+                    timers().stopped.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            SleepState::Coarse { shard, id } => {
+                timers().cancel_coarse(*shard, *id);
             }
         }
     }

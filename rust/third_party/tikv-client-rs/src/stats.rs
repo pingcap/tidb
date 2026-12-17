@@ -16,16 +16,42 @@ use prometheus::{Counter, CounterVec};
 
 use crate::Result;
 
+/// Identity hasher for pre-hashed `u64` FNV-1a metric keys, avoiding SipHash on
+/// every thread-local metric lookup.
+#[derive(Default)]
+struct IdentityU64Hasher(u64);
+
+impl std::hash::Hasher for IdentityU64Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x100000001b3) ^ u64::from(b);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+}
+
+type IdentityBuildHasher = std::hash::BuildHasherDefault<IdentityU64Hasher>;
+
 struct ResolvedSeries<T> {
     generation: u64,
-    by_hash: std::collections::HashMap<u64, Vec<(&'static str, Box<[String]>, T)>>,
+    by_hash: std::collections::HashMap<u64, Vec<(&'static str, Box<[String]>, T)>, IdentityBuildHasher>,
 }
 
 impl<T> Default for ResolvedSeries<T> {
     fn default() -> Self {
         Self {
             generation: 0,
-            by_hash: std::collections::HashMap::new(),
+            by_hash: std::collections::HashMap::with_hasher(IdentityBuildHasher::default()),
         }
     }
 }
@@ -781,11 +807,60 @@ pub(crate) struct SnapshotCommandTimer {
     scope: &'static str,
 }
 
+#[derive(Default)]
+struct SnapshotCmdObserverCache {
+    generation: u64,
+    slots: [Option<crate::metrics::ClientGoObserver>; 8],
+}
+
+thread_local! {
+    static SNAPSHOT_CMD_OBSERVERS: std::cell::RefCell<SnapshotCmdObserverCache> =
+        std::cell::RefCell::default();
+}
+
+#[inline]
+fn hot_snapshot_cmd_slot(command: &str, scope: &str) -> Option<usize> {
+    let base = match command {
+        "get" => 0,
+        "batch_get" => 2,
+        "scan" => 4,
+        "cop" => 6,
+        _ => return None,
+    };
+    let scope_offset = match scope {
+        "general" => 0,
+        "internal" => 1,
+        _ => return None,
+    };
+    Some(base + scope_offset)
+}
+
+#[inline]
+fn observe_txn_cmd_duration(command: &'static str, scope: &'static str, seconds: f64) {
+    if let Some(slot_idx) = hot_snapshot_cmd_slot(command, scope) {
+        let generation = crate::metrics::global_metrics_generation();
+        SNAPSHOT_CMD_OBSERVERS.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if cache.generation != generation {
+                cache.slots = std::array::from_fn(|_| None);
+                cache.generation = generation;
+            }
+            let observer = cache.slots[slot_idx]
+                .get_or_insert_with(|| TIKV_TXN_CMD_DURATION.with_label_values(&[command, scope]));
+            observer.observe(seconds);
+        });
+        return;
+    }
+    TIKV_TXN_CMD_DURATION.observe_with_label_values(&[command, scope], seconds);
+}
+
 impl Drop for SnapshotCommandTimer {
     fn drop(&mut self) {
-        TIKV_TXN_CMD_DURATION
-            .with_label_values(&[self.command, self.scope])
-            .observe(duration_to_sec(self.started.elapsed()));
+        observe_txn_cmd_duration(
+            self.command,
+            self.scope,
+            duration_to_sec(self.started.elapsed()),
+        );
     }
 }
 
@@ -805,15 +880,18 @@ pub(crate) fn observe_snapshot_command(
     internal: bool,
     elapsed: Duration,
 ) {
-    TIKV_TXN_CMD_DURATION
-        .with_label_values(&[command, if internal { "internal" } else { "general" }])
-        .observe(duration_to_sec(elapsed));
+    observe_txn_cmd_duration(
+        command,
+        if internal { "internal" } else { "general" },
+        duration_to_sec(elapsed),
+    );
 }
 
 pub(crate) fn observe_snapshot_regions(internal: bool, regions: usize) {
-    TIKV_TXN_REGIONS_NUM
-        .with_label_values(&["snapshot", if internal { "internal" } else { "general" }])
-        .observe(regions as f64);
+    TIKV_TXN_REGIONS_NUM.observe_with_label_values(
+        &["snapshot", if internal { "internal" } else { "general" }],
+        regions as f64,
+    );
 }
 
 pub(crate) fn increment_async_batch_get(result: &'static str) {
@@ -1252,9 +1330,14 @@ pub(crate) struct StoreRpcMetrics {
     send_request: RpcMetrics,
     /// client-go `rpcSrcLatSum`, by request source.
     by_source: arc_swap::ArcSwap<std::collections::HashMap<String, Arc<RpcMetrics>>>,
-    /// Fast caches for the two hottest request sources to avoid ArcSwap+HashMap lookup.
+    /// Fast caches for the hottest request sources to avoid ArcSwap+HashMap lookup.
     source_empty: std::sync::OnceLock<Arc<RpcMetrics>>,
     source_external_oltp: std::sync::OnceLock<Arc<RpcMetrics>>,
+    source_external_select: std::sync::OnceLock<Arc<RpcMetrics>>,
+    source_external_insert: std::sync::OnceLock<Arc<RpcMetrics>>,
+    source_external_update: std::sync::OnceLock<Arc<RpcMetrics>>,
+    source_external_delete: std::sync::OnceLock<Arc<RpcMetrics>>,
+    source_external_commit: std::sync::OnceLock<Arc<RpcMetrics>>,
     /// client-go `rpcNetLatExternal` and `rpcNetLatInternal`.
     net_latency_external: crate::metrics::ClientGoObserver,
     net_latency_internal: crate::metrics::ClientGoObserver,
@@ -1269,6 +1352,11 @@ impl StoreRpcMetrics {
             by_source: arc_swap::ArcSwap::from_pointee(std::collections::HashMap::new()),
             source_empty: std::sync::OnceLock::new(),
             source_external_oltp: std::sync::OnceLock::new(),
+            source_external_select: std::sync::OnceLock::new(),
+            source_external_insert: std::sync::OnceLock::new(),
+            source_external_update: std::sync::OnceLock::new(),
+            source_external_delete: std::sync::OnceLock::new(),
+            source_external_commit: std::sync::OnceLock::new(),
             net_latency_external: TIKV_RPC_NET_LATENCY.with_label_values(&[&store, "false"]),
             net_latency_internal: TIKV_RPC_NET_LATENCY.with_label_values(&[&store, "true"]),
         }
@@ -1296,16 +1384,19 @@ impl StoreRpcMetrics {
         let seconds = duration_to_sec(latency);
 
         self.send_request.observe(command, stale, internal, seconds);
-        if source.is_empty() {
-            let m = self
-                .source_empty
-                .get_or_init(|| self.source_metrics(""));
-            m.observe(command, stale, internal, seconds);
-        } else if source == "external_oltp" {
-            let m = self
-                .source_external_oltp
-                .get_or_init(|| self.source_metrics("external_oltp"));
-            m.observe(command, stale, internal, seconds);
+        let fast_source = match source {
+            "" => Some((&self.source_empty, "")),
+            "external_Select" => Some((&self.source_external_select, "external_Select")),
+            "external_oltp" => Some((&self.source_external_oltp, "external_oltp")),
+            "external_Insert" => Some((&self.source_external_insert, "external_Insert")),
+            "external_Update" => Some((&self.source_external_update, "external_Update")),
+            "external_Delete" => Some((&self.source_external_delete, "external_Delete")),
+            "external_Commit" => Some((&self.source_external_commit, "external_Commit")),
+            _ => None,
+        };
+        if let Some((slot, key)) = fast_source {
+            slot.get_or_init(|| self.source_metrics(key))
+                .observe(command, stale, internal, seconds);
         } else {
             self.source_metrics(source)
                 .observe(command, stale, internal, seconds);

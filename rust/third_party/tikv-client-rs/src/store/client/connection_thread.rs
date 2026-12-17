@@ -116,8 +116,32 @@ fn homed() -> &'static arc_swap::ArcSwap<Homed> {
 
 /// client-go `connArray` lookup: the live pool of `identity`'s address; a
 /// pool its batch loop retired as idle (or closed) is recycled by the next dial.
+/// Uses a small per-thread cache (borrowed strictly synchronously, never across
+/// `.await` or goroutine yields) to avoid an `ArcSwap::load` + linear scan over
+/// all homed pools on every RPC.
 fn homed_client(identity: &Arc<ConnectionInfo>, home: usize) -> Option<Arc<KvRpcClient>> {
-    homed()
+    thread_local! {
+        static LOCAL_CACHE: std::cell::RefCell<Vec<(Arc<ConnectionInfo>, usize, Arc<KvRpcClient>)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let cached = LOCAL_CACHE.with(|cell| {
+        let Ok(cache) = cell.try_borrow() else {
+            return None;
+        };
+        cache
+            .iter()
+            .find(|(owner, k, client)| {
+                Arc::ptr_eq(owner, identity)
+                    && *k == home
+                    && !client.is_idle()
+                    && !client.is_closed()
+            })
+            .map(|(_, _, client)| Arc::clone(client))
+    });
+    if cached.is_some() {
+        return cached;
+    }
+    let found = homed()
         .load()
         .iter()
         .find(|(owner, k, client)| {
@@ -126,19 +150,45 @@ fn homed_client(identity: &Arc<ConnectionInfo>, home: usize) -> Option<Arc<KvRpc
                 && !client.is_idle()
                 && !client.is_closed()
         })
-        .map(|(_, _, client)| Arc::clone(client))
+        .map(|(_, _, client)| Arc::clone(client));
+    if let Some(ref client) = found {
+        LOCAL_CACHE.with(|cell| {
+            if let Ok(mut cache) = cell.try_borrow_mut() {
+                cache.retain(|(owner, _, c)| {
+                    !owner.is_closed() && !c.is_idle() && !c.is_closed()
+                });
+                if cache.len() < 32 {
+                    cache.push((Arc::clone(identity), home, Arc::clone(client)));
+                }
+            }
+        });
+    }
+    found
 }
 
-// Keep the dial and batch futures off the ordinary dispatch future. Other
-// callers and clients pay no extra heap allocation.
-pub(super) fn dispatch_connection_read<'a>(
+/// Outcome of resolving the thread-homed pool for a read/write RPC.
+pub(super) enum HomedDispatch<'a> {
+    /// Not eligible for a homed pool; use the caller's `KvRpcClient` directly.
+    Bypass,
+    /// Hot path: live homed pool found; caller polls `dispatch_uncollapsed` inline
+    /// without allocating a `BoxFuture`.
+    Hit(Arc<KvRpcClient>, Duration),
+    /// Cold path: dial a fresh homed pool lazily.
+    Dial(BoxFuture<'a, Result<Box<dyn Any>>>),
+}
+
+// Keep the dial future off the ordinary dispatch future while avoiding a
+// per-RPC `Box::pin` heap allocation on the steady-state hit path.
+pub(super) fn resolve_connection_read<'a>(
     shared: &'a KvRpcClient,
     request: &'a dyn Request,
     patch: Option<&'a super::ResourceControlPatch>,
     timeout: Option<Duration>,
     forwarded_host: &'a str,
-) -> Option<BoxFuture<'a, Result<Box<dyn Any>>>> {
-    let reactor = local_reactor()?;
+) -> HomedDispatch<'a> {
+    let Some(reactor) = local_reactor() else {
+        return HomedDispatch::Bypass;
+    };
     let any = request.as_any();
     if !any.is::<kvrpcpb::GetRequest>()
         && !any.is::<kvrpcpb::BatchGetRequest>()
@@ -150,25 +200,28 @@ pub(super) fn dispatch_connection_read<'a>(
         && !any.is::<kvrpcpb::BatchRollbackRequest>()
         && !any.is::<crate::proto::coprocessor::Request>()
     {
-        return None;
+        return HomedDispatch::Bypass;
     }
-    let connector = shared.read_connector.as_deref()?;
-    let identity = shared.connection.load_full()?;
+    let Some(connector) = shared.read_connector.as_deref() else {
+        return HomedDispatch::Bypass;
+    };
+    let identity_guard = shared.connection.load();
+    let Some(identity) = identity_guard.as_ref() else {
+        return HomedDispatch::Bypass;
+    };
     if identity.is_closed() {
-        return None;
+        return HomedDispatch::Bypass;
     }
     let timeout = timeout.unwrap_or(shared.timeout);
     // `dispatch_uncollapsed()` runs outside `on_runtime(&reactor, ...)`: its
     // per-RPC `timeout_at` timer stays on the caller's runtime wheel.
     let home = home_of_current_thread();
-    if let Some(client) = homed_client(&identity, home) {
-        return Some(Box::pin(async move {
-            client
-                .dispatch_uncollapsed(request, patch, Some(timeout), forwarded_host)
-                .await
-        }));
+    if let Some(client) = homed_client(identity, home) {
+        return HomedDispatch::Hit(client, timeout);
     }
-    Some(Box::pin(async move {
+    let identity = Arc::clone(identity);
+    drop(identity_guard);
+    HomedDispatch::Dial(Box::pin(async move {
         let started = Instant::now();
         let client = on_runtime(&reactor, dial(shared, connector, &identity, home, timeout)).await?;
         client

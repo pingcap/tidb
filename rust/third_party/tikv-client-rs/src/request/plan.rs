@@ -551,11 +551,15 @@ impl<Req: KvRequest> Dispatch<Req> {
         request: Cow<'_, Req>,
         mut dispatched_target: Option<&mut Option<String>>,
     ) -> Result<Req::Response> {
-        let resource_control = self
-            .resource_control
-            .clone()
-            .or_else(crate::resource_control::global_controller);
-        let selected_resource_control = resource_control.as_ref().and_then(|controller| {
+        let global_rc;
+        let resource_control = match self.resource_control.as_ref() {
+            Some(controller) => Some(controller),
+            None => {
+                global_rc = crate::resource_control::global_controller();
+                global_rc.as_ref()
+            }
+        };
+        let selected_resource_control = resource_control.and_then(|controller| {
             crate::resource_control::select(
                 controller,
                 request.as_ref(),
@@ -597,11 +601,20 @@ impl<Req: KvRequest> Dispatch<Req> {
         // the one copy it makes, so the plan's request is not copied here.
         let mut patch = None;
         let admission_result = match &selected_resource_control {
-            Some(selected) => selected
-                .controller
-                .on_request_wait(&selected.resource_group_name, selected.request)
-                .await
-                .map(|result| {
+            Some(selected) => {
+                let wait_result = match selected
+                    .controller
+                    .try_on_request_wait_sync(&selected.resource_group_name, selected.request)
+                {
+                    Some(res) => res,
+                    None => {
+                        selected
+                            .controller
+                            .on_request_wait(&selected.resource_group_name, selected.request)
+                            .await
+                    }
+                };
+                wait_result.map(|result| {
                     if let Some(ru_details) = self.ru_details() {
                         ru_details.update(&result.consumption, result.wait_duration);
                     }
@@ -609,7 +622,8 @@ impl<Req: KvRequest> Dispatch<Req> {
                         penalty: result.penalty,
                         priority: result.priority,
                     });
-                }),
+                })
+            }
             None => Ok(()),
         };
         let patch = patch.as_ref();
@@ -752,20 +766,37 @@ impl<Req: KvRequest> Dispatch<Req> {
                 .or_else(crate::traffic::current_network_traffic_details),
         };
         // The size of what was sent: the request with its patch applied.
-        let request_size = match patch {
-            Some(patch) => network_collector
-                .on_request_with_size(request.as_ref(), Some(request.network_request_size_with_patch(patch))),
-            None => network_collector.on_request(request.as_ref()),
+        // Only compute `patched_request_size` when traffic accounting is active,
+        // reusing `selected.request.request_size` as the unpatched base length.
+        let base_request_size = selected_resource_control
+            .as_ref()
+            .map(|selected| selected.request.request_size);
+        let request_size = if network_collector.observes_traffic() {
+            match patch {
+                Some(patch) => network_collector.on_request_with_size(
+                    request.as_ref(),
+                    Some(request.network_request_size_with_patch_and_base(
+                        base_request_size,
+                        patch,
+                    )),
+                ),
+                None => network_collector.on_request_with_size(request.as_ref(), base_request_size),
+            }
+        } else {
+            None
         };
-        if let Ok(response) = &result {
-            network_collector.on_response(request.as_ref(), response.as_ref(), request_size);
-        }
+        let response_size = if let Ok(response) = &result {
+            network_collector.on_response(request.as_ref(), response.as_ref(), request_size)
+        } else {
+            None
+        };
         let result = match result {
             Ok(response) => match selected_resource_control {
                 Some(selected) => {
                     let response_info =
-                        crate::resource_control::ResponseInfo::from_dispatch_response(
+                        crate::resource_control::ResponseInfo::from_dispatch_response_with_size(
                             response.as_ref(),
+                            response_size,
                         );
                     let settlement = selected.controller.on_response_wait(
                         &selected.resource_group_name,

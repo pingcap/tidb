@@ -1,6 +1,7 @@
 //! Native deterministic accounting from client-go's `internal/resourcecontrol`.
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::RwLock;
@@ -248,16 +249,53 @@ impl ResponseInfo {
     /// Unsupported commands deliberately settle with zero values, matching
     /// client-go's `MakeResponseInfo` default case.
     pub(crate) fn from_dispatch_response(response: &dyn Any) -> Self {
-        if let Some(response) = response.downcast_ref::<coprocessor::Response>() {
-            Self::from_response(Response::Cop(response))
+        Self::from_dispatch_response_with_size(response, None)
+    }
+
+    /// Like [`Self::from_dispatch_response`], reusing an already-computed wire
+    /// encoded response size when available to avoid a duplicate `encoded_len`.
+    pub(crate) fn from_dispatch_response_with_size(
+        response: &dyn Any,
+        precomputed_size: Option<u64>,
+    ) -> Self {
+        if let Some(response) = response.downcast_ref::<kvrpcpb::GetResponse>() {
+            let size = precomputed_size.unwrap_or_else(|| response.encoded_len() as u64);
+            Self::from_details(response.exec_details_v2.as_deref(), size as usize)
+        } else if let Some(response) = response.downcast_ref::<coprocessor::Response>() {
+            let details = response.exec_details_v2.as_deref();
+            let mut read_bytes = details
+                .and_then(|details| details.scan_detail_v2.as_ref())
+                .map(scan_read_bytes)
+                .unwrap_or(response.data.len() as u64);
+            let mut kv_cpu_duration = kv_cpu(details, response.exec_details.as_ref());
+            for task in &response.batch_responses {
+                let task_details = task.exec_details_v2.as_deref();
+                read_bytes = read_bytes.wrapping_add(
+                    task_details
+                        .and_then(|details| details.scan_detail_v2.as_ref())
+                        .map(scan_read_bytes)
+                        .unwrap_or(task.data.len() as u64),
+                );
+                kv_cpu_duration =
+                    wrapping_duration_add(kv_cpu_duration, kv_cpu(task_details, None));
+            }
+            Self {
+                read_bytes,
+                kv_cpu: kv_cpu_duration,
+                response_size: precomputed_size.unwrap_or_else(|| response.encoded_len() as u64),
+            }
         } else if let Some(response) = response.downcast_ref::<CoprocessorStreamResponse>() {
             Self::from_response(Response::CopStream(response.first.as_ref()))
-        } else if let Some(response) = response.downcast_ref::<kvrpcpb::GetResponse>() {
-            Self::from_response(Response::Get(response))
         } else if let Some(response) = response.downcast_ref::<kvrpcpb::BatchGetResponse>() {
-            Self::from_response(Response::BatchGet(response))
+            let size = precomputed_size.unwrap_or_else(|| response.encoded_len() as u64);
+            Self::from_details(response.exec_details_v2.as_deref(), size as usize)
         } else if let Some(response) = response.downcast_ref::<kvrpcpb::ScanResponse>() {
-            Self::from_response(Response::Scan(response))
+            let response_size = precomputed_size.unwrap_or_else(|| response.encoded_len() as u64);
+            Self {
+                read_bytes: response_size,
+                response_size,
+                ..Self::default()
+            }
         } else {
             Self::default()
         }
@@ -433,19 +471,19 @@ pub(crate) fn global_controller() -> Option<ResourceGroupControllerHandle> {
         .map(|boxed| boxed.0.clone())
 }
 
-pub(crate) struct SelectedResourceControl {
-    pub resource_group_name: String,
-    pub controller: ResourceGroupControllerHandle,
+pub(crate) struct SelectedResourceControl<'a> {
+    pub resource_group_name: Cow<'static, str>,
+    pub controller: &'a dyn ResourceGroupController,
     pub request: RequestInfo,
 }
 
-pub(crate) fn select(
-    controller: &ResourceGroupControllerHandle,
+pub(crate) fn select<'a>(
+    controller: &'a ResourceGroupControllerHandle,
     request: &dyn Request,
     replica_number: i64,
     access_location: AccessLocationType,
     predicted_read_bytes: u64,
-) -> Option<SelectedResourceControl> {
+) -> Option<SelectedResourceControl<'a>> {
     let resource_group_name = request.resource_group_name()?;
     let request_source = request
         .tikv_context()
@@ -463,9 +501,13 @@ pub(crate) fn select(
     if !request_info.is_write() {
         request_info.predicted_read_bytes = predicted_read_bytes;
     }
-    (!request_info.bypass).then_some(SelectedResourceControl {
-        resource_group_name: resource_group_name.to_owned(),
-        controller: controller.clone(),
+    (!request_info.bypass).then(|| SelectedResourceControl {
+        resource_group_name: if resource_group_name == "default" {
+            Cow::Borrowed("default")
+        } else {
+            Cow::Owned(resource_group_name.to_owned())
+        },
+        controller: controller.as_ref(),
         request: request_info,
     })
 }

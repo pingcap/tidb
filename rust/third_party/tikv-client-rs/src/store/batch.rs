@@ -551,6 +551,34 @@ impl BatchRequestTelemetry {
         }
     }
 
+    /// Creates telemetry already marked selected and published for a single-entry
+    /// direct send, avoiding `OnceLock` initialization races and intermediate state.
+    fn new_published(
+        stage_metrics: Arc<BatchRequestStageMetrics>,
+        arrived_at: Instant,
+        send_state: Arc<BatchRequestSendState>,
+        request_id: u64,
+        progress: Arc<BatchStreamProgress>,
+    ) -> Self {
+        let published = OnceLock::new();
+        let _ = published.set(BatchRequestPublishedState {
+            send_state,
+            request_id,
+            forwarded_host: String::new(),
+            progress,
+        });
+        Self {
+            stage_metrics,
+            arrived_at,
+            selected_after_arrival_ns: AtomicU64::new(1),
+            published,
+            received_after_arrival_ns: AtomicU64::new(0),
+            cancelled: AtomicBool::new(false),
+            terminal: AtomicBool::new(false),
+            client_spans: crate::trace::current_client_span_context(),
+        }
+    }
+
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
     }
@@ -1228,6 +1256,55 @@ impl BatchCommandGroup {
     }
 }
 
+/// Eligibility policy for bypassing `send_loop` when a worker has a single
+/// unforwarded stream and no queued batch candidates.
+#[derive(Clone, Copy)]
+enum DirectSendPolicy {
+    Disabled,
+    Always {
+        max_batch_wait_nonzero: bool,
+        overload_threshold: u64,
+    },
+    ArrivalSpaced {
+        min_interval_ns: u64,
+        max_batch_wait_nonzero: bool,
+        overload_threshold: u64,
+    },
+}
+
+impl DirectSendPolicy {
+    fn from_config(
+        dispatcher: &BatchCommandsDispatcher,
+        config: &crate::config::TiKvClient,
+        shared_queue: bool,
+    ) -> Self {
+        if shared_queue
+            || dispatcher.direct_streams.len() != 1
+            || dispatcher.max_concurrency_request_limit != i64::MAX as usize
+        {
+            return Self::Disabled;
+        }
+        let max_batch_wait_nonzero = !config.max_batch_wait_time.is_zero();
+        let overload_threshold = config.overload_threshold;
+        match config.batch_policy.as_str() {
+            crate::config::BATCH_POLICY_BASIC => Self::Always {
+                max_batch_wait_nonzero,
+                overload_threshold,
+            },
+            crate::config::BATCH_POLICY_STANDARD => {
+                // `BatchPolicyStandard`: wait_seconds=0.0001s, fetch_threshold=0.8
+                // -> turbo batching only triggers when arrival intervals fall below 80us.
+                Self::ArrivalSpaced {
+                    min_interval_ns: 80_000,
+                    max_batch_wait_nonzero,
+                    overload_threshold,
+                }
+            }
+            _ => Self::Disabled,
+        }
+    }
+}
+
 /// An owned queue and task for the source batch-send loop. The existing
 /// `enqueue`/`flush` pair remains available for deterministic tests; normal
 /// scheduling should use this worker so collection owns timing.
@@ -1235,6 +1312,7 @@ pub(crate) struct BatchCommandsWorker {
     sender: mpsc::Sender<Box<BatchCommandEntry>>,
     task: LoopTask,
     dispatcher: Arc<BatchCommandsDispatcher>,
+    direct_send_policy: DirectSendPolicy,
 }
 
 /// client-go's `batchConn.batchCommandsCh`: the queue a store's send loops
@@ -1299,6 +1377,143 @@ impl BatchCommandsWorker {
     /// the bounded queue has capacity, avoiding `tokio::select!` and timer
     /// registration on the send path and keeping `BatchCommandRequest` out of
     /// caller async state machines.
+    /// Synchronous non-blocking fast path that sends a single unforwarded
+    /// command directly onto the worker's single already-open stream when no
+    /// requests are queued and batch policy does not require waiting for more.
+    fn try_direct_send(
+        &self,
+        request: BatchCommandRequest,
+        forwarded_host: &str,
+        stage_metrics: Arc<BatchRequestStageMetrics>,
+    ) -> std::result::Result<
+        BatchCommandSubmission,
+        (BatchCommandRequest, Arc<BatchRequestStageMetrics>),
+    > {
+        if !forwarded_host.is_empty()
+            || self.dispatcher.cancellation.is_cancelled()
+            || self.sender.capacity() != self.sender.max_capacity()
+        {
+            return Err((request, stage_metrics));
+        }
+        #[cfg(test)]
+        if self.dispatcher.panic_next_send_loop.load(Ordering::Acquire)
+            || self.dispatcher.panic_after_collect.load(Ordering::Acquire)
+        {
+            return Err((request, stage_metrics));
+        }
+        let (min_interval_ns, max_batch_wait_nonzero, overload_threshold) =
+            match self.direct_send_policy {
+                DirectSendPolicy::Disabled => return Err((request, stage_metrics)),
+                DirectSendPolicy::Always {
+                    max_batch_wait_nonzero,
+                    overload_threshold,
+                } => (0, max_batch_wait_nonzero, overload_threshold),
+                DirectSendPolicy::ArrivalSpaced {
+                    min_interval_ns,
+                    max_batch_wait_nonzero,
+                    overload_threshold,
+                } => (min_interval_ns, max_batch_wait_nonzero, overload_threshold),
+            };
+        if max_batch_wait_nonzero
+            && self.dispatcher.transport_layer_load.load(Ordering::Acquire) > overload_threshold
+        {
+            return Err((request, stage_metrics));
+        }
+        let stream_guard = self.dispatcher.direct_streams[0].load();
+        let Some(stream) = stream_guard.as_deref() else {
+            return Err((request, stage_metrics));
+        };
+        if !stream.outbound_ready.load(Ordering::Acquire) {
+            return Err((request, stage_metrics));
+        }
+        let now = Instant::now();
+        let now_ns = u64::try_from(
+            now.saturating_duration_since(self.dispatcher.epoch_start)
+                .as_nanos(),
+        )
+        .unwrap_or(u64::MAX)
+        .max(1);
+        if min_interval_ns != 0 {
+            let prev_ns = self.dispatcher.last_direct_send_ns.load(Ordering::Relaxed);
+            if prev_ns != 0 && now_ns.saturating_sub(prev_ns) < min_interval_ns {
+                return Err((request, stage_metrics));
+            }
+        }
+        let Ok(state) = stream.state.try_lock() else {
+            return Err((request, stage_metrics));
+        };
+        if stream.cancellation.is_cancelled() {
+            return Err((request, stage_metrics));
+        }
+        let Some(outbound) = state.outbound.as_ref() else {
+            return Err((request, stage_metrics));
+        };
+        let Ok(permit) = outbound.try_reserve() else {
+            return Err((request, stage_metrics));
+        };
+
+        let id = self.dispatcher.id_allocator.next();
+        let send_state = Arc::new(BatchRequestSendState {
+            batch_size: 1,
+            send_started_at: now,
+            sent_after_start_ns: AtomicU64::new(0),
+            first_response_after_start_ns: AtomicU64::new(0),
+        });
+        let (response_sender, response) = oneshot::channel();
+        let telemetry = Arc::new(BatchRequestTelemetry::new_published(
+            stage_metrics,
+            now,
+            Arc::clone(&send_state),
+            id,
+            Arc::clone(&stream.stream_labels.progress),
+        ));
+        let registered = stream.pending.register_single_for_connection(
+            stream.stream_labels.connection_index,
+            "",
+            &stream.stream_labels,
+            id,
+            response_sender,
+            Arc::clone(&telemetry),
+        );
+        if !registered {
+            drop(permit);
+            drop(state);
+            return Ok(BatchCommandSubmission {
+                cancellation: BatchCommandCancellation(Arc::clone(&telemetry)),
+                response,
+                telemetry,
+            });
+        }
+        stream
+            .stream_labels
+            .metrics
+            .increment(BatchStreamRequestCounter::Tracked, 1);
+        let client_send_time_ns = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| {
+                u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+            });
+        let proto_req = tikvpb::BatchCommandsRequest {
+            requests: vec![request.into_proto()],
+            request_ids: vec![id],
+            client_send_time_ns,
+        };
+        permit.send(proto_req);
+        send_state.mark_sent(Instant::now());
+        drop(state);
+        self.dispatcher
+            .last_direct_send_ns
+            .store(now_ns, Ordering::Release);
+        if let Some(metrics) = self.dispatcher.conn_metrics.load().as_deref() {
+            metrics.observe_batch_size(1);
+        }
+        Ok(BatchCommandSubmission {
+            cancellation: BatchCommandCancellation(Arc::clone(&telemetry)),
+            response,
+            telemetry,
+        })
+    }
+
     pub(crate) fn try_submit_with_stage_metrics(
         &self,
         request: BatchCommandRequest,
@@ -1309,6 +1524,12 @@ impl BatchCommandsWorker {
         BatchCommandSubmission,
         (Box<BatchCommandEntry>, BatchCommandSubmission),
     > {
+        let forwarded_host = forwarded_host.into();
+        let (request, stage_metrics) =
+            match self.try_direct_send(request, &forwarded_host, stage_metrics) {
+                Ok(submission) => return Ok(submission),
+                Err(fallback) => fallback,
+            };
         let (entry, submission) = BatchCommandsBuilder::entry_with_stage_metrics(
             request,
             priority,
@@ -1507,6 +1728,7 @@ fn receive_batch_response(
             estimated_one_way_delay: Duration::ZERO,
             last_canceled_entry_log_time: None,
         },
+        Instant::now(),
     )
 }
 
@@ -1526,6 +1748,7 @@ fn receive_batch_response_logged(
     pending: &BatchPendingResponses,
     response: tikvpb::BatchCommandsResponse,
     log_context: &mut BatchRecvLog<'_>,
+    response_received_at: Instant,
 ) -> std::result::Result<BatchReceiveSummary, BatchReceiveError> {
     let target = log_context.target;
     let request_id_count = response.request_ids.len();
@@ -1536,7 +1759,6 @@ fn receive_batch_response_logged(
         ..Default::default()
     };
     let pair_count = request_id_count.min(response_count);
-    let response_received_at = Instant::now();
     let deliver_one = |id: u64,
                        entry: Option<super::command::BatchPendingResponse>,
                        resp: tikvpb::batch_commands_response::Response,
@@ -1687,13 +1909,17 @@ where
     // and counters, resolved once for its labels.
     let metrics = BatchStreamMetrics::new(target, connection_index, !forwarded_host.is_empty());
     let mut last_canceled_entry_log_time = None;
+    let cancelled = cancellation.cancelled();
+    tokio::pin!(cancelled);
     loop {
         let receive_started = Instant::now();
         let response = tokio::select! {
-            _ = cancellation.cancelled() => return BatchReceiveLoopExit::Stopped,
+            biased;
+            _ = &mut cancelled => return BatchReceiveLoopExit::Stopped,
             response = responses.next() => response,
         };
-        let receive_duration = receive_started.elapsed();
+        let receive_ended = Instant::now();
+        let receive_duration = receive_ended.saturating_duration_since(receive_started);
         metrics.observe_recv_loop_recv(receive_duration);
         if receive_duration > BATCH_RECV_TAIL_LATENCY_THRESHOLD {
             metrics.observe_tail(BatchStreamTailKind::Receive, receive_duration);
@@ -1722,7 +1948,7 @@ where
                         }
                     }
                 }
-                let process_started = Instant::now();
+                let process_started = receive_ended;
                 if let Some(feedback) = response.health_feedback.as_ref() {
                     if let Some(listener) = event_listener.read().unwrap().clone() {
                         listener.on_health_feedback(feedback);
@@ -1735,7 +1961,8 @@ where
                     estimated_one_way_delay: one_way_delay,
                     last_canceled_entry_log_time,
                 };
-                let result = receive_batch_response_logged(pending, response, &mut log_context);
+                let result =
+                    receive_batch_response_logged(pending, response, &mut log_context, receive_ended);
                 last_canceled_entry_log_time = log_context.last_canceled_entry_log_time;
                 if let Ok(summary) = &result {
                     if let Some(highest_request_id) = summary.highest_request_id {
@@ -2042,6 +2269,7 @@ impl BatchCommandsStream {
                     queue_capacity,
                 );
                 state.lock().await.outbound = Some(outbound);
+                outbound_ready.store(true, Ordering::Release);
                 ready.notify_waiters();
                 progress.reset();
                 observe_batch_client_unavailable(unavailable_started.elapsed());
@@ -2162,6 +2390,7 @@ impl Drop for BatchCommandsStream {
 pub(crate) struct BatchCommandsDispatcher {
     client: KvRpcClient,
     pending: Arc<BatchPendingResponses>,
+    id_allocator: Arc<BatchRequestIdAllocator>,
     builder: Mutex<BatchCommandsBuilder>,
     streams: AsyncMutex<HashMap<usize, HashMap<String, Arc<BatchCommandsStream>>>>,
     direct_streams: Vec<ArcSwapOption<BatchCommandsStream>>,
@@ -2174,6 +2403,8 @@ pub(crate) struct BatchCommandsDispatcher {
     max_concurrency_request_limit: usize,
     cancellation: Cancellation,
     transport_layer_load: Arc<AtomicU64>,
+    epoch_start: Instant,
+    last_direct_send_ns: AtomicU64,
     /// client-go `batchConn.metrics`: the send-loop observers of the
     /// connection's target.
     conn_metrics: ArcSwapOption<BatchConnMetrics>,
@@ -2229,6 +2460,8 @@ impl BatchCommandsDispatcher {
         local: bool,
         queue: Option<BatchQueue>,
     ) -> BatchCommandsWorker {
+        let shared_queue = queue.is_some();
+        let direct_send_policy = DirectSendPolicy::from_config(&self, config, shared_queue);
         let queue = queue.unwrap_or_else(|| BatchQueue::new(config));
         queue.loops.fetch_add(1, Ordering::AcqRel);
         let sender = queue.sender.clone();
@@ -2267,6 +2500,8 @@ impl BatchCommandsDispatcher {
                     let mut last_pending_inspect_at = Instant::now() - initial_inspect_age;
                     let idle_sleep = tokio::time::sleep_until(idle_deadline);
                     tokio::pin!(idle_sleep);
+                    let mut cached_metrics = dispatcher.conn_metrics();
+                    let mut metrics_refresh_tick: u32 = 0;
                     loop {
                         collected.reset();
                         let send_loop_started = Instant::now();
@@ -2301,6 +2536,21 @@ impl BatchCommandsDispatcher {
                                     if tokio::time::Instant::now() < idle_deadline {
                                         idle_sleep.as_mut().reset(idle_deadline);
                                         continue;
+                                    }
+                                    let last_direct_ns =
+                                        dispatcher.last_direct_send_ns.load(Ordering::Acquire);
+                                    if last_direct_ns != 0 {
+                                        let now = Instant::now();
+                                        let last_direct = dispatcher.epoch_start
+                                            + Duration::from_nanos(last_direct_ns);
+                                        let since = now.saturating_duration_since(last_direct);
+                                        if since < idle_timeout {
+                                            dispatcher.inspect_pending_requests(now);
+                                            idle_deadline = tokio::time::Instant::now()
+                                                + idle_timeout.saturating_sub(since);
+                                            idle_sleep.as_mut().reset(idle_deadline);
+                                            continue;
+                                        }
                                     }
                                     idle = true;
                                     None
@@ -2349,12 +2599,23 @@ impl BatchCommandsDispatcher {
                         if dispatcher.panic_after_collect.swap(false, Ordering::AcqRel) {
                             panic!("source batch-send-loop post-collect panic injection");
                         }
-                        let metrics = dispatcher.conn_metrics();
+                        metrics_refresh_tick = metrics_refresh_tick.wrapping_add(1);
+                        if metrics_refresh_tick & 0xff == 0
+                            && !dispatcher
+                                .client
+                                .batch_metric_target_eq(cached_metrics.target())
+                        {
+                            cached_metrics = dispatcher.conn_metrics();
+                        }
+                        let metrics = &cached_metrics;
+                        let after_collect = Instant::now();
                         let head_received_at =
                             collector.last_head_received_at.unwrap_or(send_loop_started);
                         // `head_received_at + idle_timeout` on Tokio's clock.
                         idle_deadline = tokio::time::Instant::now()
-                            + idle_timeout.saturating_sub(head_received_at.elapsed());
+                            + idle_timeout.saturating_sub(
+                                after_collect.saturating_duration_since(head_received_at),
+                            );
                         metrics.observe_pending_requests(receiver.len() + collected.len());
                         // The next loop collects while this one sends.
                         drop(receiver);
@@ -2365,7 +2626,9 @@ impl BatchCommandsDispatcher {
                         metrics.observe_send_loop_wait_head(
                             head_received_at.saturating_duration_since(send_loop_started),
                         );
-                        metrics.observe_send_loop_wait_more(send_loop_started.elapsed());
+                        metrics.observe_send_loop_wait_more(
+                            after_collect.saturating_duration_since(send_loop_started),
+                        );
                         if collector.last_waited_for_overload {
                             crate::stats::increment_batch_wait_overload();
                         }
@@ -2409,6 +2672,7 @@ impl BatchCommandsDispatcher {
             sender,
             task,
             dispatcher: self,
+            direct_send_policy,
         }
     }
 
@@ -2433,10 +2697,12 @@ impl BatchCommandsDispatcher {
         let connection_epochs_fast = (0..conn_count)
             .map(|_| Arc::new(AtomicU64::new(0)))
             .collect();
+        let id_allocator = Arc::new(BatchRequestIdAllocator::default());
         Self {
             client,
             pending: Arc::new(BatchPendingResponses::with_connections(conn_count)),
-            builder: Mutex::new(BatchCommandsBuilder::new()),
+            id_allocator: Arc::clone(&id_allocator),
+            builder: Mutex::new(BatchCommandsBuilder::with_id_allocator(id_allocator)),
             streams: AsyncMutex::new(HashMap::new()),
             direct_streams,
             has_forwarded_streams: AtomicBool::new(false),
@@ -2448,6 +2714,8 @@ impl BatchCommandsDispatcher {
             max_concurrency_request_limit,
             cancellation: Cancellation::default(),
             transport_layer_load: Arc::new(AtomicU64::new(0)),
+            epoch_start: Instant::now(),
+            last_direct_send_ns: AtomicU64::new(0),
             conn_metrics: ArcSwapOption::empty(),
             #[cfg(test)]
             panic_next_send_loop: AtomicBool::new(false),
@@ -2797,7 +3065,7 @@ impl BatchCommandsDispatcher {
 /// Source-compatible batch selector. IDs remain monotonic over `reset`, just
 /// as a Go `batchCommandsBuilder` is retained by its batch connection.
 pub(crate) struct BatchCommandsBuilder {
-    id_allocator: BatchRequestIdAllocator,
+    id_allocator: Arc<BatchRequestIdAllocator>,
     entries: PriorityQueue<Box<BatchCommandEntry>>,
     /// client-go `batchCommandsBuilder.latestReqArriveTime`: the newest
     /// arrival among every entry collected so far ([`Self::push_entry`]);
@@ -2808,8 +3076,12 @@ pub(crate) struct BatchCommandsBuilder {
 
 impl BatchCommandsBuilder {
     pub(crate) fn new() -> Self {
+        Self::with_id_allocator(Arc::new(BatchRequestIdAllocator::default()))
+    }
+
+    fn with_id_allocator(id_allocator: Arc<BatchRequestIdAllocator>) -> Self {
         Self {
-            id_allocator: BatchRequestIdAllocator::default(),
+            id_allocator,
             entries: PriorityQueue::new(),
             latest_req_arrive_time: None,
         }
@@ -3682,6 +3954,7 @@ mod tests {
             sender,
             task: LoopTask::Tokio(tokio::spawn(futures::future::pending())),
             dispatcher,
+            direct_send_policy: DirectSendPolicy::Disabled,
         };
 
         let error = match worker
@@ -3724,6 +3997,7 @@ mod tests {
             sender,
             task: LoopTask::Tokio(tokio::spawn(futures::future::pending())),
             dispatcher,
+            direct_send_policy: DirectSendPolicy::Disabled,
         };
 
         let (submission, ()) = tokio::join!(
@@ -4111,6 +4385,7 @@ mod tests {
                 ..Default::default()
             },
             &mut log_context,
+            Instant::now(),
         )
         .unwrap();
         assert_eq!((summary.outdated, summary.cancelled), (1, 1));

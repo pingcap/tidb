@@ -398,6 +398,7 @@ pub(crate) fn get_ru_value_from_consumption(custom: Option<&Consumption>) -> f64
     }
 }
 
+#[inline]
 pub(crate) fn add(custom1: Option<&mut Consumption>, custom2: Option<&Consumption>) {
     let (Some(custom1), Some(custom2)) = (custom1, custom2) else {
         return;
@@ -451,6 +452,7 @@ pub(crate) fn update_delta_consumption(last: &mut Consumption, now: &Consumption
     delta
 }
 
+#[inline]
 pub(crate) fn sub(custom1: Option<&mut Consumption>, custom2: Option<&Consumption>) {
     let (Some(custom1), Some(custom2)) = (custom1, custom2) else {
         return;

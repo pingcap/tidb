@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::time::{Duration, Instant};
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use async_trait::async_trait;
 use prost::Message;
 use tokio::sync::mpsc;
@@ -210,6 +210,7 @@ pub struct ResourceGroupsController {
     pub(crate) client_unique_id: u64,
     pub(crate) provider: Arc<dyn ResourceGroupProvider>,
     pub(crate) groups_controller: RwLock<HashMap<String, Arc<GroupCostController>>>,
+    default_group: ArcSwapOption<GroupCostController>,
     controller_id: u64,
     groups_generation: std::sync::atomic::AtomicU64,
     /// Go's `ruConfig` and its concurrency-safe copy `safeRuConfig`: the
@@ -365,6 +366,7 @@ impl ResourceGroupsController {
             client_unique_id,
             provider,
             groups_controller: RwLock::new(HashMap::new()),
+            default_group: ArcSwapOption::empty(),
             controller_id: {
                 static NEXT_CONTROLLER_ID: std::sync::atomic::AtomicU64 =
                     std::sync::atomic::AtomicU64::new(1);
@@ -776,6 +778,9 @@ impl ResourceGroupsController {
         name: &str,
         f: impl FnOnce(&GroupCostController) -> R,
     ) -> Option<R> {
+        if name == DEFAULT_RESOURCE_GROUP_NAME {
+            return self.default_group.load().as_deref().map(f);
+        }
         thread_local! {
             static LAST_GROUP: std::cell::RefCell<(u64, u64, String, Option<Arc<GroupCostController>>)> =
                 std::cell::RefCell::new((0, 0, String::new(), None));
@@ -810,6 +815,9 @@ impl ResourceGroupsController {
     }
 
     pub(crate) fn load_group_controller(&self, name: &str) -> Option<Arc<GroupCostController>> {
+        if name == DEFAULT_RESOURCE_GROUP_NAME {
+            return self.default_group.load_full();
+        }
         thread_local! {
             static LAST_GROUP: std::cell::RefCell<(u64, u64, String, Option<Arc<GroupCostController>>)> =
                 std::cell::RefCell::new((0, 0, String::new(), None));
@@ -858,6 +866,9 @@ impl ResourceGroupsController {
             Some(existing) => (existing.clone(), true),
             None => {
                 groups.insert(name.to_owned(), gc.clone());
+                if name == DEFAULT_RESOURCE_GROUP_NAME {
+                    self.default_group.store(Some(gc.clone()));
+                }
                 self.groups_generation.fetch_add(1, std::sync::atomic::Ordering::Release);
                 (gc, false)
             }
@@ -869,6 +880,9 @@ impl ResourceGroupsController {
             .groups_controller
             .write()
             .unwrap_or_else(|e| e.into_inner());
+        if name == DEFAULT_RESOURCE_GROUP_NAME {
+            self.default_group.store(Some(gc.clone()));
+        }
         groups.insert(name.to_owned(), gc);
         self.groups_generation.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
@@ -878,6 +892,9 @@ impl ResourceGroupsController {
             .groups_controller
             .write()
             .unwrap_or_else(|e| e.into_inner());
+        if name == DEFAULT_RESOURCE_GROUP_NAME {
+            self.default_group.store(None);
+        }
         groups.remove(name);
         self.groups_generation.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
@@ -895,6 +912,9 @@ impl ResourceGroupsController {
             .unwrap_or_else(|e| e.into_inner());
         match groups.get(name) {
             Some(current) if Arc::ptr_eq(current, old) => {
+                if name == DEFAULT_RESOURCE_GROUP_NAME {
+                    self.default_group.store(Some(new.clone()));
+                }
                 groups.insert(name.to_owned(), new);
                 self.groups_generation.fetch_add(1, std::sync::atomic::Ordering::Release);
                 true
@@ -1293,30 +1313,51 @@ impl ResourceGroupsController {
         resource_group_name: &str,
         request_resource: &str,
     ) -> bool {
-        let Some(gc) = self.cached_untombstoned(resource_group_name) else {
+        if request_resource.is_empty() {
             return false;
-        };
-        let meta = gc.get_meta();
-        if meta.background_settings.is_some() {
-            return background_job_types_contain(
-                meta.background_settings.as_ref(),
-                request_resource,
-            );
         }
-        let Some(default_gc) = self.cached_untombstoned(DEFAULT_RESOURCE_GROUP_NAME) else {
-            return false;
-        };
-        let default_meta = default_gc.get_meta();
-        background_job_types_contain(default_meta.background_settings.as_ref(), request_resource)
-    }
-
-    fn cached_untombstoned(&self, name: &str) -> Option<Arc<GroupCostController>> {
-        match self.load_group_controller(name) {
-            Some(gc) if gc.tombstone.load(Ordering::SeqCst) => None,
-            Some(gc) => Some(gc),
-            None => {
-                self.prefetch_resource_group(name);
+        let check_gc = |gc: &GroupCostController| -> Option<bool> {
+            if gc.tombstone.load(Ordering::Acquire) {
+                return Some(false);
+            }
+            if !gc.has_background_settings.load(Ordering::Acquire) {
+                return None;
+            }
+            let meta = gc.load_meta();
+            if meta.background_settings.is_some() {
+                Some(background_job_types_contain(
+                    meta.background_settings.as_ref(),
+                    request_resource,
+                ))
+            } else {
                 None
+            }
+        };
+        let is_default =
+            resource_group_name.is_empty() || resource_group_name == DEFAULT_RESOURCE_GROUP_NAME;
+        let lookup_name = if is_default {
+            DEFAULT_RESOURCE_GROUP_NAME
+        } else {
+            resource_group_name
+        };
+        match self.with_group_controller(lookup_name, check_gc) {
+            Some(Some(answer)) => return answer,
+            Some(None) => {
+                if is_default {
+                    return false;
+                }
+            }
+            None => {
+                self.prefetch_resource_group(lookup_name);
+                return false;
+            }
+        }
+        match self.with_group_controller(DEFAULT_RESOURCE_GROUP_NAME, check_gc) {
+            Some(Some(answer)) => answer,
+            Some(None) => false,
+            None => {
+                self.prefetch_resource_group(DEFAULT_RESOURCE_GROUP_NAME);
+                false
             }
         }
     }

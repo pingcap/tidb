@@ -3,9 +3,10 @@
 //! Go `group_controller.go`: per-resource-group cost accounting, the token
 //! counter and its limiter, and per-group metrics.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+
+use arc_swap::ArcSwap;
 
 // Go `groupCostController.mu` is a `sync.Mutex`, which spins before it
 // parks: every request of a group takes it, and a pthread mutex sends each
@@ -54,10 +55,12 @@ pub(crate) struct GroupCostController {
     pub(crate) mode: i32,
     pub(crate) main_cfg: Arc<RUConfig>,
     // Meta info.
-    pub(crate) meta: RwLock<Arc<ResourceGroup>>,
+    pub(crate) meta: ArcSwap<ResourceGroup>,
     pub(crate) priority: std::sync::atomic::AtomicU32,
+    pub(crate) has_background_settings: AtomicBool,
 
     // Used by the token limiter.
+    pub(crate) kv_calculator: KVCalculator,
     pub(crate) calculators: Vec<Box<dyn ResourceCalculator>>,
 
     pub(crate) metrics: GroupMetricsCollection,
@@ -89,8 +92,18 @@ pub(crate) struct GroupCostController {
 #[derive(Default)]
 pub(crate) struct GroupCostMu {
     pub(crate) consumption: Consumption,
-    pub(crate) store_counter: HashMap<u64, Consumption>,
+    pub(crate) store_counter: Vec<(u64, Consumption)>,
     pub(crate) global_counter: Consumption,
+}
+
+impl GroupCostMu {
+    #[inline]
+    fn get_store_counter_mut(&mut self, store_id: u64) -> Option<&mut Consumption> {
+        self.store_counter
+            .iter_mut()
+            .find(|(id, _)| *id == store_id)
+            .map(|(_, c)| c)
+    }
 }
 
 /// Go `groupCostController.run`.
@@ -290,16 +303,24 @@ pub(crate) fn new_group_cost_controller(
         init_run_state(&group, &main_cfg, now, &low_ru_notify_chan);
     let name = group.name.clone();
     let mode = group.mode;
+    let kv_calculator = new_kv_calculator(main_cfg.clone());
     Ok(Arc::new_cyclic(|self_ref| GroupCostController {
         name,
         mode,
         calculators: vec![
-            Box::new(new_kv_calculator(main_cfg.clone())),
+            Box::new(kv_calculator.clone()),
             Box::new(new_sql_calculator(main_cfg.clone())),
         ],
+        kv_calculator,
         main_cfg,
         priority: std::sync::atomic::AtomicU32::new(group.priority),
-        meta: RwLock::new(group),
+        has_background_settings: AtomicBool::new(
+            group
+                .background_settings
+                .as_ref()
+                .is_some_and(|bg| !bg.job_types.is_empty()),
+        ),
+        meta: ArcSwap::new(group),
         metrics,
         mu: Mutex::new(GroupCostMu::default()),
         burstable: AtomicBool::new(burstable),
@@ -676,12 +697,24 @@ impl GroupCostController {
     }
 
     pub(crate) fn get_meta(&self) -> Arc<ResourceGroup> {
-        self.meta.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.meta.load_full()
+    }
+
+    #[inline]
+    pub(crate) fn load_meta(&self) -> arc_swap::Guard<Arc<ResourceGroup>> {
+        self.meta.load()
     }
 
     pub(crate) fn modify_meta(&self, new_meta: Arc<ResourceGroup>) {
         self.priority.store(new_meta.priority, Ordering::Release);
-        *self.meta.write().unwrap_or_else(|e| e.into_inner()) = new_meta;
+        self.has_background_settings.store(
+            new_meta
+                .background_settings
+                .as_ref()
+                .is_some_and(|bg| !bg.job_types.is_empty()),
+            Ordering::Release,
+        );
+        self.meta.store(new_meta);
     }
 
     fn calc_request(&self, run: &GroupRunState, counter: &TokenCounter) -> f64 {
@@ -777,29 +810,38 @@ impl GroupCostController {
             return None;
         }
         let mut delta = Consumption::default();
-        for calc in &self.calculators {
-            calc.before_kv_request(&mut delta, info);
-        }
-        let reported_delta =
-            reported_request_consumption(&self.calculators, info, &delta);
+        self.kv_calculator.before_kv_request(&mut delta, info);
         let (bytes_for_est, ok) = paging_read_estimate(info);
+        let mut reported_delta_owned;
+        let reported_delta: &Consumption = if bytes_for_est == 0 {
+            &delta
+        } else {
+            reported_delta_owned = delta.clone();
+            reported_delta_owned.r_r_u -= self.kv_calculator.paging_precharge_rru(info);
+            &reported_delta_owned
+        };
         if ok {
             self.metrics.observe_paging_request(bytes_for_est);
         }
         let penalty = {
             let mut mu = lock(&self.mu);
             let mu = &mut *mu;
-            add(Some(&mut mu.consumption), Some(reported_delta.as_ref()));
+            add(Some(&mut mu.consumption), Some(reported_delta));
             let mut penalty = Consumption::default();
             let store_id = info.store_id();
-            if let Some(store_counter) = mu.store_counter.get_mut(&store_id) {
+            if let Some(store_counter) = mu
+                .store_counter
+                .iter_mut()
+                .find(|(id, _)| *id == store_id)
+                .map(|(_, c)| c)
+            {
                 if *store_counter != mu.global_counter {
                     penalty = mu.global_counter.clone();
                     sub(Some(&mut penalty), Some(store_counter));
                     *store_counter = mu.global_counter.clone();
                 }
             } else {
-                mu.store_counter.insert(store_id, mu.global_counter.clone());
+                mu.store_counter.push((store_id, mu.global_counter.clone()));
             }
             penalty
         };
@@ -887,19 +929,24 @@ impl GroupCostController {
             let mu = &mut *mu;
             // The penalty of the store.
             let mut penalty = Consumption::default();
-            let store_id = info.store_id();
-            // Resetting on success would let concurrent requests piggyback a
-            // large delta and inflate the penalty; failures are rare, so the
-            // counter is reset here.
-            if let Some(store_counter) = mu.store_counter.get_mut(&store_id) {
-                if *store_counter != mu.global_counter {
-                    penalty = mu.global_counter.clone();
-                    sub(Some(&mut penalty), Some(store_counter));
-                    *store_counter = mu.global_counter.clone();
-                }
-            } else {
-                mu.store_counter.insert(store_id, mu.global_counter.clone());
+        let store_id = info.store_id();
+        // Resetting on success would let concurrent requests piggyback a
+        // large delta and inflate the penalty; failures are rare, so the
+        // counter is reset here.
+        if let Some(store_counter) = mu
+            .store_counter
+            .iter_mut()
+            .find(|(id, _)| *id == store_id)
+            .map(|(_, c)| c)
+        {
+            if *store_counter != mu.global_counter {
+                penalty = mu.global_counter.clone();
+                sub(Some(&mut penalty), Some(store_counter));
+                *store_counter = mu.global_counter.clone();
             }
+        } else {
+            mu.store_counter.push((store_id, mu.global_counter.clone()));
+        }
             penalty
         };
 
@@ -913,17 +960,19 @@ impl GroupCostController {
         resp: &dyn ResponseInfo,
     ) -> crate::Result<Consumption> {
         let mut delta = Consumption::default();
-        for calc in &self.calculators {
-            calc.after_kv_request(&mut delta, req, resp);
-        }
-        let reported_delta =
-            reported_response_consumption(&self.calculators, req, &delta);
+        self.kv_calculator.after_kv_request(&mut delta, req, resp);
+        let (bytes_for_est, is_paging_read) = paging_read_estimate(req);
+        let mut reported_delta_owned;
+        let reported_delta: &Consumption = if bytes_for_est == 0 {
+            &delta
+        } else {
+            reported_delta_owned = delta.clone();
+            reported_delta_owned.r_r_u += self.kv_calculator.paging_precharge_rru(req);
+            &reported_delta_owned
+        };
         // `count` is the full per-request consumption (before + after).
         let mut count = delta.clone();
-        for calc in &self.calculators {
-            calc.before_kv_request(&mut count, req);
-        }
-        let (bytes_for_est, is_paging_read) = paging_read_estimate(req);
+        self.kv_calculator.before_kv_request(&mut count, req);
         if is_paging_read {
             self.metrics
                 .observe_paging_response(bytes_for_est, resp.read_bytes());
@@ -939,7 +988,7 @@ impl GroupCostController {
             }
         }
 
-        self.account_response(req, reported_delta.as_ref(), &count);
+        self.account_response(req, reported_delta, &count);
 
         Ok(delta)
     }
@@ -1028,7 +1077,7 @@ impl GroupCostController {
         let mut mu = lock(&self.mu);
         let mu = &mut *mu;
         add(Some(&mut mu.consumption), Some(reported_delta));
-        add(mu.store_counter.get_mut(&req.store_id()), Some(count));
+        add(mu.get_store_counter_mut(req.store_id()), Some(count));
         add(Some(&mut mu.global_counter), Some(count));
     }
 

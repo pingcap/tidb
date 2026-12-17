@@ -705,6 +705,51 @@ impl BatchPendingResponses {
         true
     }
 
+    /// Registers a single pending entry for one pooled connection without
+    /// iterator or batch-collection overhead.
+    pub(crate) fn register_single_for_connection(
+        &self,
+        connection_index: usize,
+        forwarded_host: &str,
+        stream_metrics: &Arc<BatchStreamMetricLabels>,
+        id: u64,
+        sender: oneshot::Sender<Result<BatchResponsePayload>>,
+        telemetry: Arc<BatchRequestTelemetry>,
+    ) -> bool {
+        assert_ne!(id, 0, "batch request ID zero is reserved");
+        if let Some(shard) = self.shards.get(connection_index) {
+            let mut entries = shard.entries.lock().unwrap();
+            if self.closed.load(Ordering::Acquire) {
+                drop(entries);
+                let error = Error::StringError("batch client closed".to_owned());
+                telemetry.complete(Some(&error));
+                let _ = sender.send(Err(error));
+                return false;
+            }
+            let previous = entries.insert(
+                id,
+                BatchPendingResponse {
+                    forwarded_host: forwarded_host.to_owned(),
+                    sender,
+                    telemetry,
+                    stream_metrics: Some(Arc::clone(stream_metrics)),
+                },
+            );
+            assert!(
+                previous.is_none(),
+                "batch request ID must be unique while pending"
+            );
+            shard.count.store(entries.len(), Ordering::Release);
+            return true;
+        }
+        self.register_batch_for_connection(
+            connection_index,
+            forwarded_host,
+            stream_metrics,
+            std::iter::once((id, sender, telemetry)),
+        )
+    }
+
     /// Marks every group entry sent after the outbound stream accepts its
     /// protobuf envelope.
     pub(crate) fn mark_sent(&self, ids: &[u64], now: crate::util::monotonic::Instant) {

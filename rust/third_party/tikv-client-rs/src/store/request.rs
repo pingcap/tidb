@@ -528,6 +528,27 @@ pub trait Request: Any + Sync + Send + 'static {
         }
     }
 
+    /// Like [`Self::network_request_size_with_patch`], reusing an already-computed
+    /// unpatched `encoded_request_size` to avoid measuring the entire request twice.
+    fn network_request_size_with_patch_and_base(
+        &self,
+        base_encoded_len: Option<u64>,
+        patch: &ResourceControlPatch,
+    ) -> u64 {
+        if !self.counts_network_size() {
+            return 0;
+        }
+        match base_encoded_len {
+            Some(base) => {
+                if let Some(get) = self.as_any().downcast_ref::<kvrpcpb::GetRequest>() {
+                    return patched_get_request_size(base as usize, get, patch);
+                }
+                patched_request_size(base as usize, self.tikv_context(), patch)
+            }
+            None => self.encoded_request_size_with_patch(patch),
+        }
+    }
+
     /// Whether [`Self::network_request_size`] counts this command.
     fn counts_network_size(&self) -> bool {
         matches!(
@@ -1128,6 +1149,65 @@ pub struct ResourceControlPatch {
     pub priority: u64,
 }
 
+#[inline]
+fn is_zero_consumption(c: &crate::proto::resource_manager::Consumption) -> bool {
+    c.r_r_u.to_bits() == 0
+        && c.read_bytes.to_bits() == 0
+        && c.w_r_u.to_bits() == 0
+        && c.write_bytes.to_bits() == 0
+        && c.total_cpu_time_ms.to_bits() == 0
+        && c.sql_layer_cpu_time_ms.to_bits() == 0
+        && c.kv_read_rpc_count.to_bits() == 0
+        && c.kv_write_rpc_count.to_bits() == 0
+        && c.read_cross_az_traffic_bytes == 0
+        && c.write_cross_az_traffic_bytes == 0
+        && c.tikv_r_u_v2.to_bits() == 0
+        && c.tidb_r_u_v2.to_bits() == 0
+        && c.tiflash_r_u_v2.to_bits() == 0
+}
+
+#[inline]
+fn penalty_encoded_field_len(penalty: Option<&crate::proto::resource_manager::Consumption>) -> usize {
+    match penalty {
+        None => 0,
+        // An all-zero `Consumption` encodes as 0 bytes: tag 2 (1 byte) + length varint 0 (1 byte).
+        Some(p) if is_zero_consumption(p) => 2,
+        Some(p) => prost::encoding::message::encoded_len(2, p),
+    }
+}
+
+/// Fast path of [`patched_request_size`] for `GetRequest`, deriving `context_len`
+/// in O(1) from `base_encoded_len - non_context_len` instead of re-measuring
+/// the 30-field `Context` protobuf message.
+fn patched_get_request_size(
+    encoded_len: usize,
+    get: &kvrpcpb::GetRequest,
+    patch: &ResourceControlPatch,
+) -> u64 {
+    let context = get.context.as_ref();
+    let mut non_context_len = 0usize;
+    if !get.key.is_empty() {
+        non_context_len += prost::encoding::bytes::encoded_len(2, &get.key);
+    }
+    if get.version != 0 {
+        non_context_len += prost::encoding::uint64::encoded_len(3, &get.version);
+    }
+    if get.need_commit_ts {
+        non_context_len += prost::encoding::bool::encoded_len(4, &get.need_commit_ts);
+    }
+    let known_context_field = context.and_then(|_| encoded_len.checked_sub(non_context_len));
+    let known_context_len = known_context_field.and_then(|cf| {
+        if (2..=129).contains(&cf) {
+            Some(cf - 2)
+        } else if (131..=16_386).contains(&cf) {
+            Some(cf - 3)
+        } else {
+            None
+        }
+    });
+    patched_request_size_with_context_len(encoded_len, context, known_context_len, patch)
+}
+
 /// The encoded size of a request whose `context` (tag 1) is `context`, after
 /// [`Request::apply_resource_control_patch`]: the context and its
 /// `resource_control_context` (tag 28) re-measured with the patched penalty
@@ -1137,12 +1217,29 @@ fn patched_request_size(
     context: Option<&kvrpcpb::Context>,
     patch: &ResourceControlPatch,
 ) -> u64 {
+    patched_request_size_with_context_len(encoded_len, context, None, patch)
+}
+
+fn patched_request_size_with_context_len(
+    encoded_len: usize,
+    context: Option<&kvrpcpb::Context>,
+    known_context_len: Option<usize>,
+    patch: &ResourceControlPatch,
+) -> u64 {
     use prost::encoding::{encoded_len_varint, key_len};
     use prost::Message;
-    let field = |tag: u32, len: usize| key_len(tag) + encoded_len_varint(len as u64) + len;
-    let context_len = context.map_or(0, Message::encoded_len);
-    let context_field = context.map_or(0, |_| field(1, context_len));
     let control = context.and_then(|context| context.resource_control_context.as_ref());
+    let priority = match control {
+        Some(control) if control.override_priority != 0 => control.override_priority,
+        _ => patch.priority,
+    };
+    let penalty_len = penalty_encoded_field_len(patch.penalty.as_ref());
+    let old_penalty_len = penalty_encoded_field_len(control.and_then(|c| c.penalty.as_deref()));
+    let old_priority = control.map_or(0, |c| c.override_priority);
+    if control.is_some() && penalty_len == old_penalty_len && priority == old_priority {
+        return encoded_len as u64;
+    }
+    let field = |tag: u32, len: usize| key_len(tag) + encoded_len_varint(len as u64) + len;
     let control_field = control.map_or(0, |control| field(28, control.encoded_len()));
     let name_len = control.map_or(0, |control| {
         if control.resource_group_name.is_empty() {
@@ -1151,16 +1248,24 @@ fn patched_request_size(
             prost::encoding::string::encoded_len(1, &control.resource_group_name)
         }
     });
-    let priority = match control {
-        Some(control) if control.override_priority != 0 => control.override_priority,
-        _ => patch.priority,
-    };
     let priority_len = if priority == 0 { 0 } else { prost::encoding::uint64::encoded_len(3, &priority) };
-    let penalty_len = patch
-        .penalty
-        .as_ref()
-        .map_or(0, |penalty| prost::encoding::message::encoded_len(2, penalty));
-    let patched_context_len = context_len - control_field + field(28, name_len + penalty_len + priority_len);
+    let new_control_field = field(28, name_len + penalty_len + priority_len);
+    let delta = new_control_field as isize - control_field as isize;
+    if context.is_some() && known_context_len.is_none() && encoded_len < 128 {
+        let patched_total = encoded_len as isize + delta;
+        if (0..128).contains(&patched_total) {
+            // Both `context_len` (< encoded_len < 128) and `patched_context_len`
+            // (< patched_total < 128) have 1-byte varints, so tag-1 length prefix
+            // width is unchanged and we avoid re-measuring `Context`.
+            return patched_total as u64;
+        }
+    }
+    let context_len = match context {
+        None => 0,
+        Some(context) => known_context_len.unwrap_or_else(|| context.encoded_len()),
+    };
+    let context_field = context.map_or(0, |_| field(1, context_len));
+    let patched_context_len = (context_len as isize + delta) as usize;
     (encoded_len - context_field + field(1, patched_context_len)) as u64
 }
 
