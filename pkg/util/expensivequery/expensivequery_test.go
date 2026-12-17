@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/testkit/testsetup"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 )
 
@@ -31,4 +32,18 @@ func TestMain(m *testing.M) {
 		goleak.IgnoreTopFunction("go.opencensus.io/stats/view.(*worker).start"),
 	}
 	goleak.VerifyTestMain(m, opts...)
+}
+
+func TestLogOnQueryExceedMemQuotaFn(t *testing.T) {
+	var nilHandle *Handle
+	require.Nil(t, nilHandle.LogOnQueryExceedMemQuotaFn())
+
+	exitCh := make(chan struct{})
+	h := NewExpensiveQueryHandle(exitCh)
+	fn1 := h.LogOnQueryExceedMemQuotaFn()
+	fn2 := h.LogOnQueryExceedMemQuotaFn()
+	require.NotNil(t, fn1)
+	require.NotNil(t, fn2)
+	// Invoking without session manager safely logs bootstrap fallback without panic.
+	fn1(123)
 }
