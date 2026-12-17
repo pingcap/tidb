@@ -415,7 +415,7 @@ members = [
 # declares its own `[workspace]` (its `proto-build`/`unistore` helper crates),
 # so it cannot also be a member of this workspace. It is consumed as an
 # ordinary path dependency (`tikv-client` below) instead.
-exclude = ["third_party/tikv-client-rs"]
+exclude = ["third_party/tikv-client-rs", "third_party/patched"]
 
 [workspace.package]
 version = "0.0.0"
@@ -621,3 +621,17 @@ lto = "thin"
 inherits = "release"
 lto = false
 codegen-units = 16
+
+# crates.io releases patched to depend on the versions the rest of the tree
+# uses, so one version of each crate is linked; see third_party/patched.
+[patch.crates-io]
+aws-config = { path = "third_party/patched/aws-config" }
+crc-fast = { path = "third_party/patched/crc-fast" }
+dlv-list = { path = "third_party/patched/dlv-list" }
+fail = { path = "third_party/patched/fail" }
+ordered-multimap = { path = "third_party/patched/ordered-multimap" }
+pprof = { path = "third_party/patched/pprof" }
+ring = { path = "third_party/patched/ring" }
+tonic = { path = "third_party/patched/tonic" }
+typespec = { path = "third_party/patched/typespec" }
+typespec_client_core = { path = "third_party/patched/typespec_client_core" }

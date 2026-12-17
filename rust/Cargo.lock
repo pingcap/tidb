@@ -23,7 +23,7 @@ version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1973cfbc1a2daf9cf550e74e1f088c28e7f7d8c1e1418fb6c9dc5184b7e84c99"
 dependencies = [
- "crypto-common 0.2.2",
+ "crypto-common",
  "inout",
 ]
 
@@ -35,7 +35,7 @@ checksum = "f1fc76eaeac4c9164506c466d4ffdd8ec9d0c5bf57ee97177c4d8eceb3a0e138"
 dependencies = [
  "cipher",
  "cpubits",
- "cpufeatures 0.3.0",
+ "cpufeatures",
 ]
 
 [[package]]
@@ -235,6 +235,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "async-task"
+version = "4.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ba73fde82d895a41b0f864a3657264424d9804474e343edc5ca2a4a804218736"
+
+[[package]]
 name = "async-trait"
 version = "0.1.89"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -269,8 +275,6 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 [[package]]
 name = "aws-config"
 version = "1.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "939e256cfe0ed68e96d32f194339d88210d5c10685cff0787400158f852c6819"
 dependencies = [
  "aws-credential-types",
  "aws-runtime",
@@ -289,7 +293,7 @@ dependencies = [
  "fastrand",
  "hex",
  "http",
- "sha1 0.10.7",
+ "sha1",
  "time",
  "tokio",
  "tracing",
@@ -778,12 +782,6 @@ checksum = "fd307490d624467aa6f74b0eabb77633d1f758a7b25f12bceb0b22e08d9726f6"
 
 [[package]]
 name = "base64"
-version = "0.22.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
-
-[[package]]
-name = "base64"
 version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
@@ -810,7 +808,7 @@ version = "0.72.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "993776b509cfb49c750f11b8f07a46fa23e0a1386ffc01fb1e7d343efc387895"
 dependencies = [
- "bitflags 2.13.0",
+ "bitflags",
  "cexpr",
  "clang-sys",
  "itertools 0.13.0",
@@ -848,24 +846,9 @@ dependencies = [
 
 [[package]]
 name = "bitflags"
-version = "1.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bef38d45163c2f1dde094a7dfd33ccf595c92905c8f8f4fdc18d06fb1037718a"
-
-[[package]]
-name = "bitflags"
 version = "2.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4388bee8683e3d04af747c73422af53102d2bd24d9eadb6cbc100baef4b43f8"
-
-[[package]]
-name = "block-buffer"
-version = "0.10.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
-dependencies = [
- "generic-array",
-]
 
 [[package]]
 name = "block-buffer"
@@ -993,8 +976,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d524456ba66e72eb8b115ff89e01e497f8e6d11d78b70b1aa13c0fbd97540a81"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.3.0",
- "rand_core 0.10.1",
+ "cpufeatures",
+ "rand_core",
 ]
 
 [[package]]
@@ -1026,8 +1009,8 @@ version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8cf2a2c93cd704877c0858356ed03480ff301ee950b43f1cbe4573b088bfa6c"
 dependencies = [
- "block-buffer 0.12.1",
- "crypto-common 0.2.2",
+ "block-buffer",
+ "crypto-common",
  "inout",
 ]
 
@@ -1156,15 +1139,6 @@ checksum = "15b85f9c39137c3a891689859392b1bd49812121d0d61c9caf00d46ed5ce06ae"
 
 [[package]]
 name = "cpufeatures"
-version = "0.2.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
-dependencies = [
- "libc",
-]
-
-[[package]]
-name = "cpufeatures"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8b2a41393f66f16b0823bb79094d54ac5fbd34ab292ddafb9a0456ac9f87d201"
@@ -1175,10 +1149,8 @@ dependencies = [
 [[package]]
 name = "crc-fast"
 version = "1.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e75b2483e97a5a7da73ac68a05b629f9c53cff58d8ed1c77866079e18b00dba5"
 dependencies = [
- "digest 0.10.7",
+ "digest",
  "spin",
 ]
 
@@ -1223,20 +1195,10 @@ dependencies = [
  "getrandom 0.4.3",
  "hybrid-array",
  "num-traits",
- "rand_core 0.10.1",
+ "rand_core",
  "serdect",
  "subtle",
  "zeroize",
-]
-
-[[package]]
-name = "crypto-common"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
-dependencies = [
- "generic-array",
- "typenum",
 ]
 
 [[package]]
@@ -1247,7 +1209,7 @@ checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
  "getrandom 0.4.3",
  "hybrid-array",
- "rand_core 0.10.1",
+ "rand_core",
 ]
 
 [[package]]
@@ -1257,7 +1219,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3633a51a39c69ebbaa4feaa694bd83d241e4093901c84a0963b19d9bb3f0cf8f"
 dependencies = [
  "crypto-bigint",
- "rand_core 0.10.1",
+ "rand_core",
 ]
 
 [[package]]
@@ -1286,7 +1248,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0b1fab2ae45819af2d0731d60f2afe17227ebb1a1538a236da84c93e9a60162"
 dependencies = [
  "dispatch2",
- "nix 0.31.3",
+ "nix",
  "windows-sys 0.61.2",
 ]
 
@@ -1449,23 +1411,13 @@ dependencies = [
 
 [[package]]
 name = "digest"
-version = "0.10.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
-dependencies = [
- "block-buffer 0.10.4",
- "crypto-common 0.1.7",
-]
-
-[[package]]
-name = "digest"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
- "block-buffer 0.12.1",
+ "block-buffer",
  "const-oid",
- "crypto-common 0.2.2",
+ "crypto-common",
  "ctutils",
  "zeroize",
 ]
@@ -1476,7 +1428,7 @@ version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38"
 dependencies = [
- "bitflags 2.13.0",
+ "bitflags",
  "block2",
  "libc",
  "objc2",
@@ -1496,11 +1448,6 @@ dependencies = [
 [[package]]
 name = "dlv-list"
 version = "0.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "442039f5147480ba31067cb00ada1adae6892028e40e45fc5de7b7df6dcc1b5f"
-dependencies = [
- "const-random",
-]
 
 [[package]]
 name = "dunce"
@@ -1521,7 +1468,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der",
- "digest 0.11.3",
+ "digest",
  "elliptic-curve",
  "rfc6979",
  "signature",
@@ -1542,12 +1489,12 @@ checksum = "900f37e7e18d74a2347389af6cd69e3a30d5cc9e697f40004865679aa75e9c7c"
 dependencies = [
  "base16ct",
  "crypto-bigint",
- "crypto-common 0.2.2",
- "digest 0.11.3",
+ "crypto-common",
+ "digest",
  "ff",
  "group",
  "hybrid-array",
- "rand_core 0.10.1",
+ "rand_core",
  "sec1",
  "subtle",
  "zeroize",
@@ -1659,12 +1606,10 @@ dependencies = [
 [[package]]
 name = "fail"
 version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5e43d0f78a42ad591453aedb1d7ae631ce7ee445c7643691055a9ed8d3b01c"
 dependencies = [
  "log",
  "once_cell",
- "rand 0.8.7",
+ "rand",
 ]
 
 [[package]]
@@ -1696,7 +1641,7 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a1f686ab92a9fb0eaf188f6c6c87b89490baa6fdb0db4544ba4dc47f7942489f"
 dependencies = [
- "rand_core 0.10.1",
+ "rand_core",
  "subtle",
 ]
 
@@ -1903,26 +1848,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "generic-array"
-version = "0.14.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
-dependencies = [
- "typenum",
- "version_check",
-]
-
-[[package]]
 name = "getrandom"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ff2abc00be7fca6ebc474524697ae276ad847ad0a6b3faa4bcb027e9a4614ad0"
 dependencies = [
  "cfg-if",
- "js-sys",
  "libc",
  "wasi",
- "wasm-bindgen",
 ]
 
 [[package]]
@@ -1947,7 +1880,7 @@ dependencies = [
  "js-sys",
  "libc",
  "r-efi 6.0.0",
- "rand_core 0.10.1",
+ "rand_core",
  "wasm-bindgen",
 ]
 
@@ -1991,7 +1924,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7fd1a1c7a5206c5b7a3f5a0d7ccd3ff85d0c8f5133d62a02680255b0004af5f4"
 dependencies = [
  "ff",
- "rand_core 0.10.1",
+ "rand_core",
  "subtle",
 ]
 
@@ -2025,12 +1958,6 @@ dependencies = [
  "num-traits",
  "zerocopy",
 ]
-
-[[package]]
-name = "hashbrown"
-version = "0.14.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5274423e17b7c9fc20b6e7e208532f9b19825d82dfd615708b70edd83df41f1"
 
 [[package]]
 name = "hashbrown"
@@ -2070,7 +1997,7 @@ version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
 dependencies = [
- "digest 0.11.3",
+ "digest",
 ]
 
 [[package]]
@@ -2186,7 +2113,7 @@ version = "0.1.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94af64f0498600fb68aac31ebe9a148489f3f12b989fc22072be2b82368e268a"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "bytes",
  "futures-channel",
  "futures-util",
@@ -2661,7 +2588,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
 dependencies = [
  "cfg-if",
- "digest 0.11.3",
+ "digest",
 ]
 
 [[package]]
@@ -2735,22 +2662,11 @@ checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 
 [[package]]
 name = "nix"
-version = "0.26.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "598beaf3cc6fdd9a5dfb1630c2800c7acd31df7aaf0f565796fba2b53ca1af1b"
-dependencies = [
- "bitflags 1.3.2",
- "cfg-if",
- "libc",
-]
-
-[[package]]
-name = "nix"
 version = "0.31.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf20d2fde8ff38632c426f1165ed7436270b44f199fc55284c38276f9db47c3d"
 dependencies = [
- "bitflags 2.13.0",
+ "bitflags",
  "cfg-if",
  "cfg_aliases",
  "libc",
@@ -2878,7 +2794,7 @@ checksum = "34aa77e03b5e3a4cfdf822f4faec0b64cc52ec4e1c8d3cac578509e79417a0ef"
 dependencies = [
  "anyhow",
  "asyncband",
- "base64 0.23.1",
+ "base64",
  "bytes",
  "futures",
  "http",
@@ -2972,7 +2888,7 @@ version = "0.60.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "50fd15099ca41a64aec9e147292b9c1ebc558c1fcd42fb93ebe2df88957a3976"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "bytes",
  "crc-fast",
  "http",
@@ -3006,7 +2922,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47b854b51ffbec59a5185aa45d267bce4a591309fd051928de31f58f842ab9e1"
 dependencies = [
  "async-trait",
- "base64 0.23.1",
+ "base64",
  "bytes",
  "crc-fast",
  "http",
@@ -3049,7 +2965,7 @@ version = "0.60.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d9983dcd4ab76749f22933137b903efc11f1e12c7f1bf1326e8143e7cc1ddcdb"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "bytes",
  "crc-fast",
  "http",
@@ -3071,7 +2987,7 @@ version = "0.10.81"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77823a27f0babb03091cb9ed9ef80af3b39dbc82f97e8fa530374b7dafd87a45"
 dependencies = [
- "bitflags 2.13.0",
+ "bitflags",
  "cfg-if",
  "foreign-types",
  "libc",
@@ -3120,11 +3036,9 @@ dependencies = [
 [[package]]
 name = "ordered-multimap"
 version = "0.7.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49203cdcae0030493bad186b28da2fa25645fa276a51b6fec8010d281e02ef79"
 dependencies = [
  "dlv-list",
- "hashbrown 0.14.5",
+ "hashbrown 0.17.1",
 ]
 
 [[package]]
@@ -3212,7 +3126,7 @@ version = "4.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2562f7914a879222f3cd7641f89ed8f7f0d9784cd17252fb6ca092e7eab03560"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "serde_core",
 ]
 
@@ -3319,7 +3233,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0fa31d631f2b2cb2a544d0aa321ce847a94764d701ca2becc411138b93d49cd"
 dependencies = [
  "cpubits",
- "cpufeatures 0.3.0",
+ "cpufeatures",
  "universal-hash",
 ]
 
@@ -3356,8 +3270,6 @@ checksum = "439ee305def115ba05938db6eb1644ff94165c5ab5e9420d1c1bcedbba909391"
 [[package]]
 name = "pprof"
 version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38a01da47675efa7673b032bf8efd8214f1917d89685e07e395ab125ea42b187"
 dependencies = [
  "aligned-vec",
  "backtrace",
@@ -3365,22 +3277,13 @@ dependencies = [
  "findshlibs",
  "libc",
  "log",
- "nix 0.26.4",
+ "nix",
  "once_cell",
  "smallvec",
  "spin",
  "symbolic-demangle",
  "tempfile",
  "thiserror 2.0.19",
-]
-
-[[package]]
-name = "ppv-lite86"
-version = "0.2.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85eae3c4ed2f50dcfe72643da4befc30deadb458a9b590d720cde2f2b1e97da9"
-dependencies = [
- "zerocopy",
 ]
 
 [[package]]
@@ -3400,9 +3303,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c555a6e4eb7d4e158fcb028c835c3b8642206ddc279b5c6b202ef9a8bdb592f4"
 dependencies = [
  "crypto-bigint",
- "crypto-common 0.2.2",
+ "crypto-common",
  "ff",
- "rand_core 0.10.1",
+ "rand_core",
  "subtle",
  "zeroize",
 ]
@@ -3520,7 +3423,7 @@ version = "0.13.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e9f068eba8e7071c5f9511831b44f32c740d5adf574e990f946ddb53db2f314e"
 dependencies = [
- "bitflags 2.13.0",
+ "bitflags",
  "memchr",
  "unicase",
 ]
@@ -3574,7 +3477,7 @@ dependencies = [
  "bytes",
  "getrandom 0.4.3",
  "lru-slab",
- "rand 0.10.2",
+ "rand",
  "rand_pcg",
  "ring",
  "rustc-hash",
@@ -3624,43 +3527,13 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "rand"
-version = "0.8.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22f6172bdec972074665ed81ed53b71da00bfc44b65a753cfde883ec4c702a1a"
-dependencies = [
- "libc",
- "rand_chacha",
- "rand_core 0.6.4",
-]
-
-[[package]]
-name = "rand"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c7f5fa3a058cd35567ef9bfa5e75732bee0f9e4c55fa90477bef2dfcdbc4be80"
 dependencies = [
  "chacha20",
  "getrandom 0.4.3",
- "rand_core 0.10.1",
-]
-
-[[package]]
-name = "rand_chacha"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6c10a63a0fa32252be49d21e7709d4d4baf8d231c2dbce1eaa8141b9b127d88"
-dependencies = [
- "ppv-lite86",
- "rand_core 0.6.4",
-]
-
-[[package]]
-name = "rand_core"
-version = "0.6.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
-dependencies = [
- "getrandom 0.2.17",
+ "rand_core",
 ]
 
 [[package]]
@@ -3675,7 +3548,7 @@ version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "caa0f4137e1c0a72f4c651489402276c8e8e1cf081f3b0ba156d2cbeef09e86a"
 dependencies = [
- "rand_core 0.10.1",
+ "rand_core",
 ]
 
 [[package]]
@@ -3698,7 +3571,7 @@ version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
 dependencies = [
- "bitflags 2.13.0",
+ "bitflags",
 ]
 
 [[package]]
@@ -3846,7 +3719,7 @@ checksum = "517ebd7e7b1b2ecaa7fc082e8c6154aa61baafd1b1648964011a3c2557c7aa1a"
 dependencies = [
  "anyhow",
  "asyncband",
- "base64 0.23.1",
+ "base64",
  "bytes",
  "form_urlencoded",
  "http",
@@ -3876,7 +3749,7 @@ checksum = "1d935aaf17bab409aed00d26fc22db7cd6cd9573dc3beb4929a0aaf068176d4d"
 dependencies = [
  "anyhow",
  "asyncband",
- "base64 0.23.1",
+ "base64",
  "bytes",
  "hex",
  "http",
@@ -3899,7 +3772,7 @@ dependencies = [
  "p256",
  "reqsign-core",
  "rsa",
- "sha1 0.11.0",
+ "sha1",
  "sha2",
 ]
 
@@ -3921,7 +3794,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "770d3f8627dfb8a5dc4f46711d48c3fb73fe099e0f48e8652cf450af0e7bf4e0"
 dependencies = [
  "asyncband",
- "base64 0.23.1",
+ "base64",
  "bytes",
  "form_urlencoded",
  "hex",
@@ -3957,7 +3830,7 @@ version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "bytes",
  "futures-channel",
  "futures-core",
@@ -4007,12 +3880,10 @@ dependencies = [
 [[package]]
 name = "ring"
 version = "0.17.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4689e6c2294d81e88dc6261c768b63bc4fcdb852be6d1352498b114f61383b7"
 dependencies = [
  "cc",
  "cfg-if",
- "getrandom 0.2.17",
+ "getrandom 0.4.3",
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
@@ -4032,13 +3903,13 @@ checksum = "23e77fd77e0dea28b3011fd62d15445b7de7959333b0276d930e03be0f755699"
 dependencies = [
  "const-oid",
  "crypto-bigint",
- "crypto-common 0.2.2",
+ "crypto-common",
  "crypto-primes",
- "digest 0.11.3",
+ "digest",
  "hmac",
  "pkcs1",
  "pkcs8",
- "rand_core 0.10.1",
+ "rand_core",
  "sha2",
  "signature",
  "spki",
@@ -4091,7 +3962,7 @@ version = "1.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6fe4565b9518b83ef4f91bb47ce29620ca828bd32cb7e408f0062e9930ba190"
 dependencies = [
- "bitflags 2.13.0",
+ "bitflags",
  "errno",
  "libc",
  "linux-raw-sys",
@@ -4240,7 +4111,7 @@ version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b7f4bc775c73d9a02cde8bf7b2ec4c9d12743edf609006c7facc23998404cd1d"
 dependencies = [
- "bitflags 2.13.0",
+ "bitflags",
  "core-foundation",
  "core-foundation-sys",
  "libc",
@@ -4383,24 +4254,13 @@ dependencies = [
 
 [[package]]
 name = "sha1"
-version = "0.10.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "digest 0.10.7",
-]
-
-[[package]]
-name = "sha1"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.3.0",
- "digest 0.11.3",
+ "cpufeatures",
+ "digest",
 ]
 
 [[package]]
@@ -4416,8 +4276,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d7069beb7d6ac7b9acd1039986e73443f24234f41074da099d6f994ac9ad19"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.3.0",
- "digest 0.11.3",
+ "cpufeatures",
+ "digest",
 ]
 
 [[package]]
@@ -4458,8 +4318,8 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5"
 dependencies = [
- "digest 0.11.3",
- "rand_core 0.10.1",
+ "digest",
+ "rand_core",
 ]
 
 [[package]]
@@ -4965,7 +4825,7 @@ dependencies = [
  "async-trait",
  "azure_core",
  "azure_identity",
- "base64 0.23.1",
+ "base64",
  "chrono",
  "http",
  "opendal",
@@ -5000,7 +4860,7 @@ version = "0.0.0"
 dependencies = [
  "chrono",
  "prometheus",
- "rand 0.10.2",
+ "rand",
  "tidb-allocator-stats",
  "tidb-ast",
  "tidb-breakpoint",
@@ -5091,7 +4951,7 @@ name = "tidb-br"
 version = "0.0.0"
 dependencies = [
  "async-trait",
- "base64 0.23.1",
+ "base64",
  "chrono",
  "getrandom 0.4.3",
  "hex",
@@ -5426,7 +5286,7 @@ dependencies = [
 name = "tidb-config"
 version = "0.0.0"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "regex",
  "rustix",
  "serde",
@@ -5601,7 +5461,7 @@ name = "tidb-cpu"
 version = "0.0.0"
 dependencies = [
  "fs4",
- "nix 0.31.3",
+ "nix",
  "prometheus",
  "tidb-cgroup",
  "tidb-cpu",
@@ -5620,7 +5480,7 @@ name = "tidb-cpuprofile"
 version = "0.0.0"
 dependencies = [
  "flate2",
- "nix 0.31.3",
+ "nix",
  "pprof",
  "prost",
  "tidb-dev-unify",
@@ -5727,7 +5587,7 @@ dependencies = [
 name = "tidb-ddl"
 version = "0.0.0"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "chrono",
  "chrono-tz",
  "hex",
@@ -6046,9 +5906,9 @@ dependencies = [
 name = "tidb-ddl-ingest"
 version = "0.0.0"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "hex",
- "nix 0.31.3",
+ "nix",
  "serde",
  "serde_json",
  "tempfile",
@@ -6468,6 +6328,7 @@ dependencies = [
  "async-recursion",
  "async-stream",
  "async-stream-impl",
+ "async-task",
  "async-trait",
  "asyncband",
  "atomic-waker",
@@ -6502,16 +6363,14 @@ dependencies = [
  "backon",
  "backtrace",
  "base16ct",
- "base64 0.23.1",
+ "base64",
  "base64-simd",
  "base64ct",
  "bindgen",
  "bit-set",
  "bit-vec 0.8.0",
- "bitflags 1.3.2",
- "bitflags 2.13.0",
- "block-buffer 0.10.4",
- "block-buffer 0.12.1",
+ "bitflags",
+ "block-buffer",
  "block2",
  "borrow-or-share",
  "brotli",
@@ -6534,23 +6393,18 @@ dependencies = [
  "compression-codecs",
  "compression-core",
  "const-oid",
- "const-random",
- "const-random-macro",
  "core-foundation",
  "core-foundation-sys",
  "corosensei",
  "cpp_demangle",
  "cpubits",
- "cpufeatures 0.2.17",
- "cpufeatures 0.3.0",
+ "cpufeatures",
  "crc-fast",
  "crc32fast",
  "crossbeam-channel",
  "crossbeam-utils",
- "crunchy",
  "crypto-bigint",
- "crypto-common 0.1.7",
- "crypto-common 0.2.2",
+ "crypto-common",
  "crypto-primes",
  "ctor",
  "ctr",
@@ -6563,8 +6417,7 @@ dependencies = [
  "deranged",
  "derive-new",
  "des",
- "digest 0.10.7",
- "digest 0.11.3",
+ "digest",
  "dispatch2",
  "displaydoc",
  "dlv-list",
@@ -6610,8 +6463,6 @@ dependencies = [
  "futures-task",
  "futures-timer",
  "futures-util",
- "generic-array",
- "getrandom 0.2.17",
  "getrandom 0.4.3",
  "ghash",
  "gimli",
@@ -6619,7 +6470,6 @@ dependencies = [
  "group",
  "h2",
  "half",
- "hashbrown 0.14.5",
  "hashbrown 0.15.5",
  "hashbrown 0.17.1",
  "heck",
@@ -6682,8 +6532,7 @@ dependencies = [
  "miniz_oxide",
  "mio",
  "multimap",
- "nix 0.26.4",
- "nix 0.31.3",
+ "nix",
  "nom",
  "num-bigint",
  "num-conv",
@@ -6736,7 +6585,6 @@ dependencies = [
  "potential_utf",
  "powerfmt",
  "pprof",
- "ppv-lite86",
  "prettyplease",
  "primefield",
  "primeorder",
@@ -6752,11 +6600,8 @@ dependencies = [
  "pulldown-cmark-to-cmark",
  "quick-xml",
  "quote",
- "rand 0.10.2",
- "rand 0.8.7",
- "rand_chacha",
- "rand_core 0.10.1",
- "rand_core 0.6.4",
+ "rand",
+ "rand_core",
  "rcgen",
  "ref-cast",
  "ref-cast-impl",
@@ -6810,8 +6655,7 @@ dependencies = [
  "serde_spanned",
  "serde_urlencoded",
  "serde_yaml",
- "sha1 0.10.7",
- "sha1 0.11.0",
+ "sha1",
  "sha1_smol",
  "sha2",
  "shlex 1.3.0",
@@ -6853,7 +6697,6 @@ dependencies = [
  "time",
  "time-core",
  "time-macros",
- "tiny-keccak",
  "tinystr",
  "tokio",
  "tokio-macros",
@@ -7016,7 +6859,7 @@ dependencies = [
 name = "tidb-domain"
 version = "0.0.0"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "chrono",
  "chrono-tz",
  "getrandom 0.4.3",
@@ -7091,7 +6934,7 @@ dependencies = [
 name = "tidb-domain-affinity"
 version = "0.0.0"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "serde",
  "tidb-dev-unify",
  "tidb-errno",
@@ -7352,7 +7195,7 @@ dependencies = [
 name = "tidb-domain-serverinfo"
 version = "0.0.0"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "getrandom 0.4.3",
  "security-framework",
  "serde",
@@ -7485,7 +7328,7 @@ dependencies = [
 name = "tidb-dumpformat-parquetfile"
 version = "0.0.0"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "bytes",
  "chrono",
  "parquet",
@@ -7512,7 +7355,7 @@ name = "tidb-dxf"
 version = "0.0.0"
 dependencies = [
  "chrono",
- "rand 0.10.2",
+ "rand",
  "serde",
  "serde_json",
  "tidb-dev-unify",
@@ -7690,7 +7533,7 @@ dependencies = [
 name = "tidb-dxf-importinto"
 version = "0.0.0"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "chrono",
  "crc32fast",
  "hex",
@@ -7947,7 +7790,7 @@ dependencies = [
 name = "tidb-dxf-importinto-jobhistory"
 version = "0.0.0"
 dependencies = [
- "rand 0.10.2",
+ "rand",
  "serde",
  "tidb-allocator-stats",
  "tidb-cgroup",
@@ -8318,7 +8161,7 @@ name = "tidb-dxf-testutil"
 version = "0.0.0"
 dependencies = [
  "chrono",
- "rand 0.10.2",
+ "rand",
  "tidb-allocator-stats",
  "tidb-cgroup",
  "tidb-config-kerneltype",
@@ -8441,7 +8284,7 @@ dependencies = [
 name = "tidb-executor"
 version = "0.0.0"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "chrono",
  "chrono-tz",
  "flate2",
@@ -8551,6 +8394,7 @@ dependencies = [
  "tidb-memory",
  "tidb-memoryusagealarm",
  "tidb-meta",
+ "tidb-meta-masking",
  "tidb-metabuild",
  "tidb-metadef",
  "tidb-metrics",
@@ -8769,7 +8613,7 @@ dependencies = [
 name = "tidb-executor-importer"
 version = "0.0.0"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "chrono",
  "hex",
  "prost",
@@ -9405,7 +9249,7 @@ dependencies = [
  "regex",
  "reqwest",
  "serde_json",
- "sha1 0.11.0",
+ "sha1",
  "sha2",
  "simdutf8",
  "smallvec",
@@ -10053,6 +9897,7 @@ dependencies = [
 name = "tidb-goruntime"
 version = "0.0.0"
 dependencies = [
+ "async-task",
  "bytes",
  "corosensei",
  "crossbeam-channel",
@@ -10060,7 +9905,9 @@ dependencies = [
  "itoa",
  "libc",
  "lock_api",
+ "mio",
  "parking_lot",
+ "rustix",
  "serde",
  "serde_json",
  "simdutf8",
@@ -10534,7 +10381,7 @@ dependencies = [
 name = "tidb-ingestor-simplesst"
 version = "0.0.0"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "hex",
  "serde",
  "serde_json",
@@ -10685,13 +10532,17 @@ name = "tidb-kv"
 version = "0.0.0"
 dependencies = [
  "async-trait",
- "base64 0.23.1",
+ "base64",
  "bytes",
  "chrono",
  "futures",
  "hashbrown 0.17.1",
+ "hyper",
+ "hyper-util",
  "prost",
  "reqwest",
+ "rustls",
+ "rustls-pemfile",
  "serde",
  "serde_json",
  "smallvec",
@@ -10735,7 +10586,9 @@ dependencies = [
  "tidb-vardef",
  "tikv-client",
  "tokio",
+ "tokio-rustls",
  "tonic",
+ "tonic-prost",
 ]
 
 [[package]]
@@ -11013,7 +10866,7 @@ dependencies = [
 name = "tidb-lightning-mydump"
 version = "0.0.0"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "bytes",
  "encoding_rs",
  "flate2",
@@ -11626,7 +11479,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "base64 0.23.1",
+ "base64",
  "chrono",
  "flate2",
  "hex",
@@ -11645,7 +11498,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
- "sha1 0.11.0",
+ "sha1",
  "sha2",
  "snap",
  "tempfile",
@@ -11680,7 +11533,7 @@ dependencies = [
 name = "tidb-objstore-s3like"
 version = "0.0.0"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "serde_json",
  "tidb-dev-unify",
  "tidb-go-url",
@@ -11692,7 +11545,7 @@ dependencies = [
 name = "tidb-oss-sdk"
 version = "0.0.0"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "chrono",
  "hex",
  "hmac",
@@ -11706,7 +11559,7 @@ dependencies = [
  "reqsign-http-send-reqwest",
  "reqwest",
  "serde_json",
- "sha1 0.11.0",
+ "sha1",
  "sha2",
  "tidb-dev-unify",
  "tidb-goruntime",
@@ -11762,7 +11615,7 @@ version = "0.0.0"
 dependencies = [
  "encoding_rs",
  "getrandom 0.4.3",
- "sha1 0.11.0",
+ "sha1",
  "sha2",
  "subtle",
  "tidb-ast",
@@ -11911,7 +11764,7 @@ dependencies = [
 name = "tidb-placement"
 version = "0.0.0"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "regex",
  "serde",
  "serde_json",
@@ -11941,7 +11794,7 @@ dependencies = [
 name = "tidb-plancodec"
 version = "0.0.0"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "base64-simd",
  "itoa",
  "memchr",
@@ -13019,7 +12872,7 @@ dependencies = [
 name = "tidb-privilege"
 version = "0.0.0"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "chrono",
  "openssl",
  "serde",
@@ -13316,7 +13169,7 @@ dependencies = [
 name = "tidb-replayer"
 version = "0.0.0"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "crc32fast",
  "flate2",
  "getrandom 0.4.3",
@@ -13495,7 +13348,7 @@ dependencies = [
 name = "tidb-resourcemanager-pool-workerpool"
 version = "0.0.0"
 dependencies = [
- "rand 0.10.2",
+ "rand",
  "tidb-allocator-stats",
  "tidb-breakpoint",
  "tidb-build-tags",
@@ -13575,7 +13428,7 @@ dependencies = [
  "arc-swap",
  "foldhash 0.2.0",
  "parking_lot",
- "rand 0.10.2",
+ "rand",
  "tidb-dev-unify",
  "tidb-goruntime",
  "tidb-jemalloc",
@@ -13833,19 +13686,19 @@ dependencies = [
  "async-trait",
  "axum",
  "backtrace",
- "base64 0.23.1",
+ "base64",
  "chrono",
  "ctrlc",
  "difftest-result-tests",
  "flate2",
  "futures",
  "hyper-util",
- "nix 0.31.3",
+ "nix",
  "openssl",
  "percent-encoding",
  "prometheus",
  "prost",
- "rand 0.10.2",
+ "rand",
  "rcgen",
  "reqwest",
  "rustix",
@@ -13853,7 +13706,7 @@ dependencies = [
  "rustls-pemfile",
  "serde",
  "serde_json",
- "sha1 0.11.0",
+ "sha1",
  "sha2",
  "signal-hook",
  "tempfile",
@@ -14125,20 +13978,20 @@ name = "tidb-session"
 version = "0.0.0"
 dependencies = [
  "async-trait",
- "base64 0.23.1",
+ "base64",
  "chrono",
  "chrono-tz",
  "ctrlc",
  "futures",
- "nix 0.31.3",
+ "nix",
  "openssl",
  "prometheus",
  "prost",
- "rand 0.10.2",
+ "rand",
  "rustix",
  "serde",
  "serde_json",
- "sha1 0.11.0",
+ "sha1",
  "sha2",
  "subtle",
  "tempfile",
@@ -14518,7 +14371,7 @@ dependencies = [
 name = "tidb-sessionstates"
 version = "0.0.0"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "chrono",
  "openssl",
  "serde",
@@ -15229,7 +15082,7 @@ name = "tidb-stats-handle-cache-internal-lfu"
 version = "0.0.0"
 dependencies = [
  "foldhash 0.2.0",
- "rand 0.10.2",
+ "rand",
  "tidb-allocator-stats",
  "tidb-cgroup",
  "tidb-dev-unify",
@@ -15555,7 +15408,7 @@ dependencies = [
 name = "tidb-stats-handle-storage"
 version = "0.0.0"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "base64-simd",
  "chrono",
  "serde_json",
@@ -15949,6 +15802,7 @@ dependencies = [
  "chrono",
  "tidb-ast",
  "tidb-dev-unify",
+ "tidb-errno",
  "tidb-failpoint",
  "tidb-goruntime",
  "tidb-jemalloc",
@@ -16207,7 +16061,7 @@ dependencies = [
 name = "tidb-sys-linux"
 version = "0.0.0"
 dependencies = [
- "nix 0.31.3",
+ "nix",
  "rustix",
  "tidb-dev-unify",
  "tidb-jemalloc",
@@ -16312,7 +16166,7 @@ dependencies = [
  "flate2",
  "futures",
  "libc",
- "nix 0.31.3",
+ "nix",
  "regex",
  "tempfile",
  "tidb-dev-unify",
@@ -17011,7 +16865,7 @@ dependencies = [
 name = "tidb-traceevent"
 version = "0.0.0"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "serde",
  "serde_json",
  "tidb-config-kerneltype",
@@ -17473,7 +17327,7 @@ dependencies = [
 name = "tidb-util"
 version = "0.0.0"
 dependencies = [
- "nix 0.31.3",
+ "nix",
  "prost",
  "simdutf8",
  "tidb-allocator-stats",
@@ -17892,7 +17746,7 @@ dependencies = [
  "prost",
  "prost-reflect",
  "prost-types",
- "rand 0.10.2",
+ "rand",
  "regex",
  "reqwest",
  "rustls",
@@ -18110,12 +17964,10 @@ checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
 [[package]]
 name = "tonic"
 version = "0.14.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac2a5518c70fa84342385732db33fb3f44bc4cc748936eb5833d2df34d6445ef"
 dependencies = [
  "async-trait",
  "axum",
- "base64 0.22.1",
+ "base64",
  "bytes",
  "flate2",
  "h2",
@@ -18203,7 +18055,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4cfcf7e2740e6fc6d4d688b4ef00650406bb94adf4731e43c096c3a19fe40840"
 dependencies = [
  "async-compression",
- "bitflags 2.13.0",
+ "bitflags",
  "bytes",
  "futures-core",
  "futures-util",
@@ -18289,10 +18141,8 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 [[package]]
 name = "typespec"
 version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "753a2fe021e407d4fc9ee6f4f0a33403cc306d5c54c4e4ebe1b8cbde0ca052b9"
 dependencies = [
- "base64 0.22.1",
+ "base64",
  "bytes",
  "futures",
  "serde",
@@ -18303,16 +18153,14 @@ dependencies = [
 [[package]]
 name = "typespec_client_core"
 version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0373af0f9d4f580b3a1a9d9639cedaabe015ed262b35bfbe13941bfb14fe1ea6"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
+ "base64",
  "bytes",
  "dyn-clone",
  "futures",
  "pin-project",
- "rand 0.10.2",
+ "rand",
  "reqwest",
  "serde",
  "serde_json",
@@ -18371,7 +18219,7 @@ version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f4987bdc12753382e0bec4a65c50738ffaabc998b9cdd1f952fb5f39b0048a96"
 dependencies = [
- "crypto-common 0.2.2",
+ "crypto-common",
  "ctutils",
 ]
 

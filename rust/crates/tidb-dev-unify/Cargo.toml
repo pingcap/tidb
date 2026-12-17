@@ -25,9 +25,10 @@ asn1-rs = { version = "=0.7.2", features = ["datetime", "std", "time"] }
 async-compression = { version = "=0.4.52", default-features = false, features = ["gzip", "tokio", "zlib"] }
 async-lock = { version = "=3.5.0", features = ["std"] }
 async-stream = { version = "=0.3.6", default-features = false }
+async-task = { version = "=4.8.0", features = ["std"] }
 asyncband = { version = "=0.8.1", features = ["mutex", "once-cell", "semaphore", "singleflight"] }
 atomic-waker = { version = "=1.1.2", default-features = false }
-aws-config = { version = "=1.13.0", features = ["credentials-process", "default-https-client", "rt-tokio", "sso"] }
+aws-config = { path = "../../third_party/patched/aws-config", features = ["credentials-process", "default-https-client", "rt-tokio", "sso"] }
 aws-credential-types = { version = "=1.3.1", default-features = false, features = ["test-util"] }
 aws-lc-rs = { version = "=1.18.0", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 aws-lc-sys = { version = "=0.44.0", default-features = false, features = ["prebuilt-nasm"] }
@@ -55,14 +56,12 @@ azure_identity = { version = "=1.0.0", features = ["client_certificate", "openss
 backon = { version = "=1.6.0", default-features = false, features = ["std", "std-blocking-sleep"] }
 backtrace = { version = "=0.3.77", features = ["std"] }
 base16ct = { version = "=1.0.0", default-features = false }
-base64-0_23_1 = { version = "=0.23.1", features = ["alloc", "simd-unsafe", "std"], package = "base64" }
+base64 = { version = "=0.23.1", features = ["alloc", "simd-unsafe", "std"] }
 base64-simd = { version = "=0.8.0", features = ["alloc", "detect", "std"] }
 base64ct = { version = "=1.8.3", default-features = false, features = ["alloc"] }
 bit-set = { version = "=0.8.0", default-features = false, features = ["std"] }
 bit-vec = { version = "=0.8.0", default-features = false, features = ["std"] }
-bitflags-1_3_2 = { version = "=1.3.2", package = "bitflags" }
-block-buffer-0_10_4 = { version = "=0.10.4", default-features = false, package = "block-buffer" }
-block-buffer-0_12_1 = { version = "=0.12.1", default-features = false, features = ["zeroize"], package = "block-buffer" }
+block-buffer = { version = "=0.12.1", default-features = false, features = ["zeroize"] }
 block2 = { version = "=0.6.2", default-features = false, features = ["alloc"] }
 borrow-or-share = { version = "=0.2.4", default-features = false, features = ["alloc"] }
 brotli = { version = "=8.0.4", default-features = false, features = ["alloc-stdlib", "std"] }
@@ -79,20 +78,17 @@ cmov = { version = "=0.5.4", default-features = false }
 compression-codecs = { version = "=0.4.47", default-features = false, features = ["flate2", "gzip", "memchr", "zlib"] }
 compression-core = { version = "=0.4.34", default-features = false }
 const-oid = { version = "=0.10.3", default-features = false }
-const-random = { version = "=0.1.18", default-features = false }
 core-foundation = { version = "=0.10.1", features = ["link"] }
 corosensei = { version = "=0.3.4", features = ["default-stack", "libc", "unwind", "windows-sys"] }
 cpp_demangle = { version = "=0.4.5", features = ["alloc", "std"] }
 cpubits = { version = "=0.1.1", default-features = false }
-cpufeatures-0_2_17 = { version = "=0.2.17", default-features = false, package = "cpufeatures" }
-cpufeatures-0_3_0 = { version = "=0.3.0", default-features = false, package = "cpufeatures" }
-crc-fast = { version = "=1.10.0", features = ["alloc", "digest", "ffi", "panic-handler", "std"] }
+cpufeatures = { version = "=0.3.0", default-features = false }
+crc-fast = { path = "../../third_party/patched/crc-fast", features = ["alloc", "digest", "ffi", "panic-handler", "std"] }
 crc32fast = { version = "=1.5.0", features = ["std"] }
 crossbeam-channel = { version = "=0.5.16", features = ["std"] }
 crossbeam-utils = { version = "=0.8.22", features = ["std"] }
 crypto-bigint = { version = "=0.7.12", default-features = false, features = ["alloc", "getrandom", "hybrid-array", "rand_core", "subtle", "zeroize"] }
-crypto-common-0_1_7 = { version = "=0.1.7", default-features = false, features = ["std"], package = "crypto-common" }
-crypto-common-0_2_2 = { version = "=0.2.2", default-features = false, features = ["getrandom", "rand_core"], package = "crypto-common" }
+crypto-common = { version = "=0.2.2", default-features = false, features = ["getrandom", "rand_core"] }
 crypto-primes = { version = "=0.7.2", default-features = false }
 ctor = { version = "=1.0.15", features = ["priority", "proc_macro", "std"] }
 ctr = { version = "=0.10.1", default-features = false }
@@ -104,10 +100,9 @@ der = { version = "=0.8.3", default-features = false, features = ["alloc", "oid"
 der-parser = { version = "=10.0.0", features = ["bigint", "num-bigint", "std"] }
 deranged = { version = "=0.5.8", features = ["serde"] }
 des = { version = "=0.9.0", default-features = false }
-digest-0_10_7 = { version = "=0.10.7", features = ["alloc", "block-buffer", "core-api", "std"], package = "digest" }
-digest-0_11_3 = { version = "=0.11.3", features = ["alloc", "block-api", "mac", "oid", "zeroize"], package = "digest" }
+digest = { version = "=0.11.3", features = ["alloc", "block-api", "mac", "oid", "zeroize"] }
 dispatch2 = { version = "=0.3.1", features = ["alloc", "block2", "libc", "objc2", "std"] }
-dlv-list = { version = "=0.5.2", default-features = false, features = ["std"] }
+dlv-list = { path = "../../third_party/patched/dlv-list", default-features = false, features = ["std"] }
 dyn-clone = { version = "=1.0.20", default-features = false }
 ecdsa = { version = "=0.17.1", default-features = false, features = ["algorithm", "der", "digest"] }
 either = { version = "=1.16.0", features = ["std"] }
@@ -120,7 +115,7 @@ errno = { version = "=0.3.14", features = ["std"] }
 etcd-client = { version = "=0.19.0", default-features = false, features = ["tls"] }
 event-listener = { version = "=5.4.2", features = ["parking", "std"] }
 event-listener-strategy = { version = "=0.5.4", default-features = false, features = ["std"] }
-fail = { version = "=0.5.1", default-features = false, features = ["failpoints"] }
+fail = { path = "../../third_party/patched/fail", default-features = false, features = ["failpoints"] }
 fancy-regex = { version = "=0.21.0", features = ["perf", "std", "unicode", "variable-lookbehinds"] }
 farmhash = { version = "=1.1.5", default-features = false }
 ff = { version = "=0.14.0", default-features = false }
@@ -141,15 +136,12 @@ futures-sink = { version = "=0.3.32", features = ["alloc", "std"] }
 futures-task = { version = "=0.3.32", default-features = false, features = ["alloc", "std"] }
 futures-timer = { version = "=3.0.4", default-features = false, features = ["gloo-timers", "send_wrapper", "wasm-bindgen"] }
 futures-util = { version = "=0.3.32", default-features = false, features = ["alloc", "async-await", "async-await-macro", "channel", "futures-channel", "futures-io", "futures-macro", "futures-sink", "io", "memchr", "sink", "slab", "std"] }
-generic-array = { version = "=0.14.7", default-features = false, features = ["more_lengths"] }
-getrandom-0_2_17 = { version = "=0.2.17", default-features = false, features = ["std"], package = "getrandom" }
-getrandom-0_4_3 = { version = "=0.4.3", default-features = false, features = ["std", "sys_rng"], package = "getrandom" }
+getrandom = { version = "=0.4.3", default-features = false, features = ["std", "sys_rng"] }
 ghash = { version = "=0.6.0", default-features = false }
 gimli = { version = "=0.34.0", default-features = false, features = ["read", "read-core"] }
 group = { version = "=0.14.0", default-features = false }
 h2 = { version = "=0.4.15", default-features = false }
 half = { version = "=2.7.1", default-features = false, features = ["num-traits"] }
-hashbrown-0_14_5 = { version = "=0.14.5", default-features = false, package = "hashbrown" }
 hashbrown-0_17_1 = { version = "=0.17.1", features = ["allocator-api2", "default-hasher", "equivalent", "inline-more", "raw-entry"], package = "hashbrown" }
 hex = { version = "=0.4.3", features = ["alloc", "std"] }
 hmac = { version = "=0.13.0", default-features = false, features = ["zeroize"] }
@@ -201,8 +193,7 @@ micromap = { version = "=0.3.0" }
 mime = { version = "=0.3.17", default-features = false }
 miniz_oxide = { version = "=0.9.1", features = ["simd", "simd-adler32", "with-alloc"] }
 mio = { version = "=1.2.2", default-features = false, features = ["net", "os-ext", "os-poll"] }
-nix-0_26_4 = { version = "=0.26.4", default-features = false, features = ["fs", "process", "signal"], package = "nix" }
-nix-0_31_3 = { version = "=0.31.3", features = ["feature", "fs", "memoffset", "net", "process", "pthread", "resource", "sched", "signal", "socket", "user"], package = "nix" }
+nix = { version = "=0.31.3", features = ["feature", "fs", "memoffset", "net", "process", "pthread", "resource", "sched", "signal", "socket", "user"] }
 nom = { version = "=7.1.3", features = ["alloc", "std"] }
 num-bigint = { version = "=0.4.8", features = ["std"] }
 num-integer = { version = "=0.1.46", features = ["i128", "std"] }
@@ -227,7 +218,7 @@ opendal-service-s3 = { version = "=0.60.0", default-features = false }
 openssl = { version = "=0.10.81" }
 openssl-sys = { version = "=0.9.117", default-features = false }
 ordered-float = { version = "=3.9.2", features = ["std"] }
-ordered-multimap = { version = "=0.7.3", features = ["std"] }
+ordered-multimap = { path = "../../third_party/patched/ordered-multimap", features = ["std"] }
 outref = { version = "=0.5.2", default-features = false }
 p256 = { version = "=0.14.0", default-features = false, features = ["arithmetic", "digest", "ecdsa", "ecdsa-core", "sha2", "sha256"] }
 parking = { version = "=2.2.1", default-features = false }
@@ -245,8 +236,7 @@ pkcs8 = { version = "=0.11.0", default-features = false, features = ["alloc", "p
 polyval = { version = "=0.7.3", default-features = false, features = ["hazmat"] }
 potential_utf = { version = "=0.1.6", default-features = false, features = ["zerovec"] }
 powerfmt = { version = "=0.2.0", default-features = false }
-pprof = { version = "=0.15.0", features = ["cpp"] }
-ppv-lite86 = { version = "=0.2.21", default-features = false, features = ["simd", "std"] }
+pprof = { path = "../../third_party/patched/pprof", features = ["cpp"] }
 primefield = { version = "=0.14.0", default-features = false }
 primeorder = { version = "=0.14.0", default-features = false }
 prometheus = { version = "=0.14.0", default-features = false }
@@ -255,11 +245,8 @@ prost-reflect = { version = "=0.16.5", default-features = false }
 prost-types = { version = "=0.14.4", features = ["std"] }
 psm = { version = "=0.1.32", default-features = false }
 quick-xml = { version = "=0.42.0", features = ["overlapped-lists", "serde", "serialize"] }
-rand-0_10_2 = { version = "=0.10.2", features = ["alloc", "std", "std_rng", "sys_rng", "thread_rng"], package = "rand" }
-rand-0_8_7 = { version = "=0.8.7", features = ["alloc", "getrandom", "libc", "rand_chacha", "std", "std_rng"], package = "rand" }
-rand_chacha = { version = "=0.3.1", default-features = false, features = ["std"] }
-rand_core-0_10_1 = { version = "=0.10.1", default-features = false, package = "rand_core" }
-rand_core-0_6_4 = { version = "=0.6.4", default-features = false, features = ["alloc", "getrandom", "std"], package = "rand_core" }
+rand = { version = "=0.10.2", features = ["alloc", "std", "std_rng", "sys_rng", "thread_rng"] }
+rand_core = { version = "=0.10.1", default-features = false }
 rcgen = { version = "=0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }
 ref-cast = { version = "=1.0.26", default-features = false }
 referencing = { version = "=0.66.1" }
@@ -280,13 +267,13 @@ reqsign-google = { version = "=4.0.0" }
 reqsign-http-send-reqwest = { version = "=5.0.0", default-features = false }
 reqwest = { version = "=0.13.5", default-features = false, features = ["__rustls", "__rustls-aws-lc-rs", "__tls", "blocking", "deflate", "form", "gzip", "http2", "json", "rustls", "rustls-no-provider", "stream"] }
 rfc6979 = { version = "=0.6.0", default-features = false }
-ring = { version = "=0.17.14", features = ["alloc", "dev_urandom_fallback"] }
+ring = { path = "../../third_party/patched/ring", features = ["alloc", "dev_urandom_fallback"] }
 roxmltree = { version = "=0.20.0", features = ["positions", "std"] }
 rsa = { version = "=0.10.0", features = ["encoding", "getrandom", "pkcs1v15", "std"] }
 rust-ini = { version = "=0.21.3" }
 rustc-demangle = { version = "=0.1.28", default-features = false }
 rusticata-macros = { version = "=4.1.0", default-features = false }
-rustix = { version = "=1.1.4", features = ["alloc", "event", "fs", "net", "pipe", "process", "std", "stdio", "system", "thread"] }
+rustix = { version = "=1.1.4", features = ["alloc", "event", "fs", "net", "pipe", "process", "std", "stdio", "system", "thread", "time"] }
 rustls = { version = "=0.23.42", default-features = false, features = ["aws-lc-rs", "aws_lc_rs", "log", "logging", "prefer-post-quantum", "ring", "std", "tls12"] }
 rustls-native-certs = { version = "=0.8.4", default-features = false }
 rustls-pemfile = { version = "=2.2.0", features = ["std"] }
@@ -306,8 +293,7 @@ serde_json = { version = "=1.0.150", features = ["float_roundtrip", "raw_value",
 serde_spanned = { version = "=0.6.9", default-features = false, features = ["serde"] }
 serde_urlencoded = { version = "=0.7.1", default-features = false }
 serde_yaml = { version = "=0.9.34+deprecated", default-features = false }
-sha1-0_10_7 = { version = "=0.10.7", features = ["std"], package = "sha1" }
-sha1-0_11_0 = { version = "=0.11.0", features = ["alloc", "oid"], package = "sha1" }
+sha1 = { version = "=0.11.0", features = ["alloc", "oid"] }
 sha1_smol = { version = "=1.0.1", default-features = false }
 sha2 = { version = "=0.11.1", features = ["alloc", "oid", "zeroize"] }
 signal-hook = { version = "=0.3.18", features = ["channel", "iterator"] }
@@ -348,7 +334,7 @@ toml = { version = "=0.8.23", features = ["display", "parse"] }
 toml_datetime = { version = "=0.6.11", default-features = false, features = ["serde"] }
 toml_edit = { version = "=0.22.27", default-features = false, features = ["display", "parse", "serde"] }
 toml_write = { version = "=0.1.2", features = ["alloc", "std"] }
-tonic = { version = "=0.14.6", features = ["_tls-any", "channel", "codegen", "gzip", "router", "server", "tls-connect-info", "tls-ring", "transport"] }
+tonic = { path = "../../third_party/patched/tonic", features = ["_tls-any", "channel", "codegen", "gzip", "router", "server", "tls-connect-info", "tls-ring", "transport"] }
 tonic-prost = { version = "=0.14.6", default-features = false }
 tower = { version = "=0.5.3", default-features = false, features = ["balance", "buffer", "discover", "futures-core", "futures-util", "indexmap", "limit", "load", "load-shed", "make", "pin-project-lite", "ready-cache", "retry", "slab", "sync_wrapper", "timeout", "tokio", "tokio-util", "tracing", "util"] }
 tower-http = { version = "=0.6.11", default-features = false, features = ["decompression-deflate", "decompression-gzip", "follow-redirect", "futures-core", "futures-util", "tokio-util", "tower"] }
@@ -358,8 +344,8 @@ try-lock = { version = "=0.2.5", default-features = false }
 twox-hash = { version = "=2.1.5", default-features = false, features = ["xxhash32", "xxhash64"] }
 typeid = { version = "=1.0.3", default-features = false }
 typenum = { version = "=1.20.1", default-features = false, features = ["const-generics"] }
-typespec = { version = "=1.1.0", default-features = false, features = ["http", "json"] }
-typespec_client_core = { version = "=1.1.0", default-features = false, features = ["derive", "http", "json", "reqwest", "reqwest_deflate", "reqwest_gzip", "reqwest_rustls", "tokio"] }
+typespec = { path = "../../third_party/patched/typespec", default-features = false, features = ["http", "json"] }
+typespec_client_core = { path = "../../third_party/patched/typespec_client_core", default-features = false, features = ["derive", "http", "json", "reqwest", "reqwest_deflate", "reqwest_gzip", "reqwest_rustls", "tokio"] }
 unicode-general-category = { version = "=1.1.0", default-features = false }
 unistore = { path = "../../third_party/tikv-client-rs/unistore", default-features = false }
 universal-hash = { version = "=0.6.1", default-features = false }
@@ -405,7 +391,7 @@ autocfg = { version = "=1.5.1", default-features = false }
 aws-smithy-runtime-api-macros = { version = "=1.2.0", default-features = false }
 azure_core_macros = { version = "=1.0.0", default-features = false }
 bindgen = { version = "=0.72.1", default-features = false, features = ["runtime"] }
-bitflags-2_13_0 = { version = "=2.13.0", default-features = false, features = ["std"], package = "bitflags" }
+bitflags = { version = "=2.13.0", default-features = false, features = ["std"] }
 bytes = { version = "=1.12.1", default-features = false }
 cc = { version = "=1.2.63", default-features = false, features = ["parallel"] }
 cexpr = { version = "=0.6.0", default-features = false }
@@ -414,9 +400,7 @@ cfg_aliases = { version = "=0.2.2", default-features = false }
 chrono = { version = "=0.4.45", features = ["alloc", "clock", "iana-time-zone", "js-sys", "now", "oldtime", "std", "wasm-bindgen", "wasmbind", "winapi", "windows-link"] }
 clang-sys = { version = "=1.8.1", default-features = false, features = ["clang_10_0", "clang_11_0", "clang_3_5", "clang_3_6", "clang_3_7", "clang_3_8", "clang_3_9", "clang_4_0", "clang_5_0", "clang_6_0", "clang_7_0", "clang_8_0", "clang_9_0", "libloading", "runtime"] }
 cmake = { version = "=0.1.58", default-features = false }
-const-random-macro = { version = "=0.1.16", default-features = false }
 core-foundation-sys = { version = "=0.8.7", features = ["link"] }
-crunchy = { version = "=0.2.4", features = ["limit_128"] }
 derive-new = { version = "=0.7.0", features = ["std"] }
 displaydoc = { version = "=0.2.7", features = ["std"] }
 dunce = { version = "=1.0.5", default-features = false }
@@ -430,8 +414,7 @@ fixedbitset = { version = "=0.5.7", default-features = false }
 foldhash-0_1_5 = { version = "=0.1.5", default-features = false, package = "foldhash" }
 fs_extra = { version = "=1.3.0", default-features = false }
 futures-macro = { version = "=0.3.32", default-features = false }
-getrandom-0_2_17 = { version = "=0.2.17", default-features = false, package = "getrandom" }
-getrandom-0_4_3 = { version = "=0.4.3", default-features = false, package = "getrandom" }
+getrandom = { version = "=0.4.3", default-features = false }
 glob = { version = "=0.3.3", default-features = false }
 hashbrown-0_15_5 = { version = "=0.15.5", default-features = false, features = ["default-hasher", "inline-more"], package = "hashbrown" }
 hashbrown-0_17_1 = { version = "=0.17.1", default-features = false, package = "hashbrown" }
@@ -489,7 +472,6 @@ tempfile = { version = "=3.27.0", features = ["getrandom"] }
 thiserror-impl = { version = "=2.0.19", default-features = false }
 time-core = { version = "=0.1.9", default-features = false }
 time-macros = { version = "=0.2.32", default-features = false, features = ["formatting", "parsing", "serde"] }
-tiny-keccak = { version = "=2.0.2", features = ["shake"] }
 tokio-macros = { version = "=2.7.1", default-features = false }
 tonic-build = { version = "=0.14.6", default-features = false, features = ["transport"] }
 tonic-prost-build = { version = "=0.14.6", features = ["cleanup-markdown", "transport"] }
