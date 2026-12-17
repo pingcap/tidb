@@ -3,6 +3,7 @@ load("@io_bazel_rules_go//go:def.bzl", "go_library")
 go_library(
     name = "util",
     srcs = [
+        "mview_cast.go",
         "partition_table.go",
         "touched_rows.go",
         "util.go",
@@ -11,7 +12,10 @@ go_library(
     visibility = ["//pkg/executor:__subpackages__"],
     deps = [
         "//pkg/config",
+        "//pkg/errctx",
+        "//pkg/expression/exprctx",
         "//pkg/parser/mysql",
+        "//pkg/table",
         "//pkg/types",
         "//pkg/util/chunk",
         "//pkg/util/collate",
