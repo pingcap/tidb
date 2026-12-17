@@ -144,7 +144,10 @@ func (d *diskRootImpl) ShouldImport() bool {
 	if d.used == 0 && d.capacity == 0 {
 		return false
 	}
-	// Backend files are already included in filesystem usage; only add pending output.
+	// d.used already includes backend files. Writing an SST and clearing the
+	// writer's estimate after close are not atomic, so d.used and d.bcPending
+	// can count the same bytes during a flush. We accept an early partial import
+	// to reduce the risk of filling the disk.
 	if float64(d.used+d.bcPending) >= float64(d.capacity)*lcom.DiskCapacityThreshold {
 		logutil.DDLIngestLogger().Warn("estimated disk usage after flushing buffered data reaches 90%, "+
 			"this may degrade the performance, "+
