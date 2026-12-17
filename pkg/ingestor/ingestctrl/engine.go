@@ -31,6 +31,7 @@ import (
 	"github.com/cockroachdb/pebble/objstorage/objstorageprovider"
 	"github.com/cockroachdb/pebble/sstable"
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/docker/go-units"
 	"github.com/google/uuid"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
@@ -1052,14 +1053,14 @@ var sstMergeDiskReservation struct {
 }
 
 type sstMergeReservation struct {
-	outputBytes      uint64
-	totalKVBytes     uint64
-	processedKVBytes uint64
-	checkedKVBytes   uint64
-	releasedBytes    uint64
+	outputBytes        uint64
+	totalKVBytes       uint64
+	processedKVBytes   uint64
+	lastCheckedKVBytes uint64
+	releasedBytes      uint64
 }
 
-const mergeReservationStep = 64 << 20
+const mergeReservationStep = 64 * units.MiB
 
 // advance releases the estimated output space in coarse steps as input KVs are
 // processed. Raw KV bytes are only a progress estimate for the on-disk output.
@@ -1068,10 +1069,10 @@ func (r *sstMergeReservation) advance(kvBytes uint64) {
 		return
 	}
 	r.processedKVBytes += min(kvBytes, r.totalKVBytes-r.processedKVBytes)
-	if r.processedKVBytes-r.checkedKVBytes < mergeReservationStep {
+	if r.processedKVBytes-r.lastCheckedKVBytes < mergeReservationStep {
 		return
 	}
-	r.checkedKVBytes = r.processedKVBytes
+	r.lastCheckedKVBytes = r.processedKVBytes
 	target := uint64(float64(r.outputBytes) * float64(r.processedKVBytes) / float64(r.totalKVBytes))
 	// Keep one step reserved until the writer closes to cover buffered output.
 	if r.outputBytes > mergeReservationStep {
@@ -1134,12 +1135,8 @@ func (i dbSSTIngester) mergeSSTs(metas []*sstMeta, dir string, blockSize int) (*
 		var outputBytes uint64
 		var totalKVBytes uint64
 		for _, m := range metas {
-			if m.fileSize > 0 {
-				outputBytes += uint64(m.fileSize)
-			}
-			if m.totalSize > 0 {
-				totalKVBytes += uint64(m.totalSize)
-			}
+			outputBytes += uint64(m.fileSize)
+			totalKVBytes += uint64(m.totalSize)
 		}
 		var err error
 		reservation, err = reserveSSTMergeDiskSpace(dir, outputBytes, totalKVBytes)
