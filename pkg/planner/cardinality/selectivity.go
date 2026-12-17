@@ -103,6 +103,9 @@ func Selectivity(
 	extractedCols = slices.CompactFunc(extractedCols, func(a, b *expression.Column) bool {
 		return a.ID == b.ID
 	})
+	// The base columns that virtualColumnStatsNodes has handled: true when its
+	// nodes cover the conditions on the virtual columns over them.
+	coveredBases := make(map[int64]bool)
 	for _, col := range extractedCols {
 		if col.IsHidden && col.VirtualExpr != nil {
 			// For expression index, only the index stats should be used,
@@ -114,6 +117,10 @@ func Selectivity(
 			// multi-valued indexes over them are analyzed), so they contribute no
 			// selectivity. Skip them to avoid recording a meaningless, stats-load-
 			// timing-dependent status that surfaces as stats:partial[<json col>:...].
+			continue
+		}
+		if vcolNodes, handled := virtualColumnStatsNodes(ctx, coll, col, remainedExprs, coveredBases); handled {
+			nodes = append(nodes, vcolNodes...)
 			continue
 		}
 		id := col.UniqueID
@@ -151,7 +158,7 @@ func Selectivity(
 	}
 	id2Paths := make(map[int64]*planutil.AccessPath)
 	for _, path := range filledPaths {
-		// Index merge path and table path don't have an index.
+		// Index merge and integer handle paths have no associated index.
 		if path.Index == nil {
 			continue
 		}
@@ -181,11 +188,36 @@ func Selectivity(
 			})
 			continue
 		}
-		idxCols := findPrefixOfIndexByCol(ctx, extractedCols, coll.Idx2ColUniqueIDs[id], id2Paths[idxStats.ID])
+		path := id2Paths[idxStats.ID]
+		colIDs := coll.Idx2ColUniqueIDs[id]
+		rebuildCommonHandle := path != nil && path.IsCommonHandlePath && len(path.IdxCols) == 0
+		if rebuildCommonHandle {
+			// The table path is filled after this estimate. Rebuild its ranges
+			// using only full-length leading columns: truncated bounds cannot
+			// be compared with the full values in column statistics.
+			path = nil
+		}
+		idxCols := findPrefixOfIndexByCol(ctx, extractedCols, colIDs, path)
 		if len(idxCols) > 0 {
+			// Without usable primary-key statistics, keep the existing column
+			// estimate instead of introducing a pseudo index estimate here.
+			if rebuildCommonHandle && (coll.Pseudo || idxStats.TotalRowCount() == 0) {
+				continue
+			}
 			lengths := make([]int, 0, len(idxCols))
 			for i := 0; i < len(idxCols) && i < len(idxStats.Info.Columns); i++ {
-				lengths = append(lengths, idxStats.Info.Columns[i].Length)
+				length := idxInfo.Columns[i].Length
+				if rebuildCommonHandle {
+					length = planutil.IndexColumnLength(idxInfo.Columns[i], idxCols[i])
+					if length != types.UnspecifiedLength {
+						idxCols = idxCols[:i]
+						break
+					}
+				}
+				lengths = append(lengths, length)
+			}
+			if len(idxCols) == 0 {
+				continue
 			}
 			// The found columns can outnumber the columns held by the index, because the handle is
 			// appended to the index key when storing index data to key-value store:
@@ -205,7 +237,7 @@ func Selectivity(
 				lengths = append(lengths, types.UnspecifiedLength)
 			}
 			maskCovered, ranges, partCover, minAccessCondsForDNFCond, err :=
-				getMaskAndRanges(ctx, remainedExprs, ranger.IndexRangeType, lengths, id2Paths[idxStats.ID], idxCols...)
+				getMaskAndRanges(ctx, remainedExprs, ranger.IndexRangeType, lengths, path, idxCols...)
 			if err != nil {
 				return 0, errors.Trace(err)
 			}
@@ -945,7 +977,7 @@ func GetSelectivityByFilter(sctx planctx.PlanContext, coll *statistics.HistColl,
 	}
 
 	// 2. Get the available stats, make sure it's a ver2 stats and get the needed data structure from it.
-	isIndex, i := findAvailableStatsForCol(sctx, coll, col.UniqueID)
+	isIndex, i := findAvailableStatsForCol(sctx, coll, col.UniqueID, col.ID)
 	if i < 0 {
 		return false, 0, nil
 	}
@@ -1252,9 +1284,12 @@ func strMatchDefaultSelectivity(sctx planctx.PlanContext, cond *expression.Scala
 	return vars.GetStrMatchDefaultSelectivity()
 }
 
-func findAvailableStatsForCol(sctx planctx.PlanContext, coll *statistics.HistColl, uniqueID int64) (isIndex bool, idx int64) {
+// findAvailableStatsForCol finds the column or single-column index statistics
+// of the column with the given UniqueID. colID is the column's ID in the
+// table, whose statistics are requested for loading when they are missing.
+func findAvailableStatsForCol(sctx planctx.PlanContext, coll *statistics.HistColl, uniqueID, colID int64) (isIndex bool, idx int64) {
 	// try to find available stats in column stats
-	if colStats := coll.GetCol(uniqueID); !statistics.ColumnStatsIsInvalid(colStats, sctx, coll, uniqueID) && colStats.IsFullLoad() {
+	if colStats := coll.GetCol(uniqueID); !statistics.ColumnStatsIsInvalid(colStats, sctx, coll, colID) && colStats.IsFullLoad() {
 		return false, uniqueID
 	}
 	// try to find available stats in single column index stats (except for prefix index)

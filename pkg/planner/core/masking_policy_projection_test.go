@@ -451,6 +451,56 @@ func TestMaskingPolicyFastPathRepresentations(t *testing.T) {
 		}
 		tk.MustQuery(sql).Check(rows)
 	}
+
+	t.Run("nullable_bit", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table t_repr_nullable_bit(id int primary key, c bit(9), wide bit(64))")
+		tk.MustExec("insert into t_repr_nullable_bit values (1, 1, x'8000000000000000'), (2, 0, 0), (3, null, null)")
+		tk.MustExec("create masking policy p_repr_nullable_bit on t_repr_nullable_bit(c) as case when c <> 0 then c end enable")
+		tk.MustExec("create masking policy p_repr_wide_bit on t_repr_nullable_bit(wide) as case when wide <> 0 then wide end enable")
+
+		checkRows := func(t *testing.T, suffix, planType string, want map[int64][2][]byte) {
+			t.Helper()
+			sql := "select id, c, wide from t_repr_nullable_bit" + suffix
+			rs, err := tk.Exec(sql)
+			require.NoError(t, err, sql)
+			defer func() { require.NoError(t, rs.Close()) }()
+			plan, ok := tk.Session().GetSessionVars().StmtCtx.GetPlan().(base.Plan)
+			require.True(t, ok, sql)
+			require.Equal(t, planType, plan.TP(), sql)
+			for i, width := range []int{9, 64} {
+				field := rs.Fields()[i+1].Column
+				require.Equal(t, mysql.TypeBit, field.GetType(), sql)
+				require.Equal(t, width, field.GetFlen(), sql)
+			}
+			rows, err := session.GetRows4Test(context.Background(), tk.Session(), rs)
+			require.NoError(t, err, sql)
+			require.Len(t, rows, len(want), sql)
+			got := make(map[int64][2][]byte, len(rows))
+			for _, row := range rows {
+				var bits [2][]byte
+				for i := range bits {
+					if !row.IsNull(i + 1) {
+						bits[i] = row.GetBytes(i + 1)
+					}
+				}
+				got[row.GetInt64(0)] = bits
+			}
+			require.Equal(t, want, got, sql)
+		}
+
+		first := [2][]byte{{0, 1}, {0x80, 0, 0, 0, 0, 0, 0, 0}}
+		all := map[int64][2][]byte{1: first, 2: {}, 3: {}}
+		checkRows(t, "", "Projection", all)
+		t.Run("PointGet", func(t *testing.T) {
+			checkRows(t, " where id = 1", "Point_Get", map[int64][2][]byte{1: first})
+			checkRows(t, " where id = 2", "Point_Get", map[int64][2][]byte{2: {}})
+		})
+		t.Run("BatchPointGet", func(t *testing.T) {
+			checkRows(t, " where id in (1, 2, 3)", "Batch_Point_Get", all)
+		})
+	})
 }
 
 func TestMaskingPolicyMultiSchemaRename(t *testing.T) {
@@ -1254,6 +1304,7 @@ func TestMaskingPolicyIfnullFallback(t *testing.T) {
 func TestMaskingPolicyComparisonOnNotNullColumn(t *testing.T) {
 	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
 	tk.MustExec("use test")
+	tk.MustExec("set tidb_enable_non_prepared_plan_cache = 0")
 	// Each comparison is constant for the original NOT NULL column, so its raw
 	// result is known without reading the row.
 	cases := []struct{ expr, raw string }{
@@ -1274,15 +1325,15 @@ func TestMaskingPolicyComparisonOnNotNullColumn(t *testing.T) {
 	}
 	for _, declaration := range []string{"not null", "null"} {
 		tk.MustExec("create table cmp_source(id int primary key, u int unsigned " + declaration +
-			", ti tinyint " + declaration + ", b bigint " + declaration + ", key(u))")
-		tk.MustExec("insert into cmp_source values (1, 1, 1, 1)")
+			", ti tinyint " + declaration + ", b bigint " + declaration + ", tm time " + declaration + ", key(u))")
+		tk.MustExec("insert into cmp_source values (1, 1, 1, 1, '12:34:56')")
 		for _, tc := range cases {
 			tk.MustQuery("select " + tc.expr + " from cmp_source").Check(testkit.Rows(tc.raw))
 		}
 		for _, tc := range derived {
 			tk.MustQuery("select " + tc.expr + " from cmp_source").Check(testkit.Rows(tc.raw))
 		}
-		for _, col := range []string{"u", "ti", "b"} {
+		for _, col := range []string{"u", "ti", "b", "tm"} {
 			tk.MustExec("create masking policy p_" + col + " on cmp_source(" + col + ") as mask_null(" + col + ")")
 		}
 		for _, tc := range cases {
@@ -1326,6 +1377,51 @@ func TestMaskingPolicyComparisonOnNotNullColumn(t *testing.T) {
 		for _, param := range []string{"1000.5", "1.5", "-1000.5"} {
 			tk.MustExec("set @p = " + param)
 			tk.MustQuery("execute cmp_decimal using @p, @p").Check(testkit.Rows("<nil> <nil>"))
+		}
+
+		// NULL-safe comparisons must follow the policy's unsigned type instead
+		// of folding to false using the original signed column's range.
+		tk.MustExec("alter table cmp_source modify masking policy p_b set expression = 18446744073709551615")
+		for _, expr := range []string{
+			"b <=> 18446744073709551615",
+			"18446744073709551615 <=> b",
+			"if(b <=> 18446744073709551615, 1, 0)",
+			"case when b <=> 18446744073709551615 then 1 else 0 end",
+		} {
+			tk.MustQuery("select b, " + expr + " from cmp_source").Check(testkit.Rows("18446744073709551615 1"))
+			tk.MustQuery("select x from (select " + expr + " as x from cmp_source) s").Check(testkit.Rows("1"))
+		}
+		tk.MustQuery("select b from cmp_source where b <=> 18446744073709551615").Check(testkit.Rows())
+		tk.MustExec("alter table cmp_source disable masking policy p_b")
+		tk.MustQuery("select b, b <=> 18446744073709551615, 18446744073709551615 <=> b from cmp_source").
+			Check(testkit.Rows("1 0 0"))
+
+		// An invalid TIME literal can match a policy's string result. Keep
+		// the original comparison until the policy has been substituted.
+		tk.MustExec("alter table cmp_source modify masking policy p_tm set expression = 'not-a-time'")
+		for _, expr := range []string{
+			"tm <=> 'not-a-time'",
+			"'not-a-time' <=> tm",
+			"if(tm <=> 'not-a-time', 1, 0)",
+			"case when tm <=> 'not-a-time' then 1 else 0 end",
+		} {
+			tk.MustQuery("select tm, " + expr + " from cmp_source").Check(testkit.Rows("not-a-time 1"))
+			tk.MustQuery("select x from (select " + expr + " as x from cmp_source) s").Check(testkit.Rows("1"))
+		}
+		if declaration == "null" {
+			tk.MustExec("insert into cmp_source values (2, 2, 2, 2, null)")
+			tk.MustQuery("select tm, tm <=> 'not-a-time', 'not-a-time' <=> tm from cmp_source where id = 2").
+				Check(testkit.Rows("not-a-time 1 1"))
+		}
+		tk.MustQuery("select tm from cmp_source where tm <=> 'not-a-time'").Check(testkit.Rows())
+		tk.MustExec("alter table cmp_source disable masking policy p_tm")
+		tk.MustQuery("select tm, tm <=> 'not-a-time', 'not-a-time' <=> tm from cmp_source where id = 1").
+			Check(testkit.Rows("12:34:56 0 0"))
+		if declaration == "null" {
+			// Other columns still have policies, but an unmasked NULL TIME
+			// must not match the invalid literal's failed cast.
+			tk.MustQuery("select tm, tm <=> 'not-a-time', 'not-a-time' <=> tm from cmp_source where id = 2").
+				Check(testkit.Rows("<nil> 0 0"))
 		}
 		tk.MustExec("drop table cmp_source")
 	}
