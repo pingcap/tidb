@@ -684,6 +684,17 @@ func (s *jobScheduler) transitOneJobStepAndWaitSync(wk *worker, jobCtx *jobConte
 		jobCtx.setAlreadyRunOnce(job.ID)
 	}
 
+	// Wait for any in-flight affinity reconciliation round on this owner before
+	// executing DDLs that can claim or reuse leftover PD affinity groups without
+	// first bumping schema version (FLASHBACK CLUSTER StateDeleteOnly validation
+	// and ALTER TABLE ... AFFINITY).
+	if (job.Type == model.ActionFlashbackCluster && job.SchemaState == model.StateDeleteOnly) ||
+		job.Type == model.ActionAlterTableAffinity {
+		if err := s.affinityReconciler.waitIdle(s.schCtx); err != nil {
+			return err
+		}
+	}
+
 	schemaVer, err := wk.transitOneJobStep(jobCtx, jobW)
 	job = jobW.Job
 	if err != nil {

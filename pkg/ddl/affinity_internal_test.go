@@ -459,6 +459,12 @@ func ReconcileAffinityOnceForTest(ctx context.Context, d DDL, sctx sessionctx.Co
 	return d.(*ddl).affinityReconciler.reconcileOnce(ctx, sctx)
 }
 
+// WaitAffinityReconcileIdleForTest waits for any in-flight reconciliation round
+// on d to finish or until ctx is cancelled.
+func WaitAffinityReconcileIdleForTest(ctx context.Context, d DDL) error {
+	return d.(*ddl).affinityReconciler.waitIdle(ctx)
+}
+
 // RepairMissingAffinityGroupsForTest exercises repairMissingGroups directly on a
 // synthetic missing map in tests without creating hundreds of tables.
 func RepairMissingAffinityGroupsForTest(ctx context.Context, missing map[string][]pdhttp.AffinityGroupKeyRange) error {
@@ -482,8 +488,9 @@ func (c *panicOncePrefixPDClient) GetAffinityGroupsByPrefix(context.Context, str
 
 func TestAffinityReconcileTickRecoversPanicAndClosedPool(t *testing.T) {
 	r := &affinityReconciler{
-		store:   &mockStoreWithCodec{},
-		isOwner: func() bool { return true },
+		store:     &mockStoreWithCodec{},
+		isOwner:   func() bool { return true },
+		roundGate: make(chan struct{}, 1),
 	}
 
 	// Nil and closed session pools must return cleanly without panicking.
