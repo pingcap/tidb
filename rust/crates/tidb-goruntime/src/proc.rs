@@ -1635,12 +1635,15 @@ const CLASSES: usize = 3;
 /// Every this many picks, a worker scans the classes from the lowest.
 const STARVATION_PICK: u32 = 16;
 /// How long the root future keeps polling goroutines before tokio's own
-/// tasks (the TiKV transport) and its I/O driver get a turn, checked every
-/// [`RUN_CHECK`] polls. A turn costs a driver poll (`kevent`), so it is
+/// tasks (the TiKV transport) and its I/O driver get a turn, checked after
+/// every poll. A turn costs a driver poll (`kevent`/`epoll_wait`), so it is
 /// paid by time, not per goroutine poll; Go polls the network only when a
-/// P runs dry, or from sysmon.
+/// P runs dry, or from sysmon, but there any idle P's netpoll takes a
+/// readied goroutine, while here only the worker's own driver sees its
+/// sockets. Checking only every 32nd poll let one statement-sized poll
+/// (100-400 us on a 2.6 GHz server) stretch the slice 32-fold, and a
+/// response that had arrived waited milliseconds in the kernel.
 const RUN_SLICE_NS: u64 = 100_000;
-const RUN_CHECK: u32 = 32;
 
 /// How long an idle worker spins for work before parking, by default
 /// (`TIDB_GOROUTINE_IDLE_SPIN_US` overrides it; 0 parks at once). A
@@ -2265,7 +2268,6 @@ impl Future for Run {
             sched.in_run.set(true);
             sched.shared.idle.store(false, Ordering::Release);
             let started = nanotime();
-            let mut ran = 0u32;
             let mut spin_yield = false;
             let exhausted = loop {
                 sched.drain_inject();
@@ -2284,11 +2286,10 @@ impl Future for Run {
                 };
                 sched.idle_since.set(0);
                 run_g(sched, g, current);
-                ran = ran.wrapping_add(1);
                 if sched.shared.runq_len.load(Ordering::Relaxed) != 0 {
                     sched.shared.wake_thief(nanotime());
                 }
-                if ran % RUN_CHECK == 0 && nanotime().saturating_sub(started) >= RUN_SLICE_NS {
+                if nanotime().saturating_sub(started) >= RUN_SLICE_NS {
                     break true;
                 }
             };
@@ -2916,12 +2917,46 @@ where
             shared.busy_permille.load(Ordering::Relaxed)
         }
     };
-    let shared = workers.shared[..connection_workers().min(workers.shared.len())]
+    let live = LIVE_CONNECTIONS.fetch_add(1, Ordering::Relaxed) + 1;
+    let shared = workers.shared[..connection_pool(live).min(workers.shared.len())]
         .iter()
         .filter(|shared| load(shared) < CONNECTION_WORKER_BUSY_PERMILLE)
         .min_by_key(|shared| (shared.placed.load(Ordering::Relaxed), load(shared)))
         .unwrap_or_else(|| place(workers));
-    spawn_on(Arc::clone(shared), stack_bytes, f)
+    // A worker the pool grew into hosts connections from now on: [`place`]
+    // puts other goroutines elsewhere, as for the first ones.
+    shared.netpoll.store(true, Ordering::Relaxed);
+    /// Counts the connection out when its goroutine ends, however it ends.
+    struct Live;
+    impl Drop for Live {
+        fn drop(&mut self) {
+            LIVE_CONNECTIONS.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    let live = Live;
+    spawn_on(Arc::clone(shared), stack_bytes, move || {
+        let _live = live;
+        f()
+    })
+}
+
+/// How many connections share a connection worker before the pool grows:
+/// the four a worker's statements batch their TiKV requests well with
+/// (16 sysbench point-select connections, packed four per worker: 59.4k
+/// QPS at 62 us of CPU a query, against 50.6k at 98 us spread one per
+/// worker).
+const CONNECTIONS_PER_WORKER: usize = 4;
+
+/// Live client connections ([`spawn_connection`]).
+static LIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+
+/// The workers `live` connections are spread over: [`connection_workers`]
+/// at least, then one more per [`CONNECTIONS_PER_WORKER`] connections, up
+/// to every worker. A fixed quarter of the workers capped a server at a
+/// quarter of its cores once connections outnumbered them four to one
+/// (64 sysbench connections on 32 workers: 8 workers saturated, 21 idle).
+fn connection_pool(live: usize) -> usize {
+    live.div_ceil(CONNECTIONS_PER_WORKER).clamp(connection_workers(), gomaxprocs())
 }
 
 /// Go `go f()` for a goroutine's helper that may run anywhere (an executor's
@@ -3564,6 +3599,43 @@ mod tests {
         }
     }
 
+    /// Connections beyond four per connection worker spread onto more
+    /// workers, four to a worker, instead of piling onto the first quarter.
+    #[test]
+    fn connections_beyond_the_pool_spread_four_to_a_worker() {
+        if gomaxprocs() < 2 {
+            return;
+        }
+        let workers_wanted = connection_workers() + 1;
+        let (release, released) = tokio::sync::watch::channel(false);
+        let connections: Vec<_> = (0..CONNECTIONS_PER_WORKER * workers_wanted)
+            .map(|_| {
+                let mut released = released.clone();
+                spawn_connection(STACK, move || {
+                    block_on(async move {
+                        while !*released.borrow() {
+                            if released.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    std::thread::current().name().map(str::to_owned).unwrap()
+                })
+                .unwrap()
+            })
+            .collect();
+        release.send(true).unwrap();
+        let mut per_worker = std::collections::HashMap::<String, usize>::new();
+        for name in connections.into_iter().map(|c| c.join().unwrap()) {
+            *per_worker.entry(name).or_default() += 1;
+        }
+        assert_eq!(per_worker.len(), workers_wanted, "connections per worker: {per_worker:?}");
+        assert!(
+            per_worker.values().all(|count| *count == CONNECTIONS_PER_WORKER),
+            "connections per worker: {per_worker:?}"
+        );
+    }
+
     /// A worker kept for network loops gets no placed goroutine while
     /// another worker is left.
     #[test]
@@ -3652,6 +3724,85 @@ mod tests {
         .unwrap()
         .join()
         .unwrap();
+    }
+
+    /// A worker whose run queue never empties still polls the network about
+    /// every [`RUN_SLICE_NS`]: a socket that turns readable wakes its
+    /// goroutine within a slice and one poll, however many polls the queue
+    /// holds. (The slice used to be checked only every 32nd poll, so with
+    /// statement-sized polls a response sat in the kernel for 32 of them:
+    /// ~3-13 ms on a 2.6 GHz server; 30 ms here.)
+    #[test]
+    fn a_busy_worker_polls_the_network_every_slice() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        use std::sync::atomic::AtomicBool;
+        // Every goroutine here stays on this worker. (Process-wide: nextest
+        // runs it alone.)
+        STEAL_AFTER.store(u64::MAX, Ordering::Relaxed);
+        const POLL: Duration = Duration::from_millis(1);
+        let delays = spawn(STACK, || {
+            // Readers first: a goroutine `go` starts runs once its worker
+            // has nothing else, so they park on their sockets before the
+            // busy ones start.
+            let (readers, writers): (Vec<_>, Vec<_>) = (0..7)
+                .map(|_| {
+                    let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+                    reader.set_nonblocking(true).unwrap();
+                    let woken = go(STACK, move || {
+                        let fd = Fd::new(reader.as_raw_fd());
+                        let mut byte = [0u8; 1];
+                        fd.wait_io(Interest::Read, None, None, || (&reader).read(&mut byte)).unwrap();
+                        Instant::now()
+                    })
+                    .unwrap();
+                    (woken, writer)
+                })
+                .unzip();
+            sleep(Duration::from_millis(10));
+            // Two goroutines that each take a whole millisecond per poll and
+            // yield, so the run queue is never empty.
+            let stop = Arc::new(AtomicBool::new(false));
+            let busy: Vec<_> = (0..2)
+                .map(|_| {
+                    let stop = Arc::clone(&stop);
+                    go(STACK, move || {
+                        while !stop.load(Ordering::Relaxed) {
+                            let until = Instant::now() + POLL;
+                            while Instant::now() < until {
+                                std::hint::spin_loop();
+                            }
+                            yield_now();
+                        }
+                    })
+                    .unwrap()
+                })
+                .collect();
+            sleep(Duration::from_millis(10));
+            let mut delays = Vec::new();
+            for (woken, writer) in readers.into_iter().zip(writers) {
+                let written = std::thread::spawn(move || {
+                    (&writer).write_all(b"x").unwrap();
+                    (Instant::now(), writer)
+                })
+                .join()
+                .unwrap()
+                .0;
+                delays.push(woken.join().unwrap().saturating_duration_since(written));
+            }
+            stop.store(true, Ordering::Relaxed);
+            for handle in busy {
+                handle.join().unwrap();
+            }
+            delays
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        let mut sorted = delays.clone();
+        sorted.sort();
+        // A slice, the poll in progress and the two queued ahead: ~3 ms.
+        assert!(sorted[sorted.len() / 2] < Duration::from_millis(8), "readable socket noticed after {delays:?}");
     }
 
     /// Goroutines in the same runtime switch on one worker without leaving
