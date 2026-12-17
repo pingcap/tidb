@@ -957,13 +957,17 @@ func TestGeometryBinaryBoundary(t *testing.T) {
 	update := "UPDATE g SET q = 0x" + point56 + " WHERE id = 4"
 	require.Contains(t, tk.MustQuery("EXPLAIN " + update).Rows()[1][0], "Point_Get")
 	tk.MustExec(update)
+	q47 := "SELECT q FROM g WHERE id IN (4, 7) ORDER BY id"
+	require.Equal(t, []string{storedPoint56, storedPoint56}, geometryRows(tk, q47))
 	tk.MustExec("UPDATE g SET q = 0x" + point34 + " WHERE id IN (4, 7)")
+	require.Equal(t, []string{storedPoint34, storedPoint34}, geometryRows(tk, q47))
 	tk.MustExec("PREPARE upd FROM 'UPDATE g SET q = ? WHERE id = ?'")
 	tk.MustExec("SET @v = 0x" + point56 + ", @id = 4")
 	tk.MustExec("EXECUTE upd USING @v, @id")
 	tk.MustExec("SET @id = 7")
 	tk.MustExec("EXECUTE upd USING @v, @id")
 	tk.MustQuery("SELECT @@last_plan_from_cache").Check(testkit.Rows("1"))
+	require.Equal(t, []string{storedPoint56, storedPoint56}, geometryRows(tk, q47))
 	tk.MustGetErrCode("UPDATE g SET p = 0x"+point0+" WHERE id = 2", errno.ErrWrongSRIDForColumn)
 	tk.MustExec("UPDATE g SET q = 0x" + point34 + " WHERE gc IS NOT NULL")
 	tk.MustExec("INSERT INTO g (id, q) VALUES (1, NULL) ON DUPLICATE KEY UPDATE q = 0x" + point56)
@@ -1052,7 +1056,8 @@ func TestGeometryBinaryBoundary(t *testing.T) {
 			"UPDATE IGNORE nn SET g = NULL",
 			"UPDATE nn SET g = NULL WHERE id = 1",
 			"INSERT INTO nn VALUES (1, 0x" + point0 + ") ON DUPLICATE KEY UPDATE g = NULL",
-			"INSERT IGNORE INTO nn VALUES (1, NULL) ON DUPLICATE KEY UPDATE g = NULL",
+			"INSERT IGNORE INTO nn VALUES (1, 0x" + point0 + ") ON DUPLICATE KEY UPDATE g = NULL",
+			"INSERT IGNORE INTO nn VALUES (1, NULL) ON DUPLICATE KEY UPDATE g = 0x" + point0,
 		} {
 			tk.MustGetErrCode(sql, errno.ErrBadNullNotIgnored)
 		}
@@ -1090,14 +1095,16 @@ func TestGeometryStoredFormatBack(t *testing.T) {
 	tk.MustExec("INSERT INTO g VALUES (1, 0x" + point0 + ", 0x" + point4326 + ", 0x" + line0 + "), (2, NULL, NULL, NULL)")
 	tk.MustQuery("SELECT HEX(g), LENGTH(p), HEX(l) FROM g WHERE id = 1").Check(testkit.Rows(point0 + " 25 " + line0))
 	all := "SELECT g, p, l FROM g ORDER BY id"
-	before := geometryRows(tk, all)
+	row1 := storedPoint0 + " " + storedPoint4326 + " " + storedLine0
 
 	// By the general path and the point-update fast path.
-	tk.MustExec("UPDATE g SET g = UNHEX(HEX(g)), p = CONCAT(p), l = UNHEX(HEX(l))")
-	update := "UPDATE g SET g = 0x" + point0 + ", l = 0x" + line0 + " WHERE id = 1"
+	tk.MustExec("INSERT INTO g (id) VALUES (3), (4)")
+	tk.MustExec("UPDATE g a JOIN g b ON b.id = 1 SET a.g = UNHEX(HEX(b.g)), a.p = CONCAT(b.p), a.l = UNHEX(HEX(b.l)) WHERE a.id = 3")
+	update := "UPDATE g SET g = 0x" + point0 + ", p = 0x" + point4326 + ", l = 0x" + line0 + " WHERE id = 4"
 	require.Contains(t, tk.MustQuery("EXPLAIN " + update).Rows()[1][0], "Point_Get")
 	tk.MustExec(update)
-	require.Equal(t, before, geometryRows(tk, all))
+	require.Equal(t, []string{row1, row1}, geometryRows(tk, "SELECT g, p, l FROM g WHERE id IN (3, 4) ORDER BY id"))
+	tk.MustExec("DELETE FROM g WHERE id IN (3, 4)")
 
 	// Through a parameter, a user variable and a BLOB.
 	tk.MustExec("INSERT INTO g (id, l) VALUES (?, ?)", 5, mustDecodeHex(t, line0))
@@ -1112,7 +1119,7 @@ func TestGeometryStoredFormatBack(t *testing.T) {
 	tk.MustExec("UPDATE g, b SET g.p = b.b WHERE g.id = 2")
 	tk.MustExec("INSERT INTO g (id, g) VALUES (8, 0x" + pointZ + ")")
 	require.Equal(t, []string{
-		storedPoint0 + " " + storedPoint4326 + " " + storedLine0,
+		row1,
 		"<nil> " + storedPoint4326 + " <nil>",
 		"<nil> <nil> " + storedLine0,
 		storedPoint0 + " <nil> <nil>",
@@ -1141,7 +1148,7 @@ func TestGeometryStoredFormatBack(t *testing.T) {
 	// MySQL 9.7.2 takes a ring that is not closed.
 	tk.MustExec("INSERT INTO g (id, g) VALUES (10, 0x000000000103000000010000000400000000000000000000000000000000000000000000000000F03F0000000000000000000000000000F03F000000000000F03F0000000000000000000000000000F03F)")
 	tk.MustExec("INSERT INTO g (id, g) SELECT 11, UNHEX(HEX(g)) FROM g WHERE id = 10")
-	tk.MustQuery("SELECT COUNT(DISTINCT g) FROM g WHERE id IN (10, 11)").Check(testkit.Rows("1"))
+	tk.MustQuery("SELECT COUNT(*), COUNT(DISTINCT g) FROM g WHERE id IN (10, 11)").Check(testkit.Rows("2 1"))
 	tk.MustExec("ADMIN CHECK TABLE g")
 }
 
@@ -1182,8 +1189,9 @@ func TestGeometryBytes(t *testing.T) {
 	tk.MustExec("create table v (g geometry, v varchar(100) collate utf8mb4_general_ci)")
 	tk.MustExec("insert into v values (x'000000000101000000410000000000003F000000000000003F', x'000000000101000000610000000000003F000000000000003F')")
 	tk.MustQuery("select coercibility(g), g = v, v = g, g in (v) from v").Check(testkit.Rows("2 0 0 0"))
-	tk.MustExec("update g set g = unhex(hex(g)) where id = 2")
-	tk.MustQuery("select hex(g) from g where id = 2").Check(testkit.Rows(z))
+	tk.MustExec("insert into g (id, g) values (0, x'" + p + "')")
+	tk.MustExec("update g a join g b on b.id = 2 set a.g = unhex(hex(b.g)) where a.id = 0")
+	tk.MustQuery("select hex(g) from g where id = 0").Check(testkit.Rows(z))
 
 	// Into a BLOB column.
 	tk.MustExec("update g set b = g")
@@ -1192,11 +1200,11 @@ func TestGeometryBytes(t *testing.T) {
 	tk.MustQuery("select hex(b) from g where id = 12").Check(testkit.Rows(z))
 
 	// SRID first, as in MySQL.
-	tk.MustQuery("select id from g where id <= 2 order by g").Check(testkit.Rows("1", "2"))
-	tk.MustQuery("select count(distinct g) from g where id <= 2").Check(testkit.Rows("2"))
-	tk.MustQuery("select hex(g), count(*) from g where id <= 2 group by g order by g").Check(testkit.Rows(p+" 1", z+" 1"))
+	tk.MustQuery("select id from g where id <= 2 order by g, id").Check(testkit.Rows("1", "0", "2"))
+	tk.MustQuery("select count(*), count(distinct g) from g where id <= 2").Check(testkit.Rows("3 2"))
+	tk.MustQuery("select hex(g), count(*) from g where id <= 2 group by g order by g").Check(testkit.Rows(p+" 1", z+" 2"))
 
-	tk.MustQuery("select id from g where g is null order by id").Check(testkit.Rows("11", "12"))
+	tk.MustQuery("select id from g where g is null order by id").Check(testkit.Rows("10", "11", "12"))
 	tk.MustQuery("explain format = 'brief' select id from g where g is null").CheckNotContain("geometry_to_bare")
 
 	// A UNION of two subtypes.

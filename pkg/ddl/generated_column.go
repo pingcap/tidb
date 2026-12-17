@@ -527,7 +527,7 @@ func checkIllegalFn4Generated(ctx exprctx.BuildContext, schemaName ast.CIStr, tb
 	// indexes keep EMBED_TEXT blocked by the general illegal-function list.
 	c := illegalFunctionChecker{allowEmbedText: genType == typeColumn}
 	// An expression allowed here can only be typed GEOMETRY through a geometry column.
-	if slices.ContainsFunc(tblInfo.Columns, func(col *model.ColumnInfo) bool {
+	if expression.BuildSimpleExpr != nil && slices.ContainsFunc(tblInfo.Columns, func(col *model.ColumnInfo) bool {
 		return col.GetType() == mysql.TypeGeometry
 	}) {
 		// Folding warnings from this build are not the statement's.
