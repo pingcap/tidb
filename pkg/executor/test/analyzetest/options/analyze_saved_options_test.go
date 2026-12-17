@@ -115,7 +115,7 @@ func TestSavedAnalyzeOptions(t *testing.T) {
 	colIDStrs := strings.Join([]string{strconv.FormatInt(tableInfo.Columns[0].ID, 10), strconv.FormatInt(tableInfo.Columns[1].ID, 10)}, ",")
 	require.Equal(t, colIDStrs, rs.Rows()[0][4])
 
-	// the separate task of a multi-valued index ignores the saved options
+	// the separate task of a multi-valued index also uses the saved options
 	tk.MustExec("create table t_mv(a int primary key, j json, index ij((cast(j as signed array))))")
 	tk.MustExec("insert into t_mv values (1,'[1,2,3,4,5,6]'),(2,'[1,2,3]'),(3,'[1,2]')")
 	tk.MustExec("analyze table t_mv with 1 topn")
@@ -124,7 +124,7 @@ func TestSavedAnalyzeOptions(t *testing.T) {
 	mvTopNSQL := fmt.Sprintf("select count(*) from mysql.stats_top_n where table_id=%d and is_index=1", mvTable.Meta().ID)
 	tk.MustQuery(mvTopNSQL).Check(testkit.Rows("1"))
 	tk.MustExec("analyze table t_mv")
-	tk.MustQuery(mvTopNSQL).Check(testkit.Rows("6"))
+	tk.MustQuery(mvTopNSQL).Check(testkit.Rows("1"))
 
 	// disable option persistence
 	tk.MustExec("set global tidb_persist_analyze_options = false")

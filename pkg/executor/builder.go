@@ -3877,7 +3877,8 @@ func (b *executorBuilder) buildAnalyze(v *plannercore.Analyze) exec.Executor {
 		}
 	}
 	for _, task := range v.IdxTasks {
-		e.tasks = append(e.tasks, b.buildAnalyzeIndexPushdown(task, v.Opts, autoAnalyze, v.ID()))
+		opts := e.optionsFor(task.TableID.GetStatisticsID())
+		e.tasks = append(e.tasks, b.buildAnalyzeIndexPushdown(task, opts, autoAnalyze, v.ID()))
 		if b.err != nil {
 			return nil
 		}
