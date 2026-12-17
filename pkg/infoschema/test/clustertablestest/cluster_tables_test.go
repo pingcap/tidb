@@ -168,10 +168,10 @@ func TestTestDataLockWaits(t *testing.T) {
 	_, digest1 := parser.NormalizeDigest("select * from test_data_lock_waits for update")
 	_, digest2 := parser.NormalizeDigest("update test_data_lock_waits set f1=1 where id=2")
 	s.store.(mockstorage.MockLockWaitSetter).SetMockLockWaits([]*deadlock.WaitForEntry{
-		{Txn: 1, WaitForTxn: 2, Key: []byte("key1"), ResourceGroupTag: kv.NewResourceGroupTagBuilder(nil).SetSQLDigest(digest1).EncodeTagWithKey([]byte(""))},
-		{Txn: 3, WaitForTxn: 4, Key: []byte("key2"), ResourceGroupTag: kv.NewResourceGroupTagBuilder(nil).SetSQLDigest(digest2).EncodeTagWithKey([]byte(""))},
+		{Txn: 1, WaitForTxn: 2, Key: []byte("key1"), RequestedLockMode: deadlock.RequestedLockMode_Shared, ResourceGroupTag: kv.NewResourceGroupTagBuilder(nil).SetSQLDigest(digest1).EncodeTagWithKey([]byte(""))},
+		{Txn: 3, WaitForTxn: 4, Key: []byte("key2"), RequestedLockMode: deadlock.RequestedLockMode_Exclusive, ResourceGroupTag: kv.NewResourceGroupTagBuilder(nil).SetSQLDigest(digest2).EncodeTagWithKey([]byte(""))},
 		// Invalid digests
-		{Txn: 5, WaitForTxn: 6, Key: []byte("key3"), ResourceGroupTag: kv.NewResourceGroupTagBuilder(nil).EncodeTagWithKey([]byte(""))},
+		{Txn: 5, WaitForTxn: 6, Key: []byte("key3"), RequestedLockMode: deadlock.RequestedLockMode_Upgrade, ResourceGroupTag: kv.NewResourceGroupTagBuilder(nil).EncodeTagWithKey([]byte(""))},
 		{Txn: 7, WaitForTxn: 8, Key: []byte("key4"), ResourceGroupTag: []byte("asdfghjkl")},
 	})
 	tk := s.newTestKitWithRoot(t)
@@ -181,10 +181,22 @@ func TestTestDataLockWaits(t *testing.T) {
 	tk.MustExec("select * from test_data_lock_waits for update")
 
 	tk.MustQuery("select * from information_schema.DATA_LOCK_WAITS").Check(testkit.Rows(
-		"6B657931 <nil> 1 2 "+digest1.String()+" select * from `test_data_lock_waits` for update",
-		"6B657932 <nil> 3 4 "+digest2.String()+" <nil>",
-		"6B657933 <nil> 5 6 <nil> <nil>",
-		"6B657934 <nil> 7 8 <nil> <nil>"))
+		"6B657931 <nil> 1 2 "+digest1.String()+" select * from `test_data_lock_waits` for update S",
+		"6B657932 <nil> 3 4 "+digest2.String()+" <nil> X",
+		"6B657933 <nil> 5 6 <nil> <nil> S->X",
+		"6B657934 <nil> 7 8 <nil> <nil> <nil>"))
+	var entries []*deadlock.WaitForEntry
+	var expected []string
+	modes := []deadlock.RequestedLockMode{deadlock.RequestedLockMode_Shared, deadlock.RequestedLockMode_Exclusive, deadlock.RequestedLockMode_Upgrade}
+	for i := range 1025 {
+		digest := parser.DigestHash(fmt.Sprintf("statement-%d", i))
+		entry := &deadlock.WaitForEntry{Txn: uint64(i), RequestedLockMode: modes[i%3],
+			ResourceGroupTag: kv.NewResourceGroupTagBuilder(nil).SetSQLDigest(digest).EncodeTagWithKey([]byte(""))}
+		entries = append(entries, entry)
+		expected = append(expected, fmt.Sprintf("%d %s %s", i, digest.String(), []string{"S", "X", "S->X"}[i%3]))
+	}
+	s.store.(mockstorage.MockLockWaitSetter).SetMockLockWaits(entries)
+	tk.MustQuery("select trx_id, sql_digest, requested_lock_mode from information_schema.data_lock_waits order by trx_id").Check(testkit.Rows(expected...))
 }
 
 func TestDataLockWaitsPrivilege(t *testing.T) {

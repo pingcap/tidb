@@ -346,13 +346,10 @@ func optimizeDupKeyCheckForNormalInsert(vars *variable.SessionVars, txn kv.Trans
 // The returned `PessimisticLazyDupKeyCheckMode` only takes effect for pessimistic txn with `DupKeyCheckLazy`;
 // otherwise, this option will be ignored.
 func getPessimisticLazyCheckMode(vars *variable.SessionVars) table.PessimisticLazyDupKeyCheckMode {
-	if !vars.ConstraintCheckInPlacePessimistic && vars.InTxn() && !vars.InRestrictedSQL && vars.ConnectionID > 0 {
-		// We can postpone the duplicated key check to the prewrite stage when both of the following conditions are met:
-		// - `tidb_constraint_check_in_place_pessimistic='OFF'`.
-		// - The current transaction should be an explicit transaction because an autocommit txn cannot get
-		//   any benefits from checking the duplicated key in the prewrite stage.
-		// - The current connection is a user connection, and we always check duplicated key in place for
-		//   internal connections.
+	// Only explicit user transactions benefit from deferring checks to prewrite.
+	// Doing so skips the exclusive lock needed to upgrade a shared lock.
+	if !vars.ConstraintCheckInPlacePessimistic && vars.InTxn() && !vars.InRestrictedSQL && vars.ConnectionID > 0 &&
+		!vars.EnableSelectForShare && !vars.TxnCtx.UsedSelectForShare.Load() {
 		return table.DupKeyCheckInPrewrite
 	}
 	return table.DupKeyCheckInAcquireLock
