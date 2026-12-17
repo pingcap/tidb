@@ -48,6 +48,13 @@ impl StatementCopStats {
         }
     }
 
+    /// Resets a uniquely-owned `StatementCopStats` in place for reuse on the
+    /// next statement with zero heap allocation.
+    pub fn reset_with_ru_details(&mut self, ru_details: std::sync::Arc<tikv_client::RuDetails>) {
+        self.exec_details.reset_mut();
+        self.ru_details = Some(ru_details);
+    }
+
     /// Go `StatementContext.GetExecDetails`.
     #[must_use]
     pub fn exec_details(&self) -> ExecDetails {

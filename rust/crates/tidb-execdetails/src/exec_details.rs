@@ -340,6 +340,7 @@ struct SyncExecDetailsInner {
 /// Go `SyncExecDetails`: mutex-protected statement execution details.
 #[derive(Debug, Default)]
 pub struct SyncExecDetails {
+    has_data: std::sync::atomic::AtomicBool,
     inner: Mutex<Option<Box<SyncExecDetailsInner>>>,
 }
 
@@ -355,6 +356,8 @@ impl SyncExecDetails {
             Some(existing) => existing.merge(commit_details),
             None => inner.exec_details.commit_detail = Some(commit_details.clone()),
         }
+        self.has_data
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Go `MergeCopExecDetails`.
@@ -393,6 +396,8 @@ impl SyncExecDetails {
             &details.callee_address,
             &details.time_detail,
         );
+        self.has_data
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Go `MergeReadPoolTaskDetails`: merges an aggregate without changing
@@ -404,6 +409,8 @@ impl SyncExecDetails {
         let mut guard = self.inner.lock().expect("SyncExecDetails mutex poisoned");
         let inner = guard.get_or_insert_with(|| Box::new(SyncExecDetailsInner::default()));
         merge_read_pool_task_details(&mut inner.exec_details.read_pool_task_details, Some(details));
+        self.has_data
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Borrowed counterpart of [`Self::merge_cop_exec_details`] avoiding
@@ -447,6 +454,8 @@ impl SyncExecDetails {
             callee_address,
             time_detail,
         );
+        self.has_data
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Go `MergeLockKeysExecDetails`.
@@ -460,6 +469,8 @@ impl SyncExecDetails {
             Some(existing) => existing.merge(lock_keys),
             None => inner.exec_details.lock_keys_detail = Some(lock_keys.clone()),
         }
+        self.has_data
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Go `MergeSharedLockKeysExecDetails`.
@@ -473,16 +484,31 @@ impl SyncExecDetails {
             Some(existing) => existing.merge(lock_keys),
             None => inner.exec_details.shared_lock_keys_detail = Some(lock_keys.clone()),
         }
+        self.has_data
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Go `Reset`.
     pub fn reset(&self) {
-        *self.inner.lock().expect("SyncExecDetails mutex poisoned") = None;
+        if self.has_data.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            *self.inner.lock().expect("SyncExecDetails mutex poisoned") = None;
+        }
+    }
+
+    /// Lock-free reset when uniquely owned (e.g. recycled statement observation).
+    pub fn reset_mut(&mut self) {
+        if *self.has_data.get_mut() {
+            *self.has_data.get_mut() = false;
+            *self.inner.get_mut().expect("SyncExecDetails mutex poisoned") = None;
+        }
     }
 
     /// Go `GetExecDetails` as an ownership-safe snapshot.
     #[must_use]
     pub fn exec_details(&self) -> ExecDetails {
+        if !self.has_data.load(std::sync::atomic::Ordering::Acquire) {
+            return ExecDetails::default();
+        }
         self.inner
             .lock()
             .expect("SyncExecDetails mutex poisoned")
@@ -492,6 +518,9 @@ impl SyncExecDetails {
 
     /// Borrows `ExecDetails` under the lock without cloning its maps.
     pub fn with_exec_details<R>(&self, f: impl FnOnce(Option<&ExecDetails>) -> R) -> R {
+        if !self.has_data.load(std::sync::atomic::Ordering::Acquire) {
+            return f(None);
+        }
         let guard = self.inner.lock().expect("SyncExecDetails mutex poisoned");
         f(guard.as_deref().map(|inner| &inner.exec_details))
     }
@@ -502,6 +531,9 @@ impl SyncExecDetails {
         &self,
         f: impl FnOnce(Option<&ExecDetails>, Option<CopTasksSummary>) -> R,
     ) -> R {
+        if !self.has_data.load(std::sync::atomic::Ordering::Acquire) {
+            return f(None, None);
+        }
         let guard = self.inner.lock().expect("SyncExecDetails mutex poisoned");
         let Some(inner) = guard.as_deref() else {
             return f(None, None);
@@ -527,6 +559,9 @@ impl SyncExecDetails {
     /// Go `CopTasksDetails`.
     #[must_use]
     pub fn cop_tasks_details(&self) -> Option<CopTasksDetails> {
+        if !self.has_data.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
         let mut guard = self.inner.lock().expect("SyncExecDetails mutex poisoned");
         let inner = guard.as_deref_mut()?;
         let n = inner.details_summary.num_cop_tasks;
@@ -594,6 +629,9 @@ impl SyncExecDetails {
     /// Go `CopTasksSummary`.
     #[must_use]
     pub fn cop_tasks_summary(&self) -> Option<CopTasksSummary> {
+        if !self.has_data.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
         let guard = self.inner.lock().expect("SyncExecDetails mutex poisoned");
         let inner = guard.as_deref()?;
         if inner.details_summary.num_cop_tasks == 0 {

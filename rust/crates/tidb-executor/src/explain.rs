@@ -396,13 +396,17 @@ fn process_plan_info_over(
                 )
             });
     }
-    collect_executor_process_fields(
-        physical,
-        catalog,
-        &mut info.table_ids,
-        &mut info.index_names,
-    );
-    collect_stats_info(physical, statement_context, catalog, &mut info.stats_info);
+    // A primary-key PointGet has no secondary index and no scan stats entries,
+    // so skip both recursive plan walks.
+    if !matches!(physical, PhysicalPlan::PointGet(point) if point.index_id.is_none()) {
+        collect_executor_process_fields(
+            physical,
+            catalog,
+            &mut info.table_ids,
+            &mut info.index_names,
+        );
+        collect_stats_info(physical, statement_context, catalog, &mut info.stats_info);
+    }
     info
 }
 

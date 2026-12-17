@@ -2304,12 +2304,6 @@ impl<'s> ClusterServerSession<'s> {
             (Some(effective), binding_sql)
         });
         let effective = effective_template.as_deref();
-        // Go `Compile` of the EXECUTE counts the prepared statement once its
-        // `Optimize` planned it: a cached plan when it binds, a rebuilt one
-        // when the compile boundary succeeds (counted once, however many
-        // attempts the statement takes).
-        let mut stmt_node_count =
-            effective.and_then(|template| self.session.stmt_node_count(template));
         let compiles = self.session.successful_compiles();
         // Plan-cache validation must see the current schema before the read
         // policy is declared. Rebuilding only inside the statement lifecycle
@@ -2328,6 +2322,12 @@ impl<'s> ClusterServerSession<'s> {
                 .statement_resource_group_sql(statement.sql())
                 .map_err(map_error)?,
         };
+        // Go `Compile` of the EXECUTE counts the prepared statement once its
+        // `Optimize` planned it: a cached plan when it binds, a rebuilt one
+        // when the compile boundary succeeds (counted once, however many
+        // attempts the statement takes).
+        let mut stmt_node_count = effective
+            .and_then(|template| self.session.stmt_node_count_with_group(template, &resource_group));
         self.prepare_statement_context(
             &resource_group,
             effective.is_some_and(|stmt| matches!(stmt, Stmt::Query(_))),

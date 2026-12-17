@@ -464,6 +464,10 @@ pub struct Session {
     /// statements draw from under `tidb_enable_reuse_chunk`, reset after
     /// each statement (`chunkAlloc.Reset()`).
     chunk_alloc: tidb_chunk::alloc::ChunkAllocator,
+    /// 2-slot pool of statement observation `Arc`s (`RuDetails`, `ExecDetails`,
+    /// `RUV2Metrics`, `StatementCopStats`, `StatementPhases`) recycled in place.
+    reusable_observation_cells: [Option<observation::ReusableObservationCells>; 2],
+    reusable_observation_slot: usize,
     /// Go `StmtCtx.useChunkAlloc`: set by the reuse hook `SetAlloc` wraps the
     /// statement's allocator in, the first time an executor draws from it
     /// while it can still reuse columns.
@@ -513,6 +517,17 @@ pub struct Session {
     /// What the session's executors reach through Go's `Domain`; `None` for
     /// an in-process session.
     domain_services: Option<crate::domain_services::DomainServices>,
+    /// Cached closure reading `PlanReplayerHandle::collector.has_tasks()` (populated
+    /// once on first check and cleared on `install_domain_services`), avoiding
+    /// per-statement `Weak<Domain>::upgrade()` without introducing a recursive
+    /// type reference from `Session` to `PlanReplayerHandle<PooledSql>`.
+    cached_plan_replayer_has_tasks:
+        std::cell::RefCell<Option<Box<dyn Fn() -> bool + Send>>>,
+    /// Cached domain runaway `Manager` (populated once on first check and
+    /// cleared on `install_domain_services`), avoiding per-statement
+    /// `Weak<Domain>::upgrade()` in `begin_statement_observation`.
+    cached_runaway_manager:
+        std::cell::RefCell<Option<std::sync::Arc<tidb_resourcegroup_runaway::Manager>>>,
     /// Go `Domain.NotifyUpdateAllUsersPrivilege`: the domain's reload of
     /// every user and its announcement to every node of the cluster after
     /// FLUSH PRIVILEGES. `None` for a session with no domain, which reloads
@@ -585,7 +600,7 @@ pub struct Session {
     /// `ROW_COUNT()` promotion that a routed statement does not reach
     /// through the executor's own boundary.
     routed_statement_kind: Option<crate::classify::StatementKind>,
-    previous_summary_statement: Option<(String, tidb_parser::Digest)>,
+    previous_summary_statement: Option<(tidb_variable::vars::PrevStmtText, tidb_parser::Digest)>,
     statement_stats: Arc<tidb_topsql_stmtstats::StatementStats>,
     /// Go's statement ctx values (`RUDetails`, resource-group taggers) of the
     /// statement that runs, shared with its transactions and requests.
@@ -1173,6 +1188,8 @@ impl Session {
         };
         Session {
             chunk_alloc: tidb_chunk::alloc::ChunkAllocator::new(),
+            reusable_observation_cells: [None, None],
+            reusable_observation_slot: 0,
             use_chunk_alloc: std::sync::Arc::default(),
             statement_chunk_pool: std::sync::Arc::default(),
             chunk_pool_valid: std::sync::Arc::default(),
@@ -1188,6 +1205,8 @@ impl Session {
             in_prepare: false,
             from_remote: false,
             domain_services: None,
+            cached_plan_replayer_has_tasks: std::cell::RefCell::new(None),
+            cached_runaway_manager: std::cell::RefCell::new(None),
             privilege_change_notifier: None,
             pending_privilege_users: None,
             context_values: HashMap::new(),
@@ -2417,6 +2436,22 @@ impl Session {
             cell.previous_runtime_stats_coll = previous.previous_runtime_stats_coll.take();
             cell.previous_explain = previous.previous_explain;
             drop(cell);
+            // Release shared plan handles (e.g. cached plans held in the
+            // session plan cache) immediately: decrementing a refcount > 1 does
+            // no deallocation, and lets `CachedPlan::bind` see `strong_count == 1`
+            // so `PhysicalPlan::make_unique` updates ranges in place instead of
+            // deep-cloning the plan tree on every prepared execution.
+            previous.plan_source = None;
+            previous.plan_hints = None;
+            if previous.stmt_plan.as_ref().is_some_and(tidb_stmtctx::process_plan::StoredPlan::is_shared) {
+                previous.stmt_plan = None;
+            }
+            if previous.plan.as_ref().is_some_and(tidb_stmtctx::process_plan::StoredPlan::is_shared) {
+                previous.plan = None;
+            }
+            if evicted.previous_plan.as_ref().is_some_and(tidb_stmtctx::process_plan::StoredPlan::is_shared) {
+                evicted.previous_plan = None;
+            }
             // A session no connection drives (an internal one) never
             // releases: what the previous statement left goes now.
             self.statement_handles.deferred_drops.clear();

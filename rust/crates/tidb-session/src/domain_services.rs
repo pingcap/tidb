@@ -73,6 +73,8 @@ impl Session {
     /// `attach_connection`).
     pub fn install_domain_services(&mut self, services: DomainServices) {
         self.domain_services = Some(services);
+        *self.cached_plan_replayer_has_tasks.borrow_mut() = None;
+        *self.cached_runaway_manager.borrow_mut() = None;
     }
 
     /// The domain's services; `None` for an in-process session.

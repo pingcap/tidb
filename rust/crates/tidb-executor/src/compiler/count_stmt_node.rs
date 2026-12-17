@@ -24,7 +24,9 @@
 //! written; a binding's origin resolves only the tables `checkBindGrammar`
 //! found.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
 
 use tidb_ast::{
     AdminCheckStmt, AdminStmt, BindingStatementTarget, CreateBindingSource, DdlStmt, DeleteKind,
@@ -52,7 +54,8 @@ pub fn count_stmt_node(
 #[derive(Debug)]
 pub struct StmtNodeCount {
     type_label: &'static str,
-    resource_group: String,
+    resource_group: Cow<'static, str>,
+    record_qps_by_db: bool,
     /// Go `getStmtDbLabel`, when `status.record-qps-by-db` or
     /// `status.record-db-label` asks for it.
     db_labels: Option<BTreeSet<String>>,
@@ -70,20 +73,53 @@ pub fn stmt_node_count(
         return None;
     }
     let status = &tidb_config::config_tree::config::get_global_config().status;
+    let resource_group = if resource_group == "default" {
+        Cow::Borrowed("default")
+    } else if resource_group.is_empty() {
+        Cow::Borrowed("")
+    } else {
+        Cow::Owned(resource_group.to_owned())
+    };
     Some(StmtNodeCount {
         type_label: stmt.label(),
-        resource_group: resource_group.to_owned(),
+        resource_group,
+        record_qps_by_db: status.record_qps_by_db,
         db_labels: (status.record_qps_by_db || status.record_db_label)
             .then(|| get_stmt_db_label(stmt, current_db, table_exists)),
     })
 }
 
+fn default_group_statement_counter(type_label: &str) -> Option<&'static tidb_metrics::Counter> {
+    macro_rules! cached_counter {
+        ($label:literal) => {{
+            static COUNTER: OnceLock<tidb_metrics::Counter> = OnceLock::new();
+            Some(COUNTER.get_or_init(|| {
+                tidb_metrics::executor::STATEMENT_TOTAL
+                    .with_label_values(&["", "default", $label])
+            }))
+        }};
+    }
+    match type_label {
+        "Select" => cached_counter!("Select"),
+        "Insert" => cached_counter!("Insert"),
+        "Update" => cached_counter!("Update"),
+        "Delete" => cached_counter!("Delete"),
+        "Commit" => cached_counter!("Commit"),
+        "Begin" => cached_counter!("Begin"),
+        "Rollback" => cached_counter!("Rollback"),
+        "Set" => cached_counter!("Set"),
+        "Show" => cached_counter!("Show"),
+        "Execute" => cached_counter!("Execute"),
+        "Prepare" => cached_counter!("Prepare"),
+        _ => None,
+    }
+}
+
 impl StmtNodeCount {
     /// Charges Go `CountStmtNode`'s counters.
     pub fn record(self) {
-        let record_qps_by_db = tidb_config::config_tree::config::get_global_config().status.record_qps_by_db;
         match &self.db_labels {
-            Some(db_labels) if record_qps_by_db => {
+            Some(db_labels) if self.record_qps_by_db => {
                 for db_label in db_labels {
                     tidb_metrics::executor::DB_STATEMENT_TOTAL
                         .with_label_values(&[db_label.as_str(), self.type_label])
@@ -98,6 +134,12 @@ impl StmtNodeCount {
                 }
             }
             None => {
+                if self.resource_group.as_ref() == "default" {
+                    if let Some(counter) = default_group_statement_counter(self.type_label) {
+                        counter.inc();
+                        return;
+                    }
+                }
                 tidb_metrics::executor::STATEMENT_TOTAL
                     .with_label_values(&["", &self.resource_group, self.type_label])
                     .inc();

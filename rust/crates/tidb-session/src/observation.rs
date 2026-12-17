@@ -64,6 +64,28 @@ fn statement_text_in(sql: &str, client: tidb_charset::Encoding) -> std::borrow::
     std::borrow::Cow::Owned(tidb_hack::raw_bytes::bytes_to_str(text.text()).into_owned())
 }
 
+#[inline]
+fn recycle_arc<T>(arc: Option<Arc<T>>, reset: impl FnOnce(&mut T)) -> Option<Arc<T>> {
+    let mut arc = arc?;
+    if let Some(inner) = Arc::get_mut(&mut arc) {
+        reset(inner);
+        Some(arc)
+    } else {
+        None
+    }
+}
+
+/// Pooled per-statement observation `Arc`s recycled across alternating
+/// statements on the same session via `Arc::get_mut` (zero heap allocs on
+/// steady-state queries).
+pub(crate) struct ReusableObservationCells {
+    ru_details: Option<Arc<tikv_client::RuDetails>>,
+    exec_details: Option<Arc<tikv_client::util::ExecDetails>>,
+    ruv2_metrics: Option<Arc<tidb_execdetails::ruv2_metrics::RUV2Metrics>>,
+    cop_stats: Option<Arc<tidb_executor::statement_cop_stats::StatementCopStats>>,
+    phases: Option<Arc<Mutex<StatementPhases>>>,
+}
+
 /// Go `StmtCtx.Tables = GetDBTableInfo(visitInfo)`: the distinct `db`.`table`
 /// pairs of a statement's visit infos (a global visit names none), into the
 /// statement's observed phases.
@@ -71,23 +93,44 @@ pub(crate) fn observe_statement_tables_in<'a>(
     phases: &tidb_goruntime::sync::Mutex<StatementPhases>,
     names: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) {
-    let mut tables = Vec::new();
-    for (db, table) in names {
-        if db.is_empty() && table.is_empty() {
-            continue;
+    let mut guard = phases
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tables = &mut guard.tables;
+    let mut iter = names
+        .into_iter()
+        .filter(|(db, table)| !(db.is_empty() && table.is_empty()));
+    let Some((first_db, first_table)) = iter.next() else {
+        tables.clear();
+        return;
+    };
+    let second = iter.next();
+    // Single-table fast path (almost all OLTP queries): reuse existing Strings
+    // in place when the table matches or reuse Vec capacity.
+    if second.is_none() {
+        if tables.len() == 1 && tables[0].db == first_db && tables[0].table == first_table {
+            return;
         }
-        let entry = tidb_stmtsummary::statement_summary::TableEntry {
-            db: db.to_owned(),
-            table: table.to_owned(),
-        };
-        if !tables.contains(&entry) {
-            tables.push(entry);
+        tables.clear();
+        tables.push(tidb_stmtsummary::statement_summary::TableEntry {
+            db: first_db.to_owned(),
+            table: first_table.to_owned(),
+        });
+        return;
+    }
+    tables.clear();
+    tables.push(tidb_stmtsummary::statement_summary::TableEntry {
+        db: first_db.to_owned(),
+        table: first_table.to_owned(),
+    });
+    for (db, table) in second.into_iter().chain(iter) {
+        if !tables.iter().any(|entry| entry.db == db && entry.table == table) {
+            tables.push(tidb_stmtsummary::statement_summary::TableEntry {
+                db: db.to_owned(),
+                table: table.to_owned(),
+            });
         }
     }
-    phases
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .tables = tables;
 }
 
 impl Session {
@@ -239,7 +282,11 @@ impl Session {
             restricted_sql: self.vars.restricted_sql,
             statement_started: observation.started,
             ru_details: Arc::clone(&observation.ru_details),
-            user: self.top_ru_user(),
+            user: if tidb_topsql_state::top_ru_enabled() {
+                self.top_ru_user()
+            } else {
+                None
+            },
             // Go `ExecStmt.Exec`'s `SetProcessInfo` after `buildExecutor`:
             // the process row's `State` is the status the build left.
             process: self
@@ -262,21 +309,30 @@ impl Session {
             .map(|observation| (&*observation.normalized, &observation.digest))
     }
 
+    fn cached_runaway_manager(&self) -> Option<Arc<tidb_resourcegroup_runaway::Manager>> {
+        if let Some(manager) = self.cached_runaway_manager.borrow().as_ref() {
+            return Some(Arc::clone(manager));
+        }
+        let manager = self.domain_services()?.domain.upgrade()?.runaway_manager()?;
+        *self.cached_runaway_manager.borrow_mut() = Some(Arc::clone(&manager));
+        Some(manager)
+    }
+
     /// Go `vardef.EnableResourceControl.Load() && rm != nil`: the deriver of
     /// this statement's runaway checker over its original SQL, SQL digest and
     /// start time.
     fn runaway_deriver(
         &self,
-        original_sql: &str,
+        original_sql: &Arc<str>,
         start_time: chrono::DateTime<chrono::Utc>,
     ) -> Option<tidb_sessionctx::RunawayDeriver> {
         if !tidb_vardef::ENABLE_RESOURCE_CONTROL.load(std::sync::atomic::Ordering::SeqCst) {
             return None;
         }
-        let manager = self.domain_services()?.domain.upgrade()?.runaway_manager()?;
+        let manager = self.cached_runaway_manager()?;
         Some(tidb_sessionctx::RunawayDeriver {
             manager,
-            original_sql: original_sql.to_owned(),
+            original_sql: Arc::clone(original_sql),
             start_time: start_time.into(),
         })
     }
@@ -299,6 +355,8 @@ impl Session {
         };
         // The details the server's door initialized for this statement, or
         // Go `execdetails.ContextWithInitializedExecDetails`'s fresh ones.
+        let slot = self.reusable_observation_slot;
+        let mut recycled = self.reusable_observation_cells[slot].take();
         let (normalized, digest, ru_details, exec_details) = match pending {
             Some(pending) => (
                 pending.normalized,
@@ -308,11 +366,21 @@ impl Session {
             ),
             None => {
                 let (normalized, digest) = normalize_statement_digest(&text);
+                let ru_details = recycle_arc(
+                    recycled.as_mut().and_then(|c| c.ru_details.take()),
+                    |ru| *ru = tikv_client::RuDetails::new(),
+                )
+                .unwrap_or_else(|| Arc::new(tikv_client::RuDetails::new()));
+                let exec_details = recycle_arc(
+                    recycled.as_mut().and_then(|c| c.exec_details.take()),
+                    |ed| *ed = tikv_client::util::ExecDetails::default(),
+                )
+                .unwrap_or_default();
                 (
                     Arc::<str>::from(normalized),
                     digest,
-                    Arc::new(tikv_client::RuDetails::new()),
-                    Arc::default(),
+                    ru_details,
+                    exec_details,
                 )
             }
         };
@@ -324,7 +392,11 @@ impl Session {
         self.statement_txn_start_ts = 0;
         // Go `executeStmtImpl`: `sessVars.RUV2Metrics` is the statement ctx's,
         // its bypass decided (`shouldBypass`: no internal source type here).
-        let ruv2_metrics = Arc::new(tidb_execdetails::ruv2_metrics::RUV2Metrics::new());
+        let ruv2_metrics = recycle_arc(
+            recycled.as_mut().and_then(|c| c.ruv2_metrics.take()),
+            |m| *m = tidb_execdetails::ruv2_metrics::RUV2Metrics::new(),
+        )
+        .unwrap_or_else(|| Arc::new(tidb_execdetails::ruv2_metrics::RUV2Metrics::new()));
         ruv2_metrics.set_bypass(false);
         // Go `ResetContextOfStmt`: `vars.DurationWaitTS = 0`.
         self.phase_durations.reset_context_of_stmt();
@@ -348,11 +420,48 @@ impl Session {
         // statement's group and plan digest complete them once it is planned.
         // Go `SessionVars.StartTime`, which `DeriveChecker` receives too.
         let start_time = chrono::Utc::now();
-        self.statement_runaway = Arc::new(tidb_sessionctx::StatementRunaway::new(
-            Arc::clone(&normalized),
-            digest.shared_str(),
-            self.runaway_deriver(&text, start_time),
-        ));
+        let deriver = self.runaway_deriver(&text, start_time);
+        if let Some(runaway) = Arc::get_mut(&mut self.statement_runaway) {
+            runaway.reset_in_place(Arc::clone(&normalized), digest.shared_str(), deriver);
+        } else {
+            self.statement_runaway = Arc::new(tidb_sessionctx::StatementRunaway::new(
+                Arc::clone(&normalized),
+                digest.shared_str(),
+                deriver,
+            ));
+        }
+        let cop_stats = recycle_arc(
+            recycled.as_mut().and_then(|c| c.cop_stats.take()),
+            |stats| stats.reset_with_ru_details(Arc::clone(&ru_details)),
+        )
+        .unwrap_or_else(|| {
+            Arc::new(
+                tidb_executor::statement_cop_stats::StatementCopStats::with_ru_details(
+                    Arc::clone(&ru_details),
+                ),
+            )
+        });
+        let phases = recycle_arc(
+            recycled.as_mut().and_then(|c| c.phases.take()),
+            |m| {
+                let p = m.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut tables = std::mem::take(&mut p.tables);
+                tables.clear();
+                *p = StatementPhases {
+                    parse,
+                    parse_before_start: parse,
+                    tables,
+                    ..StatementPhases::default()
+                };
+            },
+        )
+        .unwrap_or_else(|| {
+            Arc::new(Mutex::new(StatementPhases {
+                parse,
+                parse_before_start: parse,
+                ..StatementPhases::default()
+            }))
+        });
         self.statement_observation = Some(StatementObservation {
             sql: shared_sql,
             text,
@@ -368,22 +477,14 @@ impl Session {
             original_table_hints: Vec::new(),
             binding: Default::default(),
             kv_exec_counter: Default::default(),
-            cop_stats: Arc::new(
-                tidb_executor::statement_cop_stats::StatementCopStats::with_ru_details(Arc::clone(
-                    &ru_details,
-                )),
-            ),
+            cop_stats,
             ru_details,
             exec_details,
             ruv2_metrics,
             record_last_query: false,
             crucial: false,
             select_kind_select: false,
-            phases: Arc::new(Mutex::new(StatementPhases {
-                parse,
-                parse_before_start: parse,
-                ..StatementPhases::default()
-            })),
+            phases,
         });
         self.publish_statement_kv_context();
         self.attach_and_register_top_sql_info();
@@ -473,10 +574,16 @@ impl Session {
                 // The session sets its transaction's group per statement
                 // itself (`SessionTransaction::set_resource_group_name`).
                 resource_group_name: None,
-                allow_shared_lock_upgrade: self
-                    .vars
-                    .system_value(tidb_vardef::tidb_vars::TIDB_ENABLE_SHARED_LOCK_UPGRADE)
-                    .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value)),
+                allow_shared_lock_upgrade: {
+                    static IDX: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+                    let idx = *IDX.get_or_init(|| {
+                        tidb_variable::sysvar::sys_var_index_lookup(
+                            tidb_vardef::tidb_vars::TIDB_ENABLE_SHARED_LOCK_UPGRADE,
+                        )
+                    });
+                    idx.and_then(|i| self.vars.system_value_at(i).ok())
+                        .is_some_and(|value| tidb_vardef::option_values::tidb_opt_on(&value))
+                },
             };
         });
     }
@@ -531,11 +638,26 @@ impl Session {
         if self.routed_statement_observation_depth != 0 {
             return;
         }
-        let ru_details = Arc::new(tikv_client::RuDetails::new());
+        let slot = self.reusable_observation_slot;
+        let ru_details = recycle_arc(
+            self.reusable_observation_cells[slot]
+                .as_mut()
+                .and_then(|c| c.ru_details.take()),
+            |ru| *ru = tikv_client::RuDetails::new(),
+        )
+        .unwrap_or_else(|| Arc::new(tikv_client::RuDetails::new()));
         // Go testkit's `MustQueryWithContext(ctx, ...)` runs `ExecuteStmt`
         // on the test's ctx, past no server door: that ctx's
         // `util.ExecDetailsKey` value is the statement's.
-        let exec_details = self.ctx_exec_details.take().unwrap_or_default();
+        let exec_details = self.ctx_exec_details.take().unwrap_or_else(|| {
+            recycle_arc(
+                self.reusable_observation_cells[slot]
+                    .as_mut()
+                    .and_then(|c| c.exec_details.take()),
+                |ed| *ed = tikv_client::util::ExecDetails::default(),
+            )
+            .unwrap_or_default()
+        });
         let text = self.statement_text(sql);
         let (normalized, digest) = match prepared {
             Some((norm, dig)) if text.as_ref() == &**sql => (Arc::clone(norm), dig.clone()),
@@ -648,12 +770,19 @@ impl Session {
         {
             return;
         }
-        let user = self.top_ru_user();
         if let Some(observation) = &mut self.statement_observation {
             if observation.label.is_empty()
                 && stmt.label() != "Execute"
                 && !matches!(stmt, Stmt::Dml(_) | Stmt::Query(_))
             {
+                let user = if tidb_topsql_state::top_profiling_enabled() {
+                    self.vars
+                        .current_user
+                        .clone()
+                        .filter(|identity| identity.contains('@'))
+                } else {
+                    None
+                };
                 // SET is the administrative fast plan in Go's IsFastPlan.
                 let fast = matches!(stmt, Stmt::Session(session_stmt) if matches!(
                     &**session_stmt,
@@ -859,13 +988,17 @@ impl Session {
         self.publish_statement_observation_inner(succeeded, affected_rows, result_rows, error);
         // Go `LazyInfo` renders the plan's encodings only while the
         // statement finishes (the summary and the slow log, just
-        // published): the process row's source, which holds the statement's
-        // context, goes with them, rather than keeping that context (and its
-        // cached slot) for two more statements.
-        self.process_plan_info
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .plan_source = None;
+        // published): the process row's sources, which hold the statement's
+        // context and plan `Arc`, go with them, rather than keeping them alive
+        // across subsequent statements (and forcing `make_unique` plan clones).
+        {
+            let mut plan = self
+                .process_plan_info
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            plan.plan_source = None;
+            plan.plan_hints = None;
+        }
     }
 
     fn publish_statement_observation_inner(
@@ -897,14 +1030,13 @@ impl Session {
         {
             observation.cop_stats.merge_commit_details(&commit_details);
         }
-        observation.cop_stats.with_exec_details(|details| match details {
-            Some(details) => {
-                tidb_executor::exec_stmt_observation::ExecStmtObservation::register_commit_runtime_stats(self, details)
+        observation.cop_stats.with_exec_details(|details| {
+            if let Some(details) = details {
+                tidb_executor::exec_stmt_observation::ExecStmtObservation::register_commit_runtime_stats(
+                    self,
+                    details,
+                );
             }
-            None => tidb_executor::exec_stmt_observation::ExecStmtObservation::register_commit_runtime_stats(
-                self,
-                &tidb_execdetails::exec_details::ExecDetails::default(),
-            ),
         });
         // Go observes compiled statements, not a parser failure without an AST.
         if observation.label.is_empty() {
@@ -943,6 +1075,18 @@ impl Session {
         if compiled {
             self.log_stmt(&observation);
         }
+        drop(phases);
+        // Recycle the observation's heap-allocated Arcs into the current slot
+        // and advance to the alternating slot for the next statement.
+        let slot = self.reusable_observation_slot;
+        self.reusable_observation_cells[slot] = Some(ReusableObservationCells {
+            ru_details: Some(observation.ru_details),
+            exec_details: Some(observation.exec_details),
+            ruv2_metrics: Some(observation.ruv2_metrics),
+            cop_stats: Some(observation.cop_stats),
+            phases: Some(observation.phases),
+        });
+        self.reusable_observation_slot = 1 - slot;
     }
 }
 
@@ -1381,6 +1525,18 @@ impl tidb_executor::exec_stmt_observation::ExecStmtObservation for Session {
             .clone()
     }
 
+    fn plan_cache_unqualified_str(&self) -> std::borrow::Cow<'_, str> {
+        let guard = self
+            .statement_plan_cache_unqualified
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_empty() {
+            std::borrow::Cow::Borrowed("")
+        } else {
+            std::borrow::Cow::Owned(guard.clone())
+        }
+    }
+
     fn sql_tikv_cpu_time(&self) -> i64 {
         self.sql_cpu_usages.get_cpu_usages().tikv_cpu_time
     }
@@ -1393,7 +1549,9 @@ impl tidb_executor::exec_stmt_observation::ExecStmtObservation for Session {
         self.prepared_params.as_deref()
     }
 
-    fn previous_summary_statement(&mut self) -> &mut Option<(String, tidb_parser::Digest)> {
+    fn previous_summary_statement(
+        &mut self,
+    ) -> &mut Option<(tidb_variable::vars::PrevStmtText, tidb_parser::Digest)> {
         &mut self.previous_summary_statement
     }
 

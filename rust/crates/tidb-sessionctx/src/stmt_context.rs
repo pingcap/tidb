@@ -1161,7 +1161,7 @@ impl std::ops::DerefMut for StmtContext {
 pub struct RunawayDeriver {
     pub manager: Arc<dyn tidb_kv::RunawayCheckerDeriver>,
     /// Go `ExecStmt.OriginText()`.
-    pub original_sql: String,
+    pub original_sql: Arc<str>,
     /// Go `SessionVars.StartTime`.
     pub start_time: std::time::SystemTime,
 }
@@ -1197,6 +1197,22 @@ impl StatementRunaway {
     #[must_use]
     pub fn checker(&self) -> Option<Arc<dyn tidb_kv::RunawayChecker>> {
         self.checker.get().cloned().flatten()
+    }
+
+    /// Resets every field in place when the session is the sole owner
+    /// (`Arc::get_mut`), avoiding a per-statement heap allocation.
+    pub fn reset_in_place(
+        &mut self,
+        normalized_sql: Arc<str>,
+        sql_digest: Arc<str>,
+        deriver: Option<RunawayDeriver>,
+    ) {
+        self.sql_digest = sql_digest;
+        self.normalized_sql = normalized_sql;
+        self.plan_digest.take();
+        self.deriver = deriver;
+        self.checker.take();
+        self.switch_group.take();
     }
 }
 
@@ -9559,7 +9575,7 @@ mod tests {
             }
             let deriver = RunawayDeriver {
                 manager: Arc::new(Deriving { derived, answer }),
-                original_sql: String::new(),
+                original_sql: Arc::from(""),
                 start_time: std::time::SystemTime::UNIX_EPOCH,
             };
             StmtContext::for_query_with_session(
