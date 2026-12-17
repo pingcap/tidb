@@ -49,9 +49,7 @@ import (
 	"github.com/pingcap/tidb/pkg/session/sessionapi"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
-	"github.com/pingcap/tidb/pkg/tablecodec"
 	util2 "github.com/pingcap/tidb/pkg/util"
-	"github.com/pingcap/tidb/pkg/util/codec"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
@@ -1107,11 +1105,6 @@ func (w *GCWorker) doUnsafeDestroyRangeRequest(
 		return errors.Trace(err)
 	}
 
-	req := tikvrpc.NewRequest(tikvrpc.CmdUnsafeDestroyRange, &kvrpcpb.UnsafeDestroyRangeRequest{
-		StartKey: startKey,
-		EndKey:   endKey,
-	}, kvrpcpb.Context{DiskFullOpt: kvrpcpb.DiskFullOpt_AllowedOnAlmostFull})
-
 	var wg sync.WaitGroup
 	errChan := make(chan error, len(stores))
 
@@ -1122,6 +1115,10 @@ func (w *GCWorker) doUnsafeDestroyRangeRequest(
 		go func() {
 			defer wg.Done()
 
+			req := tikvrpc.NewRequest(tikvrpc.CmdUnsafeDestroyRange, &kvrpcpb.UnsafeDestroyRangeRequest{
+				StartKey: startKey,
+				EndKey:   endKey,
+			}, kvrpcpb.Context{DiskFullOpt: kvrpcpb.DiskFullOpt_AllowedOnAlmostFull})
 			resp, err1 := w.tikvStore.GetTiKVClient().SendRequest(ctx, address, req, unsafeDestroyRangeTimeout)
 			if err1 == nil {
 				if resp == nil || resp.Resp == nil {
@@ -1866,7 +1863,7 @@ func doGCPlacementRules(se sessionapi.Session, _ uint64,
 	}
 
 	if err := infosync.DeleteTiFlashPlacementRules(context.Background(), physicalTableIDs); err != nil {
-		logutil.BgLogger().Error("delete placement rules failed", zap.Error(err), zap.Int64s("tableIDs", physicalTableIDs))
+		return err
 	}
 	bundles := make([]*placement.Bundle, 0, len(physicalTableIDs))
 	for _, id := range physicalTableIDs {
@@ -1936,7 +1933,7 @@ func (w *GCWorker) doGCLabelRules(dr util.DelRangeTask) (err error) {
 			return
 		}
 
-		ruleIDs = getGCRules(append(physicalTableIDs, historyJob.TableID), rules)
+		ruleIDs = getGCRules(w.store.GetCodec(), append(physicalTableIDs, historyJob.TableID), rules)
 		patch := label.NewRulePatch([]*label.Rule{}, ruleIDs)
 		err = infosync.UpdateLabelRules(context.TODO(), patch)
 	}
@@ -1988,11 +1985,10 @@ func (w *GCWorker) doGCAffinityGroups(ctx context.Context, se sessionapi.Session
 	return errors.Trace(affinity.DeleteGroups(ctx, groupIDs))
 }
 
-func getGCRules(ids []int64, rules map[string]*label.Rule) []string {
+func getGCRules(tikvCodec tikv.Codec, ids []int64, rules map[string]*label.Rule) []string {
 	oldRange := make(map[string]struct{})
 	for _, id := range ids {
-		startKey := hex.EncodeToString(codec.EncodeBytes(nil, tablecodec.GenTablePrefix(id)))
-		endKey := hex.EncodeToString(codec.EncodeBytes(nil, tablecodec.GenTablePrefix(id+1)))
+		startKey, endKey := label.EncodeTableRange(tikvCodec, id)
 		oldRange[startKey+endKey] = struct{}{}
 	}
 

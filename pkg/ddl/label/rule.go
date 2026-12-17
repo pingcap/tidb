@@ -182,19 +182,11 @@ func (r *Rule) Reset(tikvCodec tikv.Codec, dbName, tableName, partName string, i
 	r.RuleType = ruleType
 	dataSlice := make([]any, 0, len(ids))
 	slices.Sort(ids)
-	for i := range ids {
-		var startKey, endKey []byte
-		if useKeyspace {
-			// Label rules are consumed as region boundary keys, so V2 must encode
-			// the whole outer key instead of prefixing a mem-encoded table key.
-			startKey, endKey = tikvCodec.EncodeRegionRange(tablecodec.GenTablePrefix(ids[i]), tablecodec.GenTablePrefix(ids[i]+1))
-		} else {
-			startKey = codec.EncodeBytes(nil, tablecodec.GenTablePrefix(ids[i]))
-			endKey = codec.EncodeBytes(nil, tablecodec.GenTablePrefix(ids[i]+1))
-		}
+	for _, id := range ids {
+		startKey, endKey := EncodeTableRange(tikvCodec, id)
 		data := map[string]string{
-			"start_key": hex.EncodeToString(startKey),
-			"end_key":   hex.EncodeToString(endKey),
+			"start_key": startKey,
+			"end_key":   endKey,
 		}
 		dataSlice = append(dataSlice, data)
 	}
@@ -205,6 +197,19 @@ func (r *Rule) Reset(tikvCodec tikv.Codec, dbName, tableName, partName string, i
 		r.Index = RuleIndexPartition
 	}
 	return r
+}
+
+// EncodeTableRange returns the hex-encoded bounds of a table or partition label rule.
+func EncodeTableRange(tikvCodec tikv.Codec, id int64) (startKey, endKey string) {
+	start, end := tablecodec.GenTablePrefix(id), tablecodec.GenTablePrefix(id+1)
+	if UseKeyspaceAwareRules(tikvCodec) {
+		// Label rules are consumed as region boundary keys, so V2 must encode
+		// the whole outer key instead of prefixing a mem-encoded table key.
+		start, end = tikvCodec.EncodeRegionRange(start, end)
+	} else {
+		start, end = codec.EncodeBytes(nil, start), codec.EncodeBytes(nil, end)
+	}
+	return hex.EncodeToString(start), hex.EncodeToString(end)
 }
 
 // NewRulePatch returns a patch of rules which need to be set or deleted.
