@@ -84,7 +84,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &self,
     ) -> Option<std::sync::Arc<tidb_infoschema::table_source::LatestIndexSchema>> {
         match &self.latest_info_schema {
-            Some(source) => Some(source.latest().latest_index_schema()),
+            Some(source) => Some(source.latest_index_schema()),
             None => Some(self.catalog.inner().lock().ok()?.latest_index_schema()),
         }
     }

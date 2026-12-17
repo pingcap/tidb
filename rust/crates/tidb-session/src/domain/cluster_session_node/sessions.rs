@@ -1720,6 +1720,10 @@ impl crate::LatestInfoSchema for NodeLatestInfoSchema {
         self.catalog.get_latest()
     }
 
+    fn latest_index_schema(&self) -> Arc<tidb_infoschema::table_source::LatestIndexSchema> {
+        self.catalog.latest_index_schema()
+    }
+
     fn table_from_meta(
         &self,
         info: &tidb_model::TableInfo,

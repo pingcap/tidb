@@ -382,6 +382,13 @@ impl InfoCache {
         self.published.load().schema_meta_version()
     }
 
+    /// The index view of [`Self::get_latest`], read without taking a copy
+    /// of a v2 schema.
+    #[must_use]
+    pub fn latest_index_schema(&self) -> Arc<tidb_infoschema::table_source::LatestIndexSchema> {
+        self.published.load().latest_index_schema()
+    }
+
     /// Go `InfoCache.GetLatest`: the `InfoSchema` in force now.
     #[must_use]
     pub fn get_latest(&self) -> Arc<SessionExtendedInfoSchema> {
