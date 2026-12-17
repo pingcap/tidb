@@ -216,15 +216,9 @@ insert into t_avg_precision values (1.000), (1.001);
 select avg(b), avg(distinct b), avg(b) > 1.0006 as above_threshold from t_avg_precision;
 drop table t_avg_precision;
 
-# Reject an AVG result that cannot fit in a physical column, even on an empty table.
-set div_precision_increment = 30;
+# At DPI 5, DECIMAL(65,15) fits both the 50 integer digits and the AVG scale.
 create table t_mv_avg_wide (id int primary key, a int not null, b decimal(60,10) not null);
 create materialized view log on t_mv_avg_wide (id, a, b);
---error 8200
-create materialized view mv_avg_wide (a, av, s, n) refresh fast as
-select a, avg(b), sum(b), count(*) from t_mv_avg_wide group by a;
-
-# At DPI 5, DECIMAL(65,15) fits both the 50 integer digits and the AVG scale.
 set div_precision_increment = 5;
 insert into t_mv_avg_wide values
     (1, 1, 100000000000000000000000000000000000),
@@ -245,6 +239,51 @@ select a, avg(b) from t_mv_avg_wide group by a order by a;
 drop materialized view mv_avg_wide;
 drop materialized view log on t_mv_avg_wide;
 drop table t_mv_avg_wide;
+
+# The MV can be created empty even though its AVG column has fewer integer digits than SUM.
+set div_precision_increment = 4;
+create table t_mv_avg_range (id int primary key, a int not null, b decimal(65,3) not null);
+create materialized view log on t_mv_avg_range (id, a, b);
+create materialized view mv_avg_range (a, av, s, n) refresh fast as
+select a, avg(b), sum(b), count(*) from t_mv_avg_range group by a;
+select column_name, column_type from information_schema.columns
+where table_schema='test' and table_name='mv_avg_range' and column_name in ('av', 's') order by ordinal_position;
+
+insert into t_mv_avg_range values (1, 1, 1);
+refresh materialized view mv_avg_range fast;
+set @avg_range_mv_id = (select tidb_table_id from information_schema.tables where table_schema='test' and table_name='mv_avg_range');
+set @avg_range_read_tso = (select LAST_SUCCESS_READ_TSO from mysql.tidb_mview_refresh_info where MVIEW_ID=@avg_range_mv_id);
+# This 59-digit value fits the source and SUM but exceeds the AVG column's 58 integer digits.
+update t_mv_avg_range set b = concat('1', repeat('0', 58)) where id = 1;
+set @avg_range_sql_mode = @@sql_mode;
+set sql_mode = '';
+--error 1690
+refresh materialized view mv_avg_range fast;
+select * from mv_avg_range;
+select LAST_SUCCESS_READ_TSO=@avg_range_read_tso as watermark_preserved from mysql.tidb_mview_refresh_info where MVIEW_ID=@avg_range_mv_id;
+
+--error 1690
+refresh materialized view mv_avg_range complete delta apply;
+--error 1690
+refresh materialized view mv_avg_range complete in place;
+--error 1690,1105
+refresh materialized view mv_avg_range complete out of place;
+--replace_regex /^(1690|1105)$/<code>/ /^Value conversion failed for column 'av'\. .*Reason: \[types:1690\](.*)\.$/${1}/
+show errors;
+select * from mv_avg_range;
+select LAST_SUCCESS_READ_TSO=@avg_range_read_tso as watermark_preserved from mysql.tidb_mview_refresh_info where MVIEW_ID=@avg_range_mv_id;
+
+set sql_mode = @avg_range_sql_mode;
+# On TiKV the build can wrap the target column overflow in an IMPORT INTO error.
+--error 1690,1105
+create materialized view mv_avg_range_failed (a, av, s, n) refresh fast as
+select a, avg(b), sum(b), count(*) from t_mv_avg_range group by a;
+--replace_regex /^(1690|1105)$/<code>/ /^Value conversion failed for column 'av'\. .*Reason: \[types:1690\](.*)\.$/${1}/
+show errors;
+select count(*) from information_schema.tables where table_schema='test' and table_name='mv_avg_range_failed';
+drop materialized view mv_avg_range;
+drop materialized view log on t_mv_avg_range;
+drop table t_mv_avg_range;
 
 # AVG rounds this quotient to zero at scale 30. Rounding at scale 31 first would give 1e-30.
 # The defining query, initial build, FAST and every COMPLETE mode must agree.
