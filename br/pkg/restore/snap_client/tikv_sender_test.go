@@ -34,7 +34,7 @@ import (
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/testutils"
-	"github.com/tikv/pd/client/pkg/circuitbreaker"
+	"github.com/tikv/pd/client/circuitbreaker"
 )
 
 func newPartitionID(ids []int64) *model.PartitionInfo {
