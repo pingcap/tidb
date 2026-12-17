@@ -11162,6 +11162,7 @@ dependencies = [
  "tidb-ast",
  "tidb-cgroup",
  "tidb-datatype",
+ "tidb-dbterror",
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-intest",
@@ -11170,6 +11171,7 @@ dependencies = [
  "tidb-memory",
  "tidb-model",
  "tidb-sqlkiller",
+ "tidb-terror",
  "tidb-tracing",
 ]
 

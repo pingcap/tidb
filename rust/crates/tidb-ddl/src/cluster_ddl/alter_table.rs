@@ -338,6 +338,25 @@ pub(crate) fn alter_table_charset_and_collate<S: MetaSnapshot>(
         )? {
             return Ok(already_satisfied(detail));
         }
+        // Go: "Combined ALTER reaches its actual column states in the
+        // owner's batch."
+        if *overwrite_columns && !multi_schema {
+            for column in stored.columns.iter_deref() {
+                let column = column.read();
+                if !is_column_affected_by_charset_conversion(&column, &probe.charset, &probe.collate) {
+                    continue;
+                }
+                let masked = catalog
+                    .masking_policy_by_table_column(&tidb_gocontext::Context::background(), stored.id, column.id)
+                    .map_err(DdlPlanError::from_mysql_error)?
+                    .is_some();
+                if masked {
+                    return Err(super::modify_column::unsupported_modify_column(
+                        "masked column charset/collation change is forbidden",
+                    ));
+                }
+            }
+        }
         (
             ActionType::ACTION_MODIFY_TABLE_CHARSET_AND_COLLATE,
             schema,
@@ -351,6 +370,10 @@ pub(crate) fn alter_table_charset_and_collate<S: MetaSnapshot>(
             ))),
         )
     };
+    tidb_failpoint::inject_call(
+        "github.com/pingcap/tidb/pkg/ddl/beforeSubmitModifyTableCharsetAndCollateJob",
+        &mut (),
+    );
     finish_alter_table_job(
         catalog,
         job_context,
@@ -361,6 +384,18 @@ pub(crate) fn alter_table_charset_and_collate<S: MetaSnapshot>(
         warnings,
         shared_policy,
     )
+}
+
+/// Go `isColumnAffectedByCharsetConversion`.
+fn is_column_affected_by_charset_conversion(
+    column: &tidb_model::ColumnInfo,
+    to_charset: &str,
+    to_collate: &str,
+) -> bool {
+    column.state == SchemaState::PUBLIC
+        && column.field_type.has_charset()
+        && (!column.field_type.charset_name().eq_ignore_ascii_case(to_charset)
+            || !column.field_type.collation_name().eq_ignore_ascii_case(to_collate))
 }
 
 /// Go `executor.AlterColumn`: the typed arguments through job construction.
@@ -2072,6 +2107,33 @@ pub(super) fn plan_persisted_alter_table_job_step(
             .map_err(|error| cancel_ddl_job(active, error))?;
             if let Some(step) = revertible_point(active) {
                 return Ok(step);
+            }
+            // Go: preceding DROP sub-jobs have already made their columns
+            // non-public in this transaction; the policy check runs before
+            // the conversion is written.
+            if overwrite {
+                let affected: Vec<i64> = info
+                    .columns
+                    .iter_deref()
+                    .filter(|column| {
+                        is_column_affected_by_charset_conversion(&column.read(), &charset, &collate)
+                    })
+                    .map(|column| column.read().id)
+                    .collect();
+                if !affected.is_empty() {
+                    let policies = super::masking_policy::get_masking_policies_by_table_id_from_sys_table(
+                        txn, info.id,
+                    )
+                    .map_err(DdlPlanError::from_mysql_error)?;
+                    if policies.iter().any(|policy| affected.contains(&policy.column_id)) {
+                        return Err(cancel_ddl_job(
+                            active,
+                            super::modify_column::unsupported_modify_column(
+                                "masked column charset/collation change is forbidden",
+                            ),
+                        ));
+                    }
+                }
             }
             info = probe;
             if let AlterColumnOutcome::AlreadySatisfied(_) = outcome {

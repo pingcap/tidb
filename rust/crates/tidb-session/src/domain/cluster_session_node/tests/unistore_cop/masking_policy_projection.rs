@@ -1736,6 +1736,37 @@ fn masking_policy_fast_path_representations() {
         let expected: Vec<&str> = if suffix == " where id = 1" { vec!["2 XX"] } else { vec!["2 XX", "3 XX"] };
         assert_eq!(text(&mut tk, &sql), expected, "{sql}");
     }
+    // Go subtest "nullable_bit" (0a8ebe407b): a BIT policy that returns the
+    // column as an integer answers the column's bytes in every read path.
+    run(&mut tk, "create table t_repr_nullable_bit(id int primary key, c bit(9), wide bit(64))");
+    run(&mut tk, "insert into t_repr_nullable_bit values (1, 1, x'8000000000000000'), (2, 0, 0), (3, null, null)");
+    run(&mut tk, "create masking policy p_repr_nullable_bit on t_repr_nullable_bit(c) as case when c <> 0 then c end enable");
+    run(&mut tk, "create masking policy p_repr_wide_bit on t_repr_nullable_bit(wide) as case when wide <> 0 then wide end enable");
+    let first: [Option<Vec<u8>>; 2] = [Some(vec![0, 1]), Some(vec![0x80, 0, 0, 0, 0, 0, 0, 0])];
+    for (suffix, plan_type, ids) in [
+        ("", "Projection", &[1_i64, 2, 3][..]),
+        (" where id = 1", "Point_Get", &[1][..]),
+        (" where id = 2", "Point_Get", &[2][..]),
+        (" where id in (1, 2, 3)", "Batch_Point_Get", &[1, 2, 3][..]),
+    ] {
+        let sql = format!("select id, c, wide from t_repr_nullable_bit{suffix}");
+        let plan = text(&mut tk, &format!("explain format = 'brief' {sql}"));
+        assert!(plan[0].starts_with(plan_type), "{sql}: {plan:?}");
+        let fields = outcome(&mut tk, &sql).fields;
+        assert_eq!(fields[1].split_whitespace().take(2).collect::<Vec<_>>(), ["Bit", "Some(9)"], "{sql}");
+        assert_eq!(fields[2].split_whitespace().take(2).collect::<Vec<_>>(), ["Bit", "Some(64)"], "{sql}");
+        let mut got: Vec<(i64, [Option<Vec<u8>>; 2])> = rows(&mut tk, &sql)
+            .into_iter()
+            .map(|row| {
+                let bits = [1, 2].map(|i| (!row[i].is_null()).then(|| row[i].go_bytes().to_vec()));
+                (row[0].get_int64(), bits)
+            })
+            .collect();
+        got.sort_by_key(|(id, _)| *id);
+        let want: Vec<(i64, [Option<Vec<u8>>; 2])> =
+            ids.iter().map(|&id| (id, if id == 1 { first.clone() } else { [None, None] })).collect();
+        assert_eq!(got, want, "{sql}");
+    }
 }
 
 /// Go `TestMaskingPolicyPreparedCastBeforePolicy`.

@@ -192,7 +192,7 @@ fn masking_policy_statements_check_and_store_like_go() {
     // same-shape MODIFY reaches the job.
     assert_eq!(
         refused(&mut session, "alter table t modify column c_new varchar(30)"),
-        "8200|Unsupported modify column: masked column type/length/precision change is forbidden"
+        "8200|Unsupported modify column: masked column type/length/precision/charset/collation change is forbidden"
     );
     run(&mut session, "alter table t modify column c_new varchar(20) not null");
     assert_eq!(
@@ -262,7 +262,7 @@ fn ddl_jobs_keep_masking_policies_in_step_like_go() {
     // policy after each job.
     let columns = "select policy_name, column_name, expression from mysql.tidb_masking_policy";
     let forbidden =
-        "8200|Unsupported modify column: masked column type/length/precision change is forbidden";
+        "8200|Unsupported modify column: masked column type/length/precision/charset/collation change is forbidden";
     assert_eq!(refused(&mut session, "alter table d2.h3 modify column a char(5)"), forbidden);
     assert_eq!(text(&mut session, columns), ["p1|a|UPPER(`a`)"]);
     run(&mut session, "alter table d2.h3 modify column a varchar(10) not null");
@@ -322,7 +322,7 @@ fn test_masking_policy_modify_column_guard() {
     ] {
         assert_eq!(
             refused(&mut session, sql),
-            "8200|Unsupported modify column: masked column type/length/precision change is forbidden",
+            "8200|Unsupported modify column: masked column type/length/precision/charset/collation change is forbidden",
             "{sql}"
         );
     }
@@ -336,7 +336,7 @@ fn test_masking_policy_modify_column_guard() {
     run(&mut session, "create masking policy pe on t_g(e) as e");
     assert_eq!(
         refused(&mut session, "alter table t_g modify column e decimal(10,3)"),
-        "8200|Unsupported modify column: masked column type/length/precision change is forbidden"
+        "8200|Unsupported modify column: masked column type/length/precision/charset/collation change is forbidden"
     );
     run(&mut session, "alter table t_g modify column e decimal(10,2) not null");
     // The submitter refuses: no MODIFY COLUMN job was queued (Go
@@ -390,7 +390,7 @@ fn test_masking_policy_created_before_queued_modify_column_runs() {
         release_tx.send(()).unwrap();
         let error = done.join().unwrap();
         assert!(
-            error.contains("masked column type/length/precision change is forbidden"),
+            error.contains("masked column type/length/precision/charset/collation change is forbidden"),
             "{sql}: {error}"
         );
         tk.must_query(
@@ -399,5 +399,390 @@ fn test_masking_policy_created_before_queued_modify_column_runs() {
         )
         .check(["c varchar(20)"]);
         tk.must_exec("admin check table t_queued_modify");
+    }
+}
+
+/// Go `TestMaskingPolicyModifyColumnGuard`'s charset subtests (59d225836e):
+/// a fresh stack and a testkit in the `test` schema.
+fn charset_stack(id: u64) -> (UnistoreClusterStack, crate::testkit::TestKit) {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = testkit(&stack, id);
+    tk.must_exec("create database if not exists test");
+    tk.must_exec("use test");
+    (stack, tk)
+}
+
+fn masked_column_refusal(error: Option<tidb_terror::MysqlError>, sql: &str) {
+    let error = error.unwrap_or_else(|| panic!("{sql} must fail"));
+    assert!(error.message.contains("masked column"), "{sql}: {}", error.message);
+}
+
+/// Go subtest `charset_collation_matrix`.
+#[test]
+fn test_masking_policy_modify_column_guard_charset_collation_matrix() {
+    let (_stack, mut tk) = charset_stack(2300);
+    tk.must_exec("create table t_indexed_charset(c varchar(20), key idx(c)) charset utf8 collate utf8_bin");
+    tk.must_exec("insert into t_indexed_charset values ('secret')");
+    tk.must_exec("create masking policy p_indexed_charset on t_indexed_charset(c) as mask_full(c collate utf8_bin)");
+    const MODIFY_CHARSET: &str = "modify column c varchar(20) charset utf8mb4 collate utf8mb4_bin";
+    tk.must_get_err_code(
+        &format!("alter table t_indexed_charset {MODIFY_CHARSET}"),
+        tidb_errno::errcode::ErrUnsupportedDDLOperation,
+    );
+    tk.must_query("select character_set_name, collation_name from information_schema.columns where table_schema='test' and table_name='t_indexed_charset'")
+        .check(["utf8 utf8_bin"]);
+    tk.must_query("select c from t_indexed_charset").check(["XXXXXX"]);
+    tk.must_exec("admin check table t_indexed_charset");
+
+    tk.must_exec("create table t_charset(id int primary key, c varchar(20), key idx(id)) charset utf8 collate utf8_bin");
+    tk.must_exec("insert into t_charset values (1, 'secret')");
+    tk.must_exec("create masking policy p_charset on t_charset(c) as mask_full(c)");
+    let check_rejected = |tk: &mut crate::testkit::TestKit, want: &str, clauses: &[&str]| {
+        let definition = tk.must_query("show create table t_charset").rows().to_vec();
+        const POLICY_SQL: &str = "select table_id, column_id, column_name, expression, status from mysql.tidb_masking_policy where policy_name='p_charset'";
+        let policy = tk.must_query(POLICY_SQL).rows().to_vec();
+        for clause in clauses {
+            let sql = format!("alter table t_charset {clause}");
+            masked_column_refusal(tk.exec_to_err(&sql), &sql);
+            assert_eq!(tk.must_query("show create table t_charset").rows(), definition, "{clause}");
+            assert_eq!(tk.must_query(POLICY_SQL).rows(), policy, "{clause}");
+            tk.must_query("select c from t_charset").check([want]);
+            tk.must_exec("admin check table t_charset");
+        }
+    };
+    const CHANGE_COLLATION: &str = "change column c renamed varchar(20) collate utf8_general_ci";
+    const CONVERT_CHARSET: &str = "convert to charset utf8mb4 collate utf8mb4_bin";
+    check_rejected(
+        &mut tk,
+        "XXXXXX",
+        &[
+            MODIFY_CHARSET,
+            "change column c renamed varchar(20) charset utf8mb4 collate utf8mb4_bin",
+            "modify column c varchar(20) collate utf8_general_ci",
+            CHANGE_COLLATION,
+            CONVERT_CHARSET,
+            "convert to charset utf8 collate utf8_general_ci",
+            "modify column c varchar(20) charset utf8mb4, add column d int",
+            "add column d int, convert to charset utf8mb4",
+            "convert to charset utf8mb4, modify column c varchar(20) charset utf8 collate utf8_bin",
+            "modify column c varchar(20) charset utf8mb4, convert to charset utf8 collate utf8_bin",
+            "convert to charset utf8mb4, default charset utf8 collate utf8_bin",
+            "convert to charset utf8mb4, convert to charset utf8 collate utf8_bin",
+        ],
+    );
+    tk.must_exec("alter table t_charset disable masking policy p_charset");
+    check_rejected(&mut tk, "secret", &[MODIFY_CHARSET, CHANGE_COLLATION, CONVERT_CHARSET]);
+    tk.must_exec("alter table t_charset drop masking policy p_charset");
+    tk.must_query("select c from t_charset").check(["secret"]);
+    tk.must_exec(&format!("alter table t_charset {CONVERT_CHARSET}"));
+    tk.must_exec("admin check table t_charset");
+}
+
+/// Go subtest `charset_allowed_changes`.
+#[test]
+fn test_masking_policy_modify_column_guard_charset_allowed_changes() {
+    let (_stack, mut tk) = charset_stack(2302);
+    tk.must_exec("create table t_allowed(c varchar(20), d int) charset utf8 collate utf8_bin");
+    tk.must_exec("insert into t_allowed values ('secret', 1)");
+    tk.must_exec("create masking policy p_allowed on t_allowed(c) as mask_full(c)");
+    tk.must_exec("alter table t_allowed change column c renamed varchar(20) charset utf8 collate utf8_bin");
+    tk.must_query("select renamed from t_allowed").check(["XXXXXX"]);
+    tk.must_exec("alter table t_allowed rename column renamed to c");
+    for sql in [
+        "alter table t_allowed modify column c varchar(20)",
+        "alter table t_allowed modify column c varchar(20) charset uTf8 collate UTF8_BIN",
+        "alter table t_allowed convert to charset utf8 collate utf8_bin",
+        "alter table t_allowed convert to charset utf8 collate utf8_bin, add column f int",
+        "alter table t_allowed modify column c varchar(20) charset utf8, add column e int",
+        "alter table t_allowed convert to charset utf8 collate utf8_bin, default charset utf8mb4 collate utf8mb4_bin",
+        "alter table t_allowed default charset utf8mb4 collate utf8mb4_bin",
+        "alter table t_allowed default collate utf8mb4_general_ci",
+    ] {
+        tk.must_exec(sql);
+        tk.must_query("select character_set_name, collation_name from information_schema.columns where table_schema='test' and table_name='t_allowed' and column_name='c'")
+            .check(["utf8 utf8_bin"]);
+        tk.must_query("select c from t_allowed").check(["XXXXXX"]);
+    }
+    // Go: "A matching table default does not make a column conversion a
+    // no-op."
+    tk.must_get_err_code(
+        "alter table t_allowed convert to charset utf8mb4 collate utf8mb4_general_ci",
+        tidb_errno::errcode::ErrUnsupportedDDLOperation,
+    );
+    tk.must_exec("alter table t_allowed disable masking policy p_allowed");
+    tk.must_get_err_code(
+        "alter table t_allowed convert to charset utf8mb4 collate utf8mb4_bin",
+        tidb_errno::errcode::ErrUnsupportedDDLOperation,
+    );
+    tk.must_exec("alter table t_allowed drop masking policy p_allowed");
+    tk.must_exec("alter table t_allowed modify column c varchar(20) charset utf8mb4 collate utf8mb4_bin");
+    tk.must_exec("alter table t_allowed convert to charset utf8mb4 collate utf8mb4_bin");
+    tk.must_query("select c from t_allowed").check(["secret"]);
+
+    // Go: "CONVERT changes only the unprotected character column d. Numeric
+    // and binary protected columns, and c's matching attributes, stay
+    // unchanged."
+    tk.must_exec("create table t_partial(n int, c varchar(20), d varchar(20) charset utf8, b varbinary(20)) charset utf8mb4 collate utf8mb4_bin");
+    tk.must_exec("insert into t_partial values (1, 'secret', 'public', 'binary')");
+    tk.must_exec("create masking policy p_partial_c on t_partial(c) as mask_full(c)");
+    tk.must_exec("create masking policy p_partial_n on t_partial(n) as n");
+    tk.must_exec("create masking policy p_partial_b on t_partial(b) as mask_full(b)");
+    tk.must_exec("alter table t_partial convert to charset utf8mb4 collate utf8mb4_bin");
+    tk.must_query("select n, c, d, b from t_partial").check(["1 XXXXXX public XXXXXX"]);
+    tk.must_query("select character_set_name, collation_name from information_schema.columns where table_schema='test' and table_name='t_partial' and column_name='d'")
+        .check(["utf8mb4 utf8mb4_bin"]);
+    tk.must_exec("alter table t_partial drop column c, convert to charset utf8mb4 collate utf8mb4_bin");
+    tk.must_query("select count(*) from mysql.tidb_masking_policy where policy_name='p_partial_c'").check(["0"]);
+    tk.must_exec("admin check table t_partial");
+}
+
+/// Go subtest `charset_no_affected_columns`: a conversion that changes no
+/// column never reads the policy table.
+#[test]
+fn test_masking_policy_modify_column_guard_charset_no_affected_columns() {
+    let (_stack, mut tk) = charset_stack(2304);
+    tk.must_exec("create table t_numeric_charset(n int) charset utf8mb4 collate utf8mb4_bin");
+    tk.must_exec("create table t_same_charset(c varchar(20) collate utf8mb4_general_ci) charset utf8mb4 collate utf8mb4_bin");
+    tk.must_exec("set @saved_ddl_error_count_limit = @@global.tidb_ddl_error_count_limit");
+    tk.must_exec("set global tidb_ddl_error_count_limit = 0");
+    let failpoint = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/mockMissingMaskingPolicySysTable",
+        "return(true)",
+    );
+    for table in ["t_numeric_charset", "t_same_charset"] {
+        tk.must_exec(&format!("alter table {table} convert to charset utf8mb4 collate utf8mb4_general_ci"));
+        tk.must_query(&format!(
+            "select table_collation from information_schema.tables where table_schema='test' and table_name='{table}'"
+        ))
+        .check(["utf8mb4_general_ci"]);
+    }
+    drop(failpoint);
+    tk.must_exec("set global tidb_ddl_error_count_limit = @saved_ddl_error_count_limit");
+}
+
+/// Go subtest `charset_owner_check`: admission saw no policy; only the
+/// owner's current-metadata check can reject the job after the policy is
+/// created.
+#[test]
+fn test_masking_policy_modify_column_guard_charset_owner_check() {
+    use tidb_goruntime::sync::Mutex;
+    for (n, (name, sql, hook, state, want)) in [
+        ("modify_charset", "modify column c varchar(20) charset utf8mb4 collate utf8mb4_bin", "beforeSubmitModifyColumnJob", "enable", "XXXXXX"),
+        ("change_collation", "change column c renamed varchar(20) collate utf8_general_ci", "beforeSubmitModifyColumnJob", "disable", "secret"),
+        ("convert_charset", "convert to charset utf8mb4 collate utf8mb4_bin", "beforeSubmitModifyTableCharsetAndCollateJob", "disable", "secret"),
+        ("convert_collation", "convert to charset utf8 collate utf8_general_ci", "beforeSubmitModifyTableCharsetAndCollateJob", "enable", "XXXXXX"),
+        ("convert_charset_multi", "add column d int, convert to charset utf8mb4 collate utf8mb4_bin", "beforeSubmitModifyTableCharsetAndCollateJob", "enable", "XXXXXX"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (stack, mut tk) = charset_stack(2310 + n as u64 * 2);
+        tk.must_exec("create table t_charset_owner(id int primary key, c varchar(20), key idx(id)) charset utf8 collate utf8_bin");
+        tk.must_exec("insert into t_charset_owner values (1, 'secret')");
+        let mut other = testkit(&stack, 2311 + n as u64 * 2);
+        other.must_exec("use test");
+        let (prepared_tx, prepared) = tidb_goruntime::chan::unbounded::<()>();
+        let (release_tx, release) = tidb_goruntime::chan::unbounded::<()>();
+        let (prepared_tx, release) = (Mutex::new(prepared_tx), Mutex::new(release));
+        let hold = tidb_failpoint::enable_call_for_test(&format!("github.com/pingcap/tidb/pkg/ddl/{hook}"), move |_| {
+            prepared_tx.lock().unwrap().send(()).unwrap();
+            let _ = release.lock().unwrap().recv();
+        });
+        let statement = format!("alter table t_charset_owner {sql}");
+        let done = std::thread::spawn(move || other.exec_to_err(&statement));
+        prepared.recv_timeout(std::time::Duration::from_secs(30)).unwrap_or_else(|_| panic!("{name}: the job is built"));
+        tk.must_exec(&format!("create masking policy p_charset_owner on t_charset_owner(c) as mask_full(c) {state}"));
+        let definition = tk.must_query("show create table t_charset_owner").rows().to_vec();
+        const POLICY_SQL: &str = "select table_id, column_id, column_name, expression, status from mysql.tidb_masking_policy where policy_name='p_charset_owner'";
+        let policy = tk.must_query(POLICY_SQL).rows().to_vec();
+        release_tx.send(()).unwrap();
+        masked_column_refusal(done.join().unwrap(), name);
+        drop(hold);
+        assert_eq!(tk.must_query("show create table t_charset_owner").rows(), definition, "{name}");
+        assert_eq!(tk.must_query(POLICY_SQL).rows(), policy, "{name}");
+        tk.must_query("select c from t_charset_owner").check([want]);
+        tk.must_exec("admin check table t_charset_owner");
+        tk.must_exec("alter table t_charset_owner drop masking policy p_charset_owner");
+        tk.must_query("select c from t_charset_owner").check(["secret"]);
+    }
+}
+
+/// Go subtest `charset_drop_in_progress`: a column in a running DROP is no
+/// longer public, so CONVERT neither checks nor converts it.
+#[test]
+fn test_masking_policy_modify_column_guard_charset_drop_in_progress() {
+    use tidb_goruntime::sync::Mutex;
+    for (n, state) in ["enable", "disable"].into_iter().enumerate() {
+        let (stack, mut tk) = charset_stack(2330 + n as u64 * 3);
+        tk.must_exec("create table t_drop_charset(c varchar(20), d varchar(20), key idx(d)) charset utf8 collate utf8_bin");
+        tk.must_exec("insert into t_drop_charset values ('secret', 'public')");
+        tk.must_exec(&format!("create masking policy p_drop_charset on t_drop_charset(c) as mask_full(c) {state}"));
+        let mut drop_tk = testkit(&stack, 2331 + n as u64 * 3);
+        let mut convert_tk = testkit(&stack, 2332 + n as u64 * 3);
+        drop_tk.must_exec("use test");
+        convert_tk.must_exec("use test");
+        let (paused_tx, paused) = tidb_goruntime::chan::unbounded::<()>();
+        let (release_tx, release) = tidb_goruntime::chan::unbounded::<()>();
+        let (admitted_tx, admitted) = tidb_goruntime::chan::unbounded::<()>();
+        let once = std::sync::atomic::AtomicBool::new(false);
+        let (paused_tx, release) = (Mutex::new(paused_tx), Mutex::new(release));
+        let _pause = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/onDropColumnStateWriteOnly", move |_| {
+            if !once.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                paused_tx.lock().unwrap().send(()).unwrap();
+                let _ = release.lock().unwrap().recv();
+            }
+        });
+        let admitted_tx = Mutex::new(admitted_tx);
+        let _admit = tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/beforeSubmitModifyTableCharsetAndCollateJob",
+            move |_| {
+                let _ = admitted_tx.lock().unwrap().send(());
+            },
+        );
+        let drop_done = std::thread::spawn(move || drop_tk.exec_to_err("alter table t_drop_charset drop column c"));
+        paused.recv_timeout(std::time::Duration::from_secs(30)).expect("DROP reaches write-only");
+        let (_, table) = stack.factory.catalog.get_latest().table_info_by_name("test", "t_drop_charset").unwrap();
+        let state = tidb_model::column::find_column_info(&table.read().columns, "c").unwrap().read().state;
+        assert_eq!(state, tidb_model::SchemaState::WRITE_ONLY);
+        tk.must_query("select count(*) from mysql.tidb_masking_policy where policy_name='p_drop_charset'").check(["1"]);
+        let convert_done = std::thread::spawn(move || {
+            convert_tk.exec_to_err("alter table t_drop_charset convert to charset utf8mb4 collate utf8mb4_bin")
+        });
+        // Go: release the DROP once CONVERT is admitted (or has returned).
+        let _ = admitted.recv_timeout(std::time::Duration::from_secs(30));
+        release_tx.send(()).unwrap();
+        assert!(drop_done.join().unwrap().is_none(), "{state}: DROP fails");
+        let convert_error = convert_done.join().unwrap();
+        assert!(convert_error.is_none(), "{state}: {:?}", convert_error.map(|error| error.message));
+        tk.must_query("select d from t_drop_charset").check(["public"]);
+        tk.must_query("select column_name, character_set_name, collation_name from information_schema.columns where table_schema='test' and table_name='t_drop_charset'")
+            .check(["d utf8mb4 utf8mb4_bin"]);
+        tk.must_query("select count(*) from mysql.tidb_masking_policy where policy_name='p_drop_charset'").check(["0"]);
+        tk.must_exec("admin check table t_drop_charset");
+    }
+}
+
+/// Go subtest `charset_drop_convert`: in a combined ALTER the owner checks
+/// CONVERT at publication; a preceding DROP takes its column out of scope, a
+/// later one does not, and a rejection rolls back the whole ALTER.
+#[test]
+fn test_masking_policy_modify_column_guard_charset_drop_convert() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (_stack, mut tk) = charset_stack(2340);
+    tk.must_exec("create table t_drop_convert(c varchar(20), d varchar(20), key idx_c(c), key idx_d(d)) charset utf8 collate utf8_bin");
+    tk.must_exec("insert into t_drop_convert values ('secret', 'public')");
+    tk.must_exec("create masking policy p_drop_convert on t_drop_convert(c) as mask_full(c)");
+    let mut definition = tk.must_query("show create table t_drop_convert").rows().to_vec();
+    const POLICY_SQL: &str = "select policy_name, table_id, column_id, column_name, status from mysql.tidb_masking_policy where db_name='test' and table_name='t_drop_convert' order by policy_name";
+    let mut bindings = tk.must_query(POLICY_SQL).rows().to_vec();
+    for sql in [
+        "alter table t_drop_convert convert to charset utf8mb4 collate utf8mb4_bin, drop column c",
+        "alter table t_drop_convert rename column c to renamed, convert to charset utf8mb4",
+        "alter table t_drop_convert drop column d, convert to charset utf8mb4",
+    ] {
+        masked_column_refusal(tk.exec_to_err(sql), sql);
+        assert_eq!(tk.must_query("show create table t_drop_convert").rows(), definition, "{sql}");
+        assert_eq!(tk.must_query(POLICY_SQL).rows(), bindings, "{sql}");
+    }
+
+    tk.must_exec("create masking policy p_drop_remaining on t_drop_convert(d) as mask_full(d) disable");
+    definition = tk.must_query("show create table t_drop_convert").rows().to_vec();
+    bindings = tk.must_query(POLICY_SQL).rows().to_vec();
+    const DROP_THEN_CONVERT: &str = "alter table t_drop_convert drop column c, convert to charset utf8mb4 collate utf8mb4_bin";
+    let staged_drop = Arc::new(AtomicBool::new(false));
+    let rejected_convert = Arc::new(AtomicBool::new(false));
+    let hook = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeBatchedMultiSchemaParentJobUpdate", {
+        let (staged_drop, rejected_convert) = (Arc::clone(&staged_drop), Arc::clone(&rejected_convert));
+        move |jobs| {
+            let (parent, sub) = jobs.downcast_mut::<(tidb_model::Job, tidb_model::Job)>().unwrap();
+            if parent.query != DROP_THEN_CONVERT {
+                return;
+            }
+            if sub.type_ == tidb_model::ActionType::ACTION_DROP_COLUMN && sub.schema_state == tidb_model::SchemaState::WRITE_ONLY {
+                staged_drop.store(true, Ordering::Release);
+            }
+            if sub.type_ == tidb_model::ActionType::ACTION_MODIFY_TABLE_CHARSET_AND_COLLATE && sub.is_cancelled() {
+                rejected_convert.store(true, Ordering::Release);
+            }
+        }
+    });
+    masked_column_refusal(tk.exec_to_err(DROP_THEN_CONVERT), DROP_THEN_CONVERT);
+    drop(hook);
+    assert!(staged_drop.load(Ordering::Acquire), "DROP must reach WriteOnly within the publication transaction");
+    assert!(rejected_convert.load(Ordering::Acquire), "CONVERT must reject the remaining policy in that transaction");
+    assert_eq!(tk.must_query("show create table t_drop_convert").rows(), definition);
+    assert_eq!(tk.must_query(POLICY_SQL).rows(), bindings);
+    tk.must_query("select c, d from t_drop_convert").check(["XXXXXX public"]);
+    tk.must_exec("admin check table t_drop_convert");
+
+    tk.must_exec("alter table t_drop_convert drop masking policy p_drop_remaining");
+    tk.must_exec(DROP_THEN_CONVERT);
+    tk.must_query("select d from t_drop_convert").check(["public"]);
+    tk.must_query("select column_name, character_set_name, collation_name from information_schema.columns where table_schema='test' and table_name='t_drop_convert'")
+        .check(["d utf8mb4 utf8mb4_bin"]);
+    tk.must_query(POLICY_SQL).check_empty();
+    tk.must_exec("admin check table t_drop_convert");
+}
+
+/// Go subtest `charset_legacy_metadata`: a stored mixed-case collation
+/// (an older table representation) is the same collation to the guard.
+#[test]
+fn test_masking_policy_modify_column_guard_charset_legacy_metadata() {
+    for (n, (clause, column)) in [
+        ("rename column c to renamed", "renamed"),
+        ("convert to charset utf8mb4 collate utf8mb4_bin", "c"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (stack, mut tk) = charset_stack(2350 + n as u64);
+        tk.must_exec("create table t_legacy_charset(c varchar(20), d varchar(20) charset utf8) charset utf8mb4 collate utf8mb4_bin");
+        tk.must_exec("insert into t_legacy_charset values ('secret', 'public')");
+        let latest = stack.factory.catalog.get_latest();
+        let schema_id = latest.schema_by_name("test").unwrap().read().id;
+        let mut legacy = latest.table_info_by_name("test", "t_legacy_charset").unwrap().1.read().clone_like_go();
+        legacy.version = tidb_model::table_info::TABLE_INFO_VERSION2;
+        tidb_model::column::find_column_info(&legacy.columns, "c")
+            .unwrap()
+            .write()
+            .field_type
+            .set_collation_name("UTF8MB4_BIN");
+        // Go: "Persist a supported old table representation, then reload it
+        // without an intervening DDL that rewrites its column metadata."
+        let mut version = 0;
+        stack
+            .factory
+            .meta_store
+            .get()
+            .unwrap()
+            .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL, true, &mut |txn| {
+                let meta = tidb_meta::transaction::Mutator::new(txn);
+                meta.update_table(schema_id, &mut legacy.clone_like_go())?;
+                version = meta.gen_schema_version()?;
+                meta.set_schema_diff(&tidb_model::SchemaDiff {
+                    version,
+                    action_type: tidb_model::ActionType::ACTION_MODIFY_TABLE_CHARSET_AND_COLLATE,
+                    schema_id,
+                    table_id: legacy.id,
+                    ..Default::default()
+                })?;
+                Ok(())
+            })
+            .unwrap();
+        stack._reloader.waker().nudge();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while stack.factory.catalog.get_latest().schema_meta_version() < version {
+            assert!(std::time::Instant::now() < deadline, "the legacy table did not load");
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
+        }
+        tk.must_exec("create masking policy p_legacy_charset on t_legacy_charset(c) as mask_full(c)");
+        tk.must_get_err_code(
+            "alter table t_legacy_charset modify column c varchar(20) collate utf8mb4_general_ci",
+            tidb_errno::errcode::ErrUnsupportedDDLOperation,
+        );
+        tk.must_exec(&format!("alter table t_legacy_charset {clause}"));
+        tk.must_query(&format!("select {column}, d from t_legacy_charset")).check(["XXXXXX public"]);
+        tk.must_query("select column_name from mysql.tidb_masking_policy where policy_name='p_legacy_charset'").check([column]);
+        tk.must_exec("admin check table t_legacy_charset");
     }
 }
