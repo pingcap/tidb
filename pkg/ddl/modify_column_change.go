@@ -76,6 +76,14 @@ func resolveModifyColumnTypeAfterPrecheck(
 	return applyExecutionRestrictions(tbl, oldCol, newCol, storedType, sqlMode, baseType)
 }
 
+// An older owner may have selected NoReorgWithCheck solely for NOT NULL.
+// A range check also needs ChangingFieldType to protect concurrent writes.
+func canResumeWithoutReorg(oldCol *model.ColumnInfo, stored, change model.ModifyColumnType) bool {
+	return change == model.ModifyTypeNoReorg ||
+		(change == model.ModifyTypeNoReorgWithCheck && stored == model.ModifyTypeNoReorgWithCheck &&
+			oldCol.ChangingFieldType != nil)
+}
+
 // isMetaOnlyChange reports whether the column conversion is strictly
 // metadata-only regardless of existing row data. Nullability is checked
 // separately by callers.
@@ -259,6 +267,7 @@ func isCharsetMetadataCompatible(oldCol, newCol *model.ColumnInfo) bool {
 }
 
 func classifyByStringRowValue(oldCol, newCol *model.ColumnInfo) model.ModifyColumnType {
+	varcharToChar := isVarcharToChar(oldCol, newCol)
 	if newCol.GetType() == mysql.TypeString {
 		if types.IsBinaryStr(&newCol.FieldType) {
 			// BINARY(N) requires exactly N bytes, including zero padding.
@@ -270,7 +279,7 @@ func classifyByStringRowValue(oldCol, newCol *model.ColumnInfo) model.ModifyColu
 		}
 		// CHAR strips trailing spaces. Only VARCHAR has an online precheck
 		// that proves existing values can be reused without trimming.
-		if oldCol.GetType() != mysql.TypeString && !types.IsTypeVarchar(oldCol.GetType()) {
+		if oldCol.GetType() != mysql.TypeString && !varcharToChar {
 			return model.ModifyTypeReorg
 		}
 	}
@@ -280,7 +289,7 @@ func classifyByStringRowValue(oldCol, newCol *model.ColumnInfo) model.ModifyColu
 		}
 		return model.ModifyTypeReorg
 	}
-	if !isVarcharToChar(oldCol, newCol) && preservesColumnRange(oldCol, newCol) {
+	if !varcharToChar && preservesColumnRange(oldCol, newCol) {
 		return model.ModifyTypeNoReorg
 	}
 	if isNonBinaryCharChange(oldCol, newCol) {
@@ -411,7 +420,7 @@ func hasIncompatibleStatsEncoding(oldCol, newCol *model.ColumnInfo) bool {
 // should start in ModifyTypePrecheck to verify no existing values have trailing
 // spaces before deciding between a no-row-reorg path and full reorg.
 func needsVarcharToCharPrecheck(oldCol, newCol *model.ColumnInfo, modifyType model.ModifyColumnType) bool {
-	return isVarcharToChar(oldCol, newCol) &&
+	return needsTrailingSpaceCheck(oldCol, newCol) &&
 		(modifyType == model.ModifyTypeNoReorgWithCheck || modifyType == model.ModifyTypeIndexReorg)
 }
 
@@ -429,6 +438,11 @@ func isCharOrVarcharChange(from, to *model.ColumnInfo) bool {
 
 func isVarcharToChar(oldCol, newCol *model.ColumnInfo) bool {
 	return types.IsTypeVarchar(oldCol.GetType()) && newCol.GetType() == mysql.TypeString
+}
+
+func needsTrailingSpaceCheck(oldCol, newCol *model.ColumnInfo) bool {
+	return isVarcharToChar(oldCol, newCol) &&
+		types.IsNonBinaryStr(&oldCol.FieldType) && types.IsNonBinaryStr(&newCol.FieldType)
 }
 
 func isNonBinaryCharChange(oldCol, newCol *model.ColumnInfo) bool {

@@ -274,9 +274,20 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		return ver, errors.Trace(err)
 	}
 
+	noReorg := args.ModifyColumnType == model.ModifyTypeNoReorg ||
+		args.ModifyColumnType == model.ModifyTypeNoReorgWithCheck
 	if !resolvedModifyType {
-		if _, err = analyzeModifyColumn(tblInfo, oldCol, args.Column); err != nil {
-			job.State = model.JobStateCancelled
+		change, err := analyzeModifyColumn(tblInfo, oldCol, args.Column)
+		if err == nil && noReorg && !canResumeWithoutReorg(oldCol, args.ModifyColumnType, change) {
+			err = dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs(
+				"the saved plan cannot safely reuse existing rows, please retry the DDL")
+		}
+		if err != nil {
+			if noReorg && hasModifyFlag(oldCol) {
+				job.State = model.JobStateRollingback
+			} else {
+				job.State = model.JobStateCancelled
+			}
 			return ver, errors.Trace(err)
 		}
 	}
@@ -293,8 +304,7 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		}
 	}
 
-	if tblInfo.MaterializedViewBase != nil && job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible &&
-		(args.ModifyColumnType == model.ModifyTypeNoReorg || args.ModifyColumnType == model.ModifyTypeNoReorgWithCheck) {
+	if tblInfo.MaterializedViewBase != nil && job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible && noReorg {
 		// Reject unsupported descendant changes before this sub-job's last reversible
 		// point. Applying the change rechecks dependencies, which can grow outside
 		// the submitted involving set between job steps.
@@ -1196,7 +1206,7 @@ func buildCheckSQLFromModifyColumn(
 				lengthFunc = "LENGTH"
 			}
 			conditions = append(conditions, fmt.Sprintf("%s(%s) > %d", lengthFunc, checkColName, changingCol.GetFlen()))
-			if isVarcharToChar(oldCol, changingCol) {
+			if needsTrailingSpaceCheck(oldCol, changingCol) {
 				conditions = append(conditions, fmt.Sprintf("%s LIKE '%% '", checkColName))
 			}
 		}
