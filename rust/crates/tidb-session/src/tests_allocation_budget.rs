@@ -65,6 +65,29 @@ fn statements_stay_within_their_allocation_budgets() {
         over |= count > budget;
         report.push_str(&format!("{count:>6} (budget {budget}) {sql}\n"));
     }
+    // The binary protocol's cached executions (sysbench's shapes).
+    let prepared_cases: [(&str, tidb_param::PreparedValue, u64); 2] = [
+        ("select c1 from t where id = ?", tidb_param::PreparedValue::SignedLongLong(3), 234),
+        ("update t set c1 = c1 + 1 where id = ?", tidb_param::PreparedValue::SignedLongLong(4), 656),
+    ];
+    for (sql, value, budget) in prepared_cases {
+        let prepared = session.prepare_stmt(sql).unwrap();
+        let values = [value];
+        let run = |session: &mut Session| {
+            session.execute_prepared_stmt(&prepared, &values).unwrap();
+        };
+        for _ in 0..3 {
+            run(&mut session);
+        }
+        const RUNS: u64 = 20;
+        let before = tidb_jemalloc::thread_allocations();
+        for _ in 0..RUNS {
+            run(&mut session);
+        }
+        let count = (tidb_jemalloc::thread_allocations() - before) / RUNS;
+        over |= count > budget;
+        report.push_str(&format!("{count:>6} (budget {budget}) prepared: {sql}\n"));
+    }
     eprintln!("{report}");
     assert!(!over, "a statement exceeds its allocation budget:\n{report}");
 }
