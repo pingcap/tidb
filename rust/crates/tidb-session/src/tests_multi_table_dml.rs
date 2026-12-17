@@ -2005,3 +2005,95 @@ fn admin_check_table_on_view_and_sequence_matches_go() {
     assert_eq!(err.code, 1105);
     assert_eq!(err.message, "index idx_missing not found");
 }
+
+/// Partitioned tables under `SELECT ... FOR UPDATE` / multi-table DML carry
+/// `EXTRA_PHYS_TBL_ID` (`_tidb_tid`) in their read schema. Multi-table
+/// `DELETE` (`delete_pruning.rs`) and `UPDATE` (`update_build.rs`) must skip
+/// `_tidb_tid` alongside `EXTRA_HANDLE_ID` and `EXTRA_COMMIT_TS_ID` instead of
+/// failing with `a multi-table DELETE plan carries no table layout` or
+/// `an updated column is not in its table`.
+#[test]
+fn multi_table_delete_and_update_on_partitioned_tables_skip_extra_phys_tbl_id() {
+    let mut session = Session::new();
+    for mode in ["dynamic", "static"] {
+        session
+            .run(&format!("set @@session.tidb_partition_prune_mode = '{mode}'"))
+            .unwrap();
+        session.run("drop table if exists mp1, mp2").unwrap();
+        session
+            .run(
+                "create table mp1 (c_int int, c_str varchar(40), v int, primary key (c_int)) \
+                 partition by hash (c_int) partitions 4",
+            )
+            .unwrap();
+        session
+            .run(
+                "create table mp2 (c_int int, c_str varchar(40), v int, primary key (c_int)) \
+                 partition by hash (c_int) partitions 4",
+            )
+            .unwrap();
+        session
+            .run("insert into mp1 values (0, 'a', 10), (1, 'b', 20), (4, 'c', 30)")
+            .unwrap();
+        session
+            .run("insert into mp2 values (0, 'x', 100), (1, 'y', 200), (4, 'z', 300)")
+            .unwrap();
+
+        // Pessimistic transaction attaches SelectLock and EXTRA_PHYS_TBL_ID
+        // (`_tidb_tid`) to partitioned read schemas.
+        session.run("begin pessimistic").unwrap();
+
+        // Multi-table UPDATE across multiple partitions (BUG-42).
+        session
+            .run(
+                "update mp1, mp2 set mp1.v = 111, mp2.v = 888 \
+                 where mp1.c_int = mp2.c_int and mp1.c_int in (0, 1)",
+            )
+            .unwrap();
+        assert_eq!(
+            column(&mut session, "select c_int, v from mp1 order by c_int"),
+            ["0|111", "1|111", "4|30"]
+        );
+
+        // Multi-table UPDATE with explicit partition selection.
+        session
+            .run(
+                "update mp1 partition (p0), mp2 partition (p0) \
+                 set mp2.v = 999 where mp1.c_int = mp2.c_int and mp1.c_int = 0",
+            )
+            .unwrap();
+        assert_eq!(
+            column(&mut session, "select c_int, v from mp2 order by c_int"),
+            ["0|999", "1|888", "4|300"]
+        );
+
+        // Multi-table DELETE with explicit partition selection (BUG-41).
+        session
+            .run(
+                "delete mp1, mp2 from mp1 partition (p0), mp2 partition (p0) \
+                 where mp1.c_int = mp2.c_int and mp1.c_int = 0",
+            )
+            .unwrap();
+        assert_eq!(
+            column(&mut session, "select c_int from mp1 order by c_int"),
+            ["1", "4"]
+        );
+        assert_eq!(
+            column(&mut session, "select c_int from mp2 order by c_int"),
+            ["1", "4"]
+        );
+
+        // Multi-table DELETE with INL_HASH_JOIN hint across partitioned tables.
+        session
+            .run(
+                "delete /*+ INL_HASH_JOIN(mp1, mp2) */ mp1, mp2 from mp1, mp2 \
+                 where mp1.c_int = mp2.c_int and mp1.c_int = 1",
+            )
+            .unwrap();
+        session.run("commit").unwrap();
+        assert_eq!(column(&mut session, "select c_int from mp1"), ["4"]);
+        assert_eq!(column(&mut session, "select c_int from mp2"), ["4"]);
+        session.run("admin check table mp1").unwrap();
+        session.run("admin check table mp2").unwrap();
+    }
+}

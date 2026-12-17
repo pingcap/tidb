@@ -276,7 +276,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                             extra = new_position(*position);
                             continue;
                         }
-                        if id == EXTRA_COMMIT_TS_ID {
+                        if id == EXTRA_COMMIT_TS_ID
+                            || id == tidb_model::column::EXTRA_PHYS_TBL_ID
+                        {
                             continue;
                         }
                         let Some(offset) = table.columns.iter().position(|column| column.read().id == id)
