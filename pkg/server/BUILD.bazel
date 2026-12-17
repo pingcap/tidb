@@ -93,6 +93,7 @@ go_library(
         "//pkg/util",
         "//pkg/util/arena",
         "//pkg/util/chunk",
+        "//pkg/util/coldpath",
         "//pkg/util/context",
         "//pkg/util/cpuprofile",
         "//pkg/util/dbterror",

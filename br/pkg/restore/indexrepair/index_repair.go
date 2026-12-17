@@ -30,6 +30,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/privilege"
 	tidbutil "github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/sqlescape"
 	"go.uber.org/zap"
@@ -386,6 +387,9 @@ func RepairIndexes(
 			defer w.Done()
 
 			indexSession := indexSessions[id%uint64(len(indexSessions))]
+			if sctx := indexSession.GetSessionCtx(); sctx != nil {
+				defer privilege.WithInternalSchemaReadOnlyBypass(sctx, sql.SchemaName.L)()
+			}
 			// TODO: When the TiDB supports the DROP and CREATE the same name index in one SQL,
 			//   the checkpoint for ingest recorder can be removed and directly use the SQL:
 			//      ALTER TABLE db.tbl DROP INDEX `i_1`, ADD IDNEX `i_1` ...

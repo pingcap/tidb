@@ -211,6 +211,8 @@ const (
 type PlanBuilder struct {
 	// buildDepth is the depth of the running Build calls.
 	buildDepth int
+	// hasUnboundParams is set on the builder validating a parameterized PREPARE.
+	hasUnboundParams bool
 	// maskingSources owns the sources recorded for the result expressions of
 	// the statement being built, see expressionRewriter.maskingSource.
 	maskingSources *expression.SubstituteSources
@@ -1452,7 +1454,7 @@ func getPossibleAccessPaths(ctx base.PlanContext, tableHints *hint.PlanHints, in
 		} else {
 			ctx.GetSessionVars().RaiseWarningWhenMPPEnforced("MPP mode may be blocked because there aren't tiflash replicas of table `" + tblInfo.Name.O + "`.")
 		}
-	} else if !tblInfo.TiFlashReplica.Available {
+	} else if tblInfo.TiFlashReplica == nil || !tblInfo.TiFlashReplica.Available {
 		if isHypoTiFlashReplica {
 			publicPaths = append(publicPaths, genTiFlashPath(tblInfo))
 		} else {
@@ -1515,7 +1517,7 @@ func getPossibleAccessPaths(ctx base.PlanContext, tableHints *hint.PlanHints, in
 			if index.IsColumnarIndex() {
 				// Because the value of `TiFlashReplica.Available` changes as the user modify replica, it is not ideal if the state of index changes accordingly.
 				// So the current way to use the columnar indexes is to require the TiFlash Replica to be available.
-				if !tblInfo.TiFlashReplica.Available {
+				if tblInfo.TiFlashReplica == nil || !tblInfo.TiFlashReplica.Available {
 					continue
 				}
 				path := genTiFlashPath(tblInfo)
@@ -4505,8 +4507,13 @@ func (b *PlanBuilder) buildInsert(ctx context.Context, insert *ast.InsertStmt) (
 	mockTablePlan.SetSchema(insertPlan.Schema4OnDuplicate)
 	mockTablePlan.SetOutputNames(insertPlan.Names4OnDuplicate)
 
+	var onDupMemo *onDuplicateExprMemo
+	if b.ctx.GetSessionVars().EnableOnDuplicateExprReuse && hasEnoughOnDuplicateFunctionsForExpressionReuse(insert.OnDuplicate) {
+		onDupMemo = newOnDuplicateExprMemo()
+		insertPlan.OnDuplicateExpressionReuseEnabled = true
+	}
 	onDupColSet, err := insertPlan.ResolveOnDuplicate(insert.OnDuplicate, tableInfo, func(node ast.ExprNode) (expression.Expression, error) {
-		return b.rewriteInsertOnDuplicateUpdate(ctx, node, mockTablePlan, insertPlan)
+		return b.rewriteInsertOnDuplicateUpdate(ctx, node, mockTablePlan, insertPlan, onDupMemo)
 	})
 	if err != nil {
 		return nil, err
@@ -4535,6 +4542,76 @@ func (b *PlanBuilder) buildInsert(ctx context.Context, insert *ast.InsertStmt) (
 	}
 	err = insertPlan.BuildOnInsertFKTriggers(b.ctx, b.is, tnW.DBInfo.Name.L)
 	return insertPlan, err
+}
+
+const minOnDuplicateFunctionCountForExpressionReuse = 8
+
+func hasEnoughOnDuplicateFunctionsForExpressionReuse(onDup []*ast.Assignment) bool {
+	hasNonSimpleExpr := false
+	for _, assign := range onDup {
+		if assign.Expr != nil && !isSimpleOnDuplicateExprForExpressionReuse(assign.Expr) {
+			hasNonSimpleExpr = true
+			break
+		}
+	}
+	if !hasNonSimpleExpr {
+		return false
+	}
+
+	counter := onDuplicateFunctionCounter{}
+	for _, assign := range onDup {
+		if assign.Expr == nil {
+			continue
+		}
+		assign.Expr.Accept(&counter)
+		if counter.count >= minOnDuplicateFunctionCountForExpressionReuse {
+			return true
+		}
+	}
+	return false
+}
+
+func isSimpleOnDuplicateExprForExpressionReuse(expr ast.ExprNode) bool {
+	for {
+		parentheses, ok := expr.(*ast.ParenthesesExpr)
+		if !ok {
+			break
+		}
+		expr = parentheses.Expr
+	}
+	switch expr.(type) {
+	case *ast.ColumnNameExpr, *ast.DefaultExpr, *ast.ValuesExpr, *driver.ValueExpr:
+		return true
+	default:
+		return false
+	}
+}
+
+func isOnDuplicateFunctionLikeExprNode(node ast.Node) bool {
+	switch node.(type) {
+	case *ast.BetweenExpr, *ast.BinaryOperationExpr, *ast.CaseExpr, *ast.FuncCallExpr,
+		*ast.FuncCastExpr, *ast.IsNullExpr, *ast.IsTruthExpr, *ast.PatternInExpr,
+		*ast.PatternLikeOrIlikeExpr, *ast.PatternRegexpExpr, *ast.RowExpr,
+		*ast.UnaryOperationExpr:
+		return true
+	default:
+		return false
+	}
+}
+
+type onDuplicateFunctionCounter struct {
+	count int
+}
+
+func (c *onDuplicateFunctionCounter) Enter(in ast.Node) (ast.Node, bool) {
+	if isOnDuplicateFunctionLikeExprNode(in) {
+		c.count++
+	}
+	return in, c.count >= minOnDuplicateFunctionCountForExpressionReuse
+}
+
+func (*onDuplicateFunctionCounter) Leave(in ast.Node) (ast.Node, bool) {
+	return in, true
 }
 
 func (*PlanBuilder) getAffectCols(insertStmt *ast.InsertStmt, insertPlan *physicalop.Insert) (affectedValuesCols []*table.Column, err error) {
@@ -6281,11 +6358,26 @@ func (b *PlanBuilder) buildExplain(ctx context.Context, explain *ast.ExplainStmt
 
 	stmtCtx := sctx.GetSessionVars().StmtCtx
 	var targetPlan base.Plan
+	explainVars := strings.ToLower(explain.Format) == types.ExplainFormatVars
+	if explainVars {
+		if explain.Analyze || explain.Explore || explain.Stmt == nil {
+			return nil, errors.Errorf("'explain format=%v' only works on a statement, without 'analyze' or 'explore'", types.ExplainFormatVars)
+		}
+		// Ask the optimizer to record every optimizer variable and fix control it consults.
+		sctx.GetSessionVars().ResetRelevantOptVarsAndFixes(true)
+		defer sctx.GetSessionVars().ResetRelevantOptVarsAndFixes(false)
+	}
 	if explain.Stmt != nil && !explain.Explore {
 		nodeW := resolve.NewNodeWWithCtx(explain.Stmt, b.resolveCtx)
-		if stmtCtx.ExplainFormat == types.ExplainFormatPlanCache {
+		switch {
+		case b.hasUnboundParams:
+			// TODO(tidb#74342): Revisit this workaround when FTS score binding handles
+			// zero-row plans. Optimizing here can fold a placeholder NULL into an
+			// empty scan before the matching score projection is bound.
+			targetPlan, err = b.Build(ctx, nodeW)
+		case stmtCtx.ExplainFormat == types.ExplainFormatPlanCache:
 			targetPlan, _, err = OptimizeAstNode(ctx, sctx, nodeW, b.is)
-		} else {
+		default:
 			targetPlan, _, err = OptimizeAstNodeNoCache(ctx, sctx, nodeW, b.is)
 		}
 		if err != nil {
@@ -6293,7 +6385,19 @@ func (b *PlanBuilder) buildExplain(ctx context.Context, explain *ast.ExplainStmt
 		}
 	}
 
-	return b.buildExplainPlan(targetPlan, explain.Format, "", explain.Analyze, explain.Explore, explain.Stmt, nil, explain.SQLDigest, explain.ReplayerFile)
+	p, err := b.buildExplainPlan(targetPlan, explain.Format, "", explain.Analyze, explain.Explore, explain.Stmt, nil, explain.SQLDigest, explain.ReplayerFile)
+	if err != nil || !explainVars {
+		return p, err
+	}
+	e := p.(*Explain)
+	e.relevantOptVars = slices.Sorted(maps.Keys(sctx.GetSessionVars().RelevantOptVars))
+	e.relevantOptFixes = slices.Sorted(maps.Keys(sctx.GetSessionVars().RelevantOptFixes))
+	e.relevantOptFixDefaults = make(map[uint64]string, len(e.relevantOptFixes))
+	for fixID, defaults := range sctx.GetSessionVars().RelevantOptFixes {
+		e.relevantOptFixDefaults[fixID] = strings.Join(slices.Sorted(slices.Values(defaults)), ",")
+	}
+	e.relevantOptVarsRecorded = true
+	return e, nil
 }
 
 func (b *PlanBuilder) buildSelectInto(ctx context.Context, sel *ast.SelectStmt) (base.Plan, error) {

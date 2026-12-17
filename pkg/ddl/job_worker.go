@@ -234,10 +234,8 @@ type ReorgContext struct {
 	resourceGroupName string
 	cloudStorageURI   string
 	analyzeDone       chan error
-	// analyzeStartTime records when the analyze for a job was started.
-	analyzeStartTime time.Time
-	// analyzeCumulativeTimeout stores the computed cumulative timeout for analyze
-	analyzeCumulativeTimeout time.Duration
+	// analyzeCancel stops the ANALYZE that reports to analyzeDone.
+	analyzeCancel context.CancelFunc
 }
 
 // NewReorgContext returns a new ddl job context.
