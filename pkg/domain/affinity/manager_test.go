@@ -311,8 +311,8 @@ func TestGetAffinityGroupsBatchQueryBoundary(t *testing.T) {
 
 func TestIsPDHTTPStatusErrorMatchByCodeOnly(t *testing.T) {
 	err := fmt.Errorf("request pd http api failed with status: '400 UnknownText', body: 'test'")
-	require.True(t, isPDHTTPStatusError(err, http.StatusBadRequest))
-	require.False(t, isPDHTTPStatusError(err, http.StatusConflict))
+	require.True(t, IsPDHTTPStatusError(err, http.StatusBadRequest))
+	require.False(t, IsPDHTTPStatusError(err, http.StatusConflict))
 }
 
 func affinityGroupState(id string) *pdhttp.AffinityGroupState {
