@@ -31,18 +31,25 @@ use tidb_planner_core_operator_logicalop::fold::{fold_owned, Descend, OwnedRewri
 use tidb_planner_core_operator_logicalop::plan_context::{LogicalOptRule, RuleContext};
 use tidb_planner_core_operator_logicalop::LogicalPlan;
 
-/// Go `replace map[string]*expression.Column`, keyed by `HashCode()`, which
-/// for a column is its unique id.
-type ColumnReplacements = BTreeMap<i64, Column>;
+/// Go `replace map[string]*expression.Column`, keyed by `HashCode()`: the
+/// column's cached code, which a column keeps after its unique id changes,
+/// so it is not the unique id.
+type ColumnReplacements = BTreeMap<Vec<u8>, Column>;
 
-fn column_key(column: &Column) -> i64 {
-    column.unique_id
+fn column_key(column: &Column) -> Vec<u8> {
+    column.hash_code_bytes()
+}
+
+/// `replace`'s entry for `column`, looked up without building its key.
+fn replacement_of<'r>(column: &Column, replace: &'r ColumnReplacements) -> Option<&'r Column> {
+    let mut buffer = [0; 9];
+    replace.get(column.hash_code_in(&mut buffer))
 }
 
 /// Go `ResolveColumnAndReplace`: replaces `column` in place, keeping its own
 /// type and IN-operand mark; whether it was replaced.
 fn resolve_column(column: &mut Column, replace: &ColumnReplacements) -> bool {
-    let Some(replacement) = replace.get(&column_key(column)) else {
+    let Some(replacement) = replacement_of(column, replace) else {
         return false;
     };
     let ret_type = column.ret_type.take();
@@ -186,7 +193,7 @@ fn replace_schema_columns(plan: &mut LogicalPlan, replace: &ColumnReplacements) 
         .base()
         .base
         .schema()
-        .filter(|schema| schema.columns.iter().any(|column| replace.contains_key(&column_key(column))))
+        .filter(|schema| schema.columns.iter().any(|column| replacement_of(column, replace).is_some()))
         .cloned()
     else {
         return;
