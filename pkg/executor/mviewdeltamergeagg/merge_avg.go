@@ -101,9 +101,6 @@ func (m *avgMerger) mergeChunk(input *chunk.Chunk, computedByOrder []*chunk.Colu
 	if err != nil {
 		return err
 	}
-	if countExprCol.HasNull() || countStarCol.HasNull() {
-		return errors.New("AVG count dependency contains null")
-	}
 	numRows := input.NumRows()
 	countExprVals := countExprCol.Int64s()
 	countStarVals := countStarCol.Int64s()
@@ -128,21 +125,14 @@ func (m *avgMerger) mergeChunk(input *chunk.Chunk, computedByOrder []*chunk.Colu
 	for rowIdx := range numRows {
 		countExpr := countExprVals[rowIdx]
 		countStar := countStarVals[rowIdx]
-		if countExpr < 0 || countStar < 0 {
-			return errors.Errorf("AVG count becomes negative: count(expr)=%d count(*)=%d", countExpr, countStar)
-		}
 		if countExpr > countStar {
 			return errors.Errorf("AVG count invariant violated: count(expr)=%d exceeds count(*)=%d", countExpr, countStar)
 		}
-		sumIsNull := sumCol.IsNull(rowIdx)
 		if countExpr == 0 {
-			if !sumIsNull {
-				return errors.New("AVG state invariant violated: zero COUNT(expr) with non-NULL SUM")
-			}
 			resultCol.SetNull(rowIdx, true)
 			continue
 		}
-		if sumIsNull {
+		if sumCol.IsNull(rowIdx) {
 			return errors.New("AVG state invariant violated: positive COUNT(expr) with NULL SUM")
 		}
 
