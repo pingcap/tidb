@@ -23,6 +23,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/server/err"
 	"github.com/pingcap/tidb/pkg/server/internal/dump"
+	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/geocodec"
 	"github.com/pingcap/tidb/pkg/util/hack"
@@ -236,7 +237,7 @@ func DumpBinaryRow(buffer []byte, columns []*Info, row chunk.Row, d *textrow.Res
 		case mysql.TypeGeometry:
 			bare, err1 := geocodec.StoredToBare(row.GetBytes(i))
 			if err1 != nil {
-				return nil, err1
+				return nil, types.ErrCantCreateGeometryObject.GenWithStackByArgs()
 			}
 			buffer = dump.LengthEncodedString(buffer, bare)
 		case mysql.TypeTiDBVectorFloat32:

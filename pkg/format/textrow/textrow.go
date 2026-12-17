@@ -81,7 +81,10 @@ func FormatValueText(row chunk.Row, idx int, col ColumnInfo, enc *ResultEncoder)
 		return enc.EncodeData(row.GetBytes(idx)), nil
 	case mysql.TypeGeometry:
 		bare, err := geocodec.StoredToBare(row.GetBytes(idx))
-		return bare, errors.Trace(err)
+		if err != nil {
+			return nil, types.ErrCantCreateGeometryObject.GenWithStackByArgs()
+		}
+		return bare, nil
 	case mysql.TypeDate, mysql.TypeDatetime, mysql.TypeTimestamp:
 		return hack.Slice(row.GetTime(idx).String()), nil
 	case mysql.TypeDuration:

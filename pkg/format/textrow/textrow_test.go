@@ -138,8 +138,7 @@ func TestFormatValueTextGeometryErrors(t *testing.T) {
 	for _, stored := range [][]byte{{}, {0x02, 0, 0, 0, 0}} {
 		row := chunk.MutRowFromDatums([]types.Datum{types.NewBytesDatum(stored)}).ToRow()
 		_, err := textrow.FormatValueText(row, 0, geomCol, utf8)
-		require.Error(t, err)
-		require.NotErrorIs(t, err, textrow.ErrInvalidType)
+		require.True(t, types.ErrCantCreateGeometryObject.Equal(err), "%v", err)
 	}
 }
 

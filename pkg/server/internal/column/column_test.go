@@ -308,7 +308,7 @@ func TestDumpGeometry(t *testing.T) {
 
 	row := chunk.MutRowFromDatums([]types.Datum{types.NewBytesDatum([]byte{0x02, 0, 0, 0, 0})}).ToRow()
 	_, err := DumpTextRow(nil, columns, row, dp)
-	require.Error(t, err)
+	require.True(t, types.ErrCantCreateGeometryObject.Equal(err), "%v", err)
 	_, err = DumpBinaryRow(nil, columns, row, dp)
-	require.Error(t, err)
+	require.True(t, types.ErrCantCreateGeometryObject.Equal(err), "%v", err)
 }

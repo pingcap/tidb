@@ -216,7 +216,7 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 			case mysql.TypeGeometry:
 				bare, err := geocodec.StoredToBare(row.GetBytes(j))
 				if err != nil {
-					return errors.Trace(err)
+					return types.ErrCantCreateGeometryObject.GenWithStackByArgs()
 				}
 				s.fieldBuf = append(s.fieldBuf, bare...)
 			case mysql.TypeBit:
