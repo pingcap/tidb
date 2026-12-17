@@ -263,7 +263,12 @@ func (e *BaseKVEncoder) getActualDatum(col *table.Column, rowID int64, inputDatu
 	errCtx := exprCtx.GetEvalCtx().ErrCtx()
 	if inputDatum != nil {
 		if needCast {
-			value, err = table.CastColumnValue(exprCtx, *inputDatum, col.ToInfo(), false, false)
+			// Source files hold a geometry as its bare value, as a bare SELECT returns it.
+			value, err = table.CastValueIfGeometry(*inputDatum, nil, col.ToInfo())
+			if err != nil {
+				return value, err
+			}
+			value, err = table.CastColumnValue(exprCtx, value, col.ToInfo(), false, false)
 			if err != nil {
 				return value, err
 			}
