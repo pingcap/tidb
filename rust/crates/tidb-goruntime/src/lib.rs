@@ -45,5 +45,7 @@ pub mod time;
 pub mod go_runtime;
 pub mod go_strconv;
 mod go_string;
+#[cfg(test)]
+mod bench_vs_go;
 
 pub use go_string::{append_go_json_string, decode_go_utf8_lossy, go_chars, GoChars, GoString, GoStringSource};

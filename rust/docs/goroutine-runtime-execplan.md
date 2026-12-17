@@ -66,6 +66,193 @@ blocks its OS thread) is in the Decision Log and gated by
 
 ## Findings
 
+- 2026-12-17: follow-up to #125 (`4b686a87`). Each worker keeps one
+  finished scheduler entry. Only `Arc::get_mut` permits reuse, so a retained
+  waker or queued wake keeps its original target. `go` borrows the worker
+  while enqueueing, and only thieves need to check a helper's age.
+  With two workers the single spin slot can still belong to the worker
+  just woken. On the first chunk only, try up to eight pause instructions
+  to acquire a released slot. The limit and deadline stay the same.
+  This can cost extra idle CPU under contention. Zero spin skips the retry.
+
+  Medians in ns/op from 11 alternating pairs on x86-64 Linux. Build each
+  revision with `cargo test --locked --release -p tidb-goruntime --no-run`
+  and run each test binary with `GOMAXPROCS=2 ROUNDS=2000000 taskset -c 0,2
+  "$binary" bench_vs_go --ignored --nocapture --test-threads=1`.
+
+  | Operation | #125 | Follow-up |
+  | --- | ---: | ---: |
+  | go + join | 200.7 | 170.9 |
+  | go + WaitGroup | 222.0 | 193.5 |
+  | spawn_local + join | 155.2 | 118.9 |
+  | Cross-worker ping-pong | 735.7 | 319.6 |
+  | Same-worker ping-pong | 152.5 | 149.6 |
+  | Yield pair | 39.8 | 40.1 |
+  | Buffered send + recv | 12.3 | 12.5 |
+  | Contended mutex | 4.6 | 4.5 |
+
+  Cross-worker timings varied widely (262–917 ns before, 262–704 ns
+  after). A separate 31-pair run with the filter `bench_vs_go_cross`
+  gave medians of 722.0 and 608.4 ns (16% lower). Use the larger sample
+  for this comparison and remeasure on the target host.
+
+- 2026-12-17: primitives against Go 1.25 on one machine (2-vCPU x86-64 KVM,
+  `cargo test --release -p tidb-goruntime bench_vs_go -- --ignored
+  --nocapture --test-threads=1`, and the Go side below run with
+  `go test -bench . -benchtime 2000000x` in a scratch module (kept out of
+  the tree: a Go file here would need Bazel metadata); medians of 5
+  interleaved runs, ns/op,
+  before -> after this change, Go): same-worker unbuffered round 353 -> 250
+  (Go 401); yield pair 38 -> 28 (Go 202); uncontended send+recv 30 -> 30
+  (Go 38); contended mutex 15 -> 14 (Go 24); go+WaitGroup 635 -> 388 (Go
+  398); go+join 469 -> 375; spawn_local+join 302 -> 239; cross-worker
+  round 27,833 -> 3,288 (Go 337). Callgrind: a same-worker round went from
+  ~2,080 to ~1,320 instructions. What changed:
+  - a lone `send`/`recv` queues its sudog under the lock its attempt took
+    (Go `chansend`/`chanrecv`) instead of a second lock and the select
+    engine; its sudog skips the `selected` CAS (nothing else can claim it);
+    a completion wakes the owner through the waiter it already holds (no
+    waker clone and drop); a goroutine keeps its own waiter between waits.
+  - goroutine start: `JoinHandle` is one shared slot (was a tokio oneshot
+    plus a flag), the task lives in its scheduler entry (was boxed), the
+    goroutine state box is recycled with its stack (Go's `gfree`).
+  - `WaitGroup` is an atomic counter plus a waiter list taken only at zero
+    with waiters (was a lock and a condvar; then event-listener, which
+    allocated a listener per wait).
+  - `nanotime` reads the TSC on x86-64 Linux where the kernel's
+    clocksource is `tsc` and `rdtsc` is enabled for the process (31 -> 17
+    ns on the VM; aarch64 already read its counter), calibrated between
+    preemption-checked pairs; `TIDB_GOROUTINE_NO_TSC` turns it off.
+  - per-turn checks inlined (timers, inject flag); remote wakes find the
+    scheduler through a `const` thread-local; the inject queue is double
+    buffered (taking it left it without capacity: an allocation per remote
+    wake, freed on the other thread).
+  - idle spinning (Go's spinning M), `TIDB_GOROUTINE_IDLE_SPIN_US` (default
+    50, 0 off), at most half the workers: a worker out of goroutines spins
+    in 10 us chunks, giving tokio a turn between them, before parking, so a
+    cross-worker hand-off that comes back within the budget costs no kernel
+    wake. Instrumented: ~2 spins per round find their work and 1-2% of
+    wakes still reach the kernel; the remaining ~1.5 us per hand-off is
+    10-15 dependent cache-line moves between cores (~100 ns each on the VM;
+    the raw two-thread flag round trip is 165 ns). Go is at 350 ns there
+    because it moves the woken goroutine to the waker's P; pinned stacks
+    rule that out, so placement (connections with their helpers) stays the
+    way to keep hand-offs on one worker. Padding `Shared` by writer showed
+    no change and was not kept. Spin time is left out of `busy_permille`.
+    Not yet measured: the CPU the spin adds at low load, on sysbench.
+  - then: remote wakes push onto a lock-free intrusive stack per worker
+    (one CAS; the mutex-guarded inject queue keeps spawns and deferred
+    wakes), and the join handle's slot is a state word instead of a lock:
+    cross-worker round 3,578 -> 2,454, spawn_local+join 257 -> 217, others
+    within noise (medians of 5 interleaved runs). Tried and dropped, no
+    measurable change: inlining the channel's locked helpers (1,073 ->
+    1,078 instructions a round), reading `Parking::pending` before
+    swapping it on a remote wake.
+
+  The Go side (`main_test.go`, with `go.mod` naming any module):
+
+  ```go
+  package goruntimebench
+
+  import (
+  	"runtime"
+  	"sync"
+  	"testing"
+  )
+
+  // Same-P unbuffered ping-pong round (two goroutines, GOMAXPROCS=1).
+  func BenchmarkSamePPingPong(b *testing.B) {
+  	prev := runtime.GOMAXPROCS(1)
+  	defer runtime.GOMAXPROCS(prev)
+  	a, c := make(chan int), make(chan int)
+  	go func() {
+  		for v := range a {
+  			c <- v
+  		}
+  	}()
+  	b.ResetTimer()
+  	for i := 0; i < b.N; i++ {
+  		a <- i
+  		<-c
+  	}
+  	close(a)
+  }
+
+  // Two goroutines on one P alternating Gosched.
+  func BenchmarkSamePYield(b *testing.B) {
+  	prev := runtime.GOMAXPROCS(1)
+  	defer runtime.GOMAXPROCS(prev)
+  	done := make(chan struct{})
+  	n := b.N
+  	go func() {
+  		for i := 0; i < n; i++ {
+  			runtime.Gosched()
+  		}
+  		close(done)
+  	}()
+  	b.ResetTimer()
+  	for i := 0; i < n; i++ {
+  		runtime.Gosched()
+  	}
+  	<-done
+  }
+
+  // Uncontended buffered send+recv on one goroutine.
+  func BenchmarkUncontendedSendRecv(b *testing.B) {
+  	ch := make(chan int, 1024)
+  	for i := 0; i < b.N; i++ {
+  		ch <- i
+  		<-ch
+  	}
+  }
+
+  // go + join (WaitGroup) of an empty goroutine.
+  func BenchmarkSpawnJoin(b *testing.B) {
+  	var wg sync.WaitGroup
+  	for i := 0; i < b.N; i++ {
+  		wg.Add(1)
+  		go func() { wg.Done() }()
+  		wg.Wait()
+  	}
+  }
+
+  // Contended Mutex across goroutines on all Ps.
+  func BenchmarkMutexContended(b *testing.B) {
+  	var mu sync.Mutex
+  	x := 0
+  	b.RunParallel(func(pb *testing.PB) {
+  		for pb.Next() {
+  			mu.Lock()
+  			x++
+  			mu.Unlock()
+  		}
+  	})
+  }
+
+  // Unbuffered ping-pong round between goroutines free to run on any P
+  // (GOMAXPROCS = cores), the counterpart of a cross-worker hand-off.
+  func BenchmarkCrossPPingPong(b *testing.B) {
+  	a, c := make(chan int), make(chan int)
+  	go func() {
+  		for v := range a {
+  			c <- v
+  		}
+  	}()
+  	done := make(chan struct{})
+  	n := b.N
+  	b.ResetTimer()
+  	go func() {
+  		for i := 0; i < n; i++ {
+  			a <- i
+  			<-c
+  		}
+  		close(done)
+  	}()
+  	<-done
+  	close(a)
+  }
+  ```
+
 - 2026-12-13: pprof on macOS (Rust's :10180 and Go's alike) attributes
   samples to threads blocked in kevent/condvar waits: process-wide SIGPROF
   goes to whichever thread the kernel picks. Go's own profile showed 90% in
