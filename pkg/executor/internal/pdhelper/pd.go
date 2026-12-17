@@ -110,6 +110,10 @@ func getApproximateTableCountFromStorage(
 		return float64(regionStats.StorageKeys), true
 	}
 	// Otherwise, we use count(*) to calc it's size, since it's very small, the table data can be filled in no more than 2 regions.
+	return countTableRows(ctx, sctx, dbName, tableName, partitionName)
+}
+
+func countTableRows(ctx context.Context, sctx sessionctx.Context, dbName, tableName, partitionName string) (float64, bool) {
 	sql := new(strings.Builder)
 	sqlescape.MustFormatSQL(sql, "select count(*) from %n.%n", dbName, tableName)
 	if partitionName != "" {
