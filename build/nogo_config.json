@@ -1311,6 +1311,15 @@
       "/cgo/": "no need to vet third party code for cgo"
     }
   },
+  "bannedimport": {
+    "exclude_files": {
+      "pkg/parser/parser.go": "parser/parser.go code",
+      ".*_generated\\.go$": "ignore generated code",
+      ".*mock.go$": "ignore generated code",
+      "external/": "no need to vet third party code",
+      "build/linter/bannedimport/testdata/": "no need to vet the test inside the linter"
+    }
+  },
   "etcdconfig": {
     "exclude_files": {
       "pkg/parser/parser.go": "parser/parser.go code",

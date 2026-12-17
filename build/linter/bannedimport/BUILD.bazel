@@ -1,0 +1,24 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "bannedimport",
+    srcs = ["analyzer.go"],
+    importpath = "github.com/pingcap/tidb/build/linter/bannedimport",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//build/linter/util",
+        "@org_golang_x_tools//go/analysis",
+    ],
+)
+
+go_test(
+    name = "bannedimport_test",
+    timeout = "short",
+    srcs = ["analyzer_test.go"],
+    embed = [":bannedimport"],
+    flaky = True,
+    deps = [
+        "@org_golang_x_tools//go/analysis",
+        "@org_golang_x_tools//go/analysis/analysistest",
+    ],
+)
