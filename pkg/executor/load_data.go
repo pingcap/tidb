@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -556,7 +557,11 @@ func (w *encodeWorker) parserData2TableData(
 				var err error
 				d, err = w.getColDefaultValue(col.Offset, col)
 				if err != nil {
-					return nil, err
+					// A missing geometry field is NULL, so NOT NULL gives 1263.
+					if col.GetType() != mysql.TypeGeometry || !table.ErrNoDefaultValue.Equal(err) {
+						return nil, err
+					}
+					d = types.Datum{}
 				}
 			}
 
@@ -588,6 +593,13 @@ func (w *encodeWorker) parserData2TableData(
 		}
 		row = append(row, d)
 	}
+	if w.valueTypes == nil {
+		// The file's fields, untyped, then the SET clause's values.
+		w.valueTypes = make([]*types.FieldType, len(row)-len(w.colAssignExprs), len(row))
+		for _, expr := range w.colAssignExprs {
+			w.valueTypes = append(w.valueTypes, expr.GetType(w.Ctx().GetExprCtx().GetEvalCtx()))
+		}
+	}
 
 	// a new row buffer will be allocated in getRow
 	newRow, err := w.getRow(ctx, row)
@@ -601,6 +613,12 @@ func (w *encodeWorker) parserData2TableData(
 		if dbterror.ErrInvalidAutoRandom.Equal(err) {
 			return nil, err
 		}
+		// Never warnings: geometry has no zero value. Under LOAD DATA, only a geometry column
+		// returns 1263.
+		if table.IsGeometryValueError(err) || table.ErrWarnNullToNotnull.Equal(err) ||
+			(table.ErrNoDefaultValue.Equal(err) && w.omitsGeometryWithoutDefault()) {
+			return nil, err
+		}
 		w.handleWarning(err)
 		logutil.Logger(ctx).Error("failed to get row", zap.Error(err))
 		// TODO: shall we ignore this row? Returning nil will make the caller panic.
@@ -608,6 +626,17 @@ func (w *encodeWorker) parserData2TableData(
 	}
 
 	return newRow, nil
+}
+
+// omitsGeometryWithoutDefault reports whether 1364 can come from a geometry column.
+func (w *encodeWorker) omitsGeometryWithoutDefault() bool {
+	for _, col := range w.Table.Cols() {
+		if col.GetType() == mysql.TypeGeometry && mysql.HasNotNullFlag(col.GetFlag()) && col.GetDefaultValue() == nil &&
+			!col.IsGenerated() && !slices.ContainsFunc(w.insertColumns, func(c *table.Column) bool { return c.ID == col.ID }) {
+			return true
+		}
+	}
+	return false
 }
 
 // commitWorker is a sub-worker of LoadDataWorker that dedicated to commit data.

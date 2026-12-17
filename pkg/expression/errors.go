@@ -41,6 +41,16 @@ var (
 	ErrFuncIndexDataIsTooLong      = dbterror.ClassExpression.NewStd(mysql.ErrFunctionalIndexDataIsTooLong)
 	ErrFunctionNotExists           = dbterror.ClassExpression.NewStd(mysql.ErrSpDoesNotExist)
 
+	// Geometry function errors.
+	ErrGISInvalidData            = dbterror.ClassExpression.NewStd(mysql.ErrGISInvalidData)
+	ErrGISDataWrongEndianess     = dbterror.ClassExpression.NewStd(mysql.ErrGISDataWrongEndianess)
+	ErrInvalidOptionKey          = dbterror.ClassExpression.NewStd(mysql.ErrInvalidOptionKey)
+	ErrInvalidOptionValue        = dbterror.ClassExpression.NewStd(mysql.ErrInvalidOptionValue)
+	ErrInvalidOptionKeyValuePair = dbterror.ClassExpression.NewStd(mysql.ErrInvalidOptionKeyValuePair)
+	ErrDuplicateOptionKey        = dbterror.ClassExpression.NewStd(mysql.ErrDuplicateOptionKey)
+	ErrLongitudeOutOfRange       = dbterror.ClassExpression.NewStd(mysql.ErrLongitudeOutOfRange)
+	ErrLatitudeOutOfRange        = dbterror.ClassExpression.NewStd(mysql.ErrLatitudeOutOfRange)
+
 	// All the un-exported errors are defined here:
 	errZlibZData                     = dbterror.ClassExpression.NewStd(mysql.ErrZlibZData)
 	errZlibZBuf                      = dbterror.ClassExpression.NewStd(mysql.ErrZlibZBuf)

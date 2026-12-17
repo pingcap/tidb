@@ -101,4 +101,10 @@ var (
 	// ErrTimestampInDSTTransition is returned if the converted timestamp is in the Daylight Saving Time
 	// transition when time leaps forward (normally skips one hour).
 	ErrTimestampInDSTTransition = dbterror.ClassExecutor.NewStd(mysql.ErrTimeStampInDSTTransition)
+	// ErrSRSNotFound is returned when an SRID is not in the spatial reference system catalog.
+	ErrSRSNotFound = dbterror.ClassTypes.NewStd(mysql.ErrSRSNotFound)
+	// ErrCantCreateGeometryObject is error 1416: not a geometry of the column's subtype.
+	ErrCantCreateGeometryObject = dbterror.ClassTypes.NewStd(mysql.ErrCantCreateGeometryObject)
+	// ErrWrongSRIDForColumn is error 3643: the geometry's SRID differs from the column's.
+	ErrWrongSRIDForColumn = dbterror.ClassTypes.NewStd(mysql.ErrWrongSRIDForColumn)
 )

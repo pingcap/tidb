@@ -21,6 +21,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/cascades/base"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/mock"
@@ -804,6 +805,20 @@ func TestDeriveCollation(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestGeometryToBareCollation(t *testing.T) {
+	ctx := mock.NewContext()
+	require.NoError(t, ctx.GetSessionVars().SetSystemVarWithoutValidation(vardef.CharacterSetConnection, charset.CharsetUTF8MB4))
+	require.NoError(t, ctx.GetSessionVars().SetSystemVarWithoutValidation(vardef.CollationConnection, "utf8mb4_general_ci"))
+	tp := types.NewFieldType(mysql.TypeGeometry)
+	tp.SetCharset(charset.CharsetBin)
+	tp.SetCollate(charset.CollationBin)
+	f := BuildGeometryToBareFunction(ctx, &Column{RetType: tp, UniqueID: 1})
+	require.Equal(t, InternalFuncGeometryToBare, f.(*ScalarFunction).FuncName.L)
+	chs, coll := f.CharsetAndCollation()
+	require.Equal(t, []string{charset.CharsetBin, charset.CollationBin}, []string{chs, coll})
+	require.Equal(t, CoercibilityImplicit, f.Coercibility())
 }
 
 func TestCompareString(t *testing.T) {

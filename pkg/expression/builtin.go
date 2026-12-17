@@ -629,7 +629,7 @@ func (b *baseFunctionClass) verifyArgsByCount(l int) error {
 // VerifyArgsWrapper verifies a function by its name and the count of the arguments.
 // Note that this function assumes that the function is supported.
 func VerifyArgsWrapper(name string, l int) error {
-	f, ok := funcs[name]
+	f, ok := lookupFunctionClass(name)
 	if !ok {
 		return nil
 	}
@@ -1036,15 +1036,40 @@ var funcs = map[string]functionClass{
 	ast.SetVal:  &setValFunctionClass{baseFunctionClass{ast.SetVal, 2, 2}},
 }
 
+// geometryFuncs exist only while types.GeometryEnabled is set, and take GEOMETRY arguments in
+// the stored format. Each must also be in IllegalFunctions4GeneratedColumns.
+var geometryFuncs = map[string]functionClass{
+	ast.StGeomFromText:     &stGeomFromTextFunctionClass{baseFunctionClass{ast.StGeomFromText, 1, 3}},
+	ast.StGeometryFromText: &stGeomFromTextFunctionClass{baseFunctionClass{ast.StGeometryFromText, 1, 3}},
+	ast.StGeomFromWKB:      &stGeomFromWKBFunctionClass{baseFunctionClass{ast.StGeomFromWKB, 1, 3}},
+	ast.StGeometryFromWKB:  &stGeomFromWKBFunctionClass{baseFunctionClass{ast.StGeometryFromWKB, 1, 3}},
+	ast.StGeomFromEWKB:     &stGeomFromEWKBFunctionClass{baseFunctionClass{ast.StGeomFromEWKB, 1, 1}},
+	ast.StAsText:           &stAsTextFunctionClass{baseFunctionClass{ast.StAsText, 1, 2}},
+	ast.StAsWKT:            &stAsTextFunctionClass{baseFunctionClass{ast.StAsWKT, 1, 2}},
+	ast.StAsBinary:         &stAsBinaryFunctionClass{baseFunctionClass{ast.StAsBinary, 1, 2}},
+	ast.StAsWKB:            &stAsBinaryFunctionClass{baseFunctionClass{ast.StAsWKB, 1, 2}},
+	ast.StAsEWKB:           &stAsEWKBFunctionClass{baseFunctionClass{ast.StAsEWKB, 1, 1}},
+}
+
+// TODO(#72188): once geometry is enabled, move geometryFuncs into funcs, look up funcs directly
+// again, and keep only the names of geometryFuncs, for WrapGeometryArgs.
+func lookupFunctionClass(name string) (functionClass, bool) {
+	fc, ok := funcs[name]
+	if !ok && types.GeometryEnabled {
+		fc, ok = geometryFuncs[name]
+	}
+	return fc, ok
+}
+
 // IsFunctionSupported check if given function name is a builtin sql function.
 func IsFunctionSupported(name string) bool {
-	_, ok := funcs[name]
+	_, ok := lookupFunctionClass(name)
 	return ok
 }
 
 // GetDisplayName translate a function name to its display name
 func GetDisplayName(name string) string {
-	if funClass, ok := funcs[name]; ok {
+	if funClass, ok := lookupFunctionClass(name); ok {
 		if funClass, ok := funClass.(functionClassWithName); ok {
 			return funClass.getDisplayName()
 		}
@@ -1075,6 +1100,11 @@ func GetBuiltinList() []string {
 			continue
 		}
 		res = append(res, funcName)
+	}
+	if types.GeometryEnabled {
+		for funcName := range geometryFuncs {
+			res = append(res, funcName)
+		}
 	}
 
 	extensionFuncs.Range(func(key, _ any) bool {
