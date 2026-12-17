@@ -134,7 +134,6 @@ import (
 	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/oracle"
 	tikvutil "github.com/tikv/client-go/v2/util"
-	gouberatomic "go.uber.org/atomic"
 	"go.uber.org/zap"
 )
 
@@ -2861,10 +2860,8 @@ func (s *session) GetDistSQLCtx() *distsqlctx.DistSQLContext {
 			ConnectionID:                vars.ConnectionID,
 			SessionAlias:                vars.SessionAlias,
 
-			ExecDetails: &sc.SyncExecDetails,
-		}
-		if ret.MaxKeysRead > 0 {
-			ret.MaxKeysReadCounter = new(gouberatomic.Uint64)
+			ExecDetails:        &sc.SyncExecDetails,
+			MaxKeysReadCounter: &sc.KeysRead,
 		}
 		return ret
 	})

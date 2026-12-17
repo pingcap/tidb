@@ -33,6 +33,7 @@ go_library(
         "//pkg/util/codec",
         "//pkg/util/collate",
         "//pkg/util/dbterror",
+        "//pkg/util/dbterror/exeerrors",
         "//pkg/util/execdetails",
         "//pkg/util/intest",
         "//pkg/util/logutil",
