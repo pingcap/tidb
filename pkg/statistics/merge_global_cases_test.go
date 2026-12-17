@@ -894,7 +894,10 @@ func TestMergePartTopNAndHistToGlobalVirtualHistChunking(t *testing.T) {
 //     complete distinct-value set and are always retained.
 //  4. Pool exactly at capacity (NDV == numTopN): nothing was evicted, so
 //     this is a complete enumeration too and the singletons survive.
-//  5. The gate follows the supplied policy, not the compiled-in default.
+//  5. The gate follows tidb_analyze_default_num_topn rather than the
+//     compiled-in constant: with the active default raised, that size
+//     prunes while the constant default is treated as explicit. The
+//     planner applies the sysvar, so the cases pass its decision.
 func TestMergePartTopNAndHistToGlobalSingletonFilter(t *testing.T) {
 	sc := stmtctx.NewStmtCtxWithTimeZone(time.UTC)
 	killer := sqlkiller.SQLKiller{}
@@ -1007,8 +1010,12 @@ func TestMergePartTopNAndHistToGlobalSingletonFilter(t *testing.T) {
 		"all %d singletons must appear in global TopN; got %d", statistics.DefaultTopNValue, len(exactGTopN.TopN))
 	rowsPreserved(t, exactTC, exactGTopN, exactGHist)
 
-	// 5. With a planned default of 150, the merge may prune at 150 but
-	// must keep singletons at the compiled-in default of 100.
+	// 5. The gate follows tidb_analyze_default_num_topn, mirroring
+	// BuildHistAndTopN: with the active default raised to 150,
+	// numTopN=150 prunes singletons, while numTopN=statistics.DefaultTopNValue
+	// (the constant, no longer the active default) is treated as an
+	// explicit user choice and keeps them. The planner makes this decision,
+	// so pass it in the options.
 	sysvarTC := mergeCase{
 		name:       "sysvar_default_topn_filters_singletons",
 		numTopN:    150,
