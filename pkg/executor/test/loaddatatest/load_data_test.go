@@ -763,11 +763,11 @@ func TestLoadDataGeometry(t *testing.T) {
 	escape := strings.NewReplacer("\\", "\\\\", "\x00", "\\0", "\t", "\\t", "\n", "\\n").Replace
 	pointZ := "\x00\x00\x00\x00\x01\x01\x00\x00\x80\x00\x00\x00\x00\x00\x00\xf0\x3f\x00\x00\x00\x00\x00\x00\x00\x40\x00\x00\x00\x00\x00\x00\x08\x40"
 	require.NoError(t, load("5\t"+escape(pointZ)+"\n", "LOAD DATA LOCAL INFILE '/tmp/nonexistence.tsv' INTO TABLE t"))
-	require.NoError(t, load("6\t000000000101000000000000000000F03F0000000000000040\n",
+	require.NoError(t, load("6\t000000000101000080000000000000F03F00000000000000400000000000000840\n",
 		"LOAD DATA LOCAL INFILE '/tmp/nonexistence.tsv' INTO TABLE t (id, @h) SET g = UNHEX(@h)"))
 	require.Equal(t, []string{
 		"5 01000000000101000080000000000000F03F00000000000000400000000000000840",
-		"6 01000000000101000000000000000000F03F0000000000000040",
+		"6 01000000000101000080000000000000F03F00000000000000400000000000000840",
 	}, stored("SELECT id, g FROM t WHERE id >= 5 ORDER BY id"))
 	stored0 := "\x01\x00\x00\x00\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xf0\x3f\x00\x00\x00\x00\x00\x00\x00\x40"
 	for _, line := range []string{
@@ -805,11 +805,11 @@ func TestLoadDataGeometry(t *testing.T) {
 	tk.MustExec("CREATE TABLE nz (id INT PRIMARY KEY, n INT NOT NULL, v VARCHAR(10) NOT NULL)")
 	tk.MustExec("CREATE TABLE nzg (id INT PRIMARY KEY, n INT NOT NULL, v VARCHAR(10) NOT NULL, g GEOMETRY NOT NULL)")
 	const point0Hex = "000000000101000000000000000000F03F0000000000000040" // POINT(1 2)
-	for _, c := range []struct{ data, sql string }{
-		{"1\n", "LOAD DATA LOCAL INFILE '/tmp/nonexistence.tsv' INTO TABLE nz (id)"},
-		{"1\n", "LOAD DATA LOCAL INFILE '/tmp/nonexistence.tsv' IGNORE INTO TABLE nz (id)"},
-		{"1\t" + point0Hex + "\n", "LOAD DATA LOCAL INFILE '/tmp/nonexistence.tsv' INTO TABLE nzg (id, @h) SET g = UNHEX(@h)"},
-		{"1\t" + point0Hex + "\n", "LOAD DATA LOCAL INFILE '/tmp/nonexistence.tsv' IGNORE INTO TABLE nzg (id, @h) SET g = UNHEX(@h)"},
+	for _, c := range []struct{ data, sql, table string }{
+		{"1\n", "LOAD DATA LOCAL INFILE '/tmp/nonexistence.tsv' INTO TABLE nz (id)", "nz"},
+		{"1\n", "LOAD DATA LOCAL INFILE '/tmp/nonexistence.tsv' IGNORE INTO TABLE nz (id)", "nz"},
+		{"1\t" + point0Hex + "\n", "LOAD DATA LOCAL INFILE '/tmp/nonexistence.tsv' INTO TABLE nzg (id, @h) SET g = UNHEX(@h)", "nzg"},
+		{"1\t" + point0Hex + "\n", "LOAD DATA LOCAL INFILE '/tmp/nonexistence.tsv' IGNORE INTO TABLE nzg (id, @h) SET g = UNHEX(@h)", "nzg"},
 	} {
 		tk.MustExec("DELETE FROM nz")
 		tk.MustExec("DELETE FROM nzg")
@@ -818,7 +818,10 @@ func TestLoadDataGeometry(t *testing.T) {
 		tk.MustQuery("SHOW WARNINGS").Check(testkit.Rows(
 			"Warning 1364 Field 'n' doesn't have a default value",
 			"Warning 1364 Field 'v' doesn't have a default value"))
-		tk.MustQuery("SELECT id, n, v FROM nz UNION ALL SELECT id, n, v FROM nzg").Check(testkit.Rows("1 0 "))
+		tk.MustQuery("SELECT id, n, v FROM " + c.table).Check(testkit.Rows("1 0 "))
+		if c.table == "nzg" {
+			require.Equal(t, []string{"1 01" + point0Hex}, stored("SELECT id, g FROM nzg"), c.sql)
+		}
 	}
 
 	// An AUTO_INCREMENT column without a default keeps warning 1364 and skips the row.
