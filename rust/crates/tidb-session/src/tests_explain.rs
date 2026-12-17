@@ -12084,3 +12084,38 @@ fn table_sample_has_no_access_object() {
         ]
     );
 }
+
+/// Go `rewriteFuncCall`'s `ast.Ifnull` arm: `IFNULL(col, x)` over a NOT NULL
+/// column is the column itself when the IFNULL would have the column's own
+/// type, and stays an IFNULL otherwise. Oracle: Go master 77d801c00b.
+#[test]
+fn ifnull_of_not_null_column_is_the_column() {
+    let mut session = Session::new();
+    session.run("create table t(a int not null, b int)").unwrap();
+    session.run("insert into t values (1, null), (2, 5)").unwrap();
+    assert_eq!(
+        row_text(session.run("explain format='brief' select ifnull(a, null) from t")),
+        [
+            ["TableReader", "10000.00", "root", "", "data:TableFullScan"],
+            ["└─TableFullScan", "10000.00", "cop[tikv]", "table:t", "keep order:false, stats:pseudo"],
+        ]
+    );
+    assert_eq!(
+        row_text(session.run("explain format='brief' select * from t where ifnull(a, null) > 1")),
+        [
+            ["TableReader", "3333.33", "root", "", "data:Selection"],
+            ["└─Selection", "3333.33", "cop[tikv]", "", "gt(test.t.a, 1)"],
+            ["  └─TableFullScan", "10000.00", "cop[tikv]", "table:t", "keep order:false, stats:pseudo"],
+        ]
+    );
+    assert_eq!(row_text(session.run("select ifnull(a, null) from t order by a")), [["1"], ["2"]]);
+    // The IFNULL's type differs from `a`'s: it stays.
+    assert_eq!(
+        row_text(session.run("explain format='brief' select ifnull(a, b) from t")),
+        [
+            ["Projection", "10000.00", "root", "", "ifnull(test.t.a, test.t.b)->Column#5"],
+            ["└─TableReader", "10000.00", "root", "", "data:TableFullScan"],
+            ["  └─TableFullScan", "10000.00", "cop[tikv]", "table:t", "keep order:false, stats:pseudo"],
+        ]
+    );
+}

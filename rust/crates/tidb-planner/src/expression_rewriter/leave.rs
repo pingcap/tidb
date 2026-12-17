@@ -1782,6 +1782,53 @@ fn set_expression_ret_type(expression: &mut Expression, ret_type: FieldType) {
     }
 }
 
+/// Go `rewriteFuncCall`'s `ast.Ifnull` arm: `IFNULL(col, x)` is `col` when
+/// `col` is NOT NULL and the IFNULL would have `col`'s own type -- "Keep the
+/// IFNULL call when its inferred return type differs from the non-null
+/// column. Replacing it with CAST can change comparison semantics for
+/// mixed-type expressions." Not in a result expression over a masked plan
+/// (Go `!er.preserveMaskingDependencies`): a policy can make the column NULL.
+fn ifnull_of_not_null_column(
+    args: &[Expression],
+    resolver: &impl ColumnResolver,
+) -> Result<Option<Expression>, EvalError> {
+    use tidb_datatype::FieldTypeFlags;
+    let [lhs @ Expression::Column(_), rhs] = args else {
+        return Ok(None);
+    };
+    let (Some(lhs_tp), Some(rhs_tp)) = (lhs.static_type(), rhs.static_type()) else {
+        return Ok(None);
+    };
+    if resolver.masking_sources().is_some()
+        || matches!(lhs_tp.code(), FieldTypeCode::Enum | FieldTypeCode::Set)
+        || !lhs_tp.has_flag(FieldTypeFlags::NOT_NULL)
+    {
+        return Ok(None);
+    }
+    let mut ret_tp = tidb_expr::infer_type_4_control_funcs(
+        &tidb_expr::builtin::ResolverBuildContext(resolver),
+        "ifnull",
+        args,
+    )?;
+    ret_tp.add_flags((lhs_tp.flags() | rhs_tp.flags()) & FieldTypeFlags::NOT_NULL);
+    if lhs_tp.code() == FieldTypeCode::Null && rhs_tp.code() == FieldTypeCode::Null {
+        ret_tp.set_code(FieldTypeCode::Null);
+        ret_tp.set_flen(0);
+        ret_tp.set_decimal(0);
+        tidb_expr::wrap_cast::set_bin_chs_cln_flag(&mut ret_tp);
+    }
+    if lhs_tp.code() != ret_tp.code()
+        || lhs_tp.charset_name() != ret_tp.charset_name()
+        || lhs_tp.collation_name() != ret_tp.collation_name()
+        || lhs_tp.flen() != ret_tp.flen()
+        || lhs_tp.decimal() != ret_tp.decimal()
+        || lhs_tp.flags() != ret_tp.flags()
+    {
+        return Ok(None);
+    }
+    Ok(Some(lhs.clone()))
+}
+
 /// Go `newFunctionImpl` for an already-built argument list: the build-time
 /// argument handling, the result type, and the signature casts of the builtin
 /// `lowered`. NULLIF re-enters here to build the `if` it is rewritten to.
@@ -1816,6 +1863,13 @@ fn finish_function_call(
             FieldType::new(FieldTypeCode::Null),
         ));
         return finish_function_call("if", vec![condition, null, value], resolver);
+    }
+    // Go `rewriteFuncCall`'s `ast.Ifnull` arm: "when column is not null,
+    // ifnull on such column can be optimized to a cast."
+    if lowered == "ifnull" && rewritten.len() == 2 {
+        if let Some(column) = ifnull_of_not_null_column(&rewritten, resolver)? {
+            return Ok(column);
+        }
     }
     // Go `newFunctionImpl`: `case ast.Sysdate: if ctx.GetSysdateIsNow() {
     // funcName = ast.Now }`, before the class is looked up.
