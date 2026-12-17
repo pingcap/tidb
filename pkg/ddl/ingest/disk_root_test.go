@@ -72,7 +72,8 @@ func TestDiskRootBufferedUsage(t *testing.T) {
 	quota := vardef.DDLDiskQuota.Load()
 	t.Cleanup(func() { vardef.DDLDiskQuota.Store(quota) })
 	vardef.DDLDiskQuota.Store(math.MaxUint64)
-	d := NewDiskRootImpl(cfg.LocalStoreDir).(*diskRootImpl)
+	d, ok := NewDiskRootImpl(cfg.LocalStoreDir).(*diskRootImpl)
+	require.True(t, ok)
 	d.Add(1, &litBackendCtx{backend: b})
 	t.Cleanup(func() { d.Remove(1) })
 	d.UpdateUsage()
@@ -118,7 +119,8 @@ func (r diskUsageTracker) GetDiskUsage() (diskSize, memSize uint64) {
 func TestDiskRootAggregatesBufferedUsage(t *testing.T) {
 	quota := vardef.DDLDiskQuota.Load()
 	t.Cleanup(func() { vardef.DDLDiskQuota.Store(quota) })
-	d := NewDiskRootImpl(t.TempDir()).(*diskRootImpl)
+	d, ok := NewDiskRootImpl(t.TempDir()).(*diskRootImpl)
+	require.True(t, ok)
 	d.Add(1, diskUsageTracker{diskSize: 100, memSize: 10})
 	t.Cleanup(func() { d.Remove(1) })
 
