@@ -6937,8 +6937,13 @@ def go_deps():
         patches = [
             "//build/patches:org_golang_x_tools.patch",
         ],
+<<<<<<< HEAD
         sum = "h1:3+hClM1aLL5mjMKm5ovokw9epgRXPuu2tILgismM6RE=",
         version = "v0.48.0",
+=======
+        sum = "h1:7Kn5x/d1svx/PzryTsqeoZN4TZwqeH5pGWjefhLi/1Q=",
+        version = "v0.47.0",
+>>>>>>> 18ec04a2d8f (build: prepare Bazel tooling for Go 1.27 (#72082))
     )
     go_repository(
         name = "org_golang_x_tools_go_expect",
