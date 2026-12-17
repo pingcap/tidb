@@ -131,7 +131,10 @@ func evalBare(ctx EvalContext, fn string, arg Expression, row chunk.Row) ([]byte
 	stored := IsGeometry(ctx, arg)
 	var bare []byte
 	if stored {
-		bare, err = geocodec.StoredToBare(b)
+		// Callers read the root header.
+		if bare, err = geocodec.StoredToBare(b); err == nil {
+			_, _, err = geocodec.Header(bare)
+		}
 	} else {
 		bare, _, _, err = geocodec.ParseColumnValue(b)
 	}
