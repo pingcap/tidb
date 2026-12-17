@@ -32,7 +32,7 @@ func FromWKT(wkt string, srid uint32, swapXY bool, check func(x, y float64) erro
 	if _, err := p.geometry(1, wktDims{}); err != nil {
 		return nil, err
 	}
-	if p.peek() != 0 || p.broken {
+	if p.peek(); p.pos < len(p.s) || p.broken {
 		return nil, ErrInvalid
 	}
 	return finishInput(p.out, srid, p.checkErr)
