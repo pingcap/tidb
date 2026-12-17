@@ -373,13 +373,16 @@ func newPlanCacheKeyWithMatchedBinding(
 		latestSchemaVersion = domain.GetDomain(sctx).InfoSchema().SchemaMetaVersion()
 	}
 
-	// rebuild key to exclude kv.TiFlash when stmt is not read only
 	vars := sctx.GetSessionVars()
-	if _, isolationReadContainTiFlash := vars.IsolationReadEngines[kv.TiFlash]; isolationReadContainTiFlash && !IsReadOnly(stmt.PreparedAst.Stmt, vars) {
-		delete(vars.IsolationReadEngines, kv.TiFlash)
-		defer func() {
-			vars.IsolationReadEngines[kv.TiFlash] = struct{}{}
-		}()
+	var isoMask uint8
+	if _, ok := vars.IsolationReadEngines[kv.TiDB]; ok {
+		isoMask |= 1
+	}
+	if _, ok := vars.IsolationReadEngines[kv.TiKV]; ok {
+		isoMask |= 2
+	}
+	if _, ok := vars.IsolationReadEngines[kv.TiFlash]; ok && IsReadOnly(stmt.PreparedAst.Stmt, vars) {
+		isoMask |= 4
 	}
 
 	if stmt.StmtText == "" {
@@ -407,13 +410,18 @@ func newPlanCacheKeyWithMatchedBinding(
 
 	// not allow to share the same plan among different users for safety.
 	var userName, hostName string
-	if sctx.GetSessionVars().User != nil { // might be nil if in test
-		userName = sctx.GetSessionVars().User.AuthUsername
-		hostName = sctx.GetSessionVars().User.AuthHostname
+	if vars.User != nil { // might be nil if in test
+		userName = vars.User.AuthUsername
+		hostName = vars.User.AuthHostname
 	}
 
 	// the user might switch the prune mode dynamically
-	pruneMode := sctx.GetSessionVars().PartitionPruneMode.Load()
+	pruneMode := vars.PartitionPruneMode.Load()
+
+	// stats ver can affect cached plan, unless a binding is active and PlanCacheSkipStatsOnBinding
+	// is enabled — a binding pins the plan via hints, so stats changes cannot alter the chosen plan.
+	useStatsHash := vars.PlanCacheInvalidationOnFreshStats && (binding == "" || !vars.PlanCacheSkipStatsOnBinding)
+	dirtyTables := vars.StmtCtx.TblInfo2UnionScan
 
 	// precalculate the length of the hash buffer, note each time add an element to the buffer, need
 	// to update hashLen accordingly
@@ -433,13 +441,13 @@ func newPlanCacheKeyWithMatchedBinding(
 		// '|' + each limit count/offset takes 8 bytes + '|'
 		hashLen += 2 + len(stmt.limits)*2*8
 	}
-	if vars.PlanCacheInvalidationOnFreshStats && (binding == "" || !vars.PlanCacheSkipStatsOnBinding) {
+	if useStatsHash {
 		// statsVerHash: skipped when a binding is matched and PlanCacheSkipStatsOnBinding is on,
 		// because a binding pins the plan via hints so stats changes cannot alter the chosen plan.
 		hashLen += 8
 	}
 	// dirty tables
-	hashLen += 8 * len(vars.StmtCtx.TblInfo2UnionScan)
+	hashLen += 8 * len(dirtyTables)
 	// txn status
 	hashLen += 6
 	// Skip Scan enablement.
@@ -472,13 +480,13 @@ func newPlanCacheKeyWithMatchedBinding(
 	hash = codec.EncodeInt(hash, int64(vars.SQLMode))
 	hash = append(hash, bool2Byte(vars.EnableNoBackslashEscapesInLike))
 	hash = codec.EncodeInt(hash, int64(timezoneOffset))
-	if _, ok := vars.IsolationReadEngines[kv.TiDB]; ok {
+	if isoMask&1 != 0 {
 		hash = append(hash, kv.TiDB.Name()...)
 	}
-	if _, ok := vars.IsolationReadEngines[kv.TiKV]; ok {
+	if isoMask&2 != 0 {
 		hash = append(hash, kv.TiKV.Name()...)
 	}
-	if _, ok := vars.IsolationReadEngines[kv.TiFlash]; ok {
+	if isoMask&4 != 0 {
 		hash = append(hash, kv.TiFlash.Name()...)
 	}
 	hash = codec.EncodeInt(hash, int64(vars.SelectLimit))
@@ -527,7 +535,7 @@ func newPlanCacheKeyWithMatchedBinding(
 
 	// stats ver can affect cached plan, unless a binding is active and PlanCacheSkipStatsOnBinding
 	// is enabled — a binding pins the plan via hints, so stats changes cannot alter the chosen plan.
-	if vars.PlanCacheInvalidationOnFreshStats && (binding == "" || !vars.PlanCacheSkipStatsOnBinding) {
+	if useStatsHash {
 		var statsVerHash uint64
 		for _, t := range stmt.tables {
 			statsVerHash += getLatestVersionFromStatsTable(sctx, t.Meta(), t.Meta().ID) // use '+' as the hash function for simplicity
@@ -536,7 +544,6 @@ func newPlanCacheKeyWithMatchedBinding(
 	}
 
 	// handle dirty tables
-	dirtyTables := vars.StmtCtx.TblInfo2UnionScan
 	if len(dirtyTables) > 0 {
 		// Get int64 slice from pool
 		dirtyTableIDs := dirtyTableIDsPool.Get()[:0]
@@ -847,8 +854,10 @@ type PlanCacheStmt struct {
 	hasSubquery bool
 	// schemaReadOnlyTarget caches whether the statement has a node that may
 	// need a database read-only check. It depends only on the statement.
-	schemaReadOnlyTarget schemaReadOnlyTargetState
-	tables               []table.Table // to capture table stats changes
+	schemaReadOnlyTarget    schemaReadOnlyTargetState
+	schemaReadOnlyDBsCached bool
+	schemaReadOnlyDBs       []ast.CIStr
+	tables                  []table.Table // to capture table stats changes
 
 	NormalizedSQL       string
 	NormalizedPlan      string
@@ -871,6 +880,12 @@ type PlanCacheStmt struct {
 	dbName  []ast.CIStr
 	tblName []ast.CIStr
 	tbls    []table.Table
+
+	// Per-statement cache for unchanged plain InfoSchema lookups.
+	cachedBaseIS            infoschema.InfoSchema
+	cachedBaseISVer         int64
+	cachedRawTables         []table.Table
+	cachedNoMaskingPolicies bool
 }
 
 // PrepareStmtCacheEntry is stored in the session-level prepare dedup cache.

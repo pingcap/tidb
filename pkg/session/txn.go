@@ -742,7 +742,7 @@ func (tf *txnFuture) wait() (kv.Transaction, error) {
 // Put this function here is to avoid cycle import.
 func (s *session) HasDirtyContent(tid int64) bool {
 	// There should not be dirty content in a txn with pipelined memdb, and it also doesn't support Iter function.
-	if s.txn.Transaction == nil || s.txn.Transaction.IsPipelined() {
+	if s.txn.Transaction == nil || s.txn.Transaction.IsPipelined() || s.txn.GetMemBuffer().Len() == 0 {
 		return false
 	}
 	seekKey := tablecodec.EncodeTablePrefix(tid)

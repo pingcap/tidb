@@ -438,6 +438,7 @@ type ExecStmt struct {
 	OutputNames []*types.FieldName
 	PsStmt      *plannercore.PlanCacheStmt
 	Ti          *TelemetryInfo
+	ti          TelemetryInfo
 }
 
 // GetStmtNode returns the stmtNode inside Statement
