@@ -50,8 +50,9 @@ func TestCollectStatsDeltaFlushObjectsForAnalyzeDottedNames(t *testing.T) {
 			// stringify to "a.b.c" if db and table names are joined with ".".
 			{AnalyzeInfo: core.AnalyzeInfo{DBName: "a.b", TableName: "c"}},
 			{AnalyzeInfo: core.AnalyzeInfo{DBName: "a", TableName: "b.c"}},
-			// Keep the duplicate target deduped.
+			// FLUSH STATS_DELTA treats both names as case-insensitive.
 			{AnalyzeInfo: core.AnalyzeInfo{DBName: "a", TableName: "b.c"}},
+			{AnalyzeInfo: core.AnalyzeInfo{DBName: "A", TableName: "B.C"}},
 		},
 	}
 

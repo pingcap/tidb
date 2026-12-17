@@ -122,21 +122,22 @@ func flushStatsDeltaForAnalyze(ctx context.Context, sctx sessionctx.Context, pla
 		return err
 	}
 
-	// HACK: test binaries have no real RPC peer to broadcast to; dump locally instead.
-	if runningUnderGoTest() {
-		flushedLocally, err := flushAnalyzeStatsDeltaForTest(ctx, sctx, plan)
-		if err != nil {
-			return err
-		}
-		if flushedLocally {
-			return nil
-		}
-	}
-
 	stmt := &ast.FlushStmt{
 		Tp:           ast.FlushStatsDelta,
 		IsCluster:    true,
 		FlushObjects: flushObjects,
+	}
+	// HACK: test binaries have no real RPC peer to broadcast to; dump locally instead.
+	if runningUnderGoTest() {
+		canBroadcast, err := canBroadcastAnalyzeStatsDeltaForTest(ctx)
+		if err != nil {
+			return err
+		}
+		// If every registered TiDB server has a reachable RPC endpoint, use the normal
+		// broadcast path so RPC-backed tests still exercise the production behavior.
+		if !canBroadcast {
+			return flushStatsDeltaOnCurrentInstance(ctx, sctx, stmt)
+		}
 	}
 	sql, err := restoreFlushStatsDeltaSQL(stmt)
 	if err != nil {
@@ -190,44 +191,24 @@ func collectStatsDeltaFlushObjectsForAnalyze(plan *core.Analyze) []*ast.StatsObj
 		tableName string
 	}
 	seenObjects := make(map[statsObjectKey]struct{}, len(plan.ColTasks))
-	appendFlushObject := func(task core.AnalyzeColumnsTask) {
-		dbName, tableName := task.DBName, task.TableName
-		if dbName == "" || tableName == "" {
+	for _, task := range plan.ColTasks {
+		if task.DBName == "" || task.TableName == "" {
 			intest.Assert(false, "analyze column task must have database-qualified table name")
-			return
+			continue
 		}
-		key := statsObjectKey{dbName: dbName, tableName: tableName}
+		dbName, tableName := ast.NewCIStr(task.DBName), ast.NewCIStr(task.TableName)
+		key := statsObjectKey{dbName: dbName.L, tableName: tableName.L}
 		if _, ok := seenObjects[key]; ok {
-			return
+			continue
 		}
 		seenObjects[key] = struct{}{}
 		flushObjects = append(flushObjects, &ast.StatsObject{
 			StatsObjectScope: ast.StatsObjectScopeTable,
-			DBName:           ast.NewCIStr(dbName),
-			TableName:        ast.NewCIStr(tableName),
+			DBName:           dbName,
+			TableName:        tableName,
 		})
 	}
-	for _, task := range plan.ColTasks {
-		appendFlushObject(task)
-	}
 	return flushObjects
-}
-
-func flushAnalyzeStatsDeltaForTest(ctx context.Context, sctx sessionctx.Context, plan *core.Analyze) (bool, error) {
-	canBroadcast, err := canBroadcastAnalyzeStatsDeltaForTest(ctx)
-	if err != nil {
-		return false, err
-	}
-	// If every registered TiDB server has a reachable RPC endpoint, use the normal
-	// broadcast path so RPC-backed tests still exercise the production behavior.
-	if canBroadcast {
-		return false, nil
-	}
-	targetIDs := collectAnalyzeStatsDeltaTargetIDsForTest(plan)
-	if len(targetIDs) == 0 {
-		return false, nil
-	}
-	return true, domain.GetDomain(sctx).StatsHandle().Usage().DumpStatsDeltaToKV(true, targetIDs...)
 }
 
 func canBroadcastAnalyzeStatsDeltaForTest(ctx context.Context) (bool, error) {
@@ -277,31 +258,6 @@ func isTiDBRPCReachableForTest(ctx context.Context, addr string) bool {
 	}
 	_ = conn.Close()
 	return true
-}
-
-func collectAnalyzeStatsDeltaTargetIDsForTest(plan *core.Analyze) []int64 {
-	targetIDs := make([]int64, 0, len(plan.ColTasks))
-	seenTargetIDs := make(map[int64]struct{}, len(plan.ColTasks))
-	appendTargetID := func(id int64) {
-		if _, ok := seenTargetIDs[id]; ok {
-			return
-		}
-		seenTargetIDs[id] = struct{}{}
-		targetIDs = append(targetIDs, id)
-	}
-	for _, task := range plan.ColTasks {
-		if task.TblInfo == nil {
-			intest.Assert(false, "analyze column task must have table info")
-			continue
-		}
-		appendTargetID(task.TblInfo.ID)
-		if partitionInfo := task.TblInfo.GetPartitionInfo(); partitionInfo != nil {
-			for _, def := range partitionInfo.Definitions {
-				appendTargetID(def.ID)
-			}
-		}
-	}
-	return targetIDs
 }
 
 // Next implements the Executor Next interface.
