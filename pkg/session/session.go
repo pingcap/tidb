@@ -1701,6 +1701,8 @@ func (s *session) GetAdvisoryLock(lockName string, timeout int64) error {
 	lock := &advisoryLock{session: sess, ctx: context.TODO(), owner: owner}
 	err = lock.GetLock(lockName, timeout)
 	if err != nil {
+		// GetLock has closed the session; unregister it as well.
+		infosync.DeleteInternalSession(sess)
 		return err
 	}
 	s.advisoryLocks[lockName] = lock
