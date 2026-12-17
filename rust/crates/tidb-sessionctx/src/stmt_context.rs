@@ -949,29 +949,43 @@ impl StatementMemorySlot {
     }
 }
 
+// The empty values every statement context starts from and every returned
+// pooled slot holds. One per thread, not one per process: each statement
+// clones and drops them, and a process-wide count would be one cache line
+// every connection's thread writes.
 fn empty_string_set() -> Arc<std::collections::HashSet<String>> {
-    static EMPTY: OnceLock<Arc<std::collections::HashSet<String>>> = OnceLock::new();
-    Arc::clone(EMPTY.get_or_init(Arc::default))
+    thread_local! {
+        static EMPTY: Arc<std::collections::HashSet<String>> = Arc::default();
+    }
+    EMPTY.try_with(Arc::clone).unwrap_or_default()
 }
 
 fn empty_pushdown_blacklist() -> Arc<std::collections::HashMap<String, u32>> {
-    static EMPTY: OnceLock<Arc<std::collections::HashMap<String, u32>>> = OnceLock::new();
-    Arc::clone(EMPTY.get_or_init(Arc::default))
+    thread_local! {
+        static EMPTY: Arc<std::collections::HashMap<String, u32>> = Arc::default();
+    }
+    EMPTY.try_with(Arc::clone).unwrap_or_default()
 }
 
 fn empty_stmt_ctx_shared() -> Arc<StmtCtxShared> {
-    static EMPTY: OnceLock<Arc<StmtCtxShared>> = OnceLock::new();
-    Arc::clone(EMPTY.get_or_init(Arc::default))
+    thread_local! {
+        static EMPTY: Arc<StmtCtxShared> = Arc::default();
+    }
+    EMPTY.try_with(Arc::clone).unwrap_or_default()
 }
 
 fn empty_statement_runaway() -> Arc<StatementRunaway> {
-    static EMPTY: OnceLock<Arc<StatementRunaway>> = OnceLock::new();
-    Arc::clone(EMPTY.get_or_init(Arc::default))
+    thread_local! {
+        static EMPTY: Arc<StatementRunaway> = Arc::default();
+    }
+    EMPTY.try_with(Arc::clone).unwrap_or_default()
 }
 
 fn empty_mpp_query_info() -> Arc<tidb_kv::mpp_query::MppQueryInfo> {
-    static EMPTY: OnceLock<Arc<tidb_kv::mpp_query::MppQueryInfo>> = OnceLock::new();
-    Arc::clone(EMPTY.get_or_init(Arc::default))
+    thread_local! {
+        static EMPTY: Arc<tidb_kv::mpp_query::MppQueryInfo> = Arc::default();
+    }
+    EMPTY.try_with(Arc::clone).unwrap_or_default()
 }
 
 fn reuse_arc<T: Default>(slot: &mut Arc<T>, reset: impl FnOnce(&mut T)) -> Arc<T> {
