@@ -146,6 +146,7 @@ type jobScheduler struct {
 	eventPublishStore notifier.Store
 
 	// those fields are created or initialized on start
+	defaultReorgWorkers  int
 	reorgWorkerPool      *workerPool
 	generalDDLWorkerPool *workerPool
 	seqAllocator         atomic.Uint64
@@ -176,9 +177,9 @@ func (s *jobScheduler) start() {
 			return wk, nil
 		}
 	}
-	// reorg worker count at least 1 at most 10.
-	reorgCnt := min(max(runtime.GOMAXPROCS(0)/4, 1), reorgWorkerCnt)
-	s.reorgWorkerPool = newDDLWorkerPool(pools.NewResourcePool(workerFactory(addIdxWorker), reorgCnt, reorgCnt, 0), jobTypeReorg)
+	// Only distributed index builds can use workers beyond the normal reorg limit.
+	s.defaultReorgWorkers = min(max(runtime.GOMAXPROCS(0)/4, 1), reorgWorkerCnt)
+	s.reorgWorkerPool = newDDLWorkerPool(pools.NewResourcePool(workerFactory(addIdxWorker), s.defaultReorgWorkers, variable.MaxDDLAddIndexConcurrency, 0), jobTypeReorg)
 	s.generalDDLWorkerPool = newDDLWorkerPool(pools.NewResourcePool(workerFactory(generalWorker), generalWorkerCnt, generalWorkerCnt, 0), jobTypeGeneral)
 	s.wg.RunWithLog(s.scheduleLoop)
 	s.wg.RunWithLog(func() {
@@ -371,7 +372,37 @@ func (s *jobScheduler) checkAndUpdateClusterState(needUpdate bool) error {
 	return nil
 }
 
+func isDistributedIndexJob(job *model.Job) bool {
+	meta := job.ReorgMeta
+	if meta == nil || !meta.IsDistReorg || !meta.IsFastReorg ||
+		(meta.ReorgTp == model.ReorgTypeNone && !ingest.LitInitialized) ||
+		(meta.ReorgTp != model.ReorgTypeNone && meta.ReorgTp != model.ReorgTypeIngest) {
+		return false
+	}
+	switch job.Type {
+	case model.ActionAddIndex, model.ActionAddPrimaryKey:
+		return true
+	case model.ActionMultiSchemaChange:
+		for _, sub := range job.MultiSchemaInfo.SubJobs {
+			if sub.Type != model.ActionAddIndex && sub.Type != model.ActionAddPrimaryKey {
+				return false
+			}
+		}
+		return len(job.MultiSchemaInfo.SubJobs) > 0
+	}
+	return false
+}
+
+func (s *jobScheduler) canRunReorgJob(job *model.Job, limit int) bool {
+	active := s.reorgWorkerPool.inUse()
+	return active < s.defaultReorgWorkers || (active < limit && isDistributedIndexJob(job))
+}
+
 func (s *jobScheduler) loadAndDeliverJobs(se *sess.Session) error {
+	reorgLimit := max(s.defaultReorgWorkers, int(variable.DDLAddIndexConcurrency.Load()))
+	if err := s.reorgWorkerPool.resize(reorgLimit); err != nil {
+		return errors.Trace(err)
+	}
 	if s.generalDDLWorkerPool.available() == 0 && s.reorgWorkerPool.available() == 0 {
 		return nil
 	}
@@ -404,7 +435,7 @@ func (s *jobScheduler) loadAndDeliverJobs(se *sess.Session) error {
 		intest.Assert(job.Version > 0, "job version should be greater than 0")
 
 		involving := job.GetInvolvingSchemaInfo()
-		if targetPool.available() == 0 {
+		if targetPool.available() == 0 || (reorgJob && !s.canRunReorgJob(&job, reorgLimit)) {
 			s.runningJobs.addPending(involving)
 			continue
 		}

@@ -811,6 +811,11 @@ var defaultSysVars = []*SysVar{
 		MemQuotaBindingCache.Store(TidbOptInt64(val, DefTiDBMemQuotaBindingCache))
 		return nil
 	}},
+	{Scope: ScopeGlobal, Name: TiDBDDLEnableHighConcurrencyAddIndex, Value: "0", Type: TypeUnsigned, MaxValue: MaxDDLAddIndexConcurrency,
+		SetGlobal: func(_ context.Context, _ *SessionVars, val string) error {
+			DDLAddIndexConcurrency.Store(int32(TidbOptInt(val, 0)))
+			return nil
+		}},
 	{Scope: ScopeGlobal, Name: TiDBDDLFlashbackConcurrency, Value: strconv.Itoa(DefTiDBDDLFlashbackConcurrency), Type: TypeUnsigned, MinValue: 1, MaxValue: MaxConfigurableConcurrency, SetGlobal: func(_ context.Context, s *SessionVars, val string) error {
 		SetDDLFlashbackConcurrency(int32(tidbOptPositiveInt32(val, DefTiDBDDLFlashbackConcurrency)))
 		return nil

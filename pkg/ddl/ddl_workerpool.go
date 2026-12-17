@@ -87,3 +87,13 @@ func (wp *workerPool) tp() jobType {
 func (wp *workerPool) available() int {
 	return int(wp.resPool.Available())
 }
+
+func (wp *workerPool) inUse() int {
+	return int(wp.resPool.Capacity()) - wp.available()
+}
+
+// Only the scheduler checks out workers. Shrink by at most the idle count,
+// since SetCapacity would otherwise block the scheduler until jobs finish.
+func (wp *workerPool) resize(limit int) error {
+	return wp.resPool.SetCapacity(max(limit, wp.inUse()))
+}
