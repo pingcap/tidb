@@ -84,6 +84,19 @@ pub trait Plan: Sized + Clone + Sync + Send + 'static {
         self.execute()
     }
 
+    /// [`Self::execute_attempt`] from the point where the request's own
+    /// first send has answered with `first`: what the plan's layers do with
+    /// a response (resolve the locks it reports and send again). `hints` are
+    /// the lock hints that send carried.
+    #[doc(hidden)]
+    fn resume_attempt(
+        &mut self,
+        first: Result<Self::Result>,
+        _hints: Option<ReadLockHintsInRequest>,
+    ) -> futures::future::BoxFuture<'_, Result<Self::Result>> {
+        Box::pin(async move { first })
+    }
+
     /// Returns and clears the TiKV target address that the most recent physical
     /// dispatch attempt actually reached (after admission and caller
     /// interceptors), matching client-go `RegionRequestSender.SendReqCtx`.
@@ -1577,6 +1590,17 @@ enum SendReqOutcome<T> {
 }
 
 #[allow(private_bounds)]
+/// A request's first send, made by its caller before any retry state
+/// existed (client-go `KVSnapshot.get`'s loop on its first pass): the
+/// replica it was sent to and what came back. The sender takes it up where
+/// that send answered instead of sending again.
+pub(crate) struct FirstAttempt<T> {
+    pub(crate) region_store: RegionStore,
+    pub(crate) result: Result<T>,
+    pub(crate) hints: Option<ReadLockHintsInRequest>,
+    pub(crate) started_at: Instant,
+}
+
 impl<P: Plan + Shardable, PdC: PdClient, R: RegionRetryState> RetryableMultiRegion<P, PdC, R>
 where
     P::Result: HasKeyErrors + HasRegionError,
@@ -1695,6 +1719,7 @@ where
                 preserve_region_results,
                 one_region,
                 false,
+                None,
             )
             .await;
         }
@@ -1753,6 +1778,7 @@ where
                             preserve_region_results,
                             one_region,
                             record_async_batch_get_metric,
+                            None,
                         )
                         .await;
                         (idx, (result, backoff))
@@ -1867,6 +1893,7 @@ where
         preserve_region_results: bool,
         one_region: Option<bool>,
         async_send: bool,
+        first: Option<FirstAttempt<P::Result>>,
     ) -> Result<<Self as Plan>::Result> {
         let trace = plan.transaction_batch_trace(region.id());
         if let Some(trace) = &trace {
@@ -1884,6 +1911,7 @@ where
             region,
             backoff,
             permits.map(Arc::as_ref),
+            first,
         );
         let outcome = if async_send {
             crate::trace::send_req_ctx(
@@ -1984,11 +2012,12 @@ where
         mut region: RegionWithLeader,
         backoff: &mut R,
         permits: Option<&Semaphore>,
+        mut first: Option<FirstAttempt<P::Result>>,
     ) -> SendReqOutcome<<Self as Plan>::Result> {
         loop {
             // Boxed: its state (about 4 KiB) would otherwise be part of, and
             // copied with, every future that awaits this handler.
-            match Box::pin(Self::send_req_once(pd_client, plan, region, backoff, permits)).await {
+            match Box::pin(Self::send_req_once(pd_client, plan, region, backoff, permits, first.take())).await {
                 ControlFlow::Continue(retry_region) => region = retry_region,
                 ControlFlow::Break(outcome) => return outcome,
             }
@@ -2003,8 +2032,11 @@ where
         region: RegionWithLeader,
         backoff: &mut R,
         permits: Option<&Semaphore>,
+        mut first: Option<FirstAttempt<P::Result>>,
     ) -> ControlFlow<SendReqOutcome<<Self as Plan>::Result>, RegionWithLeader> {
-        if backoff.is_cancelled() {
+        // A first attempt its caller already sent passed these checks there.
+        if first.is_some() {
+        } else if backoff.is_cancelled() {
             // client-go: the context's own error (canceled or past its deadline).
             let error = backoff
                 .request_cancellation()
@@ -2014,7 +2046,7 @@ where
         }
         // client-go `sendReqState.next`: an interruptible request stops
         // before each attempt once its query is killed.
-        if plan.is_interruptible() {
+        if first.is_none() && plan.is_interruptible() {
             if let Err(error) = backoff.check_killed().await {
                 return ControlFlow::Break(SendReqOutcome::Done(Err(error)));
             }
@@ -2024,18 +2056,23 @@ where
         let replica_read_config = plan.replica_read_config();
         let replica_selector_state = plan.replica_selector_state();
         let is_read_request = plan.is_read_request();
-        let region_store = match pd_client
-            .map_region_to_store_with_replica(
-                region,
-                replica_read_config,
-                replica_selector_state,
-                is_read_request,
-            )
-            .await
-            .and_then(|region_store| {
-                plan.apply_store(&region_store)?;
-                Ok(region_store)
-            }) {
+        let routed = match first.as_ref() {
+            // Routed, and applied to the request, by the caller.
+            Some(first) => Ok(first.region_store.clone()),
+            None => pd_client
+                .map_region_to_store_with_replica(
+                    region,
+                    replica_read_config,
+                    replica_selector_state,
+                    is_read_request,
+                )
+                .await
+                .and_then(|region_store| {
+                    plan.apply_store(&region_store)?;
+                    Ok(region_store)
+                }),
+        };
+        let region_store = match routed {
             Ok(region_store) => region_store,
             Err(Error::EntryNotFoundInRegionCache) => {
                 // Source `SendReqCtx` with `rpcCtx == nil`: the region left the
@@ -2161,13 +2198,14 @@ where
             Some(permits) => Some(permits.acquire().await.unwrap()),
             None => None,
         };
-        let rpc_started_at = Instant::now();
+        let (rpc_started_at, attempt) = match first.take() {
+            Some(first) => (first.started_at, plan.resume_attempt(first.result, first.hints)),
+            None => (Instant::now(), plan.execute_attempt()),
+        };
         // client-go `s.client.SendRequest(bo.GetCtx(), ...)`.
         let res = match backoff.request_cancellation() {
-            Some(cancellation) => {
-                crate::async_util::with_rpc_cancellation(cancellation, plan.execute_attempt()).await
-            }
-            None => plan.execute_attempt().await,
+            Some(cancellation) => crate::async_util::with_rpc_cancellation(cancellation, attempt).await,
+            None => attempt.await,
         };
         let rpc_duration = rpc_started_at.elapsed();
         drop(permit);
@@ -3053,6 +3091,43 @@ where
             .map(|result| result.map(|(responses, _)| responses))
     }
 
+    /// [`Self::execute_once`] for a point request whose first send its
+    /// caller made: the sender loop takes `first` up where that send
+    /// answered (client-go's `SendReqCtx` handling its response, then
+    /// `KVSnapshot.get`'s loop going on).
+    pub(crate) fn resume_once(
+        mut self,
+        first: FirstAttempt<P::Result>,
+    ) -> impl Future<Output = Result<Vec<Result<P::Result>>>> + Send {
+        async move {
+            let concurrency = self.concurrency.max(1);
+            let slot = Self::bo_span_slot(&self.backoff, &self.inner).await;
+            let result = crate::trace::with_bo_span_slot(slot, async {
+                self.inner.set_async_batch_get_metrics(false);
+                if let Some(owner) = self.backoff.snapshot_retry_owner() {
+                    self.inner.set_snapshot_retry_owner(owner);
+                }
+                let region = first.region_store.region_with_leader.clone();
+                Self::traced_single_shard_handler(
+                    &self.pd_client,
+                    &mut self.inner,
+                    region,
+                    &mut self.backoff,
+                    None,
+                    concurrency,
+                    self.preserve_region_results,
+                    self.one_region,
+                    false,
+                    Some(first),
+                )
+                .await
+            })
+            .await;
+            self.backoff.record_stats().await;
+            result
+        }
+    }
+
     pub(crate) fn execute_once_with_target(
         mut self,
     ) -> impl Future<Output = Result<(Vec<Result<P::Result>>, Option<String>)>> + Send {
@@ -3092,6 +3167,7 @@ where
                             self.preserve_region_results,
                             self.one_region,
                             false,
+                            None,
                         )
                         .await
                     })
@@ -3651,6 +3727,33 @@ where
     fn execute_attempt(&mut self) -> futures::future::BoxFuture<'_, Result<Self::Result>> {
         Box::pin(async move {
             let (mut result, request_lock_hints) = match self.execute_inner_attempt().await {
+                Ok(result) => result,
+                Err(error) => {
+                    if self.record_async_batch_get_metric {
+                        crate::stats::increment_async_batch_get("other_error");
+                    }
+                    return Err(error);
+                }
+            };
+            if self.record_async_batch_get_metric {
+                record_async_batch_get_result(&result);
+            }
+            let locks = self.take_result_locks(&mut result);
+            if locks.is_empty() {
+                return Ok(result);
+            }
+            Box::pin(self.resolve_locks_and_resend(self.clone(), result, locks, request_lock_hints))
+                .await
+        })
+    }
+
+    fn resume_attempt(
+        &mut self,
+        first: Result<Self::Result>,
+        request_lock_hints: Option<ReadLockHintsInRequest>,
+    ) -> futures::future::BoxFuture<'_, Result<Self::Result>> {
+        Box::pin(async move {
+            let mut result = match first {
                 Ok(result) => result,
                 Err(error) => {
                     if self.record_async_batch_get_metric {

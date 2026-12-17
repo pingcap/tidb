@@ -522,6 +522,12 @@ impl<PdC: PdClient, P: Plan> PlanBuilder<PdC, P, Targetted> {
 }
 
 impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
+    /// The plan as configured so far, for a caller that runs it itself
+    /// (client-go `KVSnapshot.get`'s own loop over its request).
+    pub(crate) fn plan_mut(&mut self) -> &mut P {
+        &mut self.plan
+    }
+
     /// Attaches this request tree to a shared source-compatible RPC
     /// canceller. `cancel_all` aborts current physical shards and makes later
     /// plans attached to the same owner fail immediately.

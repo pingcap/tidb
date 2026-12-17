@@ -364,8 +364,14 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
         let mut get_options = crate::kv::GetOptions::default();
         get_options.apply(options);
         let return_commit_ts = get_options.return_commit_ts();
-        let key = key.encode_keyspace(self.keyspace, KeyMode::Txn);
-        let (internal, trace, cache_key, run_entry) = {
+        let mut key = key.encode_keyspace(self.keyspace, KeyMode::Txn);
+        // client-go `KVSnapshot.Get`'s deferred `TxnCmdHistogram` observation,
+        // around the cache lookup and the read.
+        let mut timer = None;
+        // client-go `KVSnapshot.get`'s loop, first pass: the request sent on
+        // the key's region with no retry machinery around it. Anything but an
+        // answer hands the key to the request plan below.
+        let direct = {
             let mu = self.read_mu();
             let internal = mu.request_source.is_internal();
             if let Some(entry) = mu.cache.get(&key, return_commit_ts) {
@@ -373,6 +379,133 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                 let _timer = crate::stats::snapshot_command_timer("get", internal);
                 return Ok(entry);
             }
+            let leader_read = !mu.replica_read_config.read_type.is_follower_read()
+                && !mu.replica_read_config.stale_read;
+            if leader_read && crate::trace::current_client_span_context().is_none() {
+                let trace = snapshot_read_trace_context_of(
+                    mu.exec_details.as_ref(),
+                    mu.caller_context.as_ref(),
+                    mu.timestamp.version(),
+                );
+                let rg_name = mu
+                    .snapshot_resource_group_name
+                    .as_deref()
+                    .or(mu.resource_group_name.as_deref());
+                // `UpdateSnapshotCache` needs the key the request takes; a
+                // read at `MaxUint64` reads the latest data and is not cached.
+                let cache_key = (mu.timestamp.version() != u64::MAX).then(|| key.clone());
+                let request_key = std::mem::take(&mut key);
+                let build = || {
+                    PointGet::run_entry_direct(
+                        self.rpc.clone(),
+                        self.keyspace,
+                        self.keyspace_name.as_deref(),
+                        &mu.timestamp,
+                        mu.effective_rpc_interceptor.as_ref(),
+                        mu.runtime_stats.as_ref(),
+                        &mu.variables,
+                        rg_name,
+                        mu.resource_control.as_ref(),
+                        mu.ru_details.as_ref(),
+                        mu.priority,
+                        mu.not_fill_cache,
+                        mu.isolation_level,
+                        mu.task_id,
+                        mu.resource_group_tag.as_ref(),
+                        mu.resource_group_tagger.as_ref(),
+                        mu.transaction_resource_group_tagger.as_ref(),
+                        mu.read_timeout,
+                        mu.read_timestamp_validator.as_ref(),
+                        mu.visibility_validator.clone(),
+                        &mu.read_replica_scope,
+                        mu.replica_read_config.clone(),
+                        &mu.read_lock_context,
+                        mu.request_source_value(),
+                        request_key,
+                        return_commit_ts,
+                    )
+                };
+                let read = match &trace {
+                    Some(statement) => crate::trace::with_trace_context_sync(statement.clone(), build),
+                    None => build(),
+                };
+                Some((internal, trace, cache_key, read))
+            } else {
+                None
+            }
+        };
+        if let Some((internal, trace, cache_key, read)) = direct {
+            timer = Some(crate::stats::snapshot_command_timer("get", internal));
+            let read = crate::trace::detached_client_span("tikvSnapshot.get", read);
+            let outcome = match trace {
+                Some(trace) => crate::trace::with_trace_context(trace, read).await,
+                None => read.await,
+            }?;
+            match outcome {
+                crate::transaction::transaction::DirectGet::Done(entry) => {
+                    if let Some(cache_key) = cache_key {
+                        self.write_mu().cache.update_point(cache_key, entry.clone());
+                    }
+                    crate::transaction::transaction::ensure_snapshot_commit_ts(
+                        return_commit_ts,
+                        entry.as_ref(),
+                    )?;
+                    return Ok(entry.map(|mut entry| {
+                        if !return_commit_ts {
+                            entry.commit_ts = 0;
+                        }
+                        entry
+                    }));
+                }
+                crate::transaction::transaction::DirectGet::Resume(resume) => {
+                    let (trace, read) = {
+                        let mu = self.read_mu();
+                        let trace = snapshot_read_trace_context_of(
+                            mu.exec_details.as_ref(),
+                            mu.caller_context.as_ref(),
+                            mu.timestamp.version(),
+                        );
+                        let build = || {
+                            resume.run(
+                                self.keyspace,
+                                &mu.timestamp,
+                                &mu.lock_backoff,
+                                mu.runtime_stats.as_ref(),
+                                &mu.variables,
+                                &mu.read_lock_context,
+                                &mu.lock_resolver_context,
+                            )
+                        };
+                        let read = match &trace {
+                            Some(statement) => crate::trace::with_trace_context_sync(statement.clone(), build),
+                            None => build(),
+                        };
+                        (trace, read)
+                    };
+                    let entry = match trace {
+                        Some(trace) => crate::trace::with_trace_context(trace, read).await,
+                        None => read.await,
+                    }?;
+                    if let Some(cache_key) = cache_key {
+                        self.write_mu().cache.update_point(cache_key, entry.clone());
+                    }
+                    crate::transaction::transaction::ensure_snapshot_commit_ts(
+                        return_commit_ts,
+                        entry.as_ref(),
+                    )?;
+                    return Ok(entry.map(|mut entry| {
+                        if !return_commit_ts {
+                            entry.commit_ts = 0;
+                        }
+                        entry
+                    }));
+                }
+                crate::transaction::transaction::DirectGet::Retry(returned) => key = returned,
+            }
+        }
+        let (internal, trace, cache_key, run_entry) = {
+            let mu = self.read_mu();
+            let internal = mu.request_source.is_internal();
             let trace = snapshot_read_trace_context_of(
                 mu.exec_details.as_ref(),
                 mu.caller_context.as_ref(),
@@ -453,7 +586,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
             }
         };
         let read = async move {
-            let _timer = crate::stats::snapshot_command_timer("get", internal);
+            let _timer = timer.unwrap_or_else(|| crate::stats::snapshot_command_timer("get", internal));
             // client-go `KVSnapshot.get` opens its span and discards the
             // derived ctx.
             let entry = crate::trace::detached_client_span("tikvSnapshot.get", run_entry).await?;
