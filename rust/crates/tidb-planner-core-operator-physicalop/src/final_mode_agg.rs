@@ -841,7 +841,7 @@ pub fn convert_avg_for_mpp(
         BasePhysicalPlan::new(plan_ids, "Projection", agg.base.base.query_block_offset());
     projection_base
         .base
-        .set_stats(agg.base.base.stats_info().cloned());
+        .set_stats_shared(agg.base.base.stats_shared().cloned());
     projection_base
         .base
         .set_schema(Some(original_schema.clone()));
@@ -1666,7 +1666,7 @@ fn new_partial_aggregate_for_store(
     // `ExpectedCnt: math.MaxFloat64` and `p`'s stats.
     let mut final_base =
         crate::BasePhysicalPlan::new(plan_ids, plan.tp(), plan.query_block_offset());
-    final_base.base.set_stats(plan.stats_info().cloned());
+    final_base.base.set_stats_shared(plan.stats_shared().cloned());
     final_base.set_children_req_props(vec![Some(
         tidb_planner_property::PhysicalProperty::default(),
     )]);

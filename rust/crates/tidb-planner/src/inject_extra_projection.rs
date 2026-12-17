@@ -163,7 +163,7 @@ fn inject_proj_below_union(
                 return ch;
             }
             let mut base = BasePhysicalPlan::new(ctx.plan_ids, tidb_planner_core_operator_logicalop::LogicalProjection::TYPE, 0);
-            base.base.set_stats(ch.stats_info().cloned());
+            base.base.set_stats_shared(ch.stats_shared().cloned());
             base.base.set_schema(Some(union_schema.clone()));
             base.set_children(vec![ch]);
             PhysicalPlan::Projection(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalProjection {

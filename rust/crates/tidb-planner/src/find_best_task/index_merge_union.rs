@@ -1559,7 +1559,7 @@ mod tests {
             let len = info.columns.len();
             info.columns.delete_go(1, len);
         }
-        { let mut indexes = choices.table_indices(); indexes.push(shorter); choices.set_table_indices(indexes); }
+        { let mut indexes = choices.table_indices().to_vec(); indexes.push(shorter); choices.set_table_indices(indexes); }
         choices
             .all_possible_access_paths
             .push(tidb_planner_util::path::AccessPath::index_path(choices.table_indices()[1].clone()));
@@ -1611,7 +1611,7 @@ mod tests {
             .is_empty());
         // Two indexes led by `b` serve the second OR.
         for (id, columns) in [(9, vec!["b"]), (10, vec!["b", "a"])] {
-            { let mut indexes = multiple_or.table_indices(); indexes.push(tidb_model::GoShared::new(tidb_model::IndexInfo {
+            { let mut indexes = multiple_or.table_indices().to_vec(); indexes.push(tidb_model::GoShared::new(tidb_model::IndexInfo {
                 id: id,
                 global: true,
                 columns: (columns
@@ -1836,7 +1836,7 @@ mod tests {
         table_source.all_conds = table_source.pushed_down_conds.clone();
         table_source.index_merge_hints.clear();
         let detached = tidb_model::GoShared::new(table_source.table_indices()[0].read().clone_like_go());
-        let mut indexes = table_source.table_indices();
+        let mut indexes = table_source.table_indices().to_vec();
         indexes[0] = detached;
         table_source.set_table_indices(indexes);
         table_source.table_indices()[0].write().primary = true;
@@ -1905,7 +1905,7 @@ mod tests {
         ds.set_is_common_handle(false);
         ds.common_handle_cols.clear();
         let detached = tidb_model::GoShared::new(ds.table_indices()[0].read().clone_like_go());
-        let mut indexes = ds.table_indices();
+        let mut indexes = ds.table_indices().to_vec();
         indexes[0] = detached;
         ds.set_table_indices(indexes);
         ds.table_indices()[0].write().global = false;

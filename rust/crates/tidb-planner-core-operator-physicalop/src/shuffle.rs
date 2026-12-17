@@ -192,7 +192,7 @@ pub fn install_receivers(
         let mut base =
             BasePhysicalPlan::new(allocator, "ShuffleReceiver", source.query_block_offset());
         base.base.set_schema_shared(source.schema_shared().cloned());
-        base.base.set_stats(source.stats_info().cloned());
+        base.base.set_stats_shared(source.stats_shared().cloned());
         base.set_children_req_props(vec![None]);
         tail.set_children(vec![PhysicalPlan::ShuffleReceiver(
             crate::PlanBox::new(PhysicalShuffleReceiverStub {

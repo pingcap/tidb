@@ -33,7 +33,7 @@ tidb-lexer = { path = "../tidb-lexer" }
 tidb-mysql = { path = "../tidb-mysql" }
 
 [dev-dependencies]
-tidb-jemalloc = { path = "../tidb-jemalloc" }
+tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 serde_json.workspace = true
 # `pkg/parser/ast`'s own Go tests live in external package `ast_test` and

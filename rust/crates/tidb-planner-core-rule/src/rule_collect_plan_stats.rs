@@ -442,7 +442,7 @@ impl OwnedRewrite for InterestingColumnPruner {
                     }
                 }
                 down.asked_col_groups = child_groups;
-                Descend::Children(vec![down; node.children().len()])
+                Descend::Children(tidb_planner_core_operator_logicalop::fold::Downs::from_elem(down, node.children().len()))
             }
             LogicalPlan::TableScan(scan) => {
                 if let Some(source) = scan.source.as_deref_mut() {
@@ -457,7 +457,7 @@ impl OwnedRewrite for InterestingColumnPruner {
                     }
                 }
                 down.asked_col_groups = child_groups;
-                Descend::Children(vec![down; node.children().len()])
+                Descend::Children(tidb_planner_core_operator_logicalop::fold::Downs::from_elem(down, node.children().len()))
             }
             LogicalPlan::CTE(cte) => {
                 if let Some(class) = &cte.cte {
@@ -473,16 +473,16 @@ impl OwnedRewrite for InterestingColumnPruner {
                     }
                 }
                 down.asked_col_groups = child_groups;
-                Descend::Children(vec![down; node.children().len()])
+                Descend::Children(tidb_planner_core_operator_logicalop::fold::Downs::from_elem(down, node.children().len()))
             }
             _ => {
                 down.asked_col_groups = child_groups;
-                Descend::Children(vec![down; node.children().len()])
+                Descend::Children(tidb_planner_core_operator_logicalop::fold::Downs::from_elem(down, node.children().len()))
             }
         }
     }
 
-    fn ascend(&mut self, node: LogicalPlan, _children: Vec<Self::Up>) -> (LogicalPlan, Self::Up) {
+    fn ascend(&mut self, node: LogicalPlan, _children: tidb_planner_core_operator_logicalop::fold::Ups<Self::Up>) -> (LogicalPlan, Self::Up) {
         (node, ())
     }
 }

@@ -114,6 +114,71 @@ pub struct FtsPushDown {
     pub query_info: tidb_proto::tipb::FtsQueryInfo,
 }
 
+/// `ds.TableInfo.Indices`, listed once and shared: a clone copies a pointer.
+#[derive(Clone, Debug, Default)]
+pub struct TableIndices(std::sync::Arc<[tidb_model::GoShared<tidb_model::IndexInfo>]>);
+
+impl std::ops::Deref for TableIndices {
+    type Target = [tidb_model::GoShared<tidb_model::IndexInfo>];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<'a> IntoIterator for &'a TableIndices {
+    type Item = &'a tidb_model::GoShared<tidb_model::IndexInfo>;
+    type IntoIter = std::slice::Iter<'a, tidb_model::GoShared<tidb_model::IndexInfo>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl IntoIterator for TableIndices {
+    type Item = tidb_model::GoShared<tidb_model::IndexInfo>;
+    type IntoIter = TableIndicesIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        TableIndicesIter { indices: self, next: 0 }
+    }
+}
+
+/// [`TableIndices`]' owning iterator: yields handle clones (pointer copies).
+pub struct TableIndicesIter {
+    indices: TableIndices,
+    next: usize,
+}
+
+impl Iterator for TableIndicesIter {
+    type Item = tidb_model::GoShared<tidb_model::IndexInfo>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let item = self.indices.0.get(self.next)?.clone();
+        self.next += 1;
+        Some(item)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.indices.0.len() - self.next;
+        (remaining, Some(remaining))
+    }
+}
+
+impl ExactSizeIterator for TableIndicesIter {}
+
+/// The per-`DataSource` cache behind [`DataSource::table_indices`]: the
+/// `TableInfo` handle it was listed from, and the list.
+#[derive(Debug, Default)]
+pub struct TableIndicesCache(std::sync::Mutex<Option<(tidb_model::GoShared<tidb_model::TableInfo>, TableIndices)>>);
+
+impl Clone for TableIndicesCache {
+    fn clone(&self) -> Self {
+        let cached = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        Self(std::sync::Mutex::new(cached))
+    }
+}
+
 /// Go `logicalop.DataSource` (`logical_datasource.go:58`).
 #[derive(Clone, Debug, Default)]
 pub struct DataSource {
@@ -121,6 +186,10 @@ pub struct DataSource {
     pub base: BaseLogicalPlan,
     /// Go `DataSource.TableInfo`: the table's shared `*model.TableInfo`.
     pub table_info: Option<tidb_model::GoShared<tidb_model::TableInfo>>,
+    /// [`Self::table_indices`], listed once per `table_info` handle (public
+    /// only so struct-update literals compile; read it through the method).
+    #[doc(hidden)]
+    pub table_indices_cache: TableIndicesCache,
     /// Go `DataSource.Table`: the stored table, whose partition expression
     /// (`PartitionedTable.PartitionExpr`) the partition processor prunes by.
     pub table: Option<std::sync::Arc<tidb_table::tables::TableCommon>>,
@@ -573,11 +642,23 @@ impl DataSource {
 
     /// Go `ds.TableInfo.Indices`.
     #[must_use]
-    pub fn table_indices(&self) -> Vec<tidb_model::GoShared<tidb_model::IndexInfo>> {
-        self.table_info
-            .as_ref()
-            .map(|info| info.read().indices.iter_deref().collect())
-            .unwrap_or_default()
+    pub fn table_indices(&self) -> TableIndices {
+        let Some(info) = self.table_info.as_ref() else {
+            return TableIndices::default();
+        };
+        // Keyed by the `TableInfo` handle: a reassigned `table_info` (a
+        // partition or fixture swap) lists its own indexes.
+        // The cache holds the handle it listed, so identity is exact (a
+        // freed handle's address cannot be reused while cached).
+        let mut cached = self.table_indices_cache.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match cached.as_ref() {
+            Some((listed, indices)) if listed.ptr_eq(info) => indices.clone(),
+            _ => {
+                let indices = TableIndices(info.read().indices.iter_deref().collect());
+                *cached = Some((info.clone(), indices.clone()));
+                indices
+            }
+        }
     }
 
     /// Points `ds.TableInfo` at a copy whose `Indices` are `indexes`, for a
@@ -1606,6 +1687,7 @@ impl DataSource {
         Self {
             base: self.base.shell(),
             table_info: self.table_info.clone(),
+            table_indices_cache: self.table_indices_cache.clone(),
             table: self.table.clone(),
             table_as_name: self.table_as_name.clone(),
             db_name: self.db_name.clone(),

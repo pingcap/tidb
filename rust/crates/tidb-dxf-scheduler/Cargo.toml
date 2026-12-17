@@ -50,7 +50,7 @@ tidb-sqlexec = { path = "../tidb-sqlexec", optional = true }
 tidb-domain-sqlsvrapi = { path = "../tidb-domain-sqlsvrapi", optional = true }
 
 [dev-dependencies]
-tidb-jemalloc = { path = "../tidb-jemalloc" }
+tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 chrono.workspace = true
 tidb-domain-sqlsvrapi = { path = "../tidb-domain-sqlsvrapi" }

@@ -145,7 +145,7 @@ impl OwnedRewrite for PushDownSequence<'_, '_> {
                 let merged = PushedSequence::init(self.ctx, query_block_offset, pushed, children);
                 node.set_children(vec![main_query]);
                 self.stash.push(Pending::Collapse);
-                Descend::Children(vec![Some(merged)])
+                Descend::Children(tidb_planner_core_operator_logicalop::fold::Downs::from_iter([Some(merged)]))
             }
             // Go's `case *logicalop.DataSource, *logicalop.LogicalCTE`: the
             // sequence is planted directly above the leaf, and the leaf itself
@@ -193,7 +193,7 @@ impl OwnedRewrite for PushDownSequence<'_, '_> {
                 };
                 if child_count == 1 {
                     self.stash.push(Pending::Keep);
-                    Descend::Children(vec![Some(pushed)])
+                    Descend::Children(tidb_planner_core_operator_logicalop::fold::Downs::from_iter([Some(pushed)]))
                 } else {
                     let taken =
                         std::mem::replace(node, LogicalPlan::Sequence(Box::new(LogicalSequence::default())));
@@ -204,7 +204,7 @@ impl OwnedRewrite for PushDownSequence<'_, '_> {
         }
     }
 
-    fn ascend(&mut self, mut node: LogicalPlan, _child_ups: Vec<Self::Up>) -> (LogicalPlan, ()) {
+    fn ascend(&mut self, mut node: LogicalPlan, _child_ups: tidb_planner_core_operator_logicalop::fold::Ups<Self::Up>) -> (LogicalPlan, ()) {
         match self
             .stash
             .pop()

@@ -10799,6 +10799,7 @@ version = "0.0.0"
 dependencies = [
  "libc",
  "tidb-dev-unify",
+ "tidb-jemalloc",
  "tikv-jemallocator",
 ]
 
@@ -13415,6 +13416,7 @@ dependencies = [
  "tidb-failpoint",
  "tidb-go-strconv",
  "tidb-goruntime",
+ "tidb-hack",
  "tidb-infoschema-issyncer",
  "tidb-intest",
  "tidb-jemalloc",

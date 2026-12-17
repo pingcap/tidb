@@ -105,7 +105,7 @@ impl MppTask {
             "ExchangeSender",
             child.query_block_offset(),
         );
-        sender_base.base.set_stats(child.stats_info().cloned());
+        sender_base.base.set_stats_shared(child.stats_shared().cloned());
         sender_base.base.set_schema_shared(child.schema_shared().cloned());
         sender_base.set_children(vec![child]);
         let sender = PhysicalPlan::ExchangeSender(crate::PlanBox::new(crate::PhysicalExchangeSender {
@@ -121,7 +121,7 @@ impl MppTask {
             "ExchangeReceiver",
             sender.query_block_offset(),
         );
-        receiver_base.base.set_stats(sender.stats_info().cloned());
+        receiver_base.base.set_stats_shared(sender.stats_shared().cloned());
         receiver_base.base.set_schema_shared(sender.schema_shared().cloned());
         receiver_base.set_children(vec![sender]);
         let receiver = PhysicalPlan::ExchangeReceiver(crate::PlanBox::new(crate::PhysicalExchangeReceiver {
@@ -231,7 +231,7 @@ pub fn enforce_property_in(
         .plan()
         .ok_or_else(|| PlanError::internal("EnforceProperty: the task has no plan to sort"))?;
     let mut base = BasePhysicalPlan::new(allocator, "Sort", child.query_block_offset());
-    base.base.set_stats(child.stats_info().cloned());
+    base.base.set_stats_shared(child.stats_shared().cloned());
     base.set_children_req_props(vec![Some(sort_req_prop)]);
     // Go's `prop.SortItems` hold the complete `*expression.Column`, so the
     // executor can compile a `keyCmpFunc` from `col.GetType()`. This port

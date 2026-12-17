@@ -28,7 +28,7 @@ tidb-vardef = { path = "../tidb-vardef" }
 tidb-variable = { path = "../tidb-variable" }
 
 [dev-dependencies]
-tidb-jemalloc = { path = "../tidb-jemalloc" }
+tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-sessionctx = { path = "../tidb-sessionctx", features = ["test-util"] }
 tidb-planner-cardinality = { path = "../tidb-planner-cardinality" }
 tidb-planner-core-cost = { path = "../tidb-planner-core-cost" }

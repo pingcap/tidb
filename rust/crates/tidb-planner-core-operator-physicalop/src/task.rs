@@ -413,7 +413,7 @@ impl MppTask {
             "ExchangeSender",
             plan.query_block_offset(),
         );
-        sender_base.base.set_stats(plan.stats_info().cloned());
+        sender_base.base.set_stats_shared(plan.stats_shared().cloned());
         sender_base.base.set_schema_shared(plan.schema_shared().cloned());
         let mut plan = *plan;
         // Go `PhysicalTableReader.Init`: an MPP reader's scans read through
@@ -449,7 +449,7 @@ impl MppTask {
             "TableReader",
             sender.query_block_offset(),
         );
-        reader_base.base.set_stats(sender.stats_info().cloned());
+        reader_base.base.set_stats_shared(sender.stats_shared().cloned());
         reader_base.base.set_schema_shared(sender.schema_shared().cloned());
         let reader = PhysicalPlan::TableReader(crate::PlanBox::new(crate::PhysicalTableReader {
             base: reader_base,
@@ -755,7 +755,7 @@ impl CopTask {
             "IndexLookUp",
             table_plan.query_block_offset(),
         );
-        base.base.set_stats(table_plan.stats_info().cloned());
+        base.base.set_stats_shared(table_plan.stats_shared().cloned());
         base.base.set_schema_shared(table_plan.schema_shared().cloned());
         let mut index_look_up_push_down = if self.index_lookup_push_down_by
             == tidb_planner_util::path::IndexLookUpPushDownByType::None
@@ -868,7 +868,7 @@ impl CopTask {
             if let Ok(rewritten) = rewrite {
                 index_plan = Box::new(rewritten);
                 zero_stats(&mut table_plan);
-                base.base.set_stats(index_plan.stats_info().cloned());
+                base.base.set_stats_shared(index_plan.stats_shared().cloned());
             } else {
                 // Go treats this as an internal assertion/log entry and keeps
                 // the ordinary two-phase lookup plan user-visible.
@@ -957,7 +957,7 @@ impl CopTask {
             "Projection",
             plan.query_block_offset(),
         );
-        base.base.set_stats(plan.stats_info().cloned());
+        base.base.set_stats_shared(plan.stats_shared().cloned());
         base.base.set_schema(Some(schema.clone()));
         base.set_children(vec![plan]);
         Ok(PhysicalPlan::Projection(
@@ -994,7 +994,7 @@ impl CopTask {
             // count, and the schema of the first partial's leaf scan — an
             // index scan's DataSourceSchema, a table scan's own schema.
             if let Some(table_plan) = table_plan.as_deref() {
-                base.base.set_stats(table_plan.stats_info().cloned());
+                base.base.set_stats_shared(table_plan.stats_shared().cloned());
                 base.base.set_schema_shared(table_plan.schema_shared().cloned());
             } else {
                 let total_row_count: f64 = partial_plans_raw
@@ -1081,7 +1081,7 @@ impl CopTask {
                 "IndexReader",
                 index_plan.query_block_offset(),
             );
-            base.base.set_stats(index_plan.stats_info().cloned());
+            base.base.set_stats_shared(index_plan.stats_shared().cloned());
             // Go PhysicalIndexReader.SetSchema keeps aggregate/projection
             // output, otherwise it exposes the scan's DataSourceSchema.
             // Other unary pushed operators retain the leaf datasource output.
@@ -1204,7 +1204,7 @@ impl CopTask {
             "TableReader",
             table_plan.query_block_offset(),
         );
-        base.base.set_stats(table_plan.stats_info().cloned());
+        base.base.set_stats_shared(table_plan.stats_shared().cloned());
         base.base.set_schema_shared(table_plan.schema_shared().cloned());
         let reader = PhysicalPlan::TableReader(crate::PlanBox::new(crate::PhysicalTableReader {
             base,

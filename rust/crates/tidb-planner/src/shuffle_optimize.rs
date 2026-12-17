@@ -79,7 +79,7 @@ pub(crate) fn optimize_by_shuffle_in(
         ),
         PhysicalPlan::StreamAgg(agg) => (
             options.stream_agg_concurrency,
-            vec![agg.group_by_items.clone()],
+            vec![agg.group_by_items.to_vec()],
             true,
         ),
         PhysicalPlan::MergeJoin(join) => (
@@ -145,7 +145,7 @@ pub(crate) fn optimize_by_shuffle_in(
         }
     }
     let mut base = BasePhysicalPlan::new(allocator, "Shuffle", plan.query_block_offset());
-    base.base.set_stats(plan.stats_info().cloned());
+    base.base.set_stats_shared(plan.stats_shared().cloned());
     base.set_children_req_props(vec![Some(PhysicalProperty::default())]);
     let shuffle = PhysicalPlan::Shuffle(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalShuffle {
         base,

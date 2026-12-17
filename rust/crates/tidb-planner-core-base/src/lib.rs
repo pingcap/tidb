@@ -161,7 +161,9 @@ pub struct BasePlan {
     /// Go `qbBlock`: the query-block offset a hint is resolved against.
     query_block_offset: i32,
     /// Go `stats`, `plan-cache-clone:"shallow"`.
-    stats: Option<StatsInfo>,
+    /// Shared like Go's `*property.StatsInfo`: candidates and parents that
+    /// take a plan's stats copy the handle, not the statistics.
+    stats: Option<tidb_hack::shared::Shared<StatsInfo>>,
     /// Go `Plan.Schema()`; `None` when the operator derives it from a child.
     ///
     /// Go holds a `*expression.Schema`, and a plan copy or a child-derived
@@ -261,12 +263,24 @@ impl BasePlan {
 
     /// Go `Plan.StatsInfo()`.
     #[must_use]
-    pub const fn stats_info(&self) -> Option<&StatsInfo> {
-        self.stats.as_ref()
+    pub fn stats_info(&self) -> Option<&StatsInfo> {
+        self.stats.as_deref()
     }
 
     /// Go `Plan.SetStats(s)`.
     pub fn set_stats(&mut self, stats: Option<StatsInfo>) {
+        self.stats = stats.map(tidb_hack::shared::Shared::new);
+    }
+
+    /// [`Self::stats_info`] as the shared handle, for a plan that takes
+    /// another's stats (Go assigns the pointer).
+    #[must_use]
+    pub const fn stats_shared(&self) -> Option<&tidb_hack::shared::Shared<StatsInfo>> {
+        self.stats.as_ref()
+    }
+
+    /// [`Self::set_stats`] with a shared handle: no copy of the statistics.
+    pub fn set_stats_shared(&mut self, stats: Option<tidb_hack::shared::Shared<StatsInfo>>) {
         self.stats = stats;
     }
 
@@ -292,6 +306,12 @@ impl BasePlan {
     /// Sets the operator's own schema.
     pub fn set_schema(&mut self, schema: Option<Schema>) {
         self.schema = schema.map(Arc::new);
+    }
+
+    /// Takes the operator's schema handle out, so a caller holding the only
+    /// reference can change it in place without a copy; it must put it back.
+    pub fn take_schema_shared(&mut self) -> Option<Arc<Schema>> {
+        self.schema.take()
     }
 
     /// Sets the operator's schema to one already shared with another plan.

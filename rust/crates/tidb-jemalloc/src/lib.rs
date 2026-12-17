@@ -22,8 +22,66 @@
 //! each binary and test target names this one: `use tidb_jemalloc as _;`
 //! (library roots under `#[cfg(test)]`).
 
+#[cfg(not(feature = "count-allocations"))]
 #[global_allocator]
 static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+#[cfg(feature = "count-allocations")]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: counting::Counting = counting::Counting;
+
+#[cfg(feature = "count-allocations")]
+pub use counting::thread_allocations;
+
+/// Test builds only: jemalloc behind a per-thread allocation counter, read by
+/// the allocation-budget tests ([`thread_allocations`]).
+#[cfg(feature = "count-allocations")]
+#[allow(unsafe_code)]
+mod counting {
+    use std::alloc::{GlobalAlloc, Layout};
+    use std::cell::Cell;
+
+    thread_local! {
+        static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// The allocations (and reallocations) this thread has made so far.
+    #[must_use]
+    pub fn thread_allocations() -> u64 {
+        ALLOCATIONS.with(Cell::get)
+    }
+
+    fn count() {
+        // `try_with`: a thread's last frees and allocations can run after
+        // its locals are gone.
+        let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+    }
+
+    pub struct Counting;
+
+    // SAFETY: every method forwards to jemalloc with the caller's arguments;
+    // the counter touches no allocator state.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            count();
+            unsafe { tikv_jemallocator::Jemalloc.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            count();
+            unsafe { tikv_jemallocator::Jemalloc.alloc_zeroed(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { tikv_jemallocator::Jemalloc.dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            count();
+            unsafe { tikv_jemallocator::Jemalloc.realloc(ptr, layout, new_size) }
+        }
+    }
+}
 
 /// A nextest test process closes the pipe descriptors it inherited before
 /// `main`. nextest spawns tests from several threads, and on macOS std

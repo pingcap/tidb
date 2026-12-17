@@ -2267,7 +2267,7 @@ fn find_best_task_4_logical_mem_table(
         mem_table.base.base.query_block_offset(),
     );
     base.base
-        .set_stats(mem_table.base.base.stats_info().cloned());
+        .set_stats_shared(mem_table.base.base.stats_shared().cloned());
     base.base.set_schema_shared(mem_table.base.base.schema_shared().cloned());
     // Go's `buildMemTable` preserves the logical source's output names on the
     // physical scan. The result-field adapter uses these names for wildcard
@@ -2327,7 +2327,7 @@ fn empty_range_dual_task(ds: &tidb_planner_core_operator_logicalop::DataSource, 
         tidb_planner_core_operator_logicalop::LogicalTableDual::TYPE,
         ds.base.base.query_block_offset(),
     );
-    base.base.set_stats(ds.base.base.stats_info().cloned());
+    base.base.set_stats_shared(ds.base.base.stats_shared().cloned());
     base.base.set_schema_shared(ds.base.base.schema_shared().cloned());
     let dual = PhysicalPlan::TableDual(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalTableDual { base, row_count: 0 }));
     let mut root = tidb_planner_core_operator_physicalop::task::RootTask::default();
@@ -5031,13 +5031,11 @@ fn find_best_task_4_logical_data_source_paths(
                         Err(_) => None,
                     }
                 };
-                let ranges = match index_join_probe {
-                    Some(result) => result.core.ranges.clone(),
+                let ranges: tidb_ranger::types::SharedRanges = match index_join_probe {
+                    Some(result) => result.core.ranges.clone().into(),
                     None => detach
                         .as_ref()
-                        .map_or_else(tidb_ranger::points::full_range, |result| {
-                            result.ranges().clone()
-                        }),
+                        .map_or_else(|| tidb_ranger::points::full_range().into(), Detached::shared_ranges),
                 };
                 if detach
                     .as_ref()
@@ -5327,7 +5325,7 @@ fn find_best_task_4_logical_data_source_paths(
                             } else {
                                 ds.table_columns.clone()
                             }),
-                            ranges: ranges.clone(),
+                            ranges: ranges.to_vec(),
                             range_rebuild: index_range_rebuild
                                 .clone()
                                 .map(tidb_planner_core_operator_physicalop::range_rebuild::PointRangeRebuild::Index),
@@ -5346,7 +5344,7 @@ fn find_best_task_4_logical_data_source_paths(
                             } else {
                                 ds.table_columns.clone()
                             }),
-                            ranges: ranges.clone(),
+                            ranges: ranges.to_vec(),
                             unsigned_handle: false,
                             partition_ids: None,
                             partition_names: ds.partition_names.clone(),
@@ -5635,7 +5633,7 @@ fn find_best_task_4_logical_data_source_paths(
                     index_name: source_index.read().name.original().to_owned(),
                     keep_order,
                     desc,
-                    ranges: ranges.clone().into(),
+                    ranges: ranges.clone(),
                     group_by_col_idxs: order_match.group_by_col_idxs.clone(),
                     grouped_ranges: order_match.grouped_ranges.clone(),
                     // Go `convertToIndexScan`: "keep order between partitions
@@ -9026,6 +9024,15 @@ enum Detached<'p> {
 }
 
 impl Detached<'_> {
+    /// The ranges as the scan stores them: the filled path's own shared
+    /// list (Go assigns `path.Ranges`), a fresh detach's copied once.
+    fn shared_ranges(&self) -> tidb_ranger::types::SharedRanges {
+        match self {
+            Self::Path(path) => path.ranges.clone(),
+            Self::Fresh(result) => result.ranges.clone().into(),
+        }
+    }
+
     fn ranges(&self) -> &tidb_ranger::types::Ranges {
         match self {
             Self::Path(path) => &path.ranges,

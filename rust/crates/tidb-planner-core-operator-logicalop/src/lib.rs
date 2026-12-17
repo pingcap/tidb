@@ -604,8 +604,14 @@ impl LogicalPlan {
 
     /// Go `Plan.StatsInfo()`.
     #[must_use]
-    pub const fn stats_info(&self) -> Option<&StatsInfo> {
+    pub fn stats_info(&self) -> Option<&StatsInfo> {
         self.base().base.stats_info()
+    }
+
+    /// [`Self::stats_info`] as the shared handle (Go's stats pointer).
+    #[must_use]
+    pub fn stats_shared(&self) -> Option<&tidb_hack::shared::Shared<StatsInfo>> {
+        self.base().base.stats_shared()
     }
 
     /// Go `SetStats(s)`.
@@ -1070,7 +1076,7 @@ impl LogicalPlan {
         &mut self,
         child_stats: &[StatsInfo],
         self_schema: &Schema,
-        _child_schema: &[Schema],
+        _child_schema: &[std::sync::Arc<Schema>],
         reloads: &[bool],
     ) -> Result<(StatsInfo, bool), PlanError> {
         let reload = reloads.iter().any(|one| *one);

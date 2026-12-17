@@ -10,7 +10,7 @@ autotests = false
 
 [dev-dependencies]
 crc32fast.workspace = true
-tidb-jemalloc = { path = "../tidb-jemalloc" }
+tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
 tidb-rowcodec = { path = "../tidb-rowcodec" }

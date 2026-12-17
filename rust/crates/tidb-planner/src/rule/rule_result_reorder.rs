@@ -162,7 +162,7 @@ impl OwnedRewrite for ResultReorderRewrite<'_, '_> {
                 // deterministic.
                 return Descend::Stop(());
             }
-            let mut downs = vec![false; child_count];
+            let mut downs = tidb_planner_core_operator_logicalop::fold::Downs::from_elem(false, child_count);
             downs[0] = true;
             return Descend::Children(downs);
         }
@@ -239,7 +239,7 @@ impl OwnedRewrite for ResultReorderRewrite<'_, '_> {
         }
     }
 
-    fn ascend(&mut self, node: LogicalPlan, _child_ups: Vec<()>) -> (LogicalPlan, ()) {
+    fn ascend(&mut self, node: LogicalPlan, _child_ups: tidb_planner_core_operator_logicalop::fold::Ups<()>) -> (LogicalPlan, ()) {
         // Only keepers ever reach here, and Go leaves them untouched.
         (node, ())
     }

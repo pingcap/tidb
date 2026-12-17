@@ -34,7 +34,7 @@ tidb-tablecodec = { path = "../tidb-tablecodec" }
 tidb-kv = { path = "../tidb-kv" }
 
 [dev-dependencies]
-tidb-jemalloc = { path = "../tidb-jemalloc" }
+tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-planner-init = { path = "../tidb-planner-init" }
 tempfile.workspace = true
 tidb-lightning-backend-encode = { path = "../tidb-lightning-backend-encode" }

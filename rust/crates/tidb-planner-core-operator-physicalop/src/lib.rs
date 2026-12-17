@@ -423,7 +423,7 @@ pub fn exhaust_physical_plans_4_logical_union_scan(
         tidb_planner_core_operator_logicalop::LogicalUnionScan::TYPE,
         p.base.base.query_block_offset(),
     );
-    base.base.set_stats(p.base.base.stats_info().cloned());
+    base.base.set_stats_shared(p.base.base.stats_shared().cloned());
     base.set_children_req_props(vec![Some(child_prop)]);
     vec![PhysicalPlan::UnionScan(crate::PlanBox::new(PhysicalUnionScan {
         base,
@@ -1404,7 +1404,7 @@ pub fn exhaust_physical_plans_4_logical_limit(
             tidb_planner_core_operator_logicalop::LogicalLimit::TYPE,
             p.base.base.query_block_offset(),
         );
-        base.base.set_stats(p.base.base.stats_info().cloned());
+        base.base.set_stats_shared(p.base.base.stats_shared().cloned());
         base.base.set_schema(p.base.schema_or_child_schema().cloned());
         base.set_children_req_props(vec![Some(result_prop.clone())]);
         ret.push(PhysicalPlan::Limit(crate::PlanBox::new(PhysicalLimit {
@@ -1854,7 +1854,7 @@ pub fn find_best_task_4_logical_table_dual(
         tidb_planner_core_operator_logicalop::LogicalTableDual::TYPE,
         p.base.base.query_block_offset(),
     );
-    base.base.set_stats(p.base.base.stats_info().cloned());
+    base.base.set_stats_shared(p.base.base.stats_shared().cloned());
     // Go's TableDual always carries a non-nil (possibly empty) schema once
     // the logical build derives one; the Rust logical dual's `None` means
     // the same empty schema, and projection elimination derefs the child's
@@ -1930,7 +1930,7 @@ pub fn exhaust_physical_plans_4_logical_max_one_row(
         tidb_planner_core_operator_logicalop::LogicalMaxOneRow::TYPE,
         p.base.base.query_block_offset(),
     );
-    base.base.set_stats(p.base.base.stats_info().cloned());
+    base.base.set_stats_shared(p.base.base.stats_shared().cloned());
     base.set_children_req_props(vec![Some(PhysicalProperty {
         expected_cnt: 2.0,
         cte_producer_status: prop.cte_producer_status,
@@ -2123,7 +2123,7 @@ pub fn find_best_task_4_logical_cte(
         tidb_plancodec::TYPE_CTE_FULL_SCAN,
         p.base.base.query_block_offset(),
     );
-    base.base.set_stats(p.base.base.stats_info().cloned());
+    base.base.set_stats_shared(p.base.base.stats_shared().cloned());
     base.base.set_schema_shared(p.base.base.schema_shared().cloned());
     base.base
         .set_output_names_shared(p.base.base.output_names_shared().cloned());
@@ -2209,7 +2209,7 @@ pub fn find_best_task_4_logical_cte_table(
         return Task::invalid_task();
     }
     let mut base = BasePhysicalPlan::new(allocator, tidb_planner_core_operator_logicalop::LogicalCTETable::TYPE, 0);
-    base.base.set_stats(p.base.base.stats_info().cloned());
+    base.base.set_stats_shared(p.base.base.stats_shared().cloned());
     base.base.set_schema_shared(p.base.base.schema_shared().cloned());
     let cte_table = PhysicalPlan::CTETable(crate::PlanBox::new(PhysicalCTETable {
         base,
@@ -2582,7 +2582,7 @@ pub fn exhaust_physical_plans_4_logical_sequence(
                 tidb_planner_core_operator_logicalop::LogicalSequence::TYPE,
                 p.base.base.query_block_offset(),
             );
-            base.base.set_stats(p.base.base.stats_info().cloned());
+            base.base.set_stats_shared(p.base.base.stats_shared().cloned());
             base.base.set_schema(seq_schema.clone());
             base.set_children_req_props(child_reqs);
             PhysicalPlan::Sequence(crate::PlanBox::new(PhysicalSequence { base }))
@@ -2600,7 +2600,7 @@ pub fn exhaust_physical_plans_4_logical_cte(
     allocator: &PlanIdAllocator,
 ) -> Vec<PhysicalPlan> {
     let mut base = BasePhysicalPlan::new(allocator, "CTE", p.base.base.query_block_offset());
-    base.base.set_stats(p.base.base.stats_info().cloned());
+    base.base.set_stats_shared(p.base.base.stats_shared().cloned());
     base.base.set_schema_shared(p.base.base.schema_shared().cloned());
     base.set_children_req_props(vec![Some(prop.clone_essential_fields())]);
     vec![PhysicalPlan::CTEStorage(crate::PlanBox::new(PhysicalCTEStorage {
@@ -2874,7 +2874,7 @@ impl PhysicalTableReader {
             table_scan.base.base.query_block_offset(),
         );
         base.base
-            .set_stats(table_scan.base.base.stats_info().cloned());
+            .set_stats_shared(table_scan.base.base.stats_shared().cloned());
         base.base.set_schema_shared(table_scan.base.base.schema_shared().cloned());
         let store_type = table_scan.store_type;
         let plan_part_info = table_scan.plan_part_info.clone();
@@ -4036,7 +4036,7 @@ pub fn get_phys_limits(
             tidb_planner_core_operator_logicalop::LogicalLimit::TYPE,
             topn.base.base.query_block_offset(),
         );
-        base.base.set_stats(topn.base.base.stats_info().cloned());
+        base.base.set_stats_shared(topn.base.base.stats_shared().cloned());
         base.base.set_schema(topn.base.schema_or_child_schema().cloned());
         base.set_children_req_props(vec![Some(result_prop.clone())]);
         ret.push(PhysicalPlan::Limit(crate::PlanBox::new(PhysicalLimit {
@@ -4166,7 +4166,7 @@ pub fn get_phys_top_n(
                 tidb_planner_core_operator_logicalop::LogicalTopN::TYPE,
                 topn.base.base.query_block_offset(),
             );
-            base.base.set_stats(topn.base.base.stats_info().cloned());
+            base.base.set_stats_shared(topn.base.base.stats_shared().cloned());
             base.base.set_schema(topn.base.schema_or_child_schema().cloned());
             base.set_children_req_props(vec![Some(result_prop)]);
             ret.push(PhysicalPlan::TopN(crate::PlanBox::new(PhysicalTopN {
@@ -4195,7 +4195,7 @@ pub fn get_phys_top_n(
             tidb_planner_core_operator_logicalop::LogicalTopN::TYPE,
             topn.base.base.query_block_offset(),
         );
-        base.base.set_stats(topn.base.base.stats_info().cloned());
+        base.base.set_stats_shared(topn.base.base.stats_shared().cloned());
         base.base.set_schema(topn.base.schema_or_child_schema().cloned());
         base.set_children_req_props(vec![Some(result_prop.clone())]);
         ret.push(PhysicalPlan::TopN(crate::PlanBox::new(PhysicalTopN {
@@ -4218,7 +4218,7 @@ pub fn get_phys_top_n(
                     tidb_planner_core_operator_logicalop::LogicalTopN::TYPE,
                     topn.base.base.query_block_offset(),
                 );
-                base.base.set_stats(topn.base.base.stats_info().cloned());
+                base.base.set_stats_shared(topn.base.base.stats_shared().cloned());
                 base.base.set_schema(topn.base.schema_or_child_schema().cloned());
                 base.set_children_req_props(vec![Some(advisory_prop)]);
                 ret.push(PhysicalPlan::TopN(crate::PlanBox::new(PhysicalTopN {
@@ -4257,7 +4257,7 @@ pub fn get_phys_top_n(
                     tidb_planner_core_operator_logicalop::LogicalTopN::TYPE,
                     topn.base.base.query_block_offset(),
                 );
-                base.base.set_stats(topn.base.base.stats_info().cloned());
+                base.base.set_stats_shared(topn.base.base.stats_shared().cloned());
                 base.base.set_schema(topn.base.schema_or_child_schema().cloned());
                 base.set_children_req_props(vec![Some(result_prop)]);
                 ret.push(PhysicalPlan::TopN(crate::PlanBox::new(PhysicalTopN {
@@ -5687,6 +5687,12 @@ impl PhysicalPlan {
     #[must_use]
     pub fn stats_info(&self) -> Option<&StatsInfo> {
         self.base().base.stats_info()
+    }
+
+    /// [`Self::stats_info`] as the shared handle (Go's stats pointer).
+    #[must_use]
+    pub fn stats_shared(&self) -> Option<&tidb_hack::shared::Shared<StatsInfo>> {
+        self.base().base.stats_shared()
     }
 
     /// Go reader GetAvgRowSize using the output schema and the underlying

@@ -434,10 +434,10 @@ pub fn check_partial_index_paths<C: OptimizeContext>(
                     self.opt_prefix_index_single_scan,
                 );
             }
-            Descend::Children(vec![(); node.children().len()])
+            Descend::Children(tidb_planner_core_operator_logicalop::fold::Downs::from_elem((), node.children().len()))
         }
 
-        fn ascend(&mut self, node: LogicalPlan, _child_ups: Vec<()>) -> (LogicalPlan, ()) {
+        fn ascend(&mut self, node: LogicalPlan, _child_ups: tidb_planner_core_operator_logicalop::fold::Ups<()>) -> (LogicalPlan, ()) {
             (node, ())
         }
     }
@@ -902,7 +902,7 @@ impl InitStats<'_> {
         node: &mut LogicalPlan,
     ) -> Result<Descend<(), ()>, tidb_planner_core_base::PlanError> {
         let LogicalPlan::DataSource(source) = node else {
-            return Ok(Descend::Children(vec![(); node.children().len()]));
+            return Ok(Descend::Children(tidb_planner_core_operator_logicalop::fold::Downs::from_elem((), node.children().len())));
         };
         source.base.base.set_stats(None);
         source.possible_access_paths = None;
@@ -1022,7 +1022,7 @@ impl OwnedRewrite for InitStats<'_> {
     fn ascend(
         &mut self,
         mut node: LogicalPlan,
-        _children: Vec<Self::Up>,
+        _children: tidb_planner_core_operator_logicalop::fold::Ups<Self::Up>,
     ) -> (LogicalPlan, Self::Up) {
         // Clear EVERY node's cached derived statistics, DataSources included.
         // The sources' cached `stats_info` was derived from whatever histogram
@@ -1742,7 +1742,7 @@ mod statistics_initialization_tests {
             index.write().id = id;
             index.write().name = tidb_ast::CiString::new(format!("ia_{id}"));
             {
-                let mut indexes = source.table_indices();
+                let mut indexes = source.table_indices().to_vec();
                 indexes.push(index);
                 source.set_table_indices(indexes);
             }

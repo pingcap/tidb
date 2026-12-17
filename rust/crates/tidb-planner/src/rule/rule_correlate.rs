@@ -250,7 +250,7 @@ fn clone_logical_subtree(ctx: &RuleContext<'_>, p: &LogicalPlan) -> Option<Logic
     base.base
         .set_output_names_shared(source.output_names_shared().cloned());
     match &mut clone {
-        LogicalPlan::DataSource(_) => base.base.set_stats(source.stats_info().cloned()),
+        LogicalPlan::DataSource(_) => base.base.set_stats_shared(source.stats_shared().cloned()),
         LogicalPlan::Join(join) => join.prefer_correlate = false,
         _ => {}
     }

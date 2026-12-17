@@ -246,10 +246,10 @@ impl OwnedRewrite for CountingRewrite {
     type Up = usize;
 
     fn descend(&mut self, node: &mut LogicalPlan, depth: usize) -> Descend<usize, usize> {
-        Descend::Children(vec![depth + 1; node.children().len()])
+        Descend::Children(tidb_planner_core_operator_logicalop::fold::Downs::from_elem(depth + 1, node.children().len()))
     }
 
-    fn ascend(&mut self, node: LogicalPlan, child_ups: Vec<usize>) -> (LogicalPlan, usize) {
+    fn ascend(&mut self, node: LogicalPlan, child_ups: tidb_planner_core_operator_logicalop::fold::Ups<usize>) -> (LogicalPlan, usize) {
         self.seen += 1;
         let deepest = child_ups.into_iter().max().unwrap_or(0);
         (node, deepest + 1)
@@ -266,10 +266,10 @@ impl OwnedRewrite for DropSelections {
     type Up = ();
 
     fn descend(&mut self, node: &mut LogicalPlan, (): ()) -> Descend<(), ()> {
-        Descend::Children(vec![(); node.children().len()])
+        Descend::Children(tidb_planner_core_operator_logicalop::fold::Downs::from_elem((), node.children().len()))
     }
 
-    fn ascend(&mut self, mut node: LogicalPlan, _ups: Vec<()>) -> (LogicalPlan, ()) {
+    fn ascend(&mut self, mut node: LogicalPlan, _ups: tidb_planner_core_operator_logicalop::fold::Ups<()>) -> (LogicalPlan, ()) {
         if matches!(node, LogicalPlan::Selection(_)) {
             let mut children = node.base_mut().take_children();
             if !children.is_empty() {
@@ -333,7 +333,7 @@ fn fold_owned_stop_leaves_the_children_untouched() {
         fn descend(&mut self, _node: &mut LogicalPlan, (): ()) -> Descend<(), usize> {
             Descend::Stop(99)
         }
-        fn ascend(&mut self, node: LogicalPlan, _ups: Vec<usize>) -> (LogicalPlan, usize) {
+        fn ascend(&mut self, node: LogicalPlan, _ups: tidb_planner_core_operator_logicalop::fold::Ups<usize>) -> (LogicalPlan, usize) {
             (node, 0)
         }
     }

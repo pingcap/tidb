@@ -23,7 +23,7 @@ serde = { workspace = true }
 [dev-dependencies]
 tidb-codec = { path = "../tidb-codec" }
 tidb-model = { path = "../tidb-model" }
-tidb-jemalloc = { path = "../tidb-jemalloc" }
+tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-planner-init = { path = "../tidb-planner-init" }
 tidb-ast = { path = "../tidb-ast" }
 tidb-datatype = { path = "../tidb-datatype" }

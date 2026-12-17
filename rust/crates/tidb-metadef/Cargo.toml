@@ -13,7 +13,7 @@ tidb-mysql = { path = "../tidb-mysql" }
 [dev-dependencies]
 tidb-model = { path = "../tidb-model" }
 tidb-datatype = { path = "../tidb-datatype" }
-tidb-jemalloc = { path = "../tidb-jemalloc" }
+tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tidb-ast = { path = "../tidb-ast" }
 serde_json = { workspace = true }
