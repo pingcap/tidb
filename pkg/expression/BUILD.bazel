@@ -178,6 +178,8 @@ go_test(
         "builtin_control_vec_generated_test.go",
         "builtin_encryption_test.go",
         "builtin_encryption_vec_test.go",
+        "builtin_geo_test.go",
+        "builtin_geometry_bytes_test.go",
         "builtin_grouping_test.go",
         "builtin_ilike_test.go",
         "builtin_inference_test.go",

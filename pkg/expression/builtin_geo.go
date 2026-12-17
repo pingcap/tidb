@@ -141,9 +141,13 @@ func evalBare(ctx EvalContext, fn string, arg Expression, row chunk.Row) ([]byte
 	return bare, false, nil
 }
 
-// errGeometryBytes is 3055 for a bare value of 13+ bytes with a root not little-endian, else 3037.
+// errGeometryBytes is 1416 for a stored value, 3055 for a bare value of 13+ bytes with a root
+// not little-endian, else 3037.
 func errGeometryBytes(fn string, b []byte, stored bool) error {
-	if !stored && len(b) >= 13 && b[4] != 1 {
+	if stored {
+		return types.ErrCantCreateGeometryObject.GenWithStackByArgs()
+	}
+	if len(b) >= 13 && b[4] != 1 {
 		return ErrGISDataWrongEndianess.GenWithStackByArgs()
 	}
 	return errGeometryData(fn)
