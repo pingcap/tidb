@@ -93,6 +93,10 @@ path = "tests/all.rs"
 name = "multi_keyspace_worker_pool"
 path = "tests/multi_keyspace_worker_pool.rs"
 
+[[test]]
+name = "tikv_store_reconnect"
+path = "tests/tikv_store_reconnect.rs"
+
 [[bench]]
 name = "kv"
 harness = false
