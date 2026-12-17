@@ -1,6 +1,10 @@
 module github.com/pingcap/tidb/pkg/parser
 
+<<<<<<< HEAD
 go 1.25
+=======
+go 1.27.3
+>>>>>>> 7fa5afdeb84 (build: upgrade Go to 1.27.3 (#72180))
 
 require (
 	github.com/coreos/go-semver v0.3.1
