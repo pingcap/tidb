@@ -23,10 +23,13 @@ import (
 
 	"github.com/jellydator/ttlcache/v3"
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+	statsutil "github.com/pingcap/tidb/pkg/statistics/handle/util"
 	"github.com/pingcap/tidb/pkg/store/helper"
 	"github.com/pingcap/tidb/pkg/util"
+	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/sqlescape"
 )
 
@@ -120,7 +123,12 @@ func countTableRows(ctx context.Context, sctx sessionctx.Context, dbName, tableN
 		sqlescape.MustFormatSQL(sql, " partition(%n)", partitionName)
 	}
 	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnStatsForegroundPriority)
-	rows, _, err := sctx.GetRestrictedSQLExecutor().ExecRestrictedSQL(ctx, nil, sql.String())
+	var rows []chunk.Row
+	err := statsutil.CallWithSCtx(domain.GetAnalyzeStatsHandle(sctx).SPool(), func(internalSctx sessionctx.Context) error {
+		var err error
+		rows, _, err = statsutil.ExecRowsWithCtx(ctx, internalSctx, sql.String())
+		return err
+	})
 	if err != nil {
 		return 0, false
 	}
