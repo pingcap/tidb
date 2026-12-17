@@ -186,6 +186,14 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		return ver, errors.Trace(err)
 	}
 
+	// The column found by name may not be the one checked when the job was submitted.
+	if job.SchemaState == model.StateNone && !job.IsRollingback() {
+		if err := checkGeometryModify(oldCol, args.Column); err != nil {
+			job.State = model.JobStateCancelled
+			return ver, errors.Trace(err)
+		}
+	}
+
 	// Check index prefix length for the first time
 	if job.SchemaState == model.StateNone {
 		columns := getReplacedColumns(tblInfo, oldCol, args.Column)
