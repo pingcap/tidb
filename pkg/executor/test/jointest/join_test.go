@@ -1105,6 +1105,66 @@ func TestIndexJoinHelperScan(t *testing.T) {
 	require.NoError(t, failpoint.Enable(fpNever, "return"))
 	checkAll("helper never")
 	info = indexJoinInfo(joinQuery(1, 10, false))
-	require.NotContains(t, info, "helper:{", info)
+	require.NotRegexp(t, usedHelper, info)
+	require.NotContains(t, info, "fallback:{", info)
 	require.NoError(t, failpoint.Disable(fpNever))
+
+	// 4. The helper reads a covering partial index and so does not return column w, which the
+	// lookups read for the filter. Its rows are laid out as inner rows all the same.
+	tk.MustExec("create table p (row_id int, col int, v int, w int, primary key (row_id, col), key idx_pv (col, v, row_id) where w is not null)")
+	tk.MustExec("insert into p select row_id, col, v, if(row_id % 5 = 0, null, 1) from c")
+	tk.MustExec("analyze table p")
+	partialQuery := func(x, limit int) string {
+		return fmt.Sprintf("select /*+ INL_JOIN(p) */ h.id, h.created from h join p on p.row_id = h.id "+
+			"where h.grp = 1 and p.col = 1 and p.v < %d and p.w is not null order by h.created, h.id limit %d", x, limit)
+	}
+	// 5. The ordered join is the outer side of an anti semi index join, and the joins are
+	// estimated to return fewer rows than the limit. The ordered join still gets the fallback;
+	// the anti semi join, whose inner rows say nothing about its output, gets a lazy helper.
+	tk.MustExec("create table hid (id int primary key)")
+	tk.MustExec("insert into hid select id from h where id % 7 = 0")
+	tk.MustExec("analyze table hid")
+	antiQuery := func(x, limit int) string {
+		return fmt.Sprintf("select /*+ INL_JOIN(c) INL_JOIN(hid@sq) */ h.id, h.created from h join c on c.row_id = h.id "+
+			"where h.grp = 1 and c.col = 1 and c.v < %d and not exists (select /*+ QB_NAME(sq) */ 1 from hid where hid.id = h.id) "+
+			"order by h.created, h.id limit %d", x, limit)
+	}
+	tk.MustExec("set tidb_enable_adaptive_plan = 0")
+	cases = cases[:0]
+	for _, x := range []int{0, 1, 10, 500, 1000} {
+		for _, limit := range []int{1, 10, 100, 3000} {
+			for _, sql := range []string{partialQuery(x, limit), antiQuery(x, limit)} {
+				cases = append(cases, testCase{sql: sql, expected: tk.MustQuery(sql).Rows()})
+			}
+		}
+	}
+	tk.MustExec("set tidb_enable_adaptive_plan = 1")
+	plan = planText("explain " + antiQuery(1, 10))
+	require.Regexp(t, `anti semi join, helper:\w+\(lazy\), inner:`, plan)
+	require.Regexp(t, `inner join, helper:\w+, fallback:`, plan)
+	for range 3 {
+		checkAll("race")
+	}
+	require.NoError(t, failpoint.Enable(fpFirst, "return"))
+	checkAll("helper first")
+	info = indexJoinInfo(partialQuery(500, 10))
+	require.Regexp(t, usedHelper, info)
+	// No inner row at all: an inner join ends as soon as the helper knows.
+	info = indexJoinInfo(joinQuery(0, 10, false))
+	require.Contains(t, info, "rows:0", info)
+	require.NoError(t, failpoint.Disable(fpFirst))
+	require.NoError(t, failpoint.Enable(fpNever, "return"))
+	checkAll("helper never")
+	require.NoError(t, failpoint.Disable(fpNever))
+
+	// 6. An index hint leaves the ordered side no index that serves the join key, so the
+	// opposite direction cannot look rows up one by one: no fallback is attached.
+	hinted := "select /*+ INL_JOIN(c) USE_INDEX(h, idx_created) */ h.id, h.created from h join c on c.row_id = h.id " +
+		"where h.grp = 1 and c.col = 1 and c.v < 1 order by h.created, h.id limit 10"
+	plan = planText("explain " + hinted)
+	require.Contains(t, plan, "helper:", plan)
+	require.NotContains(t, plan, "fallback:", plan)
+	hintedRows := tk.MustQuery(hinted).Rows()
+	tk.MustExec("set tidb_enable_adaptive_plan = 0")
+	tk.MustQuery(hinted).Check(hintedRows)
 }
