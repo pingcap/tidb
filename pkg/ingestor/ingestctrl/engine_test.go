@@ -95,18 +95,32 @@ func TestWriterConcurrentAppendFlush(t *testing.T) {
 		isKVSorted: true,
 		tikvCodec:  keyspace.CodecV1,
 	}
-	start := make(chan struct{})
+	appendRow := func(i int) error {
+		rows := kv.MakeRowsFromKvPairs([]common.KvPair{{
+			Key: []byte(fmt.Sprintf("%08d", i)), Val: []byte("value"),
+		}})
+		return w.AppendRows(ctx, nil, rows)
+	}
+	require.NoError(t, appendRow(0))
+
+	// Start both goroutines while holding the mutex. The seeded row makes the
+	// first flush nonempty, and later appends run after that flush completes.
+	w.Lock()
+	ready := make(chan struct{}, 2)
+	firstFlushDone := make(chan struct{})
 	errs := make(chan error, 2)
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		<-start
-		for i := range rowCount {
-			rows := kv.MakeRowsFromKvPairs([]common.KvPair{{
-				Key: []byte(fmt.Sprintf("%08d", i)), Val: []byte("value"),
-			}})
-			if err := w.AppendRows(ctx, nil, rows); err != nil {
+		ready <- struct{}{}
+		if err := appendRow(1); err != nil {
+			errs <- err
+			return
+		}
+		<-firstFlushDone
+		for i := 2; i < rowCount; i++ {
+			if err := appendRow(i); err != nil {
 				errs <- err
 				return
 			}
@@ -114,8 +128,15 @@ func TestWriterConcurrentAppendFlush(t *testing.T) {
 	}()
 	go func() {
 		defer wg.Done()
-		<-start
-		for range rowCount {
+		ready <- struct{}{}
+		_ = w.EstimatedSize()
+		err := w.flush(ctx)
+		close(firstFlushDone)
+		if err != nil {
+			errs <- err
+			return
+		}
+		for range rowCount - 1 {
 			// Size estimates are read without taking the writer mutex.
 			_ = w.EstimatedSize()
 			if err := w.flush(ctx); err != nil {
@@ -124,7 +145,9 @@ func TestWriterConcurrentAppendFlush(t *testing.T) {
 			}
 		}
 	}()
-	close(start)
+	<-ready
+	<-ready
+	w.Unlock()
 	wg.Wait()
 	close(errs)
 	for err := range errs {
