@@ -2192,3 +2192,77 @@ fn partitioned_common_handle_index_join_range_only_probe_does_not_panic() {
         ["2|a|1|b", "2|a|2|d", "2|c|2|d"]
     );
 }
+
+/// Go `fillIndexPath` (`DataSource::handle_cols_to_append`) appends the
+/// clustered common-handle columns after the declared columns of a non-unique
+/// secondary index when none of them already appear in the index.
+/// `build_index_join_probe_key_domains` must append the same common-handle
+/// column types so probing the appended handle suffix in `IndexJoin` does not
+/// fail with `an index-join lookup key exceeds its retained object`.
+#[test]
+fn common_handle_secondary_index_join_probes_appended_handle_columns() {
+    let mut session = Session::new();
+    session
+        .run("set @@session.tidb_enable_clustered_index = 1")
+        .unwrap();
+    session
+        .run(
+            "create table chs_t1 ( \
+               c_int int, \
+               c_str varchar(40), \
+               c_datetime datetime, \
+               primary key (c_int, c_str), \
+               key idx_dt (c_datetime) \
+             )",
+        )
+        .unwrap();
+    session
+        .run(
+            "create table chs_t2 ( \
+               c_int int, \
+               c_str varchar(40), \
+               c_datetime datetime, \
+               unique key (c_int, c_str), \
+               key idx_dt (c_datetime) \
+             )",
+        )
+        .unwrap();
+    session
+        .run(
+            "insert into chs_t1 values \
+               (1, 'a', '2020-06-23 22:20:53'), \
+               (2, 'b', '2020-06-23 22:20:53'), \
+               (3, 'c', '2020-06-28 22:05:52')",
+        )
+        .unwrap();
+    session
+        .run(
+            "insert into chs_t2 values \
+               (1, 'x', '2020-06-28 22:05:52'), \
+               (2, 'y', '2020-06-23 22:20:53')",
+        )
+        .unwrap();
+
+    assert_eq!(
+        column(
+            &mut session,
+            "select /*+ INL_JOIN(chs_t1, chs_t2) */ chs_t1.c_int, chs_t1.c_str, chs_t2.c_str \
+             from chs_t1, chs_t2 \
+             where chs_t1.c_datetime = '2020-06-23 22:20:53' \
+               and chs_t2.c_datetime in ('2020-06-28 22:05:52') \
+               and chs_t1.c_int = chs_t2.c_int",
+        ),
+        ["1|a|x"]
+    );
+    assert_eq!(
+        column(
+            &mut session,
+            "select /*+ INL_HASH_JOIN(chs_t1, chs_t2) */ chs_t1.c_int, chs_t1.c_str, chs_t2.c_str \
+             from chs_t1, chs_t2 \
+             where chs_t1.c_datetime = '2020-06-23 22:20:53' \
+               and chs_t2.c_datetime in ('2020-06-28 22:05:52') \
+               and chs_t1.c_int = chs_t2.c_int",
+        ),
+        ["1|a|x"]
+    );
+}

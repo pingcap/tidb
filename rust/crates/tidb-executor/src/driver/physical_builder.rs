@@ -2276,20 +2276,40 @@ fn index_join_probe_key_domains(
                     })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        // Go `fillIndexPath`: a non-unique secondary index on a table without
-        // a common handle carries the handle after its own columns
-        // (`path.IdxCols = append(path.IdxCols, handleCol)`), which an
-        // index join may probe by.
-        if !index.read().unique && table.common_handle_offsets().is_empty() {
-            types.push(
-                table
-                    .pk_handle_offset()
-                    .and_then(|offset| table.logical_columns().get(offset))
-                    .map_or_else(
-                        || FieldType::new(FieldTypeCode::LongLong),
-                        |column| column.read().field_type.clone(),
-                    ),
-            );
+        // Go `fillIndexPath` (`DataSource::handle_cols_to_append`): a
+        // non-unique, non-primary secondary index carries the table's handle
+        // columns after its declared columns (either the integer handle or the
+        // clustered common-handle columns when none of them already appear in
+        // the index), which an index join may probe by.
+        if !index.read().unique && !index.read().primary {
+            if table.common_handle_offsets().is_empty() {
+                types.push(
+                    table
+                        .pk_handle_offset()
+                        .and_then(|offset| table.logical_columns().get(offset))
+                        .map_or_else(
+                            || FieldType::new(FieldTypeCode::LongLong),
+                            |column| column.read().field_type.clone(),
+                        ),
+                );
+            } else if !table
+                .common_handle_offsets()
+                .iter()
+                .any(|offset| index.column_offsets.contains(offset))
+            {
+                for offset in table.common_handle_offsets() {
+                    let field_type = table
+                        .logical_columns()
+                        .get(*offset)
+                        .map(|column| column.read().field_type.clone())
+                        .ok_or_else(|| {
+                            DriverError::unsupported(
+                                "a common-handle join key is absent from its retained table",
+                            )
+                        })?;
+                    types.push(field_type);
+                }
+            }
         }
         types
     } else if !table.common_handle_offsets().is_empty() {
