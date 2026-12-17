@@ -1113,9 +1113,25 @@ func (e *ShowExec) fetchShowStatus() error {
 	if err != nil {
 		return errors.Trace(err)
 	}
+	var (
+		fieldPatternsLike collate.WildcardPattern
+		fieldFilter       string
+	)
+	if e.Extractor != nil {
+		fieldFilter = e.Extractor.Field()
+		fieldPatternsLike = e.Extractor.FieldPatternLike()
+	}
 	checker := privilege.GetPrivilegeManager(e.Ctx())
 	for status, v := range statusVars {
 		if e.GlobalScope && v.Scope == vardef.ScopeSession {
+			continue
+		}
+		// Status names are mixed-case (e.g. `Ssl_cipher`), but `LIKE` is case-insensitive in MySQL.
+		// The extractor lower-cases the field and the pattern, so compare against the lower-cased name.
+		lowerStatus := strings.ToLower(status)
+		if fieldFilter != "" && lowerStatus != fieldFilter {
+			continue
+		} else if fieldPatternsLike != nil && !fieldPatternsLike.DoMatch(lowerStatus) {
 			continue
 		}
 		// Skip invisible status vars if permission fails.
