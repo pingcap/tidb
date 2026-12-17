@@ -3391,3 +3391,40 @@ fn cached_dynamic_partition_plan_rebinds_pruning_conds() {
     assert_eq!(cache_flag(&mut session), "0");
     session.run("rollback").unwrap();
 }
+
+/// Go `planCacheStmtProcessor` (`pkg/planner/core/plan_cache_utils.go:701`)
+/// walks the entire query AST to collect every referenced `TableName`,
+/// including tables inside `WHERE` / `SELECT` / `HAVING` subqueries and CTEs.
+/// Collecting only top-level `FROM` tables omits subquery tables from
+/// `PlanCacheStmt.table_keys`, so modifying a subquery table inside an open
+/// transaction erroneously hits the cached clean plan and misses staged rows.
+#[test]
+fn prepared_plan_cache_invalidates_on_dirty_subquery_table() {
+    let mut session = Session::new();
+    for sql in [
+        "set tidb_enable_prepared_plan_cache = 1",
+        "create table sub_t1 (c_int int primary key, c_str varchar(20))",
+        "create table sub_t2 (c_int int primary key, c_str varchar(20))",
+        "insert into sub_t1 values (1, 'a'), (2, 'b'), (3, 'c')",
+        "insert into sub_t2 values (1, 'x')",
+        "prepare s from 'select c_int from sub_t1 where c_int != all (select c_int from sub_t2 where c_str != ?) order by c_int'",
+        "set @p = 'zzz'",
+    ] {
+        session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+    }
+
+    // Warm the cache inside an open transaction so `in_txn` matches on the
+    // subsequent execution after modifying only `sub_t2`.
+    session.run("begin").unwrap();
+    assert_eq!(row_text(session.run("execute s using @p")), [["2"], ["3"]]);
+    assert_eq!(cache_flag(&mut session), "0");
+    assert_eq!(row_text(session.run("execute s using @p")), [["2"], ["3"]]);
+    assert_eq!(cache_flag(&mut session), "1");
+
+    // Modify ONLY the subquery table sub_t2 inside the same transaction:
+    // the cached clean plan must miss so UnionScan sees the staged row (2).
+    session.run("insert into sub_t2 values (2, 'y')").unwrap();
+    assert_eq!(row_text(session.run("execute s using @p")), [["3"]]);
+    assert_eq!(cache_flag(&mut session), "0");
+    session.run("rollback").unwrap();
+}

@@ -1070,84 +1070,47 @@ pub fn prepared_limit_parameter_orders(stmt: &tidb_ast::Stmt) -> Vec<usize> {
 }
 
 /// Go `planCacheStmtProcessor`'s table names of a query, pinned to
-/// `current_database`.
+/// `current_database`. Walks the entire AST via `tidb_ast::Visitor` so tables
+/// referenced inside `WHERE`/`SELECT`/`HAVING`/`ON`/`ORDER BY` subqueries and
+/// `WITH` CTEs are included alongside top-level `FROM` tables.
 pub fn collect_prepared_table_names(
     query: &tidb_ast::QueryStmt,
     current_database: &str,
     names: &mut Vec<(String, String)>,
 ) {
-    fn collect_query(
-        query: &tidb_ast::QueryStmt,
-        current_database: &str,
-        names: &mut Vec<(String, String)>,
-    ) {
-        match query {
-            tidb_ast::QueryStmt::Select(select) => {
-                collect_join(&select.from, current_database, names);
+    struct Collector<'a> {
+        current_database: &'a str,
+        names: &'a mut Vec<(String, String)>,
+    }
+
+    impl tidb_ast::Visitor for Collector<'_> {
+        fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
+            let Some(table_ref) = node.downcast_ref::<tidb_ast::TableRef>() else {
+                return false;
+            };
+            if let Ok((database, table)) =
+                tidb_infoschema::split_table_path(&table_ref.name, self.current_database)
+            {
+                let item = (database.to_owned(), table.to_owned());
+                if !self.names.contains(&item) {
+                    self.names.push(item);
+                }
             }
-            tidb_ast::QueryStmt::SetOpr(set) => collect_set(set, current_database, names),
+            false
+        }
+
+        fn leave(&mut self, _node: &mut dyn std::any::Any) -> bool {
+            true
         }
     }
 
-    fn collect_set(
-        set: &tidb_ast::SetOprStmt,
-        current_database: &str,
-        names: &mut Vec<(String, String)>,
-    ) {
-        for term in &set.terms {
-            match &term.body {
-                tidb_ast::SetOprTermBody::Select(select) => {
-                    collect_join(&select.from, current_database, names);
-                }
-                tidb_ast::SetOprTermBody::Nested(set) => {
-                    collect_set(set, current_database, names);
-                }
-            }
-        }
-    }
-
-    fn collect(
-        node: &tidb_ast::JoinNode,
-        current_database: &str,
-        names: &mut Vec<(String, String)>,
-    ) {
-        match node {
-            tidb_ast::JoinNode::Table(table) => {
-                if let Ok((database, name)) =
-                    tidb_infoschema::split_table_path(&table.name, current_database)
-                {
-                    let item = (database.to_owned(), name.to_owned());
-                    if !names.iter().any(|present| present == &item) {
-                        names.push(item);
-                    }
-                }
-            }
-            tidb_ast::JoinNode::Join(join) => {
-                collect(&join.left, current_database, names);
-                if let Some(right) = &join.right {
-                    collect(right, current_database, names);
-                }
-            }
-            tidb_ast::JoinNode::Derived { subquery, .. } => {
-                collect_query(subquery, current_database, names);
-            }
-        }
-    }
-
-    fn collect_join(
-        from: &Option<tidb_ast::Join>,
-        current_database: &str,
-        names: &mut Vec<(String, String)>,
-    ) {
-        if let Some(from) = from {
-            collect(&from.left, current_database, names);
-            if let Some(right) = &from.right {
-                collect(right, current_database, names);
-            }
-        }
-    }
-
-    collect_query(query, current_database, names);
+    let mut query = query.clone();
+    let mut collector = Collector {
+        current_database,
+        names,
+    };
+    use tidb_ast::Visitable as _;
+    query.accept(&mut collector);
 }
 
 /// Whether a DML statement is one the plan cache serves (INSERT, UPDATE,
