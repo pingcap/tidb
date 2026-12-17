@@ -1062,8 +1062,10 @@ type sstMergeReservation struct {
 
 const mergeReservationStep = 64 * units.MiB
 
-// advance releases the estimated output space in coarse steps as input KVs are
-// processed. Raw KV bytes are only a progress estimate for the on-disk output.
+// advance releases estimated output space in coarse steps as input KVs are
+// processed. Written output already reduces available disk space, so keeping
+// its full reservation would double-count it and could skip other large merges.
+// Raw KV bytes are only a progress estimate for the on-disk output.
 func (r *sstMergeReservation) advance(kvBytes uint64) {
 	if r.totalKVBytes == 0 || r.releasedBytes == r.outputBytes {
 		return
@@ -1115,6 +1117,18 @@ func reserveSSTMergeDiskSpace(dir string, outputBytes, totalKVBytes uint64) (*ss
 	return &sstMergeReservation{outputBytes: outputBytes, totalKVBytes: totalKVBytes}, nil
 }
 
+func reserveSSTMergeDiskSpaceForMetas(dir string, metas []*sstMeta) (*sstMergeReservation, error) {
+	// The merged SST temporarily coexists with its inputs. Use their on-disk
+	// size to estimate the extra space needed before starting the writer.
+	var outputBytes uint64
+	var totalKVBytes uint64
+	for _, m := range metas {
+		outputBytes += uint64(m.fileSize)
+		totalKVBytes += uint64(m.totalSize)
+	}
+	return reserveSSTMergeDiskSpace(dir, outputBytes, totalKVBytes)
+}
+
 func (i dbSSTIngester) mergeSSTs(metas []*sstMeta, dir string, blockSize int) (*sstMeta, error) {
 	failpoint.InjectCall("beforeMergeSSTs")
 	failpoint.Inject("mockErrInMergeSSTs", func(val failpoint.Value) {
@@ -1130,16 +1144,8 @@ func (i dbSSTIngester) mergeSSTs(metas []*sstMeta, dir string, blockSize int) (*
 	}
 	var reservation *sstMergeReservation
 	if i.e.config.SkipMergeOnLowDisk {
-		// The merged SST temporarily coexists with its inputs. Use their on-disk
-		// size to estimate the extra space needed before starting the writer.
-		var outputBytes uint64
-		var totalKVBytes uint64
-		for _, m := range metas {
-			outputBytes += uint64(m.fileSize)
-			totalKVBytes += uint64(m.totalSize)
-		}
 		var err error
-		reservation, err = reserveSSTMergeDiskSpace(dir, outputBytes, totalKVBytes)
+		reservation, err = reserveSSTMergeDiskSpaceForMetas(dir, metas)
 		if err != nil {
 			i.e.logger.Warn("ingest SSTs without merging because disk headroom could not be reserved", zap.Error(err))
 			return nil, nil
