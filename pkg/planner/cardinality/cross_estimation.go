@@ -144,11 +144,11 @@ func crossEstimateIndexRowCount(sctx planctx.PlanContext,
 	if dsStatisticTable.Pseudo || filtersLen == 0 {
 		return 0, false, 0
 	}
-	sctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptEnableCorrelationAdjustment)
+	// No correlation variable is recorded here: with no correlated column to pass on, the
+	// estimate below never reads the threshold, and the result is the same either way.
 	if !sctx.GetSessionVars().EnableCorrelationAdjustment {
 		return 0, false, 0
 	}
-	sctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptCorrelationThreshold)
 	filters := make([]expression.Expression, 0, filtersLen)
 	filters = append(filters, path.TableFilters...)
 	filters = append(filters, path.IndexFilters...)

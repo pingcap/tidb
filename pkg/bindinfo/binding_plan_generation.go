@@ -289,6 +289,9 @@ func generatePlanWithSCtx(sctx sessionctx.Context, defaultSchema, sql, charset, 
 		return nil, err
 	}
 	sctx.GetSessionVars().CurrentDB = defaultSchema
+	// The session comes from a pool: put back everything plan generation changes on it, so the
+	// next user of the session does not inherit the explored values.
+	defer restoreExploredSettings(sctx.GetSessionVars())()
 	sctx.GetSessionVars().CostModelVersion = 2 // cost factor only works on cost-model v2
 	vars, fixes, err := RecordRelevantOptVarsAndFixes(sctx, stmt)
 	if err != nil {
@@ -488,6 +491,7 @@ func genPlanUnderState(sctx sessionctx.Context, stmt ast.StmtNode, state *state)
 // exploreVar describes how plan generation explores one optimizer variable.
 type exploreVar struct {
 	def    any                                     // value in the start state
+	get    func(vars *variable.SessionVars) any    // reads the session's current value
 	set    func(vars *variable.SessionVars, v any) // applies a value to the session
 	adjust func(v any) any                         // next value to try from v
 }
@@ -522,6 +526,7 @@ var exploreVars = map[string]exploreVar{
 
 	vardef.TiDBOptPreferRangeScan: {
 		def:    vardef.DefOptPreferRangeScan,
+		get:    func(vars *variable.SessionVars) any { return vars.GetAllowPreferRangeScan() },
 		set:    func(vars *variable.SessionVars, v any) { vars.SetAllowPreferRangeScan(v.(bool)) },
 		adjust: flipSwitch,
 	},
@@ -533,6 +538,7 @@ var exploreVars = map[string]exploreVar{
 	// Kept at its default: plan generation has no adjustment step for it yet.
 	vardef.TiDBOptCartesianJoinOrderThreshold: {
 		def:    vardef.DefOptCartesianJoinOrderThreshold,
+		get:    func(vars *variable.SessionVars) any { return vars.CartesianJoinOrderThreshold },
 		set:    func(vars *variable.SessionVars, v any) { vars.CartesianJoinOrderThreshold = v.(float64) },
 		adjust: func(v any) any { return v },
 	},
@@ -542,6 +548,7 @@ var exploreVars = map[string]exploreVar{
 func costFactorVar(def float64, field func(*variable.SessionVars) *float64) exploreVar {
 	return exploreVar{
 		def: def,
+		get: func(vars *variable.SessionVars) any { return *field(vars) },
 		set: func(vars *variable.SessionVars, v any) { *field(vars) = v.(float64) },
 		adjust: func(val any) any {
 			v := val.(float64)
@@ -557,6 +564,7 @@ func costFactorVar(def float64, field func(*variable.SessionVars) *float64) expl
 func ratioVar(def float64, field func(*variable.SessionVars) *float64) exploreVar {
 	return exploreVar{
 		def: def,
+		get: func(vars *variable.SessionVars) any { return *field(vars) },
 		set: func(vars *variable.SessionVars, v any) { *field(vars) = v.(float64) },
 		adjust: func(val any) any {
 			v := val.(float64)
@@ -574,6 +582,7 @@ func ratioVar(def float64, field func(*variable.SessionVars) *float64) exploreVa
 func switchVar(def bool, field func(*variable.SessionVars) *bool) exploreVar {
 	return exploreVar{
 		def:    def,
+		get:    func(vars *variable.SessionVars) any { return *field(vars) },
 		set:    func(vars *variable.SessionVars, v any) { *field(vars) = v.(bool) },
 		adjust: flipSwitch,
 	}
@@ -587,6 +596,24 @@ var explorableFixes = map[uint64]string{
 	fixcontrol.Fix44855: "OFF",
 	fixcontrol.Fix45132: "1000",
 	fixcontrol.Fix52869: "OFF",
+}
+
+// restoreExploredSettings saves everything plan generation may change on the session and returns
+// a function that puts it back.
+func restoreExploredSettings(vars *variable.SessionVars) (restore func()) {
+	costModelVersion := vars.CostModelVersion
+	fixControl := vars.OptimizerFixControl
+	values := make(map[string]any, len(exploreVars))
+	for name, ev := range exploreVars {
+		values[name] = ev.get(vars)
+	}
+	return func() {
+		vars.CostModelVersion = costModelVersion
+		vars.OptimizerFixControl = fixControl
+		for name, ev := range exploreVars {
+			ev.set(vars, values[name])
+		}
+	}
 }
 
 // explorableVarsAndFixes drops the variables and fix-controls that plan generation cannot tune.
