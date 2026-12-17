@@ -114,7 +114,10 @@ func runningUnderGoTest() bool {
 // tasks will capture base count / modify_count from mysql.stats_meta. Without this, a stale
 // pre-analyze delta can be applied later and double count rows or modifications.
 func flushStatsDeltaForAnalyze(ctx context.Context, sctx sessionctx.Context, plan *core.Analyze) error {
-	flushObjects := collectStatsDeltaFlushObjectsForAnalyze(plan)
+	return flushStatsDelta(ctx, sctx, collectStatsDeltaFlushObjectsForAnalyze(plan))
+}
+
+func flushStatsDelta(ctx context.Context, sctx sessionctx.Context, flushObjects []*ast.StatsObject) error {
 	if len(flushObjects) == 0 {
 		return nil
 	}
