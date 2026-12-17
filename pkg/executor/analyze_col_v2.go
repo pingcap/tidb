@@ -70,14 +70,15 @@ func (e *AnalyzeColumnsExecV2) analyzeColumnsPushDownV2(ctx context.Context, gp 
 	}
 
 	collExtStats := e.ctx.GetSessionVars().EnableExtendedStats
-	// specialIndexes holds indexes that include virtual or prefix columns. For these indexes,
-	// only the number of distinct values (NDV) is computed using TiKV. Other statistics
-	// are derived from sample data processed within TiDB.
+	// specialIndexes holds indexes that include virtual or prefix columns, and partial indexes.
+	// For these indexes, only the number of distinct values (NDV) is computed using TiKV, by
+	// reading the index itself: the rows of the table do not give it (a partial index has only
+	// some of them). Other statistics are derived from sample data processed within TiDB.
 	// The reason is that we want to keep the same row sampling for all columns.
 	specialIndexes := make([]*model.IndexInfo, 0, len(e.indexes))
 	specialIndexesOffsets := make([]int, 0, len(e.indexes))
 	for i, idx := range e.indexes {
-		isSpecial := false
+		isSpecial := idx.HasCondition()
 		for _, col := range idx.Columns {
 			colInfo := e.colsInfo[col.Offset]
 			isPrefixCol := col.Length != types.UnspecifiedLength
@@ -130,6 +131,49 @@ func (e *AnalyzeColumnsExecV2) analyzeColumnsPushDownV2(ctx context.Context, gp 
 		BaseCount:     e.baseCount,
 		BaseModifyCnt: e.baseModifyCnt,
 	}
+}
+
+// markPartialIndexSamples reports, for each index being analyzed that is a partial index,
+// which of the samples its condition accepts. The entry of any other index is nil, and so
+// is that of a partial index whose condition can't be evaluated on the samples (it reads a
+// column that is not analyzed): such an index keeps statistics built from every row.
+func (e *AnalyzeColumnsExecV2) markPartialIndexSamples(samples statistics.WeightedRowSampleHeap) [][]bool {
+	marks := make([][]bool, len(e.indexes))
+	if e.schemaForVirtualColEval == nil || e.schemaForVirtualColEval.Len() < len(e.colsInfo) {
+		return marks
+	}
+	var (
+		schema *expression.Schema
+		names  types.NameSlice
+	)
+	exprCtx := e.ctx.GetExprCtx()
+	for i, idx := range e.indexes {
+		if !idx.HasCondition() {
+			continue
+		}
+		if schema == nil {
+			schema = expression.NewSchema(e.schemaForVirtualColEval.Columns[:len(e.colsInfo)]...)
+			names = make(types.NameSlice, 0, len(e.colsInfo))
+			for _, col := range e.colsInfo {
+				names = append(names, &types.FieldName{ColName: col.Name})
+			}
+		}
+		cond, err := expression.ParseSimpleExpr(exprCtx, idx.ConditionExprString, expression.WithInputSchemaAndNames(schema, names, e.tableInfo))
+		if err != nil {
+			continue
+		}
+		mark := make([]bool, len(samples))
+		for j, sample := range samples {
+			v, isNull, err := cond.EvalInt(exprCtx.GetEvalCtx(), chunk.MutRowFromDatums(sample.Columns).ToRow())
+			if err != nil {
+				mark = nil
+				break
+			}
+			mark[j] = !isNull && v > 0
+		}
+		marks[i] = mark
+	}
+	return marks
 }
 
 // decodeSampleDataWithVirtualColumn constructs the virtual column by evaluating from the decoded normal columns.
@@ -349,6 +393,9 @@ func (e *AnalyzeColumnsExecV2) buildSamplingStats(
 	})
 
 	totalLen := len(e.colsInfo) + len(e.indexes)
+	// The samples are final from here on: mark the ones each partial index holds.
+	e.partialIndexSamples = e.markPartialIndexSamples(rootRowCollector.Base().Samples)
+
 	hists = make([]*statistics.Histogram, totalLen)
 	topns = make([]*statistics.TopN, totalLen)
 	fmSketches = make([]*statistics.FMSketch, 0, totalLen)
@@ -837,8 +884,19 @@ workLoop:
 				collectorMemSize := int64(sampleNum) * (8 + statistics.EmptySampleItemSize + 8)
 				e.memTracker.Consume(collectorMemSize)
 				errCtx := e.ctx.GetSessionVars().StmtCtx.ErrCtx()
+				// A partial index holds only the rows its condition accepts. The others
+				// must not take part in its statistics: they would fill the histogram
+				// with keys the index does not have.
+				inIndex := e.partialIndexSamples[task.slicePos-colLen]
+				sampleInIndexCnt := 0
 			indexSampleCollectLoop:
-				for _, row := range task.rootRowCollector.Base().Samples {
+				for i, row := range task.rootRowCollector.Base().Samples {
+					if inIndex != nil {
+						if !inIndex[i] {
+							continue
+						}
+						sampleInIndexCnt++
+					}
 					if len(idx.Columns) == 1 && row.Columns[idx.Columns[0].Offset].IsNull() {
 						continue
 					}
@@ -881,6 +939,14 @@ workLoop:
 					FMSketch:  task.rootRowCollector.Base().FMSketches[task.slicePos],
 					TotalSize: task.rootRowCollector.Base().TotalSizes[task.slicePos],
 					MemSize:   collectorMemSize,
+				}
+				if inIndex != nil && sampleNum > 0 {
+					// The rows of the index are the share of the table that the samples
+					// show the condition accepts. NullCount comes from a scan of the index,
+					// so it already counts the rows of the index only and is not scaled.
+					// The share is an estimate, so the difference may fall below zero.
+					inIndexRows := int64(float64(task.rootRowCollector.Base().Count) * float64(sampleInIndexCnt) / float64(sampleNum))
+					collector.Count = max(inIndexRows-collector.NullCount, 0)
 				}
 			}
 			if task.isColumn && collectors != nil {
