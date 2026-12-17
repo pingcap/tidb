@@ -651,7 +651,7 @@ fn rebuild_table_scan(
                     "fail to build ranges, cannot get the primary key column".to_owned(),
                 ));
             }
-            scan.ranges = tidb_ranger::points::full_range();
+            scan.ranges = tidb_ranger::points::full_range().into();
         } else {
             let result = tidb_ranger::detacher::detach_cond_and_build_range_for_index_in(
                 &scan.access_condition,
@@ -673,7 +673,7 @@ fn rebuild_table_scan(
             ) {
                 return Err(PlanCacheRebuildError::UnsafeRange { plan_id });
             }
-            scan.ranges = result.ranges;
+            scan.ranges = result.ranges.into();
         }
     } else {
         let pk_col = table
@@ -715,14 +715,14 @@ fn rebuild_table_scan(
             ) {
                 return Err(PlanCacheRebuildError::UnsafeRange { plan_id });
             }
-            scan.ranges = result.ranges;
+            scan.ranges = result.ranges.into();
         } else {
             if !scan.access_condition.is_empty() {
                 return Err(PlanCacheRebuildError::RangeBuild(
                     "fail to build ranges, cannot get the primary key column".to_owned(),
                 ));
             }
-            scan.ranges = tidb_ranger::points::full_int_range(false);
+            scan.ranges = tidb_ranger::points::full_int_range(false).into();
         }
     }
     // Rebuild GroupedRanges if GroupByColIdxs is set
@@ -740,7 +740,7 @@ fn rebuild_index_scan(
     if scan.idx_cols.is_empty() {
         // the original range is already a full-range.
         if has_full_range(&scan.ranges, false) {
-            scan.ranges = tidb_ranger::points::full_range();
+            scan.ranges = tidb_ranger::points::full_range().into();
             return Ok(());
         }
         return Err(PlanCacheRebuildError::RangeBuild(
@@ -770,7 +770,7 @@ fn rebuild_index_scan(
             plan_id: scan.base.base.id(),
         });
     }
-    scan.ranges = result.ranges;
+    scan.ranges = result.ranges.into();
     // Rebuild GroupedRanges if GroupByColIdxs is set
     scan.grouped_ranges =
         crate::find_best_task::dispatch::grouped_ranges(&scan.ranges, &scan.group_by_col_idxs)
@@ -929,14 +929,14 @@ fn update_inner_scan_ranges(
 ) -> bool {
     match plan {
         PhysicalPlan::TableScan(scan) => {
-            scan.ranges = ranges.clone();
+            scan.ranges = ranges.clone().into();
             if let Some(range_info) = range_info {
                 scan.range_info = range_info.to_owned();
             }
             true
         }
         PhysicalPlan::IndexScan(scan) => {
-            scan.ranges = ranges.clone();
+            scan.ranges = ranges.clone().into();
             if let Some(range_info) = range_info {
                 scan.range_info = range_info.to_owned();
             }

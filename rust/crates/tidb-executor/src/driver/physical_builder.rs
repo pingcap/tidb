@@ -5198,11 +5198,11 @@ fn build_partial_index_worker(
     // Go `getRetTpsForIndexScan`.
     ret_types.extend(handle_cols.get_fields_types());
     if need_partition_handle {
-        ret_types.push(tidb_datatype::SharedFieldType::new(FieldType::new(tidb_datatype::FieldTypeCode::LongLong)).into_inner());
+        ret_types.push(FieldType::new(tidb_datatype::FieldTypeCode::LongLong));
     }
     // Go `buildPartialWorkerKVRanges`: each range group over each table.
     let grouped_ranges = if scan.grouped_ranges.is_empty() {
-        vec![scan.ranges.clone()]
+        vec![scan.ranges.to_vec()]
     } else {
         scan.grouped_ranges.clone()
     };
@@ -7078,7 +7078,7 @@ fn build_partial_worker_kv_ranges(
             let mut partial_ranges = Vec::new();
             if let Some(scan) = embedded_index_scan(partial) {
                 let grouped_ranges =
-                    if scan.grouped_ranges.is_empty() { vec![scan.ranges.clone()] } else { scan.grouped_ranges.clone() };
+                    if scan.grouped_ranges.is_empty() { vec![scan.ranges.to_vec()] } else { scan.grouped_ranges.clone() };
                 let global = table_info
                     .indices
                     .iter_deref()
@@ -7099,7 +7099,7 @@ fn build_partial_worker_kv_ranges(
                 let scan = embedded_table_scan(partial)
                     .ok_or_else(|| DriverError::unsupported("an index-merge partial has no scan"))?;
                 let grouped_ranges =
-                    if scan.grouped_ranges.is_empty() { vec![scan.ranges.clone()] } else { scan.grouped_ranges.clone() };
+                    if scan.grouped_ranges.is_empty() { vec![scan.ranges.to_vec()] } else { scan.grouped_ranges.clone() };
                 let tables = pruned_partitions.map_or_else(|| vec![scan.physical_table_id], <[i64]>::to_vec);
                 for ranges in &grouped_ranges {
                     for &pid in &tables {
@@ -9139,7 +9139,7 @@ use super::*;
                 collators: tidb_ranger::types::Collators::from_iter([tidb_charset::Collation::Binary]),
                 low_exclude: false,
                 high_exclude: false,
-            }],
+            }].into(),
             ..PhysicalTableScan::default()
         }))
     }
@@ -9207,7 +9207,7 @@ use super::*;
                 collators: tidb_ranger::types::Collators::from_iter([tidb_charset::Collation::Binary]),
                 low_exclude: false,
                 high_exclude: false,
-            }],
+            }].into(),
             ..PhysicalIndexScan::default()
         }))
     }

@@ -93,7 +93,7 @@ pub(crate) fn fill_index_path(
     };
     path.full_idx_cols = Some(full_columns);
     path.idx_cols = columns;
-    path.ranges = detached.ranges;
+    path.ranges = detached.ranges.into();
     path.access_conds = detached.access_conds;
     path.eq_cond_count = detached.eq_cond_count;
     path.eq_or_in_cond_count = detached.eq_or_in_count;
@@ -506,7 +506,7 @@ pub(crate) fn detach_table_path(
         Vec::new()
     };
     path.idx_cols = common_columns;
-    path.ranges = detached.ranges;
+    path.ranges = detached.ranges.into();
     path.access_conds = detached.access_conds;
     path.eq_cond_count = detached.eq_cond_count;
     path.eq_or_in_cond_count = detached.eq_or_in_count;

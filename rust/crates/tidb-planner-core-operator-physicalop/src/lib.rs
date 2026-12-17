@@ -1541,7 +1541,7 @@ pub struct PhysicalTableScan {
     pub skip_scan_prefix_column_count: usize,
     /// Go `Ranges`: the scan's key ranges (`ranger.Ranges`). Empty means
     /// the builder predates range filling and reads as the full scan.
-    pub ranges: tidb_ranger::types::Ranges,
+    pub ranges: tidb_ranger::types::SharedRanges,
     /// Go `GroupByColIdxs`: the range columns each range holds one constant
     /// of. Non-empty means the reader splits `ranges` into groups that agree
     /// on those columns (`GroupRangesByCols`), reads each group in order and
@@ -3039,7 +3039,7 @@ pub struct PhysicalIndexScan {
     /// skip-scan prefix.
     pub skip_scan_prefix_column_count: usize,
     /// Go `Ranges` (`ranger.Ranges`); empty reads as the full range.
-    pub ranges: tidb_ranger::types::Ranges,
+    pub ranges: tidb_ranger::types::SharedRanges,
     /// Go `GroupByColIdxs`; see [`PhysicalTableScan::group_by_col_idxs`].
     pub group_by_col_idxs: Vec<usize>,
     /// Go `GroupedRanges`; see [`PhysicalTableScan::grouped_ranges`].

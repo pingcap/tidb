@@ -49,7 +49,7 @@ fn scan(id: i32, columns: &[i64]) -> PhysicalPlan {
         store_type: Default::default(),
         keep_order: false,
         desc: false,
-        ranges: tidb_ranger::types::Ranges::new(),
+        ranges: tidb_ranger::types::Ranges::new().into(),
         table_scan_penalty: Default::default(),
         tikv_pushdown: None,
         resolved_descriptor: None,
@@ -166,7 +166,7 @@ fn cached_plan_rebuilds_normal_and_reader_scan_trees_without_mutating_template()
     let PhysicalPlan::TableScan(scan) = &mut table_scan else {
         unreachable!();
     };
-    scan.ranges = vec![point_range(0)];
+    scan.ranges = vec![point_range(0)].into();
     with_int_handle_table(scan, 1);
     scan.access_condition = vec![
         parameter_condition("ge", handle.clone(), 0),
@@ -190,7 +190,7 @@ fn cached_plan_rebuilds_normal_and_reader_scan_trees_without_mutating_template()
         index_name: "idx_v".to_owned(),
         keep_order: false,
         desc: false,
-        ranges: vec![point_range(0)],
+        ranges: vec![point_range(0)].into(),
         covering_ranges: Vec::new(),
         tikv_pushdown: None,
         ..Default::default()
@@ -363,7 +363,7 @@ fn cached_plan_rebuilds_the_same_tree_for_consecutive_parameter_sets() {
     let PhysicalPlan::TableScan(scan) = &mut cached else {
         unreachable!();
     };
-    scan.ranges = vec![point_range(0)];
+    scan.ranges = vec![point_range(0)].into();
     with_int_handle_table(scan, 1);
     scan.access_condition = vec![parameter_condition("eq", handle, 0)];
 
@@ -400,7 +400,7 @@ fn cached_plan_rebuilds_point_batch_index_merge_and_dml_owned_trees() {
         partition: None,
         index_id: None,
         access_cols: None,
-        ranges: vec![point_range(0)],
+        ranges: vec![point_range(0)].into(),
         range_rebuild: Some(PointRangeRebuild::Table(TableRangeRebuild::int_handle(
             vec![parameter_condition("eq", handle, 0)],
             int_type.clone(),
@@ -744,7 +744,7 @@ fn cached_plan_rebuilds_index_join_range_and_updates_inner_reader() {
         physical_table_id: 2,
         index_id: 3,
         index_name: "idx_probe".to_owned(),
-        ranges: vec![point_range(0)],
+        ranges: vec![point_range(0)].into(),
         idx_cols: vec![index_column.clone()],
         idx_col_lens: vec![tidb_datatype::UNSPECIFIED_LENGTH],
         ..PhysicalIndexScan::default()
@@ -767,7 +767,7 @@ fn cached_plan_rebuilds_index_join_range_and_updates_inner_reader() {
         base,
         join_type: LogicalJoinType::Inner,
         inner_child_idx: 1,
-        ranges: vec![point_range(0)],
+        ranges: vec![point_range(0)].into(),
         range_rebuild: Some(PointRangeRebuild::Index(IndexRangeRebuild::new(
             vec![parameter_condition("eq", index_column.clone(), 0)],
             vec![index_column],

@@ -589,7 +589,7 @@ impl IndexLookUpExecutor {
             partition_table_mode,
             partition_id_map,
             partition_range_map: None,
-            ranges: scan.ranges.clone(),
+            ranges: scan.ranges.to_vec(),
             group_by_col_idxs: scan.group_by_col_idxs.clone(),
             grouped_ranges: scan.grouped_ranges.clone(),
             range_rebuild: crate::driver::physical_builder::correlated_index_range_rebuilder(scan, ctx),

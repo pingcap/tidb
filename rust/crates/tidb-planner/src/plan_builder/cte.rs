@@ -843,10 +843,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // the rebuild below is that call.
             let mut fresh = Column::new(
                 column.unique_id,
-                (column
-                    .ret_type
-                    .clone()
-                    .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(FieldType::new(FieldTypeCode::Unspecified)))).into_inner(),
+                column.ret_type.as_deref().map_or_else(|| FieldType::new(FieldTypeCode::Unspecified), tidb_datatype::FieldType::clone),
             );
             fresh.id = column.id;
             fresh.index = column.index;

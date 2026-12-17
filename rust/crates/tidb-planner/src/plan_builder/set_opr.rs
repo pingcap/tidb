@@ -216,10 +216,7 @@ fn wrong_number_of_columns() -> PlanError {
 /// Go `*expression.Column.RetType`, which is never nil for a column a builder
 /// produced. The `Unspecified` fallback is Go's zero `types.FieldType`.
 fn ret_type_of(column: &Column) -> FieldType {
-    (column
-        .ret_type
-        .clone()
-        .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(FieldType::new(FieldTypeCode::Unspecified)))).into_inner()
+    column.ret_type.as_deref().map_or_else(|| FieldType::new(FieldTypeCode::Unspecified), tidb_datatype::FieldType::clone)
 }
 
 fn schema_len(plan: &LogicalPlan) -> usize {

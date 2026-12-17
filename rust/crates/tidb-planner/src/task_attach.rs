@@ -3694,7 +3694,7 @@ mod attach_tests {
                 store_type: tidb_kv::store_type::StoreType::TiKv,
                 keep_order: false,
                 desc: false,
-                ranges: tidb_ranger::types::Ranges::new(),
+                ranges: tidb_ranger::types::Ranges::new().into(),
                 ..Default::default()
             }))
         };
@@ -4063,7 +4063,7 @@ mod task_tests {
             store_type: tidb_kv::store_type::StoreType::TiKv,
             keep_order: false,
             desc: false,
-            ranges: tidb_ranger::types::Ranges::new(),
+            ranges: tidb_ranger::types::Ranges::new().into(),
             ..Default::default()
         }))
     }
@@ -4365,7 +4365,7 @@ mod task_tests {
             store_type: tidb_kv::store_type::StoreType::TiKv,
             keep_order: false,
             desc: false,
-            ranges: tidb_ranger::types::Ranges::new(),
+            ranges: tidb_ranger::types::Ranges::new().into(),
             ..Default::default()
         }));
         let mut cop = CopTask {

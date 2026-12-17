@@ -827,7 +827,7 @@ pub(super) fn build_pruned_range_access_path(
     // The hint and plan-cache state carry over, so the pruned alternative
     // obeys the same constraints as the path it was derived from.
     let mut pruned = original.clone();
-    pruned.ranges = detached.ranges;
+    pruned.ranges = detached.ranges.into();
     pruned.access_conds = detached.access_conds;
     pruned.eq_cond_count = detached.eq_cond_count;
     pruned.eq_or_in_cond_count = detached.eq_or_in_count;

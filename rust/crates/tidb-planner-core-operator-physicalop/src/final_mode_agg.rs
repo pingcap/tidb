@@ -824,10 +824,7 @@ pub fn convert_avg_for_mpp(
             .new_function(
                 "div",
                 Some(
-                    (output_column
-                        .ret_type
-                        .clone()
-                        .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(function.base.ret_type.clone()))).into_inner(),
+                    output_column.ret_type.as_deref().map_or_else(|| function.base.ret_type.clone(), tidb_datatype::FieldType::clone),
                 ),
                 vec![Expression::Column(sum_column), denominator],
             )
@@ -1239,16 +1236,10 @@ pub fn build_final_mode_aggregation_of(
                             .and_then(Expression::static_type)
                             .cloned()
                             .unwrap_or_else(|| {
-                                (original.schema.columns[i]
-                                    .ret_type
-                                    .clone()
-                                    .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(FieldType::new(FieldTypeCode::LongLong)))).into_inner()
+                                original.schema.columns[i].ret_type.as_deref().map_or_else(|| FieldType::new(FieldTypeCode::LongLong), tidb_datatype::FieldType::clone)
                             })
                     } else {
-                        (original.schema.columns[i]
-                            .ret_type
-                            .clone()
-                            .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(FieldType::new(FieldTypeCode::LongLong)))).into_inner()
+                        original.schema.columns[i].ret_type.as_deref().map_or_else(|| FieldType::new(FieldTypeCode::LongLong), tidb_datatype::FieldType::clone)
                     };
                 partial
                     .schema
@@ -1285,10 +1276,7 @@ pub fn build_final_mode_aggregation_of(
                 || agg_func.name() == names::GROUP_CONCAT
             {
                 let mut new_agg_func = agg_func.clone();
-                new_agg_func.base.ret_type = (partial.schema.columns[partial_cursor - 1]
-                    .ret_type
-                    .clone()
-                    .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(FieldType::new(FieldTypeCode::LongLong)))).into_inner();
+                new_agg_func.base.ret_type = partial.schema.columns[partial_cursor - 1].ret_type.as_deref().map_or_else(|| FieldType::new(FieldTypeCode::LongLong), tidb_datatype::FieldType::clone);
                 partial.agg_funcs.push(new_agg_func);
                 if agg_func.name() == names::GROUP_CONCAT {
                     // Append the trailing separator arg.

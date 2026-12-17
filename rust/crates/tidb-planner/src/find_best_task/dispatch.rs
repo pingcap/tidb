@@ -4133,7 +4133,7 @@ fn find_best_task_4_logical_data_source_paths(
                         .as_ref()
                         .and_then(|_| ds.tikv_table_path())
                         .filter(|_| prop.index_join_prop.is_none())
-                        .map(|path| &path.ranges);
+                        .map(|path| &*path.ranges);
                     let order_match = table_path_matches_order(ds, prop, ranges);
                     if !order_match.matched() {
                         continue 'paths;
@@ -4190,12 +4190,12 @@ fn find_best_task_4_logical_data_source_paths(
                     }
                     Some(_) => match &index_join_result {
                         Some(result) => (
-                            result.core.ranges.clone(),
+                            result.core.ranges.clone().into(),
                             result.core.chosen_access.clone(),
                             result.core.chosen_remained.clone(),
                         ),
                         None => (
-                            tidb_ranger::points::full_int_range(handle_type.is_unsigned()),
+                            tidb_ranger::points::full_int_range(handle_type.is_unsigned()).into(),
                             Vec::new(),
                             ds.pushed_down_conds.clone(),
                         ),
@@ -4431,7 +4431,7 @@ fn find_best_task_4_logical_data_source_paths(
                             }),
                             index_id: None,
                             access_cols: Some(ds.table_columns.clone()),
-                            ranges,
+                            ranges: ranges.into_inner(),
                             range_rebuild: table_range_rebuild
                                 .clone()
                                 .map(tidb_planner_core_operator_physicalop::range_rebuild::PointRangeRebuild::Table),
@@ -4446,7 +4446,7 @@ fn find_best_task_4_logical_data_source_paths(
                             table_id: explicit_physical_id.unwrap_or(ds.physical_table_id),
                             index_id: None,
                             access_cols: Some(ds.table_columns.clone()),
-                            ranges,
+                            ranges: ranges.into_inner(),
                             unsigned_handle: handle_type.is_unsigned(),
                             partition_ids: None,
                             partition_names: ds.partition_names.clone(),
@@ -5635,7 +5635,7 @@ fn find_best_task_4_logical_data_source_paths(
                     index_name: source_index.read().name.original().to_owned(),
                     keep_order,
                     desc,
-                    ranges: ranges.clone(),
+                    ranges: ranges.clone().into(),
                     group_by_col_idxs: order_match.group_by_col_idxs.clone(),
                     grouped_ranges: order_match.grouped_ranges.clone(),
                     // Go `convertToIndexScan`: "keep order between partitions
@@ -5784,7 +5784,7 @@ fn find_best_task_4_logical_data_source_paths(
                             desc: false,
                             // The lookup's table side reads BY HANDLE from
                             // the index rows, not by its own ranges.
-                            ranges: tidb_ranger::types::Ranges::new(),
+                            ranges: tidb_ranger::types::Ranges::new().into(),
                             access_condition: Vec::new(),
                             table_scan_penalty: ds.table_scan_penalty_input(),
                             tikv_pushdown: None,
@@ -7330,7 +7330,7 @@ mod tests {
                 // Go `deriveTablePathStats` without conditions: the full
                 // integer range.
                 AccessPath {
-                    ranges: tidb_ranger::points::full_int_range(false),
+                    ranges: tidb_ranger::points::full_int_range(false).into(),
                     ..AccessPath::table_path(tidb_kv::store_type::StoreType::TiFlash, false, None)
                 },
             ],

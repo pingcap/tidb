@@ -1829,10 +1829,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             projected.index = i as i64;
             proj_schema.push(Column::new(
                 column.unique_id,
-                (column
-                    .ret_type
-                    .clone()
-                    .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(FieldType::new(FieldTypeCode::Unspecified)))).into_inner(),
+                column.ret_type.as_deref().map_or_else(|| FieldType::new(FieldTypeCode::Unspecified), tidb_datatype::FieldType::clone),
             ));
             proj_exprs.push(Expression::Column(column.clone()));
         }
