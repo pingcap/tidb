@@ -978,7 +978,7 @@ func compareCandidates(sctx base.PlanContext, statsTbl *statistics.Table, prop *
 		len(lhs.path.PartialIndexPaths) == 0 && len(rhs.path.PartialIndexPaths) == 0 && // not IndexMerge since its row count estimation is not accurate enough
 		prop.ExpectedCnt == math.MaxFloat64 { // Limit may affect access row count
 		threshold := float64(fixcontrol.GetIntWithDefault(sctx.GetSessionVars().OptimizerFixControl, fixcontrol.Fix45132, 1000))
-		sctx.GetSessionVars().RecordRelevantOptFix(fixcontrol.Fix45132)
+		sctx.GetSessionVars().RecordRelevantOptFix(fixcontrol.Fix45132, "1000")
 		if threshold > 0 { // set it to 0 to disable this rule
 			// corrResult is included to ensure we don't preference to a higher risk plan given that
 			// this rule does not check the other criteria included below.
@@ -2266,8 +2266,9 @@ func skylinePruning(ds *logicalop.DataSource, prop *property.PhysicalProperty) [
 			}
 		}
 		if hasMultiRange {
-			// Only log the fix control if we had multiple ranges
-			ds.SCtx().GetSessionVars().RecordRelevantOptFix(fixcontrol.Fix52869)
+			// Only log the fix control if we had multiple ranges. The default is the one
+			// ShouldPreferIndexMerge reads it with.
+			ds.SCtx().GetSessionVars().RecordRelevantOptFix(fixcontrol.Fix52869, "OFF")
 		}
 		if hasRangeScanPath {
 			return preferredPaths
