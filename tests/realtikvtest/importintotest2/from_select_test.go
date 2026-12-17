@@ -147,7 +147,7 @@ func (s *mockGCSSuite) TestImportFromSelectColumnList() {
 }
 
 func (s *mockGCSSuite) TestImportFromSelectGeometry() {
-	s.prepareAndUseDB("from_select")
+	s.prepareImportFromSelect()
 	// A geometry column holds stored values and a BLOB a bare value; both import into a
 	// geometry column as the stored value, and a geometry into a BLOB as the bare value.
 	s.tk.MustExec("create table src(id int, g geometry, b blob)")
