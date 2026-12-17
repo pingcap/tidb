@@ -3026,12 +3026,29 @@ func (e *ShowExec) fetchShowDistributionJobs(ctx context.Context) error {
 	return nil
 }
 
+// splitDistributionAlias splits {db_name}.{table_name}.{partition_name} into its
+// three parts. The partition part is either empty or "partition(...)", and the
+// partition names inside the parentheses may contain '.', so only the first two
+// '.' separate the parts.
+func splitDistributionAlias(jobAlias string) ([]string, bool) {
+	alias := strings.SplitN(jobAlias, ".", 3)
+	if len(alias) != 3 {
+		return nil, false
+	}
+	partition := alias[2]
+	if strings.Contains(partition, ".") &&
+		!(strings.HasPrefix(partition, "partition(") && strings.HasSuffix(partition, ")")) {
+		return nil, false
+	}
+	return alias, true
+}
+
 // fillDistributionJobToChunk fills the distribution job to the chunk.
 // jobAlias is {db_name}.{table_name}.{partition_name} without the keyspace ID prefix.
 func fillDistributionJobToChunk(ctx context.Context, job map[string]any, jobAlias string, result *chunk.Chunk) error {
-	alias := strings.Split(jobAlias, ".")
+	alias, ok := splitDistributionAlias(jobAlias)
 	logutil.Logger(ctx).Info("fillDistributionJobToChunk", zap.String("alias", job["alias"].(string)))
-	if len(alias) != 3 {
+	if !ok {
 		return errs.ErrClientProtoUnmarshal.FastGenByArgs(fmt.Sprintf("alias:%s is invalid", job["alias"].(string)))
 	}
 	result.AppendUint64(0, uint64(job["job-id"].(float64)))
