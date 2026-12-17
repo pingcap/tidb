@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	_ "unsafe"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
@@ -35,6 +36,9 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
+
+//go:linkname runtimeNanotime runtime.nanotime
+func runtimeNanotime() int64
 
 func init() {
 	sessiontxn.GetTxnManager = getTxnManager
@@ -63,8 +67,8 @@ type txnManager struct {
 	// used for slow transaction logs
 	events           []event
 	deferredSQLBytes int
-	lastInstant      time.Time
-	enterTxnInstant  time.Time
+	lastInstantNano  int64
+	enterTxnNano     int64
 }
 
 // maxDeferredSQLBytes limits the raw SQL retained for deferred redaction per transaction.
@@ -203,9 +207,10 @@ func (m *txnManager) OnTxnEnd() {
 	m.ctxProvider = nil
 	m.stmtNode = nil
 
-	m.events = append(m.events, event{event: "txn end", duration: time.Since(m.lastInstant)})
+	now := runtimeNanotime()
+	m.events = append(m.events, event{event: "txn end", duration: time.Duration(now - m.lastInstantNano)})
 
-	duration := time.Since(m.enterTxnInstant)
+	duration := time.Duration(now - m.enterTxnNano)
 	threshold := m.sctx.GetSessionVars().SlowTxnThreshold
 	slow := threshold > 0 && uint64(duration.Milliseconds()) >= threshold
 
@@ -233,7 +238,7 @@ func (m *txnManager) OnTxnEnd() {
 	m.events = m.events[:0]
 	m.deferredSQLBytes = 0
 
-	m.lastInstant = time.Now()
+	m.lastInstantNano = now
 }
 
 func (m *txnManager) GetCurrentStmt() ast.StmtNode {
@@ -331,8 +336,13 @@ func (m *txnManager) recordEvent(eventName string) *event {
 	if m.events == nil {
 		m.resetEvents()
 	}
-	m.events = append(m.events, event{event: eventName, duration: time.Since(m.lastInstant)})
-	m.lastInstant = time.Now()
+	now := runtimeNanotime()
+	var gap time.Duration
+	if m.lastInstantNano != 0 {
+		gap = time.Duration(now - m.lastInstantNano)
+	}
+	m.events = append(m.events, event{event: eventName, duration: gap})
+	m.lastInstantNano = now
 	return &m.events[len(m.events)-1]
 }
 
@@ -344,7 +354,7 @@ func (m *txnManager) resetEvents() {
 		m.events = m.events[:0]
 	}
 	m.deferredSQLBytes = 0
-	m.enterTxnInstant = time.Now()
+	m.enterTxnNano = runtimeNanotime()
 }
 
 // OnStmtRollback is the hook that should be called when a statement fails to execute.

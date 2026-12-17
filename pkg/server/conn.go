@@ -166,6 +166,9 @@ func newClientConn(s *Server) *clientConn {
 	return cc
 }
 
+//go:linkname runtimeNanotime runtime.nanotime
+func runtimeNanotime() int64
+
 // clientConn represents a connection between server and client, it maintains connection specific state,
 // handles client query.
 type clientConn struct {
@@ -1710,17 +1713,17 @@ func stmtExecDetailsFromContext(ctx context.Context) *execdetails.StmtExecDetail
 	return stmtDetailRaw.(*execdetails.StmtExecDetails)
 }
 
-func beginWriteSQLRespDuration(stmtDetail *execdetails.StmtExecDetails) time.Time {
+func beginWriteSQLRespDuration(stmtDetail *execdetails.StmtExecDetails) int64 {
 	if stmtDetail == nil {
-		return time.Time{}
+		return 0
 	}
-	return time.Now()
+	return runtimeNanotime()
 }
 
-func finishWriteSQLRespDuration(stmtDetail *execdetails.StmtExecDetails, startTime *time.Time) {
-	if stmtDetail != nil && !startTime.IsZero() {
-		stmtDetail.WriteSQLRespDuration += time.Since(*startTime)
-		*startTime = time.Time{}
+func finishWriteSQLRespDuration(stmtDetail *execdetails.StmtExecDetails, startNano *int64) {
+	if stmtDetail != nil && *startNano != 0 {
+		stmtDetail.WriteSQLRespDuration += time.Duration(runtimeNanotime() - *startNano)
+		*startNano = 0
 	}
 }
 
@@ -2582,7 +2585,7 @@ func (cc *clientConn) writeChunks(ctx context.Context, rs resultset.ResultSet, b
 	var columns []*column.Info
 	firstNext := true
 	validNextCount := 0
-	var start time.Time
+	var start int64
 	stmtDetail := stmtExecDetailsFromContext(ctx)
 	defer func() {
 		finishWriteSQLRespDuration(stmtDetail, &start)
@@ -2671,7 +2674,7 @@ func (cc *clientConn) writeChunksWithFetchSize(ctx context.Context, rs resultset
 	var (
 		stmtDetail *execdetails.StmtExecDetails
 		err        error
-		start      time.Time
+		start      int64
 	)
 	data := cc.alloc.AllocWithLen(4, 1024)
 	stmtDetail = stmtExecDetailsFromContext(ctx)

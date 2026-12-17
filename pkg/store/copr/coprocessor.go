@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -1226,7 +1227,7 @@ func triggerLiteWorkerFallbackHook() {
 
 // run is a worker function that get a copTask from channel, handle it and
 // send the result back.
-func (worker *copIteratorWorker) run(ctx context.Context) {
+func (worker *copIteratorWorker) run(ctx context.Context, stackPreGrown bool) {
 	defer func() {
 		failpoint.Inject("ticase-4169", func(val failpoint.Value) {
 			if val.(bool) {
@@ -1236,33 +1237,9 @@ func (worker *copIteratorWorker) run(ctx context.Context) {
 		})
 		worker.wg.Done()
 	}()
-	// Pre-grow the worker stack to 16 KB (half of the 32 KB previously allocated
-	// by an inline `make([]byte, 16*size.KB)` ballast) before entering the loop:
-	//   - Why not inline 16 KB: keeping 16 KB in run's own frame (~16.5 KB + ~928 B
-	//     stackGuard > 16 KB) actually forced a 32 KB stack, exceeding Go's per-P
-	//     mcache.stackcache limit (< 32 KB in runtime/stack.go) and causing heavy
-	//     mheap_.allocManual/freeManual contention, 16 KB zeroing per worker, and
-	//     16 KB of pinned dead frame space during handleTask.
-	//   - Why 16 KB is sufficient (static call-graph analysis on linux/amd64, Go 1.27):
-	//     after hot-frame reductions in copr and client-go, the deepest steady-state
-	//     Cop hot path (run -> handleTask -> handleTaskOnce -> SendReqCtx ->
-	//     sendReqState.next/send -> RPCClient.sendRequest -> sendBatchRequest ->
-	//     encodeRequestCmd -> MarshalTo) uses ~6.6 KB of app frames (~7.5 KB incl.
-	//     928 B stackGuard); other steady-state branches (codecV2 encode/decode,
-	//     cache, batch/paging/execinfo) stay within 3.4-6.3 KB. 16 KB leaves ~8.5 KB
-	//     of headroom above the hot path — also covering RegionError text formatting
-	//     (~10.1 KB), normal buildCopTasks/BatchLocateKeyRanges split retries
-	//     (~9.2 KB), worst-case GC mark-termination runtime tails (~14.6 KB), and a
-	//     single normal ResolveLocks RPC (~15.4 KB) — while keeping the goroutine in
-	//     per-P stackcache and avoiding deep 4 KB -> 8 KB splits inside handleTask.
-	//   - Recursion check: the normal Cop hot path has no business-logic recursion
-	//     (handleTask and sendReqState.next retry iteratively; apicodec only has
-	//     bounded 1-step self-calls in encodeRange for reverse ranges and nested
-	//     SharedLockInfos in decodeLockInfo). Unbounded-depth LockResolver retry
-	//     recursion (resolveRegionLocks/checkSecondaries) and one-time connPool TLS
-	//     init are rare cold paths that still grow past 16 KB on demand.
-	// TODO: remove stack pre-growth once copIteratorWorker uses a global goroutine pool.
-	hack.GrowStack16K()
+	if !stackPreGrown {
+		hack.GrowStack16K()
+	}
 	for task := range worker.taskCh {
 		respCh := worker.respChan
 		if respCh == nil {
@@ -1302,13 +1279,23 @@ func (it *copIterator) open(ctx context.Context, tryCopLiteWorker *atomic2.Uint3
 		smallTaskCh = make(chan *copTask, 1)
 	}
 	// Start it.concurrency number of workers to handle cop requests.
+	var pool *copWorkerPool
+	if it.store != nil {
+		pool = it.store.workerPool
+	}
 	for i := range it.concurrency + it.smallTaskConcurrency {
 		ch := taskCh
 		if i >= it.concurrency && smallTaskCh != nil {
 			ch = smallTaskCh
 		}
 		worker := newCopIteratorWorker(it, ch)
-		go worker.run(ctx)
+		if pool != nil {
+			pool.Go(func() {
+				worker.run(ctx, true)
+			})
+		} else {
+			go worker.run(ctx, false)
+		}
 	}
 	taskSender := &copIteratorTaskSender{
 		taskCh:      taskCh,
@@ -1326,6 +1313,91 @@ func (it *copIterator) open(ctx context.Context, tryCopLiteWorker *atomic2.Uint3
 		}
 	})
 	go taskSender.run(it.req.ConnID, it.req.RunawayChecker)
+}
+
+type copWorkerPool struct {
+	ch          chan func()
+	idleTimeout time.Duration
+	maxIdle     chan struct{}
+	closedCh    chan struct{}
+	closed      atomic.Bool
+	closeOnce   sync.Once
+}
+
+func newCopWorkerPool(maxIdle int, idleTimeout time.Duration) *copWorkerPool {
+	if maxIdle <= 0 {
+		maxIdle = 64
+	}
+	return &copWorkerPool{
+		ch:          make(chan func()),
+		idleTimeout: idleTimeout,
+		maxIdle:     make(chan struct{}, maxIdle),
+		closedCh:    make(chan struct{}),
+	}
+}
+
+func defaultCopWorkerPoolSize() int {
+	return min(max(runtime.GOMAXPROCS(0)*8, 64), 1024)
+}
+
+func (p *copWorkerPool) Go(fn func()) {
+	if p == nil || p.closed.Load() {
+		go func() {
+			hack.GrowStack16K()
+			fn()
+		}()
+		return
+	}
+	select {
+	case p.ch <- fn:
+		return
+	default:
+	}
+	go p.worker(fn)
+}
+
+func (p *copWorkerPool) worker(fn func()) {
+	hack.GrowStack16K()
+	fn()
+	if p.closed.Load() {
+		return
+	}
+	select {
+	case p.maxIdle <- struct{}{}:
+	default:
+		return
+	}
+	defer func() { <-p.maxIdle }()
+
+	timer := time.NewTimer(p.idleTimeout)
+	defer timer.Stop()
+	for {
+		select {
+		case f := <-p.ch:
+			f()
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(p.idleTimeout)
+		case <-timer.C:
+			return
+		case <-p.closedCh:
+			return
+		}
+	}
+}
+
+func (p *copWorkerPool) Close() {
+	if p == nil {
+		return
+	}
+	p.closeOnce.Do(func() {
+		p.closed.Store(true)
+		close(p.closedCh)
+	})
 }
 
 func newCopIteratorWorker(it *copIterator, taskCh <-chan *copTask) *copIteratorWorker {
@@ -1670,7 +1742,13 @@ func (w *liteCopIteratorWorker) runWorkerConcurrently(it *copIterator) {
 	worker := w.worker
 	worker.taskCh = taskCh
 	it.wg.Add(1)
-	go worker.run(w.ctx)
+	if it.store != nil && it.store.workerPool != nil {
+		it.store.workerPool.Go(func() {
+			worker.run(w.ctx, true)
+		})
+	} else {
+		go worker.run(w.ctx, false)
+	}
 
 	if it.respChan == nil {
 		// If it.respChan is nil, we will read the response from task.respChan,

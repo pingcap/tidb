@@ -1963,6 +1963,14 @@ type SessionVars struct {
 
 	// EnableCachePrepareStmt indicates whether to cache prepare stmt in plan cache.
 	EnableCachePrepareStmt bool
+
+	// PlanCacheTZCache caches the timezone offset in seconds for plan cache key generation.
+	PlanCacheTZCache struct {
+		Loc     *time.Location
+		UnixSec int64
+		Offset  int
+		Valid   bool
+	}
 }
 
 // ResetRelevantOptVarsAndFixes resets the relevant optimizer variables and fixes.

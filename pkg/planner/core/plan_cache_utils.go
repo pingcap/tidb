@@ -25,6 +25,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	"github.com/pingcap/errors"
@@ -349,6 +350,27 @@ func NewPlanCacheKey(sctx sessionctx.Context, stmt *PlanCacheStmt) (key, binding
 	return newPlanCacheKeyWithMatchedBinding(sctx, stmt, nil, false)
 }
 
+var (
+	coarseWallSecOnce sync.Once
+	coarseWallSec     atomic.Int64
+)
+
+func coarseUnixSec() int64 {
+	if testing.Testing() {
+		return time.Now().Unix()
+	}
+	coarseWallSecOnce.Do(func() {
+		coarseWallSec.Store(time.Now().Unix())
+		go func() {
+			ticker := time.NewTicker(500 * time.Millisecond)
+			for t := range ticker.C {
+				coarseWallSec.Store(t.Unix())
+			}
+		}()
+	})
+	return coarseWallSec.Load()
+}
+
 func newPlanCacheKeyWithMatchedBinding(
 	sctx sessionctx.Context,
 	stmt *PlanCacheStmt,
@@ -401,19 +423,167 @@ func newPlanCacheKeyWithMatchedBinding(
 	}
 	timezoneOffset := 0
 	if vars.TimeZone != nil {
-		_, timezoneOffset = time.Now().In(vars.TimeZone).Zone()
+		sec := coarseUnixSec()
+		if vars.PlanCacheTZCache.Valid && vars.PlanCacheTZCache.Loc == vars.TimeZone && vars.PlanCacheTZCache.UnixSec == sec {
+			timezoneOffset = vars.PlanCacheTZCache.Offset
+		} else {
+			_, timezoneOffset = time.Unix(sec, 0).In(vars.TimeZone).Zone()
+			vars.PlanCacheTZCache.Loc = vars.TimeZone
+			vars.PlanCacheTZCache.UnixSec = sec
+			vars.PlanCacheTZCache.Offset = timezoneOffset
+			vars.PlanCacheTZCache.Valid = true
+		}
 	}
 	connCharset, connCollation := vars.GetCharsetInfo()
 
 	// not allow to share the same plan among different users for safety.
 	var userName, hostName string
-	if sctx.GetSessionVars().User != nil { // might be nil if in test
-		userName = sctx.GetSessionVars().User.AuthUsername
-		hostName = sctx.GetSessionVars().User.AuthHostname
+	if vars.User != nil { // might be nil if in test
+		userName = vars.User.AuthUsername
+		hostName = vars.User.AuthHostname
 	}
 
 	// the user might switch the prune mode dynamically
-	pruneMode := sctx.GetSessionVars().PartitionPruneMode.Load()
+	pruneMode := vars.PartitionPruneMode.Load()
+
+	// stats ver can affect cached plan, unless a binding is active and PlanCacheSkipStatsOnBinding
+	// is enabled — a binding pins the plan via hints, so stats changes cannot alter the chosen plan.
+	useStatsHash := vars.PlanCacheInvalidationOnFreshStats && (binding == "" || !vars.PlanCacheSkipStatsOnBinding)
+	var statsVerHash uint64
+	if useStatsHash {
+		for _, t := range stmt.tables {
+			statsVerHash += getLatestVersionFromStatsTable(sctx, t.Meta(), t.Meta().ID) // use '+' as the hash function for simplicity
+		}
+	}
+
+	inRestricted := vars.InRestrictedSQL
+	restrictedRO := vardef.RestrictedReadOnly.Load()
+	superRO := vardef.VarTiDBSuperReadOnly.Load()
+	blacklistTS := expression.ExprPushDownBlackListReloadTimeStamp.Load()
+	foreignKeyChecks := vars.ForeignKeyChecks
+	enableAltLogicalPlans := vars.EnableAlternativeLogicalPlans
+	hasMaxKeysRead := vars.MaxKeysRead > 0
+	inTxn := vars.InTxn()
+	isAutocommit := vars.IsAutocommit()
+	pessAutoCommit := config.GetGlobalConfig().PessimisticTxn.PessimisticAutoCommit.Load()
+	forShareLock := vars.StmtCtx.ForShareLockEnabledByNoop
+	sharedLockProm := vars.SharedLockPromotion
+	enableSkipScan := vars.GetEnableSkipScan()
+
+	dirtyTables := vars.StmtCtx.TblInfo2UnionScan
+	canUseFastKey := len(stmt.limits) == 0 &&
+		len(stmt.RelateVersion) <= 1 &&
+		(stmt.snapshotVersion == nil || len(stmt.snapshotVersion) <= 1) &&
+		len(dirtyTables) == 0
+
+	var curState planCacheKeyState
+	if canUseFastKey {
+		var isoMask uint8
+		if _, ok := vars.IsolationReadEngines[kv.TiDB]; ok {
+			isoMask |= 1
+		}
+		if _, ok := vars.IsolationReadEngines[kv.TiKV]; ok {
+			isoMask |= 2
+		}
+		if _, ok := vars.IsolationReadEngines[kv.TiFlash]; ok {
+			isoMask |= 4
+		}
+
+		var flags uint16
+		if vars.EnableNoBackslashEscapesInLike {
+			flags |= 1 << 0
+		}
+		if inRestricted {
+			flags |= 1 << 1
+		}
+		if restrictedRO {
+			flags |= 1 << 2
+		}
+		if superRO {
+			flags |= 1 << 3
+		}
+		if stmt.hasSubquery {
+			flags |= 1 << 4
+		}
+		if foreignKeyChecks {
+			flags |= 1 << 5
+		}
+		if enableAltLogicalPlans {
+			flags |= 1 << 6
+		}
+		if hasMaxKeysRead {
+			flags |= 1 << 7
+		}
+		if useStatsHash {
+			flags |= 1 << 8
+		}
+		if inTxn {
+			flags |= 1 << 9
+		}
+		if isAutocommit {
+			flags |= 1 << 10
+		}
+		if pessAutoCommit {
+			flags |= 1 << 11
+		}
+		if forShareLock {
+			flags |= 1 << 12
+		}
+		if sharedLockProm {
+			flags |= 1 << 13
+		}
+		if enableSkipScan {
+			flags |= 1 << 14
+		}
+
+		var relID int64
+		var relRev uint64
+		for id, rev := range stmt.RelateVersion {
+			relID = id
+			relRev = rev
+		}
+		var snapID int64
+		var snapRev uint64
+		for id, rev := range stmt.snapshotVersion {
+			snapID = id
+			snapRev = rev
+		}
+		schemaVer := stmt.SchemaVersion
+		hasSnap := stmt.snapshotVersion != nil
+		if hasSnap {
+			schemaVer = 0
+		}
+		curState = planCacheKeyState{
+			valid:               true,
+			stmtText:            stmt.StmtText,
+			stmtDB:              stmtDB,
+			binding:             binding,
+			userName:            userName,
+			hostName:            hostName,
+			pruneMode:           pruneMode,
+			connCharset:         connCharset,
+			connCollation:       connCollation,
+			schemaVersion:       schemaVer,
+			latestSchemaVersion: latestSchemaVersion,
+			sqlMode:             vars.SQLMode,
+			timezoneOffset:      timezoneOffset,
+			selectLimit:         vars.SelectLimit,
+			blacklistTS:         blacklistTS,
+			relateTableID:       relID,
+			relateRev:           relRev,
+			relateCount:         len(stmt.RelateVersion),
+			snapTableID:         snapID,
+			snapRev:             snapRev,
+			snapCount:           len(stmt.snapshotVersion),
+			hasSnapshot:         hasSnap,
+			statsVerHash:        statsVerHash,
+			isoMask:             isoMask,
+			flags:               flags,
+		}
+		if stmt.lastKeyState == curState {
+			return stmt.lastKey, binding, true, "", nil
+		}
+	}
 
 	// precalculate the length of the hash buffer, note each time add an element to the buffer, need
 	// to update hashLen accordingly
@@ -433,13 +603,13 @@ func newPlanCacheKeyWithMatchedBinding(
 		// '|' + each limit count/offset takes 8 bytes + '|'
 		hashLen += 2 + len(stmt.limits)*2*8
 	}
-	if vars.PlanCacheInvalidationOnFreshStats && (binding == "" || !vars.PlanCacheSkipStatsOnBinding) {
+	if useStatsHash {
 		// statsVerHash: skipped when a binding is matched and PlanCacheSkipStatsOnBinding is on,
 		// because a binding pins the plan via hints so stats changes cannot alter the chosen plan.
 		hashLen += 8
 	}
 	// dirty tables
-	hashLen += 8 * len(vars.StmtCtx.TblInfo2UnionScan)
+	hashLen += 8 * len(dirtyTables)
 	// txn status
 	hashLen += 6
 	// Skip Scan enablement.
@@ -485,22 +655,22 @@ func newPlanCacheKeyWithMatchedBinding(
 	hash = append(hash, binding...)
 	hash = append(hash, connCharset...)
 	hash = append(hash, connCollation...)
-	hash = append(hash, bool2Byte(vars.InRestrictedSQL))
-	hash = append(hash, bool2Byte(vardef.RestrictedReadOnly.Load()))
-	hash = append(hash, bool2Byte(vardef.VarTiDBSuperReadOnly.Load()))
+	hash = append(hash, bool2Byte(inRestricted))
+	hash = append(hash, bool2Byte(restrictedRO))
+	hash = append(hash, bool2Byte(superRO))
 	// expr-pushdown-blacklist can affect query optimization, so we need to consider it in plan cache.
-	hash = codec.EncodeInt(hash, expression.ExprPushDownBlackListReloadTimeStamp.Load())
+	hash = codec.EncodeInt(hash, blacklistTS)
 
 	// whether this query has sub-query
 	hash = append(hash, bool2Byte(stmt.hasSubquery))
 
 	// this variable might affect the plan
-	hash = append(hash, bool2Byte(vars.ForeignKeyChecks))
+	hash = append(hash, bool2Byte(foreignKeyChecks))
 	// alternative logical plan rounds can replace the plan
-	hash = append(hash, bool2Byte(vars.EnableAlternativeLogicalPlans))
+	hash = append(hash, bool2Byte(enableAltLogicalPlans))
 
 	// tidb_max_keys_read disables index lookup push-down when the plan is built.
-	hash = append(hash, bool2Byte(vars.MaxKeysRead > 0))
+	hash = append(hash, bool2Byte(hasMaxKeysRead))
 
 	// "limit ?" can affect the cached plan: "limit 1" and "limit 10000" should use different plans.
 	if len(stmt.limits) > 0 {
@@ -527,16 +697,11 @@ func newPlanCacheKeyWithMatchedBinding(
 
 	// stats ver can affect cached plan, unless a binding is active and PlanCacheSkipStatsOnBinding
 	// is enabled — a binding pins the plan via hints, so stats changes cannot alter the chosen plan.
-	if vars.PlanCacheInvalidationOnFreshStats && (binding == "" || !vars.PlanCacheSkipStatsOnBinding) {
-		var statsVerHash uint64
-		for _, t := range stmt.tables {
-			statsVerHash += getLatestVersionFromStatsTable(sctx, t.Meta(), t.Meta().ID) // use '+' as the hash function for simplicity
-		}
+	if useStatsHash {
 		hash = codec.EncodeUint(hash, statsVerHash)
 	}
 
 	// handle dirty tables
-	dirtyTables := vars.StmtCtx.TblInfo2UnionScan
 	if len(dirtyTables) > 0 {
 		// Get int64 slice from pool
 		dirtyTableIDs := dirtyTableIDsPool.Get()[:0]
@@ -559,12 +724,12 @@ func newPlanCacheKeyWithMatchedBinding(
 
 	// txn status
 	hash = append(hash, '|')
-	hash = append(hash, bool2Byte(vars.InTxn()))
-	hash = append(hash, bool2Byte(vars.IsAutocommit()))
-	hash = append(hash, bool2Byte(config.GetGlobalConfig().PessimisticTxn.PessimisticAutoCommit.Load()))
-	hash = append(hash, bool2Byte(vars.StmtCtx.ForShareLockEnabledByNoop))
-	hash = append(hash, bool2Byte(vars.SharedLockPromotion))
-	hash = append(hash, bool2Byte(vars.GetEnableSkipScan()))
+	hash = append(hash, bool2Byte(inTxn))
+	hash = append(hash, bool2Byte(isAutocommit))
+	hash = append(hash, bool2Byte(pessAutoCommit))
+	hash = append(hash, bool2Byte(forShareLock))
+	hash = append(hash, bool2Byte(sharedLockProm))
+	hash = append(hash, bool2Byte(enableSkipScan))
 
 	if intest.InTest {
 		if cap(hash) != hashInitCap {
@@ -572,7 +737,12 @@ func newPlanCacheKeyWithMatchedBinding(
 		}
 	}
 
-	return string(hack.String(hash)), binding, true, "", nil
+	key = string(hack.String(hash))
+	if canUseFastKey {
+		stmt.lastKey = key
+		stmt.lastKeyState = curState
+	}
+	return key, binding, true, "", nil
 }
 
 func bool2Byte(flag bool) byte {
@@ -871,6 +1041,37 @@ type PlanCacheStmt struct {
 	dbName  []ast.CIStr
 	tblName []ast.CIStr
 	tbls    []table.Table
+
+	lastKey      string
+	lastKeyState planCacheKeyState
+}
+
+type planCacheKeyState struct {
+	valid               bool
+	stmtText            string
+	stmtDB              string
+	binding             string
+	userName            string
+	hostName            string
+	pruneMode           string
+	connCharset         string
+	connCollation       string
+	schemaVersion       int64
+	latestSchemaVersion int64
+	sqlMode             mysql.SQLMode
+	timezoneOffset      int
+	selectLimit         uint64
+	blacklistTS         int64
+	relateTableID       int64
+	relateRev           uint64
+	relateCount         int
+	snapTableID         int64
+	snapRev             uint64
+	snapCount           int
+	hasSnapshot         bool
+	statsVerHash        uint64
+	isoMask             uint8
+	flags               uint16
 }
 
 // PrepareStmtCacheEntry is stored in the session-level prepare dedup cache.
