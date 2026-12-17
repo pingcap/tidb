@@ -153,6 +153,7 @@ go_library(
         "//pkg/planner/util/tablesampler",
         "//pkg/planner/util/utilfuncp",
         "//pkg/privilege",
+        "//pkg/session/sessmgr",
         "//pkg/session/syssession",
         "//pkg/sessionctx",
         "//pkg/sessionctx/stmtctx",
