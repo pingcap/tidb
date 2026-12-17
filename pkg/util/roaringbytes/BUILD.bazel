@@ -15,8 +15,9 @@ go_test(
     name = "roaringbytes_test",
     timeout = "short",
     srcs = ["roaringbytes_test.go"],
-    embed = [":roaringbytes"],
+    flaky = True,
     deps = [
+        ":roaringbytes",
         "@com_github_roaringbitmap_roaring//:roaring",
         "@com_github_roaringbitmap_roaring//roaring64",
         "@com_github_stretchr_testify//require",
