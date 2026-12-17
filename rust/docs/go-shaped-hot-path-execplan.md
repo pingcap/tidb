@@ -196,12 +196,16 @@ B5. Measure as in A6 and record per-query counts against Go.
 
 - [x] A0 baseline (2026-12-17, Mac, ad2e93b67f): `bench_snapshot_get` median 1881 ns
   one thread, 5324 ns per Get at 12 threads sharing a client.
-- [ ] A1 prototype synchronous Get (common case) and its measurement.
-  Floor measured first (`bench_snapshot_get_floor`: region lookup, store,
-  context, one dispatch, no plan): 212 ns against 1854 ns for the full
-  Get, so ~89% of the client's in-process cost is the request-plan layers
-  (the full bench also builds a snapshot per Get and runs resource control
-  and stats, which the loop must keep).
+- [x] A1 the Get's first pass sends its request itself (54fbe924bc,
+  527b9b40c4): one `Dispatch`, located, sent and answered with nothing
+  around it; any other answer continues in the retry layers from that same
+  send (`FirstAttempt`, `RetryableMultiRegion::resume_once`,
+  `Plan::resume_attempt`), so nothing is sent twice and client-go's request
+  sequences hold. `bench_snapshot_get` 1854 -> 1193 ns; server point select
+  +3%. A transaction's Gets take it too since 527b9b40c4 (its kill handler
+  was read as a kill). Not the shape first planned (a synchronous loop with
+  a `&mut` Backoffer): the first pass is where the time was, and the retry
+  layers stay the tested ones.
 - [ ] A2 `&mut` Backoffer.
 - [ ] A3 synchronous `SendReqCtx`.
 - [ ] A4 full `KVSnapshot.get` loop.
@@ -213,6 +217,12 @@ B5. Measure as in A6 and record per-query counts against Go.
 - [ ] B3 single-owner session state.
 - [ ] B4 point-plan short path (reused PointGet executor).
 - [ ] B5 measurements.
+- [x] Runtime, server shape (2026-12-18): connections spread over the
+  workers (c978a6a26b), Go's cgroup worker count (4b4ef33d8e), one socket
+  selector per worker (1c0bcb2e98), the program's code on huge pages
+  (b37283645c).
+- [x] Build (2026-12-18, a8bca19f7c): fat LTO over one codegen unit per
+  crate.
 
 ## Surprises & Discoveries
 
@@ -264,6 +274,44 @@ B5. Measure as in A6 and record per-query counts against Go.
   of the borrowed fast path in `get_with_options_key`.
 - 2026-12-17: per-statement `ArbitrationContext` dropped an `ArcSwap`
   (3.4% of CPU, a walk of every thread's reader list); fixed in ad2e93b67f.
+
+- 2026-12-18: where a point select's time is, 16 threads (Go's numbers;
+  Rust's are within a few us): 481 us = 93 us sysbench and its network +
+  ~120 us in TiDB outside the KV call + 268 us for the Get (72 us in TiKV,
+  ~90 us of network round trip -- 85-115 us measured on an idle keep-alive
+  connection -- the rest the gRPC stacks of both sides). TiDB's own code is
+  a quarter of the latency, so at 16 threads even a server twice as lean
+  gains ~15%. At 64 threads the pod is at its CPU quota and QPS is 14.2
+  cores / CPU per statement: that is where a leaner server shows.
+- 2026-12-18: the statement path is flat. `perf` at 64 threads: 1,155
+  functions with samples, half the time in the top 64, none above 3% but
+  drop glue (8% together, over ~150 types: every statement builds and tears
+  down its context, snapshot, executors, memory trackers, process-list
+  entry), memmove 3.2% (153 call sites), mutex 3.2% + rwlock 1.1%
+  (uncontended; ~400 lock pairs a statement), malloc/free 2.8%, clock reads
+  2% (~100 a statement). By stage (% of user CPU): open 26 (plan cache
+  4.7, statement context 6.8, executor build and open 8, read-statement
+  begin 2.8), the Get 20, transport tasks 15, close 5.8 + finish 4.3 + drop
+  3, scheduler 3.9. No stage has a dominant function. This is why the
+  largest single gain was the compiler's (fat LTO, +14% at 64 threads over
+  thin LTO with 16 units) and why optimizing for size lost 16%.
+- 2026-12-18: batching KV requests per worker does not pay. With one pool
+  per worker a batch holds 1.02 requests at 64 threads (Go: 1.80, one pool
+  for all goroutines). Deferring the transport behind the worker's runnable
+  goroutines, with a socket poll first, raised it to 1.18 and changed
+  neither QPS nor CPU per statement (207.2 vs 207.4 us); reverted. Go's
+  lower kernel time at 64 threads (42 vs 49 us a statement) is its 0.9
+  fewer packets a statement; reaching it needs connections shared across
+  workers, which costs a second thread wake per reply when workers are idle
+  (the shared-selector result above).
+- 2026-12-18: an idle wake costs ~20 us per socket event in this VM (no
+  cpuidle driver: an idle vCPU halts). Spinning 300 us instead of 50 gains
+  4% QPS at 16 threads for 15% more CPU; not adopted.
+- 2026-12-18: measurement traps. A probe of mine left spinning on the pod
+  took one core of its 14.2-core quota and throttled every 64-thread run
+  for hours (`cpu.stat`: 248 of 250 periods throttled; Go's pod: 0). Check
+  the container's idle CPU and `nr_throttled` before trusting a number, and
+  run one measurement at a time against the test instance.
 
 ## Decision Log
 
