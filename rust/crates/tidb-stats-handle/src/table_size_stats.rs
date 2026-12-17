@@ -45,8 +45,6 @@ impl TableSizeSource for CatalogTableStatistics<'_> {
             .and_then(|statistics| {
                 statistics.hist_coll.get_column(column_id).map(|column| {
                     column
-                        .read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .histogram
                         .tot_col_size
                         .max(0) as u64

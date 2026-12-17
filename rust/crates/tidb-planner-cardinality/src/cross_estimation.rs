@@ -272,7 +272,7 @@ fn estimate_correlation_range(
 ) -> Option<f64> {
     if let Some(index_id) = index_id {
         let index = stats.index_histogram(index_id)?;
-        if stats.pseudo || crate::read(&index).total_row_count() == 0.0 {
+        if stats.pseudo || index.total_row_count() == 0.0 {
             return None;
         }
         let mut pins = IndexEstimationPins::default();
@@ -286,7 +286,7 @@ fn estimate_correlation_range(
     let low = range.low_val.first()?.clone();
     let high = range.high_val.first()?.clone();
     let column = stats.histogram_for_estimation(column_id)?;
-    let column = crate::read(&column);
+    let column = &*column;
     if stats.pseudo || column.total_row_count() == 0.0 {
         return None;
     }
@@ -595,7 +595,7 @@ use tidb_charset::Collation;
         // Go uses the first ID in ColUniqueID2IdxIDs. If it is absent or
         // unusable, it falls back to the correlation heuristic; it does not
         // try a later index or switch to the column histogram.
-        let payload = column_stats.get_column(7).unwrap().read().unwrap().clone();
+        let payload = tidb_stats::Column::clone(&column_stats.get_column(7).unwrap());
         let table_stats =
             loaded_hist_coll_for_test(false, 100, 0, [(7, payload)], [(11, later_index, vec![7])]);
 

@@ -82,9 +82,6 @@ pub fn assert_table_equal(left: &Table, right: &Table) {
             .hist_coll
             .get_column(id)
             .expect("right table is missing a column");
-        let right_column = right_column
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         assert!(histogram_equal(
             &left_column.histogram,
             &right_column.histogram
@@ -103,9 +100,6 @@ pub fn assert_table_equal(left: &Table, right: &Table) {
             .hist_coll
             .get_index(id)
             .expect("right table is missing an index");
-        let right_index = right_index
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         assert!(histogram_equal(
             &left_index.histogram,
             &right_index.histogram

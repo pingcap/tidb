@@ -227,7 +227,7 @@ pub fn estimate_column_ndv(
     full_loaded_indexes: &std::collections::BTreeSet<i64>,
 ) -> Option<f64> {
     let column = s.hist_coll.get_column(column_id)?;
-    let column = read(&column);
+    let column = &*column;
     // Go reads the histogram's NDV only when `IsStatsInitialized()`; an
     // `EmptyColumn` placeholder -- a never-analyzed column a load request
     // published -- takes the `RealtimeCount * distinctFactor` branch.
@@ -242,7 +242,7 @@ pub fn estimate_column_ndv(
             .iter()
             .find_map(|id| {
                 s.hist_coll.get_index(*id).and_then(|index| {
-                    let index = read(&index);
+                    let index = &*index;
                     (index.histogram.last_update_version == version)
                         .then(|| index.total_row_count() as i64)
                 })
@@ -253,7 +253,7 @@ pub fn estimate_column_ndv(
                     .filter(|id| **id != column_id)
                     .find_map(|id| {
                         s.hist_coll.get_column(*id).and_then(|candidate| {
-                            let candidate = read(&candidate);
+                            let candidate = &*candidate;
                             let same_version = candidate.histogram.last_update_version == version;
                             // A candidate whose histogram never got
                             // buckets stores its rows in TopN only, and

@@ -802,12 +802,12 @@ pub fn record_used_item_stats_status(
         statistics
             .hist_coll
             .get_index(item_id)
-            .map(|index| read(&index).stats_loaded_status)
+            .map(|index| index.stats_loaded_status)
     } else {
         statistics
             .hist_coll
             .get_column(item_id)
-            .map(|column| read(&column).stats_loaded_status)
+            .map(|column| column.stats_loaded_status)
     };
     let analyzed = statistics
         .existence_map
@@ -882,12 +882,12 @@ impl InitStats<'_> {
         columns.retain(|id| {
             statistics
                 .and_then(|statistics| statistics.hist_coll.get_column(*id))
-                .is_some_and(|column| read(&column).is_full_load())
+                .is_some_and(|column| column.is_full_load())
         });
         indexes.retain(|id| {
             statistics
                 .and_then(|statistics| statistics.hist_coll.get_index(*id))
-                .is_some_and(|index| read(&index).is_full_load())
+                .is_some_and(|index| index.is_full_load())
         });
         if columns.is_empty() {
             return None;
@@ -1795,26 +1795,14 @@ mod statistics_initialization_tests {
         let evicted = tidb_stats::StatsLoadedStatus::all_evicted();
         statistics
             .hist_coll
-            .get_column(1)
-            .unwrap()
-            .write()
-            .unwrap()
-            .stats_loaded_status = evicted;
+            .update_column(1, |column| column.stats_loaded_status = evicted);
         statistics
             .hist_coll
-            .get_index(9)
-            .unwrap()
-            .write()
-            .unwrap()
-            .stats_loaded_status = evicted;
+            .update_index(9, |index| index.stats_loaded_status = evicted);
         // Index 11 is an unloaded placeholder that storage never recorded.
         statistics
             .hist_coll
-            .get_index(11)
-            .unwrap()
-            .write()
-            .unwrap()
-            .stats_loaded_status = tidb_stats::StatsLoadedStatus::default();
+            .update_index(11, |index| index.stats_loaded_status = tidb_stats::StatsLoadedStatus::default());
         statistics
             .col_and_idx_existence_map()
             .write()
@@ -1822,10 +1810,9 @@ mod statistics_initialization_tests {
             .delete_index_not_found(11);
         for ndv in [2, 0] {
             let published = statistics.copy_as(tidb_stats::CopyIntent::AllDataWritable);
+            published.hist_coll.update_column(1, |column| column.histogram.ndv = ndv);
             let cache_usable = {
                 let column = published.hist_coll.get_column(1).unwrap();
-                let mut column = column.write().unwrap();
-                column.histogram.ndv = ndv;
                 // Go `ColumnStatsIsInvalid`'s estimation gate.
                 let essential = column.stats_loaded_status.is_essential_stats_loaded();
                 column.is_valid_for_estimation(published.hist_coll.pseudo, essential)
@@ -1858,8 +1845,6 @@ mod statistics_initialization_tests {
             assert_eq!(
                 hist.index_histogram(11)
                     .unwrap()
-                    .read()
-                    .unwrap()
                     .total_row_count(),
                 0.0
             );
@@ -1879,8 +1864,7 @@ mod statistics_initialization_tests {
             let estimate =
                 tidb_planner_cardinality::row_count_estimator::get_row_count_by_column_ranges(
                     hist.histogram_for_estimation(column.unique_id)
-                        .as_ref()
-                        .map(|column| column.read().unwrap())
+                        .as_deref()
                         .as_deref(),
                     &[
                         tidb_planner_cardinality::row_count_estimator::ColumnRange::point(

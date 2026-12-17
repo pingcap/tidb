@@ -552,14 +552,30 @@ fn init_stats_top_n_4_chunk(
             table.hist_coll.set_all_indices_full_load_for_bootstrap();
         }
     };
-    let mut affected = Vec::new();
+    // Go sorts every affected index's TopN after the chunk; statistics are
+    // immutable once cached, so each table's indexes are sorted before it is
+    // published (no reader sees the table in between either way).
+    let mut affected: Vec<i64> = Vec::new();
+    let publish = |done: Table, affected: &mut Vec<i64>| {
+        // Go keeps a set of affected indexes.
+        affected.sort_unstable();
+        affected.dedup();
+        for id in affected.drain(..) {
+            done.hist_coll.update_index(id, |index| {
+                if let Some(top_n) = index.top_n.as_mut() {
+                    top_n.sort();
+                }
+            });
+        }
+        mark_all_indexes_full_load_if_no_buckets(&done);
+        cache.put(done.hist_coll.physical_id, Arc::new(done));
+    };
     let mut table: Option<Table> = None;
     for row in rows {
         let table_id = int(row, 0);
         if table.as_ref().is_none_or(|table| table.hist_coll.physical_id != table_id) {
             if let Some(done) = table.take() {
-                mark_all_indexes_full_load_if_no_buckets(&done);
-                cache.put(done.hist_coll.physical_id, Arc::new(done));
+                publish(done, &mut affected);
             }
             let Some(cached) = cache.get(table_id) else {
                 continue;
@@ -570,33 +586,23 @@ fn init_stats_top_n_4_chunk(
         let Some(table) = table.as_ref() else {
             continue;
         };
-        let Some(index) = table.hist_coll.get_index(int(row, 1)) else {
-            continue;
-        };
-        {
-            let mut idx = index.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = int(row, 1);
+        let mut appended = false;
+        table.hist_coll.update_index(id, |idx| {
             if idx.cmsketch.is_none() && idx.stats_version <= tidb_stats::stats_version::VERSION_1 {
-                continue;
+                return;
             }
             idx.top_n
                 .get_or_insert_with(|| TopN::new(32))
                 .append(bytes(row, 2), uint(row, 3));
+            appended = true;
+        });
+        if appended {
+            affected.push(id);
         }
-        affected.push(index);
     }
     if let Some(done) = table {
-        mark_all_indexes_full_load_if_no_buckets(&done);
-        cache.put(done.hist_coll.physical_id, Arc::new(done));
-    }
-    for index in affected {
-        if let Some(top_n) = index
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .top_n
-            .as_mut()
-        {
-            top_n.sort();
-        }
+        publish(done, &mut affected);
     }
 }
 
@@ -658,20 +664,15 @@ fn init_stats_buckets_4_chunk(cache: &StatsCacheImpl, rows: &[Vec<Datum>]) {
         let Some(table) = table.as_ref() else {
             continue;
         };
-        let Some(index) = table.hist_coll.get_index(hist_id) else {
-            continue;
-        };
-        index
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .histogram
-            .append_bucket_with_ndv(
+        table.hist_coll.update_index(hist_id, |index| {
+            index.histogram.append_bucket_with_ndv(
                 Datum::Bytes(bytes(row, 4).to_vec()),
                 Datum::Bytes(bytes(row, 5).to_vec()),
                 int(row, 2),
                 int(row, 3),
                 int(row, 6),
             );
+        });
     }
     if let Some(done) = table {
         done.hist_coll.set_all_indices_full_load_for_bootstrap();

@@ -299,7 +299,7 @@ fn loaded_column_ndv_reaches_grouped_cluster_plans() {
             .hist_coll
             .stable_columns()
             .iter()
-            .map(|column| column.read().unwrap().histogram.id)
+            .map(|column| column.histogram.id)
             .collect::<Vec<_>>(),
         vec![1, 2, 3]
     );
@@ -328,7 +328,7 @@ fn loaded_column_ndv_reaches_grouped_cluster_plans() {
             .expect("loaded statistics reach the session's catalog");
         assert!(!statistics.hist_coll.pseudo);
         assert_eq!(
-            statistics.hist_coll.get_column(2).unwrap().read().unwrap().histogram.ndv,
+            statistics.hist_coll.get_column(2).unwrap().histogram.ndv,
             10
         );
     }

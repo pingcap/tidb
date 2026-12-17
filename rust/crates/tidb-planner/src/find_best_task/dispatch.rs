@@ -3419,8 +3419,6 @@ fn filter_column_correlation(
                 continue;
             };
             let correlation = histogram
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .histogram
                 .correlation;
             if !found_histogram || max_correlation.abs() < correlation.abs() {

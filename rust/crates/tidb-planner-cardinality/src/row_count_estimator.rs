@@ -3150,22 +3150,17 @@ impl IndexEstimationPins {
         self.plans.len() - 1
     }
 
-    /// Read-locks every pinned object once.
+    /// A view of the pinned statistics; published statistics are immutable,
+    /// so reading them takes no lock.
     #[must_use]
     pub fn read(&self) -> IndexEstimationGuards<'_> {
-        IndexEstimationGuards {
-            pins: self,
-            indexes: self.indexes.iter().map(|index| crate::read(index)).collect(),
-            columns: self.columns.iter().map(|column| crate::read(column)).collect(),
-        }
+        IndexEstimationGuards { pins: self }
     }
 }
 
-/// The read guards of [`IndexEstimationPins`].
+/// A view of [`IndexEstimationPins`].
 pub struct IndexEstimationGuards<'a> {
     pins: &'a IndexEstimationPins,
-    indexes: Vec<tidb_goruntime::sync::RwLockReadGuard<'a, tidb_stats::index::Index>>,
-    columns: Vec<tidb_goruntime::sync::RwLockReadGuard<'a, tidb_stats::column::Column>>,
 }
 
 impl IndexEstimationGuards<'_> {
@@ -3173,9 +3168,10 @@ impl IndexEstimationGuards<'_> {
     #[must_use]
     pub fn stats(&self, handle: usize) -> IndexEstimationStats<'_> {
         let plan = &self.pins.plans[handle];
-        let column = |position: &Option<usize>| position.map(|position| &*self.columns[position]);
+        let pins = self.pins;
+        let column = |position: &Option<usize>| position.map(|position| &*pins.columns[position]);
         let mut stats = IndexEstimationStats::new(
-            plan.index.map(|position| &*self.indexes[position]),
+            plan.index.map(|position| &*pins.indexes[position]),
             plan.valid_columns.iter().map(column).collect(),
             plan.row_counts,
         );

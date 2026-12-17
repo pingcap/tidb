@@ -3169,20 +3169,18 @@ impl Session {
             .map(|offset| table.columns()[offset].read().id);
         for column in meta.columns.iter_deref() {
             let id = column.read().id;
-            if let Some(item) = published.hist_coll.get_column(id) {
-                let mut item = item.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            published.hist_coll.update_column(id, |item| {
                 item.info = Some(column);
                 item.physical_id = physical_id;
                 item.is_handle = handle_id == Some(id);
-            }
+            });
         }
         for index in meta.indices.iter_deref() {
             let id = index.read().id;
-            if let Some(item) = published.hist_coll.get_index(id) {
-                let mut item = item.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            published.hist_coll.update_index(id, |item| {
                 item.info = Some(index);
                 item.physical_id = physical_id;
-            }
+            });
         }
         self.update_stats_cache_with(vec![Arc::new(published)]);
     }

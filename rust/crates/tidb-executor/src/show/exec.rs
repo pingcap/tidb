@@ -799,8 +799,6 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                             .and_then(|statistics| statistics.hist_coll.get_column(column_id))
                             .map_or(0, |column| {
                                 column
-                                    .read()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                                     .histogram
                                     .ndv
                             })
@@ -1306,9 +1304,6 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                             let Some(column_stats) = statistics.hist_coll.get_column(column.read().id) else {
                                 continue;
                             };
-                            let column_stats = column_stats
-                                .read()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
                             let status = column_stats.stats_loaded_status;
                             if !status.stats_initialized() {
                                 continue;
@@ -1346,9 +1341,6 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                             let Some(index_stats) = statistics.hist_coll.get_index(index.read().id) else {
                                 continue;
                             };
-                            let index_stats = index_stats
-                                .read()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
                             let status = index_stats.stats_loaded_status;
                             if !status.stats_initialized() {
                                 continue;

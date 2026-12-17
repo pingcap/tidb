@@ -151,7 +151,7 @@ impl HistCollExt for HistColl {
     fn histogram_for_estimation(&self, unique_id: i64) -> Option<tidb_stats::SharedColumn> {
         let column = self.get_column(unique_id)?;
         let valid = {
-            let stats = read(&column);
+            let stats = &*column;
             let essential = stats.stats_loaded_status.is_essential_stats_loaded();
             stats.is_valid_for_estimation(self.pseudo, essential)
         };
@@ -160,12 +160,12 @@ impl HistCollExt for HistColl {
 
     fn column_is_full_load(&self, unique_id: i64) -> bool {
         self.get_column(unique_id)
-            .is_some_and(|column| read(&column).is_full_load())
+            .is_some_and(|column| column.is_full_load())
     }
 
     fn column_info(&self, unique_id: i64) -> Option<PseudoColumn> {
         let column = self.get_column(unique_id)?;
-        let column = read(&column);
+        let column = &*column;
         let info = column.info.as_ref()?.read();
         Some(PseudoColumn {
             lower_name: info.name.lowercase().to_owned(),
@@ -177,7 +177,7 @@ impl HistCollExt for HistColl {
 
     fn column(&self, unique_id: i64) -> Option<RowSizeColumnStats> {
         let column = self.get_column(unique_id)?;
-        let column = read(&column);
+        let column = &*column;
         let code = column
             .info
             .as_ref()
@@ -197,12 +197,12 @@ impl HistCollExt for HistColl {
 
     fn index_is_full_load(&self, index_id: i64) -> bool {
         self.get_index(index_id)
-            .is_some_and(|index| read(&index).is_full_load())
+            .is_some_and(|index| index.is_full_load())
     }
 
     fn index_info(&self, index_id: i64) -> Option<tidb_stats::IndexInfo> {
         let index = self.get_index(index_id)?;
-        let info = read(&index).info.clone();
+        let info = index.info.clone();
         info
     }
 
@@ -258,7 +258,7 @@ impl HistCollExt for HistColl {
     fn index_row_counts(&self, index_id: i64) -> Option<IndexRowCounts> {
         let index = self.get_index(index_id)?;
         let (index_realtime, index_modify) =
-            self.scaled_realtime_and_modify_count(Some(&read(&index)));
+            self.scaled_realtime_and_modify_count(Some(&*index));
         Some(IndexRowCounts {
             table_realtime: self.realtime_count,
             table_modify: self.modify_count,
@@ -287,7 +287,7 @@ impl HistCollExt for HistColl {
     fn ndv_lower_bound(&self, columns: &[i64]) -> Option<i64> {
         let initialized_column_ndv = |unique_id: i64| {
             let column = self.get_column(unique_id)?;
-            let column = read(&column);
+            let column = &*column;
             column
                 .is_stats_initialized()
                 .then_some(column.histogram.ndv)
@@ -306,7 +306,7 @@ impl HistCollExt for HistColl {
             let Some(index) = self.get_index(id) else {
                 continue;
             };
-            let index = read(&index);
+            let index = &*index;
             if !index.stats_loaded_status.stats_initialized() {
                 continue;
             }

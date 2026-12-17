@@ -556,7 +556,6 @@ mod tests {
         assert_eq!(table.table_info_update_ts, 55);
         assert!(table.is_pk_handle);
         let column = table.hist_coll.get_column(1).unwrap();
-        let column = column.read().unwrap();
         assert_eq!(column.info.as_ref().unwrap().read().name.lowercase(), "a");
         assert!(column.is_handle);
         assert!(column.is_full_load());

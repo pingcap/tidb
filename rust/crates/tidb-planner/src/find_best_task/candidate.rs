@@ -996,6 +996,6 @@ fn index_has_analyzed_stats(
         return false;
     };
     table.hist_coll.get_index(index.read().id).is_some_and(|stats| {
-        stats.read().unwrap_or_else(std::sync::PoisonError::into_inner).is_analyzed()
+        stats.is_analyzed()
     })
 }

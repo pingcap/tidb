@@ -1584,9 +1584,6 @@ fn is_null_condition_selectivity_with_options(
     };
     let hist_coll = stats.hist_coll()?;
     let column_stats = hist_coll.histogram_for_estimation(column.unique_id)?;
-    let column_stats = column_stats
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let realtime_row_count = hist_coll.realtime_count;
     let total = realtime_row_count as f64;
     if total <= 0.0 {
@@ -1997,7 +1994,7 @@ mod tests {
         let column_stats = hist_coll
             .histogram(column.unique_id)
             .expect("column histogram");
-        let column_stats = &*column_stats.read().unwrap();
+        let column_stats = &*column_stats;
         let ranges = vec![tidb_planner_cardinality::row_count_estimator::ColumnRange {
             low: Datum::MinNotNull,
             high: Datum::MaxValue,
@@ -2045,7 +2042,7 @@ mod tests {
         let column_stats = hist_coll
             .histogram(column.unique_id)
             .expect("column histogram");
-        let column_stats = &*column_stats.read().unwrap();
+        let column_stats = &*column_stats;
         let ranges = [tidb_planner_cardinality::row_count_estimator::ColumnRange {
             low: Datum::MinNotNull,
             high: Datum::MaxValue,

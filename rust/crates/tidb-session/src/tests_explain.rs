@@ -6206,7 +6206,7 @@ fn unknown_value_estimates_follow_analyze_and_truncate_lifecycle() {
         };
         let stats = catalog.table_statistics_in(&shared.stats_handle(), table_id).unwrap();
         let column = stats.hist_coll.get_column(column_id);
-        let column = column.as_ref().map(|column| column.read().unwrap());
+        let column = column.as_deref();
         tidb_planner_cardinality::row_count_estimator::get_row_count_by_column_ranges(
             column.as_deref(),
             &[
@@ -6310,7 +6310,7 @@ fn unknown_value_estimates_follow_modify_delta_lifecycle() {
         };
         let stats = catalog.table_statistics_in(&shared.stats_handle(), table_id).unwrap();
         let column = stats.hist_coll.get_column(column_id);
-        let column = column.as_ref().map(|column| column.read().unwrap());
+        let column = column.as_deref();
         tidb_planner_cardinality::row_count_estimator::get_row_count_by_column_ranges(
             column.as_deref(),
             &[
@@ -7677,23 +7677,18 @@ fn set_index_status(
     index_id: i64,
     status: tidb_stats::StatsLoadedStatus,
 ) {
-    statistics
-        .hist_coll
-        .get_index(index_id)
-        .expect("index statistics")
-        .write()
-        .unwrap()
-        .stats_loaded_status = status;
+    assert!(
+        statistics
+            .hist_coll
+            .update_index(index_id, |index| index.stats_loaded_status = status),
+        "index statistics"
+    );
 }
 
 /// Evicts every column and index payload status, as Go's eviction marks them.
 fn evict_all(statistics: &tidb_stats::Table) {
-    for column in statistics.hist_coll.stable_columns() {
-        column.write().unwrap().stats_loaded_status = tidb_stats::StatsLoadedStatus::all_evicted();
-    }
-    for index in statistics.hist_coll.stable_indices() {
-        index.write().unwrap().stats_loaded_status = tidb_stats::StatsLoadedStatus::all_evicted();
-    }
+    statistics.hist_coll.update_columns(|column| column.stats_loaded_status = tidb_stats::StatsLoadedStatus::all_evicted());
+    statistics.hist_coll.update_indices(|index| index.stats_loaded_status = tidb_stats::StatsLoadedStatus::all_evicted());
 }
 
 /// Go `cteProducer.deduplicate`: a `UNION DISTINCT` recursion keeps each

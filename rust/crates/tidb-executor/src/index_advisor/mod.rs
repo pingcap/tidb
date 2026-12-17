@@ -419,9 +419,6 @@ impl<S: RecommendIndexExec> Optimizer for SessionOptimizer<'_, S> {
                     .find(|column| column.read().name.original().go_to_lower() == wanted)
                     .and_then(|column| {
                         let column_stats = statistics.as_ref()?.hist_coll.get_column(column.read().id)?;
-                        let column_stats = column_stats
-                            .read()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         column_stats
                             .is_stats_initialized()
                             .then(|| column_stats.histogram.tot_col_size as f64)

@@ -239,9 +239,6 @@ fn loaded_columns(table: &Table) -> Vec<ClusterStatsItem> {
         .stable_columns()
         .into_iter()
         .map(|column| {
-            let column = column
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             ClusterStatsItem {
                 id: column.histogram.id,
                 is_index: false,
@@ -263,9 +260,6 @@ fn loaded_indexes(table: &Table) -> Vec<ClusterStatsItem> {
         .stable_indices()
         .into_iter()
         .map(|index| {
-            let index = index
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             ClusterStatsItem {
                 id: index.histogram.id,
                 is_index: true,

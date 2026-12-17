@@ -106,11 +106,7 @@ mod tests {
         let set_status = |status| {
             stats
                 .hist_coll
-                .get_column(3)
-                .unwrap()
-                .write()
-                .unwrap()
-                .stats_loaded_status = status;
+                .update_column(3, |column| column.stats_loaded_status = status);
         };
         set_status(tidb_stats::StatsLoadedStatus::default());
         assert_eq!(

@@ -52,11 +52,11 @@ fn statements_stay_within_their_allocation_budgets() {
 
     // (statement, budget: allocations per statement on the session thread)
     let cases: [(&str, u64); 5] = [
-        ("select c1 from t where id = 3", 385),
-        ("select * from t where id = 3", 438),
-        ("select c1 from t where c2 = 3", 1202),
-        ("select count(*) from t where c2 between 1 and 4", 1860),
-        ("select * from w where id = 1", 901),
+        ("select c1 from t where id = 3", 369),
+        ("select * from t where id = 3", 422),
+        ("select c1 from t where c2 = 3", 1129),
+        ("select count(*) from t where c2 between 1 and 4", 1775),
+        ("select * from w where id = 1", 885),
     ];
     let mut report = String::new();
     let mut over = false;

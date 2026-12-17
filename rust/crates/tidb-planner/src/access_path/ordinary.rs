@@ -677,11 +677,6 @@ pub(crate) fn estimate_int_table_path(
     let column = handle_column
         .as_ref()
         .and_then(|column| hist?.histogram_for_estimation(column.unique_id));
-    let column = column.as_ref().map(|column| {
-        column
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    });
     let ranges = path
         .ranges
         .iter()

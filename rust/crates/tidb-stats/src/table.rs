@@ -51,8 +51,30 @@ impl AtomicF64 {
 /// of the analyzed row count make statistics outdated.
 pub static RATIO_OF_PSEUDO_ESTIMATE: AtomicF64 = AtomicF64::new(0.7);
 
-pub type SharedColumn = Arc<RwLock<Column>>;
-pub type SharedIndex = Arc<RwLock<Index>>;
+/// A published column's statistics, immutable and shared like Go's
+/// `*statistics.Column`: readers dereference it without a lock, and a writer
+/// replaces the map entry with a changed copy ([`HistColl::update_column`]),
+/// as Go copies a table's item before changing it.
+pub type SharedColumn = Arc<Column>;
+/// A published index's statistics; see [`SharedColumn`].
+pub type SharedIndex = Arc<Index>;
+
+/// `slot`'s value for a change: in place when no one else holds it, else a
+/// Go `Copy()` of it first, so other holders keep what they read.
+fn column_for_update(slot: &mut SharedColumn) -> &mut Column {
+    if Arc::get_mut(slot).is_none() {
+        *slot = Arc::new(slot.copy());
+    }
+    Arc::get_mut(slot).expect("a fresh copy has one holder")
+}
+
+/// [`column_for_update`] for an index.
+fn index_for_update(slot: &mut SharedIndex) -> &mut Index {
+    if Arc::get_mut(slot).is_none() {
+        *slot = Arc::new(slot.copy());
+    }
+    Arc::get_mut(slot).expect("a fresh copy has one holder")
+}
 
 /// Per-table component memory accounting from `table.go`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -106,7 +128,7 @@ impl StatsInfo {
     ) -> R {
         match self {
             Self::SharedColumn(column) => {
-                let column = read(column);
+                let column: &Column = column;
                 visit(
                     &column.histogram,
                     column.cmsketch.as_ref(),
@@ -115,7 +137,7 @@ impl StatsInfo {
                 )
             }
             Self::SharedIndex(index) => {
-                let index = read(index);
+                let index: &Index = index;
                 visit(
                     &index.histogram,
                     index.cmsketch.as_ref(),
@@ -145,27 +167,11 @@ impl StatsInfo {
         ) -> R,
     ) -> R {
         match self {
-            Self::SharedColumn(column) => {
-                let mut column = write(column);
-                let Column {
-                    histogram,
-                    cmsketch,
-                    top_n,
-                    fm_sketch,
-                    ..
-                } = &mut *column;
-                visit(histogram, cmsketch, top_n, fm_sketch)
-            }
-            Self::SharedIndex(index) => {
-                let mut index = write(index);
-                let Index {
-                    histogram,
-                    cmsketch,
-                    top_n,
-                    fm_sketch,
-                    ..
-                } = &mut *index;
-                visit(histogram, cmsketch, top_n, fm_sketch)
+            // A cache alias (Go `needCopy == false`) is read-only: published
+            // statistics are immutable, and Go's callers that change the
+            // components ask for a copy.
+            Self::SharedColumn(_) | Self::SharedIndex(_) => {
+                panic!("statistics from the cache are read-only; request a copy (need_copy) to change them")
             }
             Self::Owned(info) => {
                 let mut info = write(info);
@@ -266,7 +272,7 @@ impl HistColl {
     }
 
     pub fn set_column(&self, id: i64, column: Column) {
-        write(&self.columns).insert(id, Arc::new(RwLock::new(column)));
+        write(&self.columns).insert(id, Arc::new(column));
     }
 
     /// Room for `columns` and `indices` more entries, so a caller that
@@ -277,7 +283,43 @@ impl HistColl {
     }
 
     pub fn set_index(&self, id: i64, index: Index) {
-        write(&self.indices).insert(id, Arc::new(RwLock::new(index)));
+        write(&self.indices).insert(id, Arc::new(index));
+    }
+
+    /// Changes column `id`'s statistics: in place when this map is the only
+    /// holder, else on a copy that replaces the entry (Go copies a cache
+    /// item before changing it). Whether the column exists.
+    pub fn update_column(&self, id: i64, change: impl FnOnce(&mut Column)) -> bool {
+        let mut columns = write(&self.columns);
+        let Some(slot) = columns.get_mut(&id) else {
+            return false;
+        };
+        change(column_for_update(slot));
+        true
+    }
+
+    /// [`Self::update_column`] over every column.
+    pub fn update_columns(&self, mut change: impl FnMut(&mut Column)) {
+        for slot in write(&self.columns).values_mut() {
+            change(column_for_update(slot));
+        }
+    }
+
+    /// [`Self::update_column`] over every index.
+    pub fn update_indices(&self, mut change: impl FnMut(&mut Index)) {
+        for slot in write(&self.indices).values_mut() {
+            change(index_for_update(slot));
+        }
+    }
+
+    /// [`Self::update_column`] for an index.
+    pub fn update_index(&self, id: i64, change: impl FnOnce(&mut Index)) -> bool {
+        let mut indices = write(&self.indices);
+        let Some(slot) = indices.get_mut(&id) else {
+            return false;
+        };
+        change(index_for_update(slot));
+        true
     }
 
     #[must_use]
@@ -302,7 +344,7 @@ impl HistColl {
 
     pub fn for_each_column(&self, mut visit: impl FnMut(i64, &Column) -> bool) {
         for (id, column) in read(&self.columns).iter() {
-            if visit(*id, &read(column)) {
+            if visit(*id, column) {
                 return;
             }
         }
@@ -310,7 +352,7 @@ impl HistColl {
 
     pub fn for_each_index(&self, mut visit: impl FnMut(i64, &Index) -> bool) {
         for (id, index) in read(&self.indices).iter() {
-            if visit(*id, &read(index)) {
+            if visit(*id, index) {
                 return;
             }
         }
@@ -319,26 +361,26 @@ impl HistColl {
     #[must_use]
     pub fn stable_columns(&self) -> Vec<SharedColumn> {
         let mut columns: Vec<_> = read(&self.columns).values().cloned().collect();
-        columns.sort_by_key(|column| read(column).histogram.id);
+        columns.sort_by_key(|column| column.histogram.id);
         columns
     }
 
     #[must_use]
     pub fn stable_indices(&self) -> Vec<SharedIndex> {
         let mut indices: Vec<_> = read(&self.indices).values().cloned().collect();
-        indices.sort_by_key(|index| read(index).histogram.id);
+        indices.sort_by_key(|index| index.histogram.id);
         indices
     }
 
     pub fn set_all_indices_full_load_for_bootstrap(&self) {
-        for index in read(&self.indices).values() {
-            write(index).stats_loaded_status = StatsLoadedStatus::full_load();
+        for index in write(&self.indices).values_mut() {
+            index_for_update(index).stats_loaded_status = StatsLoadedStatus::full_load();
         }
     }
 
     pub fn calculate_pre_scalar_counts(&self) {
-        for index in read(&self.indices).values() {
-            let mut index = write(index);
+        for index in write(&self.indices).values_mut() {
+            let index = index_for_update(index);
             for position in 1..index.histogram.buckets.len() {
                 let previous = index.histogram.buckets[position - 1].count;
                 index.histogram.buckets[position].count = index.histogram.buckets[position]
@@ -347,8 +389,8 @@ impl HistColl {
             }
             index.histogram.pre_calculate_scalar();
         }
-        for column in read(&self.columns).values() {
-            let mut column = write(column);
+        for column in write(&self.columns).values_mut() {
+            let column = column_for_update(column);
             for position in 1..column.histogram.buckets.len() {
                 let previous = column.histogram.buckets[position - 1].count;
                 column.histogram.buckets[position].count = column.histogram.buckets[position]
@@ -360,16 +402,14 @@ impl HistColl {
     }
 
     pub fn drop_evicted(&self) {
-        for column in read(&self.columns).values() {
-            let mut column = write(column);
+        for column in write(&self.columns).values_mut() {
             if column.is_stats_initialized() && !column.is_all_evicted() {
-                column.drop_unnecessary_data();
+                column_for_update(column).drop_unnecessary_data();
             }
         }
-        for index in read(&self.indices).values() {
-            let mut index = write(index);
+        for index in write(&self.indices).values_mut() {
             if index.stats_loaded_status.stats_initialized() && !index.is_all_evicted() {
-                index.drop_unnecessary_data();
+                index_for_update(index).drop_unnecessary_data();
             }
         }
     }
@@ -377,13 +417,13 @@ impl HistColl {
     /// Stable column-first, index-second source order.
     pub fn analyze_row_count(&self) -> f64 {
         for column in self.stable_columns() {
-            let column = read(&column);
+            let column: &Column = &column;
             if column.is_full_load() {
                 return column.total_row_count();
             }
         }
         for index in self.stable_indices() {
-            let index = read(&index);
+            let index: &Index = &index;
             if index.info.as_ref().is_some_and(|info| info.read().mv_index) {
                 continue;
             }
@@ -501,7 +541,7 @@ impl HistColl {
             if ids.is_empty() {
                 continue;
             }
-            let stats_id = read(stats).histogram.id;
+            let stats_id = stats.histogram.id;
             col_id_to_idx_ids.entry(ids[0]).or_default().push(stats_id);
             mapped_indices.insert(stats_id, Arc::clone(stats));
             idx_to_columns.insert(stats_id, ids);
@@ -546,7 +586,7 @@ impl HistColl {
         Arc::new(RwLock::new(
             read(&self.columns)
                 .iter()
-                .map(|(id, column)| (*id, Arc::new(RwLock::new(read(column).copy()))))
+                .map(|(id, column)| (*id, Arc::new(column.copy())))
                 .collect(),
         ))
     }
@@ -555,7 +595,7 @@ impl HistColl {
         Arc::new(RwLock::new(
             read(&self.indices)
                 .iter()
-                .map(|(id, index)| (*id, Arc::new(RwLock::new(read(index).copy()))))
+                .map(|(id, index)| (*id, Arc::new(index.copy())))
                 .collect(),
         ))
     }
@@ -645,14 +685,14 @@ impl Table {
             ..TableMemoryUsage::default()
         };
         for column in read(&self.hist_coll.columns).values() {
-            let usage = read(column).memory_usage();
+            let usage = column.memory_usage();
             result.total_mem_usage = result
                 .total_mem_usage
                 .wrapping_add(usage.total_memory_usage());
             result.columns_mem_usage.insert(usage.item_id(), usage);
         }
         for index in read(&self.hist_coll.indices).values() {
-            let usage = read(index).memory_usage();
+            let usage = index.memory_usage();
             result.total_mem_usage = result
                 .total_mem_usage
                 .wrapping_add(usage.total_memory_usage());
@@ -786,7 +826,7 @@ impl Table {
             return (None, false, false);
         }
         let needed = {
-            let value = read(&column);
+            let value: &Column = &column;
             (full_load && !value.is_full_load()) || (!full_load && !value.is_stats_initialized())
         };
         (Some(column), needed, true)
@@ -801,10 +841,9 @@ impl Table {
         if index.is_none() && read(map).has_analyzed(id, true) {
             return (None, true);
         }
-        let needed = index.as_ref().is_some_and(|index| {
-            let index = read(index);
-            index.is_analyzed() && !index.is_full_load()
-        });
+        let needed = index
+            .as_ref()
+            .is_some_and(|index| index.is_analyzed() && !index.is_full_load());
         (index, needed)
     }
 
@@ -812,12 +851,12 @@ impl Table {
         self.hist_coll
             .stable_columns()
             .iter()
-            .any(|column| read(column).is_stats_initialized())
+            .any(|column| column.is_stats_initialized())
             || self
                 .hist_coll
                 .stable_indices()
                 .iter()
-                .any(|index| read(index).stats_loaded_status.stats_initialized())
+                .any(|index| index.stats_loaded_status.stats_initialized())
     }
 
     pub fn is_outdated(&self) -> bool {
@@ -840,7 +879,7 @@ impl Table {
             if !need_copy {
                 return Some(StatsInfo::SharedIndex(index));
             }
-            let index = read(&index);
+            let index: &Index = &index;
             return Some(StatsInfo::Owned(Arc::new(RwLock::new(OwnedStatsInfo {
                 histogram: index.histogram.clone(),
                 cmsketch: index.cmsketch.clone(),
@@ -852,7 +891,7 @@ impl Table {
         if !need_copy {
             return Some(StatsInfo::SharedColumn(column));
         }
-        let column = read(&column);
+        let column: &Column = &column;
         Some(StatsInfo::Owned(Arc::new(RwLock::new(OwnedStatsInfo {
             histogram: column.histogram.clone(),
             cmsketch: column.cmsketch.clone(),
@@ -864,7 +903,7 @@ impl Table {
     #[must_use]
     pub fn index_starting_with_column(&self, name: &str) -> Option<SharedIndex> {
         read(&self.hist_coll.indices).values().find_map(|shared| {
-            let index = read(shared);
+            let index: &Index = shared;
             let info = index.info.as_ref().expect("index has no metadata").read();
             let first = info.columns.get(0).expect("index has no columns");
             let matches = first.read().name.lowercase() == name;
@@ -875,7 +914,7 @@ impl Table {
     #[must_use]
     pub fn column_by_name(&self, name: &str) -> Option<SharedColumn> {
         read(&self.hist_coll.columns).values().find_map(|shared| {
-            let column = read(shared);
+            let column: &Column = shared;
             let info = column.info.as_ref().expect("column has no metadata").read();
             (info.name.lowercase() == name).then(|| Arc::clone(shared))
         })

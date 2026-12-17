@@ -8975,6 +8975,27 @@ use super::*;
         Schema::new(Vec::new())
     }
 
+    /// Go `SetProcessInfo` encodes the brief binary plan before any executor
+    /// runs, so the process list never shows runtime statistics in it; the
+    /// deferred encoding renders that start-time text even when read after
+    /// executors recorded statistics.
+    #[test]
+    fn the_start_brief_plan_has_no_runtime_stats_whenever_it_is_read() {
+        let plan = dual(7, 1);
+        let catalog = tidb_infoschema_perfschema::mock_catalog();
+        let coll = Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
+        let ctx = crate::StmtContext::default().with_executor_runtime_stats_source(Some(coll.clone()));
+        let start = tidb_planner::flat_plan::brief_binary_plan(&ctx, &plan, &catalog);
+        let info = crate::explain::process_plan_info_with_brief(&ctx, &plan, &catalog, true);
+        // An executor runs before the process list reads the plan.
+        coll.get_basic_runtime_stats(7, true)
+            .unwrap()
+            .record(Duration::from_millis(3), 1);
+        let with_stats = tidb_planner::flat_plan::brief_binary_plan(&ctx, &plan, &catalog);
+        assert_ne!(start, with_stats, "the recorded statistics change an encoding made now");
+        assert_eq!(&*info.brief_binary_plan.get(), start.as_str());
+    }
+
     fn dual(id: i32, rows: usize) -> PhysicalPlan {
         let mut base = BasePhysicalPlan::with_id(id, "TableDual", 0);
         base.base.set_schema(Some(empty_schema()));

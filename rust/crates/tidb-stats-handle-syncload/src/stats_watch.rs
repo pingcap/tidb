@@ -419,9 +419,6 @@ impl SharedStats {
         });
         if item.is_index {
             let replacement = if let Some(existing) = current.hist_coll.get_index(item.id) {
-                let existing = existing
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 // Go returns true for an already-satisfied index request even
                 // though it does not publish another table.
                 if existing.is_full_load() || !full_loaded {
@@ -457,9 +454,6 @@ impl SharedStats {
             let available =
                 item.stats_ver != 0 || item.histogram.ndv > 0 || item.histogram.null_count > 0;
             let replacement = if let Some(existing) = current.hist_coll.get_column(item.id) {
-                let existing = existing
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if existing.is_full_load() || !full_loaded {
                     return false;
                 }
@@ -1308,16 +1302,12 @@ mod tests {
             .hist_coll
             .get_column(1)
             .unwrap()
-            .read()
-            .unwrap()
             .is_all_evicted());
         assert!(shared.load()[&1]
             .loaded()
             .unwrap()
             .hist_coll
             .get_column(1)
-            .unwrap()
-            .read()
             .unwrap()
             .is_full_load());
         assert!(!shared.update_item(
@@ -1330,8 +1320,6 @@ mod tests {
             .unwrap()
             .hist_coll
             .get_column(1)
-            .unwrap()
-            .read()
             .unwrap()
             .is_full_load());
     }
@@ -1406,7 +1394,7 @@ mod tests {
         let current = shared.load();
         let current = current[&1].loaded().unwrap();
         let (column, load_needed, analyzed) = current.column_load_needed(1, true);
-        assert!(column.unwrap().read().unwrap().is_full_load());
+        assert!(column.unwrap().is_full_load());
         assert!(!load_needed);
         assert!(analyzed);
     }
@@ -1436,7 +1424,7 @@ mod tests {
         let current = shared.load();
         let current = current[&1].loaded().unwrap();
         let (index, load_needed) = current.index_load_needed(2);
-        assert!(index.unwrap().read().unwrap().is_full_load());
+        assert!(index.unwrap().is_full_load());
         assert!(!load_needed);
     }
 

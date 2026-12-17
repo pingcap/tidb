@@ -122,6 +122,13 @@ impl BriefPlan {
         Self(BriefPlanState::Text(text.into()))
     }
 
+    /// The text `source` encodes, rendered when first read. `source` must
+    /// encode a non-empty text: [`Self::is_empty`] never renders it.
+    #[must_use]
+    pub fn pending(source: BriefPlanSource) -> Self {
+        Self(BriefPlanState::Pending(Arc::new((source, std::sync::OnceLock::new()))))
+    }
+
     /// The re-encoding `source` makes when first read, replacing `self`
     /// (the text published when the statement started). Both encode the
     /// same plan -- the runtime stats only add to it -- so an empty start

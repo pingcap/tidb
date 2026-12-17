@@ -307,9 +307,20 @@ fn process_plan_info_over(
     };
     let mut info = crate::ProcessPlanInfo {
         // The process list reads the brief binary plan while the statement
-        // runs (Go `SetProcessInfo` before `ExecStmt.Exec`).
+        // runs (Go `SetProcessInfo` encodes it before `ExecStmt.Exec`). It
+        // is rendered when first read, from a context without runtime
+        // statistics: what Go encodes before any executor ran. A physical
+        // plan always has a root, so the encoding is never empty.
         brief_binary_plan: if with_brief {
-            tidb_stmtctx::process_plan::BriefPlan::text(brief_binary_plan(statement_context, physical, catalog))
+            let ctx = statement_context
+                .clone()
+                .without_process_plan_info()
+                .with_executor_runtime_stats_source(None);
+            let catalog = catalog.clone();
+            let plan = std::sync::Arc::clone(&stored);
+            tidb_stmtctx::process_plan::BriefPlan::pending(tidb_stmtctx::BriefPlanSource(std::sync::Arc::new(
+                move || brief_binary_plan(&ctx, &plan, &catalog),
+            )))
         } else {
             Default::default()
         },

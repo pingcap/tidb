@@ -198,7 +198,6 @@ fn test_refresh_stats_with_full_mode() {
     ));
     let index = idx1(&stats_after_full_refresh).expect("index stats should be loaded in full mode");
     let index_version_after_full_refresh = {
-        let index = index.read().unwrap();
         assert_eq!(
             index.histogram.buckets.len(),
             1,
@@ -218,7 +217,6 @@ fn test_refresh_stats_with_full_mode() {
         &stats_after_analyze
     ));
     let index = idx1(&stats_after_analyze).expect("analyze keeps the index loaded");
-    let index = index.read().unwrap();
     assert_eq!(
         index.histogram.buckets.len(),
         2,
@@ -278,7 +276,6 @@ fn test_refresh_stats_with_lite_mode() {
     ));
     let index =
         idx1(&stats_after_analyze).expect("analyze loads all statistics when running in full mode");
-    let index = index.read().unwrap();
     assert_eq!(
         index.histogram.buckets.len(),
         2,
