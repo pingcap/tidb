@@ -35,6 +35,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/table"
+	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/types"
 	contextutil "github.com/pingcap/tidb/pkg/util/context"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
@@ -547,6 +548,36 @@ func TestValidateAndFillRanges(t *testing.T) {
 	}
 	err = validateAndFillRanges(ranges, []byte("b"), []byte("f"))
 	require.NoError(t, err)
+}
+
+// An import holds the write lock. Any attempt to take it from the synchronous
+// worker factory would block both startup and resource updates.
+type importingBackend struct {
+	ingest.MockBackendCtx
+	lockAttempts int
+}
+
+func (b *importingBackend) LockForWrite(context.Context) (func(), error) {
+	b.lockAttempts++
+	return func() {}, nil
+}
+
+func TestIndexIngestWorkerStartupAndScaleUp(t *testing.T) {
+	ctx := workerpool.NewContext(t.Context())
+	index, err := tables.NewIndex(1, &model.TableInfo{}, &model.IndexInfo{})
+	require.NoError(t, err)
+	bc := &importingBackend{}
+	op := NewIndexIngestOperator(ctx, nil, bc, nil, nil, []table.Index{index},
+		[]ingest.Engine{ingest.NewMockEngineInfo(nil)}, nil, 1, nil, &EmptyRowCntListener{})
+	require.NoError(t, op.Open())
+	defer func() {
+		ctx.Cancel()
+		require.NoError(t, op.Close())
+	}()
+	op.TuneWorkerPoolSize(3, true)
+	require.Equal(t, int32(3), op.GetWorkerPoolSize())
+	require.Zero(t, bc.lockAttempts, "starting or adding workers must not wait for an import")
+	require.NoError(t, ctx.OperatorErr())
 }
 
 func TestTuneTableScanWorkerBatchSize(t *testing.T) {
