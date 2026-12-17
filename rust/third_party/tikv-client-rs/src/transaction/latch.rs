@@ -535,7 +535,7 @@ mod tests {
         scheduler.close();
     }
 
-    fn source_generate(rng: &mut impl Rng) -> Vec<Vec<u8>> {
+    fn source_generate(rng: &mut impl rand::Rng) -> Vec<Vec<u8>> {
         let table = b"abcdefgh";
         let mut result = Vec::with_capacity(5);
         for chance in [100, 60, 40, 20] {

@@ -126,17 +126,10 @@ impl HttpClient {
                 if !req.body.is_empty() {
                     builder = builder.body(req.body.clone());
                 }
-                let resp = builder
-                    .send()
-                    .await
-                    .map_err(|error| Error::StringError(error.to_string()))?;
+                let resp = builder.send().await.map_err(transport_error)?;
                 let status = resp.status();
                 let headers = resp.headers().clone();
-                let body = resp
-                    .bytes()
-                    .await
-                    .map_err(|error| Error::StringError(error.to_string()))?
-                    .to_vec();
+                let body = resp.bytes().await.map_err(transport_error)?.to_vec();
                 Ok(HttpResponse {
                     status_code: status.as_u16(),
                     status: status.to_string(),
@@ -821,6 +814,20 @@ impl Client {
             .await
             .map(|_| ())
     }
+}
+
+
+/// Go `*url.Error`: the request error with its causes (`dial tcp ...:
+/// connect: connection refused`), which reqwest's own message leaves out.
+fn transport_error(error: reqwest::Error) -> Error {
+    let mut message = error.to_string();
+    let mut source = std::error::Error::source(&error);
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    Error::StringError(message)
 }
 
 #[cfg(test)]
