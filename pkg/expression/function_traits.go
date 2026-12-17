@@ -30,6 +30,7 @@ var UnCacheableFunctions = map[string]struct{}{
 	ast.LastInsertId:         {},
 	ast.RowCount:             {},
 	ast.Version:              {},
+	ast.VersionWithUpdate:    {},
 	ast.Like:                 {},
 	// SETVAR called by name is a user variable assignment, which is not cached
 	// either. Its masking policy check depends on the session planning it, and
@@ -156,6 +157,7 @@ var IllegalFunctions4GeneratedColumns = map[string]struct{}{
 	ast.UUIDShort:            {},
 	ast.Values:               {},
 	ast.Version:              {},
+	ast.VersionWithUpdate:    {},
 
 	// Geometry functions, until generated columns support them.
 	ast.StAsBinary:        {},
@@ -240,7 +242,9 @@ var AllowedPartition4UnaryOpMap = map[opcode.Op]struct{}{
 
 // inequalFunctions stores functions which cannot be propagated from column equal condition.
 var inequalFunctions = map[string]struct{}{
-	ast.IsNull: {},
+	// Equal column values can have different full-text analyzers and index coverage.
+	ast.FTSMatchWord: {},
+	ast.IsNull:       {},
 }
 
 // mutableEffectsFunctions stores functions which are mutable or have side effects, specifically,
@@ -297,6 +301,27 @@ var mutableEffectsFunctions = map[string]struct{}{
 	ast.IsUsedLock:      {},
 	ast.AnyValue:        {},
 	ast.EmbedText:       {},
+}
+
+// IsFunctionSafeToReuse reports whether a lower-case function name can be reused
+// within one statement before rewriting and constant folding. It classifies only
+// the function itself; callers must also check its arguments.
+func IsFunctionSafeToReuse(name string) bool {
+	if !IsFunctionSupported(name) {
+		return false
+	}
+	if _, ok := mutableEffectsFunctions[name]; ok {
+		return false
+	}
+	if _, ok := unFoldableFunctions[name]; ok {
+		return false
+	}
+	// These stateful functions are not covered by the categories above.
+	switch name {
+	case ast.LastInsertId, ast.GetLock, ast.ReleaseLock, ast.ReleaseAllLocks, ast.IsFreeLock, ast.IsUsedLock:
+		return false
+	}
+	return true
 }
 
 // some functions do NOT have right implementations, but may have noop ones(like with any inputs, always return 1)

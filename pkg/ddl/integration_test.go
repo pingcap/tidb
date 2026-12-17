@@ -132,6 +132,56 @@ func TestPartialIndex(t *testing.T) {
 		tk := testkit.NewTestKit(t, store)
 		tk.MustExec("use test")
 		tk.MustExec("set tidb_enable_fast_table_check = on")
+		t.Run("invisible unique", func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			for _, tc := range []struct {
+				name       string
+				columns    string
+				inline     string
+				addIndexes string
+			}{
+				{"create index", "a int not null", "", "create unique index uk on invisible_partial(a) invisible where a > 0"},
+				{"alter table", "a int not null", "", "alter table invisible_partial add unique index uk(a) invisible where a > 0"},
+				{"multiple indexes", "a int not null", "", "alter table invisible_partial add unique index uk(a) invisible where a > 0, add index idx(a)"},
+				{"inline", "a int not null", ", unique index uk(a) invisible where a > 0", ""},
+				{"nullable", "a int", "", "create unique index uk on invisible_partial(a) invisible where a > 0"},
+				{"explicit primary key", "id int primary key auto_increment, a int not null", "", "create unique index uk on invisible_partial(a) invisible where a > 0"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					tk := testkit.NewTestKit(t, store)
+					tk.MustExec("use test")
+					tk.MustExec("create table invisible_partial (" + tc.columns + tc.inline + ")")
+					t.Cleanup(func() { tk.MustExec("drop table invisible_partial") })
+					tk.MustExec("insert into invisible_partial(a) values (-2), (-2), (0), (0), (1), (2)")
+					if tc.addIndexes != "" {
+						tk.MustExec(tc.addIndexes)
+					}
+					tbl, err := domain.GetDomain(tk.Session()).InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("invisible_partial"))
+					require.NoError(t, err)
+					idx := tbl.Meta().FindIndexByName("uk")
+					require.NotNil(t, idx)
+					require.True(t, idx.Invisible)
+					require.Equal(t, "`a` > 0", idx.ConditionExprString)
+					require.Len(t, idx.AffectColumn, 1)
+					require.Equal(t, "a", idx.AffectColumn[0].Name.L)
+					tk.MustExec("insert into invisible_partial(a) values (-2), (0)")
+					tk.MustGetDBError("insert into invisible_partial(a) values (1)", kv.ErrKeyExists)
+					tk.MustQuery("select a from invisible_partial order by a").Check(testkit.Rows("-2", "-2", "-2", "0", "0", "0", "1", "2"))
+					tk.MustExec("admin check table invisible_partial")
+				})
+			}
+
+			// Full unique NOT NULL indexes remain implicit primary keys.
+			tk.MustExec("create table invisible_full (a int not null)")
+			tk.MustGetDBError("create unique index uk on invisible_full(a) invisible", dbterror.ErrPKIndexCantBeInvisible)
+			tk.MustGetDBError("alter table invisible_full add unique index uk(a) invisible", dbterror.ErrPKIndexCantBeInvisible)
+			tk.MustGetDBError("alter table invisible_full add primary key(a) nonclustered invisible", dbterror.ErrPKIndexCantBeInvisible)
+			tk.MustExec("drop table invisible_full")
+			tk.MustExec("create table invisible_full (a int)")
+			tk.MustExec("create unique index uk on invisible_full(a) invisible")
+			tk.MustExec("drop table invisible_full")
+		})
 		tk.MustExec("create table standalone_idx (id int primary key, b int)")
 		tk.MustExec("insert into standalone_idx values (1, 10), (2, 10), (3, 10), (4, 20)")
 		tk.MustExec("alter table standalone_idx add column enabled int default 1")
