@@ -135,7 +135,7 @@ func observeStatementRUCalibrationForTest(
 	testfailpoint.EnableCall(t, statementRUCalibrationFailpointForTest, func(
 		_ uint64,
 		stateName string,
-		cpuWork, scanBytes, netBytes, frontendCompileBytes, hashStateRows, joinOutputRows, writeStatement, operatorNum, writeKeys, writeBytes, crossAZNetBytes float64,
+		units ruv2.StmtUnits,
 	) {
 		state := statementRUCalibrationUnknown
 		switch stateName {
@@ -148,16 +148,7 @@ func observeStatementRUCalibrationForTest(
 		}
 		observe(statementRUCalibrationSnapshot{
 			State: state,
-			Units: ruv2.StmtUnits{
-				CPUWork:              cpuWork,
-				ScanBytes:            scanBytes,
-				NetBytes:             netBytes,
-				CrossAZNetBytes:      crossAZNetBytes,
-				FrontendCompileBytes: frontendCompileBytes,
-				HashStateRows:        hashStateRows,
-				JoinOutputRows:       joinOutputRows,
-				WriteStatement:       writeStatement, OperatorNum: operatorNum, WriteKeys: writeKeys, WriteBytes: writeBytes,
-			},
+			Units: units,
 		})
 	})
 }
@@ -447,6 +438,7 @@ func TestStatementRUResultValueContracts(t *testing.T) {
 				JoinOutputRows:       8,
 			},
 		}
+		calculator.recordOperatorUnits(statementRUTiDB, calculator.units)
 		finalized, ok := calculator.finalize()
 		require.True(t, ok)
 		require.Equal(t, ruv2.StmtResult{TotalRU: 65}, finalized.result)
@@ -641,7 +633,7 @@ func TestStatementRUResultValueContracts(t *testing.T) {
 		}, statementRUFieldNames(calculatorType))
 		unitsType := reflect.TypeOf(ruv2.StmtUnits{})
 		require.Equal(t, []string{
-			"WriteStatement", "OperatorNum", "WriteKeys", "WriteBytes",
+			"ExprUnits", "WriteStatement", "OperatorNum", "WriteKeys", "WriteBytes",
 			"CPUWork", "ScanBytes", "NetBytes", "CrossAZNetBytes", "FrontendCompileBytes", "HashStateRows", "JoinOutputRows",
 		}, statementRUFieldNames(unitsType))
 		resultType := reflect.TypeOf(ruv2.StmtResult{})

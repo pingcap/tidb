@@ -263,6 +263,10 @@ func getIndexRowCountForStatsV2(sctx planctx.PlanContext, idx *statistics.Index,
 				expBackoffResult.MultiplyAll(idx.TotalRowCount())
 
 				upperLimit := expBackoffResult.Est
+				// The TopN values inside [l, r) are counted exactly, so the range holds
+				// at least their rows, also when the histogram is empty.
+				topNCount := float64(idx.TopN.BetweenCount(sctx, lb, rb))
+				lowerLimit := topNCount
 				// Use the multi-column stats to calculate the max possible row count of [l, r)
 				if idx.Histogram.Len() > 0 {
 					_, lowerBkt, _, _ := idx.Histogram.LocateBucket(sctx, l)
@@ -275,13 +279,26 @@ func getIndexRowCountForStatsV2(sctx planctx.PlanContext, idx *statistics.Index,
 					// Use Count of the Bucket where r exists as the upper bound.
 					upperCnt := float64(idx.Histogram.Buckets[upperBkt].Count)
 					upperLimit = upperCnt - preCount
-					upperLimit += float64(idx.TopN.BetweenCount(sctx, lb, rb))
+					upperLimit += topNCount
+					// The buckets after the one of l and before the one of r lie inside
+					// [l, r) as a whole, so the range holds their rows too. The buckets
+					// of l and r themselves may lie partly outside it.
+					if upperBkt-1 > lowerBkt {
+						lowerLimit += float64(idx.Histogram.Buckets[upperBkt-1].Count - idx.Histogram.Buckets[lowerBkt].Count)
+					}
 				}
 
 				// If the result of exponential backoff strategy is larger than the result from multi-column stats,
 				// 	use the upper limit from multi-column histogram instead.
 				if expBackoffResult.Est > upperLimit {
 					expBackoffResult.Est = upperLimit
+				}
+				// The exponential backoff assumes the columns are partly independent. When the
+				// values of one column are concentrated in a few values of another, it estimates
+				// too few rows, and the rows the index statistics counted inside the range are a floor.
+				if expBackoffResult.Est < lowerLimit {
+					expBackoffResult.Est = lowerLimit
+					expBackoffResult.MaxEst = max(expBackoffResult.MaxEst, lowerLimit)
 				}
 				count.Add(expBackoffResult)
 			}
