@@ -1783,3 +1783,47 @@ id	estRows	task	access object	operator info
 Point_Get	1.00	root	table:t1, index:idx_b(b)	
 Level	Code	Message
 Warning	8061	Optimizer hint INDEX_LOOKUP_PUSH_DOWN is not supported by TiDB and is ignored
+drop table if exists tmj;
+create table tmj (t bigint not null, s int not null, r int not null, c int not null, st tinyint not null, v int, primary key (t, s, r, c) clustered, key ist (t, s, st, c, r));
+insert into tmj with recursive n(i) as (select 1 union all select i + 1 from n where i < 1000) select 1 + (i % 2), 2 + (i % 3), i, 4, 1 + (i % 5), i from n;
+insert into tmj select t, s, r, 8, 1 + (r % 7), v from tmj;
+analyze table tmj all columns;
+explain format = 'brief' select /*+ merge_join(a, b) use_index(a, ist) use_index(b, ist) */ count(*) from tmj a join tmj b on a.t = b.t and a.s = b.s and a.r = b.r where a.t = 1 and a.s = 2 and a.st = 5 and a.c = 4 and b.st = 5 and b.c = 8;
+id	estRows	task	access object	operator info
+HashAgg	1.00	root		funcs:count(1)->Column#15
+└─MergeJoin	64.00	root		inner join, left key:planner__core__casetest__hint__hint.tmj.r, right key:planner__core__casetest__hint__hint.tmj.r, other cond:eq(planner__core__casetest__hint__hint.tmj.s, planner__core__casetest__hint__hint.tmj.s), eq(planner__core__casetest__hint__hint.tmj.t, planner__core__casetest__hint__hint.tmj.t)
+  ├─IndexReader(Build)	40.00	root		index:IndexRangeScan
+  │ └─IndexRangeScan	40.00	cop[tikv]	table:a, index:ist(t, s, st, c, r)	range:[1 2 5 4,1 2 5 4], keep order:true
+  └─IndexReader(Probe)	32.00	root		index:IndexRangeScan
+    └─IndexRangeScan	32.00	cop[tikv]	table:b, index:ist(t, s, st, c, r)	range:[1 2 5 8,1 2 5 8], keep order:true
+explain format = 'brief' select /*+ merge_join(a, b) use_index(a, ist) use_index(b, ist) */ a.r from tmj a join tmj b on a.t = b.t and a.s = b.s and a.r = b.r where a.t = 1 and a.s = 2 and a.st = 5 and a.c = 4 and b.st = 5 and b.c = 8 order by a.r limit 10;
+id	estRows	task	access object	operator info
+Limit	10.00	root		offset:0, count:10
+└─MergeJoin	10.00	root		inner join, left key:planner__core__casetest__hint__hint.tmj.r, right key:planner__core__casetest__hint__hint.tmj.r, other cond:eq(planner__core__casetest__hint__hint.tmj.s, planner__core__casetest__hint__hint.tmj.s), eq(planner__core__casetest__hint__hint.tmj.t, planner__core__casetest__hint__hint.tmj.t)
+  ├─IndexReader(Build)	6.25	root		index:IndexRangeScan
+  │ └─IndexRangeScan	6.25	cop[tikv]	table:a, index:ist(t, s, st, c, r)	range:[1 2 5 4,1 2 5 4], keep order:true
+  └─IndexReader(Probe)	5.00	root		index:IndexRangeScan
+    └─IndexRangeScan	5.00	cop[tikv]	table:b, index:ist(t, s, st, c, r)	range:[1 2 5 8,1 2 5 8], keep order:true
+explain format = 'brief' select /*+ merge_join(a, b) use_index(a, ist) use_index(b, ist) */ count(*) from tmj a join tmj b on a.t = b.t and a.s = b.s and a.r = b.r where a.t = 1 and a.st = 5 and a.c = 4 and b.st = 5 and b.c = 8;
+id	estRows	task	access object	operator info
+HashAgg	1.00	root		funcs:count(1)->Column#15
+└─MergeJoin	171.50	root		inner join, left key:planner__core__casetest__hint__hint.tmj.s, planner__core__casetest__hint__hint.tmj.r, planner__core__casetest__hint__hint.tmj.t, right key:planner__core__casetest__hint__hint.tmj.s, planner__core__casetest__hint__hint.tmj.r, planner__core__casetest__hint__hint.tmj.t
+  ├─Sort(Build)	85.75	root		planner__core__casetest__hint__hint.tmj.s, planner__core__casetest__hint__hint.tmj.r, planner__core__casetest__hint__hint.tmj.t
+  │ └─IndexReader	85.75	root		index:Selection
+  │   └─Selection	85.75	cop[tikv]		eq(planner__core__casetest__hint__hint.tmj.c, 8), eq(planner__core__casetest__hint__hint.tmj.st, 5)
+  │     └─IndexRangeScan	1000.00	cop[tikv]	table:b, index:ist(t, s, st, c, r)	range:[1,1], keep order:false
+  └─Sort(Probe)	85.75	root		planner__core__casetest__hint__hint.tmj.s, planner__core__casetest__hint__hint.tmj.r, planner__core__casetest__hint__hint.tmj.t
+    └─IndexReader	85.75	root		index:Selection
+      └─Selection	85.75	cop[tikv]		eq(planner__core__casetest__hint__hint.tmj.c, 4), eq(planner__core__casetest__hint__hint.tmj.st, 5)
+        └─IndexRangeScan	1000.00	cop[tikv]	table:a, index:ist(t, s, st, c, r)	range:[1,1], keep order:false
+select /*+ merge_join(a, b) use_index(a, ist) use_index(b, ist) */ count(*), sum(a.r) from tmj a join tmj b on a.t = b.t and a.s = b.s and a.r = b.r where a.t = 1 and a.s = 2 and a.st = 5 and a.c = 4 and b.st = 5 and b.c = 8;
+count(*)	sum(a.r)
+5	2820
+select /*+ hash_join(a, b) */ count(*), sum(a.r) from tmj a join tmj b on a.t = b.t and a.s = b.s and a.r = b.r where a.t = 1 and a.s = 2 and a.st = 5 and a.c = 4 and b.st = 5 and b.c = 8;
+count(*)	sum(a.r)
+5	2820
+select /*+ merge_join(a, b) use_index(a, ist) use_index(b, ist) */ a.r from tmj a join tmj b on a.t = b.t and a.s = b.s and a.r = b.r where a.t = 1 and a.s = 2 and a.st = 5 and a.c = 4 and b.st = 5 and b.c = 8 order by a.r limit 3;
+r
+144
+354
+564
