@@ -105,7 +105,18 @@ type IndexLookUpJoin struct {
 	// fallbackLookupCost, reach HelperInnerRows. See PhysicalIndexJoin.HelperLazy.
 	HelperLazy      bool
 	HelperInnerRows float64
-	lazy            *indexJoinLazyHelper
+	// HelperColMap (PROTOTYPE) is set when the helper rows are not laid out as the inner
+	// rows: for every inner column, its position in a helper row, or -1 for a column the
+	// helper does not return and the join does not read (filled with NULL).
+	HelperColMap []int
+	// HelperEmptyEndsJoin (PROTOTYPE) is set for an inner join: once the helper has read the
+	// whole inner side and found no row, no outer row can match and the join is finished.
+	HelperEmptyEndsJoin bool
+	// eagerHelperPending: the helper of an ordered join has not been started yet, see
+	// maybeStartEagerHelper. workerCtx is the context it will run on.
+	eagerHelperPending bool
+	workerCtx          context.Context
+	lazy               *indexJoinLazyHelper
 	// helper is a pointer because IndexNestedLoopHashJoin copies this struct by value.
 	helper *atomic.Pointer[indexJoinHelperResult]
 
@@ -154,7 +165,11 @@ func (e *IndexLookUpJoin) loadHelper() *indexJoinHelperResult {
 func (e *IndexLookUpJoin) shouldFallback(h *indexJoinHelperResult, returned int) bool {
 	need := e.FallbackExpectedCnt - float64(returned)
 	if need <= 0 {
-		return false
+		// Only a join that is not directly under the limit gets here: its expected count
+		// came from the estimated selectivity of the operators above it, and that estimate
+		// was too low. How many more rows the parent will ask for is unknown; assume as
+		// many again as it has already taken.
+		need = max(float64(returned), 1)
 	}
 	inner := float64(h.rows.Len())
 	consumed := float64(e.consumedOuterRows)
@@ -294,7 +309,7 @@ func (e *IndexLookUpJoin) runHelper(ctx context.Context, wg *sync.WaitGroup) {
 	}
 	defer func() { terror.Log(exec.Close(e.HelperExec)) }()
 	res := &indexJoinHelperResult{
-		rows: chunk.NewList(exec.RetTypes(e.HelperExec), e.InitCap(), e.MaxChunkSize()),
+		rows: chunk.NewList(e.helperRowTypes(), e.InitCap(), e.MaxChunkSize()),
 		m:    make(map[string][]chunk.RowPtr),
 	}
 	tz := e.Ctx().GetSessionVars().StmtCtx.TimeZone()
@@ -303,13 +318,20 @@ func (e *IndexLookUpJoin) runHelper(ctx context.Context, wg *sync.WaitGroup) {
 		if ctx.Err() != nil {
 			return
 		}
-		chk := res.rows.AllocChunk()
+		var chk *chunk.Chunk
+		if e.HelperColMap == nil {
+			chk = res.rows.AllocChunk()
+		} else {
+			// Not reused: its columns are handed over to the remapped chunk.
+			chk = exec.NewFirstChunk(e.HelperExec)
+		}
 		if err := exec.Next(ctx, e.HelperExec, chk); err != nil {
 			return
 		}
 		if chk.NumRows() == 0 {
 			break
 		}
+		chk = e.helperChunkAsInner(chk)
 		chkIdx := uint32(res.rows.NumChunks())
 		res.rows.Add(chk)
 	nextRow:
@@ -334,6 +356,35 @@ func (e *IndexLookUpJoin) runHelper(ctx context.Context, wg *sync.WaitGroup) {
 		atomic.StoreInt64(&e.stats.helperRows, int64(res.rows.Len()))
 	}
 	e.helper.Store(res)
+}
+
+// helperRowTypes returns the types of the rows kept in the helper result, which are laid out
+// as the inner rows.
+func (e *IndexLookUpJoin) helperRowTypes() []*types.FieldType {
+	if e.HelperColMap == nil {
+		return exec.RetTypes(e.HelperExec)
+	}
+	return e.InnerCtx.RowTypes
+}
+
+// helperChunkAsInner lays a chunk read from the helper out as inner rows, see HelperColMap.
+// The columns are shared with src, not copied.
+func (e *IndexLookUpJoin) helperChunkAsInner(src *chunk.Chunk) *chunk.Chunk {
+	if e.HelperColMap == nil {
+		return src
+	}
+	n := src.NumRows()
+	dst := chunk.New(e.InnerCtx.RowTypes, 0, n)
+	for i, from := range e.HelperColMap {
+		if from >= 0 {
+			dst.SetCol(i, src.Column(from))
+			continue
+		}
+		col := chunk.NewColumn(e.InnerCtx.RowTypes[i], n)
+		col.AppendNNulls(n)
+		dst.SetCol(i, col)
+	}
+	return dst
 }
 
 // fillInnerFromHelper answers a task from the helper result: the inner rows of the task are
@@ -499,6 +550,14 @@ func (e *IndexLookUpJoin) startWorkers(ctx context.Context, initBatchSize int) {
 			e.runHelper(workerCtx, e.WorkerWg)
 		}
 	})
+	if e.HelperExec != nil && !helperStarted {
+		if e.HelperLazy {
+			e.lazy = new(indexJoinLazyHelper)
+		} else {
+			// Started by maybeStartEagerHelper once the ordered scan proves slow.
+			e.eagerHelperPending, e.workerCtx = true, workerCtx
+		}
+	}
 	innerCh := make(chan *lookUpJoinTask, concurrency)
 	e.WorkerWg.Add(1)
 	go e.newOuterWorker(resultCh, innerCh, initBatchSize).run(workerCtx, e.WorkerWg)
@@ -507,14 +566,31 @@ func (e *IndexLookUpJoin) startWorkers(ctx context.Context, initBatchSize int) {
 		e.WorkerWg.Add(1)
 		go innerWorker.run(workerCtx, e.WorkerWg)
 	}
-	if e.HelperExec != nil && !helperStarted {
-		if e.HelperLazy {
-			e.lazy = new(indexJoinLazyHelper)
-		} else {
-			e.WorkerWg.Add(1)
-			go e.runHelper(workerCtx, e.WorkerWg)
-		}
+}
+
+// eagerHelperStartRows is how many outer rows an ordered join consumes before its match rate
+// is taken as evidence that the scan is slow. Under adaptive limit scan the outer side is
+// read in windows that start small and double, so a larger number costs a slow scan several
+// more round trips before the helper starts.
+const eagerHelperStartRows = 256
+
+// maybeStartEagerHelper starts the helper of an ordered join once the scan has consumed
+// eagerHelperStartRows outer rows and returns fewer than one row per fallbackLookupCost of
+// them. A scan that finds its rows quickly ends before that, and a helper started with it
+// would only compete with its lookups; reading the first outer rows costs a slow scan
+// little. returned is the number of rows the join has produced. It runs on the goroutine
+// that calls Next and Close, so adding to WorkerWg here cannot race with Close waiting.
+func (e *IndexLookUpJoin) maybeStartEagerHelper(returned int) {
+	if !e.eagerHelperPending || e.consumedOuterRows < eagerHelperStartRows ||
+		float64(returned)*fallbackLookupCost >= float64(e.consumedOuterRows) {
+		return
 	}
+	e.eagerHelperPending = false
+	if e.stats != nil {
+		atomic.StoreInt64(&e.stats.helperStartRows, int64(e.consumedOuterRows))
+	}
+	e.WorkerWg.Add(1)
+	go e.runHelper(e.workerCtx, e.WorkerWg)
 }
 
 func (e *IndexLookUpJoin) newOuterWorker(resultCh, innerCh chan *lookUpJoinTask, initBatchSize int) *outerWorker {
@@ -617,6 +693,12 @@ func (e *IndexLookUpJoin) Next(ctx context.Context, req *chunk.Chunk) error {
 	for {
 		if adaptiveController != nil && e.task != nil && int(e.task.cursor.ChkIdx) >= e.task.outerResult.NumChunks() {
 			flushAdaptiveProgress()
+		}
+		e.maybeStartEagerHelper(e.returnedRows + req.NumRows())
+		if e.HelperEmptyEndsJoin {
+			if h := e.loadHelper(); h != nil && h.rows.Len() == 0 {
+				return nil
+			}
 		}
 		if e.FallbackExec != nil {
 			if h := e.loadHelper(); h != nil {
