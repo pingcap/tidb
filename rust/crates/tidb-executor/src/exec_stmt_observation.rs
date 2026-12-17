@@ -1070,6 +1070,11 @@ pub trait PlanReplayerCapture: crate::sessionctx::SessionContext + crate::plan_r
         let Some(tasks) = self.plan_replayer_capture_tasks() else {
             return;
         };
+        // Go `checkPlanReplayerCaptureTask` returns on no tasks before it
+        // reads the digests.
+        if !continues && tasks.is_empty() {
+            return;
+        }
         let key = tidb_replayer::PlanReplayerTaskKey {
             sql_digest: observation.digest.as_str().to_owned(),
             plan_digest: plan.plan_digest.clone(),
