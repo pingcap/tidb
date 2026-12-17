@@ -5181,6 +5181,7 @@ func buildNoRangeIndexLookUpReader(b *executorBuilder, v *physicalop.PhysicalInd
 			sortDesc:    h.SortDesc,
 			expectedCnt: h.ExpectedCnt,
 			indexRows:   h.IndexRows,
+			startAfter:  h.StartAfter,
 		}
 	}
 	return e, nil

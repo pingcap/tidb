@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/stretchr/testify/require"
 )
 
@@ -60,4 +61,30 @@ func TestIndexLookUpHelperShouldFallback(t *testing.T) {
 		h.filterFound.Store(c.filterFound)
 		require.Equal(t, c.fallback, h.shouldFallback(c.helperHandles), c.name)
 	}
+}
+
+func TestIndexLookUpHelperDeferredStart(t *testing.T) {
+	launched := 0
+	h := &indexLookUpHelper{startAfter: 100, progress: make(chan struct{}, 1)}
+	h.launch = func() {
+		h.launch = nil
+		launched++
+	}
+	consume := func(entries, rows, cursor int) {
+		task := &lookupTableTask{scannedEntries: entries, rows: make([]chunk.Row, rows), cursor: cursor}
+		h.taskConsumed(task)
+		// A task is counted once.
+		h.taskConsumed(task)
+	}
+	// A task with rows still to return is not consumed yet.
+	consume(500, 10, 3)
+	require.Zero(t, launched)
+	consume(60, 10, 10)
+	require.Zero(t, launched)
+	// The walk has now consumed more entries than the plan expected: the helper starts.
+	consume(60, 0, 0)
+	require.Equal(t, 1, launched)
+	consume(1000, 0, 0)
+	require.Equal(t, 1, launched)
+	require.EqualValues(t, 1120, h.consumedEntries)
 }

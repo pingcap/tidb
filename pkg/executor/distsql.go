@@ -817,6 +817,9 @@ func (e *IndexLookUpExecutor) startWorkers(ctx context.Context, initBatchSize in
 		failpoint.Inject("indexLookUpHelperFirst", func() {
 			// Finish the helper before the walk starts, so that tests can rely on the
 			// walk seeing its result from the first entry.
+			if e.helper.launch != nil {
+				e.helper.launch()
+			}
 			select {
 			case <-e.helper.ready:
 			case <-e.workerCtx.Done():

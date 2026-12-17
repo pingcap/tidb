@@ -95,6 +95,10 @@ type IndexLookUpHelper struct {
 	// entries in the ordered index range.
 	ExpectedCnt float64
 	IndexRows   float64
+	// StartAfter is the number of ordered index entries the walk consumes before the helper
+	// scan is started; 0 starts it with the walk. A walk that ends as estimated never
+	// starts one, so it adds no load to a plan whose estimates hold.
+	StartAfter float64
 }
 
 // Clone implements op.PhysicalPlan interface.
@@ -226,6 +230,11 @@ func (p *PhysicalIndexLookUpReader) ExplainInfo() string {
 	if p.Helper != nil {
 		str.WriteString("helper:")
 		str.WriteString(p.Helper.IndexName)
+		if p.Helper.StartAfter > 0 {
+			// The helper scan is deferred until the walk has consumed this many entries.
+			str.WriteString(", helper start after:")
+			str.WriteString(strconv.FormatFloat(p.Helper.StartAfter, 'f', 2, 64))
+		}
 	}
 	return str.String()
 }

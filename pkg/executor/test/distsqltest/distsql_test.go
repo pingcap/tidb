@@ -293,6 +293,12 @@ func TestIndexLookUpHelperScan(t *testing.T) {
 		require.NotContains(t, plan, "helper:", plan)
 	}
 	tk.MustExec("set tidb_opt_topn_cost_factor = 1000000")
+	// The helper starts with the walk when it is estimated to read no more entries than the
+	// walk. When the walk is estimated to end first, the helper is deferred until the walk has
+	// consumed twice its estimate (or as much as the helper would read, if that is less).
+	require.NotContains(t, planText("explain "+query("t", 10, "created, id", "100")), "helper start after:")
+	require.Regexp(t, `helper:idx_v, helper start after:\d+`, planText("explain "+query("t", 500, "created, id", "10")))
+	require.Regexp(t, `helper:idx_v, helper start after:\d+`, planText("explain "+query("t", 1000, "created, id", "10")))
 	// idx_v can only apply grp = 1 here, which the ordered scan applies too, so it is no helper.
 	plan := planText("explain select id, created, v from t where grp = 1 and v % 2 = 0 order by created, id limit 100")
 	require.Contains(t, plan, "idx_created", plan)
