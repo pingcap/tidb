@@ -932,7 +932,7 @@ mod tiflash_cluster_http_tests {
             )
             .unwrap();
         // Go `initTiFlashReplicaManager` over the store's PD HTTP client.
-        tidb_domain_infosync::tiflash_manager::init_tiflash_replica_manager(Some(Arc::new(
+        tidb_domain_infosync::info_syncer::init_tiflash_replica_manager(Some(Arc::new(
             tidb_domain_infosync::tiflash_manager::TiFlashReplicaManagerCtx::new(&pd_http_client, &security),
         )));
         let manager = TiFlashReplicaManager::new(catalog, Arc::new(Owner));
@@ -958,11 +958,17 @@ mod tiflash_cluster_http_tests {
 
     #[test]
     fn tiflash_batch_cluster_http_uses_configured_ca_and_https() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         exercise_tls_discovery(true);
     }
 
     #[test]
     fn tiflash_batch_cluster_http_rejects_an_untrusted_peer() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         exercise_tls_discovery(false);
     }
 }

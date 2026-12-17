@@ -52,10 +52,29 @@ pub fn set_blocking_bridge(bridge: BlockingBridge) {
     let _ = BLOCKING_BRIDGE.set(bridge);
 }
 
+/// Drives `future` through the installed [`BlockingBridge`] where it applies
+/// to the calling context; gives the future back where it does not.
+pub(crate) fn block_on_bridge<F: std::future::Future>(
+    handle: &tokio::runtime::Handle,
+    future: F,
+) -> std::result::Result<F::Output, F> {
+    let Some(bridge) = BLOCKING_BRIDGE.get().filter(|bridge| (bridge.applies)()) else {
+        return Err(future);
+    };
+    let output = std::cell::Cell::new(None);
+    {
+        let mut future = std::pin::pin!(async { output.set(Some(future.await)) });
+        (bridge.run)(handle, future.as_mut());
+    }
+    Ok(output.into_inner().expect("blocking bridge completed the future"))
+}
+
 /// Run a `Result`-returning future on the given Tokio runtime with nested-runtime detection.
 ///
-/// This is a thin wrapper around [`tokio::runtime::Runtime::block_on`] that first checks
-/// whether a Tokio runtime is already active in the current context. If a nested runtime
+/// This is a thin wrapper around [`crate::io_runtime::wait`] (the caller polls the future
+/// with the runtime's handle current and parks between polls, without entering the
+/// runtime per call) that first checks whether a Tokio runtime is already active in the
+/// current context. If a nested runtime
 /// is detected, it returns [`Error::NestedRuntimeError`] instead of attempting to block,
 /// which helps prevent potential deadlocks and provides clearer error messages when
 /// `block_on` is misused from within an existing async runtime.
@@ -66,26 +85,25 @@ pub fn set_blocking_bridge(bridge: BlockingBridge) {
 ///   runtime is detected and the future completes successfully.
 /// - `Err(Error::NestedRuntimeError)` if a Tokio runtime is already active on the current
 ///   thread when this function is called.
-/// - `Err(e)` for any other [`Error`] produced either by the future itself or by
-///   `runtime.block_on`.
+/// - `Err(e)` for any other [`Error`] produced by the future itself.
 #[inline(always)]
 pub(crate) fn safe_block_on<F, T>(runtime: &tokio::runtime::Runtime, future: F) -> Result<T>
 where
     F: std::future::Future<Output = Result<T>>,
 {
-    if let Some(bridge) = BLOCKING_BRIDGE.get().filter(|bridge| (bridge.applies)()) {
-        let output = std::cell::Cell::new(None);
-        {
-            let mut future = std::pin::pin!(async { output.set(Some(future.await)) });
-            (bridge.run)(runtime.handle(), future.as_mut());
-        }
-        return output.into_inner().expect("blocking bridge completed the future");
-    }
+    let future = match block_on_bridge(runtime.handle(), future) {
+        Ok(output) => return output,
+        Err(future) => future,
+    };
     check_nested_runtime()?;
+    if runtime.handle().runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread {
+        // Only the owner's `block_on` drives a current-thread runtime.
+        return runtime.block_on(future);
+    }
     if std::mem::size_of::<F>() > 256 {
-        runtime.block_on(Box::pin(future))
+        crate::io_runtime::wait(runtime.handle(), Box::pin(future))
     } else {
-        runtime.block_on(future)
+        crate::io_runtime::wait(runtime.handle(), future)
     }
 }
 

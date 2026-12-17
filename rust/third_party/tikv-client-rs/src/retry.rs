@@ -638,8 +638,19 @@ impl RetryBackoffer {
         let completed = if fail::eval("fastBackoffBySkipSleep", |_| ()).is_some() {
             true
         } else {
+            // A batch stream's supervisor runs on the embedder's shared
+            // transport (`go::go_transport`), outside any Tokio runtime:
+            // its reconnect backoff sleeps on the transport's clock, where a
+            // Tokio timer would panic ("no reactor running"). A caller with
+            // a Tokio context keeps Tokio's clock.
+            let sleep: crate::go::Job = match crate::go::transport::shared() {
+                Some(transport) if tokio::runtime::Handle::try_current().is_err() => {
+                    (transport.sleep)(wait.duration())
+                }
+                _ => Box::pin(tokio::time::sleep(wait.duration())),
+            };
             tokio::select! {
-                _ = tokio::time::sleep(wait.duration()) => true,
+                _ = sleep => true,
                 _ = self.cancellation.cancelled() => false,
             }
         };

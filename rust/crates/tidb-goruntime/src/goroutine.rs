@@ -28,7 +28,7 @@
 
 use std::any::Any;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::mpsc::{channel, sync_channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Sender};
 use std::sync::PoisonError;
 use crate::sync::Mutex;
 
@@ -44,7 +44,7 @@ static IDLE: Mutex<Vec<Sender<Job>>> = Mutex::new(Vec::new());
 /// a `sync.WaitGroup` or a done channel.
 /// Dropping the handle detaches the goroutine, as a Go `go` statement does.
 pub struct GoHandle<T> {
-    result: Receiver<std::thread::Result<T>>,
+    result: tokio::sync::oneshot::Receiver<std::thread::Result<T>>,
 }
 
 impl<T> GoHandle<T> {
@@ -55,8 +55,10 @@ impl<T> GoHandle<T> {
     ///
     /// The goroutine panicked.
     pub fn join(self) -> std::thread::Result<T> {
-        self.result
-            .recv()
+        // A session on this worker may need to commit before the job can finish.
+        // Poll just this one completion without charging an enclosing Tokio
+        // task's budget: a plain thread cannot yield back to it inside join.
+        crate::proc::block_on(tokio::task::unconstrained(self.result))
             .unwrap_or_else(|_| Err(Box::new("goroutine ended without a result") as Box<dyn Any + Send>))
     }
 }
@@ -73,7 +75,7 @@ where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    let (result_tx, result) = sync_channel(1);
+    let (result_tx, result) = tokio::sync::oneshot::channel();
     run(Box::new(move || {
         // A panic ends the goroutine, not its thread: the payload goes to
         // whoever joins it, and the panic hook has already reported it.
@@ -170,6 +172,9 @@ impl<T> Drop for GiveBack<T> {
         }
     }
 }
+
+#[cfg(test)]
+mod join_progress;
 
 #[cfg(test)]
 mod tests {

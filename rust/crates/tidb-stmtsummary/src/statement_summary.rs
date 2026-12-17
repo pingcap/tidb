@@ -106,6 +106,21 @@ impl StmtDigestKey {
         }
     }
 
+    /// Separates the statement's keyspace into the key: on a node serving
+    /// several keyspaces, two tenants running the same statement get two
+    /// summaries (design §6.8). An empty keyspace (a classic node) leaves
+    /// the key as Go's; a `0xFF` byte, which no UTF-8 name holds, starts
+    /// the segment.
+    pub fn append_keyspace(&mut self, keyspace: &str) {
+        if keyspace.is_empty() {
+            return;
+        }
+        let keyspace_len = u32::try_from(keyspace.len()).unwrap_or(u32::MAX);
+        self.hash.push(0xFF);
+        self.hash.extend_from_slice(&keyspace_len.to_be_bytes());
+        self.hash.extend_from_slice(keyspace.as_bytes());
+    }
+
     /// Go `(*StmtDigestKey).Hash`: implements `SimpleLRUCache.Key`.
     ///
     /// Only when the current SQL is `commit` is `prevSQL` recorded; otherwise
@@ -1256,6 +1271,9 @@ pub struct StmtSummaryByDigest {
     pub binding_sql: String,
     /// Go `bindingDigest`.
     pub binding_digest: String,
+    /// The keyspace of the statements (Go `StmtExecInfo.KeyspaceName`),
+    /// which is part of the key ([`StmtDigestKey::append_keyspace`]).
+    pub keyspace_name: String,
 }
 
 impl StmtSummaryByDigest {
@@ -1296,6 +1314,8 @@ impl StmtSummaryByDigest {
         self.schema_name.push_str(&sei.schema_name);
         self.digest.clear();
         self.digest.push_str(&sei.digest);
+        self.keyspace_name.clear();
+        self.keyspace_name.push_str(&sei.keyspace_name);
         self.plan_digest = plan_digest;
         sei.stmt_ctx.stmt_type.as_ref().clone_into(&mut self.stmt_type);
         self.normalized_sql = format_sql(&sei.normalized_sql);
@@ -1633,6 +1653,7 @@ impl StmtSummaryByDigestMap {
             &sei.resource_group_name,
             user_for_key,
         );
+        key.append_keyspace(&sei.keyspace_name);
 
         // Check again. Statements could be added before disabling the flag and
         // after Clear().
@@ -1703,7 +1724,9 @@ impl StmtSummaryByDigestMap {
         } else {
             0
         };
-        thread_local! {
+        // Goroutine-local: the borrow below spans the map's lock, whose wait
+        // runs another goroutine of this worker.
+        tidb_goruntime::goroutine_local! {
             static REUSABLE_DIGEST_KEY: std::cell::RefCell<StmtDigestKey> =
                 std::cell::RefCell::new(StmtDigestKey::new());
         }
@@ -2154,6 +2177,37 @@ mod fast_update_tests {
         assert_eq!(guard.cumulative.sum_result_rows, 3);
         assert_eq!(guard.cumulative.plan_cache_hits, 2);
         assert!(guard.cumulative.auth_users.contains("root"));
+    }
+
+    /// Two connections of one worker record a statement while another
+    /// thread holds the map: each waits as a goroutine, so both are inside
+    /// the fast path on one thread at once.
+    #[test]
+    fn connections_on_one_worker_wait_for_the_map_together() {
+        let map = std::sync::Arc::new(StmtSummaryByDigestMap::new());
+        map.clear();
+        map.set_enabled(true);
+        map.set_refresh_interval(1800);
+        map.set_history_size(24);
+        let held = map.inner.write().unwrap();
+        let recording = std::sync::Arc::clone(&map);
+        let worker = tidb_goruntime::proc::spawn(1 << 20, move || {
+            let connections: Vec<_> = (0..2)
+                .map(|_| {
+                    let map = std::sync::Arc::clone(&recording);
+                    tidb_goruntime::proc::spawn_local(4 << 20, move || {
+                        let info = crate::statement_summary::tests::generate_any_exec_info();
+                        map.add_statement_lazy(&fast_of(&info), crate::statement_summary::tests::generate_any_exec_info);
+                    })
+                    .unwrap()
+                })
+                .collect();
+            connections.into_iter().map(|connection| connection.join().is_ok()).collect::<Vec<_>>()
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        drop(held);
+        assert_eq!(worker.join().unwrap(), [true, true]);
     }
 
     fn fast_of<'a>(info: &'a StmtExecInfo<'_>) -> StmtExecFastUpdate<'a> {

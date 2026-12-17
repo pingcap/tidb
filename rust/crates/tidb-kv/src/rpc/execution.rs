@@ -22,6 +22,8 @@ use tokio::runtime::{Handle, Runtime};
 
 /// Tokio context for APIs that start background clients. The caller
 /// polls RPCs in place and the shared netpoller drives TiKV connections.
+/// It is the goroutine runtime's one background runtime, the same one
+/// [`crate::driver::tikv_store::store_runtime`] returns: no second pool.
 pub fn execution_runtime() -> Result<&'static Runtime, String> {
     static RUNTIME: OnceLock<Result<Arc<Runtime>, String>> = OnceLock::new();
     RUNTIME.get_or_init(|| tidb_goruntime::proc::background_runtime().map_err(|err| err.to_string()))
@@ -77,8 +79,8 @@ pub fn wait_with_call<F: Future>(
                 None => Ok(result),
             })
         });
-        return match execution_runtime() {
-            Ok(runtime) => tidb_goruntime::proc::block_on_in(runtime.handle(), wait),
+        return match crate::driver::tikv_store::process_io_runtime() {
+            Ok(io) => tidb_goruntime::proc::block_on_in(io.handle(), wait),
             Err(_) => tidb_goruntime::proc::block_on(wait),
         };
     }

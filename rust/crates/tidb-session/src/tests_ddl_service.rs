@@ -93,3 +93,44 @@ fn a_failed_job_leaves_the_session_untouched_and_surfaces_the_service_error() {
     assert_eq!((mysql.code, mysql.message.as_str()), (1105, "the owner is gone"));
     assert_eq!(session.current_database(), "d_svc2");
 }
+
+/// Go `recordLastDDLInfo`: `@@tidb_last_ddl_info.seq_num` is the finished
+/// job's `job.SeqNum`, which the owner's job scheduler of the session's
+/// keyspace assigned -- on this node or another. The session keeps no count
+/// of its own: it reports each number the finished job carries, in whatever
+/// order they come.
+#[test]
+fn the_last_ddl_info_reports_the_finished_jobs_sequence_number() {
+    let mut session = Session::new();
+    session.run("CREATE DATABASE d_seq").unwrap();
+    for seq_num in [41, 7, 7] {
+        let parsed = drop_database(&mut session, "d_seq");
+        let service = Fake(Ok(ClusterDdlReport::Applied {
+            schema_version: 9,
+            created_id: None,
+            warnings: Vec::new(),
+            seq_num,
+        }));
+        session.begin_ddl_statement(&parsed).unwrap();
+        session
+            .run_executor_statement("DROP DATABASE d_seq", &parsed, &service)
+            .unwrap();
+        assert_eq!(
+            row_text(session.run("SELECT @@tidb_last_ddl_info")),
+            [[format!(
+                r#"{{"query":"DROP DATABASE d_seq","seq_num":{seq_num}}}"#
+            )]]
+        );
+    }
+    // An error before the job reached history leaves the last info, as Go's
+    // nil `historyJob` does.
+    let parsed = drop_database(&mut session, "d_seq");
+    let service = Fake(Err((1105, "the owner is gone")));
+    session
+        .run_executor_statement("DROP DATABASE d_seq", &parsed, &service)
+        .unwrap_err();
+    assert_eq!(
+        row_text(session.run("SELECT @@tidb_last_ddl_info")),
+        [[r#"{"query":"DROP DATABASE d_seq","seq_num":7}"#]]
+    );
+}

@@ -773,3 +773,6 @@ fn field_categories(fields: &[FieldType]) -> Result<Vec<ColumnType>, ExecError> 
         })
         .collect()
 }
+
+#[cfg(test)]
+mod build_progress;

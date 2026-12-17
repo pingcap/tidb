@@ -382,6 +382,13 @@ impl InfoCache {
         self.published.load().schema_meta_version()
     }
 
+    /// Go `InfoCache.GetLatest()`'s `ts`, read without taking a copy of a v2
+    /// schema (multi-keyspace: a session follows it, see `CatalogFollower`).
+    #[must_use]
+    pub fn latest_schema_ts(&self) -> u64 {
+        self.published.load().schema_ts()
+    }
+
     /// Go `InfoCache.GetLatest`: the `InfoSchema` in force now.
     #[must_use]
     pub fn get_latest(&self) -> Arc<SessionExtendedInfoSchema> {

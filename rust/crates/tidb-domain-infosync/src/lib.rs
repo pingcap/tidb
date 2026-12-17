@@ -19,6 +19,7 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 pub mod infosync_errors;
+pub mod info_syncer;
 pub mod pd_http;
 pub mod prometheus_addr;
 pub mod schedule_manager;

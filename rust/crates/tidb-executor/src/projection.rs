@@ -721,6 +721,7 @@ impl<C: ProjectionContext> Executor for ProjectionExec<C> {
 
 #[cfg(test)]
 mod tests {
+    mod session_wait;
     use super::*;
     use crate::table_dual::TableDualExec;
     use std::sync::Arc;

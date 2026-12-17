@@ -287,10 +287,10 @@ impl WireFraming {
     }
 }
 
-thread_local! {
+tidb_goruntime::goroutine_local! {
     /// The query failure the running command wrote to its client. A
-    /// connection's commands run on one thread, so the slot is the
-    /// connection's; the command loop takes it for Go's `command dispatched
+    /// connection's commands run on one goroutine, so the slot is the
+    /// connection's (writing the failure may suspend it); the command loop takes it for Go's `command dispatched
     /// failed` log once the command ends.
     static QUERY_FAILURE: std::cell::RefCell<Option<SqlQueryError>> =
         const { std::cell::RefCell::new(None) };
@@ -676,6 +676,9 @@ mod tests {
 
     #[test]
     fn error_packets_apply_configured_suffixes_and_preserve_raw_bytes() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         let _restore = ConfigRestore(Some(get_global_config()));
         let mut config = (*get_global_config()).clone();
         config.error_message_extensions = vec![ErrorMessageExtension {

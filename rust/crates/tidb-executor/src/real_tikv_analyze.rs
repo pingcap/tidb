@@ -192,6 +192,7 @@ fn analyze_options_of(opts: &AnalyzeOpts) -> crate::analyze::AnalyzeOptions {
         num_topn: get(AnalyzeOptionType::NumTopN) as isize,
         num_samples: num_samples as usize,
         sample_rate: (num_samples == 0 && sample_rate >= 0.0).then_some(sample_rate),
+        defaults: tidb_stats::builder::AnalyzeDefaults::current(),
         requested_ndv_rate: f64::from_bits(get(AnalyzeOptionType::NdvRate)),
         ndv_rate: None,
     }
@@ -325,7 +326,8 @@ fn choose_ndv_rate(
     approximate_count: impl FnOnce() -> f64,
     notes: &mut Vec<(bool, u16, String)>,
 ) -> (f64, bool) {
-    let threshold = tidb_vardef::ANALYZE_SAMPLED_NDV_THRESHOLD.load(std::sync::atomic::Ordering::SeqCst);
+    // The statement's keyspace's threshold, as `AnalyzeDefaults::current` reads.
+    let threshold = tidb_vardef::snapshot::current().analyze_sampled_ndv_threshold().load(std::sync::atomic::Ordering::SeqCst);
     let mut rate = f64::from_bits(opts.get(&AnalyzeOptionType::NdvRate).copied().unwrap_or_default());
     // 1 NDVRATE reads every row whatever the row count, so skip the PD lookup.
     if threshold == 0 || rate >= 1.0 {
@@ -376,7 +378,8 @@ fn choose_ndv_rate(
 /// than `tidb_analyze_sampled_ndv_threshold` rows.
 fn warn_unused_ndv_rate(warnings: &mut Vec<(u16, String)>, tasks: &[AnalyzeTask<'_>]) {
     // Zero turns sampled NDV off, so skip the warning.
-    let threshold = tidb_vardef::ANALYZE_SAMPLED_NDV_THRESHOLD.load(std::sync::atomic::Ordering::SeqCst);
+    // The statement's keyspace's threshold, as `AnalyzeDefaults::current` reads.
+    let threshold = tidb_vardef::snapshot::current().analyze_sampled_ndv_threshold().load(std::sync::atomic::Ordering::SeqCst);
     if threshold == 0 {
         return;
     }

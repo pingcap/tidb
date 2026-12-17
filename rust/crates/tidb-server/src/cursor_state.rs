@@ -34,6 +34,7 @@ use tidb_store_driver_error::sql_query_error::SqlQueryError;
 pub(crate) struct CursorState {
     current_tso: Option<tidb_exprctx::CurrentTso>,
     _start_ts_guard: Option<Arc<tidb_kv::StartTsGuard>>,
+    keyspace_id: Option<u32>,
     columns: Vec<tidb_server_internal_column::ColumnInfo>,
     field_types: Vec<tidb_datatype::FieldType>,
     init_chunk_size: usize,
@@ -245,6 +246,7 @@ impl CursorState {
         let CursorMaterializationAuthority {
             current_tso,
             start_ts_guard,
+            keyspace_id,
             field_types,
             init_chunk_size,
             max_chunk_size,
@@ -274,6 +276,7 @@ impl CursorState {
         let mut cursor = Self {
             current_tso,
             _start_ts_guard: start_ts_guard,
+            keyspace_id,
             columns: Vec::new(),
             field_types,
             init_chunk_size: init_chunk_size.max(1).min(max_chunk_size.max(1)),
@@ -311,7 +314,8 @@ impl CursorState {
                 .map(|current| current.value() as u64)
                 .filter(|ts| *ts != 0 && *ts != u64::MAX)
             {
-                self._start_ts_guard = Some(Arc::new(tidb_kv::ACTIVE_START_TS.hold(ts)));
+                self._start_ts_guard =
+                    Some(Arc::new(tidb_kv::ACTIVE_START_TS.of_or_shared(self.keyspace_id).hold(ts)));
             }
         }
     }
@@ -508,6 +512,8 @@ mod tests {
 
     struct CountingRows {
         current_tso: tidb_exprctx::CurrentTso,
+        /// The timestamp the first read activates.
+        start_ts: u64,
         fields: Vec<tidb_executor::adapter::ResultFieldMetadata>,
         rows: VecDeque<Vec<Datum>>,
         lifecycle: Arc<Mutex<SourceLifecycle>>,
@@ -518,7 +524,7 @@ mod tests {
             &mut self,
             max_rows: usize,
         ) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
-            self.current_tso.publish(765432109);
+            self.current_tso.publish(self.start_ts);
             Ok((0..max_rows.max(1))
                 .map_while(|_| self.rows.pop_front())
                 .collect())
@@ -575,6 +581,7 @@ mod tests {
         let current_tso = tidb_exprctx::CurrentTso::default();
         let source = CountingRows {
             current_tso: current_tso.clone(),
+            start_ts: 765432109,
             fields: select_fields(&[("v".to_owned(), fields[0].clone())]),
             rows: (0..64).map(|value| vec![Datum::Int(value)]).collect(),
             lifecycle: Arc::clone(&lifecycle),
@@ -586,6 +593,7 @@ mod tests {
             CursorMaterializationAuthority {
                 current_tso: Some(current_tso),
                 start_ts_guard: None,
+                keyspace_id: None,
                 field_types: fields,
                 init_chunk_size: 2,
                 max_chunk_size: 8,
@@ -593,7 +601,11 @@ mod tests {
             },
         )
         .expect("cursor spill releases memory before CANCEL");
-        assert!(tidb_kv::ACTIVE_START_TS.snapshot().contains(&765432109));
+        // An authority that names no keyspace holds back every keyspace's
+        // GC (design §6.5).
+        for keyspace_id in [1, 2] {
+            assert!(tidb_kv::ACTIVE_START_TS.snapshot_for(keyspace_id).contains(&765432109));
+        }
         assert!(cursor.rows.already_spilled());
         assert_eq!(cursor.fetch_plan(u32::MAX), (64, true));
         assert_eq!(session_tracker.bytes_consumed(), 0);
@@ -604,7 +616,7 @@ mod tests {
         assert_eq!(lifecycle.lock().unwrap().close, 1);
 
         drop(cursor);
-        assert!(!tidb_kv::ACTIVE_START_TS.snapshot().contains(&765432109));
+        assert!(!tidb_kv::ACTIVE_START_TS.snapshot_all().contains(&765432109));
         assert_eq!(session_tracker.bytes_consumed(), 0);
         assert_eq!(disk_tracker.bytes_consumed(), 0);
         assert_eq!(storage.global_tracker().bytes_consumed(), 0);
@@ -612,5 +624,81 @@ mod tests {
         drop(result);
         drop(storage);
         fs::remove_dir_all(path).expect("remove isolated cursor spill directory");
+    }
+
+    /// Design §6.5: a cursor kept past its statement holds its snapshot in
+    /// the set of the producing session's keyspace, as the session's
+    /// authority hands it over (`QueryResult::with_cursor_materialization`):
+    /// that keyspace's min-start-ts report still reads it once the
+    /// statement is done, another keyspace's does not, and the cursor's
+    /// close releases it. Both holders: the statement result's, whose read
+    /// timestamp is active when the session opens it, and the cursor's
+    /// own, whose source activates it on the first read.
+    #[test]
+    fn a_retained_cursor_holds_back_only_its_own_keyspace() {
+        use crate::driver::QuerySession;
+        use tidb_executor::stmt_ctx_build::{ResetContextOfStmt as _, StmtCtxSession as _};
+        use tidb_session::domain::cluster_session_node::DomainSessions as _;
+
+        let status_port = crate::node_status::free_status_port().to_string();
+        let config = crate::parse_node_config([
+            "tidb-server", "--store", "unistore", "-P", "0", "--status", status_port.as_str(),
+        ])
+        .unwrap();
+        let users = Arc::new(
+            tidb_session::domain::configured_user_store::ConfiguredUserStore::parse(&format!(
+                "root\t%\tmysql_native_password\t{}\n",
+                crate::domain_test_support::ABC_HASH
+            ))
+            .unwrap(),
+        );
+        let stack =
+            tidb_session::domain::unistore_node::unistore_cluster_session_stack(&config, &users, None, None).unwrap();
+        let mut session = stack.factory.open_session(crate::domain_test_support::session_context(1201)).unwrap();
+        for sql in ["create database cursor_gc", "use cursor_gc", "create table t (a int)", "insert into t values (1), (2)"] {
+            session.run(sql).unwrap();
+        }
+        let own = session.store_keyspace_id();
+        let other = own.wrapping_add(1);
+        let held = |ts: u64| {
+            (
+                tidb_kv::ACTIVE_START_TS.snapshot_for(own).contains(&ts),
+                tidb_kv::ACTIVE_START_TS.snapshot_for(other).contains(&ts),
+            )
+        };
+
+        // The statement result's hold, past its transaction's COMMIT.
+        session.run("begin").unwrap();
+        let ts = session.current_tso().value() as u64;
+        let sql = "select * from t";
+        let stmt = QuerySession::parse_statement(&mut session, sql).unwrap();
+        let mut result = QuerySession::execute_stmt(&mut session, sql, &stmt).unwrap().expect("a row result");
+        let cursor = CursorState::materialize_result(&mut result).unwrap();
+        drop(result);
+        session.run("commit").unwrap();
+        assert_ne!(ts, 0);
+        assert_eq!(held(ts), (true, false), "the result's hold");
+        drop(cursor);
+        assert_eq!(held(ts), (false, false), "the result's hold");
+
+        // The cursor's own hold: no timestamp is active when the session
+        // hands over its authority; the source's first read activates one.
+        let current = session.current_tso();
+        assert_eq!(current.value(), 0);
+        let fields = vec![FieldType::new(FieldTypeCode::LongLong)];
+        let source = CountingRows {
+            current_tso: current,
+            start_ts: 876543210,
+            fields: select_fields(&[("v".to_owned(), fields[0].clone())]),
+            rows: (0..4).map(|value| vec![Datum::Int(value)]).collect(),
+            lifecycle: Arc::default(),
+        };
+        let mut result = QueryResult::new(Box::new(source))
+            .with_cursor_materialization(fields, session.result_materialization_authority());
+        let cursor = CursorState::materialize_result(&mut result).unwrap();
+        drop(result);
+        assert_eq!(held(876543210), (true, false), "the cursor's hold");
+        drop(cursor);
+        assert_eq!(held(876543210), (false, false), "the cursor's hold");
     }
 }

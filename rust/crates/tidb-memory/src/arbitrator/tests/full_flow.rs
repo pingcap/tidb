@@ -366,7 +366,7 @@ fn mem_arbitrator() {
         set_limit_for_test(&m, new_limit);
         let (e1, _h1) =
             new_pool_with_helper(&m, "e1", ArbitrationPriority::Low, NO_WAIT_AVERSE, true);
-        e1.load_ctx().unwrap().set_helper(None);
+        e1.load_ctx().unwrap().clear_helper();
         assert!(m.exec_mu.lock().unwrap().privileged_entry.is_none());
         assert!(e1.ctx.prefer_privilege.load(SeqCst));
 
@@ -389,7 +389,7 @@ fn mem_arbitrator() {
         ));
 
         let (e2, _h2) = new_pool_with_helper(&m, "e2", ArbitrationPriority::High, true, true);
-        e2.load_ctx().unwrap().set_helper(None);
+        e2.load_ctx().unwrap().clear_helper();
         assert!(e2.load_ctx().unwrap().prefer_privilege);
         assert!(!e2.ctx.prefer_privilege.load(SeqCst));
         m.prepare_alloc(&e2, req_quota);
@@ -405,7 +405,7 @@ fn mem_arbitrator() {
 
         let (e3, _h3) =
             new_pool_with_helper(&m, "e3", ArbitrationPriority::Low, NO_WAIT_AVERSE, true);
-        e3.load_ctx().unwrap().set_helper(None);
+        e3.load_ctx().unwrap().clear_helper();
         assert!(e3.ctx.prefer_privilege.load(SeqCst));
         m.prepare_alloc(&e3, req_quota);
         assert_eq!(m.tick(), 0);

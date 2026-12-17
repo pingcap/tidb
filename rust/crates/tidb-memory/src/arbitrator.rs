@@ -292,9 +292,15 @@ impl CancelChannel {
 /// Context & properties of a root pool that the arbitrator can access (Go
 /// `ArbitrationContext`).
 pub struct ArbitrationContext {
-    /// Go `arbitrateHelper`: set at construction; Go's tests overwrite it
-    /// in place, which an atomic pointer serves without a lock.
-    pub(crate) arbitrate_helper: arc_swap::ArcSwapOption<Arc<dyn ArbitrateHelper>>,
+    /// Go `arbitrateHelper`: set at construction and never replaced. A plain
+    /// field: one context is built and dropped per statement, and dropping an
+    /// `ArcSwapOption` walks arc-swap's debt list of every thread in the
+    /// process.
+    pub(crate) arbitrate_helper: Option<Arc<dyn ArbitrateHelper>>,
+    /// Go's tests writing `arbitrateHelper = nil` in place: the helper reads
+    /// as absent from then on.
+    #[cfg(test)]
+    helper_cleared: AtomicBool,
     pub(crate) cancel_ch: Option<CancelChannel>,
     pub(crate) mem_priority: ArbitrationPriority,
     pub(crate) stopped: AtomicBool,
@@ -312,7 +318,9 @@ impl ArbitrationContext {
         prefer_privilege: bool,
     ) -> Arc<ArbitrationContext> {
         Arc::new(ArbitrationContext {
-            arbitrate_helper: arc_swap::ArcSwapOption::new(arbitrate_helper.map(Arc::new)),
+            arbitrate_helper,
+            #[cfg(test)]
+            helper_cleared: AtomicBool::new(false),
             cancel_ch,
             mem_priority,
             stopped: AtomicBool::new(false),
@@ -322,13 +330,17 @@ impl ArbitrationContext {
     }
 
     pub(crate) fn helper(&self) -> Option<Arc<dyn ArbitrateHelper>> {
-        self.arbitrate_helper.load().as_deref().cloned()
+        #[cfg(test)]
+        if self.helper_cleared.load(SeqCst) {
+            return None;
+        }
+        self.arbitrate_helper.clone()
     }
 
-    /// Go's tests writing `arbitrateHelper` directly.
+    /// Go's tests writing `arbitrateHelper = nil` directly.
     #[cfg(test)]
-    pub(crate) fn set_helper(&self, h: Option<Arc<dyn ArbitrateHelper>>) {
-        self.arbitrate_helper.store(h.map(Arc::new));
+    pub(crate) fn clear_helper(&self) {
+        self.helper_cleared.store(true, SeqCst);
     }
 
     /// Whether the context can be acted on (Go `available`).

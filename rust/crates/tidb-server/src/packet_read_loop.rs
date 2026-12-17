@@ -372,6 +372,50 @@ mod tests {
         assert_eq!(io.read_packet().unwrap(), b"\x0e", "a timed-out read leaves the stream usable");
     }
 
+    /// A KILL checkpoint's probe while the connection's writer is blocked on
+    /// a client that stopped reading (a large result to a stalled client):
+    /// the writer holds the shared stream until the client reads, and the
+    /// probe, which reads only what the reader has seen, answers at once.
+    #[test]
+    fn a_probe_beside_a_blocked_writer_answers_without_waiting() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let written = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (started, state) = std::sync::mpsc::channel();
+        // The connection: a goroutine whose writer fills the client's window
+        // and waits, beside its reader on the same worker.
+        let connection = {
+            let written = std::sync::Arc::clone(&written);
+            tidb_goruntime::proc::spawn(4 << 20, move || {
+                let mut stream = ClientStream::plain(server);
+                let io = PacketIo::start(stream.clone(), CompressionAlgorithm::None).unwrap();
+                started.send(std::sync::Arc::clone(io.state())).unwrap();
+                let chunk = vec![0_u8; 64 << 10];
+                while stream.write_all(&chunk).is_ok() {
+                    written.fetch_add(chunk.len(), std::sync::atomic::Ordering::SeqCst);
+                }
+            })
+            .unwrap()
+        };
+        let state = state.recv().unwrap();
+        let mut seen = usize::MAX;
+        loop {
+            std::thread::sleep(Duration::from_millis(100));
+            let now = written.load(std::sync::atomic::Ordering::SeqCst);
+            if now == seen {
+                break;
+            }
+            seen = now;
+        }
+        let asked = Instant::now();
+        assert_eq!(state.is_alive(), 1, "a blocked writer is no end of stream");
+        assert!(asked.elapsed() < Duration::from_millis(500), "the probe waited");
+        drop(client);
+        connection.join().unwrap();
+        assert_eq!(state.is_alive(), 0);
+    }
+
     /// Dropping the reader stops its thread even while it reads ahead.
     #[test]
     fn dropping_the_reader_ends_its_read_ahead() {

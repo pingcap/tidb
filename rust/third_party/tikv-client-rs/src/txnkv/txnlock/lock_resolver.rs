@@ -35,7 +35,7 @@ use crate::proto::kvrpcpb;
 use crate::proto::kvrpcpb::TxnInfo;
 use crate::proto::pdpb::Timestamp;
 use crate::region::RegionVerId;
-use crate::request::plan::handle_region_error;
+use crate::request::plan::handle_region_error_in;
 use crate::request::plan::{invalidate_connection_for_error, is_grpc_error};
 use crate::request::CollectSingle;
 use crate::request::EncodeKeyspace;
@@ -1067,7 +1067,14 @@ where
         Err(Error::ExtractedErrors(mut errors)) => match errors.pop() {
             Some(Error::RegionError(e)) => {
                 use crate::request::plan::RegionErrorRetry;
-                let action = match handle_region_error(pd_client.clone(), *e.clone(), store).await {
+                let action = match handle_region_error_in(
+                    pd_client.clone(),
+                    *e.clone(),
+                    store,
+                    keyspace.response_codec(KeyMode::Txn),
+                )
+                .await
+                {
                     Ok(action) => action,
                     // The sender hands the region error back (a region not
                     // found, a key not in region): client-go's caller backs

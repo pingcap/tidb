@@ -697,6 +697,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             snapshot.init_chunk_size,
             snapshot.max_chunk_size,
         )
+        .in_keyspace(self.store_keyspace_id())
     }
 
     /// The statement's snapshot of the session time zone, which
@@ -940,15 +941,21 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             ),
             batch_size: int_var(tidb_vars::TIDB_DDL_REORG_BATCH_SIZE, defaults.batch_size),
             // Go `initJobReorgMetaFromVariables`:
-            // `vardef.DDLReorgMaxWriteSpeed.Load()`.
-            max_write_speed: tidb_vardef::DDL_REORG_MAX_WRITE_SPEED
+            // `vardef.DDLReorgMaxWriteSpeed.Load()`, the session's keyspace's.
+            max_write_speed: self
+                .session_vars()
+                .vardef()
+                .ddl_reorg_max_write_speed()
                 .load(std::sync::atomic::Ordering::SeqCst),
             max_dist_task_nodes: int_var(
                 tidb_vars::TIDB_MAX_DIST_TASK_NODES,
                 defaults.max_dist_task_nodes,
             ),
             enable_dist_task: bool_var(tidb_vars::TIDB_ENABLE_DIST_TASK, defaults.enable_dist_task),
-            enable_fast_reorg: tidb_vardef::ENABLE_FAST_REORG
+            enable_fast_reorg: self
+                .session_vars()
+                .vardef()
+                .enable_fast_reorg()
                 .load(std::sync::atomic::Ordering::SeqCst),
             target_scope: self
                 .session_vars()
@@ -1680,7 +1687,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     fn dml_timeout_exempt(&self) -> tidb_sessionctx::DmlTimeoutExempt {
         let vars = self.session_vars();
         let snapshot = self.statement_var_snapshot();
-        let batch_dml = tidb_vardef::ENABLE_BATCH_DML.load(std::sync::atomic::Ordering::Relaxed)
+        let batch_dml = vars.vardef().enable_batch_dml().load(std::sync::atomic::Ordering::Relaxed)
             && snapshot.extra.dml_batch_size > 0
             && !self.in_transaction();
         tidb_sessionctx::DmlTimeoutExempt {
@@ -1985,6 +1992,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_index_merge(index_merge)
                     .with_no_index_merge_hint(self.stmt_hints_ref().no_index_merge_hint)
                     .with_pushdown_blacklists(self.pushdown_blacklists().snapshot())
+                    .with_resource_group_runtime_state(self.resource_group_runtime_state())
+                    .with_ru_version_provider(self.ru_version_provider())
                     .with_statement_hooks(self.statement_hooks())
                     .with_request_source(session_request_source(self.session_vars()))
                     .with_kv_exec_counter(self.statement_kv_exec_counter())
@@ -2153,6 +2162,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             let _ = ctx
                 .with_executor_chunk_sizes(snapshot.init_chunk_size, snapshot.max_chunk_size)
                 .with_string_type_flags(string_type_flags)
+                .with_resource_group_runtime_state(self.resource_group_runtime_state())
+                .with_ru_version_provider(self.ru_version_provider())
                 // Go's optimizer checks the rule blacklist and
                 // `AllowDeriveTopN`, and `SetFromSessionVars` sets the scan
                 // concurrency, store batch size, rate-limit action and TiFlash
@@ -2500,6 +2511,11 @@ impl From<&StmtOutput> for StatementCompletion {
 pub struct ResultMaterializationAuthority {
     current_tso: Option<crate::CurrentTso>,
     start_ts_guard: Option<Arc<tidb_kv::StartTsGuard>>,
+    /// The keyspace ID of the producing session's store, whose
+    /// min-start-ts report the retained snapshot holds back; `None` for a
+    /// caller that names none, which holds back every keyspace's (design
+    /// §6.5).
+    keyspace_id: Option<u32>,
     memory: crate::StatementMemory,
     init_chunk_size: usize,
     max_chunk_size: usize,
@@ -2524,7 +2540,23 @@ impl ResultMaterializationAuthority {
             max_chunk_size,
             start_ts_guard: None,
             current_tso: None,
+            keyspace_id: None,
         }
+    }
+
+    /// The same authority for a statement over keyspace `keyspace_id`'s
+    /// store (`Session::store_keyspace_id`).
+    #[must_use]
+    pub fn in_keyspace(mut self, keyspace_id: u32) -> Self {
+        self.keyspace_id = Some(keyspace_id);
+        self
+    }
+
+    /// The keyspace whose min-start-ts report the retained snapshot holds
+    /// back, if the producer named one.
+    #[must_use]
+    pub fn keyspace_id(&self) -> Option<u32> {
+        self.keyspace_id
     }
 
     /// The same statement's authority under the chunk bounds a later build
@@ -2539,8 +2571,9 @@ impl ResultMaterializationAuthority {
     /// Retains the snapshot across transaction completion until result/cursor close.
     #[must_use]
     pub fn with_start_ts(mut self, start_ts: u64) -> Self {
-        self.start_ts_guard = (start_ts != 0 && start_ts != u64::MAX)
-            .then(|| Arc::new(tidb_kv::ACTIVE_START_TS.hold(start_ts)));
+        self.start_ts_guard = (start_ts != 0 && start_ts != u64::MAX).then(|| {
+            Arc::new(tidb_kv::ACTIVE_START_TS.of_or_shared(self.keyspace_id).hold(start_ts))
+        });
         self
     }
 
@@ -2596,9 +2629,24 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn statement_session_handles(&self) -> Arc<tidb_sessionctx::StmtSessionHandles>;
     /// The session facts Go's preprocessor reads through `sctx`.
     fn preprocess_context(&self) -> &dyn tidb_planner::preprocess::PreprocessContext;
+    /// Go `session.GetStore().GetCodec().GetKeyspaceID()`: the keyspace a
+    /// statement result's retained snapshot holds back GC for.
+    fn store_keyspace_id(&self) -> u32;
 
     /// Go `domain.GetDomain(ctx).StatsHandle()`.
     fn stats_handle(&self) -> std::sync::Arc<tidb_stats_handle::StatsHandle>;
+    /// Go `domain.GetDomain(ctx).ResourceGroupsController()`'s runtime
+    /// state lookup: the session's own domain's (its keyspace's). `None`
+    /// for a session whose domain has no controller.
+    fn resource_group_runtime_state(&self) -> Option<tidb_sessionctx::ResourceGroupRuntimeState> {
+        None
+    }
+    /// Go `domain.GetDomain(ctx).GetRUVersion()`'s provider: the session's
+    /// own domain's (its keyspace's). `None` for a session whose domain has
+    /// no controller, whose statements read the process-bound version.
+    fn ru_version_provider(&self) -> Option<tidb_sessionctx::RuVersionProvider> {
+        None
+    }
     /// Go `clientConn.chunkAlloc` as `SetAlloc` installs it: the session's
     /// reusable chunk allocator, or none for a session without one.
     fn chunk_allocator(&self) -> Option<tidb_chunk::alloc::ChunkAllocator> {

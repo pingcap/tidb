@@ -67,6 +67,30 @@ pub fn set_pool_per_thread(connections: usize) {
     let _ = POOL_PER_THREAD.set(connections.max(1));
 }
 
+/// The embedder's switch for per-worker pools without a local reactor
+/// ([`set_worker_pools_gate`]).
+static WORKER_POOLS_GATE: OnceLock<fn() -> bool> = OnceLock::new();
+
+/// Installs a check that runs before a caller without a local reactor
+/// selects (looks up or dials) its worker's pool. When it answers false, the
+/// request takes the store's shared pool. The first installation wins.
+///
+/// TEMPORARY, for the 2026-12-17 sync of the multi-keyspace fork only: TiDB
+/// turns per-worker pools off in a multi-keyspace process, the policy it had
+/// before this client chose worker pools without a local reactor.
+/// [`homed_client`] keys a pool on the store identity (`Arc::ptr_eq`) and
+/// the worker, so two keyspaces with separate store identities would open
+/// two pools on one worker, even to the same address. Multi-keyspace step 3
+/// revisits this; its check is that the connection count stays flat as
+/// compatible keyspaces open and close.
+pub fn set_worker_pools_gate(allowed: fn() -> bool) {
+    let _ = WORKER_POOLS_GATE.set(allowed);
+}
+
+fn worker_pools_allowed() -> bool {
+    WORKER_POOLS_GATE.get().map_or(true, |allowed| allowed())
+}
+
 /// The pool the calling thread uses: its own with [`set_pool_per_thread`],
 /// else threads take the homes in turn, so the callers split evenly.
 fn home_of_current_thread() -> usize {
@@ -133,10 +157,13 @@ pub(super) fn dispatch_connection_read<'a>(
     forwarded_host: &'a str,
 ) -> Option<BoxFuture<'a, Result<Box<dyn Any>>>> {
     let reactor = local_reactor();
+    // The gate comes first: a gated caller neither looks up nor dials a
+    // worker pool (see `set_worker_pools_gate`, temporary).
     if reactor.is_none()
         && !(POOL_PER_THREAD.get().is_some()
             && crate::go::transport::shared().is_some()
-            && crate::go::spawner().is_some())
+            && crate::go::spawner().is_some()
+            && worker_pools_allowed())
     {
         return None;
     }
@@ -271,7 +298,7 @@ mod tests {
     }
 
     /// A thread with its own reactor, as an embedder's worker has.
-    fn with_reactor<T>(f: impl FnOnce(&tokio::runtime::Runtime) -> T) -> T {
+    pub(super) fn with_reactor<T>(f: impl FnOnce(&tokio::runtime::Runtime) -> T) -> T {
         set_local_reactor(|| LOCAL.with(|local| local.borrow().clone()));
         let runtime = Builder::new_current_thread().enable_all().build().unwrap();
         LOCAL.with(|local| *local.borrow_mut() = Some(runtime.handle().clone()));
@@ -525,3 +552,6 @@ mod tests {
         shared.block_on(server.stop()).unwrap();
     }
 }
+
+#[cfg(test)]
+mod store_switch;

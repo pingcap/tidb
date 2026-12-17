@@ -28,6 +28,7 @@ pub use snapshot_stats::SnapshotTimeDetail;
 pub(crate) use snapshot_stats::SnapshotReadHook;
 pub(crate) use transaction::PrewriteAmbiguityHook;
 pub use snapshot_stats::{PointReadScanDetail, PointResponseStats};
+pub(crate) use sync_client::block_on_bridge;
 pub use sync_client::{set_blocking_bridge, BlockingBridge, SyncTransactionClient};
 pub use sync_snapshot::SyncSnapshot;
 pub use sync_snapshot::SyncSnapshotIterator;

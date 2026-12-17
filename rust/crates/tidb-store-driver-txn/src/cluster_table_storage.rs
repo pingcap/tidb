@@ -1401,8 +1401,8 @@ pub struct PessimisticLockObservation {
     pub locked_with_conflict_count: usize,
 }
 
-thread_local! {
-    /// The lock activity of the statement CURRENTLY RUNNING on this worker,
+tidb_goruntime::goroutine_local! {
+    /// The lock activity of the statement CURRENTLY RUNNING on this goroutine,
     /// accumulated across every lock RPC the statement makes and drained at
     /// the statement boundary. The generic lock loop knows the numbers; the
     /// dashboard families live one crate up, so the server's statement seam
@@ -1418,7 +1418,7 @@ thread_local! {
         });
 }
 
-/// Reads (and clears) the accumulated lock observation for this worker.
+/// Reads (and clears) the accumulated lock observation for this goroutine.
 #[must_use]
 pub fn take_last_pessimistic_lock_observation() -> Option<PessimisticLockObservation> {
     LAST_LOCK_OBSERVATION.with(|slot| {

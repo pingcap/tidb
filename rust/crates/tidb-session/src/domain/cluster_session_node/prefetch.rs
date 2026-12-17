@@ -89,7 +89,8 @@ impl ClusterServerSession<'_> {
         }
         let transaction = self.node.txn.explicit().expect("checked above");
         let mut snapshot = transaction.snapshot().map_err(SqlQueryError::unknown)?;
-        set_resource_group_tagger_for_multi_stmt_prefetch(snapshot.as_mut(), sqls);
+        let keyspace = self.session.keyspace_context();
+        set_resource_group_tagger_for_multi_stmt_prefetch(snapshot.as_mut(), sqls, keyspace);
         let to_keys = |keys: &[Vec<u8>]| keys.iter().cloned().map(tidb_kv::Key::from_bytes).collect::<Vec<_>>();
         let idx_vals = snapshot
             .batch_get(&to_keys(&idx_keys))
@@ -137,7 +138,12 @@ impl ClusterServerSession<'_> {
 
 /// Go `setResourceGroupTaggerForMultiStmtPrefetch`: with Top SQL on, the
 /// prefetch's reads carry the whole query's SQL digest.
-fn set_resource_group_tagger_for_multi_stmt_prefetch(snapshot: &mut dyn ClusterSnapshot, sqls: &str) {
+/// `keyspace` is the session's (Go `keyspace.GetKeyspaceNameBytesBySettings()`).
+fn set_resource_group_tagger_for_multi_stmt_prefetch(
+    snapshot: &mut dyn ClusterSnapshot,
+    sqls: &str,
+    keyspace: std::sync::Arc<tidb_keyspace::KeyspaceContext>,
+) {
     if !tidb_topsql_state::top_profiling_enabled() {
         return;
     }
@@ -146,11 +152,10 @@ fn set_resource_group_tagger_for_multi_stmt_prefetch(snapshot: &mut dyn ClusterS
     if normalized.is_empty() {
         return;
     }
-    let keyspace_name = tidb_keyspace::get_keyspace_name_bytes_by_settings();
     let sql_digest = digest.as_bytes().to_vec();
     let context = tidb_kv::StatementKvContextCell::default();
     context.publish(tidb_kv::StatementKvContext {
-        resource_group_tagger: Some(std::sync::Arc::new(tidb_kv::SqlDigestTagger { keyspace_name, sql_digest })),
+        resource_group_tagger: Some(std::sync::Arc::new(tidb_kv::KeyspaceSqlDigestTagger { keyspace, sql_digest })),
         ..tidb_kv::StatementKvContext::default()
     });
     snapshot.set_statement_kv_context(&context);

@@ -240,6 +240,7 @@ impl Session {
             statement_started: observation.started,
             ru_details: Arc::clone(&observation.ru_details),
             user: self.top_ru_user(),
+            ru_version: self.domain_ru_version(),
             // Go `ExecStmt.Exec`'s `SetProcessInfo` after `buildExecutor`:
             // the process row's `State` is the status the build left.
             process: self
@@ -250,6 +251,16 @@ impl Session {
             in_trans_after_build: self.server_status_in_trans_after_build(),
             top_profiling_registered: std::sync::atomic::AtomicBool::new(false),
         }))
+    }
+
+    /// Go `domain.GetDomain(sctx).GetRUVersion()`: the RU version of the
+    /// session's own domain's controller (its keyspace's), or the
+    /// process-bound one where the domain has none.
+    pub(crate) fn domain_ru_version(&self) -> tidb_pd_client::rm_client::RuVersion {
+        self.domain_services()
+            .and_then(|services| services.domain.upgrade())
+            .and_then(|domain| domain.ru_version_provider())
+            .map_or_else(tidb_topsql_stmtstats::bound_ru_version, |provider| provider.get_ru_version())
     }
 
     pub(crate) fn current_statement_observation_identity(
@@ -440,15 +451,18 @@ impl Session {
         // no SQL digest.
         // Shared: the digest is one reference, not a copy per tagger.
         let sql_digest = (!normalized.is_empty()).then(|| digest.clone());
-        let keyspace_name = tidb_keyspace::get_keyspace_name_bytes_by_settings();
+        // Go `keyspace.GetKeyspaceNameBytesBySettings()`, for the session's
+        // keyspace.
+        let keyspace = self.keyspace_context();
         // Go `StatementContext.GetPlanDigest`: empty until the plan is published.
         // Held weakly: the session owns its plan cell, and the tagger lives in
         // the KV context its transactions and plan contexts share.
         let tagger: Arc<dyn tidb_kv::StatementTagger> = Arc::new(SessionStatementTagger {
-            keyspace_name,
+            keyspace: Arc::clone(&keyspace),
             sql_digest,
             plan: plan.as_ref().map(Arc::downgrade),
         });
+        let keyspace_name = keyspace.name().to_owned();
         // Go `setRequestSource` sets the open transaction's type for a user
         // session only; an internal one's reaches its own transactions at
         // activation.
@@ -473,6 +487,7 @@ impl Session {
                 // The session sets its transaction's group per statement
                 // itself (`SessionTransaction::set_resource_group_name`).
                 resource_group_name: None,
+                keyspace_name,
                 allow_shared_lock_upgrade: self
                     .vars
                     .system_value(tidb_vardef::tidb_vars::TIDB_ENABLE_SHARED_LOCK_UPGRADE)
@@ -649,6 +664,7 @@ impl Session {
             return;
         }
         let user = self.top_ru_user();
+        let ru_version = self.domain_ru_version();
         if let Some(observation) = &mut self.statement_observation {
             if observation.label.is_empty()
                 && stmt.label() != "Execute"
@@ -680,6 +696,7 @@ impl Session {
                     },
                     &observation.ru_details,
                     user.as_deref().unwrap_or_default(),
+                    ru_version,
                 );
                 phases.execution_started = true;
             }
@@ -1291,11 +1308,15 @@ mod tests {
 impl tidb_executor::exec_stmt_observation::ExecStmtObservation for Session {
     /// Go `ExecStmt.FinishExecuteStmt`: use the session's store codec, not global identity.
     fn observed_keyspace_id(&self) -> u32 {
-        if tidb_keyspace::is_keyspace_name_empty(&tidb_keyspace::get_keyspace_name_by_settings()) {
+        if tidb_keyspace::is_keyspace_name_empty(self.keyspace_context().name()) {
             0
         } else {
             self.store_keyspace_id
         }
+    }
+
+    fn observed_keyspace_name(&self) -> String {
+        self.keyspace_context().name().to_owned()
     }
 
     fn observed_connection_id(&self) -> u64 {
@@ -1326,6 +1347,10 @@ impl tidb_executor::exec_stmt_observation::ExecStmtObservation for Session {
 
     fn observed_resource_group(&self) -> String {
         self.active_resource_group.clone()
+    }
+
+    fn observed_ru_version(&self) -> tidb_pd_client::rm_client::RuVersion {
+        self.domain_ru_version()
     }
 
     fn observed_resource_group_str(&self) -> std::borrow::Cow<'_, str> {
@@ -1473,6 +1498,9 @@ struct SessionStatementHooks<P, T> {
     statement_started: tidb_goruntime::time::Instant,
     ru_details: Arc<tikv_client::RuDetails>,
     user: Option<Arc<str>>,
+    /// Go `domain.GetDomain(sctx).GetRUVersion()` of the session's own
+    /// domain (its keyspace's).
+    ru_version: tidb_pd_client::rm_client::RuVersion,
     process: Option<P>,
     autocommit: bool,
     in_trans_after_build: T,
@@ -1553,6 +1581,7 @@ where
             &plan,
             &self.ru_details,
             self.user.as_deref().unwrap_or_default(),
+            self.ru_version,
         );
     }
 
@@ -1593,7 +1622,9 @@ where
 /// One statement's resource-group tags ([`tidb_kv::StatementTagger`]): its
 /// keyspace, SQL digest and plan digest.
 struct SessionStatementTagger {
-    keyspace_name: Option<&'static [u8]>,
+    /// The session's keyspace (Go `GetKeyspaceNameBytesBySettings`), which a
+    /// multi-keyspace node does not share between its tenants.
+    keyspace: Arc<tidb_keyspace::KeyspaceContext>,
     /// Go `StatementContext.SQLDigest`: none for a statement with no
     /// normalized text.
     sql_digest: Option<tidb_parser::Digest>,
@@ -1616,7 +1647,7 @@ impl SessionStatementTagger {
 
 impl tidb_kv::StatementTagger for SessionStatementTagger {
     fn tag_builder(&self) -> tidb_kv::ResourceGroupTagBuilder {
-        let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(self.keyspace_name);
+        let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(self.keyspace.name_bytes());
         let mut digest = [0u8; 64];
         let len = self.plan_digest(&mut digest);
         tagger.set_plan_digest(&digest[..len]);
@@ -1630,7 +1661,7 @@ impl tidb_kv::StatementTagger for SessionStatementTagger {
         let Some(sql_digest) = &self.sql_digest else {
             return Vec::new();
         };
-        let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(self.keyspace_name);
+        let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(self.keyspace.name_bytes());
         let mut digest = [0u8; 64];
         let len = self.plan_digest(&mut digest);
         tagger.set_plan_digest(&digest[..len]).set_sql_digest(sql_digest.as_bytes());

@@ -165,6 +165,9 @@ mod tests {
             fn open_sql_session(&self) -> Result<tidb_ddl_session::DdlSession, tidb_terror::MysqlError> {
                 unreachable!("no job is resumed")
             }
+            fn keyspace_id(&self) -> u32 {
+                unreachable!("no job is resumed")
+            }
         }
         let syncer = tidb_ddl_serverstate::MemSyncer::new();
         syncer.init(&tidb_gocontext::Context::background()).unwrap();

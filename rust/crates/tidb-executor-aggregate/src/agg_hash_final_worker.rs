@@ -36,7 +36,7 @@ pub(crate) struct HashAggFinalWorker<C: Columns + Send + Sync + 'static> {
     pub(crate) ctx: Arc<C>,
     pub(crate) partial_result_map: AggPartialResultMapper,
     pub(crate) input_ch: Receiver<AggPartialResultMapper>,
-    pub(crate) output_ch: Sender<AfFinalResult>,
+    pub(crate) output_ch: tidb_goruntime::chan::Sender<AfFinalResult>,
     pub(crate) final_result_holder_ch: Receiver<Chunk>,
     pub(crate) final_result_holder_sender: Sender<Chunk>,
     pub(crate) spill_helper: Arc<ParallelHashAggSpillHelper>,

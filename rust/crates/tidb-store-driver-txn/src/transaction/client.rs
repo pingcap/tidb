@@ -94,57 +94,6 @@ impl<S: PdClient> tidb_kv::new_txn::TxnResourceGroup for TikvTxn<S> {
         TikvTxn::add_rpc_interceptor(self, interceptor);
     }
 }
-/// The snapshot-read settings a transaction and a bare snapshot share:
-/// client-go `KVTxn`'s snapshot setters forward to its `KVSnapshot`.
-trait SnapshotReadSetters {
-    fn set_replica_read(&mut self, read_type: tikv_client::ReplicaReadType);
-    fn set_stale_read(&mut self, stale_read: bool);
-    fn set_isolation_level(&mut self, isolation_level: tikv_client::proto::kvrpcpb::IsolationLevel);
-    fn set_read_replica_scope(&mut self, scope: &str);
-    fn set_match_store_labels(&mut self, labels: Vec<tikv_client::proto::metapb::StoreLabel>);
-    fn set_snapshot_read_timeout(&mut self, timeout: Duration);
-    fn set_snapshot_resource_group_name(&mut self, name: Option<String>);
-    fn set_load_based_replica_read_threshold(&mut self, busy_threshold: Duration);
-    fn set_replica_read_adjuster(&mut self, adjuster: tikv_client::ReplicaReadAdjuster);
-}
-
-macro_rules! snapshot_read_setters {
-    ($target:ty) => {
-        impl<S: PdClient> SnapshotReadSetters for $target {
-            fn set_replica_read(&mut self, read_type: tikv_client::ReplicaReadType) {
-                <$target>::set_replica_read(self, read_type);
-            }
-            fn set_stale_read(&mut self, stale_read: bool) {
-                <$target>::set_stale_read(self, stale_read);
-            }
-            fn set_isolation_level(&mut self, isolation_level: tikv_client::proto::kvrpcpb::IsolationLevel) {
-                <$target>::set_isolation_level(self, isolation_level);
-            }
-            fn set_read_replica_scope(&mut self, scope: &str) {
-                <$target>::set_read_replica_scope(self, scope);
-            }
-            fn set_match_store_labels(&mut self, labels: Vec<tikv_client::proto::metapb::StoreLabel>) {
-                <$target>::set_match_store_labels(self, labels);
-            }
-            fn set_snapshot_read_timeout(&mut self, timeout: Duration) {
-                <$target>::set_snapshot_read_timeout(self, timeout);
-            }
-            fn set_snapshot_resource_group_name(&mut self, name: Option<String>) {
-                <$target>::set_snapshot_resource_group_name(self, name);
-            }
-            fn set_load_based_replica_read_threshold(&mut self, busy_threshold: Duration) {
-                <$target>::set_load_based_replica_read_threshold(self, busy_threshold);
-            }
-            fn set_replica_read_adjuster(&mut self, adjuster: tikv_client::ReplicaReadAdjuster) {
-                <$target>::set_replica_read_adjuster(self, adjuster);
-            }
-        }
-    };
-}
-
-snapshot_read_setters!(tikv_client::Transaction<S>);
-snapshot_read_setters!(tikv_client::transaction::KvSnapshot<S>);
-
 impl<S: PdClient> TikvTxn<S> {
     /// Go `tikvStore.Begin` at `start_ts`: the store's own transaction, with
     /// its lock resolver context, read validation and txn safe point.
@@ -165,12 +114,12 @@ impl<S: PdClient> TikvTxn<S> {
         options: &tidb_kv::SnapshotReadOptions,
         resource_group_name: Option<&str>,
     ) -> TikvSnapshot<S> {
-        let mut snapshot = store.store().kv_snapshot(Timestamp::from_version(u64::MAX));
+        let snapshot = store.store().kv_snapshot(Timestamp::from_version(u64::MAX));
         let calls = CallSlot::default();
         let mut chain = tikv_client::RpcInterceptorChain::new();
         chain.link(calls.interceptor());
         snapshot.set_rpc_interceptor_chain(Some(chain));
-        Self::apply_snapshot_read_options(&mut snapshot, options);
+        Self::apply_snapshot_read_options(&snapshot, options);
         // The statement's own statistics when it collects them (Go sets
         // `kv.CollectRuntimeStats` to them); a snapshot of its own otherwise.
         // This snapshot serves one read, so it needs no others.
@@ -261,7 +210,9 @@ impl<S: PdClient> TikvTxn<S> {
             sql_staging: false,
             check_existence: false,
             start_ts,
-            _start_ts_guard: tidb_kv::inner_txn::ACTIVE_START_TS.hold(start_ts),
+            _start_ts_guard: tidb_kv::inner_txn::ACTIVE_START_TS
+                .of(tidb_keyspace::KeyspaceCodec::keyspace_id(store))
+                .hold(start_ts),
             authority_id,
             snapshot_read_options: None,
             pessimistic: false,
@@ -297,8 +248,11 @@ impl<S: PdClient> TikvTxn<S> {
             Some(pipelined) => options.pipelined(pipelined),
             None => options,
         };
+        // The options carry the start timestamp, so the begin awaits nothing
+        // and needs no runtime bridge.
         let mut transaction = store
-            .block_on(store.store().begin_with_options(options))
+            .store()
+            .begin_at_configured_timestamp(options)
             .map_err(Self::client_read_error)?;
         transaction.add_rpc_interceptor(calls.interceptor());
         // Go `newTiKVTxn` -> `txn.SetKVFilter(TiDBKVFilter{})`.
@@ -554,7 +508,7 @@ impl<S: PdClient> TikvTxn<S> {
         if let Some(context) = &options.kv_context {
             self.set_statement_kv_context(context.clone());
         }
-        Self::apply_snapshot_read_options(self.kv_txn.inner_mut(), options);
+        Self::apply_snapshot_read_options(self.kv_txn.inner_mut().get_snapshot(), options);
         self.set_snapshot_runtime_stats(
             options
                 .runtime_stats
@@ -565,8 +519,11 @@ impl<S: PdClient> TikvTxn<S> {
         self.snapshot_read_options = Some(options.clone());
     }
 
-    fn apply_snapshot_read_options(
-        transaction: &mut impl SnapshotReadSetters,
+    /// The statement's read settings on the snapshot a transaction reads
+    /// through (each `Transaction` setter of these is its snapshot's), or on
+    /// a snapshot read without a transaction.
+    pub(crate) fn apply_snapshot_read_options(
+        snapshot: &tikv_client::KvSnapshot<S>,
         options: &tidb_kv::SnapshotReadOptions,
     ) {
         use tikv_client::{ReplicaReadAdjustment, ReplicaReadSelectorOption, ReplicaReadType};
@@ -579,9 +536,9 @@ impl<S: PdClient> TikvTxn<S> {
         };
         // set_replica_read replaces the entire native replica configuration,
         // clearing the previous statement's labels and stale flag first.
-        transaction.set_replica_read(mode);
-        transaction.set_stale_read(options.is_staleness);
-        transaction.set_isolation_level(if options.rc_check_ts {
+        snapshot.set_replica_read(mode);
+        snapshot.set_stale_read(options.is_staleness);
+        snapshot.set_isolation_level(if options.rc_check_ts {
             tikv_client::proto::kvrpcpb::IsolationLevel::RcCheckTs
         } else if options.weak_consistency {
             tikv_client::proto::kvrpcpb::IsolationLevel::Rc
@@ -593,22 +550,22 @@ impl<S: PdClient> TikvTxn<S> {
         } else {
             &options.read_replica_scope
         };
-        transaction.set_read_replica_scope(scope);
+        snapshot.set_read_replica_scope(scope);
         if options.replica_read.is_closest_read() && scope != "global" {
-            transaction.set_match_store_labels(vec![tikv_client::proto::metapb::StoreLabel {
+            snapshot.set_match_store_labels(vec![tikv_client::proto::metapb::StoreLabel {
                 key: "zone".into(),
                 value: scope.into(),
             }]);
         }
-        transaction.set_snapshot_read_timeout(Duration::from_millis(options.read_timeout_ms));
-        transaction.set_snapshot_resource_group_name(options.resource_group_name.as_deref().map(str::to_owned));
-        transaction.set_load_based_replica_read_threshold(Duration::from_nanos(
+        snapshot.set_snapshot_read_timeout(Duration::from_millis(options.read_timeout_ms));
+        snapshot.set_snapshot_resource_group_name(options.resource_group_name.as_deref().map(str::to_owned));
+        snapshot.set_load_based_replica_read_threshold(Duration::from_nanos(
             options.busy_threshold_ns.max(0) as u64,
         ));
         let adaptive = options.adaptive.clone();
         // Always replace the callback: an explicit transaction can change modes
         // between statements, and the prior adaptive closure must not survive.
-        transaction.set_replica_read_adjuster(Arc::new(move |count| {
+        snapshot.set_replica_read_adjuster(Arc::new(move |count| {
             let Some((avg, threshold, zone)) = &adaptive else {
                 return ReplicaReadAdjustment::new(None, mode);
             };
@@ -712,7 +669,7 @@ impl<S: PdClient> TikvTxn<S> {
         self.apply_statement_kv_context();
         let mut transaction = Self::begin_on(&self.store, read_ts, true, None, &self.calls)?;
         if let Some(options) = &self.snapshot_read_options {
-            Self::apply_snapshot_read_options(&mut transaction, options);
+            Self::apply_snapshot_read_options(transaction.get_snapshot(), options);
         }
         // Go `GetSnapshotWithTS`: the session's `RequestSourceInternal`,
         // `RequestSourceType` and `ExplicitRequestSourceType`, which the

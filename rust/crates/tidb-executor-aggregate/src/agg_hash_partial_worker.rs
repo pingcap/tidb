@@ -178,7 +178,7 @@ pub(crate) struct HashAggPartialWorker<C: Columns + Send + Sync + 'static> {
     pub(crate) input_ch: Receiver<Option<Chunk>>,
     pub(crate) input_ch_sender: Sender<Option<Chunk>>,
     pub(crate) output_chs: Vec<Sender<AggPartialResultMapper>>,
-    pub(crate) global_output_ch: Sender<AfFinalResult>,
+    pub(crate) global_output_ch: tidb_goruntime::chan::Sender<AfFinalResult>,
     /// Go `giveBackCh`: the fetcher's `inputCh`.
     pub(crate) give_back_ch: Sender<HashAggInput>,
     pub(crate) partial_result_num_in_row: usize,

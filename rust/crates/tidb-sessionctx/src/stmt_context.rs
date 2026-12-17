@@ -1986,6 +1986,15 @@ impl tidb_expropt::AdvisoryLockContext for StmtAdvisoryLocks {
 /// Go `kv.Storage.GetMinSafeTS(txnScope)`.
 pub type MinSafeTsProvider = Arc<dyn Fn(&str) -> u64 + Send + Sync>;
 
+/// Go `dom.ResourceGroupsController().GetResourceGroupRuntimeState(name)`'s
+/// `HasLimitedBurst`, `None` when the controller has no usable state for the
+/// group.
+pub type ResourceGroupRuntimeState = Arc<dyn Fn(&str) -> Option<bool> + Send + Sync>;
+
+/// Go `domain.GetDomain(sctx).GetRUVersion()`: the RU version of the
+/// statement's own domain's resource-group controller (its keyspace's).
+pub type RuVersionProvider = Arc<dyn tidb_topsql_stmtstats::RuVersionProvider>;
+
 /// Go `sctx.GetLatestInfoSchema()`: the latest domain infoschema as
 /// statement code reads it (`infoschema/context.MetaOnlyInfoSchema`), with
 /// the schema behind it for the readers that type-assert it, as Go's
@@ -2710,6 +2719,13 @@ pub struct StmtContextData {
     /// consults it short-circuits on empty, so the ordinary path pays
     /// nothing.
     expr_pushdown_blacklist: std::sync::Arc<std::collections::HashMap<String, u32>>,
+    /// Go `domain.GetDomain(sctx).ResourceGroupsController()`'s runtime state
+    /// as `GetDistSQLCtx` reads it: the statement's own domain's (its
+    /// keyspace's), never another keyspace's.
+    resource_group_runtime_state: Option<ResourceGroupRuntimeState>,
+    /// Go `domain.GetDomain(sctx).GetRUVersion()`'s provider: the
+    /// statement's own domain's, never another keyspace's.
+    ru_version_provider: Option<RuVersionProvider>,
     /// Go `plannercore.DefaultDisabledLogicalRulesList`, published by `ADMIN
     /// RELOAD OPT_RULE_BLACKLIST` and read by `isLogicalRuleDisabled`.
     disabled_logical_rules: std::sync::Arc<std::collections::HashSet<String>>,
@@ -4099,6 +4115,23 @@ context_configuration! {
         self
     }
 
+    /// Installs the statement's domain's resource-group controller lookup
+    /// (Go `dom.ResourceGroupsController()`); `None` where the domain has
+    /// no controller.
+    #[must_use]
+    pub fn with_resource_group_runtime_state(mut self, state: Option<ResourceGroupRuntimeState>) -> Self {
+        self.resource_group_runtime_state = state;
+        self
+    }
+
+    /// Installs the statement's domain's RU-version provider (Go
+    /// `Domain.GetRUVersion`); `None` where the domain has no controller.
+    #[must_use]
+    pub fn with_ru_version_provider(mut self, provider: Option<RuVersionProvider>) -> Self {
+        self.ru_version_provider = provider;
+        self
+    }
+
     /// Installs the two published blacklists: `mysql.expr_pushdown_blacklist`
     /// (Go `IsPushDownEnabled`) and `mysql.opt_rule_blacklist`.
     #[must_use]
@@ -4938,6 +4971,8 @@ impl StmtContext {
             cop_response_sink: None,
             allow_write_row_id: false,
             expr_pushdown_blacklist: empty_pushdown_blacklist(),
+            resource_group_runtime_state: None,
+            ru_version_provider: None,
             disabled_logical_rules: empty_string_set(),
             // Go's shipped `tidb_partition_prune_mode` is `dynamic`.
             static_partition_prune: false,
@@ -7108,6 +7143,23 @@ impl StmtContext {
     #[must_use]
     pub fn stats_handle_any(&self) -> Option<&Arc<dyn std::any::Any + Send + Sync>> {
         self.handles.stats_handle.as_ref()
+    }
+
+    /// The statement's domain's resource-group controller lookup, if its
+    /// domain has a controller.
+    #[must_use]
+    pub fn resource_group_runtime_state(&self) -> Option<&ResourceGroupRuntimeState> {
+        self.resource_group_runtime_state.as_ref()
+    }
+
+    /// Go `domain.GetDomain(sctx).GetRUVersion()`: the statement's domain's
+    /// RU version, or the process-bound one (a single-keyspace node's
+    /// domain, or the default) where the statement has no domain provider.
+    #[must_use]
+    pub fn ru_version(&self) -> tidb_pd_client::rm_client::RuVersion {
+        self.ru_version_provider
+            .as_ref()
+            .map_or_else(tidb_topsql_stmtstats::bound_ru_version, |provider| provider.get_ru_version())
     }
 
     /// The published `mysql.expr_pushdown_blacklist`.

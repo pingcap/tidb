@@ -1,0 +1,29 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 7e3f3fa18a..f25fd2ad68 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -305,7 +305,7 @@ pub use crate::region_request::{
+ pub use crate::request::RetryOptions;
+ #[doc(inline)]
+ pub use crate::resource_control::{
+-    disable_resource_control, enable_resource_control, set_resource_control_interceptor,
++    disable_resource_control, enable_resource_control, resource_control_enabled, set_resource_control_interceptor,
+     unset_resource_control_interceptor, RequestInfo as ResourceControlRequestInfo,
+     RequestWaitResult, ResourceGroupController, ResourceGroupControllerHandle,
+     ResponseInfo as ResourceControlResponseInfo, ResponseWaitResult,
+diff --git a/src/resource_control.rs b/src/resource_control.rs
+index 6efd73d5ec..f19c4682e4 100644
+--- a/src/resource_control.rs
++++ b/src/resource_control.rs
+@@ -370,6 +370,11 @@ pub fn disable_resource_control() {
+     global_resource_control().write().unwrap().enabled = false;
+ }
+ 
++/// Whether the process-wide resource-control dispatch path is enabled.
++pub fn resource_control_enabled() -> bool {
++    global_resource_control().read().unwrap().enabled
++}
++
+ /// Installs the controller used by enabled process-wide resource control.
+ pub fn set_resource_control_interceptor(controller: ResourceGroupControllerHandle) {
+     global_resource_control().write().unwrap().controller = Some(controller);

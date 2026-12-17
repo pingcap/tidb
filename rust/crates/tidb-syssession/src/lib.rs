@@ -293,7 +293,7 @@ impl<C: SessionContext + ?Sized + 'static> InternalSession<C> {
             internal: Arc::clone(self),
             caller: caller.clone(),
             thread_safe,
-            exited: false,
+            running: false,
         })
     }
 
@@ -371,16 +371,23 @@ struct OperationGuard<C: SessionContext + ?Sized + 'static> {
     internal: Arc<InternalSession<C>>,
     caller: Owner<C>,
     thread_safe: bool,
-    exited: bool,
+    running: bool,
+}
+
+impl<C: SessionContext + ?Sized + 'static> OperationGuard<C> {
+    fn run<T>(mut self, work: impl FnOnce() -> T) -> T {
+        // Another session may suspend during panic cleanup on this worker.
+        // Only an unwind through our own operation should prevent reuse.
+        self.running = true;
+        let result = work();
+        self.running = false;
+        result
+    }
 }
 
 impl<C: SessionContext + ?Sized + 'static> Drop for OperationGuard<C> {
     fn drop(&mut self) {
-        if self.exited {
-            return;
-        }
-        self.exited = true;
-        if std::thread::panicking() {
+        if self.running {
             self.internal.mark_avoid_reuse(&self.caller);
         }
         let close_owner = {
@@ -478,9 +485,11 @@ impl<C: SessionContext + ?Sized + 'static> Session<C> {
     where
         E: From<SysSessionError>,
     {
-        let _operation = self.internal.enter(&self.owner, false).map_err(E::from)?;
-        let context = self.internal.context();
-        callback(context.as_ref())
+        let operation = self.internal.enter(&self.owner, false).map_err(E::from)?;
+        operation.run(|| {
+            let context = self.internal.context();
+            callback(context.as_ref())
+        })
     }
 
     /// Returns the internal context for package-source tests.
@@ -517,11 +526,7 @@ impl<C: SessionContext + ?Sized + 'static> SqlExecutor for Session<C> {
         context: &dyn ExecutionContext,
         sql: &str,
     ) -> tidb_sqlexec::Result<Vec<Box<dyn RecordSet>>> {
-        let _operation = self
-            .internal
-            .enter(&self.owner, false)
-            .map_err(|error| -> tidb_sqlexec::SqlExecError { Box::new(error) })?;
-        self.internal.context().sql_executor().execute(context, sql)
+        self.with_session_context(|session| session.sql_executor().execute(context, sql))
     }
 
     fn execute_internal(
@@ -530,14 +535,11 @@ impl<C: SessionContext + ?Sized + 'static> SqlExecutor for Session<C> {
         sql: &str,
         arguments: &[SqlArg<'_>],
     ) -> tidb_sqlexec::Result<Option<Box<dyn RecordSet>>> {
-        let _operation = self
-            .internal
-            .enter(&self.owner, false)
-            .map_err(|error| -> tidb_sqlexec::SqlExecError { Box::new(error) })?;
-        self.internal
-            .context()
-            .sql_executor()
-            .execute_internal(context, sql, arguments)
+        self.with_session_context(|session| {
+            session
+                .sql_executor()
+                .execute_internal(context, sql, arguments)
+        })
     }
 
     fn execute_stmt(
@@ -545,14 +547,7 @@ impl<C: SessionContext + ?Sized + 'static> SqlExecutor for Session<C> {
         context: &dyn ExecutionContext,
         statement: &Stmt,
     ) -> tidb_sqlexec::Result<Option<Box<dyn RecordSet>>> {
-        let _operation = self
-            .internal
-            .enter(&self.owner, false)
-            .map_err(|error| -> tidb_sqlexec::SqlExecError { Box::new(error) })?;
-        self.internal
-            .context()
-            .sql_executor()
-            .execute_stmt(context, statement)
+        self.with_session_context(|session| session.sql_executor().execute_stmt(context, statement))
     }
 }
 
@@ -563,14 +558,11 @@ impl<C: SessionContext + ?Sized + 'static> RestrictedSqlExecutor for Session<C> 
         sql: &str,
         arguments: &[SqlArg<'_>],
     ) -> tidb_sqlexec::Result<Stmt> {
-        let _operation = self
-            .internal
-            .enter(&self.owner, false)
-            .map_err(|error| -> tidb_sqlexec::SqlExecError { Box::new(error) })?;
-        self.internal
-            .context()
-            .restricted_sql_executor()
-            .parse_with_params(context, sql, arguments)
+        self.with_session_context(|session| {
+            session
+                .restricted_sql_executor()
+                .parse_with_params(context, sql, arguments)
+        })
     }
 
     fn exec_restricted_stmt(
@@ -579,14 +571,11 @@ impl<C: SessionContext + ?Sized + 'static> RestrictedSqlExecutor for Session<C> 
         statement: &Stmt,
         options: &[OptionFuncAlias],
     ) -> tidb_sqlexec::Result<(Vec<Vec<Datum>>, Vec<ResultFieldRef>)> {
-        let _operation = self
-            .internal
-            .enter(&self.owner, false)
-            .map_err(|error| -> tidb_sqlexec::SqlExecError { Box::new(error) })?;
-        self.internal
-            .context()
-            .restricted_sql_executor()
-            .exec_restricted_stmt(context, statement, options)
+        self.with_session_context(|session| {
+            session
+                .restricted_sql_executor()
+                .exec_restricted_stmt(context, statement, options)
+        })
     }
 
     fn exec_restricted_sql(
@@ -596,14 +585,11 @@ impl<C: SessionContext + ?Sized + 'static> RestrictedSqlExecutor for Session<C> 
         sql: &str,
         arguments: &[SqlArg<'_>],
     ) -> tidb_sqlexec::Result<(Vec<Vec<Datum>>, Vec<ResultFieldRef>)> {
-        let _operation = self
-            .internal
-            .enter(&self.owner, false)
-            .map_err(|error| -> tidb_sqlexec::SqlExecError { Box::new(error) })?;
-        self.internal
-            .context()
-            .restricted_sql_executor()
-            .exec_restricted_sql(context, options, sql, arguments)
+        self.with_session_context(|session| {
+            session
+                .restricted_sql_executor()
+                .exec_restricted_sql(context, options, sql, arguments)
+        })
     }
 }
 
@@ -735,7 +721,7 @@ impl<C: SessionContext + ?Sized + 'static> AdvancedSessionPool<C> {
         let reset = session
             .internal
             .enter(&self.owner, false)
-            .map(|_operation| context.rollback_txn(&background));
+            .map(|operation| operation.run(|| context.rollback_txn(&background)));
         if reset.is_err() {
             session.internal.close();
             return;
@@ -938,6 +924,7 @@ fn force_block_gc_in_test() -> bool {
 
 #[cfg(test)]
 mod tests {
+    mod worker_reuse;
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
     use tidb_sqlexec::BackgroundContext;
@@ -1215,8 +1202,8 @@ mod tests {
         let context = Arc::new(MockContext::new());
         let session = Session::new_for_test(context).unwrap();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _operation = session.internal.enter(&session.owner, false).unwrap();
-            panic!("panicTest");
+            let operation = session.internal.enter(&session.owner, false).unwrap();
+            operation.run(|| panic!("panicTest"));
         }));
         assert!(result.is_err());
         assert!(session.is_avoid_reuse());

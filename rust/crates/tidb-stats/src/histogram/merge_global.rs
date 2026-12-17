@@ -405,7 +405,8 @@ fn select_global_top_n<F: Fn(&TopNCandidate, &TopNCandidate) -> isize>(
     num_candidates: usize,
 ) -> (Option<TopN>, HashSet<Vec<u8>>, i64) {
     let mut top_n_slice = top_n_heap.to_sorted_slice();
-    let default_num_top_n = tidb_vardef::ANALYZE_DEFAULT_NUM_TOP_N.load(std::sync::atomic::Ordering::SeqCst);
+    // The keyspace's default, as `AnalyzeDefaults::current` reads it.
+    let default_num_top_n = crate::builder::AnalyzeDefaults::current().num_topn;
     if u64::from(num_top_n) == default_num_top_n && num_candidates > num_top_n as usize {
         top_n_slice.retain(|entry| entry.total_count >= 2);
     }
