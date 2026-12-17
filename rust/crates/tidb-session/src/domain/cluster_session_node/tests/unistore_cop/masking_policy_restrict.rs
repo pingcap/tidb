@@ -1606,3 +1606,134 @@ fn show_masking_policies() {
     assert_eq!(create.len(), 1);
     assert!(create[0].contains("/* MASKING POLICY `p` ENABLED */"), "{create:?}");
 }
+
+// Go master `masking_policy_projection_test.go`'s tests of sessions that log
+// in.
+
+/// Go `TestMaskingPolicyRoleResultPlanCache`.
+#[test]
+fn masking_policy_role_result_plan_cache() {
+    for instance in [false, true] {
+        let (stack, users) = cop_backed_stack();
+        let mut root = root_session(&stack, 2131);
+        run(&mut root, &format!("set global tidb_enable_instance_plan_cache={}", u8::from(instance)));
+        run(&mut root, "create user role_cache_user identified by 'pw'");
+        run(&mut root, "create role role_cache_unmask");
+        run(&mut root, "grant role_cache_unmask to role_cache_user");
+        run(&mut root, "grant select on test.* to role_cache_user");
+        run(&mut root, "create table test.role_cache_result(id int primary key,c varchar(64))");
+        run(&mut root, "insert into test.role_cache_result values (1,'secret')");
+        run(&mut root, "create masking policy p on test.role_cache_result(c) as case when current_role() != 'NONE' then c else mask_full(c) end");
+        let mut tk = login(&stack, &users, "role_cache_user", 2132);
+        run(&mut tk, "prepare st from 'select c from test.role_cache_result where id=?'");
+        run(&mut tk, "set @a=1");
+        for (i, role) in ["all", "none", "all"].into_iter().enumerate() {
+            run(&mut tk, &format!("set role {role}"));
+            let value = if role == "none" { "XXXXXX" } else { "secret" };
+            assert_eq!(text(&mut tk, "execute st using @a"), [value], "{role} instance={instance}");
+            let hit = if i == 0 { "0" } else { "1" };
+            assert_eq!(last_plan_from_cache(&mut tk), hit, "{role} instance={instance}");
+        }
+    }
+}
+
+/// Go `TestMaskingPolicyCurrentRoleFoldsOutsidePolicies`.
+#[test]
+fn masking_policy_current_role_folds_outside_policies() {
+    let (stack, users) = cop_backed_stack();
+    let mut root = root_session(&stack, 2131);
+    run(&mut root, "create user role_fold_user identified by 'pw'");
+    run(&mut root, "create role role_fold_unmask");
+    run(&mut root, "grant role_fold_unmask to role_fold_user");
+    run(&mut root, "grant select on test.* to role_fold_user");
+    run(&mut root, "create table role_fold_plain(id int primary key, c int)");
+    run(&mut root, "insert into role_fold_plain values (1, 1)");
+    run(&mut root, "create table role_fold_masked(id int primary key, c varchar(20))");
+    run(&mut root, "insert into role_fold_masked values (1, 'secret')");
+    run(&mut root, "create masking policy p on role_fold_masked(c) as case when current_role() != 'NONE' then c else mask_full(c) end enable");
+    let mut tk = login(&stack, &users, "role_fold_user", 2132);
+    run(&mut tk, "set role none");
+    // Go: "CURRENT_ROLE() stays a statement constant outside masking
+    // policies, so a constant false role guard reads no rows."
+    assert_eq!(
+        text(&mut tk, "explain format='brief' select * from role_fold_plain where current_role() <> 'NONE'"),
+        ["TableDual 0.00 root  rows:0"]
+    );
+    assert!(text(&mut tk, "select * from role_fold_plain where current_role() <> 'NONE'").is_empty());
+    run(&mut tk, "set role all");
+    assert_eq!(text(&mut tk, "select * from role_fold_plain where current_role() <> 'NONE'"), ["1 1"]);
+    // Go: "The policy still sees the role active for each statement."
+    for role in ["all", "none", "all", "none"] {
+        run(&mut tk, &format!("set role {role}"));
+        let value = if role == "none" { "XXXXXX" } else { "secret" };
+        assert_eq!(text(&mut tk, "select c from role_fold_masked"), [value], "{role}");
+        assert_eq!(text(&mut tk, "select c from role_fold_masked where id = 1"), [value], "{role}");
+    }
+}
+
+/// Go `TestMaskingPolicyDDLPlanCache`.
+#[test]
+fn masking_policy_ddl_plan_cache() {
+    for instance in [false, true] {
+        let (stack, users) = cop_backed_stack();
+        let mut root = root_session(&stack, 2131);
+        run(&mut root, &format!("set global tidb_enable_instance_plan_cache={}", u8::from(instance)));
+        run(&mut root, "create table masking_ddl_cache(id int primary key,c varchar(20))");
+        run(&mut root, "insert into masking_ddl_cache values(1,'secret')");
+        run(&mut root, "create user masking_ddl_reader identified by 'pw'");
+        run(&mut root, "grant select on test.* to masking_ddl_reader");
+        let mut reader = login(&stack, &users, "masking_ddl_reader", 2132);
+        run(&mut reader, "prepare st from 'select c from masking_ddl_cache where id>=? order by id'");
+        run(&mut reader, "set @id=1");
+        for (ddl, want) in [
+            ("", "secret"),
+            ("create masking policy p on masking_ddl_cache(c) as mask_full(c)", "XXXXXX"),
+            ("alter table masking_ddl_cache modify masking policy p set expression=c", "secret"),
+            ("alter table masking_ddl_cache modify masking policy p set expression=mask_full(c)", "XXXXXX"),
+            ("alter table masking_ddl_cache disable masking policy p", "secret"),
+            ("alter table masking_ddl_cache enable masking policy p", "XXXXXX"),
+            ("alter table masking_ddl_cache drop masking policy p", "secret"),
+        ] {
+            if !ddl.is_empty() {
+                run(&mut root, ddl);
+            }
+            for _ in 0..2 {
+                assert_eq!(text(&mut reader, "execute st using @id"), [want], "{ddl} instance={instance}");
+            }
+            assert_eq!(last_plan_from_cache(&mut reader), "1", "{ddl} instance={instance}");
+        }
+    }
+}
+
+/// Go `TestMaskingPolicyNonPreparedPlanCache`.
+#[test]
+fn masking_policy_non_prepared_plan_cache() {
+    for instance in [false, true] {
+        let (stack, users) = cop_backed_stack();
+        let mut root = root_session(&stack, 2131);
+        run(&mut root, &format!("set global tidb_enable_instance_plan_cache={}", u8::from(instance)));
+        run(&mut root, "create user np_mask_user identified by 'pw'");
+        run(&mut root, "create role np_mask_role");
+        run(&mut root, "grant np_mask_role to np_mask_user");
+        run(&mut root, "grant select on test.* to np_mask_user");
+        run(&mut root, "create table test.np_mask(id int primary key,c varchar(64))");
+        run(&mut root, "insert into test.np_mask values (1,'secret')");
+        run(
+            &mut root,
+            "create masking policy p on test.np_mask(c) as case when current_user()='np_mask_user@%' and user()='np_mask_user@192.0.2.1' and current_role()!='NONE' then c else mask_full(c) end",
+        );
+        for (session_idx, host) in ["192.0.2.1", "192.0.2.2"].into_iter().enumerate() {
+            let mut tk = login_at(&stack, &users, "np_mask_user", host, 2132 + session_idx as u64);
+            run(&mut tk, "set tidb_enable_non_prepared_plan_cache=1");
+            for (role_idx, role) in ["all", "none", "all"].into_iter().enumerate() {
+                run(&mut tk, &format!("set role {role}"));
+                let value = if session_idx == 0 && role != "none" { "secret" } else { "XXXXXX" };
+                for attempt in 0..2 {
+                    assert_eq!(text(&mut tk, "select c from test.np_mask where id>=1"), [value], "{host} {role}");
+                    let hit = if attempt == 0 && role_idx == 0 && (!instance || session_idx == 0) { "0" } else { "1" };
+                    assert_eq!(last_plan_from_cache(&mut tk), hit, "{host} {role} attempt {attempt} instance={instance}");
+                }
+            }
+        }
+    }
+}

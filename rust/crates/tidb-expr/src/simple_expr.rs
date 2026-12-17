@@ -368,6 +368,15 @@ impl<'a> SchemaNameResolver<'a> {
 }
 
 impl ColumnResolver for SchemaNameResolver<'_> {
+    /// The caller's session context: a function built here reads it as one
+    /// built by the caller does (Go builds the expression with the caller's
+    /// `BuildContext`; AES_ENCRYPT takes its `block_encryption_mode`).
+    fn comparison_context(&self) -> Option<&dyn tidb_exprctx::context::Columns> {
+        self.base.comparison_context()
+    }
+    fn default_collation_for_utf8mb4(&self) -> String {
+        self.base.default_collation_for_utf8mb4()
+    }
     fn masking_sources(&self) -> Option<&crate::substitute_source::SubstituteSources> {
         self.base.masking_sources()
     }

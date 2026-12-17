@@ -1392,3 +1392,304 @@ fn masking_policy_window_results() {
     run(&mut tk, "alter table t_window disable masking policy p_window");
     assert_eq!(text(&mut tk, "select max(c) over () from t_window"), ["secret", "secret"]);
 }
+
+/// Go `TestMaskingPolicySequenceFunctionResults`.
+#[test]
+fn masking_policy_sequence_function_results() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create sequence s_mask_seq start with 1 increment by 1 nocache");
+    run(&mut tk, "create sequence s_mask_bounded start with 1 increment by 1 maxvalue 2 nocache");
+    run(&mut tk, "create table t_mask_seq(id int primary key, c varchar(10))");
+    run(&mut tk, "insert into t_mask_seq values (1, 'a'), (2, 'a')");
+    run(&mut tk, "create masking policy p_mask_seq on t_mask_seq(c) as mask_full(c) enable");
+    // Go: "Rebuilding a masked result above the sort would evaluate the
+    // sequence function a second time for each row, so the result is
+    // rejected before the sequence is advanced."
+    for sql in [
+        "select concat(c, nextval(s_mask_seq)) as x from t_mask_seq order by x",
+        "select concat(c, nextval(s_mask_seq)) from t_mask_seq order by 1",
+        "select concat(c, setval(s_mask_seq, 10)) as x from t_mask_seq order by x",
+        "select concat(c, lastval(s_mask_seq)) as x from t_mask_seq order by x",
+    ] {
+        let error = refused(&mut tk, sql);
+        assert!(error.contains("masking policy cannot be preserved through mutable expression"), "{sql}: {error}");
+    }
+    assert_eq!(text(&mut tk, "select lastval(s_mask_seq)"), ["NULL"]);
+    assert_eq!(text(&mut tk, "select nextval(s_mask_seq)"), ["1"]);
+    // Go: "A bounded sequence is not exhausted by the rejected query."
+    let error = refused(&mut tk, "select concat(c, nextval(s_mask_bounded)) as x from t_mask_seq order by x");
+    assert!(error.contains("masking policy cannot be preserved through mutable expression"), "{error}");
+    assert_eq!(text(&mut tk, "select nextval(s_mask_bounded)"), ["1"]);
+    assert_eq!(text(&mut tk, "select nextval(s_mask_bounded)"), ["2"]);
+    // Go: "A sequence function next to a masked column, not combined with
+    // it, is still evaluated once for each row."
+    assert_eq!(text(&mut tk, "select c, nextval(s_mask_seq) as n from t_mask_seq order by n"), ["X 2", "X 3"]);
+    assert_eq!(text(&mut tk, "select lastval(s_mask_seq)"), ["3"]);
+    assert_eq!(text(&mut tk, "select nextval(s_mask_seq)"), ["4"]);
+}
+
+/// Go `TestMaskingPolicyUnsafeFunctionSkipsPlanCache`'s AES case (its
+/// `connection_id()` case changes the session's connection id in place,
+/// which a Rust session cannot).
+#[test]
+fn masking_policy_unsafe_function_skips_plan_cache() {
+    for instance in [false, true] {
+        let (_stack, mut tk) = open();
+        run(&mut tk, &format!("set global tidb_enable_instance_plan_cache={}", u8::from(instance)));
+        run(&mut tk, "create table unsafe_mask(id int primary key,c varchar(64))");
+        run(&mut tk, "insert into unsafe_mask values (1,'secret')");
+        // Go: "AES captures block_encryption_mode while its signature is
+        // built."
+        run(
+            &mut tk,
+            "create or replace masking policy p on unsafe_mask(c) as case when length(aes_encrypt('x','key','0123456789abcdef'))=16 then c else mask_full(c) end",
+        );
+        run(&mut tk, "prepare st from 'select c from unsafe_mask where id=?'");
+        run(&mut tk, "set @a=1");
+        for (setup, value) in [
+            ("set block_encryption_mode='aes-128-ecb'", "secret"),
+            ("set block_encryption_mode='aes-128-ofb'", "XXXXXX"),
+        ] {
+            run(&mut tk, setup);
+            assert_eq!(text(&mut tk, "execute st using @a"), [value], "{setup} instance={instance}");
+            assert_eq!(text(&mut tk, "select @@last_plan_from_cache"), ["0"], "{setup} instance={instance}");
+        }
+        run(&mut tk, "deallocate prepare st");
+    }
+}
+
+/// Go `TestMaskingPolicyUnprotectedTableKeepsNotNullFolding`.
+#[test]
+fn masking_policy_unprotected_table_keeps_not_null_folding() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table payloads(id bigint primary key clustered, k int, payload mediumblob not null, key ik(k))");
+    run(&mut tk, "insert into payloads values (1, 1, 'x')");
+    run(&mut tk, "create table policy_target(id int primary key, c varchar(20) not null)");
+    run(&mut tk, "insert into policy_target values (1, 'secret')");
+    let covering_plan = [
+        "Projection 10000.00 root  0->Column#5",
+        "└─IndexReader 10000.00 root  index:IndexFullScan",
+        "  └─IndexFullScan 10000.00 cop[tikv] table:payloads, index:ik(k) keep order:false, stats:pseudo",
+    ];
+    let query = "select payload is null from payloads force index(ik)";
+    assert_eq!(text(&mut tk, &format!("explain format='brief' {query}")), covering_plan);
+    // Go: "A policy on another table must not change the plans of
+    // unprotected tables."
+    run(&mut tk, "create masking policy p on policy_target(c) as mask_null(c) enable");
+    assert_eq!(text(&mut tk, &format!("explain format='brief' {query}")), covering_plan);
+    assert_eq!(text(&mut tk, query), ["0"]);
+    assert_eq!(text(&mut tk, "select ifnull(payload, 'y') from payloads"), ["x"]);
+    assert_eq!(text(&mut tk, "select t.x from (select payload is null x from payloads) t"), ["0"]);
+    // Go: "A NOT NULL protected column may still be masked to NULL."
+    assert_eq!(text(&mut tk, "select c is null, ifnull(c, 'masked') from policy_target"), ["1 masked"]);
+    assert_eq!(text(&mut tk, "select t.x from (select c is null x from policy_target) t"), ["1"]);
+    assert_eq!(text(&mut tk, "select c is null from policy_target join payloads on policy_target.id = payloads.id"), ["1"]);
+    // Go: "A plan cached while the table had no policy is not reused once it
+    // has one."
+    run(&mut tk, "prepare st from 'select payload is null from payloads where k = ?'");
+    run(&mut tk, "set @k = 1");
+    assert_eq!(text(&mut tk, "execute st using @k"), ["0"]);
+    assert_eq!(text(&mut tk, "execute st using @k"), ["0"]);
+    assert_eq!(text(&mut tk, "select @@last_plan_from_cache"), ["1"]);
+    run(&mut tk, "create masking policy pp on payloads(payload) as mask_null(payload) enable");
+    assert_eq!(text(&mut tk, "execute st using @k"), ["1"]);
+    assert_eq!(text(&mut tk, "select @@last_plan_from_cache"), ["0"]);
+    assert_eq!(text(&mut tk, query), ["1"]);
+}
+
+/// Go `TestMaskingPolicyRepeatedCTEReferencesTraceOnce`.
+#[test]
+fn masking_policy_repeated_cte_references_trace_once() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table t_cte_chain(id int primary key, c varchar(20))");
+    run(&mut tk, "insert into t_cte_chain values (1, 'secret')");
+    run(&mut tk, "create masking policy p on t_cte_chain(c) as mask_full(c) enable");
+    // Go: "Each CTE references its predecessor twice, so every definition is
+    // materialized and shared by two consumers. Its lineage is traced once,
+    // not once per path to it."
+    const DEPTH: usize = 12;
+    let mut with = "with c0 as (select c, concat(c, '!') d, id from t_cte_chain)".to_owned();
+    for i in 1..=DEPTH {
+        with.push_str(&format!(", c{i} as (select c, d, id from c{} union select c, d, id from c{})", i - 1, i - 1));
+    }
+    let visits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = std::sync::Arc::clone(&visits);
+    let _trace = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/planner/core/maskingTraceColumn", move |_| {
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    });
+    for (sql, expected) in [
+        (format!("select c from c{DEPTH}"), vec!["XXXXXX"]),
+        (format!("select 1 from c{DEPTH} where 'XXXXXX' in (select c from c{DEPTH})"), vec!["1"]),
+        (format!("select 1 from c{DEPTH} where 'XXXXXXX' in (select d from c{DEPTH})"), vec!["1"]),
+        (format!("select c from c{DEPTH} where 'secret!' in (select concat(c, '!') from c{DEPTH})"), vec![]),
+        (format!("select c from c{DEPTH} where 'secret!' in (select d from c{DEPTH})"), vec![]),
+        (format!("select c from c{DEPTH} where 1 in (select id from c{DEPTH})"), vec!["XXXXXX"]),
+    ] {
+        visits.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(text(&mut tk, &format!("{with} {sql}")), expected, "{sql}");
+        let count = visits.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(count < 40 * DEPTH, "{sql}: {count} visits");
+    }
+    visits.store(0, std::sync::atomic::Ordering::Relaxed);
+    let error = refused(&mut tk, &format!("{with} select d from c{DEPTH}"));
+    assert!(error.contains("masking policy cannot be preserved"), "{error}");
+    assert!(visits.load(std::sync::atomic::Ordering::Relaxed) < 40 * DEPTH);
+}
+
+/// Go `TestMaskingPolicyTypeChangingPlanCache`.
+#[test]
+fn masking_policy_type_changing_plan_cache() {
+    for instance in [false, true] {
+        let (stack, mut root) = open();
+        run(&mut root, &format!("set global tidb_enable_instance_plan_cache={}", u8::from(instance)));
+        run(&mut root, "create table type_cache(id int primary key, ti tinyint not null)");
+        run(&mut root, "insert into type_cache values (1, 1)");
+        run(&mut root, "create masking policy p on type_cache(ti) as ti + 0.5");
+        // Go: "The masked value is 1.5 and the stored one 1."
+        let run_session = |tk: &mut Session, first_hit: bool| {
+            run(tk, "use test");
+            run(
+                tk,
+                "prepare st from 'select ti in (?, ?), ti between ? and ?, x from (select ti not in (?, ?) as x from type_cache) s, type_cache'",
+            );
+            for (i, (a, b, want)) in [("1", "2", "0 1 1"), ("0", "1", "0 0 1"), ("2", "3", "0 0 1"), ("1", "2", "0 1 1")]
+                .into_iter()
+                .enumerate()
+            {
+                run(tk, &format!("set @a={a}, @b={b}"));
+                assert_eq!(text(tk, "execute st using @a, @b, @a, @b, @a, @b"), [want], "{a},{b} instance={instance}");
+                let hit = if i > 0 || first_hit { "1" } else { "0" };
+                assert_eq!(text(tk, "select @@last_plan_from_cache"), [hit], "{a},{b} instance={instance}");
+            }
+            assert_eq!(
+                text(tk, "select count(*) from type_cache where ti in (1, 2) and ti between 1 and 2"),
+                ["1"]
+            );
+        };
+        let mut first = stack.factory.open_session(session_context(2141)).unwrap();
+        run_session(&mut first, false);
+        let mut second = stack.factory.open_session(session_context(2142)).unwrap();
+        run_session(&mut second, instance);
+        // Go: "A plan cached by a closed session is still used by the
+        // others."
+        drop(first);
+        run_session(&mut second, true);
+        let mut third = stack.factory.open_session(session_context(2143)).unwrap();
+        run_session(&mut third, instance);
+    }
+}
+
+/// Go `TestMaskingPolicyPredicateCTEFallbackKeepsSeedSchema`.
+#[test]
+fn masking_policy_predicate_cte_fallback_keeps_seed_schema() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table t_cte_seed(id int primary key, c varchar(20))");
+    run(&mut tk, "insert into t_cte_seed values (1, 'secret')");
+    run(&mut tk, "create masking policy p on t_cte_seed(c) as mask_full(c) enable");
+    for union in ["union distinct", "union all"] {
+        for sql in [
+            format!("with recursive r(x) as (select concat(c, '!') from t_cte_seed {union} select x from r where false) select 1 where 'secret!' in (select x from r)"),
+            format!("with recursive r(x) as (select concat(c, '!') from t_cte_seed {union} select x from r where false) select 1 where 'secret!' in (select x from r) and 'secret!' = any (select x from r)"),
+            format!("with recursive r(x, n) as (select concat(c, '!'), 1 from t_cte_seed {union} select x, n + 1 from r where n < 3) select count(*) from r where x in (select x from r) having 'secret!' in (select x from r)"),
+            format!("with recursive r(x, y) as (select concat(c, '!'), concat(id, c) from t_cte_seed {union} select x, y from r where false) select 1 where ('secret!', '1secret') in (select x, y from r)"),
+            format!("with recursive r(x) as (select concat(c, '!') from t_cte_seed {union} select x from r where false), s(z) as (select x from r {union} select z from s where false) select 1 where 'secret!' in (select z from s)"),
+        ] {
+            assert_eq!(text(&mut tk, &sql).len(), 1, "{sql}");
+        }
+    }
+    let recursive = "with recursive r(x, n) as (select concat(c, '!'), 1 from t_cte_seed union distinct select x, n + 1 from r where n < 3) ";
+    assert_eq!(
+        text(&mut tk, &format!("{recursive}select n from r where 'secret!' in (select x from r) order by n")),
+        ["1", "2", "3"]
+    );
+    let error = refused(&mut tk, &format!("{recursive}select x from r where 'secret!' in (select x from r)"));
+    assert!(error.contains("masking policy cannot be preserved through recursive CTE"), "{error}");
+    // Go: "A materialized CTE: a derived seed result keeps its original value
+    // in the predicate, while its other column still carries the policy."
+    run(&mut tk, "set tidb_opt_force_inline_cte=0");
+    let sql = "with x as (select concat(c, '!') y, c from t_cte_seed) select count(*) from x where 'secret!' in (select y from x) and 'XXXXXX' in (select c from x)";
+    let plan = text(&mut tk, &format!("explain format='brief' {sql}"));
+    assert!(plan.iter().any(|row| row.contains("CTE")), "{plan:?}");
+    assert_eq!(text(&mut tk, sql), ["1"]);
+    assert_eq!(
+        text(&mut tk, "with x as (select concat(c, '!') y, id from t_cte_seed) select id from x where 'secret!' in (select y from x)"),
+        ["1"]
+    );
+    assert_eq!(
+        text(&mut tk, "with x as (select concat(c, '!') y, c from t_cte_seed) select c from x where 'secret!' in (select y from x)"),
+        ["XXXXXX"]
+    );
+    assert!(text(&mut tk, "with x as (select concat(c, '!') y, c from t_cte_seed) select c from x where 'secret' in (select c from x)").is_empty());
+    assert_eq!(
+        text(&mut tk, "with x as (select c from t_cte_seed) select c from x where 'XXXXXX' in (select c from x)"),
+        ["XXXXXX"]
+    );
+}
+
+/// Go `TestMaskingPolicyScalarSubqueryClauses`.
+#[test]
+fn masking_policy_scalar_subquery_clauses() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table t_scalar(id int primary key, c varchar(10))");
+    run(&mut tk, "insert into t_scalar values (1, 'secret'), (2, 'hidden')");
+    run(&mut tk, "create masking policy p_scalar on t_scalar(c) as mask_full(c) enable");
+    for sql in [
+        "select (select id from t_scalar order by id limit 1), (select c from t_scalar where id = 1)",
+        "select concat((select id from t_scalar order by id limit 1), (select c from t_scalar where id = 1))",
+        "select (select max(id) from t_scalar having max(id) > 0), (select c from t_scalar where id = 1)",
+    ] {
+        let error = refused(&mut tk, sql);
+        assert!(error.contains("masking policy cannot be preserved through scalar subquery"), "{sql}: {error}");
+    }
+    // Go: "Nested clauses must not turn a predicate subquery into a
+    // result-field check."
+    assert_eq!(
+        text(&mut tk, "select id from t_scalar where id = (select id from t_scalar order by id limit 1) and c <> (select c from t_scalar where id = 1)"),
+        ["1"]
+    );
+    assert_eq!(text(&mut tk, "select (select id from t_scalar order by id limit 1), (select max(id) from t_scalar)"), ["1 2"]);
+    // Go: "Values stored or returned outside a SELECT result are masked by
+    // the subquery itself."
+    run(&mut tk, "create table t_scalar_dst(id int primary key, c varchar(10))");
+    run(&mut tk, "insert into t_scalar_dst values (1, 'x'), (2, 'y')");
+    run(&mut tk, "set @v = (select c from t_scalar where id = 1)");
+    assert_eq!(text(&mut tk, "select @v"), ["XXXXXX"]);
+    run(&mut tk, "do (@z := (select concat(c, '!') from t_scalar where id = 1))");
+    assert_eq!(text(&mut tk, "select @z"), ["XXXXXX!"]);
+    run(&mut tk, "update t_scalar_dst set c = (select c from t_scalar where id = 1) where id = 1");
+    run(&mut tk, "insert into t_scalar_dst values (3, (select c from t_scalar where id = 2))");
+    run(&mut tk, "insert into t_scalar_dst values (2, 'z') on duplicate key update c = (select c from t_scalar where id = 1)");
+    assert_eq!(text(&mut tk, "select id, c from t_scalar_dst order by id"), ["1 XXXXXX", "2 XXXXXX", "3 XXXXXX"]);
+    // Go: "An error raised while storing a masked value must not reveal the
+    // original value."
+    let error = refused(&mut tk, "update t_scalar_dst set id = (select c from t_scalar where id = 1) where id = 1");
+    assert!(!error.contains("secret"), "{error}");
+    // Go: "A predicate subquery nested in a value subquery compares its
+    // masked result."
+    run(&mut tk, "set @w = (select c from t_scalar where id = 1 and c <> (select c from t_scalar where id = 1))");
+    assert_eq!(text(&mut tk, "select @w"), ["XXXXXX"]);
+    // Go: "EXISTS, IN and quantified subqueries do not pass the value context
+    // to their inner query blocks."
+    run(&mut tk, "set @e = exists(select 1 from t_scalar where c = (select c from t_scalar where id = 1))");
+    run(&mut tk, "set @i = 1 in (select id from t_scalar where c = (select c from t_scalar where id = 1))");
+    run(&mut tk, "set @a = 1 = any(select id from t_scalar where c = (select c from t_scalar where id = 1))");
+    assert_eq!(text(&mut tk, "select @e, @i, @a"), ["0 0 0"]);
+    run(&mut tk, "update t_scalar_dst set id = 10 + exists(select 1 from t_scalar where c = (select c from t_scalar where id = 1)) where id = 3");
+    assert_eq!(text(&mut tk, "select id from t_scalar_dst where id > 3"), ["10"]);
+}
+
+/// Go `buildSet` rewrites a value over a one-row dual with an empty schema,
+/// so an EXISTS or IN subquery in `SET @v = ...` is evaluated like any other
+/// (pinned by `./gorun-master`); the dual had no schema here, and an IN's
+/// result marker was not resolved.
+#[test]
+fn set_assigns_exists_and_in_subqueries() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table pt(id int primary key, c varchar(10))");
+    run(&mut tk, "insert into pt values (1, 'secret')");
+    run(&mut tk, "set @e = exists(select 1 from pt where c = 'secret')");
+    run(&mut tk, "set @n = exists(select 1 from pt where c = 'x')");
+    run(&mut tk, "set @i = 1 in (select id from pt)");
+    run(&mut tk, "set @j = 2 in (select id from pt where c = (select c from pt where id = 1))");
+    assert_eq!(text(&mut tk, "select @e, @n, @i, @j"), ["1 0 1 0"]);
+}
