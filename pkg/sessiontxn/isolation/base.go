@@ -529,7 +529,7 @@ func (p *baseTxnContextProvider) SetOptionsOnTxnActive(txn kv.Transaction) {
 		txn.SetOption(kv.LoadBasedReplicaReadThreshold, sessVars.LoadBasedReplicaReadThreshold)
 	}
 
-	txn.SetOption(kv.CommitHook, func(info string, _ error) { sessVars.LastTxnInfo = info })
+	txn.SetOption(kv.CommitHook, func(info string, _ error) { sessVars.SetLastTxnInfo(info) })
 	txn.SetOption(kv.EnableAsyncCommit, sessVars.EnableAsyncCommit)
 	txn.SetOption(kv.Enable1PC, sessVars.Enable1PC)
 	if sessVars.DiskFullOpt != kvrpcpb.DiskFullOpt_NotAllowedOnFull {

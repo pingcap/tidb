@@ -531,7 +531,10 @@ func (a *ExecStmt) PointGet(ctx context.Context) (*recordSet, error) {
 	}
 
 	// Extract trace ID from context to store in recordSet for lazy execution
-	traceID := tikvtrace.TraceIDFromContext(ctx)
+	var traceID []byte
+	if traceevent.IsAnyEnabled() {
+		traceID = tikvtrace.TraceIDFromContext(ctx)
+	}
 
 	return &recordSet{
 		executor:   executor,
@@ -864,7 +867,10 @@ func (a *ExecStmt) Exec(ctx context.Context) (rs sqlexec.RecordSet, err error) {
 	}
 
 	// Extract trace ID from context to store in recordSet for lazy execution
-	traceID := tikvtrace.TraceIDFromContext(ctx)
+	var traceID []byte
+	if traceevent.IsAnyEnabled() {
+		traceID = tikvtrace.TraceIDFromContext(ctx)
+	}
 
 	return &recordSet{
 		executor:   e,

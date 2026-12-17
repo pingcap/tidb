@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"encoding/json"
 	"maps"
 	"math"
 	"math/rand"
@@ -1498,7 +1499,10 @@ type SessionVars struct {
 	ShardAllocateStep int64
 
 	// LastTxnInfo keeps track the info of last committed transaction.
-	LastTxnInfo string
+	LastTxnInfo        string
+	lastTxnInfoLazy    bool
+	lastTxnInfoScope   string
+	lastTxnInfoStartTS uint64
 
 	// LastQueryInfo keeps track the info of last query.
 	LastQueryInfo sessionstates.QueryInfo
@@ -3336,6 +3340,47 @@ func (s *SessionVars) GetHypoIndexTableInfo(dbName string, tblInfo *model.TableI
 	return hypoTblInfo, indexes
 }
 
+type lazyTxnInfoPayload struct {
+	TxnScope            string `json:"txn_scope"`
+	StartTS             uint64 `json:"start_ts"`
+	CommitTS            uint64 `json:"commit_ts"`
+	TxnCommitMode       string `json:"txn_commit_mode"`
+	AsyncCommitFallback bool   `json:"async_commit_fallback"`
+	OnePCFallback       bool   `json:"one_pc_fallback"`
+	ErrMsg              string `json:"error,omitempty"`
+	Pipelined           bool   `json:"pipelined"`
+	FlushWaitMs         int64  `json:"flush_wait_ms"`
+}
+
+// SetPendingLastTxnInfo records pending transaction info without allocating or encoding JSON eagerly.
+func (s *SessionVars) SetPendingLastTxnInfo(scope string, startTS uint64) {
+	s.LastTxnInfo = ""
+	s.lastTxnInfoScope = scope
+	s.lastTxnInfoStartTS = startTS
+	s.lastTxnInfoLazy = true
+}
+
+// SetLastTxnInfo stores an encoded LastTxnInfo JSON payload.
+func (s *SessionVars) SetLastTxnInfo(info string) {
+	s.LastTxnInfo = info
+	s.lastTxnInfoLazy = false
+}
+
+// GetLastTxnInfo returns the encoded LastTxnInfo JSON payload, materializing it on demand.
+func (s *SessionVars) GetLastTxnInfo() string {
+	if s.lastTxnInfoLazy && s.LastTxnInfo == "" {
+		b, err := json.Marshal(lazyTxnInfoPayload{
+			TxnScope: s.lastTxnInfoScope,
+			StartTS:  s.lastTxnInfoStartTS,
+		})
+		if err == nil {
+			s.LastTxnInfo = string(b)
+		}
+		s.lastTxnInfoLazy = false
+	}
+	return s.LastTxnInfo
+}
+
 // EncodeSessionStates saves session states into SessionStates.
 func (s *SessionVars) EncodeSessionStates(_ context.Context, sessionStates *sessionstates.SessionStates) (err error) {
 	// Encode user-defined variables.
@@ -3354,7 +3399,7 @@ func (s *SessionVars) EncodeSessionStates(_ context.Context, sessionStates *sess
 	sessionStates.PreparedStmtID = s.preparedStmtID
 	sessionStates.Status = s.status.Load()
 	sessionStates.CurrentDB = s.CurrentDB
-	sessionStates.LastTxnInfo = s.LastTxnInfo
+	sessionStates.LastTxnInfo = s.GetLastTxnInfo()
 	if s.LastQueryInfo.StartTS != 0 {
 		sessionStates.LastQueryInfo = &s.LastQueryInfo
 	}
@@ -3389,7 +3434,7 @@ func (s *SessionVars) DecodeSessionStates(_ context.Context, sessionStates *sess
 	s.preparedStmtID = sessionStates.PreparedStmtID
 	s.status.Store(sessionStates.Status)
 	s.CurrentDB = sessionStates.CurrentDB
-	s.LastTxnInfo = sessionStates.LastTxnInfo
+	s.SetLastTxnInfo(sessionStates.LastTxnInfo)
 	if sessionStates.LastQueryInfo != nil {
 		s.LastQueryInfo = *sessionStates.LastQueryInfo
 	}
