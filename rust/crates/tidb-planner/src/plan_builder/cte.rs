@@ -522,6 +522,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     fn build_cte(&mut self, cte: &Cte, is_recursive: bool, index: usize) -> Result<(), PlanError> {
         let save_building_cte = self.building_cte;
         self.building_cte = true;
+        // Go: "Building the CTE body marks b.isCTE. A body without a FROM
+        // clause never resets it, so the enclosing query would skip AT
+        // RESULT masking."
+        let save_is_cte = self.is_cte;
         let result = if is_recursive {
             // "buildingRecursivePartForCTE likes a stack. ... We need a stack
             // because we need to handle the nested recursive CTE, and
@@ -540,6 +544,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 })
         };
         self.building_cte = save_building_cte;
+        self.is_cte = save_is_cte;
         result
     }
 
@@ -1217,7 +1222,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .as_ref()
             .ok_or_else(|| PlanError::internal("an inlined CTE has no recorded body"))?;
         let outer_next_qb_offset = std::mem::replace(&mut self.next_qb_offset, cte.qb_offset_start);
+        // Go: `oldIsCTE := b.isCTE; b.isCTE = true; defer` -- the body
+        // skips masking, and the reference's enclosing query must not.
+        let old_is_cte = std::mem::replace(&mut self.is_cte, true);
         let built = self.build_query_stmt(query, true);
+        self.is_cte = old_is_cte;
         self.next_qb_offset = outer_next_qb_offset;
         let mut plan = built?;
         self.handle_helper.pop_map();

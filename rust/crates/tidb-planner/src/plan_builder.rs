@@ -793,6 +793,11 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     /// whose values are stored or returned without a final SELECT projection
     /// (SET, DO, UPDATE assignments, INSERT values).
     pub(crate) mask_scalar_subquery_value: usize,
+    /// Go `scalarSubqueryClause`: "set while an expression is rewritten
+    /// outside the clause that uses its value, such as the arguments of
+    /// aggregate and window functions"; scalar subqueries are classified by
+    /// it instead of `cur_clause`.
+    pub(crate) scalar_subquery_clause: Option<ClauseCode>,
     /// Go `comparedSubquery`: the fields of the subquery being built are only
     /// compared by an UPDATE or DELETE, not displayed.
     pub(crate) compared_subquery: bool,
@@ -1991,6 +1996,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             masking_sources: None,
             preserve_masking_dependencies: std::cell::Cell::new(false),
             mask_scalar_subquery_value: 0,
+            scalar_subquery_clause: None,
             masking_source_plans: std::collections::HashSet::new(),
             pending_state_writes: std::cell::RefCell::new(Vec::new()),
             masking_outer_plans: Vec::new(),
@@ -3373,10 +3379,15 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         // of the outer statement" and "UPDATE and DELETE only compare or sort
         // by the subqueries outside their assignments".
         let saved_value_ctx = std::mem::replace(&mut self.mask_scalar_subquery_value, 0);
+        // Go: `useClause` is `scalarSubqueryClause` when set; the inner
+        // block classifies its own subqueries (`enterScalarSubqueryClause(
+        // unknowClause)`).
+        let use_clause = self.scalar_subquery_clause.unwrap_or(parent_clause);
+        let saved_scalar_clause = self.scalar_subquery_clause.take();
         let saved_compared_subquery = self.compared_subquery;
         self.compared_subquery = self.in_update_or_delete_stmt
             && saved_value_ctx == 0
-            && (parent_clause != ClauseCode::FieldList || saved_compared_subquery);
+            && (use_clause != ClauseCode::FieldList || saved_compared_subquery);
         // Go `buildSubquery` builds the query through `buildResultSetNode`.
         let saved_building_result_set_node = std::mem::replace(&mut self.building_result_set_node, true);
         // The subquery's blocks check their own state writes; what they
@@ -3404,6 +3415,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         self.sub_query_hint_flags = old_hint_flags;
         self.sub_query_ctx = old_sub_query_ctx;
         self.mask_scalar_subquery_value = saved_value_ctx;
+        self.scalar_subquery_clause = saved_scalar_clause;
         self.compared_subquery = saved_compared_subquery;
         self.reset_cte_check_for_subquery(&modified_ctes);
         self.outer_schemas.pop();
@@ -6911,7 +6923,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             && !self.building_cte
             && !self.building_result_set_node
         {
-            plan = self.build_final_projection_with_masking(plan, old_len)?;
+            plan = self.build_final_projection_with_masking(plan, old_len, None)?;
         }
         Ok((plan, self.get_opt_flag()))
     }

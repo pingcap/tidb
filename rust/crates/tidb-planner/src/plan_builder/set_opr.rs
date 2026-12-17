@@ -742,7 +742,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // use original values. For CTEs and derived tables, we skip
             // masking here because they should preserve original values for
             // correct outer filtering/joining."
-            set_opr_plan = self.build_final_projection_with_masking(set_opr_plan, old_len)?;
+            set_opr_plan = self.build_final_projection_with_masking(set_opr_plan, old_len, None)?;
         }
         Ok(self.try_to_build_sequence(current_layer_ctes, set_opr_plan))
     }

@@ -1696,7 +1696,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
 
         let mut new_args = Vec::with_capacity(args.len());
         for arg in args {
-            let (lowered_plan, built) = self.rewrite_window_operand(plan, arg, markers)?;
+            // Go: "curClause may be HAVING here, but a window function is a
+            // result."
+            let saved = self.scalar_subquery_clause.replace(ClauseCode::FieldList);
+            let rewritten = self.rewrite_window_operand(plan, arg, markers);
+            self.scalar_subquery_clause = saved;
+            let (lowered_plan, built) = rewritten?;
             plan = lowered_plan;
             match &built {
                 Expression::Constant(_) => {

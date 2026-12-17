@@ -795,3 +795,600 @@ fn masking_policy_explain_for_connection() {
         assert!(out.contains("secret"), "{format}: {out}");
     }
 }
+
+/// Go `TestMaskingPolicyCaseFoldingWithoutPolicies`.
+#[test]
+fn masking_policy_case_folding_without_policies() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table t_case(id int primary key)");
+    run(&mut tk, "insert into t_case values (1), (2)");
+    let sql = "select id from t_case where id = case when 1 then 1 else sleep(0) end";
+    assert_eq!(text(&mut tk, sql), ["1"]);
+    let plan = text(&mut tk, &format!("explain format='brief' {sql}"));
+    assert!(plan[0].contains("Point_Get"), "{plan:?}");
+}
+
+/// Go `TestMaskingBuiltinNullableParameters`.
+#[test]
+fn masking_builtin_nullable_parameters() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table t_nullable(c varchar(20) not null, d date not null)");
+    run(&mut tk, "insert into t_nullable values ('secret', '2001-02-03')");
+    for expr in [
+        "mask_partial(c, 0, 0, NULL)",
+        "mask_partial(c, NULL, 0, '*')",
+        "mask_partial(c, 0, NULL, '*')",
+        "mask_date(d, NULL)",
+    ] {
+        assert_eq!(text(&mut tk, &format!("select {expr} is null from t_nullable")), ["1"], "{expr}");
+        assert_eq!(text(&mut tk, &format!("select c from t_nullable where {expr} is null")), ["secret"], "{expr}");
+    }
+}
+
+/// Go `TestMaskingPolicyIfnullFallback`.
+#[test]
+fn masking_policy_ifnull_fallback() {
+    let (_stack, mut tk) = open();
+    for declaration in ["not null", "null"] {
+        run(&mut tk, &format!("create table ifnull_source(c varchar(20) {declaration})"));
+        run(&mut tk, "insert into ifnull_source values('secret')");
+        assert_eq!(text(&mut tk, "select ifnull(c,'fallback') from ifnull_source"), ["secret"]);
+        run(&mut tk, "create masking policy p on ifnull_source(c) as mask_null(c)");
+        assert_eq!(text(&mut tk, "select ifnull(c,'fallback') from ifnull_source"), ["fallback"], "{declaration}");
+        run(&mut tk, "drop table ifnull_source");
+    }
+}
+
+/// Go `TestMaskingPolicyMaterializedCTEPredicateUnion`.
+#[test]
+fn masking_policy_materialized_cte_predicate_union() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "set tidb_opt_force_inline_cte=0");
+    run(&mut tk, "create table cte_predicate(c varchar(20))");
+    run(&mut tk, "insert into cte_predicate values ('secret')");
+    run(&mut tk, "create masking policy p on cte_predicate(c) as mask_full(c)");
+    let query = "with x as (select c from cte_predicate) select 'XXXXXX' in (select c from x union all select 'public') from x";
+    let plan = text(&mut tk, &format!("explain format='brief' {query}"));
+    assert!(plan.iter().any(|row| row.contains("CTE")), "{plan:?}");
+    assert_eq!(text(&mut tk, query), ["1"]);
+    assert_eq!(
+        text(&mut tk, "with x as (select c from cte_predicate) select 'secret' in (select c from x union all select 'public') from x"),
+        ["0"]
+    );
+    run(&mut tk, "set tidb_opt_force_inline_cte=1");
+    assert_eq!(text(&mut tk, query), ["1"]);
+}
+
+/// Go `TestMaskingPolicyDerivedRollup`.
+#[test]
+fn masking_policy_derived_rollup() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table rollup_source(c varchar(20))");
+    run(&mut tk, "insert into rollup_source values('secret'),(null)");
+    run(&mut tk, "create masking policy p on rollup_source(c) as mask_full(c)");
+    for (grouping, expected) in [
+        ("d", vec!["NULL 1", "NULL 2", "XXXXXX! 1"]),
+        ("d,d", vec!["NULL 1", "NULL 1", "NULL 2", "XXXXXX! 1", "XXXXXX! 1"]),
+    ] {
+        let query = format!(
+            "select d,count(*) from (select concat(c,'!') as d from rollup_source) s group by {grouping} with rollup"
+        );
+        assert_eq!(sorted(&mut tk, &query), expected, "{grouping}");
+    }
+}
+
+/// Go `TestMaskingPolicyNullableCastSubstitution`.
+#[test]
+fn masking_policy_nullable_cast_substitution() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table nullable_cast(c varchar(20) not null)");
+    run(&mut tk, "insert into nullable_cast values ('42')");
+    run(&mut tk, "create masking policy p on nullable_cast(c) as mask_null(c)");
+    for expr in ["c + 1", "cast(c as signed)", "cast(c as decimal(10,2)) + 1", "cast(c as double) + 1"] {
+        let sql = format!(
+            "select {expr}, ({expr}) is null, ({expr}) is not null, if(({expr}) is null, 'yes', 'no'), case when ({expr}) is null then 'yes' else 'no' end from nullable_cast"
+        );
+        assert_eq!(text(&mut tk, &sql), ["NULL 1 0 yes yes"], "{expr}");
+    }
+    assert_eq!(text(&mut tk, "select (c + 1) is null from nullable_cast where c + 1 = 43"), ["1"]);
+    assert_eq!(text(&mut tk, "select (v + 1) is null from (select c as v from nullable_cast) d"), ["1"]);
+    run(&mut tk, "prepare st from 'select c + 1, (c + 1) is null from nullable_cast'");
+    for _ in 0..2 {
+        assert_eq!(text(&mut tk, "execute st"), ["NULL 1"]);
+    }
+}
+
+/// Go `TestMaskingPolicyExprCacheSQLMode`.
+#[test]
+fn masking_policy_expr_cache_sql_mode() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "set sql_mode=''");
+    run(&mut tk, "create table mode_mask(id int primary key,c bigint unsigned)");
+    run(&mut tk, "insert into mode_mask values (1,1)");
+    run(&mut tk, "create masking policy p on mode_mask(c) as c-2");
+    run(&mut tk, "prepare st from 'select c from mode_mask where id=?'");
+    run(&mut tk, "set @a=1");
+    let error = refused(&mut tk, "execute st using @a");
+    assert!(error.contains("out of range"), "{error}");
+    run(&mut tk, "set sql_mode='NO_UNSIGNED_SUBTRACTION'");
+    for _ in 0..2 {
+        assert_eq!(text(&mut tk, "execute st using @a"), ["-1"]);
+    }
+    assert_eq!(text(&mut tk, "select @@last_plan_from_cache"), ["1"]);
+}
+
+/// Go `TestMaskingPolicyUsingNaturalJoin`.
+#[test]
+fn masking_policy_using_natural_join() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table t_common(c varchar(20))");
+    run(&mut tk, "insert into t_common values ('secret')");
+    run(&mut tk, "create masking policy p on t_common(c) as mask_full(c)");
+    for sql in [
+        "select l.c,r.c from t_common l join t_common r using(c)",
+        "select l.c,r.c from t_common l natural join t_common r",
+        "select l.c,r.c from t_common l left join t_common r using(c)",
+        "select l.c,r.c from t_common l right join t_common r using(c)",
+        "select l.c,r.c from t_common l join t_common r using(c) where r.c='secret'",
+    ] {
+        assert_eq!(text(&mut tk, sql), ["XXXXXX XXXXXX"], "{sql}");
+    }
+    assert_eq!(text(&mut tk, "select r.* from t_common l join t_common r using(c)"), ["XXXXXX"]);
+    assert_eq!(text(&mut tk, "select concat(r.c,'!') from t_common l join t_common r using(c)"), ["XXXXXX!"]);
+}
+
+/// Go `TestMaskingPolicyOuterJoinNullExtension`.
+#[test]
+fn masking_policy_outer_join_null_extension() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table join_l(id int primary key)");
+    run(&mut tk, "create table join_r(id int primary key,c varchar(20))");
+    run(&mut tk, "insert into join_l values(1),(2),(3)");
+    run(&mut tk, "insert into join_r values(1,'secret'),(3,null)");
+    run(&mut tk, "create masking policy p on join_r(c) as mask_full(c)");
+    for from in [
+        "join_l l left join (select id,concat_ws('',c,'!') as d from join_r) s on l.id=s.id",
+        "(select id,concat_ws('',c,'!') as d from join_r) s right join join_l l on l.id=s.id",
+    ] {
+        assert_eq!(text(&mut tk, &format!("select l.id,s.d from {from} order by l.id")), ["1 XXXXXX!", "2 NULL", "3 !"], "{from}");
+        assert_eq!(
+            text(&mut tk, &format!("select l.id,ifnull(s.d,'missing') from {from} order by l.id")),
+            ["1 XXXXXX!", "2 missing", "3 !"],
+            "{from}"
+        );
+    }
+    // Go: "Expressions written above the join still evaluate for unmatched
+    // rows."
+    assert_eq!(
+        text(&mut tk, "select l.id,concat_ws('',r.c,'!') from join_l l left join join_r r on l.id=r.id order by l.id"),
+        ["1 XXXXXX!", "2 !", "3 !"]
+    );
+}
+
+/// Go `TestMaskingPolicyUserVariableNotCached`.
+#[test]
+fn masking_policy_user_variable_not_cached() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table var_mask(id int primary key,c varchar(64))");
+    run(&mut tk, "insert into var_mask values (1,'secret')");
+    run(&mut tk, "set @unmask=1");
+    run(&mut tk, "create masking policy p on var_mask(c) as case when @unmask=1 then c else mask_full(c) end");
+    // Go: "The outer query marks @unmask as readonly for this statement. The
+    // policy must keep its dependency rather than cache that statement's
+    // value."
+    assert_eq!(text(&mut tk, "select c from var_mask where id=@unmask"), ["secret"]);
+    run(&mut tk, "set @unmask=0");
+    assert_eq!(text(&mut tk, "select c from var_mask where id=1"), ["XXXXXX"]);
+    run(&mut tk, "prepare st from 'select c from var_mask where id=?'");
+    run(&mut tk, "set @a=1");
+    for _ in 0..2 {
+        assert_eq!(text(&mut tk, "execute st using @a"), ["XXXXXX"]);
+        assert_eq!(text(&mut tk, "select @@last_plan_from_cache"), ["0"]);
+    }
+}
+
+/// Go `TestMaskingPolicyAfterCTEWithoutFrom`.
+#[test]
+fn masking_policy_after_cte_without_from() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table t_cte_flag(id int primary key, c varchar(20))");
+    run(&mut tk, "insert into t_cte_flag values (1,'secret')");
+    run(&mut tk, "create masking policy p on t_cte_flag(c) as mask_full(c)");
+    // Go: "A WITH clause whose body has no FROM clause must not leave the
+    // builder in 'building a CTE' state: the enclosing query still masks
+    // its result."
+    for sql in [
+        "select c, (with x as (select 1) select 1) from t_cte_flag",
+        "select c, (with x as (select 1) select * from x) from t_cte_flag",
+        "select c, (with x as (select 1), y as (select 2) select 1) from t_cte_flag",
+        "select c, (with recursive x as (select 1 union all select 1 from x where false) select 1) from t_cte_flag",
+    ] {
+        assert_eq!(text(&mut tk, sql), ["XXXXXX 1"], "{sql}");
+    }
+    assert_eq!(text(&mut tk, "select c from t_cte_flag where id in (with x as (select 1) select 1)"), ["XXXXXX"]);
+    assert_eq!(text(&mut tk, "select c from t_cte_flag where exists (with x as (select 1) select 1)"), ["XXXXXX"]);
+    assert_eq!(text(&mut tk, "with x as (select 1) select c from t_cte_flag"), ["XXXXXX"]);
+}
+
+/// Go `TestMaskingPolicyMultiSchemaRename`, with the default schema cache
+/// size (Go also runs it with the cache off, `SchemaCacheSize` 0).
+#[test]
+fn masking_policy_multi_schema_rename() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table t_multi(c varchar(64))");
+    run(&mut tk, "insert into t_multi values ('secret')");
+    run(&mut tk, "create masking policy p on t_multi(c) as mask_full(c) enable");
+    assert_eq!(text(&mut tk, "select c from t_multi"), ["XXXXXX"]);
+    run(&mut tk, "alter table t_multi change column c d varchar(64), add column x int");
+    assert_eq!(text(&mut tk, "select d from t_multi"), ["XXXXXX"]);
+    run(&mut tk, "alter table t_multi modify masking policy p set expression = mask_partial(d, 1, 1, '*')");
+    assert_eq!(text(&mut tk, "select d from t_multi"), ["s****t"]);
+}
+
+/// Go `TestMaskingPolicyLoadFailureBlocksQueries`.
+#[test]
+fn masking_policy_load_failure_blocks_queries() {
+    // Go: "Exercise the lazy fallback with a cold cache instead of the cache
+    // warmed by Reload."
+    let _skip = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/infoschema/issyncer/skipLoadMaskingPolicies",
+        "return(true)",
+    );
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table t_load(id int primary key, c varchar(64))");
+    run(&mut tk, "insert into t_load values (1, 'secret')");
+    run(&mut tk, "create masking policy p on t_load(c) as mask_full(c) enable");
+    {
+        let _error = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/infoschema/mockLoadMaskingPoliciesError",
+            "return(true)",
+        );
+        for sql in [
+            "select c from t_load where id=1",
+            "select c from t_load order by id",
+            "show masking policies for t_load",
+            "show create table t_load",
+            "alter table t_load modify column c varchar(100)",
+            "select id from t_load where c = (select c from t_load where id = 1)",
+            "select id from t_load where 'secret' in (select c from t_load)",
+        ] {
+            let error = refused(&mut tk, sql);
+            assert!(error.contains("mock masking policy load error"), "{sql}: {error}");
+        }
+    }
+    assert_eq!(text(&mut tk, "select c from t_load where id=1"), ["XXXXXX"]);
+}
+
+/// Go `TestMaskingPolicyViewCastBeforePolicy`.
+#[test]
+fn masking_policy_view_cast_before_policy() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table t_vc(id int primary key, c varchar(1))");
+    run(&mut tk, "insert into t_vc values (1, null)");
+    run(&mut tk, "create view v_before as select cast(c as char) a, cast(c as char(3)) b, convert(c, char) d from t_vc");
+    let definition = displayed(rows(&mut tk, "show create view v_before")).remove(0).remove(1);
+    assert!(definition.contains("CAST(`c` AS CHAR) AS `a`"), "{definition}");
+    assert!(definition.contains("CAST(`c` AS CHAR(3)) AS `b`"), "{definition}");
+    assert!(!definition.contains("CHAR(1)"), "{definition}");
+    run(&mut tk, "create masking policy p on t_vc(c) as 'Alphabet' enable");
+    run(&mut tk, "create view v_after as select cast(c as char) a, cast(c as char(3)) b, convert(c, char) d from t_vc");
+    for view in ["v_before", "v_after"] {
+        assert_eq!(text(&mut tk, &format!("select a, b, d from {view}")), ["Alphabet Alp Alphabet"], "{view}");
+    }
+    // Go: "Without a policy, the view follows a column that becomes longer."
+    run(&mut tk, "alter table t_vc drop masking policy p");
+    run(&mut tk, "alter table t_vc modify c varchar(12)");
+    run(&mut tk, "update t_vc set c = 'Alphabet'");
+    assert_eq!(text(&mut tk, "select a, b, d from v_before"), ["Alphabet Alp Alphabet"]);
+}
+
+/// Go `TestMaskingPolicyCollationSubstitution`.
+#[test]
+fn masking_policy_collation_substitution() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table t_collation(c varchar(20) collate utf8mb4_bin)");
+    run(&mut tk, "insert into t_collation values ('secret')");
+    run(&mut tk, "create masking policy p on t_collation(c) as _utf8mb4'X' collate utf8mb4_general_ci");
+    assert_eq!(text(&mut tk, "select c from t_collation"), ["X"]);
+    // Go: "An expression over the column is built for the value its policy
+    // returns: the result has the policy's collation, and a comparison in the
+    // select list is case-insensitive as that collation is."
+    assert_eq!(
+        text(&mut tk, "select collation(c), concat(c, '!'), collation(concat(c, '!')) from t_collation"),
+        ["utf8mb4_general_ci X! utf8mb4_general_ci"]
+    );
+    assert_eq!(
+        text(&mut tk, "select c = 'x', c = 'X', concat(c, '!') = 'x!', c in ('x', 'y'), c between 'w' and 'x' from t_collation"),
+        ["1 1 1 1 1"]
+    );
+    assert_eq!(text(&mut tk, "select x from (select c = 'x' as x from t_collation) s"), ["1"]);
+    // Go: "A predicate compares the stored value with the column's binary
+    // collation."
+    assert_eq!(text(&mut tk, "select count(*) from t_collation where c = 'secret'"), ["1"]);
+    assert_eq!(text(&mut tk, "select count(*) from t_collation where c = 'SECRET'"), ["0"]);
+    assert_eq!(text(&mut tk, "select count(*) from t_collation where c = 'x'"), ["0"]);
+    // Go: "Without the policy the same select-list comparison is binary."
+    run(&mut tk, "alter table t_collation disable masking policy p");
+    assert_eq!(text(&mut tk, "select collation(c), c = 'SECRET', c = 'secret' from t_collation"), ["utf8mb4_bin 0 1"]);
+}
+
+/// Go `TestMaskingPolicyPredicateUsingJoinRedundantColumn`.
+#[test]
+fn masking_policy_predicate_using_join_redundant_column() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table t_using_a(id int primary key, c varchar(20))");
+    run(&mut tk, "create table t_using_b(id int primary key, c varchar(20))");
+    run(&mut tk, "insert into t_using_a values (1,'secret')");
+    run(&mut tk, "insert into t_using_b values (1,'secret')");
+    run(&mut tk, "create table t_using_probe(id int primary key, c varchar(20))");
+    run(&mut tk, "insert into t_using_probe values (1,'secret'),(2,'XXXXXX')");
+    run(&mut tk, "create masking policy p on t_using_b(c) as mask_full(c)");
+    // Go: "The UNION branch projects the side of the common column that the
+    // join keeps only in its full schema. The predicate still compares the
+    // masked value, as it does without the UNION."
+    for sql in [
+        "select id from t_using_probe where c in (select b.c from t_using_a a join t_using_b b using (c)) order by id",
+        "select id from t_using_probe where c in (select b.c from t_using_a a join t_using_b b using (c) union all select 'public') order by id",
+        "select id from t_using_probe where c in (select b.c from t_using_a a natural join t_using_b b union all select 'public') order by id",
+        "select id from t_using_probe where c in (select 'public' union all select b.c from t_using_a a join t_using_b b using (id, c) where a.id > 0) order by id",
+        "select id from t_using_probe where c in (select b.c from t_using_a a join t_using_b b using (id) union all select 'public') order by id",
+    ] {
+        assert_eq!(text(&mut tk, sql), ["2"], "{sql}");
+    }
+}
+
+/// Go `TestMaskingPolicyViewWithShadowingTemporaryTable`.
+#[test]
+fn masking_policy_view_with_shadowing_temporary_table() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table t_shadow(id int primary key, c varchar(20))");
+    run(&mut tk, "insert into t_shadow values (1,'secret')");
+    run(&mut tk, "create masking policy p on t_shadow(c) as mask_full(c)");
+    run(&mut tk, "create view v_shadow as select id, c from t_shadow");
+    run(&mut tk, "create table t_shadow_dst(c varchar(20))");
+    run(&mut tk, "insert into t_shadow_dst values ('secret'),('XXXXXX')");
+    let check = |tk: &mut Session| {
+        assert_eq!(text(tk, "select c from v_shadow"), ["XXXXXX"]);
+        assert_eq!(text(tk, "select c from v_shadow where id = 1"), ["XXXXXX"]);
+        assert_eq!(text(tk, "select concat(c,'!') from v_shadow"), ["XXXXXX!"]);
+        assert_eq!(text(tk, "select c from t_shadow_dst where c in (select c from v_shadow)"), ["XXXXXX"]);
+        assert_eq!(
+            text(tk, "select c from t_shadow_dst where c in (select c from v_shadow union all select 'public')"),
+            ["XXXXXX"]
+        );
+    };
+    check(&mut tk);
+    // Go: "The view still reads the permanent table, so its policy still
+    // applies when a local temporary table takes the name in this session."
+    run(&mut tk, "create temporary table t_shadow(id int primary key, c varchar(20))");
+    check(&mut tk);
+    assert!(text(&mut tk, "select c from t_shadow").is_empty());
+    run(&mut tk, "drop temporary table t_shadow");
+    run(&mut tk, "create temporary table t_shadow(c varchar(20), id int primary key)");
+    check(&mut tk);
+}
+
+/// Go `TestMaskingPolicyCTEConsumersBindOwnColumns`.
+#[test]
+fn masking_policy_cte_consumers_bind_own_columns() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "set tidb_opt_force_inline_cte=0");
+    run(&mut tk, "create table t_cte_bind(id int primary key, c varchar(20))");
+    run(&mut tk, "insert into t_cte_bind values (1, 'secret'), (2, 'public')");
+    run(&mut tk, "create masking policy p on t_cte_bind(c) as mask_full(c) enable");
+    // Go: "The lineage of a CTE column is shared by its consumers, but each
+    // consumer applies it to its own output column."
+    let with = "with x as (select id, c, concat(c, '!') d from t_cte_bind) ";
+    let sql = format!("{with}select a.id, a.c, b.c from x a left join x b on b.id = a.id + 1 order by a.id");
+    let plan = text(&mut tk, &format!("explain format='brief' {sql}"));
+    assert!(plan.iter().any(|row| row.contains("CTE")), "{plan:?}");
+    assert_eq!(text(&mut tk, &sql), ["1 XXXXXX XXXXXX", "2 XXXXXX NULL"]);
+    assert_eq!(
+        text(&mut tk, &format!("{with}select b.c, a.id from x a join x b on b.id = 3 - a.id order by a.id")),
+        ["XXXXXX 1", "XXXXXX 2"]
+    );
+    // Go: "A derived column cannot be preserved. Its trace exposes raw inputs
+    // on the shared definition only temporarily: every consumer, before and
+    // after it, still reads the definition's columns and masks its
+    // protected one."
+    for union in ["union distinct", "union all"] {
+        let recursive = format!(
+            "with recursive r(id, d) as (select id, concat(c, '!') from t_cte_bind {union} select id, d from r where false) "
+        );
+        assert_eq!(
+            text(
+                &mut tk,
+                &format!("{recursive}select a.id, b.id from r a join r b on a.id = b.id where 'secret!' in (select d from r) and 'public!' in (select d from r) order by a.id")
+            ),
+            ["1 1", "2 2"],
+            "{union}"
+        );
+    }
+    assert_eq!(
+        text(
+            &mut tk,
+            &format!("{with}select a.c, b.id from x a join x b on a.id = b.id where 'secret!' in (select d from x) and 'XXXXXX' in (select c from x) and 'public!' = any (select d from x) order by b.id")
+        ),
+        ["XXXXXX 1", "XXXXXX 2"]
+    );
+    let error = refused(&mut tk, &format!("{with}select a.d, b.c from x a, x b"));
+    assert!(error.contains("masking policy cannot be preserved through materialized CTE"), "{error}");
+    assert_eq!(
+        text(&mut tk, &format!("{with}select a.c, b.c from x a, x b where a.id = 1 and b.id = 2 and 'secret!' in (select d from x)")),
+        ["XXXXXX XXXXXX"]
+    );
+}
+
+/// Go `TestMaskingPolicyRestoreModeFastPlans`.
+#[test]
+fn masking_policy_restore_mode_fast_plans() {
+    let (stack, users) = cop_backed_stack();
+    let mut tk = stack.factory.open_session(session_context(2131)).unwrap();
+    rows(&mut tk, "CREATE DATABASE IF NOT EXISTS test");
+    rows(&mut tk, "USE test");
+    run(&mut tk, "create table restore_gap(id int primary key,c varchar(20))");
+    run(&mut tk, "insert into restore_gap values(1,'secret')");
+    run(&mut tk, "create masking policy p on restore_gap(c) as mask_full(c)");
+    run(&mut tk, "create user restore_reader identified by 'pw'");
+    run(&mut tk, "grant select on test.restore_gap to restore_reader");
+    let mut reader = login(&stack, &users, "restore_reader", 2132);
+    run(&mut reader, "prepare cached_read from 'select c from restore_gap where id=?'");
+    run(&mut reader, "set @id=1");
+    assert_eq!(text(&mut reader, "execute cached_read using @id"), ["XXXXXX"]);
+    super::table_mode::set_table_mode(&stack, "restore_gap", tidb_model::TableMode::RESTORE);
+    // Go: "A table in Restore mode is not readable, whichever plan the query
+    // would get."
+    for query in [
+        "select c from restore_gap where id=1",
+        "select c from restore_gap where id in(1,2)",
+        "select c from restore_gap",
+        "execute cached_read using @id",
+    ] {
+        let error = refused(&mut reader, query);
+        assert!(error.starts_with("8258|"), "{query}: {error}");
+    }
+}
+
+/// Go `TestMaskingPolicyCorrelatedResults`.
+#[test]
+fn masking_policy_correlated_results() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table t_corr(id int primary key, c varchar(20), d varchar(20), n int)");
+    run(&mut tk, "insert into t_corr values (1, 'secret', 'untouched', 0)");
+    run(&mut tk, "create masking policy p on t_corr(c) as mask_full(c) restrict on none");
+    for sql in [
+        "select d.c from t_corr t, lateral (select t.c as c) d",
+        "select e.c from t_corr t, lateral (select t.c as c) d, lateral (select d.c as c) e",
+        "select (select (select t.c)) from t_corr t",
+        "update t_corr set d = (select t_corr.c) where id = 1",
+        "update t_corr set d = (select concat(t_corr.c, '!')) where id = 1",
+        "update t_corr set d = (select (select t_corr.c)) where id = 1",
+        "update t_corr set n = (select t_corr.c) where id = 1",
+    ] {
+        let error = refused(&mut tk, sql);
+        assert!(error.contains("masking policy cannot be preserved through scalar subquery"), "{sql}: {error}");
+        assert!(!error.contains("secret"), "{sql}: {error}");
+    }
+    assert_eq!(text(&mut tk, "select d, n from t_corr"), ["untouched 0"]);
+    assert_eq!(text(&mut tk, "select d.id from t_corr t, lateral (select t.id) d"), ["1"]);
+    run(&mut tk, "update t_corr set d = (select cast(t_corr.id as char)) where id = 1");
+    assert_eq!(text(&mut tk, "select d from t_corr"), ["1"]);
+    // Go: "A correlated predicate must continue to compare original values."
+    run(&mut tk, "update t_corr set d = (select 'safe' from t_corr s where s.c = t_corr.c limit 1)");
+    assert_eq!(text(&mut tk, "select d from t_corr"), ["safe"]);
+    run(&mut tk, "alter table t_corr disable masking policy p");
+    run(&mut tk, "update t_corr set d = (select t_corr.c) where id = 1");
+    assert_eq!(text(&mut tk, "select d from t_corr"), ["secret"]);
+}
+
+/// Go `TestMaskingPolicyRollupNestedExpressionWithoutPolicy`.
+#[test]
+fn masking_policy_rollup_nested_expression_without_policy() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table rollup_plain(a int, b int, s varchar(10))");
+    run(&mut tk, "insert into rollup_plain values (1, 2, 'x'), (1, 3, 'y'), (2, 2, 'z')");
+    // Go: "Nested over the grouping columns: with rollup replaces them in
+    // place at every level of the built expression."
+    let mut nested = "a + b".to_owned();
+    for _ in 0..12 {
+        nested = format!("({nested}) + if(a < b, a, b) * 1.5");
+    }
+    let queries = [
+        format!("select {nested}, count(*) from rollup_plain group by a, b with rollup"),
+        "select concat(a, '-', ifnull(b, 'all')), a between 1 and b, a in (b, 1.0), grouping(a), count(*) from rollup_plain group by a, b with rollup".to_owned(),
+        format!("select x, n from (select {nested} as x, count(*) as n from rollup_plain group by a, b with rollup) z"),
+    ];
+    let ordinary: Vec<Vec<String>> = queries.iter().map(|query| sorted(&mut tk, query)).collect();
+    assert_eq!(ordinary[0].len(), 6);
+    run(&mut tk, "create table rollup_masked(c int)");
+    run(&mut tk, "create masking policy p on rollup_masked(c) as mask_null(c)");
+    for (query, expected) in queries.iter().zip(&ordinary) {
+        assert_eq!(&sorted(&mut tk, query), expected, "{query}");
+    }
+    // Go: "The same expression over a masked grouping column is built for
+    // its policy."
+    run(&mut tk, "create masking policy p on rollup_plain(a) as a + 0.5");
+    assert_eq!(
+        sorted(&mut tk, "select a, a + b, a < 1.3, count(*) from rollup_plain where b = 2 group by a, b with rollup"),
+        ["1.5 3.5 0 1", "1.5 NULL 0 1", "2.5 4.5 0 1", "2.5 NULL 0 1", "NULL NULL NULL 2"]
+    );
+}
+
+/// Go `TestMaskingPolicyScalarSubqueryAsRelationalKey`.
+#[test]
+fn masking_policy_scalar_subquery_as_relational_key() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table t_key(id int primary key, c varchar(10))");
+    run(&mut tk, "insert into t_key values (1,'b'),(2,'a'),(3,'a')");
+    run(&mut tk, "create masking policy p on t_key(c) as mask_full(c)");
+    let sub = "(select i.c from t_key i where i.id = o.id)";
+    // Go: "Grouping, ordering and window keys work on the original values:
+    // 'a' and 'b' mask to the same value, and must still be two groups."
+    assert_eq!(sorted(&mut tk, &format!("select count(*) from t_key o group by {sub}")), ["1", "2"]);
+    assert_eq!(text(&mut tk, &format!("select o.id from t_key o order by {sub}, o.id")), ["2", "3", "1"]);
+    assert_eq!(
+        text(&mut tk, &format!("select o.id, row_number() over (partition by {sub} order by o.id) from t_key o order by o.id")),
+        ["1 1", "2 1", "3 2"]
+    );
+    assert_eq!(
+        text(&mut tk, &format!("select o.id, rank() over (order by {sub}) from t_key o order by o.id")),
+        ["1 3", "2 1", "3 1"]
+    );
+    // Go: "A subquery inside a window key is a query block of its own: the
+    // scalar subquery in its predicate is compared as masked, whether the
+    // block is entered through EXISTS, IN or a quantified comparison."
+    let inner = "(select i.c from t_key i where i.id = j.id) = 'a'";
+    for key in [
+        format!("exists (select 1 from t_key j where j.id = o.id and {inner})"),
+        format!("o.id in (select j.id from t_key j where {inner})"),
+        format!("o.id = any (select j.id from t_key j where {inner})"),
+    ] {
+        assert_eq!(
+            text(&mut tk, &format!("select o.id, row_number() over (partition by {key} order by o.id) from t_key o order by o.id")),
+            ["1 1", "2 2", "3 3"],
+            "{key}"
+        );
+    }
+    // Go: "A predicate still compares with the masked value."
+    assert_eq!(text(&mut tk, &format!("select count(*) from t_key o where {sub} = 'a'")), ["0"]);
+    assert_eq!(text(&mut tk, &format!("select count(*) from t_key o having max({sub}) = 'X'")), ["3"]);
+}
+
+/// Go `TestMaskingPolicyWindowResults`.
+#[test]
+fn masking_policy_window_results() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table t_window(id int primary key, c varchar(10))");
+    run(&mut tk, "insert into t_window values (1, 'secret'), (2, 'hidden')");
+    run(&mut tk, "create masking policy p_window on t_window(c) as mask_full(c) enable");
+    for expr in [
+        "max(c) over ()",
+        "min(c) over ()",
+        "lag(c) over (order by id)",
+        "lead(c) over (order by id)",
+        "first_value(c) over (order by id)",
+        "last_value(c) over (order by id)",
+        "nth_value(c, 1) over (order by id)",
+        "max(concat(c, '-')) over ()",
+    ] {
+        let sql = format!("select {expr} from t_window");
+        let error = refused(&mut tk, &sql);
+        assert!(error.contains("masking policy cannot be preserved through window function"), "{sql}: {error}");
+    }
+    for sql in [
+        "select concat(c, '-'), max(c) over () from t_window",
+        "select concat(c, '-'), row_number() over (order by id), max(c) over () from t_window",
+    ] {
+        let error = refused(&mut tk, sql);
+        assert!(error.contains("masking policy cannot be preserved through window function"), "{sql}: {error}");
+    }
+    // Go: "Unprotected window arguments and inherited protected columns
+    // remain usable."
+    assert_eq!(text(&mut tk, "select c, max(id) over () from t_window order by id"), ["XXXXXX 2", "XXXXXX 2"]);
+    assert_eq!(
+        text(&mut tk, "select concat(c, '-'), row_number() over (order by id) from t_window order by id"),
+        ["XXXXXX- 1", "XXXXXX- 2"]
+    );
+    run(&mut tk, "alter table t_window disable masking policy p_window");
+    assert_eq!(text(&mut tk, "select max(c) over () from t_window"), ["secret", "secret"]);
+}

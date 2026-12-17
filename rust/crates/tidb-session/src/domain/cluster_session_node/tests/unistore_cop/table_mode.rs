@@ -132,7 +132,7 @@ pub(super) fn refusal(session: &mut Session, sql: &str) -> Option<String> {
 }
 
 /// Sets the mode of `test.<table>` through an `ActionAlterTableMode` job.
-fn set_table_mode(stack: &UnistoreClusterStack, table: &str, table_mode: TableMode) {
+pub(super) fn set_table_mode(stack: &UnistoreClusterStack, table: &str, table_mode: TableMode) {
     let (schema, info) = stack
         .factory
         .catalog_snapshot()

@@ -111,6 +111,10 @@ enum PlanRoot {
     Seed(Arc<RwLock<CteClass>>),
     /// `CTEClass.RecursivePartLogicalPlan`.
     Recursive(Arc<RwLock<CteClass>>),
+    /// A copy of an outer plan (Go `m.outerPlan`, `b.maskingOuterPlans`),
+    /// the source of correlated columns. A tracer only changes it on a path
+    /// that fails, so the copy's changes are never needed.
+    Outer(usize),
 }
 
 /// A plan, as Go's `base.LogicalPlan` pointer: a root and the child indexes
@@ -250,6 +254,11 @@ struct MaskingPolicySource {
 struct MaskingResultBuilder<'m, 'b, 'a, S: TableSource, C: Columns> {
     b: &'b mut PlanBuilder<'a, S, C>,
     main: &'m mut LogicalPlan,
+    /// Go `outerPlan`: the plan a subquery is built for.
+    outer: Option<&'m LogicalPlan>,
+    /// The copies [`PlanRoot::Outer`] indexes, made the first time a
+    /// correlated column is not read from the main plan.
+    outers: Option<Vec<LogicalPlan>>,
     roots: Vec<PlanRoot>,
     cache: HashMap<(i32, i64), MaskingResult>,
     join_matches: HashMap<i32, Column>,
@@ -280,6 +289,7 @@ impl<S: TableSource, C: Columns> MaskingResultBuilder<'_, '_, '_, S, C> {
                     .expect("a traced recursive part exists");
                 f(node_at(root, &r.path))
             }
+            PlanRoot::Outer(idx) => f(node_at(&self.outers.as_ref().expect("outer copies exist")[*idx], &r.path)),
         }
     }
 
@@ -301,6 +311,10 @@ impl<S: TableSource, C: Columns> MaskingResultBuilder<'_, '_, '_, S, C> {
                     .as_deref_mut()
                     .expect("a traced recursive part exists");
                 f(node_at_mut(root, &r.path))
+            }
+            PlanRoot::Outer(idx) => {
+                let idx = *idx;
+                f(node_at_mut(&mut self.outers.as_mut().expect("outer copies exist")[idx], &r.path))
             }
         }
     }
@@ -675,12 +689,41 @@ impl<S: TableSource, C: Columns> MaskingResultBuilder<'_, '_, '_, S, C> {
 
     /// Go `maskingResultBuilder.correlatedSource`: the plan whose output a
     /// correlated column reads, among the plans being built.
+    ///
+    /// Go searches `outerPlan`, the root plan, then `b.maskingOuterPlans`; a
+    /// column has one source, so the root plan is searched first here.
     fn correlated_source(&mut self, col: &Column) -> Option<PlanRef> {
         let root = PlanRef {
             root: 0,
             path: Vec::new(),
         };
-        self.find_correlated(&root, col)
+        if let Some(source) = self.find_correlated(&root, col) {
+            return Some(source);
+        }
+        if self.outers.is_none() {
+            let copies: Vec<LogicalPlan> = self
+                .outer
+                .into_iter()
+                .cloned()
+                .chain(self.b.masking_outer_plans.iter().flatten().cloned())
+                .collect();
+            for idx in 0..copies.len() {
+                self.roots.push(PlanRoot::Outer(idx));
+            }
+            self.outers = Some(copies);
+        }
+        let roots: Vec<usize> = (0..self.roots.len())
+            .filter(|idx| matches!(self.roots[*idx], PlanRoot::Outer(_)))
+            .collect();
+        roots.into_iter().find_map(|root| {
+            self.find_correlated(
+                &PlanRef {
+                    root,
+                    path: Vec::new(),
+                },
+                col,
+            )
+        })
     }
 
     fn find_correlated(&mut self, p: &PlanRef, col: &Column) -> Option<PlanRef> {
@@ -1433,6 +1476,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         &mut self,
         plan: LogicalPlan,
         old_len: usize,
+        outer: Option<&LogicalPlan>,
     ) -> Result<LogicalPlan, PlanError> {
         if self.in_insert_stmt {
             // Go: "Check original output lineage before rejecting an
@@ -1443,7 +1487,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 tidb_ast::MaskingPolicyRestrictOps::OP_INSERT_INTO_SELECT,
             )?;
         }
-        self.build_masking_projection(plan, old_len, false)
+        self.build_masking_projection(plan, old_len, false, outer)
     }
 
     /// Go `PlanBuilder.buildPredicateProjectionWithMasking`: masks each result
@@ -1453,9 +1497,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     pub(crate) fn build_predicate_projection_with_masking(
         &mut self,
         plan: LogicalPlan,
+        outer: Option<&LogicalPlan>,
     ) -> Result<LogicalPlan, PlanError> {
         let len = schema_of(&plan).len();
-        self.build_masking_projection(plan, len, true)
+        self.build_masking_projection(plan, len, true, outer)
     }
 
     /// Go `expressionRewriter.maskSubqueryResult`: a compared (IN, ANY, ALL)
@@ -1468,7 +1513,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         if !self.masking_enabled(&[&np, outer])? {
             return Ok(np);
         }
-        self.build_predicate_projection_with_masking(np)
+        self.build_predicate_projection_with_masking(np, Some(outer))
     }
 
     /// Go `expressionRewriter.handleScalarSubquery`'s masking of the
@@ -1486,23 +1531,31 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         outer: &LogicalPlan,
     ) -> Result<LogicalPlan, PlanError> {
         use crate::expression_rewriter::ClauseCode;
-        let clause = self.cur_clause;
+        // Go: "Aggregate and window function arguments are rewritten while
+        // curClause still holds an earlier clause, such as WHERE."
+        let clause = self.scalar_subquery_clause.unwrap_or(self.cur_clause);
         let result_field = clause == ClauseCode::FieldList && !self.compared_subquery;
         let stored_value = self.mask_scalar_subquery_value > 0;
+        // Go `rewritingWindowKey` is set while a window's PARTITION BY and
+        // ORDER BY items are rewritten, which have clauses of their own here.
         let relational_key = matches!(
             clause,
-            ClauseCode::GroupBy | ClauseCode::OrderBy | ClauseCode::GlobalOrderBy
+            ClauseCode::GroupBy
+                | ClauseCode::OrderBy
+                | ClauseCode::GlobalOrderBy
+                | ClauseCode::PartitionBy
+                | ClauseCode::WindowOrderBy
         ) && !stored_value;
         let predicate_value = !stored_value && !result_field && !relational_key;
         if !self.masking_enabled(&[&np, outer])? {
             return Ok(np);
         }
         if predicate_value {
-            return self.build_predicate_projection_with_masking(np);
+            return self.build_predicate_projection_with_masking(np, Some(outer));
         }
         if stored_value {
             let len = schema_of(&np).len();
-            return self.build_final_projection_with_masking(np, len);
+            return self.build_final_projection_with_masking(np, len, Some(outer));
         }
         if relational_key {
             return Ok(np);
@@ -1511,6 +1564,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mut m = MaskingResultBuilder {
             b: self,
             main: &mut np,
+            outer: Some(outer),
+            outers: None,
             roots: vec![PlanRoot::Main],
             cache: HashMap::new(),
             join_matches: HashMap::new(),
@@ -1540,8 +1595,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         mut plan: LogicalPlan,
         old_len: usize,
         raw_on_unsupported: bool,
+        outer: Option<&LogicalPlan>,
     ) -> Result<LogicalPlan, PlanError> {
-        if !self.masking_enabled(&[&plan])? {
+        let enabled = match outer {
+            Some(outer) => self.masking_enabled(&[outer, &plan])?,
+            None => self.masking_enabled(&[&plan])?,
+        };
+        if !enabled {
             return Ok(plan);
         }
         let schema = schema_of(&plan);
@@ -1553,6 +1613,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             let mut m = MaskingResultBuilder {
                 b: self,
                 main: &mut plan,
+                outer,
+                outers: None,
                 roots: vec![PlanRoot::Main],
                 cache: HashMap::new(),
                 join_matches: HashMap::new(),
