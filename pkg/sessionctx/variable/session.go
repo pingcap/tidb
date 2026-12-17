@@ -1963,6 +1963,10 @@ type SessionVars struct {
 
 	// EnableCachePrepareStmt indicates whether to cache prepare stmt in plan cache.
 	EnableCachePrepareStmt bool
+
+	// BinaryParamCache caches reusable slices for expression.ExecBinaryParam
+	// (stored as any to avoid a package import cycle with pkg/expression).
+	BinaryParamCache any
 }
 
 // ResetRelevantOptVarsAndFixes resets the relevant optimizer variables and fixes.

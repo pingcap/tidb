@@ -153,6 +153,14 @@ type PointGetExecutor struct {
 	MaskingExprs []expression.Expression
 
 	stats *runtimeStatsWithSnapshot
+
+	cachedDecoderCtx           sessionctx.Context
+	cachedDecoderSchema        *expression.Schema
+	cachedDecoderTbl           *model.TableInfo
+	cachedDecoderLoc           *time.Location
+	cachedVirtColsInitialized  bool
+	cachedVirtSchema           *expression.Schema
+	cachedVirtCols             []*model.ColumnInfo
 }
 
 // GetPhysID returns the physical id used, either the table's id or a partition's ID
@@ -193,7 +201,7 @@ func matchPartitionNames(pid int64, partitionNames []ast.CIStr, pi *model.Partit
 func (e *PointGetExecutor) Recreated(p *physicalop.PointGetPlan, ctx sessionctx.Context) {
 	// It's necessary to at least reset the `runtimeStats` of the `BaseExecutor`.
 	// As the `StmtCtx` may have changed, a new index usage reporter should also be created.
-	e.BaseExecutor = exec.NewBaseExecutor(ctx, p.Schema(), p.ID())
+	e.BaseExecutor.ResetForReuse(ctx, p.Schema(), p.ID())
 	e.indexUsageReporter = buildIndexUsageReporter(ctx, p, false)
 
 	e.Init(p)
@@ -204,7 +212,17 @@ func (e *PointGetExecutor) Recreated(p *physicalop.PointGetPlan, ctx sessionctx.
 // Note: since this function is also used by Recreated function, thus we can't rely on member field's default value
 // for example: we need to explicitly set e.stats to nil when e.RuntimeStats() is nil
 func (e *PointGetExecutor) Init(p *physicalop.PointGetPlan) {
-	decoder := NewRowDecoder(e.Ctx(), p.Schema(), p.TblInfo)
+	ctx := e.Ctx()
+	sessVars := ctx.GetSessionVars()
+	loc := sessVars.Location()
+	if e.rowDecoder == nil || e.cachedDecoderCtx != ctx || e.cachedDecoderTbl != p.TblInfo ||
+		e.cachedDecoderSchema != p.Schema() || e.cachedDecoderLoc != loc {
+		e.rowDecoder = NewRowDecoder(ctx, p.Schema(), p.TblInfo)
+		e.cachedDecoderCtx = ctx
+		e.cachedDecoderTbl = p.TblInfo
+		e.cachedDecoderSchema = p.Schema()
+		e.cachedDecoderLoc = loc
+	}
 	e.tblInfo = p.TblInfo
 	e.handle = p.Handle
 	e.idxInfo = p.IndexInfo
@@ -218,13 +236,18 @@ func (e *PointGetExecutor) Init(p *physicalop.PointGetPlan) {
 		e.lock = false
 		e.lockWaitTime = 0
 	}
-	e.rowDecoder = decoder
 	e.partitionDefIdx = p.PartitionIdx
 	e.columns = p.Columns
 	e.MaskingExprs = p.MaskingExprs
-	e.buildVirtualColumnInfo()
+	if !e.cachedVirtColsInitialized || e.cachedVirtSchema != p.Schema() ||
+		len(e.cachedVirtCols) != len(p.Columns) ||
+		(len(p.Columns) > 0 && &e.cachedVirtCols[0] != &p.Columns[0]) {
+		e.buildVirtualColumnInfo()
+		e.cachedVirtSchema = p.Schema()
+		e.cachedVirtCols = p.Columns
+		e.cachedVirtColsInitialized = true
+	}
 
-	sessVars := e.Ctx().GetSessionVars()
 	if sessVars.IsReplicaReadClosestAdaptive() {
 		e.snapshot.SetOption(kv.ReplicaReadAdjuster, newReplicaReadAdjuster(e.Ctx(), p.GetAvgRowSize()))
 	}
@@ -236,11 +259,8 @@ func (e *PointGetExecutor) Init(p *physicalop.PointGetPlan) {
 	})
 
 	if e.RuntimeStats() != nil {
-		snapshotStats := &txnsnapshot.SnapshotRuntimeStats{}
-		e.stats = &runtimeStatsWithSnapshot{
-			SnapshotRuntimeStats: snapshotStats,
-		}
-		e.snapshot.SetOption(kv.CollectRuntimeStats, snapshotStats)
+		e.stats = newRuntimeStatsWithSnapshot()
+		e.snapshot.SetOption(kv.CollectRuntimeStats, e.stats.SnapshotRuntimeStats)
 	} else {
 		e.stats = nil
 	}
@@ -934,6 +954,13 @@ func getColInfoByID(tbl *model.TableInfo, colID int64) *model.ColumnInfo {
 
 type runtimeStatsWithSnapshot struct {
 	*txnsnapshot.SnapshotRuntimeStats
+	snapshotStats txnsnapshot.SnapshotRuntimeStats
+}
+
+func newRuntimeStatsWithSnapshot() *runtimeStatsWithSnapshot {
+	rs := &runtimeStatsWithSnapshot{}
+	rs.SnapshotRuntimeStats = &rs.snapshotStats
+	return rs
 }
 
 func (e *runtimeStatsWithSnapshot) String() string {

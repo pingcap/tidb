@@ -98,7 +98,6 @@ import (
 	clientkv "github.com/tikv/client-go/v2/kv"
 	"github.com/tikv/client-go/v2/tikv"
 	"github.com/tikv/client-go/v2/txnkv"
-	"github.com/tikv/client-go/v2/txnkv/txnsnapshot"
 )
 
 // executorBuilder builds an Executor from a Plan.
@@ -2773,11 +2772,23 @@ func InitSnapshotWithSessCtx(snapshot kv.Snapshot, ctx sessionctx.Context, txnRe
 	} else {
 		txnReplicaReadType = *txnReplicaReadTypePtr
 	}
-	snapshot.SetOption(kv.ReadReplicaScope, txnReplicaReadType)
-	snapshot.SetOption(kv.TaskID, sessVars.StmtCtx.TaskID)
-	snapshot.SetOption(kv.TiKVClientReadTimeout, sessVars.GetTiKVClientReadTimeout())
-	snapshot.SetOption(kv.ResourceGroupName, sessVars.StmtCtx.ResourceGroupName)
-	snapshot.SetOption(kv.ExplicitRequestSourceType, sessVars.ExplicitRequestSourceType)
+	if snap, ok := snapshot.(interface {
+		SetSessionOptions(readReplicaScope string, taskID uint64, readTimeoutMS uint64, resourceGroupName, explicitReqSourceType string)
+	}); ok {
+		snap.SetSessionOptions(
+			txnReplicaReadType,
+			sessVars.StmtCtx.TaskID,
+			sessVars.GetTiKVClientReadTimeout(),
+			sessVars.StmtCtx.ResourceGroupName,
+			sessVars.ExplicitRequestSourceType,
+		)
+	} else {
+		snapshot.SetOption(kv.ReadReplicaScope, txnReplicaReadType)
+		snapshot.SetOption(kv.TaskID, sessVars.StmtCtx.TaskID)
+		snapshot.SetOption(kv.TiKVClientReadTimeout, sessVars.GetTiKVClientReadTimeout())
+		snapshot.SetOption(kv.ResourceGroupName, sessVars.StmtCtx.ResourceGroupName)
+		snapshot.SetOption(kv.ExplicitRequestSourceType, sessVars.ExplicitRequestSourceType)
+	}
 
 	if replicaReadType.IsClosestRead() && txnReplicaReadType != kv.GlobalTxnScope {
 		snapshot.SetOption(kv.MatchStoreLabels, []*metapb.StoreLabel{
@@ -6329,11 +6340,8 @@ func (b *executorBuilder) buildBatchPointGet(plan *physicalop.BatchPointGetPlan)
 		e.snapshot.SetOption(kv.ReplicaReadAdjuster, newReplicaReadAdjuster(e.Ctx(), plan.GetAvgRowSize()))
 	}
 	if e.RuntimeStats() != nil {
-		snapshotStats := &txnsnapshot.SnapshotRuntimeStats{}
-		e.stats = &runtimeStatsWithSnapshot{
-			SnapshotRuntimeStats: snapshotStats,
-		}
-		e.snapshot.SetOption(kv.CollectRuntimeStats, snapshotStats)
+		e.stats = newRuntimeStatsWithSnapshot()
+		e.snapshot.SetOption(kv.CollectRuntimeStats, e.stats.SnapshotRuntimeStats)
 	}
 
 	if plan.IndexInfo != nil {
