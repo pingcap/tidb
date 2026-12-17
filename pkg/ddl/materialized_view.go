@@ -532,6 +532,11 @@ func checkMaterializedViewEnabled(ctx sessionctx.Context) error {
 			"Materialized View is disabled, please set `tidb_mview_enable` to `ON` to enable it",
 		)
 	}
+	if !vardef.IsMDLEnabled() {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStack(
+			"Materialized views and materialized view logs require tidb_enable_metadata_lock to be ON",
+		)
+	}
 	return nil
 }
 
@@ -716,6 +721,11 @@ func (e *executor) CreateMaterializedView(ctx sessionctx.Context, s *ast.CreateM
 	)
 	if err != nil {
 		return err
+	}
+	// FAST refresh uses the stored SUM as its starting point. Clipping it on overflow
+	// would lose information needed by subsequent refreshes.
+	if queryAnalysis.HasSum && !sessionVars.SQLMode.HasStrictMode() {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW with SUM requires strict SQL mode (STRICT_TRANS_TABLES or STRICT_ALL_TABLES)")
 	}
 	groupByInfos := queryAnalysis.GroupByInfos
 	normalizeMVDefinitionHintDBNames(s.Select, schemaName)
@@ -1698,6 +1708,7 @@ type mviewGroupByInfo struct {
 type mviewQueryAnalysis struct {
 	GroupByInfos []mviewGroupByInfo
 	GroupByCols  []string
+	HasSum       bool
 	HasMinOrMax  bool
 }
 
@@ -1803,6 +1814,7 @@ func validateCreateMaterializedViewQuery(
 
 	selectColIdx := make(map[string]int, len(sel.Fields.Fields))
 	hasCountStarOrOne := false
+	hasSum := false
 	hasMinOrMax := false
 	for i, f := range sel.Fields.Fields {
 		if f.WildCard != nil {
@@ -1864,6 +1876,7 @@ func validateCreateMaterializedViewQuery(
 				}
 				baseCol := baseColMap[colName]
 				if aggFunc == ast.AggFuncSum {
+					hasSum = true
 					sumExprCols[colName] = struct{}{}
 					tp := baseCol.GetType()
 					if types.IsTypeTime(tp) || tp == mysql.TypeDuration {
@@ -1943,6 +1956,7 @@ func validateCreateMaterializedViewQuery(
 	return &mviewQueryAnalysis{
 		GroupByInfos: groupByInfos,
 		GroupByCols:  groupByCols,
+		HasSum:       hasSum,
 		HasMinOrMax:  hasMinOrMax,
 	}, nil
 }
@@ -2143,6 +2157,9 @@ func (e *executor) CreateMaterializedViewShadowTable(
 	sessionVars := ctx.GetSessionVars() //nolint:forbidigo
 	refreshTargetName := shadowTableInfo.Name
 	if sourceMView, ok := e.infoCache.GetLatest().TableByID(e.ctx, shadowTableInfo.MaterializedViewShadow.SourceMViewID); ok {
+		if err := checkTableModeIsNormal(sourceMView.Meta()); err != nil {
+			return err
+		}
 		refreshTargetName = sourceMView.Meta().Name
 		involvingSchemas = append(involvingSchemas, model.InvolvingSchemaInfo{Database: schemaName.L, Table: sourceMView.Meta().Name.L, Mode: model.SharedInvolving})
 	}
@@ -2274,6 +2291,9 @@ func buildMViewRefreshOutOfPlaceCutoverInvolvingSchemaInfo(
 		return nil, dbterror.ErrInvalidDDLJob.GenWithStackByArgs(
 			"refresh materialized view complete OUT OF PLACE cutover: old materialized view metadata missing",
 		)
+	}
+	if err := checkTableModeIsNormal(oldMView); err != nil {
+		return nil, err
 	}
 	var inputMLogIDs []int64
 	for _, id := range oldMView.MaterializedView.BaseTableIDs {

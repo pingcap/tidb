@@ -37,7 +37,6 @@ func (w *worker) mviewRefreshSourceInfoContext(jobCtx *jobContext) context.Conte
 }
 
 func (w *worker) insertMViewRefreshSourceInfo(jobCtx *jobContext, mviewID int64, mlogIDs []int64) error {
-	jobCtx.mustRollbackTxnOnError = true
 	return mviewutil.InsertRefreshSourceIDs(w.mviewRefreshSourceInfoContext(jobCtx), w.sess.GetSQLExecutor(), mviewID, mlogIDs)
 }
 
@@ -45,15 +44,12 @@ func (w *worker) deleteMViewRefreshSourceInfos(jobCtx *jobContext, mviewIDs []in
 	if len(mviewIDs) == 0 {
 		return nil
 	}
-	jobCtx.mustRollbackTxnOnError = true
 	err := mviewutil.DeleteRefreshSourceInfo(w.mviewRefreshSourceInfoContext(jobCtx), w.sess.GetSQLExecutor(), mviewIDs)
 	return errors.Trace(err)
 }
 
 func (w *worker) migrateMViewRefreshSourceInfo(jobCtx *jobContext, oldMViewID, newMViewID int64, buildSources []model.MViewRefreshSource) error {
 	ctx := w.mviewRefreshSourceInfoContext(jobCtx)
-	// Keep this migration within the DDL step's full-transaction error handling.
-	jobCtx.mustRollbackTxnOnError = true
 	mlogIDs, err := mviewutil.ReadRefreshSourceIDs(ctx, w.sess.GetSQLExecutor(), oldMViewID)
 	if err != nil {
 		return errors.Trace(err)

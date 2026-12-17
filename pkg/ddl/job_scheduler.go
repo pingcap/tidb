@@ -113,6 +113,10 @@ func (l *ownerListener) OnBecomeOwner() {
 		eventPublishStore:             l.ddl.eventPublishStore,
 		storageClassTransitionManager: l.ddl.storageClassTransitionManager,
 		storageClassTransitionReadyCh: make(chan struct{}),
+		storageClassIntervalRecalculator: &storageClassIntervalRecalculator{
+			infoCache: l.ddl.infoCache,
+			executor:  l.ddlExecutor,
+		},
 
 		ddlCtx:         l.ddl.ddlCtx,
 		ddlJobNotifyCh: l.jobSubmitter.ddlJobNotifyCh,
@@ -151,6 +155,9 @@ type jobScheduler struct {
 	storageClassTransitionManager *storageClassTransitionManager
 	storageClassTransitionReady   atomic.Bool
 	storageClassTransitionReadyCh chan struct{}
+	// storageClassIntervalRecalculator runs separately from the transition
+	// poller so a slow round does not delay transition progress.
+	storageClassIntervalRecalculator *storageClassIntervalRecalculator
 
 	// those fields are created or initialized on start
 	reorgWorkerPool      *workerPool
@@ -200,6 +207,17 @@ func (s *jobScheduler) start() {
 			select {
 			case <-s.storageClassTransitionReadyCh:
 				s.storageClassTransitionManager.run(s.schCtx, s.sessPool)
+			case <-s.schCtx.Done():
+			}
+		})
+	}
+	// Unlike the transition poller, recalculation only submits DDL jobs, so it
+	// runs in both kernels; the jobs stage TiKV transitions only in next-gen.
+	if s.storageClassIntervalRecalculator != nil {
+		s.wg.RunWithLog(func() {
+			select {
+			case <-s.storageClassTransitionReadyCh:
+				s.storageClassIntervalRecalculator.run(s.schCtx)
 			case <-s.schCtx.Done():
 			}
 		})
@@ -308,7 +326,8 @@ func (s *jobScheduler) schedule() error {
 	if s.etcdCli != nil {
 		notifyDDLJobByEtcdCh = s.etcdCli.Watch(s.schCtx, util.AddingDDLJobNotifyKey)
 	}
-	if err := s.checkAndUpdateClusterState(true); err != nil {
+	needUpdateState, err := s.checkAndUpdateClusterState(true)
+	if err != nil {
 		return errors.Trace(err)
 	}
 	ticker := time.NewTicker(dispatchLoopWaitingDuration)
@@ -347,7 +366,10 @@ func (s *jobScheduler) schedule() error {
 		case <-s.schCtx.Done():
 			return s.schCtx.Err()
 		}
-		if err := s.checkAndUpdateClusterState(false); err != nil {
+		needUpdateState, err = s.checkAndUpdateClusterState(needUpdateState)
+		if err != nil {
+			// the watch event may be consumed already, so read the state again next time.
+			needUpdateState = true
 			continue
 		}
 		failpoint.InjectCall("beforeLoadAndDeliverJobs")
@@ -358,18 +380,26 @@ func (s *jobScheduler) schedule() error {
 	}
 }
 
+// checkAndUpdateClusterState reads the cluster state if there is a watch event or
+// needUpdate is true. It returns true if the state was read without an active
+// watch, the caller should call it again with needUpdate set to true, as a change
+// made after the read and before the new watch is active emits no event.
 // TODO make it run in a separate routine.
-func (s *jobScheduler) checkAndUpdateClusterState(needUpdate bool) error {
+func (s *jobScheduler) checkAndUpdateClusterState(needUpdate bool) (bool, error) {
+	// must get the channel before reading the state, it's nil until the new watch
+	// is active.
+	watchCh := s.serverStateSyncer.WatchChan()
 	select {
-	case _, ok := <-s.serverStateSyncer.WatchChan():
-		if !ok {
+	case resp, ok := <-watchCh:
+		if !ok || resp.Err() != nil {
 			// TODO serverStateSyncer should only be started when we are the owner, and use
 			// the context of scheduler, will refactor it later.
 			s.serverStateSyncer.Rewatch(s.ddlCtx.ctx)
+			watchCh = nil
 		}
 	default:
 		if !needUpdate {
-			return nil
+			return false, nil
 		}
 	}
 
@@ -377,7 +407,7 @@ func (s *jobScheduler) checkAndUpdateClusterState(needUpdate bool) error {
 	stateInfo, err := s.serverStateSyncer.GetGlobalState(s.schCtx)
 	if err != nil {
 		logutil.DDLLogger().Warn("get global state failed", zap.Error(err))
-		return errors.Trace(err)
+		return false, errors.Trace(err)
 	}
 	logutil.DDLLogger().Info("get global state and global state change",
 		zap.Bool("oldState", oldState), zap.Bool("currState", s.serverStateSyncer.IsUpgradingState()))
@@ -389,10 +419,10 @@ func (s *jobScheduler) checkAndUpdateClusterState(needUpdate bool) error {
 	err = s.ownerManager.SetOwnerOpValue(s.schCtx, ownerOp)
 	if err != nil {
 		logutil.DDLLogger().Warn("the owner sets global state to owner operator value failed", zap.Error(err))
-		return errors.Trace(err)
+		return false, errors.Trace(err)
 	}
 	logutil.DDLLogger().Info("the owner sets owner operator value", zap.Stringer("ownerOp", ownerOp))
-	return nil
+	return watchCh == nil, nil
 }
 
 func (s *jobScheduler) loadAndDeliverJobs(ctx context.Context, se *sess.Session) error {

@@ -362,34 +362,28 @@ set sql_mode = '';
 create table t_mv_avg_overflow (id int primary key, a int not null, b decimal(65,30) not null);
 insert into t_mv_avg_overflow values (1, 1, 60000000000000000000000000000000000);
 create materialized view log on t_mv_avg_overflow (id, a, b);
-create materialized view mv_avg_overflow (a, av, s, n) refresh fast as
+create materialized view mv_avg_strict (a, av, s, n) refresh fast as
 select a, avg(b), sum(b), count(*) from t_mv_avg_overflow group by a;
-create materialized view mv_sum_overflow (a, s, n) refresh fast as
+Error 8200 (HY000): CREATE MATERIALIZED VIEW with SUM requires strict SQL mode (STRICT_TRANS_TABLES or STRICT_ALL_TABLES)
+create materialized view mv_sum_strict (a, s, n) refresh fast as
 select a, sum(b), count(*) from t_mv_avg_overflow group by a;
+Error 8200 (HY000): CREATE MATERIALIZED VIEW with SUM requires strict SQL mode (STRICT_TRANS_TABLES or STRICT_ALL_TABLES)
 set sql_mode = 'STRICT_TRANS_TABLES';
 create materialized view mv_avg_strict (a, av, s, n) refresh fast as
 select a, avg(b), sum(b), count(*) from t_mv_avg_overflow group by a;
 create materialized view mv_sum_strict (a, s, n) refresh fast as
 select a, sum(b), count(*) from t_mv_avg_overflow group by a;
 insert into t_mv_avg_overflow values (2, 1, 80000000000000000000000000000000000);
-refresh materialized view mv_sum_overflow fast;
-refresh materialized view mv_avg_overflow fast;
-select av, s, n from mv_avg_overflow;
-av	s	n
-70000000000000000000000000000000000.000000000000000000000000000000	40000000000000000000000000000000000.000000000000000000000000000000	2
-select s, n from mv_sum_overflow;
-s	n
-40000000000000000000000000000000000.000000000000000000000000000000	2
 set sql_mode = '';
 refresh materialized view mv_avg_strict fast;
-Error 1690 (22003): %s value is out of range in '%s'
+Error 1690 (22003): DECIMAL value is out of range in '(65, 30)'
 select av, s, n from mv_avg_strict;
 av	s	n
 60000000000000000000000000000000000.000000000000000000000000000000	60000000000000000000000000000000000.000000000000000000000000000000	1
 refresh materialized view mv_sum_strict fast;
-Error 1690 (22003): %s value is out of range in '%s'
+Error 1690 (22003): DECIMAL value is out of range in '(65, 30)'
 refresh materialized view mv_sum_strict complete delta apply;
-Error 1690 (22003): %s value is out of range in '%s'
+Error 1690 (22003): DECIMAL value is out of range in '(65, 30)'
 refresh materialized view mv_sum_strict complete in place;
 Error 1690 (22003): <details>
 refresh materialized view mv_sum_strict complete out of place;
@@ -402,8 +396,6 @@ s	n
 60000000000000000000000000000000000.000000000000000000000000000000	1
 drop materialized view mv_avg_strict;
 drop materialized view mv_sum_strict;
-drop materialized view mv_avg_overflow;
-drop materialized view mv_sum_overflow;
 drop materialized view log on t_mv_avg_overflow;
 drop table t_mv_avg_overflow;
 set sql_mode = 'STRICT_TRANS_TABLES';

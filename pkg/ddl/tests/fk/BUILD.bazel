@@ -11,6 +11,7 @@ go_test(
     shard_count = 18,
     deps = [
         "//pkg/config",
+        "//pkg/config/kerneltype",
         "//pkg/ddl",
         "//pkg/ddl/testutil",
         "//pkg/domain",
@@ -21,7 +22,10 @@ go_test(
         "//pkg/meta/model",
         "//pkg/parser/ast",
         "//pkg/parser/auth",
+        "//pkg/planner/core/base",
+        "//pkg/planner/core/operator/physicalop",
         "//pkg/sessiontxn",
+        "//pkg/table",
         "//pkg/testkit",
         "//pkg/testkit/testfailpoint",
         "//pkg/testkit/testsetup",

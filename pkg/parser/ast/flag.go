@@ -58,6 +58,8 @@ func (f *flagSetter) Leave(in Node) bool {
 		x.SetFlag(FlagHasDefault)
 	case *ExistsSubqueryExpr:
 		x.SetFlag(x.Sel.GetFlag())
+	case *FTSQueryFieldExpr:
+		x.SetFlag(x.Expr.GetFlag())
 	case *FuncCallExpr:
 		f.funcCall(x)
 	case *FuncCastExpr:

@@ -28,6 +28,8 @@ import (
 	"github.com/pingcap/tidb/pkg/lightning/mydump"
 	"github.com/pingcap/tidb/pkg/lightning/verification"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/objstore"
+	"github.com/pingcap/tidb/pkg/objstore/storeapi"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/stretchr/testify/require"
 )
@@ -422,4 +424,65 @@ func TestDestroyOneErrorCheckpointNotFound(t *testing.T) {
 	require.Contains(t, err.Error(), "checkpoint for table db1.t2 not found")
 	require.NotContains(t, err.Error(), "--checkpoint-error-ignore")
 	require.NotContains(t, err.Error(), "--checkpoint-error-destroy")
+}
+
+type ctxCheckingStorage struct {
+	storeapi.Storage
+}
+
+func (s *ctxCheckingStorage) WriteFile(ctx context.Context, name string, data []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.Storage.WriteFile(ctx, name, data)
+}
+
+func TestFileCheckpointsDBUpdateUsesCallContext(t *testing.T) {
+	openCtx, cancelOpen := context.WithCancel(context.Background())
+	baseStore, err := objstore.NewLocalStorage(t.TempDir())
+	require.NoError(t, err)
+	store := &ctxCheckingStorage{Storage: baseStore}
+
+	cpdb, err := checkpoints.NewFileCheckpointsDBWithExstorageFileName(openCtx, "file://cp", store, "cp.pb")
+	require.NoError(t, err)
+	cfg := newTestConfig()
+	require.NoError(t, cpdb.Initialize(openCtx, cfg, map[string]*importdef.DBInfo{
+		"db1": {
+			Name:   "db1",
+			Tables: map[string]*importdef.TableInfo{"t1": {Name: "t1"}},
+		},
+	}))
+	require.NoError(t, cpdb.InsertEngineCheckpoints(openCtx, "`db1`.`t1`", map[int32]*checkpoints.EngineCheckpoint{
+		0: {
+			Status: checkpoints.CheckpointStatusLoaded,
+			Chunks: []*checkpoints.ChunkCheckpoint{{
+				Key:      checkpoints.ChunkCheckpointKey{Path: "chunk-1.sql", Offset: 0},
+				FileMeta: mydump.SourceFileMeta{Path: "chunk-1.sql", Type: mydump.SourceTypeSQL, FileSize: 37},
+				Chunk:    mydump.Chunk{Offset: 0, EndOffset: 37, RowIDMax: 1},
+			}},
+		},
+	}))
+
+	// Cancel the open context, then persist an update with a live call context.
+	cancelOpen()
+	cpd := checkpoints.NewTableCheckpointDiff()
+	(&checkpoints.ChunkCheckpointMerger{
+		EngineID: 0,
+		Key:      checkpoints.ChunkCheckpointKey{Path: "chunk-1.sql", Offset: 0},
+		Pos:      37,
+		RealPos:  37,
+		RowID:    1,
+	}).MergeInto(cpd)
+	require.NoError(t, cpdb.Update(context.Background(), map[string]*checkpoints.TableCheckpointDiff{"`db1`.`t1`": cpd}))
+
+	// Verify the update was persisted to storage.
+	reopened, err := checkpoints.NewFileCheckpointsDBWithExstorageFileName(context.Background(), "file://cp", baseStore, "cp.pb")
+	require.NoError(t, err)
+	got, err := reopened.Get(context.Background(), "`db1`.`t1`")
+	require.NoError(t, err)
+	require.Len(t, got.Engines[0].Chunks, 1)
+	require.Equal(t, int64(37), got.Engines[0].Chunks[0].Chunk.Offset)
+
+	// Passing a canceled call context should propagate cancellation to storage writes.
+	require.ErrorIs(t, cpdb.Update(openCtx, map[string]*checkpoints.TableCheckpointDiff{"`db1`.`t1`": cpd}), context.Canceled)
 }
