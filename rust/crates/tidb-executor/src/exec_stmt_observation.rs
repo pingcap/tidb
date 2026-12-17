@@ -761,16 +761,26 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockRUConsumption").is_some() {
             last_ru_consumption = observation.text.len() as f64;
         }
-        self.session_vars_mut().last_query_info = tidb_sessionstates::QueryInfo {
-            txn_scope: "global".to_owned(),
-            start_ts,
-            for_update_ts,
-            ru_consumption: last_ru_consumption,
-            // Go `statementRUTotal`: `finishStatementRU`'s total, which the
-            // classic kernel leaves 0 (statement RU is NextGen's).
-            ru_v2_consumption: statement_ru_total,
-            err_msg: error.unwrap_or_default(),
-        };
+        // Every field is written (the pattern names them all); the scope's
+        // text is kept rather than copied again.
+        let tidb_sessionstates::QueryInfo {
+            txn_scope,
+            start_ts: last_start_ts,
+            for_update_ts: last_for_update_ts,
+            ru_consumption,
+            ru_v2_consumption,
+            err_msg,
+        } = &mut self.session_vars_mut().last_query_info;
+        if txn_scope != "global" {
+            *txn_scope = "global".to_owned();
+        }
+        *last_start_ts = start_ts;
+        *last_for_update_ts = for_update_ts;
+        *ru_consumption = last_ru_consumption;
+        // Go `statementRUTotal`: `finishStatementRU`'s total, which the
+        // classic kernel leaves 0 (statement RU is NextGen's).
+        *ru_v2_consumption = statement_ru_total;
+        *err_msg = error.unwrap_or_default();
     }
 
 
