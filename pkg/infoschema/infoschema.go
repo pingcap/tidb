@@ -1031,6 +1031,20 @@ func (ts *SessionExtendedInfoSchema) TableByID(ctx stdctx.Context, id int64) (ta
 	return ts.InfoSchema.TableByID(ctx, id)
 }
 
+// HasLocalTemporaryTable reports whether is has any local temporary tables attached.
+func HasLocalTemporaryTable(is InfoSchema) bool {
+	for {
+		extended, ok := is.(*SessionExtendedInfoSchema)
+		if !ok {
+			return false
+		}
+		if extended.LocalTemporaryTables != nil && extended.LocalTemporaryTables.Count() > 0 {
+			return true
+		}
+		is = extended.InfoSchema
+	}
+}
+
 // SchemaByID implements InfoSchema.SchemaByID, it returns a stale DBInfo even if it's dropped.
 func (ts *SessionExtendedInfoSchema) SchemaByID(id int64) (*model.DBInfo, bool) {
 	if ts.LocalTemporaryTables != nil {

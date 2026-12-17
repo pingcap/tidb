@@ -31,13 +31,28 @@ import (
 
 // Handle is the handler for expensive query.
 type Handle struct {
-	exitCh chan struct{}
-	sm     atomic.Value
+	exitCh                     chan struct{}
+	sm                         atomic.Value
+	logOnQueryExceedMemQuotaFn func(uint64)
 }
 
 // NewExpensiveQueryHandle builds a new expensive query handler.
 func NewExpensiveQueryHandle(exitCh chan struct{}) *Handle {
-	return &Handle{exitCh: exitCh}
+	h := &Handle{exitCh: exitCh}
+	h.logOnQueryExceedMemQuotaFn = h.LogOnQueryExceedMemQuota
+	return h
+}
+
+// LogOnQueryExceedMemQuotaFn returns a cached method value for LogOnQueryExceedMemQuota
+// to avoid per-statement method-value closure allocations on hot paths.
+func (eqh *Handle) LogOnQueryExceedMemQuotaFn() func(uint64) {
+	if eqh == nil {
+		return nil
+	}
+	if eqh.logOnQueryExceedMemQuotaFn != nil {
+		return eqh.logOnQueryExceedMemQuotaFn
+	}
+	return eqh.LogOnQueryExceedMemQuota
 }
 
 // SetSessionManager sets the Manager which is used to fetching the info

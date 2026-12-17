@@ -375,7 +375,7 @@ var defaultSysVars = []*SysVar{
 		return strconv.FormatUint(s.TxnCtx.StartTS, 10), nil
 	}},
 	{Scope: vardef.ScopeSession, Name: vardef.TiDBLastTxnInfo, Value: "", ReadOnly: true, GetSession: func(s *SessionVars) (string, error) {
-		return s.LastTxnInfo, nil
+		return s.GetLastTxnInfo(), nil
 	}},
 	{Scope: vardef.ScopeSession, Name: vardef.TiDBLastQueryInfo, Value: "", ReadOnly: true, GetSession: func(s *SessionVars) (string, error) {
 		info, err := json.Marshal(s.LastQueryInfo)

@@ -176,8 +176,11 @@ func SetTypeFlag(flag *uint, flagItem uint, on bool) {
 
 // InferParamTypeFromDatum is used for plan cache to infer the type of a parameter from its datum.
 func InferParamTypeFromDatum(d *Datum, tp *FieldType) {
-	InferParamTypeFromUnderlyingValue(d.GetValue(), tp)
-	if IsStringKind(d.k) {
+	InferParamTypeFromScalarDatum(d, tp)
+	if IsStringKind(d.k) && d.collation != "" {
+		if d.k == KindString && d.collation == mysql.DefaultCollationName {
+			return
+		}
 		// consider charset and collation here
 		c, err := collate.GetCollationByName(d.collation)
 		if err != nil || c == nil {
@@ -185,6 +188,63 @@ func InferParamTypeFromDatum(d *Datum, tp *FieldType) {
 		}
 		tp.SetCharset(c.CharsetName)
 		tp.SetCollate(d.collation)
+	}
+}
+
+// InferParamTypeFromScalarDatum infers a parameter's FieldType from d without boxing scalar values into any.
+func InferParamTypeFromScalarDatum(d *Datum, tp *FieldType) {
+	if d == nil {
+		InferParamTypeFromUnderlyingValue(nil, tp)
+		return
+	}
+	switch d.Kind() {
+	case KindNull:
+		tp.SetType(mysql.TypeNull)
+		tp.SetFlen(0)
+		tp.SetDecimal(0)
+		tp.SetCharset(mysql.DefaultCharset)
+		tp.SetCollate(mysql.DefaultCollationName)
+	case KindInt64:
+		tp.AddFlag(mysql.NotNullFlag)
+		tp.SetType(mysql.TypeLonglong)
+		tp.SetFlen(UnspecifiedLength)
+		tp.SetDecimal(0)
+		SetBinChsClnFlag(tp)
+	case KindUint64:
+		tp.AddFlag(mysql.NotNullFlag)
+		tp.SetType(mysql.TypeLonglong)
+		tp.AddFlag(mysql.UnsignedFlag)
+		tp.SetFlen(UnspecifiedLength)
+		tp.SetDecimal(0)
+		SetBinChsClnFlag(tp)
+	case KindFloat32:
+		tp.AddFlag(mysql.NotNullFlag)
+		tp.SetType(mysql.TypeFloat)
+		s := strconv.FormatFloat(float64(d.GetFloat32()), 'f', -1, 32)
+		tp.SetFlen(len(s))
+		tp.SetDecimal(UnspecifiedLength)
+		SetBinChsClnFlag(tp)
+	case KindFloat64:
+		tp.AddFlag(mysql.NotNullFlag)
+		tp.SetType(mysql.TypeDouble)
+		tp.SetFlen(UnspecifiedLength)
+		tp.SetDecimal(UnspecifiedLength)
+		SetBinChsClnFlag(tp)
+	case KindString:
+		tp.AddFlag(mysql.NotNullFlag)
+		tp.SetType(mysql.TypeVarString)
+		tp.SetFlen(UnspecifiedLength)
+		tp.SetDecimal(UnspecifiedLength)
+		tp.SetCharset(mysql.DefaultCharset)
+		tp.SetCollate(mysql.DefaultCollationName)
+	case KindBytes:
+		tp.AddFlag(mysql.NotNullFlag)
+		tp.SetType(mysql.TypeBlob)
+		tp.SetFlen(UnspecifiedLength)
+		tp.SetDecimal(UnspecifiedLength)
+		SetBinChsClnFlag(tp)
+	default:
+		InferParamTypeFromUnderlyingValue(d.GetValue(), tp)
 	}
 }
 
