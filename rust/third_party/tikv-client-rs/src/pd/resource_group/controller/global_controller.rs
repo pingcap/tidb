@@ -1590,12 +1590,7 @@ impl crate::resource_control::ResourceGroupController for ResourceGroupsControll
         resource_group_name: &str,
         request: crate::resource_control::RequestInfo,
     ) -> Option<crate::Result<crate::resource_control::RequestWaitResult>> {
-        let name = if resource_group_name.is_empty() {
-            DEFAULT_RESOURCE_GROUP_NAME
-        } else {
-            resource_group_name
-        };
-        self.with_group_controller(name, |gc| gc.try_on_request_wait_sync(&request))
+        self.with_group_controller(resource_group_name, |gc| gc.try_on_request_wait_sync(&request))
             .flatten()
             .map(|res| {
                 res.map(|(consumption, penalty, wait_duration, priority)| {

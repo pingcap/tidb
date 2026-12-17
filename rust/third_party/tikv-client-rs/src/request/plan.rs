@@ -564,11 +564,15 @@ impl<Req: KvRequest> Dispatch<Req> {
         request: Cow<'_, Req>,
         mut dispatched_target: Option<&mut Option<String>>,
     ) -> Result<Req::Response> {
-        let resource_control = self
-            .resource_control
-            .clone()
-            .or_else(crate::resource_control::global_controller);
-        let selected_resource_control = resource_control.as_ref().and_then(|controller| {
+        let global_rc;
+        let resource_control = match self.resource_control.as_ref() {
+            Some(controller) => Some(controller),
+            None => {
+                global_rc = crate::resource_control::global_controller();
+                global_rc.as_ref()
+            }
+        };
+        let selected_resource_control = resource_control.and_then(|controller| {
             crate::resource_control::select(
                 controller,
                 request.as_ref(),
@@ -610,11 +614,20 @@ impl<Req: KvRequest> Dispatch<Req> {
         // the one copy it makes, so the plan's request is not copied here.
         let mut patch = None;
         let admission_result = match &selected_resource_control {
-            Some(selected) => selected
-                .controller
-                .on_request_wait(&selected.resource_group_name, selected.request)
-                .await
-                .map(|result| {
+            Some(selected) => {
+                let wait_result = match selected
+                    .controller
+                    .try_on_request_wait_sync(&selected.resource_group_name, selected.request)
+                {
+                    Some(res) => res,
+                    None => {
+                        selected
+                            .controller
+                            .on_request_wait(&selected.resource_group_name, selected.request)
+                            .await
+                    }
+                };
+                wait_result.map(|result| {
                     if let Some(ru_details) = self.ru_details() {
                         ru_details.update(&result.consumption, result.wait_duration);
                     }
@@ -622,7 +635,8 @@ impl<Req: KvRequest> Dispatch<Req> {
                         penalty: result.penalty,
                         priority: result.priority,
                     });
-                }),
+                })
+            }
             None => Ok(()),
         };
         let patch = patch.as_ref();
@@ -765,20 +779,35 @@ impl<Req: KvRequest> Dispatch<Req> {
                 .or_else(crate::traffic::current_network_traffic_details),
         };
         // The size of what was sent: the request with its patch applied.
-        let request_size = match patch {
-            Some(patch) => network_collector
-                .on_request_with_size(request.as_ref(), Some(request.network_request_size_with_patch(patch))),
-            None => network_collector.on_request(request.as_ref()),
+        // Measured only when something accounts for traffic; an unpatched
+        // request's size is the one resource control already took
+        // (`RequestInfo::request_size` is `network_request_size`).
+        let base_request_size = selected_resource_control
+            .as_ref()
+            .map(|selected| selected.request.request_size);
+        let request_size = if network_collector.observes_traffic() {
+            match patch {
+                Some(patch) => network_collector.on_request_with_size(
+                    request.as_ref(),
+                    Some(request.network_request_size_with_patch(patch)),
+                ),
+                None => network_collector.on_request_with_size(request.as_ref(), base_request_size),
+            }
+        } else {
+            None
         };
-        if let Ok(response) = &result {
-            network_collector.on_response(request.as_ref(), response.as_ref(), request_size);
-        }
+        let response_size = if let Ok(response) = &result {
+            network_collector.on_response(request.as_ref(), response.as_ref(), request_size)
+        } else {
+            None
+        };
         let result = match result {
             Ok(response) => match selected_resource_control {
                 Some(selected) => {
                     let response_info =
-                        crate::resource_control::ResponseInfo::from_dispatch_response(
+                        crate::resource_control::ResponseInfo::from_dispatch_response_with_size(
                             response.as_ref(),
+                            response_size,
                         );
                     let settlement = selected.controller.on_response_wait(
                         &selected.resource_group_name,
@@ -5254,6 +5283,78 @@ mod test {
                 "kv.request.result".to_owned(),
             ]
         );
+    }
+
+    /// An admission the controller can grant without waiting (a burstable
+    /// group, which is every request of a default cluster) is taken from its
+    /// synchronous answer: the waiting path, a boxed future per request, is
+    /// for admissions that may wait.
+    #[tokio::test]
+    async fn an_admission_that_does_not_wait_skips_the_waiting_path() {
+        struct ImmediateController {
+            settled: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::resource_control::ResourceGroupController for ImmediateController {
+            fn try_on_request_wait_sync(
+                &self,
+                resource_group_name: &str,
+                _: crate::resource_control::RequestInfo,
+            ) -> Option<Result<crate::resource_control::RequestWaitResult>> {
+                assert_eq!(resource_group_name, "immediate-group");
+                Some(Ok(crate::resource_control::RequestWaitResult {
+                    consumption: Default::default(),
+                    penalty: None,
+                    wait_duration: Duration::ZERO,
+                    priority: 0,
+                }))
+            }
+
+            async fn on_request_wait(
+                &self,
+                _: &str,
+                _: crate::resource_control::RequestInfo,
+            ) -> Result<crate::resource_control::RequestWaitResult> {
+                panic!("an admission answered synchronously must not wait")
+            }
+
+            fn on_response_wait(
+                &self,
+                _: &str,
+                _: crate::resource_control::RequestInfo,
+                _: crate::resource_control::ResponseInfo,
+            ) -> Result<crate::resource_control::ResponseWaitResult> {
+                self.settled.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(Default::default())
+            }
+        }
+
+        let settled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let controller = Arc::new(ImmediateController {
+            settled: Arc::clone(&settled),
+        });
+        let client = MockKvClient::with_dispatch_hook(|_| {
+            Ok(Box::new(kvrpcpb::GetResponse::default()) as Box<dyn std::any::Any>)
+        });
+        PlanBuilder::new(
+            Arc::new(MockPdClient::default()),
+            Keyspace::Disable,
+            kvrpcpb::GetRequest::default(),
+        )
+        .resource_group("immediate-group")
+        .resource_control(controller)
+        .single_region_with_store(RegionStore::new(
+            MockPdClient::region1(),
+            Arc::new(client),
+        ))
+        .await
+        .unwrap()
+        .plan()
+        .execute()
+        .await
+        .unwrap();
+        assert_eq!(settled.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

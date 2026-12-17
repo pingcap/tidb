@@ -524,6 +524,7 @@ impl SnapshotRuntimeStats {
         Arc::clone(&self.region_request_stats)
     }
 
+    #[cfg(test)]
     fn record_rpc(&self, command: SnapshotRpcCommand, duration: Duration) {
         let mut inner = self.inner.lock().expect("snapshot stats lock poisoned");
         let stat = inner.rpc.entry(command);
@@ -537,14 +538,28 @@ impl SnapshotRuntimeStats {
         Self::merge_exec_detail(&mut inner, detail);
     }
 
-    fn record_point_response(&self, detail: Option<&kvrpcpb::ExecDetailsV2>, payload_bytes: u64) {
+    fn record_rpc_and_point_response(
+        &self,
+        rpc: Option<(SnapshotRpcCommand, Duration)>,
+        point: Option<(Option<&kvrpcpb::ExecDetailsV2>, u64)>,
+    ) {
+        if rpc.is_none() && point.is_none() {
+            return;
+        }
         let mut inner = self.inner.lock().expect("snapshot stats lock poisoned");
-        let scan_detail = detail.and_then(|detail| detail.scan_detail_v2.as_ref());
-        inner
-            .point_response
-            .record_response(scan_detail, payload_bytes);
-        if let Some(detail) = detail {
-            Self::merge_exec_detail(&mut inner, detail);
+        if let Some((command, duration)) = rpc {
+            let stat = inner.rpc.entry(command);
+            stat.count += 1;
+            stat.duration += duration;
+        }
+        if let Some((detail, payload_bytes)) = point {
+            let scan_detail = detail.and_then(|detail| detail.scan_detail_v2.as_ref());
+            inner
+                .point_response
+                .record_response(scan_detail, payload_bytes);
+            if let Some(detail) = detail {
+                Self::merge_exec_detail(&mut inner, detail);
+            }
         }
     }
 
@@ -617,17 +632,17 @@ impl SnapshotReadHook {
         started: Option<(SnapshotRpcCommand, crate::util::monotonic::Instant)>,
         result: &RpcDispatchResult,
     ) {
-        if let (Some(stats), Some((command, started))) = (&self.stats, started) {
-            stats.record_rpc(command, started.elapsed());
-        }
-        let Ok(response) = result else {
-            return;
+        let rpc = started.map(|(command, started)| (command, started.elapsed()));
+        let point = if let Ok(response) = result {
+            observe_snapshot_read_sli(response.as_ref());
+            self.stats
+                .as_ref()
+                .and_then(|_| snapshot_point_response(request, response.as_ref()))
+        } else {
+            None
         };
-        observe_snapshot_read_sli(response.as_ref());
         if let Some(stats) = &self.stats {
-            if let Some((detail, payload_bytes)) = snapshot_point_response(request, response.as_ref()) {
-                stats.record_point_response(detail, payload_bytes);
-            }
+            stats.record_rpc_and_point_response(rpc, point);
         }
     }
 }

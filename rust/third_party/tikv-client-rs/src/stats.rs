@@ -16,16 +16,40 @@ use prometheus::{Counter, CounterVec};
 
 use crate::Result;
 
+/// The hasher of a map whose keys are already hashes (the FNV-1a of a
+/// series' name and label values): the key is its own hash, where the
+/// default SipHash would hash it again on every observation.
+#[derive(Default)]
+struct KeyIsHash(u64);
+
+impl std::hash::Hasher for KeyIsHash {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("the map's keys are u64 hashes");
+    }
+
+    fn write_u64(&mut self, key: u64) {
+        self.0 = key;
+    }
+}
+
 struct ResolvedSeries<T> {
     generation: u64,
-    by_hash: std::collections::HashMap<u64, Vec<(&'static str, Box<[String]>, T)>>,
+    by_hash: std::collections::HashMap<
+        u64,
+        Vec<(&'static str, Box<[String]>, T)>,
+        std::hash::BuildHasherDefault<KeyIsHash>,
+    >,
 }
 
 impl<T> Default for ResolvedSeries<T> {
     fn default() -> Self {
         Self {
             generation: 0,
-            by_hash: std::collections::HashMap::new(),
+            by_hash: std::collections::HashMap::default(),
         }
     }
 }

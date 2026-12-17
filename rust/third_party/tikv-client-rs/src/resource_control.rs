@@ -182,6 +182,14 @@ pub(crate) enum Response<'a> {
 
 impl ResponseInfo {
     pub(crate) fn from_response(response: Response<'_>) -> Self {
+        Self::from_response_sized(response, None)
+    }
+
+    /// [`Self::from_response`] for a response whose encoded size the caller
+    /// has already measured (`network_response_size`, the same
+    /// `encoded_len`), so it is not measured twice.
+    fn from_response_sized(response: Response<'_>, encoded_len: Option<u64>) -> Self {
+        let size_of = |measure: &dyn Fn() -> usize| encoded_len.unwrap_or_else(|| measure() as u64);
         match response {
             Response::Cop(response) => {
                 let details = response.exec_details_v2.as_deref();
@@ -204,7 +212,7 @@ impl ResponseInfo {
                 Self {
                     read_bytes,
                     kv_cpu: kv_cpu_duration,
-                    response_size: response.encoded_len() as u64,
+                    response_size: size_of(&|| response.encoded_len()),
                 }
             }
             Response::CopStream(response) => {
@@ -224,14 +232,16 @@ impl ResponseInfo {
                     response_size: 0,
                 }
             }
-            Response::Get(response) => {
-                Self::from_details(response.exec_details_v2.as_deref(), response.encoded_len())
-            }
-            Response::BatchGet(response) => {
-                Self::from_details(response.exec_details_v2.as_deref(), response.encoded_len())
-            }
+            Response::Get(response) => Self::from_details(
+                response.exec_details_v2.as_deref(),
+                size_of(&|| response.encoded_len()) as usize,
+            ),
+            Response::BatchGet(response) => Self::from_details(
+                response.exec_details_v2.as_deref(),
+                size_of(&|| response.encoded_len()) as usize,
+            ),
             Response::Scan(response) => {
-                let response_size = response.encoded_len() as u64;
+                let response_size = size_of(&|| response.encoded_len());
                 Self {
                     // client-go has no execution details for ScanResponse, so
                     // it uses the encoded response as its best read-byte
@@ -248,16 +258,23 @@ impl ResponseInfo {
     /// Unsupported commands deliberately settle with zero values, matching
     /// client-go's `MakeResponseInfo` default case.
     pub(crate) fn from_dispatch_response(response: &dyn Any) -> Self {
+        Self::from_dispatch_response_with_size(response, None)
+    }
+
+    /// [`Self::from_dispatch_response`] for a response whose encoded size the
+    /// traffic accounting has already measured.
+    pub(crate) fn from_dispatch_response_with_size(response: &dyn Any, encoded_len: Option<u64>) -> Self {
         if let Some(response) = response.downcast_ref::<coprocessor::Response>() {
-            Self::from_response(Response::Cop(response))
+            Self::from_response_sized(Response::Cop(response), encoded_len)
         } else if let Some(response) = response.downcast_ref::<CoprocessorStreamResponse>() {
+            // Its size is never the wrapper's (see `from_response_sized`).
             Self::from_response(Response::CopStream(response.first.as_ref()))
         } else if let Some(response) = response.downcast_ref::<kvrpcpb::GetResponse>() {
-            Self::from_response(Response::Get(response))
+            Self::from_response_sized(Response::Get(response), encoded_len)
         } else if let Some(response) = response.downcast_ref::<kvrpcpb::BatchGetResponse>() {
-            Self::from_response(Response::BatchGet(response))
+            Self::from_response_sized(Response::BatchGet(response), encoded_len)
         } else if let Some(response) = response.downcast_ref::<kvrpcpb::ScanResponse>() {
-            Self::from_response(Response::Scan(response))
+            Self::from_response_sized(Response::Scan(response), encoded_len)
         } else {
             Self::default()
         }
@@ -433,19 +450,19 @@ pub(crate) fn global_controller() -> Option<ResourceGroupControllerHandle> {
         .map(|boxed| boxed.0.clone())
 }
 
-pub(crate) struct SelectedResourceControl {
+pub(crate) struct SelectedResourceControl<'a> {
     pub resource_group_name: String,
-    pub controller: ResourceGroupControllerHandle,
+    pub controller: &'a dyn ResourceGroupController,
     pub request: RequestInfo,
 }
 
-pub(crate) fn select(
-    controller: &ResourceGroupControllerHandle,
+pub(crate) fn select<'a>(
+    controller: &'a ResourceGroupControllerHandle,
     request: &dyn Request,
     replica_number: i64,
     access_location: AccessLocationType,
     predicted_read_bytes: u64,
-) -> Option<SelectedResourceControl> {
+) -> Option<SelectedResourceControl<'a>> {
     let resource_group_name = request.resource_group_name()?;
     let request_source = request
         .tikv_context()
@@ -465,7 +482,7 @@ pub(crate) fn select(
     }
     (!request_info.bypass).then_some(SelectedResourceControl {
         resource_group_name: resource_group_name.to_owned(),
-        controller: controller.clone(),
+        controller: controller.as_ref(),
         request: request_info,
     })
 }

@@ -1968,12 +1968,16 @@ impl KvRpcClient {
             ))
             .await;
         }
-        if let Some(send) =
-            connection_thread::dispatch_connection_read(self, request, patch, timeout, forwarded_host)
-        {
-            return send.await;
-        }
-        self.dispatch_uncollapsed(request, patch, timeout, forwarded_host)
+        let (homed, timeout) =
+            match connection_thread::resolve_connection_read(self, request, patch, timeout, forwarded_host) {
+                connection_thread::HomedDispatch::Hit(client, timeout) => (Some(client), Some(timeout)),
+                connection_thread::HomedDispatch::Dial(send) => return send.await,
+                connection_thread::HomedDispatch::Bypass => (None, timeout),
+            };
+        homed
+            .as_deref()
+            .unwrap_or(self)
+            .dispatch_uncollapsed(request, patch, timeout, forwarded_host)
             .await
     }
 

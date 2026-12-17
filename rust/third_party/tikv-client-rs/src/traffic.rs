@@ -110,7 +110,7 @@ pub(crate) struct NetworkCollector {
 }
 
 impl NetworkCollector {
-    fn observes_traffic(&self) -> bool {
+    pub(crate) fn observes_traffic(&self) -> bool {
         self.stale_read || self.exec_details.is_some() || self.details.is_some()
     }
 
@@ -149,17 +149,17 @@ impl NetworkCollector {
         request: &dyn crate::store::Request,
         response: &dyn std::any::Any,
         request_size: Option<u64>,
-    ) {
+    ) -> Option<u64> {
         let observe_replica_read = matches!(
             self.access_location,
             crate::kv::AccessLocationType::LocalZone | crate::kv::AccessLocationType::CrossZone
         ) && request.is_network_read_request();
         if !self.observes_traffic() && !observe_replica_read {
-            return;
+            return None;
         }
         let size = crate::store::network_response_size(response);
         if size == 0 {
-            return;
+            return Some(0);
         }
         let cross_zone = self.access_location == crate::kv::AccessLocationType::CrossZone;
         let size_i64 = i64::try_from(size).unwrap_or(i64::MAX);
@@ -184,6 +184,7 @@ impl NetworkCollector {
                 self.access_location,
             );
         }
+        Some(size)
     }
 }
 

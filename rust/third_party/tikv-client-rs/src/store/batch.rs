@@ -1509,6 +1509,7 @@ fn receive_batch_response(
             estimated_one_way_delay: Duration::ZERO,
             last_canceled_entry_log_time: None,
         },
+        Instant::now(),
     )
 }
 
@@ -1528,6 +1529,7 @@ fn receive_batch_response_logged(
     pending: &BatchPendingResponses,
     response: tikvpb::BatchCommandsResponse,
     log_context: &mut BatchRecvLog<'_>,
+    response_received_at: Instant,
 ) -> std::result::Result<BatchReceiveSummary, BatchReceiveError> {
     let target = log_context.target;
     let request_id_count = response.request_ids.len();
@@ -1538,7 +1540,6 @@ fn receive_batch_response_logged(
         ..Default::default()
     };
     let pair_count = request_id_count.min(response_count);
-    let response_received_at = Instant::now();
     let deliver_one = |id: u64,
                        entry: Option<super::command::BatchPendingResponse>,
                        resp: tikvpb::batch_commands_response::Response,
@@ -1689,13 +1690,21 @@ where
     // and counters, resolved once for its labels.
     let metrics = BatchStreamMetrics::new(target, connection_index, !forwarded_host.is_empty());
     let mut last_canceled_entry_log_time = None;
+    // One wait for the stop, kept across the loop's turns: a new one per
+    // response would register with the cancellation again each time.
+    let cancelled = cancellation.cancelled();
+    tokio::pin!(cancelled);
     loop {
         let receive_started = Instant::now();
         let response = tokio::select! {
-            _ = cancellation.cancelled() => return BatchReceiveLoopExit::Stopped,
+            biased;
+            _ = &mut cancelled => return BatchReceiveLoopExit::Stopped,
             response = responses.next() => response,
         };
-        let receive_duration = receive_started.elapsed();
+        // The moment the response arrived: also when its processing starts
+        // and what its requests' receive stage is measured to.
+        let received_at = Instant::now();
+        let receive_duration = received_at.saturating_duration_since(receive_started);
         metrics.observe_recv_loop_recv(receive_duration);
         if receive_duration > BATCH_RECV_TAIL_LATENCY_THRESHOLD {
             metrics.observe_tail(BatchStreamTailKind::Receive, receive_duration);
@@ -1724,7 +1733,7 @@ where
                         }
                     }
                 }
-                let process_started = Instant::now();
+                let process_started = received_at;
                 if let Some(feedback) = response.health_feedback.as_ref() {
                     if let Some(listener) = event_listener.read().unwrap().clone() {
                         listener.on_health_feedback(feedback);
@@ -1737,7 +1746,7 @@ where
                     estimated_one_way_delay: one_way_delay,
                     last_canceled_entry_log_time,
                 };
-                let result = receive_batch_response_logged(pending, response, &mut log_context);
+                let result = receive_batch_response_logged(pending, response, &mut log_context, received_at);
                 last_canceled_entry_log_time = log_context.last_canceled_entry_log_time;
                 if let Ok(summary) = &result {
                     if let Some(highest_request_id) = summary.highest_request_id {
@@ -4112,6 +4121,7 @@ mod tests {
                 ..Default::default()
             },
             &mut log_context,
+            Instant::now(),
         )
         .unwrap();
         assert_eq!((summary.outdated, summary.cancelled), (1, 1));
