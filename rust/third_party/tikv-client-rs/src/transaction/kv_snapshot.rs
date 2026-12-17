@@ -1252,6 +1252,44 @@ mod tests {
         eprintln!("bench_snapshot_get: median {:.0} ns, min {:.0} ns", samples[samples.len() / 2], samples[0]);
     }
 
+    /// The floor under [`bench_snapshot_get`]: the work one Get cannot skip
+    /// (region lookup, the leader's store, the request's context, one
+    /// dispatch) with none of the request-plan layers, in ns. The difference
+    /// is what the layers cost (go-shaped-hot-path-execplan.md, A1).
+    /// `cargo test --release --lib bench_snapshot_get_floor -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_snapshot_get_floor() {
+        use crate::request::Shardable as _;
+        let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |_request: &dyn Any| {
+                Ok(Box::new(kvrpcpb::GetResponse { value: b"value".to_vec(), ..Default::default() }) as Box<dyn Any>)
+            },
+        )));
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let run = |n: usize| {
+            let started = std::time::Instant::now();
+            for _ in 0..n {
+                let value = runtime.block_on(async {
+                    let key = Key::from(b"key".to_vec());
+                    let region = pd_client.region_for_key(&key).await.unwrap();
+                    let store = pd_client.map_region_to_store(region).await.unwrap();
+                    let mut request = crate::transaction::requests::new_get_request(Vec::from(key), u64::MAX);
+                    request.apply_store(&store).unwrap();
+                    let response = store.client.dispatch(&request).await.unwrap();
+                    response.downcast::<kvrpcpb::GetResponse>().unwrap().value
+                });
+                assert!(!value.is_empty());
+            }
+            started.elapsed().as_nanos() as f64 / n as f64
+        };
+        run(20_000);
+        let rounds: usize = std::env::var("BENCH_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(7);
+        let mut samples: Vec<f64> = (0..rounds).map(|_| run(50_000)).collect();
+        samples.sort_by(f64::total_cmp);
+        eprintln!("bench_snapshot_get_floor: median {:.0} ns, min {:.0} ns", samples[samples.len() / 2], samples[0]);
+    }
+
     /// [`bench_snapshot_get`] on `BENCH_THREADS` threads (default 12) that
     /// share one client, as a server's connections do: the ns one Get takes
     /// on each thread. Against the one-thread figure it shows what the

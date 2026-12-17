@@ -66,20 +66,10 @@ suites green.
 
 ## Progress
 
-- [ ] M7 StmtContext lifecycle (~15 us/q of the connection's 61 at 16
-  threads): in-place reset in `CachedStmtCtx::acquire` (Go `StmtCtx.Reset`),
-  shared statement strings (`Arc<str>`) from the prepared statement through
-  the observation, summary and process info, the process-list plan copy.
-- [ ] M10 point Get in client-go's shape (~5 us/q). The Get runs through
-  Dispatch -> ResolveLockForRead -> RetryableMultiRegion -> shard handler ->
-  send_req_once (7.5 us of layers on the connection goroutine; Go's
-  KVSnapshot.get layers ~2.2). Port `KVSnapshot.get`'s loop directly
-  (LocateKey, SendReqCtx, region error, key error -> resolve), reusing the
-  leaf functions the plan handlers use, and build the request once per
-  snapshot read instead of a plan per call.
-- [ ] M11 cached point plan open (~4 us/q): Go's point-plan short path
-  (`ExecStmt.PointGet`, `IsSafeToReusePointGetExecutor`) and the
-  statement-context acquire (1.75 us) in place.
+The StmtContext lifecycle (old M7), the point Get in client-go's shape (old
+M10) and the cached point plan open (old M11) moved to
+`go-shaped-hot-path-execplan.md`, which ports them structurally.
+
 - [ ] M12 plan-cache hit and statement setup (~4 us/q): bind 1.7, reset 1.1,
   implicit transaction 0.7.
 - [ ] M13 gRPC transport (~3 us/q): tonic + h2 8.6 us/q vs Go's grpc ~5.
