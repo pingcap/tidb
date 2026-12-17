@@ -9610,6 +9610,7 @@ dependencies = [
  "sha1 0.11.0",
  "sha2 0.11.1",
  "simdutf8",
+ "smallvec",
  "tempfile",
  "tidb-allocator-stats",
  "tidb-ast",

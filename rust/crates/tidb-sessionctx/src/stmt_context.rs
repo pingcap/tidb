@@ -6969,13 +6969,7 @@ impl StmtContext {
         // `StmtCtx.IsSyncStatsFailed` after execution; planning is what
         // records both, and rendering the plan above is the last step that
         // can add a used-statistics status.
-        plan.used_stats = self
-            .used_stats_info
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .map(|(id, entry)| (*id, entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()))
-            .collect();
+        plan.used_stats = tidb_stmtctx::process_plan::UsedStatsSource::new(Arc::clone(&self.used_stats_info));
         plan.is_sync_stats_failed = self.sync_stats_failed();
         plan.is_tiflash = self.is_tiflash.load(Ordering::Relaxed);
         plan.runaway_rule_kill_action = self.runaway_rule_kill_action();

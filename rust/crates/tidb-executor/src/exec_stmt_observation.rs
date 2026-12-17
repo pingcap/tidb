@@ -591,7 +591,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             used_stats: if observation.routed {
                 std::collections::BTreeMap::new()
             } else {
-                plan.used_stats.clone()
+                plan.used_stats.snapshot()
             },
             rewrite_info: durations.rewrite_phase_info,
             kv_exec_detail: Some(kv_exec_detail),
