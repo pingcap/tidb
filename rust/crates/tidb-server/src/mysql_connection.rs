@@ -2054,17 +2054,23 @@ fn attach_dispatch_labels<S: QuerySession>(
     payload: &[u8],
     prepared: &PreparedStatementRegistry,
 ) -> Option<Option<tidb_cpuprofile::labels::LabelSet>> {
+    let top_enabled = tidb_topsql_state::top_profiling_enabled();
+    let pprof_sql_cpu =
+        tidb_config::config_tree::config::get_global_config().instance.enable_pprof_sql_cpu;
+    if !top_enabled && !pprof_sql_cpu {
+        return None;
+    }
     let raw = tidb_cpuprofile::labels::goroutine_labels();
     let mut restore = None;
     let mut ctx = raw.clone();
-    if tidb_topsql_state::top_profiling_enabled() {
+    if top_enabled {
         if let Some(usages) = engine.sql_cpu_usages() {
             restore = Some(raw.clone());
             let sql_id = usages.alloc_new_sql_id();
             ctx = Some(tidb_topsql::attach_and_register_process_info(ctx, connection_id, sql_id));
         }
     }
-    if tidb_config::config_tree::config::get_global_config().instance.enable_pprof_sql_cpu {
+    if pprof_sql_cpu {
         let label = pprof_label(engine, payload, prepared);
         if !label.is_empty() {
             restore.get_or_insert_with(|| raw.clone());

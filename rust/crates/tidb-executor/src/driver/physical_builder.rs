@@ -4217,6 +4217,49 @@ fn point_range_values(
     Ok(&range.low_val)
 }
 
+fn point_single_handle(
+    table: &crate::TableCommon,
+    ranges: &tidb_ranger::types::Ranges,
+    ctx: &crate::StmtContext,
+) -> Result<tidb_table::tables::TableHandle, DriverError> {
+    if ranges.len() != 1 {
+        return Err(DriverError::unsupported(
+            "a physical PointGet does not retain exactly one key",
+        ));
+    }
+    let values = point_range_values(&ranges[0])?;
+    if !table.common_handle_offsets().is_empty() {
+        if values.len() != table.common_handle_offsets().len()
+            || values.iter().any(tidb_datatype::Datum::is_null)
+        {
+            return Err(DriverError::unsupported(
+                "a retained point-get range does not name one common handle",
+            ));
+        }
+        let encoded = tidb_codec::encode_key_in_timezone(&ctx.session_zone(), values)
+            .map_err(|_| {
+                DriverError::unsupported(
+                    "a retained point-get common handle cannot be encoded",
+                )
+            })?;
+        let handle = tidb_kv::CommonHandle::new(encoded).map_err(|_| {
+            DriverError::unsupported("a retained point-get common handle is invalid")
+        })?;
+        return Ok(tidb_table::tables::TableHandle::Common(
+            handle.encoded().to_vec(),
+        ));
+    }
+    match values {
+        [tidb_datatype::Datum::Int(value)] => Ok(tidb_table::tables::TableHandle::Int(*value)),
+        [tidb_datatype::Datum::UInt(value)] => {
+            Ok(tidb_table::tables::TableHandle::Int(*value as i64))
+        }
+        _ => Err(DriverError::unsupported(
+            "a retained point-get range does not name one integer handle",
+        )),
+    }
+}
+
 fn point_handles(
     table: &crate::TableCommon,
     ranges: &tidb_ranger::types::Ranges,
@@ -4937,19 +4980,14 @@ fn build_point_get(
             snapshot_stats,
         ));
     }
-    let handles = point_handles(&table, &point.ranges, ctx)?;
-    if handles.len() != 1 {
-        return Err(DriverError::unsupported(
-            "a physical PointGet does not retain exactly one key",
-        ));
-    }
+    let handle = point_single_handle(&table, &point.ranges, ctx)?;
     let child = Box::new(
         PointGetExecutor::new_by_handle(
             executor_meta,
             std::sync::Arc::clone(&table),
             point_store(&table, ctx),
-            handles.into_iter().next().expect("checked one handle"),
-            output.clone(),
+            handle,
+            output,
             RowDecodeContext::for_query(ctx),
         )
         .with_lock(point_lock(point.lock, point.select_lock, ctx))
@@ -8136,7 +8174,14 @@ pub(super) fn open_query(
     } else {
         super::begin_run_stmt_region();
     }
-    prepare_execution_plan(PhysicalPlan::make_unique(shared), catalog, ctx)?;
+    if matches!(&**shared, PhysicalPlan::PointGet(point) if point.partition.is_none()) {
+        // A non-partitioned PointGet has no children, no memory table, no
+        // TiFlash engine, and no Apply node, so `prepare_execution_plan` never
+        // mutates the plan and needs no `make_unique` clone.
+        ctx.drain_fold_warnings();
+    } else {
+        prepare_execution_plan(PhysicalPlan::make_unique(shared), catalog, ctx)?;
+    }
     crate::isolation_advise::advise_optimize_with_plan(ctx, shared, false);
     crate::explain::publish_shared_physical_process_info(ctx, shared, catalog)?;
     let physical: &PhysicalPlan = shared;

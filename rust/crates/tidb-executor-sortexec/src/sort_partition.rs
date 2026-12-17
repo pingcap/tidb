@@ -468,6 +468,37 @@ impl SortPartition {
             .collect();
         let mut sort_err: Option<ExecError> = None;
         let mut compare_count = 0u64;
+        // Hoist the failpoint lookup out of the per-comparison closure.
+        let signal_checkpoint_fp = tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/executor/sortexec/SignalCheckpointForSort",
+        )
+        .is_some_and(|v| v.bool());
+        // Single-column fast path (common `ORDER BY c` on OLTP queries):
+        // skips the `by_items` loop, `Option` checks, and per-comparison
+        // failpoint lookup.
+        if by_items.len() == 1 && !signal_checkpoint_fp {
+            if let (Some(compare), Some(columns)) = (&compare_funcs[0], &column_views[0]) {
+                let desc = by_items[0].desc;
+                let compare = compare.as_ref();
+                let columns = columns.as_slice();
+                if memory.is_none_or(|(_, cp)| (self.rows.len() as u64) * 16 < cp) {
+                    tidb_goruntime::go_pdqsort::go_sort_func_by(
+                        &mut self.rows,
+                        |&(left_chunk, left_row), &(right_chunk, right_row)| {
+                            let ordering = compare(
+                                &columns[left_chunk],
+                                left_row,
+                                &columns[right_chunk],
+                                right_row,
+                            );
+                            if desc { ordering.reverse() } else { ordering }
+                        },
+                    );
+                    self.sorted = true;
+                    return Ok(());
+                }
+            }
+        }
         // Go `sortPartition.sortNoLock`: `slices.SortFunc(savedRows,
         // keyColumnsCompare)`, the unstable pdqsort. Up to 12 rows it is an
         // insertion sort that never swaps equal keys; beyond that its pivot
@@ -486,15 +517,9 @@ impl SortPartition {
                         }
                         compare_count = 0;
                     }
-                    // Go `keyColumnsLess` / `parallelSortWorker.keyColumnsLess`.
-                    tidb_failpoint::inject(
-                        "github.com/pingcap/tidb/pkg/executor/sortexec/SignalCheckpointForSort",
-                        |value| {
-                            if value.bool() {
-                                compare_count += 1024;
-                            }
-                        },
-                    );
+                    if signal_checkpoint_fp {
+                        compare_count += 1024;
+                    }
                     compare_count += 1;
                 }
                 let result = (|| {

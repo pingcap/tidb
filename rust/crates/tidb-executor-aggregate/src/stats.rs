@@ -102,6 +102,40 @@ impl HashAggRuntimeStats {
         }
     }
 
+    /// Builds runtime stats for a single-chunk inline execution without
+    /// spawning parallel worker threads.
+    #[must_use]
+    pub fn new_inline(
+        partial_concurrency: usize,
+        final_concurrency: usize,
+        partial_elapsed: Duration,
+        final_elapsed: Duration,
+        task_num: i64,
+    ) -> Self {
+        let partial_ns = nanos(partial_elapsed);
+        let final_ns = nanos(final_elapsed);
+        let partial_stat = Arc::new(AggWorkerStat {
+            task_num: AtomicI64::new(task_num),
+            wait_time: AtomicI64::new(0),
+            exec_time: AtomicI64::new(partial_ns),
+            worker_time: AtomicI64::new(partial_ns),
+        });
+        let final_stat = Arc::new(AggWorkerStat {
+            task_num: AtomicI64::new(0),
+            wait_time: AtomicI64::new(0),
+            exec_time: AtomicI64::new(final_ns),
+            worker_time: AtomicI64::new(final_ns),
+        });
+        Self {
+            partial_concurrency,
+            partial_wall_time: AtomicI64::new(partial_ns),
+            final_concurrency,
+            final_wall_time: AtomicI64::new(final_ns),
+            partial_stats: vec![partial_stat],
+            final_stats: vec![final_stat],
+        }
+    }
+
     /// Go `e.stats.PartialStats = append(..., w.stats)` for a new worker.
     #[must_use]
     pub fn partial_worker(&mut self) -> Arc<AggWorkerStat> {

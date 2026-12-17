@@ -74,6 +74,12 @@ pub trait ResultSetSource {
         Err("result source does not produce chunks".into())
     }
 
+    /// Whether the source is already exhausted after returning rows, allowing
+    /// streaming writers to skip a redundant EOF `next_chunk` pull.
+    fn is_exhausted(&self) -> bool {
+        false
+    }
+
     /// Types of native chunk cells.
     fn field_types(&self) -> &[tidb_datatype::FieldType] {
         &[]
@@ -169,6 +175,10 @@ impl<S: ResultSetSource + ?Sized> ResultSetSource for PullTimedResultSetSource<'
         chunk: &mut tidb_chunk::chunk::Chunk,
     ) -> Result<(), tidb_terror::MysqlError> {
         self.timed(|inner| inner.next_chunk(chunk))
+    }
+
+    fn is_exhausted(&self) -> bool {
+        self.inner.is_exhausted()
     }
 
     fn field_types(&self) -> &[tidb_datatype::FieldType] {
