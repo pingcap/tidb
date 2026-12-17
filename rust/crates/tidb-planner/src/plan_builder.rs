@@ -6765,8 +6765,40 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 plan = expanded;
                 group_by_items = new_items;
             }
+            // Go `havingMap` / `orderMap`: an aggregate only HAVING uses, or
+            // only an ORDER BY auxiliary field holds, takes its arguments as
+            // that clause does; any other is a result. Only a scalar subquery
+            // in an argument reads the clause, so a statement without one
+            // computes none.
+            let arg_clauses: Vec<ClauseCode> = if agg_funcs
+                .iter()
+                .any(|agg| agg.flags() & tidb_ast::FLAG_HAS_SUBQUERY != 0)
+            {
+                let mut seen = vec![(false, false); having_offset];
+                for (position, field) in fields.iter_mut().enumerate().take(having_field_base) {
+                    let in_order = (order_by_from..order_by_to).contains(&position);
+                    aggregation::visit_exprs(&mut field.expr, &mut |node| {
+                        if let Some(index) = PlanMarker::index_of_kind(node, MarkerKind::Agg) {
+                            if let Some(seen) = seen.get_mut(index) {
+                                if in_order {
+                                    seen.0 = true;
+                                } else {
+                                    seen.1 = true;
+                                }
+                            }
+                        }
+                        false
+                    });
+                }
+                seen.into_iter()
+                    .map(|(in_order, elsewhere)| if in_order && !elsewhere { ClauseCode::OrderBy } else { ClauseCode::FieldList })
+                    .chain(std::iter::repeat_n(ClauseCode::Having, agg_funcs.len() - having_offset))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let (aggregated, agg_index_map) =
-                self.build_aggregation(plan, &agg_funcs, group_by_items, &markers)?;
+                self.build_aggregation(plan, &agg_funcs, group_by_items, &markers, &arg_clauses)?;
             plan = aggregated;
 
             // `:4514` the remap, as [`aggregation::agg_marker_columns`]'s own

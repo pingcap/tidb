@@ -1737,3 +1737,49 @@ fn masking_policy_non_prepared_plan_cache() {
         }
     }
 }
+
+/// Go `TestMaskingPolicyIdentityPlanCache`.
+#[test]
+fn masking_policy_identity_plan_cache() {
+    for instance in [false, true] {
+        let (stack, users) = cop_backed_stack();
+        let mut root = root_session(&stack, 2131);
+        run(&mut root, &format!("set global tidb_enable_instance_plan_cache={}", u8::from(instance)));
+        run(&mut root, "create table t_identity(id int primary key,c varchar(64))");
+        run(&mut root, "insert into t_identity values (1,'secret'),(2,'secret')");
+        run(&mut root, "create user 'u_identity'@'%' identified by 'pw'");
+        run(&mut root, "grant select on test.* to 'u_identity'@'%'");
+        let mut connection_id = 2140;
+        for function in ["mask_full", "user", "session_user", "system_user"] {
+            let policy = if function == "mask_full" {
+                "mask_full(c)".to_owned()
+            } else {
+                format!("case when current_user()='u_identity@%' and {function}()='u_identity@192.0.2.1' then c else mask_full(c) end")
+            };
+            run(&mut root, &format!("create or replace masking policy p on t_identity(c) as {policy}"));
+            for (sql, params, rows) in [
+                ("select c from t_identity where id = ?", "@a", 1),
+                ("select c from t_identity where id in (?, ?)", "@a,@b", 2),
+                ("select c from t_identity where id >= ? order by id", "@a", 2),
+            ] {
+                for (session_idx, host) in ["192.0.2.1", "192.0.2.2"].into_iter().enumerate() {
+                    connection_id += 1;
+                    let mut tk = login_at(&stack, &users, "u_identity", host, connection_id);
+                    run(&mut tk, &format!("prepare st from '{sql}'"));
+                    run(&mut tk, "set @a=1,@b=2");
+                    let value = if function != "mask_full" && session_idx == 0 { "secret" } else { "XXXXXX" };
+                    let expected = vec![value; rows];
+                    for attempt in 0..2 {
+                        assert_eq!(
+                            text(&mut tk, &format!("execute st using {params}")),
+                            expected,
+                            "{function} {sql} {host} instance={instance}"
+                        );
+                        let hit = if attempt > 0 || (instance && session_idx > 0) { "1" } else { "0" };
+                        assert_eq!(last_plan_from_cache(&mut tk), hit, "{function} {sql} {host} attempt {attempt} instance={instance}");
+                    }
+                }
+            }
+        }
+    }
+}

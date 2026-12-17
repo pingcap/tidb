@@ -487,7 +487,7 @@ fn test_the_agg_marker_round_trips_through_build_aggregation() {
 
     let markers = BTreeMap::new();
     let (aggregated, agg_index_map) = builder
-        .build_aggregation(plan, &aggs, Vec::new(), &markers)
+        .build_aggregation(plan, &aggs, Vec::new(), &markers, &[])
         .expect("the aggregation builds");
     // Both extracted aggregates land on ONE output column, which is Go's
     // combine step; the map is what recovers that.

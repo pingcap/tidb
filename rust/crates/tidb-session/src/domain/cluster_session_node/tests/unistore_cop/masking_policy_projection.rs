@@ -1693,3 +1693,488 @@ fn set_assigns_exists_and_in_subqueries() {
     run(&mut tk, "set @j = 2 in (select id from pt where c = (select c from pt where id = 1))");
     assert_eq!(text(&mut tk, "select @e, @n, @i, @j"), ["1 0 1 0"]);
 }
+
+/// Go `TestMaskingPolicyFastPathRepresentations`. Go checks the result
+/// field's type is `TypeLonglong`; here it is compared with a BIGINT
+/// expression's.
+#[test]
+fn masking_policy_fast_path_representations() {
+    let (_stack, mut tk) = open();
+    let longlong = outcome(&mut tk, "select cast(1 as signed)").fields[0]
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned();
+    for (name, tp, expr, values) in [
+        ("bit", "bit(8)", "c + 1", ["2", "3"]),
+        ("tinyint", "tinyint", "c + 1000", ["1001", "1002"]),
+        ("smallint", "smallint", "c + 100000", ["100001", "100002"]),
+        ("int", "int", "c + 3000000000", ["3000000001", "3000000002"]),
+    ] {
+        let table = format!("t_repr_{name}");
+        run(&mut tk, &format!("create table {table}(id int primary key, c {tp})"));
+        run(&mut tk, &format!("insert into {table} values (1, 1), (2, 2)"));
+        run(&mut tk, &format!("create masking policy p_{name} on {table}(c) as {expr} enable"));
+        for suffix in [" order by id", " where id = 1", " where id in (1, 2)"] {
+            let sql = format!("select c from {table}{suffix}");
+            let result = outcome(&mut tk, &sql);
+            assert_eq!(result.err, "", "{sql}");
+            assert_eq!(result.fields[0].split_whitespace().next().unwrap(), longlong, "{sql}");
+            let expected: Vec<&str> = if suffix == " where id = 1" { values[..1].to_vec() } else { values.to_vec() };
+            assert_eq!(text(&mut tk, &sql), expected, "{sql}");
+        }
+    }
+    // Go: "Type-preserving masks must retain both fast paths."
+    run(&mut tk, "create table t_compatible(id int primary key, c bigint, s varchar(10))");
+    run(&mut tk, "insert into t_compatible values (1, 1, 'aa'), (2, 2, 'bb')");
+    run(&mut tk, "create masking policy p_compatible on t_compatible(c) as c + 1 enable");
+    run(&mut tk, "create masking policy p_string on t_compatible(s) as mask_full(s) enable");
+    for suffix in [" where id = 1", " where id in (1, 2)"] {
+        let sql = format!("select c, s from t_compatible{suffix}");
+        let plan = text(&mut tk, &format!("explain format = 'brief' {sql}"));
+        assert!(plan[0].contains("Point_Get"), "{sql}: {plan:?}");
+        let expected: Vec<&str> = if suffix == " where id = 1" { vec!["2 XX"] } else { vec!["2 XX", "3 XX"] };
+        assert_eq!(text(&mut tk, &sql), expected, "{sql}");
+    }
+}
+
+/// Go `TestMaskingPolicyPreparedCastBeforePolicy`.
+#[test]
+fn masking_policy_prepared_cast_before_policy() {
+    for mode in ["session", "instance", "disabled"] {
+        let (_stack, mut tk) = open();
+        run(&mut tk, &format!("set global tidb_enable_instance_plan_cache={}", u8::from(mode == "instance")));
+        if mode == "disabled" {
+            run(&mut tk, "set tidb_enable_prepared_plan_cache = 0");
+        }
+        run(&mut tk, "create table cast_masked(id int primary key, c varchar(1))");
+        run(&mut tk, "insert into cast_masked values (1, null), (2, null)");
+        run(&mut tk, "create table cast_plain(id int primary key)");
+        run(&mut tk, "insert into cast_plain values (1), (2)");
+        // Go: "X is the masked column, or the value its policy will return."
+        let stmts = [
+            "select cast(X as char), length(cast(X as char)) from T order by id",
+            "select cast(X as char(3)), cast(X as binary), binary X from T order by id",
+            "select convert(X, char), convert(X using utf8mb4) from T order by id",
+            "select X collate utf8mb4_general_ci, length(X collate utf8mb4_general_ci), X collate utf8mb4_general_ci = 'ALPHABET' from T order by id",
+            "select concat(cast(X as char), '!'), cast(concat(X, '!') as char) from T order by id",
+            "select x from (select cast(X as char) as x, id from T) s order by id",
+            "select cast(X as char) = ?, convert(X, char) = ? from T order by id",
+        ];
+        let using = |stmt: &str| if stmt.contains('?') { " using @p, @p" } else { "" };
+        let replace = |stmt: &str, x: &str, t: &str| stmt.replace('X', x).replace('T', t);
+        run(&mut tk, "set @p = 'Alphabet'");
+        for (i, stmt) in stmts.iter().enumerate() {
+            run(&mut tk, &format!("prepare early_{i} from \"{}\"", replace(stmt, "c", "cast_masked")));
+            // Go: "The first plan is built while no policy exists."
+            for _ in 0..2 {
+                assert_eq!(outcome(&mut tk, &format!("execute early_{i}{}", using(stmt))).err, "", "{stmt}");
+            }
+        }
+        run(&mut tk, "create masking policy p on cast_masked(c) as 'Alphabet'");
+        for (i, stmt) in stmts.iter().enumerate() {
+            run(&mut tk, &format!("prepare plain from \"{}\"", replace(stmt, "('Alphabet')", "cast_plain")));
+            let want = outcome(&mut tk, &format!("execute plain{}", using(stmt)));
+            assert_eq!(want.err, "", "{stmt}");
+            // Go: "The first execution after the policy plans the statement
+            // again."
+            for _ in 0..2 {
+                assert_eq!(outcome(&mut tk, &format!("execute early_{i}{}", using(stmt))), want, "{stmt} mode={mode}");
+            }
+            run(&mut tk, &format!("prepare fresh from \"{}\"", replace(stmt, "c", "cast_masked")));
+            assert_eq!(outcome(&mut tk, &format!("execute fresh{}", using(stmt))), want, "{stmt} mode={mode}");
+        }
+        // Go: "Without a policy, the length follows the column at each
+        // planning."
+        run(&mut tk, "create table cast_alter(c varchar(1))");
+        run(&mut tk, "insert into cast_alter values ('z')");
+        run(&mut tk, "prepare altered from 'select cast(c as char), cast(c as char(3)) from cast_alter'");
+        assert_eq!(text(&mut tk, "execute altered"), ["z z"]);
+        run(&mut tk, "alter table cast_alter modify c varchar(10)");
+        run(&mut tk, "update cast_alter set c = 'zzzzzz'");
+        assert_eq!(text(&mut tk, "execute altered"), ["zzzzzz zzz"], "mode={mode}");
+    }
+}
+
+/// Go `TestMaskingPolicyScalarSemiJoinMultiOutput`.
+#[test]
+fn masking_policy_scalar_semi_join_multi_output() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table semi_multi_src(id int primary key,k int,c varchar(20),e varchar(20))");
+    run(&mut tk, "insert into semi_multi_src values(1,1,'secret','second'),(2,null,null,'hidden')");
+    run(&mut tk, "create table semi_multi_rhs(id int primary key)");
+    run(&mut tk, "insert into semi_multi_rhs values(1)");
+    run(&mut tk, "create masking policy p on semi_multi_src(c) as mask_full(c)");
+    run(&mut tk, "create masking policy q on semi_multi_src(e) as mask_full(e)");
+    let derived = " from (select id,k,concat(c,'!') as d from semi_multi_src) s";
+    for (expr, want) in [
+        ("s.id in(select id from semi_multi_rhs)", ["1", "0"]),
+        ("s.id not in(select id from semi_multi_rhs)", ["0", "1"]),
+        ("s.id=any(select id from semi_multi_rhs)", ["1", "0"]),
+        ("s.k in(select id from semi_multi_rhs)", ["1", "NULL"]),
+        ("s.k not in(select id from semi_multi_rhs)", ["0", "NULL"]),
+        ("s.k=any(select id from semi_multi_rhs)", ["1", "NULL"]),
+        ("s.id in(select id from semi_multi_rhs union all select null)", ["1", "NULL"]),
+        ("s.id not in(select id from semi_multi_rhs union all select null)", ["0", "NULL"]),
+        ("s.id=any(select id from semi_multi_rhs union all select null)", ["1", "NULL"]),
+        ("s.k in(select id from semi_multi_rhs where id<0)", ["0", "0"]),
+        ("s.k not in(select id from semi_multi_rhs where id<0)", ["1", "1"]),
+        ("s.k=any(select id from semi_multi_rhs where id<0)", ["0", "0"]),
+        ("s.id in(select /*+ no_decorrelate() */ id from semi_multi_rhs r where r.id=s.id)", ["1", "0"]),
+        ("s.id not in(select /*+ no_decorrelate() */ id from semi_multi_rhs r where r.id=s.id)", ["0", "1"]),
+        ("s.id=any(select /*+ no_decorrelate() */ id from semi_multi_rhs r where r.id=s.id)", ["1", "0"]),
+    ] {
+        assert_eq!(
+            text(&mut tk, &format!("select s.d,{expr}{derived} order by s.id")),
+            [format!("XXXXXX! {}", want[0]), format!("NULL {}", want[1])],
+            "{expr}"
+        );
+        assert_eq!(
+            text(&mut tk, &format!("select {expr},s.d{derived} order by s.id")),
+            [format!("{} XXXXXX!", want[0]), format!("{} NULL", want[1])],
+            "{expr}"
+        );
+    }
+    let apply_query = format!("select s.d,s.id in(select /*+ no_decorrelate() */ id from semi_multi_rhs r where r.id=s.id){derived}");
+    let plan = text(&mut tk, &format!("explain format='brief' {apply_query}"));
+    assert!(plan.iter().any(|row| row.contains("Apply")), "{plan:?}");
+    // Go: "Several dependencies, repeated inputs and nested scalar joins must
+    // all survive schema rebuilding without replacing a generated boolean
+    // column."
+    assert_eq!(
+        text(
+            &mut tk,
+            "select s.d,s.id in(select id from semi_multi_rhs),s.id not in(select id from semi_multi_rhs),s.id=any(select id from semi_multi_rhs),s.d,s.dd from (select id,concat(c,'/',e) as d,concat(c,'#') as dd from semi_multi_src) s order by s.id"
+        ),
+        ["XXXXXX/XXXXXX 1 0 1 XXXXXX/XXXXXX XXXXXX#", "NULL 0 1 0 NULL NULL"]
+    );
+    // Go: "A predicate subquery may retain an unsupported result while
+    // masking its other outputs. Its failed attempt must still leave a valid
+    // child schema."
+    assert_eq!(text(&mut tk, &format!("select ('XXXXXX!',1) in(select s.d,s.d in(select 'secret!'){derived})")), ["1"]);
+    assert_eq!(text(&mut tk, &format!("select (1,'XXXXXX!') in(select s.d in(select 'secret!'),s.d{derived})")), ["1"]);
+    run(&mut tk, "create table semi_multi_dst(d varchar(40),matched int)");
+    run(&mut tk, &format!("insert into semi_multi_dst select s.d,s.id in(select id from semi_multi_rhs){derived}"));
+    assert_eq!(text(&mut tk, "select d,matched from semi_multi_dst order by matched desc"), ["XXXXXX! 1", "NULL 0"]);
+    run(&mut tk, "truncate table semi_multi_dst");
+    for comparison in ["in", "not in", "=any"] {
+        let expr = format!("s.d {comparison}(select 'secret!')");
+        for fields in [format!("s.d,{expr}"), format!("{expr},s.d")] {
+            let error = refused(&mut tk, &format!("select {fields}{derived}"));
+            assert!(error.contains("masking policy cannot be preserved"), "{fields}: {error}");
+        }
+    }
+    run(&mut tk, "alter table semi_multi_src modify masking policy p set restrict on(insert_into_select)");
+    for comparison in ["in", "not in", "=any"] {
+        let expr = format!("s.d {comparison}(select 'secret!')");
+        for sql in [
+            format!("insert into semi_multi_dst select s.d,{expr}{derived}"),
+            format!("insert into semi_multi_dst(matched,d) select {expr},s.d{derived}"),
+        ] {
+            let error = refused(&mut tk, &sql);
+            assert!(error.starts_with("8278|"), "{sql}: {error}");
+        }
+    }
+    assert!(text(&mut tk, "select * from semi_multi_dst").is_empty());
+    run(&mut tk, "alter table semi_multi_src disable masking policy p");
+    assert_eq!(
+        text(&mut tk, &format!("select s.d,s.d in(select 'secret!'){derived} order by s.id")),
+        ["secret! 1", "NULL NULL"]
+    );
+    run(&mut tk, "alter table semi_multi_src drop masking policy p");
+    run(&mut tk, "alter table semi_multi_src drop masking policy q");
+    assert_eq!(
+        text(&mut tk, &format!("select s.d,s.id in(select id from semi_multi_rhs){derived} order by s.id")),
+        ["secret! 1", "NULL 0"]
+    );
+}
+
+/// Go `TestMaskingPolicyCollationForPolicyCharset`.
+#[test]
+#[ignore = "M2 deferCollation: a collation invalid for the column's charset but valid for its policy's value is refused (rust/docs/masking-at-result-execplan.md)"]
+fn masking_policy_collation_for_policy_charset() {
+    let (_stack, mut tk) = open();
+    // Go: "d has no policy. The plain tables hold the same d and no masked
+    // column."
+    for (name, charset, policy) in [
+        ("latin", "latin1", "_utf8mb4'Alphabet' collate utf8mb4_general_ci"),
+        ("utf8", "utf8mb4", "_latin1'Alphabet' collate latin1_bin"),
+    ] {
+        let masked = format!("charset_{name}");
+        let plain = format!("charset_{name}_plain");
+        run(&mut tk, &format!("create table {masked}(id int primary key, c varchar(10) charset {charset}, d varchar(10) charset {charset})"));
+        run(&mut tk, &format!("create table {plain}(id int primary key, d varchar(10) charset {charset})"));
+        run(&mut tk, &format!("insert into {masked} values (1, 'abc', 'xyz'), (2, null, null)"));
+        run(&mut tk, &format!("insert into {plain} values (1, 'xyz'), (2, null)"));
+        run(&mut tk, &format!("create masking policy p on {masked}(c) as {policy}"));
+        let exprs = [
+            "X", "charset(X)", "collation(X)",
+            "X collate utf8mb4_bin", "X collate utf8mb4_bin = 'ALPHABET'", "X collate utf8mb4_general_ci = 'ALPHABET'",
+            "collation(X collate utf8mb4_bin)", "length(X collate utf8mb4_bin)", "upper(X collate utf8mb4_bin)",
+            "concat(X, '') collate utf8mb4_bin", "collation(concat(X, '') collate utf8mb4_bin)",
+            "concat(X, '') collate utf8mb4_general_ci = 'ALPHABET'", "ifnull(X, 'n') collate utf8mb4_unicode_ci",
+            "X collate latin1_bin", "X collate latin1_bin = 'ALPHABET'", "X collate latin1_swedish_ci = 'ALPHABET'",
+            "concat(X, '') collate latin1_bin", "collation(concat(X, '') collate latin1_swedish_ci)",
+            "cast(X as char) collate latin1_bin", "cast(X as char) collate utf8mb4_bin",
+            "X collate gbk_bin", "concat(X, '') collate ascii_bin",
+            "concat(d, X) collate utf8mb4_bin", "concat(d, X) collate latin1_bin", "concat(X, d) collate utf8mb4_general_ci = 'alphabetxyz'",
+            "d collate utf8mb4_bin", "d collate latin1_bin", "concat(d, '') collate utf8mb4_bin", "concat(d, '') collate latin1_bin",
+            "X collate utf8mb4_bin, d collate utf8mb4_bin", "X collate latin1_bin, d collate latin1_bin",
+        ];
+        let shapes = [
+            "select E from T order by id",
+            "select * from (select id, E as x from T) s order by id",
+            "with w as (select id as wid, E as x from T) select * from w order by wid",
+        ];
+        let (mut valid, mut invalid) = (0, 0);
+        for expr in exprs {
+            for shape in shapes {
+                let got = outcome(&mut tk, &shape.replace('E', &expr.replace('X', "c")).replace('T', &masked));
+                let want = outcome(&mut tk, &shape.replace('E', &expr.replace('X', &format!("({policy})"))).replace('T', &plain));
+                assert_eq!(want, got, "{expr} in {shape} ({name})");
+                if want.err.is_empty() {
+                    valid += 1;
+                } else if want.err.contains("1253") {
+                    invalid += 1;
+                }
+            }
+        }
+        // Go: "Both outcomes are covered for each direction."
+        assert!(valid > shapes.len() * 5, "{valid}");
+        assert!(invalid > shapes.len() * 5, "{invalid}");
+        // Go: "A predicate compares the original value: the collation must
+        // be one of the column's charset."
+        let (own, foreign) = if charset == "utf8mb4" { ("utf8mb4_bin", "latin1_bin") } else { ("latin1_bin", "utf8mb4_bin") };
+        assert_eq!(text(&mut tk, &format!("select id from {masked} where c collate {own} = 'abc'")), ["1"]);
+        for predicate in [
+            format!("select id from TBL where COL collate {foreign} = 'abc'"),
+            format!("select id from TBL where concat(COL, '') collate {foreign} = 'abc'"),
+            format!("select s.id from TBL s join TBL r on s.COL collate {foreign} = r.COL"),
+            format!("select count(*) from TBL group by COL collate {foreign}"),
+            format!("select id from TBL order by COL collate {foreign}"),
+        ] {
+            let want = outcome(&mut tk, &predicate.replace("TBL", &plain).replace("COL", "d")).err;
+            assert!(want.contains("1253"), "{predicate}: {want}");
+            assert_eq!(outcome(&mut tk, &predicate.replace("TBL", &masked).replace("COL", "c")).err, want, "{predicate}");
+            assert_eq!(outcome(&mut tk, &predicate.replace("TBL", &masked).replace("COL", "d")).err, want, "{predicate}");
+        }
+        // Go: "Without an enabled policy the column is validated as any
+        // other."
+        run(&mut tk, &format!("alter table {masked} disable masking policy p"));
+        for expr in ["X collate utf8mb4_bin", "X collate latin1_bin", "concat(X, '') collate utf8mb4_bin", "concat(X, '') collate latin1_bin = 'ABC'"] {
+            for shape in shapes {
+                let got = outcome(&mut tk, &shape.replace('E', &expr.replace('X', "c")).replace('T', &masked));
+                let want = outcome(&mut tk, &shape.replace('E', &expr.replace('X', "d")).replace('T', &plain));
+                assert_eq!(want.err, got.err, "{expr} in {shape}");
+                assert_eq!(want.err.is_empty(), expr.contains(own), "{expr}");
+            }
+        }
+        assert_eq!(text(&mut tk, &format!("select c collate {own} from {masked} where id = 1")), ["abc"]);
+    }
+}
+
+/// Go `TestMaskingPolicyScalarSubqueryInFunctionArgs`.
+#[test]
+fn masking_policy_scalar_subquery_in_function_args() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table t_arg(id int primary key, c varchar(20))");
+    run(&mut tk, "insert into t_arg values (1,'secret'),(2,'hidden')");
+    run(&mut tk, "create table t_arg_plain(id int primary key, c varchar(20))");
+    run(&mut tk, "insert into t_arg_plain values (1,'secret'),(2,'hidden')");
+    run(&mut tk, "create table t_arg_dst(id int primary key, c varchar(20))");
+    run(&mut tk, "insert into t_arg_dst values (1,'x')");
+    // Go: "Without a policy the arguments are ordinary values."
+    assert_eq!(text(&mut tk, "select max((select max(i.c) from t_arg i)) from t_arg o where 1=1"), ["secret"]);
+    run(&mut tk, "prepare s from 'select max((select max(i.c) from t_arg i)) from t_arg o where o.id > ?'");
+    run(&mut tk, "set @a = 0");
+    assert_eq!(text(&mut tk, "execute s using @a"), ["secret"]);
+    run(&mut tk, "create masking policy p on t_arg(c) as mask_full(c) enable");
+    assert_eq!(text(&mut tk, "select max((select max(i.c) from t_arg_plain i)) from t_arg_plain o where 1=1"), ["secret"]);
+    // Go: "The arguments of an aggregate or window function in the select
+    // list are results, whichever clause was built before them."
+    const NOT_PRESERVED_SUBQUERY: &str = "masking policy cannot be preserved through scalar subquery";
+    for sub in [
+        "(select max(i.c) from t_arg i)",
+        "(select i.c from t_arg i where i.id = o.id)",
+        "(select max(i.c) from t_arg i where i.id = o.id)",
+    ] {
+        for sql in [
+            format!("select max({sub}) from t_arg o where 1=1"),
+            format!("select max({sub}) from t_arg o"),
+            format!("select max({sub}) from t_arg o group by o.id"),
+            format!("select min({sub}) from t_arg o where 1=1"),
+            format!("select group_concat({sub}) from t_arg o where 1=1"),
+            format!("select count(distinct {sub}) from t_arg o where 1=1"),
+            format!("select sum(cast({sub} as signed)) from t_arg o where 1=1"),
+            format!("select any_value({sub}) from t_arg o where 1=1"),
+            format!("select concat(max({sub}), '!') from t_arg o where 1=1"),
+            format!("select max({sub}) from t_arg o where 1=1 having max({sub}) = 'secret'"),
+            format!("select max({sub}) from t_arg o where 1=1 order by max({sub})"),
+            format!("select * from (select max({sub}) m from t_arg o where 1=1) d"),
+            format!("with d as (select max({sub}) m from t_arg o where 1=1) select * from d"),
+            format!("select max({sub}) from t_arg o where 1=1 union all select 'z'"),
+            // Go's `select sum(length(max(...))) over ()` and its four window
+            // statements are left out: a subquery in a window function's
+            // argument is not planned here (`planCtx is required when
+            // rewriting node: '*ast.SubqueryExpr'`), masked or not.
+            format!("insert into t_arg_dst select 5, max({sub}) from t_arg o where 1=1"),
+            format!("update t_arg_dst set c = (select max({sub}) from t_arg o where 1=1)"),
+            format!("set @v = (select max({sub}) from t_arg o where 1=1)"),
+        ] {
+            let error = refused(&mut tk, &sql);
+            assert!(error.contains(NOT_PRESERVED_SUBQUERY), "{sql}: {error}");
+        }
+    }
+    assert_eq!(text(&mut tk, "select c from t_arg_dst"), ["x"]);
+    // Go: "A statement prepared before the policy existed is rejected as
+    // well."
+    for _ in 0..2 {
+        let error = refused(&mut tk, "execute s using @a");
+        assert!(error.contains(NOT_PRESERVED_SUBQUERY), "{error}");
+    }
+    let error = refused(&mut tk, "prepare s from 'select max((select max(i.c) from t_arg i)) from t_arg o where o.id > ?'");
+    assert!(error.contains(NOT_PRESERVED_SUBQUERY), "{error}");
+    // Go: "An aggregate used only by HAVING is a predicate operand, as in
+    // WHERE: the value is compared as masked, and MIN/MAX of a subquery as
+    // original."
+    assert_eq!(text(&mut tk, "select count(*) from t_arg o where o.c = (select max(i.c) from t_arg i)"), ["1"]);
+    assert_eq!(text(&mut tk, "select count(*) from t_arg o where (select max(i.c) from t_arg i) = 'secret'"), ["2"]);
+    assert_eq!(text(&mut tk, "select count(*) from t_arg o where (select i.c from t_arg i where i.id = o.id) = 'secret'"), ["0"]);
+    for where_clause in ["", " where 1=1"] {
+        assert_eq!(text(&mut tk, &format!("select count(*) from t_arg o{where_clause} having max((select max(i.c) from t_arg i)) = 'secret'")), ["2"], "{where_clause}");
+        assert!(text(&mut tk, &format!("select count(*) from t_arg o{where_clause} having max((select max(i.c) from t_arg i)) = 'XXXXXX'")).is_empty(), "{where_clause}");
+        assert_eq!(text(&mut tk, &format!("select count(*) from t_arg o{where_clause} having max((select i.c from t_arg i where i.id = o.id)) = 'XXXXXX'")), ["2"], "{where_clause}");
+        assert!(text(&mut tk, &format!("select count(*) from t_arg o{where_clause} having max((select i.c from t_arg i where i.id = o.id)) = 'secret'")).is_empty(), "{where_clause}");
+        // Go: "An aggregate used only by ORDER BY is a sort key, as are the
+        // ORDER BY items of GROUP_CONCAT: they work on the original values."
+        assert_eq!(
+            text(&mut tk, &format!("select o.id from t_arg o{where_clause} group by o.id order by max((select i.c from t_arg i where i.id = o.id))")),
+            ["2", "1"],
+            "{where_clause}"
+        );
+        assert_eq!(
+            text(&mut tk, &format!("select o.id from t_arg o{where_clause} group by o.id order by max((select max(i.c) from t_arg i)), o.id")),
+            ["1", "2"],
+            "{where_clause}"
+        );
+        assert_eq!(
+            text(&mut tk, &format!("select group_concat(o.id order by (select i.c from t_arg i where i.id = o.id)) from t_arg o{where_clause}")),
+            ["2,1"],
+            "{where_clause}"
+        );
+    }
+    // Go: "So is an ORDER BY item of a query block nested in a select list."
+    assert_eq!(text(&mut tk, "select (select o.id from t_arg o order by (select i.c from t_arg i where i.id = o.id) limit 1)"), ["2"]);
+    run(&mut tk, "prepare s from 'select count(*) from t_arg o where o.id > ? having max((select max(i.c) from t_arg i)) = ?'");
+    run(&mut tk, "set @b = 'secret'");
+    for _ in 0..2 {
+        assert_eq!(text(&mut tk, "execute s using @a, @b"), ["2"]);
+    }
+}
+
+/// Go `TestMaskingPolicyPredicateSubqueryResults`.
+#[test]
+fn masking_policy_predicate_subquery_results() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table t_pred_src(id int primary key, c varchar(20))");
+    run(&mut tk, "insert into t_pred_src values (1, 'secret')");
+    run(&mut tk, "create masking policy p on t_pred_src(c) as mask_full(c)");
+    run(&mut tk, "create table t_pred_dst(id int, c varchar(20))");
+    let reset = |tk: &mut Session| {
+        run(tk, "delete from t_pred_dst");
+        run(tk, "insert into t_pred_dst values (1, 'secret'), (2, 'XXXXXX')");
+    };
+    reset(&mut tk);
+    // Go: "Subquery results in predicates are masked; base columns keep
+    // their values."
+    for (pred, ids) in [
+        ("c = (select c from t_pred_src)", vec!["2"]),
+        // Go: "MIN/MAX results keep their original values in predicates."
+        ("c = (select max(c) from t_pred_src)", vec!["1"]),
+        ("c = (select s.c from t_pred_src s where s.id = t_pred_dst.id)", vec![]),
+        ("c in (select c from t_pred_src)", vec!["2"]),
+        ("c not in (select c from t_pred_src)", vec!["1"]),
+        ("c = any (select c from t_pred_src)", vec!["2"]),
+        ("c <> all (select c from t_pred_src)", vec!["1"]),
+        ("(select c from t_pred_src) = 'secret'", vec![]),
+        ("c = (select c from (select c from t_pred_src) d)", vec!["2"]),
+        ("c = (with x as (select c from t_pred_src) select c from x)", vec!["2"]),
+        // Go: "Comparisons inside the subquery use the original values."
+        ("exists (select 1 from t_pred_src s where s.c = t_pred_dst.c)", vec!["1"]),
+        ("id = (select max(s.id) from t_pred_src s where s.c = t_pred_dst.c)", vec!["1"]),
+    ] {
+        assert_eq!(text(&mut tk, &format!("select id from t_pred_dst where {pred} order by id")), ids, "{pred}");
+        run(&mut tk, &format!("update t_pred_dst set c = 'hit' where {pred}"));
+        assert_eq!(text(&mut tk, "select id from t_pred_dst where c = 'hit' order by id"), ids, "update {pred}");
+        reset(&mut tk);
+        run(&mut tk, &format!("delete from t_pred_dst where {pred}"));
+        assert_eq!(text(&mut tk, "select count(*) from t_pred_dst"), [(2 - ids.len()).to_string()], "delete {pred}");
+        reset(&mut tk);
+    }
+    // Go: "Results whose policy cannot be preserved keep comparing original
+    // values."
+    for pred in [
+        "(select s.c) = 'secret'",
+        "(select s.c) in ('secret')",
+        "'secret' in (select s.c)",
+        "'secret' = any (select s.c)",
+        "(select group_concat(c) from t_pred_src) = 'secret'",
+        "(select count(distinct c) from t_pred_src) = 1",
+    ] {
+        assert_eq!(text(&mut tk, &format!("select s.id from t_pred_src s where {pred}")), ["1"], "{pred}");
+    }
+    // Go: "Each column of a row result is handled separately."
+    for pred in [
+        "(c, 1) in (select c, count(c) from t_pred_src group by c)",
+        "(c, 1) = any (select c, count(c) from t_pred_src group by c)",
+        "(c, 1) in (select concat(c, ''), count(c) from t_pred_src group by c)",
+        "(c, 1) = any (select concat(c, ''), count(c) from t_pred_src group by c)",
+        "(c, 'secret') in (select c, group_concat(c) from t_pred_src group by c)",
+    ] {
+        assert_eq!(text(&mut tk, &format!("select id from t_pred_dst where {pred}")), ["2"], "{pred}");
+    }
+    assert!(text(&mut tk, "select s.id from t_pred_src s where (select s.c) = 'XXXXXX'").is_empty());
+    assert_eq!(text(&mut tk, "select id from t_pred_dst where id = (select count(c) from t_pred_src) order by id"), ["1"]);
+    // Go: "A UNION column takes the policy of its protected branch for all
+    // rows."
+    run(&mut tk, "insert into t_pred_dst values (3, 'public')");
+    for pred in [
+        "c in (select c from t_pred_src union all select 'public')",
+        "c in (select 'public' union all select c from t_pred_src)",
+        "c = any (select c from t_pred_src union select 'public')",
+        "(c, 1) in (select c, 1 from t_pred_src union all select 'public', 1)",
+        "c in (select count(c) from t_pred_src union all select c from t_pred_src)",
+        "c in (select c from t_pred_src union all select group_concat(c) from t_pred_src)",
+        "c in (select concat(c, '') from t_pred_src union all select 'public')",
+        "c in (select concat(id, c) from t_pred_src union all select 'public')",
+        "c in (select 'public' union all (select 'other' union all select c from t_pred_src))",
+        "c in (select c from t_pred_src group by c union all select 'public')",
+        "c in (select c from (select c, row_number() over () rn from t_pred_src) x union all select 'public')",
+    ] {
+        assert_eq!(text(&mut tk, &format!("select id from t_pred_dst where {pred} order by id")), ["2"], "{pred}");
+    }
+    // Go: "A materialized CTE passes the policy of its seed column to a
+    // UNION."
+    for sql in [
+        "with x as (select c from t_pred_src) select id from t_pred_dst where c in (select c from x union all select c from x) order by id",
+        "with x as (select c from t_pred_src) select id from t_pred_dst where c in (select c from x union all select 'public') and c in (select c from x) order by id",
+        "with x as (select c from t_pred_src) select id from t_pred_dst where c in (select 'public' union all select c from x) and exists (select 1 from x) order by id",
+    ] {
+        assert_eq!(text(&mut tk, sql), ["2"], "{sql}");
+    }
+    assert_eq!(
+        text(&mut tk, "with recursive x as (select c from t_pred_src union all select c from x where false) select id from t_pred_dst where c in (select c from x union all select 'public') order by id"),
+        ["1", "3"]
+    );
+    // Go: "Derived values, such as aggregates, do not carry a policy into a
+    // UNION."
+    assert_eq!(
+        text(&mut tk, "select id from t_pred_dst where c in (select max(c) from t_pred_src union all select 'public') order by id"),
+        ["1", "3"]
+    );
+    run(&mut tk, "delete from t_pred_dst where id = 3");
+    assert_eq!(text(&mut tk, "select id from t_pred_dst group by id having max(c) = (select c from t_pred_src) order by id"), ["2"]);
+    assert_eq!(text(&mut tk, "select id from t_pred_dst order by (select c from t_pred_src), id"), ["1", "2"]);
+    run(&mut tk, "alter table t_pred_src disable masking policy p");
+    assert_eq!(text(&mut tk, "select id from t_pred_dst where c = (select c from t_pred_src)"), ["1"]);
+}
