@@ -3549,6 +3549,62 @@ func TestAnalyzeMVIndex(t *testing.T) {
 	))
 }
 
+func TestAnalyzePartialIndex(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t(id int primary key, a int, b int, index ia(a) where b is not null, index iall(a))")
+	// The partial index has 1000 of the 2000 rows: 10 values of a, 100 rows each.
+	// The rows it does not have hold 1000 other values of a.
+	rows := make([]string, 0, 2000)
+	for i := range 2000 {
+		if i%2 == 0 {
+			rows = append(rows, fmt.Sprintf("(%d, %d, 1)", i, i%20))
+		} else {
+			rows = append(rows, fmt.Sprintf("(%d, %d, null)", i, 10000+i))
+		}
+	}
+	tk.MustExec("insert into t values " + strings.Join(rows, ","))
+	tk.MustExec("analyze table t with 5 topn, 20 buckets")
+
+	// The statistics of the partial index describe its own rows only.
+	tk.MustQuery("select distinct_count, null_count from mysql.stats_histograms h, information_schema.tidb_indexes i " +
+		"where h.is_index = 1 and h.hist_id = i.index_id and i.table_name = 't' and i.key_name = 'ia'").Check(testkit.Rows("10 0"))
+	tk.MustQuery("select distinct_count, null_count from mysql.stats_histograms h, information_schema.tidb_indexes i " +
+		"where h.is_index = 1 and h.hist_id = i.index_id and i.table_name = 't' and i.key_name = 'iall'").Check(testkit.Rows("1010 0"))
+	indexStatsRows := func(name string) string {
+		topN := tk.MustQuery("show stats_topn where table_name = 't' and column_name = '" + name + "'").Rows()
+		buckets := tk.MustQuery("show stats_buckets where table_name = 't' and column_name = '" + name + "'").Rows()
+		total := 0
+		for _, row := range topN {
+			cnt, err := strconv.Atoi(row[6].(string))
+			require.NoError(t, err)
+			total += cnt
+		}
+		if len(buckets) > 0 {
+			cnt, err := strconv.Atoi(buckets[len(buckets)-1][6].(string))
+			require.NoError(t, err)
+			total += cnt
+		}
+		return strconv.Itoa(total)
+	}
+	require.Equal(t, "1000", indexStatsRows("ia"))
+	require.Equal(t, "2000", indexStatsRows("iall"))
+
+	rangeScanRows := func(sql string) string {
+		for _, row := range tk.MustQuery("explain format = 'brief' " + sql).Rows() {
+			if strings.Contains(row[0].(string), "IndexRangeScan") {
+				return row[1].(string)
+			}
+		}
+		return "no IndexRangeScan"
+	}
+	require.Equal(t, "100.00", rangeScanRows("select a from t use index (ia) where a = 4 and b is not null"))
+	require.Equal(t, "1000.00", rangeScanRows("select a from t use index (ia) where a >= 0 and a < 20 and b is not null"))
+	// No row of the partial index has such a value of a: the estimate is the one for a range outside the histogram.
+	require.Equal(t, "1.00", rangeScanRows("select a from t use index (ia) where a > 10000 and a < 13000 and b is not null"))
+}
+
 func TestAnalyzePartitionVerify(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
