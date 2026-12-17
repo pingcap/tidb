@@ -117,7 +117,8 @@ func TestSSTIngestDiskHeadroom(t *testing.T) {
 				if tc.removeInput && i == 0 {
 					require.NoError(t, os.Remove(path))
 				}
-				_, err = e.addSST(ctx, meta)
+				e.pendingFileSize.Add(meta.fileSize)
+				_, err = e.enqueueSST(ctx, meta)
 				require.NoError(t, err)
 			}
 			flushCtx, stopFlush := context.WithTimeout(context.Background(), 10*time.Second)
