@@ -359,13 +359,8 @@ func (e *Engine) getRegionSplitKeys(regionSplitSize, regionSplitKeyCnt int64) ([
 }
 
 func (e *Engine) getEngineFileSize() backend.EngineFileSize {
-	db := e.getDB()
-
-	var total pebble.LevelMetrics
-	if db != nil {
-		metrics := db.Metrics()
-		total = metrics.Total()
-	}
+	// Sample in transfer order. A direct ingest publishes the SST to Pebble before
+	// subtracting its pending bytes, so a concurrent sample can count it twice but cannot miss it.
 	var memSize int64
 	e.localWriters.Range(func(k, _ any) bool {
 		w := k.(*Writer)
@@ -373,11 +368,15 @@ func (e *Engine) getEngineFileSize() backend.EngineFileSize {
 		return true
 	})
 
-	pendingSize := e.pendingFileSize.Load()
+	diskSize := e.pendingFileSize.Load()
+	if db := e.getDB(); db != nil {
+		diskSize += db.Metrics().Total().Size
+		failpoint.InjectCall("afterEnginePebbleMetrics")
+	}
 	// TODO: should also add the in-processing compaction sst writer size into MemSize
 	return backend.EngineFileSize{
 		UUID:        e.UUID,
-		DiskSize:    total.Size + pendingSize,
+		DiskSize:    diskSize,
 		MemSize:     memSize,
 		IsImporting: e.isLocked(),
 	}

@@ -422,6 +422,31 @@ func TestGetEngineSizeWhenImport(t *testing.T) {
 	require.NoError(t, f.Close())
 }
 
+func TestEngineSizeDuringDirectIngest(t *testing.T) {
+	db, dir := makePebbleDB(t, nil)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	e := &Engine{sstDir: dir, logger: log.L()}
+	e.db.Store(db)
+	e.sstIngester = dbSSTIngester{e: e}
+
+	w := &Writer{engine: e}
+	sw, err := w.createSSTWriter()
+	require.NoError(t, err)
+	require.NoError(t, sw.writeKVs([]common.KvPair{{Key: []byte("key"), Val: []byte("value")}}))
+	meta, err := sw.close()
+	require.NoError(t, err)
+	e.pendingFileSize.Store(meta.fileSize)
+
+	// Finish ingestion after Pebble's snapshot, so only the pending bytes can cover this SST.
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/afterEnginePebbleMetrics", func() {
+		require.NoError(t, e.batchIngestSSTs([]*sstMeta{meta}, false))
+	})
+	size := e.getEngineFileSize()
+	require.Zero(t, e.pendingFileSize.Load())
+	require.Equal(t, meta.fileSize, db.Metrics().Total().Size)
+	require.Equal(t, meta.fileSize, size.DiskSize)
+}
+
 func TestIngestSSTWithClosedEngine(t *testing.T) {
 	opt := &pebble.Options{
 		MemTableSize:             1024 * 1024,
