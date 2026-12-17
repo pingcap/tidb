@@ -223,6 +223,29 @@ B5. Measure as in A6 and record per-query counts against Go.
   (one process-wide `setitimer` signal, which the kernel coalesces when
   many threads run; Go uses per-thread timers) and omits the leaf frame.
   Use `perf` for analysis until that is fixed.
+- 2026-12-17: why the laptop shows Rust ahead and the server Go ahead
+  (same workload on both: point select, 16 threads, 4x100k rows). Three
+  measured causes, none a laptop misconfiguration:
+  (1) Connection packing. Four connections shared a worker, a ratio tuned
+  where a statement costs ~60 us of CPU; on the Xeon it costs ~200 us, the
+  worker saturates, and since goroutines are pinned a ready connection
+  waits behind the others (caller resumed 125 us after TiKV's reply was
+  in; Go 4.5 us). Fixed by spreading (c978a6a26b): 20.8k -> 28.1k QPS;
+  Go's worker-count rule (4b4ef33d8e, 15 workers not 14): 28.5k; Go 33.2k.
+  (2) Two thread wakes per socket event: one shared selector, so the
+  polling worker wakes the pinned owner (Go's polling M runs the goroutine
+  itself). Probe (`TIDB_GOROUTINE_SCHED_LATENCY`): 1.36 remote goroutine
+  wakes a query averaging ~22 us, plus the transport task's wake. A parked
+  thread wakes in ~10 us on both machines, so this is hops, not the VM.
+  (3) Atomics cost 5x more on the Xeon: `fetch_add` 10.0 ns vs 2.0 ns on
+  the M4, `Arc` clone+drop 20 vs 6 ns, lock+unlock 17 vs 8 ns
+  (single-threaded, uncontended). At ~1,250 atomic operations a point
+  select that is ~12 us a query on the server and ~2.5 us on the laptop:
+  Part B's payoff is architecture-specific.
+  Left at 16 threads (Rust 562 us a query, Go 481): ~39 us of statement
+  CPU, ~35 us on the MySQL-socket side, ~7 us in the TiKV round trip.
+  Not levers: idle spin (0 vs 50 us: -2.5% QPS once spread), io_uring
+  (kernel time is equal to Go's), VM wake cost.
 - 2026-12-17: where the Get's ~41 us/q go (testbed perf, frame pointers):
   `TikvSnapshot::get` 21.5% of TiDB user CPU; below `UnionStore::get`
   (20.2%) the send itself (`Dispatch::send_physical`) is 7.5% (transport
