@@ -224,6 +224,26 @@ func TestLoadDataInitParam(t *testing.T) {
 		exeerrors.ErrLoadDataWrongFormatConfig)
 }
 
+func TestLoadDataEnumTruncatedMessage(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table enum_truncated (id int primary key, e enum('a','m','z'))")
+	ctx := tk.Session().(sessionctx.Context)
+	load := func(data string) {
+		ctx.SetValue(executor.LoadDataReaderBuilderKey, executor.LoadDataReaderBuilder{
+			Build: func(string) (io.ReadCloser, error) { return mydump.NewStringReader(data), nil },
+			Wg:    &sync.WaitGroup{},
+		})
+	}
+
+	// An invalid ENUM value reports the real column name and row number, as INSERT ... VALUES does.
+	tk.MustExec("set sql_mode=''")
+	load("1\ta\n2\tbad-value\n")
+	tk.MustExec("load data local infile '/tmp/enum_truncated.csv' into table enum_truncated (id, e)")
+	tk.MustQuery("show warnings").Check(testkit.Rows("Warning 1265 Data truncated for column 'e' at row 2"))
+}
+
 func TestLoadDataMissingDefaults(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
