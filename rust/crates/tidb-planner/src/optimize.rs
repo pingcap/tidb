@@ -1150,6 +1150,12 @@ pub trait PlannerBindingContext: BindingMatchContext {
     fn append_binding_warning(&mut self, message: String);
     /// Go `SessionVars.FoundInBinding = true`.
     fn set_found_in_binding(&mut self);
+    /// Fast lock-free pre-check: returns `false` when neither session nor
+    /// global bindings exist, allowing `bind_sql_binding` to skip timing and
+    /// phase-duration mutex writes on the empty fast path.
+    fn has_any_sql_bindings(&self) -> bool {
+        true
+    }
 }
 
 /// Go `Optimize`'s binding step: the statement with its matched binding's
@@ -1165,6 +1171,9 @@ pub fn bind_sql_binding<C: PlannerBindingContext + ?Sized>(
     }
     // Go gates the whole step on `SessionVars.UsePlanBaselines`.
     if !ctx.use_plan_baselines() {
+        return None;
+    }
+    if !ctx.has_any_sql_bindings() {
         return None;
     }
     let begin_binding_match = tidb_goruntime::time::Instant::now();
@@ -1453,21 +1462,21 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         };
         self.configure_session_plan_cache();
         let lookup_start = tidb_goruntime::time::Instant::now();
-        {
+        let probe = {
             let Ok(catalog) = self.plan_cache_catalog() else {
                 return Ok(None);
             };
-            let hooks = self.planning_hooks(&catalog);
-            if let Some(cached) = plan.bind_cached_for_statement(
-                &*hooks,
+            plan.probe_for_statement(
                 self.plan_cache_rebuild(),
                 values,
                 &catalog,
-                self.get_session_vars().current_db.as_str(),
                 &crate::plan_cache_utils::plan_cache_dirty_tables(self),
                 &environment,
                 statement,
-            ) {
+            )
+        };
+        let miss = match probe {
+            crate::plan_cache::PlanCacheProbe::Hit(cached) => {
                 // Go `GetPlanFromPlanCache`'s hit arm (prepared label).
                 // `lookupPlanCache`'s defer observes the lookup duration on
                 // hits only, for the prepared and non-prepared paths alike.
@@ -1478,7 +1487,10 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
                 .observe(lookup_start.elapsed().as_secs_f64());
                 return Ok(Some(cached));
             }
-        }
+            crate::plan_cache::PlanCacheProbe::Ineligible => return Ok(None),
+            crate::plan_cache::PlanCacheProbe::Miss(miss) => Some(miss),
+            crate::plan_cache::PlanCacheProbe::NeedsContext => None,
+        };
         // The statement context snapshots sequence/key-decode metadata from
         // this same catalog: build it after releasing the cache-probe guard,
         // as the PREPARE path does, then reacquire the catalog.
@@ -1490,18 +1502,31 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         // Go's miss arm: the replan is recorded on the miss counter
         // (plan_cache.go:366).
         tidb_planner_core_metrics::plan_cache_miss_counter(false).inc();
-        plan.bind_for_statement(
-            &*hooks,
-            self.plan_cache_rebuild(),
-            values,
-            &catalog,
-            self.get_session_vars().current_db.as_str(),
-            &planner_context,
-            &crate::plan_cache_utils::plan_cache_dirty_tables(self),
-            &environment,
-            statement,
-        )
-        .map_err(|error| crate::plan_cache::GenerateNewPlanError {
+        let outcome = match miss {
+            Some(miss) => plan.complete_miss_for_statement(
+                miss,
+                &*hooks,
+                self.plan_cache_rebuild(),
+                values,
+                &catalog,
+                self.get_session_vars().current_db.as_str(),
+                &planner_context,
+                &environment,
+                statement,
+            ),
+            None => plan.bind_for_statement(
+                &*hooks,
+                self.plan_cache_rebuild(),
+                values,
+                &catalog,
+                self.get_session_vars().current_db.as_str(),
+                &planner_context,
+                &crate::plan_cache_utils::plan_cache_dirty_tables(self),
+                &environment,
+                statement,
+            ),
+        };
+        outcome.map_err(|error| crate::plan_cache::GenerateNewPlanError {
             error,
             warnings: planner_context.take_warnings(),
         })

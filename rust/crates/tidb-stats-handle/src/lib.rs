@@ -133,6 +133,23 @@ impl StatsHandle {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(view);
     }
 
+    /// Fast lookup of Go `getLatestVersionFromStatsTable` via the domain view
+    /// without cloning `Arc<StatisticsView>` or `Arc<Table>`.
+    #[must_use]
+    pub fn table_latest_stats_version(
+        &self,
+        table_id: i64,
+        opt_objective_determinate: bool,
+    ) -> Option<u64> {
+        let guard = self
+            .view
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .as_ref()
+            .and_then(|view| view.table_latest_stats_version(table_id, opt_objective_determinate))
+    }
+
     /// Go `Handle.GetPhysicalTableStats`: one table's cached statistics;
     /// `None` is Go's `PseudoTable`. `schema` supplies the `TableInfo` facts a
     /// domain view's cache miss reads, and is not called otherwise.

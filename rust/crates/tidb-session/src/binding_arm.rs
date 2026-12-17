@@ -371,7 +371,24 @@ impl binding::BindingMatchContext for Session {
 
 impl tidb_planner::optimize::PlannerBindingContext for Session {
     fn use_plan_baselines(&self) -> bool {
-        self.session_bool("tidb_use_plan_baselines", true)
+        static IDX: tidb_variable::sysvar::StaticSysVarIndex =
+            tidb_variable::sysvar::StaticSysVarIndex::new("tidb_use_plan_baselines");
+        self.vars
+            .system_value_at(IDX.get())
+            .map_or(true, |value| tidb_vardef::option_values::tidb_opt_on(&value))
+    }
+
+    fn has_any_sql_bindings(&self) -> bool {
+        if !self.session_bindings.is_empty() {
+            return true;
+        }
+        match &self.global_binding_source {
+            GlobalBindingSource::Storage => true,
+            GlobalBindingSource::Cache(cache) => !cache.is_empty(),
+            GlobalBindingSource::Domain(slot) => {
+                slot.get().is_some_and(|handle| !handle.cache().is_empty())
+            }
+        }
     }
 
     fn set_binding_match_duration(&mut self, elapsed: std::time::Duration) {

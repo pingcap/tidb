@@ -132,6 +132,15 @@ impl tidb_stats_handle::StatisticsSource for ClusterStatisticsSource {
             })
     }
 
+    fn table_latest_stats_version(
+        &self,
+        physical_id: i64,
+        opt_objective_determinate: bool,
+    ) -> Option<u64> {
+        self.0
+            .latest_stats_version(physical_id, opt_objective_determinate)
+    }
+
     fn cached_pseudo_table(&self, physical_id: i64) -> Option<Arc<tidb_stats::Table>> {
         self.0.cached_pseudo_table(physical_id)
     }

@@ -203,6 +203,12 @@ impl SharedBindingCache {
     pub fn load(&self) -> Arc<BindingCache> {
         Arc::clone(&self.0)
     }
+
+    /// Lock-free check whether the shared binding cache currently holds zero entries.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.size() == 0
+    }
 }
 
 /// Go bindingCache and bindingCacheUpdater's shared state. The digest index

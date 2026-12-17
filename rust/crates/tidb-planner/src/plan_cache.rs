@@ -100,15 +100,35 @@ pub fn statement_marker_orders(stmt: &Stmt) -> Vec<usize> {
 /// # Errors
 ///
 /// What [`bind_statement`] would return.
+fn can_bind_datum(value: &Datum) -> bool {
+    matches!(
+        value,
+        Datum::Null
+            | Datum::Int(_)
+            | Datum::UInt(_)
+            | Datum::Real(_)
+            | Datum::Decimal(_)
+            | Datum::String(_)
+            | Datum::Bytes(_)
+            | Datum::BinaryLiteral(_)
+            | Datum::Bit(_)
+    )
+}
+
 pub fn check_bind(orders: &[usize], values: &[Datum]) -> Result<(), DriverError> {
     let mut failure = None;
     let mut bound = 0usize;
     for &order in orders {
         match values.get(order) {
-            Some(value) => match datum_to_literal(value) {
-                Ok(_) => bound += 1,
-                Err(error) => failure = Some(error),
-            },
+            Some(value) => {
+                if can_bind_datum(value) {
+                    bound += 1;
+                } else if let Err(error) = datum_to_literal(value) {
+                    failure = Some(error);
+                } else {
+                    bound += 1;
+                }
+            }
             None => {
                 failure = Some(DriverError::from(
                     tidb_plannererrors::ERR_WRONG_PARAM_COUNT.gen_with_stack_by_args(&[]),
@@ -1869,6 +1889,30 @@ pub fn cached_dml_physical_plan(
     Ok(Some((root, true)))
 }
 
+/// Key and schema metadata saved from a context-free plan-cache miss so
+/// [`PlanCacheStmt::complete_miss_for_statement`] can generate and insert the
+/// new plan without re-scanning the catalog or re-probing the cache.
+#[derive(Debug)]
+pub struct PlanCacheMiss {
+    cache_key: crate::plan_cache_utils::PhysicalPlanCacheKey,
+    parameter_types: Arc<[PreparedParameterType]>,
+    schema_version: u64,
+    refusal: Option<&'static str>,
+}
+
+/// Outcome of [`PlanCacheStmt::probe_for_statement`].
+#[derive(Debug)]
+pub enum PlanCacheProbe {
+    /// Cached plan matched and rebound cleanly.
+    Hit(PlanCacheExecution),
+    /// Cache miss with precomputed key ready for plan generation.
+    Miss(PlanCacheMiss),
+    /// Cached entry exists but rebinding requires a [`StmtContext`].
+    NeedsContext,
+    /// Statement/parameters are not eligible for plan cache.
+    Ineligible,
+}
+
 /// One execution lease on a cache-owned, recursively rebuilt physical tree
 /// (the plan Go's executor runs from `PlanCacheValue.Plan`). The generation
 /// prevents another bind from silently changing the retained parameter
@@ -1948,6 +1992,331 @@ impl PlanCacheStmt {
     #[must_use]
     pub const fn contains_sequence_functions(&self) -> bool {
         self.contains_sequence_functions
+    }
+
+    /// Outcome of probing the plan cache without a planner [`StmtContext`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn probe_for_statement(
+        self: &Arc<Self>,
+        cache: &SessionPlanCache,
+        values: &[Datum],
+        catalog: &SessionExtendedInfoSchema,
+        dirty_ids: &[i64],
+        environment: &PreparedPlanCacheEnvironment,
+        statement: &Stmt,
+    ) -> PlanCacheProbe {
+        let query = matches!(self.statement, Stmt::Query(_));
+        if query && !matches!(statement, Stmt::Query(_)) {
+            return PlanCacheProbe::Ineligible;
+        }
+        let mut relate_stack = [(0i64, 0u64); 4];
+        let mut relate_len = 0usize;
+        let mut relate_heap: Vec<(i64, u64)> = Vec::new();
+        let mut dirty_stack = [0i64; 4];
+        let mut dirty_len = 0usize;
+        let mut dirty_heap: Vec<i64> = Vec::new();
+        let mut stats_ids_stack = [0i64; 4];
+        let mut stats_ids_len = 0usize;
+        let mut stats_ids_heap: Vec<i64> = Vec::new();
+        let want_stats_ids =
+            environment.hashes_fresh_statistics() && self.stats_table_keys == self.table_keys;
+        let mut all_kv_tables = !self.table_keys.is_empty();
+
+        for key in &self.table_keys {
+            match catalog.get_by_key(key) {
+                Some(tidb_infoschema::TableEntry::Kv(table)) => {
+                    if table.temp_table_type() != tidb_model::TempTableType::NONE {
+                        return PlanCacheProbe::Ineligible;
+                    }
+                    let info = table.meta();
+                    let info = info.read();
+                    if info.is_view() {
+                        all_kv_tables = false;
+                    }
+                    let table_id = table.table_id();
+                    let pair = (info.id, info.revision);
+                    if relate_heap.is_empty() && relate_len < relate_stack.len() {
+                        relate_stack[relate_len] = pair;
+                        relate_len += 1;
+                    } else {
+                        if relate_heap.is_empty() {
+                            relate_heap.extend_from_slice(&relate_stack[..relate_len]);
+                        }
+                        relate_heap.push(pair);
+                    }
+                    if want_stats_ids {
+                        if stats_ids_heap.is_empty() && stats_ids_len < stats_ids_stack.len() {
+                            stats_ids_stack[stats_ids_len] = table_id;
+                            stats_ids_len += 1;
+                        } else {
+                            if stats_ids_heap.is_empty() {
+                                stats_ids_heap.extend_from_slice(&stats_ids_stack[..stats_ids_len]);
+                            }
+                            stats_ids_heap.push(table_id);
+                        }
+                    }
+                    if !dirty_ids.is_empty() {
+                        let is_dirty = match info.get_partition_info() {
+                            Some(pi) => pi
+                                .read()
+                                .definitions
+                                .map_visible(|definition| definition.id)
+                                .iter()
+                                .any(|id| dirty_ids.contains(id)),
+                            None => dirty_ids.contains(&table_id),
+                        };
+                        if is_dirty {
+                            if dirty_heap.is_empty() && dirty_len < dirty_stack.len() {
+                                dirty_stack[dirty_len] = table_id;
+                                dirty_len += 1;
+                            } else {
+                                if dirty_heap.is_empty() {
+                                    dirty_heap.extend_from_slice(&dirty_stack[..dirty_len]);
+                                }
+                                dirty_heap.push(table_id);
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    all_kv_tables = false;
+                }
+            }
+        }
+
+        let relate_version: &[(i64, u64)] = if relate_heap.is_empty() {
+            let slice = &mut relate_stack[..relate_len];
+            if slice.len() > 1 {
+                slice.sort_unstable();
+                let mut write = 1usize;
+                for read in 1..slice.len() {
+                    if slice[read] != slice[write - 1] {
+                        slice[write] = slice[read];
+                        write += 1;
+                    }
+                }
+                relate_len = write;
+            }
+            &relate_stack[..relate_len]
+        } else {
+            relate_heap.sort_unstable();
+            relate_heap.dedup();
+            &relate_heap
+        };
+
+        let dirty_tables: &[i64] = if dirty_heap.is_empty() {
+            let slice = &mut dirty_stack[..dirty_len];
+            if slice.len() > 1 {
+                slice.sort_unstable();
+                let mut write = 1usize;
+                for read in 1..slice.len() {
+                    if slice[read] != slice[write - 1] {
+                        slice[write] = slice[read];
+                        write += 1;
+                    }
+                }
+                dirty_len = write;
+            }
+            &dirty_stack[..dirty_len]
+        } else {
+            dirty_heap.sort_unstable();
+            dirty_heap.dedup();
+            &dirty_heap
+        };
+
+        let type_of = |(order, value): (usize, &Datum)| {
+            let parameter_type = PreparedParameterType::of(value);
+            if self.exact_decimal_param_offsets.contains(&order) {
+                parameter_type.exact()
+            } else {
+                parameter_type
+            }
+        };
+        let mut param_types_stack = [PreparedParameterType::of(&Datum::Null); 16];
+        let mut param_types_heap: Vec<PreparedParameterType> = Vec::new();
+        let parameter_types_slice: &[PreparedParameterType] =
+            if values.len() <= param_types_stack.len() {
+                for (slot, typed) in param_types_stack.iter_mut().zip(values.iter().enumerate()) {
+                    *slot = type_of(typed);
+                }
+                &param_types_stack[..values.len()]
+            } else {
+                param_types_heap.extend(values.iter().enumerate().map(type_of));
+                &param_types_heap
+            };
+
+        let mut limit_values_heap: Vec<u64> = Vec::new();
+        if !self.limit_parameter_orders.is_empty() {
+            limit_values_heap.reserve(self.limit_parameter_orders.len());
+            for order in &self.limit_parameter_orders {
+                match values.get(*order) {
+                    Some(Datum::Int(value)) if (0..=10_000).contains(value) => {
+                        limit_values_heap.push(*value as u64);
+                    }
+                    Some(Datum::UInt(value)) if *value <= 10_000 => {
+                        limit_values_heap.push(*value);
+                    }
+                    _ => return PlanCacheProbe::Ineligible,
+                }
+            }
+            let Ok(mut last_limit_values) = self.last_limit_values.lock() else {
+                return PlanCacheProbe::Ineligible;
+            };
+            last_limit_values.clone_from(&limit_values_heap);
+        }
+
+        let snapshot_version: Option<&[(i64, u64)]> =
+            (environment.repeatable_read() && self.read_only && all_kv_tables)
+                .then_some(relate_version);
+        let schema_version = catalog.schema_version();
+        let stats_version_hash = if !environment.hashes_fresh_statistics() {
+            0
+        } else if want_stats_ids {
+            let ids: &[i64] = if stats_ids_heap.is_empty() {
+                &stats_ids_stack[..stats_ids_len]
+            } else {
+                &stats_ids_heap
+            };
+            environment.stats_version_hash_for_table_ids(catalog, ids)
+        } else {
+            self.stats_version_hash(catalog, environment)
+        };
+        let cache_key_ref = crate::plan_cache_utils::PhysicalPlanCacheKeyRef {
+            statement: &self.cache_key,
+            schema_version: if snapshot_version.is_some() { 0 } else { schema_version },
+            stats_version_hash,
+            environment,
+            limit_values: &limit_values_heap,
+            dirty_tables,
+            relate_version,
+            snapshot_version,
+        };
+        let refusal = environment.refusal(self.stmt_info);
+        let admitted = refusal.is_none();
+        let cached = admitted
+            .then(|| cache.get_borrowed(&cache_key_ref, parameter_types_slice))
+            .flatten();
+        if let Some(plan) = cached {
+            let Ok(mut guard) = plan.lock() else {
+                return PlanCacheProbe::Ineligible;
+            };
+            if let PhysicalPlan::Dml(root) = guard.physical_mut() {
+                root.insert_expressions = None;
+            }
+            // Go `adjustCachedPlan`: `checkCachedMaskingPolicyAccess` requires
+            // the caller's `StmtContext` to verify masking privileges and mark
+            // `reads_masked_column`, so fall back to the context-bearing path.
+            if !guard.masking_policy_checks.is_empty() {
+                return PlanCacheProbe::NeedsContext;
+            }
+            let generation = guard.bind(values, None);
+            drop(guard);
+            match generation {
+                Ok(generation) => {
+                    return PlanCacheProbe::Hit(PlanCacheExecution {
+                        parameters: Arc::from(values),
+                        plan: Arc::clone(self),
+                        schema_version,
+                        cache_hit: true,
+                        cached_plan: plan,
+                        generation,
+                        planning_warnings: tidb_goruntime::sync::Mutex::new(Vec::new()),
+                        reads_masked_column: false,
+                    });
+                }
+                Err(failure) if failure.replan(None) => {}
+                Err(_) => return PlanCacheProbe::NeedsContext,
+            }
+        }
+        PlanCacheProbe::Miss(PlanCacheMiss {
+            cache_key: cache_key_ref.to_owned_key(),
+            parameter_types: Arc::from(parameter_types_slice),
+            schema_version,
+            refusal,
+        })
+    }
+
+    /// Completes a [`PlanCacheProbe::Miss`] using the caller's planner
+    /// [`StmtContext`] without re-scanning the catalog or re-probing the cache.
+    ///
+    /// # Errors
+    /// The optimizer's error on a miss (Go `generateNewPlan`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_miss_for_statement(
+        self: &Arc<Self>,
+        miss: PlanCacheMiss,
+        hooks: &dyn crate::optimize::PlanningHooks,
+        cache: &SessionPlanCache,
+        values: &[Datum],
+        catalog: &SessionExtendedInfoSchema,
+        current_database: &str,
+        ctx: &StmtContext,
+        environment: &PreparedPlanCacheEnvironment,
+        statement: &Stmt,
+    ) -> Result<Option<PlanCacheExecution>, DriverError> {
+        use tidb_goruntime::sync::Mutex;
+        crate::calc_found_rows::revalidate_sql_calc_found_rows(statement, ctx)
+            .map_err(crate::optimize::planner_error_to_driver)?;
+        let admitted = miss.refusal.is_none() && !ctx.ignore_calc_found_rows();
+        if let Some(reason) = miss.refusal {
+            ctx.start_prepared_range_tracking();
+            ctx.set_skip_plan_cache(reason);
+        }
+        let parameters: Arc<[Datum]> = Arc::from(values);
+        let plan_ctx = ctx.clone().with_prepared_params(Arc::clone(&parameters));
+        let Ok(bound) = bind_prepared_statement(statement, values) else {
+            return Ok(None);
+        };
+        let query = matches!(self.statement, Stmt::Query(_));
+        let parameter_count = self.parameter_count;
+        let generated = if query {
+            plan_ctx.start_prepared_range_tracking();
+            let Stmt::Query(query) = bound else {
+                return Ok(None);
+            };
+            cached_query_plan(
+                hooks,
+                &query.into_inner(),
+                catalog,
+                current_database,
+                &plan_ctx,
+                environment.plan_cacheability(parameter_count),
+            )?
+        } else {
+            cached_dml_physical_plan(
+                hooks,
+                &bound,
+                catalog,
+                current_database,
+                &plan_ctx,
+                environment.plan_cacheability(parameter_count),
+            )?
+            .map(|(physical, cacheable)| (CachedPlan::new(bound, physical), cacheable))
+        };
+        let Some((plan, cacheable)) = generated else {
+            return Ok(None);
+        };
+        let mut plan = plan.with_masking_policy_checks(plan_ctx.masking_policy_checks());
+        let cacheable = cacheable && admitted && !plan_ctx.ignore_calc_found_rows();
+        let generation = if cacheable {
+            plan.bind(values, Some(&plan_ctx)).unwrap_or(0)
+        } else {
+            0
+        };
+        let plan = Arc::new(Mutex::new(plan));
+        if cacheable {
+            cache.put(miss.cache_key, miss.parameter_types, Arc::clone(&plan));
+        }
+        Ok(Some(PlanCacheExecution {
+            parameters,
+            plan: Arc::clone(self),
+            schema_version: miss.schema_version,
+            cache_hit: false,
+            cached_plan: plan,
+            generation,
+            planning_warnings: Mutex::new(ctx.take_warnings()),
+            reads_masked_column: plan_ctx.reads_masked_column(),
+        }))
     }
 
     /// Go `GetPlanFromPlanCache` for this EXECUTE's `values` over
