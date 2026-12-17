@@ -1661,10 +1661,19 @@ func findColFromNaturalUsingJoin(p base.LogicalPlan, col *expression.Column) (na
 	switch x := p.(type) {
 	case *logicalop.LogicalLimit, *logicalop.LogicalSelection, *logicalop.LogicalTopN, *logicalop.LogicalSort, *logicalop.LogicalMaxOneRow:
 		return findColFromNaturalUsingJoin(p.Children()[0], col)
+	case *logicalop.LogicalApply:
+		return findColFromNaturalUsingJoin(p.Children()[0], col)
 	case *logicalop.LogicalJoin:
 		if x.FullSchema != nil {
 			idx := x.FullSchema.ColumnIndex(col)
-			return x.FullNames[idx]
+			if idx >= 0 && idx < len(x.FullNames) {
+				return x.FullNames[idx]
+			}
+		}
+		for _, child := range x.Children() {
+			if mappedName := findColFromNaturalUsingJoin(child, col); mappedName != nil {
+				return mappedName
+			}
 		}
 	}
 	return nil
@@ -1958,6 +1967,12 @@ func (b *PlanBuilder) buildProjection(ctx context.Context, p base.LogicalPlan, f
 }
 
 func (b *PlanBuilder) buildDistinct(child base.LogicalPlan, length int) (*logicalop.LogicalAggregation, error) {
+	return b.buildDistinctForSchema(child, child.Schema(), child.OutputNames(), child.Schema().Columns[:length])
+}
+
+// buildDistinctForSchema returns one output row per group of keys. The keys can
+// include internal columns that do not belong in the result of a filtering IN.
+func (b *PlanBuilder) buildDistinctForSchema(child base.LogicalPlan, output *expression.Schema, names types.NameSlice, keys []*expression.Column) (*logicalop.LogicalAggregation, error) {
 	b.optFlag = b.optFlag | rule.FlagBuildKeyInfo
 	b.optFlag = b.optFlag | rule.FlagPushDownAgg
 	// flag it if cte contain distinct
@@ -1965,14 +1980,14 @@ func (b *PlanBuilder) buildDistinct(child base.LogicalPlan, length int) (*logica
 		b.outerCTEs[len(b.outerCTEs)-1].containRecursiveForbiddenOperator = true
 	}
 	plan4Agg := logicalop.LogicalAggregation{
-		AggFuncs:     make([]*aggregation.AggFuncDesc, 0, child.Schema().Len()),
-		GroupByItems: expression.Column2Exprs(child.Schema().Clone().Columns[:length]),
+		AggFuncs:     make([]*aggregation.AggFuncDesc, 0, output.Len()),
+		GroupByItems: expression.Column2Exprs(util.CloneCols(keys)),
 	}.Init(b.ctx, child.QueryBlockOffset())
 	if hintinfo := b.TableHints(); hintinfo != nil {
 		plan4Agg.PreferAggType = hintinfo.PreferAggType
 		plan4Agg.PreferAggToCop = hintinfo.PreferAggToCop
 	}
-	for _, col := range child.Schema().Columns {
+	for _, col := range output.Columns {
 		aggDesc, err := aggregation.NewAggFuncDesc(b.ctx.GetExprCtx(), ast.AggFuncFirstRow, []expression.Expression{col}, false)
 		if err != nil {
 			return nil, err
@@ -1980,8 +1995,8 @@ func (b *PlanBuilder) buildDistinct(child base.LogicalPlan, length int) (*logica
 		plan4Agg.AggFuncs = append(plan4Agg.AggFuncs, aggDesc)
 	}
 	plan4Agg.SetChildren(child)
-	plan4Agg.SetSchema(child.Schema().Clone())
-	plan4Agg.SetOutputNames(child.OutputNames())
+	plan4Agg.SetSchema(output.Clone())
+	plan4Agg.SetOutputNames(names)
 	// Distinct will be rewritten as first_row, we reset the type here since the return type
 	// of first_row is not always the same as the column arg of first_row.
 	for i, col := range plan4Agg.Schema().Columns {
