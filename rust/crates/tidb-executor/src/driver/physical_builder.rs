@@ -2911,10 +2911,6 @@ impl DataReaderBuilder {
                 })
                 .collect()
         };
-        let handles: Vec<tidb_kv::Handle> = contents
-            .iter()
-            .map(|&i| tidb_kv::Handle::Int(tidb_kv::IntHandle::new(probes.keys[i][0].get_int64())))
-            .collect();
         // Go `groupIndexJoinLookUpContentsByPartition`.
         let mut contents_by_pid: Vec<(i64, Vec<usize>)> = Vec::new();
         let can_locate_by_key = match (contents.is_empty(), get_partition_key_col_offsets(&self.key_col_ids, table)) {
@@ -2967,6 +2963,10 @@ impl DataReaderBuilder {
                 kv_ranges.extend(tidb_distsql::table_handles_to_kv_ranges(*pid, &part_handles).0);
             }
         } else {
+            let handles: Vec<tidb_kv::Handle> = contents
+                .iter()
+                .map(|&i| tidb_kv::Handle::Int(tidb_kv::IntHandle::new(probes.keys[i][0].get_int64())))
+                .collect();
             for &pid in used_partition_list {
                 kv_ranges.extend(tidb_distsql::table_handles_to_kv_ranges(pid, &handles).0);
             }

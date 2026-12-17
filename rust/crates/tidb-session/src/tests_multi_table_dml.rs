@@ -2139,3 +2139,56 @@ fn clustered_common_handle_case_only_update_rewrites_secondary_index_restored_ha
         ["100|abc", "200|XYZ"]
     );
 }
+
+/// Regression test for partitioned common-handle `IndexJoin`/`IndexHashJoin`
+/// with range-only join predicates (zero equality join keys, so `probes.keys[i]`
+/// is empty). `build_partitioned_table_reader_kv_ranges_for_index_join` must
+/// not index `probes.keys[i][0]` when `is_common_handle == true`.
+#[test]
+fn partitioned_common_handle_index_join_range_only_probe_does_not_panic() {
+    let mut session = Session::new();
+    session
+        .run("set @@session.tidb_enable_clustered_index = 1")
+        .unwrap();
+    session
+        .run("set @@session.tidb_partition_prune_mode = 'dynamic'")
+        .unwrap();
+    session
+        .run(
+            "create table pch_t1 (c_int int, c_str varchar(40), primary key (c_int, c_str)) \
+             partition by hash (c_int) partitions 4",
+        )
+        .unwrap();
+    session
+        .run("create table pch_t2 (c_int int, c_str varchar(40), primary key (c_int))")
+        .unwrap();
+    session
+        .run("insert into pch_t1 values (2, 'a'), (2, 'c'), (3, 'b')")
+        .unwrap();
+    session
+        .run("insert into pch_t2 values (1, 'b'), (2, 'd')")
+        .unwrap();
+
+    assert_eq!(
+        column(
+            &mut session,
+            "select /*+ INL_HASH_JOIN(pch_t1, pch_t2) */ \
+               pch_t1.c_int, pch_t1.c_str, pch_t2.c_int, pch_t2.c_str \
+             from pch_t1 right join pch_t2 on pch_t1.c_str <= pch_t2.c_str \
+             where pch_t1.c_int = 2 \
+             order by pch_t1.c_str, pch_t2.c_int",
+        ),
+        ["2|a|1|b", "2|a|2|d", "2|c|2|d"]
+    );
+    assert_eq!(
+        column(
+            &mut session,
+            "select /*+ INL_JOIN(pch_t1, pch_t2) */ \
+               pch_t1.c_int, pch_t1.c_str, pch_t2.c_int, pch_t2.c_str \
+             from pch_t1 join pch_t2 on pch_t1.c_str <= pch_t2.c_str \
+             where pch_t1.c_int = 2 \
+             order by pch_t1.c_str, pch_t2.c_int",
+        ),
+        ["2|a|1|b", "2|a|2|d", "2|c|2|d"]
+    );
+}
