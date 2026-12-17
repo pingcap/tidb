@@ -514,6 +514,21 @@ func findCurrentFTSPath(paths []*util.AccessPath, indexID int64) *util.AccessPat
 	return nil
 }
 
+// SoleFTSMatch returns the direct match eligible for a score projection when
+// constant folding removes the scan before predicate pushdown.
+func SoleFTSMatch(conditions []expression.Expression) expression.Expression {
+	indexes := collectFTSConditionIndexes(conditions)
+	if indexes.Len() != 1 {
+		return nil
+	}
+	i, _ := indexes.Next(0)
+	match := unwrapFTSPredicate(conditions[i])
+	if expression.InterpretFullTextSearchExpr(match) == nil {
+		return nil
+	}
+	return match
+}
+
 func unwrapFTSPredicate(predicate expression.Expression) expression.Expression {
 	wrapper, ok := predicate.(*expression.ScalarFunction)
 	if !ok || wrapper.FuncName.L != ast.IsTruthWithNull || len(wrapper.GetArgs()) != 1 {
