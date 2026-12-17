@@ -142,6 +142,23 @@ func TestNullsHighOrderAvoidSort(t *testing.T) {
 	tk.MustQuery("select o.id, (select i.b from ti i use index(ica) where i.c = o.x order by i.a is null, i.a limit 1) from o order by o.id").
 		Check(testkit.Rows("1 <nil>", "2 10"))
 
+	// A correlated TIMESTAMP bound can be invalid for some outer rows ('2024-00-10'). The range then falls
+	// back to a full range with the predicate kept as a filter, so the NULLs cannot be split off by range
+	// and the sort is kept.
+	tk.MustExec("set sql_mode = ''")
+	tk.MustExec("create table tts (id int primary key, ts timestamp null, a int, b int, key itsa(ts, a))")
+	tk.MustExec("create table odt (id int primary key, dt datetime)")
+	tk.MustExec("insert into odt values (1, '2024-03-10 04:00:00'), (2, '2024-00-10 00:00:00')")
+	tk.MustExec("insert into tts values (1, '2024-03-10 04:00:00', null, 10), (2, '2024-03-10 04:00:00', 1, 20), (3, null, 0, 30)")
+	tk.MustExec("set sql_mode = default")
+	for _, hint := range []string{"", " use index(itsa)"} {
+		sql := "select o.id, (select i.b from tts i" + hint + " where i.ts = o.dt order by i.a is null, i.a limit 1) from odt o order by o.id"
+		tk.MustQuery(sql).Check(testkit.Rows("1 20", "2 <nil>"))
+		sql = "select o.id, (select i.b from tts i" + hint + " where i.ts = o.dt order by i.a is null desc, i.a desc limit 1) from odt o order by o.id"
+		tk.MustQuery(sql).Check(testkit.Rows("1 10", "2 <nil>"))
+	}
+	tk.MustQuery("explain format = 'brief' select o.id, (select i.b from tts i use index(itsa) where i.ts = o.dt order by i.a is null, i.a limit 1) from odt o").CheckContain("TopN")
+
 	// String CASE/IF literals are compared under the result collation. Literals equal under it
 	// (case or trailing spaces under PAD SPACE) give equal keys, so the sort is kept; distinct
 	// ones decide the NULL side by that collation. Non-covering access (s, x) is checked too.

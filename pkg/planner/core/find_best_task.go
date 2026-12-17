@@ -1362,9 +1362,21 @@ func matchProperty(ds *logicalop.DataSource, path *util.AccessPath, prop *proper
 		// from the outer row, and checked by GroupRangesByCols, when the executor opens the scan.
 		checkPoints := true
 		for _, cond := range path.AccessConds {
-			if len(expression.ExtractCorColumns(cond)) > 0 {
-				checkPoints = false
-				break
+			if len(expression.ExtractCorColumns(cond)) == 0 {
+				continue
+			}
+			checkPoints = false
+			// A correlated TIMESTAMP bound can be calendar-invalid for some outer rows. The rebuilt range then
+			// falls back to a wider one with the predicate kept as a filter (see
+			// SplitCorColAccessCondFromFilters), so the columns before a NULLs-high column are no longer
+			// single values and the NULLs cannot be split off.
+			condCols := expression.ExtractColumns(cond)
+			for _, nullsHighColIdx := range nullsHighColIdxs {
+				for _, idxCol := range idxCols[:nullsHighColIdx] {
+					if idxCol.RetType.GetType() == mysql.TypeTimestamp && slices.ContainsFunc(condCols, func(c *expression.Column) bool { return c.EqualColumn(idxCol) }) {
+						return property.PropNotMatched, nil
+					}
+				}
 			}
 		}
 		groups, err := groupRangesByCols(path.Ranges, groupByColIdxs, nullsHighColIdxs, checkPoints)
