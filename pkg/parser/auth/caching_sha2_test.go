@@ -69,6 +69,8 @@ func TestCheckShaPasswordIterationsInvalid(t *testing.T) {
 func TestNewSha2Password(t *testing.T) {
 	pwd := "testpwd"
 	pwhash := NewHashPassword(pwd, mysql.AuthCachingSha2Password)
+	// 10,000 rounds, stored as rounds/ITERATION_MULTIPLIER in hex.
+	require.True(t, strings.HasPrefix(pwhash, "$A$00A$"), "pwhash: %q", pwhash)
 	r, err := CheckHashingPassword([]byte(pwhash), pwd, mysql.AuthCachingSha2Password)
 	require.NoError(t, err)
 	require.True(t, r)
