@@ -111,6 +111,7 @@ import (
 	"github.com/pingcap/tidb/pkg/ttl/ttlworker"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/coldpath"
 	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
@@ -2135,7 +2136,9 @@ func (s *session) ExecuteStmt(ctx context.Context, stmtNode ast.StmtNode) (sqlex
 	if sessVars.StmtCtx.ResourceGroupName != sessVars.ResourceGroupName {
 		// if target resource group doesn't exist, fallback to the origin resource group.
 		if _, ok := domain.GetDomain(s).InfoSchema().ResourceGroupByName(pmodel.NewCIStr(sessVars.StmtCtx.ResourceGroupName)); !ok {
-			logutil.Logger(ctx).Warn("Unknown resource group from hint", zap.String("name", sessVars.StmtCtx.ResourceGroupName))
+			coldpath.Run(func() {
+				logutil.Logger(ctx).Warn("Unknown resource group from hint", zap.String("name", sessVars.StmtCtx.ResourceGroupName))
+			})
 			sessVars.StmtCtx.ResourceGroupName = sessVars.ResourceGroupName
 			if txn, err := s.Txn(false); err == nil && txn != nil && txn.Valid() {
 				kv.SetTxnResourceGroup(txn, sessVars.ResourceGroupName)
@@ -2149,10 +2152,12 @@ func (s *session) ExecuteStmt(ctx context.Context, stmtNode ast.StmtNode) (sqlex
 		// Mute the warning for internal SQLs.
 		if !s.sessionVars.InRestrictedSQL {
 			if !variable.ErrUnknownSystemVar.Equal(err) {
-				sql := stmtNode.Text()
-				sql = parser.Normalize(sql, s.sessionVars.EnableRedactLog)
-				logutil.Logger(ctx).Warn("compile SQL failed", zap.Error(err),
-					zap.String("SQL", sql))
+				coldpath.Run(func() {
+					sql := stmtNode.Text()
+					sql = parser.Normalize(sql, s.sessionVars.EnableRedactLog)
+					logutil.Logger(ctx).Warn("compile SQL failed", zap.Error(err),
+						zap.String("SQL", sql))
+				})
 			}
 		}
 		// Compiling evaluates the subqueries and constants of the statement.
@@ -2194,10 +2199,12 @@ func (s *session) ExecuteStmt(ctx context.Context, stmtNode ast.StmtNode) (sqlex
 
 	if err != nil {
 		if !errIsNoisy(err) {
-			logutil.Logger(ctx).Warn("run statement failed",
-				zap.Int64("schemaVersion", s.GetInfoSchema().SchemaMetaVersion()),
-				zap.Error(err),
-				zap.String("session", s.String()))
+			coldpath.Run(func() {
+				logutil.Logger(ctx).Warn("run statement failed",
+					zap.Int64("schemaVersion", s.GetInfoSchema().SchemaMetaVersion()),
+					zap.Error(err),
+					zap.String("session", s.String()))
+			})
 		}
 		return recordSet, sessVars.StmtCtx.RedactExecError(err)
 	}

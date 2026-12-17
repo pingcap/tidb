@@ -104,6 +104,7 @@ go_library(
         "//pkg/types/parser_driver",
         "//pkg/util",
         "//pkg/util/chunk",
+        "//pkg/util/coldpath",
         "//pkg/util/collate",
         "//pkg/util/dbterror",
         "//pkg/util/dbterror/exeerrors",
