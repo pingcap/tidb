@@ -16,8 +16,18 @@
 
 package util
 
-import "syscall"
+import (
+	"os"
+	"syscall"
+)
 
-// sslKeyLogNonblock makes opening a FIFO for writing fail with ENXIO instead
-// of blocking when it has no reader. It has no effect on regular files.
-const sslKeyLogNonblock = syscall.O_NONBLOCK
+// openSSLKeyLogPath opens path for appending, creating it with mode 0600.
+//
+// O_NONBLOCK makes opening a FIFO for writing fail with ENXIO instead of
+// blocking when it has no reader; it has no effect on regular files.
+// O_NOFOLLOW makes the open fail if path is a symlink, so a symlink swapped in
+// after the Lstat check in openSSLKeyLogFile cannot redirect the secrets or
+// the later chmod to another file.
+func openSSLKeyLogPath(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0600)
+}

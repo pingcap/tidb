@@ -72,3 +72,22 @@ func TestOpenSSLKeyLogFileRejectsFIFO(t *testing.T) {
 		t.Fatal("openSSLKeyLogFile blocked on a FIFO")
 	}
 }
+
+func TestOpenSSLKeyLogPathRejectsSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target.txt")
+	require.NoError(t, os.WriteFile(target, nil, 0644))
+	link := filepath.Join(dir, "keylog.txt")
+	require.NoError(t, os.Symlink(target, link))
+
+	// openSSLKeyLogFile rejects a symlink with Lstat first; call the open
+	// directly to cover a symlink swapped in after that check.
+	f, err := openSSLKeyLogPath(link)
+	if f != nil {
+		_ = f.Close()
+	}
+	require.ErrorIs(t, err, syscall.ELOOP)
+
+	_, err = openSSLKeyLogFile(link)
+	require.ErrorContains(t, err, "not a regular file")
+}

@@ -16,6 +16,17 @@
 
 package util
 
-// sslKeyLogNonblock is 0 on Windows, which has no O_NONBLOCK and no FIFOs
-// that could block the open.
-const sslKeyLogNonblock = 0
+import (
+	"os"
+
+	"github.com/pingcap/errors"
+)
+
+// openSSLKeyLogPath always fails on Windows. There the file mode does not set
+// an ACL: a new file inherits the ACL of its directory and Chmod(0600) only
+// clears the read-only attribute, so the file could be readable by other
+// accounts. Rather than write TLS secrets to such a file, SSLKEYLOGFILE is not
+// supported on Windows.
+func openSSLKeyLogPath(string) (*os.File, error) {
+	return nil, errors.New("SSLKEYLOGFILE is not supported on Windows: the file cannot be restricted to its owner")
+}

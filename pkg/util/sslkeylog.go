@@ -73,8 +73,7 @@ func sslKeyLogWriter() io.Writer {
 // Only regular files are accepted. The path is checked before opening because
 // opening a FIFO for writing blocks until a reader appears, which would stall
 // server startup; it is checked again after opening in case it was replaced.
-// The file is also opened with O_NONBLOCK (where available), so that a FIFO
-// swapped in between the check and the open fails instead of blocking.
+// The open itself is platform specific, see openSSLKeyLogPath.
 func openSSLKeyLogFile(path string) (*os.File, error) {
 	if fi, err := os.Lstat(path); err == nil {
 		if !fi.Mode().IsRegular() {
@@ -83,7 +82,7 @@ func openSSLKeyLogFile(path string) (*os.File, error) {
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND|sslKeyLogNonblock, 0600)
+	f, err := openSSLKeyLogPath(path)
 	if err != nil {
 		return nil, err
 	}
