@@ -284,6 +284,121 @@ D6. An adaptive idle spin: at 16 threads on `write_only` the spin burns
 21% more CPU for 1% more QPS (`TIDB_GOROUTINE_IDLE_SPIN_US=0`: 12.6k QPS at
 454 us against 12.7k at 578). Efficiency, not throughput.
 
+### Part E: five levers toward "much faster than Go" (plan of 2026-12-18)
+
+Where we stand (16-vCPU pod, Go master): point select +5% / +20% at 64 /
+256 threads, read_only level, read_write -10% / -16%, write_only -9% /
+-22%. From 64 threads the pod is CPU-bound (QPS = 14.2 cores / CPU per
+statement), so "much faster" means 30-50% less CPU per statement; at 16
+threads TiDB is ~25% of a query's latency. Per write transaction at 256
+threads: allocate/free/drop/copy ~750 us against Go's ~200; lock and 2PC
+request layers 441 + 709 us against 156 + ~360 (the direct sends address
+part of it); statement overhead at parity; a KV batch message ~45 us of
+tidb-server CPU whatever its size.
+
+E0. Measurement base, before any lever.
+- Allocations per write transaction, Rust (the counting allocator,
+  `tidb-jemalloc` `count-allocations`) against Go (testkit probe,
+  `runtime.MemStats` Mallocs/TotalAlloc around the same statements).
+- The CPU stage table of a write and a read transaction, Rust against Go,
+  from one profile each (the method of Part D).
+- A/B protocol: on the pod a workload's run-to-run spread is +-5% at 256
+  threads, so a change is two alternating runs of each build; on the
+  laptop, runs start only below load 3 and never right after a build.
+- Settle the short lane first: the laptop shows read_only -14% and p99
+  doubled with it (two runs), the server +3%. Fix its budget (a time slice
+  shared with the ordinary class, as Go's runnext inherits one) or drop it.
+
+E1. Prepared statements reuse their executor and statement state (idea 2).
+- Go has it for one case: `PlanCacheStmt.PointGet.Executor`, a cached
+  `PointGetExecutor` that `Recreated` re-initialises per execution for
+  MaxTS point reads (pkg/executor/adapter.go, point_get.go). The port
+  keeps only the plan-derived part on the cached plan
+  (`PointGetPlan::exec_memo`, the row decoder) and builds the executor on
+  every execution. Port the executor cache first, exactly, with Go's
+  invalidation (plan invalid, not MaxTS).
+- Then the same contract for prepared point DML (UPDATE/DELETE by primary
+  key): keep the executor tree on the cached plan, re-initialise it in
+  place per execution (handle, lock, snapshot, runtime stats, index-usage
+  reporter, as `Recreated` does), drop it whenever the cached plan is
+  invalidated. Go rebuilds these; this is implementation, not behaviour,
+  and every field `Recreated` resets is the checklist.
+- Statement context: reset the remaining per-statement fields in place
+  (D3). Today the pooled context still rebuilds trackers, runtime stats
+  roots and drops ~0.4% in field drops per statement.
+- Verify: Go's PointGetExecutorCache tests ported; allocation budgets must
+  fall (prepared point select, prepared update); full workspace suite and
+  the corpus replay; a test that changes the schema, statistics and
+  session variables between executions and checks the reused executor
+  sees each.
+- Expect: -5-10% CPU on point and DML statements.
+
+E2. A thin client transport (idea 5).
+- Go's shape, per TiKV connection: batchSendLoop and batchRecvLoop, and
+  under them grpc-go's loopyWriter and http2Client.reader: two goroutines
+  that do the I/O. The port has four tasks each way (batch loop, request
+  stream, HTTP/2 pipe, connection) plus tonic/hyper/h2's generic layers.
+- Target: the batch loop encodes BatchCommandsRequest straight into the
+  connection's write buffer as HTTP/2 DATA frames of the one long-lived
+  stream (a writer the loop owns), and one reader decodes DATA frames and
+  completes the waiting callers directly. HTTP/2 connection setup,
+  SETTINGS, flow-control window updates, PING keepalive, GOAWAY and TLS
+  stay correct; unary and cold RPCs keep tonic.
+- First step: profile one message end to end at 64 threads (encode,
+  hand-offs, h2, syscalls) to size each part; build only if hand-offs and
+  generic layers are at least half of the ~45 us.
+- Verify: the client suite; the batch transport's failure tests (stream
+  reset, connection loss, flow control at the window edge, TLS); realtikv
+  tests against a real TiKV; a soak run with TiKV restarts.
+- Expect: -10-15% CPU at low and mid concurrency on every workload, less
+  at 256 threads where batches are already ~7 requests.
+
+E3. Fewer copies, reference counts and locks (idea 4).
+- Count lock acquisitions per statement by site (~400 pairs today) and
+  remove the ones Go does not take; per-thread children for counters
+  written from every core; large structs passed by reference in the
+  summary and observation path.
+- Expect: -2-4%; a stream of small commits, each with a test or budget.
+
+E4. One request sender for every command (idea 3).
+- The request plan is compiled per request type (RetryableMultiRegion,
+  ResolveLock, Dispatch: ~36 MB of client machine code). Make the retry
+  and sender layers operate on a type-erased request, as client-go's
+  tikvrpc.Request does, keeping typed builders and responses at the
+  edges.
+- After E2 (it changes the dispatch interface E4 would erase over).
+- Verify: client suite, binary size, CPU per statement on write_only and
+  read_write. No PMU on the pod, so the cache effect shows only as time.
+- Expect: -1-3% CPU, 15-20 MB less code.
+
+E5. Per-statement arenas (idea 1), only if E0 and a profile after E1-E3
+still put allocation churn on top: transient plan, expression and request
+objects from a bump arena the statement context owns, reset at statement
+end. Expect: -5-8%; the largest refactor of the five.
+
+Combined expectation: -20-30% CPU per statement on the write path, enough
+to lead Go at every concurrency; with E5, more.
+
+Review of this plan (2026-12-18):
+- Order follows evidence and risk, not size: E0 first because E5's case and
+  every gain claim depend on it; E1 before E2 because it is smaller and
+  Go has the pattern; E4 after E2 because both touch the dispatch path.
+- The predictions were revised down once already (arenas do not remove
+  copies; boxing futures measured neutral), so each lever gets its own
+  build and A/B before the next starts; a lever that measures inside the
+  spread is dropped, not kept on faith.
+- Behaviour: E1's DML reuse goes beyond Go; it is acceptable only if every
+  observable (warnings, runtime stats, index usage, MDL, locks, killed
+  checks) matches a fresh build, so its test list is the Recreated field
+  list plus schema/stats/variable changes. E2 must keep every gRPC failure
+  path client-go relies on; a missed one is a correctness bug, not a
+  slowdown.
+- Upstream: E2 and E4 change the vendored client and go to
+  ngaut/client-rust with their tests.
+- Gaps: no PMU on the pod (cache effects show only as time); the laptop
+  co-locates TiKV, so it ranks changes but does not size them; 16-thread
+  latency is ~75% network and TiKV, so no lever here moves it much.
+
 ## Progress
 
 - [x] A0 baseline (2026-12-17, Mac): `bench_snapshot_get` median 1881 ns
@@ -340,6 +455,13 @@ D6. An adaptive idle spin: at 16 threads on `write_only` the spin burns
 - [ ] D4 locks and shared counts per statement (B1).
 - [ ] D5 DML executors profiled and fixed.
 - [ ] D6 adaptive idle spin.
+- [ ] E0 measurement base (allocations vs Go, stage tables, A/B protocol;
+  settle the short lane).
+- [ ] E1 prepared executor and statement-state reuse (Go PointGetExecutorCache first).
+- [ ] E2 thin client transport (profile one message first).
+- [ ] E3 copies, reference counts and locks.
+- [ ] E4 one request sender for every command.
+- [ ] E5 per-statement arenas (only if E0 and the post-E3 profile call for it).
 
 ## Surprises & Discoveries
 
