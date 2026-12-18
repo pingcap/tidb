@@ -278,7 +278,9 @@ func (mgr *TaskManager) getTopTasks(ctx context.Context, states ...proto.TaskSta
 	for _, s := range states {
 		args = append(args, s)
 	}
-	args = append(args, proto.MaxConcurrentTask*2)
+	// Running tasks also appear in this window. Look past them for pending tasks.
+	limit := max(proto.MaxConcurrentTask, int(variable.DDLAddIndexConcurrency.Load()))
+	args = append(args, limit*2)
 	rs, err := mgr.ExecuteSQLWithNewSession(ctx, sql, args...)
 	if err != nil {
 		return nil, err

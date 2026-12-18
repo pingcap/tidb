@@ -920,6 +920,15 @@ func TestLoadDDLDistributeVars(t *testing.T) {
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 
+	tk.MustQuery("select @@global.tidb_ddl_enable_high_concurrency_add_index").Check(testkit.Rows("0"))
+	tk.MustExecToErr("set session tidb_ddl_enable_high_concurrency_add_index = 64")
+	tk.MustGetDBError("set global tidb_ddl_enable_high_concurrency_add_index = invalid_val", variable.ErrWrongTypeForVar)
+	tk.MustExec("set global tidb_ddl_enable_high_concurrency_add_index = 64")
+	require.Equal(t, int32(64), variable.DDLAddIndexConcurrency.Load())
+	tk.MustQuery("select @@global.tidb_ddl_enable_high_concurrency_add_index").Check(testkit.Rows("64"))
+	tk.MustExec("set global tidb_ddl_enable_high_concurrency_add_index = default")
+	require.Zero(t, variable.DDLAddIndexConcurrency.Load())
+
 	require.Equal(t, variable.DefTiDBEnableDistTask, variable.EnableDistTask.Load())
 	tk.MustGetDBError("set @@global.tidb_enable_dist_task = invalid_val", variable.ErrWrongValueForVar)
 	require.Equal(t, variable.DefTiDBEnableDistTask, variable.EnableDistTask.Load())

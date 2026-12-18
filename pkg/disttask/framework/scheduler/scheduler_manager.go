@@ -24,6 +24,7 @@ import (
 	"github.com/pingcap/log"
 	"github.com/pingcap/tidb/pkg/disttask/framework/handle"
 	"github.com/pingcap/tidb/pkg/disttask/framework/proto"
+	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	tidbutil "github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/syncutil"
@@ -97,7 +98,7 @@ func (sm *Manager) getSchedulers() []Scheduler {
 
 // Manager manage a bunch of schedulers.
 // Scheduler schedule and monitor tasks.
-// The scheduling task number is limited by size of gPool.
+// Additional capacity for distributed index builds is restricted to backfill tasks.
 type Manager struct {
 	ctx         context.Context
 	cancel      context.CancelFunc
@@ -223,7 +224,7 @@ func (sm *Manager) scheduleTaskLoop() {
 func (sm *Manager) getSchedulableTasks() ([]*proto.TaskBase, error) {
 	getTasksFn := sm.taskMgr.GetTopUnfinishedTasks
 	taskCnt := sm.getSchedulerCount()
-	if taskCnt >= proto.MaxConcurrentTask {
+	if taskCnt >= max(proto.MaxConcurrentTask, int(variable.DDLAddIndexConcurrency.Load())) {
 		// when we have reached the limit of concurrent tasks, we only handle
 		// tasks in states that don't need resources, e.g. reverting/cancelling/
 		// pausing/modifying.
@@ -269,8 +270,11 @@ func (sm *Manager) startSchedulers(schedulableTasks []*proto.TaskBase) error {
 		var ok bool
 		switch task.State {
 		case proto.TaskStatePending, proto.TaskStateRunning, proto.TaskStateResuming:
-			taskCnt := sm.getSchedulerCount()
-			if taskCnt >= proto.MaxConcurrentTask {
+			limit := proto.MaxConcurrentTask
+			if task.Type == proto.Backfill {
+				limit = max(limit, int(variable.DDLAddIndexConcurrency.Load()))
+			}
+			if sm.getSchedulerCount() >= limit {
 				continue
 			}
 			reservedExecID, ok = sm.slotMgr.canReserve(task)
