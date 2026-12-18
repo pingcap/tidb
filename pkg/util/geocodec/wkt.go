@@ -557,8 +557,7 @@ func (w *wktWriter) position(p []byte) {
 	}
 }
 
-// keyword writes name with PostGIS's marker for Z or M: "POINT Z (" in WKT; in EWKT M only,
-// "POINTM(", unless markZ, since the number of coordinates tells Z.
+// EWKT marks Z only if markZ: three unmarked numbers read as Z.
 func (w *wktWriter) keyword(name string, d dims) {
 	w.buf = append(w.buf, name...)
 	if !w.ewkt {
@@ -568,11 +567,11 @@ func (w *wktWriter) keyword(name string, d dims) {
 	}
 }
 
-// emptyIf writes EMPTY if empty, after a space if named.
-func (w *wktWriter) emptyIf(empty, named bool, d dims) bool {
+// emptyIf writes EMPTY if empty, after a space if withKeyword.
+func (w *wktWriter) emptyIf(empty, withKeyword bool, d dims) bool {
 	if empty {
 		w.lostZ = w.lostZ || d&dimsXYZ != 0
-		if named && w.buf[len(w.buf)-1] != ' ' {
+		if withKeyword && w.buf[len(w.buf)-1] != ' ' {
 			w.buf = append(w.buf, ' ')
 		}
 		w.buf = append(w.buf, "EMPTY"...)
@@ -581,7 +580,7 @@ func (w *wktWriter) emptyIf(empty, named bool, d dims) bool {
 }
 
 // point writes a MULTIPOINT's member without parentheses in EWKT, as PostGIS does.
-func (w *wktWriter) point(d dims, named bool) error {
+func (w *wktWriter) point(d dims, withKeyword bool) error {
 	p, err := w.c.next(d.size())
 	if err != nil {
 		return err
@@ -590,10 +589,10 @@ func (w *wktWriter) point(d dims, named bool) error {
 		if !w.ewkt || !allNaN(p) {
 			return ErrInvalid
 		}
-		w.emptyIf(true, named, d)
+		w.emptyIf(true, withKeyword, d)
 		return nil
 	}
-	parens := named || !w.ewkt
+	parens := withKeyword || !w.ewkt
 	if parens {
 		w.buf = append(w.buf, '(')
 	}
@@ -631,9 +630,9 @@ func (w *wktWriter) list(n int, item func() error) error {
 	return nil
 }
 
-func (w *wktWriter) line(d dims, named bool) error {
+func (w *wktWriter) line(d dims, withKeyword bool) error {
 	n, err := w.c.count(d.size())
-	if err != nil || w.emptyIf(n == 0 && w.ewkt, named, d) {
+	if err != nil || w.emptyIf(n == 0 && w.ewkt, withKeyword, d) {
 		return err
 	}
 	return w.positions(n, d)
@@ -650,9 +649,9 @@ func (w *wktWriter) positions(n int, d dims) error {
 	})
 }
 
-func (w *wktWriter) polygon(d dims, named bool) error {
+func (w *wktWriter) polygon(d dims, withKeyword bool) error {
 	n, err := w.c.count(4)
-	if err != nil || w.emptyIf(n == 0 && w.ewkt, named, d) {
+	if err != nil || w.emptyIf(n == 0 && w.ewkt, withKeyword, d) {
 		return err
 	}
 	return w.list(n, func() error {
@@ -687,20 +686,20 @@ func (w *wktWriter) geometry(depth int, want GeomType, parentDims dims) error {
 	if !ok || hasSRID || depth > 1 && (d != parentDims || want != anyType && typ != want) {
 		return ErrInvalid
 	}
-	named := want == anyType
-	if named {
+	withKeyword := want == anyType
+	if withKeyword {
 		w.keyword(wktNames[typ], d)
 	}
 	switch typ {
 	case TypePoint:
-		return w.point(d, named)
+		return w.point(d, withKeyword)
 	case TypeLineString:
-		return w.line(d, named)
+		return w.line(d, withKeyword)
 	case TypePolygon:
-		return w.polygon(d, named)
+		return w.polygon(d, withKeyword)
 	}
 	n, err := w.c.count(5)
-	if err != nil || w.emptyIf(n == 0 && (w.ewkt || typ == TypeGeometryCollection), named, d) {
+	if err != nil || w.emptyIf(n == 0 && (w.ewkt || typ == TypeGeometryCollection), withKeyword, d) {
 		return err
 	}
 	return w.list(n, func() error { return w.geometry(depth+1, memberTypeOf(typ), d) })
