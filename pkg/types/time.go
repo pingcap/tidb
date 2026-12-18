@@ -1742,7 +1742,7 @@ func matchDuration(str string, fsp int) (Duration, bool, error) {
 	}
 
 	if len(str) == 0 {
-		return ZeroDuration, true, ErrTruncatedWrongVal.GenWithStackByArgs("time", str)
+		return ZeroDuration, true, ErrTruncatedWrongVal.GenWithStackByArgs("time", strings.Clone(str))
 	}
 
 	negative, rest := isNegativeDuration(str)
@@ -1759,13 +1759,13 @@ func matchDuration(str string, fsp int) (Duration, bool, error) {
 	} else if hms, remain, err := matchHHMMSSCompact(rest); err == nil {
 		rest, hhmmss = remain, hms
 	} else {
-		return ZeroDuration, true, ErrTruncatedWrongVal.GenWithStackByArgs("time", str)
+		return ZeroDuration, true, ErrTruncatedWrongVal.GenWithStackByArgs("time", strings.Clone(str))
 	}
 
 	rest = parser.Space0(rest)
 	overflow, frac, rest, err := matchFrac(rest, fsp)
 	if err != nil || (len(rest) > 0 && charsLen >= 12) {
-		return ZeroDuration, true, ErrTruncatedWrongVal.GenWithStackByArgs("time", str)
+		return ZeroDuration, true, ErrTruncatedWrongVal.GenWithStackByArgs("time", strings.Clone(str))
 	}
 
 	if overflow {
@@ -1774,7 +1774,7 @@ func matchDuration(str string, fsp int) (Duration, bool, error) {
 	}
 
 	if !checkHHMMSS(hhmmss) {
-		return ZeroDuration, true, ErrTruncatedWrongVal.GenWithStackByArgs("time", str)
+		return ZeroDuration, true, ErrTruncatedWrongVal.GenWithStackByArgs("time", strings.Clone(str))
 	}
 
 	if hhmmss[0] > TimeMaxHour {
@@ -1784,7 +1784,7 @@ func matchDuration(str string, fsp int) (Duration, bool, error) {
 		} else {
 			t = MaxTime
 		}
-		return Duration{t, fsp}, false, ErrTruncatedWrongVal.GenWithStackByArgs("time", str)
+		return Duration{t, fsp}, false, ErrTruncatedWrongVal.GenWithStackByArgs("time", strings.Clone(str))
 	}
 
 	d := gotime.Duration(hhmmss[0]*3600+hhmmss[1]*60+hhmmss[2])*gotime.Second + gotime.Duration(frac)*gotime.Microsecond //nolint:durationcheck
@@ -1793,7 +1793,7 @@ func matchDuration(str string, fsp int) (Duration, bool, error) {
 	}
 	d, err = TruncateOverflowMySQLTime(d)
 	if err == nil && len(rest) > 0 {
-		return Duration{d, fsp}, false, ErrTruncatedWrongVal.GenWithStackByArgs("time", str)
+		return Duration{d, fsp}, false, ErrTruncatedWrongVal.GenWithStackByArgs("time", strings.Clone(str))
 	}
 	return Duration{d, fsp}, false, errors.Trace(err)
 }
@@ -1844,17 +1844,17 @@ func ParseDuration(ctx Context, str string, fsp int) (Duration, bool, error) {
 		return d, isNull, nil
 	}
 	if !canFallbackToDateTime(rest) {
-		return d, isNull, ErrTruncatedWrongVal.GenWithStackByArgs("time", str)
+		return d, isNull, ErrTruncatedWrongVal.GenWithStackByArgs("time", strings.Clone(str))
 	}
 
 	datetime, err := ParseDatetime(ctx, rest)
 	if err != nil {
-		return ZeroDuration, true, ErrTruncatedWrongVal.GenWithStackByArgs("time", str)
+		return ZeroDuration, true, ErrTruncatedWrongVal.GenWithStackByArgs("time", strings.Clone(str))
 	}
 
 	d, err = datetime.ConvertToDuration()
 	if err != nil {
-		return ZeroDuration, true, ErrTruncatedWrongVal.GenWithStackByArgs("time", str)
+		return ZeroDuration, true, ErrTruncatedWrongVal.GenWithStackByArgs("time", strings.Clone(str))
 	}
 
 	d, err = d.RoundFrac(fsp, ctx.Location())
