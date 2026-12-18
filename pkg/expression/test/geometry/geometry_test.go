@@ -297,11 +297,11 @@ func TestGeometryWKB(t *testing.T) {
 		sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function st_geomfromwkb."})
 	requireSQLError(t, tk, "SELECT ST_AsBinary(0x01)", sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function st_aswkb."})
 	requireSQLError(t, tk, "SELECT ST_AsWKT(0x01)", sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function st_astext."})
-	// Bytes are read as a geometry column takes them. MySQL 9.7.2's ST_AsBinary and ST_AsText
-	// also refuse the 3-point ring, but return the 1-point linestring.
+	// Bytes are read as a geometry column takes them: a 1-point linestring and a 3-point ring
+	// are refused, which MySQL 9.7.2's ST_AsBinary and ST_AsText return.
 	for _, b := range []string{
 		"0x000000000102000000010000000000000000000000000000000000F03F",
-		"0x00000000010300000001000000030000000000000000000000000000000000000000000000000000000000F03F000000000000F03F0000000000000000000000000000000000",
+		"0x000000000103000000010000000300000000000000000000000000000000000000000000000000F03F000000000000F03F00000000000000000000000000000000",
 	} {
 		for call, fn := range map[string]string{"ST_AsBinary": "st_aswkb", "ST_AsWKB": "st_aswkb", "ST_AsEWKB": "st_asewkb", "ST_AsText": "st_astext", "ST_AsWKT": "st_astext"} {
 			requireSQLError(t, tk, "SELECT "+call+"("+b+")", sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function " + fn + "."})
