@@ -66,11 +66,11 @@ fn statements_stay_within_their_allocation_budgets() {
     // (statement, budgets: allocations and bytes per statement on the
     // session thread)
     let cases: [(&str, u64, u64); 5] = [
-        ("select c1 from t where id = 3", 329, 44_100),
-        ("select * from t where id = 3", 382, 61_500),
-        ("select c1 from t where c2 = 3", 1077, 247_200),
-        ("select count(*) from t where c2 between 1 and 4", 1717, 404_500),
-        ("select * from w where id = 1", 845, 218_100),
+        ("select c1 from t where id = 3", 328, 44_000),
+        ("select * from t where id = 3", 381, 61_400),
+        ("select c1 from t where c2 = 3", 1076, 247_200),
+        ("select count(*) from t where c2 between 1 and 4", 1716, 404_500),
+        ("select * from w where id = 1", 844, 218_100),
     ];
     let mut report = String::new();
     let mut over = false;
@@ -84,8 +84,8 @@ fn statements_stay_within_their_allocation_budgets() {
     }
     // The binary protocol's cached executions (sysbench's shapes).
     let prepared_cases: [(&str, tidb_param::PreparedValue, u64, u64); 2] = [
-        ("select c1 from t where id = ?", tidb_param::PreparedValue::SignedLongLong(3), 223, 30_200),
-        ("update t set c1 = c1 + 1 where id = ?", tidb_param::PreparedValue::SignedLongLong(4), 630, 124_900),
+        ("select c1 from t where id = ?", tidb_param::PreparedValue::SignedLongLong(3), 222, 30_100),
+        ("update t set c1 = c1 + 1 where id = ?", tidb_param::PreparedValue::SignedLongLong(4), 630, 124_800),
     ];
     for (sql, value, budget, byte_budget) in prepared_cases {
         let prepared = session.prepare_stmt(sql).unwrap();
@@ -160,7 +160,9 @@ fn allocation_sites_of_a_statement() {
         let site = frames.iter().find(|frame| first_party(frame) && !helper(frame)).copied().unwrap_or("?");
         let site = site.rsplit_once("::h").filter(|(_, hash)| hash.len() == 16).map_or(site, |(name, _)| name);
         if std::env::var("TRACE_SITE").is_ok_and(|want| site.contains(&want)) {
-            let chain: Vec<&str> = frames.iter().filter(|frame| first_party(frame)).take(14).copied().collect();
+            // The frames from the allocator up to the site: what is allocated.
+            let upto = frames.iter().position(|frame| *frame == site).map_or(frames.len(), |index| index + 1);
+            let chain: Vec<&str> = frames[..upto].iter().filter(|frame| !frame.contains("tidb_jemalloc")).copied().collect();
             eprintln!("CHAIN {}", chain.join("\n    <- "));
         }
         *by_site.entry(site.to_owned()).or_default() += 1;
