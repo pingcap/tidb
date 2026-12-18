@@ -108,7 +108,7 @@ pub(crate) fn generate_any_exec_info() -> StmtExecInfo<'static> {
                 table: "tb2".to_owned(),
             },
         ],
-        index_names: vec!["a".to_owned()],
+        index_names: vec!["a".to_owned()].into(),
         ..StmtSummaryStmtCtx::default()
     };
     sc.is_tikv.store(true, Ordering::SeqCst);
@@ -351,7 +351,7 @@ fn test_add_statement() {
                 table: "tb2".to_owned(),
             },
         ],
-        index_names: vec!["a".to_owned(), "b".to_owned()],
+        index_names: vec!["a".to_owned(), "b".to_owned()].into(),
         ..StmtSummaryStmtCtx::default()
     });
 
@@ -392,7 +392,7 @@ fn test_add_statement() {
         stats: StmtSummaryStats {
             sample_sql: info1.lazy_info.original_sql(),
             sample_plan,
-            index_names: info1.stmt_ctx.index_names.clone(),
+            index_names: info1.stmt_ctx.index_names.to_vec(),
             exec_count: 1,
             sum_latency: info1.total_latency,
             max_latency: info1.total_latency,

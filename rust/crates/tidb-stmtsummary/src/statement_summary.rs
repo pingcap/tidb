@@ -144,8 +144,9 @@ pub struct StmtSummaryStmtCtx {
     pub stmt_type: std::borrow::Cow<'static, str>,
     /// Go `StatementContext.Tables`.
     pub tables: Vec<TableEntry>,
-    /// Go `StatementContext.IndexNames`.
-    pub index_names: Vec<String>,
+    /// Go `StatementContext.IndexNames`, shared with the plan that
+    /// published them (a cached plan keeps one copy for every execution).
+    pub index_names: std::sync::Arc<[String]>,
     /// Go `StatementContext.IsTiKV`.
     pub is_tikv: AtomicBool,
     /// Go `StatementContext.IsTiFlash`.
@@ -858,7 +859,7 @@ pub fn new_stmt_summary_stats(sei: &StmtExecInfo) -> Option<StmtSummaryStats> {
         sample_plan,
         sample_binary_plan: bin_plan,
         plan_hint,
-        index_names: sei.stmt_ctx.index_names.clone(),
+        index_names: sei.stmt_ctx.index_names.to_vec(),
         min_latency: sei.total_latency,
         first_seen: sei.start_time,
         last_seen: sei.start_time,

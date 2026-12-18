@@ -515,8 +515,8 @@ fn a_cached_update_takes_its_plan_digest_from_the_cache_entry() {
         .stmt_ctx_shared
         .plan_digest()
         .expect("the cached UPDATE recorded the cache entry's digest cell");
-    let (normalized, plan_digest) = digest.get().expect("the statement filled the entry's digest");
-    assert!(!normalized.is_empty() && !plan_digest.is_empty());
+    let facts = digest.get().expect("the statement filled the entry's digest");
+    assert!(!facts.normalized_plan.is_empty() && !facts.plan_digest.is_empty());
     assert_eq!(cache_flag(&mut session), "1");
 }
 

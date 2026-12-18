@@ -2758,8 +2758,8 @@ fn index_process_name(
 pub fn collect_executor_process_fields(
     plan: &PhysicalPlan,
     catalog: &SessionExtendedInfoSchema,
-    table_ids: &mut Vec<i64>,
-    index_names: &mut Vec<String>,
+    table_ids: &mut smallvec::SmallVec<[i64; 4]>,
+    index_names: &mut smallvec::SmallVec<[String; 4]>,
 ) {
     match plan {
         PhysicalPlan::ShuffleReceiver(receiver) => {

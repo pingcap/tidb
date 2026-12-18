@@ -10,6 +10,7 @@ description = "TiDB statement context: Go pkg/sessionctx/stmtctx (Rust rewrite).
 [dependencies]
 tidb-errno = { path = "../tidb-errno" }
 tidb-goruntime = { path = "../tidb-goruntime" }
+tidb-hack = { path = "../tidb-hack" }
 chrono.workspace = true
 tidb-ast = { path = "../tidb-ast" }
 

@@ -19,7 +19,6 @@
 //! gRPC bodies; BatchCommands writes and reads its raw stream itself
 //! ([`tikv_client::go::grpc_stream`]).
 
-use std::future::Future;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};

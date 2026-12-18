@@ -334,11 +334,11 @@ fn process_plan_info_over(
         brief: std::sync::OnceLock::new(),
     });
     let plan_source = crate::PlanSource(std::sync::Arc::clone(&renderer));
-    let (normalized_plan, plan_digest) = match statement_context.cached_plan_digest() {
+    let facts = match statement_context.cached_plan_digest() {
         Some(cached) => cached
-            .get_or_init(|| normalize_flat_plan(statement_context, physical, catalog))
+            .get_or_init(|| plan_facts(statement_context, physical, catalog))
             .clone(),
-        None => normalize_flat_plan(statement_context, physical, catalog),
+        None => plan_facts(statement_context, physical, catalog),
     };
     let fast_candidate = match physical {
         PhysicalPlan::Projection(projection) => {
@@ -376,8 +376,10 @@ fn process_plan_info_over(
         },
         brief_plan_source: with_brief
             .then(|| tidb_stmtctx::BriefPlanSource::new(std::sync::Arc::clone(&renderer), true)),
-        normalized_plan,
-        plan_digest,
+        normalized_plan: facts.normalized_plan,
+        plan_digest: facts.plan_digest,
+        table_ids: facts.table_ids,
+        index_names: facts.index_names,
         is_fast_plan: matches!(
             fast_candidate,
             PhysicalPlan::PointGet(_) | PhysicalPlan::TableDual(_)
@@ -426,17 +428,29 @@ fn process_plan_info_over(
                 )
             });
     }
-    collect_executor_process_fields(
-        physical,
-        catalog,
-        &mut info.table_ids,
-        &mut info.index_names,
-    );
     collect_stats_info(physical, statement_context, catalog, &mut info.stats_info);
     info
 }
 
 
+
+/// The facts of `physical` its every execution publishes the same
+/// ([`tidb_stmtctx::process_plan::CachedPlanFacts`]).
+fn plan_facts(
+    statement_context: &crate::StmtContext,
+    physical: &PhysicalPlan,
+    catalog: &SessionExtendedInfoSchema,
+) -> tidb_stmtctx::process_plan::CachedPlanFacts {
+    let (normalized_plan, plan_digest) = normalize_flat_plan(statement_context, physical, catalog);
+    let (mut table_ids, mut index_names) = (smallvec::SmallVec::new(), smallvec::SmallVec::new());
+    collect_executor_process_fields(physical, catalog, &mut table_ids, &mut index_names);
+    tidb_stmtctx::process_plan::CachedPlanFacts {
+        normalized_plan,
+        plan_digest,
+        table_ids: tidb_stmtctx::process_plan::CachedPlanFacts::table_ids_of(&table_ids),
+        index_names: tidb_stmtctx::process_plan::CachedPlanFacts::index_names_of(index_names),
+    }
+}
 
 /// Go `ExplainExec.executeAnalyzeExec`'s `RegisterStats(targetPlan.ID(),
 /// ruRuntimeStats)`: the statement's RU, registered on the analyzed plan

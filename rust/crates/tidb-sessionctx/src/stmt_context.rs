@@ -1238,7 +1238,7 @@ pub struct StmtCtxShared {
     /// Go `StmtCtx.SetPlanDigest`'s value for a cached plan: the cache
     /// entry's normalized plan and digest cell, so a hit does not normalize
     /// the plan again.
-    plan_digest: OnceLock<Arc<OnceLock<(Arc<str>, Arc<str>)>>>,
+    plan_digest: OnceLock<Arc<OnceLock<tidb_stmtctx::process_plan::CachedPlanFacts>>>,
     /// Go `StmtCtx.ReadsMaskedColumn`: the statement reads a column a
     /// masking policy masks for the session.
     reads_masked_column: AtomicBool,
@@ -1266,14 +1266,14 @@ impl StmtCtxShared {
 
     /// Go `GetPlanFromPlanCache`'s `stmtCtx.SetPlanDigest(stmt.NormalizedPlan,
     /// stmt.PlanDigest)`: the statement runs this cached plan.
-    pub fn set_plan_digest(&self, digest: Arc<OnceLock<(Arc<str>, Arc<str>)>>) {
+    pub fn set_plan_digest(&self, digest: Arc<OnceLock<tidb_stmtctx::process_plan::CachedPlanFacts>>) {
         let _ = self.plan_digest.set(digest);
     }
 
     /// The cached plan's digest cell [`Self::set_plan_digest`] recorded
     /// (Go `StmtCtx.GetPlanDigest` reads it).
     #[must_use]
-    pub fn plan_digest(&self) -> Option<&Arc<OnceLock<(Arc<str>, Arc<str>)>>> {
+    pub fn plan_digest(&self) -> Option<&Arc<OnceLock<tidb_stmtctx::process_plan::CachedPlanFacts>>> {
         self.plan_digest.get()
     }
 
@@ -2695,7 +2695,7 @@ pub struct StmtContextData {
     /// Go `PlanCacheStmt.NormalizedPlan` / `PlanDigest`: a cached plan's
     /// normalized form and digest, computed once for the cache entry and
     /// copied onto each hit (`stmtCtx.SetPlanDigest`).
-    cached_plan_digest: Option<Arc<std::sync::OnceLock<(Arc<str>, Arc<str>)>>>,
+    cached_plan_digest: Option<Arc<std::sync::OnceLock<tidb_stmtctx::process_plan::CachedPlanFacts>>>,
     /// The session's observation of this statement ([`StatementHooks`]).
     statement_hooks: Option<Arc<dyn StatementHooks>>,
     /// Go `StmtCtx.IsTiFlash` as `buildDataSource` sets it: MPP is allowed
@@ -7030,7 +7030,7 @@ impl StmtContext {
     #[must_use]
     pub fn with_cached_plan_digest(
         mut self,
-        digest: Arc<std::sync::OnceLock<(Arc<str>, Arc<str>)>>,
+        digest: Arc<std::sync::OnceLock<tidb_stmtctx::process_plan::CachedPlanFacts>>,
     ) -> Self {
         self.cached_plan_digest = Some(digest);
         self
@@ -7055,7 +7055,7 @@ impl StmtContext {
     /// The cached plan's normalized form and digest, when this statement
     /// runs a cached plan.
     #[must_use]
-    pub fn cached_plan_digest(&self) -> Option<&std::sync::OnceLock<(Arc<str>, Arc<str>)>> {
+    pub fn cached_plan_digest(&self) -> Option<&std::sync::OnceLock<tidb_stmtctx::process_plan::CachedPlanFacts>> {
         self.cached_plan_digest.as_deref().or_else(|| self.shared.plan_digest().map(|digest| &**digest))
     }
 
@@ -7695,7 +7695,7 @@ impl StmtContext {
             .plan_digest
             .get()
             .map(String::as_str)
-            .or_else(|| self.cached_plan_digest()?.get().map(|(_, plan_digest)| &**plan_digest))
+            .or_else(|| self.cached_plan_digest()?.get().map(|facts| &*facts.plan_digest))
             .unwrap_or("")
     }
 
@@ -9614,7 +9614,7 @@ mod tests {
         let cached = Arc::new(std::sync::OnceLock::new());
         let ctx = no_checker().with_cached_plan_digest(Arc::clone(&cached));
         assert_eq!(ctx.plan_digest(), "");
-        cached.set(("normalized".into(), "cached".into())).unwrap();
+        cached.set(tidb_stmtctx::process_plan::CachedPlanFacts { normalized_plan: "normalized".into(), plan_digest: "cached".into(), ..Default::default() }).unwrap();
         assert_eq!(ctx.plan_digest(), "cached");
     }
 

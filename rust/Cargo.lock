@@ -15810,6 +15810,7 @@ dependencies = [
  "tidb-errno",
  "tidb-failpoint",
  "tidb-goruntime",
+ "tidb-hack",
  "tidb-jemalloc",
 ]
 

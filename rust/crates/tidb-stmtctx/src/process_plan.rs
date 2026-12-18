@@ -294,6 +294,47 @@ impl PartialEq for UsedStatsSource {
     }
 }
 
+/// What every execution of a cached plan publishes the same: Go
+/// `GetPlanDigest`'s normalized text and digest, and `StmtCtx.TableIDs` and
+/// `IndexNames`, which depend only on the physical plan and the schema the
+/// plan was built against (a schema change replans). The plan's first
+/// execution builds them, beside the cached plan; later executions share
+/// them instead of rebuilding and copying them per statement.
+#[derive(Clone, Debug, Default)]
+pub struct CachedPlanFacts {
+    pub normalized_plan: Arc<str>,
+    pub plan_digest: Arc<str>,
+    pub table_ids: Arc<[i64]>,
+    pub index_names: Arc<[String]>,
+}
+
+impl CachedPlanFacts {
+    /// `ids` shared, in one allocation; an empty list is the one shared
+    /// empty slice, so a plan that reads no table by ID allocates nothing.
+    #[must_use]
+    pub fn table_ids_of(ids: &[i64]) -> Arc<[i64]> {
+        static EMPTY: std::sync::LazyLock<Arc<[i64]>> = std::sync::LazyLock::new(|| Arc::from([]));
+        if ids.is_empty() { Arc::clone(&EMPTY) } else { Arc::from(ids) }
+    }
+
+    /// `names` moved into a shared slice allocated once at its length (no
+    /// list built first and copied); an empty list is the one shared empty
+    /// slice.
+    #[must_use]
+    pub fn index_names_of<I>(names: I) -> Arc<[String]>
+    where
+        I: IntoIterator<Item = String>,
+        I::IntoIter: ExactSizeIterator,
+    {
+        static EMPTY: std::sync::LazyLock<Arc<[String]>> = std::sync::LazyLock::new(|| Arc::from([]));
+        let names = names.into_iter();
+        if names.len() == 0 {
+            return Arc::clone(&EMPTY);
+        }
+        tidb_hack::shared::shared_slice(names)
+    }
+}
+
 /// The plan facts a statement publishes for its process-list row and its
 /// statement-summary entry.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -332,10 +373,10 @@ pub struct ProcessPlanInfo {
     pub plan_digest: Arc<str>,
     /// Go executor `IsFastPlan` (one optional projection over PointGet/TableDual).
     pub is_fast_plan: bool,
-    /// Go `StmtCtx.TableIDs`.
-    pub table_ids: Vec<i64>,
-    /// Go `StmtCtx.IndexNames`.
-    pub index_names: Vec<String>,
+    /// Go `StmtCtx.TableIDs` (shared with the cached plan's facts).
+    pub table_ids: Arc<[i64]>,
+    /// Go `StmtCtx.IndexNames` (shared with the cached plan's facts).
+    pub index_names: Arc<[String]>,
     /// Go `StmtCtx.IsDDLJobInQueue`: the statement's DDL job is queued and
     /// the session waits for it.
     pub is_ddl_job_in_queue: bool,

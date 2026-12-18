@@ -557,7 +557,7 @@ pub fn new_stmt_record(info: &StmtExecInfo) -> StmtRecord {
         sample_plan,
         sample_binary_plan: bin_plan,
         plan_hint,
-        index_names: info.stmt_ctx.index_names.clone(),
+        index_names: info.stmt_ctx.index_names.to_vec(),
         min_latency: info.total_latency,
         min_result_rows: i64::MAX,
         prepared: info.prepared,
@@ -1446,7 +1446,7 @@ pub fn generate_stmt_exec_info_4_test(digest: &str) -> StmtExecInfo<'static> {
     let mut sc = StmtSummaryStmtCtx::new();
     sc.stmt_type = "Select".into();
     sc.tables = tables;
-    sc.index_names = indexes;
+    sc.index_names = indexes.into();
     sc.add_affected_rows(10000);
 
     StmtExecInfo {
@@ -1600,7 +1600,7 @@ mod tests {
         assert_eq!(record1.charset, info.charset);
         assert_eq!(record1.collation, info.collation);
         assert_eq!(record1.prev_sql, info.prev_sql);
-        assert_eq!(record1.index_names, info.stmt_ctx.index_names);
+        assert_eq!(record1.index_names, &*info.stmt_ctx.index_names);
         assert_eq!(record1.min_latency, info.total_latency);
         assert_eq!(record1.prepared, info.prepared);
         assert_eq!(record1.first_seen, info.start_time);

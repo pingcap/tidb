@@ -143,3 +143,63 @@ mod tests {
         assert_eq!(std::ptr::from_ref(&*only), before, "a sole holder writes in place");
     }
 }
+
+/// `items` moved into a shared slice allocated once at its final length:
+/// `Arc::from(vec)` would allocate the list first and copy it, and
+/// `Arc::from_iter` does the same for an iterator std cannot trust with its
+/// length. Panics, without reading an unwritten slot, if `items` yields
+/// fewer than its `len()`; extra items are dropped unread.
+pub fn shared_slice<T, I>(items: I) -> Arc<[T]>
+where
+    I: IntoIterator<Item = T>,
+    I::IntoIter: ExactSizeIterator,
+{
+    let items = items.into_iter();
+    let len = items.len();
+    let mut shared = Arc::<[T]>::new_uninit_slice(len);
+    let slots = Arc::get_mut(&mut shared).expect("a new slice has one owner");
+    let mut written = 0;
+    for (slot, item) in slots.iter_mut().zip(items) {
+        slot.write(item);
+        written += 1;
+    }
+    // A short iterator leaves slots unwritten: stop before they are read
+    // (the written items leak; nothing uninitialized is read or dropped).
+    assert_eq!(written, len, "an exact-size iterator yielded fewer items than its length");
+    // SAFETY: each of the `len` slots was written in the loop above.
+    unsafe { shared.assume_init() }
+}
+
+#[cfg(test)]
+mod shared_slice_tests {
+    use super::shared_slice;
+
+    /// The items, in order, in one slice of their length.
+    #[test]
+    fn a_shared_slice_holds_its_items_in_order() {
+        let shared = shared_slice(["a", "b", "c"].into_iter().map(String::from));
+        assert_eq!(&*shared, ["a", "b", "c"]);
+        assert!(shared_slice(Vec::<String>::new()).is_empty());
+    }
+
+    struct Short(usize);
+    impl Iterator for Short {
+        type Item = String;
+        fn next(&mut self) -> Option<String> {
+            (self.0 > 0).then(|| { self.0 -= 1; String::from("x") })
+        }
+    }
+    impl ExactSizeIterator for Short {
+        fn len(&self) -> usize {
+            self.0 + 1
+        }
+    }
+
+    /// An iterator that lies about its length is caught before any
+    /// unwritten slot could be read.
+    #[test]
+    #[should_panic(expected = "fewer items than its length")]
+    fn a_short_iterator_panics_instead_of_reading_unwritten_slots() {
+        let _ = shared_slice(Short(2));
+    }
+}

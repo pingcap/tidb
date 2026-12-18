@@ -938,7 +938,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             let cell = self.process_plan_info_cell();
             let plan = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             (
-                if observation.routed { Vec::new() } else { plan.index_names.clone() },
+                if observation.routed { std::sync::Arc::default() } else { std::sync::Arc::clone(&plan.index_names) },
                 if observation.routed { Arc::default() } else { Arc::clone(&plan.plan_digest) },
                 if observation.routed { None } else { plan.plan_source.clone() },
             )
