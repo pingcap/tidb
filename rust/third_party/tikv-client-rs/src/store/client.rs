@@ -2030,21 +2030,21 @@ impl KvRpcClient {
         timeout: Option<Duration>,
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
-        if let Some(owner) = crate::async_util::background_rpc_cancellation() {
-            if owner.is_cancelled() {
-                return Err(Error::ContextCanceled);
-            }
-            return Box::pin(async move {
-                let dispatch = self.dispatch_without_bg_cancel(request, patch, timeout, forwarded_host);
-                tokio::select! {
-                    _ = owner.cancelled() => Err(Error::ContextCanceled),
-                    result = dispatch => result,
-                }
-            })
-            .await;
+        // client-go `sendBatchRequest` selects on the store ctx's `Done()`
+        // beside the response, without allocating: the dispatch is built
+        // once and awaited alone or against the owner's cancellation.
+        let owner = crate::async_util::background_rpc_cancellation();
+        if owner.as_ref().is_some_and(crate::async_util::Cancellation::is_cancelled) {
+            return Err(Error::ContextCanceled);
         }
-        self.dispatch_without_bg_cancel(request, patch, timeout, forwarded_host)
-            .await
+        let dispatch = self.dispatch_without_bg_cancel(request, patch, timeout, forwarded_host);
+        let Some(owner) = owner else {
+            return dispatch.await;
+        };
+        tokio::select! {
+            _ = owner.cancelled() => Err(Error::ContextCanceled),
+            result = dispatch => result,
+        }
     }
 
     async fn dispatch_without_bg_cancel(
