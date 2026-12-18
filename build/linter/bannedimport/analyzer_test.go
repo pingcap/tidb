@@ -17,6 +17,7 @@ package bannedimport
 import (
 	"testing"
 
+	"github.com/pingcap/tidb/build/linter/util/linttest"
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/analysistest"
 )
@@ -30,5 +31,5 @@ func TestAnalyzer(t *testing.T) {
 		Doc:  Analyzer.Doc,
 		Run:  run,
 	}
-	analysistest.Run(t, analysistest.TestData(), unfiltered, "t")
+	linttest.Run(t, analysistest.TestData(), unfiltered, "t")
 }
