@@ -1,23 +1,23 @@
 diff --git a/src/go.rs b/src/go.rs
-index bd421dfa..46be35e6 100644
+index bd421df..46be35e 100644
 --- a/src/go.rs
 +++ b/src/go.rs
 @@ -51,7 +51,7 @@ pub fn set_spawner(spawner: Spawner) {
      let _ = SPAWNER.set(spawner);
  }
-
+ 
 -fn spawner() -> Option<&'static Spawner> {
 +pub(crate) fn spawner() -> Option<&'static Spawner> {
      SPAWNER.get().filter(|spawner| (spawner.applies)())
  }
-
+ 
 diff --git a/src/store/client/connection_thread.rs b/src/store/client/connection_thread.rs
-index ece6beb9..1a1301b3 100644
+index 99b5b67..ef6b9cc 100644
 --- a/src/store/client/connection_thread.rs
 +++ b/src/store/client/connection_thread.rs
 @@ -1,17 +1,11 @@
  // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
-
+ 
 -//! client-go's batch connection per store address (`batchConn`) for an
 -//! embedder that runs its callers on threads with a reactor each: a pool is
 -//! homed on the thread of the caller that dialed it. That thread's reactor
@@ -36,28 +36,29 @@ index ece6beb9..1a1301b3 100644
 +//! the batch loops and socket I/O, and callers still batch by worker.
 +//! [`set_homes`] divides a store's connections between a fixed number of
 +//! pools. [`set_pool_per_thread`] gives each calling worker its own pool.
-
+ 
  use std::any::Any;
  use std::future::{poll_fn, Future};
-@@ -138,7 +132,14 @@ pub(super) fn dispatch_connection_read<'a>(
+@@ -198,9 +192,14 @@ pub(super) fn resolve_connection_read<'a>(
      timeout: Option<Duration>,
      forwarded_host: &'a str,
- ) -> Option<BoxFuture<'a, Result<Box<dyn Any>>>> {
--    let reactor = local_reactor()?;
+ ) -> HomedDispatch<'a> {
+-    let Some(reactor) = local_reactor() else {
 +    let reactor = local_reactor();
 +    if reactor.is_none()
 +        && !(POOL_PER_THREAD.get().is_some()
 +            && crate::go::transport::shared().is_some()
 +            && crate::go::spawner().is_some())
 +    {
-+        return None;
+         return HomedDispatch::Bypass;
+-    };
 +    }
      let any = request.as_any();
      if !any.is::<kvrpcpb::GetRequest>()
          && !any.is::<kvrpcpb::BatchGetRequest>()
-@@ -170,7 +171,11 @@ pub(super) fn dispatch_connection_read<'a>(
-     }
-     Some(Box::pin(async move {
+@@ -231,7 +230,11 @@ pub(super) fn resolve_connection_read<'a>(
+     let identity = Arc::clone(identity);
+     HomedDispatch::Dial(Box::pin(async move {
          let started = Instant::now();
 -        let client = on_runtime(&reactor, dial(shared, connector, &identity, home, timeout)).await?;
 +        let connecting = dial(shared, connector, &identity, home, timeout);
@@ -68,10 +69,10 @@ index ece6beb9..1a1301b3 100644
          client
              .dispatch_uncollapsed(
                  request,
-@@ -193,7 +198,7 @@ async fn dial(
+@@ -254,7 +257,7 @@ async fn dial(
      timeout: Duration,
  ) -> Result<Arc<KvRpcClient>> {
-     let connections = pool_connections(connector.grpc_connection_count);
+     let connections = pool_connections(connector.grpc_connection_count, home);
 -    let mut client = tokio::time::timeout(
 +    let mut client = crate::go::transport::timeout(
          timeout,
