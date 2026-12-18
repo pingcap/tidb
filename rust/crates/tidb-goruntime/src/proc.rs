@@ -1480,6 +1480,37 @@ const SHORT_BUDGET: u32 = 4;
 /// one of them readied to wait for them ([`LocalSched::transport_readied`]).
 const BATCHING_BACKLOG: usize = 2;
 
+/// A start-up setting in microseconds, as nanoseconds.
+fn env_us(name: &str, default_ns: u64) -> u64 {
+    std::env::var(name).ok().and_then(|value| value.trim().parse::<u64>().ok()).map_or(default_ns, |us| us.saturating_mul(1000))
+}
+
+/// How long a runnable transport task waits on its worker before an idle
+/// worker may take it. Go steals any queued goroutine at once and protects
+/// only `runnext` for ~3 us; here it is [`STEAL_AFTER_NS`] unless
+/// `TIDB_GOROUTINE_IO_STEAL_US` says otherwise.
+fn io_steal_after_ns() -> u64 {
+    static AFTER: OnceLock<u64> = OnceLock::new();
+    *AFTER.get_or_init(|| env_us("TIDB_GOROUTINE_IO_STEAL_US", STEAL_AFTER_NS))
+}
+
+/// How often a worker that is running goroutines polls its own sockets
+/// ([`RUN_SLICE_NS`] unless `TIDB_GOROUTINE_NET_SLICE_US` says otherwise).
+fn net_slice_ns() -> u64 {
+    static SLICE: OnceLock<u64> = OnceLock::new();
+    *SLICE.get_or_init(|| env_us("TIDB_GOROUTINE_NET_SLICE_US", RUN_SLICE_NS))
+}
+
+/// Go `findRunnable`'s `netpoll(0)` by an idle P: an idle worker polls the
+/// sockets of a worker that is running a goroutine and has not polled for
+/// this long, so a reply does not wait for that worker's next turn. Zero
+/// (the default) leaves a busy worker's sockets to itself and sysmon;
+/// `TIDB_GOROUTINE_THIEF_POLL_US` sets it.
+fn thief_poll_after_ns() -> u64 {
+    static AFTER: OnceLock<u64> = OnceLock::new();
+    *AFTER.get_or_init(|| env_us("TIDB_GOROUTINE_THIEF_POLL_US", 0))
+}
+
 fn idle_spin_ns() -> u64 {
     static SPIN: OnceLock<u64> = OnceLock::new();
     *SPIN.get_or_init(|| {
@@ -2178,7 +2209,7 @@ impl IoQueue {
 
     fn stealable(&self, now: u64) -> bool {
         let oldest = self.oldest.load(Ordering::Acquire);
-        oldest != 0 && now.saturating_sub(oldest) >= STEAL_AFTER_NS
+        oldest != 0 && now.saturating_sub(oldest) >= io_steal_after_ns()
     }
 
     fn push(&self, task: async_task::Runnable) {
@@ -2197,7 +2228,7 @@ impl IoQueue {
         let mut ready = self.ready.lock();
         // The owner may have taken the old head since the thief's scan.
         if let Some(now) = steal_at {
-            if now.saturating_sub(ready.front()?.0) < STEAL_AFTER_NS {
+            if now.saturating_sub(ready.front()?.0) < io_steal_after_ns() {
                 return None;
             }
         }
@@ -2232,7 +2263,59 @@ pub fn spawn_io(future: impl Future<Output = ()> + Send + 'static) {
     runnable.schedule();
 }
 
+/// A transport task that serves every worker (the PD client's dispatcher,
+/// its streams and connections): each wake puts it on the worker that woke
+/// it, as Go puts a readied goroutine on its waker's P, so a request reaches
+/// it with no hand-off to another thread and a reply is handled where the
+/// socket was polled. [`spawn_io`] instead keeps a task beside the worker
+/// that created it, which suits a connection made for that worker alone.
+/// A wake from a thread that is no worker goes to the creating worker.
+pub fn spawn_io_shared(future: impl Future<Output = ()> + Send + 'static) {
+    let home = WORKER.with(|w| w.get().map(|local| Arc::clone(&local.shared))).unwrap_or_else(|| {
+        let pool = workers();
+        let index = pool.next_io.fetch_add(1, Ordering::Relaxed) % pool.shared.len();
+        Arc::clone(&pool.shared[index])
+    });
+    let (runnable, task) = async_task::Builder::new().propagate_panic(true).spawn(
+        move |()| future,
+        move |runnable| {
+            // SAFETY: this worker's scheduler, read on its own thread.
+            match unsafe { local_sched().as_ref() } {
+                Some(sched) => {
+                    sched.shared.io.push(runnable);
+                    sched.transport_readied();
+                }
+                None => {
+                    home.io.push(runnable);
+                    home.wake_worker();
+                }
+            }
+        },
+    );
+    task.detach();
+    runnable.schedule();
+}
+
 impl Workers {
+    /// Go `findRunnable`'s network poll by an idle P, for the workers that
+    /// cannot poll now: each one that is running a goroutine, has a socket
+    /// waiting and has not polled for [`thief_poll_after_ns`] gets a
+    /// zero-time poll from this idle worker. What that readies goes to its
+    /// own worker's queues, where [`Self::steal_io`] finds the transport
+    /// tasks.
+    fn poll_busy(&self, idle: &Arc<Shared>) {
+        let after = thief_poll_after_ns();
+        if after == 0 {
+            return;
+        }
+        let now = nanotime();
+        for other in &self.shared {
+            if !Arc::ptr_eq(other, idle) && !other.idle.load(Ordering::Relaxed) {
+                other.net.poll_overdue(now, after);
+            }
+        }
+    }
+
     fn steal_io(&self, owner: &Arc<Shared>) -> Option<async_task::Runnable> {
         let now = nanotime();
         self.shared.iter()
@@ -2259,7 +2342,7 @@ fn schedule(sched: &LocalSched, current: &Cell<*const Running>) {
         shared.timers.fire();
         if shared.net.waiting() {
             let now = nanotime();
-            if now.saturating_sub(last_poll) >= RUN_SLICE_NS {
+            if now.saturating_sub(last_poll) >= net_slice_ns() {
                 shared.net.poll(Some(std::time::Duration::ZERO), parking);
                 last_poll = now;
             }
@@ -2284,7 +2367,10 @@ fn schedule(sched: &LocalSched, current: &Cell<*const Running>) {
             if sched.start_unstarted() {
                 continue;
             }
-            runnable = shared.io.take(None).or_else(|| workers.steal_io(shared));
+            runnable = shared.io.take(None).or_else(|| {
+                workers.poll_busy(shared);
+                workers.steal_io(shared)
+            });
         }
         if g.is_some() || runnable.is_some() {
             sched.idle_since.set(0);
@@ -3230,6 +3316,59 @@ mod tests {
         .join()
         .unwrap();
         assert!(theirs.iter().all(|id| *id == mine), "helpers left their worker: {theirs:?}");
+    }
+
+    /// A shared transport task (the PD client's dispatcher) runs on the
+    /// worker that readied it, as Go puts a readied goroutine on its waker's
+    /// P: a request from any worker reaches it without waking another thread.
+    #[test]
+    fn a_shared_transport_task_runs_on_the_worker_that_woke_it() {
+        if gomaxprocs() < 2 {
+            return;
+        }
+        let pairs = spawn(STACK, || {
+            let (requests, mut inbox) = tokio::sync::mpsc::unbounded_channel::<tokio::sync::oneshot::Sender<std::thread::ThreadId>>();
+            spawn_io_shared(async move {
+                while let Some(reply) = inbox.recv().await {
+                    let _ = reply.send(std::thread::current().id());
+                }
+            });
+            // Helpers that keep their workers busy at once spread over the
+            // workers; then they ask one at a time.
+            let helpers: Vec<_> = (0..4)
+                .map(|_| {
+                    let (turn, my_turn) = crate::chan::bounded::<()>(1);
+                    let requests = requests.clone();
+                    let helper = go(STACK, move || {
+                        let started = std::time::Instant::now();
+                        while started.elapsed() < Duration::from_millis(30) {
+                            std::hint::spin_loop();
+                        }
+                        my_turn.recv().unwrap();
+                        let (reply, answer) = tokio::sync::oneshot::channel();
+                        requests.send(reply).unwrap();
+                        (std::thread::current().id(), block_on(answer).unwrap())
+                    })
+                    .unwrap();
+                    (helper, turn)
+                })
+                .collect();
+            helpers
+                .into_iter()
+                .map(|(helper, turn)| {
+                    turn.send(()).unwrap();
+                    helper.join().unwrap()
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        let workers: std::collections::HashSet<_> = pairs.iter().map(|(helper, _)| *helper).collect();
+        assert!(workers.len() > 1, "four 30 ms helpers ran on one worker");
+        for (helper, task) in &pairs {
+            assert_eq!(task, helper, "the shared task answered a request on another worker: {pairs:?}");
+        }
     }
 
     /// Helpers queued behind busy work on one worker are taken by idle
