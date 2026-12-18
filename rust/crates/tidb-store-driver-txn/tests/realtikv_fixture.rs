@@ -38,7 +38,7 @@ pub(crate) fn route(store: &TikvStore, key: &[u8]) -> (String, kvrpcpb::Context)
         .block_on(async move {
             let region = pd.region_for_key(&key.into()).await?;
             let routed = pd.clone().map_region_to_store(region).await?;
-            Ok::<_, tikv_client::Error>((routed.target.clone(), routed.region_with_leader))
+            Ok::<_, tikv_client::Error>((routed.target.to_string(), routed.region_with_leader))
         })
         .expect("route the fixture key");
     (

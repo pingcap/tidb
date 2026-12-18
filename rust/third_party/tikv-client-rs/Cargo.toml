@@ -36,7 +36,7 @@ members = [
 ]
 
 [dependencies]
-smallvec = "1.16.6"
+smallvec = { version = "1.16.6", features = ["union"] }
 arc-swap = "1.9.2"
 crossbeam-utils = "0.8"
 async-recursion = "1"

@@ -1401,7 +1401,7 @@ impl<PdC: PdClient> KvStore<PdC> {
         mut request: Req,
         region: &crate::region::RegionVerId,
         timeout: Duration,
-    ) -> Result<(Req::Response, Option<String>)>
+    ) -> Result<(Req::Response, Option<crate::store::StoreAddr>)>
     where
         Req: crate::request::KvRequest + crate::request::RegionPinned,
         Req::Response: crate::store::HasRegionError,
@@ -1428,7 +1428,7 @@ impl<PdC: PdClient> KvStore<PdC> {
         timeout: Duration,
         stats: Option<Arc<crate::RegionRequestRuntimeStats>>,
         predicted_read_bytes: u64,
-    ) -> Result<(Req::Response, Option<String>)>
+    ) -> Result<(Req::Response, Option<crate::store::StoreAddr>)>
     where
         Req: crate::request::KvRequest + crate::request::RegionPinned,
         Req::Response: crate::store::HasRegionError,

@@ -1,5 +1,6 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 
+mod addr;
 mod batch;
 mod client;
 pub use client::connection_thread;
@@ -20,6 +21,7 @@ use futures::prelude::*;
 use futures::stream::BoxStream;
 
 #[allow(unused_imports)]
+pub use self::addr::StoreAddr;
 pub use self::client::ClientEventListener;
 pub use self::client::KvClient;
 pub use self::client::KvConnect;
@@ -62,7 +64,7 @@ pub struct RegionStore {
     pub target_peer: Option<metapb::Peer>,
     pub client: Arc<dyn KvClient + Send + Sync>,
     /// Network address of the physical TiKV target, when the PD implementation has it.
-    pub target: String,
+    pub target: StoreAddr,
     /// Store ID of the physical RPC destination. This differs from
     /// `target_peer.store_id` when a logical leader request is forwarded by a
     /// healthy proxy store.
@@ -105,7 +107,7 @@ pub struct RegionStore {
     pub(crate) resource_control_replica_number: i64,
     /// Source resource-control traffic zone for selector-owned TiKV routes.
     pub(crate) resource_control_access_location: AccessLocationType,
-    pub(crate) store_token_count: Arc<AtomicI64>,
+    pub(crate) store_token_count: Option<Arc<AtomicI64>>,
 }
 
 impl RegionStore {
@@ -118,7 +120,7 @@ impl RegionStore {
             target_peer: region_with_leader.leader.clone(),
             region_with_leader,
             client,
-            target: String::new(),
+            target: StoreAddr::default(),
             physical_store_id: None,
             access_index: 0,
             physical_endpoint_type: EndpointType::TiKv,
@@ -133,11 +135,13 @@ impl RegionStore {
             record_client_side_slow_score: false,
             resource_control_replica_number,
             resource_control_access_location: AccessLocationType::Unknown,
-            store_token_count: Arc::new(AtomicI64::new(0)),
+            // The store's own counter once routed; a route without one
+            // counts its token on a fresh counter when it acquires it.
+            store_token_count: None,
         }
     }
 
-    pub fn with_target(mut self, target: impl Into<String>) -> Self {
+    pub fn with_target(mut self, target: impl Into<StoreAddr>) -> Self {
         self.target = target.into();
         self
     }
@@ -224,8 +228,18 @@ impl RegionStore {
         self
     }
 
+    /// [`Self::with_resource_control_access_location`] from an access
+    /// location the caller already has ([`zone_access_location`]).
+    pub(crate) fn with_resource_control_access_location_type(
+        mut self,
+        access_location: AccessLocationType,
+    ) -> Self {
+        self.resource_control_access_location = access_location;
+        self
+    }
+
     pub(crate) fn with_store_token_count(mut self, store_token_count: Arc<AtomicI64>) -> Self {
-        self.store_token_count = store_token_count;
+        self.store_token_count = Some(store_token_count);
         self
     }
 
@@ -316,12 +330,22 @@ fn source_access_location(
     self_zone_label: &str,
     target_store: &metapb::Store,
 ) -> AccessLocationType {
-    let target_zone_label = target_store
+    zone_access_location(self_zone_label, store_zone_label(target_store))
+}
+
+/// A store's `zone` label, empty when it has none.
+pub(crate) fn store_zone_label(store: &metapb::Store) -> &str {
+    store
         .labels
         .iter()
         .find(|label| label.key == "zone")
         .map(|label| label.value.as_str())
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// Where a store in `target_zone_label` is from a client in
+/// `self_zone_label`; unknown when either is unset.
+pub(crate) fn zone_access_location(self_zone_label: &str, target_zone_label: &str) -> AccessLocationType {
     if self_zone_label.is_empty() || target_zone_label.is_empty() {
         AccessLocationType::Unknown
     } else if self_zone_label == target_zone_label {

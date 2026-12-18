@@ -306,7 +306,7 @@ impl PdClient for MockPdClient {
             .store(store_id)
             .ok_or_else(|| Error::StringError(format!("invalid store ID {store_id}, not found")))?;
         let mut mapped = RegionStore::new(region, Arc::new(self.rpc.clone()));
-        mapped.target = store.address;
+        mapped.target = store.address.into();
         Ok(mapped)
     }
 

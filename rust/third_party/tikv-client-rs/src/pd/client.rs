@@ -1475,16 +1475,12 @@ where
         target_peer: metapb::Peer,
         proxy_peer: Option<metapb::Peer>,
     ) -> Result<RegionStore> {
-        let (target_store, health_status, store_token_count, access_index) =
-            self.region_cache.route_target(&region, &target_peer).await?;
-        self.map_region_to_route_with_target_parts(
-            region,
-            target_peer,
-            target_store,
-            (health_status, store_token_count, access_index),
-            proxy_peer,
-        )
-        .await
+        let target = self
+            .region_cache
+            .route_target(&region, &target_peer, &self.zone_label)
+            .await?;
+        self.map_region_to_route_with_target_parts(region, target_peer, target, proxy_peer)
+            .await
     }
 
     async fn map_region_to_route_with_target_store(
@@ -1494,60 +1490,53 @@ where
         target_store: Arc<metapb::Store>,
         proxy_peer: Option<metapb::Peer>,
     ) -> Result<RegionStore> {
-        let target_state = self.region_cache.route_target_state(
-            &region,
-            &target_peer,
-            crate::store::EndpointType::from_store(&target_store),
-        );
-        self.map_region_to_route_with_target_parts(
-            region,
-            target_peer,
-            target_store,
-            target_state,
-            proxy_peer,
-        )
-        .await
+        let target =
+            self.region_cache
+                .route_target_of(&region, &target_peer, &target_store, &self.zone_label);
+        self.map_region_to_route_with_target_parts(region, target_peer, target, proxy_peer)
+            .await
     }
 
     async fn map_region_to_route_with_target_parts(
         &self,
         region: RegionWithLeader,
         target_peer: metapb::Peer,
-        target_store: Arc<metapb::Store>,
-        (health_status, store_token_count, access_index): (
-            Option<Arc<crate::locate::StoreHealthStatus>>,
-            Arc<std::sync::atomic::AtomicI64>,
-            usize,
-        ),
+        target: crate::region_cache::RouteTarget,
         proxy_peer: Option<metapb::Peer>,
     ) -> Result<RegionStore> {
-        let forwarded = proxy_peer.is_some();
-        let physical_store = match proxy_peer {
-            Some(proxy_peer) => {
-                self.region_cache
-                    .shared_store_by_id(proxy_peer.store_id)
-                    .await?
-            }
-            None => Arc::clone(&target_store),
-        };
+        // A forwarded request is sent to the proxy, carrying the target's
+        // address as its forwarding host (client-go `RPCContext.ProxyAddr`).
+        let (physical_store_id, physical_endpoint_type, physical_address, forwarded_host) =
+            match proxy_peer {
+                Some(proxy_peer) => {
+                    let proxy = self
+                        .region_cache
+                        .shared_store_by_id(proxy_peer.store_id)
+                        .await?;
+                    (
+                        proxy.id,
+                        crate::store::EndpointType::from_store(&proxy),
+                        crate::store::StoreAddr::new(&proxy.address),
+                        Some(target.address),
+                    )
+                }
+                None => (target.store_id, target.endpoint_type, target.address, None),
+            };
         let kv_client = self
-            .shared_kv_client_with_listener(&physical_store.address)
+            .shared_kv_client_with_listener(&physical_address)
             .await?;
-
-        let physical_store_id = physical_store.id;
-        let physical_endpoint_type = crate::store::EndpointType::from_store(&physical_store);
         let mut route = RegionStore::new(region, kv_client)
-            .with_target(physical_store.address.clone())
+            .with_target(physical_address)
             .with_physical_store(physical_store_id, physical_endpoint_type)
             .with_target_peer(target_peer)
-            .with_access_index(access_index)
-            .with_resource_control_access_location(&self.zone_label, &target_store)
-            .with_store_token_count(store_token_count);
-        if let Some(health_status) = health_status {
+            .with_access_index(target.access_index)
+            .with_resource_control_access_location_type(target.access_location)
+            .with_store_token_count(target.token_count);
+        if let Some(health_status) = target.health_status {
             route = route.with_health_status(health_status);
         }
-        if forwarded {
-            route = route.with_forwarded_host(target_store.address.clone());
+        if let Some(forwarded_host) = forwarded_host {
+            route = route.with_forwarded_host(forwarded_host);
         }
         Ok(route)
     }
@@ -1570,7 +1559,7 @@ where
         if timeout.is_zero() {
             return StoreLiveness::Unreachable;
         }
-        let target = route.target.clone();
+        let target = route.target.to_string();
         let probe_target = target.clone();
         let security_mgr = self.security_mgr.clone();
         request_store_liveness_singleflight(target, move || {
@@ -1607,7 +1596,7 @@ where
                     match client.region_cache.refresh_store_by_id(store_id).await {
                         Ok(Some(store)) => {
                             let endpoint_type = crate::store::EndpointType::from_store(&store);
-                            route.target = store.address;
+                            route.target = store.address.into();
                             route.physical_endpoint_type = endpoint_type;
                         }
                         Ok(None) => {

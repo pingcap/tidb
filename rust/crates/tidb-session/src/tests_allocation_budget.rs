@@ -66,11 +66,11 @@ fn statements_stay_within_their_allocation_budgets() {
     // (statement, budgets: allocations and bytes per statement on the
     // session thread)
     let cases: [(&str, u64, u64); 5] = [
-        ("select c1 from t where id = 3", 322, 43_800),
-        ("select * from t where id = 3", 375, 61_000),
+        ("select c1 from t where id = 3", 318, 43_800),
+        ("select * from t where id = 3", 371, 61_000),
         ("select c1 from t where c2 = 3", 1071, 246_600),
-        ("select count(*) from t where c2 between 1 and 4", 1708, 402_100),
-        ("select * from w where id = 1", 838, 216_200),
+        ("select count(*) from t where c2 between 1 and 4", 1704, 402_100),
+        ("select * from w where id = 1", 834, 216_200),
     ];
     let mut report = String::new();
     let mut over = false;
@@ -84,8 +84,8 @@ fn statements_stay_within_their_allocation_budgets() {
     }
     // The binary protocol's cached executions (sysbench's shapes).
     let prepared_cases: [(&str, tidb_param::PreparedValue, u64, u64); 2] = [
-        ("select c1 from t where id = ?", tidb_param::PreparedValue::SignedLongLong(3), 212, 29_800),
-        ("update t set c1 = c1 + 1 where id = ?", tidb_param::PreparedValue::SignedLongLong(4), 604, 124_500),
+        ("select c1 from t where id = ?", tidb_param::PreparedValue::SignedLongLong(3), 208, 29_800),
+        ("update t set c1 = c1 + 1 where id = ?", tidb_param::PreparedValue::SignedLongLong(4), 592, 124_500),
     ];
     for (sql, value, budget, byte_budget) in prepared_cases {
         let prepared = session.prepare_stmt(sql).unwrap();

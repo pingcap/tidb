@@ -101,7 +101,7 @@ pub trait Plan: Sized + Clone + Sync + Send + 'static {
     /// dispatch attempt actually reached (after admission and caller
     /// interceptors), matching client-go `RegionRequestSender.SendReqCtx`.
     #[doc(hidden)]
-    fn take_last_dispatched_target(&mut self) -> Option<String> {
+    fn take_last_dispatched_target(&mut self) -> Option<crate::store::StoreAddr> {
         None
     }
 
@@ -217,7 +217,7 @@ pub struct Dispatch<Req: KvRequest> {
     /// dispatch, including sender retries.
     pub(crate) read_timestamp_validation: Option<ReadTimestampValidation>,
     /// Address of the current TiKV target, set when the request is assigned to a store.
-    pub target: String,
+    pub target: crate::store::StoreAddr,
     /// Logical TiKV target used only when this request is physically sent to
     /// a proxy store. Empty means direct transport.
     pub forwarded_host: String,
@@ -278,7 +278,7 @@ pub struct Dispatch<Req: KvRequest> {
     pub resource_control: Option<ResourceGroupControllerHandle>,
     pub response_codec: Option<super::keyspace::ApiV2Codec>,
     pub v1_response_codec: Option<super::keyspace::ApiV1Codec>,
-    pub(crate) last_dispatched_target: Option<String>,
+    pub(crate) last_dispatched_target: Option<crate::store::StoreAddr>,
 }
 
 #[derive(Clone)]
@@ -489,7 +489,7 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
         })
     }
 
-    fn take_last_dispatched_target(&mut self) -> Option<String> {
+    fn take_last_dispatched_target(&mut self) -> Option<crate::store::StoreAddr> {
         self.last_dispatched_target.take()
     }
 
@@ -608,7 +608,7 @@ impl<Req: KvRequest> Dispatch<Req> {
     async fn send_physical(
         &self,
         request: Cow<'_, Req>,
-        mut dispatched_target: Option<&mut Option<String>>,
+        mut dispatched_target: Option<&mut Option<crate::store::StoreAddr>>,
     ) -> Result<Req::Response> {
         let global_rc;
         let resource_control = match self.resource_control.as_ref() {
@@ -988,10 +988,11 @@ fn request_route_trace_fields<Req: KvRequest>(
 ) -> Vec<crate::trace::TraceField> {
     let region = dispatch.region_with_leader.as_ref();
     let region_id = region.map(RegionWithLeader::ver_id).unwrap_or_default();
+    // Trace fields carry `String` values (handlers downcast to it).
     let store_addr = if dispatch.forwarded_host.is_empty() {
-        dispatch.target.clone()
+        dispatch.target.to_string()
     } else {
-        dispatch.forwarded_host.clone()
+        dispatch.forwarded_host.to_string()
     };
     vec![
         crate::trace::TraceField::new("region_id", region_id.id),
@@ -1036,7 +1037,7 @@ fn request_trace_fields<Req: KvRequest>(
 impl<Req: KvRequest + StoreRequest> StoreRequest for Dispatch<Req> {
     fn apply_store(&mut self, store: &Store) {
         self.kv_client = Some(store.client.clone());
-        self.target = store.target.clone();
+        self.target = (&store.target).into();
         self.forwarded_host.clear();
         self.store_health = None;
         self.record_client_side_slow_score = false;
@@ -2987,7 +2988,7 @@ pub(crate) async fn handle_region_error<PdC: PdClient>(
         // `RegionRequestSender.onRegionError` closes `RPCContext.Addr`, which
         // is the logical destination. A forwarding proxy has a separate
         // transport address and must not be retired for this error.
-        let store_address = if region_store.forwarded_host.is_empty() {
+        let store_address: &str = if region_store.forwarded_host.is_empty() {
             &region_store.target
         } else {
             &region_store.forwarded_host
@@ -3205,7 +3206,7 @@ where
 
     pub(crate) fn execute_once_with_target(
         mut self,
-    ) -> impl Future<Output = Result<(Vec<Result<P::Result>>, Option<String>)>> + Send {
+    ) -> impl Future<Output = Result<(Vec<Result<P::Result>>, Option<crate::store::StoreAddr>)>> + Send {
         // An `async move` block, not an `async fn`: the future keeps the
         // one `self` it captured and lends its plan and backoff below,
         // where an `async fn` would also hold a moved copy of its argument.
@@ -3849,7 +3850,7 @@ where
         })
     }
 
-    fn take_last_dispatched_target(&mut self) -> Option<String> {
+    fn take_last_dispatched_target(&mut self) -> Option<crate::store::StoreAddr> {
         self.inner.take_last_dispatched_target()
     }
 }
@@ -4505,7 +4506,7 @@ where
         })
     }
 
-    fn take_last_dispatched_target(&mut self) -> Option<String> {
+    fn take_last_dispatched_target(&mut self) -> Option<crate::store::StoreAddr> {
         self.inner.take_last_dispatched_target()
     }
 }
