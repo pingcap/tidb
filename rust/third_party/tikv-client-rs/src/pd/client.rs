@@ -1762,7 +1762,12 @@ where
         selector_state: &ReplicaSelectorState,
         is_read_request: bool,
     ) -> impl Future<Output = Result<RegionStore>> + Send {
-        self.route_replica(region, config, selector_state, is_read_request)
+        // Boxed: `route_replica`'s state (the replica selection, the store
+        // and client lookups) held inline cost every statement 2.6 KB of
+        // stack (a point select 52,744 bytes against 50,120), where
+        // client-go's selector lives on the heap. One allocation per routed
+        // request until the leader route is a plain function.
+        Box::pin(self.route_replica(region, config, selector_state, is_read_request))
     }
 
     fn region_for_key(&self, key: &Key) -> impl Future<Output = Result<RegionWithLeader>> + Send {
