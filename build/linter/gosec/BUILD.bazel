@@ -8,9 +8,10 @@ go_library(
     deps = [
         "//build/linter/util",
         "@com_github_golangci_golangci_lint_v2//pkg/result",
-        "@com_github_golangci_gosec//:gosec",
-        "@com_github_golangci_gosec//rules",
+        "@com_github_securego_gosec_v2//:gosec",
+        "@com_github_securego_gosec_v2//issue",
+        "@com_github_securego_gosec_v2//rules",
         "@org_golang_x_tools//go/analysis",
-        "@org_golang_x_tools//go/loader",
+        "@org_golang_x_tools//go/packages",
     ],
 )
