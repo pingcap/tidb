@@ -99,8 +99,8 @@ func evalAxisOrder(ctx EvalContext, fn string, arg Expression, row chunk.Row) (a
 	return order, false, err
 }
 
-// swapXY: WKT and WKB are latitude first on a geographic SRS unless axis-order is long-lat;
-// the stored value and EWKB are longitude first.
+// swapXY reports whether X and Y swap between WKT or WKB and the bare value, as package
+// geocodec's axis order says; a non-geographic SRS never swaps.
 func swapXY(srid uint32, order axisOrder) bool {
 	return geosrs.Geographic(srid) && order != axisLongLat
 }
