@@ -475,7 +475,7 @@ func (e *memtableRetriever) setDataFromSchemata(ctx sessionctx.Context) error {
 			policyName = schema.PlacementPolicyRef.Name.O
 		}
 
-		if checker != nil && !checker.RequestVerification(ctx.GetSessionVars().ActiveRoles, schema.Name.L, "", "", mysql.AllPrivMask) {
+		if checker != nil && !checker.DBIsVisible(ctx.GetSessionVars().ActiveRoles, schema.Name.O) {
 			continue
 		}
 		record := types.MakeDatums(
@@ -4309,7 +4309,7 @@ func (e *memtableRetriever) setDataFromSchemataExtensions(ctx sessionctx.Context
 
 	for _, schemaName := range schemas {
 		schema, _ := e.is.SchemaByName(schemaName)
-		if checker != nil && !checker.RequestVerification(ctx.GetSessionVars().ActiveRoles, schema.Name.L, "", "", mysql.AllPrivMask) {
+		if checker != nil && !checker.DBIsVisible(ctx.GetSessionVars().ActiveRoles, schema.Name.O) {
 			continue
 		}
 		record := types.MakeDatums(
