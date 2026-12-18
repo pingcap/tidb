@@ -112,11 +112,7 @@ impl Session {
 
     /// Go `SessionVars.StoreBatchSize`.
     fn store_batch_size(&self) -> i64 {
-        self.vars
-            .system_value(tidb_vardef::tidb_vars::TIDB_STORE_BATCH_SIZE)
-            .ok()
-            .and_then(|value| value.parse::<i64>().ok())
-            .unwrap_or(0)
+        self.vars.store_batch_size()
     }
 
     /// Go `ExecStmt`'s fair-locking accounting of a finished statement:

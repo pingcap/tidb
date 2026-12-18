@@ -582,6 +582,21 @@ fn parse_init_chunk_size(value: &str) -> usize {
     value.parse::<usize>().unwrap_or(tidb_vardef::defaults::DEF_INIT_CHUNK_SIZE as usize)
 }
 
+/// A boolean session variable's registry default, as its `SetSession`
+/// reads a value (`TiDBOptOn`).
+pub(crate) fn registry_opt_on(name: &str) -> bool {
+    tidb_vardef::option_values::tidb_opt_on(&registry_default(name))
+}
+
+pub(crate) fn registry_store_batch_size() -> i64 {
+    parse_store_batch_size(&registry_default("tidb_store_batch_size"))
+}
+
+/// Go `TidbOptInt(val, vardef.DefTiDBStoreBatchSize)`.
+pub(crate) fn parse_store_batch_size(value: &str) -> i64 {
+    value.parse::<i64>().unwrap_or(tidb_vardef::defaults::DEF_TIDB_STORE_BATCH_SIZE)
+}
+
 pub(crate) fn registry_max_chunk_size() -> usize {
     parse_max_chunk_size(&registry_default("tidb_max_chunk_size"))
 }
@@ -1814,6 +1829,59 @@ mod tests {
         assert_eq!(vars.cte_max_recursion_depth(), 9);
         vars.restore_system(saved);
         assert_eq!(vars.cte_max_recursion_depth(), 7);
+    }
+
+    /// The variables every statement reads are typed fields their
+    /// `SetSession` maintains, as Go's `SessionVars.RcWriteCheckTS`,
+    /// `GuaranteeLinearizability`, `EnableReuseChunk`,
+    /// `EnableExternalTSRead`, `StoreBatchSize` and
+    /// `ConstraintCheckInPlacePessimistic` are: the registry default at
+    /// first, the value of a `SET` afterwards, and the restored value after
+    /// a statement-scoped write.
+    #[test]
+    fn per_statement_variables_are_typed_fields() {
+        let mut vars = SessionVars::default();
+        let read = |vars: &SessionVars| {
+            (
+                vars.rc_write_check_ts(),
+                vars.guarantee_linearizability(),
+                vars.enable_reuse_chunk(),
+                vars.enable_external_ts_read(),
+                vars.store_batch_size(),
+                vars.constraint_check_in_place_pessimistic(),
+            )
+        };
+        // The typed field and the stored value agree from the start.
+        let stored = |vars: &SessionVars| {
+            let on = |name: &str| tidb_vardef::option_values::tidb_opt_on(&vars.system_value(name).unwrap());
+            (
+                on("tidb_rc_write_check_ts"),
+                on("tidb_guarantee_linearizability"),
+                on("tidb_enable_reuse_chunk"),
+                on("tidb_enable_external_ts_read"),
+                vars.system_value("tidb_store_batch_size").unwrap().parse::<i64>().unwrap(),
+                on("tidb_constraint_check_in_place_pessimistic"),
+            )
+        };
+        assert_eq!(read(&vars), (false, true, true, false, 4, stored(&vars).5));
+        assert_eq!(read(&vars), stored(&vars));
+
+        let before = read(&vars);
+        let saved = vars.snapshot_system("tidb_store_batch_size");
+        for (name, value) in [
+            ("tidb_rc_write_check_ts", "ON"),
+            ("tidb_guarantee_linearizability", "OFF"),
+            ("tidb_enable_reuse_chunk", "OFF"),
+            ("tidb_enable_external_ts_read", "ON"),
+            ("tidb_store_batch_size", "9"),
+            ("tidb_constraint_check_in_place_pessimistic", if before.5 { "OFF" } else { "ON" }),
+        ] {
+            vars.set_system(name, value.to_owned()).unwrap();
+        }
+        assert_eq!(read(&vars), (true, false, false, true, 9, !before.5));
+        assert_eq!(read(&vars), stored(&vars));
+        vars.restore_system(saved);
+        assert_eq!(vars.store_batch_size(), 4);
     }
 
     /// Go `tests/realtikvtest/pipelineddmltest.TestVariable`'s

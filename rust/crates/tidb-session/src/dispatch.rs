@@ -3230,9 +3230,7 @@ impl Session {
 
     /// Go `SessionVars.RcWriteCheckTS`, set by `tidb_rc_write_check_ts`.
     pub(crate) fn rc_write_check_ts(&self) -> bool {
-        self.vars
-            .system_value(tidb_vardef::tidb_vars::TIDB_RC_WRITE_CHECK_TS)
-            .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value))
+        self.vars.rc_write_check_ts()
     }
 
     /// The running statement's next execution is a retry of it (Go
@@ -3268,11 +3266,7 @@ impl Session {
     }
 
     pub(crate) fn external_timestamp_read_enabled(&self) -> bool {
-        !self.vars.restricted_sql
-            && self
-                .vars
-                .system_value("tidb_enable_external_ts_read")
-                .is_ok_and(|v| v == "ON")
+        !self.vars.restricted_sql && self.vars.enable_external_ts_read()
     }
 
     pub(crate) fn external_read_ts(&self) -> Result<Option<u64>, DriverError> {

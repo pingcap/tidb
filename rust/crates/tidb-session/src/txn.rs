@@ -376,9 +376,7 @@ impl Session {
 
     /// Go SessionVars.ConstraintCheckInPlacePessimistic, read live per statement.
     pub fn pessimistic_constraint_check_in_place(&self) -> bool {
-        self.vars
-            .system_value("tidb_constraint_check_in_place_pessimistic")
-            .is_ok_and(|value| value.eq_ignore_ascii_case("on") || value == "1")
+        self.vars.constraint_check_in_place_pessimistic()
     }
 
     /// The mode the open transaction runs in, if one is open (Go
@@ -682,10 +680,7 @@ impl Session {
     pub(crate) fn guarantee_linearizability(&self) -> bool {
         let begin_stmt = self.txn_ctx.as_ref().and_then(|ctx| ctx.begin_stmt);
         if begin_stmt == Some(true)
-            || !self
-                .vars
-                .system_value(tidb_vardef::tidb_vars::TIDB_GUARANTEE_LINEARIZABILITY)
-                .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value))
+            || !self.vars.guarantee_linearizability()
         {
             return false;
         }

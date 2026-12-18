@@ -493,6 +493,24 @@ pub struct SessionVars {
     /// Go `SessionVars.EnableSharedLockUpgrade`, maintained by
     /// `tidb_enable_shared_lock_upgrade`'s `SetSession`.
     enable_shared_lock_upgrade: bool,
+    /// Go `SessionVars.RcWriteCheckTS`, maintained by
+    /// `tidb_rc_write_check_ts`'s `SetSession`.
+    rc_write_check_ts: bool,
+    /// Go `SessionVars.GuaranteeLinearizability`, maintained by
+    /// `tidb_guarantee_linearizability`'s `SetSession`.
+    guarantee_linearizability: bool,
+    /// Go `SessionVars.EnableReuseChunk`, maintained by
+    /// `tidb_enable_reuse_chunk`'s `SetSession`.
+    enable_reuse_chunk: bool,
+    /// Go `SessionVars.EnableExternalTSRead`, maintained by
+    /// `tidb_enable_external_ts_read`'s `SetSession`.
+    enable_external_ts_read: bool,
+    /// Go `SessionVars.StoreBatchSize`, maintained by
+    /// `tidb_store_batch_size`'s `SetSession`.
+    store_batch_size: i64,
+    /// Go `SessionVars.ConstraintCheckInPlacePessimistic`, maintained by
+    /// `tidb_constraint_check_in_place_pessimistic`'s `SetSession`.
+    constraint_check_in_place_pessimistic: bool,
     /// Go `SessionVars.InNonTransactionalDML`: a non-transactional DML and
     /// its internal statements are running.
     pub in_non_transactional_dml: bool,
@@ -1200,6 +1218,14 @@ impl Default for SessionVars {
             max_execution_time: 0,
             dml_max_execution_time: 0,
             enable_shared_lock_upgrade: tidb_vardef::defaults::DEF_TIDB_ENABLE_SHARED_LOCK_UPGRADE,
+            rc_write_check_ts: crate::vars_typed::registry_opt_on("tidb_rc_write_check_ts"),
+            guarantee_linearizability: crate::vars_typed::registry_opt_on("tidb_guarantee_linearizability"),
+            enable_reuse_chunk: crate::vars_typed::registry_opt_on("tidb_enable_reuse_chunk"),
+            enable_external_ts_read: crate::vars_typed::registry_opt_on("tidb_enable_external_ts_read"),
+            store_batch_size: crate::vars_typed::registry_store_batch_size(),
+            constraint_check_in_place_pessimistic: crate::vars_typed::registry_opt_on(
+                "tidb_constraint_check_in_place_pessimistic",
+            ),
             in_non_transactional_dml: false,
             time_zone: resolve_session_time_zone_value("SYSTEM"),
             snapshot_ts: 0,
@@ -1671,6 +1697,42 @@ impl SessionVars {
     #[must_use]
     pub const fn enable_shared_lock_upgrade(&self) -> bool {
         self.enable_shared_lock_upgrade
+    }
+
+    /// Go `SessionVars.RcWriteCheckTS`.
+    #[must_use]
+    pub const fn rc_write_check_ts(&self) -> bool {
+        self.rc_write_check_ts
+    }
+
+    /// Go `SessionVars.GuaranteeLinearizability`.
+    #[must_use]
+    pub const fn guarantee_linearizability(&self) -> bool {
+        self.guarantee_linearizability
+    }
+
+    /// Go `SessionVars.EnableReuseChunk`.
+    #[must_use]
+    pub const fn enable_reuse_chunk(&self) -> bool {
+        self.enable_reuse_chunk
+    }
+
+    /// Go `SessionVars.EnableExternalTSRead`.
+    #[must_use]
+    pub const fn enable_external_ts_read(&self) -> bool {
+        self.enable_external_ts_read
+    }
+
+    /// Go `SessionVars.StoreBatchSize`.
+    #[must_use]
+    pub const fn store_batch_size(&self) -> i64 {
+        self.store_batch_size
+    }
+
+    /// Go `SessionVars.ConstraintCheckInPlacePessimistic`.
+    #[must_use]
+    pub const fn constraint_check_in_place_pessimistic(&self) -> bool {
+        self.constraint_check_in_place_pessimistic
     }
 
     /// Go `SessionVars.TimeZone`, resolved from `SET time_zone` and retained
@@ -3063,6 +3125,36 @@ impl SessionVars {
         Ok(())
     }
 
+    /// Go `tidb_rc_write_check_ts`'s `SetSession`.
+    pub(crate) fn set_session_tidb_rc_write_check_ts(&mut self, value: &str) -> Result<(), VarError> {
+        self.rc_write_check_ts = tidb_vardef::option_values::tidb_opt_on(value);
+        Ok(())
+    }
+
+    /// Go `tidb_guarantee_linearizability`'s `SetSession`.
+    pub(crate) fn set_session_tidb_guarantee_linearizability(&mut self, value: &str) -> Result<(), VarError> {
+        self.guarantee_linearizability = tidb_vardef::option_values::tidb_opt_on(value);
+        Ok(())
+    }
+
+    /// Go `tidb_enable_reuse_chunk`'s `SetSession`.
+    pub(crate) fn set_session_tidb_enable_reuse_chunk(&mut self, value: &str) -> Result<(), VarError> {
+        self.enable_reuse_chunk = tidb_vardef::option_values::tidb_opt_on(value);
+        Ok(())
+    }
+
+    /// Go `tidb_enable_external_ts_read`'s `SetSession`.
+    pub(crate) fn set_session_tidb_enable_external_ts_read(&mut self, value: &str) -> Result<(), VarError> {
+        self.enable_external_ts_read = tidb_vardef::option_values::tidb_opt_on(value);
+        Ok(())
+    }
+
+    /// Go `tidb_store_batch_size`'s `SetSession`.
+    pub(crate) fn set_session_tidb_store_batch_size(&mut self, value: &str) -> Result<(), VarError> {
+        self.store_batch_size = crate::vars_typed::parse_store_batch_size(value);
+        Ok(())
+    }
+
     /// Go `max_execution_time`'s `SetSession`.
     pub(crate) fn set_session_max_execution_time(&mut self, value: &str) -> Result<(), VarError> {
         self.max_execution_time = value.parse::<u64>().expect("max_execution_time validation stores unsigned decimal milliseconds");
@@ -3136,9 +3228,11 @@ impl SessionVars {
     /// Go `tidb_constraint_check_in_place_pessimistic`'s `SetSession`.
     pub(crate) fn set_session_tidb_constraint_check_in_place_pessimistic(&mut self, value: &str) -> Result<(), VarError> {
         // Go counts every lazy setting.
-        if !tidb_vardef::option_values::tidb_opt_on(value) {
+        let on = tidb_vardef::option_values::tidb_opt_on(value);
+        if !on {
             tidb_metrics::session::LAZY_PESSIMISTIC_UNIQUE_CHECK_SET_COUNT.inc();
         }
+        self.constraint_check_in_place_pessimistic = on;
         Ok(())
     }
 

@@ -3399,12 +3399,8 @@ impl Session {
         if !valid.load(std::sync::atomic::Ordering::Relaxed) {
             return None;
         }
-        let var = |name: &str| self.vars.system_value(name).ok();
-        let size = |name: &str, default: i64| {
-            var(name).and_then(|value| value.parse::<usize>().ok()).unwrap_or(default as usize)
-        };
-        let init_cap = size(tidb_vardef::tidb_vars::TIDB_INIT_CHUNK_SIZE, tidb_vardef::defaults::DEF_INIT_CHUNK_SIZE);
-        let max_chunk_size = size(tidb_vardef::tidb_vars::TIDB_MAX_CHUNK_SIZE, tidb_vardef::defaults::DEF_MAX_CHUNK_SIZE);
+        // Go `SessionVars.InitChunkSize` and `MaxChunkSize`.
+        let (init_cap, max_chunk_size) = (self.vars.init_chunk_size(), self.vars.max_chunk_size());
         Some(allocator.alloc(fields, init_cap, max_chunk_size).into_pooled_chunk())
     }
 
@@ -3416,9 +3412,7 @@ impl Session {
         }
         // Go `conn.handleQuery`'s `SetAlloc(cc.chunkAlloc)` for this statement.
         self.chunk_pool_valid.store(
-            self.vars
-                .system_value(tidb_vardef::tidb_vars::TIDB_ENABLE_REUSECHUNK)
-                .is_ok_and(|value| value.eq_ignore_ascii_case("ON") || value == "1"),
+            self.vars.enable_reuse_chunk(),
             std::sync::atomic::Ordering::Relaxed,
         );
         // Go `clientConn.dispatch`'s tail for the previous statement:
