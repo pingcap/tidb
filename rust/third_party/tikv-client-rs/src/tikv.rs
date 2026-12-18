@@ -1532,6 +1532,7 @@ impl<PdC: PdClient> KvStore<PdC> {
                 crate::kv::AccessLocationType::Unknown,
                 0,
             )
+            .map(crate::resource_control::SelectedResourceControl::into_owned_name)
         });
         if let Some(selected) = &selected {
             let admitted = match selected
