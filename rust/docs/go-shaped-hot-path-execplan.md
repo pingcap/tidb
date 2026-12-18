@@ -655,6 +655,56 @@ Review of this plan (2026-12-18):
   read_write 35.3k / 37.6k vs 35.3k / 38.0k, write_only 30.3k / 35.3k vs
   30.3k / 35.1k: +1-3% on reads, nothing on writes, inside the spread.
 
+- 2026-12-18 (night), the full picture on the pushed tree (build b3),
+  sysbench write_only, per transaction. Tools: `ctx.sh` (per-thread
+  switches, time slices, run-queue wait from `/proc/<pid>/task/*/schedstat`,
+  cgroup `cpu.stat` throttling), `latrep.py` (latency split from the
+  metrics both servers export), `stage.py` / `stagemod.py` (CPU by stage
+  from call stacks; Go's via `gofold.py` over `pprof -traces`).
+  - CPU, 256 threads: Rust 1,757-1,816 us user + 361-368 system; Go 1,624
+    + 303. 64 threads: Rust 2,084-2,111 + 468-473; Go 1,941 + 438.
+  - Work by stage at 256 threads (own code, allocation, drop, copy, std;
+    Rust / Go): session and transaction glue 456 / 160, KV send 299 / 120,
+    lock keys 71 / 8, commit 41 / 15, statement observability 88 / 67,
+    executor 196 / 189, batch transport 128 / 135, planner 67 / 106,
+    metrics 24 / 77; scheduler and runtime 168 / 555. The glue is a flat
+    tail (116 functions above 1 us against Go's 32): session statement
+    path 191 / 64, storage driver layers 72 / 15, statement context 62 / 10,
+    infoschema 39 / 18. Most of each gap is own code, not copies.
+  - Stack frames are not a throughput cost once stacks are warm: 15 KB less
+    in a frame entered 17 times per transaction measured nothing (b3
+    against sp1). Go's goroutine stacks average ~15 KB; a Rust session
+    goroutine reaches 180-265 KB, which matters for memory per connection.
+  - Quota: the pod allows 14.23 cores. Go runs 14 Ps (automaxprocs floors;
+    `go_sched_gomaxprocs_threads 14`) and is throttled in 1% of periods;
+    Rust runs 15 workers plus two tokio threads and is throttled in
+    89-100%, with 306-341 us of run-queue wait per transaction against 26.
+    `GOMAXPROCS=14` cuts the throttled time by two thirds (137 -> 45 us per
+    transaction) and changes throughput by nothing measurable.
+  - Context switches, voluntary per transaction: 256 threads Rust 3.5-4.4
+    (workers 0.3, the two tokio threads 3.0-4.0), Go 1.0; 64 threads Rust
+    8.3-8.6 (workers 2.9-3.5, tokio 4.7-5.5), Go 3.0. The tokio threads
+    cost 64-117 us per transaction, half of it kernel time.
+  - 64 threads is not CPU-bound (Rust uses 12.6 cores, Go 13.0) and the
+    gap there is waiting: transaction latency 12.77 against 11.38 ms, of
+    which CPU is 0.17 ms. Inside statements +0.67 ms, all in the statements
+    that lock (Update 1,100 against 788 us; the PessimisticLock request
+    842 against 553); between statements +0.72 ms. Per KV request: batch
+    queue wait 89 against 32 us, sent-to-reply 3,875 against 3,749, time
+    outside TiKV 748 against 468. Begin, Commit and TSO wait are faster
+    than Go's. At 8 and 16 threads, where no two connections share a
+    worker, Rust equals Go (lock request 351 / 362 and 363 / 363 us; TPS
+    -2%). So the wait is "ready, but its own worker is busy": each socket
+    belongs to one worker's poller and each goroutine to one worker, where
+    any idle Go P takes ready I/O and ready goroutines. More workers do not
+    help (32 and 64 workers at 64 threads: 4,263 and 3,767 TPS against
+    5,010; they exceed the quota).
+  - Go's scheduling-latency histogram is too coarse as exported to compare
+    goroutine wake latency directly (61% within 7 us, 19% in 82-917 us).
+  - Open: PD's gRPC is the last tenant of the tokio threads; moving it to
+    the goroutine transport needs ready I/O served by any free worker
+    first, or TSO wait grows as in the earlier attempt.
+
 ## Decision Log
 
 - 2026-12-17: structural ports over point patches (user: "instead of tiny
