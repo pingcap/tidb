@@ -37,6 +37,7 @@ use crate::request::KeyMode;
 use crate::request::Keyspace;
 use crate::request::KvRequest;
 use crate::request::Merge;
+use crate::request::ResponseWithShard;
 use crate::request::NoTarget;
 use crate::request::plan::PlanOnce;
 use crate::request::Plan;
@@ -1222,6 +1223,91 @@ fn statement_trace_context_of(
         context = crate::util::context_with_exec_details(&context, Arc::clone(details));
     }
     Some(context)
+}
+
+/// The shard a one-key pessimistic lock is sent with: its mutations and
+/// wake-up mode.
+type PessimisticLockShard = (Vec<kvrpcpb::Mutation>, i32);
+
+/// What [`send_pessimistic_lock_first`] made of a lock request.
+enum FirstLock {
+    /// TiKV locked the key: nothing for the retry layers to do.
+    Clean(kvrpcpb::PessimisticLockResponse, PessimisticLockShard),
+    /// Sent, and answered with something the retry layers handle (a region
+    /// or key error, a transport error).
+    Answered(
+        crate::request::plan::FirstAttempt<ResponseWithShard<kvrpcpb::PessimisticLockResponse, PessimisticLockShard>>,
+        PessimisticLockShard,
+    ),
+    /// Not sent (no route); the request plan takes it from the start.
+    NotSent,
+}
+
+/// client-go `actionPessimisticLock.handleSingleBatch`'s first pass for a
+/// one-key lock: `LocateKey`, then `SendReq` on the region's leader. It sends
+/// the one [`Dispatch`] itself, with none of the request plan's layers
+/// around it (the multi-region retry, its shard and sender handlers, the
+/// lock resolver), which cost several times the send. Whatever needs those
+/// layers goes on in them from this same send ([`FirstLock::Answered`]),
+/// so nothing is sent twice. The per-send accounting (`LockRPCTime`,
+/// `LockRPCCount`, the slowest request) is the `Dispatch`'s own.
+///
+/// For one key outside a client span, on a lock's first pass (the caller
+/// checks), so the plan's grouping, batch trace and retry marking have
+/// nothing to record.
+async fn send_pessimistic_lock_first<PdC: PdClient>(
+    rpc: &Arc<PdC>,
+    plan: &mut PlanBuilder<PdC, Dispatch<kvrpcpb::PessimisticLockRequest>, NoTarget>,
+) -> FirstLock {
+    use crate::request::Shardable;
+    let dispatch = plan.plan_mut();
+    let Some(Ok((shard, region))) = dispatch.shards(rpc).next().await else {
+        return FirstLock::NotSent;
+    };
+    dispatch.apply_shard(shard.clone());
+    let Ok(store) = rpc
+        .map_region_to_store_with_replica(
+            region,
+            dispatch.replica_read_config(),
+            dispatch.replica_selector_state(),
+            dispatch.is_read_request(),
+        )
+        .await
+    else {
+        return FirstLock::NotSent;
+    };
+    if dispatch.apply_store(&store).is_err() {
+        return FirstLock::NotSent;
+    }
+    let started_at = crate::util::monotonic::Instant::now();
+    // client-go `sender.SendReq(bo, ...)` on the lock's Backoffer ctx.
+    let result = crate::async_util::with_rpc_cancellation(
+        crate::async_util::Cancellation::default(),
+        dispatch.execute_attempt(),
+    )
+    .await;
+    match result {
+        Ok(response) if response.region_error.is_none() && response.errors.is_empty() => {
+            // client-go `replicaSelector.onSendSuccess`.
+            if !store.forwarded_host.is_empty() {
+                if let Some(proxy_store_id) = store.physical_store_id {
+                    rpc.record_forwarding_proxy(store.region_with_leader.ver_id(), proxy_store_id)
+                        .await;
+                }
+            }
+            if let Some(leader) = store.successful_forced_leader_peer() {
+                let _ = rpc.update_leader(store.region_with_leader.ver_id(), leader).await;
+            }
+            FirstLock::Clean(response, shard)
+        }
+        result => {
+            let result = result.map(|response| ResponseWithShard(response, shard.clone()));
+            FirstLock::Answered(
+                crate::request::plan::FirstAttempt { region_store: store, result, hints: None, started_at },
+                shard,
+            )
+        }
+    }
 }
 
 /// client-go `Backoffer.CheckKilled`, as `KVSnapshot.get`'s first pass
@@ -6062,6 +6148,15 @@ impl<PdC: PdClient> Transaction<PdC> {
                 kvrpcpb::PessimisticLockRequest,
             >::new()))
         });
+        // client-go `handleSingleBatch`: the first send of a one-key lock
+        // goes out as built ([`send_pessimistic_lock_first`]).
+        let mut first_pass = request.mutations.len() == 1
+            && decorated_requests.is_none()
+            && crate::trace::current_client_span_context().is_none()
+            && !killed_before_send(&self.commit_settings.variables)
+            && source_retry_owner
+                .as_ref()
+                .is_none_or(|owner| owner.try_lock().is_ok_and(|owner| owner.total_sleep_ms() == 0));
         loop {
             let timing_for_dispatch = timing.clone();
             let timing_for_wait = timing.clone();
@@ -6121,12 +6216,28 @@ impl<PdC: PdClient> Transaction<PdC> {
                     },
                 );
             }
-            let plan = plan
+            let mut plan = plan
                 .prepare_request(move |request| {
                     timing_for_dispatch.prepare(request)?;
                     Ok(())
                 })
-                .priority(self.options.priority)
+                .priority(self.options.priority);
+            let first = if std::mem::take(&mut first_pass) {
+                send_pessimistic_lock_first(&self.rpc, &mut plan).await
+            } else {
+                FirstLock::NotSent
+            };
+            let first = match first {
+                FirstLock::Clean(response, shard) => {
+                    match CollectPessimisticLock.merge(vec![Ok(ResponseWithShard(response, shard))]) {
+                        Err(Error::PessimisticLockRetry) => continue,
+                        result => return result,
+                    }
+                }
+                FirstLock::Answered(first, shard) => Some((first, shard)),
+                FirstLock::NotSent => None,
+            };
+            let mut plan = plan
                 .resolve_lock_with_context_and_pessimistic_region(
                     self.timestamp.clone(),
                     self.options.retry_options.lock_backoff.clone(),
@@ -6138,25 +6249,33 @@ impl<PdC: PdClient> Transaction<PdC> {
                     }),
                 )
                 .preserve_shard();
+            // The retry layers go on from the first send's answer, on the
+            // shard it was sent with.
+            let first = first.map(|(first, shard)| {
+                plan.plan_mut().shard = Some(shard);
+                first
+            });
             let result = if let Some(owner) = source_retry_owner.as_ref() {
-                plan.retry_multi_region_preserve_results_with_source_retry_owner(
+                let plan = plan.retry_multi_region_preserve_results_with_source_retry_owner(
                     self.options.retry_options.region_backoff.clone(),
                     Arc::clone(owner),
-                )
-                .merge(CollectPessimisticLock)
-                .plan()
-                .execute_once()
-                .await
+                );
+                match first {
+                    Some(first) => Box::pin(plan.plan().resume_once(first))
+                        .await
+                        .and_then(|responses| CollectPessimisticLock.merge(responses)),
+                    None => plan.merge(CollectPessimisticLock).plan().execute_once().await,
+                }
             } else {
-                Box::pin(
-                    plan.retry_multi_region_preserve_results(
-                        self.options.retry_options.region_backoff.clone(),
-                    )
-                    .merge(CollectPessimisticLock)
-                    .plan()
-                    .execute_once(),
-                )
-                .await
+                let plan = plan.retry_multi_region_preserve_results(
+                    self.options.retry_options.region_backoff.clone(),
+                );
+                match first {
+                    Some(first) => Box::pin(plan.plan().resume_once(first))
+                        .await
+                        .and_then(|responses| CollectPessimisticLock.merge(responses)),
+                    None => Box::pin(plan.merge(CollectPessimisticLock).plan().execute_once()).await,
+                }
             };
             match result {
                 Err(Error::PessimisticLockRetry) => continue,

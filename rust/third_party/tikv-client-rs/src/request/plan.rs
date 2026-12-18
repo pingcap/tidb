@@ -4506,6 +4506,22 @@ where
         })
     }
 
+    fn resume_attempt(
+        &mut self,
+        first: Result<Self::Result>,
+        hints: Option<ReadLockHintsInRequest>,
+    ) -> futures::future::BoxFuture<'_, Result<Self::Result>> {
+        Box::pin(async move {
+            let res = self.inner.resume_attempt(first.map(|response| response.0), hints).await?;
+            let shard = self
+                .shard
+                .as_ref()
+                .expect("Unreachable: Shardable::apply_shard() is not called before executing PreserveShard")
+                .clone();
+            Ok(ResponseWithShard(res, shard))
+        })
+    }
+
     fn take_last_dispatched_target(&mut self) -> Option<crate::store::StoreAddr> {
         self.inner.take_last_dispatched_target()
     }
