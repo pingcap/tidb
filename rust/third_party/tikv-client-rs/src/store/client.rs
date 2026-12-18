@@ -539,14 +539,23 @@ mod tests {
             ..Default::default()
         };
         let first = client.store_metrics(&request(7));
-        assert!(Arc::ptr_eq(&first, &client.store_metrics(&request(7))));
-        assert!(Arc::ptr_eq(
-            &first,
-            &client.clone().store_metrics(&request(7))
-        ));
+        assert!(matches!(first, StoreMetricsRef::Pinned(_)));
+        assert!(std::ptr::eq(&*first, &*client.store_metrics(&request(7))));
+        let cloned = client.clone();
+        assert!(std::ptr::eq(&*first, &*cloned.store_metrics(&request(7))));
         let other = client.store_metrics(&request(8));
-        assert!(!Arc::ptr_eq(&first, &other));
+        assert!(!std::ptr::eq(&*first, &*other));
         assert_eq!(other.rpc.store_id(), 8);
+        // client-go's cache of the last other store, replaced when a request
+        // names yet another one; the first store stays pinned.
+        let StoreMetricsRef::Shared(other) = other else {
+            panic!("a second store's observers are not the pinned ones");
+        };
+        let StoreMetricsRef::Shared(again) = client.store_metrics(&request(8)) else {
+            panic!("a second store's observers are not the pinned ones");
+        };
+        assert!(Arc::ptr_eq(&other, &again));
+        assert!(std::ptr::eq(&*first, &*client.store_metrics(&request(7))));
     }
 
     #[tokio::test]
@@ -1559,9 +1568,31 @@ pub struct KvRpcClient {
     event_listener: Arc<RwLock<Option<Arc<dyn ClientEventListener>>>>,
     connection: Arc<arc_swap::ArcSwapOption<ConnectionInfo>>,
     open_tracing_enable: bool,
-    /// client-go `connPool.metrics`: the observers of the store the last
-    /// request named, replaced when a request names another store.
+    /// client-go `connPool.metrics`, a cache of the observers of the store
+    /// a request names. The first store named keeps its observers here for
+    /// the pool's life, so a request to it borrows them (Go loads a pointer;
+    /// a shared `Arc` would be a reference count every sender writes).
+    pinned_store_metrics: Arc<std::sync::OnceLock<StoreMetrics>>,
+    /// The observers of the store the last request named when it is not the
+    /// pinned one, replaced when a request names yet another store.
     store_metrics: Arc<arc_swap::ArcSwapOption<StoreMetrics>>,
+}
+
+/// The observers [`KvRpcClient::store_metrics`] found for a request.
+enum StoreMetricsRef<'a> {
+    Pinned(&'a StoreMetrics),
+    Shared(Arc<StoreMetrics>),
+}
+
+impl std::ops::Deref for StoreMetricsRef<'_> {
+    type Target = StoreMetrics;
+
+    fn deref(&self) -> &StoreMetrics {
+        match self {
+            StoreMetricsRef::Pinned(metrics) => metrics,
+            StoreMetricsRef::Shared(metrics) => metrics,
+        }
+    }
 }
 
 /// client-go `storeMetrics`: one store's send-request and BatchCommands
@@ -1678,6 +1709,7 @@ impl KvRpcClient {
             batch_worker: None,
             event_listener: Arc::new(RwLock::new(None)),
             connection: Arc::new(arc_swap::ArcSwapOption::empty()),
+            pinned_store_metrics: Arc::new(std::sync::OnceLock::new()),
             store_metrics: Arc::new(arc_swap::ArcSwapOption::empty()),
             open_tracing_enable: false,
         }
@@ -1744,19 +1776,31 @@ impl KvRpcClient {
     /// `request` names. The pool is selected by address, so a request may
     /// name another store than the last one; its observers then replace the
     /// cached ones.
-    fn store_metrics(&self, request: &dyn Request) -> Arc<StoreMetrics> {
+    fn store_metrics(&self, request: &dyn Request) -> StoreMetricsRef<'_> {
         let store_id = request
             .tikv_context()
             .and_then(|context| context.peer.as_ref())
             .map_or(0, |peer| peer.store_id);
+        let pinned = self
+            .pinned_store_metrics
+            .get_or_init(|| StoreMetrics::new(store_id));
+        if pinned.rpc.store_id() == store_id {
+            return StoreMetricsRef::Pinned(pinned);
+        }
+        self.other_store_metrics(store_id)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn other_store_metrics(&self, store_id: u64) -> StoreMetricsRef<'_> {
         if let Some(metrics) = self.store_metrics.load_full() {
             if metrics.rpc.store_id() == store_id {
-                return metrics;
+                return StoreMetricsRef::Shared(metrics);
             }
         }
         let metrics = Arc::new(StoreMetrics::new(store_id));
         self.store_metrics.store(Some(Arc::clone(&metrics)));
-        metrics
+        StoreMetricsRef::Shared(metrics)
     }
 
     pub(crate) fn batch_metric_target(&self) -> String {
@@ -2150,7 +2194,7 @@ impl KvRpcClient {
         &self,
         request: &crate::proto::debugpb::GetRegionPropertiesRequest,
         timeout: Option<Duration>,
-        store_metrics: Arc<StoreMetrics>,
+        store_metrics: &StoreMetrics,
         started_at: crate::util::monotonic::Instant,
     ) -> Result<Box<dyn Any>> {
         let index = self.next_client_index();
@@ -2204,7 +2248,7 @@ impl KvRpcClient {
         request: &dyn Request,
         timeout: Option<Duration>,
         forwarded_host: &str,
-        store_metrics: Arc<StoreMetrics>,
+        store_metrics: &StoreMetrics,
         started_at: crate::util::monotonic::Instant,
     ) -> Result<Box<dyn Any>> {
         let index = self.next_client_index();
@@ -2262,7 +2306,7 @@ impl KvRpcClient {
             return Box::pin(self.send_debug_region_properties_request(
                 request,
                 timeout,
-                store_metrics,
+                &store_metrics,
                 started_at,
             ))
             .await;
@@ -2275,7 +2319,7 @@ impl KvRpcClient {
                 patch,
                 timeout,
                 forwarded_host,
-                store_metrics,
+                &store_metrics,
                 started_at,
             ))
             .await;
@@ -2314,7 +2358,7 @@ impl KvRpcClient {
         &self,
         request: &dyn Request,
         timeout: Option<Duration>,
-        store_metrics: Arc<StoreMetrics>,
+        store_metrics: &StoreMetrics,
         started_at: crate::util::monotonic::Instant,
     ) -> Result<Box<dyn Any>> {
         let debug_req = request
@@ -2334,7 +2378,7 @@ impl KvRpcClient {
         request: &dyn Request,
         patch: Option<&ResourceControlPatch>,
         forwarded_host: &str,
-        store_metrics: &Arc<StoreMetrics>,
+        store_metrics: &StoreMetrics,
     ) -> Option<std::result::Result<BatchCommandSubmission, BatchSubmitWaiting>> {
         let worker = self.batch_worker.as_ref()?;
         let batch_request = BatchCommandRequest::from_store_request(request, patch)?;
@@ -2440,7 +2484,7 @@ impl KvRpcClient {
         patch: Option<&ResourceControlPatch>,
         timeout: Option<Duration>,
         forwarded_host: &str,
-        store_metrics: Arc<StoreMetrics>,
+        store_metrics: &StoreMetrics,
         started_at: crate::util::monotonic::Instant,
     ) -> Result<Box<dyn Any>> {
         let patched = patch.and_then(|patch| {
