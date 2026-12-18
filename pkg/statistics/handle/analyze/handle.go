@@ -24,6 +24,7 @@ import (
 // stats components, so a session can use another set, for example one without a stats cache.
 type Handle struct {
 	util.GoroutinePool
+	util.SessionPool
 	types.PhysicalTableStatsGetter
 	types.AnalyzeVersionChecker
 	types.StatsCacheLoader
@@ -47,12 +48,12 @@ type tableStatsVersionChecker struct {
 }
 
 // AnalyzeVersionMatches implements types.AnalyzeVersionChecker.
-func (c tableStatsVersionChecker) AnalyzeVersionMatches(physicalIDs types.PhysicalIDsOfTable, requestedVersion int) bool {
+func (c tableStatsVersionChecker) AnalyzeVersionMatches(physicalIDs types.PhysicalIDsOfTable, requestedVersion int) (bool, error) {
 	for _, physicalID := range physicalIDs {
 		tblStats, _ := c.getter.GetNonPseudoPhysicalTableStats(physicalID)
 		if !statistics.AnalyzeVersionMatchesForTableStats(tblStats, requestedVersion) {
-			return false
+			return false, nil
 		}
 	}
-	return true
+	return true, nil
 }

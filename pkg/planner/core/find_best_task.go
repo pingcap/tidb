@@ -52,6 +52,7 @@ import (
 	tidbutil "github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/codec"
+	"github.com/pingcap/tidb/pkg/util/collate"
 	h "github.com/pingcap/tidb/pkg/util/hint"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
@@ -671,10 +672,16 @@ func findBestTask(super base.LogicalPlan, prop *property.PhysicalProperty) (best
 	if ge != nil {
 		exhaustObj = ge
 	}
-	// make sure call ExhaustPhysicalPlans over GE or Self, rather than the BaseLogicalPlan.
-	plansFitsProp, hintWorksWithProp, err = exhaustPhysicalPlans(exhaustObj, newProp)
-	if err != nil {
-		return nil, err
+	if newProp.HasNullsHigh() && !canPassNullsHighProp(self) {
+		// Only a DataSource can provide NULLs-high order without a Sort, through
+		// the operators that canPassNullsHighProp allows in between.
+		hintWorksWithProp = true
+	} else {
+		// make sure call ExhaustPhysicalPlans over GE or Self, rather than the BaseLogicalPlan.
+		plansFitsProp, hintWorksWithProp, err = exhaustPhysicalPlans(exhaustObj, newProp)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if !hintWorksWithProp && !newProp.IsSortItemEmpty() && newProp.IndexJoinProp == nil && newProp.SkipScanInfo == nil {
 		// If there is a hint in the plan and the hint cannot satisfy the property,
@@ -754,6 +761,18 @@ END:
 		p.StoreTask(prop, bestTask)
 	}
 	return bestTask, nil
+}
+
+// canPassNullsHighProp reports whether p passes a NULLs-high sort property (see
+// property.SortItem.NullsHigh) to its child unchanged. Operators that order or
+// merge rows themselves (merge join, stream agg, union scan...) only know the
+// default NULL order, so they must not receive such a property.
+func canPassNullsHighProp(p base.LogicalPlan) bool {
+	switch p.(type) {
+	case *logicalop.LogicalSelection, *logicalop.LogicalProjection:
+		return true
+	}
+	return false
 }
 
 // tryToGetDualTask will check if the push down predicate has false constant. If so, it will return table dual.
@@ -978,7 +997,7 @@ func compareCandidates(sctx base.PlanContext, statsTbl *statistics.Table, prop *
 		len(lhs.path.PartialIndexPaths) == 0 && len(rhs.path.PartialIndexPaths) == 0 && // not IndexMerge since its row count estimation is not accurate enough
 		prop.ExpectedCnt == math.MaxFloat64 { // Limit may affect access row count
 		threshold := float64(fixcontrol.GetIntWithDefault(sctx.GetSessionVars().OptimizerFixControl, fixcontrol.Fix45132, 1000))
-		sctx.GetSessionVars().RecordRelevantOptFix(fixcontrol.Fix45132)
+		sctx.GetSessionVars().RecordRelevantOptFix(fixcontrol.Fix45132, "1000")
 		if threshold > 0 { // set it to 0 to disable this rule
 			// corrResult is included to ensure we don't preference to a higher risk plan given that
 			// this rule does not check the other criteria included below.
@@ -1152,6 +1171,7 @@ func matchProperty(ds *logicalop.DataSource, path *util.AccessPath, prop *proper
 	// left by a previous match before checking this property.
 	path.GroupedRanges = nil
 	path.GroupByColIdxs = nil
+	path.NullsHighColIdxs = nil
 
 	if path.FTSQueryInfo != nil {
 		return property.PropNotMatched, nil
@@ -1255,11 +1275,16 @@ func matchProperty(ds *logicalop.DataSource, path *util.AccessPath, prop *proper
 	// Moreover, we also need to consider the situation when some columns of `path.IdxCols` are a list of constant
 	// values. For example, for query `SELECT * FROM t WHERE a IN (1,2,3) ORDER BY b, c`, we can use `idx_a_b_c` to
 	// access 3 ranges and use a merge sort to satisfy `ORDER BY b, c`. This corresponds to Case 3 in the code below.
+	//
+	// A sort item with NullsHigh on a nullable column is special: the index returns NULLs first. For the first
+	// matched sort item, we split the ranges into a NULL part and a non-NULL part and merge sort them, which puts
+	// the NULLs last. See GroupRangesByCols.
 	matchedCols := make([]*expression.Column, 0, len(prop.SortItems))
 	groupByColIdxs := make([]int, 0)
+	var nullsHighColIdxs []int
 	colIdx := 0
 	evalCtx := ds.SCtx().GetExprCtx().GetEvalCtx()
-	for _, sortItem := range prop.SortItems {
+	for i, sortItem := range prop.SortItems {
 		found := false
 		for ; colIdx < len(idxCols); colIdx++ {
 			// Case 1: this sort item is satisfied by the index column, go to match the next sort item.
@@ -1275,7 +1300,16 @@ func matchProperty(ds *logicalop.DataSource, path *util.AccessPath, prop *proper
 					mysql.HasNotNullFlag(sortItem.Col.RetType.GetFlag()) == mysql.HasNotNullFlag(idxCol.RetType.GetFlag()) &&
 						sortItem.Col.EqualByExprAndID(evalCtx, idxCol)) {
 				found = true
-				matchedCols = append(matchedCols, idxCols[colIdx])
+				if sortItem.NullsHigh && !mysql.HasNotNullFlag(idxCol.RetType.GetFlag()) {
+					// Splitting only works when the index columns before this one are constant in each range,
+					// and the merge sort only supports index scans.
+					if i > 0 || path.Index == nil || path.IsCommonHandlePath {
+						found = false
+						break
+					}
+					nullsHighColIdxs = append(nullsHighColIdxs, colIdx)
+				}
+				matchedCols = append(matchedCols, idxCol)
 				colIdx++
 				break
 			}
@@ -1320,11 +1354,32 @@ func matchProperty(ds *logicalop.DataSource, path *util.AccessPath, prop *proper
 			return property.PropNotMatched, nil
 		}
 	}
-	if len(groupByColIdxs) > 0 {
+	if len(groupByColIdxs) > 0 || len(nullsHighColIdxs) > 0 {
 		if prop.SkipScanInfo != nil {
 			return property.PropNotMatched, nil
 		}
-		groups, err := GroupRangesByCols(path.Ranges, groupByColIdxs)
+		// Ranges on correlated columns are placeholders here and are not single values yet. They are rebuilt
+		// from the outer row, and checked by GroupRangesByCols, when the executor opens the scan.
+		checkPoints := true
+		for _, cond := range path.AccessConds {
+			if len(expression.ExtractCorColumns(cond)) == 0 {
+				continue
+			}
+			checkPoints = false
+			// A correlated TIMESTAMP bound can be calendar-invalid for some outer rows. The rebuilt range then
+			// falls back to a wider one with the predicate kept as a filter (see
+			// SplitCorColAccessCondFromFilters), so the columns before a NULLs-high column are no longer
+			// single values and the NULLs cannot be split off.
+			condCols := expression.ExtractColumns(cond)
+			for _, nullsHighColIdx := range nullsHighColIdxs {
+				for _, idxCol := range idxCols[:nullsHighColIdx] {
+					if idxCol.RetType.GetType() == mysql.TypeTimestamp && slices.ContainsFunc(condCols, func(c *expression.Column) bool { return c.EqualColumn(idxCol) }) {
+						return property.PropNotMatched, nil
+					}
+				}
+			}
+		}
+		groups, err := groupRangesByCols(path.Ranges, groupByColIdxs, nullsHighColIdxs, checkPoints)
 		if err != nil {
 			return property.PropNotMatched, nil
 		}
@@ -1336,9 +1391,12 @@ func matchProperty(ds *logicalop.DataSource, path *util.AccessPath, prop *proper
 		if len(groups) > maxGroupCount {
 			return property.PropNotMatched, nil
 		}
-		if len(groups) > 0 {
+		// With nullsHighColIdxs we always merge sort, even when the ranges contain no NULLs, because rebuilt
+		// ranges (plan cache, correlated columns) may contain them.
+		if len(groups) > 0 || len(nullsHighColIdxs) > 0 {
 			path.GroupedRanges = groups
 			path.GroupByColIdxs = groupByColIdxs
+			path.NullsHighColIdxs = nullsHighColIdxs
 			return property.PropMatchedNeedMergeSort, matchedCols
 		}
 	}
@@ -1445,8 +1503,121 @@ func matchPartialOrderProperty(path *util.AccessPath, partialOrderInfo *property
 	return emptyResult
 }
 
-// GroupRangesByCols groups the ranges by the values of the columns specified by groupByColIdxs.
-func GroupRangesByCols(ranges []*ranger.Range, groupByColIdxs []int) ([][]*ranger.Range, error) {
+// GroupRangesByCols groups the ranges by the values of the columns specified by groupByColIdxs. Then, for each
+// column in nullsHighColIdxs, every group is split into the ranges where that column is NULL and the ranges where
+// it is not. A keep-order scan returns NULLs first, so a merge sort that orders NULLs high needs them in separate
+// groups. The index columns before a nullsHighColIdxs column must be constant within each range.
+//
+// The grouping is only valid when those columns hold a single value in each range. That is checked when the plan is
+// built, but ranges rebuilt later (plan cache parameters, correlated columns) can lose it: `c = ? OR c = ?` gives
+// two point ranges for (1, 3) and one range [1,2] for (1, 2). An error is returned then, so a cached plan is
+// abandoned and the statement is optimized again.
+func GroupRangesByCols(ranges []*ranger.Range, groupByColIdxs, nullsHighColIdxs []int) ([][]*ranger.Range, error) {
+	return groupRangesByCols(ranges, groupByColIdxs, nullsHighColIdxs, true)
+}
+
+// groupRangesByCols is GroupRangesByCols with the single-value check made optional. Only matchProperty turns it
+// off, for the placeholder ranges of correlated columns.
+func groupRangesByCols(ranges []*ranger.Range, groupByColIdxs, nullsHighColIdxs []int, checkPoints bool) ([][]*ranger.Range, error) {
+	if checkPoints {
+		for _, ran := range ranges {
+			for _, colIdx := range groupByColIdxs {
+				if !rangeColIsPoint(ran, colIdx) {
+					return nil, errors.Errorf("unexpected range %v when grouping by index column %d", ran, colIdx)
+				}
+			}
+			for _, nullsHighColIdx := range nullsHighColIdxs {
+				for colIdx := range nullsHighColIdx {
+					if !rangeColIsPoint(ran, colIdx) {
+						return nil, errors.Errorf("unexpected range %v when splitting NULLs of index column %d", ran, nullsHighColIdx)
+					}
+				}
+			}
+		}
+	}
+	groups := [][]*ranger.Range{ranges}
+	if len(groupByColIdxs) > 0 {
+		var err error
+		groups, err = groupRangesByColValues(ranges, groupByColIdxs)
+		if err != nil {
+			return nil, err
+		}
+	}
+	for _, colIdx := range nullsHighColIdxs {
+		split := make([][]*ranger.Range, 0, 2*len(groups))
+		for _, group := range groups {
+			nonNull, null, err := splitRangesByNull(group, colIdx)
+			if err != nil {
+				return nil, err
+			}
+			if len(nonNull) > 0 {
+				split = append(split, nonNull)
+			}
+			if len(null) > 0 {
+				split = append(split, null)
+			}
+		}
+		groups = split
+	}
+	return groups, nil
+}
+
+// rangeColIsPoint reports whether the range restricts the index column colIdx to a single value.
+func rangeColIsPoint(ran *ranger.Range, colIdx int) bool {
+	if len(ran.LowVal) <= colIdx || len(ran.HighVal) <= colIdx {
+		return false
+	}
+	cmpResult, err := ran.LowVal[colIdx].Compare(types.DefaultStmtNoWarningContext, &ran.HighVal[colIdx], ran.Collators[colIdx])
+	return err == nil && cmpResult == 0
+}
+
+// splitRangesByNull splits the ranges into the parts where the index column colIdx is NULL and is not NULL. The
+// columns before colIdx must be constant within each range.
+func splitRangesByNull(ranges []*ranger.Range, colIdx int) (nonNull, null []*ranger.Range, _ error) {
+	for _, ran := range ranges {
+		width := len(ran.LowVal)
+		if len(ran.HighVal) != width || width < colIdx {
+			return nil, nil, errors.Errorf("unexpected range %v when splitting NULLs of index column %d", ran, colIdx)
+		}
+		switch {
+		case width > colIdx && !ran.LowVal[colIdx].IsNull():
+			nonNull = append(nonNull, ran)
+		case width > colIdx && ran.HighVal[colIdx].IsNull():
+			null = append(null, ran)
+		default:
+			// The range spans NULL and non-NULL values of the column: either the column is not constrained
+			// (width == colIdx), or the range is [NULL, x] on the last column.
+			if width > colIdx+1 || (width == colIdx && (ran.LowExclude || ran.HighExclude)) {
+				return nil, nil, errors.Errorf("unexpected range %v when splitting NULLs of index column %d", ran, colIdx)
+			}
+			prefix := ran.LowVal[:colIdx]
+			collators := slices.Clone(ran.Collators[:colIdx])
+			collators = append(collators, collate.GetBinaryCollator())
+			if !ran.LowExclude {
+				null = append(null, &ranger.Range{
+					LowVal:    append(slices.Clone(prefix), types.Datum{}),
+					HighVal:   append(slices.Clone(prefix), types.Datum{}),
+					Collators: collators,
+				})
+			}
+			nonNullRange := &ranger.Range{
+				LowVal:    append(slices.Clone(prefix), types.MinNotNullDatum()),
+				HighVal:   append(slices.Clone(prefix), types.MaxValueDatum()),
+				Collators: slices.Clone(collators),
+			}
+			if width > colIdx {
+				nonNullRange.HighVal[colIdx] = ran.HighVal[colIdx]
+				nonNullRange.HighExclude = ran.HighExclude
+				nonNullRange.Collators[colIdx] = ran.Collators[colIdx]
+			}
+			nonNull = append(nonNull, nonNullRange)
+		}
+	}
+	return nonNull, null, nil
+}
+
+// groupRangesByColValues groups the ranges by the values of the columns specified by groupByColIdxs.
+func groupRangesByColValues(ranges []*ranger.Range, groupByColIdxs []int) ([][]*ranger.Range, error) {
 	groups := make(map[string][]*ranger.Range)
 	for _, ran := range ranges {
 		var datums []types.Datum
@@ -1532,7 +1703,8 @@ func matchPropForIndexMergeAlternatives(ds *logicalop.DataSource, path *util.Acc
 	//	3: If neither, generate a random index partial combination path from all alternatives.
 
 	// Execution part doesn't support the merge operation for intersection case yet.
-	if path.IndexMergeIsIntersection {
+	// The index merge reader's merge sort does not support NULLs-high order either.
+	if path.IndexMergeIsIntersection || prop.HasNullsHigh() {
 		return nil, nil, false, property.PropNotMatched
 	}
 
@@ -1772,7 +1944,8 @@ func expressionContainsHash(exprs []expression.Expression, hash []byte) bool {
 
 func isMatchPropForIndexMerge(ds *logicalop.DataSource, path *util.AccessPath, prop *property.PhysicalProperty) ([]indexMergePathMatch, property.PhysicalPropMatchResult) {
 	// Execution part doesn't support the merge operation for intersection case yet.
-	if path.IndexMergeIsIntersection {
+	// The index merge reader's merge sort does not support NULLs-high order either.
+	if path.IndexMergeIsIntersection || prop.HasNullsHigh() {
 		return nil, property.PropNotMatched
 	}
 	allSame, _ := prop.AllSameOrder()
@@ -2266,8 +2439,9 @@ func skylinePruning(ds *logicalop.DataSource, prop *property.PhysicalProperty) [
 			}
 		}
 		if hasMultiRange {
-			// Only log the fix control if we had multiple ranges
-			ds.SCtx().GetSessionVars().RecordRelevantOptFix(fixcontrol.Fix52869)
+			// Only log the fix control if we had multiple ranges. The default is the one
+			// ShouldPreferIndexMerge reads it with.
+			ds.SCtx().GetSessionVars().RecordRelevantOptFix(fixcontrol.Fix52869, "OFF")
 		}
 		if hasRangeScanPath {
 			return preferredPaths
@@ -3326,8 +3500,9 @@ func convertToIndexScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 					col = candidate.matchedSortCols[i]
 				}
 				byItems = append(byItems, &util.ByItems{
-					Expr: col,
-					Desc: si.Desc,
+					Expr:      col,
+					Desc:      si.Desc,
+					NullsHigh: si.NullsHigh,
 				})
 			}
 			cop.IndexPlan.(*physicalop.PhysicalIndexScan).ByItems = byItems
@@ -3335,6 +3510,7 @@ func convertToIndexScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 		if candidate.matchPropResult == property.PropMatchedNeedMergeSort {
 			is.GroupedRanges = candidate.path.GroupedRanges
 			is.GroupByColIdxs = candidate.path.GroupByColIdxs
+			is.NullsHighColIdxs = candidate.path.NullsHighColIdxs
 		}
 		if ds.TableInfo.GetPartitionInfo() != nil {
 			if cop.TablePlan != nil && ds.SCtx().GetSessionVars().StmtCtx.UseDynamicPartitionPrune() {
