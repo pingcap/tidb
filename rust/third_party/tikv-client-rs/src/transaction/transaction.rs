@@ -6160,7 +6160,11 @@ impl<PdC: PdClient> Transaction<PdC> {
         loop {
             let timing_for_dispatch = timing.clone();
             let timing_for_wait = timing.clone();
-            let mut plan = self.plan(request.clone());
+            // client-go `handleSingleBatch` builds the request once and sends
+            // it again after a `PessimisticLockRetry`: the plan takes it, and
+            // a retry takes it back (every field a send sets is set again by
+            // the next send's routing and preparation).
+            let mut plan = self.plan(std::mem::take(&mut request));
             if let Some(single_decorated_request) = single_decorated_request.as_ref() {
                 let resource_group_tag = resource_group_tag.clone();
                 let resource_group_tagger = resource_group_tagger.clone();
@@ -6230,13 +6234,19 @@ impl<PdC: PdClient> Transaction<PdC> {
             let first = match first {
                 FirstLock::Clean(response, shard) => {
                     match CollectPessimisticLock.merge(vec![Ok(ResponseWithShard(response, shard))]) {
-                        Err(Error::PessimisticLockRetry) => continue,
+                        Err(Error::PessimisticLockRetry) => {
+                            request = std::mem::take(&mut plan.plan_mut().request);
+                            continue;
+                        }
                         result => return result,
                     }
                 }
                 FirstLock::Answered(first, shard) => Some((first, shard)),
                 FirstLock::NotSent => None,
             };
+            // The retry layers below consume the plan; a retry they answer
+            // with starts again from this request.
+            request = plan.plan_mut().request.clone();
             let mut plan = plan
                 .resolve_lock_with_context_and_pessimistic_region(
                     self.timestamp.clone(),
