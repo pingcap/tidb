@@ -310,22 +310,24 @@ impl PdClient for MockPdClient {
         Ok(mapped)
     }
 
-    async fn region_for_key(&self, key: &Key) -> Result<RegionWithLeader> {
-        let mut encoded = Vec::new();
-        codec::encode_bytes(&mut encoded, key.into());
-        let (region, leader, buckets, down) = self
-            .cluster
-            .region_by_key(&encoded)
-            .ok_or_else(|| Error::StringError("mock region not found for key".to_owned()))?;
-        let result = self.region_with_leader(region, leader, buckets, down)?;
-        if self
-            .delay
-            .as_ref()
-            .is_some_and(|delay| delay.load(Ordering::Acquire))
-        {
-            tokio::time::sleep(Duration::from_millis(200)).await;
+    fn region_for_key(&self, key: &Key) -> impl std::future::Future<Output = Result<RegionWithLeader>> + Send {
+        async move {
+            let mut encoded = Vec::new();
+            codec::encode_bytes(&mut encoded, key.into());
+            let (region, leader, buckets, down) = self
+                .cluster
+                .region_by_key(&encoded)
+                .ok_or_else(|| Error::StringError("mock region not found for key".to_owned()))?;
+            let result = self.region_with_leader(region, leader, buckets, down)?;
+            if self
+                .delay
+                .as_ref()
+                .is_some_and(|delay| delay.load(Ordering::Acquire))
+            {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Ok(result)
         }
-        Ok(result)
     }
 
     async fn region_for_end_key(&self, key: &Key) -> Result<RegionWithLeader> {

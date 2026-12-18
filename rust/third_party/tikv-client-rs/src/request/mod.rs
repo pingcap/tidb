@@ -438,13 +438,15 @@ mod test {
                 }
             }
 
-            async fn region_for_key(&self, _: &Key) -> Result<RegionWithLeader> {
-                let store_id = if self.invalidated.load(Ordering::SeqCst) {
-                    42
-                } else {
-                    41
-                };
-                Ok(Self::region(store_id))
+            fn region_for_key(&self, _: &Key) -> impl std::future::Future<Output = Result<RegionWithLeader>> + Send {
+                async move {
+                    let store_id = if self.invalidated.load(Ordering::SeqCst) {
+                        42
+                    } else {
+                        41
+                    };
+                    Ok(Self::region(store_id))
+                }
             }
 
             async fn region_for_id(&self, id: RegionId) -> Result<RegionWithLeader> {
@@ -663,9 +665,11 @@ mod test {
                 Ok(RegionStore::new(region, Arc::new(self.client.clone())))
             }
 
-            async fn region_for_key(&self, _: &Key) -> Result<RegionWithLeader> {
-                self.region_lookup_count.fetch_add(1, Ordering::SeqCst);
-                Ok(Self::region())
+            fn region_for_key(&self, _: &Key) -> impl std::future::Future<Output = Result<RegionWithLeader>> + Send {
+                async move {
+                    self.region_lookup_count.fetch_add(1, Ordering::SeqCst);
+                    Ok(Self::region())
+                }
             }
 
             async fn region_for_id(&self, id: RegionId) -> Result<RegionWithLeader> {

@@ -74,14 +74,18 @@ pub trait PdClient: Send + Sync + 'static {
     /// Resolves a region using the source replica-read policy. Custom clients
     /// retain ordinary leader routing until they implement cache-backed
     /// selection themselves.
-    async fn map_region_to_store_with_replica(
+    ///
+    /// A plain `Future`, not an `#[async_trait]` method: every request is
+    /// routed through it, and a boxed future per call was an allocation
+    /// client-go's direct call does not make (this and [`Self::region_for_key`]).
+    fn map_region_to_store_with_replica(
         &self,
         region: RegionWithLeader,
         _config: &ReplicaReadConfig,
         _selector_state: &ReplicaSelectorState,
         _is_read_request: bool,
-    ) -> Result<RegionStore> {
-        self.map_region_to_store(region).await
+    ) -> impl Future<Output = Result<RegionStore>> + Send {
+        self.map_region_to_store(region)
     }
 
     /// Resolves a TiFlash-only route for operations such as BatchCop. Custom
@@ -99,7 +103,7 @@ pub trait PdClient: Send + Sync + 'static {
     }
 
     /// In transactional API, the key and returned region are both decoded (keys in raw format).
-    async fn region_for_key(&self, key: &Key) -> Result<RegionWithLeader>;
+    fn region_for_key(&self, key: &Key) -> impl Future<Output = Result<RegionWithLeader>> + Send;
 
     /// Locate the region using an inclusive end key, matching client-go's
     /// `LocateEndKey` reverse-scan routing semantics.
@@ -1749,19 +1753,18 @@ where
             .await
     }
 
-    async fn map_region_to_store_with_replica(
+    fn map_region_to_store_with_replica(
         &self,
         region: RegionWithLeader,
         config: &ReplicaReadConfig,
         selector_state: &ReplicaSelectorState,
         is_read_request: bool,
-    ) -> Result<RegionStore> {
+    ) -> impl Future<Output = Result<RegionStore>> + Send {
         self.route_replica(region, config, selector_state, is_read_request)
-            .await
     }
 
-    async fn region_for_key(&self, key: &Key) -> Result<RegionWithLeader> {
-        self.region_cache.get_region_by_key(key).await
+    fn region_for_key(&self, key: &Key) -> impl Future<Output = Result<RegionWithLeader>> + Send {
+        self.region_cache.get_region_by_key(key)
     }
 
     async fn region_for_end_key(&self, key: &Key) -> Result<RegionWithLeader> {

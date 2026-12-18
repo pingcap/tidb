@@ -63,16 +63,15 @@ where
         self.inner.map_region_to_store(region).await
     }
 
-    async fn map_region_to_store_with_replica(
+    fn map_region_to_store_with_replica(
         &self,
         region: RegionWithLeader,
         config: &ReplicaReadConfig,
         selector_state: &ReplicaSelectorState,
         is_read_request: bool,
-    ) -> Result<RegionStore> {
+    ) -> impl Future<Output = Result<RegionStore>> + Send {
         self.inner
             .map_region_to_store_with_replica(region, config, selector_state, is_read_request)
-            .await
     }
 
     async fn map_region_to_tiflash_store(
@@ -86,8 +85,8 @@ where
             .await
     }
 
-    async fn region_for_key(&self, key: &Key) -> Result<RegionWithLeader> {
-        record_wait(self.inner.region_for_key(key)).await
+    fn region_for_key(&self, key: &Key) -> impl Future<Output = Result<RegionWithLeader>> + Send {
+        record_wait(self.inner.region_for_key(key))
     }
 
     async fn region_for_end_key(&self, key: &Key) -> Result<RegionWithLeader> {

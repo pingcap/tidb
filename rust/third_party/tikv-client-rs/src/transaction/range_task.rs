@@ -452,8 +452,11 @@ mod tests {
             self.inner.map_region_to_store(region).await
         }
 
-        async fn region_for_key(&self, key: &crate::Key) -> Result<RegionWithLeader> {
-            self.inner.region_for_key(key).await
+        fn region_for_key(
+            &self,
+            key: &crate::Key,
+        ) -> impl std::future::Future<Output = Result<RegionWithLeader>> + Send {
+            self.inner.region_for_key(key)
         }
 
         async fn region_for_id(&self, id: crate::region::RegionId) -> Result<RegionWithLeader> {
