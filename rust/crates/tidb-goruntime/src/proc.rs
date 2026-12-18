@@ -1487,11 +1487,29 @@ fn env_us(name: &str, default_ns: u64) -> u64 {
 
 /// How long a runnable transport task waits on its worker before an idle
 /// worker may take it. Go steals any queued goroutine at once and protects
-/// only `runnext` for ~3 us; here it is [`STEAL_AFTER_NS`] unless
-/// `TIDB_GOROUTINE_IO_STEAL_US` says otherwise.
+/// only `runnext` for ~3 us. A transport task (unlike a goroutine, which
+/// stays where it first runs) can run anywhere each time, so it waits only
+/// long enough for its own worker to take it when that worker is between
+/// goroutines. With the 100 us an unstarted goroutine waits
+/// ([`STEAL_AFTER_NS`]), a request's batch send and its reply each sat
+/// behind the statement their worker was running: a KV request spent 280 us
+/// more outside TiKV than in Go at 64 sysbench threads, and nothing more at
+/// 8-16 threads, where no two connections share a worker. Measured there
+/// (write_only): 4,993 -> 5,189-5,338 TPS, the PessimisticLock request 902
+/// -> 626-650 us (Go 553).
+const IO_STEAL_AFTER_NS: u64 = 10_000;
+
+///
+/// While the workers are saturated ([`saturated`]) the long wait stays: a
+/// transport task then runs after its worker's runnable goroutines so their
+/// requests share a batch, and a worker that is idle for a moment must not
+/// take it early (256 threads: 6,863 TPS, 6,632 with the short wait).
 fn io_steal_after_ns() -> u64 {
     static AFTER: OnceLock<u64> = OnceLock::new();
-    *AFTER.get_or_init(|| env_us("TIDB_GOROUTINE_IO_STEAL_US", STEAL_AFTER_NS))
+    if saturated() {
+        return STEAL_AFTER_NS;
+    }
+    *AFTER.get_or_init(|| env_us("TIDB_GOROUTINE_IO_STEAL_US", IO_STEAL_AFTER_NS))
 }
 
 /// How often a worker that is running goroutines polls its own sockets
@@ -1503,12 +1521,14 @@ fn net_slice_ns() -> u64 {
 
 /// Go `findRunnable`'s `netpoll(0)` by an idle P: an idle worker polls the
 /// sockets of a worker that is running a goroutine and has not polled for
-/// this long, so a reply does not wait for that worker's next turn. Zero
-/// (the default) leaves a busy worker's sockets to itself and sysmon;
-/// `TIDB_GOROUTINE_THIEF_POLL_US` sets it.
+/// this long, so a reply does not wait for that worker's next turn (it
+/// polls itself every [`RUN_SLICE_NS`] at best, and sysmon after 10 ms).
+/// Zero turns it off; `TIDB_GOROUTINE_THIEF_POLL_US` sets it.
+const THIEF_POLL_AFTER_NS: u64 = 20_000;
+
 fn thief_poll_after_ns() -> u64 {
     static AFTER: OnceLock<u64> = OnceLock::new();
-    *AFTER.get_or_init(|| env_us("TIDB_GOROUTINE_THIEF_POLL_US", 0))
+    *AFTER.get_or_init(|| env_us("TIDB_GOROUTINE_THIEF_POLL_US", THIEF_POLL_AFTER_NS))
 }
 
 fn idle_spin_ns() -> u64 {
@@ -2305,7 +2325,9 @@ impl Workers {
     /// tasks.
     fn poll_busy(&self, idle: &Arc<Shared>) {
         let after = thief_poll_after_ns();
-        if after == 0 {
+        // Saturated, every worker polls at its own turns and there is no
+        // idle time to spend on another's.
+        if after == 0 || saturated() {
             return;
         }
         let now = nanotime();
@@ -3183,7 +3205,7 @@ mod tests {
         };
 
         enqueue();
-        let deadline = queue.oldest.load(Ordering::Acquire) + STEAL_AFTER_NS;
+        let deadline = queue.oldest.load(Ordering::Acquire) + io_steal_after_ns();
         assert!(!queue.stealable(deadline - 1));
         assert!(queue.take(Some(deadline - 1)).is_none());
         assert!(queue.stealable(deadline));
@@ -4122,6 +4144,92 @@ mod tests {
         .unwrap()
         .join()
         .unwrap();
+    }
+
+    /// Go `findRunnable`'s network poll by an idle P: a reply for a socket
+    /// whose worker is held by a goroutine is read by an idle worker, not
+    /// after sysmon's 10 ms. (A statement holds its worker for hundreds of
+    /// microseconds; here a goroutine holds it until the read is done.)
+    #[test]
+    fn an_idle_worker_serves_a_busy_workers_socket() {
+        use std::io::Write;
+        if gomaxprocs() < 2 || thief_poll_after_ns() == 0 {
+            return;
+        }
+        let fastest = spawn(STACK, || {
+            // Workers that are awake between short sleeps: one that parked
+            // for good is not woken for another worker's socket (the kernel
+            // wakes only a thread blocked in that socket's selector). Several,
+            // so that one at least is not on this goroutine's worker.
+            let stop = Arc::new(AtomicBool::new(false));
+            let mine = std::thread::current().id();
+            let (awake, threads): (Vec<_>, Vec<_>) = (0..4)
+                .map(|_| {
+                    let stop = Arc::clone(&stop);
+                    let (report, thread) = std::sync::mpsc::channel();
+                    let helper = super::spawn(STACK, move || {
+                        report.send(std::thread::current().id()).unwrap();
+                        while !stop.load(Ordering::Relaxed) {
+                            sleep(Duration::from_micros(50));
+                        }
+                    })
+                    .unwrap();
+                    (helper, thread)
+                })
+                .unzip();
+            sleep(Duration::from_millis(5));
+            let elsewhere = threads.iter().filter(|thread| thread.try_recv().is_ok_and(|id| id != mine)).count();
+            assert!(elsewhere > 0, "four goroutines were all placed on their starter's worker");
+            let fastest = (0..10)
+                .map(|_| {
+                    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    let (write_now, go_ahead) = std::sync::mpsc::channel::<()>();
+                    let peer = std::thread::spawn(move || {
+                        let (mut socket, _) = listener.accept().unwrap();
+                        go_ahead.recv().unwrap();
+                        let written = Instant::now();
+                        socket.write_all(b"x").unwrap();
+                        (written, socket)
+                    });
+                    // The reader: a transport task of this worker, parked on
+                    // its socket in this worker's selector.
+                    let (done, read_at) = std::sync::mpsc::channel();
+                    spawn_io(async move {
+                        let mut socket = netpoll::TcpStream::connect(addr).await.unwrap();
+                        let mut byte = [0_u8; 1];
+                        tokio::io::AsyncReadExt::read_exact(&mut socket, &mut byte).await.unwrap();
+                        let _ = done.send(Instant::now());
+                    });
+                    sleep(Duration::from_millis(5));
+                    // This goroutine now holds its worker until the byte is
+                    // read (or the test gives up).
+                    write_now.send(()).unwrap();
+                    let give_up = Instant::now() + Duration::from_millis(200);
+                    let read = loop {
+                        match read_at.try_recv() {
+                            Ok(at) => break Some(at),
+                            Err(_) if Instant::now() > give_up => break None,
+                            Err(_) => std::hint::spin_loop(),
+                        }
+                    };
+                    let (written, _socket) = peer.join().unwrap();
+                    read.map_or(Duration::MAX, |at| at.saturating_duration_since(written))
+                })
+                .min()
+                .unwrap();
+            stop.store(true, Ordering::Relaxed);
+            for helper in awake {
+                helper.join().unwrap();
+            }
+            fastest
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        // Without an idle worker's poll the byte waits for sysmon, which
+        // polls a held worker's sockets only after 10 ms.
+        assert!(fastest < Duration::from_millis(5), "the fastest of ten reads behind a busy worker took {fastest:?}");
     }
 
     /// A worker whose run queue never empties still polls the network about
