@@ -1973,8 +1973,8 @@ func (b *builtinGetFormatSig) evalString(ctx EvalContext, row chunk.Row) (string
 		return "", isNull, err
 	}
 
-	res := b.getFormat(t, l)
-	return res, false, nil
+	res, isNull := b.getFormat(t, l)
+	return res, isNull, nil
 }
 
 type strToDateFunctionClass struct {
