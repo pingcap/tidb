@@ -1823,8 +1823,24 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                 None
             }
         };
-        // Keep the cache-hit path allocation-free; only a PD load needs its
-        // own cancellation state and retry accounting.
+        // client-go `findRegionByKey`: a cached region has answered above.
+        // The PD load (`loadRegion`) is a future of its own behind one box,
+        // so a caller that awaits this lookup inline (every routed request,
+        // every key group) carries a pointer for the load, not its whole
+        // state: the retry budget, the PD call and the cache insert.
+        Box::pin(self.load_region_by_key(key, reload, backoffer)).await
+    }
+
+    /// client-go `findRegionByKey`'s miss: load the region from PD, or
+    /// reload one flagged for it (`reload`), and cache the answer.
+    async fn load_region_by_key(
+        &self,
+        key: &Key,
+        reload: Option<(RegionVerId, RegionWithLeader)>,
+        backoffer: Option<&mut RetryBackoffer>,
+    ) -> Result<RegionWithLeader> {
+        // Only a PD load needs its own cancellation state and retry
+        // accounting.
         let mut default_backoffer;
         let backoffer = match backoffer {
             Some(backoffer) => backoffer,
