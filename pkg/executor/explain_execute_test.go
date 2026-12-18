@@ -105,6 +105,14 @@ func TestExplainExecutePreparedStmt(t *testing.T) {
 	require.Error(t, tk.ExecToErr("explain analyze execute stmt_set"))
 	tk.MustQuery("select @x").Check(testkit.Rows("<nil>"))
 
+	// Reject non-explainable prepared SET before buildSet can evaluate side-effecting subqueries.
+	tk.MustExec("prepare stmt_set_subq from 'set @x = (select @y := @y + 1 from tp limit 1)'")
+	tk.MustExec("set @y = 0")
+	require.Error(t, tk.ExecToErr("explain execute stmt_set_subq"))
+	require.Error(t, tk.ExecToErr("explain analyze execute stmt_set_subq"))
+	tk.MustQuery("select @y").Check(testkit.Rows("0"))
+	tk.MustQuery("select @x").Check(testkit.Rows("<nil>"))
+
 	tk.MustExec("prepare stmt_ddl from 'create table should_not_exist (a int)'")
 	require.Error(t, tk.ExecToErr("explain analyze execute stmt_ddl"))
 	tk.MustQuery("show tables like 'should_not_exist'").Check(testkit.Rows())

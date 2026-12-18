@@ -797,6 +797,81 @@ func TestPlanReplayerDumpExplainExecute(t *testing.T) {
 	tk.MustQuery("select v from replayer_db2.t_switch where id = 1").Check(testkit.Rows("from_db2"))
 	tk.MustExec("use test")
 
+	// 5b. Preserve prepared literal collation through dumpExplain and replay without promoting coercibility.
+	origConnCharset := tk.MustQuery("select @@session.character_set_connection").Rows()[0][0].(string)
+	origConnCollation := tk.MustQuery("select @@session.collation_connection").Rows()[0][0].(string)
+	defer func() {
+		tk.MustExec("set session character_set_connection = ?", origConnCharset)
+		tk.MustExec("set session collation_connection = ?", origConnCollation)
+	}()
+	tk.MustExec("create table t_coll_replayer(id int primary key, s varchar(16) collate utf8mb4_general_ci, v int, index idx_s(s))")
+	tk.MustExec("insert into t_coll_replayer values (1, 'A', 10)")
+	tk.MustExec("set session collation_connection = 'utf8mb4_bin'")
+	tk.MustExec(`prepare stmt_coll_upd from "update t_coll_replayer set v = v + 1 where 'a' = 'A'"`)
+	tk.MustExec(`prepare stmt_coll_col from "select id from t_coll_replayer where s = 'a' and 'a' = 'A'"`)
+	tk.MustExec("set session collation_connection = 'utf8mb4_general_ci'")
+
+	collUpdContent, collUpdPath := readDumpZip("plan replayer dump explain analyze execute stmt_coll_upd")
+	collUpdFiles := readZipFiles(collUpdContent)
+	require.NotContains(t, collUpdFiles, "errors.txt")
+	// Prepared under utf8mb4_bin: 'a' = 'A' is false, so ANALYZE must not update the row.
+	tk.MustQuery("select v from t_coll_replayer where id = 1").Check(testkit.Rows("10"))
+	// Session collation_connection must remain restored after dump.
+	tk.MustQuery("select @@session.collation_connection").Check(testkit.Rows("utf8mb4_general_ci"))
+	require.Contains(t, collUpdFiles["variables.toml"], `collation_connection = "utf8mb4_bin"`)
+
+	// Replay in a fresh cluster must also load utf8mb4_bin and keep 'a' = 'A' false.
+	collLoadStore := testkit.CreateMockStore(t)
+	collLoadTK := testkit.NewTestKit(t, collLoadStore)
+	collReplayerPath := strings.ReplaceAll(filepath.Join(tempDir, collUpdPath), "'", "''")
+	collLoadTK.MustExec(fmt.Sprintf("plan replayer load '%s'", collReplayerPath))
+	collLoadInfo, ok := collLoadTK.Session().Value(executor.PlanReplayerLoadVarKey).(*executor.PlanReplayerLoadInfo)
+	require.True(t, ok)
+	defer collLoadTK.Session().ClearValue(executor.PlanReplayerLoadVarKey)
+	require.NoError(t, collLoadInfo.Update(collUpdContent))
+	collLoadTK.MustQuery("select @@session.collation_connection").Check(testkit.Rows("utf8mb4_bin"))
+	collLoadTK.MustQuery("select 'a' = 'A'").Check(testkit.Rows("0"))
+
+	// Coercibility relative to utf8mb4_general_ci column must remain coercible (column collation wins, idx_s usable).
+	collColContent, _ := readDumpZip("plan replayer dump explain execute stmt_coll_col")
+	collColFiles := readZipFiles(collColContent)
+	require.NotContains(t, collColFiles, "errors.txt")
+	require.NotContains(t, strings.ToUpper(collColFiles["sql/sql0.sql"]), "COLLATE")
+	require.Contains(t, collColFiles["explain.txt"], "TableDual")
+
+	// Also verify switching from utf8mb4_general_ci (at PREPARE) to utf8mb4_bin (at DUMP):
+	// column index idx_s must still be used and explicit _utf8mb4 introducer preserved.
+	tk.MustExec("set session collation_connection = 'utf8mb4_general_ci'")
+	tk.MustExec(`prepare stmt_coll_ci from "select id from t_coll_replayer where s = 'a' and 'a' = 'A' and _utf8mb4 'a' != 'A'"`)
+	tk.MustExec("set session collation_connection = 'utf8mb4_bin'")
+	collCIContent, collCIPath := readDumpZip("plan replayer dump explain analyze execute stmt_coll_ci")
+	collCIFiles := readZipFiles(collCIContent)
+	require.NotContains(t, collCIFiles, "errors.txt")
+	require.Contains(t, collCIFiles["explain.txt"], "idx_s")
+	require.Contains(t, collCIFiles["variables.toml"], `collation_connection = "utf8mb4_general_ci"`)
+	// Replay must keep utf8mb4_general_ci (not clobbered by character_set_connection) and evaluate predicates identically.
+	collCILoadStore := testkit.CreateMockStore(t)
+	collCILoadTK := testkit.NewTestKit(t, collCILoadStore)
+	collCIReplayerPath := strings.ReplaceAll(filepath.Join(tempDir, collCIPath), "'", "''")
+	collCILoadTK.MustExec(fmt.Sprintf("plan replayer load '%s'", collCIReplayerPath))
+	collCILoadInfo, ok := collCILoadTK.Session().Value(executor.PlanReplayerLoadVarKey).(*executor.PlanReplayerLoadInfo)
+	require.True(t, ok)
+	defer collCILoadTK.Session().ClearValue(executor.PlanReplayerLoadVarKey)
+	require.NoError(t, collCILoadInfo.Update(collCIContent))
+	collCILoadTK.MustQuery("select @@session.collation_connection").Check(testkit.Rows("utf8mb4_general_ci"))
+	collCILoadTK.MustQuery("select 'a' = 'A', _utf8mb4 'a' != 'A'").Check(testkit.Rows("1 1"))
+
+	tk.MustExec("set session character_set_connection = ?", origConnCharset)
+	tk.MustExec("set session collation_connection = ?", origConnCollation)
+
+	// 5c. Preserve temporal parameter types and precision while keeping string parameters as strings.
+	tk.MustExec("prepare stmt_temporal from 'select ? + 0, ? + 0, ? + 0, ? + 0'")
+	tk.MustExec("set @p_dt = cast('2020-01-02 03:04:05' as datetime), @p_dt6 = cast('2020-01-02 03:04:05.123456' as datetime(6)), @p_date = cast('2020-01-02' as date), @p_str = '2020-01-02 03:04:05'")
+	tempContent, _ := readDumpZip("plan replayer dump explain execute stmt_temporal using @p_dt, @p_dt6, @p_date, @p_str")
+	tempFiles := readZipFiles(tempContent)
+	require.NotContains(t, tempFiles, "errors.txt")
+	tk.MustQuery(tempFiles["sql/sql0.sql"]).Check(testkit.Rows("20200102030405 20200102030405.123456 20200102 2020"))
+
 	// 6. Error cases: missing stmt, wrong param count, non-explainable prepared stmt.
 	require.Error(t, tk.ExecToErr("plan replayer dump explain execute no_such_stmt"))
 	require.Error(t, tk.ExecToErr("plan replayer dump explain execute stmt_sel using @a"))

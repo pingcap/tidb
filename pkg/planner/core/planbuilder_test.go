@@ -40,6 +40,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
@@ -2495,4 +2496,41 @@ func TestStmtMayHaveSchemaReadOnlyTarget(t *testing.T) {
 		require.NoError(t, err, tc.sql)
 		require.Equal(t, tc.want, stmtMayHaveSchemaReadOnlyTarget(stmt), tc.sql)
 	}
+}
+
+func TestDatumToASTExprTemporal(t *testing.T) {
+	restore := func(d types.Datum) string {
+		expr, err := datumToASTExpr(d, false, false)
+		require.NoError(t, err)
+		var sb strings.Builder
+		restoreCtx := format.NewRestoreCtx(format.DefaultRestoreFlags|format.RestoreStringWithoutDefaultCharset, &sb)
+		require.NoError(t, expr.Restore(restoreCtx))
+		return sb.String()
+	}
+
+	dateVal, err := types.ParseDate(types.DefaultStmtNoWarningContext, "2020-01-02")
+	require.NoError(t, err)
+	require.Equal(t, "CAST('2020-01-02' AS DATE)", restore(types.NewTimeDatum(dateVal)))
+
+	dtVal, err := types.ParseDatetime(types.DefaultStmtNoWarningContext, "2020-01-02 03:04:05")
+	require.NoError(t, err)
+	require.Equal(t, "CAST('2020-01-02 03:04:05' AS DATETIME)", restore(types.NewTimeDatum(dtVal)))
+
+	dt6Val, err := types.ParseTime(types.DefaultStmtNoWarningContext, "2020-01-02 03:04:05.123456", mysql.TypeDatetime, 6)
+	require.NoError(t, err)
+	require.Equal(t, "CAST('2020-01-02 03:04:05.123456' AS DATETIME(6))", restore(types.NewTimeDatum(dt6Val)))
+
+	ts3Val, err := types.ParseTime(types.DefaultStmtNoWarningContext, "2020-01-02 03:04:05.123", mysql.TypeTimestamp, 3)
+	require.NoError(t, err)
+	require.Equal(t, "CAST('2020-01-02 03:04:05.123' AS DATETIME(3))", restore(types.NewTimeDatum(ts3Val)))
+
+	durVal, _, err := types.ParseDuration(types.DefaultStmtNoWarningContext, "12:34:56", 0)
+	require.NoError(t, err)
+	require.Equal(t, "CAST('12:34:56' AS TIME)", restore(types.NewDurationDatum(durVal)))
+
+	dur3Val, _, err := types.ParseDuration(types.DefaultStmtNoWarningContext, "-12:34:56.789", 3)
+	require.NoError(t, err)
+	require.Equal(t, "CAST('-12:34:56.789' AS TIME(3))", restore(types.NewDurationDatum(dur3Val)))
+
+	require.Equal(t, "'2020-01-02 03:04:05'", restore(types.NewStringDatum("2020-01-02 03:04:05")))
 }

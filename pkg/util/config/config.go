@@ -48,29 +48,39 @@ func LoadConfigForPlanReplayerLoad(ctx sessionctx.Context, v io.ReadCloser) (unL
 	}
 	unLoadVars = make([]string, 0)
 	vars := ctx.GetSessionVars()
-	for name, value := range varMap {
+	applyVar := func(name, value string) {
 		if _, ok := ignoredSystemVariablesForPlanReplayerLoad[name]; ok {
 			logutil.BgLogger().Warn(fmt.Sprintf("ignore set variable %s:%s", name, value), zap.Error(err))
-			continue
+			return
 		}
 		sysVar := variable.GetSysVar(name)
 		if sysVar == nil {
 			unLoadVars = append(unLoadVars, name)
 			logutil.BgLogger().Warn(fmt.Sprintf("skip set variable %s:%s", name, value), zap.Error(err))
-			continue
+			return
 		}
-		sVal, err := sysVar.Validate(vars, value, vardef.ScopeSession)
-		if err != nil {
+		sVal, valErr := sysVar.Validate(vars, value, vardef.ScopeSession)
+		if valErr != nil {
 			unLoadVars = append(unLoadVars, name)
-			logutil.BgLogger().Warn(fmt.Sprintf("skip variable %s:%s", name, value), zap.Error(err))
-			continue
+			logutil.BgLogger().Warn(fmt.Sprintf("skip variable %s:%s", name, value), zap.Error(valErr))
+			return
 		}
-		err = vars.SetSystemVar(name, sVal)
-		if err != nil {
+		if setErr := vars.SetSystemVar(name, sVal); setErr != nil {
 			unLoadVars = append(unLoadVars, name)
-			logutil.BgLogger().Warn(fmt.Sprintf("skip set variable %s:%s", name, value), zap.Error(err))
+			logutil.BgLogger().Warn(fmt.Sprintf("skip set variable %s:%s", name, value), zap.Error(setErr))
+		}
+	}
+	var deferredCollations []string
+	for name, value := range varMap {
+		switch name {
+		case vardef.CollationConnection, vardef.CollationDatabase, vardef.CollationServer:
+			deferredCollations = append(deferredCollations, name)
 			continue
 		}
+		applyVar(name, value)
+	}
+	for _, name := range deferredCollations {
+		applyVar(name, varMap[name])
 	}
 	return unLoadVars, nil
 }

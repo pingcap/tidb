@@ -6365,6 +6365,15 @@ func (b *PlanBuilder) buildExplain(ctx context.Context, explain *ast.ExplainStmt
 	}
 	execStmtNode := explain.Stmt
 	if explain.Stmt != nil && !explain.Explore {
+		if execStmt, ok := explain.Stmt.(*ast.ExecuteStmt); ok {
+			prepStmt, err := GetPreparedStmt(execStmt, b.ctx.GetSessionVars())
+			if err != nil {
+				return nil, err
+			}
+			if !isExplainablePreparedStmt(prepStmt.PreparedAst.Stmt) {
+				return nil, plannererrors.ErrUnsupportedType.GenWithStack("Unsupported type %T", prepStmt.PreparedAst.Stmt)
+			}
+		}
 		origStmtType := stmtCtx.StmtType
 		nodeW := resolve.NewNodeWWithCtx(explain.Stmt, b.resolveCtx)
 		switch {
@@ -6775,16 +6784,20 @@ func (b *PlanBuilder) buildPlanReplayer(ctx context.Context, pc *ast.PlanReplaye
 			return nil, errors.New("invalid plan digest: expected a non-empty hexadecimal string of at most 128 characters or '*'")
 		}
 	}
+	var preparedCharset, preparedCollation string
 	execStmtNode := pc.Stmt
 	if execStmt, ok := pc.Stmt.(*ast.ExecuteStmt); ok {
-		resolvedStmt, err := b.resolvePlanReplayerExecuteStmt(ctx, execStmt)
+		resolvedStmt, cs, coll, err := b.resolvePlanReplayerExecuteStmt(ctx, execStmt)
 		if err != nil {
 			return nil, err
 		}
 		execStmtNode = resolvedStmt
+		preparedCharset = cs
+		preparedCollation = coll
 	}
 	p := &PlanReplayer{ExecStmt: execStmtNode, StmtList: pc.StmtList, Analyze: pc.Analyze, Load: pc.Load, File: pc.File,
-		Capture: pc.Capture, Remove: pc.Remove, SQLDigest: pc.SQLDigest, PlanDigest: pc.PlanDigest}
+		Capture: pc.Capture, Remove: pc.Remove, SQLDigest: pc.SQLDigest, PlanDigest: pc.PlanDigest,
+		PreparedCharset: preparedCharset, PreparedCollation: preparedCollation}
 
 	schema := newColumnsWithNames(2)
 	schema.Append(buildColumnWithName("", "Item", mysql.TypeVarchar, 32))
@@ -6797,20 +6810,20 @@ func (b *PlanBuilder) buildPlanReplayer(ctx context.Context, pc *ast.PlanReplaye
 // resolvePlanReplayerExecuteStmt resolves a prepared EXECUTE statement and binds
 // its parameter values into a fresh AST so Plan Replayer extracts tables from
 // the underlying query and writes standalone replayable SQL.
-func (b *PlanBuilder) resolvePlanReplayerExecuteStmt(ctx context.Context, execStmt *ast.ExecuteStmt) (ast.StmtNode, error) {
+func (b *PlanBuilder) resolvePlanReplayerExecuteStmt(ctx context.Context, execStmt *ast.ExecuteStmt) (ast.StmtNode, string, string, error) {
 	prepStmt, err := GetPreparedStmt(execStmt, b.ctx.GetSessionVars())
 	if err != nil {
-		return nil, err
+		return nil, "", "", err
 	}
 	if !isExplainablePreparedStmt(prepStmt.PreparedAst.Stmt) {
-		return nil, plannererrors.ErrUnsupportedType.GenWithStack("Unsupported type %T", prepStmt.PreparedAst.Stmt)
+		return nil, "", "", plannererrors.ErrUnsupportedType.GenWithStack("Unsupported type %T", prepStmt.PreparedAst.Stmt)
 	}
 
 	vars := make([]expression.Expression, 0, len(execStmt.UsingVars))
 	for _, expr := range execStmt.UsingVars {
 		newExpr, _, err := b.rewrite(ctx, expr, nil, nil, true)
 		if err != nil {
-			return nil, err
+			return nil, "", "", err
 		}
 		vars = append(vars, newExpr)
 	}
@@ -6818,7 +6831,7 @@ func (b *PlanBuilder) resolvePlanReplayerExecuteStmt(ctx context.Context, execSt
 		vars = execStmt.BinaryArgs.([]expression.Expression)
 	}
 	if len(prepStmt.Params) != len(vars) {
-		return nil, errors.Trace(plannererrors.ErrWrongParamCount)
+		return nil, "", "", errors.Trace(plannererrors.ErrWrongParamCount)
 	}
 
 	paramValues := make([]types.Datum, len(vars))
@@ -6826,12 +6839,12 @@ func (b *PlanBuilder) resolvePlanReplayerExecuteStmt(ctx context.Context, execSt
 	for i, usingParam := range vars {
 		val, err := usingParam.Eval(evalCtx, chunk.Row{})
 		if err != nil {
-			return nil, err
+			return nil, "", "", err
 		}
 		if isGetVarBinaryLiteral(b.ctx, usingParam) {
 			binVal, convErr := val.ToBytes()
 			if convErr != nil {
-				return nil, convErr
+				return nil, "", "", convErr
 			}
 			val.SetBinaryLiteral(binVal)
 		}
@@ -6849,7 +6862,7 @@ func (b *PlanBuilder) resolvePlanReplayerExecuteStmt(ctx context.Context, execSt
 			prepRestoreCtx := format.NewRestoreCtx(restoreFlags, &prepSQL)
 			prepRestoreCtx.DefaultDB = prepStmt.StmtDB
 			if err := prepStmt.PreparedAst.Stmt.Restore(prepRestoreCtx); err != nil {
-				return nil, err
+				return nil, "", "", err
 			}
 			sqlText = prepSQL.String()
 			parseMode = sessVars.SQLMode &^ (mysql.ModeNoBackslashEscapes | mysql.ModeANSIQuotes | mysql.ModePipesAsConcat | mysql.ModeHighNotPrecedence)
@@ -6875,10 +6888,10 @@ func (b *PlanBuilder) resolvePlanReplayerExecuteStmt(ctx context.Context, execSt
 		parser.CharsetClient(mysql.DefaultCharset),
 	)
 	if err != nil {
-		return nil, err
+		return nil, "", "", err
 	}
 	if len(stmts) != 1 {
-		return nil, errors.Errorf("plan replayer: expected single prepared statement, got %d", len(stmts))
+		return nil, "", "", errors.Errorf("plan replayer: expected single prepared statement, got %d", len(stmts))
 	}
 	clonedStmt := stmts[0]
 
@@ -6888,39 +6901,37 @@ func (b *PlanBuilder) resolvePlanReplayerExecuteStmt(ctx context.Context, execSt
 		prepErr := Preprocess(ctx, sctx, resolve.NewNodeW(clonedStmt), InPrepare, WithPreprocessorReturn(&PreprocessorReturn{InfoSchema: b.is}))
 		sessVars.CurrentDB = origDB
 		if prepErr != nil {
-			return nil, prepErr
+			return nil, "", "", prepErr
 		}
 	}
 
 	if len(paramValues) > 0 {
 		markers := ExtractAndSortParamMarkers(clonedStmt)
 		if len(markers) != len(paramValues) {
-			return nil, errors.Trace(plannererrors.ErrWrongParamCount)
+			return nil, "", "", errors.Trace(plannererrors.ErrWrongParamCount)
 		}
 	}
 	noBackslashEscapes := sessVars.SQLMode.HasNoBackslashEscapesMode()
 	clientCharset, clientErr := sessVars.GetSessionOrGlobalSystemVar(ctx, vardef.CharacterSetClient)
 	hexNonASCII := clientErr == nil && clientCharset != "" && !mysql.IsUTF8Charset(clientCharset)
-	if len(paramValues) > 0 || noBackslashEscapes || hexNonASCII {
-		replacer := &executeParamValueReplacer{
-			values:             paramValues,
-			noBackslashEscapes: noBackslashEscapes,
-			hexNonASCII:        hexNonASCII,
-		}
-		replacedNode, _ := clonedStmt.Accept(replacer)
-		if replacer.err != nil {
-			return nil, replacer.err
-		}
-		clonedStmt = replacedNode.(ast.StmtNode)
+	replacer := &executeParamValueReplacer{
+		values:             paramValues,
+		noBackslashEscapes: noBackslashEscapes,
+		hexNonASCII:        hexNonASCII,
 	}
+	replacedNode, _ := clonedStmt.Accept(replacer)
+	if replacer.err != nil {
+		return nil, "", "", replacer.err
+	}
+	clonedStmt = replacedNode.(ast.StmtNode)
 	var sb strings.Builder
 	restoreCtx := format.NewRestoreCtx(restoreFlags, &sb)
 	restoreCtx.DefaultDB = prepStmt.StmtDB
 	if err := clonedStmt.Restore(restoreCtx); err != nil {
-		return nil, err
+		return nil, "", "", err
 	}
 	clonedStmt.SetText(nil, sb.String())
-	return clonedStmt, nil
+	return clonedStmt, parseCharset, parseCollation, nil
 }
 
 // planReplayerStringValueExpr wraps driver.ValueExpr for KindString when
@@ -6955,7 +6966,9 @@ func (n *planReplayerStringValueExpr) Restore(ctx *format.RestoreCtx) error {
 	}
 	if n.Type.GetCharset() != "" &&
 		!ctx.Flags.HasStringWithoutCharset() &&
-		(!ctx.Flags.HasStringWithoutDefaultCharset() || n.Type.GetCharset() != mysql.DefaultCharset) {
+		(!ctx.Flags.HasStringWithoutDefaultCharset() ||
+			n.Type.GetCharset() != mysql.DefaultCharset ||
+			n.Type.GetFlag()&mysql.UnderScoreCharsetFlag != 0) {
 		ctx.WritePlain("_")
 		ctx.WriteKeyWord(n.Type.GetCharset())
 	}
@@ -7018,7 +7031,10 @@ func (r *executeParamValueReplacer) Enter(in ast.Node) (ast.Node, bool) {
 		}
 		return expr, true
 	case *driver.ValueExpr:
-		if n.Kind() == types.KindString && (r.noBackslashEscapes || (r.hexNonASCII && hasNonASCIIBytes(n.GetString()))) {
+		if n.Kind() == types.KindString &&
+			(r.noBackslashEscapes ||
+				(r.hexNonASCII && hasNonASCIIBytes(n.GetString())) ||
+				(n.Type.GetFlag()&mysql.UnderScoreCharsetFlag != 0 && n.Type.GetCharset() == mysql.DefaultCharset)) {
 			return &planReplayerStringValueExpr{
 				ValueExpr:          *n,
 				noBackslashEscapes: r.noBackslashEscapes,
@@ -7041,6 +7057,34 @@ func datumToASTExpr(val types.Datum, noBackslashEscapes, hexNonASCII bool) (ast.
 		return &ast.FuncCastExpr{
 			Expr:         wrapPlanReplayerStringExpr(ast.NewValueExpr(val.GetMysqlJSON().String(), mysql.DefaultCharset, mysql.DefaultCollationName), noBackslashEscapes, hexNonASCII),
 			Tp:           types.NewFieldType(mysql.TypeJSON),
+			FunctionType: ast.CastFunction,
+		}, nil
+	case types.KindMysqlTime:
+		t := val.GetMysqlTime()
+		var castTp *types.FieldType
+		switch t.Type() {
+		case mysql.TypeDate:
+			castTp = types.NewFieldType(mysql.TypeDate)
+		default:
+			castTp = types.NewFieldType(mysql.TypeDatetime)
+			if fsp := int(t.Fsp()); fsp > 0 {
+				castTp.SetDecimal(fsp)
+			}
+		}
+		return &ast.FuncCastExpr{
+			Expr:         ast.NewValueExpr(t.String(), mysql.DefaultCharset, mysql.DefaultCollationName),
+			Tp:           castTp,
+			FunctionType: ast.CastFunction,
+		}, nil
+	case types.KindMysqlDuration:
+		dur := val.GetMysqlDuration()
+		castTp := types.NewFieldType(mysql.TypeDuration)
+		if fsp := dur.Fsp; fsp > 0 {
+			castTp.SetDecimal(fsp)
+		}
+		return &ast.FuncCastExpr{
+			Expr:         ast.NewValueExpr(dur.String(), mysql.DefaultCharset, mysql.DefaultCollationName),
+			Tp:           castTp,
 			FunctionType: ast.CastFunction,
 		}, nil
 	case types.KindMysqlBit:

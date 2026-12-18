@@ -719,10 +719,12 @@ type PlanReplayer struct {
 	Load     bool
 	File     string
 
-	Capture    bool
-	Remove     bool
-	SQLDigest  string
-	PlanDigest string
+	Capture           bool
+	Remove            bool
+	SQLDigest         string
+	PlanDigest        string
+	PreparedCharset   string
+	PreparedCollation string
 }
 
 // Traffic represents a traffic plan.

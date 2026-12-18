@@ -330,7 +330,7 @@ func DumpPlanReplayerInfo(ctx context.Context, sctx sessionctx.Context,
 	}
 
 	// Dump variables
-	if err = dumpVariables(sctx, sessionVars, zw); err != nil {
+	if err = dumpVariablesWithOverrides(sctx, sessionVars, zw, task.PreparedCharset, task.PreparedCollation); err != nil {
 		return err
 	}
 
@@ -591,6 +591,10 @@ func dumpSQLs(execStmts []ast.StmtNode, zw *zip.Writer) error {
 }
 
 func dumpVariables(sctx sessionctx.Context, sessionVars *variable.SessionVars, zw *zip.Writer) error {
+	return dumpVariablesWithOverrides(sctx, sessionVars, zw, "", "")
+}
+
+func dumpVariablesWithOverrides(sctx sessionctx.Context, sessionVars *variable.SessionVars, zw *zip.Writer, preparedCharset, preparedCollation string) error {
 	varMap := make(map[string]string)
 	for _, v := range variable.GetSysVars() {
 		if v.IsNoop && !vardef.EnableNoopVariables.Load() {
@@ -604,6 +608,12 @@ func dumpVariables(sctx sessionctx.Context, sessionVars *variable.SessionVars, z
 			return errors.Trace(err)
 		}
 		varMap[v.Name] = value
+	}
+	if preparedCharset != "" {
+		varMap[vardef.CharacterSetConnection] = preparedCharset
+	}
+	if preparedCollation != "" {
+		varMap[vardef.CollationConnection] = preparedCollation
 	}
 	vf, err := zw.Create(PlanReplayerVariablesFile)
 	if err != nil {
@@ -780,6 +790,28 @@ func dumpExplain(ctx sessionctx.Context, zw *zip.Writer, isAnalyze bool, sqls []
 
 func dumpPlanReplayerExplain(ctx context.Context, sctx sessionctx.Context, zw *zip.Writer, task *PlanReplayerDumpTask, records *[]PlanReplayerStatusRecord) error {
 	setTaskPresignedURL(ctx, task)
+	if task.PreparedCharset != "" || task.PreparedCollation != "" {
+		sessVars := sctx.GetSessionVars()
+		origCharset, origCollation := sessVars.GetCharsetInfo()
+		defer func() {
+			if origCharset != "" {
+				_ = sessVars.SetSystemVar(vardef.CharacterSetConnection, origCharset)
+			}
+			if origCollation != "" {
+				_ = sessVars.SetSystemVar(vardef.CollationConnection, origCollation)
+			}
+		}()
+		if task.PreparedCharset != "" {
+			if err := sessVars.SetSystemVar(vardef.CharacterSetConnection, task.PreparedCharset); err != nil {
+				return err
+			}
+		}
+		if task.PreparedCollation != "" {
+			if err := sessVars.SetSystemVar(vardef.CollationConnection, task.PreparedCollation); err != nil {
+				return err
+			}
+		}
+	}
 	sqls := make([]string, 0)
 	for _, execStmt := range task.ExecStmts {
 		sql := execStmt.Text()
