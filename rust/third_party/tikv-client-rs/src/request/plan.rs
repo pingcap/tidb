@@ -445,17 +445,16 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
     fn execute_attempt(&mut self) -> futures::future::BoxFuture<'_, Result<Self::Result>> {
         Box::pin(async move {
             let _store_token = self.acquire_dispatch_token().await?;
+            // client-go `actionPessimisticLock.handleSingleBatch` sets an
+            // attempt's fields (`LockTtl`, `WaitTimeout`) on the request it
+            // sends, in place, before each `SendReq`: the attempt owns the
+            // plan, so its request is prepared where it is rather than in a
+            // copy. The preparer recomputes every field it writes.
+            if let Some(prepare) = &self.request_preparer {
+                prepare(&mut self.request)?;
+            }
             let mut dispatched_target = None;
-            let result = if self.request_preparer.is_some() {
-                let mut request = self.request.clone();
-                if let Some(prepare) = &self.request_preparer {
-                    prepare(&mut request)?;
-                }
-                let context = self.dispatch_context(&request);
-                request.attach_context(context);
-                self.send_physical(Cow::Owned(request), Some(&mut dispatched_target))
-                    .await
-            } else {
+            let result = {
                 let trace_id = self.trace_context.trace_id().filter(|id| !id.is_empty());
                 let trace_flags = crate::trace::trace_control_flags(&self.trace_context).0;
                 if self.request.dispatch_context_matches(trace_id, trace_flags) {
