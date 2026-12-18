@@ -72,7 +72,6 @@ func TestGenPlanWithSCtx(t *testing.T) {
 }
 
 func TestExplainExploreBasic(t *testing.T) {
-
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -290,10 +289,10 @@ func TestExplainExploreAnalyze(t *testing.T) {
 	checkExecInfo(`explain explore select count(1) from t where b<10`, false)
 	checkExecInfo(`explain explore analyze select count(1) from t where b<10`, true)
 }
+
 func TestExplainExploreVerifyAndBind(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
-
 	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "%"}, nil, nil, nil))
 	tk.MustExec("use test")
 	tk.MustExec(`create table t (a int, b int, key(a))`)
@@ -301,22 +300,24 @@ func TestExplainExploreVerifyAndBind(t *testing.T) {
 
 	tk.MustQuery(`select * from t`)
 	tk.MustQuery(`select @@last_plan_from_binding`).Check(testkit.Rows("0"))
-	require.Equal(t, 0, len(tk.MustQuery(`show global bindings`).Rows()))
+	require.Equal(t, 0, len(tk.MustQuery(`show global bindings`).Rows())) // no binding
 
 	rs := tk.MustQuery(`explain explore select * from t`).Rows()
-	runStmt := rs[0][12].(string)
-	bindingSQL := rs[0][13].(string)
+	runStmt := rs[0][12].(string)    // "EXPLAIN ANALYZE <bind_sql>"
+	bindingSQL := rs[0][13].(string) // "CREATE GLOBAL BINDING USING <bind_sql>"
 
 	require.True(t, strings.HasPrefix(runStmt, "EXPLAIN ANALYZE"))
 	require.True(t, strings.HasPrefix(bindingSQL, "CREATE GLOBAL BINDING USING"))
+
 	rs = tk.MustQuery(runStmt).Rows()
-	require.True(t, strings.Contains(rs[0][0].(string), "TableReader"))
+	require.True(t, strings.Contains(rs[0][0].(string), "TableReader")) // table scan and no error
 
 	tk.MustExec(bindingSQL)
 	tk.MustQuery(`select * from t`)
 	tk.MustQuery(`select @@last_plan_from_binding`).Check(testkit.Rows("1"))
 	require.Equal(t, 1, len(tk.MustQuery(`show global bindings`).Rows()))
 }
+
 func TestExplainExploreRestoresCurrentDB(t *testing.T) {
 	const expectedRow = "1"
 	originalLease := config.GetGlobalConfig().Performance.BindInfoLease
