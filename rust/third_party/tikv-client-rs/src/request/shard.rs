@@ -67,11 +67,11 @@ macro_rules! impl_inner_shardable {
             self.inner.point_key()
         }
 
-        fn replica_read_config(&self) -> ReplicaReadConfig {
+        fn replica_read_config(&self) -> &ReplicaReadConfig {
             self.inner.replica_read_config()
         }
 
-        fn replica_selector_state(&self) -> ReplicaSelectorState {
+        fn replica_selector_state(&self) -> &ReplicaSelectorState {
             self.inner.replica_selector_state()
         }
 
@@ -245,12 +245,18 @@ pub trait Shardable {
 
     /// Stable source replica-selection settings retained across shard clones
     /// and retry wrappers. Attempt/error state remains selector-local.
-    fn replica_read_config(&self) -> ReplicaReadConfig {
-        ReplicaReadConfig::default()
+    fn replica_read_config(&self) -> &ReplicaReadConfig {
+        static DEFAULT: std::sync::LazyLock<ReplicaReadConfig> =
+            std::sync::LazyLock::new(ReplicaReadConfig::default);
+        &DEFAULT
     }
 
-    fn replica_selector_state(&self) -> ReplicaSelectorState {
-        ReplicaSelectorState::default()
+    /// The selector state a request's next route reads, borrowed: client-go's
+    /// `replicaSelector` reads its own fields, it does not copy them per send.
+    fn replica_selector_state(&self) -> &ReplicaSelectorState {
+        static DEFAULT: std::sync::LazyLock<ReplicaSelectorState> =
+            std::sync::LazyLock::new(ReplicaSelectorState::default);
+        &DEFAULT
     }
 
     fn region_request_runtime_stats(&self) -> Option<Arc<crate::RegionRequestRuntimeStats>> {
@@ -694,12 +700,12 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
             .map(|request| request.key.as_slice())
     }
 
-    fn replica_read_config(&self) -> ReplicaReadConfig {
-        self.replica_read_config.clone()
+    fn replica_read_config(&self) -> &ReplicaReadConfig {
+        &self.replica_read_config
     }
 
-    fn replica_selector_state(&self) -> ReplicaSelectorState {
-        (*self.replica_selector_state).clone()
+    fn replica_selector_state(&self) -> &ReplicaSelectorState {
+        &self.replica_selector_state
     }
 
     fn reset_replica_selector_state(&mut self) {
@@ -917,11 +923,11 @@ impl<P: Plan + Shardable> Shardable for PreserveShard<P> {
         self.inner.apply_store(store)
     }
 
-    fn replica_read_config(&self) -> ReplicaReadConfig {
+    fn replica_read_config(&self) -> &ReplicaReadConfig {
         self.inner.replica_read_config()
     }
 
-    fn replica_selector_state(&self) -> ReplicaSelectorState {
+    fn replica_selector_state(&self) -> &ReplicaSelectorState {
         self.inner.replica_selector_state()
     }
 
@@ -1412,11 +1418,11 @@ mod test {
         dispatch.record_replica_attempt(1);
         dispatch.record_replica_attempt(2);
         dispatch.mark_replica_deadline_exceeded(1);
-        assert_ne!(dispatch.replica_selector_state(), ReplicaSelectorState::default());
+        assert_ne!(*dispatch.replica_selector_state(), ReplicaSelectorState::default());
 
         dispatch.reset_replica_selector_state();
 
-        assert_eq!(dispatch.replica_selector_state(), ReplicaSelectorState::default());
+        assert_eq!(*dispatch.replica_selector_state(), ReplicaSelectorState::default());
         // Only attempt state is per-sender; the read configuration stays.
         assert!(dispatch.replica_read_config().stale_read);
     }

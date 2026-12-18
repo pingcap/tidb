@@ -66,8 +66,8 @@ where
     async fn map_region_to_store_with_replica(
         &self,
         region: RegionWithLeader,
-        config: ReplicaReadConfig,
-        selector_state: ReplicaSelectorState,
+        config: &ReplicaReadConfig,
+        selector_state: &ReplicaSelectorState,
         is_read_request: bool,
     ) -> Result<RegionStore> {
         self.inner

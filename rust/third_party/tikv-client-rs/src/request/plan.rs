@@ -2234,8 +2234,6 @@ where
         }
         let region_ver_id = region.ver_id();
         let store_id = region.get_store_id().ok();
-        let replica_read_config = plan.replica_read_config();
-        let replica_selector_state = plan.replica_selector_state();
         let is_read_request = plan.is_read_request();
         let routed = match first.as_ref() {
             // Routed, and applied to the request, by the caller.
@@ -2243,8 +2241,8 @@ where
             None => pd_client
                 .map_region_to_store_with_replica(
                     region,
-                    replica_read_config,
-                    replica_selector_state,
+                    plan.replica_read_config(),
+                    plan.replica_selector_state(),
                     is_read_request,
                 )
                 .await
@@ -4279,7 +4277,7 @@ impl<P: Plan + Shardable, PdC: PdClient> ResolveLock<P, PdC> {
                 .map_region_to_store_with_replica(
                     region,
                     self.inner.replica_read_config(),
-                    ReplicaSelectorState::default(),
+                    &ReplicaSelectorState::default(),
                     self.inner.is_read_request(),
                 )
                 .await

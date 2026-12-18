@@ -309,8 +309,8 @@ impl PdClient for MockPdClient {
     async fn map_region_to_store_with_replica(
         &self,
         region: RegionWithLeader,
-        config: crate::ReplicaReadConfig,
-        _selector_state: crate::locate::ReplicaSelectorState,
+        config: &crate::ReplicaReadConfig,
+        _selector_state: &crate::locate::ReplicaSelectorState,
         _is_read_request: bool,
     ) -> Result<RegionStore> {
         if config.stale_read

@@ -77,8 +77,8 @@ pub trait PdClient: Send + Sync + 'static {
     async fn map_region_to_store_with_replica(
         &self,
         region: RegionWithLeader,
-        _config: ReplicaReadConfig,
-        _selector_state: ReplicaSelectorState,
+        _config: &ReplicaReadConfig,
+        _selector_state: &ReplicaSelectorState,
         _is_read_request: bool,
     ) -> Result<RegionStore> {
         self.map_region_to_store(region).await
@@ -925,14 +925,22 @@ pub trait ReplicaRouting: PdClient {
             .await
     }
 
+    /// client-go `newReplicaSelector` + `next`: reads the request's
+    /// replica-read settings and selector state where they are.
     async fn route_replica(
         &self,
         region: RegionWithLeader,
-        config: ReplicaReadConfig,
-        selector_state: ReplicaSelectorState,
+        config: &ReplicaReadConfig,
+        selector_state: &ReplicaSelectorState,
         is_read_request: bool,
     ) -> Result<RegionStore> {
-        let config = config.for_source_build();
+        // The NextGen build disables replica routing on its own copy; the
+        // classic build reads the request's settings unchanged.
+        let config = if cfg!(feature = "nextgen") {
+            std::borrow::Cow::Owned(config.clone().for_source_build())
+        } else {
+            std::borrow::Cow::Borrowed(config)
+        };
         let busy_threshold_ms = if selector_state.busy_threshold_disabled() {
             0
         } else {
@@ -1741,8 +1749,8 @@ where
     async fn map_region_to_store_with_replica(
         &self,
         region: RegionWithLeader,
-        config: ReplicaReadConfig,
-        selector_state: ReplicaSelectorState,
+        config: &ReplicaReadConfig,
+        selector_state: &ReplicaSelectorState,
         is_read_request: bool,
     ) -> Result<RegionStore> {
         self.route_replica(region, config, selector_state, is_read_request)
