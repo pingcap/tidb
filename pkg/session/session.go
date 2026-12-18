@@ -2060,7 +2060,12 @@ func (s *session) GetAdvisoryLock(lockName string, timeout int64) error {
 	if err != nil {
 		return err
 	}
-	lock := &advisoryLock{session: se, ctx: context.TODO(), owner: s.ShowProcess().ID, clean: clean}
+	// Sessions created by CreateSession (e.g. the status API) have no process info.
+	var owner uint64
+	if processInfo := s.ShowProcess(); processInfo != nil {
+		owner = processInfo.ID
+	}
+	lock := &advisoryLock{session: se, ctx: context.TODO(), owner: owner, clean: clean}
 	err = lock.GetLock(lockName, timeout)
 	if err != nil {
 		return err
