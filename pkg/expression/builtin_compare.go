@@ -66,6 +66,7 @@ var (
 	_ builtinFunc = &builtinLeastVectorFloat32Sig{}
 	_ builtinFunc = &builtinIntervalIntSig{}
 	_ builtinFunc = &builtinIntervalRealSig{}
+	_ builtinFunc = &builtinIntervalDecimalSig{}
 
 	_ builtinFunc = &builtinLTIntSig{}
 	_ builtinFunc = &builtinLTRealSig{}
@@ -1189,6 +1190,8 @@ func (c *intervalFunctionClass) getFunction(ctx BuildContext, args []Expression)
 	}
 
 	allInt := true
+	allIntOrDecimal := true
+	hasDecimal := false
 	hasNullable := false
 	// if we have nullable columns in the argument list, we won't do a binary search, instead we will linearly scan the arguments.
 	// this behavior is in line with MySQL's, see MySQL's source code here:
@@ -1196,17 +1199,29 @@ func (c *intervalFunctionClass) getFunction(ctx BuildContext, args []Expression)
 	// https://github.com/mysql/mysql-server/blob/f8cdce86448a211511e8a039c62580ae16cb96f5/sql/item_cmpfunc.cc#L2632-L2686
 	for i := range args {
 		tp := args[i].GetType(ctx.GetEvalCtx())
-		if tp.EvalType() != types.ETInt {
+		switch tp.EvalType() {
+		case types.ETInt:
+		case types.ETDecimal:
 			allInt = false
+			hasDecimal = true
+		default:
+			allInt = false
+			allIntOrDecimal = false
 		}
 		if !mysql.HasNotNullFlag(tp.GetFlag()) {
 			hasNullable = true
 		}
 	}
 
+	// Decimal arguments are compared as decimals. Comparing them as reals
+	// loses precision and can make distinct values compare equal, e.g.
+	// INTERVAL(9223372036854775807, 9223372036854775808) on DECIMAL(20, 0)
+	// columns returned 1 instead of 0.
 	argTps, argTp := make([]types.EvalType, 0, len(args)), types.ETReal
 	if allInt {
 		argTp = types.ETInt
+	} else if allIntOrDecimal && hasDecimal {
+		argTp = types.ETDecimal
 	}
 	for range args {
 		argTps = append(argTps, argTp)
@@ -1216,10 +1231,15 @@ func (c *intervalFunctionClass) getFunction(ctx BuildContext, args []Expression)
 		return nil, err
 	}
 	var sig builtinFunc
-	if allInt {
+	switch argTp {
+	case types.ETInt:
 		sig = &builtinIntervalIntSig{bf, hasNullable}
 		sig.setPbCode(tipb.ScalarFuncSig_IntervalInt)
-	} else {
+	case types.ETDecimal:
+		// There is no IntervalDecimal in tipb yet, so this signature is not
+		// pushed down to the coprocessor and is evaluated in TiDB instead.
+		sig = &builtinIntervalDecimalSig{bf, hasNullable}
+	default:
 		sig = &builtinIntervalRealSig{bf, hasNullable}
 		sig.setPbCode(tipb.ScalarFuncSig_IntervalReal)
 	}
@@ -1381,6 +1401,72 @@ func (b *builtinIntervalRealSig) binSearch(ctx EvalContext, target float64, args
 		if isNull {
 			i = mid + 1
 		} else if cmp := target < v; !cmp {
+			i = mid + 1
+		} else {
+			j = mid
+		}
+	}
+	return i, err
+}
+
+type builtinIntervalDecimalSig struct {
+	baseBuiltinFunc
+	hasNullable bool
+}
+
+func (b *builtinIntervalDecimalSig) Clone() builtinFunc {
+	newSig := &builtinIntervalDecimalSig{}
+	newSig.cloneFrom(&b.baseBuiltinFunc)
+	newSig.hasNullable = b.hasNullable
+	return newSig
+}
+
+// evalInt evals a builtinIntervalDecimalSig.
+// See http://dev.mysql.com/doc/refman/5.7/en/comparison-operators.html#function_interval
+func (b *builtinIntervalDecimalSig) evalInt(ctx EvalContext, row chunk.Row) (int64, bool, error) {
+	arg0, isNull, err := b.args[0].EvalDecimal(ctx, row)
+	if err != nil {
+		return 0, true, err
+	}
+	if isNull {
+		return -1, false, nil
+	}
+
+	var idx int
+	if b.hasNullable {
+		idx, err = b.linearSearch(ctx, arg0, b.args[1:], row)
+	} else {
+		idx, err = b.binSearch(ctx, arg0, b.args[1:], row)
+	}
+	return int64(idx), err != nil, err
+}
+
+func (b *builtinIntervalDecimalSig) linearSearch(ctx EvalContext, target *types.MyDecimal, args []Expression, row chunk.Row) (i int, err error) {
+	i = 0
+	for ; i < len(args); i++ {
+		arg, isNull, err := args[i].EvalDecimal(ctx, row)
+		if err != nil {
+			return 0, err
+		}
+		if !isNull && target.Compare(arg) < 0 {
+			break
+		}
+	}
+	return i, nil
+}
+
+func (b *builtinIntervalDecimalSig) binSearch(ctx EvalContext, target *types.MyDecimal, args []Expression, row chunk.Row) (_ int, err error) {
+	i, j := 0, len(args)
+	for i < j {
+		mid := i + (j-i)/2
+		v, isNull, err1 := args[mid].EvalDecimal(ctx, row)
+		if err1 != nil {
+			err = err1
+			break
+		}
+		if isNull {
+			i = mid + 1
+		} else if cmp := target.Compare(v) < 0; !cmp {
 			i = mid + 1
 		} else {
 			j = mid

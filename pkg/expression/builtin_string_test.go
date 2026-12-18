@@ -1829,6 +1829,13 @@ func TestField(t *testing.T) {
 		{[]any{"1.1a", 2.1, 3.1, 11.1, 1.1}, int64(4)},
 		{[]any{1.10, 0, 11e-1}, int64(2)},
 		{[]any{"abc", 0, 1, 11.1, 1.1}, int64(1)},
+		// Decimal arguments must be compared as decimals, not reals. See #74947.
+		{[]any{types.NewDecFromStringForTest("9223372036854775807"), types.NewDecFromStringForTest("9223372036854775808")}, int64(0)},
+		{[]any{types.NewDecFromStringForTest("9223372036854775808"), types.NewDecFromStringForTest("9223372036854775807"), types.NewDecFromStringForTest("9223372036854775808")}, int64(2)},
+		// Unsigned and signed integers with the same bit pattern are not equal. See #74946.
+		{[]any{uint64(18446744073709551615), -1}, int64(0)},
+		{[]any{-1, uint64(18446744073709551615)}, int64(0)},
+		{[]any{uint64(5), 5}, int64(1)},
 	}
 	for _, c := range tbl {
 		fc := funcs[ast.Field]

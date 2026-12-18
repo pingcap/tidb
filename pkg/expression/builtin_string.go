@@ -154,6 +154,7 @@ var (
 	_ builtinFunc = &builtinInstrSig{}
 	_ builtinFunc = &builtinFieldRealSig{}
 	_ builtinFunc = &builtinFieldIntSig{}
+	_ builtinFunc = &builtinFieldDecimalSig{}
 	_ builtinFunc = &builtinFieldStringSig{}
 	_ builtinFunc = &builtinWeightStringSig{}
 )
@@ -2953,18 +2954,25 @@ func (c *fieldFunctionClass) getFunction(ctx BuildContext, args []Expression) (b
 	}
 
 	isAllString, isAllNumber := true, true
+	isAllIntOrDecimal, hasDecimal := true, false
 	for i, length := 0, len(args); i < length; i++ {
 		argTp := args[i].GetType(ctx.GetEvalCtx()).EvalType()
 		isAllString = isAllString && (argTp == types.ETString)
 		isAllNumber = isAllNumber && (argTp == types.ETInt)
+		isAllIntOrDecimal = isAllIntOrDecimal && (argTp == types.ETInt || argTp == types.ETDecimal)
+		hasDecimal = hasDecimal || (argTp == types.ETDecimal)
 	}
 
+	// Decimal arguments are compared as decimals. Comparing them as reals
+	// loses precision and can make distinct values compare equal.
 	argTps := make([]types.EvalType, len(args))
 	argTp := types.ETReal
 	if isAllString {
 		argTp = types.ETString
 	} else if isAllNumber {
 		argTp = types.ETInt
+	} else if isAllIntOrDecimal && hasDecimal {
+		argTp = types.ETDecimal
 	}
 	for i, length := 0, len(args); i < length; i++ {
 		argTps[i] = argTp
@@ -2981,6 +2989,10 @@ func (c *fieldFunctionClass) getFunction(ctx BuildContext, args []Expression) (b
 	case types.ETInt:
 		sig = &builtinFieldIntSig{bf}
 		sig.setPbCode(tipb.ScalarFuncSig_FieldInt)
+	case types.ETDecimal:
+		// There is no FieldDecimal in tipb yet, so this signature is not
+		// pushed down to the coprocessor and is evaluated in TiDB instead.
+		sig = &builtinFieldDecimalSig{bf}
 	case types.ETString:
 		sig = &builtinFieldStringSig{bf}
 		sig.setPbCode(tipb.ScalarFuncSig_FieldString)
@@ -3009,12 +3021,54 @@ func (b *builtinFieldIntSig) evalInt(ctx EvalContext, row chunk.Row) (int64, boo
 	if isNull || err != nil {
 		return 0, err != nil, err
 	}
+	isUint1 := mysql.HasUnsignedFlag(b.args[0].GetType(ctx).GetFlag())
 	for i, length := 1, len(b.args); i < length; i++ {
 		stri, isNull, err := b.args[i].EvalInt(ctx, row)
 		if err != nil {
 			return 0, true, err
 		}
-		if !isNull && str == stri {
+		if isNull {
+			continue
+		}
+		// A signed and an unsigned integer with the same bit pattern are
+		// only equal when the value is non-negative, e.g. FIELD(-1,
+		// 18446744073709551615) must not match.
+		isUint2 := mysql.HasUnsignedFlag(b.args[i].GetType(ctx).GetFlag())
+		equal := str == stri && (isUint1 == isUint2 || str >= 0)
+		if equal {
+			return int64(i), false, nil
+		}
+	}
+	return 0, false, nil
+}
+
+type builtinFieldDecimalSig struct {
+	baseBuiltinFunc
+
+	// NOTE: Any new fields added here must be thread-safe or immutable during execution,
+	// as this expression may be shared across sessions.
+	// If a field does not meet these requirements, set SafeToShareAcrossSession to false.
+}
+
+func (b *builtinFieldDecimalSig) Clone() builtinFunc {
+	newSig := &builtinFieldDecimalSig{}
+	newSig.cloneFrom(&b.baseBuiltinFunc)
+	return newSig
+}
+
+// evalInt evals FIELD(str,str1,str2,str3,...).
+// See https://dev.mysql.com/doc/refman/5.7/en/string-functions.html#function_field
+func (b *builtinFieldDecimalSig) evalInt(ctx EvalContext, row chunk.Row) (int64, bool, error) {
+	str, isNull, err := b.args[0].EvalDecimal(ctx, row)
+	if isNull || err != nil {
+		return 0, err != nil, err
+	}
+	for i, length := 1, len(b.args); i < length; i++ {
+		stri, isNull, err := b.args[i].EvalDecimal(ctx, row)
+		if err != nil {
+			return 0, true, err
+		}
+		if !isNull && str.Compare(stri) == 0 {
 			return int64(i), false, nil
 		}
 	}

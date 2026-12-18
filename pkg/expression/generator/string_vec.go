@@ -51,6 +51,7 @@ package expression
 const newLine = "\n"
 
 const builtinStringImports = `import (
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 )
 `
@@ -76,6 +77,9 @@ func (b *builtinField{{ .TypeName }}Sig) vecEvalInt(ctx EvalContext, input *chun
 {{ if .Fixed }}
 	arg0 := buf0.{{ .TypeNameInColumn }}s()
 {{ end }}
+{{ if eq .TypeName "Int" }}
+	isUint1 := mysql.HasUnsignedFlag(b.args[0].GetType(ctx).GetFlag())
+{{ end }}
 	result.ResizeInt64(n, false)
 	i64s := result.Int64s()
 	for i := 0; i < n; i++ {
@@ -88,12 +92,21 @@ func (b *builtinField{{ .TypeName }}Sig) vecEvalInt(ctx EvalContext, input *chun
 {{ if .Fixed }}
 		arg1 := buf1.{{ .TypeNameInColumn }}s()
 {{ end }}
+{{ if eq .TypeName "Int" }}
+		isUint2 := mysql.HasUnsignedFlag(b.args[i].GetType(ctx).GetFlag())
+{{ end }}
 		for j := 0; j < n; j++ {
 			if i64s[j] > 0 || buf0.IsNull(j) || buf1.IsNull(j) {
 				continue
 			}
 {{ if .Fixed }}
+{{ if eq .TypeName "Int" }}
+			// A signed and an unsigned integer with the same bit pattern
+			// are only equal when the value is non-negative.
+			if arg0[j] == arg1[j] && (isUint1 == isUint2 || arg0[j] >= 0) {
+{{ else }}
 			if arg0[j] == arg1[j] {
+{{ end }}
 {{ else }}
 	{{ if eq .TypeName "String" }}
 			if b.ctor.Compare(buf0.GetString(j), buf1.GetString(j)) == 0 {
