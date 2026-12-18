@@ -407,18 +407,19 @@ func (w *wktWriter) header() (GeomType, dims) {
 }
 
 // float writes the shortest decimal that reads back, in exponent notation from 1e15 and below
-// 1e-15 in magnitude.
+// 1e-15 in magnitude, or where the fixed form would pass 25 characters.
 func (w *wktWriter) float(f float64) {
-	if a := math.Abs(f); a >= 1e15 || (a != 0 && a < 1e-15) {
-		start := len(w.buf)
-		w.buf = strconv.AppendFloat(w.buf, f, 'e', -1, 64)
-		// Go writes a positive exponent with a plus sign, MySQL without.
-		if i := bytes.IndexByte(w.buf[start:], '+'); i >= 0 {
-			w.buf = append(w.buf[:start+i], w.buf[start+i+1:]...)
+	start := len(w.buf)
+	if a := math.Abs(f); a < 1e15 && (a == 0 || a >= 1e-15) {
+		if w.buf = strconv.AppendFloat(w.buf, f, 'f', -1, 64); len(w.buf)-start <= 25 {
+			return
 		}
-		return
 	}
-	w.buf = strconv.AppendFloat(w.buf, f, 'f', -1, 64)
+	w.buf = strconv.AppendFloat(w.buf[:start], f, 'e', -1, 64)
+	// Go writes the exponent with a sign and two digits or more, MySQL with neither.
+	e := start + bytes.IndexByte(w.buf[start:], 'e') + 1
+	exp, _ := strconv.Atoi(string(w.buf[e:]))
+	w.buf = strconv.AppendInt(w.buf[:e], int64(exp), 10)
 }
 
 func (w *wktWriter) position(d dims) {
