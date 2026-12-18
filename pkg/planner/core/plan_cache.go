@@ -31,6 +31,7 @@ import (
 	core_metrics "github.com/pingcap/tidb/pkg/planner/core/metrics"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
 	"github.com/pingcap/tidb/pkg/planner/core/resolve"
+	plannerutil "github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
@@ -122,6 +123,8 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 	// step 3: add metadata lock and check each table's schema version
 	schemaNotMatch := false
 	metadataLockFailed := false
+	// The previous execution's snapshotVersion may alias RelateVersion.
+	stmt.snapshotVersion = nil
 	// Clear the statement-owned map before rebuilding it to handle table ID swaps
 	// and avoid allocating a new map for every execution.
 	relateVersion := stmt.RelateVersion
@@ -220,7 +223,6 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 		}
 	}
 
-	stmt.snapshotVersion = nil
 	cacheEnabled := vars.EnablePreparedPlanCache
 	if isNonPrepared {
 		cacheEnabled = vars.EnableNonPreparedPlanCache
@@ -243,7 +245,7 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 	// step 6: initialize the tableInfo2UnionScan, which indicates which tables are dirty.
 	for _, tbl := range stmt.tbls {
 		tblInfo := tbl.Meta()
-		if tableHasDirtyContent(sctx.GetPlanCtx(), tblInfo) {
+		if plannerutil.TableHasDirtyContent(sctx.GetPlanCtx(), tblInfo) {
 			if vars.StmtCtx.TblInfo2UnionScan == nil {
 				vars.StmtCtx.TblInfo2UnionScan = make(map[*model.TableInfo]bool)
 			}
@@ -257,10 +259,14 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 // planCacheSnapshotVersions records the table revisions in the transaction's
 // original schema, before the session's MDL table overrides are applied.
 func planCacheSnapshotVersions(ctx context.Context, is infoschema.InfoSchema, stmt *PlanCacheStmt) map[int64]uint64 {
+	hasOverrides := false
 	for {
 		extended, ok := is.(*infoschema.SessionExtendedInfoSchema)
 		if !ok {
 			break
+		}
+		if extended.MdlTables != nil || extended.LocalTemporaryTables != nil {
+			hasOverrides = true
 		}
 		is = extended.InfoSchema
 	}
@@ -278,11 +284,19 @@ func planCacheSnapshotVersions(ctx context.Context, is infoschema.InfoSchema, st
 		return nil
 	}
 
-	versions := make(map[int64]uint64, len(stmt.tbls))
-	for i, tbl := range stmt.tbls {
+	for _, tbl := range stmt.tbls {
 		if tbl.Meta().IsView() || !tbl.Type().IsNormalTable() {
 			return nil
 		}
+	}
+	if !hasOverrides {
+		// Preprocessing already resolved every table by name in the transaction's
+		// original schema. Both parts of the cache key can read the same map.
+		return stmt.RelateVersion
+	}
+
+	versions := make(map[int64]uint64, len(stmt.tbls))
+	for i, tbl := range stmt.tbls {
 		snapshotTable, err := is.TableByName(ctx, stmt.dbName[i], tbl.Meta().Name)
 		if err != nil || snapshotTable.Meta().ID != tbl.Meta().ID {
 			return nil

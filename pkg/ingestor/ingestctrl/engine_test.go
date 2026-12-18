@@ -31,7 +31,9 @@ import (
 	"github.com/cockroachdb/pebble/sstable"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/google/uuid"
+	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/lightning/backend"
+	"github.com/pingcap/tidb/pkg/lightning/backend/kv"
 	"github.com/pingcap/tidb/pkg/lightning/common"
 	"github.com/pingcap/tidb/pkg/lightning/config"
 	"github.com/pingcap/tidb/pkg/lightning/log"
@@ -65,16 +67,102 @@ func TestAppendRowsSortedWithReusedKeyBuffer(t *testing.T) {
 		{Key: []byte("b"), Val: []byte("2"), RowID: common.EncodeIntRowID(1)},
 	}
 
+	w.Lock()
+	defer w.Unlock()
 	var expectedSize int64
 	for _, pair := range kvs {
 		require.NoError(t, w.appendRowsSorted([]common.KvPair{pair}))
 		expectedSize += int64(keyAdapter.EncodedLen(pair.Key, pair.RowID) + len(pair.Val))
 	}
 
-	meta, err := w.writer.Load().close()
+	meta, err := w.writer.close()
 	require.NoError(t, err)
 	require.Equal(t, int64(len(kvs)), meta.totalCount)
 	require.Equal(t, expectedSize, meta.totalSize)
+}
+
+func TestWriterConcurrentAppendFlush(t *testing.T) {
+	const rowCount = 128
+	ctx := context.Background()
+	w := &Writer{
+		engine: &Engine{
+			ctx:          ctx,
+			sstDir:       t.TempDir(),
+			sstMetasChan: make(chan metaOrFlush, rowCount),
+			keyAdapter:   common.NoopKeyAdapter{},
+			logger:       log.L(),
+		},
+		isKVSorted: true,
+		tikvCodec:  keyspace.CodecV1,
+	}
+	appendRow := func(i int) error {
+		rows := kv.MakeRowsFromKvPairs([]common.KvPair{{
+			Key: []byte(fmt.Sprintf("%08d", i)), Val: []byte("value"),
+		}})
+		return w.AppendRows(ctx, nil, rows)
+	}
+	require.NoError(t, appendRow(0))
+
+	// Start both goroutines while holding the mutex. The seeded row makes the
+	// first flush nonempty, and later appends run after that flush completes.
+	w.Lock()
+	ready := make(chan struct{}, 2)
+	firstFlushDone := make(chan struct{})
+	errs := make(chan error, 2)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		ready <- struct{}{}
+		if err := appendRow(1); err != nil {
+			errs <- err
+			return
+		}
+		<-firstFlushDone
+		for i := 2; i < rowCount; i++ {
+			if err := appendRow(i); err != nil {
+				errs <- err
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		ready <- struct{}{}
+		_ = w.EstimatedSize()
+		err := w.flush(ctx)
+		close(firstFlushDone)
+		if err != nil {
+			errs <- err
+			return
+		}
+		for range rowCount - 1 {
+			// Size estimates are read without taking the writer mutex.
+			_ = w.EstimatedSize()
+			if err := w.flush(ctx); err != nil {
+				errs <- err
+				return
+			}
+		}
+	}()
+	<-ready
+	<-ready
+	w.Unlock()
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	require.NoError(t, w.flush(ctx))
+
+	close(w.engine.sstMetasChan)
+	var totalCount, totalSize int64
+	for m := range w.engine.sstMetasChan {
+		totalCount += m.meta.totalCount
+		totalSize += m.meta.totalSize
+	}
+	require.EqualValues(t, rowCount, totalCount)
+	require.EqualValues(t, rowCount*(8+len("value")), totalSize)
 }
 
 func TestSSTWriterWriteKVsWithReusedKeyBuffer(t *testing.T) {

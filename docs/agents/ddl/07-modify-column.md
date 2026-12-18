@@ -101,6 +101,20 @@ Special-case: `VARCHAR` â†’ `CHAR` may start as `ModifyTypePrecheck` and then â€
 
 - Precheck path: `pkg/ddl/modify_column.go:precheckForVarcharToChar`
 
+## Masking-policy column restrictions
+
+- `MODIFY COLUMN` and `CHANGE COLUMN` reject changes to type, length, precision,
+  charset, or collation on columns with enabled or disabled masking policies.
+  Submission and initial owner execution both check the restriction. Resolved
+  charset and collation names are compared case-insensitively. Pure
+  `RENAME COLUMN` preserves policy bindings.
+- Standalone `CONVERT TO` checks at submission and owner execution. It rejects
+  actual charset or collation changes to public character columns bound to a
+  masking policy.
+- For combined `ALTER`, the owner checks `CONVERT TO` at publication. A preceding
+  `DROP COLUMN` makes its column non-public before the check, while a later drop
+  leaves its column in scope. A rejection rolls back the entire `ALTER`.
+
 ## Partition-column compatibility gate
 
 `ALTER TABLE ... MODIFY/CHANGE COLUMN` on a partition column is still handled by

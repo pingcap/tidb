@@ -6864,6 +6864,7 @@ ExplainFormatType:
 |	"TRUE_CARD_COST"
 |	"TIDB_JSON"
 |	"RU"
+|	identifier
 
 SavepointStmt:
 	"SAVEPOINT" Identifier
