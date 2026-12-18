@@ -747,6 +747,7 @@ func (w *worker) commitActiveJobStep(
 	schemaVer int64,
 	updateRawArgs bool,
 	runJobErr error,
+	panicked bool,
 ) (int64, error) {
 	job := jobW.Job
 	err := w.registerMDLInfo(job, schemaVer)
@@ -782,15 +783,15 @@ func (w *worker) commitActiveJobStep(
 	}
 	jobCtx.addUnSynced(job.ID)
 
-	// If error is non-retryable, we can ignore the sleep unless the job is
-	// rolling back or in a non-rollbackable state and must keep retrying.
+	// If error is non-retryable, we can ignore the sleep unless the job panicked
+	// and must retry, or is rolling back / in a non-rollbackable state.
 	retryableErr := runJobErr != nil && isRetryableJobError(runJobErr, job.ErrorCount)
 	if retryableErr {
 		metrics.RetryableErrorCount.WithLabelValues(runJobErr.Error()).Inc()
 	}
-	if retryableErr || (runJobErr != nil && (job.IsRollingback() || (job.State == model.JobStateRunning && !job.IsRollbackable()))) {
+	if retryableErr || panicked || (runJobErr != nil && (job.IsRollingback() || (job.State == model.JobStateRunning && !job.IsRollbackable()))) {
 		jobCtx.logger.Info("run DDL job failed, sleeps a while then retries it.",
-			zap.Duration("waitTime", GetWaitTimeWhenErrorOccurred()), zap.Error(runJobErr))
+			zap.Duration("waitTime", GetWaitTimeWhenErrorOccurred()), zap.Error(runJobErr), zap.Bool("panicked", panicked))
 		// wait a while to retry again. If we don't wait here, DDL will retry this job immediately,
 		// which may act like a deadlock.
 		select {
@@ -850,10 +851,15 @@ func chooseLeaseTime(t, maxv time.Duration) time.Duration {
 }
 
 // countForPanic records the error count for DDL job.
-func (w *worker) countForPanic(jobCtx *jobContext, job *model.Job) {
-	// If run DDL job panic, just cancel the DDL jobs.
-	if job.State == model.JobStateRollingback && !needsSchemaReadOnlyRollback(job) {
-		job.State = model.JobStateCancelled
+func (w *worker) countForPanic(jobCtx *jobContext, job *model.Job, entryState model.JobState) {
+	// Keep an already-persisted rollback job in JobStateRollingback so a
+	// transient panic does not abandon non-public schema cleanup on the first
+	// failure. If a running or cancelling step panicked after mutating
+	// job.State to JobStateRollingback in memory before commit, the step
+	// savepoint restores the pre-rollback entry job and RawArgs, so move to
+	// JobStateCancelling to re-enter rollback conversion cleanly.
+	if entryState == model.JobStateRollingback {
+		job.State = model.JobStateRollingback
 	} else {
 		job.State = model.JobStateCancelling
 	}
@@ -944,6 +950,7 @@ func (w *worker) runOneJobStep(
 	jobCtx *jobContext,
 	job *model.Job,
 ) (res runStepResult) {
+	entryState := job.State
 	prevStepOutcome := jobCtx.stepOutcome
 	jobCtx.stepOutcome = nil
 	defer func() {
@@ -954,7 +961,7 @@ func (w *worker) runOneJobStep(
 		func() {
 			res.panicked = true
 			if !jobCtx.inInnerRunOneJobStep {
-				w.countForPanic(jobCtx, job)
+				w.countForPanic(jobCtx, job, entryState)
 			}
 		}, false)
 
