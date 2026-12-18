@@ -1463,21 +1463,152 @@ where
         if self.kv_client_closed.load(Ordering::Acquire) {
             return Err(crate::Error::StringError("rpc client is closed".to_owned()));
         }
-        if let Some(cached) = self
-            .kv_client_cache
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(address)
-        {
-            if !cached.client.is_idle() && !cached.client.is_closed() {
-                return Ok(Arc::clone(&cached.shared));
-            }
+        if let Some(cached) = self.cached_kv_client(address) {
+            return Ok(cached);
         }
         // A dial is the cold path: behind one box, its future is not part of
         // every routed request's.
         Box::pin(self.kv_client_with_store_type_entry(address, crate::store::EndpointType::TiKv))
             .await
             .map(|(_, shared)| shared)
+    }
+
+    /// The live client cached for `address` (client-go `getConnPool`'s map
+    /// hit), `None` when it must be dialled again.
+    fn cached_kv_client(&self, address: &str) -> Option<Arc<dyn KvClient + Send + Sync>> {
+        let cache = self
+            .kv_client_cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cached = cache.get(address)?;
+        (!cached.client.is_idle() && !cached.client.is_closed()).then(|| Arc::clone(&cached.shared))
+    }
+
+    /// The route to `target_peer` through `physical` (the target itself, or a
+    /// forwarding proxy), as client-go fills an `RPCContext`.
+    #[allow(clippy::too_many_arguments)]
+    fn route_through(
+        region: RegionWithLeader,
+        kv_client: Arc<dyn KvClient + Send + Sync>,
+        target_peer: metapb::Peer,
+        target: crate::region_cache::RouteTarget,
+        physical_store_id: StoreId,
+        physical_endpoint_type: crate::store::EndpointType,
+        physical_address: crate::store::StoreAddr,
+        forwarded_host: Option<crate::store::StoreAddr>,
+    ) -> RegionStore {
+        let mut route = RegionStore::new(region, kv_client)
+            .with_target(physical_address)
+            .with_physical_store(physical_store_id, physical_endpoint_type)
+            .with_target_peer(target_peer)
+            .with_access_index(target.access_index)
+            .with_resource_control_access_location_type(target.access_location)
+            .with_store_token_count(target.token_count);
+        if let Some(health_status) = target.health_status {
+            route = route.with_health_status(health_status);
+        }
+        if let Some(forwarded_host) = forwarded_host {
+            route = route.with_forwarded_host(forwarded_host);
+        }
+        route
+    }
+
+    /// client-go `RegionCache.GetTiKVRPCContext` for the route almost every
+    /// request takes: the cached region's leader, its store resolved and
+    /// reachable, its connection open, all read without waiting. It is
+    /// [`ReplicaRouting::route_replica`]'s answer for the inputs it accepts,
+    /// and gives `region` back for every other input, which `route_replica`
+    /// then routes. It accepts only inputs on which `route_replica` reaches
+    /// its final leader branch (or its forced-leader branch) and
+    /// `route_leader_resolved` builds the route without a proxy:
+    /// - forwarding disabled (no proxy, `source_forwarding_exhausted` false);
+    /// - a leader read, not stale (after NextGen's `for_source_build`), so not
+    ///   the stale/mixed/follower selection below the leader branch;
+    /// - a leader peer whose store the cache has resolved (the
+    ///   `leader_store_state` it would load is the one read here);
+    /// - unless the forced-leader branch applies (it routes to the leader
+    ///   before any other check), none of the leader branch's detours: the
+    ///   mixed fallback (`source_leader_needs_mixed_fallback`), a busy
+    ///   leader under a read's busy threshold (`is_server_busy` or an
+    ///   estimated wait above it, the busy branch's own test; a leader that
+    ///   is not busy falls through it to the leader) and the busy-leader
+    ///   probe (`!leader_only && should_probe_busy_leader`);
+    /// - the leader store and its connection cached (`route_target`'s and
+    ///   `shared_kv_client_with_listener`'s cache hits).
+    pub(crate) fn cached_leader_route(
+        &self,
+        region: RegionWithLeader,
+        config: &ReplicaReadConfig,
+        selector_state: &ReplicaSelectorState,
+        is_read_request: bool,
+    ) -> std::result::Result<RegionStore, RegionWithLeader> {
+        let (read_type, stale_read, configured_busy_threshold_ms) = if cfg!(feature = "nextgen") {
+            (ReplicaReadType::Leader, false, 0)
+        } else {
+            (config.read_type, config.stale_read, config.busy_threshold_ms)
+        };
+        if self.enable_forwarding
+            || !matches!(read_type, ReplicaReadType::Leader)
+            || stale_read
+            || self.kv_client_closed.load(Ordering::Acquire)
+        {
+            return Err(region);
+        }
+        let Some(leader) = region.leader.as_ref() else {
+            return Err(region);
+        };
+        let busy_threshold_ms = if selector_state.busy_threshold_disabled() {
+            0
+        } else {
+            configured_busy_threshold_ms
+        };
+        let Some(Ok((leader_liveness, leader_epoch_stale))) =
+            self.region_cache.cached_leader_store_state(&region.ver_id(), leader.store_id)
+        else {
+            return Err(region);
+        };
+        let forced = !leader_epoch_stale
+            && selector_state.should_force_leader(leader.id)
+            && leader_liveness == Some(StoreLiveness::Reachable);
+        if !forced
+            && (source_leader_needs_mixed_fallback(
+                false,
+                leader_epoch_stale,
+                leader_liveness,
+                selector_state,
+                leader.id,
+            ) || (is_read_request
+                && busy_threshold_ms != 0
+                && (selector_state.is_server_busy(leader.id)
+                    || self.region_cache.estimated_store_wait(leader.store_id)
+                        > Some(Duration::from_millis(u64::from(busy_threshold_ms)))))
+                || (!config.leader_only && selector_state.should_probe_busy_leader(leader.id)))
+        {
+            return Err(region);
+        }
+        let Some(Ok(target)) =
+            self.region_cache.cached_route_target(&region, leader, &self.zone_label)
+        else {
+            return Err(region);
+        };
+        let Some(kv_client) = self.cached_kv_client(&target.address) else {
+            return Err(region);
+        };
+        let leader = leader.clone();
+        let (store_id, endpoint_type, address) =
+            (target.store_id, target.endpoint_type, target.address.clone());
+        Ok(Self::route_through(
+            region,
+            kv_client,
+            leader,
+            target,
+            store_id,
+            endpoint_type,
+            address,
+            None,
+        )
+        .with_source_leader_read()
+        .with_busy_threshold(busy_threshold_ms))
     }
 
     /// Builds the physical route selected by `internal/locate` state.
@@ -1534,28 +1665,24 @@ where
                         proxy.id,
                         crate::store::EndpointType::from_store(&proxy),
                         crate::store::StoreAddr::new(&proxy.address),
-                        Some(target.address),
+                        Some(target.address.clone()),
                     )
                 }
-                None => (target.store_id, target.endpoint_type, target.address, None),
+                None => (target.store_id, target.endpoint_type, target.address.clone(), None),
             };
         let kv_client = self
             .shared_kv_client_with_listener(&physical_address)
             .await?;
-        let mut route = RegionStore::new(region, kv_client)
-            .with_target(physical_address)
-            .with_physical_store(physical_store_id, physical_endpoint_type)
-            .with_target_peer(target_peer)
-            .with_access_index(target.access_index)
-            .with_resource_control_access_location_type(target.access_location)
-            .with_store_token_count(target.token_count);
-        if let Some(health_status) = target.health_status {
-            route = route.with_health_status(health_status);
-        }
-        if let Some(forwarded_host) = forwarded_host {
-            route = route.with_forwarded_host(forwarded_host);
-        }
-        Ok(route)
+        Ok(Self::route_through(
+            region,
+            kv_client,
+            target_peer,
+            target,
+            physical_store_id,
+            physical_endpoint_type,
+            physical_address,
+            forwarded_host,
+        ))
     }
 
     async fn request_store_liveness(&self, route: &RegionStore) -> StoreLiveness {
@@ -1762,12 +1889,20 @@ where
         selector_state: &ReplicaSelectorState,
         is_read_request: bool,
     ) -> impl Future<Output = Result<RegionStore>> + Send {
-        // Boxed: `route_replica`'s state (the replica selection, the store
-        // and client lookups) held inline cost every statement 2.6 KB of
-        // stack (a point select 52,744 bytes against 50,120), where
-        // client-go's selector lives on the heap. One allocation per routed
-        // request until the leader route is a plain function.
-        Box::pin(self.route_replica(region, config, selector_state, is_read_request))
+        // The leader route every write and most reads take is a plain
+        // function (client-go `GetTiKVRPCContext`); any other route is
+        // `route_replica`'s, boxed: its state (the replica selection, the
+        // store and client lookups) held inline cost every statement 2.6 KB
+        // of stack, where client-go's selector lives on the heap.
+        match self.cached_leader_route(region, config, selector_state, is_read_request) {
+            Ok(route) => futures::future::Either::Left(std::future::ready(Ok(route))),
+            Err(region) => futures::future::Either::Right(Box::pin(self.route_replica(
+                region,
+                config,
+                selector_state,
+                is_read_request,
+            ))),
+        }
     }
 
     fn region_for_key(&self, key: &Key) -> impl Future<Output = Result<RegionWithLeader>> + Send {
