@@ -85,8 +85,8 @@ Each milestone is one commit or a short series that compiles and passes on its o
 - [x] Milestone 0: baseline counts and byte budgets; `allocation_sites_of_a_statement` (ignored test in `tests_allocation_budget.rs`) lists a statement's allocation sites.
 - [x] Milestone 1a: process-list plan renderers shared (the plan digest needs no change, see Surprises).
 - [x] Milestone 1b: resource-group tag encoded directly (5 allocations to 1 per request); interceptor function held inline. Open: the interceptor chain's `Arc<Vec>` (2 per snapshot read) and the call and Top SQL interceptors (1 each per statement).
-- [ ] Milestone 1: shared block, reuse-if-unique, stale-writer test.
-- [ ] Milestone 2: session-owned record stack; phases without `Arc<Mutex>`.
+- [ ] Milestone 1: shared block, reuse-if-unique, stale-writer test. Handed off 2026-12-18 to Part E1 of `rust/docs/go-shaped-hot-path-execplan.md` (prepared statements reuse executor and statement state).
+- [ ] Milestone 2: session-owned record stack; phases without `Arc<Mutex>`. Handed off with Milestone 1.
 - [ ] Milestone 3: `StatementFacts`; `ProcessPlanInfo` shared fields.
 - [ ] Milestone 4: typed session variables on the publish path.
 - [ ] Milestone 5: one testbed measurement and profile.
@@ -110,6 +110,7 @@ Each milestone is one commit or a short series that compiles and passes on its o
 - 2026-12-18 (plan review): the door and `begin_statement_observation` both built KV-context state; the block is created once at the door and adopted.
 - 2026-12-18 (plan review): reuse is measured before it is relied on (Milestone 1 records the rate); one allocation per statement is the guaranteed part of the win, reuse is a bonus.
 - 2026-12-18 (plan review): Milestone 4 (typed variables) depends on nothing above and can land first or in parallel.
+- 2026-12-18 (user): the statement-lifecycle reuse (Milestones 1 and 2) moves to Part E1 of the hot-path ExecPlan, which starts from Go's point-get executor cache, so one plan owns the reuse contract.
 - 2026-12-18 (after Milestone 0): order by measured allocations, not by the profile's inclusive time: plan facts (1a) and KV tagging (1b) before the lifecycle block (1).
 
 
