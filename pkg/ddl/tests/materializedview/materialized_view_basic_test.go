@@ -164,6 +164,19 @@ func TestCreateMaterializedViewValidationCoverage(t *testing.T) {
 	err = tk.ExecToErr("create materialized view mv_missing_count_column (a, cnt_b, cnt) as select a, count(b), count(1) from t_mv_missing_column group by a")
 	require.ErrorContains(t, err, "does not contain column b")
 
+	t.Run("AVG floating-point scale", func(t *testing.T) {
+		tk := newMViewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table t_mv_avg_float (a int not null, f float not null, d double not null, fp float(24) not null, f2 float(8,2) not null, d2 double(8,2) not null, f0 float(8,0) not null, d0 double(8,0) not null)")
+		tk.MustExec("create materialized view log on t_mv_avg_float (a, f, d, fp, f2, d2, f0, d0)")
+		for _, col := range []string{"f2", "d2", "f0", "d0"} {
+			err := tk.ExecToErr(fmt.Sprintf("create materialized view mv_avg_%s (a, av, s, n) as select a, avg(%s), sum(%s), count(*) from t_mv_avg_float group by a", col, col, col))
+			require.ErrorContains(t, err, "AVG does not support FLOAT(M,D) or DOUBLE(M,D)", col)
+		}
+		tk.MustExec("create materialized view mv_avg_float (a, avf, sf, avd, sd, avp, sp, n) as select a, avg(f), sum(f), avg(d), sum(d), avg(fp), sum(fp), count(*) from t_mv_avg_float group by a")
+		tk.MustExec("create materialized view mv_sum_float (a, sf2, sd2, sf0, sd0, n) as select a, sum(f2), sum(d2), sum(f0), sum(d0), count(*) from t_mv_avg_float group by a")
+	})
+
 	t.Run("decimal AVG physical precision", func(t *testing.T) {
 		tk.MustExec("set div_precision_increment=4")
 		tk.MustExec("create table t_mv_decimal_avg (a int not null, b decimal(65,30))")

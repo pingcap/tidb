@@ -1870,10 +1870,12 @@ func validateCreateMaterializedViewQuery(
 				if aggFunc == ast.AggFuncAvg {
 					baseColType := baseCol.GetType()
 					switch baseColType {
-					case mysql.TypeTiny, mysql.TypeShort, mysql.TypeInt24, mysql.TypeLong, mysql.TypeLonglong, mysql.TypeNewDecimal,
-						mysql.TypeFloat, mysql.TypeDouble:
-						// Supported AVG inputs. Floating-point AVG follows the
-						// existing approximate floating-point SUM semantics.
+					case mysql.TypeTiny, mysql.TypeShort, mysql.TypeInt24, mysql.TypeLong, mysql.TypeLonglong, mysql.TypeNewDecimal:
+					case mysql.TypeFloat, mysql.TypeDouble:
+						// A fixed-scale floating-point SUM is rounded before the next FAST refresh.
+						if baseCol.GetDecimal() != types.UnspecifiedLength {
+							return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW AVG does not support FLOAT(M,D) or DOUBLE(M,D)")
+						}
 					default:
 						return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
 							fmt.Sprintf("CREATE MATERIALIZED VIEW AVG does not support column type %d", baseColType),
