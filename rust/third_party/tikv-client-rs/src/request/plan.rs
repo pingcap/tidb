@@ -45,7 +45,6 @@ use crate::retry::{
     BO_STALE_CMD, BO_TIFLASH_RPC, BO_TIFLASH_SERVER_BUSY, BO_TIKV_DISK_FULL, BO_TIKV_RPC,
     BO_TIKV_SERVER_BUSY, BO_TXN_LOCK_FAST,
 };
-use crate::stats::tikv_stats;
 use crate::store::CommandType;
 use crate::store::HasRegionError;
 use crate::store::HasRegionErrors;
@@ -668,7 +667,9 @@ impl<Req: KvRequest> Dispatch<Req> {
             );
         }
         let started_at = Instant::now();
-        let stats = tikv_stats(self.request.label());
+        // The request's own counter and timer share the send's clock reads
+        // (`started_at`, `rpc_duration`) rather than taking their own.
+        let stats = crate::stats::tikv_stats_with_start(self.request.label(), started_at);
         // client-go's resource-control interceptor writes the penalty and
         // priority into the request it sends; the transport applies them to
         // the one copy it makes, so the plan's request is not copied here.
@@ -959,7 +960,7 @@ impl<Req: KvRequest> Dispatch<Req> {
                 health_status.record_client_side_latency(rpc_duration);
             }
         }
-        let result = stats.done(result);
+        let result = stats.done_with_elapsed(result, rpc_duration);
         result.and_then(|r| {
             let mut response = *r
                 .downcast()
