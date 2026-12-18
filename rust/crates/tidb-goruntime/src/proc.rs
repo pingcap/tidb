@@ -770,6 +770,72 @@ pub fn maybe_grow<R>(red_zone: usize, stack_size: usize, callback: impl FnOnce()
     stacker::maybe_grow(red_zone, stack_size, callback)
 }
 
+/// The deepest stack `f` used, in bytes below this call: the measurement
+/// behind the per-statement stack budgets (`tidb-session`'s
+/// `statements_stay_within_their_stack_budgets`).
+///
+/// Go passes pointers and its frames are small; here a function's frame
+/// holds every by-value temporary of every branch the compiler inlined into
+/// it (128-byte errors, 600-byte requests, whole inner futures), and one KV
+/// request once walked ~145 KB of stack. Nothing else shows that: the
+/// allocation budgets pass, and a profile spreads the cost over copies,
+/// cache misses and page faults.
+///
+/// The unused stack below the caller is painted, `f` runs, and the lowest
+/// repainted word is where it reached. On a goroutine the bounds are its own
+/// stack's; elsewhere the thread's. At most `STACK_PAINT_MAX` bytes are
+/// painted, so a deeper use reports that much.
+#[inline(never)]
+pub fn stack_used_by<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    const PATTERN: u64 = 0xA5C3_5A3C_A5C3_5A3C;
+    const WORD: usize = std::mem::size_of::<u64>();
+    // Below this frame and the red zone, and clear of the guard page.
+    const SKIP: usize = 1024;
+    const GUARD: usize = 64 * 1024;
+    const STACK_PAINT_MAX: usize = 16 << 20;
+    let marker = 0_u8;
+    let sp = std::ptr::addr_of!(marker) as usize;
+    let running = running();
+    let remaining = if running.is_null() {
+        stacker::remaining_stack().unwrap_or(0)
+    } else {
+        // SAFETY: the running goroutine's state outlives this call.
+        let (limit, base) = unsafe { (*running).stack };
+        if sp > limit && sp <= base { sp - limit } else { stacker::remaining_stack().unwrap_or(0) }
+    };
+    let top = (sp - SKIP) & !(WORD - 1);
+    let window = remaining.saturating_sub(SKIP + GUARD).min(STACK_PAINT_MAX) & !(WORD - 1);
+    if window == 0 {
+        return (f(), 0);
+    }
+    let low = top - window;
+    // Downwards, as the stack grows: a thread stack the OS extends on demand
+    // is extended page by page.
+    let mut at = top;
+    while at > low {
+        at -= WORD;
+        // SAFETY: [low, top) is this stack's unused part: below this frame,
+        // above its guard; nothing live is there, and whatever runs later
+        // writes before it reads.
+        unsafe { std::ptr::write_volatile(at as *mut u64, PATTERN) };
+    }
+    let result = std::hint::black_box(f());
+    let mut reached = low;
+    // SAFETY: as above; `f` returned, so the range is unused again.
+    while reached < top && unsafe { std::ptr::read_volatile(reached as *const u64) } == PATTERN {
+        reached += WORD;
+    }
+    (result, top - reached)
+}
+
+/// Runs `f` on a new stack of `bytes` (with a guard page below it), on the
+/// calling thread. With `bytes` just under what [`stack_used_by`] reported
+/// for `f`, it overflows at its deepest point, where a debugger reads the
+/// frames of that chain (`rust/scripts/stack-chain.sh`).
+pub fn on_new_stack<R>(bytes: usize, f: impl FnOnce() -> R) -> R {
+    stacker::grow(bytes, f)
+}
+
 /// Go `time.Sleep`.
 #[track_caller]
 pub fn sleep(duration: std::time::Duration) {
@@ -3252,6 +3318,30 @@ mod tests {
         .unwrap()
         .join()
         .unwrap();
+    }
+
+    /// A function that keeps `bytes` of stack live across a call.
+    #[inline(never)]
+    fn use_stack(bytes: usize) -> u8 {
+        let mut buffer = vec![0_u8; 0];
+        let mut frame = [0_u8; 4096];
+        frame[0] = bytes as u8;
+        buffer.push(std::hint::black_box(&mut frame)[0]);
+        if bytes > 4096 { use_stack(bytes - 4096).wrapping_add(buffer[0]) } else { buffer[0] }
+    }
+
+    /// The stack budgets' measurement: what a call used, on a plain thread
+    /// and on a goroutine's own stack.
+    #[test]
+    fn stack_used_by_reports_how_deep_a_call_went() {
+        let check = || {
+            let (_, shallow) = stack_used_by(|| use_stack(4096));
+            let (_, deep) = stack_used_by(|| use_stack(64 * 4096));
+            assert!(shallow < 32 * 1024, "{shallow} bytes for one 4 KB frame");
+            assert!((64 * 4096..2 * 64 * 4096).contains(&deep), "{deep} bytes for 64 frames of 4 KB");
+        };
+        check();
+        spawn(4 * STACK, check).unwrap().join().unwrap();
     }
 
     /// How many pooled stacks there are of `size`.

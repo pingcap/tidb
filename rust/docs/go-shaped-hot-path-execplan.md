@@ -455,6 +455,34 @@ Review of this plan (2026-12-18):
 - [ ] D4 locks and shared counts per statement (B1).
 - [ ] D5 DML executors profiled and fixed.
 - [ ] D6 adaptive idle spin.
+- [x] D8 goroutine stacks from a global pool (2026-12-18, build sp1 = e2
+  plus this). Go's `stackpool` behind the per-worker cache. sysbench at 256
+  threads: page faults 18.4 -> 0.1 per write transaction, system CPU 537 ->
+  369 us (Go 293), user 1,950 -> 1,833 (Go 1,577), voluntary switches 6.3
+  -> 4.3; write_only 30.3k / 35.3k -> 31.9k / 38.8k QPS at 64 / 256 threads
+  (e2 rerun in the same chain: 31.1k / 34.1k), read_write 35.3k / 37.6k ->
+  36.3k / 43.6k (Go 39.4k / 45.7k).
+- [x] D9 guards for what the allocation budgets cannot see (2026-12-18):
+  `statements_stay_within_their_stack_budgets` (tidb-session; stack per
+  statement shape by painting, `tidb_goruntime::proc::stack_used_by`:
+  point select 49.8 KB, index read 146.5 KB, autocommit update 179.6 KB, a
+  sysbench-style write transaction 265.5 KB), `rust/scripts/stack-chain.sh`
+  (each frame of a statement's deepest chain, from an overflow under lldb:
+  the update's 180 KB is `commit_txn` 40.8 KB + `execute_commit` 36.1 KB +
+  `commit_mutations` 23.2 KB + smaller ones),
+  `rust/scripts/stack-frame-audit.py` (frame sizes in a binary), and the
+  per-transaction system table for every testbed comparison (user and
+  system CPU, page faults, context switches, batch size; tools in
+  `tidb-wt/bench/testbed`, README there).
+- [ ] D10 frames of the write path. Done: `BatchCommandRequest::
+  from_store_request` converts in a function per request type (16.8 KB of
+  slots -> under 1 KB), `KvRpcClient::send_request` keeps only the batch
+  hot path (closed pool, full queue, timeout, unary and debug paths in
+  functions of their own), the ResolveLock collapse path is out of
+  `dispatch_without_bg_cancel`, a fan-out shard's future is boxed once
+  before its context wrappers (`single_plan_handler` 39 KB -> 21 KB of
+  slots). Open: `commit_txn`, `execute_commit`, `commit_mutations`, the
+  pessimistic lock layers (17-31 KB each), the 128-byte `Error`.
 - [x] E0 measurement base (2026-12-18).
   Allocations per transaction under sysbench at 64 threads (jemalloc
   `nrequests` with the `stats` feature in a measurement-only build, minus
@@ -472,14 +500,15 @@ Review of this plan (2026-12-18):
   was dropped: the session overlay (local temporary tables) and
   cross-session plan sharing make it unsafe for ~0.5%.
 - [ ] E1 prepared executor and statement-state reuse (Go PointGetExecutorCache first).
-- [ ] E2 thin client transport. Built: the embedder drives `h2` directly
+- [x] E2 thin client transport (measured 2026-12-18: +1-3% on reads,
+  nothing on writes, see Surprises). Built: the embedder drives `h2` directly
   (one connection task with grpc-go's keepalive; unary bodies written in
   the call's own future; redial when the connection ends), and
   BatchCommands writes and reads a raw stream itself
   (`tikv_client::go::grpc_stream`: framing, flow control, gzip responses,
   trailers to status), requests published while it opens held and written
   first. Tests: window edge both ways, redial after a dropped connection,
-  mutual TLS; open: keepalive timeout, mid-stream reset. Measurement pending.
+  mutual TLS, keepalive timeout, stream recovery after a dropped connection.
 - [ ] E3 copies, reference counts and locks.
 - [ ] E4 one request sender for every command.
 - [ ] E5 per-statement arenas (only if E0 and the post-E3 profile call for it).
@@ -576,6 +605,55 @@ Review of this plan (2026-12-18):
   for hours (`cpu.stat`: 248 of 250 periods throttled; Go's pod: 0). Check
   the container's idle CPU and `nr_throttled` before trusting a number, and
   run one measurement at a time against the test instance.
+
+- 2026-12-18 (evening), the write gap by measurement, sysbench write_only
+  at 256 threads, per transaction, normalised to the pod's 14.2 cores
+  (`/proc/<pid>/stat` user and system ticks around 20 s of load; scripts
+  `usys.sh`, `flt.sh`, `thr.sh` in the session scratchpad): Rust (build
+  e2) 1,950 us user + 537 us system at 5.7k TPS; Go 1,577 + 293 at 7.3k.
+  Batching is not the cause: Rust sends 11.5-13 requests per BatchCommands
+  message and 1.3-1.45 messages per transaction, Go 5.7 and 2.8 (16.7 and
+  16.3 KV requests per transaction). Context switches per transaction:
+  Rust 6.3 voluntary and 1.7 involuntary over 190 threads, Go 1.2 and 0.1
+  over 24. By thread class: the 15 goroutine workers 1,917 user + 481
+  system, 1.5 voluntary; the two tokio threads (PD/TSO, timers) 81 us of
+  CPU but 3.5 voluntary and 0.9 involuntary switches.
+- Page faults: Rust 104,500 minor faults per second (18.4 per
+  transaction), Go 2 per second. `perf record -e page-faults:u -g`
+  (allowed at perf_event_paranoid 2): 88% in the client's per-region helper
+  goroutines (`GoSet::spawn`), on stacks mapped anew: a worker's stack cache
+  held 32 and unmapped the rest, and helpers end and start in bursts (a
+  batch response completes a dozen). Fixed by Go's global stack pool
+  (commit "goruntime: a worker's full stack cache gives its stacks to a
+  global pool"); build sp1 measures it.
+- Stack frames on the write path are far larger than Go's (true frame
+  sizes from the binary, `memtrace/frames.sh`): `pessimistic_lock_impl`
+  30.8 KB, `commit_txn` 22.9 KB, `pessimistic_lock_impl_with_retry_owner`
+  21.8 KB, `prewrite_with_retry_owner` 20.8 KB, `execute_commit` 18.5 KB,
+  `KvRpcClient::dispatch_without_bg_cancel` 17.7 KB (entered by every KV
+  request), `execute_pessimistic_lock_request` 16.9 KB,
+  `commit_secondary_in_background` 15.7 KB, `single_plan_handler` 13.8 KB,
+  the four `lock_keys_*` layers ~11 KB each: one lock request descends
+  ~145 KB of stack. The optimized IR's stack slots (`allocas.py` over
+  `--emit=llvm-ir`) show what fills them: one slot per `?`/`map_err` site
+  for the 128-byte `Error` (47 in `send_request`), per-arm request copies
+  (`BatchCommandRequest::from_store_request`: 29 arms, 16.8 KB, inlined
+  into the dispatch), batch entries (7 x 712 bytes), and whole inner
+  futures built on the stack before they move into the state (4 x 4.9 KB
+  in `single_plan_handler`). This is where the copy row (+114 us against
+  Go), part of the request layer's self time (+219) and the helper
+  goroutines' faults come from; D1's boxed futures did not touch it.
+- CPU categories per write transaction, Rust user-only against Go (its
+  rows include kernel time), from one profile each (`cat.py`): request and
+  transaction layer 358 vs 139, drop 200 vs 0 (Go GC 88), session/server/
+  observability 409 vs 260 (the e2 tree predates the latest observability
+  commits), copies 157 vs 43, std 117 vs 54, PD client 68 vs 20, batch
+  connection 63 vs 33; Rust ahead on scheduler/runtime (182 vs 542),
+  allocation (107 vs 148), protobuf (20 vs 52), planner (44 vs 70).
+- E2 measured (build e2 against f2, 64/256 threads): point select 81.6k /
+  104.5k vs 79.2k / 103.5k, read_only 47.7k / 51.5k vs 47.1k / 49.9k,
+  read_write 35.3k / 37.6k vs 35.3k / 38.0k, write_only 30.3k / 35.3k vs
+  30.3k / 35.1k: +1-3% on reads, nothing on writes, inside the spread.
 
 ## Decision Log
 

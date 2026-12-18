@@ -1114,15 +1114,29 @@ impl BatchCommandRequest {
         patch: Option<&super::ResourceControlPatch>,
     ) -> Option<Self> {
         let request = request.as_any();
+        // client-go `ToBatchCommandsRequest` switches on the request's type
+        // once; here the type is read once and each arm's copy is made in a
+        // function of its own. Inlined, the arms' copies each kept a stack
+        // slot in the caller (29 requests of 300-630 bytes: 15 KB of stack
+        // in every dispatch, most of the page faults of a client goroutine
+        // on a new stack).
+        let type_id = std::any::Any::type_id(request);
         macro_rules! contextual_request_variant {
             ($($variant:ident($type:ty)),+ $(,)?) => {
-                $(if let Some(request) = request.downcast_ref::<$type>() {
-                    let mut request = request.clone();
-                    if let Some(patch) = patch {
-                        super::Request::apply_resource_control_patch(&mut request, patch);
+                $(if type_id == std::any::TypeId::of::<$type>() {
+                    #[inline(never)]
+                    fn convert(
+                        request: &$type,
+                        patch: Option<&super::ResourceControlPatch>,
+                    ) -> BatchCommandRequest {
+                        let mut request = request.clone();
+                        if let Some(patch) = patch {
+                            super::Request::apply_resource_control_patch(&mut request, patch);
+                        }
+                        super::request::fill_context_default_request_origin(&mut request.context);
+                        BatchCommandRequest::$variant(request)
                     }
-                    super::request::fill_context_default_request_origin(&mut request.context);
-                    return Some(Self::$variant(request));
+                    return request.downcast_ref::<$type>().map(|request| convert(request, patch));
                 })+
             };
         }

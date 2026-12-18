@@ -1857,9 +1857,13 @@ where
                 clone.set_snapshot_retry_owner(owner);
             }
             let permits = permits.clone();
+            // The shard's work goes to the heap once, before the context
+            // wrappers and the spawn: each of them moves what it is given,
+            // and by value that was this ~5 KB future four more times per
+            // shard.
             join_set.spawn(crate::trace::inherit_trace_context(
                 crate::async_util::inherit_background_rpc_context(
-                    crate::trace::inherit_client_spans(async move {
+                    crate::trace::inherit_client_spans(Box::pin(async move {
                         let mut backoff = backoff;
                         let first = match Self::send_shard_first(&pd_client, &mut clone, &region, &backoff, Some(&permits), first_pass).await {
                             ShardFirst::Done(result) => return (idx, (result, backoff)),
@@ -1880,7 +1884,7 @@ where
                         )
                         .await;
                         (idx, (result, backoff))
-                    }),
+                    })),
                 ),
             ));
         }

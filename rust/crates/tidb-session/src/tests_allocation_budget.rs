@@ -45,6 +45,134 @@ fn measure(runs: u64, mut run: impl FnMut()) -> (u64, u64) {
     )
 }
 
+/// The deepest stack each statement shape uses on the session's thread, in
+/// bytes: planning, execution, and the KV client's request path, which the
+/// session polls on its own stack.
+///
+/// Go's frames are small (it passes pointers); a Rust frame holds every
+/// by-value temporary of every branch inlined into it, and nothing else
+/// measured that: with the allocation budgets green, one KV request walked
+/// ~145 KB of stack (`KvRpcClient` dispatch 17 KB, the pessimistic lock
+/// layers 11-31 KB each), which cost page faults on every new goroutine
+/// stack, copies, and cache misses. A budget here fails when a change adds
+/// a large value to a hot path's frames; `rust/scripts/stack-slot-audit.py`
+/// then lists the frames' slots by function.
+#[test]
+fn statements_stay_within_their_stack_budgets() {
+    tidb_logutil::set_level("info").unwrap();
+    let mut session = Session::new();
+    session
+        .run("create table t (id int primary key, c1 int, c2 int, c3 int, c4 int, c5 int, key k2 (c2))")
+        .unwrap();
+    for id in 1..=20 {
+        session
+            .run(&format!("insert into t values ({id}, {id}, {}, {id}, {id}, {id})", id % 7))
+            .unwrap();
+    }
+    let mut report = String::new();
+    let mut over = false;
+    let mut check = |session: &mut Session, what: &str, budget: usize, run: &mut dyn FnMut(&mut Session)| {
+        for _ in 0..3 {
+            run(session);
+        }
+        let used = (0..5).map(|_| tidb_goruntime::proc::stack_used_by(|| run(session)).1).max().unwrap_or(0);
+        over |= used > budget;
+        report.push_str(&format!("{used:>8} B (budget {budget}) {what}\n"));
+    };
+    // (statement, budget in bytes)
+    let cases: [(&str, usize); 6] = [
+        ("select c1 from t where id = 3", STACK_BUDGETS[0]),
+        ("select c1 from t where c2 = 3", STACK_BUDGETS[1]),
+        ("select count(*) from t where c2 between 1 and 4", STACK_BUDGETS[2]),
+        ("update t set c1 = c1 + 1 where id = 4", STACK_BUDGETS[3]),
+        ("update t set c2 = c2 + 1 where id = 5", STACK_BUDGETS[4]),
+        ("insert into t values (100, 1, 1, 1, 1, 1) on duplicate key update c1 = c1 + 1", STACK_BUDGETS[5]),
+    ];
+    for (sql, budget) in cases {
+        check(&mut session, sql, budget, &mut |session| drop(session.run(sql).unwrap()));
+    }
+    // sysbench's write transaction: pessimistic locks, then two-phase commit.
+    check(&mut session, "begin; update (index); update; delete; insert; commit", STACK_BUDGETS[6], &mut |session| {
+        for sql in [
+            "begin",
+            "update t set c2 = c2 + 1 where id = 6",
+            "update t set c3 = c3 + 1 where id = 7",
+            "delete from t where id = 8",
+            "insert into t values (8, 8, 1, 8, 8, 8)",
+            "commit",
+        ] {
+            session.run(sql).unwrap();
+        }
+    });
+    // The binary protocol's cached executions.
+    for (sql, budget) in [
+        ("select c1 from t where id = ?", STACK_BUDGETS[7]),
+        ("update t set c1 = c1 + 1 where id = ?", STACK_BUDGETS[8]),
+    ] {
+        let prepared = session.prepare_stmt(sql).unwrap();
+        let values = [tidb_param::PreparedValue::SignedLongLong(3)];
+        check(&mut session, &format!("prepared: {sql}"), budget, &mut |session| {
+            session.execute_prepared_stmt(&prepared, &values).unwrap();
+        });
+    }
+    eprintln!("{report}");
+    assert!(!over, "a statement exceeds its stack budget:\n{report}");
+}
+
+/// The frames of a statement's deepest call chain (not run by default):
+///
+///     rust/scripts/stack-chain.sh 'update t set c1 = c1 + 1 where id = 4'
+///
+/// `TRACE_SQL` is the measured unit, statements separated by `;`;
+/// `TRACE_SETUP` runs first. The test prints the stack the unit used and
+/// then, with `STACK_CHAIN_OVERFLOW` set, runs it once more on a stack
+/// `STACK_CHAIN_MARGIN` bytes (default 2048) too small: the overflow is at
+/// the deepest point, and the script's debugger prints each frame there with
+/// its size.
+#[test]
+#[ignore = "diagnostic: lists a statement's deepest call chain"]
+fn stack_chain_of_a_statement() {
+    tidb_logutil::set_level("info").unwrap();
+    let mut session = Session::new();
+    session.run("create table t (id int primary key, c1 int, c2 int, c3 int, c4 int, c5 int, key k2 (c2))").unwrap();
+    for id in 1..=20 {
+        session.run(&format!("insert into t values ({id}, {id}, {}, {id}, {id}, {id})", id % 7)).unwrap();
+    }
+    for setup in std::env::var("TRACE_SETUP").unwrap_or_default().split(';').filter(|stmt| !stmt.trim().is_empty()) {
+        session.run(setup).unwrap();
+    }
+    let sql = std::env::var("TRACE_SQL").unwrap_or_else(|_| "select c1 from t where id = 3".to_owned());
+    let mut run = |session: &mut Session| {
+        for statement in sql.split(';').filter(|stmt| !stmt.trim().is_empty()) {
+            session.run(statement).unwrap();
+        }
+    };
+    for _ in 0..3 {
+        run(&mut session);
+    }
+    let used = (0..5).map(|_| tidb_goruntime::proc::stack_used_by(|| run(&mut session)).1).max().unwrap_or(0);
+    eprintln!("{used} bytes of stack: {sql}");
+    if std::env::var_os("STACK_CHAIN_OVERFLOW").is_some() {
+        let margin = std::env::var("STACK_CHAIN_MARGIN").ok().and_then(|margin| margin.parse().ok()).unwrap_or(2048);
+        tidb_goruntime::proc::on_new_stack(used.saturating_sub(margin), || run(&mut session));
+        panic!("the statement fit in {} bytes: raise STACK_CHAIN_MARGIN", used.saturating_sub(margin));
+    }
+}
+
+/// Bytes of stack per statement shape, in the order
+/// `statements_stay_within_their_stack_budgets` runs them. They only move
+/// down: lower one when a change lowers its statement's use.
+///
+/// Measured 2026-12-18 on aarch64 macOS under the gate profile (49.8, 146.5,
+/// 146.5, 179.6, 179.6, 179.6, 265.5, 49.0 and 177.2 KB), with ~3% of room
+/// for the NextGen build. Frame layout is the compiler's for one target, so
+/// other targets only print.
+const STACK_BUDGETS: [usize; 9] = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    [51_500, 151_000, 151_000, 185_000, 185_000, 185_000, 273_500, 50_500, 182_500]
+} else {
+    [usize::MAX; 9]
+};
+
 #[test]
 fn statements_stay_within_their_allocation_budgets() {
     // Production's level: at Debug, Go (and this port) write every
