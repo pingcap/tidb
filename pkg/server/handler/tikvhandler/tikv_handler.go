@@ -70,6 +70,28 @@ import (
 	"go.uber.org/zap"
 )
 
+type deadlockHistorySettingsHooks struct {
+	onCapacityChanged         func(uint)
+	onCollectRetryableChanged func(bool)
+}
+
+var deadlockHistoryHooks atomic.Pointer[deadlockHistorySettingsHooks]
+
+// RegisterDeadlockHistorySettingsHooks installs optional callbacks invoked when
+// POST /settings updates deadlock_history_capacity or
+// deadlock_history_collect_retryable. Callbacks may be invoked concurrently from
+// HTTP handler goroutines; standalone Go TiDB leaves hooks unset.
+func RegisterDeadlockHistorySettingsHooks(onCapacityChanged func(uint), onCollectRetryableChanged func(bool)) {
+	if onCapacityChanged == nil && onCollectRetryableChanged == nil {
+		deadlockHistoryHooks.Store(nil)
+		return
+	}
+	deadlockHistoryHooks.Store(&deadlockHistorySettingsHooks{
+		onCapacityChanged:         onCapacityChanged,
+		onCollectRetryableChanged: onCollectRetryableChanged,
+	})
+}
+
 // SettingsHandler is the handler for list tidb server settings.
 type SettingsHandler struct {
 	*handler.TikvHandlerTool
@@ -513,6 +535,9 @@ func (h SettingsHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			cfg.PessimisticTxn.DeadlockHistoryCapacity = uint(capacity)
 			config.StoreGlobalConfig(cfg)
 			deadlockhistory.GlobalDeadlockHistory.Resize(uint(capacity))
+			if hooks := deadlockHistoryHooks.Load(); hooks != nil && hooks.onCapacityChanged != nil {
+				hooks.onCapacityChanged(uint(capacity))
+			}
 		}
 		if deadlockCollectRetryable := req.Form.Get("deadlock_history_collect_retryable"); deadlockCollectRetryable != "" {
 			collectRetryable, err := strconv.ParseBool(deadlockCollectRetryable)
@@ -523,6 +548,9 @@ func (h SettingsHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			cfg := config.GetGlobalConfig()
 			cfg.PessimisticTxn.DeadlockHistoryCollectRetryable = collectRetryable
 			config.StoreGlobalConfig(cfg)
+			if hooks := deadlockHistoryHooks.Load(); hooks != nil && hooks.onCollectRetryableChanged != nil {
+				hooks.onCollectRetryableChanged(collectRetryable)
+			}
 		}
 		if mutationChecker := req.Form.Get("tidb_enable_mutation_checker"); mutationChecker != "" {
 			s, err := session.CreateSession(h.Store)

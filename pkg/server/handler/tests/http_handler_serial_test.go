@@ -26,6 +26,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -147,6 +148,22 @@ func TestPostSettings(t *testing.T) {
 	dbt.MustExec("insert t2 values (unhex('f09f8c80'));")
 
 	// test deadlock_history_capacity
+	var hookMu sync.Mutex
+	var syncedCapacities []uint
+	var syncedCollectRetryable []bool
+	tikvhandler.RegisterDeadlockHistorySettingsHooks(
+		func(capacity uint) {
+			hookMu.Lock()
+			syncedCapacities = append(syncedCapacities, capacity)
+			hookMu.Unlock()
+		},
+		func(collect bool) {
+			hookMu.Lock()
+			syncedCollectRetryable = append(syncedCollectRetryable, collect)
+			hookMu.Unlock()
+		},
+	)
+	defer tikvhandler.RegisterDeadlockHistorySettingsHooks(nil, nil)
 	deadlockhistory.GlobalDeadlockHistory.Resize(10)
 	for i := 0; i < 10; i++ {
 		deadlockhistory.GlobalDeadlockHistory.Push(dummyRecord())
@@ -192,6 +209,20 @@ func TestPostSettings(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 400, resp.StatusCode)
 	require.NoError(t, resp.Body.Close())
+
+	form = make(url.Values)
+	form.Set("deadlock_history_capacity", "10001")
+	resp, err = ts.FormStatus("/settings", form)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	require.NoError(t, resp.Body.Close())
+
+	hookMu.Lock()
+	gotCapacities := append([]uint(nil), syncedCapacities...)
+	gotCollectRetryable := append([]bool(nil), syncedCollectRetryable...)
+	hookMu.Unlock()
+	require.Equal(t, []uint{5, 6}, gotCapacities)
+	require.Equal(t, []bool{true, false}, gotCollectRetryable)
 
 	// restore original value.
 	config.GetGlobalConfig().Instance.CheckMb4ValueInUTF8.Store(true)
