@@ -686,7 +686,7 @@ type AutoHeartbeatStarter = Arc<dyn Fn(MinCommitTsManager, bool) + Send + Sync>;
 struct HeartbeatControl {
     generation: atomic::AtomicU64,
     registered: atomic::AtomicBool,
-    abort_handle: Mutex<Option<tokio::task::AbortHandle>>,
+    abort_handle: Mutex<Option<futures::future::AbortHandle>>,
 }
 
 impl HeartbeatControl {
@@ -700,7 +700,7 @@ impl HeartbeatControl {
         self.generation.load(atomic::Ordering::Acquire)
     }
 
-    fn register(&self, generation: u64, handle: tokio::task::AbortHandle) {
+    fn register(&self, generation: u64, handle: futures::future::AbortHandle) {
         self.registered.store(true, atomic::Ordering::SeqCst);
         let mut slot = self
             .abort_handle
@@ -7065,7 +7065,13 @@ impl<PdC: PdClient> Transaction<PdC> {
         let control_for_task = heartbeat_control.clone();
         let status_for_task = status.clone();
         let start_ts_for_log = start_ts.version();
-        let join_handle = tokio::spawn(crate::async_util::with_background_rpc_context(
+        // client-go `go tm.keepAlive(c, ...)`: a goroutine of the embedder,
+        // stopped through its abort handle. As a tokio task it woke a thread
+        // of the background runtime when every pessimistic transaction
+        // started it and again when the commit stopped it (2 of a sysbench
+        // write transaction's voluntary context switches).
+        let (abort_handle, registration) = futures::future::AbortHandle::new_pair();
+        let keep_alive = crate::async_util::with_background_rpc_context(
             crate::async_util::Cancellation::default(),
             async move {
                 if let Some(pre) = lifecycle_hooks.pre {
@@ -7074,7 +7080,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                 let _post_guard = LifecyclePostGuard(lifecycle_hooks.post);
                 let mut consecutive_failures = 0_u32;
                 loop {
-                    tokio::time::sleep(heartbeat_interval).await;
+                    crate::go::transport::sleep(heartbeat_interval).await;
                     if control_for_task.current_generation() != generation {
                         break;
                     }
@@ -7184,8 +7190,11 @@ impl<PdC: PdClient> Transaction<PdC> {
                 }
                 control_for_task.clear_if_generation(generation);
             },
-        ));
-        heartbeat_control.register(generation, join_handle.abort_handle());
+        );
+        crate::go::go_detached(async move {
+            let _ = futures::future::Abortable::new(keep_alive, registration).await;
+        });
+        heartbeat_control.register(generation, abort_handle);
         if Self::is_terminal_status(status.load(atomic::Ordering::Acquire).into()) {
             heartbeat_control.cancel();
         }
