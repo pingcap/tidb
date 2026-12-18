@@ -6137,7 +6137,7 @@ impl<PdC: PdClient> Transaction<PdC> {
 
     async fn execute_pessimistic_lock_request(
         &self,
-        mut request: kvrpcpb::PessimisticLockRequest,
+        request: &mut kvrpcpb::PessimisticLockRequest,
         mut located: Option<crate::region::RegionWithLeader>,
         timing: PessimisticLockDispatchTiming,
         resource_group_tag: Vec<u8>,
@@ -6147,10 +6147,19 @@ impl<PdC: PdClient> Transaction<PdC> {
         let uses_dynamic_tagger = resource_group_tag.is_empty() && resource_group_tagger.is_some();
         let single_mutation = request.mutations.len() == 1;
         if !uses_dynamic_tagger && !resource_group_tag.is_empty() {
-            apply_pessimistic_lock_resource_tag(&mut request, &resource_group_tag, None);
+            apply_pessimistic_lock_resource_tag(request, &resource_group_tag, None);
+        } else if uses_dynamic_tagger && single_mutation {
+            // client-go `handleSingleBatch`: `req.ResourceGroupTag =
+            // action.ResourceGroupTagger(req)` once, before its send loop. A
+            // one-key request is its own only shard, and every pass sends
+            // this request (a retry takes it back from its plan), so it is
+            // tagged here once rather than by a shard decorator per plan.
+            apply_pessimistic_lock_resource_tag(
+                request,
+                &resource_group_tag,
+                resource_group_tagger.as_ref(),
+            );
         }
-        let single_decorated_request = (uses_dynamic_tagger && single_mutation)
-            .then(|| Arc::new(Mutex::new(None::<kvrpcpb::PessimisticLockRequest>)));
         let decorated_requests = (uses_dynamic_tagger && !single_mutation).then(|| {
             Arc::new(Mutex::new(BTreeMap::<
                 Vec<Vec<u8>>,
@@ -6159,7 +6168,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         });
         // client-go `handleSingleBatch`: the first send of a one-key lock
         // goes out as built ([`send_pessimistic_lock_first`]).
-        let mut first_pass = request.mutations.len() == 1
+        let first_pass = request.mutations.len() == 1
             && located.is_some()
             && decorated_requests.is_none()
             && crate::trace::current_client_span_context().is_none()
@@ -6167,93 +6176,137 @@ impl<PdC: PdClient> Transaction<PdC> {
             && source_retry_owner
                 .as_ref()
                 .is_none_or(|owner| owner.try_lock().is_ok_and(|owner| owner.total_sleep_ms() == 0));
-        loop {
-            let timing_for_dispatch = timing.clone();
-            let timing_for_wait = timing.clone();
-            // client-go `handleSingleBatch` builds the request once and sends
-            // it again after a `PessimisticLockRetry`: the plan takes it, and
-            // a retry takes it back (every field a send sets is set again by
-            // the next send's routing and preparation).
-            let mut plan = self.plan(std::mem::take(&mut request));
-            if let Some(single_decorated_request) = single_decorated_request.as_ref() {
-                let resource_group_tag = resource_group_tag.clone();
-                let resource_group_tagger = resource_group_tagger.clone();
-                let single_decorated_request = Arc::clone(single_decorated_request);
-                plan = plan.decorate_shard_request(
-                    |_| Vec::new(),
-                    move |request| {
-                        let mut guard = single_decorated_request.lock().unwrap();
-                        if let Some(cached) = guard.as_ref() {
-                            *request = cached.clone();
-                        } else {
-                            apply_pessimistic_lock_resource_tag(
-                                request,
-                                &resource_group_tag,
-                                resource_group_tagger.as_ref(),
-                            );
-                            *guard = Some(request.clone());
-                        }
-                    },
-                );
-            } else if let Some(decorated_requests) = decorated_requests.as_ref() {
-                let resource_group_tag = resource_group_tag.clone();
-                let resource_group_tagger = resource_group_tagger.clone();
-                let decorated_requests = Arc::clone(decorated_requests);
-                plan = plan.decorate_shard_request(
-                    |request| {
-                        request
-                            .mutations
-                            .iter()
-                            .map(|mutation| mutation.key.clone())
-                            .collect()
-                    },
-                    move |request| {
-                        let identity = request
-                            .mutations
-                            .iter()
-                            .map(|mutation| mutation.key.clone())
-                            .collect::<Vec<_>>();
-                        let cached = decorated_requests.lock().unwrap().get(&identity).cloned();
-                        if let Some(cached) = cached {
-                            *request = cached;
-                        } else {
-                            apply_pessimistic_lock_resource_tag(
-                                request,
-                                &resource_group_tag,
-                                resource_group_tagger.as_ref(),
-                            );
-                            decorated_requests
-                                .lock()
-                                .unwrap()
-                                .insert(identity, request.clone());
-                        }
-                    },
-                );
-            }
-            let mut plan = plan
-                .prepare_request(move |request| {
-                    timing_for_dispatch.prepare(request)?;
-                    Ok(())
-                })
-                .priority(self.options.priority);
-            let first = if std::mem::take(&mut first_pass) {
-                let region = located.take().expect("a first pass has its located region");
-                send_pessimistic_lock_first(&self.rpc, &mut plan, region).await
-            } else {
-                FirstLock::NotSent
-            };
-            let first = match first {
+        // client-go `handleSingleBatch`'s loop as it runs when the first send
+        // is answered cleanly: inline. Every other pass (a retry, a lock
+        // that does not take the first send) runs behind one box, so its
+        // retry layers are not part of every lock call's future (they were
+        // three quarters of it, copied whole at each enclosing layer).
+        let mut answered = None;
+        if first_pass {
+            let mut plan = self.pessimistic_lock_plan(
+                std::mem::take(request),
+                &timing,
+                decorated_requests.as_ref(),
+                &resource_group_tag,
+                &resource_group_tagger,
+            );
+            let region = located.take().expect("a first pass has its located region");
+            match send_pessimistic_lock_first(&self.rpc, &mut plan, region).await {
                 FirstLock::Clean(response, shard) => {
                     match CollectPessimisticLock.merge(vec![Ok(ResponseWithShard(response, shard))]) {
                         Err(Error::PessimisticLockRetry) => {
-                            request = std::mem::take(&mut plan.plan_mut().request);
-                            continue;
+                            *request = std::mem::take(&mut plan.plan_mut().request);
                         }
                         result => return result,
                     }
                 }
-                FirstLock::Answered(first, shard) => Some((first, shard)),
-                FirstLock::NotSent => None,
+                FirstLock::Answered(first, shard) => answered = Some((plan, first, shard)),
+                FirstLock::NotSent => *request = std::mem::take(&mut plan.plan_mut().request),
+            }
+        }
+        Box::pin(self.pessimistic_lock_retry_passes(
+            std::mem::take(request),
+            answered,
+            timing,
+            decorated_requests,
+            resource_group_tag,
+            resource_group_tagger,
+            source_retry_owner,
+        ))
+        .await
+    }
+
+    /// The plan one pass of [`Self::execute_pessimistic_lock_request`] sends
+    /// `request` with.
+    fn pessimistic_lock_plan(
+        &self,
+        request: kvrpcpb::PessimisticLockRequest,
+        timing: &PessimisticLockDispatchTiming,
+        decorated_requests: Option<&Arc<Mutex<BTreeMap<Vec<Vec<u8>>, kvrpcpb::PessimisticLockRequest>>>>,
+        resource_group_tag: &[u8],
+        resource_group_tagger: &Option<crate::kv::ResourceGroupTagger>,
+    ) -> PlanBuilder<PdC, Dispatch<kvrpcpb::PessimisticLockRequest>, NoTarget> {
+        let timing_for_dispatch = timing.clone();
+        let mut plan = self.plan(request);
+        if let Some(decorated_requests) = decorated_requests {
+            let resource_group_tag = resource_group_tag.to_vec();
+            let resource_group_tagger = resource_group_tagger.clone();
+            let decorated_requests = Arc::clone(decorated_requests);
+            plan = plan.decorate_shard_request(
+                |request| {
+                    request
+                        .mutations
+                        .iter()
+                        .map(|mutation| mutation.key.clone())
+                        .collect()
+                },
+                move |request| {
+                    let identity = request
+                        .mutations
+                        .iter()
+                        .map(|mutation| mutation.key.clone())
+                        .collect::<Vec<_>>();
+                    let cached = decorated_requests.lock().unwrap().get(&identity).cloned();
+                    if let Some(cached) = cached {
+                        *request = cached;
+                    } else {
+                        apply_pessimistic_lock_resource_tag(
+                            request,
+                            &resource_group_tag,
+                            resource_group_tagger.as_ref(),
+                        );
+                        decorated_requests
+                            .lock()
+                            .unwrap()
+                            .insert(identity, request.clone());
+                    }
+                },
+            );
+        }
+        plan.prepare_request(move |request| {
+            timing_for_dispatch.prepare(request)?;
+            Ok(())
+        })
+        .priority(self.options.priority)
+    }
+
+    /// Every pass of [`Self::execute_pessimistic_lock_request`] after its
+    /// inline first send, through the lock resolver and the region retry:
+    /// from the first send's `answered` plan and answer when there is one,
+    /// else from `request`, until an answer that is not a
+    /// `PessimisticLockRetry`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    async fn pessimistic_lock_retry_passes(
+        &self,
+        mut request: kvrpcpb::PessimisticLockRequest,
+        mut answered: Option<(
+            PlanBuilder<PdC, Dispatch<kvrpcpb::PessimisticLockRequest>, NoTarget>,
+            crate::request::plan::FirstAttempt<ResponseWithShard<kvrpcpb::PessimisticLockResponse, PessimisticLockShard>>,
+            PessimisticLockShard,
+        )>,
+        timing: PessimisticLockDispatchTiming,
+        decorated_requests: Option<Arc<Mutex<BTreeMap<Vec<Vec<u8>>, kvrpcpb::PessimisticLockRequest>>>>,
+        resource_group_tag: Vec<u8>,
+        resource_group_tagger: Option<crate::kv::ResourceGroupTagger>,
+        source_retry_owner: Option<Arc<tokio::sync::Mutex<RetryBackoffer>>>,
+    ) -> Result<PessimisticLockOutput> {
+        loop {
+            let timing_for_wait = timing.clone();
+            let (mut plan, first) = match answered.take() {
+                Some((plan, first, shard)) => (plan, Some((first, shard))),
+                // client-go `handleSingleBatch` builds the request once and
+                // sends it again after a `PessimisticLockRetry`: the plan
+                // takes it, and a retry takes it back.
+                None => (
+                    self.pessimistic_lock_plan(
+                        std::mem::take(&mut request),
+                        &timing,
+                        decorated_requests.as_ref(),
+                        &resource_group_tag,
+                        &resource_group_tagger,
+                    ),
+                    None,
+                ),
             };
             // The retry layers below consume the plan; a retry they answer
             // with starts again from this request.
@@ -6482,7 +6535,9 @@ impl<PdC: PdClient> Transaction<PdC> {
             existing_primary.is_none() && lock_type != kvrpcpb::Op::SharedPessimisticLock;
         let for_update_ts = match context.as_deref() {
             Some(context) => Timestamp::from_version(context.for_update_ts),
-            None => self.store_timestamp().await?,
+            // Cold (TiDB passes a lock context): behind a box, off the
+            // lock call's future.
+            None => Box::pin(self.store_timestamp()).await?,
         };
         let requested_wait_timeout = match context.as_deref_mut() {
             Some(context) => context.lock_wait_time(),
@@ -6624,7 +6679,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                 primary_request.mutations = primary_mutations.clone();
                 match self
                     .execute_pessimistic_lock_request(
-                        primary_request,
+                        &mut primary_request,
                         None,
                         timing.clone(),
                         lock_resource_group_tag.clone(),
@@ -6646,7 +6701,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                             .retain(|mutation| !primary_keys.contains(&mutation.key));
                         match self
                             .execute_pessimistic_lock_request(
-                                secondary_request,
+                                &mut secondary_request,
                                 None,
                                 timing,
                                 lock_resource_group_tag.clone(),
@@ -6686,7 +6741,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             .await
         } else {
             self.execute_pessimistic_lock_request(
-                request,
+                &mut request,
                 located,
                 timing,
                 lock_resource_group_tag,
@@ -6772,13 +6827,14 @@ impl<PdC: PdClient> Transaction<PdC> {
             let definitive_single_key_failure = locks.len() == 1
                 && (crate::error::is_write_conflict(&err) || crate::error::is_key_exists(&err));
             if !is_shared_lock_upgrade && !definitive_single_key_failure {
-                if let Err(rollback_error) = self
-                    .pessimistic_lock_rollback(
-                        locks.iter().map(|(key, _)| key.clone()),
-                        self.timestamp.clone(),
-                        for_update_ts.clone(),
-                    )
-                    .await
+                // The failure path's rollback: behind a box, off the lock
+                // call's future.
+                if let Err(rollback_error) = Box::pin(self.pessimistic_lock_rollback(
+                    locks.iter().map(|(key, _)| key.clone()),
+                    self.timestamp.clone(),
+                    for_update_ts.clone(),
+                ))
+                .await
                 {
                     log::warn!(error:% = rollback_error; "[kv] pessimisticRollback failed.");
                 }
