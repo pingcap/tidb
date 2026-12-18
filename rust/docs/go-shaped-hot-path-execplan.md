@@ -455,10 +455,31 @@ Review of this plan (2026-12-18):
 - [ ] D4 locks and shared counts per statement (B1).
 - [ ] D5 DML executors profiled and fixed.
 - [ ] D6 adaptive idle spin.
-- [ ] E0 measurement base (allocations vs Go, stage tables, A/B protocol;
-  settle the short lane).
+- [x] E0 measurement base (2026-12-18).
+  Allocations per transaction under sysbench at 64 threads (jemalloc
+  `nrequests` with the `stats` feature in a measurement-only build, minus
+  an idle run; Go's `go_memstats_mallocs_total` delta): write_only Rust
+  2,991 vs Go 2,559; read_only Rust 5,270 vs Go 5,364. Count and cost per
+  allocation are at parity (~60 vs ~54 ns); what Rust pays that Go does not
+  is drop glue (~370 us per write transaction, ~12%), so E5 shrinks to
+  "stop dropping the largest per-statement structures" (overlaps E1c).
+  Sized from profiles: E1a (Go's point-get executor cache) <= ~1.5-2% of
+  point select; E1c (in-place context reset) ~1-1.5%; E2 removable part
+  ~5% of point select at 64 threads (body pipe 2.5%, queue 1.2%, part of
+  tonic's decode), ~2% at 256. The short lane measured neutral everywhere
+  (server 16/64/256 threads, laptop when quiet; the laptop's -14% was
+  load noise) and stays by decision. A table handle cached on point plans
+  was dropped: the session overlay (local temporary tables) and
+  cross-session plan sharing make it unsafe for ~0.5%.
 - [ ] E1 prepared executor and statement-state reuse (Go PointGetExecutorCache first).
-- [ ] E2 thin client transport (profile one message first).
+- [ ] E2 thin client transport. Built: the embedder drives `h2` directly
+  (one connection task with grpc-go's keepalive; unary bodies written in
+  the call's own future; redial when the connection ends), and
+  BatchCommands writes and reads a raw stream itself
+  (`tikv_client::go::grpc_stream`: framing, flow control, gzip responses,
+  trailers to status), requests published while it opens held and written
+  first. Tests: window edge both ways, redial after a dropped connection,
+  mutual TLS; open: keepalive timeout, mid-stream reset. Measurement pending.
 - [ ] E3 copies, reference counts and locks.
 - [ ] E4 one request sender for every command.
 - [ ] E5 per-statement arenas (only if E0 and the post-E3 profile call for it).
