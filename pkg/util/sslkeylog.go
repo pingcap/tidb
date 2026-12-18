@@ -26,8 +26,9 @@ import (
 )
 
 var (
-	sslKeyLogOnce sync.Once
-	sslKeyLogFile *os.File
+	sslKeyLogOnce         sync.Once
+	sslKeyLogFile         *os.File
+	sslKeyLogWriteErrOnce sync.Once
 )
 
 // sslKeyLogWriter returns a writer for the file named by the SSLKEYLOGFILE
@@ -49,7 +50,7 @@ func sslKeyLogWriter() io.Writer {
 		if path == "" {
 			return
 		}
-		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
+		f, err := openSSLKeyLogFile(path)
 		if err != nil {
 			logutil.BgLogger().Warn("could not open SSLKEYLOGFILE", zap.String("path", path), zap.Error(err))
 			return
@@ -60,5 +61,40 @@ func sslKeyLogWriter() io.Writer {
 	if sslKeyLogFile == nil {
 		return nil
 	}
-	return sslKeyLogFile
+	return bestEffortKeyLogWriter{f: sslKeyLogFile}
+}
+
+// openSSLKeyLogFile opens path for appending and makes sure only the owner can
+// read it. The mode passed to OpenFile only applies when the file is created,
+// so an existing file that others can read is restricted to 0600 before any
+// secret is written to it; if that fails the file is not used.
+func openSSLKeyLogFile(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err == nil && fi.Mode().Perm()&0077 != 0 {
+		err = f.Chmod(0600)
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// bestEffortKeyLogWriter reports success even when a write fails. crypto/tls
+// aborts the handshake when the key log writer returns an error, and the key
+// log is only a debugging aid, so it must never cause a connection to be
+// rejected. The first failure is logged.
+type bestEffortKeyLogWriter struct{ f *os.File }
+
+func (w bestEffortKeyLogWriter) Write(p []byte) (int, error) {
+	if _, err := w.f.Write(p); err != nil {
+		sslKeyLogWriteErrOnce.Do(func() {
+			logutil.BgLogger().Warn("could not write to SSLKEYLOGFILE, TLS secrets are not logged", zap.Error(err))
+		})
+	}
+	return len(p), nil
 }
