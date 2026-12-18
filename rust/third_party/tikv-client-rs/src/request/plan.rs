@@ -757,7 +757,9 @@ impl<Req: KvRequest> Dispatch<Req> {
                     (None, Some(own)) => own.clone(),
                     (None, None) => unreachable!("active interceptor checked above"),
                 };
-                let client = Arc::clone(client);
+                // `next` borrows the store's client for this send, as the
+                // direct path does: a clone would write the reference count
+                // every sender to the store shares.
                 let reached_transport = std::sync::atomic::AtomicBool::new(false);
                 let next = Arc::new(|| {
                     reached_transport.store(true, std::sync::atomic::Ordering::Relaxed);
