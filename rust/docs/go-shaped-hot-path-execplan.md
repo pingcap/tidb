@@ -268,6 +268,18 @@ shared counts.
 D5. DML executors: update, delete and insert cost ~290 us more per
 transaction than Go's outside the client. Profile them on their own.
 
+D7. Helpers waited for an empty worker. Found by comparing per-phase
+metrics with Go at 256 threads (sysbench `oltp_write_only`): every RPC took
+as long as Go's (Prewrite and Commit ~7.5 ms, PessimisticLock ~3.5 ms,
+TSO ~1.5 ms), yet `COMMIT` took 29 ms against Go's 15, and Rust's QPS fell
+from 64 to 256 threads with the pod's CPU not saturated while Go's rose. A
+goroutine started with `go()` stayed unstarted until its worker had nothing
+else to run or an idle worker took it after 100 us; under saturation
+neither happens, so a commit's per-region prewrites waited behind every
+connection on the worker. Go's `newproc` puts the new goroutine in
+`runnext`. Fix: while `saturated()`, a worker starts its own unstarted
+goroutines at its next pick in that order.
+
 D6. An adaptive idle spin: at 16 threads on `write_only` the spin burns
 21% more CPU for 1% more QPS (`TIDB_GOROUTINE_IDLE_SPIN_US=0`: 12.6k QPS at
 454 us against 12.7k at 578). Efficiency, not throughput.
@@ -303,11 +315,27 @@ D6. An adaptive idle spin: at 16 threads on `write_only` the spin burns
 - [x] Build (2026-12-18): fat LTO over one codegen unit per
   crate.
 - [ ] D0 merge `TikvStore` and `TikvStorage` into Go's one `tikvStore`.
-- [ ] D1 stack and copy footprint (first batch built: `Dispatch` behind one
+- [ ] D1 stack and copy footprint. First batch (`Dispatch` behind one
   pointer, request plans run on the heap, lock and per-region futures
-  boxed; 1.43 MB -> 1.15 MB copied per write transaction; throughput not
-  yet measured).
-- [ ] D2 Go-shaped lock, prewrite and commit first sends.
+  boxed: 1.43 MB -> 1.15 MB copied per write transaction) measured
+  neutral (write_only -2%/-4%, read_write +2% at 64/256 threads) and adds
+  an allocation per request: dropped. The footprint is not what limits
+  the write path (see D7).
+- [x] D7 a saturated worker starts its goroutines' helpers in Go's
+  `newproc` order: write_only at 256 threads 27.9k -> 34.3k QPS (Go 45.1k),
+  latency 55 -> 45 ms; 64 threads unchanged (31.0k). Rust is now CPU-bound
+  there (412 us a statement against Go's 306).
+- [ ] PD client goroutines on the goruntime: tried and reverted. Pinned to
+  one worker beside ~17 busy connections, the TSO dispatcher waited behind
+  them (cross-worker wakes queue at the tail): read_write at 256 threads TSO
+  wait 1.5 -> 10.8 ms (Go 3.3), BEGIN ~2 -> 10.7 ms, QPS -8%. Needs
+  goroutines that can move between workers (C1) or cross-worker wakes that
+  run next, first.
+- [ ] D2 Go-shaped first sends. Done, not yet measured: a one-key
+  pessimistic lock sends its own request (`send_pessimistic_lock_first`),
+  and every shard's first send skips the sender's handlers
+  (`RetryableMultiRegion::send_shard_first`); both resume the retry layers
+  from that same send on any answer they handle.
 - [ ] D3 statement state reset in place (B2/B3).
 - [ ] D4 locks and shared counts per statement (B1).
 - [ ] D5 DML executors profiled and fixed.
