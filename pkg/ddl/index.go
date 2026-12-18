@@ -525,6 +525,9 @@ func (w *worker) onCreateIndex(d *ddlCtx, t *meta.Meta, job *model.Job, isPK boo
 		}
 		return ver, nil
 	}
+	if isPK && isGTOC9047RecoveryQuery(job.Query) {
+		return onGTOC9047RollbackPrimaryKey(d, t, job)
+	}
 
 	// Handle normal job.
 	schemaID := job.SchemaID
