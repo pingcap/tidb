@@ -235,7 +235,7 @@ impl StmtExecLazyInfo for LazyStatement {
             let Some(plan_hints) = &self.plan_hints else {
                 return String::new();
             };
-            let mut hints = plan_hints.as_ref().map(|source| (source.0)()).unwrap_or_default();
+            let mut hints = plan_hints.as_ref().map(tidb_stmtctx::PlanHintsSource::hints).unwrap_or_default();
             hints.extend(self.statement_hints.iter().cloned());
             tidb_hint::restore_optimizer_hints(&hints)
         });

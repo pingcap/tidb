@@ -66,11 +66,11 @@ fn statements_stay_within_their_allocation_budgets() {
     // (statement, budgets: allocations and bytes per statement on the
     // session thread)
     let cases: [(&str, u64, u64); 5] = [
-        ("select c1 from t where id = 3", 337, 44_500),
-        ("select * from t where id = 3", 390, 62_000),
-        ("select c1 from t where c2 = 3", 1081, 247_500),
-        ("select count(*) from t where c2 between 1 and 4", 1727, 405_000),
-        ("select * from w where id = 1", 853, 218_500),
+        ("select c1 from t where id = 3", 334, 44_200),
+        ("select * from t where id = 3", 387, 61_600),
+        ("select c1 from t where c2 = 3", 1078, 247_200),
+        ("select count(*) from t where c2 between 1 and 4", 1724, 404_700),
+        ("select * from w where id = 1", 850, 218_200),
     ];
     let mut report = String::new();
     let mut over = false;
@@ -127,13 +127,20 @@ fn allocation_sites_of_a_statement() {
         session.run(&format!("insert into t values ({id}, {id}, {}, {id}, {id}, {id})", id % 7)).unwrap();
     }
     let sql = std::env::var("TRACE_SQL").unwrap_or_else(|_| "select c1 from t where id = 3".to_owned());
+    // `TRACE_PREPARED=1`: the binary protocol's cached execution of `sql`,
+    // its `?` bound to 3.
+    let prepared = std::env::var("TRACE_PREPARED").is_ok().then(|| session.prepare_stmt(&sql).unwrap());
+    let mut run = |session: &mut Session| match &prepared {
+        Some(prepared) => drop(session.execute_prepared_stmt(prepared, &[tidb_param::PreparedValue::SignedLongLong(3)]).unwrap()),
+        None => drop(session.run(&sql).unwrap()),
+    };
     const RUNS: usize = 10;
     for _ in 0..5 {
-        session.run(&sql).unwrap();
+        run(&mut session);
     }
     let traces = tidb_jemalloc::trace_sites(|| {
         for _ in 0..RUNS {
-            session.run(&sql).unwrap();
+            run(&mut session);
         }
     });
     let helper = |frame: &str| {

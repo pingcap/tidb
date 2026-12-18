@@ -23,7 +23,7 @@ pub mod masking_diagnostics;
 pub mod process_plan;
 pub mod used_stats;
 
-pub use process_plan::{BriefPlanSource, PlanHintsSource, PlanSource, ProcessPlanInfo, RunawayRuleKillAction, StoredPlan};
+pub use process_plan::{BriefPlanSource, PlanHintsSource, PlanRenderer, PlanSource, ProcessPlanInfo, RunawayRuleKillAction, StoredPlan};
 
 /// Go `stmtctx.ReservedRowIDAlloc`: the row ids a statement reserved as one
 /// batch (`AddRecord` with `WithReserveAutoIDHint`), handed out in order.

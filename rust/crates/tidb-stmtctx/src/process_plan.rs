@@ -56,13 +56,30 @@ impl PartialEq for StoredPlan {
 /// published without its encodings: renders `(encoded, binary)` only when a
 /// consumer (the statement summary's sample, the slow log) needs them.
 #[derive(Clone)]
-pub struct PlanSource(pub Arc<dyn Fn() -> Option<(String, String)> + Send + Sync>);
+pub struct PlanSource(pub Arc<dyn PlanRenderer>);
+
+/// One statement's plan renderings: the encodings (Go `LazyInfo`), the brief
+/// binary plan and the plan hints. The process info's lazy sources share one
+/// renderer per statement, which renders only what a reader asks for.
+pub trait PlanRenderer: Send + Sync {
+    /// The `(encoded, binary)` plans, `None` when the plan cannot be rendered.
+    fn encodings(&self) -> Option<(String, String)>;
+    /// The brief binary plan, rendered once: without runtime statistics
+    /// (what Go encodes before any executor ran) or with them (Go's
+    /// re-encoding when the statement ends), as the caller asks a renderer
+    /// that can render both.
+    fn brief(&self, with_runtime_stats: bool) -> Arc<str>;
+    /// The brief binary plan if it was rendered already.
+    fn brief_rendered(&self, with_runtime_stats: bool) -> Option<Arc<str>>;
+    /// Go `GenHintsFromFlatPlan` over the plan.
+    fn hints(&self) -> Vec<tidb_ast::Hint>;
+}
 
 impl PlanSource {
     /// The `(encoded, binary)` plans, empty when the plan cannot be rendered.
     #[must_use]
     pub fn render(&self) -> (String, String) {
-        (self.0)().unwrap_or_default()
+        self.0.encodings().unwrap_or_default()
     }
 }
 
@@ -82,7 +99,46 @@ impl PartialEq for PlanSource {
 /// once the statement ended: re-encodes the published plan's brief binary
 /// plan with the runtime stats and memory its execution left.
 #[derive(Clone)]
-pub struct BriefPlanSource(pub Arc<dyn Fn() -> String + Send + Sync>);
+pub struct BriefPlanSource {
+    renderer: Arc<dyn PlanRenderer>,
+    with_runtime_stats: bool,
+}
+
+impl BriefPlanSource {
+    /// `renderer`'s brief binary plan, with or without runtime statistics.
+    #[must_use]
+    pub fn new(renderer: Arc<dyn PlanRenderer>, with_runtime_stats: bool) -> Self {
+        Self { renderer, with_runtime_stats }
+    }
+
+    /// A brief plan rendered by `render`, once (tests).
+    pub fn from_fn(render: impl Fn() -> String + Send + Sync + 'static) -> Self {
+        struct Fn<F>(F, std::sync::OnceLock<Arc<str>>);
+        impl<F: std::ops::Fn() -> String + Send + Sync> PlanRenderer for Fn<F> {
+            fn encodings(&self) -> Option<(String, String)> {
+                None
+            }
+            fn brief(&self, _: bool) -> Arc<str> {
+                Arc::clone(self.1.get_or_init(|| (self.0)().into()))
+            }
+            fn brief_rendered(&self, _: bool) -> Option<Arc<str>> {
+                self.1.get().cloned()
+            }
+            fn hints(&self) -> Vec<tidb_ast::Hint> {
+                Vec::new()
+            }
+        }
+        Self::new(Arc::new(Fn(render, std::sync::OnceLock::new())), false)
+    }
+
+    fn render(&self) -> Arc<str> {
+        self.renderer.brief(self.with_runtime_stats)
+    }
+
+    fn rendered(&self) -> Option<Arc<str>> {
+        self.renderer.brief_rendered(self.with_runtime_stats)
+    }
+}
 
 impl std::fmt::Debug for BriefPlanSource {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -92,7 +148,7 @@ impl std::fmt::Debug for BriefPlanSource {
 
 impl PartialEq for BriefPlanSource {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.renderer, &other.renderer) && self.with_runtime_stats == other.with_runtime_stats
     }
 }
 
@@ -109,7 +165,7 @@ enum BriefPlanState {
     #[default]
     Empty,
     Text(Arc<str>),
-    Pending(Arc<(BriefPlanSource, std::sync::OnceLock<Arc<str>>)>),
+    Pending(BriefPlanSource),
 }
 
 impl BriefPlan {
@@ -126,7 +182,7 @@ impl BriefPlan {
     /// encode a non-empty text: [`Self::is_empty`] never renders it.
     #[must_use]
     pub fn pending(source: BriefPlanSource) -> Self {
-        Self(BriefPlanState::Pending(Arc::new((source, std::sync::OnceLock::new()))))
+        Self(BriefPlanState::Pending(source))
     }
 
     /// The re-encoding `source` makes when first read, replacing `self`
@@ -140,7 +196,7 @@ impl BriefPlan {
         if self.is_empty() {
             return Self::default();
         }
-        Self(BriefPlanState::Pending(Arc::new((source, std::sync::OnceLock::new()))))
+        Self(BriefPlanState::Pending(source))
     }
 
     /// The encoded text, rendering a pending one now (call it outside any
@@ -150,7 +206,7 @@ impl BriefPlan {
         match &self.0 {
             BriefPlanState::Empty => Arc::from(""),
             BriefPlanState::Text(text) => Arc::clone(text),
-            BriefPlanState::Pending(pending) => Arc::clone(pending.1.get_or_init(|| (pending.0 .0)().into())),
+            BriefPlanState::Pending(pending) => pending.render(),
         }
     }
 
@@ -160,7 +216,7 @@ impl BriefPlan {
         match &self.0 {
             BriefPlanState::Empty => true,
             BriefPlanState::Text(text) => text.is_empty(),
-            BriefPlanState::Pending(pending) => pending.1.get().is_some_and(|text| text.is_empty()),
+            BriefPlanState::Pending(pending) => pending.rendered().is_some_and(|text| text.is_empty()),
         }
     }
 }
@@ -168,7 +224,7 @@ impl BriefPlan {
 impl std::fmt::Debug for BriefPlan {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.0 {
-            BriefPlanState::Pending(pending) if pending.1.get().is_none() => formatter.write_str("BriefPlan(pending)"),
+            BriefPlanState::Pending(pending) if pending.rendered().is_none() => formatter.write_str("BriefPlan(pending)"),
             _ => formatter.debug_tuple("BriefPlan").field(&self.get()).finish(),
         }
     }
@@ -190,7 +246,15 @@ impl PartialEq<&str> for BriefPlan {
 /// statement summary samples the plan (Go `getEncodedPlan` through
 /// `LazyInfo`), not as every statement starts.
 #[derive(Clone)]
-pub struct PlanHintsSource(pub Arc<dyn Fn() -> Vec<tidb_ast::Hint> + Send + Sync>);
+pub struct PlanHintsSource(pub Arc<dyn PlanRenderer>);
+
+impl PlanHintsSource {
+    /// The plan's hints.
+    #[must_use]
+    pub fn hints(&self) -> Vec<tidb_ast::Hint> {
+        self.0.hints()
+    }
+}
 
 impl std::fmt::Debug for PlanHintsSource {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
