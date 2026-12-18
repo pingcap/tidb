@@ -17,6 +17,7 @@ package expression
 import (
 	"testing"
 
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
@@ -40,5 +41,28 @@ func TestGeometryToBareCorruptValue(t *testing.T) {
 		require.True(t, types.ErrCantCreateGeometryObject.Equal(err), "%v", err)
 		err = f.VecEvalString(ctx, input, chunk.NewColumn(tp, 1))
 		require.True(t, types.ErrCantCreateGeometryObject.Equal(err), "%v", err)
+	}
+}
+
+func TestGeometryControlFuncType(t *testing.T) {
+	ctx := mock.NewContext()
+	tp := types.NewFieldType(mysql.TypeGeometry)
+	tp.SetCharset(charset.CharsetBin)
+	tp.SetCollate(charset.CollationBin)
+	g := &Column{RetType: tp, Index: 0}
+	cond := &Column{RetType: types.NewFieldType(mysql.TypeLonglong), Index: 1}
+	// A geometry result is a binary string, as MySQL 9.7.2 types each of them.
+	for name, args := range map[string][]Expression{
+		ast.If:       {cond, g, g},
+		ast.Ifnull:   {g, g},
+		ast.Case:     {cond, g},
+		ast.Coalesce: {g, g},
+	} {
+		f, err := NewFunction(ctx, name, types.NewFieldType(mysql.TypeUnspecified), args...)
+		require.NoError(t, err, name)
+		ret := f.GetType(ctx.GetEvalCtx())
+		require.Equal(t, mysql.TypeGeometry, ret.GetType(), name)
+		require.Equal(t, []string{charset.CharsetBin, charset.CollationBin}, []string{ret.GetCharset(), ret.GetCollate()}, name)
+		require.True(t, mysql.HasBinaryFlag(ret.GetFlag()), name)
 	}
 }
