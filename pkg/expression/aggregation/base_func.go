@@ -48,13 +48,12 @@ func newBaseFuncDesc(ctx expression.BuildContext, name string, args []expression
 		return b, err
 	}
 	// A geometry result takes stored arguments; COUNT reads no byte.
-	if b.RetTp.GetType() == mysql.TypeGeometry || b.Name == ast.AggFuncCount || b.Name == ast.AggFuncApproxCountDistinct {
+	if b.RetTp.GetType() == mysql.TypeGeometry || b.Name == ast.AggFuncCount || b.Name == ast.AggFuncApproxCountDistinct ||
+		!slices.ContainsFunc(args, func(a expression.Expression) bool { return expression.IsGeometry(ctx.GetEvalCtx(), a) }) {
 		return b, nil
 	}
 	wrapped := slices.Clone(args)
-	if !expression.WrapGeometryArgs(ctx, b.Name, wrapped) {
-		return b, nil
-	}
+	expression.WrapGeometryArgs(ctx, b.Name, wrapped)
 	b = baseFuncDesc{Name: b.Name, Args: wrapped}
 	err := b.TypeInfer(ctx)
 	return b, err
