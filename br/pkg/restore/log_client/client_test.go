@@ -1774,6 +1774,55 @@ func TestRepairIngestIndexFromCheckpoint(t *testing.T) {
 	require.Equal(t, 3, existsCount)
 }
 
+func TestRepairGlobalIndexPreservesQuotedColumnAndOptions(t *testing.T) {
+	// Rebuild a non-unique global index on a column containing a backtick,
+	// then reload its saved plan. Both paths must preserve the index definition.
+	s := utiltest.CreateRestoreSchemaSuite(t)
+	tk := testkit.NewTestKit(t, s.Mock.Storage)
+	tk.MustExec("CREATE TABLE test.repair_quoted_global_index (id INT, `ke``y` INT, INDEX `select` (`ke``y`) USING BTREE COMMENT 'original comment' GLOBAL) PARTITION BY HASH(id) PARTITIONS 2")
+	tk.MustExec("INSERT INTO test.repair_quoted_global_index VALUES (1, 42)")
+
+	ctx := context.Background()
+	schemaName, tableName := pmodel.NewCIStr("test"), pmodel.NewCIStr("repair_quoted_global_index")
+	tbl, err := s.Mock.InfoSchema().TableByName(ctx, schemaName, tableName)
+	require.NoError(t, err)
+	require.Len(t, tbl.Meta().Indices, 1)
+	original := tbl.Meta().Indices[0]
+	recorder := ingestrec.New()
+	recorder.AddGlobalIndexes(tbl.Meta())
+
+	st, err := storage.NewLocalStorage(t.TempDir())
+	require.NoError(t, err)
+	cp := checkpoint.NewSnapshotStorageMetaManager(st, nil, 123, "quoted_index", 1)
+	defer cp.Close()
+	g := gluetidb.New()
+	require.NoError(t, logclient.RepairIndexes(ctx, s.Mock.Domain, recorder, cp, g))
+	plan, err := cp.LoadCheckpointIngestIndexRepairSQLs(ctx)
+	require.NoError(t, err)
+	require.Len(t, plan.SQLs, 1)
+	require.Contains(t, plan.SQLs[0].AddSQL, " USING BTREE COMMENT %?")
+
+	tbl, err = s.Mock.InfoSchema().TableByName(ctx, schemaName, tableName)
+	require.NoError(t, err)
+	require.Len(t, tbl.Meta().Indices, 1)
+	rebuilt := tbl.Meta().Indices[0]
+	require.NotEqual(t, original.ID, rebuilt.ID)
+	require.Equal(t, "select", rebuilt.Name.O)
+	require.True(t, rebuilt.Global)
+	require.False(t, rebuilt.Unique)
+	require.Equal(t, pmodel.IndexTypeBtree, rebuilt.Tp)
+	require.Equal(t, "original comment", rebuilt.Comment)
+	require.Len(t, rebuilt.Columns, 1)
+	require.Equal(t, "ke`y", rebuilt.Columns[0].Name.O)
+
+	require.NoError(t, logclient.RepairIndexes(ctx, s.Mock.Domain, nil, cp, g))
+	tbl, err = s.Mock.InfoSchema().TableByName(ctx, schemaName, tableName)
+	require.NoError(t, err)
+	require.Len(t, tbl.Meta().Indices, 1)
+	require.Equal(t, rebuilt.ID, tbl.Meta().Indices[0].ID)
+	tk.MustQuery("SELECT id FROM test.repair_quoted_global_index FORCE INDEX (`select`) WHERE `ke``y` = 42").Check(testkit.Rows("1"))
+}
+
 func TestRepairIngestIndexWithForeignKey(t *testing.T) {
 	s := utiltest.CreateRestoreSchemaSuite(t)
 	tk := testkit.NewTestKit(t, s.Mock.Storage)

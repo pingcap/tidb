@@ -113,6 +113,29 @@ func createMeta(t *testing.T, store kv.Storage, fn func(m *meta.Mutator)) {
 	require.NoError(t, err)
 }
 
+func TestAddGlobalIndexesRecordsOnlyGlobalIndex(t *testing.T) {
+	// Record a restored partitioned table with both index kinds, then resolve
+	// the final schema. Repeated recording must not duplicate the global index.
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("CREATE TABLE test.global_index_restore (id INT, payload INT, UNIQUE INDEX g (id) GLOBAL, INDEX l (payload) LOCAL) PARTITION BY HASH(id) PARTITIONS 2")
+	ctx := context.Background()
+	info := dom.InfoSchema()
+	tbl, err := info.TableByName(ctx, pmodel.NewCIStr("test"), pmodel.NewCIStr("global_index_restore"))
+	require.NoError(t, err)
+
+	recorder := ingestrec.New()
+	recorder.AddGlobalIndexes(tbl.Meta())
+	recorder.AddGlobalIndexes(tbl.Meta())
+	require.NoError(t, recorder.UpdateIndexInfo(ctx, info))
+	var indexes []string
+	require.NoError(t, recorder.Iterate(func(_, _ int64, index *ingestrec.IngestIndexInfo) error {
+		indexes = append(indexes, index.IndexInfo.Name.O)
+		return nil
+	}))
+	require.Equal(t, []string{"g"}, indexes)
+}
+
 func TestAddIngestRecorder(t *testing.T) {
 	ctx := context.Background()
 	store, err := mockstore.NewMockStore(mockstore.WithStoreType(mockstore.EmbedUnistore))

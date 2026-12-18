@@ -1569,20 +1569,21 @@ const (
 	alterTableDropForeignKeyFormat = "ALTER TABLE %n.%n DROP FOREIGN KEY %n"
 )
 
-func (rc *LogClient) generateRepairIngestIndexSQLs(
+func generateRepairIngestIndexSQLs(
 	ctx context.Context,
+	dom *domain.Domain,
 	ingestRecorder *ingestrec.IngestRecorder,
-	logCheckpointMetaManager checkpoint.LogMetaManagerT,
+	checkpointManager checkpoint.IndexRepairMetaManager,
 ) ([]checkpoint.CheckpointIngestIndexRepairSQL, []checkpoint.CheckpointForeignKeyUpdateSQL, bool, error) {
 	var sqls []checkpoint.CheckpointIngestIndexRepairSQL
 	var fkSqls []checkpoint.CheckpointForeignKeyUpdateSQL
-	if rc.useCheckpoint {
-		exists, err := logCheckpointMetaManager.ExistsCheckpointIngestIndexRepairSQLs(ctx)
+	if checkpointManager != nil {
+		exists, err := checkpointManager.ExistsCheckpointIngestIndexRepairSQLs(ctx)
 		if err != nil {
 			return sqls, fkSqls, false, errors.Trace(err)
 		}
 		if exists {
-			checkpointSQLs, err := logCheckpointMetaManager.LoadCheckpointIngestIndexRepairSQLs(ctx)
+			checkpointSQLs, err := checkpointManager.LoadCheckpointIngestIndexRepairSQLs(ctx)
 			if err != nil {
 				return sqls, fkSqls, false, errors.Trace(err)
 			}
@@ -1593,7 +1594,10 @@ func (rc *LogClient) generateRepairIngestIndexSQLs(
 		}
 	}
 
-	if err := ingestRecorder.UpdateIndexInfo(ctx, rc.dom.InfoSchema()); err != nil {
+	if ingestRecorder == nil {
+		return nil, nil, false, errors.New("missing checkpointed index rebuild plan")
+	}
+	if err := ingestRecorder.UpdateIndexInfo(ctx, dom.InfoSchema()); err != nil {
 		return sqls, fkSqls, false, errors.Trace(err)
 	}
 	if err := ingestRecorder.IterateForeignKeys(func(fkRecord *ingestrec.ForeignKeyRecord) error {
@@ -1682,8 +1686,8 @@ func (rc *LogClient) generateRepairIngestIndexSQLs(
 		return sqls, fkSqls, false, errors.Trace(err)
 	}
 
-	if rc.useCheckpoint && len(sqls) > 0 {
-		if err := logCheckpointMetaManager.SaveCheckpointIngestIndexRepairSQLs(ctx, &checkpoint.CheckpointIngestIndexRepairSQLs{
+	if checkpointManager != nil && (len(sqls) > 0 || len(fkSqls) > 0) {
+		if err := checkpointManager.SaveCheckpointIngestIndexRepairSQLs(ctx, &checkpoint.CheckpointIngestIndexRepairSQLs{
 			SQLs:   sqls,
 			FKSQLs: fkSqls,
 		}); err != nil {
@@ -1700,12 +1704,31 @@ func (rc *LogClient) RepairIngestIndex(
 	logCheckpointMetaManager checkpoint.LogMetaManagerT,
 	g glue.Glue,
 ) error {
-	sqls, fkSqls, fromCheckpoint, err := rc.generateRepairIngestIndexSQLs(ctx, ingestRecorder, logCheckpointMetaManager)
+	var checkpointManager checkpoint.IndexRepairMetaManager
+	if rc.useCheckpoint {
+		checkpointManager = logCheckpointMetaManager
+	}
+	return RepairIndexes(ctx, rc.dom, ingestRecorder, checkpointManager, g)
+}
+
+// RepairIndexes rebuilds recorded indexes after their table records have been restored.
+// A nil checkpoint manager disables checkpoints. A nil recorder resumes a persisted plan.
+func RepairIndexes(
+	ctx context.Context,
+	dom *domain.Domain,
+	ingestRecorder *ingestrec.IngestRecorder,
+	checkpointManager checkpoint.IndexRepairMetaManager,
+	g glue.Glue,
+) error {
+	sqls, fkSqls, fromCheckpoint, err := generateRepairIngestIndexSQLs(ctx, dom, ingestRecorder, checkpointManager)
 	if err != nil {
 		return errors.Trace(err)
 	}
+	if len(sqls) == 0 && len(fkSqls) == 0 {
+		return nil
+	}
 
-	info := rc.dom.InfoSchema()
+	info := dom.InfoSchema()
 	console := glue.GetConsole(g)
 	for i, sql := range sqls {
 		tableInfo, err := info.TableByName(ctx, sql.SchemaName, sql.TableName)
@@ -1715,24 +1738,24 @@ func (rc *LogClient) RepairIngestIndex(
 		sqls[i].OldIndexIDFound = false
 		sqls[i].IndexRepaired = false
 		if fromCheckpoint {
-			for _, idx := range tableInfo.Indices() {
-				indexInfo := idx.Meta()
+			for _, indexInfo := range tableInfo.Meta().Indices {
+				if indexInfo.ID != sql.IndexID && !strings.EqualFold(indexInfo.Name.O, sql.IndexName) {
+					continue
+				}
+				// A previous DROP or ADD DDL can still be running after BR exits.
+				if indexInfo.State != model.StatePublic {
+					return errors.Errorf("index %s on %s.%s has unfinished DDL; retry restore after it finishes", sql.IndexName, sql.SchemaName, sql.TableName)
+				}
 				if indexInfo.ID == sql.IndexID {
-					// the original index id is not dropped
 					sqls[i].OldIndexIDFound = true
 					break
 				}
-				// what if index's state is not public?
-				if indexInfo.Name.O == sql.IndexName {
-					progressTitle := fmt.Sprintf("repair ingest index %s for table %s.%s", sql.IndexName, sql.SchemaName, sql.TableName)
-					// find the same name index, but not the same index id,
-					// which means the repaired index id is created
-					if _, err := fmt.Fprintf(console.Out(), "%s ... %s\n", progressTitle, color.HiGreenString("SKIPPED DUE TO CHECKPOINT MODE")); err != nil {
-						return errors.Trace(err)
-					}
-					sqls[i].IndexRepaired = true
-					break
+				progressTitle := fmt.Sprintf("repair ingest index %s for table %s.%s", sql.IndexName, sql.SchemaName, sql.TableName)
+				if _, err := fmt.Fprintf(console.Out(), "%s ... %s\n", progressTitle, color.HiGreenString("SKIPPED DUE TO CHECKPOINT MODE")); err != nil {
+					return errors.Trace(err)
 				}
+				sqls[i].IndexRepaired = true
+				break
 			}
 		}
 	}
@@ -1761,7 +1784,7 @@ func (rc *LogClient) RepairIngestIndex(
 	}
 
 	sessionCount := defaultRepairIndexSessionCount
-	indexSessions, err := createSessions(ctx, g, rc.dom.Store(), sessionCount)
+	indexSessions, err := createSessions(ctx, g, dom.Store(), sessionCount)
 	if err != nil {
 		return errors.Trace(err)
 	}

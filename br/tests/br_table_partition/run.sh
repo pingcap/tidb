@@ -35,11 +35,26 @@ done
 echo "backup start..."
 run_br --pd $PD_ADDR backup full -s "local://$TEST_DIR/$DB"
 
+# Remove source records so stale global index handles cannot return the old rows.
+for i in $(seq $TABLE_COUNT) _Hash _List; do
+    run_sql "DELETE FROM $DB.$TABLE${i};"
+done
 run_sql "DROP DATABASE $DB;"
 
-# restore full
-echo "restore start..."
-run_br restore full -s "local://$TEST_DIR/$DB" --pd $PD_ADDR
+# An interruption after DROP INDEX must resume the saved rebuild without importing the SSTs again.
+repair_failpoint='github.com/pingcap/tidb/br/pkg/restore/log_client/failed-before-create-ingest-index=return(true)'
+if GO_FAILPOINTS="$repair_failpoint" run_br restore full -s "local://$TEST_DIR/$DB" --pd "$PD_ADDR" > "$TEST_DIR/global-index-interrupted.log" 2>&1; then
+    echo "expected global index repair to be interrupted"
+    exit 1
+fi
+grep 'failed before create ingest index' "$TEST_DIR/global-index-interrupted.log"
+run_br restore full -s "local://$TEST_DIR/$DB" --pd "$PD_ADDR"
+
+# The explicit partition selection checks the physical ID inside the index entry.
+index_count=$(run_sql "SELECT COUNT(*) FROM $DB.${TABLE}_Hash PARTITION (p1) FORCE INDEX (idx);" | awk '/COUNT/{print $2}')
+table_count=$(run_sql "SELECT COUNT(*) FROM $DB.${TABLE}_Hash PARTITION (p1) IGNORE INDEX (idx);" | awk '/COUNT/{print $2}')
+test "$table_count" -gt 0
+test "$index_count" = "$table_count"
 
 for i in $(seq $TABLE_COUNT) _Hash _List; do
     run_sql "SHOW CREATE TABLE $DB.$TABLE${i};" | grep 'PARTITION'

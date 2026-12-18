@@ -220,7 +220,12 @@ func (rc *SnapClient) Close() {
 
 	if rc.restorer != nil {
 		if err := rc.restorer.Close(); err != nil {
-			log.Warn("failed to close file restorer")
+			log.Warn("failed to close file restorer", zap.Error(err))
+		}
+	} else if rc.importer != nil {
+		// Resuming index repair can skip creating the SST restorer that owns the importer.
+		if err := rc.importer.Close(); err != nil {
+			log.Warn("failed to close file importer", zap.Error(err))
 		}
 	}
 

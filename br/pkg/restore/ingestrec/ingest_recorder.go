@@ -56,6 +56,23 @@ func New() *IngestRecorder {
 	}
 }
 
+// AddGlobalIndexes records public global indexes for a restored partitioned table.
+// Their keys or values can still reference source partition IDs after SST import.
+func (i *IngestRecorder) AddGlobalIndexes(table *model.TableInfo) {
+	if table == nil || table.GetPartitionInfo() == nil {
+		return
+	}
+	for _, index := range table.Indices {
+		if !index.Global || index.State != model.StatePublic {
+			continue
+		}
+		if i.items[table.ID] == nil {
+			i.items[table.ID] = make(map[int64]*IngestIndexInfo)
+		}
+		i.items[table.ID][index.ID] = &IngestIndexInfo{IsPrimary: index.Primary}
+	}
+}
+
 func notIngestJob(job *model.Job) bool {
 	return job.ReorgMeta == nil ||
 		job.ReorgMeta.ReorgTp != model.ReorgTypeIngest

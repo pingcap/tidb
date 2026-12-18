@@ -1671,6 +1671,10 @@ func restoreStream(
 	}); err != nil {
 		return errors.Annotate(err, "failed to restore meta files")
 	}
+	targetSchemaVersion, err := currentStorageSchemaVersion(ctx, mgr.GetStorage())
+	if err != nil {
+		return errors.Annotate(err, "failed to get schema version after restoring meta files")
+	}
 	stream.LogDBReplaceMap("built db replace map, start to build rewrite rules", schemasReplace.DbReplaceMap)
 	rewriteRules := buildRewriteRules(schemasReplace)
 
@@ -1747,16 +1751,6 @@ func restoreStream(
 		return errors.Annotate(err, "failed to restore kv files")
 	}
 
-	if cfg.ExplicitFilter {
-		failpoint.Inject("before-set-table-mode-to-normal", func(_ failpoint.Value) {
-			failpoint.Return(errors.New("fail before setting table mode to normal"))
-		})
-
-		if err = client.SetTableModeToNormal(ctx, schemasReplace); err != nil {
-			return errors.Trace(err)
-		}
-	}
-
 	// failpoint to stop for a while after restoring kvs
 	// this is to mimic the scenario that restore takes long time and the lease in schemaInfo has expired and needs refresh
 	failpoint.Inject("post-restore-kv-pending", func(val failpoint.Value) {
@@ -1767,9 +1761,19 @@ func restoreStream(
 		}
 	})
 
-	// make sure schema reload finishes before proceeding
-	if err = waitUntilSchemaReload(ctx, client); err != nil {
+	// A live schema lease alone does not guarantee the restored partition IDs are visible.
+	if err = waitUntilSchemaReload(ctx, client.GetDomain(), targetSchemaVersion); err != nil {
 		return errors.Trace(err)
+	}
+
+	if cfg.ExplicitFilter {
+		failpoint.Inject("before-set-table-mode-to-normal", func(_ failpoint.Value) {
+			failpoint.Return(errors.New("fail before setting table mode to normal"))
+		})
+
+		if err = client.SetTableModeToNormal(ctx, schemasReplace); err != nil {
+			return errors.Trace(err)
+		}
 	}
 
 	if err = client.CleanUpKVFiles(ctx); err != nil {
@@ -1781,7 +1785,8 @@ func restoreStream(
 		return errors.Annotate(err, "failed to insert rows into gc_delete_range")
 	}
 
-	// index ingestion is not captured by regular log backup, so we need to manually ingest again
+	// Log and SST replay retain source partition IDs in global index entries.
+	recordLogRestoreGlobalIndexes(ingestRecorder, mgr.GetDomain().InfoSchema(), schemasReplace.DbReplaceMap)
 	if err = client.RepairIngestIndex(ctx, ingestRecorder, cfg.logCheckpointMetaManager, g); err != nil {
 		return errors.Annotate(err, "failed to repair ingest index")
 	}
@@ -2171,11 +2176,15 @@ func cleanUpWithRetErr(errOut *error, f func(ctx context.Context) error) {
 	}
 }
 
-func waitUntilSchemaReload(ctx context.Context, client *logclient.LogClient) error {
-	log.Info("waiting for schema info finishes reloading")
+func waitUntilSchemaReload(ctx context.Context, dom *domain.Domain, targetVersion int64) error {
+	log.Info("waiting for schema info finishes reloading", zap.Int64("targetSchemaVersion", targetVersion))
 	reloadStart := time.Now()
 	conditionFunc := func() bool {
-		return !client.GetDomain().IsLeaseExpired()
+		if dom.IsLeaseExpired() {
+			return false
+		}
+		schema := dom.InfoSchema()
+		return schema != nil && schema.SchemaMetaVersion() >= targetVersion
 	}
 	if err := utils.WaitUntil(ctx, conditionFunc, waitInfoSchemaReloadCheckInterval, waitInfoSchemaReloadTimeout); err != nil {
 		return errors.Annotate(err, "failed to wait until schema reload")

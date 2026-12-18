@@ -27,9 +27,11 @@ import (
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
 )
 
-type SnapshotMetaManagerT = MetaManager[
-	RestoreKeyType, RestoreValueType, RestoreValueType, CheckpointMetadataForSnapshotRestore,
-]
+// SnapshotMetaManagerT stores snapshot checkpoints, including the index rebuild plan.
+type SnapshotMetaManagerT interface {
+	MetaManager[RestoreKeyType, RestoreValueType, RestoreValueType, CheckpointMetadataForSnapshotRestore]
+	IndexRepairMetaManager
+}
 type LogMetaManagerT = LogMetaManager[
 	LogRestoreKeyType, LogRestoreValueType, LogRestoreValueMarshaled, CheckpointMetadataForLogRestore,
 ]
@@ -74,11 +76,16 @@ type LogMetaManager[K KeyType, SV, LV ValueType, M any] interface {
 	SaveCheckpointProgress(context.Context, *CheckpointProgress) error
 	ExistsCheckpointProgress(context.Context) (bool, error)
 
+	IndexRepairMetaManager
+
+	TryGetStorage() storage.ExternalStorage
+}
+
+// IndexRepairMetaManager persists the rebuild plan before any index is dropped.
+type IndexRepairMetaManager interface {
 	LoadCheckpointIngestIndexRepairSQLs(context.Context) (*CheckpointIngestIndexRepairSQLs, error)
 	SaveCheckpointIngestIndexRepairSQLs(context.Context, *CheckpointIngestIndexRepairSQLs) error
 	ExistsCheckpointIngestIndexRepairSQLs(context.Context) (bool, error)
-
-	TryGetStorage() storage.ExternalStorage
 }
 
 type TableMetaManager[K KeyType, SV, LV ValueType, M any] struct {

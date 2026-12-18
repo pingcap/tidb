@@ -35,6 +35,7 @@ import (
 	"github.com/pingcap/tidb/br/pkg/pdutil"
 	"github.com/pingcap/tidb/br/pkg/registry"
 	"github.com/pingcap/tidb/br/pkg/restore"
+	logclient "github.com/pingcap/tidb/br/pkg/restore/log_client"
 	snapclient "github.com/pingcap/tidb/br/pkg/restore/snap_client"
 	"github.com/pingcap/tidb/br/pkg/restore/tiflashrec"
 	restoreutils "github.com/pingcap/tidb/br/pkg/restore/utils"
@@ -1535,6 +1536,28 @@ func runSnapshotRestore(c context.Context, mgr *conn.Mgr, g glue.Glue, cmdName s
 		}()
 	}
 
+	restoreDBConfig := tweakLocalConfForRestore()
+	defer restoreDBConfig()
+
+	var repairCheckpoint checkpoint.IndexRepairMetaManager
+	if cfg.UseCheckpoint && !isPiTR {
+		repairCheckpoint = cfg.snapshotCheckpointMetaManager
+		repairStarted, err := repairCheckpoint.ExistsCheckpointIngestIndexRepairSQLs(ctx)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		if repairStarted {
+			// The checkpoint is written after checksum. SSTs and backup checksums
+			// refer to the original index IDs, which the repair may have dropped.
+			if err := logclient.RepairIndexes(ctx, mgr.GetDomain(), nil, repairCheckpoint, g); err != nil {
+				return errors.Annotate(err, "failed to resume global index rebuild")
+			}
+			canRestoreSchedulers = true
+			summary.SetSuccessStatus(true)
+			return nil
+		}
+	}
+
 	err = client.InstallPiTRSupport(ctx, snapclient.PiTRCollDep{
 		PDCli:   mgr.GetPDClient(),
 		EtcdCli: mgr.GetDomain().GetEtcdClient(),
@@ -1591,10 +1614,6 @@ func runSnapshotRestore(c context.Context, mgr *conn.Mgr, g glue.Glue, cmdName s
 	if err != nil {
 		return errors.Trace(err)
 	}
-
-	// pre-set TiDB config for restore
-	restoreDBConfig := tweakLocalConfForRestore()
-	defer restoreDBConfig()
 
 	if client.GetSupportPolicy() {
 		// create policy if backupMeta has policies.
@@ -1764,6 +1783,14 @@ func runSnapshotRestore(c context.Context, mgr *conn.Mgr, g glue.Glue, cmdName s
 	err = client.RestoreSystemSchemas(ctx, cfg.TableFilter, loadSysTablePhysical)
 	if err != nil {
 		return errors.Trace(err)
+	}
+
+	// PITR still needs the original index IDs to replay the log backup.
+	if !isPiTR {
+		recorder := recordSnapshotGlobalIndexes(createdTables)
+		if err := logclient.RepairIndexes(ctx, mgr.GetDomain(), recorder, repairCheckpoint, g); err != nil {
+			return errors.Annotate(err, "failed to rebuild global indexes")
+		}
 	}
 
 	failpoint.InjectCall("run-snapshot-restore-about-to-finish", &err)

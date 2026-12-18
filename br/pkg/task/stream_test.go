@@ -27,8 +27,12 @@ import (
 	backuppb "github.com/pingcap/kvproto/pkg/brpb"
 	berrors "github.com/pingcap/tidb/br/pkg/errors"
 	"github.com/pingcap/tidb/br/pkg/metautil"
+	"github.com/pingcap/tidb/br/pkg/restore/ingestrec"
 	"github.com/pingcap/tidb/br/pkg/storage"
 	"github.com/pingcap/tidb/br/pkg/stream"
+	"github.com/pingcap/tidb/pkg/infoschema"
+	"github.com/pingcap/tidb/pkg/meta/model"
+	pmodel "github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/oracle"
 )
@@ -227,6 +231,52 @@ func TestGetExternalStorageOptions(t *testing.T) {
 	require.NoError(t, err)
 	options := getExternalStorageOptions(&cfg, u)
 	require.NotNil(t, options.HTTPClient)
+}
+
+func TestRecordLogRestoreGlobalIndexesFromFinalSchema(t *testing.T) {
+	// Use the final schema after log replay: only the remapped, unfiltered table
+	// that still exists should contribute its global index to the repair plan.
+	var tableInfos []*model.TableInfo
+	tables := make(map[int64]*stream.TableReplace)
+	column := pmodel.NewCIStr("c")
+	for i, name := range []string{"remapped", "reused", "filtered"} {
+		tableID, partitionID := int64(i+100), int64(i+200)
+		tableInfos = append(tableInfos, &model.TableInfo{
+			ID:      tableID,
+			Name:    pmodel.NewCIStr(name),
+			State:   model.StatePublic,
+			Columns: []*model.ColumnInfo{{Name: column, State: model.StatePublic}},
+			Indices: []*model.IndexInfo{{
+				ID:      1,
+				Name:    pmodel.NewCIStr("idx"),
+				State:   model.StatePublic,
+				Global:  true,
+				Columns: []*model.IndexColumn{{Name: column}},
+			}},
+			Partition: &model.PartitionInfo{Enable: true, Definitions: []model.PartitionDefinition{{ID: partitionID}}},
+		})
+		oldID := partitionID + 100
+		if name == "reused" {
+			oldID = partitionID
+		}
+		tables[int64(i+1)] = &stream.TableReplace{
+			TableID:      tableID,
+			PartitionMap: map[int64]int64{oldID: partitionID},
+			FilteredOut:  name == "filtered",
+		}
+	}
+	tables[4] = &stream.TableReplace{TableID: 999, PartitionMap: map[int64]int64{9: 10}}
+	schema := infoschema.MockInfoSchema(tableInfos)
+
+	recorder := ingestrec.New()
+	recordLogRestoreGlobalIndexes(recorder, schema, map[int64]*stream.DBReplace{1: {TableMap: tables}})
+	require.NoError(t, recorder.UpdateIndexInfo(context.Background(), schema))
+	var names []string
+	require.NoError(t, recorder.Iterate(func(_, _ int64, info *ingestrec.IngestIndexInfo) error {
+		names = append(names, info.TableName.O)
+		return nil
+	}))
+	require.Equal(t, []string{"remapped"}, names)
 }
 
 func TestBuildKeyRangesFromSchemasReplace(t *testing.T) {
