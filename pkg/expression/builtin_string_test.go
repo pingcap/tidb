@@ -1815,11 +1815,18 @@ func TestField(t *testing.T) {
 	}()
 	stmtCtx.SetTypeFlags(oldTypeFlags.WithIgnoreTruncateErr(true))
 
+	lower := types.NewDecFromStringForTest("9223372036854775807")
+	upper := types.NewDecFromStringForTest("9223372036854775808")
 	tbl := []struct {
 		argLst []any
 		ret    any
 	}{
 		{[]any{"ej", "Hej", "ej", "Heja", "hej", "foo"}, int64(2)},
+		{[]any{lower, upper}, int64(0)},
+		{[]any{lower, upper, lower}, int64(2)},
+		{[]any{upper, lower, upper}, int64(2)},
+		{[]any{upper, int64(9223372036854775807), upper}, int64(2)},
+		{[]any{types.NewDecFromStringForTest("1.00"), 1}, int64(1)},
 		{[]any{"fo", "Hej", "ej", "Heja", "hej", "foo"}, int64(0)},
 		{[]any{"ej", "Hej", "ej", "Heja", "ej", "hej", "foo"}, int64(2)},
 		{[]any{1, 2, 3, 11, 1}, int64(4)},
