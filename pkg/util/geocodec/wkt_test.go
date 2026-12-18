@@ -204,6 +204,14 @@ func TestWriteWKT(t *testing.T) {
 	out, err := ToWKT(bareOf(0, le(TypePoint, dimsXYZM, coords(0.30000000000000004, 1e20, 1e-7, math.Copysign(0, -1)))), false)
 	require.NoError(t, err)
 	require.Equal(t, "POINT ZM (0.30000000000000004 1e20 0.0000001 -0)", out)
+	for _, g := range [][]byte{
+		line(dimsXY, math.NaN(), 1, 2, 3),
+		line(dimsXYZ, 0, 1, math.Inf(1), 2, 3, 4),
+		polygon(dimsXY, []float64{0, 0, 1, 0, math.Inf(-1), 1, 0, 0}),
+	} {
+		_, err := ToWKT(bareOf(0, g), false)
+		require.ErrorIs(t, err, ErrInvalid, "%X", g)
+	}
 	// No empty geometry except GEOMETRYCOLLECTION EMPTY: MySQL has no other.
 	empty := func(typ GeomType, d dims) []byte { return le(typ, d, count(0)) }
 	for name, g := range map[string][]byte{

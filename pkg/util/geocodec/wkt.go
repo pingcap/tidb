@@ -473,10 +473,11 @@ func (w *wktWriter) line(d dims) error {
 	}
 	return w.list(n, func() error {
 		p, err := w.c.next(d.size())
-		if err == nil {
-			w.position(p)
+		if err != nil || !finite(p) {
+			return ErrInvalid
 		}
-		return err
+		w.position(p)
+		return nil
 	})
 }
 
