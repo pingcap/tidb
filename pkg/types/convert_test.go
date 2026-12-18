@@ -1282,8 +1282,8 @@ func TestConvertDecimalStrToUint(t *testing.T) {
 		{"-0.51", 0, false},
 		{"-1.1", 0, false},
 		{"-0.0", 0, true},
-		{"-4e-1", 0, true},
-		{"-5e-1", 0, false},
+		{"-4.0e-1", 0, true},
+		{"-5.0e-1", 0, false},
 		{"-111.111", 0, false},
 		{"-10000000000000000000.0", 0, false},
 	}

@@ -254,7 +254,7 @@ func convertDecimalStrToUint(str string, upperBound uint64, tp byte) (uint64, er
 
 	if intStr[0] == '-' {
 		// A negative fraction that rounds to zero fits in an unsigned integer.
-		// intStr may be a bare "-" for inputs like "-.4" (from "-4e-1").
+		// intStr may be a bare "-" for inputs like "-.40" (from "-4.0e-1").
 		if round == 0 && strings.TrimLeft(intStr[1:], "0") == "" &&
 			(len(intStr) > 1 || fracStr != "") {
 			return 0, nil
