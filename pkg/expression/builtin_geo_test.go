@@ -31,7 +31,7 @@ func TestGeometryFunctionCorruptStoredValue(t *testing.T) {
 	tp := types.NewFieldType(mysql.TypeGeometry)
 	tp.SetCharset(charset.CharsetBin)
 	tp.SetCollate(charset.CollationBin)
-	for _, fn := range []string{ast.StAsText, ast.StAsBinary, ast.StAsEWKB} {
+	for _, fn := range []string{ast.StAsText, ast.StAsBinary, ast.StAsEWKB, ast.StAsEWKT} {
 		f, err := geometryFuncs[fn].getFunction(ctx, []Expression{&Column{RetType: tp, Index: 0}})
 		require.NoError(t, err)
 		eval := func(stored []byte) error {

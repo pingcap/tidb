@@ -27,15 +27,67 @@ import (
 // any case, no empty geometry except GEOMETRYCOLLECTION EMPTY, a MULTIPOINT's points all in
 // parentheses or none.
 func FromWKT(wkt string, srid uint32, swapXY bool, check func(x, y float64) error) ([]byte, error) {
-	p := wktParser{s: wkt, out: make([]byte, 1+sridSize, 1+sridSize+len(wkt)), xyVisitor: xyVisitor{swapXY: swapXY, check: check}}
-	p.out[0] = Version1
-	if _, err := p.geometry(1, wktDims{}); err != nil {
+	p := newWKTParser(wkt)
+	p.xyVisitor = xyVisitor{swapXY: swapXY, check: check}
+	if err := p.parse(); err != nil {
 		return nil, err
 	}
-	if p.peek(); p.pos < len(p.s) || p.broken {
-		return nil, ErrInvalid
-	}
 	return finishInput(p.out, srid, p.checkErr)
+}
+
+// FromEWKT converts EWKT, as ST_GeomFromEWKT takes it, into the stored format by FromEWKB's
+// rules. It reads FromWKT's WKT plus PostGIS's EWKT: an SRID=n; prefix, else SRID 0, every
+// empty geometry, a MULTIPOINT's points with or without parentheses.
+func FromEWKT(ewkt string) (stored []byte, srid uint32, env Envelope, err error) {
+	p := newWKTParser(ewkt)
+	p.ewkt = true
+	if srid, err = p.sridPrefix(); err == nil {
+		err = p.parse()
+	}
+	if err != nil {
+		return nil, 0, Envelope{}, err
+	}
+	binary.LittleEndian.PutUint32(p.out[1:], srid)
+	bare, _, sum, err := ParseColumnValue(p.out[1:])
+	if err != nil {
+		return nil, 0, Envelope{}, err
+	}
+	return append(p.out[:1], bare...), srid, sum.Envelope, nil
+}
+
+func newWKTParser(s string) *wktParser {
+	p := &wktParser{s: s, out: make([]byte, 1+sridSize, 1+sridSize+len(s))}
+	p.out[0] = Version1
+	return p
+}
+
+func (p *wktParser) parse() error {
+	if _, err := p.geometry(1, wktDims{}); err != nil {
+		return err
+	}
+	if p.peek(); p.pos < len(p.s) || p.broken {
+		return ErrInvalid
+	}
+	return nil
+}
+
+// sridPrefix reads PostGIS's SRID=n; prefix if there is one: SRID in any case, no space around
+// the equals sign, n unsigned and 32 bits.
+func (p *wktParser) sridPrefix() (uint32, error) {
+	p.peek()
+	if len(p.s)-p.pos < 5 || !strings.EqualFold(p.s[p.pos:p.pos+5], "SRID=") {
+		return 0, nil
+	}
+	p.pos += 5
+	start := p.pos
+	if p.digits() == 0 {
+		return 0, ErrInvalid
+	}
+	srid, err := strconv.ParseUint(p.s[start:p.pos], 10, 32)
+	if err != nil {
+		return 0, ErrInvalid
+	}
+	return uint32(srid), p.expect(';')
 }
 
 // wktDims is what fixes a geometry's dimensions: a Z, M or ZM marker, else its first
@@ -58,6 +110,7 @@ type wktParser struct {
 	xyVisitor
 	// broken is MySQL's structure rules failing, reported after any syntax error.
 	broken bool
+	ewkt   bool
 }
 
 func (p *wktParser) peek() byte {
@@ -239,7 +292,7 @@ func (p *wktParser) polygon(cur *wktDims) error {
 	return err
 }
 
-// multiPoint reads a MULTIPOINT's points, either all in parentheses or none of them.
+// multiPoint reads a MULTIPOINT's points: in WKT either all in parentheses or none of them.
 func (p *wktParser) multiPoint(cur *wktDims) error {
 	if p.peek() != '(' {
 		return ErrInvalid
@@ -250,6 +303,12 @@ func (p *wktParser) multiPoint(cur *wktDims) error {
 	p.pos = open
 	_, err := p.counted(func() error {
 		p.header(TypePoint)
+		if empty, err := p.memberEmpty(TypePoint, cur); empty || err != nil {
+			return err
+		}
+		if p.ewkt {
+			parenthesized = p.peek() == '('
+		}
 		if parenthesized {
 			return p.point(cur)
 		}
@@ -293,7 +352,8 @@ func (p *wktParser) geometry(depth int, parent wktDims) (dims, error) {
 	if typ == 0 || cur.known && parent.known && cur.d != parent.d {
 		return 0, ErrInvalid
 	}
-	if typ >= TypeMultiPoint && typ <= TypeMultiPolygon && depth == MaxDepth {
+	empty := (p.ewkt || typ == TypeGeometryCollection) && p.emptyWord()
+	if !empty && typ >= TypeMultiPoint && typ <= TypeMultiPolygon && depth == MaxDepth {
 		// Their members are a level deeper, and there is at least one.
 		return 0, ErrTooDeep
 	}
@@ -302,23 +362,31 @@ func (p *wktParser) geometry(depth int, parent wktDims) (dims, error) {
 	}
 	p.header(typ)
 	var err error
-	switch typ {
-	case TypePoint:
+	switch {
+	case empty:
+		p.empty(typ, &cur, parent)
+	case typ == TypePoint:
 		err = p.point(&cur)
-	case TypeLineString:
+	case typ == TypeLineString:
 		err = p.line(&cur, 2, false)
-	case TypePolygon:
+	case typ == TypePolygon:
 		err = p.polygon(&cur)
-	case TypeMultiPoint:
+	case typ == TypeMultiPoint:
 		err = p.multiPoint(&cur)
-	case TypeMultiLineString:
+	case typ == TypeMultiLineString:
 		_, err = p.counted(func() error {
 			p.header(TypeLineString)
+			if empty, err := p.memberEmpty(TypeLineString, &cur); empty || err != nil {
+				return err
+			}
 			return p.line(&cur, 2, false)
 		})
-	case TypeMultiPolygon:
+	case typ == TypeMultiPolygon:
 		_, err = p.counted(func() error {
 			p.header(TypePolygon)
+			if empty, err := p.memberEmpty(TypePolygon, &cur); empty || err != nil {
+				return err
+			}
 			return p.polygon(&cur)
 		})
 	default:
@@ -333,33 +401,63 @@ func (p *wktParser) geometry(depth int, parent wktDims) (dims, error) {
 	return cur.d, nil
 }
 
-// collection reads a GEOMETRYCOLLECTION: EMPTY, () with only white space between, or a list.
+func (p *wktParser) emptyWord() bool {
+	at := p.pos
+	if p.word() == "EMPTY" {
+		return true
+	}
+	p.pos = at
+	return false
+}
+
+// empty writes an empty geometry's body. Its dimensions are its marker's, else a marked
+// parent's, else 2D, as in PostGIS.
+func (p *wktParser) empty(typ GeomType, cur *wktDims, parent wktDims) {
+	if !cur.known {
+		cur.known = true
+		if parent.marked {
+			cur.d = parent.d
+		}
+		p.fix(cur.d)
+	}
+	if typ != TypePoint {
+		p.out = append(p.out, 0, 0, 0, 0)
+		return
+	}
+	for range cur.d.size() / 8 {
+		p.out = binary.LittleEndian.AppendUint64(p.out, emptyPointNaN)
+	}
+}
+
+// memberEmpty reads a MULTI type's EMPTY member, in EWKT only; parent is the MULTI type's.
+func (p *wktParser) memberEmpty(typ GeomType, parent *wktDims) (bool, error) {
+	if !p.ewkt || !p.emptyWord() {
+		return false, nil
+	}
+	var cur wktDims
+	p.empty(typ, &cur, *parent)
+	if parent.known && parent.d != cur.d {
+		return true, ErrInvalid
+	}
+	parent.d, parent.known = cur.d, true
+	return true, nil
+}
+
+// collection reads a GEOMETRYCOLLECTION's members, or () with only white space between, which
+// MySQL reads as GEOMETRYCOLLECTION EMPTY.
 func (p *wktParser) collection(depth int, parent wktDims, cur *wktDims) error {
 	members := parent
 	if cur.known {
 		members = *cur
 	}
-	empty := func() error {
-		p.out = append(p.out, 0, 0, 0, 0)
-		if !cur.known {
-			cur.known = true
-			if parent.marked {
-				cur.d = parent.d
-			}
-			p.fix(cur.d)
-		}
-		return nil
-	}
 	if p.peek() != '(' {
-		if p.word() != "EMPTY" {
-			return ErrInvalid
-		}
-		return empty()
+		return ErrInvalid
 	}
 	open := p.pos
 	if p.pos++; p.peek() == ')' {
 		p.pos++
-		return empty()
+		p.empty(TypeGeometryCollection, cur, parent)
+		return nil
 	}
 	p.pos = open
 	_, err := p.counted(func() error {
@@ -380,10 +478,35 @@ func (p *wktParser) collection(depth int, parent wktDims, cur *wktDims) error {
 // markers, X and Y swapped if swapXY. A malformed value, or an empty geometry other than
 // GEOMETRYCOLLECTION EMPTY, is ErrInvalid.
 func ToWKT(bare []byte, swapXY bool) (string, error) {
+	w := wktWriter{swap: swapXY}
+	return w.write(bare)
+}
+
+// ToEWKT writes a bare value as ST_AsEWKT returns it: PostGIS's EWKT, SRID=n; first unless the
+// SRID is 0, every empty geometry, longitude first, numbers as in ToWKT. A malformed value is
+// ErrInvalid.
+func ToEWKT(bare []byte) (string, error) {
+	w := wktWriter{ewkt: true}
+	ewkt, err := w.write(bare)
+	if err == nil && w.lostZ {
+		// No coordinates tell an empty geometry's Z, so every keyword gets its marker: POINTZ.
+		w = wktWriter{ewkt: true, markZ: true}
+		ewkt, err = w.write(bare)
+	}
+	return ewkt, err
+}
+
+func (w *wktWriter) write(bare []byte) (string, error) {
 	if len(bare) < sridSize {
 		return "", ErrInvalid
 	}
-	w := wktWriter{c: cursor{buf: bare[sridSize:]}, swap: swapXY, buf: make([]byte, 0, 2*len(bare))}
+	w.c = cursor{buf: bare[sridSize:]}
+	w.buf = make([]byte, 0, 2*len(bare))
+	if srid := binary.LittleEndian.Uint32(bare); w.ewkt && srid != 0 {
+		w.buf = append(w.buf, "SRID="...)
+		w.buf = strconv.AppendUint(w.buf, uint64(srid), 10)
+		w.buf = append(w.buf, ';')
+	}
 	if err := w.geometry(1, anyType, dimsXY); err != nil {
 		return "", err
 	}
@@ -395,9 +518,12 @@ func ToWKT(bare []byte, swapXY bool) (string, error) {
 
 // wktWriter reads with the validator's checks, so a corrupt stored value is an error.
 type wktWriter struct {
-	c    cursor
-	swap bool
-	buf  []byte
+	c     cursor
+	swap  bool
+	ewkt  bool
+	markZ bool
+	lostZ bool
+	buf   []byte
 }
 
 // float writes the shortest decimal that reads back, in exponent notation from 1e15 and below
@@ -431,21 +557,60 @@ func (w *wktWriter) position(p []byte) {
 	}
 }
 
-// keyword writes name, and for Z or M PostGIS's spelling: "POINT Z (".
+// keyword writes name with PostGIS's marker for Z or M: "POINT Z (" in WKT; in EWKT M only,
+// "POINTM(", unless markZ, since the number of coordinates tells Z.
 func (w *wktWriter) keyword(name string, d dims) {
 	w.buf = append(w.buf, name...)
-	w.buf = append(w.buf, [...]string{"", " Z ", " M ", " ZM "}[d]...)
+	if !w.ewkt {
+		w.buf = append(w.buf, [...]string{"", " Z ", " M ", " ZM "}[d]...)
+	} else if d == dimsXYM || w.markZ {
+		w.buf = append(w.buf, [...]string{"", "Z", "M", "ZM"}[d]...)
+	}
 }
 
-func (w *wktWriter) point(d dims) error {
-	p, err := w.c.next(d.size())
-	if err != nil || !finite(p) {
-		return ErrInvalid
+// emptyIf writes EMPTY if empty, after a space if named.
+func (w *wktWriter) emptyIf(empty, named bool, d dims) bool {
+	if empty {
+		w.lostZ = w.lostZ || d&dimsXYZ != 0
+		if named && w.buf[len(w.buf)-1] != ' ' {
+			w.buf = append(w.buf, ' ')
+		}
+		w.buf = append(w.buf, "EMPTY"...)
 	}
-	w.buf = append(w.buf, '(')
+	return empty
+}
+
+// point writes a MULTIPOINT's member without parentheses in EWKT, as PostGIS does.
+func (w *wktWriter) point(d dims, named bool) error {
+	p, err := w.c.next(d.size())
+	if err != nil {
+		return err
+	}
+	if !finite(p) {
+		if !w.ewkt || !allNaN(p) {
+			return ErrInvalid
+		}
+		w.emptyIf(true, named, d)
+		return nil
+	}
+	parens := named || !w.ewkt
+	if parens {
+		w.buf = append(w.buf, '(')
+	}
 	w.position(p)
-	w.buf = append(w.buf, ')')
+	if parens {
+		w.buf = append(w.buf, ')')
+	}
 	return nil
+}
+
+func allNaN(coords []byte) bool {
+	for i := 0; i < len(coords); i += 8 {
+		if !math.IsNaN(math.Float64frombits(binary.LittleEndian.Uint64(coords[i:]))) {
+			return false
+		}
+	}
+	return true
 }
 
 // list writes n items in parentheses; none is ErrInvalid.
@@ -466,11 +631,15 @@ func (w *wktWriter) list(n int, item func() error) error {
 	return nil
 }
 
-func (w *wktWriter) line(d dims) error {
+func (w *wktWriter) line(d dims, named bool) error {
 	n, err := w.c.count(d.size())
-	if err != nil {
+	if err != nil || w.emptyIf(n == 0 && w.ewkt, named, d) {
 		return err
 	}
+	return w.positions(n, d)
+}
+
+func (w *wktWriter) positions(n int, d dims) error {
 	return w.list(n, func() error {
 		p, err := w.c.next(d.size())
 		if err != nil || !finite(p) {
@@ -481,12 +650,18 @@ func (w *wktWriter) line(d dims) error {
 	})
 }
 
-func (w *wktWriter) polygon(d dims) error {
+func (w *wktWriter) polygon(d dims, named bool) error {
 	n, err := w.c.count(4)
-	if err != nil {
+	if err != nil || w.emptyIf(n == 0 && w.ewkt, named, d) {
 		return err
 	}
-	return w.list(n, func() error { return w.line(d) })
+	return w.list(n, func() error {
+		m, err := w.c.count(d.size())
+		if err != nil {
+			return err
+		}
+		return w.positions(m, d)
+	})
 }
 
 var wktNames = [...]string{
@@ -512,28 +687,21 @@ func (w *wktWriter) geometry(depth int, want GeomType, parentDims dims) error {
 	if !ok || hasSRID || depth > 1 && (d != parentDims || want != anyType && typ != want) {
 		return ErrInvalid
 	}
-	if want == anyType {
+	named := want == anyType
+	if named {
 		w.keyword(wktNames[typ], d)
 	}
 	switch typ {
 	case TypePoint:
-		return w.point(d)
+		return w.point(d, named)
 	case TypeLineString:
-		return w.line(d)
+		return w.line(d, named)
 	case TypePolygon:
-		return w.polygon(d)
+		return w.polygon(d, named)
 	}
 	n, err := w.c.count(5)
-	if err != nil {
+	if err != nil || w.emptyIf(n == 0 && (w.ewkt || typ == TypeGeometryCollection), named, d) {
 		return err
-	}
-	if typ == TypeGeometryCollection && n == 0 {
-		// The Z and M markers end in a space.
-		if d == dimsXY {
-			w.buf = append(w.buf, ' ')
-		}
-		w.buf = append(w.buf, "EMPTY"...)
-		return nil
 	}
 	return w.list(n, func() error { return w.geometry(depth+1, memberTypeOf(typ), d) })
 }
