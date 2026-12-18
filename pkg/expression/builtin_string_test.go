@@ -1824,6 +1824,9 @@ func TestField(t *testing.T) {
 		{[]any{"ej", "Hej", "ej", "Heja", "hej", "foo"}, int64(2)},
 		{[]any{lower, upper}, int64(0)},
 		{[]any{lower, upper, lower}, int64(2)},
+		// A literal NULL forces mixed numeric FIELD arguments to REAL in MySQL.
+		{[]any{lower, upper, nil, lower}, int64(1)},
+		{[]any{int64(9223372036854775807), int64(9223372036854775806), nil}, int64(1)},
 		{[]any{upper, lower, upper}, int64(2)},
 		{[]any{upper, int64(9223372036854775807), upper}, int64(2)},
 		{[]any{types.NewDecFromStringForTest("1.00"), 1}, int64(1)},
@@ -1831,6 +1834,7 @@ func TestField(t *testing.T) {
 		{[]any{"ej", "Hej", "ej", "Heja", "ej", "hej", "foo"}, int64(2)},
 		{[]any{1, 2, 3, 11, 1}, int64(4)},
 		{[]any{nil, 2, 3, 11, 1}, int64(0)},
+		{[]any{"a", "b", nil, "a"}, int64(3)},
 		{[]any{1.1, 2.1, 3.1, 11.1, 1.1}, int64(4)},
 		{[]any{1.1, "2.1", "3.1", "11.1", "1.1"}, int64(4)},
 		{[]any{"1.1a", 2.1, 3.1, 11.1, 1.1}, int64(4)},
@@ -1838,14 +1842,23 @@ func TestField(t *testing.T) {
 		{[]any{"abc", 0, 1, 11.1, 1.1}, int64(1)},
 	}
 	for _, c := range tbl {
-		fc := funcs[ast.Field]
-		f, err := fc.getFunction(ctx, datumsToConstants(types.MakeDatums(c.argLst...)))
+		args := datumsToConstants(types.MakeDatums(c.argLst...))
+		f, err := NewFunctionBase(ctx, ast.Field, types.NewFieldType(mysql.TypeLonglong), args...)
 		require.NoError(t, err)
 		require.NotNil(t, f)
-		r, err := evalBuiltinFunc(f, ctx, chunk.Row{})
+		r, err := f.Eval(ctx, chunk.Row{})
 		require.NoError(t, err)
 		testutil.DatumEqual(t, types.NewDatum(c.ret), r)
 	}
+
+	// A NULL with a DECIMAL type retains exact comparison, unlike a NULL literal.
+	args := datumsToConstants(types.MakeDatums(lower, upper, nil, lower))
+	args[2] = &Constant{RetType: types.NewFieldType(mysql.TypeNewDecimal)}
+	f, err := NewFunctionBase(ctx, ast.Field, types.NewFieldType(mysql.TypeLonglong), args...)
+	require.NoError(t, err)
+	r, err := f.Eval(ctx, chunk.Row{})
+	require.NoError(t, err)
+	require.Equal(t, int64(3), r.GetInt64())
 }
 
 func TestLpad(t *testing.T) {
