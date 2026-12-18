@@ -818,8 +818,12 @@ impl<KvC: KvConnect + Clone + Send + Sync + 'static> StoreHealthFeedbackRequeste
 /// Cache and transport capabilities for the shared source replica selector.
 /// Embedding clients provide canonical store facts; the native sender retains
 /// the one request's attempt/error state and owns every routing decision.
+/// Native `async fn`s, not `#[async_trait]`: every request routes through
+/// these, and a boxed future per call was an allocation per layer (client-go
+/// calls the selector's functions directly). The one implementation is
+/// concrete, so its futures are `Send` where it is used.
 #[doc(hidden)]
-#[async_trait]
+#[allow(async_fn_in_trait)]
 pub trait ReplicaRouting: PdClient {
     fn forwarding_enabled(&self) -> bool;
     async fn get_store_by_id(&self, id: StoreId) -> Result<()>;
@@ -1198,7 +1202,6 @@ pub trait ReplicaRouting: PdClient {
     }
 }
 
-#[async_trait]
 impl<KvC, P> ReplicaRouting for PdRpcClient<KvC, P>
 where
     KvC: KvConnect + Send + Sync + 'static,
