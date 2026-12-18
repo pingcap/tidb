@@ -349,79 +349,94 @@ impl<Req: KvRequest> Dispatch<Req> {
         duration: Duration,
         result: &Result<Box<dyn std::any::Any>>,
     ) {
+        let request = &self.request as &dyn std::any::Any;
+        let response = result.as_ref().ok();
         // client-go `actionPessimisticLock.handleSingleBatch`: each lock RPC
         // charges `LockRPCTime`/`LockRPCCount`, and one whose keys all locked
         // is a candidate for the slowest request.
-        if let Some(lock) = (&self.request as &dyn std::any::Any).downcast_ref::<kvrpcpb::PessimisticLockRequest>() {
-            if let Some(details) = crate::util::lock_keys_details_from_context(&self.trace_context)
-                .cloned()
-                .or_else(|| {
-                    crate::util::lock_keys_details_from_context(&crate::trace::current_trace_context()).cloned()
-                })
-            {
+        if let Some(lock) = request.downcast_ref::<kvrpcpb::PessimisticLockRequest>() {
+            self.with_context_value(crate::util::lock_keys_details_from_context, |details| {
                 let mut details = details.lock().unwrap();
                 details.lock_rpc_time_ns = details
                     .lock_rpc_time_ns
                     .wrapping_add(i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX));
                 details.lock_rpc_count = details.lock_rpc_count.wrapping_add(1);
-                if let Some(response) = result
-                    .as_ref()
-                    .ok()
+                if let Some(response) = response
                     .and_then(|response| response.downcast_ref::<kvrpcpb::PessimisticLockResponse>())
                 {
                     if response.region_error.is_none() && response.errors.is_empty() {
                         details.merge_request_details(
                             duration,
                             lock.context.as_ref().map_or(0, |context| context.region_id),
-                            self.target.clone(),
+                            self.target.as_str(),
                             response.exec_details_v2.as_deref(),
                         );
                     }
                 }
-            }
+            });
+            return;
         }
         // client-go `prewrite1BatchReqHandler.handleSingleBatchSucceed` and
         // `actionCommit.handleSingleBatch` merge the request into the
         // committer's detail: every prewrite whose keys all succeeded, and the
         // primary commit of a non-async-commit transaction.
-        let request_any = &self.request as &dyn std::any::Any;
-        if !request_any.is::<kvrpcpb::PrewriteRequest>() && !request_any.is::<kvrpcpb::CommitRequest>() {
-            return;
-        }
-        if let Some(committer) = crate::util::committer_detail_from_context(&self.trace_context)
-            .cloned()
-            .or_else(|| crate::util::committer_detail_from_context(&crate::trace::current_trace_context()).cloned())
-        {
-            let request = &self.request as &dyn std::any::Any;
-            let response = result.as_ref().ok();
-            if let (Some(prewrite), Some(response)) = (
-                request.downcast_ref::<kvrpcpb::PrewriteRequest>(),
-                response.and_then(|response| response.downcast_ref::<kvrpcpb::PrewriteResponse>()),
-            ) {
-                if response.region_error.is_none() && response.errors.is_empty() {
-                    committer.detail.lock().unwrap().merge_prewrite_request_details(
-                        duration,
-                        prewrite.context.as_ref().map_or(0, |context| context.region_id),
-                        self.target.clone(),
-                        response.exec_details_v2.as_deref(),
-                    );
-                }
+        if let Some(prewrite) = request.downcast_ref::<kvrpcpb::PrewriteRequest>() {
+            let Some(response) =
+                response.and_then(|response| response.downcast_ref::<kvrpcpb::PrewriteResponse>())
+            else {
+                return;
+            };
+            if response.region_error.is_some() || !response.errors.is_empty() {
+                return;
             }
-            if let (Some(commit), Some(response)) = (
-                request.downcast_ref::<kvrpcpb::CommitRequest>(),
-                response.and_then(|response| response.downcast_ref::<kvrpcpb::CommitResponse>()),
-            ) {
-                if committer.merge_commit_primary
-                    && commit.commit_role == kvrpcpb::CommitRole::Primary as i32
-                    && response.region_error.is_none()
-                {
+            self.with_context_value(crate::util::committer_detail_from_context, |committer| {
+                committer.detail.lock().unwrap().merge_prewrite_request_details(
+                    duration,
+                    prewrite.context.as_ref().map_or(0, |context| context.region_id),
+                    self.target.as_str(),
+                    response.exec_details_v2.as_deref(),
+                );
+            });
+        } else if let Some(commit) = request.downcast_ref::<kvrpcpb::CommitRequest>() {
+            let Some(response) =
+                response.and_then(|response| response.downcast_ref::<kvrpcpb::CommitResponse>())
+            else {
+                return;
+            };
+            if commit.commit_role != kvrpcpb::CommitRole::Primary as i32
+                || response.region_error.is_some()
+            {
+                return;
+            }
+            self.with_context_value(crate::util::committer_detail_from_context, |committer| {
+                if committer.merge_commit_primary {
                     committer.detail.lock().unwrap().merge_commit_request_details(
                         duration,
                         commit.context.as_ref().map_or(0, |context| context.region_id),
-                        self.target.clone(),
+                        self.target.as_str(),
                         response.exec_details_v2.as_deref(),
                     );
                 }
+            });
+        }
+    }
+
+    /// client-go `ctx.Value(key)` for this send: the value in the trace
+    /// context the request was built in, else in the one the running task is
+    /// scoped to, read where it is rather than cloned out of either.
+    fn with_context_value<V>(
+        &self,
+        lookup: impl Fn(&crate::trace::TraceContext) -> Option<&V>,
+        charge: impl FnOnce(&V),
+    ) {
+        match lookup(&self.trace_context) {
+            Some(value) => charge(value),
+            None => {
+                crate::trace::with_active_trace_context(|context| {
+                    if let Some(value) = lookup(context) {
+                        charge(value);
+                    }
+                });
             }
         }
     }
