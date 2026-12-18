@@ -12,23 +12,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! TiKV store HTTP/2 connections. The generated Tonic stubs accept a
-//! Service over gRPC bodies. Building Hyper directly here lets the Go
-//! scheduler drive the socket, HTTP/2 tasks and keepalive clock together.
+//! TiKV store HTTP/2 connections, driven with `h2` directly: one task per
+//! connection reads it and keeps it alive (grpc-go's reader and keepalive
+//! goroutines), and callers write their own streams (grpc-go's writer
+//! takes their frames). Tonic's generated stubs call through a Service over
+//! gRPC bodies; BatchCommands writes and reads its raw stream itself
+//! ([`tikv_client::go::grpc_stream`]).
 
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use hyper::client::conn::http2::{Builder, SendRequest};
-use hyper::rt::{Executor, Sleep, Timer};
+use bytes::Bytes;
 use hyper::{header, Request, Response, Uri};
-use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use tidb_goruntime::proc::{self, TcpStream, WorkerSleep};
+use tikv_client::go::grpc_stream::RawStream;
 use tikv_client::go::transport::{self, Channel, Settings, Tls, Transport};
 use tokio::sync::Mutex;
 use tokio_rustls::TlsConnector;
@@ -45,55 +48,6 @@ pub(super) fn install() {
         },
         sleep: proc::sleep_on_worker,
     });
-}
-
-/// Hyper drives the connection and its request bodies as separate tasks.
-/// Poll them together so the h2 stream lock stays local even if an idle
-/// worker steals the connection. Other connections can run in parallel.
-#[derive(Clone)]
-struct Scheduler(futures::channel::mpsc::UnboundedSender<tikv_client::go::Job>);
-
-impl Scheduler {
-    fn new() -> Self {
-        use futures::StreamExt;
-        let (tx, rx) = futures::channel::mpsc::unbounded::<tikv_client::go::Job>();
-        proc::spawn_io(rx.for_each_concurrent(None, |task| task));
-        Self(tx)
-    }
-}
-
-impl<F> Executor<F> for Scheduler
-where
-    F: Future<Output = ()> + Send + 'static,
-{
-    fn execute(&self, future: F) {
-        // The receiver lives until all executor handles and tasks are gone.
-        self.0
-            .unbounded_send(Box::pin(future))
-            .expect("live HTTP/2 connection executor");
-    }
-}
-
-struct Alarm(WorkerSleep);
-
-impl Future for Alarm {
-    type Output = ();
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        Pin::new(&mut self.0).poll(cx)
-    }
-}
-
-impl Sleep for Alarm {}
-
-impl Timer for Scheduler {
-    fn sleep(&self, wait: Duration) -> Pin<Box<dyn Sleep>> {
-        Box::pin(Alarm(WorkerSleep::new(wait)))
-    }
-
-    fn sleep_until(&self, deadline: Instant) -> Pin<Box<dyn Sleep>> {
-        self.sleep(deadline.saturating_duration_since(Instant::now()))
-    }
 }
 
 fn unavailable(err: impl std::fmt::Display) -> Status {
@@ -134,16 +88,26 @@ fn tls_connector(tls: Tls) -> Result<TlsConnector, Status> {
 }
 
 /// A pool slot owns exactly one connection. Redial only when the previous
-/// sender is closed, never replay an RPC that might have reached the store.
+/// connection has ended, never replay an RPC that might have reached the store.
 struct Dialer {
     origin: Uri,
     tls: Option<TlsConnector>,
-    builder: Builder<Scheduler>,
+    stream_window: Option<u32>,
+    connection_window: Option<u32>,
+    keepalive: Duration,
+    keepalive_timeout: Duration,
     timeout: Duration,
 }
 
+/// One HTTP/2 connection: its request half, and whether it has ended.
+#[derive(Clone)]
+struct Connection {
+    sender: h2::client::SendRequest<Bytes>,
+    ended: Arc<AtomicBool>,
+}
+
 impl Dialer {
-    async fn dial(&self) -> Result<SendRequest<Body>, Status> {
+    async fn dial(&self) -> Result<Connection, Status> {
         tokio::select! {
             biased;
             result = self.handshake() => result,
@@ -151,7 +115,7 @@ impl Dialer {
         }
     }
 
-    async fn handshake(&self) -> Result<SendRequest<Body>, Status> {
+    async fn handshake(&self) -> Result<Connection, Status> {
         let host = self
             .origin
             .host()
@@ -196,32 +160,149 @@ impl Dialer {
         }
     }
 
+    /// The HTTP/2 handshake (grpc-go's `http2Client`: server push off, the
+    /// configured stream and connection windows) and one task that drives
+    /// the connection and its keepalive (grpc-go's reader and keepalive
+    /// goroutines; its writer is the callers' own sends).
     async fn start<I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
         &self,
         io: I,
-    ) -> Result<SendRequest<Body>, Status> {
-        // TokioIo only adapts the I/O traits. TcpStream is registered in
-        // tidb-goruntime and the HTTP/2 driver is an ordinary Send future.
-        let (sender, connection) = self
-            .builder
-            .handshake(TokioIo::new(io))
-            .await
-            .map_err(unavailable)?;
+    ) -> Result<Connection, Status> {
+        let mut builder = h2::client::Builder::new();
+        builder.enable_push(false);
+        if let Some(window) = self.stream_window {
+            builder.initial_window_size(window);
+        }
+        if let Some(window) = self.connection_window {
+            builder.initial_connection_window_size(window);
+        }
+        let (sender, mut connection) = builder.handshake::<_, Bytes>(io).await.map_err(unavailable)?;
+        let ping_pong = connection.ping_pong();
+        let ended = Arc::new(AtomicBool::new(false));
+        let ended_by_task = Arc::clone(&ended);
+        let (keepalive, keepalive_timeout) = (self.keepalive, self.keepalive_timeout);
         proc::spawn_io(async move {
-            // Driver errors reach the in-flight requests via their senders.
-            let _ = connection.await;
+            // Driver errors reach the open streams through their halves.
+            tokio::select! {
+                _ = connection => {}
+                () = keep_alive(ping_pong, keepalive, keepalive_timeout) => {}
+            }
+            ended_by_task.store(true, Ordering::Release);
         });
-        Ok(sender)
+        Ok(Connection { sender, ended })
+    }
+}
+
+/// grpc-go's client keepalive (and hyper's `keep_alive_interval` /
+/// `keep_alive_timeout`): a PING every `interval`; one unanswered for
+/// `timeout` ends the connection. Returns when it should end.
+async fn keep_alive(ping_pong: Option<h2::PingPong>, interval: Duration, timeout: Duration) {
+    let Some(mut ping_pong) = ping_pong else {
+        return std::future::pending().await;
+    };
+    if interval.is_zero() {
+        return std::future::pending().await;
+    }
+    loop {
+        WorkerSleep::new(interval).await;
+        let answered = tokio::select! {
+            biased;
+            pong = ping_pong.ping(h2::Ping::opaque()) => pong.is_ok(),
+            () = WorkerSleep::new(timeout) => false,
+        };
+        if !answered {
+            return;
+        }
+    }
+}
+
+/// A response body read from its HTTP/2 stream, releasing flow-control
+/// capacity as it is read, then its trailers.
+struct H2Body {
+    recv: h2::RecvStream,
+    data_done: bool,
+}
+
+impl tonic::codegen::Body for H2Body {
+    type Data = Bytes;
+    type Error = h2::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, h2::Error>>> {
+        if !self.data_done {
+            match self.recv.poll_data(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ok(data))) => {
+                    let _ = self.recv.flow_control().release_capacity(data.len());
+                    return Poll::Ready(Some(Ok(http_body::Frame::data(data))));
+                }
+                Poll::Ready(Some(Err(error))) => return Poll::Ready(Some(Err(error))),
+                Poll::Ready(None) => self.data_done = true,
+            }
+        }
+        match self.recv.poll_trailers(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(Some(trailers))) => Poll::Ready(Some(Ok(http_body::Frame::trailers(trailers)))),
+            Poll::Ready(Ok(None)) => Poll::Ready(None),
+            Poll::Ready(Err(error)) => Poll::Ready(Some(Err(error))),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.recv.is_end_stream()
+    }
+}
+
+/// Writes a request body to its stream: data as it comes, then trailers or
+/// the end of the stream.
+async fn send_body(mut body: Body, mut send: h2::SendStream<Bytes>) -> Result<(), Status> {
+    use tonic::codegen::Body as _;
+    loop {
+        match std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+            None => return send.send_data(Bytes::new(), true).map_err(unavailable),
+            Some(Err(error)) => {
+                send.send_reset(h2::Reason::CANCEL);
+                return Err(Status::from_error(error.into()));
+            }
+            Some(Ok(frame)) => match frame.into_data() {
+                Ok(data) => {
+                    if !data.is_empty() {
+                        send.send_data(data, false).map_err(unavailable)?;
+                    }
+                }
+                Err(frame) => {
+                    if let Ok(trailers) = frame.into_trailers() {
+                        return send.send_trailers(trailers).map_err(unavailable);
+                    }
+                }
+            },
+        }
     }
 }
 
 struct Slot {
     dialer: Dialer,
-    sender: Mutex<SendRequest<Body>>,
+    connection: Mutex<Connection>,
 }
 
 impl Slot {
-    async fn send(&self, mut req: Request<Body>) -> Result<Response<Body>, Status> {
+    /// The open connection's request half, redialing once it has ended.
+    async fn sender(&self) -> Result<h2::client::SendRequest<Bytes>, Status> {
+        let sender = {
+            let mut connection = self.connection.lock().await;
+            if connection.ended.load(Ordering::Acquire) {
+                *connection = self.dialer.dial().await?;
+            }
+            connection.sender.clone()
+        };
+        sender.ready().await.map_err(unavailable)
+    }
+
+    /// The request as sent: the connection's scheme and authority, tonic's
+    /// user agent.
+    fn address<B>(&self, req: &mut Request<B>) -> Result<(), Status> {
         let mut uri = req.uri().clone().into_parts();
         uri.scheme = self.dialer.origin.scheme().cloned();
         uri.authority = self.dialer.origin.authority().cloned();
@@ -229,19 +310,48 @@ impl Slot {
         req.headers_mut()
             .entry(header::USER_AGENT)
             .or_insert(header::HeaderValue::from_static("tonic/0.14.6"));
-        let mut sender = {
-            let mut sender = self.sender.lock().await;
-            if sender.is_closed() {
-                *sender = self.dialer.dial().await?;
+        Ok(())
+    }
+
+    /// A call: its headers, then its body written while the response is
+    /// awaited. A unary body is written at once, in this future; a body that
+    /// still streams once the response has begun goes on in its own task.
+    async fn send(&self, mut req: Request<Body>) -> Result<Response<Body>, Status> {
+        self.address(&mut req)?;
+        let mut sender = self.sender().await?;
+        let (parts, body) = req.into_parts();
+        let (response, send) = sender
+            .send_request(Request::from_parts(parts, ()), false)
+            .map_err(unavailable)?;
+        let mut writing = Box::pin(send_body(body, send));
+        let mut written = false;
+        let mut response = response;
+        let response = loop {
+            tokio::select! {
+                biased;
+                result = &mut writing, if !written => {
+                    written = true;
+                    result?;
+                }
+                response = &mut response => break response,
             }
-            sender.clone()
         };
-        sender.ready().await.map_err(unavailable)?;
-        sender
-            .send_request(req)
-            .await
-            .map(|res| res.map(Body::new))
-            .map_err(unavailable)
+        if !written {
+            proc::spawn_io(async move {
+                let _ = writing.await;
+            });
+        }
+        let response = response.map_err(|error| Status::from_error(error.into()))?;
+        Ok(response.map(|recv| Body::new(H2Body { recv, data_done: false })))
+    }
+
+    /// A raw stream: its headers sent, its halves for the client
+    /// ([`tikv_client::go::grpc_stream`]).
+    async fn open(&self, mut req: Request<()>) -> Result<RawStream, Status> {
+        self.address(&mut req)?;
+        let mut sender = self.sender().await?;
+        let (response, send) = sender.send_request(req, false).map_err(unavailable)?;
+        Ok(RawStream { send, response })
     }
 }
 
@@ -266,41 +376,45 @@ fn grpc_timeout(req: &Request<Body>) -> Option<Duration> {
 }
 
 async fn connect(settings: Settings) -> tikv_client::Result<Channel> {
-    let scheduler = Scheduler::new();
-    let mut builder = Builder::new(scheduler.clone());
-    builder
-        .timer(scheduler)
-        .initial_stream_window_size(settings.stream_window)
-        .initial_connection_window_size(settings.connection_window)
-        .keep_alive_interval(settings.keepalive)
-        .keep_alive_timeout(settings.keepalive_timeout);
     let dialer = Dialer {
         origin: settings.origin,
         tls: settings.tls.map(tls_connector).transpose()?,
-        builder,
+        stream_window: settings.stream_window,
+        connection_window: settings.connection_window,
+        keepalive: settings.keepalive,
+        keepalive_timeout: settings.keepalive_timeout,
         timeout: settings.dial_timeout,
     };
-    let sender = Mutex::new(dialer.dial().await?);
-    let slot = Arc::new(Slot { dialer, sender });
-    Ok(Channel::Shared(Arc::new(move |req| {
-        let slot = Arc::clone(&slot);
-        Box::pin(async move {
-            let response = match grpc_timeout(&req) {
-                None => slot.send(req).await,
-                Some(timeout) => tokio::select! {
-                    biased;
-                    result = slot.send(req) => result,
-                    () = WorkerSleep::new(timeout) => Err(Status::deadline_exceeded("TiKV RPC timed out")),
-                },
-            };
-            response.map_err(Into::into)
-        })
-    })))
+    let connection = Mutex::new(dialer.dial().await?);
+    let slot = Arc::new(Slot { dialer, connection });
+    let calls = Arc::clone(&slot);
+    Ok(Channel::Streams {
+        call: Arc::new(move |req| {
+            let slot = Arc::clone(&calls);
+            Box::pin(async move {
+                let response = match grpc_timeout(&req) {
+                    None => slot.send(req).await,
+                    Some(timeout) => tokio::select! {
+                        biased;
+                        result = slot.send(req) => result,
+                        () = WorkerSleep::new(timeout) => Err(Status::deadline_exceeded("TiKV RPC timed out")),
+                    },
+                };
+                response.map_err(Into::into)
+            })
+        }),
+        open: Arc::new(move |req| {
+            let slot = Arc::clone(&slot);
+            Box::pin(async move { slot.open(req).await })
+        }),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hyper_util::rt::TokioIo;
+    use std::time::Instant;
     use futures::StreamExt;
     use tikv_client::proto::kvrpcpb::{GetRequest, GetResponse};
     use tikv_client::proto::tikvpb::{
@@ -635,6 +749,163 @@ mod tests {
         )
         .expect("batch driver stalled");
         peer.join().unwrap();
+    }
+
+    /// A batch request and its answer each larger than the stream's window
+    /// (300 KB over 64 KB): the writer waits for the window to open, and the
+    /// reader releases what it read so the server can send the rest.
+    #[test]
+    fn a_batch_larger_than_the_stream_window_goes_through() {
+        use tikv_client::tikv::{Client as _, KvConnect as _, TikvConnect};
+        let (addr, peer) = peer(None);
+        let mut config = tikv_client::Config::default();
+        config.tikv_client.grpc_connection_count = 1;
+        config.tikv_client.grpc_initial_window_size = 65535;
+        config.tikv_client.grpc_initial_conn_window_size = 65535;
+        let connector = TikvConnect::from_config(Arc::new(tikv_client::SecurityManager::default()), &config);
+        super::super::tikv_store::store_runtime().unwrap();
+        proc::block_on_until(
+            async {
+                let client = connector.connect(&addr.to_string()).await.unwrap();
+                for len in [300 * 1024, 7, 200 * 1024] {
+                    let key: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+                    let get = GetRequest { key: key.clone(), ..Default::default() };
+                    let reply = client.dispatch(&get).await.unwrap().downcast::<GetResponse>().unwrap();
+                    assert_eq!(reply.value, key);
+                }
+                client.close();
+            },
+            Instant::now() + Duration::from_secs(8),
+        )
+        .expect("a large batch stalled");
+        peer.join().unwrap();
+    }
+
+    /// A connection the server drops ends the slot's connection; the next
+    /// call dials again instead of failing on the dead one.
+    #[test]
+    fn a_call_after_the_server_drops_the_connection_redials() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    for lifetime in [Duration::from_millis(300), Duration::from_secs(5)] {
+                        let (socket, _) = listener.accept().unwrap();
+                        socket.set_nonblocking(true).unwrap();
+                        let socket = tokio::net::TcpStream::from_std(socket).unwrap();
+                        // The first connection is served briefly, then dropped.
+                        let _ = tokio::time::timeout(lifetime, serve(socket, false)).await;
+                    }
+                });
+        });
+        proc::block_on_until(
+            async {
+                let channel = connect(settings(addr)).await.unwrap();
+                let mut client = TikvClient::new(channel);
+                let get = |key: &[u8]| GetRequest { key: key.to_vec(), ..Default::default() };
+                assert_eq!(client.kv_get(get(b"before")).await.unwrap().into_inner().value, b"before");
+                WorkerSleep::new(Duration::from_millis(600)).await;
+                assert_eq!(client.kv_get(get(b"after")).await.unwrap().into_inner().value, b"after");
+            },
+            Instant::now() + Duration::from_secs(8),
+        )
+        .expect("the redial stalled");
+        drop(peer);
+    }
+
+    /// A connection whose peer stops answering PINGs ends after the
+    /// keepalive timeout (grpc-go's keepalive), and the next call dials
+    /// again instead of waiting on it forever.
+    #[test]
+    fn a_connection_whose_peer_stops_answering_pings_is_redialed() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let accept = || {
+                        let (socket, _) = listener.accept().unwrap();
+                        socket.set_nonblocking(true).unwrap();
+                        tokio::net::TcpStream::from_std(socket).unwrap()
+                    };
+                    // The first peer completes the handshake, then goes silent.
+                    let silent = h2::server::handshake(accept()).await.unwrap();
+                    let served = tokio::time::timeout(Duration::from_secs(5), serve(accept(), false)).await;
+                    drop(silent);
+                    drop(served);
+                });
+        });
+        proc::block_on_until(
+            async {
+                // Keepalive every 100 ms, a second to answer (`settings`).
+                let channel = connect(settings(addr)).await.unwrap();
+                let mut client = TikvClient::new(channel);
+                WorkerSleep::new(Duration::from_millis(1500)).await;
+                let get = GetRequest { key: b"alive".to_vec(), ..Default::default() };
+                assert_eq!(client.kv_get(get).await.unwrap().into_inner().value, b"alive");
+            },
+            Instant::now() + Duration::from_secs(8),
+        )
+        .expect("a call waited on a silent connection");
+        drop(peer);
+    }
+
+    /// The batch stream recovers when the server drops its connection: the
+    /// receive loop fails, the connection is dialed again, a new raw stream
+    /// opens on it, and the next batched Get is answered there.
+    #[test]
+    fn a_batch_stream_recovers_after_the_server_drops_the_connection() {
+        use tikv_client::tikv::{Client as _, KvConnect as _, TikvConnect};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    for lifetime in [Duration::from_millis(300), Duration::from_secs(5)] {
+                        let (socket, _) = listener.accept().unwrap();
+                        socket.set_nonblocking(true).unwrap();
+                        let socket = tokio::net::TcpStream::from_std(socket).unwrap();
+                        let _ = tokio::time::timeout(lifetime, serve(socket, false)).await;
+                    }
+                });
+        });
+        let mut config = tikv_client::Config::default();
+        config.tikv_client.grpc_connection_count = 1;
+        let connector = TikvConnect::from_config(Arc::new(tikv_client::SecurityManager::default()), &config);
+        super::super::tikv_store::store_runtime().unwrap();
+        proc::block_on_until(
+            async {
+                let client = connector.connect(&addr.to_string()).await.unwrap();
+                let get = |key: &[u8]| GetRequest { key: key.to_vec(), ..Default::default() };
+                let value = |reply: Box<dyn std::any::Any>| reply.downcast::<GetResponse>().unwrap().value;
+                assert_eq!(value(client.dispatch(&get(b"before")).await.unwrap()), b"before");
+                WorkerSleep::new(Duration::from_millis(600)).await;
+                // The stream may still be reopening: retry as a caller would.
+                let mut answer = None;
+                for _ in 0..50 {
+                    if let Ok(reply) = client.dispatch(&get(b"after")).await {
+                        answer = Some(value(reply));
+                        break;
+                    }
+                    WorkerSleep::new(Duration::from_millis(100)).await;
+                }
+                assert_eq!(answer.as_deref(), Some(&b"after"[..]));
+                client.close();
+            },
+            Instant::now() + Duration::from_secs(10),
+        )
+        .expect("the batch stream did not recover");
+        drop(peer);
     }
 
     #[test]

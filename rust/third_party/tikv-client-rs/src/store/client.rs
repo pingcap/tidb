@@ -1900,6 +1900,58 @@ impl KvRpcClient {
         result
     }
 
+    /// [`Self::open_batch_commands_on`] on a raw stream of the embedder's own
+    /// HTTP/2 connection ([`crate::go::grpc_stream`]), when the pooled
+    /// channel opens them and requests go uncompressed: the batch loop then
+    /// writes and reads the stream itself. `None` keeps tonic's stream.
+    pub(crate) fn open_raw_batch_commands_on(
+        &self,
+        connection_index: usize,
+        forwarded_host: &str,
+    ) -> Option<
+        impl std::future::Future<
+                Output = Result<(
+                    crate::go::grpc_stream::GrpcWriter,
+                    crate::go::grpc_stream::GrpcReader<crate::proto::tikvpb::BatchCommandsResponse>,
+                )>,
+            > + Send
+            + 'static,
+    > {
+        let connector = self.read_connector.as_ref()?;
+        if connector.send_gzip_requests {
+            return None;
+        }
+        let open = Arc::clone(self.channels.as_ref()?.get(connection_index)?.raw_streams()?);
+        let max_message_size = connector.grpc_max_decoding_message_size;
+        let request = Self::batch_commands_request((), forwarded_host, connection_index);
+        let client = self.clone();
+        Some(async move {
+            let mut request = request?;
+            crate::trace::inject_grpc_trace_metadata(request.metadata_mut(), client.open_tracing_enable);
+            let mut headers = request.into_parts().0.into_headers();
+            crate::go::grpc_stream::grpc_request_headers(&mut headers);
+            let mut http_request = tonic::codegen::http::Request::post("/tikvpb.Tikv/BatchCommands")
+                .body(())
+                .expect("a static path is a valid request");
+            *http_request.headers_mut() = headers;
+            client.set_connection_state(connection_index, GrpcConnectionState::Connecting);
+            let opened = open(http_request).await;
+            client.set_connection_state(
+                connection_index,
+                if opened.is_ok() {
+                    GrpcConnectionState::Ready
+                } else {
+                    GrpcConnectionState::TransientFailure
+                },
+            );
+            let raw = opened.map_err(crate::Error::from)?;
+            Ok((
+                crate::go::grpc_stream::GrpcWriter::new(raw.send),
+                crate::go::grpc_stream::GrpcReader::new(raw.response, max_message_size),
+            ))
+        })
+    }
+
     /// Dispatches a source request through a forwarding store. This is the
     /// transport counterpart to client-go's `Request.ForwardedHost`; callers
     /// that own a request wrapper can select a forwarded target without

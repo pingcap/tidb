@@ -64,6 +64,26 @@ pub type Response = BoxFuture<'static, Result<http::Response<Body>, StdError>>;
 pub enum Channel {
     Tonic(tonic::transport::Channel),
     Shared(Arc<dyn Fn(http::Request<Body>) -> Response + Send + Sync>),
+    /// An embedder's channel that also opens bidirectional streams on its
+    /// own HTTP/2 connection for the client to drive itself
+    /// ([`super::grpc_stream`]): BatchCommands writes and reads them with no
+    /// task between it and the connection.
+    Streams {
+        call: Arc<dyn Fn(http::Request<Body>) -> Response + Send + Sync>,
+        open: Arc<dyn Fn(http::Request<()>) -> super::grpc_stream::RawOpen + Send + Sync>,
+    },
+}
+
+impl Channel {
+    /// The channel's raw stream opener, when it has one.
+    pub(crate) fn raw_streams(
+        &self,
+    ) -> Option<&Arc<dyn Fn(http::Request<()>) -> super::grpc_stream::RawOpen + Send + Sync>> {
+        match self {
+            Self::Streams { open, .. } => Some(open),
+            Self::Tonic(_) | Self::Shared(_) => None,
+        }
+    }
 }
 
 impl From<tonic::transport::Channel> for Channel {
@@ -80,7 +100,7 @@ impl Service<http::Request<Body>> for Channel {
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StdError>> {
         match self {
             Self::Tonic(channel) => channel.poll_ready(cx).map_err(Into::into),
-            Self::Shared(_) => Poll::Ready(Ok(())),
+            Self::Shared(_) | Self::Streams { .. } => Poll::Ready(Ok(())),
         }
     }
 
@@ -90,7 +110,7 @@ impl Service<http::Request<Body>> for Channel {
                 let response = channel.call(req);
                 Box::pin(async move { response.await.map_err(Into::into) })
             }
-            Self::Shared(send) => send(req),
+            Self::Shared(send) | Self::Streams { call: send, .. } => send(req),
         }
     }
 }

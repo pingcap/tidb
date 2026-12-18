@@ -1124,7 +1124,7 @@ impl BatchCommandGroup {
     pub(crate) async fn publish(
         self,
         pending: &BatchPendingResponses,
-        outbound: &mpsc::Sender<tikvpb::BatchCommandsRequest>,
+        outbound: &mut BatchOutbound,
         target: &str,
         connection_index: usize,
     ) -> Result<()> {
@@ -1141,7 +1141,7 @@ impl BatchCommandGroup {
     async fn publish_with_labels(
         mut self,
         pending: &BatchPendingResponses,
-        outbound: &mpsc::Sender<tikvpb::BatchCommandsRequest>,
+        outbound: &mut BatchOutbound,
         target: &str,
         stream_labels: &Arc<BatchStreamMetricLabels>,
     ) -> Result<()> {
@@ -1189,13 +1189,7 @@ impl BatchCommandGroup {
             .map_or(0, |duration| {
                 u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
             });
-        let send_result = match outbound.try_send(self.request) {
-            Ok(()) => Ok(()),
-            Err(mpsc::error::TrySendError::Full(request)) => {
-                outbound.send(request).await.map_err(|err| err.0)
-            }
-            Err(mpsc::error::TrySendError::Closed(request)) => Err(request),
-        };
+        let send_result = outbound.send(self.request).await;
         if let Err(failed_request) = send_result {
             let failed_ids = failed_request.request_ids;
             let error =
@@ -1851,7 +1845,68 @@ pub(crate) struct BatchCommandsStream {
 }
 
 struct BatchStreamState {
-    outbound: Option<mpsc::Sender<tikvpb::BatchCommandsRequest>>,
+    outbound: Option<BatchOutbound>,
+}
+
+/// Where a stream's published requests go.
+pub(crate) enum BatchOutbound {
+    /// tonic's request stream, on a channel that opens no raw streams.
+    Queue(mpsc::Sender<tikvpb::BatchCommandsRequest>),
+    /// A raw stream being opened: requests published meanwhile wait here and
+    /// are written first once it opens, as they wait in tonic's queue.
+    Opening(Vec<tikvpb::BatchCommandsRequest>),
+    /// The open raw stream, written directly (client-go `batchSendLoop`'s
+    /// `stream.Send`).
+    Direct(crate::go::grpc_stream::GrpcWriter),
+}
+
+impl BatchOutbound {
+    /// Sends `request`, or hands it back when the stream is gone.
+    async fn send(
+        &mut self,
+        request: tikvpb::BatchCommandsRequest,
+    ) -> std::result::Result<(), tikvpb::BatchCommandsRequest> {
+        match self {
+            Self::Queue(outbound) => match outbound.try_send(request) {
+                Ok(()) => Ok(()),
+                Err(mpsc::error::TrySendError::Full(request)) => {
+                    outbound.send(request).await.map_err(|err| err.0)
+                }
+                Err(mpsc::error::TrySendError::Closed(request)) => Err(request),
+            },
+            Self::Opening(waiting) => {
+                waiting.push(request);
+                Ok(())
+            }
+            Self::Direct(writer) => match writer.write(&request).await {
+                Ok(()) => Ok(()),
+                Err(status) => {
+                    log::debug!(error:% = status; "BatchCommands stream write failed");
+                    Err(request)
+                }
+            },
+        }
+    }
+}
+
+/// A stream's responses: tonic's decoder, or a raw stream's reader.
+pub(crate) enum BatchResponses {
+    Tonic(tonic::codec::Streaming<tikvpb::BatchCommandsResponse>),
+    Direct(crate::go::grpc_stream::GrpcReader<tikvpb::BatchCommandsResponse>),
+}
+
+impl futures::Stream for BatchResponses {
+    type Item = std::result::Result<tikvpb::BatchCommandsResponse, tonic::Status>;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        match self.get_mut() {
+            Self::Tonic(responses) => std::pin::Pin::new(responses).poll_next(cx),
+            Self::Direct(responses) => std::pin::Pin::new(responses).poll_next(cx),
+        }
+    }
 }
 
 async fn begin_batch_recovery(
@@ -1871,9 +1926,10 @@ async fn begin_batch_recovery(
     reconnect_guard
 }
 
+/// A stream's opening: on a raw stream, its writer too.
 type BatchOpenFuture = futures::future::BoxFuture<
     'static,
-    Result<tonic::codec::Streaming<tikvpb::BatchCommandsResponse>>,
+    Result<(Option<crate::go::grpc_stream::GrpcWriter>, BatchResponses)>,
 >;
 
 impl BatchCommandsStream {
@@ -1953,7 +2009,15 @@ impl BatchCommandsStream {
         connection_index: usize,
         forwarded_host: &str,
         queue_capacity: usize,
-    ) -> (mpsc::Sender<tikvpb::BatchCommandsRequest>, BatchOpenFuture) {
+    ) -> (BatchOutbound, BatchOpenFuture) {
+        if let Some(open) = client.open_raw_batch_commands_on(connection_index, forwarded_host) {
+            let opening = async move {
+                let (writer, reader) = open.await?;
+                Ok((Some(writer), BatchResponses::Direct(reader)))
+            }
+            .boxed();
+            return (BatchOutbound::Opening(Vec::new()), opening);
+        }
         let (outbound, inbound) = mpsc::channel(queue_capacity);
         let requests = futures::stream::unfold(inbound, |mut inbound| async move {
             inbound.recv().await.map(|request| (request, inbound))
@@ -1964,9 +2028,32 @@ impl BatchCommandsStream {
             client
                 .open_batch_commands_on(connection_index, &forwarded_host, requests)
                 .await
+                .map(|responses| (None, BatchResponses::Tonic(responses)))
         }
         .boxed();
-        (outbound, responses)
+        (BatchOutbound::Queue(outbound), responses)
+    }
+
+    /// A raw stream opened: the requests published while it opened are
+    /// written first, in order, under the state lock (publishers wait), then
+    /// the writer takes their place.
+    async fn start_writing(
+        state: &AsyncMutex<BatchStreamState>,
+        mut writer: crate::go::grpc_stream::GrpcWriter,
+    ) -> Result<()> {
+        let mut state = state.lock().await;
+        let waiting = match state.outbound.take() {
+            Some(BatchOutbound::Opening(waiting)) => waiting,
+            other => {
+                state.outbound = other;
+                Vec::new()
+            }
+        };
+        for request in waiting {
+            writer.write(&request).await.map_err(crate::Error::from)?;
+        }
+        state.outbound = Some(BatchOutbound::Direct(writer));
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1991,7 +2078,26 @@ impl BatchCommandsStream {
         let mut observed_epoch = connection_epoch.load(Ordering::Acquire);
         loop {
             let failure = match opening.await {
-                Ok(responses) => {
+                Ok((Some(writer), responses)) => match Self::start_writing(&state, writer).await {
+                    Ok(()) => match run_batch_receive_loop_recovering_panics(
+                        responses,
+                        pending.clone(),
+                        forwarded_host.clone(),
+                        &target,
+                        connection_index,
+                        progress.clone(),
+                        cancellation.clone(),
+                        transport_layer_load.clone(),
+                        event_listener.clone(),
+                    )
+                    .await
+                    {
+                        BatchReceiveLoopExit::Stopped => return,
+                        BatchReceiveLoopExit::Failed(error) => error,
+                    },
+                    Err(error) => error,
+                },
+                Ok((None, responses)) => {
                     match run_batch_receive_loop_recovering_panics(
                         responses,
                         pending.clone(),
@@ -2119,7 +2225,7 @@ impl BatchCommandsStream {
             "BatchCommands group must use its matching forwarding stream"
         );
         loop {
-            let state = match self.state.try_lock() {
+            let mut state = match self.state.try_lock() {
                 Ok(guard) => guard,
                 Err(_) => self.state.lock().await,
             };
@@ -2128,7 +2234,7 @@ impl BatchCommandsStream {
                 group.fail(|| Error::StringError("batch client closed".to_owned()));
                 return Err(Error::StringError("batch client closed".to_owned()));
             }
-            if let Some(outbound) = state.outbound.as_ref() {
+            if let Some(outbound) = state.outbound.as_mut() {
                 // Holding the state lock across `send` prevents a receive
                 // failure from retiring the old generation between request-ID
                 // publication and the outbound handoff.
@@ -3613,7 +3719,7 @@ mod tests {
         let active_sender = reconnect_gate.clone().lock_owned().await;
         let (outbound, _inbound) = mpsc::channel(1);
         let state = Arc::new(AsyncMutex::new(BatchStreamState {
-            outbound: Some(outbound),
+            outbound: Some(BatchOutbound::Queue(outbound)),
         }));
         let ready = Arc::new(tokio::sync::Notify::new());
         let recovery = tokio::spawn({
@@ -4264,7 +4370,7 @@ mod tests {
         assert!(forwarded.is_empty());
         group
             .expect("direct group")
-            .publish(&pending, &outbound, target, connection_index)
+            .publish(&pending, &mut BatchOutbound::Queue(outbound.clone()), target, connection_index)
             .await
             .expect("open request stream channel");
         let request = receiver.recv().await.expect("published request");
@@ -4288,7 +4394,7 @@ mod tests {
         assert!(matches!(
             group
                 .expect("second direct group")
-                .publish(&pending, &outbound, target, connection_index)
+                .publish(&pending, &mut BatchOutbound::Queue(outbound.clone()), target, connection_index)
                 .await,
             Err(Error::StringError(message)) if message == "BatchCommands stream request channel closed"
         ));
@@ -4319,7 +4425,7 @@ mod tests {
         let (outbound, _receiver) = mpsc::channel(1);
         group
             .expect("first group")
-            .publish(&pending, &outbound, "test", 0)
+            .publish(&pending, &mut BatchOutbound::Queue(outbound.clone()), "test", 0)
             .await
             .expect("publish first request");
 

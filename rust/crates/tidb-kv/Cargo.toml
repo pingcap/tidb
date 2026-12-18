@@ -52,6 +52,8 @@ tidb-vardef = { path = "../tidb-vardef" }
 tikv-client.workspace = true
 tokio.workspace = true
 tonic.workspace = true
+h2 = "0.4"
+http-body = "1"
 hyper = { version = "1", features = ["client", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
