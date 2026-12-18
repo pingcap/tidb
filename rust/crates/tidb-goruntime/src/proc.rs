@@ -1247,6 +1247,8 @@ fn run_worker(shared: Arc<Shared>) {
         let _ = sched.set(LocalSched {
             queues: UnsafeCell::new(std::array::from_fn(|_| VecDeque::new())),
             runnext: UnsafeCell::new(None),
+            short: UnsafeCell::new(VecDeque::new()),
+            short_streak: Cell::new(0),
             spare: Cell::new(None),
             picks: Cell::new(0),
             polling: Cell::new(false),
@@ -1313,6 +1315,16 @@ const IDLE_SPIN_NS: u64 = 50_000;
 /// One spin between the runtime's turns: its tasks and I/O wait at most
 /// this long behind a spinning worker.
 const SPIN_CHUNK_NS: u64 = 10_000;
+/// A goroutine whose runs average less than this is short: woken from
+/// another thread, it runs before the ordinary goroutines already waiting
+/// ([`LocalSched::push_woken`]). The hand-offs of a request (a dispatcher
+/// forwarding it, a receive loop answering, a helper recording a reply)
+/// run for a few microseconds; a statement's runs take tens to hundreds.
+const SHORT_RUN_NS: u32 = 20_000;
+/// The short lane runs at most this many goroutines in a row while
+/// ordinary ones wait ([`LocalSched::pick`]).
+const SHORT_BUDGET: u32 = 4;
+
 /// How many goroutines must already be runnable on a worker for a transport
 /// one of them readied to wait for them ([`LocalSched::transport_readied`]).
 const BATCHING_BACKLOG: usize = 2;
@@ -1363,6 +1375,11 @@ struct G {
     /// A wake from another thread does not wake the parked worker
     /// ([`defer_remote_wakes`]).
     deferred: AtomicBool,
+    /// How long the goroutine's runs take, a moving average in nanoseconds
+    /// (each run weighs a quarter); zero until it has run. Below
+    /// [`SHORT_RUN_NS`] a wake from another thread puts it in the short
+    /// lane ([`LocalSched::push_woken`]).
+    run_avg_ns: AtomicU32,
     /// [`nanotime`] when the goroutine last became runnable, and how
     /// ([`crate::sched_latency::Kind`]); zero unless sched latencies are
     /// recorded.
@@ -1394,6 +1411,7 @@ impl G {
                 *entry.state.get_mut() = G_QUEUED;
                 *entry.priority.get_mut() = priority;
                 *entry.deferred.get_mut() = false;
+                *entry.run_avg_ns.get_mut() = 0;
                 *entry.woken_at.get_mut() = 0;
                 *entry.woken_kind.get_mut() = 0;
                 debug_assert!(entry.next_wake.get_mut().is_null());
@@ -1408,6 +1426,7 @@ impl G {
             next_wake: AtomicPtr::new(std::ptr::null_mut()),
             priority: AtomicU8::new(priority),
             deferred: AtomicBool::new(false),
+            run_avg_ns: AtomicU32::new(0),
             woken_at: AtomicU64::new(0),
             woken_kind: AtomicU8::new(0),
             shared: Arc::clone(&sched.shared),
@@ -1449,6 +1468,14 @@ impl G {
         self.owned();
         // SAFETY: owner-only (checked above in debug builds).
         unsafe { *self.state.get() }
+    }
+
+    /// Folds one run's length into [`G::run_avg_ns`].
+    #[inline]
+    fn note_run(&self, ns: u64) {
+        let run = u32::try_from(ns).unwrap_or(u32::MAX);
+        let avg = self.run_avg_ns.load(Ordering::Relaxed);
+        self.run_avg_ns.store(avg - avg / 4 + run / 4, Ordering::Relaxed);
     }
 
     fn set_state(&self, state: u8) {
@@ -1611,6 +1638,11 @@ struct LocalSched {
     /// Go `runnext`: the goroutine the running one woke runs next (a
     /// channel hand-off stays on a hot cache and skips the queue).
     runnext: UnsafeCell<Option<Arc<G>>>,
+    /// Short goroutines ([`SHORT_RUN_NS`]) woken from other threads, ahead
+    /// of the ordinary class ([`Self::push_woken`]).
+    short: UnsafeCell<VecDeque<Arc<G>>>,
+    /// Short-lane picks in a row ([`SHORT_BUDGET`]).
+    short_streak: Cell<u32>,
     /// One finished scheduler entry for the next spawn on this worker (Go's gFree).
     spare: Cell<Option<Arc<G>>>,
     picks: Cell<u32>,
@@ -1660,6 +1692,29 @@ impl LocalSched {
         self.queues()[class].push_back(g);
     }
 
+    #[allow(clippy::mut_from_ref)]
+    fn short(&self) -> &mut VecDeque<Arc<G>> {
+        // SAFETY: owner-only, a leaf access like `queues`.
+        unsafe { &mut *self.short.get() }
+    }
+
+    /// A goroutine woken from another thread (an answer it waited for). A
+    /// short one of the ordinary class ([`SHORT_RUN_NS`]) joins the short
+    /// lane: under load its wake would otherwise wait behind every runnable
+    /// statement on the worker (0.5 ms at the median, 2 ms at p90, at 256
+    /// sysbench threads) for a run of a few microseconds, and a request
+    /// crosses several such hand-offs. Shortest first: the long ones lose a
+    /// few microseconds each.
+    fn push_woken(&self, g: Arc<G>) {
+        if g.priority.load(Ordering::Relaxed) == Priority::Normal as u8
+            && g.run_avg_ns.load(Ordering::Relaxed) < SHORT_RUN_NS
+        {
+            self.short().push_back(g);
+        } else {
+            self.push(g);
+        }
+    }
+
     /// A goroutine woken by another runs next. Wakes from the poller
     /// or a timer join the ordinary queue.
     fn ready(&self, g: Arc<G>) {
@@ -1697,7 +1752,9 @@ impl LocalSched {
     /// The goroutines runnable on this worker.
     fn runnable(&self) -> usize {
         // SAFETY: owner-only; leaf reads.
-        self.queues().iter().map(VecDeque::len).sum::<usize>() + usize::from(unsafe { (*self.runnext.get()).is_some() })
+        self.queues().iter().map(VecDeque::len).sum::<usize>()
+            + self.short().len()
+            + usize::from(unsafe { (*self.runnext.get()).is_some() })
     }
 
     /// Counts a pick and the goroutines left runnable behind it, published
@@ -1723,8 +1780,18 @@ impl LocalSched {
         // SAFETY: owner-only; a leaf access.
         let runnext = unsafe { &mut *self.runnext.get() };
         let queues = self.queues();
+        let short = self.short();
+        let normal = Priority::Normal as usize;
         if picks % STARVATION_PICK == 0 {
-            return queues.iter_mut().rev().find_map(VecDeque::pop_front).or_else(|| runnext.take());
+            // From the lowest class; the short lane counts as ordinary.
+            return queues[normal + 1..]
+                .iter_mut()
+                .rev()
+                .find_map(VecDeque::pop_front)
+                .or_else(|| queues[normal].pop_front())
+                .or_else(|| short.pop_front())
+                .or_else(|| queues[..normal].iter_mut().rev().find_map(VecDeque::pop_front))
+                .or_else(|| runnext.take());
         }
         if let Some(next) = runnext.as_ref() {
             let class = usize::from(next.priority.load(Ordering::Relaxed)).min(CLASSES - 1);
@@ -1732,7 +1799,16 @@ impl LocalSched {
                 return runnext.take();
             }
         }
-        queues.iter_mut().find_map(VecDeque::pop_front).or_else(|| runnext.take())
+        if let Some(g) = queues[..normal].iter_mut().find_map(VecDeque::pop_front) {
+            return Some(g);
+        }
+        // The short lane before the ordinary class, a budget at a time.
+        if !short.is_empty() && (self.short_streak.get() < SHORT_BUDGET || queues[normal].is_empty()) {
+            self.short_streak.set(self.short_streak.get() + 1);
+            return short.pop_front();
+        }
+        self.short_streak.set(0);
+        queues[normal..].iter_mut().find_map(VecDeque::pop_front).or_else(|| short.pop_front()).or_else(|| runnext.take())
     }
 
     /// Go `newproc`'s order for the goroutines this worker's goroutines
@@ -1901,7 +1977,7 @@ impl LocalSched {
             g.notified.store(false, Ordering::Release);
             if g.state() == G_IDLE {
                 g.set_state(G_QUEUED);
-                self.push(g);
+                self.push_woken(g);
             }
         }
     }
@@ -2128,7 +2204,9 @@ fn run_g(sched: &LocalSched, g: Arc<G>, current: &Cell<*const Running>) {
     let (Some(task), Some(waker)) = (task.as_mut(), waker.as_ref()) else { return };
     let mut cx = Context::from_waker(waker);
     sched.polling.set(true);
+    let started = nanotime();
     let polled = task.resume(&mut cx, current);
+    g.note_run(nanotime().saturating_sub(started));
     sched.polling.set(false);
     match polled {
         Poll::Ready(()) => {
@@ -2187,7 +2265,11 @@ pub(crate) fn can_spin() -> bool {
         sched.get().is_none_or(|sched| {
             // SAFETY: owner-only and a leaf read; the caller is the running
             // goroutine on this worker.
-            let idle_queues = unsafe { (*sched.queues.get()).iter().all(VecDeque::is_empty) && (*sched.runnext.get()).is_none() };
+            let idle_queues = unsafe {
+                (*sched.queues.get()).iter().all(VecDeque::is_empty)
+                    && (*sched.short.get()).is_empty()
+                    && (*sched.runnext.get()).is_none()
+            };
             idle_queues && sched.shared.runq_len.load(Ordering::Relaxed) == 0 && !sched.shared.has_injected()
         })
     })
@@ -2871,6 +2953,66 @@ mod tests {
         enqueue();
         queue.take(None).unwrap().run();
         assert!(queue.is_empty());
+    }
+
+    /// A short goroutine woken from another thread (an answer arriving) runs
+    /// before the long goroutines already waiting on its worker, not after
+    /// all of them.
+    #[test]
+    fn a_short_goroutine_woken_from_another_thread_runs_before_the_long_ones() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        // Nothing moves to another worker. (Process-wide: nextest runs it
+        // alone.)
+        STEAL_AFTER.store(u64::MAX, Ordering::Relaxed);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let stop = Arc::new(AtomicBool::new(false));
+        let long_runs = Arc::new(AtomicUsize::new(0));
+        let owner = spawn(STACK, || WORKER.with(|worker| Arc::clone(&worker.get().unwrap().shared)))
+            .unwrap()
+            .join()
+            .unwrap();
+        // The short goroutine: each message takes it a few microseconds.
+        let (send, mut receive) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (seen, observed) = std::sync::mpsc::channel::<usize>();
+        let runs = Arc::clone(&long_runs);
+        let short = spawn_on(Arc::clone(&owner), STACK, move || {
+            while block_on(receive.recv()).is_some() {
+                seen.send(runs.load(Ordering::SeqCst)).unwrap();
+            }
+        })
+        .unwrap();
+        send.send(()).unwrap();
+        observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Six long goroutines taking turns on the same worker, 2 ms a run.
+        let busy: Vec<_> = (0..6)
+            .map(|_| {
+                let (stop, long_runs) = (Arc::clone(&stop), Arc::clone(&long_runs));
+                spawn_on(Arc::clone(&owner), STACK, move || {
+                    while !stop.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+                        let run = std::time::Instant::now();
+                        while run.elapsed() < Duration::from_millis(2) {
+                            std::hint::spin_loop();
+                        }
+                        long_runs.fetch_add(1, Ordering::SeqCst);
+                        yield_now();
+                    }
+                })
+                .unwrap()
+            })
+            .collect();
+        while long_runs.load(Ordering::SeqCst) < 12 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let before = long_runs.load(Ordering::SeqCst);
+        send.send(()).unwrap();
+        let at = observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        stop.store(true, Ordering::Relaxed);
+        drop(send);
+        for goroutine in busy {
+            goroutine.join().unwrap();
+        }
+        short.join().unwrap();
+        assert!(at - before <= 2, "the short goroutine waited for {} long runs", at - before);
     }
 
     /// While the workers are saturated, a goroutine's helper starts next on
