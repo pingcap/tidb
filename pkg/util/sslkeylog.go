@@ -21,6 +21,7 @@ import (
 	"os"
 	"sync"
 
+	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"go.uber.org/zap"
 )
@@ -68,12 +69,26 @@ func sslKeyLogWriter() io.Writer {
 // read it. The mode passed to OpenFile only applies when the file is created,
 // so an existing file that others can read is restricted to 0600 before any
 // secret is written to it; if that fails the file is not used.
+//
+// Only regular files are accepted. The path is checked before opening because
+// opening a FIFO for writing blocks until a reader appears, which would stall
+// server startup; it is checked again after opening in case it was replaced.
 func openSSLKeyLogFile(path string) (*os.File, error) {
+	if fi, err := os.Lstat(path); err == nil {
+		if !fi.Mode().IsRegular() {
+			return nil, errors.Errorf("SSLKEYLOGFILE is not a regular file: %s", fi.Mode().Type())
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
 	if err != nil {
 		return nil, err
 	}
 	fi, err := f.Stat()
+	if err == nil && !fi.Mode().IsRegular() {
+		err = errors.Errorf("SSLKEYLOGFILE is not a regular file: %s", fi.Mode().Type())
+	}
 	if err == nil && fi.Mode().Perm()&0077 != 0 {
 		err = f.Chmod(0600)
 	}

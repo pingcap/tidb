@@ -12,23 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build sslkeylog
+//go:build sslkeylog && !windows
 
 package util
 
 import (
 	"os"
 	"path/filepath"
-	"runtime"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
 
 func TestOpenSSLKeyLogFileRestrictsExistingFile(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("unix permissions")
-	}
 	path := filepath.Join(t.TempDir(), "keylog.txt")
 	require.NoError(t, os.WriteFile(path, nil, 0644))
 	require.NoError(t, os.Chmod(path, 0644))
@@ -51,4 +49,26 @@ func TestBestEffortKeyLogWriterIgnoresErrors(t *testing.T) {
 	n, err := bestEffortKeyLogWriter{f: f}.Write([]byte("CLIENT_RANDOM x y\n"))
 	require.NoError(t, err)
 	require.Equal(t, 18, n)
+}
+
+func TestOpenSSLKeyLogFileRejectsFIFO(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "keylog.fifo")
+	require.NoError(t, syscall.Mkfifo(path, 0600))
+
+	// Opening a FIFO with no reader for writing blocks, so this must fail
+	// before reaching OpenFile.
+	done := make(chan error, 1)
+	go func() {
+		f, err := openSSLKeyLogFile(path)
+		if f != nil {
+			_ = f.Close()
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.ErrorContains(t, err, "not a regular file")
+	case <-time.After(10 * time.Second):
+		t.Fatal("openSSLKeyLogFile blocked on a FIFO")
+	}
 }
