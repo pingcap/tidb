@@ -31,7 +31,7 @@ static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemall
 static GLOBAL_ALLOCATOR: counting::Counting = counting::Counting;
 
 #[cfg(feature = "count-allocations")]
-pub use counting::thread_allocations;
+pub use counting::{thread_allocated_bytes, thread_allocations, trace_sites};
 
 /// Test builds only: jemalloc behind a per-thread allocation counter, read by
 /// the allocation-budget tests ([`thread_allocations`]).
@@ -43,6 +43,7 @@ mod counting {
 
     thread_local! {
         static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
+        static ALLOCATED_BYTES: Cell<u64> = const { Cell::new(0) };
     }
 
     /// The allocations (and reallocations) this thread has made so far.
@@ -51,10 +52,44 @@ mod counting {
         ALLOCATIONS.with(Cell::get)
     }
 
-    fn count() {
+    /// The bytes those allocations requested (a reallocation counts its new
+    /// size). Copies into memory already allocated are not counted.
+    #[must_use]
+    pub fn thread_allocated_bytes() -> u64 {
+        ALLOCATED_BYTES.with(Cell::get)
+    }
+
+    thread_local! {
+        static TRACING: Cell<bool> = const { Cell::new(false) };
+        static IN_TRACE: Cell<bool> = const { Cell::new(false) };
+        static TRACES: std::cell::RefCell<Vec<std::backtrace::Backtrace>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Runs `f`, capturing one backtrace per allocation this thread makes
+    /// meanwhile (the allocations the capture itself makes are not traced).
+    pub fn trace_sites(f: impl FnOnce()) -> Vec<std::backtrace::Backtrace> {
+        TRACING.with(|t| t.set(true));
+        f();
+        TRACING.with(|t| t.set(false));
+        TRACES.with(|t| std::mem::take(&mut *t.borrow_mut()))
+    }
+
+    fn trace() {
+        if TRACING.try_with(Cell::get).unwrap_or(false) && !IN_TRACE.try_with(Cell::get).unwrap_or(true) {
+            IN_TRACE.with(|t| t.set(true));
+            let bt = std::backtrace::Backtrace::force_capture();
+            let _ = TRACES.try_with(|t| t.borrow_mut().push(bt));
+            IN_TRACE.with(|t| t.set(false));
+        }
+    }
+
+    fn count(bytes: usize) {
+        trace();
         // `try_with`: a thread's last frees and allocations can run after
         // its locals are gone.
         let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+        let _ = ALLOCATED_BYTES.try_with(|total| total.set(total.get() + bytes as u64));
     }
 
     pub struct Counting;
@@ -63,12 +98,12 @@ mod counting {
     // the counter touches no allocator state.
     unsafe impl GlobalAlloc for Counting {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            count();
+            count(layout.size());
             unsafe { tikv_jemallocator::Jemalloc.alloc(layout) }
         }
 
         unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-            count();
+            count(layout.size());
             unsafe { tikv_jemallocator::Jemalloc.alloc_zeroed(layout) }
         }
 
@@ -77,7 +112,7 @@ mod counting {
         }
 
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            count();
+            count(new_size);
             unsafe { tikv_jemallocator::Jemalloc.realloc(ptr, layout, new_size) }
         }
     }

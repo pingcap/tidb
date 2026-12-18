@@ -48,6 +48,10 @@ Milestone 0 (baseline). Record the current allocation counts and add a byte coun
 
 and record each statement's count in `Surprises & Discoveries`. Then extend `tests_allocation_budget.rs` to also report bytes allocated per statement (the counting allocator in `tidb-jemalloc` with the `count-allocations` feature records sizes), with a budget per case. Acceptance: the test passes and prints counts and bytes for all five statements.
 
+Milestone 1a (plan facts once per plan). Measured first: per point select, the plan digest work (`physical_normalized_info`, `normalize_plan_node`, `normalize_flat_plan`, `table_access`, the `tidb_plancodec` encoders) makes about 11 allocations and the process-list plan info (`process_plan_info_over` in `rust/crates/tidb-executor/src/explain.rs`) about 7, every statement, for a plan whose shape repeats. Read Go first: where Go computes `StmtCtx.GetPlanDigest` and `ProcessInfo.Plan` (`pkg/planner/core`, `pkg/executor/adapter.go`), what it caches with a cached plan, and what it defers until a reader asks (`EXPLAIN FOR CONNECTION`, the summary's first record of a digest). Then compute these facts once per plan where Go's semantics allow it (with the plan-cache entry, or for the fast point plan keyed by its shape), and lazily otherwise. Acceptance: the point-select and prepared-point-select budgets drop by those sites' counts; `tests_explain`, process-list, summary and Top SQL tests pass.
+
+Milestone 1b (KV request tagging once per statement). Each statement encodes its resource-group tag (`ResourceGroupTagBuilder::encode_tag_with_key`, `set_sql_digest`, `set_plan_digest`, the `tipb::ResourceGroupTag` encode) and links an RPC interceptor chain for the Top SQL KV counter (`RpcInterceptorChain::link`, `new_rpc_interceptor_with_passthrough`, `CallSlot::interceptor`): about 10 allocations for a point select, more for a statement with more requests. Go encodes the tag per request too (`ResourceGroupTagger`), but the bytes depend only on the statement's digests and the request's key label, so encode the digest part once per statement and the label per request; build the interceptor once per statement. Acceptance: budgets drop; Top SQL and resource-group tests (`tidb-topsql-*`, `tidb-session` Top SQL tests) pass.
+
 Milestone 1 (prototype: one shared block, reuse-if-unique). Before restructuring anything, prove the shape is safe and measure what reuse is possible. Add `StatementShared`, one `Arc` holding everything another goroutine or a `StmtContext` reaches: `RuDetails`, `ExecDetails`, `StatementCopStats`, `RUV2Metrics`, the Top SQL counter, `StatementPhases` (its own uncontended `Mutex`, written by the session goroutine and read by hooks), the digest and normalized text (`Arc<str>`), the Top RU user and the tagger's plan cell. The hooks, the tagger and the privilege closure become thin handles holding a clone of that one `Arc`, so a statement makes one allocation where it makes about fifteen today. The server door creates the block once (it already runs first) and `begin_statement_observation` adopts it; `publish_kv_context` runs once per statement. At the next door, `Arc::get_mut` on the session's previous block: if unique, assign each part its default in place (`*part = Default::default()`, no allocation; this needs no client change); otherwise allocate a new block. A test-supplied `ExecDetails` is caller-owned and is never reset. Count both outcomes with a debug counter.
 
 Acceptance: the existing observation suites pass. A new test keeps a coprocessor sink alive across two statements and shows that the second statement got a fresh block and that the late write landed only in the first. Record the reuse rate for `select c1 from t where id = 3` repeated in `Surprises & Discoveries`. If something retains the previous statement's handles (for example a plan context kept for deferred rendering in `ProcessPlanInfo`), the rate will be near zero. Then find the retainer and release it at the next statement, which is Go's lifetime too, or accept fresh allocation: one allocation instead of about fifteen is still the main win.
@@ -78,8 +82,10 @@ Each milestone is one commit or a short series that compiles and passes on its o
 
 ## Progress
 
-- [ ] Milestone 0: baseline counts and byte budgets.
-- [ ] Milestone 1: KV-shared block, reuse-if-unique, stale-writer test.
+- [x] Milestone 0: baseline counts and byte budgets; `allocation_sites_of_a_statement` (ignored test in `tests_allocation_budget.rs`) lists a statement's allocation sites.
+- [ ] Milestone 1a: plan digest and process-list plan info once per plan.
+- [ ] Milestone 1b: KV request tagging once per statement.
+- [ ] Milestone 1: shared block, reuse-if-unique, stale-writer test.
 - [ ] Milestone 2: session-owned record stack; phases without `Arc<Mutex>`.
 - [ ] Milestone 3: `StatementFacts`; `ProcessPlanInfo` shared fields.
 - [ ] Milestone 4: typed session variables on the publish path.
@@ -88,6 +94,9 @@ Each milestone is one commit or a short series that compiles and passes on its o
 
 ## Surprises & Discoveries
 
+- 2026-12-18 Milestone 0 baseline (allocations, bytes per statement, after commit `b8679e6fe6`): point select `select c1 from t where id = 3` 337 / 44,088 B; `select *` 390 / 61,289 B; index lookup 1,081 / 245,173 B; range count 1,727 / 400,771 B; 50-column `select *` 853 / 216,519 B; prepared point select 228 / 29,953 B; prepared update 643 / 124,077 B. Byte counts repeat to within 0.1% run to run; byte budgets sit about 1% above them.
+- 2026-12-18 Milestone 0 attribution (`allocation_sites_of_a_statement`, point select, about 348 allocations): observability is about 75 of them. SQL digest normalization about 15 (`digest_normalized`, `Normalizer`), observation lifecycle about 15 (`begin_statement_observation` 5, door 4, `finish_execute_stmt` 3, hooks, pending digest, process retain), plan digest about 11, KV request tagging about 10, runtime-stats wrappers about 7, process-list plan info 7. The first draft of this plan assumed the lifecycle was the bulk; it is a fifth, so Milestones 1a and 1b come first. The rest of the statement is transaction and KV (about 47), session and statement context (about 46), planning (about 35), executor build and run (about 30), parsing (about 12).
+- 2026-12-18: the test process logs at Debug, and at Debug Go and this port force the slow-log entry for every statement; the budget test sets the level to Info, as a server runs.
 - 2026-12-18: the per-statement profile cost is spread thin (`publish_statement_observation_inner` 0.35% self), so it never ranks in a top-N profile; the allocation counter misses copies into existing buffers and string-keyed lookups. Use the budgets plus a per-function inventory, not profile ranking.
 
 
@@ -99,6 +108,7 @@ Each milestone is one commit or a short series that compiles and passes on its o
 - 2026-12-18 (plan review): the door and `begin_statement_observation` both built KV-context state; the block is created once at the door and adopted.
 - 2026-12-18 (plan review): reuse is measured before it is relied on (Milestone 1 records the rate); one allocation per statement is the guaranteed part of the win, reuse is a bonus.
 - 2026-12-18 (plan review): Milestone 4 (typed variables) depends on nothing above and can land first or in parallel.
+- 2026-12-18 (after Milestone 0): order by measured allocations, not by the profile's inclusive time: plan facts (1a) and KV tagging (1b) before the lifecycle block (1).
 
 
 ## Outcomes & Retrospective
