@@ -1254,6 +1254,7 @@ fn run_worker(shared: Arc<Shared>) {
             backlog: Cell::new((0, 0)),
             idle_since: Cell::new(0),
             inject_spare: RefCell::new(VecDeque::new()),
+            unstarted_spare: RefCell::new(VecDeque::new()),
             shared,
         });
         LOCAL_SCHED.set(sched.get().map_or(std::ptr::null(), std::ptr::from_ref));
@@ -1627,6 +1628,9 @@ struct LocalSched {
     idle_since: Cell<u64>,
     /// The inject queue's other buffer ([`Self::drain_injected`]).
     inject_spare: RefCell<VecDeque<Inject>>,
+    /// The unstarted queue's other buffer
+    /// ([`Self::start_own_unstarted_in_order`]).
+    unstarted_spare: RefCell<VecDeque<Unstarted>>,
     shared: Arc<Shared>,
 }
 
@@ -1729,6 +1733,51 @@ impl LocalSched {
             }
         }
         queues.iter_mut().find_map(VecDeque::pop_front).or_else(|| runnext.take())
+    }
+
+    /// Go `newproc`'s order for the goroutines this worker's goroutines
+    /// started ([`go`]) while the workers are [`saturated`]: the newest
+    /// runs next (Go `runqput(pp, newg, true)`, `runnext`), the others join
+    /// the run queue's tail in the order they were started, behind what was
+    /// runnable before them. Otherwise an unstarted goroutine waits for its
+    /// worker to run out of goroutines or for an idle worker to take it
+    /// ([`Self::start_unstarted`]), and while saturated neither comes: a
+    /// worker kept busy never empties and no worker is idle, so a
+    /// statement's helpers (a commit's per-region prewrites) waited behind
+    /// every goroutine that became runnable meanwhile. Go's order then
+    /// costs nothing: nothing would have taken them elsewhere.
+    fn start_own_unstarted_in_order(&self) {
+        if self.shared.runq_len.load(Ordering::Relaxed) == 0 || !saturated() {
+            return;
+        }
+        let mut started = self.unstarted_spare.borrow_mut();
+        {
+            let mut runq = self.shared.runq.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::swap(&mut *runq, &mut *started);
+            self.shared.runq_len.store(0, Ordering::Release);
+        }
+        let count = started.len();
+        // The goroutine the running one woke goes behind the new ones, as
+        // the first `newproc` would have moved it there.
+        // SAFETY: owner-only; a leaf access.
+        if let Some(previous) = unsafe { (*self.runnext.get()).take() } {
+            self.push(previous);
+        }
+        for (index, Unstarted { job, stack_bytes, spawned_at, priority, .. }) in started.drain(..).enumerate() {
+            let g = match task(job, stack_bytes, spawned_at) {
+                Ok(task) => G::new(task, priority, self),
+                Err(error) => {
+                    eprintln!("goroutine stack: {error}");
+                    continue;
+                }
+            };
+            if index + 1 == count {
+                // SAFETY: owner-only; a leaf access.
+                unsafe { *self.runnext.get() = Some(g) };
+            } else {
+                self.push(g);
+            }
+        }
     }
 
     /// Starts an unstarted goroutine on this worker: its own oldest when it
@@ -1995,7 +2044,12 @@ fn schedule(sched: &LocalSched, current: &Cell<*const Running>) {
         // ([`LocalSched::transport_readied`]).
         let first = sched.goroutines_first.get();
         let mut runnable = if io_turn && first == 0 { shared.io.take(None) } else { None };
-        let g = if runnable.is_none() { sched.pick() } else { None };
+        let g = if runnable.is_none() {
+            sched.start_own_unstarted_in_order();
+            sched.pick()
+        } else {
+            None
+        };
         if first != 0 {
             sched.goroutines_first.set(if g.is_some() { first - 1 } else { 0 });
         }
@@ -2817,6 +2871,51 @@ mod tests {
         enqueue();
         queue.take(None).unwrap().run();
         assert!(queue.is_empty());
+    }
+
+    /// While the workers are saturated, a goroutine's helper starts next on
+    /// its busy worker (Go `newproc`'s `runnext`), not once that worker has
+    /// nothing else to run: there it waited behind every goroutine that
+    /// became runnable meanwhile, which under load is forever.
+    #[test]
+    fn a_saturated_workers_helper_starts_next() {
+        use std::sync::atomic::AtomicBool;
+        // No idle worker takes it: the case the order exists for.
+        // (Process-wide: nextest runs it alone.)
+        STEAL_AFTER.store(u64::MAX, Ordering::Relaxed);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let stop = Arc::new(AtomicBool::new(false));
+        let owner = spawn(STACK, || WORKER.with(|worker| Arc::clone(&worker.get().unwrap().shared)))
+            .unwrap()
+            .join()
+            .unwrap();
+        // Six goroutines taking turns on one worker: it never runs out.
+        let busy: Vec<_> = (0..6)
+            .map(|_| {
+                let stop = Arc::clone(&stop);
+                spawn_on(Arc::clone(&owner), STACK, move || {
+                    while !stop.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+                        yield_now();
+                    }
+                })
+                .unwrap()
+            })
+            .collect();
+        while !saturated() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saturated(), "six goroutines on one worker saturate it");
+        let (ran, started) = std::sync::mpsc::channel();
+        spawn_on(Arc::clone(&owner), STACK, move || {
+            drop(go(STACK, move || ran.send(()).unwrap()).unwrap());
+        })
+        .unwrap();
+        let result = started.recv_timeout(Duration::from_secs(2));
+        stop.store(true, Ordering::Relaxed);
+        for goroutine in busy {
+            goroutine.join().unwrap();
+        }
+        result.expect("the helper started while its worker stayed busy");
     }
 
     /// A goroutine's helpers started with [`go`] run on its worker when it
