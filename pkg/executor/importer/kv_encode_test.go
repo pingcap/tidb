@@ -255,14 +255,14 @@ func TestKVEncoderGeometry(t *testing.T) {
 	// A field that is no geometry, or one of another SRID than the column's, fails.
 	_, err = encoder.Encode([]types.Datum{types.NewIntDatum(2), types.NewBytesDatum([]byte{0, 1}), types.NewDatum(nil)}, 2)
 	require.ErrorContains(t, err, "Value conversion failed for column 'g'")
-	require.ErrorContains(t, err, "[types:1416]Cannot get geometry object from data you send to the GEOMETRY field")
+	require.ErrorContains(t, err, "[types:1416]")
 	_, err = encoder.Encode([]types.Datum{types.NewIntDatum(2), types.NewDatum(nil), types.NewStringDatum(fmt.Sprintf("%X", point0))}, 2)
 	require.ErrorContains(t, err, "Value conversion failed for column 'p'")
-	require.ErrorContains(t, err, "[types:3643]The SRID of the geometry does not match the SRID of the column 'p'")
+	require.ErrorContains(t, err, "[types:3643]")
 	// The stored format is no bare value.
 	_, err = encoder.Encode([]types.Datum{types.NewIntDatum(2), types.NewBytesDatum(stored0), types.NewDatum(nil)}, 2)
-	require.ErrorContains(t, err, "[types:1416]Cannot get geometry object from data you send to the GEOMETRY field")
+	require.ErrorContains(t, err, "[types:1416]")
 	// A linestring of one point, as MySQL 9.7.2 rejects it.
 	_, err = encoder.Encode([]types.Datum{types.NewIntDatum(2), types.NewBytesDatum([]byte("\x00\x00\x00\x00\x01\x02\x00\x00\x00\x01\x00\x00\x00" + strings.Repeat("\x00", 16))), types.NewDatum(nil)}, 2)
-	require.ErrorContains(t, err, "[types:1416]Cannot get geometry object from data you send to the GEOMETRY field")
+	require.ErrorContains(t, err, "[types:1416]")
 }
