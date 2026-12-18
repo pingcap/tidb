@@ -51,6 +51,12 @@ var (
 	ErrLongitudeOutOfRange       = dbterror.ClassExpression.NewStd(mysql.ErrLongitudeOutOfRange)
 	ErrLatitudeOutOfRange        = dbterror.ClassExpression.NewStd(mysql.ErrLatitudeOutOfRange)
 
+	// Point function errors.
+	ErrUnexpectedGeometryType           = dbterror.ClassExpression.NewStd(mysql.ErrUnexpectedGeometryType)
+	ErrSRSNotGeographic                 = dbterror.ClassExpression.NewStd(mysql.ErrSRSNotGeographic)
+	ErrGeometryParamLongitudeOutOfRange = dbterror.ClassExpression.NewStd(mysql.ErrGeometryParamLongitudeOutOfRange)
+	ErrGeometryParamLatitudeOutOfRange  = dbterror.ClassExpression.NewStd(mysql.ErrGeometryParamLatitudeOutOfRange)
+
 	// All the un-exported errors are defined here:
 	errZlibZData                     = dbterror.ClassExpression.NewStd(mysql.ErrZlibZData)
 	errZlibZBuf                      = dbterror.ClassExpression.NewStd(mysql.ErrZlibZBuf)

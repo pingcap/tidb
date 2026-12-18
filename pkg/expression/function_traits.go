@@ -160,6 +160,7 @@ var IllegalFunctions4GeneratedColumns = map[string]struct{}{
 	ast.VersionWithUpdate:    {},
 
 	// Geometry functions, until generated columns support them.
+	ast.GeomPoint:          {},
 	ast.StAsBinary:         {},
 	ast.StAsEWKB:           {},
 	ast.StAsEWKT:           {},
@@ -172,6 +173,11 @@ var IllegalFunctions4GeneratedColumns = map[string]struct{}{
 	ast.StGeomFromWKB:      {},
 	ast.StGeometryFromText: {},
 	ast.StGeometryFromWKB:  {},
+	ast.StLatitude:         {},
+	ast.StLongitude:        {},
+	ast.StSRID:             {},
+	ast.StX:                {},
+	ast.StY:                {},
 }
 
 // IsDeferredFunctions checks whether the function is in DeferredFunctions.
