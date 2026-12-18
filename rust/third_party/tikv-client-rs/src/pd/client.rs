@@ -1241,8 +1241,9 @@ where
         state: &ReplicaSelectorState,
         selection: MixedReplicaSelection,
     ) -> Result<Option<metapb::Peer>> {
-        self.region_cache
-            .select_mixed_replica(region, labels, stores, state, selection)
+        // Follower and mixed selection is off the leader route every write
+        // takes: behind one box, its future is not part of every route's.
+        Box::pin(self.region_cache.select_mixed_replica(region, labels, stores, state, selection))
             .await
     }
     async fn proxy_for_unavailable_leader(
@@ -1250,9 +1251,8 @@ where
         region: &RegionWithLeader,
         state: &ReplicaSelectorState,
     ) -> Result<Option<metapb::Peer>> {
-        self.region_cache
-            .proxy_for_unavailable_leader(region, state)
-            .await
+        // Forwarding is off the common route: behind one box (see above).
+        Box::pin(self.region_cache.proxy_for_unavailable_leader(region, state)).await
     }
     async fn map_region_to_route(
         &self,
@@ -1473,7 +1473,9 @@ where
                 return Ok(Arc::clone(&cached.shared));
             }
         }
-        self.kv_client_with_store_type_entry(address, crate::store::EndpointType::TiKv)
+        // A dial is the cold path: behind one box, its future is not part of
+        // every routed request's.
+        Box::pin(self.kv_client_with_store_type_entry(address, crate::store::EndpointType::TiKv))
             .await
             .map(|(_, shared)| shared)
     }

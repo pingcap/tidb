@@ -2123,7 +2123,9 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                 StoreResolveState::Unresolved => {}
             }
         }
-        self.read_through_store_by_id(id)
+        // The PD load is the cold path: behind one box, its future is not part
+        // of every routed request's (the route functions await this inline).
+        Box::pin(self.read_through_store_by_id(id))
             .await?
             .ok_or_else(|| store_tombstone_error(id))
     }
