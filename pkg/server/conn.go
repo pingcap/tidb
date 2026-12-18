@@ -1699,7 +1699,7 @@ func isAdminBypassCandidateSQL(sql string) (isKill, isShowProcessList bool) {
 		}
 		const kw = "PROCESSLIST"
 		if len(rest) >= len(kw) && strings.EqualFold(rest[:len(kw)], kw) &&
-			(len(rest) == len(kw) || isSQLTokenBoundary(rest[len(kw)]) || rest[len(kw)] == ';') {
+			(len(rest) == len(kw) || isSQLTokenBoundary(rest[len(kw)]) || rest[len(kw)] == ';' || strings.HasPrefix(rest[len(kw):], "*/")) {
 			return false, true
 		}
 	}
@@ -1713,6 +1713,15 @@ func skipLeadingSQLSpaceAndComments(s string) string {
 			s = s[1:]
 		case '/':
 			if len(s) >= 2 && s[1] == '*' {
+				if len(s) >= 3 && s[2] == '!' {
+					// Executable comments (/*! ... */ or /*!50000 ... */) are parsed as SQL.
+					i := 3
+					for count := 0; count < 5 && i < len(s) && s[i] >= '0' && s[i] <= '9'; count++ {
+						i++
+					}
+					s = s[i:]
+					continue
+				}
 				end := strings.Index(s[2:], "*/")
 				if end < 0 {
 					return ""

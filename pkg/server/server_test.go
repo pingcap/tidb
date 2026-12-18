@@ -470,12 +470,17 @@ func TestIsAdminBypassCandidateSQL(t *testing.T) {
 		{sql: "show full processlist;", wantProcessList: true},
 		{sql: "  \t\n SHOW   FULL   PROCESSLIST  ", wantProcessList: true},
 		{sql: "/* proxy */ SHOW PROCESSLIST", wantProcessList: true},
+		{sql: "/*! SHOW PROCESSLIST */", wantProcessList: true},
+		{sql: "/*!50000 SHOW FULL PROCESSLIST */", wantProcessList: true},
+		{sql: "/*!SHOW PROCESSLIST*/", wantProcessList: true},
 		{sql: "-- comment\nSHOW FULL PROCESSLIST", wantProcessList: true},
 		{sql: "# comment\nSHOW PROCESSLIST", wantProcessList: true},
 		{sql: "KILL 123", wantKill: true},
 		{sql: "kill tidb 123", wantKill: true},
 		{sql: "KILL QUERY 123", wantKill: true},
 		{sql: "/* c */ KILL 123", wantKill: true},
+		{sql: "/*! KILL 123 */", wantKill: true},
+		{sql: "/*!50000 KILL 123 */", wantKill: true},
 		{sql: "SELECT 1"},
 		{sql: "SHOW TABLES"},
 		{sql: "SHOW PROCESSLIST_EXTRA"},
@@ -535,11 +540,15 @@ func TestTokenLimitBypassForAdminCommands(t *testing.T) {
 		Type: mysql.ComQuery,
 		Data: []byte("SHOW FULL PROCESSLIST"),
 	}))
+	require.NoError(t, adminCC.dispatch(ctx, packetio.Command{
+		Type: mysql.ComQuery,
+		Data: []byte("/*! SHOW PROCESSLIST */"),
+	}))
 	err := adminCC.dispatch(ctx, packetio.Command{
 		Type: mysql.ComQuery,
 		Data: []byte("KILL 999999"),
 	})
-	require.Error(t, err)
+	require.NoError(t, err)
 
 	// Multi-statement starting with KILL must fall back to acquiring a normal token.
 	done := make(chan error, 1)
