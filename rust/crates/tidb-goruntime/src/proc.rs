@@ -1500,20 +1500,32 @@ fn env_us(name: &str, default_ns: u64) -> u64 {
 const IO_STEAL_AFTER_NS: u64 = 10_000;
 
 ///
-/// While the workers are saturated ([`saturated`]) the long wait stays: a
-/// transport task then runs after its worker's runnable goroutines so their
-/// requests share a batch, and a worker that is idle for a moment must not
-/// take it early (256 threads: 6,863 TPS, 6,632 with the short wait).
-fn io_steal_after_ns() -> u64 {
+/// Only a worker that has itself been idle for [`IDLE_BEFORE_SERVING_NS`]
+/// takes one this early: at 256 threads workers have gaps of a few
+/// microseconds between their own goroutines, and a transport task taken in
+/// such a gap leaves the batch its worker's other requests were about to
+/// share (write_only 6,863 TPS, 6,588-6,632 with every worker stealing
+/// early). `idle_for` is how long the asking worker has been idle.
+fn io_steal_after_ns(idle_for: u64) -> u64 {
     static AFTER: OnceLock<u64> = OnceLock::new();
     let pinned = IO_STEAL_AFTER.load(Ordering::Relaxed);
     if pinned != 0 {
         return pinned;
     }
-    if saturated() {
+    if idle_for < idle_before_serving_ns() {
         return STEAL_AFTER_NS;
     }
     *AFTER.get_or_init(|| env_us("TIDB_GOROUTINE_IO_STEAL_US", IO_STEAL_AFTER_NS))
+}
+
+/// How long a worker must have been idle before it serves another worker's
+/// transport (takes its ready tasks early, polls its sockets);
+/// `TIDB_GOROUTINE_IDLE_SERVE_US` sets it.
+const IDLE_BEFORE_SERVING_NS: u64 = 20_000;
+
+fn idle_before_serving_ns() -> u64 {
+    static AFTER: OnceLock<u64> = OnceLock::new();
+    *AFTER.get_or_init(|| env_us("TIDB_GOROUTINE_IDLE_SERVE_US", IDLE_BEFORE_SERVING_NS))
 }
 
 /// [`io_steal_after_ns`] for tests that check what a worker does with its
@@ -1804,7 +1816,7 @@ impl Shared {
 
     /// Work an idle worker can take without moving a suspended stack.
     fn starving(&self, now: u64, wait_ns: u64) -> bool {
-        if self.io.stealable(now) {
+        if self.io.stealable(now, STEAL_AFTER_NS) {
             return true;
         }
         self.runq_len.load(Ordering::Acquire) != 0
@@ -2237,9 +2249,11 @@ impl IoQueue {
         self.oldest.load(Ordering::Acquire) == 0
     }
 
-    fn stealable(&self, now: u64) -> bool {
+    /// Whether the head has waited `after` (the thief's
+    /// [`io_steal_after_ns`]).
+    fn stealable(&self, now: u64, after: u64) -> bool {
         let oldest = self.oldest.load(Ordering::Acquire);
-        oldest != 0 && now.saturating_sub(oldest) >= io_steal_after_ns()
+        oldest != 0 && now.saturating_sub(oldest) >= after
     }
 
     fn push(&self, task: async_task::Runnable) {
@@ -2251,14 +2265,15 @@ impl IoQueue {
         }
     }
 
-    fn take(&self, steal_at: Option<u64>) -> Option<async_task::Runnable> {
+    /// The head, for its owner (`None`) or for a thief at `(now, after)`.
+    fn take(&self, steal_at: Option<(u64, u64)>) -> Option<async_task::Runnable> {
         if self.is_empty() {
             return None;
         }
         let mut ready = self.ready.lock();
         // The owner may have taken the old head since the thief's scan.
-        if let Some(now) = steal_at {
-            if now.saturating_sub(ready.front()?.0) < io_steal_after_ns() {
+        if let Some((now, after)) = steal_at {
+            if now.saturating_sub(ready.front()?.0) < after {
                 return None;
             }
         }
@@ -2333,11 +2348,11 @@ impl Workers {
     /// zero-time poll from this idle worker. What that readies goes to its
     /// own worker's queues, where [`Self::steal_io`] finds the transport
     /// tasks.
-    fn poll_busy(&self, idle: &Arc<Shared>) {
+    fn poll_busy(&self, idle: &Arc<Shared>, idle_for: u64) {
         let after = thief_poll_after_ns();
-        // Saturated, every worker polls at its own turns and there is no
-        // idle time to spend on another's.
-        if after == 0 || saturated() {
+        // A worker in a gap between its own goroutines has no idle time to
+        // spend on another's sockets.
+        if after == 0 || idle_for < idle_before_serving_ns() {
             return;
         }
         let now = nanotime();
@@ -2348,11 +2363,12 @@ impl Workers {
         }
     }
 
-    fn steal_io(&self, owner: &Arc<Shared>) -> Option<async_task::Runnable> {
+    fn steal_io(&self, owner: &Arc<Shared>, idle_for: u64) -> Option<async_task::Runnable> {
         let now = nanotime();
+        let after = io_steal_after_ns(idle_for);
         self.shared.iter()
-            .filter(|other| !Arc::ptr_eq(other, owner) && other.io.stealable(now))
-            .find_map(|other| other.io.take(Some(now)))
+            .filter(|other| !Arc::ptr_eq(other, owner) && other.io.stealable(now, after))
+            .find_map(|other| other.io.take(Some((now, after))))
     }
 }
 
@@ -2400,8 +2416,13 @@ fn schedule(sched: &LocalSched, current: &Cell<*const Running>) {
                 continue;
             }
             runnable = shared.io.take(None).or_else(|| {
-                workers.poll_busy(shared);
-                workers.steal_io(shared)
+                // How long this worker has found nothing of its own to run.
+                let idle_for = match sched.idle_since.get() {
+                    0 => 0,
+                    since => nanotime().saturating_sub(since),
+                };
+                workers.poll_busy(shared, idle_for);
+                workers.steal_io(shared, idle_for)
             });
         }
         if g.is_some() || runnable.is_some() {
@@ -3215,11 +3236,17 @@ mod tests {
         };
 
         enqueue();
-        let deadline = queue.oldest.load(Ordering::Acquire) + io_steal_after_ns();
-        assert!(!queue.stealable(deadline - 1));
-        assert!(queue.take(Some(deadline - 1)).is_none());
-        assert!(queue.stealable(deadline));
-        queue.take(Some(deadline)).unwrap().run();
+        // A worker long idle takes it after the short wait, one in a gap
+        // between its goroutines only after the long one.
+        assert_eq!(io_steal_after_ns(0), STEAL_AFTER_NS);
+        let after = io_steal_after_ns(idle_before_serving_ns());
+        assert!(after < STEAL_AFTER_NS);
+        let deadline = queue.oldest.load(Ordering::Acquire) + after;
+        assert!(!queue.stealable(deadline - 1, after));
+        assert!(queue.take(Some((deadline - 1, after))).is_none());
+        assert!(!queue.stealable(deadline, STEAL_AFTER_NS));
+        assert!(queue.stealable(deadline, after));
+        queue.take(Some((deadline, after))).unwrap().run();
         assert!(queue.is_empty());
 
         enqueue();
@@ -4180,7 +4207,7 @@ mod tests {
                     let helper = super::spawn(STACK, move || {
                         report.send(std::thread::current().id()).unwrap();
                         while !stop.load(Ordering::Relaxed) {
-                            sleep(Duration::from_micros(50));
+                            sleep(Duration::from_micros(200));
                         }
                     })
                     .unwrap();
