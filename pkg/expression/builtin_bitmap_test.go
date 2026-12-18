@@ -113,7 +113,7 @@ func TestRoaring64Cardinality(t *testing.T) {
 	}{
 		{buildBitmap64(1, 2, 3), 3},
 		{buildBitmap64(), 0},
-		{buildBitmap64(1 << 32, 1<<32 + 1, 1<<32 + 2, 1<<32 + 3), 4},
+		{buildBitmap64(1<<32, 1<<32+1, 1<<32+2, 1<<32+3), 4},
 	}
 	for _, tt := range tbl {
 		fc := funcs[ast.Roaring64Cardinality]
@@ -138,8 +138,8 @@ func TestRoaringContains(t *testing.T) {
 		{buildBitmap32(1, 100, 1<<20), 100, 1},
 		{buildBitmap32(1, 100, 1<<20), 2, 0},
 		{buildBitmap32(1, 100), int64(1) << 33, 0}, // above uint32 max → always 0
-		{buildBitmap32(1, 100), -1, 0},              // negative → always 0
-		{buildBitmap32(), 1, 0},                      // empty bitmap
+		{buildBitmap32(1, 100), -1, 0},             // negative → always 0
+		{buildBitmap32(), 1, 0},                    // empty bitmap
 	}
 	for _, tt := range tbl {
 		fc := funcs[ast.RoaringContains]

@@ -223,6 +223,12 @@ var nullRejectNullPreservingFunctions = map[string]struct{}{
 	ast.InetNtoa:  {},
 	ast.Inet6Aton: {},
 	ast.Inet6Ntoa: {},
+
+	// Roaring bitmap functions.
+	ast.Roaring64Contains:    {},
+	ast.Roaring64Cardinality: {},
+	ast.RoaringContains:      {},
+	ast.RoaringCardinality:   {},
 }
 
 // nullRejectRejectNullTests lists IS-TRUE / IS-FALSE style builtins that
