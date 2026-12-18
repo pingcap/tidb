@@ -118,11 +118,51 @@ func TestFormulaCalculator(t *testing.T) {
 		require.Equal(t, float64(50), tiflash)
 		require.InDelta(t, 194.45, total, 1e-9) // 110*1.5 + 143*0.15 + 8
 	})
+
+	t.Run("all raw units", func(t *testing.T) {
+		const unitFormula = "cpuwork + 2 * scanbyte + 3 * netbyte + 4 * crossaznetbyte + " +
+			"5 * frontendcompilebyte + 6 * hashstaterow + 7 * joinoutputrow + " +
+			"8 * writestatement + 9 * operatornum + 10 * writekey + 11 * writebyte"
+		calculator, err := CompileFormula(unitFormula, unitFormula, unitFormula,
+			unitFormula+" + tidbRU + 2 * tikvRU + 3 * tiflashRU")
+		require.NoError(t, err)
+
+		units := StatementUnits{
+			TiDB:    ruv2.StmtUnits{CPUWork: 4, FrontendCompileBytes: 5, HashStateRows: 6, WriteStatement: 1, OperatorNum: 4},
+			TiKV:    ruv2.StmtUnits{CPUWork: 1, ScanBytes: 2, NetBytes: 1, OperatorNum: 2, WriteKeys: 10, WriteBytes: 11},
+			TiFlash: ruv2.StmtUnits{CPUWork: 3, NetBytes: 3, CrossAZNetBytes: 3, JoinOutputRows: 7, OperatorNum: 3},
+		}
+		tidb, tikv, tiflash, total, err := calculator.Calculate(units)
+		require.NoError(t, err)
+		require.Equal(t, float64(109), tidb)
+		require.Equal(t, float64(247), tikv)
+		require.Equal(t, float64(100), tiflash)
+		require.Equal(t, float64(1359), total) // 456 from raw units + 109 + 2*247 + 3*100
+	})
+
+	t.Run("TiFlash formula multiplied by five", func(t *testing.T) {
+		calculator, err := CompileFormula("cpuwork", "scanbyte", "(cpuwork + scanbyte) * 5",
+			"tidbRU + tikvRU + tiflashRU")
+		require.NoError(t, err)
+
+		units := StatementUnits{
+			TiDB:    ruv2.StmtUnits{CPUWork: 8},
+			TiKV:    ruv2.StmtUnits{ScanBytes: 40},
+			TiFlash: ruv2.StmtUnits{CPUWork: 2, ScanBytes: 3},
+		}
+		tidb, tikv, tiflash, total, err := calculator.Calculate(units)
+		require.NoError(t, err)
+		require.Equal(t, float64(8), tidb)
+		require.Equal(t, float64(40), tikv)
+		require.Equal(t, float64(25), tiflash)
+		require.Equal(t, float64(73), total)
+	})
 }
 
 func TestFormulaCalculatorUnitNames(t *testing.T) {
 	units := StatementUnits{TiDB: ruv2.StmtUnits{
-		CPUWork: 1, ScanBytes: 2, NetBytes: 4, CrossAZNetBytes: 3,
+		ExprUnits: ruv2.ExprUnits{ExprLike: 12, ExprJSON: 13, ExprRegexp: 14, ExprHash: 15},
+		CPUWork:   1, ScanBytes: 2, NetBytes: 4, CrossAZNetBytes: 3,
 		FrontendCompileBytes: 5, HashStateRows: 6, JoinOutputRows: 7,
 		WriteStatement: 8, OperatorNum: 9, WriteKeys: 10, WriteBytes: 11,
 	}}
@@ -142,15 +182,19 @@ func TestFormulaCalculatorUnitNames(t *testing.T) {
 		{"operator_num", "operatornum", 9},
 		{"write_keys", "writekey", 10},
 		{"write_bytes", "writebyte", 11},
+		{"expr_like", "exprlike", 12},
+		{"expr_json", "exprjson", 13},
+		{"expr_regexp", "exprregexp", 14},
+		{"expr_hash", "exprhash", 15},
 	} {
 		for _, name := range []string{tc.name, tc.alias} {
 			t.Run(name, func(t *testing.T) {
-				calculator, err := CompileFormula(name, "0", "0", "tidbRU")
+				calculator, err := CompileFormula(name, "0", "0", "tidbRU + "+name)
 				require.NoError(t, err)
 				tidb, _, _, total, err := calculator.Calculate(units)
 				require.NoError(t, err)
 				require.Equal(t, tc.want, tidb)
-				require.Equal(t, tc.want, total)
+				require.Equal(t, 2*tc.want, total)
 			})
 		}
 	}

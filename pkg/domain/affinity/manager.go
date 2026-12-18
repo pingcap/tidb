@@ -107,13 +107,13 @@ func (m *pdManager) UpdateAffinityGroupPolicies(ctx context.Context, ids []strin
 }
 
 func isPDGroupNotFound(err error) bool {
-	return isPDHTTPStatusError(err, http.StatusNotFound) && strings.Contains(err.Error(), pdGroupNotFoundCode)
+	return IsPDHTTPStatusError(err, http.StatusNotFound) && strings.Contains(err.Error(), pdGroupNotFoundCode)
 }
 
 // isPDRouteNotFound reports whether PD answered that it has no such API.
 func isPDRouteNotFound(err error) bool {
-	return isPDHTTPStatusError(err, http.StatusNotFound) && !strings.Contains(err.Error(), pdGroupNotFoundCode) ||
-		isPDHTTPStatusError(err, http.StatusMethodNotAllowed)
+	return IsPDHTTPStatusError(err, http.StatusNotFound) && !strings.Contains(err.Error(), pdGroupNotFoundCode) ||
+		IsPDHTTPStatusError(err, http.StatusMethodNotAllowed)
 }
 
 // DeleteAffinityGroups force-deletes affinity groups in PD in bounded batches.
@@ -251,7 +251,8 @@ func affinityGroupIDsEscapedQueryLen(ids []string) int {
 	return total
 }
 
-func isPDHTTPStatusError(err error, statusCode int) bool {
+// IsPDHTTPStatusError reports whether err carries a PD HTTP status equal to statusCode.
+func IsPDHTTPStatusError(err error, statusCode int) bool {
 	code, ok := extractPDHTTPStatusCode(err)
 	return ok && code == statusCode
 }
