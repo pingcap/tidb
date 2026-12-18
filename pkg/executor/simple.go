@@ -1728,7 +1728,8 @@ func authenticatedUserNameAndHost(user *auth.UserIdentity) (username string, hos
 	if user == nil {
 		return "", ""
 	}
-	if user.AuthUsername != "" && user.AuthHostname != "" {
+	// An anonymous account has an empty AuthUsername but still has a matched host.
+	if user.AuthHostname != "" {
 		return user.AuthUsername, user.AuthHostname
 	}
 	return user.Username, user.Hostname

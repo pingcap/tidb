@@ -539,6 +539,19 @@ func TestUser(t *testing.T) {
 	actor.MustExec("rename user current_user() to 'renamed_actor'@'%'")
 	tk.MustQuery("select user, host from mysql.user where user in ('rename_actor', 'renamed_actor')").
 		Check(testkit.Rows("renamed_actor %"))
+
+	// An anonymous account still has a matched host.
+	tk.MustExec("create user ''@'%'")
+	tk.MustExec("grant create user on *.* to ''@'%'")
+	anonymous := testkit.NewTestKit(t, store)
+	identity := &auth.UserIdentity{Hostname: "localhost"}
+	require.NoError(t, anonymous.Session().Auth(identity, nil, nil, nil))
+	require.Empty(t, identity.AuthUsername)
+	require.Equal(t, "%", identity.AuthHostname)
+	anonymous.MustGetErrCode("rename user ''@'%' to current_user()", mysql.ErrCannotUser)
+	anonymous.MustExec("rename user current_user() to 'renamed_anon'@'%'")
+	tk.MustQuery("select user, host from mysql.user where user in ('', 'renamed_anon')").
+		Check(testkit.Rows("renamed_anon %"))
 }
 
 func TestAlterUserPreservesRequire(t *testing.T) {
