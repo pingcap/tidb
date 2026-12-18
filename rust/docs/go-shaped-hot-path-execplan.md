@@ -229,6 +229,49 @@ reader that wakes callers directly would halve it; the HTTP/2 framing for
 one long-lived stream is small, but flow control, pings, TLS and the
 failure paths make it a project of its own.
 
+### Part D: the write path and what every statement carries (2026-12-18)
+
+Measured on the server (sysbench `oltp_write_only`, Go master on the same
+pod shape): Rust 31.6k QPS against 35.3k at 64 threads and 29.0k against
+45.1k at 256; CPU per statement 439 and 460 us against 376 and 306. Every
+function is 16-22% slower at 256 threads than at 64, the signature of a
+working set that no longer fits the core's cache, not of one hot spot.
+
+D0. One Go `tikvStore`. Its two halves are two Rust types: `TikvStore`
+(tidb-kv, the `*tikv.KVStore` side) and `TikvStorage` (tidb-store-driver-txn,
+`Begin`, `GetSnapshot`, the coprocessor store). Merge them into the one type
+Go has.
+
+D1. Stack and copy footprint. A write transaction copies 1.43 MB through
+`memcpy` and its lock RPC runs 72 frames and 225 KB deep (a point select:
+71 KB, 84 KB deep); each connection's stack keeps ~109 KB resident, so 256
+connections overflow the per-core cache. Causes: the client's lock,
+prewrite and commit layers move 1-15 KB plans and futures by value at every
+step; frames of 18-26 KB in the connection loop (`serve_connection_inner`),
+the RPC dispatch (`dispatch_without_bg_cancel`) and the commit path.
+Measure with the `memcpy` counter and the frame-size listing (Measuring).
+
+D2. Go-shaped write actions. Lock, prewrite and commit cost ~1,230 us of
+CPU per write transaction against Go's ~530. Give them what Part A gave the
+Get: client-go's `handleSingleBatch` as a straight-line first send of one
+`Dispatch`, the retry layers taking over from that send only when its
+answer needs them.
+
+D3. Statement state built and dropped per statement: 9-12% of CPU on every
+workload (drop glue alone 9%), structs of ~1.5 KB moved six times per
+statement in `summary_stmt`. This is B2/B3 with the server's numbers.
+
+D4. Fewer locks and shared reference counts per statement: ~400 lock pairs
+(3-4% of CPU) and counters written from every core. This is B1 plus the
+shared counts.
+
+D5. DML executors: update, delete and insert cost ~290 us more per
+transaction than Go's outside the client. Profile them on their own.
+
+D6. An adaptive idle spin: at 16 threads on `write_only` the spin burns
+21% more CPU for 1% more QPS (`TIDB_GOROUTINE_IDLE_SPIN_US=0`: 12.6k QPS at
+454 us against 12.7k at 578). Efficiency, not throughput.
+
 ## Progress
 
 - [x] A0 baseline (2026-12-17, Mac): `bench_snapshot_get` median 1881 ns
@@ -259,6 +302,16 @@ failure paths make it a project of its own.
   program's code on huge pages.
 - [x] Build (2026-12-18): fat LTO over one codegen unit per
   crate.
+- [ ] D0 merge `TikvStore` and `TikvStorage` into Go's one `tikvStore`.
+- [ ] D1 stack and copy footprint (first batch built: `Dispatch` behind one
+  pointer, request plans run on the heap, lock and per-region futures
+  boxed; 1.43 MB -> 1.15 MB copied per write transaction; throughput not
+  yet measured).
+- [ ] D2 Go-shaped lock, prewrite and commit first sends.
+- [ ] D3 statement state reset in place (B2/B3).
+- [ ] D4 locks and shared counts per statement (B1).
+- [ ] D5 DML executors profiled and fixed.
+- [ ] D6 adaptive idle spin.
 
 ## Surprises & Discoveries
 
