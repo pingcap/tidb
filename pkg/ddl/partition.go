@@ -3275,6 +3275,16 @@ func (w *worker) onReorganizePartition(jobCtx *jobContext, job *model.Job) (ver 
 			return ver, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("REORGANIZE PARTITION of a table with AFFINITY option")
 		}
 
+		// The rules can change after the SQL node checked them for the new key.
+		if job.Type == model.ActionAlterTablePartitioning {
+			newTblInfo := tblInfo.Clone()
+			newTblInfo.Partition = partInfo
+			if err = checkStorageClassRulesForNewPartitionKey(jobCtx.ctx, tblInfo, newTblInfo); err != nil {
+				job.State = model.JobStateCancelled
+				return ver, err
+			}
+		}
+
 		// job.SchemaState == model.StateNone means the job is in the initial state of reorg partition.
 		// Here should use partInfo from job directly and do some check action.
 		// In case there was a race for queueing different schema changes on the same

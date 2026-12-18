@@ -87,6 +87,14 @@ func (s *JobSubmitter) submitLoop() {
 
 // addBatchDDLJobs gets global job IDs and puts the DDL jobs in the DDL queue.
 func (s *JobSubmitter) addBatchDDLJobs(jobWs []*JobWrapper) {
+	// BDR denies storage class interval recalculation, and a denied job fails
+	// its whole batch, so these background jobs are submitted apart from user
+	// DDL.
+	if recalcJobWs, otherJobWs := splitStorageClassIntervalRecalcJobs(jobWs); len(recalcJobWs) > 0 && len(otherJobWs) > 0 {
+		s.addBatchDDLJobs(otherJobWs)
+		s.addBatchDDLJobs(recalcJobWs)
+		return
+	}
 	startTime := time.Now()
 	var (
 		err   error
@@ -119,6 +127,17 @@ func (s *JobSubmitter) addBatchDDLJobs(jobWs []*JobWrapper) {
 		zap.Int("batch count", len(jobWs)),
 		zap.String("jobs", jobs),
 		zap.Bool("fast_create", fastCreate))
+}
+
+func splitStorageClassIntervalRecalcJobs(jobWs []*JobWrapper) (recalcJobWs, otherJobWs []*JobWrapper) {
+	for _, jobW := range jobWs {
+		if jobW.Type == model.ActionRecalculateStorageClassInterval {
+			recalcJobWs = append(recalcJobWs, jobW)
+		} else {
+			otherJobWs = append(otherJobWs, jobW)
+		}
+	}
+	return recalcJobWs, otherJobWs
 }
 
 // mergeCreateTableJobs merges CreateTable jobs to CreateTables.
