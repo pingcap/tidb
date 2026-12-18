@@ -47,10 +47,11 @@ func init() {
 
 // enabledRules are the rules the previous github.com/golangci/gosec based
 // analyzer ran, minus G304 and G404, whose securego/gosec versions match far
-// more calls. Rules from newer gosec versions are not enabled yet.
+// more calls, plus G405 from newer gosec versions. Other newer rules are not
+// enabled yet.
 var enabledRules = []string{
 	"G102", "G106", "G202", "G203", "G204", "G301", "G302", "G303", "G305",
-	"G401", "G402", "G403", "G501", "G502", "G503", "G504", "G505",
+	"G401", "G402", "G403", "G405", "G501", "G502", "G503", "G504", "G505",
 }
 
 func run(pass *analysis.Pass) (any, error) {
