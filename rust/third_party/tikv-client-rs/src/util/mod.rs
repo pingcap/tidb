@@ -5,6 +5,7 @@ mod dns;
 mod duration;
 mod execdetails;
 mod failpoint;
+pub(crate) mod fx_hash;
 pub mod iter;
 mod misc;
 pub mod monotonic;

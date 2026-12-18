@@ -708,7 +708,7 @@ struct CachedKvClient<C> {
 
 struct StoreHealthFeedbackRequester<KvC: KvConnect + Clone + Send + Sync + 'static> {
     kv_connect: KvC,
-    kv_client_cache: Arc<crossbeam_utils::sync::ShardedLock<HashMap<String, CachedKvClient<KvC::KvClient>>>>,
+    kv_client_cache: Arc<crossbeam_utils::sync::ShardedLock<crate::util::fx_hash::FxHashMap<String, CachedKvClient<KvC::KvClient>>>>,
     kv_client_versions: Arc<std::sync::RwLock<HashMap<String, u64>>>,
     kv_client_lifecycle: Arc<Mutex<()>>,
     kv_client_closed: Arc<AtomicBool>,
@@ -718,7 +718,7 @@ struct StoreHealthFeedbackRequester<KvC: KvConnect + Clone + Send + Sync + 'stat
 /// client-go `RPCClient.recycleIdleConnArray` for one address: removes the
 /// cached pool when its batch loop retired it as idle, and closes it.
 fn recycle_idle_kv_client<C: KvClient>(
-    cache: &crossbeam_utils::sync::ShardedLock<HashMap<String, CachedKvClient<C>>>,
+    cache: &crossbeam_utils::sync::ShardedLock<crate::util::fx_hash::FxHashMap<String, CachedKvClient<C>>>,
     address: &str,
 ) {
     let retired = {
@@ -1260,7 +1260,7 @@ pub struct PdRpcClient<
 > {
     pd: Arc<P>,
     kv_connect: KvC,
-    kv_client_cache: Arc<crossbeam_utils::sync::ShardedLock<HashMap<String, CachedKvClient<KvC::KvClient>>>>,
+    kv_client_cache: Arc<crossbeam_utils::sync::ShardedLock<crate::util::fx_hash::FxHashMap<String, CachedKvClient<KvC::KvClient>>>>,
     kv_client_versions: Arc<std::sync::RwLock<HashMap<String, u64>>>,
     kv_client_lifecycle: Arc<Mutex<()>>,
     kv_client_closed: Arc<AtomicBool>,
