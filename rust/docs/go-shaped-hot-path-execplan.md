@@ -495,6 +495,15 @@ Review of this plan (2026-12-18):
   read_write at 64: 1,840 -> 1,963 TPS (Go ~1,970). Cost at 16 threads:
   3,990 us of CPU per transaction against 3,370 (idle workers spin and poll
   more), for +1-3% TPS.
+  2026-12-19 (builds g3, g4): the saturated flag was the wrong condition (it
+  is already set at 64 sysbench threads, so build g2 ran with both off:
+  4,976 TPS). The rule is now the asking worker's own idle time: after 20 us
+  out of work it takes another's transport task after 10 us and polls its
+  sockets. write_only at 16 / 32 / 64 / 256 threads, pushed tree -> g3:
+  2,016 -> 2,274, 3,406 -> 3,868, 4,933 -> 5,369, 6,820 -> 7,321 TPS. A
+  second sign of spare CPU (a fifth of the workers out of work at once) was
+  built and measured in g4 with 0 / 2 / 3 / 4 workers: no difference beyond
+  the run-to-run spread at 16, 64 or 256 threads; dropped.
 - [x] D12 the PD client's gRPC and the transaction heartbeat on the workers
   (2026-12-18, build g1; heartbeat in g2). PD's connections use the
   embedder's sockets (`go::transport` dial; tonic keeps TLS, HTTP/2 and the
@@ -507,6 +516,16 @@ Review of this plan (2026-12-18):
   `go tm.keepAlive`). Throughput: neutral at 64 threads (KV requests get
   faster, TSO wait rises 403 -> 540 us, Go 619), +2% write_only and +4% point
   select at 256, read_write at 256 within noise.
+- [x] D14 Go `main`'s GOMAXPROCS (2026-12-19, build g4). Go's server calls
+  automaxprocs' `maxprocs.Set` (the cgroup quota rounded DOWN: 14 Ps on the
+  14.23-CPU pod), then `runtime.GOMAXPROCS(cfg.Performance.MaxProcs)`, and
+  `setCPUAffinity` caps it. The Rust server kept the Go runtime's default
+  (rounded up, 15 workers) and never applied `max-procs` or the affinity
+  list to its workers, and `tidb_cpu` reported 15 where Go's
+  `cpu.GetCPUCount` reports 14. `install_cpu_count` now computes Go's value
+  and sets it with `proc::set_gomaxprocs` before the first goroutine. With
+  15 workers plus two background threads the pod was CPU-throttled in
+  89-100% of the scheduler periods at 256 threads (Go: 1%).
 - [ ] D13 the client's request path (2026-12-18, an Opus worker's eight
   commits, merged; measured in g2): routing borrows the replica settings and
   selector state, `ReplicaRouting` without boxed futures, the lock request
@@ -518,6 +537,16 @@ Review of this plan (2026-12-18):
   571. Not done: the lock call's request clone per attempt, the route held
   twice (plan and sender), `PdClient` still `#[async_trait]`, the global
   resource-control handle cloned per send.
+  Second round (2026-12-19, five commits, measured in g4):
+  `PdClient::region_for_key` and `map_region_to_store_with_replica` return
+  unboxed futures (the region lookup keeps its cache hit inline and its PD
+  load behind one box, or a point select's stack grows 49,096 -> 58,376
+  bytes), a lock call builds its request once, a fan-out goroutine is one
+  allocation with one shared completion queue, a thread's own handle to the
+  global resource controller, no box for a send under a background owner.
+  KV send in the 256-thread write profile: 340 -> 264 us per transaction
+  (Go 238 including 107 of scheduler time). Still open: the route held
+  twice, `Cancellation::cancel_requested`'s box per parent level.
 - [x] E0 measurement base (2026-12-18).
   Allocations per transaction under sysbench at 64 threads (jemalloc
   `nrequests` with the `stats` feature in a measurement-only build, minus
@@ -739,6 +768,40 @@ Review of this plan (2026-12-18):
   - Open: PD's gRPC is the last tenant of the tokio threads; moving it to
     the goroutine transport needs ready I/O served by any free worker
     first, or TSO wait grows as in the earlier attempt.
+
+- 2026-12-19, the picture on build g4 (this plan's commits through D14).
+  - Same hour, same harness, Go on the neighbouring pod (QPS at 16 / 64 /
+    256 threads, Rust against Go): point select 36.6k / 84.8k / 107.8k
+    against 33.6k / 78.7k / 88.9k (+9%, +8%, +21%; p95 at 256 threads 3.4 ms
+    against 6.3); read_only 25.3k / 51.5k / 60.3k against 23.2k / 49.3k /
+    54.4k (+9%, +4%, +11%); read_write 16.6k / 40.6k / 47.2k against 16.9k /
+    40.3k / 46.5k (-2%, +1%, +2%); write_only 12.4k / 32.3k / 45.0k against
+    12.9k / 35.5k / 45.4k (-4%, -9%, -1%).
+  - Write runs are not repeatable to better than 4-7%: the same g4 binary
+    at 16 threads gave 2,130 and 2,282 TPS (the Commit statement 4.45 and
+    3.95 ms, the difference in TiKV's reply time), and at 64 threads 5,384
+    to 5,795 over five runs (Go 5,473 to 5,924 over five). The means agree
+    at every load: write_only is at parity, not behind. A write-path change
+    worth less than ~5% needs several alternated runs to show.
+  - At 256 threads the server is CPU-bound (13.84 of 14 workers busy), and
+    throughput is cores over CPU per transaction: 1,585 us user + 298 us
+    system (the pushed tree: 1,758 + 355; Go about the same total). Rust
+    spends 9.5 ms per transaction between statements against Go's 5.0 while
+    its statements total 25.4 ms against 31.1: that is where the queue of a
+    saturated server stands (each connection waits for its own worker), not
+    lost throughput. "Much faster than Go" on writes is CPU per transaction.
+  - Where that CPU is, work only (no scheduler, no kernel), Rust against Go
+    per write transaction: session and transaction glue 420 against 160
+    (498 functions, the largest 15 us), KV send 234 against 120, lock keys
+    61 against 8, commit 37 against 16; planner, metrics and transport cost
+    less than Go's. Go pays 555 us of scheduler and GC that Rust does not
+    (141).
+  - A statement cannot start on the least busy worker without a redesign of
+    connection state: `CommandConnection` is not `Send` (`LazyCursorState`),
+    and the server session borrows from its goroutine's stack. Placement
+    stays per connection.
+  - Memory under the 256-thread write load: 572 MB resident (235 MB before
+    it, 424 MB after), Go's long-running server 3.6 GB.
 
 ## Decision Log
 
